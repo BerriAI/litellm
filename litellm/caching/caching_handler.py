@@ -15,6 +15,7 @@ In each method it will call the appropriate method from caching.py
 """
 
 import asyncio
+import copy
 import datetime
 import inspect
 import time
@@ -403,14 +404,6 @@ def response_cache_tiers(cache: Cache | None) -> "DualCache | None":
     if cache is None or not isinstance(cache.cache, RedisCache):
         return None
     return DualCache(redis_cache=cache.cache, in_memory_cache=in_memory_cache_obj)
-
-
-def forget_worker_copy(tiers: "DualCache | None", cache_key: object) -> None:
-    """Drop this worker's memory copy of an entry a write stored in Redis alone, so the next read here gets the
-    stored entry instead of the one this worker read before. Writers of mutable responses skip the memory tier."""
-    if tiers is None or cache_key is None:
-        return
-    tiers.in_memory_cache.delete_cache(cache_key)
 
 
 def _is_cache_miss(cached_result: object) -> bool:
@@ -1312,7 +1305,10 @@ class LLMCachingHandler:
         return cached_result
 
     def _forget_worker_copy(self) -> None:
-        forget_worker_copy(self.dual_cache, self.preset_cache_key)
+        """Drop this worker's memory copy of a stored response without output, so the next read reaches Redis."""
+        if self.dual_cache is None or self.preset_cache_key is None:
+            return
+        self.dual_cache.in_memory_cache.delete_cache(self.preset_cache_key)
 
     def _convert_cached_result_to_model_response(
         self,
@@ -1586,10 +1582,10 @@ class LLMCachingHandler:
 
                 async def _replace_shared_entry() -> None:
                     await cache.async_add_cache(
-                        _with_bridged_model_prefix(result, new_kwargs.get("litellm_logging_obj")),
+                        copy.deepcopy(_with_bridged_model_prefix(result, new_kwargs.get("litellm_logging_obj"))),
+                        dynamic_cache_object=self.dual_cache,
                         **_CacheCallKwargs(**new_kwargs, **lookup_cache_key),
                     )
-                    self._forget_worker_copy()
 
                 create_cache_write_task(_replace_shared_entry)
 

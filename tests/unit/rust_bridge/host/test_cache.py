@@ -7,7 +7,9 @@ import pytest
 
 import litellm
 from litellm.caching.caching import Cache, SerializedResponse
-from litellm.caching.caching_handler import _PENDING_CACHE_WRITES, LLMCachingHandler
+from litellm.caching.caching_handler import _PENDING_CACHE_WRITES, LLMCachingHandler, response_cache_tiers
+from litellm.caching.dual_cache import DualCache
+from litellm.caching.redis_cache import RedisCache
 from litellm.litellm_core_utils.litellm_logging import Logging
 from litellm.llms.anthropic.messages.native.response_cache import AnthropicMessagesStreamCacheWriter
 from litellm.rust_bridge.host.cache import (
@@ -190,6 +192,75 @@ async def test_a_clamped_no_cache_stream_python_serves_is_stored_where_the_next_
     assert len(served) == 3
     assert await lookup(cache, anthropic_messages, **asked, litellm_logging_obj=plain_logging) is not None
     assert stream_hit(plain_logging) is not None
+
+
+class _ReadPausedAfterRedis(RedisCache):
+    def __init__(self, url: str, fetched: asyncio.Event, release: asyncio.Event) -> None:
+        super().__init__(url=url)
+        self.fetched: Final = fetched
+        self.release: Final = release
+
+    async def async_get_cache(  # pyright: ignore[reportIncompatibleMethodOverride]  # forwards the Redis read unchanged
+        self,
+        key: str,
+        parent_otel_span: object = None,
+        **kwargs: object,  # kwargs-ok: the Redis read's own keyword arguments
+    ) -> object:
+        value: Final = await super().async_get_cache(key, parent_otel_span, **kwargs)  # pyright: ignore[reportArgumentType]  # forwarded as received
+        self.fetched.set()
+        await self.release.wait()
+        return value
+
+
+@pytest.mark.asyncio
+async def test_a_plain_read_that_overlaps_a_refresh_does_not_put_the_old_message_back_in_worker_memory(
+    monkeypatch: pytest.MonkeyPatch, router_redis: tuple[RedisCache, object]
+) -> None:
+    url: Final = router_redis[0].redis_kwargs["url"]
+    cache: Final = Cache(type=LiteLLMCacheType.REDIS, url=url, supported_call_types=["anthropic_messages"])
+    monkeypatch.setattr(litellm, "cache", cache)
+    old: Final = {"id": "msg_old", "type": "message", "content": [{"type": "text", "text": "1"}]}
+    refreshed: Final = {**old, "id": "msg_refreshed"}
+    store_response(cache, old, **_REQUEST, litellm_logging_obj=_logging())
+    await asyncio.gather(*_PENDING_CACHE_WRITES)
+    worker: Final = response_cache_tiers(cache)
+    assert worker is not None
+    worker.in_memory_cache.delete_cache(cache.get_cache_key(**_REQUEST))
+    fetched: Final = asyncio.Event()
+    release: Final = asyncio.Event()
+    overlapping: Final = DualCache(
+        redis_cache=_ReadPausedAfterRedis(url, fetched, release), in_memory_cache=worker.in_memory_cache
+    )
+
+    plain_read: Final = asyncio.create_task(cache.async_get_cache(dynamic_cache_object=overlapping, **_REQUEST))
+    await fetched.wait()
+    store_response(cache, refreshed, **_REQUEST, cache={"no-cache": True}, litellm_logging_obj=_logging())
+    await asyncio.gather(*_PENDING_CACHE_WRITES)
+    release.set()
+    await plain_read
+
+    assert await cache.async_get_cache(dynamic_cache_object=worker, **_REQUEST) == refreshed
+
+
+@pytest.mark.asyncio
+async def test_editing_a_served_message_after_it_is_stored_leaves_the_cached_message_unchanged(
+    monkeypatch: pytest.MonkeyPatch, router_redis: tuple[RedisCache, object]
+) -> None:
+    cache: Final = Cache(
+        type=LiteLLMCacheType.REDIS, url=router_redis[0].redis_kwargs["url"], supported_call_types=["anthropic_messages"]
+    )
+    monkeypatch.setattr(litellm, "cache", cache)
+    served: Final[dict[str, object]] = {"id": "msg_8", "type": "message", "content": [{"type": "text", "text": "8"}]}
+    store_response(cache, served, **_REQUEST, litellm_logging_obj=_logging())
+    await asyncio.gather(*_PENDING_CACHE_WRITES)
+
+    served["content"] = [{"type": "text", "text": "edited after serving"}]
+
+    assert await cache.async_get_cache(dynamic_cache_object=response_cache_tiers(cache), **_REQUEST) == {
+        "id": "msg_8",
+        "type": "message",
+        "content": [{"type": "text", "text": "8"}],
+    }
 
 
 def test_caching_handler_is_the_one_the_logging_object_holds() -> None:

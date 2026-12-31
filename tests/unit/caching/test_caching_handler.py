@@ -3573,6 +3573,35 @@ async def test_a_no_cache_message_replaces_the_copy_a_plain_read_left_in_worker_
     assert isinstance(after, Mapping) and after["id"] == "msg_refreshed"
 
 
+@pytest.mark.asyncio
+async def test_editing_a_served_message_after_it_is_stored_leaves_the_message_the_next_read_gets_unchanged(
+    monkeypatch: pytest.MonkeyPatch, router_redis: tuple[RedisCache, object]
+) -> None:
+    redis_cache, _ = router_redis
+    monkeypatch.setattr(
+        litellm,
+        "cache",
+        Cache(
+            type=LiteLLMCacheType.REDIS,
+            url=redis_cache.redis_kwargs["url"],
+            supported_call_types=["aanthropic_messages"],
+        ),
+    )
+    request: Final = {"model": "claude-sonnet-5", "messages": _unique_messages(), "max_tokens": 16}
+    served: Final[dict[str, object]] = {
+        "id": "msg_served",
+        "type": "message",
+        "role": "assistant",
+        "content": [{"type": "text", "text": "1"}],
+    }
+
+    await _served_message(request, {}, served)
+    served["content"] = [{"type": "text", "text": "edited after serving"}]
+    hit: Final = await _served_message(request, {}, {**served, "id": "msg_unused"})
+
+    assert isinstance(hit, Mapping) and hit["content"] == [{"type": "text", "text": "1"}]
+
+
 class _UnkeyableCache(Cache):
     def get_cache_key(self, **kwargs: object) -> str:
         raise ValueError("this request cannot be keyed")

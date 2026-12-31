@@ -128,7 +128,7 @@ async def _served_body(result: object) -> bytes:
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("stream", [True, False])
-@pytest.mark.parametrize("redis_flush_size", [None, 1])
+@pytest.mark.parametrize("redis_flush_size", [None, 1, 100])
 async def test_a_no_cache_call_replaces_the_entry_the_next_plain_call_is_served(
     monkeypatch: pytest.MonkeyPatch,
     server: RecordingServer,

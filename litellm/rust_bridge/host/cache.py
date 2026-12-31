@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import copy
 import weakref
 from collections.abc import AsyncIterator, Callable, Mapping
 from dataclasses import dataclass
@@ -68,16 +69,16 @@ def _stored_entry(cache: Cache, kwargs: Mapping[str, object]) -> _StoredEntry:
 
 
 def _store_whole(cache: Cache, entry: Mapping[str, object], kwargs: Mapping[str, object]) -> None:
-    from litellm.caching.caching_handler import create_cache_write_task, forget_worker_copy
+    from litellm.caching.caching_handler import create_cache_write_task
 
     stored: Final = _stored_entry(cache, kwargs)
 
     async def write() -> None:
         await cache.async_add_cache(  # pyright: ignore[reportUnknownMemberType]  # Cache.async_add_cache leaves its result untyped
-            entry,
+            copy.deepcopy(entry),
+            dynamic_cache_object=stored.tiers,
             **stored.keyed(kwargs),  # pyright: ignore[reportArgumentType]  # the cache call's own keyword arguments, as Python passes them
         )
-        forget_worker_copy(stored.tiers, stored.cache_key)
 
     create_cache_write_task(write)
 
