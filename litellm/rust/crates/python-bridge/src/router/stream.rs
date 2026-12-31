@@ -93,12 +93,12 @@ pub(super) fn recover(
                         error: spent.error.error,
                         failover_excluded: spent.failover_excluded,
                     },
-                    Finish::Call,
+                    |response| Finish::Call(Box::new(response)),
                 )),
             Recovery::Fallback => router
                 .fallback_stream(&PythonRouterHost, op, request, stream_origin, failure)
                 .await
-                .map(Finish::Call)
+                .map(|response| Finish::Call(Box::new(response)))
                 .map_err(|ended| ended.error),
         }
     }))

@@ -198,7 +198,7 @@ impl RouterCoreHandle {
             router
                 .call(&PythonRouterHost, op, request)
                 .await
-                .map(Finish::Call)
+                .map(|response| Finish::Call(Box::new(response)))
                 .map_err(|ended| ended.error)
         }))
     }
@@ -1759,7 +1759,7 @@ fn step_dict(py: Python<'_>, step: Step) -> PyResult<Bound<'_, PyDict>> {
     };
     dict.set_item("kind", <&'static str>::from(kind))?;
     match step {
-        Step::HostCall(call) => host_call_items(py, &dict, call)?,
+        Step::HostCall(call) => host_call_items(py, &dict, *call)?,
         Step::Done(finish) => done_items(&dict, finish)?,
         Step::Failed(error) => failed_items(&dict, &error)?,
     }
