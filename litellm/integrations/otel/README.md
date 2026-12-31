@@ -213,7 +213,9 @@ becomes the global, so server spans export to that backend too.
    scrapes, and asset fetches don't flood traces. Entries are substring-matched, so
    `/metrics` also drops the `/model/metrics` admin-analytics spans. Set
    `OTEL_PYTHON_FASTAPI_EXCLUDED_URLS` to override the whole set (e.g. `""` to trace
-   everything, or your own comma-separated path list).
+   everything, or your own comma-separated path list). A lazily registered route is not
+   in the route table when its first request's span starts, so `LazyFeatureMiddleware`
+   has `mount` name that span again once the route is loaded.
 2. **Startup** (`proxy_server.proxy_startup_event`): after the config (and
    callbacks) is loaded, the already-registered preset `OpenTelemetryV2` logger
    is reused — or a generic one reading `OTEL_*` envs is built when no preset is
