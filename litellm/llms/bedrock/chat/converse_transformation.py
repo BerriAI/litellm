@@ -78,7 +78,7 @@ from litellm.litellm_core_utils.reasoning_effort_utils import (
     warn_dropped_reasoning,
 )
 from litellm.litellm_core_utils.streaming_handler import CustomStreamWrapper
-from litellm.litellm_core_utils.tool_fields import tool_params_without_hosted_mcp
+from litellm.litellm_core_utils.tool_fields import tool_params_without_hosted_mcp, tools_without_claude_toolsets
 from litellm.llms.anthropic.chat.transformation import (
     DROP_UNSUPPORTED_ADAPTIVE_THINKING_WARNING,
     DROP_UNSUPPORTED_EFFORT_WARNING,
@@ -105,10 +105,12 @@ from litellm.llms.bedrock.chat.document_cache_points import place_document_cache
 from litellm.llms.bedrock.chat.tool_result_images import place_tool_result_images
 from litellm.llms.bedrock.chat.tool_use_ids import with_mistral_tool_use_ids
 from litellm.llms.bedrock.common_utils import (
+    CONVERSE_PLACEHOLDER_TOOL_NAME,
     bedrock_chat_uses_native_structured_output,
     bedrock_cleaned_output_schema,
     bedrock_converse_min_max_tokens,
     bedrock_converse_rejects_assistant_prefill,
+    bedrock_deployment_may_serve_claude,
     bedrock_model_is_in_catalog,
     bedrock_model_is_unknown,
     bedrock_model_supports_regex_lookaround,
@@ -127,7 +129,10 @@ from litellm.llms.bedrock.request_metadata import (
     resolve_bedrock_request_metadata,
 )
 from litellm.llms.custom_httpx.http_handler import AsyncHTTPHandler, HTTPHandler
-from litellm.types.llms.anthropic import ANTHROPIC_FINE_GRAINED_TOOL_STREAMING_BETA_HEADER
+from litellm.types.llms.anthropic import (
+    ANTHROPIC_CLIENT_TOOLSET_PREFIXES,
+    ANTHROPIC_FINE_GRAINED_TOOL_STREAMING_BETA_HEADER,
+)
 from litellm.types.llms.bedrock import *
 from litellm.types.llms.openai import (
     AllMessageValues,
@@ -224,6 +229,7 @@ BEDROCK_COMPUTER_USE_TOOLS: Final = [
     "computer_",
     "bash_",
     "text_editor_",
+    *ANTHROPIC_CLIENT_TOOLSET_PREFIXES,
 ]
 BEDROCK_OPENAI_COMPAT_MIN_MAX_TOKENS: Final = 16
 NOVA_GROUNDING_TOOL_NAME: Final = "nova_grounding"
@@ -246,6 +252,14 @@ _TOOLS_AS_SENT: Final = TypeAdapter(tuple[Mapping[str, object], ...])
 _JSON_VALUE: Final = TypeAdapter(object)
 _JSON_OBJECT: Final = TypeAdapter(Mapping[str, object])
 _TOOLS_AS_RECEIVED: Final = TypeAdapter(list[object])
+_TOOL_CONFIG_PLACEHOLDER: Final = ChatCompletionToolParam(
+    type="function",
+    function=ChatCompletionToolParamFunctionChunk(
+        name=CONVERSE_PLACEHOLDER_TOOL_NAME,
+        description="Bedrock requires a tool here. It does nothing, so never call it.",
+        parameters={"type": "object", "properties": {}},
+    ),
+)
 _SCHEMA_PARAMS: Final = frozenset({"tools", "output_config"})
 _SCHEMA_LIST_KEYS: Final = frozenset({"enum", "examples"})
 _SCHEMA_VALUE_KEYS: Final = frozenset({"const", "default"})
@@ -319,6 +333,26 @@ def _system_text_converse_sends(message: AllMessageValues) -> AllMessageValues |
         if text_parts
         else None
     )
+
+
+def _anthropic_tool_choice(tool_choice: object) -> Mapping[str, str] | None:
+    match tool_choice:
+        case {"tool": {"name": str() as name}}:
+            return {"type": "tool", "name": name}
+        case {"any": object()}:
+            return {"type": "any"}
+        case {"auto": object()}:
+            return {"type": "auto"}
+        case _:
+            return None
+
+
+def _tools_without_claude_toolsets_off_claude(
+    tools: Sequence[object], model: str, deployment_base_model: object, drop_params: bool
+) -> Sequence[object]:
+    if bedrock_deployment_may_serve_claude(model, deployment_base_model):
+        return tools
+    return tools_without_claude_toolsets(tools, model=model, route="bedrock", drop_params=drop_params)
 
 
 def _tools_the_model_accepts(
@@ -1930,7 +1964,12 @@ class AmazonConverseConfig(BaseConfig):
                         list[OpenAIChatCompletionToolParam],
                         list(
                             tools_without_unsupported_tool_search(
-                                tools=_TOOLS_AS_RECEIVED.validate_python(value),
+                                tools=_tools_without_claude_toolsets_off_claude(
+                                    _TOOLS_AS_RECEIVED.validate_python(value),
+                                    model,
+                                    None if model_info is None else model_info.get("base_model"),
+                                    drop_params,
+                                ),
                                 model=model,
                                 route="bedrock",
                                 drop_params=drop_params,
@@ -2925,6 +2964,14 @@ class AmazonConverseConfig(BaseConfig):
                 # "computer-use-2025-01-24" for Claude Sonnet 4.5, Haiku 4.5, Opus 4.1, Sonnet 4, Opus 4, and Sonnet 3.7
                 # "computer-use-2024-10-22" for older models
                 model_lower: Final = model.lower()
+                tool_version_header: Final = next(
+                    (
+                        header
+                        for tool in computer_use_tools
+                        if (header := AnthropicModelInfo().get_computer_tool_beta_header(tool.get("type", "")))
+                    ),
+                    None,
+                )
                 if (
                     "opus-4.7" in model_lower
                     or "opus_4.7" in model_lower
@@ -2944,7 +2991,7 @@ class AmazonConverseConfig(BaseConfig):
                     or "opus-4-5" in model_lower
                     or "opus_4_5" in model_lower
                 ):
-                    computer_use_header = "computer-use-2025-11-24"
+                    model_name_header = "computer-use-2025-11-24"
                 elif any(
                     pattern in model_lower
                     for pattern in [
@@ -2970,11 +3017,14 @@ class AmazonConverseConfig(BaseConfig):
                         "sonnet_3_7",
                     ]
                 ):
-                    computer_use_header = "computer-use-2025-01-24"
+                    model_name_header = "computer-use-2025-01-24"
                 else:
-                    computer_use_header = "computer-use-2024-10-22"
+                    model_name_header = "computer-use-2024-10-22"
+                computer_use_header: Final = tool_version_header or model_name_header
 
-                if computer_use_header not in anthropic_beta_list:
+                if computer_use_header not in anthropic_beta_list and not all(
+                    tool.get("type", "").startswith(ANTHROPIC_CLIENT_TOOLSET_PREFIXES) for tool in computer_use_tools
+                ):
                     anthropic_beta_list.append(computer_use_header)
                 # Transform computer use tools to proper Bedrock format
                 transformed_computer_tools: Final = self._transform_computer_use_tools(computer_use_tools)
@@ -3147,13 +3197,35 @@ class AmazonConverseConfig(BaseConfig):
                         AnthropicCacheControlHook.record_gateway_injection(litellm_params, 1)
                     break
 
+        tools_ride_beside_tool_config: Final = not bedrock_tools and "tools" in additional_request_params
+        tool_choice_values: Final[ToolChoiceValuesBlock] = inference_params.pop("tool_choice", None)
+        anthropic_tool_choice: Final = _anthropic_tool_choice(tool_choice_values)  # pyright: ignore[reportUnknownArgumentType]  # inference_params is a bare dict
+        tool_spec_names: Final = frozenset(
+            tool_spec["name"] for tool in bedrock_tools if (tool_spec := tool.get("toolSpec")) is not None
+        )
+        sends_tool_choice_beside_the_tools: Final = (
+            "tools" in additional_request_params
+            and anthropic_tool_choice is not None
+            and anthropic_tool_choice.get("name", "") not in tool_spec_names
+            and (tools_ride_beside_tool_config or "name" in anthropic_tool_choice)
+        )
+        if sends_tool_choice_beside_the_tools and anthropic_tool_choice is not None:
+            sent_tool_choice: Final[Mapping[str, object]] = (
+                as_str_mapping(additional_request_params.get("tool_choice"))  # pyright: ignore[reportUnknownMemberType, reportUnknownArgumentType]  # additional_request_params is a bare dict
+                or {}
+            )
+            additional_request_params["tool_choice"] = {**sent_tool_choice, **anthropic_tool_choice}
+        forces_a_tool: Final = anthropic_tool_choice is not None and anthropic_tool_choice["type"] != "auto"
+        history_has_tool_calls: Final = messages is not None and has_tool_call_blocks(messages)
+        if tools_ride_beside_tool_config and (history_has_tool_calls or not forces_a_tool):
+            bedrock_tools.extend(_bedrock_tools_pt([_TOOL_CONFIG_PLACEHOLDER]))
+
         bedrock_tool_config: ToolConfigBlock | None = None
         if len(bedrock_tools) > 0:
-            tool_choice_values: Final[ToolChoiceValuesBlock] = inference_params.pop("tool_choice", None)
             bedrock_tool_config = ToolConfigBlock(
                 tools=bedrock_tools,
             )
-            if tool_choice_values is not None:
+            if tool_choice_values is not None and not sends_tool_choice_beside_the_tools:
                 bedrock_tool_config["toolChoice"] = tool_choice_values
                 self._drop_tool_choice_type_conflicting_with_tool_config(additional_request_params)
 

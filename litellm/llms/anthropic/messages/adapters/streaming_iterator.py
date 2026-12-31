@@ -733,6 +733,9 @@ class AnthropicStreamWrapper(AdapterCompletionStreamWrapper):
         self.safeguards_evaluator: Final = safeguards_evaluator
         # Mapping of truncated tool names to original names (for OpenAI's 64-char limit)
         self.tool_name_mapping = tool_name_mapping or {}
+        from .transformation import single_toolset_attribution
+
+        self.toolset_attribution: Final = single_toolset_attribution(completion_request, self.tool_name_mapping)
         # Polyfill applied_edits on final message_delta.
         self.applied_edits: list[AppliedEdit] = list(applied_edits or [])
         # Synthesized compaction block from compact_20260112 polyfill (streaming).
@@ -1621,7 +1624,7 @@ class AnthropicStreamWrapper(AdapterCompletionStreamWrapper):
             block_type,
             content_block_start,
         ) = LiteLLMAnthropicMessagesAdapter().translate_streaming_openai_chunk_to_anthropic_content_block(
-            choices=chunk.choices
+            choices=chunk.choices, toolset_attribution=self.toolset_attribution
         )
 
         # Restore original tool name if it was truncated for OpenAI's 64-char limit

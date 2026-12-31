@@ -7990,3 +7990,74 @@ def test_response_puts_thinking_back_where_text_offset_says():
         {"type": "redacted_thinking", "data": "cmVkYWN0ZWQ="},
         {"type": "tool_use"},
     ]
+
+
+_ADAPTER_COMPUTER_TOOLSET: Final = {"type": "computer_toolset_20260801"}
+_ADAPTER_WEATHER_TOOL: Final = {
+    "name": "get_weather",
+    "description": "Get the weather for a city",
+    "input_schema": {"type": "object", "properties": {"city": {"type": "string"}}, "required": ["city"]},
+}
+
+
+def _adapter_request(model: str, **extra: object) -> dict[str, object]:
+    return {
+        "model": model,
+        "max_tokens": 64,
+        "messages": [{"role": "user", "content": "What is the weather in Paris?"}],
+        "tools": [_ADAPTER_COMPUTER_TOOLSET, _ADAPTER_WEATHER_TOOL],
+        **extra,
+    }
+
+
+def test_adapter_completion_input_answers_400_naming_a_claude_toolset_a_non_claude_route_cannot_run(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(litellm, "drop_params", False)
+
+    with pytest.raises(litellm.UnsupportedParamsError, match="the Claude toolset `computer_toolset_20260801`"):
+        AnthropicAdapter().translate_completion_input_params(_adapter_request("openai/gpt-4o"))
+
+
+def test_adapter_completion_input_drops_a_claude_toolset_a_non_claude_route_cannot_run_under_drop_params(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(litellm, "drop_params", False)
+
+    request: Final = AnthropicAdapter().translate_completion_input_params(
+        _adapter_request("openai/gpt-4o", drop_params=True)
+    )
+
+    assert request is not None
+    assert [tool["function"]["name"] for tool in request["tools"]] == ["get_weather"]
+
+
+def test_adapter_completion_input_drops_tool_choice_with_the_only_tool_under_drop_params(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(litellm, "drop_params", False)
+
+    only_a_toolset: Final = {
+        **_adapter_request("openai/gpt-4o", drop_params=True),
+        "tools": [_ADAPTER_COMPUTER_TOOLSET],
+        "tool_choice": {"type": "any"},
+    }
+
+    request: Final = AnthropicAdapter().translate_completion_input_params(only_a_toolset)
+
+    assert request is not None
+    assert "tools" not in request
+    assert "tool_choice" not in request
+
+
+def test_adapter_completion_input_keeps_a_claude_toolset_for_claude_on_bedrock_converse(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(litellm, "drop_params", False)
+
+    request: Final = AnthropicAdapter().translate_completion_input_params(
+        _adapter_request("bedrock/converse/us.anthropic.claude-sonnet-5-5")
+    )
+
+    assert request is not None
+    assert request["tools"][0] == _ADAPTER_COMPUTER_TOOLSET

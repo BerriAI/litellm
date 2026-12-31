@@ -86,6 +86,7 @@ from litellm.llms.base_llm.guardrail_translation.base_translation import (
 )
 from litellm.llms.base_llm.guardrail_translation.utils import (
     blocked_responses_stream_usage,
+    claude_toolset_type,
     effective_scan_only_tool_results_for_guardrail,
     effective_scan_tool_calls_as_text_for_guardrail,
     effective_skip_system_message_for_guardrail,
@@ -1931,7 +1932,8 @@ class OpenAIResponsesHandler(BaseTranslation):
                 names.append(str(tool["name"]))
             elif tool.get("type") == "mcp" and tool.get("server_label"):
                 names.append(str(tool["server_label"]))
-        return names
+        toolset_types: Final = (tool_type for tool_type in map(claude_toolset_type, request_tools) if tool_type)
+        return [*names, *toolset_types]
 
     def _apply_guardrailed_tools_to_data(
         self,

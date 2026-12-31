@@ -7,6 +7,7 @@ from typing import (
     TYPE_CHECKING,
     Final,
     TypeAlias,
+    TypeVar,
     cast,
 )
 
@@ -34,6 +35,8 @@ from litellm.litellm_core_utils.tool_fields import (
     ROUTES_WITHOUT_MCP_SERVERS,
     drop_policy,
     drops_mcp_servers,
+    tools_with_one_claude_toolset,
+    tools_without_claude_toolsets,
     tools_without_mcp_servers,
 )
 from litellm.llms.anthropic.common_utils import (
@@ -82,7 +85,9 @@ from litellm.llms.anthropic.messages.utils import (
 )
 from litellm.llms.bedrock.common_utils import (
     BEDROCK_CONVERSE_ROUTE_PREFIX,
+    BedrockModelInfo,
     bedrock_capability_model,
+    bedrock_deployment_may_serve_claude,
     get_bedrock_base_model,
 )
 from litellm.types.integrations.custom_logger import CONVERTED_STREAM_KEYS
@@ -151,6 +156,51 @@ def model_info_with_request_base_model(kwargs: Mapping[str, object]) -> Mapping[
     if not isinstance(base_model, str) or not base_model:
         return model_info
     return {**(model_info or {}), "base_model": base_model}
+
+
+def _is_claude_on_bedrock_converse(
+    model: str, target_provider: str | None, deployment_model_info: Mapping[str, object] | None
+) -> bool:
+    return (
+        target_provider == "bedrock"
+        and model.removeprefix("bedrock/").startswith(BEDROCK_CONVERSE_ROUTE_PREFIX)
+        and get_bedrock_base_model(
+            bedrock_capability_model(
+                model, None if deployment_model_info is None else deployment_model_info.get("base_model")
+            )
+        ).startswith("anthropic.claude")
+    )
+
+
+_ToolT = TypeVar("_ToolT")
+
+
+def carries_claude_toolsets(
+    model: str, target_provider: str | None, deployment_model_info: Mapping[str, object] | None
+) -> bool:
+    route_model: Final = model.removeprefix("bedrock/")
+    return (
+        target_provider == "bedrock"
+        and BedrockModelInfo.get_bedrock_route(route_model) == "converse"
+        and bedrock_deployment_may_serve_claude(
+            route_model, None if deployment_model_info is None else deployment_model_info.get("base_model")
+        )
+    )
+
+
+def tools_with_claude_toolsets_checked(
+    tools: Sequence[_ToolT] | None,
+    model: str,
+    route: str,
+    *,
+    drop_params: bool,
+    carries_claude_toolsets: bool,
+) -> Sequence[_ToolT] | None:
+    if tools is None:
+        return None
+    if carries_claude_toolsets:
+        return tools_with_one_claude_toolset(tools, model=model, route="bedrock")
+    return tools_without_claude_toolsets(tools, model=model, route=route, drop_params=drop_params)
 
 
 def _fields_the_responses_bridge_cannot_send(completion_kwargs: _CompletionKwargs) -> Sequence[str]:
@@ -941,7 +991,11 @@ class LiteLLMMessagesToCompletionTransformationHandler:
         api_base: Final = provider_kwargs.get("api_base")
         drop_params: Final = drops_unsupported_params(provider_kwargs.get("drop_params"))
         strips_mcp_servers: Final = target_provider in ROUTES_WITHOUT_MCP_SERVERS
-        request_tools: Final = (
+        deployment_model_info: Final = model_info_with_request_base_model(provider_kwargs)
+        is_claude_on_bedrock_converse: Final = _is_claude_on_bedrock_converse(
+            model, target_provider, deployment_model_info
+        )
+        mcp_checked_tools: Final = (
             tools_without_mcp_servers(
                 provider_kwargs.get("mcp_servers"),
                 tools or (),
@@ -951,6 +1005,13 @@ class LiteLLMMessagesToCompletionTransformationHandler:
             )
             if strips_mcp_servers
             else tools
+        )
+        request_tools: Final = tools_with_claude_toolsets_checked(
+            mcp_checked_tools,
+            model,
+            str(target_provider),
+            drop_params=drop_params,
+            carries_claude_toolsets=carries_claude_toolsets(model, target_provider, deployment_model_info),
         )
 
         request_data: Final[dict[str, object]] = {
@@ -1008,7 +1069,6 @@ class LiteLLMMessagesToCompletionTransformationHandler:
         if extra_kwargs.get("service_tier") is not None:
             request_data["service_tier"] = extra_kwargs["service_tier"]
 
-        deployment_model_info: Final = model_info_with_request_base_model(provider_kwargs)
         deployment_effort: Final = reasoning_effort_level(extra_kwargs.get("reasoning_effort"))
         drops_deployment_effort: Final = LiteLLMAnthropicMessagesAdapter.drops_deployment_effort(
             request_data,
@@ -1099,18 +1159,7 @@ class LiteLLMMessagesToCompletionTransformationHandler:
                 completion_kwargs[key] = value
 
         stamp: Final = current_messages_key_hash_stamp()
-        is_bedrock_converse: Final = target_provider == "bedrock" and model.removeprefix("bedrock/").startswith(
-            BEDROCK_CONVERSE_ROUTE_PREFIX
-        )
-        if (
-            stamp is not None
-            and is_bedrock_converse
-            and get_bedrock_base_model(
-                bedrock_capability_model(
-                    model, None if deployment_model_info is None else deployment_model_info.get("base_model")
-                )
-            ).startswith("anthropic.claude")
-        ):
+        if stamp is not None and is_claude_on_bedrock_converse:
             converse_drops: Final = as_object_list(completion_kwargs.get("additional_drop_params")) or []
             stamp_drops: Final = [param for param in converse_drops if _drops_converse_stamp(param)]
             extra_body: Final = (
@@ -1339,6 +1388,7 @@ class LiteLLMMessagesToCompletionTransformationHandler:
                 cast(ModelResponse, completion_response),
                 tool_name_mapping=tool_name_mapping,
                 polyfill_result=polyfill_result,
+                completion_request=completion_kwargs,
             )
             if anthropic_response is not None:
                 return await with_safeguard_results(anthropic_response, safeguards_evaluator)
@@ -1489,6 +1539,7 @@ class LiteLLMMessagesToCompletionTransformationHandler:
                 cast(ModelResponse, completion_response),
                 tool_name_mapping=tool_name_mapping,
                 polyfill_result=polyfill_result,
+                completion_request=completion_kwargs,
             )
             if anthropic_response is not None:
                 return anthropic_response

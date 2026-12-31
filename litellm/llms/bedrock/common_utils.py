@@ -1338,6 +1338,47 @@ def is_bedrock_application_inference_profile_arn(model: str) -> bool:
     return ":application-inference-profile/" in model
 
 
+CONVERSE_PLACEHOLDER_TOOL_NAME: Final = "unused_placeholder"
+
+
+def is_bedrock_arn(model: str) -> bool:
+    model_lower: Final = model.lower()
+    return "arn:" in model_lower and ":bedrock:" in model_lower
+
+
+_ARN_RESOURCES_THAT_NAME_THEIR_MODEL: Final = (":foundation-model/", ":inference-profile/", ":default-prompt-router/")
+
+
+def _names_claude(model: str) -> bool:
+    named_model: Final = get_bedrock_base_model(model)
+    return named_model.startswith("anthropic") or named_model in litellm.anthropic_models
+
+
+def _names_a_known_model(model: str) -> bool:
+    from litellm.llms.bedrock.base_aws_llm import BaseAWSLLM
+
+    named_model: Final = get_bedrock_base_model(model)
+    return (
+        BaseAWSLLM.get_bedrock_invoke_provider(named_model) is not None
+        or _model_cost_entry(named_model) is not None
+        or bedrock_model_is_in_catalog(model)
+    )
+
+
+def _may_name_claude(model: str) -> bool:
+    return _names_claude(model) or not _names_a_known_model(model)
+
+
+def bedrock_deployment_may_serve_claude(model: str, base_model: object) -> bool:
+    model_id: Final = _bedrock_model_id_without_region(without_bedrock_route_prefix(model))
+    names_its_model: Final = any(resource in model_id for resource in _ARN_RESOURCES_THAT_NAME_THEIR_MODEL)
+    if not model_id.startswith("arn:") or names_its_model:
+        return _may_name_claude(model_id)
+    if not isinstance(base_model, str) or not base_model:
+        return True
+    return _may_name_claude(base_model)
+
+
 def bedrock_capability_model(model: str, base_model: object) -> str:
     """The model id to look capabilities up by: the deployment's ``base_model`` for an
     application inference profile ARN, since the ARN names no model, else ``model``."""

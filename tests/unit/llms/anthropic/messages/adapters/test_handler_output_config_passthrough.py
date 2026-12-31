@@ -342,6 +342,210 @@ def test_drop_params_drops_the_mcp_toolset_tools_of_dropped_mcp_servers(
     assert ("tool_choice" in completion_kwargs) == bool(kept_tool_names)
 
 
+_COMPUTER_TOOLSET: Final = {"type": "computer_toolset_20260801"}
+_BROWSER_TOOLSET: Final = {"type": "browser_toolset_20260801"}
+
+
+@pytest.mark.parametrize(
+    ("route", "model"),
+    [
+        ("bedrock", "converse/us.amazon.nova-2-lite-v1:0"),
+        ("bedrock", "us.amazon.nova-2-lite-v1:0"),
+        ("gemini", "gemini-3.8-flash"),
+        ("openrouter", "anthropic/claude-sonnet-5.6"),
+    ],
+    ids=["nova-on-converse", "nova", "gemini", "claude-on-openrouter"],
+)
+def test_claude_toolsets_a_chat_route_cannot_send_answer_400_naming_each_toolset(
+    monkeypatch: pytest.MonkeyPatch, route: str, model: str
+) -> None:
+    monkeypatch.setattr(litellm, "drop_params", False)
+    with pytest.raises(litellm.UnsupportedParamsError) as raised:
+        _call_prepare(
+            extra_kwargs={"custom_llm_provider": route},
+            model=model,
+            tools=[_COMPUTER_TOOLSET, _WEATHER_TOOL, _BROWSER_TOOLSET],
+        )
+
+    assert raised.value.status_code == 400
+    assert (
+        f"cannot send the Claude toolset `computer_toolset_20260801`, `browser_toolset_20260801` to {model} on {route}"
+        in str(raised.value)
+    )
+
+
+_CLAUDE_BASE_MODEL: Final = {"base_model": "anthropic.claude-sonnet-5-5"}
+_NOVA_BASE_MODEL: Final = {"base_model": "us.amazon.nova-2-lite-v1:0"}
+
+
+@pytest.mark.parametrize(
+    ("model", "base_model"),
+    [
+        ("converse/arn:aws:bedrock:us-east-1:123456789012:application-inference-profile/agent", {}),
+        ("arn:aws:bedrock:us-east-1:123456789012:application-inference-profile/agent", {}),
+        ("arn:aws:bedrock:us-east-1:123456789012:application-inference-profile/agent", _CLAUDE_BASE_MODEL),
+        ("converse/arn:aws:bedrock:us-east-1:123456789012:provisioned-model/agent", {}),
+        ("converse/arn:aws:bedrock:us-east-1:123456789012:inference-profile/us.anthropic.claude-sonnet-5-5", {}),
+        ("converse/arn:aws:bedrock:us-east-1:123456789012:default-prompt-router/anthropic.claude:1", {}),
+        ("converse/us.anthropic.claude-sonnet-5-5", {"base_model": "claude-sonnet-5-5"}),
+        (
+            "arn:aws:bedrock:us-east-1:123456789012:application-inference-profile/agent",
+            {"base_model": "claude-sonnet-5-5"},
+        ),
+        ("us-west-2/arn:aws:bedrock:us-west-2:123456789012:application-inference-profile/agent", _CLAUDE_BASE_MODEL),
+        ("converse/us-west-2/arn:aws:bedrock:us-west-2:123456789012:provisioned-model/agent", {}),
+        (
+            "arn:aws:bedrock:us-east-1:123456789012:application-inference-profile/agent",
+            {"base_model": "claude-opus-4-1"},
+        ),
+    ],
+    ids=[
+        "converse-application-profile",
+        "plain-application-profile",
+        "plain-application-profile-of-claude",
+        "provisioned-throughput",
+        "system-profile-of-claude",
+        "default-router-of-claude",
+        "claude-with-anthropic-style-base-model",
+        "application-profile-with-anthropic-style-base-model",
+        "region-path-application-profile-of-claude",
+        "region-path-provisioned-throughput",
+        "application-profile-with-unlisted-claude-base-model",
+    ],
+)
+def test_claude_toolsets_reach_a_bedrock_arn_that_may_serve_claude(
+    monkeypatch: pytest.MonkeyPatch, model: str, base_model: dict[str, str]
+) -> None:
+    monkeypatch.setattr(litellm, "drop_params", False)
+    completion_kwargs, _ = _call_prepare(
+        extra_kwargs={"custom_llm_provider": "bedrock", **base_model},
+        model=model,
+        tools=[_COMPUTER_TOOLSET],
+    )
+
+    assert completion_kwargs["tools"] == [_COMPUTER_TOOLSET]
+
+
+@pytest.mark.parametrize(
+    ("model", "base_model"),
+    [
+        ("converse/arn:aws:bedrock:us-east-1:123456789012:inference-profile/us.amazon.nova-2-lite-v1:0", {}),
+        ("converse/arn:aws:bedrock:us-east-1:123456789012:foundation-model/amazon.nova-2-lite-v1:0", {}),
+        ("converse/arn:aws:bedrock:us-east-1:123456789012:provisioned-model/agent", _NOVA_BASE_MODEL),
+        ("arn:aws:bedrock:us-east-1:123456789012:application-inference-profile/agent", _NOVA_BASE_MODEL),
+        ("nova/arn:aws:bedrock:us-east-1:123456789012:custom-model-deployment/agent", {}),
+        ("invoke/arn:aws:bedrock:us-east-1:123456789012:application-inference-profile/agent", _CLAUDE_BASE_MODEL),
+        ("llama/arn:aws:bedrock:us-east-1:123456789012:imported-model/agent", {}),
+        ("converse/arn:aws:bedrock:us-east-1:123456789012:default-prompt-router/amazon.nova:1", {}),
+        ("us-west-2/arn:aws:bedrock:us-west-2:123456789012:application-inference-profile/agent", _NOVA_BASE_MODEL),
+        ("arn:aws:bedrock:us-east-1:123456789012:application-inference-profile/agent", {"base_model": "gpt-4o"}),
+        ("invoke/us.anthropic.claude-sonnet-5-5", {}),
+        ("converse/us.xai.grok-4.7", {}),
+        (
+            "arn:aws:bedrock:us-east-1:123456789012:application-inference-profile/agent",
+            {"base_model": "us.xai.grok-4.7"},
+        ),
+    ],
+    ids=[
+        "system-profile-of-nova",
+        "foundation-model-arn-of-nova",
+        "provisioned-nova",
+        "application-profile-of-nova",
+        "nova-custom-model",
+        "claude-profile-on-invoke",
+        "imported-llama",
+        "default-router-of-nova",
+        "region-path-application-profile-of-nova",
+        "application-profile-of-a-listed-openai-model",
+        "claude-on-invoke",
+        "listed-regional-grok",
+        "application-profile-of-a-listed-regional-grok",
+    ],
+)
+def test_claude_toolsets_to_a_bedrock_arn_of_another_model_answer_400(
+    monkeypatch: pytest.MonkeyPatch, model: str, base_model: dict[str, str]
+) -> None:
+    monkeypatch.setattr(litellm, "drop_params", False)
+    with pytest.raises(litellm.UnsupportedParamsError, match="the Claude toolset `computer_toolset_20260801`"):
+        _call_prepare(
+            extra_kwargs={"custom_llm_provider": "bedrock", **base_model},
+            model=model,
+            tools=[_COMPUTER_TOOLSET],
+        )
+
+
+def test_one_claude_toolset_sent_twice_on_bedrock_converse_is_not_two_toolsets(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(litellm, "drop_params", False)
+    completion_kwargs, _ = _call_prepare(
+        extra_kwargs={"custom_llm_provider": "bedrock"},
+        model="converse/us.anthropic.claude-sonnet-5-5",
+        tools=[_COMPUTER_TOOLSET, _COMPUTER_TOOLSET],
+    )
+
+    assert completion_kwargs["tools"] == [_COMPUTER_TOOLSET, _COMPUTER_TOOLSET]
+
+
+@pytest.mark.parametrize(
+    ("extra_kwargs", "model"),
+    [
+        ({"custom_llm_provider": "bedrock"}, "converse/us.anthropic.claude-sonnet-5-5"),
+        ({"custom_llm_provider": "bedrock"}, "bedrock/converse/us.anthropic.claude-sonnet-5-5"),
+        (
+            {"custom_llm_provider": "bedrock", "base_model": "us.anthropic.claude-sonnet-5-5"},
+            "converse/arn:aws:bedrock:us-east-1:123456789012:application-inference-profile/claude",
+        ),
+    ],
+    ids=["converse", "provider-prefixed", "application-profile"],
+)
+def test_claude_on_bedrock_converse_gets_a_claude_toolset_as_sent(
+    monkeypatch: pytest.MonkeyPatch, extra_kwargs: dict[str, object], model: str
+) -> None:
+    monkeypatch.setattr(litellm, "drop_params", False)
+    completion_kwargs, _ = _call_prepare(
+        extra_kwargs=extra_kwargs, model=model, tools=[_BROWSER_TOOLSET, _WEATHER_TOOL]
+    )
+
+    assert completion_kwargs["tools"][0] == _BROWSER_TOOLSET
+
+
+@pytest.mark.parametrize("drop_params", [False, True])
+def test_two_claude_toolsets_on_bedrock_converse_answer_400_since_replies_name_no_toolset(
+    monkeypatch: pytest.MonkeyPatch, drop_params: bool
+) -> None:
+    monkeypatch.setattr(litellm, "drop_params", drop_params)
+    with pytest.raises(litellm.UnsupportedParamsError) as raised:
+        _call_prepare(
+            extra_kwargs={"custom_llm_provider": "bedrock"},
+            model="converse/us.anthropic.claude-sonnet-5-5",
+            tools=[_COMPUTER_TOOLSET, _BROWSER_TOOLSET],
+        )
+
+    assert raised.value.status_code == 400
+    assert "`computer_toolset_20260801`, `browser_toolset_20260801` share member names" in str(raised.value)
+
+
+@pytest.mark.parametrize(
+    ("tools", "kept_tool_names"),
+    [([_COMPUTER_TOOLSET, _WEATHER_TOOL], ["get_weather"]), ([_BROWSER_TOOLSET], None)],
+    ids=["with-function", "toolset-only"],
+)
+def test_drop_params_drops_claude_toolsets_a_chat_route_cannot_send(
+    monkeypatch: pytest.MonkeyPatch, tools: list[dict[str, object]], kept_tool_names: list[str] | None
+) -> None:
+    monkeypatch.setattr(litellm, "drop_params", True)
+    completion_kwargs, _ = _call_prepare(
+        extra_kwargs={"custom_llm_provider": "gemini"},
+        model="gemini-3.8-flash",
+        tools=tools,
+        tool_choice={"type": "auto"},
+    )
+
+    sent_tools: Final = completion_kwargs.get("tools")
+    sent_names: Final = [tool["function"]["name"] for tool in sent_tools] if sent_tools else None
+    assert sent_names == kept_tool_names
+    assert ("tool_choice" in completion_kwargs) == bool(kept_tool_names)
+
+
 @pytest.mark.parametrize("tool_choice", [{}, {"type": "web_search"}, {"name": "get_weather"}])
 def test_a_malformed_tool_choice_is_a_400_that_names_the_target_model_and_provider(
     tool_choice: dict[str, object],
