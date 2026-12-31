@@ -127,7 +127,8 @@ def _upstream(request: Request) -> Reply:
         chunk: Final = {**head, "object": "chat.completion.chunk"}
         return _sse(
             {**chunk, "choices": [{"index": 0, "delta": {"content": "ok"}}]},
-            {**chunk, "choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}], "usage": USAGE},
+            {**chunk, "choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}]},
+            {**chunk, "choices": [], "usage": USAGE},
         )
     choice: Final = {"index": 0, "message": {"role": "assistant", "content": "ok"}, "finish_reason": "stop"}
     return Reply(body=json.dumps({**head, "object": "chat.completion", "choices": [choice], "usage": USAGE}).encode())
@@ -248,5 +249,36 @@ def test_llm_span_response_model_names_the_model_the_provider_returned(
         )
 
     attributes: Final = eventually(served_span, lambda found: found is not None, seconds=60)
+    assert attributes is not None
+    assert attributes["gen_ai.response.model"] == SERVED, json.dumps(attributes, sort_keys=True, default=str)
+
+
+@pytest.mark.parametrize("stream", [False, True], ids=["plain", "stream"])
+@pytest.mark.parametrize("requested", ["group", "chat_only_group", "responses_only_group"])
+def test_a_chat_reply_served_from_the_cache_names_the_model_the_provider_returned(
+    rig: Rig, requested: str, stream: bool
+) -> None:
+    body: Final[dict[str, JsonValue]] = {
+        "model": getattr(rig, requested),
+        "messages": [{"role": "user", "content": "hi " + uuid.uuid4().hex}],
+        **({"stream": True} if stream else {}),
+    }
+    start, _ = recorded_spans(rig.sink)
+
+    def cache_hit_span() -> Mapping[str, JsonValue] | None:
+        response: Final = rig.proxy.request("POST", "/v1/chat/completions", body)
+        assert response.status_code == 200, response.text
+        return next(
+            (
+                span["attributes"]
+                for span in recorded_spans(rig.sink, start)[1]
+                if span["attributes"].get("gen_ai.request.model") == getattr(rig, requested)
+                and span["attributes"].get("litellm.cache_hit") is True
+                and "gen_ai.response.model" in span["attributes"]
+            ),
+            None,
+        )
+
+    attributes: Final = eventually(cache_hit_span, lambda found: found is not None, seconds=60)
     assert attributes is not None
     assert attributes["gen_ai.response.model"] == SERVED, json.dumps(attributes, sort_keys=True, default=str)
