@@ -626,15 +626,11 @@ _CALLBACK_SETUP_FIELDS: Final = frozenset({"callbacks", "success_callback", "fai
 
 
 def _follow_deployment_log_settings(attempt_kwargs: Mapping[str, object]) -> Mapping[str, object]:
-    from litellm.litellm_core_utils.litellm_logging import Logging, configured_callbacks
-    from litellm.utils import register_dynamic_callbacks
+    from litellm.litellm_core_utils.litellm_logging import Logging
 
     logging_obj: Final = attempt_kwargs.get("litellm_logging_obj")
     if not isinstance(logging_obj, Logging):
         return attempt_kwargs
-    deployment_callbacks: Final = configured_callbacks(attempt_kwargs.get("callbacks"))
-    if deployment_callbacks:
-        register_dynamic_callbacks(deployment_callbacks)
     logging_obj.follow_attempt_callback_settings(attempt_kwargs)
     return {key: value for key, value in attempt_kwargs.items() if key not in _CALLBACK_SETUP_FIELDS}
 

@@ -945,6 +945,7 @@ def configured_callbacks(configured: object) -> tuple[str | Callable[..., object
 
 @dataclass(frozen=True, slots=True)
 class _AttemptCallbacks:
+    input: tuple[str | Callable[..., object] | CustomLogger, ...] = ()
     success: tuple[str | Callable[..., object] | CustomLogger, ...] = ()
     async_success: tuple[str | Callable[..., object] | CustomLogger, ...] = ()
     failure: tuple[str | Callable[..., object] | CustomLogger, ...] = ()
@@ -2014,6 +2015,7 @@ class Logging(LiteLLMLoggingBaseClass):
         self.model_call_details["standard_callback_dynamic_params"] = self.standard_callback_dynamic_params
         previous: Final = self._attempt_callbacks
         attempt: Final = self._attempt_callbacks_from(attempt_fields)
+        self.dynamic_input_callbacks = _swapped_callbacks(self.dynamic_input_callbacks, previous.input, attempt.input)
         self.dynamic_success_callbacks = _swapped_callbacks(
             self.dynamic_success_callbacks, previous.success, attempt.success
         )
@@ -2042,7 +2044,22 @@ class Logging(LiteLLMLoggingBaseClass):
         sync_success, async_success = split_dynamic_success_callbacks(success_callbacks or ())
         success, success_loggers = self._resolved_dynamic_callbacks(sync_success)
         failure, failure_loggers = self._resolved_dynamic_callbacks(failure_callbacks or ())
-        return _AttemptCallbacks(success, (*async_success, *success_loggers), failure, failure_loggers)
+        deployment: Final = self._deployment_callbacks(attempt_fields.get("callbacks"))
+        return _AttemptCallbacks(
+            deployment,
+            (*success, *deployment),
+            (*async_success, *success_loggers, *deployment),
+            (*failure, *deployment),
+            (*failure_loggers, *deployment),
+        )
+
+    def _deployment_callbacks(self, configured: object) -> tuple[Callable[..., object] | CustomLogger, ...]:
+        return tuple(
+            itertools.chain.from_iterable(
+                self._resolve_dynamic_callback_string(callback) if isinstance(callback, str) else (callback,)
+                for callback in configured_callbacks(configured) or ()
+            )
+        )
 
     def _resolved_dynamic_callbacks(
         self, callbacks: Sequence[str | Callable[..., object] | CustomLogger]

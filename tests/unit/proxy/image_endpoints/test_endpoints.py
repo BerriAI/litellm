@@ -1173,21 +1173,38 @@ def test_image_fallback_runs_only_each_attempts_own_deployment_callbacks(monkeyp
     assert not fired["failing_success"].is_set()
 
 
-def test_repeated_image_requests_register_a_deployments_named_logger_once(monkeypatch: pytest.MonkeyPatch) -> None:
-    for name in ("input_callback", "success_callback", "failure_callback", "_async_success_callback", "callbacks"):
+def test_a_deployments_callbacks_skip_a_later_request_another_deployment_serves(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    for name in (
+        "input_callback",
+        "success_callback",
+        "failure_callback",
+        "_async_success_callback",
+        "_async_failure_callback",
+        "callbacks",
+    ):
         monkeypatch.setattr(litellm, name, [])
+    deployment_outcomes: Final[Queue[str]] = Queue()
+    later_outcomes: Final[Queue[str]] = Queue()
+
+    def report(outcome: str) -> None:
+        deployment_outcomes.put(outcome)
+
     client, _ = _image_generation_client(
-        monkeypatch, UserAPIKeyAuth(), working_params={"callbacks": ["anthropic_cache_control_hook"]}
+        monkeypatch, UserAPIKeyAuth(), working_params={"callbacks": [_DeploymentLogger(report)]}
     )
 
     with client:
-        responses: Final = tuple(
-            client.post("/v1/images/generations", json={"model": "B", "prompt": "draw a tree"}) for _ in range(2)
+        served: Final = client.post("/v1/images/generations", json={"model": "B", "prompt": "draw a tree"})
+        assert deployment_outcomes.get(timeout=5) == "success", served.text
+        monkeypatch.setattr(
+            litellm, "_async_failure_callback", [*litellm._async_failure_callback, _DeploymentLogger(later_outcomes.put)]
         )
+        failed: Final = client.post("/v1/images/generations", json={"model": "A", "prompt": "draw a tree"})
+        assert later_outcomes.get(timeout=5) == "failure", failed.text
 
-    assert [response.status_code for response in responses] == [200, 200]
-    registered: Final = tuple(type(callback).__name__ for callback in litellm._async_success_callback)
-    assert registered == ("AnthropicCacheControlHook",)
+    assert deployment_outcomes.empty()
 
 
 @pytest.mark.parametrize(
