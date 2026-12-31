@@ -15,6 +15,7 @@ import pickle
 import sys
 import threading
 from collections.abc import AsyncIterator, Callable, Iterable, Mapping
+from contextlib import AbstractContextManager, nullcontext
 from dataclasses import dataclass
 from datetime import datetime
 from functools import partial, reduce
@@ -84,6 +85,7 @@ from litellm.types.rerank import RerankResponse
 from litellm.types.responses.main import build_web_search_call
 from litellm.types.router import BaselineRouteStamp
 from litellm.types.utils import (
+    PROMPT_QUOTING_ROUTING_DECISION_FIELDS,
     ChatCompletionAudioResponse,
     ImageResponse,
     LiteLLMBatch,
@@ -585,6 +587,105 @@ def test_an_opted_out_callback_gets_no_search_query_in_its_metadata_hidden_param
     assert SECRET not in str(redacted["litellm_params"]["metadata"]["hidden_params"]), redacted
     assert redacted["litellm_params"]["metadata"]["hidden_params"]["model_id"] == "deployment"
     assert details == shared, "the spend log and the other callbacks read the shared details"
+
+
+_LOGGER_OPT_OUTS: Final = pytest.mark.parametrize(
+    "opt_out", [{"message_logging": False}, {"turn_off_message_logging": True}], ids=lambda opt_out: next(iter(opt_out))
+)
+
+
+@_LOGGER_OPT_OUTS
+@pytest.mark.parametrize("slot", ["metadata", "litellm_metadata"])
+def test_an_opted_out_callback_gets_a_routing_decision_that_does_not_quote_the_prompt(
+    slot: str, opt_out: dict[str, bool]
+) -> None:
+    explanation: Final = {"router_model_name": "smart", "routed_model": "large", "cause": "literal_keyword_match"}
+    decision: Final = {**explanation, **dict.fromkeys(PROMPT_QUOTING_ROUTING_DECISION_FIELDS, SECRET)}
+    details: Final[dict[str, object]] = {
+        "litellm_params": {slot: {"session_id": "session", "routing_decision": decision}},
+        "standard_logging_object": {"metadata": {"session_id": "session", "routing_decision": decision}},
+    }
+    shared: Final = copy.deepcopy(details)
+    logger: Final = CustomLogger(**opt_out)
+
+    redacted: Final = redacted_model_call_details_for_custom_logger(
+        logger.redact_standard_logging_payload_from_model_call_details(details), logger
+    )
+
+    without_quotes: Final = {"session_id": "session", "routing_decision": explanation}
+    assert redacted["litellm_params"][slot] == without_quotes
+    assert redacted["standard_logging_object"]["metadata"] == without_quotes
+    assert details == shared, "the spend log and the other callbacks read the shared details"
+
+
+class _RoutingDecisionRecorder(CustomLogger):
+    def __init__(self, **kwargs: bool) -> None:
+        super().__init__(**kwargs)
+        self._events: Final[asyncio.Queue[dict[str, object]]] = asyncio.Queue()
+
+    async def async_log_success_event(
+        self, kwargs: dict[str, object], response_obj: object, start_time: datetime, end_time: datetime
+    ) -> None:
+        self._events.put_nowait(kwargs)
+
+    async def async_log_failure_event(
+        self, kwargs: dict[str, object], response_obj: object, start_time: datetime, end_time: datetime
+    ) -> None:
+        self._events.put_nowait(kwargs)
+
+    async def logged_decisions(self) -> tuple[Mapping[str, object], Mapping[str, object]]:
+        kwargs: Final = await asyncio.wait_for(self._events.get(), timeout=LOGGING_WORKER_DRAIN_TIMEOUT_SECONDS)
+        return (
+            kwargs["litellm_params"]["metadata"]["routing_decision"],
+            kwargs["standard_logging_object"]["metadata"]["routing_decision"],
+        )
+
+
+@pytest.mark.usefixtures("drain_logging_worker", "isolate_litellm_state")
+@pytest.mark.asyncio
+@_LOGGER_OPT_OUTS
+@pytest.mark.parametrize(
+    ("reply", "outcome"),
+    [
+        pytest.param("answer", nullcontext(), id="success"),
+        pytest.param("litellm.InternalServerError", pytest.raises(litellm.InternalServerError), id="failure"),
+    ],
+)
+async def test_only_the_opted_out_callback_loses_the_prompt_quoted_by_an_auto_router(
+    reply: str, outcome: AbstractContextManager[object], opt_out: dict[str, bool], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    opted_out: Final = _RoutingDecisionRecorder(**opt_out)
+    next_logger: Final = _RoutingDecisionRecorder()
+    monkeypatch.setattr(litellm, "callbacks", [opted_out, next_logger])
+    router: Final = litellm.Router(
+        model_list=[
+            {
+                "model_name": "smart",
+                "litellm_params": {
+                    "model": "auto_router/complexity_router",
+                    "complexity_router_config": {
+                        "tiers": {"SIMPLE": ["large"], "REASONING": ["large"]},
+                        "session_affinity": False,
+                        "keyword_tier_rules": [{"keywords": [SECRET], "tier": "REASONING"}],
+                    },
+                },
+            },
+            {
+                "model_name": "large",
+                "litellm_params": {"model": "openai/gpt-4o", "api_key": "k", "mock_response": reply},
+            },
+        ],
+        num_retries=0,
+    )
+
+    with outcome:
+        await router.acompletion(model="smart", messages=[{"role": "user", "content": f"explain {SECRET}"}])
+    redacted: Final = await opted_out.logged_decisions()
+    as_recorded: Final = await next_logger.logged_decisions()
+
+    assert [decision["cause"] for decision in redacted] == ["literal_keyword_match"] * 2
+    assert SECRET not in str(redacted)
+    assert [decision["matched_keyword"] for decision in as_recorded] == [SECRET] * 2
 
 
 def test_logger_level_redaction_redacts_its_copy_of_the_request_body() -> None:

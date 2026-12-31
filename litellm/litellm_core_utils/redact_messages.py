@@ -40,6 +40,7 @@ from litellm.litellm_core_utils.core_helpers import (
     attribute_or_none,
     get_metadata_variable_name_from_kwargs,
     has_attributes,
+    without,
 )
 from litellm.litellm_core_utils.hidden_params import get_hidden_params, set_hidden_param
 from litellm.litellm_core_utils.served_output_texts import SERVED_OUTPUT_TEXTS_KEY, keeps_original_output
@@ -54,6 +55,7 @@ from litellm.types.llms.vertex_ai import VERTEX_AI_PROVIDER_METADATA_FIELDS
 from litellm.types.router import BaselineRouteStamp
 from litellm.types.utils import (
     PROMPT_CARRYING_GUARDRAIL_FIELDS,
+    PROMPT_QUOTING_ROUTING_DECISION_FIELDS,
     CallTypes,
     StandardCallbackDynamicParams,
     StandardLoggingHiddenParams,
@@ -1309,6 +1311,9 @@ def _redact_standard_logging_object(
     )
     if recovered_errors is not None and redact_shared_fields:
         standard_logging_object["recovered_provider_errors"] = recovered_errors
+    logged_metadata: Final = _as_mapping(standard_logging_object.get("metadata"))
+    if logged_metadata is not None:
+        standard_logging_object["metadata"] = _without_quoted_prompt(logged_metadata)
     metadata: Final = _as_mapping(standard_logging_object.get("metadata")) or {}
     hides_mcp_tool_call: Final = redact_shared_fields and not keep_mcp_tool_call
     if hides_mcp_tool_call and (mcp_tool_call := redacted_mcp_tool_call_entry(metadata)):
@@ -1377,6 +1382,13 @@ def _redacted_baseline_metadata(metadata: Mapping[str, object]) -> Mapping[str, 
     if not isinstance(route, BaselineRouteStamp):
         return metadata
     return {**metadata, "_autorouter_baseline_route": replace(route, request_parameters=None)}
+
+
+def _without_quoted_prompt(metadata: Mapping[str, object]) -> Mapping[str, object]:
+    decision: Final = _as_mapping(metadata.get("routing_decision"))
+    if decision is None or PROMPT_QUOTING_ROUTING_DECISION_FIELDS.isdisjoint(decision):
+        return metadata
+    return {**metadata, "routing_decision": without(decision, *PROMPT_QUOTING_ROUTING_DECISION_FIELDS)}
 
 
 def _redacted_proxy_server_request(
@@ -1491,7 +1503,8 @@ def redacted_litellm_params(
     params: Mapping[str, object], *, redact_request_body: bool = True, call_type: object = None
 ) -> dict[str, object]:
     """
-    Copy of litellm_params without classifier audit fields or baseline route request parameters.
+    Copy of litellm_params without classifier audit fields, baseline route request parameters, or the prompt text
+    quoted by the routing decision.
     redact_request_body also redacts the request instructions and the nested proxy_server_request body.
     A rerank call_type also redacts the rerank query, documents, and instruction.
     """
@@ -1499,7 +1512,7 @@ def redacted_litellm_params(
     return {
         **(_with_redacted_request_fields(params, call_type) if redact_request_body else params),
         **{
-            key: _redacted_baseline_metadata(value)
+            key: _without_quoted_prompt(_redacted_baseline_metadata(value))
             for key, value in params.items()
             if key in ("metadata", "litellm_metadata") and isinstance(value, Mapping)
         },
