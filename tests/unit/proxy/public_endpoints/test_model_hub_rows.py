@@ -417,14 +417,17 @@ async def test_a_replaced_router_at_the_same_version_shows_on_the_next_read(monk
     assert await _hub_names(monkeypatch, ["*"]) == ("hub-second",)
 
 
-def test_a_dead_router_never_matches_a_new_one_at_the_same_address():
-    first = litellm.Router(model_list=[])
-    dead: Final = weakref.ref(first)
-    del first
+def _a_router_that_is_now_gone() -> weakref.ref[litellm.Router]:
+    dead: Final = weakref.ref(litellm.Router(model_list=[]))
     gc.collect()
+    return dead
+
+
+def test_a_dead_router_never_matches_a_new_one_at_the_same_address():
+    dead: Final = _a_router_that_is_now_gone()
     assert dead() is None
 
-    second = litellm.Router(model_list=[])
+    second: Final = litellm.Router(model_list=[])
     live: Final = model_hub_rows._served_state(second, ()).router
     stale: Final = model_hub_rows._RouterIdentity(router=dead, address=live.address)
 
