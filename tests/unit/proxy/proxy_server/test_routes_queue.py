@@ -666,12 +666,12 @@ def test_an_iap_queued_call_logs_no_litellm_key_sent_under_another_header_name(
     response: Final = client.post(
         "/queue/chat/completions",
         json={"model": "gpt-4", "messages": [{"role": "user", "content": "hi"}]},
-        headers={"x-provider-control": key, "x-safe": "value"},
+        headers={"x-provider-control": key, "x-litellm-trace-id": key, "x-safe": "value"},
     )
     assert response.status_code == 200, response.text
-    logged: Final = logger.requests.get_nowait()["litellm_params"]["proxy_server_request"]["headers"]
-    assert key not in json.dumps(logged)
-    assert logged.get("x-safe") == "value"
+    logged_call: Final = logger.requests.get_nowait()
+    assert key not in json.dumps(logged_call, default=str)
+    assert logged_call["litellm_params"]["proxy_server_request"]["headers"].get("x-safe") == "value"
 
 
 def test_a_queued_call_logs_the_request_body_without_the_caller_provider_key(
