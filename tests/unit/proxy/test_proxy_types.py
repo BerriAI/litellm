@@ -1,13 +1,16 @@
 import asyncio
+import hashlib
 import importlib
 import json
 import socket
 import subprocess
+from typing import Final
 from unittest import mock
 from unittest.mock import AsyncMock, MagicMock, mock_open, patch
 
 import click
 import httpx
+import jwt
 import pytest
 import yaml
 from fastapi import FastAPI
@@ -100,6 +103,61 @@ def test_user_api_key_auth_hashes_authorization_header_form_of_key():
         assert from_header.api_key == baseline.api_key
         assert from_header.token == baseline.token
         assert not from_header.api_key.lower().startswith("bearer")
+
+
+@pytest.mark.parametrize("user_id", ["alice", "jane.doe@example.com"])
+def test_user_api_key_auth_keeps_its_own_users_jwt_session_key_as_api_key_and_token(user_id: str) -> None:
+    from litellm.proxy._types import UserAPIKeyAuth
+
+    session_key: Final = f"jwt-session-{user_id}"
+    rebuilt: Final = UserAPIKeyAuth(user_id=user_id, api_key=session_key)
+
+    assert (rebuilt.api_key, rebuilt.token) == (session_key, session_key)
+
+
+_SIGNED_JWT: Final = jwt.encode({"sub": "alice"}, "a-signing-secret-only-this-test-knows", algorithm="HS256")
+
+
+@pytest.mark.parametrize(
+    ("user_id", "api_key"),
+    [
+        pytest.param("alice", _SIGNED_JWT, id="a_jwt"),
+        pytest.param("alice", f"Bearer {_SIGNED_JWT}", id="a_jwt_in_its_header_form"),
+        pytest.param("bob", "jwt-session-jane.doe@example.com", id="another_users_jwt_session_key"),
+        pytest.param(None, "jwt-session-jane.doe@example.com", id="a_jwt_session_key_and_no_user"),
+        pytest.param(
+            "jane.doe@example.com",
+            "Bearer jwt-session-jane.doe@example.com",
+            id="its_own_jwt_session_key_in_its_header_form",
+        ),
+    ],
+)
+def test_user_api_key_auth_hashes_a_three_part_value_that_is_not_its_own_users_jwt_session_key(
+    user_id: str | None, api_key: str
+) -> None:
+    from litellm.proxy._types import UserAPIKeyAuth
+
+    hashed: Final = "hashed-jwt-" + hashlib.sha256(api_key.removeprefix("Bearer ").encode()).hexdigest()
+    rebuilt: Final = UserAPIKeyAuth(user_id=user_id, api_key=api_key)
+
+    assert (rebuilt.api_key, rebuilt.token) == (hashed, hashed)
+
+
+@pytest.mark.parametrize(
+    "claimed",
+    [
+        pytest.param({"via_trusted_header": True}, id="a_field_custom_auth_or_a_key_row_returns"),
+        pytest.param({"jwt_claims": {"via_trusted_header": True}}, id="a_jwt_claim"),
+        pytest.param({"metadata": {"via_trusted_header": True}}, id="key_metadata"),
+    ],
+)
+def test_input_cannot_mark_a_caller_as_signed_in_by_a_trusted_header(claimed: dict[str, object]) -> None:
+    from litellm.proxy._types import UserAPIKeyAuth
+
+    caller: Final = UserAPIKeyAuth.model_validate({"user_id": "alice", **claimed})
+
+    assert caller.via_trusted_header is False
+    assert "via_trusted_header" not in caller.model_copy(update={"via_trusted_header": True}).model_dump()
 
 
 def test_proxy_exception_str_returns_message():

@@ -62,7 +62,6 @@ if TYPE_CHECKING:
         LLMCallSpanData,
         MCPListToolsSpanData,
         MCPToolCallSpanData,
-        ProxyRequestSpanData,
         ServiceSpanData,
     )
 
@@ -194,11 +193,6 @@ def mcp_list_tools_span_name(data: "MCPListToolsSpanData") -> str:
     return data.method
 
 
-def proxy_request_span_name(data: "ProxyRequestSpanData") -> str:
-    """``"{method} {route}"`` (HTTP semconv)."""
-    return f"{data.http_method} {data.route}".strip()
-
-
 def guardrail_span_name(data: "GuardrailSpanData") -> str:
     return f"execute_guardrail {data.guardrail_name}".strip()
 
@@ -282,6 +276,8 @@ _PRISMA_MODELS: Final[frozenset[str]] = frozenset(
         "LiteLLM_AgentsTable",
         "LiteLLM_AgentRevision",
         "LiteLLM_AgentIdentity",
+        "LiteLLM_ResourceDiscoverySource",
+        "LiteLLM_ResourceDiscoveryInventory",
         "LiteLLM_RetiredAgentIdentity",
         "LiteLLM_RetiredAgent",
         "LiteLLM_VerifiedSubject",
@@ -595,16 +591,6 @@ def service_span_name(data: "ServiceSpanData") -> str:
     if operation is None:
         return f"{data.service_name} {data.call_type or ''}".strip()
     return f"{operation} {data.target}" if data.target else operation
-
-
-def root_roles() -> list[SpanRole]:
-    """Roles with no in-process parent, i.e. they start a new trace (only the
-    instrumentor-owned ``PROXY_REQUEST`` server span today)."""
-    return [role for role, spec in SPAN_REGISTRY.items() if spec.parent is None]
-
-
-def child_roles(parent: SpanRole) -> list[SpanRole]:
-    return [role for role, spec in SPAN_REGISTRY.items() if spec.parent == parent]
 
 
 def validate_registry(

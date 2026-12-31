@@ -465,9 +465,9 @@ async def test_an_anthropic_system_block_is_counted_against_the_context_window(m
 
 
 @pytest.mark.asyncio
-async def test_a_deployment_context_window_is_written_into_the_process_cost_map(make_core: MakeCore) -> None:
-    """Oddity: for a model the catalog does not map, a deployment's declared ``max_input_tokens`` lands on
-    the model's process-wide entry, so it outlives the router and narrows another router's deployment."""
+async def test_a_deployment_context_window_stays_off_an_unmapped_models_process_entry(make_core: MakeCore) -> None:
+    """For a model the catalog does not map, a deployment's declared ``max_input_tokens`` binds its own
+    deployment only, so it never outlives the router to narrow another router's deployment."""
     first: Final = make_core(
         model_list=[deployment("g", "declares-five", model=UNMAPPED_MODEL, model_info={"max_input_tokens": 5})]
     )
@@ -477,8 +477,7 @@ async def test_a_deployment_context_window_is_written_into_the_process_cost_map(
         model_list=[deployment("g", "declares-nothing", model=UNMAPPED_MODEL)],
         enable_pre_call_checks=True,
     )
-    with pytest.raises(litellm.ContextWindowExceededError, match="Max Input Tokens=5"):
-        await other.select("g", messages=LONG)
+    assert await _picked(other, messages=LONG) == {"declares-nothing"}
     other.retire()
 
 

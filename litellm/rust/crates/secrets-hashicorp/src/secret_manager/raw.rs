@@ -133,7 +133,8 @@ impl HashicorpVault {
         let location = self
             .secret_location_with_context(name, &context.operation)
             .map_err(RawOperationError::Local)?;
-        let data = super::write::write_data(value, context).map_err(RawOperationError::Local)?;
+        let data = super::write::write_data(value, context, &self.config.data_key)
+            .map_err(RawOperationError::Local)?;
         let response = self
             .raw_request(
                 &location,

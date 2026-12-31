@@ -17,6 +17,7 @@ from litellm import verbose_logger
 from litellm.caching.dual_cache import DualCache
 from litellm.caching.in_memory_cache import InMemoryCache
 from litellm.constants import DEFAULT_MINIMUM_PROMPT_CACHE_TOKEN_COUNT
+from litellm.cost.shared.ptu import deployment_model_info
 from litellm.integrations.anthropic_cache_control_hook import (
     AllToolParamValues,
     AnthropicCacheControlHook,
@@ -25,7 +26,7 @@ from litellm.integrations.custom_logger import CustomLogger, Span
 from litellm.litellm_core_utils.core_helpers import as_str_mapping
 from litellm.litellm_core_utils.routing_common_utils import deployment_ids_failed_in_request
 from litellm.litellm_core_utils.token_counter import offload_token_count
-from litellm.llms.bedrock.common_utils import bedrock_cache_point_ttl_supported, bedrock_capability_model
+from litellm.llms.bedrock.common_utils import bedrock_route_keeps_prompt_cache_ttl, declared_bedrock_prompt_cache_ttl
 from litellm.responses.litellm_completion_transformation.transformation import (
     RESPONSES_TOOL_TYPES_WITHOUT_CHAT_FORM,
     RESPONSES_WEB_SEARCH_TOOL_TYPES,
@@ -201,11 +202,16 @@ async def _cacheable_deployment_ids(
     return tuple(sorted(deployment_id for deployment_id, minimum in minimums if reached[minimum]))
 
 
-def _deployment_models(healthy_deployments: Sequence[Mapping[str, object]]) -> Iterator[str]:
+def _deployment_models(
+    healthy_deployments: Sequence[Mapping[str, object]],
+) -> tuple[tuple[str, Mapping[str, object] | None], ...]:
     models: Final = (
-        (as_str_mapping(deployment.get("litellm_params")) or {}).get("model") for deployment in healthy_deployments
+        ((as_str_mapping(deployment.get("litellm_params")) or {}).get("model"), deployment.get("model_info"))
+        for deployment in healthy_deployments
     )
-    return (model for model in models if isinstance(model, str) and model)
+    return tuple(
+        (model, as_str_mapping(model_info)) for model, model_info in models if isinstance(model, str) and model
+    )
 
 
 def _get_min_token_count_for_deployments(healthy_deployments: Sequence[Mapping[str, object]]) -> int:
@@ -224,7 +230,7 @@ def _get_min_token_count_for_deployments(healthy_deployments: Sequence[Mapping[s
     losing a cache hit it had earned. The lowest can only cost a lookup that finds nothing.
     """
     return min(
-        (get_prompt_cache_min_tokens(model=model) for model in _deployment_models(healthy_deployments)),
+        (get_prompt_cache_min_tokens(model=model) for model, _ in _deployment_models(healthy_deployments)),
         default=DEFAULT_MINIMUM_PROMPT_CACHE_TOKEN_COUNT,
     )
 
@@ -232,12 +238,18 @@ def _get_min_token_count_for_deployments(healthy_deployments: Sequence[Mapping[s
 def _honors_one_hour_cache_ttl(
     standard_logging_object: StandardLoggingPayload, litellm_params: Mapping[str, object]
 ) -> bool:
-    if standard_logging_object["custom_llm_provider"] == "bedrock":
-        deployment_model: Final = standard_logging_object["model"]
-        capability_model: Final = bedrock_capability_model(
-            deployment_model, get_base_model_from_metadata({"litellm_params": litellm_params})
+    custom_llm_provider: Final = standard_logging_object["custom_llm_provider"]
+    model_info: Final = as_str_mapping(litellm_params.get("model_info")) or deployment_model_info(litellm_params)
+    if custom_llm_provider == "bedrock":
+        return bedrock_route_keeps_prompt_cache_ttl(
+            custom_llm_provider,
+            standard_logging_object["model"],
+            get_base_model_from_metadata({"litellm_params": litellm_params}),
+            model_info,
         )
-        return bedrock_cache_point_ttl_supported(capability_model, deployment_model)
+    declared: Final = declared_bedrock_prompt_cache_ttl(model_info) if custom_llm_provider == "bedrock_mantle" else None
+    if declared is not None:
+        return declared
     model_map_value: Final = standard_logging_object["model_map_information"]["model_map_value"]
     return model_map_value is not None and (model_map_value.get("cache_creation_input_token_cost_above_1hr") or 0) > 0
 
@@ -348,9 +360,11 @@ class PromptCachingDeploymentCheck(CustomLogger):
             ## AUTO PROMPT CACHING - the breakpoints this request will carry are injected inside
             ## `litellm.acompletion`, after a deployment has been picked, so the affinity key has to
             ## be derived from the messages as they will be sent, not as they arrive here.
+            candidate_models: Final = _deployment_models(healthy_deployments)
             affinity_messages: Final = AnthropicCacheControlHook.messages_with_default_injections(
                 messages=prompt_messages,
-                models=_deployment_models(healthy_deployments),
+                models=[model for model, _ in candidate_models],
+                model_infos=[model_info for _, model_info in candidate_models],
                 tools=request_tools,
                 enable_prompt_caching=(
                     request_data.get("enable_prompt_caching") is True if request_data is not None else None

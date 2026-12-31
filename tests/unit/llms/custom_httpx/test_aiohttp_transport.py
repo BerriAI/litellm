@@ -376,6 +376,18 @@ async def test_a_session_timeout_surfaces_as_the_httpx_timeout_of_the_same_phase
 
 
 @pytest.mark.asyncio
+async def test_negative_read_timeout_expires_before_opening_a_session():
+    def unexpected_session() -> aiohttp.ClientSession:
+        pytest.fail("An expired request must not reach the upstream")
+
+    transport: Final = LiteLLMAiohttpTransport(client=unexpected_session)
+    request: Final = httpx.Request("POST", "https://api.example.test/chat", extensions={"timeout": {"read": -1.0}})
+    with pytest.raises(httpx.ReadTimeout) as error:
+        await transport.handle_async_request(request)
+    assert error.value.request is request
+
+
+@pytest.mark.asyncio
 async def test_handle_async_request_uses_env_proxy(monkeypatch):
     """Aiohttp transport should honor HTTP(S)_PROXY env vars"""
     proxy_url = "http://proxy.local:3128"
