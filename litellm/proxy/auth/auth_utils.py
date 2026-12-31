@@ -573,14 +573,23 @@ def _never_reads_aws_fields(litellm_params: Mapping[str, object]) -> bool:
     return provider is not None and provider not in _AWS_CREDENTIAL_READING_OR_FORWARDING_PROVIDERS
 
 
+def _never_reads_oci_fields(litellm_params: Mapping[str, object]) -> bool:
+    provider: Final = _deployment_provider(litellm_params)
+    return provider is not None and provider not in _OCI_READING_OR_FORWARDING_PROVIDERS
+
+
 def _deployment_allows(param: str, request_body_value: object, litellm_params: LiteLLMParamsTypedDict) -> bool:
     return (
-        param == "aws_region_name"
-        and (_leaves_aws_region_to_caller(litellm_params) or _never_reads_aws_fields(litellm_params))
-    ) or _is_param_allowed(
-        param=param,
-        request_body_value=request_body_value,
-        configurable_clientside_auth_params=deployment_clientside_auth_params(litellm_params),
+        (
+            param == "aws_region_name"
+            and (_leaves_aws_region_to_caller(litellm_params) or _never_reads_aws_fields(litellm_params))
+        )
+        or (param in _OCI_FIELDS and _never_reads_oci_fields(litellm_params))
+        or _is_param_allowed(
+            param=param,
+            request_body_value=request_body_value,
+            configurable_clientside_auth_params=deployment_clientside_auth_params(litellm_params),
+        )
     )
 
 
@@ -713,6 +722,13 @@ OCI_DEPLOYMENT_PARAMS: Final[tuple[str, ...]] = (
 )
 _OCI_WIRE_TARGET_KEYS: Final[tuple[str, ...]] = ("compartmentId", "servingMode")
 _OCI_FIELDS: Final[frozenset[str]] = frozenset((*OCI_DEPLOYMENT_PARAMS, *_OCI_WIRE_TARGET_KEYS))
+
+
+def _signs_with_own_oci_key(body: Mapping[str, object]) -> bool:
+    key: Final = body.get("oci_key")
+    return isinstance(key, str) and bool(key)
+
+
 _ROUTES_THAT_NAME_THEIR_VERTEX_TARGET: Final[frozenset[str]] = frozenset(
     ("/vertex_ai/live", "/rag/ingest", "/v1/rag/ingest")
 )
@@ -1277,6 +1293,7 @@ def _check_banned_params(
     defer_model_checks: bool = False,
     defer_s3_buckets: bool = False,
     admits_stored_credential_name: bool = False,
+    signs_with_own_oci_key: bool = False,
 ) -> None:
     """Raise ``ValueError`` if ``body`` carries a banned param without admin opt-in.
 
@@ -1301,6 +1318,8 @@ def _check_banned_params(
         if param not in body:
             continue
         if param in route_owned_params:
+            continue
+        if signs_with_own_oci_key and param in _OCI_FIELDS:
             continue
         if general_settings.get("allow_client_side_credentials") is True:
             # Proxy-wide opt-in: every banned param is permitted, exit
@@ -1616,6 +1635,7 @@ def is_request_body_safe(
             runs_as_batch=runs_as_comma_batch(route, body_skips_batch),
         )
     )
+    root_signs_with_own_oci_key: Final = _signs_with_own_oci_key(root_body)
     _check_banned_params(
         root_body,
         general_settings,
@@ -1627,6 +1647,7 @@ def is_request_body_safe(
         defer_model_checks=defer_model_checks,
         defer_s3_buckets=defer_s3_buckets,
         admits_stored_credential_name=admits_stored_credential_name,
+        signs_with_own_oci_key=root_signs_with_own_oci_key,
     )
     for nested_key in _NESTED_CONFIG_KEYS:
         nested = _coerce_metadata_to_dict(request_body.get(nested_key))
@@ -1641,6 +1662,7 @@ def is_request_body_safe(
                 defer_model_checks=defer_model_checks,
                 defer_s3_buckets=defer_s3_buckets,
                 admits_stored_credential_name=admits_stored_credential_name,
+                signs_with_own_oci_key=root_signs_with_own_oci_key,
             )
     for metadata_key in _NESTED_METADATA_KEYS:
         metadata = _coerce_metadata_to_dict(request_body.get(metadata_key))
@@ -1679,6 +1701,7 @@ def is_request_body_safe(
                 defer_model_checks=defer_model_checks,
                 defer_s3_buckets=defer_s3_buckets,
                 admits_stored_credential_name=admits_stored_credential_name,
+                signs_with_own_oci_key=_signs_with_own_oci_key(target),
             )
             _check_banned_params(
                 _coerce_metadata_to_dict(target.get("extra_body")) or {},
@@ -1690,6 +1713,7 @@ def is_request_body_safe(
                 defer_model_checks=defer_model_checks,
                 defer_s3_buckets=defer_s3_buckets,
                 admits_stored_credential_name=admits_stored_credential_name,
+                signs_with_own_oci_key=_signs_with_own_oci_key(target),
             )
             target_model = target.get("model")
             if isinstance(target_model, str):
@@ -1885,11 +1909,13 @@ def carries_oci_target_field(request_body: Mapping[str, object]) -> bool:
 
 def _iter_carried_deployment_routed_fields(request_body: Mapping[str, object]) -> Iterator[tuple[str, object]]:
     extra_body: Final = _coerce_metadata_to_dict(request_body.get("extra_body")) or {}
+    oci_params: Final = () if _signs_with_own_oci_key(request_body) else OCI_DEPLOYMENT_PARAMS
+    oci_wire_keys: Final = () if _signs_with_own_oci_key(request_body) else _OCI_WIRE_TARGET_KEYS
     for body in (request_body, *_nested_configs(request_body)):
-        for param in (*AWS_CREDENTIAL_AND_REGION_PARAMS, *OCI_DEPLOYMENT_PARAMS):
+        for param in (*AWS_CREDENTIAL_AND_REGION_PARAMS, *oci_params):
             if param in body:
                 yield param, body[param]
-    for key in _OCI_WIRE_TARGET_KEYS:
+    for key in oci_wire_keys:
         if key in extra_body:
             yield key, extra_body[key]
 
