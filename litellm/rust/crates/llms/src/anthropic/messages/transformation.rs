@@ -571,7 +571,9 @@ pub(crate) fn without_unserved_resumption(
     provider: BetaProvider,
 ) -> MessagesRequest {
     let resumption = AnthropicBeta::Resumption20261008;
-    if resumption.on(provider).is_some() && on_loaded_config(&resumption, provider).is_some() {
+    if !carries_resumption(&request.params)
+        || (resumption.on(provider).is_some() && on_loaded_config(&resumption, provider).is_some())
+    {
         return request;
     }
     MessagesRequest {
