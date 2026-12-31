@@ -163,6 +163,7 @@ def chat_stream(
     error: BaseException | None = None,
     fail_after: int | None = None,
     finish: bool = True,
+    finish_reason: str = "stop",
     leading_role_chunk: bool = False,
     model: str = "d1",
     hidden_params: Mapping[str, object] | None = None,
@@ -192,7 +193,7 @@ def chat_stream(
             if error is not None:
                 raise error
             if finish:
-                yield finish_chunk(usage=usage)
+                yield finish_chunk(finish_reason, usage=usage)
 
         async def achunks() -> AsyncIterator[ModelResponseStream]:
             for chunk in items():
