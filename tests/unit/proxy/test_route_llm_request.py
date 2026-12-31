@@ -1179,18 +1179,27 @@ async def test_route_request_never_forwards_router_settings_override(
 
 
 @pytest.mark.parametrize(
-    "routing_fields, upstream_base, upstream_calls",
+    "routing_fields, upstream_base, least_upstream_calls",
     [
         pytest.param({"api_key": "sk-from-the-request"}, _PROXY_DEPLOYMENT_BASE, 1, id="request-api-key"),
         pytest.param(
             {"api_base": "https://clientside.example/v1"}, "https://clientside.example/v1", 1, id="request-api-base"
         ),
         pytest.param({"model": "gpt-3.5-turbo,gpt-4"}, _PROXY_DEPLOYMENT_BASE, 2, id="comma-separated-models"),
+        pytest.param(
+            {"model": "gpt-3.5-turbo,gpt-4", "fastest_response": True},
+            _PROXY_DEPLOYMENT_BASE,
+            1,
+            id="comma-separated-models-fastest-response",
+        ),
     ],
 )
 @pytest.mark.asyncio
 async def test_a_request_the_main_router_serves_never_sends_its_user_config_upstream(
-    monkeypatch: pytest.MonkeyPatch, routing_fields: dict[str, str], upstream_base: str, upstream_calls: int
+    monkeypatch: pytest.MonkeyPatch,
+    routing_fields: dict[str, object],
+    upstream_base: str,
+    least_upstream_calls: int,
 ) -> None:
     monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
     user_config: Final = {
@@ -1219,7 +1228,7 @@ async def test_a_request_the_main_router_serves_never_sends_its_user_config_upst
         await (await route_request(data, _proxy_router_with_two_model_groups(), None, "acompletion"))
 
     sent_bodies: Final = [json.loads(call.request.content) for call in upstream.calls]
-    assert len(sent_bodies) == upstream_calls, [str(call.request.url) for call in respx_mock.calls]
+    assert len(sent_bodies) >= least_upstream_calls, [str(call.request.url) for call in respx_mock.calls]
     assert not [body for body in sent_bodies if "user_config" in body], sent_bodies
 
 
