@@ -1,3 +1,3 @@
-ALTER TABLE "LiteLLM_ArtifactTable" ADD COLUMN "tags" TEXT[] NOT NULL DEFAULT ARRAY[]::TEXT[];
+SET LOCAL lock_timeout = '10s';
 
-CREATE INDEX "LiteLLM_ArtifactTable_tags_idx" ON "LiteLLM_ArtifactTable" USING GIN ("tags");
+ALTER TABLE "LiteLLM_ArtifactTable" ADD COLUMN IF NOT EXISTS "tags" TEXT[] NOT NULL DEFAULT ARRAY[]::TEXT[];
