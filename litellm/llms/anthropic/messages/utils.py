@@ -152,17 +152,30 @@ def _json_array(value: object) -> Sequence[object] | None:
         return None
 
 
+_MAX_REPLACED_REFS: Final = 100
+
+
+@dataclass(frozen=True, slots=True)
+class _SchemaRoot:
+    schema: Mapping[str, object]
+    replacements_left: Iterator[int]
+
+
 def openai_strict_json_schema(schema: object) -> object:
     """New copy of a JSON schema where every object with properties forbids extra keys and requires all of them.
 
     OpenAI strict structured outputs rejects any schema that leaves an object open or a property optional, and any
     annotation next to a ``$ref`` below the root, such as the description the Anthropic SDK writes for a nested model.
-    That ``$ref`` is replaced by the definition it points at, which is what the OpenAI SDK does with one.
+    That ``$ref`` is replaced by the definition it points at, which is what the OpenAI SDK does with one. Definitions
+    that refer to each other through such a ``$ref`` double the copy at every level, so only the first
+    ``_MAX_REPLACED_REFS`` are replaced and the rest are left as sent.
     """
-    return _strict_schema(schema, object_mapping(schema) or {}, frozenset())
+    return _strict_schema(
+        schema, _SchemaRoot(object_mapping(schema) or {}, iter(range(_MAX_REPLACED_REFS))), frozenset()
+    )
 
 
-def _strict_schema(schema: object, root: Mapping[str, object], inlined: frozenset[str]) -> object:
+def _strict_schema(schema: object, root: _SchemaRoot, inlined: frozenset[str]) -> object:
     source: Final = object_mapping(schema)
     if source is None:
         return copy.deepcopy(schema)
@@ -175,16 +188,18 @@ def _strict_schema(schema: object, root: Mapping[str, object], inlined: frozense
     return {**{key: _strict_subschema(key, value, root, inlined) for key, value in source.items()}, **closing}
 
 
-def _strict_nested_schema(schema: object, root: Mapping[str, object], inlined: frozenset[str]) -> object:
+def _strict_nested_schema(schema: object, root: _SchemaRoot, inlined: frozenset[str]) -> object:
     source: Final = object_mapping(schema)
     ref: Final = None if source is None else source.get("$ref")
     if source is None or not isinstance(ref, str) or ref in inlined:
         return _strict_schema(schema, root, inlined)
     annotations: Final = {key: value for key, value in source.items() if key != "$ref"}
-    target: Final = _definition(root, ref) if annotations and _ANNOTATION_KEYWORDS.issuperset(annotations) else None
-    if target is None:
+    target: Final = (
+        _definition(root.schema, ref) if annotations and _ANNOTATION_KEYWORDS.issuperset(annotations) else None
+    )
+    if target is None or next(root.replacements_left, None) is None:
         return _strict_schema(schema, root, inlined)
-    return _strict_schema({**target, **annotations}, root, inlined | {ref})
+    return _strict_nested_schema({**target, **annotations}, root, inlined | {ref})
 
 
 def _definition(root: Mapping[str, object], ref: str) -> Mapping[str, object] | None:
@@ -289,7 +304,7 @@ def _includes_type(schema_type: object, name: str) -> bool:
     return schema_type == name if types is None else name in types
 
 
-def _strict_subschema(key: str, value: object, root: Mapping[str, object], inlined: frozenset[str]) -> object:
+def _strict_subschema(key: str, value: object, root: _SchemaRoot, inlined: frozenset[str]) -> object:
     if key == "items":
         return _strict_nested_schema(value, root, inlined)
     if key == "properties" or key in _SUBSCHEMA_MAP_KEYWORDS:

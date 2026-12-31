@@ -427,6 +427,37 @@ class TestOutputConfigStructuredOutput:
             "strict": True,
         }
 
+    def test_chat_strict_schema_replaces_a_described_ref_to_a_definition_that_is_itself_a_ref(self):
+        schema: Final = {
+            "type": "object",
+            "properties": {"address": {"$ref": "#/$defs/Alias", "description": "Head office"}},
+            "$defs": {"Alias": {"$ref": "#/$defs/Address"}, "Address": {"type": "string"}},
+        }
+        request: Final = _make_request(output_format={"type": "json_schema", "schema": schema})
+        chat, _ = LiteLLMAnthropicMessagesAdapter().translate_anthropic_to_openai(request)
+
+        assert chat["response_format"]["json_schema"]["schema"]["properties"] == {
+            "address": {"type": "string", "description": "Head office"}
+        }
+
+    def test_chat_strict_schema_stops_replacing_described_refs_that_double_at_every_level(self):
+        levels: Final = 16
+        described: Final = [{"$ref": f"#/$defs/L{level + 1}", "description": "next"} for level in range(levels)]
+        defs: Final = {
+            f"L{level}": {"type": "object", "properties": {"a": described[level], "b": described[level]}}
+            for level in range(levels)
+        }
+        schema: Final = {
+            "type": "object",
+            "properties": {"head": {"$ref": "#/$defs/L0", "description": "head"}},
+            "$defs": {**defs, f"L{levels}": {"type": "string"}},
+        }
+        request: Final = _make_request(output_format={"type": "json_schema", "schema": schema})
+        chat, _ = LiteLLMAnthropicMessagesAdapter().translate_anthropic_to_openai(request)
+
+        sent: Final = json.dumps(chat["response_format"]["json_schema"]["schema"])
+        assert len(sent) < 100 * len(json.dumps(schema))
+
     def test_chat_strict_schema_replaces_a_described_ref_to_a_recursive_definition_once(self):
         node: Final = {"type": "object", "properties": {"next": {"$ref": "#/$defs/Node", "description": "Next node"}}}
         schema: Final = {"type": "object", "properties": {"head": {"$ref": "#/$defs/Node"}}, "$defs": {"Node": node}}
