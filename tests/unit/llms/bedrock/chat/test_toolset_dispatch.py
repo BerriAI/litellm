@@ -150,6 +150,15 @@ NOVA_REFUSAL: Final = {
     "message": "The model returned the following errors: Malformed input request: #: extraneous key [tools] is not "
     "permitted, please reformat your input and try again."
 }
+OPUS_4_1_REFUSAL: Final = {
+    "message": "tools.0: Input tag 'computer_toolset_20260801' found using 'type' does not match any of the expected tags"
+}
+GROK_REFUSAL: Final = {
+    "message": "The additional field tools conflicts with an existing field. Remove tools and try again."
+}
+BAD_TOOLSET_CONFIG: Final = {
+    "message": "tools.1.computer_toolset_20260801.configs.screenshot.enabled: Input should be a valid boolean"
+}
 UNRELATED_REFUSAL: Final = {
     "message": "The toolConfig field must be defined when using toolUse and toolResult content blocks."
 }
@@ -164,8 +173,13 @@ def _refusing_once(router: respx.MockRouter, refusal: Mapping[str, object]) -> r
 @ASYNCHRONOUS
 @pytest.mark.parametrize(
     ("model", "refusal"),
-    [(SONNET_4_5, OLDER_CLAUDE_REFUSAL), (UNREADABLE_PROFILE_ARN, NOVA_REFUSAL)],
-    ids=["older-claude", "profile-litellm-cannot-look-up"],
+    [
+        (SONNET_4_5, OLDER_CLAUDE_REFUSAL),
+        (SONNET_4_5, OPUS_4_1_REFUSAL),
+        (UNREADABLE_PROFILE_ARN, NOVA_REFUSAL),
+        (UNREADABLE_PROFILE_ARN, GROK_REFUSAL),
+    ],
+    ids=["older-claude", "unknown-toolset-tag", "extraneous-tools-field", "conflicting-tools-field"],
 )
 def test_toolset_bedrock_refuses_is_dropped_and_sent_again_under_drop_params(
     router: respx.MockRouter, asynchronous: bool, model: str, refusal: Mapping[str, object]
@@ -183,8 +197,12 @@ def test_toolset_bedrock_refuses_is_dropped_and_sent_again_under_drop_params(
 @ASYNCHRONOUS
 @pytest.mark.parametrize(
     ("refusal", "params"),
-    [(OLDER_CLAUDE_REFUSAL, {}), (UNRELATED_REFUSAL, {"drop_params": True})],
-    ids=["without-drop-params", "refusal-not-about-the-toolset"],
+    [
+        (OLDER_CLAUDE_REFUSAL, {}),
+        (UNRELATED_REFUSAL, {"drop_params": True}),
+        (BAD_TOOLSET_CONFIG, {"drop_params": True}),
+    ],
+    ids=["without-drop-params", "refusal-not-about-the-toolset", "bad-config-on-a-model-that-takes-the-toolset"],
 )
 def test_bedrock_refusal_is_answered_as_is_without_drop_params_or_when_it_is_not_about_the_toolset(
     router: respx.MockRouter, asynchronous: bool, refusal: Mapping[str, object], params: Mapping[str, object]
@@ -195,3 +213,46 @@ def test_bedrock_refusal_is_answered_as_is_without_drop_params_or_when_it_is_not
         _send(SONNET_4_5, asynchronous=asynchronous, **params)
 
     assert runtime.call_count == 1
+
+
+def test_resend_rebuilds_the_params_the_refused_attempt_used_up(router: respx.MockRouter) -> None:
+    gateway: Final = router.post(host="converse-gateway.example").mock(
+        side_effect=[
+            httpx.Response(400, json=OLDER_CLAUDE_REFUSAL),
+            httpx.Response(
+                200,
+                json={
+                    **CONVERSE_ANSWER,
+                    "output": {
+                        "message": {
+                            "role": "assistant",
+                            "content": [
+                                {"toolUse": {"toolUseId": "t1", "name": "json_tool_call", "input": {"city": "Paris"}}}
+                            ],
+                        }
+                    },
+                    "stopReason": "tool_use",
+                },
+            ),
+        ]
+    )
+
+    response: Final = litellm.completion(
+        model=f"bedrock/converse_like/{SONNET_4_5}",
+        api_base="https://converse-gateway.example/model",
+        api_key="gateway-key",
+        messages=[{"role": "user", "content": "Which city is the capital of France?"}],
+        tools=[COMPUTER_TOOLSET],
+        response_format={
+            "type": "json_schema",
+            "json_schema": {
+                "name": "city",
+                "schema": {"type": "object", "properties": {"city": {"type": "string"}}, "required": ["city"]},
+            },
+        },
+        drop_params=True,
+    )
+
+    assert gateway.call_count == 2
+    assert json.loads(response.choices[0].message.content) == {"city": "Paris"}
+    assert not response.choices[0].message.tool_calls

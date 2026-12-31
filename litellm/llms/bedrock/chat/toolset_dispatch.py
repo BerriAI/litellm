@@ -2,7 +2,13 @@ from collections.abc import Callable, Coroutine, Mapping
 from dataclasses import replace
 from typing import Final
 
-from litellm.litellm_core_utils.core_helpers import as_object_sequence, as_str_mapping, drops_unsupported_params
+from litellm._logging import verbose_logger
+from litellm.litellm_core_utils.core_helpers import (
+    as_object_sequence,
+    as_str_mapping,
+    drops_unsupported_params,
+    single_log_line,
+)
 from litellm.litellm_core_utils.tool_fields import (
     claude_toolset_type,
     declared_tool_name,
@@ -15,10 +21,20 @@ from litellm.llms.bedrock.chat.profile_thinking_retry import (
     converse_profile_without_base_model,
     profile_lookup_params,
 )
-from litellm.llms.bedrock.common_utils import BedrockError, BedrockModelInfo, split_bedrock_region_path
+from litellm.llms.bedrock.common_utils import (
+    BedrockError,
+    BedrockModelInfo,
+    deployment_model_info,
+    split_bedrock_region_path,
+)
 from litellm.types.completion import CompletionDispatchContext
 
 _BEDROCK_TOOLS_FIELD_REFUSALS: Final = ("extraneous key [tools]", "additional field tools conflicts")
+_CLAUDE_TOOLSET_TYPE_REFUSALS: Final = ("does not support tool types", "does not match any of the expected tags")
+TOOLSET_REFUSAL_RESEND_WARNING: Final = (
+    "Bedrock refused the Claude toolset(s) %s for model=%s, so the request is sent again without them "
+    "(drop_params=True): %s"
+)
 
 
 def complete_with_claude_toolsets_checked(
@@ -32,10 +48,11 @@ def complete_with_claude_toolsets_checked(
         return _acomplete(ctx, attempt, profile)
     fronted_model: Final = None if profile is None else model_behind_profile(profile, profile_lookup_params(ctx))
     checked: Final = _without_claude_toolsets_off_claude(ctx, fronted_model)
+    unsent: Final = replace(checked, litellm_params=dict(checked.litellm_params))
     try:
         return attempt(checked)
     except BedrockError as error:
-        retry: Final = _without_refused_toolsets(checked, error)
+        retry: Final = _without_refused_toolsets(unsent, error)
         if retry is None:
             raise
     return attempt(retry)
@@ -46,10 +63,11 @@ async def _acomplete(
 ) -> NativeOutputResponse:
     fronted_model: Final = None if profile is None else await amodel_behind_profile(profile, profile_lookup_params(ctx))
     checked: Final = _without_claude_toolsets_off_claude(ctx, fronted_model)
+    unsent: Final = replace(checked, litellm_params=dict(checked.litellm_params))
     try:
         return await _settled(attempt(checked))
     except BedrockError as error:
-        retry: Final = _without_refused_toolsets(checked, error)
+        retry: Final = _without_refused_toolsets(unsent, error)
         if retry is None:
             raise
     return await _settled(attempt(retry))
@@ -68,14 +86,39 @@ def _claude_toolset_types(params: Mapping[str, object]) -> frozenset[str]:
 def _refuses_a_toolset(error: BedrockError, toolset_types: frozenset[str]) -> bool:
     if error.status_code != 400 or error.status_code_is_synthesized:
         return False
-    return any(refusal in error.message for refusal in (*toolset_types, *_BEDROCK_TOOLS_FIELD_REFUSALS))
+    names_a_sent_toolset: Final = any(tool_type in error.message for tool_type in toolset_types)
+    return any(refusal in error.message for refusal in _BEDROCK_TOOLS_FIELD_REFUSALS) or (
+        names_a_sent_toolset and any(refusal in error.message for refusal in _CLAUDE_TOOLSET_TYPE_REFUSALS)
+    )
 
 
-def _without_refused_toolsets(ctx: CompletionDispatchContext, error: BedrockError) -> CompletionDispatchContext | None:
-    toolset_types: Final = _claude_toolset_types(ctx.optional_params)
-    if not toolset_types or not drops_unsupported_params(ctx.litellm_params.get("drop_params")):
+def _without_refused_toolsets(
+    unsent: CompletionDispatchContext, error: BedrockError
+) -> CompletionDispatchContext | None:
+    params: Final = unsent.optional_params_for_model_info(deployment_model_info(unsent.litellm_params))
+    toolset_types: Final = _claude_toolset_types(params)
+    if not toolset_types or not drops_unsupported_params(unsent.litellm_params.get("drop_params")):
         return None
-    return _without_claude_toolsets(ctx, ctx.model) if _refuses_a_toolset(error, toolset_types) else None
+    if not _refuses_a_toolset(error, toolset_types):
+        return None
+    verbose_logger.warning(
+        TOOLSET_REFUSAL_RESEND_WARNING,
+        ", ".join(sorted(toolset_types)),
+        single_log_line(unsent.model),
+        single_log_line(error.message)[:500],
+    )
+    kept_tools: Final = tuple(
+        tool for tool in as_object_sequence(params.get("tools")) or () if claude_toolset_type(tool) is None
+    )
+    checked: Final = _params_keeping(kept_tools)
+    fresh: Final = checked(params)
+
+    def remap(model_info: Mapping[str, object] | None, /, *, profile_model: str | None = None) -> Mapping[str, object]:
+        return checked(unsent.optional_params_for_model_info(model_info, profile_model=profile_model))
+
+    return replace(
+        unsent, optional_params=fresh, unnarrowed_optional_params=dict(fresh), optional_params_for_model_info=remap
+    )
 
 
 def _names_a_kept_tool(tool_choice: object, kept_names: frozenset[str]) -> bool:
