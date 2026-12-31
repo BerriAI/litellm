@@ -452,6 +452,7 @@ from litellm.proxy.policy_engine.response_retrieval import attach_post_call_pipe
 from litellm.types.litellm_params import STREAM_USAGE_INJECTED_FIELD
 from litellm.types.utils import (
     CallTypes,
+    CallTypesLiteral,
     Choices,
     ImageResponse,
     LLMResponseTypes,
@@ -1104,11 +1105,20 @@ def _total_timeout_expired() -> bool:
     return deadline is not None and deadline.expired()
 
 
-async def _cost_a_call_answered_past_its_total_timeout(
+def _answered_without_a_stream(llm_call: "asyncio.Task[object]") -> bool:
+    return (
+        llm_call.done()
+        and not llm_call.cancelled()
+        and llm_call.exception() is None
+        and not isinstance(_unwrapped_stream(llm_call.result()), (AsyncIterator, Iterator))
+    )
+
+
+async def _cost_a_call_answered_before_the_request_failed(
     llm_call: "asyncio.Task[object]", logging_obj: LiteLLMLoggingObj
 ) -> None:
-    """The provider answered but the request ran out of time after it (a slower moderation check): the
-    failure it is logged as still carries what the provider charged."""
+    """The provider answered but the request failed after it (it ran out of time on a slower moderation check,
+    or a during_call guardrail blocked it): the failure it is logged as still carries what the provider charged."""
     if not llm_call.done() or llm_call.cancelled() or llm_call.exception() is not None:
         return
     response: Final = llm_call.result()
@@ -3308,7 +3318,7 @@ async def await_llm_call_cancelling_on_disconnect(
         monitor.cancel()
 
 
-async def await_llm_call_beside_during_call_hook(
+async def _await_llm_call_beside_during_call_hook(
     request: Request,
     during_call: Coroutine[object, object, object],
     start_llm_call: Callable[[], Awaitable["asyncio.Task[object]"]],
@@ -3329,12 +3339,13 @@ async def await_llm_call_beside_during_call_hook(
                 )
             except BaseException as error:
                 try:
-                    if (
-                        isinstance(error, asyncio.CancelledError)
-                        and _total_timeout_expired()
-                        and logging_obj is not None
-                    ):
-                        await _cost_a_call_answered_past_its_total_timeout(llm_call_task, logging_obj)
+                    owes_the_answer: Final = (
+                        _total_timeout_expired()
+                        if isinstance(error, asyncio.CancelledError)
+                        else _answered_without_a_stream(llm_call_task)
+                    )
+                    if owes_the_answer and logging_obj is not None:
+                        await _cost_a_call_answered_before_the_request_failed(llm_call_task, logging_obj)
                 finally:
                     _close_completed_llm_stream_in_background(llm_call_task)
                 raise
@@ -3347,6 +3358,32 @@ async def await_llm_call_beside_during_call_hook(
         await _cancel_pending_gather_tasks((during_call_task,))
         del during_call_task
     return responses[1]
+
+
+async def route_beside_during_call_guardrails(
+    request: Request,
+    route: Callable[[], Awaitable[Awaitable[object]]],
+    during_call_request: Mapping[str, object],
+    *,
+    call_type: CallTypesLiteral,
+    user_api_key_dict: UserAPIKeyAuth,
+    proxy_logging_obj: ProxyLogging,
+    logging_obj: LiteLLMLoggingObj | None,
+    watch_disconnect: bool,
+) -> object:
+    async def start_llm_call() -> "asyncio.Task[object]":
+        return asyncio.ensure_future(await route())
+
+    with ProxyBaseLLMRequestProcessing.success_logging_held_until_answered(logging_obj, hold=True):
+        return await _await_llm_call_beside_during_call_hook(
+            request,
+            proxy_logging_obj.during_call_hook(
+                data={**during_call_request}, user_api_key_dict=user_api_key_dict, call_type=call_type
+            ),
+            start_llm_call,
+            watch_disconnect=watch_disconnect,
+            logging_obj=logging_obj,
+        )
 
 
 def _timing_values(
@@ -4936,7 +4973,7 @@ class ProxyBaseLLMRequestProcessing:
                     except BaseException as error:
                         try:
                             if isinstance(error, asyncio.CancelledError) and _total_timeout_expired():
-                                await _cost_a_call_answered_past_its_total_timeout(llm_call_task, logging_obj)
+                                await _cost_a_call_answered_before_the_request_failed(llm_call_task, logging_obj)
                         finally:
                             _close_completed_llm_stream_in_background(llm_call_task)
                         raise

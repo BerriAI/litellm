@@ -631,6 +631,7 @@ from litellm.proxy.common_request_processing import (  # noqa: F401, RUF100  # l
     refuse_s3_media_the_key_may_not_read,
     resolve_litellm_call_id,
     resolve_per_request_model_group_alias,
+    route_beside_during_call_guardrails,
     saved_router_weights,
     should_return_raw_model_name,
     sse_error_payload,
@@ -15531,17 +15532,29 @@ async def moderations(
         data = await proxy_logging_obj.pre_call_hook(
             user_api_key_dict=user_api_key_dict, data=data, call_type="moderation"
         )
-
-        time.time()
+        logging_obj, data = litellm.utils.function_setup(  # rebind-ok: the except block logs this request data
+            original_function=CallTypes.amoderation.value,
+            rules_obj=litellm.utils.Rules(),
+            start_time=datetime.now(),  # noqa: DTZ005  # Logging subtracts it from naive end times
+            **data,  # pyright: ignore[reportArgumentType]  # the request body is the call's untyped kwargs
+        )
+        data["litellm_logging_obj"] = logging_obj
 
         ## ROUTE TO CORRECT ENDPOINT ##
-        llm_call: Final = await route_request(
-            data=data,
-            route_type="amoderation",
-            llm_router=llm_router,
-            user_model=user_model,
+        response: Final = _UNTYPED_VALUE.validate_python(
+            await route_beside_during_call_guardrails(
+                request,
+                partial(
+                    route_request, data=data, route_type="amoderation", llm_router=llm_router, user_model=user_model
+                ),
+                data,
+                call_type="moderation",
+                user_api_key_dict=user_api_key_dict,
+                proxy_logging_obj=proxy_logging_obj,
+                logging_obj=logging_obj,
+                watch_disconnect=False,
+            )
         )
-        response: Final = _UNTYPED_VALUE.validate_python(await llm_call)
 
         ### ALERTING ###
         asyncio.create_task(proxy_logging_obj.update_request_status(litellm_call_id=litellm_call_id, status="success"))
@@ -15702,15 +15715,27 @@ async def audio_speech(
         data = await proxy_logging_obj.pre_call_hook(
             user_api_key_dict=user_api_key_dict, data=data, call_type="aspeech"
         )
+        logging_obj, data = litellm.utils.function_setup(  # rebind-ok: the except block logs this request data
+            original_function=CallTypes.aspeech.value,
+            rules_obj=litellm.utils.Rules(),
+            start_time=datetime.now(),  # noqa: DTZ005  # Logging subtracts it from naive end times
+            **data,  # pyright: ignore[reportArgumentType]  # the request body is the call's untyped kwargs
+        )
+        data["litellm_logging_obj"] = logging_obj
 
         ## ROUTE TO CORRECT ENDPOINT ##
-        llm_call: Final = await route_request(
-            data=data,
-            route_type="aspeech",
-            llm_router=llm_router,
-            user_model=user_model,
+        response: Final = _UNTYPED_VALUE.validate_python(
+            await route_beside_during_call_guardrails(
+                request,
+                partial(route_request, data=data, route_type="aspeech", llm_router=llm_router, user_model=user_model),
+                data,
+                call_type="aspeech",
+                user_api_key_dict=user_api_key_dict,
+                proxy_logging_obj=proxy_logging_obj,
+                logging_obj=logging_obj,
+                watch_disconnect=False,
+            )
         )
-        response: Final = _UNTYPED_VALUE.validate_python(await llm_call)
         audio: Final = cast(  # cast-ok: the speech routes return this, and every path below releases it as such
             HttpxBinaryResponseContent, response
         )
@@ -15923,15 +15948,33 @@ async def audio_transcriptions(
                 data=data,
                 call_type="transcription",
             )
+            logging_obj, data = litellm.utils.function_setup(  # rebind-ok: the except block logs this request data
+                original_function=CallTypes.atranscription.value,
+                rules_obj=litellm.utils.Rules(),
+                start_time=datetime.now(),  # noqa: DTZ005  # Logging subtracts it from naive end times
+                **data,  # pyright: ignore[reportArgumentType]  # the request body is the call's untyped kwargs
+            )
+            data["litellm_logging_obj"] = logging_obj
 
             ## ROUTE TO CORRECT ENDPOINT ##
-            llm_call: Final = await route_request(
-                data=data,
-                route_type="atranscription",
-                llm_router=llm_router,
-                user_model=user_model,
+            response: Final = _UNTYPED_VALUE.validate_python(
+                await route_beside_during_call_guardrails(
+                    request,
+                    partial(
+                        route_request,
+                        data=data,
+                        route_type="atranscription",
+                        llm_router=llm_router,
+                        user_model=user_model,
+                    ),
+                    data,
+                    call_type="transcription",
+                    user_api_key_dict=user_api_key_dict,
+                    proxy_logging_obj=proxy_logging_obj,
+                    logging_obj=logging_obj,
+                    watch_disconnect=False,
+                )
             )
-            response: Final = _UNTYPED_VALUE.validate_python(await llm_call)
         except Exception as e:
             raise e
         finally:

@@ -1921,7 +1921,7 @@ class _BlockAfterTheProviderAnswersGuardrail(CustomGuardrail):
         raise HTTPException(status_code=400, detail={"error": "slow-during-block blocked the prompt"})
 
 
-def test_a_during_call_block_after_the_provider_answered_writes_one_failed_image_generation_spend_row(
+def test_a_during_call_block_after_the_provider_answered_bills_the_image_once_as_a_failure(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     from unittest.mock import AsyncMock, MagicMock
@@ -1932,6 +1932,7 @@ def test_a_during_call_block_after_the_provider_answered_writes_one_failed_image
     spend_writer: Final = MagicMock(update_database=AsyncMock())
     outcomes: Final = _ImageOutcomeLogger()
     client, handler = _image_generation_client(monkeypatch, UserAPIKeyAuth(api_key="sk-test"))
+    handler.served_cost = 0.04
     monkeypatch.setattr(
         litellm,
         "callbacks",
@@ -1949,14 +1950,85 @@ def test_a_during_call_block_after_the_provider_answered_writes_one_failed_image
         ProxyLogging._callback_capabilities_cache.clear()
 
     assert (response.status_code, handler.calls) == (400, ["working"]), response.text
-    assert outcomes.events.empty(), outcomes.events.get_nowait()
-    statuses: Final = [
-        get_logging_payload(
-            kwargs=call.kwargs["kwargs"],
-            response_obj=call.kwargs["completion_response"],
-            start_time=call.kwargs["start_time"],
-            end_time=call.kwargs["end_time"],
-        )["status"]
+    logged: Final = [outcomes.events.get_nowait() for _ in range(outcomes.events.qsize())]
+    assert [isinstance(outcome, Exception) for _, _, outcome in logged] == [True], logged
+    rows: Final = [
+        (
+            get_logging_payload(
+                kwargs=call.kwargs["kwargs"],
+                response_obj=call.kwargs["completion_response"],
+                start_time=call.kwargs["start_time"],
+                end_time=call.kwargs["end_time"],
+            )["status"],
+            call.kwargs["response_cost"],
+        )
         for call in spend_writer.update_database.call_args_list
     ]
-    assert statuses == ["failure"]
+    assert rows == [("failure", 0.04)]
+
+
+def test_a_during_call_block_of_a_streamed_request_the_provider_answered_whole_logs_no_success(
+    monkeypatch: pytest.MonkeyPatch, respx_mock: respx.MockRouter
+) -> None:
+    outcomes: Final = _ImageOutcomeLogger()
+    try:
+        with _streaming_image_client(monkeypatch, respx_mock, "generation") as client:
+            upstream: Final = respx_mock.post("https://openai.test/v1/images/generations").mock(
+                return_value=httpx.Response(200, json={"created": 1, "data": [{"b64_json": _STREAMED_IMAGE}]})
+            )
+            monkeypatch.setattr(
+                litellm, "callbacks", [outcomes, _BlockAfterTheProviderAnswersGuardrail(lambda: upstream.called)]
+            )
+            response: Final = client.post(
+                "/v1/images/generations",
+                json={"model": "image-model", "prompt": "draw a tree", "stream": True, "partial_images": 1},
+            )
+            time.sleep(1)
+    finally:
+        ProxyLogging._callback_capabilities_cache.clear()
+
+    assert (response.status_code, _STREAMED_IMAGE in response.text) == (400, False), response.text
+    logged: Final = [outcomes.events.get_nowait() for _ in range(outcomes.events.qsize())]
+    assert [isinstance(outcome, Exception) for _, _, outcome in logged] == [True], logged
+
+
+def _bedrock_blocking_zebracorns(request: httpx.Request) -> httpx.Response:
+    texts: Final = [block["text"]["text"] for block in meteorjson.loads(request.content)["content"]]
+    if not any("zebracorn" in text for text in texts):
+        return httpx.Response(200, json={"action": "NONE", "outputs": [], "assessments": []})
+    return httpx.Response(
+        200,
+        json={
+            "action": "GUARDRAIL_INTERVENED",
+            "outputs": [{"text": "Sorry, that prompt is blocked."}],
+            "assessments": [{"topicPolicy": {"topics": [{"name": "zebracorns", "type": "DENY", "action": "BLOCKED"}]}}],
+        },
+    )
+
+
+@pytest.mark.parametrize(("prompt", "status_code"), (("a zebracorn in a field", 400), ("a zebra in a field", 200)))
+def test_a_during_call_bedrock_guardrail_decides_whether_an_image_generation_is_answered(
+    monkeypatch: pytest.MonkeyPatch, respx_mock: respx.MockRouter, prompt: str, status_code: int
+) -> None:
+    bedrock: Final = BedrockGuardrail(
+        guardrail_name="bedrock-during",
+        guardrailIdentifier="test-guardrail",
+        guardrailVersion="DRAFT",
+        aws_access_key_id="test-access-key",
+        aws_secret_access_key="test-secret-key",
+        aws_region_name="us-east-1",
+        async_handler=AsyncHTTPHandler(transport=httpx.MockTransport(_bedrock_blocking_zebracorns)),
+        default_on=True,
+        event_hook=GuardrailEventHooks.during_call,
+    )
+    monkeypatch.setattr(litellm, "callbacks", [bedrock])
+    try:
+        with _streaming_image_client(monkeypatch, respx_mock, "generation") as client:
+            respx_mock.post("https://openai.test/v1/images/generations").mock(
+                return_value=httpx.Response(200, json={"created": 1, "data": [{"b64_json": _STREAMED_IMAGE}]})
+            )
+            response: Final = client.post("/v1/images/generations", json={"model": "image-model", "prompt": prompt})
+    finally:
+        ProxyLogging._callback_capabilities_cache.clear()
+
+    assert (response.status_code, _STREAMED_IMAGE in response.text) == (status_code, status_code == 200), response.text

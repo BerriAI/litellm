@@ -69,6 +69,7 @@ def patched_speech(monkeypatch, request):
         "proxy_logging_obj",
         MagicMock(
             pre_call_hook=AsyncMock(side_effect=lambda **kw: kw["data"]),
+            during_call_hook=AsyncMock(side_effect=lambda **kw: kw["data"]),
             post_call_failure_hook=AsyncMock(),
             post_call_response_headers_hook=AsyncMock(return_value={}),
             update_request_status=AsyncMock(),
@@ -105,6 +106,7 @@ def patched_speech_error(monkeypatch):
         "proxy_logging_obj",
         MagicMock(
             pre_call_hook=AsyncMock(side_effect=lambda **kw: kw["data"]),
+            during_call_hook=AsyncMock(side_effect=lambda **kw: kw["data"]),
             post_call_failure_hook=AsyncMock(),
             post_call_response_headers_hook=AsyncMock(return_value={}),
             update_request_status=AsyncMock(),
@@ -151,6 +153,7 @@ def patched_transcription(monkeypatch):
         "proxy_logging_obj",
         MagicMock(
             pre_call_hook=AsyncMock(side_effect=lambda **kw: kw["data"]),
+            during_call_hook=AsyncMock(side_effect=lambda **kw: kw["data"]),
             post_call_failure_hook=AsyncMock(),
             post_call_response_headers_hook=AsyncMock(return_value={}),
             update_request_status=AsyncMock(),
@@ -863,6 +866,7 @@ def _route_speech_to(
         "proxy_logging_obj",
         MagicMock(
             pre_call_hook=AsyncMock(side_effect=lambda **kw: kw["data"]),
+            during_call_hook=AsyncMock(side_effect=lambda **kw: kw["data"]),
             post_call_failure_hook=failure_hook,
             post_call_response_headers_hook=response_headers_hook or AsyncMock(return_value={}),
             update_request_status=AsyncMock(),
@@ -1787,3 +1791,61 @@ def test_a_provider_rejection_logs_the_audio_endpoint_call_type(
         response: Final = send(client)
     assert response.status_code == 400, response.text
     assert failed_spend_row() == ("failure", call_type)
+
+
+class _BlocksADuringCallWord(CustomGuardrail):
+    def __init__(self) -> None:
+        super().__init__(guardrail_name="during-block-word", default_on=True, event_hook=GuardrailEventHooks.during_call)
+
+    async def async_moderation_hook(  # pyright: ignore[reportIncompatibleMethodOverride]  # test double takes only what it reads
+        self, data: Mapping[str, object], **_: object
+    ) -> None:
+        if "zebracorn" in f"{data.get('input')} {data.get('prompt')}":
+            raise HTTPException(status_code=400, detail={"error": "during-block-word blocked the request"})
+
+
+@pytest.mark.parametrize(("text", "status_code"), (("say zebracorn", 400), ("say zebra", 200)))
+def test_a_during_call_guardrail_decides_whether_speech_is_answered(
+    client: TestClient,
+    auth_as: Callable[..., AbstractContextManager[None]],
+    patched_speech: None,
+    monkeypatch: pytest.MonkeyPatch,
+    text: str,
+    status_code: int,
+) -> None:
+    monkeypatch.setattr(proxy_server, "proxy_logging_obj", ProxyLogging(user_api_key_cache=MagicMock()))
+    monkeypatch.setattr(litellm, "callbacks", [_BlocksADuringCallWord()])
+    try:
+        with auth_as():
+            response: Final = client.post("/v1/audio/speech", json={"model": "tts-1", "input": text, "voice": "alloy"})
+    finally:
+        ProxyLogging._callback_capabilities_cache.clear()
+
+    assert response.status_code == status_code, response.text
+    assert status_code == 200 or "during-block-word blocked the request" in response.text
+
+
+@pytest.mark.parametrize(("prompt", "status_code"), (("spell zebracorn", 400), ("spell zebra", 200)))
+def test_a_during_call_guardrail_decides_whether_a_transcription_is_answered(
+    client: TestClient,
+    auth_as: Callable[..., AbstractContextManager[None]],
+    patched_transcription: None,
+    monkeypatch: pytest.MonkeyPatch,
+    prompt: str,
+    status_code: int,
+) -> None:
+    _transcription_form_with(monkeypatch, {"prompt": prompt})
+    monkeypatch.setattr(proxy_server, "proxy_logging_obj", ProxyLogging(user_api_key_cache=MagicMock()))
+    monkeypatch.setattr(litellm, "callbacks", [_BlocksADuringCallWord()])
+    try:
+        with auth_as():
+            response: Final = client.post(
+                "/v1/audio/transcriptions",
+                files={"file": ("audio.mp3", b"\x00\x01\x02", "audio/mpeg")},
+                data={"model": "whisper-1", "prompt": prompt},
+            )
+    finally:
+        ProxyLogging._callback_capabilities_cache.clear()
+
+    assert response.status_code == status_code, response.text
+    assert status_code == 200 or "during-block-word blocked the request" in response.text

@@ -3,6 +3,7 @@
 import asyncio
 from collections.abc import Mapping
 from datetime import datetime
+from functools import partial
 from typing import Final
 
 from fastapi import APIRouter, Depends, HTTPException, Request, Response, status
@@ -13,9 +14,9 @@ from litellm.proxy._types import *
 from litellm.proxy.auth.user_api_key_auth import user_api_key_auth
 from litellm.proxy.common_request_processing import (
     ProxyBaseLLMRequestProcessing,
-    await_llm_call_beside_during_call_hook,
     log_llm_api_exception,
     resolve_litellm_call_id,
+    route_beside_during_call_guardrails,
 )
 from litellm.proxy.common_utils.http_parsing_utils import read_json_route_object
 from litellm.proxy.common_utils.meteorjson_response import MeteorJSONResponse
@@ -96,27 +97,19 @@ async def rerank(
         )
         data["litellm_logging_obj"] = logging_obj
 
-        async def start_llm_call() -> "asyncio.Task[object]":
-            llm_call: Final = await route_request(
-                data=data,
-                route_type="arerank",
-                llm_router=llm_router,
-                user_model=user_model,
-            )
-            return asyncio.ensure_future(llm_call)
-
-        request_fields: Final = _REQUEST_FIELDS.validate_python(data)
-        with ProxyBaseLLMRequestProcessing.success_logging_held_until_answered(logging_obj, hold=True):
-            answered: Final = await await_llm_call_beside_during_call_hook(
+        ## ROUTE TO CORRECT ENDPOINT ##
+        response: Final = _DECODED_JSON.validate_python(
+            await route_beside_during_call_guardrails(
                 request,
-                proxy_logging_obj.during_call_hook(
-                    data={**request_fields}, user_api_key_dict=user_api_key_dict, call_type="rerank"
-                ),
-                start_llm_call,
-                watch_disconnect=cancel_on_disconnect,
+                partial(route_request, data=data, route_type="arerank", llm_router=llm_router, user_model=user_model),
+                _REQUEST_FIELDS.validate_python(data),
+                call_type="rerank",
+                user_api_key_dict=user_api_key_dict,
+                proxy_logging_obj=proxy_logging_obj,
                 logging_obj=logging_obj,
+                watch_disconnect=cancel_on_disconnect,
             )
-        response: Final = _DECODED_JSON.validate_python(answered)
+        )
 
         ### ALERTING ###
         asyncio.create_task(proxy_logging_obj.update_request_status(litellm_call_id=litellm_call_id, status="success"))

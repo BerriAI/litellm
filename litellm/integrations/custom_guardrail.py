@@ -2218,6 +2218,8 @@ class CustomGuardrail(CustomLogger):
             or call_type == CallTypes.anthropic_messages.value
             or call_type == CallTypes.call_mcp_tool.value
             or call_type == CallTypes.list_mcp_tools.value
+            or call_type == CallTypes.image_generation.value
+            or call_type == CallTypes.aimage_generation.value
         ):
             return data.get("messages")
 
@@ -2241,6 +2243,13 @@ class CustomGuardrail(CustomLogger):
                 member_name=qualified_member_name,
             )
             return cast(list[AllMessageValues], messages)
+
+        if call_type in (CallTypes.rerank.value, CallTypes.arerank.value):
+            from litellm.types.llms.openai import ChatCompletionUserMessage
+
+            fields: Final = cast("Mapping[str, object]", data)  # cast-ok: request bodies are keyed by field name
+            query: Final = fields.get("query")
+            return [ChatCompletionUserMessage(role="user", content=query)] if isinstance(query, str) and query else None
 
         if call_type in (CallTypes.embedding.value, CallTypes.aembedding.value):
             from litellm.llms.openai.embeddings.guardrail_translation.handler import embedding_input_texts
