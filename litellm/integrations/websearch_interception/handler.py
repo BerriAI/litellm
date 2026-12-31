@@ -707,6 +707,7 @@ class WebSearchInterceptionLogger(CustomLogger):
         enabled_providers: list[LlmProviders | str] | None = None,
         search_tool_name: str | None = None,
         max_agentic_loops: int | None = None,
+        live_streaming: bool = True,
     ):
         """
         Args:
@@ -718,6 +719,9 @@ class WebSearchInterceptionLogger(CustomLogger):
             max_agentic_loops: How many rounds of searching one intercepted /v1/messages turn may run.
                               A deployment's own max_agentic_loops overrides it, and chat and
                               Responses use only that one. If None, LiteLLM's default of 3 applies.
+            live_streaming: Whether a streamed /v1/messages turn streams live on providers that serve Messages
+                           natively. When False the turn is answered in full before anything is sent, so a
+                           model failure at any point still reaches the router's fallbacks.
         """
         super().__init__()
         # Convert enum values to strings for comparison
@@ -727,6 +731,7 @@ class WebSearchInterceptionLogger(CustomLogger):
             self.enabled_providers = [p.value if isinstance(p, LlmProviders) else p for p in enabled_providers]
         self.search_tool_name = search_tool_name
         self.max_agentic_loops = self._validated_max_agentic_loops(max_agentic_loops)
+        self.live_streaming: Final = live_streaming
         self._request_has_websearch = False  # Track if current request has web search
 
     def _intercepts(self, custom_llm_provider: str) -> bool:
@@ -1050,11 +1055,14 @@ class WebSearchInterceptionLogger(CustomLogger):
             converted_request if call_type == CallTypes.acompletion else self._with_max_agentic_loops(converted_request)
         )
 
-        if kwargs.get("stream") and not _uses_native_messages_streaming(
-            model=call_kwargs_view["model"],
-            kwargs=converted_kwargs,
-            call_type=call_type,
-            custom_llm_provider=custom_llm_provider,
+        if kwargs.get("stream") and not (
+            self.live_streaming
+            and _uses_native_messages_streaming(
+                model=call_kwargs_view["model"],
+                kwargs=converted_kwargs,
+                call_type=call_type,
+                custom_llm_provider=custom_llm_provider,
+            )
         ):
             verbose_logger.debug("WebSearchInterception: deployment hook converting stream=True to stream=False")
             return as_converted_stream(converted_kwargs, WEBSEARCH_INTERCEPTION_PREFIX)
@@ -1127,6 +1135,7 @@ class WebSearchInterceptionLogger(CustomLogger):
                     enabled_providers: ["bedrock"]
                     search_tool_name: "my-perplexity-search"
                     max_agentic_loops: 5
+                    live_streaming: false
 
             Usage:
                 config = litellm_settings.get("websearch_interception_params", {})
@@ -1154,6 +1163,7 @@ class WebSearchInterceptionLogger(CustomLogger):
             enabled_providers=enabled_providers,
             search_tool_name=search_tool_name,
             max_agentic_loops=max_agentic_loops,
+            live_streaming=config.get("live_streaming") is not False,
         )
 
     @staticmethod
@@ -1265,11 +1275,14 @@ class WebSearchInterceptionLogger(CustomLogger):
         if "tool_choice" in kwargs:
             kwargs["tool_choice"] = self._sync_forced_tool_choice(kwargs.get("tool_choice"), converted_tools)
 
-        if kwargs.get("stream") and not _uses_native_messages_streaming(
-            model=model,
-            kwargs=kwargs,  # pyright: ignore[reportUnknownArgumentType]  # async_pre_request_hook receives untyped dict kwargs
-            call_type=CallTypes.anthropic_messages,
-            custom_llm_provider=custom_llm_provider,
+        if kwargs.get("stream") and not (
+            self.live_streaming
+            and _uses_native_messages_streaming(
+                model=model,
+                kwargs=kwargs,  # pyright: ignore[reportUnknownArgumentType]  # async_pre_request_hook receives untyped dict kwargs
+                call_type=CallTypes.anthropic_messages,
+                custom_llm_provider=custom_llm_provider,
+            )
         ):
             verbose_logger.debug("WebSearchInterception: Converting stream=True to stream=False")
             kwargs["stream"] = False
