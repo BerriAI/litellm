@@ -98,6 +98,24 @@ fn a_shared_context_window_is_read_and_mergeable() {
 }
 
 #[rstest]
+fn ocr_add_on_and_query_fields_page_prices_are_read() {
+    let document = json!({
+        "fallback_generalizations": {"rules": [{"name": "family", "pattern": "^new-", "model_info": {}}]},
+        "Test": {
+            "litellm_provider": "test",
+            "ocr_cost_per_page": 0.01,
+            "ocr_add_on_cost_per_page": 0.006,
+            "ocr_query_fields_cost_per_page": 0.01
+        }
+    });
+    let problems: Vec<String> = Catalog::problems(document.to_string().as_bytes())
+        .iter()
+        .map(report)
+        .collect();
+    assert!(problems.is_empty(), "{problems:#?}");
+}
+
+#[rstest]
 fn a_negative_shared_context_window_is_reported_on_its_row() {
     let problems =
         error_text(json!({"Test": {"litellm_provider": "test", "max_context_tokens": -1}}));

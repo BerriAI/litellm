@@ -304,8 +304,10 @@ fn side_paths_need_python(
     }
     if let Some(Value::Array(tools)) = request.get("tools")
         && tools.iter().any(|tool| {
-            tool.as_object()
-                .is_none_or(|tool| tool.contains_key("functionDeclarations"))
+            tool.as_object().is_none_or(|tool| {
+                tool.contains_key("functionDeclarations")
+                    || tool.contains_key("function_declarations")
+            })
         })
     {
         return Ok(true);
@@ -320,7 +322,10 @@ fn side_paths_need_python(
         let Some(tool_config) = tool_config.as_object() else {
             return Ok(true);
         };
-        let calling = tool_config.get("functionCallingConfig");
+        let calling = first_present(
+            tool_config,
+            &["functionCallingConfig", "function_calling_config"],
+        );
         let mode = match calling {
             None => None,
             Some(Value::Object(calling)) => calling.get("mode"),
