@@ -2949,6 +2949,7 @@ __all__ = [
     "Tokenizer",
     "TransactionBuffer",
     "WindowCount",
+    "__version__",
     "acompletion",
     "aembedding",
     "amessages",
