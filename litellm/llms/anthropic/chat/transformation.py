@@ -3377,10 +3377,21 @@ class AnthropicConfig(AnthropicModelInfo, BaseConfig):
         )
         if isinstance(admitted, AnthropicError):
             raise admitted
+        return admitted
+
+    def merge_extra_body(
+        self,
+        extra_body: Mapping[str, object],
+        request: Mapping[str, object],
+        model: str,
+        litellm_params: Mapping[str, object],
+    ) -> dict[str, object]:  # mutable-ok: the merged body is the dict the HTTP handler signs and sends
+        merged: Final = super().merge_extra_body(
+            extra_body=extra_body, request=request, model=model, litellm_params=litellm_params
+        )
         if not drops_unsupported_params(litellm_params.get("drop_params")):
-            return admitted
-        accepted: Final = without_params_thinking_rejects({**request, **admitted}, model)
-        return {key: accepted[key] for key in admitted if key in accepted}
+            return merged
+        return dict(without_params_thinking_rejects(merged, model))
 
     def _apply_output_config(
         self,

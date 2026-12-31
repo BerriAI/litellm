@@ -2541,31 +2541,58 @@ def test_anthropic_chat_drop_params_drops_the_params_anthropic_rejects_with_thin
     )
 
 
+_EXTRA_BODY_THINKING_REQUEST: Final = {
+    "max_tokens": 2048,
+    "temperature": 0.2,
+    "top_k": 5,
+    "tool_choice": {"type": "any"},
+}
+
+
 @pytest.mark.parametrize(
-    ("drop_params", "sent"),
+    ("request_body", "extra_body", "drop_params", "sent"),
     [
-        pytest.param(True, {"tool_choice": {"type": "auto"}, "metadata": {"user_id": "u1"}}, id="drop_params"),
         pytest.param(
-            False,
+            {"thinking": _MANUAL_THINKING, "max_tokens": 2048},
             {"temperature": 0.2, "top_k": 5, "tool_choice": {"type": "any"}, "metadata": {"user_id": "u1"}},
+            True,
+            {
+                "thinking": _MANUAL_THINKING,
+                "max_tokens": 2048,
+                "tool_choice": {"type": "auto"},
+                "metadata": {"user_id": "u1"},
+            },
+            id="rejected_params_in_extra_body",
+        ),
+        pytest.param(
+            _EXTRA_BODY_THINKING_REQUEST,
+            {"thinking": _MANUAL_THINKING},
+            True,
+            {"max_tokens": 2048, "tool_choice": {"type": "auto"}, "thinking": _MANUAL_THINKING},
+            id="thinking_in_extra_body",
+        ),
+        pytest.param(
+            _EXTRA_BODY_THINKING_REQUEST,
+            {"thinking": _MANUAL_THINKING},
+            False,
+            {**_EXTRA_BODY_THINKING_REQUEST, "thinking": _MANUAL_THINKING},
             id="without_drop_params",
         ),
     ],
 )
 def test_anthropic_chat_extra_body_cannot_add_the_params_anthropic_rejects_with_thinking(
-    drop_params: bool, sent: dict[str, object], monkeypatch: pytest.MonkeyPatch
+    request_body: dict[str, object],
+    extra_body: dict[str, object],
+    drop_params: bool,
+    sent: dict[str, object],
+    monkeypatch: pytest.MonkeyPatch,
 ):
     monkeypatch.setattr(litellm, "drop_params", False)
 
     assert (
-        AnthropicConfig().transform_extra_body(
-            extra_body={
-                "temperature": 0.2,
-                "top_k": 5,
-                "tool_choice": {"type": "any"},
-                "metadata": {"user_id": "u1"},
-            },
-            request={"thinking": _MANUAL_THINKING, "max_tokens": 2048},
+        AnthropicConfig().merge_extra_body(
+            extra_body=extra_body,
+            request=request_body,
             model="claude-haiku-4-5",
             litellm_params={"drop_params": drop_params},
         )
