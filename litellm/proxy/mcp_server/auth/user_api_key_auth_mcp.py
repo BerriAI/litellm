@@ -2652,13 +2652,7 @@ class MCPRequestHandler:
                     team_id=team_id,
                     org_id=team_obj.organization_id or auth.org_id,
                     carry_user_grants=False,
-                ).model_copy(
-                    update={
-                        "team_metadata": TypeAdapter(Mapping[str, object]).validate_python(
-                            team_obj.model_dump().get("metadata") or {}
-                        )
-                    }
-                )
+                ).model_copy(update={"team_metadata": dict(team_obj.metadata or {})})
             )
         return sources
 
@@ -2785,6 +2779,18 @@ class MCPRequestHandler:
         return list(reachable)
 
     @staticmethod
+    async def billing_source_grants(auth: UserAPIKeyAuth | None) -> list[tuple[UserAPIKeyAuth, set[str]]] | None:
+        """``admitted_source_grants`` for a caller billing several tool calls, or None when ``auth`` is not
+        an admitted subject or its grants cannot be read."""
+        try:
+            if auth is None or not is_mcp_admitted_user_subject(auth):
+                return None
+            return await MCPRequestHandler.admitted_source_grants(auth)
+        except Exception as e:  # noqa: BLE001  # attribution must never fail an authorized call
+            verbose_logger.warning("MCP billing grants lookup failed: %s", e)
+            return None
+
+    @staticmethod
     async def billing_auth_for_tool_call(
         auth: UserAPIKeyAuth,
         tool_name: str,
@@ -2794,12 +2800,15 @@ class MCPRequestHandler:
         native_tool_name: str | None = None,
         allowed_mcp_servers: Sequence[MCPServer] | None = None,
         client_ip: str | None = None,
+        source_grants: list[tuple[UserAPIKeyAuth, set[str]]] | None = None,
     ) -> UserAPIKeyAuth:
         """The auth object a tool call's SPEND should be recorded against.
 
         ``auth`` unchanged for callers without inherited team grants. For an admitted subject or personal
         key whose call is reached through a team's grant, a copy carrying that team's ``team_id`` and
-        owning ``org_id`` so the team's budget accumulates and the right org is charged."""
+        owning ``org_id`` so the team's budget accumulates and the right org is charged.
+
+        ``source_grants`` is the subject's ``billing_source_grants``."""
         from litellm.proxy.auth.auth_checks import personal_key_inherits_team_grants
 
         if not is_mcp_admitted_user_subject(auth) and not personal_key_inherits_team_grants(auth):
@@ -2815,6 +2824,8 @@ class MCPRequestHandler:
             servers_for_name_resolution: Final = (
                 allowed_mcp_servers
                 if allowed_mcp_servers is not None
+                else ()
+                if scoped_server is not None and native_tool_name is not None
                 else await _get_allowed_mcp_servers(auth, mcp_servers, client_ip)
             )
             resolved_tool_name: Final = _resolve_display_name_to_original(tool_name, servers_for_name_resolution)
@@ -2832,7 +2843,9 @@ class MCPRequestHandler:
                 else strip_known_server_prefix(resolved_tool_name, server)
             )
             source: Final = await (
-                MCPRequestHandler.attributing_source_for_server(auth, server.server_id, tool_name=called_tool)
+                MCPRequestHandler.attributing_source_for_server(
+                    auth, server.server_id, source_grants, tool_name=called_tool
+                )
                 if is_mcp_admitted_user_subject(auth)
                 else MCPRequestHandler.personal_key_attributing_source(auth, server.server_id, called_tool)
             )
@@ -2983,25 +2996,18 @@ class MCPRequestHandler:
 
         With ``tool_name``, only sources whose tool allowlist permits that tool are considered."""
         source_grants = source_grants or await MCPRequestHandler.admitted_source_grants(auth)
-        reaching: Final = tuple(source for source, granted in source_grants if server_id in granted)
-        allowlists: Final = (
-            (None,) * len(reaching)
-            if tool_name is None
-            else await asyncio.gather(
-                *(
-                    MCPRequestHandler.get_allowed_tools_for_server(server_id, source, keyless_source=True)
-                    for source in reaching
-                )
+        reaching: Final = sorted(
+            (source for source, granted in source_grants if server_id in granted), key=lambda s: s.team_id or ""
+        )
+        for source in reaching:
+            allowed_tools = (
+                None
+                if tool_name is None
+                else await MCPRequestHandler.get_allowed_tools_for_server(server_id, source, keyless_source=True)
             )
-        )
-        granting: Final = tuple(
-            source
-            for source, allowed_tools in zip(reaching, allowlists)
-            if allowed_tools is None or tool_name in allowed_tools
-        )
-        if not granting or any(source.team_id is None for source in granting):
-            return None  # nothing grants it, or the user's own grant reaches it: their spend, their org
-        return min(granting, key=lambda s: s.team_id or "")
+            if allowed_tools is None or tool_name in allowed_tools:
+                return source if source.team_id is not None else None  # the user's own grant: their spend, their org
+        return None
 
     @staticmethod
     async def resolve_admitted_subject_tools(

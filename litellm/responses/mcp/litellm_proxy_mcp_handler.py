@@ -1080,6 +1080,9 @@ class LiteLLM_Proxy_MCP_Handler:
         log_settings: Final = mcp_tool_log_settings(request_logging_obj)
         typed_user_api_key_auth: Final[UserAPIKeyAuth | None] = user_api_key_auth
         parent_model: Final = guardrail_context.get("model") if guardrail_context is not None else None
+        source_grants: Final = (
+            await MCPRequestHandler.billing_source_grants(typed_user_api_key_auth) if tool_calls else None
+        )
         for tool_call in tool_calls:
             logging_request_data: dict[str, object] = {}
             tool_name: str | None = None
@@ -1249,6 +1252,7 @@ class LiteLLM_Proxy_MCP_Handler:
                         sanitized_tool_name,
                         scoped_server=execution_server,
                         native_tool_name=sanitized_tool_name,
+                        source_grants=source_grants,
                     )
                     if typed_user_api_key_auth is not None and execution_server is not None
                     else None

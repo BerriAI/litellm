@@ -10018,6 +10018,40 @@ class TestUserSubjectTeamUnion:
         }
         assert charged == {f"{granting_team}:srv1": teams[granting_team].metadata["mcp_rpm_limit"]["srv1"]}
 
+    async def test_shared_source_grants_bill_each_tool_without_another_team_lookup(self) -> None:
+        """A request that runs several tools reads the user's teams once, and each tool is still billed
+        to the team that allows it."""
+        teams: Final = {
+            "t-a": _make_team("t-a", ["srv1"], tool_perms={"srv1": ["lookup"]}),
+            "t-b": _make_team("t-b", ["srv1"], tool_perms={"srv1": ["echo"]}),
+        }
+        auth: Final = _make_admitted_subject("sso-user")
+        manager: Final = self._manager_with(["srv1"])
+        with (
+            self._patch(teams_by_id=teams, user_teams=["t-a", "t-b"]),
+            patch("litellm.proxy.mcp_server.mcp_server_manager.global_mcp_server_manager", manager),
+        ):
+            grants: Final = await MCPRequestHandler.billing_source_grants(auth)
+            assert grants
+            unreadable: Final = AsyncMock(side_effect=RuntimeError("db down"))
+            with patch.object(MCPRequestHandler, "admitted_subject_sources", unreadable):
+                billed: Final = [
+                    (
+                        await MCPRequestHandler.billing_auth_for_tool_call(
+                            auth,
+                            tool,
+                            scoped_server=manager.registry["srv1"],
+                            native_tool_name=tool,
+                            source_grants=grants,
+                        )
+                    ).team_id
+                    for tool in ("lookup", "echo")
+                ]
+                unavailable: Final = await MCPRequestHandler.billing_source_grants(auth)
+        assert billed == ["t-a", "t-b"]
+        assert unavailable is None
+        assert await MCPRequestHandler.billing_source_grants(UserAPIKeyAuth(api_key="sk-key")) is None
+
     async def test_own_grant_bills_the_user_not_a_team(self):
         """A server the user's OWN grant reaches is not reached "through a team", so it bills the
         user and their own org — attributing it to an unrelated team the user happens to belong to
