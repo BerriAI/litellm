@@ -10569,9 +10569,13 @@ def _get_valid_models_from_provider_api(
 ) -> list[str]:
     from litellm.llms.base_llm.auth.provider_oauth import OAuthTokenTimeout
 
-    cache_key_suffix: Final = provider_config.discovery_cache_key_suffix(
-        litellm_params=None if litellm_params is None else litellm_params.model_dump(exclude_none=True)
-    )
+    try:
+        cache_key_suffix: Final = provider_config.discovery_cache_key_suffix(
+            litellm_params=None if litellm_params is None else litellm_params.model_dump(exclude_none=True)
+        )
+    except Exception as e:
+        verbose_logger.warning("Error getting valid models: %s", e)
+        return []
 
     with _model_cache.listing_lock(custom_llm_provider, litellm_params, cache_key_suffix=cache_key_suffix):
         try:

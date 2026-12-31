@@ -15,6 +15,7 @@ from litellm.llms.custom_httpx.http_handler import HTTPHandler
 from litellm.llms.github_copilot.app_auth import AppConfig, AppTokenManager
 from litellm.llms.github_copilot.authenticator import Authenticator
 from litellm.llms.github_copilot.model_info import (
+    _TIMED_OUT_HOSTS,
     LIST_MODELS_TIMEOUT_SECONDS,
     GithubCopilotListingCaller,
     GithubCopilotModelInfo,
@@ -113,9 +114,11 @@ def _per_user_env(client: HTTPHandler, creds: list[CredentialItem] | None = None
 def _reset_caches():
     litellm_utils._model_cache.flush_cache()
     _SESSION_CACHE.flush_cache()
+    _TIMED_OUT_HOSTS.flush_cache()
     yield
     litellm_utils._model_cache.flush_cache()
     _SESSION_CACHE.flush_cache()
+    _TIMED_OUT_HOSTS.flush_cache()
 
 
 def test_model_info_registration_and_non_blocking_static_accessors(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -345,6 +348,29 @@ def test_shared_mode_omits_without_token_and_caches_before_api_base_lookup(
     assert second == first
     assert (user_lookup.call_count, catalog.call_count) == (1, 1)
     assert user_lookup.calls.last.request.extensions["timeout"]["read"] == LIST_MODELS_TIMEOUT_SECONDS
+
+
+@respx.mock
+def test_a_github_timeout_skips_other_copilot_deployments_on_that_host_during_the_cooldown(
+    tmp_path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("GITHUB_COPILOT_TOKEN_DIR", str(tmp_path))
+    monkeypatch.delenv("GITHUB_COPILOT_ACCESS_TOKEN_FILE", raising=False)
+    monkeypatch.delenv("GITHUB_COPILOT_API_BASE", raising=False)
+    (tmp_path / "access-token").write_text("shared-login-for-the-timeout-cooldown-test\n")
+    _ = respx.get(COPILOT_USER_URL).respond(200, json={"endpoints": {"api": DEFAULT_API_BASE}})
+    catalog: Final = respx.get(f"{DEFAULT_API_BASE}/models").mock(side_effect=httpx.ReadTimeout("copilot hung"))
+    deployments: Final = (
+        LiteLLM_Params(model="github_copilot/*"),
+        LiteLLM_Params(model="github_copilot/*", extra_headers={"Editor-Version": "vscode/1.99.0"}),
+    )
+
+    listings: Final = tuple(
+        get_valid_models(check_provider_endpoint=True, custom_llm_provider="github_copilot", litellm_params=params)
+        for params in deployments
+    )
+
+    assert (listings, catalog.call_count) == (([], []), 1)
 
 
 def test_github_app_mode_sends_cli_integration_id_and_lists_models() -> None:

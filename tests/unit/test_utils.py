@@ -11201,6 +11201,24 @@ def test_a_cached_provider_listing_expires_after_the_cache_ttl() -> None:
 
 
 @respx.mock
+def test_listing_every_provider_keeps_the_others_when_one_cannot_build_its_cache_key(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, reset_mock_cache: None
+) -> None:
+    not_a_directory: Final = tmp_path / "not-a-directory"
+    not_a_directory.write_text("")
+    monkeypatch.setenv("GITHUB_COPILOT_TOKEN_DIR", str(not_a_directory / "tokens"))
+    monkeypatch.setenv("GITHUB_COPILOT_API_KEY", "<API_KEY>")
+    monkeypatch.setenv("OPENAI_API_KEY", "<API_KEY>")
+    respx.get("https://api.openai.com/v1/models").respond(
+        200, json={"object": "list", "data": [{"id": "gpt-listed", "object": "model"}]}
+    )
+
+    listed: Final = get_valid_models(check_provider_endpoint=True)
+
+    assert any(model.endswith("gpt-listed") for model in listed)
+
+
+@respx.mock
 def test_get_valid_models_does_not_ask_a_timed_out_provider_again_on_the_next_listing(reset_mock_cache: None) -> None:
     catalog: Final = respx.get("https://openrouter.ai/api/v1/models/user").mock(
         side_effect=httpx.ReadTimeout("catalog hung")

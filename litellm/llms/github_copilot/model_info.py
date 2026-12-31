@@ -7,13 +7,14 @@ from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass, field
 from types import MappingProxyType
-from typing import Annotated, Final, TypeAlias
+from typing import Annotated, Final, Protocol, TypeAlias, cast
 
 import httpx
 from pydantic import BaseModel, BeforeValidator, ConfigDict, TypeAdapter, ValidationError
 
 import litellm
 from litellm._logging import verbose_logger
+from litellm.caching.in_memory_cache import InMemoryCache
 from litellm.exceptions import (
     APIConnectionError,
     BadRequestError,
@@ -45,6 +46,19 @@ from .per_user_auth import (
 MODEL_PREFIX: Final = "github_copilot/"
 LIST_MODELS_TIMEOUT_SECONDS: Final = 10.0
 _AUTH_REJECTED_STATUSES: Final = frozenset({401, 403, 404})
+GITHUB_TIMEOUT_COOLDOWN_SECONDS: Final = 30
+
+
+class _HostCooldowns(Protocol):
+    def get_cache(self, key: str) -> object: ...
+
+    def set_cache(self, key: str, value: bool, ttl: float | None = None) -> object: ...
+
+
+_TIMED_OUT_HOSTS: Final[_HostCooldowns] = cast(  # cast-ok: [LIT006] InMemoryCache methods lack type stubs
+    _HostCooldowns,
+    InMemoryCache(max_size_in_memory=256, default_ttl=GITHUB_TIMEOUT_COOLDOWN_SECONDS),
+)
 _EXTRA_HEADERS: Final = TypeAdapter(Mapping[str, str])
 
 
@@ -165,6 +179,18 @@ class _SharedAuth:
 
 
 _ListingAuth: TypeAlias = _Unauthenticated | _AppAuth | _PerUserAuth | _SharedAuth
+
+
+def _listing_host(auth: _ListingAuth) -> str | None:
+    match auth:
+        case _Unauthenticated():
+            return None
+        case _AppAuth(config=config):
+            return config.host
+        case _PerUserAuth(endpoints=endpoints):
+            return endpoints.host
+        case _SharedAuth(host_key=host_key):
+            return host_key
 
 
 def _resolve_per_user_auth(credential_name: str) -> _PerUserAuth | _Unauthenticated:
@@ -304,7 +330,21 @@ class GithubCopilotModelInfo(BaseLLMModelInfo):
         ssl_verify: Final = raw_ssl if isinstance(raw_ssl, (bool, str)) else None
         extra_headers: Final = _extra_headers_param(params)
         auth: Final = self._resolve_listing_auth(params)
+        host: Final = _listing_host(auth)
+        if host is not None and _TIMED_OUT_HOSTS.get_cache(host) is not None:
+            raise httpx.ConnectTimeout(
+                f"GitHub Copilot at {host} timed out in the last {GITHUB_TIMEOUT_COOLDOWN_SECONDS} seconds"
+            )
+        try:
+            return self._discover(auth, extra_headers=extra_headers, ssl_verify=ssl_verify)
+        except httpx.TimeoutException:
+            if host is not None:
+                _ = _TIMED_OUT_HOSTS.set_cache(host, True)
+            raise
 
+    def _discover(
+        self, auth: _ListingAuth, *, extra_headers: Mapping[str, str], ssl_verify: bool | str | None
+    ) -> list[str]:  # mutable-ok: BaseLLMModelInfo.discover_models returns a list
         match auth:
             case _Unauthenticated():
                 return []
