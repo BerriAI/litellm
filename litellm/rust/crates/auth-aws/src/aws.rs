@@ -196,24 +196,31 @@ impl NativeProviderLoader {
             Some(client) => loader.http_client(client),
             None => loader,
         };
-        let loader = match (&config.access_key_id, &config.secret_access_key) {
-            (Some(key), Some(secret)) => loader.credentials_provider(Credentials::new(
-                key.expose(),
-                secret.expose(),
-                config
-                    .session_token
-                    .as_ref()
-                    .map(|token| token.expose().to_owned()),
-                None,
-                "litellm-role-source",
-            )),
-            _ => match &self.ambient {
+        let loader = match role_source_keys(config) {
+            Some(keys) => loader.credentials_provider(keys),
+            None => match &self.ambient {
                 Some(ambient) => loader.credentials_provider(ambient.clone()),
                 None => loader,
             },
         };
         loader.load().await
     }
+}
+
+fn role_source_keys(config: &AwsAuthConfig) -> Option<Credentials> {
+    let (Some(key), Some(secret)) = (&config.access_key_id, &config.secret_access_key) else {
+        return None;
+    };
+    Some(Credentials::new(
+        key.expose(),
+        secret.expose(),
+        config
+            .session_token
+            .as_ref()
+            .map(|token| token.expose().to_owned()),
+        None,
+        "litellm-role-source",
+    ))
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
@@ -294,6 +301,7 @@ pub enum AwsAuthFlow {
         web_identity_role: Option<String>,
         web_identity_token_file: Option<String>,
         sts_region: Option<String>,
+        environment_keys: bool,
     },
     Profile {
         name: String,
@@ -377,6 +385,7 @@ pub fn classify_auth(
             web_identity_role,
             web_identity_token_file,
             sts_region,
+            environment_keys: keys_are_the_environment_pair(&config, env_lookup),
         };
     }
     if let Some(name) = config.profile_name {
@@ -585,6 +594,20 @@ async fn build_provider(
     flow: AwsAuthFlow,
     loader: &NativeProviderLoader,
 ) -> Result<SharedCredentialsProvider, Error> {
+    if !matches!(
+        flow,
+        AwsAuthFlow::AssumeRole { .. } | AwsAuthFlow::WebIdentity { .. }
+    ) && let Some(tags) = resolved
+        .session_tags
+        .as_ref()
+        .filter(|tags| !tags.is_empty())
+    {
+        tracing::warn!(
+            "aws_session_tags {:?} are not applied: this deployment sets no aws_role_name, so no STS AssumeRole call \
+             carries them.",
+            tags.iter().map(|tag| tag.key.as_str()).collect::<Vec<_>>()
+        );
+    }
     match flow {
         AwsAuthFlow::SessionToken {
             access_key_id,
@@ -632,10 +655,12 @@ async fn build_provider(
             web_identity_role,
             web_identity_token_file,
             sts_region,
+            environment_keys,
         } => {
             let running_as = RunningAs {
                 role: role.clone(),
                 config: resolved.clone(),
+                environment_keys,
                 sts_region: sts_region.clone(),
                 loader: loader.clone(),
             };
@@ -645,6 +670,7 @@ async fn build_provider(
                     .as_ref()
                     .is_some_and(|tags| !tags.is_empty());
             if !attributed
+                && !environment_keys
                 && session_name.is_none()
                 && running_as.is_target(web_identity_role.as_deref()).await
             {
@@ -705,6 +731,12 @@ async fn build_provider(
                 .session_policy
                 .clone()
                 .or_else(|| resolved.session_policy.map(str::to_owned)),
+            unapplied_tag_keys: resolved
+                .session_tags
+                .into_iter()
+                .flatten()
+                .map(|tag| tag.key)
+                .collect(),
         })),
     }
 }
@@ -713,22 +745,25 @@ async fn build_provider(
 struct RunningAs {
     role: String,
     config: AwsAuthConfig,
+    environment_keys: bool,
     sts_region: Option<String>,
     loader: NativeProviderLoader,
 }
 
 impl RunningAs {
     async fn is_target(&self, web_identity_role: Option<&str>) -> bool {
-        if self.config.access_key_id.is_some() || self.config.secret_access_key.is_some() {
-            return false;
-        }
-        if role_identity(&self.role).is_none() {
+        let deployment_keys = !self.environment_keys
+            && (self.config.access_key_id.is_some() || self.config.secret_access_key.is_some());
+        if deployment_keys || role_identity(&self.role).is_none() {
             return false;
         }
         if let Some(current_role) = web_identity_role {
             return same_role_arns(&self.role, current_role);
         }
         let caller = AwsAuthConfig {
+            access_key_id: self.config.access_key_id.clone(),
+            secret_access_key: self.config.secret_access_key.clone(),
+            session_token: self.config.session_token.clone(),
             sts_endpoint: self.config.sts_endpoint.clone(),
             ..Default::default()
         };
@@ -743,6 +778,13 @@ impl RunningAs {
             .ok()
             .and_then(|response| response.arn)
             .is_some_and(|caller| same_role_arns(&self.role, &caller))
+    }
+
+    async fn source_credentials(&self) -> SharedCredentialsProvider {
+        match role_source_keys(&self.config) {
+            Some(keys) => SharedCredentialsProvider::new(keys),
+            None => self.loader.ambient().await,
+        }
     }
 }
 
@@ -779,8 +821,7 @@ impl ProvideCredentials for AssumedRole {
                         "AssumeRole was denied for the role the gateway already runs as, so the request is signed with the ambient credentials"
                     );
                     running_as
-                        .loader
-                        .ambient()
+                        .source_credentials()
                         .await
                         .provide_credentials()
                         .await
@@ -798,6 +839,7 @@ struct WebIdentityProvider {
     role: String,
     session_name: String,
     policy: Option<String>,
+    unapplied_tag_keys: Vec<String>,
 }
 
 impl WebIdentityProvider {
@@ -851,6 +893,16 @@ impl ProvideCredentials for WebIdentityProvider {
             let credentials = response.credentials().ok_or_else(|| {
                 CredentialsError::provider_error(Error::MissingWebIdentityCredentials)
             })?;
+            if !self.unapplied_tag_keys.is_empty() {
+                tracing::warn!(
+                    "aws_session_tags {:?} are not applied to role {}: STS AssumeRoleWithWebIdentity takes no Tags \
+                     parameter, so these credentials carry none of them. On this login AWS reads session tags only \
+                     from the web identity token's https://aws.amazon.com/tags claim, which the token issuer has to \
+                     set and the role's trust policy has to allow with sts:TagSession.",
+                    self.unapplied_tag_keys,
+                    self.role
+                );
+            }
             let expiration = SystemTime::try_from(*credentials.expiration())
                 .map_err(CredentialsError::provider_error)?;
             Ok(Credentials::new(
@@ -1200,6 +1252,17 @@ fn lookup_setting(
         .or_else(|| spec.env.iter().find_map(|name| env_lookup(name)))
 }
 
+fn keys_are_the_environment_pair(
+    config: &AwsAuthConfig,
+    env_lookup: &dyn Fn(&str) -> Option<String>,
+) -> bool {
+    let (Some(key), Some(secret)) = (&config.access_key_id, &config.secret_access_key) else {
+        return false;
+    };
+    env_lookup(AWS_ACCESS_KEY_ID).as_deref() == Some(key.expose())
+        && env_lookup(AWS_SECRET_ACCESS_KEY).as_deref() == Some(secret.expose())
+}
+
 fn env_session_token_for_key_pair(
     access_key_id: Option<&SecretValue>,
     secret_access_key: Option<&SecretValue>,
@@ -1542,6 +1605,7 @@ mod tests {
                 secret_access_key: secret_key.map(SecretValue::new),
                 ..Default::default()
             },
+            environment_keys: false,
             sts_region: None,
             loader: NativeProviderLoader::default(),
         };
@@ -2566,6 +2630,166 @@ mod tests {
         assert_eq!(request.security_token.as_deref(), expected_session_token);
     }
 
+    const TEMPORARY_ENVIRONMENT_CREDENTIALS_BESIDE_IRSA: &[(&str, &str)] = &[
+        (AWS_ACCESS_KEY_ID, "ambient-access"),
+        (AWS_SECRET_ACCESS_KEY, "ambient-secret"),
+        (AWS_SESSION_TOKEN, "ambient-token"),
+        (AWS_ROLE_ARN, TARGET_ROLE),
+        (AWS_WEB_IDENTITY_TOKEN_FILE, "/var/run/token"),
+    ];
+
+    #[rstest::rstest]
+    #[case::environment_keys(
+        None,
+        TEMPORARY_ENVIRONMENT_CREDENTIALS,
+        vec![Some("arn:aws:sts::123456789012:assumed-role/target/i-1")],
+        Ok(("ambient-access", Some("ambient-token"))),
+        &["AssumeRole", "GetCallerIdentity"]
+    )]
+    #[case::params_keys_naming_the_environment_pair(
+        Some(("ambient-access", "ambient-secret")),
+        TEMPORARY_ENVIRONMENT_CREDENTIALS,
+        vec![Some("arn:aws:sts::123456789012:assumed-role/target/i-1")],
+        Ok(("ambient-access", Some("ambient-token"))),
+        &["AssumeRole", "GetCallerIdentity"]
+    )]
+    #[case::params_keys_of_the_role(
+        Some(("source-access", "source-secret")),
+        TEMPORARY_ENVIRONMENT_CREDENTIALS,
+        vec![Some("arn:aws:sts::123456789012:assumed-role/target/i-1")],
+        Err(()),
+        &["AssumeRole"]
+    )]
+    #[case::keys_of_another_role(
+        None,
+        TEMPORARY_ENVIRONMENT_CREDENTIALS,
+        vec![Some("arn:aws:sts::123456789012:assumed-role/other/i-1")],
+        Err(()),
+        &["AssumeRole", "GetCallerIdentity"]
+    )]
+    #[case::keys_beside_irsa_of_the_role(
+        None,
+        TEMPORARY_ENVIRONMENT_CREDENTIALS_BESIDE_IRSA,
+        vec![Some("arn:aws:sts::123456789012:assumed-role/target/i-1")],
+        Err(()),
+        &["AssumeRole"]
+    )]
+    #[case::keys_sts_rejects(
+        None,
+        TEMPORARY_ENVIRONMENT_CREDENTIALS,
+        vec![None],
+        Err(()),
+        &["AssumeRole", "GetCallerIdentity"]
+    )]
+    #[tokio::test]
+    async fn environment_keys_that_already_are_the_role_sign_as_it_once_assume_role_is_denied(
+        #[case] keys: Option<(&str, &str)>,
+        #[case] environment: &'static [(&'static str, &'static str)],
+        #[case] caller_arns: Vec<Option<&'static str>>,
+        #[case] expected: Result<(&str, Option<&str>), ()>,
+        #[case] actions: &[&str],
+    ) {
+        let sts = Sts {
+            deny_assume_role: true,
+            caller_arns: Arc::new(std::sync::Mutex::new(caller_arns)),
+            ..Sts::default()
+        };
+        let environment = lookup(environment);
+        let params = AwsParams {
+            aws_access_key_id: keys.map(|(key, _)| key.to_string()),
+            aws_secret_access_key: keys.map(|(_, secret)| secret.to_string()),
+            aws_role_name: Some(TARGET_ROLE.into()),
+            ..AwsParams::default()
+        };
+
+        let result = AwsCredentialSource::from_params(&params, &environment)
+            .resolve(
+                &sts_service(&sts, None),
+                "us-east-1",
+                BEDROCK_SERVICE,
+                &environment,
+            )
+            .await;
+
+        assert_eq!(
+            result
+                .as_ref()
+                .map(|credentials| (credentials.access_key_id(), credentials.session_token()))
+                .map_err(|_| ()),
+            expected
+        );
+        let sent = sts.sent();
+        assert_eq!(
+            sent.iter().map(StsRequest::action).collect::<Vec<_>>(),
+            actions
+        );
+        let signing_key = keys.map_or("ambient-access", |(key, _)| key);
+        let session_token = (signing_key == "ambient-access").then_some("ambient-token");
+        for request in &sent {
+            assert!(
+                request
+                    .authorization
+                    .as_deref()
+                    .unwrap()
+                    .contains(&format!("Credential={signing_key}/"))
+            );
+            assert_eq!(request.security_token.as_deref(), session_token);
+        }
+    }
+
+    #[rstest::rstest]
+    #[case::role_allows_itself(false, vec![], "role-access", &["AssumeRole"])]
+    #[case::role_denies_itself(
+        true,
+        vec![Some("arn:aws:sts::123456789012:assumed-role/target/i-1")],
+        "ambient-access",
+        &["AssumeRole", "GetCallerIdentity"]
+    )]
+    #[tokio::test]
+    async fn environment_keys_with_a_session_name_assume_the_role_and_fall_back_when_denied(
+        #[case] deny_assume_role: bool,
+        #[case] caller_arns: Vec<Option<&'static str>>,
+        #[case] signing_key: &str,
+        #[case] actions: &[&str],
+    ) {
+        let sts = Sts {
+            deny_assume_role,
+            caller_arns: Arc::new(std::sync::Mutex::new(caller_arns)),
+            ..Sts::default()
+        };
+        let environment = lookup(TEMPORARY_ENVIRONMENT_CREDENTIALS);
+        let params = AwsParams {
+            aws_role_name: Some(TARGET_ROLE.into()),
+            aws_session_name: Some("audit-check".into()),
+            ..AwsParams::default()
+        };
+
+        let credentials = AwsCredentialSource::from_params(&params, &environment)
+            .resolve(
+                &sts_service(&sts, None),
+                "us-east-1",
+                BEDROCK_SERVICE,
+                &environment,
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(credentials.access_key_id(), signing_key);
+        let sent = sts.sent();
+        assert_eq!(
+            sent.iter().map(StsRequest::action).collect::<Vec<_>>(),
+            actions
+        );
+        assert_eq!(sent[0].form["RoleSessionName"], "audit-check");
+        assert!(sent.iter().all(|request| {
+            request
+                .authorization
+                .as_deref()
+                .unwrap()
+                .contains("Credential=ambient-access/")
+        }));
+    }
+
     #[rstest::rstest]
     #[case::caller_is_the_target_role(
         vec![None, Some("arn:aws:sts::123456789012:assumed-role/target/i-1")],
@@ -2880,6 +3104,156 @@ mod tests {
         assert_eq!(request.form.get("Policy").map(String::as_str), policy);
     }
 
+    #[derive(Clone, Default)]
+    struct Warnings(Arc<std::sync::Mutex<Vec<String>>>);
+
+    impl litellm_tracing::Sink for Warnings {
+        fn is_enabled(&self, metadata: &litellm_tracing::Metadata<'_>) -> bool {
+            *metadata.level() == litellm_tracing::Level::WARN
+        }
+
+        fn emit(&self, record: &litellm_tracing::Record) {
+            self.0.lock().unwrap().push(record.message.clone());
+        }
+    }
+
+    #[rstest::rstest]
+    #[case::tags(Some(vec![AwsSessionTag { key: "team".into(), value: "growth".into() }]), 1)]
+    #[case::no_tags(None, 0)]
+    #[case::empty_tags(Some(vec![]), 0)]
+    #[tokio::test]
+    async fn a_web_identity_login_warns_that_session_tags_are_not_sent(
+        #[case] aws_session_tags: Option<Vec<AwsSessionTag>>,
+        #[case] expected_warnings: usize,
+    ) {
+        let sts = Sts::default();
+        let warnings = Warnings::default();
+        let source = AwsCredentialSource::from_params(
+            &AwsParams {
+                aws_web_identity_token: Some("oidc/file/var/run/secrets/token".into()),
+                aws_role_name: Some(TARGET_ROLE.into()),
+                aws_session_name: Some("oidc-session".into()),
+                aws_session_tags,
+                ..AwsParams::default()
+            },
+            &no_env,
+        );
+
+        let credentials = litellm_tracing::Logger::new(warnings.clone())
+            .instrument(source.resolve(
+                &sts_service(&sts, Some(Arc::new(Tokens(Some("resolved.jwt.value"))))),
+                "us-east-1",
+                BEDROCK_SERVICE,
+                &no_env,
+            ))
+            .await
+            .unwrap();
+
+        assert_eq!(credentials.access_key_id(), "web-access");
+        let [request] = sts.sent().try_into().unwrap();
+        assert!(
+            request.form.keys().all(|key| !key.starts_with("Tags")),
+            "{:?}",
+            request.form
+        );
+        let logged = warnings.0.lock().unwrap().clone();
+        let unapplied: Vec<&String> = logged
+            .iter()
+            .filter(|line| line.contains("aws_session_tags"))
+            .collect();
+        assert_eq!(unapplied.len(), expected_warnings, "{logged:?}");
+        assert!(
+            unapplied
+                .iter()
+                .all(|line| line.contains(TARGET_ROLE) && line.contains("\"team\"")),
+            "{logged:?}"
+        );
+    }
+
+    #[rstest::rstest]
+    #[tokio::test]
+    async fn a_web_identity_login_sts_refuses_logs_no_tag_warning() {
+        let sts = Sts {
+            unreachable: true,
+            ..Sts::default()
+        };
+        let warnings = Warnings::default();
+        let source = AwsCredentialSource::from_params(
+            &AwsParams {
+                aws_web_identity_token: Some("oidc/file/var/run/secrets/token".into()),
+                aws_role_name: Some(TARGET_ROLE.into()),
+                aws_session_name: Some("oidc-session".into()),
+                aws_session_tags: Some(vec![AwsSessionTag {
+                    key: "team".into(),
+                    value: "growth".into(),
+                }]),
+                ..AwsParams::default()
+            },
+            &no_env,
+        );
+
+        let result = litellm_tracing::Logger::new(warnings.clone())
+            .instrument(source.resolve(
+                &sts_service(&sts, Some(Arc::new(Tokens(Some("resolved.jwt.value"))))),
+                "us-east-1",
+                BEDROCK_SERVICE,
+                &no_env,
+            ))
+            .await;
+
+        assert!(result.is_err());
+        let logged = warnings.0.lock().unwrap().clone();
+        assert!(
+            logged.iter().all(|line| !line.contains("are not applied")),
+            "{logged:?}"
+        );
+    }
+
+    #[rstest::rstest]
+    #[case::tags(Some(vec![AwsSessionTag { key: "team".into(), value: "growth".into() }]), 1)]
+    #[case::no_tags(None, 0)]
+    #[tokio::test]
+    async fn session_tags_without_a_role_warn_that_no_assume_role_carries_them(
+        #[case] aws_session_tags: Option<Vec<AwsSessionTag>>,
+        #[case] expected_warnings: usize,
+    ) {
+        let sts = Sts::default();
+        let warnings = Warnings::default();
+        let source = AwsCredentialSource::from_params(
+            &AwsParams {
+                aws_access_key_id: Some("static-access".into()),
+                aws_secret_access_key: Some("static-secret".into()),
+                aws_region_name: Some("us-east-1".into()),
+                aws_session_tags,
+                ..AwsParams::default()
+            },
+            &no_env,
+        );
+
+        let credentials = litellm_tracing::Logger::new(warnings.clone())
+            .instrument(source.resolve(
+                &sts_service(&sts, None),
+                "us-east-1",
+                BEDROCK_SERVICE,
+                &no_env,
+            ))
+            .await
+            .unwrap();
+
+        assert_eq!(credentials.access_key_id(), "static-access");
+        assert!(sts.sent().is_empty());
+        let logged = warnings.0.lock().unwrap().clone();
+        let unapplied: Vec<&String> = logged
+            .iter()
+            .filter(|line| line.contains("sets no aws_role_name"))
+            .collect();
+        assert_eq!(unapplied.len(), expected_warnings, "{logged:?}");
+        assert!(
+            unapplied.iter().all(|line| line.contains("\"team\"")),
+            "{logged:?}"
+        );
+    }
+
     #[rstest::rstest]
     #[case::invalid_web_identity_token(
         Sts { reject_web_identity: Some("InvalidIdentityToken"), ..Sts::default() },
@@ -3072,12 +3446,12 @@ mod tests {
     #[case::keys_with_a_role_assume_it(
         params_keys(AwsParams { aws_role_name: Some(TARGET_ROLE.into()), ..AwsParams::default() }),
         &[],
-        AwsAuthFlow::AssumeRole { role: TARGET_ROLE.into(), session_name: None, web_identity_role: None, web_identity_token_file: None, sts_region: Some("eu-central-1".into()) }
+        AwsAuthFlow::AssumeRole { role: TARGET_ROLE.into(), session_name: None, web_identity_role: None, web_identity_token_file: None, sts_region: Some("eu-central-1".into()), environment_keys: false }
     )]
     #[case::keys_under_an_ambient_role_assume_it(
         params_keys(AwsParams::default()),
         &[(AWS_ROLE_NAME, TARGET_ROLE)],
-        AwsAuthFlow::AssumeRole { role: TARGET_ROLE.into(), session_name: None, web_identity_role: None, web_identity_token_file: None, sts_region: Some("eu-central-1".into()) }
+        AwsAuthFlow::AssumeRole { role: TARGET_ROLE.into(), session_name: None, web_identity_role: None, web_identity_token_file: None, sts_region: Some("eu-central-1".into()), environment_keys: false }
     )]
     #[case::keys_with_a_profile_use_the_profile(
         params_keys(AwsParams { aws_profile_name: Some("work".into()), ..AwsParams::default() }),
@@ -3087,7 +3461,7 @@ mod tests {
     #[case::a_blank_role_is_still_a_role(
         params_keys(AwsParams { aws_role_name: Some(String::new()), ..AwsParams::default() }),
         &[],
-        AwsAuthFlow::AssumeRole { role: String::new(), session_name: None, web_identity_role: None, web_identity_token_file: None, sts_region: Some("eu-central-1".into()) }
+        AwsAuthFlow::AssumeRole { role: String::new(), session_name: None, web_identity_role: None, web_identity_token_file: None, sts_region: Some("eu-central-1".into()), environment_keys: false }
     )]
     fn params_keys_follow_python_credential_precedence(
         #[case] params: AwsParams,
