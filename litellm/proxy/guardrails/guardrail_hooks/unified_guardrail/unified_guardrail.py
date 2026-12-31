@@ -558,7 +558,10 @@ class UnifiedLLMGuardrails(CustomLogger):
         )
         if runs_before_the_call is not True:
             return
-        if not native and self._resolve_transform_call_type(user_api_key_dict, load_guardrail_translation_mappings()) is None:
+        if (
+            not native
+            and self._resolve_transform_call_type(user_api_key_dict, load_guardrail_translation_mappings()) is None
+        ):
             return
         token_maps.open_slot(guardrail.guardrail_name)
 
@@ -573,7 +576,9 @@ class UnifiedLLMGuardrails(CustomLogger):
         try:
             if token_maps.native_route is not None:
                 return token_maps.native_route.restore_reply(response, token_maps.restoring, request_data, logging_obj)
-            translation: Final = _as_endpoint_translation(load_guardrail_translation_mappings()[CallTypes.acompletion]())
+            translation: Final = _as_endpoint_translation(
+                load_guardrail_translation_mappings()[CallTypes.acompletion]()
+            )
             return await translation.process_output_response(
                 response=copy.deepcopy(response),
                 guardrail_to_apply=_REPLY_RESTORER,

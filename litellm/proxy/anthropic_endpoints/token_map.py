@@ -62,7 +62,9 @@ def _json_text(request_data: Mapping[str, object]) -> bool:
     return fmt.get("type") == "json_schema"
 
 
-def restored_messages_reply(response: object, token_map: TokenMap, request_data: Mapping[str, object], _logging_obj: object = None) -> object:
+def restored_messages_reply(
+    response: object, token_map: TokenMap, request_data: Mapping[str, object], _logging_obj: object = None
+) -> object:
     blocks: Final = AnthropicMessagesHandler.response_content(response)
     if not blocks:
         return response
@@ -229,7 +231,9 @@ async def restored_messages_stream(
         token_maps.drop()
 
 
-def client_messages_stream(stream: AsyncGenerator[str, None], request_data: Mapping[str, object]) -> AsyncGenerator[str, None]:
+def client_messages_stream(
+    stream: AsyncGenerator[str, None], request_data: Mapping[str, object]
+) -> AsyncGenerator[str, None]:
     token_maps: Final = token_maps_of(request_data.get("litellm_logging_obj"))
     return restored_messages_stream(stream, token_maps, request_data) if token_maps.restores_reply() else stream
 
