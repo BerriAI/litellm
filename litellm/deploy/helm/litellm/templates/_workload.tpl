@@ -406,7 +406,7 @@ ServiceMonitor gives every scrape.
 {{- if and $wantsPrometheus (not .metricsServerEnabled) }}
 {{- fail (printf "%s.metricsServer.enabled is required when %s.keda.prometheus.targetRequestsPerSecond or targetTokensPerSecond is set" .valuesKey .valuesKey) }}
 {{- end }}
-{{- $selector := printf "namespace=%q,job=%q" $root.Release.Namespace (printf "%s-metrics" .name) -}}
+{{- $selector := printf "namespace=%q,job=%q" $root.Release.Namespace (include "litellm.metricsServiceName" .name) -}}
 apiVersion: keda.sh/v1alpha1
 kind: ScaledObject
 metadata:
@@ -469,7 +469,7 @@ spec:
 apiVersion: v1
 kind: Service
 metadata:
-  name: {{ include "litellm.workload.fullname" . }}-metrics
+  name: {{ include "litellm.metricsServiceName" (include "litellm.workload.fullname" .) }}
   labels:
     {{- include "litellm.commonLabels" . | nindent 4 }}
     app.kubernetes.io/component: {{ $component }}
