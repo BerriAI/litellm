@@ -287,7 +287,9 @@ fn regional(deployment: &Deployment) -> Option<Regional> {
 /// `_CUSTOM_PRICING_KEYS` finds one. `off_peak_pricing` counts only in `model_info`, so the caller
 /// checks it.
 fn sets_prices(fields: &Map<String, Value>, wire: &EntryWire) -> bool {
-    !wire.prices.is_empty()
+    wire.prices
+        .iter()
+        .any(|price| !price.flat.is_latency_optimized())
         || wire.tier_rows.is_some()
         || wire.search_context.is_some()
         || wire.output_cost_per_video_clip.is_some()
@@ -717,6 +719,8 @@ mod tests {
     #[case::an_uplift_multiplier(json!({}), json!({"fedramp_uplift_multiplier": 1.2}), None)]
     #[case::a_completion_window_discount(json!({}), json!({"background_completion_window_discount_multiplier_2h": 0.7}), None)]
     #[case::a_cache_hit_rate(json!({"input_cost_per_token_cache_hit": 0.000001}), json!({}), None)]
+    #[case::latency_optimized_prices_alone(json!({}), json!({"input_cost_per_token_latency_optimized": 0.000001, "output_cost_per_token_latency_optimized": 0.000004}), Some(None))]
+    #[case::a_latency_optimized_price_beside_a_standard_one(json!({"input_cost_per_token_latency_optimized": 0.000001}), json!({"input_cost_per_token": 0.0000008}), None)]
     #[case::a_rate_the_cost_map_has_no_meter_for(json!({}), json!({"search_queries_cost_per_query": 0.01}), None)]
     #[case::a_custom_pricing_key_left_unset(json!({"input_cost_per_token": null}), json!({}), Some(None))]
     #[case::a_pricing_provider(json!({}), json!({"pricing_provider": "anthropic"}), None)]

@@ -118,6 +118,10 @@ class RouterVectorStoreEmbeddingExecutor:
             "metadata": metadata,
         }
 
+    def _router_embedding_kwargs(self, embedding_kwargs: Mapping[str, object]) -> Mapping[str, object]:
+        """The store's embedding settings, recorded as set by the admin so its AWS fields are not dropped as the caller's."""
+        return {**embedding_kwargs, "proxy_server_request": {"caller_aws_fields": ()}}
+
     def _router_serves(self, model: str) -> bool:
         team_id: Final = self.metadata.get("user_api_key_team_id")
         registry: Final = self.router.registry()
@@ -136,7 +140,7 @@ class RouterVectorStoreEmbeddingExecutor:
         return self.router.embedding(  # pyright: ignore[reportUnknownMemberType]  # Router embedding input retains a legacy untyped list
             model=model,
             input=[query],
-            **embedding_kwargs,  # pyright: ignore[reportArgumentType]  # provider kwargs are intentionally dynamic
+            **self._router_embedding_kwargs(embedding_kwargs),  # pyright: ignore[reportArgumentType]  # provider kwargs are intentionally dynamic
         )
 
     async def aembed(self, model: str, query: str, configuration: Mapping[str, object]) -> EmbeddingResponse:
@@ -146,8 +150,15 @@ class RouterVectorStoreEmbeddingExecutor:
         return await self.router.aembedding(  # pyright: ignore[reportUnknownMemberType]  # Router embedding input retains a legacy untyped list
             model=model,
             input=[query],
-            **embedding_kwargs,  # pyright: ignore[reportArgumentType]  # provider kwargs are intentionally dynamic
+            **self._router_embedding_kwargs(embedding_kwargs),  # pyright: ignore[reportArgumentType]  # provider kwargs are intentionally dynamic
         )
+
+
+@dataclass(frozen=True, slots=True)
+class SearchAgain:
+    params: VectorStoreSearchOptionalRequestParams
+    keep: int
+    answered: Callable[[], None]
 
 
 class BaseVectorStoreConfig:
@@ -326,6 +337,14 @@ class BaseVectorStoreConfig:
         vector_store_search_optional_params: VectorStoreSearchOptionalRequestParams,
         litellm_params: Mapping[str, object],
     ) -> VectorStoreSearchOptionalRequestParams | BaseLLMException | None:
+        return None
+
+    def search_again(
+        self,
+        response: httpx.Response,
+        page: VectorStoreSearchResponse,
+        sent: VectorStoreSearchOptionalRequestParams,
+    ) -> SearchAgain | None:
         return None
 
     def calculate_vector_store_cost(

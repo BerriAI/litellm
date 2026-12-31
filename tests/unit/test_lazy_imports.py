@@ -145,6 +145,53 @@ def test_kwargs_funnel_and_its_importers_load_first_in_fresh_process(module: str
     assert result.returncode == 0, result.stderr
 
 
+def test_the_otel_trace_context_module_loads_without_the_otel_sdk():
+    """Routes that forward trace headers import it whether or not OTel V2 is on. Pydantic plugins are off because
+    the logfire plugin the ci group installs loads the SDK as soon as litellm is imported."""
+    result: Final = run_child_interpreter(
+        "import sys, litellm.integrations.otel.plumbing.context\n"
+        "print(any(name.startswith('opentelemetry.sdk') for name in sys.modules))\n",
+        env={**os.environ, "PYDANTIC_DISABLE_PLUGINS": "__all__"},
+        timeout=120,
+    )
+    assert result.returncode == 0, result.stderr
+    assert result.stdout.splitlines()[-1] == "False"
+
+
+def test_a_route_forwards_the_callers_traceparent_when_the_otel_sdk_is_not_installed():
+    """A proxy whose OTel API provider is not the SDK (ddtrace) still relays pass-through, MCP and A2A calls."""
+    result: Final = run_child_interpreter(
+        "import sys\n"
+        "class NoSdk:\n"
+        "    def find_spec(self, name, path=None, target=None):\n"
+        "        if name == 'opentelemetry.sdk' or name.startswith('opentelemetry.sdk.'):\n"
+        "            raise ImportError(name)\n"
+        "sys.meta_path.insert(0, NoSdk())\n"
+        "from opentelemetry.trace import NonRecordingSpan, SpanContext, TraceFlags\n"
+        "from litellm.integrations.otel.plumbing.context import inject_trace_context\n"
+        "span = NonRecordingSpan(SpanContext(1, 2, is_remote=False, trace_flags=TraceFlags(1)))\n"
+        "caller = '00-' + 'a' * 32 + '-' + 'b' * 16 + '-01'\n"
+        "print(inject_trace_context({'traceparent': caller}, span)['traceparent'] == caller)\n",
+        env={**os.environ, "PYDANTIC_DISABLE_PLUGINS": "__all__"},
+        timeout=120,
+    )
+    assert result.returncode == 0, result.stderr
+    assert result.stdout.splitlines()[-1] == "True"
+
+
+def test_naming_a_requests_trace_id_loads_no_otel_trace_naming_without_the_ignore_flag():
+    result: Final = run_child_interpreter(
+        "import os, sys\n"
+        "os.environ.pop('OTEL_IGNORE_CONTEXT_PROPAGATION', None)\n"
+        "from litellm.proxy.litellm_pre_call_utils import add_otel_trace_id_to_request\n"
+        "add_otel_trace_id_to_request({}, 'metadata', None)\n"
+        "print('litellm.integrations.otel.plumbing.named_trace' in sys.modules)\n",
+        timeout=180,
+    )
+    assert result.returncode == 0, result.stderr
+    assert result.stdout.splitlines()[-1] == "False"
+
+
 def test_importing_litellm_leaves_file_locking_unloaded():
     """filelock 4.3.2 installs a process-wide audit hook when imported, which slows every id() and deepcopy (#62054)."""
     result: Final = run_child_interpreter(

@@ -37,6 +37,7 @@ from typing_extensions import (
     TypedDict,
 )
 
+from litellm._logging import redact_aws_sigv4_echoes, redact_aws_sigv4_echoes_in_fields
 from litellm._logging_facilities import LoggingSettings
 from litellm._uuid import uuid
 from litellm.constants import DEFAULT_STAGGER_WINDOW_SECONDS, KEY_EXPIRY_ALERT_MAX_DAYS, MCP_STDIO_ALLOWED_COMMANDS
@@ -4382,7 +4383,8 @@ class ProxyException(Exception):
         provider_specific_fields: dict[str, object] | None = None,
         keep_status: bool = False,
     ):
-        self.message = str(message)
+        reported_message: Final = str(message)
+        self.message = redact_aws_sigv4_echoes(reported_message)
         super().__init__(self.message)
         self.type = type
         self.param = param
@@ -4396,8 +4398,10 @@ class ProxyException(Exception):
                 if not isinstance(v, str):
                     headers[k] = str(v)
         self.headers = headers or {}
-        self.provider_specific_fields = provider_specific_fields
-        self.code = self.code if keep_status else proxy_exception_status_code(self.message, self.code)
+        self.provider_specific_fields = (
+            None if provider_specific_fields is None else redact_aws_sigv4_echoes_in_fields(provider_specific_fields)
+        )
+        self.code = self.code if keep_status else proxy_exception_status_code(reported_message, self.code)
 
     def to_dict(self) -> dict:
         """Converts the ProxyException instance to a dictionary."""

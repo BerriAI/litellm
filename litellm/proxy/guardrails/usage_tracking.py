@@ -231,6 +231,11 @@ def guardrail_status_to_action(status: object) -> str:
     return "passed"
 
 
+def _counted_latency(entry: Mapping[str, object]) -> object:
+    added: Final = entry.get("latency_added")
+    return entry.get("duration") if added is None else added
+
+
 def _parse_guardrail_info_from_payload(payload: Mapping[str, object]) -> Sequence[Mapping[str, object]]:
     """Extract guardrail_information from spend log payload metadata."""
     meta = payload.get("metadata")
@@ -476,10 +481,9 @@ async def _record_guardrail_usage(
                     daily_guardrail[key]["blocked_count"] += 1
                 else:
                     daily_guardrail[key]["flagged_count"] += 1
-                if isinstance(duration := entry.get("duration"), int | float) and (
-                    0 <= duration <= _MAX_TIMED_DURATION_SECONDS
-                ):
-                    daily_guardrail[key]["total_latency_ms"] += duration * 1000
+                latency = _counted_latency(entry)
+                if isinstance(latency, int | float) and 0 <= latency <= _MAX_TIMED_DURATION_SECONDS:
+                    daily_guardrail[key]["total_latency_ms"] += latency * 1000
                     daily_guardrail[key]["latency_count"] += 1
             policy_id = entry.get("policy_id")
             prior = index_rows_by_key.get((request_id, guardrail_id))
