@@ -74,6 +74,7 @@ from litellm.proxy._types import (
     ProxyErrorTypes,
     ProxyException,
     ReconcileOutcome,
+    SpecialModelNames,
     TeamModelAddRequest,
     TeamModelDeleteRequest,
     UserAPIKeyAuth,
@@ -2052,6 +2053,7 @@ async def _patch_model_once(
         llm_router,
         premium_user,
         prisma_client,
+        proxy_logging_obj,
         request_caller_aliases,
         store_model_in_db,
         user_api_key_cache,
@@ -2281,6 +2283,14 @@ async def _patch_model_once(
         # Clear cache and reload models (uses config setting or defaults to preserving config models for DB updates)
         live_before_reload: Final = live_model_ids_snapshot()
         reload_outcome: Final = await clear_cache()
+        if destination_team_id is not None and db_model.model_info.team_id not in (None, destination_team_id):
+            await _remove_unbacked_team_models(
+                model_params=db_model,
+                prisma_client=prisma_client,
+                user_api_key_cache=user_api_key_cache,
+                proxy_logging_obj=proxy_logging_obj,
+                llm_router=llm_router,
+            )
 
         ## CREATE AUDIT LOG ##
         asyncio.create_task(
@@ -2973,11 +2983,11 @@ async def _remove_unbacked_team_models(
     the router, so deleting one replica of a load-balanced group never breaks aliases
     that still route to the surviving replicas (in any team).
 
-    A public name that still resolves to a live router deployment (e.g. a gateway-level
-    model group shared with the team) is kept in team.models, so deleting a per-team
-    duplicate does not revoke the team's access to the shared deployment, unless the
-    team model is what added the name, which would leave the team a grant to the shared
-    deployment that no proxy admin gave.
+    A name a proxy admin had already granted before the team model existed stays, and so
+    does one that still resolves to a live router deployment (e.g. a gateway-level model
+    group shared with the team), unless the team model is what added it, which would leave
+    the team a grant to the shared deployment that no proxy admin gave. Rows saved before
+    that record existed keep the router check alone.
     """
     team_id: Final = model_params.model_info.team_id
     if team_id is None:
@@ -3004,18 +3014,23 @@ async def _remove_unbacked_team_models(
         return
 
     team_backed_names: Final = await _get_team_public_model_names(team_id=team_id, prisma_client=prisma_client)
-    added_names: Final[frozenset[str]] = (
+    own_name: Final[frozenset[str]] = (
         frozenset({model_params.model_info.team_public_model_name})
-        if model_params.model_info.team_model_added_public_name is True
-        and model_params.model_info.team_public_model_name is not None
+        if model_params.model_info.team_public_model_name is not None
         else frozenset()
+    )
+    added_names: Final[frozenset[str]] = (
+        own_name if model_params.model_info.team_model_added_public_name is True else frozenset()
+    )
+    granted_names: Final[frozenset[str]] = (
+        own_name if model_params.model_info.team_model_added_public_name is False else frozenset()
     )
     router_served_names: Final = (
         frozenset(name for name in candidate_names - added_names if name in llm_router.registry().index("model_name"))
         if llm_router is not None
         else frozenset()
     )
-    names_to_remove: Final = candidate_names - team_backed_names - router_served_names
+    names_to_remove: Final = candidate_names - team_backed_names - router_served_names - granted_names
     if not names_to_remove:
         return
 
@@ -3023,9 +3038,14 @@ async def _remove_unbacked_team_models(
     if existing_team_row is None:
         return
 
+    kept_models: Final = [model for model in existing_team_row.models if model not in names_to_remove]
     updated_team_row: Final[LiteLLM_TeamTable] = await _db_team_table(prisma_client).update(
         where={"team_id": team_id},
-        data={"models": [model for model in existing_team_row.models if model not in names_to_remove]},
+        data={
+            "models": kept_models
+            if kept_models or not existing_team_row.models
+            else [SpecialModelNames.no_default_models.value]
+        },
         include={"object_permission": True},
     )
     await refresh_cached_team(
