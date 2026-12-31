@@ -821,17 +821,19 @@ class AzureBlobStorageLogger(CustomBatchLogger):
 
     async def _rename(self, client: AsyncHTTPHandler, temporary_file: str, file_url: str, in_a_folder: bool) -> None:
         """Stores a retried log in one step. A rename does not create the folder of its target, and storage
-        refuses the rename with 409 or 412 when another upload wrote the file since the first try"""
+        refuses the rename with 409 or 412 when another upload wrote the file since the first try. A `#` or `?` in
+        the name is percent-encoded, since the rename of a url cut there would store the log under another name"""
         may_replace: Final = _file_a_retry_may_replace.get()
+        target: Final = file_url.replace("#", "%23").replace("?", "%3F")
         if in_a_folder:
             with suppress(httpx.HTTPStatusError):
                 folder: Final[httpx.Response] = await client.put(
-                    f"{file_url.rpartition('/')[0]}?resource=directory",
+                    f"{target.rpartition('/')[0]}?resource=directory",
                     headers={**self._request_headers(), "If-None-Match": "*"},
                 )
                 _ = folder.raise_for_status()
         renamed: Final[httpx.Response] = await client.put(
-            file_url,
+            target,
             headers={
                 **self._request_headers(),
                 "x-ms-rename-source": f"/{self.azure_storage_file_system}/{temporary_file}",

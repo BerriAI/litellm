@@ -8,18 +8,18 @@ import threading
 import time
 import weakref
 from collections.abc import AsyncIterator, Callable, Coroutine
+from dataclasses import replace
 from datetime import datetime, timedelta, timezone
+from itertools import accumulate, chain
 from types import SimpleNamespace
 from typing import ClassVar, Final, Literal
 from unittest.mock import AsyncMock, MagicMock, patch
+from urllib.parse import unquote
 
 import httpx
+import pytest
 from azure.core import MatchConditions
 from azure.core.exceptions import ResourceExistsError, ResourceModifiedError, ResourceNotFoundError
-from dataclasses import replace
-from itertools import accumulate, chain
-
-import pytest
 
 import litellm
 from litellm.constants import _DEFAULT_TTL_FOR_HTTPX_CLIENTS, INTERNAL_CALL_ORIGIN_METADATA_KEY
@@ -891,6 +891,8 @@ class _DataLakeOverRest:
             self.folders.add(file_path)
             return httpx.Response(201, request=request)
         source: Final = headers.get("x-ms-rename-source", "").removeprefix("/test-container/")
+        if not source and httpx.URL(url).params.get("resource") != "file":
+            return httpx.Response(400, request=request)
         if not source and file_path.startswith("_litellm_retry/"):
             self.temporary_files_created.append(file_path)
             self.files[file_path] = b""
@@ -1859,6 +1861,22 @@ async def test_retried_log_whose_rename_reply_was_lost_is_stored_whole_and_dropp
     assert held_after_the_lost_reply == ["chatcmpl-1"]
     assert [json.loads(content)["id"] for content in data_lake.files.values()] == ["chatcmpl-1"]
     assert _file_names(data_lake.created) == ["chatcmpl-1.json"] * 3
+    assert _waiting(logger) == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("data_lake", ["entra"], indirect=True)
+@pytest.mark.parametrize("call_id", ["audit_logs#1", "audit_logs?1", "jobs#1/2", "a%23b", "a b", "ä"])
+async def test_retried_log_keeps_its_exact_file_name(data_lake, call_id: str):
+    logger: Final = _logger_holding_a_token()
+    if not {"#", "?"} & set(call_id):
+        data_lake.busy_once.append(f"{unquote(call_id)}.json")
+    logger.log_queue.append(_log_of_the_call(call_id, "success"))
+
+    await logger.flush_queue()
+    await logger.retry_held_logs()
+
+    assert list(_logs_in(data_lake)) == [f"{unquote(call_id)}.json"]
     assert _waiting(logger) == []
 
 

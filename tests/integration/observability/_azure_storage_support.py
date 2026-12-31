@@ -195,7 +195,8 @@ class RecordingDataLakeSink:
                 self.directories.add(path)
                 return Reply(status=201, headers=stamp, body=b"", content_type=empty)
             source: Final = unquote(only_if.get("x-ms-rename-source", "").partition("?")[0])
-            assert source or query.get("resource") == "file", request.target
+            if not source and query.get("resource") != "file":
+                return Reply(status=400, headers={"x-ms-error-code": "MissingRequiredQueryParameter"}, body=b"")
             folders: Final = (f"/{FILE_SYSTEM}", *self.directories)
             if source and (source not in self.files or path.rpartition("/")[0] not in folders):
                 return Reply(status=404, headers={"x-ms-error-code": "RenameDestinationParentPathNotFound"}, body=b"")
