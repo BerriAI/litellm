@@ -12349,6 +12349,31 @@ def test_a_discarded_reply_pays_the_stated_cost_whatever_its_base_model_lists(
     )
 
 
+@pytest.mark.parametrize("own_price", [None, 0.0])
+@pytest.mark.parametrize("pricing_provider", ["opencode", "opencode_go", "empiriolabs", "xai", "perplexity"])
+def test_a_discarded_reply_pays_the_stated_cost_whatever_provider_its_rates_come_from(
+    monkeypatch: pytest.MonkeyPatch, pricing_provider: str, own_price: float | None
+) -> None:
+    from litellm.utils import _schedule_async_success_logging
+
+    rates: Final = {} if own_price is None else dict.fromkeys(("input_cost_per_token", "output_cost_per_token"), 0.0)
+    monkeypatch.setitem(litellm.model_cost, "borrowing-deployment", {**rates, "litellm_provider": "edenai"})
+    now: Final = datetime.datetime.now()
+    refused: Final = {**_upstream_messages_reply({"input_tokens": 11, "output_tokens": 2}), "cost": 0.03}
+    logging_obj: Final = _logging_obj_answered_by(refused, False, "edenai")
+    model_info: Final = {"id": "borrowing-deployment", "pricing_provider": pricing_provider, **rates}
+    logging_obj.update_from_kwargs(
+        kwargs={}, optional_params={}, litellm_params={**rates, "metadata": {"model_info": model_info}}
+    )
+    logging_obj.stream = False
+    logging_obj.defer_async_logging = True
+    logging_obj.record_upstream_charge(0.03)
+    _schedule_async_success_logging(logging_obj, refused, now, now, False)
+    logging_obj.carry_failed_attempt_usage(content_policy_fallback=True)
+
+    assert [cost for _, cost in logging_obj.failed_attempts_owed_on_success] == pytest.approx([0.03])
+
+
 @pytest.mark.parametrize("failed_after_a_tool_round", [False, True])
 def test_the_route_price_of_a_failed_attempt_does_not_price_the_refusal_of_the_next_one(
     failed_after_a_tool_round: bool,

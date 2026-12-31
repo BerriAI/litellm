@@ -3742,16 +3742,8 @@ class Logging(LiteLLMLoggingBaseClass):
                 if isinstance(reported_cost, float)
                 and math.isfinite(reported_cost)
                 and reported_cost >= 0
-                and not provider_stated_cost_is_overridden(
-                    custom_pricing=custom_pricing,
-                    custom_cost_per_token=self.custom_cost_per_token if custom_pricing else None,
-                    custom_cost_per_second=self.custom_cost_per_second if custom_pricing else None,
-                    requested_model_info_override=self.custom_model_info
-                    if custom_pricing and self.per_call_pricing_beats_provider_total
-                    else None,
-                    request_set_prices=self.prices_set_by_request,
-                    router_model_id=router_model_id if isinstance(router_model_id, str) else None,
-                    call_type=str(self.call_type),
+                and not self._own_price_beats_the_stated_cost(
+                    custom_pricing, router_model_id if isinstance(router_model_id, str) else None
                 )
                 and base_model is None
                 else litellm.response_cost_calculator(**response_cost_calculator_kwargs)
@@ -3795,6 +3787,19 @@ class Logging(LiteLLMLoggingBaseClass):
         return None
 
     _response_cost_calculator = response_cost_calculator
+
+    def _own_price_beats_the_stated_cost(self, custom_pricing: bool, router_model_id: str | None) -> bool:
+        return provider_stated_cost_is_overridden(
+            custom_pricing=custom_pricing,
+            custom_cost_per_token=self.custom_cost_per_token if custom_pricing else None,
+            custom_cost_per_second=self.custom_cost_per_second if custom_pricing else None,
+            requested_model_info_override=self.custom_model_info
+            if custom_pricing and self.per_call_pricing_beats_provider_total
+            else None,
+            request_set_prices=self.prices_set_by_request,
+            router_model_id=router_model_id,
+            call_type=str(self.call_type),
+        )
 
     def _a2a_agent_response_cost(self, cost_per_query: object) -> float | None:
         provider: Final[object] = self.model_call_details.get("custom_llm_provider")
@@ -4479,6 +4484,18 @@ class Logging(LiteLLMLoggingBaseClass):
 
     def _discarded_price(self, discarded: _ServedReply, reply_ms: float | None) -> UncachedPrice:
         """Every other price ignores the time, so a price that moves with it is one per second."""
+        if discarded.upstream_charge and not self._own_price_beats_the_stated_cost(
+            self.custom_pricing_for(discarded.response), self.get_router_model_id()
+        ):
+            provider: Final = self._model_call_details_view.get("custom_llm_provider")
+            stated_cost: Final = billed_flat_cost(
+                base_cost=discarded.upstream_charge,
+                custom_llm_provider=self.get_router_pricing_provider()
+                or (provider if isinstance(provider, str) else None),
+                model=self.model,
+                litellm_logging_obj=self,
+            )
+            return UncachedPrice(cost=stated_cost, cost_breakdown=self.cost_breakdown)
         served_at: Final = self._price_without_recording(
             discarded.response, cache_hit=discarded.cache_hit, ignore_stamped_cost=False
         )
@@ -4508,12 +4525,7 @@ class Logging(LiteLLMLoggingBaseClass):
         with self.pricing_left_unrecorded():
             self.cost_breakdown = discarded.breakdown
             self._pricing_refused_tool_loop = in_tool_loop
-            price: Final = self._discarded_price(
-                discarded._replace(
-                    response=_with_stated_cost(discarded.response, discarded.upstream_charge, usage is not None)
-                ),
-                discarded.provider_ms if in_tool_loop else None,
-            )
+            price: Final = self._discarded_price(discarded, discarded.provider_ms if in_tool_loop else None)
         self._pricing_refused_tool_loop = False
         cost: Final = price.cost or 0.0
         breakdown: Final = price.cost_breakdown
@@ -9488,15 +9500,6 @@ def _get_custom_logger_settings_from_proxy_server(callback_name: str) -> dict:
     if litellm.callback_settings:
         return dict(litellm.callback_settings.get(callback_name, {}))
     return {}
-
-
-def _with_stated_cost(response: object, stated_cost: float | None, has_usage: bool) -> object:
-    """The reply with its provider's total where the cost calculator reads one, so it is adjusted like any other."""
-    reply: Final = as_str_mapping(response)
-    if reply is None or not stated_cost:
-        return response
-    usage: Final = as_str_mapping(reply.get("usage")) if has_usage else None
-    return {**reply, "usage": {**(usage or {}), "cost": stated_cost}}
 
 
 def use_custom_pricing_for_model(litellm_params: object) -> bool:
