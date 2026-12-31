@@ -17,7 +17,7 @@ from litellm.integrations.custom_logger import CustomLogger, Span
 from litellm.litellm_core_utils.routing_common_utils import MID_STREAM_CONTINUATION_KWARG
 from litellm.litellm_core_utils.rules import Rules
 from litellm.types.llms.openai import AllMessageValues, OutputTextDeltaEvent
-from litellm.types.utils import ModelResponse, ModelResponseStream, Usage
+from litellm.types.utils import DeploymentCharge, ModelResponse, ModelResponseStream, Usage
 from litellm.utils import model_cost_row_flag, model_cost_row_provider, supports_assistant_prefill
 
 
@@ -222,6 +222,8 @@ def _drop_leading_text(chunks: tuple[ModelResponseStream, ...], count: int) -> t
 class ContinuedPartial:
     usage: Usage
     response_cost: float
+    failure_logged_cost: float
+    unlogged_charges: tuple[DeploymentCharge, ...]
     response_id: str
 
 
