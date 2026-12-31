@@ -90,6 +90,18 @@ def uses_fallbacks(request_kwargs: Mapping[str, object]) -> bool:
     return bool(_configured_fallbacks(request_kwargs))
 
 
+_ENDED_FALLBACK_CHAIN_ATTRIBUTE: Final = "_litellm_ended_fallback_chain"
+
+
+def _ending_fallback_chain(error: Exception) -> Exception:
+    setattr(error, _ENDED_FALLBACK_CHAIN_ATTRIBUTE, True)
+    return error
+
+
+def ended_fallback_chain(error: BaseException) -> bool:
+    return getattr(error, _ENDED_FALLBACK_CHAIN_ATTRIBUTE, False) is True
+
+
 def resolve_fallbacks(request_kwargs: Mapping[str, object]) -> FallbackChain | None:
     configured: Final = _configured_fallbacks(request_kwargs)
     return _FALLBACK_CHAIN.validate_python(configured) if configured else None
@@ -238,7 +250,7 @@ async def async_completion_with_fallbacks(**kwargs: object) -> object:
         except Exception as fallback_error:  # noqa: BLE001  # any failed attempt moves on to the next fallback
             verbose_logger.exception("Fallback attempt failed for model %s: %s", attempt.model, fallback_error)
             last_error = fallback_error
-    raise last_error
+    raise _ending_fallback_chain(last_error)
 
 
 def _is_fallback_attempt(request_kwargs: Mapping[str, object], call_type: str) -> bool:
@@ -304,4 +316,4 @@ def completion_with_fallbacks(**kwargs: object) -> object:
         except Exception as fallback_error:  # noqa: BLE001  # any failed attempt moves on to the next fallback
             verbose_logger.exception("Fallback attempt failed for model %s: %s", attempt.model, fallback_error)
             last_error = fallback_error
-    raise last_error
+    raise _ending_fallback_chain(last_error)

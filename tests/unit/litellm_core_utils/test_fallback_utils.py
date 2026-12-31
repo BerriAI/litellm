@@ -5,7 +5,7 @@ import contextlib
 import json
 import pathlib
 import threading
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Iterator, Mapping
 from concurrent.futures import ThreadPoolExecutor
 from typing import Final, NoReturn
 
@@ -19,6 +19,7 @@ from litellm.caching.caching import Cache, DualCache
 from litellm.integrations.custom_guardrail import CustomGuardrail
 from litellm.integrations.custom_logger import CustomLogger
 from litellm.integrations.dotprompt.dotprompt_manager import DotpromptManager
+from litellm.integrations.langfuse.langfuse_prompt_management import langfuse_client_init
 from litellm.litellm_core_utils import litellm_logging, streaming_handler
 from litellm.litellm_core_utils.core_helpers import process_response_headers
 from litellm.litellm_core_utils.fallback_utils import (
@@ -652,6 +653,46 @@ def test_every_model_failing_is_billed_like_the_last_models_own_failure(
     direct_error: Final = _timeout_raised_by(lambda: endpoint(**request, model="openai/second"), sync=sync)
 
     assert _provider_billed_the_failure(chain_error) is _provider_billed_the_failure(direct_error)
+
+
+@pytest.fixture
+def langfuse_prompt_store_down(respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch) -> Iterator[respx.Route]:
+    monkeypatch.setenv("LANGFUSE_PUBLIC_KEY", "pk-prompt-store-down")
+    monkeypatch.setenv("LANGFUSE_SECRET_KEY", "sk-prompt-store-down")
+    monkeypatch.setenv("LANGFUSE_HOST", "https://langfuse-prompts.test")
+    monkeypatch.setattr(litellm_logging, "_in_memory_loggers", [])
+    monkeypatch.setattr(litellm, "num_retries", None)
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    langfuse_client_init.cache_clear()
+    _ = respx_mock.route(host="langfuse-prompts.test", method="POST").respond(json={})
+    yield respx_mock.get(host="langfuse-prompts.test", path__startswith="/api/public/v2/prompts/").respond(
+        503, json={"message": "unavailable"}
+    )
+    langfuse_client_init.cache_clear()
+
+
+@pytest.mark.asyncio
+async def test_a_failed_prompt_fetch_is_retried_the_same_with_or_without_fallbacks(
+    langfuse_prompt_store_down: respx.Route,
+) -> None:
+    prompt_fetches: Final = langfuse_prompt_store_down
+    request: Final = {
+        "model": "langfuse/openai/first",
+        "messages": [{"role": "user", "content": "hi"}],
+        "prompt_id": "pinned",
+        "num_retries": 1,
+        "api_base": "https://fallbacks.test/v1",
+        "api_key": "unused",
+        "max_retries": 0,
+    }
+
+    with pytest.raises(Exception, match="unavailable"):
+        _ = await litellm.acompletion(**request)
+    fetches_without_fallbacks: Final = prompt_fetches.call_count
+    with pytest.raises(Exception, match="unavailable"):
+        _ = await litellm.acompletion(**request, fallbacks=["openai/second"])
+
+    assert prompt_fetches.call_count - fetches_without_fallbacks == fetches_without_fallbacks
 
 
 @pytest.mark.parametrize("sync", [True, False])
