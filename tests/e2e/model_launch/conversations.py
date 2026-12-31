@@ -511,13 +511,17 @@ APPLIED_GUARDRAILS_HEADER: Final = "x-litellm-applied-guardrails"
 class _Answer:
     message: Message
     applied_guardrails: frozenset[str]
-    safeguard_reviewed: bool
+    safeguard_verdicts: tuple[str, ...]
 
 
 class _ToolUseVerdict(BaseModel):
     model_config = ConfigDict(frozen=True)
 
     type: str
+    reason: str | None = None
+
+    def label(self) -> str:
+        return self.type if self.reason is None else f"{self.type} ({self.reason})"
 
 
 class _SafeguardStatus(BaseModel):
@@ -541,18 +545,18 @@ class _SafeguardFields(BaseModel):
 
     safeguard_results: tuple[_SafeguardResult, ...] = ()
 
-    def evaluated_every_tool_use(self) -> bool:
-        verdicts: Final = tuple(_verdicts(self.safeguard_results))
-        return bool(verdicts) and all(verdict.type == "evaluated" for verdict in verdicts)
 
-
-def _verdicts(results: Sequence[_SafeguardResult]) -> Iterator[_ToolUseVerdict]:
+def _verdict_labels(results: Sequence[_SafeguardResult]) -> Iterator[str]:
     for result in results:
-        yield from result.status.tool_uses.values()
+        if not result.status.tool_uses:
+            yield result.status.type
+        yield from (verdict.label() for verdict in result.status.tool_uses.values())
 
 
-def classifier_evaluated_every_tool_use(fields: Mapping[str, object] | None) -> bool:
-    return _SafeguardFields.model_validate(fields or {}).evaluated_every_tool_use()
+def safeguard_verdicts(fields: Mapping[str, object] | None) -> tuple[str, ...]:
+    """One label per tool call the proxy's classifier looked at, like `evaluated` or `unavailable (error)`, or the
+    status itself when it covered no tool call, like `unsupported`."""
+    return tuple(_verdict_labels(_SafeguardFields.model_validate(fields or {}).safeguard_results))
 
 
 def _guardrail_names(headers: Mapping[str, str]) -> frozenset[str]:
@@ -583,7 +587,7 @@ def _message(
             extra_body=_messages_extra_body(messages_client),
         )
         message: Final = raw.parse()
-        return _Answer(message, _guardrail_names(raw.headers), classifier_evaluated_every_tool_use(message.model_extra))
+        return _Answer(message, _guardrail_names(raw.headers), safeguard_verdicts(message.model_extra))
     with client.messages.stream(
         model=model,
         messages=list(messages),
@@ -600,7 +604,7 @@ def _message(
     stamped: Final = next(
         (delta.model_extra for delta in reversed(deltas) if "safeguard_results" in (delta.model_extra or {})), None
     )
-    return _Answer(streamed, applied, classifier_evaluated_every_tool_use(stamped))
+    return _Answer(streamed, applied, safeguard_verdicts(stamped))
 
 
 def _messages_sent(history: Sequence[MessageParam], messages_client: MessagesClient) -> Sequence[MessageParam]:
@@ -636,7 +640,7 @@ def hold_messages(
             if message.stop_reason == "refusal":
                 raise ModelRefused(repr(message))
             reply = messages_reply(
-                message, applied_guardrails=answer.applied_guardrails, safeguard_reviewed=answer.safeguard_reviewed
+                message, applied_guardrails=answer.applied_guardrails, safeguard_verdicts=answer.safeguard_verdicts
             )
             history = (
                 *history,

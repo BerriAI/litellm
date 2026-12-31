@@ -115,6 +115,10 @@ def _searched_the_web(transcript: Transcript) -> str | None:
     return None if searched else "the model never called web_search, so no turn went through the interception"
 
 
+def _evaluated(reply: Reply) -> bool:
+    return bool(reply.safeguard_verdicts) and all(verdict == "evaluated" for verdict in reply.safeguard_verdicts)
+
+
 def _origin_replies(transcript: Transcript) -> Iterator[Reply]:
     for replies in transcript.turns[:TURNS_ON_THE_ORIGIN]:
         yield from replies
@@ -317,11 +321,14 @@ class TestWithSafeguardReview:
             lambda: deployment.hold(MESSAGES_STREAM, SUITE_TURNS, Stock.uniform(), messages_client=SAFEGUARDED)
         )
         unreviewed: Final = tuple(
-            reply.outline() for reply in _replies(transcript) if reply.calls and not reply.safeguard_reviewed
+            f"{reply.outline()}: {', '.join(reply.safeguard_verdicts) or 'no safeguard_results'}"
+            for reply in _replies(transcript)
+            if reply.calls and not _evaluated(reply)
         )
         assert not unreviewed, (
-            f"no evaluated safeguard verdict came back on these tool calls, so the proxy's classifier never reviewed "
-            f"them: {unreviewed}. Does general_settings.safeguards_classifier_model name a model this proxy serves?"
+            f"the proxy's classifier did not evaluate every tool call: {unreviewed}. No safeguard_results means "
+            "general_settings.safeguards_classifier_model is unset, unsupported means the proxy does not serve that "
+            "model, and unavailable means its call failed, as on its provider's credit or rate limit"
         )
 
 

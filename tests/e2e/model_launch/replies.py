@@ -69,7 +69,7 @@ class Reply:
     input_tokens: int = 0
     cache_write_tokens: int = 0
     applied_guardrails: frozenset[str] = frozenset()
-    safeguard_reviewed: bool = False
+    safeguard_verdicts: tuple[str, ...] = ()
 
     @property
     def text(self) -> str:
@@ -255,7 +255,7 @@ def _message_block(block: ContentBlock) -> tuple[Block, ...]:
 
 
 def messages_reply(
-    message: Message, *, applied_guardrails: frozenset[str] = frozenset(), safeguard_reviewed: bool = False
+    message: Message, *, applied_guardrails: frozenset[str] = frozenset(), safeguard_verdicts: tuple[str, ...] = ()
 ) -> Reply:
     return Reply(
         blocks=tuple(part for block in message.content for part in _message_block(block)),
@@ -266,5 +266,5 @@ def messages_reply(
         + (message.usage.cache_creation_input_tokens or 0),
         cache_write_tokens=message.usage.cache_creation_input_tokens or 0,
         applied_guardrails=applied_guardrails,
-        safeguard_reviewed=safeguard_reviewed,
+        safeguard_verdicts=safeguard_verdicts,
     )

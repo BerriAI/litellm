@@ -17,8 +17,8 @@ from model_launch.conversations import (
     Transcript,
     assert_agent_finishes,
     cache_breakpoints,
-    classifier_evaluated_every_tool_use,
     hold_shaped,
+    safeguard_verdicts,
 )
 from model_launch.replies import Call, Reply, Text, Thinking
 
@@ -175,14 +175,15 @@ def _safeguard_fields(*verdicts: dict[str, str]) -> dict[str, object]:
     }
 
 
-def test_only_an_evaluated_verdict_on_every_tool_call_counts_as_a_safeguard_review() -> None:
+def test_each_tool_call_the_classifier_looked_at_reads_as_its_verdict() -> None:
     evaluated: Final = {"type": "evaluated", "outcome": "not_flagged"}
-    assert classifier_evaluated_every_tool_use(_safeguard_fields(evaluated, evaluated))
-    assert not classifier_evaluated_every_tool_use(
-        _safeguard_fields(evaluated, {"type": "unavailable", "reason": "error"})
+    assert safeguard_verdicts(_safeguard_fields(evaluated, evaluated)) == ("evaluated", "evaluated")
+    assert safeguard_verdicts(_safeguard_fields(evaluated, {"type": "unavailable", "reason": "error"})) == (
+        "evaluated",
+        "unavailable (error)",
     )
-    assert not classifier_evaluated_every_tool_use(
+    assert safeguard_verdicts(
         {"safeguard_results": [{"type": "dangerous_tool_use", "status": {"type": "unsupported"}}]}
-    )
-    assert not classifier_evaluated_every_tool_use({})
-    assert not classifier_evaluated_every_tool_use(None)
+    ) == ("unsupported",)
+    assert safeguard_verdicts({}) == ()
+    assert safeguard_verdicts(None) == ()
