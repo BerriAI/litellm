@@ -1,3 +1,4 @@
+import inspect
 import json
 import re
 from collections.abc import AsyncGenerator, Callable, Generator, Iterator, Mapping, Sequence
@@ -466,8 +467,9 @@ class GoogleGenAISyncSSEStream(Iterator[bytes], PricedAtStreamEnd):
         return next(self._byte_stream)
 
     def close(self) -> None:
-        self._byte_stream.close()
         close_if_supported(self._completion_stream)
+        if inspect.getgeneratorstate(self._byte_stream) != inspect.GEN_RUNNING:
+            self._byte_stream.close()
 
 
 class GoogleGenAIStreamWrapper(AdapterCompletionStreamWrapper):

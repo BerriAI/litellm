@@ -4,9 +4,12 @@ Test to verify the Google GenAI generate_content handler functionality
 """
 
 import asyncio
+import gc
 import json
+import threading
 import time
 from collections.abc import Iterator, Sequence
+from concurrent.futures import ThreadPoolExecutor
 from typing import Final
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -19,6 +22,7 @@ from litellm.google_genai import agenerate_content_stream, generate_content_stre
 from litellm.google_genai.adapters.handler import GenerateContentToCompletionHandler
 from litellm.google_genai.adapters.transformation import GoogleGenAIAdapter, GoogleGenAIStreamWrapper
 from litellm.integrations.custom_logger import CustomLogger
+from litellm.llms.custom_llm import CustomLLM
 from litellm.types.utils import Delta, ModelResponseStream, StreamingChoices, Usage
 
 
@@ -938,16 +942,101 @@ def test_closing_a_sync_generate_content_stream_early_closes_the_provider_stream
     assert closed_when_the_caller_closed
 
 
-def test_sync_generate_content_stream_answers_a_full_response_when_the_completion_is_not_streamed():
-    from litellm.types.router import GenericLiteLLMParams
+class _HeldUpstream(httpx.SyncByteStream):
+    def __init__(self, first_event: bytes) -> None:
+        self._first_event: Final = first_event
+        self.reader_waiting: Final = threading.Event()
+        self.released: Final = threading.Event()
+        self.closed = False
 
-    with patch("litellm.completion", return_value=litellm.ModelResponse(**_CHAT_BODY)):
-        result: Final = GenerateContentToCompletionHandler.generate_content_handler(
-            model="hosted_vllm/grok",
-            contents=_WEATHER_CONTENTS,
-            litellm_params=GenericLiteLLMParams(api_base="http://upstream.test/v1", api_key="k"),
-            stream=True,
+    def __iter__(self) -> Iterator[bytes]:
+        yield self._first_event
+        self.reader_waiting.set()
+        self.released.wait(timeout=30)
+
+    def close(self) -> None:
+        self.closed = True
+
+
+def test_closing_a_sync_generate_content_stream_from_another_thread_closes_the_provider_stream(
+    _httpx_transport: None,
+):
+    upstream_body: Final = _HeldUpstream(_LONG_CHAT_SSE.split("\n\n")[0].encode() + b"\n\n")
+
+    with respx.mock() as upstream, ThreadPoolExecutor(max_workers=1) as reader:
+        upstream.post("http://upstream.test/v1/chat/completions").mock(
+            return_value=httpx.Response(200, headers={"content-type": "text/event-stream"}, stream=upstream_body)
         )
+        stream: Final = generate_content_stream(
+            model="openai/gpt-5.4-mini", contents=_WEATHER_CONTENTS, api_base="http://upstream.test/v1", api_key="k"
+        )
+        first_frame: Final = next(stream)
+        reader.submit(list, stream)
+        reader_blocked_on_the_provider: Final = upstream_body.reader_waiting.wait(timeout=30)
+        try:
+            stream.close()
+            closed_when_the_caller_closed: Final = upstream_body.closed
+        finally:
+            upstream_body.released.set()
+
+    assert first_frame.startswith(b"data: ")
+    assert reader_blocked_on_the_provider
+    assert closed_when_the_caller_closed
+
+
+class _OpenProviderStream:
+    def __init__(self) -> None:
+        self.closed = False
+
+    def __iter__(self) -> Iterator[litellm.GenericStreamingChunk]:
+        return self
+
+    def __next__(self) -> litellm.GenericStreamingChunk:
+        return litellm.GenericStreamingChunk(
+            text="word ", tool_use=None, is_finished=False, finish_reason="", index=0, usage=None
+        )
+
+    def close(self) -> None:
+        self.closed = True
+
+
+class _OpenStreamLLM(CustomLLM):
+    def __init__(self, stream: _OpenProviderStream) -> None:
+        super().__init__()
+        self._stream: Final = stream
+
+    def streaming(self, **kwargs: object) -> Iterator[litellm.GenericStreamingChunk]:
+        return self._stream
+
+
+def test_dropping_a_half_read_sync_generate_content_stream_closes_the_provider_stream(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    provider_stream: Final = _OpenProviderStream()
+    monkeypatch.setattr(
+        litellm,
+        "custom_provider_map",
+        [{"provider": "open_stream_test", "custom_handler": _OpenStreamLLM(provider_stream)}],
+    )
+    monkeypatch.setattr(litellm, "_custom_providers", [*litellm._custom_providers])
+    monkeypatch.setattr(litellm, "provider_list", [*litellm.provider_list])
+    litellm.utils.custom_llm_setup()
+
+    first_frame: Final = next(generate_content_stream(model="open_stream_test/m", contents=_WEATHER_CONTENTS))
+    gc.collect()
+
+    assert first_frame.startswith(b"data: ")
+    assert provider_stream.closed
+
+
+def test_sync_generate_content_stream_answers_a_full_response_when_the_completion_is_not_streamed():
+    result: Final = generate_content_stream(
+        model="hosted_vllm/grok",
+        contents=_WEATHER_CONTENTS,
+        api_base="http://upstream.test/v1",
+        api_key="k",
+        mock_response=_CHAT_BODY,
+    )
 
     assert result["candidates"][0]["content"]["parts"] == [{"text": "144"}]
 
