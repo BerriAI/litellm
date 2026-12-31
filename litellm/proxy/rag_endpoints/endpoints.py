@@ -11,7 +11,7 @@ import json
 import re
 from collections.abc import Iterable, Mapping, Sequence
 from types import MappingProxyType
-from typing import TYPE_CHECKING, Any, Final, Protocol
+from typing import TYPE_CHECKING, Any, Final, Protocol, runtime_checkable
 from urllib.parse import urlsplit
 
 import meteorjson
@@ -35,6 +35,7 @@ from litellm.proxy.auth.user_api_key_auth import UserAPIKeyAuth, user_api_key_au
 from litellm.proxy.common_request_processing import (
     ProxyBaseLLMRequestProcessing,
     open_sse_before_first_byte,
+    proxy_exception_from_route_error,
     refuse_s3_media_the_key_may_not_read,
     ttft_keepalive_interval,
 )
@@ -461,6 +462,44 @@ def _first_choice_search_results(response: ModelResponse) -> Mapping[str, object
     if not isinstance(first_choice, Choices) or first_choice.message.provider_specific_fields is None:
         return None
     return _as_string_keyed_mapping(first_choice.message.provider_specific_fields.get("search_results"))
+
+
+@runtime_checkable
+class _MessageFileAccessChecker(Protocol):
+    def get_file_ids_from_messages(self, messages: Sequence[Mapping[str, object]]) -> Sequence[str]: ...
+
+    async def check_file_ids_access(
+        self,
+        file_ids: Sequence[str],
+        user_api_key_dict: UserAPIKeyAuth,
+        *,
+        include_gemini_files_api_uris: bool = False,
+    ) -> None: ...
+
+
+class _MessageFileRefused(Exception):
+    def __init__(self, error: ProxyException) -> None:
+        super().__init__(error.message)
+        self.error: Final = error
+
+
+async def _refuse_files_the_key_may_not_read(
+    data: Mapping[str, object],
+    user_api_key_dict: UserAPIKeyAuth,
+    general_settings: Mapping[str, object],
+    managed_files_obj: object | None,
+) -> None:
+    await refuse_s3_media_the_key_may_not_read(data, user_api_key_dict, general_settings, managed_files_obj)
+    messages: Final = _as_list(data.get("messages"))
+    if messages is None or not isinstance(managed_files_obj, _MessageFileAccessChecker):
+        return
+    file_ids: Final = managed_files_obj.get_file_ids_from_messages(
+        tuple(filter(None, map(_as_string_keyed_mapping, messages)))
+    )
+    try:
+        await managed_files_obj.check_file_ids_access(file_ids, user_api_key_dict, include_gemini_files_api_uris=True)
+    except HTTPException as error:
+        raise _MessageFileRefused(proxy_exception_from_route_error(error)) from error
 
 
 async def _with_managed_search_result_ids(
@@ -1201,9 +1240,8 @@ async def rag_query(
                 {key: value for key, value in retrieval_config.items() if key not in EXPLICIT_CREDENTIAL_KEYS}
             )
         )
-        await refuse_s3_media_the_key_may_not_read(
-            data, user_api_key_dict, general_settings, proxy_logging_obj.get_proxy_hook("managed_files")
-        )
+        managed_files_obj: Final = proxy_logging_obj.get_proxy_hook("managed_files")
+        await _refuse_files_the_key_may_not_read(data, user_api_key_dict, general_settings, managed_files_obj)
         request_data: Final[dict[str, object]] = await add_litellm_data_to_request(
             data={},
             request=request,
@@ -1276,10 +1314,10 @@ async def rag_query(
 
         response: Final = await query()
         fastapi_response.headers.update(custom_headers_for(response))
-        return await _with_managed_search_result_ids(
-            response, proxy_logging_obj.get_proxy_hook("managed_files"), user_api_key_dict
-        )
+        return await _with_managed_search_result_ids(response, managed_files_obj, user_api_key_dict)
 
+    except _MessageFileRefused as refused:
+        raise refused.error from refused
     except HTTPException:
         raise
     except Exception as e:

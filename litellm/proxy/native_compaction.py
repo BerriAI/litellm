@@ -13,7 +13,9 @@ from litellm.litellm_core_utils.initialize_dynamic_callback_params import (
     inherit_message_logging_privacy,
     initialize_standard_callback_dynamic_params,
 )
+from litellm.litellm_core_utils.internal_call_metadata import names_a_logging_record_id
 from litellm.llms.custom_httpx.asgi_handler import get_async_asgi_client
+from litellm.proxy._types import CLAUDE_CODE_GATEWAY_PREFIX
 from litellm.proxy.litellm_pre_call_utils import UNTRUSTED_REQUEST_HEADER_CONTROL_FIELDS
 from litellm.router_strategy.complexity_router.context_compaction import (
     compaction_executor,
@@ -44,12 +46,23 @@ async def with_proxy_compaction_executor(call: Awaitable[_ResultT], request: Req
         async def dispatch() -> Mapping[str, object]:
             scope: Final = _JSON_OBJECT.validate_python(request.scope)
             root_path: Final = _ROOT_PATH.validate_python(scope.get("root_path", ""))
-            path: Final = "/v1/chat/completions" if protocol == "chat" else "/v1/messages"
+            # A Claude Code gateway parent re-enters through its own messages route: a backend component
+            # serves that one and leaves /v1/messages to the gateway component.
+            parent_route: Final[object] = getattr(scope.get("route"), "path", None)
+            via_claude_code_gateway: Final = isinstance(parent_route, str) and parent_route.startswith(
+                f"{CLAUDE_CODE_GATEWAY_PREFIX}/"
+            )
+            path: Final = (
+                "/v1/chat/completions"
+                if protocol == "chat"
+                else f"{CLAUDE_CODE_GATEWAY_PREFIX if via_claude_code_gateway else ''}/v1/messages"
+            )
             url: Final = str(request.url.replace(path=root_path.rstrip("/") + path, query="", fragment=""))
             headers: Final = tuple(
                 (name, value)
                 for name, value in request.headers.raw
                 if name.lower() not in _REMOVED_HEADERS
+                and not names_a_logging_record_id(name.decode("latin-1"))
                 and not (logging_disabled and name.decode("latin-1").lower() in UNTRUSTED_REQUEST_HEADER_CONTROL_FIELDS)
             )
             with (
