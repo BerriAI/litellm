@@ -2432,18 +2432,18 @@ def test_a_connection_error_with_no_attached_request_maps_to_the_error_line_with
     assert "test_exception_mapping_utils.py" not in str(raised.value)
 
 
-@pytest.mark.parametrize("custom_llm_provider", ["cohere_chat", "anthropic"])
+@pytest.mark.parametrize("custom_llm_provider", sorted(provider.value for provider in LlmProviders))
 def test_a_connection_error_with_no_message_names_the_error_type(
     custom_llm_provider: str, quiet_exception_mapping
 ) -> None:
-    with pytest.raises(litellm.APIConnectionError) as raised:
+    with pytest.raises(openai.APIError) as raised:
         _raise_and_map(
             model="some-model",
             original_exception=httpx.ReadError("", request=httpx.Request("POST", "https://api.example.com/v1/chat")),
             custom_llm_provider=custom_llm_provider,
         )
 
-    assert raised.value.message.endswith("Exception - ReadError")
+    assert str(raised.value).splitlines()[0].endswith("- ReadError")
 
 
 @pytest.mark.parametrize("status_code", [403, 404, 422, 503])

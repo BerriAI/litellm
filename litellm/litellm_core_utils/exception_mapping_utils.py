@@ -815,7 +815,7 @@ def _map_openai_exception(
         # if no status code then it is an APIConnectionError: https://github.com/openai/openai-python#handling-errors
         # exception_mapping_worked = True
         raise APIConnectionError(
-            message=f"APIConnectionError: {exception_provider} - {message}",
+            message=f"APIConnectionError: {exception_provider} - {_error_text(message, original_exception)}",
             llm_provider=custom_llm_provider,
             model=model,
             litellm_debug_info=extra_information,
@@ -1025,7 +1025,7 @@ def _map_replicate_exception(
             )
     raise APIError(
         status_code=500,
-        message=f"ReplicateException - {original_exception}",
+        message=f"ReplicateException - {_error_text(str(original_exception), original_exception)}",
         llm_provider="replicate",
         model=model,
         request=httpx.Request(
@@ -2562,7 +2562,7 @@ def _map_azure_exception(
     else:
         # if no status code then it is an APIConnectionError: https://github.com/openai/openai-python#handling-errors
         raise APIConnectionError(
-            message=f"{exception_provider} APIConnectionError - {message or type(original_exception).__name__}",
+            message=f"{exception_provider} APIConnectionError - {_error_text(message, original_exception)}",
             llm_provider="azure",
             model=model,
             litellm_debug_info=extra_information,
@@ -2699,7 +2699,7 @@ def _map_openrouter_exception(
     else:
         # if no status code then it is an APIConnectionError: https://github.com/openai/openai-python#handling-errors
         raise APIConnectionError(
-            message=f"APIConnectionError: {exception_provider} - {message}",
+            message=f"APIConnectionError: {exception_provider} - {_error_text(message, original_exception)}",
             llm_provider=custom_llm_provider,
             model=model,
             litellm_debug_info=extra_information,
@@ -2962,6 +2962,10 @@ def _is_guardrail_block(original_exception: Exception) -> bool:
     from litellm.integrations.custom_guardrail import is_guardrail_intervention
 
     return is_guardrail_intervention(original_exception)
+
+
+def _error_text(text: str | None, exception: object) -> str:
+    return text or type(exception).__name__
 
 
 def _is_connection_error(exception: object) -> bool:
@@ -3312,7 +3316,7 @@ def exception_type(
             )
             if _is_connection_error(original_exception):
                 raise APIConnectionError(
-                    message=f"{exception_provider} - {error_str or type(original_exception).__name__}",
+                    message=f"{exception_provider} - {_error_text(error_str, original_exception)}",
                     llm_provider=custom_llm_provider,
                     model=model,
                 )
