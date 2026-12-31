@@ -113,6 +113,53 @@ def test_coreweave_inkling_2_small_forwards_reasoning_effort(respx_mock: respx.M
 
 
 @pytest.mark.usefixtures("local_model_cost_map")
+@pytest.mark.parametrize("model", ["coreweave/thinkingmachines/Inkling-2-Small", _ROUTE])
+@pytest.mark.parametrize("effort", ["default", {"effort": "low"}])
+def test_coreweave_drops_reasoning_effort_values_it_rejects_only_when_drop_params_is_set(
+    respx_mock: respx.MockRouter, model: str, effort: str | dict[str, str]
+) -> None:
+    route: Final = respx_mock.post(f"{_BASE}/chat/completions").respond(
+        json=litellm.ModelResponse(model=model).model_dump()
+    )
+    messages: Final = [{"role": "user", "content": "Hi"}]
+    with pytest.raises(litellm.UnsupportedParamsError, match="reasoning_effort"):
+        litellm.completion(model=model, api_key="explicit", messages=messages, **{"reasoning_effort": effort})
+    assert not route.called
+    litellm.completion(
+        model=model, api_key="explicit", messages=messages, drop_params=True, **{"reasoning_effort": effort}
+    )
+    assert "reasoning_effort" not in json.loads(route.calls.last.request.content)
+
+
+_INKLING_REPLY: Final = {
+    "id": "chatcmpl_test",
+    "object": "chat.completion",
+    "created": 1,
+    "model": "thinkingmachines/Inkling-2-Small",
+    "choices": [{"index": 0, "message": {"role": "assistant", "content": "OK"}, "finish_reason": "stop"}],
+    "usage": {"prompt_tokens": 10, "completion_tokens": 2, "total_tokens": 12},
+}
+
+
+@pytest.mark.usefixtures("local_model_cost_map")
+@pytest.mark.parametrize(("effort", "sent"), [("max", "max"), ("default", None)])
+def test_coreweave_inkling_2_small_sends_the_messages_effort_coreweave_accepts(
+    respx_mock: respx.MockRouter, effort: str, sent: str | None
+) -> None:
+    route: Final = respx_mock.post(f"{_BASE}/chat/completions").respond(json=_INKLING_REPLY)
+    litellm.anthropic.messages.create(
+        model="coreweave/thinkingmachines/Inkling-2-Small",
+        api_key="explicit",
+        max_tokens=64,
+        messages=[{"role": "user", "content": "Hi"}],
+        thinking={"type": "adaptive"},
+        output_config={"effort": effort},
+        drop_params=True,
+    )
+    assert json.loads(route.calls.last.request.content).get("reasoning_effort") == sent
+
+
+@pytest.mark.usefixtures("local_model_cost_map")
 @pytest.mark.parametrize("drop_params", [False, True])
 def test_unlisted_coreweave_adapter_keeps_tools(respx_mock: respx.MockRouter, drop_params: bool) -> None:
     adapter: Final = "wandb-artifact:///team/project/adapter:v0"

@@ -52386,6 +52386,15 @@
         "max_input_tokens": 1048576,
         "mode": "chat",
         "output_cost_per_token": 1e-06,
+        "reasoning_effort_levels": [
+            "none",
+            "minimal",
+            "low",
+            "medium",
+            "high",
+            "xhigh",
+            "max"
+        ],
         "source": "https://trace.wandb.ai/inference/modelsdev/models",
         "supports_function_calling": true,
         "supports_prompt_caching": true,
