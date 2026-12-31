@@ -2,6 +2,7 @@ import asyncio
 import base64
 import fnmatch
 import functools
+import hashlib
 import itertools
 import logging
 import mimetypes
@@ -28,7 +29,7 @@ from pydantic import BaseModel, ConfigDict, TypeAdapter, ValidationError
 
 from litellm._logging import verbose_proxy_logger
 from litellm.batches.batch_utils import RecordedBatchCost
-from litellm.constants import MAX_FILE_LIST_LIMIT, UNPOLLED_BATCH_STATUSES
+from litellm.constants import MAX_FILE_LIST_LIMIT, MODEL_INFO_CACHE_SIZE, UNPOLLED_BATCH_STATUSES
 from litellm.cost.shared.guardrail_cost import guardrail_share_of_spend
 from litellm.litellm_core_utils import file_id_codec
 from litellm.litellm_core_utils.batch_utils import BATCH_COST_REQUEST_ID_SUFFIX, batch_cost_is_final
@@ -63,6 +64,7 @@ if TYPE_CHECKING:
     from opentelemetry.trace import Span
     from prisma.models import LiteLLM_ManagedObjectTable, LiteLLM_SpendLogs
 
+    from litellm.litellm_core_utils.model_cost_table import ModelCostVersion
     from litellm.proxy._types import UserAPIKeyAuth
     from litellm.proxy.utils import PrismaClient
     from litellm.router import Router
@@ -825,6 +827,7 @@ class _DeploymentParams(BaseModel):
     model_config = ConfigDict(frozen=True, extra="ignore")
 
     model: str = ""
+    litellm_credential_name: str | None = None
 
 
 class _DeploymentInfo(BaseModel):
@@ -920,21 +923,72 @@ def _is_same_endpoint(api_base: object, proxy_provider_api_base: str | None) -> 
     )
 
 
-def _deployments_serving(
-    registry: "RouterRegistry", model_name: str, team_id: str | None, custom_llm_provider: str
-) -> Iterator[tuple[_DeploymentNames | None, Mapping[str, object]]]:
+def _key_fingerprint(api_key: object) -> bytes | None:
+    if api_key is None:
+        return None
+    return hashlib.sha256(api_key.encode()).digest() if isinstance(api_key, str) else b"not a plain key"
+
+
+@dataclass(frozen=True, slots=True)
+class _Account:
+    api_base: object
+    api_key_fingerprint: bytes | None
+
+    @classmethod
+    def of(cls, credentials: Mapping[str, object]) -> "_Account":
+        return cls(credentials.get("api_base"), _key_fingerprint(credentials.get("api_key")))
+
+
+@dataclass(frozen=True, slots=True)
+class _Served:
+    deployment: _DeploymentNames
+    model_id: str
+    account: _Account | None
+
+
+def _served(
+    registry: "RouterRegistry", deployment: _DeploymentNames, team_id: str | None, custom_llm_provider: str
+) -> _Served | None:
+    model_id: Final = deployment.model_info.id
+    if model_id is None:
+        return None
+    if deployment.litellm_params.litellm_credential_name is not None:
+        return _Served(deployment, model_id, None)
+    credentials: Final = _provider_credentials(registry, model_id, team_id, custom_llm_provider)
+    return None if credentials is None else _Served(deployment, model_id, _Account.of(credentials))
+
+
+_ServedKey: TypeAlias = tuple[int, int, str | None, str, str]
+_served_by_registry_version: Final[dict[_ServedKey, tuple[_Served, ...] | None]] = {}  # mutable-ok: cache
+
+
+def _served_by(
+    registry: "RouterRegistry",
+    registry_version: _RegistryVersion,
+    model_name: str,
+    team_id: str | None,
+    custom_llm_provider: str,
+) -> tuple[_Served, ...] | None:
+    key: Final = (*registry_version, team_id, custom_llm_provider, model_name)
+    if key in _served_by_registry_version:
+        return _served_by_registry_version[key]
     listed: Final = _DEPLOYMENTS.validate_python(registry.deployments(model_name, source="all", team_id=team_id) or ())
-    if not listed:
-        group_credentials: Final = _provider_credentials(registry, model_name, team_id, custom_llm_provider)
-        yield from () if group_credentials is None else ((None, group_credentials),)
-        return
-    yield from (
-        (deployment, credentials)
-        for deployment in listed
-        if deployment.model_info.id is not None
-        and (credentials := _provider_credentials(registry, deployment.model_info.id, team_id, custom_llm_provider))
-        is not None
+    served: Final = (
+        tuple(
+            each
+            for deployment in listed
+            if (each := _served(registry, deployment, team_id, custom_llm_provider)) is not None
+        )
+        if listed
+        else None
     )
+    oldest: Final = next(iter(_served_by_registry_version), None)
+    if oldest is not None and (
+        oldest[:2] != registry_version or len(_served_by_registry_version) >= MODEL_INFO_CACHE_SIZE
+    ):
+        _served_by_registry_version.clear()
+    _served_by_registry_version[key] = served
+    return served
 
 
 def _names_reaching(
@@ -955,20 +1009,25 @@ class _Preference(IntEnum):
 
 
 @dataclass(frozen=True, slots=True)
+class _ReadWhenPicked:
+    model_id: str
+
+
+@dataclass(frozen=True, slots=True)
 class _Candidate:
     names: tuple[str, ...]
-    credentials: Mapping[str, object]
     preference: _Preference
+    credentials: Mapping[str, object] | _ReadWhenPicked
 
 
 @dataclass(frozen=True, slots=True)
 class _ProxyAccount:
-    api_key: str | None
+    api_key_fingerprint: bytes | None
     api_base: str | None
 
-    def preference(self, credentials: Mapping[str, object], from_the_team: bool) -> _Preference:
-        on_the_providers_own_endpoint: Final = _is_same_endpoint(credentials.get("api_base"), self.api_base)
-        if on_the_providers_own_endpoint and credentials.get("api_key") in (None, self.api_key):
+    def preference(self, account: _Account, from_the_team: bool) -> _Preference:
+        on_the_providers_own_endpoint: Final = _is_same_endpoint(account.api_base, self.api_base)
+        if on_the_providers_own_endpoint and account.api_key_fingerprint in (None, self.api_key_fingerprint):
             return _Preference.PROXY_ACCOUNT
         if from_the_team:
             return _Preference.TEAM_DEPLOYMENT
@@ -978,53 +1037,95 @@ class _ProxyAccount:
 @dataclass(frozen=True, slots=True)
 class _Walk:
     registry: "RouterRegistry"
+    registry_version: _RegistryVersion
     team_id: str | None
     custom_llm_provider: str
     aliases: Mapping[str, str]
     identifiers_by_group: Mapping[str, frozenset[str]]
 
+    def read(self, model_id: str) -> Mapping[str, object] | None:
+        return _provider_credentials(self.registry, model_id, self.team_id, self.custom_llm_provider)
+
+    def _candidate(self, names: tuple[str, ...], served: _Served, proxy_account: _ProxyAccount) -> _Candidate | None:
+        if served.account is not None:
+            return _Candidate(
+                names, proxy_account.preference(served.account, from_the_team=False), _ReadWhenPicked(served.model_id)
+            )
+        credentials: Final = self.read(served.model_id)
+        if credentials is None:
+            return None
+        return _Candidate(names, proxy_account.preference(_Account.of(credentials), from_the_team=False), credentials)
+
+    def _group_candidates(self, model_name: str, proxy_account: _ProxyAccount) -> Iterator[_Candidate]:
+        served: Final = _served_by(
+            self.registry, self.registry_version, model_name, self.team_id, self.custom_llm_provider
+        )
+        if served is not None:
+            yield from (
+                candidate
+                for each in served
+                if (
+                    candidate := self._candidate(
+                        _names_reaching(model_name, each.deployment, self.aliases, self.identifiers_by_group),
+                        each,
+                        proxy_account,
+                    )
+                )
+                is not None
+            )
+            return
+        group_credentials: Final = self.read(model_name)
+        if group_credentials is not None:
+            yield _Candidate(
+                _names_reaching(model_name, None, self.aliases, self.identifiers_by_group),
+                proxy_account.preference(_Account.of(group_credentials), from_the_team=False),
+                group_credentials,
+            )
+
     def candidates(
         self, team_deployments: Sequence[TeamProviderDeployment], model_names: Iterator[str]
     ) -> Iterator[_Candidate]:
         proxy_account: Final = _ProxyAccount(
-            get_secret_str(f"{self.custom_llm_provider.upper()}_API_KEY"),
+            _key_fingerprint(get_secret_str(f"{self.custom_llm_provider.upper()}_API_KEY")),
             _proxy_provider_api_base(self.custom_llm_provider),
         )
         yield from (
             _Candidate(
                 _names_reaching(deployment.public_model_name, None, self.aliases, self.identifiers_by_group),
+                proxy_account.preference(_Account.of(deployment.credentials), from_the_team=True),
                 deployment.credentials,
-                proxy_account.preference(deployment.credentials, from_the_team=True),
             )
             for deployment in team_deployments
         )
         for model_name in model_names:
-            yield from (
-                _Candidate(
-                    _names_reaching(model_name, deployment, self.aliases, self.identifiers_by_group),
-                    credentials,
-                    proxy_account.preference(credentials, from_the_team=False),
-                )
-                for deployment, credentials in _deployments_serving(
-                    self.registry, model_name, self.team_id, self.custom_llm_provider
-                )
-            )
+            yield from self._group_candidates(model_name, proxy_account)
 
 
 async def _first_usable(
-    candidates: Iterator[_Candidate], caller_may_use: Callable[[Sequence[str]], Awaitable[bool]]
+    candidates: Iterator[_Candidate],
+    caller_may_use: Callable[[Sequence[str]], Awaitable[bool]],
+    read: Callable[[str], Mapping[str, object] | None],
 ) -> Mapping[str, object] | None:
+    def credentials_of(candidate: _Candidate) -> Mapping[str, object] | None:
+        if isinstance(candidate.credentials, _ReadWhenPicked):
+            return read(candidate.credentials.model_id)
+        return candidate.credentials
+
     walked: Final = itertools.tee(candidates)
     for candidate in walked[0]:
-        if candidate.preference is _Preference.PROXY_ACCOUNT and await caller_may_use(candidate.names):
-            return candidate.credentials
+        if (
+            candidate.preference is _Preference.PROXY_ACCOUNT
+            and await caller_may_use(candidate.names)
+            and (credentials := credentials_of(candidate)) is not None
+        ):
+            return credentials
     off_the_proxys_account: Final = sorted(
         (candidate for candidate in walked[1] if candidate.preference is not _Preference.PROXY_ACCOUNT),
         key=lambda candidate: candidate.preference,
     )
     for candidate in off_the_proxys_account:
-        if await caller_may_use(candidate.names):
-            return candidate.credentials
+        if await caller_may_use(candidate.names) and (credentials := credentials_of(candidate)) is not None:
+            return credentials
     return None
 
 
@@ -1069,7 +1170,9 @@ async def provider_credentials_the_caller_may_use(
                 return True
         return False
 
-    walk: Final = _Walk(registry, team_id, custom_llm_provider, aliases, identifiers_by_group)
+    walk: Final = _Walk(
+        registry, (id(llm_router), registry.version), team_id, custom_llm_provider, aliases, identifiers_by_group
+    )
     candidate_names: Final = _names_the_caller_may_reach(
         tuple(dict.fromkeys(registry.names(team_id=team_id))), allowlist, aliases, identifiers_by_group
     )
@@ -1078,6 +1181,7 @@ async def provider_credentials_the_caller_may_use(
             _team_provider_deployments(llm_router, user_api_key_dict, custom_llm_provider), candidate_names
         ),
         caller_may_use,
+        walk.read,
     )
 
 
@@ -1265,14 +1369,27 @@ def _key_reaches(model: str, key_model_allowlist: Sequence[str]) -> bool:
     )
 
 
+@functools.lru_cache(maxsize=MODEL_INFO_CACHE_SIZE)
+def _reached_by_provider_prefix(model: str, patterns: tuple[str, ...], _model_cost_version: "ModelCostVersion") -> bool:
+    from litellm.proxy.auth.auth_checks import model_matches_any_wildcard_pattern_in_list
+
+    return model_matches_any_wildcard_pattern_in_list(model=model, allowed_model_list=patterns)
+
+
 def _key_reaches_any(models: Sequence[str], key_model_allowlist: Sequence[str]) -> bool:
-    from litellm.proxy.auth.auth_checks import is_model_allowed_by_pattern, model_matches_any_wildcard_pattern_in_list
+    from litellm.litellm_core_utils.model_cost_table import model_cost_version
+    from litellm.proxy.auth.auth_checks import is_model_allowed_by_pattern
 
     patterns: Final = tuple(pattern for pattern in key_model_allowlist if "*" in pattern)
-    return any(
+    if any(
         model in key_model_allowlist or any(is_model_allowed_by_pattern(model, pattern) for pattern in patterns)
         for model in models
-    ) or any(model_matches_any_wildcard_pattern_in_list(model=model, allowed_model_list=patterns) for model in models)
+    ):
+        return True
+    if not patterns:
+        return False
+    cost_map_version: Final = model_cost_version(apply_due_prices=False)
+    return any(_reached_by_provider_prefix(model, patterns, cost_map_version) for model in models)
 
 
 def _models_the_key_names_for(public_model_name: str, key_model_allowlist: Sequence[str]) -> tuple[str, ...]:

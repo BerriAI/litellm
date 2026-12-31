@@ -4946,6 +4946,76 @@ async def test_a_deployment_added_after_a_refusal_serves_the_next_calls(monkeypa
 
 
 @pytest.mark.asyncio
+async def test_a_deployment_moved_onto_the_proxys_own_key_serves_the_next_call(monkeypatch: pytest.MonkeyPatch) -> None:
+    from litellm.proxy import proxy_server
+    from litellm.proxy.vector_store_endpoints.utils import model_less_vector_store_credentials
+
+    monkeypatch.setenv("OPENAI_API_KEY", _PROCESS_OPENAI_KEY)
+    first_project: Final = _openai_deployment("gpt-first-project", "gpt-first-project", api_key="first-project-key")
+    router: Final = litellm.Router(
+        model_list=[
+            *_QA_MODEL_LIST,
+            first_project,
+            _openai_deployment("gpt-second-project", "gpt-second-project", api_key="second-project-key"),
+        ]
+    )
+    monkeypatch.setattr(proxy_server, "llm_router", router)
+    caller: Final = UserAPIKeyAuth(api_key="hashed-two-project-key", models=["gpt-first-project", "gpt-second-project"])
+
+    before_the_move: Final = await model_less_vector_store_credentials(router, caller, "openai")
+    router.set_model_list(
+        [
+            *_QA_MODEL_LIST,
+            first_project,
+            _openai_deployment("gpt-second-project", "gpt-second-project", api_key="os.environ/OPENAI_API_KEY"),
+        ]
+    )
+    after_the_move: Final = await model_less_vector_store_credentials(router, caller, "openai")
+
+    assert getattr(before_the_move, "credentials", {}).get("api_key") == "first-project-key"
+    assert getattr(after_the_move, "credentials", {}).get("api_key") == _PROCESS_OPENAI_KEY
+
+
+@pytest.mark.asyncio
+async def test_a_deployment_on_a_stored_credential_follows_that_credential_when_it_changes(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from litellm.proxy import proxy_server
+    from litellm.proxy.vector_store_endpoints.utils import model_less_vector_store_credentials
+    from litellm.types.utils import CredentialItem
+
+    def stored_credential(api_key: str) -> list[CredentialItem]:
+        return [
+            CredentialItem(
+                credential_name="rotating-openai-credential", credential_values={"api_key": api_key}, credential_info={}
+            )
+        ]
+
+    monkeypatch.setenv("OPENAI_API_KEY", _PROCESS_OPENAI_KEY)
+    monkeypatch.setattr(litellm, "credential_list", stored_credential("other-project-key"))
+    router: Final = litellm.Router(
+        model_list=[
+            *_QA_MODEL_LIST,
+            _openai_deployment("gpt-own-key", "gpt-own-key", api_key="own-deployment-key"),
+            {
+                "model_name": "gpt-stored-credential",
+                "litellm_params": {"model": "openai/gpt-5.5", "litellm_credential_name": "rotating-openai-credential"},
+                "model_info": {"id": "gpt-stored-credential"},
+            },
+        ]
+    )
+    monkeypatch.setattr(proxy_server, "llm_router", router)
+    caller: Final = UserAPIKeyAuth(api_key="hashed-credential-key", models=["gpt-own-key", "gpt-stored-credential"])
+
+    before_the_change: Final = await model_less_vector_store_credentials(router, caller, "openai")
+    monkeypatch.setattr(litellm, "credential_list", stored_credential(_PROCESS_OPENAI_KEY))
+    after_the_change: Final = await model_less_vector_store_credentials(router, caller, "openai")
+
+    assert getattr(before_the_change, "credentials", {}).get("api_key") == "own-deployment-key"
+    assert getattr(after_the_change, "credentials", {}).get("api_key") == _PROCESS_OPENAI_KEY
+
+
+@pytest.mark.asyncio
 async def test_a_team_key_with_no_team_access_groups_keeps_its_own_list(monkeypatch: pytest.MonkeyPatch) -> None:
     from litellm.proxy._types import LiteLLM_TeamTableCachedObj
     from litellm.redis.stores.auth_cache import AuthObject
