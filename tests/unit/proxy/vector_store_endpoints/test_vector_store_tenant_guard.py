@@ -536,6 +536,33 @@ async def test_a_nul_byte_vector_store_id_is_a_400_and_never_reaches_the_store_l
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("tool_type", [{"nested": "value"}, "vector_store"], ids=["object-type", "string-type"])
+async def test_a_malformed_store_id_list_in_another_tool_type_is_a_400_that_does_not_repeat_the_tool_type(tool_type):
+    from litellm.proxy.common_request_processing import (
+        _authorize_response_file_search_vector_stores,
+    )
+
+    lookup = AsyncMock(return_value=[])
+
+    with (
+        patch.object(litellm, "vector_store_registry", None),
+        patch("litellm.proxy.proxy_server.prisma_client", MagicMock()),
+        patch("litellm.proxy.auth.auth_checks.get_managed_vector_store_rows_by_uuids", lookup),
+    ):
+        with pytest.raises(HTTPException) as exc_info:
+            await _authorize_response_file_search_vector_stores(
+                data={"tools": [{"type": tool_type, "vector_store_ids": "vs_other_team"}]},
+                user_api_key_dict=UserAPIKeyAuth(team_id="team-a"),
+            )
+
+    assert (exc_info.value.status_code, exc_info.value.detail, lookup.await_count) == (
+        400,
+        {"error": "tool.vector_store_ids must be a list of strings"},
+        0,
+    )
+
+
+@pytest.mark.asyncio
 async def test_vertex_discovery_denies_other_team_vector_store_credentials():
     from litellm.proxy.pass_through_endpoints.llm_passthrough_endpoints import (
         _base_vertex_proxy_route,

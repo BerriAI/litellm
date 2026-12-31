@@ -1490,6 +1490,10 @@ def proxy_exception_from_route_error(exc: Exception) -> ProxyException:
     )
 
 
+def _tool_kind(tool: Mapping[str, object]) -> str:
+    return "file_search" if tool.get("type") == "file_search" else "tool"
+
+
 def _tool_vector_store_ids(tool: object) -> tuple[str, ...]:
     fields: Final = as_str_mapping(tool)
     if fields is None:
@@ -1502,7 +1506,7 @@ def _tool_vector_store_ids(tool: object) -> tuple[str, ...]:
     if ids is None or len(valid_ids) != len(ids):
         raise HTTPException(
             status_code=400,
-            detail={"error": f"{fields.get('type') or 'tool'}.vector_store_ids must be a list of strings"},
+            detail={"error": f"{_tool_kind(fields)}.vector_store_ids must be a list of strings"},
         )
     return valid_ids
 
