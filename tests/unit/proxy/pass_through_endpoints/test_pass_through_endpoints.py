@@ -4681,18 +4681,17 @@ async def _run_pass_through_and_capture_wire_url(
     mock_request.state.iap_authenticated = iap_authenticated
     mock_request.body = AsyncMock(return_value=b"")
 
-    mock_proxy_logging = MagicMock()
-    mock_proxy_logging.pre_call_hook = AsyncMock(
-        side_effect=lambda user_api_key_dict, data, call_type, endpoint_type=None: data
-    )
-    mock_proxy_logging.post_call_failure_hook = AsyncMock()
-    mock_proxy_logging.post_call_response_headers_hook = AsyncMock(return_value={})
-    mock_proxy_logging.get_proxy_hook = MagicMock(return_value=managed_files_hook)
-
     try:
         with ExitStack() as stack:
-            stack.enter_context(patch("litellm.proxy.proxy_server.proxy_logging_obj", mock_proxy_logging))
             if managed_files_hook is not None:
+                mock_proxy_logging = MagicMock()
+                mock_proxy_logging.pre_call_hook = AsyncMock(
+                    side_effect=lambda user_api_key_dict, data, call_type, endpoint_type=None: data
+                )
+                mock_proxy_logging.post_call_failure_hook = AsyncMock()
+                mock_proxy_logging.post_call_response_headers_hook = AsyncMock(return_value={})
+                mock_proxy_logging.get_proxy_hook = MagicMock(return_value=managed_files_hook)
+                stack.enter_context(patch("litellm.proxy.proxy_server.proxy_logging_obj", mock_proxy_logging))
                 stack.enter_context(
                     patch(
                         "litellm.proxy.proxy_server.general_settings",
