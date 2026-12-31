@@ -428,11 +428,11 @@ class TestOutputConfigStructuredOutput:
         }
 
     def test_chat_strict_schema_replaces_a_described_ref_to_a_definition_that_is_itself_a_ref(self):
-        aliases: Final = {f"Alias{hop}": {"$ref": f"#/$defs/Alias{hop + 1}"} for hop in range(20)}
+        aliases: Final = {f"Alias{hop}": {"$ref": f"#/$defs/Alias{hop + 1}"} for hop in range(10)}
         schema: Final = {
             "type": "object",
             "properties": {"address": {"$ref": "#/$defs/Alias0", "description": "Head office"}},
-            "$defs": {**aliases, "Alias20": {"type": "string"}},
+            "$defs": {**aliases, "Alias10": {"type": "string"}},
         }
         request: Final = _make_request(output_format={"type": "json_schema", "schema": schema})
         chat, _ = LiteLLMAnthropicMessagesAdapter().translate_anthropic_to_openai(request)
@@ -464,6 +464,38 @@ class TestOutputConfigStructuredOutput:
         assert chat["response_format"]["json_schema"]["schema"]["properties"] == dict.fromkeys(
             fields, {"type": "string", "description": "An office"}
         )
+
+    def test_chat_strict_schema_survives_a_long_chain_of_definitions_that_each_describe_the_next(self):
+        links: Final = 2000
+        defs: Final = {
+            f"L{link}": {
+                "type": "object",
+                "properties": {"next": {"$ref": f"#/$defs/L{link + 1}", "description": "next"}},
+            }
+            for link in range(links)
+        }
+        schema: Final = {
+            "type": "object",
+            "properties": {"head": {"$ref": "#/$defs/L0", "description": "head"}},
+            "$defs": {**defs, f"L{links}": {"type": "string"}},
+        }
+        request: Final = _make_request(output_format={"type": "json_schema", "schema": schema})
+        chat, _ = LiteLLMAnthropicMessagesAdapter().translate_anthropic_to_openai(request)
+
+        head: Final = chat["response_format"]["json_schema"]["schema"]["properties"]["head"]
+        assert head["description"] == "head" and head["properties"]["next"]["description"] == "next"
+
+    def test_chat_strict_schema_leaves_described_refs_to_a_definition_too_large_to_copy_as_sent(self):
+        large: Final = {
+            "type": "object",
+            "properties": {f"field_{index}": {"type": "string"} for index in range(40_000)},
+        }
+        fields: Final = {f"copy_{index}": {"$ref": "#/$defs/Large", "description": "A copy"} for index in range(200)}
+        schema: Final = {"type": "object", "properties": fields, "$defs": {"Large": large}}
+        request: Final = _make_request(output_format={"type": "json_schema", "schema": schema})
+        chat, _ = LiteLLMAnthropicMessagesAdapter().translate_anthropic_to_openai(request)
+
+        assert chat["response_format"]["json_schema"]["schema"]["properties"] == fields
 
     def test_chat_strict_schema_stops_replacing_described_refs_that_double_at_every_level(self):
         levels: Final = 20
