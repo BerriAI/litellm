@@ -816,6 +816,113 @@ async def test_a_guardrail_answering_only_the_calls_it_changed_still_masks_them_
     assert data["input"][1]["arguments"] == '{"city": "[MASKED]"}'
 
 
+
+class StructuredInputsRecordingGuardrail(CustomGuardrail):
+    def __init__(self, guardrail_name: str) -> None:
+        super().__init__(guardrail_name=guardrail_name)
+        self.seen: list[GenericGuardrailAPIInputs] = []
+
+    async def apply_guardrail(
+        self,
+        inputs: GenericGuardrailAPIInputs,
+        request_data: dict[str, object],
+        input_type: Literal["request", "response"],
+        logging_obj: LiteLLMLoggingObj | None = None,
+    ) -> GenericGuardrailAPIInputs:
+        self.seen.append(copy.deepcopy(inputs))
+        return inputs
+
+
+def _row_texts(row: Mapping[str, object]) -> list[str]:
+    content: Final = row.get("content")
+    if isinstance(content, str):
+        return [content]
+    return [part["text"] for part in content or [] if isinstance(part, dict) and isinstance(part.get("text"), str)]
+
+
+@pytest.mark.asyncio
+async def test_every_text_a_guardrail_gets_sits_in_its_structured_message_in_order_beside_a_resent_search() -> None:
+    data: Final = _search_request(
+        {
+            "type": "web_search_call",
+            "id": "ws_1",
+            "status": "completed",
+            "action": {
+                "type": "search",
+                "query": "plum tree",
+                "queries": ["plum tree", "plum orchard"],
+                "sources": [{"type": "url", "url": "https://plum.example"}],
+            },
+        }
+    )
+    guardrail: Final = StructuredInputsRecordingGuardrail(guardrail_name="recorder")
+
+    await OpenAIResponsesHandler().process_input_messages(data, guardrail)
+
+    seen: Final = guardrail.seen[0]
+    assert [text for row in seen["structured_messages"] for text in _row_texts(row)] == seen["texts"]
+
+
+class StructuredRowMaskingGuardrail(CustomGuardrail):
+    async def apply_guardrail(
+        self,
+        inputs: GenericGuardrailAPIInputs,
+        request_data: dict[str, object],
+        input_type: Literal["request", "response"],
+        logging_obj: LiteLLMLoggingObj | None = None,
+    ) -> GenericGuardrailAPIInputs:
+        return {
+            **inputs,
+            "structured_messages": json.loads(
+                json.dumps(inputs.get("structured_messages") or []).replace("persimmon", "[MASKED]")
+            ),
+        }
+
+
+@pytest.mark.asyncio
+async def test_a_structured_message_rewrite_masks_a_resent_search_in_place() -> None:
+    search_item: Final = {
+        "type": "web_search_call",
+        "id": "ws_1",
+        "status": "completed",
+        "action": {"type": "search", "query": "persimmon tree", "queries": ["persimmon tree", "fig tree"]},
+    }
+    data: Final = _search_request(copy.deepcopy(search_item))
+
+    await OpenAIResponsesHandler().process_input_messages(data, StructuredRowMaskingGuardrail(guardrail_name="rows"))
+
+    assert data["input"][1] == {
+        **search_item,
+        "action": {"type": "search", "query": "[MASKED] tree", "queries": ["[MASKED] tree", "fig tree"]},
+    }
+
+
+class EmptyTextDroppingGuardrail(CustomGuardrail):
+    async def apply_guardrail(
+        self,
+        inputs: GenericGuardrailAPIInputs,
+        request_data: dict[str, object],
+        input_type: Literal["request", "response"],
+        logging_obj: LiteLLMLoggingObj | None = None,
+    ) -> GenericGuardrailAPIInputs:
+        return {**inputs, "texts": [text.replace("persimmon", "[MASKED]") for text in inputs.get("texts", []) if text]}
+
+
+@pytest.mark.asyncio
+async def test_an_empty_string_in_a_resent_search_never_reaches_guardrails_that_drop_empty_texts() -> None:
+    data: Final = _search_request(
+        {
+            "type": "web_search_call",
+            "id": "ws_1",
+            "status": "completed",
+            "action": {"type": "search", "query": "", "queries": ["persimmon tree", ""]},
+        }
+    )
+
+    await OpenAIResponsesHandler().process_input_messages(data, EmptyTextDroppingGuardrail(guardrail_name="drop-empty"))
+
+    assert data["input"][1]["action"] == {"type": "search", "query": "", "queries": ["[MASKED] tree", ""]}
+
 @pytest.mark.asyncio
 async def test_a_resent_gemini_search_that_no_provider_receives_is_never_scanned() -> None:
     search: Final = gemini_web_search_calls("resp_1", ["persimmon tree"])[0].model_dump()

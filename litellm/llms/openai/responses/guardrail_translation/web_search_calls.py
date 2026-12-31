@@ -42,7 +42,7 @@ def _json_text(value: object) -> str:
 
 def _search_texts(value: object, depth: int) -> Iterator[str]:
     if isinstance(value, str):
-        return iter((value,))
+        return iter((value,) if value else ())
     children: Final = _children(value)
     if children is None:
         return iter(())
@@ -72,7 +72,7 @@ def _decoded_subtree(value: object, text: str) -> object:
 
 def _with_search_texts(value: object, texts: Iterator[str], depth: int) -> object:
     if isinstance(value, str):
-        return next(texts)
+        return next(texts) if value else value
     if _children(value) is None:
         return value
     if depth >= DEFAULT_MAX_RECURSE_DEPTH:

@@ -47,7 +47,7 @@ from collections.abc import (
     Sequence,
 )
 from dataclasses import dataclass
-from functools import partial
+from functools import partial, reduce
 from itertools import accumulate, chain, count, groupby, repeat
 from types import MappingProxyType
 from typing import (
@@ -487,9 +487,28 @@ def _rewritten_compaction_item(item: Mapping[str, object], rewritten: object) ->
     return {**item, "encrypted_content": with_compaction_summary(encrypted_content, summary)}
 
 
+def _row_texts(row: object) -> tuple[str, ...] | None:
+    content: Final = stream_item_field(row, "content")
+    if isinstance(content, str):
+        return (content,)
+    parts: Final = as_object_list(content)
+    if parts is None:
+        return None
+    texts: Final = tuple(text for part in parts if isinstance(text := stream_item_field(part, "text"), str))
+    return texts if len(texts) == len(parts) else None
+
+
+def _rewritten_search_item(item: Mapping[str, object], rewritten: object) -> Mapping[str, object] | None:
+    texts: Final = _row_texts(rewritten)
+    fields: Final = None if texts is None else web_search_call_with_texts(item, texts)
+    return None if fields is None else {**item, **fields}
+
+
 def _rewritten_input_item(item: Mapping[str, object], rewritten: object) -> Mapping[str, object] | None:
     if compaction_summary(item) is not None:
         return _rewritten_compaction_item(item, rewritten)
+    if is_sent_web_search_call(item):
+        return _rewritten_search_item(item, rewritten)
     field: Final = _item_rewrite_field(item)
     if field is None or not isinstance(rewritten, Mapping):
         return None
@@ -1302,6 +1321,33 @@ def _texts_by_tool_row(
     )
 
 
+def _texts_by_search_row(
+    messages: Sequence[Mapping[str, object]],
+    input_data: "str | ResponseInputParam",
+    rows_of: Callable[[Mapping[str, object]], Sequence[object] | None],
+) -> Mapping[int, tuple[str, ...]]:
+    if isinstance(input_data, str):
+        return MappingProxyType({})
+
+    def matched(
+        found: tuple[tuple[int, Mapping[str, object]], ...], search: Mapping[str, object]
+    ) -> tuple[tuple[int, Mapping[str, object]], ...]:
+        search_rows: Final = rows_of(search) or ()
+        row: Final = search_rows[0] if len(search_rows) == 1 else None
+        start: Final = found[-1][0] + 1 if found else 0
+        index: Final = next((position for position in range(start, len(messages)) if messages[position] == row), None)
+        return found if index is None else (*found, (index, search))
+
+    searches: Final = tuple(item for item in input_data if is_sent_web_search_call(item))
+    return MappingProxyType({index: web_search_call_texts(search) for index, search in reduce(matched, searches, ())})
+
+
+def _search_row_as_text_parts(message: AllMessageValues, texts: tuple[str, ...]) -> AllMessageValues:
+    return cast(  # cast-ok: a hosted web search row whose content is the search's scanned text values
+        "AllMessageValues", {**message, "content": [{"type": "text", "text": text} for text in texts]}
+    )
+
+
 def _is_string_tool_row(message: Mapping[str, object]) -> bool:
     return message.get("role") == "tool" and isinstance(message.get("content"), str)
 
@@ -1730,15 +1776,28 @@ class OpenAIResponsesHandler(BaseTranslation):
         structured_messages: Final = self.get_structured_messages({**data, "input": chat_input})
         all_messages: Final = structured_messages or []
         texts_by_tool_row: Final = _texts_by_tool_row(all_messages, chat_input)
+        texts_by_search_row: Final[Mapping[int, tuple[str, ...]]] = (
+            _texts_by_search_row(
+                all_messages, chat_input, lambda search: self.get_structured_messages({"input": [search]})
+            )
+            if tool_calls_in_guardrail_scope(guardrail_to_apply)
+            else MappingProxyType({})
+        )
         scoped_indices: Final = tuple(
             index
             for index in scoped_structured_message_indices(
                 all_messages, scan_only_tool_results=scan_only, skip_system=skip_system, skip_tool=skip_tool
             )
             if not _is_textless_tool_row(all_messages[index], texts_by_tool_row.get(index))
+            and texts_by_search_row.get(index) != ()
         )
         split_rows: Final = tuple(
-            (_split_into_text_parts(all_messages[index], texts_by_tool_row.get(index, ())), all_messages[index])
+            (
+                _search_row_as_text_parts(all_messages[index], texts_by_search_row[index])
+                if index in texts_by_search_row
+                else _split_into_text_parts(all_messages[index], texts_by_tool_row.get(index, ())),
+                all_messages[index],
+            )
             for index in scoped_indices
         )
         scoped_structured_messages: Final = [split for split, _ in split_rows] if structured_messages else None
