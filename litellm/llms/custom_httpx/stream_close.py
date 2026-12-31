@@ -1,6 +1,18 @@
 import asyncio
+import gc
 import math
-from collections.abc import AsyncGenerator, AsyncIterator, Awaitable, Callable, Coroutine, Generator, Iterator
+import threading
+from collections.abc import (
+    AsyncGenerator,
+    AsyncIterator,
+    Awaitable,
+    Callable,
+    Coroutine,
+    Generator,
+    Iterator,
+    Mapping,
+)
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import asynccontextmanager, contextmanager, suppress
 from contextvars import ContextVar
 from dataclasses import dataclass
@@ -30,6 +42,32 @@ class SupportsClose(Protocol):
 def close_if_supported(stream: object) -> None:
     if isinstance(stream, SupportsClose):
         stream.close()
+
+
+_CYCLIC_GC_RUNNING: Final = threading.Event()
+_CLOSES_DEFERRED_FROM_GC: Final = ThreadPoolExecutor(max_workers=1, thread_name_prefix="litellm-gc-deferred-close")
+
+
+def _track_cyclic_gc(phase: str, _info: Mapping[str, int]) -> None:
+    if phase == "start":
+        _CYCLIC_GC_RUNNING.set()
+    else:
+        _CYCLIC_GC_RUNNING.clear()
+
+
+gc.callbacks.append(_track_cyclic_gc)
+
+
+def close_outside_cyclic_gc(close: Callable[[], None]) -> None:
+    """Runs a finalizer's close now, or on a worker thread when the cyclic collector is the one finalizing.
+
+    The collector can run on a thread that holds httpcore's connection-pool lock, and closing a response takes that
+    lock again, so closing inline there deadlocks the thread.
+    """
+    if _CYCLIC_GC_RUNNING.is_set():
+        _ = _CLOSES_DEFERRED_FROM_GC.submit(close)
+        return
+    close()
 
 
 def close_async_stream(close: Callable[[], Coroutine[object, object, None]]) -> None:

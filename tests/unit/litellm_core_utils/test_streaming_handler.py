@@ -12333,6 +12333,44 @@ def test_a_dropped_sync_stream_closes_its_response_without_garbage_collection(ro
         gc.enable()
 
 
+class _PoolLockedSseBody(_RecordingSseBody):
+    def __init__(self, pool_lock: threading.Lock) -> None:
+        super().__init__()
+        self.pool_lock: Final = pool_lock
+        self.close_blocked_on_its_own_thread: Final = threading.Event()
+
+    def close(self) -> None:
+        if not self.pool_lock.acquire(timeout=2):
+            self.close_blocked_on_its_own_thread.set()
+            return
+        self.pool_lock.release()
+        super().close()
+
+
+class _SelfReferencingHolder:
+    def __init__(self, stream: CustomStreamWrapper) -> None:
+        self.stream: Final = stream
+        self.holder: Final = self
+
+
+def _drop_unread_inside_a_reference_cycle(route: str, body: _RecordingSseBody) -> None:
+    _ = _SelfReferencingHolder(_sync_stream_on(route, body))
+
+
+@pytest.mark.parametrize("route", ["openai", "hosted_vllm", "databricks"])
+def test_an_unread_sync_stream_the_collector_frees_inside_the_pool_lock_closes_without_deadlocking(route: str):
+    pool_lock: Final = threading.Lock()
+    body: Final = _PoolLockedSseBody(pool_lock)
+    gc.disable()
+    try:
+        _drop_unread_inside_a_reference_cycle(route, body)
+        with pool_lock:
+            _ = gc.collect()
+        assert not body.close_blocked_on_its_own_thread.is_set()
+        assert body.closed.wait(timeout=10)
+    finally:
+        gc.enable()
+
 def _final_chunk_with_dict_usage(choices) -> ModelResponseStream:
     """A stream chunk whose ``usage`` is a plain dict.
 

@@ -2,6 +2,7 @@ import asyncio
 import collections.abc
 import contextvars
 import datetime
+import functools
 import inspect
 import json
 import logging
@@ -80,7 +81,7 @@ from litellm.litellm_core_utils.thread_pool_executor import executor
 from litellm.llms.base_llm.base_model_iterator import UpstreamAbortError, upstream_abort_error
 from litellm.llms.base_llm.chat.transformation import BaseLLMException
 from litellm.llms.custom_httpx.first_output_deadline import first_output_miss_or
-from litellm.llms.custom_httpx.stream_close import close_if_supported
+from litellm.llms.custom_httpx.stream_close import close_if_supported, close_outside_cyclic_gc
 from litellm.llms.github_copilot.usage import chat_usage_with_copilot_cache
 from litellm.llms.ollama.common_utils import OllamaResponseIdNormalizer
 from litellm.types.llms.base import LiteLLMBaseModel
@@ -950,8 +951,11 @@ class CustomStreamWrapper:
         reference count then, since the logging object no longer keeps it.
         Waiting for the cyclic collector instead can close the connection
         inside httpcore's pool lock while a later sync call holds it, which
-        deadlocks that call. close() runs in a copy of the current context, so
-        its unguarded correlation restore cannot overwrite a newer call's ids.
+        deadlocks that call. When the stream sits in a reference cycle, the
+        collector still finalizes it, so the close then runs on a worker thread
+        instead of the thread the collector interrupted. close() runs in a copy
+        of the current context, so its unguarded correlation restore cannot
+        overwrite a newer call's ids.
 
         The correlation-context cleanup only meaningfully applies to streams created by wrapper_async(): it
         leaves contextvars "open" across the caller's iteration, so if the
@@ -977,7 +981,7 @@ class CustomStreamWrapper:
         """
         try:
             if self._is_open_for_a_sync_caller():
-                contextvars.copy_context().run(self.close)
+                close_outside_cyclic_gc(functools.partial(contextvars.copy_context().run, self.close))
         except Exception as e:  # noqa: BLE001  # best-effort cleanup; a finalizer must not raise
             verbose_logger.debug("CustomStreamWrapper.__del__: error closing an abandoned sync stream: %s", e)
         self._restore_consumer_correlation_context(guarded=True)
