@@ -1924,7 +1924,11 @@ def _complete_azure(ctx: CompletionDispatchContext) -> _CompletionDispatchResult
         )
 
     request_azure_ad_token: Final = str_param(extra_body, "azure_ad_token") if extra_body is not None else None
-    azure_ad_token: Final = None if ctx.api_key else request_azure_ad_token or get_secret_str("AZURE_AD_TOKEN")
+    azure_ad_token: Final = (
+        None
+        if ctx.api_key
+        else request_azure_ad_token or str_param(litellm_params, "azure_ad_token") or get_secret_str("AZURE_AD_TOKEN")
+    )
 
     azure_ad_token_provider_value: Final = litellm_params.get("azure_ad_token_provider", None)
     azure_ad_token_provider: Final = azure_ad_token_provider_value if callable(azure_ad_token_provider_value) else None
