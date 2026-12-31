@@ -5397,12 +5397,12 @@ def test_gemini_anyof_merges_count_every_tool_since_a_late_or_named_force_cannot
 
 
 @pytest.mark.parametrize(
-    ("call_params", "keeps_tier_codes"),
-    [({}, False), ({"tool_choice": {"type": "function", "function": {"name": "assign_owner"}}}, True)],
+    "call_params",
+    [{}, {"tool_choice": {"type": "function", "function": {"name": "assign_owner"}}}],
     ids=["no-tool-choice", "named-merged-tool"],
 )
 def test_gemini_integer_codes_never_push_out_an_anyof_merge_the_whole_request_count_keeps(
-    call_params: dict[str, object], keeps_tier_codes: bool
+    call_params: dict[str, object],
 ) -> None:
     handles: Final = [f"u{n:04d}x" for n in range(150)]
     tools: Final = [
@@ -5425,7 +5425,7 @@ def test_gemini_integer_codes_never_push_out_an_anyof_merge_the_whole_request_co
 
     declarations: Final = request_params["tools"][0]["function_declarations"]
     assert handles[-1] in json.dumps(declarations[2]["parameters"]["properties"]["owner"])
-    assert ("enum" in declarations[0]["parameters"]["properties"]["tier"]) is keeps_tier_codes
+    assert declarations[0]["parameters"]["properties"]["tier"] == {"type": "integer"}
 
 
 def test_gemini_forced_tool_keeps_its_pins_beside_integer_codes_on_a_tool_the_call_cannot_pick() -> None:

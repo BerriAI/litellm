@@ -1598,6 +1598,36 @@ def test_a_late_forced_tool_keeps_the_pins_the_whole_request_count_keeps(late_pa
     assert record_entry["parameters"]["properties"]["mode"] == {"type": "string", "enum": ["fast"]}
 
 
+def test_a_late_forced_mode_keeps_the_integer_enums_a_request_under_the_budget_sends() -> None:
+    model: Final = "gemini-3.8-flash"
+    tools: Final = [
+        _late_forcing_tool(
+            "pick_region", {"region": {"type": "string", "enum": [f"region-{n:03d}-zone-abcd" for n in range(70)]}}
+        ),
+        _late_forcing_tool("set_tier", {"tier": {"type": "integer", "enum": list(range(500000, 500095))}}),
+        _late_forcing_tool(
+            "route_order",
+            {"lane": {"type": "string", "const": "express-overnight-priority-lane"}, "note": {"type": "string"}},
+        ),
+    ]
+    params: Final = VertexGeminiConfig().map_openai_params(
+        non_default_params={"tools": tools}, optional_params={}, model=model, drop_params=False
+    )
+
+    body: Final = transformation.transform_request_body(
+        messages=[{"role": "user", "content": "Set the highest tier"}],
+        model=model,
+        optional_params={**params, "extra_body": {"toolConfig": {"functionCallingConfig": {"mode": "ANY"}}}},
+        custom_llm_provider="vertex_ai",
+        litellm_params={},
+        cached_content=None,
+    )
+
+    set_tier: Final = body["tools"][0]["function_declarations"][1]
+    assert set_tier["name"] == "set_tier"
+    assert set_tier["parameters"]["properties"]["tier"]["enum"][-1] == "500094"
+
+
 _ANSWER_SCHEMA: Final = {"type": "object", "properties": {"answer": {"type": "string"}}}
 
 
