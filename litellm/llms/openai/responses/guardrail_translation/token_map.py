@@ -142,12 +142,14 @@ class _DeltaStream:
     def __init__(
         self, token_map: TokenMap, document: Callable[[str], str] | None, *, structured_text: bool, output_text: bool
     ) -> None:
-        self.cursor: Final = StreamingJsonReply(token_map) if structured_text else StreamingTokenText(token_map)
-        self.offsets: Final = StreamPositions(token_map, structured=structured_text) if output_text else None
+        self.parts: Final = StringIO()
+        self.cursor: Final = (
+            StreamingJsonReply(token_map, source=self.parts) if structured_text else StreamingTokenText(token_map)
+        )
+        self.offsets: Final = StreamPositions(token_map) if output_text and not structured_text else None
         self.buffer_document = document is not None and not structured_text
         self.released = 0
         self.document: Final = document
-        self.parts: Final = StringIO()
         self.last: _Event | None = None
 
     def append(self, value: object, text: str) -> _Event:
@@ -217,7 +219,7 @@ class ResponsesTokenRestorer:
         visible: Final = stream_item_field(changed, "text")
         if not isinstance(raw, str) or not isinstance(visible, str):
             return changed
-        positions: Final = completed_positions(raw, visible, self.token_map, structured=self.json_output)
+        positions: Final = completed_positions(raw, self.token_map, structured=self.json_output)
         return _with_children(changed, "annotations", lambda a: _restored_annotation(a, positions) or a)
 
     def _part(self, part: object) -> object:
@@ -340,12 +342,9 @@ class _OrderedEvents:
             raw: Final = stream_item_field(part, "text")
             if not isinstance(raw, str):
                 return
-            changed: Final = self.restorer.restore_string(part, "text", self.restorer.document("response.output_text"))
-            visible: Final = stream_item_field(changed, "text")
-            if isinstance(visible, str):
-                self._finish_annotations(
-                    key, positions_at_end(raw, visible, self.restorer.token_map, structured=self.restorer.json_output)
-                )
+            self._finish_annotations(
+                key, positions_at_end(raw, self.restorer.token_map, structured=self.restorer.json_output)
+            )
 
         for key in tuple(self.annotations):
             resolve(key)
@@ -361,18 +360,18 @@ class _OrderedEvents:
             self._finish_annotations(key, offsets.position)
         else:
             self._finish_annotations(
-                key, positions_at_end(raw, visible, self.restorer.token_map, structured=self.restorer.json_output)
+                key, positions_at_end(raw, self.restorer.token_map, structured=self.restorer.json_output)
             )
 
     def _close_channel(self, key: _ChannelKey, channel: _DeltaStream) -> None:
         channel.finish()
         if key.kind != "response.output_text":
             return
-        if channel.buffer_document and channel.document is not None:
+        if channel.offsets is None and channel.document is not None:
             if key not in self.annotations:
                 return
             raw: Final = channel.parts.getvalue()
-            position: Final = positions_at_end(raw, channel.document(raw), self.restorer.token_map, structured=True)
+            position: Final = positions_at_end(raw, self.restorer.token_map, structured=True)
             self._finish_annotations(key, position)
         elif channel.offsets is not None:
             self._finish_annotations(key, channel.offsets.position)

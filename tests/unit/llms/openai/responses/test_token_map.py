@@ -265,3 +265,45 @@ def test_citation_in_structured_output_tracks_escaping_inside_an_embedded_json_s
     assert client.reply({"output": [{"type": "message", "content": [part]}]}) == {
         "output": [{"type": "message", "content": [{**part, "text": restored, "annotations": [expected]}]}]
     }
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("field", ["revenues", "member"])
+@pytest.mark.parametrize("embedded", [False, True])
+async def test_structured_citations_keep_repeated_scalars_and_member_names_separate(field: str, embedded: bool) -> None:
+    def document(name: str) -> str:
+        inner: Final = {"names": [name] * 10, "revenues": [42] * 10, "member": {"42": "Report"}}
+        return json.dumps({"body": json.dumps(inner)}) if embedded else json.dumps(inner)
+
+    raw: Final = document("42")
+    restored: Final = document("Jane Smith")
+    original: Final = raw.index("42", raw.index(field))
+    shifted: Final = restored.index("42", restored.index(field))
+    annotation: Final = {"type": "url_citation", "start_index": original, "end_index": original + 2}
+    expected: Final = {**annotation, "start_index": shifted, "end_index": shifted + 2}
+    part: Final = {"type": "output_text", "text": raw, "annotations": [annotation]}
+    reply: Final = {"output": [{"type": "message", "content": [part]}]}
+    client: Final = ResponsesTokenRestorer(token_map_of({"42": "Jane Smith"}), True)
+    assert client.reply(reply) == {
+        "output": [{"type": "message", "content": [{**part, "text": restored, "annotations": [expected]}]}]
+    }
+
+    location: Final = {"item_id": "item_0", "content_index": 0, "output_index": 0}
+    added: Final = {"type": "response.output_text.annotation.added", **location, "annotation": annotation}
+    done: Final = {"type": "response.output_text.done", **location, "text": raw}
+    deltas: Final = tuple(_delta("output_text", raw[i : i + 7], 0) for i in range(0, len(raw), 7))
+    events: Final = [event async for event in client.stream(_events((*deltas, added, done)))]
+    assert events[-2:] == [{**added, "annotation": expected}, {**done, "text": restored}]
+
+
+def test_citation_inside_a_changed_string_accounts_for_an_escaped_surrogate_pair() -> None:
+    raw: Final = json.dumps({"label": "🔎 42 result"})
+    visible: Final = json.dumps({"label": "🔎 Jane result"}, ensure_ascii=False)
+    start: Final = raw.index("42")
+    annotation: Final = {"type": "url_citation", "start_index": start, "end_index": start + 2}
+    part: Final = {"type": "output_text", "text": raw, "annotations": [annotation]}
+    client: Final = ResponsesTokenRestorer(token_map_of({"42": "Jane"}), True)
+    changed: Final = {**annotation, "start_index": visible.index("Jane"), "end_index": visible.index("Jane") + 4}
+    assert client.reply({"output": [{"type": "message", "content": [part]}]}) == {
+        "output": [{"type": "message", "content": [{**part, "text": visible, "annotations": [changed]}]}]
+    }

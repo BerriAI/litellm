@@ -289,10 +289,11 @@ def restored_json_reply(text: str, token_map: TokenMap, *, strings_only: bool = 
 class StreamingJsonReply:
     """Release the prefix shared by JSON and prose. If their restorations differ, the completed text decides."""
 
-    def __init__(self, token_map: TokenMap) -> None:
+    def __init__(self, token_map: TokenMap, *, source: StringIO | None = None) -> None:
         self._tokens: Final = token_map
         self._value: Final = StreamingTokenText(token_map, as_json=True)
-        self._raw: Final = StringIO()
+        self._raw: Final = source if source is not None else StringIO()
+        self._retain_source: Final = source is not None
         self._outside = ""
         self._released = 0
         self._document: bool | None = None
@@ -357,8 +358,7 @@ class StreamingJsonReply:
                     self._wait = True
                     break
                 self._held = True
-            boundary: Final = part == '"'
-            _ = visible.write(self._piece("" if boundary else part, boundary=boundary))
+            _ = visible.write(self._piece("" if (boundary := part == '"') else part, boundary=boundary))
             if self._wait:
                 break
             if boundary:
@@ -368,7 +368,7 @@ class StreamingJsonReply:
         return visible.getvalue()
 
     def append(self, text: str) -> str:
-        if self._document is not False:
+        if self._retain_source or self._document is not False:
             _ = self._raw.write(text)
         if self._wait:
             return ""

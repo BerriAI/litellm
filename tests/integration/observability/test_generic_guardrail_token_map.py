@@ -308,8 +308,9 @@ def _provider(fails_once: threading.Event) -> Callable[[Request], Reply]:
         if request.target == "/v1/responses" and "return prose despite the format" in sent:
             return responses_backend("prose", stream=body.get("stream") is True, text="[DOMAIN_1] is missing")(request)
         if request.target == "/v1/responses" and NUMERIC_ALIAS in sent:
-            numeric_json: Final = '{"name":"42","count":42,"source":"Report"}'
-            start: Final = numeric_json.index("Report")
+            numeric_json: Final = json.dumps({"names": ["42"] * 10, "revenues": [42] * 10, "source": "Report"})
+            word: Final = "42" if "cite the first revenue" in sent else "Report"
+            start: Final = numeric_json.index(word, numeric_json.index("revenues"))
             return responses_backend(
                 "numeric",
                 stream=body.get("stream") is True,
@@ -317,7 +318,7 @@ def _provider(fails_once: threading.Event) -> Callable[[Request], Reply]:
                 citation={
                     "type": "url_citation",
                     "start_index": start,
-                    "end_index": start + 6,
+                    "end_index": start + len(word),
                     "url": "https://example.org/report",
                     "title": "Report",
                 },
@@ -1293,13 +1294,15 @@ def test_responses_restore_prose_when_a_requested_json_document_is_invalid(rig: 
 
 
 @pytest.mark.parametrize("stream", [False, True], ids=["complete", "streamed"])
-def test_numeric_aliases_in_responses_json_preserve_numeric_values(rig: Rig, stream: bool) -> None:
+@pytest.mark.parametrize("word", ["Report", "42"])
+def test_numeric_aliases_in_responses_json_preserve_numeric_values(rig: Rig, stream: bool, word: str) -> None:
+    ask: Final = "cite the first revenue" if word == "42" else "cite the source"
     response: Final = rig.gateway.request(
         "POST",
         "/v1/responses",
         {
             "model": MODEL,
-            "input": f"{NAME} {NUMERIC_ALIAS}",
+            "input": f"{NAME} {NUMERIC_ALIAS}, {ask}",
             "stream": stream,
             "text": {"format": {"type": "json_object"}},
             "guardrails": [TOKEN_MAP_NUMBER],
@@ -1311,10 +1314,11 @@ def test_numeric_aliases_in_responses_json_preserve_numeric_values(rig: Rig, str
     (message,) = list_value(terminal["output"])
     (part,) = list_value(object_value(message)["content"])
     text: Final = ResponseOutputText.model_validate(part)
-    assert json.loads(text.text) == {"name": NAME, "count": 42, "source": "Report"}
+    assert json.loads(text.text) == {"names": [NAME] * 10, "revenues": [42] * 10, "source": "Report"}
     (citation,) = text.annotations
     assert citation.type == "url_citation"
-    assert text.text[citation.start_index : citation.end_index] == "Report"
+    assert citation.start_index == text.text.index(word, text.text.index("revenues"))
+    assert text.text[citation.start_index : citation.end_index] == word
     if stream:
         pieces: Final = (str(event["delta"]) for event in events if event.get("type") == "response.output_text.delta")
         assert "".join(pieces) == text.text
