@@ -10,7 +10,7 @@ from __future__ import annotations
 
 import time
 from collections.abc import Callable, Iterator
-from threading import Event
+from concurrent.futures import Future
 from types import MappingProxyType
 from typing import Final
 
@@ -42,6 +42,7 @@ from model_launch.legs import (
     Launch,
     Leg,
     anthropic_models,
+    claude_on_bedrock,
     gemini_models,
     launch,
     launches,
@@ -89,12 +90,8 @@ def _merged_reasoning_routes(model: str, provider_route: LaunchRoute) -> bool:
     return gemini_models(model, provider_route) and provider_route == "gemini"
 
 
-def _claude_on_bedrock(model: str, provider_route: LaunchRoute) -> bool:
-    return anthropic_models(model, provider_route) and provider_route == "bedrock"
-
-
 WEB_SEARCH_REWRITE: Final = KnownBug(
-    _claude_on_bedrock,
+    claude_on_bedrock,
     "Release lines from before #62316 fake the intercepted stream from a non-streamed call and rewrite the content in "
     "front of Claude's thinking, and Claude 5.6 refuses that thinking block on the next turn",
     ("bound to a different conversation", "Content before this block was rewritten"),
@@ -135,19 +132,22 @@ def _register_params(proxy: ProxyClient, resources: ResourceManager, name: str, 
     return model_id
 
 
-def _behind(
+def _hold_behind(
     proxy: ProxyClient,
     resources: ResourceManager,
     sdk: SdkClients,
     model: str,
     provider_route: LaunchRoute,
     hop: Callable[[str, str], LiteLLMParamsBody],
-) -> Launch:
-    """A deployment whose upstream is this same LiteLLM proxy, serving the launch model under another name."""
+    leg: Leg,
+) -> Transcript:
+    """Holds the conversation on a deployment whose upstream is this same LiteLLM proxy, serving the launch model under
+    another name. Each attempt registers new names, because the hop does not pass the client's `cache: no-cache` on to
+    the second proxy, so a retry on the same names would get the earlier attempt's cached turns back."""
     inner: Final = register(proxy, resources, model, provider_route)
     name: Final = f"e2e-model-launch-{unique_marker()}"
     _ = _register_params(proxy, resources, name, hop(inner, resources.key()))
-    return Launch(sdk, resources.key(), name)
+    return Launch(sdk, resources.key(), name).hold(leg, SUITE_TURNS, Stock.uniform())
 
 
 def _litellm_proxy_hop(inner: str, key: str) -> LiteLLMParamsBody:
@@ -179,22 +179,25 @@ def _after_the_origin_goes(
     the origin leaves, so the turns its encrypted reasoning came from can no longer be served by anyone who decrypts it.
 
     The stack turns affinity on for this one group (`router_settings.model_group_affinity_config`), so no other test's
-    routing changes, and the group's tests run one after another in this file."""
+    routing changes, and the group's tests run one after another in this file. Each attempt takes its deployments out of
+    the group when it ends, so a retry's first turns cannot land on the last attempt's successor."""
     origin_id: Final = proxy.create_model(AFFINITY_GROUP, deployment_params(model, provider_route))
-    origin_gone: Final = Event()
-    resources.defer(lambda: None if origin_gone.is_set() else proxy.delete_model(origin_id))
+    successor_id: Final = Future[str]()
 
     def replace_the_origin(turn: int) -> None:
         if turn != TURNS_ON_THE_ORIGIN:
             return
-        _ = _register_params(proxy, resources, AFFINITY_GROUP, SUCCESSOR_ON_ANOTHER_PROVIDER)
+        successor_id.set_result(proxy.create_model(AFFINITY_GROUP, SUCCESSOR_ON_ANOTHER_PROVIDER))
         proxy.delete_model(origin_id)
-        origin_gone.set()
         settle_propagation(time.monotonic())
 
-    return Launch(sdk, resources.key(), AFFINITY_GROUP).hold(
-        leg, SUITE_TURNS, Stock.uniform(), before_turn=replace_the_origin
-    )
+    try:
+        return Launch(sdk, resources.key(), AFFINITY_GROUP).hold(
+            leg, SUITE_TURNS, Stock.uniform(), before_turn=replace_the_origin
+        )
+    finally:
+        proxy.delete_model(successor_id.result() if successor_id.done() else origin_id)
+        settle_propagation(time.monotonic())
 
 
 class TestThroughAnotherLiteLLMProxy:
@@ -203,26 +206,29 @@ class TestThroughAnotherLiteLLMProxy:
     Chat runs on bedrock only: through two hops an Anthropic upstream's forwarded response headers pass 4 KB, which the
     stack's nginx answers with 502 before the conversation starts."""
 
-    @launches(CHAT_STREAM, where=_claude_on_bedrock, through=(Provider.LITELLM_PROXY,))
+    @launches(CHAT_STREAM, where=claude_on_bedrock, through=(Provider.LITELLM_PROXY,))
     def test_streamed_chat_conversation(
         self, proxy: ProxyClient, resources: ResourceManager, sdk: SdkClients, model: str, provider_route: LaunchRoute
     ) -> None:
-        deployment: Final = _behind(proxy, resources, sdk, model, provider_route, _litellm_proxy_hop)
-        assert_agent_finishes(lambda: deployment.hold(CHAT_STREAM, SUITE_TURNS, Stock.uniform()))
+        assert_agent_finishes(
+            lambda: _hold_behind(proxy, resources, sdk, model, provider_route, _litellm_proxy_hop, CHAT_STREAM)
+        )
 
-    @launches(CHAT, where=_claude_on_bedrock, through=(Provider.LITELLM_PROXY,))
+    @launches(CHAT, where=claude_on_bedrock, through=(Provider.LITELLM_PROXY,))
     def test_chat_conversation(
         self, proxy: ProxyClient, resources: ResourceManager, sdk: SdkClients, model: str, provider_route: LaunchRoute
     ) -> None:
-        deployment: Final = _behind(proxy, resources, sdk, model, provider_route, _litellm_proxy_hop)
-        assert_agent_finishes(lambda: deployment.hold(CHAT, SUITE_TURNS, Stock.uniform()))
+        assert_agent_finishes(
+            lambda: _hold_behind(proxy, resources, sdk, model, provider_route, _litellm_proxy_hop, CHAT)
+        )
 
     @launches(MESSAGES_STREAM, where=_hop_inner_routes, through=(Provider.LITELLM_PROXY,))
     def test_streamed_messages_conversation(
         self, proxy: ProxyClient, resources: ResourceManager, sdk: SdkClients, model: str, provider_route: LaunchRoute
     ) -> None:
-        deployment: Final = _behind(proxy, resources, sdk, model, provider_route, _litellm_proxy_hop)
-        assert_agent_finishes(lambda: deployment.hold(MESSAGES_STREAM, SUITE_TURNS, Stock.uniform()))
+        assert_agent_finishes(
+            lambda: _hold_behind(proxy, resources, sdk, model, provider_route, _litellm_proxy_hop, MESSAGES_STREAM)
+        )
 
 
 class TestThroughAnOpenAIDeploymentServedByLiteLLM:
@@ -230,19 +236,21 @@ class TestThroughAnOpenAIDeploymentServedByLiteLLM:
 
     It runs on bedrock only, for the same forwarded header size as the `litellm_proxy/` chat legs."""
 
-    @launches(CHAT_STREAM, where=_claude_on_bedrock, through=(Provider.OPENAI,))
+    @launches(CHAT_STREAM, where=claude_on_bedrock, through=(Provider.OPENAI,))
     def test_streamed_chat_conversation(
         self, proxy: ProxyClient, resources: ResourceManager, sdk: SdkClients, model: str, provider_route: LaunchRoute
     ) -> None:
-        deployment: Final = _behind(proxy, resources, sdk, model, provider_route, _openai_base_hop)
-        assert_agent_finishes(lambda: deployment.hold(CHAT_STREAM, SUITE_TURNS, Stock.uniform()))
+        assert_agent_finishes(
+            lambda: _hold_behind(proxy, resources, sdk, model, provider_route, _openai_base_hop, CHAT_STREAM)
+        )
 
-    @launches(CHAT, where=_claude_on_bedrock, through=(Provider.OPENAI,))
+    @launches(CHAT, where=claude_on_bedrock, through=(Provider.OPENAI,))
     def test_chat_conversation(
         self, proxy: ProxyClient, resources: ResourceManager, sdk: SdkClients, model: str, provider_route: LaunchRoute
     ) -> None:
-        deployment: Final = _behind(proxy, resources, sdk, model, provider_route, _openai_base_hop)
-        assert_agent_finishes(lambda: deployment.hold(CHAT, SUITE_TURNS, Stock.uniform()))
+        assert_agent_finishes(
+            lambda: _hold_behind(proxy, resources, sdk, model, provider_route, _openai_base_hop, CHAT)
+        )
 
 
 class TestWithReasoningMergedIntoTheContent:
@@ -293,7 +301,7 @@ class TestWithWebSearchInterception:
 
     @launches(
         MESSAGES_STREAM,
-        where=_claude_on_bedrock,
+        where=claude_on_bedrock,
         capabilities=(Capability.FUNCTION_CALLING, Capability.REASONING, Capability.WEB_SEARCH),
     )
     def test_streamed_messages_conversation(

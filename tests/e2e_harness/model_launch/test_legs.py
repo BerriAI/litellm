@@ -5,7 +5,7 @@ from typing import Final, cast
 import pytest
 from _pytest.mark.structures import ParameterSet
 from model_launch.launch_models import LAUNCH_MODELS, LaunchModels
-from model_launch.legs import CHAT, MESSAGES, RESPONSES_PREVIOUS_ID, KnownBug, anthropic_models, launches
+from model_launch.legs import CHAT, RESPONSES_PREVIOUS_ID, KnownBug, anthropic_models, launches
 
 
 def _params(mark: pytest.MarkDecorator) -> tuple[ParameterSet, ...]:
@@ -23,14 +23,6 @@ def test_the_previous_response_id_leg_runs_only_where_responses_are_stored() -> 
     assert {param.id for param in _params(launches(RESPONSES_PREVIOUS_ID))} == {
         f"{model}-openai" for model, route in LAUNCH_MODELS.launches() if route == "openai"
     }
-
-
-def test_a_fixed_route_runs_each_selected_model_once_on_that_route() -> None:
-    ids: Final = tuple(
-        param.id for param in _params(launches(MESSAGES, where=anthropic_models, route="bedrock_converse"))
-    )
-    claude: Final = dict.fromkeys(model for model, route in LAUNCH_MODELS.launches() if anthropic_models(model, route))
-    assert ids == tuple(f"{model}-bedrock_converse" for model in claude)
 
 
 def test_a_known_bug_explains_only_a_rejection_that_carries_every_phrase_of_its_400() -> None:

@@ -5,7 +5,7 @@ deployment per test."""
 
 from __future__ import annotations
 
-from collections.abc import Callable, Iterator, Sequence
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from typing import Final, Literal
 
@@ -91,17 +91,12 @@ def openai_models(model: str, provider_route: LaunchRoute) -> bool:
     return LAUNCH_MODELS.family(model) == "openai"
 
 
+def claude_on_bedrock(model: str, provider_route: LaunchRoute) -> bool:
+    return anthropic_models(model, provider_route) and provider_route == "bedrock"
+
+
 def _runs(leg: Leg, provider_route: LaunchRoute) -> bool:
     return not leg.previous_response_id or provider_route in STORES_RESPONSES
-
-
-def _pairs(where: Where, route: LaunchRoute | None) -> Iterator[tuple[str, LaunchRoute]]:
-    listed: Final[tuple[tuple[str, LaunchRoute], ...]] = tuple(
-        launch for launch in LAUNCH_MODELS.launches() if where(*launch)
-    )
-    if route is None:
-        return iter(listed)
-    return ((model, route) for model in dict.fromkeys(model for model, _ in listed))
 
 
 @dataclass(frozen=True, slots=True)
@@ -123,15 +118,13 @@ def launches(
     *,
     where: Where = every_route,
     capabilities: tuple[Capability, ...] = (Capability.FUNCTION_CALLING, Capability.REASONING),
-    route: LaunchRoute | None = None,
     through: tuple[Provider, ...] = (),
     with_models: tuple[str, ...] = (),
     domain: Domain = Domain.LLM_TRANSLATION,
 ) -> pytest.MarkDecorator:
     """One test per launch model and route, with the id `<model>-<route>`, since the release line builds select the
-    launches a pull request adds with `-k "[<model>-<route>]"`. `route` runs each model `where` selects on that route
-    instead of the ones it is listed on, `through` names the providers a hop in front of the route adds, and
-    `with_models` the other models the test drives."""
+    launches a pull request adds with `-k "[<model>-<route>]"`. `through` names the providers a hop in front of the
+    route adds, and `with_models` the other models the test drives."""
     return pytest.mark.parametrize(
         ("model", "provider_route"),
         [
@@ -150,8 +143,8 @@ def launches(
                     )
                 ),
             )
-            for model, provider_route in _pairs(where, route)
-            if _runs(leg, provider_route)
+            for model, provider_route in LAUNCH_MODELS.launches()
+            if where(model, provider_route) and _runs(leg, provider_route)
         ],
     )
 
