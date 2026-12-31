@@ -19235,12 +19235,23 @@ def test_moderation_timeout_only_applies_to_its_own_request(
 
 
 @pytest.mark.parametrize(
-    ("router_timeout", "deployment_timeout", "expected"),
-    ((0.5, None, 0.5), (None, 0.5, 0.5), (9.0, 0.5, 0.5)),
-    ids=("router", "deployment", "deployment-wins"),
+    ("router_timeout", "deployment_timeout", "request_params", "expected"),
+    (
+        (0.5, None, {}, 0.5),
+        (None, 0.5, {}, 0.5),
+        (9.0, 0.5, {}, 0.5),
+        (None, 9.0, {"timeout": 0.5}, 0.5),
+        (None, 0.5, {"timeout": 9.0}, 9.0),
+        (9.0, None, {"timeout": 0.5}, 0.5),
+    ),
+    ids=("router", "deployment", "deployment-wins", "request-wins-shorter", "request-wins-longer", "request-over-router"),
 )
 def test_router_moderation_request_is_sent_with_the_configured_timeout(
-    only_the_openai_key_is_set: str, router_timeout: float | None, deployment_timeout: float | None, expected: float
+    only_the_openai_key_is_set: str,
+    router_timeout: float | None,
+    deployment_timeout: float | None,
+    request_params: Mapping[str, object],
+    expected: float,
 ):
     deployment: Final = {
         "model": "openai/some-model",
@@ -19252,6 +19263,6 @@ def test_router_moderation_request_is_sent_with_the_configured_timeout(
     )
 
     def moderate() -> object:
-        return asyncio.run(router.amoderation(input="hi", model="moderation"))
+        return asyncio.run(router.amoderation(input="hi", model="moderation", **request_params))
 
     assert _moderation_request_timeouts(moderate, {}) == [_every_limit(expected)]

@@ -54,8 +54,8 @@ import openai
 from openai import AsyncStream, Stream
 from openai.types.audio import TranscriptionStreamEvent
 from pydantic import BaseModel, TypeAdapter, ValidationError
+from typing_extensions import ReadOnly, assert_never, overload
 from typing_extensions import TypedDict as ExtraItemsTypedDict
-from typing_extensions import assert_never, overload
 
 import litellm
 
@@ -8162,8 +8162,8 @@ def _moderation_api_key(key_provider: str | None, api_key: str | None, dynamic_a
 
 
 class _ModerationTimeoutParams(ExtraItemsTypedDict, total=False):
-    timeout: object
-    request_timeout: object
+    timeout: ReadOnly[object]
+    request_timeout: ReadOnly[object]
 
 
 _MODERATION_TIMEOUT_PARAMS: Final = TypeAdapter(_ModerationTimeoutParams)
