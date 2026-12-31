@@ -117,6 +117,7 @@ from litellm.litellm_core_utils.bug_report import (
     should_report_bug,
 )
 from litellm.litellm_core_utils.get_llm_provider_logic import declared_authenticating_provider
+from litellm.litellm_core_utils.guardrail_token_map import token_maps_of
 from litellm.litellm_core_utils.litellm_logging import (
     _init_custom_logger_compatible_class,
     initialize_sentry,
@@ -482,6 +483,7 @@ from litellm.litellm_core_utils.core_helpers import (
     get_parent_otel_span_from_kwargs,
     has_attributes,
     http_response_status,
+    is_mistral_sdk_user_agent,
     iter_items,
     json_contains,
     normalize_drop_params,
@@ -501,7 +503,7 @@ from litellm.litellm_core_utils.sensitive_data_masker import (
     SensitiveDataMasker,
     mask_sensitive_keys,
 )
-from litellm.litellm_core_utils.stream_usage_chunks import is_injected_stream_usage_artifact
+from litellm.litellm_core_utils.stream_usage_chunks import is_injected_stream_usage_artifact, mistral_shaped_stream
 from litellm.llms.anthropic.common_utils import system_without_claude_code_billing_header
 from litellm.llms.anthropic.messages.context_management.inference_view import (
     InferenceRequestView,
@@ -528,6 +530,7 @@ from litellm.llms.openai.live.handler import LiveAttach, LiveProviderFrameGate
 from litellm.llms.openai.responses.guardrail_translation.handler import OpenAIResponsesHandler
 from litellm.llms.openai_like.model_info import MODEL_INFO_REFRESH_SECONDS
 from litellm.llms.vertex_ai.vertex_llm_base import VertexBase
+from litellm.llms.xai.common_utils import xai_served_model
 from litellm.messages.dispatch import messages_target
 from litellm.proxy._lazy_features import attach_lazy_features, reserve_lazy_slot
 from litellm.proxy._types import *
@@ -642,6 +645,7 @@ from litellm.proxy.common_utils.anthropic_error_payload import (
     anthropic_internal_server_error_response,
     anthropic_validation_error_response,
     keeps_raised_http_status,
+    route_error_content,
     uses_anthropic_error_envelope,
 )
 from litellm.proxy.common_utils.cache_invalidation_pubsub import publish_cache_invalidation
@@ -688,6 +692,7 @@ from litellm.proxy.common_utils.http_parsing_utils import (  # noqa: F401, RUF10
     read_request_body,
     resolve_inference_model,
     safe_get_request_headers,
+    safe_get_request_parsed_body,
 )
 from litellm.proxy.common_utils.http_parsing_utils import (
     resolve_realtime_route_model as _resolve_realtime_route_model,
@@ -709,7 +714,7 @@ from litellm.proxy.common_utils.model_listing_utils import (
     alias_target,
     caller_alias_maps,
     claude_code_view_ids,
-    configured_descriptions,
+    configured_descriptions_in_batches,
     configured_display_names,
     dispatched_model,
     dispatcher,
@@ -898,6 +903,7 @@ from litellm.proxy.litellm_pre_call_utils import (
     request_served_model,
     sanitize_for_log,
     should_auto_drop_params_for_agentic_cli,
+    strip_queued_request_callback_credentials,
 )
 from litellm.proxy.logging_endpoints.callback_logs_endpoints import (
     rust_control_plane_router,
@@ -1038,6 +1044,10 @@ from litellm.proxy.middleware.budget_reservation_release_middleware import (
     BudgetReservationReleaseMiddleware,
 )
 from litellm.proxy.middleware.litellm_response_headers_middleware import LiteLLMResponseHeadersMiddleware
+from litellm.proxy.middleware.malformed_host_header_middleware import (
+    INVALID_HOST_MESSAGE,
+    MalformedHostHeaderMiddleware,
+)
 from litellm.proxy.middleware.redis_request_batch_middleware import RedisRequestBatchMiddleware
 from litellm.proxy.plugin_routes import (
     register_plugins_from_config,
@@ -1086,7 +1096,7 @@ except ImportError:
 from fastapi.exception_handlers import http_exception_handler
 from starlette.background import BackgroundTask
 from starlette.exceptions import HTTPException as StarletteHTTPException
-from starlette.types import Receive, Scope, Send
+from starlette.types import ASGIApp, Receive, Scope, Send
 from starlette.websockets import WebSocketState
 
 from litellm.integrations.lens.config import LensController
@@ -1135,7 +1145,6 @@ from litellm.proxy.pass_through_endpoints.openai_passthrough_endpoints import (
 from litellm.proxy.pass_through_endpoints.pass_through_endpoints import (
     InitPassThroughEndpointHelpers,
     PassThroughRouteFailure,
-    config_pass_through_endpoints_beside_saved,
     initialize_pass_through_endpoints,
 )
 from litellm.proxy.pass_through_endpoints.pass_through_endpoints import (
@@ -1232,6 +1241,7 @@ from litellm.proxy.utils import (  # noqa: F401, RUF100  # legacy module exports
     prefetch_config_params,
     query_raw_rows,
     run_off_loop_if_fips,
+    unified_guardrail,
     update_spend,
 )
 from litellm.proxy.video_endpoints.endpoints import router as video_router
@@ -1325,7 +1335,11 @@ from litellm.types.utils import (
     SelectTokenizerResponse,
     StandardLoggingPayload,
 )
-from litellm.utils import add_custom_logger_callback_to_specific_event
+from litellm.utils import (
+    add_custom_logger_callback_to_specific_event,
+    derived_max_tokens,
+    shows_own_output_limit_as_max_tokens,
+)
 
 try:
     from litellm._version import version
@@ -6331,9 +6345,13 @@ def _get_field_default(field_info: _FieldWithDefault) -> JsonValue:
 
 
 def _pass_through_endpoints_beside_db(db_endpoints: object, config_endpoints: object) -> list[SettingsJsonValue]:
-    stored: Final = as_object_list(db_endpoints) or ()
-    declared: Final = as_object_list(config_endpoints) or ()
-    return _SETTINGS_LIST.validate_python((*stored, *config_pass_through_endpoints_beside_saved(stored, declared)))
+    stored: Final = db_endpoints if isinstance(db_endpoints, list) else ()
+    declared: Final = config_endpoints if isinstance(config_endpoints, list) else ()
+    db_paths: Final = frozenset(endpoint.get("path") for endpoint in stored if isinstance(endpoint, dict))
+    beside_db: Final = (
+        endpoint for endpoint in declared if not isinstance(endpoint, dict) or endpoint.get("path") not in db_paths
+    )
+    return _SETTINGS_LIST.validate_python((*stored, *beside_db))
 
 
 def _with_config_file_pass_through_endpoints(
@@ -12113,6 +12131,22 @@ def _model_chunk_text(chunk: object) -> str:
     return ""
 
 
+async def _through_chunk_hooks(
+    stream: AsyncIterator[object],
+    user_api_key_dict: UserAPIKeyAuth,
+    request_data: dict[str, object],  # mutable-ok: the chunk hooks take the live request dict
+) -> AsyncGenerator[object, None]:
+    str_so_far: str = ""  # rebind-ok: the text each chunk hook has seen
+    try:
+        async for chunk in stream:
+            hooked, str_so_far = await _apply_streaming_chunk_hooks(
+                chunk=chunk, user_api_key_dict=user_api_key_dict, request_data=request_data, str_so_far=str_so_far
+            )
+            yield hooked
+    finally:
+        await close_guarded_stream(stream)
+
+
 def _format_streaming_sse_chunk(chunk: object) -> str | bytes:
     if isinstance(chunk, bytes):
         return b"data: " + chunk + b"\n\n"
@@ -12156,6 +12190,20 @@ _EMPTY_HEADERS: Final[Mapping[str, str]] = MappingProxyType({})
 
 def _object_stream(stream: AsyncIterator[object]) -> AsyncIterator[object]:
     return stream
+
+
+def _sent_by_mistral_sdk(request: Request | None) -> bool:
+    return (
+        request is not None
+        and request.scope.get("endpoint") is chat_completion
+        and is_mistral_sdk_user_agent(request.headers.get("user-agent", ""))
+    )
+
+
+def _usage_left_to_the_proxy(request: Request | None, settings: Mapping[str, object]) -> bool:
+    if isinstance(settings.get("always_include_stream_usage"), bool):
+        return False
+    return "stream_options" not in (safe_get_request_parsed_body(request) or {})
 
 
 async def _iter_with_keepalive(
@@ -12392,7 +12440,7 @@ async def async_data_generator(
         "_litellm_skip_openai_stream_done"
     )
     needs_iterator_wrap: Final = proxy_logging_obj.needs_iterator_wrap()
-    stream_iterator: Final = _object_stream(
+    guarded_stream: Final = _object_stream(
         proxy_logging_obj.async_post_call_streaming_iterator_hook(
             user_api_key_dict=user_api_key_dict,
             response=response,
@@ -12400,6 +12448,15 @@ async def async_data_generator(
         )
         if needs_iterator_wrap
         else response
+    )
+    stream_logging_obj: Final[object] = request_data.get("litellm_logging_obj")  # pyright: ignore[reportUnknownVariableType, reportUnknownMemberType]  # legacy request data is narrowed below
+    restores_reply: Final = token_maps_of(stream_logging_obj).restores_reply()
+    stream_iterator: Final = (
+        unified_guardrail.restored_stream(
+            _through_chunk_hooks(guarded_stream, user_api_key_dict, request_data), request_data, user_api_key_dict
+        )
+        if restores_reply
+        else guarded_stream
     )
     stream_source: AsyncIterator[object] | None = None  # rebind-ok: bound once the keepalive policy resolves
     stream_started: bool = False  # rebind-ok: set once a ping or a hook-cleared chunk is sent, then errors go in-band
@@ -12429,9 +12486,10 @@ async def async_data_generator(
         # a class overrides the per-chunk hook. Coalescing them into a single flag forced wasted
         # ``get_response_string`` work per chunk on every deployment that
         # happened to ship a streaming-iterator override (the default).
-        needs_per_chunk_hook = proxy_logging_obj.needs_per_chunk_streaming_hook()  # rebind-ok: can turn on mid-stream
-        late_hook_watch: Final = LateStreamChunkHookWatch(hook_needed_at_start=needs_per_chunk_hook)
-        stream_logging_obj: Final[object] = request_data.get("litellm_logging_obj")  # pyright: ignore[reportUnknownVariableType, reportUnknownMemberType]  # legacy request data is narrowed below
+        needs_per_chunk_hook = (  # rebind-ok: can turn on mid-stream
+            not restores_reply and proxy_logging_obj.needs_per_chunk_streaming_hook()
+        )
+        late_hook_watch: Final = LateStreamChunkHookWatch(hook_needed_at_start=restores_reply or needs_per_chunk_hook)
         timing_sink: Final = stream_logging_obj if isinstance(stream_logging_obj, LiteLLMLoggingObj) else None
         is_raw_sse_stream: Final = bool(request_data.get("_litellm_raw_sse_stream"))
         strip_stream_usage: Final = bool(request_data.get("_litellm_strip_stream_usage"))
@@ -12445,14 +12503,19 @@ async def async_data_generator(
         # happens to start with it off.
         resolve_keepalive_seconds: Final = _make_keepalive_resolver(request_data)
         initial_keepalive_seconds: Final = resolve_keepalive_seconds(response)
+        chunk_source: Final = (
+            mistral_shaped_stream(stream_iterator)
+            if _sent_by_mistral_sdk(request) and _usage_left_to_the_proxy(request, response_model_settings)
+            else stream_iterator
+        )
         stream_source = (
             _iter_with_keepalive(
-                stream_iterator.__aiter__(),
+                chunk_source.__aiter__(),
                 resolve_keepalive_seconds,
                 initial_keepalive_seconds,
             )
             if llm_router is not None or initial_keepalive_seconds > 0
-            else stream_iterator
+            else chunk_source
         )
 
         loop_released_at = time.monotonic()  # rebind-ok: last time this stream let other tasks run
@@ -14610,14 +14673,28 @@ async def accessible_model_names(auth: UserAPIKeyAuth) -> tuple[str, ...]:
     return tuple([row["id"] for row in listing.rows if await allowed(row["id"])])
 
 
+async def _listing_descriptions(
+    entries: Sequence[tuple[str, str]], *, team_id: str | None, include_all_teams: bool
+) -> Mapping[str, str]:
+    return await configured_descriptions_in_batches(
+        entries, llm_router, team_id=team_id, include_all_teams=include_all_teams
+    )
+
+
 async def codex_catalog_rows_for_key(user_api_key_dict: UserAPIKeyAuth) -> tuple[CodexCatalogRow, ...]:
     listing: Final = await _key_model_listing(
         user_api_key_dict,
         await request_caller_aliases(user_api_key_dict),
         await _listing_hidden_names(None),
     )
+    team_id: Final = user_api_key_dict.team_id
+    descriptions: Final = await _listing_descriptions(
+        listing.entries,
+        team_id=team_id,
+        include_all_teams=team_id is None and user_api_key_has_admin_view(user_api_key_dict),
+    )
     return await asyncio.to_thread(
-        codex_catalog_rows, listing.rows, listing.entries, llm_router, user_api_key_dict.team_id, listing.labels
+        codex_catalog_rows, listing.rows, listing.entries, llm_router, team_id, listing.labels, descriptions
     )
 
 
@@ -14796,6 +14873,11 @@ async def model_list(
                     client_version=client_version,
                     stock=admin_codex_stock.models,
                     instructions=admin_codex_stock.instructions,
+                    descriptions=await _listing_descriptions(
+                        admin_entries,
+                        team_id=effective_team_id,
+                        include_all_teams=effective_team_id is None,
+                    ),
                 ),
                 media_type="application/json",
             )
@@ -14804,8 +14886,8 @@ async def model_list(
             return create_anthropic_model_list_response(
                 admin_listing,
                 display_names=configured_display_names(admin_entries, llm_router),
-                descriptions=configured_descriptions(
-                    admin_entries, llm_router, team_id=effective_team_id, include_all_teams=effective_team_id is None
+                descriptions=await _listing_descriptions(
+                    admin_entries, team_id=effective_team_id, include_all_teams=effective_team_id is None
                 ),
                 listed_ids=claude_code_view_ids(
                     admin_listing,
@@ -14847,6 +14929,11 @@ async def model_list(
                 client_version=client_version,
                 stock=codex_stock.models,
                 instructions=codex_stock.instructions,
+                descriptions=await _listing_descriptions(
+                    entries,
+                    team_id=effective_team_id,
+                    include_all_teams=effective_team_id is None and user_api_key_has_admin_view(user_api_key_dict),
+                ),
             ),
             media_type="application/json",
         )
@@ -14855,9 +14942,8 @@ async def model_list(
         return create_anthropic_model_list_response(
             listing,
             display_names=configured_display_names(labels, llm_router),
-            descriptions=configured_descriptions(
-                labels,
-                llm_router,
+            descriptions=await _listing_descriptions(
+                entries,
                 team_id=effective_team_id,
                 include_all_teams=effective_team_id is None and user_api_key_has_admin_view(user_api_key_dict),
             ),
@@ -17412,8 +17498,12 @@ def _tokenizer_base_model(deployment: _TokenCountDeployment) -> str | None:
     return base_model.split("/", 1)[-1]
 
 
-def _token_count_settings_model(deployment: _TokenCountDeployment, request_model: str) -> tuple[str, str | None]:
+def _token_count_settings_model(
+    deployment: _TokenCountDeployment, request_model: str, xai_model: str | None
+) -> tuple[str, str | None]:
     params: Final = deployment.get("litellm_params", {})
+    if xai_model is not None:
+        return xai_model, None
     base_model: Final = _deployment_base_model(deployment)
     if base_model is not None:
         return base_model, None
@@ -17707,6 +17797,13 @@ def _deployment_served_model(
     model, provider = resolved
     served_by: Final = "xai" if _is_xai_api_base(_deployment_api_base(deployment, responses_request)) else provider
     return f"{served_by}/{model}"
+
+
+def _xai_count_model(served_model: str | None, base_model: str | None) -> str | None:
+    served_by, _, model = (served_model or "").partition("/")
+    named: Final = model if base_model is None else base_model.rpartition("/")[2]
+    served_as: Final = xai_served_model(named)
+    return f"xai/{served_as}" if served_by == "xai" and served_as != named else None
 
 
 def _is_xai_api_base(api_base: str | None) -> bool:
@@ -18374,7 +18471,11 @@ async def _count_request_tokens(
     deployment_view: Final = _TOKEN_COUNT_DEPLOYMENT.validate_python(
         deployment or count_route.usable_deployment() or {}
     )
-    cost_map_row: Final = await asyncify(cost_map_entry)(*_token_count_settings_model(deployment_view, request.model))
+    served_model: Final = _deployment_served_model(deployment_view, request.model, responses_request)
+    xai_model: Final = _xai_count_model(served_model, _deployment_base_model(deployment_view))
+    cost_map_row: Final = await asyncify(cost_map_entry)(
+        *_token_count_settings_model(deployment_view, request.model, xai_model)
+    )
     settings: Final = await asyncify(resolve_token_count_settings)(
         configured=deployment_view.get("model_info", {}),
         default=cost_map_row,
@@ -18546,7 +18647,7 @@ async def _count_request_tokens(
     )
     provider_carries_tools: Final = sends_function_tools(count_tools if counted_chat is None else counted_chat.tools)
     openai_model: Final = deployment_openai_model(deployment_view)
-    template_model: Final = openai_model or _deployment_base_model(deployment_view) or model_to_use
+    template_model: Final = openai_model or xai_model or _deployment_base_model(deployment_view) or model_to_use
     tool_section: Final = chat_template_tool_section(template_model)
     strict_by_default: Final = (
         native_responses
@@ -18563,14 +18664,10 @@ async def _count_request_tokens(
     sent_tool_choice: Final = (
         host_tool_choice
         if isinstance(host_tool_choice, (str, Mapping))
-        and not _xai_tool_choice_off_xai(
-            template_model, tool_section, _deployment_served_model(deployment_view, request.model, responses_request)
-        )
+        and not _xai_tool_choice_off_xai(template_model, tool_section, served_model)
         else None
     )
-    host_omits_tools: Final = _host_omits_tools(
-        tool_section, _deployment_served_model(deployment_view, request.model, responses_request), host_tool_choice
-    )
+    host_omits_tools: Final = _host_omits_tools(tool_section, served_model, host_tool_choice)
     counted_carries_tools: Final = provider_carries_tools and not host_omits_tools
     chat_params: Final[Mapping[str, JsonValue]] = (
         counted_chat.params
@@ -18588,6 +18685,13 @@ async def _count_request_tokens(
     )
     forwarded_count_options: Final = _count_options_with_defaults(
         count_options, deployment_defaults, count_litellm_params.get("additional_drop_params")
+    )
+    provider_messages: Final = (
+        [dict(message) for message in counted_chat.messages]
+        if counted_chat is not None
+        else [{"role": "user", "content": prompt}]
+        if prompt_as_message
+        else inference_messages
     )
 
     counted_request: Final = partial(
@@ -18628,13 +18732,7 @@ async def _count_request_tokens(
                 _try_provider_token_count,
                 await _counter_with_sent_effort(provider_counter, settings, counted_request, counted_deployment),
                 custom_llm_provider,
-                messages=(
-                    [dict(message) for message in counted_chat.messages]
-                    if counted_chat is not None
-                    else [{"role": "user", "content": prompt}]
-                    if prompt_as_message
-                    else inference_messages
-                ),
+                messages=provider_messages,
                 contents=None if prompt_as_message else contents,
                 deployment=count_deployment,
                 request_model=request.model,
@@ -18671,6 +18769,7 @@ async def _count_request_tokens(
                     thinking=await counted_thinking(),
                 )
                 + (chat_template_tool_choice_count(template_model, sent_tool_choice) if counted_carries_tools else 0)
+                + settings.turn_framing.tokens(provider_messages)
             ),
             forwards_request_fields=(context_edits is not None and edited_request is None)
             or bool(forwarded_count_options),
@@ -18775,6 +18874,7 @@ async def _count_request_tokens(
             responses_api=native_responses,
             thinking=await counted_thinking(),
         )
+        + settings.turn_framing.tokens(counted_messages)
     )
     kimi_k3_messages: Final = counted_messages if settings.tokenizer == "kimi_k3" else None
     exact: Final = (
@@ -19426,7 +19526,7 @@ def _enrich_model_info_with_litellm_data(
             ),
         }
     )
-    merged_model_info: Final = {
+    filled_model_info: Final = {
         **stamped_model_info,
         **{
             k: None if unpriced and k in ("input_cost_per_token", "output_cost_per_token") else v
@@ -19434,6 +19534,15 @@ def _enrich_model_info_with_litellm_data(
             if k not in stamped_model_info or (stamped_model_info[k] is None and k in discovered_model_info)
         },
     }
+    backend_params: Final = _model_info_mapping(model.get("litellm_params") or _EMPTY_MAPPING)
+    shows_own_output_limit: Final = shows_own_output_limit_as_max_tokens(
+        model_info, backend_params.get("model"), backend_params.get("custom_llm_provider")
+    )
+    merged_model_info: Final = (
+        {**filled_model_info, "max_tokens": derived_max_tokens(filled_model_info)}
+        if shows_own_output_limit
+        else filled_model_info
+    )
     native_output_info: Final = {
         **merged_model_info,
         "supports_bedrock_native_structured_output_by_default": litellm_model_info.get(
@@ -22079,6 +22188,7 @@ async def async_queue_request(
         data: Final = str_keyed_body if isinstance(str_keyed_body, dict) else {**unpackable_mapping(queued_body)}
         data.pop(STREAM_USAGE_INJECTED_FIELD, None)
         drop_client_set_user_api_key_fields(data)
+        strip_queued_request_callback_credentials(data)
         await refuse_s3_media_the_key_may_not_read(
             data, user_api_key_dict, general_settings, proxy_logging_obj.get_proxy_hook("managed_files")
         )
@@ -25623,8 +25733,36 @@ app.add_middleware(
     get_settings=lambda: get_admission_control_settings(general_settings),
     state=admission_control_state,
 )
+
+
+def _invalid_host_response(scope: Scope) -> ASGIApp:
+    otlp_response: Final = tracing_endpoints.otlp_error_response(Request(scope), status.HTTP_400_BAD_REQUEST)
+    if otlp_response is not None:
+        return SecurityHeadersMiddleware(otlp_response)
+    return SecurityHeadersMiddleware(
+        JSONResponse(
+            route_error_content(
+                scope,
+                "invalid_request_error",
+                INVALID_HOST_MESSAGE,
+                {
+                    "error": {
+                        "message": INVALID_HOST_MESSAGE,
+                        "type": "invalid_request_error",
+                        "param": None,
+                        "code": "400",
+                    }
+                },
+            ),
+            status_code=status.HTTP_400_BAD_REQUEST,
+        )
+    )
+
+
+app.add_middleware(MalformedHostHeaderMiddleware, invalid_host_response=_invalid_host_response)
 app.add_middleware(AccessLogMiddleware)
 app.add_middleware(LiteLLMResponseHeadersMiddleware, include_litellm_headers=_include_litellm_headers)
+
 
 # Added last on purpose - last-added is outermost, and the client-visible URL
 # prefix must be resolved into scope["root_path"] before any inner middleware

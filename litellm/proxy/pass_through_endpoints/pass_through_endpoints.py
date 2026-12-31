@@ -5232,22 +5232,10 @@ def _get_combined_pass_through_endpoints(
     config_pass_through_endpoints: list[dict[str, object]],
 ):
     """Get combined pass-through endpoints from db + config"""
-    return [
-        *pass_through_endpoints,
-        *config_pass_through_endpoints_beside_saved(pass_through_endpoints, config_pass_through_endpoints),
-    ]
-
-
-_ConfigEndpointT = TypeVar("_ConfigEndpointT")
-
-
-def config_pass_through_endpoints_beside_saved(
-    saved: Sequence[object], config_pass_through_endpoints: Sequence[_ConfigEndpointT]
-) -> tuple[_ConfigEndpointT, ...]:
-    saved_copies: Final = frozenset(map(_saved_route_key, saved)) - {None}
-    return tuple(
+    saved_copies: Final = frozenset(map(_saved_route_key, pass_through_endpoints)) - {None}
+    return pass_through_endpoints + [
         endpoint for endpoint in config_pass_through_endpoints if _saved_route_key(endpoint) not in saved_copies
-    )
+    ]
 
 
 _ALL_PASS_THROUGH_METHODS: Final = ("GET", "POST", "PUT", "DELETE", "PATCH")
