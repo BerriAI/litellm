@@ -12,7 +12,7 @@ from typing_extensions import NotRequired, ReadOnly, TypedDict
 
 from litellm._logging import verbose_proxy_logger
 from litellm.proxy.mcp_server.oauth_utils import get_cimd_client_id
-from litellm.types.mcp import MCPAuthType, MCPTokenEndpointAuthMethod
+from litellm.types.mcp import MCPAuth, MCPAuthType, MCPTokenEndpointAuthMethod
 from litellm.types.mcp_server.mcp_server_manager import MCPServer
 
 _CATALOG_PATH: Final = Path(__file__).resolve().parents[1] / "mcp_registry.json"
@@ -77,6 +77,9 @@ def one_click_refusal(preset: CatalogPreset) -> str | None:
         return f"This server uses {preset['transport']}. Add it with the MCP server form."
     if preset.get("localhost_only"):
         return "This vendor allows sign-in only from a gateway on localhost. Add it with the MCP server form."
+    auth_type: Final = preset.get("auth_type")
+    if auth_type not in (None, MCPAuth.oauth2, MCPAuth.none):
+        return "This server needs an API key or token. Add it with the MCP server form."
     return None
 
 

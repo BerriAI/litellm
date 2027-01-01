@@ -1,5 +1,6 @@
 import json
 import os
+import re
 from typing import Final
 
 import pytest
@@ -124,7 +125,7 @@ class TestMCPRegistryFile:
         with open(registry_path, "r") as f:
             data = json.load(f)
         names = {s["name"] for s in data["servers"]}
-        expected = {"github", "slack", "postgresql", "snowflake", "atlassian", "microsoft_365"}
+        expected = {"github", "slack", "mongodb", "snowflake", "atlassian", "microsoft_365"}
         missing = expected - names
         assert not missing, f"Missing well-known servers: {missing}"
 
@@ -137,6 +138,25 @@ class TestMCPRegistryFile:
         assert entry["url"].endswith("/mcp")
         assert entry["category"] == "Productivity"
         assert "ms-365-mcp-server" in entry["registry_url"]
+
+    def test_deployment_mode_matches_how_the_server_is_run(self, registry_path: str) -> None:
+        with open(registry_path, "r") as f:
+            data: Final = json.load(f)
+        for server in data["servers"]:
+            runs_next_to_the_proxy: Final = server["transport"] == "stdio" or bool(server.get("self_hosted"))
+            expected: Final = "self_hosted" if runs_next_to_the_proxy else "remote"
+            assert server.get("deployment_mode") == expected, server["name"]
+
+    def test_stdio_servers_pin_an_exact_package_version(self, registry_path: str) -> None:
+        with open(registry_path, "r") as f:
+            data: Final = json.load(f)
+        pin_by_command: Final = {"npx": re.compile(r".@\d+\.\d+\.\d+$"), "uvx": re.compile(r"==\d+\.\d+\.\d+$")}
+        for server in data["servers"]:
+            if server["transport"] != "stdio":
+                continue
+            assert server.get("registry_url"), f"{server['name']} does not link the package it runs"
+            pin: Final = pin_by_command[server["command"]]
+            assert any(pin.search(str(arg)) for arg in server["args"]), f"{server['name']} runs an unpinned package"
 
     def test_bundled_icons_exist(self, registry_path):
         """Icons served from the proxy's own assets must exist in the dashboard source."""

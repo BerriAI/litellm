@@ -71,12 +71,12 @@ describe("MCPDiscovery", () => {
       ["exa", "/ui/assets/logos/exa_ai.png"],
       ["tavily", "/ui/assets/logos/tavily.png"],
       ["slack", "/ui/assets/logos/slack.svg"],
-      ["twilio", "/ui/assets/logos/twilio.svg"],
+      ["vercel", "/ui/assets/logos/vercel.svg"],
       [
         "playwright",
         "https://raw.githubusercontent.com/microsoft/playwright/2f6148bcd1a96ec687d55ce08645fc6315b1514e/packages/recorder/public/playwright-logo.svg",
       ],
-      ["browserbase", "https://www.browserbase.com/favicon.svg"],
+      ["neon", "/ui/assets/logos/mcp/neon.svg"],
       ["aws", "/ui/assets/logos/aws.svg"],
     ] as const;
     setServerRootPath(root);
@@ -324,6 +324,17 @@ describe("MCPDiscovery", () => {
       expect(rest.getByText("Runs a command on your gateway")).toBeInTheDocument();
       expect(rest.getByText("Sign-in works only on a localhost gateway")).toBeInTheDocument();
       expect(screen.queryByRole("checkbox")).not.toBeInTheDocument();
+    });
+
+    it("labels hosted bearer_token servers as needing keys rather than localhost-only", async () => {
+      const braintrust = { ...hosted("braintrust", "Braintrust"), auth_type: "bearer_token", one_click: false };
+      serves([notion, braintrust]);
+      render(<MCPDiscovery {...defaultProps} />);
+      await install("Notion");
+
+      const rest = within(section("Needs setup first"));
+      expect(rest.getByText("Needs keys or connection details")).toBeInTheDocument();
+      expect(rest.queryByText("Sign-in works only on a localhost gateway")).not.toBeInTheDocument();
     });
 
     it("installs the one server on one click and says so", async () => {

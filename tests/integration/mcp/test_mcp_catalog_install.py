@@ -77,9 +77,9 @@ def test_new_servers_reach_nobody_until_the_admin_grants_them(gateway: Gateway) 
 
 
 def test_each_name_gets_its_own_outcome(gateway: Gateway) -> None:
-    body: Final = _install(gateway, {"servers": ["notion", "no_such_server", "postgresql", "linear", "notion"]}).json()
+    body: Final = _install(gateway, {"servers": ["notion", "no_such_server", "mongodb", "linear", "notion"]}).json()
     assert [entry["name"] for entry in body["imported"]] == ["notion", "linear"]
-    assert [entry["name"] for entry in body["errors"]] == ["no_such_server", "postgresql"]
+    assert [entry["name"] for entry in body["errors"]] == ["no_such_server", "mongodb"]
     assert [entry["name"] for entry in body["skipped"]] == ["notion"]
     assert len(_stored("notion", "linear")) == 2
 

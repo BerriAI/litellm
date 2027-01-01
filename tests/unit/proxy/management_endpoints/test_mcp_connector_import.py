@@ -279,7 +279,7 @@ class TestConvertCatalogEntries:
 
     @pytest.mark.parametrize(
         ("name", "reason"),
-        [("no_such_server", "Not in the MCP server catalog"), ("postgresql", "needs a URL"), ("aws", "on localhost")],
+        [("no_such_server", "Not in the MCP server catalog"), ("mongodb", "needs a URL"), ("aws", "on localhost")],
     )
     def test_names_that_cannot_be_added_without_the_form_are_errors(self, name: str, reason: str) -> None:
         (result,) = self._convert(name)
