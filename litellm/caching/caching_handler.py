@@ -33,6 +33,7 @@ from litellm.caching.caching import (
     S3Cache,
     SerializedResponse,
     has_per_input_extra_body,
+    is_embedding_token_array,
     kwargs_for_input,
     prompt_is_filled_after_the_cache_lookup,
     response_cache_phase,
@@ -511,8 +512,7 @@ def _is_per_input_embedding_entry(cached: object) -> bool:
 
 
 def _is_single_embedding_input(request_input: object) -> bool:
-    items: Final = as_object_list(request_input)
-    return items is None or all(isinstance(item, int) for item in items)
+    return is_embedding_token_array(request_input) or not isinstance(request_input, list)
 
 
 def _count_text_tokens(text: str) -> int:
@@ -912,16 +912,16 @@ class LLMCachingHandler:
         """
         Handles the input of kwargs['input'] being a list or a string
         """
-        if isinstance(kwargs["input"], str):
-            return [kwargs["input"]]
-        elif isinstance(kwargs["input"], list):
-            return kwargs["input"]
-        else:
-            raise litellm.BadRequestError(
-                message="input must be a string or a list of strings and content blocks",
-                model=str(kwargs.get("model")),
-                llm_provider=str(kwargs.get("custom_llm_provider")),
-            )
+        value: Final = kwargs["input"]
+        if isinstance(value, str):
+            return [value]
+        if isinstance(value, list):
+            return [value] if is_embedding_token_array(value) else value
+        raise litellm.BadRequestError(
+            message="input must be a string or a list of strings, token IDs, and content blocks",
+            model=str(kwargs.get("model")),
+            llm_provider=str(kwargs.get("custom_llm_provider")),
+        )
 
     def _extract_model_from_cached_results(self, non_null_list: list[tuple[int, CachedEmbedding]]) -> str | None:
         """

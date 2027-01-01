@@ -41,7 +41,7 @@ from litellm.constants import (
     SEMANTIC_CACHE_POLICY_KEY,
 )
 from litellm.integrations.otel.runtime import phase_span
-from litellm.litellm_core_utils.core_helpers import as_str_mapping, has_attributes, require_attributes
+from litellm.litellm_core_utils.core_helpers import as_object_list, as_str_mapping, has_attributes, require_attributes
 from litellm.litellm_core_utils.hidden_params import recorded_model_prefix
 from litellm.litellm_core_utils.model_param_helper import (
     ModelParamHelper,
@@ -527,6 +527,32 @@ def has_per_input_extra_body(kwargs: Mapping[str, object]) -> bool:
     except litellm.BadRequestError:
         return False
     return provider in _PER_INPUT_EXTRA_BODY_PROVIDERS
+
+
+def _token_array_length(value: object) -> int | None:
+    items: Final = as_object_list(value)
+    if not items or not all(isinstance(item, int) and not isinstance(item, bool) for item in items):
+        return None
+    return len(items)
+
+
+def is_embedding_token_array(value: object) -> bool:
+    return _token_array_length(value) is not None
+
+
+def _with_token_array_usage(result: EmbeddingResponse, inputs: Sequence[object]) -> EmbeddingResponse:
+    """Split an aggregate count exactly when every input is a token array and the provider total agrees."""
+    if len(inputs) <= 1 or not isinstance(inputs[0], list):
+        return result
+    if result.item_usage or result.usage is None:
+        return result
+    lengths: Final = tuple(size for value in inputs if (size := _token_array_length(value)) is not None)
+    if len(lengths) != len(inputs) or sum(lengths) != result.usage.prompt_tokens:
+        return result
+    return result.with_embedding_rows(
+        rows=[_embedding_item(result, index) for index in range(len(inputs))],
+        item_usage=tuple(Usage(prompt_tokens=size, total_tokens=size) for size in lengths),
+    )
 
 
 def kwargs_for_input(
@@ -1472,10 +1498,12 @@ class Cache:
         if num_items <= 1:
             return details_dict
 
-        # Distribute integer/float fields evenly across items
+        # An all-text batch has the same per-item text and prompt counts.
         per_item: Final[dict[str, object]] = {}
         for key, value in details_dict.items():
-            if isinstance(value, int):
+            if key == "text_tokens" and item_usage is not None and value == result.usage.prompt_tokens:
+                per_item[key] = item_usage.prompt_tokens
+            elif isinstance(value, int):
                 quotient, remainder = divmod(value, num_items)
                 per_item[key] = quotient + (1 if idx_in_result_data < remainder else 0)
             elif isinstance(value, float):
@@ -1514,7 +1542,7 @@ class Cache:
     def add_embedding_response_to_cache(
         self,
         result: EmbeddingResponse,
-        input: str,
+        input: object,
         kwargs: dict[str, object],
         idx_in_result_data: int = 0,
     ) -> tuple[str, dict[str, object], dict[str, object]]:
@@ -1561,7 +1589,9 @@ class Cache:
                 return
 
             with response_cache_phase("set"):
-                input_count: Final = len(kwargs["input"]) if isinstance(kwargs["input"], list) else 1
+                value: Final = kwargs["input"]
+                inputs: Final = (value,) if is_embedding_token_array(value) else as_object_list(value)
+                input_count: Final = len(inputs) if inputs is not None else 1
                 if len(result.data) != input_count:
                     verbose_logger.debug(
                         "LiteLLM Cache: skipping embedding cache write, %d inputs but %d embeddings in the response",
@@ -1575,13 +1605,14 @@ class Cache:
                     kwargs["ttl"] = self.ttl
 
                 cache_list: Final = []
-                if isinstance(kwargs["input"], list):
-                    for idx, i in enumerate(kwargs["input"]):
+                if inputs is not None:
+                    counted: Final = _with_token_array_usage(result, inputs)
+                    for idx, i in enumerate(inputs):
                         (
                             cache_key,
                             cached_data,
                             kwargs,
-                        ) = self.add_embedding_response_to_cache(result, i, kwargs, idx)
+                        ) = self.add_embedding_response_to_cache(counted, i, kwargs, idx)
                         cache_list.append((cache_key, cached_data))
                 elif isinstance(kwargs["input"], str):
                     cache_key, cached_data, kwargs = self.add_embedding_response_to_cache(
