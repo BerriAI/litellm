@@ -1680,3 +1680,394 @@ GPT_5_6_TERRA_TEST_CASE: Final = TranslationTestCase(
         "top_logprobs": 0,
     },
 )
+
+
+GPT_6_1_TERRA_CONTENT_FILTERS: Final[JsonValue] = [
+    {
+        "blocked": False,
+        "source_type": "prompt",
+        "content_filter_raw": [],
+        "content_filter_results": {
+            "defender_for_ai": {
+                "detected": False,
+                "filtered": False,
+                "details": {
+                    "evaluation": "unavailable",
+                    "evaluationReason": "missing_or_unknown_provider_evaluation_status",
+                },
+            },
+            "hate": {
+                "filtered": False,
+                "severity": "safe",
+            },
+            "sexual": {
+                "filtered": False,
+                "severity": "safe",
+            },
+            "violence": {
+                "filtered": False,
+                "severity": "safe",
+            },
+            "self_harm": {
+                "filtered": False,
+                "severity": "safe",
+            },
+            "jailbreak": {
+                "detected": False,
+                "filtered": False,
+            },
+        },
+        "content_filter_offsets": {
+            "start_offset": 0,
+            "end_offset": 575,
+            "check_offset": 0,
+        },
+    },
+    {
+        "blocked": False,
+        "source_type": "completion",
+        "content_filter_raw": [],
+        "content_filter_results": {
+            "protected_material_text": {
+                "detected": False,
+                "filtered": False,
+            },
+            "defender_for_ai": {
+                "detected": False,
+                "filtered": False,
+                "details": {
+                    "evaluation": "unavailable",
+                    "evaluationReason": "missing_or_unknown_provider_evaluation_status",
+                },
+            },
+            "protected_material_code": {
+                "detected": False,
+                "filtered": False,
+            },
+            "hate": {
+                "filtered": False,
+                "severity": "safe",
+            },
+            "sexual": {
+                "filtered": False,
+                "severity": "safe",
+            },
+            "violence": {
+                "filtered": False,
+                "severity": "safe",
+            },
+            "self_harm": {
+                "filtered": False,
+                "severity": "safe",
+            },
+        },
+        "content_filter_offsets": {
+            "start_offset": 0,
+            "end_offset": 538,
+            "check_offset": 0,
+        },
+    },
+]
+
+GPT_6_1_TERRA_ENCRYPTED_REASONING: Final = (
+    "gAAAAABrHrNpCcZmQclAncS6u1MBVoWJSKJChcNnyHWYYCIz_tuzYvLaRGbMwsGpCxrWj8b9IJAexAksLa9l-WXkin"
+    "itFda_97ShfllvaA_Sc1mWC8Ku4-_Bjl7BDjoQzEwcHDMTnk2LQ-jqiXoayw2O7ELUtx7SJSDoEWKtJHcW79p3JhIk"
+    "LPvVF529j81ylCAh4b_GhUJaHFsaTgbQVYX1WOToFgBKke4If05DH2tN_6NxLNTRSwCSMidB7UccFdgJ2ZKTybQViw"
+    "pwqsMdddE8g7zuxcrlothqB4U5lVVEsqRMiurkI8I0dXDdExcoObmljqhq96G_f53IikAjzwLRWUOFajN-sHHqg-a2"
+    "i7K8u7dckVSJbxquNTTM7RdJFqM_DjU3Rq30zhDGlyfsyIJBuQiK3tb3RHK0YWyVWonUBRPurz2HY6IpHWiKEfRcW1"
+    "z2IG52QRkUHTNVjb9pQvEH11HDfIvyEqAF1CCyrJV8nKQUJ2PogajyrG5FtASltjG8rmCUb9v0kf1FA95FIPAjeUvA"
+    "x1jc6U4oCfz1yD3o8--lEeU46D1dnwsWlwId5mst5koNcHneoT9APS4LHo273h-l8uxo6RwaBs6_Xy3onxKAdM_YBN"
+    "Rw7YrR3pOb9_g5SSt0fEeeXbVy8iqu-EVjw7JsTuDonzEs0TeZuFYxpUht2CJ12MSCDFaR2JSE50BnoPAp3yAiNgW1"
+    "2VXRLZtlDnLopqxJ1BkAZUR29DZCkQLv1ZV6NdxmVoWf9laCj2GlGZDfyiUE8BT2yb8wrXUqqrt2oLNla3LomTd8HQ"
+    "f2Y77yavG4PL3hj883FApEyjRXQZig6PkuUmuD_pZ6f4fSWuDa09Ubqppvv7dl7woi3YWpQtfpZwULbrzBqv3nScQY"
+    "05U7aPNBB_ULkIVaJ154cxq9WN8OZaIpdnxqH7M4El9EaNzb_kKyTb3HhO-FyB6UqMitRFFfFPzwIvfrKMDGEQqQ1k"
+    "uWup_uMeXaoA4ugodA0tdGFfa2pBDhb2TyOXOLNaWVKuSMWT6SkEllpQMJkjMxrNSGT623dWI19YH77Uj743Z1m9vS"
+    "vnnp3fnOyVjBN_XlAEWWo_y63Yz3EAN0udGmcAm7UOBzeO2ePEqbHfqQIzlPrjYaGZo63LygCZ2yR-lg7k7-on4Ch8"
+    "lUVg4zPViTBA9qOwRaMwdoqJJs8qBQCVNnoTQKMgSETrRSHHfV1kdo9dt1qDf1gQ1asjFTT8zWJ-zWtL_hZcgOPEen"
+    "F9LG0-w-cdlAFz3h9YN1IIzyHmwlsM5WmlAisPddsfCC-MRO_sieTeFB2sZ8HilpkxF-4WFGaINX35_ypV5-aZaf3l"
+    "dkRhTU479xINFuiCGMhMuoWpU2rp0XeqveEzIzIKNNwIXVs97WmbN75oABZtxdw-HpBrvnCnrsfueaSfULheGMYVGZ"
+    "uZvOsx6mPy-_JzNDEUCGKdtyQm8RMscviZYLGiC3QwbwBb-NriQqfQhJ6CSjmW6wJzyO0VdsIIH8-A1eDDCscjHWrg"
+    "kWmrVMnC1pmlYVP9kO9vN9ZBZ33eYyIFckwfDfVY1PvoHW5cYfyK7m4ZvYyrZBxxYltoU40-yklGuPddWuh-IEc-m-"
+    "oHjYqrMMCbuVvZd8PPrn2Zu4rNC4VCtnS2cODZN4mqMU-QXGBZoDNWswbsCIB3pGoe7DzGeNbZr8QpndUcl-BQXI5k"
+    "4rhqvDOCpvjzWAtl2ZVF5qX-2s8FzjxrJbmEHPRJorvPR0MY8zDYzj6MUvAIYg2m0LH25N5yX0Dl90ExBZK1j_CMNW"
+    "CkdchlePkgHKpse5xhdC3otg3nXA_N8Bxew2PeBLYxpVLNG5nQUIW1rv3-Hsk30O2fL__HdFHow6DE_9gdfCZi5IMK"
+    "Iabkef_CPBgsvUWfFCzbDE-fCejuV-Mahz3k-bmygWGt5fitAGKQ2C-VyjT93sYaQWMJRDltWVGHEtXg9bWgQPG4zm"
+    "ki7D3ClgPUlxomf6ezAqnrwt8TkmVxxgQA-I_r4H4RFR2JVsRIxNUvaqMpqL5Y1JwE7VkmE1tB9EhD0gGHzt5juRaz"
+    "ISY-RmO1umi9QGe2A3AsZm-0hIOh9WGzewgcmOBAIlUTRVQUYn6ou1UUPm7EvpkJ9Xz5CShWUn9l7jc7hp8XDQtxfe"
+    "rQ6RK7QQOyk-4kFJJ--izc1_5UzAvR_U9eVaY-HvnyUH93vUqwlW5JoMNj7NAEX9Tf5cFfIfrgaoonIG8sZsltcAOi"
+    "1zONgKcw8FBeKB_nAqUU7mTjsVUJpEmTkccAnBJrG6-zoTXXgTa4J8H2gRMnhgvW8OWb0tERjUw7rsjFHH3Wp-jX6p"
+    "xf43Xa7ZzIudJ7QpY-36iwS2Xys50704A4AIuRosAG6x6R5XrESDTpU9PqYkUA=="
+)
+
+GPT_6_1_TERRA_TEST_CASE: Final = TranslationTestCase(
+    scenario="basic",
+    litellm_endpoint="/v1/responses",
+    litellm_request={**RESPONSES_REQUEST, "model": "azure/gpt-6.1-terra"},
+    expected_provider_endpoint="/openai/responses?api-version=2025-04-01-preview",
+    expected_provider_headers={"content-type": "application/json", "api-key": "synthetic-azure-key"},
+    expected_provider_request={**AZURE_RESPONSES_REQUEST, "model": "gpt-6.1-terra"},
+    mock_provider_response={
+        **AZURE_RESPONSES_RESPONSE,
+        "id": "resp_09e6c3fba0bb6677006b1eb366cf0c87d1b9206fd0336d5c0e",
+        "created_at": 1797174118,
+        "access_programs": {
+            "cyber": "standard",
+        },
+        "completed_at": 1797174120,
+        "content_filters": GPT_6_1_TERRA_CONTENT_FILTERS,
+        "instructions": "You help maintain a synthetic Python project. Read the relevant files before suggesting a fix. Explain which file you need next, then call a read-only tool. Never change files. Use the responses client for this project review. Consider zero, negative and non-integer quantities before choosing the next file to inspect.",
+        "model": "gpt-6.1-terra",
+        "output": [
+            {
+                "id": "rs_09e6c3fba0bb6677006b1eb36752c887d1ae0e96beddad4053",
+                "type": "reasoning",
+                "content": [],
+                "encrypted_content": GPT_6_1_TERRA_ENCRYPTED_REASONING,
+                "summary": [],
+            },
+            {
+                "id": "msg_09e6c3fba0bb6677006b1eb3683d1887d195f3d41bb25a9e9a",
+                "type": "message",
+                "status": "completed",
+                "content": [
+                    {
+                        "type": "output_text",
+                        "annotations": [],
+                        "logprobs": [],
+                        "text": "I’ll read `shop/validation.py` first to check how it handles zero, negative, and non-integer quantities.",
+                    },
+                ],
+                "phase": "commentary",
+                "role": "assistant",
+            },
+            {
+                "id": "fc_09e6c3fba0bb6677006b1eb3689d4087d1a8ddf71c7a083509",
+                "type": "function_call",
+                "status": "completed",
+                "arguments": '{"path":"shop/validation.py","start_line":1,"end_line":200}',
+                "call_id": "call_Oe3PJGVaYxlmrxy5hLxl0Jvv",
+                "name": "read_file",
+            },
+        ],
+        "tools": [
+            {
+                "type": "function",
+                "description": "Search source and test files for a literal term.",
+                "name": "search_files",
+                "output_schema": None,
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "query": {
+                            "type": "string",
+                        },
+                        "paths": {
+                            "type": "array",
+                            "items": {
+                                "type": "string",
+                            },
+                        },
+                    },
+                    "required": [
+                        "query",
+                        "paths",
+                    ],
+                    "additionalProperties": False,
+                },
+                "strict": True,
+            },
+            {
+                "type": "function",
+                "description": "Read a range of lines from a project file.",
+                "name": "read_file",
+                "output_schema": None,
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "path": {
+                            "type": "string",
+                        },
+                        "start_line": {
+                            "type": "integer",
+                            "minimum": 1,
+                        },
+                        "end_line": {
+                            "type": "integer",
+                            "minimum": 1,
+                        },
+                    },
+                    "required": [
+                        "path",
+                        "start_line",
+                        "end_line",
+                    ],
+                    "additionalProperties": False,
+                },
+                "strict": True,
+            },
+        ],
+        "usage": {
+            "input_tokens": 309,
+            "input_tokens_details": {
+                "cache_write_tokens": 0,
+                "cached_tokens": 0,
+            },
+            "output_tokens": 139,
+            "output_tokens_details": {
+                "reasoning_tokens": 74,
+            },
+            "total_tokens": 448,
+        },
+    },
+    expected_litellm_response={
+        **RESPONSES_NATIVE_RESPONSE,
+        "model": "azure/gpt-6.1-terra",
+        "output": [
+            {
+                "id": "rs_09e6c3fba0bb6677006b1eb36752c887d1ae0e96beddad4053",
+                "summary": [],
+                "type": "reasoning",
+                "content": [],
+                "encrypted_content": GPT_6_1_TERRA_ENCRYPTED_REASONING,
+            },
+            {
+                "id": "msg_09e6c3fba0bb6677006b1eb3683d1887d195f3d41bb25a9e9a",
+                "content": [
+                    {
+                        "annotations": [],
+                        "text": "I’ll read `shop/validation.py` first to check how it handles zero, negative, and non-integer quantities.",
+                        "type": "output_text",
+                        "logprobs": [],
+                    },
+                ],
+                "role": "assistant",
+                "status": "completed",
+                "type": "message",
+                "phase": "commentary",
+            },
+            {
+                "arguments": '{"path":"shop/validation.py","start_line":1,"end_line":200}',
+                "call_id": "call_Oe3PJGVaYxlmrxy5hLxl0Jvv",
+                "name": "read_file",
+                "type": "function_call",
+                "id": "fc_09e6c3fba0bb6677006b1eb3689d4087d1a8ddf71c7a083509",
+                "namespace": None,
+                "status": "completed",
+            },
+        ],
+        "parallel_tool_calls": True,
+        "temperature": 1.0,
+        "tools": [
+            {
+                "name": "search_files",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "query": {
+                            "type": "string",
+                        },
+                        "paths": {
+                            "type": "array",
+                            "items": {
+                                "type": "string",
+                            },
+                        },
+                    },
+                    "required": [
+                        "query",
+                        "paths",
+                    ],
+                    "additionalProperties": False,
+                },
+                "strict": True,
+                "type": "function",
+                "defer_loading": None,
+                "description": "Search source and test files for a literal term.",
+                "output_schema": None,
+            },
+            {
+                "name": "read_file",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "path": {
+                            "type": "string",
+                        },
+                        "start_line": {
+                            "type": "integer",
+                            "minimum": 1,
+                        },
+                        "end_line": {
+                            "type": "integer",
+                            "minimum": 1,
+                        },
+                    },
+                    "required": [
+                        "path",
+                        "start_line",
+                        "end_line",
+                    ],
+                    "additionalProperties": False,
+                },
+                "strict": True,
+                "type": "function",
+                "defer_loading": None,
+                "description": "Read a range of lines from a project file.",
+                "output_schema": None,
+            },
+        ],
+        "top_p": 0.98,
+        "reasoning": {
+            "context": "all_turns",
+            "effort": "high",
+            "mode": "standard",
+            "summary": None,
+        },
+        "text": {
+            "format": {
+                "type": "text",
+            },
+            "verbosity": "medium",
+        },
+        "truncation": "disabled",
+        "usage": {
+            "input_tokens": 309,
+            "input_tokens_details": {
+                "audio_tokens": None,
+                "cached_tokens": 0,
+                "cached_tokens_details": None,
+                "cache_write_tokens": 0,
+                "image_tokens": None,
+                "text_tokens": None,
+                "video_tokens": None,
+            },
+            "output_tokens": 139,
+            "output_tokens_details": {
+                "audio_tokens": None,
+                "reasoning_tokens": 74,
+                "text_tokens": None,
+            },
+            "total_tokens": 448,
+            "cost": 0.0010040000000000001,
+        },
+        "store": True,
+        "access_programs": {
+            "cyber": "standard",
+        },
+        "background": False,
+        "completed_at": 1797174120,
+        "content_filters": GPT_6_1_TERRA_CONTENT_FILTERS,
+        "frequency_penalty": 0.0,
+        "max_tool_calls": None,
+        "moderation": None,
+        "presence_penalty": 0.0,
+        "prompt_cache_key": None,
+        "prompt_cache_retention": "24h",
+        "safety_identifier": None,
+        "service_tier": "default",
+        "tool_usage": AZURE_RESPONSES_RESPONSE["tool_usage"],
+        "top_logprobs": 0,
+        "id": ANY,
+        "created_at": 1797174118,
+    },
+)

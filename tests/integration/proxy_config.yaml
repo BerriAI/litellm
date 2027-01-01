@@ -395,6 +395,12 @@ model_list:
       api_base: http://127.0.0.1:8191
       api_key: synthetic-azure-key
       api_version: "2025-04-01-preview"
+  - model_name: azure/gpt-6.1-terra
+    litellm_params:
+      model: azure/gpt-6.1-terra
+      api_base: http://127.0.0.1:8191
+      api_key: synthetic-azure-key
+      api_version: "2025-04-01-preview"
   - model_name: bedrock/invoke/us.anthropic.claude-haiku-4-5-20251001-v1:0
     litellm_params:
       model: bedrock/invoke/us.anthropic.claude-haiku-4-5-20251001-v1:0
