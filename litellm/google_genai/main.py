@@ -22,6 +22,7 @@ from litellm.google_genai.adapters.transformation import (
     generate_content_body_to_completion,
 )
 from litellm.litellm_core_utils.call_kwargs import http_client_of, logging_obj_of, optional_str
+from litellm.litellm_core_utils.completion_timeout import CompletionTimeout
 from litellm.litellm_core_utils.core_helpers import drops_unsupported_params, has_attributes
 from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLoggingObj
 from litellm.litellm_core_utils.per_call_pricing import per_call_model_info, request_set_prices
@@ -87,6 +88,35 @@ def _custom_generate_content_handler(provider: str) -> CustomLLM | None:
     if provider in _BUILT_IN_PROVIDERS:
         return None
     return ProviderConfigManager.get_custom_llm_handler(provider)
+
+
+def _native_generate_content_config(
+    model: str, custom_llm_provider: str, litellm_params: Mapping[str, object]
+) -> BaseGoogleGenAIGenerateContentConfig | None:
+    return ProviderConfigManager.get_provider_google_genai_generate_content_config(
+        model=model,
+        provider=litellm.LlmProviders(custom_llm_provider),
+        litellm_params={key: litellm_params.get(key) for key in ("base_model", "api_base")},
+    )
+
+
+def takes_chat_completions_bridge(deployment_params: Mapping[str, object], stream: bool) -> bool:
+    try:
+        model, custom_llm_provider, _, _ = litellm.get_llm_provider(
+            model=str(deployment_params.get("model") or ""),
+            custom_llm_provider=optional_str(deployment_params.get("custom_llm_provider")),
+            api_base=optional_str(deployment_params.get("api_base")),
+        )
+        custom_handler: Final = _custom_generate_content_handler(custom_llm_provider)
+        if custom_handler is not None:
+            return not (
+                _overrides_native_stream_hook(custom_handler, is_async=True)
+                if stream
+                else type(custom_handler).agenerate_content is not CustomLLM.agenerate_content
+            )
+        return _native_generate_content_config(model, custom_llm_provider, deployment_params) is None
+    except (litellm.BadRequestError, ValueError):
+        return False
 
 
 def _mark_async_entrypoint(raw_logging_obj: object, marker: str, is_async: object) -> None:
@@ -206,10 +236,8 @@ class GenerateContentHelper:
         custom_handler: Final = _custom_generate_content_handler(custom_llm_provider)
         # get provider config
         native_provider_config: Final[BaseGoogleGenAIGenerateContentConfig | None] = (
-            ProviderConfigManager.get_provider_google_genai_generate_content_config(
-                model=model,
-                provider=litellm.LlmProviders(custom_llm_provider),
-                litellm_params=litellm_params.model_dump(include={"base_model", "api_base"}),
+            _native_generate_content_config(
+                model, custom_llm_provider, litellm_params.model_dump(include={"base_model", "api_base"})
             )
             if custom_handler is None
             else None
@@ -258,7 +286,7 @@ class GenerateContentHelper:
                 custom_llm_provider=custom_llm_provider,
                 request_body={},  # Will be handled by adapter
                 generate_content_provider_config=None,
-                generate_content_config_dict=dict(request_config or {}),
+                generate_content_config_dict=_CUSTOM_GENERATE_CONTENT_BODY.validate_python(request_config or {}),
                 native_request_fields={},
                 litellm_params=litellm_params,
                 litellm_logging_obj=litellm_logging_obj,
@@ -566,6 +594,13 @@ def _custom_native_call(
         ),
         timeout=timeout or request_timeout,
     )
+
+
+def _live_stream_timeout(
+    setup_result: GenerateContentSetupResult, timeout: float | httpx.Timeout | None
+) -> float | httpx.Timeout | None:
+    stream_timeout: Final = setup_result.litellm_params.stream_timeout
+    return timeout if stream_timeout is None else CompletionTimeout.as_limit(stream_timeout)
 
 
 def _unchecked_extra_body(extra_body: Mapping[str, object] | None) -> Mapping[str, object] | None:
@@ -927,7 +962,7 @@ async def agenerate_content_stream(
                 extra_headers,
                 extra_query,
                 _unchecked_extra_body(extra_body),
-                timeout,
+                _live_stream_timeout(setup_result, timeout),
             )
             return await _open_async_custom_stream(
                 native_call.send(custom_handler.agenerate_content_stream), native_call
@@ -971,7 +1006,7 @@ async def agenerate_content_stream(
                 logging_obj=setup_result.litellm_logging_obj,
                 extra_headers=extra_headers,
                 extra_body=_merge_native_request_fields(setup_result.native_request_fields, extra_body),
-                timeout=timeout or request_timeout,
+                timeout=_live_stream_timeout(setup_result, timeout) or request_timeout,
                 _is_async=True,
                 client=http_client_of(kwargs.get("client")),
                 stream=True,
@@ -1042,7 +1077,7 @@ def generate_content_stream(
                 extra_headers,
                 extra_query,
                 _unchecked_extra_body(extra_body),
-                timeout,
+                _live_stream_timeout(setup_result, timeout),
             )
             if _is_async is True:
                 return _open_async_custom_stream(native_call.send(custom_handler.agenerate_content_stream), native_call)
@@ -1085,7 +1120,7 @@ def generate_content_stream(
                 logging_obj=setup_result.litellm_logging_obj,
                 extra_headers=extra_headers,
                 extra_body=_merge_native_request_fields(setup_result.native_request_fields, extra_body),
-                timeout=timeout or request_timeout,
+                timeout=_live_stream_timeout(setup_result, timeout) or request_timeout,
                 _is_async=bool(_is_async),
                 client=http_client_of(kwargs.get("client")),
                 stream=True,

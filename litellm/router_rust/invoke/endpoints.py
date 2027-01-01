@@ -52,6 +52,7 @@ from litellm.responses.retrieve_stream_query import without_retrieve_stream_defa
 from litellm.router_api import RoutingContext
 from litellm.router_rust.invoke.cache_controls import with_model_cache_controls
 from litellm.router_rust.invoke.shaping import (
+    GENERATE_CONTENT_STREAM_HANDLERS,
     ROUTER_CLIENTS_TARGET,
     STREAM_TIMEOUT_AWARE_GENERIC_HANDLERS,
     Shaping,
@@ -1170,13 +1171,15 @@ def _attempt_call(
                 core, plan, kwargs, deployment, data, requested, group, request.get(_GENERIC_MIRROR_STATE_KEY)
             )
         case "generic_sync":
+            sync_handler: Final = invoked_handler_name(core, plan)
             update_kwargs_with_deployment(
                 shaping,
                 deployment,
                 kwargs,
                 usage=core.router_usage,
                 function_name="generic_api_call",
-                splits_stream_timeout=invoked_handler_name(core, plan) in STREAM_TIMEOUT_AWARE_GENERIC_HANDLERS,
+                splits_stream_timeout=sync_handler in STREAM_TIMEOUT_AWARE_GENERIC_HANDLERS,
+                always_streams=sync_handler in GENERATE_CONTENT_STREAM_HANDLERS,
             )
             endpoint = kwargs.get("endpoint")  # rebind-ok: rebound as the Python router rebinds it
             if endpoint and isinstance(endpoint, str):
@@ -1253,6 +1256,14 @@ def _bedrock_model_id(model_name: str) -> str:
     return CommonUtils.encode_bedrock_runtime_modelid_arn(arn) if arn.startswith("arn:") else aws_model_id
 
 
+def _generate_content_takes_chat_bridge(handler: str | None, deployment_params: Mapping[str, object]) -> bool:
+    if handler not in ("agenerate_content", "agenerate_content_stream"):
+        return False
+    from litellm.google_genai.main import takes_chat_completions_bridge
+
+    return takes_chat_completions_bridge(deployment_params, stream=handler == "agenerate_content_stream")
+
+
 def _generic_attempt(
     core: EndpointCore,
     plan: Plan,
@@ -1309,6 +1320,8 @@ def _generic_attempt(
         splits_stream_timeout=handler in STREAM_TIMEOUT_AWARE_GENERIC_HANDLERS,
         opens_responses_socket=socket,
         caller_only_keys=_caller_only_keys(plan.endpoint),
+        resolves_timeouts_like_chat=_generate_content_takes_chat_bridge(handler, data),
+        always_streams=handler in GENERATE_CONTENT_STREAM_HANDLERS,
     )
     model_name: Final = str(data.get("model"))
     provider: Final = _generic_provider(data)
