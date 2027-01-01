@@ -35,6 +35,39 @@ async def test_should_parameterize_filters_and_limit(monkeypatch: pytest.MonkeyP
 
 
 @pytest.mark.asyncio
+async def test_whole_days_reads_every_row_of_the_dates_updated_in_the_window(monkeypatch: pytest.MonkeyPatch):
+    start = datetime(2024, 1, 1, 9, tzinfo=timezone.utc)
+    end = datetime(2024, 1, 1, 10, tzinfo=timezone.utc)
+    db, query_mock = _setup_db(monkeypatch, [])
+
+    await db.get_usage_data(start_time_utc=start, end_time_utc=end, whole_days=True)
+
+    query_text, *params = query_mock.await_args.args
+    assert (
+        'WHERE dus.date IN (SELECT dus.date FROM "LiteLLM_DailyUserSpend" dus '
+        "WHERE dus.updated_at >= $1::timestamptz AND dus.updated_at <= $2::timestamptz)" in query_text
+    )
+    assert params == [start, end]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("whole_days", "order"),
+    [
+        pytest.param(True, "dus.date DESC, dus.created_at ASC, dus.id ASC", id="new-rows-go-last-in-a-whole-day"),
+        pytest.param(False, "dus.date DESC, dus.created_at DESC", id="a-limit-keeps-the-newest-rows"),
+    ],
+)
+async def test_row_order(monkeypatch: pytest.MonkeyPatch, whole_days: bool, order: str):
+    db, query_mock = _setup_db(monkeypatch, [])
+
+    await db.get_usage_data(whole_days=whole_days)
+
+    query_text = " ".join(query_mock.await_args.args[0].split())
+    assert query_text.endswith(f"ORDER BY {order}")
+
+
+@pytest.mark.asyncio
 async def test_should_execute_without_filters(monkeypatch: pytest.MonkeyPatch):
     row = {
         "id": 1,

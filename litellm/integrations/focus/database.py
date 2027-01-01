@@ -34,8 +34,12 @@ class FocusLiteLLMDatabase:
         limit: int | None = None,
         start_time_utc: datetime | None = None,
         end_time_utc: datetime | None = None,
+        whole_days: bool = False,
     ) -> pl.DataFrame:
-        """Return usage data for the requested window."""
+        """Return the rows updated in the requested window, or with whole_days every row of each date they touch.
+
+        Whole days come oldest row first, so a day that grew keeps its earlier rows in the same upload parts.
+        """
         client: Final = self._ensure_prisma_client()
 
         where_clauses: Final[list[str]] = []
@@ -52,7 +56,14 @@ class FocusLiteLLMDatabase:
 
         where_clause = ""
         if where_clauses:
-            where_clause = "WHERE " + " AND ".join(where_clauses)
+            updated_in_window: Final = " AND ".join(where_clauses)
+            where_clause = (
+                f'WHERE dus.date IN (SELECT dus.date FROM "LiteLLM_DailyUserSpend" dus WHERE {updated_in_window})'
+                if whole_days
+                else f"WHERE {updated_in_window}"
+            )
+
+        row_order: Final = "dus.created_at ASC, dus.id ASC" if whole_days else "dus.created_at DESC"
 
         limit_clause = ""
         if limit is not None:
@@ -97,7 +108,7 @@ class FocusLiteLLMDatabase:
         LEFT JOIN "LiteLLM_OrganizationTable" ot
             ON ot.organization_id = COALESCE(vt.organization_id, tt.organization_id)
         {where_clause}
-        ORDER BY dus.date DESC, dus.created_at DESC
+        ORDER BY dus.date DESC, {row_order}
         {limit_clause}
         """
 
