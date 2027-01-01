@@ -21,6 +21,14 @@
         "litellm/deploy/docker/**"
       ],
       "rule": "Every cryptographic operation in the FIPS image, which always runs in fips_mode, must be FIPS 140-3 compliant. That means an approved algorithm run by the validated module, OpenSSL's FIPS provider in Python and aws-lc-rs with its fips feature in Rust, with keys of at least 112 bits and randomness from that module, as the FIPS section of litellm/AGENTS.md says. Flag new or changed code that breaks this on a path the FIPS image runs. Common breaks are hmac.new instead of hmac.digest, nonces, IVs, or salts from os.urandom or secrets, encryption keys not derived from LITELLM_SALT_KEY by the provider's KBKDF, MD5 used for security, BLAKE2b, scrypt, ChaCha20, PyNaCl, libsodium, TLS contexts built outside get_ssl_configuration, ring in Rust, RustCrypto crates used for anything but hashing values that protect nothing, and a new fips_mode branch with no test that runs it with fips_mode on. Do not flag code that only runs in a standard build."
+    },
+    {
+      "id": "external-provider-live-e2e",
+      "severity": "high",
+      "rule": "Require live end-to-end proof in the PR description for every change to a LiteLLM interaction with any external service, including identity providers, MCP servers, LLM providers, cloud platforms, agents, guardrails, storage and observability. Trace affected flows through shared code, config and refactors, including auth, discovery, routing, retries, caching, translation, streaming, tool calls, error handling and whether a call occurs. Exclude changes unrelated to the integration and docs, tests or CI alone. Exercise each affected endpoint through a running LiteLLM proxy, SDK-only path through the public SDK, or other flow through its actual entry point (UI, worker, inbound webhook, etc.) against each affected real provider and model or deployment. Verify the observed outcome, including relevant failures and edge cases. Mocks, replays, emulators, unit tests alone, direct provider calls bypassing LiteLLM and substitute providers or models do not count, even for shared adapters. Require reproducible steps, commit SHAs and redacted outputs before and after. On the merge base or a later default-branch commit, show the bug or missing capability. Repeat on this PR at or after its latest product commit and show the expected result. For refactors, show equivalent behavior. Use the newest non-merge commit changing files outside tests/, docs/ and .github/ other than Markdown as the latest product commit. Do not rerun for later tests, docs or CI-only changes. Never guess a SHA. Scale load or chaos testing to risk. Flag each missing or stale case in the summary, including missing credentials or unavailable services. Keep it open across reviews and withhold 5/5, approval and merge recommendations until proven live or shown unaffected by the diff."
     }
+  ],
+  "disabledRules": [
+    "ca079841-d2e1-4182-843a-03a0d984d3e9"
   ]
 }
