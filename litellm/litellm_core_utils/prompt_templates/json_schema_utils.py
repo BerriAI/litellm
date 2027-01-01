@@ -429,6 +429,48 @@ def with_sanitized_schema_at(
     return container if sanitized is value else {**container, path[0]: sanitized}
 
 
+_ANNOTATION_KEYWORDS: Final = frozenset({"$comment", "default", "deprecated", "description", "examples", "title"})
+_STRICT_RESPONSE_FORMAT_SCHEMA_PATH: Final = ("json_schema", "schema")
+_NO_UPDATE: Final[Mapping[str, object]] = MappingProxyType({})
+
+
+def strict_response_format_update(optional_params: Mapping[str, object]) -> Mapping[str, object]:
+    """The ``response_format`` to send in place of a strict one that has a ``$ref`` next to annotations.
+
+    OpenAI strict structured outputs refuses any keyword next to a ``$ref``, such as the ``description``
+    pydantic writes for a nested model field, and accepts the same ``$ref`` as the only entry of an ``anyOf``,
+    which allows the same values. The root schema and a ``$ref`` next to anything but annotations stay as
+    sent, and the update is empty when nothing moved.
+    """
+    response_format: Final = _schema_at(optional_params, "response_format")
+    json_schema: Final = None if response_format is None else _schema_at(response_format, "json_schema")
+    if response_format is None or json_schema is None or json_schema.get("strict") is not True:
+        return _NO_UPDATE
+    rewritten: Final = with_sanitized_schema_at(
+        response_format, _STRICT_RESPONSE_FORMAT_SCHEMA_PATH, _annotated_refs_under_any_of
+    )
+    return _NO_UPDATE if rewritten is response_format else MappingProxyType({"response_format": rewritten})
+
+
+def _annotated_refs_under_any_of(schema: Mapping[str, object]) -> Mapping[str, object]:
+    return _schema_rebuilt(schema, partial(_node_with_annotated_ref_under_any_of, root=schema), _subschemas)
+
+
+def _node_with_annotated_ref_under_any_of(
+    node: Mapping[str, object],
+    rebuilt: Mapping[int, Mapping[str, object]],
+    root: Mapping[str, object],
+) -> Mapping[str, object]:
+    annotations: Final = {key: value for key, value in node.items() if key != "$ref"}
+    is_nested_ref: Final = node is not root and "$ref" in node
+    if is_nested_ref and annotations and _ANNOTATION_KEYWORDS.issuperset(annotations):
+        return {"anyOf": [{"$ref": node["$ref"]}], **annotations}
+    children: Final = {
+        key: _keyword_value_rebuilt(key, value, rebuilt, _rejects_no_regex) for key, value in node.items()
+    }
+    return node if all(children[key] is node[key] for key in node) else children
+
+
 def _schema_without_rejected_regex(
     schema: Mapping[str, object], rejected: Callable[[str], bool]
 ) -> Mapping[str, object]:

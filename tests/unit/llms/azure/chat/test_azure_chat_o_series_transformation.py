@@ -260,3 +260,27 @@ async def test_azure_o1_series_response_format_extra_params():
         assert request_body["tools"] == tools
         assert request_body["response_format"] == response_format
         assert request_body["tool_choice"] == tool_choice
+
+
+def test_azure_o_series_moves_a_strict_described_ref_under_any_of() -> None:
+    schema: Final = {
+        "type": "object",
+        "properties": {"address": {"$ref": "#/$defs/Address", "description": "Head office"}},
+        "$defs": {"Address": {"type": "object", "properties": {"city": {"type": "string"}}}},
+    }
+
+    request: Final = AzureOpenAIO1Config().transform_request(
+        model="o3-mini",
+        messages=[{"role": "user", "content": "hi"}],
+        optional_params={
+            "response_format": {
+                "type": "json_schema",
+                "json_schema": {"name": "company", "strict": True, "schema": schema},
+            }
+        },
+        litellm_params={"custom_llm_provider": "azure"},
+        headers={},
+    )
+
+    sent: Final = request["response_format"]["json_schema"]["schema"]["properties"]["address"]  # type: ignore[index]
+    assert sent == {"anyOf": [{"$ref": "#/$defs/Address"}], "description": "Head office"}

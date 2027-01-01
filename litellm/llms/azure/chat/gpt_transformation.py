@@ -22,6 +22,7 @@ from litellm.litellm_core_utils.prompt_templates.factory import (
 )
 from litellm.litellm_core_utils.prompt_templates.json_schema_utils import (
     flatten_combinators_and_drop_non_python_regex_patterns,
+    strict_response_format_update,
     tool_with_sanitized_parameters,
 )
 from litellm.litellm_core_utils.prompt_templates.prompt_cache_breakpoint_utils import (
@@ -324,6 +325,7 @@ class AzureOpenAIConfig(BaseConfig):
             "messages": azure_messages,
             **request_params,
             **sanitized_tools_update(optional_params),
+            **strict_response_format_update(optional_params),
         }
 
     @staticmethod

@@ -16,6 +16,7 @@ from typing import Final
 
 import litellm
 from litellm import verbose_logger
+from litellm.litellm_core_utils.prompt_templates.json_schema_utils import strict_response_format_update
 from litellm.types.llms.openai import AllMessageValues
 from litellm.utils import get_model_info, supports_reasoning
 
@@ -112,5 +113,6 @@ class AzureOpenAIO1Config(OpenAIOSeriesConfig):
         flattened_params: Final = {
             **optional_params,
             **sanitized_tools_update(optional_params),
+            **strict_response_format_update(optional_params),
         }
         return super().transform_request(model, messages, flattened_params, litellm_params, headers)
