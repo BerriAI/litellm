@@ -1,3 +1,5 @@
+import { readFileSync } from "node:fs";
+import { join } from "node:path";
 import { APIConnectionError, APIError } from "openai";
 import type { ChatCompletionChunk, ChatCompletionCreateParamsStreaming } from "openai/resources/chat/completions";
 import { describe, expect, it, vi } from "vitest";
@@ -6,7 +8,7 @@ import type { ApiResult } from "../src/api";
 import type { CopilotApi, CopilotConnection } from "../src/copilot";
 import { SIGNED_OUT_NOTICE, type FailureNotice } from "../src/failures";
 import type { ChatStream, GatewayClient, GatewayConfig, ModelGroupsResult } from "../src/gateway";
-import { Commands } from "../src/ids";
+import { Commands, SESSION_VENDOR, VENDOR } from "../src/ids";
 import { ESTIMATED_TOKENS_PER_IMAGE } from "../src/messages";
 import {
   LiteLLMChatProvider,
@@ -330,6 +332,42 @@ describe("provideLanguageModelChatInformation for a manually configured provider
       locked.provider.provideLanguageModelChatInformation(prepare({ baseUrl: `${SESSION_ROOT}/v1/`, apiKey: "test-key-any" }), token()),
     ).rejects.toThrow(refusal);
     expect(client.listCalls).toEqual([]);
+  });
+});
+
+describe("modelsOf, which gives signed-in models a vendor of their own", () => {
+  const signedIn = () => harness({ gateway: fakeGateway(), sessions: new FakeSessions("sso-token") });
+
+  it("lists signed-in models only for the session vendor's groupless call, so VS Code applies their Reasoning Effort", async () => {
+    const { provider } = signedIn();
+    expect(await provider.modelsOf("session").provideLanguageModelChatInformation(prepare(undefined), token())).toEqual([
+      expect.objectContaining({ id: "gpt-5.6", route: sessionRoute }),
+    ]);
+    expect(await provider.modelsOf("manual").provideLanguageModelChatInformation(prepare(undefined), token())).toEqual([]);
+  });
+
+  it("lists a hand-added gateway only for the vendor that takes a gateway address", async () => {
+    const { provider } = signedIn();
+    const added = prepare({ baseUrl: "https://mine.example.com", apiKey: "sk" });
+    expect(await provider.modelsOf("manual").provideLanguageModelChatInformation(added, token())).toEqual([
+      expect.objectContaining({ route: { kind: "manual", gateway: { baseUrl: "https://mine.example.com", apiKey: "sk" } } }),
+    ]);
+    expect(await provider.modelsOf("session").provideLanguageModelChatInformation(added, token())).toEqual([]);
+  });
+
+  it("registers the signed-in vendor without a gateway form, since VS Code drops the per-model settings of a groupless model whose vendor has one", () => {
+    const vendors: { vendor: string; configuration?: unknown }[] = JSON.parse(readFileSync(join(__dirname, "..", "package.json"), "utf8")).contributes
+      .languageModelChatProviders;
+    expect(vendors.map((entry) => [entry.vendor, entry.configuration !== undefined])).toEqual([
+      [VENDOR, true],
+      [SESSION_VENDOR, false],
+    ]);
+  });
+
+  it("lists nothing for a group that only holds per-model settings", async () => {
+    const { provider } = signedIn();
+    expect(await provider.modelsOf("manual").provideLanguageModelChatInformation(prepare({}), token())).toEqual([]);
+    expect(await provider.modelsOf("session").provideLanguageModelChatInformation(prepare({}), token())).toEqual([]);
   });
 });
 

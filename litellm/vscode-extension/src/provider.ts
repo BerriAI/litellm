@@ -262,6 +262,24 @@ export class LiteLLMChatProvider implements vscode.LanguageModelChatProvider<Lit
     this.changeEmitter.dispose();
   }
 
+  // VS Code applies a per-model setting such as Reasoning Effort to a model listed without a provider
+  // group only when the vendor has no configuration schema, so signed-in models get a vendor of their own
+  modelsOf(kind: LiteLLMModel["route"]["kind"]): vscode.LanguageModelChatProvider<LiteLLMModel> {
+    return {
+      onDidChangeLanguageModelChatInformation: this.onDidChangeLanguageModelChatInformation,
+      provideLanguageModelChatInformation: async (options, token) => {
+        const listsSession = options.configuration === undefined;
+        if (listsSession !== (kind === "session") || (!listsSession && Object.keys(options.configuration ?? {}).length === 0)) {
+          return [];
+        }
+        return this.provideLanguageModelChatInformation(options, token);
+      },
+      provideLanguageModelChatResponse: (model, messages, options, progress, token) =>
+        this.provideLanguageModelChatResponse(model, messages, options, progress, token),
+      provideTokenCount: (model, text) => this.provideTokenCount(model, text),
+    };
+  }
+
   async provideLanguageModelChatInformation(
     options: vscode.PrepareLanguageModelChatModelOptions,
     token: vscode.CancellationToken,

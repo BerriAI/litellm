@@ -2,7 +2,7 @@ import * as vscode from "vscode";
 import { openGetStarted, registerCommands, vscodeNotifier } from "./commands";
 import { OneAtATime, createCopilotApi } from "./copilot";
 import { createGatewayClient } from "./gateway";
-import { VENDOR } from "./ids";
+import { SESSION_VENDOR, VENDOR } from "./ids";
 import { policySource, signInModeRefusal } from "./policy";
 import { LiteLLMChatProvider, type InputChange } from "./provider";
 import { SESSION_KEY_PREFIX, SessionManager } from "./session";
@@ -67,7 +67,8 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
     inputsChanged,
     status,
     provider,
-    vscode.lm.registerLanguageModelChatProvider(VENDOR, provider),
+    vscode.lm.registerLanguageModelChatProvider(VENDOR, provider.modelsOf("manual")),
+    vscode.lm.registerLanguageModelChatProvider(SESSION_VENDOR, provider.modelsOf("session")),
     ...registerCommands({ fetch, log, settings, sessions, status, provider, seatFlow: new OneAtATime() }),
     settings.onDidChange(() => inputsDidChange("settings")),
     context.secrets.onDidChange((event) => {

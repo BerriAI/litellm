@@ -1,4 +1,5 @@
 export const VENDOR = "litellm";
+export const SESSION_VENDOR = "litellm-session";
 export const EXTENSION_ID = "litellm.litellm-vscode";
 export const WALKTHROUGH_ID = `${EXTENSION_ID}#getStarted`;
 
