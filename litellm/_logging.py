@@ -13,7 +13,7 @@ import sys
 import threading
 import traceback
 import weakref
-from collections.abc import Awaitable, Callable, Iterator, Mapping
+from collections.abc import Awaitable, Callable, Generator, Iterator, Mapping
 from datetime import datetime
 from logging import Formatter
 from types import FrameType, MappingProxyType, TracebackType
@@ -71,6 +71,9 @@ set_verbose = False
 
 session_id_var: Final[contextvars.ContextVar[str]] = contextvars.ContextVar("session_id", default="")
 trace_id_var: Final[contextvars.ContextVar[str]] = contextvars.ContextVar("trace_id", default="")
+_routed_request_ids: Final[contextvars.ContextVar[tuple[str, str]]] = contextvars.ContextVar(
+    "routed_request_ids", default=("", "")
+)
 
 _MAX_CORRELATION_ID_LENGTH: Final = 256
 
@@ -98,6 +101,32 @@ def set_session_id(session_id: str) -> "contextvars.Token[str]":
 
 def set_trace_id(trace_id: str) -> "contextvars.Token[str]":
     return trace_id_var.set(_sanitize_correlation_id(trace_id))
+
+
+def current_correlation_ids() -> tuple[str, str]:
+    """The (session_id, trace_id) of the LLM call in progress, or of the routed request between its attempts."""
+    call_ids: Final = (session_id_var.get(), trace_id_var.get())
+    return call_ids if any(call_ids) else _routed_request_ids.get()
+
+
+@contextlib.contextmanager
+def routed_request_correlation(request: Mapping[str, object]) -> Generator[None]:
+    """Correlate the lines the router logs inside this block, outside any one attempt, with ``request``.
+
+    Kept apart from ``trace_id_var``/``session_id_var``: each attempt restores those to their own earlier values.
+    """
+    if not litellm.request_correlation_in_logs:
+        yield
+        return
+    session_id, trace_id = (
+        _sanitize_correlation_id(str(request.get(field) or "")) for field in ("litellm_session_id", "litellm_trace_id")
+    )
+    token: Final = _routed_request_ids.set((session_id, trace_id))
+    try:
+        yield
+    finally:
+        with contextlib.suppress(ValueError):
+            _routed_request_ids.reset(token)
 
 
 if set_verbose is True:
@@ -782,10 +811,9 @@ class CorrelationContextFilter(logging.Filter):
     def filter(self, record: logging.LogRecord) -> bool:
         if not litellm.request_correlation_in_logs:
             return True
-        trace_id: Final = trace_id_var.get()
+        session_id, trace_id = current_correlation_ids()
         if trace_id:
             record.trace_id = trace_id  # rebind-ok: stamping the LogRecord is the Filter interface's contract
-        session_id: Final = session_id_var.get()
         if session_id:
             record.session_id = session_id  # rebind-ok: stamping the LogRecord is the Filter interface's contract
         return True
