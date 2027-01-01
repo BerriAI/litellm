@@ -42004,6 +42004,11 @@ export interface components {
             complexity_router_default_model?: string | null;
             /** Configurable Clientside Auth Params */
             configurable_clientside_auth_params?: (string | components["schemas"]["ConfigurableClientsideParamsCustomAuth-Input"])[] | null;
+            /**
+             * Convert Agent Messages
+             * @description Opt-in: convert Responses API ``agent_message`` input items to standard assistant messages for backends that do not natively support the multi-agent item type (e.g. hosted_vllm, custom_openai). Disabled by default; the default is pass-through so backends that do support ``agent_message`` are unaffected. Encrypted ``agent_message`` items raise a 400 when this is True, since the ciphertext is not meaningful to the backend.
+             */
+            convert_agent_messages?: boolean | null;
             /** Cost Per Second */
             cost_per_second?: number | null;
             /** Custom Llm Provider */
@@ -60699,6 +60704,11 @@ export interface components {
             complexity_router_default_model?: string | null;
             /** Configurable Clientside Auth Params */
             configurable_clientside_auth_params?: (string | components["schemas"]["ConfigurableClientsideParamsCustomAuth-Input"])[] | null;
+            /**
+             * Convert Agent Messages
+             * @description Opt-in: convert Responses API ``agent_message`` input items to standard assistant messages for backends that do not natively support the multi-agent item type (e.g. hosted_vllm, custom_openai). Disabled by default; the default is pass-through so backends that do support ``agent_message`` are unaffected. Encrypted ``agent_message`` items raise a 400 when this is True, since the ciphertext is not meaningful to the backend.
+             */
+            convert_agent_messages?: boolean | null;
             /** Cost Per Second */
             cost_per_second?: number | null;
             /** Custom Llm Provider */

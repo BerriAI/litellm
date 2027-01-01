@@ -552,3 +552,57 @@ class TestResponsesWebSocketSession:
 
         websocket.send_text.assert_not_awaited()
         assert "ftp://upstream.test/v1/responses?model=deepseek-v4-flash" in websocket.close.await_args.kwargs["reason"]
+
+
+@pytest.mark.parametrize("convert", (True, None))
+def test_custom_openai_passthrough_deployment_converts_agent_messages_only_when_opted_in(convert: bool | None) -> None:
+    import json
+
+    import httpx
+    import respx
+
+    import litellm
+
+    agent_message: Final = {"type": "agent_message", "content": [{"type": "input_text", "text": "found it"}]}
+    converted: Final = {
+        "type": "message",
+        "role": "assistant",
+        "content": [{"type": "output_text", "text": "found it"}],
+    }
+    with respx.mock:
+        route: Final = respx.post("https://backend.test/v1/responses").mock(
+            return_value=httpx.Response(
+                200, json={"id": "resp_1", "object": "response", "created_at": 1, "model": "m", "output": []}
+            )
+        )
+        litellm.responses(
+            model="custom_openai/m",
+            input=[agent_message],
+            api_base="https://backend.test/v1",
+            api_key="<API_KEY>",
+            model_info={"supported_endpoints": ["/v1/responses"]},
+            convert_agent_messages=convert,
+        )
+    assert json.loads(route.calls.last.request.content)["input"] == [converted if convert else agent_message]
+
+
+def test_openai_like_refuses_an_encrypted_agent_message_it_was_asked_to_convert() -> None:
+    import base64
+
+    import litellm
+    from litellm.llms.openai_like.responses.transformation import OpenAILikeResponsesConfig
+    from litellm.types.router import GenericLiteLLMParams
+
+    ciphertext: Final = base64.urlsafe_b64encode(bytes([0x80, *range(96)])).decode()
+    encrypted: Final = {
+        "type": "agent_message",
+        "content": [{"type": "encrypted_content", "encrypted_content": ciphertext}],
+    }
+    with pytest.raises(litellm.BadRequestError, match="encrypted_content"):
+        OpenAILikeResponsesConfig().transform_responses_api_request(
+            model="m",
+            input=[encrypted],
+            response_api_optional_request_params={},
+            litellm_params=GenericLiteLLMParams(convert_agent_messages=True),
+            headers={},
+        )

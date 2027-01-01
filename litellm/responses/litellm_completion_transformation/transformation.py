@@ -3957,7 +3957,7 @@ class LiteLLMCompletionResponsesConfig:
             return ""
         elif isinstance(content, str):
             return content
-        elif isinstance(content, list):
+        elif isinstance(content, (list, tuple)):
             content_list: Final[list[str | dict[str, object]]] = []
             for item in content:
                 if isinstance(item, str):

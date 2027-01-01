@@ -12,6 +12,7 @@ from typing import TYPE_CHECKING, Final
 from pydantic import TypeAdapter
 
 from litellm.litellm_core_utils.url_utils import join_api_base
+from litellm.llms.base_llm.responses.codex_compat import convert_agent_messages_or_refuse
 from litellm.llms.openai.responses.transformation import OpenAIResponsesAPIConfig
 from litellm.secret_managers.main import get_secret_str
 from litellm.types.llms.openai import ResponsesAPIStreamEvents, ResponsesAPIStreamingResponse
@@ -20,6 +21,7 @@ from litellm.types.utils import LlmProviders
 
 if TYPE_CHECKING:
     from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLoggingObj
+    from litellm.types.llms.openai import ResponseInputParam
 
 _OUTPUT_ITEM_ADDED: Final = ResponsesAPIStreamEvents.OUTPUT_ITEM_ADDED.value
 _RESPONSE_SNAPSHOT_EVENTS: Final = frozenset(
@@ -93,6 +95,26 @@ class OpenAILikeResponsesConfig(OpenAIResponsesAPIConfig):
         if not api_base:
             raise ValueError("api_base is required for openai_like provider")
         return join_api_base(api_base, "responses")
+
+    def transform_responses_api_request(
+        self,
+        model: str,
+        input: "str | ResponseInputParam",
+        response_api_optional_request_params: dict[str, object],  # mutable-ok: signature fixed by override contract
+        litellm_params: GenericLiteLLMParams,
+        headers: dict,  # mutable-ok: same
+    ) -> dict[str, object]:  # mutable-ok: same
+        return super().transform_responses_api_request(
+            model=model,
+            input=(
+                convert_agent_messages_or_refuse(input, model=model, provider=str(self.custom_llm_provider))
+                if litellm_params.convert_agent_messages
+                else input
+            ),
+            response_api_optional_request_params=response_api_optional_request_params,
+            litellm_params=litellm_params,
+            headers=headers,
+        )
 
     def transform_streaming_response(
         self,

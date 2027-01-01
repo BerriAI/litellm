@@ -6,16 +6,19 @@ items, so they only appear from the second turn of a session onward — a first-
 smoke test passes and hides the problem entirely.
 """
 
+import base64
 import json
 from functools import partial
+from typing import Final
 
 import pytest
 
-from litellm.llms.base_llm.responses.codex_compat import normalize_codex_input_items
+from litellm.llms.base_llm.responses.codex_compat import has_encrypted_agent_messages, normalize_codex_input_items
 
 normalize = partial(normalize_codex_input_items, keep_encrypted_agent_messages=True)
 
 USER = {"role": "user", "content": "hi"}
+CIPHERTEXT: Final = base64.urlsafe_b64encode(bytes([0x80, *range(96)])).decode()
 
 
 class TestAgentMessage:
@@ -63,6 +66,31 @@ class TestAgentMessage:
 
     def test_textless_item_is_dropped(self):
         out, types = normalize([{"type": "agent_message", "content": []}, USER])
+        assert out == [USER]
+        assert types == ("agent_message",)
+
+    def test_image_blocks_are_dropped_because_input_image_is_invalid_in_assistant_role(self):
+        item = {
+            "type": "agent_message",
+            "content": [
+                {"type": "input_text", "text": "Look at this:"},
+                {"type": "input_image", "image_url": "https://example.com/img.png"},
+            ],
+        }
+        out, types = normalize([item, USER])
+        assert types == ("agent_message",)
+        assert out[0] == {
+            "type": "message",
+            "role": "assistant",
+            "content": ({"type": "output_text", "text": "Look at this:"},),
+        }
+
+    def test_image_only_agent_message_is_dropped_because_no_text_survives(self):
+        item = {
+            "type": "agent_message",
+            "content": [{"type": "input_image", "image_url": "https://example.com/img.png"}],
+        }
+        out, types = normalize([item, USER])
         assert out == [USER]
         assert types == ("agent_message",)
 
@@ -132,3 +160,55 @@ class TestPassthroughAndShape:
         a tuple silently yields zero messages and the provider rejects the request."""
         out, _ = normalize([{"type": "agent_message", "content": [{"text": "x"}]}, USER])
         assert isinstance(out, list)
+
+
+class TestHasEncryptedAgentMessages:
+    def test_detects_encrypted_agent_message(self):
+        item = {
+            "type": "agent_message",
+            "content": [{"type": "encrypted_content", "encrypted_content": CIPHERTEXT}],
+        }
+        assert has_encrypted_agent_messages([item, USER]) is True
+
+    def test_mixed_plaintext_and_encrypted_block_is_detected(self):
+        item = {
+            "type": "agent_message",
+            "content": [
+                {"type": "input_text", "text": "readable part"},
+                {"type": "encrypted_content", "encrypted_content": CIPHERTEXT},
+            ],
+        }
+        assert has_encrypted_agent_messages([item]) is True
+
+    @pytest.mark.parametrize(
+        "readable",
+        [
+            "done",
+            "Review the auth change in litellm/proxy/auth and report every route that skips the budget check.",
+            "请检查鉴权问题" * 12,
+        ],
+    )
+    def test_readable_text_in_the_encrypted_slot_is_not_detected(self, readable):
+        item = {"type": "agent_message", "content": [{"type": "encrypted_content", "encrypted_content": readable}]}
+        assert has_encrypted_agent_messages([item]) is False
+
+    def test_plaintext_only_agent_message_is_not_detected(self):
+        item = {
+            "type": "agent_message",
+            "content": [{"type": "input_text", "text": "plain"}],
+        }
+        assert has_encrypted_agent_messages([item, USER]) is False
+
+    def test_non_agent_message_encrypted_block_is_ignored(self):
+        item = {
+            "type": "message",
+            "role": "user",
+            "content": [{"encrypted_content": CIPHERTEXT}],
+        }
+        assert has_encrypted_agent_messages([item]) is False
+
+    def test_string_input_returns_false(self):
+        assert has_encrypted_agent_messages("plain prompt") is False
+
+    def test_empty_list_returns_false(self):
+        assert has_encrypted_agent_messages([]) is False

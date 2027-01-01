@@ -10,6 +10,7 @@ from collections.abc import Mapping
 from typing import Final
 
 from litellm.litellm_core_utils.url_utils import join_api_base
+from litellm.llms.base_llm.responses.codex_compat import convert_agent_messages_or_refuse
 from litellm.llms.openai.responses.instruction_items import SystemItemPlacement
 from litellm.llms.openai.responses.transformation import OpenAIResponsesAPIConfig
 from litellm.secret_managers.main import get_secret_str
@@ -88,3 +89,23 @@ class HostedVLLMResponsesAPIConfig(OpenAIResponsesAPIConfig):
     def supports_native_websocket(self) -> bool:
         """Hosted vLLM does not support native WebSocket for Responses API"""
         return False
+
+    def transform_responses_api_request(
+        self,
+        model: str,
+        input: "str | ResponseInputParam",
+        response_api_optional_request_params: dict[str, object],  # mutable-ok: signature fixed by override contract
+        litellm_params: GenericLiteLLMParams,
+        headers: dict,  # mutable-ok: same
+    ) -> dict[str, object]:  # mutable-ok: same
+        return super().transform_responses_api_request(
+            model=model,
+            input=(
+                convert_agent_messages_or_refuse(input, model=model, provider="hosted_vllm")
+                if litellm_params.convert_agent_messages
+                else input
+            ),
+            response_api_optional_request_params=response_api_optional_request_params,
+            litellm_params=litellm_params,
+            headers=headers,
+        )

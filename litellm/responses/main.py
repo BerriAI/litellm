@@ -88,6 +88,7 @@ from litellm.litellm_core_utils.reasoning_effort_utils import (
     without_dropped_reasoning_fields,
 )
 from litellm.llms.azure_ai.common_utils import is_foundry_v1_model_router
+from litellm.llms.base_llm.responses.codex_compat import convert_agent_messages_or_refuse
 from litellm.llms.base_llm.responses.transformation import BaseResponsesAPIConfig
 from litellm.llms.custom_httpx.llm_http_handler import BaseLLMHTTPHandler
 from litellm.llms.openai.common_utils import get_openai_credentials
@@ -2331,7 +2332,11 @@ def responses(
             return litellm_completion_transformation_handler.response_api_handler(
                 previous_response_client_ids(previous_response_id, kwargs),
                 model=model,
-                input=input,
+                input=(
+                    convert_agent_messages_or_refuse(input, model=model, provider=str(custom_llm_provider))
+                    if litellm_params.convert_agent_messages
+                    else input
+                ),
                 responses_api_request=response_api_optional_params,
                 custom_llm_provider=custom_llm_provider,
                 _is_async=_is_async,

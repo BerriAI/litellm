@@ -150,6 +150,7 @@ OPTION_NAMES: Final = (
     "azure",
     "use_litellm_proxy",
     "use_chat_completions_api",
+    "convert_agent_messages",
     "use_in_pass_through",
     "kubernetes_pod_discovery",
     "check_provider_endpoint",

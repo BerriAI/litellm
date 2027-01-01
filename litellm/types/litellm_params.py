@@ -212,6 +212,7 @@ class DispatchOptions:
     azure: bool | None = None
     use_litellm_proxy: bool | None = None
     use_chat_completions_api: bool | None = None
+    convert_agent_messages: bool | None = None
     use_in_pass_through: bool | None = None
     allowed_openai_params: Sequence[str] | None = None
 

@@ -29,17 +29,21 @@ do their own logging, so each provider keeps its own wording.
 """
 
 import json
+import re
 from collections.abc import Mapping, Sequence
 from typing import Final
 
 from typing_extensions import ReadOnly, TypedDict
 
+from litellm._logging import verbose_logger
+from litellm.exceptions import BadRequestError
 from litellm.litellm_core_utils.core_helpers import as_object_list, as_str_mapping
 from litellm.types.llms.openai import ResponseInputParam
 
 AGENT_MESSAGE_INPUT_ITEM_TYPE: Final = "agent_message"
 CONTEXT_COMPACTION_INPUT_ITEM_TYPE: Final = "context_compaction"
 LOCAL_SHELL_CALL_INPUT_ITEM_TYPE: Final = "local_shell_call"
+_CIPHERTEXT: Final = re.compile(r"[A-Za-z0-9+/_-]{64,}={0,2}")
 _CODEX_RESPONSES_LITE_METADATA_KEY: Final = "ws_request_header_x_openai_internal_codex_responses_lite"
 
 
@@ -94,6 +98,12 @@ def _carries_encrypted_content(item: "Mapping[str, object]") -> bool:
     return any(_is_encrypted_block(block) for block in as_object_list(item.get("content")) or ())
 
 
+def _is_ciphertext_block(block: object) -> bool:
+    mapping: Final = as_str_mapping(block)
+    payload: Final = mapping.get("encrypted_content") if mapping is not None else None
+    return isinstance(payload, str) and _CIPHERTEXT.fullmatch(payload.strip()) is not None
+
+
 def _normalize_agent_message_item(item: "Mapping[str, object]") -> "_RewrittenAssistantMessageItem | None":
     text: Final = _agent_message_text(item)
     if not text:
@@ -145,6 +155,20 @@ def _normalize_input_item(item: object, keep_encrypted_agent_messages: bool) -> 
     return item, None
 
 
+def has_encrypted_agent_messages(input: "str | ResponseInputParam") -> bool:
+    """Whether an ``agent_message`` item carries ciphertext. Codex also puts readable text in the
+    ``encrypted_content`` slot when the backend did not encrypt it, so only one long unbroken base64
+    token counts."""
+    if not isinstance(input, list):
+        return False
+    return any(
+        (m := as_str_mapping(item)) is not None
+        and m.get("type") == AGENT_MESSAGE_INPUT_ITEM_TYPE
+        and any(_is_ciphertext_block(block) for block in as_object_list(m.get("content")) or ())
+        for item in input
+    )
+
+
 def normalize_codex_input_items(
     input: "str | ResponseInputParam",
     *,
@@ -170,6 +194,30 @@ def normalize_codex_input_items(
     kept: Final = [i for i, _ in normalized if i is not None]
     # Codex passthrough items sit outside the OpenAI input union.
     return kept, rewritten_types  # pyright: ignore[reportReturnType]  # see above
+
+
+def convert_agent_messages_or_refuse(
+    input: "str | ResponseInputParam", *, model: str, provider: str
+) -> "str | ResponseInputParam":
+    """The input for a deployment that set ``convert_agent_messages``, or a 400 when an ``agent_message`` is
+    encrypted, since its backend cannot read the ciphertext."""
+    if has_encrypted_agent_messages(input):
+        raise BadRequestError(
+            message=(
+                "convert_agent_messages=True: input contains an agent_message item with encrypted_content that "
+                f"cannot be forwarded to {provider}. Only plain-text agent_message items can be converted. Remove "
+                "the encrypted item or route this request to a backend that natively supports the multi-agent "
+                "Responses API."
+            ),
+            model=model,
+            llm_provider=provider,
+        )
+    converted, rewritten_types = normalize_codex_input_items(input, keep_encrypted_agent_messages=False)
+    if rewritten_types:
+        verbose_logger.info(
+            "%s: converted Responses API input item type(s) %s to standard messages.", provider, rewritten_types
+        )
+    return converted
 
 
 def drop_unsupported_tools(

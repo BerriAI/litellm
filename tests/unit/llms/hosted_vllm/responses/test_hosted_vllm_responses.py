@@ -7,9 +7,10 @@ when extra_body=None was passed through the responses→completion pipeline for
 hosted_vllm (and any OpenAI-compatible provider using add_provider_specific_params_to_optional_params).
 """
 
+import base64
 import json
 from collections.abc import Callable, Mapping
-from typing import Final
+from typing import ClassVar, Final
 from unittest.mock import MagicMock, patch
 
 import httpx
@@ -453,3 +454,255 @@ def test_hosted_vllm_responses_forwards_the_input_unchanged_unless_a_system_firs
     body: Final = _sent_body(route)
     assert body["instructions"] == "You are terse."
     assert body["input"] == input_value
+
+
+_CIPHERTEXT: Final = base64.urlsafe_b64encode(bytes([0x80, *range(96)])).decode()
+
+
+class TestConvertAgentMessages:
+    _PLAIN_AGENT_MESSAGE: ClassVar[Mapping[str, object]] = {
+        "type": "agent_message",
+        "author": "security-discovery-agent",
+        "recipient": "security-review-agent",
+        "content": [{"type": "input_text", "text": "发现问题，请继续分析。"}],
+    }
+    _ENCRYPTED_AGENT_MESSAGE: ClassVar[Mapping[str, object]] = {
+        "type": "agent_message",
+        "author": "agent-a",
+        "recipient": "agent-b",
+        "content": [{"type": "encrypted_content", "encrypted_content": _CIPHERTEXT}],
+    }
+    _USER_MSG: ClassVar[Mapping[str, object]] = {
+        "type": "message",
+        "role": "user",
+        "content": [{"type": "input_text", "text": "readable?"}],
+    }
+
+    def test_plain_agent_message_becomes_assistant_message(self):
+        config: Final = HostedVLLMResponsesAPIConfig()
+        params: Final = GenericLiteLLMParams(convert_agent_messages=True)
+        result: Final = config.transform_responses_api_request(
+            model="Qwen/Qwen3-8B",
+            input=[self._PLAIN_AGENT_MESSAGE, self._USER_MSG],
+            response_api_optional_request_params={},
+            litellm_params=params,
+            headers={},
+        )
+        sent_input: Final = result["input"]
+        assert isinstance(sent_input, list)
+        assert sent_input[0]["type"] == "message"
+        assert sent_input[0]["role"] == "assistant"
+        assert "发现问题" in sent_input[0]["content"][0]["text"]
+        assert sent_input[1] == self._USER_MSG
+
+    def test_encrypted_agent_message_raises_bad_request(self):
+        config: Final = HostedVLLMResponsesAPIConfig()
+        params: Final = GenericLiteLLMParams(convert_agent_messages=True)
+        with pytest.raises(litellm.BadRequestError):
+            config.transform_responses_api_request(
+                model="Qwen/Qwen3-8B",
+                input=[self._ENCRYPTED_AGENT_MESSAGE, self._USER_MSG],
+                response_api_optional_request_params={},
+                litellm_params=params,
+                headers={},
+            )
+
+    def test_without_flag_agent_message_passes_through_unmodified(self):
+        config: Final = HostedVLLMResponsesAPIConfig()
+        params: Final = GenericLiteLLMParams()
+        result: Final = config.transform_responses_api_request(
+            model="Qwen/Qwen3-8B",
+            input=[self._PLAIN_AGENT_MESSAGE, self._USER_MSG],
+            response_api_optional_request_params={},
+            litellm_params=params,
+            headers={},
+        )
+        sent_input: Final = result["input"]
+        assert isinstance(sent_input, list)
+        assert sent_input[0]["type"] == "agent_message"
+
+    def test_string_input_is_unchanged_even_with_flag(self):
+        config: Final = HostedVLLMResponsesAPIConfig()
+        params: Final = GenericLiteLLMParams(convert_agent_messages=True)
+        result: Final = config.transform_responses_api_request(
+            model="Qwen/Qwen3-8B",
+            input="tell me something",
+            response_api_optional_request_params={},
+            litellm_params=params,
+            headers={},
+        )
+        assert result["input"] == "tell me something"
+
+    def test_image_blocks_in_agent_message_are_dropped_text_survives(self):
+        config: Final = HostedVLLMResponsesAPIConfig()
+        params: Final = GenericLiteLLMParams(convert_agent_messages=True)
+        agent_msg: Final = {
+            "type": "agent_message",
+            "content": [
+                {"type": "input_text", "text": "Look at this:"},
+                {"type": "input_image", "image_url": "https://example.com/img.png", "detail": "high"},
+            ],
+        }
+        result: Final = config.transform_responses_api_request(
+            model="Qwen/Qwen3-8B",
+            input=[agent_msg, self._USER_MSG],
+            response_api_optional_request_params={},
+            litellm_params=params,
+            headers={},
+        )
+        sent_input: Final = result["input"]
+        assert isinstance(sent_input, list)
+        content: Final = sent_input[0]["content"]
+        assert isinstance(content, tuple)
+        assert len(content) == 1
+        assert content[0] == {"type": "output_text", "text": "Look at this:"}
+
+    def test_image_only_agent_message_is_dropped_entirely(self):
+        config: Final = HostedVLLMResponsesAPIConfig()
+        params: Final = GenericLiteLLMParams(convert_agent_messages=True)
+        agent_msg: Final = {
+            "type": "agent_message",
+            "content": [{"type": "input_image", "file_id": "file-abc123"}],
+        }
+        result: Final = config.transform_responses_api_request(
+            model="Qwen/Qwen3-8B",
+            input=[agent_msg, self._USER_MSG],
+            response_api_optional_request_params={},
+            litellm_params=params,
+            headers={},
+        )
+        sent_input: Final = result["input"]
+        assert isinstance(sent_input, list)
+        assert len(sent_input) == 1
+        assert sent_input[0] == self._USER_MSG
+
+
+@respx.mock
+@pytest.mark.parametrize("provider", ["hosted_vllm", "custom_openai"])
+def test_convert_agent_messages_is_not_sent_to_the_backend_on_chat_completions(provider: str) -> None:
+    route: Final = _chat_completions_route()
+    litellm.completion(
+        model=f"{provider}/m",
+        messages=[{"role": "user", "content": "hi"}],
+        api_base="https://test-vllm.example.com/v1",
+        api_key="<API_KEY>",
+        convert_agent_messages=True,
+    )
+    assert "convert_agent_messages" not in _sent_body(route)
+
+
+_CHAT_BRIDGED_DEPLOYMENTS: Final = (
+    pytest.param("custom_openai/m", {}, id="custom_openai"),
+    pytest.param("hosted_vllm/m", {"use_chat_completions_api": True}, id="hosted_vllm-forced-onto-chat"),
+)
+
+
+def _chat_completions_route() -> respx.Route:
+    return respx.post("https://test-vllm.example.com/v1/chat/completions").mock(
+        return_value=httpx.Response(
+            200,
+            json={
+                "id": "chatcmpl-1",
+                "object": "chat.completion",
+                "created": 1,
+                "model": "m",
+                "choices": [{"index": 0, "message": {"role": "assistant", "content": "hi"}, "finish_reason": "stop"}],
+                "usage": {"prompt_tokens": 1, "completion_tokens": 1, "total_tokens": 2},
+            },
+        )
+    )
+
+
+@respx.mock
+@pytest.mark.parametrize(("model", "deployment"), _CHAT_BRIDGED_DEPLOYMENTS)
+@pytest.mark.parametrize(("convert", "role"), [(True, "assistant"), (None, "user")])
+def test_responses_bridged_to_chat_sends_an_agent_message_as_the_assistants_only_when_opted_in(
+    model: str, deployment: Mapping[str, bool], convert: bool | None, role: str
+) -> None:
+    route: Final = _chat_completions_route()
+    litellm.responses(
+        model=model,
+        input=[
+            {"type": "agent_message", "content": [{"type": "input_text", "text": "found it"}]},
+            {"type": "message", "role": "user", "content": "go on"},
+        ],
+        api_base="https://test-vllm.example.com/v1",
+        api_key="<API_KEY>",
+        convert_agent_messages=convert,
+        **deployment,
+    )
+    sent: Final = _sent_body(route)["messages"]
+    assert [message["role"] for message in sent] == [role, "user"]
+    assert "found it" in json.dumps(sent[0])
+
+
+_CODEX_ENVELOPE: Final = "Message Type: NEW_TASK\nTask name: /root/reviewer\nSender: /root\nPayload:\n"
+_CODEX_UNENCRYPTED_TASK: Final = {
+    "type": "agent_message",
+    "author": "/root",
+    "recipient": "/root/reviewer",
+    "content": [
+        {"type": "input_text", "text": _CODEX_ENVELOPE},
+        {"type": "encrypted_content", "encrypted_content": "Review the auth change"},
+    ],
+}
+
+
+@respx.mock
+@pytest.mark.parametrize(("model", "deployment"), _CHAT_BRIDGED_DEPLOYMENTS)
+def test_responses_bridged_to_chat_converts_codex_text_the_backend_never_encrypted(
+    model: str, deployment: Mapping[str, bool]
+) -> None:
+    route: Final = _chat_completions_route()
+    litellm.responses(
+        model=model,
+        input=[_CODEX_UNENCRYPTED_TASK],
+        api_base="https://test-vllm.example.com/v1",
+        api_key="<API_KEY>",
+        convert_agent_messages=True,
+        **deployment,
+    )
+    (sent,) = _sent_body(route)["messages"]
+    text: Final = sent["content"] if isinstance(sent["content"], str) else sent["content"][0]["text"]
+    assert (sent["role"], text) == ("assistant", f"{_CODEX_ENVELOPE}Review the auth change")
+
+
+@respx.mock
+def test_native_responses_converts_codex_text_the_backend_never_encrypted() -> None:
+    route: Final = _vllm_responses_route("Paris")
+    litellm.responses(
+        model="hosted_vllm/m",
+        input=[_CODEX_UNENCRYPTED_TASK],
+        api_base="https://test-vllm.example.com/v1",
+        convert_agent_messages=True,
+    )
+    assert _sent_body(route)["input"] == [
+        {
+            "type": "message",
+            "role": "assistant",
+            "content": [{"type": "output_text", "text": f"{_CODEX_ENVELOPE}Review the auth change"}],
+        }
+    ]
+
+
+@respx.mock
+@pytest.mark.parametrize(("model", "deployment"), _CHAT_BRIDGED_DEPLOYMENTS)
+def test_responses_bridged_to_chat_refuses_an_encrypted_agent_message_before_calling_the_backend(
+    model: str, deployment: Mapping[str, bool]
+) -> None:
+    route: Final = _chat_completions_route()
+    with pytest.raises(litellm.BadRequestError, match="encrypted_content"):
+        litellm.responses(
+            model=model,
+            input=[
+                {
+                    "type": "agent_message",
+                    "content": [{"type": "encrypted_content", "encrypted_content": _CIPHERTEXT}],
+                }
+            ],
+            api_base="https://test-vllm.example.com/v1",
+            api_key="<API_KEY>",
+            convert_agent_messages=True,
+            **deployment,
+        )
+    assert not route.called
