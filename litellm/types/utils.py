@@ -5198,6 +5198,7 @@ class SearchProviders(str, Enum):
     WEBIQ = "webiq"
     DEEPSEEK = "deepseek"
     XAI = "xai"
+    WIKIVECTORS = "wikivectors"
     LITELLM_PROXY = "litellm_proxy"
 
 

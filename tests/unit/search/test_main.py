@@ -538,6 +538,24 @@ def test_sync_tavily_advanced_search_reports_the_advanced_price(respx_mock: resp
     assert response.hidden_params["response_cost"] == pytest.approx(0.007)
 
 
+def test_wikivectors_catalog_records_the_published_price() -> None:
+    catalog: Final = GetModelCostMap.load_local_model_cost_map()
+    assert catalog["wikivectors/search"]["input_cost_per_query"] == pytest.approx(0.001)
+    assert catalog["wikivectors/search"]["litellm_provider"] == "wikivectors"
+    assert catalog["wikivectors/search"]["source"] == "https://wikivectors.com/#pricing"
+
+
+@pytest.mark.usefixtures("_local_model_cost_map")
+def test_sync_wikivectors_search_reports_the_catalog_price(respx_mock: respx.MockRouter) -> None:
+    respx_mock.post("https://wikivectors.com/v1/search").respond(json={"results": []})
+    response: Final = litellm.search(
+        query="Ada Lovelace", search_provider="wikivectors", api_key="test-wikivectors-key"
+    )
+    assert response.hidden_params["response_cost"] == pytest.approx(
+        litellm.model_cost["wikivectors/search"]["input_cost_per_query"]
+    )
+
+
 @pytest.mark.asyncio
 @pytest.mark.usefixtures("_search_mode_prices")
 async def test_async_linkup_deep_search_reports_the_deep_price(
