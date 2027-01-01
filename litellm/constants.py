@@ -1291,6 +1291,7 @@ openai_compatible_endpoints: Final[list[str]] = [
     "https://api.lab.vispark.in/v1",
     "https://api.prisminference.com/v1",
     "https://api.reka.ai/v1",
+    "https://router.inference.ai.exchange/v1",
     "https://inference.runanywhere.ai/v1",
     "https://api-ap-southeast-1.modelarts-maas.com/openai/v1",
     "https://api.lyceum.technology/openai/v1",
@@ -1389,6 +1390,7 @@ openai_compatible_providers: Final[list[str]] = [
     "huawei_maas",
     "lyceum",
     "coreweave",
+    "architect",
 ]
 
 OPENAI_AUDIO_TRANSCRIPTION_PROVIDERS: Final = frozenset({"openai"} | frozenset(openai_compatible_providers))
