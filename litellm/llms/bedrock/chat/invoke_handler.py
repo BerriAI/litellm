@@ -465,7 +465,7 @@ async def make_call(
             timeout=timeout,
         )
 
-        if response.status_code != 200:
+        if not response.is_success:
             raise BedrockError(
                 status_code=response.status_code,
                 message=error_response_text(response),
@@ -569,7 +569,7 @@ def make_sync_call(
             timeout=timeout,
         )
 
-        if response.status_code != 200:
+        if not response.is_success:
             raise BedrockError(
                 status_code=response.status_code,
                 message=error_response_text(response),
