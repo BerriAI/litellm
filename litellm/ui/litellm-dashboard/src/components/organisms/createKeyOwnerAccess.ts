@@ -21,6 +21,9 @@ export interface KeyOwnerViewer {
   readonly teams: readonly TeamMembers[] | null;
 }
 
+export const requiresTeamForKeyModels = (userRole: string | null, models: readonly string[]): boolean =>
+  !isProxyAdminRole(userRole ?? "") && models.includes("no-default-models");
+
 export const administersTeam = (team: TeamMembers | null, userId: string | null): boolean =>
   userId !== null && isUserTeamAdminForSingleTeam(team?.members_with_roles ?? null, userId);
 
