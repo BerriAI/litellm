@@ -883,8 +883,13 @@ def test_token_counter_counts_an_enum_without_a_single_type(without_type: object
 
 @pytest.mark.parametrize(
     ("literals", "as_strings"),
-    [([1, 2, 3], ["1", "2", "3"]), ([True, False], ["true", "false"]), (["red", None], ["red", "null"])],
-    ids=["integers", "booleans", "nullable_string"],
+    [
+        ([1, 2, 3], ["1", "2", "3"]),
+        ([True, False], ["true", "false"]),
+        (["red", None], ["red", "null"]),
+        ([{(1, 2): 3}], ["{(1, 2): 3}"]),
+    ],
+    ids=["integers", "booleans", "nullable_string", "not_json_serializable"],
 )
 def test_token_counter_counts_typeless_enum_literals_without_quotes(literals: object, as_strings: object) -> None:
     unconstrained: Final = _count_with_property_schema({})

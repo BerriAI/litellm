@@ -2,7 +2,6 @@
 ## Helper utilities for token counting
 import base64
 import io
-import json
 import math
 import re
 import struct
@@ -3084,7 +3083,7 @@ def _format_type(props: object, indent: int) -> str:
     elif type == "null":
         return "null"
     elif enum:
-        return " | ".join([f'"{item}"' if isinstance(item, str) else json.dumps(item, default=str) for item in enum])
+        return " | ".join([f'"{item}"' if isinstance(item, str) else str(item) for item in enum])
     else:
         # This is a guess, as an empty string doesn't yield the expected token count
         return "any"
