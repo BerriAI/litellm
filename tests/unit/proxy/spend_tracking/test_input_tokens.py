@@ -18,6 +18,7 @@ from litellm.proxy.spend_tracking.input_tokens import (
     _count_text_tokens,
     count_input_tokens,
     count_input_tokens_for_model,
+    decisions_body_holds_media,
     models_counted_for,
 )
 from litellm.router import Router
@@ -408,7 +409,9 @@ def test_gemini_function_declarations_are_counted() -> None:
 def test_a_gemini_response_schema_is_counted(config_field: str, schema_field: str) -> None:
     schema: Final = {
         "type": "OBJECT",
-        "properties": {f"field_{index}": {"type": "STRING", "description": "A customer note. " * 5} for index in range(10)},
+        "properties": {
+            f"field_{index}": {"type": "STRING", "description": "A customer note. " * 5} for index in range(10)
+        },
     }
     question: Final = _user({"text": "Fill the form."})
 
@@ -419,11 +422,15 @@ def test_a_gemini_response_schema_is_counted(config_field: str, schema_field: st
     assert with_schema - without_schema == litellm.token_counter(model=GEMINI_MODEL, text=json.dumps(schema))
 
 
-@pytest.mark.parametrize(("first", "later"), [("config", "generationConfig"), ("generationConfig", "generation_config")])
+@pytest.mark.parametrize(
+    ("first", "later"), [("config", "generationConfig"), ("generationConfig", "generation_config")]
+)
 def test_a_gemini_response_schema_under_a_later_config_name_is_counted(first: str, later: str) -> None:
     schema: Final = {
         "type": "OBJECT",
-        "properties": {f"field_{index}": {"type": "STRING", "description": "A customer note. " * 5} for index in range(10)},
+        "properties": {
+            f"field_{index}": {"type": "STRING", "description": "A customer note. " * 5} for index in range(10)
+        },
     }
     question: Final = _user({"text": "Fill the form."})
     capped: Final = {"maxOutputTokens": 64}
@@ -447,7 +454,10 @@ async def test_a_large_gemini_response_schema_is_counted_without_blocking_the_ev
             for index in range(TOKENIZE_OFF_EVENT_LOOP_MIN_CHARS // 50)
         },
     }
-    request_body: Final = {"contents": [_user({"text": "Fill the form."})], "generationConfig": {"responseSchema": schema}}
+    request_body: Final = {
+        "contents": [_user({"text": "Fill the form."})],
+        "generationConfig": {"responseSchema": schema},
+    }
 
     counting: Final = asyncio.create_task(
         count_input_tokens(request_body=request_body, raw_body=None, models=(GEMINI_MODEL,))
@@ -535,8 +545,14 @@ def test_a_gemini_body_for_an_alias_mixing_native_and_adapter_deployments_holds_
 @pytest.mark.parametrize(
     "part",
     [
-        pytest.param({"fileData": {"mimeType": "application/pdf", "fileUri": "https://files.example.invalid/a.pdf"}}, id="remote-pdf"),
-        pytest.param({"fileData": {"mimeType": "image/png", "fileUri": "https://files.example.invalid/cat.png"}}, id="remote-image"),
+        pytest.param(
+            {"fileData": {"mimeType": "application/pdf", "fileUri": "https://files.example.invalid/a.pdf"}},
+            id="remote-pdf",
+        ),
+        pytest.param(
+            {"fileData": {"mimeType": "image/png", "fileUri": "https://files.example.invalid/cat.png"}},
+            id="remote-image",
+        ),
         pytest.param({"fileData": {"fileUri": "gs://b/report.pdf"}}, id="remote-file-without-mime"),
         pytest.param({"inlineData": {"mimeType": "audio/wav", "data": _wav_base64(60)}}, id="inline-audio"),
         pytest.param({"inlineData": {"mimeType": "video/mp4", "data": "AAAA"}}, id="inline-video"),
@@ -567,7 +583,9 @@ def test_a_gemini_body_an_openai_deployment_cannot_be_sent_is_left_unsized() -> 
 def test_a_gemini_response_schema_for_an_openai_deployment_is_counted() -> None:
     schema: Final = {
         "type": "OBJECT",
-        "properties": {f"field_{index}": {"type": "STRING", "description": "A customer note. " * 5} for index in range(10)},
+        "properties": {
+            f"field_{index}": {"type": "STRING", "description": "A customer note. " * 5} for index in range(10)
+        },
     }
     contents: Final = [_user({"text": "Fill the form."})]
     capped: Final = {"maxOutputTokens": 64, "responseMimeType": "application/json"}
@@ -587,7 +605,9 @@ def test_a_gemini_response_schema_for_an_openai_deployment_is_counted() -> None:
 def test_inline_gemini_audio_counts_by_its_duration() -> None:
     question: Final = {"text": "Transcribe this."}
     text_only: Final = _gemini_tokens(_user(question))
-    two_seconds: Final = _gemini_tokens(_user(question, {"inlineData": {"mimeType": "audio/wav", "data": _wav_base64(2)}}))
+    two_seconds: Final = _gemini_tokens(
+        _user(question, {"inlineData": {"mimeType": "audio/wav", "data": _wav_base64(2)}})
+    )
     four_seconds: Final = _gemini_tokens(
         _user(question, {"inline_data": {"mime_type": "audio/wav", "data": _wav_base64(4)}})
     )
@@ -601,7 +621,10 @@ def test_inline_gemini_audio_counts_by_its_duration() -> None:
     "fields",
     [
         pytest.param(
-            {"text": "Check the weather first. " * 20, "functionCall": {"name": "get_weather", "args": {"city": "Paris"}}},
+            {
+                "text": "Check the weather first. " * 20,
+                "functionCall": {"name": "get_weather", "args": {"city": "Paris"}},
+            },
             id="text-beside-a-function-call",
         ),
         pytest.param(
@@ -661,7 +684,13 @@ _PNG_PIXEL: Final = base64.b64encode(
         pytest.param({"file_data": {"mime_type": "video/mp4", "file_uri": "gs://b/clip.mp4"}}, {}, id="file-video"),
         pytest.param({"fileData": {"fileUri": "gs://b/report.pdf"}}, {}, id="file-without-mime"),
         pytest.param(
-            {"functionResponse": {"name": "snap", "response": {}, "parts": [{"inlineData": {"mimeType": "image/png", "data": _PNG_PIXEL}}]}},
+            {
+                "functionResponse": {
+                    "name": "snap",
+                    "response": {},
+                    "parts": [{"inlineData": {"mimeType": "image/png", "data": _PNG_PIXEL}}],
+                }
+            },
             {},
             id="image-in-function-response",
         ),
@@ -719,3 +748,139 @@ def test_input_audio_requests_reserve_at_least_the_serialised_fallback() -> None
     )
     assert text_count is not None
     assert text_count < fallback, "a text-only request must not be floored"
+
+
+SYSTEMONE_BODY: Final = {
+    "model": CL100K_MODEL,
+    "state": "customer asked for a refund",
+    "questions": {"q1": {"type": "noul", "instructions": "Is this a refund request?"}},
+}
+DECISIONS_BODY: Final = {
+    "model": CL100K_MODEL,
+    "input": "customer asked for a refund",
+    "questions": [{"type": "predicate", "name": "q1", "instructions": "Is this a refund request?"}],
+}
+
+
+def _sent_tokens(value: object) -> int:
+    return litellm.token_counter(model=CL100K_MODEL, text=value if isinstance(value, str) else json.dumps(value))
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("body", "judged_field"), [(SYSTEMONE_BODY, "state"), (DECISIONS_BODY, "input")])
+async def test_a_decisions_body_counts_the_judged_text_and_its_questions(
+    body: dict[str, object], judged_field: str
+) -> None:
+    counts: Final = await count_input_tokens(
+        request_body=body, raw_body=json.dumps(body).encode(), models=(CL100K_MODEL,), decisions=True
+    )
+
+    assert counts[CL100K_MODEL] == _sent_tokens(body[judged_field]) + _sent_tokens(body["questions"])
+
+
+@pytest.mark.parametrize("body", [SYSTEMONE_BODY, DECISIONS_BODY])
+@pytest.mark.parametrize("media_field", ["images", "assets", "audio", "videos", "documents"])
+def test_a_decisions_body_with_a_media_field_is_seen_as_holding_media(
+    body: dict[str, object], media_field: str
+) -> None:
+    with_media: Final = {**body, media_field: [{"content_type": "application/octet-stream", "base64": "AAAA"}]}
+
+    assert decisions_body_holds_media(with_media)
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        {"messages": [{"role": "user", "content": "customer asked for a refund"}]},
+        {"prompt": "customer asked for a refund"},
+        {"query": "refund", "documents": ["customer asked for a refund"]},
+        {"contents": [{"role": "user", "parts": [{"text": "customer asked for a refund"}]}]},
+    ],
+)
+def test_a_questions_field_on_another_routes_body_leaves_its_count_unchanged(body: dict[str, object]) -> None:
+    with_questions: Final = {**body, "questions": [{"type": "predicate", "name": "q1"}]}
+
+    assert count_input_tokens_for_model(request_body=with_questions, model=CL100K_MODEL) == (
+        count_input_tokens_for_model(request_body=body, model=CL100K_MODEL)
+    )
+
+
+@pytest.mark.parametrize("extra_field", ["messages", "prompt", "query", "contents"])
+def test_a_decisions_body_carrying_another_routes_field_still_counts_what_it_sends(extra_field: str) -> None:
+    assert count_input_tokens_for_model(
+        request_body={**SYSTEMONE_BODY, extra_field: ""}, model=CL100K_MODEL, decisions=True
+    ) == count_input_tokens_for_model(request_body=SYSTEMONE_BODY, model=CL100K_MODEL, decisions=True)
+
+
+def test_a_json_state_counts_as_the_json_text_the_provider_is_sent() -> None:
+    state: Final = [None] * 2_000
+
+    assert count_input_tokens_for_model(
+        request_body={**SYSTEMONE_BODY, "state": state}, model=CL100K_MODEL, decisions=True
+    ) == _sent_tokens(state) + _sent_tokens(SYSTEMONE_BODY["questions"])
+
+
+def test_json_data_that_names_a_type_of_its_own_is_not_seen_as_media() -> None:
+    body: Final = {
+        **DECISIONS_BODY,
+        "input": [
+            {
+                "role": "user",
+                "content": [
+                    {"type": "input_json", "data": {"type": ["string", "null"], "kind": {"type": "input_image"}}}
+                ],
+            }
+        ],
+    }
+
+    assert not decisions_body_holds_media(body)
+
+
+@pytest.mark.parametrize(
+    "decisions_input",
+    [
+        [{"type": ["image"], "text": "hi"}],
+        [{"role": "user", "content": [{"type": ["input_image"]}]}],
+        {"type": {"image": "document"}, "value": "refund please"},
+    ],
+)
+def test_a_decisions_input_whose_type_is_not_a_string_is_not_seen_as_media(decisions_input: object) -> None:
+    assert not decisions_body_holds_media({**DECISIONS_BODY, "input": decisions_input})
+
+
+@pytest.mark.parametrize(
+    "part",
+    [
+        {"type": "input_image", "image_url": "https://example.com/receipt.png"},
+        {"type": "input_file", "file_url": "https://example.com/receipt.pdf"},
+    ],
+)
+def test_a_decisions_input_with_an_image_or_file_part_is_seen_as_holding_media(part: dict[str, object]) -> None:
+    body: Final = {
+        **DECISIONS_BODY,
+        "input": [{"role": "user", "content": [{"type": "input_text", "text": "is this a refund?"}, part]}],
+    }
+
+    assert decisions_body_holds_media(body)
+
+
+@pytest.mark.parametrize("media_type", ["image", "audio", "video", "document"])
+@pytest.mark.parametrize("as_list", [True, False])
+def test_a_google_format_decisions_input_with_a_media_block_is_seen_as_holding_media(
+    media_type: str, as_list: bool
+) -> None:
+    media: Final = {"type": media_type, "uri": "https://example.com/receipt"}
+    body: Final = {
+        **DECISIONS_BODY,
+        "input": [{"type": "text", "text": "is this a refund?"}, media] if as_list else media,
+    }
+
+    assert decisions_body_holds_media(body)
+
+
+def test_a_google_format_decisions_input_of_text_blocks_is_counted() -> None:
+    body: Final = {**DECISIONS_BODY, "input": [{"type": "text", "text": "is this a refund?"}]}
+
+    assert count_input_tokens_for_model(request_body=body, model=CL100K_MODEL, decisions=True) == _sent_tokens(
+        body["input"]
+    ) + _sent_tokens(body["questions"])
