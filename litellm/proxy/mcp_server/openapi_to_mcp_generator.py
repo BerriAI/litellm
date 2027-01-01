@@ -24,7 +24,7 @@ from urllib.parse import quote
 
 import httpx
 import yaml
-from pydantic import TypeAdapter, ValidationError
+from pydantic import JsonValue, TypeAdapter, ValidationError
 from typing_extensions import ReadOnly, Required
 from yaml.events import AliasEvent, ScalarEvent
 from yaml.nodes import MappingNode, Node, ScalarNode
@@ -162,6 +162,24 @@ class _OpenAPISpec(TypedDict, total=False):
     schemes: ReadOnly[Sequence[str]]
     basePath: ReadOnly[str]
 
+
+_JSON_ARGUMENT: Final[TypeAdapter[JsonValue]] = TypeAdapter(JsonValue)
+_NO_REQUEST_BODY: Final[_OpenAPIRequestBody] = {}
+_FORM_MEDIA_TYPE: Final = "application/x-www-form-urlencoded"
+_ARGUMENT_HEADER_NAME: Final = re.compile(r"[A-Za-z0-9-]+")
+_UNSETTABLE_HEADERS: Final = frozenset(
+    (
+        "accept",
+        "authorization",
+        "connection",
+        "content-length",
+        "content-type",
+        "cookie",
+        "host",
+        "proxy-authorization",
+        "transfer-encoding",
+    )
+)
 
 # Store the base URL and headers globally
 BASE_URL: Final = ""
@@ -477,6 +495,81 @@ def extract_parameters(operation: _OpenAPIOperation) -> tuple[Sequence[str], Seq
     return path_params, query_params, body_params
 
 
+def _names_in(operation: _OpenAPIOperation, location: str) -> tuple[str, ...]:
+    return tuple(
+        param["name"] for param in operation.get("parameters", ()) if "name" in param and param.get("in") == location
+    )
+
+
+def _json_media(operation: _OpenAPIOperation) -> _OpenAPIMediaType | None:
+    content: Final = operation.get("requestBody", _NO_REQUEST_BODY).get("content", {})
+    return next((media for name, media in content.items() if "json" in name.lower()), None)
+
+
+def _form_media(operation: _OpenAPIOperation) -> _OpenAPIMediaType | None:
+    if _json_media(operation) is not None:
+        return None
+    content: Final = operation.get("requestBody", _NO_REQUEST_BODY).get("content", {})
+    return next((media for name, media in content.items() if name.lower().startswith(_FORM_MEDIA_TYPE)), None)
+
+
+def _declares_object_body(operation: _OpenAPIOperation) -> bool:
+    declared: Final = next((param for param in operation.get("parameters", ()) if param.get("in") == "body"), None)
+    schema: Final = (_json_media(operation) or declared or {}).get("schema", {})
+    return schema.get("type") == "object" or "properties" in schema
+
+
+def _header_value(value: JsonValue) -> str | bytes:
+    items: Final = value if isinstance(value, list) else (value,)
+    text: Final = ",".join(item if isinstance(item, str) else json.dumps(item) for item in items)
+    return text if text.isascii() else text.encode()  # httpx only encodes ASCII text itself
+
+
+def _form_value(value: JsonValue) -> JsonValue:
+    if isinstance(value, list):
+        return [json.dumps(item) if isinstance(item, (dict, list)) else item for item in value]
+    return json.dumps(value) if isinstance(value, dict) else value
+
+
+def _form_fields(body: object) -> Mapping[str, JsonValue]:
+    fields: Final = _JSON_ARGUMENT.validate_python(body)
+    return {name: _form_value(value) for name, value in fields.items()} if isinstance(fields, dict) else {}
+
+
+def _json_body(arguments: Mapping[str, object], body_params: Sequence[str], wraps_list: bool) -> object:
+    if not body_params:
+        return None
+    candidates: Final = tuple(arguments.get(name, {}) for name in ("body", *body_params))
+    body: Final = next((value for value in candidates if value), candidates[-1])
+    if isinstance(body, dict if wraps_list else (dict, list)):
+        return body
+    if not body:
+        return None
+    if not isinstance(body, str):
+        return {"data": body}
+    try:
+        return _DECODED_SPEC.validate_python(json.loads(body))
+    except json.JSONDecodeError:
+        return {"data": body}
+
+
+def _with_header_arguments(
+    headers: Mapping[str, str], header_params: Sequence[str], arguments: Mapping[str, object]
+) -> dict[str, str | bytes]:
+    """Add the caller's header arguments under every header already set, so none can replace an operator's value."""
+    reserved: Final = _UNSETTABLE_HEADERS | {name.lower() for name in headers}
+    return {
+        **{
+            name: _header_value(_JSON_ARGUMENT.validate_python(arguments[name]))
+            for name in header_params
+            if _ARGUMENT_HEADER_NAME.fullmatch(name)
+            and name.lower() not in reserved
+            and not _is_empty_argument(arguments.get(name))
+        },
+        **headers,
+    }
+
+
 def build_input_schema(operation: _OpenAPIOperation) -> dict[str, object]:
     """Build MCP input schema from OpenAPI operation."""
     properties: Final = {}
@@ -505,13 +598,16 @@ def build_input_schema(operation: _OpenAPIOperation) -> dict[str, object]:
         content: Final[Mapping[str, _OpenAPIMediaType]] = request_body.get("content", {})
 
         # Try to get JSON schema
-        if "application/json" in content:
-            schema: Final[_OpenAPIJSONSchema] = content["application/json"].get("schema", {})
-            properties["body"] = {
-                "type": "object",
-                "description": request_body.get("description", "Request body"),
-                "properties": schema.get("properties", {}),
-            }
+        media: Final = content.get("application/json") or _form_media(operation)
+        if media is not None:
+            schema: Final[_OpenAPIJSONSchema] = media.get("schema", {})
+            description: Final = request_body.get("description", "Request body")
+            items: Final = schema.get("items", {})
+            properties["body"] = (
+                {"type": "array", "description": description, "items": {} if "$ref" in json.dumps(items) else items}
+                if schema.get("type") == "array"
+                else {"type": "object", "description": description, "properties": schema.get("properties", {})}
+            )
             if request_body.get("required", False):
                 required.append("body")
 
@@ -719,6 +815,10 @@ def create_tool_function(
         headers = {}
 
     path_params, query_params, body_params = extract_parameters(operation)
+    header_params: Final = _names_in(operation, "header")
+    form_params: Final = _names_in(operation, "formData")
+    sends_form: Final = _form_media(operation) is not None
+    wraps_list_body: Final = _declares_object_body(operation)
     original_method: Final = method.lower()
 
     async def tool_function(**kwargs: object) -> TextResult | JsonResult:
@@ -750,7 +850,10 @@ def create_tool_function(
         # Apply path traversal validation and URL encoding
         for param_name in path_params:
             param_value = kwargs.get(param_name)
-            if not _is_empty_argument(param_value):
+            if _is_empty_argument(param_value):
+                if "{" + param_name + "}" in path:
+                    return TextResult("Missing path parameter: " + param_name)
+            else:
                 try:
                     # Sanitize and encode path parameter to prevent traversal attacks
                     safe_value = _sanitize_path_parameter_value(param_value, param_name)
@@ -768,25 +871,16 @@ def create_tool_function(
                 # Use original parameter name in query string (as expected by API)
                 params[param_name] = param_value
 
-        # Build request body
-        json_body: dict[str, object] | None = None
-        if body_params:
-            # Try "body" first (most common), then check all body param names
-            body_value = kwargs.get("body", {})
-            if not body_value:
-                for param_name in body_params:
-                    body_value = kwargs.get(param_name, {})
-                    if body_value:
-                        break
-
-            if isinstance(body_value, dict):
-                json_body = body_value
-            elif body_value:
-                # If it's a string, try to parse as JSON
-                try:
-                    json_body = json.loads(body_value) if isinstance(body_value, str) else {"data": body_value}
-                except (json.JSONDecodeError, TypeError):
-                    json_body = {"data": body_value}
+        json_body: Final = _json_body(kwargs, body_params, wraps_list_body)
+        form_arguments: Final = {name: kwargs[name] for name in form_params if not _is_empty_argument(kwargs.get(name))}
+        form_body: Final = (
+            None
+            if has_header(effective_headers, "Content-Type")
+            else _form_fields(json_body if sends_form else form_arguments) or None
+        )
+        json_payload: Final = json_body if form_body is None else None
+        has_body_argument: Final = any(kwargs.get(name) is not None for name in body_params)
+        request_headers: Final = _with_header_arguments(effective_headers, header_params, kwargs)
 
         pins_checked_address: Final = await _check_tool_destination(url, configured_urls)
         client: Final = _upstream_client()
@@ -797,15 +891,27 @@ def create_tool_function(
 
         try:
             if original_method == "get":
-                response = await client.get(url, params=params, headers=effective_headers)
+                response = await client.get(url, params=params, headers=request_headers)
             elif original_method == "post":
-                response = await client.post(url, params=params, json=json_body, headers=effective_headers)
+                response = await client.post(
+                    url, params=params, json=json_payload, data=form_body, headers=request_headers
+                )
             elif original_method == "put":
-                response = await client.put(url, params=params, json=json_body, headers=effective_headers)
+                response = await client.put(
+                    url, params=params, json=json_payload, data=form_body, headers=request_headers
+                )
             elif original_method == "delete":
-                response = await client.delete(url, params=params, headers=effective_headers)
+                response = await client.delete(
+                    url,
+                    params=params,
+                    json=json_payload if has_body_argument else None,
+                    data=form_body,
+                    headers=request_headers,
+                )
             elif original_method == "patch":
-                response = await client.patch(url, params=params, json=json_body, headers=effective_headers)
+                response = await client.patch(
+                    url, params=params, json=json_payload, data=form_body, headers=request_headers
+                )
             else:
                 return TextResult(f"Unsupported HTTP method: {original_method}")
         except MaskedHTTPStatusError as e:

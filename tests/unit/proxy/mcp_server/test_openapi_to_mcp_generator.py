@@ -9,9 +9,11 @@ This test suite ensures that:
 5. Path parameters are properly URL encoded
 """
 
+import json
 from types import SimpleNamespace
 from typing import Final
 from unittest.mock import AsyncMock, patch
+from urllib.parse import parse_qs
 
 import httpx
 import pytest
@@ -337,6 +339,177 @@ def _create_mock_client(method: str, response_text: str, status_code: int = 200)
     client = AsyncMock()
     setattr(client, method, AsyncMock(return_value=response))
     return client
+
+
+_OBJECT_SCHEMA: Final = {"type": "object", "properties": {"ids": {"type": "array"}}}
+_ARRAY_SCHEMA: Final = {"type": "array", "items": {"type": "object"}}
+
+
+def _accepts(schema: dict[str, object], media_type: str = "application/json") -> dict[str, object]:
+    return {"requestBody": {"content": {media_type: {"schema": schema}}}}
+
+
+@pytest.fixture
+def sent_request(respx_mock, monkeypatch):
+    monkeypatch.setenv("DISABLE_AIOHTTP_TRANSPORT", "True")
+
+    async def send(method, operation, arguments, *, path="/orders", headers=None) -> httpx.Request:
+        route: Final = respx_mock.route(method=method.upper(), host="93.184.216.34").respond(200, text="ok")
+        base_url: Final = "https://93.184.216.34"
+        tool: Final = create_tool_function(path, method, operation, base_url, headers, configured_urls=(base_url,))
+        await tool(**arguments)
+        return route.calls.last.request
+
+    return send
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("method", ["get", "post", "put", "delete", "patch"])
+async def test_header_parameters_are_sent_as_headers(sent_request, method):
+    names: Final = ("X-Tenant", "X-Dry-Run", "X-Tags", "X-Unused", "X Not Valid")
+    request: Final = await sent_request(
+        method,
+        {"parameters": [{"name": name, "in": "header"} for name in names]},
+        {"X-Tenant": "acme", "X-Dry-Run": True, "X-Tags": ["a", "b"], "X Not Valid": "1"},
+    )
+
+    assert [request.headers.get(name) for name in names] == ["acme", "true", "a,b", None, None]
+
+
+@pytest.mark.asyncio
+async def test_a_header_parameter_that_is_not_ascii_is_sent_as_utf8(sent_request):
+    request: Final = await sent_request(
+        "get", {"parameters": [{"name": "X-Owner", "in": "header"}]}, {"X-Owner": "Zo\u00eb"}
+    )
+
+    assert (b"X-Owner", "Zo\u00eb".encode()) in request.headers.raw
+
+
+@pytest.mark.asyncio
+async def test_header_parameters_never_replace_a_header_the_gateway_sets(sent_request):
+    names: Final = ("x-tenant", "X-User", "Authorization", "Host", "Content-Length")
+    token: Final = request_extra_headers.set({"X-User": "from-client"})
+    try:
+        request: Final = await sent_request(
+            "get",
+            {"parameters": [{"name": name, "in": "header"} for name in names]},
+            {name: "1" for name in names},
+            headers={"X-Tenant": "configured"},
+        )
+    finally:
+        request_extra_headers.reset(token)
+
+    assert request.headers.get_list("X-Tenant") == ["configured"]
+    assert request.headers.get_list("X-User") == ["from-client"]
+    assert request.headers["Host"] == "93.184.216.34"
+    assert "Authorization" not in request.headers
+    assert "Content-Length" not in request.headers
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("method", ["post", "put", "delete", "patch"])
+@pytest.mark.parametrize(
+    "operation, body, expected",
+    [
+        (_accepts(_ARRAY_SCHEMA), [{"sku": "x"}], [{"sku": "x"}]),
+        (_accepts(_ARRAY_SCHEMA), [], []),
+        (_accepts({"$ref": "#/components/schemas/Orders"}), [{"sku": "x"}], [{"sku": "x"}]),
+        (_accepts(_OBJECT_SCHEMA), {"ids": ["1"]}, {"ids": ["1"]}),
+        (_accepts(_OBJECT_SCHEMA), ["1"], {"data": ["1"]}),
+        ({"parameters": [{"name": "body", "in": "body", "schema": _ARRAY_SCHEMA}]}, ["1"], ["1"]),
+    ],
+)
+async def test_json_body_is_sent_as_the_spec_describes_it(sent_request, method, operation, body, expected):
+    request: Final = await sent_request(method, operation, {"body": body})
+
+    assert json.loads(request.content) == expected
+    assert request.headers["Content-Type"] == "application/json"
+
+
+@pytest.mark.asyncio
+async def test_delete_without_a_body_argument_sends_no_body(sent_request):
+    request: Final = await sent_request("delete", _accepts(_OBJECT_SCHEMA), {})
+
+    assert request.content == b""
+    assert "Content-Type" not in request.headers
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("method", ["post", "put", "delete", "patch"])
+@pytest.mark.parametrize(
+    "operation, arguments",
+    [
+        (
+            _accepts(_OBJECT_SCHEMA, "application/x-www-form-urlencoded; charset=utf-8"),
+            {"body": {"grant": "a b", "scope": ["x", "y"], "extra": {"k": 1}, "force": True}},
+        ),
+        (
+            {"parameters": [{"name": name, "in": "formData"} for name in ("grant", "scope", "extra", "force", "none")]},
+            {"grant": "a b", "scope": ["x", "y"], "extra": {"k": 1}, "force": True},
+        ),
+    ],
+)
+async def test_form_operation_sends_a_form(sent_request, method, operation, arguments):
+    request: Final = await sent_request(method, operation, arguments)
+
+    assert request.headers["Content-Type"] == "application/x-www-form-urlencoded"
+    assert parse_qs(request.content.decode()) == {
+        "grant": ["a b"],
+        "scope": ["x", "y"],
+        "extra": ['{"k": 1}'],
+        "force": ["true"],
+    }
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "operation, headers",
+    [
+        (_accepts(_OBJECT_SCHEMA, "application/x-www-form-urlencoded"), {"content-type": "application/json"}),
+        (
+            {
+                "requestBody": {
+                    "content": {"application/x-www-form-urlencoded": {}, "application/json": {"schema": _OBJECT_SCHEMA}}
+                }
+            },
+            None,
+        ),
+    ],
+)
+async def test_form_operation_keeps_json_when_the_spec_or_the_operator_asks_for_it(sent_request, operation, headers):
+    request: Final = await sent_request("post", operation, {"body": {"grant": "x"}}, headers=headers)
+
+    assert json.loads(request.content) == {"grant": "x"}
+    assert request.headers["Content-Type"] == "application/json"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("arguments", [{}, {"id": None}, {"id": ""}])
+async def test_missing_path_parameter_is_refused_before_sending(respx_mock, arguments):
+    operation: Final = {"parameters": [{"name": "id", "in": "path"}]}
+    tool: Final = create_tool_function("/orders/{id}", "delete", operation, "https://93.184.216.34")
+
+    assert await tool(**arguments) == TextResult("Missing path parameter: id")
+
+
+@pytest.mark.parametrize(
+    "operation, expected",
+    [
+        (_accepts(_ARRAY_SCHEMA), {"type": "array", "items": {"type": "object"}}),
+        (
+            _accepts({"type": "array", "items": {"$ref": "#/components/schemas/Order"}}),
+            {"type": "array", "items": {}},
+        ),
+        (
+            _accepts(_OBJECT_SCHEMA, "application/x-www-form-urlencoded"),
+            {"type": "object", "properties": _OBJECT_SCHEMA["properties"]},
+        ),
+    ],
+)
+def test_input_schema_describes_the_body_the_caller_must_send(operation, expected):
+    body: Final = build_input_schema(operation)["properties"]["body"]
+
+    assert {key: value for key, value in body.items() if key != "description"} == expected
 
 
 class TestCreateToolFunction:
