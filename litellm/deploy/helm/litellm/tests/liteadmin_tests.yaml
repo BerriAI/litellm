@@ -167,3 +167,26 @@ tests:
           content:
             name: PROXY_BASE_URL
             value: https://custom.example.com
+
+  - it: keeps a boolean looking release name as a string in selectors and pod labels
+    release:
+      name: "true"
+    set:
+      liteadmin.enabled: true
+      liteadmin.existingSecret: liteadmin-secret
+      liteadmin.gatewayUrl: http://gateway.example.com
+      liteadmin.model: gpt-4o
+    template: liteadmin.yaml
+    asserts:
+      - equal:
+          path: spec.selector.matchLabels["app.kubernetes.io/instance"]
+          value: "true"
+        documentIndex: 0
+      - equal:
+          path: spec.template.metadata.labels["app.kubernetes.io/instance"]
+          value: "true"
+        documentIndex: 0
+      - equal:
+          path: spec.selector["app.kubernetes.io/instance"]
+          value: "true"
+        documentIndex: 1
