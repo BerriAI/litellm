@@ -39,6 +39,10 @@ from litellm.proxy.auth.auth_checks import (
     virtual_key_max_budget_check,
     virtual_key_soft_budget_check,
 )
+from litellm.proxy.auth.auth_utils import (
+    WATSONX_PASS_THROUGH_MODEL_BUDGETS_PENDING,
+    watsonx_pass_through_other_equal_model_groups,
+)
 from litellm.proxy.auth.host.facts import with_owner
 from litellm.proxy.auth.route_checks import RouteChecks
 from litellm.proxy.auth.user_api_key_auth import (
@@ -210,7 +214,12 @@ class BudgetChecks:
         await self._user_model(token, models)
 
     async def jwt_user_model(self, user: LiteLLM_UserTable, user_id: str, team_id: str | None) -> None:
-        """The per-model budget of the user a JWT acts as, under the same zero-cost model skip as the key path."""
+        """The per-model budget of the user a JWT acts as, under the same zero-cost model skip as the key path.
+        A `/watsonx` request several deployments match equally is served by the one the JWT's team is allowed,
+        which is chosen after admission, so its budget is left to the check that runs on that deployment."""
+        if watsonx_pass_through_other_equal_model_groups(self.request_data, self.route, self.request, self.llm_router):
+            self.request.scope[WATSONX_PASS_THROUGH_MODEL_BUDGETS_PENDING] = True
+            return
         model: Final = self._requested_model(team_id)
         if self._skips_budget_checks_for(model):
             return
