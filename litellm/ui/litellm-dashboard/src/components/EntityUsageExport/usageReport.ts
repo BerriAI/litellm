@@ -15,6 +15,7 @@ const usageReportRowShape = {
   user_id: z.string().nullish(),
   user_email: z.string().nullish(),
   model: z.string().nullish(),
+  model_group: z.string().nullish(),
   spend: z.number(),
   prompt_tokens: z.number(),
   completion_tokens: z.number(),
@@ -67,6 +68,8 @@ const breakdownColumn = (
       return { label: t("usage.export.report.columns.key"), value: (row) => row.key_alias ?? row.api_key ?? "-" };
     case "daily_with_models":
       return { label: t("usage.export.report.columns.model"), value: (row) => row.model ?? "-" };
+    case "daily_with_model_groups":
+      return { label: t("usage.export.report.columns.modelGroup"), value: (row) => row.model_group ?? "-" };
     case "daily_with_users":
       return { label: t("usage.export.report.columns.user"), value: (row) => row.user_email ?? row.user_id ?? "-" };
     case "daily":
@@ -81,6 +84,7 @@ const EXPORT_TYPE_KEYS = {
   daily: "usage.export.type.daily.title",
   daily_with_keys: "usage.export.type.dailyWithKeys.title",
   daily_with_models: "usage.export.type.dailyWithModels.title",
+  daily_with_model_groups: "usage.export.type.dailyWithModelGroups.title",
   daily_with_users: "usage.export.type.dailyWithUsers.title",
 } as const satisfies Record<ExportType, string>;
 

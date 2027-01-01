@@ -113,6 +113,7 @@ class ExportType(str, Enum):
     DAILY = "daily"
     DAILY_WITH_KEYS = "daily_with_keys"
     DAILY_WITH_MODELS = "daily_with_models"
+    DAILY_WITH_MODEL_GROUPS = "daily_with_model_groups"
     DAILY_WITH_USERS = "daily_with_users"
 
 
@@ -126,6 +127,7 @@ class ExportRow:
     user_id: str | None
     user_email: str | None
     model: str | None
+    model_group: str | None
     spend: float
     flat_cost: float
     prompt_tokens: int
