@@ -246,6 +246,9 @@
     },
     "param_mappings": {
       "max_completion_tokens": "max_tokens"
+    },
+    "accepted_values": {
+      "reasoning_effort": ["none", "minimal", "low", "medium", "high", "xhigh", "max"]
     }
   },
   "coralbricks": {

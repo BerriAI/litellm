@@ -51,7 +51,15 @@ def test_coreweave_accepts_fallback_credentials_and_explicit_overrides(monkeypat
 
 
 @pytest.mark.usefixtures("local_model_cost_map")
-@pytest.mark.parametrize("model", [_ROUTE, "coreweave/Qwen/Qwen4-35B-A3B", "wandb/Qwen/Qwen4-35B-A3B"])
+@pytest.mark.parametrize(
+    "model",
+    [
+        _ROUTE,
+        "coreweave/Qwen/Qwen4-35B-A3B",
+        "wandb/Qwen/Qwen4-35B-A3B",
+        "coreweave/thinkingmachines/Inkling-2-Small",
+    ],
+)
 def test_chat_preserves_model_namespace_and_bills_cached_input(respx_mock: respx.MockRouter, model: str) -> None:
     model_id: Final = model.split("/", 1)[1]
     route: Final = respx_mock.post(f"{_BASE}/chat/completions").respond(
@@ -85,6 +93,70 @@ def test_chat_preserves_model_namespace_and_bills_cached_input(respx_mock: respx
         6 * row["input_cost_per_token"] + 4 * row["cache_read_input_token_cost"] + 2 * row["output_cost_per_token"]
     )
     assert litellm.completion_cost(completion_response=response) == pytest.approx(expected)
+
+
+@pytest.mark.usefixtures("local_model_cost_map")
+@pytest.mark.parametrize("drop_params", [False, True])
+def test_coreweave_inkling_2_small_forwards_reasoning_effort(respx_mock: respx.MockRouter, drop_params: bool) -> None:
+    model_id: Final = "thinkingmachines/Inkling-2-Small"
+    route: Final = respx_mock.post(f"{_BASE}/chat/completions").respond(
+        json=litellm.ModelResponse(model=model_id).model_dump()
+    )
+    litellm.completion(
+        model=f"coreweave/{model_id}",
+        api_key="explicit",
+        messages=[{"role": "user", "content": "Hi"}],
+        reasoning_effort="low",
+        drop_params=drop_params,
+    )
+    assert json.loads(route.calls.last.request.content)["reasoning_effort"] == "low"
+
+
+@pytest.mark.usefixtures("local_model_cost_map")
+@pytest.mark.parametrize("model", ["coreweave/thinkingmachines/Inkling-2-Small", _ROUTE])
+@pytest.mark.parametrize("effort", ["default", {"effort": "low"}])
+def test_coreweave_drops_reasoning_effort_values_it_rejects_only_when_drop_params_is_set(
+    respx_mock: respx.MockRouter, model: str, effort: str | dict[str, str]
+) -> None:
+    route: Final = respx_mock.post(f"{_BASE}/chat/completions").respond(
+        json=litellm.ModelResponse(model=model).model_dump()
+    )
+    messages: Final = [{"role": "user", "content": "Hi"}]
+    with pytest.raises(litellm.UnsupportedParamsError, match="reasoning_effort"):
+        litellm.completion(model=model, api_key="explicit", messages=messages, **{"reasoning_effort": effort})
+    assert not route.called
+    litellm.completion(
+        model=model, api_key="explicit", messages=messages, drop_params=True, **{"reasoning_effort": effort}
+    )
+    assert "reasoning_effort" not in json.loads(route.calls.last.request.content)
+
+
+_INKLING_REPLY: Final = {
+    "id": "chatcmpl_test",
+    "object": "chat.completion",
+    "created": 1,
+    "model": "thinkingmachines/Inkling-2-Small",
+    "choices": [{"index": 0, "message": {"role": "assistant", "content": "OK"}, "finish_reason": "stop"}],
+    "usage": {"prompt_tokens": 10, "completion_tokens": 2, "total_tokens": 12},
+}
+
+
+@pytest.mark.usefixtures("local_model_cost_map")
+@pytest.mark.parametrize(("effort", "sent"), [("max", "max"), ("default", None)])
+def test_coreweave_inkling_2_small_sends_the_messages_effort_coreweave_accepts(
+    respx_mock: respx.MockRouter, effort: str, sent: str | None
+) -> None:
+    route: Final = respx_mock.post(f"{_BASE}/chat/completions").respond(json=_INKLING_REPLY)
+    litellm.anthropic.messages.create(
+        model="coreweave/thinkingmachines/Inkling-2-Small",
+        api_key="explicit",
+        max_tokens=64,
+        messages=[{"role": "user", "content": "Hi"}],
+        thinking={"type": "adaptive"},
+        output_config={"effort": effort},
+        drop_params=True,
+    )
+    assert json.loads(route.calls.last.request.content).get("reasoning_effort") == sent
 
 
 @pytest.mark.usefixtures("local_model_cost_map")

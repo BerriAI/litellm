@@ -52226,6 +52226,30 @@
         "supports_tool_choice": true,
         "supports_vision": false
     },
+    "coreweave/thinkingmachines/Inkling-2-Small": {
+        "cache_read_input_token_cost": 2.9e-08,
+        "input_cost_per_token": 3e-07,
+        "litellm_provider": "coreweave",
+        "max_input_tokens": 1048576,
+        "mode": "chat",
+        "output_cost_per_token": 1e-06,
+        "reasoning_effort_levels": [
+            "none",
+            "minimal",
+            "low",
+            "medium",
+            "high",
+            "xhigh",
+            "max"
+        ],
+        "source": "https://trace.wandb.ai/inference/modelsdev/models",
+        "supports_function_calling": true,
+        "supports_prompt_caching": true,
+        "supports_reasoning": true,
+        "supports_response_schema": true,
+        "supports_tool_choice": true,
+        "supports_vision": true
+    },
     "coreweave/zai-org/GLM-5.2": {
         "cache_read_input_token_cost": 1.4e-07,
         "input_cost_per_token": 6.2e-07,
