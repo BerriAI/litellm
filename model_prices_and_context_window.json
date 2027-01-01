@@ -151081,12 +151081,12 @@
         "supports_vision": true
     },
     "voight/google/gemini-3.8-flash": {
-        "input_cost_per_token": 7.5e-07,
+        "input_cost_per_token": 1.5e-06,
         "litellm_provider": "voight",
         "max_input_tokens": 1048576,
         "max_output_tokens": 32768,
         "mode": "chat",
-        "output_cost_per_token": 3.75e-06,
+        "output_cost_per_token": 7.5e-06,
         "source": "https://gateway.voight.xyz/v1/models",
         "supports_function_calling": true,
         "supports_reasoning": true,
@@ -151094,12 +151094,12 @@
         "supports_vision": true
     },
     "voight/google/gemini-3.6-flash": {
-        "input_cost_per_token": 7.5e-07,
+        "input_cost_per_token": 1.5e-06,
         "litellm_provider": "voight",
         "max_input_tokens": 1048576,
         "max_output_tokens": 32768,
         "mode": "chat",
-        "output_cost_per_token": 3.75e-06,
+        "output_cost_per_token": 7.5e-06,
         "source": "https://gateway.voight.xyz/v1/models",
         "supports_function_calling": true,
         "supports_reasoning": true,
