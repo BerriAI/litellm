@@ -1063,6 +1063,23 @@ async def test_provider_specific_params_includes_hide_secrets():
 
 
 @pytest.mark.asyncio
+async def test_hide_secrets_form_offers_only_settings_the_form_can_save():
+    """The Add Guardrail form submits no nested group, so it must not offer the clean-scan Redis, which config and
+    the guardrails API still take."""
+    from litellm.proxy.guardrails.guardrail_endpoints import get_provider_specific_params
+    from litellm.types.guardrails import LitellmParams
+
+    hide_secrets = (await get_provider_specific_params())["hide-secrets"]
+
+    assert {"scan_timeout_seconds", "scan_timeout_fallback"} <= hide_secrets.keys()
+    assert "clean_scan_cache" not in hide_secrets
+    params = LitellmParams(
+        guardrail="hide-secrets", mode="pre_call", clean_scan_cache={"host": "redis", "port": 6379, "ttl_seconds": 60}
+    )
+    assert params.clean_scan_cache is not None and params.clean_scan_cache.ttl_seconds == 60
+
+
+@pytest.mark.asyncio
 async def test_add_guardrail_settings_restricts_hide_secrets_to_pre_call():
     """hide-secrets only implements async_pre_call_hook, so offering the other
     modes in the UI would create configs that boot clean and never run."""

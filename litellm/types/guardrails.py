@@ -41,6 +41,7 @@ from litellm.types.proxy.guardrails.guardrail_hooks.headroom import (
 from litellm.types.proxy.guardrails.guardrail_hooks.hiddenlayer import (
     HiddenlayerGuardrailConfigModel,
 )
+from litellm.types.proxy.guardrails.guardrail_hooks.hide_secrets import HideSecretsCleanScanCache
 from litellm.types.proxy.guardrails.guardrail_hooks.ibm import (
     IBMGuardrailsBaseConfigModel,
 )
@@ -1165,6 +1166,25 @@ class BaseLitellmParams(ContentFilterConfigModel):  # works for new and patch up
 
     # hide secrets params
     detect_secrets_config: dict | None = Field(default=None, description="Configuration for detect-secrets guardrail")
+    scan_timeout_seconds: float | None = Field(
+        default=None,
+        gt=0,
+        description="For guardrail='hide-secrets': longest a request's secret scan may take, in seconds. Unset means no limit",
+    )
+    scan_timeout_fallback: Literal["fail_closed", "fail_open"] = Field(
+        default="fail_closed",
+        description=(
+            "For guardrail='hide-secrets': what happens when a scan passes scan_timeout_seconds. 'fail_closed' "
+            "(default) refuses the request with a 503. 'fail_open' logs a critical error and forwards it unredacted"
+        ),
+    )
+    clean_scan_cache: HideSecretsCleanScanCache | None = Field(
+        default=None,
+        description=(
+            "For guardrail='hide-secrets': Redis that shares the sha256 digests of texts that scanned clean across "
+            "workers and pods. Unset keeps the cache per worker"
+        ),
+    )
 
     # guardrails ai params
     guard_name: str | None = Field(default=None, description="Name of the guardrail in guardrails.ai")
@@ -1415,6 +1435,7 @@ class BaseLitellmParams(ContentFilterConfigModel):  # works for new and patch up
         "default_action",
         "on_disallowed_action",
         "unreachable_fallback",
+        "scan_timeout_fallback",
         "on_sensitive_data",
         mode="before",
         check_fields=False,

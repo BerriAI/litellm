@@ -10,13 +10,16 @@ Covers the three defects from the ticket:
   handling live only on the native path).
 """
 
+import asyncio
 import base64
+import contextlib
 import cProfile
 import hashlib
 import json
 import re
 import sys
 import tempfile
+import threading
 import time
 from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
@@ -2166,6 +2169,645 @@ async def test_pre_call_hook_still_redacts_text_completion_prompt():
         call_type="completion",
     )
     assert data["prompt"] == ["key [REDACTED]", "clean"]
+
+
+@pytest.mark.asyncio
+async def test_pre_call_hook_scan_does_not_block_the_event_loop(monkeypatch: pytest.MonkeyPatch):
+    """A slow scan must not stall health checks and other requests sharing the loop."""
+    scan_started: Final = threading.Event()
+    release_scan: Final = threading.Event()
+    loop_ran_during_scan: Final = threading.Event()
+    observed: Final[dict[str, bool]] = {}
+
+    def blocking_scan(lines: Sequence[str]) -> frozenset[tuple[str, str]]:
+        scan_started.set()
+        release_scan.wait(timeout=5)
+        observed["loop_ran"] = loop_ran_during_scan.is_set()
+        return frozenset()
+
+    monkeypatch.setattr(secret_detection, "_scan_lines", blocking_scan)
+    data = {"messages": [{"role": "user", "content": "clean text"}], "metadata": {}}
+    hook = asyncio.create_task(
+        _guardrail().async_pre_call_hook(
+            user_api_key_dict=UserAPIKeyAuth(),
+            cache=DualCache(),
+            data=data,
+            call_type="completion",
+        )
+    )
+    try:
+        assert await asyncio.to_thread(scan_started.wait, 5)
+        loop_ran_during_scan.set()
+    finally:
+        release_scan.set()
+    await hook
+    assert observed == {"loop_ran": True}
+    assert data["messages"][0]["content"] == "clean text"
+
+
+@pytest.mark.asyncio
+async def test_pre_call_hook_refuses_the_request_when_the_scan_times_out(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """Forwarding unscanned text would leak the secrets this guardrail exists to hide."""
+    from litellm.exceptions import GuardrailRaisedException
+
+    clock: Final = _ScanClock()
+
+    def slow_scan(lines: Sequence[str]) -> frozenset[tuple[str, str]]:
+        clock.advance(10)
+        return frozenset()
+
+    monkeypatch.setattr(secret_detection, "_scan_clock", clock)
+    monkeypatch.setattr(secret_detection, "_scan_lines", slow_scan)
+    guardrail = _ENTERPRISE_SecretDetection(
+        guardrail_name="hide-secrets",
+        event_hook="pre_call",
+        default_on=True,
+        scan_timeout_seconds=5,
+    )
+    data = {"messages": [{"role": "user", "content": "clean text"}], "metadata": {}}
+    with pytest.raises(GuardrailRaisedException) as raised:
+        await guardrail.async_pre_call_hook(
+            user_api_key_dict=UserAPIKeyAuth(),
+            cache=DualCache(),
+            data=data,
+            call_type="completion",
+        )
+    assert raised.value.status_code == 503
+    assert raised.value.blocked_content is False
+    assert "refused rather than forwarded unscanned" in raised.value.message
+    assert _recorded(data)["guardrail_status"] == "guardrail_failed_to_respond"
+
+
+@pytest.mark.asyncio
+async def test_pre_call_hook_scans_inline_when_running_in_parallel(monkeypatch: pytest.MonkeyPatch):
+    """Parallel guardrails must not read the request before it is redacted."""
+    scan_threads: Final[list[int]] = []
+
+    def recording_scan(lines: Sequence[str]) -> frozenset[tuple[str, str]]:
+        scan_threads.append(threading.get_ident())
+        return frozenset()
+
+    monkeypatch.setattr(secret_detection, "_scan_lines", recording_scan)
+    guardrail = _ENTERPRISE_SecretDetection(
+        guardrail_name="hide-secrets",
+        event_hook="pre_call",
+        default_on=True,
+        run_in_parallel=True,
+    )
+    data = {"messages": [{"role": "user", "content": "clean text"}], "metadata": {}}
+    await guardrail.async_pre_call_hook(
+        user_api_key_dict=UserAPIKeyAuth(),
+        cache=DualCache(),
+        data=data,
+        call_type="completion",
+    )
+    assert scan_threads == [threading.get_ident()]
+
+
+@pytest.mark.asyncio
+async def test_cancelled_pre_call_hook_finishes_redacting_before_cancellation_surfaces(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """A cancelled request is still logged, so it must not be logged unredacted."""
+    scan_started: Final = threading.Event()
+    release_scan: Final = threading.Event()
+
+    def blocking_scan(lines: Sequence[str]) -> frozenset[tuple[str, str]]:
+        scan_started.set()
+        release_scan.wait(timeout=5)
+        return frozenset({("hunter2hunter2", "Secret Keyword")})
+
+    monkeypatch.setattr(secret_detection, "_scan_lines", blocking_scan)
+    data = {"messages": [{"role": "user", "content": "password=hunter2hunter2"}], "metadata": {}}
+    hook = asyncio.create_task(
+        _guardrail().async_pre_call_hook(
+            user_api_key_dict=UserAPIKeyAuth(),
+            cache=DualCache(),
+            data=data,
+            call_type="completion",
+        )
+    )
+    assert await asyncio.to_thread(scan_started.wait, 5)
+    hook.cancel()
+    await asyncio.sleep(0.05)
+    assert not hook.done()
+    release_scan.set()
+    with pytest.raises(asyncio.CancelledError):
+        await hook
+    assert "hunter2hunter2" not in data["messages"][0]["content"]
+
+
+class _ScanClock:
+    def __init__(self) -> None:
+        self.now = 0.0
+
+    def __call__(self) -> float:
+        return self.now
+
+    def advance(self, seconds: float) -> None:
+        self.now += seconds
+
+
+async def _scan_thread_drained() -> None:
+    loop: Final = asyncio.get_running_loop()
+    await asyncio.gather(*(loop.run_in_executor(lane, lambda: None) for lane in (secret_detection._small_scans, secret_detection._large_scans)))
+
+
+def _clean_message_request(*texts: str) -> dict:
+    return {"messages": [{"role": "user", "content": text} for text in texts], "metadata": {}}
+
+
+async def _pre_call(guardrail: _ENTERPRISE_SecretDetection, data: dict) -> None:
+    await guardrail.async_pre_call_hook(
+        user_api_key_dict=UserAPIKeyAuth(), cache=DualCache(), data=data, call_type="completion"
+    )
+
+
+@pytest.mark.asyncio
+async def test_fail_open_forwards_the_request_as_sent_when_the_scan_times_out(monkeypatch: pytest.MonkeyPatch):
+    """A scan that ran past its limit must not rewrite a request that goes to the provider unscanned."""
+    clock: Final = _ScanClock()
+
+    def slow_scan(lines: Sequence[str]) -> frozenset[tuple[str, str]]:
+        clock.advance(10)
+        return frozenset({("hunter2hunter2", "Secret Keyword")})
+
+    monkeypatch.setattr(secret_detection, "_scan_clock", clock)
+    monkeypatch.setattr(secret_detection, "_scan_lines", slow_scan)
+    guardrail: Final = _ENTERPRISE_SecretDetection(
+        guardrail_name="hide-secrets",
+        event_hook="pre_call",
+        default_on=True,
+        scan_timeout_seconds=5,
+        scan_timeout_fallback="fail_open",
+    )
+    data: Final = _clean_message_request("password=hunter2hunter2")
+    await _pre_call(guardrail, data)
+    await _scan_thread_drained()
+    assert data["messages"][0]["content"] == "password=hunter2hunter2"
+    recorded: Final = _recorded(data)
+    assert recorded["guardrail_status"] == "guardrail_failed_to_respond"
+    assert "fail_open" in recorded["guardrail_response"]
+
+
+@pytest.mark.asyncio
+async def test_scans_have_no_time_limit_unless_one_is_set(monkeypatch: pytest.MonkeyPatch):
+    clock: Final = _ScanClock()
+
+    def slow_scan(lines: Sequence[str]) -> frozenset[tuple[str, str]]:
+        clock.advance(3600)
+        return frozenset({("hunter2hunter2", "Secret Keyword")})
+
+    monkeypatch.setattr(secret_detection, "_scan_clock", clock)
+    monkeypatch.setattr(secret_detection, "_scan_lines", slow_scan)
+    data: Final = _clean_message_request("password=hunter2hunter2")
+    await _pre_call(_guardrail(), data)
+    assert data["messages"][0]["content"] == "password=[REDACTED]"
+
+
+@pytest.mark.asyncio
+async def test_a_timed_out_request_stops_scanning_its_remaining_texts(monkeypatch: pytest.MonkeyPatch):
+    """Abandoned scans must not keep a scan thread busy for requests still waiting on it."""
+    from litellm.exceptions import GuardrailRaisedException
+
+    clock: Final = _ScanClock()
+    scanned: Final[list[str]] = []
+
+    def slow_scan(lines: Sequence[str]) -> frozenset[tuple[str, str]]:
+        scanned.append(lines[0])
+        clock.advance(10)
+        return frozenset()
+
+    monkeypatch.setattr(secret_detection, "_scan_clock", clock)
+    monkeypatch.setattr(secret_detection, "_scan_lines", slow_scan)
+    guardrail: Final = _ENTERPRISE_SecretDetection(
+        guardrail_name="hide-secrets", event_hook="pre_call", default_on=True, scan_timeout_seconds=5
+    )
+    with pytest.raises(GuardrailRaisedException):
+        await _pre_call(guardrail, _clean_message_request("first", "second", "third"))
+    await _scan_thread_drained()
+    assert scanned == ["first"]
+
+
+@pytest.mark.asyncio
+async def test_a_later_request_is_not_starved_by_an_abandoned_one(monkeypatch: pytest.MonkeyPatch):
+    """A request queued behind an abandoned one is scanned within its own time limit."""
+    from litellm.exceptions import GuardrailRaisedException
+
+    clock: Final = _ScanClock()
+
+    def slow_scan(lines: Sequence[str]) -> frozenset[tuple[str, str]]:
+        clock.advance(1)
+        return frozenset()
+
+    monkeypatch.setattr(secret_detection, "_scan_clock", clock)
+    monkeypatch.setattr(secret_detection, "_scan_lines", slow_scan)
+    guardrail: Final = _ENTERPRISE_SecretDetection(
+        guardrail_name="hide-secrets", event_hook="pre_call", default_on=True, scan_timeout_seconds=5
+    )
+    with pytest.raises(GuardrailRaisedException):
+        await _pre_call(guardrail, _clean_message_request(*(f"abandoned {n}" for n in range(40))))
+    data: Final = _clean_message_request("small")
+    await _pre_call(guardrail, data)
+    assert data["messages"][0]["content"] == "small"
+
+
+@pytest.mark.asyncio
+async def test_a_request_whose_texts_all_scanned_clean_does_not_wait_behind_a_running_scan(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """An agent's resent history must not queue behind another request's large scan."""
+    scan_started: Final = threading.Event()
+    release_scan: Final = threading.Event()
+    real_scan: Final = secret_detection._scan_lines
+
+    def scan_blocking_on_large(lines: Sequence[str]) -> frozenset[tuple[str, str]]:
+        if lines[0] == "large":
+            scan_started.set()
+            release_scan.wait(timeout=5)
+        return real_scan(lines)
+
+    monkeypatch.setattr(secret_detection, "_scan_lines", scan_blocking_on_large)
+    guardrail: Final = _guardrail()
+    await _pre_call(guardrail, _clean_message_request("resent history"))
+    large: Final = asyncio.create_task(_pre_call(guardrail, _clean_message_request("large")))
+    try:
+        assert await asyncio.to_thread(scan_started.wait, 5)
+        data: Final = _clean_message_request("resent history")
+        await asyncio.wait_for(_pre_call(guardrail, data), timeout=2)
+        assert not large.done()
+    finally:
+        release_scan.set()
+    await large
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("fallback", ["fail_closed", "fail_open"])
+async def test_a_request_right_after_a_timed_out_large_text_is_scanned_within_its_own_limit(
+    monkeypatch: pytest.MonkeyPatch, fallback: str
+):
+    """Time spent waiting behind another request's large scan must not use up this request's limit, which under
+    fail_open would forward this request's secret unredacted."""
+    clock: Final = _ScanClock()
+    second_queued: Final = threading.Event()
+
+    def scan_a_second_per_run(lines: Sequence[str], first_owned_line: int = 1) -> frozenset[tuple[str, str]]:
+        if lines[0].startswith("first"):
+            second_queued.wait(timeout=5)
+        clock.advance(1)
+        return frozenset({("hunter2hunter2", "Secret Keyword")}) if any("hunter2hunter2" in line for line in lines) else frozenset()
+
+    monkeypatch.setattr(secret_detection, "_scan_clock", clock)
+    monkeypatch.setattr(secret_detection, "_scan_lines", scan_a_second_per_run)
+    guardrail: Final = _ENTERPRISE_SecretDetection(
+        guardrail_name="hide-secrets",
+        event_hook="pre_call",
+        default_on=True,
+        scan_timeout_seconds=5,
+        scan_timeout_fallback=fallback,
+    )
+    first: Final = asyncio.create_task(_pre_call(guardrail, _clean_message_request("first\n" + "\n".join(["x" * 40_000] * 20))))
+    data: Final = _clean_message_request("\n".join(["y" * 40_000] * 2) + "\npassword=hunter2hunter2")
+    second: Final = asyncio.create_task(_pre_call(guardrail, data))
+    for _ in range(50):
+        await asyncio.sleep(0)
+    second_queued.set()
+    await second
+    assert data["messages"][0]["content"].endswith("password=[REDACTED]")
+    with contextlib.suppress(Exception):
+        await first
+
+
+@pytest.mark.parametrize("pragma", [True, False], ids=["allowlisted", "not_allowlisted"])
+def test_an_allowlist_pragma_covers_the_next_line_when_that_line_starts_a_new_scan_run(pragma: bool):
+    filler: Final = tuple(f"step {n:05d} " + "a" * 89 for n in range(325))
+    marker: Final = "# pragma: allowlist nextline secret" if pragma else "# the next line sets the db password"
+    secret_line: Final = 'db_password = "hunter2brahms9xQ7Lm"  # ' + "z" * 300
+    lines: Final = (*filler, marker, secret_line)
+    assert [run[-1] for run in secret_detection._line_runs(lines)] == [marker, secret_line]
+    redacted: Final = _guardrail().redact_text("\n".join(lines))
+    assert ("hunter2brahms9xQ7Lm" in redacted) is pragma
+
+
+@pytest.mark.asyncio
+async def test_a_small_request_is_scanned_while_a_large_one_still_scans_on_the_same_worker(monkeypatch: pytest.MonkeyPatch):
+    """Before this guardrail left the event loop a busy worker stopped accepting, so an idle one took the small request."""
+    large_started: Final = threading.Event()
+    release_large: Final = threading.Event()
+    real_scan: Final = secret_detection._scan_lines
+
+    def scan(lines: Sequence[str], first_owned_line: int = 1) -> frozenset[tuple[str, str]]:
+        if lines[0].startswith("large"):
+            large_started.set()
+            release_large.wait(timeout=10)
+            return frozenset()
+        return real_scan(lines)
+
+    monkeypatch.setattr(secret_detection, "_scan_lines", scan)
+    guardrail: Final = _guardrail()
+    large: Final = asyncio.create_task(_pre_call(guardrail, _clean_message_request("large " + "x" * 100_000)))
+    try:
+        assert await asyncio.to_thread(large_started.wait, 5)
+        data: Final = _clean_message_request("password=hunter2hunter2")
+        await asyncio.wait_for(_pre_call(guardrail, data), timeout=5)
+        assert data["messages"][0]["content"] == "password=[REDACTED]"
+        assert not large.done()
+    finally:
+        release_large.set()
+    await large
+
+
+@pytest.mark.asyncio
+async def test_concurrent_scans_under_different_configs_each_use_their_own_detectors():
+    keyword_only: Final = 'db_password = "hunter2brahms9xQ7Lm"'
+    without_keywords: Final = _ENTERPRISE_SecretDetection(
+        guardrail_name="no-keywords",
+        event_hook="pre_call",
+        default_on=True,
+        detect_secrets_config={"plugins_removed": [{"name": "CredentialKeywordDetector"}]},
+    )
+    full: Final = _guardrail()
+    padding: Final = "\n".join(f"step {n} of the build" for n in range(6000))
+    cases: Final = [
+        (guardrail, f"{padding}\n{keyword_only} {n}" if large else f"{keyword_only} {n}")
+        for n, (guardrail, large) in enumerate([(full, True), (without_keywords, False), (without_keywords, True), (full, False)] * 2)
+    ]
+    requests: Final = [_clean_message_request(text) for _, text in cases]
+    await asyncio.gather(*(_pre_call(guardrail, data) for (guardrail, _), data in zip(cases, requests)))
+    for (guardrail, _), data in zip(cases, requests):
+        assert ("hunter2brahms9xQ7Lm" in data["messages"][0]["content"]) is (guardrail is without_keywords)
+
+
+@pytest.mark.asyncio
+async def test_a_scan_that_runs_out_of_time_waiting_for_another_configs_settings_never_starts(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """A request that already gave up must not hold a scan thread once the settings it waited for come free."""
+    clock: Final = _ScanClock()
+    other_config_scanning: Final = threading.Event()
+    release_other_config: Final = threading.Event()
+    scanned: Final[list[str]] = []
+
+    def scan(lines: Sequence[str], first_owned_line: int = 1) -> frozenset[tuple[str, str]]:
+        scanned.append(lines[0][:5])
+        if lines[0] == "other":
+            other_config_scanning.set()
+            release_other_config.wait(timeout=5)
+            clock.advance(10)
+        return frozenset()
+
+    monkeypatch.setattr(secret_detection, "_scan_clock", clock)
+    monkeypatch.setattr(secret_detection, "_scan_lines", scan)
+    other_config: Final = _ENTERPRISE_SecretDetection(
+        guardrail_name="other",
+        event_hook="pre_call",
+        default_on=True,
+        detect_secrets_config={"plugins_removed": [{"name": "CredentialKeywordDetector"}]},
+    )
+    limited: Final = _ENTERPRISE_SecretDetection(
+        guardrail_name="hide-secrets",
+        event_hook="pre_call",
+        default_on=True,
+        scan_timeout_seconds=5,
+        scan_timeout_fallback="fail_open",
+    )
+    first: Final = asyncio.create_task(_pre_call(other_config, _clean_message_request("other")))
+    try:
+        assert await asyncio.to_thread(other_config_scanning.wait, 5)
+        late: Final = asyncio.create_task(_pre_call(limited, _clean_message_request("large" + "x" * 70_000)))
+        for _ in range(500):
+            if any(secret_detection._detect_secrets_settings._waiting.values()):
+                break
+            await asyncio.sleep(0.01)
+    finally:
+        release_other_config.set()
+    await first
+    await late
+    await _scan_thread_drained()
+    assert scanned == ["other"]
+
+
+class _CleanScanStore:
+    def __init__(self) -> None:
+        self.entries: Final[dict[str, tuple[object, float | None]]] = {}  # mutable-ok: stands in for Redis
+
+    async def async_batch_get_cache(self, key_list: list[str]) -> Mapping[str, object]:  # mutable-ok: matches RedisCache
+        return {key: self.entries[key][0] for key in key_list if key in self.entries}
+
+    async def async_set_cache_pipeline(self, cache_list: Sequence[tuple[str, object]], ttl: float | None = None) -> None:
+        self.entries.update({key: (value, ttl) for key, value in cache_list})
+
+
+class _UnreachableCleanScanStore:
+    async def async_batch_get_cache(self, key_list: list[str]) -> Mapping[str, object]:  # mutable-ok: matches RedisCache
+        raise RuntimeError("Redis circuit breaker is open - skipping async_batch_get_cache")
+
+    async def async_set_cache_pipeline(self, cache_list: Sequence[tuple[str, object]], ttl: float | None = None) -> None:
+        raise RuntimeError("Redis circuit breaker is open - skipping async_set_cache_pipeline")
+
+
+@pytest.mark.asyncio
+async def test_an_unreachable_shared_cache_leaves_every_text_scanned_and_the_request_served():
+    scanned_by_a_failing_cache: Final = _worker(_UnreachableCleanScanStore())
+    data: Final = _clean_message_request(f"AWS_ACCESS_KEY_ID={AWS_KEY}", "nothing sensitive here")
+    await _pre_call(scanned_by_a_failing_cache, data)
+    await _writes_settled()
+    assert data["messages"][0]["content"] == "AWS_ACCESS_KEY_ID=[REDACTED]"
+    assert data["messages"][1]["content"] == "nothing sensitive here"
+
+
+def test_cluster_settings_share_clean_scans_through_the_cluster_client(monkeypatch: pytest.MonkeyPatch):
+    """A plain client's MGET fails when digest keys fall in different cluster slots, so every lookup would miss."""
+    from litellm_enterprise.enterprise_callbacks import secret_detection_shared_cache as shared
+
+    from litellm.types.proxy.guardrails.guardrail_hooks.hide_secrets import HideSecretsCleanScanCache
+
+    built: Final[list[str]] = []
+    monkeypatch.setattr(shared, "RedisClusterCache", lambda **kwargs: built.append("cluster") or object())
+    monkeypatch.setattr(shared, "RedisCache", lambda **kwargs: built.append("single") or object())
+    _ = shared.build_shared_clean_scans(HideSecretsCleanScanCache(startup_nodes=[{"host": "redis-1", "port": 7000}]))
+    _ = shared.build_shared_clean_scans(HideSecretsCleanScanCache(host="redis", port=6379))
+    assert built == ["cluster", "single"]
+
+
+class _HangingCleanScanStore(_CleanScanStore):
+    def __init__(self) -> None:
+        super().__init__()
+        self.reading: Final = asyncio.Event()
+
+    async def async_batch_get_cache(self, key_list: list[str]) -> Mapping[str, object]:  # mutable-ok: matches RedisCache
+        self.reading.set()
+        await asyncio.Event().wait()
+        return {}
+
+
+@pytest.mark.asyncio
+async def test_a_request_cancelled_during_the_shared_cache_read_is_still_redacted_before_it_is_logged():
+    store: Final = _HangingCleanScanStore()
+    data: Final = _clean_message_request("password=hunter2hunter2")
+    hook: Final = asyncio.create_task(_pre_call(_worker(store), data))
+    await store.reading.wait()
+    hook.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await hook
+    assert data["messages"][0]["content"] == "password=[REDACTED]"
+
+
+@pytest.mark.asyncio
+async def test_a_scan_that_gives_up_waiting_for_another_configs_settings_frees_its_thread(monkeypatch: pytest.MonkeyPatch):
+    """Later scans on that thread must not wait behind a request that already gave up."""
+    clock: Final = _ScanClock()
+    holding: Final = threading.Event()
+    release_holder: Final = threading.Event()
+
+    def scan(lines: Sequence[str], first_owned_line: int = 1) -> frozenset[tuple[str, str]]:
+        if lines[0] == "holder":
+            holding.set()
+            release_holder.wait(timeout=10)
+        return frozenset()
+
+    monkeypatch.setattr(secret_detection, "_scan_clock", clock)
+    monkeypatch.setattr(secret_detection, "_scan_lines", scan)
+    other_config: Final = _ENTERPRISE_SecretDetection(
+        guardrail_name="other",
+        event_hook="pre_call",
+        default_on=True,
+        detect_secrets_config={"plugins_removed": [{"name": "CredentialKeywordDetector"}]},
+    )
+    limited: Final = _ENTERPRISE_SecretDetection(
+        guardrail_name="hide-secrets",
+        event_hook="pre_call",
+        default_on=True,
+        scan_timeout_seconds=5,
+        scan_timeout_fallback="fail_open",
+    )
+    holder: Final = asyncio.create_task(_pre_call(other_config, _clean_message_request("holder")))
+    try:
+        assert await asyncio.to_thread(holding.wait, 5)
+        gave_up: Final = asyncio.create_task(_pre_call(limited, _clean_message_request("large " + "x" * 70_000)))
+        for _ in range(500):
+            if any(secret_detection._detect_secrets_settings._waiting.values()):
+                break
+            await asyncio.sleep(0.01)
+        clock.advance(10)
+        await asyncio.wait_for(gave_up, timeout=5)
+        await asyncio.wait_for(_pre_call(other_config, _clean_message_request("later " + "y" * 70_000)), timeout=5)
+        assert not holder.done()
+    finally:
+        release_holder.set()
+    await holder
+
+
+def _worker(store: object, **kwargs: object) -> _ENTERPRISE_SecretDetection:
+    from litellm_enterprise.enterprise_callbacks.secret_detection_shared_cache import SharedCleanScans
+
+    return _ENTERPRISE_SecretDetection(
+        guardrail_name="hide-secrets",
+        event_hook="pre_call",
+        default_on=True,
+        clean_scan_cache=SharedCleanScans(store=store, ttl_seconds=600, writes=set()),
+        **kwargs,
+    )
+
+
+async def _writes_settled() -> None:
+    pending: Final = [task for task in asyncio.all_tasks() if task is not asyncio.current_task()]
+    await asyncio.gather(*pending)
+
+
+@pytest.mark.asyncio
+async def test_a_text_one_worker_scanned_clean_is_not_scanned_again_by_another(monkeypatch: pytest.MonkeyPatch):
+    scanned: Final = _recorded_scans(monkeypatch)
+    store: Final = _CleanScanStore()
+    history: Final = ("read the repo layout", "now list the tests")
+    await _pre_call(_worker(store), _clean_message_request(*history))
+    await _writes_settled()
+    data: Final = _clean_message_request(*history, f"AWS_ACCESS_KEY_ID={AWS_KEY}")
+    await _pre_call(_worker(store), data)
+    assert scanned == [*history, f"AWS_ACCESS_KEY_ID={AWS_KEY}"]
+    assert data["messages"][2]["content"] == "AWS_ACCESS_KEY_ID=[REDACTED]"
+
+
+@pytest.mark.asyncio
+async def test_a_text_scanned_clean_before_its_request_timed_out_is_a_hit_on_another_worker(monkeypatch: pytest.MonkeyPatch):
+    """A fail_closed retry that lands on another worker or pod must not scan again what the first one finished."""
+    from litellm.exceptions import GuardrailRaisedException
+
+    clock: Final = _ScanClock()
+    scanned: Final[list[str]] = []
+
+    def scan(lines: Sequence[str]) -> frozenset[tuple[str, str]]:
+        scanned.append(lines[0])
+        clock.advance(10 if lines[0] == "slow" else 1)
+        return frozenset()
+
+    monkeypatch.setattr(secret_detection, "_scan_clock", clock)
+    monkeypatch.setattr(secret_detection, "_scan_lines", scan)
+    store: Final = _CleanScanStore()
+    with pytest.raises(GuardrailRaisedException):
+        await _pre_call(_worker(store, scan_timeout_seconds=5), _clean_message_request("finished first", "slow"))
+    await _scan_thread_drained()
+    await _writes_settled()
+    await _pre_call(_worker(store), _clean_message_request("finished first"))
+    assert scanned == ["finished first", "slow"]
+
+
+@pytest.mark.asyncio
+async def test_the_shared_cache_holds_only_digests_of_clean_texts(monkeypatch: pytest.MonkeyPatch):
+    store: Final = _CleanScanStore()
+    clean: Final = "nothing sensitive here"
+    await _pre_call(_worker(store), _clean_message_request(clean, f"AWS_ACCESS_KEY_ID={AWS_KEY}"))
+    await _writes_settled()
+    assert [key.rsplit(":", 1)[1] for key in store.entries] == [hashlib.sha256(clean.encode()).hexdigest()]
+    assert list(store.entries.values()) == [(1, 600)]
+
+
+@pytest.mark.asyncio
+async def test_a_clean_verdict_is_not_trusted_under_other_detectors(monkeypatch: pytest.MonkeyPatch):
+    """A text clean under fewer detectors may hold a secret the others find."""
+    scanned: Final = _recorded_scans(monkeypatch)
+    store: Final = _CleanScanStore()
+    text: Final = "export TOKEN=abcd1234efgh5678"
+    await _pre_call(
+        _worker(store, detect_secrets_config={"plugins_removed": [{"name": "KeywordDetector"}]}),
+        _clean_message_request(text),
+    )
+    await _writes_settled()
+    data: Final = _clean_message_request(text)
+    await _pre_call(_worker(store), data)
+    assert scanned == [text, text]
+
+
+@pytest.mark.asyncio
+async def test_initialized_guardrail_takes_its_time_limit_and_fallback_from_config(monkeypatch: pytest.MonkeyPatch):
+    import litellm
+    from litellm.proxy.guardrails.guardrail_initializers import initialize_hide_secrets
+    from litellm.types.guardrails import LitellmParams
+
+    clock: Final = _ScanClock()
+
+    def slow_scan(lines: Sequence[str]) -> frozenset[tuple[str, str]]:
+        clock.advance(10)
+        return frozenset({("hunter2hunter2", "Secret Keyword")})
+
+    monkeypatch.setattr(secret_detection, "_scan_clock", clock)
+    monkeypatch.setattr(secret_detection, "_scan_lines", slow_scan)
+    monkeypatch.setattr(litellm, "callbacks", [])
+    params: Final = LitellmParams(
+        guardrail="hide-secrets",
+        mode="pre_call",
+        default_on=True,
+        scan_timeout_seconds="5",
+        scan_timeout_fallback="FAIL_OPEN",
+    )
+    guardrail: Final = initialize_hide_secrets(params, {"guardrail_name": "hide-secrets", "litellm_params": params})
+    data: Final = _clean_message_request("password=hunter2hunter2")
+    await guardrail.async_pre_call_hook(
+        user_api_key_dict=UserAPIKeyAuth(), cache=DualCache(), data=data, call_type="completion"
+    )
+    assert data["messages"][0]["content"] == "password=hunter2hunter2"
 
 
 def test_proxied_traffic_stays_on_native_hooks():
