@@ -84,22 +84,6 @@ export interface PolicyAttachmentCreateRequest {
   default?: boolean;
 }
 
-export interface PolicyListResponse {
-  policies: Policy[];
-  total_count: number;
-}
-
-export interface PolicyVersionListResponse {
-  policy_name: string;
-  versions: Policy[];
-  total_count: number;
-}
-
-export interface PolicyAttachmentListResponse {
-  attachments: PolicyAttachment[];
-  total_count: number;
-}
-
 export interface PipelineStepResult {
   guardrail_name: string;
   outcome: "pass" | "fail" | "error" | "skip";

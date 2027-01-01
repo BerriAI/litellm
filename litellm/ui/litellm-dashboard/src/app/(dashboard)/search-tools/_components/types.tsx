@@ -16,15 +16,7 @@ export interface SearchTool {
   is_from_config?: boolean;
 }
 
-export interface SearchToolsResponse {
-  search_tools: SearchTool[];
-}
-
 export interface AvailableSearchProvider {
   provider_name: string;
   ui_friendly_name: string;
-}
-
-export interface AvailableSearchProvidersResponse {
-  providers: AvailableSearchProvider[];
 }
