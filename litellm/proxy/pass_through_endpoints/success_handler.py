@@ -27,6 +27,7 @@ from litellm.litellm_core_utils.core_helpers import (
     proxy_request_headers,
 )
 from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLoggingObj
+from litellm.llms.anthropic.common_utils import is_anthropic_messages_url
 from litellm.proxy._types import PassThroughEndpointLoggingResultValues, PassThroughEndpointLoggingTypedDict
 from litellm.types.passthrough_endpoints.pass_through_endpoints import (
     SETTLES_BACKGROUND_RESPONSE_KWARG,
@@ -346,9 +347,6 @@ class PassThroughEndpointLogging:
             "batchEmbedContents",
         )
         self.TRACKED_VERTEX_RESOURCE_ROUTES = ("batchPredictionJobs",)
-
-        # Anthropic
-        self.TRACKED_ANTHROPIC_ROUTES = ["/messages", "/v1/messages/batches"]
 
         # Cohere
         self.TRACKED_COHERE_ROUTES = ["/v2/chat"]
@@ -838,7 +836,7 @@ class PassThroughEndpointLogging:
             )
             standard_logging_response_object = vertex_passthrough_logging_handler_result["result"]
             kwargs = vertex_passthrough_logging_handler_result["kwargs"]
-        elif self.is_anthropic_route(url_route):
+        elif self.is_anthropic_route(url_route, as_str_mapping(response_body)):
             anthropic_passthrough_logging_handler_result: Final = (
                 AnthropicPassthroughLoggingHandler.anthropic_passthrough_handler(
                     httpx_response=httpx_response,
@@ -1307,11 +1305,14 @@ class PassThroughEndpointLogging:
             or VertexPassthroughLoggingHandler.is_vertex_decisions_route(url_route)
         )
 
-    def is_anthropic_route(self, url_route: str):
-        for route in self.TRACKED_ANTHROPIC_ROUTES:
-            if route in url_route:
-                return True
-        return False
+    @staticmethod
+    def is_anthropic_route(url_route: str, response_body: Mapping[str, object] | None = None) -> bool:
+        path: Final = urlparse(url_route).path.removesuffix("/")
+        if path.endswith("/messages"):
+            return is_anthropic_messages_url(url_route) or (
+                response_body is not None and {"content", "stop_reason", "usage"}.issubset(response_body)
+            )
+        return path.endswith(("/v1/messages/batches", "/v1/messages/count_tokens")) or "/v1/messages/batches/" in path
 
     def is_cohere_route(self, url_route: str) -> bool:
         return is_cohere_embed_route(url_route) or any(route in url_route for route in self.TRACKED_COHERE_ROUTES)
