@@ -21,6 +21,7 @@ from collections.abc import (
     Sized,
 )
 from dataclasses import dataclass
+from itertools import chain
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Any, Final, NoReturn, ParamSpec, Protocol, TypeAlias, TypeVar, cast, runtime_checkable
 
@@ -1247,6 +1248,33 @@ class CustomStreamWrapper:
     def _next_sync_upstream_chunk(self) -> object:
         return next(self.completion_stream)
 
+    def _every_expected_choice_finished(self) -> bool:
+        if self.received_finish_reason is None:
+            return False
+        optional_params: Final = as_str_mapping(getattr(self.logging_obj, "optional_params", None))
+        requested: Final = optional_params.get("n") if optional_params is not None else None
+        started: Final = {choice.index for choice in chain.from_iterable(chunk.choices for chunk in self.chunks)}
+        expected: Final = started.union(range(requested if isinstance(requested, int) else 0))
+        return expected <= {_CLOSING_CHOICE_INDEX, *self.received_finish_reasons}
+
+    def _warn_connection_lost_after_finish(self, e: Exception) -> None:
+        verbose_logger.warning(
+            "%s stream lost its upstream connection after finish_reason=%s, ending it normally: %s: %s",
+            self.custom_llm_provider,
+            self.received_finish_reason,
+            type(e).__name__,
+            e,
+        )
+
+    def _read_sync_chunk(self) -> object:
+        try:
+            return self._finish_holder.read(self._next_sync_upstream_chunk)
+        except (httpx.ReadError, httpx.RemoteProtocolError) as e:
+            if not self._every_expected_choice_finished():
+                raise
+            self._warn_connection_lost_after_finish(e)
+            raise StopIteration from e
+
     async def _anext_upstream_chunk(self) -> object:
         stream: Final[object] = self.completion_stream
         if not isinstance(stream, AsyncIterable):
@@ -2195,6 +2223,7 @@ class CustomStreamWrapper:
                 and chunk.choices[0].delta is not None
                 and (chunk.choices[0].delta.content or chunk.choices[0].delta.tool_calls)
             )
+            self._record_finishes(chunk)
             if self.received_finish_reason is not None:
                 if not _has_content:
                     raise StopIteration
@@ -3278,7 +3307,7 @@ class CustomStreamWrapper:
                 ):
                     chunk = self.completion_stream
                 else:
-                    chunk = self._finish_holder.read(self._next_sync_upstream_chunk)
+                    chunk = self._read_sync_chunk()
                 if chunk is not None and chunk != b"":
                     print_verbose(
                         f"PROCESSED CHUNK PRE CHUNK CREATOR: {chunk.decode('utf-8', errors='replace') if isinstance(chunk, bytes) else chunk}; custom_llm_provider: {self.custom_llm_provider}"
@@ -3587,13 +3616,7 @@ class CustomStreamWrapper:
             if self.received_finish_reason is None:
                 await self.aclose()
                 await self._log_stream_failure_and_raise(e)
-            verbose_logger.warning(
-                "%s stream lost its upstream connection after finish_reason=%s, ending it normally: %s: %s",
-                self.custom_llm_provider,
-                self.received_finish_reason,
-                type(e).__name__,
-                e,
-            )
+            self._warn_connection_lost_after_finish(e)
             return await self._finalize_completed_stream(cache_hit=cache_hit)
         except Exception as e:
             await self.aclose()

@@ -8031,8 +8031,23 @@ class TransportErrorAfterChunksIterator:
             raise self.exception
         raise StopAsyncIteration
 
+    def __iter__(self):
+        return self
 
-def _reset_test_chunk(content: Optional[str] = None, finish_reason: Optional[str] = None) -> ModelResponseStream:
+    def __next__(self):
+        if self.index < len(self.model_responses):
+            chunk = self.model_responses[self.index]
+            self.index += 1
+            return chunk
+        if not self.raised:
+            self.raised = True
+            raise self.exception
+        raise StopIteration
+
+
+def _reset_test_chunk(
+    content: Optional[str] = None, finish_reason: Optional[str] = None, index: int = 0
+) -> ModelResponseStream:
     return ModelResponseStream(
         id="chatcmpl-reset-test",
         created=1783458104,
@@ -8040,7 +8055,7 @@ def _reset_test_chunk(content: Optional[str] = None, finish_reason: Optional[str
         object="chat.completion.chunk",
         choices=[
             StreamingChoices(
-                index=0,
+                index=index,
                 delta=Delta(content=content),
                 finish_reason=finish_reason,
             )
@@ -8151,6 +8166,199 @@ async def test_transport_read_error_before_finish_reason_raises(logging_obj: Log
         if chunk.choices and chunk.choices[0].finish_reason
     ]
     assert fabricated_finish_reasons == []
+
+
+def _dropped_stream(
+    logging_obj: Logging,
+    chunks: Sequence[ModelResponseStream],
+    error: Exception,
+    stream_options: Optional[dict[str, bool]] = None,
+    custom_llm_provider: str = "hosted_vllm",
+) -> CustomStreamWrapper:
+    return CustomStreamWrapper(
+        completion_stream=TransportErrorAfterChunksIterator(model_responses=list(chunks), exception=error),
+        model=f"{custom_llm_provider}/stub-model",
+        custom_llm_provider=custom_llm_provider,
+        logging_obj=logging_obj,
+        stream_options=stream_options,
+    )
+
+
+def _content_by_choice(chunks: Sequence[ModelResponseStream]) -> dict[int, str]:
+    content: Final[dict[int, str]] = defaultdict(str)
+    for choice in chain.from_iterable(chunk.choices for chunk in chunks):
+        content[choice.index] += choice.delta.content or ""
+    return dict(content)
+
+
+def _finish_reason_by_choice(chunks: Sequence[ModelResponseStream]) -> dict[int, str]:
+    return {
+        choice.index: choice.finish_reason
+        for choice in chain.from_iterable(chunk.choices for chunk in chunks)
+        if choice.finish_reason
+    }
+
+
+_ONE_CHOICE_FINISH_IN_ITS_OWN_CHUNK: Final = (_reset_test_chunk(content="Hello"), _reset_test_chunk(finish_reason="stop"))
+_ONE_CHOICE_FINISH_WITH_CONTENT: Final = (_reset_test_chunk(content="Hello", finish_reason="stop"),)
+_TWO_CHOICES_BOTH_FINISHED: Final = (
+    _reset_test_chunk(content="Hello"),
+    _reset_test_chunk(content="World", index=1),
+    _reset_test_chunk(finish_reason="stop"),
+    _reset_test_chunk(finish_reason="length", index=1),
+)
+_TWO_CHOICES_SECOND_UNFINISHED: Final = (
+    _reset_test_chunk(content="Hello"),
+    _reset_test_chunk(content="Wor", index=1),
+    _reset_test_chunk(finish_reason="stop"),
+)
+_TWO_CHOICES_FIRST_UNFINISHED: Final = (
+    _reset_test_chunk(content="Hel"),
+    _reset_test_chunk(content="World", index=1),
+    _reset_test_chunk(finish_reason="stop", index=1),
+)
+
+
+@pytest.mark.parametrize(
+    "error",
+    [
+        httpx.ReadError("Response payload is not completed"),
+        httpx.RemoteProtocolError("peer closed connection without sending complete message body"),
+    ],
+    ids=["read_error", "remote_protocol_error"],
+)
+@pytest.mark.parametrize(
+    ("upstream_chunks", "expected_content", "expected_finish_reasons"),
+    [
+        (_ONE_CHOICE_FINISH_IN_ITS_OWN_CHUNK, {0: "Hello"}, {0: "stop"}),
+        (_ONE_CHOICE_FINISH_WITH_CONTENT, {0: "Hello"}, {0: "stop"}),
+        (_TWO_CHOICES_BOTH_FINISHED, {0: "Hello", 1: "World"}, {0: "stop", 1: "length"}),
+    ],
+    ids=["finish_in_its_own_chunk", "finish_with_content", "two_choices_both_finished"],
+)
+def test_sync_connection_drop_after_every_choice_finished_ends_stream_normally(
+    logging_obj: Logging,
+    error: Exception,
+    upstream_chunks: Sequence[ModelResponseStream],
+    expected_content: dict[int, str],
+    expected_finish_reasons: dict[int, str],
+):
+    received: Final = list(_dropped_stream(logging_obj, upstream_chunks, error))
+
+    assert _content_by_choice(received) == expected_content
+    assert _finish_reason_by_choice(received) == expected_finish_reasons
+
+
+def test_sync_connection_drop_after_finish_reason_still_sends_the_usage_chunk(logging_obj: Logging):
+    received: Final = list(
+        _dropped_stream(
+            logging_obj,
+            _ONE_CHOICE_FINISH_IN_ITS_OWN_CHUNK,
+            httpx.RemoteProtocolError("peer closed connection without sending complete message body"),
+            stream_options={"include_usage": True},
+        )
+    )
+
+    usages: Final = [chunk.usage for chunk in received if getattr(chunk, "usage", None) is not None]
+    assert _finish_reason_by_choice(received) == {0: "stop"}
+    assert len(usages) == 1, received
+    assert usages[0].completion_tokens > 0
+
+
+_CUSTOM_PROVIDER_ONLY_CHOICE_AT_INDEX_ONE: Final = (
+    _reset_test_chunk(content="Hello", index=1),
+    _reset_test_chunk(finish_reason="stop", index=1),
+)
+
+
+def test_sync_connection_drop_after_custom_provider_finished_a_nonzero_choice_ends_stream_normally(
+    logging_obj: Logging, monkeypatch: pytest.MonkeyPatch
+):
+    monkeypatch.setattr(litellm, "_custom_providers", ["my-custom-llm"])
+
+    received: Final = list(
+        _dropped_stream(
+            logging_obj,
+            _CUSTOM_PROVIDER_ONLY_CHOICE_AT_INDEX_ONE,
+            httpx.ReadError("connection dropped"),
+            custom_llm_provider="my-custom-llm",
+        )
+    )
+
+    assert "Hello" in _content_by_choice(received).values()
+    assert "stop" in _finish_reason_by_choice(received).values()
+
+
+def test_sync_connection_drop_after_custom_provider_finished_both_choices_ends_stream_normally(
+    logging_obj: Logging, monkeypatch: pytest.MonkeyPatch
+):
+    monkeypatch.setattr(litellm, "_custom_providers", ["my-custom-llm"])
+
+    received: Final = list(
+        _dropped_stream(
+            logging_obj,
+            _TWO_CHOICES_BOTH_FINISHED,
+            httpx.ReadError("connection dropped"),
+            custom_llm_provider="my-custom-llm",
+        )
+    )
+
+    assert _content_by_choice(received) == {0: "Hello", 1: "World"}
+
+
+def test_sync_connection_drop_with_an_unfinished_custom_provider_choice_raises(
+    logging_obj: Logging, monkeypatch: pytest.MonkeyPatch
+):
+    monkeypatch.setattr(litellm, "_custom_providers", ["my-custom-llm"])
+    received: Final[list[ModelResponseStream]] = []
+
+    with pytest.raises(MidStreamFallbackError):
+        received.extend(
+            _dropped_stream(
+                logging_obj,
+                _TWO_CHOICES_SECOND_UNFINISHED,
+                httpx.ReadError("connection dropped"),
+                custom_llm_provider="my-custom-llm",
+            )
+        )
+
+    assert 1 not in _finish_reason_by_choice(received)
+
+
+@pytest.mark.parametrize(
+    ("upstream_chunks", "unfinished_choice"),
+    [
+        ((_reset_test_chunk(content="Hel"),), 0),
+        (_TWO_CHOICES_SECOND_UNFINISHED, 1),
+        (_TWO_CHOICES_FIRST_UNFINISHED, 0),
+    ],
+    ids=["no_finish_reason", "second_choice_unfinished", "first_choice_unfinished"],
+)
+def test_sync_connection_drop_before_every_choice_finished_raises(
+    logging_obj: Logging, upstream_chunks: Sequence[ModelResponseStream], unfinished_choice: int
+):
+    received: Final[list[ModelResponseStream]] = []
+
+    with pytest.raises(MidStreamFallbackError):
+        received.extend(_dropped_stream(logging_obj, upstream_chunks, httpx.ReadError("connection dropped")))
+
+    assert unfinished_choice not in _finish_reason_by_choice(received)
+
+
+def test_sync_connection_drop_before_a_requested_choice_started_raises(logging_obj: Logging):
+    logging_obj.optional_params = {"n": 2}
+    received: Final[list[ModelResponseStream]] = []
+
+    with pytest.raises(MidStreamFallbackError):
+        received.extend(
+            _dropped_stream(
+                logging_obj,
+                (_reset_test_chunk(content="Hello"), _reset_test_chunk(finish_reason="stop")),
+                httpx.ReadError("connection dropped"),
+            )
+        )
+
+    assert _finish_reason_by_choice(received) == {0: "stop"}
 
 
 def test_openai_custom_tool_call_stream_deltas_survive_conversion(logging_obj: Logging):
