@@ -181,7 +181,7 @@ GEMINI_3_8_FLASH_TEST_CASE: Final = TranslationTestCase(
                 "text_tokens": 64,
             },
             "total_tokens": 750,
-            "cost": 0.0017504999999999999,
+            "cost": 0.0035009999999999998,
         },
     },
 )
