@@ -79,10 +79,8 @@ from litellm.responses.bridge_check import (
 from litellm.types.integrations.custom_logger import (
     CHAT_COMPLETION_AGENTIC_SURFACE,
     RESPONSES_AGENTIC_SURFACE,
-    WEBSEARCH_CONVERTED_STREAM_KEY,
     WEBSEARCH_INTERCEPTION_PREFIX,
     WEBSEARCH_PROVIDER_STREAM_OPTIONS_KEY,
-    WEBSEARCH_STREAM_OPTIONS_KEY,
     AgenticLoopPlan,
     AgenticLoopRequestPatch,
     as_converted_stream,
@@ -1320,11 +1318,7 @@ class WebSearchInterceptionLogger(CustomLogger):
             )
         ):
             verbose_logger.debug("WebSearchInterception: Converting stream=True to stream=False")
-            kwargs["stream"] = False
-            kwargs[WEBSEARCH_CONVERTED_STREAM_KEY] = True
-            if "stream_options" in kwargs:
-                kwargs[WEBSEARCH_STREAM_OPTIONS_KEY] = kwargs["stream_options"]
-                del kwargs["stream_options"]
+            return as_converted_stream(kwargs, WEBSEARCH_INTERCEPTION_PREFIX)
 
         return kwargs
 
