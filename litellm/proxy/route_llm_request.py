@@ -5,7 +5,7 @@ import math
 import re
 from collections import OrderedDict
 from collections.abc import Awaitable, Callable, Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Annotated, Any, Final, Literal, Protocol
@@ -39,6 +39,8 @@ from litellm.proxy.container_endpoints.ownership import require_container_owner_
 from litellm.proxy.openai_files_endpoints.common_utils import (
     TeamProviderDeployment,
     carries_explicit_credentials,
+    deployment_with_credentials,
+    tags_route_to_deployment,
     team_deployment_the_caller_may_use,
 )
 from litellm.router import router_arguments
@@ -1162,6 +1164,88 @@ async def _authorized_team_file_deployment(
     return await team_deployment_the_caller_may_use(llm_router, call.caller, call.custom_llm_provider)
 
 
+_CONNECTION_SETTINGS: Final = frozenset({"extra_headers", "ssl_verify"})
+_CREDENTIAL_OVERRIDES: Final = frozenset({"api_base", "api_key", "api_version"})
+_PAGE_PARAMS: Final = frozenset({"after", "limit", "order"})
+
+
+async def _video_list_deployment(
+    kwargs: Mapping[str, object], llm_router: LitellmRouter, team_id: str | None, every_team: bool
+) -> TeamProviderDeployment | None:
+    listed_by: Final = kwargs.get("model")
+    if not isinstance(listed_by, str):
+        return None
+    by_group: Final = deployment_with_credentials(llm_router, listed_by, team_id, every_team)
+    if by_group is None:
+        return None
+    by_id: Final = replace(by_group, public_model_name=listed_by)
+    by_id_kwargs: Final = (
+        {**kwargs, "enable_tag_filtering": True}
+        if _group_tag_filtering(llm_router, by_group.public_model_name) is True
+        else kwargs
+    )
+    for named, request in ((by_group, kwargs), (by_id, by_id_kwargs)):
+        if await tags_route_to_deployment(llm_router, named, request):
+            return by_group
+    from litellm.types.router import RouterErrors
+
+    raise ValueError(f"{RouterErrors.no_deployments_with_tag_routing.value}. Passed model={listed_by}")
+
+
+def _group_tag_filtering(llm_router: LitellmRouter, model_group: str) -> object:
+    return next(
+        (
+            setting
+            for row in llm_router.registry().deployments(model_group, source="all")
+            if (
+                setting := (as_str_mapping((as_str_mapping(row) or {}).get("model_info")) or {}).get(
+                    "enable_tag_filtering"
+                )
+            )
+            is not None
+        ),
+        None,
+    )
+
+
+async def _video_list_kwargs(
+    kwargs: Mapping[str, object], llm_router: LitellmRouter, team_id: str | None, every_team: bool
+) -> Mapping[str, object] | None:
+    deployment: Final = await _video_list_deployment(kwargs, llm_router, team_id, every_team)
+    if deployment is None:
+        return None
+    return _with_team_deployment_attribution(
+        {
+            **_connection_settings(deployment, llm_router),
+            **{key: value for key, value in kwargs.items() if key != "model"},
+            **deployment.credentials,
+            **{key: kwargs[key] for key in _CREDENTIAL_OVERRIDES if kwargs.get(key) is not None},
+        },
+        deployment,
+        llm_router,
+        "avideo_list",
+    )
+
+
+def _connection_settings(deployment: TeamProviderDeployment, llm_router: LitellmRouter) -> Mapping[str, object]:
+    from litellm.utils import ProviderConfigManager
+
+    listed_with: Final = llm_router.registry().deployment(deployment.deployment_id)
+    if listed_with is None:
+        return MappingProxyType({})
+    provider: Final = deployment.credentials.get("custom_llm_provider")
+    extra_settings: Final = as_str_mapping(listed_with.litellm_params.model_extra) or {}
+    custom_settings: Final[Mapping[str, object]] = (
+        {key: value for key, value in extra_settings.items() if key not in _PAGE_PARAMS}
+        if isinstance(provider, str) and ProviderConfigManager.get_custom_provider_video_config(provider) is not None
+        else {}
+    )
+    return {
+        **custom_settings,
+        **listed_with.litellm_params.model_dump(include=set(_CONNECTION_SETTINGS), exclude_none=True),
+    }
+
+
 def _with_team_deployment_attribution(
     kwargs: Mapping[str, object],
     team_deployment: TeamProviderDeployment,
@@ -1317,6 +1401,14 @@ async def _route_request_single_attempt(
         # Map generationConfig to config parameter for Google GenAI compatibility
         if "generationConfig" in data and "config" not in data:
             data["config"] = data.pop("generationConfig")
+    video_list_kwargs: Final = (
+        await _video_list_kwargs(direct_litellm_kwargs(), llm_router, team_id, is_proxy_admin_without_team)
+        if route_type == "avideo_list" and llm_router is not None
+        else None
+    )
+    if video_list_kwargs is not None:
+        return direct_litellm_endpoint()(**video_list_kwargs)
+
     request_fields: Final = _REQUEST_FIELDS.validate_python(data)
     if not is_blank_credential(request_fields.get("api_key")) or not is_blank_credential(
         request_fields.get("api_base")

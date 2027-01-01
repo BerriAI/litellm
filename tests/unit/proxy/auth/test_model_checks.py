@@ -4403,7 +4403,7 @@ def test_accessible_provider_credentials_and_nested_access_groups_expand_once() 
     from litellm import Router
     from litellm.proxy._types import UserAPIKeyAuth
     from litellm.proxy.auth.model_checks import get_complete_model_list, get_key_models, get_team_models
-    from litellm.proxy.openai_files_endpoints.common_utils import _accessible_provider_credentials
+    from litellm.proxy.openai_files_endpoints.common_utils import _accessible_provider_deployments
 
     router: Final = Router(
         model_list=[
@@ -4415,11 +4415,11 @@ def test_accessible_provider_credentials_and_nested_access_groups_expand_once() 
         ]
     )
     allowed_auth: Final = UserAPIKeyAuth(models=["model-a"], team_models=["team-group"], team_id="team-1")
-    creds: Final = _accessible_provider_credentials(router, allowed_auth, "openai")
-    assert creds is not None and creds.get("custom_llm_provider") == "openai"
+    allowed: Final = next(_accessible_provider_deployments(router, allowed_auth, "openai"), None)
+    assert allowed is not None and allowed.credentials.get("custom_llm_provider") == "openai"
 
     denied_auth: Final = UserAPIKeyAuth(models=["model-b"], team_models=["team-group"], team_id="team-1")
-    assert _accessible_provider_credentials(router, denied_auth, "openai") is None
+    assert next(_accessible_provider_deployments(router, denied_auth, "openai"), None) is None
 
     nested_groups: Final = {"outer": ["model-a"], "model-a": ["model-b"]}
     proxy_models: Final = ["model-a", "model-b"]
