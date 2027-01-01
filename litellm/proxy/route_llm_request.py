@@ -1317,6 +1317,14 @@ async def _route_request_single_attempt(
         # Map generationConfig to config parameter for Google GenAI compatibility
         if "generationConfig" in data and "config" not in data:
             data["config"] = data.pop("generationConfig")
+    if _is_a2a_agent_model(data.get("model", "")):
+        from litellm.proxy.agent_endpoints.a2a_routing import (
+            route_a2a_agent_request,
+        )
+
+        result: Final = await route_a2a_agent_request(data, route_type, user_api_key_dict=user_api_key_dict)
+        if result is not None:
+            return result
     request_fields: Final = _REQUEST_FIELDS.validate_python(data)
     if not is_blank_credential(request_fields.get("api_key")) or not is_blank_credential(
         request_fields.get("api_base")
@@ -1576,15 +1584,6 @@ async def _route_request_single_attempt(
                 except Exception:
                     # If router fails (e.g., model not found in router), fall back to direct call
                     return direct_litellm_endpoint()(**direct_litellm_kwargs())
-            elif _is_a2a_agent_model(data.get("model", "")):
-                from litellm.proxy.agent_endpoints.a2a_routing import (
-                    route_a2a_agent_request,
-                )
-
-                result: Final = await route_a2a_agent_request(data, route_type, user_api_key_dict=user_api_key_dict)
-                if result is not None:
-                    return result
-                # Fall through to raise exception below if result is None
 
     elif user_model is not None or route_type == "allm_passthrough_route":
         return direct_litellm_endpoint()(**direct_litellm_kwargs())

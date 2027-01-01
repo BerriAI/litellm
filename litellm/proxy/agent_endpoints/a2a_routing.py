@@ -21,7 +21,7 @@ from litellm.constants import A2A_CHAT_COMPLETION_BRIDGE_PROVIDERS
 from litellm.litellm_core_utils.clientside_credential_handler import blank_request_credentials_over_configured
 from litellm.litellm_core_utils.core_helpers import as_str_mapping, callable_of, require_attributes
 from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLoggingObj
-from litellm.proxy._types import LitellmUserRoles, UserAPIKeyAuth
+from litellm.proxy._types import UserAPIKeyAuth
 from litellm.proxy.agent_endpoints.databricks_oauth import (
     resolve_databricks_backend_auth,
 )
@@ -147,9 +147,6 @@ async def route_a2a_agent_request(
     from litellm.proxy.agent_endpoints.auth.agent_permission_handler import (
         AgentRequestHandler,
     )
-    from litellm.proxy.common_utils.registry_read_through import (
-        get_agent_with_read_through,
-    )
     from litellm.proxy.route_llm_request import (
         ROUTE_ENDPOINT_MAPPING,
         ProxyModelNotFoundError,
@@ -161,31 +158,20 @@ async def route_a2a_agent_request(
     if not isinstance(model_name, str) or not model_name.startswith("a2a/"):
         return None
 
-    # Extract agent name (e.g., "a2a/my-agent" -> "my-agent")
-    agent_name: Final = model_name[4:]
-
-    # Look up agent in registry
-    agent: Final = await get_agent_with_read_through(agent_name)
-    if agent is None:
-        verbose_proxy_logger.error("[A2A] Agent '%s' not found in registry", agent_name)
-        route_name = ROUTE_ENDPOINT_MAPPING.get(route_type, route_type)
-        raise ProxyModelNotFoundError(route=route_name, model_name=model_name, retryable_with_model_read_through=False)
-
-    # Verify the caller is permitted to use this agent (admins bypass the check)
-    is_admin: Final = user_api_key_dict is not None and (
-        user_api_key_dict.user_role == LitellmUserRoles.PROXY_ADMIN
-        or user_api_key_dict.user_role == LitellmUserRoles.PROXY_ADMIN.value
-    )
-    if not is_admin or agent.identity_managed:
-        is_allowed: Final = await AgentRequestHandler.is_agent_allowed(
-            agent_id=agent.agent_id,
+    try:
+        agent: Final = await AgentRequestHandler.verify_a2a_agent_access(
+            model_name=model_name,
             user_api_key_auth=user_api_key_dict,
         )
-        if not is_allowed:
-            raise HTTPException(
-                status_code=403,
-                detail=f"Agent '{agent_name}' is not allowed for your key/team. Contact proxy admin for access.",
-            )
+    except HTTPException as exc:
+        if exc.status_code == 404:
+            verbose_proxy_logger.error("[A2A] Agent '%s' not found in registry", model_name[4:])
+            route_name = ROUTE_ENDPOINT_MAPPING.get(route_type, route_type)
+            raise ProxyModelNotFoundError(
+                route=route_name, model_name=model_name, retryable_with_model_read_through=False
+            ) from exc
+        raise
+    agent_name: Final = model_name[4:]
 
     litellm_params: Final = agent.litellm_params or {}
 
