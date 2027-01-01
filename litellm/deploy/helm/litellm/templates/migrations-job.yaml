@@ -53,7 +53,7 @@ spec:
       {{- end }}
     spec:
       restartPolicy: Never
-      serviceAccountName: {{ include "litellm.migrations.serviceAccountName" . }}
+      serviceAccountName: {{ include "litellm.migrations.serviceAccountName" . | include "litellm.stringScalar" }}
       automountServiceAccountToken: {{ .Values.migrationJob.automountServiceAccountToken }}
       {{- with .Values.migrationJob.podSecurityContext }}
       securityContext:
