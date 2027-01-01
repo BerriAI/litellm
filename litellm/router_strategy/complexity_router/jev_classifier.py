@@ -35,7 +35,7 @@ if TYPE_CHECKING:
     from litellm.types.router import Deployment
 
 JevProbability: TypeAlias = Annotated[float, Field(ge=0.0, le=1.0)]
-ClassifierProvider: TypeAlias = Literal["typesafe", "laya", "bespoke", "databricks"]
+ClassifierProvider: TypeAlias = Literal["typesafe", "laya", "bespoke", "databricks", "bivia"]
 DEFAULT_JEV_INSTRUCTIONS: Final = _DEFAULT_JEV_INSTRUCTIONS
 _WITHOUT_MODEL: Final = MappingProxyType({"model": True})
 
@@ -212,6 +212,7 @@ class JevUsage(LiteLLMBaseModel):
 
     input_tokens: int = Field(default=0, ge=0, strict=True)
     output_tokens: int = Field(default=0, ge=0, strict=True)
+    billable_tokens: int | None = Field(default=None, ge=0, strict=True)
 
 
 class JevSystemOneResponse(LiteLLMBaseModel):
@@ -330,7 +331,7 @@ class HttpJevClassifierClient:
     def _request_url(self, model: str) -> str:
         if self._provider == "databricks":
             return DATABRICKS_DECISIONS_CONFIG.get_complete_url(self._api_base, model)
-        return f"{self._api_base}/v1/systemone"
+        return f"{self._api_base.rstrip('/').removesuffix('/v1')}/v1/systemone"
 
     def _normalized_body(self, body: Mapping[str, object], requested_model: str) -> Mapping[str, object]:
         match self._provider:
@@ -338,7 +339,7 @@ class HttpJevClassifierClient:
                 return MappingProxyType({**body, "model": laya_response_model(body, requested_model)})
             case "databricks":
                 return DATABRICKS_DECISIONS_CONFIG.classifier_response(body, requested_model)
-            case "typesafe" | "bespoke":
+            case "typesafe" | "bespoke" | "bivia":
                 return body
 
     def _log_response(
@@ -461,4 +462,9 @@ def jev_classifier_cost(
         )
     except ValidationError:
         return None
-    return usage.input_tokens * pricing.input_cost_per_token + usage.output_tokens * pricing.output_cost_per_token
+    billed_input_tokens: Final = (
+        usage.billable_tokens
+        if provider == "bivia" and usage.billable_tokens is not None
+        else usage.input_tokens
+    )
+    return billed_input_tokens * pricing.input_cost_per_token + usage.output_tokens * pricing.output_cost_per_token

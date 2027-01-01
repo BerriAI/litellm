@@ -737,6 +737,7 @@ def normalize_classifier_config_aliases(config: Mapping[str, object]) -> Mapping
 _ENVIRONMENT_KEY_SCOPE: Final = MappingProxyType(
     {
         "jev": "TYPESAFE_API_KEY is only sent to TYPESAFE_API_BASE or https://api.typesafe.ai",
+        "bivia": "A8_API_KEY or BIVIA_API_KEY is only sent to BIVIA_API_BASE or https://api.articul8.ai/bivia",
         "databricks": "DATABRICKS_API_KEY or DATABRICKS_TOKEN is only sent to DATABRICKS_API_BASE",
     }
 )
@@ -746,7 +747,7 @@ class OpenSourceClassifierConfig(LiteLLMBaseModel):
     model_config = ConfigDict(extra="forbid", frozen=True)
 
     deployment_name: str | None = Field(default=None, min_length=1)
-    provider: Literal["jev", "laya", "bespoke", "databricks"] = "jev"
+    provider: Literal["jev", "laya", "bespoke", "databricks", "bivia"] = "jev"
     model: str = "jev-latest"
     api_key: str | None = Field(default=None, description="Provider API key; optional for self-hosted providers")
     api_base: str | None = Field(
@@ -809,6 +810,8 @@ class OpenSourceClassifierConfig(LiteLLMBaseModel):
                     f"{DATABRICKS_AI_DECIDE_MODEL!r} or a serving endpoint name, e.g. databricks-openjev-qwen35-4b"
                 )
             _ = validate_databricks_decisions_model(self.model)
+        if self.provider == "bivia" and "model" not in self.model_fields_set:
+            object.__setattr__(self, "model", "dec-1")
         if self.api_base is not None and self.api_key is None:
             raise ValueError(
                 "opensource_classifier_config.api_base requires opensource_classifier_config.api_key: "
@@ -829,7 +832,7 @@ CLASSIFIER_FALLBACK_DEFAULT_MODEL_REQUIRED: Final = (
 
 @dataclass(frozen=True, slots=True)
 class OpenSourceClassifierConnection:
-    provider: Literal["jev", "laya", "bespoke", "databricks"]
+    provider: Literal["jev", "laya", "bespoke", "databricks", "bivia"]
     api_base: str
     api_key: str | None = dataclasses.field(repr=False)
 
@@ -862,6 +865,26 @@ def resolve_open_source_classifier_connection(
         except ValueError as exc:
             return OpenSourceClassifierConnectionError(str(exc))
         return OpenSourceClassifierConnection("databricks", databricks.api_base, databricks.api_key)
+    if config.provider == "bivia":
+        bivia_api_key: Final = (
+            get_secret_str(config.api_key)
+            if config.api_key is not None and config.api_key.startswith("os.environ/")
+            else config.api_key or get_secret_str("A8_API_KEY") or get_secret_str("BIVIA_API_KEY")
+        )
+        if not bivia_api_key or not bivia_api_key.strip():
+            return OpenSourceClassifierConnectionError(
+                "opensource_classifier_config.api_key, A8_API_KEY, or BIVIA_API_KEY is required for provider 'bivia'"
+            )
+        bivia_api_base: Final = (
+            get_secret_str(config.api_base)
+            if config.api_base is not None and config.api_base.startswith("os.environ/")
+            else config.api_base or get_secret_str("BIVIA_API_BASE") or "https://api.articul8.ai/bivia"
+        )
+        if not bivia_api_base or not bivia_api_base.strip():
+            return OpenSourceClassifierConnectionError(
+                "opensource_classifier_config.api_base must resolve to a non-empty value"
+            )
+        return OpenSourceClassifierConnection("bivia", bivia_api_base, bivia_api_key)
     api_key: Final = (
         get_secret_str(config.api_key)
         if config.api_key is not None and config.api_key.startswith("os.environ/")
