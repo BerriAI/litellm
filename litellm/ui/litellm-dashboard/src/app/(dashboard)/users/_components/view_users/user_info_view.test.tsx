@@ -82,6 +82,14 @@ vi.mock("@/app/(dashboard)/hooks/mcpServers/useMCPToolsets", () => ({
   useMCPToolsets: () => ({ data: [], isLoading: false }),
 }));
 
+const storeUpdates = () =>
+  mockUserUpdateUserCall.mockImplementation(async (_token: string, { object_permission, ...columns }) => {
+    const stored = await mockUserGetInfoV2();
+    const permission = { ...stored.object_permission, ...object_permission };
+    mockUserGetInfoV2.mockResolvedValue({ ...stored, ...columns, object_permission: permission });
+    return {};
+  });
+
 describe("UserInfoView", () => {
   const defaultProps = {
     userId: "user-123",
@@ -109,7 +117,7 @@ describe("UserInfoView", () => {
     ]);
     mockTeamMemberAddCall.mockResolvedValue({});
     mockTeamMemberDeleteCall.mockResolvedValue({});
-    mockUserUpdateUserCall.mockResolvedValue({});
+    storeUpdates();
     mockFetchMCPServers.mockResolvedValue([MCP_SERVER]);
     mockListMCPTools.mockResolvedValue({ tools: [{ name: "list_issues", description: "List issues" }] });
   });
@@ -391,32 +399,15 @@ describe("UserInfoView", () => {
       expect(await screen.findByText("list_issues")).toBeInTheDocument();
     });
 
-    it("should nest MCP entitlements under object_permission when an admin saves", async () => {
-      const user = userEvent.setup();
+    it("leaves the MCP grants out of an edit that did not touch them", async () => {
       render(<UserInfoView {...defaultProps} userRole="proxy_admin" initialTab={1} startInEditMode />);
 
-      const saveButton = await screen.findByText("Save Changes");
-      await user.click(saveButton);
+      fireEvent.change(await screen.findByLabelText("User Alias"), { target: { value: "New" } });
+      await userEvent.click(screen.getByText("Save Changes"));
 
-      await waitFor(() => {
-        expect(mockUserUpdateUserCall).toHaveBeenCalledTimes(1);
-      });
-
-      const [token, payload, roleArg] = mockUserUpdateUserCall.mock.calls[0];
-      expect(token).toBe("test-token");
-      expect(roleArg).toBeNull();
-      expect(payload.user_id).toBe("user-123");
-      const expectedObjectPermission = {
-        mcp_servers: ["srv-1"],
-        mcp_access_groups: ["dev-group"],
-        mcp_toolsets: [],
-        mcp_tool_permissions: { "srv-1": ["list_issues"] },
-        skills: [],
-      };
-      expect(payload.object_permission).toEqual(expectedObjectPermission);
-      expect(payload).not.toHaveProperty("mcp_servers_and_groups");
-      expect(payload).not.toHaveProperty("mcp_tool_permissions");
-      expect(payload).not.toHaveProperty("mcp_servers");
+      await waitFor(() => expect(mockUserUpdateUserCall).toHaveBeenCalledTimes(1));
+      const sent = { user_id: "user-123", user_alias: "New" };
+      expect(mockUserUpdateUserCall).toHaveBeenCalledWith("test-token", sent, null);
     });
 
     it("should send tool selections made in the edit form", async () => {
@@ -442,45 +433,10 @@ describe("UserInfoView", () => {
       expect(payload.object_permission.mcp_tool_permissions).toEqual({ "srv-1": [] });
     });
 
-    it("should preserve every tool allowlist when the granted servers are unchanged", async () => {
-      const user = userEvent.setup();
-      mockUserGetInfoV2.mockResolvedValue({
-        ...MOCK_USER_DATA,
-        object_permission: {
-          mcp_servers: ["srv-1"],
-          mcp_access_groups: ["group-a"],
-          mcp_tool_permissions: { "srv-1": ["list_issues"], "srv-via-group": ["read_only"] },
-        },
-      });
-      render(<UserInfoView {...defaultProps} userRole="proxy_admin" initialTab={1} startInEditMode />);
-
-      const saveButton = await screen.findByText("Save Changes");
-      await user.click(saveButton);
-
-      await waitFor(() => {
-        expect(mockUserUpdateUserCall).toHaveBeenCalledTimes(1);
-      });
-
-      const [, payload] = mockUserUpdateUserCall.mock.calls[0];
-      expect(payload.object_permission.mcp_tool_permissions).toEqual({
-        "srv-1": ["list_issues"],
-        "srv-via-group": ["read_only"],
-      });
-    });
-
-    it("should not send object_permission for a non-admin editor", async () => {
-      const user = userEvent.setup();
+    it("should not offer MCP permissions to a non-admin editor", async () => {
       render(<UserInfoView {...defaultProps} userRole="Internal User" initialTab={1} startInEditMode />);
 
-      const saveButton = await screen.findByText("Save Changes");
-      await user.click(saveButton);
-
-      await waitFor(() => {
-        expect(mockUserUpdateUserCall).toHaveBeenCalledTimes(1);
-      });
-
-      const [, payload] = mockUserUpdateUserCall.mock.calls[0];
-      expect(payload).not.toHaveProperty("object_permission");
+      await screen.findByText("Save Changes");
       expect(screen.queryByText("MCP Servers / Access Groups")).not.toBeInTheDocument();
     });
   });

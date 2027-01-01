@@ -37,7 +37,8 @@ import {
 import { availableRoleDisplayLabel, hasProxyWideSpendView, rolesWithWriteAccess } from "@/utils/roles";
 import { teamDetailHref } from "@/utils/entityLinks";
 import { BadgeLink } from "@/components/shared/BadgeLink";
-import { UserEditView } from "../user_edit_view";
+import { UserEditForm } from "../UserEditForm";
+import type { UserPatch } from "../userForm";
 import OnboardingModal, { InvitationLink } from "@/components/onboarding_link";
 import { copyToClipboard as utilCopyToClipboard } from "@/utils/dataUtils";
 import { ArrowLeft, CheckIcon, CopyIcon, Plus, RefreshCw, Trash2 } from "lucide-react";
@@ -50,9 +51,6 @@ import { UserRolesSection } from "./UserRolesSection";
 import DeleteResourceModal from "@/components/common_components/DeleteResourceModal";
 import useAuthorized from "@/app/(dashboard)/hooks/useAuthorized";
 import MCPServerPermissions from "@/components/permissions/MCPServerPermissions";
-import { useMCPServers } from "@/app/(dashboard)/hooks/mcpServers/useMCPServers";
-import { useMCPToolsets } from "@/app/(dashboard)/hooks/mcpServers/useMCPToolsets";
-import { extractMcpEntitlement } from "@/components/mcp_server_management/mcpEntitlement";
 import { Dialog, DialogContent, DialogHeader, DialogTitle } from "@/components/ui/dialog";
 import ScopedSavingsTab from "@/components/shared/ScopedSavingsTab";
 import { AutoRouterUsageView } from "@/app/(dashboard)/cost-optimization/_components/AutoRouterBenchmarksTab";
@@ -82,33 +80,6 @@ interface TeamOption {
   team_id: string;
   team_alias: string;
 }
-
-const shouldRefetchUser = (user: UserInfoV2Response, changes: Record<string, unknown>) =>
-  user.rollover_max_budget != null ||
-  changes.rollover_max_budget !== undefined ||
-  changes.max_parallel_requests !== undefined;
-
-const mergeUpdatedUserData = (
-  userData: UserInfoV2Response,
-  formValues: Partial<UserInfoV2Response>,
-  objectPermission: Record<string, unknown> | null,
-): UserInfoV2Response => ({
-  ...userData,
-  user_email: formValues.user_email ?? userData.user_email,
-  user_alias: formValues.user_alias ?? userData.user_alias,
-  user_role: formValues.user_role ?? userData.user_role,
-  models: formValues.models ?? userData.models,
-  max_budget: formValues.max_budget === undefined ? userData.max_budget : formValues.max_budget,
-  tpm_limit: formValues.tpm_limit === undefined ? userData.tpm_limit : formValues.tpm_limit,
-  rpm_limit: formValues.rpm_limit === undefined ? userData.rpm_limit : formValues.rpm_limit,
-  budget_duration: formValues.budget_duration === undefined ? userData.budget_duration : formValues.budget_duration,
-  budget_limits: formValues.budget_limits === undefined ? userData.budget_limits : formValues.budget_limits,
-  metadata: formValues.metadata ?? userData.metadata,
-  model_max_budget: formValues.model_max_budget ?? userData.model_max_budget,
-  object_permission: objectPermission
-    ? { ...userData.object_permission, ...objectPermission }
-    : userData.object_permission,
-});
 
 export default function UserInfoView({
   userId,
@@ -155,8 +126,6 @@ export default function UserInfoView({
   const { field: teamIdField } = useController({ control: addTeamForm.control, name: "team_id" });
   const { field: roleField } = useController({ control: addTeamForm.control, name: "role" });
   const selectedTeamId = teamIdField.value;
-  const { data: allMcpServers = [] } = useMCPServers();
-  const { data: allMcpToolsets = [] } = useMCPToolsets();
 
   React.useEffect(() => {
     setBaseUrl(getProxyBaseUrl());
@@ -348,39 +317,17 @@ export default function UserInfoView({
     setIsDeleteModalOpen(false);
   };
 
-  const handleUserUpdate = async (formValues: Record<string, any>) => {
-    try {
-      if (!accessToken || !userData) return;
+  const saveUser = async (changes: UserPatch) => {
+    if (!accessToken) throw new Error(t("users.userInfo.toasts.accessTokenMissing"));
+    await userUpdateUserCall(accessToken, { user_id: userId, ...changes }, null);
+    const stored = await userGetInfoV2(accessToken, userId);
+    setUserData(stored);
+    return stored;
+  };
 
-      const mcpEntitlement = extractMcpEntitlement(formValues, allMcpServers, allMcpToolsets);
-      const skills: string[] | undefined = formValues.skills;
-      const objectPermission =
-        mcpEntitlement || skills !== undefined ? { ...mcpEntitlement, ...(skills !== undefined && { skills }) } : null;
-      const userFields = Object.fromEntries(
-        Object.entries(formValues).filter(
-          ([field]) => field !== "mcp_servers_and_groups" && field !== "mcp_tool_permissions" && field !== "skills",
-        ),
-      );
-
-      await userUpdateUserCall(
-        accessToken,
-        objectPermission ? { ...userFields, object_permission: objectPermission } : userFields,
-        null,
-      );
-
-      // Update local state with new values
-      if (shouldRefetchUser(userData, formValues)) {
-        setUserData(await userGetInfoV2(accessToken, userData.user_id));
-      } else {
-        setUserData(mergeUpdatedUserData(userData, formValues, objectPermission));
-      }
-
-      toast.success(t("users.userInfo.toasts.updated"));
-      setIsEditing(false);
-    } catch (error) {
-      console.error("Error updating user:", error);
-      toast.fromError(t("users.userInfo.toasts.updateFailed"));
-    }
+  const handleUserSaved = () => {
+    toast.success(t("users.userInfo.toasts.updated"));
+    setIsEditing(false);
   };
 
   if (isLoading) {
@@ -420,29 +367,6 @@ export default function UserInfoView({
   const unknownTimestamp = t("users.userInfo.details.unknown");
   const unlimited = t("users.userInfo.unlimited");
   const teamPickerPlaceholder = t("users.userInfo.addTeamDialog.teamPlaceholder");
-
-  // Build a legacy-compatible shape for UserEditView
-  const userDataForEdit = {
-    user_id: userData.user_id,
-    user_info: {
-      user_email: userData.user_email,
-      user_alias: userData.user_alias,
-      user_role: userData.user_role,
-      models: userData.models,
-      max_budget: userData.max_budget,
-      rollover_max_budget: userData.rollover_max_budget,
-      tpm_limit: userData.tpm_limit,
-      rpm_limit: userData.rpm_limit,
-      max_parallel_requests: userData.max_parallel_requests,
-      budget_duration: userData.budget_duration,
-      budget_limits: userData.budget_limits,
-      metadata: userData.metadata,
-      // Without these the per-model budget editor mounts empty and a save
-      // replaces the user's existing budgets with whatever was typed.
-      model_max_budget: userData.model_max_budget,
-      model_max_budget_usage: userData.model_max_budget_usage,
-    },
-  };
 
   const roleId = userData.user_role;
   const copyUserIdButtonClass = `left-2 z-raised transition-all duration-200 ${
@@ -646,17 +570,16 @@ export default function UserInfoView({
             </div>
 
             {isEditing && userData ? (
-              <UserEditView
-                userData={userDataForEdit}
+              <UserEditForm
+                key={userData.user_id}
+                user={userData}
+                save={saveUser}
+                onSaved={handleUserSaved}
                 onCancel={() => setIsEditing(false)}
-                onSubmit={handleUserUpdate}
-                teams={teamDetails}
                 accessToken={accessToken}
-                userID={userId}
                 userRole={userRole}
                 userModels={userModels}
                 possibleUIRoles={possibleUIRoles}
-                objectPermission={userData.object_permission}
                 premiumUser={premiumUser === true}
               />
             ) : (

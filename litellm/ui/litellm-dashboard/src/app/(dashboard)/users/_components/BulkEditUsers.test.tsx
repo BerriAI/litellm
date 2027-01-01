@@ -10,8 +10,8 @@ vi.mock("@/components/networking", () => ({
   teamBulkMemberAddCall: vi.fn(),
 }));
 
-vi.mock("./user_edit_view", () => ({
-  UserEditView: ({ onSubmit, onCancel }: { onSubmit: (values: any) => void; onCancel: () => void }) => (
+vi.mock("./BulkUserEditForm", () => ({
+  BulkUserEditForm: ({ onSubmit, onCancel }: { onSubmit: (values: any) => void; onCancel: () => void }) => (
     <div data-testid="user-edit-view">
       <button onClick={() => onSubmit({ user_role: "admin", max_budget: 100 })}>Submit</button>
       <button onClick={() => onSubmit({ max_budget: 100, budget_duration: null })}>Submit with unset duration</button>
@@ -172,7 +172,7 @@ describe("BulkEditUserModal", () => {
     expect(screen.getByPlaceholderText("Max budget per user in team")).toBeInTheDocument();
   });
 
-  it("should render UserEditView component", () => {
+  it("should render BulkUserEditForm component", () => {
     renderWithProviders(<BulkEditUserModal {...defaultProps} />);
 
     expect(screen.getByTestId("user-edit-view")).toBeInTheDocument();
