@@ -4209,6 +4209,11 @@ fn a_request_content_policy_list_can_take_over_a_stream(config: RouterConfig) {
 #[case::the_defaults(json!({"default_fallbacks": ["backup"]}), false, true)]
 #[case::only_a_general_list(json!({"fallbacks": [{"primary": ["backup"]}]}), false, false)]
 #[case::fallbacks_disabled(json!({"content_policy_fallbacks": [{"primary": ["backup"]}]}), true, false)]
+#[case::no_fallback_hops_left(
+    json!({"content_policy_fallbacks": [{"primary": ["backup"]}], "max_fallbacks": 0}),
+    false,
+    false
+)]
 fn a_filtered_stream_falls_back_only_where_a_filtered_response_would(
     config: RouterConfig,
     #[case] settings: serde_json::Value,

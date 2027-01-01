@@ -1189,27 +1189,26 @@ def _content_filter_stream_error(attempt: StreamAttempt, llm_provider: str) -> M
     )
 
 
-def _raise_if_filtered_before_output(
-    taken: _FirstChunk[_RestT], attempt: StreamAttempt, model_response: CustomStreamWrapper
-) -> _FirstChunk[_RestT]:
-    if _chat_chunk_is_content_filtered(taken.chunk) and not _chat_chunk_is_output(taken.chunk):
-        raise _content_filter_stream_error(attempt, model_response.custom_llm_provider or "")
-    return taken
+def _is_filtered_before_output(chunk: object) -> bool:
+    return _chat_chunk_is_content_filtered(chunk) and not _chat_chunk_is_output(chunk)
 
 
 async def _achat_chunks(
     attempt: StreamAttempt, model_response: CustomStreamWrapper, first_chunk: _FirstChunk[AsyncIterator[object]]
 ) -> AsyncIterator[object]:
     """The attempt's chunks. Where a fallback would answer a content-filtered response, the chunks before the
-    first output are held, so a stream the provider filters before any output fails over as that response does."""
+    first output are held, so a stream the provider filters before any output fails over as that response does.
+    The filtered stream is read to its end first, so the blocked attempt's usage is still logged."""
     chunks: Final = _achunks_with_first(model_response, first_chunk)
     if not attempt.content_filter_fallback_available():
         async for item in chunks:
             yield item
         return
-    taken: Final = _raise_if_filtered_before_output(
-        await _aread_until(chunks, _chat_chunk_ends_preamble), attempt, model_response
-    )
+    taken: Final = await _aread_until(chunks, _chat_chunk_ends_preamble)
+    if _is_filtered_before_output(taken.chunk):
+        async for _ in taken.rest:
+            pass
+        raise _content_filter_stream_error(attempt, model_response.custom_llm_provider or "")
     async for item in _achunks_with_first(model_response, taken):
         yield item
 
@@ -1221,9 +1220,11 @@ def _chat_chunks(
     if not attempt.content_filter_fallback_available():
         yield from chunks
         return
-    taken: Final = _raise_if_filtered_before_output(
-        _read_until(chunks, _chat_chunk_ends_preamble), attempt, model_response
-    )
+    taken: Final = _read_until(chunks, _chat_chunk_ends_preamble)
+    if _is_filtered_before_output(taken.chunk):
+        for _ in taken.rest:
+            pass
+        raise _content_filter_stream_error(attempt, model_response.custom_llm_provider or "")
     yield from _chunks_with_first(model_response, taken)
 
 

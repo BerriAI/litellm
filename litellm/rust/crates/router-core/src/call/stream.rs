@@ -938,9 +938,17 @@ fn content_filter_fallback_available(
     }
     let lists = Lists::of(snapshot, request);
     let lookup = origin.lookup(snapshot, request);
-    match content_policy_targets(&lists, &lookup) {
-        Some(chain) => origin.has_unattempted(request, chain),
-        None => has_default_fallbacks(snapshot),
+    match lists.content_policy {
+        Some(list) => list
+            .lookup_groups(&lookup, &lists.keys)
+            .is_some_and(|chain| chain_is_runnable(snapshot, request, origin, chain)),
+        None => {
+            has_default_fallbacks(snapshot)
+                && origin.depth
+                    < request
+                        .max_fallbacks
+                        .unwrap_or(snapshot.settings.max_fallbacks)
+        }
     }
 }
 
