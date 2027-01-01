@@ -274,6 +274,9 @@ class StreamAttempt:
     def refusal_fallback_available(self) -> bool:
         return self.policy().get("refusal_fallback") is True
 
+    def content_filter_fallback_available(self) -> bool:
+        return self.policy().get("content_filter_fallback") is True
+
     def retry_budget(self, trigger: BaseException) -> tuple[int, bool]:
         policy: Final = self.policy(trigger)
         budget: Final = policy.get("retry_budget")
@@ -740,6 +743,18 @@ def _chat_chunk_is_output(chunk: object) -> bool:
     )
 
 
+def _chat_chunk_is_content_filtered(chunk: object) -> bool:
+    """Whether the chunk ends the first choice the way ``_Driver._blocked`` reads a whole response."""
+    return any(
+        getattr(choice, "index", None) == 0 and getattr(choice, "finish_reason", None) == "content_filter"
+        for choice in _chunk_choices(chunk)
+    )
+
+
+def _chat_chunk_ends_preamble(chunk: object) -> bool:
+    return _chat_chunk_is_output(chunk) or _chat_chunk_is_content_filtered(chunk)
+
+
 def _is_visible_or_signed_reasoning_detail(detail: object) -> bool:
     fields: Final = as_str_mapping(detail)
     return fields is not None and bool(fields.get("text") or fields.get("summary") or fields.get("signature"))
@@ -1162,6 +1177,60 @@ def _context_window_stream_fallback_error(
     ):
         raise error.original_exception
     return error
+
+
+def _content_filter_stream_error(attempt: StreamAttempt, llm_provider: str) -> MidStreamFallbackError:
+    return _stream_pre_content_error(
+        litellm_exceptions.ContentPolicyViolationError(
+            message="Response output was blocked.", model=attempt.group, llm_provider=llm_provider
+        ),
+        attempt.group,
+        llm_provider,
+    )
+
+
+def _raise_if_filtered_before_output(
+    taken: _FirstChunk[_RestT], attempt: StreamAttempt, model_response: CustomStreamWrapper
+) -> _FirstChunk[_RestT]:
+    if _chat_chunk_is_content_filtered(taken.chunk) and not _chat_chunk_is_output(taken.chunk):
+        raise _content_filter_stream_error(attempt, model_response.custom_llm_provider or "")
+    return taken
+
+
+async def _achat_chunks(
+    attempt: StreamAttempt, model_response: CustomStreamWrapper, first_chunk: _FirstChunk[AsyncIterator[object]]
+) -> AsyncIterator[object]:
+    """The attempt's chunks. Where a fallback would answer a content-filtered response, the chunks before the
+    first output are held, so a stream the provider filters before any output fails over as that response does."""
+    chunks: Final = _achunks_with_first(model_response, first_chunk)
+    if not attempt.content_filter_fallback_available():
+        async for item in chunks:
+            yield item
+        return
+    taken: Final = _raise_if_filtered_before_output(
+        await _aread_until(chunks, _chat_chunk_ends_preamble), attempt, model_response
+    )
+    async for item in _achunks_with_first(model_response, taken):
+        yield item
+
+
+def _chat_chunks(
+    attempt: StreamAttempt, model_response: CustomStreamWrapper, first_chunk: _FirstChunk[Iterator[object]]
+) -> Iterator[object]:
+    chunks: Final = _chunks_with_first(model_response, first_chunk)
+    if not attempt.content_filter_fallback_available():
+        yield from chunks
+        return
+    taken: Final = _raise_if_filtered_before_output(
+        _read_until(chunks, _chat_chunk_ends_preamble), attempt, model_response
+    )
+    yield from _chunks_with_first(model_response, taken)
+
+
+_ERRORS_WITH_THEIR_OWN_FALLBACK_LIST: Final = (
+    litellm_exceptions.ContextWindowExceededError,
+    litellm_exceptions.ContentPolicyViolationError,
+)
 
 
 def _is_context_window(error: "MidStreamFallbackError | litellm_exceptions.ContextWindowExceededError") -> bool:
@@ -1753,7 +1822,7 @@ def wrap_chat_stream(  # noqa: C901  # one function per Python wrapper it ports
         try:
             async for item in _areported(
                 attempt,
-                _achunks_with_first(model_response, first_chunk),
+                _achat_chunks(attempt, model_response, first_chunk),
                 _chat_total_tokens,
                 cache_read_tokens=_chat_cache_read_tokens,
             ):
@@ -1782,7 +1851,7 @@ def wrap_chat_stream(  # noqa: C901  # one function per Python wrapper it ports
             cut_deployment_id: Final = (get_hidden_params(model_response) or {}).get("model_id")
             if committed and not _mid_stream_continuation_eligible(attempt, e, cut_deployment_id):
                 _raise_original_mid_stream_error(e)
-            trigger: Final = _fallback_trigger(e, (litellm_exceptions.ContextWindowExceededError,))
+            trigger: Final = _fallback_trigger(e, _ERRORS_WITH_THEIR_OWN_FALLBACK_LIST)
             try:
                 continuation: Final = await _chat_continuation(attempt, e, model_response) if committed else None
                 fallback_response = await attempt.fallback(  # rebind-ok: rebound as the stream advances
@@ -1861,7 +1930,7 @@ def wrap_chat_stream_sync(
     def stream_with_fallbacks() -> Generator[object, None, None]:
         fallback_response: object = None  # rebind-ok: tracked for cleanup
         try:
-            yield from _reported(attempt, _chunks_with_first(model_response, first_chunk))
+            yield from _reported(attempt, _chat_chunks(attempt, model_response, first_chunk))
             _adopt_final_response_cost(wrapper_ref, model_response)
         except (MidStreamFallbackError, litellm_exceptions.ContextWindowExceededError) as stream_error:
             e: Final = (
@@ -1881,7 +1950,7 @@ def wrap_chat_stream_sync(
                 and (e.generated_content or _stream_chunks_have_generated_content(model_response.chunks))
             ):
                 _raise_original_mid_stream_error(e)
-            trigger: Final = _fallback_trigger(e, (litellm_exceptions.ContextWindowExceededError,))
+            trigger: Final = _fallback_trigger(e, _ERRORS_WITH_THEIR_OWN_FALLBACK_LIST)
             skipped_for_total_timeout: Final = attempt.total_timeout_spent()
             try:
                 close_model_response()
