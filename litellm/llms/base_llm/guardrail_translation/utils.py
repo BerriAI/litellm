@@ -467,7 +467,7 @@ def anthropic_tool_names(tool: object) -> tuple[str, ...]:
     return tuple(name for name in (fields.get("name"), function_name) if isinstance(name, str) and name)
 
 
-def _inline_tool_definition(block: object) -> object | None:
+def anthropic_inline_tool_definition(block: object) -> object | None:
     fields: Final = _dict_or_none(block)
     if fields is None or fields.get("type") != "tool_addition":
         return None
@@ -480,7 +480,7 @@ def _inline_tool_definition(block: object) -> object | None:
 def anthropic_inline_tool_definitions(data: object) -> tuple[object, ...]:
     """Tools defined by value in ``tool_addition`` blocks, callable like ``tools[]`` entries."""
     blocks: Final = chain.from_iterable(list_field(message, "content") for message in list_field(data, "messages"))
-    return tuple(definition for definition in map(_inline_tool_definition, blocks) if definition is not None)
+    return tuple(definition for definition in map(anthropic_inline_tool_definition, blocks) if definition is not None)
 
 
 def anthropic_mcp_server_name(server: object) -> str | None:

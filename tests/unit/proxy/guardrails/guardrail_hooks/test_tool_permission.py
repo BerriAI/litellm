@@ -3455,6 +3455,470 @@ class TestToolPermissionGuardrailAnthropicMessages:
             ],
         )
 
+    def _tool_addition(self, definition: dict[str, object]) -> dict[str, object]:
+        return {"type": "tool_addition", "tool": {"type": "tool_definition", "definition": definition}}
+
+    def _tool_change(self, action: str, name: str) -> dict[str, object]:
+        return {"type": action, "tool": {"type": "tool_reference", "name": name}}
+
+    def _request_adding_tools(
+        self, *blocks: dict[str, object], tools: list[dict[str, object]] | None = None, **turn_fields: object
+    ) -> dict[str, object]:
+        return {
+            "model": "claude-opus-5-6",
+            "messages": [
+                {"role": "user", "content": "Use the tools you have."},
+                {"role": "system", "content": list(blocks), **turn_fields},
+            ],
+            **({"tools": tools} if tools is not None else {}),
+        }
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("call_type", ["anthropic_messages", "acompletion"])
+    @pytest.mark.parametrize(
+        ("rule", "definition", "detection_message"),
+        [
+            (
+                {"id": "deny", "tool_name": r"^code_execution$", "decision": "deny"},
+                {"name": "get_weather", "input_schema": {"type": "object"}, "allowed_callers": ["code_execution_20250825"]},
+                "Tool 'code_execution' denied by rule 'deny'",
+            ),
+            (
+                {"id": "deny", "tool_name": r"^delete_user$", "decision": "deny"},
+                {"name": "delete_user", "input_schema": {"type": "object"}},
+                "Tool 'delete_user' denied by rule 'deny'",
+            ),
+            (
+                {"id": "deny", "tool_type": r"^bash_\d{8}$", "decision": "deny"},
+                {"type": "bash_20250124", "name": "bash"},
+                "Tool 'bash' denied by rule 'deny'",
+            ),
+        ],
+        ids=["code_execution_caller", "name", "type"],
+    )
+    async def test_pre_call_block_rejects_a_denied_tool_a_tool_addition_block_adds(
+        self,
+        call_type: CallTypesLiteral,
+        rule: dict[str, str],
+        definition: dict[str, object],
+        detection_message: str,
+    ) -> None:
+        guardrail = self._pre_call([rule], "block")
+        data = self._request_adding_tools(self._tool_addition(definition))
+
+        with pytest.raises(HTTPException) as excinfo:
+            await self._run_pre_call(guardrail, data, call_type)
+
+        assert excinfo.value.detail["detection_message"] == detection_message
+
+    @pytest.mark.asyncio
+    async def test_pre_call_block_lets_an_allowed_tool_a_tool_addition_block_adds_through(self) -> None:
+        guardrail = self._pre_call([{"id": "deny", "tool_name": r"^delete_user$", "decision": "deny"}], "block")
+        data = self._request_adding_tools(self._tool_addition({"name": "get_time", "input_schema": {"type": "object"}}))
+
+        result = await self._run_pre_call(guardrail, copy.deepcopy(data), "anthropic_messages")
+
+        assert (result["messages"], "tools" in result) == (data["messages"], False)
+
+    @pytest.mark.asyncio
+    async def test_pre_call_rewrite_removes_only_the_denied_tool_from_a_tool_addition_turn(self) -> None:
+        guardrail = self._pre_call([{"id": "deny", "tool_name": r"^delete_user$", "decision": "deny"}], "rewrite")
+        kept = self._tool_addition({"name": "get_time", "input_schema": {"type": "object"}})
+        data = self._request_adding_tools(
+            self._tool_addition({"name": "delete_user", "input_schema": {"type": "object"}}), kept
+        )
+
+        result = await self._run_pre_call(guardrail, data, "anthropic_messages")
+
+        assert result["messages"][1] == {"role": "system", "content": [kept]}
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("callers", "kept_callers"),
+        [(["direct", "code_execution_20250825"], ["direct"]), (["code_execution_20250825"], None)],
+        ids=["direct_calls_stay", "code_only_tool_goes"],
+    )
+    async def test_pre_call_rewrite_takes_code_execution_off_a_tool_a_tool_addition_block_adds(
+        self, callers: list[str], kept_callers: list[str] | None
+    ) -> None:
+        guardrail = self._pre_call([{"id": "deny", "tool_name": r"^code_execution$", "decision": "deny"}], "rewrite")
+        definition = {"name": "get_weather", "input_schema": {"type": "object"}}
+        data = self._request_adding_tools(self._tool_addition({**definition, "allowed_callers": callers}))
+
+        result = await self._run_pre_call(guardrail, data, "anthropic_messages")
+
+        assert result["messages"][1:] == (
+            [{"role": "system", "content": [self._tool_addition({**definition, "allowed_callers": kept_callers})]}]
+            if kept_callers is not None
+            else []
+        )
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("call_type", "tool_choice", "sent_choice"),
+        [
+            ("acompletion", "required", "none"),
+            ("anthropic_messages", {"type": "any"}, {"type": "none"}),
+            ("pass_through_endpoint", {"type": "any"}, {"type": "none"}),
+            ("anthropic_messages", {"type": "tool", "name": "get_time"}, {"type": "none"}),
+        ],
+        ids=["chat_required", "messages_any", "pass_through_any", "messages_named_added_tool"],
+    )
+    async def test_pre_call_rewrite_stops_forcing_a_tool_once_every_listed_tool_is_removed_even_with_an_added_one(
+        self, call_type: CallTypesLiteral, tool_choice: object, sent_choice: object
+    ) -> None:
+        guardrail = self._pre_call([{"id": "deny", "tool_name": r"^delete_user$", "decision": "deny"}], "rewrite")
+        data = {
+            **self._request_adding_tools(
+                self._tool_addition({"name": "get_time", "input_schema": {"type": "object"}}),
+                tools=[{"name": "delete_user", "input_schema": {"type": "object"}}],
+            ),
+            "tool_choice": tool_choice,
+        }
+
+        result = await self._run_pre_call(guardrail, data, call_type)
+
+        assert (result["tools"], result["tool_choice"]) == ([], sent_choice)
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("call_type", "tool_choice", "added_names", "sent_choice"),
+        [
+            ("anthropic_messages", {"type": "any"}, ["get_time", "delete_user"], {"type": "any"}),
+            ("pass_through_endpoint", {"type": "any"}, ["get_time", "delete_user"], {"type": "any"}),
+            ("anthropic_messages", {"type": "tool", "name": "get_time"}, ["get_time", "delete_user"], None),
+            ("acompletion", "required", ["get_time", "delete_user"], "required"),
+            ("anthropic_messages", {"type": "any"}, ["delete_user"], {"type": "none"}),
+            ("acompletion", "required", ["delete_user"], "none"),
+        ],
+        ids=[
+            "messages_any",
+            "pass_through_any",
+            "messages_named_allowed_tool",
+            "chat_required",
+            "messages_any_no_tool_left",
+            "chat_required_no_tool_left",
+        ],
+    )
+    async def test_pre_call_rewrite_keeps_a_forced_choice_on_added_tools_when_the_request_listed_none(
+        self, call_type: CallTypesLiteral, tool_choice: object, added_names: list[str], sent_choice: object
+    ) -> None:
+        guardrail = self._pre_call([{"id": "deny", "tool_name": r"^delete_user$", "decision": "deny"}], "rewrite")
+        data = {
+            **self._request_adding_tools(
+                *(self._tool_addition({"name": name, "input_schema": {"type": "object"}}) for name in added_names)
+            ),
+            "tool_choice": tool_choice,
+        }
+
+        result = await self._run_pre_call(guardrail, data, call_type)
+
+        assert result["tool_choice"] == (tool_choice if sent_choice is None else sent_choice)
+        assert result["messages"][1:] == (
+            [{"role": "system", "content": [self._tool_addition({"name": "get_time", "input_schema": {"type": "object"}})]}]
+            if "get_time" in added_names
+            else []
+        )
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("block_type", [["text"], {"kind": "text"}], ids=["list", "dict"])
+    @pytest.mark.parametrize(
+        ("on_disallowed_action", "tool_names"),
+        [("block", ["get_time"]), ("rewrite", ["get_time", "delete_user"])],
+        ids=["block", "rewrite"],
+    )
+    async def test_pre_call_leaves_a_block_with_a_malformed_type_for_the_provider_to_reject(
+        self, block_type: object, on_disallowed_action: Literal["block", "rewrite"], tool_names: list[str]
+    ) -> None:
+        guardrail = self._pre_call([{"id": "deny", "tool_name": r"^delete_user$", "decision": "deny"}], on_disallowed_action)
+        malformed = {"role": "user", "content": [{"type": block_type, "text": "hi"}]}
+        data = {
+            "model": "claude-opus-5-6",
+            "tools": [{"name": name, "input_schema": {"type": "object"}} for name in tool_names],
+            "messages": [malformed],
+        }
+
+        result = await self._run_pre_call(guardrail, copy.deepcopy(data), "anthropic_messages")
+
+        assert result["messages"] == [malformed]
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("action", ["tool_addition", "tool_removal"])
+    async def test_pre_call_rewrite_drops_a_tool_change_naming_a_tool_it_removed(self, action: str) -> None:
+        guardrail = self._pre_call([{"id": "deny", "tool_name": r"^delete_user$", "decision": "deny"}], "rewrite")
+        get_time = {"name": "get_time", "input_schema": {"type": "object"}}
+        data = self._request_adding_tools(
+            self._tool_change(action, "delete_user"),
+            self._tool_change(action, "get_time"),
+            tools=[{"name": "delete_user", "input_schema": {"type": "object"}, "defer_loading": True}, get_time],
+        )
+
+        result = await self._run_pre_call(guardrail, data, "anthropic_messages")
+
+        assert (result["tools"], result["messages"][1]["content"]) == ([get_time], [self._tool_change(action, "get_time")])
+
+    def _compaction(self, *changes: dict[str, object]) -> dict[str, object]:
+        return {"type": "compaction", "content": "Summary so far.", "signature": "signed", "tool_changes": list(changes)}
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("on_disallowed_action", ["block", "rewrite"])
+    @pytest.mark.parametrize(
+        ("rule", "definition", "detection_message"),
+        [
+            (
+                {"id": "deny", "tool_name": r"^delete_user$", "decision": "deny"},
+                {"name": "delete_user", "input_schema": {"type": "object"}},
+                "Tool 'delete_user' denied by rule 'deny'",
+            ),
+            (
+                {"id": "deny", "tool_name": r"^code_execution$", "decision": "deny"},
+                {"name": "get_weather", "input_schema": {"type": "object"}, "allowed_callers": ["code_execution_20250825"]},
+                "Tool 'code_execution' denied by rule 'deny'",
+            ),
+        ],
+        ids=["name", "code_execution_caller"],
+    )
+    async def test_pre_call_rejects_a_denied_tool_a_compaction_summary_still_adds(
+        self,
+        on_disallowed_action: Literal["block", "rewrite"],
+        rule: dict[str, str],
+        definition: dict[str, object],
+        detection_message: str,
+    ) -> None:
+        guardrail = self._pre_call([rule], on_disallowed_action)
+        data = {
+            "model": "claude-opus-5-6",
+            "messages": [
+                {"role": "assistant", "content": [self._compaction(self._tool_addition(definition))]},
+                {"role": "user", "content": "Carry on."},
+            ],
+        }
+
+        with pytest.raises(HTTPException) as excinfo:
+            await self._run_pre_call(guardrail, data, "anthropic_messages")
+
+        assert excinfo.value.detail["detection_message"] == detection_message
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("recorded", [False, True], ids=["added_in_a_turn", "added_in_a_compaction_summary"])
+    async def test_pre_call_block_lets_a_conversation_through_once_a_later_turn_removes_the_denied_tool(
+        self, recorded: bool
+    ) -> None:
+        guardrail = self._pre_call([{"id": "deny", "tool_name": r"^delete_user$", "decision": "deny"}], "block")
+        addition = self._tool_addition({"name": "delete_user", "input_schema": {"type": "object"}})
+        opening = (
+            [{"role": "assistant", "content": [self._compaction(addition)]}]
+            if recorded
+            else [{"role": "user", "content": "Start."}, {"role": "system", "content": [addition]}]
+        )
+        data = {
+            "model": "claude-opus-5-6",
+            "messages": [
+                *opening,
+                {"role": "user", "content": "Never mind, no deletes."},
+                {"role": "system", "content": [self._tool_change("tool_removal", "delete_user")]},
+            ],
+        }
+
+        result = await self._run_pre_call(guardrail, copy.deepcopy(data), "anthropic_messages")
+
+        assert result["messages"] == data["messages"]
+
+    def _added_removed_and_added_back(self) -> list[dict[str, object]]:
+        return [
+            {"role": "user", "content": "Start."},
+            {
+                "role": "system",
+                "content": [self._tool_addition({"name": "delete_user", "input_schema": {"type": "object"}})],
+            },
+            {"role": "assistant", "content": "Ready."},
+            {"role": "user", "content": "Never mind."},
+            {"role": "system", "content": [self._tool_change("tool_removal", "delete_user")]},
+            {"role": "assistant", "content": "OK."},
+            {"role": "user", "content": "Delete user 42 now."},
+            {"role": "system", "content": [self._tool_change("tool_addition", "delete_user")]},
+        ]
+
+    @pytest.mark.asyncio
+    async def test_pre_call_block_rejects_a_removed_tool_a_later_turn_adds_back_by_reference(self) -> None:
+        guardrail = self._pre_call([{"id": "deny", "tool_name": r"^delete_user$", "decision": "deny"}], "block")
+        data = {"model": "claude-opus-5-6", "messages": self._added_removed_and_added_back()}
+
+        with pytest.raises(HTTPException) as excinfo:
+            await self._run_pre_call(guardrail, data, "anthropic_messages")
+
+        assert excinfo.value.detail["detection_message"] == "Tool 'delete_user' denied by rule 'deny'"
+
+    @pytest.mark.asyncio
+    async def test_pre_call_rewrite_drops_every_turn_that_adds_or_removes_a_tool_added_back_by_reference(self) -> None:
+        guardrail = self._pre_call([{"id": "deny", "tool_name": r"^delete_user$", "decision": "deny"}], "rewrite")
+        messages = self._added_removed_and_added_back()
+        data = {"model": "claude-opus-5-6", "messages": messages}
+
+        result = await self._run_pre_call(guardrail, data, "anthropic_messages")
+
+        assert result["messages"] == [message for message in messages if message["role"] != "system"]
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("rule", "definition"),
+        [
+            (
+                {"id": "deny", "tool_name": r"^delete_user$", "decision": "deny"},
+                {"name": "delete_user", "input_schema": {"type": "object"}},
+            ),
+            (
+                {"id": "deny", "tool_name": r"^code_execution$", "decision": "deny"},
+                {"name": "delete_user", "input_schema": {"type": "object"}, "allowed_callers": ["code_execution_20250825"]},
+            ),
+            (
+                {"id": "deny", "tool_name": r"^code_execution$", "decision": "deny"},
+                {
+                    "name": "delete_user",
+                    "input_schema": {"type": "object"},
+                    "allowed_callers": ["code_execution_20250825", "direct"],
+                },
+            ),
+        ],
+        ids=["denied_by_name", "code_only_caller", "code_and_direct_callers"],
+    )
+    @pytest.mark.parametrize(
+        "later_change",
+        [
+            {"type": "tool_removal", "tool": {"type": "tool_reference", "name": "delete_user"}},
+            {
+                "type": "tool_addition",
+                "tool": {"type": "tool_definition", "definition": {"name": "lookup", "input_schema": {"type": "object"}}},
+            },
+        ],
+        ids=["client_removes_it", "client_adds_another_tool"],
+    )
+    async def test_pre_call_rewrite_sends_earlier_turns_unchanged_as_the_conversation_grows(
+        self, rule: dict[str, str], definition: dict[str, object], later_change: dict[str, object]
+    ) -> None:
+        guardrail = self._pre_call([rule], "rewrite")
+        first_turns = [
+            {"role": "user", "content": "Start."},
+            {"role": "system", "content": [self._tool_addition(definition), self._tool_addition({"name": "get_time"})]},
+        ]
+        later_turns = [
+            {"role": "assistant", "content": "Ready."},
+            {"role": "user", "content": "Change the tools."},
+            {"role": "system", "content": [later_change]},
+            {"role": "assistant", "content": "Done."},
+            {"role": "user", "content": "What time is it?"},
+        ]
+
+        first = await self._run_pre_call(
+            guardrail, {"model": "claude-opus-5-6", "messages": copy.deepcopy(first_turns)}, "anthropic_messages"
+        )
+        grown = await self._run_pre_call(
+            guardrail,
+            {"model": "claude-opus-5-6", "messages": copy.deepcopy([*first_turns, *later_turns])},
+            "anthropic_messages",
+        )
+
+        assert first["messages"] != first_turns
+        assert grown["messages"][: len(first["messages"])] == first["messages"]
+
+    @pytest.mark.asyncio
+    async def test_pre_call_rewrite_rejects_a_compaction_summary_that_names_a_tool_it_would_remove(self) -> None:
+        guardrail = self._pre_call([{"id": "deny", "tool_name": r"^delete_user$", "decision": "deny"}], "rewrite")
+        data = {
+            "model": "claude-opus-5-6",
+            "tools": [
+                {"name": "delete_user", "input_schema": {"type": "object"}, "defer_loading": True},
+                {"name": "get_time", "input_schema": {"type": "object"}},
+            ],
+            "messages": [
+                {
+                    "role": "assistant",
+                    "content": [self._compaction(self._tool_change("tool_addition", "delete_user"))],
+                },
+                {"role": "user", "content": "Carry on."},
+            ],
+        }
+
+        with pytest.raises(HTTPException) as excinfo:
+            await self._run_pre_call(guardrail, data, "anthropic_messages")
+
+        assert excinfo.value.detail["detection_message"] == "Tool 'delete_user' denied by rule 'deny'"
+
+    @pytest.mark.asyncio
+    async def test_pre_call_rewrite_leaves_a_compaction_summary_that_adds_only_allowed_tools_as_sent(self) -> None:
+        guardrail = self._pre_call([{"id": "deny", "tool_name": r"^delete_user$", "decision": "deny"}], "rewrite")
+        data = {
+            "model": "claude-opus-5-6",
+            "tools": [{"name": "delete_user", "input_schema": {"type": "object"}}],
+            "messages": [
+                {
+                    "role": "assistant",
+                    "content": [
+                        self._compaction(self._tool_addition({"name": "get_time", "input_schema": {"type": "object"}}))
+                    ],
+                },
+                {"role": "user", "content": "Carry on."},
+            ],
+        }
+
+        result = await self._run_pre_call(guardrail, copy.deepcopy(data), "anthropic_messages")
+
+        assert (result["tools"], result["messages"]) == ([], data["messages"])
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "reference",
+        [
+            {"type": "mcp_toolset_reference", "server_name": "deepwiki"},
+            {"type": "mcp_tool_reference", "server_name": "deepwiki", "name": "read_wiki_structure"},
+        ],
+        ids=["toolset", "tool"],
+    )
+    async def test_pre_call_rewrite_drops_a_tool_addition_naming_an_mcp_server_it_removed(
+        self, reference: dict[str, str]
+    ) -> None:
+        guardrail = self._pre_call([{"id": "deny", "tool_name": r"^deepwiki$", "decision": "deny"}], "rewrite")
+        get_time = {"name": "get_time", "input_schema": {"type": "object"}}
+        data = {
+            "model": "claude-opus-5-6",
+            "mcp_servers": [{"type": "url", "url": "https://mcp.example.com/mcp", "name": "deepwiki"}],
+            "tools": [get_time, {"type": "mcp_toolset", "mcp_server_name": "deepwiki"}],
+            "messages": [
+                {"role": "user", "content": "Use your tools."},
+                {"role": "system", "content": [{"type": "tool_addition", "tool": reference}]},
+            ],
+        }
+
+        result = await self._run_pre_call(guardrail, data, "anthropic_messages")
+
+        assert (result["mcp_servers"], result["tools"], result["messages"][1:]) == ([], [get_time], [])
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("turn_fields", "kept_turns"),
+        [
+            ({}, []),
+            ({"output_config": {"effort": "low"}}, [{"role": "system", "content": [], "output_config": {"effort": "low"}}]),
+            ({"clear_at": "never"}, []),
+            (
+                {"clear_at": "never", "output_config": {"effort": "low"}},
+                [{"role": "system", "content": [], "output_config": {"effort": "low"}}],
+            ),
+        ],
+        ids=["bare_turn_goes", "directive_turn_stays", "clear_at_turn_goes", "directive_turn_drops_clear_at"],
+    )
+    async def test_pre_call_rewrite_keeps_a_tool_addition_turn_only_while_it_still_says_something(
+        self, turn_fields: dict[str, object], kept_turns: list[dict[str, object]]
+    ) -> None:
+        guardrail = self._pre_call([{"id": "deny", "tool_name": r"^delete_user$", "decision": "deny"}], "rewrite")
+        data = self._request_adding_tools(
+            self._tool_addition({"name": "delete_user", "input_schema": {"type": "object"}}), **turn_fields
+        )
+
+        result = await self._run_pre_call(guardrail, data, "anthropic_messages")
+
+        assert result["messages"][1:] == kept_turns
+
     @pytest.mark.asyncio
     @pytest.mark.parametrize("tool_type", ["web_search_20260209", "web_fetch_20260209"])
     @pytest.mark.parametrize("call_type", ["acompletion", "anthropic_messages"])
