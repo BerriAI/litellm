@@ -1,9 +1,10 @@
 import json
 import re
 from collections.abc import Iterable, Mapping
+from dataclasses import dataclass
 from itertools import chain
 from types import MappingProxyType
-from typing import Final, Literal, Protocol
+from typing import TYPE_CHECKING, Final, Literal, Protocol
 
 from fastapi import HTTPException, Request
 from pydantic import ConfigDict, TypeAdapter
@@ -22,7 +23,11 @@ from litellm.proxy.mcp_server.ui_session_utils import (
     is_ui_session_credential,
     resolve_ui_session_team_ids,
 )
-from litellm.proxy.openai_files_endpoints.common_utils import managed_file_ids_for_provider_file_ids
+from litellm.proxy.openai_files_endpoints.common_utils import (
+    caller_has_a_model_limit,
+    managed_file_ids_for_provider_file_ids,
+    provider_credentials_the_caller_may_use,
+)
 from litellm.types.utils import LlmProviders
 from litellm.types.vector_stores import LiteLLM_ManagedVectorStore
 from litellm.utils import ProviderConfigManager
@@ -31,6 +36,9 @@ from litellm.vector_stores.fallbacks import (
     fallback_ids,
     targets_for_store,
 )
+
+if TYPE_CHECKING:
+    from litellm import Router
 
 _JSON_OBJECT: Final = TypeAdapter(dict[str, object], config=ConfigDict(hide_input_in_errors=True))
 
@@ -408,6 +416,36 @@ async def get_litellm_managed_vector_store(
     """
     stores: Final = await get_litellm_managed_vector_stores((vector_store_id,))
     return stores[0] if stores else None
+
+
+@dataclass(frozen=True, slots=True)
+class ProxyProviderCredentials:
+    pass
+
+
+@dataclass(frozen=True, slots=True)
+class GrantedDeploymentCredentials:
+    credentials: Mapping[str, object]
+
+
+@dataclass(frozen=True, slots=True)
+class NoGrantedDeployment:
+    custom_llm_provider: str
+
+
+async def model_less_vector_store_credentials(
+    llm_router: "Router | None",
+    user_api_key_dict: UserAPIKeyAuth,
+    custom_llm_provider: str,
+) -> ProxyProviderCredentials | GrantedDeploymentCredentials | NoGrantedDeployment:
+    if not await caller_has_a_model_limit(llm_router, user_api_key_dict):
+        return ProxyProviderCredentials()
+    credentials: Final = await provider_credentials_the_caller_may_use(
+        llm_router, user_api_key_dict, custom_llm_provider
+    )
+    if credentials is None:
+        return NoGrantedDeployment(custom_llm_provider)
+    return GrantedDeploymentCredentials(credentials)
 
 
 async def assert_user_can_access_vector_store(

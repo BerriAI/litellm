@@ -21,7 +21,8 @@ from litellm.litellm_core_utils.core_helpers import (
     decoded_json_object,
     require_attributes,
 )
-from litellm.proxy._types import CommonProxyErrors, UserAPIKeyAuth
+from litellm.llms.base_llm.managed_resources.utils import is_base64_encoded_unified_id
+from litellm.proxy._types import CommonProxyErrors, ProxyErrorTypes, ProxyException, UserAPIKeyAuth
 from litellm.proxy.auth.user_api_key_auth import user_api_key_auth
 from litellm.proxy.common_request_processing import ProxyBaseLLMRequestProcessing
 from litellm.proxy.common_utils.http_parsing_utils import read_raw_json_body
@@ -33,9 +34,13 @@ from litellm.proxy.litellm_pre_call_utils import (
 from litellm.proxy.route_llm_request import JSON_OBJECT_ADAPTER
 from litellm.proxy.utils import jsonify_object
 from litellm.proxy.vector_store_endpoints.utils import (
+    GrantedDeploymentCredentials,
+    NoGrantedDeployment,
+    ProxyProviderCredentials,
     assert_proxy_admin_for_vector_store_index_management,
     assert_user_can_access_vector_store,
     get_litellm_managed_vector_store,
+    model_less_vector_store_credentials,
     resolve_vector_store_fallback_plan,
     with_managed_search_file_ids,
 )
@@ -142,12 +147,50 @@ def build_request_data_from_managed_vector_store(
     return MappingProxyType({**top_level, **store_search_params(litellm_params)})
 
 
+def _requested_provider(data: Mapping[str, object]) -> str:
+    provider: Final = data.get("custom_llm_provider")
+    return provider if isinstance(provider, str) and provider else LlmProviders.OPENAI.value
+
+
+def _carries_own_provider_key(data: Mapping[str, object]) -> bool:
+    api_key: Final = data.get("api_key")
+    return isinstance(api_key, str) and bool(api_key.strip())
+
+
+async def _with_model_less_caller_credentials(
+    data: Mapping[str, object], user_api_key_dict: UserAPIKeyAuth
+) -> Mapping[str, object]:
+    from litellm.proxy.proxy_server import llm_router
+
+    if data.get("model"):
+        return data
+    match await model_less_vector_store_credentials(llm_router, user_api_key_dict, _requested_provider(data)):
+        case ProxyProviderCredentials():
+            return data
+        case GrantedDeploymentCredentials() if _carries_own_provider_key(data):
+            return data
+        case GrantedDeploymentCredentials(credentials=credentials):
+            return {
+                **{key: value for key, value in data.items() if key not in ("api_base", "litellm_credential_name")},
+                **credentials,
+            }
+        case NoGrantedDeployment(custom_llm_provider=provider):
+            raise ProxyException(
+                message=f"Access denied: this key cannot use any {provider} deployment, "
+                f"so it cannot call the {provider} vector store API",
+                type=ProxyErrorTypes.key_model_access_denied,
+                param="custom_llm_provider" if "custom_llm_provider" in data else None,
+                code=403,
+            )
+
+
 async def _update_request_data_with_litellm_managed_vector_store_registry(
     data: dict[str, object] | dict[str, str],
     vector_store_id: str,
     user_api_key_dict: UserAPIKeyAuth | None = None,
     *,
     include_search_defaults: bool = True,
+    leaves_managed_ids_to_hook: bool = False,
 ) -> dict[str, object] | dict[str, str]:
     """
     Update the request data with the litellm managed vector store registry.
@@ -157,6 +200,7 @@ async def _update_request_data_with_litellm_managed_vector_store_registry(
         vector_store_id: ID of the vector store
         user_api_key_dict: User API key authentication info for access control
         include_search_defaults: Merge search defaults before hooks when no fallback plan applies
+        leaves_managed_ids_to_hook: Leave a managed id unchecked here, since the managed vector store hook routes it
 
     Raises:
         HTTPException: If user doesn't have access to the vector store
@@ -165,7 +209,9 @@ async def _update_request_data_with_litellm_managed_vector_store_registry(
         vector_store_id=vector_store_id
     )
     if vector_store_to_run is None:
-        return data
+        if user_api_key_dict is None or (leaves_managed_ids_to_hook and is_base64_encoded_unified_id(vector_store_id)):
+            return data
+        return dict(await _with_model_less_caller_credentials(data, user_api_key_dict))
     if user_api_key_dict is not None:
         await assert_user_can_access_vector_store(
             vector_store=vector_store_to_run,
@@ -236,6 +282,7 @@ async def vector_store_search(
                 vector_store_id=vector_store_id,
                 user_api_key_dict=user_api_key_dict,
                 include_search_defaults=fallback_plan is None,
+                leaves_managed_ids_to_hook=True,
             ),
             caller_body.get("extra_body"),
         )
@@ -376,7 +423,9 @@ async def vector_store_create(
 
         return response
 
-    processor: Final = ProxyBaseLLMRequestProcessing(data=data)
+    processor: Final = ProxyBaseLLMRequestProcessing(
+        data=dict(await _with_model_less_caller_credentials(data, user_api_key_dict))
+    )
     try:
         return await processor.base_process_llm_request(
             request=request,
@@ -509,7 +558,9 @@ async def vector_store_list(
     if order is not None:
         data["order"] = order
 
-    processor: Final = ProxyBaseLLMRequestProcessing(data=data)
+    processor: Final = ProxyBaseLLMRequestProcessing(
+        data=dict(await _with_model_less_caller_credentials(data, user_api_key_dict))
+    )
     try:
         return await processor.base_process_llm_request(
             request=request,
@@ -568,8 +619,7 @@ async def vector_store_update(
     )
 
     data = await read_request_body(request=request)  # rebind-ok: pre-existing rebinding on a rename-only line
-    if "vector_store_id" not in data:
-        data["vector_store_id"] = vector_store_id
+    data["vector_store_id"] = vector_store_id
     data[VECTOR_STORE_CALLER_METADATA_KWARG] = callers_metadata_snapshot(
         await read_raw_json_body(request), VectorStoreWriteBody.model_validate(data)
     )
