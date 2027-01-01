@@ -81,6 +81,7 @@ from ..llms.openai.realtime.handler import (
     confirm_gateway_session_started,
     confirm_session_started,
 )
+from ..llms.openai.realtime.http_transformation import OpenAIRealtimeHTTPConfig
 from ..llms.openai.workload_identity import openai_static_api_key, resolve_openai_bearer_token_async
 from ..llms.openai_like.common_utils import missing_json_provider_key_error, with_canonical_authorization
 from ..llms.openai_like.json_loader import JSONProviderRegistry
@@ -1131,8 +1132,11 @@ async def _arealtime(
         api_base=api_base,
         api_key=api_key,
     )
+    deployment_api_base: Final = dynamic_api_base or litellm_params.api_base
     openai_websocket_api_base: Final = (
-        dynamic_api_base or litellm_params.api_base or litellm.api_base or "https://api.openai.com/"
+        OpenAIRealtimeHTTPConfig().get_api_base(deployment_api_base)
+        if _custom_llm_provider == "openai" and (query_params or {}).get("call_id")
+        else deployment_api_base or litellm.api_base or "https://api.openai.com/"
     )
 
     litellm_params_dict: Final[dict[str, object]] = {  # mutable-ok: update_from_kwargs pops from it
