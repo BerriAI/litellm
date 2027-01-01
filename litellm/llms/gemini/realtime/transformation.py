@@ -148,31 +148,40 @@ def _is_undocumented_live_voice(voice: object) -> bool:
     )
 
 
-def _gemini_live_speech_config(voice: object, drop_undocumented: bool) -> Mapping[str, object] | None:
-    """Build the Gemini Live speechConfig for a client-requested voice.
+def _gemini_live_speech_config(
+    voice: object, drop_undocumented: bool, language_code: str | None = None
+) -> Mapping[str, object] | None:
+    """Build the Gemini Live speechConfig for a client-requested voice and language.
 
     OpenAI stock voice names have no Gemini equivalent, so they are always
     dropped, and so is any name outside Google's documented Live voices when
     ``drop_undocumented`` is set, keeping the model's default voice. Every
     other name is forwarded verbatim.
+    The language reaches speechConfig.languageCode on its own: without it
+    Gemini Live picks the spoken language itself and drifts mid-conversation.
     """
-    if not isinstance(voice, str):
-        return VertexGeminiConfig().map_audio_params({"voice": voice})
-    if voice.lower() in OPENAI_STOCK_REALTIME_VOICES:
+    stock_voice: Final = isinstance(voice, str) and voice.lower() in OPENAI_STOCK_REALTIME_VOICES
+    undocumented_voice: Final = not stock_voice and drop_undocumented and _is_undocumented_live_voice(voice)
+    if stock_voice:
         verbose_logger.warning(
             "Gemini Realtime: voice %s is an OpenAI voice with no Gemini equivalent; "
             "dropping it so the session keeps the model's default voice.",
             voice,
         )
-        return None
-    if drop_undocumented and _is_undocumented_live_voice(voice):
+    if undocumented_voice:
         verbose_logger.warning(
             "Gemini Realtime: voice %s is not a documented Gemini Live voice; "
             "drop_params is set, so it is dropped and the session keeps the model's default voice.",
             voice,
         )
+    voice_params: Final[Mapping[str, object]] = (
+        {} if voice is None or stock_voice or undocumented_voice else {"voice": voice}
+    )
+    language_params: Final[Mapping[str, object]] = {"language_code": language_code} if language_code else {}
+    audio_params: Final[Mapping[str, object]] = {**voice_params, **language_params}
+    if not audio_params:
         return None
-    return VertexGeminiConfig().map_audio_params({"voice": voice})
+    return VertexGeminiConfig().map_audio_params({**audio_params})
 
 
 class _TranslationGenerationConfig(TypedDict, total=False):
@@ -575,6 +584,7 @@ class GeminiRealtimeConfig(BaseRealtimeConfig):
             "input_audio_transcription",
             "turn_detection",
             "voice",
+            "language",
             "avatar",
             "avatar_video_bitrate_bps",
             "translation_config",
@@ -611,9 +621,13 @@ class GeminiRealtimeConfig(BaseRealtimeConfig):
                 realtime_input_config = self._realtime_input_config(cast(object, value))
                 if realtime_input_config is not None:
                     optional_params["realtimeInputConfig"] = realtime_input_config
-            elif key == "voice":
+            elif key == "voice" or (key == "language" and "voice" not in non_default_params):
                 speech_config = _gemini_live_speech_config(
-                    value, self.drop_params and self._rejects_undocumented_voices(model)
+                    value if key == "voice" else None,
+                    self.drop_params and self._rejects_undocumented_voices(model),
+                    non_default_params["language"]
+                    if "language" in non_default_params and isinstance(non_default_params["language"], str)
+                    else None,
                 )
                 if speech_config:
                     optional_params["generationConfig"]["speechConfig"] = speech_config
@@ -729,6 +743,8 @@ class GeminiRealtimeConfig(BaseRealtimeConfig):
             output_cfg: Final = audio.get("output")
             if isinstance(output_cfg, dict) and output_cfg.get("voice"):
                 normalized["voice"] = output_cfg["voice"]
+            if isinstance(output_cfg, dict) and "language" in output_cfg and output_cfg["language"]:
+                normalized["language"] = output_cfg["language"]
 
         extracted_turn_detection: Final = GeminiRealtimeConfig._extract_turn_detection(normalized)
         if extracted_turn_detection is not None and not isinstance(normalized.get("turn_detection"), dict):
