@@ -42,7 +42,7 @@ from pydantic import TypeAdapter
 
 from litellm._logging import verbose_logger
 from litellm.integrations.langfuse.trace_id import resolve_trace_id
-from litellm.integrations.otel.model.config import ignores_context_propagation
+from litellm.integrations.otel.model.config import caller_trace_id_in_tracestate, ignores_context_propagation
 from litellm.integrations.otel.model.semconv import LiteLLM
 from litellm.integrations.otel.model.utils import as_str_mapping
 
@@ -333,10 +333,12 @@ def _remember_ignored_caller(kind: SpanKind, context: Context | None, span: Span
     caller: Final = get_current_span(context).get_span_context()
     if not caller.is_valid:
         return
+    carried: Final = caller_trace_id_in_tracestate(caller.trace_state.to_header())
+    trace_id: Final = caller.trace_id if carried is None else int(carried, 16)
     if span.get_span_context().is_valid:
-        _ignored_caller_traces[span] = caller.trace_id
+        _ignored_caller_traces[span] = trace_id
     else:
-        _untraced_ignored_caller.set(caller.trace_id)
+        _untraced_ignored_caller.set(trace_id)
 
 
 def ignored_caller_trace_id(span: object) -> int | None:
