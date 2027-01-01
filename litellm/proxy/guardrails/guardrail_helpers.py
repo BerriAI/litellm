@@ -9,6 +9,7 @@ from pydantic import StrictBool, TypeAdapter, ValidationError
 import litellm
 from litellm._logging import verbose_proxy_logger
 from litellm.integrations.custom_guardrail import CustomGuardrail
+from litellm.litellm_core_utils.core_helpers import as_str_mapping, attribute_or_none
 from litellm.proxy._types import LiteLLM_TeamTable
 from litellm.proxy.policy_engine.pipeline_executor import PipelineExecutor
 from litellm.proxy.utils import premium_user_check
@@ -19,17 +20,15 @@ if TYPE_CHECKING:
     from litellm.proxy.utils import PrismaClient
 
 
+def team_metadata_allows_guardrail_modification(team_metadata: Mapping[str, object] | None) -> bool:
+    settings: Final = as_str_mapping((team_metadata or {}).get("guardrails"))
+    return settings is None or settings.get("modify_guardrails") is not False
+
+
 def can_modify_guardrails(team_obj: LiteLLM_TeamTable | None) -> bool:
     if team_obj is None:
         return True
-
-    team_metadata: Final = team_obj.metadata or {}
-
-    if team_metadata.get("guardrails", None) is not None and isinstance(team_metadata.get("guardrails"), dict):
-        if team_metadata.get("guardrails", {}).get("modify_guardrails", None) is False:
-            return False
-
-    return True
+    return team_metadata_allows_guardrail_modification(as_str_mapping(attribute_or_none(team_obj, "metadata")))
 
 
 async def should_proceed_based_on_metadata(data: Mapping[str, object], guardrail_name: str) -> bool:

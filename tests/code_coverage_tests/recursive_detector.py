@@ -107,6 +107,16 @@ IGNORE_FUNCTIONS = [
     "_iter_fallback_targets",  # max depth set (2 * ROUTER_MAX_FALLBACKS); fails closed by raising ValueError at the cap.
     "_fallbacks_without_target_metadata",  # max depth set (2 * ROUTER_MAX_FALLBACKS); fails closed by dropping fallbacks deeper than the router follows.
     "_fallback_entry_without_target_metadata",  # max depth set (2 * ROUTER_MAX_FALLBACKS) through _fallbacks_without_target_metadata.
+    "_request_fallbacks_without",  # max depth set (2 * ROUTER_MAX_FALLBACKS); fails closed by dropping fallbacks deeper than the router follows.
+    "_request_fallback_target_without",  # max depth set (2 * ROUTER_MAX_FALLBACKS) through _request_fallbacks_without.
+    "_request_fallback_groups_without",  # max depth set (2 * ROUTER_MAX_FALLBACKS) through _request_fallbacks_without.
+    "_request_targets_without",  # max depth set (2 * ROUTER_MAX_FALLBACKS) through _request_fallbacks_without.
+    "_request_group_targets_without",  # max depth set (2 * ROUTER_MAX_FALLBACKS) through _request_fallbacks_without.
+    "_request_fallbacks_converted",  # max depth set (2 * ROUTER_MAX_FALLBACKS); fails closed by dropping fallbacks deeper than the router follows.
+    "_request_fallback_target_converted",  # max depth set (2 * ROUTER_MAX_FALLBACKS) through _request_fallbacks_converted.
+    "_request_fallback_groups_converted",  # max depth set (2 * ROUTER_MAX_FALLBACKS) through _request_fallbacks_converted.
+    "_request_targets_converted",  # max depth set (2 * ROUTER_MAX_FALLBACKS) through _request_fallbacks_converted.
+    "_request_group_targets_converted",  # max depth set (2 * ROUTER_MAX_FALLBACKS) through _request_fallbacks_converted.
     "_mappings_within",  # max depth set (DEFAULT_MAX_RECURSE_DEPTH); fails closed by raising ValueError at the cap.
     "_mergeable_branch",  # max depth set (_MAX_SCHEMA_FLATTEN_DEPTH=32) plus a seen_refs cycle guard; passes the schema through untouched at the cap.
     "json_string_leaves",  # max depth set (MAX_STRUCTURED_CONTENT_SCAN_DEPTH); fails closed by raising at the cap so nothing goes unscanned.

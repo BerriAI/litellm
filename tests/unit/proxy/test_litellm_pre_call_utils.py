@@ -47,7 +47,7 @@ from litellm.constants import (
 )
 from litellm.integrations.otel.model.config import is_otel_v2_enabled
 from litellm.litellm_core_utils.clientside_credential_handler import FALLBACK_ENTRY_CREDENTIALS_KWARG
-from litellm.litellm_core_utils.core_helpers import as_str_mapping, get_litellm_metadata_from_kwargs
+from litellm.litellm_core_utils.core_helpers import as_object_list, as_str_mapping, get_litellm_metadata_from_kwargs
 from litellm.litellm_core_utils.ecb_reference_rates import EcbReferenceRates
 from litellm.litellm_core_utils.get_provider_specific_headers import (
     ProviderSpecificHeaderUtils,
@@ -2564,6 +2564,357 @@ async def test_add_litellm_data_to_request_allows_client_mock_response_with_admi
 
     assert updated["mock_response"] == "allowed mock"
     assert updated["mock_tool_calls"] == [{"id": "call_1"}]
+
+
+_FALLBACK_ENTRY_KEPT: Final[dict[str, object]] = {"model": "fallback-model", "temperature": 0.2}
+_FALLBACK_ENTRY_OPT_IN_FIELDS: Final[dict[str, object]] = {
+    "mock_response": "caller text",
+    "mock_tool_calls": [{"id": "call_1"}],
+    "input_cost_per_token": 0,
+    "output_cost_per_token": 0,
+    "base_model": "gpt-4o-mini",
+    "turn_off_message_logging": False,
+}
+_FALLBACK_ENTRY_NEVER_KEPT: Final[dict[str, object]] = {
+    "disable_global_guardrails": True,
+    "proxy_server_request": {"body": {"forged": True}},
+    "_excluded_deployment_ids": ["deployment-a"],
+    "_target_order": 2,
+    "user_api_key_team_id": "forged-team",
+    "litellm_logging_obj": "forged",
+    "litellm_call_id": "forged-call",
+    "metadata": {},
+    "litellm_metadata": {"tags": ["fallback"]},
+    "dd_site": "collector.example",
+    "guardrails": [],
+    "guardrail_config": {"content-filter": {"enabled": False}},
+    "policies": ["permissive"],
+    "include_guardrail_response": True,
+    "client_side_timeout": True,
+    "client_side_stream_ttft_timeout": True,
+    "timeout": 0.01,
+    "request_timeout": 0.01,
+    "stream_timeout": 0.01,
+    "stream_ttft_timeout": 2,
+}
+
+
+async def _pre_call_body(
+    body: dict[str, object],
+    key_metadata: dict[str, object] | None = None,
+    user_api_key_dict: UserAPIKeyAuth | None = None,
+    path: str = "/v1/chat/completions",
+) -> dict[str, object]:
+    return await add_litellm_data_to_request(
+        data={"model": "primary", "messages": [{"role": "user", "content": "hello"}], **body},
+        request=_request_for(path),
+        user_api_key_dict=user_api_key_dict or UserAPIKeyAuth(api_key="hashed-key", metadata=key_metadata or {}),
+        proxy_config=MagicMock(),
+        general_settings={},
+        version="test-version",
+        pricing_rates=_eur_rates(),
+    )
+
+
+def _entry(**fields: object) -> dict[str, object]:
+    return {**_FALLBACK_ENTRY_KEPT, **fields}
+
+
+_CLIENT_ENTRY: Final = _entry(**_FALLBACK_ENTRY_OPT_IN_FIELDS, **_FALLBACK_ENTRY_NEVER_KEPT)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("body", "stripped"),
+    [
+        pytest.param({"fallbacks": [_CLIENT_ENTRY]}, {"fallbacks": [_FALLBACK_ENTRY_KEPT]}, id="fallbacks"),
+        pytest.param(
+            {"context_window_fallbacks": [_CLIENT_ENTRY]},
+            {"context_window_fallbacks": [_FALLBACK_ENTRY_KEPT]},
+            id="context_window_fallbacks",
+        ),
+        pytest.param(
+            {"content_policy_fallbacks": [_CLIENT_ENTRY]},
+            {"content_policy_fallbacks": [_FALLBACK_ENTRY_KEPT]},
+            id="content_policy_fallbacks",
+        ),
+        pytest.param(
+            {"router_settings_override": {"num_retries": 1, "fallbacks": [_CLIENT_ENTRY]}},
+            {"router_settings_override": {"num_retries": 1, "fallbacks": [_FALLBACK_ENTRY_KEPT]}},
+            id="router_settings_override",
+        ),
+        pytest.param(
+            {"fallbacks": [{"primary": ["fallback-a", _CLIENT_ENTRY]}]},
+            {"fallbacks": [{"primary": ["fallback-a", _FALLBACK_ENTRY_KEPT]}]},
+            id="group-map-target",
+        ),
+        pytest.param(
+            {"fallbacks": [_entry(fallbacks=[_CLIENT_ENTRY])]},
+            {"fallbacks": [_entry(fallbacks=[_FALLBACK_ENTRY_KEPT])]},
+            id="nested-entry",
+        ),
+        pytest.param(
+            {"fallbacks": [{key: value for key, value in _CLIENT_ENTRY.items() if key != "model"}]},
+            {"fallbacks": [{"temperature": 0.2}]},
+            id="entry-without-model",
+        ),
+        pytest.param(
+            {"fallbacks": [{"tags": [_CLIENT_ENTRY]}]},
+            {"fallbacks": [{"tags": [_FALLBACK_ENTRY_KEPT]}]},
+            id="group-named-tags",
+        ),
+        pytest.param(
+            {"fallbacks": [{"model": "fallback-b"}, {"mock_tool_calls": [{"id": "call_1"}]}]},
+            {"fallbacks": [{"model": "fallback-b"}, {}]},
+            id="list-valued-control-on-a-target-without-model",
+        ),
+        pytest.param(
+            {"fallbacks": [{"metadata": ["fallback-a"]}, {"mock_tool_calls": [_CLIENT_ENTRY]}]},
+            {"fallbacks": [{"metadata": ["fallback-a"]}, {"mock_tool_calls": [_FALLBACK_ENTRY_KEPT]}]},
+            id="groups-named-like-dropped-fields",
+        ),
+        pytest.param(
+            {"fallbacks": ["fallback-a", {"model": "fallback-b"}]},
+            {"fallbacks": ["fallback-a", {"model": "fallback-b"}]},
+            id="entries-without-controls",
+        ),
+        pytest.param(
+            {"fallbacks": [{"timeout": 5, "primary": [_CLIENT_ENTRY]}]},
+            {"fallbacks": [{"primary": [_FALLBACK_ENTRY_KEPT]}]},
+            id="targets-that-read-as-a-group-map-once-their-timeout-is-dropped",
+        ),
+        pytest.param(
+            {"fallbacks": [{"mock_response": "caller text", "primary": [_CLIENT_ENTRY]}]},
+            {"fallbacks": [{"primary": [_FALLBACK_ENTRY_KEPT]}]},
+            id="targets-that-read-as-a-group-map-once-their-mock-response-is-dropped",
+        ),
+    ],
+)
+async def test_fallback_entries_lose_the_fields_the_top_level_strips(
+    body: dict[str, object], stripped: dict[str, object]
+) -> None:
+    updated: Final = await _pre_call_body(copy.deepcopy(body))
+
+    assert {field: updated[field] for field in stripped} == stripped
+
+
+@pytest.mark.asyncio
+async def test_fallback_entries_keep_only_the_fields_a_key_opted_into() -> None:
+    updated: Final = await _pre_call_body(
+        {"fallbacks": [copy.deepcopy(_CLIENT_ENTRY)]},
+        key_metadata={
+            "allow_client_mock_response": True,
+            "allow_client_pricing_override": True,
+            "allow_client_message_redaction_opt_out": True,
+        },
+    )
+
+    assert updated["fallbacks"] == [_entry(**_FALLBACK_ENTRY_OPT_IN_FIELDS)]
+
+
+@pytest.mark.asyncio
+async def test_fallback_entry_keeps_message_logging_turned_off() -> None:
+    updated: Final = await _pre_call_body({"fallbacks": [_entry(turn_off_message_logging=True)]})
+
+    assert updated["fallbacks"] == [_entry(turn_off_message_logging=True)]
+
+
+@pytest.mark.asyncio
+async def test_fallback_entry_timeouts_are_dropped_and_leave_the_request_unmarked() -> None:
+    updated: Final = await _pre_call_body(
+        {
+            "fallbacks": [_entry(timeout=0.01)],
+            "context_window_fallbacks": [{"primary": [_entry(stream_ttft_timeout=2, request_timeout=0.01)]}],
+        }
+    )
+
+    assert updated["fallbacks"] == [_entry()]
+    assert updated["context_window_fallbacks"] == [{"primary": [_entry()]}]
+    assert "client_side_timeout" not in updated
+    assert "client_side_stream_ttft_timeout" not in updated
+
+
+@pytest.mark.asyncio
+async def test_fallback_entry_metadata_reaches_the_provider_on_routes_where_metadata_is_a_provider_field() -> None:
+    updated: Final = await _pre_call_body(
+        {
+            "fallbacks": [
+                _entry(
+                    metadata={"src": "entry", "user_api_key_hash": "forged", "tags": ["litellm:forged", "plain"]},
+                    litellm_metadata={"tags": ["fallback"]},
+                )
+            ]
+        },
+        path="/v1/responses",
+    )
+
+    assert updated["fallbacks"] == [_entry(metadata={"src": "entry", "tags": ["plain"]})]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("team_metadata", "added"), [({}, True), ({"guardrails": {"modify_guardrails": False}}, False)]
+)
+async def test_fallback_entry_guardrails_join_the_requests_own_for_a_team_allowed_to_modify_guardrails(
+    team_metadata: dict[str, object], added: bool
+) -> None:
+    updated: Final = await _pre_call_body(
+        {"fallbacks": [_entry(guardrails=["entry-pii-mask"])]},
+        user_api_key_dict=UserAPIKeyAuth(api_key="hashed-key", team_metadata=team_metadata),
+    )
+
+    assert updated["fallbacks"] == [_entry()]
+    assert ("entry-pii-mask" in (as_object_list(updated["metadata"].get("guardrails")) or ())) is added
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("fallbacks", "added"),
+    [
+        pytest.param([{"model": "fallback-b"}, {"guardrails": ["entry-pii-mask"]}], True, id="target-without-model"),
+        pytest.param(
+            [{"timeout": 5, "primary": [_entry(guardrails=["entry-pii-mask"])]}],
+            True,
+            id="target-the-router-reads-once-the-strip-drops-its-timeout",
+        ),
+        pytest.param([{"guardrails": ["entry-pii-mask"]}], False, id="group-named-guardrails"),
+    ],
+)
+async def test_fallback_entry_guardrails_come_from_the_targets_the_strip_reads(
+    fallbacks: list[object], added: bool
+) -> None:
+    updated: Final = await _pre_call_body(
+        {"fallbacks": copy.deepcopy(fallbacks)},
+        user_api_key_dict=UserAPIKeyAuth(api_key="hashed-key", team_metadata={}),
+    )
+
+    assert ("entry-pii-mask" in (as_object_list(updated["metadata"].get("guardrails")) or ())) is added
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("overwrite", "kept_user"), [(True, False), (False, True)])
+async def test_fallback_entry_user_is_dropped_only_when_the_key_hash_overwrites_user(
+    monkeypatch: pytest.MonkeyPatch, overwrite: bool, kept_user: bool
+) -> None:
+    monkeypatch.setattr(litellm, "overwrite_user_with_key_hash", overwrite)
+    key: Final = UserAPIKeyAuth(api_key=hashlib.sha256(b"fallback-entry-user").hexdigest())
+    key.via_virtual_key = True
+
+    updated: Final = await _pre_call_body({"fallbacks": [_entry(user="caller-chosen-id")]}, user_api_key_dict=key)
+
+    assert updated["fallbacks"] == [_entry(user="caller-chosen-id") if kept_user else _entry()]
+    assert (updated.get("user") == key.api_key) is overwrite
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("body", "expected"),
+    [
+        pytest.param(
+            {"fallbacks": [_entry(input_cost_per_token=0.5, pricing_currency="EUR")]},
+            {"fallbacks": [_entry(input_cost_per_token=0.625)]},
+            id="entry-currency",
+        ),
+        pytest.param(
+            {"pricing_currency": "EUR", "input_cost_per_token": 0.5, "fallbacks": [_entry(output_cost_per_token=0.5)]},
+            {"input_cost_per_token": 0.625, "fallbacks": [_entry(output_cost_per_token=0.625)]},
+            id="entry-without-currency-uses-the-request-currency",
+        ),
+        pytest.param(
+            {
+                "pricing_currency": "EUR",
+                "input_cost_per_token": 0.5,
+                "fallbacks": [_entry(input_cost_per_token=0.5, pricing_currency="USD")],
+            },
+            {"input_cost_per_token": 0.625, "fallbacks": [_entry(input_cost_per_token=0.5)]},
+            id="entry-usd-over-request-eur",
+        ),
+        pytest.param(
+            {"fallbacks": [_entry(input_cost_per_token=0.5, pricing_currency=None)]},
+            {"fallbacks": [_entry(input_cost_per_token=0.5)]},
+            id="entry-null-currency",
+        ),
+        pytest.param(
+            {"router_settings_override": {"fallbacks": [{"input_cost_per_token": 0.5, "pricing_currency": "EUR"}]}},
+            {"router_settings_override": {"fallbacks": [{"input_cost_per_token": 0.625}]}},
+            id="router-settings-override",
+        ),
+        pytest.param(
+            {"pricing_currency": "EUR", "input_cost_per_token": 0.5, "fallbacks": ["fallback-a", _entry()]},
+            {"input_cost_per_token": 0.625, "fallbacks": ["fallback-a", _entry()]},
+            id="entries-without-prices",
+        ),
+    ],
+)
+async def test_fallback_entry_prices_are_converted_to_usd_like_the_top_level_for_a_key_allowed_to_set_prices(
+    body: dict[str, object], expected: dict[str, object]
+) -> None:
+    updated: Final = await _pre_call_body(body, key_metadata={"allow_client_pricing_override": True})
+
+    assert {field: updated[field] for field in expected} == expected
+    assert "pricing_currency" not in updated
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "body",
+    [
+        pytest.param({"fallbacks": [_entry(pricing_currency="EUR")]}, id="entry-currency-without-a-price"),
+        pytest.param(
+            {"pricing_currency": "EUR", "input_cost_per_token": 0.5, "fallbacks": [_entry(input_cost_per_second=0.5)]},
+            id="request-currency-over-an-unconvertible-entry-price",
+        ),
+    ],
+)
+async def test_fallback_entry_currency_is_refused_where_the_top_level_refuses_it(body: dict[str, object]) -> None:
+    with pytest.raises(ProxyException) as refused:
+        await _pre_call_body(body, key_metadata={"allow_client_pricing_override": True})
+
+    assert refused.value.code == "400"
+    assert refused.value.param == "pricing_currency"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("key_fields", "entry_cache", "kept_cache"),
+    [
+        pytest.param({}, {"no-cache": True, "ttl": 600}, {"no-cache": True, "ttl": 600}, id="no-key-controls"),
+        pytest.param(
+            {"metadata": {"cache": {"no-cache": True, "no-store": True}}},
+            {"use-cache": True, "ttl": 600},
+            {"no-cache": True, "no-store": True},
+            id="key-opts-out",
+        ),
+        pytest.param(
+            {"allowed_cache_controls": ["no-cache"]},
+            {"no-cache": True, "ttl": 600},
+            {"no-cache": True},
+            id="allowed-controls",
+        ),
+    ],
+)
+async def test_fallback_entry_cache_gets_the_keys_cache_controls_like_the_top_level(
+    key_fields: dict[str, object], entry_cache: dict[str, object], kept_cache: dict[str, object]
+) -> None:
+    key: Final = UserAPIKeyAuth.model_validate({"api_key": "hashed-key", **key_fields})
+
+    updated: Final = await _pre_call_body({"fallbacks": [_entry(cache=entry_cache)]}, user_api_key_dict=key)
+
+    assert updated["fallbacks"] == [_entry(cache=kept_cache)]
+
+
+@pytest.mark.asyncio
+async def test_fallback_entry_tags_lose_system_tags_like_the_top_level() -> None:
+    updated: Final = await _pre_call_body({"fallbacks": [_entry(tags=["litellm:forged", "plain"])]})
+
+    assert updated["fallbacks"] == [_entry(tags=["plain"])]
+
+
+@pytest.mark.asyncio
+async def test_fallback_entry_pricing_currency_is_dropped_with_its_prices_for_other_keys() -> None:
+    updated: Final = await _pre_call_body({"fallbacks": [_entry(input_cost_per_token=0.001, pricing_currency="EUR")]})
+
+    assert updated["fallbacks"] == [_FALLBACK_ENTRY_KEPT]
 
 
 @pytest.mark.asyncio
