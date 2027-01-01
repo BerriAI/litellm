@@ -2257,6 +2257,13 @@ def _anthropic_stream_error_is_gateway_verdict(chunk: object) -> bool:
     return is_server_fulfilled_tool_leak_error(chunk)
 
 
+def _holds_back_server_fulfilled_tools(source_iterator: object) -> bool:
+    """Whether the stream runs tools LiteLLM fulfils itself (web search interception), so a refusal is delivered
+    as is: a fallback would rerun the tools the loop already ran."""
+    stream: Final = getattr(source_iterator, "completion_stream", source_iterator)
+    return getattr(stream, "holds_back_server_fulfilled_tools", False) is True
+
+
 def _anthropic_stream_should_decline_fallback(has_generated_content: bool, error: MidStreamFallbackError) -> bool:
     return has_generated_content or not error.is_pre_first_chunk
 
@@ -2400,6 +2407,7 @@ def wrap_anthropic_stream(
 
     source_iterator: Final = response
     replays_a_finished_agentic_turn: Final = isinstance(source_iterator, FakeAnthropicMessagesStreamIterator)
+    runs_an_agentic_loop: Final = replays_a_finished_agentic_turn or _holds_back_server_fulfilled_tools(source_iterator)
     model: Final = attempt.group
     usage: Final = _AnthropicStreamUsage()
     attempt.take_outcome()
@@ -2460,7 +2468,7 @@ def wrap_anthropic_stream(
                 )
                 if (
                     refusal_stop_details is not None
-                    and not replays_a_finished_agentic_turn
+                    and not runs_an_agentic_loop
                     and attempt.refusal_fallback_available()
                 ):
                     refusal_error = safeguard_refusal_error(model=model, stop_details=refusal_stop_details)

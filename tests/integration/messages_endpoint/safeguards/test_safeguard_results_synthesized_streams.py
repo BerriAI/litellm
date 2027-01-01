@@ -314,7 +314,12 @@ def test_intercepted_answer_stream_keeps_its_safeguard_results(synthesizing: Rig
     status, raw = synthesizing.stream(search_body(CLAUDE_MODEL, request_nonce))
     assert status == 200, raw
     assert streamed_text(raw) == text, raw
-    assert message_delta(raw) == {"stop_reason": "end_turn", "stop_sequence": None, "safeguard_results": results}, raw
+    assert message_delta(raw) == {
+        "stop_reason": "end_turn",
+        "stop_sequence": None,
+        "stop_details": None,
+        "safeguard_results": results,
+    }, raw
     received: Final = targets(synthesizing, request_nonce)
     assert received == (CLAUDE_TARGET,) and TAVILY_TARGET not in received, received
 
@@ -371,8 +376,8 @@ def test_native_refusal_falling_back_to_a_cached_intercepted_reply_streams_its_f
     )
 
     def prime() -> tuple[str, ...]:
-        primed: Final = synthesizing.post({**cacheable, "stream": False})
-        assert primed.status_code == 200, primed.text
+        primed_status, primed = synthesizing.stream(cacheable)
+        assert primed_status == 200, primed
         return targets(synthesizing, request_nonce)
 
     first_prime: Final = prime()
@@ -382,8 +387,13 @@ def test_native_refusal_falling_back_to_a_cached_intercepted_reply_streams_its_f
     assert status == 200, raw
     assert streamed_text(raw) == text, raw
     started: Final = message_start(raw)
-    assert started["stop_details"] is None and "safeguard_results" not in started, raw
-    assert message_delta(raw) == {"stop_reason": "end_turn", "stop_sequence": None, "safeguard_results": results}, raw
+    assert "stop_details" not in started and "safeguard_results" not in started, raw
+    assert message_delta(raw) == {
+        "stop_reason": "end_turn",
+        "stop_sequence": None,
+        "stop_details": None,
+        "safeguard_results": results,
+    }, raw
     assert targets(synthesizing, request_nonce) == (AZURE_REFUSED_TARGET,)
 
 
