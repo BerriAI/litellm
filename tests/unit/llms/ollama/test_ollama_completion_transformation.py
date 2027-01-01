@@ -1235,3 +1235,26 @@ def test_ollama_generate_never_reports_more_cached_prompt_tokens_than_prompt_tok
 
     assert completed.usage.prompt_tokens == prompt_eval_count
     assert (details.cached_tokens if details is not None else None) == expected
+@pytest.mark.parametrize("keep_alive", (0, "0", "5m", -1))
+def test_generate_request_sends_keep_alive_outside_generation_options(keep_alive: int | str) -> None:
+    request: Final = OllamaConfig().transform_request(
+        model="test-model",
+        messages=[{"role": "user", "content": "hello"}],
+        optional_params={"keep_alive": keep_alive, "temperature": 0.25},
+        litellm_params={"text_completion": True},
+        headers={},
+    )
+    assert request["keep_alive"] == keep_alive
+    assert request["options"] == {"temperature": 0.25}
+
+
+def test_generate_request_omits_an_unset_keep_alive() -> None:
+    request: Final = OllamaConfig().transform_request(
+        model="test-model",
+        messages=[{"role": "user", "content": "hello"}],
+        optional_params={"keep_alive": None, "temperature": 0.25},
+        litellm_params={"text_completion": True},
+        headers={},
+    )
+    assert "keep_alive" not in request
+    assert request["options"] == {"temperature": 0.25}
