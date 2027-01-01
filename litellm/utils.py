@@ -55,7 +55,13 @@ import litellm
 
 # audio_utils.utils is lazy-loaded - only imported when needed for transcription calls
 import litellm.litellm_core_utils.json_validation_rule
-from litellm._internal_context import inside_retrying_call, is_resent_failure, logged_by_its_parent, retrying_call
+from litellm._internal_context import (
+    a_round_of_its_parent_row,
+    inside_retrying_call,
+    is_resent_failure,
+    logged_by_its_parent,
+    retrying_call,
+)
 from litellm._lazy_imports import (
     _get_modified_max_tokens,
     get_message_has_media,
@@ -414,6 +420,7 @@ if TYPE_CHECKING:
         delete_nested_value,
         is_nested_path,
     )
+    from litellm.types.llms.anthropic_messages.anthropic_response import AnthropicMessagesResponse
 
     # Type stubs for lazy-loaded functions to help mypy understand their types
     # These imports allow mypy to understand the types when these are accessed via __getattr__
@@ -2206,11 +2213,6 @@ def _get_wrapper_num_retries(
     return num_retries, kwargs
 
 
-def _logged_by_its_parent_row(logging_obj: object) -> bool:
-    call_id: Final = getattr(logging_obj, "litellm_call_id", None)
-    return logged_by_its_parent(call_id if isinstance(call_id, str) else None)
-
-
 def _get_wrapper_timeout(kwargs: dict[str, object]) -> object:
     from litellm.litellm_core_utils.litellm_logging import Logging
 
@@ -2338,6 +2340,9 @@ def _unstreamed_when_post_call_guardrails_apply(
     return {**kwargs, "stream": False}
 
 
+_REQUEST_FIELDS: Final = TypeAdapter(Mapping[str, object])
+
+
 async def async_post_call_success_deployment_hook(
     request_data: dict,  # mutable-ok: the attempt's request dict the hooks receive
     response: object,
@@ -2350,8 +2355,25 @@ async def async_post_call_success_deployment_hook(
     """
     from litellm.litellm_core_utils.redact_messages import without_hidden_token_data
 
-    return await without_hidden_token_data(
+    hooked: Final = await without_hidden_token_data(
         response, _post_call_success_deployment_response(request_data, response, call_type, include_v2=include_v2)
+    )
+    if hooked is not response:
+        _keep_the_rounds_own_answer(_REQUEST_FIELDS.validate_python(request_data).get("litellm_logging_obj"), response)
+    return hooked
+
+
+def _keep_the_rounds_own_answer(logging_obj: object, answer: object) -> None:
+    from litellm.litellm_core_utils.litellm_logging import Logging
+
+    if (
+        not isinstance(answer, dict)
+        or not isinstance(logging_obj, Logging)
+        or not a_round_of_its_parent_row(logging_obj)
+    ):
+        return
+    logging_obj.record_answer_a_deployment_hook_replaced(
+        cast("AnthropicMessagesResponse", answer)  # cast-ok: a round of a parent row is a /v1/messages call
     )
 
 
@@ -2945,7 +2967,7 @@ def client(original_function):
                 checked_result, call_type, "stream" in kwargs and kwargs["stream"] is True
             )
             logged_by_fallback_attempt: Final = call_type == CallTypes.completion.value and uses_fallbacks(kwargs)
-            logged_by_parent: Final = _logged_by_its_parent_row(_OPAQUE_VALUE.validate_python(logging_obj))
+            logged_by_parent: Final = logged_by_its_parent(_OPAQUE_VALUE.validate_python(logging_obj))
             if unread_speech is not None and isinstance(unread_speech.stream, httpx.SyncByteStream):
                 unread_speech.stream = OnEndSyncByteStream(
                     unread_speech.stream,
@@ -3045,7 +3067,7 @@ def client(original_function):
         model: Final[str | None] = args[0] if len(args) > 0 else kwargs.get("model", None)
         is_completion_with_fallbacks: Final = bool(kwargs.get("fallbacks"))
         kwargs.pop("_is_litellm_internal_call", None)  # discard if injected
-        _is_litellm_internal_call: Final = _logged_by_its_parent_row(_OPAQUE_VALUE.validate_python(logging_obj))
+        _is_litellm_internal_call: Final = logged_by_its_parent(_OPAQUE_VALUE.validate_python(logging_obj))
         _deployment_call_end_time: datetime.datetime | None = None
 
         try:

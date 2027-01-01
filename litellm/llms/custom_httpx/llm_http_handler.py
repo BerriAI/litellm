@@ -3651,7 +3651,7 @@ class BaseLLMHTTPHandler:
         custom_llm_provider: str,
         kwargs: dict[str, object],
     ) -> AnthropicMessagesResponse | AsyncIterator:
-        round_of_parent_row: Final = a_round_of_its_parent_row(logging_obj.litellm_call_id)
+        round_of_parent_row: Final = a_round_of_its_parent_row(logging_obj)
         with billed_separately() if round_of_parent_row else nullcontext():
             final_response: Final = await self._call_agentic_completion_hooks(
                 response=initial_response,
@@ -4319,7 +4319,7 @@ class BaseLLMHTTPHandler:
             api_surface="responses",
             skip_chat_completion_loops=chat_completion_loop_follows,
         )
-        if final_response is not None and a_round_of_its_parent_row(logging_obj.litellm_call_id):
+        if final_response is not None and a_round_of_its_parent_row(logging_obj):
             logging_obj.record_answer_an_agentic_loop_replaced(initial_response)
 
         result: Final = final_response if final_response is not None else initial_response
@@ -7086,7 +7086,7 @@ class BaseLLMHTTPHandler:
         try:
             with (
                 billed_separately()
-                if a_round_of_its_parent_row(logging_obj.litellm_call_id)
+                if a_round_of_its_parent_row(logging_obj)
                 else internal_sub_call(logging_obj.litellm_call_id)
             ):
                 response: Final[ResponsesAPIResponse | BaseResponsesAPIStreamingIterator] = await litellm.aresponses(
@@ -7467,7 +7467,7 @@ class BaseLLMHTTPHandler:
         # 3. We have a non-streaming response that needs to be converted to streaming
         websearch_converted_stream: Final = (
             logging_obj.model_call_details.get("websearch_interception_converted_stream", False)
-            and not a_round_of_its_parent_row(logging_obj.litellm_call_id)
+            and not a_round_of_its_parent_row(logging_obj)
             if logging_obj is not None
             else False
         )

@@ -11,7 +11,7 @@ import pytest
 from pydantic import TypeAdapter
 
 import litellm
-from litellm._internal_context import is_internal_call
+from litellm._internal_context import internal_sub_call, is_internal_call
 from litellm.cost.shared.pricing_bridge import AdjustFacts, CallFacts, price, priced_usage
 from litellm.integrations.custom_logger import CustomLogger
 from litellm.litellm_core_utils.litellm_logging import Logging
@@ -268,6 +268,14 @@ def test_failure_of_a_sync_call_keeps_the_sync_failure_hook(earlier_async_call: 
 
 
 CONTRACT_PATH: Final = Path(__file__).parents[4] / "litellm/rust/crates/callbacks-legacy-python/python_contract.json"
+
+
+def test_is_internal_call_still_answers_a_runtime_built_before_it_passed_the_logger() -> None:
+    outside: Final = legacy.is_internal_call()
+    with internal_sub_call("parent-request"):
+        inside: Final = legacy.is_internal_call()
+
+    assert (outside, inside) == (False, True)
 
 
 def test_the_rust_contract_matches_the_shim_signatures() -> None:

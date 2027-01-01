@@ -11847,6 +11847,32 @@ async def test_a_native_messages_reply_that_rescues_a_blocked_bridged_one_logs_i
     assert [usage.prompt_tokens for usage, _ in logging_obj.failed_attempts_owed_on_success] == [9]
 
 
+def test_a_blocked_reply_the_router_carried_is_owed_once_when_its_fallback_starts_its_own_rounds() -> None:
+    from litellm.llms.anthropic.messages.native.mcp_round_billing import RoundBilling
+    from litellm.router_utils.fallback_event_handlers import carry_superseded_attempt_usage
+    from litellm.utils import _schedule_async_success_logging
+
+    now: Final = datetime.datetime.now()
+    logging_obj: Final = _anthropic_messages_logging_obj()
+    logging_obj.stream = False
+    logging_obj.optional_params = {}
+    logging_obj.defer_async_logging = True
+    blocked_rounds: Final = Usage(prompt_tokens=900, completion_tokens=200, total_tokens=1100)
+    logging_obj.record_every_round_usage(blocked_rounds, False)
+    logging_obj.record_route_cost(0.5)
+    _schedule_async_success_logging(
+        logging_obj, ModelResponse(model="gemini-2.5-flash", usage=blocked_rounds), now, now, False
+    )
+
+    carry_superseded_attempt_usage({"litellm_logging_obj": logging_obj}, content_policy_fallback=True)
+    RoundBilling.of(logging_obj).start()
+
+    assert [(usage.prompt_tokens, cost) for usage, cost in logging_obj.failed_attempts_owed_on_success] == [(900, 0.5)]
+    assert [(usage.prompt_tokens, cost) for usage, cost in logging_obj.model_call_details["failed_attempts_usage"]] == [
+        (900, 0.5)
+    ]
+
+
 def _messages_call_after_a_discarded_reply(
     *, route_cost: float | None, content_policy_fallback: bool
 ) -> LitellmLogging:
@@ -20003,6 +20029,20 @@ async def test_a_recovered_attempt_bills_a_failed_agentic_follow_up_but_not_a_fa
 
     assert own_cost > 0
     assert after_a_dropped_stream == pytest.approx(own_cost)
+    assert after_a_failed_follow_up == pytest.approx(own_cost + _FAILED_ATTEMPT[1])
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("fixed_margin", [0.25, -0.01], ids=["fee", "discount"])
+async def test_a_recovered_attempt_adds_a_failed_follow_ups_cost_whatever_the_sign_of_the_fixed_margin(
+    monkeypatch: pytest.MonkeyPatch, fixed_margin: float
+) -> None:
+    monkeypatch.setattr(litellm, "cost_margin_config", {"openai": {"fixed_amount": fixed_margin}})
+    own_cost: Final = await _success_row_cost_after_a_failed_attempt(lambda logging_obj: None)
+    after_a_failed_follow_up: Final = await _success_row_cost_after_a_failed_attempt(
+        lambda logging_obj: logging_obj.record_served_rounds_for_failure((_FAILED_ATTEMPT,))
+    )
+
     assert after_a_failed_follow_up == pytest.approx(own_cost + _FAILED_ATTEMPT[1])
 
 

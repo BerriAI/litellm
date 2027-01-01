@@ -142,9 +142,6 @@ class LoggingSurface(Protocol):
     enqueue_deferred_logging: Callable[[], None] | None
 
     @property
-    def litellm_call_id(self) -> str: ...
-
-    @property
     def model_call_details(self) -> Mapping[str, object]: ...
 
     @property
@@ -563,10 +560,11 @@ def custom_pricing_fields() -> tuple[str, ...]:
     return tuple(CustomPricingLiteLLMParams.model_fields)
 
 
-def is_internal_call(logger: LoggingSurface) -> bool:
+def is_internal_call(logger: LoggingSurface | None = None) -> bool:
+    from litellm._internal_context import is_internal_call as internal
     from litellm._internal_context import logged_by_its_parent
 
-    return logged_by_its_parent(logger.litellm_call_id)
+    return internal.get() if logger is None else logged_by_its_parent(logger)
 
 
 async def before_deployment_call(kwargs: Mapping[str, object], call_type: str) -> dict[str, object]:

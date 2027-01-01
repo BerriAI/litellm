@@ -923,6 +923,12 @@ def _fixed_margin(cost_breakdown: CostBreakdown | None) -> float:
     return 0.0 if cost_breakdown is None else cost_breakdown.get("margin_fixed_amount", 0.0)
 
 
+def _fixed_margin_charged_twice(served: float, failed: float) -> float:
+    """The part of a failed attempt's fixed margin the serving attempt charges again. Two fees or two discounts share
+    the smaller amount, and a fee and a discount share nothing."""
+    return math.copysign(min(abs(served), abs(failed)), served) if served * failed > 0 else 0.0
+
+
 def _timestamp_seconds(moment: object) -> float | None:
     if isinstance(moment, datetime.datetime):
         return moment.timestamp()
@@ -1576,6 +1582,7 @@ class Logging(LiteLLMLoggingBaseClass):
     served_agentic_follow_up: bool = False
     bridged_model_response: ModelResponse | None = None
     answer_an_agentic_loop_replaced: "AnthropicMessagesResponse | ModelResponse | None" = None
+    answer_a_deployment_hook_replaced: "AnthropicMessagesResponse | None" = None
     every_round_usage: Usage | None = None
     bridged_provider_headers: Mapping[str, object] | None = None
     success_logged_by_inner_completion: bool = False
@@ -1798,6 +1805,7 @@ class Logging(LiteLLMLoggingBaseClass):
         self._provider_reported_cost: float | None = None
         self._route_priced_cost: float | None = None
         self._route_prices: bool = False
+        self._rounds_window: tuple[datetime.datetime, datetime.datetime] | None = None
 
         # Init Caching related details
         self.caching_details: CachingDetails | None = None
@@ -4264,15 +4272,18 @@ class Logging(LiteLLMLoggingBaseClass):
         self.record_partial_usage_for_failure(usage_with_service_tier(spend.usage, served_tier), spend.cost)
         self.cost_breakdown = spend.cost_breakdown
 
-    def record_billed_rounds_of_a_failed_attempt(self, spend: BilledRoundsSpend) -> None:
+    def record_billed_rounds_of_a_failed_attempt(self, spend: BilledRoundsSpend, fixed_margin: float) -> None:
         """Bill the rounds an attempt paid for before it failed on its failure log, and keep them owed by the retry
-        that serves the request."""
+        that serves the request with the fixed margin their cost already carries."""
         self.record_billed_rounds_for_failure(spend)
         self._stash_owed_on_success = True
-        self._stash_fixed_margin = _fixed_margin(spend.cost_breakdown)
+        self._stash_fixed_margin = fixed_margin
 
     def record_every_round_breakdown(self, cost_breakdown: CostBreakdown | None) -> None:
         self.cost_breakdown = cost_breakdown
+
+    def record_rounds_window(self, started_at: datetime.datetime, ended_at: datetime.datetime) -> None:
+        self._rounds_window = (started_at, ended_at)
 
     def record_every_round_usage(self, usage: Usage | None, served_from_cache: bool) -> None:
         self.model_call_details["cache_hit"] = served_from_cache or None
@@ -4406,8 +4417,9 @@ class Logging(LiteLLMLoggingBaseClass):
         carried_parked_success: Final = self._carry_parked_success(content_policy_fallback)
         self.bridged_model_response = None
         self.every_round_usage = None
-        if carried_parked_success:
-            return
+        self.cost_breakdown = None
+        self._route_priced_cost = None
+        self._rounds_window = None
         usage: Final = self._model_call_details_view.get("combined_usage_object")
         response_cost: Final = self._model_call_details_view.get("response_cost")
         billed_by_continuation: Final = self._stash_billed_by_continuation
@@ -4420,7 +4432,7 @@ class Logging(LiteLLMLoggingBaseClass):
         self.model_call_details.pop("_accounting_usage_observed", None)
         self.model_call_details.pop("combined_usage_object", None)
         self.model_call_details.pop("response_cost", None)
-        if not isinstance(usage, Usage):
+        if carried_parked_success or not isinstance(usage, Usage):
             return
         attempt: Final = (usage, float(response_cost) if isinstance(response_cost, (int, float)) else 0.0)
         self.model_call_details["current_attempt_api_call_start_time"] = None
@@ -4638,7 +4650,9 @@ class Logging(LiteLLMLoggingBaseClass):
         """The fixed margin is a per-request fee, so a failed attempt's margin is dropped when the attempt that served
         the request already charged one."""
         served_fixed_margin: Final = _fixed_margin(self.cost_breakdown)
-        return sum(min(served_fixed_margin, margin) for margin in self._fixed_margins_owed_on_success)
+        return sum(
+            _fixed_margin_charged_twice(served_fixed_margin, margin) for margin in self._fixed_margins_owed_on_success
+        )
 
     @property
     def failed_attempts_owed_on_success(self) -> tuple[ServedRound, ...]:
@@ -5249,10 +5263,11 @@ class Logging(LiteLLMLoggingBaseClass):
     ) -> tuple[datetime.datetime, datetime.datetime, object, StandardLoggingPayload | None]:
         try:
             self._copy_logged_provider_to_litellm_params()
-            if start_time is None:
-                start_time = self.start_time
-            if end_time is None:
-                end_time = datetime.datetime.now()
+            rounds_window: Final = self._rounds_window
+            if start_time is None or rounds_window is not None:
+                start_time = self.start_time if rounds_window is None else rounds_window[0]
+            if end_time is None or rounds_window is not None:
+                end_time = datetime.datetime.now() if rounds_window is None else rounds_window[1]
             # A request re-dispatched to a fallback reuses this logging object but runs in
             # its own window, so a first-token time from the previous attempt cannot belong
             # to it. Keeping it makes the attempt report a negative TTFT.
@@ -7715,6 +7730,9 @@ class Logging(LiteLLMLoggingBaseClass):
     def record_served_agentic_follow_up(self) -> None:
         """This call served an agentic follow-up's reply, so its own spend row is keyed by its upstream reply."""
         self.served_agentic_follow_up = True
+
+    def record_answer_a_deployment_hook_replaced(self, answer: "AnthropicMessagesResponse") -> None:
+        self.answer_a_deployment_hook_replaced = answer
 
     def record_answer_an_agentic_loop_replaced(
         self, answer: "AnthropicMessagesResponse | ResponsesAPIResponse"

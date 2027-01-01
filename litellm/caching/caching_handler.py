@@ -840,9 +840,9 @@ class LLMCachingHandler:
                     cache_hit: Final = True
                     end_time: Final = datetime.datetime.now()
 
-                    if not logged_by_its_parent(
-                        logging_obj.litellm_call_id
-                    ) and not _should_defer_streaming_cache_hit_callbacks(cached_result=converted_result):
+                    if not logged_by_its_parent(logging_obj) and not _should_defer_streaming_cache_hit_callbacks(
+                        cached_result=converted_result
+                    ):
                         logging_obj.handle_sync_cache_hit_success_callbacks(
                             result=converted_result,
                             start_time=start_time,
@@ -1188,7 +1188,7 @@ class LLMCachingHandler:
 
         An internal sub-call's hit fires nothing, since the parent call that folds it in logs it.
         """
-        if logged_by_its_parent(logging_obj.litellm_call_id):
+        if logged_by_its_parent(logging_obj):
             return
 
         if logging_obj.defer_async_logging and not logging_obj.stream:

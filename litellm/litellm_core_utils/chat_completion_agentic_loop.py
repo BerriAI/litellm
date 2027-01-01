@@ -409,7 +409,7 @@ def _billed_with_the_round_it_follows(
         return follow_up
     if logging_obj.bridged_chat_request is None and plan.bills_every_round:
         return _billed_as_one_request(round_served, follow_up, logging_obj)
-    if logging_obj.bridged_chat_request is None and not a_round_of_its_parent_row(logging_obj.litellm_call_id):
+    if logging_obj.bridged_chat_request is None and not a_round_of_its_parent_row(logging_obj):
         return follow_up
     if not (is_internal_call.get() or logging_obj.unpark_success_log()):
         return follow_up

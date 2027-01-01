@@ -15,6 +15,7 @@ Coverage:
 import asyncio
 import base64
 import logging
+from dataclasses import dataclass
 from datetime import datetime
 from importlib import import_module
 from types import MappingProxyType
@@ -45,6 +46,11 @@ from litellm.proxy._types import UserAPIKeyAuth
 # ---------------------------------------------------------------------------
 # Helpers
 # ---------------------------------------------------------------------------
+
+
+@dataclass(frozen=True, slots=True)
+class _RowLogger:
+    litellm_call_id: str
 
 
 class _Observed:
@@ -874,7 +880,7 @@ class TestEmulatedFileSearchHandler:
         hidden_from_own_rows = _Observed()
 
         async def provider_call(**_kwargs):
-            hidden_from_own_rows.record(logged_by_its_parent("file-search-sub-call"))
+            hidden_from_own_rows.record(logged_by_its_parent(_RowLogger("file-search-sub-call")))
             return first_resp if len(hidden_from_own_rows.values) == 1 else final_resp
 
         with (
@@ -886,7 +892,7 @@ class TestEmulatedFileSearchHandler:
                 "litellm.vector_stores.main.asearch",
                 new=AsyncMock(return_value=mock_search_response),
             ),
-            round_of_its_parent_row("mcp-round-call"),
+            round_of_its_parent_row(_RowLogger("mcp-round-call")),
         ):
             await aresponses_with_emulated_file_search(
                 input="What is deep research?",

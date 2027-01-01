@@ -4,7 +4,7 @@ import threading
 from collections.abc import AsyncIterator, Callable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import datetime, timedelta
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from importlib import import_module
 from itertools import chain
@@ -16,6 +16,7 @@ import httpx
 import openai
 import pytest
 import respx
+import time_machine
 from fastapi import Request, Response
 from fastapi.responses import StreamingResponse
 from mcp.types import Tool as MCPTool
@@ -40,11 +41,13 @@ from litellm.llms.anthropic.messages.native.mcp_handler import (
 from litellm.proxy._types import UserAPIKeyAuth
 from litellm.proxy.common_request_processing import ProxyBaseLLMRequestProcessing, cost_headers
 from litellm.proxy.common_utils.user_api_key_cache import UserApiKeyCache
+from litellm.proxy.hooks.proxy_track_cost_callback import failure_row_response_cost
 from litellm.proxy.spend_tracking.spend_tracking_utils import get_logging_payload
 from litellm.proxy.utils import ProxyLogging
 from litellm.responses.mcp.litellm_proxy_mcp_handler import LiteLLM_Proxy_MCP_Handler
 from litellm.proxy._types import SpendLogsPayload
-from litellm.types.utils import CallTypes, CostBreakdown, StandardLoggingPayload
+from litellm.types.llms.anthropic_messages.anthropic_response import AnthropicMessagesResponse
+from litellm.types.utils import CallTypes, CostBreakdown, StandardLoggingPayload, Usage
 from tests.test_litellm_rust.support.recording_server import ResponseSpec, recording_service
 
 MCP_REFERENCE = {
@@ -633,12 +636,15 @@ def _add_tool_served(execute: AsyncMock) -> Iterator[None]:
 
 
 def _serve_rounds(
-    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch, host: str, rounds: Sequence[httpx.Response]
+    respx_mock: respx.MockRouter,
+    monkeypatch: pytest.MonkeyPatch,
+    host: str,
+    rounds: Sequence[httpx.Response] | Callable[[httpx.Request], httpx.Response],
 ) -> respx.Route:
     monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
     monkeypatch.setenv("DISABLE_AIOHTTP_TRANSPORT", "True")
     litellm.in_memory_llm_clients_cache.flush_cache()
-    return respx_mock.route(host=host).mock(side_effect=list(rounds))
+    return respx_mock.route(host=host).mock(side_effect=rounds if callable(rounds) else list(rounds))
 
 
 @dataclass(frozen=True, slots=True)
@@ -822,6 +828,102 @@ async def test_auto_execute_lets_a_call_made_inside_a_round_log_its_own_row(
     request_and_its_two_rounds: Final = 3
     assert [row["call_type"] for row in hook.logged if row["call_type"] != "anthropic_messages"] == [
         "acompletion"
+    ] * request_and_its_two_rounds
+
+
+_HOOK_ANSWER: Final = _messages_round("end_turn", 3000, 900)
+
+
+class _ReplacesTheFinalAnswer(_RoundRecorder):
+    async def async_post_call_success_deployment_hook(
+        self, request_data: dict[str, object], response: object, call_type: CallTypes | None
+    ) -> object:
+        if call_type is not CallTypes.anthropic_messages or request_data.get("user") == "answer-rewriter":
+            return response
+        if not isinstance(response, dict) or response.get("id") != _ANSWERS["id"]:
+            return response
+        return await litellm.anthropic_messages(
+            model=_ROUNDS_MODEL,
+            max_tokens=1000,
+            messages=[{"role": "user", "content": "rewrite"}],
+            api_key="<API_KEY>",
+            api_base=f"https://{_ROUNDS_HOST}",
+            client=AsyncHTTPHandler(),
+            user="answer-rewriter",
+        )
+
+
+@pytest.mark.asyncio
+async def test_auto_execute_leaves_the_call_a_hook_replaced_the_last_round_with_to_the_hooks_own_row(
+    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch, messages_entry: str
+):
+    plain_rows: Final = await _plain_rows(respx_mock, monkeypatch, (_ASKS_FOR_ADD, _ANSWERS, _HOOK_ANSWER))
+    hook: Final = _ReplacesTheFinalAnswer()
+    monkeypatch.setattr(litellm, "callbacks", [hook])
+    recorder, served = await _auto_execute(
+        respx_mock,
+        monkeypatch,
+        (_ok(_ASKS_FOR_ADD), _ok(_ANSWERS), _ok(_HOOK_ANSWER)),
+        stream=False,
+        call_id=f"mcp-messages-hook-replaces-{messages_entry}",
+    )
+    await _settled()
+
+    assert isinstance(served, _Served)
+    assert len(recorder.logged) == 1
+    _assert_bills(recorder.logged[0], plain_rows[:2])
+    assert sorted((row["prompt_tokens"], row["completion_tokens"]) for row in hook.logged) == [
+        (418 + 492, 68 + 432),
+        (3000, 900),
+    ]
+    assert sum(row["response_cost"] for row in hook.logged) == pytest.approx(
+        sum(plain["response_cost"] for plain in plain_rows)
+    )
+    assert (served.usage()["input_tokens"], served.usage()["output_tokens"]) == (418 + 492, 68 + 432)
+
+
+_CLASSIFIER_PROMPT: Final = "classify this request"
+
+
+class _HookForwardingTheCallId(_RoundRecorder):
+    async def async_pre_call_deployment_hook(
+        self, kwargs: dict[str, object], call_type: CallTypes | None
+    ) -> dict[str, object] | None:
+        if call_type is CallTypes.anthropic_messages and kwargs.get("user") != "classifier":
+            await litellm.anthropic_messages(
+                model=_ROUNDS_MODEL,
+                max_tokens=10,
+                messages=[{"role": "user", "content": _CLASSIFIER_PROMPT}],
+                mock_response="benign",
+                litellm_call_id=kwargs["litellm_call_id"],
+                user="classifier",
+            )
+        return None
+
+
+@pytest.mark.parametrize("stream", [False, True])
+@pytest.mark.asyncio
+async def test_auto_execute_lets_a_call_inside_a_round_that_reuses_the_requests_call_id_log_its_own_row(
+    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch, messages_entry: str, stream: bool
+):
+    hook: Final = _HookForwardingTheCallId()
+    monkeypatch.setattr(litellm, "callbacks", [hook])
+    call_id: Final = f"mcp-messages-nested-call-reuses-the-id-{messages_entry}-{stream}"
+    recorder, served = await _auto_execute(
+        respx_mock,
+        monkeypatch,
+        (_ok(_ASKS_FOR_ADD), _ok(_ANSWERS)),
+        stream=stream,
+        call_id=call_id,
+        extra=MappingProxyType({"litellm_call_id": call_id}),
+    )
+    await _settled()
+
+    assert isinstance(served, _Served)
+    assert len(recorder.logged) == 1
+    request_and_its_two_rounds: Final = 3
+    assert [row["messages"] for row in hook.logged if row["messages"] != recorder.logged[0]["messages"]] == [
+        [{"role": "user", "content": _CLASSIFIER_PROMPT}]
     ] * request_and_its_two_rounds
 
 
@@ -1149,7 +1251,7 @@ async def _proxy_cost_headers(rounds: Sequence[Mapping[str, object]], stream: bo
                 }
             ),
             fastapi_response=fastapi_response,
-            user_api_key_dict=UserAPIKeyAuth(api_key="<API_KEY>", user_id="user-a"),
+            user_api_key_dict=UserAPIKeyAuth(api_key="<API_KEY>", user_id="user-a", request_route="/v1/messages"),
             route_type="anthropic_messages",
             proxy_logging_obj=ProxyLogging(user_api_key_cache=UserApiKeyCache()),
             general_settings={},
@@ -1385,6 +1487,47 @@ async def test_auto_execute_bills_every_round_on_the_failure_row_when_a_post_cal
     assert recorder.logged == ()
     assert len(recorder.failed) == 1
     _assert_bills(recorder.failed[0], plain_rows)
+
+
+class _ChargedFailureRows(CustomLogger):
+    def __init__(self) -> None:
+        super().__init__()
+        self.charged: tuple[float, ...] = ()
+
+    async def async_post_call_failure_hook(
+        self,
+        request_data: dict[str, object],
+        original_exception: Exception,
+        user_api_key_dict: UserAPIKeyAuth,
+        traceback_str: str | None = None,
+    ) -> None:
+        self.charged = (*self.charged, failure_row_response_cost(request_data))
+
+
+@pytest.mark.parametrize(
+    "rounds",
+    [pytest.param((_ANSWERS,), id="one-round"), pytest.param((_ASKS_FOR_ADD, _ANSWERS), id="two-rounds")],
+)
+@pytest.mark.asyncio
+async def test_auto_execute_charges_a_stream_a_callback_blocks_after_its_last_chunk_once(
+    respx_mock: respx.MockRouter,
+    monkeypatch: pytest.MonkeyPatch,
+    messages_entry: str,
+    rounds: Sequence[Mapping[str, object]],
+):
+    _ = respx_mock.route(host="127.0.0.1").pass_through()
+    plain_rows: Final = await _plain_rows(respx_mock, monkeypatch, rounds)
+    recorder: Final = _RoundRecorder()
+    failure_rows: Final = _ChargedFailureRows()
+    monkeypatch.setattr(litellm, "callbacks", [recorder, failure_rows, _BlocksAtTheEndOfTheStream()])
+    _ = await _proxy_cost_headers(rounds, stream=True)
+    await recorder.settled(logged=1)
+
+    assert len(failure_rows.charged) == 1
+    assert sum(row["response_cost"] for row in recorder.logged) + sum(failure_rows.charged) == pytest.approx(
+        sum(plain["response_cost"] for plain in plain_rows)
+    )
+
 
 @pytest.mark.asyncio
 async def test_auto_execute_bills_its_one_round_when_the_model_stops_for_a_tool_it_never_named(
@@ -1945,6 +2088,236 @@ async def test_auto_execute_bills_the_claude_rounds_a_router_fell_back_to_after_
         sum(plain["response_cost"] for plain in (*plain_bridged_rows, *plain_claude_rows))
     )
     assert all(plain["response_cost"] > 0 for plain in (*plain_bridged_rows, *plain_claude_rows))
+
+
+@pytest.mark.parametrize("stream", [False, True])
+@pytest.mark.asyncio
+async def test_auto_execute_prices_the_rounds_a_router_fell_back_to_at_their_own_deployments_price(
+    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch, messages_entry: str, stream: bool
+):
+    _ = respx_mock.route(host="127.0.0.1").pass_through()
+    overloaded: Final = httpx.Response(
+        500, content=json.dumps({"type": "error", "error": {"type": "api_error", "message": "overloaded"}})
+    )
+    bridged_rounds: Final = (_chat_round("tool_calls", 300, 50), _chat_round("stop", 350, 60))
+    recorder: Final = _RoundRecorder()
+    logging_obj: Final = _rounds_logging_obj(
+        recorder, f"mcp-messages-fell-back-to-bridged-{messages_entry}-{stream}", stream
+    )
+    with (
+        _upstream_answering((_ok(_ASKS_FOR_ADD), overloaded, *(_ok(body) for body in bridged_rounds))) as api_base,
+        _add_tool_served(AsyncMock(return_value=list(_ADDED))),
+    ):
+        router: Final = litellm.Router(
+            model_list=[
+                {
+                    "model_name": "mcp-claude",
+                    "litellm_params": {"model": _ROUNDS_MODEL, "api_key": "<API_KEY>", "api_base": api_base},
+                },
+                {
+                    "model_name": "mcp-bridged",
+                    "litellm_params": {
+                        "model": _BRIDGED_MODEL,
+                        "api_key": "<API_KEY>",
+                        "api_base": f"{api_base}/v1",
+                        **_BRIDGED_PRICING,
+                    },
+                },
+            ],
+            fallbacks=[{"mcp-claude": ["mcp-bridged"]}],
+            num_retries=0,
+            retry_after=0,
+        )
+        result: Final = await router.aanthropic_messages(
+            model="mcp-claude",
+            max_tokens=1000,
+            messages=[dict(_ASK)],
+            tools=[dict(_ADD_REFERENCE)],
+            stream=stream,
+            litellm_logging_obj=logging_obj,
+        )
+        await _served(result)
+        await recorder.settled(logged=1)
+    plain_claude_rows: Final = await _plain_rows(respx_mock, monkeypatch, (_ASKS_FOR_ADD,))
+    plain_bridged_rows: Final = await _plain_rows(
+        respx_mock, monkeypatch, bridged_rounds, _BRIDGED_MODEL, _BRIDGED_PRICING
+    )
+
+    assert len(recorder.logged) == 1
+    assert recorder.logged[0]["response_cost"] == pytest.approx(
+        sum(plain["response_cost"] for plain in (*plain_claude_rows, *plain_bridged_rows))
+    )
+
+
+_PRIMARY_MODEL: Final = "anthropic/claude-sonnet-5-6"
+_MIXED_TURN: Final = MappingProxyType(
+    {
+        **_ASKS_FOR_ADD,
+        "id": "msg_mixed",
+        "content": [
+            {"type": "tool_use", "id": "toolu_add", "name": "add", "input": {"a": 2, "b": 3}},
+            {"type": "tool_use", "id": "toolu_read", "name": "Read", "input": {"file_path": "/etc/hostname"}},
+        ],
+    }
+)
+
+
+@pytest.mark.asyncio
+async def test_auto_execute_keeps_the_fixed_margin_a_failed_attempt_paid_when_its_fallback_is_served_from_the_cache(
+    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch, messages_entry: str
+):
+    from litellm.caching.caching import Cache
+
+    fixed_margin: Final = 0.25
+    monkeypatch.setattr(litellm, "cost_margin_config", {"anthropic": {"fixed_amount": fixed_margin}})
+    monkeypatch.setattr(litellm, "cache", Cache(type="local"))
+    _ = respx_mock.route(host="127.0.0.1").pass_through()
+    execute: Final = AsyncMock(side_effect=[list(_ADDED), RuntimeError("the math server timed out"), list(_ADDED)])
+    filler: Final = _RoundRecorder()
+    recorder: Final = _RoundRecorder()
+    with _upstream_answering((_ok(_MIXED_TURN), _ok(_MIXED_TURN))) as api_base, _add_tool_served(execute):
+        router: Final = litellm.Router(
+            model_list=[
+                {
+                    "model_name": "mcp-primary",
+                    "litellm_params": {"model": _PRIMARY_MODEL, "api_key": "<API_KEY>", "api_base": api_base},
+                },
+                {
+                    "model_name": "mcp-backup",
+                    "litellm_params": {"model": _ROUNDS_MODEL, "api_key": "<API_KEY>", "api_base": api_base},
+                },
+            ],
+            fallbacks=[{"mcp-primary": ["mcp-backup"]}],
+            num_retries=0,
+            retry_after=0,
+            cache_responses=True,
+        )
+        for model, logged_by in (("mcp-backup", filler), ("mcp-primary", recorder)):
+            await router.aanthropic_messages(
+                model=model,
+                max_tokens=1000,
+                messages=[dict(_ASK)],
+                tools=[dict(_ADD_REFERENCE), dict(READ_TOOL)],
+                stream=False,
+                litellm_logging_obj=_rounds_logging_obj(
+                    logged_by, f"mcp-messages-cached-fallback-{model}-{messages_entry}", False
+                ),
+            )
+            await logged_by.settled(logged=1)
+    monkeypatch.setattr(litellm, "cache", None)
+    plain_primary_rows: Final = await _plain_rows(respx_mock, monkeypatch, (_MIXED_TURN,), _PRIMARY_MODEL)
+
+    assert plain_primary_rows[0]["response_cost"] > fixed_margin
+    assert len(recorder.logged) == 1
+    assert recorder.logged[0]["response_cost"] == pytest.approx(plain_primary_rows[0]["response_cost"])
+
+
+def test_an_attempt_whose_search_follow_up_failed_owes_the_attempt_that_serves_its_fixed_margin_once() -> None:
+    from litellm.litellm_core_utils.agentic_followup_failure import mark_agentic_followup_failure
+    from litellm.llms.anthropic.messages.native.mcp_round_billing import BilledRounds, RoundBilling
+    from litellm.responses.mcp.round_billing import RoundCharge
+
+    fixed_margin: Final = 0.25
+    paid_round: Final = BilledRounds(
+        response=cast(AnthropicMessagesResponse, dict(_ASKS_FOR_ADD)),
+        usage=cast(Mapping[str, object], _ASKS_FOR_ADD["usage"]),
+        charge=RoundCharge(
+            0.3,
+            CostBreakdown(total_cost=0.3, margin_fixed_amount=fixed_margin, margin_total_amount=fixed_margin),
+            False,
+        ),
+        chat_usage=Usage(prompt_tokens=418, completion_tokens=68, total_tokens=486),
+        bridged=None,
+        started_at=datetime(2026, 1, 1),
+        ended_at=datetime(2026, 1, 1),
+    )
+    search_follow_up: Final = (Usage(prompt_tokens=117, completion_tokens=19, total_tokens=136), 0.26)
+    follow_up_failed: Final = RuntimeError("the search follow-up failed")
+    mark_agentic_followup_failure(follow_up_failed, (search_follow_up,))
+    logging_obj: Final = _rounds_logging_obj(_RoundRecorder(), "mcp-messages-search-follow-up-failed", False)
+    billing: Final = RoundBilling.of(logging_obj)
+    with pytest.raises(RuntimeError), billing.billed_on_failure(paid_round):
+        raise follow_up_failed
+
+    billing.start()
+    logging_obj.record_every_round_breakdown(
+        CostBreakdown(total_cost=0.4, margin_fixed_amount=fixed_margin, margin_total_amount=fixed_margin)
+    )
+
+    assert logging_obj.with_failed_attempts_owed(0.4) == pytest.approx(
+        0.4 + (0.3 - fixed_margin) + (search_follow_up[1] - fixed_margin)
+    )
+
+
+_TOOL_LISTING_SECONDS: Final = 2.5
+_ROUND_SECONDS: Final = 0.4
+_TOOL_RUN_SECONDS: Final = 5.0
+
+
+@pytest.mark.parametrize(
+    ("rounds", "row_seconds"),
+    [
+        pytest.param((_ANSWERS,), _ROUND_SECONDS, id="one-round"),
+        pytest.param((_ASKS_FOR_ADD, _ANSWERS), _ROUND_SECONDS + _TOOL_RUN_SECONDS + _ROUND_SECONDS, id="two-rounds"),
+    ],
+)
+@pytest.mark.parametrize("stream", [False, True])
+@pytest.mark.asyncio
+async def test_auto_execute_logs_its_row_from_the_first_rounds_start_to_the_last_rounds_end(
+    respx_mock: respx.MockRouter,
+    monkeypatch: pytest.MonkeyPatch,
+    messages_entry: str,
+    stream: bool,
+    rounds: Sequence[Mapping[str, object]],
+    row_seconds: float,
+):
+    add_tool: Final = MCPTool.model_validate({"name": "add", "inputSchema": {"type": "object"}}, by_name=False)
+    answers: Final = iter(rounds)
+    recorder: Final = _RoundRecorder()
+    with time_machine.travel(datetime(2026, 3, 2, 9), tick=False) as traveller:
+        requested_at: Final = datetime.now()
+
+        async def tools_listed(*args: object, **kwargs: object) -> tuple[list[MCPTool], dict[str, str]]:
+            traveller.shift(_TOOL_LISTING_SECONDS)
+            return [add_tool], {"add": "math"}
+
+        async def tool_ran(**kwargs: object) -> list[dict[str, object]]:
+            traveller.shift(_TOOL_RUN_SECONDS)
+            return list(_ADDED)
+
+        def round_answered(request: httpx.Request) -> httpx.Response:
+            traveller.shift(_ROUND_SECONDS)
+            return _ok(next(answers))
+
+        _ = _serve_rounds(respx_mock, monkeypatch, _ROUNDS_HOST, round_answered)
+        with (
+            patch.object(
+                LiteLLM_Proxy_MCP_Handler,
+                "process_mcp_tools_without_openai_transform",
+                AsyncMock(side_effect=tools_listed),
+            ),
+            patch.object(LiteLLM_Proxy_MCP_Handler, "execute_tool_calls", AsyncMock(side_effect=tool_ran)),
+        ):
+            result: Final = await litellm.anthropic_messages(
+                model=_ROUNDS_MODEL,
+                max_tokens=1000,
+                messages=[dict(_ASK)],
+                tools=[dict(_ADD_REFERENCE)],
+                api_key="<API_KEY>",
+                api_base=f"https://{_ROUNDS_HOST}",
+                stream=stream,
+                client=AsyncHTTPHandler(),
+                litellm_logging_obj=_rounds_logging_obj(
+                    recorder, f"mcp-messages-row-window-{messages_entry}-{stream}-{len(rounds)}", stream
+                ),
+            )
+            _ = await _served(result)
+            await recorder.settled(logged=1)
+
+    assert len(recorder.logged) == 1
+    row: Final = recorder.logged[0]
+    assert row["startTime"] == pytest.approx((requested_at + timedelta(seconds=_TOOL_LISTING_SECONDS)).timestamp())
+    assert row["endTime"] - row["startTime"] == pytest.approx(row_seconds)
 
 
 READ_TOOL: Final = {

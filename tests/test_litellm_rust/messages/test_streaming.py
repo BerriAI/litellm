@@ -1,6 +1,8 @@
 import asyncio
 import dataclasses
 import gc
+import os
+import textwrap
 from collections.abc import AsyncIterator, Iterator
 from typing import Final
 
@@ -10,6 +12,7 @@ import pytest
 import litellm
 from tests.test_litellm_rust.messages.data import MESSAGES_EVENTS, MESSAGES_RESPONSE, call
 from tests.test_litellm_rust.support.callback_recorder import RecordingLogger, drain_logging
+from tests.test_litellm_rust.support.child_interpreter import run_child_interpreter
 from tests.test_litellm_rust.support.isolation import rebound
 from tests.test_litellm_rust.support.recording_server import RecordingServer, ResponseSpec, relaxed
 from tests.test_litellm_rust.support.routing import assert_served_natively
@@ -213,3 +216,79 @@ async def test_stream_logs_the_request_body_as_input_in_the_python_handler_key_o
             '"metadata":{"user_id":"user-1"},"stop_sequences":["END"],"stream":true,"system":"Be brief"}',
         }
     ]
+
+
+_ASKS_FOR_ADD: Final = {
+    **MESSAGES_RESPONSE,
+    "id": "msg_asks_for_add",
+    "content": [{"type": "tool_use", "id": "toolu_add", "name": "add", "input": {"a": 2, "b": 3}}],
+    "stop_reason": "tool_use",
+    "usage": {"input_tokens": 11, "output_tokens": 7},
+}
+_MCP_STREAM_HELD_UNTIL_EXIT: Final = textwrap.dedent(
+    """
+    import asyncio
+    import os
+    from unittest.mock import AsyncMock, patch
+
+    from mcp.types import Tool
+
+    import litellm
+    from litellm.integrations.custom_logger import CustomLogger
+    from litellm.responses.mcp.litellm_proxy_mcp_handler import LiteLLM_Proxy_MCP_Handler
+    from litellm.rust_bridge import catalog
+    from litellm.rust_bridge.catalog import Route, RouteRule
+    from litellm.rust_bridge.configuration import Rollout
+
+    catalog.RULES = (RouteRule(Route.MESSAGES, Rollout.RUST_REQUIRED), *catalog.RULES)
+
+
+    class PrintsTheRow(CustomLogger):
+        async def async_log_success_event(self, kwargs, response_obj, start_time, end_time):
+            row = kwargs["standard_logging_object"]
+            print("ROW", row["prompt_tokens"], row["completion_tokens"], flush=True)
+
+
+    litellm.callbacks = [PrintsTheRow()]
+    add = Tool.model_validate({"name": "add", "inputSchema": {"type": "object"}}, by_name=False)
+    patch.object(
+        LiteLLM_Proxy_MCP_Handler,
+        "process_mcp_tools_without_openai_transform",
+        AsyncMock(return_value=([add], {"add": "math"})),
+    ).start()
+    patch.object(
+        LiteLLM_Proxy_MCP_Handler,
+        "execute_tool_calls",
+        AsyncMock(return_value=[{"tool_call_id": "toolu_add", "result": "5", "name": "add"}]),
+    ).start()
+    HELD = asyncio.run(
+        litellm.anthropic_messages(
+            model="anthropic/claude-sonnet-5",
+            max_tokens=64,
+            messages=[{"role": "user", "content": "Add 2 and 3"}],
+            tools=[
+                {"type": "mcp", "server_label": "math", "server_url": "litellm_proxy/mcp/math", "require_approval": "never"}
+            ],
+            api_key="test-key",
+            api_base=os.environ["UPSTREAM"],
+            stream=True,
+        )
+    )
+    print("HELD", flush=True)
+    """
+)
+
+
+def test_stream_of_mcp_rounds_a_script_holds_until_it_exits_still_logs_its_row(server: RecordingServer) -> None:
+    server.enqueue(ResponseSpec(body=_ASKS_FOR_ADD))
+    server.enqueue(ResponseSpec(body=MESSAGES_RESPONSE))
+
+    result: Final = run_child_interpreter(
+        _MCP_STREAM_HELD_UNTIL_EXIT,
+        env={**os.environ, "UPSTREAM": server.base_url, "LITELLM_LOCAL_MODEL_COST_MAP": "True"},
+        timeout=120,
+    )
+
+    assert_served_natively(server, count=2)
+    assert result.returncode == 0, result.stderr
+    assert result.stdout.splitlines() == ["HELD", "ROW 16 11"]
