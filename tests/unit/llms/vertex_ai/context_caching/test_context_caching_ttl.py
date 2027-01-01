@@ -95,7 +95,7 @@ class TestTTLExtraction:
         assert ttl == "3600s"
 
     def test_extract_ttl_from_multiple_messages(self):
-        """Test extracting TTL from multiple cached messages (should return first valid one)"""
+        """Test extracting TTL from multiple cached messages (should return the longest valid one)"""
         messages = [
             {
                 "role": "system",
@@ -120,7 +120,7 @@ class TestTTLExtraction:
         ]
 
         ttl = extract_ttl_from_cached_messages(messages)
-        assert ttl == "7200s"  # Should return the first valid TTL found
+        assert ttl == "7200s"
 
     def test_extract_ttl_no_cache_control(self):
         """Test extracting TTL from messages without cache_control"""
