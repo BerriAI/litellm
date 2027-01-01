@@ -8254,6 +8254,40 @@ class TestResponsesInputTokens:
             {"role": "user", "content": "What does a reviewer do first?"},
         ]
 
+    def test_resent_reasoning_notes_are_not_counted_as_user_turns(self) -> None:
+        from litellm.litellm_core_utils.token_counter import TurnFraming
+
+        def note(text: str) -> dict[str, object]:
+            return {"type": "reasoning", "id": "rs_1", "summary": [{"type": "summary_text", "text": text}]}
+
+        def reply(text: str) -> dict[str, object]:
+            return {"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": text}]}
+
+        response, counter = self._post_input_tokens(
+            {
+                "model": "perplexity/xai/grok-4.3",
+                "input": [
+                    {"role": "user", "content": "What is the capital of France?"},
+                    note("That is Paris."),
+                    reply("Paris."),
+                    {"role": "user", "content": "And of Spain?"},
+                    note("That is Madrid."),
+                    reply("Madrid."),
+                    {"role": "user", "content": "And of Italy?"},
+                ],
+            }
+        )
+
+        assert response.status_code == 200, response.text
+        counted: Final = counter.call_args.kwargs["request"].messages
+        assert [(message["role"], message["content"]) for message in counted if message["role"] == "user"] == [
+            ("user", "What is the capital of France?"),
+            ("user", "And of Spain?"),
+            ("user", "And of Italy?"),
+        ]
+        assert ("assistant", "That is Paris.") in [(message["role"], message["content"]) for message in counted]
+        assert TurnFraming(user_turn=19).tokens(counted) == 2 * 19
+
     def test_resent_gemini_web_searches_are_left_out_of_the_counted_messages(self) -> None:
         question: Final = {"role": "user", "content": "Find a fruit tree"}
         follow_up: Final = {"role": "user", "content": "Which one fruits first?"}

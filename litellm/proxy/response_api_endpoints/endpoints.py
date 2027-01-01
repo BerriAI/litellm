@@ -28,6 +28,7 @@ from fastapi import APIRouter, Depends, HTTPException, Request, Response
 from fastapi.responses import JSONResponse
 from openai.types.responses import ResponseItemList
 from openai.types.responses.response_create_params import ResponseInputParam
+from openai.types.responses.response_input_item_param import ResponseInputItemParam
 from pydantic import BeforeValidator, ConfigDict, JsonValue, TypeAdapter, ValidationError, with_config
 from starlette.websockets import WebSocket, WebSocketDisconnect
 from typing_extensions import NotRequired, ReadOnly, TypedDict
@@ -1913,7 +1914,7 @@ def _responses_input_as_token_count_messages(
     )
 
     transformed: Final = LiteLLMCompletionResponsesConfig.transform_responses_api_input_to_messages(
-        input=input_value,
+        input=input_value if isinstance(input_value, str) else _reasoning_items_as_model_output(input_value),
         responses_api_request={
             "instructions": request_params.get("instructions"),
             "tools": request_params.get("tools"),
@@ -1923,6 +1924,18 @@ def _responses_input_as_token_count_messages(
     return tuple(
         message if isinstance(message, dict) else message.model_dump(exclude_none=True) for message in transformed
     )
+
+
+def _reasoning_items_as_model_output(input_items: ResponseInputParam) -> ResponseInputParam:
+    """A resent reasoning item carries no role, and the transform reads a roleless item as a user message. Counted
+    that way it is one more user turn, so a provider that bills per user turn was charged a turn for each note the
+    model wrote. The note is the model's output, so it counts as assistant text."""
+    return [
+        cast(ResponseInputItemParam, {**item, "role": "assistant"})  # cast-ok: a reasoning item plus the role it lacks
+        if item.get("type") == "reasoning" and not item.get("role")
+        else item
+        for item in input_items
+    ]
 
 
 @router.post(
