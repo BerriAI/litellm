@@ -7,6 +7,8 @@ import { navigateToPage } from "../../helpers/navigation";
 const END_FADE_PX = 40;
 const STRIP_WIDTH_PX = 360;
 const NARROW_STRIP_WIDTH_PX = 250;
+const NARROWEST_STRIP_WIDTH_PX = 130;
+const NEIGHBOR_VISIBLE_PX = 20;
 
 type TabUnderFade = { name: string; x: number; y: number };
 
@@ -42,6 +44,17 @@ const pointInEndFadeOfTabWithNext = (strip: Locator): Promise<TabUnderFade | nul
       y: box.top + box.height / 2,
     };
   }, END_FADE_PX);
+
+type VisiblePart = { width: number; x: number; y: number };
+
+const visiblePartOfTab = (strip: Locator, index: number): Promise<VisiblePart> =>
+  strip.evaluate((list, tabIndex) => {
+    const bounds = list.getBoundingClientRect();
+    const box = list.querySelectorAll<HTMLElement>('[role="tab"]')[tabIndex].getBoundingClientRect();
+    const left = Math.max(box.left, bounds.left);
+    const right = Math.min(box.right, bounds.right);
+    return { width: right - left, x: (left + right) / 2, y: box.top + box.height / 2 };
+  }, index);
 
 const isClearOfEndFade = async (strip: Locator, tab: Locator): Promise<boolean> => {
   const list = await strip.elementHandle();
@@ -101,6 +114,35 @@ test.describe("Settings tab strips", () => {
           .toBe(true);
       });
     }
+
+    test(`a mouse alone steps to every ${title} tab and back in a ${NARROWEST_STRIP_WIDTH_PX}px strip`, async ({
+      page,
+    }) => {
+      await navigateToPage(page, settingsPage);
+      const strip = page.getByRole("tablist").filter({ has: page.getByRole("tab", { name: oneTab, exact: true }) });
+      const tabs = strip.getByRole("tab");
+      await expect(tabs.first()).toBeVisible();
+      await strip.evaluate((list, width) => {
+        list.style.maxWidth = `${width}px`;
+      }, NARROWEST_STRIP_WIDTH_PX);
+
+      const tabCount = await tabs.count();
+      const openIndex = await tabs.evaluateAll((all) =>
+        all.findIndex((tab) => tab.getAttribute("aria-selected") === "true"),
+      );
+      const stepTo = async (index: number) => {
+        await expect
+          .poll(async () => (await visiblePartOfTab(strip, index)).width, {
+            message: `tab ${index} of ${title} should peek into the strip before the click`,
+          })
+          .toBeGreaterThanOrEqual(NEIGHBOR_VISIBLE_PX);
+        const target = await visiblePartOfTab(strip, index);
+        await page.mouse.click(target.x, target.y);
+        await expect(tabs.nth(index)).toHaveAttribute("aria-selected", "true");
+      };
+      for (let index = openIndex + 1; index < tabCount; index++) await stepTo(index);
+      for (let index = tabCount - 2; index >= 0; index--) await stepTo(index);
+    });
 
     test(`a double-click on a ${title} tab under the end fade opens that tab`, async ({ page }) => {
       await navigateToPage(page, settingsPage);

@@ -77,7 +77,7 @@ describe("PageTabsTrigger", () => {
       </PageTabs>,
     );
 
-  it("should open the tab a double-click lands on and run its click handler for both clicks", () => {
+  it("should open the tab a double-click is on and run its click handler for both clicks", () => {
     const onClick = vi.fn();
     renderAdminTabs(onClick);
 
@@ -155,5 +155,32 @@ describe("PageTabsList", () => {
     );
 
     expect(scrollBy).toHaveBeenCalledWith({ left: 13 });
+  });
+
+  it("should not move the strip when the open tab is clicked again while a neighbor still shows", () => {
+    renderWithProviders(
+      <PageTabs defaultValue="security">
+        <PageTabsList aria-label="Admin settings sections">
+          <PageTabsTrigger value="sso">SSO Settings</PageTabsTrigger>
+          <PageTabsTrigger value="security">Security Settings</PageTabsTrigger>
+          <PageTabsTrigger value="scim">SCIM</PageTabsTrigger>
+        </PageTabsList>
+      </PageTabs>,
+    );
+    const strip = screen.getByRole("tablist", { name: "Admin settings sections" });
+    const scrollBy = vi.fn();
+    strip.scrollBy = scrollBy;
+    vi.spyOn(strip, "getBoundingClientRect").mockReturnValue(box(16, 146));
+    vi.spyOn(screen.getByRole("tab", { name: "SSO Settings" }), "getBoundingClientRect").mockReturnValue(
+      box(-160, -96),
+    );
+    const openTab = screen.getByRole("tab", { name: "Security Settings" });
+    vi.spyOn(openTab, "getBoundingClientRect").mockReturnValue(box(-72, 98));
+    vi.spyOn(screen.getByRole("tab", { name: "SCIM" }), "getBoundingClientRect").mockReturnValue(box(122, 160));
+
+    fireEvent.click(openTab);
+
+    expect(openTab).toHaveAttribute("aria-selected", "true");
+    expect(scrollBy).not.toHaveBeenCalled();
   });
 });

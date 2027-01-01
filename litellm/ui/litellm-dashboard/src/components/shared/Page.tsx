@@ -2,7 +2,7 @@
 
 import { useEffect, useRef, type ComponentProps, type ReactNode } from "react";
 import { ToolbarSeparator } from "@/components/shared/ToolbarSeparator";
-import { isRepeatClickOnUnselectedTab, revealSelectedTab, revealTab } from "@/components/shared/tabStripReveal";
+import { isRepeatClickOnUnselectedTab, revealClickedTab, revealSelectedTab } from "@/components/shared/tabStripReveal";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { cn } from "@/lib/cva.config";
 
@@ -69,7 +69,7 @@ export function PageTabsTrigger({ className, onClick, ...props }: PageTabsTrigge
       event.preventBaseUIHandler();
       return;
     }
-    revealTab(event.currentTarget);
+    revealClickedTab(event.currentTarget);
     onClick?.(event);
   };
   return (
