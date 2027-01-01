@@ -20,11 +20,12 @@ from litellm.integrations.SlackAlerting.slack_alerting import SlackAlerting
 from litellm_enterprise.enterprise_callbacks.send_emails.smtp_email import SMTPEmailLogger
 from litellm.caching.dual_cache import DualCache
 from litellm.caching.redis_batch import request_redis_batch_scope
+from litellm.llms.base_llm.guardrail_translation.base_translation import BaseTranslation
 from litellm.llms.custom_httpx.httpx_handler import HTTPHandler
 from litellm.models.team import LiteLLM_TeamTableCachedObj, Member
 from litellm.models.user import LiteLLM_UserTable
 from litellm.proxy import proxy_server
-from litellm.proxy._types import LiteLLM_JWTAuth, LiteLLM_TeamTable
+from litellm.proxy._types import LiteLLM_JWTAuth, LiteLLM_TeamTable, ProxyException
 from litellm.proxy.auth import core
 from litellm.proxy.auth import denial as auth_denial
 from litellm.proxy.auth import jwt as proxy_jwt
@@ -217,6 +218,218 @@ async def test_a_session_token_carries_the_email_on_its_user_row(
 
     assert key is not None
     assert (key.user_id, key.user_role, key.user_email) == ("u1", user_role, "stored@example.com")
+
+
+FIRST_CREATED: Final = datetime(2026, 3, 1, 9, 30, 15, 123000, tzinfo=timezone.utc)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("minted_for", "stored", "admitted"),
+    [
+        (FIRST_CREATED, FIRST_CREATED, True),
+        (FIRST_CREATED, FIRST_CREATED.replace(tzinfo=None), True),
+        (FIRST_CREATED.replace(tzinfo=None), FIRST_CREATED, True),
+        (FIRST_CREATED, FIRST_CREATED.replace(microsecond=124000), False),
+        (FIRST_CREATED, datetime(2026, 3, 2, 8, 0, tzinfo=timezone.utc), False),
+        (FIRST_CREATED, None, False),
+        (None, datetime(2026, 3, 2, 8, 0, tzinfo=timezone.utc), True),
+    ],
+    ids=[
+        "same-row",
+        "same-row-read-without-tz",
+        "same-row-minted-without-tz",
+        "row-created-again-a-millisecond-later",
+        "row-created-again-a-day-later",
+        "row-with-no-creation-time",
+        "token-minted-before-stamping",
+    ],
+)
+async def test_a_session_token_is_admitted_only_for_the_user_row_it_was_minted_for(
+    rust_auth_stores: RustAuthStores,
+    monkeypatch: pytest.MonkeyPatch,
+    minted_for: datetime | None,
+    stored: datetime | None,
+    admitted: bool,
+) -> None:
+    monkeypatch.setenv("LITELLM_SALT_KEY", "sk-salt-session-user-row")
+    rust_auth_stores.user.rows["u1"] = {"user_id": "u1", "user_role": "internal_user", "created_at": stored}
+    minted: Final = ExperimentalUIJWTToken.get_cli_jwt_auth_token(
+        user_info=LiteLLM_UserTable(user_id="u1", user_role="internal_user", created_at=minted_for)
+    )
+    host: Final = _host(prisma_client=MagicMock(spec=PrismaClient))
+
+    if admitted:
+        key: Final = await host.ui_key(minted)
+        assert key is not None and key.user_id == "u1"
+        return
+    with pytest.raises(ProxyException) as refused:
+        await host.ui_key(minted)
+    assert (refused.value.code, refused.value.message) == ("401", RECREATED_USER_REFUSAL)
+
+
+RECREATED_USER_REFUSAL: Final = (
+    "Authentication Error, this login was issued before user 'u1' was deleted and created again. Sign in again."
+)
+CREATED_AGAIN: Final = datetime(2026, 3, 2, 8, 0, tzinfo=timezone.utc)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("stored", "admitted"), [(FIRST_CREATED, True), (CREATED_AGAIN, False)], ids=["same-row", "row-created-again"]
+)
+async def test_a_session_token_whose_team_row_cannot_be_read_is_still_checked_against_its_user_row(
+    rust_auth_stores: RustAuthStores, monkeypatch: pytest.MonkeyPatch, stored: datetime, admitted: bool
+) -> None:
+    monkeypatch.setenv("LITELLM_SALT_KEY", "sk-salt-session-team-outage")
+    rust_auth_stores.user.rows["u1"] = {
+        "user_id": "u1",
+        "user_role": "internal_user",
+        "created_at": stored,
+        "teams": ["team-a"],
+    }
+    rust_auth_stores.team.rows["team-a"] = ConnectionError("team table unavailable")
+    minted: Final = ExperimentalUIJWTToken.get_cli_jwt_auth_token(
+        user_info=LiteLLM_UserTable(user_id="u1", user_role="internal_user", created_at=FIRST_CREATED),
+        team_id="team-a",
+    )
+    host: Final = _host(prisma_client=MagicMock(spec=PrismaClient))
+
+    if admitted:
+        key: Final = await host.ui_key(minted)
+        assert key is not None and (key.user_id, key.team_id) == ("u1", "team-a")
+        return
+    with pytest.raises(ProxyException) as refused:
+        await host.ui_key(minted)
+    assert (refused.value.code, refused.value.message) == ("401", RECREATED_USER_REFUSAL)
+
+
+@pytest.mark.asyncio
+async def test_a_fresh_session_token_is_admitted_while_this_worker_still_caches_the_deleted_users_row(
+    rust_auth_stores: RustAuthStores, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("LITELLM_SALT_KEY", "sk-salt-session-stale-cache")
+    cache: Final = UserApiKeyCache()
+    await cache.async_set_cache(
+        key=AuthObject.user("u1"),
+        value=LiteLLM_UserTable(user_id="u1", user_role="internal_user", created_at=FIRST_CREATED),
+        model_type=LiteLLM_UserTable,
+    )
+    rust_auth_stores.user.rows["u1"] = {"user_id": "u1", "user_role": "internal_user", "created_at": CREATED_AGAIN}
+    minted: Final = ExperimentalUIJWTToken.get_cli_jwt_auth_token(
+        user_info=LiteLLM_UserTable(user_id="u1", user_role="internal_user", created_at=CREATED_AGAIN)
+    )
+
+    key: Final = await _host(cache=cache, prisma_client=MagicMock(spec=PrismaClient)).ui_key(minted)
+    recached: Final = await cache.async_get_cache(key=AuthObject.user("u1"), model_type=LiteLLM_UserTable)
+
+    assert key is not None and key.user_id == "u1"
+    assert recached is not None and recached.created_at == CREATED_AGAIN
+
+
+async def _cache_holding(created_at: datetime) -> UserApiKeyCache:
+    cache: Final = UserApiKeyCache()
+    await cache.async_set_cache(
+        key=AuthObject.user("u1"),
+        value=LiteLLM_UserTable(user_id="u1", user_role="internal_user", created_at=created_at),
+        model_type=LiteLLM_UserTable,
+    )
+    return cache
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("minted_for", "cached", "refusal"),
+    [
+        (FIRST_CREATED, CREATED_AGAIN, ("401", RECREATED_USER_REFUSAL)),
+        (
+            CREATED_AGAIN,
+            FIRST_CREATED,
+            ("503", "Authentication Error, the database could not confirm the login for user 'u1'. Try again."),
+        ),
+    ],
+    ids=["old-key-cached-row-already-created-again", "new-key-stale-cached-row"],
+)
+async def test_a_session_token_is_refused_when_its_stamp_disagrees_with_the_cached_row_and_the_writer_is_down(
+    rust_auth_stores: RustAuthStores,
+    monkeypatch: pytest.MonkeyPatch,
+    minted_for: datetime,
+    cached: datetime,
+    refusal: tuple[str, str],
+) -> None:
+    monkeypatch.setenv("LITELLM_SALT_KEY", "sk-salt-session-writer-down")
+    rust_auth_stores.user.rows["u1"] = {"user_id": "u1", "user_role": "internal_user", "created_at": CREATED_AGAIN}
+    rust_auth_stores.user.writer = {"u1": ConnectionError("primary database unavailable")}
+    minted: Final = ExperimentalUIJWTToken.get_cli_jwt_auth_token(
+        user_info=LiteLLM_UserTable(user_id="u1", user_role="internal_user", created_at=minted_for)
+    )
+    host: Final = _host(cache=await _cache_holding(cached), prisma_client=MagicMock(spec=PrismaClient))
+
+    with pytest.raises(ProxyException) as refused:
+        await host.ui_key(minted)
+
+    assert (refused.value.code, refused.value.message) == refusal
+
+
+@pytest.mark.asyncio
+async def test_a_session_token_whose_team_membership_cannot_be_read_is_still_checked_against_its_user_row(
+    rust_auth_stores: RustAuthStores, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("LITELLM_SALT_KEY", "sk-salt-session-membership-outage")
+    rust_auth_stores.user.rows["u1"] = {
+        "user_id": "u1",
+        "user_role": "internal_user",
+        "created_at": CREATED_AGAIN,
+        "teams": ["team-a"],
+    }
+    rust_auth_stores.team_membership.rows[("u1", "team-a")] = ConnectionError("membership table unavailable")
+    minted: Final = ExperimentalUIJWTToken.get_cli_jwt_auth_token(
+        user_info=LiteLLM_UserTable(user_id="u1", user_role="internal_user", created_at=FIRST_CREATED),
+        team_id="team-a",
+    )
+
+    with pytest.raises(ProxyException) as refused:
+        await _host(prisma_client=MagicMock(spec=PrismaClient)).ui_key(minted)
+
+    assert (refused.value.code, refused.value.message) == ("401", RECREATED_USER_REFUSAL)
+
+
+@pytest.mark.asyncio
+async def test_a_liteadmin_session_is_refused_once_its_user_row_was_created_again(
+    rust_auth_stores: RustAuthStores, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from litellm_enterprise.proxy.liteadmin import mint_admin_session
+
+    monkeypatch.setenv("LITELLM_SALT_KEY", "sk-salt-liteadmin-user-row")
+    session: Final = mint_admin_session(
+        LiteLLM_UserTable(user_id="u1", user_role="proxy_admin", created_at=FIRST_CREATED)
+    )
+    rust_auth_stores.user.rows["u1"] = {"user_id": "u1", "user_role": "proxy_admin", "created_at": CREATED_AGAIN}
+
+    with pytest.raises(ProxyException) as refused:
+        await _host(prisma_client=MagicMock(spec=PrismaClient)).ui_key(session.credential.get_secret_value())
+
+    assert (refused.value.code, refused.value.message) == ("401", RECREATED_USER_REFUSAL)
+
+
+@pytest.mark.asyncio
+async def test_a_session_tokens_user_row_stamp_stays_out_of_everything_the_auth_object_exports(
+    rust_auth_stores: RustAuthStores, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("LITELLM_SALT_KEY", "sk-salt-session-export")
+    rust_auth_stores.user.rows["u1"] = {"user_id": "u1", "user_role": "internal_user", "created_at": FIRST_CREATED}
+    minted: Final = ExperimentalUIJWTToken.get_cli_jwt_auth_token(
+        user_info=LiteLLM_UserTable(user_id="u1", user_role="internal_user", created_at=FIRST_CREATED)
+    )
+
+    key: Final = await _host(prisma_client=MagicMock(spec=PrismaClient)).ui_key(minted)
+
+    assert key is not None
+    exported: Final = (
+        *key.model_dump(mode="json").values(),
+        *BaseTranslation.transform_user_api_key_dict_to_metadata(key).values(),
+    )
+    assert FIRST_CREATED.isoformat() not in exported and FIRST_CREATED not in exported
 
 
 @pytest.mark.asyncio

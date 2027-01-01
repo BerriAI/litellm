@@ -236,6 +236,18 @@ class UserAPIKeyAuth(LiteLLM_VerificationTokenView):  # the expected response ob
         values: Final = _BILLING_FIELDS_ADAPTER.validate_python(origin.model_dump(include=set(fields)))
         return self.model_copy(update=values)
 
+    _user_created_at: datetime | None = PrivateAttr(default=None)
+
+    @property
+    def user_created_at(self) -> datetime | None:
+        """The creation time of the user row a session token was minted for. Never serialized."""
+        return self._user_created_at
+
+    def issued_for_user_row(self, created_at: datetime | None) -> "UserAPIKeyAuth":
+        stamped: Final = self.model_copy()
+        stamped._user_created_at = created_at
+        return stamped
+
     _role_permissions: frozenset[str] = PrivateAttr(default=frozenset())
 
     @property

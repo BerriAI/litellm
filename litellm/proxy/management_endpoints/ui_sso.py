@@ -18,6 +18,7 @@ import secrets
 from collections import Counter
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from copy import deepcopy
+from datetime import datetime
 from html import escape
 from types import MappingProxyType, TracebackType
 from typing import (
@@ -274,6 +275,7 @@ def _team_detail_db(repo: TeamRepository) -> "TableActions[_TeamDetailRow]":
 _SSO_TOKEN_CLAIMS_ADAPTER: Final = TypeAdapter(Mapping[str, object])
 _DECODED_JSON: Final = TypeAdapter(object)
 _CLI_SSO_USER_MODELS_ADAPTER: Final[TypeAdapter[list[str] | None]] = TypeAdapter(list[str] | None)
+_SESSION_USER_CREATED_AT: Final[TypeAdapter[datetime | None]] = TypeAdapter(datetime | None)
 
 
 class _TeamRowGrants(LiteLLMBaseModel):
@@ -3050,6 +3052,7 @@ async def _complete_cli_sso_callback_session(
             _require_sso_user_id(user_defined_values["user_id"])
         raise HTTPException(status_code=500, detail="Failed to retrieve user information from SSO")
     resolved_user_id: Final = _require_sso_user_id(user_info.user_id)
+    signed_in_row: Final = await UserRepository(prisma_client, use_writer=True).find_by_id(resolved_user_id)
 
     retained_assertion: Final = await exchange_login_assertion_if_configured(sso_assertion)
     await retain_sso_identity_assertion_for_ema(user_id=resolved_user_id, assertion=retained_assertion)
@@ -3089,6 +3092,7 @@ async def _complete_cli_sso_callback_session(
         user_role=user_info.user_role,
         models=_CLI_SSO_USER_MODELS_ADAPTER.validate_python(user_info.models),
         user_email=user_email,
+        user_created_at=None if signed_in_row is None else signed_in_row.created_at,
         team_details=team_details,
         attribution_metadata=attribution_metadata,
         cli_sso_session_cache=cli_sso_session_cache,
@@ -3152,7 +3156,7 @@ async def _complete_cli_sso_from_browser_session(
             f"{urlencode({'redirect_to': cli_return_path})}",
             status_code=303,
         )
-    user_row: Final = await UserRepository(prisma_client).table.find_unique(
+    user_row: Final = await UserRepository(prisma_client, use_writer=True).table.find_unique(
         where={"user_id": _require_sso_user_id(session_key.user_id)}
     )
     if user_row is None:
@@ -3166,6 +3170,7 @@ async def _complete_cli_sso_from_browser_session(
         user_role=user_row.user_role,
         models=user_row.models,
         user_email=user_row.user_email,
+        user_created_at=user_row.created_at,
         team_details=team_details,
         attribution_metadata={},
         cli_sso_session_cache=cli_sso_session_cache,
@@ -3182,6 +3187,7 @@ def _store_cli_sso_session(
     user_role: str | None,
     models: Sequence[str] | None,
     user_email: str | None,
+    user_created_at: datetime | None,
     team_details: tuple[CliSsoTeamDetail, ...],
     attribution_metadata: Mapping[str, object],
     cli_sso_session_cache: DualCache,
@@ -3208,6 +3214,7 @@ def _store_cli_sso_session(
                 "user_role": user_role or LitellmUserRoles.INTERNAL_USER_VIEW_ONLY.value,
                 "models": models,
                 "user_email": user_email,
+                "user_created_at": None if user_created_at is None else user_created_at.isoformat(),
                 "teams": resolved_teams,
                 "team_details": [detail.model_dump() for detail in eligible_details],
                 "attribution_metadata": attribution_metadata,
@@ -3409,6 +3416,9 @@ async def cli_poll_key(
                 user_id=user_id,
                 user_role=session_data["user_role"],
                 models=session_data.get("models", []),
+                created_at=_SESSION_USER_CREATED_AT.validate_python(
+                    _CLI_SSO_FLOW_JSON_ADAPTER.validate_python(session_data).get("user_created_at")
+                ),
             )
 
             jwt_token: Final = ExperimentalUIJWTToken.get_cli_jwt_auth_token(

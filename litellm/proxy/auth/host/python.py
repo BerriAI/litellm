@@ -10,12 +10,12 @@ from __future__ import annotations
 import asyncio
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import datetime, timezone
 from types import MappingProxyType
-from typing import TYPE_CHECKING, Final, Protocol
+from typing import TYPE_CHECKING, Final, NoReturn, Protocol
 
 import httpx
-from fastapi import HTTPException, Request
+from fastapi import HTTPException, Request, status
 from pydantic import TypeAdapter
 
 import litellm
@@ -35,6 +35,7 @@ from litellm.proxy._types import (
     LiteLLM_OrganizationTable,
     LiteLLM_ProjectTableCachedObj,
     LiteLLM_TeamTable,
+    ProxyErrorTypes,
     ProxyException,
 )
 from litellm.proxy.agent_endpoints.identity import has_legacy_identity
@@ -83,6 +84,7 @@ from litellm.proxy.auth.host.steps.budgets import BudgetChecks, proxy_budget_ale
 from litellm.proxy.auth.jwt import claims as claims_reading
 from litellm.proxy.auth.resolvers.exceptions import KeyNotFoundError
 from litellm.proxy.auth.resolvers.grants import (
+    GrantOutcome,
     GrantResolver,
     LookupDegraded,
     ResolvedGrants,
@@ -202,6 +204,80 @@ def _attributes(team: LiteLLM_TeamTableCachedObj) -> Mapping[str, object]:
     return vars(team)
 
 
+def _utc(moment: datetime) -> datetime:
+    return moment.replace(tzinfo=timezone.utc) if moment.tzinfo is None else moment.astimezone(timezone.utc)
+
+
+def _minted_for_an_earlier_user_row(key: UserAPIKeyAuth, user: LiteLLM_UserTable | None) -> bool:
+    if key.user_created_at is None or user is None:
+        return False
+    return user.created_at is None or _utc(user.created_at) != _utc(key.user_created_at)
+
+
+def _minted_after_this_user_row(key: UserAPIKeyAuth, user: LiteLLM_UserTable | None) -> bool:
+    """A stamp newer than the row this worker read means the row is a stale copy of a user deleted and created
+    again elsewhere, since a cached row can only lag the database. A stamp older than it is refused without a read."""
+    if key.user_created_at is None or user is None:
+        return False
+    return user.created_at is None or _utc(key.user_created_at) > _utc(user.created_at)
+
+
+def _resolved_user(outcome: GrantOutcome) -> LiteLLM_UserTable | None:
+    match outcome:
+        case ResolvedGrants(user_object=user) | LookupDegraded(user_object=user):
+            return user
+        case _:
+            return None
+
+
+async def _user_object_from_database(
+    *,
+    user_id: str | None,
+    prisma_client: PrismaClient | None,
+    user_api_key_cache: UserApiKeyCache,
+    user_id_upsert: bool,
+    parent_otel_span: Span | None,
+    proxy_logging_obj: ProxyLogging | None,
+    sso_user_id: str | None,
+    user_email: str | None,
+    email_verified: bool | None = None,
+) -> LiteLLM_UserTable | None:
+    """The writer's user row, which also replaces this worker's cached copy, for a stamp the cached row did not
+    match: another worker may have deleted and re-created the user while this worker still held the old row."""
+    return await get_user_object(
+        user_id=user_id,
+        prisma_client=prisma_client,
+        user_api_key_cache=user_api_key_cache,
+        user_id_upsert=user_id_upsert,
+        parent_otel_span=parent_otel_span,
+        proxy_logging_obj=proxy_logging_obj,
+        sso_user_id=sso_user_id,
+        user_email=user_email,
+        check_db_only=True,
+        email_verified=email_verified,
+    )
+
+
+def _refuse_unconfirmed_login(user_id: str) -> NoReturn:
+    raise ProxyException(
+        message=f"Authentication Error, the database could not confirm the login for user '{user_id}'. Try again.",
+        type=ProxyErrorTypes.no_db_connection,
+        param="user_id",
+        code=status.HTTP_503_SERVICE_UNAVAILABLE,
+    )
+
+
+def _refuse_login_for_an_earlier_user_row(user_id: str) -> NoReturn:
+    with refusals_fail_authentication():
+        raise ProxyException(
+            message=f"Authentication Error, this login was issued before user '{user_id}' was deleted and created "
+            "again. Sign in again.",
+            type=ProxyErrorTypes.auth_error,
+            param="user_id",
+            code=status.HTTP_401_UNAUTHORIZED,
+        )
+
+
 @dataclass(frozen=True, slots=True)
 class PythonAuthHost:
     route: str
@@ -254,13 +330,13 @@ class PythonAuthHost:
             check_cache_only=check_cache_only,
         )
 
-    def _grants(self, prisma_client: PrismaClient | None) -> GrantResolver:
+    def _grants(self, prisma_client: PrismaClient | None, *, from_database: bool = False) -> GrantResolver:
         return GrantResolver(
             prisma_client,
             self.user_api_key_cache,
             parent_otel_span=self.parent_otel_span,
             proxy_logging_obj=self.proxy_logging_obj,
-            load_user=get_user_object,
+            load_user=_user_object_from_database if from_database else get_user_object,
             load_team=get_team_object,
             load_membership=get_team_membership,
         )
@@ -355,10 +431,24 @@ class PythonAuthHost:
         """A ``lite login`` key with the grants of its user's and team's current rows, so a `/team/update` or a
         demotion applies without a re-login. When a row cannot be read for a reason unrelated to the caller, the
         minted grants stand."""
-        outcome: Final = await self._grants(self.prisma_client).resolve(
+        cached: Final = await self._grants(self.prisma_client).resolve(
             UserLookup(user_id=key.user_id), team_id=key.team_id
         )
+        reread: Final = (
+            await self._grants(self.prisma_client, from_database=True).resolve(
+                UserLookup(user_id=key.user_id), team_id=key.team_id
+            )
+            if _minted_after_this_user_row(key, _resolved_user(cached))
+            else None
+        )
+        if isinstance(reread, LookupDegraded) and reread.user_object is None:
+            _refuse_unconfirmed_login(key.user_id or "")
+        outcome: Final = cached if reread is None else reread
         match outcome:
+            case ResolvedGrants(user_object=user) | LookupDegraded(user_object=user) if _minted_for_an_earlier_user_row(
+                key, user
+            ):
+                _refuse_login_for_an_earlier_user_row(key.user_id or "")
             case ResolvedGrants(user_object=LiteLLM_UserTable() as user, team_object=team, team_membership=membership):
                 return UserAPIKeyAuth.model_validate(
                     MappingProxyType(

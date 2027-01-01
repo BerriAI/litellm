@@ -89,7 +89,9 @@ async def mint_proxy_credential(
         return "not_a_member"
     role: Final = effective_user_role(user.user_role).value
     key: Final = ExperimentalUIJWTToken.get_cli_jwt_auth_token(
-        user_info=LiteLLM_UserTable(user_id=user.user_id, user_role=role, models=user.models),
+        user_info=LiteLLM_UserTable(
+            user_id=user.user_id, user_role=role, models=user.models, created_at=user.created_at
+        ),
         team_id=team_id,
         team_alias=selected.team_alias,
         team_models=selected.team_models,
