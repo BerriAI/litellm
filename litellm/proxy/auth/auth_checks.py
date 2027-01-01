@@ -8601,6 +8601,8 @@ async def tag_max_budget_check_for_tags(
     user_api_key_cache: UserApiKeyCache,
     proxy_logging_obj: ProxyLogging,
     valid_token: UserAPIKeyAuth | None,
+    *,
+    alert_soft_budget: bool = True,
 ) -> None:
     if prisma_client is None or not tags:
         return
@@ -8632,7 +8634,8 @@ async def tag_max_budget_check_for_tags(
             for tag_name, tag_object, budget in budgeted
         ]
     )
-    for (tag_name, tag_object, budget), tag_spend in zip(budgeted, spends, strict=True):
+    soft_budget_checks: Final = zip(budgeted, spends, strict=True) if alert_soft_budget else ()
+    for (tag_name, tag_object, budget), tag_spend in soft_budget_checks:
         _alert_if_soft_budget_crossed(
             check="tag_soft",
             call_info=CallInfo(

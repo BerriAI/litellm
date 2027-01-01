@@ -3,6 +3,7 @@ import copy
 import json
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
+from functools import partial
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from types import MappingProxyType
@@ -376,6 +377,20 @@ class FakeResultFileUploader:
         )
 
 
+class FakeTagBudgets:
+    def __init__(self, spent: frozenset[str] = frozenset()) -> None:
+        self.spent = spent
+        self.checked: list[tuple[str, ...]] = []
+
+    async def __call__(self, tags: Sequence[str], user_api_key_dict: UserAPIKeyAuth, model: str, route: str) -> None:
+        self.checked.append(tuple(tags))
+        over_budget: Final = [tag for tag in tags if tag in self.spent]
+        if over_budget:
+            raise litellm.BudgetExceededError(
+                current_cost=1.0, max_budget=0.5, message=f"Budget has been exceeded! Tag={over_budget[0]}"
+            )
+
+
 @dataclass(frozen=True, slots=True)
 class Harness:
     runner: LiteLLMExecutedBatchRunner
@@ -386,6 +401,7 @@ class Harness:
     storage_factory: FakeStorageBackendFactory
     prisma: FakePrismaClient
     user: UserAPIKeyAuth
+    tag_budgets: FakeTagBudgets
     cache_partition: str | None = None
 
     async def create(self, endpoint: str = CHAT_ENDPOINT) -> LiteLLMBatch:
@@ -424,6 +440,7 @@ def make_runner(
     completion_window_seconds: float = 24 * 60 * 60,
     user: UserAPIKeyAuth | None = None,
     cache_partition: str | None = None,
+    tag_budgets: FakeTagBudgets | None = None,
 ) -> Harness:
     store = store_factory({INPUT_FILE_ID: managed_input_file()} if files is None else files)
     router = FakeRouter()
@@ -434,6 +451,7 @@ def make_runner(
     user = user or UserAPIKeyAuth(
         api_key="sk-batch-key", user_id="user-1", team_id="team-1", key_alias="alias-1", user_email="user@example.com"
     )
+    checked_budgets = tag_budgets or FakeTagBudgets()
     runner = LiteLLMExecutedBatchRunner(
         llm_router=cast("Router", router),
         prisma_client=cast("PrismaClient", prisma),
@@ -441,13 +459,14 @@ def make_runner(
         batches=ManagedBatchRepository(prisma),
         proxy_logging_obj=MagicMock(spec=ProxyLogging),
         general_settings=general_settings,
+        check_tag_budgets=checked_budgets,
         concurrency=concurrency,
         heartbeat_seconds=heartbeat_seconds,
         completion_window_seconds=completion_window_seconds,
         storage_backend_factory=storage_factory,
         upload_result_file=uploads,
     )
-    return Harness(runner, store, router, uploads, storage, storage_factory, prisma, user, cache_partition)
+    return Harness(runner, store, router, uploads, storage, storage_factory, prisma, user, checked_budgets, cache_partition)
 
 
 def seeded_batch(
@@ -1251,7 +1270,7 @@ async def test_responses_rows_send_the_provider_only_the_rows_own_metadata(
     assert row.logged_metadata["session_id"] == "session-1"
     assert row.logged_metadata["generation_name"] == "gen-1"
     assert row.logged_metadata["spend_logs_metadata"] == {"order": "row-1"}
-    assert row.logged_payload["request_tags"] == ["tag-a"]
+    assert row.logged_payload["request_tags"] == ["tag-a", "row-tag"]
     assert row.logged_payload["trace_id"] == "session-1"
     assert not row.logged_payload.get("guardrail_information")
     assert (as_str_mapping(row.logged_payload["metadata"]) or {}).get("requester_ip_address") != "203.0.113.9"
@@ -1407,17 +1426,21 @@ def responses_row(content: str, **body_extra: object) -> dict[str, object]:
 @pytest.mark.parametrize(
     ("key_metadata", "kept"), [({}, False), ({"allow_client_pricing_override": True}, True)], ids=["default", "allowed"]
 )
+@pytest.mark.parametrize("as_json_string", [False, True], ids=["metadata-object", "metadata-json-string"])
 async def test_rows_price_by_the_deployment_unless_the_key_allows_client_pricing(
     endpoint: str,
     row: Mapping[str, object],
     router_method: str,
     key_metadata: Mapping[str, object],
     kept: bool,
+    as_json_string: bool,
 ) -> None:
     pricing_model: Final = {"base_model": "other-model"}
     body: Final = row["body"]
     assert isinstance(body, dict)
-    priced_row: Final = {**row, "body": {**body, **pricing_model, "litellm_metadata": {"model_info": pricing_model}}}
+    claimed: Final = {"model_info": pricing_model}
+    litellm_metadata: Final = json.dumps(claimed) if as_json_string else claimed
+    priced_row: Final = {**row, "body": {**body, **pricing_model, "litellm_metadata": litellm_metadata}}
     harness: Final = make_runner(
         content=jsonl(priced_row), user=UserAPIKeyAuth(api_key="sk-batch-key", metadata=dict(key_metadata))
     )
@@ -1686,6 +1709,321 @@ async def test_cancel_works_under_the_real_hooks_base64_batch_id() -> None:
     assert cancelled.status == "cancelling"
     assert harness.store.batch(batch.id).status == "cancelling"
     assert [write.unified_object_id for write in harness.table.writes] == [batch.id]
+
+
+def mocked_deployment(model_name: str, answer: str, tags: Sequence[str] = ()) -> dict[str, object]:
+    return {
+        "model_name": model_name,
+        "litellm_params": {
+            "model": "openai/gpt-5.6",
+            "api_key": "<API_KEY>",
+            "mock_response": answer,
+            **({"tags": list(tags)} if tags else {}),
+        },
+    }
+
+
+def tagged_complexity_router(routed_model: str, tags: Sequence[str]) -> dict[str, object]:
+    tiers: Final = {tier: [routed_model] for tier in ("SIMPLE", "MEDIUM", "COMPLEX", "REASONING")}
+    return {
+        "model_name": BATCH_MODEL,
+        "litellm_params": {
+            "model": "auto_router/complexity_router",
+            "complexity_router_default_model": routed_model,
+            "complexity_router_config": {"tiers": tiers},
+            "tags": list(tags),
+        },
+    }
+
+
+RESPONSES_ENDPOINT: Final = "/v1/responses"
+
+
+def tagged_row(endpoint: str, n: int, row_metadata: object) -> dict[str, object]:
+    if endpoint == RESPONSES_ENDPOINT:
+        return responses_row(f"hi {n}", litellm_metadata=row_metadata) | {"custom_id": f"row-{n}"}
+    return chat_row(f"row-{n}", f"hi {n}", litellm_metadata=row_metadata)
+
+
+async def run_rows_through(
+    router: Router, row_metadata: object, team_tags: Sequence[str], rows: int = 4, endpoint: str = CHAT_ENDPOINT
+) -> dict[str, dict[str, object]]:
+    lines: Final = tuple(tagged_row(endpoint, i, row_metadata) for i in range(rows))
+    harness: Final = make_runner(content=jsonl(*lines))
+    harness.router.acompletion.side_effect = router.acompletion
+    harness.router.aresponses.side_effect = router.aresponses
+    await harness.runner.create(
+        create_request=batch_request(endpoint),
+        unified_input_file_id=INPUT_FILE_ID,
+        model=BATCH_MODEL,
+        provider="hosted_vllm",
+        user_api_key_dict=UserAPIKeyAuth(api_key="<API_KEY>", team_id="team-1", team_metadata={"tags": team_tags}),
+        request_tags=team_tags,
+    )
+    await asyncio.gather(*list(litellm_executed_batches._RUNNING_BATCHES))
+    return {
+        custom_id: line["response"]
+        for call in harness.uploads.calls
+        for custom_id, line in call.lines().items()
+    }
+
+
+async def spend_past_the_tag_budget(router: Router, tag: str) -> str:
+    direct_call: Final = partial(
+        router.acompletion, model=BATCH_MODEL, messages=[{"role": "user", "content": "hi"}], metadata={"tags": [tag]}
+    )
+    await direct_call()
+    for _ in range(100):
+        try:
+            await direct_call()
+        except Exception as refused:  # noqa: BLE001  # the refusal a direct call gets is what rows must match
+            return str(refused)
+        await asyncio.sleep(0.05)
+    raise AssertionError(f"a direct call tagged {tag!r} was never refused for its spent budget")
+
+
+async def budget_refusal(router: Router, tag: str) -> str | None:
+    for _ in range(40):
+        try:
+            await router.select(BATCH_MODEL, {"metadata": {"tags": [tag]}}, messages=[{"role": "user", "content": "hi"}])
+        except Exception as refused:  # noqa: BLE001  # a pick that spends nothing, refused once the tag's budget is spent
+            return str(refused)
+        await asyncio.sleep(0.05)
+    return None
+
+
+ROW_ENDPOINTS: Final = pytest.mark.parametrize(
+    "endpoint", [CHAT_ENDPOINT, RESPONSES_ENDPOINT], ids=["chat-rows", "responses-rows"]
+)
+
+ROW_METADATA_THAT_ROUTES_BY_ROW_TAGS: Final = pytest.mark.parametrize(
+    "row_metadata",
+    [{"tags": ["fast"]}, {"tags": []}, {"tags": "fast"}, {"tags": ["fast"], "inherited_tags": []}, None],
+    ids=["own-tags", "empty-tags", "tags-not-a-list", "own-inherited-tags", "null-metadata"],
+)
+
+
+@ROW_ENDPOINTS
+@ROW_METADATA_THAT_ROUTES_BY_ROW_TAGS
+async def test_rows_that_set_their_own_tags_are_refused_once_a_team_tag_budget_is_spent(
+    monkeypatch: pytest.MonkeyPatch, row_metadata: object, endpoint: str
+) -> None:
+    monkeypatch.setattr("litellm.proxy.proxy_server.premium_user", True)
+    monkeypatch.setattr(litellm, "tag_budget_config", {"team-budget": {"max_budget": 1e-9, "budget_duration": "1d"}})
+    router: Final = Router(model_list=[mocked_deployment(BATCH_MODEL, "served")])
+    refusal: Final = "Exceeded budget for tag='team-budget'"
+    assert refusal in await spend_past_the_tag_budget(router, "team-budget")
+
+    responses: Final = await run_rows_through(router, row_metadata, ["team-budget"], endpoint=endpoint)
+
+    assert [refusal in str(response["body"]) for response in responses.values()] == [True] * 4
+    assert {response["status_code"] for response in responses.values()} == {429}
+
+
+@ROW_ENDPOINTS
+async def test_rows_are_still_refused_for_a_spent_budget_on_their_own_tag(
+    monkeypatch: pytest.MonkeyPatch, endpoint: str
+) -> None:
+    monkeypatch.setattr("litellm.proxy.proxy_server.premium_user", True)
+    monkeypatch.setattr(litellm, "tag_budget_config", {"premium": {"max_budget": 1e-9, "budget_duration": "1d"}})
+    router: Final = Router(model_list=[mocked_deployment(BATCH_MODEL, "served")])
+    refusal: Final = "Exceeded budget for tag='premium'"
+    assert refusal in await spend_past_the_tag_budget(router, "premium")
+
+    responses: Final = await run_rows_through(router, {"tags": ["premium"]}, ["team-budget"], endpoint=endpoint)
+
+    assert [refusal in str(response["body"]) for response in responses.values()] == [True] * 4
+
+
+@ROW_ENDPOINTS
+async def test_rows_that_set_their_own_tags_count_toward_the_budget_of_each_tag_they_carry(
+    monkeypatch: pytest.MonkeyPatch, endpoint: str
+) -> None:
+    monkeypatch.setattr("litellm.proxy.proxy_server.premium_user", True)
+    monkeypatch.setattr(
+        litellm,
+        "tag_budget_config",
+        {tag: {"max_budget": 1e-9, "budget_duration": "1d"} for tag in ("premium", "team-budget")},
+    )
+    router: Final = Router(model_list=[mocked_deployment(BATCH_MODEL, "served")])
+
+    responses: Final = await run_rows_through(router, {"tags": ["premium"]}, ["team-budget"], rows=1, endpoint=endpoint)
+
+    assert [response["status_code"] for response in responses.values()] == [200]
+    assert "Exceeded budget for tag='premium'" in str(await budget_refusal(router, "premium"))
+    assert "Exceeded budget for tag='team-budget'" in str(await budget_refusal(router, "team-budget"))
+
+
+async def test_a_rows_own_system_tag_is_never_charged_as_its_team_tag(monkeypatch: pytest.MonkeyPatch) -> None:
+    other_teams_tool_tag: Final = "LITELLM_AI_TOOL:codex:team:other-team"
+    monkeypatch.setattr("litellm.proxy.proxy_server.premium_user", True)
+    monkeypatch.setattr(
+        litellm,
+        "tag_budget_config",
+        {tag: {"max_budget": 1e-9, "budget_duration": "1d"} for tag in ("premium", other_teams_tool_tag)},
+    )
+    router: Final = Router(model_list=[mocked_deployment(BATCH_MODEL, "served")])
+
+    await run_rows_through(router, {"tags": [other_teams_tool_tag, "premium"]}, ["team-budget"], rows=1)
+
+    assert "Exceeded budget for tag='premium'" in str(await budget_refusal(router, "premium"))
+    assert await router.select(
+        BATCH_MODEL, {"metadata": {"tags": [other_teams_tool_tag]}}, messages=[{"role": "user", "content": "hi"}]
+    )
+
+
+async def test_a_row_naming_a_tag_whose_tag_budget_is_spent_fails_before_the_provider_is_called() -> None:
+    rows: Final = (
+        chat_row("row-spent", "over budget", litellm_metadata={"tags": ["premium"]}),
+        chat_row("row-ok", "within budget", litellm_metadata={"tags": ["fast"]}),
+    )
+    harness: Final = make_runner(content=jsonl(*rows), tag_budgets=FakeTagBudgets(spent=frozenset({"premium"})))
+    await harness.create_and_finish()
+
+    lines: Final = {custom_id: line for call in harness.uploads.calls for custom_id, line in call.lines().items()}
+    assert "Budget has been exceeded! Tag=premium" in str(lines["row-spent"]["response"])
+    assert lines["row-ok"]["response"]["status_code"] == 200
+    assert [call.kwargs["messages"][0]["content"] for call in harness.router.acompletion.await_args_list] == [
+        "within budget"
+    ]
+
+
+async def test_rows_are_refused_once_a_tag_the_batch_carries_runs_over_its_tag_budget() -> None:
+    rows: Final = (chat_row("row-own-tags", "hi 1", litellm_metadata={"tags": ["fast"]}), chat_row("row-plain", "hi 2"))
+    harness: Final = make_runner(content=jsonl(*rows), tag_budgets=FakeTagBudgets(spent=frozenset({"tag-a"})))
+    await harness.create_and_finish()
+
+    lines: Final = {custom_id: line for call in harness.uploads.calls for custom_id, line in call.lines().items()}
+    assert ["Budget has been exceeded! Tag=tag-a" in str(lines[row]["response"]) for row in ("row-own-tags", "row-plain")] == [
+        True,
+        True,
+    ]
+    assert harness.router.acompletion.await_count == 0
+
+
+TEAM_AND_PROJECT_TAGGED_KEY: Final = UserAPIKeyAuth(
+    api_key="<API_KEY>",
+    team_id="team-1",
+    metadata={"tags": ["key-tag", "shared-tag"]},
+    team_metadata={"tags": ["team-tag", "shared-tag"]},
+    project_metadata={"tags": ["project-tag"]},
+)
+
+
+@pytest.mark.parametrize(
+    ("spent_tag", "row_metadata", "refused"),
+    [
+        ("team-tag", None, False),
+        ("project-tag", {"tags": ["fast"]}, False),
+        ("key-tag", None, True),
+        ("shared-tag", None, True),
+        ("create-tag", None, True),
+        ("team-tag", {"tags": ["team-tag"]}, True),
+    ],
+    ids=["team-tag", "project-tag", "key-tag", "tag-on-key-and-team", "batch-create-tag", "row-names-team-tag"],
+)
+async def test_rows_check_tag_max_budgets_on_the_tags_a_direct_call_from_the_key_checks(
+    spent_tag: str, row_metadata: object, refused: bool
+) -> None:
+    harness: Final = make_runner(
+        content=jsonl(chat_row("row-1", "hi", litellm_metadata=row_metadata)),
+        tag_budgets=FakeTagBudgets(spent=frozenset({spent_tag})),
+    )
+    await harness.runner.create(
+        create_request=batch_request(CHAT_ENDPOINT),
+        unified_input_file_id=INPUT_FILE_ID,
+        model=BATCH_MODEL,
+        provider="hosted_vllm",
+        user_api_key_dict=TEAM_AND_PROJECT_TAGGED_KEY,
+        request_tags=["key-tag", "shared-tag", "team-tag", "project-tag", "create-tag"],
+    )
+    await asyncio.gather(*list(litellm_executed_batches._RUNNING_BATCHES))
+
+    response: Final = harness.uploads.calls[0].lines()["row-1"]["response"]
+    assert (f"Budget has been exceeded! Tag={spent_tag}" in str(response)) is refused
+    assert harness.router.acompletion.await_count == (0 if refused else 1)
+
+
+@pytest.mark.parametrize("litellm_metadata", [[], 5, True, "not json", '["fast"]'])
+async def test_a_row_whose_litellm_metadata_is_not_an_object_fails_with_a_direct_calls_400_before_the_provider(
+    litellm_metadata: object,
+) -> None:
+    harness: Final = make_runner(content=jsonl(chat_row("row-1", "hi", litellm_metadata=litellm_metadata)))
+    await harness.create_and_finish()
+
+    response: Final = harness.uploads.calls[0].lines()["row-1"]["response"]
+    assert "Invalid type for 'litellm_metadata': expected an object" in str(response)
+    assert response["status_code"] == 400
+    assert harness.router.acompletion.await_count == 0
+
+
+@pytest.mark.parametrize("litellm_metadata", [{"tags": ["fast"]}, {"tags": []}, '{"tags": ["fast"]}'])
+async def test_rows_that_set_their_own_tags_get_a_400_before_the_provider_when_clientside_tags_are_rejected(
+    litellm_metadata: object,
+) -> None:
+    rows: Final = (
+        chat_row("row-own-tags", "own tags", litellm_metadata=litellm_metadata),
+        chat_row("row-plain", "no tags", litellm_metadata={"session_id": "s-1"}),
+    )
+    harness: Final = make_runner(
+        content=jsonl(*rows), general_settings=MappingProxyType({"reject_clientside_metadata_tags": True})
+    )
+    await harness.create_and_finish()
+
+    lines: Final = {custom_id: line for call in harness.uploads.calls for custom_id, line in call.lines().items()}
+    assert lines["row-own-tags"]["response"]["status_code"] == 400
+    assert "Client-side 'litellm_metadata.tags' not allowed" in str(lines["row-own-tags"]["response"])
+    assert lines["row-plain"]["response"]["status_code"] == 200
+    assert [call.kwargs["messages"][0]["content"] for call in harness.router.acompletion.await_args_list] == ["no tags"]
+
+
+async def test_a_row_whose_litellm_metadata_is_a_json_object_string_counts_its_own_tags() -> None:
+    harness: Final = make_runner(content=jsonl(chat_row("row-1", "hi", litellm_metadata='{"tags": ["fast"]}')))
+    await harness.create_and_finish()
+
+    assert harness.tag_budgets.checked == [("tag-a", "fast")]
+    assert harness.uploads.calls[0].lines()["row-1"]["response"]["status_code"] == 200
+
+
+@ROW_METADATA_THAT_ROUTES_BY_ROW_TAGS
+async def test_rows_that_set_their_own_tags_take_the_pre_routing_strategy_their_team_tag_picks(
+    row_metadata: object,
+) -> None:
+    router: Final = Router(
+        model_list=[
+            tagged_complexity_router("team-tier", ["team-route"]),
+            tagged_complexity_router("default-tier", ["default"]),
+            mocked_deployment("team-tier", "team tier"),
+            mocked_deployment("default-tier", "default tier"),
+        ]
+    )
+
+    responses: Final = await run_rows_through(router, row_metadata, ["team-route"])
+
+    assert {response["body"]["choices"][0]["message"]["content"] for response in responses.values()} == {"team tier"}
+
+
+async def test_rows_that_set_their_own_tags_still_pick_deployments_by_those_tags() -> None:
+    router: Final = Router(
+        model_list=[
+            mocked_deployment(BATCH_MODEL, "gpu", ["gpu"]),
+            mocked_deployment(BATCH_MODEL, "cpu", ["cpu"]),
+        ],
+        enable_tag_filtering=True,
+    )
+
+    responses: Final = await run_rows_through(router, {"tags": ["cpu"]}, ["gpu"], rows=12)
+
+    assert {response["body"]["choices"][0]["message"]["content"] for response in responses.values()} == {"cpu"}
+
+
+async def test_a_row_whose_own_tags_match_no_deployment_fails_with_the_401_a_direct_call_gets() -> None:
+    router: Final = Router(model_list=[mocked_deployment(BATCH_MODEL, "gpu", ["gpu"])], enable_tag_filtering=True)
+
+    responses: Final = await run_rows_through(router, {"tags": ["tpu"]}, [], rows=1)
+
+    assert [response["status_code"] for response in responses.values()] == [401]
+    assert "tags configuration" in str(responses)
 
 
 TEAM_A: Final = UserAPIKeyAuth(api_key="team-a-token", user_id="user-a", team_id="team-a")
