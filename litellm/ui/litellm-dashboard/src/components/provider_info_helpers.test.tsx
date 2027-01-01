@@ -82,6 +82,14 @@ describe("provider_info_helpers", () => {
     expect(getPlaceholder(Providers.BIGMODEL)).toMatch(/^bigmodel\//);
   });
 
+  it("lists the suggested Tokenlane model in the dashboard picker", () => {
+    const metadata = PROVIDER_CREATE_FIELDS.find((entry) => entry.litellm_provider === "tokenlane");
+    const display = getProviderLogoAndName("tokenlane");
+    expect(display.displayName).toBe(metadata?.provider_display_name);
+    expect(display.logo).toContain("tokenlane");
+    expect(getProviderModels(Providers.TOKENLANE, BUNDLED_MODEL_MAP)).toContain(getPlaceholder(Providers.TOKENLANE));
+  });
+
   it("resolves ai& metadata, name, logo and model placeholder", () => {
     const metadata = PROVIDER_CREATE_FIELDS.find((provider) => provider.provider === "AIAND");
     expect(provider_map.AIAND).toBe(metadata?.litellm_provider);
