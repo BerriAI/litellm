@@ -22,6 +22,15 @@ def _tpm_blank_fields(fields: Mapping[str, object], names: tuple[str, ...]) -> M
     return {key: "" if key in names and isinstance(value, str) else value for key, value in fields.items()}
 
 
+def _tpm_data_payload(data: str) -> str:
+    header_end: Final = data.find(",", 0, 256)
+    if header_end >= 0 and data[:header_end].endswith(";base64"):
+        return data[header_end + 1 :]
+    if data.startswith(("data:", "https://", "http://", "gs://")):
+        return ""
+    return data
+
+
 def _tpm_file_media(part: Mapping[str, object]) -> _TPMMediaProjection:
     from litellm.litellm_core_utils.prompt_templates.factory import parse_mime_type
 
@@ -44,14 +53,7 @@ def _tpm_file_media(part: Mapping[str, object]) -> _TPMMediaProjection:
         return _TPMMediaProjection(part)
     raw_url: Final = fields.get("file_url") or fields.get("file_id")
     url: Final = data or (raw_url if isinstance(raw_url, str) else "")
-    header_end: Final = data.find(",", 0, 256)
-    encoded: Final = (
-        data[header_end + 1 :]
-        if header_end >= 0 and data[:header_end].endswith(";base64")
-        else ""
-        if data.startswith(("data:", "https://", "http://", "gs://"))
-        else data
-    )
+    encoded: Final = _tpm_data_payload(data)
     media: Final = (
         _tpm_image_part(
             url
@@ -75,10 +77,18 @@ def _tpm_media_leaf(value: object) -> _TPMMediaProjection:
         return _tpm_file_media(part)
     if kind == "input_audio":
         audio: Final = as_str_mapping(part.get("input_audio"))
-        return _TPMMediaProjection(
-            {**part, "input_audio": _tpm_blank_fields(audio, ("data",))} if audio is not None else value,
-            ({"type": "input_audio", "input_audio": part.get("input_audio")},),
-        )
+        if audio is not None:
+            return _TPMMediaProjection(
+                {**part, "input_audio": _tpm_blank_fields(audio, ("data",))},
+                ({"type": "input_audio", "input_audio": part.get("input_audio")},),
+            )
+        audio_url: Final = part.get("audio_url")
+        if isinstance(audio_url, str) and audio_url:
+            return _TPMMediaProjection(
+                {**part, "audio_url": ""},
+                ({"type": "input_audio", "input_audio": {"data": _tpm_data_payload(audio_url)}},),
+            )
+        return _TPMMediaProjection(value)
     if kind in ("image_url", "input_image", "image", "computer_screenshot"):
         image: Final = as_str_mapping(part.get("image_url"))
         source: Final = as_str_mapping(part.get("source"))
