@@ -95,7 +95,8 @@ def _row_tool_flag(row: object) -> bool | None:
 def _deployment_row_tool_support(model: str, provider_slug: str) -> bool | None:
     """What a deployment's ``model_info`` says about tools for an unlisted model whose own name has no row: the
     row of a deployment that names the provider twice (``model: <provider>/<model>`` with ``custom_llm_provider``),
-    else the longest wildcard row (``<provider>/*``) that covers the model and sets the flag."""
+    else the longest wildcard row (``<provider>/*``, or ``<provider>/<provider>/*`` when the wildcard deployment names the
+    provider twice) that covers the model and sets the flag."""
     name: Final = f"{provider_slug}/{model.removeprefix(f'{provider_slug}/')}"
     rows: Final = published()
     doubled: Final = _row_tool_flag(rows.get(f"{provider_slug}/{name}"))
@@ -105,7 +106,7 @@ def _deployment_row_tool_support(model: str, provider_slug: str) -> bool | None:
         key: flag
         for key in tuple(rows)
         if key.startswith(f"{provider_slug}/")
-        and _wildcard_covers(key, name)
+        and (_wildcard_covers(key, name) or _wildcard_covers(key, f"{provider_slug}/{name}"))
         and (flag := _row_tool_flag(rows.get(key))) is not None
     }
     return flags[max(flags, key=len)] if flags else None
