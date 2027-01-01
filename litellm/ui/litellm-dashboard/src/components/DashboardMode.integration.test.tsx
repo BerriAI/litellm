@@ -10,7 +10,7 @@ import { useControlPlane } from "@/contexts/ControlPlaneContext";
 import { ThemeProvider } from "@/contexts/ThemeContext";
 import { ControlPlanePage } from "./ControlPlanePage";
 import BulkCreateUsersButton from "./bulk_create_users_button";
-import BulkAddMembersDialog from "./team/BulkAddMembersDialog";
+import { BulkAddMembersButton } from "./team/BulkAddMembersDialog";
 import { TeamKeysBulkActions } from "./team/TeamKeysBulkActions";
 import { ErrorNotice, ResultsTable } from "./ControlPlaneShared";
 import MCPServerSelector from "./mcp_server_management/MCPServerSelector";
@@ -185,7 +185,7 @@ function FormFixture({ section, token }: { section: string; token: string }) {
   if (section === "add-auto-router")
     return <AddAutoRouterTab accessToken={token} userRole="Admin" handleOk={() => {}} />;
   if (section === "bulk-members") {
-    return <BulkAddMembersDialog teamId="team-1" members={[]} open onClose={() => {}} onMembersAdded={() => {}} />;
+    return <BulkAddMembersButton canEdit teamId="team-1" members={[]} onMembersAdded={() => {}} />;
   }
   if (section === "search-tool-grants") {
     return <SearchToolSelector accessToken={token} value={["existing-search-tool"]} onChange={noop} />;
@@ -735,6 +735,7 @@ describe("control plane dashboard mode", () => {
     overrideResponse(fetcher, "/dataplanes/east" + path, () => firstBatch.promise);
     overrideResponse(fetcher, "/dataplanes/west" + path, () => Response.json({ updated_users: [] }));
     await signIn("bulk-members");
+    fireEvent.click(screen.getByRole("button", { name: "Bulk add members" }));
     const emails = Array.from({ length: 120 }, (_, index) => `member${index}@example.com`);
     fireEvent.change(screen.getByLabelText("Email addresses"), { target: { value: emails.join("\n") } });
     fireEvent.click(screen.getByRole("button", { name: "Add 120 members" }));
