@@ -34,6 +34,7 @@ vi.mock("../utils/roles", async (importOriginal) => {
     ...actual,
     all_admin_roles: ["admin", "admin_viewer"],
     old_admin_roles: ["admin", "admin_viewer"],
+    proxyAdminTierRoles: ["admin", "admin_viewer"],
     internalUserRoles: ["internal"],
     rolesWithWriteAccess: ["admin", "internal"],
     rolesAllowedToViewWriteScopedPages: ["admin", "internal", "admin_viewer"],

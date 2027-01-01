@@ -21,6 +21,11 @@ export const revealTab = (tab: HTMLElement): void => {
   if (distance !== 0) strip.scrollBy({ left: distance });
 };
 
+export const isRepeatClickOnUnselectedTab = (click: {
+  readonly detail: number;
+  readonly currentTarget: HTMLElement;
+}): boolean => click.detail > 1 && click.currentTarget.getAttribute("aria-selected") !== "true";
+
 export const revealSelectedTab = (strip: HTMLElement): void => {
   const selected = strip.querySelector<HTMLElement>('[role="tab"][aria-selected="true"]');
   if (selected) revealTab(selected);

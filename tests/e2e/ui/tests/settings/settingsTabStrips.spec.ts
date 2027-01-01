@@ -25,6 +25,23 @@ const firstTabUnderEndFade = (strip: Locator): Promise<TabUnderFade | null> =>
     };
   }, END_FADE_PX);
 
+const pointInEndFadeOfTabWithNext = (strip: Locator): Promise<TabUnderFade | null> =>
+  strip.evaluate((list, fade) => {
+    const edge = list.getBoundingClientRect().right;
+    const tabs = Array.from(list.querySelectorAll<HTMLElement>('[role="tab"]'));
+    const tab = tabs.slice(0, -1).find((candidate) => {
+      const box = candidate.getBoundingClientRect();
+      return box.left < edge - 4 && box.right > edge - fade + 4;
+    });
+    if (!tab) return null;
+    const box = tab.getBoundingClientRect();
+    return {
+      name: tab.textContent ?? "",
+      x: (Math.max(box.left, edge - fade) + Math.min(box.right, edge)) / 2,
+      y: box.top + box.height / 2,
+    };
+  }, END_FADE_PX);
+
 const isClearOfEndFade = async (strip: Locator, tab: Locator): Promise<boolean> => {
   const list = await strip.elementHandle();
   return tab.evaluate(
@@ -80,6 +97,22 @@ test.describe("Settings tab strips", () => {
           message: `the last ${title} tab ends clear of the end fade`,
         })
         .toBe(true);
+    });
+
+    test(`a double-click on a ${title} tab under the end fade opens that tab`, async ({ page }) => {
+      await navigateToPage(page, settingsPage);
+      const strip = page.getByRole("tablist").filter({ has: page.getByRole("tab", { name: oneTab, exact: true }) });
+      await expect(strip.getByRole("tab").first()).toBeVisible();
+      await strip.evaluate((list, width) => {
+        list.style.maxWidth = `${width}px`;
+      }, STRIP_WIDTH_PX);
+      const edgeTab = await pointInEndFadeOfTabWithNext(strip);
+      expect(edgeTab, `some ${title} tab with another after it should sit under the end fade`).not.toBeNull();
+      if (!edgeTab) return;
+
+      await page.mouse.dblclick(edgeTab.x, edgeTab.y);
+
+      await expect(strip.getByRole("tab", { name: edgeTab.name, exact: true })).toHaveAttribute("aria-selected", "true");
     });
   }
 });

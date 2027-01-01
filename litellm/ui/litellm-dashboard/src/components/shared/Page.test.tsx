@@ -64,6 +64,42 @@ describe("PageTabsTrigger", () => {
     expect(tab).toHaveAttribute("aria-selected", "true");
     expect(onClick).toHaveBeenCalledTimes(1);
   });
+
+  const renderAdminTabs = (onClick: () => void) =>
+    renderWithProviders(
+      <PageTabs defaultValue="sso">
+        <PageTabsList aria-label="Admin settings sections">
+          <PageTabsTrigger value="sso">SSO Settings</PageTabsTrigger>
+          <PageTabsTrigger value="web-search" onClick={onClick}>
+            Web Search Interception
+          </PageTabsTrigger>
+        </PageTabsList>
+      </PageTabs>,
+    );
+
+  it("should open the tab a double-click lands on and run its click handler for both clicks", () => {
+    const onClick = vi.fn();
+    renderAdminTabs(onClick);
+
+    const tab = screen.getByRole("tab", { name: "Web Search Interception" });
+    fireEvent.click(tab, { detail: 1 });
+    fireEvent.click(tab, { detail: 2 });
+
+    expect(tab).toHaveAttribute("aria-selected", "true");
+    expect(onClick).toHaveBeenCalledTimes(2);
+  });
+
+  it("should ignore the second click of a double-click when the strip moved another tab under the pointer", () => {
+    const onClick = vi.fn();
+    renderAdminTabs(onClick);
+
+    const tabUnderPointer = screen.getByRole("tab", { name: "Web Search Interception" });
+    fireEvent.click(tabUnderPointer, { detail: 2 });
+
+    expect(tabUnderPointer).toHaveAttribute("aria-selected", "false");
+    expect(screen.getByRole("tab", { name: "SSO Settings" })).toHaveAttribute("aria-selected", "true");
+    expect(onClick).not.toHaveBeenCalled();
+  });
 });
 
 describe("PageTabsList", () => {
