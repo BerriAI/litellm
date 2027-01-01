@@ -6,7 +6,7 @@ import json
 import random
 import re
 import time
-from collections.abc import Iterable, Mapping
+from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Final, Literal, NoReturn, Protocol, TypeAlias
@@ -17,6 +17,7 @@ from pydantic import BaseModel, TypeAdapter, ValidationError
 
 from litellm._logging import verbose_proxy_logger
 from litellm._version import version as litellm_version
+from litellm.caching.dual_cache import DualCache
 from litellm.caching.in_memory_cache import InMemoryCache
 from litellm.exceptions import (
     BadRequestError,
@@ -62,6 +63,7 @@ from litellm.types.utils import (
 )
 
 if TYPE_CHECKING:
+    from litellm.caching.redis_cache import RedisCache
     from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLoggingObj
 
 GUARDRAIL_NAME: Final = "straiker"
@@ -110,6 +112,7 @@ V3_BLOCK_DECISIONS: Final = frozenset({"block", "deny"})
 V3_UNDECIDED: Final = frozenset({"ask"})
 V3_BLOCKED_TURN_MEMORY: Final = 10_000
 V3_BLOCKED_TURN_TTL_SECONDS: Final = 24 * 60 * 60
+V3_BLOCKED_TURN_LOCAL_TTL_SECONDS: Final = 60
 # An allowlist: the hook's request dict merges the client body with proxy state (`deployment`
 # carries the resolved credential), so only fields named here are relayed.
 _V3_PROVIDER_BODY_KEYS: Final = frozenset(
@@ -207,6 +210,83 @@ class _RememberedBlock:
     message: str
     blocked_by: tuple[str, ...]
     turn_id: str | None
+
+
+_REMEMBERED_BLOCK: Final = TypeAdapter(_RememberedBlock)
+_V3_BLOCKED_TURN_KEY_PREFIX: Final = "straiker:v3:blocked_turn:"
+
+
+def _attach_redis_to_blocked_turns(memory: DualCache, redis_cache: RedisCache) -> None:
+    memory.attach_redis_cache(redis_cache)
+    memory.update_cache_ttl(default_in_memory_ttl=V3_BLOCKED_TURN_LOCAL_TTL_SECONDS, default_redis_ttl=None)
+
+
+class V3BlockedTurnMemories:
+    """One memory of blocked conversations per Straiker owner (account plus configured agent), so one
+    owner's blocks never evict another's, all sharing the proxy's coordination Redis once the proxy
+    attaches it. With Redis, a copy a worker reads from Redis lives briefly, so deleting a block from
+    Redis lifts it on the workers that only read it, while the worker that recorded it keeps it."""
+
+    def __init__(self, max_size: int = V3_BLOCKED_TURN_MEMORY, clock: Callable[[], float] | None = None) -> None:
+        self._max_size = max_size
+        self._clock = clock
+        self._redis_cache: RedisCache | None = None
+        self._by_owner: dict[str, DualCache] = {}  # mutable-ok: one memory per configured owner, made on first use
+
+    def for_owner(self, owner: str) -> DualCache:
+        existing: Final = self._by_owner.get(owner)
+        if existing is not None:
+            return existing
+        memory: Final = DualCache(
+            in_memory_cache=InMemoryCache(
+                max_size_in_memory=self._max_size, default_ttl=V3_BLOCKED_TURN_TTL_SECONDS, clock=self._clock
+            ),
+            default_in_memory_ttl=V3_BLOCKED_TURN_TTL_SECONDS,
+            default_redis_ttl=V3_BLOCKED_TURN_TTL_SECONDS,
+        )
+        if self._redis_cache is not None:
+            _attach_redis_to_blocked_turns(memory, self._redis_cache)
+        self._by_owner[owner] = memory
+        return memory
+
+    def attach_redis_cache(self, redis_cache: RedisCache) -> None:
+        self._redis_cache = redis_cache
+        for memory in self._by_owner.values():
+            _attach_redis_to_blocked_turns(memory, redis_cache)
+
+
+#: The process's memories, which the proxy attaches its coordination Redis to at startup.
+v3_blocked_turns: Final = V3BlockedTurnMemories()
+
+
+def _v3_blocked_turn_key(owner: str, scope: str, prefix: str) -> str:
+    return _V3_BLOCKED_TURN_KEY_PREFIX + hashlib.sha256(f"{owner}\0{scope}\0{prefix}".encode()).hexdigest()
+
+
+def _v3_configured_agent(agent_ref: str | None, custom_headers: Mapping[str, str]) -> str:
+    return agent_ref or next((value for name, value in custom_headers.items() if name.lower() == V3_AGENT_HEADER), "")
+
+
+def _v3_remembered_block(value: object) -> _RememberedBlock | None:
+    if value is None:
+        return None
+    try:
+        return _REMEMBERED_BLOCK.validate_python(value)
+    except ValidationError:
+        return None
+
+
+def _v3_first_remembered(
+    prefixes: tuple[str, ...], values: Iterable[object] | None
+) -> tuple[str, _RememberedBlock] | None:
+    return next(
+        (
+            (prefix, remembered)
+            for prefix, remembered in zip(prefixes, map(_v3_remembered_block, values or ()))
+            if remembered is not None
+        ),
+        None,
+    )
 
 
 #: What one phase logs as `action`, in the labels Straiker's other gateway integrations log.
@@ -1132,6 +1212,7 @@ class StraikerGuardrail(CustomGuardrail):
         metadata: dict[str, str] | None = None,
         verbose: bool = False,
         async_handler: httpx.AsyncClient | None = None,
+        blocked_turns: V3BlockedTurnMemories | None = None,
         **kwargs: object,
     ) -> None:
         if not api_key:
@@ -1161,9 +1242,15 @@ class StraikerGuardrail(CustomGuardrail):
         # Blocked conversations by session, so a resend or a conversation grown past a blocked
         # turn is blocked again here: Straiker de-duplicates turns it has already scored per
         # session and answers a replay `allow`, whatever the original verdict was (measured
-        # 2026-09-20). Per process; a replica that did not see the block asks Straiker.
-        self._v3_blocked_turns = InMemoryCache(
-            max_size_in_memory=V3_BLOCKED_TURN_MEMORY, default_ttl=V3_BLOCKED_TURN_TTL_SECONDS
+        # 2026-09-20). Shared across workers and pods through the proxy's coordination Redis, and
+        # owned by the Straiker account plus the agent this guardrail is configured with, since
+        # Straiker de-duplicates per agent (measured 2026-12-23): copies of one guardrail share
+        # blocks, two guardrails configured for different agents never answer for each other.
+        self._v3_memory_owner = hashlib.sha256(
+            f"{self.api_base}\0{api_key}\0{_v3_configured_agent(self.agent_ref, custom_headers or {})}".encode()
+        ).hexdigest()
+        self._v3_blocked_turns = (blocked_turns if blocked_turns is not None else v3_blocked_turns).for_owner(
+            self._v3_memory_owner
         )
         self.source = source
         self.max_retries = max(0, int(max_retries))
@@ -1575,7 +1662,7 @@ class StraikerGuardrail(CustomGuardrail):
                 is_unreachable=False,
             )
 
-        replayed: Final = self._v3_replayed_block(scope, prefixes) if input_type == "request" else None
+        replayed: Final = await self._v3_replayed_block(scope, prefixes) if input_type == "request" else None
         if replayed is not None:
             self._log_v3_phase(
                 request_data=request_data,
@@ -1626,8 +1713,10 @@ class StraikerGuardrail(CustomGuardrail):
             # would keep refusing a conversation the platform now allows. A blocked answer is
             # not remembered: the question that produced it may be harmless.
             if input_type == "request" and prefixes and parsed.blocked_by:
-                self._v3_blocked_turns.set_cache(
-                    f"{scope}\0{prefixes[-1]}", _RememberedBlock(message, parsed.blocked_by, parsed.turn_id)
+                await self._v3_blocked_turns.async_set_cache(
+                    _v3_blocked_turn_key(self._v3_memory_owner, scope, prefixes[-1]),
+                    {"message": message, "blocked_by": list(parsed.blocked_by), "turn_id": parsed.turn_id},
+                    ttl=V3_BLOCKED_TURN_TTL_SECONDS,
                 )
             self._block(
                 request_data=request_data,
@@ -1638,18 +1727,26 @@ class StraikerGuardrail(CustomGuardrail):
             )
         return inputs
 
-    def _v3_replayed_block(self, scope: str, prefixes: tuple[str, ...]) -> _RememberedBlock | None:
+    async def _v3_replayed_block(self, scope: str, prefixes: tuple[str, ...]) -> _RememberedBlock | None:
         """The block a conversation already earned, when this request repeats or extends a
-        conversation this process blocked in the same scope (session or principal)."""
-        for prefix in prefixes:
-            remembered: object = self._v3_blocked_turns.get_cache(f"{scope}\0{prefix}")
-            if isinstance(remembered, _RememberedBlock):
-                if self.verbose:
-                    verbose_proxy_logger.info(
-                        json.dumps({"event": "straiker.replay_blocked", "scope": scope, "prefix": prefix})
-                    )
-                return remembered
-        return None
+        conversation blocked in the same scope (session or principal) by a guardrail on this
+        Straiker account and configured agent.
+        This worker's own copy is read first, so a block it already holds costs no Redis round trip."""
+        if not prefixes:
+            return None
+        keys: Final = [_v3_blocked_turn_key(self._v3_memory_owner, scope, prefix) for prefix in prefixes]
+        hit: Final = _v3_first_remembered(
+            prefixes, await self._v3_blocked_turns.async_batch_get_cache(keys, local_only=True)
+        ) or _v3_first_remembered(
+            prefixes, await self._v3_blocked_turns.async_batch_get_cache(keys, throttle_redis=False)
+        )
+        if hit is None:
+            return None
+        if self.verbose:
+            verbose_proxy_logger.info(
+                json.dumps({"event": "straiker.replay_blocked", "scope": scope, "prefix": hit[0]})
+            )
+        return hit[1]
 
     @log_guardrail_information
     async def apply_guardrail(
