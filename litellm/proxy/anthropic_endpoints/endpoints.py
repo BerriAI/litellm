@@ -242,11 +242,19 @@ async def anthropic_response(
         if e.status_code >= 500:
             # Server-side polyfill failures hit the failure hook for spend/alert
             # parity with the generic handler; 4xx validation errors do not.
-            await proxy_logging_obj.post_call_failure_hook(
+            transformed_polyfill_failure: Final = await proxy_logging_obj.post_call_failure_hook(
                 user_api_key_dict=user_api_key_dict,
                 original_exception=e,
                 request_data=base_llm_response_processor.data,
             )
+            if transformed_polyfill_failure is not None:
+                return _anthropic_error_json_response(
+                    proxy_exception_from_http_exception(
+                        transformed_polyfill_failure,
+                        litellm_call_id_headers(base_llm_response_processor.litellm_call_id) or {},
+                    ),
+                    request,
+                )
         body: Final = AnthropicExceptionMapping.transform_to_anthropic_error(
             status_code=e.status_code,
             raw_message=e.message,
@@ -255,17 +263,18 @@ async def anthropic_response(
         return JSONResponse(status_code=e.status_code, content=body)
     except Exception as raised:
         answered: Final = with_answered_status(raised)
-        await proxy_logging_obj.post_call_failure_hook(
+        transformed: Final = await proxy_logging_obj.post_call_failure_hook(
             user_api_key_dict=user_api_key_dict,
             original_exception=answered,
             request_data=base_llm_response_processor.data,
             dispatched_call_type=base_llm_response_processor.route_type,
         )
         log_llm_api_exception(answered, base_llm_response_processor.litellm_call_id)
+        failure: Final = transformed if transformed is not None else answered
 
-        if isinstance(answered, ProxyException):
+        if isinstance(failure, ProxyException):
             return _anthropic_error_json_response(
-                with_litellm_call_id(answered, base_llm_response_processor.litellm_call_id), request
+                with_litellm_call_id(failure, base_llm_response_processor.litellm_call_id), request
             )
 
         model_id: Final = _request_model_id(data)
@@ -283,22 +292,22 @@ async def anthropic_response(
             ),
             model_region=getattr(user_api_key_dict, "allowed_model_region", ""),
             request_data=data,
-            timeout=getattr(answered, "timeout", None),
+            timeout=getattr(failure, "timeout", None),
             litellm_logging_obj=None,
         )
 
-        if isinstance(answered, HTTPException):
-            return _anthropic_error_json_response(proxy_exception_from_http_exception(answered, headers), request)
+        if isinstance(failure, HTTPException):
+            return _anthropic_error_json_response(proxy_exception_from_http_exception(failure, headers), request)
 
-        error_msg: Final = f"{answered}"
+        error_msg: Final = f"{failure}"
         return _anthropic_error_json_response(
             ProxyException(
-                message=getattr(answered, "message", error_msg),
-                type=openai_error_type(answered, error_status_code(answered, 500)),
-                param=openai_error_param(answered),
-                code=error_status_code(answered, 500),
+                message=getattr(failure, "message", error_msg),
+                type=openai_error_type(failure, error_status_code(failure, 500)),
+                param=openai_error_param(failure),
+                code=error_status_code(failure, 500),
                 headers=headers,
-                provider_specific_fields=relayed_provider_specific_fields(answered),
+                provider_specific_fields=relayed_provider_specific_fields(failure),
             ),
             request,
         )
