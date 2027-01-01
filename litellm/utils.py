@@ -166,6 +166,8 @@ from litellm.litellm_core_utils.sensitive_data_masker import redact_credentials_
 from litellm.litellm_core_utils.tokenizer import strip_special_tokens
 from litellm.litellm_core_utils.tool_fields import (
     MalformedField,
+    drop_policy,
+    first_validation_error,
     resolve_deployment_request_fields,
     tools_without_hosted_mcp,
 )
@@ -265,6 +267,7 @@ def _get_cached_audio_utils():
 
 
 from litellm.text_completions.streaming_iterator import TextCompletionStreamWrapper as _TextCompletionStreamWrapper
+from litellm.types.litellm_params import STREAM_USAGE_INJECTED_FIELD
 from litellm.types.llms.base_model import LiteLLMBaseModel
 from litellm.types.llms.openai import (
     AllMessageValues,
@@ -331,6 +334,9 @@ _DEPLOYMENT_HOOK_CALL_TYPES: Final[Mapping[str, CallTypes]] = {
     value: ct for value, ct in _CALL_TYPE_ENUM_MAP.items() if ct is not CallTypes.alist_batches
 }
 _BACKFILL_MODES: Final[frozenset[str]] = frozenset({"chat", "responses"})
+_STREAM_OPTIONS_CALL_TYPES: Final[frozenset[str]] = frozenset(
+    {"completion", "acompletion", "text_completion", "atext_completion"}
+)
 
 # +-----------------------------------------------+
 # |                                               |
@@ -636,6 +642,7 @@ local_cache: Final[dict[str, str] | None] = {}
 last_fetched_at: Final = None
 last_fetched_at_keys: Final = None
 _OPAQUE_VALUE: Final = TypeAdapter(object)
+_REQUEST_FIELDS: Final = TypeAdapter(Mapping[str, object])
 ######## Model Response #########################
 
 # All liteLLM Model responses will be in this format, Follows the OpenAI Format
@@ -1912,12 +1919,15 @@ def function_setup(
             if not litellm_params.get("metadata"):
                 litellm_params["metadata"] = kwargs["litellm_metadata"].copy()
 
+        recorded_stream_options: Final = resolve_stream_options(kwargs.get("stream_options"), kwargs)
         logging_obj.update_environment_variables(
             model=model,
             user="",
             optional_params={},
             litellm_params=litellm_params,
-            stream_options=kwargs.get("stream_options", None),
+            stream_options=dropped_stream_options(kwargs)
+            if isinstance(recorded_stream_options, RefusedStreamOptions)
+            else recorded_stream_options,
         )
         return logging_obj, kwargs
     except Exception as e:
@@ -2275,7 +2285,7 @@ async def async_pre_call_deployment_hook(
             llm_provider=_deployment_provider(kwargs),
             body={"type": "invalid_request_error", "param": resolved.field},
         )
-    modified_kwargs = dict(resolved)
+    modified_kwargs = {**resolved, **resolved_stream_options_fields(call_type, resolved)}
     callbacks: Final = litellm.callbacks
     if (
         include_v2
@@ -2813,6 +2823,9 @@ def client(original_function):
             # [OPTIONAL] CHECK MAX RETRIES / REQUEST
             if max_retries_per_request_hit(kwargs, litellm.num_retries_per_request):
                 raise Exception("Max retries per request hit!")
+
+            if "stream_options" in kwargs:
+                kwargs.update(resolved_stream_options_fields(call_type, _REQUEST_FIELDS.validate_python(kwargs)))
 
             # [OPTIONAL] CHECK CACHE
             print_verbose(
@@ -11440,6 +11453,57 @@ def validate_openai_optional_params(stop: str | list[str] | None = None, **kwarg
             stop = stop[:4]
 
     return stop
+
+
+_STREAM_OPTIONS: Final[TypeAdapter[Mapping[str, object] | None]] = TypeAdapter(
+    Mapping[str, object] | None, config=ConfigDict(strict=True)
+)
+
+
+@dataclass(frozen=True, slots=True)
+class RefusedStreamOptions:
+    message: str
+
+
+def resolve_stream_options(
+    stream_options: object, call_kwargs: Mapping[str, object]
+) -> Mapping[str, object] | RefusedStreamOptions | None:
+    if isinstance(stream_options, (openai.NotGiven, openai.Omit)):
+        return None
+    try:
+        return _STREAM_OPTIONS.validate_python(stream_options)
+    except ValidationError as e:
+        if not drop_policy(call_kwargs).drops("stream_options"):
+            return RefusedStreamOptions(first_validation_error(e, prefix=("stream_options",)))
+        return dropped_stream_options(call_kwargs)
+
+
+def dropped_stream_options(call_kwargs: Mapping[str, object]) -> Mapping[str, object] | None:
+    return {"include_usage": True} if call_kwargs.get(STREAM_USAGE_INJECTED_FIELD) is True else None
+
+
+def resolved_stream_options_fields(call_type: str, request: Mapping[str, object]) -> Mapping[str, object]:
+    if call_type not in _STREAM_OPTIONS_CALL_TYPES or "stream_options" not in request:
+        return MappingProxyType({})
+    return {
+        "stream_options": stream_options_or_refuse(
+            request.get("stream_options"), str(request.get("model") or ""), request
+        )
+    }
+
+
+def stream_options_or_refuse(
+    stream_options: object, model: str, call_kwargs: Mapping[str, object]
+) -> Mapping[str, object] | None:
+    resolved: Final = resolve_stream_options(stream_options, call_kwargs)
+    if isinstance(resolved, RefusedStreamOptions):
+        raise MalformedRequestFieldError(
+            message=resolved.message,
+            model=model,
+            llm_provider="",
+            body={"type": "invalid_request_error", "param": "stream_options"},
+        )
+    return resolved
 
 
 @lru_cache(maxsize=1)

@@ -10,13 +10,16 @@ Pins (PR2):
 from __future__ import annotations
 
 import json
-from collections.abc import AsyncIterator, Callable
+from collections.abc import AsyncIterator, Callable, Mapping
 from contextlib import AbstractContextManager
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Final
 from unittest.mock import AsyncMock, MagicMock
 
+import httpx
 import pytest
+import respx
 
+import litellm
 from litellm.proxy import common_request_processing, proxy_server
 
 from .conftest import MISTRAL_STREAM_USAGE, normalize
@@ -343,3 +346,198 @@ def test_chat_completion_pipeline_error(client, auth_as, patched_chat_error, pat
         response = client.post(path, json=payload)
     assert response.status_code == 400
     assert "error" in response.json() or response.text != ""
+
+
+_STREAM_BODY: Final = (
+    'data: {"id":"c1","object":"chat.completion.chunk","created":0,"model":"m",'
+    '"choices":[{"index":0,"delta":{"role":"assistant","content":"Hi"},"finish_reason":"stop"}],'
+    '"usage":{"prompt_tokens":5,"completion_tokens":1,"total_tokens":6}}\n\n'
+    "data: [DONE]\n\n"
+)
+_MISTRAL: Final = "mistral/mistral-small-latest"
+_OPENAI: Final = "openai/gpt-5.4-mini"
+_WILDCARD_OPENAI: Final = "openai/gpt-5.4-nano"
+_PROVIDER_URLS: Final = {
+    _MISTRAL: "https://api.mistral.ai/v1/chat/completions",
+    _OPENAI: "https://api.openai.com/v1/chat/completions",
+}
+_MALFORMED_STREAM_OPTIONS: Final = [5, "yes", [], True]
+
+
+@pytest.fixture
+def streaming_providers(monkeypatch: pytest.MonkeyPatch, respx_mock: respx.MockRouter) -> Mapping[str, respx.Route]:
+    routes: Final = {
+        model: respx_mock.post(url).mock(
+            return_value=httpx.Response(200, headers={"content-type": "text/event-stream"}, content=_STREAM_BODY)
+        )
+        for model, url in _PROVIDER_URLS.items()
+    }
+    router: Final = litellm.Router(
+        model_list=[
+            *(
+                {"model_name": model, "litellm_params": {"model": model, "api_key": "fake-provider-key"}}
+                for model in _PROVIDER_URLS
+            ),
+            {
+                "model_name": "openai-dropping",
+                "litellm_params": {"model": _OPENAI, "api_key": "fake-provider-key", "drop_params": True},
+            },
+            {
+                "model_name": "mistral-dropping",
+                "litellm_params": {"model": _MISTRAL, "api_key": "fake-provider-key", "drop_params": True},
+            },
+            {
+                "model_name": "openai/*",
+                "litellm_params": {"model": "openai/*", "api_key": "fake-provider-key", "drop_params": True},
+            },
+            {
+                "model_name": "openai-configured",
+                "litellm_params": {
+                    "model": _OPENAI,
+                    "api_key": "fake-provider-key",
+                    "drop_params": True,
+                    "stream_options": {"include_usage": True, "include_obfuscation": False},
+                },
+            },
+        ],
+        num_retries=2,
+    )
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    for name, value in (
+        ("llm_router", router),
+        ("llm_model_list", router.registry().all()),
+        ("prisma_client", None),
+        ("general_settings", {}),
+        ("user_model", None),
+    ):
+        monkeypatch.setattr(proxy_server, name, value)
+    return routes
+
+
+def _stream(client, auth_as, model: str, **fields: object) -> httpx.Response:
+    payload: Final = {"model": model, "messages": [{"role": "user", "content": "hi"}], "stream": True, **fields}
+    with auth_as():
+        return client.post("/v1/chat/completions", json=payload)
+
+
+def _frames_without_timestamps(text: str) -> list[object]:
+    return [
+        {key: value for key, value in json.loads(line).items() if key != "created"} if line != "[DONE]" else line
+        for line in (frame.removeprefix("data: ") for frame in text.split("\n\n") if frame)
+    ]
+
+
+def _sent_stream_options(route: respx.Route) -> object:
+    return json.loads(route.calls.last.request.content).get("stream_options", "<absent>")
+
+
+@pytest.mark.parametrize("model", list(_PROVIDER_URLS))
+@pytest.mark.parametrize("stream_options", _MALFORMED_STREAM_OPTIONS)
+def test_a_stream_with_a_non_object_stream_options_is_a_400_that_never_calls_the_provider(
+    client, auth_as, streaming_providers, model, stream_options
+):
+    response: Final = _stream(client, auth_as, model, stream_options=stream_options)
+
+    assert response.status_code == 400
+    assert "stream_options: Input should be a valid dictionary" in response.json()["error"]["message"]
+    assert streaming_providers[model].call_count == 0
+
+
+@pytest.mark.parametrize(
+    ("model", "drop_fields"),
+    [
+        (_MISTRAL, {"drop_params": True}),
+        (_OPENAI, {"drop_params": True}),
+        (_OPENAI, {"additional_drop_params": ["stream_options"]}),
+        ("openai-dropping", {}),
+        (_WILDCARD_OPENAI, {}),
+        ("openai-configured", {}),
+        ("mistral-dropping", {}),
+    ],
+)
+@pytest.mark.parametrize("stream_options", _MALFORMED_STREAM_OPTIONS)
+@pytest.mark.parametrize(
+    "general_settings",
+    [{}, {"always_include_stream_usage": True}, {"always_include_stream_usage": False}],
+    ids=["default", "always", "never"],
+)
+def test_a_dropped_non_object_stream_options_is_sent_and_answered_like_an_absent_one(
+    client, auth_as, streaming_providers, monkeypatch, model, drop_fields, stream_options, general_settings
+):
+    monkeypatch.setattr(proxy_server, "general_settings", general_settings)
+    provider: Final = streaming_providers[
+        _OPENAI
+        if model in ("openai-dropping", _WILDCARD_OPENAI, "openai-configured")
+        else _MISTRAL
+        if model == "mistral-dropping"
+        else model
+    ]
+
+    dropped: Final = _stream(client, auth_as, model, stream_options=stream_options, **drop_fields)
+    sent_when_dropped: Final = _sent_stream_options(provider)
+    absent: Final = _stream(client, auth_as, model, **drop_fields)
+
+    assert dropped.status_code == absent.status_code == 200
+    assert _frames_without_timestamps(dropped.text) == _frames_without_timestamps(absent.text)
+    assert provider.call_count == 2
+    assert sent_when_dropped == _sent_stream_options(provider)
+
+
+_USAGE_STREAM_BODY: Final = (
+    'data: {"id":"c1","object":"chat.completion.chunk","created":0,"model":"m",'
+    '"choices":[{"index":0,"delta":{"role":"assistant","content":"Hi"},"finish_reason":"stop"}]}\n\n'
+    'data: {"id":"c1","object":"chat.completion.chunk","created":0,"model":"m","choices":[],'
+    '"usage":{"prompt_tokens":5,"completion_tokens":1,"total_tokens":6}}\n\n'
+    "data: [DONE]\n\n"
+)
+
+
+@pytest.mark.parametrize(("model", "provider_body"), [(_MISTRAL, _STREAM_BODY), (_OPENAI, _USAGE_STREAM_BODY)])
+@pytest.mark.parametrize("general_settings", [{}, {"always_include_stream_usage": False}], ids=["default", "never"])
+def test_a_deployment_that_asks_for_stream_usage_keeps_a_choice_on_every_chunk_its_caller_gets(
+    client, auth_as, respx_mock, monkeypatch, model, provider_body, general_settings
+):
+    respx_mock.post("https://usage.test/v1/chat/completions").mock(
+        return_value=httpx.Response(200, headers={"content-type": "text/event-stream"}, content=provider_body)
+    )
+    router: Final = litellm.Router(
+        model_list=[
+            {
+                "model_name": "usage-configured",
+                "litellm_params": {
+                    "model": model,
+                    "api_key": "fake-provider-key",
+                    "api_base": "https://usage.test/v1",
+                    "stream_options": {"include_usage": True},
+                },
+            }
+        ]
+    )
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    for name, value in (
+        ("llm_router", router),
+        ("llm_model_list", router.registry().all()),
+        ("prisma_client", None),
+        ("general_settings", general_settings),
+        ("user_model", None),
+    ):
+        monkeypatch.setattr(proxy_server, name, value)
+
+    response: Final = _stream(client, auth_as, "usage-configured")
+
+    assert response.status_code == 200
+    frames: Final = [frame for frame in _frames_without_timestamps(response.text) if frame != "[DONE]"]
+    assert frames
+    assert all(frame["choices"] for frame in frames)
+
+
+@pytest.mark.parametrize("model", list(_PROVIDER_URLS))
+@pytest.mark.parametrize("stream_options", [{"include_usage": True}, None])
+def test_a_stream_with_an_object_or_null_stream_options_reaches_the_provider_once(
+    client, auth_as, streaming_providers, model, stream_options
+):
+    response: Final = _stream(client, auth_as, model, stream_options=stream_options)
+
+    assert response.status_code == 200
+    assert response.text.endswith("data: [DONE]\n\n")
+    assert streaming_providers[model].call_count == 1

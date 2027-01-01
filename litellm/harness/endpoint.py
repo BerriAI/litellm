@@ -764,7 +764,10 @@ class ModelEndpoint:
         if route == ROUTE_CHAT:
             if not kwargs.get("stream"):
                 return await litellm.acompletion(**decoded_json_object(kwargs))
-            stream_options = kwargs.get("stream_options") or {}  # mutable-ok: empty default for a JSON field
+            requested_stream_options: Final = kwargs.get("stream_options")
+            if requested_stream_options is not None and not isinstance(requested_stream_options, dict):
+                return await litellm.acompletion(**{**kwargs, STREAM_USAGE_INJECTED_FIELD: True})
+            stream_options = requested_stream_options or {}  # mutable-ok: empty default for a JSON field
             return await litellm.acompletion(
                 **{
                     **kwargs,

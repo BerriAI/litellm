@@ -1202,6 +1202,24 @@ _STREAM_USAGE_FLAGS: Final = ("_litellm_strip_stream_usage", STREAM_USAGE_INJECT
 _STREAM_USAGE_TRACKED_ROUTES: Final = frozenset({"acompletion", "atext_completion"})
 
 
+def stream_usage_request_updates(
+    data: Mapping[str, object],
+    general_settings: Mapping[str, object],
+    route_type: str,
+    supports_stream_options: Callable[[], bool],
+) -> Mapping[str, object]:
+    stream_options: Final = data.get("stream_options")
+    if stream_options is None or isinstance(stream_options, dict):
+        return stream_usage_tracking_updates(data, general_settings, route_type, supports_stream_options)
+    updates_if_absent: Final = stream_usage_tracking_updates(
+        {name: value for name, value in data.items() if name != "stream_options"},
+        general_settings,
+        route_type,
+        supports_stream_options,
+    )
+    return {name: value for name, value in updates_if_absent.items() if name != "stream_options"}
+
+
 def stream_usage_tracking_updates(
     data: Mapping[str, object],
     general_settings: Mapping[str, object],
@@ -4176,7 +4194,7 @@ class ProxyBaseLLMRequestProcessing:
 
         ### AUTO STREAM USAGE TRACKING ###
         self.data.update(
-            stream_usage_tracking_updates(
+            stream_usage_request_updates(
                 data=self.data,
                 general_settings=general_settings,
                 route_type=route_type,

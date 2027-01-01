@@ -294,6 +294,7 @@ from litellm.utils import (
     pre_process_non_default_params,
     read_config_args,
     should_run_mock_completion,
+    stream_options_or_refuse,
     supported_chat_params,
     supports_httpx_timeout,
     supports_pdf_input,
@@ -5266,6 +5267,9 @@ def completion(
     stop = validate_openai_optional_params(
         stop=cast(str | list[str] | None, stop)  # cast-ok: the validator checks the caller's untyped stop
     )
+    stream_options = stream_options_or_refuse(  # rebind-ok: completion() reads its arguments back through locals()
+        stream_options, model, kwargs
+    )
     thinking = validate_and_fix_thinking_param(thinking=thinking)
 
     ######### unpacking kwargs #####################
@@ -7749,6 +7753,10 @@ async def atext_completion(*args: object, **kwargs) -> TextCompletionResponse | 
     kwargs["acompletion"] = True
     custom_llm_provider = None
     try:
+        call_kwargs: Final = _REQUEST_KWARGS_ADAPTER.validate_python(kwargs)
+        stream_options: Final = stream_options_or_refuse(
+            call_kwargs.get("stream_options"), str(call_kwargs.get("model")), call_kwargs
+        )
         # Use a partial function to pass your keyword arguments
         func: Final = partial(text_completion, *args, **kwargs)
 
@@ -7781,7 +7789,7 @@ async def atext_completion(*args: object, **kwargs) -> TextCompletionResponse | 
                 ),
                 model=model,
                 custom_llm_provider=custom_llm_provider,
-                stream_options=kwargs.get("stream_options"),
+                stream_options=stream_options,
                 usage_injected_by_proxy="_litellm_strip_stream_usage" in kwargs
                 and kwargs["_litellm_strip_stream_usage"] is True,
             )
@@ -7874,6 +7882,7 @@ def text_completion(
             # only use engine when model not passed
             model = _engine
         kwargs.pop("engine")
+    resolved_stream_options: Final = stream_options_or_refuse(stream_options, model or "", kwargs)
 
     text_completion_response = TextCompletionResponse()
 
@@ -7899,8 +7908,8 @@ def text_completion(
         optional_params["stop"] = stop
     if stream is not None:
         optional_params["stream"] = stream
-    if stream_options is not None:
-        optional_params["stream_options"] = stream_options
+    if resolved_stream_options is not None:
+        optional_params["stream_options"] = resolved_stream_options
     if suffix is not None:
         optional_params["suffix"] = suffix
     if temperature is not None:
@@ -8036,7 +8045,7 @@ def text_completion(
         response = TextCompletionStreamWrapper(
             completion_stream=response,
             model=model,
-            stream_options=stream_options,
+            stream_options=resolved_stream_options,
             custom_llm_provider=custom_llm_provider,
         )
         return response

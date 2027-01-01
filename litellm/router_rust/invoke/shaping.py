@@ -15,6 +15,7 @@ from itertools import product
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Final, Literal
 
+import openai
 from pydantic import TypeAdapter, ValidationError
 
 import litellm
@@ -163,6 +164,20 @@ def _drops_malformed_request_tools(
         return False
     set_defaults: Final = {name: value for name, value in defaults.items() if value is not None}
     return drop_policy({**deployment_params, **set_defaults, **request}).drops("tools")
+
+
+def _request_stream_options_read_as_absent(
+    deployment_params: Mapping[str, object], defaults: Mapping[str, object], request: Mapping[str, object]
+) -> bool:
+    if "stream_options" not in request:
+        return False
+    requested: Final = request["stream_options"]
+    if isinstance(requested, (openai.NotGiven, openai.Omit)):
+        return True
+    if requested is None or isinstance(requested, Mapping):
+        return False
+    set_defaults: Final = {name: value for name, value in defaults.items() if value is not None}
+    return drop_policy({**deployment_params, **set_defaults, **request}).drops("stream_options")
 
 
 def _malformed_request_params_the_deployment_sets(
@@ -879,6 +894,12 @@ def update_kwargs_with_deployment(
     deployment_model_name: Final = deployment.get("model_name")
     for key in _malformed_request_params_the_deployment_sets(deployment_params, defaults, kwargs):
         kwargs.pop(key)
+    if _request_stream_options_read_as_absent(deployment_params, defaults, kwargs):
+        kwargs.pop("stream_options")
+        if kwargs.get(STREAM_USAGE_INJECTED_FIELD) is True:
+            kwargs[  # rebind-ok: the request kwargs are shaped in place, as the Python router shapes them
+                "stream_options"
+            ] = {"include_usage": True}
     if is_whitespace_only(kwargs.get("api_key")) and configures_credential(
         "api_key", kwargs, deployment_params, defaults
     ):

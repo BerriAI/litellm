@@ -28,7 +28,7 @@ import httpx
 import pytest
 import respx
 import time_machine
-from openai import APIError, APITimeoutError, AsyncOpenAI, OpenAI
+from openai import NOT_GIVEN, APIError, APITimeoutError, AsyncOpenAI, OpenAI, omit
 from openai._legacy_response import LegacyAPIResponse
 from openai.types.chat.chat_completion import ChatCompletion
 from pydantic import BaseModel, ConfigDict, TypeAdapter
@@ -683,6 +683,367 @@ def test_an_alternating_deployment_that_accepts_a_model_turn_end_keeps_an_empty_
     )
 
     assert json.loads(route.calls.last.request.read())["messages"][-1] == empty_user_message
+
+
+_MISTRAL_STREAM: Final = (
+    'data: {"id":"c1","object":"chat.completion.chunk","created":0,"model":"mistral-small-latest",'
+    '"choices":[{"index":0,"delta":{"content":"Hi"},"finish_reason":"stop"}]}\n\ndata: [DONE]\n\n'
+)
+
+
+def _mistral_stream_router(
+    respx_mock: respx.MockRouter, **litellm_params: object
+) -> tuple[litellm.Router, respx.Route]:
+    provider: Final = respx_mock.post("https://api.mistral.ai/v1/chat/completions").mock(
+        return_value=httpx.Response(200, headers={"content-type": "text/event-stream"}, content=_MISTRAL_STREAM)
+    )
+    router: Final = litellm.Router(
+        model_list=[
+            {
+                "model_name": "mistral-small",
+                "litellm_params": {
+                    "model": "mistral/mistral-small-latest",
+                    "api_key": "fake-mistral-key",
+                    **litellm_params,
+                },
+            }
+        ],
+        num_retries=2,
+    )
+    return router, provider
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stream_options", [5, "yes", [], True])
+async def test_a_router_stream_with_a_non_object_stream_options_raises_400_without_calling_the_provider(
+    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch, stream_options: object
+):
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    router, provider = _mistral_stream_router(respx_mock)
+
+    with pytest.raises(litellm.BadRequestError, match="stream_options: Input should be a valid dictionary") as raised:
+        await router.acompletion(
+            model="mistral-small",
+            messages=[{"role": "user", "content": "Hi"}],
+            stream=True,
+            stream_options=stream_options,
+        )
+
+    assert raised.value.status_code == 400
+    assert provider.call_count == 0
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stream_options", [5, "yes", [], True])
+@pytest.mark.parametrize(
+    "drop_setting", [{"drop_params": True}, {"additional_drop_params": ["stream_options"]}], ids=["all", "named"]
+)
+async def test_a_dropping_deployment_streams_a_non_object_stream_options_request_once(
+    respx_mock: respx.MockRouter,
+    monkeypatch: pytest.MonkeyPatch,
+    stream_options: object,
+    drop_setting: dict[str, object],
+):
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    router, provider = _mistral_stream_router(respx_mock, **drop_setting)
+
+    stream: Final = await router.acompletion(
+        model="mistral-small",
+        messages=[{"role": "user", "content": "Hi"}],
+        stream=True,
+        stream_options=stream_options,
+    )
+    text: Final = "".join([chunk.choices[0].delta.content or "" async for chunk in stream])
+
+    assert text == "Hi"
+    assert provider.call_count == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stream_options", [5, "yes", [], True])
+@pytest.mark.parametrize(
+    "drop_setting", [{"drop_params": True}, {"additional_drop_params": ["stream_options"]}], ids=["all", "named"]
+)
+async def test_a_dropping_deployment_streams_a_non_object_stream_options_text_completion_once(
+    respx_mock: respx.MockRouter,
+    monkeypatch: pytest.MonkeyPatch,
+    stream_options: object,
+    drop_setting: dict[str, object],
+):
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    router, provider = _mistral_stream_router(respx_mock, **drop_setting)
+
+    stream: Final = await router.atext_completion(
+        model="mistral-small", prompt="Hi", stream=True, stream_options=stream_options
+    )
+    text: Final = "".join([chunk.choices[0].text or "" async for chunk in stream])
+
+    assert text == "Hi"
+    assert provider.call_count == 1
+
+
+_MISTRAL_ANSWER: Final = {
+    "id": "c1",
+    "object": "chat.completion",
+    "created": 0,
+    "model": "mistral-small-latest",
+    "choices": [{"index": 0, "message": {"role": "assistant", "content": "Hi"}, "finish_reason": "stop"}],
+    "usage": {"prompt_tokens": 5, "completion_tokens": 1, "total_tokens": 6},
+}
+
+
+@pytest.mark.parametrize("placeholder", [NOT_GIVEN, omit], ids=["not_given", "omit"])
+@pytest.mark.parametrize("stream", [False, True], ids=["plain", "streamed"])
+def test_an_openai_not_given_stream_options_is_treated_as_absent(
+    respx_mock: respx.MockRouter, placeholder: object, stream: bool
+):
+    provider: Final = respx_mock.post("https://api.mistral.ai/v1/chat/completions").mock(
+        return_value=httpx.Response(200, headers={"content-type": "text/event-stream"}, content=_MISTRAL_STREAM)
+        if stream
+        else httpx.Response(200, json=_MISTRAL_ANSWER)
+    )
+
+    response: Final = litellm.completion(
+        model="mistral/mistral-small-latest",
+        messages=[{"role": "user", "content": "Hi"}],
+        api_key="fake-mistral-key",
+        stream=stream,
+        stream_options=placeholder,
+    )
+    text: Final = (
+        "".join(chunk.choices[0].delta.content or "" for chunk in response)
+        if stream
+        else response.choices[0].message.content
+    )
+
+    assert text == "Hi"
+    assert provider.call_count == 1
+
+
+_OPENAI_ANSWER: Final = {**_MISTRAL_ANSWER, "model": "gpt-5.4-mini"}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stream_options", [5, "yes", [], True])
+async def test_web_search_interception_refuses_a_non_object_stream_options_before_the_provider_call(
+    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch, stream_options: object
+):
+    from litellm.integrations.websearch_interception.handler import WebSearchInterceptionLogger
+
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    monkeypatch.setattr(litellm, "callbacks", [WebSearchInterceptionLogger(enabled_providers=["openai"])])
+    provider: Final = respx_mock.post("https://api.openai.com/v1/chat/completions").mock(
+        return_value=httpx.Response(200, json=_OPENAI_ANSWER)
+    )
+
+    with pytest.raises(litellm.BadRequestError, match="stream_options: Input should be a valid dictionary"):
+        await litellm.acompletion(
+            model="openai/gpt-5.4-mini",
+            api_key="fake-openai-key",
+            messages=[{"role": "user", "content": "Hi"}],
+            tools=[{"type": "web_search"}],
+            stream=True,
+            stream_options=stream_options,
+        )
+
+    assert provider.call_count == 0
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stream_options", [5, "yes", [], True])
+async def test_web_search_interception_streams_once_when_drop_params_drops_a_non_object_stream_options(
+    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch, stream_options: object
+):
+    from litellm.integrations.websearch_interception.handler import WebSearchInterceptionLogger
+
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    monkeypatch.setattr(litellm, "callbacks", [WebSearchInterceptionLogger(enabled_providers=["openai"])])
+    provider: Final = respx_mock.post("https://api.openai.com/v1/chat/completions").mock(
+        return_value=httpx.Response(200, json=_OPENAI_ANSWER)
+    )
+
+    stream: Final = await litellm.acompletion(
+        model="openai/gpt-5.4-mini",
+        api_key="fake-openai-key",
+        messages=[{"role": "user", "content": "Hi"}],
+        tools=[{"type": "web_search"}],
+        stream=True,
+        stream_options=stream_options,
+        drop_params=True,
+    )
+    text: Final = "".join([chunk.choices[0].delta.content or "" async for chunk in stream])
+
+    assert text == "Hi"
+    assert provider.call_count == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "deployment_stream_options",
+    [{"include_usage": True}, {"include_usage": True, "include_obfuscation": False}, {"include_obfuscation": False}],
+    ids=["usage", "usage_and_obfuscation", "obfuscation"],
+)
+@pytest.mark.parametrize(
+    ("stream_options", "drop_setting"),
+    [
+        (5, {"drop_params": True}),
+        ("yes", {"drop_params": True}),
+        ([], {"drop_params": True}),
+        (True, {"drop_params": True}),
+        (NOT_GIVEN, {}),
+        (omit, {}),
+    ],
+    ids=["int", "str", "list", "bool", "not_given", "omit"],
+)
+async def test_a_deployment_sends_its_own_stream_options_when_the_request_drops_or_leaves_out_its_own(
+    respx_mock: respx.MockRouter,
+    monkeypatch: pytest.MonkeyPatch,
+    deployment_stream_options: dict[str, object],
+    stream_options: object,
+    drop_setting: dict[str, object],
+):
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    provider: Final = respx_mock.post("https://upstream.test/v1/chat/completions").mock(
+        return_value=httpx.Response(200, headers={"content-type": "text/event-stream"}, content=_MISTRAL_STREAM)
+    )
+    router: Final = litellm.Router(
+        model_list=[
+            {
+                "model_name": "gpt",
+                "litellm_params": {
+                    "model": "openai/gpt-5.4-mini",
+                    "api_key": "fake-openai-key",
+                    "api_base": "https://upstream.test/v1",
+                    "stream_options": deployment_stream_options,
+                    **drop_setting,
+                },
+            }
+        ]
+    )
+
+    stream: Final = await router.acompletion(
+        model="gpt", messages=[{"role": "user", "content": "Hi"}], stream=True, stream_options=stream_options
+    )
+    text: Final = "".join([chunk.choices[0].delta.content or "" async for chunk in stream])
+
+    assert text == "Hi"
+    assert json.loads(provider.calls.last.request.content).get("stream_options") == deployment_stream_options
+
+
+async def _cache_written(cache: Cache) -> None:
+    async with asyncio.timeout(10):
+        while not cache.cache.cache_dict:  # pyright: ignore[reportAttributeAccessIssue, reportUnknownMemberType]  # local cache store
+            await asyncio.sleep(0.05)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stream_options", [5, "yes", [], True])
+@pytest.mark.parametrize("route", ["acompletion", "atext_completion"])
+async def test_a_dropping_deployment_replays_a_cached_stream_for_a_non_object_stream_options(
+    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch, stream_options: object, route: str
+):
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    cache: Final = Cache(type="local")
+    monkeypatch.setattr(litellm, "cache", cache)
+    router, provider = _mistral_stream_router(respx_mock, drop_params=True)
+    request: Final = {"messages": [{"role": "user", "content": "Hi"}]} if route == "acompletion" else {"prompt": "Hi"}
+
+    async def streamed_text() -> str:
+        stream: Final = await getattr(router, route)(
+            model="mistral-small", stream=True, stream_options=stream_options, caching=True, **request
+        )
+        return "".join(
+            [
+                (chunk.choices[0].delta.content if route == "acompletion" else chunk.choices[0].text) or ""
+                async for chunk in stream
+            ]
+        )
+
+    first: Final = await streamed_text()
+    await _cache_written(cache)
+    replayed: Final = await streamed_text()
+
+    assert first == replayed == "Hi"
+    assert provider.call_count == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stream_options", [5, "yes", [], True])
+async def test_a_cached_answer_does_not_serve_a_non_object_stream_options_request_that_does_not_drop_it(
+    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch, stream_options: object
+):
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    cache: Final = Cache(type="local")
+    monkeypatch.setattr(litellm, "cache", cache)
+    provider: Final = respx_mock.post("https://api.mistral.ai/v1/chat/completions").mock(
+        return_value=httpx.Response(200, headers={"content-type": "text/event-stream"}, content=_MISTRAL_STREAM)
+    )
+    request: Final = {
+        "model": "mistral/mistral-small-latest",
+        "api_key": "fake-mistral-key",
+        "messages": [{"role": "user", "content": "Hi"}],
+        "stream": True,
+        "stream_options": stream_options,
+        "caching": True,
+    }
+
+    dropped: Final = await litellm.acompletion(**request, drop_params=True)
+    assert "".join([chunk.choices[0].delta.content or "" async for chunk in dropped]) == "Hi"
+    await _cache_written(cache)
+
+    with pytest.raises(litellm.BadRequestError, match="stream_options: Input should be a valid dictionary"):
+        await litellm.acompletion(**request)
+    assert provider.call_count == 1
+
+
+@pytest.mark.parametrize("stream_options", [5, "yes", [], True])
+def test_a_sync_cached_answer_does_not_serve_a_non_object_stream_options_request_that_does_not_drop_it(
+    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch, stream_options: object
+):
+    cache: Final = Cache(type="local")
+    monkeypatch.setattr(litellm, "cache", cache)
+    provider: Final = respx_mock.post("https://api.mistral.ai/v1/chat/completions").mock(
+        return_value=httpx.Response(200, json=_MISTRAL_ANSWER)
+    )
+    request: Final = {
+        "model": "mistral/mistral-small-latest",
+        "api_key": "fake-mistral-key",
+        "messages": [{"role": "user", "content": "Hi"}],
+        "stream_options": stream_options,
+        "caching": True,
+    }
+
+    assert litellm.completion(**request, drop_params=True).choices[0].message.content == "Hi"
+    deadline: Final = time.monotonic() + 10
+    while not cache.cache.cache_dict and time.monotonic() < deadline:  # pyright: ignore[reportAttributeAccessIssue, reportUnknownMemberType]  # local cache store
+        time.sleep(0.05)
+    assert cache.cache.cache_dict  # pyright: ignore[reportAttributeAccessIssue, reportUnknownMemberType]  # local cache store
+
+    with pytest.raises(litellm.BadRequestError, match="stream_options: Input should be a valid dictionary"):
+        litellm.completion(**request)
+    assert provider.call_count == 1
+
+
+@pytest.mark.parametrize("stream_options", [5, "yes", [], True])
+def test_a_sync_text_completion_stream_drops_a_non_object_stream_options_under_drop_params(
+    respx_mock: respx.MockRouter, stream_options: object
+):
+    provider: Final = respx_mock.post("https://api.mistral.ai/v1/chat/completions").mock(
+        return_value=httpx.Response(200, headers={"content-type": "text/event-stream"}, content=_MISTRAL_STREAM)
+    )
+
+    stream: Final = litellm.text_completion(
+        model="mistral/mistral-small-latest",
+        prompt="Hi",
+        api_key="fake-mistral-key",
+        stream=True,
+        stream_options=stream_options,
+        drop_params=True,
+    )
+    text: Final = "".join(chunk.choices[0].text or "" for chunk in stream)
+
+    assert text == "Hi"
+    assert provider.call_count == 1
 
 
 _ALLOWED_TOOLS_TOOL_CHOICE: Final = {
