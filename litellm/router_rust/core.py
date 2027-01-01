@@ -115,7 +115,11 @@ from litellm.router_api import (
 from litellm.router_attempt import for_requested_model, request_from_call
 from litellm.router_config import RouterConfig, RouterDynamicConfig, detached
 from litellm.router_python_host import PythonHost
-from litellm.router_rust.invoke.agent_groups import group_behind_the_agent, request_into_the_group
+from litellm.router_rust.invoke.agent_groups import (
+    group_behind_the_agent,
+    request_into_the_group,
+    with_system_prompt_in_the_raw_prompt,
+)
 from litellm.router_rust.invoke.cache_controls import (
     IGNORED_CACHE_CONTROLS_HEADER,
     cache_lock,
@@ -6333,7 +6337,12 @@ class _Driver:
         visited: Final = (*self._agent_groups, call.group)
         group: Final = group_behind_the_agent(core._port, self._plan, kwargs, visited)  # pyright: ignore[reportPrivateUsage]  # the driver serves its own core
         if group is None:
-            return core._host.invoke(call.host_op)(**kwargs)  # pyright: ignore[reportPrivateUsage]  # see above
+            sent: Final = (
+                with_system_prompt_in_the_raw_prompt(kwargs)
+                if self._agent_groups and self._plan.kind == "text"
+                else kwargs
+            )
+            return core._host.invoke(call.host_op)(**sent)  # pyright: ignore[reportPrivateUsage]  # see above
         return (core._call_sync if self._sync else core._drive)(  # pyright: ignore[reportPrivateUsage]  # see above
             self._plan,
             request_into_the_group(group, kwargs, request, deployment),

@@ -710,10 +710,13 @@ async def test_an_agent_pair_naming_another_group_calls_that_groups_deployment(
     make_core: MakeCore, host: EndpointHost, op: str, payload: Mapping[str, object]
 ):
     core: Final = make_core(
-        model_list=[*_agent_pair(litellm_system_prompt="be kind"), deployment("g", "d1", api_base=GROUP_BASE)]
+        model_list=[
+            *_agent_pair(litellm_system_prompt="be kind"),
+            deployment("g", "d1", model="openai/gpt-4o", api_base=GROUP_BASE),
+        ]
     )
     await getattr(core, op)(model="pair", **payload)
-    assert _call_targets(host) == [(op, "openai/d1", GROUP_BASE)]
+    assert _call_targets(host) == [(op, "openai/gpt-4o", GROUP_BASE)]
     assert host.calls[0].kwargs["litellm_system_prompt"] == "be kind"
 
 
@@ -739,6 +742,31 @@ async def test_a_text_completion_on_a_lone_agent_calls_the_deployment_of_the_gro
     )
     await core.atext_completion(model="agent", prompt="hi")
     assert _call_targets(host) == [("atext_completion", "openai/d1", GROUP_BASE)]
+
+
+@pytest.mark.parametrize(
+    ("served_model", "prompt", "sent"),
+    [
+        ("openai/gpt-4o", "hi", ("hi", "be kind")),
+        ("openai/my-llama", "hi", ("be kind\n\nhi", None)),
+        ("hosted_vllm/my-llama", ["hi", "yo"], (["be kind\n\nhi", "be kind\n\nyo"], None)),
+        ("text-completion-openai/gpt-3.5-turbo-instruct", [1, 2], ([1, 2], "be kind")),
+    ],
+    ids=["chat-model", "openai-compatible", "prompt-list", "token-ids"],
+)
+async def test_a_text_completion_through_an_agent_leads_a_raw_prompt_with_the_agents_system_prompt(
+    make_core: MakeCore, host: EndpointHost, served_model: str, prompt: object, sent: tuple[object, str | None]
+):
+    core: Final = make_core(
+        model_list=[
+            deployment("agent", "a1", model="litellm_agent/g", litellm_system_prompt="be kind"),
+            deployment("g", "d1", model=served_model),
+        ]
+    )
+    await core.atext_completion(model="agent", prompt=prompt)
+    (call,) = host.calls
+    assert call.model == served_model
+    assert (call.kwargs["prompt"], call.kwargs.get("litellm_system_prompt")) == sent
 
 
 async def test_a_fallback_to_an_agent_calls_the_deployment_of_the_group_it_names(

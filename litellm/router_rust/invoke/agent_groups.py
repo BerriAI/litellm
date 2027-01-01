@@ -4,14 +4,18 @@ is routed into that group, as the one-deployment chat path in ``prompt_managemen
 from collections.abc import Collection, Mapping
 from typing import Final
 
+import litellm
 from litellm.integrations.litellm_agent.litellm_agent_model_resolver import (
     LITELLM_AGENT_PREFIX,
     routes_behind_the_agent_prefix,
 )
-from litellm.litellm_core_utils.core_helpers import without
+from litellm.litellm_core_utils.core_helpers import as_object_list, without
 from litellm.router_rust.invoke.endpoints import EndpointCore, Plan
 from litellm.router_rust.invoke.shaping import as_dict
 
+_RAW_PROMPT_PROVIDERS: Final = frozenset(
+    {"azure_text", "text-completion-openai", "text-completion-codestral", "text-completion-inception"}
+)
 _ATTEMPT_ONLY_KEYS: Final = ("client", "caching", "timeout", "stream_timeout")
 
 
@@ -44,3 +48,30 @@ def request_into_the_group(
         "model": group,
         "num_retries": 0,
     }
+
+
+def _takes_a_raw_prompt(model: object, custom_llm_provider: object) -> bool:
+    if not isinstance(model, str):
+        return False
+    try:
+        name, provider, _, _ = litellm.get_llm_provider(
+            model=model, custom_llm_provider=custom_llm_provider if isinstance(custom_llm_provider, str) else None
+        )
+    except litellm.BadRequestError:
+        return False
+    if provider == "openai":
+        return name not in litellm.open_ai_chat_completion_models
+    return provider in _RAW_PROMPT_PROVIDERS or provider in litellm.openai_text_completion_compatible_providers
+
+
+def with_system_prompt_in_the_raw_prompt(kwargs: Mapping[str, object]) -> Mapping[str, object]:
+    """A provider's own ``/v1/completions`` has no system message: one sent beside the prompt is answered as a prompt."""
+    system_prompt: Final = kwargs.get("litellm_system_prompt") or None
+    prompt: Final = kwargs.get("prompt")
+    prompts: Final = (prompt,) if isinstance(prompt, str) else as_object_list(prompt) or ()
+    if not isinstance(system_prompt, str) or not prompts or not all(isinstance(text, str) for text in prompts):
+        return kwargs
+    if not _takes_a_raw_prompt(kwargs.get("model"), kwargs.get("custom_llm_provider")):
+        return kwargs
+    led: Final = [f"{system_prompt.strip()}\n\n{text}" for text in prompts]
+    return {**without(kwargs, "litellm_system_prompt"), "prompt": led[0] if isinstance(prompt, str) else led}
