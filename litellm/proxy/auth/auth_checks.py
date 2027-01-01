@@ -13,6 +13,7 @@ import asyncio
 import math
 import os
 import re
+import sys
 import time
 from collections.abc import Awaitable, Callable, Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass
@@ -141,6 +142,7 @@ from litellm.proxy.common_utils.user_api_key_cache import (
     UserApiKeyCache,
     get_management_object_ttl,
 )
+from litellm.proxy.db import db_lookup_gate as db_lookup_gate_module
 from litellm.proxy.db.db_lookup_gate import bounded_db_lookup, db_lookup_gate
 from litellm.proxy.db.db_span import db_span
 from litellm.proxy.db.exception_handler import PrismaDBExceptionHandler
@@ -2327,6 +2329,11 @@ class _RegistryNotCached:
 
 _REGISTRY_NOT_CACHED: Final = _RegistryNotCached()
 
+if sys.version_info >= (3, 11):
+    from asyncio import timeout as _async_timeout
+else:
+    from async_timeout import timeout as _async_timeout
+
 #: One lock per registry; module-level because the stampede to collapse is worker-wide.
 _TAG_REGISTRY_LOAD_LOCK: Final = asyncio.Lock()
 _END_USER_REGISTRY_LOAD_LOCK: Final = asyncio.Lock()
@@ -2407,6 +2414,23 @@ async def _fetch_and_cache_registry(
     return frozenset(registry_ids)
 
 
+async def _acquire_lock_with_timeout(load_lock: asyncio.Lock, timeout: float) -> bool:
+    """Acquire ``load_lock`` within ``timeout`` seconds without leaking if cancelled or timed out."""
+    acquired = False  # rebind-ok: tracks whether lock was acquired before timeout or cancellation
+    try:
+        async with _async_timeout(timeout):
+            acquired = await load_lock.acquire()  # rebind-ok: tracks whether lock was acquired before timeout or cancellation
+    except asyncio.TimeoutError:
+        if acquired:
+            load_lock.release()
+        return False
+    except BaseException:
+        if acquired:
+            load_lock.release()
+        raise
+    return True
+
+
 async def _load_bounded_registry(
     cache_key: AuthObject,
     overflow_sentinel: str,
@@ -2414,19 +2438,46 @@ async def _load_bounded_registry(
     load_lock: asyncio.Lock,
     fetch_ids: Callable[[], Awaitable[tuple[str, ...]]],
     user_api_key_cache: UserApiKeyCache,
+    lock_wait_timeout: float | None = None,
 ) -> frozenset[str] | None:
     """
     A bounded id set under one cache key, so an id outside it costs no DB read.
 
     ``None`` = unusable (overflow or recent DB error): fall back to per-id lookups. An empty
-    frozenset is a real, cacheable answer. Loads are single-flighted to stop TTL-expiry stampedes.
+    frozenset is a real, cacheable answer. Loads are single-flighted to stop TTL-expiry stampedes,
+    with a bounded wait on ``load_lock`` so a hung holder cannot park callers indefinitely.
     """
     cached: Final = await _cached_registry(cache_key, overflow_sentinel, user_api_key_cache)
     if not isinstance(cached, _RegistryNotCached):
         return cached
 
+    timeout: Final = (
+        db_lookup_gate_module.PROXY_DB_LOOKUP_DEADLINE_SECONDS
+        if lock_wait_timeout is None
+        else lock_wait_timeout
+    )
     waited_for_another_load: Final = load_lock.locked()
-    async with load_lock:
+    acquired: Final = await _acquire_lock_with_timeout(load_lock, timeout)
+    if not acquired:
+        cached_after_timeout: Final = await _cached_registry(cache_key, overflow_sentinel, user_api_key_cache)
+        if not isinstance(cached_after_timeout, _RegistryNotCached):
+            return cached_after_timeout
+        verbose_proxy_logger.warning(
+            "Timed out after %ss waiting for registry %s load lock; per-id lookups will run and the "
+            "registry query is suppressed for %ss",
+            timeout,
+            cache_key.key,
+            REGISTRY_ERROR_NEGATIVE_CACHE_TTL,
+        )
+        await _cache_registry_answer(
+            cache_key=cache_key,
+            value=overflow_sentinel,
+            ttl=REGISTRY_ERROR_NEGATIVE_CACHE_TTL,
+            user_api_key_cache=user_api_key_cache,
+        )
+        return None
+
+    try:
         if waited_for_another_load:
             cached_after_wait: Final = await _cached_registry(cache_key, overflow_sentinel, user_api_key_cache)
             if not isinstance(cached_after_wait, _RegistryNotCached):
@@ -2439,6 +2490,8 @@ async def _load_bounded_registry(
             fetch_ids=fetch_ids,
             user_api_key_cache=user_api_key_cache,
         )
+    finally:
+        load_lock.release()
 
 
 async def _load_end_user_restricted_registry(
