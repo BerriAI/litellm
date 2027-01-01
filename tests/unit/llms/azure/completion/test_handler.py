@@ -59,7 +59,7 @@ def test_azure_instruct_max_retries_zero_sends_one_request(respx_mock: respx.Moc
         return_value=Response(500, json={"error": {"message": "temporary failure"}})
     )
 
-    with pytest.raises(litellm.APIError):
+    with pytest.raises(litellm.InternalServerError):
         text_completion(**AZURE_TEXT_CALL, max_retries=0)
 
     assert route.call_count == 1

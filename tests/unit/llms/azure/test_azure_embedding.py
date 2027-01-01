@@ -194,7 +194,7 @@ def test_azure_embedding_max_retries_zero_sends_one_request(respx_mock: respx.Mo
     )
 
     litellm.in_memory_llm_clients_cache.flush_cache()
-    with pytest.raises(litellm.APIError):
+    with pytest.raises(litellm.InternalServerError):
         litellm.embedding(
             model="azure/text-embedding-ada-002",
             input=["hello"],
