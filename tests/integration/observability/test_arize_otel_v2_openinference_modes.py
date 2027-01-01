@@ -200,26 +200,7 @@ def test_arize_otel_v2_c4_promotes_marker_and_alias(gateway: Gateway, tmp_path: 
         assert attributes["litellm.metadata.user_api_key_alias"] == "alias-c4", attributes
 
 
-def test_arize_otel_v2_c5_yaml_allowlist_does_not_reach_preset_so_default_applies(
-    gateway: Gateway, tmp_path: Path
-) -> None:
-    marker: Final = "c5-" + uuid.uuid4().hex
-    with _rig(
-        gateway,
-        tmp_path,
-        _upstream(marker),
-        callback_settings={"otel": {"baggage_metadata_keys": ["requester_metadata.trace_marker"]}},
-        remove_environment=("LITELLM_OTEL_BAGGAGE_METADATA_KEYS",),
-        disabled_environment=("LITELLM_OTEL_BAGGAGE_METADATA_KEYS",),
-    ) as rig:
-        response: Final = _request(rig.proxy, rig.model, marker)
-        _assert_success_body(response, marker, rig.model)
-        attributes: Final = _matching_marker_span(rig.destination, marker)
-        _assert_default_allowlist_attributes(attributes, marker)
-
-
 def test_arize_otel_v2_c5_yaml_allowlist_reaches_preset(gateway: Gateway, tmp_path: Path) -> None:
-    pytest.skip("BUG: LIT-9124 arize preset ignores callback_settings.otel.baggage_metadata_keys from config.yaml")
     marker: Final = "c5-allowlist-" + uuid.uuid4().hex
     with _rig(
         gateway,
