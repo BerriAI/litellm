@@ -1054,6 +1054,8 @@ def _has_shared_azure_login(deployment: Deployment, configured: tuple[Mapping[st
         return False
     if provider in _AZURE_OPENAI_PROVIDERS and os.environ.get("AZURE_OPENAI_API_KEY"):
         return True
+    if os.environ.get("AZURE_AD_TOKEN"):
+        return True
     from litellm.llms.azure.common_utils import uses_azure_entra_id_auth
 
     return uses_azure_entra_id_auth(

@@ -475,6 +475,7 @@ async def test_a_keyless_request_cools_a_retry_target_whose_shared_environment_k
         ("azure", {"tenant_id": "tenant", "client_id": "client", "client_secret": "rejected-by-azure"}, {}),
         ("azure", {"client_id": "client", "azure_username": "user", "azure_password": "rejected-by-azure"}, {}),
         ("azure", {"tenant_id": "tenant"}, {"AZURE_CLIENT_ID": "client", "AZURE_CLIENT_SECRET": "rejected-by-azure"}),
+        ("azure", {}, {"AZURE_AD_TOKEN": "rejected-by-azure"}),
     ],
     ids=[
         "azure-openai-key-variable",
@@ -484,6 +485,7 @@ async def test_a_keyless_request_cools_a_retry_target_whose_shared_environment_k
         "entra-client-secret",
         "entra-password",
         "entra-client-secret-from-environment",
+        "entra-token-from-environment",
     ],
 )
 async def test_a_keyless_request_cools_a_retry_target_whose_shared_azure_login_is_rejected(
