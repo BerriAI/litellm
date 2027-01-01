@@ -15,7 +15,10 @@ from litellm.llms.openai.chat.gpt_transformation import OpenAIGPTConfig
 from litellm.types.llms.openai import AllMessageValues
 from litellm.utils import supports_vision
 
-_ACCEPTED_IMAGE_URL: Final = re.compile(r"data:image/(jpeg|jpg|png|webp);base64,")
+_ACCEPTED_IMAGE_URL: Final = re.compile(
+    r"data:image/(?:jpeg|jpg|png|webp)(?:;[^;,]+)*;base64,",
+    re.IGNORECASE,
+)
 
 
 def _is_text_or_accepted_image(part: object) -> bool:
@@ -154,6 +157,11 @@ class SambanovaConfig(OpenAIGPTConfig):
     def _with_image_parts_kept(self, message: AllMessageValues, flattened: AllMessageValues) -> AllMessageValues:
         parts: Final = self._user_content_parts(message) or ()
         has_image: Final = any(part.get("type") == "image_url" for part in parts)
-        if not has_image or not all(_is_text_or_accepted_image(part) for part in parts):
+        if not has_image:
             return flattened
+        for idx, part in enumerate(parts):
+            if not _is_text_or_accepted_image(part):
+                raise ValueError(
+                    f"Unsupported content part at index {idx} (type={part.get('type')!r}) for SambaNova vision message."
+                )
         return self._user_message_for_openai(message)
