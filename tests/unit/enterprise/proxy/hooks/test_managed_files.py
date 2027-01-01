@@ -8450,6 +8450,81 @@ async def test_chat_completion_sends_a_target_storage_file_inline_whatever_the_m
 
 
 @pytest.mark.asyncio
+@pytest.mark.usefixtures("_respx_sees_provider_calls")
+@respx.mock
+async def test_responses_api_sends_a_target_storage_file_inline() -> None:
+    import litellm
+    from litellm.proxy.openai_files_endpoints.storage_backend_service import StorageBackendFileService
+
+    storage: Final = _InMemoryBlobStorage()
+    hook: Final = PROXY_LiteLLMManagedFiles(
+        internal_usage_cache=DualCache(),
+        prisma_client=MagicMock(db=MagicMock(litellm_managedfiletable=_PrismaShapedManagedFileTable())),
+    )
+    user: Final = UserAPIKeyAuth(user_id="test-user", parent_otel_span=None)
+    responses_route: Final = respx.post(f"{_CHAT_API_BASE}/responses").respond(
+        json={
+            "id": "resp_1",
+            "object": "response",
+            "created_at": 0,
+            "status": "completed",
+            "model": "gpt-4.1",
+            "output": [],
+            "usage": {"input_tokens": 1, "output_tokens": 1, "total_tokens": 2},
+        }
+    )
+
+    with (
+        patch("litellm.proxy.openai_files_endpoints.storage_backend_service.get_storage_backend", return_value=storage),
+        patch("litellm_enterprise.proxy.hooks.managed_files.get_storage_backend", return_value=storage),
+    ):
+        uploaded: Final = await StorageBackendFileService.upload_file_to_storage_backend(
+            file_data={
+                "filename": "report.pdf",
+                "content": _STORED_PDF,
+                "content_type": "application/pdf",
+                "headers": {},
+            },
+            target_storage="azure_storage",
+            target_model_names=["gpt-4.1"],
+            purpose="user_data",
+            proxy_logging_obj=MagicMock(get_proxy_hook=MagicMock(return_value=hook)),
+            user_api_key_dict=user,
+        )
+        data: Final = await hook.async_pre_call_hook(
+            user_api_key_dict=user,
+            cache=DualCache(),
+            data={
+                "model": "gpt-4.1",
+                "input": [
+                    {
+                        "role": "user",
+                        "content": [
+                            {"type": "input_text", "text": "Summarise the attached report."},
+                            {"type": "input_file", "file_id": uploaded.id},
+                            {"type": "input_image", "file_id": uploaded.id, "detail": "low"},
+                        ],
+                    }
+                ],
+            },
+            call_type="aresponses",
+        )
+
+    await litellm.aresponses(
+        model="openai/gpt-4.1",
+        api_base=_CHAT_API_BASE,
+        api_key="provider-key",
+        input=data["input"],
+        model_file_id_mapping=data["model_file_id_mapping"],
+        model_info={"id": "deployment-1"},
+    )
+
+    sent_parts: Final = json.loads(responses_route.calls[0].request.content)["input"][0]["content"]
+    assert sent_parts[1] == {"type": "input_file", "file_data": _STORED_PDF_DATA_URI, "filename": "report.pdf"}
+    assert sent_parts[2] == {"type": "input_image", "image_url": _STORED_PDF_DATA_URI, "detail": "low"}
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("update_kind", ["add", "replace"])
 @pytest.mark.parametrize(
     "stored_rows",
