@@ -3,6 +3,8 @@ Hooks that are triggered when a litellm user event occurs
 """
 
 import asyncio
+from collections.abc import Sequence
+from dataclasses import dataclass
 from datetime import datetime, timezone
 from typing import Final
 
@@ -23,11 +25,45 @@ from litellm.proxy._types import (
 )
 from litellm.proxy.management_helpers.audit_logs import (
     create_audit_log_for_update,
+    create_audit_logs_for_updates,
+    get_audit_log_changed_by,
     is_audit_logging_enabled,
     track_audit_task,
     with_audit_actor,
 )
 from litellm.repositories.user_repository import UserRepository
+
+
+@dataclass(frozen=True, slots=True)
+class UserAuditChange:
+    user_id: str
+    before_value: str
+    after_value: str
+
+
+def _updated_user_audit_rows(
+    changes: Sequence[UserAuditChange],
+    changed_by: str | None,
+    updated_at: datetime,
+    user_api_key_dict: UserAPIKeyAuth,
+) -> tuple[LiteLLM_AuditLogs, ...]:
+    return tuple(
+        with_audit_actor(
+            LiteLLM_AuditLogs(
+                id=str(uuid.uuid4()),
+                updated_at=updated_at,
+                changed_by=changed_by,
+                changed_by_api_key=user_api_key_dict.api_key,
+                table_name=LitellmTableNames.USER_TABLE_NAME,
+                object_id=change.user_id,
+                action="updated",
+                updated_values=change.after_value,
+                before_value=change.before_value,
+            ),
+            user_api_key_dict,
+        )
+        for change in changes
+    )
 
 
 def _proxy_admin_id(caller: UserAPIKeyAuth) -> str | None:
@@ -259,3 +295,22 @@ class UserManagementEventHooks:
                 user_api_key_dict,
             )
         )
+
+    @staticmethod
+    async def create_internal_users_updated_audit_logs(
+        changes: Sequence[UserAuditChange],
+        litellm_changed_by: str | None,
+        user_api_key_dict: UserAPIKeyAuth,
+        litellm_proxy_admin_name: str | None,
+    ) -> None:
+        if not changes or not is_audit_logging_enabled():
+            return
+        changed_by: Final = get_audit_log_changed_by(
+            litellm_changed_by=litellm_changed_by,
+            user_api_key_dict=user_api_key_dict,
+            litellm_proxy_admin_name=litellm_proxy_admin_name,
+        )
+        rows: Final = await asyncio.to_thread(
+            _updated_user_audit_rows, changes, changed_by, datetime.now(timezone.utc), user_api_key_dict
+        )
+        await create_audit_logs_for_updates(rows)

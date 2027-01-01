@@ -2984,13 +2984,36 @@ async def test_user_update_applies_internal_user_budget_defaults_only_when_the_u
     assert ("budget_reset_at" in written) is ("budget_duration" in written_budget)
 
 
+def _export_audit_logs(mocker: MockerFixture, monkeypatch: pytest.MonkeyPatch) -> AsyncMock:
+    from litellm.integrations.custom_logger import CustomLogger
+
+    monkeypatch.setattr(litellm, "store_audit_logs", True)
+    mocker.patch("litellm.proxy.proxy_server.premium_user", True)  # test-quality-ok: enterprise audit logging on
+    exporter: Final = CustomLogger()
+    export: Final = mocker.AsyncMock()
+    exporter.async_log_audit_log_event = export
+    monkeypatch.setattr(litellm, "audit_log_callbacks", [exporter])
+    return export
+
+
+async def _exported_user_audits(export: AsyncMock) -> dict[str, tuple[dict[str, object], dict[str, object]]]:
+    from litellm.proxy.management_helpers.audit_logs import drain_audit_tasks
+
+    await drain_audit_tasks()
+    payloads: Final = tuple(call.args[0] for call in export.await_args_list)
+    return {
+        payload["object_id"]: (json.loads(payload["before_value"]), json.loads(payload["updated_values"]))
+        for payload in payloads
+        if payload["table_name"] == "LiteLLM_UserTable" and payload["action"] == "updated"
+    }
+
+
 @pytest.mark.asyncio
 async def test_bulk_all_users_role_resend_gives_budget_defaults_only_to_users_joining_the_role(
     mocker: MockerFixture, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     import litellm
     from litellm.proxy._types import LiteLLM_UserTable
-    from litellm.proxy.hooks.user_management_event_hooks import UserManagementEventHooks
     from litellm.proxy.management_endpoints.internal_user_endpoints import bulk_user_update
     from litellm.types.proxy.management_endpoints.internal_user_endpoints import BulkUpdateUserRequest
 
@@ -3003,7 +3026,15 @@ async def test_bulk_all_users_role_resend_gives_budget_defaults_only_to_users_jo
         LiteLLM_UserTable(user_id="user-fir", user_role=LitellmUserRoles.INTERNAL_USER_VIEW_ONLY, max_budget=50.0),
     )
     prisma_client: Final = mocker.MagicMock()
-    prisma_client.db.litellm_usertable.find_many = mocker.AsyncMock(return_value=list(saved_users))
+    stored_users: Final = (
+        saved_users[0],
+        LiteLLM_UserTable(
+            user_id="user-fir", user_role=LitellmUserRoles.INTERNAL_USER, max_budget=10.0, budget_duration="30d"
+        ),
+    )
+    prisma_client.db.litellm_usertable.find_many = mocker.AsyncMock(
+        side_effect=[list(saved_users), list(saved_users), list(stored_users)]
+    )
     prisma_client.db.litellm_usertable.update_many = mocker.AsyncMock(return_value=1)
     prisma_client.tx = lambda: _transaction_over(prisma_client.db)
     mocker.patch(
@@ -3014,7 +3045,7 @@ async def test_bulk_all_users_role_resend_gives_budget_defaults_only_to_users_jo
         new_callable=mocker.AsyncMock,
     )
 
-    audit_log: Final = mocker.spy(UserManagementEventHooks, "create_internal_user_audit_log")
+    export: Final = _export_audit_logs(mocker, monkeypatch)
 
     response: Final = await bulk_user_update(
         data=BulkUpdateUserRequest(all_users=True, user_updates={"user_role": LitellmUserRoles.INTERNAL_USER}),
@@ -3036,13 +3067,13 @@ async def test_bulk_all_users_role_resend_gives_budget_defaults_only_to_users_jo
         "user-spruce": None,
         "user-fir": 10.0,
     }
-    audited: Final = json.loads(audit_log.call_args.kwargs["after_value"])
-    assert {
-        key: audited["internal_user_role_defaults"][key] for key in ("user_ids", "max_budget", "budget_duration")
-    } == {
-        "user_ids": ["user-fir"],
-        "max_budget": 10.0,
-        "budget_duration": "30d",
+    audits: Final = await _exported_user_audits(export)
+    assert {user_id: after.get("max_budget") for user_id, (_, after) in audits.items()} == {"user-fir": 10.0}
+    prior_fir: Final = audits["user-fir"][0]
+    assert {key: prior_fir.get(key) for key in ("user_role", "max_budget", "budget_duration")} == {
+        "user_role": LitellmUserRoles.INTERNAL_USER_VIEW_ONLY.value,
+        "max_budget": 50.0,
+        "budget_duration": None,
     }
 
 
@@ -3423,6 +3454,69 @@ async def test_bulk_user_update_serializes_metadata_for_all_users(mocker: Mocker
     sent_metadata: Final = prisma_client.db.litellm_usertable.update_many.call_args.kwargs["data"]["metadata"]
     assert isinstance(sent_metadata, str)
     assert json.loads(sent_metadata) == payload
+
+
+@pytest.mark.asyncio
+async def test_bulk_all_users_update_audits_each_user_whose_stored_row_changed(
+    mocker: MockerFixture, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from litellm.proxy._types import LiteLLM_UserTable
+    from litellm.proxy.management_endpoints.internal_user_endpoints import bulk_user_update
+    from litellm.types.proxy.management_endpoints.internal_user_endpoints import BulkUpdateUserRequest
+
+    before_write: Final = datetime(2020, 1, 1, tzinfo=timezone.utc)
+    after_write: Final = datetime(2026, 1, 1, tzinfo=timezone.utc)
+    saved_users: Final = (
+        LiteLLM_UserTable(user_id="user-spruce", metadata={"team": "infra"}, max_budget=5.0, updated_at=before_write),
+        LiteLLM_UserTable(user_id="user-fir", updated_at=before_write),
+        LiteLLM_UserTable(user_id="user-pine", metadata={"team": "ml"}, max_budget=42.0, updated_at=before_write),
+    )
+    stored_users: Final = tuple(
+        LiteLLM_UserTable(user_id=user_id, metadata={"team": "ml"}, max_budget=42.0, updated_at=after_write)
+        for user_id in ("user-spruce", "user-fir", "user-pine")
+    )
+    prisma_client: Final = mocker.MagicMock()
+    prisma_client.db.litellm_usertable.find_many = mocker.AsyncMock(
+        side_effect=[list(saved_users), list(saved_users), list(stored_users)]
+    )
+    prisma_client.db.litellm_usertable.update_many = mocker.AsyncMock(return_value=3)
+    prisma_client.tx = lambda: _transaction_over(prisma_client.db)
+    mocker.patch(  # test-quality-ok: substitute the database dependency
+        "litellm.proxy.proxy_server.prisma_client",
+        prisma_client,
+    )
+    mocker.patch(  # test-quality-ok: keep the Redis publication boundary offline
+        "litellm.proxy.common_utils.cache_invalidation_pubsub.publish_cache_invalidation",
+        new_callable=mocker.AsyncMock,
+    )
+    export: Final = _export_audit_logs(mocker, monkeypatch)
+
+    response: Final = await bulk_user_update(
+        data=BulkUpdateUserRequest(all_users=True, user_updates={"metadata": {"team": "ml"}, "max_budget": 42.0}),
+        user_api_key_dict=UserAPIKeyAuth(user_id="admin-spruce", user_role=LitellmUserRoles.PROXY_ADMIN),
+        litellm_changed_by=None,
+    )
+    audits: Final = await _exported_user_audits(export)
+    old_time: Final = "2020-01-01T00:00:00Z"
+    new_time: Final = "2026-01-01T00:00:00Z"
+
+    assert response.successful_updates == 3
+    assert {
+        user_id: (
+            {field: before.get(field) for field in ("user_id", "metadata", "max_budget", "updated_at")},
+            {field: after.get(field) for field in ("user_id", "metadata", "max_budget", "updated_at")},
+        )
+        for user_id, (before, after) in audits.items()
+    } == {
+        "user-spruce": (
+            {"user_id": "user-spruce", "metadata": {"team": "infra"}, "max_budget": 5.0, "updated_at": old_time},
+            {"user_id": "user-spruce", "metadata": {"team": "ml"}, "max_budget": 42.0, "updated_at": new_time},
+        ),
+        "user-fir": (
+            {"user_id": "user-fir", "metadata": None, "max_budget": None, "updated_at": old_time},
+            {"user_id": "user-fir", "metadata": {"team": "ml"}, "max_budget": 42.0, "updated_at": new_time},
+        ),
+    }
 
 
 @pytest.mark.asyncio
