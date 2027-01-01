@@ -2376,6 +2376,22 @@ class TestUpdateModel:
         }
 
     @pytest.mark.asyncio
+    async def test_patch_model_does_not_pin_discovered_limits_echoed_from_model_info(self):
+        upstream: Final = MappingProxyType({"id": "local-model", "max_model_len": 128000})
+        db: Final = await self._update_model(
+            {"id": "m1"},
+            ModelInfo(id="m1", key="hosted_vllm/local-model", tier="paid", max_input_tokens=128000),
+            litellm_params=_LOCAL_DEPLOYMENT_PARAMS,
+            upstream_model_card=upstream,
+            route="patch",
+        )
+
+        persisted: Final = db.row.model_info
+        assert persisted is not None
+        assert persisted["tier"] == "paid"
+        assert "max_input_tokens" not in persisted
+
+    @pytest.mark.asyncio
     async def test_update_model_does_not_copy_litellm_params_pricing_into_model_info(self):
         db: Final = await self._update_model(
             {"id": "m1"},

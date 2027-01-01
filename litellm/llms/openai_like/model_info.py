@@ -85,7 +85,7 @@ def _cached_limits(cache: ModelLimitsCache, cache_key: str) -> _CachedModelLimit
     return cached if isinstance(cached, _CachedModelLimits) else None
 
 
-def _fetch_lock(cache_key: str) -> asyncio.Lock:
+def discovery_fetch_lock(cache_key: str) -> asyncio.Lock:
     return _FETCH_LOCKS.setdefault((asyncio.get_running_loop(), cache_key), asyncio.Lock())
 
 
@@ -133,7 +133,7 @@ async def get_cached_model_limits(
     cached: Final = _cached_limits(cache, cache_key)
     if cached is not None:
         return cached.by_model
-    async with _fetch_lock(cache_key):
+    async with discovery_fetch_lock(cache_key):
         fetched_while_waiting: Final = _cached_limits(cache, cache_key)
         if fetched_while_waiting is not None:
             return fetched_while_waiting.by_model
