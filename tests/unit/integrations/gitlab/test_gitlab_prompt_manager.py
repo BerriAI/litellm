@@ -279,6 +279,16 @@ def test_gitlab_prompt_manager_render_template_and_errors():
         manager.prompt_manager.render_template("nope", {})
 
 
+def test_gitlab_prompt_manager_render_keeps_variable_text_unescaped():
+    manager = GitLabPromptManager({"project": "g/s/r", "access_token": "tok"})
+    manager.prompt_manager.prompts["review"] = GitLabPromptTemplate(
+        template_id="review", content="Review this: {{code}}", metadata={}
+    )
+    code = "if a < b && c == 'x': \"it's fine\""
+
+    assert manager.prompt_manager.render_template("review", {"code": code}) == f"Review this: {code}"
+
+
 # -----------------------
 # GitLabPromptManager: integration & behavior
 # -----------------------

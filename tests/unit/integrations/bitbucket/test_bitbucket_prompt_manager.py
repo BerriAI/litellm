@@ -296,6 +296,16 @@ def test_bitbucket_prompt_manager_render_template():
     assert rendered == "Hello World! Welcome to Earth."
 
 
+def test_bitbucket_prompt_manager_render_keeps_variable_text_unescaped():
+    manager = BitBucketPromptManager({"workspace": "w", "repository": "r", "access_token": "test-token"})
+    manager.prompt_manager.prompts["review"] = BitBucketPromptTemplate(
+        template_id="review", content="Review this: {{code}}", metadata={}
+    )
+    code = "if a < b && c == 'x': \"it's fine\""
+
+    assert manager.prompt_manager.render_template("review", {"code": code}) == f"Review this: {code}"
+
+
 def test_bitbucket_prompt_manager_render_template_not_found():
     """Test template rendering when template doesn't exist."""
     config = {

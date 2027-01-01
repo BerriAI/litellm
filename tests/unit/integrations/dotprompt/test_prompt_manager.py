@@ -112,6 +112,16 @@ def test_render_coding_assistant():
     assert "Add documentation" in rendered
 
 
+def test_render_keeps_variable_text_unescaped():
+    manager = PromptManager()
+    manager.add_prompt("review", "Review this: {{code}}")
+
+    assert (
+        manager.render("review", {"code": "if a < b && c == 'x': \"it's fine\""})
+        == "Review this: if a < b && c == 'x': \"it's fine\""
+    )
+
+
 def test_input_validation():
     """Test input validation against schema."""
     # Create a temporary directory with a test prompt

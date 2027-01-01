@@ -5,7 +5,7 @@ GitLab prompt manager with configurable prompts folder.
 from collections.abc import Mapping
 from typing import TYPE_CHECKING, Any, Final, Protocol, TypeVar
 
-from jinja2 import DictLoader, select_autoescape
+from jinja2 import DictLoader
 from jinja2.sandbox import ImmutableSandboxedEnvironment
 from typing_extensions import ReadOnly, TypedDict
 
@@ -127,7 +127,6 @@ class GitLabTemplateManager:
         # intact. Matches the dotprompt manager's hardening.
         self.jinja_env = ImmutableSandboxedEnvironment(
             loader=DictLoader({}),
-            autoescape=select_autoescape(["html", "xml"]),
             variable_start_string="{{",
             variable_end_string="}}",
             block_start_string="{%",

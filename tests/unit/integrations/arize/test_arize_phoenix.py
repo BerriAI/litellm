@@ -945,3 +945,20 @@ def test_arize_phoenix_client_error_does_not_echo_prompt_content():
             client.get_prompt_version("pv-1")
 
     assert "secret system prompt text" not in str(exc_info.value)
+
+
+def test_arize_phoenix_prompt_render_keeps_variable_text_unescaped():
+    from litellm.integrations.arize.arize_phoenix_prompt_manager import (
+        ArizePhoenixPromptTemplate,
+        ArizePhoenixTemplateManager,
+    )
+
+    manager = ArizePhoenixTemplateManager(api_key="test-key", api_base="https://phoenix.example.test")
+    manager.prompts["review"] = ArizePhoenixPromptTemplate(
+        template_id="review",
+        messages=[{"role": "user", "content": [{"type": "text", "text": "Review this: {{code}}"}]}],
+        metadata={},
+    )
+    code = "if a < b && c == 'x': \"it's fine\""
+
+    assert manager.render_template("review", {"code": code}) == [{"role": "user", "content": f"Review this: {code}"}]
