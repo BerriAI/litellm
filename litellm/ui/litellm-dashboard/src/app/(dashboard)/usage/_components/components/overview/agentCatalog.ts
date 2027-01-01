@@ -202,6 +202,14 @@ const FAMILIES: readonly AgentFamily[] = [
     match: /^github-actions\b/i,
   },
   {
+    id: "litellm-vscode",
+    label: "LiteLLM VS Code",
+    description: "usage.agentCatalog.descriptions.litellmVscode",
+    kind: "agent",
+    logo: litellmLogo.src,
+    match: /^litellm-vscode\b/i,
+  },
+  {
     id: "litellm",
     label: "LiteLLM SDK",
     description: "usage.agentCatalog.descriptions.litellmSdk",

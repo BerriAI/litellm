@@ -1,4 +1,8 @@
 export const codeSamples = {
+  vscodeCopilot: {
+    windowsPolicyPowershell:
+      "New-Item -Path 'HKLM:\\SOFTWARE\\Policies\\LiteLLM\\VSCode' -Force | Out-Null\nSet-ItemProperty -Path 'HKLM:\\SOFTWARE\\Policies\\LiteLLM\\VSCode' -Name Policy -Type String -Value (Get-Content -Raw .\\vscode-policy.json)",
+  },
   agents: {
     identityScope: "Agent.Invoke",
     killSwitchAuthHeader: "X-API-Key",
