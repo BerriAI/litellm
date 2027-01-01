@@ -4,6 +4,7 @@ Unit tests for SambaNova chat message transformation
 
 import asyncio
 import importlib
+import logging
 from typing import Final
 
 import pytest
@@ -15,6 +16,31 @@ from tests._vcr_conftest_common import install_live_call_probe, record_vcr_outco
 
 def _image(image_url: object) -> dict[str, object]:
     return {"type": "image_url", "image_url": image_url}
+
+
+_TEXT_PART: Final = {"type": "text", "text": "Compare these images."}
+_ACCEPTED_IMAGE: Final = _image({"url": "data:image/png;base64,aGVsbG8="})
+_UNACCEPTED_IMAGES: Final = [
+    _image({"url": "https://example.test/chart.png"}),
+    _image("data:image/gif;base64,aGVsbG8="),
+    _image(None),
+    {"type": "image_url"},
+]
+
+
+def _mixed_image_message(unaccepted_image: dict[str, object], unaccepted_first: bool) -> dict[str, object]:
+    images: Final = [unaccepted_image, _ACCEPTED_IMAGE] if unaccepted_first else [_ACCEPTED_IMAGE, unaccepted_image]
+    return {"role": "user", "content": [_TEXT_PART, *images]}
+
+
+def _sambanova_request(message: dict[str, object], drop_params: bool) -> dict[str, object]:
+    return SambanovaConfig().transform_request(
+        model="gemma-4-31B-it",
+        messages=[message],
+        optional_params={},
+        litellm_params={"drop_params": drop_params},
+        headers={},
+    )
 
 
 class TestSambanovaContentListHandling:
@@ -136,6 +162,86 @@ class TestSambanovaContentListHandling:
             },
         ]
 
+    @pytest.mark.parametrize("unaccepted_image", _UNACCEPTED_IMAGES)
+    @pytest.mark.parametrize("unaccepted_first", [False, True])
+    def test_an_image_sambanova_does_not_accept_next_to_an_accepted_one_is_refused(
+        self, unaccepted_image: dict[str, object], unaccepted_first: bool
+    ):
+        with pytest.raises(litellm.BadRequestError, match="1 other image"):
+            _sambanova_request(_mixed_image_message(unaccepted_image, unaccepted_first), drop_params=False)
+
+    @pytest.mark.parametrize("unaccepted_image", _UNACCEPTED_IMAGES)
+    @pytest.mark.parametrize("unaccepted_first", [False, True])
+    def test_accepted_images_are_still_sent_when_drop_params_removes_the_image_sambanova_does_not_accept(
+        self, unaccepted_image: dict[str, object], unaccepted_first: bool, caplog: pytest.LogCaptureFixture
+    ):
+        with caplog.at_level(logging.WARNING, logger="LiteLLM"):
+            request: Final = _sambanova_request(
+                _mixed_image_message(unaccepted_image, unaccepted_first), drop_params=True
+            )
+
+        assert request["messages"] == [{"role": "user", "content": [_TEXT_PART, _ACCEPTED_IMAGE]}]
+        assert [r.getMessage() for r in caplog.records if "Dropping 1 other image part(s)" in r.getMessage()]
+
+    def test_a_conversation_continues_after_an_earlier_turn_with_an_image_sambanova_does_not_accept(self):
+        request: Final = SambanovaConfig().transform_request(
+            model="gemma-4-31B-it",
+            messages=[
+                _mixed_image_message(_UNACCEPTED_IMAGES[0], unaccepted_first=True),
+                {"role": "assistant", "content": "They differ."},
+                {"role": "user", "content": "Thanks."},
+            ],
+            optional_params={},
+            litellm_params={"drop_params": False},
+            headers={},
+        )
+
+        assert request["messages"] == [
+            {"role": "user", "content": [_TEXT_PART, _ACCEPTED_IMAGE]},
+            {"role": "assistant", "content": "They differ."},
+            {"role": "user", "content": "Thanks."},
+        ]
+
+    @pytest.mark.parametrize("drop_params", [False, True])
+    @pytest.mark.parametrize("unaccepted_image", _UNACCEPTED_IMAGES)
+    def test_a_message_whose_only_images_are_not_accepted_is_still_sent_as_a_string(
+        self, drop_params: bool, unaccepted_image: dict[str, object]
+    ):
+        request: Final = _sambanova_request(
+            {"role": "user", "content": [_TEXT_PART, unaccepted_image]}, drop_params=drop_params
+        )
+
+        assert request["messages"] == [{"role": "user", "content": "Compare these images."}]
+
+    @pytest.mark.parametrize("is_async", [False, True])
+    @pytest.mark.parametrize("media_type", ["image/PNG", "image/Jpeg", "image/JPG", "image/WEBP"])
+    def test_accepted_image_subtype_matches_in_any_letter_case(self, is_async: bool, media_type: str):
+        content: Final = [
+            {"type": "text", "text": "What is this?"},
+            _image({"url": f"data:{media_type};base64,aGVsbG8="}),
+        ]
+
+        transformed: Final = SambanovaConfig().transform_messages(
+            messages=[{"role": "user", "content": content}], model="sambanova/gemma-4-31B-it", is_async=is_async
+        )
+        transformed_messages: Final = asyncio.run(transformed) if is_async else transformed
+
+        assert transformed_messages == [{"role": "user", "content": content}]
+
+    @pytest.mark.parametrize(
+        "image_url",
+        ["data:IMAGE/png;base64,aGVsbG8=", "DATA:image/png;base64,aGVsbG8=", "data:image/png;BASE64,aGVsbG8="],
+    )
+    def test_only_the_image_subtype_matches_in_any_letter_case(self, image_url: str):
+        """SambaNova answered 400 for each of these prefixes and 200 for an uppercase subtype on 2026-12-25."""
+        transformed_messages: Final = SambanovaConfig().transform_messages(
+            messages=[{"role": "user", "content": [{"type": "text", "text": "What is this?"}, _image(image_url)]}],
+            model="sambanova/gemma-4-31B-it",
+            is_async=False,
+        )
+
+        assert transformed_messages == [{"role": "user", "content": "What is this?"}]
+
     @pytest.mark.parametrize("is_async", [False, True])
     def test_images_are_not_sent_to_a_model_without_vision_support(self, is_async: bool):
         messages: Final = [
@@ -161,7 +267,7 @@ class TestSambanovaContentListHandling:
         messages: Final = [
             {"role": "user", "content": [{"text": "untyped "}, {"type": "input_text", "text": "text parts"}]},
             {"role": "tool", "tool_call_id": "call_1", "content": [{"type": "text", "text": "a chart"}, image_part]},
-            {"role": "user", "content": [{"type": "text", "text": "no url"}, image_part, {"type": "image_url"}]},
+            {"role": "user", "content": [{"type": "text", "text": "no url"}, {"type": "image_url"}]},
             {
                 "role": "user",
                 "content": [{"type": "text", "text": "null url"}, {"type": "image_url", "image_url": None}],
