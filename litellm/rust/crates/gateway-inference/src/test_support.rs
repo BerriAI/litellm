@@ -53,6 +53,7 @@ pub(crate) fn jwt(claims: Value) -> Caller<Held> {
             jwt: JwtStamp {
                 claims,
                 user_email: None,
+                original_user_id: None,
             },
             actor: JwtActor::User {
                 role: LitellmRole::InternalUser,

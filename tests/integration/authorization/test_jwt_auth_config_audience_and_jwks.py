@@ -3,9 +3,10 @@ import time
 import uuid
 from collections.abc import Callable, Iterator, Mapping
 from contextlib import contextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from hashlib import sha256
 from pathlib import Path
+from types import MappingProxyType
 from typing import Final
 
 import httpx
@@ -30,6 +31,7 @@ JWT_ENVIRONMENT: Final = ("JWT_AUDIENCE", "JWT_PUBLIC_KEY_URL", "JWT_ISSUER")
 ROUTES: Final = ("/v1/models", "/v1/chat/completions", "/v1/messages")
 ANTHROPIC_MODEL: Final = "claude-opus-5-5"
 ANTHROPIC_KEY: Final = "synthetic-anthropic-key"
+ADMIN_TOOL_LIST_TIMEOUT_SECONDS: Final = 120
 
 
 @dataclass(frozen=True, slots=True)
@@ -75,7 +77,7 @@ def _jwks_server(signer: Signer) -> Iterator[Wire]:
         return signer.jwks()
 
     with wire_server(respond) as served:
-        yield served
+        yield replace(served, url=f"{served.url}/{uuid.uuid4().hex}")
 
 
 @contextmanager
@@ -113,7 +115,13 @@ class Models:
         )
 
 
-def _config(directory: Path, jwtauth: Mapping[str, JsonValue], *, header: str | None = None) -> Path:
+def _config(
+    directory: Path,
+    jwtauth: Mapping[str, JsonValue],
+    *,
+    header: str | None = None,
+    general_settings: Mapping[str, JsonValue] = MappingProxyType({}),
+) -> Path:
     config: Final = yaml.safe_load(Path("tests/integration/proxy_config.yaml").read_text())
     path: Final = directory / f"jwt-auth-{uuid.uuid4().hex}.yaml"
     path.write_text(
@@ -122,6 +130,7 @@ def _config(directory: Path, jwtauth: Mapping[str, JsonValue], *, header: str | 
                 **config,
                 "general_settings": {
                     **config["general_settings"],
+                    **general_settings,
                     "enable_jwt_auth": True,
                     **(
                         {
@@ -208,6 +217,8 @@ def _rig(
     environment_audience: str | None,
     environment_keys: str,
     header: str | None = None,
+    general_settings: Mapping[str, JsonValue] = MappingProxyType({}),
+    environment: Mapping[str, str] = MappingProxyType({}),
 ) -> Iterator[Rig]:
     signer: Final = _signer()
     environment_signer: Final = _signer()
@@ -219,13 +230,19 @@ def _rig(
     ):
         models: Final = Models.registered(scenario, anthropic)
         config: Final = _config(
-            directory, {"public_key_url": jwks.url, "audience": CLIENT_ID} if config_keys else {}, header=header
+            directory,
+            {"public_key_url": jwks.url, "audience": CLIENT_ID} if config_keys else {},
+            header=header,
+            general_settings=general_settings,
         )
-        overrides: Final = (
-            {}
-            if environment_audience is None
-            else {"JWT_PUBLIC_KEY_URL": environment_jwks.url, "JWT_AUDIENCE": environment_audience}
-        )
+        overrides: Final = {
+            **environment,
+            **(
+                {}
+                if environment_audience is None
+                else {"JWT_PUBLIC_KEY_URL": environment_jwks.url, "JWT_AUDIENCE": environment_audience}
+            ),
+        }
         with owned_proxy(
             session_gateway,
             directory,
@@ -385,6 +402,7 @@ def iap_gateway(
             directory,
             {"issuers": [{"issuer": issuer, "jwks_url": jwks.url, "audience": CLIENT_ID}]},
             header=header,
+            general_settings={"strip_user_id_affixes": [{"suffix": "_example"}]},
         )
         with owned_proxy(
             session_gateway,
@@ -466,6 +484,21 @@ def test_iap_sign_in_maps_dashboard_and_management_requests_to_the_same_user(
         assert "set-cookie" not in rejected.headers
 
 
+def test_iap_sign_in_as_an_affixed_id_signs_in_as_the_user_the_rule_maps_it_to(
+    iap_gateway: tuple[Gateway, Signer, Wire, str, str, str],
+) -> None:
+    proxy, signer, _, header, issuer, _ = iap_gateway
+    user_id: Final = str(uuid.uuid4())
+    assertion: Final = signer.token(CLIENT_ID, f"{user_id}_example", issuer=issuer)
+
+    with httpx.Client(base_url=str(proxy.client.base_url)) as browser:
+        login: Final = browser.get("/sso/key/generate", headers={header: assertion}, follow_redirects=False)
+
+    assert login.status_code == 303, login.text
+    session: Final = jwt.decode(login.cookies["token"], proxy.key, algorithms=["HS256"])
+    assert (session["user_id"], _user_rows(proxy, f"{user_id}_example")) == (user_id, [])
+
+
 @pytest.mark.parametrize(
     ("return_to", "location"),
     [
@@ -498,6 +531,41 @@ def mcp_authorization_jwt(session_gateway: Gateway, tmp_path_factory: pytest.Tem
         header="Authorization",
     ) as rig:
         yield rig
+
+
+@pytest.fixture(scope="module")
+def admin_mcp_jwt(session_gateway: Gateway, tmp_path_factory: pytest.TempPathFactory) -> Iterator[Rig]:
+    with _rig(
+        session_gateway,
+        tmp_path_factory.mktemp("admin-mcp-jwt"),
+        config_keys=True,
+        environment_audience=None,
+        environment_keys="own",
+        general_settings={"strip_user_id_affixes": [{"suffix": "_example"}]},
+        environment={"LITELLM_ENABLE_ADMIN_MCP": "true"},
+    ) as rig:
+        yield rig
+
+
+@pytest.mark.parametrize(
+    ("sent_as_active", "status"), [(True, 200), (False, 401)], ids=["sent_as_active", "sent_as_deactivated"]
+)
+def test_admin_mcp_refuses_a_jwt_sent_as_an_affixed_id_that_scim_deactivated(
+    admin_mcp_jwt: Rig, sent_as_active: bool, status: int
+) -> None:
+    rig: Final = admin_mcp_jwt
+    user: Final = rig.scenario.user(user_role="proxy_admin")
+    sent_as: Final = rig.scenario.user(user_id=f"{user}_example", metadata={"scim_active": sent_as_active})
+    listed: Final = rig.proxy.client.post(
+        "/admin/mcp",
+        json={"jsonrpc": "2.0", "id": 1, "method": "tools/list"},
+        headers={
+            "Authorization": f"Bearer {rig.signer.token(CLIENT_ID, sent_as)}",
+            "Accept": "application/json, text/event-stream",
+        },
+        timeout=ADMIN_TOOL_LIST_TIMEOUT_SECONDS,
+    )
+    assert listed.status_code == status, listed.text[:500]
 
 
 @pytest.mark.parametrize("route", ["/mcp", "/mcp-rest/tools/list"])

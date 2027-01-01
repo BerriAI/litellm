@@ -31,6 +31,7 @@ from litellm.integrations.custom_guardrail import request_is_streaming
 from litellm.integrations.custom_logger import CustomLogger
 from litellm.llms.base_llm.guardrail_translation.utils import UnappliableRequestRewrite
 from litellm.proxy._types import LiteLLM_ObjectPermissionTable, ProxyException, UserAPIKeyAuth
+from litellm.proxy.proxy_server import ProxyConfig
 from litellm.types.agents import AgentCaller, AgentResponse
 
 AddLiteLLMData = Callable[..., Awaitable[dict[str, object]]]
@@ -616,7 +617,7 @@ def _base_patches(
             new=AsyncMock(side_effect=add_litellm_data or _add_proxy_data),
         ),
         patch("litellm.proxy.proxy_server.general_settings", {}),
-        patch("litellm.proxy.proxy_server.proxy_config", MagicMock()),
+        patch("litellm.proxy.proxy_server.proxy_config", MagicMock(mapped_user_id=ProxyConfig().mapped_user_id)),
         patch("litellm.proxy.proxy_server.version", "1.0.0"),
     ]
 

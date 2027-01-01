@@ -612,6 +612,7 @@ mod tests {
 
     #[rstest]
     #[case::general_settings_file_wins_and_db_fills("general_settings_file_wins_and_db_fills")]
+    #[case::strip_user_id_affixes_is_yaml_only("strip_user_id_affixes_is_yaml_only")]
     #[case::router_and_litellm_settings("router_and_litellm_settings")]
     #[case::pass_through_endpoints_union("pass_through_endpoints_union")]
     #[case::db_only_sections("db_only_sections")]

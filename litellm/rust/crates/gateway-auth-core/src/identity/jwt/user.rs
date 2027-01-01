@@ -1,3 +1,4 @@
+use litellm_config::UserIdAffix;
 use serde_json::Value;
 
 use super::{
@@ -8,6 +9,7 @@ use crate::{
     AuthHost, Error, JwtDenial,
     authn::jwt::{Claims, JwtSettings},
     host::{MembershipRow, UserRow},
+    identity::user_id::canonical_user_id,
 };
 
 type HostUser<H> = User<UserRow<H>>;
@@ -21,13 +23,19 @@ pub(crate) struct ResolvedUser<H: AuthHost> {
 }
 
 /// `GrantResolver.resolve_identity`
+#[expect(
+    clippy::too_many_arguments,
+    reason = "each argument is one field of the lookup `GrantResolver.resolve_identity` makes"
+)]
 pub(crate) async fn resolve_user<H: AuthHost>(
     host: &H,
     user_id: Option<&str>,
+    original_user_id: Option<&str>,
     user_email: Option<&str>,
     email_verified: Option<&Value>,
     upsert: bool,
     team_id: Option<&str>,
+    user_id_affixes: &[UserIdAffix],
 ) -> Result<ResolvedUser<H>, Error> {
     let Some(user_id) = user_id.filter(|text| !text.is_empty()) else {
         return Ok(ResolvedUser {
@@ -38,6 +46,7 @@ pub(crate) async fn resolve_user<H: AuthHost>(
     };
     let lookup = UserLookup {
         user_id,
+        original_user_id,
         user_email,
         sso_user_id: Some(user_id),
         upsert,
@@ -55,6 +64,12 @@ pub(crate) async fn resolve_user<H: AuthHost>(
     } else {
         user.user_id.clone()
     };
+    if effective != user_id && canonical_user_id(user_id_affixes, effective.clone()) != effective {
+        return Err(JwtDenial::UserNotFound {
+            user_id: user_id.to_owned(),
+        }
+        .into());
+    }
     Ok(ResolvedUser {
         user: Some(user),
         user_id: Some(effective),
@@ -69,20 +84,26 @@ pub(crate) async fn claim_identity<H: AuthHost>(
     settings: &JwtSettings,
 ) -> Result<(ClaimIdentity<UserRow<H>>, Option<HostUser<H>>), Error> {
     let info = claims::user_info(claims, settings);
+    let rbac_role = claims::rbac_role(claims, settings)?;
     let user_id = claims::effective_user_id(
-        claims::rbac_role(claims, settings)?,
+        &settings.user_id_affixes,
+        rbac_role,
         claims::object_id(claims, settings).as_deref(),
         info.user_id,
     );
+    let original_user_id =
+        claims::original_user_id(claims, settings, rbac_role, user_id.as_deref());
     let agent_id = caller::resolve_agent_id(host, claims, settings).await?;
     let is_admin = claims::is_admin(&claims::scopes(claims)?, settings);
     match resolve_user(
         host,
         user_id.as_deref(),
+        original_user_id.as_deref(),
         info.user_email.as_deref(),
         claims::email_verified(claims),
         false,
         None,
+        &settings.user_id_affixes,
     )
     .await
     {
@@ -203,6 +224,7 @@ pub(crate) async fn admin_user<H: AuthHost>(
         (Some(_), Some(id)) => {
             let lookup = UserLookup {
                 user_id: id,
+                original_user_id: None,
                 user_email,
                 sso_user_id: Some(id),
                 upsert: false,

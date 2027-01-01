@@ -2042,6 +2042,7 @@ mod tests {
                     jwt: JwtStamp {
                         claims,
                         user_email: None,
+                        original_user_id: None,
                     },
                     actor: JwtActor::User { role },
                 },
@@ -2535,6 +2536,7 @@ router_settings:",
     ) -> UserLookup<'static> {
         UserLookup {
             user_id: "user-1",
+            original_user_id: None,
             user_email,
             sso_user_id,
             upsert: false,

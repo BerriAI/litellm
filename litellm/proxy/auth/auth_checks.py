@@ -3216,21 +3216,89 @@ def _email_fallback_links_any_user() -> bool:
     return str_to_bool(os.environ.get("LITELLM_EMAIL_FALLBACK_LINKS_ANY_USER")) is True
 
 
-async def find_sso_user_read_only(
-    prisma_client: PrismaClient, user_id: str, user_email: str | None, email_verified: bool | None
+async def _find_sign_in_user(
+    prisma_client: PrismaClient,
+    user_id: str,
+    sso_user_id: str | None,
+    user_email: str | None,
+    email_verified: bool | None,
+    use_writer: bool,
 ) -> LiteLLM_UserTable | None:
     return await bounded_db_lookup(
         UserRepository(prisma_client).resolve_for_auth(
             user_id,
-            sso_user_id=user_id,
+            sso_user_id=sso_user_id,
             user_email=user_email,
             email_verified=email_verified,
             links_any_user=_email_fallback_links_any_user(),
-            use_writer=True,
+            use_writer=use_writer,
             read_only=True,
         ),
         name="user",
     )
+
+
+async def find_sso_user_read_only(
+    prisma_client: PrismaClient,
+    user_id: str,
+    user_email: str | None,
+    email_verified: bool | None,
+    original_user_id: str | None,
+) -> LiteLLM_UserTable | None:
+    found: Final = await _sign_in_user_read_only(
+        prisma_client, user_id, user_id, user_email, email_verified, original_user_id, use_writer=True
+    )
+    return None if found is None or _reaches_another_affixed_user(found, user_id) else found
+
+
+def _user_id_affixes_set() -> bool:
+    from litellm.proxy.proxy_server import proxy_config  # noqa: PLC0415  # proxy_server imports this module
+
+    return proxy_config.user_id_affixes is not None
+
+
+def _is_affixed_user_id(user_id: str) -> bool:
+    from litellm.proxy.proxy_server import proxy_config  # noqa: PLC0415  # proxy_server imports this module
+
+    return proxy_config.mapped_user_id(user_id).original_user_id is not None
+
+
+def _reaches_another_affixed_user(matched: LiteLLM_UserTable, user_id: str) -> bool:
+    return matched.user_id != user_id and _is_affixed_user_id(matched.user_id)
+
+
+async def _sign_in_user_read_only(
+    prisma_client: PrismaClient,
+    user_id: str,
+    sso_user_id: str | None,
+    user_email: str | None,
+    email_verified: bool | None,
+    original_user_id: str | None,
+    use_writer: bool,
+) -> LiteLLM_UserTable | None:
+    found: Final = await _find_sign_in_user(prisma_client, user_id, sso_user_id, user_email, email_verified, use_writer)
+    if found is not None or original_user_id is None:
+        return found
+    return await _find_sign_in_user(prisma_client, user_id, original_user_id, None, email_verified, use_writer)
+
+
+async def _user_linked_as_sent_unless_refused(
+    prisma_client: PrismaClient,
+    user_id: str,
+    sso_user_id: str | None,
+    user_email: str | None,
+    email_verified: bool | None,
+    original_user_id: str | None,
+    use_writer: bool,
+) -> LiteLLM_UserTable | None:
+    matched: Final = await _sign_in_user_read_only(
+        prisma_client, user_id, sso_user_id, user_email, email_verified, original_user_id, use_writer
+    )
+    if matched is None:
+        return None
+    if _reaches_another_affixed_user(matched, user_id):
+        raise UserNotFoundError(user_id=user_id)
+    return matched if original_user_id is not None and matched.sso_user_id == original_user_id else None
 
 
 async def email_belongs_to_another_user(prisma_client: PrismaClient, user_email: str, user_id: str) -> bool:
@@ -3284,6 +3352,7 @@ async def get_user_object(
     user_email: str | None = None,
     check_db_only: bool | None = None,
     email_verified: bool | None = None,
+    original_user_id: str | None = None,
 ) -> LiteLLM_UserTable | None:
     """
     - Check if user id in proxy User Table
@@ -3322,17 +3391,39 @@ async def get_user_object(
             )
         )
 
-        if should_check_db:
-            _response = await bounded_db_lookup(
-                UserRepository(prisma_client).resolve_for_auth(
-                    user_id,
-                    sso_user_id=sso_user_id,
-                    user_email=user_email,
-                    email_verified=email_verified,
-                    links_any_user=_email_fallback_links_any_user(),
-                    use_writer=bool(check_db_only) or strict_cache_refill(),
-                ),
-                name="user",
+        decides_affixed_match: Final = (
+            (should_check_db or user_id_upsert)
+            and (sso_user_id is not None or user_email is not None or original_user_id is not None)
+            and _user_id_affixes_set()
+        )
+        linked_as_sent: Final = (
+            await _user_linked_as_sent_unless_refused(
+                prisma_client,
+                user_id,
+                sso_user_id,
+                user_email,
+                email_verified,
+                original_user_id,
+                use_writer=bool(check_db_only) or strict_cache_refill(),
+            )
+            if decides_affixed_match
+            else None
+        )
+        if should_check_db or decides_affixed_match:
+            _response = (
+                linked_as_sent
+                if linked_as_sent is not None
+                else await bounded_db_lookup(
+                    UserRepository(prisma_client).resolve_for_auth(
+                        user_id,
+                        sso_user_id=sso_user_id,
+                        user_email=user_email,
+                        email_verified=email_verified,
+                        links_any_user=_email_fallback_links_any_user(),
+                        use_writer=bool(check_db_only) or strict_cache_refill(),
+                    ),
+                    name="user",
+                )
             )
         else:
             _response = None
@@ -4470,7 +4561,9 @@ LITELLM_SESSION_TOKEN_PREFIX: Final = "litellm_login_"
 
 class ExperimentalUIJWTToken:
     @staticmethod
-    def get_experimental_ui_login_jwt_auth_token(user_info: LiteLLM_UserTable) -> str:
+    def get_experimental_ui_login_jwt_auth_token(
+        user_info: LiteLLM_UserTable, original_user_id: str | None = None
+    ) -> str:
         from datetime import timedelta
 
         from litellm.proxy.common_utils.encrypt_decrypt_utils import (
@@ -4498,6 +4591,7 @@ class ExperimentalUIJWTToken:
             models=user_info.models,
             max_parallel_requests=None,
             user_role=LitellmUserRoles(user_info.user_role),
+            original_user_id=original_user_id,
         )
 
         return encrypt_bearer_token(valid_token.model_dump_json(exclude_none=True), prefix=LITELLM_SESSION_TOKEN_PREFIX)
@@ -4514,6 +4608,7 @@ class ExperimentalUIJWTToken:
         expires_in_seconds: int | None = None,
         dpop_jkt: str | None = None,
         agent: AgentStamp | None = None,
+        original_user_id: str | None = None,
     ) -> str:
         """
         Generate a JWT token for CLI authentication with configurable expiration.
@@ -4531,6 +4626,7 @@ class ExperimentalUIJWTToken:
                 ``allowed_routes`` on every route; None leaves every route the role allows
             expires_in_seconds: Lifetime of this token; None uses the configured CLI lifetime
             dpop_jkt: Thumbprint of the client key every request with this token must prove (RFC 9449)
+            original_user_id: The id the caller sent when strip_user_id_affixes mapped it to the user's id
 
         Returns:
             Encrypted JWT token string
@@ -4583,6 +4679,7 @@ class ExperimentalUIJWTToken:
             metadata={DPOP_JKT_METADATA_KEY: dpop_jkt} if dpop_jkt is not None else {},
             agent_id=agent.agent_id if agent is not None else None,
             agent_binding_revision=agent.binding_revision if agent is not None else None,
+            original_user_id=original_user_id,
         )
 
         return encrypt_bearer_token(valid_token.model_dump_json(exclude_none=True), prefix=LITELLM_SESSION_TOKEN_PREFIX)

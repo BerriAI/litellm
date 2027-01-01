@@ -1,6 +1,7 @@
 use std::collections::HashSet;
 
 use jiff::Timestamp;
+use litellm_config::UserIdAffix;
 
 use crate::{AuthHost, KeyHash, MasterKey, Token, host::Rows, outcome::Refused, token::Shown};
 
@@ -33,6 +34,8 @@ pub struct KeySettings {
     pub master_key_only_routes: HashSet<String>,
     /// `MINIMUM_CUSTOM_KEY_LENGTH`: shorter keys are never echoed back in an error, not even in part.
     pub min_custom_key_length: usize,
+    /// `general_settings.strip_user_id_affixes`, which names a key's owner without its affix.
+    pub user_id_affixes: Box<[UserIdAffix]>,
 }
 
 #[derive(Clone, Copy, Debug)]

@@ -1,4 +1,4 @@
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from typing import Final
 
 from fastapi import Request
@@ -85,11 +85,19 @@ async def handle_oauth2_proxy_request(request: Request) -> UserAPIKeyAuth:
             "(signature-validated) instead of header-trust."
         )
 
-    auth_data: Final[Mapping[str, str | list[str]]] = {
+    header_values: Final[Mapping[str, str | Sequence[str]]] = {
         key: [model.strip() for model in value.split(",")] if key == "models" else value
         for key, header in oauth2_config_mappings.items()
         if (value := request.headers.get(header))
     }
+    written_user_id: Final = header_values.get("user_id")
+    from litellm.proxy.proxy_server import proxy_config  # noqa: PLC0415  # proxy_server imports this module
+
+    auth_data: Final[Mapping[str, str | Sequence[str] | None]] = (
+        {**header_values, **proxy_config.mapped_user_id(written_user_id)._asdict()}
+        if isinstance(written_user_id, str)
+        else header_values
+    )
 
     verbose_proxy_logger.debug(
         "Auth data before creating UserAPIKeyAuth object: keys=%s",

@@ -36,6 +36,7 @@ from litellm.proxy.auth import core
 from litellm.proxy.auth import jwt as proxy_jwt
 from litellm.proxy.auth.host.facts import EndUserRow
 from litellm.proxy.common_utils.user_api_key_cache import UserApiKeyCache
+from litellm.redis.stores.auth_cache import AuthObject
 from litellm.rust_bridge._rust import RustAuthSettings, RustIdentity
 from litellm.types.proxy.agent_identity import ManagedAgentContext
 from litellm.types.proxy.auth.user_roles import LitellmUserRoles
@@ -366,6 +367,43 @@ def test_claim_reading_maps_each_configured_claim() -> None:
     assert reading.is_allowed_domain("dev@elsewhere.com") is False
 
 
+@pytest.mark.parametrize(
+    ("token", "user_id", "claim_user_id", "end_user_id"),
+    [
+        ({"sub": "a1_example", "eu": "e1_example"}, "a1", "a1", "e1_example"),
+        ({"sub": "ext-a1", "email": "ext-a1@example.com"}, "a1", "a1", None),
+        ({"email": "ext-a1@example.com"}, "ext-a1@example.com", None, None),
+    ],
+    ids=["suffix", "prefix", "email_fallback_kept"],
+)
+def test_claims_strip_the_configured_user_id_affix_but_not_the_email_or_end_user(
+    monkeypatch: pytest.MonkeyPatch,
+    token: dict[str, object],
+    user_id: str,
+    claim_user_id: str | None,
+    end_user_id: str | None,
+) -> None:
+    from litellm.proxy import proxy_server
+
+    loaded: Final = proxy_server.ProxyConfig()
+    loaded._load_yaml_settings_stores(
+        {"general_settings": {"strip_user_id_affixes": [{"suffix": "_example"}, {"prefix": "ext-"}]}}
+    )
+    monkeypatch.setattr(proxy_server, "proxy_config", loaded)
+
+    mapped: Final = proxy_jwt.claims(
+        token,
+        LiteLLM_JWTAuth(user_id_jwt_field="sub", user_email_jwt_field="email", end_user_id_jwt_field="eu"),
+    )
+
+    assert (mapped.user_id, mapped.effective_user_id, mapped.claim_user_id, mapped.end_user_id) == (
+        user_id,
+        user_id,
+        claim_user_id,
+        end_user_id,
+    )
+
+
 def test_a_token_presents_the_claims_it_carries_and_no_others() -> None:
     signing_key: Final = rsa.generate_private_key(public_exponent=65537, key_size=2048)
     claims: Final[dict[str, object]] = {"sub": "user-1", "exp": 4102444800}
@@ -412,6 +450,72 @@ async def test_verify_returns_the_claims_of_a_token_the_jwks_signed(jwt_settings
     verified: Final = await proxy_jwt.verify(jwt_settings, _signed({"sub": "user-1"}))
 
     assert verified["sub"] == "user-1"
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("jwt_settings")
+@pytest.mark.parametrize(
+    ("general_settings", "written", "user_id", "logged"),
+    [
+        (
+            {"strip_user_id_affixes": [{"suffix": "_example"}]},
+            "a1_example",
+            "a1",
+            {"user_api_key_original_user_id": "a1_example"},
+        ),
+        ({"strip_user_id_affixes": [{"suffix": "_example"}]}, "a1", "a1", {}),
+        ({}, "a1_example", "a1_example", {}),
+    ],
+    ids=["rule_stripped_it", "rule_matched_nothing", "no_rule"],
+)
+async def test_an_authorized_jwt_logs_the_user_id_it_wrote_only_when_a_rule_changed_it(
+    general_settings: dict[str, object], written: str, user_id: str, logged: dict[str, str]
+) -> None:
+    from litellm.proxy import proxy_server
+    from litellm.proxy.litellm_pre_call_utils import LiteLLMProxyRequestSetup
+
+    proxy_server.user_api_key_cache.set_cache(
+        key=AuthObject.user(user_id), value=LiteLLM_UserTable(user_id=user_id, user_email=None)
+    )
+    settings: Final = RustAuthSettings(
+        {"enable_jwt_auth": True, **general_settings},
+        LiteLLM_JWTAuth(user_id_jwt_field="sub"),
+        core.HostFacts(master_key=None, premium=True, has_db=False),
+    )
+
+    auth: Final = proxy_jwt.auth_from_result(
+        await proxy_jwt.authorize(
+            settings, _signed({"sub": written}), "/v1/chat/completions", "POST", provisioning=False
+        )
+    )
+    metadata: Final = LiteLLMProxyRequestSetup.get_sanitized_user_information_from_key(auth)
+
+    assert auth.user_id == user_id
+    assert {key: value for key, value in metadata.items() if key == "user_api_key_original_user_id"} == logged
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("jwt_settings")
+async def test_a_jwt_naming_an_affixed_id_is_refused_when_scim_deactivated_that_id() -> None:
+    from litellm.proxy import proxy_server
+
+    proxy_server.user_api_key_cache.set_cache(
+        key=AuthObject.user("a1"), value=LiteLLM_UserTable(user_id="a1", user_email=None)
+    )
+    proxy_server.user_api_key_cache.set_cache(
+        key=AuthObject.user("a1_example"),
+        value=LiteLLM_UserTable(user_id="a1_example", user_email=None, metadata={"scim_active": False}),
+    )
+    settings: Final = RustAuthSettings(
+        {"enable_jwt_auth": True, "strip_user_id_affixes": [{"suffix": "_example"}]},
+        LiteLLM_JWTAuth(user_id_jwt_field="sub"),
+        core.HostFacts(master_key=None, premium=True, has_db=False),
+    )
+
+    with pytest.raises(Exception, match="User=a1_example has been deactivated via SCIM"):
+        await proxy_jwt.authorize(
+            settings, _signed({"sub": "a1_example"}), "/v1/chat/completions", "POST", provisioning=False
+        )
 
 
 @pytest.mark.asyncio

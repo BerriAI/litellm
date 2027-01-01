@@ -39,8 +39,14 @@ def okta_issuers(litellm_jwtauth: "LiteLLM_JWTAuth") -> Mapping[str, OktaIssuer]
     )
 
 
+@dataclass(frozen=True, slots=True)
+class DelegatedPerson:
+    user_id: str
+    original_user_id: str | None
+
+
 class PersonLookup(Protocol):
-    def __call__(self, claims: Mapping[str, object], /) -> Awaitable[str | AgentIdentityFailure | None]: ...
+    def __call__(self, claims: Mapping[str, object], /) -> Awaitable[DelegatedPerson | AgentIdentityFailure | None]: ...
 
 
 @dataclass(frozen=True, slots=True)
@@ -182,14 +188,15 @@ async def _delegated(
     scope_failure: Final = _scope_failure(binding, claims)
     if scope_failure is not None:
         return scope_failure
-    user_id: Final = await person(claims)
-    if user_id is None or isinstance(user_id, AgentIdentityFailure):
-        return user_id
+    found: Final = await person(claims)
+    if found is None or isinstance(found, AgentIdentityFailure):
+        return found
     return ManagedAgentContext(
         agent_id=agent.agent_id,
         binding_revision=binding.revision,
         mode="delegated",
-        user_id=user_id,
+        user_id=found.user_id,
+        original_user_id=found.original_user_id,
         subject_oid=uid,
         actor_chain=chain,
     )

@@ -124,6 +124,8 @@ pub struct IdentityRead<R: Rows> {
 #[derive(Clone, Copy, Debug)]
 pub struct UserLookup<'a> {
     pub user_id: &'a str,
+    /// The id the token wrote, when `strip_user_id_affixes` turned it into `user_id`.
+    pub original_user_id: Option<&'a str>,
     pub user_email: Option<&'a str>,
     pub sso_user_id: Option<&'a str>,
     pub upsert: bool,
@@ -157,6 +159,8 @@ pub struct JwtIdentity<R: Rows> {
     // answer an id, and a provisioned user's row id can differ from the claimed one `mapping.rs`
     // reads.
     pub user_id: Option<String>,
+    /// The user id the token wrote, when `strip_user_id_affixes` turned it into `user_id`.
+    pub original_user_id: Option<String>,
     pub user_email: Option<String>,
     pub team_id: Option<String>,
     pub org_id: Option<String>,

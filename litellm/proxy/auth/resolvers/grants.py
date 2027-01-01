@@ -55,6 +55,7 @@ class UserLoader(Protocol):
         sso_user_id: str | None,
         user_email: str | None,
         email_verified: bool | None = None,
+        original_user_id: str | None = None,
     ) -> Coroutine[object, object, LiteLLM_UserTable | None]: ...
 
 
@@ -93,6 +94,7 @@ class UserLookup:
     sso_user_id: str | None = None
     upsert: bool = False
     email_verified: bool | None = None
+    original_user_id: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -294,6 +296,7 @@ class GrantResolver:
             user_email=lookup.user_email,
             sso_user_id=lookup.sso_user_id,
             email_verified=lookup.email_verified,
+            original_user_id=lookup.original_user_id,
         )
 
     async def _membership(self, user_id: str, team_id: str) -> LiteLLM_TeamMembership | None:

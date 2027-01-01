@@ -12,6 +12,7 @@ pub(crate) fn autonomous_identity<R: Rows>(
         claims,
         is_proxy_admin: false,
         user_id: None,
+        original_user_id: None,
         user_email: None,
         team_id: None,
         org_id: None,

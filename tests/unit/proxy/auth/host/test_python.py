@@ -25,6 +25,7 @@ from litellm.models.team import LiteLLM_TeamTableCachedObj, Member
 from litellm.models.user import LiteLLM_UserTable
 from litellm.proxy import proxy_server
 from litellm.proxy._types import LiteLLM_JWTAuth, LiteLLM_TeamTable
+from litellm.proxy.agent_endpoints.okta_identity import DelegatedPerson
 from litellm.proxy.auth import core
 from litellm.proxy.auth import denial as auth_denial
 from litellm.proxy.auth import jwt as proxy_jwt
@@ -51,12 +52,13 @@ from litellm.redis.stores.router_cooldowns import RouterCooldownStore
 from litellm.router_utils.cooldown_cache import CooldownCache
 from litellm.rust_bridge._rust import RustAuth, RustAuthSettings, RustDenial, RustIdentity
 from litellm.types.agents import AgentResponse
+from litellm.types.proxy.agent_identity import NO_PERSON, AgentIdentityFailure
 from litellm.types.integrations.slack_alerting import Litellm_EntityType
 from litellm.types.proxy.auth.user_api_key_auth import UserAPIKeyAuth
 from litellm.types.proxy.auth.user_roles import LitellmUserRoles
 from tests.unit.caching.redis_batch_double import FakeNatives, fake_send
 from tests.unit.proxy.auth import test_budget_refusal_alert as refusal_tests
-from tests.unit.proxy.rust_auth_stores import FakeTeamStore, RustAuthStores, install_rust_auth_stores
+from tests.unit.proxy.rust_auth_stores import FakeTeamStore, RustAuthStores, SignInUserStore, install_rust_auth_stores
 from tests.unit.redis.stores.auth_cache_double import shared_cache
 from tests.unit.redis.stores.test_router_cooldowns import FakeCooldowns
 
@@ -200,6 +202,56 @@ async def test_a_role_change_is_stored_and_the_stored_user_is_cached_and_returne
     assert rust_auth_stores.user.rows["u1"]["user_role"] == "proxy_admin"
     assert (updated.user_role, updated.user_email) == ("proxy_admin", "stored@example.com")
     assert cached == updated
+
+
+@pytest.mark.asyncio
+async def test_an_okta_agents_delegated_person_resolves_to_the_user_its_claims_name(
+    rust_auth_stores: RustAuthStores,
+) -> None:
+    rust_auth_stores.user.rows["person-1"] = {"user_id": "person-1", "user_role": "internal_user"}
+
+    person: Final = await _host(prisma_client=MagicMock(spec=PrismaClient)).okta_person({"sub": "person-1"})
+
+    assert person == DelegatedPerson("person-1", None)
+
+
+@pytest.mark.parametrize(
+    ("sub", "stored", "person"),
+    [
+        pytest.param(
+            "ok1_example",
+            {"user_id": "u-ok1", "sso_user_id": "ok1_example", "user_role": "internal_user"},
+            DelegatedPerson("u-ok1", "ok1_example"),
+            id="sso id linked as sent",
+        ),
+        pytest.param(
+            "ok2_example",
+            {"user_id": "ok2", "user_role": "internal_user"},
+            DelegatedPerson("ok2", "ok2_example"),
+            id="plain row for the mapped id",
+        ),
+        pytest.param(
+            "ok3_example",
+            {"user_id": "ok3_example", "sso_user_id": "ok3_example", "user_role": "internal_user"},
+            NO_PERSON,
+            id="row stored under the affixed id",
+        ),
+    ],
+)
+@pytest.mark.asyncio
+async def test_an_okta_agents_delegated_person_reaches_the_user_its_id_was_linked_to_as_sent(
+    monkeypatch: pytest.MonkeyPatch,
+    rust_auth_stores: RustAuthStores,
+    sub: str,
+    stored: dict[str, str],
+    person: DelegatedPerson | AgentIdentityFailure,
+) -> None:
+    loaded: Final = proxy_server.ProxyConfig()
+    loaded._load_yaml_settings_stores({"general_settings": {"strip_user_id_affixes": [{"suffix": "_example"}]}})
+    monkeypatch.setattr(proxy_server, "proxy_config", loaded)
+    rust_auth_stores.user = SignInUserStore(rows={stored["user_id"]: stored})
+
+    assert await _host(prisma_client=MagicMock(spec=PrismaClient)).okta_person({"sub": sub}) == person
 
 
 @pytest.mark.asyncio

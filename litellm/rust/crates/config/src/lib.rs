@@ -38,9 +38,9 @@ pub use redis::{CacheSettings, RedisSettings};
 pub use response_cache::{CacheMode, ResponseCacheSettings, Unread};
 pub use routes::{AddressList, RouteList};
 pub use settings::{
-    AccountingMode, ClickHouseStoreSettings, GeneralSettings, IsTrueFlag, LiteLlmSettings,
+    AccountingMode, Affix, ClickHouseStoreSettings, GeneralSettings, IsTrueFlag, LiteLlmSettings,
     RetentionPeriod, SpendSettings, StorageSize, TracingSettings, TracingStoreSettings,
-    UserHeaderMapping,
+    UserHeaderMapping, UserIdAffix,
 };
 pub use value::{AdditionalFields, Object, Value};
 

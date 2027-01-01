@@ -15,7 +15,7 @@ from litellm.proxy.management_endpoints.ui_sso import (
     fetch_cli_sso_team_details,
     selected_cli_sso_team_detail,
 )
-from litellm.proxy.mcp_server.bridge_token_flow import load_active_user_by_id
+from litellm.proxy.mcp_server.bridge_token_flow import load_active_user_by_id, user_scim_deactivated
 from litellm.proxy.mcp_server.gateway_dcr_flow import (
     ConsentTeam,
     MintedProxyCredential,
@@ -56,6 +56,7 @@ async def mint_proxy_credential(
     expires_in: int | None = None,
     dpop_jkt: str | None = None,
     agent: AgentStamp | None = None,
+    original_user_id: str | None = None,
 ) -> MintedProxyCredential | ProxyCredentialMintFailure:
     """Mint the ``lite login`` credential for a consented grant. Membership is checked
     live against the database row, so a team the user left between consent and redemption (or between refreshes)
@@ -73,10 +74,14 @@ async def mint_proxy_credential(
     narrows the credential to those route groups, the way a virtual key's ``allowed_routes`` does,
     for a grant whose scope asked for less than the full credential. ``expires_in`` shortens the
     credential's lifetime and ``dpop_jkt`` binds it to a client key every request must prove, for one
-    that will live on a server instead of the user's machine."""
+    that will live on a server instead of the user's machine. ``original_user_id`` is the id the caller sent
+    when ``strip_user_id_affixes`` mapped it to ``user_id``: a deactivated row under it refuses the grant, and
+    the credential carries it so every request rechecks that row."""
     user: Final = await load_active_user_by_id(user_id, source="database")
     if isinstance(user, str):
         return user
+    if original_user_id is not None and await user_scim_deactivated(original_user_id, source="database"):
+        return "no_active_key"
     if team_id is not None and team_id not in user.teams:
         return "not_a_member"
     details: Final = await _team_details(user.teams) if user.teams else ()
@@ -98,6 +103,7 @@ async def mint_proxy_credential(
         expires_in_seconds=expires_in,
         dpop_jkt=dpop_jkt,
         agent=agent,
+        original_user_id=original_user_id,
     )
     return MintedProxyCredential(
         key=key,

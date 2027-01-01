@@ -1,0 +1,27 @@
+# With `strip_user_id_affixes` set, a virtual key whose stored owner carries a listed suffix is
+# read as the user without it, so the key is held to that user's budget while the stored key keeps
+# the owner it was created for
+config:
+  model_list:
+    - model_name: claude
+      litellm_params:
+        model: anthropic/claude-haiku-5-5
+        api_key: provider-key
+  general_settings:
+    master_key: gateway-key
+    strip_user_id_affixes:
+      - suffix: _example
+
+users:
+  a1: {max_budget: 10}
+
+keys:
+  sk-affixed: {user_id: a1_example}
+
+requests:
+  - name: a key owned by a user's suffixed id
+    headers: {authorization: Bearer sk-affixed}
+    body: {model: claude, max_tokens: 16, messages: []}
+    expect: python
+    reason: credential
+    over: max_budget

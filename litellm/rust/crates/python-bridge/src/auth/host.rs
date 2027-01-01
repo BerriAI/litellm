@@ -69,6 +69,7 @@ impl Rows for PyRows {
 /// `UserLookup`, owned so it outlives the core's borrow.
 pub(crate) struct Lookup {
     pub(crate) user_id: String,
+    pub(crate) original_user_id: Option<String>,
     pub(crate) user_email: Option<String>,
     pub(crate) sso_user_id: Option<String>,
     pub(crate) upsert: bool,
@@ -79,6 +80,7 @@ impl From<&UserLookup<'_>> for Lookup {
     fn from(lookup: &UserLookup<'_>) -> Self {
         Self {
             user_id: lookup.user_id.to_owned(),
+            original_user_id: lookup.original_user_id.map(str::to_owned),
             user_email: lookup.user_email.map(str::to_owned),
             sso_user_id: lookup.sso_user_id.map(str::to_owned),
             upsert: lookup.upsert,

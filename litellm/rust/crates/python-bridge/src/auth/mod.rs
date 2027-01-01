@@ -22,4 +22,4 @@ pub(crate) use passthrough::{
     auth_managed_agent_route_allowed, auth_managed_route, auth_route_matches_denied,
     auth_route_matches_prefix, auth_route_matches_wildcard,
 };
-pub(crate) use settings::AuthSettings;
+pub(crate) use settings::{AuthSettings, UserIdAffixes};

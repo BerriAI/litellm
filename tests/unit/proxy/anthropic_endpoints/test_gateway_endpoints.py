@@ -16,22 +16,27 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import httpx
 import pytest
-from fastapi import FastAPI
+from fastapi import FastAPI, Request
 from fastapi.testclient import TestClient
 
 from litellm.caching.dual_cache import DualCache
+from litellm.models.user import LiteLLM_UserTable
 from litellm.proxy._types import CLI_SSO_AUTO_ENROLL, CLI_SSO_DEFAULT_TEAM_ID, ClaudeCodeGatewaySettings, ProxyException
 from litellm.proxy.anthropic_endpoints import gateway_endpoints
 from litellm.proxy.auth.auth_checks import ExperimentalUIJWTToken
+from litellm.proxy.common_utils.user_api_key_cache import UserApiKeyCache
 from litellm.proxy.management_endpoints.ui_sso import (
+    _complete_cli_sso_callback_session,
     _get_cli_sso_flow_cache_key,
     _hash_cli_sso_secret,
     _set_cli_sso_flow,
 )
 from litellm.proxy.mcp_server.gateway_dcr_flow import (
     MintedProxyCredential,
+    MintProxyCredential,
     ProxyCredentialMintFailure,
 )
+from litellm.proxy.mcp_server.proxy_api_credentials import mint_proxy_credential
 from litellm.proxy.mcp_server.outbound_credentials.session_credentials import (
     SessionRefreshOpened,
     open_session_refresh_bearer,
@@ -44,6 +49,8 @@ from litellm.proxy.mcp_server.outbound_credentials.session_token import (
     mint_session_refresh_token,
 )
 from litellm.proxy.middleware.prometheus_auth_middleware import PrometheusAuthMiddleware
+from tests.unit.proxy.auth._user_table import UserTable, prisma_over, user_store_over
+from tests.unit.proxy.rust_auth_stores import RustAuthStores
 
 _DEVICE_CODE_GRANT: Final = "urn:ietf:params:oauth:grant-type:device_code"
 _MASTER_KEY: Final = "sk-master-key"
@@ -128,7 +135,9 @@ class _Minter:
         self.failure: Final = failure
         self.calls: tuple[tuple[str, str | None], ...] = ()
 
-    async def __call__(self, user_id: str, team_id: str | None) -> MintedProxyCredential | ProxyCredentialMintFailure:
+    async def __call__(
+        self, user_id: str, team_id: str | None, original_user_id: str | None = None
+    ) -> MintedProxyCredential | ProxyCredentialMintFailure:
         self.calls = (*self.calls, (user_id, team_id))
         if self.failure is not None:
             return self.failure
@@ -160,7 +169,7 @@ def _gateway_env(
     managed_settings: Mapping[str, object] | None = None,
     cache: DualCache | None = None,
     claim_cache: DualCache | None = None,
-    minter: _Minter | None = None,
+    minter: _Minter | MintProxyCredential | None = None,
     real_auth: bool = False,
     extra_settings: Mapping[str, object] = MappingProxyType({}),
 ) -> Iterator[tuple[TestClient, DualCache]]:
@@ -783,6 +792,102 @@ def test_refresh_grant_mint_refusal_leaves_the_refresh_token_usable(
     with _gateway_env(claim_cache=claim_cache, minter=_Minter()) as (client, _):
         recovered = _refresh(client, refresh_token)
     assert recovered.status_code == 200
+
+
+def _signed_in_through_sso(
+    client: TestClient, cache: DualCache, prisma: object, signed_in_as: str
+) -> Mapping[str, object]:
+    device_code: Final = _start_device_flow(client)
+    flow_key: Final = _get_cli_sso_flow_cache_key(_login_id(device_code))
+    request: Final = MagicMock(spec=Request)
+    request.scope = {}
+    request.base_url = "http://localhost:4000/"
+    asyncio.run(
+        _complete_cli_sso_callback_session(
+            request=request,
+            key=_login_id(device_code),
+            flow=cache.get_cache(key=flow_key),
+            result={"id": signed_in_as},
+            parsed_openid_result={"user_id": signed_in_as, "user_email": None, "user_role": None},
+            user_defined_values={
+                "models": [],
+                "user_id": signed_in_as,
+                "user_email": None,
+                "max_budget": None,
+                "user_role": None,
+                "budget_duration": None,
+            },
+            prisma_client=prisma,
+            user_api_key_cache=UserApiKeyCache(),
+            cli_sso_session_cache=cache,
+            proxy_logging_obj=MagicMock(),
+        )
+    )
+    cache.set_cache(key=flow_key, value={**cache.get_cache(key=flow_key), "user_code_verified": True}, ttl=600)
+    granted: Final = _request_token(client, device_code)
+    assert granted.status_code == 200
+    return MappingProxyType(granted.json())
+
+
+def _session_answer(access_token: object) -> int | str | None:
+    from starlette.requests import Request as StarletteRequest
+
+    from litellm.proxy.auth.user_api_key_auth import user_api_key_auth
+    from litellm.proxy.litellm_pre_call_utils import LiteLLMProxyRequestSetup
+
+    request: Final = StarletteRequest(
+        scope={"type": "http", "method": "POST", "path": "/chat/completions", "headers": []}
+    )
+    try:
+        admitted: Final = asyncio.run(user_api_key_auth(request=request, api_key=f"Bearer {access_token}"))
+    except ProxyException as refused:
+        return int(refused.code)
+    logged: Final = LiteLLMProxyRequestSetup.get_sanitized_user_information_from_key(user_api_key_dict=admitted)
+    return logged.get("user_api_key_original_user_id")
+
+
+@pytest.mark.parametrize(
+    ("signed_in_as", "sent_as_active", "expected"),
+    [("a1_example", False, (401, 400)), ("a1_example", True, ("a1_example", 200)), ("a1", False, (None, 200))],
+    ids=["affixed_login_deactivated", "affixed_login_active", "plain_login"],
+)
+def test_a_login_the_strip_rule_mapped_loses_its_session_and_refresh_once_the_id_it_signed_in_as_is_deactivated(
+    monkeypatch: pytest.MonkeyPatch,
+    rust_auth_stores: RustAuthStores,
+    signed_in_as: str,
+    sent_as_active: bool,
+    expected: tuple[int | str | None, int],
+) -> None:
+    from litellm.proxy import proxy_server
+
+    rule: Final = {"strip_user_id_affixes": [{"suffix": "_example"}]}
+    loaded: Final = proxy_server.ProxyConfig()
+    loaded._load_yaml_settings_stores({"general_settings": rule})
+    monkeypatch.setattr(proxy_server, "proxy_config", loaded)
+    monkeypatch.setenv("LITELLM_SALT_KEY", "sk-salt-mapped-cli-login")
+    table: Final = UserTable(
+        LiteLLM_UserTable(user_id="a1", user_role="internal_user", organization_memberships=[]),
+        LiteLLM_UserTable(
+            user_id="a1_example",
+            user_role="internal_user",
+            metadata={"scim_active": sent_as_active},
+            organization_memberships=[],
+        ),
+    )
+    rust_auth_stores.user = user_store_over(table)
+    prisma: Final = prisma_over(table)
+
+    with (
+        _gateway_env(
+            minter=mint_proxy_credential, real_auth=True, extra_settings=rule, claim_cache=UserApiKeyCache()
+        ) as (client, cache),
+        patch("litellm.proxy.proxy_server.prisma_client", prisma),
+    ):
+        signed_in = _signed_in_through_sso(client, cache, prisma, signed_in_as)
+        refreshed = _refresh(client, str(signed_in["refresh_token"]))
+        session = _session_answer(signed_in["access_token"])
+
+    assert (session, refreshed.status_code) == expected
 
 
 def test_revoke_burns_the_refresh_token_and_answers_200_for_every_other_token():

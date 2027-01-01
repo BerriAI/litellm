@@ -54,15 +54,17 @@ from litellm.proxy.auth.auth_checks import (
     is_model_cost_zero,
     virtual_key_soft_budget_check,
 )
+from litellm.proxy.auth.resolvers.grants import GrantResolver, UserLookup
 from litellm.proxy.common_utils.user_api_key_cache import UserApiKeyCache
 from litellm.proxy.utils import CallInfo, InternalUsageCache, PrismaClient, ProxyLogging
 from litellm.redis.stores.auth_cache import AuthObject
+from litellm.types.proxy.auth.auth_checks import UserNotFoundError
 from litellm.redis.stores.cache_invalidation import CacheInvalidation
 from litellm.router_api import RouterRegistry
 from litellm.types.mcp import MCPTransport
 from litellm.types.mcp_server.mcp_server_manager import MCPServer
 from litellm.types.passthrough_endpoints.pass_through_endpoints import LITELLM_PASS_THROUGH_ENDPOINT_MARKER
-from tests.unit.proxy.rust_auth_stores import RustAuthStores
+from tests.unit.proxy.rust_auth_stores import RustAuthStores, SignInUserStore
 from tests.unit.redis.stores.auth_cache_double import FakeAuthCache, shared_cache
 from tests.unit.redis.stores.cache_invalidation_double import FakeChannel
 
@@ -2957,6 +2959,109 @@ async def test_get_user_object_cache_miss_reads_the_rust_store_which_reports_its
     assert result is not None and result.user_id == user_id
     assert [sign_in["user_id"] for sign_in, _ in rust_auth_stores.user.sign_ins] == [user_id]
     assert await _db_service_call_types(db_success_hook) == ()
+
+
+@pytest.fixture
+def strip_suffix_and_prefix_rules(monkeypatch: pytest.MonkeyPatch) -> None:
+    from litellm.proxy import proxy_server
+
+    loaded: Final = proxy_server.ProxyConfig()
+    loaded._load_yaml_settings_stores(
+        {"general_settings": {"strip_user_id_affixes": [{"suffix": "_example"}, {"prefix": "ext-"}]}}
+    )
+    monkeypatch.setattr(proxy_server, "proxy_config", loaded)
+
+
+def _affixed_admin(person: str, match: Literal["email", "sso id"]) -> Mapping[str, object]:
+    if match == "email":
+        return {"user_id": f"{person}_example", "user_email": f"{person}@corp.example", "user_role": "proxy_admin"}
+    return {"user_id": f"ext-{person}", "user_email": None, "sso_user_id": person, "user_role": "proxy_admin"}
+
+
+async def _owned_key_lookup(person: str, cache: UserApiKeyCache) -> LiteLLM_UserTable | None:
+    return await get_user_object(user_id=person, prisma_client=MagicMock(), user_api_key_cache=cache, user_id_upsert=False)
+
+
+async def _sign_in_lookup(person: str, cache: UserApiKeyCache) -> LiteLLM_UserTable | None:
+    return await get_user_object(
+        user_id=person,
+        prisma_client=MagicMock(),
+        user_api_key_cache=cache,
+        user_id_upsert=True,
+        sso_user_id=person,
+        user_email=f"{person}@corp.example",
+    )
+
+
+@pytest.mark.parametrize("match", ["email", "sso id"])
+@pytest.mark.usefixtures("strip_suffix_and_prefix_rules")
+@pytest.mark.asyncio
+async def test_a_sign_in_refused_for_reaching_a_user_stored_under_an_affixed_id_caches_and_links_nothing(
+    rust_auth_stores: RustAuthStores, match: Literal["email", "sso id"]
+) -> None:
+    person: Final = f"zx{uuid.uuid4().hex[:8]}"
+    affixed: Final = _affixed_admin(person, match)
+    rust_auth_stores.user = SignInUserStore(rows={str(affixed["user_id"]): affixed})
+    cache: Final = UserApiKeyCache()
+
+    with pytest.raises(UserNotFoundError):
+        await _sign_in_lookup(person, cache)
+    with pytest.raises(UserNotFoundError):
+        await _owned_key_lookup(person, cache)
+
+    assert rust_auth_stores.user.rows == {str(affixed["user_id"]): affixed}
+    assert rust_auth_stores.user.inserts == []
+
+
+@pytest.mark.usefixtures("strip_suffix_and_prefix_rules")
+@pytest.mark.asyncio
+async def test_a_sign_in_right_after_a_lookup_found_no_user_is_still_refused_for_reaching_an_affixed_user(
+    rust_auth_stores: RustAuthStores,
+) -> None:
+    person: Final = f"zy{uuid.uuid4().hex[:8]}"
+    affixed: Final = _affixed_admin(person, "email")
+    rust_auth_stores.user = SignInUserStore(rows={str(affixed["user_id"]): affixed})
+    cache: Final = UserApiKeyCache()
+
+    with pytest.raises(UserNotFoundError):
+        await _owned_key_lookup(person, cache)
+    with pytest.raises(UserNotFoundError):
+        await _sign_in_lookup(person, cache)
+    with pytest.raises(UserNotFoundError):
+        await _owned_key_lookup(person, cache)
+
+    assert rust_auth_stores.user.inserts == []
+    assert rust_auth_stores.user.rows == {str(affixed["user_id"]): affixed}
+
+
+@pytest.mark.parametrize("linked_as", ["sent", "mapped"])
+@pytest.mark.usefixtures("strip_suffix_and_prefix_rules")
+@pytest.mark.asyncio
+async def test_a_mapped_sign_in_reaches_the_plain_user_its_sso_id_was_linked_to(
+    rust_auth_stores: RustAuthStores, linked_as: Literal["sent", "mapped"]
+) -> None:
+    person: Final = f"zw{uuid.uuid4().hex[:8]}"
+    employee: Final = {
+        "user_id": f"u-{person}",
+        "user_email": f"{person}@corp.example",
+        "sso_user_id": f"{person}_example" if linked_as == "sent" else person,
+        "user_role": "proxy_admin",
+    }
+    rust_auth_stores.user = SignInUserStore(rows={f"u-{person}": employee})
+
+    user, _, effective_user_id = await GrantResolver(MagicMock(), UserApiKeyCache()).resolve_identity(
+        UserLookup(
+            user_id=person,
+            user_email=f"{person}@corp.example",
+            sso_user_id=person,
+            upsert=True,
+            original_user_id=f"{person}_example",
+        ),
+        team_id=None,
+    )
+
+    assert (effective_user_id, None if user is None else user.user_role) == (f"u-{person}", "proxy_admin")
+    assert rust_auth_stores.user.inserts == []
 
 
 @pytest.mark.parametrize("entry_first", [True, False])

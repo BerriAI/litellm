@@ -926,6 +926,11 @@ class RustAuthSettings:
     def jwt_leeway_seconds(self) -> int: ...
 
 @final
+class RustUserIdAffixes:
+    def __new__(cls, rules: object) -> RustUserIdAffixes: ...
+    def canonical(self, user_id: str) -> str: ...
+
+@final
 class RustPlan:
     __hash__: ClassVar[None]  # type: ignore[assignment]  # pyright: ignore[reportIncompatibleMethodOverride]  # PyO3 `eq` without `hash` sets it to None
     Public: ClassVar[RustPlan]
@@ -1133,6 +1138,7 @@ class RustIdentity:
             Literal["claims"],
             Literal["is_proxy_admin"],
             Literal["user_id"],
+            Literal["original_user_id"],
             Literal["user_email"],
             Literal["team_id"],
             Literal["org_id"],
@@ -1148,6 +1154,7 @@ class RustIdentity:
             "claims",
             "is_proxy_admin",
             "user_id",
+            "original_user_id",
             "user_email",
             "team_id",
             "org_id",
@@ -1165,6 +1172,7 @@ class RustIdentity:
             claims: dict[str, object],
             is_proxy_admin: bool,
             user_id: str | None,
+            original_user_id: str | None,
             user_email: str | None,
             team_id: str | None,
             org_id: str | None,
@@ -1183,6 +1191,8 @@ class RustIdentity:
         def is_proxy_admin(self) -> bool: ...
         @property
         def user_id(self) -> str | None: ...
+        @property
+        def original_user_id(self) -> str | None: ...
         @property
         def user_email(self) -> str | None: ...
         @property
@@ -1246,6 +1256,7 @@ class RustKeyContext:
         end_user: EndUserRow,
         *,
         owner: LiteLLM_UserTable | None = None,
+        owner_id: str | None = None,
         team: RustTeamGrant,
         project: LiteLLM_ProjectTableCachedObj | None = None,
     ) -> RustKeyContext: ...
@@ -1255,6 +1266,8 @@ class RustKeyContext:
     def end_user(self) -> EndUserRow: ...
     @property
     def owner(self) -> LiteLLM_UserTable | None: ...
+    @property
+    def owner_id(self) -> str | None: ...
     @property
     def team(self) -> RustTeamGrant: ...
     @property
@@ -1760,7 +1773,8 @@ class RustAuthStep:
             Literal["upsert"],
             Literal["team_id"],
             Literal["email_verified"],
-        ] = ("user_id", "user_email", "sso_user_id", "upsert", "team_id", "email_verified")
+            Literal["original_user_id"],
+        ] = ("user_id", "user_email", "sso_user_id", "upsert", "team_id", "email_verified", "original_user_id")
         def __new__(
             cls,
             user_id: str,
@@ -1769,6 +1783,7 @@ class RustAuthStep:
             upsert: bool,
             team_id: str | None,
             email_verified: JsonValue | None,
+            original_user_id: str | None,
         ) -> RustAuthStep.ResolveUserIdentity: ...
         @property
         def user_id(self) -> str: ...
@@ -1782,6 +1797,8 @@ class RustAuthStep:
         def team_id(self) -> str | None: ...
         @property
         def email_verified(self) -> JsonValue | None: ...
+        @property
+        def original_user_id(self) -> str | None: ...
 
     @final
     class SetUserRole(RustAuthStep):
@@ -2072,7 +2089,9 @@ BOUND_DEFAULT_MAX_OUTPUT_TOKENS: Final[int]
 def jwt_is_jwt(token: str | None) -> bool: ...
 def jwt_unverified_claims(token: str) -> dict[str, object] | None: ...
 def jwt_presents_claims(token: str, claims: dict[str, object]) -> bool: ...
-def jwt_claims(claims: dict[str, object], litellm_jwtauth: LiteLLM_JWTAuth) -> RustMappedClaims: ...
+def jwt_claims(
+    claims: dict[str, object], litellm_jwtauth: LiteLLM_JWTAuth, user_id_affixes: RustUserIdAffixes | None = None
+) -> RustMappedClaims: ...
 def jwt_is_allowed_domain(user_email: str, litellm_jwtauth: LiteLLM_JWTAuth) -> bool: ...
 def auth_database_unavailable_caller() -> tuple[str, str, str]: ...
 def auth_route_matches_wildcard(route: str, pattern: str) -> bool: ...

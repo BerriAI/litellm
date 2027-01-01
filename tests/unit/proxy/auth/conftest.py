@@ -49,6 +49,7 @@ def jwt_identity() -> Callable[..., RustIdentity.Jwt]:
             "claims": {"sub": "u"},
             "is_proxy_admin": False,
             "user_id": "u",
+            "original_user_id": None,
             "user_email": "u@example.com",
             "team_id": None,
             "org_id": None,

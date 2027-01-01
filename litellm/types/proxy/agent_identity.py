@@ -132,6 +132,7 @@ class ManagedAgentContext(LiteLLMBaseModel):
     binding_revision: str | None = None
     mode: Literal["autonomous", "delegated"]
     user_id: str | None = None
+    original_user_id: str | None = None
     subject_oid: str | None = None
     actor_chain: tuple[str, ...] = ()
 

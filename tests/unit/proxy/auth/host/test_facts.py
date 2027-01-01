@@ -77,6 +77,27 @@ def test_ids_and_refresh_time_come_from_the_token() -> None:
 
 
 @pytest.mark.parametrize(
+    ("token", "checked_as"),
+    [
+        (UserAPIKeyAuth(token="hashed", user_id="a1", original_user_id="a1_example"), "a1_example"),
+        (UserAPIKeyAuth(token="hashed", user_id="u-e10", original_user_id="e10_example"), "u-e10"),
+        (UserAPIKeyAuth(token="hashed", user_id="b1"), "b1"),
+    ],
+    ids=["session_the_rule_mapped", "session_the_lookup_rebound", "key_no_rule_matches"],
+)
+def test_a_session_is_checked_as_its_id_as_sent_only_when_that_id_maps_to_its_owner(
+    monkeypatch: pytest.MonkeyPatch, token: UserAPIKeyAuth, checked_as: str
+) -> None:
+    from litellm.proxy.proxy_server import ProxyConfig
+
+    loaded: Final = ProxyConfig()
+    loaded._load_yaml_settings_stores({"general_settings": {"strip_user_id_affixes": [{"suffix": "_example"}]}})
+    monkeypatch.setattr("litellm.proxy.proxy_server.proxy_config", loaded)
+
+    assert key_facts(token).user_id == checked_as
+
+
+@pytest.mark.parametrize(
     ("metadata", "allowed", "denied"),
     [
         ({"allowed_passthrough_routes": ["/a"], "denied_passthrough_routes": ["/b"]}, ["/a"], ["/b"]),

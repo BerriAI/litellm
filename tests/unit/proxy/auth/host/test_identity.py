@@ -382,3 +382,24 @@ async def test_an_auto_registered_key_the_core_passes_no_org_for_keeps_its_own(
     )
 
     assert token.org_id == "key-org"
+
+
+@pytest.mark.parametrize(
+    ("key", "runs_as"),
+    [
+        (UserAPIKeyAuth(user_id="a1_example"), ("a1", "a1_example")),
+        (UserAPIKeyAuth(user_id="ext-a1", original_user_id="ext-a1_example"), ("ext-a1", "ext-a1_example")),
+        (UserAPIKeyAuth(user_id="b1"), ("b1", None)),
+        (UserAPIKeyAuth(user_id=None), (None, None)),
+    ],
+    ids=["stored_owner_a_rule_maps", "session_already_mapped_once", "owner_no_rule_matches", "no_owner"],
+)
+def test_a_key_runs_as_its_mapped_owner_and_is_never_mapped_twice(
+    key: UserAPIKeyAuth, runs_as: tuple[str | None, str | None]
+) -> None:
+    def strip_one_rule(user_id: str) -> str:
+        return {"a1_example": "a1", "ext-a1": "a1", "ext-a1_example": "ext-a1"}.get(user_id, user_id)
+
+    owner: Final = auth_identity.owned_as_mapped_user(key, strip_one_rule)
+
+    assert (owner.user_id, owner.original_user_id) == runs_as

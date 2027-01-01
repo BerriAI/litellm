@@ -38,6 +38,7 @@ if TYPE_CHECKING:
     import httpx
 
     from litellm.caching.redis_cache import RedisCache
+    from litellm.proxy.proxy_server import MappedUserId
 
 import jwt
 from fastapi import APIRouter, Depends, Header, HTTPException, Request, Response, status
@@ -147,6 +148,7 @@ from litellm.proxy.management_endpoints.types import (
     get_litellm_user_role,
     is_valid_litellm_user_role,
 )
+from litellm.proxy.mcp_server.bridge_token_flow import user_scim_deactivated
 from litellm.proxy.mcp_server.outbound_credentials.login_assertion_exchange import (
     exchange_login_assertion_if_configured,
 )
@@ -2208,6 +2210,7 @@ async def get_existing_user_info_from_db(
     proxy_logging_obj: ProxyLogging,
     raise_database_outage: bool = False,
     email_verified: bool | None = None,
+    original_user_id: str | None = None,
 ) -> LiteLLM_UserTable | None:
     try:
         user_info = await get_user_object(
@@ -2220,6 +2223,7 @@ async def get_existing_user_info_from_db(
             parent_otel_span=None,
             proxy_logging_obj=proxy_logging_obj,
             sso_user_id=user_id,
+            original_user_id=original_user_id,
         )
     except Exception as e:
         if raise_database_outage and PrismaDBExceptionHandler.is_database_service_unavailable_error_in_chain(e):
@@ -2228,6 +2232,41 @@ async def get_existing_user_info_from_db(
         user_info = None
 
     return user_info
+
+
+def _strip_rule_user_id(user_id: str) -> "MappedUserId":
+    from litellm.proxy.proxy_server import proxy_config  # noqa: PLC0415  # proxy_server imports this module
+
+    return proxy_config.mapped_user_id(user_id)
+
+
+def _with_strip_rule_user_id(values: SSOUserDefinedValues | None) -> SSOUserDefinedValues | None:
+    user_id: Final = None if values is None else values.get("user_id")
+    if values is None or not isinstance(user_id, str):
+        return values
+    mapped: Final = _strip_rule_user_id(user_id)
+    return values if mapped.original_user_id is None else {**values, "user_id": mapped.user_id}
+
+
+def _strip_rule_sent_user_id(values: SSOUserDefinedValues | None) -> str | None:
+    user_id: Final = None if values is None else values.get("user_id")
+    return _strip_rule_user_id(user_id).original_user_id if isinstance(user_id, str) else None
+
+
+async def _refuse_deactivated_sent_user_id(sent_user_id: str | None) -> None:
+    if sent_user_id is not None and await user_scim_deactivated(sent_user_id, source="database"):
+        raise ProxyException(
+            message=f"User={sent_user_id} has been deactivated via SCIM",
+            type=ProxyErrorTypes.auth_error,
+            param="user_id",
+            code=status.HTTP_401_UNAUTHORIZED,
+        )
+
+
+def _session_sent_user_id(sent_user_id: str | None, resolved_user_id: str) -> str | None:
+    if sent_user_id is None or _strip_rule_user_id(sent_user_id).user_id != resolved_user_id:
+        return None
+    return sent_user_id
 
 
 def sso_lookup_user_ids(
@@ -2265,16 +2304,27 @@ async def get_user_info_from_db(
     user_defined_values: SSOUserDefinedValues | None,
     alternate_user_id: str | None = None,
 ) -> LiteLLM_UserTable | NewUserResponse | None:
-    mapped_user_id: Final = None if user_defined_values is None else user_defined_values.get("user_id")
-    resolved_by_database_only: Final = user_defined_values is not None and (
+    sent_user_id: Final = None if user_defined_values is None else user_defined_values.get("user_id")
+    sign_in_values: Final = _with_strip_rule_user_id(user_defined_values)
+    mapped_user_id: Final = None if sign_in_values is None else sign_in_values.get("user_id")
+    resolved_by_database_only: Final = sign_in_values is not None and (
         not isinstance(mapped_user_id, str) or _is_blank_sso_user_id(mapped_user_id)
     )
     try:
-        provider_id: Final = result.get("id", None) if isinstance(result, dict) else getattr(result, "id", None)
-        potential_user_ids: Final = sso_lookup_user_ids(
-            alternate_user_id,
-            provider_id if isinstance(provider_id, str) else None,
-            mapped_user_id if isinstance(mapped_user_id, str) else None,
+        sent_provider_id: Final = result.get("id", None) if isinstance(result, dict) else getattr(result, "id", None)
+        provider_id: Final = (
+            _strip_rule_user_id(sent_provider_id).user_id if isinstance(sent_provider_id, str) else None
+        )
+        sign_in_alternate_id: Final = (
+            None if alternate_user_id is None else _strip_rule_user_id(alternate_user_id).user_id
+        )
+        potential_user_ids: Final = tuple(
+            _strip_rule_user_id(user_id)
+            for user_id in sso_lookup_user_ids(
+                alternate_user_id,
+                sent_provider_id if isinstance(sent_provider_id, str) else None,
+                sent_user_id if isinstance(sent_user_id, str) else None,
+            )
         )
 
         user_email = normalize_email(
@@ -2287,24 +2337,25 @@ async def get_user_info_from_db(
         )
 
         matched_lookup_id: str | None = None  # rebind-ok: set to the lookup id that finds the account
-        for user_id in potential_user_ids:
+        for lookup in potential_user_ids:
             user_info = await get_existing_user_info_from_db(
-                user_id=user_id,
+                user_id=lookup.user_id,
                 user_email=user_email,
                 prisma_client=prisma_client,
                 user_api_key_cache=user_api_key_cache,
                 proxy_logging_obj=proxy_logging_obj,
                 raise_database_outage=resolved_by_database_only,
                 email_verified=email_verified,
+                original_user_id=lookup.original_user_id,
             )
             if user_info is not None:
-                matched_lookup_id = user_id
+                matched_lookup_id = lookup.user_id
                 break
-        handler_role: Final = None if user_defined_values is None else user_defined_values.get("user_role")
+        handler_role: Final = None if sign_in_values is None else sign_in_values.get("user_role")
         found_by_mapped_id_only: Final = (
             user_info is not None
             and user_info.user_id == mapped_user_id
-            and mapped_user_id not in (alternate_user_id, provider_id)
+            and mapped_user_id not in (sign_in_alternate_id, provider_id)
             and (
                 matched_lookup_id == mapped_user_id
                 or _should_use_role_from_sso_response(
@@ -2317,14 +2368,11 @@ async def get_user_info_from_db(
             "user_info: %s; litellm.default_internal_user_params: %s", user_info, litellm.default_internal_user_params
         )
 
-        new_user_id: Final = None if user_defined_values is None else user_defined_values.get("user_id")
-        owner_id: Final = new_user_id if user_info is None else user_info.user_id
+        owner_id: Final = mapped_user_id if user_info is None else user_info.user_id
         stored_email: Final = None if user_info is None else user_info.user_email
         email_taken: Final = await _sso_email_taken(prisma_client, user_email, owner_id, stored_email)
         new_user_values: Final[SSOUserDefinedValues | None] = (
-            {**user_defined_values, "user_email": None}
-            if email_taken and user_defined_values is not None
-            else user_defined_values
+            {**sign_in_values, "user_email": None} if email_taken and sign_in_values is not None else sign_in_values
         )
 
         # Upsert SSO User to LiteLLM DB
@@ -2506,15 +2554,23 @@ async def _find_cli_sso_user_for_admission(
     provider_id: Final = claims.get("id")
     email: Final = claims.get("email")
     email_verified: Final = read_email_verified(claims.get("email_verified"))
-    for sso_id in sso_lookup_user_ids(alternate_user_id, provider_id if isinstance(provider_id, str) else None):
+    lookups: Final = tuple(
+        _strip_rule_user_id(sso_id)
+        for sso_id in sso_lookup_user_ids(alternate_user_id, provider_id if isinstance(provider_id, str) else None)
+    )
+    for lookup in lookups:
         try:
             user: LiteLLM_UserTable | None = await find_sso_user_read_only(
-                prisma_client, sso_id, normalize_email(email) if isinstance(email, str) else None, email_verified
+                prisma_client,
+                lookup.user_id,
+                normalize_email(email) if isinstance(email, str) else None,
+                email_verified,
+                lookup.original_user_id,
             )
         except Exception as error:
             raise HTTPException(status_code=503, detail="User membership is temporarily unavailable") from error
         if user is not None:
-            return user, sso_id
+            return user, lookup.user_id
     return None
 
 
@@ -3086,6 +3142,7 @@ async def _complete_cli_sso_callback_session(
         key=key,
         flow=flow,
         user_id=resolved_user_id,
+        original_user_id=None if user_id is None else _strip_rule_user_id(user_id).original_user_id,
         user_role=user_info.user_role,
         models=_CLI_SSO_USER_MODELS_ADAPTER.validate_python(user_info.models),
         user_email=user_email,
@@ -3186,6 +3243,7 @@ def _store_cli_sso_session(
     attribution_metadata: Mapping[str, object],
     cli_sso_session_cache: DualCache,
     prefill_user_code: str | None,
+    original_user_id: str | None = None,
 ) -> HTMLResponse:
     team_choice_flow: Final = _CliSsoTeamChoiceFlow.model_validate(flow)
     default_team_id: Final = team_choice_flow.default_team_id
@@ -3205,6 +3263,7 @@ def _store_cli_sso_session(
             **flow,
             "session_data": {
                 "user_id": user_id,
+                "original_user_id": original_user_id,
                 "user_role": user_role or LitellmUserRoles.INTERNAL_USER_VIEW_ONLY.value,
                 "models": models,
                 "user_email": user_email,
@@ -3411,6 +3470,7 @@ async def cli_poll_key(
                 models=session_data.get("models", []),
             )
 
+            sent_as: Final = _CLI_SSO_FLOW_JSON_ADAPTER.validate_python(flow["session_data"]).get("original_user_id")
             jwt_token: Final = ExperimentalUIJWTToken.get_cli_jwt_auth_token(
                 user_info=user_info,
                 team_id=team_id,
@@ -3418,6 +3478,7 @@ async def cli_poll_key(
                 team_models=selected_team.team_models,
                 team_model_aliases=selected_team.team_model_aliases,
                 max_budget=None,
+                original_user_id=sent_as if isinstance(sent_as, str) else None,
             )
 
             # Delete cache entry (single-use)
@@ -4581,6 +4642,9 @@ class SSOAuthenticationHandler:
         if custom_sso_handler is None:
             _require_sso_user_id(user_id)
 
+        sent_user_id: Final = _strip_rule_sent_user_id(user_defined_values)
+        await _refuse_deactivated_sent_user_id(sent_user_id)
+
         user_info = await get_user_info_from_db(
             result=result,
             prisma_client=prisma_client,
@@ -4616,6 +4680,8 @@ class SSOAuthenticationHandler:
 
         verbose_proxy_logger.info("user_defined_values for creating ui key: %s", user_defined_values)
 
+        resolved_user_id: Final = _require_sso_user_id(user_defined_values["user_id"])
+        session_sent_user_id: Final = _session_sent_user_id(sent_user_id, resolved_user_id)
         response: Final = await generate_key_helper_fn(
             llm_router=None,
             request_type="key",
@@ -4626,22 +4692,25 @@ class SSOAuthenticationHandler:
             spend=0,
             team_id="litellm-dashboard",
             models=user_defined_values["models"],
-            user_id=_require_sso_user_id(user_defined_values["user_id"]),
+            user_id=resolved_user_id if session_sent_user_id is None else session_sent_user_id,
             user_email=user_defined_values["user_email"],
             user_role=user_defined_values["user_role"],
             max_budget=user_defined_values["max_budget"],
             budget_duration=user_defined_values["budget_duration"],
             table_name="key",
+            actor=(
+                UserAPIKeyAuth(user_role=LitellmUserRoles.PROXY_ADMIN)
+                if user_info is not None and user_info.user_id == user_defined_values["user_id"]
+                else None
+            ),
         )
 
         key = response["token"]
-        user_id = response["user_id"]
 
         user_role = user_defined_values["user_role"] or LitellmUserRoles.INTERNAL_USER_VIEW_ONLY.value
-        if user_id and isinstance(user_id, str):
-            user_role = await check_and_update_if_proxy_admin_id(
-                user_role=user_role, user_id=user_id, prisma_client=prisma_client
-            )
+        user_role = await check_and_update_if_proxy_admin_id(
+            user_role=user_role, user_id=resolved_user_id, prisma_client=prisma_client
+        )
 
         verbose_proxy_logger.debug("user_role: %s; ui_access_mode: %s", user_role, ui_access_mode)
         ## CHECK IF ROLE ALLOWED TO USE PROXY ##
@@ -4659,19 +4728,18 @@ class SSOAuthenticationHandler:
         from litellm.proxy.management_endpoints.sso.agent_subject_enrollment import enroll_microsoft_subject
 
         await enroll_microsoft_subject(
-            request.scope.get("litellm_microsoft_interactive_subject"), user_id, prisma_client
+            request.scope.get("litellm_microsoft_interactive_subject"), resolved_user_id, prisma_client
         )
 
-        if isinstance(user_id, str) and user_id:
-            retained_assertion: Final = await exchange_login_assertion_if_configured(sso_assertion)
-            await retain_sso_identity_assertion_for_ema(user_id=user_id, assertion=retained_assertion)
-            await warn_if_id_jag_assertion_uncaptured(sso_assertion)
+        retained_assertion: Final = await exchange_login_assertion_if_configured(sso_assertion)
+        await retain_sso_identity_assertion_for_ema(user_id=resolved_user_id, assertion=retained_assertion)
+        await warn_if_id_jag_assertion_uncaptured(sso_assertion)
 
         session_user_role: Final = user_role or LitellmUserRoles.INTERNAL_USER_VIEW_ONLY.value
         disabled_non_admin_personal_key_creation: Final = get_disabled_non_admin_personal_key_creation(
             await _role_enforced_on_key_creation(
                 prisma_client,
-                user_id if isinstance(user_id, str) else None,
+                resolved_user_id,
                 session_user_role,
                 (user_defined_values["user_role"] or session_user_role)
                 if get_secret_bool("EXPERIMENTAL_UI_LOGIN")
@@ -4695,10 +4763,12 @@ class SSOAuthenticationHandler:
                     detail={"error": "User Information is required for experimental UI login"},
                 )
 
-            key = ExperimentalUIJWTToken.get_experimental_ui_login_jwt_auth_token(_user_info)
+            key = ExperimentalUIJWTToken.get_experimental_ui_login_jwt_auth_token(
+                _user_info, original_user_id=session_sent_user_id
+            )
 
         returned_ui_token_object: Final = ReturnedUITokenObject(
-            user_id=cast(str, user_id),
+            user_id=resolved_user_id,
             key=key,
             user_email=user_email,
             user_role=session_user_role,
@@ -4727,8 +4797,7 @@ class SSOAuthenticationHandler:
         if return_to_redirect is not None:
             return return_to_redirect
 
-        if user_id is not None and isinstance(user_id, str):
-            litellm_dashboard_ui += "?login=success"
+        litellm_dashboard_ui += "?login=success"
         return _dashboard_redirect_response(request, jwt_token, litellm_dashboard_ui)
 
     @staticmethod

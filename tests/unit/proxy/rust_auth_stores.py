@@ -495,6 +495,45 @@ class FakeUserStore:
         return True, to_json({"organization_memberships": [], **row}).decode()
 
 
+class SignInUserStore(FakeUserStore):
+    """A ``FakeUserStore`` whose sign-in also matches a row by SSO id, then by an email on a row no other SSO id
+    linked, linking that row unless the lookup is read-only."""
+
+    async def resolve(
+        self,
+        user_id: str,
+        *,
+        sso_user_id: str | None = None,
+        user_email: str | None = None,
+        email_verified: bool | None = None,
+        links_any_user: bool,
+        use_writer: bool = False,
+        read_only: bool = False,
+    ) -> str | None:
+        self.sign_ins.append(({"user_id": user_id, "sso_user_id": sso_user_id, "read_only": read_only}, use_writer))
+        rows: Final = self._source(use_writer)
+        stored: Final = tuple(row for row in rows.values() if not isinstance(row, Exception))
+        by_sso: Final = next((row for row in stored if sso_user_id and row.get("sso_user_id") == sso_user_id), None)
+        found: Final = rows.get(user_id) or by_sso
+        if isinstance(found, Mapping):
+            return to_json({"organization_memberships": [], **found}).decode()
+        by_email: Final = next(
+            (
+                row
+                for row in stored
+                if user_email is not None
+                and str(row.get("user_email") or "").casefold() == user_email.casefold()
+                and (sso_user_id is None or row.get("sso_user_id") is None)
+            ),
+            None,
+        )
+        if by_email is None:
+            return None
+        linked: Final = by_email if read_only or sso_user_id is None else {**by_email, "sso_user_id": sso_user_id}
+        rows[str(linked["user_id"])] = linked
+        return to_json({"organization_memberships": [], **linked}).decode()
+
+
 def _answer(row: Mapping[str, object] | BaseModel | Exception | None, model: type) -> str | None:
     if isinstance(row, Exception):
         raise row

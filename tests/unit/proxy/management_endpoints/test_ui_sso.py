@@ -31,6 +31,7 @@ from litellm.proxy._types import (
     LiteLLM_UserTable,
     LitellmUserRoles,
     NewUserResponse,
+    ProxyErrorTypes,
     ProxyException,
     SSOUserDefinedValues,
     UserAPIKeyAuth,
@@ -43,6 +44,7 @@ from litellm.proxy.management_endpoints.ui_sso import (
     MicrosoftSSOHandler,
     CliSsoTeamDetail,
     SSOAuthenticationHandler,
+    _admit_cli_sso_user,
     _complete_cli_sso_from_browser_session,
     _complete_cli_sso_callback_session,
     _insert_sso_user_or_find_concurrent_insert,
@@ -66,7 +68,7 @@ from litellm.types.proxy.management_endpoints.ui_sso import (
 )
 from tests._master_key import MASTER_KEY
 from tests.unit.proxy.auth._user_table import UserTable, prisma_over, user_row, user_store_over
-from tests.unit.proxy.rust_auth_stores import FakeUserStore, RustAuthStores
+from tests.unit.proxy.rust_auth_stores import FakeUserStore, RustAuthStores, SignInUserStore
 
 
 @pytest.mark.asyncio
@@ -2124,6 +2126,211 @@ async def test_get_user_info_from_db_saves_the_role_for_a_handler_id_account_mat
         "the provider's ids matched this account by its email, so the handler's role is saved when it gives one "
         "and the provider's role otherwise"
     )
+
+
+@pytest.mark.parametrize("handler_user_id", ["a1_example", "a1"])
+@pytest.mark.asyncio
+async def test_get_user_info_from_db_saves_a_custom_handler_role_on_the_user_the_strip_rule_maps_to(
+    monkeypatch: pytest.MonkeyPatch, rust_auth_stores: RustAuthStores, handler_user_id: str
+) -> None:
+    from litellm.proxy import proxy_server
+    from litellm.proxy.auth import auth_checks
+    from litellm.proxy.common_utils.user_api_key_cache import UserApiKeyCache
+    from litellm.proxy.management_endpoints.ui_sso import get_user_info_from_db
+
+    loaded: Final = proxy_server.ProxyConfig()
+    loaded._load_yaml_settings_stores({"general_settings": {"strip_user_id_affixes": [{"suffix": "_example"}]}})
+    monkeypatch.setattr(proxy_server, "proxy_config", loaded)
+    auth_checks.last_db_access_time.clear()
+    table: Final = UserTable(user_row("a1", "a1@example.com"), user_row("a1_example", None))
+    rust_auth_stores.user = user_store_over(table)
+
+    signed_in: Final = await get_user_info_from_db(
+        result=CustomOpenID(id="idp-1", email="a1@example.com", provider="generic", team_ids=[]),
+        prisma_client=prisma_over(table),
+        user_api_key_cache=UserApiKeyCache(),
+        proxy_logging_obj=MagicMock(),
+        user_email="a1@example.com",
+        user_defined_values={
+            "models": [],
+            "user_id": handler_user_id,
+            "user_email": "a1@example.com",
+            "max_budget": None,
+            "user_role": "proxy_admin",
+            "budget_duration": None,
+        },
+        alternate_user_id="idp-1",
+    )
+
+    assert signed_in is not None and signed_in.user_id == "a1"
+    assert [(row.user_id, row.user_role) for row in table.rows] == [
+        ("a1", "proxy_admin"),
+        ("a1_example", "internal_user"),
+    ]
+
+
+_OVERLAPPING_STRIP_RULES: Final = {"strip_user_id_affixes": [{"suffix": "_example"}, {"prefix": "ext-"}]}
+
+
+def _scim_user(user_id: str, active: bool) -> LiteLLM_UserTable:
+    return LiteLLM_UserTable(
+        user_id=user_id, user_role="internal_user", metadata={"scim_active": active}, organization_memberships=[]
+    )
+
+
+def _install_dashboard_sso(
+    monkeypatch: pytest.MonkeyPatch, rust_auth_stores: RustAuthStores, table: UserTable
+) -> list[Mapping[str, object]]:
+    from litellm.proxy import proxy_server
+    from litellm.proxy.auth import auth_checks
+    from litellm.proxy.common_utils.user_api_key_cache import UserApiKeyCache
+
+    loaded: Final = proxy_server.ProxyConfig()
+    loaded._load_yaml_settings_stores({"general_settings": _OVERLAPPING_STRIP_RULES})
+    auth_checks.last_db_access_time.clear()
+    rust_auth_stores.user = user_store_over(table, SignInUserStore)
+    users: Final = prisma_over(table)
+    minted: Final[list[Mapping[str, object]]] = []
+
+    async def insert_data(data: Mapping[str, object], table_name: str, **kwargs: object) -> object:
+        if table_name != "key":
+            return await users.insert_data(data=data, table_name=table_name, **kwargs)
+        minted.append(data)
+        hashed: Final = proxy_server.hash_token(str(data["token"]))
+        rust_auth_stores.key.rows[hashed] = {
+            **{field: data[field] for field in ("user_id", "team_id", "models", "expires", "max_budget")},
+            "token": hashed,
+        }
+        return SimpleNamespace(token=hashed, litellm_budget_table=None, created_at=None, updated_at=None)
+
+    proxy_globals: Final = {
+        "proxy_config": loaded,
+        "prisma_client": SimpleNamespace(**{**vars(users), "insert_data": insert_data}),
+        "master_key": MASTER_KEY,
+        "general_settings": _OVERLAPPING_STRIP_RULES,
+        "premium_user": False,
+        "user_custom_sso": None,
+        "redis_usage_cache": None,
+        "user_api_key_cache": UserApiKeyCache(),
+    }
+    for name, value in proxy_globals.items():
+        monkeypatch.setattr(proxy_server, name, value)
+    monkeypatch.setenv("LITELLM_SALT_KEY", "sk-salt-dashboard-sso-session")
+    return minted
+
+
+async def _dashboard_sso_callback(signed_in_as: str) -> Response:
+    request: Final = MagicMock(spec=Request)
+    request.scope = {}
+    request.base_url = "http://localhost:4000/"
+    request.cookies = {}
+    return await SSOAuthenticationHandler.get_redirect_response_from_openid(
+        result=CustomOpenID(id=signed_in_as, email=None, provider="generic", team_ids=[]),
+        request=request,
+    )
+
+
+@pytest.mark.parametrize(
+    "rows",
+    [
+        (user_row("a1", None), _scim_user("a1_example", active=False)),
+        (_scim_user("a1_example", active=False),),
+    ],
+    ids=["mapped_user_present", "only_the_affixed_row"],
+)
+@pytest.mark.asyncio
+async def test_a_dashboard_sso_sign_in_as_an_affixed_login_whose_own_row_is_deactivated_is_refused_with_nothing_written(
+    monkeypatch: pytest.MonkeyPatch, rust_auth_stores: RustAuthStores, rows: tuple[LiteLLM_UserTable, ...]
+) -> None:
+    table: Final = UserTable(*rows)
+    stored_before: Final = [row.model_dump() for row in table.rows]
+    minted: Final = _install_dashboard_sso(monkeypatch, rust_auth_stores, table)
+
+    with pytest.raises(ProxyException) as refused:
+        await _dashboard_sso_callback("a1_example")
+
+    assert (refused.value.code, refused.value.type, "a1_example" in refused.value.message) == (
+        "401",
+        ProxyErrorTypes.auth_error,
+        True,
+    )
+    assert minted == []
+    assert [row.model_dump() for row in table.rows] == stored_before
+
+
+@pytest.mark.parametrize("experimental_ui_login", [False, True], ids=["session_key", "experimental_ui_token"])
+@pytest.mark.parametrize(
+    ("signed_in_as", "deactivated_after_sign_in", "expected"),
+    [
+        ("a1", False, ("a1", "a1", None)),
+        ("a1_example", False, ("a1", "a1", "a1_example")),
+        ("a1_example", True, ProxyErrorTypes.auth_error),
+        ("ext-a1_example", False, ("ext-a1", "ext-a1", "ext-a1_example")),
+        ("b1_example", False, ("b1", "b1", "b1_example")),
+        ("s3_example", False, ("u-s3", "u-s3", None)),
+    ],
+    ids=[
+        "plain_login",
+        "affixed_login_active",
+        "affixed_login_deactivated_after_sign_in",
+        "overlapping_rules",
+        "affixed_login_without_its_own_row",
+        "affixed_login_linked_by_sso_to_another_user",
+    ],
+)
+@pytest.mark.asyncio
+async def test_a_dashboard_sso_session_runs_as_the_user_it_signed_in_to_and_keeps_the_id_it_signed_in_as(
+    monkeypatch: pytest.MonkeyPatch,
+    rust_auth_stores: RustAuthStores,
+    experimental_ui_login: bool,
+    signed_in_as: str,
+    deactivated_after_sign_in: bool,
+    expected: str | tuple[str, str | None, str | None],
+) -> None:
+    from starlette.requests import Request as StarletteRequest
+
+    from litellm.proxy import proxy_server
+    from litellm.proxy.auth import auth_checks
+    from litellm.proxy.auth.user_api_key_auth import user_api_key_auth
+    from litellm.proxy.common_utils.user_api_key_cache import UserApiKeyCache
+    from litellm.proxy.litellm_pre_call_utils import LiteLLMProxyRequestSetup
+
+    table: Final = UserTable(
+        user_row("a1", None),
+        _scim_user("a1_example", active=True),
+        user_row("ext-a1", None),
+        user_row("b1", None),
+        user_row("u-s3", None, sso_user_id="s3_example"),
+    )
+    _install_dashboard_sso(monkeypatch, rust_auth_stores, table)
+    if experimental_ui_login:
+        monkeypatch.setenv("EXPERIMENTAL_UI_LOGIN", "true")
+
+    response: Final = await _dashboard_sso_callback(signed_in_as)
+    session_cookie: Final = next(
+        header.split(";")[0].removeprefix("token=")
+        for header in response.headers.getlist("set-cookie")
+        if header.startswith("token=")
+    )
+    session: Final = jwt.decode(session_cookie, MASTER_KEY, algorithms=["HS256"])
+    if deactivated_after_sign_in:
+        table.rows[table.rows.index(table.row(signed_in_as))] = _scim_user(signed_in_as, active=False)
+    auth_checks.last_db_access_time.clear()
+    monkeypatch.setattr(proxy_server, "user_api_key_cache", UserApiKeyCache())
+    request: Final = StarletteRequest(
+        scope={"type": "http", "method": "POST", "path": "/chat/completions", "headers": []}
+    )
+
+    async def answered_as() -> str | tuple[str, str | None, str | None]:
+        try:
+            admitted: Final = await user_api_key_auth(request=request, api_key=f"Bearer {session['key']}")
+        except ProxyException as refused:
+            return refused.type
+        logged: Final = LiteLLMProxyRequestSetup.get_sanitized_user_information_from_key(user_api_key_dict=admitted)
+        return session["user_id"], admitted.user_id, logged.get("user_api_key_original_user_id")
+
+    assert response.status_code == 303
+    assert await answered_as() == expected
 
 
 @pytest.mark.parametrize(
@@ -9645,8 +9852,8 @@ async def test_non_json_token_response_is_not_swallowed_by_userinfo_fallback():
 @pytest.mark.asyncio
 async def test_redirect_from_openid_persists_assertion_under_canonical_user_id():
     """The browser funnel persists the captured assertion AFTER canonical user
-    resolution, keyed by the user_id admission will later resolve (the key-generation
-    response user_id), not the raw IdP subject."""
+    resolution, keyed by the user_id admission will later resolve (the user the sign-in
+    resolved), not the raw IdP subject."""
     from litellm.proxy.mcp_server.outbound_credentials.sso_assertion_store import (
         assertion_from_sso_login,
     )
@@ -9674,7 +9881,7 @@ async def test_redirect_from_openid_persists_assertion_under_canonical_user_id()
         ),
         patch(
             "litellm.proxy.management_endpoints.ui_sso.get_user_info_from_db",
-            AsyncMock(return_value=None),
+            AsyncMock(return_value=LiteLLM_UserTable(user_id="canonical-user-id", user_role="internal_user")),
         ),
         patch(
             "litellm.proxy.management_endpoints.ui_sso.check_and_update_if_proxy_admin_id",
@@ -10420,6 +10627,154 @@ async def test_cli_admitted_first_sign_in_retries_only_if_the_same_subject_won_t
             await _sync_admitted_cli_sso_user(prisma, claims, before, "idp-subject", None, "company-team")
         assert error.value.status_code == 403
         assert (table.row("member").sso_user_id, table.row("member").user_role) == ("other-subject", "proxy_admin")
+
+
+@pytest.mark.parametrize(
+    ("sent_id", "email", "stored", "admitted"),
+    [
+        pytest.param(
+            "cl1_example", None, LiteLLM_UserTable(user_id="cl1", teams=["company-team"]), "cl1", id="mapped id"
+        ),
+        pytest.param(
+            "cl2_example",
+            None,
+            LiteLLM_UserTable(user_id="u-cl2", sso_user_id="cl2_example", teams=["company-team"]),
+            "u-cl2",
+            id="sso id linked as sent",
+        ),
+        pytest.param(
+            "cl3",
+            "cl3@corp.example",
+            LiteLLM_UserTable(
+                user_id="cl3_example", user_email="cl3@corp.example", user_role="proxy_admin", teams=["company-team"]
+            ),
+            403,
+            id="email of a user stored under an affixed id",
+        ),
+    ],
+)
+@pytest.mark.asyncio
+async def test_a_cli_login_needing_default_team_membership_is_admitted_as_the_user_the_strip_rule_maps_to(
+    monkeypatch: pytest.MonkeyPatch,
+    rust_auth_stores: RustAuthStores,
+    sent_id: str,
+    email: str | None,
+    stored: LiteLLM_UserTable,
+    admitted: str | int,
+) -> None:
+    from litellm.proxy import proxy_server
+
+    loaded: Final = proxy_server.ProxyConfig()
+    loaded._load_yaml_settings_stores(
+        {"general_settings": {"strip_user_id_affixes": [{"suffix": "_example"}, {"prefix": "ext-"}]}}
+    )
+    monkeypatch.setattr(proxy_server, "proxy_config", loaded)
+    rust_auth_stores.user = SignInUserStore()
+    prisma: Final = prisma_over(UserTable(stored))
+    prisma.writer_db.litellm_teamtable.find_many = AsyncMock(return_value=[LiteLLM_TeamTable(team_id="company-team")])
+
+    async def admitted_as() -> str | int:
+        try:
+            user, _ = await _admit_cli_sso_user(
+                prisma,
+                CustomOpenID(id=sent_id, email=email, provider="generic", team_ids=[]),
+                sent_id,
+                email,
+                "company-team",
+            )
+        except HTTPException as denied:
+            return denied.status_code
+        return user.user_id
+
+    assert await admitted_as() == admitted
+
+
+@pytest.mark.parametrize(
+    ("signed_in_as", "sent_as_active", "expected"),
+    [
+        ("a1_example", False, ProxyErrorTypes.auth_error),
+        ("a1_example", True, ("a1", "a1_example")),
+        ("a1", False, ("a1", None)),
+    ],
+    ids=["affixed_login_deactivated", "affixed_login_active", "plain_login"],
+)
+@pytest.mark.asyncio
+async def test_a_lite_login_the_strip_rule_mapped_is_refused_once_the_id_it_signed_in_as_is_deactivated(
+    monkeypatch: pytest.MonkeyPatch,
+    rust_auth_stores: RustAuthStores,
+    signed_in_as: str,
+    sent_as_active: bool,
+    expected: str | tuple[str, str | None],
+) -> None:
+    from starlette.requests import Request as StarletteRequest
+
+    from litellm.proxy import proxy_server
+    from litellm.proxy.auth.user_api_key_auth import user_api_key_auth
+    from litellm.proxy.litellm_pre_call_utils import LiteLLMProxyRequestSetup
+    from litellm.proxy.common_utils.user_api_key_cache import UserApiKeyCache
+    from litellm.proxy.management_endpoints.ui_sso import (
+        _get_cli_sso_flow_cache_key,
+        _hash_cli_sso_secret,
+        _set_cli_sso_flow,
+        cli_poll_key,
+    )
+
+    rule: Final = {"strip_user_id_affixes": [{"suffix": "_example"}]}
+    loaded: Final = proxy_server.ProxyConfig()
+    loaded._load_yaml_settings_stores({"general_settings": rule})
+    table: Final = UserTable(
+        user_row("a1", None),
+        LiteLLM_UserTable(
+            user_id="a1_example",
+            user_role="internal_user",
+            metadata={"scim_active": sent_as_active},
+            organization_memberships=[],
+        ),
+    )
+    rust_auth_stores.user = user_store_over(table)
+    prisma: Final = prisma_over(table)
+    sessions: Final = DualCache()
+    proxy_globals: Final = {
+        "proxy_config": loaded,
+        "prisma_client": prisma,
+        "cli_sso_session_cache": sessions,
+        "general_settings": rule,
+        "master_key": MASTER_KEY,
+        "user_api_key_cache": UserApiKeyCache(),
+    }
+    for name, value in proxy_globals.items():
+        monkeypatch.setattr(proxy_server, name, value)
+    monkeypatch.setenv("LITELLM_SALT_KEY", "sk-salt-mapped-lite-login")
+    flow: Final = {"poll_secret_hash": _hash_cli_sso_secret("poll-secret"), "sso_complete": False}
+    _set_cli_sso_flow(login_id="cli-mapped-login", cache=sessions, flow=flow)
+    await _complete_cli_sso_callback_session(
+        **{
+            **_cli_callback_kwargs(flow),
+            "key": "cli-mapped-login",
+            "result": {"id": signed_in_as},
+            "parsed_openid_result": {"user_id": signed_in_as, "user_email": None, "user_role": None},
+            "prisma_client": prisma,
+            "user_api_key_cache": UserApiKeyCache(),
+            "cli_sso_session_cache": sessions,
+        }
+    )
+    flow_key: Final = _get_cli_sso_flow_cache_key("cli-mapped-login")
+    sessions.set_cache(key=flow_key, value={**sessions.get_cache(key=flow_key), "user_code_verified": True})
+    polled: Final = await cli_poll_key(key_id="cli-mapped-login", x_litellm_cli_poll_secret="poll-secret")
+    request: Final = StarletteRequest(
+        scope={"type": "http", "method": "POST", "path": "/chat/completions", "headers": []}
+    )
+
+
+    async def answered_as() -> str | tuple[str | None, str | None]:
+        try:
+            admitted: Final = await user_api_key_auth(request=request, api_key=f"Bearer {polled['key']}")
+        except ProxyException as refused:
+            return refused.type
+        logged: Final = LiteLLMProxyRequestSetup.get_sanitized_user_information_from_key(user_api_key_dict=admitted)
+        return admitted.user_id, logged.get("user_api_key_original_user_id")
+
+    assert await answered_as() == expected
 
 
 @pytest.mark.asyncio

@@ -110,10 +110,15 @@ pub(super) fn to_charged(identity: &Authenticated<RustRows>) -> Charged {
             (session_key, None, user_id, None, None, None)
         }
     };
+    let original_user_id = match credential {
+        Credential::Jwt { jwt, .. } => jwt.original_user_id.clone(),
+        Credential::MasterKey | Credential::DatabaseUnavailable | Credential::Key { .. } => None,
+    };
     Charged {
         key_hash,
         key_alias,
         user_id,
+        original_user_id,
         team: holder.team().map(Team::label),
         org: org.as_ref().map(Named::label),
         project: project.as_ref().map(Named::label),
@@ -519,9 +524,8 @@ pub fn write(entries: &mut CallState, op: PatchOp) -> Result<(), Unwritable> {
 mod tests {
     use futures_util::FutureExt;
     use litellm_callbacks::{RenderOptions, typed};
-    use litellm_config::LitellmRole;
     use litellm_gateway_auth_core::{
-        Holder, JwtActor, JwtStamp, TeamCopy,
+        Holder, TeamCopy,
         record::{EndUserRecord, OrgRecord, ProjectRecord, TeamRecord, UserRecord},
     };
     use litellm_gateway_inference::{
@@ -532,7 +536,11 @@ mod tests {
     use serde_json::json;
 
     use super::*;
-    use crate::{callbacks::payloads::LoggingPayloads, host::auth::UserRow};
+    use crate::{
+        callbacks::payloads::LoggingPayloads,
+        host::auth::UserRow,
+        test_support::{jwt, jwt_user},
+    };
 
     /// Runs `look` on a fresh record of a Messages call holding a body that names `claude`.
     fn on_a_call<R>(look: impl FnOnce(&mut CallState) -> R) -> R {
@@ -907,33 +915,6 @@ mod tests {
         )
     }
 
-    fn jwt(holder: Holder<RustRows>) -> Authenticated<RustRows> {
-        Authenticated::from(Caller {
-            credential: Credential::Jwt {
-                jwt: JwtStamp {
-                    claims: Map::new(),
-                    user_email: None,
-                },
-                actor: JwtActor::User {
-                    role: LitellmRole::InternalUser,
-                },
-            },
-            affiliation: Affiliation {
-                holder,
-                org: None,
-                project: None,
-            },
-            end_user: None,
-        })
-    }
-
-    fn jwt_user(user_id: &str) -> Named<UserRow> {
-        Named::Stored(UserRow::from(UserRecord {
-            user_id: user_id.to_owned(),
-            ..UserRecord::default()
-        }))
-    }
-
     fn jwt_team() -> Team<RustRows> {
         Team::Row(TeamRecord {
             team_id: "t1".to_owned(),
@@ -1015,7 +996,7 @@ mod tests {
         }
     )]
     #[case::a_jwt_that_names_a_user(
-        jwt(Holder::User(jwt_user("u1"))),
+        jwt(Holder::User(jwt_user("u1")), None),
         Charged {
             key_hash: Some("jwt-session-u1".to_owned()),
             user_id: Some("u1".to_owned()),
@@ -1023,7 +1004,7 @@ mod tests {
         }
     )]
     #[case::a_jwt_that_names_a_user_whose_id_has_two_dots(
-        jwt(Holder::User(jwt_user("jane.doe@example.com"))),
+        jwt(Holder::User(jwt_user("jane.doe@example.com")), None),
         Charged {
             key_hash: Some("jwt-session-jane.doe@example.com".to_owned()),
             user_id: Some("jane.doe@example.com".to_owned()),
@@ -1031,14 +1012,14 @@ mod tests {
         }
     )]
     #[case::a_jwt_that_names_a_user_with_an_empty_id(
-        jwt(Holder::User(jwt_user(""))),
+        jwt(Holder::User(jwt_user("")), None),
         Charged {
             user_id: Some(String::new()),
             ..Charged::default()
         }
     )]
     #[case::a_jwt_that_names_only_a_team(
-        jwt(Holder::Team(jwt_team())),
+        jwt(Holder::Team(jwt_team()), None),
         Charged {
             team: Some(Label {
                 id: "t1".to_owned(),
@@ -1048,11 +1029,14 @@ mod tests {
         }
     )]
     #[case::a_jwt_whose_user_belongs_to_its_team(
-        jwt(Holder::Member {
-            user: jwt_user("u1"),
-            team: jwt_team(),
-            membership: None,
-        }),
+        jwt(
+            Holder::Member {
+                user: jwt_user("u1"),
+                team: jwt_team(),
+                membership: None,
+            },
+            None,
+        ),
         Charged {
             key_hash: Some("jwt-session-u1".to_owned()),
             user_id: Some("u1".to_owned()),
@@ -1068,6 +1052,23 @@ mod tests {
         #[case] expected: Charged,
     ) {
         assert_eq!(to_charged(&identity), expected);
+    }
+
+    #[rstest]
+    #[case::a_rule_stripped_it(Some("u1_example"))]
+    #[case::no_rule_changed_it(None)]
+    fn a_jwt_call_keeps_the_user_id_the_token_wrote_only_when_a_rule_changed_it(
+        #[case] written: Option<&str>,
+    ) {
+        assert_eq!(
+            to_charged(&jwt(Holder::User(jwt_user("u1")), written)),
+            Charged {
+                key_hash: Some("jwt-session-u1".to_owned()),
+                user_id: Some("u1".to_owned()),
+                original_user_id: written.map(str::to_owned),
+                ..Charged::default()
+            }
+        );
     }
 
     #[rstest]
