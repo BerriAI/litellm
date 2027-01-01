@@ -130,6 +130,23 @@ def test_format_check_reads_staged_renames(remote_and_clone: tuple[Path, Path]) 
     assert "before_move.py" not in checked.stdout
 
 
+def test_format_check_passes_changed_paths_as_single_arguments(remote_and_clone: tuple[Path, Path]) -> None:
+    _, repo = remote_and_clone
+    included: Final = ("litellm/nested/example name.py", "litellm/nested/café.py")
+    excluded: Final = "litellm/enterprise/nested/excluded file.py"
+    _git(repo, "config", "core.quotePath", "true")
+    for name in (*included, excluded):
+        path: Final = repo / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text("value = 2\n")
+    _git(repo, "add", "litellm")
+
+    checked: Final = _make(repo, "lint-format-check-changed", "BASE_REF=origin/release_branch", r"UV_RUN=printf '%s\n'")
+
+    assert checked.returncode == 0, checked.stdout + checked.stderr
+    assert set(checked.stdout.splitlines()) == {"ruff", "format", "--check", "--exclude", "/enterprise/", *included}
+
+
 def _freshness(repo: Path, *args: str) -> subprocess.CompletedProcess[str]:
     return subprocess.run(
         [
