@@ -800,6 +800,30 @@ def batch_embed_contents_chunks(items: Sequence[_Item]) -> tuple[Sequence[_Item]
     )
 
 
+class _ReplyEmbedding(LiteLLMBaseModel):
+    model_config = ConfigDict(frozen=True)
+
+    values: tuple[float, ...]
+
+
+class _BatchEmbedContentsReply(LiteLLMBaseModel):
+    model_config = ConfigDict(frozen=True)
+
+    embeddings: tuple[_ReplyEmbedding, ...]
+
+
+def checked_batch_embed_contents_reply(reply: object, request_count: int) -> object:
+    try:
+        embeddings: Final = _BatchEmbedContentsReply.model_validate(reply).embeddings
+    except ValidationError as error:
+        raise ValueError(f"Vertex batchEmbedContents reply is malformed: {_validation_error_summary(error)}") from error
+    if len(embeddings) != request_count:
+        raise ValueError(
+            f"Vertex batchEmbedContents reply has {len(embeddings)} embeddings for {request_count} requests"
+        )
+    return reply
+
+
 def transform_openai_input_gemini_embed_content_requests(
     input: GeminiEmbeddingInput,
     model: str,
