@@ -9,8 +9,9 @@ from typing import Final
 import pytest
 from litellm_proxy_extras.migration_data_checks import MIGRATION_DATA_CHECK_TIMEOUT_ENV_VAR
 from litellm_proxy_extras.migration_lock import MIGRATION_LOCK_KEY
-from litellm_proxy_extras.request_log_indexes import REQUEST_LOG_INDEXES
+from litellm_proxy_extras.request_log_indexes import REQUEST_LOG_INDEXES, ensure_request_log_indexes
 from litellm_proxy_extras.utils import INDEX_REPAIR_ADVISORY_LOCK_KEY, ProxyExtrasDBManager, _InvalidIndex
+from typing_extensions import override
 
 psycopg = pytest.importorskip("psycopg")
 
@@ -280,6 +281,52 @@ def test_a_cancelled_in_place_rebuild_keeps_the_invalid_index_for_the_next_build
     )
 
     assert ProxyExtrasDBManager.build_request_log_indexes() is True
+    assert _index_validity(scratch_schema).get(CALL_ID_INDEX.name) is True
+
+
+class _PostgresElevenInfo(psycopg.ConnectionInfo):
+    @property
+    @override
+    def server_version(self) -> int:
+        return 110016
+
+
+class _PostgresElevenConnection(psycopg.Connection[tuple[object, ...]]):
+    """A server older than PostgreSQL 12, which rejects REINDEX CONCURRENTLY as a syntax error."""
+
+    @property
+    @override
+    def info(self) -> psycopg.ConnectionInfo:
+        return _PostgresElevenInfo(self.pgconn)
+
+    @override
+    def execute(
+        self,
+        query: psycopg.abc.Query,
+        params: psycopg.abc.Params | None = None,
+        *,
+        prepare: bool | None = None,
+        binary: bool = False,
+    ) -> psycopg.Cursor[tuple[object, ...]]:
+        text: Final = query.as_string(self) if isinstance(query, psycopg.sql.Composable) else str(query)
+        if text.startswith("REINDEX") and "CONCURRENTLY" in text:
+            raise psycopg.errors.SyntaxError('syntax error at or near "CONCURRENTLY"')
+        return super().execute(query, params, prepare=prepare, binary=binary)
+
+
+def _connect_to_postgres_eleven(database_url: str) -> psycopg.Connection[tuple[object, ...]]:
+    return _PostgresElevenConnection.connect(database_url, autocommit=True)
+
+
+@requires_db
+def test_the_background_build_rebuilds_an_invalid_index_on_a_server_older_than_postgres_12(
+    scratch_schema: str,
+) -> None:
+    with psycopg.connect(_base_url(), autocommit=True) as conn:
+        conn.execute(f'CREATE TABLE "{scratch_schema}"."LiteLLM_SpendLogs" ({SPEND_LOGS_COLUMNS})')
+    _leave_invalid_index(scratch_schema, "LiteLLM_SpendLogs", CALL_ID_INDEX.name, "litellm_call_id")
+
+    assert ensure_request_log_indexes(_base_url(), scratch_schema, connect=_connect_to_postgres_eleven) is True
     assert _index_validity(scratch_schema).get(CALL_ID_INDEX.name) is True
 
 
