@@ -998,6 +998,98 @@ async fn a_providers_refusal_is_answered_with_its_own_status_and_error_type(
     );
 }
 
+const TOO_LONG: &str = "prompt is too long: 210000 tokens > 200000 maximum";
+const BLOCKED: &str = "Output blocked by content filtering policy";
+const ANSWER: &str = "event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"hello\"}}\n\nevent: message_stop\ndata: {\"type\":\"message_stop\"}\n\n";
+
+/// How the provider refuses a call.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Refusal {
+    Answer,
+    AnswerToAStream,
+    EventBeforeContent,
+}
+
+/// The model a call for `primary` is answered by, `None` when it is not answered, once the
+/// provider refuses `primary` with `message`.
+async fn answered_by(refusal: Refusal, message: &str) -> Option<String> {
+    let upstream = MockServer::start().await;
+    let error = |error_type: &str| json!({"type": "error", "error": {"type": error_type, "message": message}});
+    let refused = if refusal == Refusal::EventBeforeContent {
+        ResponseTemplate::new(200).set_body_raw(
+            format!("event: error\ndata: {}\n\n", error("api_error")),
+            "text/event-stream",
+        )
+    } else {
+        ResponseTemplate::new(400).set_body_json(error("invalid_request_error"))
+    };
+    let streamed = refusal != Refusal::Answer;
+    let answer = if streamed {
+        ResponseTemplate::new(200).set_body_raw(ANSWER, "text/event-stream")
+    } else {
+        ResponseTemplate::new(200).set_body_json(json!({
+            "id": "msg_1", "type": "message", "role": "assistant", "model": "test-model",
+            "content": [{"type": "text", "text": "hello"}], "stop_reason": "end_turn",
+            "stop_sequence": null, "usage": {"input_tokens": 1, "output_tokens": 1},
+        }))
+    };
+    Mock::given(method("POST"))
+        .and(path("/primary/v1/messages"))
+        .respond_with(refused)
+        .mount(&upstream)
+        .await;
+    Mock::given(method("POST"))
+        .respond_with(answer)
+        .with_priority(10)
+        .mount(&upstream)
+        .await;
+    let models: Vec<_> = ["primary", "larger", "lenient"]
+        .map(|name| {
+            json!({"model_name": name, "litellm_params": {
+                "model": format!("anthropic/{name}-model"), "api_key": "test-key",
+                "api_base": format!("{}/{name}", upstream.uri()),
+            }})
+        })
+        .into();
+    let app = support::app_with_models(
+        json!(models),
+        json!({
+            "num_retries": 0,
+            "context_window_fallbacks": [{"primary": ["larger"]}],
+            "content_policy_fallbacks": [{"primary": ["lenient"]}],
+        }),
+    );
+
+    let response = support::post(
+        app,
+        "/v1/messages",
+        json!({"model": "primary", "messages": [{"role": "user", "content": "hi"}],
+            "max_tokens": 16, "stream": streamed}),
+    )
+    .await;
+
+    let body = to_bytes(response.into_body(), 64 * 1024).await.unwrap();
+    if !std::str::from_utf8(&body).unwrap().contains("hello") {
+        return None;
+    }
+    let last = upstream.received_requests().await.unwrap().pop()?;
+    last.url.path().split('/').nth(1).map(str::to_owned)
+}
+
+#[rstest]
+#[case::the_prompt_is_too_long(TOO_LONG, Some("larger"))]
+#[case::the_content_is_refused(BLOCKED, Some("lenient"))]
+#[case::the_request_is_invalid("max_tokens: must be positive", None)]
+#[tokio::test]
+async fn a_refusal_falls_back_to_the_models_configured_for_its_cause(
+    #[values(Refusal::Answer, Refusal::AnswerToAStream, Refusal::EventBeforeContent)]
+    refusal: Refusal,
+    #[case] message: &str,
+    #[case] expected: Option<&str>,
+) {
+    assert_eq!(answered_by(refusal, message).await.as_deref(), expected);
+}
+
 #[rstest]
 #[tokio::test]
 async fn hosted_provider_failure_preserves_status_body_and_request_id() {
