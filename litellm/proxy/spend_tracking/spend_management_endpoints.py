@@ -25,7 +25,7 @@ from typing import (
 import fastapi
 from fastapi import APIRouter, Depends, HTTPException, Request, Response, status
 from fastapi.routing import APIRoute
-from pydantic import TypeAdapter
+from pydantic import BaseModel, TypeAdapter
 from starlette.routing import Match
 from starlette.types import Scope
 from typing_extensions import ReadOnly, TypedDict, assert_never
@@ -43,6 +43,7 @@ from litellm.litellm_core_utils.classifier_logging import classifier_audit_field
 from litellm.litellm_core_utils.core_helpers import as_str_mapping, float_of, require_get, sum_of
 from litellm.proxy._types import *
 from litellm.proxy._types import ProviderBudgetResponse, ProviderBudgetResponseObject
+from litellm.proxy.route_metadata import RouteCategory, route_category
 from litellm.proxy.auth.auth_checks import get_key_object
 from litellm.proxy.auth.authorization import (
     AllRows,
@@ -4720,6 +4721,64 @@ async def ui_get_spend_by_tags(
         )
 
     return {"spend_per_tag": ui_tags}
+
+
+class SessionSpendResponse(BaseModel):
+    session_id: str
+    total_spend: float
+    source: Literal["redis", "database"]
+
+
+@router.get(
+    "/spend/session",
+    openapi_extra=route_category(RouteCategory.CALLER_KEY),
+    tags=["Budget & Spend Tracking"],
+    dependencies=[Depends(user_api_key_auth)],
+    response_model=SessionSpendResponse,
+)
+async def get_session_spend_total(
+    session_id: str = fastapi.Query(
+        description="The client session id (e.g. x-claude-code-session-id / x-litellm-session-id)",
+    ),
+    user_api_key_dict: UserAPIKeyAuth = Depends(user_api_key_auth),
+) -> SessionSpendResponse:
+    """
+    Return the total spend for any caller session (auto-routed or direct).
+
+    Accessible to any virtual key (including ``llm_api``-only keys) and scoped
+    strictly to the caller's ``user_id`` (so totals survive key rotation for the
+    same user) or ``api_key`` when no ``user_id`` is attached. Reads the fast
+    Redis counter first and falls back to an exact-match indexed aggregate over
+    ``LiteLLM_SpendLogs`` when the cache has expired.
+    """
+    from litellm.proxy.proxy_server import prisma_client, proxy_logging_obj
+
+    api_key: Final = user_api_key_dict.api_key
+    user_id: Final = user_api_key_dict.user_id
+    if not api_key and not user_id:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=f"Session {session_id!r} has no spend record, because the caller has no key or user identity",
+        )
+
+    result: Final = await proxy_logging_obj.session_spend_totals.read_with_source(
+        api_key=api_key,
+        session_id=session_id,
+        user_id=user_id,
+        prisma_client=prisma_client,
+    )
+    if result is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=f"No spend recorded for session {session_id!r} under this caller",
+        )
+
+    total_spend, source = result
+    return SessionSpendResponse(
+        session_id=session_id,
+        total_spend=total_spend,
+        source="redis" if source == "redis" else "database",
+    )
 
 
 @router.get(

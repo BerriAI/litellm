@@ -1105,7 +1105,12 @@ class DBSpendUpdateWriter:
                 prisma_client=prisma_client,
                 spend_logs_kept=keep_spend_logs,
             )
-            await self._record_session_spend(hashed_token, billable_cost or 0.0, request_fields)
+            await self._record_session_spend(
+                hashed_token,
+                billable_cost or 0.0,
+                request_fields,
+                user_id=user_id if isinstance(user_id, str) and user_id else None,
+            )
             if keep_spend_logs:
                 await self._enqueue_tool_usage_transaction(
                     payload=payload,
@@ -1179,7 +1184,13 @@ class DBSpendUpdateWriter:
         await self._enqueue_autorouter_turn_transaction(
             payload=payload, prisma_client=prisma_client, spend_logs_kept=spend_logs_kept
         )
-        await self._record_session_spend(hashed_token, billable_cost, _SPEND_METADATA_ADAPTER.validate_python(kwargs))
+        payload_user: Final = payload.get("user")
+        await self._record_session_spend(
+            hashed_token,
+            billable_cost,
+            _SPEND_METADATA_ADAPTER.validate_python(kwargs),
+            user_id=payload_user if isinstance(payload_user, str) and payload_user else None,
+        )
         if spend_logs_kept:
             await self._enqueue_tool_usage_transaction(  # pyright: ignore[reportUnknownMemberType]  # the step takes the untyped kwargs dict
                 payload=payload,
@@ -1193,7 +1204,12 @@ class DBSpendUpdateWriter:
         )
 
     async def _record_session_spend(
-        self, api_key: str | None, spend: float, request_fields: Mapping[str, object]
+        self,
+        api_key: str | None,
+        spend: float,
+        request_fields: Mapping[str, object],
+        *,
+        user_id: str | None = None,
     ) -> None:
         from litellm.proxy.spend_tracking.spend_tracking_utils import caller_session_for_accounting
 
@@ -1203,7 +1219,7 @@ class DBSpendUpdateWriter:
         session_id: Final = caller_session_for_accounting(request_fields)
         if session_id is None:
             return
-        await totals.record(api_key=api_key, session_id=session_id, spend=spend)
+        await totals.record(api_key=api_key, session_id=session_id, spend=spend, user_id=user_id)
 
     async def _record_spend_log(
         self,

@@ -1125,7 +1125,16 @@ async def get_auto_router_session(
         raise HTTPException(
             status_code=404, detail=f"No auto-routed turns recorded for session {session_id!r} under this key"
         )
-    total: Final = await proxy_logging_obj.session_spend_totals.read(api_key, session_id) if api_key else None
+    total: Final = (
+        await proxy_logging_obj.session_spend_totals.read(
+            api_key,
+            session_id,
+            user_id=user_api_key_dict.user_id,
+            prisma_client=prisma_client,
+        )
+        if api_key or user_api_key_dict.user_id
+        else None
+    )
     saved_spend, baseline_spend = _savings_cohort(row.turns, row.savings_estimated_turns, row.spend, row.saved_spend)
     _, estimated_baseline_spend = _savings_cohort(
         row.turns, row.savings_estimated_turns, row.savings_estimated_actual_spend, row.savings_estimated_saved_spend
