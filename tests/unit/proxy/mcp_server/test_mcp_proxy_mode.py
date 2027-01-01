@@ -21,6 +21,7 @@ from litellm.proxy.mcp_server import server
 from litellm.proxy.mcp_server.mcp_context import _mcp_proxy_mode
 from litellm.proxy.mcp_server.mcp_server_manager import ListedToolsCaller
 from litellm.proxy.mcp_server.tool_search import (
+    _tool_argument_validation_error,
     handle_mcp_proxy_tool,
     mcp_proxy_tool_id,
     with_mcp_proxy_identity,
@@ -202,6 +203,8 @@ async def test_proxy_schema_and_call_resolve_tool_id_without_waiting_on_unrelate
     """get_tool_schema and call_tool only need the server that owns tool_id. A sibling server whose
     tools/list never answers, and whose session is slow to tear down once cancelled, must not hold up a
     tool on a server that already listed, and cancelling that sibling is not an error."""
+    if meta_tool == "call_tool":
+        assert await _tool_argument_validation_error({"type": "object"}, {}, timeout_seconds=90.0) is None
     manager = mcp_operations.global_mcp_server_manager
     fast = MCPServer(server_id="proxy-fast", name="proxy-fast", transport=MCPTransport.http, url="http://fast")
     slow = MCPServer(server_id="proxy-slow", name="proxy-slow", transport=MCPTransport.http, url="http://slow")
