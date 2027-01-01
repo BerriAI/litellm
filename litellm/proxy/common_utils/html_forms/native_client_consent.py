@@ -26,7 +26,7 @@ def render_native_client_consent_page(
         f"<p>You're signed in as <strong>{escape(user_id)}</strong>. Choose the team to use in Moyai.</p>"
         if team_choice_only
         else f"<p>A command-line client at <code>{escape(client_origin)}</code> wants to call LiteLLM as <strong>{escape(user_id)}</strong>.</p>\n"
-        f"<p>Approving issues it a personal credential that expires within {CLI_JWT_EXPIRATION_HOURS} hours. <code>lite logout</code> stops it from being renewed. Only approve if you started this sign-in yourself.</p>"
+        f"<p>Approving issues it a personal credential that expires within {CLI_JWT_EXPIRATION_HOURS} hours. <code>lite logout</code> stops it from being renewed. Only approve if you started this sign-in, yourself or through an agent you are running.</p>"
     )
     actions: Final = (
         '<button type="submit" class="approve">Continue</button>'

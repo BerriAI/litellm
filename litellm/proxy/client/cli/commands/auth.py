@@ -70,6 +70,7 @@ from .claude_settings import (
 )
 from .config import pkce_default
 from .pkce_login import (
+    LOGIN_TIMEOUT_SECONDS,
     Http,
     PkceFailure,
     RevocationUnavailable,
@@ -1025,14 +1026,14 @@ def _locked_credentials() -> Generator[None, None, None]:
 
 
 @_locked_credentials()
-def _replace_stored_token(record: CliTokenData, http: Http, vault: SecretVault) -> tuple[SecretSave, bool]:
+def replace_stored_token(record: CliTokenData, http: Http, vault: SecretVault) -> tuple[SecretSave, bool]:
     previous: Final = _credentials_to_revoke(vault)
     stored: Final = save_token(record, vault=vault)
     saved: Final = _later_commands_get(record, stored, vault)
     if isinstance(stored, CredentialNotSaved):
         return stored, saved
     for login in previous:
-        _revoke_the_replaced_login(login, http, click.echo)
+        _revoke_the_replaced_login(login, http, _warn)
     return stored, saved
 
 
@@ -1071,7 +1072,7 @@ def _pkce_login(
     if isinstance(credential, PkceFailure):
         raise click.ClickException(f"Authentication failed: {credential.reason}")
     record: Final = pkce_token_record(base_url, credential)
-    stored, saved = _replace_stored_token(record, http, vault)
+    stored, saved = replace_stored_token(record, http, vault)
     if team:
         click.echo(f"Requested team '{team}'. This login is for team ID '{credential.team_id}'.")
     _finish_login(base_url, record, config_claude, stored, saved=saved, renews=True, guided=guided, vault=vault)
@@ -1180,7 +1181,7 @@ def login(ctx: click.Context, config_claude: bool, pkce: bool | None, team: str 
             "jwt_token": "",
             "timestamp": time.time(),
         }
-        stored, saved = _replace_stored_token(record, requests.Session(), vault)
+        stored, saved = replace_stored_token(record, requests.Session(), vault)
         _finish_login(base_url, record, config_claude, stored, saved=saved, renews=False, guided=guided, vault=vault)
 
     except KeyboardInterrupt:
@@ -1349,7 +1350,11 @@ def whoami(ctx: click.Context):
     token_data: Final = load_token(vault=vault)
 
     if not token_data:
-        click.echo("Not authenticated. Run 'lite login' to authenticate.")
+        click.echo(
+            "Not authenticated. Run the command you need, such as 'lite keys generate', and lite opens your browser "
+            f"to sign in and waits up to {LOGIN_TIMEOUT_SECONDS // 60} minutes for you to approve it. "
+            "To sign in first from a terminal, run 'lite login --pkce', or 'lite login' where no browser can open."
+        )
         return
 
     key_readable: Final = token_data.get("key") is not None
