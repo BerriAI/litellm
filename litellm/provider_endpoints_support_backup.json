@@ -3479,7 +3479,7 @@
         "search": false,
         "moderations": false,
         "realtime": true,
-        "video_generations": false,
+        "video_generations": true,
         "batches": false,
         "messages": true,
         "interactions": true,
