@@ -2873,19 +2873,30 @@ def test_persist_completed_response_to_cache_skips_a_response_without_output(mon
 
 
 @pytest.mark.parametrize(
-    "answered_tools, stored",
-    [pytest.param([], False, id="search dropped"), pytest.param([{"type": "web_search"}], True, id="search kept")],
+    "model, requested_type, answered_tools, stored",
+    [
+        pytest.param("bedrock-group", "web_search", [], False, id="search dropped"),
+        pytest.param("bedrock-group", "web_search", [{"type": "web_search"}], True, id="search kept"),
+        pytest.param("bedrock/global.openai.gpt-5.6-sol", "web_search", [], False, id="search the region dropped"),
+        pytest.param(
+            "bedrock/global.openai.gpt-5.6-sol", "web_search_preview", [], True, id="preview search never forwarded"
+        ),
+    ],
 )
 def test_stream_answered_without_the_web_search_drop_params_dropped_is_never_cached(
-    monkeypatch: pytest.MonkeyPatch, answered_tools: list[dict[str, object]], stored: bool
+    monkeypatch: pytest.MonkeyPatch,
+    model: str,
+    requested_type: str,
+    answered_tools: list[dict[str, object]],
+    stored: bool,
 ):
     from litellm.caching.caching import Cache
     from litellm.caching.caching_handler import LLMCachingHandler
 
     request_kwargs: Final[dict[str, object]] = {
-        "model": "bedrock-group",
+        "model": model,
         "input": "search question",
-        "tools": [{"type": "web_search"}],
+        "tools": [{"type": requested_type}],
         "drop_params": True,
         "stream": True,
     }
@@ -2919,7 +2930,9 @@ def test_stream_answered_without_the_web_search_drop_params_dropped_is_never_cac
 
     iterator._persist_completed_response_to_cache(is_async=False)
 
-    assert (cache.get_cache(**request_kwargs) is not None) is stored, f"answered={answered_tools}"
+    assert (cache.get_cache(**request_kwargs) is not None) is stored, (
+        f"model={model} requested={requested_type} answered={answered_tools}"
+    )
 
 
 def test_persist_completed_response_to_cache_survives_an_unserializable_response(monkeypatch):
