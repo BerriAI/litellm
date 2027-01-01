@@ -5849,6 +5849,19 @@ def _directly_enabled_guardrail_names(data: Mapping[str, object]) -> frozenset[s
     )
 
 
+def directly_enabled_guardrails(
+    user_api_key_dict: UserAPIKeyAuth, request_guardrails: Sequence[object] = ()
+) -> frozenset[str]:
+    """Guardrails the key, team, project, or request enables by name, for a caller whose request bucket already
+    holds the guardrails policies added and so can no longer tell the two apart."""
+    auth_buckets: Final = ("metadata", "team_metadata", "project_metadata")
+    sources: Final[tuple[object, ...]] = (
+        *(getattr(user_api_key_dict, field, None) for field in auth_buckets),
+        {"guardrails": list(request_guardrails)},
+    )
+    return frozenset(itertools.chain.from_iterable(_guardrail_names(source) for source in sources))
+
+
 def add_guardrails_from_auth_metadata(
     user_api_key_dict: UserAPIKeyAuth,
     data: dict[str, object],  # mutable-ok: writes guardrails into the live request dict, same contract as helpers
