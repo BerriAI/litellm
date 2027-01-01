@@ -6654,7 +6654,6 @@ def embedding(
         cast(object, kwargs["drop_params"]) if "drop_params" in kwargs else None  # cast-ok: untyped request kwargs
     )
     drop_unsupported_params: Final = litellm.drop_params is True or normalize_drop_params(drop_params_kwarg) is True
-    shared_session: Final = kwargs.get("shared_session", None)
     max_retries: Final = kwargs.get("max_retries", None)
     litellm_logging_obj: Final[LiteLLMLoggingObj] = kwargs.get("litellm_logging_obj")
     mock_response: Final[list[float] | None] = kwargs.get("mock_response", None)
@@ -6701,6 +6700,9 @@ def embedding(
         api_base=api_base,
         api_key=api_key,
         litellm_params=GenericLiteLLMParams(**request_kwargs),
+    )
+    shared_session: Final[ClientSession | None] = (
+        None if custom_llm_provider in _PROVIDERS_WITHOUT_SHARED_SESSION else kwargs.get("shared_session")
     )
 
     if dynamic_api_key is not None:
@@ -6799,6 +6801,7 @@ def embedding(
                 optional_params=optional_params,
                 client=client,
                 aembedding=aembedding,
+                shared_session=shared_session,
                 litellm_params=litellm_params_dict,
                 headers=None if custom_llm_provider == "github_copilot" else headers or {},
             )
@@ -6901,6 +6904,7 @@ def embedding(
                 optional_params=optional_params,
                 client=client,
                 aembedding=aembedding,
+                shared_session=shared_session,
                 litellm_params=litellm_params_dict,
                 headers=headers or {},
             )
@@ -6917,6 +6921,7 @@ def embedding(
                 optional_params=optional_params,
                 client=client,
                 aembedding=aembedding,
+                shared_session=shared_session,
                 litellm_params=litellm_params_dict,
                 headers=headers,
             )
@@ -6962,6 +6967,7 @@ def embedding(
                 optional_params=optional_params,
                 client=client,
                 aembedding=aembedding,
+                shared_session=shared_session,
                 litellm_params=litellm_params_dict,
                 headers=headers,
             )
@@ -6986,6 +6992,7 @@ def embedding(
                 optional_params=optional_params,
                 client=client,
                 aembedding=aembedding,
+                shared_session=shared_session,
                 litellm_params=litellm_params_dict,
                 headers=headers,
             )
@@ -7030,6 +7037,7 @@ def embedding(
                 optional_params=optional_params,
                 client=client,
                 aembedding=aembedding,
+                shared_session=shared_session,
                 litellm_params=litellm_params_dict,
                 headers=headers,
             )
@@ -7060,6 +7068,7 @@ def embedding(
                 optional_params=optional_params,
                 client=client,
                 aembedding=aembedding,
+                shared_session=shared_session,
                 litellm_params=litellm_params_dict,
                 headers=headers,
             )
@@ -7116,6 +7125,7 @@ def embedding(
                 optional_params=optional_params,
                 client=client,
                 aembedding=aembedding,
+                shared_session=shared_session,
                 litellm_params={},
             )
         elif custom_llm_provider == "gemini":
@@ -7389,6 +7399,7 @@ def embedding(
                 optional_params=optional_params,
                 client=client,
                 aembedding=aembedding,
+                shared_session=shared_session,
                 litellm_params={},
             )
         elif custom_llm_provider == "voyage" or custom_llm_provider == "infinity":
@@ -7404,6 +7415,7 @@ def embedding(
                 optional_params=optional_params,
                 client=client,
                 aembedding=aembedding,
+                shared_session=shared_session,
                 litellm_params={},
             )
         elif custom_llm_provider == "watsonx":
@@ -7430,6 +7442,7 @@ def embedding(
                 litellm_params={},
                 client=client,
                 aembedding=aembedding,
+                shared_session=shared_session,
             )
         elif custom_llm_provider == "xinference":
             api_key = (
@@ -7462,6 +7475,7 @@ def embedding(
                 litellm_params={},
                 client=client,
                 aembedding=aembedding,
+                shared_session=shared_session,
             )
         elif custom_llm_provider == "azure_ai":
             from litellm.llms.azure_ai.common_utils import get_azure_ai_entra_token
@@ -7519,6 +7533,7 @@ def embedding(
                 litellm_params={},
                 client=client,
                 aembedding=aembedding,
+                shared_session=shared_session,
             )
         elif custom_llm_provider == "volcengine":
             volcengine_key: Final = (
@@ -7545,6 +7560,7 @@ def embedding(
                 api_key=volcengine_key,
                 client=client,
                 aembedding=aembedding,
+                shared_session=shared_session,
                 headers=headers,
             )
         elif custom_llm_provider in ("dashscope", "qwencloud", "qwen_ai_platform"):
@@ -7576,6 +7592,7 @@ def embedding(
                 api_key=dashscope_key,
                 client=client,
                 aembedding=aembedding,
+                shared_session=shared_session,
                 headers=headers,
             )
         elif custom_llm_provider == "ovhcloud":
@@ -7598,6 +7615,7 @@ def embedding(
                 optional_params=optional_params,
                 client=client,
                 aembedding=aembedding,
+                shared_session=shared_session,
                 litellm_params={},
             )
         elif custom_llm_provider == "cometapi":
@@ -7617,6 +7635,7 @@ def embedding(
                 optional_params=optional_params,
                 client=client,
                 aembedding=aembedding,
+                shared_session=shared_session,
                 litellm_params={},
             )
         elif custom_llm_provider in litellm._custom_providers:
@@ -7653,6 +7672,7 @@ def embedding(
                 optional_params=optional_params,
                 client=client,
                 aembedding=aembedding,
+                shared_session=shared_session,
                 litellm_params={},
             )
         elif custom_llm_provider == "gigachat":
@@ -7675,6 +7695,7 @@ def embedding(
                 optional_params=optional_params,
                 client=client,
                 aembedding=aembedding,
+                shared_session=shared_session,
                 litellm_params={
                     "ssl_verify": kwargs.get("ssl_verify", None),
                     "gigachat_access_token": kwargs.get("gigachat_access_token"),
@@ -7695,6 +7716,7 @@ def embedding(
                 optional_params=optional_params,
                 client=client,
                 aembedding=aembedding,
+                shared_session=shared_session,
                 litellm_params={},
             )
         else:

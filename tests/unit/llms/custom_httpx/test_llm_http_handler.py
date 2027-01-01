@@ -1,20 +1,23 @@
 import asyncio
 import base64
+import gc
 import hashlib
 import inspect
 import json
 import logging
 import threading
 import time
+import weakref
 from collections.abc import AsyncIterator, Awaitable, Callable, Mapping, Sequence
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from datetime import datetime
 from itertools import chain
 from types import MappingProxyType
-from typing import Final, Literal, TypeAlias
+from typing import Final, Literal, NoReturn, TypeAlias
 from unittest.mock import AsyncMock, Mock, patch
 
+import aiohttp
 import httpcore
 import httpx
 import pytest
@@ -25,7 +28,8 @@ from pydantic import TypeAdapter
 
 import litellm
 from litellm._logging import verbose_logger
-from litellm.constants import MAX_IMAGE_FAN_OUT_REQUESTS
+from litellm.caching.evicted_client_closer import EvictedClientCloser
+from litellm.constants import AIOHTTP_KEEPALIVE_TIMEOUT, MAX_IMAGE_FAN_OUT_REQUESTS
 from litellm.images.fan_out import merge_image_responses
 from litellm.integrations.code_interpreter_interception.handler import (
     LITELLM_CODE_EXECUTION_TOOL_NAME,
@@ -55,13 +59,13 @@ from litellm.llms.base_llm.search.transformation import BaseSearchConfig, Search
 from litellm.llms.base_llm.text_to_speech.transformation import BaseTextToSpeechConfig
 from litellm.llms.bedrock.base_aws_llm import SignsRequestsWithAWS
 from litellm.llms.bedrock.files.transformation import BedrockFilesConfig
-from litellm.llms.s3_vectors.vector_stores.transformation import S3VectorsVectorStoreConfig
 from litellm.llms.bedrock.messages.invoke_transformations.anthropic_claude_transformation import (
     AmazonAnthropicClaudeMessagesConfig,
 )
 from litellm.llms.brave.search.transformation import BraveSearchConfig
 from litellm.llms.chatgpt.authenticator import Authenticator as ChatGPTAuthenticator
 from litellm.llms.chatgpt.responses.transformation import ChatGPTResponsesAPIConfig
+from litellm.llms.custom_httpx import http_handler
 from litellm.llms.custom_httpx.http_handler import AsyncHTTPHandler, HTTPHandler, MaskedHTTPStatusError
 from litellm.llms.custom_httpx.llm_http_handler import (
     BaseLLMHTTPHandler,
@@ -73,12 +77,15 @@ from litellm.llms.custom_httpx.llm_http_handler import (
 )
 from litellm.llms.gemini.image_edit.transformation import GeminiImageEditConfig
 from litellm.llms.gemini.image_generation.transformation import GoogleImageGenConfig
+from litellm.llms.hosted_vllm.embedding.transformation import HostedVLLMEmbeddingConfig
+from litellm.llms.langgraph.chat.transformation import LangGraphConfig
 from litellm.llms.minimax.videos.transformation import MinimaxVideoConfig
 from litellm.llms.mistral.files.transformation import MistralFilesConfig
 from litellm.llms.openai.evals.transformation import OpenAIEvalsConfig
 from litellm.llms.openai.vector_store_files.transformation import OpenAIVectorStoreFilesConfig
 from litellm.llms.openai.vector_stores.transformation import OpenAIVectorStoreConfig
 from litellm.llms.openai.videos.transformation import OpenAIVideoConfig
+from litellm.llms.s3_vectors.vector_stores.transformation import S3VectorsVectorStoreConfig
 from litellm.llms.tinyfish.search.transformation import TinyfishSearchConfig
 from litellm.llms.vertex_ai.image_edit.vertex_gemini_transformation import VertexAIGeminiImageEditConfig
 from litellm.responses.streaming_iterator import (
@@ -5672,6 +5679,130 @@ def _streaming_logging_obj():
         model="stub-model", user="", optional_params={}, litellm_params={}, custom_llm_provider="openai"
     )
     return logging_obj
+
+
+class _OfflineConnector(aiohttp.TCPConnector):
+    async def connect(self, req: object, traces: object, timeout: object) -> NoReturn:
+        raise AssertionError("The request used the default connector instead of the caller's session")
+
+
+@pytest.fixture
+async def refusing_shared_session(monkeypatch: pytest.MonkeyPatch) -> AsyncIterator[aiohttp.ClientSession]:
+    async def refuse_request(session: object, context: object, params: object) -> NoReturn:
+        raise aiohttp.ClientConnectionError("request reached the caller's session")
+
+    trace: Final = aiohttp.TraceConfig()
+    trace.on_request_start.append(refuse_request)
+    monkeypatch.setattr(http_handler, "TCPConnector", _OfflineConnector)
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", False)
+    monkeypatch.setattr(litellm, "in_memory_llm_clients_cache", litellm.LLMClientCache())
+    connector: Final = aiohttp.TCPConnector(keepalive_timeout=AIOHTTP_KEEPALIVE_TIMEOUT)
+    async with aiohttp.ClientSession(connector=connector, trace_configs=[trace]) as session:
+        yield session
+
+
+async def test_async_streaming_does_not_close_the_shared_session_on_cache_eviction(
+    monkeypatch: pytest.MonkeyPatch, refusing_shared_session: aiohttp.ClientSession
+) -> None:
+    cache: Final = litellm.LLMClientCache(
+        max_size_in_memory=1,
+        evicted_client_closer=EvictedClientCloser(grace_seconds=0),
+    )
+    monkeypatch.setattr(litellm, "in_memory_llm_clients_cache", cache)
+
+    with pytest.raises(BaseLLMException, match="request reached the caller's session"):
+        await BaseLLMHTTPHandler().completion(
+            model="test-model",
+            messages=[{"role": "user", "content": "hi"}],
+            api_base="https://example.invalid/v1",
+            custom_llm_provider="hosted_vllm",
+            api_key="<API_KEY>",
+            model_response=ModelResponse(),
+            encoding=None,
+            logging_obj=_streaming_logging_obj(),
+            optional_params={},
+            timeout=1.0,
+            litellm_params={},
+            acompletion=True,
+            stream=True,
+            shared_session=refusing_shared_session,
+        )
+
+    (handler,) = (entry for entry in cache.cache_dict.values() if isinstance(entry, AsyncHTTPHandler))
+    handler_ref: Final = weakref.ref(handler)
+    http_client: Final = handler.client
+    cache.set_cache("replacement", object())
+    await asyncio.sleep(0)
+    assert http_client.is_closed
+
+    del http_client, handler
+    gc.collect()
+    await asyncio.sleep(0)
+
+    assert handler_ref() is None
+    assert not refusing_shared_session.closed
+
+
+@pytest.mark.parametrize("custom_wrapper", [False, True], ids=["stream-helper", "custom-wrapper"])
+async def test_async_stream_handlers_send_the_request_on_the_shared_session(
+    refusing_shared_session: aiohttp.ClientSession, custom_wrapper: bool
+) -> None:
+    handler: Final = BaseLLMHTTPHandler()
+    send: Final = handler.acompletion_stream_function if custom_wrapper else handler.make_async_call_stream_helper
+    with pytest.raises((BaseLLMException, httpx.NetworkError), match="request reached the caller's session"):
+        await send(
+            model="test-model",
+            custom_llm_provider="langgraph" if custom_wrapper else "openai",
+            provider_config=LangGraphConfig() if custom_wrapper else litellm.OpenAIGPTConfig(),
+            api_base="https://example.invalid/v1/chat/completions",
+            headers={},
+            data={},
+            messages=[],
+            logging_obj=_streaming_logging_obj(),
+            timeout=1.0,
+            litellm_params={},
+            optional_params={},
+            shared_session=refusing_shared_session,
+        )
+
+
+@pytest.mark.parametrize("direct", [False, True], ids=["embedding", "aembedding"])
+async def test_async_embedding_sends_the_request_on_the_shared_session(
+    refusing_shared_session: aiohttp.ClientSession, direct: bool
+) -> None:
+    handler: Final = BaseLLMHTTPHandler()
+    call: Final = (
+        handler.aembedding(
+            model="test-model",
+            custom_llm_provider="hosted_vllm",
+            provider_config=HostedVLLMEmbeddingConfig(),
+            request_data={"model": "test-model", "input": ["hi"]},
+            api_base="https://example.invalid/v1/embeddings",
+            headers={},
+            model_response=litellm.EmbeddingResponse(),
+            logging_obj=_streaming_logging_obj(),
+            optional_params={},
+            litellm_params={},
+            shared_session=refusing_shared_session,
+        )
+        if direct
+        else handler.embedding(
+            model="test-model",
+            input=["hi"],
+            timeout=1.0,
+            custom_llm_provider="hosted_vllm",
+            logging_obj=_streaming_logging_obj(),
+            api_base="https://example.invalid/v1",
+            optional_params={},
+            litellm_params={},
+            model_response=litellm.EmbeddingResponse(),
+            aembedding=True,
+            shared_session=refusing_shared_session,
+        )
+    )
+    assert inspect.iscoroutine(call)
+    with pytest.raises(BaseLLMException, match="request reached the caller's session"):
+        await call
 
 
 async def test_completion_streams_after_the_async_transform_request():
