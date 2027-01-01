@@ -1158,3 +1158,178 @@ GPT_5_6_TERRA_TEST_CASE: Final = TranslationTestCase(
         "top_logprobs": 0,
     },
 )
+
+
+GPT_6_3_ASTRA_TEST_CASE: Final = TranslationTestCase(
+    scenario="basic",
+    litellm_endpoint="/v1/responses",
+    litellm_request={**RESPONSES_REQUEST, "model": "openai/gpt-6.3-astra"},
+    expected_provider_endpoint="/responses",
+    expected_provider_headers={"content-type": "application/json", "authorization": "Bearer synthetic-openai-key"},
+    expected_provider_request={**OPENAI_RESPONSES_REQUEST, "model": "gpt-6.3-astra"},
+    mock_provider_response={
+        **OPENAI_RESPONSES_RESPONSE,
+        "access_programs": {"cyber": "standard"},
+        "completed_at": 1797087631,
+        "created_at": 1797087629,
+        "id": "resp_05bec87de5b0078f006b1d618d301c87d18af031a75e51f120",
+        "image": {"context_compression": "disabled"},
+        "input_transformations": [],
+        "model": "gpt-6.3-astra",
+        "output": [
+            {
+                "content": [
+                    {
+                        "annotations": [],
+                        "logprobs": [],
+                        "text": "I’ll read `shop/validation.py` first to see how `validate_quantity` "
+                        "handles zero, negative values, and non-integers.",
+                        "type": "output_text",
+                    }
+                ],
+                "id": "msg_05bec87de5b0078f006b1d618e4bd487d18d04f7aa600bf0f5",
+                "phase": "commentary",
+                "role": "assistant",
+                "status": "completed",
+                "type": "message",
+            },
+            {
+                "arguments": '{"path":"shop/validation.py","start_line":1,"end_line":150}',
+                "call_id": "call_5f9ead31c5ce45a1ae27e3d8f57b6520",
+                "id": "fc_05bec87de5b0078f006b1d618ea8a887d18db04dd692bc395b",
+                "name": "read_file",
+                "status": "completed",
+                "type": "function_call",
+            },
+        ],
+        "top_p": 1.0,
+        "usage": {
+            "input_tokens": 309,
+            "input_tokens_details": {
+                "cache_write_tokens": 0,
+                "cache_write_tokens_details": {"ttl_12h_tokens": 0, "ttl_30m_tokens": 0},
+                "cached_tokens": 0,
+            },
+            "output_tokens": 67,
+            "output_tokens_details": {"reasoning_tokens": 0},
+            "total_tokens": 376,
+        },
+    },
+    expected_litellm_response={
+        **RESPONSES_NATIVE_RESPONSE,
+        "model": "openai/gpt-6.3-astra",
+        "output": [
+            {
+                "id": "msg_05bec87de5b0078f006b1d618e4bd487d18d04f7aa600bf0f5",
+                "content": [
+                    {
+                        "annotations": [],
+                        "text": "I’ll read `shop/validation.py` first to see how `validate_quantity` "
+                        "handles zero, negative values, and non-integers.",
+                        "type": "output_text",
+                        "logprobs": [],
+                    }
+                ],
+                "role": "assistant",
+                "status": "completed",
+                "type": "message",
+                "phase": "commentary",
+            },
+            {
+                "arguments": '{"path":"shop/validation.py","start_line":1,"end_line":150}',
+                "call_id": "call_5f9ead31c5ce45a1ae27e3d8f57b6520",
+                "name": "read_file",
+                "type": "function_call",
+                "id": "fc_05bec87de5b0078f006b1d618ea8a887d18db04dd692bc395b",
+                "namespace": None,
+                "status": "completed",
+            },
+        ],
+        "parallel_tool_calls": True,
+        "temperature": 1.0,
+        "tools": [
+            {
+                "name": "search_files",
+                "parameters": {
+                    "additionalProperties": False,
+                    "properties": {
+                        "paths": {"items": {"type": "string"}, "type": "array"},
+                        "query": {"type": "string"},
+                    },
+                    "required": ["query", "paths"],
+                    "type": "object",
+                },
+                "strict": True,
+                "type": "function",
+                "defer_loading": None,
+                "description": "Search source and test files for a literal term.",
+                "output_schema": None,
+            },
+            {
+                "name": "read_file",
+                "parameters": {
+                    "additionalProperties": False,
+                    "properties": {
+                        "end_line": {"minimum": 1, "type": "integer"},
+                        "path": {"type": "string"},
+                        "start_line": {"minimum": 1, "type": "integer"},
+                    },
+                    "required": ["path", "start_line", "end_line"],
+                    "type": "object",
+                },
+                "strict": True,
+                "type": "function",
+                "defer_loading": None,
+                "description": "Read a range of lines from a project file.",
+                "output_schema": None,
+            },
+        ],
+        "top_p": 1.0,
+        "reasoning": {"context": "all_turns", "effort": "high", "mode": "standard", "summary": None},
+        "text": {"format": {"type": "text"}, "verbosity": "medium"},
+        "truncation": "disabled",
+        "usage": {
+            "input_tokens": 309,
+            "input_tokens_details": {
+                "audio_tokens": None,
+                "cached_tokens": 0,
+                "cached_tokens_details": None,
+                "cache_write_tokens": 0,
+                "cache_write_tokens_details": {"ttl_30m_tokens": 0, "ttl_12h_tokens": 0},
+                "image_tokens": None,
+                "text_tokens": None,
+                "video_tokens": None,
+            },
+            "output_tokens": 67,
+            "output_tokens_details": {"audio_tokens": None, "reasoning_tokens": 0, "text_tokens": None},
+            "total_tokens": 376,
+            "cost": 0.005152,
+        },
+        "store": True,
+        "access_programs": {"cyber": "standard"},
+        "background": False,
+        "billing": {"payer": "developer"},
+        "completed_at": 1797087631,
+        "frequency_penalty": 0.0,
+        "image": {"context_compression": "disabled"},
+        "input_transformations": [],
+        "max_tool_calls": None,
+        "moderation": None,
+        "presence_penalty": 0.0,
+        "prompt_cache_key": None,
+        "prompt_cache_retention": "24h",
+        "safety_identifier": None,
+        "service_tier": "default",
+        "tool_usage": {
+            "image_gen": {
+                "input_tokens": 0,
+                "input_tokens_details": {"image_tokens": 0, "text_tokens": 0},
+                "output_tokens": 0,
+                "output_tokens_details": {"image_tokens": 0, "text_tokens": 0},
+                "total_tokens": 0,
+            },
+            "web_search": {"num_requests": 0},
+        },
+        "top_logprobs": 0,
+    },
+)

@@ -1235,3 +1235,153 @@ GPT_5_6_TERRA_TEST_CASE: Final = TranslationTestCase(
         },
     },
 )
+
+
+GPT_6_3_ASTRA_TEST_CASE: Final = TranslationTestCase(
+    scenario="basic",
+    litellm_endpoint="/v1/chat/completions",
+    litellm_request={**CHAT_COMPLETIONS_REQUEST, "model": "openai/gpt-6.3-astra"},
+    expected_provider_endpoint="/responses",
+    expected_provider_headers={"content-type": "application/json", "authorization": "Bearer synthetic-openai-key"},
+    expected_provider_request={**OPENAI_RESPONSES_REQUEST_FROM_CHAT_COMPLETIONS, "model": "gpt-6.3-astra"},
+    mock_provider_response={
+        **OPENAI_RESPONSES_RESPONSE,
+        "access_programs": {"cyber": "standard"},
+        "completed_at": 1797087626,
+        "created_at": 1797087624,
+        "id": "resp_090cae4d1ab37697006b1d6188a7e487d1b7038555ba31ab71",
+        "image": {"context_compression": "disabled"},
+        "input_transformations": [],
+        "instructions": None,
+        "model": "gpt-6.3-astra",
+        "output": [
+            {
+                "content": [
+                    {
+                        "annotations": [],
+                        "logprobs": [],
+                        "text": "I’ll read `shop/validation.py` first to see how it handles zero, negative "
+                        "values, and non-integers.",
+                        "type": "output_text",
+                    }
+                ],
+                "id": "msg_090cae4d1ab37697006b1d6189921887d183dc65af42d19b63",
+                "phase": "commentary",
+                "role": "assistant",
+                "status": "completed",
+                "type": "message",
+            },
+            {
+                "arguments": '{"path":"shop/validation.py","start_line":1,"end_line":100}',
+                "call_id": "call_8de9a4c34a8446c2ae6dc331eb364e1b",
+                "id": "fc_090cae4d1ab37697006b1d6189ffd887d1b2cb027b103b06bc",
+                "name": "read_file",
+                "status": "completed",
+                "type": "function_call",
+            },
+        ],
+        "tools": [
+            {
+                "description": "Search source and test files for a literal term.",
+                "name": "search_files",
+                "output_schema": None,
+                "parameters": {
+                    "additionalProperties": False,
+                    "properties": {
+                        "paths": {"items": {"type": "string"}, "type": "array"},
+                        "query": {"type": "string"},
+                    },
+                    "required": ["query", "paths"],
+                    "type": "object",
+                },
+                "strict": False,
+                "type": "function",
+            },
+            {
+                "description": "Read a range of lines from a project file.",
+                "name": "read_file",
+                "output_schema": None,
+                "parameters": {
+                    "additionalProperties": False,
+                    "properties": {
+                        "end_line": {"minimum": 1, "type": "integer"},
+                        "path": {"type": "string"},
+                        "start_line": {"minimum": 1, "type": "integer"},
+                    },
+                    "required": ["path", "start_line", "end_line"],
+                    "type": "object",
+                },
+                "strict": False,
+                "type": "function",
+            },
+        ],
+        "top_p": 1.0,
+        "usage": {
+            "input_tokens": 312,
+            "input_tokens_details": {
+                "cache_write_tokens": 0,
+                "cache_write_tokens_details": {"ttl_12h_tokens": 0, "ttl_30m_tokens": 0},
+                "cached_tokens": 0,
+            },
+            "output_tokens": 64,
+            "output_tokens_details": {"reasoning_tokens": 0},
+            "total_tokens": 376,
+        },
+    },
+    expected_litellm_response={
+        **CHAT_COMPLETIONS_RESPONSE,
+        "model": "openai/gpt-6.3-astra",
+        "choices": [
+            {
+                "finish_reason": "tool_calls",
+                "index": 0,
+                "message": {
+                    "content": "I’ll read `shop/validation.py` first to see how it handles zero, "
+                    "negative values, and non-integers.",
+                    "role": "assistant",
+                    "tool_calls": [
+                        {
+                            "index": 0,
+                            "function": {
+                                "arguments": '{"path":"shop/validation.py","start_line":1,"end_line":100}',
+                                "name": "read_file",
+                            },
+                            "id": "call_8de9a4c34a8446c2ae6dc331eb364e1b",
+                            "type": "function",
+                        }
+                    ],
+                    "provider_specific_fields": {"phase": "commentary", "openai_responses_replay": ANY},
+                },
+            }
+        ],
+        "usage": {
+            "completion_tokens": 64,
+            "prompt_tokens": 312,
+            "total_tokens": 376,
+            "completion_tokens_details": {"reasoning_tokens": 0},
+            "prompt_tokens_details": {
+                "cached_tokens": 0,
+                "cache_write_tokens": 0,
+                "cache_creation_tokens": 0,
+                "cache_creation_token_details": {"ephemeral_30m_input_tokens": 0, "ephemeral_12h_input_tokens": 0},
+            },
+        },
+        "access_programs": {"cyber": "standard"},
+        "billing": {"payer": "developer"},
+        "frequency_penalty": 0.0,
+        "image": {"context_compression": "disabled"},
+        "input_transformations": [],
+        "presence_penalty": 0.0,
+        "service_tier": "default",
+        "tool_usage": {
+            "image_gen": {
+                "input_tokens": 0,
+                "input_tokens_details": {"image_tokens": 0, "text_tokens": 0},
+                "output_tokens": 0,
+                "output_tokens_details": {"image_tokens": 0, "text_tokens": 0},
+                "total_tokens": 0,
+            },
+            "web_search": {"num_requests": 0},
+        },
+    },
+)

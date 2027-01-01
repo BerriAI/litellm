@@ -835,3 +835,136 @@ GPT_5_6_TERRA_TEST_CASE: Final = TranslationTestCase(
         ],
     },
 )
+
+GPT_6_2_SOL_CONTENT_FILTERS: Final = [
+    {
+        "blocked": False,
+        "source_type": "prompt",
+        "content_filter_raw": [],
+        "content_filter_results": {
+            "defender_for_ai": {
+                "detected": False,
+                "filtered": False,
+                "details": {
+                    "evaluation": "unavailable",
+                    "evaluationReason": "missing_or_unknown_provider_evaluation_status",
+                },
+            },
+            "hate": {"filtered": False, "severity": "safe"},
+            "sexual": {"filtered": False, "severity": "safe"},
+            "violence": {"filtered": False, "severity": "safe"},
+            "self_harm": {"filtered": False, "severity": "safe"},
+            "jailbreak": {"detected": False, "filtered": False},
+        },
+        "content_filter_offsets": {"start_offset": 0, "end_offset": 575, "check_offset": 0},
+    },
+    {
+        "blocked": False,
+        "source_type": "completion",
+        "content_filter_raw": [],
+        "content_filter_results": {
+            "protected_material_code": {"detected": False, "filtered": False},
+            "protected_material_text": {"detected": False, "filtered": False},
+            "defender_for_ai": {
+                "detected": False,
+                "filtered": False,
+                "details": {
+                    "evaluation": "unavailable",
+                    "evaluationReason": "missing_or_unknown_provider_evaluation_status",
+                },
+            },
+            "hate": {"filtered": False, "severity": "safe"},
+            "sexual": {"filtered": False, "severity": "safe"},
+            "violence": {"filtered": False, "severity": "safe"},
+            "self_harm": {"filtered": False, "severity": "safe"},
+        },
+        "content_filter_offsets": {"start_offset": 0, "end_offset": 402, "check_offset": 0},
+    },
+]
+
+GPT_6_2_SOL_ENCRYPTED_REASONING: Final = "gAAAAABrHWGxpwLe2FUt1xKpk-oKVSd8NuxQ8eVoZkLuabVZdetGJT5pVnTh20apQIDktPnbbC4b9j3Pgof7fg9dxnnVnbWi5L1BH9fsf0VkAjOaZsJ3YBMOqzCivCXPRl_EDG4_hSNRMFCHH2nXJlUeLg0YjTvlQu_2Qh5A0orIz_PtjlXuO-5XtylglTHes1JdSPJGYCuk3TTNVMYio0qRodgmyT_1aId-lkSIOZOMxuNVQNh2DfgM7qYwiiih6tGEJTAuZLBKQolsp2GE-PKCrx0kyc24v8CCYIEi6TeMisxcD197Y40PI8UyBk7n2QGrZ89T592Cfy-gSAhVX4whZYHSIjYCPBqng5HWrfVpZ3rk90TPvr1adyF--cP4hEcs5CyxY8VXizQWUFvGYD74GZ5dJvbsd4kaQUC5-orEcxq4cwoyOfikcq7TrWGBcfXXDpgW237hWQF8Hc-k95FQfWibaPS5Wp2Z-HkbV2jLky2buvalRBCw7BGVg6W2W1hlToMPYzy66QA7o7DwouQSFoFjz2Xv1EBCj79HKIss_4-MMo-R-rswMh8T_1CGVEyVxJxd5tj_Dx-Un9_E0fu9oiN1X1MfXAWAVTNfWK88glUN9EAAFNGl5bVQAQZw0Qwm0YrZW3CVg_gU1WcOTWAcAXJ-JWmz42ykRr6FCY_2IKU6cs1PxEC4klqX1V1rJ_bAnd8msvKHIMS7Gi0u3Jrfw9qJFSvTqC2PHSNIAqOWPHVTO-bdphjtSsVygHd7Es7or29DrJO9h7jbTKiyKucBE_crY5anMRdH3gWmyOW-o0-KO_AJoKm2z3MQ767Fu4LavDGTGMhH3ucdRhqhdeOkfjqeIOx8rP58sZKZpRzGE1W4yQ-V3LS-TAGxPAosvdOZEbXhaVEYzz6jk43NpF4nvUAgdT2zS9Cwhxhf0hUCMplYksqbw45qz8XRi8UHHTDOq_c364TpZj4kRRvGOJBWEQxEvx4mLbqHqRTfyuf8TyC-7xlVih59pBvjx4ryZ7M0tol13DaMVZ0YAnV1oLOSjVwEbaHqxNl_M2uCjN-iyNKYLevHebWR--h6387N7WmHTNvfMP9yMe5g335mSaAgUHJWvJpxKFr4-OqKbu55S7HWl0IgEcNrkOX79098FQJ9__keBvnLSX8mmr-3x2_KdjqT760PHR62EZddXlRMkCrBfLCNKv3ARqH3xBc8el40U17DDcoTll8I1ulxczwscp_QJjX80tuMDgSHqfxyJ48tYM7aRSDhzJzVyiDSbZ_Ic9yRhHmP2bmYwAK0eRSoCOJDzaKIsvN8pBhB8g0N7dN5atLHzAz4yUx0H2QcEdXSkUJTN77WqOL3zMfG_038ekw5IdiBs7qA2nyzYioNjdiBQYCQbPjQylZs074x6CHC4rP9UNtYyw7mz_ZUdw5ytITZJbaadENSNVL_UpBHjQFfP3Xe5vCXDFO4TvtWiTMQ92_72CnfXPh-8JzCGGzm1aJ6CNbGtnM6cTQ6PJFoz1ZeFLLt4rBGNY1CTEzrHR44KYn9ChorM9ZSrNrjz5X52zLN3SUy3WnbtM3aAA2v9OXm5Z9XI7MoL2B_GinIJxOQ0rhRRPKhCMP5noyeTqwb-5E_tixxz-XpWM2vDatB07LLwnvCnHhApwDTc8vl9OVPrFxh44EVQldtzojNnZ27uHri-IJjE7rMB9R1pPZCX8Wg9zcgHDHjF82nuCXk8MxYR-qeBGyahvyzMTVXloTdLQ9i0KanRv5YEsdthsI4WFd9bSpJSEfldSBMhllvpdm9XrRprJU0SisN59fvHc0kw0OiB6rB123BKJm6fYTBJ-CyNDIuWxCTYAlkdG-WkKKJRkBXNGHRnT0w7CnpMXhzcvhyT78G2Nrp_KuoJ1bqDp5gpxApuyWNe9no981bBCBWiy-xGrPr8q8UqNeGxlIwdkm70x_HmYoDMSw5KFmSceRSIvnCWp9ecORNDsW3CL4zT8m9ienAZL2bzrTRP0aC9WuJHuJxs6l0Nt4iJIuF-7sT0yZPLtlYBCG-WJTl8PA3kAuaTIX4HfuoTeBifujxOkunZJyA5trmCRY2J7lzgVY6TlfPD-MwPHRovJrv1-I9fJPrm39E4W99cSL785SkW9r0YsG0XRjzuMKOl8dFGoFyfkSVxpg0nkGShqVsCbrLHZlztGG4D66ZugaaM4oiv8Kg4b5OmjhfRSYlcQtszTSRzuECv51yp-qJ99FPQsOFFtOYb9ppe_lGumDcaezReuekvr8vHdrrGpSn75Nr0zB6fzT_jmU1xruHH2PK7wpxiysMHV8LKyqi3zcqmVpwb0C_OT0YAsfXKOowfuKAmwp4WnBt-EOn9OYeAn-GM1_g_9UZEexIEvS6LszBdnv3Algf75qx_GJJymon-oPDUafB1WYYjWVjo1JVlMoE8HMhEybLJvg8N__dvyybrfQe-rOGeqoUHjka1LruU4QruIkKKst8apI73UZghGtslNKu86lPqw_ooC06INigLcPmyeb1o0BjEZmA-0vFkAQeANAtdqQMm3rRakcb_4xy4n_HUyF7UudBdZfATeKZXlpYovQ2sX4WeojPVGebZ6ijPhxMgdBrIK16Vwy855bMRE144aw95LL0ajMruoGdzvUeYgLr1LuUUNdEhNOvP6BQ5nw_jq___fmKb9bR2ShoFJtZEfOOMHk7g-HcJYYbFelwanizpScz6BIjdWTxR-Nbekm-ljNh_pvA9luxLAewJK1XE92BydhMV1UfltAnlDYEjzrAMNuXvptJWjGcf6FYP3rfme-0gKu_wCqMswWBNJQdF8ahMv_KnJFgW4GDNx5eD6Ai_W7gzrWXxF1rLGC0j-E-tj_2a04ZBN4sn_f87Z8UeElepVEi8G6V8tNTg6b2WkfNbYSYN0pphaDHyM2oLhEszDsMIEpPU89nV60mF0bRon4Q6qhLA8_M7NK08-zul6YcU5Am5ul6Z6iJQvt9C8DCtmO8Tb3FHzJRCCPRLY8NfshxNNnWaZVp-V7CHZtS0UpYDoNZzY3Fh7KgxPJGOopSCykjU8U-YNG8Jf1rWEGgtbhSLAST3ogpo8aaQFLv_3rL2h_6H1qCG_0_83BEcLCsqYGEuQoxfafDSque6guafcHMqutYNhZEzMDUPvhyswQXI7zKahth4OKx-EKYql8njlp1k5GmNqQWoiM1GZ4yfHz43I2CUBU-DhnHqf759KLQTg0R9zEIEw4cRQLCm0jMYLBI6-3lezPR47mzHXG5a9zbvpvfvT4RsUk_TrGj1A9Nk7zkfw9O4fBN91bpgTiVQp0btJJuNhK6Jwg6zJIs5ozJOiwOyAzyVNrZoZDVke0OaeBuOz7y6h-oUCIqP8yz9cVkQfYm7AoGBp2FVUpGBufFGnLu"
+
+GPT_6_2_SOL_TEST_CASE: Final = TranslationTestCase(
+    scenario="basic",
+    litellm_endpoint="/v1/messages",
+    litellm_request={**MESSAGES_REQUEST, "model": "azure/gpt-6.2-sol"},
+    expected_provider_endpoint="/openai/responses?api-version=2025-04-01-preview",
+    expected_provider_headers={"content-type": "application/json", "api-key": "synthetic-azure-key"},
+    expected_provider_request=with_leading_system_message(
+        {**AZURE_RESPONSES_BRIDGE_REQUEST_CAPTURED, "model": "gpt-6.2-sol", "instructions": MESSAGES_REQUEST["system"]}
+    ),
+    mock_provider_response={
+        **AZURE_RESPONSES_RESPONSE,
+        "id": "resp_04efb6ab33e927e8006b1d61aed2a88196bcb7f36191667f9e",
+        "created_at": 1797087662,
+        "access_programs": None,
+        "completed_at": 1797087665,
+        "content_filters": GPT_6_2_SOL_CONTENT_FILTERS,
+        "input_transformations": [],
+        "instructions": None,
+        "model": "gpt-6.2-sol",
+        "output": [
+            {
+                "id": "rs_04efb6ab33e927e8006b1d61b030388196b978d5b0c217a544",
+                "type": "reasoning",
+                "content": [],
+                "encrypted_content": GPT_6_2_SOL_ENCRYPTED_REASONING,
+                "summary": [],
+            },
+            {
+                "id": "msg_04efb6ab33e927e8006b1d61b0a1d4819693ff4259e630641a",
+                "type": "message",
+                "status": "completed",
+                "content": [
+                    {
+                        "type": "output_text",
+                        "annotations": [],
+                        "logprobs": [],
+                        "text": "I’ll read `shop/validation.py` first to see how it handles zero, negative, "
+                        "and non-integer quantities.",
+                    }
+                ],
+                "phase": "commentary",
+                "role": "assistant",
+            },
+            {
+                "id": "fc_04efb6ab33e927e8006b1d61b0ce5081969b089ddc3695c4a9",
+                "type": "function_call",
+                "status": "completed",
+                "arguments": '{"path":"shop/validation.py","start_line":1,"end_line":80}',
+                "call_id": "call_p6LsyxUm2qm5bEYg7hK08rGZ",
+                "name": "read_file",
+            },
+        ],
+        "usage": {
+            "input_tokens": 309,
+            "input_tokens_details": {"cache_write_tokens": 0, "cached_tokens": 0},
+            "output_tokens": 111,
+            "output_tokens_details": {"reasoning_tokens": 46},
+            "total_tokens": 420,
+        },
+    },
+    expected_litellm_response={
+        **MESSAGES_BRIDGE_RESPONSE,
+        "id": "resp_04efb6ab33e927e8006b1d61aed2a88196bcb7f36191667f9e",
+        "model": "azure/gpt-6.2-sol",
+        "usage": {"input_tokens": 309, "output_tokens": 111},
+        "content": [
+            {
+                "type": "redacted_thinking",
+                "data": "litellm_encrypted_reasoning:gAAAAABrHWGxpwLe2FUt1xKpk-oKVSd8NuxQ8eVoZkLuabVZdetGJT5pVnTh20apQIDktPnbbC4b9j3Pgof7fg9dxnnVnbWi5L1BH9fsf0VkAjOaZsJ3YBMOqzCivCXPRl_EDG4_hSNRMFCHH2nXJlUeLg0YjTvlQu_2Qh5A0orIz_PtjlXuO-5XtylglTHes1JdSPJGYCuk3TTNVMYio0qRodgmyT_1aId-lkSIOZOMxuNVQNh2DfgM7qYwiiih6tGEJTAuZLBKQolsp2GE-PKCrx0kyc24v8CCYIEi6TeMisxcD197Y40PI8UyBk7n2QGrZ89T592Cfy-gSAhVX4whZYHSIjYCPBqng5HWrfVpZ3rk90TPvr1adyF--cP4hEcs5CyxY8VXizQWUFvGYD74GZ5dJvbsd4kaQUC5-orEcxq4cwoyOfikcq7TrWGBcfXXDpgW237hWQF8Hc-k95FQfWibaPS5Wp2Z-HkbV2jLky2buvalRBCw7BGVg6W2W1hlToMPYzy66QA7o7DwouQSFoFjz2Xv1EBCj79HKIss_4-MMo-R-rswMh8T_1CGVEyVxJxd5tj_Dx-Un9_E0fu9oiN1X1MfXAWAVTNfWK88glUN9EAAFNGl5bVQAQZw0Qwm0YrZW3CVg_gU1WcOTWAcAXJ-JWmz42ykRr6FCY_2IKU6cs1PxEC4klqX1V1rJ_bAnd8msvKHIMS7Gi0u3Jrfw9qJFSvTqC2PHSNIAqOWPHVTO-bdphjtSsVygHd7Es7or29DrJO9h7jbTKiyKucBE_crY5anMRdH3gWmyOW-o0-KO_AJoKm2z3MQ767Fu4LavDGTGMhH3ucdRhqhdeOkfjqeIOx8rP58sZKZpRzGE1W4yQ-V3LS-TAGxPAosvdOZEbXhaVEYzz6jk43NpF4nvUAgdT2zS9Cwhxhf0hUCMplYksqbw45qz8XRi8UHHTDOq_c364TpZj4kRRvGOJBWEQxEvx4mLbqHqRTfyuf8TyC-7xlVih59pBvjx4ryZ7M0tol13DaMVZ0YAnV1oLOSjVwEbaHqxNl_M2uCjN-iyNKYLevHebWR--h6387N7WmHTNvfMP9yMe5g335mSaAgUHJWvJpxKFr4-OqKbu55S7HWl0IgEcNrkOX79098FQJ9__keBvnLSX8mmr-3x2_KdjqT760PHR62EZddXlRMkCrBfLCNKv3ARqH3xBc8el40U17DDcoTll8I1ulxczwscp_QJjX80tuMDgSHqfxyJ48tYM7aRSDhzJzVyiDSbZ_Ic9yRhHmP2bmYwAK0eRSoCOJDzaKIsvN8pBhB8g0N7dN5atLHzAz4yUx0H2QcEdXSkUJTN77WqOL3zMfG_038ekw5IdiBs7qA2nyzYioNjdiBQYCQbPjQylZs074x6CHC4rP9UNtYyw7mz_ZUdw5ytITZJbaadENSNVL_UpBHjQFfP3Xe5vCXDFO4TvtWiTMQ92_72CnfXPh-8JzCGGzm1aJ6CNbGtnM6cTQ6PJFoz1ZeFLLt4rBGNY1CTEzrHR44KYn9ChorM9ZSrNrjz5X52zLN3SUy3WnbtM3aAA2v9OXm5Z9XI7MoL2B_GinIJxOQ0rhRRPKhCMP5noyeTqwb-5E_tixxz-XpWM2vDatB07LLwnvCnHhApwDTc8vl9OVPrFxh44EVQldtzojNnZ27uHri-IJjE7rMB9R1pPZCX8Wg9zcgHDHjF82nuCXk8MxYR-qeBGyahvyzMTVXloTdLQ9i0KanRv5YEsdthsI4WFd9bSpJSEfldSBMhllvpdm9XrRprJU0SisN59fvHc0kw0OiB6rB123BKJm6fYTBJ-CyNDIuWxCTYAlkdG-WkKKJRkBXNGHRnT0w7CnpMXhzcvhyT78G2Nrp_KuoJ1bqDp5gpxApuyWNe9no981bBCBWiy-xGrPr8q8UqNeGxlIwdkm70x_HmYoDMSw5KFmSceRSIvnCWp9ecORNDsW3CL4zT8m9ienAZL2bzrTRP0aC9WuJHuJxs6l0Nt4iJIuF-7sT0yZPLtlYBCG-WJTl8PA3kAuaTIX4HfuoTeBifujxOkunZJyA5trmCRY2J7lzgVY6TlfPD-MwPHRovJrv1-I9fJPrm39E4W99cSL785SkW9r0YsG0XRjzuMKOl8dFGoFyfkSVxpg0nkGShqVsCbrLHZlztGG4D66ZugaaM4oiv8Kg4b5OmjhfRSYlcQtszTSRzuECv51yp-qJ99FPQsOFFtOYb9ppe_lGumDcaezReuekvr8vHdrrGpSn75Nr0zB6fzT_jmU1xruHH2PK7wpxiysMHV8LKyqi3zcqmVpwb0C_OT0YAsfXKOowfuKAmwp4WnBt-EOn9OYeAn-GM1_g_9UZEexIEvS6LszBdnv3Algf75qx_GJJymon-oPDUafB1WYYjWVjo1JVlMoE8HMhEybLJvg8N__dvyybrfQe-rOGeqoUHjka1LruU4QruIkKKst8apI73UZghGtslNKu86lPqw_ooC06INigLcPmyeb1o0BjEZmA-0vFkAQeANAtdqQMm3rRakcb_4xy4n_HUyF7UudBdZfATeKZXlpYovQ2sX4WeojPVGebZ6ijPhxMgdBrIK16Vwy855bMRE144aw95LL0ajMruoGdzvUeYgLr1LuUUNdEhNOvP6BQ5nw_jq___fmKb9bR2ShoFJtZEfOOMHk7g-HcJYYbFelwanizpScz6BIjdWTxR-Nbekm-ljNh_pvA9luxLAewJK1XE92BydhMV1UfltAnlDYEjzrAMNuXvptJWjGcf6FYP3rfme-0gKu_wCqMswWBNJQdF8ahMv_KnJFgW4GDNx5eD6Ai_W7gzrWXxF1rLGC0j-E-tj_2a04ZBN4sn_f87Z8UeElepVEi8G6V8tNTg6b2WkfNbYSYN0pphaDHyM2oLhEszDsMIEpPU89nV60mF0bRon4Q6qhLA8_M7NK08-zul6YcU5Am5ul6Z6iJQvt9C8DCtmO8Tb3FHzJRCCPRLY8NfshxNNnWaZVp-V7CHZtS0UpYDoNZzY3Fh7KgxPJGOopSCykjU8U-YNG8Jf1rWEGgtbhSLAST3ogpo8aaQFLv_3rL2h_6H1qCG_0_83BEcLCsqYGEuQoxfafDSque6guafcHMqutYNhZEzMDUPvhyswQXI7zKahth4OKx-EKYql8njlp1k5GmNqQWoiM1GZ4yfHz43I2CUBU-DhnHqf759KLQTg0R9zEIEw4cRQLCm0jMYLBI6-3lezPR47mzHXG5a9zbvpvfvT4RsUk_TrGj1A9Nk7zkfw9O4fBN91bpgTiVQp0btJJuNhK6Jwg6zJIs5ozJOiwOyAzyVNrZoZDVke0OaeBuOz7y6h-oUCIqP8yz9cVkQfYm7AoGBp2FVUpGBufFGnLu",
+            },
+            {
+                "type": "text",
+                "text": "I’ll read `shop/validation.py` first to see how it handles zero, negative, and "
+                "non-integer quantities.",
+            },
+            {
+                "type": "tool_use",
+                "id": "call_p6LsyxUm2qm5bEYg7hK08rGZ",
+                "name": "read_file",
+                "input": {"path": "shop/validation.py", "start_line": 1, "end_line": 80},
+            },
+        ],
+    },
+)
