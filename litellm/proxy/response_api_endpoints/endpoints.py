@@ -119,6 +119,7 @@ from litellm.proxy.litellm_pre_call_utils import (
     add_guardrails_from_policy_engine,
     caller_alias_target,
     client_pricing_fields_stripped_for,
+    directly_enabled_guardrails,
     is_chat_completions_body,
     request_routing_metadata,
     request_served_model,
@@ -2896,14 +2897,19 @@ async def _metadata_with_frame_guardrails(
     level and in its ``response`` body, the body last so its ``guardrail_config`` wins"""
     selections: Final = tuple(chain.from_iterable(_frame_guardrail_selections(source) for source in sources))
     picked_policies: Final = tuple(selection["policies"] for selection in selections if "policies" in selection)
+    selected_guardrails: Final = tuple(chain.from_iterable(selection.get("guardrails", ()) for selection in selections))
     metadata: Final = (
         await _metadata_with_frame_policies(
-            bucket, tuple(chain.from_iterable(picked_policies)), model, metadata_key, user_api_key_dict
+            bucket,
+            tuple(chain.from_iterable(picked_policies)),
+            model,
+            metadata_key,
+            user_api_key_dict,
+            directly_enabled_guardrails(user_api_key_dict, selected_guardrails),
         )
         if picked_policies
         else bucket
     )
-    selected_guardrails: Final = tuple(chain.from_iterable(selection.get("guardrails", ()) for selection in selections))
     selected_config: Final = dict(
         chain.from_iterable(
             selection["guardrail_config"].items() for selection in selections if "guardrail_config" in selection
@@ -2986,14 +2992,21 @@ async def _metadata_with_frame_policies(
     model: object,
     metadata_key: str,
     user_api_key_dict: UserAPIKeyAuth,
+    directly_enabled: frozenset[str],
 ) -> Mapping[str, object]:
+    """The bucket already lists the guardrails the admission's policies added, so the ones enabled by name are passed
+    in: read from the bucket, a default pipeline's own guardrail would look caller-enabled and the pipeline would
+    yield to it"""
     selection: Final = {
         "model": model,
         "policies": list(policies),
         metadata_key: {key: _turn_copy(value) for key, value in bucket.items()},
     }
     await add_guardrails_from_policy_engine(
-        data=selection, metadata_variable_name=metadata_key, user_api_key_dict=user_api_key_dict
+        data=selection,
+        metadata_variable_name=metadata_key,
+        user_api_key_dict=user_api_key_dict,
+        directly_enabled_guardrails=directly_enabled,
     )
     return _WS_FRAME.validate_python(selection[metadata_key])
 
