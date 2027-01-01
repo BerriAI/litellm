@@ -6,6 +6,7 @@ import { useDisableBouncingIcon } from "@/app/(dashboard)/hooks/useDisableBounci
 import { useDisableLiteAdmin } from "@/app/(dashboard)/hooks/useDisableLiteAdmin";
 import { ARIA_AGENT_LABEL } from "@/components/liteadmin/aria-brand";
 import { useDisableShowNewBadge } from "@/app/(dashboard)/hooks/useDisableShowNewBadge";
+import { PREVIEW_ROLES, setPreviewRole } from "@/app/(dashboard)/hooks/previewRole";
 import { useDisableShowPrompts } from "@/app/(dashboard)/hooks/useDisableShowPrompts";
 import LanguageField from "./LanguageField";
 import { emitLocalStorageChange, removeLocalStorageItem, setLocalStorageItem } from "@/utils/localStorageUtils";
@@ -20,14 +21,65 @@ import { Separator } from "@/components/ui/separator";
 import { Switch } from "@/components/ui/switch";
 import { cn } from "@/lib/cva.config";
 import { uiHref } from "@/utils/uiHref";
-import { isProxyAdminRole } from "@/utils/roles";
-import { ChevronsUpDown, Crown, IdCard, KeyRound, LogOut, Mail, ShieldCheck } from "lucide-react";
+import { formatUserRole, isProxyAdminRole, userRoleDisplayLabel } from "@/utils/roles";
+import {
+  Check,
+  ChevronRight,
+  ChevronsUpDown,
+  Crown,
+  Eye,
+  IdCard,
+  KeyRound,
+  LogOut,
+  Mail,
+  ShieldCheck,
+} from "lucide-react";
 import { useRouter } from "next/navigation";
 import React from "react";
 import { Trans, useTranslation } from "react-i18next";
 import { productNames } from "@/i18n/untranslated/productNames";
 
 const RELEASE_NOTES_URL = "https://docs.litellm.ai/release_notes";
+
+function CollapsibleSection({
+  icon,
+  label,
+  summary,
+  children,
+}: {
+  icon: React.ReactNode;
+  label: string;
+  summary?: string;
+  children: React.ReactNode;
+}) {
+  const [expanded, setExpanded] = React.useState(false);
+  return (
+    <div>
+      <Button
+        variant="ghost"
+        aria-expanded={expanded}
+        onClick={() => setExpanded((value) => !value)}
+        className="h-[38px] w-full justify-start gap-2 rounded-none px-3 text-[13px] font-normal text-foreground"
+      >
+        <span className="text-muted-foreground">{icon}</span>
+        {label}
+        {summary && (
+          <Badge variant="secondary" className="ml-auto">
+            {summary}
+          </Badge>
+        )}
+        <ChevronRight
+          className={cn(
+            "size-4 text-muted-foreground transition-transform",
+            !summary && "ml-auto",
+            expanded && "rotate-90",
+          )}
+        />
+      </Button>
+      {expanded && children}
+    </div>
+  );
+}
 
 function hueFromString(seed: string): number {
   let h = 0;
@@ -101,6 +153,8 @@ const SidebarAccountMenu: React.FC<SidebarAccountMenuProps> = ({ onLogout, colla
     premiumUser,
     accessToken,
     loginMethod,
+    canPreviewRoles,
+    previewRole,
   } = useAuthorized();
   const { t } = useTranslation();
   const router = useRouter();
@@ -246,6 +300,32 @@ const SidebarAccountMenu: React.FC<SidebarAccountMenuProps> = ({ onLogout, colla
             <MonoValue value={userId} copyLabel={t("shell.sidebarAccountMenu.copyUserId")} />
           </InfoRow>
         </div>
+
+        {canPreviewRoles && (
+          <>
+            <Separator />
+            <CollapsibleSection
+              icon={<Eye className="size-[17px]" />}
+              label={t("shell.sidebarAccountMenu.viewAs")}
+              summary={previewRole ? userRoleDisplayLabel(formatUserRole(previewRole)) : undefined}
+            >
+              <div className="flex flex-col pb-1">
+                {PREVIEW_ROLES.map((option) => (
+                  <Button
+                    key={option}
+                    variant="ghost"
+                    className="h-8 w-full justify-between rounded-none pr-3 pl-[37px] text-[13px] font-normal"
+                    aria-pressed={previewRole === option}
+                    onClick={() => setPreviewRole(previewRole === option ? null : option)}
+                  >
+                    {userRoleDisplayLabel(formatUserRole(option))}
+                    {previewRole === option && <Check className="size-4" />}
+                  </Button>
+                ))}
+              </div>
+            </CollapsibleSection>
+          </>
+        )}
 
         <Separator />
 

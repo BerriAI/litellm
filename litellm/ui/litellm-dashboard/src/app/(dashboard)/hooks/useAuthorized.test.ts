@@ -4,6 +4,7 @@ import { act, renderHook, waitFor } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import useAuthorized from "./useAuthorized";
+import { setPreviewRole } from "./previewRole";
 import { useUIConfig } from "./uiConfig/useUIConfig";
 import { useCurrentUser, useRefreshCurrentUser } from "./currentUser/useCurrentUser";
 
@@ -429,6 +430,55 @@ describe("useAuthorized", () => {
       expect(result.current.isViewOnly).toBe(false);
       expect(result.current.userEmail).toBe("internal@example.com");
       expect(replaceMock).not.toHaveBeenCalled();
+    });
+
+    describe("role preview", () => {
+      afterEach(() => {
+        act(() => setPreviewRole(null));
+      });
+
+      it("shows a proxy admin the role they chose to preview and keeps their own identity", async () => {
+        getUiConfigMock.mockResolvedValue(uiConfig);
+        setSessionCookie({ key: "admin-key", user_id: "admin-1", user_role: "proxy_admin" });
+        serveCurrentUser({ user_id: "admin-1", user_email: "admin@example.com", user_role: "proxy_admin" });
+
+        const { result } = renderHook(() => useAuthorized(), { wrapper });
+        await waitFor(() => {
+          expect(result.current.userRole).toBe("Admin");
+        });
+        expect(result.current.canPreviewRoles).toBe(true);
+
+        act(() => setPreviewRole("internal_user_viewer"));
+
+        expect(result.current.userRole).toBe("Internal Viewer");
+        expect(result.current.isViewOnly).toBe(true);
+        expect(result.current.previewRole).toBe("internal_user_viewer");
+        expect(result.current.canPreviewRoles).toBe(true);
+        expect(result.current.userId).toBe("admin-1");
+        expect(result.current.accessToken).toBe("admin-key");
+
+        act(() => setPreviewRole(null));
+
+        expect(result.current.userRole).toBe("Admin");
+        expect(result.current.isViewOnly).toBe(false);
+        expect(result.current.previewRole).toBeNull();
+      });
+
+      it("ignores a stored preview role for a user who is not a proxy admin", async () => {
+        getUiConfigMock.mockResolvedValue(uiConfig);
+        setSessionCookie({ key: "viewer-key", user_id: "viewer-1", user_role: "internal_user_viewer" });
+        serveCurrentUser({ user_id: "viewer-1", user_role: "internal_user_viewer" });
+        act(() => setPreviewRole("internal_user"));
+
+        const { result } = renderHook(() => useAuthorized(), { wrapper });
+
+        await waitFor(() => {
+          expect(result.current.userRole).toBe("Internal Viewer");
+        });
+        expect(result.current.isViewOnly).toBe(true);
+        expect(result.current.canPreviewRoles).toBe(false);
+        expect(result.current.previewRole).toBeNull();
+      });
     });
 
     it("loads the signed-in user's alias when SSO has no email", async () => {

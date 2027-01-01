@@ -10,6 +10,8 @@ interface AuthMock {
   premiumUser: boolean;
   accessToken: string;
   loginMethod?: string | null;
+  canPreviewRoles?: boolean;
+  previewRole?: string | null;
 }
 
 let mockUseAuthorizedImpl: () => AuthMock = () => ({
@@ -21,6 +23,12 @@ let mockUseAuthorizedImpl: () => AuthMock = () => ({
 });
 
 const mockRouterPush = vi.fn();
+const mockSetPreviewRole = vi.fn();
+
+vi.mock("@/app/(dashboard)/hooks/previewRole", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("@/app/(dashboard)/hooks/previewRole")>()),
+  setPreviewRole: (role: string | null) => mockSetPreviewRole(role),
+}));
 
 vi.mock("next/navigation", () => ({
   useRouter: () => ({ push: mockRouterPush }),
@@ -343,5 +351,53 @@ describe("SidebarAccountMenu", () => {
     await openMenu(user);
 
     expect(screen.getByText("-")).toBeInTheDocument();
+  });
+
+  describe("View as", () => {
+    const adminAuth = (previewRole: string | null) => () => ({
+      userId: "test-user-id",
+      userEmail: "test@example.com",
+      userRoleLabel: "Admin",
+      premiumUser: false,
+      accessToken: "test-token",
+      canPreviewRoles: true,
+      previewRole,
+    });
+
+    it("lets a proxy admin pick one of the three lower roles to preview", async () => {
+      const user = userEvent.setup();
+      mockUseAuthorizedImpl = adminAuth(null);
+      renderWithProviders(<SidebarAccountMenu onLogout={mockOnLogout} />);
+
+      await openMenu(user);
+      await user.click(screen.getByRole("button", { name: "View as" }));
+
+      expect(screen.getByRole("button", { name: "Internal User" })).toBeInTheDocument();
+      expect(screen.getByRole("button", { name: "Proxy Admin Viewer" })).toBeInTheDocument();
+      await user.click(screen.getByRole("button", { name: "Internal User Viewer" }));
+
+      expect(mockSetPreviewRole).toHaveBeenCalledWith("internal_user_viewer");
+    });
+
+    it("exits the preview when the active role is picked again", async () => {
+      const user = userEvent.setup();
+      mockUseAuthorizedImpl = adminAuth("internal_user");
+      renderWithProviders(<SidebarAccountMenu onLogout={mockOnLogout} />);
+
+      await openMenu(user);
+      await user.click(screen.getByRole("button", { name: /View as/ }));
+      await user.click(screen.getByRole("button", { name: "Internal User", pressed: true }));
+
+      expect(mockSetPreviewRole).toHaveBeenCalledWith(null);
+    });
+
+    it("is not offered to users who cannot preview roles", async () => {
+      const user = userEvent.setup();
+      renderWithProviders(<SidebarAccountMenu onLogout={mockOnLogout} />);
+
+      await openMenu(user);
+
+      expect(screen.queryByRole("button", { name: /View as/ })).not.toBeInTheDocument();
+    });
   });
 });
