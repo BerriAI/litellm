@@ -198,7 +198,7 @@ impl RouterCoreHandle {
             router
                 .call(&PythonRouterHost, op, request)
                 .await
-                .map(Finish::Call)
+                .map(|response| Finish::Call(Box::new(response)))
                 .map_err(|ended| ended.error)
         }))
     }
@@ -1759,7 +1759,7 @@ fn step_dict(py: Python<'_>, step: Step) -> PyResult<Bound<'_, PyDict>> {
     };
     dict.set_item("kind", <&'static str>::from(kind))?;
     match step {
-        Step::HostCall(call) => host_call_items(py, &dict, call)?,
+        Step::HostCall(call) => host_call_items(py, &dict, *call)?,
         Step::Done(finish) => done_items(&dict, finish)?,
         Step::Failed(error) => failed_items(&dict, &error)?,
     }
@@ -1835,12 +1835,14 @@ fn host_call_items(py: Python<'_>, dict: &Bound<'_, PyDict>, call: HostCall) -> 
             model_group_size,
             shape,
             refused_ids,
+            declined_ids,
             provider_refused_window,
             failover_excluded,
             attempted_targets,
         } => {
             dict.set_item("shape", AttemptShape::from(shape))?;
             dict.set_item("refused_ids", PyList::new(py, refused_ids)?)?;
+            dict.set_item("declined_ids", PyList::new(py, declined_ids)?)?;
             dict.set_item("provider_refused_window", provider_refused_window)?;
             dict.set_item(
                 "failover_excluded",

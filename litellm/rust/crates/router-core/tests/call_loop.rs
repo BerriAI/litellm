@@ -3839,6 +3839,7 @@ async fn a_stream_a_retry_opened_after_a_window_refusal_carries_the_refusal() {
             "deployment_id": "a2",
             "attempted_retries": 1,
             "refused_ids": ["a1"],
+            "declined_ids": ["a1"],
             "provider_refused_window": true,
         }))
     );
@@ -4608,6 +4609,107 @@ async fn a_failed_stream_is_answered_by_a_retry_in_its_group_under_the_budget_th
             })),
             1,
         )
+    );
+}
+
+#[rstest]
+#[case::permission_denied(failure(FailureKind::PermissionDenied, 403))]
+#[case::authentication(failure(FailureKind::Authentication, 401))]
+#[tokio::test]
+async fn a_stream_refused_before_content_is_retried_on_another_deployment_of_its_group(
+    config: RouterConfig,
+    #[case] refused: AttemptError,
+) {
+    let host = Arc::new(ScriptedHost::default());
+    let router = router(config, json!({"num_retries": 1}), host.clone());
+    let mut served_by = Vec::new();
+
+    for _ in 0..16 {
+        let retried = router
+            .retry_stream(
+                Op::from("aresponses"),
+                request(),
+                origin_on("a1"),
+                refused.clone(),
+            )
+            .await
+            .unwrap();
+        served_by.push(retried.output.response);
+    }
+
+    assert_eq!(served_by, vec!["a2".to_owned(); 16]);
+}
+
+#[rstest]
+#[case::permission_denied(failure(FailureKind::PermissionDenied, 403))]
+#[case::authentication(failure(FailureKind::Authentication, 401))]
+#[tokio::test]
+async fn a_stream_refused_on_two_deployments_is_answered_by_the_third_of_its_group(
+    #[case] refused: AttemptError,
+) {
+    let config: RouterConfig = serde_json::from_value(json!({
+        "model_list": [
+            {"model_name": "primary", "litellm_params": {"model": "openai/a"}, "model_info": {"id": "a1"}},
+            {"model_name": "primary", "litellm_params": {"model": "openai/b"}, "model_info": {"id": "a2"}},
+            {"model_name": "primary", "litellm_params": {"model": "openai/c"}, "model_info": {"id": "a3"}},
+        ]
+    }))
+    .unwrap();
+    let host = Arc::new(ScriptedHost::failing("primary", vec![refused.clone()]));
+    let router = router(config, json!({"num_retries": 2}), host.clone());
+
+    let retried = router
+        .retry_stream(Op::from("aresponses"), request(), origin_on("a1"), refused)
+        .await
+        .unwrap();
+
+    let selected = host.selected();
+    let mut tried = selected.clone();
+    tried.sort();
+    assert_eq!(
+        (tried, Some(&retried.output.response)),
+        (vec!["a2".to_owned(), "a3".to_owned()], selected.last())
+    );
+}
+
+#[rstest]
+#[case::permission_denied(failure(FailureKind::PermissionDenied, 403))]
+#[case::authentication(failure(FailureKind::Authentication, 401))]
+#[tokio::test]
+async fn a_retried_stream_refused_after_it_opened_is_answered_by_the_deployment_that_never_refused(
+    #[case] refused: AttemptError,
+) {
+    let config: RouterConfig = serde_json::from_value(json!({
+        "model_list": [
+            {"model_name": "primary", "litellm_params": {"model": "openai/a", "weight": 49}, "model_info": {"id": "a1"}},
+            {"model_name": "primary", "litellm_params": {"model": "openai/b", "weight": 49}, "model_info": {"id": "a2"}},
+            {"model_name": "primary", "litellm_params": {"model": "openai/c", "weight": 2}, "model_info": {"id": "a3"}},
+        ]
+    }))
+    .unwrap();
+    let host = Arc::new(ScriptedHost::default());
+    let router = router(config, json!({"num_retries": 2}), host.clone());
+
+    let first = router
+        .retry_stream(
+            Op::from("aresponses"),
+            request(),
+            origin_on("a1"),
+            refused.clone(),
+        )
+        .await
+        .unwrap();
+    let second = router
+        .retry_stream(Op::from("aresponses"), request(), first.origin, refused)
+        .await
+        .unwrap();
+
+    let selected = host.selected();
+    let mut tried = selected.clone();
+    tried.sort();
+    assert_eq!(
+        (tried, Some(&second.output.response)),
+        (vec!["a2".to_owned(), "a3".to_owned()], selected.last())
     );
 }
 

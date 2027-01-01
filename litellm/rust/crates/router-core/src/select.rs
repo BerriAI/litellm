@@ -130,6 +130,8 @@ pub(crate) struct SelectInputs {
     /// A weighted failover hop's `_excluded_deployment_ids`: never picked.
     pub excluded_ids: Arc<[String]>,
     pub refused_ids: Vec<String>,
+    /// The deployments the level's attempts failed on with a status no retry clears.
+    pub declined_ids: Vec<String>,
     /// Stop before the plugins, order and skip filters: the group less cooldowns and blocked
     /// deployments, which `_async_get_healthy_deployments` counts when deciding whether to retry.
     pub count_only: bool,

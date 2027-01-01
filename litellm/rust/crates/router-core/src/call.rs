@@ -1448,7 +1448,6 @@ impl<H: RouterHost> Call<'_, H> {
             .map(|c| retry_deployment_count(&c, c.routable()))
             .unwrap_or(0);
 
-        let mut declined_ids: Vec<String> = Vec::new();
         let mut benched_ids: Vec<String> = Vec::new();
         for retry in 0..=num_retries {
             if retry > 0 {
@@ -1524,15 +1523,15 @@ impl<H: RouterHost> Call<'_, H> {
                 .status
                 .is_some_and(|status| !should_retry_status(status));
             if let Some(id) = refused_by {
-                if declined && !declined_ids.contains(id) {
-                    declined_ids.push(id.clone());
+                if declined && !inputs.declined_ids.contains(id) {
+                    inputs.declined_ids.push(id.clone());
                 }
                 if !benched_ids.contains(id) && self.pod_cooling(&failure).await {
                     benched_ids.push(id.clone());
                 }
             }
             inputs.skipped_ids = retry_skips(
-                &declined_ids,
+                &inputs.declined_ids,
                 &benched_ids,
                 &healthy_deployments,
                 &inputs.failed_ids,
@@ -1542,7 +1541,7 @@ impl<H: RouterHost> Call<'_, H> {
             if failure.is_a("UnsupportedEndpointError")
                 && healthy_deployments
                     .iter()
-                    .all(|d| declined_ids.contains(&d.id))
+                    .all(|d| inputs.declined_ids.contains(&d.id))
             {
                 return Err(refused_or(refusal, failed));
             }
@@ -1840,6 +1839,7 @@ impl<H: RouterHost> Call<'_, H> {
             max_retries,
             model_group_size: snapshot.registry.model_list_len(&target.group),
             refused_ids: inputs.refused_ids.clone(),
+            declined_ids: inputs.declined_ids.clone(),
             provider_refused_window: level.chain.provider_refused_window,
             failover_excluded: failed_in_order_levels(
                 level,
@@ -2130,6 +2130,7 @@ impl<H: RouterHost> Call<'_, H> {
             max_retries,
             model_group_size: snapshot.registry.model_list_len(&target.group),
             refused_ids: Vec::new(),
+            declined_ids: Vec::new(),
             provider_refused_window: level.chain.provider_refused_window,
             failover_excluded: target.failover_excluded.clone(),
             attempted_targets: level.chain.attempted_targets(),

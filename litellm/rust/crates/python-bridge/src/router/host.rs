@@ -260,6 +260,7 @@ pub(crate) enum HostCall {
         model_group_size: usize,
         shape: AttemptShape,
         refused_ids: Vec<String>,
+        declined_ids: Vec<String>,
         provider_refused_window: bool,
         failover_excluded: Arc<[String]>,
         attempted_targets: Vec<FallbackTarget>,
@@ -471,7 +472,7 @@ impl HostCallResponse {
 #[derive(Debug)]
 pub(crate) enum Finish {
     /// `start`: the call's response.
-    Call(RouterResponse<()>),
+    Call(Box<RouterResponse<()>>),
     /// `retry_stream`: a retry that served nothing, which Python reads as a failed step.
     StreamRetryFailed {
         error: Error,
@@ -511,7 +512,7 @@ pub(crate) enum Finish {
 /// One step of a call: what it is blocked on, or how it ended.
 #[derive(Debug)]
 pub(crate) enum Step {
-    HostCall(HostCall),
+    HostCall(Box<HostCall>),
     Done(Finish),
     Failed(Error),
 }
@@ -897,6 +898,7 @@ impl RouterHost for PythonRouterHost {
             model_group_size: attempt.model_group_size,
             shape: AttemptShape::of(attempt),
             refused_ids: attempt.refused_ids.clone(),
+            declined_ids: attempt.declined_ids.clone(),
             provider_refused_window: attempt.provider_refused_window,
             failover_excluded: attempt.failover_excluded.clone(),
             attempted_targets: attempt.attempted_targets.clone(),
@@ -1297,7 +1299,7 @@ impl Driver {
                     return Err(DriveError::Stalled);
                 };
                 self.pending_call = Some(call.clone());
-                Ok(Step::HostCall(call))
+                Ok(Step::HostCall(Box::new(call)))
             }
         }
     }
@@ -1316,6 +1318,22 @@ mod tests {
     use serde_json::{Value, json};
 
     use super::*;
+
+    impl Step {
+        fn host_call(&self) -> Option<&HostCall> {
+            match self {
+                Step::HostCall(call) => Some(call.as_ref()),
+                _ => None,
+            }
+        }
+
+        fn into_host_call(self) -> Option<HostCall> {
+            match self {
+                Step::HostCall(call) => Some(*call),
+                _ => None,
+            }
+        }
+    }
 
     fn router(config: Value, dynamic: Value) -> Router {
         let config: RouterConfig = serde_json::from_value(config).unwrap();
@@ -1340,7 +1358,7 @@ mod tests {
             router
                 .call(&PythonRouterHost, Op::from("acompletion"), request)
                 .await
-                .map(Finish::Call)
+                .map(|response| Finish::Call(Box::new(response)))
                 .map_err(|ended| ended.error)
         })
     }
@@ -1430,7 +1448,7 @@ mod tests {
         /// step.
         fn resume(&mut self, driver: &mut Driver, response: Option<HostCallResponse>) -> Step {
             let mut step = driver.resume(response).unwrap();
-            while let Step::HostCall(call @ HostCall::Cache { .. }) = &step {
+            while let Some(call @ HostCall::Cache { .. }) = step.host_call() {
                 let response = self.respond(call);
                 step = driver.resume(Some(response)).unwrap();
             }
@@ -1450,13 +1468,13 @@ mod tests {
     fn a_first_attempt_success_is_done(pair: Router) {
         let mut store = Store::default();
         let mut driver = start(&pair, "primary");
-        let Step::HostCall(HostCall::Attempt {
+        let Some(HostCall::Attempt {
             deployment_id,
             model_group,
             retry: 0,
             fallback_depth: 0,
             ..
-        }) = store.resume(&mut driver, None)
+        }) = store.resume(&mut driver, None).into_host_call()
         else {
             panic!("the call should start with an attempt");
         };
@@ -1479,10 +1497,10 @@ mod tests {
     fn cooldown_reads_are_cache_steps(pair: Router) {
         let mut driver = start(&pair, "primary");
         let step = driver.resume(None).unwrap();
-        let Step::HostCall(HostCall::Cache(CacheCall::Cooldowns { ids })) = step else {
+        let Some(HostCall::Cache(CacheCall::Cooldowns { ids })) = step.host_call() else {
             panic!("the call should read cooldowns first, got {step:?}");
         };
-        assert_eq!(ids, ["a1", "a2"]);
+        assert_eq!(*ids, ["a1", "a2"]);
     }
 
     #[rstest]
@@ -1503,13 +1521,13 @@ mod tests {
             StepKind::Attempt
         );
         let step = store.resume(&mut driver, Some(rate_limited()));
-        let Step::HostCall(HostCall::Sleep { seconds }) = step else {
+        let Some(HostCall::Sleep { seconds }) = step.host_call() else {
             panic!("a retry should sleep first, got {step:?}");
         };
-        assert_eq!(seconds > 0.0, backs_off, "slept {seconds}s");
+        assert_eq!(*seconds > 0.0, backs_off, "slept {seconds}s");
         let step = store.resume(&mut driver, Some(HostCallResponse::Slept));
         assert!(
-            matches!(step, Step::HostCall(HostCall::Attempt { retry: 1, .. })),
+            matches!(step.host_call(), Some(HostCall::Attempt { retry: 1, .. })),
             "expected the retry, got {step:?}"
         );
         let Step::Done(Finish::Call(response)) =
@@ -1548,8 +1566,8 @@ mod tests {
             .unwrap();
         for _ in 0..8 {
             let mut call = start(&pair_without_retries, "primary");
-            let Step::HostCall(HostCall::Attempt { deployment_id, .. }) =
-                store.resume(&mut call, None)
+            let Some(HostCall::Attempt { deployment_id, .. }) =
+                store.resume(&mut call, None).into_host_call()
             else {
                 panic!("the call should attempt the healthy deployment");
             };
@@ -1608,15 +1626,15 @@ mod tests {
             HostCallResponse::Attempt(Err(AttemptError::new(FailureKind::BadRequest, Some(400))));
         let step = store.resume(&mut driver, Some(bad_request));
         assert!(
-            matches!(&step, Step::HostCall(HostCall::AllowFallback { target }) if target == "backup"),
+            matches!(step.host_call(), Some(HostCall::AllowFallback { target }) if target == "backup"),
             "expected the fallback check, got {step:?}"
         );
         let step = store.resume(&mut driver, Some(HostCallResponse::AllowFallback(true)));
         assert!(
-            matches!(&step, Step::HostCall(HostCall::Attempt { deployment_id, fallback_depth: 1, .. }) if deployment_id == "b1"),
+            matches!(step.host_call(), Some(HostCall::Attempt { deployment_id, fallback_depth: 1, .. }) if deployment_id == "b1"),
             "expected the fallback attempt, got {step:?}"
         );
-        let Step::HostCall(HostCall::Attempt { shape, .. }) = &step else {
+        let Some(HostCall::Attempt { shape, .. }) = step.host_call() else {
             unreachable!()
         };
         assert_eq!(
@@ -1690,7 +1708,7 @@ mod tests {
         let mut store = Store::default();
         let mut driver = start(&pair, "primary");
         let step = driver.resume(None).unwrap();
-        let Step::HostCall(call @ HostCall::Cache(CacheCall::Cooldowns { .. })) = &step else {
+        let Some(call @ HostCall::Cache(CacheCall::Cooldowns { .. })) = step.host_call() else {
             panic!("expected the cooldown read, got {step:?}");
         };
         let error = driver.resume(Some(response)).unwrap_err();
@@ -1715,23 +1733,23 @@ mod tests {
         let mut store = Store::default();
         let mut driver = start(&router, "primary");
         let step = store.resume(&mut driver, None);
-        let Step::HostCall(HostCall::Select {
+        let Some(HostCall::Select {
             stage: Stage::Strategy { strategy, records },
             candidates,
             ..
-        }) = step
+        }) = step.host_call()
         else {
             panic!("a host strategy should ask for a selection, got {step:?}");
         };
         assert_eq!(strategy, "least-busy");
-        assert_eq!(candidates, ["a1", "a2"]);
+        assert_eq!(*candidates, ["a1", "a2"]);
         assert!(records.is_empty(), "distinct ids send no records");
         let step = store.resume(
             &mut driver,
             Some(HostCallResponse::Select(vec!["a2".to_owned()])),
         );
         assert!(
-            matches!(&step, Step::HostCall(HostCall::Attempt { deployment_id, .. }) if deployment_id == "a2"),
+            matches!(step.host_call(), Some(HostCall::Attempt { deployment_id, .. }) if deployment_id == "a2"),
             "expected the picked deployment, got {step:?}"
         );
     }
@@ -1770,10 +1788,10 @@ mod tests {
         let mut store = Store::default();
         let mut driver = start(&router, "primary");
         let step = store.resume(&mut driver, None);
-        let Step::HostCall(HostCall::Select {
+        let Some(HostCall::Select {
             stage: Stage::Strategy { records, .. },
             ..
-        }) = step
+        }) = step.host_call()
         else {
             panic!("a host strategy should ask for a selection, got {step:?}");
         };
@@ -1784,7 +1802,7 @@ mod tests {
         );
         let step = store.resume(&mut driver, Some(HostCallResponse::Positions(vec![1])));
         assert!(
-            matches!(&step, Step::HostCall(HostCall::Attempt { deployment, .. })
+            matches!(step.host_call(), Some(HostCall::Attempt { deployment, .. })
                 if deployment["litellm_params"]["api_base"] == "https://second.example"),
             "expected the second entry, got {step:?}"
         );
@@ -1846,7 +1864,7 @@ mod tests {
             HostCallResponse::Attempt(Err(AttemptError::new(FailureKind::BadRequest, Some(400))));
         let step = store.resume(&mut driver, Some(bad_request));
         assert!(
-            matches!(&step, Step::HostCall(HostCall::RefuseFallbacks { level: 0, targets }) if targets.0.len() == 1),
+            matches!(step.host_call(), Some(HostCall::RefuseFallbacks { level: 0, targets }) if targets.0.len() == 1),
             "expected the chain's check, got {step:?}"
         );
         let Step::Failed(error) =
