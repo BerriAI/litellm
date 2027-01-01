@@ -884,11 +884,11 @@ _LiveSessionRejection = _LiveProviderUnsupported | _LiveGuardrailsUnsupported
 
 
 def _live_session_rejection(
-    custom_llm_provider: str, litellm_metadata: Mapping[str, object]
+    custom_llm_provider: str, litellm_metadata: Mapping[str, object], guardrails_apply: bool
 ) -> _LiveSessionRejection | None:
     if custom_llm_provider != "openai" and custom_llm_provider not in AZURE_OPENAI_AUDIO_PROVIDERS:
         return _LiveProviderUnsupported(provider=custom_llm_provider)
-    if _realtime_guardrail_configured(litellm_metadata):
+    if guardrails_apply and _realtime_guardrail_configured(litellm_metadata):
         return _LiveGuardrailsUnsupported()
     return None
 
@@ -950,8 +950,12 @@ async def _alive_session(
     litellm_params: Mapping[str, object],
     attach: LiveAttach | None = None,
     client_frame_gate: LiveProviderFrameGate | None = None,
+    upstream: LiveUpstream | None = None,
 ) -> None:
-    rejection: Final = _live_session_rejection(custom_llm_provider, litellm_metadata)
+    meters_a_passthrough_session: Final = upstream is not None and attach is not None and attach.metered
+    rejection: Final = _live_session_rejection(
+        custom_llm_provider, litellm_metadata, guardrails_apply=not meters_a_passthrough_session
+    )
     if rejection is not None:
         _raise_live_session_rejection(rejection)
     provider_frame_gate: Final = client_frame_gate
@@ -961,6 +965,19 @@ async def _alive_session(
             return _RelayedUnchanged(frame=client_frame)
         return await provider_frame_gate(client_frame, custom_llm_provider)
 
+    if upstream is not None:
+        await openai_live_sessions.async_live_session(
+            model=model,
+            websocket=websocket,
+            logging_obj=litellm_logging_obj,
+            session_start=session_start,
+            api_base=upstream.url,
+            api_key=None,
+            upstream=upstream,
+            attach=attach,
+            client_frame_gate=None if provider_frame_gate is None else _gated,
+        )
+        return
     if custom_llm_provider in AZURE_OPENAI_AUDIO_PROVIDERS:
         azure_upstream: Final = await _azure_live_upstream(api_base, api_key, azure_ad_token, litellm_params)
         await openai_live_sessions.async_live_session(
@@ -1108,6 +1125,7 @@ async def _arealtime(
     realtime_mode: str = "realtime",
     live_attach: LiveAttach | None = None,
     live_client_frame_gate: LiveProviderFrameGate | None = None,
+    live_upstream: LiveUpstream | None = None,
     **kwargs: object,
 ) -> None:
     """
@@ -1186,6 +1204,7 @@ async def _arealtime(
             litellm_params=deployment_params,
             attach=live_attach,
             client_frame_gate=live_client_frame_gate,
+            upstream=live_upstream,
         )
         return
 

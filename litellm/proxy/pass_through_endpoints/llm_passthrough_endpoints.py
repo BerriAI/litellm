@@ -206,12 +206,14 @@ from litellm.proxy.pass_through_endpoints.pass_through_endpoints import (
     STORED_PROMPT_PROBE_MODEL,
     HttpPassThroughEndpointHelpers,
     UpstreamRequest,
+    UpstreamRequestFilter,
     WebsocketFrameModelAllowed,
     WebsocketFrameModelGate,
     WebsocketFrameModelRefused,
     WebsocketFrameModelVerdict,
     WebsocketUpstreamFrameClassifier,
     YieldsToConfiguredPassThroughRoute,
+    _unfiltered_request,  # pyright: ignore[reportPrivateUsage]  # the pass-through's own no-op upstream filter
     create_pass_through_route,
     create_websocket_passthrough_route,
     refuse_websocket,
@@ -271,6 +273,7 @@ if TYPE_CHECKING:
     from litellm.llms.base_llm.vector_store.transformation import BaseVectorStoreConfig
     from litellm.llms.opensearch.vector_stores.index_passthrough import IndexOperation, IndexRefusal
     from litellm.proxy.proxy_server import ProxyConfig as _ProxyConfig
+    from litellm.proxy.realtime_endpoints.live_endpoints import ForwardedLiveCreate
     from litellm.router import Router
     from litellm.vector_stores.fallbacks import VectorStoreTarget
 
@@ -4351,6 +4354,43 @@ async def openai_passthrough_credential(base_target_url: str) -> str | None:
     return await get_workload_identity_bearer_token_for_api_base(base_target_url)
 
 
+_LIVE_SESSIONS_CREATE_PATH: Final = "/v1/live/sessions"
+
+
+def _creates_live_session(method: str, target_url: str) -> bool:
+    return method == "POST" and urlsplit(target_url).path.rstrip("/").endswith(_LIVE_SESSIONS_CREATE_PATH)
+
+
+_NOTHING_FORWARDED: Final[Mapping[str, object]] = MappingProxyType({})
+
+
+class _ForwardedBody:
+    def __init__(self) -> None:
+        self._sent: Final[list[tuple[Mapping[str, object], Mapping[str, object]]]] = []  # mutable-ok: what it sends
+
+    def __call__(
+        self, headers: Mapping[str, str], body: Mapping[str, object] | None, litellm_params: Mapping[str, object]
+    ) -> UpstreamRequest:
+        self._sent.append((_NOTHING_FORWARDED if body is None else body, litellm_params))
+        return headers, body
+
+    def create(self, request_headers: Mapping[str, str]) -> ForwardedLiveCreate:
+        from litellm.proxy.realtime_endpoints.live_endpoints import ForwardedLiveCreate
+
+        body, litellm_params = self._sent[-1] if self._sent else (_NOTHING_FORWARDED, _NOTHING_FORWARDED)
+        return ForwardedLiveCreate(
+            body=body, litellm_params=litellm_params, headers=MappingProxyType(dict(request_headers))
+        )
+
+
+async def _live_sideband_credential(base_target_url: str) -> str | None:
+    try:
+        return await openai_passthrough_credential(base_target_url)
+    except (openai.OpenAIError, httpx.HTTPError, LiteLLMOpenAIError):
+        verbose_proxy_logger.exception("OpenAI credential exchange failed for a Live session's metering sideband")
+        return None
+
+
 @router.api_route(
     "/openai/{endpoint:path}",
     methods=["GET", "POST", "PUT", "DELETE", "PATCH"],
@@ -4388,7 +4428,11 @@ async def openai_proxy_route(
     if openai_api_key is None:
         raise Exception("Required 'OPENAI_API_KEY' in environment to make pass-through calls to OpenAI.")
 
-    return await BaseOpenAIPassThroughHandler.base_openai_pass_through_handler(
+    sessions_url: Final = BaseOpenAIPassThroughHandler.target_url(
+        endpoint, base_target_url, litellm.LlmProviders.OPENAI
+    )
+    forwarded: Final = _ForwardedBody() if _creates_live_session(request.method, sessions_url) else None
+    response: Final = await BaseOpenAIPassThroughHandler.base_openai_pass_through_handler(
         endpoint=endpoint,
         request=request,
         fastapi_response=fastapi_response,
@@ -4396,6 +4440,24 @@ async def openai_proxy_route(
         base_target_url=base_target_url,
         api_key=openai_api_key,
         custom_llm_provider=litellm.LlmProviders.OPENAI,
+        upstream_request_filter=_unfiltered_request if forwarded is None else forwarded,
+    )
+    if forwarded is None or not isinstance(response, Response):
+        return response
+    from litellm.proxy.realtime_endpoints.live_endpoints import (
+        PassThroughLiveUpstream,
+        metered_passthrough_live_session,
+    )
+
+    return await metered_passthrough_live_session(
+        response,
+        forwarded.create(request.headers),
+        user_api_key_dict,
+        PassThroughLiveUpstream(
+            sessions_url=sessions_url,
+            api_base=base_target_url,
+            credential=partial(_live_sideband_credential, base_target_url),
+        ),
     )
 
 
@@ -4798,6 +4860,7 @@ class BaseOpenAIPassThroughHandler:
         custom_llm_provider: litellm.LlmProviders,
         extra_headers: Mapping[str, str] | None = None,
         is_streaming_request: bool | None = None,
+        upstream_request_filter: UpstreamRequestFilter = _unfiltered_request,
     ):
         updated_url: Final = BaseOpenAIPassThroughHandler.target_url(endpoint, base_target_url, custom_llm_provider)
         await _enforce_batch_input_file_ownership(request, urlsplit(updated_url).path, user_api_key_dict)
@@ -4823,6 +4886,7 @@ class BaseOpenAIPassThroughHandler:
                 if custom_llm_provider
                 else None
             ),
+            upstream_request_filter=upstream_request_filter,
         )  # dynamically construct pass-through endpoint based on incoming path
         received_value: Final = await endpoint_func(
             request,

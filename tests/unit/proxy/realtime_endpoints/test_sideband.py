@@ -74,6 +74,62 @@ async def test_a_sideband_has_joined_once_the_relay_to_the_provider_runs(
     assert await join_sideband("/v1/realtime", "rtc_test", _session, rejoin_delays=(_NEVER,)) is joined
 
 
+async def _relay_read_then_closed_before_a_word(client: SidebandClientWebSocket) -> None:
+    reading: Final = asyncio.create_task(client.receive_text())
+    await asyncio.sleep(0)
+    await client.close(code=1008, reason="OpenAI websocket passthrough is disabled")
+    with pytest.raises(WebSocketDisconnect):
+        await reading
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("first_frame", "joined"),
+    [
+        (None, False),
+        ('{"type":"session.started"}', True),
+        ('{"type":"error","error":{"message":"rate limited"}}', False),
+    ],
+    ids=["relay-started-and-closed-before-a-word", "first-session-event", "route-refused-the-session"],
+)
+async def test_a_sideband_that_waits_for_a_session_event_joins_only_once_the_provider_sends_one(
+    first_frame: str | None, joined: bool
+) -> None:
+    async def _session(client: SidebandClientWebSocket, _metered_seconds: float) -> None:
+        if first_frame is not None:
+            await client.send_text(first_frame)
+        await _relay_read_then_closed_before_a_word(client)
+
+    assert (
+        await join_sideband(
+            "/v1/live/sessions", "live_test", _session, rejoin_delays=(_NEVER,), joins_on_session_event=True
+        )
+        is joined
+    )
+
+
+@pytest.mark.asyncio
+async def test_a_sideband_that_waits_for_a_session_event_stops_rejoining_a_hop_that_closes_before_a_word() -> None:
+    opened: Final[list[str]] = []
+
+    async def _session(client: SidebandClientWebSocket, _metered_seconds: float) -> None:
+        opened.append(client.url.path)
+        if len(opened) == 1:
+            await client.send_text('{"type":"session.started"}')
+            return
+        await _relay_read_then_closed_before_a_word(client)
+
+    assert (
+        await join_sideband(
+            "/v1/live/sessions", "live_test", _session, rejoin_delays=(0, 0), joins_on_session_event=True
+        )
+        is True
+    )
+    await _background_work_done()
+
+    assert opened == ["/v1/live/sessions"] * 3, "one join, then one rejoin per delay, none of them counted as joined"
+
+
 @pytest.mark.asyncio
 async def test_a_sideband_that_never_reaches_the_provider_is_given_up_on_and_stopped() -> None:
     outcome: Final[asyncio.Future[str]] = asyncio.get_running_loop().create_future()

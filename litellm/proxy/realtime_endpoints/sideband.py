@@ -83,8 +83,9 @@ class _Settlement:
 class SidebandClientWebSocket:
     """Stands in for the caller's socket on a session the proxy only listens to."""
 
-    def __init__(self, path: str) -> None:
+    def __init__(self, path: str, *, joins_on_session_event: bool = False) -> None:
         self.scope: Final[Mapping[str, object]] = {"type": "websocket", "path": path, "headers": ()}
+        self._joins_on_session_event: Final = joins_on_session_event
         self.headers: Final = Headers()
         self.url: Final = URL(path)
         self._closed: Final = asyncio.Event()
@@ -146,7 +147,8 @@ class SidebandClientWebSocket:
 
     async def receive_text(self) -> str:
         # The relay reads its client only once the provider accepted the connection.
-        self.settle(not self._closed.is_set())
+        if not self._joins_on_session_event:
+            self.settle(not self._closed.is_set())
         await self._closed.wait()
         raise WebSocketDisconnect(code=1000)
 
@@ -187,13 +189,15 @@ async def _joined_session(
     metered_seconds: float,
     timeout: float,
     wind_down: float,
+    *,
+    joins_on_session_event: bool = False,
 ) -> _JoinedSession | SidebandClientWebSocket:
     """Run one metering session in the background and hand it back once it joined the call, or its client if not.
 
     A refused session gets `wind_down` seconds to release its budget hold and parallel slot before it is stopped.
     One that is still on its way to the provider is stopped at once, so it cannot join and bill a call given up on.
     """
-    client: Final = SidebandClientWebSocket(path)
+    client: Final = SidebandClientWebSocket(path, joins_on_session_event=joins_on_session_event)
     task: Final = asyncio.create_task(start(client, metered_seconds))
     _SIDEBAND_TASKS.add(task)
     task.add_done_callback(_SIDEBAND_TASKS.discard)
@@ -230,6 +234,8 @@ async def _rejoined(
     delays: Sequence[float],
     own_refusals_left: int = _SIDEBAND_MAX_OWN_REFUSALS,
     last_refusal: str = "no rejoin was tried",
+    *,
+    joins_on_session_event: bool = False,
 ) -> _JoinedSession | _GaveUp | _TurnedAway | _CallGone:
     """Try to rejoin the call after each delay, until one try joins, the provider says the call is gone, or none are left.
 
@@ -243,7 +249,12 @@ async def _rejoined(
         return _GaveUp(last_refusal=last_refusal)
     await asyncio.sleep(delays[0])
     attempt: Final = await _joined_session(
-        path, start, metered_seconds, SIDEBAND_ATTACH_TIMEOUT_SECONDS, _SIDEBAND_WIND_DOWN_SECONDS
+        path,
+        start,
+        metered_seconds,
+        SIDEBAND_ATTACH_TIMEOUT_SECONDS,
+        _SIDEBAND_WIND_DOWN_SECONDS,
+        joins_on_session_event=joins_on_session_event,
     )
     if isinstance(attempt, _JoinedSession):
         return attempt
@@ -256,6 +267,7 @@ async def _rejoined(
         delays[1:],
         own_refusals_left - (1 if attempt.refused_by_proxy else 0),
         attempt.refusal or last_refusal,
+        joins_on_session_event=joins_on_session_event,
     )
 
 
@@ -277,6 +289,8 @@ async def _stay_joined(
     metered_seconds: float,
     rejoins_left: int,
     rejoin_delays: Sequence[float],
+    *,
+    joins_on_session_event: bool = False,
 ) -> None:
     """Rejoin the call each time its metering session drops, until the provider says the call is over.
 
@@ -295,9 +309,20 @@ async def _stay_joined(
         _log_gave_up(call_id, path, f"it dropped again after {_SIDEBAND_MAX_REJOINS} rejoins", logging.INFO)
         return
     now_metered_seconds: Final = metered_seconds + joined.client.billed_seconds
-    match await _rejoined(path, start, now_metered_seconds, rejoin_delays):
+    match await _rejoined(
+        path, start, now_metered_seconds, rejoin_delays, joins_on_session_event=joins_on_session_event
+    ):
         case _JoinedSession() as rejoined:
-            await _stay_joined(path, call_id, start, rejoined, now_metered_seconds, rejoins_left - 1, rejoin_delays)
+            await _stay_joined(
+                path,
+                call_id,
+                start,
+                rejoined,
+                now_metered_seconds,
+                rejoins_left - 1,
+                rejoin_delays,
+                joins_on_session_event=joins_on_session_event,
+            )
         case _GaveUp(last_refusal=last_refusal):
             _log_gave_up(call_id, path, last_refusal)
         case _TurnedAway(last_refusal=last_refusal):
@@ -321,23 +346,39 @@ async def join_sideband(
     timeout: float = SIDEBAND_ATTACH_TIMEOUT_SECONDS,
     wind_down: float = _SIDEBAND_WIND_DOWN_SECONDS,
     rejoin_delays: Sequence[float] = _SIDEBAND_REJOIN_DELAYS_SECONDS,
+    *,
+    joins_on_session_event: bool = False,
 ) -> bool:
     """Meter a call from a session `start` opens on a sideband client, and say whether it joined the call.
 
     `start` also gets the seconds of the call earlier sessions billed, for a provider whose usage is a
     running total. A session reports its own on the client with `bill_seconds`.
 
+    A session joins once its relay to the provider runs, or with `joins_on_session_event` only once the provider
+    sent an event of the session, since a hop between the proxy and the provider can accept a socket it then closes.
+
     A call whose sideband did not join would run unmetered, so its creator refuses it. Once joined, the
     sideband is reopened when it drops while the call is still running, after each of `rejoin_delays` in turn.
     """
-    joined: Final = await _joined_session(path, start, 0.0, timeout, wind_down)
+    joined: Final = await _joined_session(
+        path, start, 0.0, timeout, wind_down, joins_on_session_event=joins_on_session_event
+    )
     if not isinstance(joined, _JoinedSession):
         verbose_proxy_logger.warning(
             "The proxy's sideband could not join %s on %s to meter it: %s", call_id, path, joined.refusal
         )
         return False
     supervisor: Final = asyncio.create_task(
-        _stay_joined(path, call_id, start, joined, 0.0, _SIDEBAND_MAX_REJOINS, rejoin_delays)
+        _stay_joined(
+            path,
+            call_id,
+            start,
+            joined,
+            0.0,
+            _SIDEBAND_MAX_REJOINS,
+            rejoin_delays,
+            joins_on_session_event=joins_on_session_event,
+        )
     )
     _SIDEBAND_SUPERVISORS.add(supervisor)
     supervisor.add_done_callback(_SIDEBAND_SUPERVISORS.discard)

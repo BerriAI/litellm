@@ -17,8 +17,10 @@ import openai
 import pytest
 import respx
 from openai import AsyncOpenAI
-from websockets.exceptions import ConnectionClosed, ConnectionClosedError
+from websockets.datastructures import Headers
+from websockets.exceptions import ConnectionClosed, ConnectionClosedError, InvalidStatus
 from websockets.frames import Close
+from websockets.http11 import Response as HandshakeResponse
 
 import litellm
 from litellm.constants import REALTIME_SESSION_FAILURE_LOGGED_KEY
@@ -3231,6 +3233,109 @@ async def test_arealtime_live_attach_reaches_the_live_handler(monkeypatch: pytes
 
     assert captured.values is not None
     assert captured.values["attach"] is attach
+
+
+class _RecordsTheAttach:
+    def __init__(self) -> None:
+        self.attaches: Final[list[tuple[str, dict[str, str]]]] = []  # mutable-ok: records each attach opened
+
+    def __call__(self, url: str, *, additional_headers: Mapping[str, str], **_kwargs: object) -> "_RecordsTheAttach":
+        self.attaches.append((url, dict(additional_headers)))
+        return self
+
+    async def __aenter__(self) -> None:
+        raise InvalidStatus(HandshakeResponse(404, "Not Found", Headers(), b""))
+
+    async def __aexit__(self, *_exc: object) -> None:
+        return None
+
+
+def _closing_client() -> MagicMock:
+    client: Final = MagicMock()
+    client.send_text = AsyncMock()
+    client.close = AsyncMock()
+    return client
+
+
+@pytest.mark.asyncio
+async def test_arealtime_attaches_a_live_session_on_the_upstream_it_is_given(monkeypatch: pytest.MonkeyPatch) -> None:
+    provider: Final = _RecordsTheAttach()
+    monkeypatch.setattr("websockets.connect", provider)
+
+    await realtime_main._arealtime.__wrapped__(
+        model="gpt-live-1.2",
+        websocket=_closing_client(),
+        litellm_logging_obj=FakeLogging(),
+        custom_llm_provider="openai",
+        api_key="deployment-key",
+        live_session_start={"type": "session.start", "session": {"model": "gpt-live-1.2"}},
+        live_attach=LiveAttach(session_id="live_abc", metered=True),
+        live_upstream=LiveUpstream(
+            url="wss://gateway.example/openai/v1/live/sessions",
+            headers=MappingProxyType({"Authorization": "Bearer pass-through-key"}),
+        ),
+    )
+
+    assert provider.attaches == [
+        ("wss://gateway.example/openai/v1/live/sessions/live_abc/attach", {"Authorization": "Bearer pass-through-key"})
+    ]
+
+
+@pytest.fixture
+def default_on_guardrail(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(
+        litellm,
+        "callbacks",
+        [CustomGuardrail(guardrail_name="default-on", event_hook=GuardrailEventHooks.pre_call, default_on=True)],
+    )
+
+
+_PASSTHROUGH_UPSTREAM: Final = LiveUpstream(
+    url="wss://gateway.example/openai/v1/live/sessions",
+    headers=MappingProxyType({"Authorization": "Bearer pass-through-key"}),
+)
+
+
+async def _attach_live_session(metered: bool, live_upstream: LiveUpstream | None) -> None:
+    await realtime_main._arealtime.__wrapped__(
+        model="openai/gpt-live-1.2",
+        websocket=_closing_client(),
+        litellm_logging_obj=FakeLogging(),
+        api_key="deployment-key",
+        live_session_start={"type": "session.start", "session": {"model": "gpt-live-1.2"}},
+        live_attach=LiveAttach(session_id="live_abc", metered=metered),
+        live_upstream=live_upstream,
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("default_on_guardrail")
+async def test_arealtime_lets_the_passthrough_meter_on_its_own_upstream_past_a_default_on_guardrail(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    provider: Final = _RecordsTheAttach()
+    monkeypatch.setattr("websockets.connect", provider)
+
+    await _attach_live_session(metered=True, live_upstream=_PASSTHROUGH_UPSTREAM)
+
+    assert [url for url, _headers in provider.attaches] == [
+        "wss://gateway.example/openai/v1/live/sessions/live_abc/attach"
+    ]
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("default_on_guardrail")
+@pytest.mark.parametrize("metered", [True, False], ids=["live-route-metering-sideband", "client-attach"])
+async def test_arealtime_still_refuses_an_attach_without_its_own_upstream_a_default_on_guardrail_would_have_to_check(
+    monkeypatch: pytest.MonkeyPatch, metered: bool
+) -> None:
+    provider: Final = _RecordsTheAttach()
+    monkeypatch.setattr("websockets.connect", provider)
+
+    with pytest.raises(ValueError, match="Guardrails are not supported on OpenAI Live sessions"):
+        await _attach_live_session(metered=metered, live_upstream=None)
+
+    assert provider.attaches == []
 
 
 @pytest.mark.asyncio

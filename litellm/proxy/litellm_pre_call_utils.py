@@ -4125,6 +4125,7 @@ async def add_litellm_data_to_request(
     pricing_rates: ReferenceRateLookup = reference_rates,
     *,
     route_type: str | None = None,
+    checks_enforced_params: bool = True,
 ):
     """
     Adds LiteLLM-specific data to the request.
@@ -4136,6 +4137,7 @@ async def add_litellm_data_to_request(
         general_settings (Optional[Dict[str, Any]], optional): General settings. Defaults to None.
         version (Optional[str], optional): Version. Defaults to None.
         route_type: The dispatch type supplied by the proxy handler.
+        checks_enforced_params: Refuse a request that lacks a param the key, team, or proxy enforces.
 
     Returns:
         dict: The modified data dictionary.
@@ -4724,12 +4726,13 @@ async def add_litellm_data_to_request(
     ## ENFORCED PARAMS CHECK
     # loop through each enforced param
     # example enforced_params ['user', 'metadata', 'metadata.generation_name']
-    _enforced_params_check(
-        request_body=data,
-        general_settings=general_settings,
-        user_api_key_dict=user_api_key_dict,
-        premium_user=premium_user,
-    )
+    if checks_enforced_params:
+        _enforced_params_check(
+            request_body=data,
+            general_settings=general_settings,
+            user_api_key_dict=user_api_key_dict,
+            premium_user=premium_user,
+        )
 
     if stampable_hash is not None and route_type == "anthropic_messages":
         request_fields: Final = cast("Mapping[str, object]", data)  # cast-ok: normalized request has string keys

@@ -3572,6 +3572,10 @@ SHADOW_EVAL_JUDGE_CALL_ORIGIN: Final[InternalCallOrigin] = "shadow_eval_judge"
 LLM_AS_A_JUDGE_GUARDRAIL_CALL_ORIGIN: Final[InternalCallOrigin] = "llm_as_a_judge_guardrail"
 BACKGROUND_RESPONSE_COST_POLL_CALL_ORIGIN: Final[InternalCallOrigin] = "background_response_cost_poll"
 BACKGROUND_RESPONSE_STATUS_POLL_CALL_ORIGIN: Final[InternalCallOrigin] = "background_response_status_poll"
+LIVE_PASSTHROUGH_METER_CALL_ORIGIN: Final = "live_passthrough_meter"
+SPEND_WITHOUT_REQUEST_CALL_ORIGINS: Final = frozenset(
+    {BACKGROUND_RESPONSE_COST_POLL_CALL_ORIGIN, LIVE_PASSTHROUGH_METER_CALL_ORIGIN}
+)
 
 
 class StandardLoggingHeuristicV2Forecast(TypedDict):

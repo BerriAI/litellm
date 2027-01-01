@@ -584,6 +584,21 @@ def test_report_only_or_invalid_guardrail_prices_remain_untracked(cost_fields: M
     assert dict(model.key)["task_type"] == "debugging"
 
 
+def test_the_ledger_adds_a_live_pass_through_meter_rows_model_spend_without_a_request() -> None:
+    row: Final[Mapping[str, object]] = {
+        "startTime": _NOW,
+        "model": "openai/gpt-live-1.2",
+        "model_group": "gpt-live-1.2",
+        "custom_llm_provider": "openai",
+        "status": "success",
+        "spend": 0.5,
+        "metadata": {INTERNAL_CALL_ORIGIN_METADATA_KEY: "live_passthrough_meter"},
+    }
+    model: Final = next(item for item in project(row) if item.table == "LiteLLM_DailyModelUsage")
+    increments: Final = dict(model.increments)
+    assert (increments["spend"], increments["request_count"], increments["successful_requests"]) == (0.5, 0, 0)
+
+
 @pytest.mark.parametrize("organization_id", [None, "", "charged-org"])
 def test_daily_organization_uses_frozen_charged_identity(organization_id: str | None) -> None:
     row: Final[Mapping[str, object]] = {

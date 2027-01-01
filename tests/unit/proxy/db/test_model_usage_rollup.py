@@ -193,17 +193,22 @@ def test_only_successful_caller_requests_with_a_duration_count_toward_response_t
 
 
 @pytest.mark.asyncio
-async def test_a_background_response_billing_row_adds_spend_but_no_request() -> None:
-    """A background response is billed by a later event, not by the create the client sent, so
-    model insights counts its spend and tokens once and its request once, from the create."""
+@pytest.mark.parametrize(
+    "billing_origin",
+    [BACKGROUND_RESPONSE_COST_POLL_CALL_ORIGIN, "live_passthrough_meter"],
+    ids=["background-response", "live-session-created-through-the-pass-through"],
+)
+async def test_a_billing_row_for_a_call_its_create_already_counted_adds_spend_but_no_request(
+    billing_origin: str,
+) -> None:
+    """A background response or a Live session created through the pass-through is billed by a later row,
+    not by the create the client sent, so model insights counts its spend and tokens once and its request
+    once, from the create."""
     batcher = _FakeBatcher()
     prisma = _prisma(MagicMock(return_value=batcher))
     create = build_model_usage_transaction(_payload(spend=0.0))
     billing = build_model_usage_transaction(
-        _payload(
-            spend=0.5,
-            metadata=json.dumps({INTERNAL_CALL_ORIGIN_METADATA_KEY: BACKGROUND_RESPONSE_COST_POLL_CALL_ORIGIN}),
-        )
+        _payload(spend=0.5, metadata=json.dumps({INTERNAL_CALL_ORIGIN_METADATA_KEY: billing_origin}))
     )
     assert create is not None and billing is not None
 
