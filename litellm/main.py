@@ -4911,6 +4911,15 @@ def _chat_config_defaults(chat_handler: _CompletionRoute | None, azure_detection
 class _CallParams:
     mapping_args: Mapping[str, object]
     raw_config_defaults: Mapping[str, object]
+    openai_only_completion_limit: object
+
+    def under_the_config_limit_name(self, mapped: Mapping[str, object]) -> Mapping[str, object]:
+        """OpenAI refuses `max_tokens` on its GPT-5 and later models, so a config `max_completion_tokens` that an
+        OpenAI-compatible route renamed to `max_tokens` goes out under the name it was set with for them."""
+        limit: Final = self.openai_only_completion_limit
+        if limit is None or "max_completion_tokens" in mapped or mapped.get("max_tokens") != limit:
+            return mapped
+        return {("max_completion_tokens" if name == "max_tokens" else name): value for name, value in mapped.items()}
 
 
 def _with_config_defaults(
@@ -4943,11 +4952,15 @@ def _with_config_defaults(
             )
         )
     )
+    mapped_config_limits: Final = MappingProxyType({name: value for name, value in unset.items() if name in mapped})
     return _CallParams(
-        mapping_args=MappingProxyType(
-            {**requested_args, **{name: value for name, value in unset.items() if name in mapped}}
-        ),
+        mapping_args=MappingProxyType({**requested_args, **mapped_config_limits}),
         raw_config_defaults=MappingProxyType(dict(config)),
+        openai_only_completion_limit=(
+            mapped_config_limits.get("max_completion_tokens")
+            if litellm.OpenAIGPT5Config.is_openai_gpt_5_model(model=model)
+            else None
+        ),
     )
 
 
@@ -5819,17 +5832,21 @@ def completion(
             *,
             profile_model: str | None = None,
         ) -> dict[str, object]:
-            return get_optional_params(
-                **(
-                    call_params.mapping_args
-                    if profile_model is None
-                    else {**call_params.mapping_args, "base_model": profile_model}
-                ),  # pyright: ignore[reportArgumentType]  # request params are spread from an untyped mapping
-                model_info=deployment_info,
-                _litellm_reasoning_drop_logger=reasoning_drop_logger,
-                api_base=api_base,
-                **mapping_special_params,
-                _litellm_responses_api_bridge_allowed=bedrock_responses_bridge_allowed,
+            return dict(
+                call_params.under_the_config_limit_name(
+                    get_optional_params(
+                        **(
+                            call_params.mapping_args
+                            if profile_model is None
+                            else {**call_params.mapping_args, "base_model": profile_model}
+                        ),  # pyright: ignore[reportArgumentType]  # request params are spread from an untyped mapping
+                        model_info=deployment_info,
+                        _litellm_reasoning_drop_logger=reasoning_drop_logger,
+                        api_base=api_base,
+                        **mapping_special_params,
+                        _litellm_responses_api_bridge_allowed=bedrock_responses_bridge_allowed,
+                    )
+                )
             )
 
         validated_model_info: Final = (
