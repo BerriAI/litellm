@@ -341,11 +341,6 @@
       "count": 1
     }
   },
-  "src/app/(dashboard)/hooks/accessGroups/useEditAccessGroup.ts": {
-    "no-restricted-syntax": {
-      "count": 1
-    }
-  },
   "src/app/(dashboard)/hooks/blogPosts/useBlogPosts.ts": {
     "no-restricted-syntax": {
       "count": 1
@@ -411,11 +406,6 @@
       "count": 1
     }
   },
-  "src/app/(dashboard)/hooks/projects/useCreateProject.ts": {
-    "no-restricted-syntax": {
-      "count": 1
-    }
-  },
   "src/app/(dashboard)/hooks/projects/useProjectDetails.test.ts": {
     "react/display-name": {
       "count": 1
@@ -438,11 +428,6 @@
   },
   "src/app/(dashboard)/hooks/projects/useUpdateProject.test.ts": {
     "react/display-name": {
-      "count": 1
-    }
-  },
-  "src/app/(dashboard)/hooks/projects/useUpdateProject.ts": {
-    "no-restricted-syntax": {
       "count": 1
     }
   },

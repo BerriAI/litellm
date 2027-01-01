@@ -41,6 +41,11 @@ interface SearchSelectProps {
   onInputChange?: (typed: string) => void;
   reservedValues?: readonly string[];
   "aria-label"?: string;
+  "aria-invalid"?: boolean;
+  "aria-describedby"?: string;
+  "aria-required"?: boolean;
+  onBlur?: React.FocusEventHandler<HTMLInputElement>;
+  ref?: React.Ref<HTMLInputElement>;
   id?: string;
 }
 
@@ -70,6 +75,11 @@ export function SearchSelect({
   onInputChange,
   reservedValues = [],
   "aria-label": ariaLabel,
+  "aria-invalid": ariaInvalid,
+  "aria-describedby": ariaDescribedBy,
+  "aria-required": ariaRequired,
+  onBlur,
+  ref,
   id,
 }: SearchSelectProps) {
   const [query, setQuery] = useState("");
@@ -103,8 +113,13 @@ export function SearchSelect({
       disabled={disabled}
     >
       <ComboboxInput
+        ref={ref}
         id={id ?? inputId}
         aria-label={ariaLabel}
+        aria-invalid={ariaInvalid}
+        aria-describedby={ariaDescribedBy}
+        aria-required={ariaRequired}
+        onBlur={onBlur}
         placeholder={placeholder}
         showClear={allowClear && value != null && value !== ""}
         className={`h-8 w-full text-sm ${className ?? ""}`}

@@ -7771,7 +7771,8 @@
       "title": "编辑访问组",
       "cancel": "取消",
       "save": "保存更改",
-      "success": "访问组更新成功"
+      "success": "访问组更新成功",
+      "failed": "更新访问组失败"
     }
   },
   "skillSelector": {

@@ -4,9 +4,9 @@ import { renderWithProviders, screen } from "../../../../../../tests/test-utils"
 import { EditProjectModal, toFormValues } from "./EditProjectModal";
 import { ProjectResponse } from "@/app/(dashboard)/hooks/projects/useProjects";
 
-const mockMutate = vi.fn();
+const mockMutateAsync = vi.fn();
 vi.mock("@/app/(dashboard)/hooks/projects/useUpdateProject", () => ({
-  useUpdateProject: () => ({ mutate: mockMutate, isPending: false }),
+  useUpdateProject: () => ({ mutateAsync: mockMutateAsync, isPending: false }),
 }));
 
 vi.mock("./ProjectBaseForm", () => ({
