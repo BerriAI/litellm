@@ -18,8 +18,8 @@ use std::{
 use futures_util::future::BoxFuture;
 use litellm_call_scope::spawn_in_call;
 use litellm_callbacks::{
-    Abort, Activation, Callback, Field, FieldSet, Hook, HookInput, HookOutput, Manifest, Outcome,
-    Patch, Scalar, Selection, Subscription, UsageRecord, Verdict, typed,
+    Abort, Activation, Callback, CallbackError, Field, FieldSet, Hook, HookInput, HookOutput,
+    Manifest, Outcome, Patch, Scalar, Selection, Subscription, UsageRecord, Verdict, typed,
 };
 use litellm_callbacks_model_capacity::RATE_LIMIT_ERROR as CAPACITY_RATE_LIMITED;
 use litellm_callbacks_parallel_request_limiter::{
@@ -476,9 +476,15 @@ impl KeyLimiter {
     /// The limiter as the stage registers it, with each request's admission made from its caller.
     pub(crate) fn to_registered(self: &Arc<Self>) -> Registered {
         let limiter = self.clone();
-        Registered::for_caller(self.clone(), move |identity| Admission {
-            limiter: limiter.clone(),
-            caller: Caller::of(identity),
+        Registered::for_caller(self.clone(), move |identity| {
+            limiter.admission(Caller::of(identity))
+        })
+    }
+
+    fn admission(self: &Arc<Self>, caller: Caller) -> Arc<Admission> {
+        Arc::new(Admission {
+            limiter: self.clone(),
+            caller,
             state: LimiterState::default(),
             phase: Mutex::new(Phase::Pending),
         })
@@ -582,7 +588,7 @@ impl KeyLimiter {
             .await
     }
 
-    async fn pre_call(&self, input: &HookInput, admission: &Admission) -> HookOutput {
+    async fn pre_call(&self, input: &HookInput, admission: &Arc<Admission>) -> HookOutput {
         let model = input
             .fields
             .get::<typed::Model>()?
@@ -601,10 +607,14 @@ impl KeyLimiter {
             prior_response: prior_response(input)?,
             ..self.pre_call_facts(&admission.caller, call_type, model, capped.as_mut())
         };
-        if let Some(abort) = self.limiter.pre_call(&admission.state, facts, None).await {
+        let refused = match spawn_in_call(admission.clone().admit(facts)).await {
+            Ok(refused) => refused,
+            Err(error) if error.is_panic() => std::panic::resume_unwind(error.into_panic()),
+            Err(error) => return Err(CallbackError::Failed(error.to_string())),
+        };
+        if let Some(abort) = refused {
             return Ok(Some(Verdict::Abort(abort)));
         }
-        *admission.phase.lock() = Phase::Admitted;
         let cap = match (sent, capped) {
             (Some(sent), Some(Value::Object(capped))) => written_output_cap(sent, capped),
             _ => Map::new(),
@@ -695,6 +705,22 @@ pub struct Admission {
     phase: Mutex<Phase>,
 }
 
+impl Admission {
+    /// Counts the request, or refuses it. It runs in a task that holds the admission, so a request
+    /// dropped while Redis answers still learns what it took before it gives that back.
+    async fn admit(self: Arc<Self>, facts: PreCallFacts) -> Option<Abort> {
+        let refused = self
+            .limiter
+            .limiter
+            .pre_call(&self.state, facts, None)
+            .await;
+        if refused.is_none() {
+            *self.phase.lock() = Phase::Admitted;
+        }
+        refused
+    }
+}
+
 impl Drop for Admission {
     fn drop(&mut self) {
         let holds = matches!(*self.phase.lock(), Phase::Admitted | Phase::Succeeded);
@@ -710,7 +736,7 @@ impl Drop for Admission {
 }
 
 impl Callback for KeyLimiter {
-    type State = Admission;
+    type State = Arc<Admission>;
 
     fn manifest(&self) -> &Manifest {
         &self.manifest
@@ -719,7 +745,7 @@ impl Callback for KeyLimiter {
     fn handle<'a>(
         &'a self,
         input: &'a HookInput,
-        state: Option<&'a Admission>,
+        state: Option<&'a Arc<Admission>>,
     ) -> BoxFuture<'a, HookOutput> {
         Box::pin(async move {
             let Some(admission) = state else {
@@ -768,10 +794,12 @@ impl Callback for KeyLimiter {
 
 #[cfg(test)]
 mod tests {
+    use litellm_callbacks::FieldValues;
     use litellm_gateway_auth_core::{
         Holder, TeamCopy,
         record::{EndUserRecord, MembershipRecord, OrgRecord, TeamRecord, UserRecord},
     };
+    use litellm_redis_testing::{RedisServer, eventually};
     use rstest::rstest;
 
     use super::*;
@@ -784,6 +812,82 @@ mod tests {
             counters(None),
             crate::boot::router_without_host(&Config::default()),
         )
+    }
+
+    /// A limiter counting in `server`, as the coordination Redis.
+    async fn limiter_over(server: &RedisServer) -> Arc<KeyLimiter> {
+        let config = Config::from_yaml(&format!(
+            "general_settings:\n  coordination_redis:\n    host: 127.0.0.1\n    port: {}\n    socket_timeout: 30\n",
+            server.port()
+        ))
+        .unwrap();
+        let resources = crate::Resources::build(&config).unwrap();
+        let clients = crate::redis::connect(&config, &resources, None)
+            .await
+            .unwrap();
+        KeyLimiter::new(
+            Settings::default(),
+            counters(clients.coordination),
+            crate::boot::router_without_host(&config),
+        )
+    }
+
+    /// One request of a key that may run one at a time.
+    fn one_at_a_time(limiter: &Arc<KeyLimiter>) -> Arc<Admission> {
+        limiter.admission(Caller {
+            api_key: Some("stored".to_owned()),
+            limits: KeyLimits {
+                max_parallel_requests: Some(1),
+                ..KeyLimits::default()
+            },
+            ..Caller::of(&unstored())
+        })
+    }
+
+    fn on(hook: Hook) -> HookInput {
+        HookInput {
+            hook,
+            fields: FieldValues::new(FieldSet::of(&[
+                Field::Model,
+                Field::RequestBody,
+                Field::RateLimitStatuses,
+            ])),
+            call: None,
+        }
+    }
+
+    #[rstest]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_request_dropped_while_redis_takes_its_parallel_slot_gives_the_slot_back() {
+        let server = RedisServer::start().await.unwrap();
+        let limiter = limiter_over(&server).await;
+        let input = on(Hook::PreCall);
+        let served = one_at_a_time(&limiter);
+        for hook in [Hook::PreCall, Hook::PostCallSuccess] {
+            limiter.handle(&on(hook), Some(&served)).await.unwrap();
+        }
+        server
+            .cli(&["CLIENT", "PAUSE", "60000", "WRITE"])
+            .await
+            .unwrap();
+        let dropped = one_at_a_time(&limiter);
+        tokio::select! {
+            verdict = limiter.handle(&input, Some(&dropped)) => panic!("Redis answered: {verdict:?}"),
+            () = eventually(async || {
+                let clients = server.cli(&["INFO", "clients"]).await.unwrap();
+                clients.contains("blocked_clients:1").then_some(())
+            }) => {}
+        }
+
+        drop(dropped);
+        server.cli(&["CLIENT", "UNPAUSE"]).await.unwrap();
+
+        eventually(async || {
+            let next = one_at_a_time(&limiter);
+            let verdict = limiter.handle(&input, Some(&next)).await.unwrap();
+            verdict.is_none().then_some(())
+        })
+        .await;
     }
 
     /// Each descriptor's kind, the value it counts under and its request and token limits.
