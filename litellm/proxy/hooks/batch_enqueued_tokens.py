@@ -16,7 +16,6 @@ import itertools
 import logging
 import math
 import operator
-import re
 import time
 import uuid
 from collections.abc import Awaitable, Callable, Iterable, Iterator, Mapping, Sequence
@@ -34,7 +33,7 @@ from litellm.constants import (
     BATCH_ENQUEUED_TOKEN_TTL_SECONDS,
     MODEL_BATCH_ENQUEUED_TOKEN_LIMIT_METADATA_KEY,
 )
-from litellm.litellm_core_utils.model_latest_aliases import expand_model_latest_alias
+from litellm.litellm_core_utils.model_latest_aliases import DATED_SNAPSHOT_SUFFIX, expand_model_latest_alias
 from litellm.proxy._types import UserAPIKeyAuth
 from litellm.redis.stores.rate_limits import RATE_LIMITS_TARGET
 from litellm.types.llms.base import LiteLLMBaseModel
@@ -385,16 +384,15 @@ def batch_enqueued_token_limits_apply(user_api_key_dict: UserAPIKeyAuth, limits:
     )
 
 
-_DATED_SNAPSHOT_SUFFIX: Final = re.compile(r"-\d{4}-\d{2}-\d{2}$")
-
-
 def _tightest_limit_by_group(limits: Mapping[str, int], model_group_of: Callable[[str], str]) -> Mapping[str, int]:
     resolved: Final = tuple((model_group_of(name), limit) for name, limit in limits.items())
     return MappingProxyType({group: min(limit for g, limit in resolved if g == group) for group, _ in resolved})
 
 
-def _model_groups(model: str, model_group_of: Callable[[str], str]) -> frozenset[str]:
-    names: Final = (*expand_model_latest_alias(model), _DATED_SNAPSHOT_SUFFIX.sub("", model))
+def _model_groups(
+    model: str, model_group_of: Callable[[str], str], counted_models: Callable[[str], tuple[str, ...]]
+) -> frozenset[str]:
+    names: Final = (*counted_models(model), DATED_SNAPSHOT_SUFFIX.sub("", model))
     return frozenset(model_group_of(candidate) for candidate in names)
 
 
@@ -415,17 +413,25 @@ def _limited_model_charges(
     )
 
 
-def _limits_every_model(limits: Mapping[str, int], models: Iterable[str], model_group_of: Callable[[str], str]) -> bool:
+def _limits_every_model(
+    limits: Mapping[str, int],
+    models: Iterable[str],
+    model_group_of: Callable[[str], str],
+    counted_models: Callable[[str], tuple[str, ...]],
+) -> bool:
     group_limits: Final = _tightest_limit_by_group(limits, model_group_of)
-    return all(not group_limits.keys().isdisjoint(_model_groups(model, model_group_of)) for model in models)
+    return all(
+        not group_limits.keys().isdisjoint(_model_groups(model, model_group_of, counted_models)) for model in models
+    )
 
 
 def project_limits_every_model(
     user_api_key_dict: UserAPIKeyAuth,
     models: Iterable[str],
     model_group_of: Callable[[str], str],
+    counted_models: Callable[[str], tuple[str, ...]] = expand_model_latest_alias,
 ) -> bool:
-    return _limits_every_model(_read_project_model_limits(user_api_key_dict), models, model_group_of)
+    return _limits_every_model(_read_project_model_limits(user_api_key_dict), models, model_group_of, counted_models)
 
 
 def resolve_model_batch_enqueued_token_scopes(
@@ -436,7 +442,8 @@ def resolve_model_batch_enqueued_token_scopes(
     routing_model: str | None,
     batch_tokens: int,
     model_group_of: Callable[[str], str],
-    groups_of: Callable[[str], frozenset[str]],
+    row_groups_of: Callable[[str], frozenset[str]],
+    routing_groups_of: Callable[[str], frozenset[str]],
 ) -> tuple[BatchEnqueuedTokenScope, ...]:
     """One scope per limited model group a batch touches, under the tightest limit keyed by any of its names.
 
@@ -444,13 +451,13 @@ def resolve_model_batch_enqueued_token_scopes(
     every other model a row names is charged that row's tokens, so neither can hide behind the other.
     A scope is the owner's share of the group, or the group's own pool when there is no owner.
     """
-    row_charges: Final = tuple(_limited_model_charges(limits, row_tokens_by_model, model_group_of, groups_of))
+    row_charges: Final = tuple(_limited_model_charges(limits, row_tokens_by_model, model_group_of, row_groups_of))
     routing_charges: Final = tuple(
         _limited_model_charges(
             limits,
             MappingProxyType({routing_model: batch_tokens}) if routing_model else _NO_MODEL_LIMITS,
             model_group_of,
-            groups_of,
+            routing_groups_of,
         )
     )
     charges: Final = (*row_charges, *routing_charges)
@@ -475,6 +482,7 @@ def resolve_project_model_batch_enqueued_token_scopes(
     routing_model: str | None,
     batch_tokens: int,
     model_group_of: Callable[[str], str],
+    counted_models: Callable[[str], tuple[str, ...]] = expand_model_latest_alias,
 ) -> tuple[BatchEnqueuedTokenScope, ...]:
     return resolve_model_batch_enqueued_token_scopes(
         "project_model",
@@ -484,7 +492,12 @@ def resolve_project_model_batch_enqueued_token_scopes(
         routing_model=routing_model,
         batch_tokens=batch_tokens,
         model_group_of=model_group_of,
-        groups_of=functools.partial(_model_groups, model_group_of=model_group_of),
+        row_groups_of=functools.partial(
+            _model_groups, model_group_of=model_group_of, counted_models=expand_model_latest_alias
+        ),
+        routing_groups_of=functools.partial(
+            _model_groups, model_group_of=model_group_of, counted_models=counted_models
+        ),
     )
 
 
@@ -497,6 +510,7 @@ def plan_batch_enqueued_tokens(
     batch_tokens: int,
     model_group_of: Callable[[str], str],
     pool_group_of: Callable[[str], str],
+    counted_models: Callable[[str], tuple[str, ...]] = expand_model_latest_alias,
 ) -> BatchEnqueuedTokenPlan:
     """The scopes a batch reserves, and which per-minute counters they stand in for.
 
@@ -506,9 +520,9 @@ def plan_batch_enqueued_tokens(
     Rows draw from the pool of the model that serves them, which differs from the model a row names once a
     model-routed upload rewrote it to the deployment's model, and a model only a wildcard route serves draws from that
     route's pool. A row draws only from the pool of the one group serving it, never from a pool its date-stripped or
-    latest-alias name would resolve to, since a named entry wins over a wildcard route.
+    latest-alias name would resolve to, since a named entry wins over a wildcard route. Only the routing model
+    follows the operator's mapping of a latest alias, since a row reaches the provider under the name it carries.
     """
-    project_models: Final = () if routing_model is None else (routing_model, *row_tokens_by_model)
     lifts_all: Final = bool(limits.key_and_team_scopes)
     return BatchEnqueuedTokenPlan(
         scopes=(
@@ -519,6 +533,7 @@ def plan_batch_enqueued_tokens(
                 routing_model=routing_model,
                 batch_tokens=batch_tokens,
                 model_group_of=model_group_of,
+                counted_models=counted_models,
             ),
             *resolve_model_batch_enqueued_token_scopes(
                 "team_model",
@@ -528,7 +543,12 @@ def plan_batch_enqueued_tokens(
                 routing_model=routing_model,
                 batch_tokens=batch_tokens,
                 model_group_of=model_group_of,
-                groups_of=functools.partial(_model_groups, model_group_of=model_group_of),
+                row_groups_of=functools.partial(
+                    _model_groups, model_group_of=model_group_of, counted_models=expand_model_latest_alias
+                ),
+                routing_groups_of=functools.partial(
+                    _model_groups, model_group_of=model_group_of, counted_models=counted_models
+                ),
             ),
             *resolve_model_batch_enqueued_token_scopes(
                 "model",
@@ -538,13 +558,15 @@ def plan_batch_enqueued_tokens(
                 routing_model=routing_model,
                 batch_tokens=batch_tokens,
                 model_group_of=pool_group_of,
-                groups_of=functools.partial(_serving_group, pool_group_of=pool_group_of),
+                row_groups_of=functools.partial(_serving_group, pool_group_of=pool_group_of),
+                routing_groups_of=functools.partial(_serving_group, pool_group_of=pool_group_of),
             ),
         ),
         lifts_all=lifts_all,
         project_covers_batch=not lifts_all
-        and bool(project_models)
-        and project_limits_every_model(user_api_key_dict, project_models, model_group_of),
+        and routing_model is not None
+        and project_limits_every_model(user_api_key_dict, (routing_model,), model_group_of, counted_models)
+        and project_limits_every_model(user_api_key_dict, row_tokens_by_model, model_group_of),
     )
 
 

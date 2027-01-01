@@ -32,7 +32,6 @@ from litellm.litellm_core_utils.core_helpers import as_str_mapping, reconstruct_
 from litellm.litellm_core_utils.duration_parser import duration_in_seconds
 from litellm.litellm_core_utils.hidden_params import HIDDEN_PARAMS_ATTR
 from litellm.litellm_core_utils.litellm_logging import StandardLoggingPayloadSetup
-from litellm.litellm_core_utils.model_latest_aliases import expand_model_latest_alias
 from litellm.litellm_core_utils.routing_common_utils import resolve_model_group_alias
 from litellm.llms.bedrock.common_utils import (
     extract_model_name_from_bedrock_arn,
@@ -43,6 +42,7 @@ from litellm.llms.bedrock.common_utils import (
 )
 from litellm.llms.fireworks_ai.common_utils import get_fireworks_served_model
 from litellm.proxy._types import Litellm_EntityType, UserAPIKeyAuth
+from litellm.proxy.common_utils.latest_alias_model_group import latest_alias_counted_models
 from litellm.proxy.hooks.model_budget_shared_windows import (
     PROXY_SHARED_WINDOWS,
     LocalTTLCache,
@@ -99,6 +99,7 @@ _LATEST_RESET_AT: Final = datetime(9999, 12, 31, tzinfo=timezone.utc).timestamp(
 _GLOB_WILDCARD: Final = "*"
 
 ModelAccessGroups: TypeAlias = Callable[[str, str | None], Collection[str]]
+CountedModels: TypeAlias = Callable[[str, str | None], tuple[str, ...]]
 
 _PROVIDER_PREFIXES: Final = tuple(f"{provider.value}/" for provider in LlmProviders)
 
@@ -263,6 +264,10 @@ def proxy_routed_models(team_id: str | None = None) -> RoutedModels:
     if router is None:
         return RoutedModels(served_names=frozenset(), group_members=MappingProxyType({}))
     return routed_models_of(router=router, team_id=team_id)
+
+
+def proxy_latest_alias_counted_models(model: str, team_id: str | None = None) -> tuple[str, ...]:
+    return latest_alias_counted_models(model, _proxy_router(), team_id)
 
 
 def _proxy_router() -> "Router | None":
@@ -843,11 +848,13 @@ def _usable_entry(entry: str, raw_budget_config: object) -> ResolvedModelBudget 
 
 
 def team_model_budget_entries(
-    model: str, team_model_max_budget: Mapping[str, object], key_model_max_budget: Mapping[str, object] | None
+    models: tuple[str, ...],
+    team_model_max_budget: Mapping[str, object],
+    key_model_max_budget: Mapping[str, object] | None,
 ) -> Mapping[str, object]:
-    models: Final = expand_model_latest_alias(model)
+    """The team's budget entries for a request counted under ``models``, the requested model first."""
     if len(models) == 1:
-        return _single_team_model_budget_entries(model, team_model_max_budget, key_model_max_budget)
+        return _single_team_model_budget_entries(models[0], team_model_max_budget, key_model_max_budget)
     entries: Final = tuple(
         _single_team_model_budget_entries(candidate, team_model_max_budget, key_model_max_budget)
         for candidate in models
@@ -1154,7 +1161,7 @@ def _as_float(value: object) -> float | None:
 
 
 def _entity_model_budget_entries(
-    model: str,
+    models: tuple[str, ...],
     entity_budget: tuple[Litellm_EntityType, str | None, object],
     model_access_groups: ModelAccessGroups,
     team_id: str | None,
@@ -1164,7 +1171,7 @@ def _entity_model_budget_entries(
         return ()
     return tuple(
         (entity_type, entity_id, resolved)
-        for candidate in expand_model_latest_alias(model)
+        for candidate in models
         if (
             resolved := resolve_model_budget(
                 model=candidate,
@@ -1179,14 +1186,14 @@ def _entity_model_budget_entries(
 
 
 def _resolve_entity_model_budgets(
-    model: str,
+    models: tuple[str, ...],
     entity_budgets: Iterable[tuple[Litellm_EntityType, str | None, object]],
     model_access_groups: ModelAccessGroups,
     team_id: str | None,
 ) -> tuple[tuple[Litellm_EntityType, str, ResolvedModelBudget], ...]:
-    """Drop the scopes that do not budget `model`, keeping only what can be incremented."""
+    """Drop the scopes that budget none of `models`, keeping only what can be incremented."""
     entries: Final = itertools.chain.from_iterable(
-        _entity_model_budget_entries(model, entity_budget, model_access_groups, team_id)
+        _entity_model_budget_entries(models, entity_budget, model_access_groups, team_id)
         for entity_budget in entity_budgets
     )
     return tuple(
@@ -1201,18 +1208,19 @@ _EntityBudgets: TypeAlias = tuple[tuple[Litellm_EntityType, str | None, object],
 
 
 def _entity_budgets_for(
-    budget_model: str,
+    budget_models: tuple[str, ...],
     request_model: str,
     request_budgets: _EntityBudgets,
     team_model_max_budget: object,
     key_model_max_budget: object,
 ) -> _EntityBudgets:
-    """The request's entity budgets as they apply to `budget_model`, whose team entries differ per model."""
+    """The request's entity budgets as they apply to the model `budget_models` counts, whose team entries differ
+    per model."""
     team_budgets: Final = as_str_mapping(team_model_max_budget)
-    if budget_model == request_model or team_budgets is None:
+    if budget_models[0] == request_model or team_budgets is None:
         return request_budgets
     team_budget: Final = team_model_budget_entries(
-        model=budget_model,
+        models=budget_models,
         team_model_max_budget=team_budgets,
         key_model_max_budget=as_str_mapping(key_model_max_budget),
     )
@@ -1288,14 +1296,11 @@ def _requested_model_name(
     response_obj: object,
 ) -> str | None:
     """The model name the request was gated on: a team-scoped deployment's public name, since the router renames
-    its model group to a unique internal one, else the model group, else the deployment's model, which for a
-    FireRouter call is the model the call asked for, since the logged model is the one FireRouter served."""
-    team_public_model_name: Final = _metadata_value(metadata.get("model_info"), "team_public_model_name")
-    if (
-        isinstance(team_public_model_name, str)
-        and team_public_model_name
-        and _GLOB_WILDCARD not in team_public_model_name
-    ):
+    its model group to a unique internal one, unless the router reached it through a ``model_group_alias``, whose
+    name the request asked for, else the model group, else the deployment's model, which for a FireRouter call is
+    the model the call asked for, since the logged model is the one FireRouter served."""
+    team_public_model_name: Final = _gated_team_public_model_name(metadata)
+    if team_public_model_name is not None:
         return team_public_model_name
     called_model: Final = kwargs.get("model")
     response_hidden_params: Final[object] = getattr(response_obj, HIDDEN_PARAMS_ATTR, None)
@@ -1314,6 +1319,26 @@ def _requested_model_name(
         )
         or standard_logging_payload.get("model")
     )
+
+
+def _gated_team_public_model_name(metadata: Mapping[str, object]) -> str | None:
+    if metadata.get("model_group_alias") is not None:
+        return None
+    return _team_public_model_name(metadata)
+
+
+def _team_public_model_name(metadata: Mapping[str, object]) -> str | None:
+    name: Final = _metadata_value(metadata.get("model_info"), "team_public_model_name")
+    return name if isinstance(name, str) and name and _GLOB_WILDCARD not in name else None
+
+
+def _spend_model_names(requested: str, metadata: Mapping[str, object]) -> tuple[str, ...]:
+    """The names a call's spend counts under: the name it was gated on, and for a team model a router alias reached,
+    the team model's public name too, so budgets on either name see the call."""
+    team_public_model_name: Final = _team_public_model_name(metadata)
+    if team_public_model_name is None or team_public_model_name == requested:
+        return (requested,)
+    return (requested, team_public_model_name)
 
 
 def _metadata_value(metadata: object, key: str) -> object | None:
@@ -1343,10 +1368,12 @@ class _PROXY_VirtualKeyModelMaxBudgetLimiter(RouterBudgetLimiting):
         clock: Callable[[], float] = time.time,
         model_access_groups: ModelAccessGroups = proxy_model_access_groups,
         shared_windows: SharedWindows = PROXY_SHARED_WINDOWS,
+        counted_models: CountedModels = proxy_latest_alias_counted_models,
     ):
         self.dual_cache = dual_cache
         self._clock = clock
         self._model_access_groups = model_access_groups
+        self._counted_models = counted_models
         self._shared_windows = shared_windows
         self.redis_increment_operation_queue = []
         self._redis_increment_queue_lock = asyncio.Lock()
@@ -1462,7 +1489,9 @@ class _PROXY_VirtualKeyModelMaxBudgetLimiter(RouterBudgetLimiting):
             entity_id=team_id,
             team_id=team_id,
             model_max_budget=team_model_budget_entries(
-                model=model, team_model_max_budget=team_model_max_budget, key_model_max_budget=key_model_max_budget
+                models=self._counted_models(model, team_id),
+                team_model_max_budget=team_model_max_budget,
+                key_model_max_budget=key_model_max_budget,
             ),
             model=model,
             exceeded_message=f"LiteLLM Team: {team_id}, exceeded budget for model={model}",
@@ -1547,7 +1576,7 @@ class _PROXY_VirtualKeyModelMaxBudgetLimiter(RouterBudgetLimiting):
         model: str,
         exceeded_message: str,
     ) -> bool:
-        for candidate in expand_model_latest_alias(model):
+        for candidate in self._counted_models(model, team_id):
             await self._is_single_entity_within_model_budget(
                 entity_type=entity_type,
                 entity_id=entity_id,
@@ -1742,7 +1771,7 @@ class _PROXY_VirtualKeyModelMaxBudgetLimiter(RouterBudgetLimiting):
                 team_member_team_id,
                 (
                     team_model_budget_entries(
-                        model=model,
+                        models=self._counted_models(model, team_member_team_id),
                         team_model_max_budget=team_model_max_budget,
                         key_model_max_budget=(
                             key_model_max_budget if isinstance(key_model_max_budget, Mapping) else None
@@ -1782,9 +1811,9 @@ class _PROXY_VirtualKeyModelMaxBudgetLimiter(RouterBudgetLimiting):
             ),
         )
 
-        def _entity_budgets(budget_model: str) -> _EntityBudgets:
+        def _entity_budgets(budget_models: tuple[str, ...]) -> _EntityBudgets:
             return _entity_budgets_for(
-                budget_model,
+                budget_models,
                 model,
                 entity_budgets,  # pyright: ignore[reportUnknownArgumentType]  # callback metadata is partially untyped
                 team_model_max_budget,
@@ -1796,19 +1825,26 @@ class _PROXY_VirtualKeyModelMaxBudgetLimiter(RouterBudgetLimiting):
             response_obj,  # pyright: ignore[reportUnknownArgumentType]  # untyped callback response
         )
         charges: Final = (
-            ((model,), max(response_cost - sum(cost for _, cost in delegated_costs), 0.0)),
+            (
+                _spend_model_names(
+                    model,
+                    _metadata,  # pyright: ignore[reportUnknownArgumentType]  # callback metadata is partially untyped
+                ),
+                max(response_cost - sum(cost for _, cost in delegated_costs), 0.0),
+            ),
             *((budget_names_of(delegated_model), cost) for delegated_model, cost in delegated_costs),
         )
 
         def _counters(budget_names: tuple[str, ...]) -> tuple[tuple[Litellm_EntityType, str, ResolvedModelBudget], ...]:
+            counted_per_name: Final = tuple(self._counted_models(name, team_member_team_id) for name in budget_names)
             resolved_per_name: Final = itertools.chain.from_iterable(
                 _resolve_entity_model_budgets(
-                    model=budget_name,
-                    entity_budgets=_entity_budgets(budget_name),
+                    models=budget_models,
+                    entity_budgets=_entity_budgets(budget_models),
                     model_access_groups=self._model_access_groups,
                     team_id=team_member_team_id,
                 )
-                for budget_name in budget_names
+                for budget_models in counted_per_name
             )
             return tuple(
                 {

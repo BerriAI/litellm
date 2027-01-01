@@ -16,7 +16,9 @@ import pytest
 
 from litellm.caching.caching import DualCache
 from litellm.caching.redis_cache import RedisCircuitBreakerOpenError
+from litellm.litellm_core_utils.model_latest_aliases import get_model_latest_aliases
 from litellm.proxy._types import UserAPIKeyAuth
+from litellm.proxy.common_utils.latest_alias_model_group import latest_alias_counted_models
 from litellm.proxy.hooks.batch_enqueued_tokens import (
     BatchEnqueuedTokenOverLimit,
     BatchEnqueuedTokenReservation,
@@ -531,3 +533,48 @@ async def test_a_team_wide_enqueued_token_limit_lifts_the_per_minute_and_daily_c
     await _submit_batch(handler, auth)
 
     assert await _pool_enqueued(handler) == 1200
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("rows", ("rewritten on upload", "as written"))
+@pytest.mark.parametrize("mapping", ("router model_group_alias", "the caller's team model", "nothing"))
+async def test_a_batch_for_a_latest_name_draws_on_its_cost_map_models_project_cap_unless_a_mapping_serves_its_rows(
+    monkeypatch: pytest.MonkeyPatch, mapping: str, rows: str
+):
+    from litellm.proxy.hooks.batch_rate_limiter import PROXY_BatchRateLimiter
+    from litellm.router import Router
+
+    alias, target = next(iter(get_model_latest_aliases()["openai"].items()))
+    elsewhere: Final = f"anthropic/{get_model_latest_aliases()['anthropic']['claude-sonnet-latest']}"
+    other_model: Final = {"model_name": "ours", "litellm_params": {"model": elsewhere, "api_key": "k"}}
+    team_model: Final = {
+        **other_model,
+        "model_name": "ours_team-1",
+        "model_info": {"team_id": "team-1", "team_public_model_name": alias},
+    }
+    router: Final = Router(
+        model_list=[other_model, team_model] if mapping == "the caller's team model" else [other_model],
+        model_group_alias={alias: "ours"} if mapping == "router model_group_alias" else {},
+    )
+    if rows == "as written":
+        _counted_batch(monkeypatch, row_model=alias)
+    else:
+        _counted_batch(monkeypatch, row_model=elsewhere.split("/", 1)[1], serving_model=alias)
+    handler: Final = _native_handler()
+    handler.batch_limiter = PROXY_BatchRateLimiter(
+        internal_usage_cache=handler.internal_usage_cache,
+        parallel_request_limiter=handler,
+        time_provider=handler.time_provider,
+        latest_alias_counted_models=lambda model, team_id: latest_alias_counted_models(model, router, team_id),
+    )
+    auth: Final = UserAPIKeyAuth(
+        api_key=f"project-batch-{uuid.uuid4().hex}",
+        team_id="team-1",
+        project_id=f"project-{uuid.uuid4().hex}",
+        project_metadata={"model_batch_enqueued_token_limit": {target: 10_000}},
+    )
+
+    await _submit_batch(handler, auth, alias)
+
+    on_target: Final = BatchEnqueuedTokenScope(key="project_model", value=f"{auth.project_id}:{target}", limit=1)
+    assert await _enqueued_on(handler, on_target) == (600 if mapping == "nothing" or rows == "as written" else 0)
