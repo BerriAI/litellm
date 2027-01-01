@@ -1,6 +1,5 @@
 import enum
 import json
-import os
 import re
 from collections.abc import Callable, Mapping, Sequence
 from datetime import datetime
@@ -53,7 +52,11 @@ from litellm.litellm_core_utils.routing_common_utils import extract_fallback_fai
 from litellm.models.budget import BudgetLimitList, BudgetLimits, BudgetRolloverCap
 from litellm.proxy.auth.access_group_rules import AccessGroupRule, _validate_rules
 from litellm.proxy.common_utils.budget_alerts import OrganizationBudgetMetadata
-from litellm.proxy.mcp_server.stdio_gate import MCP_STDIO_DISABLED_MESSAGE, is_mcp_stdio_enabled
+from litellm.proxy.mcp_server.stdio_gate import (
+    MCP_STDIO_DISABLED_MESSAGE,
+    is_mcp_stdio_command_allowed,
+    is_mcp_stdio_enabled,
+)
 from litellm.types.agents import (
     AgentCaller as AgentCaller,  # noqa: PLC0414  # public re-export
 )
@@ -1535,7 +1538,7 @@ def _validate_mcp_transport_fields(values: object) -> None:
         raise ValueError("command is required for stdio transport")
     if not values.get("args"):
         raise ValueError("args is required for stdio transport")
-    if os.path.basename(str(command)) not in MCP_STDIO_ALLOWED_COMMANDS:
+    if not is_mcp_stdio_command_allowed(str(command)):
         raise ValueError(
             f"Command '{command}' is not in the allowed commands list "
             f"for stdio transport. Allowed commands: {sorted(MCP_STDIO_ALLOWED_COMMANDS)}"

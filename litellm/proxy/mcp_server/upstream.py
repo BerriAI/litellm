@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import asyncio
-import os
 import re
 from collections.abc import Mapping
 from functools import reduce
@@ -45,7 +44,11 @@ from litellm.proxy.mcp_server.outbound_credentials.types import (
     ServerSpec,
     TokenExchangeConfig,
 )
-from litellm.proxy.mcp_server.stdio_gate import MCP_STDIO_DISABLED_MESSAGE, is_mcp_stdio_enabled
+from litellm.proxy.mcp_server.stdio_gate import (
+    MCP_STDIO_DISABLED_MESSAGE,
+    is_mcp_stdio_command_allowed,
+    is_mcp_stdio_enabled,
+)
 from litellm.types.mcp import (
     MCPAuth,
     MCPStdioConfig,
@@ -407,23 +410,12 @@ async def resolve_upstream_auth(
 def _stdio_config(server: MCPServer, stdio_env: dict[str, str] | None) -> MCPStdioConfig | None:
     if not is_mcp_stdio_enabled():
         raise HTTPException(status_code=403, detail=MCP_STDIO_DISABLED_MESSAGE)
-    if server.command:
-        command: Final = os.path.basename(server.command)
-        lowercase: Final = command.lower()
-        normalized: Final = next(
-            (
-                lowercase.removesuffix(suffix)
-                for suffix in (".exe", ".cmd", ".bat", ".com")
-                if lowercase.endswith(suffix)
-            ),
-            lowercase,
+    if server.command and not is_mcp_stdio_command_allowed(server.command):
+        raise HTTPException(
+            status_code=403,
+            detail=f"MCP stdio command '{server.command}' is not in the allowlist ({sorted(MCP_STDIO_ALLOWED_COMMANDS)}). "
+            "Add it to LITELLM_MCP_STDIO_EXTRA_COMMANDS to allow this command.",
         )
-        if command not in MCP_STDIO_ALLOWED_COMMANDS and normalized not in MCP_STDIO_ALLOWED_COMMANDS:
-            raise HTTPException(
-                status_code=403,
-                detail=f"MCP stdio command '{server.command}' is not in the allowlist ({sorted(MCP_STDIO_ALLOWED_COMMANDS)}). "
-                "Add it to LITELLM_MCP_STDIO_EXTRA_COMMANDS to allow this command.",
-            )
     if not server.command or server.args is None:
         return None
     environment: Final = stdio_env if stdio_env is not None else server.env

@@ -363,7 +363,7 @@ MCP_BYOK_CREDENTIAL_CACHE_MAX_SIZE: Final = 4096
 # This is an accepted residual risk since these endpoints require PROXY_ADMIN.
 # Extend via LITELLM_MCP_STDIO_EXTRA_COMMANDS env var (comma-separated).
 _MCP_STDIO_EXTRA_COMMANDS: Final = os.getenv("LITELLM_MCP_STDIO_EXTRA_COMMANDS", "")
-MCP_STDIO_ALLOWED_COMMANDS: Final[frozenset] = frozenset(
+MCP_STDIO_ALLOWED_COMMANDS: Final[frozenset[str]] = frozenset(
     {"npx", "uvx", "python", "python3", "node", "docker", "deno"} | (set(_MCP_STDIO_EXTRA_COMMANDS.split(",")) - {""})
 )
 
