@@ -1,78 +1,35 @@
-import { proxyFetch as fetch } from "@/lib/http/controlPlaneProxy";
-import { getProxyBaseUrl, getGlobalLitellmHeaderName, deriveErrorMessage } from "@/components/networking";
+import { apiClient } from "@/components/networking";
+import type { components } from "@/lib/http/schema";
 
-export const getHashicorpVaultConfig = async (accessToken: string) => {
-  const proxyBaseUrl = getProxyBaseUrl();
-  const url = proxyBaseUrl ? `${proxyBaseUrl}/config_overrides/hashicorp_vault` : `/config_overrides/hashicorp_vault`;
-  const response = await fetch(url, {
-    method: "GET",
-    headers: {
-      [getGlobalLitellmHeaderName()]: `Bearer ${accessToken}`,
-    },
-  });
-  if (!response.ok) {
-    const errorData = await response.json();
-    const errorMessage = deriveErrorMessage(errorData);
-    throw new Error(errorMessage);
-  }
-  const data = await response.json();
-  return data;
-};
+export type HashicorpVaultConfig = components["schemas"]["HashicorpVaultConfig"];
 
-export const updateHashicorpVaultConfig = async (accessToken: string, config: Record<string, any>) => {
-  const proxyBaseUrl = getProxyBaseUrl();
-  const url = proxyBaseUrl ? `${proxyBaseUrl}/config_overrides/hashicorp_vault` : `/config_overrides/hashicorp_vault`;
-  const response = await fetch(url, {
-    method: "POST",
-    headers: {
-      [getGlobalLitellmHeaderName()]: `Bearer ${accessToken}`,
-      "Content-Type": "application/json",
-    },
-    body: JSON.stringify(config),
-  });
-  if (!response.ok) {
-    const errorData = await response.json();
-    const errorMessage = deriveErrorMessage(errorData);
-    throw new Error(errorMessage);
-  }
-  const data = await response.json();
-  return data;
-};
+export interface HashicorpVaultConfigResponse
+  extends Omit<components["schemas"]["ConfigOverrideSettingsResponse"], "values" | "field_schema"> {
+  values: HashicorpVaultConfig;
+  field_schema: {
+    description?: string;
+    properties: Partial<Record<keyof HashicorpVaultConfig, { description?: string; type?: string }>>;
+  };
+}
 
-export const deleteHashicorpVaultConfig = async (accessToken: string) => {
-  const proxyBaseUrl = getProxyBaseUrl();
-  const url = proxyBaseUrl ? `${proxyBaseUrl}/config_overrides/hashicorp_vault` : `/config_overrides/hashicorp_vault`;
-  const response = await fetch(url, {
-    method: "DELETE",
-    headers: {
-      [getGlobalLitellmHeaderName()]: `Bearer ${accessToken}`,
-    },
-  });
-  if (!response.ok) {
-    const errorData = await response.json();
-    const errorMessage = deriveErrorMessage(errorData);
-    throw new Error(errorMessage);
-  }
-  const data = await response.json();
-  return data;
-};
+export interface HashicorpVaultStatusResponse {
+  status: string;
+  message: string;
+}
 
-export const testHashicorpVaultConnection = async (accessToken: string) => {
-  const proxyBaseUrl = getProxyBaseUrl();
-  const url = proxyBaseUrl
-    ? `${proxyBaseUrl}/config_overrides/hashicorp_vault/test_connection`
-    : `/config_overrides/hashicorp_vault/test_connection`;
-  const response = await fetch(url, {
-    method: "POST",
-    headers: {
-      [getGlobalLitellmHeaderName()]: `Bearer ${accessToken}`,
-    },
-  });
-  if (!response.ok) {
-    const errorData = await response.json();
-    const errorMessage = deriveErrorMessage(errorData);
-    throw new Error(errorMessage);
-  }
-  const data = await response.json();
-  return data;
-};
+const HASHICORP_VAULT_PATH = "/config_overrides/hashicorp_vault";
+
+export const getHashicorpVaultConfig = (accessToken: string): Promise<HashicorpVaultConfigResponse> =>
+  apiClient.get<HashicorpVaultConfigResponse>(HASHICORP_VAULT_PATH, { accessToken });
+
+export const updateHashicorpVaultConfig = (
+  accessToken: string,
+  config: HashicorpVaultConfig,
+): Promise<HashicorpVaultStatusResponse> =>
+  apiClient.post<HashicorpVaultStatusResponse>(HASHICORP_VAULT_PATH, { accessToken, body: config });
+
+export const deleteHashicorpVaultConfig = (accessToken: string): Promise<HashicorpVaultStatusResponse> =>
+  apiClient.delete<HashicorpVaultStatusResponse>(HASHICORP_VAULT_PATH, { accessToken });
+
+export const testHashicorpVaultConnection = (accessToken: string): Promise<HashicorpVaultStatusResponse> =>
+  apiClient.post<HashicorpVaultStatusResponse>(`${HASHICORP_VAULT_PATH}/test_connection`, { accessToken });

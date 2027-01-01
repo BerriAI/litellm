@@ -1,29 +1,32 @@
 "use client";
 
+import type { HashicorpVaultConfig } from "@/app/(dashboard)/hooks/configOverrides/hashicorpVaultApi";
 import { useHashicorpVaultConfig } from "@/app/(dashboard)/hooks/configOverrides/useHashicorpVaultConfig";
 import { useUpdateHashicorpVaultConfig } from "@/app/(dashboard)/hooks/configOverrides/useUpdateHashicorpVaultConfig";
 import useAuthorized from "@/app/(dashboard)/hooks/useAuthorized";
 import { toast } from "@/lib/toast";
 import type { ParseKeys, TFunction } from "i18next";
-import React, { useMemo } from "react";
+import React from "react";
 import { useTranslation } from "react-i18next";
 import { z } from "zod";
 import { FieldGroup } from "@/components/ui/field";
+import { FormDialog } from "@/components/shared/form/FormDialog";
+import { FormErrorAlert } from "@/components/shared/form/FormErrorAlert";
 import { FormField } from "@/components/shared/form/FormField";
+import { FormFooter } from "@/components/shared/form/FormFooter";
 import { PasswordInput } from "@/components/shared/PasswordInput";
-import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
-import { UiLoadingSpinner } from "@/components/ui/ui-loading-spinner";
 import { Separator } from "@/components/ui/separator";
+import { applyServerErrors } from "@/lib/forms/applyServerErrors";
+import { useFormSubmitLock } from "@/lib/forms/useFormSubmitLock";
 import { useZodForm } from "@/lib/forms/useZodForm";
 import i18n from "@/i18n/i18n";
 import { SENSITIVE_FIELDS, FIELD_LABELS } from "./constants";
-import { Dialog, DialogContent, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog";
 
 interface VaultFieldGroup {
   title: (t: TFunction) => string;
   subtitle?: ParseKeys;
-  fields: string[];
+  fields: (keyof HashicorpVaultConfig)[];
 }
 
 const FIELD_GROUPS: VaultFieldGroup[] = [
@@ -55,21 +58,47 @@ const FIELD_GROUPS: VaultFieldGroup[] = [
   },
 ];
 
-type VaultFormValues = Record<string, string>;
+const vaultSchema = z.object({
+  vault_addr: z
+    .string()
+    .min(1, { error: () => i18n.t("adminPanel.hashicorpVault.editModal.errors.vaultAddrRequired") })
+    .regex(/^https?:\/\/.+/, { error: () => i18n.t("adminPanel.hashicorpVault.editModal.errors.invalidUrl") }),
+  vault_namespace: z.string(),
+  vault_login_namespace: z.string(),
+  vault_secret_namespace: z.string(),
+  vault_mount_name: z.string(),
+  vault_path_prefix: z.string(),
+  vault_token: z.string(),
+  approle_role_id: z.string(),
+  approle_secret_id: z.string(),
+  approle_mount_path: z.string(),
+  client_cert: z.string(),
+  client_key: z.string(),
+  vault_cert_role: z.string(),
+});
 
-const buildSchema = (fields: readonly string[]): z.ZodType<VaultFormValues, VaultFormValues> =>
-  z.object(
-    Object.fromEntries(
-      fields.map((name) => [
-        name,
-        name === "vault_addr"
-          ? z.string().refine((value) => value.length === 0 || /^https?:\/\/.+/.test(value), {
-              error: () => i18n.t("adminPanel.hashicorpVault.editModal.errors.invalidUrl"),
-            })
-          : z.string(),
-      ]),
-    ),
-  ) as unknown as z.ZodType<VaultFormValues, VaultFormValues>;
+type VaultFormValues = z.infer<typeof vaultSchema>;
+
+const isVaultField = (name: string): name is keyof VaultFormValues => Object.hasOwn(vaultSchema.shape, name);
+
+const toFormValue = (values: HashicorpVaultConfig | undefined, name: keyof VaultFormValues) =>
+  SENSITIVE_FIELDS.has(name) ? "" : values?.[name] ?? "";
+
+const toFormValues = (values: HashicorpVaultConfig | undefined): VaultFormValues => ({
+  vault_addr: toFormValue(values, "vault_addr"),
+  vault_namespace: toFormValue(values, "vault_namespace"),
+  vault_login_namespace: toFormValue(values, "vault_login_namespace"),
+  vault_secret_namespace: toFormValue(values, "vault_secret_namespace"),
+  vault_mount_name: toFormValue(values, "vault_mount_name"),
+  vault_path_prefix: toFormValue(values, "vault_path_prefix"),
+  vault_token: toFormValue(values, "vault_token"),
+  approle_role_id: toFormValue(values, "approle_role_id"),
+  approle_secret_id: toFormValue(values, "approle_secret_id"),
+  approle_mount_path: toFormValue(values, "approle_mount_path"),
+  client_cert: toFormValue(values, "client_cert"),
+  client_key: toFormValue(values, "client_key"),
+  vault_cert_role: toFormValue(values, "vault_cert_role"),
+});
 
 interface EditHashicorpVaultModalProps {
   isVisible: boolean;
@@ -81,78 +110,66 @@ const EditHashicorpVaultModal: React.FC<EditHashicorpVaultModalProps> = ({ isVis
   const { t } = useTranslation();
   const { accessToken } = useAuthorized();
   const { data } = useHashicorpVaultConfig();
-  const { mutate, isPending } = useUpdateHashicorpVaultConfig(accessToken);
+  const { mutateAsync } = useUpdateHashicorpVaultConfig(accessToken);
 
-  const properties: Record<string, { description?: string }> = useMemo(
-    () => data?.field_schema?.properties ?? {},
-    [data],
-  );
-  const rawValues: Record<string, unknown> = useMemo(() => data?.values ?? {}, [data]);
+  const properties = data?.field_schema?.properties ?? {};
+  const isVisibleField = (name: string): name is keyof VaultFormValues =>
+    isVaultField(name) && properties[name] !== undefined;
+  const rawValues = data?.values;
+  const seededValues = toFormValues(rawValues);
+  const form = useZodForm(vaultSchema, { values: seededValues, mode: "onTouched" });
 
-  const visibleFields = useMemo(
-    () => FIELD_GROUPS.flatMap((group) => group.fields).filter((name) => properties[name] !== undefined),
-    [properties],
-  );
+  const resetForm = () => form.reset(seededValues);
 
-  const seededValues = useMemo(
-    () =>
-      Object.fromEntries(
-        visibleFields.map((name) => [name, SENSITIVE_FIELDS.has(name) ? "" : ((rawValues[name] ?? "") as string)]),
-      ),
-    [visibleFields, rawValues],
-  );
-
-  const schema = useMemo(() => buildSchema(visibleFields), [visibleFields]);
-  const form = useZodForm(schema, { values: seededValues });
-
-  const handleSubmit = (formValues: VaultFormValues) => {
-    const config: Record<string, string> = Object.fromEntries(
-      Object.entries(formValues).flatMap(([key, value]) => {
-        if (value !== undefined && value !== null && value !== "") return [[key, value]];
-        if (!SENSITIVE_FIELDS.has(key)) return [[key, ""]];
-        return [];
-      }),
+  const { isSubmitting, onSubmit } = useFormSubmitLock(form, async (formValues) => {
+    form.clearErrors("root.serverError");
+    const config: HashicorpVaultConfig = Object.fromEntries(
+      Object.entries(formValues)
+        .filter(([name]) => isVisibleField(name))
+        .filter(([name, value]) => value !== "" || !SENSITIVE_FIELDS.has(name)),
     );
 
-    mutate(config, {
-      onSuccess: () => {
-        toast.success(t("adminPanel.hashicorpVault.toasts.updated"));
-        onSuccess();
-      },
-      onError: (err) => {
-        toast.fromError(err);
-      },
-    });
-  };
+    try {
+      await mutateAsync(config);
+      toast.success(t("adminPanel.hashicorpVault.toasts.updated"));
+      form.reset({ ...formValues, vault_token: "", approle_secret_id: "", client_key: "" });
+      onSuccess();
+    } catch (error) {
+      applyServerErrors(error, form, {
+        fieldMap: (path) => (isVisibleField(path) ? path : undefined),
+      });
+    }
+  });
 
   const handleCancel = () => {
-    form.reset(seededValues);
+    resetForm();
     onCancel();
   };
 
-  const renderField = (fieldName: string) => {
+  const renderField = (fieldName: keyof HashicorpVaultConfig) => {
     const fieldSchema = properties[fieldName];
     if (!fieldSchema) return null;
 
     const isSensitive = SENSITIVE_FIELDS.has(fieldName);
-    const existingValue = rawValues[fieldName];
-    const hasExistingValue = isSensitive && existingValue != null && existingValue !== "";
+    const existingValue = rawValues?.[fieldName];
+    const hasExistingValue = isSensitive && Boolean(existingValue);
     const placeholder = hasExistingValue
       ? t("adminPanel.hashicorpVault.editModal.keepExistingPlaceholder", { value: existingValue })
-      : fieldSchema?.description;
+      : fieldSchema.description;
 
     return (
       <FormField
         key={fieldName}
         control={form.control}
         name={fieldName}
-        label={(Object.hasOwn(FIELD_LABELS, fieldName) && t(FIELD_LABELS[fieldName])) || fieldName}
+        label={t(FIELD_LABELS[fieldName])}
+        required={fieldName === "vault_addr"}
       >
-        {({ ref, ...field }) =>
+        {(field) =>
           isSensitive ? (
-            <PasswordInput ref={ref} placeholder={placeholder} {...field} />
+            <PasswordInput placeholder={placeholder} {...field} />
           ) : (
-            <Input ref={ref} placeholder={fieldSchema?.description} {...field} />
+            <Input placeholder={fieldSchema.description} {...field} />
           )
         }
       </FormField>
@@ -160,36 +177,37 @@ const EditHashicorpVaultModal: React.FC<EditHashicorpVaultModalProps> = ({ isVis
   };
 
   return (
-    <Dialog open={isVisible} onOpenChange={(open) => !open && handleCancel()}>
-      <DialogContent className="max-h-[calc(100dvh-2rem)] overflow-y-auto sm:max-w-[700px]">
-        <DialogHeader>
-          <DialogTitle>{t("adminPanel.hashicorpVault.editModal.title")}</DialogTitle>
-        </DialogHeader>
-        <form onSubmit={form.handleSubmit(handleSubmit)}>
-          {FIELD_GROUPS.map((group, index) => (
-            <div key={group.fields[0]}>
-              {index > 0 && <Separator className="my-6" />}
-              <h5 className="mb-1 text-base font-semibold text-foreground">{group.title(t)}</h5>
-              {group.subtitle && <p className="mb-4 text-sm text-muted-foreground">{t(group.subtitle)}</p>}
-              <FieldGroup>{group.fields.map(renderField)}</FieldGroup>
-            </div>
-          ))}
-        </form>
-        <DialogFooter>
-          <div className="flex items-center justify-end gap-2">
-            <Button type="button" variant="outline" onClick={handleCancel} disabled={isPending}>
-              {t("adminPanel.hashicorpVault.editModal.cancel")}
-            </Button>
-            <Button type="button" disabled={isPending} onClick={() => void form.handleSubmit(handleSubmit)()}>
-              {isPending && <UiLoadingSpinner className="size-4 mr-1" />}
-              {isPending
-                ? t("adminPanel.hashicorpVault.editModal.saving")
-                : t("adminPanel.hashicorpVault.editModal.save")}
-            </Button>
+    <FormDialog
+      open={isVisible}
+      onOpenChange={(open) => {
+        if (!open) onCancel();
+      }}
+      onReset={resetForm}
+      isSubmitting={isSubmitting}
+      title={t("adminPanel.hashicorpVault.editModal.title")}
+      contentClassName="max-h-[calc(100dvh-2rem)] overflow-y-auto sm:max-w-[700px]"
+    >
+      <form onSubmit={onSubmit} noValidate>
+        {FIELD_GROUPS.map((group, index) => (
+          <div key={group.fields[0]}>
+            {index > 0 && <Separator className="my-6" />}
+            <h5 className="mb-1 text-base font-semibold text-foreground">{group.title(t)}</h5>
+            {group.subtitle && <p className="mb-4 text-sm text-muted-foreground">{t(group.subtitle)}</p>}
+            <FieldGroup>{group.fields.map(renderField)}</FieldGroup>
           </div>
-        </DialogFooter>
-      </DialogContent>
-    </Dialog>
+        ))}
+
+        <FormErrorAlert message={form.formState.errors.root?.serverError?.message} className="sticky bottom-0 mt-4" />
+
+        <FormFooter
+          isSubmitting={isSubmitting}
+          cancelLabel={t("adminPanel.hashicorpVault.editModal.cancel")}
+          onCancel={handleCancel}
+          submitLabel={t("adminPanel.hashicorpVault.editModal.save")}
+          submittingLabel={t("adminPanel.hashicorpVault.editModal.saving")}
+        />
+      </form>
+    </FormDialog>
   );
 };
 

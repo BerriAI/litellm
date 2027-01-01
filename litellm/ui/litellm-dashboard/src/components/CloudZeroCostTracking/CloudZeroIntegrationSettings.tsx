@@ -26,7 +26,6 @@ import { CloudZeroSettings } from "./types";
 
 interface CloudZeroIntegrationSettingsProps {
   settings: CloudZeroSettings;
-  onSettingsUpdated: () => void;
 }
 
 interface DetailRowProps {
@@ -46,7 +45,7 @@ const NotConfigured = () => {
   return <span className="text-muted-foreground italic">{t("loggingAndAlerts.cloudZero.settings.notConfigured")}</span>;
 };
 
-export function CloudZeroIntegrationSettings({ settings, onSettingsUpdated }: CloudZeroIntegrationSettingsProps) {
+export function CloudZeroIntegrationSettings({ settings }: CloudZeroIntegrationSettingsProps) {
   const { t } = useTranslation();
   const { accessToken } = useAuthorized();
   const [isEditModalOpen, setIsEditModalOpen] = useState(false);
@@ -96,9 +95,8 @@ export function CloudZeroIntegrationSettings({ settings, onSettingsUpdated }: Cl
     setIsEditModalOpen(true);
   };
 
-  const handleEditModalOk = async () => {
+  const handleEditModalOk = () => {
     setIsEditModalOpen(false);
-    onSettingsUpdated();
   };
 
   const handleEditModalCancel = () => {
@@ -116,7 +114,6 @@ export function CloudZeroIntegrationSettings({ settings, onSettingsUpdated }: Cl
       onSuccess: () => {
         toast.success(t("loggingAndAlerts.cloudZero.settings.toasts.deleted"));
         setIsDeleteModalOpen(false);
-        onSettingsUpdated();
       },
       onError: (error) => {
         toast.error(error?.message || t("loggingAndAlerts.cloudZero.settings.toasts.deleteFailed"));

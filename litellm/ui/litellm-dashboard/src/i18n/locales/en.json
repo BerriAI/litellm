@@ -6873,6 +6873,7 @@
         },
         "keepExistingPlaceholder": "Leave blank to keep existing ({{value}})",
         "errors": {
+          "vaultAddrRequired": "Enter the Vault address",
           "invalidUrl": "Must start with http:// or https://"
         },
         "cancel": "Cancel",
@@ -6958,6 +6959,7 @@
         },
         "keepExistingPlaceholder": "Leave blank to keep existing ({{value}})",
         "errors": {
+          "apiBaseRequired": "Enter the Conjur server URL",
           "invalidUrl": "Must start with http:// or https://"
         },
         "cancel": "Cancel",
@@ -8283,10 +8285,10 @@
       "form": {
         "apiKey": "CloudZero API Key",
         "apiKeyPlaceholder": "Enter your CloudZero API key",
-        "apiKeyRequired": "Please enter your CloudZero API key",
+        "apiKeyRequired": "Enter your CloudZero API key",
         "connectionId": "Connection ID",
         "connectionIdPlaceholder": "Enter your CloudZero connection ID",
-        "connectionIdRequired": "Please enter your CloudZero connection ID",
+        "connectionIdRequired": "Enter your CloudZero connection ID",
         "timezone": "Timezone",
         "timezoneHint": "Timezone for date handling (defaults to UTC if not provided)",
         "showApiKey": "Show API key",

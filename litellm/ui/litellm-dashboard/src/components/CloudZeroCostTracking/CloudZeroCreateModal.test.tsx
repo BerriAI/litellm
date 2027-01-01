@@ -12,8 +12,7 @@ vi.mock("@/app/(dashboard)/hooks/useAuthorized", () => ({
 
 vi.mock("@/app/(dashboard)/hooks/cloudzero/useCloudZeroCreate", () => ({
   useCloudZeroCreate: () => ({
-    mutate: vi.fn(),
-    isPending: false,
+    mutateAsync: vi.fn(),
   }),
 }));
 

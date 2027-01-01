@@ -1,4 +1,4 @@
-import { getHashicorpVaultConfig } from "./hashicorpVaultApi";
+import { getHashicorpVaultConfig, type HashicorpVaultConfigResponse } from "./hashicorpVaultApi";
 import { useQuery } from "@tanstack/react-query";
 import useAuthorized from "../useAuthorized";
 import { createQueryKeys } from "../common/queryKeysFactory";
@@ -8,7 +8,7 @@ export const hashicorpVaultKeys = createQueryKeys("hashicorpVaultConfig");
 export const useHashicorpVaultConfig = () => {
   const { accessToken } = useAuthorized();
 
-  return useQuery<Record<string, any>>({
+  return useQuery<HashicorpVaultConfigResponse>({
     queryKey: hashicorpVaultKeys.list({}),
     queryFn: async () => {
       if (!accessToken) {

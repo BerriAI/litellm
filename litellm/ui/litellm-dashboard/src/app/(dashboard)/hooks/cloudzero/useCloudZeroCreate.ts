@@ -1,52 +1,25 @@
-import { proxyFetch as fetch } from "@/lib/http/controlPlaneProxy";
-import { getProxyBaseUrl, getGlobalLitellmHeaderName } from "@/components/networking";
-import { useMutation } from "@tanstack/react-query";
+import { useMutation, useQueryClient } from "@tanstack/react-query";
 
-interface CreateParams {
-  connection_id: string;
-  timezone?: string;
-  api_key?: string;
-}
+import { apiClient } from "@/components/networking";
+import type { components } from "@/lib/http/schema";
 
-interface CreateResponse {
-  [key: string]: any;
-}
+import { cloudZeroSettingsKeys } from "./useCloudZeroSettings";
 
-const performCloudZeroCreate = async (accessToken: string, params: CreateParams): Promise<CreateResponse> => {
-  const proxyBaseUrl = getProxyBaseUrl();
-  const url = proxyBaseUrl ? `${proxyBaseUrl}/cloudzero/init` : `/cloudzero/init`;
-
-  const response = await fetch(url, {
-    method: "POST",
-    headers: {
-      [getGlobalLitellmHeaderName()]: `Bearer ${accessToken}`,
-      "Content-Type": "application/json",
-    },
-    body: JSON.stringify({
-      connection_id: params.connection_id,
-      timezone: params.timezone ?? "UTC",
-      ...(params.api_key && { api_key: params.api_key }),
-    }),
-  });
-
-  if (!response.ok) {
-    const errorData = await response.json().catch(() => ({}));
-    const errorMessage =
-      errorData?.error?.message || errorData?.message || errorData?.detail || "Failed to create CloudZero integration";
-    throw new Error(errorMessage);
-  }
-
-  const data = await response.json();
-  return data;
-};
+type CloudZeroInitRequest = components["schemas"]["CloudZeroInitRequest"];
+type CloudZeroInitResponse = components["schemas"]["CloudZeroInitResponse"];
 
 export const useCloudZeroCreate = (accessToken: string) => {
-  return useMutation<CreateResponse, Error, CreateParams>({
-    mutationFn: async (params: CreateParams) => {
+  const queryClient = useQueryClient();
+
+  return useMutation<CloudZeroInitResponse, Error, CloudZeroInitRequest>({
+    mutationFn: async (params) => {
       if (!accessToken) {
         throw new Error("Access token is required");
       }
-      return await performCloudZeroCreate(accessToken, params);
+      return apiClient.post<CloudZeroInitResponse>("/cloudzero/init", { accessToken, body: params });
+    },
+    onSuccess: () => {
+      queryClient.invalidateQueries({ queryKey: cloudZeroSettingsKeys.all });
     },
   });
 };

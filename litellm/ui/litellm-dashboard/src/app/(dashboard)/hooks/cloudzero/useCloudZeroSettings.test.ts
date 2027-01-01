@@ -1,678 +1,142 @@
-import { describe, it, expect, vi, beforeEach, afterEach, type Mock } from "vitest";
-import { renderHook, waitFor } from "@testing-library/react";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
-import React, { ReactNode } from "react";
-import { useCloudZeroSettings, useCloudZeroUpdateSettings, useCloudZeroDeleteSettings } from "./useCloudZeroSettings";
-import { CloudZeroSettings } from "@/components/CloudZeroCostTracking/types";
+import { renderHook, waitFor } from "@testing-library/react";
+import React, { type ReactNode } from "react";
+import { beforeEach, describe, expect, it, vi } from "vitest";
 
-const {
-  mockProxyBaseUrl,
-  mockAccessToken,
-  mockHeaderName,
-  mockGetProxyBaseUrl,
-  mockGetGlobalLitellmHeaderName,
-  mockCreateQueryKeys,
-} = vi.hoisted(() => {
-  const mockProxyBaseUrl = "https://proxy.example.com";
-  const mockAccessToken = "test-access-token";
-  const mockHeaderName = "X-LiteLLM-API-Key";
-  const mockGetProxyBaseUrl = vi.fn(() => mockProxyBaseUrl);
-  const mockGetGlobalLitellmHeaderName = vi.fn(() => mockHeaderName);
-  const mockCreateQueryKeys = vi.fn((resource: string) => ({
-    all: [resource],
-    lists: () => [resource, "list"],
-    list: (params?: any) => [resource, "list", { params }],
-    details: () => [resource, "detail"],
-    detail: (uid: string) => [resource, "detail", uid],
-  }));
+import {
+  cloudZeroSettingsKeys,
+  useCloudZeroDeleteSettings,
+  useCloudZeroSettings,
+  useCloudZeroUpdateSettings,
+} from "./useCloudZeroSettings";
 
+vi.mock("@/components/networking", async () => {
+  const { createApiClient } = await import("@/lib/http/client");
   return {
-    mockProxyBaseUrl,
-    mockAccessToken,
-    mockHeaderName,
-    mockGetProxyBaseUrl,
-    mockGetGlobalLitellmHeaderName,
-    mockCreateQueryKeys,
+    apiClient: createApiClient({
+      getBaseUrl: () => "https://proxy.example.com",
+      getAuthHeaderName: () => "X-LiteLLM-API-Key",
+    }),
   };
 });
 
-vi.mock("@/components/networking", () => ({
-  getProxyBaseUrl: mockGetProxyBaseUrl,
-  getGlobalLitellmHeaderName: mockGetGlobalLitellmHeaderName,
-}));
+const fetchMock = vi.fn<typeof fetch>();
+const respond = (status: number, body: object) =>
+  fetchMock.mockImplementation(async () => new Response(JSON.stringify(body), { status }));
 
-vi.mock("../common/queryKeysFactory", () => ({
-  createQueryKeys: mockCreateQueryKeys,
-}));
-
-const mockCloudZeroSettings: CloudZeroSettings = {
-  api_key_masked: "sk-****1234",
-  connection_id: "test-connection-id",
-  timezone: "America/New_York",
-  status: "active",
+const request = () => {
+  const [url, init] = fetchMock.mock.calls[0];
+  const body = typeof init?.body === "string" ? JSON.parse(init.body) : undefined;
+  return { url, method: init?.method, headers: init?.headers, body };
 };
 
+const AUTH = { "X-LiteLLM-API-Key": "Bearer test-token" };
+const SAVED = { message: "saved", status: "success" };
+
+let queryClient: QueryClient;
+const wrapper = ({ children }: { children: ReactNode }) =>
+  React.createElement(QueryClientProvider, { client: queryClient }, children);
+
+beforeEach(() => {
+  queryClient = new QueryClient({ defaultOptions: { queries: { retry: false }, mutations: { retry: false } } });
+  fetchMock.mockReset();
+  vi.stubGlobal("fetch", fetchMock);
+});
+
+const SETTINGS = { api_key_masked: "cz-****1234", connection_id: "conn-1", timezone: "UTC", status: "configured" };
+
 describe("useCloudZeroSettings", () => {
-  let queryClient: QueryClient;
-  let fetchSpy: Mock;
+  const render = (token = "test-token") => renderHook(() => useCloudZeroSettings(token), { wrapper });
 
-  beforeEach(() => {
-    queryClient = new QueryClient({
-      defaultOptions: {
-        queries: {
-          retry: false,
-        },
-        mutations: {
-          retry: false,
-        },
-      },
-    });
+  it("returns the stored settings", async () => {
+    respond(200, SETTINGS);
+    const { result } = render();
 
-    vi.clearAllMocks();
-    mockGetProxyBaseUrl.mockReset();
-
-    fetchSpy = vi.fn();
-    global.fetch = fetchSpy;
-  });
-
-  afterEach(() => {
-    vi.restoreAllMocks();
-  });
-
-  const wrapper = ({ children }: { children: ReactNode }) =>
-    React.createElement(QueryClientProvider, { client: queryClient }, children);
-
-  it("should return CloudZero settings data when query is successful", async () => {
-    (fetchSpy as any).mockResolvedValue({
-      ok: true,
-      json: async () => mockCloudZeroSettings,
-    });
-
-    const { result } = renderHook(() => useCloudZeroSettings(mockAccessToken), { wrapper });
-
-    expect(result.current.isLoading).toBe(true);
-    expect(result.current.data).toBeUndefined();
-
-    await waitFor(() => {
-      expect(result.current.isLoading).toBe(false);
-      expect(result.current.isSuccess).toBe(true);
-    });
-
-    expect(result.current.data).toEqual(mockCloudZeroSettings);
-    expect(result.current.error).toBeNull();
-    expect(fetchSpy).toHaveBeenCalledWith(`${mockProxyBaseUrl}/cloudzero/settings`, {
+    await waitFor(() => expect(result.current.data).toEqual(SETTINGS));
+    expect(request()).toMatchObject({
+      url: "https://proxy.example.com/cloudzero/settings",
       method: "GET",
-      headers: {
-        [mockHeaderName]: `Bearer ${mockAccessToken}`,
-        "Content-Type": "application/json",
-      },
+      headers: AUTH,
     });
   });
 
-  it("should return null when settings are not configured (missing both api_key_masked and connection_id)", async () => {
-    (fetchSpy as any).mockResolvedValue({
-      ok: true,
-      json: async () => ({}),
-    });
+  it("returns null when neither the key nor the connection id is set", async () => {
+    respond(200, { api_key_masked: null, connection_id: null, timezone: null, status: null });
+    const { result } = render();
 
-    const { result } = renderHook(() => useCloudZeroSettings(mockAccessToken), { wrapper });
-
-    await waitFor(() => {
-      expect(result.current.isLoading).toBe(false);
-      expect(result.current.isSuccess).toBe(true);
-    });
-
-    expect(result.current.data).toBeNull();
+    await waitFor(() => expect(result.current.data).toBeNull());
   });
 
-  it("should return settings when at least one required field is present", async () => {
-    const settingsWithConnectionId = { connection_id: "test-connection-id" };
-    (fetchSpy as any).mockResolvedValue({
-      ok: true,
-      json: async () => settingsWithConnectionId,
-    });
+  it("returns the settings when only the connection id is set", async () => {
+    respond(200, { connection_id: "conn-1" });
+    const { result } = render();
 
-    const { result } = renderHook(() => useCloudZeroSettings(mockAccessToken), { wrapper });
-
-    await waitFor(() => {
-      expect(result.current.isLoading).toBe(false);
-      expect(result.current.isSuccess).toBe(true);
-    });
-
-    expect(result.current.data).toEqual(settingsWithConnectionId);
+    await waitFor(() => expect(result.current.data).toEqual({ connection_id: "conn-1" }));
   });
 
-  it("should handle error responses", async () => {
-    const errorCases = [
-      { error: { message: "Failed to fetch" }, expected: "Failed to fetch" },
-      { error: "Unauthorized", expected: "Unauthorized" },
-      { message: "Not found", expected: "Not found" },
-      { detail: "Server error", expected: "Server error" },
-    ];
+  it("surfaces the proxy's error message", async () => {
+    respond(500, { detail: { error: "Failed to decrypt CloudZero API key" } });
+    const { result } = render();
 
-    for (const errorResponse of errorCases) {
-      vi.clearAllMocks();
-      (fetchSpy as any).mockResolvedValue({
-        ok: false,
-        json: async () => errorResponse,
-      });
-
-      const { result } = renderHook(() => useCloudZeroSettings(mockAccessToken), { wrapper });
-
-      await waitFor(() => {
-        expect(result.current.isError).toBe(true);
-      });
-
-      expect(result.current.error?.message).toBe(errorResponse.expected);
-    }
+    await waitFor(() => expect(result.current.error?.message).toBe("Failed to decrypt CloudZero API key"));
   });
 
-  it("should handle error response with string error data", async () => {
-    (fetchSpy as any).mockResolvedValue({
-      ok: false,
-      json: async () => "Error string",
-    });
+  it("does not fetch without an access token", () => {
+    render("");
 
-    const { result } = renderHook(() => useCloudZeroSettings(mockAccessToken), { wrapper });
-
-    await waitFor(() => {
-      expect(result.current.isError).toBe(true);
-    });
-
-    expect(result.current.error?.message).toBe("Error string");
-  });
-
-  it("should handle error response with invalid JSON", async () => {
-    (fetchSpy as any).mockResolvedValue({
-      ok: false,
-      statusText: "Internal Server Error",
-      json: async () => {
-        throw new Error("Invalid JSON");
-      },
-    });
-
-    const { result } = renderHook(() => useCloudZeroSettings(mockAccessToken), { wrapper });
-
-    await waitFor(() => {
-      expect(result.current.isError).toBe(true);
-    });
-
-    expect(result.current.error?.message).toBe("Internal Server Error");
-  });
-
-  it("should handle network error", async () => {
-    const networkError = new Error("Network request failed");
-    (fetchSpy as any).mockRejectedValue(networkError);
-
-    const { result } = renderHook(() => useCloudZeroSettings(mockAccessToken), { wrapper });
-
-    await waitFor(() => {
-      expect(result.current.isError).toBe(true);
-    });
-
-    expect(result.current.error).toEqual(networkError);
-  });
-
-  it("should not execute query when accessToken is missing", () => {
-    const { result } = renderHook(() => useCloudZeroSettings(""), { wrapper });
-
-    expect(result.current.isLoading).toBe(false);
-    expect(result.current.data).toBeUndefined();
-    expect(result.current.isFetched).toBe(false);
-    expect(fetchSpy).not.toHaveBeenCalled();
-  });
-
-  it("should use relative URL when proxyBaseUrl is not set", async () => {
-    mockGetProxyBaseUrl.mockReturnValue("");
-    (fetchSpy as any).mockResolvedValue({
-      ok: true,
-      json: async () => mockCloudZeroSettings,
-    });
-
-    const { result } = renderHook(() => useCloudZeroSettings(mockAccessToken), { wrapper });
-
-    await waitFor(() => {
-      expect(result.current.isSuccess).toBe(true);
-    });
-
-    expect(fetchSpy).toHaveBeenCalledWith("/cloudzero/settings", expect.any(Object));
+    expect(fetchMock).not.toHaveBeenCalled();
   });
 });
 
-describe("useCloudZeroUpdateSettings", () => {
-  let queryClient: QueryClient;
-  let fetchSpy: Mock;
-
-  beforeEach(() => {
-    queryClient = new QueryClient({
-      defaultOptions: {
-        queries: {
-          retry: false,
-        },
-        mutations: {
-          retry: false,
-        },
-      },
-    });
-
-    vi.clearAllMocks();
-    mockGetProxyBaseUrl.mockReset();
-
-    fetchSpy = vi.fn();
-    global.fetch = fetchSpy;
-  });
-
-  afterEach(() => {
-    vi.restoreAllMocks();
-  });
-
-  const wrapper = ({ children }: { children: ReactNode }) =>
-    React.createElement(QueryClientProvider, { client: queryClient }, children);
-
-  it("should successfully update settings with all parameters", async () => {
-    const mockResponse = { message: "Settings updated successfully", status: "success" };
-    (fetchSpy as any).mockResolvedValue({
-      ok: true,
-      json: async () => mockResponse,
-    });
-
-    const { result } = renderHook(() => useCloudZeroUpdateSettings(mockAccessToken), { wrapper });
-
-    result.current.mutate({
-      connection_id: "new-connection-id",
-      timezone: "America/Los_Angeles",
-      api_key: "new-api-key",
-    });
-
-    await waitFor(() => {
-      expect(result.current.isSuccess).toBe(true);
-    });
-
-    expect(result.current.data).toEqual(mockResponse);
-    expect(fetchSpy).toHaveBeenCalledWith(`${mockProxyBaseUrl}/cloudzero/settings`, {
+describe.each([
+  {
+    name: "useCloudZeroUpdateSettings",
+    useRun: (token: string) => {
+      const { mutateAsync } = useCloudZeroUpdateSettings(token);
+      return () => mutateAsync({ connection_id: "conn-2", timezone: "UTC" });
+    },
+    sent: {
+      url: "https://proxy.example.com/cloudzero/settings",
       method: "PUT",
-      headers: {
-        [mockHeaderName]: `Bearer ${mockAccessToken}`,
-        "Content-Type": "application/json",
-      },
-      body: JSON.stringify({
-        connection_id: "new-connection-id",
-        timezone: "America/Los_Angeles",
-        api_key: "new-api-key",
-      }),
-    });
-  });
-
-  it("should not include undefined fields in request body", async () => {
-    const mockResponse = { message: "Updated" };
-    (fetchSpy as any).mockResolvedValue({
-      ok: true,
-      json: async () => mockResponse,
-    });
-
-    const { result } = renderHook(() => useCloudZeroUpdateSettings(mockAccessToken), { wrapper });
-
-    result.current.mutate({
-      connection_id: "test-id",
-    });
-
-    await waitFor(() => {
-      expect(result.current.isSuccess).toBe(true);
-    });
-
-    const callBody = JSON.parse((fetchSpy as any).mock.calls[0][1].body);
-    expect(callBody).toEqual({ connection_id: "test-id" });
-    expect(callBody).not.toHaveProperty("timezone");
-    expect(callBody).not.toHaveProperty("api_key");
-  });
-
-  it("should invalidate settings query on success", async () => {
-    const mockResponse = { message: "Updated", status: "success" };
-    (fetchSpy as any).mockResolvedValue({
-      ok: true,
-      json: async () => mockResponse,
-    });
-
-    queryClient.setQueryData(["cloudZeroSettings", "list", { params: {} }], mockCloudZeroSettings);
-
-    const { result } = renderHook(() => useCloudZeroUpdateSettings(mockAccessToken), { wrapper });
-
-    result.current.mutate({
-      connection_id: "test-id",
-    });
-
-    await waitFor(() => {
-      expect(result.current.isSuccess).toBe(true);
-    });
-
-    const queryCache = queryClient.getQueryCache();
-    const queries = queryCache.findAll();
-    const settingsQuery = queries.find((q) => q.queryKey[0] === "cloudZeroSettings");
-
-    expect(settingsQuery).toBeDefined();
-  });
-
-  it("should handle error responses", async () => {
-    const errorCases = [
-      { error: { message: "Update failed" }, expected: "Update failed" },
-      { error: "Validation error", expected: "Validation error" },
-      { message: "Invalid input", expected: "Invalid input" },
-      { detail: "Server error", expected: "Server error" },
-    ];
-
-    for (const errorResponse of errorCases) {
-      vi.clearAllMocks();
-      (fetchSpy as any).mockResolvedValue({
-        ok: false,
-        json: async () => errorResponse,
-      });
-
-      const { result } = renderHook(() => useCloudZeroUpdateSettings(mockAccessToken), { wrapper });
-
-      result.current.mutate({
-        connection_id: "test-id",
-      });
-
-      await waitFor(() => {
-        expect(result.current.isError).toBe(true);
-      });
-
-      expect(result.current.error?.message).toBe(errorResponse.expected);
-    }
-  });
-
-  it("should handle error response with string error data", async () => {
-    (fetchSpy as any).mockResolvedValue({
-      ok: false,
-      json: async () => "Error string",
-    });
-
-    const { result } = renderHook(() => useCloudZeroUpdateSettings(mockAccessToken), { wrapper });
-
-    result.current.mutate({
-      connection_id: "test-id",
-    });
-
-    await waitFor(() => {
-      expect(result.current.isError).toBe(true);
-    });
-
-    expect(result.current.error?.message).toBe("Error string");
-  });
-
-  it("should handle error response with invalid JSON", async () => {
-    (fetchSpy as any).mockResolvedValue({
-      ok: false,
-      statusText: "Bad Request",
-      json: async () => {
-        throw new Error("Invalid JSON");
-      },
-    });
-
-    const { result } = renderHook(() => useCloudZeroUpdateSettings(mockAccessToken), { wrapper });
-
-    result.current.mutate({
-      connection_id: "test-id",
-    });
-
-    await waitFor(() => {
-      expect(result.current.isError).toBe(true);
-    });
-
-    expect(result.current.error?.message).toBe("Bad Request");
-  });
-
-  it("should handle network error", async () => {
-    const networkError = new Error("Network request failed");
-    (fetchSpy as any).mockRejectedValue(networkError);
-
-    const { result } = renderHook(() => useCloudZeroUpdateSettings(mockAccessToken), { wrapper });
-
-    result.current.mutate({
-      connection_id: "test-id",
-    });
-
-    await waitFor(() => {
-      expect(result.current.isError).toBe(true);
-    });
-
-    expect(result.current.error).toEqual(networkError);
-  });
-
-  it("should throw error when accessToken is missing", async () => {
-    const testCases = ["", null as any];
-
-    for (const accessToken of testCases) {
-      vi.clearAllMocks();
-      const { result } = renderHook(() => useCloudZeroUpdateSettings(accessToken), { wrapper });
-
-      result.current.mutate({
-        connection_id: "test-id",
-      });
-
-      await waitFor(() => {
-        expect(result.current.isError).toBe(true);
-      });
-
-      expect(result.current.error?.message).toBe("Access token is required");
-      expect(fetchSpy).not.toHaveBeenCalled();
-    }
-  });
-
-  it("should use relative URL when proxyBaseUrl is not set", async () => {
-    mockGetProxyBaseUrl.mockReturnValue("");
-    const mockResponse = { message: "Updated", status: "success" };
-    (fetchSpy as any).mockResolvedValue({
-      ok: true,
-      json: async () => mockResponse,
-    });
-
-    const { result } = renderHook(() => useCloudZeroUpdateSettings(mockAccessToken), { wrapper });
-
-    result.current.mutate({
-      connection_id: "test-id",
-    });
-
-    await waitFor(() => {
-      expect(result.current.isSuccess).toBe(true);
-    });
-
-    expect(fetchSpy).toHaveBeenCalledWith("/cloudzero/settings", expect.any(Object));
-  });
-});
-
-describe("useCloudZeroDeleteSettings", () => {
-  let queryClient: QueryClient;
-  let fetchSpy: Mock;
+      body: { connection_id: "conn-2", timezone: "UTC" },
+    },
+  },
+  {
+    name: "useCloudZeroDeleteSettings",
+    useRun: (token: string) => {
+      const { mutateAsync } = useCloudZeroDeleteSettings(token);
+      return () => mutateAsync();
+    },
+    sent: { url: "https://proxy.example.com/cloudzero/delete", method: "DELETE", body: undefined },
+  },
+])("$name", ({ useRun, sent }) => {
+  const isInvalidated = () => queryClient.getQueryState(cloudZeroSettingsKeys.list({}))?.isInvalidated;
 
   beforeEach(() => {
-    queryClient = new QueryClient({
-      defaultOptions: {
-        queries: {
-          retry: false,
-        },
-        mutations: {
-          retry: false,
-        },
-      },
-    });
-
-    vi.clearAllMocks();
-    mockGetProxyBaseUrl.mockReset();
-
-    fetchSpy = vi.fn();
-    global.fetch = fetchSpy;
+    queryClient.setQueryData(cloudZeroSettingsKeys.list({}), SETTINGS);
   });
 
-  afterEach(() => {
-    vi.restoreAllMocks();
+  it("sends the request and refetches the settings", async () => {
+    respond(200, SAVED);
+    const { result } = renderHook(() => useRun("test-token"), { wrapper });
+
+    await expect(result.current()).resolves.toEqual(SAVED);
+    expect(request()).toEqual({ ...sent, headers: expect.objectContaining(AUTH) });
+    expect(isInvalidated()).toBe(true);
   });
 
-  const wrapper = ({ children }: { children: ReactNode }) =>
-    React.createElement(QueryClientProvider, { client: queryClient }, children);
+  it("rejects with the proxy's message and status, and leaves the settings alone", async () => {
+    respond(404, { detail: { error: "CloudZero settings not found" } });
+    const { result } = renderHook(() => useRun("test-token"), { wrapper });
 
-  it("should successfully delete settings", async () => {
-    const mockResponse = { message: "Settings deleted successfully", status: "success" };
-    (fetchSpy as any).mockResolvedValue({
-      ok: true,
-      json: async () => mockResponse,
-    });
-
-    const { result } = renderHook(() => useCloudZeroDeleteSettings(mockAccessToken), { wrapper });
-
-    result.current.mutate();
-
-    await waitFor(() => {
-      expect(result.current.isSuccess).toBe(true);
-    });
-
-    expect(result.current.data).toEqual(mockResponse);
-    expect(fetchSpy).toHaveBeenCalledWith(`${mockProxyBaseUrl}/cloudzero/delete`, {
-      method: "DELETE",
-      headers: {
-        [mockHeaderName]: `Bearer ${mockAccessToken}`,
-        "Content-Type": "application/json",
-      },
-    });
+    await expect(result.current()).rejects.toMatchObject({ message: "CloudZero settings not found", status: 404 });
+    expect(isInvalidated()).toBe(false);
   });
 
-  it("should invalidate settings query on success", async () => {
-    const mockResponse = { message: "Deleted", status: "success" };
-    (fetchSpy as any).mockResolvedValue({
-      ok: true,
-      json: async () => mockResponse,
-    });
+  it("does not call the proxy without an access token", async () => {
+    const { result } = renderHook(() => useRun(""), { wrapper });
 
-    queryClient.setQueryData(["cloudZeroSettings", "list", { params: {} }], mockCloudZeroSettings);
-
-    const { result } = renderHook(() => useCloudZeroDeleteSettings(mockAccessToken), { wrapper });
-
-    result.current.mutate();
-
-    await waitFor(() => {
-      expect(result.current.isSuccess).toBe(true);
-    });
-
-    const queryCache = queryClient.getQueryCache();
-    const queries = queryCache.findAll();
-    const settingsQuery = queries.find((q) => q.queryKey[0] === "cloudZeroSettings");
-
-    expect(settingsQuery).toBeDefined();
-  });
-
-  it("should handle error responses", async () => {
-    const errorCases = [
-      { error: { message: "Delete failed" }, expected: "Delete failed" },
-      { error: "Permission denied", expected: "Permission denied" },
-      { message: "Not found", expected: "Not found" },
-      { detail: "Server error", expected: "Server error" },
-    ];
-
-    for (const errorResponse of errorCases) {
-      vi.clearAllMocks();
-      (fetchSpy as any).mockResolvedValue({
-        ok: false,
-        json: async () => errorResponse,
-      });
-
-      const { result } = renderHook(() => useCloudZeroDeleteSettings(mockAccessToken), { wrapper });
-
-      result.current.mutate();
-
-      await waitFor(() => {
-        expect(result.current.isError).toBe(true);
-      });
-
-      expect(result.current.error?.message).toBe(errorResponse.expected);
-    }
-  });
-
-  it("should handle error response with string error data", async () => {
-    (fetchSpy as any).mockResolvedValue({
-      ok: false,
-      json: async () => "Error string",
-    });
-
-    const { result } = renderHook(() => useCloudZeroDeleteSettings(mockAccessToken), { wrapper });
-
-    result.current.mutate();
-
-    await waitFor(() => {
-      expect(result.current.isError).toBe(true);
-    });
-
-    expect(result.current.error?.message).toBe("Error string");
-  });
-
-  it("should handle error response with invalid JSON", async () => {
-    (fetchSpy as any).mockResolvedValue({
-      ok: false,
-      statusText: "Internal Server Error",
-      json: async () => {
-        throw new Error("Invalid JSON");
-      },
-    });
-
-    const { result } = renderHook(() => useCloudZeroDeleteSettings(mockAccessToken), { wrapper });
-
-    result.current.mutate();
-
-    await waitFor(() => {
-      expect(result.current.isError).toBe(true);
-    });
-
-    expect(result.current.error?.message).toBe("Internal Server Error");
-  });
-
-  it("should handle network error", async () => {
-    const networkError = new Error("Network request failed");
-    (fetchSpy as any).mockRejectedValue(networkError);
-
-    const { result } = renderHook(() => useCloudZeroDeleteSettings(mockAccessToken), { wrapper });
-
-    result.current.mutate();
-
-    await waitFor(() => {
-      expect(result.current.isError).toBe(true);
-    });
-
-    expect(result.current.error).toEqual(networkError);
-  });
-
-  it("should throw error when accessToken is missing", async () => {
-    const testCases = ["", null as any];
-
-    for (const accessToken of testCases) {
-      vi.clearAllMocks();
-      const { result } = renderHook(() => useCloudZeroDeleteSettings(accessToken), { wrapper });
-
-      result.current.mutate();
-
-      await waitFor(() => {
-        expect(result.current.isError).toBe(true);
-      });
-
-      expect(result.current.error?.message).toBe("Access token is required");
-      expect(fetchSpy).not.toHaveBeenCalled();
-    }
-  });
-
-  it("should use relative URL when proxyBaseUrl is not set", async () => {
-    mockGetProxyBaseUrl.mockReturnValue("");
-    const mockResponse = { message: "Deleted", status: "success" };
-    (fetchSpy as any).mockResolvedValue({
-      ok: true,
-      json: async () => mockResponse,
-    });
-
-    const { result } = renderHook(() => useCloudZeroDeleteSettings(mockAccessToken), { wrapper });
-
-    result.current.mutate();
-
-    await waitFor(() => {
-      expect(result.current.isSuccess).toBe(true);
-    });
-
-    expect(fetchSpy).toHaveBeenCalledWith("/cloudzero/delete", expect.any(Object));
+    await expect(result.current()).rejects.toThrow("Access token is required");
+    expect(fetchMock).not.toHaveBeenCalled();
   });
 });

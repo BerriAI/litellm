@@ -1,6 +1,3 @@
-export interface CloudZeroSettings {
-  api_key_masked: string | null;
-  connection_id: string | null;
-  timezone?: string | null;
-  status?: string | null;
-}
+import type { components } from "@/lib/http/schema";
+
+export type CloudZeroSettings = components["schemas"]["CloudZeroSettingsView"];

@@ -28,12 +28,12 @@ vi.mock("@/app/(dashboard)/hooks/cloudzero/useCloudZeroExport", () => ({
 
 describe("CloudZeroIntegrationSettings", () => {
   let queryClient: QueryClient;
-  const mockSettings: CloudZeroSettings = {
+  const mockSettings = {
     connection_id: "test-connection-id",
     api_key_masked: "****",
     timezone: "UTC",
     status: "Active",
-  };
+  } satisfies CloudZeroSettings;
 
   beforeEach(() => {
     queryClient = new QueryClient({
@@ -47,7 +47,7 @@ describe("CloudZeroIntegrationSettings", () => {
   it("should render", () => {
     render(
       <QueryClientProvider client={queryClient}>
-        <CloudZeroIntegrationSettings settings={mockSettings} onSettingsUpdated={vi.fn()} />
+        <CloudZeroIntegrationSettings settings={mockSettings} />
       </QueryClientProvider>,
     );
 
@@ -60,7 +60,7 @@ describe("CloudZeroIntegrationSettings", () => {
   it("should display the correct values from settings", () => {
     render(
       <QueryClientProvider client={queryClient}>
-        <CloudZeroIntegrationSettings settings={mockSettings} onSettingsUpdated={vi.fn()} />
+        <CloudZeroIntegrationSettings settings={mockSettings} />
       </QueryClientProvider>,
     );
 

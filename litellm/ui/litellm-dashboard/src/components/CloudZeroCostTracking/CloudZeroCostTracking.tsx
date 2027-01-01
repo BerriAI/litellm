@@ -5,27 +5,16 @@ import CloudZeroEmptyPlaceholder from "./CloudZeroEmptyPlaceholder";
 import { useState } from "react";
 import { useTranslation } from "react-i18next";
 import CloudZeroCreationModal from "./CloudZeroCreateModal";
-import { useQueryClient } from "@tanstack/react-query";
-import { createQueryKeys } from "@/app/(dashboard)/hooks/common/queryKeysFactory";
 import { CloudZeroIntegrationSettings } from "./CloudZeroIntegrationSettings";
 
 export default function CloudZeroCostTracking() {
   const { t } = useTranslation();
   const { accessToken } = useAuthorized();
   const { data: settings, isLoading, error } = useCloudZeroSettings(accessToken);
-  const queryClient = useQueryClient();
-  const cloudZeroSettingsKeys = createQueryKeys("cloudZeroSettings");
 
   const [isCreateModalOpen, setIsCreateModalOpen] = useState(false);
 
-  const handleCreateModalOk = async () => {
-    setIsCreateModalOpen(false);
-    await queryClient.invalidateQueries({ queryKey: cloudZeroSettingsKeys.list({}) });
-  };
-
-  const handleCreateModalCancel = () => {
-    setIsCreateModalOpen(false);
-  };
+  const closeCreateModal = () => setIsCreateModalOpen(false);
 
   if (isLoading) {
     return (
@@ -54,18 +43,14 @@ export default function CloudZeroCostTracking() {
     return (
       <>
         <CloudZeroEmptyPlaceholder startCreation={() => setIsCreateModalOpen(true)} />
-        <CloudZeroCreationModal
-          open={isCreateModalOpen}
-          onOk={handleCreateModalOk}
-          onCancel={handleCreateModalCancel}
-        />
+        <CloudZeroCreationModal open={isCreateModalOpen} onOk={closeCreateModal} onCancel={closeCreateModal} />
       </>
     );
   }
 
   return (
     <>
-      <CloudZeroIntegrationSettings settings={settings} onSettingsUpdated={handleCreateModalOk} />
+      <CloudZeroIntegrationSettings settings={settings} />
     </>
   );
 }
