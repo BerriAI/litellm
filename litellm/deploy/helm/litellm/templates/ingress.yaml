@@ -186,7 +186,7 @@
 apiVersion: networking.k8s.io/v1
 kind: Ingress
 metadata:
-  name: {{ include "litellm.fullname" . }}
+  name: {{ include "litellm.fullname" . | toYaml }}
   labels:
     {{- include "litellm.commonLabels" . | nindent 4 }}
   {{- with .Values.ingress.annotations }}
@@ -209,7 +209,7 @@ spec:
             pathType: Prefix
             backend:
               service:
-                name: {{ $extraPathBackends.ui.name }}
+                name: {{ toYaml $extraPathBackends.ui.name }}
                 port:
                   number: {{ $extraPathBackends.ui.port }}
     - host: {{ $componentHosts.backend | quote }}
@@ -219,7 +219,7 @@ spec:
             pathType: Prefix
             backend:
               service:
-                name: {{ $extraPathBackends.backend.name }}
+                name: {{ toYaml $extraPathBackends.backend.name }}
                 port:
                   number: {{ $extraPathBackends.backend.port }}
     - host: {{ $componentHosts.gateway | quote }}
@@ -238,14 +238,14 @@ spec:
             pathType: Prefix
             backend:
               service:
-                name: {{ $extraPathBackends.gateway.name }}
+                name: {{ toYaml $extraPathBackends.gateway.name }}
                 port:
                   number: {{ $extraPathBackends.gateway.port }}
 {{- else }}
 apiVersion: networking.k8s.io/v1
 kind: Ingress
 metadata:
-  name: {{ include "litellm.fullname" . }}
+  name: {{ include "litellm.fullname" . | toYaml }}
   labels:
     {{- include "litellm.commonLabels" . | nindent 4 }}
   {{- if or .Values.ingress.annotations $albGrouping }}
@@ -417,7 +417,7 @@ spec:
             pathType: Prefix
             backend:
               service:
-                name: {{ $proxyName }}
+                name: {{ toYaml $proxyName }}
                 port:
                   number: {{ $gatewayPort }}
           {{- else }}

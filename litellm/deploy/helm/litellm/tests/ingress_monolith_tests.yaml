@@ -163,3 +163,38 @@ tests:
       - equal:
           path: spec.rules[0].http.paths[0].backend.service.name
           value: RELEASE-NAME-litellm
+
+  - it: keeps a boolean looking fullnameOverride as a string in the Ingress name and backend
+    set:
+      fullnameOverride: "true"
+      monolith.enabled: true
+      ingress.enabled: true
+    asserts:
+      - equal:
+          path: metadata.name
+          value: "true"
+      - equal:
+          path: spec.rules[0].http.paths[0].backend.service.name
+          value: "true"
+
+  - it: keeps a boolean looking fullnameOverride as a string in the component hosts Ingress name
+    set:
+      fullnameOverride: "true"
+      monolith.enabled: true
+      ingress.enabled: true
+      ingress.componentHosts.ui: ui.example.com
+      ingress.componentHosts.backend: backend.example.com
+      ingress.componentHosts.gateway: gateway.example.com
+    asserts:
+      - equal:
+          path: metadata.name
+          value: "true"
+      - equal:
+          path: spec.rules[0].http.paths[0].backend.service.name
+          value: "true"
+      - equal:
+          path: spec.rules[1].http.paths[0].backend.service.name
+          value: "true"
+      - equal:
+          path: spec.rules[2].http.paths[0].backend.service.name
+          value: "true"

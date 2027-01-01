@@ -758,7 +758,7 @@ than silently replaced by the fallback.
 apiVersion: policy/v1
 kind: PodDisruptionBudget
 metadata:
-  name: {{ .fullname }}
+  name: {{ toYaml .fullname }}
   labels:
     {{- include "litellm.commonLabels" $root | nindent 4 }}
     app.kubernetes.io/component: {{ .componentName }}
