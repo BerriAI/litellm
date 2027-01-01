@@ -595,7 +595,7 @@ async def test_the_routing_decision_keeps_its_prompt_signals_by_default(make_cor
 @pytest.mark.asyncio
 async def test_redacted_message_logging_drops_the_prompt_quoting_routing_decision_fields(make_core: MakeCore) -> None:
     core: Final = make_core(model_list=_tiered())
-    request: Final[dict[str, object]] = {"standard_callback_dynamic_params": {"turn_off_message_logging": True}}
+    request: Final[dict[str, object]] = {"turn_off_message_logging": True}
     await core.select("smart", request, messages=MESSAGES)  # pyright: ignore[reportCallIssue]
     decision: Final = _metadata(request)["routing_decision"]
     assert isinstance(decision, Mapping)
