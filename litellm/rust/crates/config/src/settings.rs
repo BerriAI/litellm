@@ -292,12 +292,12 @@ pub struct GeneralSettings {
     pub additional_fields: AdditionalFields,
 }
 
-/// Where a request's spend is settled: from the delivery stored beside its spend log, or from the
-/// balance and daily aggregates worked out at request time.
+/// How a request's spend reaches the balances and the daily aggregates: from the delivery stored
+/// beside its spend log, which the accounting worker applies later, or written to them directly.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum AccountingMode {
     Ledger,
-    Legacy,
+    Direct,
 }
 
 /// The three `general_settings` flags that decide how a request's spend is written. Each is its
@@ -312,7 +312,7 @@ pub struct SpendSettings {
 impl Default for SpendSettings {
     fn default() -> Self {
         Self {
-            accounting: AccountingMode::Ledger,
+            accounting: AccountingMode::Direct,
             buffered: false,
             keep_logs: true,
         }
@@ -336,9 +336,9 @@ impl SpendSettings {
 }
 
 impl GeneralSettings {
-    /// The spend settings as written, or the key whose value is no boolean. A request the
-    /// gateway serves is settled from its delivery whatever `use_spend_logs_ledger` says: the
-    /// flag only decides whether the Python proxy's own requests use deliveries too.
+    /// The spend settings as written, or the key whose value is no boolean. Only
+    /// `use_spend_logs_ledger: true` asks for deliveries. Unset and `false` both ask for spend
+    /// written directly.
     pub fn spend(&self) -> Result<SpendSettings, &'static str> {
         let flag = |setting: &Option<Lenient<bool>>, default: bool, key: &'static str| match setting
         {
@@ -346,8 +346,11 @@ impl GeneralSettings {
             None => Ok(default),
         };
         Ok(SpendSettings {
-            accounting: flag(&self.use_spend_logs_ledger, false, "use_spend_logs_ledger")
-                .map(|_everywhere| AccountingMode::Ledger)?,
+            accounting: if flag(&self.use_spend_logs_ledger, false, "use_spend_logs_ledger")? {
+                AccountingMode::Ledger
+            } else {
+                AccountingMode::Direct
+            },
             buffered: self.use_redis_transaction_buffer == Some(true),
             keep_logs: !flag(&self.disable_spend_logs, false, "disable_spend_logs")?,
         })
@@ -552,21 +555,26 @@ mod tests {
     }
 
     #[rstest]
-    #[case::defaults("{}", Ok((AccountingMode::Ledger, false, true)))]
-    #[case::explicitly_unbuffered("{use_redis_transaction_buffer: false}", Ok((AccountingMode::Ledger, false, true)))]
-    #[case::unbuffered_ledger_off("{use_spend_logs_ledger: false}", Ok((AccountingMode::Ledger, false, true)))]
-    #[case::unbuffered_without_logs("{disable_spend_logs: true}", Ok((AccountingMode::Ledger, false, false)))]
-    #[case::buffered_ledger("{use_redis_transaction_buffer: true}", Ok((AccountingMode::Ledger, true, true)))]
-    #[case::buffered_ledger_off(
-        "{use_redis_transaction_buffer: true, use_spend_logs_ledger: false}",
+    #[case::defaults("{}", Ok((AccountingMode::Direct, false, true)))]
+    #[case::explicitly_unbuffered("{use_redis_transaction_buffer: false}", Ok((AccountingMode::Direct, false, true)))]
+    #[case::ledger_off("{use_spend_logs_ledger: false}", Ok((AccountingMode::Direct, false, true)))]
+    #[case::ledger_on("{use_spend_logs_ledger: true}", Ok((AccountingMode::Ledger, false, true)))]
+    #[case::unbuffered_without_logs("{disable_spend_logs: true}", Ok((AccountingMode::Direct, false, false)))]
+    #[case::buffered("{use_redis_transaction_buffer: true}", Ok((AccountingMode::Direct, true, true)))]
+    #[case::buffered_ledger(
+        "{use_redis_transaction_buffer: true, use_spend_logs_ledger: true}",
         Ok((AccountingMode::Ledger, true, true))
     )]
-    #[case::buffered_ledger_without_logs(
-        "{use_redis_transaction_buffer: true, disable_spend_logs: true}",
-        Ok((AccountingMode::Ledger, true, false))
+    #[case::buffered_ledger_off(
+        "{use_redis_transaction_buffer: true, use_spend_logs_ledger: false}",
+        Ok((AccountingMode::Direct, true, true))
     )]
-    #[case::buffered_ledger_off_without_logs(
-        "{use_redis_transaction_buffer: true, use_spend_logs_ledger: false, disable_spend_logs: true}",
+    #[case::buffered_without_logs(
+        "{use_redis_transaction_buffer: true, disable_spend_logs: true}",
+        Ok((AccountingMode::Direct, true, false))
+    )]
+    #[case::buffered_ledger_without_logs(
+        "{use_redis_transaction_buffer: true, use_spend_logs_ledger: true, disable_spend_logs: true}",
         Ok((AccountingMode::Ledger, true, false))
     )]
     #[case::quoted_ledger_flag(
@@ -596,7 +604,8 @@ mod tests {
         "{}",
         Some("use_redis_transaction_buffer")
     )]
-    #[case::accounting("{use_spend_logs_ledger: false}", "{}", None)]
+    #[case::ledger_off_is_unset("{use_spend_logs_ledger: false}", "{}", None)]
+    #[case::accounting("{use_spend_logs_ledger: true}", "{}", Some("use_spend_logs_ledger"))]
     #[case::logs("{disable_spend_logs: true}", "{}", Some("disable_spend_logs"))]
     #[case::buffer_before_accounting(
         "{use_redis_transaction_buffer: true, use_spend_logs_ledger: false}",

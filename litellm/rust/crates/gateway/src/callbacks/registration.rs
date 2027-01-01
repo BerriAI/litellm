@@ -223,6 +223,7 @@ mod tests {
     #[case::success_only("  success_callback: [s3_v2]\n", &["litellm_settings.success_callback.s3_v2"])]
     #[case::the_boto3_logger("  callbacks: [s3]\n", &["litellm_settings.callbacks.s3"])]
     #[case::one_the_table_does_not_hold("  callbacks: [langfuse]\n", &["litellm_settings.callbacks"])]
+    #[case::the_customer_budget_alerts_only_python_sends("  callbacks: [customer_budget_webhook]\n", &["litellm_settings.callbacks"])]
     #[case::a_failure_callback("  failure_callback: [s3_v2]\n", &["litellm_settings.failure_callback"])]
     #[case::the_metrics_logger("  callbacks: [prometheus]\n", &[])]
     #[case::the_metrics_logger_as_a_success_callback("  success_callback: [prometheus]\n", &["litellm_settings.success_callback.prometheus"])]
