@@ -56,7 +56,7 @@ from litellm.llms.openai.workload_identity import (
     openai_static_api_key,
     resolve_openai_workload_identity_config,
 )
-from litellm.responses.instructions_length import with_long_instructions_in_input
+from litellm.responses.instructions_length import system_input_role_for, with_long_instructions_in_input
 from litellm.responses.utils import bridged_effort_after_drops
 from litellm.rust_bridge.catalog import Target
 from litellm.types.llms.openai import AllMessageValues
@@ -204,7 +204,9 @@ def _with_sent_persistent_reasoning(
 
 def _sent_request_parts(parts: ResponsesCountRequestParts, keeps_instructions: bool) -> ResponsesCountRequestParts:
     input_items, instructions, tools, text = parts
-    sent: Final = with_long_instructions_in_input({"input": list(input_items), "instructions": instructions})
+    sent: Final = with_long_instructions_in_input(
+        {"input": list(input_items), "instructions": instructions}, system_input_role_for(LlmProviders.OPENAI.value)
+    )
     return OpenAICountTokensConfig.count_request_parts(
         sent.get("input"), sent.get("instructions") if keeps_instructions else None, tools, text
     )
@@ -270,7 +272,7 @@ def _chat_bridge_request_parts(
         )
     system_item: Final = {
         "type": "message",
-        "role": "system",
+        "role": system_input_role_for(LlmProviders.OPENAI.value),
         "content": [{"type": "input_text", "text": system_instructions}],
     }
     return OpenAICountTokensConfig.count_request_parts([system_item, *input_items], caller, tools, text)
@@ -338,6 +340,7 @@ def _bridged_chat_request_parts(
                 drop_params=True,
                 target_trims_breakpoints=drops_unsupported_params(request_params.get("drop_params")),
                 preserve_system_instructions=_chat_bridge_keeps_system_in_instructions(request_params),
+                system_input_role=system_input_role_for(LlmProviders.OPENAI.value),
                 include_namespace=True,
                 replay_openai_history=replays_responses_history(LlmProviders.OPENAI.value),
             )

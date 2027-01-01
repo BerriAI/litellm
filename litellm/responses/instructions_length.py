@@ -1,12 +1,19 @@
 """A system prompt too long for the Responses `instructions` field goes in `input` instead."""
 
 from collections.abc import Mapping
-from typing import Final
+from typing import Final, Literal
 
 from litellm.litellm_core_utils.core_helpers import as_object_list, as_str_mapping
 
 # OpenAI and Azure answer longer `instructions` with 400 string_above_max_length, counting code points (2026-11-19)
 RESPONSES_INSTRUCTIONS_MAX_LENGTH: Final = 1_048_576
+
+SystemInputRole = Literal["system", "developer"]
+
+
+def system_input_role_for(provider: str | None) -> SystemInputRole:
+    """OpenAI's ChatGPT plan route answers a `system` input item with 400 and takes `developer` in its place."""
+    return "developer" if provider == "openai" else "system"
 
 
 def _sent(request: Mapping[str, object], key: str) -> object:
@@ -26,7 +33,9 @@ def _without(request: Mapping[str, object], key: str) -> Mapping[str, object]:
     }
 
 
-def with_long_instructions_in_input(request: Mapping[str, object]) -> Mapping[str, object]:
+def with_long_instructions_in_input(
+    request: Mapping[str, object], system_input_role: SystemInputRole = "system"
+) -> Mapping[str, object]:
     instructions: Final = _sent(request, "instructions")
     input_items: Final = as_object_list(_sent(request, "input"))
     if (
@@ -37,7 +46,7 @@ def with_long_instructions_in_input(request: Mapping[str, object]) -> Mapping[st
         return request
     system_item: Final = {
         "type": "message",
-        "role": "system",
+        "role": system_input_role,
         "content": [{"type": "input_text", "text": instructions}],
     }
     moved: Final = {"input": [system_item, *input_items]}
