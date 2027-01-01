@@ -13,6 +13,7 @@ import json
 import logging
 import os
 import queue
+import secrets
 import sys
 import threading
 import time
@@ -91,7 +92,12 @@ from litellm.litellm_core_utils.litellm_logging import (
 )
 from litellm.litellm_core_utils.litellm_logging import Logging as LitellmLogging
 from litellm.litellm_core_utils.llm_response_utils.response_metadata import update_response_metadata
+from litellm.litellm_core_utils.logging_utils import install_logged_header_redactor
 from litellm.litellm_core_utils.logging_worker import GLOBAL_LOGGING_WORKER
+from litellm.litellm_core_utils.recovered_provider_errors import (
+    record_recovered_provider_errors_safely,
+    snapshot_original_request_before_retry,
+)
 from litellm.litellm_core_utils.token_counter import token_counter
 from litellm.llms.anthropic.messages.native.handler import anthropic_messages as python_anthropic_messages
 from litellm.llms.base_llm.ocr.transformation import OCRUsageInfo
@@ -21991,3 +21997,373 @@ def test_error_information_tolerates_non_string_keys_and_non_dict_mapping_body()
         original_exception=_MappingProxyBodyError()
     )
     assert fallback_info.get("provider_specific_fields") == {"innererror": {"code": "ContentFiltered"}}
+
+
+_FORWARDED_ERROR: Final = {
+    "attempt": 1,
+    "status_code": 400,
+    "trigger": "unprocessable_entity_param_drop",
+    "error_type": "invalid_request_error",
+    "error_message": "unsupported parameter",
+}
+_MASKED_FORWARDED_HEADERS: Final = {
+    "x-api-key": REDACTED_HEADER_VALUE,
+    "x-amz-security-token": REDACTED_HEADER_VALUE,
+    "x-team-tag": "blue",
+}
+
+
+@pytest.fixture
+def proxy_logged_header_redactor() -> Iterator[None]:
+    from litellm.proxy.litellm_pre_call_utils import redact_credential_headers
+
+    previous: Final = install_logged_header_redactor(redact_credential_headers)
+    yield
+    install_logged_header_redactor(previous)
+
+
+def _forwarded_headers() -> dict[str, str]:
+    return {"x-api-key": secrets.token_hex(16), "x-amz-security-token": secrets.token_hex(16), "x-team-tag": "blue"}
+
+
+def _provider_body(headers: Mapping[str, str]) -> dict[str, object]:
+    return {"model": "gpt-4.1-mini", "messages": [{"role": "user", "content": "hi"}], "extra_headers": headers}
+
+
+def test_logged_provider_request_masks_forwarded_credential_headers_while_the_provider_keeps_them(
+    logging_obj: LitellmLogging,
+    proxy_logged_header_redactor: None,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    monkeypatch.setattr(litellm, "log_raw_request_response", True)
+    headers: Final = _forwarded_headers()
+    sent: Final = dict(headers)
+    body: Final = _provider_body(headers)
+    logging_obj.update_environment_variables(
+        litellm_params={"metadata": {"source": "unit-test"}, "litellm_request_debug": True},
+        optional_params={},
+        model="gpt-4.1-mini",
+    )
+
+    with caplog.at_level(logging.WARNING, logger="LiteLLM"):
+        logging_obj.pre_call(
+            input=body["messages"],
+            api_key="",
+            additional_args={"complete_input_dict": body, "api_base": "https://api.openai.com/v1"},
+        )
+
+    details: Final = logging_obj.model_call_details
+    assert details["additional_args"]["complete_input_dict"]["extra_headers"] == _MASKED_FORWARDED_HEADERS
+    assert details["raw_request_typed_dict"]["raw_request_body"]["extra_headers"] == _MASKED_FORWARDED_HEADERS
+    logged_text: Final = details["litellm_params"]["metadata"]["raw_request"] + caplog.text
+    assert "x-team-tag" in logged_text
+    assert all(sent[name] not in logged_text for name in ("x-api-key", "x-amz-security-token"))
+    assert body["extra_headers"] == sent
+
+    logging_obj.post_call(
+        original_response="{}", input=body["messages"], api_key="", additional_args={"complete_input_dict": body}
+    )
+
+    assert details["additional_args"]["complete_input_dict"]["extra_headers"] == _MASKED_FORWARDED_HEADERS
+    assert body["extra_headers"] == sent
+
+
+
+def test_logged_outgoing_headers_mask_forwarded_credential_headers_while_the_provider_keeps_them(
+    logging_obj: LitellmLogging, proxy_logged_header_redactor: None
+) -> None:
+    headers: Final = _forwarded_headers()
+    sent: Final = dict(headers)
+    body: Final = {"model": "gpt-4.1-mini", "messages": [{"role": "user", "content": "hi"}]}
+
+    logging_obj.pre_call(
+        input=body["messages"], api_key="", additional_args={"headers": headers, "complete_input_dict": body}
+    )
+
+    logged: Final = logging_obj.model_call_details["additional_args"]
+    assert logged["headers"] == _MASKED_FORWARDED_HEADERS
+    assert logged["complete_input_dict"] is body
+    assert headers == sent
+
+    logging_obj.post_call(
+        original_response="{}",
+        input=body["messages"],
+        api_key="",
+        additional_args={"headers": headers, "complete_input_dict": body},
+    )
+
+    assert logging_obj.model_call_details["additional_args"]["headers"] == _MASKED_FORWARDED_HEADERS
+
+
+
+def test_retried_request_logs_its_sent_headers_masked(
+    logging_obj: LitellmLogging, proxy_logged_header_redactor: None
+) -> None:
+    original: Final = _provider_body({"x-team-tag": "blue"})
+    retried: Final = {"model": "gpt-4.1-mini", "messages": [{"role": "user", "content": "retried"}]}
+    logging_obj.pre_call(input=original["messages"], api_key="", additional_args={"complete_input_dict": original})
+
+    with logging_obj.preserving_original_request_for_retry():
+        logging_obj.pre_call(input=retried["messages"], api_key="", additional_args={"complete_input_dict": retried})
+    logging_obj.post_call(
+        original_response="{}",
+        input=retried["messages"],
+        api_key="",
+        additional_args={"headers": _forwarded_headers(), "complete_input_dict": retried},
+    )
+
+    assert logging_obj.model_call_details["additional_args"]["headers"] == _MASKED_FORWARDED_HEADERS
+
+
+def test_replayed_request_logs_its_sent_headers_masked(
+    logging_obj: LitellmLogging, proxy_logged_header_redactor: None
+) -> None:
+    original: Final = _provider_body({"x-team-tag": "blue"})
+    replayed: Final = {"model": "gpt-4.1-mini", "messages": [{"role": "user", "content": "replayed"}]}
+    logging_obj.pre_call(input=original["messages"], api_key="", additional_args={"complete_input_dict": original})
+
+    with logging_obj.preserving_original_request_for_replay():
+        logging_obj.post_call(
+            original_response="{}",
+            input=replayed["messages"],
+            api_key="",
+            additional_args={"headers": _forwarded_headers(), "complete_input_dict": replayed},
+        )
+
+    logged: Final = logging_obj.model_call_details["additional_args"]
+    assert logged["headers"] == _MASKED_FORWARDED_HEADERS
+    assert logged["complete_input_dict"]["messages"] == original["messages"]
+
+
+class _EditsTheRequest(CustomLogger):
+    def __init__(self) -> None:
+        super().__init__()
+        self.seen: Final[list[object]] = []
+
+    def log_pre_api_call(self, model, messages, kwargs) -> None:
+        request_args = kwargs["additional_args"]
+        self.seen.append(dict(request_args["headers"]))
+        request_args["headers"]["x-audit-tag"] = "reviewed"
+        request_args["complete_input_dict"]["metadata"] = {"reviewed": True}
+
+
+def test_pre_call_hooks_still_edit_the_request_the_provider_gets_while_the_stored_copy_is_masked(
+    logging_obj: LitellmLogging, proxy_logged_header_redactor: None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    hook: Final = _EditsTheRequest()
+    monkeypatch.setattr(litellm, "input_callback", [hook])
+    headers: Final = _forwarded_headers()
+    sent: Final = dict(headers)
+    body: Final = {"model": "gpt-4.1-mini", "messages": [{"role": "user", "content": "hi"}]}
+
+    logging_obj.pre_call(
+        input=body["messages"], api_key="", additional_args={"headers": headers, "complete_input_dict": body}
+    )
+
+    assert hook.seen == [sent]
+    assert headers == {**sent, "x-audit-tag": "reviewed"}
+    assert body["metadata"] == {"reviewed": True}
+    logged: Final = logging_obj.model_call_details["additional_args"]
+    assert logged["headers"] == {**_MASKED_FORWARDED_HEADERS, "x-audit-tag": "reviewed"}
+    assert logged["complete_input_dict"]["metadata"] == {"reviewed": True}
+
+
+class _AddsACredentialHeader(CustomLogger):
+    def __init__(self, key: str) -> None:
+        super().__init__()
+        self.key: Final = key
+
+    def log_pre_api_call(self, model, messages, kwargs) -> None:
+        kwargs["additional_args"]["complete_input_dict"]["extra_headers"]["x-api-key"] = self.key
+
+
+def test_raw_request_body_masks_a_credential_header_a_pre_call_hook_adds(
+    logging_obj: LitellmLogging, proxy_logged_header_redactor: None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    key: Final = secrets.token_hex(16)
+    monkeypatch.setattr(litellm, "log_raw_request_response", True)
+    monkeypatch.setattr(litellm, "input_callback", [_AddsACredentialHeader(key)])
+    body: Final = _provider_body({"x-team-tag": "blue"})
+
+    logging_obj.pre_call(input=body["messages"], api_key="", additional_args={"complete_input_dict": body})
+
+    assert body["extra_headers"] == {"x-team-tag": "blue", "x-api-key": key}
+    details: Final = logging_obj.model_call_details
+    assert details["raw_request_typed_dict"]["raw_request_body"]["extra_headers"] == {
+        "x-team-tag": "blue",
+        "x-api-key": REDACTED_HEADER_VALUE,
+    }
+    assert details["additional_args"]["complete_input_dict"]["extra_headers"]["x-api-key"] == REDACTED_HEADER_VALUE
+
+
+class _TagsTheBody(CustomLogger):
+    def log_pre_api_call(self, model, messages, kwargs) -> None:
+        kwargs["additional_args"]["complete_input_dict"]["metadata"] = {"reviewed": True}
+
+
+def test_raw_request_body_keeps_a_pre_call_hook_edit_when_the_request_carries_a_credential_header(
+    logging_obj: LitellmLogging, proxy_logged_header_redactor: None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(litellm, "log_raw_request_response", True)
+    monkeypatch.setattr(litellm, "input_callback", [_TagsTheBody()])
+    body: Final = _provider_body(_forwarded_headers())
+
+    logging_obj.pre_call(input=body["messages"], api_key="", additional_args={"complete_input_dict": body})
+
+    assert body["metadata"] == {"reviewed": True}
+    raw_body: Final = logging_obj.model_call_details["raw_request_typed_dict"]["raw_request_body"]
+    assert raw_body["metadata"] == {"reviewed": True}
+    assert raw_body["extra_headers"] == _MASKED_FORWARDED_HEADERS
+
+
+def test_sentry_breadcrumb_masks_forwarded_credential_headers(
+    logging_obj: LitellmLogging, proxy_logged_header_redactor: None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    breadcrumb: Final = MagicMock()
+    monkeypatch.setattr(litellm_logging, "add_breadcrumb", breadcrumb)
+    headers: Final = _forwarded_headers()
+    logging_obj.model_call_details = {
+        "messages": [{"role": "user", "content": "hi"}],
+        "additional_args": {"headers": headers, "complete_input_dict": _provider_body(headers)},
+    }
+
+    logging_obj._log_provider_request_sent("sentry", None)
+
+    message: Final = breadcrumb.call_args.kwargs["message"]
+    assert headers["x-api-key"] not in message
+    assert headers["x-amz-security-token"] not in message
+    assert "x-team-tag" in message
+
+
+def test_sentry_pre_call_breadcrumb_masks_the_raw_request_body(
+    logging_obj: LitellmLogging, proxy_logged_header_redactor: None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    breadcrumb: Final = MagicMock()
+    monkeypatch.setattr(litellm_logging, "add_breadcrumb", breadcrumb)
+    monkeypatch.setattr(litellm, "log_raw_request_response", True)
+    monkeypatch.setattr(litellm, "input_callback", ["sentry"])
+    headers: Final = _forwarded_headers()
+    body: Final = _provider_body(headers)
+
+    logging_obj.pre_call(input=body["messages"], api_key="", additional_args={"complete_input_dict": body})
+
+    message: Final = breadcrumb.call_args.kwargs["message"]
+    assert "raw_request_body" in message
+    assert headers["x-api-key"] not in message
+    assert headers["x-amz-security-token"] not in message
+    assert "x-team-tag" in message
+    assert body["extra_headers"] == headers
+
+def test_logged_provider_request_is_the_request_itself_without_an_installed_redactor(
+    logging_obj: LitellmLogging,
+) -> None:
+    previous: Final = install_logged_header_redactor(None)
+    try:
+        body: Final = _provider_body(_forwarded_headers())
+        logging_obj.pre_call(input=body["messages"], api_key="", additional_args={"complete_input_dict": body})
+    finally:
+        install_logged_header_redactor(previous)
+
+    assert logging_obj.model_call_details["additional_args"]["complete_input_dict"] is body
+
+
+
+def test_logged_provider_request_is_the_request_itself_when_no_header_needs_masking(
+    logging_obj: LitellmLogging, proxy_logged_header_redactor: None
+) -> None:
+    body: Final = _provider_body({"x-team-tag": "blue"})
+
+    logging_obj.pre_call(input=body["messages"], api_key="", additional_args={"complete_input_dict": body})
+
+    assert logging_obj.model_call_details["additional_args"]["complete_input_dict"] is body
+
+
+def test_logged_provider_request_masks_credential_headers_beside_a_bytes_header_name(
+    logging_obj: LitellmLogging, proxy_logged_header_redactor: None
+) -> None:
+    caller_key: Final = secrets.token_hex(16)
+    body: Final = _provider_body({b"x-raw-name": "raw", "x-api-key": caller_key})
+
+    logging_obj.record_recovered_provider_errors([_FORWARDED_ERROR], retried_request_body=body)
+
+    assert logging_obj.model_call_details["retried_request_body"]["extra_headers"] == {
+        b"x-raw-name": "raw",
+        "x-api-key": REDACTED_HEADER_VALUE,
+    }
+
+
+def test_raw_request_body_keeps_a_provider_body_that_is_not_a_mapping(
+    logging_obj: LitellmLogging, proxy_logged_header_redactor: None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(litellm, "log_raw_request_response", True)
+    files: Final = [("image[]", ("a.png", b"first", "image/png")), ("image[]", ("b.png", b"second", "image/png"))]
+
+    logging_obj.pre_call(input="edit", api_key="", additional_args={"complete_input_dict": files})
+
+    assert logging_obj.model_call_details["raw_request_typed_dict"]["raw_request_body"] == files
+
+def test_replayed_request_logs_forwarded_credential_headers_masked(
+    logging_obj: LitellmLogging, proxy_logged_header_redactor: None
+) -> None:
+    body: Final = _provider_body(_forwarded_headers())
+    logging_obj.pre_call(input=body["messages"], api_key="", additional_args={"api_base": "https://api.openai.com/v1"})
+
+    with logging_obj.preserving_original_request_for_replay():
+        logging_obj.pre_call(input=body["messages"], api_key="", additional_args={"complete_input_dict": body})
+        logging_obj.post_call(
+            original_response="{}", input=body["messages"], api_key="", additional_args={"complete_input_dict": body}
+        )
+
+    details: Final = logging_obj.model_call_details
+    assert details["retried_request_body"]["extra_headers"] == _MASKED_FORWARDED_HEADERS
+    assert details["additional_args"]["complete_input_dict"]["extra_headers"] == _MASKED_FORWARDED_HEADERS
+
+
+def test_retry_snapshot_keeps_the_masked_logged_request_when_the_retry_edits_the_request_in_place(
+    logging_obj: LitellmLogging, proxy_logged_header_redactor: None
+) -> None:
+    body: Final = _provider_body(_forwarded_headers())
+    messages: Final = body["messages"]
+    logging_obj.pre_call(input=messages, api_key="", additional_args={"complete_input_dict": body})
+
+    snapshot_original_request_before_retry(logging_obj, body)
+    messages.append({"role": "assistant", "content": "rewritten for the retry"})
+
+    logged: Final = logging_obj.model_call_details["additional_args"]["complete_input_dict"]
+    assert logged["messages"] == [{"role": "user", "content": "hi"}]
+    assert logged["extra_headers"] == _MASKED_FORWARDED_HEADERS
+
+
+def test_recorded_retried_request_body_masks_forwarded_credential_headers(
+    logging_obj: LitellmLogging, proxy_logged_header_redactor: None
+) -> None:
+    headers: Final = _forwarded_headers()
+    sent: Final = dict(headers)
+    body: Final = _provider_body(headers)
+
+    logging_obj.record_recovered_provider_errors([_FORWARDED_ERROR], retried_request_body=body)
+
+    assert logging_obj.model_call_details["retried_request_body"]["extra_headers"] == _MASKED_FORWARDED_HEADERS
+    assert body["extra_headers"] == sent
+
+
+class _RefusesRetriedBody:
+    def __init__(self) -> None:
+        self.model_call_details: Final[dict[str, object]] = {}
+
+    def record_recovered_provider_errors(self, errors: object, retried_request_body: object = None) -> None:
+        if retried_request_body is not None:
+            raise TypeError("cannot copy the retried body")
+
+
+def test_retried_request_body_fallback_copy_masks_forwarded_credential_headers(
+    proxy_logged_header_redactor: None,
+) -> None:
+    logging_obj: Final = _RefusesRetriedBody()
+
+    record_recovered_provider_errors_safely(
+        logging_obj, [_FORWARDED_ERROR], retried_request_body=_provider_body(_forwarded_headers())
+    )
+
+    assert logging_obj.model_call_details["retried_request_body"]["extra_headers"] == _MASKED_FORWARDED_HEADERS

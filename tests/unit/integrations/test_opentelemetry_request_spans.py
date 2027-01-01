@@ -1,5 +1,6 @@
 import asyncio
 import json
+import secrets
 from collections.abc import Sequence
 from typing import Final
 
@@ -14,7 +15,11 @@ from opentelemetry.trace import StatusCode
 import litellm
 from litellm.integrations.arize.arize import ArizeLogger
 from litellm.integrations.opentelemetry import OpenTelemetry, OpenTelemetryConfig
+from litellm.constants import REDACTED_HEADER_VALUE
+from litellm.integrations.custom_logger import CustomLogger
+from litellm.litellm_core_utils.logging_utils import install_logged_header_redactor
 from litellm.litellm_core_utils.logging_worker import GLOBAL_LOGGING_WORKER
+from litellm.proxy.litellm_pre_call_utils import redact_credential_headers
 
 _OPENAI_URL: Final = "https://api.openai.com/v1/chat/completions"
 _EXPECTED_SPAN_NAMES: Final = ("litellm_request", "raw_gen_ai_request")
@@ -380,3 +385,77 @@ def test_trace_agent_prefers_the_standard_exporter_over_an_earlier_preset(monkey
     (span,) = exporter.get_finished_spans()
     assert span.name == "pipeline"
     assert preset_exporter.get_finished_spans() == ()
+
+
+class _LoggedExtraHeaders(CustomLogger):
+    def __init__(self) -> None:
+        super().__init__()
+        self.logged: Final[list[object]] = []
+        self.logged_args: Final[list[str]] = []
+
+    async def async_log_success_event(self, kwargs, response_obj, start_time, end_time) -> None:
+        self.logged.append(kwargs["additional_args"]["complete_input_dict"].get("extra_headers"))
+        self.logged_args.append(json.dumps(kwargs["additional_args"], default=str))
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("streaming", [False, True])
+async def test_raw_request_span_and_callbacks_mask_forwarded_credential_headers_the_provider_still_gets(
+    streaming: bool, monkeypatch: pytest.MonkeyPatch, respx_mock: respx.MockRouter
+) -> None:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    monkeypatch.delenv("OTEL_SEMCONV_STABILITY_OPT_IN", raising=False)
+    exporter: Final = _SignallingExporter(asyncio.get_running_loop())
+    tracer_provider: Final = TracerProvider()
+    tracer_provider.add_span_processor(SimpleSpanProcessor(exporter))
+    capture: Final = _LoggedExtraHeaders()
+    monkeypatch.setattr(
+        litellm,
+        "callbacks",
+        [OpenTelemetry(config=OpenTelemetryConfig(exporter=exporter), tracer_provider=tracer_provider), capture],
+    )
+    route: Final = respx_mock.post(_OPENAI_URL).mock(
+        return_value=httpx.Response(200, text=_STREAM, headers={"content-type": "text/event-stream"})
+        if streaming
+        else httpx.Response(200, json=_COMPLETION)
+    )
+    forwarded: Final = {
+        "x-api-key": secrets.token_hex(16),
+        "x-amz-security-token": secrets.token_hex(16),
+        "x-team-tag": "blue",
+    }
+    previous: Final = install_logged_header_redactor(redact_credential_headers)
+    try:
+        response: Final = await litellm.acompletion(
+            model="gpt-4.1-mini",
+            messages=[{"role": "user", "content": "hi"}],
+            user=_USER,
+            api_key="sk-unit-test",
+            extra_headers=forwarded,
+            stream=streaming,
+        )
+        if streaming:
+            assert [chunk async for chunk in response]
+        await asyncio.wait_for(exporter.request_span_exported.wait(), timeout=10)
+        await GLOBAL_LOGGING_WORKER.flush()
+    finally:
+        install_logged_header_redactor(previous)
+
+    sent_headers: Final = route.calls.last.request.headers
+    assert all(sent_headers[name] == value for name, value in forwarded.items())
+    raw_span: Final = next(
+        span
+        for span in exporter.get_finished_spans()
+        if span.name == "raw_gen_ai_request" and "llm.openai.extra_headers" in (span.attributes or {})
+    )
+    exported: Final = str((raw_span.attributes or {})["llm.openai.extra_headers"])
+    assert forwarded["x-api-key"] not in exported
+    assert forwarded["x-amz-security-token"] not in exported
+    assert REDACTED_HEADER_VALUE in exported
+    assert "blue" in exported
+    assert capture.logged == [
+        {"x-api-key": REDACTED_HEADER_VALUE, "x-amz-security-token": REDACTED_HEADER_VALUE, "x-team-tag": "blue"}
+    ]
+    logged_args: Final = "".join(capture.logged_args)
+    assert forwarded["x-api-key"] not in logged_args
+    assert forwarded["x-amz-security-token"] not in logged_args

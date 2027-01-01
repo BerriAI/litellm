@@ -309,6 +309,59 @@ def logs_provider_request() -> bool:
     return litellm.strip_base64_files_from_logs is not True
 
 
+LoggedHeaderRedactor: TypeAlias = Callable[[Mapping[str, str]], Mapping[str, str]]
+
+_logged_header_redactor: Final[list[LoggedHeaderRedactor | None]] = [  # mutable-ok: one slot, set at proxy startup
+    None
+]
+
+
+def install_logged_header_redactor(redactor: LoggedHeaderRedactor | None) -> LoggedHeaderRedactor | None:
+    """Make *redactor* build every logged copy of the headers a provider request carries, and return the one it
+    replaces. The proxy installs the redactor its logged request headers go through, so a header it masks there is
+    masked here too."""
+    previous: Final = _logged_header_redactor[0]
+    _logged_header_redactor[0] = redactor
+    return previous
+
+
+def _logged_headers(value: _LoggedValue) -> _LoggedValue | Mapping[str, object]:
+    redactor: Final = _logged_header_redactor[0]
+    headers: Final = as_str_mapping(value)
+    if redactor is None or headers is None:
+        return value
+    redacted: Final = redactor({str(name): text for name, text in headers.items() if isinstance(text, str)})
+    logged: Final = {
+        name: redacted.get(str(name), text) if isinstance(text, str) else text for name, text in headers.items()
+    }
+    return value if logged == headers else logged
+
+
+def logged_provider_request(body: _LoggedValue) -> _LoggedValue | Mapping[str, object]:
+    """*body*, a request in the provider's own format, as loggers record it. Its ``extra_headers`` reach the provider as
+    HTTP headers, so the logged copy takes them from the installed logged-header redactor while the provider still
+    gets *body* itself. *body* comes back unchanged when the redactor masks nothing."""
+    request: Final = as_str_mapping(body)
+    if request is None:
+        return body
+    headers: Final = request.get("extra_headers")
+    logged_extra_headers: Final = _logged_headers(headers)
+    return body if logged_extra_headers is headers else {**request, "extra_headers": logged_extra_headers}
+
+
+def _logged_request_arg(key: str, value: object) -> object:
+    if key == "complete_input_dict":
+        return logged_provider_request(value)
+    return _logged_headers(value) if key == "headers" else value
+
+
+def logged_request_args(additional_args: Mapping[str, object]) -> Mapping[str, object]:
+    """*additional_args* from a provider handler as loggers record it: its provider request and its outgoing
+    ``headers`` go through the installed logged-header redactor, and it comes back unchanged when nothing is masked."""
+    logged: Final = {key: _logged_request_arg(key, value) for key, value in additional_args.items()}
+    return additional_args if all(logged[key] is value for key, value in additional_args.items()) else logged
+
+
 def logged_call_input(details: Mapping[str, object]) -> object:
     """Return the ``input`` of *details* as loggers record it under ``litellm.strip_base64_files_from_logs``. A handler
     can set ``input`` to the body it sends the provider, as text, so the caller's messages take its place."""

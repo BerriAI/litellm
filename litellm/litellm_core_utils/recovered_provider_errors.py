@@ -8,6 +8,7 @@ from pydantic import BaseModel, ConfigDict, ValidationError
 
 from litellm._logging import redact_string, verbose_logger
 from litellm.litellm_core_utils.core_helpers import as_object_list, as_str_mapping, attribute_or_none
+from litellm.litellm_core_utils.logging_utils import logged_provider_request
 from litellm.types.utils import StandardLoggingRecoveredProviderError
 
 if TYPE_CHECKING:
@@ -209,7 +210,7 @@ def record_recovered_provider_errors_safely(
         )
         logging_obj.record_recovered_provider_errors(errors, retried_request_body=None)
         if retried_request_body is not None:
-            copied_body: Final = _deepcopy_best_effort(dict(retried_request_body))
+            copied_body: Final = _deepcopy_best_effort(dict(logged_provider_request(retried_request_body)))
             logging_obj.model_call_details.update({"retried_request_body": copied_body})
 
 
@@ -229,6 +230,17 @@ def copy_messages_for_retry(
     if copied is not None:
         return copied if isinstance(copied, list) else list(copied)
     return [_deepcopy_or_keep(item) for item in messages]
+
+
+def _shares_request_values(logged_body: object, request_body: Mapping[str, object]) -> bool:
+    """Whether a retry that edits *request_body* in place would also change *logged_body*: it is the request itself, or
+    a logged copy of it (one with its credential headers masked) that still holds the request's own values."""
+    if logged_body is request_body:
+        return True
+    logged: Final = as_str_mapping(logged_body)
+    return logged is not None and any(
+        logged.get(key) is value for key, value in request_body.items() if isinstance(value, (dict, list))
+    )
 
 
 def snapshot_original_request_before_retry(
@@ -252,12 +264,10 @@ def snapshot_original_request_before_retry(
                 details.update({"input": copied_messages})
 
     additional_args: Final[object] = details.get("additional_args")
-    if (
-        isinstance(additional_args, dict)
-        and "complete_input_dict" in additional_args
-        and additional_args["complete_input_dict"] is request_body
-    ):
-        additional_args["complete_input_dict"] = _deepcopy_best_effort(request_body)
+    logged_args: Final = as_str_mapping(additional_args)
+    logged_body: Final = logged_args.get("complete_input_dict") if logged_args is not None else None
+    if isinstance(additional_args, dict) and _shares_request_values(logged_body, request_body):
+        additional_args["complete_input_dict"] = _deepcopy_best_effort(logged_body)
 
 
 def log_recovered_provider_error_retry(

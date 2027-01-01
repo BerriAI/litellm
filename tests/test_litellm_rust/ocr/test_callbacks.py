@@ -368,7 +368,7 @@ async def test_native_ocr_payload_a_callback_retains_outlives_the_call_intact(
     assert headers
     assert all(server.requests[0].headers[name.lower()] == value for name, value in headers.items())
     assert details["additional_args"]["complete_input_dict"] is body
-    assert details["additional_args"]["headers"] is headers
+    assert details["additional_args"]["headers"].keys() == headers.keys()
 
 
 @pytest.mark.asyncio

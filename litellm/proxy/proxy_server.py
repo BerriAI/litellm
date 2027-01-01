@@ -120,6 +120,7 @@ from litellm.litellm_core_utils.litellm_logging import (
     _init_custom_logger_compatible_class,
     initialize_sentry,
 )
+from litellm.litellm_core_utils.logging_utils import install_logged_header_redactor
 from litellm.litellm_core_utils.logging_worker import GLOBAL_LOGGING_WORKER, LoggingWorker
 from litellm.litellm_core_utils.prompt_templates.chat_template_tools import (
     ChatTemplateToolSection,
@@ -897,6 +898,7 @@ from litellm.proxy.litellm_pre_call_utils import (
     caller_credential_fields,
     drop_client_set_user_api_key_fields,
     parse_litellm_settings_drop_params,
+    redact_credential_headers,
     request_routing_metadata,
     request_served_model,
     sanitize_for_log,
@@ -1345,6 +1347,7 @@ try:
 except Exception:
     version = "0.0.0"
 litellm.suppress_debug_info = True
+install_logged_header_redactor(redact_credential_headers)
 import json
 
 from fastapi import (
