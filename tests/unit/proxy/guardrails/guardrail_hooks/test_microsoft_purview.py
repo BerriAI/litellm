@@ -487,6 +487,317 @@ class TestPostCallHook:
             assert "First completion" in combined
             assert "Second completion body" in combined
 
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("blocked_value", ("4532-6677-8521-3500", "DE89370400440532013000"))
+    async def test_per_model_post_call_blocks_generate_content_reply_for_the_key_user(self, blocked_value: str):
+        from litellm.llms.custom_httpx.http_handler import AsyncHTTPHandler
+        from litellm.types.google_genai.main import GenerateContentResponse
+        from litellm.types.guardrails import GuardrailEventHooks
+        from litellm.types.utils import CallTypes
+
+        def graph(request: httpx.Request) -> httpx.Response:
+            if request.url.host == "login.microsoftonline.com":
+                return httpx.Response(200, json={"access_token": "graph-token", "expires_in": 3600})
+            if not request.url.path.endswith("/processContent"):
+                return httpx.Response(200, json={"value": []}, headers={"ETag": "scope-etag"})
+            entry: Final = json.loads(request.content)["contentToProcess"]["contentEntries"][0]
+            block: Final = {"@odata.type": "#microsoft.graph.restrictAccessAction", "restrictionAction": "block"}
+            is_key_user: Final = "/users/user-123/" in request.url.path
+            actions: Final = [block] if is_key_user and blocked_value in entry["content"]["data"] else []
+            return httpx.Response(200, json={"protectionScopeState": "unchanged", "policyActions": actions})
+
+        guardrail: Final = _make_guardrail(event_hook=GuardrailEventHooks.post_call)
+        guardrail.async_handler = AsyncHTTPHandler(transport=httpx.MockTransport(graph))
+        request_data: Final = {
+            "guardrails": ["test-purview"],
+            "metadata": {
+                "user_api_key_user_id": "user-123",
+                "user_api_key_request_route": "/v1beta/models/gemini-purview:generateContent",
+            },
+            "litellm_metadata": {"model_group": "gemini-purview"},
+        }
+        response: Final = GenerateContentResponse.model_validate(
+            {
+                "candidates": [
+                    {
+                        "content": {
+                            "role": "model",
+                            "parts": [
+                                {"text": "Card on file: 4532-6677-8521-3500"},
+                                {"functionCall": {"name": "charge", "args": {"iban": "DE89370400440532013000"}}},
+                            ],
+                        }
+                    }
+                ]
+            }
+        )
+
+        with pytest.raises(HTTPException) as exc_info:
+            await guardrail.async_post_call_success_deployment_hook(
+                request_data=request_data, response=response, call_type=CallTypes.agenerate_content
+            )
+
+        assert exc_info.value.status_code == 400
+        assert exc_info.value.detail["error"] == "Microsoft Purview DLP: Content blocked by policy"
+
+    @pytest.mark.asyncio
+    async def test_per_model_post_call_sends_every_ocr_page_to_purview_and_blocks(self):
+        from litellm.llms.base_llm.ocr.transformation import OCRPage, OCRResponse
+        from litellm.llms.custom_httpx.http_handler import AsyncHTTPHandler
+        from litellm.types.guardrails import GuardrailEventHooks
+        from litellm.types.utils import CallTypes
+
+        scanned: Final[list[str]] = []
+
+        def graph(request: httpx.Request) -> httpx.Response:
+            if request.url.host == "login.microsoftonline.com":
+                return httpx.Response(200, json={"access_token": "graph-token", "expires_in": 3600})
+            if not request.url.path.endswith("/processContent"):
+                return httpx.Response(200, json={"value": []}, headers={"ETag": "scope-etag"})
+            text: Final = json.loads(request.content)["contentToProcess"]["contentEntries"][0]["content"]["data"]
+            scanned.append(text)
+            block: Final = {"@odata.type": "#microsoft.graph.restrictAccessAction", "restrictionAction": "block"}
+            actions: Final = [block] if "4532-6677-8521-3500" in text else []
+            return httpx.Response(200, json={"protectionScopeState": "unchanged", "policyActions": actions})
+
+        guardrail: Final = _make_guardrail(event_hook=GuardrailEventHooks.post_call)
+        guardrail.async_handler = AsyncHTTPHandler(transport=httpx.MockTransport(graph))
+        request_data: Final = {
+            "guardrails": ["test-purview"],
+            "metadata": {"user_api_key_user_id": "user-123", "user_api_key_request_route": "/v1/ocr"},
+            "litellm_metadata": {"model_group": "ocr-purview"},
+        }
+        response: Final = OCRResponse(
+            model="mistral-ocr-latest",
+            pages=[
+                OCRPage(index=0, markdown="Invoice 1042"),
+                OCRPage(index=1, markdown="   "),
+                OCRPage(index=2, markdown="Card on file: 4532-6677-8521-3500"),
+            ],
+        )
+
+        with pytest.raises(HTTPException) as exc_info:
+            await guardrail.async_post_call_success_deployment_hook(
+                request_data=request_data, response=response, call_type=CallTypes.aocr
+            )
+
+        assert exc_info.value.status_code == 400
+        assert scanned == ["Invoice 1042\n\n---\n\nCard on file: 4532-6677-8521-3500"]
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "where",
+        ("document_annotation", "content", "tables", "page_header", "provider_native_response"),
+    )
+    async def test_per_model_post_call_blocks_ocr_text_outside_page_markdown(self, where: str):
+        from litellm.llms.base_llm.ocr.transformation import OCRPage, OCRResponse
+        from litellm.llms.custom_httpx.http_handler import AsyncHTTPHandler
+        from litellm.types.guardrails import GuardrailEventHooks
+        from litellm.types.utils import CallTypes
+
+        card: Final = "Card on file: 4532-6677-8521-3500"
+        scanned: Final[list[str]] = []
+
+        def graph(request: httpx.Request) -> httpx.Response:
+            if request.url.host == "login.microsoftonline.com":
+                return httpx.Response(200, json={"access_token": "graph-token", "expires_in": 3600})
+            if not request.url.path.endswith("/processContent"):
+                return httpx.Response(200, json={"value": []}, headers={"ETag": "scope-etag"})
+            text: Final = json.loads(request.content)["contentToProcess"]["contentEntries"][0]["content"]["data"]
+            scanned.append(text)
+            block: Final = {"@odata.type": "#microsoft.graph.restrictAccessAction", "restrictionAction": "block"}
+            actions: Final = [block] if "4532-6677-8521-3500" in text else []
+            return httpx.Response(200, json={"protectionScopeState": "unchanged", "policyActions": actions})
+
+        guardrail: Final = _make_guardrail(event_hook=GuardrailEventHooks.post_call)
+        guardrail.async_handler = AsyncHTTPHandler(transport=httpx.MockTransport(graph))
+        request_data: Final = {
+            "guardrails": ["test-purview"],
+            "metadata": {"user_api_key_user_id": "user-123", "user_api_key_request_route": "/v1/ocr"},
+            "litellm_metadata": {"model_group": "ocr-purview"},
+        }
+        page_fields: Final = {"header": card} if where == "page_header" else {}
+        response_fields: Final = {
+            "document_annotation": {"document_annotation": json.dumps({"summary": card})},
+            "content": {"content": card},
+            "tables": {"tables": [{"rows": [["Card", card]]}]},
+        }.get(where, {})
+        response: Final = OCRResponse(
+            model="mistral-ocr-latest",
+            pages=[OCRPage(index=0, markdown="Invoice 1042", **page_fields)],
+            **response_fields,
+        )
+        if where == "provider_native_response":
+            response.set_provider_native_response({"pages": [{"index": 0, "markdown": "Invoice 1042", "footer": card}]})
+
+        with pytest.raises(HTTPException) as exc_info:
+            await guardrail.async_post_call_success_deployment_hook(
+                request_data=request_data, response=response, call_type=CallTypes.aocr
+            )
+
+        assert exc_info.value.status_code == 400
+        assert exc_info.value.detail["error"] == "Microsoft Purview DLP: Content blocked by policy"
+        assert len(scanned) == 1
+        assert scanned[0].count("Invoice 1042") == 1
+
+    @staticmethod
+    def _recording_guardrail(sent: list[httpx.Request]) -> MicrosoftPurviewDLPGuardrail:
+        from litellm.llms.custom_httpx.http_handler import AsyncHTTPHandler
+        from litellm.types.guardrails import GuardrailEventHooks
+
+        def graph(request: httpx.Request) -> httpx.Response:
+            sent.append(request)
+            return httpx.Response(200, json={"access_token": "graph-token", "expires_in": 3600, "value": []})
+
+        guardrail: Final = _make_guardrail(event_hook=GuardrailEventHooks.post_call)
+        guardrail.async_handler = AsyncHTTPHandler(transport=httpx.MockTransport(graph))
+        return guardrail
+
+    @staticmethod
+    def _extraction_reply() -> object:
+        from litellm.types.extraction import ExtractionAnswer, ExtractionResponse, ExtractionUsage
+
+        return ExtractionResponse(
+            model="extract-1",
+            answers={"card": ExtractionAnswer(type="string", value="4532-6677-8521-3500")},
+            truncated=False,
+            state_text="Card on file: 4532-6677-8521-3500",
+            usage=ExtractionUsage(input_tokens=10, output_tokens=5),
+        )
+
+    @pytest.mark.asyncio
+    async def test_per_model_post_call_rejects_a_reply_it_cannot_read_when_the_identity_comes_from_proxy_metadata(
+        self,
+    ):
+        from litellm.types.guardrails import GuardrailEventHooks
+        from litellm.types.utils import CallTypes
+
+        sent: Final[list[httpx.Request]] = []
+        guardrail: Final = self._recording_guardrail(sent)
+        request_data: Final = {
+            "guardrails": ["test-purview"],
+            "metadata": {"user_api_key_user_id": "user-123", "user_api_key_request_route": "/v1/extraction"},
+            "litellm_metadata": {"model_group": "extract-purview"},
+        }
+
+        with pytest.raises(HTTPException) as exc_info:
+            await guardrail.async_post_call_success_deployment_hook(
+                request_data=request_data, response=self._extraction_reply(), call_type=CallTypes.aextraction
+            )
+
+        assert exc_info.value.status_code == 400
+        assert exc_info.value.detail["error"] == (
+            "Microsoft Purview DLP: cannot check /v1/extraction replies, so a guardrail set on this model blocks them"
+        )
+        assert sent == []
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("shape", ("dict", "model"))
+    async def test_per_model_post_call_returns_a_google_refusal_with_no_candidates(self, shape: str):
+        from litellm.types.google_genai.main import GenerateContentResponse
+        from litellm.types.utils import CallTypes
+
+        sent: Final[list[httpx.Request]] = []
+        guardrail: Final = self._recording_guardrail(sent)
+        refusal: Final = {"promptFeedback": {"blockReason": "SAFETY"}}
+        reply: Final = refusal if shape == "dict" else GenerateContentResponse.model_validate(refusal)
+
+        returned: Final = await guardrail.async_post_call_success_deployment_hook(
+            request_data={
+                "guardrails": ["test-purview"],
+                "metadata": {
+                    "user_api_key_user_id": "user-123",
+                    "user_api_key_request_route": "/v1beta/models/gemini-purview:generateContent",
+                },
+                "litellm_metadata": {"model_group": "gemini-purview"},
+            },
+            response=reply,
+            call_type=CallTypes.agenerate_content,
+        )
+
+        assert returned is reply
+        assert sent == []
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "metadata",
+        (
+            {"metadata": {"user_api_key_user_id": "user-123", "user_api_key_request_route": "/v1/extraction"}},
+            {
+                "metadata": {"user_api_key_user_id": "user-123"},
+                "litellm_metadata": {"user_api_key_user_id": "user-123", "model_group": "extract-purview"},
+            },
+        ),
+        ids=("no-router-metadata", "identity-in-router-metadata"),
+    )
+    async def test_per_model_post_call_keeps_passing_an_unreadable_reply_where_the_identity_was_already_read(
+        self, metadata: dict[str, dict[str, str]]
+    ):
+        from litellm.types.utils import CallTypes
+
+        sent: Final[list[httpx.Request]] = []
+        guardrail: Final = self._recording_guardrail(sent)
+        reply: Final = self._extraction_reply()
+
+        returned: Final = await guardrail.async_post_call_success_deployment_hook(
+            request_data={"guardrails": ["test-purview"], **metadata},
+            response=reply,
+            call_type=CallTypes.aextraction,
+        )
+
+        assert returned is reply
+        assert sent == []
+
+    @pytest.mark.asyncio
+    async def test_key_level_post_call_keeps_passing_an_unreadable_reply(self):
+        sent: Final[list[httpx.Request]] = []
+        guardrail: Final = self._recording_guardrail(sent)
+        reply: Final = self._extraction_reply()
+
+        returned: Final = await guardrail.async_post_call_success_hook(
+            data={"metadata": {"user_api_key_user_id": "user-123"}, "litellm_metadata": {}},
+            user_api_key_dict=UserAPIKeyAuth(api_key="test", user_id="user-123"),
+            response=reply,
+        )
+
+        assert returned is reply
+        assert sent == []
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("route", ("/v1/images/edits", "/v1/videos", "/v1/videos/video-1/content", "/v1/audio/speech"))
+    async def test_per_model_post_call_passes_media_replies_without_a_purview_call(self, route: str):
+        from litellm.types.llms.openai import HttpxBinaryResponseContent
+        from litellm.types.utils import CallTypes, ImageObject, ImageResponse
+        from litellm.types.videos.main import VideoObject
+
+        sent: Final[list[httpx.Request]] = []
+        guardrail: Final = self._recording_guardrail(sent)
+        replies: Final = {
+            "/v1/images/edits": ImageResponse(data=[ImageObject(b64_json="aW1hZ2U=")]),
+            "/v1/videos": VideoObject(id="video-1", object="video", status="processing"),
+            "/v1/videos/video-1/content": b"\x00\x00\x00\x18ftypmp42",
+            "/v1/audio/speech": HttpxBinaryResponseContent(httpx.Response(200, content=b"ID3\x04")),
+        }
+        reply: Final = replies[route]
+
+        returned: Final = await guardrail.async_post_call_success_deployment_hook(
+            request_data={
+                "guardrails": ["test-purview"],
+                "metadata": {"user_api_key_user_id": "user-123", "user_api_key_request_route": route},
+                "litellm_metadata": {"model_group": "media-purview"},
+            },
+            response=reply,
+            call_type={
+                "/v1/images/edits": CallTypes.aimage_edit,
+                "/v1/videos": CallTypes.acreate_video,
+                "/v1/videos/video-1/content": CallTypes.avideo_content,
+                "/v1/audio/speech": CallTypes.aspeech,
+            }[route],
+        )
+
+        assert returned is reply
+        assert sent == []
+
 
 class TestTextCompletionHooks:
     @pytest.mark.asyncio

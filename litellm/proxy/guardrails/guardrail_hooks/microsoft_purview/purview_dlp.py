@@ -8,32 +8,45 @@ Supports three modes:
 """
 
 import asyncio
+import json
 import threading
 import uuid
-from collections.abc import AsyncGenerator, AsyncIterable, Mapping, Sequence
+from collections.abc import AsyncGenerator, AsyncIterable, Iterator, Mapping, Sequence
 from datetime import datetime
+from itertools import chain
 from typing import TYPE_CHECKING, Any, Final, cast
 
 import httpx
 from fastapi import HTTPException
+from pydantic import JsonValue, TypeAdapter
 
 from litellm._logging import verbose_proxy_logger
+from litellm.constants import DEFAULT_MAX_RECURSE_DEPTH
 from litellm.integrations.custom_guardrail import (
     CustomGuardrail,
     log_guardrail_information,
 )
+from litellm.litellm_core_utils.core_helpers import as_str_mapping
 from litellm.llms.base_llm.guardrail_translation.utils import hosted_web_tool_arguments
+from litellm.llms.base_llm.ocr.transformation import OCRResponse
+from litellm.llms.gemini.google_genai.guardrail_translation.handler import (
+    generate_content_response_texts,
+    is_generate_content_response,
+)
 from litellm.responses.litellm_completion_transformation.compaction_items import output_compaction_summary
 from litellm.types.guardrails import GuardrailEventHooks
+from litellm.types.llms.openai import HttpxBinaryResponseContent
 from litellm.types.utils import (
     Choices,
     GuardrailStatus,
+    ImageResponse,
     ModelResponse,
     ModelResponseStream,
     ResponsesAPIResponse,
     TextChoices,
     TextCompletionResponse,
 )
+from litellm.types.videos.main import VideoObject
 
 from .base import PurviewGuardrailBase
 
@@ -47,6 +60,7 @@ if TYPE_CHECKING:
         GuardrailConfigModel,
     )
     from litellm.types.utils import (
+        CallTypes,
         CallTypesLiteral,
         LLMResponseTypes,
     )
@@ -57,6 +71,52 @@ def _header_value(headers: httpx.Headers, name: str) -> str | None:
         return headers[name]
     except KeyError:
         return None
+
+
+_JSON_ADAPTER: Final[TypeAdapter[JsonValue]] = TypeAdapter(JsonValue)
+_OCR_NON_TEXT_KEYS: Final = frozenset(("image_base64", "dimensions", "usage_info", "id", "model", "object", "bbox"))
+_TEXTLESS_REPLY_TYPES: Final = (ImageResponse, VideoObject, HttpxBinaryResponseContent, bytes)
+_CHECKED_REPLY_TYPES: Final = (TextCompletionResponse, ResponsesAPIResponse, ModelResponse, OCRResponse)
+
+
+def _json_texts(value: JsonValue, depth: int = 0) -> Iterator[str]:
+    if depth > DEFAULT_MAX_RECURSE_DEPTH:
+        yield json.dumps(value)
+    elif isinstance(value, str):
+        if value.strip():
+            yield value
+    elif isinstance(value, dict):
+        for key, item in value.items():
+            if key not in _OCR_NON_TEXT_KEYS:
+                yield from _json_texts(item, depth + 1)
+    elif isinstance(value, list):
+        for item in value:
+            yield from _json_texts(item, depth + 1)
+
+
+def _ocr_reply_texts(result: OCRResponse) -> tuple[str, ...]:
+    payloads: Final = (result.model_dump(mode="json"), result.get_provider_native_response() or {})
+    texts: Final = chain.from_iterable(_json_texts(_JSON_ADAPTER.validate_python(payload)) for payload in payloads)
+    return tuple(dict.fromkeys(texts))
+
+
+def _reads_reply(result: object) -> bool:
+    return isinstance(result, (*_CHECKED_REPLY_TYPES, *_TEXTLESS_REPLY_TYPES)) or is_generate_content_response(result)
+
+
+def _reply_label(request_data: Mapping[str, object], response: object) -> str:
+    route: Final = (as_str_mapping(request_data.get("metadata")) or {}).get("user_api_key_request_route")
+    return route if isinstance(route, str) and route else type(response).__name__
+
+
+def _caller_identity_only_in_proxy_metadata(request_data: Mapping[str, object]) -> bool:
+    router_metadata: Final = as_str_mapping(request_data.get("litellm_metadata"))
+    proxy_metadata: Final = as_str_mapping(request_data.get("metadata")) or {}
+    return (
+        router_metadata is not None
+        and not isinstance(router_metadata.get("user_api_key_user_id"), str)
+        and isinstance(proxy_metadata.get("user_api_key_user_id"), str)
+    )
 
 
 class MicrosoftPurviewDLPGuardrail(PurviewGuardrailBase, CustomGuardrail):
@@ -251,7 +311,7 @@ class MicrosoftPurviewDLPGuardrail(PurviewGuardrailBase, CustomGuardrail):
         return tuple(summary for item in output if (summary := output_compaction_summary(item)) is not None)
 
     def _completion_response_text_parts(self, result: object) -> list[str]:
-        """Collect non-empty text segments from chat, text completions, or responses API.
+        """Collect non-empty text segments from chat, text completions, responses API, generateContent, or OCR pages.
 
         Includes assistant message content *and* model-generated tool-call
         arguments so that sensitive data returned inside function calls is not
@@ -285,6 +345,10 @@ class MicrosoftPurviewDLPGuardrail(PurviewGuardrailBase, CustomGuardrail):
                     parts.append(raw)
                 # Include tool-call arguments returned by the model
                 parts.extend(self._extract_tool_call_args_from_message(msg))
+        elif isinstance(result, OCRResponse):
+            parts.extend(_ocr_reply_texts(result))
+        elif is_generate_content_response(result):
+            parts.extend(text for text in generate_content_response_texts(result) if text.strip())
         return parts
 
     def _assemble_responses_api_from_chunks(self, chunks: Sequence[object]) -> tuple[bool, ResponsesAPIResponse | None]:
@@ -490,6 +554,30 @@ class MicrosoftPurviewDLPGuardrail(PurviewGuardrailBase, CustomGuardrail):
                 block_on_violation=True,
             )
         return response
+
+    async def async_post_call_success_deployment_hook(
+        self,
+        request_data: dict[str, object],  # mutable-ok: overrides CustomGuardrail's hook, which writes into this dict
+        response: "LLMResponseTypes",
+        call_type: "CallTypes | None",
+    ) -> object:
+        # These requests failed the identity check on every call before the caller identity was read from
+        # the proxy's metadata, so a reply Purview cannot read is still rejected rather than passed unchecked.
+        if (
+            self.runs_post_call_deployment_hook(request_data)
+            and _caller_identity_only_in_proxy_metadata(request_data)
+            and not _reads_reply(response)
+        ):
+            raise HTTPException(
+                status_code=400,
+                detail={
+                    "error": (
+                        f"Microsoft Purview DLP: cannot check {_reply_label(request_data, response)} replies, "
+                        "so a guardrail set on this model blocks them"
+                    ),
+                },
+            )
+        return await super().async_post_call_success_deployment_hook(request_data, response, call_type)
 
     async def async_post_call_streaming_iterator_hook(
         self,
