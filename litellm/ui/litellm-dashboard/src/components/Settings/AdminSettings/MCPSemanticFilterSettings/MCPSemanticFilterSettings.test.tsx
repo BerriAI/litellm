@@ -1,11 +1,15 @@
 import React from "react";
 import { describe, it, expect, vi, beforeEach } from "vitest";
-import { render, screen, act, fireEvent } from "@testing-library/react";
+import { render, screen, act, fireEvent, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import MCPSemanticFilterSettings from "./MCPSemanticFilterSettings";
-import { useMCPSemanticFilterSettings } from "@/app/(dashboard)/hooks/mcpSemanticFilterSettings/useMCPSemanticFilterSettings";
+import {
+  useMCPSemanticFilterSettings,
+  type MCPSemanticFilterSettings as MCPSemanticFilterSettingsPayload,
+} from "@/app/(dashboard)/hooks/mcpSemanticFilterSettings/useMCPSemanticFilterSettings";
 import { useUpdateMCPSemanticFilterSettings } from "@/app/(dashboard)/hooks/mcpSemanticFilterSettings/useUpdateMCPSemanticFilterSettings";
 import { fetchAvailableModels } from "@/components/llm_calls/fetch_models";
+import { ApiError } from "@/lib/http/client";
 
 vi.mock("@/app/(dashboard)/hooks/mcpSemanticFilterSettings/useMCPSemanticFilterSettings", () => ({
   useMCPSemanticFilterSettings: vi.fn(),
@@ -28,7 +32,7 @@ vi.mock("./semanticFilterTestUtils", () => ({
   runSemanticFilterTest: vi.fn(),
 }));
 
-const mockMutate = vi.fn();
+const mockMutateAsync = vi.fn();
 
 const defaultSettingsData = {
   field_schema: {
@@ -91,11 +95,9 @@ const CLAMPED_MIN_PAYLOAD = {
   similarity_threshold: 0.3,
 };
 
-// Helper that renders the component and flushes the fetchAvailableModels effect
 async function renderSettings(props: React.ComponentProps<typeof MCPSemanticFilterSettings>) {
   const result = render(<MCPSemanticFilterSettings {...props} />);
   if (props.accessToken) {
-    // Let the async fetchAvailableModels effect settle to avoid act() warnings
     await act(async () => {});
   }
   return result;
@@ -104,6 +106,7 @@ async function renderSettings(props: React.ComponentProps<typeof MCPSemanticFilt
 describe("MCPSemanticFilterSettings", () => {
   beforeEach(() => {
     vi.clearAllMocks();
+    mockMutateAsync.mockResolvedValue(SWITCH_ONLY_PAYLOAD);
     vi.mocked(useMCPSemanticFilterSettings).mockReturnValue({
       data: defaultSettingsData,
       isLoading: false,
@@ -111,7 +114,7 @@ describe("MCPSemanticFilterSettings", () => {
       error: null,
     } as any);
     vi.mocked(useUpdateMCPSemanticFilterSettings).mockReturnValue({
-      mutate: mockMutate,
+      mutateAsync: mockMutateAsync,
       isPending: false,
       error: null,
     } as any);
@@ -179,31 +182,65 @@ describe("MCPSemanticFilterSettings", () => {
     expect(screen.getByTestId("mcp-test-panel")).toBeInTheDocument();
   });
 
-  it("should have Save Settings button disabled initially", async () => {
+  it("keeps Save Settings button enabled when idle", async () => {
     await renderSettings({ accessToken: "test-token" });
-    expect(screen.getByRole("button", { name: /save settings/i })).toBeDisabled();
-  });
-
-  it("should enable Save Settings button after a form field is changed", async () => {
-    const user = userEvent.setup();
-    await renderSettings({ accessToken: "test-token" });
-
-    expect(screen.getByRole("button", { name: /save settings/i })).toBeDisabled();
-
-    await user.click(screen.getByRole("switch"));
-
     expect(screen.getByRole("button", { name: /save settings/i })).toBeEnabled();
   });
 
-  it("should show an error alert when the mutation fails", async () => {
-    vi.mocked(useUpdateMCPSemanticFilterSettings).mockReturnValue({
-      mutate: mockMutate,
-      isPending: false,
-      error: new Error("Failed to update settings"),
-    } as any);
+  it("locks submit while saving and prevents duplicate requests", async () => {
+    let resolveSave!: (value: MCPSemanticFilterSettingsPayload) => void;
+    mockMutateAsync.mockImplementation(
+      () =>
+        new Promise<MCPSemanticFilterSettingsPayload>((resolve) => {
+          resolveSave = resolve;
+        }),
+    );
+
     await renderSettings({ accessToken: "test-token" });
-    expect(screen.getByText("Could not update settings")).toBeInTheDocument();
-    expect(screen.getByText("Failed to update settings")).toBeInTheDocument();
+    const saveButton = screen.getByRole("button", { name: /save settings/i });
+    fireEvent.click(saveButton);
+    fireEvent.click(saveButton);
+
+    const savingButton = await screen.findByRole("button", { name: /saving/i });
+    expect(savingButton).toBeDisabled();
+    expect(savingButton).toHaveAttribute("aria-busy", "true");
+    expect(mockMutateAsync).toHaveBeenCalledTimes(1);
+
+    resolveSave(SWITCH_ONLY_PAYLOAD);
+    expect(await screen.findByText("Saved")).toBeInTheDocument();
+  });
+
+  it("shows an error alert when the mutation fails and keeps user edits", async () => {
+    mockMutateAsync.mockRejectedValue(new ApiError("Failed to update settings", 500, { detail: "Failed to update settings" }));
+    const user = userEvent.setup();
+    await renderSettings({ accessToken: "test-token" });
+
+    await user.click(screen.getByRole("switch"));
+    await user.click(screen.getByRole("button", { name: /save settings/i }));
+
+    await waitFor(() => {
+      const destructive = screen
+        .getAllByRole("alert")
+        .find((el) => el.getAttribute("data-variant") === "destructive");
+      expect(destructive).toHaveTextContent("Failed to update settings");
+    });
+    expect(screen.getByRole("switch")).toHaveAttribute("data-checked");
+  });
+
+  it("maps server field errors to top_k and focuses the input", async () => {
+    mockMutateAsync.mockRejectedValue(
+      new ApiError("Validation failed", 422, {
+        detail: [{ loc: ["body", "top_k"], msg: "Top K must be positive" }],
+      }),
+    );
+    await renderSettings({ accessToken: "test-token" });
+
+    fireEvent.click(screen.getByRole("button", { name: /save settings/i }));
+
+    expect(await screen.findByText("Top K must be positive")).toBeInTheDocument();
+    const topK = screen.getByRole("spinbutton");
+    expect(topK).toHaveAttribute("aria-invalid", "true");
+    expect(topK).toHaveFocus();
   });
 
   it("should send the default values as the payload when only the switch is toggled", async () => {
@@ -213,7 +250,8 @@ describe("MCPSemanticFilterSettings", () => {
     await user.click(screen.getByRole("switch"));
     await user.click(screen.getByRole("button", { name: /save settings/i }));
 
-    expect(mockMutate).toHaveBeenCalledWith(SWITCH_ONLY_PAYLOAD, expect.anything());
+    await waitFor(() => expect(mockMutateAsync).toHaveBeenCalledWith(SWITCH_ONLY_PAYLOAD));
+    expect(await screen.findByText("Saved")).toBeInTheDocument();
   });
 
   it("should fall back to the hardcoded defaults when the backend returns no values", async () => {
@@ -231,7 +269,7 @@ describe("MCPSemanticFilterSettings", () => {
     fireEvent.change(topK, { target: { value: "7" } });
     await user.click(screen.getByRole("button", { name: /save settings/i }));
 
-    expect(mockMutate).toHaveBeenCalledWith(DEFAULTED_PAYLOAD, expect.anything());
+    await waitFor(() => expect(mockMutateAsync).toHaveBeenCalledWith(DEFAULTED_PAYLOAD));
   });
 
   it("should send every edited field in the payload", async () => {
@@ -257,7 +295,7 @@ describe("MCPSemanticFilterSettings", () => {
 
     await user.click(screen.getByRole("button", { name: /save settings/i }));
 
-    expect(mockMutate).toHaveBeenCalledWith(FULLY_EDITED_PAYLOAD, expect.anything());
+    await waitFor(() => expect(mockMutateAsync).toHaveBeenCalledWith(FULLY_EDITED_PAYLOAD));
   });
 
   it("should send top_k as null when the field is cleared", async () => {
@@ -268,7 +306,7 @@ describe("MCPSemanticFilterSettings", () => {
     await user.clear(topK);
     await user.click(screen.getByRole("button", { name: /save settings/i }));
 
-    expect(mockMutate).toHaveBeenCalledWith(CLEARED_TOP_K_PAYLOAD, expect.anything());
+    await waitFor(() => expect(mockMutateAsync).toHaveBeenCalledWith(CLEARED_TOP_K_PAYLOAD));
   });
 
   it("should clamp top_k above the maximum back into range on blur", async () => {
@@ -281,7 +319,7 @@ describe("MCPSemanticFilterSettings", () => {
     await user.tab();
     await user.click(screen.getByRole("button", { name: /save settings/i }));
 
-    expect(mockMutate).toHaveBeenCalledWith(CLAMPED_MAX_PAYLOAD, expect.anything());
+    await waitFor(() => expect(mockMutateAsync).toHaveBeenCalledWith(CLAMPED_MAX_PAYLOAD));
   });
 
   it("should clamp top_k below the minimum back into range on blur", async () => {
@@ -294,8 +332,9 @@ describe("MCPSemanticFilterSettings", () => {
     await user.tab();
     await user.click(screen.getByRole("button", { name: /save settings/i }));
 
-    expect(mockMutate).toHaveBeenCalledWith(CLAMPED_MIN_PAYLOAD, expect.anything());
+    await waitFor(() => expect(mockMutateAsync).toHaveBeenCalledWith(CLAMPED_MIN_PAYLOAD));
   });
+
   it("offers no way to clear the embedding model, as the antd Select had no allowClear", async () => {
     const { container } = await renderSettings({ accessToken: "test-token" });
 

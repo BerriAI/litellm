@@ -5,9 +5,9 @@ import {
   useProxyConfig,
 } from "@/app/(dashboard)/hooks/proxyConfig/useProxyConfig";
 import { useStoreRequestInSpendLogs } from "@/app/(dashboard)/hooks/storeRequestInSpendLogs/useStoreRequestInSpendLogs";
-import { toast } from "@/lib/toast";
+import { ApiError } from "@/lib/http/client";
 import { parseErrorMessage } from "@/components/shared/errorUtils";
-import { screen, waitFor, within } from "@testing-library/react";
+import { fireEvent, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { renderWithProviders } from "../../../../../tests/test-utils";
@@ -31,16 +31,15 @@ vi.mock("@/components/shared/errorUtils", () => ({
 const mockUseStoreRequestInSpendLogs = vi.mocked(useStoreRequestInSpendLogs);
 const mockUseProxyConfig = vi.mocked(useProxyConfig);
 const mockUseDeleteProxyConfigField = vi.mocked(useDeleteProxyConfigField);
-const mockToast = vi.mocked(toast);
 const mockParseErrorMessage = vi.mocked(parseErrorMessage);
 
 describe("LoggingSettings", () => {
-  const mockMutate = vi.fn();
-  const mockDeleteField = vi.fn();
+  const mockMutateAsync = vi.fn();
+  const mockDeleteFieldAsync = vi.fn();
   const mockRefetch = vi.fn();
 
   const clearedFieldNames = (): string[] =>
-    mockDeleteField.mock.calls.map((call) => (call[0] as DeleteProxyConfigFieldRequest).field_name);
+    mockDeleteFieldAsync.mock.calls.map((call) => (call[0] as DeleteProxyConfigFieldRequest).field_name);
 
   // Every optional knob already persisted. Clearing is only ever issued for a
   // field that has a stored value, so any test about the clear path has to say
@@ -99,12 +98,14 @@ describe("LoggingSettings", () => {
 
   beforeEach(() => {
     vi.resetAllMocks();
+    mockMutateAsync.mockResolvedValue({ message: "ok" });
+    mockDeleteFieldAsync.mockResolvedValue({ message: "deleted" });
     mockUseStoreRequestInSpendLogs.mockReturnValue({
-      mutate: mockMutate,
+      mutateAsync: mockMutateAsync,
       isPending: false,
     } as any);
     mockUseDeleteProxyConfigField.mockReturnValue({
-      mutate: mockDeleteField,
+      mutateAsync: mockDeleteFieldAsync,
       isPending: false,
     } as any);
     mockUseProxyConfig.mockReturnValue({
@@ -164,12 +165,6 @@ describe("LoggingSettings", () => {
 
   it("should submit form with store prompts enabled and retention period", async () => {
     const user = userEvent.setup();
-    mockDeleteField.mockImplementation((_params, options) => {
-      options?.onSettled?.();
-    });
-    mockMutate.mockImplementation((_params, options) => {
-      options?.onSuccess?.();
-    });
 
     renderWithProviders(<LoggingSettings />);
 
@@ -183,20 +178,21 @@ describe("LoggingSettings", () => {
     await user.click(saveButton);
 
     await waitFor(() => {
-      expect(mockMutate).toHaveBeenCalledWith(
-        {
-          store_prompts_in_spend_logs: true,
-          maximum_spend_logs_retention_period: "30d",
-        },
-        expect.any(Object),
-      );
+      expect(mockMutateAsync).toHaveBeenCalledWith({
+        store_prompts_in_spend_logs: true,
+        maximum_spend_logs_retention_period: "30d",
+      });
     });
     expect(clearedFieldNames()).not.toContain("maximum_spend_logs_retention_period");
   });
 
-  it.each([true, false, "true", "false"])("saves the unchanged store-prompts value %j", async (storedValue) => {
+  it.each([
+    [true, true],
+    [false, false],
+    ["true", true],
+    ["false", false],
+  ])("normalizes the stored store-prompts value %j to %s", async (storedValue, expected) => {
     mockUseProxyConfig.mockReturnValue({
-      ...mockUseProxyConfig(ConfigType.GENERAL_SETTINGS),
       data: [
         {
           field_name: "store_prompts_in_spend_logs",
@@ -204,25 +200,24 @@ describe("LoggingSettings", () => {
           field_description: "Store prompts in spend logs",
           field_value: storedValue,
           stored_in_db: true,
+          field_default_value: false,
         },
       ],
-    });
+      isLoading: false,
+      refetch: mockRefetch,
+    } as ReturnType<typeof useProxyConfig>);
     const user = userEvent.setup();
 
     renderWithProviders(<LoggingSettings />);
     await user.click(screen.getByRole("button", { name: "Save Settings" }));
 
-    expect(mockMutate).toHaveBeenCalledExactlyOnceWith(
-      { store_prompts_in_spend_logs: storedValue },
-      expect.any(Object),
-    );
+    await waitFor(() => {
+      expect(mockMutateAsync).toHaveBeenCalledExactlyOnceWith({ store_prompts_in_spend_logs: expected });
+    });
   });
 
   it("should submit every spend logs cleanup setting that has a value", async () => {
     const user = userEvent.setup();
-    mockMutate.mockImplementation((_params, options) => {
-      options?.onSuccess?.();
-    });
 
     renderWithProviders(<LoggingSettings />);
 
@@ -245,19 +240,13 @@ describe("LoggingSettings", () => {
     };
 
     await waitFor(() => {
-      expect(mockMutate).toHaveBeenCalledWith(expectedParams, expect.any(Object));
+      expect(mockMutateAsync).toHaveBeenCalledWith(expectedParams);
     });
-    expect(mockDeleteField).not.toHaveBeenCalled();
+    expect(mockDeleteFieldAsync).not.toHaveBeenCalled();
   });
 
   it("should omit blank cleanup settings from the save payload instead of sending empty values", async () => {
     const user = userEvent.setup();
-    mockDeleteField.mockImplementation((_params, options) => {
-      options?.onSettled?.();
-    });
-    mockMutate.mockImplementation((_params, options) => {
-      options?.onSuccess?.();
-    });
 
     renderWithProviders(<LoggingSettings />);
 
@@ -265,10 +254,10 @@ describe("LoggingSettings", () => {
     await user.click(screen.getByRole("button", { name: "Save Settings" }));
 
     await waitFor(() => {
-      expect(mockMutate).toHaveBeenCalled();
+      expect(mockMutateAsync).toHaveBeenCalled();
     });
 
-    const submittedParams = mockMutate.mock.calls[0][0];
+    const submittedParams = mockMutateAsync.mock.calls[0][0];
     expect(submittedParams).not.toHaveProperty("maximum_spend_logs_retention_period");
     expect(submittedParams).not.toHaveProperty("maximum_spend_logs_cleanup_max_batches");
     expect(submittedParams).not.toHaveProperty("maximum_spend_logs_cleanup_run_budget");
@@ -282,12 +271,6 @@ describe("LoggingSettings", () => {
   it("should clear the stored value of every cleanup setting left blank", async () => {
     const user = userEvent.setup();
     withEveryOptionalFieldStored();
-    mockDeleteField.mockImplementation((_params, options) => {
-      options?.onSettled?.();
-    });
-    mockMutate.mockImplementation((_params, options) => {
-      options?.onSuccess?.();
-    });
 
     renderWithProviders(<LoggingSettings />);
 
@@ -296,7 +279,7 @@ describe("LoggingSettings", () => {
     await user.click(screen.getByRole("button", { name: "Save Settings" }));
 
     await waitFor(() => {
-      expect(mockMutate).toHaveBeenCalled();
+      expect(mockMutateAsync).toHaveBeenCalled();
     });
 
     expect(clearedFieldNames().sort()).toEqual([
@@ -310,12 +293,6 @@ describe("LoggingSettings", () => {
   it("should delete retention period field when left empty on submit", async () => {
     const user = userEvent.setup();
     withEveryOptionalFieldStored();
-    mockDeleteField.mockImplementation((_params, options) => {
-      options?.onSettled?.();
-    });
-    mockMutate.mockImplementation((_params, options) => {
-      options?.onSuccess?.();
-    });
 
     renderWithProviders(<LoggingSettings />);
 
@@ -325,80 +302,83 @@ describe("LoggingSettings", () => {
 
     await waitFor(() => {
       expect(clearedFieldNames()).toContain("maximum_spend_logs_retention_period");
-      expect(mockMutate).toHaveBeenCalledWith(
-        {
-          store_prompts_in_spend_logs: false,
-        },
-        expect.any(Object),
-      );
+      expect(mockMutateAsync).toHaveBeenCalledWith({
+        store_prompts_in_spend_logs: false,
+      });
     });
   });
 
-  it("should show success notification on successful submission", async () => {
+  it("shows inline Saved confirmation on successful submission", async () => {
     const user = userEvent.setup();
-    mockDeleteField.mockImplementation((_params, options) => {
-      options?.onSettled?.();
-    });
-    mockMutate.mockImplementation((_params, options) => {
-      options?.onSuccess?.();
-    });
 
     renderWithProviders(<LoggingSettings />);
 
     const saveButton = screen.getByRole("button", { name: "Save Settings" });
     await user.click(saveButton);
 
-    await waitFor(() => {
-      expect(mockToast.success).toHaveBeenCalledWith("Spend logs settings updated successfully");
-    });
+    expect(await screen.findByText("Saved")).toBeInTheDocument();
   });
 
-  it("should show a single error notification via onError callback", async () => {
+  it("shows an inline alert when saving fails and keeps user input", async () => {
     const user = userEvent.setup();
-    const error = new Error("Backend error");
-    mockDeleteField.mockImplementation((_params, options) => {
-      options?.onSettled?.();
-    });
-    mockMutate.mockImplementation((_params, options) => {
-      options?.onError?.(error);
-    });
-    mockParseErrorMessage.mockReturnValue("Backend error");
+    mockMutateAsync.mockRejectedValue(new ApiError("Backend error", 500, { detail: "Backend error" }));
+
+    renderWithProviders(<LoggingSettings />);
+
+    const retentionInput = screen.getByPlaceholderText("e.g., 7d, 30d");
+    await user.type(retentionInput, "14d");
+    await user.click(screen.getByRole("button", { name: "Save Settings" }));
+
+    expect(await screen.findByRole("alert")).toHaveTextContent("Backend error");
+    expect(retentionInput).toHaveValue("14d");
+  });
+
+  it("maps server field errors onto the matching input and focuses it", async () => {
+    mockMutateAsync.mockRejectedValue(
+      new ApiError("Validation failed", 422, {
+        detail: [
+          {
+            loc: ["body", "general_settings", "maximum_spend_logs_retention_period"],
+            msg: "Invalid duration format",
+          },
+        ],
+      }),
+    );
+
+    renderWithProviders(<LoggingSettings />);
+
+    const retentionInput = screen.getByPlaceholderText("e.g., 7d, 30d");
+    fireEvent.change(retentionInput, { target: { value: "bad" } });
+    fireEvent.click(screen.getByRole("button", { name: "Save Settings" }));
+
+    expect(await screen.findByText("Invalid duration format")).toBeInTheDocument();
+    expect(retentionInput).toHaveValue("bad");
+    expect(retentionInput).toHaveAttribute("aria-invalid", "true");
+    expect(retentionInput).toHaveFocus();
+  });
+
+  it("locks submit while saving and ignores duplicate clicks", async () => {
+    let resolveSave!: (value: { message: string }) => void;
+    mockMutateAsync.mockImplementation(
+      () =>
+        new Promise<{ message: string }>((resolve) => {
+          resolveSave = resolve;
+        }),
+    );
 
     renderWithProviders(<LoggingSettings />);
 
     const saveButton = screen.getByRole("button", { name: "Save Settings" });
-    await user.click(saveButton);
+    fireEvent.click(saveButton);
+    fireEvent.click(saveButton);
 
-    await waitFor(() => {
-      expect(mockToast.fromError).toHaveBeenCalledWith("Failed to save spend logs settings: Backend error");
-    });
-    expect(mockToast.fromError).toHaveBeenCalledTimes(1);
-  });
+    const savingButton = await screen.findByRole("button", { name: "Saving..." });
+    expect(savingButton).toBeDisabled();
+    expect(savingButton).toHaveAttribute("aria-busy", "true");
+    expect(mockMutateAsync).toHaveBeenCalledTimes(1);
 
-  it("should show loading state on save button when update pending", () => {
-    mockUseStoreRequestInSpendLogs.mockReturnValue({
-      mutate: mockMutate,
-      isPending: true,
-    } as any);
-
-    renderWithProviders(<LoggingSettings />);
-
-    const saveButton = screen.getByRole("button", { name: /Saving/i });
-    expect(saveButton).toBeInTheDocument();
-    expect(within(saveButton).getByRole("img", { name: "loading" })).toBeInTheDocument();
-  });
-
-  it("should show loading state on save button when delete pending", () => {
-    mockUseDeleteProxyConfigField.mockReturnValue({
-      mutate: mockDeleteField,
-      isPending: true,
-    } as any);
-
-    renderWithProviders(<LoggingSettings />);
-
-    const saveButton = screen.getByRole("button", { name: /Saving/i });
-    expect(saveButton).toBeInTheDocument();
-    expect(within(saveButton).getByRole("img", { name: "loading" })).toBeInTheDocument();
+    resolveSave({ message: "ok" });
+    expect(await screen.findByText("Saved")).toBeInTheDocument();
   });
 
   it("should render form with initial values from config data", () => {
@@ -531,13 +511,7 @@ describe("LoggingSettings", () => {
   it("should report an error and not claim success when clearing a field fails", async () => {
     const user = userEvent.setup();
     withEveryOptionalFieldStored();
-    mockDeleteField.mockImplementation((_params, options) => {
-      options?.onError?.(new Error("Field does not exist"));
-      options?.onSettled?.();
-    });
-    mockMutate.mockImplementation((_params, options) => {
-      options?.onSuccess?.();
-    });
+    mockDeleteFieldAsync.mockRejectedValue(new Error("Field does not exist"));
 
     renderWithProviders(<LoggingSettings />);
 
@@ -545,12 +519,8 @@ describe("LoggingSettings", () => {
     const saveButton = screen.getByRole("button", { name: "Save Settings" });
     await user.click(saveButton);
 
-    await waitFor(() => {
-      expect(mockToast.fromError).toHaveBeenCalled();
-    });
-    // the old value is still in force server side, so an unqualified success
-    // notification would tell the admin the opposite of what happened
-    expect(mockToast.success).not.toHaveBeenCalled();
+    expect(await screen.findByRole("alert")).toHaveTextContent(/Failed to clear saved value for:/);
+    expect(screen.queryByText("Saved")).not.toBeInTheDocument();
   });
 
   it("should clear fields one at a time, never concurrently", async () => {
@@ -559,19 +529,12 @@ describe("LoggingSettings", () => {
     let inFlight = 0;
     let maxInFlight = 0;
 
-    mockDeleteField.mockImplementation((_params, options) => {
+    mockDeleteFieldAsync.mockImplementation(async () => {
       inFlight += 1;
       maxInFlight = Math.max(maxInFlight, inFlight);
-      // Settle on a microtask rather than synchronously, so a parallel
-      // implementation genuinely overlaps: Promise.all would issue every call
-      // before any of them settles, driving inFlight to the number of fields.
-      void Promise.resolve().then(() => {
-        inFlight -= 1;
-        options?.onSettled?.();
-      });
-    });
-    mockMutate.mockImplementation((_params, options) => {
-      options?.onSuccess?.();
+      await Promise.resolve();
+      inFlight -= 1;
+      return { message: "deleted" };
     });
 
     renderWithProviders(<LoggingSettings />);
@@ -580,23 +543,13 @@ describe("LoggingSettings", () => {
     const saveButton = screen.getByRole("button", { name: "Save Settings" });
     await user.click(saveButton);
 
-    await waitFor(() => {
-      expect(mockToast.success).toHaveBeenCalled();
-    });
-    // /config/field/delete rewrites the whole general_settings object, so two of
-    // them in flight at once means the later write restores what the earlier cleared
+    expect(await screen.findByText("Saved")).toBeInTheDocument();
     expect(maxInFlight).toBe(1);
-    expect(mockDeleteField.mock.calls.length).toBeGreaterThan(1);
+    expect(mockDeleteFieldAsync.mock.calls.length).toBeGreaterThan(1);
   });
 
   it("should submit with only store prompts enabled when retention is empty", async () => {
     const user = userEvent.setup();
-    mockDeleteField.mockImplementation((_params, options) => {
-      options?.onSettled?.();
-    });
-    mockMutate.mockImplementation((_params, options) => {
-      options?.onSuccess?.();
-    });
 
     renderWithProviders(<LoggingSettings />);
 
@@ -607,29 +560,16 @@ describe("LoggingSettings", () => {
     await user.click(saveButton);
 
     await waitFor(() => {
-      expect(mockMutate).toHaveBeenCalledWith(
-        {
-          store_prompts_in_spend_logs: true,
-        },
-        expect.any(Object),
-      );
+      expect(mockMutateAsync).toHaveBeenCalledWith({
+        store_prompts_in_spend_logs: true,
+      });
     });
-    // nothing is stored for the blank fields, so there is nothing to clear
-    expect(mockDeleteField).not.toHaveBeenCalled();
+    expect(mockDeleteFieldAsync).not.toHaveBeenCalled();
   });
 
   it("should save on a proxy that has never stored these settings, without clearing anything", async () => {
-    // The first save on a new deployment: no general_settings row exists, so
-    // /config/field/delete answers 400 for every blank field. Issuing those
-    // clears anyway failed the whole save and persisted nothing.
     const user = userEvent.setup();
-    mockDeleteField.mockImplementation((_params, options) => {
-      options?.onError?.(new Error("Field name=... not in config"));
-      options?.onSettled?.();
-    });
-    mockMutate.mockImplementation((_params, options) => {
-      options?.onSuccess?.();
-    });
+    mockDeleteFieldAsync.mockRejectedValue(new Error("Field name=... not in config"));
 
     renderWithProviders(<LoggingSettings />);
 
@@ -637,42 +577,27 @@ describe("LoggingSettings", () => {
     await user.click(switchElement);
     await user.click(screen.getByRole("button", { name: "Save Settings" }));
 
-    await waitFor(() => {
-      expect(mockToast.success).toHaveBeenCalled();
-    });
-    expect(mockDeleteField).not.toHaveBeenCalled();
-    expect(mockMutate).toHaveBeenCalledWith({ store_prompts_in_spend_logs: true }, expect.any(Object));
-    expect(mockToast.fromError).not.toHaveBeenCalled();
+    expect(await screen.findByText("Saved")).toBeInTheDocument();
+    expect(mockDeleteFieldAsync).not.toHaveBeenCalled();
+    expect(mockMutateAsync).toHaveBeenCalledWith({ store_prompts_in_spend_logs: true });
+    expect(screen.queryByRole("alert")).not.toBeInTheDocument();
   });
 
   it("should still clear a field that does have a stored value", async () => {
-    // The guard above must not turn into "never clear anything": a field the
-    // admin blanks out that IS stored still has to be deleted server side.
     const user = userEvent.setup();
     withEveryOptionalFieldStored();
-    mockDeleteField.mockImplementation((_params, options) => {
-      options?.onSettled?.();
-    });
-    mockMutate.mockImplementation((_params, options) => {
-      options?.onSuccess?.();
-    });
 
     renderWithProviders(<LoggingSettings />);
 
     await user.clear(screen.getByPlaceholderText("e.g., 5m"));
     await user.click(screen.getByRole("button", { name: "Save Settings" }));
 
-    await waitFor(() => {
-      expect(mockToast.success).toHaveBeenCalled();
-    });
+    expect(await screen.findByText("Saved")).toBeInTheDocument();
     expect(clearedFieldNames()).toContain("maximum_spend_logs_cleanup_run_budget");
   });
   describe("numeric coercion parity", () => {
     it("should round a fractional batch size to a whole number, in the input and in the payload", async () => {
       const user = userEvent.setup();
-      mockMutate.mockImplementation((_params, options) => {
-        options?.onSuccess?.();
-      });
 
       renderWithProviders(<LoggingSettings />);
 
@@ -681,21 +606,18 @@ describe("LoggingSettings", () => {
       await user.click(screen.getByRole("button", { name: "Save Settings" }));
 
       await waitFor(() => {
-        expect(mockMutate).toHaveBeenCalled();
+        expect(mockMutateAsync).toHaveBeenCalled();
       });
       expect(batchSize).toHaveDisplayValue("2001");
-      expect(mockMutate.mock.calls[0][0]).toEqual({
+      expect(mockMutateAsync.mock.calls[0][0]).toEqual({
         store_prompts_in_spend_logs: false,
         maximum_spend_logs_cleanup_batch_size: 2001,
       });
-      expect(typeof mockMutate.mock.calls[0][0].maximum_spend_logs_cleanup_batch_size).toBe("number");
+      expect(typeof mockMutateAsync.mock.calls[0][0].maximum_spend_logs_cleanup_batch_size).toBe("number");
     });
 
     it("should raise a below-minimum batch size to one rather than sending it", async () => {
       const user = userEvent.setup();
-      mockMutate.mockImplementation((_params, options) => {
-        options?.onSuccess?.();
-      });
 
       renderWithProviders(<LoggingSettings />);
 
@@ -704,17 +626,14 @@ describe("LoggingSettings", () => {
       await user.click(screen.getByRole("button", { name: "Save Settings" }));
 
       await waitFor(() => {
-        expect(mockMutate).toHaveBeenCalled();
+        expect(mockMutateAsync).toHaveBeenCalled();
       });
       expect(batchSize).toHaveDisplayValue("1");
-      expect(mockMutate.mock.calls[0][0].maximum_spend_logs_cleanup_batch_size).toBe(1);
+      expect(mockMutateAsync.mock.calls[0][0].maximum_spend_logs_cleanup_batch_size).toBe(1);
     });
 
     it("should send a trimmable duration exactly as typed, without coercion", async () => {
       const user = userEvent.setup();
-      mockMutate.mockImplementation((_params, options) => {
-        options?.onSuccess?.();
-      });
 
       renderWithProviders(<LoggingSettings />);
 
@@ -722,9 +641,9 @@ describe("LoggingSettings", () => {
       await user.click(screen.getByRole("button", { name: "Save Settings" }));
 
       await waitFor(() => {
-        expect(mockMutate).toHaveBeenCalled();
+        expect(mockMutateAsync).toHaveBeenCalled();
       });
-      expect(mockMutate.mock.calls[0][0]).toEqual({
+      expect(mockMutateAsync.mock.calls[0][0]).toEqual({
         store_prompts_in_spend_logs: false,
         maximum_spend_logs_retention_period: "30d",
       });
@@ -732,9 +651,6 @@ describe("LoggingSettings", () => {
 
     it("should keep a whitespace-only duration out of the payload", async () => {
       const user = userEvent.setup();
-      mockMutate.mockImplementation((_params, options) => {
-        options?.onSuccess?.();
-      });
 
       renderWithProviders(<LoggingSettings />);
 
@@ -742,9 +658,9 @@ describe("LoggingSettings", () => {
       await user.click(screen.getByRole("button", { name: "Save Settings" }));
 
       await waitFor(() => {
-        expect(mockMutate).toHaveBeenCalled();
+        expect(mockMutateAsync).toHaveBeenCalled();
       });
-      expect(mockMutate.mock.calls[0][0]).toEqual({ store_prompts_in_spend_logs: false });
+      expect(mockMutateAsync.mock.calls[0][0]).toEqual({ store_prompts_in_spend_logs: false });
     });
   });
 });

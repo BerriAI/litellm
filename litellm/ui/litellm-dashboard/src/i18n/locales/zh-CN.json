@@ -6488,6 +6488,7 @@
       },
       "learnMore": "了解更多",
       "saving": "正在保存…",
+      "saved": "已保存",
       "save": "保存",
       "toasts": {
         "updated": "团队管理员可编辑字段已更新"
@@ -6750,6 +6751,7 @@
       },
       "savingAriaLabel": "加载中",
       "saving": "正在保存…",
+      "saved": "已保存",
       "save": "保存设置",
       "toasts": {
         "updated": "费用日志设置已更新",
@@ -6817,6 +6819,7 @@
       },
       "preview": "预览",
       "saving": "正在保存…",
+      "saved": "已保存",
       "save": "保存公告",
       "toasts": {
         "updated": "用户公告已更新"
@@ -15059,6 +15062,8 @@
           "hint": "工具被纳入结果的最低相似度（0 到 1）"
         }
       },
+      "saving": "正在保存…",
+      "saved": "已保存",
       "save": "保存设置"
     },
     "toolSearchSettings": {
@@ -15101,6 +15106,8 @@
           "hint": "每行一个工具名称，例如 my_server-get_rates。调用方有权使用时，这些工具会列在排序结果之前。"
         }
       },
+      "saving": "正在保存…",
+      "saved": "已保存",
       "save": "保存设置"
     },
     "connect": {

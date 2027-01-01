@@ -2,7 +2,7 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 import userEvent from "@testing-library/user-event";
 
 import { fireEvent, renderWithProviders, screen, waitFor } from "@/../tests/test-utils";
-import { toast } from "@/lib/toast";
+import { ApiError } from "@/lib/http/client";
 
 import TeamAdminEditableFieldsSettings from "./TeamAdminEditableFieldsSettings";
 
@@ -47,17 +47,20 @@ const mockSettings = (supported: readonly string[], enabled: readonly string[]) 
   });
 
 const mockSave = ({
-  isPending = false,
   outcome = "success",
+  error = new Error("save failed"),
 }: {
-  isPending?: boolean;
   outcome?: "success" | "error";
+  error?: Error;
 }) => {
-  const mutate = vi.fn((_settings: unknown, options: { onSuccess: () => void; onError: (error: Error) => void }) =>
-    outcome === "success" ? options.onSuccess() : options.onError(new Error("save failed")),
-  );
-  mockUseUpdateUISettings.mockReturnValue({ mutate, isPending });
-  return mutate;
+  const mutateAsync = vi.fn(async () => {
+    if (outcome === "error") {
+      throw error;
+    }
+    return { status: "success" };
+  });
+  mockUseUpdateUISettings.mockReturnValue({ mutateAsync, isPending: false });
+  return mutateAsync;
 };
 
 const saveButton = () => screen.getByRole("button", { name: "Save" });
@@ -81,84 +84,84 @@ describe("TeamAdminEditableFieldsSettings", () => {
     expect(screen.queryByRole("button", { name: "Save" })).not.toBeInTheDocument();
   });
 
-  it("renders one checkbox per supported field, checked for the saved ones, with Save disabled until something changes", () => {
+  it("renders a fieldset group with one checkbox per supported field and keeps Save enabled", () => {
     mockSettings(["max_budget", "tpm_limit"], ["tpm_limit"]);
     mockSave({});
 
     renderWithProviders(<TeamAdminEditableFieldsSettings />);
 
-    expect(screen.getByText("Team admin editable fields")).toBeInTheDocument();
+    expect(screen.getByRole("group", { name: "Team admin editable fields" })).toBeInTheDocument();
     expect(screen.getByText("1 field enabled")).toBeInTheDocument();
     expect(screen.getByText("Fields a team admin may change")).toBeInTheDocument();
     expect(screen.getByRole("checkbox", { name: MAX_BUDGET_LABEL })).not.toBeChecked();
     expect(screen.getByRole("checkbox", { name: TPM_LABEL })).toBeChecked();
-    expect(saveButton()).toBeDisabled();
+    expect(saveButton()).toBeEnabled();
   });
 
-  it("only saves a ticked field once Save is clicked", async () => {
+  it("only saves a ticked field once Save is clicked and shows inline Saved", async () => {
     mockSettings(["max_budget", "tpm_limit"], ["tpm_limit"]);
-    const mutate = mockSave({});
+    const mutateAsync = mockSave({});
 
     renderWithProviders(<TeamAdminEditableFieldsSettings />);
     fireEvent.click(screen.getByRole("checkbox", { name: MAX_BUDGET_LABEL }));
 
     expect(screen.getByRole("checkbox", { name: MAX_BUDGET_LABEL })).toBeChecked();
-    expect(mutate).not.toHaveBeenCalled();
+    expect(mutateAsync).not.toHaveBeenCalled();
 
     fireEvent.click(saveButton());
 
-    await waitFor(() => expect(toast.success).toHaveBeenCalledWith("Team admin editable fields updated successfully"));
-    expect(mutate).toHaveBeenCalledWith(
-      { team_admin_editable_team_fields: ["max_budget", "tpm_limit"] },
-      expect.anything(),
+    await waitFor(() =>
+      expect(mutateAsync).toHaveBeenCalledWith({
+        team_admin_editable_team_fields: ["max_budget", "tpm_limit"],
+      }),
     );
-    expect(saveButton()).toBeDisabled();
+    expect(await screen.findByText("Saved")).toBeInTheDocument();
+    expect(saveButton()).toBeEnabled();
   });
 
   it("saves the list without an unticked field", async () => {
     mockSettings(["max_budget", "tpm_limit"], ["max_budget", "tpm_limit"]);
-    const mutate = mockSave({});
+    const mutateAsync = mockSave({});
 
     renderWithProviders(<TeamAdminEditableFieldsSettings />);
     fireEvent.click(screen.getByRole("checkbox", { name: TPM_LABEL }));
     fireEvent.click(saveButton());
 
-    await waitFor(() => expect(mutate).toHaveBeenCalledTimes(1));
-    expect(mutate).toHaveBeenCalledWith({ team_admin_editable_team_fields: ["max_budget"] }, expect.anything());
+    await waitFor(() => expect(mutateAsync).toHaveBeenCalledTimes(1));
+    expect(mutateAsync).toHaveBeenCalledWith({ team_admin_editable_team_fields: ["max_budget"] });
   });
 
   it("offers the member defaults as named checkboxes and saves the ticked ones", async () => {
     mockSettings(["team_member_budget", "team_member_budget_duration", "tpm_limit"], []);
-    const mutate = mockSave({});
+    const mutateAsync = mockSave({});
 
     renderWithProviders(<TeamAdminEditableFieldsSettings />);
     fireEvent.click(screen.getByRole("checkbox", { name: "Member Default Budget (USD)" }));
     fireEvent.click(screen.getByRole("checkbox", { name: "Member Default Budget Duration" }));
     fireEvent.click(saveButton());
 
-    await waitFor(() => expect(mutate).toHaveBeenCalledTimes(1));
-    expect(mutate).toHaveBeenCalledWith(
-      { team_admin_editable_team_fields: ["team_member_budget", "team_member_budget_duration"] },
-      expect.anything(),
-    );
+    await waitFor(() => expect(mutateAsync).toHaveBeenCalledTimes(1));
+    expect(mutateAsync).toHaveBeenCalledWith({
+      team_admin_editable_team_fields: ["team_member_budget", "team_member_budget_duration"],
+    });
   });
 
   it("offers the soft budget as a named checkbox and saves it when ticked", async () => {
     mockSettings(["max_budget", "soft_budget"], []);
-    const mutate = mockSave({});
+    const mutateAsync = mockSave({});
 
     renderWithProviders(<TeamAdminEditableFieldsSettings />);
     fireEvent.click(screen.getByRole("checkbox", { name: "Soft Budget (USD)" }));
     fireEvent.click(saveButton());
 
-    await waitFor(() => expect(mutate).toHaveBeenCalledTimes(1));
-    expect(mutate).toHaveBeenCalledWith({ team_admin_editable_team_fields: ["soft_budget"] }, expect.anything());
+    await waitFor(() => expect(mutateAsync).toHaveBeenCalledTimes(1));
+    expect(mutateAsync).toHaveBeenCalledWith({ team_admin_editable_team_fields: ["soft_budget"] });
   });
 
   it("offers team metadata as a checkbox that explains which keys stay with proxy admins", async () => {
     const user = userEvent.setup();
     mockSettings(["max_budget", "metadata"], []);
-    const mutate = mockSave({});
+    const mutateAsync = mockSave({});
 
     renderWithProviders(<TeamAdminEditableFieldsSettings />);
     await user.hover(screen.getByRole("button", { name: "About editing team metadata" }));
@@ -168,23 +171,8 @@ describe("TeamAdminEditableFieldsSettings", () => {
     fireEvent.click(screen.getByRole("checkbox", { name: "Team Metadata" }));
     fireEvent.click(saveButton());
 
-    await waitFor(() => expect(mutate).toHaveBeenCalledTimes(1));
-    expect(mutate).toHaveBeenCalledWith({ team_admin_editable_team_fields: ["metadata"] }, expect.anything());
-  });
-
-  it("disables Save again when the draft is ticked back to the saved list", () => {
-    mockSettings(["tpm_limit"], []);
-    mockSave({});
-
-    renderWithProviders(<TeamAdminEditableFieldsSettings />);
-    fireEvent.click(screen.getByRole("checkbox", { name: TPM_LABEL }));
-
-    expect(saveButton()).toBeEnabled();
-
-    fireEvent.click(screen.getByRole("checkbox", { name: TPM_LABEL }));
-
-    expect(screen.getByRole("checkbox", { name: TPM_LABEL })).not.toBeChecked();
-    expect(saveButton()).toBeDisabled();
+    await waitFor(() => expect(mutateAsync).toHaveBeenCalledTimes(1));
+    expect(mutateAsync).toHaveBeenCalledWith({ team_admin_editable_team_fields: ["metadata"] });
   });
 
   it("treats a saved list in another order, or with fields this proxy dropped, as the same selection", () => {
@@ -194,38 +182,65 @@ describe("TeamAdminEditableFieldsSettings", () => {
     renderWithProviders(<TeamAdminEditableFieldsSettings />);
 
     expect(screen.getByText("2 fields enabled")).toBeInTheDocument();
-
-    fireEvent.click(screen.getByRole("checkbox", { name: TPM_LABEL }));
-    fireEvent.click(screen.getByRole("checkbox", { name: TPM_LABEL }));
-
-    expect(saveButton()).toBeDisabled();
   });
 
-  it("keeps the draft and shows the error when the save fails", async () => {
+  it("keeps the draft and shows an inline alert when the save fails", async () => {
     mockSettings(["tpm_limit"], []);
-    const mutate = mockSave({ outcome: "error" });
+    const mutateAsync = mockSave({
+      outcome: "error",
+      error: new ApiError("save failed", 500, { detail: "save failed" }),
+    });
 
     renderWithProviders(<TeamAdminEditableFieldsSettings />);
     fireEvent.click(screen.getByRole("checkbox", { name: TPM_LABEL }));
     fireEvent.click(saveButton());
 
-    await waitFor(() => expect(toast.fromError).toHaveBeenCalledTimes(1));
-    expect(mutate).toHaveBeenCalledTimes(1);
-    expect(toast.success).not.toHaveBeenCalled();
+    expect(await screen.findByRole("alert")).toHaveTextContent("save failed");
+    expect(mutateAsync).toHaveBeenCalledTimes(1);
     expect(screen.getByRole("checkbox", { name: TPM_LABEL })).toBeChecked();
     expect(saveButton()).toBeEnabled();
   });
 
-  it("blocks ticking and saving while a save is in flight", () => {
+  it("maps field errors onto the checkbox fieldset group", async () => {
     mockSettings(["tpm_limit"], []);
-    const mutate = mockSave({ isPending: true });
+    mockSave({
+      outcome: "error",
+      error: new ApiError("Validation error", 422, {
+        detail: [{ loc: ["body", "team_admin_editable_team_fields"], msg: "Unsupported editable field" }],
+      }),
+    });
 
     renderWithProviders(<TeamAdminEditableFieldsSettings />);
-    fireEvent.click(screen.getByRole("checkbox", { name: TPM_LABEL }));
+    fireEvent.click(saveButton());
 
-    expect(screen.getByRole("checkbox", { name: TPM_LABEL })).not.toBeChecked();
-    expect(screen.getByRole("button", { name: "Saving..." })).toBeDisabled();
-    expect(mutate).not.toHaveBeenCalled();
+    expect(await screen.findByText("Unsupported editable field")).toBeInTheDocument();
+    expect(screen.getByRole("group", { name: "Team admin editable fields" })).toHaveAttribute("aria-invalid", "true");
+  });
+
+  it("locks ticking and saving while a save is in flight and prevents duplicate submits", async () => {
+    mockSettings(["tpm_limit"], []);
+    let resolveSave!: (value: { status: string }) => void;
+    const mutateAsync = vi.fn(
+      () =>
+        new Promise<{ status: string }>((resolve) => {
+          resolveSave = resolve;
+        }),
+    );
+    mockUseUpdateUISettings.mockReturnValue({ mutateAsync, isPending: false });
+
+    renderWithProviders(<TeamAdminEditableFieldsSettings />);
+    const btn = saveButton();
+    fireEvent.click(btn);
+    fireEvent.click(btn);
+
+    const savingButton = await screen.findByRole("button", { name: "Saving..." });
+    expect(savingButton).toBeDisabled();
+    expect(savingButton).toHaveAttribute("aria-busy", "true");
+    expect(screen.getByRole("checkbox", { name: TPM_LABEL })).toHaveAttribute("aria-disabled", "true");
+    expect(mutateAsync).toHaveBeenCalledTimes(1);
+
+    resolveSave({ status: "success" });
+    expect(await screen.findByText("Saved")).toBeInTheDocument();
   });
 
   describe("raise_max_budget nested under max_budget", () => {
@@ -240,7 +255,6 @@ describe("TeamAdminEditableFieldsSettings", () => {
       expect(raiseMaxBudgetCheckbox()).toHaveAttribute("aria-disabled", "true");
       fireEvent.click(raiseMaxBudgetCheckbox());
       expect(raiseMaxBudgetCheckbox()).not.toBeChecked();
-      expect(saveButton()).toBeDisabled();
 
       fireEvent.click(maxBudgetCheckbox());
 
@@ -251,7 +265,7 @@ describe("TeamAdminEditableFieldsSettings", () => {
 
     it("saves Max Budget together with Raise in the proxy's field order", async () => {
       mockSettings(supported, []);
-      const mutate = mockSave({});
+      const mutateAsync = mockSave({});
 
       renderWithProviders(<TeamAdminEditableFieldsSettings />);
       fireEvent.click(maxBudgetCheckbox());
@@ -261,16 +275,15 @@ describe("TeamAdminEditableFieldsSettings", () => {
 
       fireEvent.click(saveButton());
 
-      await waitFor(() => expect(mutate).toHaveBeenCalledTimes(1));
-      expect(mutate).toHaveBeenCalledWith(
-        { team_admin_editable_team_fields: ["max_budget", "raise_max_budget"] },
-        expect.anything(),
-      );
+      await waitFor(() => expect(mutateAsync).toHaveBeenCalledTimes(1));
+      expect(mutateAsync).toHaveBeenCalledWith({
+        team_admin_editable_team_fields: ["max_budget", "raise_max_budget"],
+      });
     });
 
     it("drops Raise from the saved list when Max Budget is unticked", async () => {
       mockSettings(supported, ["tpm_limit", "max_budget", "raise_max_budget"]);
-      const mutate = mockSave({});
+      const mutateAsync = mockSave({});
 
       renderWithProviders(<TeamAdminEditableFieldsSettings />);
 
@@ -284,8 +297,8 @@ describe("TeamAdminEditableFieldsSettings", () => {
 
       fireEvent.click(saveButton());
 
-      await waitFor(() => expect(mutate).toHaveBeenCalledTimes(1));
-      expect(mutate).toHaveBeenCalledWith({ team_admin_editable_team_fields: ["tpm_limit"] }, expect.anything());
+      await waitFor(() => expect(mutateAsync).toHaveBeenCalledTimes(1));
+      expect(mutateAsync).toHaveBeenCalledWith({ team_admin_editable_team_fields: ["tpm_limit"] });
     });
 
     it("explains what Raise allows in a tooltip on its help icon, with a link to the docs", async () => {

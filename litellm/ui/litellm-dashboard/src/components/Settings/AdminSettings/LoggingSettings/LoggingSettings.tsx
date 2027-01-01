@@ -7,27 +7,53 @@ import {
   useProxyConfig,
 } from "@/app/(dashboard)/hooks/proxyConfig/useProxyConfig";
 import { useStoreRequestInSpendLogs } from "@/app/(dashboard)/hooks/storeRequestInSpendLogs/useStoreRequestInSpendLogs";
+import { applyServerErrors } from "@/lib/forms/applyServerErrors";
+import { useFormSubmitLock } from "@/lib/forms/useFormSubmitLock";
 import { useZodForm } from "@/lib/forms/useZodForm";
-import { toast } from "@/lib/toast";
 import { parseErrorMessage } from "@/components/shared/errorUtils";
 import { FieldGroup } from "@/components/ui/field";
+import { FormErrorAlert } from "@/components/shared/form/FormErrorAlert";
 import { FormField } from "@/components/shared/form/FormField";
-import { Button } from "@/components/ui/button";
+import { FormFooter } from "@/components/shared/form/FormFooter";
 import { Input } from "@/components/ui/input";
 import { InputGroup, InputGroupAddon, InputGroupInput } from "@/components/ui/input-group";
 import { Switch } from "@/components/ui/switch";
 import { Tooltip, TooltipContent, TooltipProvider, TooltipTrigger } from "@/components/ui/tooltip";
-import { UiLoadingSpinner } from "@/components/ui/ui-loading-spinner";
 import { Skeleton } from "@/components/ui/skeleton";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import { CircleHelp, Clock } from "lucide-react";
 import type { ParseKeys } from "i18next";
-import React, { useCallback, useMemo } from "react";
+import React, { useCallback, useEffect, useMemo, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { countDisplay, formToPayload, omittedFieldNames, storedValuesToForm } from "./mapper";
 import { loggingSettingsSchema, type LoggingSettingsFormValues } from "./schema";
 
 const STORE_PROMPTS_FIELD_NAME = "store_prompts_in_spend_logs";
+
+const SERVER_FIELD_MAP: Record<string, keyof LoggingSettingsFormValues> = {
+  [STORE_PROMPTS_FIELD_NAME]: STORE_PROMPTS_FIELD_NAME,
+  [GeneralSettingsFieldName.MAXIMUM_SPEND_LOGS_RETENTION_PERIOD]:
+    GeneralSettingsFieldName.MAXIMUM_SPEND_LOGS_RETENTION_PERIOD,
+  [GeneralSettingsFieldName.MAXIMUM_SPEND_LOGS_CLEANUP_BATCH_SIZE]:
+    GeneralSettingsFieldName.MAXIMUM_SPEND_LOGS_CLEANUP_BATCH_SIZE,
+  [GeneralSettingsFieldName.MAXIMUM_SPEND_LOGS_CLEANUP_MAX_BATCHES]:
+    GeneralSettingsFieldName.MAXIMUM_SPEND_LOGS_CLEANUP_MAX_BATCHES,
+  [GeneralSettingsFieldName.MAXIMUM_SPEND_LOGS_CLEANUP_RUN_BUDGET]:
+    GeneralSettingsFieldName.MAXIMUM_SPEND_LOGS_CLEANUP_RUN_BUDGET,
+  [GeneralSettingsFieldName.MAXIMUM_SPEND_LOGS_CLEANUP_BATCH_TIMEOUT]:
+    GeneralSettingsFieldName.MAXIMUM_SPEND_LOGS_CLEANUP_BATCH_TIMEOUT,
+  [`general_settings.${STORE_PROMPTS_FIELD_NAME}`]: STORE_PROMPTS_FIELD_NAME,
+  [`general_settings.${GeneralSettingsFieldName.MAXIMUM_SPEND_LOGS_RETENTION_PERIOD}`]:
+    GeneralSettingsFieldName.MAXIMUM_SPEND_LOGS_RETENTION_PERIOD,
+  [`general_settings.${GeneralSettingsFieldName.MAXIMUM_SPEND_LOGS_CLEANUP_BATCH_SIZE}`]:
+    GeneralSettingsFieldName.MAXIMUM_SPEND_LOGS_CLEANUP_BATCH_SIZE,
+  [`general_settings.${GeneralSettingsFieldName.MAXIMUM_SPEND_LOGS_CLEANUP_MAX_BATCHES}`]:
+    GeneralSettingsFieldName.MAXIMUM_SPEND_LOGS_CLEANUP_MAX_BATCHES,
+  [`general_settings.${GeneralSettingsFieldName.MAXIMUM_SPEND_LOGS_CLEANUP_RUN_BUDGET}`]:
+    GeneralSettingsFieldName.MAXIMUM_SPEND_LOGS_CLEANUP_RUN_BUDGET,
+  [`general_settings.${GeneralSettingsFieldName.MAXIMUM_SPEND_LOGS_CLEANUP_BATCH_TIMEOUT}`]:
+    GeneralSettingsFieldName.MAXIMUM_SPEND_LOGS_CLEANUP_BATCH_TIMEOUT,
+};
 
 interface OptionalField {
   readonly name: GeneralSettingsFieldName;
@@ -88,22 +114,45 @@ const labelWithHint = (label: string, hint: string): React.ReactNode => (
 interface LoggingSettingsFormProps {
   initialValues: LoggingSettingsFormValues;
   describeField: (name: string, fallback: string) => string;
-  isSaving: boolean;
-  onSubmit: (formValues: LoggingSettingsFormValues) => void;
+  onSubmit: (formValues: LoggingSettingsFormValues) => Promise<void>;
 }
 
-const LoggingSettingsForm: React.FC<LoggingSettingsFormProps> = ({
-  initialValues,
-  describeField,
-  isSaving,
-  onSubmit,
-}) => {
+const LoggingSettingsForm: React.FC<LoggingSettingsFormProps> = ({ initialValues, describeField, onSubmit }) => {
   const { t } = useTranslation();
-  const form = useZodForm(loggingSettingsSchema, { defaultValues: initialValues });
+  const form = useZodForm(loggingSettingsSchema, {
+    mode: "onTouched",
+    defaultValues: initialValues,
+  });
+  const [saved, setSaved] = useState(false);
+
+  useEffect(() => {
+    const subscription = form.watch((_values, { type }) => {
+      if (type === "change") {
+        setSaved(false);
+      }
+    });
+    return () => subscription.unsubscribe();
+  }, [form]);
+
+  const { isSubmitting, onSubmit: handleSubmit } = useFormSubmitLock(form, async (values) => {
+    setSaved(false);
+    form.clearErrors("root");
+    try {
+      await onSubmit(values);
+      setSaved(true);
+    } catch (error) {
+      applyServerErrors(error, form, {
+        fieldMap: SERVER_FIELD_MAP,
+        fallbackMessage: t("adminPanel.loggingSettings.toasts.saveFailed", {
+          error: parseErrorMessage(error),
+        }),
+      });
+    }
+  });
 
   return (
     <TooltipProvider>
-      <form onSubmit={form.handleSubmit(onSubmit)} noValidate>
+      <form onSubmit={handleSubmit} noValidate>
         <FieldGroup>
           <FormField
             control={form.control}
@@ -113,8 +162,16 @@ const LoggingSettingsForm: React.FC<LoggingSettingsFormProps> = ({
               describeField(STORE_PROMPTS_FIELD_NAME, t("adminPanel.loggingSettings.fields.storePrompts.hint")),
             )}
           >
-            {({ id, value, onChange, onBlur }) => (
-              <Switch id={id} checked={Boolean(value)} onCheckedChange={onChange} onBlur={onBlur} className="w-fit" />
+            {({ id, value, onChange, onBlur, "aria-invalid": ariaInvalid, "aria-describedby": ariaDescribedBy }) => (
+              <Switch
+                id={id}
+                checked={Boolean(value)}
+                onCheckedChange={onChange}
+                onBlur={onBlur}
+                aria-invalid={ariaInvalid}
+                aria-describedby={ariaDescribedBy}
+                className="w-fit"
+              />
             )}
           </FormField>
 
@@ -157,16 +214,15 @@ const LoggingSettingsForm: React.FC<LoggingSettingsFormProps> = ({
           ))}
         </FieldGroup>
 
-        <Button type="submit" className="mt-6" disabled={isSaving}>
-          {isSaving && (
-            <UiLoadingSpinner
-              role="img"
-              aria-label={t("adminPanel.loggingSettings.savingAriaLabel")}
-              className="size-4"
-            />
-          )}
-          {isSaving ? t("adminPanel.loggingSettings.saving") : t("adminPanel.loggingSettings.save")}
-        </Button>
+        <FormErrorAlert message={form.formState.errors.root?.serverError?.message} className="mt-4" />
+
+        <FormFooter
+          submitLabel={t("adminPanel.loggingSettings.save")}
+          submittingLabel={t("adminPanel.loggingSettings.saving")}
+          isSubmitting={isSubmitting}
+          savedMessage={saved ? t("adminPanel.loggingSettings.saved") : undefined}
+          className="mt-6"
+        />
       </form>
     </TooltipProvider>
   );
@@ -174,8 +230,8 @@ const LoggingSettingsForm: React.FC<LoggingSettingsFormProps> = ({
 
 const LoggingSettings: React.FC = () => {
   const { t } = useTranslation();
-  const { mutate, isPending } = useStoreRequestInSpendLogs();
-  const { mutate: deleteField, isPending: isDeletingField } = useDeleteProxyConfigField();
+  const { mutateAsync } = useStoreRequestInSpendLogs();
+  const { mutateAsync: deleteFieldAsync } = useDeleteProxyConfigField();
   const { data: proxyConfigData, isLoading: isLoadingConfig } = useProxyConfig(ConfigType.GENERAL_SETTINGS);
 
   const describeField = (name: string, fallback: string) =>
@@ -193,21 +249,6 @@ const LoggingSettings: React.FC = () => {
 
   const initialValues = useMemo(() => storedValuesToForm(storedValue), [storedValue]);
 
-  // Resolves to the field name when clearing it failed, or null when it worked.
-  const clearStoredField = (fieldName: GeneralSettingsFieldName) =>
-    new Promise<GeneralSettingsFieldName | null>((resolve) => {
-      let failed = false;
-      deleteField(
-        { config_type: ConfigType.GENERAL_SETTINGS, field_name: fieldName },
-        {
-          onError: () => {
-            failed = true;
-          },
-          onSettled: () => resolve(failed ? fieldName : null),
-        },
-      );
-    });
-
   // Clearing a field rewrites the whole stored general_settings object server
   // side, so these must run one at a time: in parallel the last write back wins
   // and silently restores the fields the earlier ones just cleared.
@@ -216,42 +257,36 @@ const LoggingSettings: React.FC = () => {
   ): Promise<readonly GeneralSettingsFieldName[]> => {
     const failed: GeneralSettingsFieldName[] = [];
     for (const fieldName of fieldNames) {
-      const failure = await clearStoredField(fieldName);
-      if (failure !== null) {
-        failed.push(failure);
+      try {
+        await deleteFieldAsync({
+          config_type: ConfigType.GENERAL_SETTINGS,
+          field_name: fieldName,
+        });
+      } catch {
+        failed.push(fieldName);
       }
     }
     return failed;
   };
 
-  const handleFormSubmit = (formValues: LoggingSettingsFormValues) => {
+  const handleFormSubmit = async (formValues: LoggingSettingsFormValues) => {
     const updateParams = formToPayload(formValues);
-    const submitUpdate = () =>
-      mutate(updateParams, {
-        onSuccess: () => toast.success(t("adminPanel.loggingSettings.toasts.updated")),
-        onError: (error) =>
-          toast.fromError(t("adminPanel.loggingSettings.toasts.saveFailed", { error: parseErrorMessage(error) })),
-      });
-
     const fieldsToClear = omittedFieldNames(
       updateParams,
       OPTIONAL_FIELDS.map((field) => field.name),
       isStored,
     );
-    if (fieldsToClear.length === 0) {
-      submitUpdate();
-      return;
-    }
 
-    void clearStoredFieldsInSequence(fieldsToClear).then((failed) => {
+    if (fieldsToClear.length > 0) {
+      const failed = await clearStoredFieldsInSequence(fieldsToClear);
       if (failed.length > 0) {
         // Reporting an unqualified success here would tell the admin a setting
         // was reset to its default while the old value is still in force.
-        toast.fromError(t("adminPanel.loggingSettings.toasts.clearFailed", { fields: failed.join(", ") }));
-        return;
+        throw new Error(t("adminPanel.loggingSettings.toasts.clearFailed", { fields: failed.join(", ") }));
       }
-      submitUpdate();
-    });
+    }
+
+    await mutateAsync(updateParams);
   };
 
   return (
@@ -275,7 +310,6 @@ const LoggingSettings: React.FC = () => {
             <LoggingSettingsForm
               initialValues={initialValues}
               describeField={describeField}
-              isSaving={isPending || isDeletingField}
               onSubmit={handleFormSubmit}
             />
           )}
