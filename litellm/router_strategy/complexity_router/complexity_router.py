@@ -4235,6 +4235,7 @@ class ComplexityRouter(CustomLogger):
                 ctx=self.ctx,
                 model_name=embedding_model,
                 score_threshold=self.config.match_threshold,
+                max_input_chars=self.config.embedding_max_input_chars,
             ),
             auto_sync="local",
             aggregation="max",
