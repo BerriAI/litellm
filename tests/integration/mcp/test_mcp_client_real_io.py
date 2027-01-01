@@ -1,8 +1,11 @@
 import asyncio
+import base64
 import json
 import sys
+import uuid
 from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import AbstractAsyncContextManager, asynccontextmanager
+from itertools import product
 from pathlib import Path
 from typing import Final, Literal
 from unittest.mock import AsyncMock, MagicMock
@@ -42,11 +45,71 @@ from litellm.mcp_client.client import (
     as_mcp_read_timeout,
 )
 from litellm.proxy.mcp_server.mcp_server_manager import MCPServerManager
-from litellm.types.mcp import MCPTransport
+from litellm.types.mcp import MCP_LEGACY_VERSIONS, MCPAuth, MCPTransport, MCPUpstreamProtocol
 from litellm.types.mcp_server.mcp_server_manager import MCPServer
 from tests._support.clock_loops import AutojumpClockLoop, ManualClockLoop
 
 _JSONRPC_MESSAGE_ADAPTER: Final = TypeAdapter(JSONRPCMessage)
+
+
+@pytest.mark.parametrize(
+    ("transport", "protocol"),
+    (*product(("http", "sse"), ("auto", *MCP_LEGACY_VERSIONS)), ("http", "2026-07-28")),
+)
+@pytest.mark.parametrize(
+    ("auth", "scheme"),
+    [
+        (MCPAuth.none, ""),
+        (MCPAuth.api_key, ""),
+        (MCPAuth.authorization, ""),
+        (MCPAuth.basic, "Basic"),
+        (MCPAuth.token, "token"),
+        (MCPAuth.bearer_token, "Bearer"),
+        (MCPAuth.oauth2, "Bearer"),
+        (MCPAuth.oauth2_token_exchange, "Bearer"),
+    ],
+)
+async def test_discovery_and_call_send_the_configured_credential(
+    transport: Literal["http", "sse"], protocol: MCPUpstreamProtocol, auth: MCPAuth, scheme: str
+) -> None:
+    from integration._support.mcp import mcp_peer
+
+    secret: Final = uuid.uuid4().hex
+    value: Final = f"user:{secret}" if auth == MCPAuth.basic else secret
+    encoded: Final = base64.b64encode(value.encode()).decode() if auth == MCPAuth.basic else value
+    header: Final = b"x-api-key" if auth == MCPAuth.api_key else b"authorization"
+    expected: Final = {} if auth == MCPAuth.none else {header: f"{scheme} {encoded}".strip().encode()}
+    with mcp_peer(transport) as peer:
+        client: Final = MCPClient(
+            peer.url,
+            transport_type=MCPTransport(transport),
+            protocol_version=protocol,
+            auth_type=auth,
+            auth_value=None if auth == MCPAuth.none else value,
+        )
+        tools: Final = await client.list_tools(raise_on_error=True)
+        assert sorted(tool.name for tool in tools) == ["add", "fail", "multiply"]
+        result: Final = await client.call_tool(
+            CallToolRequestParams(name="add", arguments={"a": 3, "b": 4}), raise_on_error=True
+        )
+        assert isinstance(result, CallToolResult) and not result.is_error
+        assert [part.text for part in result.content] == ["7"]
+        observed: Final = peer.drain()
+        methods: Final = [item["body"]["method"] for item in observed]
+        if protocol == "2026-07-28":
+            assert "server/discover" in methods and "initialize" not in methods
+        else:
+            versions: Final = {
+                item["body"]["params"]["protocolVersion"] for item in observed if item["body"]["method"] == "initialize"
+            }
+            assert versions
+            if protocol != "auto":
+                assert versions == {protocol}
+        assert "tools/list" in methods
+        assert methods.count("tools/call") == 1
+        for item in observed:
+            headers = item["headers"]
+            assert {key: headers[key] for key in (b"authorization", b"x-api-key") if key in headers} == expected
 
 
 class _MockTransportClient(MCPClient):
