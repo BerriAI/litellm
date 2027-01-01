@@ -4,6 +4,7 @@ Handler for transforming /chat/completions api requests to litellm.responses req
 
 import hashlib
 import json
+import mimetypes
 from collections.abc import AsyncIterator, Callable, Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from itertools import accumulate, chain, count
@@ -1305,6 +1306,46 @@ def _input_file_from_file_value(file_value: object) -> dict[str, object]:
     }
 
 
+def _base64_block_data_url(item: Mapping[str, object], default_mime_type: str) -> str | None:
+    if item.get("source_type") != "base64":
+        return None
+    data: Final = item.get("data")
+    if not isinstance(data, str) or not data:
+        verbose_logger.warning("Responses bridge: base64 content block without data, sending it unconverted")
+        return None
+    if data.startswith("data:"):
+        return data
+    mime_type: Final = item.get("mime_type")
+    media_type: Final = item.get("media_type")
+    resolved_mime_type: Final = (
+        mime_type
+        if isinstance(mime_type, str) and mime_type
+        else media_type
+        if isinstance(media_type, str) and media_type
+        else default_mime_type
+    )
+    return f"data:{resolved_mime_type};base64,{data}"
+
+
+def _input_file_from_base64_block(item: Mapping[str, object]) -> dict[str, object] | None:
+    file_data: Final = _base64_block_data_url(item, "application/pdf")
+    if file_data is None:
+        return None
+    filename: Final = item.get("filename")
+    title: Final = item.get("title")
+    mime_type: Final = item.get("mime_type")
+    extension: Final = mimetypes.guess_extension(mime_type) if isinstance(mime_type, str) else None
+    return {
+        "type": "input_file",
+        "filename": filename
+        if isinstance(filename, str) and filename
+        else title
+        if isinstance(title, str) and title
+        else f"document{extension or '.pdf'}",
+        "file_data": file_data,
+    }
+
+
 def _incomplete_reason_from_response_payload(response_payload: object) -> str | None:
     if not isinstance(response_payload, Mapping):
         return None
@@ -2576,7 +2617,7 @@ class LiteLLMResponsesTransformationHandler(CompletionTransformationBridge):
         elif isinstance(content, list):
             result = []
             for i, item in enumerate(content):
-                verbose_logger.debug("Chat provider: Processing content item %s: %s = %s", i, type(item), item)
+                verbose_logger.debug("Chat provider: Processing content item %s: %s", i, type(item))
                 if isinstance(item, str):
                     converted = self._convert_content_str_to_input_text(item, role)
                     result.append(converted)
@@ -2627,12 +2668,18 @@ class LiteLLMResponsesTransformationHandler(CompletionTransformationBridge):
                         # Try to map other types to responses API format
                         item_type = original_type or "input_text"
                         if item_type == "image":
-                            converted = {"type": "input_image", **item}
+                            image_data_url: Final = _base64_block_data_url(item, "image/png")
+                            converted = (
+                                {"type": "input_image", "image_url": image_data_url}
+                                if image_data_url is not None
+                                else {**item, "type": "input_image"}
+                            )
                             result.append(converted)
-                            verbose_logger.debug("Chat provider:   image -> %s", converted)
+                            verbose_logger.debug("Chat provider:   image -> %s", list(converted))
                         elif item_type == "file":
                             converted = with_prompt_cache_breakpoint(
-                                _input_file_from_file_value(
+                                _input_file_from_base64_block(item)
+                                or _input_file_from_file_value(
                                     cast("ChatCompletionFileObject", item).get("file"),  # cast-ok: type tag checked
                                 ),
                                 _bridged_prompt_cache_breakpoint(
@@ -2640,7 +2687,7 @@ class LiteLLMResponsesTransformationHandler(CompletionTransformationBridge):
                                 ),
                             )
                             result.append(converted)
-                            verbose_logger.debug("Chat provider:   file -> %s", converted)
+                            verbose_logger.debug("Chat provider:   file -> %s", list(converted))
                         elif item_type == "tool_reference":
                             verbose_logger.debug(
                                 "Chat provider:   tool_reference has no responses API equivalent; skipped"
