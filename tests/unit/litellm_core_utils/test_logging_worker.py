@@ -8,12 +8,16 @@ import gc
 import io
 import logging
 import weakref
+from collections.abc import Callable, Iterator
+from types import SimpleNamespace
 from typing import Final
 from unittest.mock import AsyncMock, Mock, patch
 
 import pytest
+from prometheus_client import REGISTRY, CollectorRegistry, Histogram
 
 from litellm.constants import LOGGING_WORKER_AGGRESSIVE_CLEAR_COOLDOWN_SECONDS, MAX_ITERATIONS_TO_CLEAR_QUEUE
+from litellm.litellm_core_utils import callback_timing, logging_worker
 from litellm.litellm_core_utils.logging_worker import LoggingWorker
 
 
@@ -72,6 +76,52 @@ def test_exit_flush_bounds_optional_work_and_restores_callers_budget() -> None:
     assert optional_callback_budget(3.0) == 3.0
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("enabled", (True, False))
+@pytest.mark.parametrize("discard", (True, False))
+async def test_dispatch_wait_counts_only_dispatched_tasks(
+    monkeypatch: pytest.MonkeyPatch, enabled: bool, discard: bool
+) -> None:
+    registry: Final = CollectorRegistry()
+    histogram: Final = Histogram("worker_dispatch_test_seconds", "Dispatch wait", registry=registry)
+    monkeypatch.setattr(callback_timing, "_load_dispatch_wait_histogram", lambda: histogram)
+    monkeypatch.setattr(logging_worker, "logging_worker_dispatch_timing_enabled", lambda: enabled)
+    clock: Final = SimpleNamespace(now=10.0)
+    monkeypatch.setattr(logging_worker, "monotonic", lambda: clock.now)
+
+    worker: Final = LoggingWorker(concurrency=1)
+    occupied: Final = asyncio.Event()
+    release: Final = asyncio.Event()
+    delivered: Final = asyncio.Event()
+
+    async def hold_slot() -> None:
+        occupied.set()
+        await release.wait()
+
+    async def deliver() -> None:
+        delivered.set()
+
+    try:
+        worker.ensure_initialized_and_enqueue(hold_slot())
+        await asyncio.wait_for(occupied.wait(), timeout=2)
+        worker.ensure_initialized_and_enqueue(deliver())
+        assert registry.get_sample_value("worker_dispatch_test_seconds_count") == int(enabled)
+
+        clock.now = 10.25
+        if discard:
+            await worker.stop(discard_pending=True)
+        else:
+            release.set()
+            await asyncio.wait_for(worker.flush(), timeout=2)
+
+        assert delivered.is_set() is not discard
+        assert registry.get_sample_value("worker_dispatch_test_seconds_count") == int(enabled) * (1 if discard else 2)
+        assert registry.get_sample_value("worker_dispatch_test_seconds_sum") == (0.25 if enabled and not discard else 0)
+    finally:
+        release.set()
+        await worker.stop(discard_pending=True)
+
+
 class _RecordCollector(logging.Handler):
     """Captures emitted log records so a test can assert on real logging output
     (level, message args, traceback) instead of patching the logger object."""
@@ -86,7 +136,9 @@ class _RecordCollector(logging.Handler):
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("running", [False, True])
-async def test_stop_discards_waiting_callbacks_without_executing_them(running: bool) -> None:
+async def test_stop_discards_waiting_callbacks_without_executing_them(
+    running: bool, dispatch_count: Callable[[], float]
+) -> None:
     worker: Final = LoggingWorker(concurrency=1)
     started: Final = asyncio.Event()
     cancelled: Final = asyncio.Event()
@@ -111,6 +163,7 @@ async def test_stop_discards_waiting_callbacks_without_executing_them(running: b
     await worker.stop(discard_pending=True)
     assert not executed.is_set()
     assert cancelled.is_set() == running
+    assert dispatch_count() == int(running)
     assert worker._queue is not None
     assert worker._queue.empty()
     await asyncio.wait_for(worker._queue.join(), timeout=1)
@@ -331,9 +384,23 @@ async def test_overflow_callback_does_not_undercount_the_unfinished_queue() -> N
     await worker.stop()
 
 
+@pytest.fixture
+def dispatch_count(monkeypatch: pytest.MonkeyPatch) -> Iterator[Callable[[], float]]:
+    monkeypatch.setenv("LITELLM_LOGGING_WORKER_DISPATCH_TIMING_METRICS", "true")
+    callback_timing.logging_worker_dispatch_timing_enabled.cache_clear()
+    metric: Final = "litellm_logging_worker_dispatch_wait_seconds_count"
+    before: Final = REGISTRY.get_sample_value(metric) or 0
+    try:
+        yield lambda: (REGISTRY.get_sample_value(metric) or 0) - before
+    finally:
+        callback_timing.logging_worker_dispatch_timing_enabled.cache_clear()
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize("queue_size", (1, 2))
-async def test_flush_waits_for_delayed_overflow_and_preserves_callback_context(queue_size: int) -> None:
+async def test_flush_waits_for_delayed_overflow_and_preserves_callback_context(
+    queue_size: int, dispatch_count: Callable[[], float]
+) -> None:
     retry_started: Final = asyncio.Event()
     release_retry: Final = asyncio.Event()
     completed: Final[asyncio.Queue[tuple[int, str]]] = asyncio.Queue()
@@ -361,8 +428,10 @@ async def test_flush_waits_for_delayed_overflow_and_preserves_callback_context(q
         await asyncio.sleep(0)
         assert not flushing.done(), "Queue completion must not hide delayed overflow callbacks"
         assert worker.pending_count > 0
+        assert dispatch_count() == completed.qsize()
         release_retry.set()
         await asyncio.wait_for(flushing, timeout=2)
+        assert dispatch_count() == 4
         assert sorted(completed.get_nowait() for _ in range(completed.qsize())) == [
             (index, "request") for index in range(4)
         ]
@@ -590,7 +659,7 @@ class TestLoggingWorker:
         assert processed == ["ran"]
         assert worker._queue.empty()
 
-    def test_loop_change_revives_dequeued_coroutine_on_new_loop(self):
+    def test_loop_change_revives_dequeued_coroutine_on_new_loop(self, dispatch_count: Callable[[], float]):
         """
         A callback dequeued but never started before its loop closed must run on the
         next event loop's worker instead of staying stranded until process exit.
@@ -615,6 +684,7 @@ class TestLoggingWorker:
         asyncio.run(second_script())
 
         assert sorted(fired) == ["first", "second"]
+        assert dispatch_count() == 2
 
     def test_callback_finishing_after_loop_change_settles_only_its_own_queue(self):
         worker = LoggingWorker(timeout=1.0, max_queue_size=10, concurrency=1)
