@@ -70,6 +70,14 @@ describe("provider_info_helpers", () => {
     expect(getProviderModels("WANDB", BUNDLED_MODEL_MAP)).not.toContain(placeholder);
   });
 
+  it("resolves Silk Compute metadata and suggests a model the cost map lists", () => {
+    const metadata = PROVIDER_CREATE_FIELDS.find((provider) => provider.provider === "SILKCOMPUTE");
+    expect(provider_map.SILKCOMPUTE).toBe(metadata?.litellm_provider);
+    expect(getProviderLogoAndName("silkcompute").displayName).toBe(metadata?.provider_display_name);
+    expect(getPlaceholder("SILKCOMPUTE")).toBe(metadata?.default_model_placeholder);
+    expect(getProviderModels("SILKCOMPUTE", BUNDLED_MODEL_MAP)).toContain(getPlaceholder("SILKCOMPUTE"));
+  });
+
   it("resolves BigModel metadata, name, logo and model placeholder", () => {
     const metadata = PROVIDER_CREATE_FIELDS.find((provider) => provider.provider === "BIGMODEL");
     expect(provider_map.BIGMODEL).toBe(metadata?.litellm_provider);
@@ -323,6 +331,7 @@ describe("provider_info_helpers", () => {
         Providers.PG_VECTOR,
         Providers.PREDIBASE,
         Providers.Sail,
+        Providers.SILKCOMPUTE,
         Providers.StreamLake,
         Providers.WANDB,
         Providers.ZAI,

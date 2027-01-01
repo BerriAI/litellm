@@ -306,6 +306,21 @@
       "starts_background_runs": true
     }
   },
+  "silkcompute": {
+    "base_url": "https://api.silkcompute.com/v1",
+    "api_key_env": ["SILKCOMPUTE_API_KEY", "SILK_API_KEY"],
+    "api_base_env": "SILKCOMPUTE_API_BASE",
+    "provider_info": {
+      "supports_function_calling": true,
+      "supports_reasoning": true,
+      "supports_adaptive_thinking": true,
+      "supports_legacy_thinking": true
+    },
+    "special_handling": {
+      "rejects_native_responses_websocket": true
+    },
+    "supported_endpoints": ["/v1/chat/completions", "/v1/completions", "/v1/responses", "/v1/messages"]
+  },
   "reka": {
     "base_url": "https://api.reka.ai/v1",
     "api_key_env": "REKA_API_KEY",

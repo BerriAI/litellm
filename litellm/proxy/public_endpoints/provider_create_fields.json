@@ -4159,6 +4159,34 @@
     "default_model_placeholder": "sarvam/sarvam-105b"
   },
   {
+    "provider": "SILKCOMPUTE",
+    "provider_display_name": "Silk Compute",
+    "litellm_provider": "silkcompute",
+    "credential_fields": [
+      {
+        "key": "api_base",
+        "label": "API Base",
+        "placeholder": "https://api.silkcompute.com/v1",
+        "tooltip": null,
+        "required": false,
+        "field_type": "text",
+        "options": null,
+        "default_value": null
+      },
+      {
+        "key": "api_key",
+        "label": "API Key",
+        "placeholder": null,
+        "tooltip": null,
+        "required": true,
+        "field_type": "password",
+        "options": null,
+        "default_value": null
+      }
+    ],
+    "default_model_placeholder": "silkcompute/kimi-k3.1-pro-uncensored"
+  },
+  {
     "provider": "SCX_AI",
     "provider_display_name": "SCX.ai",
     "litellm_provider": "scx-ai",
