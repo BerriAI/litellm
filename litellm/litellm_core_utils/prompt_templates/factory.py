@@ -3571,10 +3571,29 @@ def _tool_call_survives_conversion(tool_call: object) -> bool:
             return True
 
 
-def _carries_non_text_content(message: AllMessageValues) -> bool:
+def _replays_a_server_tool_call(messages: Sequence[AllMessageValues], index: int) -> bool:
+    """
+    Whether any server call of this message goes back: one that ran, or an unrun one that ``_paused_turn_replay``
+    keeps because the message is the last one or its continuation answers it.
+    """
+    own_ids: Final = _server_tool_call_ids(messages[index])
+    if not own_ids or index == len(messages) - 1:
+        return bool(own_ids)
+    provider_specific_fields: Final = as_str_mapping(message_field(messages[index], "provider_specific_fields")) or {}
+    ran_ids: Final = _server_tool_result_ids(
+        (
+            *_str_mappings_in(provider_specific_fields.get("web_search_results")),
+            *_str_mappings_in(provider_specific_fields.get("tool_results")),
+        )
+    )
+    continued_ids: Final = _server_tool_calls_answered_by_the_continuation(messages, index, _callers_tool_use_id)
+    return not own_ids.isdisjoint(ran_ids | continued_ids)
+
+
+def _carries_non_text_content(message: AllMessageValues, *, replays_a_server_tool_call: bool) -> bool:
     if any(_tool_call_survives_conversion(tool_call) for tool_call in parts_of(message_field(message, "tool_calls"))):
         return True
-    if _server_tool_call_ids(message):
+    if replays_a_server_tool_call:
         return True
     content: Final = message_field(message, "content")
     blocks: Final = parts_of(content)
@@ -3589,6 +3608,8 @@ def _with_content(message: AllMessageValues, content: object, action: str) -> Al
 
 def _sanitize_empty_text_content(
     message: AllMessageValues,
+    *,
+    replays_a_server_tool_call: bool,
 ) -> AllMessageValues:
     """
     Case C: Sanitize empty text content
@@ -3612,7 +3633,9 @@ def _sanitize_empty_text_content(
         return message
 
     content: Final = message_field(message, "content")
-    drop_empty_text: Final = message_field(message, "role") == "assistant" and _carries_non_text_content(message)
+    drop_empty_text: Final = message_field(message, "role") == "assistant" and _carries_non_text_content(
+        message, replays_a_server_tool_call=replays_a_server_tool_call
+    )
 
     if isinstance(content, str):
         if drop_empty_text:
@@ -3901,7 +3924,9 @@ def _pair_tool_calls_with_results(
         current_message = messages[i]
 
         # Case C: Sanitize empty text content
-        current_message = _sanitize_empty_text_content(current_message)
+        current_message = _sanitize_empty_text_content(
+            current_message, replays_a_server_tool_call=_replays_a_server_tool_call(messages, i)
+        )
 
         # Case A: Check if assistant message has tool_calls without following tool results
         if current_message.get("role") == "assistant" and not (keeps_trailing_tool_calls and i == len(messages) - 1):
@@ -4340,7 +4365,10 @@ def anthropic_messages_pt(
     # request will always 400 otherwise. The richer tool-call sanitization
     # (Cases A/B/D in `sanitize_messages_for_tool_calling`) remains gated on
     # `modify_params` because it actually mutates conversation structure.
-    messages = [_sanitize_empty_text_content(m) for m in messages]
+    messages = [
+        _sanitize_empty_text_content(message, replays_a_server_tool_call=_replays_a_server_tool_call(messages, index))
+        for index, message in enumerate(messages)
+    ]
     replaced_server_tool_answers: Final = server_tool_answers_replaced_by_their_result(messages)
     client_answered_tool_ids: Final = _tool_call_ids_in_tool_messages(messages) - replaced_server_tool_answers
     rename_tool_use_id: Final = sanitize_anthropic_tool_use_id if rewrites_tool_use_ids else _callers_tool_use_id

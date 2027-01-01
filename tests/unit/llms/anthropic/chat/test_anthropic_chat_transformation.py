@@ -12522,6 +12522,43 @@ def test_a_new_message_after_a_paused_search_turn_keeps_its_blocks_in_order_with
     }
 
 
+def _streamed_pause_before_any_text() -> dict:
+    return {**_paused_search_message_as_returned((_PENDING_SEARCH,)), "content": ""}
+
+
+def test_a_new_message_after_a_streamed_pause_before_any_text_keeps_the_assistant_turn(local_model_cost_map):
+    request: Final = _chat_request(
+        AnthropicConfig(),
+        UNFLAGGED_CLAUDE,
+        [
+            {"role": "user", "content": "Find sister cities."},
+            _streamed_pause_before_any_text(),
+            {"role": "user", "content": "Stop there."},
+        ],
+    )
+
+    assert [message["role"] for message in request["messages"]] == ["user", "assistant", "user"]
+    assert "server_tool_use" not in json.dumps(request["messages"])
+
+
+def test_a_system_message_before_a_streamed_pause_before_any_text_stays_in_front_of_an_assistant_turn(
+    local_model_cost_map,
+):
+    request: Final = _chat_request(
+        AnthropicConfig(),
+        FLAGGED_CLAUDE,
+        [
+            {"role": "user", "content": "Find sister cities."},
+            {"role": "system", "content": "Answer briefly."},
+            _streamed_pause_before_any_text(),
+            {"role": "user", "content": "Stop there."},
+        ],
+    )
+
+    roles: Final = [message["role"] for message in request["messages"]]
+    assert all(following == "assistant" for role, following in itertools.pairwise(roles) if role == "system")
+
+
 @_PAUSED_SEARCH_TURNS
 def test_a_question_after_a_resumed_search_turn_sends_back_both_replies_as_claude_wrote_them(
     local_model_cost_map, paused_blocks: tuple[dict, ...]

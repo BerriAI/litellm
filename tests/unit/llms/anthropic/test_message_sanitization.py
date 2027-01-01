@@ -449,7 +449,7 @@ class TestMessageSanitization:
             ],
         }
 
-        sanitized = _sanitize_empty_text_content(message)
+        sanitized = _sanitize_empty_text_content(message, replays_a_server_tool_call=False)
 
         assert [b["type"] for b in sanitized["content"]] == ["thinking"]
         assert PLACEHOLDER not in json.dumps(sanitized)
