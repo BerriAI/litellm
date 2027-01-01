@@ -117,7 +117,7 @@ _RESPONSES_CALL_TYPES: Final = frozenset({"responses", "aresponses", "get_respon
 _INFERRED_CALL_TYPES: Final = frozenset({"completion", "acompletion"})
 
 
-def _is_responses_call(call_type: str | None, completion_response: object) -> bool:
+def is_responses_call(call_type: str | None, completion_response: object) -> bool:
     """`completion_cost` reads a call type the caller left out as a completion, so a Responses API response
     priced that way still counts."""
     return call_type in _RESPONSES_CALL_TYPES or (
@@ -133,7 +133,7 @@ def requested_completion_window(
     provider's response does not report back. Only a call the provider ran in the background has one."""
     if (
         not optional_params
-        or not _is_responses_call(call_type, completion_response)
+        or not is_responses_call(call_type, completion_response)
         or not requests_background(optional_params)
     ):
         return None
