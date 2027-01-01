@@ -372,6 +372,7 @@ export interface CredentialItem {
     description?: string;
     required?: boolean;
     claude_subscription_expires_at?: string;
+    claude_subscription_model_ids?: readonly string[];
   };
 }
 

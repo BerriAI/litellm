@@ -1,5 +1,6 @@
 import type { MountedFormValues } from "../common_components/MountedFormField";
 import type { CredentialItem } from "../networking";
+import { newSetupTokenInfo } from "./claude_subscription";
 
 interface CredentialFormAdapter {
   getFieldValue: (field: string) => unknown;
@@ -33,17 +34,26 @@ export type CredentialSubmission = {
   readonly credential_values: Record<string, unknown>;
 };
 
-export const buildCredential = (submission: CredentialSubmission, credentialValues: Record<string, unknown>) => ({
+export const buildCredential = (
+  submission: CredentialSubmission,
+  credentialValues: Record<string, unknown>,
+  extraInfo: Partial<CredentialItem["credential_info"]> = {},
+) => ({
   credential_name: submission.credential_name,
   ...(submission.display_name !== undefined ? { display_name: submission.display_name } : {}),
   credential_values: credentialValues,
   credential_info: {
     custom_llm_provider: submission.custom_llm_provider,
+    ...extraInfo,
   },
 });
 
-export const buildNewCredential = (submission: CredentialSubmission) =>
-  buildCredential({ ...submission, credential_name: submission.credential_name.trim() }, submission.credential_values);
+export const buildNewCredential = (submission: CredentialSubmission, now: Date = new Date()) =>
+  buildCredential(
+    { ...submission, credential_name: submission.credential_name.trim() },
+    submission.credential_values,
+    newSetupTokenInfo(submission.credential_values, now),
+  );
 
 export const displayNameChange = (
   value: unknown,

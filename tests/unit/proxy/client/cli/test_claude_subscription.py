@@ -1,4 +1,5 @@
 import json
+import re
 from collections.abc import Callable
 from datetime import datetime, timedelta, timezone
 from typing import Final
@@ -516,6 +517,32 @@ def test_disconnect_removes_a_model_this_worker_does_not_list_yet_and_skips_one_
         {"id": "unlisted"},
         "/credentials/work",
     ]
+
+
+@responses.activate
+def test_disconnect_leaves_a_recorded_model_that_no_longer_uses_the_credential() -> None:
+    credential: Final = {
+        **_credential("work"),
+        "credential_info": {"claude_subscription_model_ids": ["1", "2", "3"]},
+    }
+    _proxy((credential,), (_model("a", "work", "1"), _model("a", "home", "2"), _model("a", None, "3")))
+    responses.post(f"{PROXY}/model/delete", json={})
+    responses.delete(f"{PROXY}/credentials/work", json={"success": True})
+
+    disconnect_subscription(_gateway(), "work")
+
+    assert [body or path for _, path, body in _writes()] == [{"id": "1"}, "/credentials/work"]
+
+
+@responses.activate
+def test_disconnect_deletes_nothing_when_a_config_file_model_uses_the_credential() -> None:
+    in_config_file: Final = {**_model("config-haiku", "work", "2"), "model_info": {"id": "2", "db_model": False}}
+    _proxy((_credential("work"),), (_model("a", "work", "1"), in_config_file))
+
+    with pytest.raises(click.ClickException, match=re.escape("models in config.yaml use it: config-haiku")):
+        disconnect_subscription(_gateway(), "work")
+
+    assert _writes() == ()
 
 
 @responses.activate

@@ -84,6 +84,7 @@ class _ModelInfo(BaseModel):
     model_config = ConfigDict(frozen=True)
 
     id: str | None = None
+    db_model: bool | None = None
 
 
 class _Model(BaseModel):
@@ -336,12 +337,25 @@ def reconnect_subscription(gateway: Gateway, setup: SetupToken, name: str, *, pa
 def disconnect_subscription(gateway: Gateway, name: str) -> None:
     credential: Final = _require_subscription(gateway, name)
     try:
-        listed: Final = frozenset(
-            deployment.model_info.id
-            for deployment in gateway.deployments()
-            if deployment.litellm_params.litellm_credential_name == name and deployment.model_info.id
+        deployments: Final = gateway.deployments()
+        using: Final = tuple(
+            deployment for deployment in deployments if deployment.litellm_params.litellm_credential_name == name
         )
-        for model_id in sorted(listed | credential.model_ids):
+        in_config_file: Final = sorted(
+            {deployment.model_name for deployment in using if deployment.model_info.db_model is False}
+        )
+        if in_config_file:
+            raise click.ClickException(
+                f"{name} was not disconnected because models in config.yaml use it: {', '.join(in_config_file)}. "
+                "Remove them from config.yaml, restart the proxy, and disconnect again."
+            )
+        used_elsewhere: Final = frozenset(
+            deployment.model_info.id
+            for deployment in deployments
+            if deployment.litellm_params.litellm_credential_name != name
+        )
+        listed: Final = frozenset(deployment.model_info.id for deployment in using if deployment.model_info.id)
+        for model_id in sorted(listed | (credential.model_ids - used_elsewhere)):
             _delete_model(gateway, model_id)
         gateway.credentials.delete(name)
     except _API_ERRORS as error:

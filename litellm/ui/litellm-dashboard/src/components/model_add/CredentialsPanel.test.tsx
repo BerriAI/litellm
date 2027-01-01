@@ -26,7 +26,6 @@ vi.mock("@/components/networking", async (importOriginal) => {
     ...actual,
     credentialCreateCall: vi.fn(),
     credentialUpdateCall: vi.fn(),
-    credentialDeleteCall: vi.fn(),
   };
 });
 
