@@ -43,8 +43,23 @@ def get_service_tier_timeout(
     litellm_params: _DeploymentParams,
     key: Literal["timeout_by_service_tier", "stream_timeout_by_service_tier"],
 ) -> float | None:
-    """Return the deployment's ``key`` timeout for the request's ``service_tier``, else ``None``."""
+    """Return the deployment's ``key`` timeout for the request's ``service_tier``, else ``None``.
+
+    Tier names are matched without regard to case or surrounding whitespace, on both
+    the request side and the configured keys, since providers that accept a tier at
+    all do not all demand one spelling of it. An exact key still wins over a key that
+    only matches after that normalization.
+    """
     if not isinstance(service_tier, str):
         return None
     timeouts: Final = _TIMEOUTS_BY_SERVICE_TIER.validate_python(litellm_params.get(key))
-    return None if timeouts is None else timeouts.get(service_tier)
+    if timeouts is None:
+        return None
+    exact: Final = timeouts.get(service_tier)
+    if exact is not None:
+        return exact
+    normalized_tier: Final = service_tier.strip().lower()
+    return next(
+        (timeout for tier, timeout in timeouts.items() if tier.strip().lower() == normalized_tier),
+        None,
+    )
