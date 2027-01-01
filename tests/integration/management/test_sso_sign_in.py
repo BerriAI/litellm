@@ -202,6 +202,30 @@ def test_a_first_sso_sign_in_creates_the_user_with_the_default_role(
         ]
 
 
+def test_experimental_sso_admin_session_reports_the_saved_email_over_the_alias(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    subject: Final = f"sso-opaque-{uuid.uuid4().hex}"
+    monkeypatch.setenv(OWNED_STATE_VARIABLE, OwnedState.PRIVATE.value)
+    monkeypatch.setenv("EXPERIMENTAL_UI_LOGIN", "True")
+    with _sso_gateway(tmp_path, {}) as gateway, contextlib.ExitStack() as cleanups:
+        cleanups.callback(_delete_user, gateway, subject)
+        _dashboard_session(gateway, subject)
+        gateway.post("/user/update", {"user_id": subject, "user_role": "proxy_admin", "user_alias": subject})
+        session: Final = _dashboard_session(gateway, subject)
+        assert session["user_role"] == "proxy_admin"
+
+        current_user: Final = gateway.request("GET", "/management/v1/users/me", key=string_value(session["key"]))
+
+        assert current_user.status_code == 200, current_user.text
+        assert current_user.json() == {
+            "user_id": subject,
+            "user_role": "proxy_admin",
+            "user_email": f"{subject}@example.com",
+            "user_alias": subject,
+        }
+
+
 def test_generic_sso_links_a_verified_private_email_to_the_existing_local_account(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

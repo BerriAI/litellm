@@ -43,7 +43,7 @@ test.describe("App settings and access forms", () => {
 
   const grantees = [
     { name: "Team", option: "E2E Forms App e2e-app-forms-team", method: "POST", endpoint: "/team/update", identity: { team_id: "e2e-app-forms-team" } },
-    { name: "User", option: "E2E Forms Grantee (e2e-app-forms-user)", method: "POST", endpoint: "/user/update", identity: { user_id: "e2e-app-forms-user" } },
+    { name: "User", option: "E2E Forms Grantee (e2e-app-forms-user) app-forms-grantee@test.local", method: "POST", endpoint: "/user/update", identity: { user_id: "e2e-app-forms-user" } },
     { name: "Organization", option: "E2E Forms Organization e2e-app-forms-org", method: "PATCH", endpoint: "/organization/update", identity: { organization_id: "e2e-app-forms-org" } },
   ] as const;
 
