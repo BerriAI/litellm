@@ -286,13 +286,36 @@ def _web_search_tool_types(tools: object) -> frozenset[str]:
     )
 
 
+def _tools_the_provider_is_sent(kwargs: Mapping[str, object]) -> Sequence[object]:
+    from litellm.utils import ProviderConfigManager
+
+    tools: Final = _as_tool_sequence(kwargs.get("tools")) or ()
+    model: Final = kwargs.get("model")
+    if not isinstance(model, str):
+        return tools
+    named_provider: Final = kwargs.get("custom_llm_provider")
+    api_base: Final = kwargs.get("api_base")
+    try:
+        provider_model, provider, _, _ = litellm.get_llm_provider(
+            model=model,
+            custom_llm_provider=named_provider if isinstance(named_provider, str) else None,
+            api_base=api_base if isinstance(api_base, str) else None,
+        )
+    except litellm.BadRequestError:
+        return tools
+    config: Final = ProviderConfigManager.get_provider_responses_api_config(provider=provider, model=provider_model)
+    return tools if config is None else config.tools_sent_to_provider(tools)
+
+
 def is_response_missing_dropped_web_search(result: object, kwargs: Mapping[str, object]) -> bool:
     from litellm.litellm_core_utils.core_helpers import drops_unsupported_params
 
     if not drops_unsupported_params(kwargs.get("drop_params")) or not _web_search_tool_types(kwargs.get("tools")):
         return False
     answered_with: Final = result.tools if isinstance(result, ResponsesAPIResponse) else None
-    return isinstance(answered_with, (list, tuple)) and not _web_search_tool_types(answered_with)
+    if not isinstance(answered_with, (list, tuple)) or _web_search_tool_types(answered_with):
+        return False
+    return bool(_web_search_tool_types(_tools_the_provider_is_sent(kwargs)))
 
 
 def is_response_without_output(result: object) -> bool:

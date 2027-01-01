@@ -177,4 +177,28 @@ describe("FormField", () => {
 
     await waitFor(() => expect(seen.at(-1)).toBe("from-widget"));
   });
+
+  it("renders a required asterisk and sets aria-required when required is true", () => {
+    const Harness = () => {
+      const form = useForm<FormInput>({ defaultValues: { team_alias: "", owner: "" } });
+      return (
+        <>
+          <FormField control={form.control} name="team_alias" label="Team Name" required>
+            {(field) => <Input {...field} />}
+          </FormField>
+          <FormField control={form.control} name="owner" label="Owner">
+            {(field) => <Input {...field} />}
+          </FormField>
+        </>
+      );
+    };
+    render(<Harness />);
+
+    const requiredInput = screen.getByLabelText("Team Name");
+    const optionalInput = screen.getByLabelText("Owner");
+
+    expect(requiredInput).toHaveAttribute("aria-required", "true");
+    expect(optionalInput).not.toHaveAttribute("aria-required");
+    expect(screen.getByText("*")).toHaveAttribute("aria-hidden", "true");
+  });
 });

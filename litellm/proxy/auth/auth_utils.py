@@ -161,14 +161,19 @@ def _forwarded_by_a_closed_entry(
     if forwarding is None or forwarding.get("type") == "exact":
         return forwarding is not None and forwarding.get("auth") is True
     parent_path: Final = forwarding.get("path")
-    parents: Final = tuple(
-        entry
-        for entry in pass_through_serving_entries(
-            endpoints, parent_path if isinstance(parent_path, str) else "", request
-        )
-        if entry.get("include_subpath") is True
+    at_parent_path: Final = pass_through_serving_entries(
+        endpoints, parent_path if isinstance(parent_path, str) else "", request
     )
-    return not parents or any(pass_through_auth_enabled(entry, default=default_auth) for entry in parents)
+    parents: Final = tuple(entry for entry in at_parent_path if entry.get("include_subpath") is True)
+    if parents:
+        return any(pass_through_auth_enabled(entry, default=default_auth) for entry in parents)
+    # the entry was saved again without include_subpath while its route still forwards: the route is open only
+    # when it was registered with an explicit auth: false and nothing now at its path asks for a key
+    return (
+        forwarding.get("auth") is True
+        or forwarding.get("auth_opt_out") is not True
+        or any(pass_through_auth_enabled(entry, default=default_auth) for entry in at_parent_path)
+    )
 
 
 def pass_through_request_is_open(
@@ -640,7 +645,11 @@ def _allow_model_level_clientside_configurable_parameters(
     """
     if llm_router is None:
         return False
-    deployments: Final = _model_group_deployments(model, llm_router, team_id)
+    deployments: Final = (
+        _model_group_deployments(model, llm_router, team_id)
+        if param == "aws_region_name"
+        else _routed_group_deployments(model, llm_router, team_id)
+    )
     return bool(deployments) and all(
         _deployment_allows(param, request_body_value, deployment["litellm_params"]) for deployment in deployments
     )
@@ -1089,7 +1098,7 @@ def _opt_in_key(litellm_params: LiteLLMParamsTypedDict) -> _OptInKey:
 def _same_answer_key(
     model_group: str, llm_router: Router, team_id: str | None
 ) -> frozenset[tuple[str | None, _OptInKey]] | str:
-    deployments: Final = _model_group_deployments(model_group, llm_router, team_id)
+    deployments: Final = _routed_group_deployments(model_group, llm_router, team_id)
     key: Final = frozenset(
         (_deployment_provider(deployment["litellm_params"]), _opt_in_key(deployment["litellm_params"]))
         for deployment in deployments

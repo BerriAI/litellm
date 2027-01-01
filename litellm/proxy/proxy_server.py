@@ -1220,8 +1220,8 @@ from litellm.proxy.utils import (  # noqa: F401, RUF100  # legacy module exports
     ProxyUpdateSpend,
     cache_user_row,
     evict_config_param,
+    get_browser_redirect_url,
     get_config_param,
-    get_custom_url,
     get_docs_url,
     get_error_message_str,
     get_openapi_url,
@@ -22261,7 +22261,7 @@ async def fallback_login(request: Request):
     from litellm.proxy.discovery_endpoints.ui_discovery_endpoints import SSO_FALLBACK_COOKIE
 
     login_page: Final = RedirectResponse(
-        url=get_custom_url(str(request.base_url)).rstrip("/") + "/ui/login", status_code=303
+        url=get_browser_redirect_url(str(request.base_url)).rstrip("/") + "/ui/login", status_code=303
     )
     login_page.set_cookie(
         key=SSO_FALLBACK_COOKIE,
@@ -22280,7 +22280,7 @@ async def fallback_login(request: Request):
 async def login(request: Request):
     global premium_user, general_settings, master_key
     from litellm.proxy.auth.login_utils import authenticate_user, create_ui_token_object, encode_ui_session_jwt
-    from litellm.proxy.utils import get_custom_url
+    from litellm.proxy.utils import get_browser_redirect_url
 
     form: Final = await request.form()
     username: Final = str(form.get("username"))
@@ -22320,7 +22320,7 @@ async def login(request: Request):
     jwt_token: Final = encode_ui_session_jwt(returned_ui_token_object, cast(str, master_key))
 
     # Build redirect URL
-    litellm_dashboard_ui = get_custom_url(str(request.base_url))
+    litellm_dashboard_ui = get_browser_redirect_url(str(request.base_url))
     litellm_dashboard_ui = litellm_dashboard_ui.rstrip("/")
     litellm_dashboard_ui += "/ui?login=success"
 
@@ -22375,10 +22375,10 @@ async def login_resume(request: Request) -> RedirectResponse:
     """Send a browser that is signed in to the dashboard back to the return_to it asked for before sign-in"""
     from litellm.proxy.management_endpoints.ui_sso import read_return_to_cookie, sso_return_to_redirect
     from litellm.proxy.mcp_server.byok_oauth_endpoints import session_identity_from_cookie
-    from litellm.proxy.utils import get_custom_url
+    from litellm.proxy.utils import get_browser_redirect_url
 
     dashboard: Final = RedirectResponse(
-        url=get_custom_url(str(request.base_url)).rstrip("/") + "/ui?login=success", status_code=303
+        url=get_browser_redirect_url(str(request.base_url)).rstrip("/") + "/ui?login=success", status_code=303
     )
     dashboard.delete_cookie(key="litellm_cp_return_to")
     session_token: Final = request.cookies.get("token")
@@ -22404,7 +22404,7 @@ async def login_v2(request: Request):
     global premium_user, general_settings, master_key
     from litellm.proxy.auth.login_utils import authenticate_user, create_ui_token_object, encode_ui_session_jwt
     from litellm.proxy.management_endpoints.ui_sso import set_session_token_cookie
-    from litellm.proxy.utils import get_custom_url
+    from litellm.proxy.utils import get_browser_redirect_url
 
     try:
         body: Final = _LOGIN_REQUEST_BODY.validate_python(await request.json())
@@ -22428,7 +22428,7 @@ async def login_v2(request: Request):
 
         jwt_token: Final = encode_ui_session_jwt(returned_ui_token_object, cast(str, master_key))
 
-        litellm_dashboard_ui = get_custom_url(str(request.base_url))
+        litellm_dashboard_ui = get_browser_redirect_url(str(request.base_url))
         litellm_dashboard_ui = litellm_dashboard_ui.rstrip("/")
         from litellm.proxy.management_endpoints.ui_sso import read_return_to_cookie
 
@@ -22470,7 +22470,7 @@ async def login_v2(request: Request):
 async def login_v3(request: Request):
     global premium_user, general_settings, master_key
     from litellm.proxy.auth.login_utils import authenticate_user, create_ui_token_object, encode_ui_session_jwt
-    from litellm.proxy.utils import get_custom_url
+    from litellm.proxy.utils import get_browser_redirect_url
 
     try:
         if not general_settings.get("control_plane_url"):
@@ -22502,7 +22502,7 @@ async def login_v3(request: Request):
 
         jwt_token: Final = encode_ui_session_jwt(returned_ui_token_object, cast(str, master_key))
 
-        litellm_dashboard_ui = get_custom_url(str(request.base_url))
+        litellm_dashboard_ui = get_browser_redirect_url(str(request.base_url))
         litellm_dashboard_ui = litellm_dashboard_ui.rstrip("/")
         litellm_dashboard_ui += "/ui?login=success"
 
@@ -22662,7 +22662,7 @@ async def onboarding(invite_link: str, request: Request):
     if user_obj is None:
         raise HTTPException(status_code=401, detail={"error": "User does not exist in db."})
 
-    litellm_dashboard_ui = get_custom_url(str(request.base_url))
+    litellm_dashboard_ui = get_browser_redirect_url(str(request.base_url))
     litellm_dashboard_ui = litellm_dashboard_ui.rstrip("/")
     litellm_dashboard_ui += "/ui/onboarding"
     import jwt
@@ -22942,7 +22942,7 @@ async def claim_onboarding_link(data: InvitationClaim, request: Request):
             detail={"error": "Failed to create onboarding session. Please retry the invitation link."},
         ) from e
 
-    litellm_dashboard_ui = get_custom_url(str(request.base_url))
+    litellm_dashboard_ui = get_browser_redirect_url(str(request.base_url))
     litellm_dashboard_ui = litellm_dashboard_ui.rstrip("/")
     litellm_dashboard_ui += "/ui?login=success"
     return {

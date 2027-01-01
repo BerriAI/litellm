@@ -1,9 +1,10 @@
 import pytest
 
 from litellm.proxy.utils import (
+    get_browser_redirect_url,
+    get_custom_url,
     get_docs_url,
     get_openapi_url,
-    get_custom_url,
     get_proxy_base_url,
     get_server_root_path,
     join_paths,
@@ -222,6 +223,25 @@ def test_get_custom_url_treats_an_empty_proxy_base_url_as_unset(monkeypatch: pyt
     monkeypatch.setenv("PROXY_BASE_URL", "")
 
     assert get_custom_url("https://request.example.com", "/ui") == "https://request.example.com/ui"
+
+
+@pytest.mark.parametrize(
+    ("proxy_base_url", "expected"),
+    [
+        ("", "/proxy/ui"),
+        (None, "https://request.example.com/proxy/ui"),
+        ("https://api.example.com", "https://api.example.com/proxy/ui"),
+    ],
+)
+def test_get_browser_redirect_url_keeps_an_empty_proxy_base_url_on_the_address_the_browser_used(
+    monkeypatch: pytest.MonkeyPatch, proxy_base_url: str | None, expected: str
+) -> None:
+    _clear_url_env(monkeypatch)
+    monkeypatch.setenv("SERVER_ROOT_PATH", "/proxy")
+    if proxy_base_url is not None:
+        monkeypatch.setenv("PROXY_BASE_URL", proxy_base_url)
+
+    assert get_browser_redirect_url("https://request.example.com", "/ui") == expected
 
 
 def test_get_custom_url_adds_a_root_path_with_a_trailing_slash_only_once(monkeypatch: pytest.MonkeyPatch) -> None:

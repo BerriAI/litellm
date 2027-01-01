@@ -100,13 +100,37 @@ class TestMCPRegistryFile:
             assert server["transport"] != "stdio", f"{server['name']} is stdio and takes no auth_type"
             assert server["auth_type"] in {auth.value for auth in MCPAuth}, server["name"]
 
-    @pytest.mark.parametrize("name", ["notion", "linear", "granola", "attio", "pylon"])
+    @pytest.mark.parametrize(
+        "name", ["notion", "linear", "granola", "attio", "pylon", "figma", "vercel", "pagerduty", "canva", "neon"]
+    )
     def test_hosted_oauth_servers_prefill_streamable_http_and_oauth(self, registry_path: str, name: str) -> None:
         with open(registry_path, "r") as f:
             data: Final = json.load(f)
         entry: Final = next(server for server in data["servers"] if server["name"] == name)
         assert entry["transport"] == "http"
         assert entry["auth_type"] == "oauth2"
+
+    def test_stdio_servers_do_not_launch_unpublished_anthropic_packages(self, registry_path: str) -> None:
+        with open(registry_path, "r") as f:
+            data: Final = json.load(f)
+        unpublished: Final = {
+            server["name"]
+            for server in data["servers"]
+            if any(arg.startswith("@anthropic/mcp-server-") for arg in server.get("args", []))
+        }
+        # The @anthropic/mcp-server-* names were never published to npm. Source, checked 2026-12-27:
+        # https://registry.npmjs.org/@anthropic%2fmcp-server-mongodb returns 404, as does every other name it replaced.
+        assert not unpublished
+
+    def test_hosted_servers_use_https(self, registry_path: str) -> None:
+        with open(registry_path, "r") as f:
+            data: Final = json.load(f)
+        hosted: Final = tuple(
+            server for server in data["servers"] if server["transport"] != "stdio" and not server.get("self_hosted")
+        )
+        assert hosted
+        for server in hosted:
+            assert server["url"].startswith("https://"), server["name"]
 
     def test_parallel_search_uses_anonymous_streamable_http(self, registry_path: str) -> None:
         with open(registry_path, "r") as f:

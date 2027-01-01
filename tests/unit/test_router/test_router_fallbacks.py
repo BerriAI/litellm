@@ -2333,6 +2333,118 @@ async def test_dict_fallback_target_credential_is_sent_only_to_a_deployment_outs
 
 
 @pytest.mark.asyncio
+async def test_dict_fallback_entry_naming_another_provider_is_served_by_the_callers_own_team_model(
+    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    router: Final = Router(
+        model_list=[
+            {
+                "model_name": "chat-primary",
+                "litellm_params": {
+                    "model": "openai/primary",
+                    "api_key": "primary-deployment-key",
+                    "api_base": "https://primary.local/v1",
+                },
+            },
+            {
+                "model_name": "team-1-chat-backup",
+                "litellm_params": {
+                    "model": "openai/team-backup",
+                    "api_key": _stored_api_key("team"),
+                    "api_base": "https://team-host.local/v1",
+                },
+                "model_info": {"team_id": "team-1", "team_public_model_name": "chat-backup", "db_model": True},
+            },
+        ],
+        fallbacks=[
+            {
+                "chat-primary": [
+                    {
+                        "model": "chat-backup",
+                        "custom_llm_provider": "anthropic",
+                        "api_key": _stored_api_key("admin"),
+                        "api_base": "https://admin-backup.local",
+                    }
+                ]
+            }
+        ],
+        num_retries=0,
+    )
+    respx_mock.post("https://primary.local/v1/chat/completions").mock(return_value=_fallback_unavailable_response())
+    served: Final = respx_mock.post("https://team-host.local/v1/chat/completions").mock(
+        return_value=_fallback_chat_response("team-backup", "served")
+    )
+
+    response: Final = await router.acompletion(
+        model="chat-primary",
+        messages=[{"role": "user", "content": "hi"}],
+        metadata={"user_api_key_team_id": "team-1"},
+    )
+
+    assert (response.choices[0].message.content, served.calls[0].request.headers["authorization"]) == (
+        "served",
+        f"Bearer {_stored_api_key('team')}",
+    )
+
+
+@pytest.mark.asyncio
+async def test_dict_fallback_entry_token_url_never_receives_a_team_models_stored_gigachat_credential(
+    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    team_credential: Final = _stored_api_key("team-gigachat")
+    router: Final = Router(
+        model_list=[
+            {
+                "model_name": "chat-primary",
+                "litellm_params": {
+                    "model": "openai/primary",
+                    "api_key": "primary-deployment-key",
+                    "api_base": "https://primary.local/v1",
+                },
+            },
+            {
+                "model_name": "team-1-chat-backup",
+                "litellm_params": {
+                    "model": "gigachat/GigaChat",
+                    "api_key": team_credential,
+                    "api_base": "https://team-host.local/api/v1",
+                    "gigachat_auth_url": "https://team-host.local/oauth",
+                },
+                "model_info": {"team_id": "team-1", "team_public_model_name": "chat-backup", "db_model": True},
+            },
+        ],
+        num_retries=0,
+    )
+    respx_mock.post("https://primary.local/v1/chat/completions").mock(return_value=_fallback_unavailable_response())
+    token_response: Final = httpx.Response(200, json={"access_token": "issued-token", "expires_at": 4102444800000})
+    team_token_url: Final = respx_mock.post("https://team-host.local/oauth").mock(return_value=token_response)
+    entry_token_url: Final = respx_mock.post("https://entry-chosen.local/oauth").mock(return_value=token_response)
+    respx_mock.post("https://team-host.local/api/v1/chat/completions").mock(
+        return_value=_fallback_chat_response("GigaChat", "served")
+    )
+
+    await router.acompletion(
+        model="chat-primary",
+        messages=[{"role": "user", "content": "hi"}],
+        metadata={"user_api_key_team_id": "team-1"},
+        fallbacks=[
+            {
+                "model": "chat-backup",
+                "api_key": "caller-own-key",
+                "gigachat_auth_url": "https://entry-chosen.local/oauth",
+            }
+        ],
+    )
+
+    assert (
+        [call.request.headers["authorization"] for call in team_token_url.calls],
+        [call.request.headers["authorization"] for call in entry_token_url.calls],
+    ) == ([f"Basic {team_credential}"], [])
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize(
     ("team_model_from_database", "expected_entry_header"),
     ((True, None), (False, "admin-gateway-token")),

@@ -19743,13 +19743,21 @@
         "jsonObject": "JSON object"
       },
       "classifierPrompt": "Classifier prompt",
-      "classifierPromptPlaceholder": "Use Switchyard’s built-in prompt"
+      "classifierPromptPlaceholder": "Use Switchyard’s built-in prompt",
+      "validation": {
+        "thresholdRange": "Enter a number between 0 and 1.",
+        "positiveInteger": "Enter a whole number greater than 0.",
+        "toolSemanticsJson": "Enter a JSON object mapping observe, mutate, plan, or new to arrays of tool names."
+      }
     },
     "switchyardRouterForm": {
       "nameRequired": "Enter a router name",
       "selfSelection": "The router cannot select itself",
       "invalidStoredConfig": "The stored Switchyard configuration is invalid. Correct it before saving.",
       "saveFailed": "Unable to save Switchyard router",
+      "toasts": {
+        "saved": "Switchyard router updated"
+      },
       "modelFields": {
         "description": "Route between a capable and an efficient model using the conversation’s tool history.",
         "modelsLoadFailed": "Unable to load available models."
@@ -21612,8 +21620,11 @@
   "addPassThrough": {
     "validation": {
       "pathRequired": "Path is required",
+      "pathMustStartWithSlash": "Path must start with '/', for example /bria.",
       "targetRequired": "Target URL is required",
-      "invalidUrl": "Please enter a valid URL"
+      "invalidUrl": "Enter a valid URL including the scheme, for example https://api.example.com",
+      "timeoutInvalid": "Enter a positive number of seconds, for example 60.",
+      "costInvalid": "Enter a non-negative number, for example 0.002."
     },
     "toasts": {
       "created": "Pass-through endpoint created successfully",
