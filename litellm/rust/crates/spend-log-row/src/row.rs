@@ -570,6 +570,22 @@ pub(crate) fn build(
     if !matches!(upstream_provider, Value::None) {
         clean.set("upstream_provider", upstream_provider);
     }
+    for (field, snapshotless) in [
+        (
+            "response_finish_reason",
+            &input.snapshotless_response_finish_reason,
+        ),
+        ("provider_block", &input.snapshotless_provider_block),
+        ("provider_request_id", &input.snapshotless_provider_request_id),
+    ] {
+        let value = match payload {
+            Some(payload) => payload.get(field).clone(),
+            None => snapshotless.clone(),
+        };
+        if !matches!(value, Value::None) {
+            clean.set(field, value);
+        }
+    }
     if let Some(route_call_type) = &input.route_call_type {
         clean.set("route_call_type", text(route_call_type));
     }

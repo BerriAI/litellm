@@ -136,6 +136,7 @@ from litellm.types.utils import (
     StandardLoggingModelInformation,
     StandardLoggingPayloadErrorInformation,
     StandardLoggingPayloadStatus,
+    StandardLoggingProviderBlock,
     StandardLoggingRoutingDecision,
     StandardLoggingVectorStoreRequest,
     StandardPassThroughResponseObject,
@@ -4262,6 +4263,9 @@ class SpendLogsMetadata(TypedDict):
     billed_retry_attempt: ReadOnly[NotRequired[bool | None]]
     route_call_type: ReadOnly[NotRequired[str | None]]
     upstream_provider: ReadOnly[NotRequired[str | None]]
+    response_finish_reason: ReadOnly[NotRequired[str | None]]
+    provider_block: ReadOnly[NotRequired[StandardLoggingProviderBlock | None]]
+    provider_request_id: ReadOnly[NotRequired[str | None]]
     litellm_roi_estimator: ReadOnly[NotRequired[bool | None]]
     is_silent_experiment: ReadOnly[NotRequired[bool | None]]
     guardrail_information: list[StandardLoggingGuardrailInformation] | None

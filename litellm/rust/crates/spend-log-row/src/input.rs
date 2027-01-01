@@ -370,6 +370,9 @@ pub struct RowInput {
     pub(crate) route_call_type: Option<String>,
     /// The cost breakdown a billed row without a logging payload carries in its kwargs.
     pub(crate) snapshotless_cost_breakdown: Value,
+    pub(crate) snapshotless_response_finish_reason: Value,
+    pub(crate) snapshotless_provider_block: Value,
+    pub(crate) snapshotless_provider_request_id: Value,
     /// Whether a forwarded Claude subscription token ran in its allowance or overage, read from
     /// the logging payload or from the provider's rate-limit headers in Python.
     pub(crate) subscription_usage: Value,
@@ -434,6 +437,12 @@ impl RowInput {
                 _ => None,
             },
             snapshotless_cost_breakdown: get_owned(value, "snapshotless_cost_breakdown"),
+            snapshotless_response_finish_reason: get_owned(
+                value,
+                "snapshotless_response_finish_reason",
+            ),
+            snapshotless_provider_block: get_owned(value, "snapshotless_provider_block"),
+            snapshotless_provider_request_id: get_owned(value, "snapshotless_provider_request_id"),
             subscription_usage: get_owned(value, "subscription_usage"),
         })
     }

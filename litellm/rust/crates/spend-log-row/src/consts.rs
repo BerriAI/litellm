@@ -6,7 +6,7 @@
 //! a pattern added to `SensitiveDataMasker`, a header added to the client IP list.
 
 /// `SpendLogsMetadata.__annotations__`, in order: the keys of the stored metadata JSON.
-pub(crate) const SPEND_LOGS_METADATA_FIELDS: [&str; 68] = [
+pub(crate) const SPEND_LOGS_METADATA_FIELDS: [&str; 71] = [
     "user_api_key_customer_org_id",
     "user_api_key_app_id",
     "user_api_key_app_group_id",
@@ -48,6 +48,9 @@ pub(crate) const SPEND_LOGS_METADATA_FIELDS: [&str; 68] = [
     "billed_retry_attempt",
     "route_call_type",
     "upstream_provider",
+    "response_finish_reason",
+    "provider_block",
+    "provider_request_id",
     "litellm_roi_estimator",
     "is_silent_experiment",
     "guardrail_information",
@@ -78,7 +81,7 @@ pub(crate) const SPEND_LOGS_METADATA_FIELDS: [&str; 68] = [
 ];
 
 /// `_STAMPED_METADATA_KEYS`: metadata keys the row stamps itself instead of copying.
-pub(crate) const STAMPED_METADATA_KEYS: [&str; 24] = [
+pub(crate) const STAMPED_METADATA_KEYS: [&str; 27] = [
     "router_metadata",
     "azure_spillover",
     "autorouter_savings",
@@ -87,6 +90,9 @@ pub(crate) const STAMPED_METADATA_KEYS: [&str; 24] = [
     "used_client_oauth_token",
     "claude_subscription_usage",
     "upstream_provider",
+    "response_finish_reason",
+    "provider_block",
+    "provider_request_id",
     "kubernetes_pod_routing",
     "litellm_roi_estimator",
     "is_silent_experiment",
