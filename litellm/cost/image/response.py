@@ -32,6 +32,7 @@ def image_generation_cost(
     model_info: ModelInfo | None,
     vertex_location: str | None,
     service_tier: str | None,
+    data_residency: str | None,
     include_breakdown: bool,
 ) -> ImageGenerationCost:
     return _IMAGE_COST_CALCULATOR.calculate(
@@ -47,6 +48,7 @@ def image_generation_cost(
             model_info=model_info,
             vertex_location=vertex_location,
             service_tier=service_tier,
+            data_residency=data_residency,
             include_breakdown=include_breakdown,
         )
     )
@@ -59,6 +61,7 @@ def billed_image_cost(
     region_name: str | None,
     vertex_location: str | None,
     service_tier: str | None,
+    data_residency: str | None,
     logging_obj: LitellmLoggingObject | None,
 ) -> float:
     adjusted: Final = adjusted_cost(cost.total_cost, custom_llm_provider, discount_model, region_name)
@@ -81,6 +84,7 @@ def billed_image_cost(
         cache_creation_cost=None if token_breakdown is None else token_breakdown.cache_creation_cost,
         reasoning_cost=None if token_breakdown is None else token_breakdown.reasoning_cost,
         service_tier=service_tier,
+        data_residency=data_residency,
         vertex_location=vertex_location,
         billed_token_rates=None if token_breakdown is None else token_breakdown.rates,
     )

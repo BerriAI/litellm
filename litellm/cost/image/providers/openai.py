@@ -12,10 +12,11 @@ from litellm.cost.shared.image_token_cost import (
     calculate_image_response_cost_from_usage,
     calculate_image_token_cost,
     flat_image_cost,
-    resolve_image_model_info,
 )
 from litellm.cost.shared.token_cost import generic_cost_per_token
+from litellm.cost.shared.uplifts import get_fedramp_uplift_multiplier, get_regional_uplift_multiplier
 from litellm.types.utils import ImageResponse, ModelInfo, Usage
+from litellm.utils import get_model_info
 
 _FULL_CACHE_SPLIT_PROVIDERS: Final = frozenset({"openai", "azure"})
 
@@ -27,9 +28,12 @@ def cost_calculator(
     model_info: ModelInfo | None = None,
     *,
     report_token_cost: ImageTokenCostReporter | None = None,
+    data_residency: str | None = None,
 ) -> float:
     """Calculate cost for OpenAI gpt-image models (token-based pricing)."""
-    rendering_cost: Final = _rendering_cost(model, image_response, custom_llm_provider, model_info, report_token_cost)
+    rendering_cost: Final = _rendering_cost(
+        model, image_response, custom_llm_provider, model_info, report_token_cost, data_residency
+    )
     svg_usage: Final = image_response.svg_usage
     if svg_usage is None:
         return rendering_cost
@@ -42,6 +46,7 @@ def cost_calculator(
                 total_tokens=svg_usage.total_tokens,
             ),
             custom_llm_provider=custom_llm_provider or "openai",
+            data_residency=data_residency,
         )
     except Exception as exc:  # noqa: BLE001  # get_model_info can raise a bare Exception for missing pricing
         verbose_logger.debug("Unable to price SVG authoring usage for model=%s: %s", svg_usage.model, exc)
@@ -51,19 +56,38 @@ def cost_calculator(
     return rendering_cost + prompt_cost + completion_cost
 
 
+def _deployment_price_table(model: str, provider: str, model_info: ModelInfo, data_residency: str | None) -> ModelInfo:
+    """Deployment prices over the published row. Deployment prices are final, so the regional uplift
+    is folded into only the published token rates the deployment leaves in place."""
+    try:
+        published: Final = get_model_info(model=model, custom_llm_provider=provider)
+    except Exception:  # noqa: BLE001  # get_model_info raises a bare Exception for an unmapped model
+        return model_info
+    uplift: Final = get_regional_uplift_multiplier(published, data_residency) * get_fedramp_uplift_multiplier(
+        published, data_residency
+    )
+    uplifted_rates: Final = {
+        key: rate * uplift
+        for key, rate in published.items()
+        if "token" in key and "cost" in key and isinstance(rate, float)
+    }
+    price_table: Final[ModelInfo] = {**published, **uplifted_rates, **model_info}  # pyright: ignore[reportAssignmentType]  # published rate keys rescaled, same value types
+    return price_table
+
+
 def _rendering_cost(
     model: str,
     image_response: ImageResponse,
     custom_llm_provider: str | None,
     model_info: ModelInfo | None,
     report_token_cost: ImageTokenCostReporter | None,
+    data_residency: str | None,
 ) -> float:
     provider: Final = custom_llm_provider or "openai"
     price_table: Final = (
-        None
-        if model_info is None
-        else resolve_image_model_info(model=model, custom_llm_provider=provider, model_info=model_info)
+        None if model_info is None else _deployment_price_table(model, provider, model_info, data_residency)
     )
+    uplift_residency: Final = data_residency if model_info is None else None
 
     usage: Final = getattr(image_response, "usage", None)
     if usage is None:
@@ -81,6 +105,7 @@ def _rendering_cost(
             custom_llm_provider=provider,
             model_info=price_table,
             report_token_cost=report_token_cost,
+            data_residency=uplift_residency,
             infer_full_cache_split=provider in _FULL_CACHE_SPLIT_PROVIDERS,
         )
         if token_based_cost is not None:
@@ -95,6 +120,7 @@ def _rendering_cost(
             custom_llm_provider=provider,
             model_info=price_table,
             report_token_cost=report_token_cost,
+            data_residency=uplift_residency,
         )
 
     return flat_image_cost(price_table, image_response)
