@@ -1318,7 +1318,7 @@ async def test_responses_row_turn_off_message_logging_in_litellm_metadata_decide
         body,
         success_log,
         general_settings={"allow_client_side_credentials": True},
-        user=UserAPIKeyAuth(api_key="sk-batch-key", user_id="user-1", metadata=dict(key_metadata)),
+        user=UserAPIKeyAuth(api_key="<API_KEY>", user_id="user-1", metadata=dict(key_metadata)),
     )
 
     assert row.finished.request_counts == BatchRequestCounts(completed=1, failed=0, total=1)
