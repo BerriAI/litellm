@@ -770,6 +770,7 @@ async fn every_write_gives_a_committed_twin_the_committed_ttl_and_other_counters
     assert!(within(remaining(&refreshed).await, ttl_seconds));
 }
 
+/// A worker that seeded a twin vouches for it, so its charges renew the twin.
 #[rstest]
 #[tokio::test]
 async fn a_post_call_charge_moves_a_committed_twins_expiry_out_to_the_committed_ttl(
@@ -781,9 +782,15 @@ async fn a_post_call_charge_moves_a_committed_twins_expiry_out_to_the_committed_
     store.set_committed_ttl(COMMITTED_TTL);
     let request = RequestRedis::new(Handle::current(), LONG_DEADLINE);
     let counter = committed(team("t"));
-    raw.send(commands::set(&counter.key(), "1.0", Duration::from_secs(5)))
+    store
+        .seed(&counter, Number::Float(1.0), LostSeed::ReturnSeed)
         .await
         .unwrap();
+    assert!(
+        raw.send(commands::expire(&counter.key(), Duration::from_secs(5)))
+            .await
+            .unwrap()
+    );
 
     assert!(store.increment_many_post_call(&request, &[(counter.clone(), Number::Float(1.0))]));
     request.flush_post().await;
@@ -1288,6 +1295,142 @@ async fn a_counter_seeded_before_the_reader_can_judge_the_twins_writers_lives_tw
     );
     assert_eq!(judged.as_f64(), 5.0);
     assert!(lives_for().await > Duration::from_secs(2));
+}
+
+/// Every writer of a twin stopped, taking a reset Redis refused with them, and a worker restarted
+/// before it could judge the twin's writers charges it, as a request admitted before Redis took
+/// writes again and finished after does. The charge leaves the twin's expiry alone, so once the
+/// worker can judge, it still finds every writer stopped and seeds the cold counter from its row
+/// instead of blocking the reset key for the twin's whole TTL.
+#[rstest]
+#[tokio::test]
+async fn a_charge_from_a_worker_that_cannot_judge_a_twins_writers_does_not_renew_the_twin(
+    #[values(Topology::Standalone, Topology::Cluster)] topology: Topology,
+) {
+    let deployment = RedisDeployment::start(topology).await.unwrap();
+    let raw = connect(&deployment);
+    let counter = team("t");
+    let twin = committed(counter.clone());
+    drop(charged_a_minute_ago(&deployment, &twin).await);
+    let restarted = WallClock::at(A_MINUTE_LATER).worker(&deployment);
+    restarted.beat_writers().await.unwrap();
+    let request = RequestRedis::new(Handle::current(), LONG_DEADLINE);
+
+    assert!(restarted.increment_many_post_call(&request, &[(twin.clone(), Number::Float(1.0))]));
+    request.flush_post().await;
+    let Ttl::Expires(left) = raw.send(commands::ttl(&twin.key())).await.unwrap() else {
+        panic!("the twin should expire");
+    };
+    restarted.beat_writers().await.unwrap();
+    let seeded = restarted
+        .seed(&counter, Number::Float(0.0), LostSeed::ReturnSeed)
+        .await
+        .unwrap();
+
+    assert!(left <= COMMITTED_TTL - Duration::from_secs(60), "{left:?}");
+    assert_eq!(seeded.as_f64(), 0.0);
+}
+
+/// A worker that finds every writer of a twin stopped sets the twin to the row its counter seeds
+/// from, so the charges that follow count on from there and hold the next cold counter up by
+/// themselves alone.
+#[rstest]
+#[tokio::test]
+async fn a_twin_whose_every_writer_stopped_counts_the_next_charges_from_the_row(
+    #[values(Topology::Standalone, Topology::Cluster)] topology: Topology,
+) {
+    let deployment = RedisDeployment::start(topology).await.unwrap();
+    let raw = connect(&deployment);
+    let counter = team("t");
+    let twin = committed(counter.clone());
+    drop(charged_a_minute_ago(&deployment, &twin).await);
+    let restarted = WallClock::at(A_MINUTE_LATER).worker(&deployment);
+    restarted.beat_writers().await.unwrap();
+    restarted.beat_writers().await.unwrap();
+    let request = RequestRedis::new(Handle::current(), LONG_DEADLINE);
+
+    let first = restarted
+        .seed(&counter, Number::Float(5.0), LostSeed::ReturnSeed)
+        .await
+        .unwrap();
+    assert!(restarted.increment_many_post_call(&request, &[(twin.clone(), Number::Float(1.0))]));
+    request.flush_post().await;
+    raw.send(commands::del(&[&counter.key()])).await.unwrap();
+    let second = restarted
+        .seed(&counter, Number::Float(5.0), LostSeed::ReturnSeed)
+        .await
+        .unwrap();
+
+    assert_eq!([first, second].map(Number::as_f64), [5.0, 6.0]);
+    let Ttl::Expires(left) = raw.send(commands::ttl(&twin.key())).await.unwrap() else {
+        panic!("the twin should expire");
+    };
+    assert!(within(left, COMMITTED_TTL.as_secs()), "{left:?}");
+}
+
+/// A worker that finds every writer of a twin stopped while a reset's fence stands sets the twin
+/// to the spend the reset left, as its seed does, so a row read before the reset cannot give the
+/// twin the old total back.
+#[tokio::test]
+async fn a_twin_repaired_inside_a_resets_fence_takes_the_spend_the_reset_left() {
+    let deployment = RedisDeployment::start(Topology::Standalone).await.unwrap();
+    let raw = connect(&deployment);
+    let counter = team("t");
+    let twin = committed(counter.clone());
+    drop(charged_a_minute_ago(&deployment, &twin).await);
+    let restarted = WallClock::at(A_MINUTE_LATER).worker(&deployment);
+    restarted.beat_writers().await.unwrap();
+    restarted.beat_writers().await.unwrap();
+    restarted
+        .delete_after_reset(&[(counter.clone(), Some(Number::Float(0.0)))])
+        .await
+        .unwrap();
+
+    let seeded = restarted
+        .seed(&counter, Number::Float(15.0), LostSeed::ReturnSeed)
+        .await
+        .unwrap();
+
+    assert_eq!(seeded.as_f64(), 0.0);
+    assert_eq!(
+        raw.send(commands::get::<String>(&twin.key()))
+            .await
+            .unwrap()
+            .map(|stored| stored.parse::<f64>().unwrap()),
+        Some(0.0)
+    );
+}
+
+/// A worker that does not vouch for a twin yet starts judging its writers when it charges it, and
+/// once a writer from the twin's last renewed charge is known to run, its charges renew the twin.
+#[tokio::test]
+async fn a_worker_renews_a_twin_once_it_knows_a_writer_of_the_twin_still_runs() {
+    let deployment = RedisDeployment::start(Topology::Standalone).await.unwrap();
+    let raw = connect(&deployment);
+    let twin = committed(team("t"));
+    let (writer_clock, writer) = charged_a_minute_ago(&deployment, &twin).await;
+    writer_clock.move_to(A_MINUTE_LATER);
+    writer.beat_writers().await.unwrap();
+    let joined = WallClock::at(A_MINUTE_LATER).worker(&deployment);
+    joined.beat_writers().await.unwrap();
+    joined.beat_writers().await.unwrap();
+    let left = async || match raw.send(commands::ttl(&twin.key())).await.unwrap() {
+        Ttl::Expires(left) => left,
+        other => panic!("the twin should expire, found {other:?}"),
+    };
+
+    joined.increment(&twin, Number::Float(1.0)).await.unwrap();
+    let after_the_first_charge = left().await;
+    litellm_redis_testing::eventually(async || {
+        joined.increment(&twin, Number::Float(1.0)).await.unwrap();
+        within(left().await, COMMITTED_TTL.as_secs()).then_some(())
+    })
+    .await;
+
+    assert!(
+        after_the_first_charge <= COMMITTED_TTL - Duration::from_secs(60),
+        "{after_the_first_charge:?}"
+    );
 }
 
 /// A seed Redis refused still starts the worker's heartbeat, so a worker restarted while Redis

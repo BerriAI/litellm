@@ -1,7 +1,7 @@
 //! The workers charging committed twins, as their heartbeats in Redis show them. A twin's charges
 //! wait in its writers' memory for a batched DB write, and a spend reset Redis refused waits there
-//! to be sent again, so once every worker that was running at a twin's last charge has stopped,
-//! neither will ever arrive and the twin stops holding a cold counter up.
+//! to be sent again, so once every worker that was running at a twin's last renewed charge has
+//! stopped, neither will ever arrive and the twin stops holding a cold counter up.
 
 use std::{
     collections::hash_map::RandomState,
@@ -13,9 +13,12 @@ use std::{
     time::Duration,
 };
 
-use litellm_redis_client::{RedisClient, commands};
+use litellm_redis_client::{RedisClient, Ttl, commands};
 
-use crate::{Error, memory::Clock};
+use crate::{
+    Error,
+    memory::{Clock, Memory},
+};
 
 const WRITERS: &str = "spend_counter_writers";
 
@@ -30,6 +33,10 @@ pub(super) const UNSURE_FOR: Duration = BEAT_EVERY.saturating_mul(2);
 const LIVE_FOR: Duration = BEAT_EVERY.saturating_mul(5);
 
 const FORGET_AFTER: Duration = Duration::from_secs(600);
+
+/// How many twins a worker remembers vouching for. One it forgot costs a `TTL` read after its next
+/// charge.
+const VOUCHED_TWINS: usize = 10_000;
 
 /// Clock skew between hosts, plus the second a twin's TTL is read to.
 const SLACK: Duration = Duration::from_secs(2);
@@ -51,12 +58,22 @@ const ANY_RUNNING_SINCE: &str = concat!(
     "return 0"
 );
 
+/// What a reader can tell about the workers that were running at a twin's last renewed charge.
+pub(super) enum Judged {
+    Running,
+    /// Every one has stopped, as read when the twin had this long left to live.
+    Stopped(Duration),
+    Unknown,
+}
+
 pub(super) struct Writers {
     id: String,
     started: Duration,
     now: Clock,
     beating: AtomicBool,
     beats_in_a_row: Mutex<(u32, Duration)>,
+    /// `true` for each twin this worker vouches for, `false` while a judgement it started is due.
+    vouched: Memory<bool>,
 }
 
 impl Writers {
@@ -66,6 +83,7 @@ impl Writers {
         Arc::new(Self {
             id: format!("{}:{}:{nonce:x}", started.as_millis(), std::process::id()),
             started,
+            vouched: Memory::new(Some(VOUCHED_TWINS), &now),
             now,
             beating: AtomicBool::new(false),
             beats_in_a_row: Mutex::new((0, Duration::ZERO)),
@@ -131,9 +149,52 @@ impl Writers {
         in_a_row >= 2 && (self.now)().saturating_sub(last) <= LIVE_FOR
     }
 
+    /// Whether a worker that was running at `twin`'s last renewed charge still runs.
+    pub(super) async fn judge(&self, client: &RedisClient, twin: &str, ttl: Duration) -> Judged {
+        if !self.ready() {
+            return Judged::Unknown;
+        }
+        let Ok(Ttl::Expires(left)) = client.send(commands::ttl(twin)).await else {
+            return Judged::Unknown;
+        };
+        match self
+            .all_stopped_since(client, ttl.saturating_sub(left))
+            .await
+        {
+            Ok(false) => {
+                self.vouch(twin, ttl);
+                Judged::Running
+            }
+            Ok(true) => Judged::Stopped(left),
+            Err(error) => {
+                tracing::debug!(%error, "reading the spend counter writers' heartbeats failed");
+                Judged::Unknown
+            }
+        }
+    }
+
+    /// Whether this worker seeded `twin` or judged its writers running, within the twin's TTL, so
+    /// its charge may renew the twin.
+    pub(super) fn vouches_for(&self, twin: &str) -> bool {
+        matches!(self.vouched.get(twin), Ok(Some(true)))
+    }
+
+    pub(super) fn vouch(&self, twin: &str, ttl: Duration) {
+        if let Err(error) = self.vouched.refresh(twin, true, ttl) {
+            tracing::debug!(%error, "remembering a vouched spend counter twin failed");
+        }
+    }
+
+    /// Whether to start judging `twin`'s writers now: at most once a heartbeat for a twin this
+    /// worker does not vouch for.
+    pub(super) fn claim_judging(&self, twin: &str) -> bool {
+        matches!(self.vouched.get(twin), Ok(None))
+            && self.vouched.set(twin, false, Some(BEAT_EVERY)).is_ok()
+    }
+
     /// Whether every worker that was running `since_charge` ago has stopped, read only once
     /// [`Self::ready`].
-    pub(super) async fn all_stopped_since(
+    async fn all_stopped_since(
         &self,
         client: &RedisClient,
         since_charge: Duration,

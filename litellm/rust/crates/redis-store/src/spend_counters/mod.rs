@@ -16,7 +16,7 @@ use tokio::sync::{Mutex, MutexGuard};
 
 use futures_util::future::join_all;
 use litellm_python_compat::repr::to_str;
-use litellm_redis_client::{Declared, Expiry, RedisBatch, RedisClient, Ttl, commands};
+use litellm_redis_client::{Command, Declared, Expiry, RedisBatch, RedisClient, commands};
 
 pub use self::keys::{NotASpendCounter, SpendCounter};
 pub use self::types::{LostSeed, Reading};
@@ -56,6 +56,22 @@ pub const FLOOR_TTL: Duration = Duration::from_secs(5);
 pub const RESET_FENCE_TTL: Duration = Duration::from_secs(30);
 
 const RESET_FENCE: &str = "reset_fence";
+
+/// `INCRBYFLOAT` that leaves a standing expiry alone, for a charge that must not renew a committed
+/// twin, while a twin the charge creates gets its TTL (`ARGV[2]`).
+const CHARGE_KEEPING_EXPIRY: &str = concat!(
+    "local total = redis.call('INCRBYFLOAT', KEYS[1], ARGV[1]) ",
+    "if redis.call('TTL', KEYS[1]) == -1 then redis.call('EXPIRE', KEYS[1], ARGV[2]) end ",
+    "return total"
+);
+
+/// Sets a committed twin to `ARGV[1]` for `ARGV[3]` seconds, unless a charge renewed it since its
+/// TTL read `ARGV[2]`.
+const REPAIR_TWIN: &str = concat!(
+    "local left = redis.call('TTL', KEYS[1]) ",
+    "if left >= 0 and left <= tonumber(ARGV[2]) then ",
+    "redis.call('SET', KEYS[1], ARGV[1], 'EX', ARGV[3]) end"
+);
 
 /// The fence of a reset that does not know the spend it left, which holds every repair off.
 const FENCE_HOLDS_ALL: &str = "-";
@@ -322,10 +338,11 @@ impl SpendCounters {
         };
         self.keep_beating_for(remote, std::slice::from_ref(counter));
         let key = counter.stored_key();
-        let increment = commands::incr_by_float(
-            &key,
-            amount.into(),
-            Some(Expiry::Refresh(self.ttl(counter, remote.default_ttl))),
+        let increment = self.charge(
+            &remote.client,
+            counter,
+            amount,
+            Expiry::Refresh(self.ttl(counter, remote.default_ttl)),
         );
         match remote.client.send(increment).await {
             Ok(total) => {
@@ -358,10 +375,11 @@ impl SpendCounters {
         self.keep_beating_for(remote, &counters);
         let pipeline = RedisBatch::pipelined(remote.client.clone());
         let totals = increments.iter().map(|(counter, amount)| {
-            pipeline.add(commands::incr_by_float(
-                &counter.stored_key(),
-                (*amount).into(),
-                Some(Expiry::Refresh(self.ttl(counter, remote.default_ttl))),
+            pipeline.add(self.charge(
+                &remote.client,
+                counter,
+                *amount,
+                Expiry::Refresh(self.ttl(counter, remote.default_ttl)),
             ))
         });
         let totals = Declared::all(totals.collect::<Vec<_>>()).await;
@@ -394,10 +412,11 @@ impl SpendCounters {
         let declared = increments
             .iter()
             .map(|(counter, amount)| {
-                let total = batch.add(commands::incr_by_float(
-                    &counter.stored_key(),
-                    (*amount).into(),
-                    Some(self.post_call_expiry(counter, remote.default_ttl)),
+                let total = batch.add(self.charge(
+                    &remote.client,
+                    counter,
+                    *amount,
+                    self.post_call_expiry(counter, remote.default_ttl),
                 ));
                 (counter.clone(), total)
             })
@@ -440,6 +459,37 @@ impl SpendCounters {
             request.spawn(mirror);
         }
         true
+    }
+
+    /// A charge's `INCRBYFLOAT` with `expiry`. On a committed twin this worker does not vouch for
+    /// (see [`writers::Writers::judge`]) the charge leaves the expiry alone, so it cannot renew a
+    /// twin whose every writer stopped, and starts judging the twin's writers, so the worker's
+    /// later charges renew it once one is known to run.
+    fn charge(
+        &self,
+        client: &RedisClient,
+        counter: &SpendCounter,
+        amount: Number,
+        expiry: Expiry,
+    ) -> Command<f64> {
+        let key = counter.stored_key();
+        let (Expiry::Refresh(ttl) | Expiry::KeepExisting(ttl)) = expiry;
+        if !matches!(counter, SpendCounter::Committed(_)) || self.writers.vouches_for(&key) {
+            return commands::incr_by_float(&key, amount.into(), Some(expiry));
+        }
+        if self.writers.claim_judging(&key) {
+            let writers = Arc::clone(&self.writers);
+            let client = client.clone();
+            let twin = key.clone();
+            drop(litellm_call_scope::spawn_detached(async move {
+                writers.judge(&client, &twin, ttl).await
+            }));
+        }
+        commands::eval_source(
+            CHARGE_KEEPING_EXPIRY,
+            &[&key],
+            (to_str(&amount.to_value()), ttl.as_secs().to_string()),
+        )
     }
 
     /// `_repair_stale_spend_counter`: raise Redis to `spend`, never lowering it nor past a standing
@@ -514,23 +564,24 @@ impl SpendCounters {
                 })
             })?);
         };
-        let twin_key = counter
-            .clone()
-            .committed_twin()
-            .map(|twin| twin.stored_key());
-        let has_twin = twin_key.is_some();
+        let twin_counter = counter.clone().committed_twin();
         let pipeline = RedisBatch::pipelined(client.clone());
         let ttl = self.ttl(counter, *default_ttl);
         let written = pipeline.add(commands::set_nx(&key, spend.to_json(), ttl));
         let fence = client
             .sibling_key(&key, RESET_FENCE)
             .map(|fence| pipeline.add(commands::get::<Vec<u8>>(&fence)));
-        let twin = twin_key.map(|twin| pipeline.add(commands::get::<Vec<u8>>(&twin)));
+        let twin = twin_counter
+            .as_ref()
+            .map(|twin| pipeline.add(commands::get::<Vec<u8>>(&twin.stored_key())));
         let won = written.resolve().await.inspect_err(|_| {
-            if has_twin {
+            if twin_counter.is_some() {
                 self.writers.keep_beating(client);
             }
         })?;
+        if matches!(counter, SpendCounter::Committed(_)) {
+            self.writers.vouch(&key, ttl);
+        }
         let cap = match fence {
             Some(fence) => match fence.resolve().await? {
                 Some(raw) if raw == FENCE_HOLDS_ALL.as_bytes() => None,
@@ -545,9 +596,16 @@ impl SpendCounters {
         let owed = self
             .owed(client, counter, committed, spend, *default_ttl)
             .await;
+        if let (Owed::Orphaned(left), Some(twin)) = (&owed, &twin_counter) {
+            let row = cap
+                .filter(|cap| cap.as_f64() < spend.as_f64())
+                .unwrap_or(spend);
+            self.repair_twin(client, twin, row, *left, *default_ttl)
+                .await;
+        }
         let expiry = match owed {
             Owed::Unsure(_) => Expiry::Refresh(ttl.min(writers::UNSURE_FOR)),
-            Owed::Nothing | Owed::Twin(_) => Expiry::KeepExisting(ttl),
+            Owed::Nothing | Owed::Orphaned(_) | Owed::Twin(_) => Expiry::KeepExisting(ttl),
         };
         let target = seed_target(spend, owed.committed(), cap);
         let current = if won {
@@ -627,9 +685,9 @@ impl SpendCounters {
     }
 
     /// `committed`, what `counter`'s twin holds, unless it is above `spend` and every worker that
-    /// was running at the twin's last charge has stopped: those charges then never reach the DB,
-    /// and a spend reset Redis refused for the twin is never sent again. Kept, as unsure, when that
-    /// cannot be told yet.
+    /// was running at the twin's last renewed charge has stopped: those charges then never reach the
+    /// DB, and a spend reset Redis refused for the twin is never sent again. Kept, as unsure, when
+    /// that cannot be told yet.
     async fn owed(
         &self,
         client: &RedisClient,
@@ -648,22 +706,41 @@ impl SpendCounters {
         if committed.as_f64() <= spend.as_f64() {
             return Owed::Twin(committed);
         }
-        if !self.writers.ready() {
-            return Owed::Unsure(committed);
+        match self
+            .writers
+            .judge(client, &twin.stored_key(), self.ttl(&twin, default_ttl))
+            .await
+        {
+            writers::Judged::Running => Owed::Twin(committed),
+            writers::Judged::Stopped(left) => Owed::Orphaned(left),
+            writers::Judged::Unknown => Owed::Unsure(committed),
         }
-        let left = match client.send(commands::ttl(&twin.stored_key())).await {
-            Ok(Ttl::Expires(left)) => left,
-            Ok(_) => return Owed::Twin(committed),
-            Err(_) => return Owed::Unsure(committed),
-        };
-        let since_charge = self.ttl(&twin, default_ttl).saturating_sub(left);
-        match self.writers.all_stopped_since(client, since_charge).await {
-            Ok(true) => Owed::Nothing,
-            Ok(false) => Owed::Twin(committed),
-            Err(error) => {
-                tracing::debug!(%error, "reading the spend counter writers' heartbeats failed");
-                Owed::Unsure(committed)
-            }
+    }
+
+    /// Sets a twin whose every writer stopped to `row`, the spend its counter seeds from, so the
+    /// charges that follow count on from there and cannot renew what the stopped workers took with
+    /// them. A charge that renewed the twin since its TTL read `left` keeps it as it is.
+    async fn repair_twin(
+        &self,
+        client: &RedisClient,
+        twin: &SpendCounter,
+        row: Number,
+        left: Duration,
+        default_ttl: Duration,
+    ) {
+        let repaired = client
+            .send(commands::eval_source::<()>(
+                REPAIR_TWIN,
+                &[&twin.stored_key()],
+                (
+                    row.to_json(),
+                    left.as_secs().to_string(),
+                    self.ttl(twin, default_ttl).as_secs().to_string(),
+                ),
+            ))
+            .await;
+        if let Err(error) = repaired {
+            tracing::debug!(%error, "repairing a spend counter twin failed");
         }
     }
 
@@ -958,12 +1035,14 @@ enum Owed {
     Twin(Number),
     /// The twin, kept only because this worker cannot yet tell whether its writers still run.
     Unsure(Number),
+    /// Nothing, as every writer of the twin stopped, read when it had this long left to live.
+    Orphaned(Duration),
 }
 
 impl Owed {
     fn committed(&self) -> Option<Number> {
         match self {
-            Self::Nothing => None,
+            Self::Nothing | Self::Orphaned(_) => None,
             Self::Twin(committed) | Self::Unsure(committed) => Some(*committed),
         }
     }
