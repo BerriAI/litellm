@@ -151,6 +151,7 @@ def patched_transcription(monkeypatch):
         "proxy_logging_obj",
         MagicMock(
             pre_call_hook=AsyncMock(side_effect=lambda **kw: kw["data"]),
+            during_call_hook=AsyncMock(side_effect=lambda **kw: kw["data"]),
             post_call_failure_hook=AsyncMock(),
             post_call_response_headers_hook=AsyncMock(return_value={}),
             update_request_status=AsyncMock(),
