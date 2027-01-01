@@ -1088,6 +1088,14 @@ def _key_or_team_allows_client_message_redaction_opt_out(
     )
 
 
+def client_message_redaction_opt_out_allowed(
+    request_body: Mapping[str, object] | None, user_api_key_dict: UserAPIKeyAuth
+) -> bool:
+    return not redacts_no_log_request(request_body) and _key_or_team_allows_client_message_redaction_opt_out(
+        user_api_key_dict
+    )
+
+
 def _key_or_team_allows_client_pricing_override(
     user_api_key_dict: UserAPIKeyAuth,
 ) -> bool:
@@ -1125,7 +1133,9 @@ def _opts_out_of_message_redaction(fields: Mapping[str, object]) -> bool:
     return "turn_off_message_logging" in fields and _is_false_like(fields["turn_off_message_logging"])
 
 
-def _strip_client_message_redaction_opt_out(data: dict[str, object]) -> None:
+def strip_client_message_redaction_opt_out(data: dict[str, object], *, opt_out_allowed: bool) -> None:
+    if opt_out_allowed or litellm.turn_off_message_logging is not True:
+        return
     stripped: Final[list[str]] = []
     if _opts_out_of_message_redaction(data):
         stripped.append("turn_off_message_logging")
@@ -4008,7 +4018,7 @@ def _cleaned_request_headers(
     return headers
 
 
-def _logging_safe_headers_from(headers: Mapping[str, str]) -> Mapping[str, str]:
+def logging_safe_headers_from(headers: Mapping[str, str]) -> Mapping[str, str]:
     from litellm.proxy.mcp_server.utils import upstream_credential_headers
 
     mcp_credential_headers: Final = upstream_credential_headers(headers)
@@ -4023,14 +4033,29 @@ def logging_safe_request_headers(
     user_api_key_dict: UserAPIKeyAuth,
 ) -> Mapping[str, str]:
     """The caller's headers as logging callbacks may see them, with proxy and provider credentials removed or masked."""
-    return _logging_safe_headers_from(
-        _cleaned_request_headers(
+    return logging_safe_headers_from(
+        caller_request_headers(
             request,
             general_settings,
             allow_client_message_redaction_opt_out=_key_or_team_allows_client_message_redaction_opt_out(
                 user_api_key_dict
             ),
         )
+    )
+
+
+def caller_request_headers(
+    request: Request,
+    general_settings: Mapping[str, object] | None,
+    *,
+    allow_client_message_redaction_opt_out: bool,
+    iap_authenticated: bool = False,
+) -> Mapping[str, str]:
+    return _cleaned_request_headers(
+        request,
+        general_settings,
+        allow_client_message_redaction_opt_out=allow_client_message_redaction_opt_out,
+        iap_authenticated=iap_authenticated,
     )
 
 
@@ -4064,7 +4089,7 @@ def guardrail_request_context(
     return {
         "url": _url_with_redacted_query_values(request),
         "method": request.method if isinstance(request, Request) else "GET",
-        "headers": _logging_safe_headers_from(headers),
+        "headers": logging_safe_headers_from(headers),
     }
 
 
@@ -4124,9 +4149,10 @@ async def add_litellm_data_to_request(
     # These keys are injected by the proxy itself below — user-supplied values
     # must not be trusted.
     _allow_client_mock_response: Final = _key_or_team_allows_client_mock_response(user_api_key_dict)
-    _redacts_no_log: Final = redacts_no_log_request(as_str_mapping(_DECODED_JSON.validate_python(data)))
-    _allow_client_message_redaction_opt_out = (
-        not _redacts_no_log and _key_or_team_allows_client_message_redaction_opt_out(user_api_key_dict)
+    _request_body: Final = as_str_mapping(_DECODED_JSON.validate_python(data))
+    _redacts_no_log: Final = redacts_no_log_request(_request_body)
+    _allow_client_message_redaction_opt_out: Final = client_message_redaction_opt_out_allowed(
+        _request_body, user_api_key_dict
     )
     drop_client_set_user_api_key_fields(_body)
     for _internal_key in _UNTRUSTED_ROOT_CONTROL_FIELDS:
@@ -4170,7 +4196,7 @@ async def add_litellm_data_to_request(
         ),
         general_settings_view or {},
     )
-    _logging_safe_headers: Final = _logging_safe_headers_from(_headers)
+    _logging_safe_headers: Final = logging_safe_headers_from(_headers)
     verbose_proxy_logger.debug("Request Headers: %s", _logging_safe_headers)
     verbose_proxy_logger.debug("Raw Headers: %s", _raw_headers)
 
@@ -4387,8 +4413,7 @@ async def add_litellm_data_to_request(
     # so JSON-string metadata cannot smuggle callback credentials past the dict guard.
     _strip_client_callback_credentials(data)
 
-    if not _allow_client_message_redaction_opt_out and litellm.turn_off_message_logging is True:
-        _strip_client_message_redaction_opt_out(data)
+    strip_client_message_redaction_opt_out(data, opt_out_allowed=_allow_client_message_redaction_opt_out)
 
     # Fill in the proxy_server_request body snapshot now that metadata has
     # been parsed. Consumers (standard_logging_payload, lago,

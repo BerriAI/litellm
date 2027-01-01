@@ -56,7 +56,6 @@ from typing import (
     Union,
     cast,
     get_args,
-    get_type_hints,
     overload,
 )
 from urllib.parse import urlparse
@@ -603,6 +602,7 @@ from litellm.proxy.auth.model_checks import (
 from litellm.proxy.auth.password_policy import validate_password_not_breached, validate_password_policy
 from litellm.proxy.auth.user_api_key_auth import (  # noqa: F401, RUF100  # legacy module exports
     fetch_global_spend_with_event_coordination,
+    is_iap_authenticated,
     user_api_key_auth,
     user_api_key_auth_accepted_websocket_for_model,
     user_api_key_auth_live_websocket,
@@ -895,14 +895,19 @@ from litellm.proxy.litellm_pre_call_utils import (
     LiteLLMProxyRequestSetup,
     add_litellm_data_to_request,
     caller_credential_fields,
+    caller_request_headers,
+    client_message_redaction_opt_out_allowed,
     drop_client_set_user_api_key_fields,
+    filter_iap_provider_headers,
+    logging_safe_headers_from,
     parse_litellm_settings_drop_params,
+    refresh_proxy_server_request_body_snapshot,
     request_routing_metadata,
     request_served_model,
     sanitize_for_log,
     should_auto_drop_params_for_agentic_cli,
+    strip_client_message_redaction_opt_out,
     strip_queued_request_callback_credentials,
-    with_masked_user_config,
 )
 from litellm.proxy.logging_endpoints.callback_logs_endpoints import (
     rust_control_plane_router,
@@ -22093,20 +22098,34 @@ async def async_queue_request(
         str_keyed_body: Final = as_str_mapping(queued_body)
         data: Final = str_keyed_body if isinstance(str_keyed_body, dict) else {**unpackable_mapping(queued_body)}
         data.pop(STREAM_USAGE_INJECTED_FIELD, None)
+        redaction_opt_out_allowed: Final = client_message_redaction_opt_out_allowed(data, user_api_key_dict)
         drop_client_set_user_api_key_fields(data)
+        strip_client_message_redaction_opt_out(data, opt_out_allowed=redaction_opt_out_allowed)
         strip_queued_request_callback_credentials(data)
         await refuse_s3_media_the_key_may_not_read(
             data, user_api_key_dict, general_settings, proxy_logging_obj.get_proxy_hook("managed_files")
         )
 
-        # Include original request and headers in the data
+        queue_settings: Final = general_settings_view()
+        caller_headers: Final = await filter_iap_provider_headers(
+            request,
+            caller_request_headers(
+                request,
+                queue_settings,
+                allow_client_message_redaction_opt_out=redaction_opt_out_allowed,
+                iap_authenticated=is_iap_authenticated(request),
+            ),
+            queue_settings,
+        )
+        logged_headers: Final = dict(logging_safe_headers_from(caller_headers))
         data["proxy_server_request"] = {
             "url": str(request.url),
             "method": request.method,
-            "headers": safe_get_request_headers(request).copy(),
-            "body": with_masked_user_config(data),
+            "headers": logged_headers,
+            "body": None,
             "caller_credential_fields": caller_credential_fields(data),
         }
+        refresh_proxy_server_request_body_snapshot(data)
 
         data["model"] = (
             general_settings.get("completion_model", None)  # server default
@@ -22132,9 +22151,7 @@ async def async_queue_request(
         queued_metadata["user_api_key"] = logged_api_key
         queued_metadata["user_api_key_hash"] = logged_api_key
         queued_metadata.update(LiteLLMProxyRequestSetup.get_tenant_logging_metadata(user_api_key_dict))
-        _headers: Final = safe_get_request_headers(request).copy()
-        _headers.pop("authorization", None)  # do not store the original `sk-..` api key in the db
-        queued_metadata["headers"] = _headers
+        queued_metadata["headers"] = logged_headers
         queued_metadata["user_api_key_alias"] = getattr(user_api_key_dict, "key_alias", None)
         queued_metadata["user_api_key_user_id"] = user_api_key_dict.user_id
         queued_metadata["user_api_key_team_id"] = getattr(user_api_key_dict, "team_id", None)
@@ -22144,7 +22161,7 @@ async def async_queue_request(
         )
         queued_metadata["endpoint"] = str(request.url)
         LiteLLMProxyRequestSetup.add_litellm_metadata_from_request_headers(
-            headers=_headers, data=data, _metadata_variable_name="metadata"
+            headers=dict(caller_headers), data=data, _metadata_variable_name="metadata"
         )
         queued_tags: Final = LiteLLMProxyRequestSetup.merged_request_tags(
             request=request,
