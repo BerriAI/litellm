@@ -6908,6 +6908,58 @@ def test_a_saved_prompt_naming_a_provider_model_is_not_judged_by_other_models_of
     )
 
 
+@pytest.mark.parametrize(
+    ("param", "opt_in"),
+    [
+        ("api_base", "api_base"),
+        ("base_url", "base_url"),
+        ("aws_sts_endpoint", "aws_sts_endpoint"),
+    ],
+)
+@pytest.mark.parametrize("other_deployment_id", [None, "hosted_vllm/shared-name"])
+def test_a_provider_model_name_does_not_carry_its_deployments_opt_in_for_a_connection_setting(
+    param: str, opt_in: str, other_deployment_id: str | None
+) -> None:
+    opted_in: Final = {
+        "model_name": "opted-in-group",
+        "litellm_params": {
+            "model": "hosted_vllm/shared-name",
+            "api_base": "http://127.0.0.1:1/v1",
+            "configurable_clientside_auth_params": [opt_in],
+        },
+    }
+    never_opted_in: Final = {
+        "model_name": "admin-only",
+        "litellm_params": {"model": "hosted_vllm/other-model", "api_base": "http://127.0.0.1:1/v1"},
+        "model_info": {"id": other_deployment_id},
+    }
+    router: Final = Router(model_list=[opted_in, *([never_opted_in] if other_deployment_id else [])])
+    assert is_request_body_safe(
+        request_body={"model": "opted-in-group", param: "caller-chosen"},
+        general_settings={},
+        llm_router=router,
+        model="opted-in-group",
+    )
+    with pytest.raises(ValueError, match=f"Rejected Request: {param} is not allowed in request body"):
+        is_request_body_safe(
+            request_body={"model": "hosted_vllm/shared-name", param: "caller-chosen"},
+            general_settings={},
+            llm_router=router,
+            model="hosted_vllm/shared-name",
+        )
+    with pytest.raises(ValueError, match=f"Rejected Request: {param} is not allowed in request body"):
+        is_request_body_safe(
+            request_body={
+                "model": "opted-in-group",
+                "fallbacks": ["hosted_vllm/shared-name"],
+                param: "caller-chosen",
+            },
+            general_settings={},
+            llm_router=router,
+            model="opted-in-group",
+        )
+
+
 @pytest.mark.parametrize("param", _AWS_CREDENTIAL_AND_REGION_PARAMS)
 @pytest.mark.parametrize("value", [None, "caller-chosen"])
 @pytest.mark.parametrize("nested_under", [None, "extra_body"])
