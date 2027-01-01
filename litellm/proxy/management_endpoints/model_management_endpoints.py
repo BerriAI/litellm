@@ -74,6 +74,7 @@ from litellm.proxy._types import (
     ProxyErrorTypes,
     ProxyException,
     ReconcileOutcome,
+    SpecialModelNames,
     TeamModelAddRequest,
     TeamModelDeleteRequest,
     UserAPIKeyAuth,
@@ -157,6 +158,7 @@ from litellm.proxy.spend_tracking.ptu_feature_flag import (
 )
 from litellm.proxy.utils import PrismaClient, ProxyLogging
 from litellm.repositories.chunked_in import find_many_in
+from litellm.repositories.config_repository import ConfigParam, ConfigRepository
 from litellm.repositories.credentials_repository import CredentialsRepository
 from litellm.repositories.model_repository import ModelRepository
 from litellm.repositories.prisma_protocols import TableActions
@@ -2182,6 +2184,22 @@ async def _patch_model_once(
 
         written_team_id: Final = destination_team_id or db_model.model_info.team_id
         written_name: Final = _get_public_model_name(effective_patch, db_model)
+        stored_name: Final = db_model.model_info.team_public_model_name or db_model.model_name
+        patched_public_name: Final = (
+            effective_patch.model_info.team_public_model_name
+            if effective_patch.model_info is not None and destination_team_id is None
+            else None
+        )
+        for public_name in frozenset(name for name in (written_name, patched_public_name) if name):
+            if (public_name, written_team_id) != (stored_name, db_model.model_info.team_id):
+                await ModelManagementAuthChecks.authorize_team_model_name(
+                    public_name=public_name,
+                    team_id=written_team_id,
+                    user_api_key_dict=user_api_key_dict,
+                    prisma_client=prisma_client,
+                    llm_router=llm_router,
+                    written_model_id=model_id,
+                )
         _raise_if_model_update_adds_missing_rate_limits(
             existing=db_model,
             written_name=written_name,
@@ -3079,18 +3097,115 @@ def _held_access_group_names(value: object) -> frozenset[str]:
     return empty.union(*(_held_access_group_texts(item) for item in items))
 
 
-def _groups_held_outside_team(model_info: object, team_id: str) -> frozenset[str]:
+def _groups_held_outside_team(model_info: object, team_id: str, written_model_id: str | None) -> frozenset[str]:
     info: Final = model_info_as_mapping(model_info) or {}
-    return frozenset() if info.get("team_id") == team_id else _held_access_group_names(info.get("access_groups"))
+    if info.get("team_id") == team_id or (written_model_id is not None and info.get("id") == written_model_id):
+        return frozenset()
+    return _held_access_group_names(info.get("access_groups"))
 
 
 def _access_groups_held_outside_team(
-    llm_router: Router | None, stored_model_infos: Sequence[object], team_id: str
+    llm_router: Router | None,
+    stored_model_infos: Sequence[object],
+    team_id: str,
+    written_model_id: str | None = None,
 ) -> frozenset[str]:
     deployments: Final = _OBJECT_LIST.validate_python(llm_router.registry().all()) if llm_router is not None else []
     loaded: Final = tuple(_STR_OBJECT_DICT.validate_python(deployment).get("model_info") for deployment in deployments)
     empty: Final[frozenset[str]] = frozenset()
-    return empty.union(*(_groups_held_outside_team(info, team_id) for info in (*loaded, *stored_model_infos)))
+    return empty.union(
+        *(_groups_held_outside_team(info, team_id, written_model_id) for info in (*loaded, *stored_model_infos))
+    )
+
+
+_GRANTING_MODEL_NAMES: Final = frozenset(
+    (SpecialModelNames.all_proxy_models.value, SpecialModelNames.all_team_models.value)
+)
+_GROUPED_MODEL_INFOS_SQL: Final = """
+SELECT model_id, model_info FROM "LiteLLM_ProxyModelTable" WHERE model_info::text LIKE '%access_groups%'
+"""
+
+
+class _RawQueryDatabase(Protocol):
+    async def query_raw(self, query: str, *args: object) -> Sequence[Mapping[str, object]]: ...
+
+
+class _WriterRawQueryClient(Protocol):
+    @property
+    def writer_db(self) -> _RawQueryDatabase: ...
+
+
+async def _writer_model_infos(prisma_client: PrismaClient, written_model_id: str | None = None) -> tuple[object, ...]:
+    writer: Final = require_attributes(prisma_client, _WriterRawQueryClient, "writer_db").writer_db
+    rows: Final = await writer.query_raw(_GROUPED_MODEL_INFOS_SQL)
+    return tuple(
+        row.get("model_info") for row in rows if written_model_id is None or row.get("model_id") != written_model_id
+    )
+
+
+def _proxy_alias_names(llm_router: Router | None) -> frozenset[str]:
+    router_aliases: Final[frozenset[str]] = (
+        frozenset(llm_router.registry().aliases()) if llm_router is not None else frozenset()
+    )
+    return router_aliases | frozenset(litellm.model_alias_map or ())
+
+
+def _granting_name_reason(
+    public_name: str,
+    team_id: str,
+    llm_router: Router | None,
+    stored_model_infos: Sequence[object],
+    written_model_id: str | None,
+    saved_alias_names: frozenset[str],
+) -> str | None:
+    if public_name in _GRANTING_MODEL_NAMES:
+        return "a reserved model name"
+    if public_name in _proxy_alias_names(llm_router) | saved_alias_names:
+        return "a proxy model alias"
+    if public_name in _access_groups_held_outside_team(llm_router, stored_model_infos, team_id, written_model_id):
+        return "an access group that models outside the team are in"
+    return None
+
+
+def _saved_alias_keys(param: ConfigParam | None, key: str) -> frozenset[str]:
+    if param is None:
+        return frozenset()
+    try:
+        settings: Final = _STR_OBJECT_DICT.validate_python(param.param_value)
+        aliases: Final = _STR_OBJECT_DICT.validate_python(settings.get(key) or {})
+    except ValidationError:
+        return frozenset()
+    return frozenset(aliases)
+
+
+async def _saved_param(config: ConfigRepository, param_name: str) -> ConfigParam | None:
+    try:
+        return await config.get_param(param_name)
+    except ValueError:
+        return None
+
+
+async def _saved_alias_names(prisma_client: PrismaClient, config_owns: Callable[[str, str], bool]) -> frozenset[str]:
+    """Saved aliases count only where the config file does not set the same field, since its value wins."""
+    config: Final = ConfigRepository(prisma_client, use_writer=True)
+    router_aliases: Final[frozenset[str]] = (
+        frozenset()
+        if config_owns("router_settings", "model_group_alias")
+        else _saved_alias_keys(await _saved_param(config, "router_settings"), "model_group_alias")
+    )
+    global_aliases: Final[frozenset[str]] = (
+        frozenset()
+        if config_owns("litellm_settings", "model_alias_map")
+        else _saved_alias_keys(await _saved_param(config, "litellm_settings"), "model_alias_map")
+    )
+    return router_aliases | global_aliases
+
+
+def _proxy_config_owns(section: str, key: str) -> bool:
+    from litellm.proxy.proxy_server import proxy_config
+
+    store: Final = proxy_config.router_settings if section == "router_settings" else proxy_config.litellm_settings
+    return store.owned_by_config(key)
 
 
 class ModelManagementAuthChecks:
@@ -3251,14 +3366,64 @@ class ModelManagementAuthChecks:
     ) -> Literal[True]:
         """The saved models are read too, from the writer, so a group a proxy admin added through another pod counts before this pod or a read replica has it."""
         added: Final = ModelManagementAuthChecks.access_groups_added(model_info, user_api_key_dict, existing_model_info)
-        all_models: Final[prisma_types.LiteLLM_ProxyModelTableWhereInput] = {}
-        rows: Final = await prisma_client.writer_db.litellm_proxymodeltable.find_many(where=all_models) if added else ()
         return ModelManagementAuthChecks.can_user_add_access_groups(
             model_info=model_info,
             user_api_key_dict=user_api_key_dict,
             existing_model_info=existing_model_info,
             llm_router=llm_router,
-            stored_model_infos=tuple(row.model_info for row in rows),
+            stored_model_infos=await _writer_model_infos(prisma_client) if added else (),
+        )
+
+    @staticmethod
+    def can_user_name_team_model(
+        public_name: str | None,
+        team_id: str | None,
+        user_api_key_dict: UserAPIKeyAuth,
+        llm_router: Router | None = None,
+        stored_model_infos: Sequence[object] = (),
+        written_model_id: str | None = None,
+        saved_alias_names: frozenset[str] = frozenset(),
+    ) -> Literal[True]:
+        """A team model's public name joins its team's model list, where a reserved name, a proxy alias, or an access
+        group name grants models outside the team."""
+        if user_api_key_dict.user_role == LitellmUserRoles.PROXY_ADMIN or not public_name or not team_id:
+            return True
+        reason: Final = _granting_name_reason(
+            public_name, team_id, llm_router, stored_model_infos, written_model_id, saved_alias_names
+        )
+        if reason is None:
+            return True
+        raise ProxyException(
+            message=(
+                f"Only a proxy admin can name a team model {public_name!r}, because it is {reason}. "
+                f"Pick another name. Your role={user_api_key_dict.user_role}."
+            ),
+            type=ProxyErrorTypes.auth_error.value,
+            code=status.HTTP_403_FORBIDDEN,
+            param="model_name",
+        )
+
+    @staticmethod
+    async def authorize_team_model_name(
+        public_name: str | None,
+        team_id: str | None,
+        user_api_key_dict: UserAPIKeyAuth,
+        prisma_client: PrismaClient,
+        llm_router: Router | None,
+        written_model_id: str | None = None,
+        config_owns: Callable[[str, str], bool] = _proxy_config_owns,
+    ) -> Literal[True]:
+        checked: Final = (
+            bool(public_name) and bool(team_id) and user_api_key_dict.user_role != LitellmUserRoles.PROXY_ADMIN
+        )
+        return ModelManagementAuthChecks.can_user_name_team_model(
+            public_name=public_name,
+            team_id=team_id,
+            user_api_key_dict=user_api_key_dict,
+            llm_router=llm_router,
+            stored_model_infos=await _writer_model_infos(prisma_client, written_model_id) if checked else (),
+            written_model_id=written_model_id,
+            saved_alias_names=await _saved_alias_names(prisma_client, config_owns) if checked else frozenset(),
         )
 
     @staticmethod
@@ -3802,6 +3967,13 @@ async def add_new_model(
 
         await ModelManagementAuthChecks.authorize_access_group_additions(
             model_info=model_params.model_info,
+            user_api_key_dict=user_api_key_dict,
+            prisma_client=prisma_client,
+            llm_router=llm_router,
+        )
+        await ModelManagementAuthChecks.authorize_team_model_name(
+            public_name=model_params.model_name or model_params.model_info.team_public_model_name,
+            team_id=model_params.model_info.team_id,
             user_api_key_dict=user_api_key_dict,
             prisma_client=prisma_client,
             llm_router=llm_router,
