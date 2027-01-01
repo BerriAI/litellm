@@ -13,6 +13,26 @@ from litellm.llms.black_forest_labs.common_utils import (
     BlackForestLabsError,
     assert_bfl_polling_url,
 )
+from litellm.llms.black_forest_labs.image_edit.transformation import BlackForestLabsImageEditConfig
+from litellm.llms.black_forest_labs.image_generation.transformation import BlackForestLabsImageGenerationConfig
+
+
+@pytest.mark.parametrize("config", [BlackForestLabsImageGenerationConfig(), BlackForestLabsImageEditConfig()])
+@pytest.mark.parametrize(
+    ("api_base", "url"),
+    [
+        ("https://api.bfl.ai", "https://api.bfl.ai/v1/flux-kontext-pro"),
+        ("https://api.bfl.ai/v1", "https://api.bfl.ai/v1/flux-kontext-pro"),
+        ("https://api.bfl.ai/v1/", "https://api.bfl.ai/v1/flux-kontext-pro"),
+        ("https://gateway.internal/bfl", "https://gateway.internal/bfl/v1/flux-kontext-pro"),
+        ("https://api.bfl.ai/v1/flux-kontext-pro", "https://api.bfl.ai/v1/flux-kontext-pro"),
+    ],
+)
+def test_the_submit_url_has_one_version_segment_however_the_base_is_written(config, api_base: str, url: str):
+    optional: dict = (
+        {"api_key": None, "optional_params": {}} if hasattr(config, "transform_image_generation_request") else {}
+    )
+    assert config.get_complete_url(model="flux-kontext-pro", api_base=api_base, litellm_params={}, **optional) == url
 
 
 class TestAssertBflPollingUrl:

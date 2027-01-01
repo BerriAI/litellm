@@ -14,7 +14,6 @@ from typing import TYPE_CHECKING, Any, Final
 import httpx
 from pydantic import ConfigDict, TypeAdapter
 
-from litellm.litellm_core_utils.url_utils import join_api_base
 from litellm.llms.base_llm.image_generation.transformation import (
     BaseImageGenerationConfig,
 )
@@ -29,6 +28,7 @@ from ..common_utils import (
     DEFAULT_API_BASE,
     IMAGE_GENERATION_MODELS,
     BlackForestLabsError,
+    bfl_submit_url,
 )
 
 if TYPE_CHECKING:
@@ -208,7 +208,7 @@ class BlackForestLabsImageGenerationConfig(BaseImageGenerationConfig):
         base_url: Final = api_base or get_secret_str("BFL_API_BASE") or DEFAULT_API_BASE
 
         endpoint: Final = self._get_model_endpoint(model)
-        return join_api_base(base_url, endpoint)
+        return bfl_submit_url(base_url, endpoint)
 
     def transform_image_generation_request(
         self,
