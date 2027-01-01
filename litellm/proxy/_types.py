@@ -1719,6 +1719,7 @@ class UpdateMCPServerRequest(LiteLLMPydanticObjectBase):
     rpm: int | None = Field(default=None, ge=0)
     events: MCPServerEventsConfig | None = None
     auth_profiles: JsonValue = Field(default=None, exclude=True, repr=False)
+    _credentials_hidden_by_read: bool = PrivateAttr(default=False)
 
     @model_validator(mode="after")
     def validate_protocol_transport(self) -> "UpdateMCPServerRequest":
@@ -1731,6 +1732,21 @@ class UpdateMCPServerRequest(LiteLLMPydanticObjectBase):
             self.transport,
         )
         return self
+
+    @model_validator(mode="wrap")
+    @classmethod
+    def keep_credentials_hidden_from_a_read(cls, values: object, handler: ModelWrapValidatorHandler[Self]) -> Self:
+        """A read shows stored credentials as null, so null next to ``updated_at``, which only a read returns, is
+        that answer sent back. Null in any other update clears them."""
+        if not isinstance(values, dict) or "updated_at" not in values or values.get("credentials") is not None:
+            return handler(values)
+        request: Final = handler({key: value for key, value in values.items() if key != "credentials"})
+        request._credentials_hidden_by_read = "credentials" in values
+        return request
+
+    @property
+    def credentials_hidden_by_read(self) -> bool:
+        return self._credentials_hidden_by_read
 
     @model_validator(mode="before")
     @classmethod

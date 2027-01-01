@@ -187,6 +187,14 @@ _TokenExchangeColumnField: TypeAlias = Literal[
     "subject_token_type",
     "token_exchange_profile",
 ]
+_CREDENTIAL_DESTINATION_FIELDS: Final = (
+    "auth_type",
+    "url",
+    "spec_path",
+    "issuer",
+    "token_url",
+    "token_exchange_endpoint",
+)
 _TOKEN_EXCHANGE_COLUMN_FIELDS: Final["frozenset[_TokenExchangeColumnField]"] = frozenset(
     {
         "token_exchange_endpoint",
@@ -1530,6 +1538,15 @@ def _judge_write(
     check(_as_server(existing), _as_server(existing, written))
 
 
+def _moves_hidden_credentials(
+    data: UpdateMCPServerRequest, prepared_data: Mapping[str, object], existing: object
+) -> bool:
+    return data.credentials_hidden_by_read and any(
+        field in prepared_data and prepared_data[field] != getattr(existing, field, None)
+        for field in _CREDENTIAL_DESTINATION_FIELDS
+    )
+
+
 async def update_mcp_server(
     prisma_client: PrismaClient,
     data: UpdateMCPServerRequest,
@@ -1571,7 +1588,15 @@ async def update_mcp_server(
     explicit_te_write: Final = bool(_TOKEN_EXCHANGE_COLUMN_FIELDS & prepared_data.keys())
     url_provided: Final = "url" in prepared_data and prepared_data["url"] is not None
     issuer_provided: Final = "issuer" in prepared_data
-    if data.auth_type or has_credentials or explicit_te_write or url_provided or issuer_provided or check is not None:
+    if (
+        data.auth_type
+        or has_credentials
+        or explicit_te_write
+        or url_provided
+        or issuer_provided
+        or data.credentials_hidden_by_read
+        or check is not None
+    ):
         existing = await _db_find_mcp_server_row(
             prisma_client, data.server_id, use_writer=expected_updated_at is not None
         )
@@ -1639,8 +1664,11 @@ async def update_mcp_server(
     )
     data_dict: Final = {**edited_credentials, **prepared_data, **submitted_credentials, **cleared_auth_fields}
 
-    # Clear stale credentials when auth_type changes but no new credentials provided
-    if auth_type_changed and "credentials" not in data_dict:
+    # Clear stale credentials when auth_type changes but no new credentials provided, and the ones a read could not
+    # show when saving it back would send them somewhere else
+    if (auth_type_changed and "credentials" not in data_dict) or _moves_hidden_credentials(
+        data, prepared_data, existing
+    ):
         data_dict["credentials"] = None
 
     # An explicit column write that does not touch credentials must still migrate

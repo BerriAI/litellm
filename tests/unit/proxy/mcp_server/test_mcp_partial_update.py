@@ -17,7 +17,7 @@ import pytest
 from fastapi import HTTPException
 from prisma import Json, models
 
-from litellm.proxy._types import NewMCPServerRequest, UpdateMCPServerRequest
+from litellm.proxy._types import LiteLLM_MCPServerTable, NewMCPServerRequest, UpdateMCPServerRequest
 from litellm.proxy.mcp_server.db import (
     create_mcp_server,
     decrypt_credentials,
@@ -1526,3 +1526,55 @@ async def test_issuer_edit_preserves_replacement_with_same_client_id(replacement
     assert credentials["dcr_server_url"] == "https://new.example/mcp"
     assert credentials.get("client_secret") == replacement.get("client_secret")
     assert credentials.get("token_endpoint_auth_method") == replacement.get("token_endpoint_auth_method")
+
+
+async def _credentials_written_by(body: dict[str, object]) -> object:
+    """What a PUT of ``body`` writes over a stored api_key credential, or "kept" when it leaves the column alone."""
+    prisma: Final = _mock_prisma()
+    stored: Final = _existing_row("api_key", credentials={"auth_value": "stored"})
+    stored.configure_mock(url="https://upstream.example/mcp", spec_path=None, issuer=None, token_url=None)
+    prisma.db.litellm_mcpservertable.find_unique = AsyncMock(return_value=stored)
+    await update_mcp_server(prisma, UpdateMCPServerRequest.model_validate(body), "test-user")
+    return prisma.db.litellm_mcpservertable.update.call_args[1]["data"].get("credentials", "kept")
+
+
+def _read_server_body() -> dict[str, object]:
+    return LiteLLM_MCPServerTable(
+        server_id="my-test-server",
+        alias="saved",
+        transport="http",
+        url="https://upstream.example/mcp",
+        auth_type="api_key",
+        credentials=None,
+        updated_at=datetime(2026, 1, 1, tzinfo=timezone.utc),
+    ).model_dump(mode="json")
+
+
+@pytest.mark.asyncio
+async def test_saving_back_a_server_as_read_keeps_the_credential_the_read_hid():
+    assert await _credentials_written_by({**_read_server_body(), "description": "new text"}) == "kept"
+
+
+@pytest.mark.asyncio
+async def test_saving_back_a_server_as_read_with_a_new_credential_stores_it():
+    written: Final = await _credentials_written_by({**_read_server_body(), "credentials": {"auth_value": "new"}})
+
+    assert decrypt_credentials(json.loads(written))["auth_value"] == "new"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "body",
+    [
+        {"server_id": "my-test-server", "credentials": None},
+        {"server_id": "my-test-server", "auth_type": "api_key", "credentials": None},
+        {**_read_server_body(), "auth_type": "none"},
+        {**_read_server_body(), "auth_type": "bearer_token"},
+        {**_read_server_body(), "auth_type": None},
+        {**_read_server_body(), "url": "https://moved.example/mcp"},
+        {**_read_server_body(), "url": None, "spec_path": "https://moved.example/openapi.json"},
+        {**_read_server_body(), "token_url": "https://moved.example/token"},
+    ],
+)
+async def test_an_explicit_null_or_a_new_destination_still_clears_the_credential(body):
+    assert _credentials_cleared(await _credentials_written_by(body))
