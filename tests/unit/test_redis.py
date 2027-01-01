@@ -1387,6 +1387,23 @@ def test_sync_client_prefers_cluster_over_url_via_env_var(mock_init_cluster, mon
     assert len(call_kwargs["startup_nodes"]) == 1
 
 
+@pytest.mark.parametrize(
+    "nodes_in_environment",
+    [json.dumps([{"host": "environment-node.example.com", "port": 7000}]), "not-json"],
+    ids=["other-cluster", "malformed"],
+)
+@patch("litellm._redis.redis.RedisCluster")
+def test_sync_client_connects_to_the_configured_cluster_over_the_environments(
+    mock_cluster: MagicMock, nodes_in_environment: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("REDIS_CLUSTER_NODES", nodes_in_environment)
+
+    get_redis_client(startup_nodes=[{"host": "configured-node.example.com", "port": 6379}])
+
+    nodes: Final = mock_cluster.call_args.kwargs["startup_nodes"]
+    assert [(node.host, node.port) for node in nodes] == [("configured-node.example.com", 6379)]
+
+
 @patch("litellm._redis.redis.Sentinel")
 def test_sync_sentinel_uses_sentinel_password_and_master_password(mock_sentinel_cls):
     """Sentinel auth must be passed to the sentinel, not the Redis master client."""
