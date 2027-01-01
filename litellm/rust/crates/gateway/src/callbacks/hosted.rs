@@ -6,8 +6,8 @@ use std::sync::Arc;
 
 use futures_util::future::BoxFuture;
 use litellm_callbacks::{
-    CallbackError, ErasedCallback, HookInput, HookOutput, HostReply, HostRequest, RequestState,
-    hosted_coroutine,
+    CallbackError, ErasedCallback, HookInput, HookOutput, Host, HostReply, HostRequest,
+    RequestState, hosted_coroutine,
 };
 use litellm_coroutine::CoroutineState;
 use serde_json::Value;
@@ -17,16 +17,28 @@ pub trait HostCallHandler: Send + Sync + 'static {
     fn handle(&self, call: &'static str, request: Value) -> BoxFuture<'_, HostReply>;
 }
 
-/// `callback`'s handler on `input`, each host call it makes answered by `handler`.
+/// `callback`'s handler on `input`, each host call it makes handled by `handler`.
 pub(crate) async fn turn(
     callback: Arc<dyn ErasedCallback>,
     input: HookInput,
     state: Option<RequestState>,
     handler: &dyn HostCallHandler,
 ) -> HookOutput {
-    let mut body = hosted_coroutine(move |host| async move {
+    run_with_host_calls(handler, move |host| async move {
         callback.handle_hosted(&input, state.as_ref(), host).await
-    });
+    })
+    .await?
+}
+
+/// Runs `run`, handling each host call it makes with `handler`.
+pub(crate) async fn run_with_host_calls<T, F>(
+    handler: &dyn HostCallHandler,
+    run: impl FnOnce(Host) -> F,
+) -> Result<T, CallbackError>
+where
+    F: Future<Output = T> + Send + 'static,
+{
+    let mut body = hosted_coroutine(run);
     loop {
         match body.resume().await {
             Ok(CoroutineState::Yielded(HostRequest {
@@ -34,7 +46,7 @@ pub(crate) async fn turn(
                 request,
                 reply,
             })) => reply.send(handler.handle(call, request).await),
-            Ok(CoroutineState::Complete(output)) => return output,
+            Ok(CoroutineState::Complete(output)) => return Ok(output),
             Err(error) => return Err(CallbackError::Failed(error.to_string())),
         }
     }
