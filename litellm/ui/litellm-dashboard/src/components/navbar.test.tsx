@@ -4,7 +4,11 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { renderWithProviders, screen, waitFor, within } from "../../tests/test-utils";
 import Navbar from "./navbar";
 
-vi.mock("next/navigation", () => ({ usePathname: () => "/api-keys", useRouter: () => ({ push: vi.fn() }) }));
+const { routerReplace } = vi.hoisted(() => ({ routerReplace: vi.fn() }));
+vi.mock("next/navigation", () => ({
+  usePathname: () => "/api-keys",
+  useRouter: () => ({ push: vi.fn(), replace: routerReplace }),
+}));
 
 // Mock the hooks and utilities
 vi.mock("@/components/networking", () => ({
@@ -130,12 +134,6 @@ vi.mock("@/utils/localStorageUtils", () => ({
 vi.mock("@/utils/cookieUtils", () => ({
   clearTokenCookies: vi.fn(),
 }));
-
-// Mock window.location.href for logout testing
-Object.defineProperty(window, "location", {
-  value: { href: "" },
-  writable: true,
-});
 
 describe("Navbar", () => {
   afterEach(() => {
@@ -311,7 +309,7 @@ describe("Navbar", () => {
     mockGetLocalStorageItemImpl = (key: string) => null;
   });
 
-  it("should handle logout functionality", async () => {
+  it("opens the logout page from the account menu", async () => {
     const user = userEvent.setup();
 
     renderWithProviders(<Navbar {...defaultProps} />);
@@ -325,11 +323,7 @@ describe("Navbar", () => {
     // Click logout
     await user.click(screen.getByText("Logout"));
 
-    const cookieUtils = vi.mocked(await import("@/utils/cookieUtils"));
-    expect(cookieUtils.clearTokenCookies).toHaveBeenCalled();
-    await waitFor(() => {
-      expect(window.location.href).toBe("https://example.com/logout");
-    });
+    expect(routerReplace).toHaveBeenCalledExactlyOnceWith("/ui/logout");
   });
 
   it("should not render dark mode toggle slider", () => {
