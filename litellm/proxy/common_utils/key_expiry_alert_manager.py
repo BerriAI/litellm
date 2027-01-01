@@ -12,6 +12,7 @@ from litellm.constants import (
     KEY_EXPIRY_ALERT_JOB_NAME,
     KEY_EXPIRY_ALERT_MAX_DAYS,
     LITELLM_KEY_EXPIRY_ALERT_CHECK_INTERVAL_SECONDS,
+    UI_SESSION_TOKEN_TEAM_ID,
 )
 from litellm.proxy.common_utils.key_expiry_alerts import key_expiry_alert_days
 from litellm.proxy.db.db_transaction_queue.pod_lock_manager import POD_LOCK_TARGET, PodLockManager
@@ -30,6 +31,7 @@ FROM "LiteLLM_VerificationToken"
 WHERE expires IS NOT NULL AND expires > $1::timestamp AND expires <= $2::timestamp
   AND (metadata ? 'key_expiry_alert_days' OR expires <= $3::timestamp)
   AND user_id IS NOT NULL AND (blocked = FALSE OR blocked IS NULL)
+  AND (team_id IS NULL OR team_id <> $4)
 """
 logger: Final = logging.getLogger(__name__)
 
@@ -169,6 +171,7 @@ class KeyExpiryAlertManager:
                 now,
                 now + timedelta(days=KEY_EXPIRY_ALERT_MAX_DAYS),
                 now + timedelta(days=default_days or 0),
+                UI_SESSION_TOKEN_TEAM_ID,
             )
         )
         keys: Final = tuple(key for row in rows if (key := _key_or_none(row)) is not None)
