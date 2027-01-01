@@ -580,6 +580,7 @@ class FalAIVideoConfig(BaseVideoConfig):
             seconds=seconds,
             size=size,
         )
+        video_object.hidden_params = {"custom_llm_provider": provider}
         video_object.usage = usage
         return video_object
 

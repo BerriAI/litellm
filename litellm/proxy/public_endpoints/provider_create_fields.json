@@ -3871,6 +3871,34 @@
     "default_model_placeholder": "resetdata/zai/glm-5.3"
   },
   {
+    "provider": "KLING",
+    "provider_display_name": "Kling",
+    "litellm_provider": "kling",
+    "credential_fields": [
+      {
+        "key": "api_base",
+        "label": "API Base",
+        "placeholder": null,
+        "tooltip": null,
+        "required": false,
+        "field_type": "text",
+        "options": null,
+        "default_value": null
+      },
+      {
+        "key": "api_key",
+        "label": "API Key",
+        "placeholder": null,
+        "tooltip": null,
+        "required": false,
+        "field_type": "password",
+        "options": null,
+        "default_value": null
+      }
+    ],
+    "default_model_placeholder": "kling-4.5-preview"
+  },
+  {
     "provider": "RUNWAYML",
     "provider_display_name": "Runwayml",
     "litellm_provider": "runwayml",

@@ -72368,6 +72368,21 @@
             "video"
         ]
     },
+    "kling/kling-4.5-preview": {
+        "litellm_provider": "kling",
+        "mode": "video_generation",
+        "output_cost_per_second": 0.246,
+        "output_cost_per_second_480p": 0.066,
+        "output_cost_per_second_1080p": 0.246,
+        "source": "https://kling.ai/dev/model-release/kling-4-5-preview",
+        "supported_modalities": [
+            "text",
+            "image"
+        ],
+        "supported_output_modalities": [
+            "video"
+        ]
+    },
     "runwayml/gen4_turbo": {
         "litellm_provider": "runwayml",
         "mode": "video_generation",

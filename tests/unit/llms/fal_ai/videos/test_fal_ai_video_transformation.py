@@ -3,6 +3,7 @@ import sys
 from collections.abc import Iterator
 from typing import Final
 from unittest.mock import AsyncMock, Mock
+from uuid import uuid4
 
 import httpx
 import pytest
@@ -10,10 +11,11 @@ import respx
 
 import litellm
 import litellm.llms.fal_ai.videos.transformation as fal_video_module
-from litellm.cost.video.calculator import default_video_cost_calculator
 from litellm.cost.image.providers.fal_ai import fal_ai_passthrough_cost
+from litellm.cost.video.calculator import default_video_cost_calculator
 from litellm.cost.video.pricing import video_generation_cost
 from litellm.exceptions import UnsupportedParamsError
+from litellm.llms.custom_httpx.http_handler import HTTPHandler
 from litellm.llms.fal_ai.videos.transformation import (
     FalAIVideoConfig,
     FalAIVideoError,
@@ -31,6 +33,25 @@ H3_MAX_TEXT_MODEL = "minimax/h3-max/text-to-video"
 H3_MAX_LOOP_MODEL = "minimax/h3-max/text-to-video/loop"
 H3_MAX_TURBO_IMAGE_MODEL = "minimax/h3-max-turbo/image-to-video"
 H3_MAX_MODEL = "minimax/h3-max/relight"
+
+
+def test_sdk_video_cost_keeps_fal_provider_when_model_path_starts_with_kling() -> None:
+    model: Final = "fal_ai/kling/v4.5-preview/text-to-video"
+    transport: Final = httpx.MockTransport(lambda _: httpx.Response(200, json={"request_id": "job"}))
+    with httpx.Client(transport=transport) as client:
+        video: Final = litellm.video_generation(
+            model=model,
+            prompt="A paper boat floats across a pond.",
+            api_key=uuid4().hex,
+            client=HTTPHandler(client=client),
+            seconds="3",
+            resolution="480p",
+        )
+    explicit: Final = litellm.completion_cost(
+        completion_response=video, call_type="create_video", model=model, custom_llm_provider="fal_ai"
+    )
+    assert explicit == pytest.approx(3 * litellm.model_cost[model]["output_cost_per_second_480p"])
+    assert litellm.completion_cost(completion_response=video, call_type="create_video", model=model) == explicit
 
 
 @pytest.mark.asyncio
