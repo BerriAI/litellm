@@ -1204,6 +1204,7 @@ class TestCiscoAIDefenseRedactionEdgeCases:
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize("typed", (False, True), ids=("dict-item", "typed-item"))
+    @pytest.mark.parametrize("structured", (False, True), ids=("text-verdict", "message-verdict"))
     @pytest.mark.parametrize(
         ("message", "tool_input", "redacted_message", "redacted_input", "strictest_action"),
         (
@@ -1215,7 +1216,14 @@ class TestCiscoAIDefenseRedactionEdgeCases:
         ids=("message", "input", "both", "neither"),
     )
     async def test_redact_keeps_message_text_and_custom_tool_input_apart(
-        self, typed: bool, message: str, tool_input: str, redacted_message: str, redacted_input: str, strictest_action: str
+        self,
+        typed: bool,
+        structured: bool,
+        message: str,
+        tool_input: str,
+        redacted_message: str,
+        redacted_input: str,
+        strictest_action: str,
     ) -> None:
         from litellm.types.llms.openai import ResponsesAPIResponse
         from litellm.types.responses.main import CustomToolCallOutputItem
@@ -1239,12 +1247,22 @@ class TestCiscoAIDefenseRedactionEdgeCases:
         clean_call: Final = {**call, "id": "ctc_2", "call_id": "call_2", "input": "pwd"}
 
         def inspect(**kwargs: object) -> object:
-            text: Final = kwargs["json"]["messages"][-1]["content"]
+            messages: Final = kwargs["json"]["messages"]
+            text: Final = messages[-1]["content"]
             if "123-45-6789" not in text:
                 return _safe_response()
-            return _redact_response(sanitized_text=text.replace("123-45-6789", "[REDACTED]"))
+            masked: Final = text.replace("123-45-6789", "[REDACTED]")
+            if structured:
+                return _redact_response(sanitized_messages=[*messages[:-1], {**messages[-1], "content": masked}])
+            return _redact_response(sanitized_text=masked)
 
-        data: Final = {"input": [{"role": "user", "content": "run it"}]}
+        data: Final = {
+            "input": [
+                {"role": "user", "content": "prepare the command"},
+                {"role": "assistant", "content": "ready"},
+                {"role": "user", "content": "run it"},
+            ]
+        }
         response: Final = ResponsesAPIResponse(id="resp_1", created_at=0, output=[text_item, call, clean_call])
         if typed:
             response.output[1] = CustomToolCallOutputItem(**call)

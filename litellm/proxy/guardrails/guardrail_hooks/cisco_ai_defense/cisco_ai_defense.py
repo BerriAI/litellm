@@ -64,6 +64,7 @@ from litellm.types.llms.openai import ResponsesAPIResponse
 from litellm.types.utils import (
     Choices,
     LLMResponseTypes,
+    Message,
     ModelResponse,
     ModelResponseStream,
     TextChoices,
@@ -125,6 +126,7 @@ class _ScanContext:
     message_order: tuple[int, ...] = ()
     keep_stricter_verdict: bool = False
     event_type: str | None = None
+    includes_request_history: bool = True
 
 
 @dataclass(frozen=True, slots=True)
@@ -513,9 +515,10 @@ class CiscoAIDefenseGuardrail(CiscoAIDefenseMcpMixin, CustomGuardrail):
             self._apply_chat_scan(
                 scan,
                 request_data,
-                "output",
+                _ScanContext(
+                    surface="chat", direction="output", keep_stricter_verdict=True, includes_request_history=False
+                ),
                 ModelResponse(choices=[Choices(message=message)]),
-                keep_stricter_verdict=True,
             )
         except HTTPException as error:
             return error
@@ -883,7 +886,8 @@ class CiscoAIDefenseGuardrail(CiscoAIDefenseMcpMixin, CustomGuardrail):
         event_type: str | None = None,
     ) -> object:
         scan: Final = await self._send_chat_inspection(messages, request_data, user_api_key_dict, direction)
-        return self._apply_chat_scan(scan, request_data, direction, response_obj, call_type=call_type, event_type=event_type)
+        context: Final = _ScanContext(surface="chat", direction=direction, call_type=call_type, event_type=event_type)
+        return self._apply_chat_scan(scan, request_data, context, response_obj)
 
     async def _send_chat_inspection(
         self,
@@ -917,11 +921,8 @@ class CiscoAIDefenseGuardrail(CiscoAIDefenseMcpMixin, CustomGuardrail):
         self,
         scan: _ChatScan,
         request_data: dict[str, object],  # mutable-ok: the verdict is recorded on the request
-        direction: str,
+        context: _ScanContext,
         response_obj: object,
-        keep_stricter_verdict: bool = False,
-        call_type: str | None = None,
-        event_type: str | None = None,
     ) -> object:
         if isinstance(scan.outcome, HTTPException):
             raise scan.outcome
@@ -930,21 +931,14 @@ class CiscoAIDefenseGuardrail(CiscoAIDefenseMcpMixin, CustomGuardrail):
                 scan.outcome,
                 request_data=request_data,
                 start_time=scan.start_time,
-                surface="chat",
-                direction=direction,
+                surface=context.surface,
+                direction=context.direction,
                 end_time=scan.end_time,
             )
         return self._finalize_inspection(
             inspect_response=scan.outcome,
             request_data=request_data,
-            context=_ScanContext(
-                surface="chat",
-                direction=direction,
-                call_type=call_type,
-                message_order=scan.message_order,
-                keep_stricter_verdict=keep_stricter_verdict,
-                event_type=event_type,
-            ),
+            context=replace(context, message_order=scan.message_order),
             start_time=scan.start_time,
             response_obj=response_obj,
             end_time=scan.end_time,
@@ -1613,7 +1607,7 @@ class CiscoAIDefenseGuardrail(CiscoAIDefenseMcpMixin, CustomGuardrail):
             )
         if context.surface == "chat" and context.direction == "output":
             return self._redact_chat_output(
-                request_data,
+                request_data if context.includes_request_history else {},
                 response_obj,
                 verdict.sanitized_text,
                 verdict.sanitized_messages,
