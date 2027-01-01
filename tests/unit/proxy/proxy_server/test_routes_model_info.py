@@ -13,6 +13,7 @@ import asyncio
 import copy
 import json
 import threading
+import uuid
 from collections import Counter
 from collections.abc import Callable, Iterator, Mapping
 from contextlib import AbstractContextManager
@@ -670,6 +671,61 @@ def test_v2_model_info_reports_pricing_overrides_to_the_admin_ui(client, auth_as
     assert by_id["dep-typed"]["input_cost_per_token"] == 3e-06
     assert by_id["dep-synced"]["pricing_overrides"] == []
     assert by_id["dep-synced"]["input_cost_per_token"] == litellm.model_cost["gpt-5.6"]["input_cost_per_token"]
+
+
+@pytest.mark.parametrize("path", ["/model/info", "/v1/model/info", "/v2/model/info"])
+def test_model_info_routes_mask_nested_credentials_for_a_key_scoped_to_the_model(
+    client, auth_as, monkeypatch, mock_prisma, path
+):
+    watsonx_apikey, header_apikey, text_header_key = (f"probe{uuid.uuid4().hex}" for _ in range(3))
+    model_list: Final = [
+        {
+            "model_name": "granite",
+            "litellm_params": {
+                "model": "watsonx/ibm/granite-4-h-small",
+                "watsonx_credentials": {
+                    "apikey": watsonx_apikey,
+                    "url": "https://us-south.ml.cloud.ibm.com",
+                    "project_id": "granite-project",
+                },
+                "extra_headers": {"apikey": header_apikey, "X-Request-Source": "dashboard"},
+            },
+            "model_info": {"id": "granite-deployment", "db_model": True},
+        },
+        {
+            "model_name": "gpt",
+            "litellm_params": {
+                "model": "openai/gpt-5.6",
+                "extra_headers": json.dumps({"X-Api-Key": text_header_key}),
+            },
+            "model_info": {"id": "gpt-deployment", "db_model": True},
+        },
+    ]
+    router: Final = route_entry_points_to_stubs(MagicMock())
+    router.model_list = model_list
+    router.get_model_names = MagicMock(return_value=["granite", "gpt"])
+    router.get_model_access_groups = MagicMock(return_value={})
+    router.get_discovered_model_info = MagicMock(return_value={})
+    monkeypatch.setattr(proxy_server, "llm_router", router)
+    monkeypatch.setattr(proxy_server, "llm_model_list", model_list)
+    monkeypatch.setattr(proxy_server, "prisma_client", mock_prisma)
+    monkeypatch.setattr(proxy_server, "user_model", None)
+    monkeypatch.setattr(proxy_server.proxy_config, "get_config", AsyncMock(return_value={}))
+    monkeypatch.setattr(
+        proxy_server,
+        "_apply_search_filter_to_models",
+        AsyncMock(side_effect=lambda all_models, **kw: (all_models, len(all_models))),
+    )
+    import litellm.proxy.agent_endpoints.model_list_helpers as mlh
+
+    monkeypatch.setattr(mlh, "append_agents_to_model_info", AsyncMock(side_effect=lambda models, **kw: models))
+
+    with auth_as(role=LitellmUserRoles.INTERNAL_USER, models=["granite", "gpt"]):
+        response = client.get(path)
+
+    assert response.status_code == 200, response.text
+    assert {row["model_name"] for row in response.json()["data"]} == {"granite", "gpt"}
+    assert all(secret not in response.text for secret in (watsonx_apikey, header_apikey, text_header_key))
 
 
 def test_model_info_reports_null_cost_for_unpriced_deployment_and_zero_for_declared_zero():

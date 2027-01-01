@@ -649,6 +649,14 @@ def test_split_camel_case_does_not_break_odd_cased_plain_names(key: str):
     assert SensitiveDataMasker(split_camel_case=True).is_sensitive_key(key) is True
 
 
+@pytest.mark.parametrize(
+    ("key", "sensitive"), [("accesstoken", True), ("x-authtoken", True), ("x-max-tokens", False), ("tokenizer", False)]
+)
+def test_sensitive_suffixes_mark_only_a_segment_that_ends_with_one(key: str, sensitive: bool):
+    assert SensitiveDataMasker(sensitive_suffixes=frozenset({"token"})).is_sensitive_key(key) is sensitive
+    assert SensitiveDataMasker().is_sensitive_key(key) is False
+
+
 def test_empty_non_sensitive_overrides_disables_the_cost_exemption():
     strict: Final = SensitiveDataMasker(non_sensitive_overrides=frozenset())
 

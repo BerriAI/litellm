@@ -611,7 +611,9 @@ def test_credential_name_segmentation_keeps_plain_names_and_redacts_every_spelli
     ], response.text
 
 
-def test_model_info_redaction_keeps_the_shared_default_masker_behaviour(gateway: Gateway, scenario: Scenario) -> None:
+def test_model_info_masks_camel_and_kebab_credential_headers_and_keeps_plain_ones(
+    gateway: Gateway, scenario: Scenario
+) -> None:
     model: Final = scenario.model(
         input_cost_per_token=0.001,
         extra_headers={"apiKey": "camel-header-value", "x-api-key": "kebab-header-value", "plain": "p"},
@@ -624,9 +626,11 @@ def test_model_info_redaction_keeps_the_shared_default_masker_behaviour(gateway:
         if entry["model_name"] == model
     ]
     assert [(entry["input_cost_per_token"], entry["extra_headers"], "api_key" in entry) for entry in params] == [
-        (0.001, {"apiKey": "camel-header-value", "x-api-key": "keba**********alue", "plain": "p"}, False)
+        (0.001, {"apiKey": "came**********alue", "x-api-key": "keba**********alue", "plain": "p"}, False)
     ], listed.text
-    assert "integration-provider-key" not in listed.text and "kebab-header-value" not in listed.text, listed.text
+    assert all(
+        secret not in listed.text for secret in ("integration-provider-key", "camel-header-value", "kebab-header-value")
+    ), listed.text
 
 
 _BURST: Final = 30

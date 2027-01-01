@@ -121,6 +121,10 @@ IGNORE_FUNCTIONS = [
     "_json_safe",  # max depth set (_MAX_DEPTH) plus a seen-ids cycle guard for self-referential input.
     "_redact_agent_params_tree",  # max depth set (default 10), same shape as _redact_sensitive_litellm_params.
     "_stored_unless_changed",  # DEFAULT_MAX_RECURSE_DEPTH bound, mirrors get_masked_values on the guardrail write side.
+    "_stored_where_masked_view_sent",  # DEFAULT_MAX_RECURSE_DEPTH_SENSITIVE_DATA_MASKER bound, past model info masking.
+    "_with_header_params_masked",  # DEFAULT_MAX_RECURSE_DEPTH_SENSITIVE_DATA_MASKER bound, the depth model info masking reaches.
+    "_masked_leaf_echoes",  # DEFAULT_MAX_RECURSE_DEPTH_SENSITIVE_DATA_MASKER bound, as _with_header_params_masked.
+    "_masked_value_paths",  # DEFAULT_MAX_RECURSE_DEPTH_SENSITIVE_DATA_MASKER bound, as _with_header_params_masked.
     "_restore_redacted_nested_value",  # max depth set (default 10), mirrors _redact_agent_params_tree on the write side.
     "_unqualified",  # bounded by the qualifier depth of a static TypedDict annotation (Annotated, Required/NotRequired, ReadOnly around one type, no cycles possible).
     "_render_json",  # bounded by the nesting depth of a pydantic-validated JsonValue from the operator's config (a finite JSON tree, no cycles possible).
