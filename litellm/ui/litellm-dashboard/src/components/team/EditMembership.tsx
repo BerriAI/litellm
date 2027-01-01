@@ -2,6 +2,7 @@ import React, { useEffect, useMemo } from "react";
 import dayjs from "dayjs";
 import utc from "dayjs/plugin/utc";
 import type { TFunction } from "i18next";
+import type { RefCallBack } from "react-hook-form";
 import { useTranslation } from "react-i18next";
 import { z } from "zod";
 import NumericalInput from "../shared/numerical_input";
@@ -109,10 +110,27 @@ const buildMemberSchema = (
     if (path !== null) ctx.addIssue({ code: "custom", path: [path], message: t(TEMP_BUDGET_PAIR_MESSAGE_KEY) });
 
     for (const field of config.additionalFields ?? []) {
-      if (field.type !== "numerical") continue;
-      const errorMessage = validateNumericalField(values[field.name], field, t);
-      if (errorMessage !== null) {
-        ctx.addIssue({ code: "custom", path: [field.name], message: errorMessage });
+      if (field.type === "numerical") {
+        const errorMessage = validateNumericalField(values[field.name], field, t);
+        if (errorMessage !== null) {
+          ctx.addIssue({ code: "custom", path: [field.name], message: errorMessage });
+        }
+        continue;
+      }
+      if (field.type === "model-max-budget") {
+        const budgetMap = values[field.name];
+        if (isModelMaxBudget(budgetMap)) {
+          const hasNegative = Object.values(budgetMap).some(
+            (entry) => typeof entry?.budget_limit === "number" && entry.budget_limit < 0,
+          );
+          if (hasNegative) {
+            ctx.addIssue({
+              code: "custom",
+              path: [field.name],
+              message: t("teams.editMembership.errors.minValue", { min: 0 }),
+            });
+          }
+        }
       }
     }
   });
@@ -158,7 +176,7 @@ const MemberModal = <T extends BaseMember>({
         role: typeof values.role === "string" ? values.role : "",
         ...buildMemberFormData(values),
       };
-      await Promise.resolve(onSubmit(payload as T));
+      await Promise.resolve(onSubmit(payload as BaseMember as T));
       form.reset(emptyMemberFormValues(config));
     } catch (error) {
       applyServerErrors(error, form, {
@@ -185,109 +203,135 @@ const MemberModal = <T extends BaseMember>({
   const submittingLabel =
     mode === "add" ? t("teams.editMembership.submit.adding") : t("teams.editMembership.submit.saving");
 
+  type FieldControlProps = {
+    ref: RefCallBack;
+    id: string;
+    value: MemberFormValues[string];
+    onChange: (next: MemberFormValues[string]) => void;
+    onBlur: () => void;
+    "aria-invalid"?: true;
+    "aria-describedby"?: string;
+    "aria-required"?: true;
+  };
+
+  const renderPickerField = (field: MemberAdditionalField, control: FieldControlProps) => {
+    const { ref, id, value, onChange, onBlur, ...rest } = control;
+    if (field.type === "budget-duration") {
+      return (
+        <BudgetDurationDropdown
+          id={id}
+          ref={ref}
+          value={typeof value === "string" ? value : null}
+          onChange={(next) => onChange(mode === "add" ? next ?? undefined : next)}
+          onBlur={onBlur}
+          disabled={isSubmitting}
+          aria-invalid={rest["aria-invalid"]}
+          aria-describedby={rest["aria-describedby"]}
+          aria-required={rest["aria-required"]}
+        />
+      );
+    }
+    if (field.type === "model-max-budget") {
+      return (
+        <ModelMaxBudgetEditor
+          key={`${visible}-${initialData?.user_id ?? initialData?.user_email ?? ""}`}
+          value={isModelMaxBudget(value) ? value : {}}
+          onChange={onChange}
+          availableModels={field.availableModels ?? []}
+          premiumUser={field.premiumUser ?? false}
+        />
+      );
+    }
+    if (field.type === "utc-datetime") {
+      return (
+        <UtcDateTimeInput
+          {...rest}
+          id={id}
+          ref={ref}
+          value={typeof value === "string" && value !== "" ? dayjs.utc(value) : null}
+          onChange={(next) => onChange(next === null ? null : next.toISOString())}
+          onBlur={onBlur}
+          disabled={isSubmitting}
+        />
+      );
+    }
+    return null;
+  };
+
+  const renderSelectOrPicker = (field: MemberAdditionalField, control: FieldControlProps) => {
+    const { ref, id, value, onChange, onBlur, ...rest } = control;
+    if (field.type === "select") {
+      return (
+        <Select
+          items={Object.fromEntries((field.options ?? []).map((option) => [option.value, option.label]))}
+          value={typeof value === "string" && value !== "" ? value : null}
+          onValueChange={(selected: string | null) => onChange(selected ?? undefined)}
+          disabled={isSubmitting}
+        >
+          <SelectTrigger ref={ref} id={id} onBlur={onBlur} {...rest} className="w-full">
+            <SelectValue />
+          </SelectTrigger>
+          <SelectContent>
+            {field.options?.map((option) => (
+              <SelectItem key={option.value} value={option.value}>
+                {option.label}
+              </SelectItem>
+            ))}
+          </SelectContent>
+        </Select>
+      );
+    }
+    if (field.type === "multi-select") {
+      return (
+        <MultiSelect
+          id={id}
+          aria-describedby={rest["aria-describedby"]}
+          options={field.options ?? []}
+          value={Array.isArray(value) ? value : []}
+          onValueChange={onChange}
+          placeholder={field.placeholder || t("teams.editMembership.multiSelectPlaceholder")}
+        />
+      );
+    }
+    return renderPickerField(field, control);
+  };
+
   const renderField = (field: MemberAdditionalField, name: string) => (
     <FormField key={name} control={form.control} name={name} label={field.label} description={field.description}>
-      {({ ref, id, value, onChange, onBlur, ...rest }) => {
-        switch (field.type) {
-          case "input":
-            return (
-              <Input
-                {...rest}
-                id={id}
-                ref={ref}
-                placeholder={field.placeholder}
-                value={typeof value === "string" ? value : ""}
-                onChange={(event) => onChange(event.target.value)}
-                onBlur={onBlur}
-                disabled={isSubmitting}
-              />
-            );
-          case "numerical":
-            return (
-              <NumericalInput
-                {...rest}
-                id={id}
-                ref={ref}
-                step={field.step || 1}
-                min={field.min || 0}
-                style={{ width: "100%" }}
-                placeholder={field.placeholder || t("teams.editMembership.numericalPlaceholder")}
-                value={value ?? ""}
-                onChange={(event: React.ChangeEvent<HTMLInputElement>) => onChange(event.target.value)}
-                onBlur={onBlur}
-                disabled={isSubmitting}
-              />
-            );
-          case "select":
-            return (
-              <Select
-                items={Object.fromEntries((field.options ?? []).map((option) => [option.value, option.label]))}
-                value={typeof value === "string" && value !== "" ? value : null}
-                onValueChange={(selected: string | null) => onChange(selected ?? undefined)}
-                disabled={isSubmitting}
-              >
-                <SelectTrigger ref={ref} id={id} onBlur={onBlur} {...rest} className="w-full">
-                  <SelectValue />
-                </SelectTrigger>
-                <SelectContent>
-                  {field.options?.map((option) => (
-                    <SelectItem key={option.value} value={option.value}>
-                      {option.label}
-                    </SelectItem>
-                  ))}
-                </SelectContent>
-              </Select>
-            );
-          case "multi-select":
-            return (
-              <MultiSelect
-                id={id}
-                aria-describedby={rest["aria-describedby"]}
-                options={field.options ?? []}
-                value={Array.isArray(value) ? value : []}
-                onValueChange={onChange}
-                placeholder={field.placeholder || t("teams.editMembership.multiSelectPlaceholder")}
-              />
-            );
-          case "budget-duration":
-            return (
-              <BudgetDurationDropdown
-                id={id}
-                ref={ref}
-                value={typeof value === "string" ? value : null}
-                onChange={(next) => onChange(mode === "add" ? next ?? undefined : next)}
-                onBlur={onBlur}
-                disabled={isSubmitting}
-                aria-invalid={rest["aria-invalid"]}
-                aria-describedby={rest["aria-describedby"]}
-                aria-required={rest["aria-required"]}
-              />
-            );
-          case "model-max-budget":
-            return (
-              <ModelMaxBudgetEditor
-                key={`${visible}-${initialData?.user_id ?? initialData?.user_email ?? ""}`}
-                value={isModelMaxBudget(value) ? value : {}}
-                onChange={onChange}
-                availableModels={field.availableModels ?? []}
-                premiumUser={field.premiumUser ?? false}
-              />
-            );
-          case "utc-datetime":
-            return (
-              <UtcDateTimeInput
-                {...rest}
-                id={id}
-                ref={ref}
-                value={typeof value === "string" && value !== "" ? dayjs.utc(value) : null}
-                onChange={(next) => onChange(next === null ? null : next.toISOString())}
-                onBlur={onBlur}
-                disabled={isSubmitting}
-              />
-            );
-          default:
-            return null;
+      {(control) => {
+        const { ref, id, value, onChange, onBlur, ...rest } = control;
+        if (field.type === "input") {
+          return (
+            <Input
+              {...rest}
+              id={id}
+              ref={ref}
+              placeholder={field.placeholder}
+              value={typeof value === "string" ? value : ""}
+              onChange={(event) => onChange(event.target.value)}
+              onBlur={onBlur}
+              disabled={isSubmitting}
+            />
+          );
         }
+        if (field.type === "numerical") {
+          return (
+            <NumericalInput
+              {...rest}
+              id={id}
+              ref={ref}
+              step={field.step || 1}
+              min={field.min || 0}
+              style={{ width: "100%" }}
+              placeholder={field.placeholder || t("teams.editMembership.numericalPlaceholder")}
+              value={value ?? ""}
+              onChange={(event: React.ChangeEvent<HTMLInputElement>) => onChange(event.target.value)}
+              onBlur={onBlur}
+              disabled={isSubmitting}
+            />
+          );
+        }
+        return renderSelectOrPicker(field, control);
       }}
     </FormField>
   );

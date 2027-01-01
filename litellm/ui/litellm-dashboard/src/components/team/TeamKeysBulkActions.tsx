@@ -145,7 +145,8 @@ export function TeamKeysBulkActions({
   };
 
   const confirm = async (fields: TeamKeyUpdateFields | null): Promise<void> => {
-    if (!dialog || isPending || submitLockRef.current || dialog.targets.length === 0) return;
+    if (!dialog || dialog.targets.length === 0) return;
+    if (isPending || submitLockRef.current) return;
     submitLockRef.current = true;
     const { action, targets } = dialog;
     const tokens = targets.map((target) => target.token);

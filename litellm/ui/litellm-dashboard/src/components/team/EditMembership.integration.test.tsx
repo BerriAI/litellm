@@ -506,6 +506,33 @@ describe("EditMembership submit payload", () => {
     await waitFor(() => expect(screen.getByLabelText("User ID")).toHaveValue(""));
     expect(screen.getByLabelText("Email")).toHaveValue("");
   });
+
+  it("blocks submission when a per-model budget cap is negative", async () => {
+    const modelBudgetConfig = {
+      ...teamMemberConfig,
+      additionalFields: [
+        ...additionalFields,
+        {
+          name: "model_max_budget",
+          label: "Per-Model Budgets",
+          type: "model-max-budget" as const,
+          availableModels: ["gpt-4o"],
+          premiumUser: true,
+        },
+      ],
+    };
+    renderEdit(modelBudgetConfig, {
+      user_id: "u1",
+      user_email: "a@b.com",
+      role: "user",
+      model_max_budget: { "gpt-4o": { budget_limit: -5 } },
+    });
+
+    save();
+
+    expect(await screen.findByText("Enter a number that is 0 or more.")).toBeInTheDocument();
+    expect(onSubmit).not.toHaveBeenCalled();
+  });
 });
 
 it("discards an unfinished per-model budget row when an edit session is reopened", async () => {
