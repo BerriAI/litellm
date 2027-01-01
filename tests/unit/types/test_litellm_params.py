@@ -153,6 +153,7 @@ OPTION_NAMES: Final = (
     "use_in_pass_through",
     "kubernetes_pod_discovery",
     "check_provider_endpoint",
+    "openrouter_discovery_output_modalities",
     "allowed_openai_params",
     "fallbacks",
     "context_window_fallback_dict",

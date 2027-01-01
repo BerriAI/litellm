@@ -28,6 +28,11 @@ class OpenRouterException(BaseLLMException):
     pass
 
 
+def _str_param(params: Mapping[str, object], name: str) -> str | None:
+    value: Final = params.get(name)
+    return value if isinstance(value, str) else None
+
+
 def _mapping_or_none(value: object) -> object:
     return value if issubclass(type(value), Mapping) else None
 
@@ -133,6 +138,21 @@ class OpenRouterModelInfo(BaseLLMModelInfo):
     def get_models(
         self, api_key: str | None = None, api_base: str | None = None
     ) -> list[str]:  # mutable-ok: matches get_models' list[str] contract shared by every provider override
+        return self._list_models(api_key=api_key, api_base=api_base, output_modalities=None)
+
+    def discover_models(
+        self, litellm_params: Mapping[str, object] | None = None
+    ) -> list[str]:  # mutable-ok: matches get_models' list[str] contract shared by every provider override
+        params: Final = litellm_params or {}
+        return self._list_models(
+            api_key=_str_param(params, "api_key"),
+            api_base=_str_param(params, "api_base"),
+            output_modalities=_str_param(params, "openrouter_discovery_output_modalities"),
+        )
+
+    def _list_models(
+        self, *, api_key: str | None, api_base: str | None, output_modalities: str | None
+    ) -> list[str]:  # mutable-ok: matches get_models' list[str] contract shared by every provider override
         resolved_key: Final = self.get_api_key(api_key)
         if resolved_key is None:
             raise ValueError("Set OPENROUTER_API_KEY or the deployment's api_key to list OpenRouter models")
@@ -140,7 +160,10 @@ class OpenRouterModelInfo(BaseLLMModelInfo):
             headers={}, model="", messages=(), optional_params={}, litellm_params={}, api_key=resolved_key
         )
         response: Final = litellm.module_level_client.get(  # pyright: ignore[reportUnknownMemberType]  # legacy HTTP wrapper has untyped query parameters
-            url=_chat_catalog_url(self.get_api_base(api_base)), headers=headers, timeout=_CATALOG_TIMEOUT
+            url=_chat_catalog_url(self.get_api_base(api_base)),
+            params={"output_modalities": output_modalities} if output_modalities else None,
+            headers=headers,
+            timeout=_CATALOG_TIMEOUT,
         )
         response.raise_for_status()
         return [
