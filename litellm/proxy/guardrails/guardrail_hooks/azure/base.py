@@ -1,7 +1,11 @@
 import asyncio
+import bisect
+import functools
+import itertools
+import operator
 import os
 import re
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from functools import cache
 from typing import Any, Final, TypeAlias, cast
 from urllib.parse import urlparse
@@ -24,7 +28,7 @@ from litellm.secret_managers.get_azure_ad_token_provider import (
 from litellm.types.llms.openai import AllMessageValues, ResponseInputParam
 from litellm.types.utils import CallTypes, CallTypesLiteral
 
-# Azure Content Safety APIs have a 10,000 character limit per request.
+# Azure Content Safety APIs accept at most 10,000 UTF-16 code units of text per request.
 AZURE_CONTENT_SAFETY_MAX_TEXT_LENGTH: Final = 10000
 
 # Azure Content Safety bills text in 1,000-character "text records"; a submitted
@@ -38,6 +42,49 @@ RESPONSES_API_CALL_TYPES: Final = frozenset({CallTypes.responses, CallTypes.ares
 
 _RESPONSES_API_CALL_TYPES: Final = RESPONSES_API_CALL_TYPES
 _DECODED_JSON: Final = TypeAdapter(object)
+
+
+def utf16_length(text: str) -> int:
+    return len(text.encode("utf-16-le", "surrogatepass")) // 2
+
+
+def _utf16_width(char: str) -> int:
+    return 2 if ord(char) > 0xFFFF else 1
+
+
+def _next_chunk_start(start: int, _: object, unit_offsets: Sequence[int], max_length: int) -> int:
+    return max(bisect.bisect_right(unit_offsets, unit_offsets[start] + max_length) - 1, start + 1)
+
+
+def _pack(parts: Sequence[str], widths: Iterable[int], max_length: int) -> tuple[str, ...]:
+    unit_offsets: Final = tuple(itertools.accumulate(widths, initial=0))
+    next_start: Final = functools.partial(_next_chunk_start, unit_offsets=unit_offsets, max_length=max_length)
+    starts: Final = itertools.takewhile(
+        functools.partial(operator.gt, len(parts)), itertools.accumulate(itertools.repeat(None), next_start, initial=0)
+    )
+    return tuple("".join(parts[begin:stop]) for begin, stop in itertools.pairwise((*starts, len(parts))))
+
+
+def _next_token_start(start: int, _: object, token: str, max_length: int) -> int:
+    # A chunk holds at most max_length characters, so offsets over that window are enough and
+    # memory stays bounded by max_length however long the word is.
+    window_offsets: Final = tuple(itertools.accumulate(map(_utf16_width, token[start : start + max_length]), initial=0))
+    return start + max(bisect.bisect_right(window_offsets, max_length) - 1, 1)
+
+
+def _split_token(token: str, max_length: int) -> tuple[str, ...]:
+    if utf16_length(token) == len(token):
+        return tuple(token[offset : offset + max_length] for offset in range(0, len(token), max_length))
+    next_start: Final = functools.partial(_next_token_start, token=token, max_length=max_length)
+    starts: Final = itertools.takewhile(
+        functools.partial(operator.gt, len(token)), itertools.accumulate(itertools.repeat(None), next_start, initial=0)
+    )
+    return tuple(token[begin:stop] for begin, stop in itertools.pairwise((*starts, len(token))))
+
+
+def _bounded_tokens(tokens: Iterable[str], max_length: int, measure: Callable[[str], int]) -> Iterator[str]:
+    for token in tokens:
+        yield from ((token,) if measure(token) <= max_length else _split_token(token, max_length))
 
 
 def resolve_content_safety_api_version(configured: str | None) -> str:
@@ -215,43 +262,21 @@ class AzureGuardrailBase:
 
         Args:
             text: The text to split
-            max_length: Maximum character length of each chunk
+            max_length: Maximum length of each chunk in UTF-16 code units, the unit Azure counts its limit in
 
         Returns:
             List of text chunks, each not exceeding max_length
         """
-        if len(text) <= max_length:
+        text_length: Final = utf16_length(text)
+        if text_length <= max_length:
             return [text]
 
-        # Tokenize into alternating non-whitespace and whitespace runs so
-        # that original newlines, tabs, and multiple spaces are preserved
-        # within each chunk.
-        tokens: Final = [match.group(0) for match in re.finditer(r"\S+|\s+", text)]
-
-        chunks: Final[list[str]] = []
-        current_chunk = ""
-
-        for token in tokens:
-            # Would appending this token exceed the limit?
-            if len(current_chunk) + len(token) <= max_length:
-                current_chunk += token
-            else:
-                # Flush whatever we have accumulated so far
-                if current_chunk:
-                    chunks.append(current_chunk)
-                    current_chunk = ""
-
-                # Force-split any single token longer than max_length
-                while len(token) > max_length:
-                    chunks.append(token[:max_length])
-                    token = token[max_length:]
-
-                current_chunk = token
-
-        if current_chunk:
-            chunks.append(current_chunk)
-
-        return chunks
+        measure: Final[Callable[[str], int]] = len if text_length == len(text) else utf16_length
+        tokens: Final = tuple(re.findall(r"\S+|\s+", text))
+        bounded: Final = (
+            tokens if max(map(measure, tokens)) <= max_length else tuple(_bounded_tokens(tokens, max_length, measure))
+        )
+        return list(_pack(bounded, map(measure, bounded), max_length))
 
     def get_user_prompt(self, messages: list[AllMessageValues]) -> str | None:
         """

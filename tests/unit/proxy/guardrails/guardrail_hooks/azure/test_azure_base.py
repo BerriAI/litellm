@@ -1,4 +1,5 @@
 import asyncio
+import json
 import logging
 import sys
 import threading
@@ -425,3 +426,61 @@ async def test_positional_name_key_and_endpoint_still_authenticate_with_the_key(
 def test_guardrail_without_an_endpoint_is_refused(guardrail_class: GuardrailClass) -> None:
     with pytest.raises(ValueError, match="api_base is required"):
         guardrail_class(guardrail_name="azure-guard", api_key="secret-key")
+
+
+GREEN_CIRCLE: Final = "\U0001f7e2"
+
+
+def _utf16_units(text: str) -> int:
+    return len(text.encode("utf-16-le", "surrogatepass")) // 2
+
+
+def _scanned_text(request: httpx.Request) -> str:
+    body: Final = json.loads(request.content)
+    scanned: Final = body["userPrompt"] if "userPrompt" in body else body["text"]
+    assert isinstance(scanned, str)
+    return scanned
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("guardrail_class", GUARDRAIL_CLASSES)
+@pytest.mark.parametrize(
+    "text",
+    [
+        pytest.param("a" * 9941 + GREEN_CIRCLE * 30, id="one-word-over-limit-only-in-utf16"),
+        pytest.param(("synthetic words " + GREEN_CIRCLE + " ") * 700, id="many-words-with-emoji"),
+        pytest.param(GREEN_CIRCLE * 10000, id="all-emoji"),
+    ],
+)
+async def test_no_scan_sent_to_azure_exceeds_its_utf16_limit(
+    guardrail_class: GuardrailClass, text: str, api_base: str, capturing_handler: CapturingHandler
+) -> None:
+    handler, sent = capturing_handler
+    guardrail: Final = guardrail_class(guardrail_name="azure-guard", api_base=api_base, api_key="secret-key")
+    guardrail.async_handler = handler
+
+    await guardrail.apply_guardrail(inputs={"texts": [text]}, request_data={}, input_type="request")
+
+    scanned: Final = tuple(_scanned_text(request) for request in sent)
+    assert "".join(scanned) == text
+    assert max(_utf16_units(chunk) for chunk in scanned) <= base.AZURE_CONTENT_SAFETY_MAX_TEXT_LENGTH
+
+
+def test_text_exactly_at_the_utf16_limit_is_sent_whole() -> None:
+    text: Final = "a" * 9940 + GREEN_CIRCLE * 30
+
+    assert base.AzureGuardrailBase.split_text_by_words(text, base.AZURE_CONTENT_SAFETY_MAX_TEXT_LENGTH) == [text]
+
+
+@pytest.mark.parametrize(
+    ("text", "max_length", "expected"),
+    [
+        pytest.param(GREEN_CIRCLE * 5, 5, [GREEN_CIRCLE * 2, GREEN_CIRCLE * 2, GREEN_CIRCLE], id="odd-limit-all-emoji"),
+        pytest.param("ab" + GREEN_CIRCLE + "cd", 3, ["ab", GREEN_CIRCLE + "c", "d"], id="emoji-cannot-straddle-a-cut"),
+        pytest.param("abcd " + GREEN_CIRCLE * 2, 4, ["abcd", " ", GREEN_CIRCLE * 2], id="word-boundary-counts-utf16"),
+    ],
+)
+def test_chunks_are_cut_by_utf16_units_without_splitting_a_character(
+    text: str, max_length: int, expected: list[str]
+) -> None:
+    assert base.AzureGuardrailBase.split_text_by_words(text, max_length) == expected

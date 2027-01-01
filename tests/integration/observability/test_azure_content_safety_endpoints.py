@@ -19,12 +19,35 @@ _ATTACK_MARKER: Final = "synthetic-attack-marker"
 
 _AZURE_TARGET_PREFIX: Final = "/contentsafety/text:shieldPrompt?api-version="
 
+# Azure Content Safety counts its 10,000 limit in UTF-16 code units and answers 400 InvalidRequestBody past it,
+# as observed against the real service in Pylon #12792 (2026-12-03)
+_AZURE_PROMPT_LIMIT_UTF16_UNITS: Final = 10000
+
+_GREEN_CIRCLE: Final = "\U0001f7e2"
+
+
+def _utf16_units(text: str) -> int:
+    return len(text.encode("utf-16-le", "surrogatepass")) // 2
+
 
 def _azure_shield(request: Request) -> Reply:
     assert request.method == "POST"
     assert request.target.startswith(_AZURE_TARGET_PREFIX), request.target
     user_prompt: Final = object_value(json.loads(request.body))["userPrompt"]
     assert isinstance(user_prompt, str)
+    if _utf16_units(user_prompt) > _AZURE_PROMPT_LIMIT_UTF16_UNITS:
+        return Reply(
+            status=400,
+            body=json.dumps(
+                {
+                    "error": {
+                        "code": "InvalidRequestBody",
+                        "message": f"The length of given user prompt {_utf16_units(user_prompt)} exceeds the limit "
+                        f"{_AZURE_PROMPT_LIMIT_UTF16_UNITS}, please follow the contract provisions.",
+                    }
+                }
+            ).encode(),
+        )
     return Reply(
         body=json.dumps(
             {
@@ -237,3 +260,60 @@ def test_azure_prompt_shield_blocks_attack_in_responses_input(
             "input_characters": len(prompt),
             "text_records": 1,
         }, entry
+
+
+@pytest.mark.parametrize(
+    "prompt",
+    [
+        pytest.param("a" * 9941 + _GREEN_CIRCLE * 30, id="one-word-over-limit-only-in-utf16"),
+        pytest.param((("synthetic words " + _GREEN_CIRCLE + " ") * 700).rstrip(), id="many-words-with-emoji"),
+        pytest.param(_GREEN_CIRCLE * 10000, id="all-emoji"),
+    ],
+)
+@pytest.mark.parametrize("path", ["/v1/chat/completions", "/v1/responses"])
+def test_azure_prompt_shield_never_sends_azure_more_than_its_utf16_limit(
+    azure_rig: tuple[Gateway, Wire, Wire],
+    path: str,
+    prompt: str,
+) -> None:
+    candidate, azure, provider = azure_rig
+    with candidate.scenario() as scenario:
+        model: Final = scenario.model(
+            model="openai/gpt-4.1-mini",
+            api_base=provider.url + "/v1",
+            api_key="synthetic-provider-key",
+        )
+        body: Final[dict[str, JsonValue]] = (
+            {"messages": [{"role": "user", "content": prompt}], "max_tokens": 16}
+            if path == "/v1/chat/completions"
+            else {"input": prompt}
+        )
+        response: Final = candidate.request("POST", path, {"model": model, **body})
+        assert response.status_code == 200, response.text[:500]
+        assert "permitted response" in response.text
+        scanned: Final = _scanned_prompts(azure)
+        assert all(isinstance(chunk, str) for chunk in scanned), scanned
+        assert "".join(str(chunk) for chunk in scanned) == prompt
+        assert max(_utf16_units(str(chunk)) for chunk in scanned) <= _AZURE_PROMPT_LIMIT_UTF16_UNITS
+        assert len(provider.drain()) == 1
+
+
+def test_azure_prompt_shield_sends_text_exactly_at_the_utf16_limit_in_one_scan(
+    azure_rig: tuple[Gateway, Wire, Wire],
+) -> None:
+    candidate, azure, provider = azure_rig
+    prompt: Final = "a" * 9940 + _GREEN_CIRCLE * 30
+    with candidate.scenario() as scenario:
+        model: Final = scenario.model(
+            model="openai/gpt-4.1-mini",
+            api_base=provider.url + "/v1",
+            api_key="synthetic-provider-key",
+        )
+        response: Final = candidate.request(
+            "POST",
+            "/v1/chat/completions",
+            {"model": model, "messages": [{"role": "user", "content": prompt}], "max_tokens": 16},
+        )
+        assert response.status_code == 200, response.text[:500]
+        assert _scanned_prompts(azure) == (prompt,)
+        assert len(provider.drain()) == 1
