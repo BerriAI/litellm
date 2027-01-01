@@ -673,7 +673,7 @@ class TestPgBouncerProcess:
         assert isinstance(outcome, PgBouncerError)
         assert "exited with status 1" in outcome.reason
 
-    def test_a_port_served_by_a_stranger_while_the_pooler_is_still_starting_is_reported(self, socket_dir: Path):
+    def test_tcp_listener_without_the_pooler_unix_socket_times_out(self, socket_dir: Path):
         port: Final = _free_port()
         pooler: Final = PgBouncerProcess(
             argv=(str(_fake_pooler(socket_dir, port, bind_delay_seconds=30.0)),),
@@ -689,7 +689,10 @@ class TestPgBouncerProcess:
             squatter.listen()
             outcome: Final = starting.result()
         assert isinstance(outcome, PgBouncerError)
-        assert f"127.0.0.1:{port} is served by another process" in outcome.reason
+        assert outcome.reason == (
+            f"pgbouncer was not ready within 0.5s: 127.0.0.1:{port} accepts TCP connections, "
+            f"but the expected Unix socket {str(pooler.socket_path)!r} was not verified"
+        )
         pid: Final = pooler.pid
         assert pid is not None
         with pytest.raises(ProcessLookupError):
