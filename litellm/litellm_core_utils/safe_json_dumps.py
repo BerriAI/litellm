@@ -1,7 +1,7 @@
 import json
 import math
 import re
-from collections.abc import Callable
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from typing import Final, Protocol
 
 from pydantic import BaseModel, TypeAdapter
@@ -13,6 +13,103 @@ from litellm.litellm_core_utils.attribute_shapes import require_attributes
 
 UNSERIALIZABLE_OBJECT: Final = "Unserializable Object"
 _SURROGATE: Final = re.compile("[\ud800-\udfff]")
+_FAST_MAX_DIRECT_DEPTH: Final = 64
+_EXIT_CONTAINER: Final = object()
+_DIRECT_SIMPLE_SCALARS: Final[frozenset[type]] = frozenset((type(None), int, bool))
+_DIRECT_CONTAINERS: Final[frozenset[type]] = frozenset((dict, list, tuple))
+
+
+def _as_exact_dict(value: object) -> Mapping[object, object] | None:
+    if type(value) is dict:
+        return value  # pyright: ignore[reportUnknownVariableType]  # exact plain dict narrowed to read-only Mapping
+    return None
+
+
+def _as_exact_sequence(value: object) -> Sequence[object] | None:
+    if type(value) is list or type(value) is tuple:
+        return value  # pyright: ignore[reportUnknownVariableType]  # exact plain list or tuple
+    return None
+
+
+def _direct_container_children(container: object) -> Iterable[object] | None:
+    exact_dict: Final = _as_exact_dict(container)
+    if exact_dict is not None:
+        for k in exact_dict:
+            if type(k) is not str or "\x00" in k:
+                return None
+        return exact_dict.values()
+    return _as_exact_sequence(container)
+
+
+def _can_direct_json_dumps_iterative(data: object, max_depth: int, non_finite_as_null: bool) -> bool:
+    depth_limit: Final = min(_FAST_MAX_DIRECT_DEPTH, max_depth)
+    active: Final = set[int]()
+    stack: Final = list[tuple[object, int]](((data, 0),))
+    while stack:
+        container, depth = stack.pop()
+        if container is _EXIT_CONTAINER:
+            active.remove(depth)
+            continue
+        children = _direct_container_children(container)
+        if children is None:
+            return False
+        cid = id(container)
+        next_depth = depth + 1
+        entered = False
+        for v in children:
+            vt = type(v)
+            if vt is str:
+                if isinstance(v, str) and "\x00" in v:
+                    return False
+            elif vt in _DIRECT_SIMPLE_SCALARS:
+                continue
+            elif vt is float:
+                if non_finite_as_null and isinstance(v, float) and not math.isfinite(v):
+                    return False
+            elif vt in _DIRECT_CONTAINERS:
+                if not v:
+                    continue
+                if next_depth >= depth_limit:
+                    return False
+                vid = id(v)
+                if vid == cid or vid in active:
+                    return False
+                if not entered:
+                    active.add(cid)
+                    stack.append((_EXIT_CONTAINER, cid))
+                    entered = True
+                stack.append((v, next_depth))
+            else:
+                return False
+    return True
+
+
+def _can_direct_json_dumps(data: object, max_depth: int, non_finite_as_null: bool) -> bool:
+    if max_depth < 0:
+        return False
+    dt: Final = type(data)
+    if dt is str:
+        return isinstance(data, str) and "\x00" not in data
+    if dt in _DIRECT_SIMPLE_SCALARS:
+        return True
+    if dt is float:
+        return not non_finite_as_null or (isinstance(data, float) and math.isfinite(data))
+    if dt in _DIRECT_CONTAINERS:
+        if not data:
+            return True
+        if max_depth == 0:
+            return False
+        return _can_direct_json_dumps_iterative(data, max_depth, non_finite_as_null)
+    return False
+
+
+def _empty_json_literal(data: object) -> str | None:
+    dt: Final = type(data)
+    if dt is dict:
+        return None if data else "{}"
+    if dt is list or dt is tuple:
+        return None if data else "[]"
+    return None
 
 
 class _Orderable(Protocol):
@@ -129,16 +226,25 @@ def safe_dumps(
     With ensure_ascii=False, non-ASCII text is written as is. Surrogate code points stay
     escaped because they cannot be encoded as UTF-8.
     """
+    if value_transform is None and max_depth >= 0:
+        empty_literal: Final = _empty_json_literal(data)
+        if empty_literal is not None:
+            return empty_literal
+        if _can_direct_json_dumps(data, max_depth, non_finite_as_null):
+            direct_text: Final = json.dumps(data, ensure_ascii=ensure_ascii)
+            return direct_text if ensure_ascii or direct_text.isascii() else escape_surrogates(direct_text)
     text: Final = json.dumps(
         safe_json_structure(data, max_depth, value_transform, non_finite_as_null=non_finite_as_null),
         default=str,
         ensure_ascii=ensure_ascii,
     )
-    return text if ensure_ascii else escape_surrogates(text)
+    return text if ensure_ascii or text.isascii() else escape_surrogates(text)
 
 
 def escape_surrogates(json_text: str) -> str:
     """Write surrogate code points in JSON text as \\uXXXX escapes, since they cannot be encoded as UTF-8."""
+    if type(json_text) is str and json_text.isascii():
+        return json_text
     return _SURROGATE.sub(_escape_code_point, json_text)
 
 
