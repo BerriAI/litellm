@@ -738,6 +738,33 @@ def test_sync_stream_filtered_before_content_logs_itself_when_its_fallback_logs_
     assert success_logs.rows(expected=1) == [("a", 9, "content_filter")]
 
 
+async def test_a_stream_filtered_before_content_logs_itself_when_the_caller_closes_its_fallback_early(
+    make_core: MakeCore, host: ScriptedHost, success_logs: SuccessLogs
+) -> None:
+    opened: Final[list[CustomStreamWrapper]] = []
+    host.answer("openai/a", recorded(filtered_then_usage(), opened))
+    host.answer("openai/b", chat_stream("B", "C", logged=True))
+    stream: Final = await open_stream(build(make_core, fallbacks=None, content_policy_fallbacks=[{"a": ["b"]}]))
+
+    await anext(aiter(stream))
+    await stream.aclose()
+    await opened[0].logging_obj.stream_success_logged()
+    assert await success_logs.arows(expected=1) == [("a", 9, "content_filter")]
+
+
+def test_sync_stream_filtered_before_content_logs_itself_when_the_caller_closes_its_fallback_early(
+    make_core: MakeCore, host: ScriptedHost, success_logs: SuccessLogs
+) -> None:
+    host.answer("openai/a", filtered_then_usage(sync=True))
+    host.answer("openai/b", chat_stream("B", "C", sync=True, logged=True))
+    core: Final = build(make_core, fallbacks=None, content_policy_fallbacks=[{"a": ["b"]}])
+    stream: Final = core.completion(model="a", messages=MESSAGES, stream=True)  # pyright: ignore[reportAttributeAccessIssue]  # endpoint method
+
+    next(iter(stream))
+    stream.close()
+    assert success_logs.rows(expected=1) == [("a", 9, "content_filter")]
+
+
 async def test_a_stream_filtered_before_content_keeps_and_logs_its_usage_when_the_fallback_fails(
     make_core: MakeCore, host: ScriptedHost, success_logs: SuccessLogs
 ) -> None:

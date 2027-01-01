@@ -1287,6 +1287,15 @@ async def _alog_blocked_stream_apart(error: MidStreamFallbackError, fallback_res
                 pass
 
 
+async def _alog_blocked_stream_apart_on_close(error: MidStreamFallbackError, fallback_response: object) -> None:
+    """``_alog_blocked_stream_apart`` that also runs once the caller closed or cancelled the fallback's answer,
+    bounded as the proxy's read of a stream after its client disconnected is."""
+    from litellm.constants import CHAT_COMPLETIONS_DETACHED_STREAM_DRAIN_TIMEOUT_SECONDS
+
+    with anyio.move_on_after(CHAT_COMPLETIONS_DETACHED_STREAM_DRAIN_TIMEOUT_SECONDS, shield=True):
+        await _alog_blocked_stream_apart(error, fallback_response)
+
+
 def _log_blocked_stream_apart(error: MidStreamFallbackError, fallback_response: object) -> None:
     stream: Final = _blocked_stream_logging_apart(error, fallback_response)
     if stream is not None:
@@ -2016,13 +2025,14 @@ def wrap_chat_stream(  # noqa: C901  # one function per Python wrapper it ports
                 else:
                     # A fallback that answers without a stream yields None (an oddity kept as is).
                     yield None
-                await _alog_blocked_stream_apart(e, fallback_response)
             except Exception as fallback_error:  # noqa: BLE001  # as the Python wrapper: logged, then the stream's error raises
                 with routed_request_correlation(attempt.request):
                     verbose_router_logger.error("Fallback also failed: %s", fallback_error)
                 await _alog_blocked_stream_apart(e, fallback_response)
                 async for blocked_chunk in _ablocked_ending(e, fallback_response, fallback_error):
                     yield blocked_chunk
+            finally:
+                await _alog_blocked_stream_apart_on_close(e, fallback_response)
         finally:
             # An attempt the proxy can still drain after a client disconnect stays open.
             # The wrapper's aclose closes it once the drain is done.
@@ -2107,12 +2117,13 @@ def wrap_chat_stream_sync(
                     _adopt_final_response_cost(wrapper_ref, fallback_response)
                 else:
                     yield None
-                _log_blocked_stream_apart(e, fallback_response)
             except Exception as fallback_error:  # noqa: BLE001  # as the Python wrapper: logged, then the stream's error raises
                 if not skipped_for_total_timeout:
                     verbose_router_logger.error("Fallback also failed: %s", fallback_error)
                 _log_blocked_stream_apart(e, fallback_response)
                 yield from _blocked_ending(e, fallback_response, fallback_error)
+            finally:
+                _log_blocked_stream_apart(e, fallback_response)
         finally:
             close_model_response()
             close: Final = getattr(fallback_response, "close", None)
