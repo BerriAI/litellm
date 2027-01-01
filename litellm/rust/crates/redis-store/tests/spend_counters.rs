@@ -636,7 +636,7 @@ fn a_local_increment_outlives_the_default_in_memory_ttl() {
 
 #[rstest]
 #[tokio::test]
-async fn a_failed_post_call_increment_drops_the_counter_from_memory() {
+async fn a_failed_post_call_increment_keeps_the_charge_in_memory_for_a_counter_it_holds() {
     let deployment = RedisDeployment::start(Topology::Standalone).await.unwrap();
     let store = store(Some(connect(&deployment)));
     let request = RequestRedis::new(Handle::current(), LONG_DEADLINE);
@@ -653,8 +653,36 @@ async fn a_failed_post_call_increment_drops_the_counter_from_memory() {
 
     request.flush_post().await;
 
-    assert_eq!(store.get_local(&counter).unwrap(), None);
+    assert_eq!(store.get_local(&counter).unwrap(), Some(Number::Float(2.0)));
+    assert_eq!(store.get_local(&committed(counter)).unwrap(), None);
     assert!(request.tracked_writes_settled());
+}
+
+#[rstest]
+#[tokio::test]
+async fn a_pipeline_that_partly_fails_charges_each_counter_in_memory_once() {
+    let deployment = RedisDeployment::start(Topology::Standalone).await.unwrap();
+    let store = store(Some(connect(&deployment)));
+    let landed = team("landed");
+    let refused = team("refused");
+    store.increment(&landed, Number::Float(1.0)).await.unwrap();
+    store.increment(&refused, Number::Float(1.0)).await.unwrap();
+    deployment
+        .cli_on_every_node(&["SET", "spend:team:refused", "not a number"])
+        .await
+        .unwrap();
+    let charges = [
+        (landed.clone(), Number::Float(2.0)),
+        (refused.clone(), Number::Float(2.0)),
+    ];
+
+    let outcomes = store.increment_each(&charges).await;
+    store.charge_memory(&charges[1..]).await;
+
+    assert!(outcomes[0].is_ok());
+    assert!(outcomes[1].is_err());
+    assert_eq!(store.get_local(&landed).unwrap(), Some(Number::Float(3.0)));
+    assert_eq!(store.get_local(&refused).unwrap(), Some(Number::Float(3.0)));
 }
 
 #[rstest]

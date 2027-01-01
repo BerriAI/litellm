@@ -322,19 +322,29 @@ impl Admission<'_> {
             .iter()
             .map(|counter| (counter.counter.clone(), Number::Float(charged)))
             .collect();
-        let totals = match self.store.increment_many(&increments).await {
-            Ok(totals) => totals,
-            Err(error) => {
-                tracing::warn!(%error, "Skipping budget reservation because spend counter reservation failed");
+        let outcomes = self.store.increment_each(&increments).await;
+        if let Some(error) = outcomes.iter().find_map(|outcome| outcome.as_ref().err()) {
+            tracing::warn!(%error, "Skipping budget reservation because spend counter reservation failed");
+            self.applied.retain(|entry| !ids.contains(&entry.id));
+            if self.plan.fail_closed {
                 let counters: Vec<SpendCounter> = increments.into_iter().map(|(c, _)| c).collect();
                 self.store.invalidate(&counters).await;
-                self.applied.retain(|entry| !ids.contains(&entry.id));
-                if self.plan.fail_closed {
-                    return Err(EngineError::Unavailable);
-                }
-                return Ok(());
+                return Err(EngineError::Unavailable);
             }
-        };
+            let (held, refused): (Vec<_>, Vec<_>) = increments
+                .into_iter()
+                .zip(&outcomes)
+                .partition(|(_, outcome)| outcome.is_ok());
+            let released: Vec<(SpendCounter, Number)> = held
+                .into_iter()
+                .map(|((counter, _), _)| (counter, Number::Float(-charged)))
+                .collect();
+            let refused: Vec<SpendCounter> = refused.into_iter().map(|((c, _), _)| c).collect();
+            self.store.charge_memory(&released).await;
+            self.store.forget_remote(&refused).await;
+            return Ok(());
+        }
+        let totals = outcomes.into_iter().flatten();
         for ((counter, id), total) in group.iter().zip(ids).zip(totals) {
             if !self.applied.iter().any(|entry| entry.id == id) {
                 continue;
