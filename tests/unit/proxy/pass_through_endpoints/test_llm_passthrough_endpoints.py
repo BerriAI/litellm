@@ -1,5 +1,6 @@
 import asyncio
 import base64
+import itertools
 import json
 from collections.abc import Awaitable, Callable, Iterator, Mapping, Sequence
 from typing import Final
@@ -1010,6 +1011,105 @@ def test_vertex_pass_through_matches_a_configured_beta_written_the_way_the_heade
     assert upstream.calls.last.request.headers["anthropic-beta"] == "claude-code-20250219,effort-2025-11-24"
 
 
+_VERTEX_SECOND_PROJECT: Final = "second-project"
+
+
+def _vertex_claude_path(project: str) -> str:
+    return f"v1/projects/{project}/locations/global/publishers/anthropic/models/claude-sonnet-4-5:rawPredict"
+
+
+@pytest.fixture
+def google_token_endpoint() -> Iterator[responses.RequestsMock]:
+    minted: Final = itertools.count(1)
+
+    def mint_token(request: object) -> tuple[int, dict[str, str], str]:
+        token: Final = {"access_token": f"google-token-{next(minted)}", "expires_in": 3600, "token_type": "Bearer"}
+        return 200, {}, json.dumps(token)
+
+    with responses.RequestsMock(assert_all_requests_are_fired=False) as google_oauth:
+        google_oauth.add_callback(responses.POST, _VERTEX_TOKEN_URI, callback=mint_token)
+        yield google_oauth
+
+
+@pytest.fixture
+def two_project_vertex_proxy(
+    monkeypatch: pytest.MonkeyPatch,
+    httpx_transport: None,
+    isolate_passthrough_endpoint_router_state: None,
+    google_token_endpoint: responses.RequestsMock,
+) -> TestClient:
+    from litellm.proxy import proxy_server
+
+    router: Final = Router(
+        model_list=[
+            {
+                "model_name": f"claude-{project}",
+                "litellm_params": {
+                    "model": "vertex_ai/claude-sonnet-4-5",
+                    "vertex_project": project,
+                    "vertex_location": "global",
+                    "vertex_credentials": _vertex_service_account_json(),
+                    "use_in_pass_through": True,
+                },
+            }
+            for project in (_VERTEX_DEPLOYMENT_PROJECT, _VERTEX_SECOND_PROJECT)
+        ]
+    )
+    monkeypatch.setattr(proxy_server, "llm_router", router)
+    return TestClient(proxy_server.app)
+
+
+def _upstream_authorizations(
+    proxy: TestClient, respx_mock: "respx.MockRouter", projects: Sequence[str]
+) -> tuple[str, ...]:
+    upstream: Final = respx_mock.post(url__regex=r"https://aiplatform\.googleapis\.com/v1/projects/.*:rawPredict").mock(
+        return_value=httpx.Response(200, json=_VERTEX_CLAUDE_REPLY)
+    )
+    statuses: Final = tuple(
+        proxy.post(
+            f"/vertex_ai/{_vertex_claude_path(project)}",
+            json=_VERTEX_CLAUDE_BODY,
+            headers={"x-litellm-api-key": "sk-caller"},
+        ).status_code
+        for project in projects
+    )
+    assert statuses == (200,) * len(projects)
+    return tuple(call.request.headers["authorization"] for call in upstream.calls)
+
+
+def test_consecutive_vertex_pass_through_requests_with_the_same_credentials_fetch_one_google_token(
+    two_project_vertex_proxy: TestClient,
+    google_token_endpoint: responses.RequestsMock,
+    respx_mock: "respx.MockRouter",
+) -> None:
+    authorizations: Final = _upstream_authorizations(
+        two_project_vertex_proxy, respx_mock, (_VERTEX_DEPLOYMENT_PROJECT, _VERTEX_DEPLOYMENT_PROJECT)
+    )
+
+    assert authorizations == ("Bearer google-token-1", "Bearer google-token-1")
+    assert len(google_token_endpoint.calls) == 1
+
+
+def test_vertex_pass_through_requests_for_different_credentials_each_get_their_own_google_token(
+    two_project_vertex_proxy: TestClient,
+    google_token_endpoint: responses.RequestsMock,
+    respx_mock: "respx.MockRouter",
+) -> None:
+    authorizations: Final = _upstream_authorizations(
+        two_project_vertex_proxy,
+        respx_mock,
+        (_VERTEX_DEPLOYMENT_PROJECT, _VERTEX_SECOND_PROJECT, _VERTEX_DEPLOYMENT_PROJECT, _VERTEX_SECOND_PROJECT),
+    )
+
+    assert authorizations == (
+        "Bearer google-token-1",
+        "Bearer google-token-2",
+        "Bearer google-token-1",
+        "Bearer google-token-2",
+    )
+    assert len(google_token_endpoint.calls) == 2
+
+
 def test_vertex_pass_through_refuses_a_malformed_drop_setting_without_calling_vertex(
     vertex_proxy: TestClient, respx_mock: "respx.MockRouter", monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -1563,6 +1663,34 @@ async def test_a_vertex_interaction_poll_has_no_credential_for_a_host_that_is_no
     from litellm.proxy.pass_through_endpoints.llm_passthrough_endpoints import interactions_passthrough_poll_headers
 
     assert await interactions_passthrough_poll_headers(httpx.URL(url)) is None
+
+
+@pytest.mark.asyncio
+async def test_repeated_vertex_interaction_polls_reuse_one_google_token(
+    monkeypatch: pytest.MonkeyPatch, google_token_endpoint: responses.RequestsMock
+) -> None:
+    from litellm.proxy.pass_through_endpoints.llm_passthrough_endpoints import (
+        interactions_passthrough_poll_headers,
+        passthrough_endpoint_router,
+    )
+    from litellm.types.passthrough_endpoints.vertex_ai import VertexPassThroughCredentials
+
+    monkeypatch.setattr(
+        passthrough_endpoint_router,
+        "default_vertex_config",
+        VertexPassThroughCredentials(
+            vertex_project="proxy-project",
+            vertex_location="us-central1",
+            vertex_credentials=_vertex_service_account_json(),
+        ),
+    )
+    poll_url: Final = httpx.URL(f"https://aiplatform.googleapis.com{_VERTEX_INTERACTIONS_PATH}")
+
+    first: Final = await interactions_passthrough_poll_headers(poll_url)
+    second: Final = await interactions_passthrough_poll_headers(poll_url)
+
+    assert first == second == {"authorization": "Bearer google-token-1"}
+    assert len(google_token_endpoint.calls) == 1
 
 
 @pytest.mark.asyncio

@@ -1,3 +1,4 @@
+import itertools
 import json
 from contextlib import nullcontext
 from dataclasses import replace
@@ -260,6 +261,33 @@ async def test_vertex_retargets_datastore_project_and_credentials(
     ]
     assert all(json.loads(request.content) == {"query": "hi"} for request in seen)
     assert response.headers["x-litellm-vector-store-id"] == "backup"
+
+
+@pytest.mark.asyncio
+async def test_repeated_vertex_search_fallbacks_reuse_one_google_token(monkeypatch: pytest.MonkeyPatch) -> None:
+    from google.auth.credentials import Credentials
+    import google.auth
+
+    minted: Final = itertools.count(1)
+
+    class MintingCredentials(Credentials):
+        def refresh(self, request: object) -> None:
+            self.token = f"google-token-{next(minted)}"
+
+    monkeypatch.setattr(google.auth, "default", lambda **_: (MintingCredentials(), "adc-project"))
+    monkeypatch.delenv("GOOGLE_APPLICATION_CREDENTIALS", raising=False)
+    endpoint: Final = "v1/projects/client/locations/global/collections/default_collection/dataStores/primary-datastore/servingConfigs/default_config:search"
+    matched: Final = VERTEX_SEARCH_PATH.fullmatch(endpoint)
+    assert matched is not None
+    target: Final = VectorStoreTarget(
+        "backup", "vertex_ai", {"vertex_project": "backup-project", "vector_store_id": "backup-datastore"}
+    )
+    client_request: Final = httpx.Request("POST", "https://discoveryengine.googleapis.com/" + endpoint, json={"query": "hi"})
+
+    first: Final = await _vertex_search_fallback_request(matched, target, client_request)
+    second: Final = await _vertex_search_fallback_request(matched, target, client_request)
+
+    assert first.headers["authorization"] == second.headers["authorization"] == "Bearer google-token-1"
 
 
 @pytest.mark.asyncio
