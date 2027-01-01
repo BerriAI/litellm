@@ -270,6 +270,8 @@ class _CarriesUsage(Protocol):
 def target_keeps_claude_code_billing_header(
     model: str | None, custom_llm_provider: str | None, base_model: str | None = None
 ) -> bool:
+    if custom_llm_provider == "litellm_proxy":
+        return True
     if custom_llm_provider != "bedrock" or model is None:
         return False
     names_no_model: Final = is_bedrock_application_inference_profile_arn(model)
