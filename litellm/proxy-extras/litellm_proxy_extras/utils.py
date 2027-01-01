@@ -74,7 +74,7 @@ INDEX_REPAIR_ADVISORY_LOCK_KEY: Final = int.from_bytes(b"litellm", "big")
 _SIZE_CAPPED_REQUEST_LOG_INDEXES: Final = tuple(index for index in REQUEST_LOG_INDEXES if index.max_bytes is not None)
 _INVALID_LITELLM_INDEXES_SQL: Final = (
     "SELECT n.nspname AS schema, c.relname AS name, pg_size_pretty(pg_table_size(t.oid)) AS table_size, "
-    't.relname AS "table" '
+    't.relname AS "table", EXISTS (SELECT 1 FROM pg_inherits h WHERE h.inhrelid = i.indexrelid) AS attached '
     "FROM pg_index i "
     "JOIN pg_class c ON c.oid = i.indexrelid "
     "JOIN pg_class t ON t.oid = i.indrelid "
@@ -94,6 +94,7 @@ class _InvalidIndex:
     name: str
     table_size: str
     table: str
+    attached: bool
 
     @property
     def left_to_the_request_log_index_build(self) -> bool:
@@ -885,7 +886,8 @@ class ProxyExtrasDBManager:
         return tuple(
             index
             for index in invalid
-            if (index.table, index.name) not in builder_owned and not index.left_to_the_request_log_index_build
+            if not index.left_to_the_request_log_index_build
+            and (index.attached or (index.table, index.name) not in builder_owned)
         )
 
     @staticmethod

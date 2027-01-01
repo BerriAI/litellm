@@ -625,21 +625,28 @@ def _is_rebuild_leftover(candidate: str, name: str) -> bool:
     return candidate[: suffix.start()] == name.encode()[:room].decode(errors="ignore")
 
 
-def _drop_rebuild_leftovers(
+def _rebuild_leftovers(
     connection: "psycopg.Connection[tuple[object, ...]]", schema: str, table: str, name: str
-) -> None:
-    """Drop the invalid copies an interrupted REINDEX CONCURRENTLY of the index left on its
-    table, named `<name>_ccnew` with the name cut to fit 63 bytes. Setup drops them too, but
-    a proxy started with --use_prisma_db_push never runs setup."""
-    import psycopg
-    from psycopg import sql
+) -> tuple[str, ...]:
     from psycopg.rows import class_row
 
     with connection.cursor(row_factory=class_row(_IndexName)) as cursor:
         invalid: Final = cursor.execute(
             _INVALID_INDEXES_ON_TABLE_SQL, (_regclass_name(connection, schema, table),)
         ).fetchall()
-    for leftover in (index.name for index in invalid if _is_rebuild_leftover(index.name, name)):
+    return tuple(index.name for index in invalid if _is_rebuild_leftover(index.name, name))
+
+
+def _drop_rebuild_leftovers(
+    connection: "psycopg.Connection[tuple[object, ...]]", schema: str, table: str, name: str
+) -> None:
+    """Drop the invalid copies an interrupted REINDEX CONCURRENTLY of the index left on its
+    table, named `<name>_ccnew` or `<name>_ccold` with the name cut to fit 63 bytes. Setup
+    drops them too, but a proxy started with --use_prisma_db_push never runs setup."""
+    import psycopg
+    from psycopg import sql
+
+    for leftover in _rebuild_leftovers(connection, schema, table, name):
         logger.info("Dropping %s, left on %s by an interrupted rebuild of %s", leftover, table, name)
         try:
             connection.execute(sql.SQL("DROP INDEX CONCURRENTLY IF EXISTS {}").format(sql.Identifier(schema, leftover)))
@@ -658,8 +665,10 @@ def _reindex_in_place(
     logger.info("Rebuilding the invalid index %s left by an interrupted build on %s in place", name, table)
     try:
         connection.execute(sql.SQL("REINDEX INDEX CONCURRENTLY {}").format(sql.Identifier(schema, name)))
-    except psycopg.errors.ProgramLimitExceeded as exc:
-        logger.warning("The invalid index %s on %s has an entry too long to index: %s", name, table, exc)
+    except (psycopg.errors.ProgramLimitExceeded, psycopg.errors.DiskFull) as exc:
+        logger.warning(
+            "Could not rebuild the invalid index %s on %s in place, dropping it to build it again: %s", name, table, exc
+        )
         return "drop_and_rebuild"
     except psycopg.Error as exc:
         logger.warning(
@@ -683,12 +692,12 @@ def _build_leaf_index(
     """Build one plain table's or partition's index with CONCURRENTLY so writes keep
     flowing. The catalog is read under the migration lock, so a replica that saw an
     invalid index before the lock finds the valid one another replica just built and
-    leaves it. An invalid index left by an interrupted build is rebuilt in place, with
-    the copies an interrupted rebuild leaves dropped before and after, and dropped and
-    checked like a missing one only when an entry is too long to index or the server
-    predates REINDEX CONCURRENTLY; a valid index of the same definition under another
-    name is renamed rather than duplicated; an index of that name on another table is a
-    collision this code will not touch."""
+    leaves it. The copies an interrupted rebuild leaves are dropped, beside a valid
+    index too. An invalid index left by an interrupted build is rebuilt in place, and
+    dropped and checked like a missing one only when an entry is too long to index, the
+    disk cannot hold a second copy, or the server predates REINDEX CONCURRENTLY; a valid
+    index of the same definition under another name is renamed rather than duplicated;
+    an index of that name on another table is a collision this code will not touch."""
     from psycopg import sql
 
     def build() -> bool:
@@ -699,6 +708,7 @@ def _build_leaf_index(
             )
             return False
         if existing is not None and existing.valid:
+            _drop_rebuild_leftovers(connection, schema, table, name)
             return True
         if existing is not None:
             _drop_rebuild_leftovers(connection, schema, table, name)
@@ -729,7 +739,8 @@ def _build_leaf_index(
         return built is not None and built.valid
 
     current: Final = _index_state(connection, schema, name)
-    if current is None or not current.valid or current.table != table:
+    needs_build: Final = current is None or not current.valid or current.table != table
+    if needs_build or _rebuild_leftovers(connection, schema, table, name):
         if not _under_migration_lock(connection, build):
             return False
         time.sleep(_LOCK_HANDOVER_SECONDS)

@@ -5,7 +5,7 @@ import uuid
 from collections.abc import Iterator, Mapping
 from dataclasses import replace
 from types import MappingProxyType
-from typing import Final
+from typing import ClassVar, Final
 
 import pytest
 from litellm_proxy_extras.migration_data_checks import MIGRATION_DATA_CHECK_TIMEOUT_ENV_VAR
@@ -312,6 +312,20 @@ def test_the_background_build_drops_the_copy_a_killed_in_place_rebuild_left(
     assert _index_validity(scratch_schema) == {index.name: True}
 
 
+@requires_db
+def test_the_background_build_drops_a_rebuild_copy_left_beside_a_valid_index(scratch_schema: str) -> None:
+    with psycopg.connect(_base_url(), autocommit=True) as conn:
+        conn.execute(f'CREATE TABLE "{scratch_schema}"."LiteLLM_SpendLogs" ({SPEND_LOGS_COLUMNS})')
+        conn.execute(
+            f'CREATE INDEX "{CALL_ID_INDEX.name}" ON "{scratch_schema}"."LiteLLM_SpendLogs" {CALL_ID_INDEX.definition}'
+        )
+    _leave_invalid_reindex_leftover(scratch_schema, "LiteLLM_SpendLogs", CALL_ID_INDEX.name)
+    assert _index_validity(scratch_schema) == {CALL_ID_INDEX.name: True, f"{CALL_ID_INDEX.name}_ccnew": False}
+
+    assert ensure_request_log_indexes(_base_url(), scratch_schema, indexes=(CALL_ID_INDEX,)) is True
+    assert _index_validity(scratch_schema) == {CALL_ID_INDEX.name: True}
+
+
 class _PostgresElevenInfo(psycopg.ConnectionInfo):
     @property
     @override
@@ -319,13 +333,9 @@ class _PostgresElevenInfo(psycopg.ConnectionInfo):
         return 110016
 
 
-class _PostgresElevenConnection(psycopg.Connection[tuple[object, ...]]):
-    """A server older than PostgreSQL 12, which rejects REINDEX CONCURRENTLY as a syntax error."""
-
-    @property
-    @override
-    def info(self) -> psycopg.ConnectionInfo:
-        return _PostgresElevenInfo(self.pgconn)
+class _ReindexRejectingConnection(psycopg.Connection[tuple[object, ...]]):
+    rejection: ClassVar[type[psycopg.Error]]
+    message: ClassVar[str]
 
     @override
     def execute(
@@ -338,12 +348,35 @@ class _PostgresElevenConnection(psycopg.Connection[tuple[object, ...]]):
     ) -> psycopg.Cursor[tuple[object, ...]]:
         text: Final = query.as_string(self) if isinstance(query, psycopg.sql.Composable) else str(query)
         if text.startswith("REINDEX") and "CONCURRENTLY" in text:
-            raise psycopg.errors.SyntaxError('syntax error at or near "CONCURRENTLY"')
+            raise self.rejection(self.message)
         return super().execute(query, params, prepare=prepare, binary=binary)
+
+
+class _PostgresElevenConnection(_ReindexRejectingConnection):
+    """A server older than PostgreSQL 12, which rejects REINDEX CONCURRENTLY as a syntax error."""
+
+    rejection = psycopg.errors.SyntaxError
+    message = 'syntax error at or near "CONCURRENTLY"'
+
+    @property
+    @override
+    def info(self) -> psycopg.ConnectionInfo:
+        return _PostgresElevenInfo(self.pgconn)
+
+
+class _FullDiskConnection(_ReindexRejectingConnection):
+    """A server whose disk cannot hold the second copy a REINDEX CONCURRENTLY builds."""
+
+    rejection = psycopg.errors.DiskFull
+    message = "could not extend file: No space left on device"
 
 
 def _connect_to_postgres_eleven(database_url: str) -> psycopg.Connection[tuple[object, ...]]:
     return _PostgresElevenConnection.connect(database_url, autocommit=True)
+
+
+def _connect_with_a_full_disk(database_url: str) -> psycopg.Connection[tuple[object, ...]]:
+    return _FullDiskConnection.connect(database_url, autocommit=True)
 
 
 @requires_db
@@ -356,6 +389,47 @@ def test_the_background_build_rebuilds_an_invalid_index_on_a_server_older_than_p
 
     assert ensure_request_log_indexes(_base_url(), scratch_schema, connect=_connect_to_postgres_eleven) is True
     assert _index_validity(scratch_schema).get(CALL_ID_INDEX.name) is True
+
+
+@requires_db
+def test_the_background_build_drops_and_rebuilds_an_invalid_index_the_disk_cannot_hold_twice(
+    scratch_schema: str,
+) -> None:
+    with psycopg.connect(_base_url(), autocommit=True) as conn:
+        conn.execute(f'CREATE TABLE "{scratch_schema}"."LiteLLM_SpendLogs" ({SPEND_LOGS_COLUMNS})')
+    _leave_invalid_index(scratch_schema, "LiteLLM_SpendLogs", CALL_ID_INDEX.name, "litellm_call_id")
+
+    assert ensure_request_log_indexes(_base_url(), scratch_schema, connect=_connect_with_a_full_disk) is True
+    assert _index_validity(scratch_schema).get(CALL_ID_INDEX.name) is True
+
+
+@requires_db
+def test_repair_rebuilds_an_invalid_partition_index_already_attached_to_its_parent(scratch_schema: str) -> None:
+    partition: Final = "LiteLLM_SpendLogs_earlier"
+    child_index: Final = CALL_ID_INDEX.partition_index_name(partition)
+    parent: Final = f'"{scratch_schema}"."LiteLLM_SpendLogs"'
+    with psycopg.connect(_base_url(), autocommit=True) as conn:
+        conn.execute(f'CREATE TABLE {parent} ({SPEND_LOGS_COLUMNS}) PARTITION BY RANGE ("startTime")')
+        conn.execute(
+            f'CREATE TABLE "{scratch_schema}"."{partition}" PARTITION OF {parent} '
+            "FOR VALUES FROM (MINVALUE) TO ('2027-01-01')"
+        )
+        conn.execute(
+            f'CREATE TABLE "{scratch_schema}"."LiteLLM_SpendLogs_later" PARTITION OF {parent} '
+            "FOR VALUES FROM ('2027-01-01') TO (MAXVALUE)"
+        )
+        conn.execute(f'CREATE INDEX "{CALL_ID_INDEX.name}" ON ONLY {parent} {CALL_ID_INDEX.definition}')
+    _leave_invalid_index(scratch_schema, partition, child_index, "litellm_call_id")
+    with psycopg.connect(_base_url(), autocommit=True) as conn:
+        conn.execute(
+            f'ALTER INDEX "{scratch_schema}"."{CALL_ID_INDEX.name}" ATTACH PARTITION "{scratch_schema}"."{child_index}"'
+        )
+
+    assert ProxyExtrasDBManager.repair_invalid_indexes() is True
+    assert _index_validity(scratch_schema)[child_index] is True
+
+    assert ProxyExtrasDBManager.build_request_log_indexes() is True
+    assert _index_validity(scratch_schema)[CALL_ID_INDEX.name] is True
 
 
 @requires_db
