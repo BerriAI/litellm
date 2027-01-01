@@ -946,8 +946,8 @@ def compress(
     thinking_block_binding: bool | None = None,
     stub_attachments_past_tokens: int | None = None,
     drops_left_out_tool_exchanges: bool = False,
-    cuts_by_characters: bool = True,
     harness_markers: MarkerPairs = SYSTEM_REMINDER_MARKERS,
+    cuts_by_characters: bool = True,
 ) -> CompressedResult:
     """
     Compress a list of messages by replacing low-relevance content with stubs.
@@ -998,14 +998,14 @@ def compress(
             no special handling, a result that saves nothing is still returned, and the last
             user message is the request even when it holds only tool results, since a request
             kept whole beside dropped tool calls sends the model back to make them again.
-        cuts_by_characters: Cut a relevant message by characters when its lines are too
-            long for the line cut, as with minified JSON. A route that cannot read a cut
-            back passes False until the request would otherwise overflow, since the cut
-            middle is lost for good there.
         harness_markers: The marker pairs around text a coding agent adds to a user turn
             that its user never typed, such as ``<system-reminder>`` blocks, which are never
             taken for the request. ``<environment_details>`` blocks and ``<task-notification>``
             turns are never taken for it either.
+        cuts_by_characters: Cut a relevant message by characters when its lines are too
+            long for the line cut, as with minified JSON. A route that cannot read a cut
+            back passes False until the request would otherwise overflow, since the cut
+            middle is lost for good there.
 
     Returns:
         A ``CompressedResult`` dict containing compressed messages, token
@@ -1064,8 +1064,8 @@ def compress(
                 base_model=base_model,
                 stub_attachments_past_tokens=stub_attachments_past_tokens,
                 drops_left_out_tool_exchanges=drops_left_out_tool_exchanges,
-                cuts_by_characters=cuts_by_characters,
                 harness_markers=harness_markers,
+                cuts_by_characters=cuts_by_characters,
             )
 
         return _compress_around_replayed_thinking(

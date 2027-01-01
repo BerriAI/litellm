@@ -981,13 +981,16 @@ def _tool_exchange(tool_use_id: str, result: str) -> tuple[dict[str, object], ..
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    ("max_input_tokens", "cut_by_characters"),
-    [(48_000, False), (20_000, True)],
-    ids=["request_past_half_the_window_but_fits_it", "request_past_the_window"],
+    ("max_input_tokens", "chit_chat_turns", "cut_by_characters"),
+    [(48_000, 3, False), (20_000, 3, True), (20_000, 0, True)],
+    ids=["request_past_half_the_window_but_fits_it", "request_past_the_window", "lone_paste_past_the_window"],
 )
 async def test_a_github_copilot_request_cuts_a_long_line_by_characters_only_when_it_would_overflow(
-    max_input_tokens: int, cut_by_characters: bool
+    max_input_tokens: int, chit_chat_turns: int, cut_by_characters: bool
 ) -> None:
+    chit_chat: Final = tuple(
+        {"role": "user", "content": f"chit chat about weather number {i} " * 200} for i in range(chit_chat_turns)
+    )
     logger: Final = CompressionInterceptionLogger(compression_trigger=5000, compression_target=2000)
 
     sent: Final = await logger.async_pre_call_deployment_hook(
@@ -997,8 +1000,8 @@ async def test_a_github_copilot_request_cuts_a_long_line_by_characters_only_when
             "github_copilot_auth_type": "per_user_oauth",
             "model_info": {"max_input_tokens": max_input_tokens},
             "messages": [
-                *({"role": "user", "content": f"chit chat about weather number {i} " * 200} for i in range(3)),
-                {"role": "assistant", "content": "ok"},
+                *chit_chat,
+                *(({"role": "assistant", "content": "ok"},) if chit_chat else ()),
                 {"role": "user", "content": _ONE_LINE_EXPORT},
                 {"role": "assistant", "content": "got it"},
                 {"role": "user", "content": "which record shipped"},
