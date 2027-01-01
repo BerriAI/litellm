@@ -9,7 +9,17 @@ import time
 import traceback
 import uuid
 from collections import OrderedDict
-from collections.abc import AsyncIterable, Awaitable, Callable, Coroutine, Iterable, Iterator, Mapping, Sequence
+from collections.abc import (
+    AsyncIterable,
+    AsyncIterator,
+    Awaitable,
+    Callable,
+    Coroutine,
+    Iterable,
+    Iterator,
+    Mapping,
+    Sequence,
+)
 from dataclasses import dataclass, field, replace
 from datetime import datetime
 from functools import lru_cache
@@ -39,6 +49,7 @@ from litellm.constants import (
     EMPTY_MAPPING,
     LITELLM_MAX_STREAMING_DURATION_SECONDS,
     RESPONSES_API_DISCONNECT_DRAIN_TIMEOUT_SECONDS,
+    RESPONSES_API_TERMINAL_EVENT_DRAIN_SECONDS,
     RESPONSES_API_UNCLAIMED_STREAM_CLOSE_GRACE_SECONDS,
     RESPONSES_WEBSOCKET_CALL_ID_METADATA_KEY,
     STREAM_SSE_DONE_STRING,
@@ -569,6 +580,12 @@ class BaseResponsesAPIStreamingIterator:
             self.response.headers or {}
         )  # GUARANTEE OPENAI HEADERS IN RESPONSE
         self._raw_response_headers: Mapping[str, str] = MappingProxyType(dict(self.response.headers or {}))
+
+    def _past_max_streaming_duration(self) -> bool:
+        return (
+            LITELLM_MAX_STREAMING_DURATION_SECONDS is not None
+            and time.time() - self._stream_created_time > LITELLM_MAX_STREAMING_DURATION_SECONDS
+        )
 
     def _check_max_streaming_duration(self) -> None:
         """Raise litellm.Timeout if the stream has exceeded LITELLM_MAX_STREAMING_DURATION_SECONDS."""
@@ -1490,6 +1507,19 @@ class BaseResponsesAPIStreamingIterator:
             error, self.model or "", self.custom_llm_provider or "", _logged_litellm_params(self.logging_obj)
         )
 
+    def _warn_about_events_after_the_terminal_event(self, dropped: int) -> None:
+        if dropped == 0:
+            return
+        response: Final = self._get_completed_response_object()
+        verbose_logger.warning(
+            "%s sent %d events after response %s for %s ended as %s, so they were not relayed",
+            self.custom_llm_provider or "The provider",
+            dropped,
+            "unknown" if response is None else response.id,
+            self.model or "an unknown model",
+            "unknown" if response is None else response.status,
+        )
+
     def _raise_if_ended_without_terminal_event(self) -> None:
         if self.completed_response is not None:
             return
@@ -1661,7 +1691,12 @@ class ResponsesAPIStreamingIterator(BaseResponsesAPIStreamingIterator):
         return event
 
     async def _next_event(self) -> ResponsesAPIStreamingResponse:
+        if self.finished:
+            raise StopAsyncIteration
         try:
+            if self.completed_response is not None:
+                await self._drop_events_after_the_terminal_event()
+                raise StopAsyncIteration
             self._check_max_streaming_duration()
             while True:
                 # Get the next chunk from the stream
@@ -1708,6 +1743,22 @@ class ResponsesAPIStreamingIterator(BaseResponsesAPIStreamingIterator):
             self.finished = True
             self._handle_failure(self._with_deployment_debug_info(e))
             raise e
+
+    async def _drop_events_after_the_terminal_event(self) -> None:
+        dropped = 0  # rebind-ok: counts the tail without holding it in memory
+        with anyio.move_on_after(RESPONSES_API_TERMINAL_EVENT_DRAIN_SECONDS) as drain:
+            async for sse in self._upstream_events_left():
+                dropped += bool(sse.data)
+        self.finished = True
+        self._warn_about_events_after_the_terminal_event(dropped)
+        if drain.cancelled_caught or self._past_max_streaming_duration():
+            await self._close_upstream()
+
+    async def _upstream_events_left(self) -> AsyncIterator[ServerSentEvent]:
+        while not self._past_max_streaming_duration() and (sse := await self._read_upstream_event()) is not None:
+            if sse.data == STREAM_SSE_DONE_STRING:
+                return
+            yield sse
 
     def _handle_logging_completed_response(self):
         """Handle logging for completed responses in async context"""
@@ -1765,7 +1816,12 @@ class SyncResponsesAPIStreamingIterator(BaseResponsesAPIStreamingIterator):
             return self._next_chunk()
 
     def _next_chunk(self) -> ResponsesAPIStreamingResponse:
+        if self.finished:
+            raise StopIteration
         try:
+            if self.completed_response is not None:
+                self._drop_events_after_the_terminal_event()
+                raise StopIteration
             self._check_max_streaming_duration()
             while True:
                 # Get the next chunk from the stream
@@ -1810,6 +1866,24 @@ class SyncResponsesAPIStreamingIterator(BaseResponsesAPIStreamingIterator):
             self.finished = True
             self._handle_failure(self._with_deployment_debug_info(e))
             raise e
+
+    def _drop_events_after_the_terminal_event(self) -> None:
+        deadline: Final = time.monotonic() + RESPONSES_API_TERMINAL_EVENT_DRAIN_SECONDS
+        dropped: Final = sum(1 for sse in self._upstream_events_left(deadline) if sse.data)
+        self.finished = True
+        self._warn_about_events_after_the_terminal_event(dropped)
+        if time.monotonic() >= deadline or self._past_max_streaming_duration():
+            self.close()
+
+    def _upstream_events_left(self, deadline: float) -> Iterator[ServerSentEvent]:
+        while (
+            time.monotonic() < deadline
+            and not self._past_max_streaming_duration()
+            and (sse := next(self.stream_iterator, None)) is not None
+        ):
+            if sse.data == STREAM_SSE_DONE_STRING:
+                return
+            yield sse
 
     def _handle_logging_completed_response(self):
         """Handle logging for completed responses in sync context"""
