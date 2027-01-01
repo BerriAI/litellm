@@ -16,8 +16,9 @@ from litellm.proxy.auth.model_checks import get_provider_models
 from litellm.types.utils import LlmProviders
 
 FLONNO_API_BASE: Final = "https://www.flonno.com/v1"
-FLONNO_MODEL: Final = "qwen3.8-27b"
+FLONNO_MODEL: Final = "qwen4-35b-a3b"
 FLONNO_PREFIXED: Final = f"flonno/{FLONNO_MODEL}"
+FLONNO_ALIAS_PREFIXED: Final = "flonno/qwen3.8-27b"
 
 _REPO_ROOT: Final = Path(__file__).resolve().parents[4]
 _PRIMARY_PRICES: Final = json.loads((_REPO_ROOT / "model_prices_and_context_window.json").read_text())
@@ -151,19 +152,25 @@ def test_flonno_wildcard_lists_every_flonno_catalog_model():
         key for key, row in litellm.model_cost.items() if row.get("litellm_provider") == "flonno"
     )
 
-    assert catalog_models == [FLONNO_PREFIXED]
+    assert catalog_models == [FLONNO_ALIAS_PREFIXED, FLONNO_PREFIXED]
     assert sorted(get_provider_models("flonno") or []) == catalog_models
 
 
-def test_catalog_row_matches_its_backup_and_fits_its_context():
-    row: Final = _PRIMARY_PRICES[FLONNO_PREFIXED]
+@pytest.mark.parametrize("model", [FLONNO_PREFIXED, FLONNO_ALIAS_PREFIXED])
+def test_catalog_row_matches_its_backup_and_fits_its_context(model: str):
+    row: Final = _PRIMARY_PRICES[model]
 
-    assert row == _BACKUP_PRICES[FLONNO_PREFIXED]
+    assert row == _BACKUP_PRICES[model]
     assert row["mode"] == "chat"
     assert row["max_output_tokens"] <= row["max_input_tokens"]
     assert row["input_cost_per_token"] == 5e-08
-    assert row["output_cost_per_token"] == 8e-07
-    assert litellm.get_model_info(FLONNO_PREFIXED)["litellm_provider"] == "flonno"
+    assert row["output_cost_per_token"] == 3e-07
+    assert row["max_input_tokens"] == 262144
+    assert litellm.get_model_info(model)["litellm_provider"] == "flonno"
+
+
+def test_flonno_alias_costs_the_same_as_the_model_it_points_to():
+    assert _PRIMARY_PRICES[FLONNO_ALIAS_PREFIXED] == _PRIMARY_PRICES[FLONNO_PREFIXED]
 
 
 def test_flonno_completion_never_borrows_openai_api_key(monkeypatch: pytest.MonkeyPatch):

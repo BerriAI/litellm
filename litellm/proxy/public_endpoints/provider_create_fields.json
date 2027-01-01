@@ -1874,7 +1874,7 @@
         "default_value": null
       }
     ],
-    "default_model_placeholder": "flonno/qwen3.8-27b"
+    "default_model_placeholder": "flonno/qwen4-35b-a3b"
   },
   {
     "provider": "FRIENDLIAI",
