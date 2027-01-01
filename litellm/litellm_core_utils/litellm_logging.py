@@ -901,6 +901,13 @@ class UncachedPrice:
 
 
 @dataclass(frozen=True, slots=True)
+class AgenticSubCallCost:
+    cost: float
+    cost_breakdown: CostBreakdown | None = None
+    is_search: bool = False
+
+
+@dataclass(frozen=True, slots=True)
 class BilledRoundsSpend:
     usage: Usage
     cost: float
@@ -1573,6 +1580,9 @@ class Logging(LiteLLMLoggingBaseClass):
     litellm_request_debug: bool = False
     streamed_anthropic_message_id: str | None = None
     served_agentic_follow_up: bool = False
+    agentic_subcall_costs: tuple[AgenticSubCallCost, ...] = ()
+    _recorded_agentic_subcall_ids: frozenset[str] = frozenset()
+    _agentic_subcall_token: str = ""
     bridged_model_response: ModelResponse | None = None
     bridged_provider_headers: Mapping[str, object] | None = None
     success_logged_by_inner_completion: bool = False
@@ -1787,6 +1797,7 @@ class Logging(LiteLLMLoggingBaseClass):
         self.cost_breakdown: CostBreakdown | None = None
         self.finalized_cost: FinalizedCost | None = None
         self.prepared_cost: PreparedCost | None = None
+        self._agentic_subcall_token = uuid.uuid4().hex
         self.cost_allowance_discount: float | None = None
         self.cost_allowance_allocation: SearchAllowanceAllocation | None = None
         self.cost_finalization_lock = asyncio.Lock()
@@ -1884,6 +1895,9 @@ class Logging(LiteLLMLoggingBaseClass):
         new_call._first_streamed_token_recorded = False
         new_call.finalized_cost = None
         new_call.prepared_cost = None
+        new_call.agentic_subcall_costs = ()
+        new_call._recorded_agentic_subcall_ids = frozenset()
+        new_call._agentic_subcall_token = uuid.uuid4().hex
         new_call.cost_allowance_discount = None
         new_call.cost_allowance_allocation = None
         new_call.cost_finalization_lock = asyncio.Lock()
@@ -7678,6 +7692,52 @@ class Logging(LiteLLMLoggingBaseClass):
     def record_served_agentic_follow_up(self) -> None:
         """This call served an agentic follow-up's reply, so its own spend row is keyed by its upstream reply."""
         self.served_agentic_follow_up = True
+
+    def subcall_price(self, result: object, *, cache_hit: bool | None = None) -> AgenticSubCallCost | None:
+        """Price a completed separately-billed sub-call without mutating its own logging breakdown state."""
+        is_search: Final = self.call_type in (CallTypes.search.value, CallTypes.asearch.value)
+        is_cache_hit: Final = (
+            cache_hit is True
+            or self.model_call_details.get("cache_hit") is True
+            or self._served_from_cache()
+            or served_from_cache(result)
+        )
+        if is_cache_hit:
+            return AgenticSubCallCost(cost=0.0, cost_breakdown=None, is_search=is_search)
+        try:
+            normalized: Final = self.normalize_endpoint_logging_result(result=result)
+            price: Final = self._price_without_recording(normalized, cache_hit=False, ignore_stamped_cost=False)
+            if price.cost is None or finite_cost(price.cost) is None:
+                return None
+            return AgenticSubCallCost(
+                cost=float(price.cost),
+                cost_breakdown=copy.deepcopy(price.cost_breakdown),
+                is_search=is_search,
+            )
+        except Exception as e:  # noqa: BLE001  # header cost aggregation must never fail a completed response
+            verbose_logger.debug(
+                "Unable to calculate agentic sub-call cost for litellm_call_id=%s: %s",
+                single_log_line(self.litellm_call_id),
+                e,
+            )
+            return None
+
+    def record_agentic_subcall(
+        self, subcall_logging_obj: object, result: object, cache_hit: bool | None = None
+    ) -> None:
+        """Record a separately-billed sub-call's cost on the outer request so response headers reflect total spend."""
+        if not isinstance(subcall_logging_obj, Logging) or subcall_logging_obj is self:
+            return
+        if subcall_logging_obj.is_silent_experiment:
+            return
+        subcall_id: Final = subcall_logging_obj._agentic_subcall_token or uuid.uuid4().hex
+        if subcall_id in self._recorded_agentic_subcall_ids:
+            return
+        entry: Final = subcall_logging_obj.subcall_price(result=result, cache_hit=cache_hit)
+        if entry is None:
+            return
+        self._recorded_agentic_subcall_ids = self._recorded_agentic_subcall_ids | {subcall_id}
+        self.agentic_subcall_costs = (*self.agentic_subcall_costs, entry)
 
     def record_bridged_model_response(self, response: ModelResponse) -> None:
         """The chat completion a /v1/messages response was translated from.
