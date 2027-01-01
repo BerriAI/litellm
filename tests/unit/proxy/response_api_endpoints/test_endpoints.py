@@ -5045,7 +5045,7 @@ class TestResponsesWSFirstFrameModelAuth:
         try:
             with (
                 _guardrails_on(soft_scan, output_scan) as proxy_logging_obj,
-                patch("litellm.proxy.utils.premium_user_check"),
+                patch("litellm.proxy.proxy_server.premium_user", True),
             ):
                 await move_guardrails_to_metadata(admitted, "litellm_metadata", key)
                 guard = _responses_ws_frame_guard(admitted, key, proxy_logging_obj, MagicMock())
