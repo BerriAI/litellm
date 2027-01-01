@@ -92,3 +92,59 @@ run "private_https_uses_a_regional_certificate_and_existing_subnets" {
     error_message = "Private HTTPS must attach the modern TLS policy and require at least TLS 1.2."
   }
 }
+
+run "private_https_accepts_a_certificate_manager_certificate" {
+  command = plan
+
+  override_resource {
+    target          = google_compute_region_ssl_policy.private_lb[0]
+    override_during = plan
+    values          = { id = "projects/test-project/regions/us-central1/sslPolicies/private-tls" }
+  }
+
+  variables {
+    private_ingress = {
+      proxy_subnet_cidr                  = "10.42.0.0/23"
+      certificate_manager_certificate_id = "projects/test-project/locations/us-central1/certificates/private-cert"
+    }
+    lb_domains = ["proxy.internal.example.com"]
+  }
+
+  assert {
+    condition = (
+      google_compute_forwarding_rule.private_lb[0].port_range == "443" &&
+      google_compute_region_target_https_proxy.private_lb[0].certificate_manager_certificates == tolist([var.private_ingress.certificate_manager_certificate_id]) &&
+      google_compute_region_target_https_proxy.private_lb[0].ssl_certificates == null &&
+      output.lb_url == "https://proxy.internal.example.com"
+    )
+    error_message = "Private HTTPS must attach the Certificate Manager certificate and no Compute Engine SSL certificate."
+  }
+}
+
+run "private_https_rejects_both_certificate_types" {
+  command = plan
+
+  variables {
+    private_ingress = {
+      proxy_subnet_cidr                  = "10.42.0.0/23"
+      ssl_certificate_id                 = "projects/test-project/regions/us-central1/sslCertificates/private-cert"
+      certificate_manager_certificate_id = "projects/test-project/locations/us-central1/certificates/private-cert"
+    }
+    lb_domains = ["proxy.internal.example.com"]
+  }
+
+  expect_failures = [var.private_ingress]
+}
+
+run "private_https_requires_domains_with_a_certificate_manager_certificate" {
+  command = plan
+
+  variables {
+    private_ingress = {
+      proxy_subnet_cidr                  = "10.42.0.0/23"
+      certificate_manager_certificate_id = "projects/test-project/locations/us-central1/certificates/private-cert"
+    }
+  }
+
+  expect_failures = [var.private_ingress]
+}

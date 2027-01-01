@@ -93,11 +93,12 @@ resource "google_compute_region_ssl_policy" "private_lb" {
 resource "google_compute_region_target_https_proxy" "private_lb" {
   count = local.private_lb && local.tls_enabled ? 1 : 0
 
-  name             = "${local.name}-https"
-  region           = var.region
-  url_map          = google_compute_region_url_map.private_lb[0].id
-  ssl_certificates = [var.private_ingress.ssl_certificate_id]
-  ssl_policy       = google_compute_region_ssl_policy.private_lb[0].id
+  name                             = "${local.name}-https"
+  region                           = var.region
+  url_map                          = google_compute_region_url_map.private_lb[0].id
+  ssl_certificates                 = var.private_ingress.ssl_certificate_id == null ? null : [var.private_ingress.ssl_certificate_id]
+  certificate_manager_certificates = var.private_ingress.certificate_manager_certificate_id == null ? null : [var.private_ingress.certificate_manager_certificate_id]
+  ssl_policy                       = google_compute_region_ssl_policy.private_lb[0].id
 }
 
 resource "google_compute_forwarding_rule" "private_lb" {

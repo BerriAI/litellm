@@ -494,7 +494,21 @@ existing VPC, set `private_ingress.subnetwork_id` to a regular subnet in
 `region` for the frontend IP. Omit `proxy_subnet_cidr` if that VPC already
 has an active regional managed proxy-only subnet. Point private DNS at
 `lb_ip`. Private HTTPS serves port 443 only. For HTTP-only development,
-omit `ssl_certificate_id` and `lb_domains` and set `allow_plaintext_lb = true`.
+omit the certificate and `lb_domains` and set `allow_plaintext_lb = true`.
+
+To use a regional Certificate Manager certificate instead of a Compute
+Engine SSL certificate, set `certificate_manager_certificate_id` in place
+of `ssl_certificate_id`. Certificate Manager can issue and renew
+Google-managed certificates through DNS authorization or a CA Service pool.
+The certificate must be in `region`:
+
+```hcl
+private_ingress = {
+  proxy_subnet_cidr                  = "10.42.0.0/23"
+  certificate_manager_certificate_id = "projects/my-project/locations/us-central1/certificates/my-cert"
+}
+lb_domains = ["proxy.internal.example.com"]
+```
 
 Private mode does not grant the `allUsers` invoker role. Cloud Run accepts
 only internal traffic, including the internal load balancer. The load
