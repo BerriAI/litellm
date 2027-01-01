@@ -103,7 +103,7 @@ describe("scrollToReveal", () => {
     ).toBe(0);
   });
 
-  it("should bring the selected tab back on screen next to the tab before it when the strip was scrolled away", () => {
+  it("should bring the selected tab back on screen with the next tab peeking in when the strip was scrolled away", () => {
     expect(
       reveal(
         { left: 0, right: 130 },
@@ -111,7 +111,18 @@ describe("scrollToReveal", () => {
         { previous: { left: 0, right: 114 }, next: { left: 232, right: 341 } },
         "nearest",
       ),
-    ).toBe(90);
+    ).toBe(126);
+  });
+
+  it("should not move a strip that shows the selected tab next to the tab before it", () => {
+    expect(
+      reveal(
+        { left: 16, right: 146 },
+        { left: 64, right: 179 },
+        { previous: { left: -49, right: 40 }, next: { left: 203, right: 241 } },
+        "nearest",
+      ),
+    ).toBe(0);
   });
 
   it("should bring the next tab into view when the selected first tab fills the strip", () => {

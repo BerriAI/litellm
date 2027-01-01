@@ -16,9 +16,6 @@ const NEIGHBOR_PEEK_PX = 24;
 
 const clamp = (value: number, low: number, high: number): number => Math.max(low, Math.min(value, high));
 
-const smallestMove = (moves: readonly number[]): number =>
-  moves.reduce((best, move) => (Math.abs(move) < Math.abs(best) ? move : best), moves[0] ?? 0);
-
 export const scrollToReveal = ({ strip, tab, previous, next, startMargin, endMargin, toward }: TabReveal): number => {
   const fitEnd = tab.right + endMargin - strip.right;
   const fitStart = tab.left - startMargin - strip.left;
@@ -32,7 +29,11 @@ export const scrollToReveal = ({ strip, tab, previous, next, startMargin, endMar
 
   const travelsToNext = forward ? next !== undefined : previous === undefined;
   if (toward === "travel") return travelsToNext ? showNext : keepPrevious;
-  return smallestMove([...(next ? [showNext] : []), ...(previous ? [keepPrevious] : [])]);
+  const tabOnScreen = Math.min(tab.right, strip.right) - Math.max(tab.left, strip.left) >= NEIGHBOR_PEEK_PX;
+  const nextShows = next !== undefined && showNext <= 0;
+  const previousShows = previous !== undefined && keepPrevious >= 0;
+  if (tabOnScreen && (nextShows || previousShows)) return 0;
+  return next ? showNext : keepPrevious;
 };
 
 const spanAt = (tabs: readonly HTMLElement[], index: number): Span | undefined =>
