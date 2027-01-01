@@ -280,6 +280,7 @@ from litellm.utils import (
     HuggingFaceTokenizerKind,
     acredential_updates,
     cost_map_omits_token_price,
+    deployment_messages_without_foreign_thought_signatures,
     model_cost_registration_batch,
     native_structured_output_support,
     ollama_routed_model,
@@ -16735,6 +16736,7 @@ async def _with_resolved_credentials(deployment: Mapping[str, object] | None) ->
 
 
 _DEPLOYMENT_LITELLM_PARAMS: Final = TypeAdapter(Mapping[str, object])
+_COUNTED_MESSAGES: Final = TypeAdapter(list[dict[str, object]])
 _COUNT_OPTION_DEFAULTS: Final = TypeAdapter(Mapping[str, JsonValue])
 _REQUEST_DROP_SETTINGS: Final = ("drop_params", "additional_drop_params", "allowed_openai_params")
 
@@ -16796,11 +16798,13 @@ def _counted_request_messages(
     messages: Sequence[dict[str, object]] | None,  # mutable-ok: TokenCountRequest.messages is typed list[dict]
     messages_format: TokenCountMessagesFormat,
     deployment: Mapping[str, object] | None,
+    request_model: str,
 ) -> list[dict[str, object]] | None:  # mutable-ok: BaseTokenCounter.count_tokens takes list messages
     if messages is None:
         return None
     if messages_format != "anthropic":
-        return list(messages)
+        unsigned: Final = deployment_messages_without_foreign_thought_signatures(messages, deployment, request_model)
+        return list(messages) if unsigned is None else _COUNTED_MESSAGES.validate_python(unsigned)
     drops: Final = deployment_drops_params(deployment)
     user_text_error: Final = None if drops else non_string_user_text_error(messages)
     if user_text_error is not None:
@@ -18434,7 +18438,9 @@ async def _count_request_tokens(
     completion_target: Final = _dropping_completion_target(
         deployment_view, request.model, responses_request, messages_format, count_deployment, count_litellm_params
     )
-    sent_messages: Final = _counted_request_messages(messages, messages_format, count_deployment)
+    sent_messages: Final = await asyncify(_counted_request_messages)(
+        messages, messages_format, count_deployment, request.model
+    )
     continues_conversation: Final = bool(_responses_routing_kwargs(responses_request).get("previous_response_id"))
     readable_messages: Final = (
         None
