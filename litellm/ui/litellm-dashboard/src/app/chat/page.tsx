@@ -1,9 +1,10 @@
 "use client";
 
 import React, { useCallback, useEffect, useRef, useState, useLayoutEffect } from "react";
-import { Plus, ChevronDown, Paperclip, ImageIcon, BookOpen, X } from "lucide-react";
+import { Plus, ChevronDown, ChevronsUpDown, Paperclip, ImageIcon, BookOpen, X } from "lucide-react";
 import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover";
 import { Button } from "@/components/ui/button";
+import { Switch } from "@/components/ui/switch";
 import { toast } from "@/lib/toast";
 import { useRouter } from "next/navigation";
 import { useChatShell } from "@/contexts/ChatShellContext";
@@ -11,6 +12,7 @@ import { getChatRoutes } from "@/components/chat/ChatShell";
 import ChatMessages from "@/components/chat/ChatMessages";
 import MCPConnectPicker from "@/components/chat/MCPConnectPicker";
 import { useChatToolDiscovery } from "@/components/chat/useChatToolDiscovery";
+import { useExpandToolCalls } from "@/components/chat/useExpandToolCalls";
 import { fetchAvailableModels, type ModelGroup } from "@/components/llm_calls/fetch_models";
 import type { AssistantMessageUpdate, ChatAttachment, ChatMessage } from "@/components/chat/types";
 import ChatModelPicker, { isChatModel, modelChatMode, type ChatMode } from "@/components/chat/ChatModelPicker";
@@ -153,6 +155,7 @@ export default function ChatConversationPage() {
   if (storageUnavailable) researchUnavailableReason = t("chat.page.researchUnavailable.noStorage");
   const [inputText, setInputText] = useState("");
   const [mcpPopoverOpen, setMcpPopoverOpen] = useState(false);
+  const [expandToolCalls, setExpandToolCalls] = useExpandToolCalls();
   const [storageBannerDismissed, setStorageBannerDismissed] = useState(false);
 
   const abortControllerRef = useRef<AbortController | null>(null);
@@ -642,6 +645,31 @@ export default function ChatConversationPage() {
                       {!canResearch && (
                         <p className="pb-2 pl-9 pr-2 text-xs text-muted-foreground">{researchUnavailableReason}</p>
                       )}
+                      <label
+                        htmlFor="chat-auto-expand-tool-output"
+                        className="flex w-full cursor-pointer items-center gap-3 rounded-md px-2 py-2 text-left text-sm hover:bg-muted focus-within:ring-2 focus-within:ring-ring"
+                      >
+                        <ChevronsUpDown className="mt-0.5 size-4 shrink-0 self-start text-muted-foreground" />
+                        <span className="min-w-0 flex-1">
+                          <span id="chat-auto-expand-tool-output-title" className="block font-medium">
+                            {t("chat.page.autoExpandToolOutput")}
+                          </span>
+                          <span
+                            id="chat-auto-expand-tool-output-description"
+                            className="mt-0.5 block text-xs font-normal text-muted-foreground"
+                          >
+                            {t("chat.page.autoExpandToolOutputDescription")}
+                          </span>
+                        </span>
+                        <Switch
+                          id="chat-auto-expand-tool-output"
+                          size="sm"
+                          aria-labelledby="chat-auto-expand-tool-output-title"
+                          aria-describedby="chat-auto-expand-tool-output-description"
+                          checked={expandToolCalls}
+                          onCheckedChange={setExpandToolCalls}
+                        />
+                      </label>
                     </div>
                     <MCPConnectPicker
                       key={accessToken}
@@ -753,6 +781,7 @@ export default function ChatConversationPage() {
                 <ChatMessages
                   messages={activeConversation!.messages}
                   isStreaming={isStreaming}
+                  expandToolCalls={expandToolCalls}
                   onEditMessage={handleEditAndResend}
                 />
               </div>

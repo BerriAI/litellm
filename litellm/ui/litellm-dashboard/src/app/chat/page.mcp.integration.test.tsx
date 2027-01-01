@@ -91,6 +91,44 @@ beforeEach(() => {
 
 afterEach(() => vi.unstubAllGlobals());
 
+const toolConversation: Conversation = {
+  id: "tool-conversation",
+  title: "Inventory",
+  model: "research-chat",
+  createdAt: 1,
+  updatedAt: 1,
+  mcpServerNames: [],
+  messages: [
+    { id: "question", role: "user", content: "How many widgets?", timestamp: 1 },
+    { id: "answer", role: "assistant", content: "There are 12 widgets.", timestamp: 2, mcpEvents: [toolEvent] },
+  ],
+};
+
+describe("chat tool output expansion", () => {
+  it("should collapse tool output by default and remember when the user turns expansion on", async () => {
+    localStorage.setItem(storageKey, JSON.stringify([toolConversation]));
+    const { unmount } = renderChat(toolConversation.id);
+    const toolCall = await screen.findByRole("button", { name: "lookup_inventory" });
+    expect(toolCall).toHaveAttribute("aria-expanded", "false");
+    expect(screen.queryByText('{"quantity":12}')).not.toBeInTheDocument();
+
+    const user = userEvent.setup();
+    await user.click(screen.getByRole("button", { name: "Connect tools" }));
+    const toggle = await screen.findByRole("switch", { name: "Auto-expand tool output" });
+    expect(toggle).not.toBeChecked();
+    await user.click(toggle);
+
+    expect(toggle).toBeChecked();
+    expect(localStorage.getItem("litellm_chat_expand_tool_calls")).toBe("true");
+    expect(screen.getByRole("button", { name: "lookup_inventory" })).toHaveAttribute("aria-expanded", "true");
+    unmount();
+
+    renderChat(toolConversation.id);
+    expect(await screen.findByRole("button", { name: "lookup_inventory" })).toHaveAttribute("aria-expanded", "true");
+    expect(screen.getByText('{"quantity":12}')).toBeVisible();
+  });
+});
+
 describe("chat conversation replay", () => {
   it("should keep native response chaining for ordinary follow-up messages", async () => {
     renderChat();
@@ -125,7 +163,7 @@ describe("chat conversation replay", () => {
     localStorage.setItem(storageKey, JSON.stringify([conversation]));
     renderChat(conversation.id);
     await screen.findByRole("button", { name: "research-chat" });
-    expect(screen.getByRole("button", { name: "lookup_inventory" })).toHaveAttribute("aria-expanded", "true");
+    expect(screen.getByRole("button", { name: "lookup_inventory" })).toHaveAttribute("aria-expanded", "false");
     await send("What was the quantity?");
     const imageMessage = {
       type: "message",
