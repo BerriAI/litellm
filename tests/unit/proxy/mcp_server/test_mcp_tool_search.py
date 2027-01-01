@@ -983,6 +983,7 @@ class TestCallToolRestApiVirtualTools:
 
         mock_list.assert_awaited_once()
         assert mock_list.await_args.kwargs["client_ip"] == "203.0.113.7"
+        assert mock_list.await_args.kwargs["use_tool_list_cache"] is True
 
     @pytest.mark.asyncio
     async def test_agent_search_call_ranks_accessible_agents(self) -> None:
@@ -1272,7 +1273,7 @@ class TestCallToolRestApiVirtualTools:
                 "litellm.proxy.mcp_server.operations._list_mcp_tools",
                 new_callable=AsyncMock,
                 return_value=AggregateToolListing(tools=list(listed), outcomes={}),
-            ),
+            ) as mock_list,
         ):
             result = await handle_mcp_proxy_tool(
                 name=MCP_PROXY_SEARCH_TOOL_NAME,
@@ -1281,6 +1282,7 @@ class TestCallToolRestApiVirtualTools:
             )
 
         assert result.is_error is False
+        assert mock_list.await_args.kwargs["use_tool_list_cache"] is True
         assert [(hit["name"], hit["score"]) for hit in json.loads(result.content[0].text)] == [
             (CALENDAR_TOOL.name, 0.95),
             (WEATHER_TOOL.name, 0.9),
