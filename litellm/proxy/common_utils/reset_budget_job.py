@@ -955,6 +955,7 @@ class ResetBudgetJob:
         """
         from litellm.proxy.proxy_server import spend_counter_store
 
+        await ResetBudgetJob._drop_spend_floors((counter_key,))
         try:
             await spend_counter_store.delete((counter_key, *committed_spend_keys((counter_key,))))
         except Exception as e:
@@ -963,6 +964,20 @@ class ResetBudgetJob:
                 counter_key,
                 e,
             )
+
+    @staticmethod
+    async def _drop_spend_floors(counter_keys: Sequence[str]) -> None:
+        """Forget, on every worker, the pre-reset DB spend cached for these counters. Call BEFORE resetting the
+        counters, or a request in between raises the fresh counter back to the old period's spend."""
+        floors: Final = tuple(f"spend_db_floor:{counter_key}" for counter_key in counter_keys)
+        try:
+            from litellm.proxy.proxy_server import spend_counter_cache
+
+            for floor in floors:
+                spend_counter_cache.in_memory_cache.delete_cache(floor)
+            await broadcast_evictions(floors)
+        except Exception as e:  # noqa: BLE001  # the reset is committed; a kept floor expires within seconds
+            verbose_proxy_logger.warning("Failed to drop %d cached spend floors: %s", len(floors), e)
 
     @staticmethod
     async def _invalidate_global_proxy_spend_cache() -> None:
@@ -1015,6 +1030,7 @@ class ResetBudgetJob:
 
             match cache:
                 case "spend counter":
+                    await ResetBudgetJob._drop_spend_floors(keys)
                     await spend_counter_store.delete((*keys, *committed_spend_keys(keys)))
                 case "user_api_key_cache":
                     await user_api_key_cache.async_delete_cache_keys(keys)
@@ -2364,6 +2380,7 @@ class ResetBudgetJob:
         )
         if accepted:
             counters: Final = dict(reset.counter for reset in resets if reset is not None and reset.counter is not None)
+            await self._drop_spend_floors(tuple(counters))
             for counter_key, carried_spend in counters.items():
                 try:
                     await spend_counter_store.set(counter_key, carried_spend)
