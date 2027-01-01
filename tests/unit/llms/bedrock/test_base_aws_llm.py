@@ -1,4 +1,4 @@
-import asyncio, importlib
+import asyncio, importlib, importlib.util
 import json
 import logging
 from concurrent.futures import ThreadPoolExecutor
@@ -1201,6 +1201,36 @@ def test_assume_role_cache_is_scoped_per_session_name():
     assert user_1.access_key == "assumed-access-key-attributed-user-1"
     assert user_2.access_key == "assumed-access-key-attributed-user-2"
     assert user_1_again.access_key == user_1.access_key
+
+
+@pytest.mark.parametrize(("max_entries", "all_identities_fit"), (("2", False), ("3", True)))
+def test_iam_cache_size_override_decides_whether_identities_are_reassumed(
+    monkeypatch: pytest.MonkeyPatch, max_entries: str, all_identities_fit: bool
+) -> None:
+    """An operator's cache size reaches the process-wide cache: identities that fit are assumed once each."""
+    identities: Final = ("attributed-user-1", "attributed-user-2", "attributed-user-3")
+    mock_sts_client: Final = _assume_role_sts_mock()
+    spec: Final = importlib.util.spec_from_file_location("base_aws_llm_with_cache_override", BASE_AWS_LLM_PATH)
+    assert spec is not None and spec.loader is not None
+    overridden: Final = importlib.util.module_from_spec(spec)
+    for env_var in ("AWS_ROLE_ARN", "AWS_WEB_IDENTITY_TOKEN_FILE"):
+        monkeypatch.delenv(env_var, raising=False)
+
+    try:
+        with pytest.MonkeyPatch.context() as environment:
+            environment.setenv("BEDROCK_IAM_CACHE_MAX_ENTRIES", max_entries)
+            importlib.reload(litellm.constants)
+            spec.loader.exec_module(overridden)
+    finally:
+        importlib.reload(litellm.constants)
+
+    with patch("boto3.client", return_value=mock_sts_client):
+        for session_name in identities * 2:
+            overridden.BaseAWSLLM().get_credentials(
+                aws_role_name="arn:aws:iam::2222222222222:role/LitellmEvalBedrockRole", aws_session_name=session_name
+            )
+
+    assert (mock_sts_client.assume_role.call_count == len(identities)) is all_identities_fit
 
 
 def test_assume_role_cache_entry_expires_with_the_sts_session():

@@ -2,6 +2,7 @@ import ast, asyncio, os
 import inspect
 import json
 import sys
+from typing import Final
 from unittest import mock
 
 import httpx
@@ -148,6 +149,42 @@ def test_mcp_sse_event_limit_uses_positive_override_or_default(raw: str | None, 
                 environment.setenv("LITELLM_MCP_MAX_SSE_EVENT_SIZE_BYTES", raw)
             importlib.reload(constants)
             assert constants.MCP_MAX_SSE_EVENT_SIZE_BYTES == expected
+    finally:
+        importlib.reload(constants)
+
+
+@pytest.mark.parametrize(
+    ("name", "default", "maximum"),
+    (
+        ("BEDROCK_IAM_CACHE_MAX_ENTRIES", 1000, sys.maxsize),
+        ("BEDROCK_IAM_CACHE_FETCH_LOCK_STRIPES", 64, 4096),
+    ),
+)
+def test_bedrock_iam_cache_limits_use_supported_override_or_default(name: str, default: int, maximum: int) -> None:
+    """
+    Zero lock stripes would raise ZeroDivisionError on every cached credential lookup, and zero entries
+    would silently turn the cache off, so an unusable override keeps the default.
+    """
+    cases: Final = (
+        (None, default),
+        ("", default),
+        ("many", default),
+        ("0", default),
+        ("-1", default),
+        ("1", 1),
+        ("250", 250),
+        (str(maximum), maximum),
+        (str(maximum + 1), default),
+    )
+    try:
+        for raw, expected in cases:
+            with pytest.MonkeyPatch.context() as environment:
+                if raw is None:
+                    environment.delenv(name, raising=False)
+                else:
+                    environment.setenv(name, raw)
+                importlib.reload(constants)
+                assert getattr(constants, name) == expected, f"{name}={raw!r}"
     finally:
         importlib.reload(constants)
 
