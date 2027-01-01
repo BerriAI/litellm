@@ -5345,6 +5345,19 @@ def catalog_with_runtime_registrations() -> Mapping[str, Mapping[str, object]]:
     return _RegisteredCatalog(model_cost_inputs)
 
 
+def _is_unregistered_row(row: Mapping[str, object]) -> bool:
+    return isinstance(row, dict) and not isinstance(row, AliasedCostEntry)
+
+
+def runtime_registration(key: str, rows: Mapping[str, Mapping[str, object]]) -> Mapping[str, object] | None:
+    row: Final = rows.get(key)
+    return None if row is None or _is_unregistered_row(row) else row
+
+
+def live_model_cost_rows() -> Mapping[str, Mapping[str, object]]:
+    return _builtin_cost_map()
+
+
 def runtime_model_cost_registrations(
     model: str, custom_llm_provider: str
 ) -> tuple[tuple[str, Mapping[str, object]], ...]:
@@ -7880,6 +7893,13 @@ def get_utc_datetime() -> datetime.datetime:
     return datetime.datetime.now(datetime.timezone.utc)
 
 
+def _ollama_server_reports_max_tokens(model: str) -> bool:
+    from litellm.llms.ollama.common_utils import OllamaModelInfo
+
+    route: Final = model.partition("/")[0]
+    return route in OLLAMA_PROVIDERS and OllamaModelInfo(custom_llm_provider=route).completes_a_registration(model)
+
+
 def get_max_tokens(model: str) -> int | None:
     """
     Get the maximum number of output tokens allowed for a given model.
@@ -7918,6 +7938,8 @@ def get_max_tokens(model: str) -> int | None:
             return None
 
     try:
+        if _ollama_server_reports_max_tokens(model):
+            return get_model_info(model)["max_output_tokens"]
         if model in litellm.model_cost:
             entry: Final = _get_model_info_from_model_cost(model)
             if "max_output_tokens" in entry or entry.get("litellm_provider") in ("coreweave", "wandb"):
@@ -8407,6 +8429,7 @@ def _uncached_get_model_info_helper(
     api_base: str | None = None,
     api_key: str | None = None,
     *,
+    catalog_only: bool = False,
     preserve_unset_costs: bool = False,
 ) -> ModelInfoBase | FailedLookup[ModelInfoBase]:
     return _look_up_model_info(
@@ -8414,6 +8437,7 @@ def _uncached_get_model_info_helper(
         custom_llm_provider=custom_llm_provider,
         api_base=api_base,
         api_key=api_key,
+        catalog_only=catalog_only,
         preserve_unset_costs=preserve_unset_costs,
     )
 
@@ -8427,9 +8451,18 @@ def cached_model_info_for_call(
 ) -> ModelInfoBase:
     if not looks_up_model_info_at_runtime(model, custom_llm_provider):
         return cached_get_model_info_helper(model=model, custom_llm_provider=custom_llm_provider)
+    if _has_an_ollama_price_row(model, custom_llm_provider):
+        return cached_get_model_info_helper(model=model, custom_llm_provider=custom_llm_provider, catalog_only=True)
     return cached_get_model_info_helper(
         model=model, custom_llm_provider=custom_llm_provider, api_base=api_base, api_key=api_key
     )
+
+
+def _has_an_ollama_price_row(model: str, custom_llm_provider: str | None) -> bool:
+    from litellm.llms.ollama.common_utils import OllamaModelInfo
+
+    provider: Final = custom_llm_provider or model.partition("/")[0]
+    return provider in OLLAMA_PROVIDERS and OllamaModelInfo.names_an_ollama_row(ollama_routed_model(model, provider))
 
 
 @VersionCached
@@ -9315,6 +9348,8 @@ def get_model_info_for_call(
         return _cached_get_model_info(model, custom_llm_provider)
     if not looks_up_model_info_at_runtime(model, custom_llm_provider):
         return _cached_get_server_derived_model_info(model, custom_llm_provider)
+    if _has_an_ollama_price_row(model, custom_llm_provider):
+        return _cached_server_model_info(model, custom_llm_provider, catalog_only=True)
     return _cached_server_model_info(model, custom_llm_provider, api_base, api_key if api_base else None)
 
 

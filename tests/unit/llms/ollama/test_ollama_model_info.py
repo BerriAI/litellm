@@ -1,6 +1,7 @@
 import os
 import sys
 from collections.abc import Callable, Mapping
+from types import MappingProxyType
 from typing import Final
 
 import pytest
@@ -1603,13 +1604,14 @@ def test_proxy_model_info_keeps_asking_the_server_when_a_sibling_deployment_sets
     assert (model_info.get("max_input_tokens"), model_info.get("supports_function_calling")) == (8192, True)
 
 
-def test_a_registered_ollama_row_without_a_provider_answers_without_asking_the_server(
+def test_a_registered_ollama_row_without_a_provider_keeps_its_value_and_asks_the_server_for_the_rest(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     asked: Final[list[str]] = []  # mutable-ok: the stub records each lookup
     monkeypatch.setattr(
         "litellm.module_level_client.post",
-        lambda url, json, headers=None, timeout=None: asked.append(url) or DummyResponse({}, status_code=200),
+        lambda url, json, headers=None, timeout=None: asked.append(url)
+        or DummyResponse(_SHOW_WITH_TOOLS_AND_WINDOW, status_code=200),
     )
     litellm.register_model({"ollama_chat/operator-registered-model": {"max_input_tokens": 4242, "mode": "chat"}})
     litellm.get_model_info.cache_clear()
@@ -1620,8 +1622,8 @@ def test_a_registered_ollama_row_without_a_provider_answers_without_asking_the_s
     finally:
         litellm.get_model_info.cache_clear()
 
-    assert model_info["max_input_tokens"] == 4242
-    assert asked == []
+    assert (model_info["max_input_tokens"], model_info["supports_function_calling"]) == (4242, True)
+    assert asked == ["https://ollama.test/api/show"]
 
 
 @pytest.mark.parametrize(
@@ -2307,6 +2309,517 @@ class TestOllamaAuthHeaders:
                 pytest.fail(
                     f"Ollama completion with ollama.com without api_key failed: {e}"
                 )
+
+
+_CALL_API_BASE: Final = "http://ollama-call.test:11434"
+_OTHER_API_BASE: Final = "http://ollama-other.test:11434"
+_SHOW_WITH_TOOLS_AND_WINDOW: Final = {
+    "template": "{{ if .Tools }}tools{{ end }}",
+    "model_info": {"qwen3.context_length": 40960},
+}
+
+
+def _register_prices(key: str, provider: str, window: Mapping[str, int] = MappingProxyType({})) -> None:
+    litellm.register_model(
+        {
+            key: {
+                "input_cost_per_token": 1e-7,
+                "output_cost_per_token": 2e-7,
+                "litellm_provider": provider,
+                "mode": "chat",
+                **window,
+            }
+        }
+    )
+
+
+@pytest.mark.respx(assert_all_called=False)
+@pytest.mark.parametrize(
+    ("registered_key", "provider"),
+    [("ollama_chat/priced-probe", "ollama_chat"), ("ollama/priced-probe", "ollama"), ("priced-probe", "ollama")],
+)
+def test_registering_prices_keeps_the_context_window_and_tool_support_the_server_reports(
+    monkeypatch: pytest.MonkeyPatch, respx_mock: respx.MockRouter, registered_key: str, provider: str
+) -> None:
+    monkeypatch.setenv("DISABLE_AIOHTTP_TRANSPORT", "True")
+    show: Final = respx_mock.post(f"{_CALL_API_BASE}/api/show").respond(200, json=_SHOW_WITH_TOOLS_AND_WINDOW)
+    _register_prices(registered_key, provider)
+
+    model_info: Final = litellm.get_model_info(f"{provider}/priced-probe", api_base=_CALL_API_BASE)
+
+    assert show.called
+    assert (model_info["max_input_tokens"], model_info["supports_function_calling"]) == (40960, True)
+    assert (model_info["input_cost_per_token"], model_info["output_cost_per_token"]) == (1e-7, 2e-7)
+    assert litellm.model_cost[str(model_info["key"])]["input_cost_per_token"] == 1e-7
+    assert model_info.keys() >= litellm.get_model_info("ollama/llama2").keys() - {"supported_openai_params"}
+
+
+@pytest.mark.respx(assert_all_called=False)
+def test_registered_prices_survive_a_server_that_cannot_describe_the_model(
+    monkeypatch: pytest.MonkeyPatch, respx_mock: respx.MockRouter
+) -> None:
+    monkeypatch.setenv("DISABLE_AIOHTTP_TRANSPORT", "True")
+    respx_mock.post(f"{_CALL_API_BASE}/api/show").respond(500)
+    _register_prices("ollama_chat/unreachable-probe", "ollama_chat")
+
+    model_info: Final = litellm.get_model_info("ollama_chat/unreachable-probe", api_base=_CALL_API_BASE)
+
+    assert (model_info["input_cost_per_token"], model_info["output_cost_per_token"]) == (1e-7, 2e-7)
+    assert model_info["max_input_tokens"] is None
+
+
+@pytest.mark.respx(assert_all_called=False)
+def test_a_registered_context_window_keeps_the_tool_support_the_server_reports(
+    monkeypatch: pytest.MonkeyPatch, respx_mock: respx.MockRouter
+) -> None:
+    monkeypatch.setenv("DISABLE_AIOHTTP_TRANSPORT", "True")
+    monkeypatch.setenv("OLLAMA_API_BASE", _CALL_API_BASE)
+    respx_mock.post(f"{_CALL_API_BASE}/api/show").respond(200, json=_SHOW_WITH_TOOLS_AND_WINDOW)
+    _register_prices("ollama_chat/sized-probe", "ollama_chat", {"max_input_tokens": 8192})
+
+    model_info: Final = litellm.get_model_info("ollama_chat/sized-probe", api_base=_CALL_API_BASE)
+
+    assert (model_info["max_input_tokens"], model_info["supports_function_calling"]) == (8192, True)
+    assert litellm.supports_function_calling("ollama_chat/sized-probe")
+
+
+@pytest.mark.respx(assert_all_called=False)
+@pytest.mark.parametrize(
+    ("declared", "show_status", "max_tokens"),
+    [({"max_output_tokens": 500}, 200, 500), ({"max_input_tokens": 2048}, 500, 2048)],
+    ids=["declared-output-limit", "declared-input-limit-server-down"],
+)
+def test_max_tokens_of_a_registration_follows_its_declared_limits_like_a_cost_map_row(
+    monkeypatch: pytest.MonkeyPatch,
+    respx_mock: respx.MockRouter,
+    declared: Mapping[str, int],
+    show_status: int,
+    max_tokens: int,
+) -> None:
+    monkeypatch.setenv("DISABLE_AIOHTTP_TRANSPORT", "True")
+    respx_mock.post(f"{_CALL_API_BASE}/api/show").respond(show_status, json=_SHOW_WITH_TOOLS_AND_WINDOW)
+    _register_prices(f"ollama/limit-probe-{show_status}", "ollama", declared)
+
+    model_info: Final = litellm.get_model_info(f"ollama/limit-probe-{show_status}", api_base=_CALL_API_BASE)
+
+    assert model_info["max_tokens"] == max_tokens
+
+
+@pytest.mark.respx(assert_all_called=False)
+def test_a_registration_that_sets_every_server_reported_field_is_used_without_asking_the_server(
+    monkeypatch: pytest.MonkeyPatch, respx_mock: respx.MockRouter
+) -> None:
+    monkeypatch.setenv("DISABLE_AIOHTTP_TRANSPORT", "True")
+    show: Final = respx_mock.post(url__regex=r".*/api/show$").respond(200, json=_SHOW_WITH_TOOLS_AND_WINDOW)
+    litellm.register_model(
+        {
+            "ollama_chat/described-probe": {
+                "input_cost_per_token": 1e-7,
+                "output_cost_per_token": 2e-7,
+                "litellm_provider": "ollama_chat",
+                "mode": "chat",
+                "max_tokens": 8192,
+                "max_input_tokens": 8192,
+                "max_output_tokens": 8192,
+                "supports_function_calling": False,
+                "supports_vision": False,
+                "supports_reasoning": False,
+            }
+        }
+    )
+
+    model_info: Final = litellm.get_model_info("ollama_chat/described-probe", api_base=_CALL_API_BASE)
+
+    assert not show.called
+    assert (model_info["max_input_tokens"], model_info["supports_function_calling"]) == (8192, False)
+
+
+@pytest.mark.respx(assert_all_called=False)
+def test_a_price_registered_on_a_mapped_model_never_asks_the_server(
+    monkeypatch: pytest.MonkeyPatch, respx_mock: respx.MockRouter
+) -> None:
+    monkeypatch.setenv("DISABLE_AIOHTTP_TRANSPORT", "True")
+    show: Final = respx_mock.post(url__regex=r".*/api/show$").respond(200, json=_SHOW_WITH_TOOLS_AND_WINDOW)
+    mapped_window: Final = litellm.get_model_info("ollama/llama2")["max_input_tokens"]
+    _register_prices("ollama/llama2", "ollama")
+
+    model_info: Final = litellm.get_model_info("ollama/llama2", api_base=_CALL_API_BASE)
+
+    assert not show.called
+    assert (model_info["max_input_tokens"], model_info["input_cost_per_token"]) == (mapped_window, 1e-7)
+
+
+@pytest.mark.respx(assert_all_called=False)
+def test_a_mapped_model_named_in_another_case_never_asks_the_server(
+    monkeypatch: pytest.MonkeyPatch, respx_mock: respx.MockRouter
+) -> None:
+    monkeypatch.setenv("DISABLE_AIOHTTP_TRANSPORT", "True")
+    show: Final = respx_mock.post(url__regex=r".*/api/show$").respond(200, json=_SHOW_WITH_TOOLS_AND_WINDOW)
+    mapped_window: Final = litellm.get_model_info("ollama/llama2")["max_input_tokens"]
+
+    model_info: Final = litellm.get_model_info("ollama/LLAMA2", api_base=_CALL_API_BASE)
+
+    assert not show.called
+    assert model_info["max_input_tokens"] == mapped_window
+
+
+@pytest.mark.respx(assert_all_called=False)
+def test_a_priced_router_deployment_is_never_looked_up_on_the_server_at_request_time(
+    monkeypatch: pytest.MonkeyPatch, respx_mock: respx.MockRouter
+) -> None:
+    monkeypatch.setenv("DISABLE_AIOHTTP_TRANSPORT", "True")
+    show: Final = respx_mock.post(url__regex=r".*/api/show$").respond(200, json=_SHOW_WITH_TOOLS_AND_WINDOW)
+    litellm.Router(
+        model_list=[
+            {
+                "model_name": "priced",
+                "litellm_params": {"model": "ollama_chat/router-probe", "api_base": _CALL_API_BASE},
+                "model_info": {"input_cost_per_token": 1e-7, "output_cost_per_token": 2e-7},
+            }
+        ]
+    )
+    lookups_after_router_build: Final = show.call_count
+
+    litellm.get_model_info("ollama_chat/router-probe", api_base=_CALL_API_BASE)
+
+    assert show.call_count == lookups_after_router_build
+
+
+@pytest.mark.respx(assert_all_called=False)
+def test_billing_a_registered_model_asks_only_the_server_that_answered(
+    monkeypatch: pytest.MonkeyPatch, respx_mock: respx.MockRouter
+) -> None:
+    from concurrent.futures import ThreadPoolExecutor
+
+    from litellm.utils import cached_get_model_info_helper
+
+    monkeypatch.setenv("DISABLE_AIOHTTP_TRANSPORT", "True")
+    monkeypatch.setenv("OLLAMA_API_BASE", "http://ollama-default.test:11434")
+    monkeypatch.delenv("OLLAMA_API_KEY", raising=False)
+    default_lookups: Final = respx_mock.post("http://ollama-default.test:11434/api/show").respond(
+        200, json=_SHOW_WITH_TOOLS_AND_WINDOW
+    )
+    respx_mock.post(f"{_CALL_API_BASE}/api/show").respond(200, json=_SHOW_WITH_TOOLS_AND_WINDOW)
+    respx_mock.post(f"{_CALL_API_BASE}/api/chat").respond(
+        200,
+        json={
+            "model": "billed-probe",
+            "done": True,
+            "prompt_eval_count": 3,
+            "eval_count": 2,
+            "message": {"role": "assistant", "content": "hi"},
+        },
+    )
+    _register_prices("ollama_chat/billed-probe", "ollama_chat")
+    litellm.get_model_info.cache_clear()
+    cached_get_model_info_helper.cache_clear()
+    try:
+        with ThreadPoolExecutor(max_workers=1) as success_logging:
+            monkeypatch.setattr("litellm.utils.executor", success_logging)
+            response: Final = litellm.completion(
+                model="ollama_chat/billed-probe",
+                messages=[{"role": "user", "content": "hi"}],
+                api_base=_CALL_API_BASE,
+            )
+        cost: Final = litellm.completion_cost(completion_response=response)
+    finally:
+        litellm.get_model_info.cache_clear()
+        cached_get_model_info_helper.cache_clear()
+
+    assert cost == pytest.approx(3 * 1e-7 + 2 * 2e-7)
+    assert not default_lookups.called
+
+
+@pytest.mark.respx(assert_all_called=False)
+def test_a_registered_models_call_is_priced_without_asking_the_server(
+    monkeypatch: pytest.MonkeyPatch, respx_mock: respx.MockRouter
+) -> None:
+    from litellm.utils import cached_get_model_info_helper
+
+    monkeypatch.setenv("DISABLE_AIOHTTP_TRANSPORT", "True")
+    show: Final = respx_mock.post(f"{_CALL_API_BASE}/api/show").respond(200, json=_SHOW_WITH_TOOLS_AND_WINDOW)
+    _register_prices("ollama_chat/priced-call-probe", "ollama_chat")
+    litellm.get_model_info.cache_clear()
+    cached_get_model_info_helper.cache_clear()
+    try:
+        prompt_cost, completion_cost = litellm.cost_per_token(
+            model="ollama_chat/priced-call-probe", prompt_tokens=3, completion_tokens=2, api_base=_CALL_API_BASE
+        )
+    finally:
+        litellm.get_model_info.cache_clear()
+        cached_get_model_info_helper.cache_clear()
+
+    assert (prompt_cost, completion_cost) == pytest.approx((3 * 1e-7, 2 * 2e-7))
+    assert not show.called
+
+
+@pytest.mark.respx(assert_all_called=False)
+def test_registered_supported_openai_params_never_break_the_model_info_the_server_completes(
+    monkeypatch: pytest.MonkeyPatch, respx_mock: respx.MockRouter
+) -> None:
+    monkeypatch.setenv("DISABLE_AIOHTTP_TRANSPORT", "True")
+    respx_mock.post(f"{_CALL_API_BASE}/api/show").respond(200, json=_SHOW_WITH_TOOLS_AND_WINDOW)
+    litellm.register_model(
+        {
+            "ollama_chat/params-probe": {
+                "input_cost_per_token": 1e-7,
+                "output_cost_per_token": 2e-7,
+                "litellm_provider": "ollama_chat",
+                "mode": "chat",
+                "supported_openai_params": ["temperature"],
+            }
+        }
+    )
+
+    model_info: Final = litellm.get_model_info("ollama_chat/params-probe", api_base=_CALL_API_BASE)
+
+    assert (model_info["max_input_tokens"], model_info["input_cost_per_token"]) == (40960, 1e-7)
+
+
+@pytest.mark.respx(assert_all_called=False)
+def test_a_router_deployments_declared_limits_win_over_the_server_after_a_price_registration(
+    monkeypatch: pytest.MonkeyPatch, respx_mock: respx.MockRouter
+) -> None:
+    monkeypatch.setenv("DISABLE_AIOHTTP_TRANSPORT", "True")
+    monkeypatch.setenv("OLLAMA_API_BASE", _CALL_API_BASE)
+    respx_mock.post(url__regex=r".*/api/show$").respond(200, json=_SHOW_WITH_TOOLS_AND_WINDOW)
+    _register_prices("ollama_chat/limited-probe", "ollama_chat")
+    litellm.Router(
+        model_list=[
+            {
+                "model_name": "limited",
+                "litellm_params": {"model": "ollama_chat/limited-probe", "api_base": _CALL_API_BASE},
+                "model_info": {
+                    "id": "limited-probe-deployment",
+                    "input_cost_per_token": 1e-7,
+                    "output_cost_per_token": 2e-7,
+                    "max_tokens": 1000,
+                    "max_input_tokens": 1000,
+                    "max_output_tokens": 1000,
+                    "supports_function_calling": False,
+                },
+            }
+        ]
+    )
+
+    deployment_info: Final = litellm.get_model_info("limited-probe-deployment", api_base=_CALL_API_BASE)
+
+    assert (deployment_info["max_input_tokens"], deployment_info["supports_function_calling"]) == (1000, False)
+    assert not litellm.supports_function_calling("ollama_chat/limited-probe")
+
+
+@pytest.mark.respx(assert_all_called=False)
+def test_a_price_registered_for_ollama_applies_to_ollama_calls_only(
+    monkeypatch: pytest.MonkeyPatch, respx_mock: respx.MockRouter
+) -> None:
+    monkeypatch.setenv("DISABLE_AIOHTTP_TRANSPORT", "True")
+    respx_mock.post(f"{_CALL_API_BASE}/api/show").respond(200, json=_SHOW_WITH_TOOLS_AND_WINDOW)
+    _register_prices("bare-probe", "ollama")
+
+    ollama_info: Final = litellm.get_model_info("ollama/bare-probe", api_base=_CALL_API_BASE)
+
+    assert (ollama_info["max_input_tokens"], ollama_info["input_cost_per_token"]) == (40960, 1e-7)
+    with pytest.raises(Exception, match="isn't mapped yet"):
+        litellm.get_model_info("ollama_chat/bare-probe", api_base=_CALL_API_BASE)
+
+
+def _a_bare_name_another_provider_lists() -> str:
+    return next(
+        key
+        for key, row in litellm.model_cost.items()
+        if "/" not in key and isinstance(row, dict) and row.get("litellm_provider") == "openai"
+    )
+
+
+@pytest.mark.respx(assert_all_called=False)
+def test_a_registration_named_like_another_providers_listed_model_still_asks_the_server(
+    monkeypatch: pytest.MonkeyPatch, respx_mock: respx.MockRouter
+) -> None:
+    monkeypatch.setenv("DISABLE_AIOHTTP_TRANSPORT", "True")
+    show: Final = respx_mock.post(f"{_CALL_API_BASE}/api/show").respond(200, json=_SHOW_WITH_TOOLS_AND_WINDOW)
+    shared_name: Final = _a_bare_name_another_provider_lists()
+    _register_prices(f"ollama_chat/{shared_name}", "ollama_chat")
+
+    model_info: Final = litellm.get_model_info(f"ollama_chat/{shared_name}", api_base=_CALL_API_BASE)
+
+    assert show.called
+    assert (model_info["max_input_tokens"], model_info["input_cost_per_token"]) == (40960, 1e-7)
+
+
+@pytest.mark.respx(assert_all_called=False)
+def test_a_registration_without_a_provider_completes_both_ollama_routes_as_before_51561(
+    monkeypatch: pytest.MonkeyPatch, respx_mock: respx.MockRouter
+) -> None:
+    monkeypatch.setenv("DISABLE_AIOHTTP_TRANSPORT", "True")
+    respx_mock.post(f"{_CALL_API_BASE}/api/show").respond(200, json=_SHOW_WITH_TOOLS_AND_WINDOW)
+    litellm.register_model(
+        {"ollama_chat/route-probe": {"input_cost_per_token": 1e-7, "output_cost_per_token": 2e-7, "mode": "chat"}}
+    )
+
+    generate_info: Final = litellm.get_model_info("ollama/route-probe", api_base=_CALL_API_BASE)
+    chat_info: Final = litellm.get_model_info("ollama_chat/route-probe", api_base=_CALL_API_BASE)
+
+    assert (generate_info["max_input_tokens"], generate_info["supports_function_calling"]) == (40960, True)
+    assert (chat_info["max_input_tokens"], chat_info["input_cost_per_token"]) == (40960, 1e-7)
+
+
+@pytest.mark.respx(assert_all_called=False)
+def test_prices_registered_for_both_ollama_routes_keep_the_window_and_tool_support_on_each_route(
+    monkeypatch: pytest.MonkeyPatch, respx_mock: respx.MockRouter
+) -> None:
+    monkeypatch.setenv("DISABLE_AIOHTTP_TRANSPORT", "True")
+    respx_mock.post(f"{_CALL_API_BASE}/api/show").respond(200, json=_SHOW_WITH_TOOLS_AND_WINDOW)
+    _register_prices("ollama/both-routes-probe", "ollama")
+    _register_prices("ollama_chat/both-routes-probe", "ollama_chat")
+
+    described: Final = tuple(
+        (info["max_input_tokens"], info["supports_function_calling"], info["input_cost_per_token"])
+        for info in map(
+            lambda model: litellm.get_model_info(model, api_base=_CALL_API_BASE),
+            ("ollama/both-routes-probe", "ollama_chat/both-routes-probe"),
+        )
+    )
+
+    assert described == ((40960, True, 1e-7), (40960, True, 1e-7))
+
+
+@pytest.mark.respx(assert_all_called=False)
+def test_max_tokens_of_a_price_registered_model_is_the_window_the_server_reports(
+    monkeypatch: pytest.MonkeyPatch, respx_mock: respx.MockRouter
+) -> None:
+    monkeypatch.setenv("DISABLE_AIOHTTP_TRANSPORT", "True")
+    monkeypatch.setenv("OLLAMA_API_BASE", _CALL_API_BASE)
+    respx_mock.post(f"{_CALL_API_BASE}/api/show").respond(200, json=_SHOW_WITH_TOOLS_AND_WINDOW)
+    _register_prices("ollama_chat/capped-probe", "ollama_chat")
+
+    assert litellm.get_max_tokens("ollama_chat/capped-probe") == 40960
+
+
+@pytest.mark.respx(assert_all_called=False)
+def test_max_tokens_of_a_price_registered_model_stays_the_server_window_once_a_router_serves_it(
+    monkeypatch: pytest.MonkeyPatch, respx_mock: respx.MockRouter
+) -> None:
+    monkeypatch.setenv("DISABLE_AIOHTTP_TRANSPORT", "True")
+    monkeypatch.setenv("OLLAMA_API_BASE", _CALL_API_BASE)
+    respx_mock.post(f"{_CALL_API_BASE}/api/show").respond(200, json=_SHOW_WITH_TOOLS_AND_WINDOW)
+    _register_prices("ollama_chat/routed-probe", "ollama_chat")
+    litellm.Router(
+        model_list=[
+            {
+                "model_name": "routed",
+                "litellm_params": {"model": "ollama_chat/routed-probe", "api_base": _CALL_API_BASE},
+            }
+        ]
+    )
+
+    assert litellm.get_max_tokens("ollama_chat/routed-probe") == 40960
+
+
+@pytest.mark.respx(assert_all_called=False)
+def test_max_tokens_of_a_model_only_a_router_priced_is_answered_like_an_unregistered_model(
+    monkeypatch: pytest.MonkeyPatch, respx_mock: respx.MockRouter
+) -> None:
+    monkeypatch.setenv("DISABLE_AIOHTTP_TRANSPORT", "True")
+    monkeypatch.setenv("OLLAMA_API_BASE", _CALL_API_BASE)
+    respx_mock.post(f"{_CALL_API_BASE}/api/show").respond(200, json=_SHOW_WITH_TOOLS_AND_WINDOW)
+    litellm.Router(
+        model_list=[
+            {
+                "model_name": "router-priced",
+                "litellm_params": {"model": "ollama_chat/router-priced-probe", "api_base": _CALL_API_BASE},
+                "model_info": {"input_cost_per_token": 1e-7, "output_cost_per_token": 2e-7},
+            }
+        ]
+    )
+
+    with pytest.raises(Exception, match="isn't mapped yet"):
+        litellm.get_max_tokens("ollama_chat/router-priced-probe")
+
+
+@pytest.mark.respx(assert_all_called=False)
+def test_max_tokens_of_a_bare_name_registration_is_the_window_model_info_reports(
+    monkeypatch: pytest.MonkeyPatch, respx_mock: respx.MockRouter
+) -> None:
+    monkeypatch.setenv("DISABLE_AIOHTTP_TRANSPORT", "True")
+    monkeypatch.setenv("OLLAMA_API_BASE", _CALL_API_BASE)
+    respx_mock.post(f"{_CALL_API_BASE}/api/show").respond(200, json=_SHOW_WITH_TOOLS_AND_WINDOW)
+    _register_prices("bare-max-probe", "ollama")
+
+    assert litellm.get_max_tokens("ollama/bare-max-probe") == litellm.get_model_info("ollama/bare-max-probe")[
+        "max_output_tokens"
+    ]
+    assert litellm.get_max_tokens("ollama/bare-max-probe") == 40960
+
+
+def test_max_tokens_of_a_price_registered_model_is_unknown_when_the_server_lookup_fails(
+    monkeypatch: pytest.MonkeyPatch, respx_mock: respx.MockRouter
+) -> None:
+    monkeypatch.setenv("DISABLE_AIOHTTP_TRANSPORT", "True")
+    monkeypatch.setenv("OLLAMA_API_BASE", _CALL_API_BASE)
+    respx_mock.post(f"{_CALL_API_BASE}/api/show").respond(500)
+    _register_prices("ollama_chat/unreachable-probe", "ollama_chat")
+
+    assert litellm.get_max_tokens("ollama_chat/unreachable-probe") is None
+
+
+def _bare_output_limit(ollama_key: str) -> int | None:
+    row: Final = litellm.model_cost.get(ollama_key.partition("/")[2])
+    return row.get("max_output_tokens") if isinstance(row, dict) else None
+
+
+def test_max_tokens_of_a_listed_ollama_model_without_an_output_limit_is_its_bare_names_limit() -> None:
+    ollama_keys: Final = tuple(key for key in litellm.model_cost if key.startswith("ollama/"))
+    unlimited: Final = tuple(key for key in ollama_keys if not litellm.model_cost[key].get("max_output_tokens"))
+    expected: Final = {key: _bare_output_limit(key) for key in unlimited if _bare_output_limit(key) is not None}
+
+    assert expected
+    assert {key: litellm.get_max_tokens(key) for key in expected} == expected
+
+
+@pytest.mark.respx(assert_all_called=False)
+def test_a_registered_model_on_a_server_that_never_answers_keeps_its_prices_once_the_lookup_gives_up(
+    respx_mock: respx.MockRouter,
+) -> None:
+    lookup: Final = respx_mock.post(f"{_CALL_API_BASE}/api/show").mock(side_effect=httpx.ReadTimeout("no answer"))
+    _register_prices("ollama/silent-probe", "ollama")
+
+    info: Final = litellm.get_model_info("ollama/silent-probe", api_base=_CALL_API_BASE)
+
+    assert lookup.called
+    assert (info["max_input_tokens"], info["input_cost_per_token"]) == (None, 1e-7)
+
+
+@pytest.mark.respx(assert_all_called=False)
+def test_a_registered_model_is_billed_at_its_registered_price_while_a_cost_map_reload_is_in_progress(
+    monkeypatch: pytest.MonkeyPatch, respx_mock: respx.MockRouter
+) -> None:
+    import json
+
+    from litellm import utils as litellm_utils
+    from litellm.litellm_core_utils.get_model_cost_map import (
+        GetModelCostMap,
+        ModelCostMapReloaded,
+        install_model_cost_map,
+    )
+
+    monkeypatch.setenv("DISABLE_AIOHTTP_TRANSPORT", "True")
+    monkeypatch.setenv("OLLAMA_API_BASE", _CALL_API_BASE)
+    monkeypatch.setattr(litellm, "model_cost", litellm.model_cost)
+    monkeypatch.setattr(litellm_utils._LiveDeploymentReplay, "callback", None)
+    monkeypatch.setattr(litellm_utils._LiveDeploymentReplay, "extra", ())
+    _ = respx_mock.post(f"{_CALL_API_BASE}/api/show").respond(200, json=_SHOW_WITH_TOOLS_AND_WINDOW)
+    _register_prices("ollama_chat/reload-probe", "ollama_chat")
+    billed_during_reload: Final[list[tuple[float, float]]] = []  # mutable-ok: the replay hook records each bill
+
+    litellm_utils.add_live_deployment_replay(
+        lambda: billed_during_reload.append(
+            litellm.cost_per_token(model="ollama_chat/reload-probe", prompt_tokens=10, completion_tokens=5)
+        )
+    )
+    reloaded: Final = install_model_cost_map(json.dumps(GetModelCostMap.load_local_model_cost_map()).encode())
+
+    assert isinstance(reloaded, ModelCostMapReloaded)
+    assert billed_during_reload == [pytest.approx((10 * 1e-7, 5 * 2e-7))]
 
 
 def test_ollama_api_key_ignores_the_openai_key(monkeypatch: pytest.MonkeyPatch):

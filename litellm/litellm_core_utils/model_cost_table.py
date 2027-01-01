@@ -261,6 +261,14 @@ class _Failure(Generic[R]):
     value: R
     failed_at: float
     late_answers: int
+    row: tuple[str, int] | None
+
+    def still_answers(self, late_answers: int) -> bool:
+        return (
+            self.late_answers == late_answers
+            and time.monotonic() - self.failed_at < FAILED_MODEL_INFO_LOOKUP_RETRY_SECONDS
+            and (self.row is None or row_fingerprint(self.row[0]) == self.row[1])
+        )
 
 
 class LookupUnanswered(Exception):
@@ -433,7 +441,8 @@ class VersionCached(Generic[P, R]):
     read, and exposes that cache's ``cache_clear`` and ``cache_info``. A result ``function`` wraps in ``FailedLookup`` is returned
     unwrapped and kept for ``FAILED_MODEL_INFO_LOOKUP_RETRY_SECONDS`` after the call that failed returned, or until
     an ``AnsweredLate`` lookup is answered. ``row_key`` names the table row a result was built from, read once when
-    the result is built, and a cached result whose row was edited in place since has this cache's results rebuilt.
+    the result is built, and a cached result or failed lookup whose row was edited in place since has this cache's
+    results rebuilt.
     ``refreshed_every`` is for results that also read a server. A result older than that many seconds still answers
     its callers while one ``_REFRESH_POOL`` thread builds its replacement, so only a key's first call waits on the
     server."""
@@ -464,10 +473,13 @@ class VersionCached(Generic[P, R]):
             result: Final = function(*args, **kwargs)
             if isinstance(result, FailedLookup):
                 raise Failed(result.value)
+            return result, row_read(result)
+
+        def row_read(result: R) -> tuple[str, int] | None:
             if row_key is None:
-                return result, None
+                return None
             key: Final = row_key(result)
-            return result, (key, row_fingerprint(key))
+            return key, row_fingerprint(key)
 
         lasting: Final = lru_cache(maxsize=maxsize)(at)
         failures: Final = OrderedDict[Hashable, _Failure[R]]()
@@ -480,11 +492,7 @@ class VersionCached(Generic[P, R]):
             named: Final = tuple(sorted(kwargs.items()))
             key: Final = (clears.count, version, args, named)
             recent: Final = failures.get(key)
-            if (
-                recent is not None
-                and recent.late_answers == late_answers
-                and time.monotonic() - recent.failed_at < FAILED_MODEL_INFO_LOOKUP_RETRY_SECONDS
-            ):
+            if recent is not None and recent.still_answers(late_answers):
                 return recent.value
 
             def answer(
@@ -505,7 +513,7 @@ class VersionCached(Generic[P, R]):
             except Failed as failed:
                 builds.forget(key)
                 failures.pop(key, None)
-                failures[key] = _Failure(failed.value, time.monotonic(), late_answers)
+                failures[key] = _Failure(failed.value, time.monotonic(), late_answers, row_read(failed.value))
                 if len(failures) > maxsize:
                     failures.popitem(last=False)
                 return failed.value

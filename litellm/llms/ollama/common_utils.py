@@ -30,7 +30,7 @@ from litellm.litellm_core_utils.reasoning_effort_utils import warn_dropped_reaso
 from litellm.litellm_core_utils.url_utils import join_api_base
 from litellm.llms.base_llm.chat.transformation import BaseLLMException
 from litellm.types.llms.openai import ChatCompletionUsageBlock
-from litellm.types.utils import ModelResponse, ModelResponseStream, PromptTokensDetailsWrapper
+from litellm.types.utils import ModelInfoBase, ModelResponse, ModelResponseStream, PromptTokensDetailsWrapper
 
 _PROVIDER_FIELDS: Final = TypeAdapter(dict[str, object])
 _THINK_ON_EFFORTS: Final = frozenset({"low", "medium", "high"})
@@ -98,6 +98,11 @@ def _holds_a_loaded_value(row: object) -> bool:
     )
 
 
+_FIELDS_MODEL_INFO_NEVER_READS_FROM_A_ROW: Final = frozenset({"supported_openai_params", "supports_sampling_params"})
+_MODEL_INFO_FIELDS: Final = (
+    frozenset(ModelInfoBase.__required_keys__ | ModelInfoBase.__optional_keys__)
+    - _FIELDS_MODEL_INFO_NEVER_READS_FROM_A_ROW
+)
 _SERVER_REPORTED_FIELDS: Final = (
     "max_tokens",
     "max_input_tokens",
@@ -212,11 +217,13 @@ def _without_ollama_prefix(model: str) -> str:
     return model
 
 
-def _keys_naming(model: str) -> tuple[str, ...]:
+def _ollama_names(model: str) -> tuple[str, ...]:
     stripped_model: Final = _without_ollama_prefix(model)
-    names: Final = frozenset(
-        name.lower() for name in (model, stripped_model, "ollama/" + stripped_model, "ollama_chat/" + stripped_model)
-    )
+    return (model, stripped_model, "ollama/" + stripped_model, "ollama_chat/" + stripped_model)
+
+
+def _keys_naming(model: str) -> tuple[str, ...]:
+    names: Final = frozenset(name.lower() for name in _ollama_names(model))
     return tuple(key for key in (*published(),) if key.lower() in names)
 
 
@@ -344,10 +351,68 @@ class OllamaModelInfo(BaseLLMModelInfo):
         return len(OllamaModelInfo._static_rows(model)) > 0
 
     @staticmethod
+    def names_an_ollama_row(model: str) -> bool:
+        return OllamaModelInfo._is_static_ollama_model(model)
+
+    @staticmethod
     def is_in_loaded_cost_map(model: str) -> bool:
         """Whether the loaded cost map has a row for the model. A row that holds only what a router or
         ``register_model`` wrote does not count."""
         return any(_holds_a_loaded_value(row) for row in OllamaModelInfo._static_rows(model))
+
+    @staticmethod
+    def _set_fields(row: Mapping[str, object]) -> frozenset[str]:
+        return frozenset(field for field, value in row.items() if value is not None)
+
+    def _is_own_row(self, row: Mapping[str, object]) -> bool:
+        return row.get("litellm_provider") in (None, self.custom_llm_provider)
+
+    def completes_a_registration(self, model: str) -> bool:
+        return self._registration_to_complete(model) is not None
+
+    def _registration_to_complete(self, model: str) -> tuple[str, Mapping[str, object]] | None:
+        from litellm.utils import catalog_with_runtime_registrations, live_model_cost_rows, runtime_registration
+
+        if self.is_in_loaded_cost_map(model):
+            return None
+        live: Final = live_model_cost_rows()
+        registered: Final = catalog_with_runtime_registrations()
+        keys: Final = tuple(
+            dict.fromkeys((*_KEYS_NAMING(model), *(name for name in _ollama_names(model) if name in registered)))
+        )
+        tables: Final = tuple((key, live if key in live else registered) for key in keys)
+        own_rows: Final = tuple((key, table) for key, table in tables if self._is_own_row(table[key]))
+        registrations: Final = tuple((key, runtime_registration(key, table)) for key, table in own_rows)
+        if any(row is None for _, row in registrations):
+            return None
+        written_by_register_model: Final = tuple(
+            (key, row) for key, row in registrations if row is not None and key in registered
+        )
+        if not written_by_register_model:
+            return None
+        key, registration = written_by_register_model[0]
+        return None if frozenset(_SERVER_REPORTED_FIELDS) <= self._set_fields(registration) else (key, registration)
+
+    @staticmethod
+    def _with_registration(
+        looked_up: Mapping[str, object] | FailedLookup[Mapping[str, object]],
+        key: str,
+        registration: Mapping[str, object],
+    ) -> Mapping[str, object] | FailedLookup[Mapping[str, object]]:
+        runtime: Final = looked_up.value if isinstance(looked_up, FailedLookup) else looked_up
+        registered: Final = {
+            field: value
+            for field, value in registration.items()
+            if value is not None and field not in _FIELDS_MODEL_INFO_NEVER_READS_FROM_A_ROW
+        }
+        limits: Final = {**runtime, **registered}
+        merged: Final = {
+            **dict.fromkeys(_MODEL_INFO_FIELDS),
+            **limits,
+            "key": key,
+            "max_tokens": limits.get("max_output_tokens") or limits.get("max_input_tokens"),
+        }
+        return FailedLookup(merged) if isinstance(looked_up, FailedLookup) else merged
 
     def look_up_server_reported_model_info(
         self, model: str, api_base: str | None, api_key: str | None
@@ -454,9 +519,10 @@ class OllamaModelInfo(BaseLLMModelInfo):
         api_base: str | None = None,
         api_key: str | None = None,
     ) -> dict[str, object] | None:
-        if self._is_static_ollama_model(model):
+        looked_up: Final = self.look_up_model_info(model=model, api_base=api_base, api_key=api_key)
+        if looked_up is None:
             return None
-        return self.get_runtime_model_info(model=model, api_base=api_base, api_key=api_key)
+        return dict(looked_up.value if isinstance(looked_up, FailedLookup) else looked_up)
 
     def look_up_model_info(
         self,
@@ -464,9 +530,11 @@ class OllamaModelInfo(BaseLLMModelInfo):
         api_base: str | None = None,
         api_key: str | None = None,
     ) -> Mapping[str, object] | FailedLookup[Mapping[str, object]] | None:
-        if self._is_static_ollama_model(model):
+        registration: Final = self._registration_to_complete(model)
+        if registration is None and self._is_static_ollama_model(model):
             return None
-        return self._look_up_runtime_model_info(model=model, api_base=api_base, api_key=api_key)
+        looked_up: Final = self._look_up_runtime_model_info(model=model, api_base=api_base, api_key=api_key)
+        return looked_up if registration is None else self._with_registration(looked_up, *registration)
 
     def validate_environment(
         self,
