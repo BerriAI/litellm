@@ -317,6 +317,16 @@ impl Deployment {
             .count()
     }
 
+    /// The ids of the other deployments of `group` that could take this one's failed call.
+    pub(crate) fn siblings_in(&self, group: &[Arc<Deployment>], batch_call: bool) -> Vec<String> {
+        group
+            .iter()
+            .filter(|peer| peer.id != self.id && !peer.model_info.blocked)
+            .filter(|peer| self.shares_calls_with(peer, batch_call))
+            .map(|peer| peer.id.clone())
+            .collect()
+    }
+
     pub(crate) fn supports_web_search(&self) -> bool {
         self.model_info
             .raw
