@@ -79,7 +79,7 @@ def _router_init(
     dynamic_queue: "DynamicQueueSettings | Mapping[str, object] | None" = None,
     ## RELIABILITY ##
     num_retries: int | None = None,
-    max_fallbacks: int | None = None,  # max fallbacks to try before exiting the call. Defaults to 5.
+    max_fallbacks: int | None = None,  # max depth of nested fallbacks; a list's targets are all tried. Defaults to 5.
     timeout: float | None = None,
     stream_timeout: float | None = None,
     default_litellm_params: Mapping[str, object] | None = None,  # default params for Router.chat.completion.create
