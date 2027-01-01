@@ -63,6 +63,7 @@ interface KeyInfoHeaderProps {
   onToggleBlocked?: () => void;
   isBlocked?: boolean;
   canModifyKey?: boolean;
+  canRegenerateKey?: boolean;
   backButtonText?: string;
   regenerateDisabled?: boolean;
   regenerateTooltip?: string;
@@ -169,6 +170,7 @@ export function KeyInfoHeader({
   onToggleBlocked,
   isBlocked = false,
   canModifyKey = true,
+  canRegenerateKey = canModifyKey,
   backButtonText = i18n.t("keyDetail.keyInfoHeader.backToKeys"),
   regenerateDisabled = false,
   regenerateTooltip,
@@ -246,7 +248,7 @@ export function KeyInfoHeader({
             </MetaItem>
           </div>
         </div>
-        {canModifyKey && (
+        {canRegenerateKey && (
           <div className="flex items-center gap-2">
             {regenerateTooltip ? (
               <TooltipProvider delay={300}>
@@ -258,40 +260,42 @@ export function KeyInfoHeader({
             ) : (
               regenerateButton
             )}
-            <DropdownMenu>
-              <DropdownMenuTrigger
-                render={
-                  <Button variant="outline" size="icon-sm" aria-label={t("keyDetail.keyInfoHeader.moreActions")} />
-                }
-              >
-                <Ellipsis className="size-4" />
-              </DropdownMenuTrigger>
-              <DropdownMenuContent align="end" className="w-auto">
-                {onToggleBlocked && isBlocked ? (
-                  <DropdownMenuItem onClick={onToggleBlocked}>
-                    <CircleCheck className="size-3.5" />
-                    {t("keyDetail.keyInfoHeader.actions.unblock")}
+            {canModifyKey && (
+              <DropdownMenu>
+                <DropdownMenuTrigger
+                  render={
+                    <Button variant="outline" size="icon-sm" aria-label={t("keyDetail.keyInfoHeader.moreActions")} />
+                  }
+                >
+                  <Ellipsis className="size-4" />
+                </DropdownMenuTrigger>
+                <DropdownMenuContent align="end" className="w-auto">
+                  {onToggleBlocked && isBlocked ? (
+                    <DropdownMenuItem onClick={onToggleBlocked}>
+                      <CircleCheck className="size-3.5" />
+                      {t("keyDetail.keyInfoHeader.actions.unblock")}
+                    </DropdownMenuItem>
+                  ) : null}
+                  {onToggleBlocked && !isBlocked ? (
+                    <DropdownMenuItem variant="destructive" onClick={onToggleBlocked}>
+                      <Ban className="size-3.5" />
+                      {t("keyDetail.keyInfoHeader.actions.block")}
+                    </DropdownMenuItem>
+                  ) : null}
+                  {onResetSpend && (
+                    <DropdownMenuItem variant="destructive" onClick={onResetSpend}>
+                      <ArrowLeftRight className="size-3.5" />
+                      {t("keyDetail.keyInfoHeader.actions.resetSpend")}
+                    </DropdownMenuItem>
+                  )}
+                  {onToggleBlocked || onResetSpend ? <DropdownMenuSeparator /> : null}
+                  <DropdownMenuItem variant="destructive" onClick={onDelete}>
+                    <Trash2 className="size-3.5" />
+                    {t("keyDetail.keyInfoHeader.actions.delete")}
                   </DropdownMenuItem>
-                ) : null}
-                {onToggleBlocked && !isBlocked ? (
-                  <DropdownMenuItem variant="destructive" onClick={onToggleBlocked}>
-                    <Ban className="size-3.5" />
-                    {t("keyDetail.keyInfoHeader.actions.block")}
-                  </DropdownMenuItem>
-                ) : null}
-                {onResetSpend && (
-                  <DropdownMenuItem variant="destructive" onClick={onResetSpend}>
-                    <ArrowLeftRight className="size-3.5" />
-                    {t("keyDetail.keyInfoHeader.actions.resetSpend")}
-                  </DropdownMenuItem>
-                )}
-                {onToggleBlocked || onResetSpend ? <DropdownMenuSeparator /> : null}
-                <DropdownMenuItem variant="destructive" onClick={onDelete}>
-                  <Trash2 className="size-3.5" />
-                  {t("keyDetail.keyInfoHeader.actions.delete")}
-                </DropdownMenuItem>
-              </DropdownMenuContent>
-            </DropdownMenu>
+                </DropdownMenuContent>
+              </DropdownMenu>
+            )}
           </div>
         )}
       </div>

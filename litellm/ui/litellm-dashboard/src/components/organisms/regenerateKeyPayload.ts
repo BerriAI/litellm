@@ -39,3 +39,7 @@ export const buildRegenerateKeyPayload = (
     ...(duration.trim() !== "" ? { duration } : {}),
   };
 };
+
+export const buildRotationOnlyPayload = ({ grace_period }: RegenerateKeyFormValues): RegenerateKeyPayload => ({
+  grace_period,
+});
