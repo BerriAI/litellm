@@ -38,7 +38,7 @@ from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLogging
 from litellm.litellm_core_utils.get_litellm_params import get_litellm_params
 from litellm.litellm_core_utils.litellm_logging import _get_provider_request_id
 from litellm.llms.base_llm.responses.transformation import BaseResponsesAPIConfig
-from litellm.llms.custom_httpx.http_handler import AsyncHTTPHandler
+from litellm.llms.custom_httpx.http_handler import AsyncHTTPHandler, HTTPHandler
 from litellm.proxy.common_utils.openai_error_payload import openai_error_param, relayed_provider_specific_fields
 from litellm.responses.streaming_iterator import (
     _ERROR_CODE_HTTP_STATUS,
@@ -1230,3 +1230,95 @@ async def test_untyped_mid_stream_error_chunk_raises_the_upstream_error(provider
     assert "The server had an error while processing your request" in str(exc_info.value.original_exception)
     assert exc_info.value.status_code >= 500
     assert exc_info.value.generated_content == "partial "
+
+
+class _OutcomeRecorder(CustomLogger):
+    def __init__(self) -> None:
+        super().__init__()
+        self.outcomes: tuple[tuple[str, object], ...] = ()
+
+    async def async_log_success_event(self, kwargs, response_obj, start_time, end_time):
+        self.outcomes = (*self.outcomes, ("success", kwargs["standard_logging_object"]["total_tokens"]))
+
+    async def async_log_failure_event(self, kwargs, response_obj, start_time, end_time):
+        self.outcomes = (*self.outcomes, ("failure", kwargs["standard_logging_object"]["total_tokens"]))
+
+
+def _completed_then(trailing: Mapping[str, object]) -> str:
+    completed: Final = {
+        "id": "resp_1",
+        "object": "response",
+        "created_at": 1700000000,
+        "model": "gpt-5",
+        "status": "completed",
+        "output": [],
+        "usage": {"input_tokens": 10, "output_tokens": 5, "total_tokens": 15},
+    }
+    events: Final = (
+        {"type": "response.created", "sequence_number": 0, "response": {**completed, "status": "in_progress"}},
+        {"type": "response.completed", "sequence_number": 1, "response": completed},
+        {"sequence_number": 2, **trailing},
+    )
+    return "".join(f"event: {event['type']}\ndata: {json.dumps(event)}\n\n" for event in events)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("is_async", (True, False), ids=["async", "sync"])
+@pytest.mark.parametrize(
+    "trailing",
+    (
+        {"type": "error", "code": "server_error", "message": "boom", "param": None},
+        {
+            "type": "response.failed",
+            "response": {
+                "id": "resp_1",
+                "object": "response",
+                "created_at": 1700000000,
+                "model": "gpt-5",
+                "status": "failed",
+                "output": [],
+                "error": {"code": "server_error", "message": "boom"},
+                "usage": {"input_tokens": 10, "output_tokens": 5, "total_tokens": 15},
+            },
+        },
+    ),
+    ids=["error", "response_failed"],
+)
+async def test_a_failure_event_after_response_completed_ends_the_stream_with_one_success_row(
+    trailing: Mapping[str, object], is_async: bool, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    recorder: Final = _OutcomeRecorder()
+    monkeypatch.setattr(litellm, "callbacks", [recorder])
+    transport: Final = httpx.MockTransport(
+        lambda request: httpx.Response(
+            200, headers={"content-type": "text/event-stream"}, text=_completed_then(trailing)
+        )
+    )
+
+    if is_async:
+        async_client: Final = AsyncHTTPHandler(transport=transport)
+        stream: Final = await litellm.aresponses(
+            model="openai/gpt-5", input="hi", stream=True, api_key="<API_KEY>", client=async_client
+        )
+        received = [event.type async for event in stream]
+    else:
+        received = await asyncio.to_thread(
+            lambda: [
+                event.type
+                for event in litellm.responses(
+                    model="openai/gpt-5",
+                    input="hi",
+                    stream=True,
+                    api_key="<API_KEY>",
+                    client=HTTPHandler(client=httpx.Client(transport=transport)),
+                )
+            ]
+        )
+    for _ in range(200):
+        if recorder.outcomes:
+            break
+        await asyncio.sleep(0.01)
+    await asyncio.sleep(0.05)
+
+    assert received == ["response.created", "response.completed"]
+    assert recorder.outcomes == (("success", 15),)
