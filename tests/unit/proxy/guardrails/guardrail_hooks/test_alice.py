@@ -10,6 +10,7 @@ from httpx import Request, Response
 
 import litellm
 from litellm.exceptions import GuardrailRaisedException
+from litellm.litellm_core_utils.guardrail_load_balancing import GUARDRAIL_PICKS_KEY, GuardrailPicks
 from litellm.proxy.guardrails.guardrail_hooks.alice.alice import (
     GUARDRAIL_NAME,
     AliceGuardrail,
@@ -359,6 +360,19 @@ class TestAliceRequestDataCopies:
         )
 
         assert guardrail.async_handler.post.call_args.kwargs["json"]["request_data"] == sent
+
+    @pytest.mark.asyncio
+    async def test_the_proxy_guardrail_pick_record_is_not_sent(self):
+        guardrail: Final = _guardrail()
+        guardrail.async_handler.post = AsyncMock(return_value=_verdict({"verdict": "ALLOW", "categories": []}))
+
+        await guardrail.apply_guardrail(
+            inputs={"texts": [_PROMPT]},
+            request_data={"model": "gpt-4o", GUARDRAIL_PICKS_KEY: GuardrailPicks({"alice": 0})},
+            input_type="request",
+        )
+
+        assert guardrail.async_handler.post.call_args.kwargs["json"]["request_data"] == {"model": "gpt-4o"}
 
     @pytest.mark.asyncio
     async def test_a_cycle_back_to_request_data_does_not_resend_the_omitted_copies(self):

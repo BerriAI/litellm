@@ -72,7 +72,9 @@ def _get_config_value(litellm_params: "LitellmParams", optional_params: object, 
     return getattr(litellm_params, attribute_name, None)
 
 
-def initialize_guardrail(litellm_params: "LitellmParams", guardrail: "Guardrail"):
+def initialize_guardrail(
+    litellm_params: "LitellmParams", guardrail: "Guardrail", loaded_from: Literal["db", "config"] | None = None
+):
     optional_params: Final = getattr(litellm_params, "optional_params", None)
     api_key: Final = litellm_params.api_key
     if not api_key:
@@ -93,11 +95,13 @@ def initialize_guardrail(litellm_params: "LitellmParams", guardrail: "Guardrail"
             for field in ("api_version", "agent_ref", "client", "format_hint")
         }
     )
+    guardrail_name: Final = guardrail.get("guardrail_name", "straiker")
+    pools_blocked_turns: Final = loaded_from == "config"
     _callback: Final = StraikerGuardrail(
         api_key=api_key,
         api_base=api_base if isinstance(api_base, str) else "https://api.prod.straiker.ai",
         source=source,
-        guardrail_name=guardrail.get("guardrail_name", "straiker"),
+        guardrail_name=guardrail_name,
         event_hook=litellm_params.mode,
         default_on=litellm_params.default_on,
         api_version=routing.api_version,
@@ -108,6 +112,10 @@ def initialize_guardrail(litellm_params: "LitellmParams", guardrail: "Guardrail"
             _get_config_value(litellm_params, optional_params, "stream_mode") or "buffered"
         ),
         hold_tool_calls=_hold_tool_calls(_get_config_value(litellm_params, optional_params, "hold_tool_calls")),
+        blocked_turns=StraikerGuardrail.pooled_blocked_turns(litellm.callbacks, guardrail_name, litellm_params.mode)
+        if pools_blocked_turns
+        else None,
+        pools_blocked_turns=pools_blocked_turns,
         **kwargs,
     )
 

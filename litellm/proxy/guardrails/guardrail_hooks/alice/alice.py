@@ -26,6 +26,7 @@ from litellm.integrations.custom_guardrail import (
     CustomGuardrail,
     log_guardrail_information,
 )
+from litellm.litellm_core_utils.guardrail_load_balancing import GUARDRAIL_PICKS_KEY
 from litellm.llms.custom_httpx.http_handler import (
     get_async_httpx_client,
     httpxSpecialProvider,
@@ -75,7 +76,7 @@ _CREDENTIAL_KEYS_TO_STRIP: Final = frozenset(
     {"secret_fields", "api_key", "raw_headers", "headers", "provider_specific_header"}
 )
 
-_UNREAD_REQUEST_KEYS: Final = frozenset({"proxy_server_request"})
+_UNREAD_REQUEST_KEYS: Final = frozenset({"proxy_server_request", GUARDRAIL_PICKS_KEY})
 _CONVERSATION_REQUEST_KEYS: Final = frozenset({"messages", "input", "instructions"})
 
 

@@ -39,6 +39,7 @@ from litellm.litellm_core_utils.realtime_errors import close_after_guardrail_out
 from litellm.litellm_core_utils.realtime_guardrails import (
     RealtimeGuardedItem,
     RealtimeGuardrailBlock,
+    RealtimeGuardrailPicks,
     RealtimeGuardrailRewrite,
     RealtimeGuardrailUnavailable,
     RealtimeGuardrailVerdict,
@@ -50,6 +51,7 @@ from litellm.litellm_core_utils.realtime_guardrails import (
     realtime_guarded_item,
     realtime_guardrail_verdict,
     realtime_instructions_verdict,
+    realtime_session_callbacks,
     realtime_verdict_or_unavailable,
     rewritten_event,
 )
@@ -574,6 +576,7 @@ class BedrockRealtimeGuardrails:
         self._request_data: Final = request_data
         self._user_api_key_dict: Final = user_api_key_dict
         self._callbacks: Final = callbacks
+        self._guardrail_picks: Final = RealtimeGuardrailPicks()
         self._violation_count = 0
         self._drop_next_response_create = False
         self._failed = False
@@ -590,20 +593,26 @@ class BedrockRealtimeGuardrails:
         self, texts: tuple[str, ...], role: str, hook: "GuardrailEventHooks"
     ) -> RealtimeGuardrailVerdict:
         return await realtime_guardrail_verdict(
-            texts, role, (hook,), self._request_data, self._user_api_key_dict, self._callbacks()
+            texts, role, (hook,), self._request_data, self._user_api_key_dict, self._session_callbacks((hook,), role)
+        )
+
+    def _session_callbacks(self, event_hooks: Sequence["GuardrailEventHooks"], role: str) -> tuple[object, ...]:
+        return realtime_session_callbacks(
+            self._callbacks(), self._request_data, event_hooks, role, self._guardrail_picks
         )
 
     async def _client_item_verdict(self, guarded_item: RealtimeGuardedItem) -> RealtimeGuardrailVerdict:
         from litellm.types.guardrails import GuardrailEventHooks
 
+        pre_call: Final = (GuardrailEventHooks.pre_call,)
         match guarded_item:
             case RealtimeInstructions(texts=texts):
                 return await realtime_instructions_verdict(
                     texts,
-                    (GuardrailEventHooks.pre_call,),
+                    pre_call,
                     self._request_data,
                     self._user_api_key_dict,
-                    self._callbacks(),
+                    self._session_callbacks(pre_call, "system"),
                 )
             case RealtimeToolOutput(texts=texts):
                 return await self._texts_verdict(texts, "tool", GuardrailEventHooks.pre_call)

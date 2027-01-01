@@ -3,7 +3,7 @@ import copy
 import json
 import sys
 import types
-from collections.abc import Mapping, Sequence
+from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from types import SimpleNamespace
@@ -1965,6 +1965,14 @@ class TestBedrockRealtimeGuardrails:
         ]
 
     @staticmethod
+    async def _screen(
+        session: BedrockRealtimeGuardrails, message: str, forward_to_bedrock: Callable[[str], Awaitable[None]]
+    ) -> None:
+        await session.screen_client_event(
+            message, json.loads(message), RealtimeClientWS(), forward_to_bedrock, BedrockRealtimeConfig()
+        )
+
+    @staticmethod
     def _session_update(instructions: str) -> str:
         return json.dumps({"type": "session.update", "session": {"instructions": instructions}})
 
@@ -2068,6 +2076,97 @@ class TestBedrockRealtimeGuardrails:
             )
         ]
         return client_ws, logged
+
+    @pytest.mark.asyncio
+    async def test_a_session_screens_every_turn_with_the_one_copy_it_picked_from_a_balanced_pool(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        copies: Final = (self._guardrail(), self._guardrail())
+        monkeypatch.setattr(
+            "litellm.proxy.proxy_server.llm_router",
+            litellm.Router(
+                model_list=[],
+                guardrail_list=[
+                    {"guardrail_name": "no_secrets", "callback": member, "litellm_params": {"guardrail": "custom"}}
+                    for member in copies
+                ],
+            ),
+        )
+        forward: Final = AsyncMock()
+        for _ in range(20):
+            session: Final = BedrockRealtimeGuardrails(callbacks=lambda: copies)
+            before: Final = tuple(len(member.checked) for member in copies)
+            for _ in range(5):
+                await self._screen(session, self._user_text(self.CLEAN_TEXT), forward)
+            assert sorted(len(member.checked) - checked for member, checked in zip(copies, before)) == [0, 5]
+        assert all(member.checked for member in copies)
+        forward.assert_not_called()
+
+    @pytest.mark.asyncio
+    async def test_a_session_screens_typed_turns_with_the_pre_call_copy_of_a_mixed_mode_pool(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        pre_call_copy: Final = self._guardrail()
+        post_call_copy: Final = self._guardrail(event_hook=GuardrailEventHooks.post_call)
+        monkeypatch.setattr(
+            "litellm.proxy.proxy_server.llm_router",
+            litellm.Router(
+                model_list=[],
+                guardrail_list=[
+                    {"guardrail_name": "no_secrets", "callback": member, "litellm_params": {"guardrail": "custom"}}
+                    for member in (pre_call_copy, post_call_copy)
+                ],
+            ),
+        )
+
+        async def run_session() -> None:
+            session: Final = BedrockRealtimeGuardrails(callbacks=lambda: (pre_call_copy, post_call_copy))
+            for _ in range(5):
+                await self._screen(session, self._user_text(self.CLEAN_TEXT), AsyncMock())
+
+        for sessions in range(1, 21):
+            await run_session()
+            assert (len(pre_call_copy.checked), len(post_call_copy.checked)) == (5 * sessions, 0)
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "client_event",
+        [
+            pytest.param(
+                json.dumps({"type": "session.update", "session": {"instructions": CLEAN_TEXT}}), id="instructions"
+            ),
+            pytest.param(
+                json.dumps(
+                    {
+                        "type": "conversation.item.create",
+                        "item": {"type": "function_call_output", "call_id": "tool_1", "output": CLEAN_TEXT},
+                    }
+                ),
+                id="function_call_output",
+            ),
+        ],
+    )
+    async def test_a_session_screens_instructions_and_tool_results_with_the_one_copy_it_picked(
+        self, monkeypatch: pytest.MonkeyPatch, client_event: str
+    ) -> None:
+        copies: Final = (self._guardrail(), self._guardrail())
+        monkeypatch.setattr(
+            "litellm.proxy.proxy_server.llm_router",
+            litellm.Router(
+                model_list=[],
+                guardrail_list=[
+                    {"guardrail_name": "no_secrets", "callback": member, "litellm_params": {"guardrail": "custom"}}
+                    for member in copies
+                ],
+            ),
+        )
+        for _ in range(20):
+            session: Final = BedrockRealtimeGuardrails(callbacks=lambda: copies)
+            before: Final = tuple(len(member.checked) for member in copies)
+            for _ in range(3):
+                await self._screen(session, client_event, AsyncMock())
+            assert sorted(len(member.checked) - checked for member, checked in zip(copies, before)) == [0, 3]
+        assert all(member.checked for member in copies)
 
     @pytest.mark.asyncio
     async def test_blocked_typed_message_never_reaches_bedrock_and_the_violation_is_voiced(

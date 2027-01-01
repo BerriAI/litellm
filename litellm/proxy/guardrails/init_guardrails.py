@@ -1,3 +1,4 @@
+import math
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from typing import Final, cast
@@ -6,11 +7,13 @@ import litellm
 from litellm import Router
 from litellm._logging import verbose_proxy_logger
 from litellm.litellm_core_utils.core_helpers import as_str_mapping
+from litellm.litellm_core_utils.guardrail_load_balancing import guardrail_names_listed_apart, guardrail_types_by_name
 from litellm.proxy.common_utils.callback_utils import initialize_callbacks_on_proxy
 from litellm.router_api import ChangeSet
 
 # v2 implementation
 from litellm.types.guardrails import Guardrail, GuardrailItem, GuardrailItemSpec, coerce_stream_scope, is_blank
+from litellm.types.router import GuardrailLiteLLMParams, GuardrailTypedDict
 
 all_guardrails: list[GuardrailItem] = []
 
@@ -95,11 +98,44 @@ def init_guardrails_v2(
     _populate_router_guardrail_list(
         guardrail_list=[
             outcome for outcome in outcomes if outcome is not None and not isinstance(outcome, _GuardrailInitFailure)
-        ]
+        ],
+        router=llm_router,
     )
 
 
-def _populate_router_guardrail_list(guardrail_list: list[Guardrail]) -> None:
+def _numeric_weight(weight: object) -> float | None:
+    if isinstance(weight, bool):
+        return None
+    if isinstance(weight, (int, float)):
+        return weight
+    if not isinstance(weight, str):
+        return None
+    try:
+        return float(weight)
+    except ValueError:
+        return None
+
+
+def _valid_weight(weight: object) -> float | None:
+    numeric_weight: Final = _numeric_weight(weight)
+    if numeric_weight is None or not math.isfinite(numeric_weight) or numeric_weight < 0:
+        return None
+    return numeric_weight
+
+
+def _with_weight(params: GuardrailLiteLLMParams, guardrail_name: str | None, weight: object) -> GuardrailLiteLLMParams:
+    if weight is None:
+        return params
+    valid_weight: Final = _valid_weight(weight)
+    if valid_weight is None:
+        verbose_proxy_logger.warning(
+            "Ignoring weight %r on guardrail %s, expected a finite number of 0 or more", weight, guardrail_name
+        )
+        return params
+    return {**params, "weight": valid_weight}
+
+
+def _populate_router_guardrail_list(guardrail_list: list[Guardrail], router: Router | None = None) -> None:
     """
     Populate the router's guardrail_list from initialized guardrails.
 
@@ -108,9 +144,9 @@ def _populate_router_guardrail_list(guardrail_list: list[Guardrail]) -> None:
     """
     from litellm.proxy.guardrails.guardrail_registry import IN_MEMORY_GUARDRAIL_HANDLER
     from litellm.proxy.proxy_server import llm_router
-    from litellm.types.router import GuardrailTypedDict
 
-    if llm_router is None:
+    target_router: Final = router if router is not None else llm_router
+    if target_router is None:
         verbose_proxy_logger.debug("Router not initialized yet, skipping guardrail_list population")
         return
 
@@ -131,19 +167,40 @@ def _populate_router_guardrail_list(guardrail_list: list[Guardrail]) -> None:
 
         router_guardrail: GuardrailTypedDict = GuardrailTypedDict(
             guardrail_name=guardrail_name or "",
-            litellm_params={
-                "guardrail": params_dict.get("guardrail", ""),
-                "mode": params_dict.get("mode", ""),
-                "api_key": params_dict.get("api_key"),
-                "api_base": params_dict.get("api_base"),
-            },
+            litellm_params=_with_weight(
+                {
+                    "guardrail": params_dict.get("guardrail", ""),
+                    "mode": params_dict.get("mode", ""),
+                    "api_key": params_dict.get("api_key"),
+                    "api_base": params_dict.get("api_base"),
+                },
+                guardrail_name,
+                params_dict.get("weight"),
+            ),
             callback=callback,
             id=guardrail_id,
         )
 
         router_guardrail_list.append(router_guardrail)
 
-    llm_router.apply(ChangeSet(assign={"guardrail_list": router_guardrail_list}))
+    listed_apart: Final = guardrail_names_listed_apart(router_guardrail_list)
+    for name in sorted(listed_apart):
+        verbose_proxy_logger.warning(
+            "Guardrails named %r have another guardrail listed between them, so they are not load balanced and run "
+            "as they did before load balancing. List them next to each other to load balance them",
+            name,
+        )
+    for name, types in guardrail_types_by_name(router_guardrail_list).items():
+        if not name or len(types) < 2 or name in listed_apart:
+            continue
+        verbose_proxy_logger.warning(
+            "Guardrails named %r are different guardrail types (%s), so they are not load balanced and run as they "
+            "did before load balancing. Give each type its own guardrail_name, or use one type under a name to load "
+            "balance it",
+            name,
+            ", ".join(types),
+        )
+    target_router.apply(ChangeSet(assign={"guardrail_list": router_guardrail_list}))
     verbose_proxy_logger.debug("Populated router guardrail_list with %s guardrails", len(router_guardrail_list))
 
 
