@@ -87,10 +87,9 @@ class RequestSizeLimitMiddleware:
         self.route_max_request_size_mb = MappingProxyType(dict(route_max_request_size_mb or {}))
 
     def _max_request_size_mb(self, scope: Scope) -> float | None:
-        configured: Final = self.get_max_request_size_mb()
         return effective_max_request_size_mb(
             scope,
-            configured if self.is_request_size_limit_enabled() else None,
+            self.get_max_request_size_mb() if self.is_request_size_limit_enabled() else None,
             self.route_max_request_size_mb,
         )
 

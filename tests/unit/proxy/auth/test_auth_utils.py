@@ -8924,6 +8924,53 @@ async def test_a_non_numeric_max_request_size_mb_is_ignored_without_premium():
         assert await check_if_request_size_is_safe(request=_request_with_content_length(1024)) is True
 
 
+@pytest.mark.asyncio
+async def test_a_non_numeric_max_request_size_mb_is_ignored_with_one_error_that_hides_the_value(
+    caplog: pytest.LogCaptureFixture,
+):
+    stored_value: Final = "luna-limit-typo"
+    with (
+        patch("litellm.proxy.proxy_server.general_settings", {"max_request_size_mb": stored_value}),
+        patch("litellm.proxy.proxy_server.premium_user", True),
+        caplog.at_level(logging.ERROR, logger="LiteLLM Proxy"),
+    ):
+        for _ in range(2):
+            assert await check_if_request_size_is_safe(request=_request_with_content_length(11 * 1024 * 1024)) is True
+    errors: Final = [record.getMessage() for record in caplog.records if "max_request_size_mb" in record.getMessage()]
+    assert len(errors) == 1
+    assert stored_value not in errors[0]
+
+
+@pytest.mark.asyncio
+async def test_a_non_numeric_max_request_size_mb_stored_again_after_a_fix_logs_again(
+    caplog: pytest.LogCaptureFixture,
+):
+    with (
+        patch("litellm.proxy.proxy_server.premium_user", True),
+        caplog.at_level(logging.ERROR, logger="LiteLLM Proxy"),
+    ):
+        for stored_limit in ("luna-limit-relapse", "1", "luna-limit-relapse"):
+            with patch("litellm.proxy.proxy_server.general_settings", {"max_request_size_mb": stored_limit}):
+                await check_if_request_size_is_safe(request=_request_with_content_length(1024))
+    errors: Final = [record for record in caplog.records if "max_request_size_mb" in record.getMessage()]
+    assert len(errors) == 2
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("unusable_limit", ["inf", "nan", "1e303"])
+async def test_an_infinite_or_too_large_max_request_size_mb_logs_that_it_is_ignored(
+    unusable_limit: str, caplog: pytest.LogCaptureFixture
+):
+    with (
+        patch("litellm.proxy.proxy_server.premium_user", True),
+        caplog.at_level(logging.ERROR, logger="LiteLLM Proxy"),
+    ):
+        for stored_limit in ("1", unusable_limit):
+            with patch("litellm.proxy.proxy_server.general_settings", {"max_request_size_mb": stored_limit}):
+                await check_if_request_size_is_safe(request=_request_with_content_length(1024))
+    assert len([record for record in caplog.records if "max_request_size_mb" in record.getMessage()]) == 1
+
+
 @pytest.mark.parametrize("allow_client_side_credentials", [False, True])
 @pytest.mark.parametrize("route", ["/model/new", "/model/update", "/model/account-a/update", "/health/test_connection"])
 def test_chatgpt_model_configuration_reaches_role_authorization(
