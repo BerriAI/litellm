@@ -418,6 +418,7 @@ model LiteLLM_TeamTable {
     members_with_roles Json @default("{}")
     metadata  Json  @default("{}")
     max_budget Float?
+    max_budget_ceiling Float?
     soft_budget Float?
     spend      Float    @default(0.0)
     models     String[]
