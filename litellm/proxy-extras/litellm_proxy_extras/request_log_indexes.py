@@ -124,6 +124,7 @@ _DDL_RETRY_BASE_SECONDS: Final = 0.25
 _DDL_RETRY_MAX_SECONDS: Final = 8.0
 _LOCK_HANDOVER_SECONDS: Final = 2.0
 _FIRST_SERVER_VERSION_WITH_CONCURRENT_REINDEX: Final = 120000
+REBUILD_LEFTOVER_SUFFIX: Final = re.compile(r"_cc(?:new|old)\d*$")
 _DIGEST_LENGTH: Final = 8
 _CREATE_INDEX_STATEMENT: Final = re.compile(
     r'^\s*CREATE\s+(?:UNIQUE\s+)?INDEX\s+(?:CONCURRENTLY\s+)?(?:IF\s+NOT\s+EXISTS\s+)?"(?P<index>[^"]+)"\s+ON\b',
@@ -166,6 +167,10 @@ _EQUIVALENT_INDEXES_SQL: Final = (
     "AND NOT EXISTS (SELECT 1 FROM pg_inherits WHERE inhrelid = x.indexrelid) "
     "ORDER BY x.indisvalid DESC, i.relname"
 )
+_INVALID_INDEXES_ON_TABLE_SQL: Final = (
+    "SELECT i.relname AS name FROM pg_index x JOIN pg_class i ON i.oid = x.indexrelid "
+    "WHERE x.indrelid = to_regclass(%s) AND NOT x.indisvalid"
+)
 _INDEX_STATE_SQL: Final = (
     'SELECT x.indisvalid AS valid, t.relname AS "table" '
     "FROM pg_index x JOIN pg_class t ON t.oid = x.indrelid WHERE x.indexrelid = to_regclass(%s)"
@@ -191,6 +196,11 @@ class _Relation:
 class _IndexState:
     valid: bool
     table: str
+
+
+@dataclass(frozen=True, slots=True)
+class _IndexName:
+    name: str
 
 
 @dataclass(frozen=True, slots=True)
@@ -607,6 +617,36 @@ def _children_without_the_index(
         )
 
 
+def _is_rebuild_leftover(candidate: str, name: str) -> bool:
+    suffix: Final = REBUILD_LEFTOVER_SUFFIX.search(candidate)
+    if suffix is None:
+        return False
+    room: Final = _IDENTIFIER_MAX_BYTES - len(suffix.group().encode())
+    return candidate[: suffix.start()] == name.encode()[:room].decode(errors="ignore")
+
+
+def _drop_rebuild_leftovers(
+    connection: "psycopg.Connection[tuple[object, ...]]", schema: str, table: str, name: str
+) -> None:
+    """Drop the invalid copies an interrupted REINDEX CONCURRENTLY of the index left on its
+    table, named `<name>_ccnew` with the name cut to fit 63 bytes. Setup drops them too, but
+    a proxy started with --use_prisma_db_push never runs setup."""
+    import psycopg
+    from psycopg import sql
+    from psycopg.rows import class_row
+
+    with connection.cursor(row_factory=class_row(_IndexName)) as cursor:
+        invalid: Final = cursor.execute(
+            _INVALID_INDEXES_ON_TABLE_SQL, (_regclass_name(connection, schema, table),)
+        ).fetchall()
+    for leftover in (index.name for index in invalid if _is_rebuild_leftover(index.name, name)):
+        logger.info("Dropping %s, left on %s by an interrupted rebuild of %s", leftover, table, name)
+        try:
+            connection.execute(sql.SQL("DROP INDEX CONCURRENTLY IF EXISTS {}").format(sql.Identifier(schema, leftover)))
+        except psycopg.Error as exc:
+            logger.warning("Could not drop %s on %s, leaving it for the next index build: %s", leftover, table, exc)
+
+
 def _reindex_in_place(
     connection: "psycopg.Connection[tuple[object, ...]]", schema: str, table: str, name: str
 ) -> _InPlaceRebuild:
@@ -643,11 +683,12 @@ def _build_leaf_index(
     """Build one plain table's or partition's index with CONCURRENTLY so writes keep
     flowing. The catalog is read under the migration lock, so a replica that saw an
     invalid index before the lock finds the valid one another replica just built and
-    leaves it. An invalid index left by an interrupted build is rebuilt in place, and
-    dropped and checked like a missing one only when an entry is too long to index or
-    the server predates REINDEX CONCURRENTLY; a valid index of the same definition under another name is renamed rather than
-    duplicated; an index of that name on another table is a collision this code will
-    not touch."""
+    leaves it. An invalid index left by an interrupted build is rebuilt in place, with
+    the copies an interrupted rebuild leaves dropped before and after, and dropped and
+    checked like a missing one only when an entry is too long to index or the server
+    predates REINDEX CONCURRENTLY; a valid index of the same definition under another
+    name is renamed rather than duplicated; an index of that name on another table is a
+    collision this code will not touch."""
     from psycopg import sql
 
     def build() -> bool:
@@ -660,7 +701,10 @@ def _build_leaf_index(
         if existing is not None and existing.valid:
             return True
         if existing is not None:
-            match _reindex_in_place(connection, schema, table, name):
+            _drop_rebuild_leftovers(connection, schema, table, name)
+            rebuild: Final = _reindex_in_place(connection, schema, table, name)
+            _drop_rebuild_leftovers(connection, schema, table, name)
+            match rebuild:
                 case "rebuilt":
                     return True
                 case "left_for_the_next_build":

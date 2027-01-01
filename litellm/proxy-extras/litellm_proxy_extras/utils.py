@@ -32,6 +32,7 @@ from litellm_proxy_extras.replica_identity import (
     apply_replica_identity_full,
 )
 from litellm_proxy_extras.request_log_indexes import (
+    REBUILD_LEFTOVER_SUFFIX,
     REQUEST_LOG_INDEXES,
     ensure_request_log_indexes,
     filter_request_log_index_diff,
@@ -70,7 +71,6 @@ _MIGRATION_TS_RE = re.compile(r"^(\d{14})_")
 _MIGRATION_DEADLOCK_MARKER = "deadlock detected"
 _MIGRATION_LOCK_TIMEOUT_MARKER = "canceling statement due to lock timeout"
 INDEX_REPAIR_ADVISORY_LOCK_KEY: Final = int.from_bytes(b"litellm", "big")
-_TRANSIENT_INDEX_SUFFIX_RE: Final = re.compile(r"_cc(?:new|old)\d*$")
 _SIZE_CAPPED_REQUEST_LOG_INDEXES: Final = tuple(index for index in REQUEST_LOG_INDEXES if index.max_bytes is not None)
 _INVALID_LITELLM_INDEXES_SQL: Final = (
     "SELECT n.nspname AS schema, c.relname AS name, pg_size_pretty(pg_table_size(t.oid)) AS table_size, "
@@ -893,7 +893,7 @@ class ProxyExtrasDBManager:
         from psycopg import sql
 
         target: Final = sql.Identifier(index.schema, index.name)
-        if _TRANSIENT_INDEX_SUFFIX_RE.search(index.name):
+        if REBUILD_LEFTOVER_SUFFIX.search(index.name):
             return sql.SQL("DROP INDEX CONCURRENTLY IF EXISTS {}").format(target), "Dropped leftover"
         return sql.SQL("REINDEX INDEX CONCURRENTLY {}").format(target), "Rebuilt"
 

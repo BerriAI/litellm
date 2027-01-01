@@ -3,13 +3,19 @@ import threading
 import time
 import uuid
 from collections.abc import Iterator, Mapping
+from dataclasses import replace
 from types import MappingProxyType
 from typing import Final
 
 import pytest
 from litellm_proxy_extras.migration_data_checks import MIGRATION_DATA_CHECK_TIMEOUT_ENV_VAR
 from litellm_proxy_extras.migration_lock import MIGRATION_LOCK_KEY
-from litellm_proxy_extras.request_log_indexes import REQUEST_LOG_INDEXES, ensure_request_log_indexes
+from litellm_proxy_extras.request_log_indexes import (
+    REBUILD_LEFTOVER_SUFFIX,
+    REQUEST_LOG_INDEXES,
+    RequestLogIndex,
+    ensure_request_log_indexes,
+)
 from litellm_proxy_extras.utils import INDEX_REPAIR_ADVISORY_LOCK_KEY, ProxyExtrasDBManager, _InvalidIndex
 from typing_extensions import override
 
@@ -279,9 +285,31 @@ def test_a_cancelled_in_place_rebuild_keeps_the_invalid_index_for_the_next_build
     assert _index_validity(scratch_schema).get(CALL_ID_INDEX.name) is False, (
         "a rebuild that failed for a reason other than the rows must keep the index for the next build"
     )
+    assert not any(REBUILD_LEFTOVER_SUFFIX.search(name) for name in _index_validity(scratch_schema)), (
+        "the cancelled rebuild must not leave its copy behind"
+    )
 
     assert ProxyExtrasDBManager.build_request_log_indexes() is True
     assert _index_validity(scratch_schema).get(CALL_ID_INDEX.name) is True
+
+
+@requires_db
+@pytest.mark.parametrize(
+    "index",
+    [CALL_ID_INDEX, replace(CALL_ID_INDEX, name=f"{CALL_ID_INDEX.name}_{'x' * 22}")],
+    ids=["short_name", "name_cut_to_fit_the_copy"],
+)
+def test_the_background_build_drops_the_copy_a_killed_in_place_rebuild_left(
+    scratch_schema: str, index: RequestLogIndex
+) -> None:
+    with psycopg.connect(_base_url(), autocommit=True) as conn:
+        conn.execute(f'CREATE TABLE "{scratch_schema}"."LiteLLM_SpendLogs" ({SPEND_LOGS_COLUMNS})')
+    _leave_invalid_index(scratch_schema, "LiteLLM_SpendLogs", index.name, "litellm_call_id")
+    _leave_invalid_reindex_leftover(scratch_schema, "LiteLLM_SpendLogs", index.name)
+    assert len(_index_validity(scratch_schema)) == 2
+
+    assert ensure_request_log_indexes(_base_url(), scratch_schema, indexes=(index,)) is True
+    assert _index_validity(scratch_schema) == {index.name: True}
 
 
 class _PostgresElevenInfo(psycopg.ConnectionInfo):
