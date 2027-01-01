@@ -1,4 +1,5 @@
 from collections.abc import Mapping
+from contextlib import suppress
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Final
 
@@ -77,10 +78,16 @@ async def granted_key_writer(
     team: "LiteLLM_TeamTable | None",
     owner_role: str | None,
 ) -> GrantedKeyWriter:
-    from litellm.proxy.auth.auth_checks import effective_user_role, personal_key_team_model_access_applies
+    from litellm.proxy.auth.auth_checks import (
+        OrganizationNotFoundError,
+        effective_user_role,
+        get_org_object,
+        personal_key_team_model_access_applies,
+    )
     from litellm.proxy.mcp_server.auth.user_api_key_auth_mcp import MCPRequestHandler
     from litellm.proxy.mcp_server.auth_profile_selection import select_auth_profile
     from litellm.proxy.mcp_server.mcp_server_manager import global_mcp_server_manager
+    from litellm.proxy.proxy_server import user_api_key_cache
 
     if client is None:
         raise HTTPException(status_code=503, detail="MCP grants require a database.")
@@ -107,6 +114,11 @@ async def granted_key_writer(
     holder: Final = (
         pending.model_copy(update={"org_id": default_team.organization_id}) if default_team is not None else pending
     )
+
+    # The access check below reads a missing org as "no MCP limit", so cache one the replica lacks first.
+    if holder.org_id:
+        with suppress(OrganizationNotFoundError):
+            await get_org_object(holder.org_id, client, user_api_key_cache, recheck_writer_on_miss=True)
 
     # The runtime recognizes a personal key by its token, which doesn't exist yet.
     access: Final = (

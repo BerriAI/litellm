@@ -42,6 +42,7 @@ from litellm.proxy._types import (
     UpdateTeamRequest,
     UserAPIKeyAuth,  # Import UserAPIKeyAuth
 )
+from litellm.proxy.db.routing_prisma_wrapper import RoutingPrismaWrapper
 from litellm.proxy.hooks.model_max_budget_limiter import RoutedModels, routed_models_of
 from litellm.proxy.management.teams.authz import TeamAccess
 from litellm.proxy.management_endpoints.team_admin_field_permissions import (
@@ -9211,6 +9212,57 @@ async def test_update_team_org_scoped_tpm_rpm_bypasses_user_limit(
 
         # Verify team was updated
         assert result["team_id"] == "org-team-update-bypass-123"
+
+
+def _organization_database(stored: LiteLLM_OrganizationTableWithMembers | None) -> SimpleNamespace:
+    """`find_many` and `create` are what `RoutingPrismaWrapper` recognizes a table by."""
+    return SimpleNamespace(
+        litellm_organizationtable=SimpleNamespace(
+            find_unique=AsyncMock(return_value=stored), find_many=AsyncMock(), create=AsyncMock()
+        )
+    )
+
+
+async def _move_team_to_new_org(prisma: MagicMock) -> object:
+    from litellm.proxy.management_endpoints.team_endpoints import fetch_and_validate_organization
+
+    return await fetch_and_validate_organization(
+        organization_id="new-org",
+        existing_team_row=LiteLLM_TeamTable(team_id="team-1"),
+        llm_router=Router(model_list=[]),
+        prisma_client=prisma,
+    )
+
+
+@pytest.mark.asyncio
+async def test_a_team_moves_to_an_org_only_the_writer_has() -> None:
+    created_at: Final = datetime(2024, 1, 1, tzinfo=timezone.utc)
+    org: Final = LiteLLM_OrganizationTableWithMembers(
+        organization_id="new-org",
+        budget_id="b",
+        models=[],
+        created_by="t",
+        updated_by="t",
+        created_at=created_at,
+        updated_at=created_at,
+        members=[],
+        teams=[],
+    )
+    writer: Final = _organization_database(org)
+    lagging: Final = RoutingPrismaWrapper(writer=writer, reader=_organization_database(None))
+
+    assert await _move_team_to_new_org(MagicMock(db=lagging, writer_db=writer)) == org
+
+
+@pytest.mark.asyncio
+async def test_moving_a_team_to_a_missing_org_reads_the_only_database_once() -> None:
+    database: Final = _organization_database(None)
+
+    with pytest.raises(HTTPException) as missing:
+        await _move_team_to_new_org(MagicMock(db=database, writer_db=database))
+
+    assert missing.value.status_code == 404
+    database.litellm_organizationtable.find_unique.assert_awaited_once()
 
 
 @pytest.mark.asyncio
