@@ -7558,6 +7558,66 @@ class TestNormalizeToolDialectCoversBothFields:
         assert "tools" not in result and "tool_choice" not in result
 
 
+def _router_answering_both_pipelines() -> MagicMock:
+    from openai.types.responses import ResponseOutputMessage, ResponseOutputText
+
+    router: Final = MagicMock()
+    router.acompletion = AsyncMock(
+        return_value=litellm.ModelResponse(
+            id="chatcmpl-cursor-allowlist",
+            choices=[{"index": 0, "message": {"role": "assistant", "content": "done"}, "finish_reason": "stop"}],
+            model="gpt-4o",
+        )
+    )
+    router.aresponses = AsyncMock(
+        return_value=ResponsesAPIResponse(
+            id="resp_cursor_allowlist",
+            created_at=1234567890,
+            model="gpt-4o",
+            object="response",
+            output=[
+                ResponseOutputMessage(
+                    id="msg_cursor_allowlist",
+                    type="message",
+                    role="assistant",
+                    status="completed",
+                    content=[ResponseOutputText(type="output_text", text="done", annotations=[])],
+                )
+            ],
+        )
+    )
+    router.get_available_deployment = MagicMock(return_value=None)
+    return router
+
+
+def _post_cursor_with_no_allowlist(body: dict[str, object], router: MagicMock) -> Response:
+    from litellm.proxy.auth.user_api_key_auth import user_api_key_auth
+
+    import litellm.proxy.proxy_server as ps
+
+    app.dependency_overrides[user_api_key_auth] = lambda: UserAPIKeyAuth(
+        api_key="hashed-cursor-key", user_id="cursor-user"
+    )
+    try:
+        with patch.object(ps, "llm_router", router):
+            return TestClient(app).post(
+                "/cursor/chat/completions", json=body, headers={"Authorization": "Bearer placeholder"}
+            )
+    finally:
+        app.dependency_overrides.pop(user_api_key_auth, None)
+
+
+class TestCursorMalformedToolType:
+    def test_a_tool_whose_type_is_not_a_string_is_dispatched_instead_of_failing(self) -> None:
+        body: Final = {"model": "gpt-4o", "messages": [{"role": "user", "content": "hi"}], "tools": [{"type": ["function"]}]}
+        router: Final = _router_answering_both_pipelines()
+
+        response: Final = _post_cursor_with_no_allowlist(body, router)
+
+        assert response.status_code == 200, response.text
+        router.acompletion.assert_called_once()
+
+
 class TestCursorInputArmFlattening:
     @pytest.mark.asyncio
     async def test_nested_chat_shapes_in_input_body_reach_aresponses_flattened(self):

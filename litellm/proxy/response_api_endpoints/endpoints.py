@@ -299,7 +299,7 @@ def _convert_tool_envelope(obj: object, *, to_chat: bool) -> object:
     if not isinstance(obj, dict):
         return obj
     tool_type: Final = obj.get("type")
-    payload_keys: Final = _TOOL_PAYLOAD_KEYS.get(tool_type)
+    payload_keys: Final = _TOOL_PAYLOAD_KEYS.get(tool_type) if isinstance(tool_type, str) else None
     if payload_keys is None:
         return obj
     nested: Final = obj.get(tool_type)
@@ -327,6 +327,20 @@ def _normalize_tool_dialect(
         return data
     replaceable: Final = (("tools", normalized_tools), ("tool_choice", normalized_choice))
     return {**data, **{key: value for key, value in replaceable if key in data}}
+
+
+_CURSOR_CHAT_DISPATCH_ROUTE: Final = "/v1/chat/completions"
+_CURSOR_RESPONSES_DISPATCH_ROUTE: Final = "/v1/responses"
+
+
+def cursor_tool_check_targets(body: Mapping[str, object]) -> tuple[tuple[str, Mapping[str, object]], ...]:
+    """Both routes and tool dialects a /cursor/chat/completions body can be dispatched as, so a check that runs before
+    the endpoint picks one covers whichever it picks, even when the checked body differs from the one it reads."""
+    request_body: Final = dict(body)
+    return (
+        (_CURSOR_CHAT_DISPATCH_ROUTE, _normalize_tool_dialect(request_body, to_chat=True)),
+        (_CURSOR_RESPONSES_DISPATCH_ROUTE, _normalize_tool_dialect(request_body, to_chat=False)),
+    )
 
 
 _CURSOR_THINKING_SEPARATOR: Final = "-thinking-"

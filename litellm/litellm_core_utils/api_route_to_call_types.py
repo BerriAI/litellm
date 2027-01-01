@@ -5,10 +5,12 @@ This dictionary maps each API endpoint to the CallTypes that can be used for tha
 Each route can have both async (prefixed with 'a') and sync call types.
 
 Route patterns may contain placeholders like {agent_id}, {model}, {batch_id}; these
-match a single path segment when resolving call types for a concrete path.
+match a single path segment when resolving call types for a concrete path. A segment
+written with FastAPI's path converter ({model:path}) matches one or more segments.
 """
 
 from collections.abc import Sequence
+from dataclasses import dataclass
 from typing import Final
 
 from litellm.types.utils import API_ROUTE_TO_CALL_TYPES, CallTypes
@@ -44,14 +46,52 @@ def _pattern_tail_spans_segments(pattern_tail: str) -> bool:
     return pattern_tail.startswith("{") and "}" in pattern_tail and not pattern_tail.endswith("}")
 
 
-def _route_matches_pattern(route: str, pattern: str) -> bool:
+def _is_path_placeholder(pattern_segment: str) -> bool:
+    return pattern_segment.startswith("{") and pattern_segment.endswith(":path}")
+
+
+def _segments_match(route_parts: Sequence[str], pattern_parts: Sequence[str]) -> bool:
+    return all(_segment_matches(r, p) for r, p in zip(route_parts, pattern_parts, strict=True))
+
+
+def _path_placeholder_matches(route_parts: Sequence[str], pattern_parts: Sequence[str], placeholder_index: int) -> bool:
+    prefix: Final = pattern_parts[:placeholder_index]
+    suffix: Final = pattern_parts[placeholder_index + 1 :]
+    if len(route_parts) <= len(prefix) + len(suffix):
+        return False
+    route_suffix: Final = route_parts[len(route_parts) - len(suffix) :]
+    return _segments_match(route_parts[:placeholder_index], prefix) and _segments_match(route_suffix, suffix)
+
+
+@dataclass(frozen=True, slots=True)
+class _RoutePattern:
+    parts: tuple[str, ...]
+    path_placeholder_index: int | None
+    call_types: Sequence[CallTypes]
+
+
+def _parse_route_pattern(pattern: str, call_types: Sequence[CallTypes]) -> _RoutePattern:
+    parts: Final = tuple(pattern.strip("/").split("/"))
+    path_placeholder_index: Final = next(
+        (index for index, segment in enumerate(parts) if _is_path_placeholder(segment)), None
+    )
+    return _RoutePattern(parts, path_placeholder_index, call_types)
+
+
+_ROUTE_PATTERNS: Final = tuple(
+    _parse_route_pattern(pattern, call_types) for pattern, call_types in API_ROUTE_TO_CALL_TYPES.items()
+)
+
+
+def _route_parts_match_pattern(route_parts: Sequence[str], pattern: _RoutePattern) -> bool:
     """
-    Return True if the concrete route matches the pattern.
-    Pattern segments like {param} match any single path segment, and a
-    suffixed placeholder in the last segment may span multiple segments.
+    Pattern segments like {param} match any single path segment, a {param:path}
+    segment matches one or more, and a suffixed placeholder in the last segment
+    may span multiple segments.
     """
-    route_parts: Final = route.strip("/").split("/")
-    pattern_parts: Final = pattern.strip("/").split("/")
+    pattern_parts: Final = pattern.parts
+    if pattern.path_placeholder_index is not None:
+        return _path_placeholder_matches(route_parts, pattern_parts, pattern.path_placeholder_index)
     if len(route_parts) < len(pattern_parts):
         return False
     if len(route_parts) > len(pattern_parts) and not _pattern_tail_spans_segments(pattern_parts[-1]):
@@ -77,10 +117,10 @@ def get_call_types_for_route(route: str) -> Sequence[CallTypes] | None:
     exact: Final = API_ROUTE_TO_CALL_TYPES.get(route, None)
     if exact is not None:
         return exact
-    for pattern, call_types in API_ROUTE_TO_CALL_TYPES.items():
-        if _route_matches_pattern(route, pattern):
-            return call_types
-    return None
+    route_parts: Final = route.strip("/").split("/")
+    return next(
+        (pattern.call_types for pattern in _ROUTE_PATTERNS if _route_parts_match_pattern(route_parts, pattern)), None
+    )
 
 
 def is_responses_api_route(route: str | None) -> bool:
