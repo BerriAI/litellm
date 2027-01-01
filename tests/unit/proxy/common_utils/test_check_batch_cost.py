@@ -25,10 +25,16 @@ import httpx
 import pytest
 import respx
 from fastapi import HTTPException
-from litellm_enterprise.proxy.common_utils.check_batch_cost import GIVE_UP_POLLING_AFTER, CheckBatchCost
+from litellm_enterprise.proxy.common_utils.check_batch_cost import (
+    GIVE_UP_POLLING_AFTER,
+    PASSTHROUGH_BILLING_LEASE,
+    CheckBatchCost,
+)
 
 import litellm
 from litellm.constants import MANAGED_OBJECT_STALENESS_CUTOFF_DAYS
+from litellm.integrations.custom_logger import CustomLogger
+from litellm.proxy.pass_through_endpoints.managed_id_codec import new_managed_id
 from litellm.types.router import LiteLLM_Params
 from litellm.types.utils import LiteLLMBatch
 
@@ -3264,12 +3270,12 @@ class _FakeManagedObjectRow:
 class _FakeManagedObjectTable:
     """A LiteLLM_ManagedObjectTable double backed by one real, mutable row.
 
-    It honours the batch_processed and status filters and the deletion guard's created_at cutoff, so the
+    It honours the batch_processed, status, and updated_at filters and the deletion guard's created_at cutoff, so the
     poller's compare-and-swap and the managed-files deletion guard both read the state a shared Postgres row
     would give them. The poll lanes' created_at windows are ignored, so every lane sees the row, and each
     read hands back a snapshot, so a write that lands mid-cycle is invisible to the row the poller holds.
     Writes journal "claim" or "release" when they flip batch_processed, "expire" when they mark the row
-    stale_expired, and "finalize" otherwise.
+    stale_expired, and "finalize" otherwise. Every write moves updated_at to _NOW, as Prisma does.
     """
 
     def __init__(self, row: _FakeManagedObjectRow, journal: list):
@@ -3283,6 +3289,14 @@ class _FakeManagedObjectTable:
 
     def _matches(self, where: dict) -> bool:
         for key, value in where.items():
+            if key == "OR":
+                if not any(self._matches(option) for option in value):
+                    return False
+                continue
+            if key == "updated_at" and isinstance(value, dict):
+                if not self.row.updated_at < value["lt"]:
+                    return False
+                continue
             if key == "created_at":
                 if "gte" in value and not self.row.created_at >= value["gte"]:
                     return False
@@ -3291,8 +3305,10 @@ class _FakeManagedObjectTable:
                 if not self.row.unified_object_id.startswith(value["startswith"]):
                     return False
                 continue
-            if key == "status":
+            if key == "status" and isinstance(value, dict):
                 if self.row.status in value.get("not_in", []):
+                    return False
+                if "not" in value and self.row.status in (None, value["not"]):
                     return False
                 if "in" in value and self.row.status not in value["in"]:
                     return False
@@ -3311,6 +3327,7 @@ class _FakeManagedObjectTable:
             self.journal.append("finalize")
         for key, value in data.items():
             setattr(self.row, key, value)
+        self.row.updated_at = _NOW
         return 1
 
     async def _update(self, *, where: dict, data: dict) -> None:
@@ -5652,3 +5669,659 @@ async def test_batch_cost_reaches_configured_success_callbacks(
     for _, cost, prompt_tokens, completion_tokens in received:
         assert isinstance(cost, float) and cost > 0
         assert (prompt_tokens, completion_tokens) == (10, 5)
+
+
+_PASSTHROUGH_MODEL: Final = "passthrough-batch-test-model"
+_PASSTHROUGH_BASES: Final = {"openai": "https://openai.invalid", "azure": "https://azure.invalid"}
+_PASSTHROUGH_USAGE: Final = {"prompt_tokens": 100, "completion_tokens": 20, "total_tokens": 120}
+_INPUT_RATE: Final = 0.000002
+_OUTPUT_RATE: Final = 0.000006
+_LONG_PROMPT_INPUT_RATE: Final = 0.5
+_CACHE_WRITE_MODEL: Final = "passthrough-batch-cache-write-model"
+_PER_SECOND_MODEL: Final = "passthrough-batch-video-model"
+_FREE_MODEL: Final = "passthrough-batch-free-model"
+_TWO_LINES_COST: Final = 2 * (100 * _INPUT_RATE + 20 * _OUTPUT_RATE)
+_CREATOR_KEY: Final = sha256(b"the key that created the batch").hexdigest()
+
+
+class _BatchSpendRecorder(CustomLogger):
+    def __init__(self) -> None:
+        super().__init__()
+        self.payloads: tuple[dict[str, object], ...] = ()
+
+    async def async_log_success_event(
+        self, kwargs: dict[str, object], response_obj: object, start_time: datetime, end_time: datetime
+    ) -> None:
+        if kwargs["call_type"] == "aretrieve_batch":
+            self.payloads += (kwargs["standard_logging_object"],)
+
+
+@pytest.fixture
+def passthrough_accounts(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    for provider, base in _PASSTHROUGH_BASES.items():
+        monkeypatch.setenv(f"{provider.upper()}_API_BASE", base)
+        monkeypatch.setenv(f"{provider.upper()}_API_KEY", f"{provider}-pass-through")
+        litellm.register_model(
+            {
+                f"{provider}/{_PASSTHROUGH_MODEL}": {
+                    "litellm_provider": provider,
+                    "mode": "chat",
+                    "input_cost_per_token_batches": _INPUT_RATE,
+                    "input_cost_per_token_above_200k_tokens_batches": _LONG_PROMPT_INPUT_RATE,
+                    "output_cost_per_token_batches": _OUTPUT_RATE,
+                },
+                f"{provider}/{_CACHE_WRITE_MODEL}": {
+                    "litellm_provider": provider,
+                    "mode": "chat",
+                    "input_cost_per_token_batches": _INPUT_RATE,
+                    "cache_creation_input_token_cost_batches": 1.25 * _INPUT_RATE,
+                    "output_cost_per_token_batches": _OUTPUT_RATE,
+                },
+                f"{provider}/{_PER_SECOND_MODEL}": {
+                    "litellm_provider": provider,
+                    "mode": "video_generation",
+                    "output_cost_per_video_per_second": 0.3,
+                },
+                f"{provider}/{_FREE_MODEL}": {
+                    "litellm_provider": provider,
+                    "mode": "moderation",
+                    "input_cost_per_token": 0.0,
+                    "output_cost_per_token": 0.0,
+                },
+            }
+        )
+
+
+@pytest.fixture
+def passthrough_spend(passthrough_accounts: None) -> _BatchSpendRecorder:
+    recorder: Final = _BatchSpendRecorder()
+    litellm.logging_callback_manager.add_litellm_async_success_callback(recorder)
+    return recorder
+
+
+def _passthrough_row(provider: str = "openai") -> _FakeManagedObjectRow:
+    row: Final = _FakeManagedObjectRow()
+    row.unified_object_id = new_managed_id(provider, "batch_abc")
+    row.model_object_id = f"passthrough:{provider}:batch_abc"
+    row.status = "validating"
+    row.api_key = _CREATOR_KEY
+    row.team_id = "team-1"
+    row.request_tags = ["nightly"]
+    row.end_user_id = "customer-1"
+    row.file_object = json.dumps({"id": "batch_abc", "status": "validating", "input_file_id": "managed-input"})
+    return row
+
+
+def _passthrough_poller(
+    row: _FakeManagedObjectRow, router: object | None = None, clock: Callable[[], datetime] = _fixed_clock
+) -> CheckBatchCost:
+    proxy_logging_obj: Final = MagicMock()
+    proxy_logging_obj.get_proxy_hook.return_value = None
+    return CheckBatchCost(
+        proxy_logging_obj=proxy_logging_obj,
+        prisma_client=TestMultiPodBatchCostClaim._prisma(row, []),
+        llm_router=router or litellm.Router(model_list=[]),
+        clock=clock,
+    )
+
+
+def _provider_batch_body(**fields: object) -> dict[str, object]:
+    return {
+        "id": "batch_abc",
+        "object": "batch",
+        "endpoint": "/v1/chat/completions",
+        "input_file_id": "file-in",
+        "completion_window": "24h",
+        "status": "completed",
+        "output_file_id": "file-out",
+        "error_file_id": None,
+        "created_at": 1,
+        "completed_at": 2,
+        "request_counts": {"total": 2, "completed": 2, "failed": 0},
+        **fields,
+    }
+
+
+def _output_file(model: str = _PASSTHROUGH_MODEL, usage: object = _PASSTHROUGH_USAGE) -> bytes:
+    line: Final = {"response": {"status_code": 200, "body": {"model": model, "usage": usage}}}
+    return b"\n".join((json.dumps(line).encode(),) * 2)
+
+
+def _file_not_found(file_id: str) -> httpx.Response:
+    return httpx.Response(404, json={"error": {"message": f"No such File object: {file_id}", "code": None}})
+
+
+def _serve_batch(
+    transport: respx.MockRouter,
+    provider: str = "openai",
+    batch: httpx.Response | None = None,
+    output: httpx.Response | None = None,
+) -> tuple[respx.Route, respx.Route]:
+    host: Final = _PASSTHROUGH_BASES[provider].removeprefix("https://")
+    return (
+        transport.get(host=host, path__regex=r"/batches/batch_abc$").mock(
+            return_value=batch or httpx.Response(200, json=_provider_batch_body())
+        ),
+        transport.get(host=host, path__regex=r"/files/file-out/content$").mock(
+            return_value=output or httpx.Response(200, content=_output_file())
+        ),
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("provider", ("openai", "azure"))
+async def test_a_finished_passthrough_batch_is_billed_to_its_creator_exactly_once(
+    provider: str, passthrough_spend: _BatchSpendRecorder
+) -> None:
+    row: Final = _passthrough_row(provider)
+    listed_batch: Final = row.file_object
+    workers: Final = tuple(_passthrough_poller(row) for _ in range(4))
+    with respx.mock as transport:
+        retrieval, output = _serve_batch(transport, provider)
+        await asyncio.gather(*(worker.check_batch_cost() for worker in workers))
+        await workers[0].check_batch_cost()
+        await _passthrough_poller(row).check_batch_cost()
+
+    assert output.call_count > 1, "the workers never raced for the batch"
+    assert len(passthrough_spend.payloads) == 1
+    payload: Final = passthrough_spend.payloads[0]
+    assert payload["id"] == row.unified_object_id
+    assert payload["response_cost"] == pytest.approx(_TWO_LINES_COST)
+    assert (payload["prompt_tokens"], payload["completion_tokens"]) == (200, 40)
+    assert payload["custom_llm_provider"] == provider
+    assert payload["end_user"] == "customer-1"
+    assert "nightly" in payload["request_tags"]
+    metadata: Final = payload["metadata"]
+    assert (metadata["user_api_key_hash"], metadata["user_api_key_user_id"], metadata["user_api_key_team_id"]) == (
+        _CREATOR_KEY,
+        "user-1",
+        "team-1",
+    )
+    sent: Final = retrieval.calls[0].request.headers
+    assert f"{provider}-pass-through" in (sent.get("api-key"), sent.get("authorization", "").removeprefix("Bearer "))
+    assert (row.batch_processed, row.status) == (True, "complete")
+    assert row.file_object == listed_batch, "the pass-through list route would now serve raw provider ids"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "configured_base", ("https://openai.invalid", "https://openai.invalid/", "https://openai.invalid/v1")
+)
+async def test_a_passthrough_batch_is_read_from_the_base_url_its_route_uses(
+    configured_base: str, passthrough_spend: _BatchSpendRecorder, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("OPENAI_API_BASE", configured_base)
+    with respx.mock as transport:
+        retrieval, _ = _serve_batch(transport)
+        await _passthrough_poller(_passthrough_row()).check_batch_cost()
+
+    assert [str(call.request.url) for call in retrieval.calls] == ["https://openai.invalid/v1/batches/batch_abc"]
+    assert len(passthrough_spend.payloads) == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("batch", "output"),
+    (
+        (httpx.Response(401, json={"error": {"message": "bad key"}}), None),
+        (httpx.Response(404, json={"error": {"message": "No batch found with id 'batch_abc'."}}), None),
+        (httpx.Response(400, json={"error": {"message": "unavailable"}}), None),
+        (httpx.Response(200, json=_provider_batch_body(output_file_id=None, request_counts=None)), None),
+        (None, httpx.Response(403, json={"error": {"message": "no access to file-out"}})),
+        (None, httpx.Response(200, content=_output_file("a-model-without-a-price"))),
+        (None, httpx.Response(200, content=_output_file() + b"\n" + _output_file("a-model-without-a-price"))),
+        (None, httpx.Response(200, content=_output_file() + b"\n" + _output_file(_PER_SECOND_MODEL, usage=None))),
+        (None, httpx.Response(200, content=_output_file(usage=None))),
+        (None, httpx.Response(200, content=_output_file(usage={"prompt_tokens": "many"}))),
+    ),
+    ids=(
+        "rejected_key",
+        "other_account",
+        "retrieval_error",
+        "output_id_lags",
+        "output_unreadable",
+        "no_price",
+        "no_price_for_some_requests",
+        "some_requests_are_not_priced_by_token",
+        "no_usage",
+        "unreadable_usage",
+    ),
+)
+async def test_a_passthrough_batch_that_cannot_be_billed_yet_is_billed_once_the_cause_is_gone(
+    batch: httpx.Response | None, output: httpx.Response | None, passthrough_spend: _BatchSpendRecorder
+) -> None:
+    row: Final = _passthrough_row()
+    worker: Final = _passthrough_poller(row)
+    with respx.mock as transport:
+        _serve_batch(transport, batch=batch, output=output)
+        await worker.check_batch_cost()
+    assert passthrough_spend.payloads == ()
+    assert (row.batch_processed, row.status) == (False, "validating")
+
+    with respx.mock as transport:
+        _serve_batch(transport)
+        await worker.check_batch_cost()
+    assert [payload["response_cost"] for payload in passthrough_spend.payloads] == [pytest.approx(_TWO_LINES_COST)]
+    assert row.batch_processed is True
+
+
+@pytest.mark.asyncio
+async def test_a_passthrough_batch_of_a_free_model_is_settled_without_a_charge(
+    passthrough_spend: _BatchSpendRecorder,
+) -> None:
+    row: Final = _passthrough_row()
+    with respx.mock as transport:
+        _serve_batch(transport, output=httpx.Response(200, content=_output_file(_FREE_MODEL, usage=None)))
+        await _passthrough_poller(row).check_batch_cost()
+
+    assert [payload["response_cost"] for payload in passthrough_spend.payloads] == [0.0]
+    assert (row.batch_processed, row.status) == (True, "complete")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("provider", "missing"), (("openai", "OPENAI_API_KEY"), ("azure", "AZURE_API_KEY"), ("azure", "AZURE_API_BASE"))
+)
+async def test_a_passthrough_batch_waits_while_its_provider_has_no_credentials(
+    provider: str,
+    missing: str,
+    passthrough_spend: _BatchSpendRecorder,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    monkeypatch.delenv(missing)
+    row: Final = _passthrough_row(provider)
+    with respx.mock, caplog.at_level(logging.ERROR, logger="LiteLLM Proxy"):
+        await _passthrough_poller(row).check_batch_cost()
+
+    assert (row.batch_processed, passthrough_spend.payloads) == (False, ())
+    assert "batch_abc" in caplog.text
+    assert f"not billed yet: no {provider} pass-through credentials are configured" in caplog.text
+
+
+@pytest.mark.asyncio
+async def test_a_passthrough_batch_waits_for_the_column_that_lets_one_pod_claim_it(
+    passthrough_spend: _BatchSpendRecorder,
+) -> None:
+    row: Final = _passthrough_row()
+    prisma: Final = TestMultiPodBatchCostClaim._prisma(row, [])
+    prisma.db.litellm_managedobjecttable = _FakeManagedObjectTableWithoutBatchProcessed(row, [])
+    old_schema_worker: Final = TestMultiPodBatchCostClaim._instance(prisma, litellm.Router(model_list=[]))
+    with respx.mock(assert_all_called=False) as transport:
+        _serve_batch(transport)
+        await old_schema_worker.check_batch_cost()
+        assert (row.status, passthrough_spend.payloads) == ("validating", ())
+        await _passthrough_poller(row).check_batch_cost()
+
+    assert (row.batch_processed, len(passthrough_spend.payloads)) == (True, 1)
+
+
+@pytest.mark.asyncio
+async def test_a_failed_spend_write_gives_a_passthrough_batch_back_to_the_next_poll(
+    passthrough_spend: _BatchSpendRecorder,
+) -> None:
+    from litellm.proxy.hooks.proxy_track_cost_callback import ProxyDBLogger
+
+    class UnavailableAccounting:
+        failed_tracking_alert: Final = AsyncMock()
+
+        @property
+        def db_spend_update_writer(self) -> None:
+            raise ConnectionError("database temporarily unavailable")
+
+    litellm.logging_callback_manager.add_litellm_async_success_callback(ProxyDBLogger())
+    row: Final = _passthrough_row()
+    listed_batch: Final = row.file_object
+    with respx.mock as transport, patch("litellm.proxy.proxy_server.proxy_logging_obj", UnavailableAccounting()):
+        _, output = _serve_batch(transport)
+        await _passthrough_poller(row).check_batch_cost()
+
+    assert output.call_count == 1
+    assert (row.batch_processed, row.status, row.file_object) == (False, "validating", listed_batch)
+
+
+@pytest.mark.asyncio
+async def test_a_spend_write_that_breaks_midway_is_repeated_once_the_lease_runs_out(
+    passthrough_spend: _BatchSpendRecorder,
+) -> None:
+    from litellm.proxy.hooks.proxy_track_cost_callback import ProxyDBLogger
+
+    litellm.logging_callback_manager.add_litellm_async_success_callback(ProxyDBLogger())
+    accounting: Final = MagicMock()
+    accounting.failed_tracking_alert = AsyncMock()
+    accounting.slack_alerting_instance.customer_spend_alert = AsyncMock()
+    accounting.db_spend_update_writer.update_database = AsyncMock(side_effect=ConnectionError("connection lost"))
+    row: Final = _passthrough_row()
+    with respx.mock as transport, patch("litellm.proxy.proxy_server.proxy_logging_obj", accounting):
+        _serve_batch(transport)
+        await _passthrough_poller(row).check_batch_cost()
+        assert (row.batch_processed, accounting.db_spend_update_writer.update_database.await_count) == (False, 1)
+
+        accounting.db_spend_update_writer.update_database = AsyncMock(return_value=True)
+        await _passthrough_poller(row).check_batch_cost()
+        assert (row.batch_processed, accounting.db_spend_update_writer.update_database.await_count) == (False, 0)
+        await _passthrough_poller(
+            row, clock=lambda: _NOW + PASSTHROUGH_BILLING_LEASE + timedelta(seconds=1)
+        ).check_batch_cost()
+
+    written: Final = accounting.db_spend_update_writer.update_database
+    assert [call.kwargs["response_cost"] for call in written.await_args_list] == [pytest.approx(_TWO_LINES_COST)]
+    assert (row.batch_processed, row.status) == (True, "complete")
+
+
+def _batch_reporting_usage(requests: int, input_tokens: int, model: str = _PASSTHROUGH_MODEL) -> httpx.Response:
+    return httpx.Response(
+        200,
+        json=_provider_batch_body(
+            model=model,
+            request_counts={"total": requests, "completed": requests, "failed": 0},
+            usage={
+                "input_tokens": input_tokens,
+                "input_tokens_details": {"cached_tokens": 0},
+                "output_tokens": 100,
+                "output_tokens_details": {"reasoning_tokens": 50},
+                "total_tokens": input_tokens + 100,
+            },
+        ),
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("requests", "input_tokens", "input_rate"),
+    ((3, 200_000, _INPUT_RATE), (1, 200_001, _LONG_PROMPT_INPUT_RATE)),
+    ids=("no_request_can_reach_the_long_prompt_rate", "the_only_request_is_at_the_long_prompt_rate"),
+)
+async def test_a_passthrough_batch_with_a_deleted_output_file_is_billed_when_its_total_settles_the_cost(
+    requests: int, input_tokens: int, input_rate: float, passthrough_spend: _BatchSpendRecorder
+) -> None:
+    row: Final = _passthrough_row()
+    with respx.mock as transport:
+        _serve_batch(
+            transport,
+            batch=_batch_reporting_usage(requests, input_tokens),
+            output=_file_not_found("file-out"),
+        )
+        await _passthrough_poller(row).check_batch_cost()
+
+    assert len(passthrough_spend.payloads) == 1
+    payload: Final = passthrough_spend.payloads[0]
+    assert payload["response_cost"] == pytest.approx(input_tokens * input_rate + 100 * _OUTPUT_RATE)
+    assert (payload["prompt_tokens"], payload["completion_tokens"]) == (input_tokens, 100)
+    assert payload["hidden_params"]["batch_successful_requests"] == requests
+    assert (row.batch_processed, row.status) == (True, "complete")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("requests", "input_tokens", "model", "reason"),
+    (
+        (2, 300_000, _PASSTHROUGH_MODEL, "above 200000 input tokens"),
+        (2, 410_000, _PASSTHROUGH_MODEL, "above 200000 input tokens"),
+        (1, 5_000, _CACHE_WRITE_MODEL, "cache_creation"),
+    ),
+    ids=("250k_and_50k_would_undercharge", "300k_and_110k_would_overcharge", "cache_writes_are_not_in_the_total"),
+)
+async def test_a_passthrough_batch_with_a_deleted_output_file_is_never_billed_a_guess(
+    requests: int,
+    input_tokens: int,
+    model: str,
+    reason: str,
+    passthrough_spend: _BatchSpendRecorder,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    row: Final = _passthrough_row()
+    worker: Final = _passthrough_poller(row)
+    with respx.mock as transport, caplog.at_level(logging.ERROR, logger="LiteLLM Proxy"):
+        retrieval, _ = _serve_batch(
+            transport,
+            batch=_batch_reporting_usage(requests, input_tokens, model),
+            output=_file_not_found("file-out"),
+        )
+        await worker.check_batch_cost()
+        await worker.check_batch_cost()
+
+    assert passthrough_spend.payloads == ()
+    assert (row.batch_processed, row.status, retrieval.call_count) == (True, "validating", 1)
+    assert "batch_abc" in caplog.text and "finished without a charge" in caplog.text
+    assert reason in caplog.text and str(input_tokens) in caplog.text
+
+
+def _custom_priced_router(model: str, api_key: str = "openai-pass-through", **prices: float) -> litellm.Router:
+    return litellm.Router(
+        model_list=[
+            {
+                "model_name": "custom-priced",
+                "litellm_params": {
+                    "model": f"openai/{model}",
+                    "api_key": api_key,
+                    "api_base": f"{_PASSTHROUGH_BASES['openai']}/v1",
+                    "input_cost_per_token_batches": 1.0,
+                    "output_cost_per_token_batches": 2.0,
+                    **prices,
+                },
+            }
+        ]
+    )
+
+
+@pytest.mark.asyncio
+async def test_a_custom_priced_passthrough_batch_without_usage_stays_open(
+    passthrough_spend: _BatchSpendRecorder,
+) -> None:
+    row: Final = _passthrough_row()
+    with respx.mock as transport:
+        _serve_batch(transport, output=httpx.Response(200, content=_output_file("a-private-model", usage=None)))
+        await _passthrough_poller(row, _custom_priced_router(_PASSTHROUGH_MODEL)).check_batch_cost()
+
+    assert (passthrough_spend.payloads, row.batch_processed) == ((), False)
+
+
+@pytest.mark.asyncio
+async def test_a_passthrough_batch_of_a_model_configured_without_a_price_is_not_taken_as_free(
+    passthrough_spend: _BatchSpendRecorder,
+) -> None:
+    router: Final = litellm.Router(
+        model_list=[{"model_name": "unpriced", "litellm_params": {"model": "openai/an-unpriced-model", "api_key": "k"}}]
+    )
+    row: Final = _passthrough_row()
+    with respx.mock as transport:
+        _serve_batch(transport, output=httpx.Response(200, content=_output_file("an-unpriced-model")))
+        await _passthrough_poller(row, router).check_batch_cost()
+
+    assert (passthrough_spend.payloads, row.batch_processed) == ((), False)
+
+
+@pytest.mark.asyncio
+async def test_a_long_prompt_rate_set_by_a_deployment_also_keeps_a_total_from_being_billed(
+    passthrough_spend: _BatchSpendRecorder,
+) -> None:
+    router: Final = _custom_priced_router("a-private-model", input_cost_per_token_above_200k_tokens_batches=2.0)
+    row: Final = _passthrough_row()
+    with respx.mock as transport:
+        _serve_batch(
+            transport, batch=_batch_reporting_usage(2, 300_000, "a-private-model"), output=_file_not_found("file-out")
+        )
+        await _passthrough_poller(row, router).check_batch_cost()
+
+    assert (passthrough_spend.payloads, row.batch_processed, row.status) == ((), True, "validating")
+
+
+@pytest.mark.asyncio
+async def test_long_and_short_requests_of_a_passthrough_batch_are_each_billed_at_their_own_rate(
+    passthrough_spend: _BatchSpendRecorder,
+) -> None:
+    lines: Final = b"\n".join(
+        json.dumps(
+            {
+                "response": {
+                    "status_code": 200,
+                    "body": {
+                        "model": _PASSTHROUGH_MODEL,
+                        "usage": {"prompt_tokens": tokens, "completion_tokens": 0, "total_tokens": tokens},
+                    },
+                }
+            }
+        ).encode()
+        for tokens in (250_000, 50_000)
+    )
+    with respx.mock as transport:
+        _serve_batch(transport, output=httpx.Response(200, content=lines))
+        await _passthrough_poller(_passthrough_row()).check_batch_cost()
+
+    assert [payload["response_cost"] for payload in passthrough_spend.payloads] == [
+        pytest.approx(250_000 * _LONG_PROMPT_INPUT_RATE + 50_000 * _INPUT_RATE)
+    ]
+
+
+class _HeldCallback(CustomLogger):
+    def __init__(self) -> None:
+        super().__init__()
+        self.reached: Final = asyncio.Event()
+
+    async def async_log_success_event(
+        self, kwargs: dict[str, object], response_obj: object, start_time: datetime, end_time: datetime
+    ) -> None:
+        self.reached.set()
+        await asyncio.Event().wait()
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("passthrough_accounts")
+async def test_a_passthrough_batch_whose_worker_died_before_saving_the_charge_is_billed_by_a_later_poll() -> None:
+    row: Final = _passthrough_row()
+    held: Final = _HeldCallback()
+    recorder: Final = _BatchSpendRecorder()
+    litellm.logging_callback_manager.add_litellm_async_success_callback(held)
+    with respx.mock as transport:
+        _serve_batch(transport)
+        dying: Final = asyncio.create_task(_passthrough_poller(row).check_batch_cost())
+        await asyncio.wait_for(held.reached.wait(), timeout=10)
+        dying.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await dying
+        assert row.batch_processed is False
+
+        litellm.logging_callback_manager.remove_callback_from_list_by_object(
+            litellm._async_success_callback, held, require_self=False
+        )
+        litellm.logging_callback_manager.add_litellm_async_success_callback(recorder)
+        await _passthrough_poller(row).check_batch_cost()
+        assert (row.batch_processed, recorder.payloads) == (False, ())
+
+        after_the_lease: Final = _passthrough_poller(
+            row, clock=lambda: _NOW + PASSTHROUGH_BILLING_LEASE + timedelta(seconds=1)
+        )
+        await after_the_lease.check_batch_cost()
+        await after_the_lease.check_batch_cost()
+
+    assert [payload["response_cost"] for payload in recorder.payloads] == [pytest.approx(_TWO_LINES_COST)]
+    assert (row.batch_processed, row.status) == (True, "complete")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("batch", "stored_status", "warned"),
+    (
+        (_provider_batch_body(output_file_id=None, request_counts={"total": 1, "completed": 0, "failed": 1}), None, False),
+        (_provider_batch_body(status="failed", output_file_id=None, request_counts=None), "failed", False),
+        (_provider_batch_body(status="cancelled", output_file_id=None), "cancelled", False),
+        (_provider_batch_body(), "validating", True),
+    ),
+    ids=("every_line_failed", "failed_validation", "cancelled_unstarted", "output_and_usage_gone"),
+)
+async def test_a_passthrough_batch_with_nothing_to_bill_leaves_the_poll_without_a_charge(
+    batch: dict[str, object],
+    stored_status: str | None,
+    warned: bool,
+    passthrough_spend: _BatchSpendRecorder,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    row: Final = _passthrough_row()
+    listed_batch: Final = row.file_object
+    worker: Final = _passthrough_poller(row)
+    with respx.mock(assert_all_called=False) as transport, caplog.at_level(logging.WARNING, logger="LiteLLM Proxy"):
+        retrieval, _ = _serve_batch(transport, batch=httpx.Response(200, json=batch), output=_file_not_found("file-out"))
+        await worker.check_batch_cost()
+        await worker.check_batch_cost()
+
+    assert retrieval.call_count == 1
+    assert passthrough_spend.payloads == ()
+    assert (row.batch_processed, row.status, row.file_object) == (True, stored_status or batch["status"], listed_batch)
+    assert ("finished without a charge" in caplog.text) is warned
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("status", ("cancelled", "expired"))
+async def test_the_finished_lines_of_a_passthrough_batch_that_ended_early_are_billed(
+    status: str, passthrough_spend: _BatchSpendRecorder
+) -> None:
+    row: Final = _passthrough_row()
+    with respx.mock as transport:
+        _serve_batch(transport, batch=httpx.Response(200, json=_provider_batch_body(status=status)))
+        await _passthrough_poller(row).check_batch_cost()
+
+    assert [payload["response_cost"] for payload in passthrough_spend.payloads] == [pytest.approx(_TWO_LINES_COST)]
+    assert (row.batch_processed, row.status) == (True, status)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("age", "stored_status"),
+    ((timedelta(days=1), "validating"), (GIVE_UP_POLLING_AFTER + timedelta(days=1), "stale_expired")),
+)
+@pytest.mark.parametrize(
+    ("batch", "output"),
+    (
+        (httpx.Response(200, json=_provider_batch_body(status="in_progress")), None),
+        (httpx.Response(404, json={"error": {"message": "No batch"}}), None),
+        (None, httpx.Response(200, content=_output_file("a-model-without-a-price"))),
+    ),
+    ids=("unfinished", "unreadable", "unpriced"),
+)
+async def test_a_passthrough_batch_that_cannot_be_billed_is_polled_until_the_give_up_age(
+    batch: httpx.Response | None,
+    output: httpx.Response | None,
+    age: timedelta,
+    stored_status: str,
+    passthrough_spend: _BatchSpendRecorder,
+) -> None:
+    row: Final = _passthrough_row()
+    row.created_at = _NOW - age
+    with respx.mock(assert_all_called=False) as transport:
+        _serve_batch(transport, batch=batch, output=output)
+        await _passthrough_poller(row).check_batch_cost()
+
+    assert (row.batch_processed, row.status, passthrough_spend.payloads) == (False, stored_status, ())
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("deployment_key", "model", "output", "cost"),
+    (
+        ("openai-pass-through", _PASSTHROUGH_MODEL, None, 200 * 1.0 + 40 * 2.0),
+        ("another-account", _PASSTHROUGH_MODEL, None, _TWO_LINES_COST),
+        (
+            "openai-pass-through",
+            "a-private-model",
+            httpx.Response(200, content=_output_file("a-private-model-2026-01-01")),
+            200 * 1.0 + 40 * 2.0,
+        ),
+        ("openai-pass-through", "a-private-model", _file_not_found("file-out"), 300_000 * 1.0 + 100 * 2.0),
+    ),
+    ids=("same_account", "other_account", "only_the_deployment_has_a_price", "deleted_output"),
+)
+async def test_a_passthrough_batch_is_billed_at_the_custom_rates_of_the_deployment_sharing_its_account(
+    deployment_key: str, model: str, output: httpx.Response | None, cost: float, passthrough_spend: _BatchSpendRecorder
+) -> None:
+    router: Final = _custom_priced_router(model, deployment_key)
+    with respx.mock as transport:
+        _serve_batch(
+            transport,
+            batch=_batch_reporting_usage(2, 300_000, model),
+            output=output or httpx.Response(200, content=_output_file(model)),
+        )
+        await _passthrough_poller(_passthrough_row(), router).check_batch_cost()
+
+    assert [payload["response_cost"] for payload in passthrough_spend.payloads] == [pytest.approx(cost)]

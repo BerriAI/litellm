@@ -73,7 +73,9 @@ from litellm.types.passthrough_endpoints.managed_id_rewriter import (
     ResourceKind,
     SortOrder,
 )
+from litellm.types.utils import LiteLLMBatch
 
+from .llm_provider_handlers.batch_attribution import BatchRegistry, request_tags_from_metadata
 from .managed_id_codec import ManagedIdPayload, decode, is_managed, new_managed_id
 
 if TYPE_CHECKING:
@@ -594,6 +596,18 @@ async def _mint_or_reuse_file(
     return managed_id
 
 
+def _billable_batch(raw_id: str, body: Mapping[str, JsonValue]) -> LiteLLMBatch | None:
+    try:
+        return LiteLLMBatch.model_validate(body)
+    except ValidationError as e:
+        verbose_proxy_logger.error(
+            "managed_id_rewriter: batch %s has a shape litellm cannot read, so its cost will not be tracked: %s",
+            raw_id,
+            e.errors(include_url=False, include_input=False),
+        )
+        return None
+
+
 async def _mint_or_reuse_object(
     raw_id: str,
     provider: str,
@@ -602,6 +616,8 @@ async def _mint_or_reuse_object(
     user_api_key_dict: UserAPIKeyAuth,
     prisma_client: PrismaClient | None,
     is_create_route: bool,
+    managed_files_hook: CustomLogger | None = None,
+    request_metadata: Mapping[str, object] | None = None,
 ) -> str:
     """Return an existing managed object ID (batch/response) or mint + store one."""
     if prisma_client is None:
@@ -680,24 +696,39 @@ async def _mint_or_reuse_object(
         "managed_id_rewriter: minted new managed object id for raw prefix=%s",
         raw_id.split("_", 1)[0],
     )
+    created_batch: Final = (
+        _billable_batch(raw_id, body_snapshot) if is_create_route and file_purpose == "batch" else None
+    )
     try:
-        await _object_table(prisma_client).upsert(
-            where={"unified_object_id": managed_id},
-            data={
-                "create": {
-                    "unified_object_id": managed_id,
-                    "file_object": json.dumps(body_snapshot),
-                    "model_object_id": namespaced_model_object_id,
-                    "file_purpose": file_purpose,
-                    "created_by": resolve_resource_owner_id(user_api_key_dict),
-                    "team_id": user_api_key_dict.team_id,
-                    "updated_by": user_api_key_dict.user_id,
+        if created_batch is not None and isinstance(managed_files_hook, BatchRegistry):
+            await managed_files_hook.store_unified_object_id(
+                unified_object_id=managed_id,
+                file_object=created_batch,
+                litellm_parent_otel_span=None,
+                model_object_id=namespaced_model_object_id,
+                file_purpose="batch",
+                user_api_key_dict=user_api_key_dict,
+                request_tags=request_tags_from_metadata(request_metadata or {}),
+                persist_attribution=True,
+            )
+        else:
+            await _object_table(prisma_client).upsert(
+                where={"unified_object_id": managed_id},
+                data={
+                    "create": {
+                        "unified_object_id": managed_id,
+                        "file_object": json.dumps(body_snapshot),
+                        "model_object_id": namespaced_model_object_id,
+                        "file_purpose": file_purpose,
+                        "created_by": resolve_resource_owner_id(user_api_key_dict),
+                        "team_id": user_api_key_dict.team_id,
+                        "updated_by": user_api_key_dict.user_id,
+                    },
+                    "update": {
+                        "updated_by": user_api_key_dict.user_id,
+                    },
                 },
-                "update": {
-                    "updated_by": user_api_key_dict.user_id,
-                },
-            },
-        )
+            )
     except Exception:
         # A concurrent caller may have inserted the same namespaced row between
         # our dedup lookup and this insert (model_object_id is @unique, so the
@@ -730,10 +761,15 @@ async def rewrite_response_ids(
     user_api_key_dict: UserAPIKeyAuth,
     prisma_client: PrismaClient | None,
     managed_files_hook: CustomLogger | None,
+    request_metadata: Mapping[str, object] | None = None,
 ) -> dict[str, JsonValue]:
     """
     Mint managed IDs for raw provider values listed in
     ``BUILTIN_OUTPUT_ID_FIELD_MAP`` and swap them into *body*.
+
+    A created batch is also recorded with its status, its creator, and the tags
+    in *request_metadata*, so CheckBatchCost bills it once it finishes.  A batch
+    that is only read or cancelled is not: the caller may not have created it.
 
     Returns the same *body* object (unchanged) when no map entry exists for
     this ``(provider, method, route)`` combination.
@@ -811,6 +847,8 @@ async def rewrite_response_ids(
             user_api_key_dict,
             prisma_client,
             is_create_route,
+            managed_files_hook,
+            request_metadata,
         )
         _record(field_name, raw_value, managed_id)
 
