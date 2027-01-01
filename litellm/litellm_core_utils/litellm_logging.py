@@ -2068,9 +2068,13 @@ class Logging(LiteLLMLoggingBaseClass):
 
         checks if web_search_options in kwargs or tools and sets the corresponding attribute in StandardBuiltInToolsParams
         """
+        web_search_options: Final = StandardBuiltInToolCostTracking.get_web_search_options(kwargs or {})
+        file_search: Final = StandardBuiltInToolCostTracking.get_file_search_tool_call(kwargs or {})
+        memory_limit: Final = StandardBuiltInToolCostTracking.get_code_interpreter_memory_limit(kwargs or {})
+        if memory_limit is None:
+            return StandardBuiltInToolsParams(web_search_options=web_search_options, file_search=file_search)
         return StandardBuiltInToolsParams(
-            web_search_options=StandardBuiltInToolCostTracking.get_web_search_options(kwargs or {}),
-            file_search=StandardBuiltInToolCostTracking.get_file_search_tool_call(kwargs or {}),
+            web_search_options=web_search_options, file_search=file_search, code_interpreter_memory_limit=memory_limit
         )
 
     def get_router_model_id(self) -> str | None:

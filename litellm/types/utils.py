@@ -3456,6 +3456,8 @@ class StandardBuiltInToolsParams(TypedDict, total=False):
 
     web_search_options: WebSearchOptions | None
     file_search: FileSearchTool | None
+    code_interpreter_memory_limit: ReadOnly[str]
+    """The container size the request asked for, such as "4g". OpenAI's response leaves the size out."""
 
 
 class StandardLoggingPromptManagementMetadata(TypedDict):

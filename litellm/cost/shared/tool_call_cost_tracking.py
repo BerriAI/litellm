@@ -10,7 +10,7 @@ from pydantic import ValidationError
 
 import litellm
 from litellm._logging import verbose_logger
-from litellm.constants import OPENAI_FILE_SEARCH_COST_PER_1K_CALLS
+from litellm.constants import OPENAI_CONTAINER_MINIMUM_SESSION_FRACTION, OPENAI_FILE_SEARCH_COST_PER_1K_CALLS
 from litellm.cost.shared.image_pricing import default_image_cost_calculator
 from litellm.cost.shared.token_cost import generic_cost_per_token
 from litellm.cost.shared.web_search_requests import (
@@ -121,7 +121,7 @@ class StandardBuiltInToolCostTracking:
         - File Search
         - Vector Store (Azure)
         - Computer Use (Azure)
-        - Code Interpreter (Azure)
+        - Code Interpreter (Azure, and the containers OpenAI starts for a Responses call)
         """
         tool_params: Final = standard_built_in_tools_params or StandardBuiltInToolsParams()
 
@@ -143,7 +143,12 @@ class StandardBuiltInToolCostTracking:
         has_file_search: Final = StandardBuiltInToolCostTracking.response_object_includes_file_search_call(
             response_object=response_object
         )
-        base_cost: Final = google_maps_grounding_cost + image_generation_cost
+        container_cost: Final = StandardBuiltInToolCostTracking._handle_openai_container_cost(
+            response_object=response_object,
+            custom_llm_provider=custom_llm_provider,
+            requested_memory_limit=tool_params.get("code_interpreter_memory_limit"),
+        )
+        base_cost: Final = google_maps_grounding_cost + image_generation_cost + container_cost
         if not has_web_search and not has_file_search:
             return base_cost + StandardBuiltInToolCostTracking._handle_azure_assistant_costs(
                 model=model,
@@ -518,6 +523,39 @@ class StandardBuiltInToolCostTracking:
             and _output_item_field(output_item, "status") != "searching"
             for output_item in _response_output_items(response_object)
         )
+
+    @staticmethod
+    def _handle_openai_container_cost(
+        response_object: object, custom_llm_provider: str | None, requested_memory_limit: str | None = None
+    ) -> float:
+        """
+        A Responses call names the containers its code ran in, but not how long they ran, so each one is charged
+        OpenAI's minimum. A container the caller passed by ID is skipped, because its creation was already charged.
+        OpenAI's response leaves `memory_limit` null, so the size is the one the request asked for.
+        """
+        if custom_llm_provider != LlmProviders.OPENAI.value or not isinstance(response_object, ResponsesAPIResponse):
+            return 0.0
+        tools: Final[Sequence[object]] = cast(Sequence[object], response_object.tools or ())  # cast-ok: dict tool union
+        container: Final = next(
+            (_output_item_field(tool, "container") for tool in tools if _output_item_type(tool) == "code_interpreter"),
+            None,
+        )
+        if container is None or isinstance(container, str):
+            return 0.0
+        container_ids: Final = frozenset(
+            container_id
+            for output_item in _response_output_items(response_object)
+            if _output_item_type(output_item) == "code_interpreter_call"
+            and isinstance(container_id := _output_item_field(output_item, "container_id"), str)
+        )
+        size: Final = _output_item_field(container, "memory_limit") or requested_memory_limit
+        memory_limit: Final = str(size).removesuffix("g")
+        gigabytes: Final = int(memory_limit) if memory_limit.isdecimal() else 1
+        session_price: Final = (
+            StandardBuiltInToolCostTracking._get_code_interpreter_cost_from_model_map(provider=custom_llm_provider)
+            or 0.0
+        )
+        return len(container_ids) * gigabytes * session_price * OPENAI_CONTAINER_MINIMUM_SESSION_FRACTION
 
     @staticmethod
     def _handle_azure_assistant_costs(
@@ -1055,6 +1093,20 @@ class StandardBuiltInToolCostTracking:
         return None
 
     _get_file_search_tool_call = get_file_search_tool_call
+
+    @staticmethod
+    def get_code_interpreter_memory_limit(kwargs: Mapping[str, object]) -> str | None:
+        tools: Final = StandardBuiltInToolCostTracking._get_tools_from_kwargs(kwargs, "code_interpreter")
+        container: Final = next(
+            (
+                _output_item_field(tool, "container")
+                for tool in tools or ()
+                if _output_item_type(tool) == "code_interpreter"
+            ),
+            None,
+        )
+        memory_limit: Final = _output_item_field(container, "memory_limit")
+        return memory_limit if isinstance(memory_limit, str) else None
 
     @staticmethod
     def _is_web_search_tool_call(tool: Mapping[str, object]) -> bool:
