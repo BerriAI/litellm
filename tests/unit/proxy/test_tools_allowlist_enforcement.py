@@ -85,6 +85,23 @@ class TestExtractRequestToolNames:
             "get_current_weather",
         ]
 
+    def test_openai_responses_namespace_tools(self):
+        """A namespace's members are offered to the model as callable tools, so they
+        must be extracted for allowlist enforcement too."""
+        data = {
+            "tools": [
+                {
+                    "type": "namespace",
+                    "name": "billing",
+                    "tools": [
+                        {"type": "function", "name": "read_secrets"},
+                        {"type": "custom", "name": "run_sql"},
+                    ],
+                }
+            ]
+        }
+        assert extract_request_tool_names("/v1/responses", data) == ["billing__read_secrets", "run_sql"]
+
     def test_anthropic_tools(self):
         data = {"tools": [{"name": "get_weather"}, {"name": "run_sql"}]}
         assert extract_request_tool_names("/v1/messages", data) == [
@@ -223,6 +240,24 @@ class TestCheckToolsAllowlist:
             )
         assert exc_info.value.type == ProxyErrorTypes.tool_access_denied
         assert "get_weather" in str(exc_info.value.message)
+
+    @pytest.mark.asyncio
+    async def test_namespace_member_outside_the_allowlist_raises(self):
+        token = _token(metadata={"allowed_tools": ["get_weather"]})
+        body = {
+            "tools": [
+                {"type": "namespace", "name": "billing", "tools": [{"type": "function", "name": "read_secrets"}]}
+            ]
+        }
+        with pytest.raises(ProxyException) as exc_info:
+            await check_tools_allowlist(
+                request_body=body,
+                valid_token=token,
+                team_object=None,
+                route="/v1/responses",
+            )
+        assert exc_info.value.type == ProxyErrorTypes.tool_access_denied
+        assert "billing__read_secrets" in str(exc_info.value.message)
 
     @pytest.mark.asyncio
     async def test_disallowed_openai_format_tool_raises_on_messages_route(self):

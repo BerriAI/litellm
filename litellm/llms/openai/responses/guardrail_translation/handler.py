@@ -1655,6 +1655,21 @@ async def rewrite_buffered_responses_stream(
     return tuple(events)
 
 
+def _namespace_member_chat_names(namespace_tool: Mapping[str, object]) -> tuple[str, ...]:
+    """The callable names the Responses-to-Chat bridge builds for a namespace tool, read from the
+    bridge itself so the allowlist cannot drift from what the model is offered."""
+    forms: Final = LiteLLMCompletionResponsesConfig.responses_tools_to_chat_forms(
+        (namespace_tool,),  # pyright: ignore[reportUnknownArgumentType]  # untyped tool body
+        qualified_member_name,
+    )
+    names: Final[list[str]] = []  # mutable-ok: the callable names the bridge builds
+    for form in forms:
+        for chat_tool in form.chat_tools:
+            if (function := chat_tool.get("function")) is not None:  # pyright: ignore[reportUnknownMemberType]  # chat tool union
+                names.append(str(function.get("name") or ""))  # pyright: ignore[reportUnknownMemberType]  # chat tool union
+    return tuple(names)
+
+
 class OpenAIResponsesHandler(BaseTranslation):
     """
     Handler for processing OpenAI Responses API with guardrails.
@@ -1931,6 +1946,8 @@ class OpenAIResponsesHandler(BaseTranslation):
                 names.append(str(tool["name"]))
             elif tool.get("type") == "mcp" and tool.get("server_label"):
                 names.append(str(tool["server_label"]))
+            elif "type" in tool and tool["type"] == "namespace":
+                names.extend(_namespace_member_chat_names(tool))  # pyright: ignore[reportUnknownArgumentType]  # untyped tool body
         return names
 
     def _apply_guardrailed_tools_to_data(
