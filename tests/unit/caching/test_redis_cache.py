@@ -264,6 +264,40 @@ async def test_async_lpop_pipeline_empty_list(monkeypatch, redis_no_ping):
     mock_redis_instance.pipeline.assert_not_called()
 
 
+@pytest.mark.asyncio
+async def test_pipeline_lpop_helper_decodes_scalar_reply_when_count_is_none(monkeypatch, redis_no_ping):
+    monkeypatch.setenv("REDIS_HOST", "https://my-test-host")
+    redis_cache = RedisCache()
+    redis_cache.redis_version = "7.2.0"
+
+    pipe = MagicMock()
+    pipe.execute = AsyncMock(return_value=[b"msg1", "msg2", None])
+
+    result = await redis_cache._pipeline_lpop_helper(
+        pipe,
+        [
+            {"key": "q1", "count": None},
+            {"key": "q2", "count": None},
+            {"key": "q3", "count": None},
+        ],
+    )
+
+    assert result == [["msg1"], ["msg2"], None]
+
+
+@pytest.mark.asyncio
+async def test_pipeline_lpop_helper_raises_per_command_error_on_redis_lt_7(monkeypatch, redis_no_ping):
+    monkeypatch.setenv("REDIS_HOST", "https://my-test-host")
+    redis_cache = RedisCache()
+    redis_cache.redis_version = "6.2.0"
+
+    pipe = MagicMock()
+    pipe.execute = AsyncMock(return_value=[RuntimeError("WRONGTYPE Operation against a key holding the wrong kind")])
+
+    with pytest.raises(RuntimeError, match="WRONGTYPE"):
+        await redis_cache._pipeline_lpop_helper(pipe, [{"key": "q1", "count": 1}])
+
+
 # LIT-3374: the namespace must be applied uniformly across every key-taking
 # Redis operation, not just get/set/increment. Before the fix these paths wrote
 # or read raw keys, so with a namespace configured the prefixed keys other
