@@ -4537,10 +4537,19 @@ def test_get_keepalive_seconds_from_request():
     result = LiteLLMProxyRequestSetup._get_keepalive_seconds_from_request({"x-litellm-keepalive-seconds": "1.5"})
     assert result == 1.5
 
-    # Header present with invalid value raises ValueError, matching the other
-    # x-litellm-* numeric header helpers (_get_timeout_from_request, etc.)
-    with pytest.raises(ValueError, match="could not convert string to float: 'not-a-number"):
-        LiteLLMProxyRequestSetup._get_keepalive_seconds_from_request({"x-litellm-keepalive-seconds": "not-a-number"})
+
+@pytest.mark.parametrize("header_name", ["x-litellm-timeout", "x-litellm-stream-timeout", "x-litellm-keepalive-seconds"])
+@pytest.mark.parametrize("header_value", ["abc", "", "1,5", "nan", "inf", "-inf", "1e309"])
+def test_non_finite_timeout_header_is_a_400_naming_the_header(header_name: str, header_value: str):
+    with pytest.raises(HTTPException) as rejected:
+        LiteLLMProxyRequestSetup.add_litellm_data_for_backend_llm_call(
+            headers={header_name: header_value},
+            request_data={},
+            user_api_key_dict=UserAPIKeyAuth(),
+        )
+
+    assert rejected.value.status_code == 400
+    assert rejected.value.detail == f"Invalid {header_name} header: {header_value!r}. Expected a finite number."
 
 
 def test_add_litellm_data_for_backend_llm_call_merges_keepalive_seconds_header():

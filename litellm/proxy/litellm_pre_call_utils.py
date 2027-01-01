@@ -3,6 +3,7 @@ import copy
 import hashlib
 import itertools
 import json
+import math
 import os
 import re
 import secrets
@@ -2700,6 +2701,14 @@ def _signed_in_without_a_key(caller: UserAPIKeyAuth) -> bool:
     return caller.jwt_claims is not None or caller.authenticated_by_custom_auth or caller.via_trusted_header
 
 
+def _finite_float(value: str) -> float | None:
+    try:
+        parsed: Final = float(value)
+    except ValueError:
+        return None
+    return parsed if math.isfinite(parsed) else None
+
+
 class LiteLLMProxyRequestSetup:
     @staticmethod
     def get_tenant_logging_metadata(user_api_key_dict: UserAPIKeyAuth) -> TenantLoggingMetadata:
@@ -2728,20 +2737,14 @@ class LiteLLMProxyRequestSetup:
         });
         ```
         """
-        timeout_header: Final = headers.get("x-litellm-timeout", None)
-        if timeout_header is not None:
-            return float(timeout_header)
-        return None
+        return LiteLLMProxyRequestSetup._get_float_header(headers, "x-litellm-timeout")
 
     @staticmethod
     def _get_stream_timeout_from_request(headers: Mapping[str, str]) -> float | None:
         """
         Get the `stream_timeout` from the request headers.
         """
-        stream_timeout_header: Final = headers.get("x-litellm-stream-timeout", None)
-        if stream_timeout_header is not None:
-            return float(stream_timeout_header)
-        return None
+        return LiteLLMProxyRequestSetup._get_float_header(headers, "x-litellm-stream-timeout")
 
     @staticmethod
     def _get_keepalive_seconds_from_request(headers: Mapping[str, str]) -> float | None:
@@ -2751,10 +2754,20 @@ class LiteLLMProxyRequestSetup:
         fields. Subject to the same deployment-level allow_client_keepalive_override
         gate as the request body field: see _resolve_keepalive_seconds.
         """
-        keepalive_seconds_header: Final = headers.get("x-litellm-keepalive-seconds", None)
-        if keepalive_seconds_header is not None:
-            return float(keepalive_seconds_header)
-        return None
+        return LiteLLMProxyRequestSetup._get_float_header(headers, "x-litellm-keepalive-seconds")
+
+    @staticmethod
+    def _get_float_header(headers: Mapping[str, str], header_name: str) -> float | None:
+        header_value: Final = headers.get(header_name, None)
+        if header_value is None:
+            return None
+        parsed: Final = _finite_float(header_value)
+        if parsed is None:
+            raise HTTPException(
+                status_code=400,
+                detail=f"Invalid {header_name} header: {header_value!r}. Expected a finite number.",
+            )
+        return parsed
 
     @staticmethod
     def _get_num_retries_from_request(headers: Mapping[str, str]) -> int | None:
