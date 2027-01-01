@@ -4592,13 +4592,17 @@ def _bridge_params_with_chat_names_for_converse_fields(
     mapped_params: dict[str, object],  # mutable-ok: completion's optional_params, which the Responses bridge takes
     chat_params: Mapping[str, object],
     dropped_params: Collection[str],
+    responses_only_params: Collection[str],
 ) -> dict[str, object]:  # mutable-ok: completion's optional_params, which the Responses bridge takes
-    restored: Final = {
-        chat_param: chat_params[chat_param]
+    converse_mapped: Final = tuple(
+        chat_param
         for chat_param, converse_field in _CONVERSE_FIELD_BY_CHAT_PARAM.items()
         if converse_field in mapped_params
-        and chat_param not in dropped_params
-        and chat_params.get(chat_param) is not None
+    )
+    restored: Final = {
+        chat_param: chat_params[chat_param]
+        for chat_param in (*converse_mapped, *responses_only_params)
+        if chat_param not in dropped_params and chat_params.get(chat_param) is not None
     }
     resolved_tier: Final = as_str_mapping(mapped_params.get("serviceTier"))
     return {
@@ -4650,12 +4654,14 @@ def _responses_bridge_optional_params(
     reached_api_base: str | None,
     deployment_model_info: Mapping[str, object] | None,
     drop_params: bool,
+    responses_only_sampling_params: Collection[str],
 ) -> dict[str, object]:  # mutable-ok: completion's optional_params, which the Responses bridge takes
     bridge_params: Final = (
         _bridge_params_with_chat_names_for_converse_fields(
             mapped_params,
             chat_params,
             drop_policy(routing_kwargs).additional_drop_params,
+            responses_only_sampling_params,
         )
         if custom_llm_provider == "bedrock"
         else mapped_params
@@ -5094,6 +5100,7 @@ def _responses_bridge_request_params(
     drop_params: bool,
     streams_upstream: bool | None,
     routing_kwargs: Mapping[str, object],
+    responses_only_sampling_params: Collection[str],
 ) -> _ResponsesBridgeParams | None:
     bridges_bedrock: Final = _bridges_bedrock_to_responses(
         custom_llm_provider, model, request_params, routing_kwargs.get("additional_drop_params"), deployment_model_info
@@ -5131,6 +5138,7 @@ def _responses_bridge_request_params(
             reached_api_base=reached_api_base,
             deployment_model_info=deployment_model_info,
             drop_params=drop_params,
+            responses_only_sampling_params=responses_only_sampling_params,
         ),
         litellm_params=bridge_litellm_params,
         bridges_bedrock=bridges_bedrock,
@@ -5749,6 +5757,11 @@ def completion(
         bridges_to_responses_api: Final = (
             responses_api_model_info.get("mode") == "responses" and may_bridge_to_responses_api
         )
+        responses_only_sampling_params: Final = (
+            litellm.AmazonConverseConfig.sampling_params_only_converse_rejects(model, deployment_base_model)
+            if bridges_to_responses_api and custom_llm_provider == "bedrock"
+            else ()
+        )
         allowed_openai_params: Final[list[str] | None] = (
             [
                 *allowed_openai_param_names(kwargs.get("allowed_openai_params")),
@@ -5844,7 +5857,11 @@ def completion(
         chat_route: Final = _completion_route(model, custom_llm_provider, kwargs.get("text_completion") is True)
         call_params: Final = _with_config_defaults(
             chat_route,
-            {**optional_param_args, "reasoning_effort": provider_reasoning_effort},
+            {
+                **optional_param_args,
+                "reasoning_effort": provider_reasoning_effort,
+                **dict.fromkeys(responses_only_sampling_params),
+            },
             azure_detection_model=_azure_detection_model,
             model=model,
             custom_llm_provider=custom_llm_provider,
@@ -6179,6 +6196,7 @@ def completion(
             drop_params=drop_unsupported_reasoning,
             streams_upstream=dispatch_stream,
             routing_kwargs=routing_kwargs,
+            responses_only_sampling_params=responses_only_sampling_params,
         )
         if responses_bridge_params is not None:
             from litellm.completion_extras import responses_api_bridge

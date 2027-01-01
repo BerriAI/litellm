@@ -1317,7 +1317,11 @@ class PreRouter:
     # -- tier litellm_params ---------------------------------------------------------------------
 
     def _tier_params_the_target_accepts(
-        self, model: str, tier_params: Mapping[str, object], request_kwargs: Mapping[str, object]
+        self,
+        model: str,
+        tier_params: Mapping[str, object],
+        request_kwargs: Mapping[str, object],
+        responses_call: bool,
     ) -> Mapping[str, object]:
         from litellm.router_rust.invoke.shaping import deployment_accepts_param
 
@@ -1330,7 +1334,9 @@ class PreRouter:
             param
             for param in candidates
             if not any(
-                deployment_accepts_param(deployment, model, param, tier_params.get(param), self._host)
+                deployment_accepts_param(
+                    deployment, model, param, tier_params.get(param), self._host, responses_call=responses_call
+                )
                 for deployment in deployments
             )
         )
@@ -1354,7 +1360,9 @@ class PreRouter:
         if not tier_litellm_params:
             return
         reject_api_key_secret_reference(tier_litellm_params)
-        accepted: Final = self._tier_params_the_target_accepts(model, tier_litellm_params, request_kwargs)
+        accepted: Final = self._tier_params_the_target_accepts(
+            model, tier_litellm_params, request_kwargs, responses_call
+        )
         surface: Final = _tier_ceiling_under_the_surface_name(accepted, responses_call=responses_call)
         _drop_client_carriers_a_tier_pin_supersedes(request_kwargs, surface)
         request_kwargs.update(surface)

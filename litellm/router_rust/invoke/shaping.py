@@ -343,7 +343,12 @@ def _deployment_base_model(deployment: Mapping[str, object], params: Mapping[str
 
 
 def _deployment_supports_param(
-    deployment: Mapping[str, object], group: str, param: str, value: object, host: "PythonHost"
+    deployment: Mapping[str, object],
+    group: str,
+    param: str,
+    value: object,
+    host: "PythonHost",
+    responses_call: bool = False,
 ) -> bool:
     params: Final = as_dict(deployment.get("litellm_params"))
     if not params:
@@ -355,6 +360,8 @@ def _deployment_supports_param(
             model=model,
             custom_llm_provider=custom_llm_provider,
             base_model=base_model,
+            deployment_model_info=as_dict(deployment.get("model_info")),
+            responses_call=responses_call,
         )
         if supported is not None and param not in supported:
             return False
@@ -394,7 +401,12 @@ def _deployment_refuses_reasoning_effort(
 
 
 def deployment_accepts_param(
-    deployment: Mapping[str, object], group: str, param: str, value: object, host: "PythonHost"
+    deployment: Mapping[str, object],
+    group: str,
+    param: str,
+    value: object,
+    host: "PythonHost",
+    responses_call: bool = False,
 ) -> bool:
     params: Final = as_dict(deployment.get("litellm_params"))
     if not params:
@@ -406,7 +418,7 @@ def deployment_accepts_param(
         str(params.get("model") or ""), provider_param if isinstance(provider_param, str) else None
     ):
         return True
-    return _deployment_supports_param(deployment, group, param, value, host)
+    return _deployment_supports_param(deployment, group, param, value, host, responses_call)
 
 
 def drop_unsupported_classifier_reasoning_effort(
