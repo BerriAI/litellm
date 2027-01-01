@@ -568,7 +568,123 @@ def test_get_supported_openai_params():
     from litellm import get_supported_openai_params
 
     response = get_supported_openai_params(model="my-custom-llm/my-fake-model")
-    assert response is not None
+    assert response == my_custom_llm.get_supported_openai_params(model="my-fake-model")
+
+
+class DeclaredParamsCustomLLM(CustomLLM):
+    def __init__(self, declared_params):
+        super().__init__()
+        self.declared_params = declared_params
+        self.seen_optional_params = {}
+        self.seen_models = []
+
+    def get_supported_openai_params(self, model: str):
+        self.seen_models.append(model)
+        return self.declared_params
+
+    def completion(self, *args, **kwargs) -> ModelResponse:
+        self.seen_optional_params = dict(kwargs["optional_params"])
+        return ModelResponse(
+            choices=[{"message": {"role": "assistant", "content": "Hi!"}, "finish_reason": "stop", "index": 0}],
+            model="my-fake-model",
+        )
+
+
+def _register_declared_params_handler(monkeypatch, handler):
+    monkeypatch.setattr(
+        litellm, "custom_provider_map", [{"provider": "declared-params-llm", "custom_handler": handler}]
+    )
+    monkeypatch.setattr(litellm, "_custom_providers", list(litellm._custom_providers))
+    monkeypatch.setattr(litellm, "provider_list", list(litellm.provider_list))
+
+
+def test_declared_params_reach_the_custom_handler(monkeypatch):
+    handler = DeclaredParamsCustomLLM(["temperature", "thinking", "output_config"])
+    _register_declared_params_handler(monkeypatch, handler)
+
+    assert litellm.get_supported_openai_params(model="declared-params-llm/my-fake-model") == [
+        "temperature",
+        "thinking",
+        "output_config",
+    ]
+    assert handler.seen_models == ["my-fake-model"]
+
+    resp = completion(
+        model="declared-params-llm/my-fake-model",
+        messages=[{"role": "user", "content": "Hello world!"}],
+        temperature=0.2,
+        thinking={"type": "adaptive"},
+        output_config={"effort": "high"},
+    )
+
+    assert resp.choices[0].message.content == "Hi!"
+    assert handler.seen_optional_params == {
+        "temperature": 0.2,
+        "thinking": {"type": "adaptive"},
+        "output_config": {"effort": "high"},
+    }
+
+
+def test_undeclared_params_are_rejected_for_a_declaring_handler(monkeypatch):
+    handler = DeclaredParamsCustomLLM(["thinking"])
+    _register_declared_params_handler(monkeypatch, handler)
+
+    with pytest.raises(litellm.UnsupportedParamsError, match="temperature"):
+        completion(
+            model="declared-params-llm/my-fake-model",
+            messages=[{"role": "user", "content": "Hello world!"}],
+            temperature=0.2,
+        )
+
+
+def test_empty_declared_params_support_no_optional_params(monkeypatch):
+    handler = DeclaredParamsCustomLLM([])
+    _register_declared_params_handler(monkeypatch, handler)
+
+    assert litellm.get_supported_openai_params(model="declared-params-llm/my-fake-model") == []
+    with pytest.raises(litellm.UnsupportedParamsError, match="temperature"):
+        completion(
+            model="declared-params-llm/my-fake-model",
+            messages=[{"role": "user", "content": "Hello world!"}],
+            temperature=0.2,
+        )
+
+
+def test_handler_without_declared_params_keeps_openai_like_defaults(monkeypatch):
+    handler = DeclaredParamsCustomLLM(None)
+    _register_declared_params_handler(monkeypatch, handler)
+
+    supported = litellm.get_supported_openai_params(model="declared-params-llm/my-fake-model")
+    assert supported is not None
+    assert "temperature" in supported
+    assert "thinking" not in supported
+
+    resp = completion(
+        model="declared-params-llm/my-fake-model",
+        messages=[{"role": "user", "content": "Hello world!"}],
+        temperature=0.2,
+    )
+    assert resp.choices[0].message.content == "Hi!"
+    assert handler.seen_optional_params == {"temperature": 0.2}
+
+    with pytest.raises(litellm.UnsupportedParamsError, match="thinking"):
+        completion(
+            model="declared-params-llm/my-fake-model",
+            messages=[{"role": "user", "content": "Hello world!"}],
+            thinking={"type": "adaptive"},
+        )
+
+
+def test_declared_params_can_vary_by_model(monkeypatch):
+    class PerModelCustomLLM(DeclaredParamsCustomLLM):
+        def get_supported_openai_params(self, model: str):
+            return ["thinking"] if model == "thinking-model" else ["temperature"]
+
+    handler = PerModelCustomLLM(None)
+    _register_declared_params_handler(monkeypatch, handler)
+
+    assert litellm.get_supported_openai_params(model="declared-params-llm/thinking-model") == ["thinking"]
+    assert litellm.get_supported_openai_params(model="declared-params-llm/plain-model") == ["temperature"]
 
 
 def test_simple_embedding():
