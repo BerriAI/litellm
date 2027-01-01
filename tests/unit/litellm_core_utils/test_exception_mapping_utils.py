@@ -3751,6 +3751,31 @@ def test_exceptions_base_class():
     assert e.type == "throttling_error"
 
 
+@pytest.mark.parametrize("provider", ["databricks", "predibase", "watsonx"])
+@pytest.mark.parametrize("status_code", [400, 429])
+def test_openai_like_token_quota_reached_maps_to_rate_limit_error(provider: str, status_code: int) -> None:
+    request: Final = httpx.Request("POST", "https://provider.example/v1/chat/completions")
+    response: Final = httpx.Response(status_code, request=request)
+    original: Final = OpenAIError(
+        status_code=status_code,
+        message="token_quota_reached for workspace",
+        request=request,
+        response=response,
+    )
+
+    with pytest.raises(litellm.RateLimitError) as caught:
+        exception_type(
+            model="test-model",
+            original_exception=original,
+            custom_llm_provider=provider,
+            completion_kwargs={},
+            extra_kwargs={},
+        )
+
+    assert f"{provider.capitalize()}Exception: Rate Limit Error - token_quota_reached" in str(caught.value)
+    assert "Errror" not in str(caught.value)
+
+
 def test_fireworks_ai_exception_mapping():
     """
     Comprehensive test for Fireworks AI exception mapping, including:
