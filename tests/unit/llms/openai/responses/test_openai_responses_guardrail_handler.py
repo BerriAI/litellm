@@ -961,6 +961,82 @@ async def test_two_resent_searches_with_the_same_text_keep_their_own_items_throu
 
     assert data["input"] == original["input"]
 
+
+class AnswerRewritingStructuredGuardrail(CustomGuardrail):
+    async def apply_guardrail(
+        self,
+        inputs: GenericGuardrailAPIInputs,
+        request_data: dict[str, object],
+        input_type: Literal["request", "response"],
+        logging_obj: LiteLLMLoggingObj | None = None,
+    ) -> GenericGuardrailAPIInputs:
+        return {
+            **inputs,
+            "structured_messages": json.loads(
+                json.dumps(inputs.get("structured_messages") or []).replace("Plums grow here.", "[ANSWER]")
+            ),
+        }
+
+
+def _output_texts(items: list[Mapping[str, object]]) -> list[str]:
+    return [
+        part["text"]
+        for item in items
+        for part in (item.get("content") if isinstance(item.get("content"), list) else [])
+        if isinstance(part, dict) and isinstance(part.get("text"), str)
+    ]
+
+
+def _hosted_queries(items: list[Mapping[str, object]]) -> list[object]:
+    prefix: Final = "Hosted web search: "
+    return [
+        json.loads(text.removeprefix(prefix)).get("action", {}).get("query")
+        for text in _output_texts(items)
+        if text.startswith(prefix)
+    ]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("guardrail", "expected_query"),
+    [
+        (StructuredRowMaskingGuardrail(guardrail_name="rows"), "[MASKED] tree"),
+        (AnswerRewritingStructuredGuardrail(guardrail_name="answer"), "persimmon tree"),
+    ],
+    ids=["search-masked", "answer-only-changed"],
+)
+async def test_a_structured_rewrite_of_a_merged_row_keeps_the_search_as_one_hosted_search_text(
+    guardrail: CustomGuardrail, expected_query: str
+) -> None:
+    data: Final = {
+        "model": "gpt-6.3-astra",
+        "input": [
+            {"role": "user", "content": "Find fruit."},
+            copy.deepcopy(_PLUM_ANSWER),
+            {"type": "web_search_call", "id": "ws_9", "status": "completed", "action": {"type": "search", "query": "persimmon tree"}},
+            {"role": "user", "content": "And now?"},
+        ],
+    }
+
+    await OpenAIResponsesHandler().process_input_messages(data, guardrail)
+
+    assert _hosted_queries(data["input"]) == [expected_query]
+    assert expected_query not in _output_texts(data["input"])
+
+
+@pytest.mark.asyncio
+async def test_a_user_message_that_reads_like_a_hosted_search_is_never_taken_for_the_search() -> None:
+    search: Final = {"type": "web_search_call", "id": "ws_1", "status": "completed", "action": {"type": "search", "query": "plum tree"}}
+    hosted: Final = OpenAIResponsesHandler().get_structured_messages({"input": [search]})[0]["content"]
+    data: Final = {"model": "gpt-6.3-astra", "input": [{"role": "user", "content": hosted}, copy.deepcopy(search)]}
+    guardrail: Final = StructuredInputsRecordingGuardrail(guardrail_name="recorder")
+
+    await OpenAIResponsesHandler().process_input_messages(data, guardrail)
+
+    seen: Final = guardrail.seen[0]
+    assert seen["structured_messages"][0]["content"] == hosted
+    assert [text for row in seen["structured_messages"] for text in _row_texts(row)] == seen["texts"]
+
 class EmptyTextDroppingGuardrail(CustomGuardrail):
     async def apply_guardrail(
         self,
