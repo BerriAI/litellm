@@ -1014,9 +1014,7 @@ const TeamInfoView: React.FC<TeamInfoProps> = ({
       }
 
       console.error("Error updating team member:", error);
-      throw error?.raw?.detail?.includes("Assigning team admins is a premium feature")
-        ? new Error(errMsg)
-        : error;
+      throw error?.raw?.detail?.includes("Assigning team admins is a premium feature") ? new Error(errMsg) : error;
     }
   };
 

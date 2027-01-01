@@ -521,12 +521,13 @@ describe("EditMembership submit payload", () => {
         },
       ],
     };
-    renderEdit(modelBudgetConfig, {
+    const memberWithNegativeCap = {
       user_id: "u1",
       user_email: "a@b.com",
       role: "user",
       model_max_budget: { "gpt-4o": { budget_limit: -5 } },
-    });
+    };
+    renderEdit(modelBudgetConfig, memberWithNegativeCap);
 
     save();
 

@@ -2881,8 +2881,7 @@ export const teamMemberUpdateCall = async (
         console.warn("Failed to parse error body as JSON:", errorText);
       }
 
-      const detailMessage =
-        typeof parsedError?.detail === "string" ? parsedError.detail : parsedError?.detail?.error;
+      const detailMessage = typeof parsedError?.detail === "string" ? parsedError.detail : parsedError?.detail?.error;
       const rawMessage = detailMessage || parsedError?.error?.message || "Failed to update team member";
       const err = new Error(rawMessage);
       (err as any).raw = parsedError;

@@ -167,10 +167,7 @@ export default function BulkAddMembersDialog({
   });
 
   const textValue = useWatch({ control: form.control, name: "text" }) ?? "";
-  const { emails, skipped } = useMemo(
-    () => parseMemberList(textValue, existingEmails),
-    [textValue, existingEmails],
-  );
+  const { emails, skipped } = useMemo(() => parseMemberList(textValue, existingEmails), [textValue, existingEmails]);
   const roleLabels = {
     user: t("teams.bulkAddMembers.roles.user"),
     admin: t("teams.bulkAddMembers.roles.admin"),
@@ -269,11 +266,7 @@ export default function BulkAddMembersDialog({
             />
           </Field>
           <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
-            <FormField
-              control={form.control}
-              name="role"
-              label={t("teams.bulkAddMembers.fields.role.label")}
-            >
+            <FormField control={form.control} name="role" label={t("teams.bulkAddMembers.fields.role.label")}>
               {({ ref, value, onChange, onBlur, id, ...rest }) => (
                 <Select
                   items={roleLabels}

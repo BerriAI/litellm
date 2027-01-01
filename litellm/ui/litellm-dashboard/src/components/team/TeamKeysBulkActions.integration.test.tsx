@@ -118,7 +118,9 @@ describe("Team keys bulk actions", () => {
     const apply = within(dialog).getByRole("button", { name: "Apply to 2 keys" });
     expect(apply).toBeEnabled();
     await user.click(apply);
-    expect(await within(dialog).findByText("Enter a duration such as 30s, 15m, 12h, 14d, 2w or 1mo.")).toBeInTheDocument();
+    expect(
+      await within(dialog).findByText("Enter a duration such as 30s, 15m, 12h, 14d, 2w or 1mo."),
+    ).toBeInTheDocument();
     expect(api.posts).not.toHaveBeenCalled();
 
     fireEvent.change(within(dialog).getByRole("textbox", { name: "Expires in" }), { target: { value: "14d" } });

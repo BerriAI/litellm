@@ -286,14 +286,7 @@ interface TeamKeysBulkDialogProps {
   onConfirm: (fields: TeamKeyUpdateFields | null) => Promise<void>;
 }
 
-function TeamKeysBulkDialog({
-  action,
-  targets,
-  failures,
-  pending,
-  onCancel,
-  onConfirm,
-}: TeamKeysBulkDialogProps) {
+function TeamKeysBulkDialog({ action, targets, failures, pending, onCancel, onConfirm }: TeamKeysBulkDialogProps) {
   const { t } = useTranslation();
   const schema = useMemo(() => buildTeamKeysBulkEditSchema(action, t), [action, t]);
   const form = useZodForm(schema, {
@@ -365,11 +358,7 @@ function TeamKeysBulkDialog({
             )}
             {action === "rateLimits" && (
               <>
-                <FormField
-                  control={form.control}
-                  name="tpm"
-                  label={t("teams.virtualKeysTable.bulkActions.fields.tpm")}
-                >
+                <FormField control={form.control} name="tpm" label={t("teams.virtualKeysTable.bulkActions.fields.tpm")}>
                   {({ ref, value, onChange, onBlur, id, ...rest }) => (
                     <Input
                       ref={ref}

@@ -203,11 +203,7 @@ export default function BulkGenerateKeysDialog({
                 />
               )}
             </FormField>
-            <FormField
-              control={form.control}
-              name="tpmLimit"
-              label={t("teams.bulkGenerateKeys.fields.tpmLimit.label")}
-            >
+            <FormField control={form.control} name="tpmLimit" label={t("teams.bulkGenerateKeys.fields.tpmLimit.label")}>
               {({ ref, value, onChange, onBlur, id, ...rest }) => (
                 <Input
                   ref={ref}
@@ -221,11 +217,7 @@ export default function BulkGenerateKeysDialog({
                 />
               )}
             </FormField>
-            <FormField
-              control={form.control}
-              name="rpmLimit"
-              label={t("teams.bulkGenerateKeys.fields.rpmLimit.label")}
-            >
+            <FormField control={form.control} name="rpmLimit" label={t("teams.bulkGenerateKeys.fields.rpmLimit.label")}>
               {({ ref, value, onChange, onBlur, id, ...rest }) => (
                 <Input
                   ref={ref}
@@ -311,9 +303,7 @@ export default function BulkGenerateKeysDialog({
                         <TableCell title={created.email_not_sent_reason ?? undefined}>
                           {t(EMAIL_STATUS_KEYS[created.email_status])}
                           {created.email_not_sent_reason && (
-                            <span className="block text-xs text-muted-foreground">
-                              {created.email_not_sent_reason}
-                            </span>
+                            <span className="block text-xs text-muted-foreground">{created.email_not_sent_reason}</span>
                           )}
                         </TableCell>
                         <TableCell>

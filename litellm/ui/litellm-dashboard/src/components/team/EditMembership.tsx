@@ -198,8 +198,7 @@ const MemberModal = <T extends BaseMember>({
 
   const dialogTitle =
     config.title || (mode === "add" ? t("teams.editMembership.addTitle") : t("teams.editMembership.editTitle"));
-  const submitLabel =
-    mode === "add" ? t("teams.editMembership.submit.add") : t("teams.editMembership.submit.save");
+  const submitLabel = mode === "add" ? t("teams.editMembership.submit.add") : t("teams.editMembership.submit.save");
   const submittingLabel =
     mode === "add" ? t("teams.editMembership.submit.adding") : t("teams.editMembership.submit.saving");
 
