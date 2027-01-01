@@ -1258,8 +1258,15 @@ def test_azure_moves_a_strict_described_ref_under_any_of(config: AzureOpenAIConf
         ("DeepSeek-V3.2", {}, {"$ref": "#/$defs/Address", "description": "Head office"}),
         ("my-deployment", {}, {"$ref": "#/$defs/Address", "description": "Head office"}),
         ("gpt-4o", {"base_model": "DeepSeek-V3.2"}, {"$ref": "#/$defs/Address", "description": "Head office"}),
+        ("gpt-4o", {"base_model": "azure/o3-mini"}, {"$ref": "#/$defs/Address", "description": "Head office"}),
     ],
-    ids=("base-model-names-openai", "other-model", "unknown-deployment", "base-model-names-other-model"),
+    ids=(
+        "base-model-names-openai",
+        "other-model",
+        "unknown-deployment",
+        "base-model-names-other-model",
+        "base-model-names-o-series",
+    ),
 )
 def test_azure_moves_a_strict_described_ref_only_for_a_deployment_known_to_serve_an_openai_model(
     model: str, litellm_params: dict[str, object], expected: dict[str, object]

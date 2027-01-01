@@ -56,20 +56,22 @@ else:
 
 _NO_TOOLS_UPDATE: Final[Mapping[str, object]] = MappingProxyType({})
 _NO_RESPONSE_FORMAT_UPDATE: Final[Mapping[str, object]] = MappingProxyType({})
+_O_SERIES_MODEL_NAMES: Final = ("o1", "o3", "o4")
 
 
 def azure_strict_response_format_update(
     model: str, optional_params: Mapping[str, object], litellm_params: Mapping[str, object]
 ) -> Mapping[str, object]:
     """
-    Only a deployment whose base_model, or else its name, is an OpenAI model gets the rewrite,
-    since the other models Azure serves may read the schema differently.
+    Only a deployment whose base_model, or else its name, is an OpenAI model outside the o-series gets the
+    rewrite, since the o-series and the other models Azure serves may read the schema differently.
     """
     base_model: Final = litellm_params.get("base_model")
     served_model: Final = base_model if isinstance(base_model, str) and base_model else model
-    return (
-        strict_response_format_update(optional_params) if is_openai_model(served_model) else _NO_RESPONSE_FORMAT_UPDATE
+    is_rewritten: Final = is_openai_model(served_model) and not any(
+        name in served_model for name in _O_SERIES_MODEL_NAMES
     )
+    return strict_response_format_update(optional_params) if is_rewritten else _NO_RESPONSE_FORMAT_UPDATE
 
 
 def sanitized_tools_update(optional_params: Mapping[str, object]) -> Mapping[str, object]:
