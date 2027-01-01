@@ -1,4 +1,5 @@
 use crate::cache::PythonCache;
+use litellm_core_utils::get_llm_provider_logic::{ProviderRequest, Resolution};
 use litellm_host_python::{PythonHostCalls, PythonOwned};
 
 use parking_lot::Mutex;
@@ -196,6 +197,27 @@ const REPLAYED_CREDENTIAL_FAILURE: &str = "replay";
 /// No usable credentials, which the host raises as botocore's `NoCredentialsError` unless an STS call failed.
 const UNAVAILABLE_CREDENTIALS: &str = "unavailable";
 pub(super) const MODEL_CAPABILITIES_MODULE: &str = "litellm.rust_bridge.host.model_capabilities";
+
+fn inferred_provider(
+    py: Python<'_>,
+    model: &str,
+    api_base: Option<&str>,
+) -> PyResult<Option<String>> {
+    let request = ProviderRequest {
+        model,
+        api_base,
+        ..ProviderRequest::default()
+    };
+    match crate::provider::resolution(py, request)? {
+        Resolution::Resolved(resolved) => Ok(resolved.custom_llm_provider),
+        Resolution::Failed(failure) if !failure.announce => Ok(None),
+        Resolution::Failed(_) | Resolution::Deferred => py
+            .import(ROUTE_HOST_MODULE)?
+            .getattr("inferred_provider")?
+            .call1((model, api_base))?
+            .extract(),
+    }
+}
 
 fn merge_headers(
     forwarded: Option<Map<String, Value>>,
@@ -736,15 +758,9 @@ impl MessagesPythonHost {
         let messages = argument("messages")?.ok_or(ArgumentError::Required("messages"))?;
         let api_key = string("api_key")?;
         let api_base = string("api_base")?;
-        // Python's handler resolves a bare model name (`claude-sonnet-4-5`) through
-        // `get_llm_provider`'s model lists, which the Rust prefix lookup does not carry.
         let custom_llm_provider = match string("custom_llm_provider")? {
             Some(provider) => Some(provider),
-            None => py
-                .import(ROUTE_HOST_MODULE)?
-                .getattr("inferred_provider")?
-                .call1((&model, api_base.as_deref()))?
-                .extract()?,
+            None => inferred_provider(py, &model, api_base.as_deref())?,
         };
         let mantle = custom_llm_provider
             .as_deref()

@@ -1133,6 +1133,8 @@ def _provider_model_set_sizes() -> tuple[int, ...]:
 
 
 def _refresh_known_model_lists(known_before: frozenset[str], embeddings_before: frozenset[str]) -> None:
+    from litellm.litellm_core_utils.get_llm_provider_logic import provider_set_writes
+
     _ProviderModelSources.sizes_at_refresh = _provider_model_set_sizes()
     models_by_provider.update(_build_models_by_provider())
     known: Final = _known_models()
@@ -1144,6 +1146,7 @@ def _refresh_known_model_lists(known_before: frozenset[str], embeddings_before: 
     embeddings: Final = _known_embedding_models()
     all_embedding_models.difference_update(embeddings_before - embeddings)
     all_embedding_models.update(embeddings)
+    provider_set_writes.record()
 
 
 def _fold_into_known_models(lists: _ProviderModelLists) -> None:
