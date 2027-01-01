@@ -326,6 +326,7 @@ from .litellm_core_utils.fallback_utils import (
     completion_with_fallbacks,
     resolve_fallbacks,
     routes_through_a_prompt_manager,
+    with_the_attempts_own_model,
     without_global_fallbacks,
 )
 from .litellm_core_utils.prompt_templates.common_utils import (
@@ -988,8 +989,13 @@ async def acompletion(
         if isinstance(litellm_logging_obj, LiteLLMLoggingObj) and applies_prompt_management
         else None
     )
+    attempt_prompt: Final = (
+        with_the_attempts_own_model(caller_kwargs, model, prompt_hook_result)
+        if prompt_hook_result is not None
+        else None
+    )
     request_kwargs: Final = cast("Mapping[str, object]", kwargs)  # cast-ok: untyped request kwargs
-    prompt_params: Final[Mapping[str, object]] = prompt_hook_result[2] if prompt_hook_result is not None else {}
+    prompt_params: Final[Mapping[str, object]] = attempt_prompt[2] if attempt_prompt is not None else {}
     prompt_overrides: Final = params_the_prompt_hook_changed(request_kwargs, prompt_params)
     prompt_management_marker: Final[Mapping[str, object]] = (
         PROMPT_MANAGEMENT_APPLIED
@@ -1002,8 +1008,8 @@ async def acompletion(
         )
         else MappingProxyType({})
     )
-    if prompt_hook_result is not None:
-        model, messages, _ = prompt_hook_result
+    if attempt_prompt is not None:
+        model, messages, _ = attempt_prompt
         #########################################################
         # if the chat completion logging hook removed all tools,
         # set tools to None
@@ -5468,7 +5474,7 @@ def completion(
         else agent_route
     )
     if prompt_managed is not None:
-        model, messages, optional_params = prompt_managed
+        model, messages, optional_params = with_the_attempts_own_model(routing_kwargs, model, prompt_managed)
 
     ### LITELLM SYSTEM PROMPT ###
     if litellm_system_prompt:

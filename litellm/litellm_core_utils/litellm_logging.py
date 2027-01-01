@@ -1673,6 +1673,7 @@ class Logging(LiteLLMLoggingBaseClass):
         self.callback_duration_ms: float = 0.0
         self.stream = stream
         self.passthrough_model_parameters: Mapping[str, object] | None = None
+        self.prompt_rendered_model: str | None = None
         self.recovered_provider_errors: Sequence[StandardLoggingRecoveredProviderError] | None = None
         self.replaying_recovered_request: bool = False
         self._in_retry_request: bool = False
@@ -2449,6 +2450,7 @@ class Logging(LiteLLMLoggingBaseClass):
                     AnthropicCacheControlHook.count_request_cache_breakpoints(messages) - breakpoints_before,
                     injected_for_every_deployment=injected_for_every_deployment,
                 )
+            self.prompt_rendered_model = model
         self.messages = messages
         return model, messages, non_default_params
 
@@ -2503,6 +2505,7 @@ class Logging(LiteLLMLoggingBaseClass):
                     AnthropicCacheControlHook.count_request_cache_breakpoints(messages) - breakpoints_before,
                     injected_for_every_deployment=injected_for_every_deployment,
                 )
+            self.prompt_rendered_model = model
         self.messages = messages
         return model, messages, non_default_params
 
