@@ -6,6 +6,7 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 
 import { renderWithProviders } from "../../../../../tests/test-utils";
 import EditCyberArkModal from "./EditCyberArkModal";
+import type { CyberArkConfig } from "@/app/(dashboard)/hooks/configOverrides/cyberArkApi";
 import { useCyberArkConfig } from "@/app/(dashboard)/hooks/configOverrides/useCyberArkConfig";
 import { useUpdateCyberArkConfig } from "@/app/(dashboard)/hooks/configOverrides/useUpdateCyberArkConfig";
 
@@ -41,7 +42,7 @@ const propertiesFor = (fields: readonly string[]) =>
 
 const mutateAsync = vi.fn();
 
-const setup = (options?: { values?: Record<string, unknown>; fields?: readonly string[] }) => {
+const setup = (options?: { values?: CyberArkConfig; fields?: readonly string[] }) => {
   vi.mocked(useCyberArkConfig).mockReturnValue({
     data: {
       field_schema: { properties: propertiesFor(options?.fields ?? ALL_FIELDS) },

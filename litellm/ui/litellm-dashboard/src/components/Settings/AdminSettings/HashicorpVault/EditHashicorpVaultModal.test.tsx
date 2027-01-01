@@ -6,6 +6,7 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 
 import { renderWithProviders } from "../../../../../tests/test-utils";
 import EditHashicorpVaultModal from "./EditHashicorpVaultModal";
+import type { HashicorpVaultConfig } from "@/app/(dashboard)/hooks/configOverrides/hashicorpVaultApi";
 import { useHashicorpVaultConfig } from "@/app/(dashboard)/hooks/configOverrides/useHashicorpVaultConfig";
 import { useUpdateHashicorpVaultConfig } from "@/app/(dashboard)/hooks/configOverrides/useUpdateHashicorpVaultConfig";
 
@@ -46,7 +47,7 @@ const propertiesFor = (fields: readonly string[]) =>
 
 const mutateAsync = vi.fn();
 
-const setup = (options?: { values?: Record<string, unknown>; fields?: readonly string[] }) => {
+const setup = (options?: { values?: HashicorpVaultConfig; fields?: readonly string[] }) => {
   vi.mocked(useHashicorpVaultConfig).mockReturnValue({
     data: {
       field_schema: { properties: propertiesFor(options?.fields ?? ALL_FIELDS) },
