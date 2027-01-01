@@ -885,6 +885,10 @@ class BaseDecisionsConfig(ABC):
     def signs_with_aws(self, api_base: str) -> bool:
         return False
 
+    def broken_session_stop_url(self, error: httpx.HTTPError, api_base: str) -> str | None:
+        """The URL that ends the provider session a failed call was pinned to, when a fresh session can answer it."""
+        return None
+
     def sign_request(
         self,
         headers: Mapping[str, str],

@@ -2396,6 +2396,67 @@ class BaseLLMHTTPHandler:
             )
         return url, outbound_headers, data
 
+    @staticmethod
+    def _session_already_stopped(error: httpx.HTTPError) -> bool:
+        return isinstance(error, httpx.HTTPStatusError) and error.response.status_code == 404
+
+    def _stop_decisions_session(
+        self,
+        stop_url: str,
+        post: Callable[[str, Mapping[str, str], bytes | None, Mapping[str, object]], httpx.Response],
+        sign: Callable[..., tuple[Mapping[str, str], bytes | None]],
+    ) -> bool:
+        stop_headers, stop_body = sign(url=stop_url)
+        try:
+            post(stop_url, stop_headers, stop_body, {})
+        except httpx.HTTPError as stop_error:
+            return self._session_already_stopped(stop_error)
+        return True
+
+    async def _astop_decisions_session(
+        self,
+        stop_url: str,
+        post: Callable[[str, Mapping[str, str], bytes | None, Mapping[str, object]], Awaitable[httpx.Response]],
+        sign: Callable[..., tuple[Mapping[str, str], bytes | None]],
+        signs_with_aws: bool,
+    ) -> bool:
+        stop_headers, stop_body = await run_aws_signing(sign, url=stop_url) if signs_with_aws else sign(url=stop_url)
+        try:
+            await post(stop_url, stop_headers, stop_body, {})
+        except httpx.HTTPError as stop_error:
+            return self._session_already_stopped(stop_error)
+        return True
+
+    @staticmethod
+    def _send_decisions(
+        send: Callable[[], httpx.Response],
+        stop_session: Callable[[str], bool],
+        provider_config: BaseDecisionsConfig,
+        api_base: str,
+    ) -> httpx.Response:
+        try:
+            return send()
+        except httpx.HTTPError as error:
+            stop_url: Final = provider_config.broken_session_stop_url(error, api_base)
+            if stop_url is None or not stop_session(stop_url):
+                raise
+        return send()
+
+    @staticmethod
+    async def _asend_decisions(
+        send: Callable[[], Awaitable[httpx.Response]],
+        stop_session: Callable[[str], Awaitable[bool]],
+        provider_config: BaseDecisionsConfig,
+        api_base: str,
+    ) -> httpx.Response:
+        try:
+            return await send()
+        except httpx.HTTPError as error:
+            stop_url: Final = provider_config.broken_session_stop_url(error, api_base)
+            if stop_url is None or not await stop_session(stop_url):
+                raise
+        return await send()
+
     def decisions(
         self,
         model: str,
@@ -2423,23 +2484,34 @@ class BaseLLMHTTPHandler:
             headers=headers,
             litellm_params=litellm_params,
         )
-        signed_headers, signed_body = provider_config.sign_request(
+        sign: Final = partial(
+            provider_config.sign_request,
             headers=outbound_headers,
-            url=url,
             api_base=api_base,
-            body=data,
             api_key=api_key,
             litellm_params=litellm_params,
         )
+        signed_headers, signed_body = sign(url=url, body=data)
         sync_httpx_client: Final = client if client is not None else get_httpx_client()
-        try:
-            response: Final = sync_httpx_client.post(
-                url,
-                content=signed_body,
-                json=dict(data) if signed_body is None else None,
-                headers=dict(signed_headers),
+
+        def post(
+            target: str, target_headers: Mapping[str, str], content: bytes | None, payload: Mapping[str, object]
+        ) -> httpx.Response:
+            return sync_httpx_client.post(
+                target,
+                content=content,
+                json=dict(payload) if content is None else None,
+                headers=dict(target_headers),
                 timeout=timeout,
                 logging_obj=logging_obj,
+            )
+
+        try:
+            response: Final = self._send_decisions(
+                send=partial(post, url, signed_headers, signed_body, data),
+                stop_session=partial(self._stop_decisions_session, post=post, sign=partial(sign, body={})),
+                provider_config=provider_config,
+                api_base=api_base,
             )
         except httpx.HTTPError as e:
             raise self._handle_error(e=e, provider_config=provider_config)
@@ -2477,14 +2549,13 @@ class BaseLLMHTTPHandler:
         sign: Final = partial(
             provider_config.sign_request,
             headers=outbound_headers,
-            url=url,
             api_base=api_base,
-            body=data,
             api_key=api_key,
             litellm_params=litellm_params,
         )
+        signs_with_aws: Final = provider_config.signs_with_aws(api_base)
         signed_headers, signed_body = (
-            await run_aws_signing(sign) if provider_config.signs_with_aws(api_base) else sign()
+            await run_aws_signing(sign, url=url, body=data) if signs_with_aws else sign(url=url, body=data)
         )
         async_httpx_client: Final = (
             client
@@ -2496,14 +2567,30 @@ class BaseLLMHTTPHandler:
                 )
             )
         )
-        try:
-            response: Final = await async_httpx_client.post(
-                url,
-                content=signed_body,
-                json=dict(data) if signed_body is None else None,
-                headers=dict(signed_headers),
+
+        async def post(
+            target: str, target_headers: Mapping[str, str], content: bytes | None, payload: Mapping[str, object]
+        ) -> httpx.Response:
+            return await async_httpx_client.post(
+                target,
+                content=content,
+                json=dict(payload) if content is None else None,
+                headers=dict(target_headers),
                 timeout=timeout,
                 logging_obj=logging_obj,
+            )
+
+        try:
+            response: Final = await self._asend_decisions(
+                send=partial(post, url, signed_headers, signed_body, data),
+                stop_session=partial(
+                    self._astop_decisions_session,
+                    post=post,
+                    sign=partial(sign, body={}),
+                    signs_with_aws=signs_with_aws,
+                ),
+                provider_config=provider_config,
+                api_base=api_base,
             )
         except httpx.HTTPError as e:
             raise self._handle_error(e=e, provider_config=provider_config)
