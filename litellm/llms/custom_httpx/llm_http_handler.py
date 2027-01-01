@@ -122,6 +122,7 @@ from litellm.litellm_core_utils.get_litellm_params import AWS_CREDENTIAL_KWARGS_
 from litellm.litellm_core_utils.get_llm_provider_logic import get_provider_affinity_header
 from litellm.litellm_core_utils.internal_call_metadata import without_logging_record_ids_in_call_kwargs
 from litellm.litellm_core_utils.llm_request_utils import serialize_multipart_form_fields
+from litellm.litellm_core_utils.logging_utils import count_follow_up_provider_time
 from litellm.litellm_core_utils.prompt_templates.reasoning_utils import (
     rejects_encrypted_reasoning,
     warn_resending_without_rejected_reasoning,
@@ -7182,6 +7183,7 @@ class BaseLLMHTTPHandler:
                     **optional_params,
                     **kwargs_for_followup,
                 )
+            count_follow_up_provider_time(logging_obj, kwargs_for_followup)
 
             if callback is not None:
                 try:
