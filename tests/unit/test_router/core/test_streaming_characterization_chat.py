@@ -28,7 +28,7 @@ from litellm.litellm_core_utils.streaming_handler import CustomStreamWrapper
 from litellm.llms.custom_httpx.http_handler import MaskedHTTPStatusError
 from litellm.llms.vertex_ai.common_utils import VertexAIError
 from litellm.router_core import RouterCore
-from litellm.types.utils import Usage
+from litellm.types.utils import ModelResponseStream, Usage
 from tests.unit.test_router.core.scripted_host import (
     ScriptedHost,
     bad_request,
@@ -766,6 +766,73 @@ def test_sync_stream_filtered_before_content_keeps_and_logs_its_usage_when_the_f
 
     assert [chunk.usage.total_tokens for chunk in chunks if getattr(chunk, "usage", None)] == [9]
     assert success_logs.rows(expected=1) == [("a", 9, "content_filter")]
+
+
+class ReadsAfterItsFinish(CustomStreamWrapper):
+    """A provider stream that notes in ``reads`` each read made after it handed out its ``content_filter`` finish."""
+
+    def __init__(self, reads: list[str], chunks: object) -> None:
+        super().__init__(
+            completion_stream=chunks, model="a", custom_llm_provider="openai", logging_obj=request_logging("a")
+        )
+        self._reads: Final = reads
+        self._finished = False
+
+    def _note(self, chunk: ModelResponseStream) -> ModelResponseStream:
+        self._finished = self._finished or any(choice.finish_reason == "content_filter" for choice in chunk.choices)
+        return chunk
+
+    def __next__(self) -> ModelResponseStream:
+        if self._finished:
+            self._reads.append("a")
+        return self._note(super().__next__())
+
+    async def __anext__(self) -> ModelResponseStream:
+        if self._finished:
+            self._reads.append("a")
+        return self._note(await super().__anext__())
+
+
+def filtered_noting_later_reads(reads: list[str], sync: bool = False) -> Callable[..., CustomStreamWrapper]:
+    async def achunks() -> AsyncIterator[object]:
+        yield role_chunk()
+        yield finish_chunk("content_filter")
+
+    def answer(**_request: object) -> CustomStreamWrapper:  # kwargs-ok: the host passes the request kwargs
+        return ReadsAfterItsFinish(reads, iter([role_chunk(), finish_chunk("content_filter")]) if sync else achunks())
+
+    return answer
+
+
+async def test_a_fallback_answer_is_sent_before_the_blocked_stream_it_replaces_is_read_to_its_end(
+    make_core: MakeCore, host: ScriptedHost
+) -> None:
+    reads: Final[list[str]] = []
+    host.answer("openai/a", filtered_noting_later_reads(reads))
+    host.answer("openai/b", chat_stream("B"))
+    stream: Final = await open_stream(build(make_core, fallbacks=None, content_policy_fallbacks=[{"a": ["b"]}]))
+
+    reads_before_the_answer: Final = [
+        list(reads) async for chunk in stream if chunk.choices and chunk.choices[0].delta.content == "B"
+    ]
+
+    assert (reads_before_the_answer, reads) == ([[]], ["a"])
+
+
+def test_sync_fallback_answer_is_sent_before_the_blocked_stream_it_replaces_is_read_to_its_end(
+    make_core: MakeCore, host: ScriptedHost
+) -> None:
+    reads: Final[list[str]] = []
+    host.answer("openai/a", filtered_noting_later_reads(reads, sync=True))
+    host.answer("openai/b", chat_stream("B", sync=True))
+    core: Final = build(make_core, fallbacks=None, content_policy_fallbacks=[{"a": ["b"]}])
+    stream: Final = core.completion(model="a", messages=MESSAGES, stream=True)  # pyright: ignore[reportAttributeAccessIssue]  # endpoint method
+
+    reads_before_the_answer: Final = [
+        list(reads) for chunk in stream if chunk.choices and chunk.choices[0].delta.content == "B"
+    ]
+
+    assert (reads_before_the_answer, reads) == ([[]], ["a"])
 
 
 async def test_a_stream_filtered_before_content_under_a_first_output_deadline_is_logged_by_its_fallback_alone(

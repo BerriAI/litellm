@@ -1260,7 +1260,8 @@ def _blocked_stream_logging_apart(
     if not isinstance(error, _FilteredBeforeOutputError) or error.blocked_stream is None:
         return None
     if (
-        error.blocked_logging is None
+        fallback_response is None
+        or error.blocked_logging is None
         or getattr(fallback_response, "logging_obj", None) is error.blocked_stream.logging_obj
     ):
         return None
@@ -1982,7 +1983,6 @@ def wrap_chat_stream(  # noqa: C901  # one function per Python wrapper it ports
                 fallback_response = await attempt.fallback(  # rebind-ok: rebound as the stream advances
                     trigger, continuation.request if continuation is not None else None
                 )
-                await _alog_blocked_stream_apart(e, fallback_response)
                 if hasattr(fallback_response, "__aiter__"):
                     if continuation is not None:
                         _carry_partial_spend_to_fallback(fallback_response, continuation.partial)
@@ -2007,9 +2007,11 @@ def wrap_chat_stream(  # noqa: C901  # one function per Python wrapper it ports
                 else:
                     # A fallback that answers without a stream yields None (an oddity kept as is).
                     yield None
+                await _alog_blocked_stream_apart(e, fallback_response)
             except Exception as fallback_error:  # noqa: BLE001  # as the Python wrapper: logged, then the stream's error raises
                 with routed_request_correlation(attempt.request):
                     verbose_router_logger.error("Fallback also failed: %s", fallback_error)
+                await _alog_blocked_stream_apart(e, fallback_response)
                 async for blocked_chunk in _ablocked_ending(e, fallback_response, fallback_error):
                     yield blocked_chunk
         finally:
@@ -2078,7 +2080,6 @@ def wrap_chat_stream_sync(
             try:
                 _close_unless_it_may_end_the_stream(e, close_model_response)
                 fallback_response = attempt.fallback_sync(trigger)  # rebind-ok: rebound as the stream advances
-                _log_blocked_stream_apart(e, fallback_response)
                 if hasattr(fallback_response, "__iter__"):
                     prepared = _adopt_fallback_response_headers(wrapper_ref, fallback_response)  # rebind-ok: re-adopted
                     settled = False  # rebind-ok: rebound as the stream advances
@@ -2097,9 +2098,11 @@ def wrap_chat_stream_sync(
                     _adopt_final_response_cost(wrapper_ref, fallback_response)
                 else:
                     yield None
+                _log_blocked_stream_apart(e, fallback_response)
             except Exception as fallback_error:  # noqa: BLE001  # as the Python wrapper: logged, then the stream's error raises
                 if not skipped_for_total_timeout:
                     verbose_router_logger.error("Fallback also failed: %s", fallback_error)
+                _log_blocked_stream_apart(e, fallback_response)
                 yield from _blocked_ending(e, fallback_response, fallback_error)
         finally:
             close_model_response()
