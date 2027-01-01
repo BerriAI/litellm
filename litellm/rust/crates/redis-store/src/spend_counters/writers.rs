@@ -14,6 +14,7 @@ use std::{
 };
 
 use litellm_redis_client::{RedisClient, Ttl, commands};
+use tokio::runtime::Handle;
 
 use crate::{
     Error,
@@ -90,14 +91,14 @@ impl Writers {
         })
     }
 
-    /// Starts this worker's heartbeat, once, until the store is dropped.
-    pub(super) fn keep_beating(self: &Arc<Self>, client: &RedisClient) {
+    /// Starts this worker's heartbeat on `runtime`, once, until the store is dropped.
+    pub(super) fn keep_beating(self: &Arc<Self>, client: &RedisClient, runtime: &Handle) {
         if self.beating.swap(true, Ordering::AcqRel) {
             return;
         }
         let writers = Arc::downgrade(self);
         let client = client.clone();
-        drop(litellm_call_scope::spawn_detached(async move {
+        drop(litellm_call_scope::spawn_detached_on(runtime, async move {
             loop {
                 tokio::time::sleep(BEAT_EVERY).await;
                 let Some(writers) = writers.upgrade() else {
@@ -185,11 +186,26 @@ impl Writers {
         }
     }
 
-    /// Whether to start judging `twin`'s writers now: at most once a heartbeat for a twin this
-    /// worker does not vouch for.
-    pub(super) fn claim_judging(&self, twin: &str) -> bool {
-        matches!(self.vouched.get(twin), Ok(None))
-            && self.vouched.set(twin, false, Some(BEAT_EVERY)).is_ok()
+    /// Judges `twin`'s writers on `runtime`, at most once a heartbeat for a twin this worker does
+    /// not vouch for.
+    pub(super) fn start_judging(
+        self: &Arc<Self>,
+        client: &RedisClient,
+        twin: &str,
+        ttl: Duration,
+        runtime: &Handle,
+    ) {
+        let claimed = matches!(self.vouched.get(twin), Ok(None))
+            && self.vouched.set(twin, false, Some(BEAT_EVERY)).is_ok();
+        if !claimed {
+            return;
+        }
+        let writers = Arc::clone(self);
+        let client = client.clone();
+        let twin = twin.to_owned();
+        drop(litellm_call_scope::spawn_detached_on(runtime, async move {
+            writers.judge(&client, &twin, ttl).await
+        }));
     }
 
     /// Whether every worker that was running `since_charge` ago has stopped, read only once

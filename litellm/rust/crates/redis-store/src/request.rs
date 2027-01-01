@@ -148,6 +148,11 @@ impl RequestRedis {
         self.batches_for(client).post
     }
 
+    /// The runtime the request's work runs on, for a task that outlives the request.
+    pub(crate) fn runtime(&self) -> &Handle {
+        &self.0.runtime
+    }
+
     /// Runs work that follows this request's post-call batch, such as mirroring settled totals
     /// into memory, on the request's runtime, from any thread. `flush_post` waits for it, so the
     /// shutdown drain does not drop a fallback write still in flight.

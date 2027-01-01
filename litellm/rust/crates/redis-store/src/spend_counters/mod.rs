@@ -12,7 +12,10 @@ use std::{
     time::Duration,
 };
 
-use tokio::sync::{Mutex, MutexGuard};
+use tokio::{
+    runtime::Handle,
+    sync::{Mutex, MutexGuard},
+};
 
 use futures_util::future::join_all;
 use litellm_python_compat::repr::to_str;
@@ -336,13 +339,15 @@ impl SpendCounters {
             let _seeding = self.lock_seeds(std::slice::from_ref(counter)).await;
             return self.increment_local(counter, amount);
         };
-        self.keep_beating_for(remote, std::slice::from_ref(counter));
+        let runtime = Handle::current();
+        self.keep_beating_for(remote, std::slice::from_ref(counter), &runtime);
         let key = counter.stored_key();
         let increment = self.charge(
             &remote.client,
             counter,
             amount,
             Expiry::Refresh(self.ttl(counter, remote.default_ttl)),
+            &runtime,
         );
         match remote.client.send(increment).await {
             Ok(total) => {
@@ -372,7 +377,8 @@ impl SpendCounters {
                 .collect();
         };
         let counters: Vec<SpendCounter> = increments.iter().map(|(c, _)| c.clone()).collect();
-        self.keep_beating_for(remote, &counters);
+        let runtime = Handle::current();
+        self.keep_beating_for(remote, &counters, &runtime);
         let pipeline = RedisBatch::pipelined(remote.client.clone());
         let totals = increments.iter().map(|(counter, amount)| {
             pipeline.add(self.charge(
@@ -380,6 +386,7 @@ impl SpendCounters {
                 counter,
                 *amount,
                 Expiry::Refresh(self.ttl(counter, remote.default_ttl)),
+                &runtime,
             ))
         });
         let totals = Declared::all(totals.collect::<Vec<_>>()).await;
@@ -417,6 +424,7 @@ impl SpendCounters {
                     counter,
                     *amount,
                     self.post_call_expiry(counter, remote.default_ttl),
+                    request.runtime(),
                 ));
                 (counter.clone(), total)
             })
@@ -426,7 +434,7 @@ impl SpendCounters {
             .iter()
             .any(|(counter, _)| matches!(counter, SpendCounter::Committed(_)));
         if charges_committed_spend {
-            self.writers.keep_beating(&remote.client);
+            self.writers.keep_beating(&remote.client, request.runtime());
         }
         let mirror = async move {
             for (counter, total) in declared {
@@ -471,20 +479,14 @@ impl SpendCounters {
         counter: &SpendCounter,
         amount: Number,
         expiry: Expiry,
+        runtime: &Handle,
     ) -> Command<f64> {
         let key = counter.stored_key();
         let (Expiry::Refresh(ttl) | Expiry::KeepExisting(ttl)) = expiry;
         if !matches!(counter, SpendCounter::Committed(_)) || self.writers.vouches_for(&key) {
             return commands::incr_by_float(&key, amount.into(), Some(expiry));
         }
-        if self.writers.claim_judging(&key) {
-            let writers = Arc::clone(&self.writers);
-            let client = client.clone();
-            let twin = key.clone();
-            drop(litellm_call_scope::spawn_detached(async move {
-                writers.judge(&client, &twin, ttl).await
-            }));
-        }
+        self.writers.start_judging(client, &key, ttl, runtime);
         commands::eval_source(
             CHARGE_KEEPING_EXPIRY,
             &[&key],
@@ -576,7 +578,7 @@ impl SpendCounters {
             .map(|twin| pipeline.add(commands::get::<Vec<u8>>(&twin.stored_key())));
         let won = written.resolve().await.inspect_err(|_| {
             if twin_counter.is_some() {
-                self.writers.keep_beating(client);
+                self.writers.keep_beating(client, &Handle::current());
             }
         })?;
         if matches!(counter, SpendCounter::Committed(_)) {
@@ -675,12 +677,12 @@ impl SpendCounters {
 
     /// A worker charging a committed twin keeps a heartbeat in Redis while it runs, so a twin whose
     /// every writer has stopped can be told apart from one whose charges are still on their way.
-    fn keep_beating_for(&self, remote: &Remote, counters: &[SpendCounter]) {
+    fn keep_beating_for(&self, remote: &Remote, counters: &[SpendCounter], runtime: &Handle) {
         if counters
             .iter()
             .any(|counter| matches!(counter, SpendCounter::Committed(_)))
         {
-            self.writers.keep_beating(&remote.client);
+            self.writers.keep_beating(&remote.client, runtime);
         }
     }
 
@@ -699,7 +701,7 @@ impl SpendCounters {
         let Some(committed) = committed else {
             return Owed::Nothing;
         };
-        self.writers.keep_beating(client);
+        self.writers.keep_beating(client, &Handle::current());
         let Some(twin) = counter.clone().committed_twin() else {
             return Owed::Twin(committed);
         };

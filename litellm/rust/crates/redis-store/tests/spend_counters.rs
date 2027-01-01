@@ -1433,6 +1433,50 @@ async fn a_worker_renews_a_twin_once_it_knows_a_writer_of_the_twin_still_runs() 
     );
 }
 
+/// Python declares a request's post-call charges from its own threads, which have no Tokio
+/// runtime, so a charge of a twin the worker does not vouch for yet still lands, and starts the
+/// worker's heartbeat, on the request's runtime.
+#[tokio::test]
+async fn a_post_call_charge_declared_off_the_runtime_charges_the_twin_and_starts_the_heartbeat() {
+    let deployment = RedisDeployment::start(Topology::Standalone).await.unwrap();
+    let raw = connect(&deployment);
+    let pod = store(Some(connect(&deployment)));
+    pod.set_committed_ttl(COMMITTED_TTL);
+    let twin = committed(team("t"));
+    raw.send(commands::set(&twin.key(), "1.0", COMMITTED_TTL))
+        .await
+        .unwrap();
+    let request = RequestRedis::new(Handle::current(), LONG_DEADLINE);
+
+    let declared = std::thread::scope(|scope| {
+        scope
+            .spawn(|| pod.increment_many_post_call(&request, &[(twin.clone(), Number::Float(1.0))]))
+            .join()
+    });
+    request.flush_post().await;
+
+    assert!(matches!(declared, Ok(true)));
+    assert_eq!(
+        raw.send(commands::get::<String>(&twin.key()))
+            .await
+            .unwrap()
+            .map(|stored| stored.parse::<f64>().unwrap()),
+        Some(2.0)
+    );
+    litellm_redis_testing::eventually(async || {
+        let writers: i64 = raw
+            .send(commands::eval_source(
+                "return redis.call('ZCARD', KEYS[1])",
+                &["spend_counter_writers"],
+                0,
+            ))
+            .await
+            .unwrap();
+        (writers == 1).then_some(())
+    })
+    .await;
+}
+
 /// A seed Redis refused still starts the worker's heartbeat, so a worker restarted while Redis
 /// refuses writes can judge twins soon after Redis takes writes again.
 #[tokio::test]
