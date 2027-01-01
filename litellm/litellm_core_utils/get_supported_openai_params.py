@@ -316,8 +316,18 @@ def get_supported_openai_params(
             )
 
             return ZoomAIAudioTranscriptionConfig().get_supported_openai_params(model=model)
-    elif custom_llm_provider in litellm._custom_providers:
+    elif custom_llm_provider in litellm._custom_providers or (
+        litellm.ProviderConfigManager.get_custom_llm_handler(custom_llm_provider) is not None
+    ):
         if request_type == "chat_completion":
+            handler: Final = litellm.ProviderConfigManager.get_custom_llm_handler(custom_llm_provider)
+            declared_params: Final = (
+                handler.get_supported_openai_params(model=model.removeprefix(f"{custom_llm_provider}/"))
+                if handler is not None
+                else None
+            )
+            if declared_params is not None:
+                return list(declared_params)
             provider_config = litellm.ProviderConfigManager.get_provider_chat_config(
                 model=model, provider=LlmProviders.CUSTOM
             )

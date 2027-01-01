@@ -7468,6 +7468,16 @@ def get_optional_params(
             model=model,
             drop_params=bool(drop_params),
         )
+        custom_handler: Final = ProviderConfigManager.get_custom_llm_handler(custom_llm_provider)
+        declared_params: Final = (
+            custom_handler.get_supported_openai_params(model=model) if custom_handler is not None else None
+        )
+        if declared_params is not None:
+            optional_params = apply_openai_param_overrides(
+                optional_params=optional_params,
+                non_default_params=non_default_params,
+                allowed_openai_params=tuple(declared_params),
+            )
     if (litellm.drop_params or drop_params) and custom_llm_provider != "litellm_proxy":
         litellm.AnthropicConfig.maybe_drop_speed_param(
             model=model,

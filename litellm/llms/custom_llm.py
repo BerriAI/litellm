@@ -53,6 +53,13 @@ class CustomLLM(BaseLLM):
         """The config that serves `/v1/systemone` and `/v1/decisions` for `model`, or None when it has none."""
         return None
 
+    def get_supported_openai_params(self, model: str) -> list[str] | None:
+        """The OpenAI parameters this handler supports for `model`, or None for the OpenAI-compatible defaults.
+
+        Returning a list declares the full set, so an empty list supports no optional parameters.
+        """
+        return None
+
     def generate_content(
         self,
         model: str,
