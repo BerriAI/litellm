@@ -576,6 +576,50 @@ def assemble_complete_response_from_streaming_chunks(
 _assemble_complete_response_from_streaming_chunks = assemble_complete_response_from_streaming_chunks
 
 
+_METADATA_KWARGS: Final = ("litellm_metadata", "metadata")
+
+
+def _object_items(value: object) -> Sequence[object]:
+    return value if isinstance(value, (list, tuple)) else ()
+
+
+def _timing_window(value: object) -> tuple[float, float] | None:
+    bounds: Final = _object_items(value)
+    if len(bounds) != 2:
+        return None
+    start: Final = bounds[0]
+    end: Final = bounds[1]
+    if isinstance(start, (int, float)) and isinstance(end, (int, float)):
+        return (float(start), float(end))
+    return None
+
+
+def _llm_api_timing_windows(metadata: object) -> tuple[tuple[float, float], ...]:
+    recorded: Final = (as_str_mapping(metadata) or {}).get("llm_api_timing_windows")
+    windows: Final = (_timing_window(value) for value in _object_items(recorded))
+    return tuple(window for window in windows if window is not None)
+
+
+def _request_metadata(logging_obj: LiteLLMLoggingObject) -> dict[str, object]:  # mutable-ok: written in place
+    return get_litellm_metadata_from_kwargs(logging_obj.model_call_details)
+
+
+def count_follow_up_provider_time(logging_obj: LiteLLMLoggingObject, follow_up_kwargs: Mapping[str, object]) -> None:
+    """Add the provider time of a follow-up call the request waited for to the request's own record of provider time.
+
+    A follow-up gets its own copy of the request's metadata, so the windows it records never reach the request, and
+    the request would report the follow-up's model time as LiteLLM overhead.
+    """
+    metadata: Final = _request_metadata(logging_obj)
+    own: Final = _llm_api_timing_windows(metadata)
+    follow_up: Final = chain.from_iterable(
+        _llm_api_timing_windows(follow_up_kwargs.get(key)) for key in _METADATA_KWARGS
+    )
+    added: Final = tuple(dict.fromkeys(window for window in follow_up if window not in own))
+    if added:
+        metadata["llm_api_timing_windows"] = (*own, *added)
+
+
 def _set_duration_in_model_call_details(
     logging_obj: LiteLLMLoggingObject | None,
     start_time: datetime,
@@ -586,18 +630,9 @@ def _set_duration_in_model_call_details(
         duration_ms: Final = (end_time - start_time).total_seconds() * 1000
         if logging_obj and hasattr(logging_obj, "model_call_details"):
             logging_obj.model_call_details["llm_api_duration_ms"] = duration_ms
-            metadata: Final[dict[str, object]] = get_litellm_metadata_from_kwargs(logging_obj.model_call_details)
-            recorded: Final = metadata.get("llm_api_timing_windows")
-            earlier: Final[tuple[tuple[float, float], ...]] = tuple(
-                (float(window[0]), float(window[1]))
-                for window in (recorded if isinstance(recorded, (list, tuple)) else ())
-                if isinstance(window, (list, tuple))
-                and len(window) == 2
-                and isinstance(window[0], (int, float))
-                and isinstance(window[1], (int, float))
-            )
+            metadata: Final = _request_metadata(logging_obj)
             metadata["llm_api_timing_windows"] = (
-                *earlier,
+                *_llm_api_timing_windows(metadata),
                 (start_time.timestamp(), end_time.timestamp()),
             )
         else:
