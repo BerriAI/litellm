@@ -1985,7 +1985,9 @@ class LiteLLMResponsesTransformationHandler(CompletionTransformationBridge):
             _is_system_string(message) and not _is_system_string(bridged)
             for message, bridged in zip(source_messages, bridged_messages, strict=True)
         )
-        system_input_role: Final = system_input_role_for(provider)
+        system_input_role: Final = system_input_role_for(
+            provider, litellm_params.get("api_base") or litellm_params.get("base_url")
+        )
         converted_input_items, converted_instructions = self.convert_chat_completion_messages_to_responses_api(
             _tool_references_as_text(bridged_messages) if provider == "bedrock" else bridged_messages,
             drop_params=bool(litellm_params.get("drop_params") or litellm.drop_params),

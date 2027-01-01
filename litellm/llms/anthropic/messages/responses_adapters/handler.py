@@ -948,7 +948,7 @@ def _build_responses_kwargs(
             without_persistent_reasoning_items(responses_kwargs)
             if ignores_persistent
             else with_persistent_reasoning_requirements(responses_kwargs),
-            system_input_role_for(provider),
+            system_input_role_for(provider, forwarded_kwargs.get("api_base") or forwarded_kwargs.get("base_url")),
         )
     )
 

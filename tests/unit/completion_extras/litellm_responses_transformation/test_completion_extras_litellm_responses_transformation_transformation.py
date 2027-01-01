@@ -8247,7 +8247,10 @@ _FOUNDRY_GPT_ROW: Final = {"litellm_provider": "azure_ai", "mode": "chat", "supp
 
 
 def _system_input_role(litellm_params: Mapping[str, object]) -> str:
-    return "developer" if litellm_params.get("custom_llm_provider") == "openai" else "system"
+    openai_hosted: Final = litellm_params.get("custom_llm_provider") == "openai" and str(
+        litellm_params.get("api_base", "https://api.openai.com/v1")
+    ).startswith("https://api.openai.com")
+    return "developer" if openai_hosted else "system"
 
 
 def _bridged_transform_request(
@@ -8608,6 +8611,16 @@ def test_openai_bridge_never_sends_a_system_role_input_item(
         _USER_HI,
         _system_input_item("Now answer in French.", "developer"),
     ]
+
+
+@pytest.mark.parametrize("base_key", ["api_base", "base_url"])
+def test_openai_compatible_host_keeps_the_system_role_input_item(base_key: str) -> None:
+    request: Final = _bridged_transform_request(
+        "gpt-6.2-sol",
+        [{"role": "system", "content": "Be brief."}, {"role": "user", "content": "hi"}],
+        {"custom_llm_provider": "openai", base_key: "https://llm.example.com/v1"},
+    )
+    assert request["input"] == [_system_input_item("Be brief.", "system"), _USER_HI]
 
 
 @pytest.mark.parametrize(

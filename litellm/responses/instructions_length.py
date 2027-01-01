@@ -3,6 +3,7 @@
 from collections.abc import Mapping
 from typing import Final, Literal, TypeAlias
 
+from litellm.integrations.anthropic_cache_control_hook import targets_openai_api
 from litellm.litellm_core_utils.core_helpers import as_object_list, as_str_mapping
 
 # OpenAI and Azure answer longer `instructions` with 400 string_above_max_length, counting code points (2026-11-19)
@@ -11,9 +12,14 @@ RESPONSES_INSTRUCTIONS_MAX_LENGTH: Final = 1_048_576
 SystemInputRole: TypeAlias = Literal["system", "developer"]
 
 
-def system_input_role_for(provider: str | None) -> SystemInputRole:
-    """OpenAI's ChatGPT plan route answers a `system` input item with 400 and takes `developer` in its place."""
-    return "developer" if provider == "openai" else "system"
+def system_input_role_for(provider: str | None, api_base: object) -> SystemInputRole:
+    """api.openai.com answers a `system` input item with 400 for a ChatGPT plan token and takes `developer` for any."""
+    if provider != "openai":
+        return "system"
+    try:
+        return "developer" if targets_openai_api(api_base) else "system"
+    except ValueError:
+        return "system"
 
 
 def _sent(request: Mapping[str, object], key: str) -> object:
