@@ -347,10 +347,10 @@ class ParallelRequestLimiterNativeLogger(RustLogger):
             case Hook.pre_call:
                 return await self._pre_call(data, reads, view, ctx)
             case Hook.post_call_success:
-                response: Final = _member(view, Field.deprecated_response_obj.value)
-                return await self._call(
-                    hook, reads, view, ctx, {"call_id": _call_id(data), "batch": _batch_response(response)}
-                )
+                batch: Final = _batch_response(_member(view, Field.deprecated_response_obj.value))
+                if batch is None and self._changes_nothing(ctx):
+                    return None
+                return await self._call(hook, reads, view, ctx, {"call_id": _call_id(data), "batch": batch})
             case Hook.post_call_failure:
                 if reporting_nested_tool_call_failure():
                     return None
@@ -366,9 +366,15 @@ class ParallelRequestLimiterNativeLogger(RustLogger):
                     },
                 )
             case Hook.log_prepare:
+                if self._changes_nothing(ctx):
+                    return None
                 return await self._call(hook, reads, view, ctx, {"call_id": _call_id(data)})
             case _:
                 return None
+
+    def _changes_nothing(self, ctx: CallContext[object]) -> bool:
+        handle: Final = self._state(ctx)
+        return handle is None or self.bridge.post_call_changes_nothing(handle)
 
     async def _call(
         self,
@@ -500,8 +506,7 @@ class ParallelRequestLimiterNativeLogger(RustLogger):
         host: "_PreCallHost",
     ) -> Patch | Abort | None:
         call: Final = None if ctx.call is None else dataclasses.asdict(ctx.call)
-        execution: Final = self.bridge.start(
-            Hook.pre_call.value,
+        execution: Final = self.bridge.start_pre_call(
             _fields(view, ctx, reads),
             call,
             state,
@@ -510,7 +515,7 @@ class ParallelRequestLimiterNativeLogger(RustLogger):
             inputs=inputs,
             body=host.data,
         )
-        return verdict(await drive(execution, _streamless))
+        return None if execution is None else verdict(await drive(execution, _streamless))
 
     def _stash_descriptors(
         self,
