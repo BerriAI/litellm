@@ -745,10 +745,10 @@ def test_gemini_passthrough_both_auth_spellings_swap_the_virtual_key_for_the_pro
                 assert streamed == b"".join(_GEMINI_SSE), streamed
                 received: Final = wire.drain()
                 assert [(request.method, *_upstream_query(request)) for request in received] == [
-                    ("POST", f"{model_path}:generateContent", [("key", "scripted")]),
-                    ("POST", f"{model_path}:streamGenerateContent", [("alt", "sse"), ("key", "scripted")]),
-                    ("POST", f"{model_path}:generateContent", [("key", "scripted")]),
-                    ("POST", f"{model_path}:streamGenerateContent", [("key", "scripted"), ("alt", "sse")]),
+                    ("POST", f"{model_path}:generateContent", []),
+                    ("POST", f"{model_path}:streamGenerateContent", [("alt", "sse")]),
+                    ("POST", f"{model_path}:generateContent", []),
+                    ("POST", f"{model_path}:streamGenerateContent", [("alt", "sse")]),
                 ], received
                 for upstream, sdk_request in zip(received[:2], sent, strict=True):
                     sdk_body: Final = json.loads(sdk_request.content)
@@ -760,7 +760,7 @@ def test_gemini_passthrough_both_auth_spellings_swap_the_virtual_key_for_the_pro
                     assert {name: value for name, value in request.headers.items() if key in value} == {}, (
                         request.headers
                     )
-                    assert "x-goog-api-key" not in request.headers, request.headers
+                    assert request.headers.get("x-goog-api-key") == "scripted", request.headers
                     assert key not in request.target, request.target
 
 
