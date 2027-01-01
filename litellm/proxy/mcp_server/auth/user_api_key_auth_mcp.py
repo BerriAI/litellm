@@ -32,6 +32,7 @@ from litellm.proxy._types import (
     LiteLLM_ObjectPermissionTable,
     LiteLLM_TeamMembership,
     LiteLLM_TeamTable,
+    LitellmUserRoles,
     ProxyException,
     SpecialHeaders,
     SpecialMCPServerName,
@@ -2329,7 +2330,7 @@ class MCPRequestHandler:
         access: MCPServerAccess,
         user_api_key_auth: UserAPIKeyAuth | None,
     ) -> MCPServerAccess:
-        if user_api_key_auth is None or not MCPRequestHandler.is_personal_key_inheriting_team_grants(user_api_key_auth):
+        if user_api_key_auth is None or not MCPRequestHandler.inherits_multi_team_mcp_grants(user_api_key_auth):
             return access
         caller_capped, caller_restricts = await MCPRequestHandler.apply_agent_caller_ceiling(
             access.server_ids,
@@ -2794,10 +2795,9 @@ class MCPRequestHandler:
         ``auth`` unchanged for callers without inherited team grants. For an admitted subject or personal
         key whose call is reached through a team's grant, a copy carrying that team's ``team_id`` and
         owning ``org_id`` so the team's budget accumulates and the right org is charged."""
-        from litellm.proxy.auth.auth_checks import personal_key_inherits_team_grants
-
-        if not is_mcp_admitted_user_subject(auth) and not personal_key_inherits_team_grants(auth):
+        if not is_mcp_admitted_user_subject(auth) and not MCPRequestHandler.inherits_multi_team_mcp_grants(auth):
             return auth
+        is_jwt_fallback: Final = MCPRequestHandler.is_jwt_db_fallback_inheriting_team_grants(auth)
         try:
             from litellm.proxy.mcp_server.mcp_server_manager import global_mcp_server_manager
             from litellm.proxy.mcp_server.operations import (
@@ -2831,8 +2831,8 @@ class MCPRequestHandler:
                     else strip_known_server_prefix(resolved_tool_name, server),
                 )
             )
-            if source is None or not source.team_id:
-                return auth
+            if source is None or not source.team_id or source.mcp_grant_source == "user":
+                return MCPRequestHandler.strip_jwt_db_fallback_team_fields(auth) if is_jwt_fallback else auth
             if is_mcp_admitted_user_subject(auth):
                 return auth.model_copy(
                     update=MappingProxyType(
@@ -2843,8 +2843,22 @@ class MCPRequestHandler:
                         }
                     )
                 )
+            jwt_fallback_team_fields: Final[Mapping[str, object]] = (
+                MappingProxyType(
+                    {
+                        "team_alias": source.team_alias,
+                        "team_blocked": source.team_blocked,
+                        "team_object_permission_id": source.team_object_permission_id,
+                        "team_object_permission": source.team_object_permission,
+                        "jwt_db_fallback_team_ids": None,
+                    }
+                )
+                if is_jwt_fallback
+                else MappingProxyType({})
+            )
             source_auth_update: Final = MappingProxyType(
                 {
+                    **jwt_fallback_team_fields,
                     "team_id": source.team_id,
                     "org_id": source.org_id,
                     "team_metadata": source.team_metadata,
@@ -2865,15 +2879,22 @@ class MCPRequestHandler:
                 billed_update: Final = await team_grant_billing_auth_update(member, team_object, team_membership)
             except Exception as e:  # noqa: BLE001  # retain team controls when organization attribution fails
                 verbose_logger.warning("MCP billing controls lookup failed for team %r: %s", team_object.team_id, e)
-                return auth.model_copy(
-                    update=team_grant_auth_update(
-                        team_object,
-                        team_membership,
-                        member.user_id,
-                        key_org_id=auth.org_id,
-                    )
+                fallback_team_update: Final = team_grant_auth_update(
+                    team_object,
+                    team_membership,
+                    member.user_id,
+                    key_org_id=auth.org_id,
                 )
-            return auth.model_copy(update=billed_update)
+                return auth.model_copy(
+                    update=MappingProxyType({**jwt_fallback_team_fields, **fallback_team_update})
+                    if is_jwt_fallback
+                    else fallback_team_update
+                )
+            return auth.model_copy(
+                update=MappingProxyType({**jwt_fallback_team_fields, **billed_update})
+                if is_jwt_fallback
+                else billed_update
+            )
         except Exception as e:  # noqa: BLE001  # attribution must never fail an authorized call
             verbose_logger.warning("MCP billing attribution failed for %r, billing the user: %s", tool_name, e)
             return auth
@@ -2888,7 +2909,7 @@ class MCPRequestHandler:
     ) -> UserAPIKeyAuth | None:
         if guardrail_auth is not None or user_api_key_auth is None or server is None:
             return guardrail_auth if guardrail_auth is not None else user_api_key_auth
-        if not MCPRequestHandler.is_personal_key_inheriting_team_grants(user_api_key_auth):
+        if not MCPRequestHandler.inherits_multi_team_mcp_grants(user_api_key_auth):
             return user_api_key_auth
         return await MCPRequestHandler.billing_auth_for_tool_call(
             user_api_key_auth,
@@ -2903,11 +2924,12 @@ class MCPRequestHandler:
         user_api_key_auth: UserAPIKeyAuth, server: MCPServer
     ) -> tuple[UserAPIKeyAuth, ...]:
         """The auths whose guardrail selections apply to listing ``server``'s tools: the caller, or for a
-        personal key reaching the server only through team grants, one copy per granting team in ``team_id``
+        caller reaching the server only through inherited team grants, one copy per granting team in ``team_id``
         order carrying that team's id, alias, and metadata, since ``guardrail_auth_for_call`` picks among
         those teams by the tool called and a listing names no tool."""
-        if not MCPRequestHandler.is_personal_key_inheriting_team_grants(user_api_key_auth):
+        if not MCPRequestHandler.inherits_multi_team_mcp_grants(user_api_key_auth):
             return (user_api_key_auth,)
+        is_jwt_fallback: Final = MCPRequestHandler.is_jwt_db_fallback_inheriting_team_grants(user_api_key_auth)
         sources: Final = sorted(
             (
                 granting
@@ -2916,14 +2938,32 @@ class MCPRequestHandler:
             ),
             key=lambda granting: granting.team_id or "",
         )
-        return tuple(
-            user_api_key_auth.model_copy(
-                update=MappingProxyType(
-                    {"team_id": source.team_id, "team_alias": source.team_alias, "team_metadata": source.team_metadata}
+        if sources:
+            return tuple(
+                user_api_key_auth.model_copy(
+                    update=MappingProxyType(
+                        {
+                            "team_id": source.team_id,
+                            "team_alias": source.team_alias,
+                            "team_metadata": source.team_metadata,
+                            **(
+                                {
+                                    "team_blocked": source.team_blocked,
+                                    "team_object_permission_id": source.team_object_permission_id,
+                                    "team_object_permission": source.team_object_permission,
+                                    "jwt_db_fallback_team_ids": None,
+                                }
+                                if is_jwt_fallback
+                                else {}
+                            ),
+                        }
+                    )
                 )
+                for source in sources
             )
-            for source in sources
-        ) or (user_api_key_auth,)
+        if is_jwt_fallback:
+            return (MCPRequestHandler.strip_jwt_db_fallback_team_fields(user_api_key_auth),)
+        return (user_api_key_auth,)
 
     @staticmethod
     async def _personal_key_team_auth_context(
@@ -3050,7 +3090,7 @@ class MCPRequestHandler:
             return MCPServerAccess(
                 server_ids=tuple(await MCPRequestHandler.resolve_admitted_subject_servers(user_api_key_auth)),
             )
-        if MCPRequestHandler.is_personal_key_inheriting_team_grants(user_api_key_auth):
+        if MCPRequestHandler.inherits_multi_team_mcp_grants(user_api_key_auth):
             return await MCPRequestHandler.resolve_personal_key_team_servers(user_api_key_auth)
         grant: Final = None if keyless_source else await MCPRequestHandler.additive_grant_sources(user_api_key_auth)
         if grant is None:
@@ -3108,6 +3148,102 @@ class MCPRequestHandler:
         return personal_key_inherits_team_grants(mcp_grant_view(auth))
 
     @staticmethod
+    def is_jwt_db_fallback_inheriting_team_grants(auth: UserAPIKeyAuth) -> bool:
+        """Whether ``auth`` is a modelless raw-JWT caller whose team was chosen by
+        ``fallback_to_db_teams`` without an explicit team claim or ``x-litellm-team-id`` header."""
+        granting: Final = mcp_grant_view(auth)
+        return bool(
+            granting.jwt_db_fallback_team_ids
+            and granting.api_key is None
+            and not granting.via_virtual_key
+            and granting.user_role != LitellmUserRoles.PROXY_ADMIN
+            and granting.managed_agent_context is None
+            and not is_mcp_admitted_user_subject(granting)
+        )
+
+    _CLEAR_JWT_DB_FALLBACK_TEAM_FIELDS: Final = MappingProxyType(
+        {
+            "team_id": None,
+            "team_alias": None,
+            "team_blocked": False,
+            "team_metadata": None,
+            "team_object_permission_id": None,
+            "team_object_permission": None,
+            "jwt_db_fallback_team_ids": None,
+        }
+    )
+
+    @staticmethod
+    def strip_jwt_db_fallback_team_fields(auth: UserAPIKeyAuth) -> UserAPIKeyAuth:
+        """Clear the arbitrary first DB-fallback team fields so personal-grant / open-channel
+        resolution, toolsets, guardrails, and billing never attribute to whichever DB team sorted first."""
+        return auth.model_copy(update=MCPRequestHandler._CLEAR_JWT_DB_FALLBACK_TEAM_FIELDS)
+
+    @staticmethod
+    def inherits_multi_team_mcp_grants(auth: UserAPIKeyAuth) -> bool:
+        return MCPRequestHandler.is_personal_key_inheriting_team_grants(
+            auth
+        ) or MCPRequestHandler.is_jwt_db_fallback_inheriting_team_grants(auth)
+
+    @staticmethod
+    async def _jwt_db_fallback_team_sources_with_org(
+        auth: UserAPIKeyAuth,
+    ) -> tuple[tuple[UserAPIKeyAuth, str | None], ...]:
+        """One single-team source per eligible DB-fallback team of a modelless raw-JWT caller,
+        with ``org_id=None`` on the pre-ceiling source and paired with the effective owning
+        ``org_id`` (``auth.org_id or team.organization_id``) so an org ceiling can cap non-empty
+        team grants without ever turning an org ceiling into a grant on an empty team."""
+        from litellm.proxy.auth.auth_checks import jwt_db_fallback_teams
+        from litellm.proxy.proxy_server import (
+            prisma_client,
+            proxy_logging_obj,
+            user_api_key_cache,
+        )
+
+        granting: Final = mcp_grant_view(auth)
+        fallback_ids: Final = granting.jwt_db_fallback_team_ids
+        if not fallback_ids:
+            return ()
+        teams: Final = await jwt_db_fallback_teams(
+            team_ids=fallback_ids,
+            valid_token=granting,
+            prisma_client=prisma_client,
+            user_api_key_cache=user_api_key_cache,
+            proxy_logging_obj=proxy_logging_obj,
+            check_db_only=bool(auth.requires_fresh_policy),
+        )
+        return tuple(
+            (
+                auth.model_copy(
+                    update=MappingProxyType(
+                        {
+                            "team_id": team.team_id,
+                            "team_alias": team.team_alias,
+                            "team_blocked": bool(team.blocked),
+                            "team_metadata": TypeAdapter(Mapping[str, object]).validate_python(
+                                team.model_dump().get("metadata") or {}
+                            ),
+                            "team_object_permission_id": team.object_permission_id,
+                            "team_object_permission": team.object_permission,
+                            "org_id": None,
+                            "jwt_db_fallback_team_ids": None,
+                        }
+                    )
+                ),
+                auth.org_id or team.organization_id,
+            )
+            for team in teams
+            if auth.org_id is None or team.organization_id in (None, auth.org_id)
+        )
+
+    @staticmethod
+    async def jwt_db_fallback_team_sources(auth: UserAPIKeyAuth) -> tuple[UserAPIKeyAuth, ...]:
+        return tuple(
+            source.model_copy(update={"org_id": effective_org_id}) if effective_org_id is not None else source
+            for source, effective_org_id in await MCPRequestHandler._jwt_db_fallback_team_sources_with_org(auth)
+        )
+
+    @staticmethod
     async def personal_key_team_sources(auth: UserAPIKeyAuth) -> tuple[UserAPIKeyAuth, ...]:
         """One source per current team of a personal key's owner, each resolving as the same key pinned
         to that team, so key/team inheritance and intersection hold exactly as for a team key. The
@@ -3160,24 +3296,84 @@ class MCPRequestHandler:
     async def personal_key_team_server_grants(
         auth: UserAPIKeyAuth,
     ) -> tuple[tuple[UserAPIKeyAuth, MCPServerAccess], ...]:
-        async def resolve_source(source: UserAPIKeyAuth) -> tuple[UserAPIKeyAuth, MCPServerAccess]:
+        is_jwt_fallback: Final = MCPRequestHandler.is_jwt_db_fallback_inheriting_team_grants(auth)
+
+        async def resolve_source(
+            source: UserAPIKeyAuth,
+            effective_org_id: str | None = None,
+            toolset_scope: Mapping[str, Sequence[str]] | None = None,
+        ) -> tuple[UserAPIKeyAuth, MCPServerAccess]:
             try:
-                return source, await MCPRequestHandler.get_mcp_server_access(
+                base_access: Final = await MCPRequestHandler.get_mcp_server_access(
                     source,
                     require_readable_team_policy=True,
                 )
+                resolved_source = source
+                resolved_access = base_access
+                if is_jwt_fallback and effective_org_id is not None:
+                    resolved_source = source.model_copy(update={"org_id": effective_org_id})
+                    if base_access.server_ids:
+                        capped, _ = await MCPRequestHandler._apply_primary_org_ceiling(
+                            list(base_access.server_ids),
+                            resolved_source,
+                            has_lower_level_mcp_restrictions=True,
+                            keyless_source=True,
+                        )
+                        resolved_access = MCPServerAccess(server_ids=tuple(capped), scope="scoped")
+                if toolset_scope is not None:
+                    narrowed_ids: Final = tuple(
+                        server_id for server_id in resolved_access.server_ids if server_id in toolset_scope
+                    )
+                    resolved_access = MCPServerAccess(server_ids=narrowed_ids, scope="scoped")
             except Exception as e:  # noqa: BLE001  # an unreadable team grant must not widen inherited access
                 verbose_logger.warning("MCP access lookup failed for owner team %r: %s", source.team_id, e)
                 return source, MCPServerAccess(server_ids=(), scope="scoped")
+            else:
+                return resolved_source, resolved_access
 
         async def load() -> tuple[tuple[UserAPIKeyAuth, MCPServerAccess], ...]:
-            teams: Final = await MCPRequestHandler.personal_key_team_sources(auth)
+            try:
+                toolset_scope: Final = await MCPRequestHandler._toolset_scope(auth) if is_jwt_fallback else None
+            except Exception as e:  # noqa: BLE001  # an unreadable pinned toolset must fail closed
+                verbose_logger.warning("MCP toolset scope lookup failed for %r: %s", auth.mcp_toolset_id, e)
+                return ()
+            team_entries: Final[tuple[tuple[UserAPIKeyAuth, str | None], ...]] = (
+                await MCPRequestHandler._jwt_db_fallback_team_sources_with_org(auth)
+                if is_jwt_fallback
+                else tuple((source, None) for source in await MCPRequestHandler.personal_key_team_sources(auth))
+            )
             grant: Final = await MCPRequestHandler.additive_grant_sources(auth)
             if grant is not None and grant.team is None:
                 return ()
-            marked: Final = teams if grant is None else tuple(team.model_copy(update=_AS_TEAM_SOURCE) for team in teams)
-            added: Final = () if grant is None else grant.sources[1:]
-            return tuple(await asyncio.gather(*(resolve_source(source) for source in (*marked, *added))))
+            marked: Final = (
+                team_entries
+                if grant is None
+                else tuple(
+                    (team.model_copy(update=_AS_TEAM_SOURCE), effective_org_id)
+                    for team, effective_org_id in team_entries
+                )
+            )
+            added: Final = (
+                ()
+                if grant is None
+                else tuple(
+                    (
+                        MCPRequestHandler.strip_jwt_db_fallback_team_fields(source).model_copy(update={"org_id": None}),
+                        auth.org_id,
+                    )
+                    if is_jwt_fallback
+                    else (source, None)
+                    for source in grant.sources[1:]
+                )
+            )
+            return tuple(
+                await asyncio.gather(
+                    *(
+                        resolve_source(source, effective_org_id, toolset_scope)
+                        for source, effective_org_id in (*marked, *added)
+                    )
+                )
+            )
 
         if not _user_grants_are_additive():
             return await load()
@@ -3194,13 +3390,23 @@ class MCPRequestHandler:
         tool_name: str,
         grants: tuple[tuple[UserAPIKeyAuth, MCPServerAccess], ...] | None = None,
     ) -> UserAPIKeyAuth | None:
+        is_jwt_fallback: Final = MCPRequestHandler.is_jwt_db_fallback_inheriting_team_grants(auth)
         source_grants: Final = grants or await MCPRequestHandler.personal_key_team_server_grants(auth)
 
         async def _source_if_tool_allowed(source: UserAPIKeyAuth, access: MCPServerAccess) -> UserAPIKeyAuth | None:
             if server_id not in access.server_ids:
                 return None
             try:
-                allowed_tools: Final = await MCPRequestHandler._single_credential_tools(server_id, source)
+                raw_allowed_tools: Final = await MCPRequestHandler._single_credential_tools(
+                    server_id,
+                    source,
+                    fail_closed_org_ceiling=is_jwt_fallback,
+                )
+                allowed_tools: Final = (
+                    await MCPRequestHandler._narrow_tools_to_toolset(raw_allowed_tools, server_id, auth)
+                    if is_jwt_fallback
+                    else raw_allowed_tools
+                )
             except Exception as e:  # noqa: BLE001  # attribution metadata must not fail an authorized call
                 verbose_logger.warning("MCP tool attribution failed for team %r: %s", source.team_id, e)
                 return None
@@ -3277,16 +3483,35 @@ class MCPRequestHandler:
             global_mcp_server_manager,
         )
 
+        is_jwt_fallback: Final = MCPRequestHandler.is_jwt_db_fallback_inheriting_team_grants(auth)
         grants: Final = await MCPRequestHandler.personal_key_team_server_grants(auth)
+        own_auth: Final = MCPRequestHandler.strip_jwt_db_fallback_team_fields(auth) if is_jwt_fallback else auth
         if not any(server_id in access.server_ids for _source, access in grants):
             reachable: Final = server_id in await global_mcp_server_manager.operator_open_server_ids(
                 auth
             ) or await MCPRequestHandler.admin_view_unscoped(auth)
             if not reachable:
                 return ()
-            own_tools: Final = await MCPRequestHandler._single_credential_tools(server_id, auth)
-            return None if own_tools is None else tuple(own_tools)
-        return await MCPRequestHandler._tools_across_sources(server_id, auth, grants, auth)
+            own_tools: Final = await MCPRequestHandler._single_credential_tools(
+                server_id, own_auth, fail_closed_org_ceiling=is_jwt_fallback
+            )
+            narrowed_own: Final = (
+                await MCPRequestHandler._narrow_tools_to_toolset(own_tools, server_id, auth)
+                if is_jwt_fallback
+                else own_tools
+            )
+            return None if narrowed_own is None else tuple(narrowed_own)
+        combined: Final = await MCPRequestHandler._tools_across_sources(
+            server_id,
+            auth,
+            grants,
+            own_auth,
+            fail_closed_org_ceiling=is_jwt_fallback,
+        )
+        if not is_jwt_fallback:
+            return combined
+        narrowed: Final = await MCPRequestHandler._narrow_tools_to_toolset(_as_list(combined), server_id, auth)
+        return None if narrowed is None else tuple(narrowed)
 
     @staticmethod
     async def _additive_tools(
@@ -3304,6 +3529,8 @@ class MCPRequestHandler:
         auth: UserAPIKeyAuth,
         grants: tuple[tuple[UserAPIKeyAuth, MCPServerAccess], ...],
         team_source: UserAPIKeyAuth,
+        *,
+        fail_closed_org_ceiling: bool = False,
     ) -> tuple[str, ...] | None:
         """Union over the sources granting ``server_id`` (and ``team_source`` when it is only open to the team).
         Each resolves through the raising ``_single_credential_tools`` so a fault is never an allow-all."""
@@ -3314,7 +3541,12 @@ class MCPRequestHandler:
             else "scoped"
         )
         granted: Final = await asyncio.gather(
-            *(MCPRequestHandler._single_credential_tools(server_id, source) for source in granting)
+            *(
+                MCPRequestHandler._single_credential_tools(
+                    server_id, source, fail_closed_org_ceiling=fail_closed_org_ceiling
+                )
+                for source in granting
+            )
         )
         if any(tools is None for tools in granted):
             return None
@@ -3322,7 +3554,12 @@ class MCPRequestHandler:
             source.mcp_grant_source == "user" for source in granting
         ) and await MCPRequestHandler._reachable_without_a_grant(server_id, auth, team_scope)
         tool_lists: Final = (
-            (*granted, await MCPRequestHandler._single_credential_tools(server_id, team_source))
+            (
+                *granted,
+                await MCPRequestHandler._single_credential_tools(
+                    server_id, team_source, fail_closed_org_ceiling=fail_closed_org_ceiling
+                ),
+            )
             if open_to_team
             else tuple(granted)
         )
@@ -3763,7 +4000,7 @@ class MCPRequestHandler:
                 return await MCPRequestHandler.resolve_admitted_subject_tools(server_id, user_api_key_auth)
 
             if user_api_key_auth.mcp_grant_source is None:
-                if MCPRequestHandler.is_personal_key_inheriting_team_grants(user_api_key_auth):
+                if MCPRequestHandler.inherits_multi_team_mcp_grants(user_api_key_auth):
                     return _as_list(
                         await MCPRequestHandler.resolve_personal_key_team_tools(server_id, user_api_key_auth)
                     )
@@ -3820,6 +4057,7 @@ class MCPRequestHandler:
         user_api_key_auth: UserAPIKeyAuth,
         *,
         keyless_source: bool = False,
+        fail_closed_org_ceiling: bool = False,
     ) -> list[str] | None:  # mutable-ok: resolver returns a list
         """Tool allowlist on ``server_id`` for one credential pinned to at most one team: the key's own
         and its team's tool rules under the end-user, user, agent-caller, agent and org ceilings."""
@@ -3903,7 +4141,10 @@ class MCPRequestHandler:
             await MCPRequestHandler.apply_agent_caller_tool_ceiling(user_allowed_tools, server_id, user_api_key_auth)
         )
         return await MCPRequestHandler._apply_agent_and_org_tool_ceilings(
-            caller_allowed_tools, server_id, user_api_key_auth, keyless_source=keyless_source
+            caller_allowed_tools,
+            server_id,
+            user_api_key_auth,
+            keyless_source=keyless_source or fail_closed_org_ceiling,
         )
 
     @staticmethod

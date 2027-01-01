@@ -10,7 +10,7 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING, Final
 
 from litellm.models.user import LiteLLM_UserTable
-from litellm.proxy._types import JWTAuthBuilderResult, LiteLLM_JWTAuth
+from litellm.proxy._types import UI_TEAM_ID, JWTAuthBuilderResult, LiteLLM_JWTAuth
 from litellm.proxy.auth import core
 from litellm.proxy.auth import denial as auth_denial
 from litellm.proxy.auth.team_grants import team_grants
@@ -155,10 +155,84 @@ async def authorize(
     identity: Final = outcome.identity
     if not isinstance(identity, RustIdentity.Jwt):
         raise RuntimeError(f"rust auth authorized a JWT as something else: {identity!r}")
-    return jwt_result(identity, token)
+    from litellm.proxy import proxy_server  # noqa: PLC0415  # proxy_server imports this module
+
+    base_result: Final = jwt_result(identity, token)
+    fallback_team_ids: Final = db_fallback_team_ids(
+        base_result,
+        proxy_server.litellm_jwtauth,
+        verified_claims=identity.claims,
+        team_header_value=core.team_header(headers),
+        requested_model=model,
+    )
+    if fallback_team_ids is None:
+        return base_result
+    return jwt_result(identity, token, jwt_db_fallback_team_ids=fallback_team_ids)
 
 
-def jwt_result(identity: RustIdentity.Jwt, token: str | None) -> JWTAuthBuilderResult:
+def _has_rbac_team_id(
+    mapped: RustMappedClaims,
+    litellm_jwtauth: LiteLLM_JWTAuth,
+    selected_team_id: str | None,
+) -> bool:
+    if not mapped.object_id:
+        return False
+    if mapped.team_id is not None:
+        return True
+    if mapped.claim_user_id is not None:
+        return False
+    role_mappings: Final = litellm_jwtauth.role_mappings
+    if not role_mappings or not litellm_jwtauth.roles_jwt_field:
+        return False
+    return selected_team_id == mapped.object_id and any(
+        mapping.internal_role == LitellmUserRoles.TEAM for mapping in role_mappings
+    )
+
+
+def db_fallback_team_ids(
+    result: JWTAuthBuilderResult,
+    litellm_jwtauth: LiteLLM_JWTAuth,
+    *,
+    verified_claims: Mapping[str, object],
+    team_header_value: str | None = None,
+    requested_model: str | None = None,
+) -> tuple[str, ...] | None:
+    """Verified DB-fallback team IDs for a modelless raw-JWT caller whose team was chosen by
+    ``fallback_to_db_teams`` without an explicit team claim or ``x-litellm-team-id`` header.
+
+    Returns ``None`` whenever a single team was explicitly chosen, a model selected the team,
+    ``fallback_to_db_teams`` is disabled, DB fallback did not select a team, or the user has
+    fewer than two distinct DB team memberships.
+    """
+    if not litellm_jwtauth.fallback_to_db_teams:
+        return None
+    has_managed_agent: Final = "managed_agent_context" in result and result["managed_agent_context"] is not None
+    if result["is_proxy_admin"] or has_managed_agent:
+        return None
+    if team_header_value:
+        return None
+    if requested_model:
+        return None
+    if not result["team_id"]:
+        return None
+    user: Final = result["user_object"]
+    if user is None or not user.teams:
+        return None
+    mapped: Final = claims(verified_claims, litellm_jwtauth)
+    if mapped.all_team_ids or mapped.team_alias:
+        return None
+    if _has_rbac_team_id(mapped, litellm_jwtauth, result["team_id"]):
+        return None
+    team_ids: Final = tuple(dict.fromkeys(team_id for team_id in user.teams if team_id and team_id != UI_TEAM_ID))
+    return team_ids if len(team_ids) > 1 else None
+
+
+def jwt_result(
+    identity: RustIdentity.Jwt,
+    token: str | None,
+    *,
+    jwt_db_fallback_team_ids: tuple[str, ...] | None = None,
+) -> JWTAuthBuilderResult:
     """The `JWTAuthBuilderResult` `authorize_jwt` returned for `token`, from the core's ids and rows."""
     end_user: Final = identity.end_user
     return JWTAuthBuilderResult(
@@ -175,6 +249,7 @@ def jwt_result(identity: RustIdentity.Jwt, token: str | None) -> JWTAuthBuilderR
         token=token or "",
         team_membership=identity.membership,
         jwt_claims=dict(identity.claims),
+        jwt_db_fallback_team_ids=jwt_db_fallback_team_ids,
         agent_id=identity.agent_id,
         managed_agent_context=identity.managed_agent,
     )
@@ -214,6 +289,8 @@ def auth_from_result(result: JWTAuthBuilderResult, parent_otel_span: Span | None
         ),
     )
     auth.managed_agent_context = result.get("managed_agent_context")
+    if "jwt_db_fallback_team_ids" in result:
+        auth.jwt_db_fallback_team_ids = result["jwt_db_fallback_team_ids"]
     if auth.managed_agent_context is None:
         auth.jwt_agent_id = auth.agent_id
     auth._managed_delegation_verified = (  # pyright: ignore[reportPrivateUsage]  # JWT admission produces the one-shot proof consumed by managed authorization

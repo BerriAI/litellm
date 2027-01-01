@@ -201,6 +201,21 @@ async def toolset_grant_contexts(
     )
 
     if not is_keyless_mcp_subject(user_api_key_auth):
+        if MCPRequestHandler.is_jwt_db_fallback_inheriting_team_grants(user_api_key_auth):
+            fallback_sources: Final = await MCPRequestHandler.jwt_db_fallback_team_sources(user_api_key_auth)
+            try:
+                fallback_grant: Final = await MCPRequestHandler.additive_grant_sources(user_api_key_auth)
+            except Exception as exc:  # noqa: BLE001  # an unreadable user grant grants no toolset
+                verbose_logger.warning("MCP toolset grants: user grant unreadable: %s", exc)
+                return ()
+            if fallback_grant is None:
+                return fallback_sources
+            if fallback_grant.team is None:
+                return ()
+            return (
+                *fallback_sources,
+                *(MCPRequestHandler.strip_jwt_db_fallback_team_fields(source) for source in fallback_grant.sources[1:]),
+            )
         try:
             grant: Final = await MCPRequestHandler.additive_grant_sources(user_api_key_auth)
         except Exception as exc:  # noqa: BLE001  # an unreadable user grant grants no toolset

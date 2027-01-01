@@ -318,6 +318,11 @@ class UserAPIKeyAuth(LiteLLM_VerificationTokenView):  # the expected response ob
     mcp_passthrough_team_id: str | None = Field(default=None, exclude=True, repr=False)
     mcp_authorization_is_admission_credential: bool = Field(default=False, exclude=True)
     mcp_toolset_id: str | None = Field(default=None, exclude=True)
+    # Verified DB-fallback team IDs for a modelless raw-JWT caller whose team was chosen by
+    # fallback_to_db_teams without an explicit team claim or x-litellm-team-id header.
+    # Server-only: set only via post-construction assignment in JWT auth projection and stripped
+    # from validated input so caller-controlled data can never forge team entitlements.
+    jwt_db_fallback_team_ids: tuple[str, ...] | None = Field(default=None, exclude=True)
     authenticated_by_custom_auth: bool = Field(default=False, exclude=True)
     impersonated_by: str | None = Field(default=None, exclude=True)
     via_oauth2_introspection: bool = Field(default=False, exclude=True)
@@ -397,6 +402,7 @@ class UserAPIKeyAuth(LiteLLM_VerificationTokenView):  # the expected response ob
         values.pop("mcp_passthrough_team_id", None)
         values.pop("mcp_authorization_is_admission_credential", None)
         values.pop("mcp_toolset_id", None)
+        values.pop("jwt_db_fallback_team_ids", None)
         values.pop("via_oauth2_introspection", None)
         values.pop("via_trusted_header", None)
         values.pop("via_virtual_key", None)
