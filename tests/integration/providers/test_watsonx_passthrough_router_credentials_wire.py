@@ -4,7 +4,7 @@ from pathlib import Path
 from typing import Final
 
 import yaml
-from integration._support.client import Gateway, JsonValue, object_value
+from integration._support.client import Gateway, JsonValue, object_value, string_value
 from integration._support.process import owned_proxy
 from integration._support.wire import Reply, Request, wire_server
 
@@ -383,3 +383,26 @@ def test_watsonx_passthrough_serves_a_model_less_call_with_the_equal_deployment_
                 )
                 assert no_common.status_code == 403, no_common.text
                 assert wire.drain() == (), "a key and team with no deployment in common reached the upstream"
+
+                group_team: Final = scenario.team(models=["something-else"])
+                group: Final = candidate.request(
+                    "POST",
+                    "/v1/access_group",
+                    {
+                        "access_group_name": f"integration-{uuid.uuid4().hex}",
+                        "access_model_names": ["wx-second"],
+                        "assigned_team_ids": [group_team],
+                    },
+                )
+                assert group.status_code == 201, group.text
+                scenario.cleanups.callback(
+                    candidate.request, "DELETE", f"/v1/access_group/{string_value(group.json()['access_group_id'])}"
+                )
+                team_group_second: Final = candidate.request(
+                    "GET",
+                    "/watsonx/ml/v4/deployments",
+                    key=scenario.key(team_id=group_team, models=["wx-second"], allowed_passthrough_routes=["/watsonx"]),
+                    params=params,
+                )
+                assert team_group_second.status_code == 200, team_group_second.text
+                assert team_group_second.json()["served_by"] == "second", team_group_second.text
