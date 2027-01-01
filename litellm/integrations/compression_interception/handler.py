@@ -39,7 +39,11 @@ from litellm.types.integrations.custom_logger import (
     AgenticLoopRequestPatch,
 )
 from litellm.types.utils import CallTypes
-from litellm.utils import ModelInfoLookupMiss, lookup_model_info_for_registration
+from litellm.utils import (
+    ModelInfoLookupMiss,
+    catalog_with_runtime_registrations,
+    lookup_model_info_for_registration,
+)
 
 LITELLM_CONTENT_RETRIEVE_TOOL_NAME: Final = "litellm_content_retrieve"
 _CACHE_TTL_SECONDS: Final = 15 * 60
@@ -112,7 +116,8 @@ def _window_is_known(model: str, model_info: Mapping[str, object]) -> bool:
     mapped: Final = lookup_model_info_for_registration(model, None)
     if isinstance(mapped, ModelInfoLookupMiss):
         return False
-    limit: Final = mapped.get("max_input_tokens")
+    row: Final = catalog_with_runtime_registrations().get(mapped["key"])
+    limit: Final = None if row is None else row.get("max_input_tokens")
     return isinstance(limit, int) and limit > 0
 
 
@@ -247,7 +252,8 @@ class CompressionInterceptionLogger(CustomLogger):
         )
         # TODO(#61439): compress GitHub Copilot like every other route once a Copilot login that can call Claude on
         # /v1/messages gives live proof there. Until then its requests are compressed as before that change, apart
-        # from the character cut on a request that would overflow a known window.
+        # from the character cut on a request that would overflow a known window and the tool call input every
+        # pass that drops tool exchanges now counts.
         context_window: Final = _context_window(catalog_model, model_info)
         window_is_known: Final = _window_is_known(catalog_model, model_info)
         reads_back: Final = not _is_github_copilot(model, kwargs)
@@ -284,8 +290,8 @@ class CompressionInterceptionLogger(CustomLogger):
         # whole cannot answer a read-back, so its request is never offered the retrieval tool. A GitHub Copilot
         # request cannot read a cut back either, so it gets the second pass, the only one that cuts its messages by
         # characters, only past a known window. A pass that cannot read its cut back cuts by characters only past a
-        # window from the model's own cost map row or the deployment, since a request past an assumed or
-        # family-default window may still fit the real one.
+        # window from the model's own cost map row or the deployment, never the copy a Router writes for it, since a
+        # request past an assumed or family-default window may still fit the real one.
         first_pass: Final = await compress_request(
             drops_left_out_tool_exchanges=not reads_back or left_whole_until_overflow,
             trigger=max(self.compression_trigger, context_window)

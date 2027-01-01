@@ -10,6 +10,7 @@ from unittest.mock import MagicMock
 import pytest
 from pydantic import TypeAdapter
 
+from litellm import Router
 from litellm.compression import compress
 from litellm.compression.message_stubbing import UNREADABLE_TOOL_RESULT_STUB
 from litellm.integrations.compression_interception.handler import (
@@ -742,6 +743,7 @@ async def test_follow_up_resends_the_compressed_history_its_replayed_thinking_wa
 
 
 _MESSAGES: Final = TypeAdapter(list[dict[str, object]])
+_MODEL_INFO: Final = TypeAdapter(dict[str, object])
 _SAVINGS_METADATA: Final = TypeAdapter(dict[str, CompressionSavingsMetadata])
 
 
@@ -1045,6 +1047,15 @@ _ONE_LINE_EXPORT_PAST_THE_ASSUMED_WINDOW: Final = "".join(f"record {i} shipped; 
 async def test_a_route_that_cannot_read_a_cut_back_cuts_a_long_line_only_past_a_known_window(
     deployment: dict[str, object], cut_by_characters: bool
 ) -> None:
+    Router(
+        model_list=[
+            {
+                "model_name": "deployment-under-test",
+                "litellm_params": {"model": str(deployment["model"])},
+                "model_info": _MODEL_INFO.validate_python(deployment.get("model_info", {})),
+            }
+        ]
+    )
     logger: Final = CompressionInterceptionLogger(compression_trigger=5000, compression_target=2000)
 
     sent: Final = await logger.async_pre_call_deployment_hook(
