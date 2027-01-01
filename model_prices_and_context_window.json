@@ -6189,7 +6189,10 @@
         "supports_tool_choice": true,
         "supports_vision": true,
         "supports_web_search": true,
-        "supports_xhigh_reasoning_effort": true
+        "supports_xhigh_reasoning_effort": true,
+        "supports_logit_bias": false,
+        "supports_stop_sequences": false,
+        "supports_sampling_params": false
     },
     "azure_ai/gpt-astra-latest": {
         "alias_of": "azure_ai/gpt-6.2-astra"
@@ -6323,7 +6326,10 @@
         "supports_tool_choice": true,
         "supports_vision": true,
         "supports_web_search": true,
-        "supports_xhigh_reasoning_effort": true
+        "supports_xhigh_reasoning_effort": true,
+        "supports_logit_bias": false,
+        "supports_stop_sequences": false,
+        "supports_sampling_params": false
     },
     "azure_ai/gpt-6.1-sol": {
         "deprecation_date": "2028-03-11",
@@ -6385,7 +6391,10 @@
         "supports_tool_choice": true,
         "supports_vision": true,
         "supports_web_search": true,
-        "supports_xhigh_reasoning_effort": true
+        "supports_xhigh_reasoning_effort": true,
+        "supports_logit_bias": false,
+        "supports_stop_sequences": false,
+        "supports_sampling_params": false
     },
     "azure_ai/gpt-sol-latest": {
         "alias_of": "azure_ai/gpt-6.2-sol"
@@ -6596,7 +6605,10 @@
         "supports_vision": true,
         "supports_xhigh_reasoning_effort": true,
         "deprecation_date": "2028-01-11",
-        "deprecation_source": "https://learn.microsoft.com/en-us/azure/foundry/openai/concepts/model-retirement-schedule"
+        "deprecation_source": "https://learn.microsoft.com/en-us/azure/foundry/openai/concepts/model-retirement-schedule",
+        "supports_logit_bias": false,
+        "supports_stop_sequences": false,
+        "supports_sampling_params": false
     },
     "azure_ai/gpt-5.6-sol-2026-07-09": {
         "input_cost_per_token_above_272k_tokens": 1e-05,
@@ -6651,7 +6663,10 @@
         "supports_vision": true,
         "supports_xhigh_reasoning_effort": true,
         "deprecation_date": "2028-01-11",
-        "deprecation_source": "https://learn.microsoft.com/en-us/azure/foundry/openai/concepts/model-retirement-schedule"
+        "deprecation_source": "https://learn.microsoft.com/en-us/azure/foundry/openai/concepts/model-retirement-schedule",
+        "supports_logit_bias": false,
+        "supports_stop_sequences": false,
+        "supports_sampling_params": false
     },
     "azure_ai/gpt-5.6-terra": {
         "input_cost_per_token_above_272k_tokens": 4e-06,
@@ -6706,7 +6721,10 @@
         "supports_vision": true,
         "supports_xhigh_reasoning_effort": true,
         "deprecation_date": "2028-01-11",
-        "deprecation_source": "https://learn.microsoft.com/en-us/azure/foundry/openai/concepts/model-retirement-schedule"
+        "deprecation_source": "https://learn.microsoft.com/en-us/azure/foundry/openai/concepts/model-retirement-schedule",
+        "supports_logit_bias": false,
+        "supports_stop_sequences": false,
+        "supports_sampling_params": false
     },
     "azure_ai/gpt-5.6-terra-2026-07-09": {
         "input_cost_per_token_above_272k_tokens": 4e-06,
@@ -6761,7 +6779,10 @@
         "supports_vision": true,
         "supports_xhigh_reasoning_effort": true,
         "deprecation_date": "2028-01-11",
-        "deprecation_source": "https://learn.microsoft.com/en-us/azure/foundry/openai/concepts/model-retirement-schedule"
+        "deprecation_source": "https://learn.microsoft.com/en-us/azure/foundry/openai/concepts/model-retirement-schedule",
+        "supports_logit_bias": false,
+        "supports_stop_sequences": false,
+        "supports_sampling_params": false
     },
     "azure_ai/gpt-5.6-luna": {
         "cache_creation_input_token_cost_above_12hr_above_272k_tokens_priority": 1e-06,
@@ -6819,7 +6840,10 @@
         "supports_vision": true,
         "supports_xhigh_reasoning_effort": true,
         "deprecation_date": "2028-01-11",
-        "deprecation_source": "https://learn.microsoft.com/en-us/azure/foundry/openai/concepts/model-retirement-schedule"
+        "deprecation_source": "https://learn.microsoft.com/en-us/azure/foundry/openai/concepts/model-retirement-schedule",
+        "supports_logit_bias": false,
+        "supports_stop_sequences": false,
+        "supports_sampling_params": false
     },
     "azure_ai/gpt-5.6-luna-2026-07-09": {
         "cache_creation_input_token_cost_above_12hr_above_272k_tokens_priority": 1e-06,
@@ -6877,7 +6901,10 @@
         "supports_vision": true,
         "supports_xhigh_reasoning_effort": true,
         "deprecation_date": "2028-01-11",
-        "deprecation_source": "https://learn.microsoft.com/en-us/azure/foundry/openai/concepts/model-retirement-schedule"
+        "deprecation_source": "https://learn.microsoft.com/en-us/azure/foundry/openai/concepts/model-retirement-schedule",
+        "supports_logit_bias": false,
+        "supports_stop_sequences": false,
+        "supports_sampling_params": false
     },
     "azure_ai/gpt-5.5": {
         "successor_model": "azure_ai/gpt-6.1-sol",
@@ -6928,7 +6955,10 @@
         "supports_web_search": true,
         "supports_none_reasoning_effort": true,
         "supports_xhigh_reasoning_effort": true,
-        "supports_minimal_reasoning_effort": false
+        "supports_minimal_reasoning_effort": false,
+        "supports_logit_bias": false,
+        "supports_stop_sequences": false,
+        "supports_sampling_params": false
     },
     "azure_ai/gpt-chat-latest": {
         "cache_read_input_token_cost": 5e-07,
@@ -6966,7 +6996,10 @@
         "supports_system_messages": true,
         "supports_tool_choice": true,
         "supports_vision": true,
-        "supports_web_search": true
+        "supports_web_search": true,
+        "supports_logit_bias": false,
+        "supports_stop_sequences": false,
+        "supports_sampling_params": false
     },
     "azure_ai/gpt-image-2": {
         "cache_read_input_image_token_cost": 2e-06,
@@ -7108,7 +7141,10 @@
         "supports_web_search": true,
         "supports_none_reasoning_effort": true,
         "supports_xhigh_reasoning_effort": true,
-        "supports_minimal_reasoning_effort": false
+        "supports_minimal_reasoning_effort": false,
+        "supports_logit_bias": false,
+        "supports_stop_sequences": false,
+        "supports_sampling_params": false
     },
     "azure_ai/gpt-5.5-2026-04-24": {
         "successor_model": "azure_ai/gpt-6.1-sol",
@@ -7159,7 +7195,10 @@
         "supports_web_search": true,
         "supports_none_reasoning_effort": true,
         "supports_xhigh_reasoning_effort": true,
-        "supports_minimal_reasoning_effort": false
+        "supports_minimal_reasoning_effort": false,
+        "supports_logit_bias": false,
+        "supports_stop_sequences": false,
+        "supports_sampling_params": false
     },
     "azure_ai/gpt-5.4": {
         "deprecation_date": "2027-09-02",
@@ -7213,7 +7252,10 @@
         "output_cost_per_token_above_272k_tokens_flex": 1.125e-05,
         "output_cost_per_token_flex": 7.5e-06,
         "supports_xhigh_reasoning_effort": true,
-        "supports_minimal_reasoning_effort": true
+        "supports_minimal_reasoning_effort": true,
+        "supports_logit_bias": false,
+        "supports_stop_sequences": false,
+        "supports_sampling_params": false
     },
     "azure_ai/gpt-5.4-2026-03-05": {
         "deprecation_date": "2027-09-02",
@@ -7267,7 +7309,10 @@
         "output_cost_per_token_above_272k_tokens_flex": 1.125e-05,
         "output_cost_per_token_flex": 7.5e-06,
         "supports_xhigh_reasoning_effort": true,
-        "supports_minimal_reasoning_effort": true
+        "supports_minimal_reasoning_effort": true,
+        "supports_logit_bias": false,
+        "supports_stop_sequences": false,
+        "supports_sampling_params": false
     },
     "azure_ai/gpt-5.4-pro": {
         "successor_model": "azure/gpt-5.5-pro",
@@ -7319,7 +7364,10 @@
         "supports_web_search": true,
         "supports_none_reasoning_effort": false,
         "supports_xhigh_reasoning_effort": true,
-        "supports_minimal_reasoning_effort": false
+        "supports_minimal_reasoning_effort": false,
+        "supports_logit_bias": false,
+        "supports_stop_sequences": false,
+        "supports_sampling_params": false
     },
     "azure_ai/gpt-5.4-pro-2026-03-05": {
         "successor_model": "azure/gpt-5.5-pro",
@@ -7371,7 +7419,10 @@
         "supports_web_search": true,
         "supports_none_reasoning_effort": false,
         "supports_xhigh_reasoning_effort": true,
-        "supports_minimal_reasoning_effort": false
+        "supports_minimal_reasoning_effort": false,
+        "supports_logit_bias": false,
+        "supports_stop_sequences": false,
+        "supports_sampling_params": false
     },
     "azure_ai/gpt-5.4-mini": {
         "successor_model": "azure_ai/gpt-6.1-terra",
@@ -7466,7 +7517,10 @@
         "input_cost_per_token_flex": 3.75e-07,
         "output_cost_per_token_flex": 2.25e-06,
         "supports_xhigh_reasoning_effort": true,
-        "supports_minimal_reasoning_effort": false
+        "supports_minimal_reasoning_effort": false,
+        "supports_logit_bias": false,
+        "supports_stop_sequences": false,
+        "supports_sampling_params": false
     },
     "azure_ai/gpt-5.4-nano": {
         "successor_model": "azure_ai/gpt-6-luna",
@@ -7512,7 +7566,10 @@
         "input_cost_per_token_flex": 1e-07,
         "output_cost_per_token_flex": 6.25e-07,
         "supports_xhigh_reasoning_effort": true,
-        "supports_minimal_reasoning_effort": false
+        "supports_minimal_reasoning_effort": false,
+        "supports_logit_bias": false,
+        "supports_stop_sequences": false,
+        "supports_sampling_params": false
     },
     "azure_ai/gpt-5.4-nano-2026-03-17": {
         "successor_model": "azure_ai/gpt-6-luna",
@@ -7558,7 +7615,10 @@
         "input_cost_per_token_flex": 1e-07,
         "output_cost_per_token_flex": 6.25e-07,
         "supports_xhigh_reasoning_effort": true,
-        "supports_minimal_reasoning_effort": false
+        "supports_minimal_reasoning_effort": false,
+        "supports_logit_bias": false,
+        "supports_stop_sequences": false,
+        "supports_sampling_params": false
     },
     "azure_ai/model_router": {
         "successor_model": "azure_ai/MAI-Thinking-1",
@@ -7799,7 +7859,10 @@
         "supports_system_messages": true,
         "supports_tool_choice": true,
         "supports_vision": true,
-        "cache_read_input_token_cost_batches": 6.875e-08
+        "cache_read_input_token_cost_batches": 6.875e-08,
+        "supports_logit_bias": false,
+        "supports_stop_sequences": false,
+        "supports_sampling_params": false
     },
     "azure/eu/gpt-5-mini-2025-08-07": {
         "cache_read_input_token_cost": 2.75e-08,
@@ -7845,7 +7908,10 @@
         "supports_system_messages": true,
         "supports_tool_choice": true,
         "supports_vision": true,
-        "cache_read_input_token_cost_batches": 1.375e-08
+        "cache_read_input_token_cost_batches": 1.375e-08,
+        "supports_logit_bias": false,
+        "supports_stop_sequences": false,
+        "supports_sampling_params": false
     },
     "azure/eu/gpt-5.1": {
         "deprecation_date": "2027-07-13",
@@ -7894,7 +7960,10 @@
             "search_context_size_low": 0.014,
             "search_context_size_medium": 0.014
         },
-        "source": "https://prices.azure.com/api/retail/prices?$filter=serviceName%20eq%20'Foundry%20Models'%20and%20armRegionName%20eq%20'eastus'%20and%20priceType%20eq%20'Consumption'"
+        "source": "https://prices.azure.com/api/retail/prices?$filter=serviceName%20eq%20'Foundry%20Models'%20and%20armRegionName%20eq%20'eastus'%20and%20priceType%20eq%20'Consumption'",
+        "supports_logit_bias": false,
+        "supports_stop_sequences": false,
+        "supports_sampling_params": false
     },
     "azure/eu/gpt-5.1-codex": {
         "deprecation_date": "2027-05-15",
@@ -7930,7 +7999,10 @@
         "supports_response_schema": true,
         "supports_system_messages": false,
         "supports_tool_choice": true,
-        "supports_vision": true
+        "supports_vision": true,
+        "supports_logit_bias": false,
+        "supports_stop_sequences": false,
+        "supports_sampling_params": false
     },
     "azure/eu/gpt-5.1-codex-mini": {
         "successor_model": "azure/eu/gpt-5.6-terra",
@@ -7966,7 +8038,10 @@
         "supports_response_schema": true,
         "supports_system_messages": false,
         "supports_tool_choice": true,
-        "supports_vision": true
+        "supports_vision": true,
+        "supports_logit_bias": false,
+        "supports_stop_sequences": false,
+        "supports_sampling_params": false
     },
     "azure/eu/gpt-5-nano-2025-08-07": {
         "cache_read_input_token_cost": 5.5e-09,
@@ -8009,7 +8084,10 @@
         "supports_system_messages": true,
         "supports_tool_choice": true,
         "supports_vision": true,
-        "cache_read_input_token_cost_batches": 2.75e-09
+        "cache_read_input_token_cost_batches": 2.75e-09,
+        "supports_logit_bias": false,
+        "supports_stop_sequences": false,
+        "supports_sampling_params": false
     },
     "azure/eu/o1": {
         "cache_read_input_token_cost": 8.25e-06,
@@ -8259,7 +8337,10 @@
             "search_context_size_low": 0.014,
             "search_context_size_medium": 0.014
         },
-        "source": "https://prices.azure.com/api/retail/prices?$filter=serviceName%20eq%20'Foundry%20Models'%20and%20armRegionName%20eq%20'eastus'%20and%20priceType%20eq%20'Consumption'"
+        "source": "https://prices.azure.com/api/retail/prices?$filter=serviceName%20eq%20'Foundry%20Models'%20and%20armRegionName%20eq%20'eastus'%20and%20priceType%20eq%20'Consumption'",
+        "supports_logit_bias": false,
+        "supports_stop_sequences": false,
+        "supports_sampling_params": false
     },
     "azure/global/gpt-5.1-codex": {
         "successor_model": "azure/gpt-5.6-sol",
@@ -8295,7 +8376,10 @@
         "supports_response_schema": true,
         "supports_system_messages": false,
         "supports_tool_choice": true,
-        "supports_vision": true
+        "supports_vision": true,
+        "supports_logit_bias": false,
+        "supports_stop_sequences": false,
+        "supports_sampling_params": false
     },
     "azure/global/gpt-5.1-codex-mini": {
         "successor_model": "azure/gpt-5.6-terra",
@@ -8331,7 +8415,10 @@
         "supports_response_schema": true,
         "supports_system_messages": false,
         "supports_tool_choice": true,
-        "supports_vision": true
+        "supports_vision": true,
+        "supports_logit_bias": false,
+        "supports_stop_sequences": false,
+        "supports_sampling_params": false
     },
     "azure/gpt-3.5-turbo": {
         "input_cost_per_token": 5e-07,
@@ -9733,7 +9820,10 @@
         },
         "source": "https://prices.azure.com/api/retail/prices?$filter=serviceName%20eq%20'Foundry%20Models'%20and%20armRegionName%20eq%20'eastus'%20and%20priceType%20eq%20'Consumption'",
         "supports_minimal_reasoning_effort": true,
-        "cache_read_input_token_cost_batches": 6.25e-08
+        "cache_read_input_token_cost_batches": 6.25e-08,
+        "supports_logit_bias": false,
+        "supports_stop_sequences": false,
+        "supports_sampling_params": false
     },
     "azure/gpt-5.1-codex-2025-11-13": {
         "cache_read_input_token_cost": 1.25e-07,
@@ -9772,7 +9862,10 @@
         "supports_response_schema": true,
         "supports_system_messages": false,
         "supports_tool_choice": true,
-        "supports_vision": true
+        "supports_vision": true,
+        "supports_logit_bias": false,
+        "supports_stop_sequences": false,
+        "supports_sampling_params": false
     },
     "azure/gpt-5.1-codex-mini-2025-11-13": {
         "cache_read_input_token_cost": 2.5e-08,
@@ -9811,7 +9904,10 @@
         "supports_response_schema": true,
         "supports_system_messages": false,
         "supports_tool_choice": true,
-        "supports_vision": true
+        "supports_vision": true,
+        "supports_logit_bias": false,
+        "supports_stop_sequences": false,
+        "supports_sampling_params": false
     },
     "azure/gpt-5": {
         "deprecation_date": "2027-02-09",
@@ -9857,7 +9953,10 @@
         "supports_response_schema": true,
         "supports_system_messages": true,
         "supports_tool_choice": true,
-        "supports_vision": true
+        "supports_vision": true,
+        "supports_logit_bias": false,
+        "supports_stop_sequences": false,
+        "supports_sampling_params": false
     },
     "azure/gpt-5-2025-08-07": {
         "cache_read_input_token_cost": 1.25e-07,
@@ -9903,7 +10002,10 @@
         "supports_system_messages": true,
         "supports_tool_choice": true,
         "supports_vision": true,
-        "cache_read_input_token_cost_batches": 6.25e-08
+        "cache_read_input_token_cost_batches": 6.25e-08,
+        "supports_logit_bias": false,
+        "supports_stop_sequences": false,
+        "supports_sampling_params": false
     },
     "azure/gpt-5-codex": {
         "cache_read_input_token_cost": 1.25e-07,
@@ -9939,7 +10041,10 @@
         "supports_response_schema": true,
         "supports_system_messages": true,
         "supports_tool_choice": true,
-        "supports_vision": true
+        "supports_vision": true,
+        "supports_logit_bias": false,
+        "supports_stop_sequences": false,
+        "supports_sampling_params": false
     },
     "azure/gpt-5-mini": {
         "deprecation_date": "2027-07-13",
@@ -9985,7 +10090,10 @@
         "supports_response_schema": true,
         "supports_system_messages": true,
         "supports_tool_choice": true,
-        "supports_vision": true
+        "supports_vision": true,
+        "supports_logit_bias": false,
+        "supports_stop_sequences": false,
+        "supports_sampling_params": false
     },
     "azure/gpt-5-mini-2025-08-07": {
         "cache_read_input_token_cost": 2.5e-08,
@@ -10031,7 +10139,10 @@
         "supports_system_messages": true,
         "supports_tool_choice": true,
         "supports_vision": true,
-        "cache_read_input_token_cost_batches": 1.25e-08
+        "cache_read_input_token_cost_batches": 1.25e-08,
+        "supports_logit_bias": false,
+        "supports_stop_sequences": false,
+        "supports_sampling_params": false
     },
     "azure/gpt-5-nano": {
         "deprecation_date": "2027-02-09",
@@ -10074,7 +10185,10 @@
         "supports_response_schema": true,
         "supports_system_messages": true,
         "supports_tool_choice": true,
-        "supports_vision": true
+        "supports_vision": true,
+        "supports_logit_bias": false,
+        "supports_stop_sequences": false,
+        "supports_sampling_params": false
     },
     "azure/gpt-5-nano-2025-08-07": {
         "cache_read_input_token_cost": 5e-09,
@@ -10117,7 +10231,10 @@
         "supports_system_messages": true,
         "supports_tool_choice": true,
         "supports_vision": true,
-        "cache_read_input_token_cost_batches": 2.5e-09
+        "cache_read_input_token_cost_batches": 2.5e-09,
+        "supports_logit_bias": false,
+        "supports_stop_sequences": false,
+        "supports_sampling_params": false
     },
     "azure/gpt-5-pro": {
         "deprecation_date": "2027-04-07",
@@ -10160,7 +10277,10 @@
         "supports_response_schema": true,
         "supports_system_messages": true,
         "supports_tool_choice": true,
-        "supports_vision": true
+        "supports_vision": true,
+        "supports_logit_bias": false,
+        "supports_stop_sequences": false,
+        "supports_sampling_params": false
     },
     "azure/gpt-5.1": {
         "deprecation_date": "2027-07-13",
@@ -10209,7 +10329,10 @@
             "search_context_size_low": 0.014,
             "search_context_size_medium": 0.014
         },
-        "source": "https://prices.azure.com/api/retail/prices?$filter=serviceName%20eq%20'Foundry%20Models'%20and%20armRegionName%20eq%20'eastus'%20and%20priceType%20eq%20'Consumption'"
+        "source": "https://prices.azure.com/api/retail/prices?$filter=serviceName%20eq%20'Foundry%20Models'%20and%20armRegionName%20eq%20'eastus'%20and%20priceType%20eq%20'Consumption'",
+        "supports_logit_bias": false,
+        "supports_stop_sequences": false,
+        "supports_sampling_params": false
     },
     "azure/gpt-5-chat": {
         "cache_read_input_token_cost": 1.25e-07,
@@ -10264,7 +10387,10 @@
         "supports_prompt_caching": true,
         "supports_reasoning": true,
         "supports_response_schema": true,
-        "supports_tool_choice": true
+        "supports_tool_choice": true,
+        "supports_logit_bias": false,
+        "supports_stop_sequences": false,
+        "supports_sampling_params": false
     },
     "azure/gpt-5.2-chat": {
         "cache_read_input_token_cost": 1.75e-07,
@@ -10289,7 +10415,11 @@
         "supports_parallel_function_calling": true,
         "supports_prompt_caching": true,
         "supports_response_schema": true,
-        "supports_tool_choice": true
+        "supports_tool_choice": true,
+        "supports_logit_bias": false,
+        "supports_stop_sequences": false,
+        "supports_sampling_params": false,
+        "supports_logprobs": true
     },
     "azure/gpt-5.3-chat": {
         "cache_read_input_token_cost": 1.75e-07,
@@ -10314,7 +10444,10 @@
         "supports_parallel_function_calling": true,
         "supports_prompt_caching": true,
         "supports_response_schema": true,
-        "supports_tool_choice": true
+        "supports_tool_choice": true,
+        "supports_logit_bias": false,
+        "supports_stop_sequences": false,
+        "supports_sampling_params": false
     },
     "azure/us/gpt-5.1-chat": {
         "cache_read_input_token_cost": 1.375e-07,
@@ -10340,7 +10473,10 @@
         "supports_prompt_caching": true,
         "supports_reasoning": true,
         "supports_response_schema": true,
-        "supports_tool_choice": true
+        "supports_tool_choice": true,
+        "supports_logit_bias": false,
+        "supports_stop_sequences": false,
+        "supports_sampling_params": false
     },
     "azure/us/gpt-5.2-chat": {
         "cache_read_input_token_cost": 1.925e-07,
@@ -10365,7 +10501,11 @@
         "supports_parallel_function_calling": true,
         "supports_prompt_caching": true,
         "supports_response_schema": true,
-        "supports_tool_choice": true
+        "supports_tool_choice": true,
+        "supports_logit_bias": false,
+        "supports_stop_sequences": false,
+        "supports_sampling_params": false,
+        "supports_logprobs": true
     },
     "azure/us/gpt-5.3-chat": {
         "cache_read_input_token_cost": 1.925e-07,
@@ -10390,7 +10530,10 @@
         "supports_parallel_function_calling": true,
         "supports_prompt_caching": true,
         "supports_response_schema": true,
-        "supports_tool_choice": true
+        "supports_tool_choice": true,
+        "supports_logit_bias": false,
+        "supports_stop_sequences": false,
+        "supports_sampling_params": false
     },
     "azure/eu/gpt-5.1-chat": {
         "cache_read_input_token_cost": 1.375e-07,
@@ -10416,7 +10559,10 @@
         "supports_prompt_caching": true,
         "supports_reasoning": true,
         "supports_response_schema": true,
-        "supports_tool_choice": true
+        "supports_tool_choice": true,
+        "supports_logit_bias": false,
+        "supports_stop_sequences": false,
+        "supports_sampling_params": false
     },
     "azure/eu/gpt-5.2-chat": {
         "cache_read_input_token_cost": 1.925e-07,
@@ -10441,7 +10587,11 @@
         "supports_parallel_function_calling": true,
         "supports_prompt_caching": true,
         "supports_response_schema": true,
-        "supports_tool_choice": true
+        "supports_tool_choice": true,
+        "supports_logit_bias": false,
+        "supports_stop_sequences": false,
+        "supports_sampling_params": false,
+        "supports_logprobs": true
     },
     "azure/eu/gpt-5.3-chat": {
         "cache_read_input_token_cost": 1.925e-07,
@@ -10466,7 +10616,10 @@
         "supports_parallel_function_calling": true,
         "supports_prompt_caching": true,
         "supports_response_schema": true,
-        "supports_tool_choice": true
+        "supports_tool_choice": true,
+        "supports_logit_bias": false,
+        "supports_stop_sequences": false,
+        "supports_sampling_params": false
     },
     "azure/gpt-5.1-codex": {
         "deprecation_date": "2027-05-15",
@@ -10502,7 +10655,10 @@
         "supports_response_schema": true,
         "supports_system_messages": false,
         "supports_tool_choice": true,
-        "supports_vision": true
+        "supports_vision": true,
+        "supports_logit_bias": false,
+        "supports_stop_sequences": false,
+        "supports_sampling_params": false
     },
     "azure/gpt-5.1-codex-max": {
         "cache_read_input_token_cost": 1.25e-07,
@@ -10538,7 +10694,10 @@
         "supports_response_schema": true,
         "supports_system_messages": false,
         "supports_tool_choice": true,
-        "supports_vision": true
+        "supports_vision": true,
+        "supports_logit_bias": false,
+        "supports_stop_sequences": false,
+        "supports_sampling_params": false
     },
     "azure/gpt-5.1-codex-mini": {
         "successor_model": "azure/gpt-5.6-terra",
@@ -10574,7 +10733,10 @@
         "supports_response_schema": true,
         "supports_system_messages": false,
         "supports_tool_choice": true,
-        "supports_vision": true
+        "supports_vision": true,
+        "supports_logit_bias": false,
+        "supports_stop_sequences": false,
+        "supports_sampling_params": false
     },
     "azure/gpt-5.2": {
         "deprecation_date": "2027-06-08",
@@ -10621,7 +10783,11 @@
         "supports_response_schema": true,
         "supports_system_messages": true,
         "supports_tool_choice": true,
-        "supports_vision": true
+        "supports_vision": true,
+        "supports_logit_bias": false,
+        "supports_stop_sequences": false,
+        "supports_sampling_params": false,
+        "supports_logprobs": true
     },
     "azure/gpt-5.2-2025-12-11": {
         "cache_read_input_token_cost": 1.75e-07,
@@ -10668,7 +10834,11 @@
         "supports_system_messages": true,
         "supports_tool_choice": true,
         "supports_vision": true,
-        "cache_read_input_token_cost_batches": 8.75e-08
+        "cache_read_input_token_cost_batches": 8.75e-08,
+        "supports_logit_bias": false,
+        "supports_stop_sequences": false,
+        "supports_sampling_params": false,
+        "supports_logprobs": true
     },
     "azure/gpt-5.2-codex": {
         "cache_read_input_token_cost": 1.75e-07,
@@ -10704,7 +10874,11 @@
         "supports_response_schema": true,
         "supports_system_messages": true,
         "supports_tool_choice": true,
-        "supports_vision": true
+        "supports_vision": true,
+        "supports_logit_bias": false,
+        "supports_stop_sequences": false,
+        "supports_sampling_params": false,
+        "supports_logprobs": true
     },
     "azure/gpt-5.3-codex": {
         "cache_read_input_token_cost": 1.75e-07,
@@ -10748,7 +10922,10 @@
         "supports_response_schema": true,
         "supports_system_messages": true,
         "supports_tool_choice": true,
-        "supports_vision": true
+        "supports_vision": true,
+        "supports_logit_bias": false,
+        "supports_stop_sequences": false,
+        "supports_sampling_params": false
     },
     "azure/gpt-5.2-pro": {
         "input_cost_per_token": 2.1e-05,
@@ -10788,7 +10965,11 @@
         "supports_system_messages": true,
         "supports_tool_choice": true,
         "supports_vision": true,
-        "supports_web_search": true
+        "supports_web_search": true,
+        "supports_logit_bias": false,
+        "supports_stop_sequences": false,
+        "supports_sampling_params": false,
+        "supports_logprobs": true
     },
     "azure/gpt-5.2-pro-2025-12-11": {
         "input_cost_per_token": 2.1e-05,
@@ -10828,7 +11009,11 @@
         "supports_system_messages": true,
         "supports_tool_choice": true,
         "supports_vision": true,
-        "supports_web_search": true
+        "supports_web_search": true,
+        "supports_logit_bias": false,
+        "supports_stop_sequences": false,
+        "supports_sampling_params": false,
+        "supports_logprobs": true
     },
     "azure/gpt-5.4": {
         "deprecation_date": "2027-09-02",
@@ -10887,7 +11072,11 @@
         "output_cost_per_token_flex": 7.5e-06,
         "source": "https://prices.azure.com/api/retail/prices?$filter=serviceName%20eq%20'Foundry%20Models'%20and%20armRegionName%20eq%20'eastus'%20and%20priceType%20eq%20'Consumption'",
         "supports_xhigh_reasoning_effort": true,
-        "supports_minimal_reasoning_effort": true
+        "supports_minimal_reasoning_effort": true,
+        "supports_logit_bias": false,
+        "supports_stop_sequences": false,
+        "supports_sampling_params": false,
+        "supports_logprobs": true
     },
     "azure/us/gpt-5.4": {
         "deprecation_date": "2027-09-02",
@@ -10938,7 +11127,11 @@
         "output_cost_per_token_batches": 8.25e-06,
         "source": "https://prices.azure.com/api/retail/prices?$filter=serviceName%20eq%20'Foundry%20Models'%20and%20armRegionName%20eq%20'eastus'%20and%20priceType%20eq%20'Consumption'",
         "supports_xhigh_reasoning_effort": true,
-        "supports_minimal_reasoning_effort": true
+        "supports_minimal_reasoning_effort": true,
+        "supports_logit_bias": false,
+        "supports_stop_sequences": false,
+        "supports_sampling_params": false,
+        "supports_logprobs": true
     },
     "azure/eu/gpt-5.4": {
         "deprecation_date": "2027-09-02",
@@ -10989,7 +11182,11 @@
         "output_cost_per_token_batches": 8.25e-06,
         "source": "https://prices.azure.com/api/retail/prices?$filter=serviceName%20eq%20'Foundry%20Models'%20and%20armRegionName%20eq%20'eastus'%20and%20priceType%20eq%20'Consumption'",
         "supports_xhigh_reasoning_effort": true,
-        "supports_minimal_reasoning_effort": true
+        "supports_minimal_reasoning_effort": true,
+        "supports_logit_bias": false,
+        "supports_stop_sequences": false,
+        "supports_sampling_params": false,
+        "supports_logprobs": true
     },
     "azure/gpt-5.4-2026-03-05": {
         "cache_read_input_token_cost": 2.5e-07,
@@ -11048,7 +11245,11 @@
         "cache_read_input_token_cost_above_272k_tokens_batches": 2.5e-07,
         "cache_read_input_token_cost_batches": 1.3e-07,
         "input_cost_per_token_above_272k_tokens_batches": 2.5e-06,
-        "output_cost_per_token_above_272k_tokens_batches": 1.125e-05
+        "output_cost_per_token_above_272k_tokens_batches": 1.125e-05,
+        "supports_logit_bias": false,
+        "supports_stop_sequences": false,
+        "supports_sampling_params": false,
+        "supports_logprobs": true
     },
     "azure/us/gpt-5.4-2026-03-05": {
         "cache_read_input_token_cost": 2.75e-07,
@@ -11099,7 +11300,11 @@
         "cache_read_input_token_cost_above_272k_tokens_batches": 2.75e-07,
         "cache_read_input_token_cost_batches": 1.43e-07,
         "input_cost_per_token_above_272k_tokens_batches": 2.75e-06,
-        "output_cost_per_token_above_272k_tokens_batches": 1.2375e-05
+        "output_cost_per_token_above_272k_tokens_batches": 1.2375e-05,
+        "supports_logit_bias": false,
+        "supports_stop_sequences": false,
+        "supports_sampling_params": false,
+        "supports_logprobs": true
     },
     "azure/eu/gpt-5.4-2026-03-05": {
         "cache_read_input_token_cost": 2.75e-07,
@@ -11150,7 +11355,11 @@
         "cache_read_input_token_cost_above_272k_tokens_batches": 2.75e-07,
         "cache_read_input_token_cost_batches": 1.43e-07,
         "input_cost_per_token_above_272k_tokens_batches": 2.75e-06,
-        "output_cost_per_token_above_272k_tokens_batches": 1.2375e-05
+        "output_cost_per_token_above_272k_tokens_batches": 1.2375e-05,
+        "supports_logit_bias": false,
+        "supports_stop_sequences": false,
+        "supports_sampling_params": false,
+        "supports_logprobs": true
     },
     "azure/gpt-5.4-pro": {
         "deprecation_date": "2027-09-07",
@@ -11203,7 +11412,11 @@
         "supports_system_messages": true,
         "supports_tool_choice": true,
         "supports_vision": true,
-        "supports_web_search": true
+        "supports_web_search": true,
+        "supports_logit_bias": false,
+        "supports_stop_sequences": false,
+        "supports_sampling_params": false,
+        "supports_logprobs": true
     },
     "azure/gpt-5.4-pro-2026-03-05": {
         "cache_read_input_token_cost": 3e-06,
@@ -11256,7 +11469,11 @@
         "supports_vision": true,
         "supports_web_search": true,
         "input_cost_per_token_above_272k_tokens_batches": 3e-05,
-        "output_cost_per_token_above_272k_tokens_batches": 0.000135
+        "output_cost_per_token_above_272k_tokens_batches": 0.000135,
+        "supports_logit_bias": false,
+        "supports_stop_sequences": false,
+        "supports_sampling_params": false,
+        "supports_logprobs": true
     },
     "azure/gpt-5.6": {
         "cache_creation_input_token_cost": 6.25e-06,
@@ -11310,7 +11527,10 @@
         "supports_web_search": true,
         "supports_none_reasoning_effort": true,
         "supports_xhigh_reasoning_effort": true,
-        "supports_minimal_reasoning_effort": false
+        "supports_minimal_reasoning_effort": false,
+        "supports_logit_bias": false,
+        "supports_stop_sequences": false,
+        "supports_sampling_params": false
     },
     "azure/gpt-5.6-sol": {
         "cache_creation_input_token_cost": 6.25e-06,
@@ -11381,7 +11601,10 @@
         "supports_web_search": true,
         "supports_none_reasoning_effort": true,
         "supports_xhigh_reasoning_effort": true,
-        "supports_minimal_reasoning_effort": false
+        "supports_minimal_reasoning_effort": false,
+        "supports_logit_bias": false,
+        "supports_stop_sequences": false,
+        "supports_sampling_params": false
     },
     "azure/gpt-5.6-sol-2026-07-09": {
         "cache_creation_input_token_cost": 6.25e-06,
@@ -11452,7 +11675,10 @@
         "supports_web_search": true,
         "supports_none_reasoning_effort": true,
         "supports_xhigh_reasoning_effort": true,
-        "supports_minimal_reasoning_effort": false
+        "supports_minimal_reasoning_effort": false,
+        "supports_logit_bias": false,
+        "supports_stop_sequences": false,
+        "supports_sampling_params": false
     },
     "azure/gpt-5.6-terra": {
         "cache_creation_input_token_cost": 2.5e-06,
@@ -11523,7 +11749,10 @@
         "supports_web_search": true,
         "supports_none_reasoning_effort": true,
         "supports_xhigh_reasoning_effort": true,
-        "supports_minimal_reasoning_effort": false
+        "supports_minimal_reasoning_effort": false,
+        "supports_logit_bias": false,
+        "supports_stop_sequences": false,
+        "supports_sampling_params": false
     },
     "azure/gpt-5.6-terra-2026-07-09": {
         "cache_creation_input_token_cost": 2.5e-06,
@@ -11594,7 +11823,10 @@
         "supports_web_search": true,
         "supports_none_reasoning_effort": true,
         "supports_xhigh_reasoning_effort": true,
-        "supports_minimal_reasoning_effort": false
+        "supports_minimal_reasoning_effort": false,
+        "supports_logit_bias": false,
+        "supports_stop_sequences": false,
+        "supports_sampling_params": false
     },
     "azure/gpt-5.6-luna": {
         "cache_creation_input_token_cost": 2.5e-07,
@@ -11665,7 +11897,10 @@
         "supports_web_search": true,
         "supports_none_reasoning_effort": true,
         "supports_xhigh_reasoning_effort": true,
-        "supports_minimal_reasoning_effort": false
+        "supports_minimal_reasoning_effort": false,
+        "supports_logit_bias": false,
+        "supports_stop_sequences": false,
+        "supports_sampling_params": false
     },
     "azure/gpt-5.6-luna-2026-07-09": {
         "cache_creation_input_token_cost": 2.5e-07,
@@ -11736,7 +11971,10 @@
         "supports_none_reasoning_effort": true,
         "supports_xhigh_reasoning_effort": true,
         "supports_minimal_reasoning_effort": false,
-        "source": "https://prices.azure.com/api/retail/prices?$filter=serviceName%20eq%20'Foundry%20Models'%20and%20armRegionName%20eq%20'eastus'%20and%20priceType%20eq%20'Consumption'"
+        "source": "https://prices.azure.com/api/retail/prices?$filter=serviceName%20eq%20'Foundry%20Models'%20and%20armRegionName%20eq%20'eastus'%20and%20priceType%20eq%20'Consumption'",
+        "supports_logit_bias": false,
+        "supports_stop_sequences": false,
+        "supports_sampling_params": false
     },
     "azure/gpt-6-astra": {
         "cache_creation_input_token_cost": 1.25e-05,
@@ -11793,7 +12031,10 @@
         "cache_creation_input_token_cost_above_272k_tokens_flex": 1.25e-05,
         "cache_read_input_token_cost_above_272k_tokens_flex": 1e-06,
         "input_cost_per_token_above_272k_tokens_flex": 1e-05,
-        "output_cost_per_token_above_272k_tokens_flex": 3.75e-05
+        "output_cost_per_token_above_272k_tokens_flex": 3.75e-05,
+        "supports_logit_bias": false,
+        "supports_stop_sequences": false,
+        "supports_sampling_params": false
     },
     "azure/gpt-astra-latest": {
         "alias_of": "azure/gpt-6.3-astra"
@@ -11853,7 +12094,10 @@
         "input_cost_per_token_flex": 5e-06,
         "output_cost_per_token_flex": 2.5e-05,
         "cache_read_input_token_cost_flex": 5e-07,
-        "cache_creation_input_token_cost_flex": 6.25e-06
+        "cache_creation_input_token_cost_flex": 6.25e-06,
+        "supports_logit_bias": false,
+        "supports_stop_sequences": false,
+        "supports_sampling_params": false
     },
     "azure/gpt-6-luna": {
         "cache_creation_input_token_cost": 1.25e-07,
@@ -11971,7 +12215,10 @@
         "input_cost_per_token_above_272k_tokens_flex": 1e-07,
         "input_cost_per_token_flex": 5e-08,
         "output_cost_per_token_above_272k_tokens_flex": 3.75e-07,
-        "output_cost_per_token_flex": 2.5e-07
+        "output_cost_per_token_flex": 2.5e-07,
+        "supports_logit_bias": false,
+        "supports_stop_sequences": false,
+        "supports_sampling_params": false
     },
     "azure/gpt-6-sol": {
         "cache_creation_input_token_cost": 2.5e-06,
@@ -12038,7 +12285,10 @@
         "input_cost_per_token_above_272k_tokens_flex": 2e-06,
         "output_cost_per_token_above_272k_tokens_flex": 7.5e-06,
         "cache_read_input_token_cost_above_272k_tokens_flex": 2e-07,
-        "cache_creation_input_token_cost_above_272k_tokens_flex": 2.5e-06
+        "cache_creation_input_token_cost_above_272k_tokens_flex": 2.5e-06,
+        "supports_logit_bias": false,
+        "supports_stop_sequences": false,
+        "supports_sampling_params": false
     },
     "azure/gpt-6-sol-2026-09-22": {
         "cache_creation_input_token_cost": 2.5e-06,
@@ -12105,7 +12355,10 @@
         "input_cost_per_token_above_272k_tokens_flex": 2e-06,
         "output_cost_per_token_above_272k_tokens_flex": 7.5e-06,
         "cache_read_input_token_cost_above_272k_tokens_flex": 2e-07,
-        "cache_creation_input_token_cost_above_272k_tokens_flex": 2.5e-06
+        "cache_creation_input_token_cost_above_272k_tokens_flex": 2.5e-06,
+        "supports_logit_bias": false,
+        "supports_stop_sequences": false,
+        "supports_sampling_params": false
     },
     "azure/gpt-6.1-terra": {
         "successor_model": "azure/gpt-5.6-terra",
@@ -12217,7 +12470,10 @@
         "input_cost_per_token_above_272k_tokens_flex": 2e-06,
         "output_cost_per_token_above_272k_tokens_flex": 7.5e-06,
         "cache_read_input_token_cost_above_272k_tokens_flex": 1e-07,
-        "cache_creation_input_token_cost_above_272k_tokens_flex": 2.5e-06
+        "cache_creation_input_token_cost_above_272k_tokens_flex": 2.5e-06,
+        "supports_logit_bias": false,
+        "supports_stop_sequences": false,
+        "supports_sampling_params": false
     },
     "azure/gpt-sol-latest": {
         "alias_of": "azure/gpt-6.2-sol"
@@ -12277,7 +12533,10 @@
         "input_cost_per_token_above_272k_tokens_flex": 2e-06,
         "output_cost_per_token_above_272k_tokens_flex": 7.5e-06,
         "cache_read_input_token_cost_above_272k_tokens_flex": 1e-07,
-        "cache_creation_input_token_cost_above_272k_tokens_flex": 2.5e-06
+        "cache_creation_input_token_cost_above_272k_tokens_flex": 2.5e-06,
+        "supports_logit_bias": false,
+        "supports_stop_sequences": false,
+        "supports_sampling_params": false
     },
     "azure/us/gpt-6.1-terra": {
         "successor_model": "azure/us/gpt-5.6-terra",
@@ -12327,7 +12586,10 @@
         "supports_tool_choice": true,
         "supports_vision": true,
         "supports_web_search": true,
-        "supports_xhigh_reasoning_effort": true
+        "supports_xhigh_reasoning_effort": true,
+        "supports_logit_bias": false,
+        "supports_stop_sequences": false,
+        "supports_sampling_params": false
     },
     "azure/us/gpt-6.1-sol": {
         "cache_creation_input_token_cost": 2.75e-06,
@@ -12376,7 +12638,10 @@
         "supports_tool_choice": true,
         "supports_vision": true,
         "supports_web_search": true,
-        "supports_xhigh_reasoning_effort": true
+        "supports_xhigh_reasoning_effort": true,
+        "supports_logit_bias": false,
+        "supports_stop_sequences": false,
+        "supports_sampling_params": false
     },
     "azure/eu/gpt-6.1-terra": {
         "successor_model": "azure/eu/gpt-5.6-terra",
@@ -12426,7 +12691,10 @@
         "supports_tool_choice": true,
         "supports_vision": true,
         "supports_web_search": true,
-        "supports_xhigh_reasoning_effort": true
+        "supports_xhigh_reasoning_effort": true,
+        "supports_logit_bias": false,
+        "supports_stop_sequences": false,
+        "supports_sampling_params": false
     },
     "azure/eu/gpt-6.1-sol": {
         "cache_creation_input_token_cost": 3e-06,
@@ -12475,7 +12743,10 @@
         "supports_tool_choice": true,
         "supports_vision": true,
         "supports_web_search": true,
-        "supports_xhigh_reasoning_effort": true
+        "supports_xhigh_reasoning_effort": true,
+        "supports_logit_bias": false,
+        "supports_stop_sequences": false,
+        "supports_sampling_params": false
     },
     "azure/apac/gpt-6.1-terra": {
         "successor_model": "azure/gpt-5.6-terra",
@@ -12525,7 +12796,10 @@
         "supports_tool_choice": true,
         "supports_vision": true,
         "supports_web_search": true,
-        "supports_xhigh_reasoning_effort": true
+        "supports_xhigh_reasoning_effort": true,
+        "supports_logit_bias": false,
+        "supports_stop_sequences": false,
+        "supports_sampling_params": false
     },
     "azure/apac/gpt-6.1-sol": {
         "cache_creation_input_token_cost": 3e-06,
@@ -12574,7 +12848,10 @@
         "supports_tool_choice": true,
         "supports_vision": true,
         "supports_web_search": true,
-        "supports_xhigh_reasoning_effort": true
+        "supports_xhigh_reasoning_effort": true,
+        "supports_logit_bias": false,
+        "supports_stop_sequences": false,
+        "supports_sampling_params": false
     },
     "azure/gpt-chat-latest": {
         "cache_read_input_token_cost": 5e-07,
@@ -12615,7 +12892,10 @@
         "supports_system_messages": true,
         "supports_tool_choice": true,
         "supports_vision": true,
-        "supports_web_search": true
+        "supports_web_search": true,
+        "supports_logit_bias": false,
+        "supports_stop_sequences": false,
+        "supports_sampling_params": false
     },
     "azure/chat-latest": {
         "cache_read_input_token_cost": 5e-07,
@@ -12656,7 +12936,10 @@
         "supports_system_messages": true,
         "supports_tool_choice": true,
         "supports_vision": true,
-        "supports_web_search": true
+        "supports_web_search": true,
+        "supports_logit_bias": false,
+        "supports_stop_sequences": false,
+        "supports_sampling_params": false
     },
     "azure/us/gpt-5.6": {
         "cache_creation_input_token_cost": 6.875e-06,
@@ -12710,7 +12993,10 @@
         "supports_web_search": true,
         "supports_none_reasoning_effort": true,
         "supports_xhigh_reasoning_effort": true,
-        "supports_minimal_reasoning_effort": false
+        "supports_minimal_reasoning_effort": false,
+        "supports_logit_bias": false,
+        "supports_stop_sequences": false,
+        "supports_sampling_params": false
     },
     "azure/us/gpt-5.6-sol": {
         "cache_creation_input_token_cost": 6.875e-06,
@@ -12767,7 +13053,10 @@
         "supports_web_search": true,
         "supports_none_reasoning_effort": true,
         "supports_xhigh_reasoning_effort": true,
-        "supports_minimal_reasoning_effort": false
+        "supports_minimal_reasoning_effort": false,
+        "supports_logit_bias": false,
+        "supports_stop_sequences": false,
+        "supports_sampling_params": false
     },
     "azure/us/gpt-5.6-terra": {
         "cache_creation_input_token_cost": 2.75e-06,
@@ -12824,7 +13113,10 @@
         "supports_web_search": true,
         "supports_none_reasoning_effort": true,
         "supports_xhigh_reasoning_effort": true,
-        "supports_minimal_reasoning_effort": false
+        "supports_minimal_reasoning_effort": false,
+        "supports_logit_bias": false,
+        "supports_stop_sequences": false,
+        "supports_sampling_params": false
     },
     "azure/us/gpt-5.6-luna": {
         "cache_creation_input_token_cost": 2.75e-07,
@@ -12881,7 +13173,10 @@
         "supports_web_search": true,
         "supports_none_reasoning_effort": true,
         "supports_xhigh_reasoning_effort": true,
-        "supports_minimal_reasoning_effort": false
+        "supports_minimal_reasoning_effort": false,
+        "supports_logit_bias": false,
+        "supports_stop_sequences": false,
+        "supports_sampling_params": false
     },
     "azure/us/gpt-6-astra": {
         "successor_model": "azure/us/gpt-6.1-sol",
@@ -12930,7 +13225,10 @@
         "supports_tool_choice": true,
         "supports_vision": true,
         "supports_web_search": true,
-        "supports_xhigh_reasoning_effort": true
+        "supports_xhigh_reasoning_effort": true,
+        "supports_logit_bias": false,
+        "supports_stop_sequences": false,
+        "supports_sampling_params": false
     },
     "azure/us/gpt-6-luna": {
         "successor_model": "azure_ai/gpt-6.1-terra",
@@ -12979,7 +13277,10 @@
         "supports_tool_choice": true,
         "supports_vision": true,
         "supports_web_search": true,
-        "supports_xhigh_reasoning_effort": true
+        "supports_xhigh_reasoning_effort": true,
+        "supports_logit_bias": false,
+        "supports_stop_sequences": false,
+        "supports_sampling_params": false
     },
     "azure/us/gpt-6-sol": {
         "successor_model": "azure_ai/gpt-6.1-sol",
@@ -13032,7 +13333,10 @@
         "supports_tool_choice": true,
         "supports_vision": true,
         "supports_web_search": true,
-        "supports_xhigh_reasoning_effort": true
+        "supports_xhigh_reasoning_effort": true,
+        "supports_logit_bias": false,
+        "supports_stop_sequences": false,
+        "supports_sampling_params": false
     },
     "azure/us/gpt-chat-latest": {
         "cache_read_input_token_cost": 5.5e-07,
@@ -13073,7 +13377,10 @@
         "supports_system_messages": true,
         "supports_tool_choice": true,
         "supports_vision": true,
-        "supports_web_search": true
+        "supports_web_search": true,
+        "supports_logit_bias": false,
+        "supports_stop_sequences": false,
+        "supports_sampling_params": false
     },
     "azure/eu/gpt-5.6": {
         "cache_creation_input_token_cost": 6.875e-06,
@@ -13127,7 +13434,10 @@
         "supports_web_search": true,
         "supports_none_reasoning_effort": true,
         "supports_xhigh_reasoning_effort": true,
-        "supports_minimal_reasoning_effort": false
+        "supports_minimal_reasoning_effort": false,
+        "supports_logit_bias": false,
+        "supports_stop_sequences": false,
+        "supports_sampling_params": false
     },
     "azure/eu/gpt-5.6-sol": {
         "cache_creation_input_token_cost": 6.875e-06,
@@ -13184,7 +13494,10 @@
         "supports_web_search": true,
         "supports_none_reasoning_effort": true,
         "supports_xhigh_reasoning_effort": true,
-        "supports_minimal_reasoning_effort": false
+        "supports_minimal_reasoning_effort": false,
+        "supports_logit_bias": false,
+        "supports_stop_sequences": false,
+        "supports_sampling_params": false
     },
     "azure/eu/gpt-5.6-terra": {
         "cache_creation_input_token_cost": 2.75e-06,
@@ -13241,7 +13554,10 @@
         "supports_web_search": true,
         "supports_none_reasoning_effort": true,
         "supports_xhigh_reasoning_effort": true,
-        "supports_minimal_reasoning_effort": false
+        "supports_minimal_reasoning_effort": false,
+        "supports_logit_bias": false,
+        "supports_stop_sequences": false,
+        "supports_sampling_params": false
     },
     "azure/eu/gpt-5.6-luna": {
         "cache_creation_input_token_cost": 2.75e-07,
@@ -13298,7 +13614,10 @@
         "supports_web_search": true,
         "supports_none_reasoning_effort": true,
         "supports_xhigh_reasoning_effort": true,
-        "supports_minimal_reasoning_effort": false
+        "supports_minimal_reasoning_effort": false,
+        "supports_logit_bias": false,
+        "supports_stop_sequences": false,
+        "supports_sampling_params": false
     },
     "azure/gpt-5.5": {
         "deprecation_date": "2027-10-26",
@@ -13360,7 +13679,10 @@
         "supports_web_search": true,
         "supports_none_reasoning_effort": true,
         "supports_xhigh_reasoning_effort": true,
-        "supports_minimal_reasoning_effort": false
+        "supports_minimal_reasoning_effort": false,
+        "supports_logit_bias": false,
+        "supports_stop_sequences": false,
+        "supports_sampling_params": false
     },
     "azure/us/gpt-5.5": {
         "deprecation_date": "2027-10-26",
@@ -13416,7 +13738,10 @@
         "supports_web_search": true,
         "supports_none_reasoning_effort": true,
         "supports_xhigh_reasoning_effort": true,
-        "supports_minimal_reasoning_effort": false
+        "supports_minimal_reasoning_effort": false,
+        "supports_logit_bias": false,
+        "supports_stop_sequences": false,
+        "supports_sampling_params": false
     },
     "azure/eu/gpt-5.5": {
         "deprecation_date": "2027-10-26",
@@ -13472,7 +13797,10 @@
         "supports_web_search": true,
         "supports_none_reasoning_effort": true,
         "supports_xhigh_reasoning_effort": true,
-        "supports_minimal_reasoning_effort": false
+        "supports_minimal_reasoning_effort": false,
+        "supports_logit_bias": false,
+        "supports_stop_sequences": false,
+        "supports_sampling_params": false
     },
     "azure/gpt-5.5-2026-04-23": {
         "cache_read_input_token_cost": 5e-07,
@@ -13531,7 +13859,10 @@
         "input_cost_per_token_flex": 2.5e-06,
         "output_cost_per_token_above_272k_tokens_batches": 2.25e-05,
         "output_cost_per_token_batches": 1.5e-05,
-        "source": "https://prices.azure.com/api/retail/prices?$filter=serviceName%20eq%20'Foundry%20Models'%20and%20armRegionName%20eq%20'eastus'%20and%20priceType%20eq%20'Consumption'"
+        "source": "https://prices.azure.com/api/retail/prices?$filter=serviceName%20eq%20'Foundry%20Models'%20and%20armRegionName%20eq%20'eastus'%20and%20priceType%20eq%20'Consumption'",
+        "supports_logit_bias": false,
+        "supports_stop_sequences": false,
+        "supports_sampling_params": false
     },
     "azure/gpt-5.5-2026-04-24": {
         "deprecation_date": "2027-10-26",
@@ -13593,7 +13924,10 @@
         "cache_read_input_token_cost_above_272k_tokens_batches": 5e-07,
         "cache_read_input_token_cost_batches": 2.5e-07,
         "input_cost_per_token_above_272k_tokens_batches": 5e-06,
-        "output_cost_per_token_above_272k_tokens_batches": 2.25e-05
+        "output_cost_per_token_above_272k_tokens_batches": 2.25e-05,
+        "supports_logit_bias": false,
+        "supports_stop_sequences": false,
+        "supports_sampling_params": false
     },
     "azure/us/gpt-5.5-2026-04-23": {
         "cache_read_input_token_cost": 5.5e-07,
@@ -13646,7 +13980,10 @@
         "input_cost_per_token_batches": 2.75e-06,
         "output_cost_per_token_above_272k_tokens_batches": 2.475e-05,
         "output_cost_per_token_batches": 1.65e-05,
-        "source": "https://prices.azure.com/api/retail/prices?$filter=serviceName%20eq%20'Foundry%20Models'%20and%20armRegionName%20eq%20'eastus'%20and%20priceType%20eq%20'Consumption'"
+        "source": "https://prices.azure.com/api/retail/prices?$filter=serviceName%20eq%20'Foundry%20Models'%20and%20armRegionName%20eq%20'eastus'%20and%20priceType%20eq%20'Consumption'",
+        "supports_logit_bias": false,
+        "supports_stop_sequences": false,
+        "supports_sampling_params": false
     },
     "azure/us/gpt-5.5-2026-04-24": {
         "deprecation_date": "2027-10-26",
@@ -13702,7 +14039,10 @@
         "cache_read_input_token_cost_above_272k_tokens_batches": 5.5e-07,
         "cache_read_input_token_cost_batches": 2.75e-07,
         "input_cost_per_token_above_272k_tokens_batches": 5.5e-06,
-        "output_cost_per_token_above_272k_tokens_batches": 2.475e-05
+        "output_cost_per_token_above_272k_tokens_batches": 2.475e-05,
+        "supports_logit_bias": false,
+        "supports_stop_sequences": false,
+        "supports_sampling_params": false
     },
     "azure/eu/gpt-5.5-2026-04-23": {
         "cache_read_input_token_cost": 5.5e-07,
@@ -13755,7 +14095,10 @@
         "input_cost_per_token_batches": 2.75e-06,
         "output_cost_per_token_above_272k_tokens_batches": 2.475e-05,
         "output_cost_per_token_batches": 1.65e-05,
-        "source": "https://prices.azure.com/api/retail/prices?$filter=serviceName%20eq%20'Foundry%20Models'%20and%20armRegionName%20eq%20'eastus'%20and%20priceType%20eq%20'Consumption'"
+        "source": "https://prices.azure.com/api/retail/prices?$filter=serviceName%20eq%20'Foundry%20Models'%20and%20armRegionName%20eq%20'eastus'%20and%20priceType%20eq%20'Consumption'",
+        "supports_logit_bias": false,
+        "supports_stop_sequences": false,
+        "supports_sampling_params": false
     },
     "azure/eu/gpt-5.5-2026-04-24": {
         "deprecation_date": "2027-10-26",
@@ -13811,7 +14154,10 @@
         "cache_read_input_token_cost_above_272k_tokens_batches": 5.5e-07,
         "cache_read_input_token_cost_batches": 2.75e-07,
         "input_cost_per_token_above_272k_tokens_batches": 5.5e-06,
-        "output_cost_per_token_above_272k_tokens_batches": 2.475e-05
+        "output_cost_per_token_above_272k_tokens_batches": 2.475e-05,
+        "supports_logit_bias": false,
+        "supports_stop_sequences": false,
+        "supports_sampling_params": false
     },
     "azure/gpt-5.5-pro": {
         "cache_read_input_token_cost": 3e-06,
@@ -13854,7 +14200,10 @@
         "supports_none_reasoning_effort": false,
         "supports_xhigh_reasoning_effort": true,
         "supports_minimal_reasoning_effort": false,
-        "supports_low_reasoning_effort": false
+        "supports_low_reasoning_effort": false,
+        "supports_logit_bias": false,
+        "supports_stop_sequences": false,
+        "supports_sampling_params": false
     },
     "azure/gpt-5.5-pro-2026-04-23": {
         "cache_read_input_token_cost": 3e-06,
@@ -13895,7 +14244,10 @@
         "supports_system_messages": true,
         "supports_tool_choice": true,
         "supports_vision": true,
-        "supports_web_search": true
+        "supports_web_search": true,
+        "supports_logit_bias": false,
+        "supports_stop_sequences": false,
+        "supports_sampling_params": false
     },
     "azure/gpt-5.4-mini": {
         "successor_model": "azure/gpt-6.1-terra",
@@ -14004,7 +14356,11 @@
         "output_cost_per_token_priority": 9e-06,
         "source": "https://prices.azure.com/api/retail/prices?$filter=serviceName%20eq%20'Foundry%20Models'%20and%20armRegionName%20eq%20'eastus'%20and%20priceType%20eq%20'Consumption'",
         "supports_xhigh_reasoning_effort": true,
-        "cache_read_input_token_cost_batches": 3.75e-08
+        "cache_read_input_token_cost_batches": 3.75e-08,
+        "supports_logit_bias": false,
+        "supports_stop_sequences": false,
+        "supports_sampling_params": false,
+        "supports_logprobs": true
     },
     "azure/gpt-5.4-nano": {
         "successor_model": "azure/gpt-6-luna",
@@ -14054,7 +14410,11 @@
         "output_cost_per_token_batches": 6.25e-07,
         "output_cost_per_token_flex": 6.25e-07,
         "source": "https://prices.azure.com/api/retail/prices?$filter=serviceName%20eq%20'Foundry%20Models'%20and%20armRegionName%20eq%20'eastus'%20and%20priceType%20eq%20'Consumption'",
-        "supports_xhigh_reasoning_effort": true
+        "supports_xhigh_reasoning_effort": true,
+        "supports_logit_bias": false,
+        "supports_stop_sequences": false,
+        "supports_sampling_params": false,
+        "supports_logprobs": true
     },
     "azure/gpt-5.4-nano-2026-03-17": {
         "cache_read_input_token_cost": 2e-08,
@@ -14104,7 +14464,11 @@
         "output_cost_per_token_flex": 6.25e-07,
         "source": "https://prices.azure.com/api/retail/prices?$filter=serviceName%20eq%20'Foundry%20Models'%20and%20armRegionName%20eq%20'eastus'%20and%20priceType%20eq%20'Consumption'",
         "supports_xhigh_reasoning_effort": true,
-        "cache_read_input_token_cost_batches": 1e-08
+        "cache_read_input_token_cost_batches": 1e-08,
+        "supports_logit_bias": false,
+        "supports_stop_sequences": false,
+        "supports_sampling_params": false,
+        "supports_logprobs": true
     },
     "azure/gpt-image-1": {
         "cache_read_input_image_token_cost": 2.5e-06,
@@ -15414,7 +15778,10 @@
         "supports_system_messages": true,
         "supports_tool_choice": true,
         "supports_vision": true,
-        "cache_read_input_token_cost_batches": 6.875e-08
+        "cache_read_input_token_cost_batches": 6.875e-08,
+        "supports_logit_bias": false,
+        "supports_stop_sequences": false,
+        "supports_sampling_params": false
     },
     "azure/us/gpt-5-mini-2025-08-07": {
         "cache_read_input_token_cost": 2.75e-08,
@@ -15460,7 +15827,10 @@
         "supports_system_messages": true,
         "supports_tool_choice": true,
         "supports_vision": true,
-        "cache_read_input_token_cost_batches": 1.375e-08
+        "cache_read_input_token_cost_batches": 1.375e-08,
+        "supports_logit_bias": false,
+        "supports_stop_sequences": false,
+        "supports_sampling_params": false
     },
     "azure/us/gpt-5-nano-2025-08-07": {
         "cache_read_input_token_cost": 5.5e-09,
@@ -15503,7 +15873,10 @@
         "supports_system_messages": true,
         "supports_tool_choice": true,
         "supports_vision": true,
-        "cache_read_input_token_cost_batches": 2.75e-09
+        "cache_read_input_token_cost_batches": 2.75e-09,
+        "supports_logit_bias": false,
+        "supports_stop_sequences": false,
+        "supports_sampling_params": false
     },
     "azure/us/gpt-5.1": {
         "deprecation_date": "2027-07-13",
@@ -15552,7 +15925,10 @@
             "search_context_size_low": 0.014,
             "search_context_size_medium": 0.014
         },
-        "source": "https://prices.azure.com/api/retail/prices?$filter=serviceName%20eq%20'Foundry%20Models'%20and%20armRegionName%20eq%20'eastus'%20and%20priceType%20eq%20'Consumption'"
+        "source": "https://prices.azure.com/api/retail/prices?$filter=serviceName%20eq%20'Foundry%20Models'%20and%20armRegionName%20eq%20'eastus'%20and%20priceType%20eq%20'Consumption'",
+        "supports_logit_bias": false,
+        "supports_stop_sequences": false,
+        "supports_sampling_params": false
     },
     "azure/us/gpt-5.1-codex": {
         "deprecation_date": "2027-05-15",
@@ -15588,7 +15964,10 @@
         "supports_response_schema": true,
         "supports_system_messages": false,
         "supports_tool_choice": true,
-        "supports_vision": true
+        "supports_vision": true,
+        "supports_logit_bias": false,
+        "supports_stop_sequences": false,
+        "supports_sampling_params": false
     },
     "azure/us/gpt-5.1-codex-mini": {
         "successor_model": "azure/us/gpt-5.6-terra",
@@ -15624,7 +16003,10 @@
         "supports_response_schema": true,
         "supports_system_messages": false,
         "supports_tool_choice": true,
-        "supports_vision": true
+        "supports_vision": true,
+        "supports_logit_bias": false,
+        "supports_stop_sequences": false,
+        "supports_sampling_params": false
     },
     "azure/us/o1": {
         "cache_read_input_token_cost": 8.25e-06,
@@ -46707,6 +47089,8 @@
         "supports_none_reasoning_effort": false,
         "supports_xhigh_reasoning_effort": false,
         "supports_minimal_reasoning_effort": true,
+        "supports_logit_bias": false,
+        "supports_stop_sequences": false,
         "openai_chat_model_config": {
             "reasoning_contexts": [
                 "auto",
@@ -46756,6 +47140,8 @@
         "supports_tool_choice": true,
         "supports_vision": true,
         "supports_web_search": true,
+        "supports_logit_bias": false,
+        "supports_stop_sequences": false,
         "openai_provider_config": {
             "fedramp_uplift_multiplier": 1.1
         }
@@ -46821,6 +47207,8 @@
         "deprecation_date": "2027-04-01",
         "deprecation_source": "https://developers.openai.com/api/docs/deprecations",
         "successor_model": "gpt-6.2-sol",
+        "supports_logit_bias": false,
+        "supports_stop_sequences": false,
         "openai_chat_model_config": {
             "reasoning_contexts": [
                 "auto",
@@ -46869,6 +47257,8 @@
         "supports_response_schema": true,
         "supports_tool_choice": true,
         "supports_vision": true,
+        "supports_logit_bias": false,
+        "supports_stop_sequences": false,
         "openai_provider_config": {
             "fedramp_uplift_multiplier": 1.1
         }
@@ -46909,6 +47299,8 @@
         "supports_tool_choice": true,
         "supports_vision": true,
         "supports_web_search": true,
+        "supports_logit_bias": false,
+        "supports_stop_sequences": false,
         "openai_provider_config": {
             "fedramp_uplift_multiplier": 1.1
         }
@@ -46949,6 +47341,8 @@
         "supports_tool_choice": true,
         "supports_vision": true,
         "supports_web_search": true,
+        "supports_logit_bias": false,
+        "supports_stop_sequences": false,
         "openai_provider_config": {
             "fedramp_uplift_multiplier": 1.1
         }
@@ -46989,6 +47383,8 @@
         "supports_response_schema": true,
         "supports_tool_choice": true,
         "supports_vision": true,
+        "supports_logit_bias": false,
+        "supports_stop_sequences": false,
         "openai_provider_config": {
             "fedramp_uplift_multiplier": 1.1
         }
@@ -47054,6 +47450,8 @@
         "source": "https://developers.openai.com/api/docs/pricing",
         "supports_xhigh_reasoning_effort": false,
         "supports_minimal_reasoning_effort": false,
+        "supports_logit_bias": false,
+        "supports_stop_sequences": false,
         "openai_chat_model_config": {
             "reasoning_contexts": [
                 "auto",
@@ -47127,6 +47525,8 @@
         "source": "https://developers.openai.com/api/docs/pricing",
         "supports_xhigh_reasoning_effort": true,
         "supports_minimal_reasoning_effort": false,
+        "supports_logit_bias": false,
+        "supports_stop_sequences": false,
         "openai_chat_model_config": {
             "reasoning_contexts": [
                 "auto",
@@ -47176,6 +47576,8 @@
         "supports_tool_choice": true,
         "supports_vision": true,
         "supports_web_search": true,
+        "supports_logit_bias": false,
+        "supports_stop_sequences": false,
         "openai_provider_config": {
             "fedramp_uplift_multiplier": 1.1
         }
@@ -47216,6 +47618,8 @@
         "supports_response_schema": true,
         "supports_tool_choice": true,
         "supports_vision": true,
+        "supports_logit_bias": false,
+        "supports_stop_sequences": false,
         "openai_provider_config": {
             "fedramp_uplift_multiplier": 1.1
         }
@@ -47280,6 +47684,8 @@
         "source": "https://developers.openai.com/api/docs/pricing",
         "supports_xhigh_reasoning_effort": true,
         "supports_minimal_reasoning_effort": false,
+        "supports_logit_bias": false,
+        "supports_stop_sequences": false,
         "openai_chat_model_config": {
             "reasoning_contexts": [
                 "auto",
@@ -47342,6 +47748,8 @@
         "supports_xhigh_reasoning_effort": true,
         "supports_low_reasoning_effort": false,
         "supports_minimal_reasoning_effort": false,
+        "supports_logit_bias": false,
+        "supports_stop_sequences": false,
         "openai_chat_model_config": {
             "reasoning_contexts": [
                 "auto",
@@ -47404,6 +47812,8 @@
         "supports_xhigh_reasoning_effort": true,
         "supports_low_reasoning_effort": false,
         "supports_minimal_reasoning_effort": false,
+        "supports_logit_bias": false,
+        "supports_stop_sequences": false,
         "openai_chat_model_config": {
             "reasoning_contexts": [
                 "auto",
@@ -47520,6 +47930,8 @@
         "supports_vision": true,
         "supports_web_search": true,
         "supports_xhigh_reasoning_effort": true,
+        "supports_logit_bias": false,
+        "supports_stop_sequences": false,
         "openai_chat_model_config": {
             "cache_creation_input_token_cost_above_12hr": 2.5e-05,
             "cache_creation_input_token_cost_above_12hr_above_272k_tokens": 5e-05,
@@ -47658,6 +48070,8 @@
         "supports_vision": true,
         "supports_web_search": true,
         "supports_xhigh_reasoning_effort": true,
+        "supports_logit_bias": false,
+        "supports_stop_sequences": false,
         "openai_chat_model_config": {
             "cache_creation_input_token_cost_above_12hr": 5e-06,
             "cache_creation_input_token_cost_above_12hr_above_272k_tokens": 1e-05,
@@ -47944,6 +48358,8 @@
         "supports_vision": true,
         "supports_web_search": true,
         "supports_xhigh_reasoning_effort": true,
+        "supports_logit_bias": false,
+        "supports_stop_sequences": false,
         "openai_chat_model_config": {
             "cache_creation_input_token_cost_above_12hr": 1.25e-05,
             "cache_creation_input_token_cost_above_12hr_above_272k_tokens": 2.5e-05,
@@ -48076,6 +48492,8 @@
         "supports_vision": true,
         "supports_web_search": true,
         "supports_xhigh_reasoning_effort": true,
+        "supports_logit_bias": false,
+        "supports_stop_sequences": false,
         "openai_chat_model_config": {
             "cache_creation_input_token_cost_above_12hr": 1.25e-05,
             "cache_creation_input_token_cost_above_12hr_above_272k_tokens": 2.5e-05,
@@ -48207,6 +48625,8 @@
         "supports_vision": true,
         "supports_web_search": true,
         "supports_xhigh_reasoning_effort": true,
+        "supports_logit_bias": false,
+        "supports_stop_sequences": false,
         "openai_chat_model_config": {
             "cache_creation_input_token_cost_above_12hr": 5e-06,
             "cache_creation_input_token_cost_above_12hr_above_272k_tokens": 1e-05,
@@ -48338,6 +48758,8 @@
         "supports_vision": true,
         "supports_web_search": true,
         "supports_xhigh_reasoning_effort": true,
+        "supports_logit_bias": false,
+        "supports_stop_sequences": false,
         "openai_chat_model_config": {
             "cache_creation_input_token_cost_above_12hr": 5e-07,
             "cache_creation_input_token_cost_above_12hr_above_272k_tokens": 1e-06,
@@ -48417,6 +48839,8 @@
         "source": "https://developers.openai.com/api/docs/pricing",
         "supports_computer_use": true,
         "supports_parallel_function_calling": true,
+        "supports_logit_bias": false,
+        "supports_stop_sequences": false,
         "openai_chat_model_config": {
             "cache_creation_input_token_cost_above_12hr": 3.125e-05,
             "cache_creation_input_token_cost_above_272k_tokens": 3.125e-05,
@@ -48664,6 +49088,8 @@
         "supports_tool_choice": true,
         "supports_vision": true,
         "supports_web_search": true,
+        "supports_logit_bias": false,
+        "supports_stop_sequences": false,
         "openai_chat_model_config": {
             "reasoning_contexts": [
                 "auto",
@@ -48748,6 +49174,8 @@
         "output_cost_per_token_above_272k_tokens_flex": 2.25e-05,
         "cache_read_input_token_cost_above_272k_tokens_flex": 5e-07,
         "source": "https://developers.openai.com/api/docs/pricing",
+        "supports_logit_bias": false,
+        "supports_stop_sequences": false,
         "openai_chat_model_config": {
             "cache_read_input_token_cost_above_272k_tokens": 1e-06,
             "cache_read_input_token_cost_above_272k_tokens_flex": 5e-07,
@@ -48840,6 +49268,8 @@
         "output_cost_per_token_above_272k_tokens_flex": 2.25e-05,
         "cache_read_input_token_cost_above_272k_tokens_flex": 5e-07,
         "source": "https://developers.openai.com/api/docs/pricing",
+        "supports_logit_bias": false,
+        "supports_stop_sequences": false,
         "openai_chat_model_config": {
             "cache_read_input_token_cost_above_272k_tokens": 1e-06,
             "cache_read_input_token_cost_above_272k_tokens_flex": 5e-07,
@@ -48919,6 +49349,8 @@
         "supports_xhigh_reasoning_effort": true,
         "supports_minimal_reasoning_effort": false,
         "supports_low_reasoning_effort": false,
+        "supports_logit_bias": false,
+        "supports_stop_sequences": false,
         "openai_chat_model_config": {
             "input_cost_per_token_above_272k_tokens": 6e-05,
             "output_cost_per_token_above_272k_tokens": 0.00027,
@@ -48996,6 +49428,8 @@
         "supports_xhigh_reasoning_effort": true,
         "supports_minimal_reasoning_effort": false,
         "supports_low_reasoning_effort": false,
+        "supports_logit_bias": false,
+        "supports_stop_sequences": false,
         "openai_chat_model_config": {
             "input_cost_per_token_above_272k_tokens": 6e-05,
             "output_cost_per_token_above_272k_tokens": 0.00027,
@@ -49079,6 +49513,8 @@
         "output_cost_per_token_above_272k_tokens_flex": 1.125e-05,
         "cache_read_input_token_cost_above_272k_tokens_flex": 2.5e-07,
         "source": "https://developers.openai.com/api/docs/pricing",
+        "supports_logit_bias": false,
+        "supports_stop_sequences": false,
         "openai_chat_model_config": {
             "cache_read_input_token_cost_above_272k_tokens": 5e-07,
             "cache_read_input_token_cost_above_272k_tokens_flex": 2.5e-07,
@@ -49166,6 +49602,8 @@
         "output_cost_per_token_above_272k_tokens_flex": 1.125e-05,
         "cache_read_input_token_cost_above_272k_tokens_flex": 2.5e-07,
         "source": "https://developers.openai.com/api/docs/pricing",
+        "supports_logit_bias": false,
+        "supports_stop_sequences": false,
         "openai_chat_model_config": {
             "cache_read_input_token_cost_above_272k_tokens": 5e-07,
             "cache_read_input_token_cost_above_272k_tokens_flex": 2.5e-07,
@@ -49249,6 +49687,8 @@
         "input_cost_per_token_above_272k_tokens_flex": 3e-05,
         "output_cost_per_token_above_272k_tokens_flex": 0.000135,
         "source": "https://developers.openai.com/api/docs/pricing",
+        "supports_logit_bias": false,
+        "supports_stop_sequences": false,
         "openai_chat_model_config": {
             "input_cost_per_token_above_272k_tokens": 6e-05,
             "input_cost_per_token_above_272k_tokens_flex": 3e-05,
@@ -49330,6 +49770,8 @@
         "input_cost_per_token_above_272k_tokens_flex": 3e-05,
         "output_cost_per_token_above_272k_tokens_flex": 0.000135,
         "source": "https://developers.openai.com/api/docs/pricing",
+        "supports_logit_bias": false,
+        "supports_stop_sequences": false,
         "openai_chat_model_config": {
             "input_cost_per_token_above_272k_tokens": 6e-05,
             "input_cost_per_token_above_272k_tokens_flex": 3e-05,
@@ -49493,6 +49935,8 @@
         "source": "https://developers.openai.com/api/docs/pricing",
         "supports_xhigh_reasoning_effort": true,
         "supports_minimal_reasoning_effort": false,
+        "supports_logit_bias": false,
+        "supports_stop_sequences": false,
         "openai_chat_model_config": {
             "reasoning_contexts": [
                 "auto",
@@ -49570,6 +50014,8 @@
         "deprecation_date": "2027-04-01",
         "deprecation_source": "https://developers.openai.com/api/docs/deprecations",
         "successor_model": "gpt-6-luna",
+        "supports_logit_bias": false,
+        "supports_stop_sequences": false,
         "openai_chat_model_config": {
             "reasoning_contexts": [
                 "auto",
@@ -49647,6 +50093,8 @@
         "source": "https://developers.openai.com/api/docs/pricing",
         "supports_xhigh_reasoning_effort": true,
         "supports_minimal_reasoning_effort": false,
+        "supports_logit_bias": false,
+        "supports_stop_sequences": false,
         "openai_chat_model_config": {
             "reasoning_contexts": [
                 "auto",
@@ -49718,6 +50166,8 @@
         "supports_xhigh_reasoning_effort": false,
         "supports_low_reasoning_effort": false,
         "supports_minimal_reasoning_effort": false,
+        "supports_logit_bias": false,
+        "supports_stop_sequences": false,
         "openai_chat_model_config": {
             "reasoning_contexts": [
                 "auto",
@@ -49786,6 +50236,8 @@
         "supports_xhigh_reasoning_effort": false,
         "supports_low_reasoning_effort": false,
         "supports_minimal_reasoning_effort": false,
+        "supports_logit_bias": false,
+        "supports_stop_sequences": false,
         "openai_chat_model_config": {
             "reasoning_contexts": [
                 "auto",
@@ -49859,6 +50311,8 @@
         "supports_none_reasoning_effort": false,
         "supports_xhigh_reasoning_effort": false,
         "supports_minimal_reasoning_effort": true,
+        "supports_logit_bias": false,
+        "supports_stop_sequences": false,
         "openai_chat_model_config": {
             "reasoning_contexts": [
                 "auto",
@@ -50013,6 +50467,8 @@
         "deprecation_date": "2027-04-01",
         "deprecation_source": "https://developers.openai.com/api/docs/deprecations",
         "successor_model": "gpt-6.2-sol",
+        "supports_logit_bias": false,
+        "supports_stop_sequences": false,
         "openai_chat_model_config": {
             "reasoning_contexts": [
                 "auto",
@@ -50062,6 +50518,8 @@
         "supports_response_schema": true,
         "supports_tool_choice": true,
         "supports_vision": true,
+        "supports_logit_bias": false,
+        "supports_stop_sequences": false,
         "openai_provider_config": {
             "fedramp_uplift_multiplier": 1.1
         }
@@ -50126,6 +50584,8 @@
         "supports_none_reasoning_effort": false,
         "supports_xhigh_reasoning_effort": false,
         "supports_minimal_reasoning_effort": true,
+        "supports_logit_bias": false,
+        "supports_stop_sequences": false,
         "openai_chat_model_config": {
             "reasoning_contexts": [
                 "auto",
@@ -50199,6 +50659,8 @@
         "supports_none_reasoning_effort": false,
         "supports_xhigh_reasoning_effort": false,
         "supports_minimal_reasoning_effort": true,
+        "supports_logit_bias": false,
+        "supports_stop_sequences": false,
         "openai_chat_model_config": {
             "reasoning_contexts": [
                 "auto",
@@ -50269,6 +50731,8 @@
         "supports_none_reasoning_effort": false,
         "supports_xhigh_reasoning_effort": false,
         "supports_minimal_reasoning_effort": true,
+        "supports_logit_bias": false,
+        "supports_stop_sequences": false,
         "openai_chat_model_config": {
             "reasoning_contexts": [
                 "auto",
@@ -50339,6 +50803,8 @@
         "supports_none_reasoning_effort": false,
         "supports_xhigh_reasoning_effort": false,
         "supports_minimal_reasoning_effort": true,
+        "supports_logit_bias": false,
+        "supports_stop_sequences": false,
         "openai_chat_model_config": {
             "reasoning_contexts": [
                 "auto",
@@ -77569,7 +78035,8 @@
         "supports_vision": true,
         "supports_xhigh_reasoning_effort": true,
         "supports_web_search": true,
-        "source": "https://pricing.us-east-1.amazonaws.com/offers/v1.0/aws/AmazonBedrockFoundationModels/current/index.json"
+        "source": "https://pricing.us-east-1.amazonaws.com/offers/v1.0/aws/AmazonBedrockFoundationModels/current/index.json",
+        "supports_sampling_params": false
     },
     "bedrock_mantle/openai.gpt-5.6-terra": {
         "input_cost_per_token": 2.2e-06,
@@ -77612,7 +78079,8 @@
         "supports_vision": true,
         "supports_xhigh_reasoning_effort": true,
         "supports_web_search": true,
-        "source": "https://docs.aws.amazon.com/bedrock/latest/userguide/model-card-openai-gpt-56-terra.html"
+        "source": "https://docs.aws.amazon.com/bedrock/latest/userguide/model-card-openai-gpt-56-terra.html",
+        "supports_sampling_params": false
     },
     "bedrock_mantle/openai.gpt-5.6-cyber": {
         "input_cost_per_token": 1.375e-05,
@@ -77650,7 +78118,8 @@
         "supports_tool_choice": true,
         "supports_xhigh_reasoning_effort": true,
         "supports_vision": true,
-        "supports_web_search": true
+        "supports_web_search": true,
+        "supports_sampling_params": false
     },
     "bedrock_mantle/openai.gpt-daybreak-blue-5.6-sol": {
         "input_cost_per_token": 5.5e-06,
@@ -77729,7 +78198,8 @@
         "supports_vision": true,
         "supports_xhigh_reasoning_effort": true,
         "supports_web_search": true,
-        "source": "https://docs.aws.amazon.com/bedrock/latest/userguide/model-card-openai-gpt-56-luna.html"
+        "source": "https://docs.aws.amazon.com/bedrock/latest/userguide/model-card-openai-gpt-56-luna.html",
+        "supports_sampling_params": false
     },
     "us.openai.gpt-5.6-sol": {
         "bedrock_converse_min_max_tokens": 16,
@@ -78912,7 +79382,8 @@
         "supports_xhigh_reasoning_effort": true,
         "supports_vision": true,
         "source": "https://docs.aws.amazon.com/bedrock/latest/userguide/model-card-openai-gpt-6-astra.html",
-        "supports_web_search": true
+        "supports_web_search": true,
+        "supports_sampling_params": false
     },
     "bedrock_mantle/gpt-astra-latest": {
         "alias_of": "bedrock_mantle/openai.gpt-6.3-astra"
@@ -78955,7 +79426,8 @@
         "supports_xhigh_reasoning_effort": true,
         "supports_vision": true,
         "source": "https://docs.aws.amazon.com/bedrock/latest/userguide/model-cards-openai.html",
-        "supports_web_search": true
+        "supports_web_search": true,
+        "supports_sampling_params": false
     },
     "bedrock_mantle/openai.gpt-6-luna": {
         "input_cost_per_token": 1.1e-07,
@@ -79499,7 +79971,8 @@
         "supports_vision": true,
         "supports_xhigh_reasoning_effort": true,
         "supports_web_search": true,
-        "source": "https://docs.aws.amazon.com/bedrock/latest/userguide/model-card-openai-gpt-55.html"
+        "source": "https://docs.aws.amazon.com/bedrock/latest/userguide/model-card-openai-gpt-55.html",
+        "supports_sampling_params": false
     },
     "bedrock_mantle/openai.gpt-5.4": {
         "input_cost_per_token": 2.75e-06,
@@ -79538,7 +80011,8 @@
         "supports_vision": true,
         "supports_xhigh_reasoning_effort": true,
         "supports_web_search": true,
-        "source": "https://docs.aws.amazon.com/bedrock/latest/userguide/model-card-openai-gpt-54.html"
+        "source": "https://docs.aws.amazon.com/bedrock/latest/userguide/model-card-openai-gpt-54.html",
+        "supports_sampling_params": false
     },
     "bedrock_mantle/google.gemma-4-31b": {
         "input_cost_per_token": 1.4e-07,
@@ -83910,6 +84384,15 @@
                 "description": "OpenAI reasoning families by id shape, under any provider namespace and with an optional ft: prefix: the o-series (o1, o3-pro, o4-mini), gpt-5 through gpt-9 majors including dotted minors and suffixed variants (gpt-5.5-cyber, gpt-6-astra), and the codex, deep-research and chat-latest lines when standalone or on a gpt base. gpt-5-search-api is excluded because it is a search-only surface. Every model here is a reasoning model, and the Responses API drops the caller's reasoning param for any mapped OpenAI model whose info lacks supports_reasoning, so an id the registry has not named yet keeps its reasoning settings instead of silently losing them. Rules lose to exact entries. Carries no mode and no pricing, so cost stays on the standard unpriced behavior.",
                 "model_info": {
                     "supports_reasoning": true
+                }
+            },
+            {
+                "name": "openai-gpt-max-completion-tokens",
+                "pattern": "^(?!.*gpt-5-chat)(?:[a-z0-9_.-]+/)*(?:openai\\.)?(?:ft:)?gpt-[5-9](?:\\.\\d+)?(?![0-9.])[^/]*$",
+                "fill_missing_for_providers": ["azure", "azure_ai", "bedrock_mantle", "openai"],
+                "description": "GPT models from gpt-5 through gpt-9 by id shape, under any provider namespace and with an optional openai. vendor prefix or ft: prefix, including dotted minors and suffixed variants (gpt-5.5-cyber, gpt-6-astra, gpt-7). Their chat completions endpoint rejects max_tokens and takes max_completion_tokens instead, so a caller's max_tokens is sent under the new name. gpt-5-chat ids are left out because each provider decides them on its own. A row that sets requires_max_completion_tokens to true or false overrides the id shape either way. Rules lose to exact entries. Carries no mode and no pricing, so cost stays on the standard unpriced behavior.",
+                "model_info": {
+                    "requires_max_completion_tokens": true
                 }
             },
             {
@@ -89902,7 +90385,8 @@
         "output_cost_per_token_above_272k_tokens": 2.43e-05,
         "search_context_cost_per_query": {"search_context_size_high":0.0144,"search_context_size_low":0.0144,"search_context_size_medium":0.0144},
         "source": "https://docs.aws.amazon.com/bedrock/latest/userguide/model-card-openai-gpt-56-terra.md",
-        "supports_web_search": true
+        "supports_web_search": true,
+        "supports_sampling_params": false
     },
     "bedrock_mantle/us-gov-west-1/openai.gpt-5.6-luna": {
         "litellm_provider": "bedrock_mantle",
@@ -89939,7 +90423,8 @@
         "output_cost_per_token_above_272k_tokens": 2.43e-06,
         "search_context_cost_per_query": {"search_context_size_high":0.0144,"search_context_size_low":0.0144,"search_context_size_medium":0.0144},
         "source": "https://docs.aws.amazon.com/bedrock/latest/userguide/model-card-openai-gpt-56-luna.md",
-        "supports_web_search": true
+        "supports_web_search": true,
+        "supports_sampling_params": false
     },
     "bedrock_mantle/us-gov-west-1/openai.gpt-5.4": {
         "litellm_provider": "bedrock_mantle",
@@ -89973,7 +90458,8 @@
         "output_cost_per_token_batches": 1.0125e-05,
         "search_context_cost_per_query": {"search_context_size_high":0.0144,"search_context_size_low":0.0144,"search_context_size_medium":0.0144},
         "source": "https://docs.aws.amazon.com/bedrock/latest/userguide/model-card-openai-gpt-54.md",
-        "supports_web_search": true
+        "supports_web_search": true,
+        "supports_sampling_params": false
     },
     "bedrock_mantle/us-gov-west-1/xai.grok-4.3": {
         "use_openai_responses_path": true,
@@ -90282,7 +90768,8 @@
         "cache_read_input_token_cost_batches": 1.6875e-07,
         "output_cost_per_token": 2.025e-05,
         "output_cost_per_token_batches": 1.0125e-05,
-        "source": "https://docs.aws.amazon.com/bedrock/latest/userguide/model-card-openai-gpt-54.md"
+        "source": "https://docs.aws.amazon.com/bedrock/latest/userguide/model-card-openai-gpt-54.md",
+        "supports_sampling_params": false
     },
     "bedrock_mantle/us-gov-east-1/openai.gpt-5.6-terra": {
         "litellm_provider": "bedrock_mantle",
@@ -90323,7 +90810,8 @@
             "search_context_size_medium": 0.0144
         },
         "source": "https://docs.aws.amazon.com/bedrock/latest/userguide/model-card-openai-gpt-56-terra.md",
-        "supports_web_search": true
+        "supports_web_search": true,
+        "supports_sampling_params": false
     },
     "bedrock_mantle/us-gov-east-1/openai.gpt-5.6-luna": {
         "litellm_provider": "bedrock_mantle",
@@ -90364,7 +90852,8 @@
             "search_context_size_medium": 0.0144
         },
         "source": "https://docs.aws.amazon.com/bedrock/latest/userguide/model-card-openai-gpt-56-luna.md",
-        "supports_web_search": true
+        "supports_web_search": true,
+        "supports_sampling_params": false
     },
     "bedrock_mantle/us-gov-east-1/xai.grok-4.6": {
         "use_openai_responses_path": true,
@@ -91409,7 +91898,10 @@
         "supports_none_reasoning_effort": true,
         "supports_xhigh_reasoning_effort": true,
         "supports_minimal_reasoning_effort": false,
-        "source": "https://prices.azure.com/api/retail/prices?$filter=armRegionName%20eq%20'usgovvirginia'%20and%20contains(productName,'OpenAI')"
+        "source": "https://prices.azure.com/api/retail/prices?$filter=armRegionName%20eq%20'usgovvirginia'%20and%20contains(productName,'OpenAI')",
+        "supports_logit_bias": false,
+        "supports_stop_sequences": false,
+        "supports_sampling_params": false
     },
     "azure/us-gov/gpt-5.6-sol": {
         "cache_creation_input_token_cost": 8.59375e-06,
@@ -91449,7 +91941,10 @@
         "supports_none_reasoning_effort": true,
         "supports_xhigh_reasoning_effort": true,
         "supports_minimal_reasoning_effort": false,
-        "source": "https://prices.azure.com/api/retail/prices?$filter=armRegionName%20eq%20'usgovvirginia'%20and%20contains(productName,'OpenAI')"
+        "source": "https://prices.azure.com/api/retail/prices?$filter=armRegionName%20eq%20'usgovvirginia'%20and%20contains(productName,'OpenAI')",
+        "supports_logit_bias": false,
+        "supports_stop_sequences": false,
+        "supports_sampling_params": false
     },
     "azure/us-gov/gpt-5.6-terra": {
         "cache_creation_input_token_cost": 3.4375e-06,
@@ -91489,7 +91984,10 @@
         "supports_none_reasoning_effort": true,
         "supports_xhigh_reasoning_effort": true,
         "supports_minimal_reasoning_effort": false,
-        "source": "https://prices.azure.com/api/retail/prices?$filter=armRegionName%20eq%20'usgovvirginia'%20and%20contains(productName,'OpenAI')"
+        "source": "https://prices.azure.com/api/retail/prices?$filter=armRegionName%20eq%20'usgovvirginia'%20and%20contains(productName,'OpenAI')",
+        "supports_logit_bias": false,
+        "supports_stop_sequences": false,
+        "supports_sampling_params": false
     },
     "azure/us-gov/text-embedding-ada-002": {
         "deprecation_date": "2027-04-15",
@@ -91541,7 +92039,10 @@
         "supports_response_schema": true,
         "supports_system_messages": true,
         "supports_tool_choice": true,
-        "supports_vision": true
+        "supports_vision": true,
+        "supports_logit_bias": false,
+        "supports_stop_sequences": false,
+        "supports_sampling_params": false
     },
     "azure/us-gov/o3-mini": {
         "cache_read_input_token_cost": 7.57e-07,
@@ -92363,6 +92864,8 @@
         "fedramp_uplift_multiplier": 1.1,
         "source": "https://developers.openai.com/api/docs/pricing",
         "supports_reasoning": true,
+        "supports_logit_bias": false,
+        "supports_stop_sequences": false,
         "openai_provider_config": {
             "fedramp_uplift_multiplier": 1.1
         }
@@ -92382,6 +92885,8 @@
         "fedramp_uplift_multiplier": 1.1,
         "source": "https://developers.openai.com/api/docs/pricing",
         "supports_reasoning": true,
+        "supports_logit_bias": false,
+        "supports_stop_sequences": false,
         "openai_provider_config": {
             "fedramp_uplift_multiplier": 1.1
         }
@@ -92914,7 +93419,10 @@
             "search_context_size_low": 0.014,
             "search_context_size_medium": 0.014
         },
-        "source": "https://prices.azure.com/api/retail/prices?$filter=serviceName%20eq%20'Foundry%20Models'%20and%20armRegionName%20eq%20'eastus'%20and%20priceType%20eq%20'Consumption'"
+        "source": "https://prices.azure.com/api/retail/prices?$filter=serviceName%20eq%20'Foundry%20Models'%20and%20armRegionName%20eq%20'eastus'%20and%20priceType%20eq%20'Consumption'",
+        "supports_logit_bias": false,
+        "supports_stop_sequences": false,
+        "supports_sampling_params": false
     },
     "azure/eu/gpt-5-codex": {
         "deprecation_date": "2027-03-17",
@@ -92928,7 +93436,10 @@
         "mode": "responses",
         "output_cost_per_token": 1.1e-05,
         "output_cost_per_token_batches": 5.5e-06,
-        "source": "https://prices.azure.com/api/retail/prices?$filter=serviceName%20eq%20'Foundry%20Models'%20and%20armRegionName%20eq%20'eastus'%20and%20priceType%20eq%20'Consumption'"
+        "source": "https://prices.azure.com/api/retail/prices?$filter=serviceName%20eq%20'Foundry%20Models'%20and%20armRegionName%20eq%20'eastus'%20and%20priceType%20eq%20'Consumption'",
+        "supports_logit_bias": false,
+        "supports_stop_sequences": false,
+        "supports_sampling_params": false
     },
     "azure/eu/gpt-5-mini": {
         "deprecation_date": "2027-07-13",
@@ -92950,7 +93461,10 @@
             "search_context_size_low": 0.014,
             "search_context_size_medium": 0.014
         },
-        "source": "https://prices.azure.com/api/retail/prices?$filter=serviceName%20eq%20'Foundry%20Models'%20and%20armRegionName%20eq%20'eastus'%20and%20priceType%20eq%20'Consumption'"
+        "source": "https://prices.azure.com/api/retail/prices?$filter=serviceName%20eq%20'Foundry%20Models'%20and%20armRegionName%20eq%20'eastus'%20and%20priceType%20eq%20'Consumption'",
+        "supports_logit_bias": false,
+        "supports_stop_sequences": false,
+        "supports_sampling_params": false
     },
     "azure/eu/gpt-5-nano": {
         "deprecation_date": "2027-02-09",
@@ -92969,7 +93483,10 @@
             "search_context_size_low": 0.014,
             "search_context_size_medium": 0.014
         },
-        "source": "https://prices.azure.com/api/retail/prices?$filter=serviceName%20eq%20'Foundry%20Models'%20and%20armRegionName%20eq%20'eastus'%20and%20priceType%20eq%20'Consumption'"
+        "source": "https://prices.azure.com/api/retail/prices?$filter=serviceName%20eq%20'Foundry%20Models'%20and%20armRegionName%20eq%20'eastus'%20and%20priceType%20eq%20'Consumption'",
+        "supports_logit_bias": false,
+        "supports_stop_sequences": false,
+        "supports_sampling_params": false
     },
     "azure/eu/gpt-5-pro": {
         "deprecation_date": "2027-04-07",
@@ -92991,7 +93508,10 @@
         "supports_low_reasoning_effort": false,
         "reasoning_effort_levels": [
             "high"
-        ]
+        ],
+        "supports_logit_bias": false,
+        "supports_stop_sequences": false,
+        "supports_sampling_params": false
     },
     "azure/eu/gpt-5.1-codex-max": {
         "successor_model": "azure/eu/gpt-5.6-sol",
@@ -93005,7 +93525,10 @@
         "mode": "responses",
         "output_cost_per_token": 1.1e-05,
         "output_cost_per_token_batches": 5.5e-06,
-        "source": "https://prices.azure.com/api/retail/prices?$filter=serviceName%20eq%20'Foundry%20Models'%20and%20armRegionName%20eq%20'eastus'%20and%20priceType%20eq%20'Consumption'"
+        "source": "https://prices.azure.com/api/retail/prices?$filter=serviceName%20eq%20'Foundry%20Models'%20and%20armRegionName%20eq%20'eastus'%20and%20priceType%20eq%20'Consumption'",
+        "supports_logit_bias": false,
+        "supports_stop_sequences": false,
+        "supports_sampling_params": false
     },
     "azure/eu/gpt-5.2": {
         "deprecation_date": "2027-06-08",
@@ -93027,7 +93550,11 @@
             "search_context_size_low": 0.014,
             "search_context_size_medium": 0.014
         },
-        "source": "https://prices.azure.com/api/retail/prices?$filter=serviceName%20eq%20'Foundry%20Models'%20and%20armRegionName%20eq%20'eastus'%20and%20priceType%20eq%20'Consumption'"
+        "source": "https://prices.azure.com/api/retail/prices?$filter=serviceName%20eq%20'Foundry%20Models'%20and%20armRegionName%20eq%20'eastus'%20and%20priceType%20eq%20'Consumption'",
+        "supports_logit_bias": false,
+        "supports_stop_sequences": false,
+        "supports_sampling_params": false,
+        "supports_logprobs": true
     },
     "azure/eu/gpt-5.2-codex": {
         "deprecation_date": "2027-07-13",
@@ -93041,7 +93568,11 @@
         "mode": "responses",
         "output_cost_per_token": 1.54e-05,
         "output_cost_per_token_batches": 7.7e-06,
-        "source": "https://prices.azure.com/api/retail/prices?$filter=serviceName%20eq%20'Foundry%20Models'%20and%20armRegionName%20eq%20'eastus'%20and%20priceType%20eq%20'Consumption'"
+        "source": "https://prices.azure.com/api/retail/prices?$filter=serviceName%20eq%20'Foundry%20Models'%20and%20armRegionName%20eq%20'eastus'%20and%20priceType%20eq%20'Consumption'",
+        "supports_logit_bias": false,
+        "supports_stop_sequences": false,
+        "supports_sampling_params": false,
+        "supports_logprobs": true
     },
     "azure/eu/gpt-5.2-pro": {
         "input_cost_per_token": 2.31e-05,
@@ -93057,7 +93588,11 @@
         },
         "source": "https://prices.azure.com/api/retail/prices?$filter=serviceName%20eq%20'Foundry%20Models'%20and%20armRegionName%20eq%20'eastus'%20and%20priceType%20eq%20'Consumption'",
         "supports_minimal_reasoning_effort": false,
-        "supports_low_reasoning_effort": false
+        "supports_low_reasoning_effort": false,
+        "supports_logit_bias": false,
+        "supports_stop_sequences": false,
+        "supports_sampling_params": false,
+        "supports_logprobs": true
     },
     "azure/eu/gpt-5.3-codex": {
         "successor_model": "azure/eu/gpt-6-sol",
@@ -93079,7 +93614,10 @@
             "search_context_size_low": 0.014,
             "search_context_size_medium": 0.014
         },
-        "source": "https://prices.azure.com/api/retail/prices?$filter=serviceName%20eq%20'Foundry%20Models'%20and%20armRegionName%20eq%20'eastus'%20and%20priceType%20eq%20'Consumption'"
+        "source": "https://prices.azure.com/api/retail/prices?$filter=serviceName%20eq%20'Foundry%20Models'%20and%20armRegionName%20eq%20'eastus'%20and%20priceType%20eq%20'Consumption'",
+        "supports_logit_bias": false,
+        "supports_stop_sequences": false,
+        "supports_sampling_params": false
     },
     "azure/eu/gpt-5.4-mini": {
         "default_reasoning_effort": "none",
@@ -93102,7 +93640,11 @@
             "search_context_size_low": 0.014,
             "search_context_size_medium": 0.014
         },
-        "source": "https://prices.azure.com/api/retail/prices?$filter=serviceName%20eq%20'Foundry%20Models'%20and%20armRegionName%20eq%20'eastus'%20and%20priceType%20eq%20'Consumption'"
+        "source": "https://prices.azure.com/api/retail/prices?$filter=serviceName%20eq%20'Foundry%20Models'%20and%20armRegionName%20eq%20'eastus'%20and%20priceType%20eq%20'Consumption'",
+        "supports_logit_bias": false,
+        "supports_stop_sequences": false,
+        "supports_sampling_params": false,
+        "supports_logprobs": true
     },
     "azure/eu/gpt-5.4-nano": {
         "default_reasoning_effort": "none",
@@ -93122,7 +93664,11 @@
             "search_context_size_low": 0.014,
             "search_context_size_medium": 0.014
         },
-        "source": "https://prices.azure.com/api/retail/prices?$filter=serviceName%20eq%20'Foundry%20Models'%20and%20armRegionName%20eq%20'eastus'%20and%20priceType%20eq%20'Consumption'"
+        "source": "https://prices.azure.com/api/retail/prices?$filter=serviceName%20eq%20'Foundry%20Models'%20and%20armRegionName%20eq%20'eastus'%20and%20priceType%20eq%20'Consumption'",
+        "supports_logit_bias": false,
+        "supports_stop_sequences": false,
+        "supports_sampling_params": false,
+        "supports_logprobs": true
     },
     "azure/eu/gpt-5.4-pro": {
         "successor_model": "azure/gpt-5.5-pro",
@@ -93146,6 +93692,10 @@
         "source": "https://prices.azure.com/api/retail/prices?$filter=serviceName%20eq%20'Foundry%20Models'%20and%20armRegionName%20eq%20'eastus'%20and%20priceType%20eq%20'Consumption'",
         "supports_minimal_reasoning_effort": false,
         "supports_low_reasoning_effort": false,
+        "supports_logit_bias": false,
+        "supports_stop_sequences": false,
+        "supports_sampling_params": false,
+        "supports_logprobs": true,
         "supports_none_reasoning_effort": false,
         "supports_xhigh_reasoning_effort": true
     },
@@ -93196,7 +93746,10 @@
         "supports_tool_choice": true,
         "supports_vision": true,
         "supports_web_search": true,
-        "supports_xhigh_reasoning_effort": true
+        "supports_xhigh_reasoning_effort": true,
+        "supports_logit_bias": false,
+        "supports_stop_sequences": false,
+        "supports_sampling_params": false
     },
     "azure/eu/gpt-6-luna": {
         "successor_model": "azure_ai/gpt-6.1-terra",
@@ -93245,7 +93798,10 @@
         "supports_tool_choice": true,
         "supports_vision": true,
         "supports_web_search": true,
-        "supports_xhigh_reasoning_effort": true
+        "supports_xhigh_reasoning_effort": true,
+        "supports_logit_bias": false,
+        "supports_stop_sequences": false,
+        "supports_sampling_params": false
     },
     "azure/eu/gpt-6-sol": {
         "successor_model": "azure_ai/gpt-6.1-sol",
@@ -93294,7 +93850,10 @@
         "supports_tool_choice": true,
         "supports_vision": true,
         "supports_web_search": true,
-        "supports_xhigh_reasoning_effort": true
+        "supports_xhigh_reasoning_effort": true,
+        "supports_logit_bias": false,
+        "supports_stop_sequences": false,
+        "supports_sampling_params": false
     },
     "azure/eu/o1-mini": {
         "cache_read_input_token_cost": 6.05e-07,
@@ -93606,7 +94165,10 @@
             "search_context_size_low": 0.014,
             "search_context_size_medium": 0.014
         },
-        "source": "https://prices.azure.com/api/retail/prices?$filter=serviceName%20eq%20'Foundry%20Models'%20and%20armRegionName%20eq%20'eastus'%20and%20priceType%20eq%20'Consumption'"
+        "source": "https://prices.azure.com/api/retail/prices?$filter=serviceName%20eq%20'Foundry%20Models'%20and%20armRegionName%20eq%20'eastus'%20and%20priceType%20eq%20'Consumption'",
+        "supports_logit_bias": false,
+        "supports_stop_sequences": false,
+        "supports_sampling_params": false
     },
     "azure/us/gpt-5-codex": {
         "deprecation_date": "2027-03-17",
@@ -93620,7 +94182,10 @@
         "mode": "responses",
         "output_cost_per_token": 1.1e-05,
         "output_cost_per_token_batches": 5.5e-06,
-        "source": "https://prices.azure.com/api/retail/prices?$filter=serviceName%20eq%20'Foundry%20Models'%20and%20armRegionName%20eq%20'eastus'%20and%20priceType%20eq%20'Consumption'"
+        "source": "https://prices.azure.com/api/retail/prices?$filter=serviceName%20eq%20'Foundry%20Models'%20and%20armRegionName%20eq%20'eastus'%20and%20priceType%20eq%20'Consumption'",
+        "supports_logit_bias": false,
+        "supports_stop_sequences": false,
+        "supports_sampling_params": false
     },
     "azure/us/gpt-5-mini": {
         "deprecation_date": "2027-07-13",
@@ -93642,7 +94207,10 @@
             "search_context_size_low": 0.014,
             "search_context_size_medium": 0.014
         },
-        "source": "https://prices.azure.com/api/retail/prices?$filter=serviceName%20eq%20'Foundry%20Models'%20and%20armRegionName%20eq%20'eastus'%20and%20priceType%20eq%20'Consumption'"
+        "source": "https://prices.azure.com/api/retail/prices?$filter=serviceName%20eq%20'Foundry%20Models'%20and%20armRegionName%20eq%20'eastus'%20and%20priceType%20eq%20'Consumption'",
+        "supports_logit_bias": false,
+        "supports_stop_sequences": false,
+        "supports_sampling_params": false
     },
     "azure/us/gpt-5-nano": {
         "deprecation_date": "2027-02-09",
@@ -93661,7 +94229,10 @@
             "search_context_size_low": 0.014,
             "search_context_size_medium": 0.014
         },
-        "source": "https://prices.azure.com/api/retail/prices?$filter=serviceName%20eq%20'Foundry%20Models'%20and%20armRegionName%20eq%20'eastus'%20and%20priceType%20eq%20'Consumption'"
+        "source": "https://prices.azure.com/api/retail/prices?$filter=serviceName%20eq%20'Foundry%20Models'%20and%20armRegionName%20eq%20'eastus'%20and%20priceType%20eq%20'Consumption'",
+        "supports_logit_bias": false,
+        "supports_stop_sequences": false,
+        "supports_sampling_params": false
     },
     "azure/us/gpt-5-pro": {
         "deprecation_date": "2027-04-07",
@@ -93683,7 +94254,10 @@
         "supports_low_reasoning_effort": false,
         "reasoning_effort_levels": [
             "high"
-        ]
+        ],
+        "supports_logit_bias": false,
+        "supports_stop_sequences": false,
+        "supports_sampling_params": false
     },
     "azure/us/gpt-5.1-codex-max": {
         "successor_model": "azure/us/gpt-5.6-sol",
@@ -93697,7 +94271,10 @@
         "mode": "responses",
         "output_cost_per_token": 1.1e-05,
         "output_cost_per_token_batches": 5.5e-06,
-        "source": "https://prices.azure.com/api/retail/prices?$filter=serviceName%20eq%20'Foundry%20Models'%20and%20armRegionName%20eq%20'eastus'%20and%20priceType%20eq%20'Consumption'"
+        "source": "https://prices.azure.com/api/retail/prices?$filter=serviceName%20eq%20'Foundry%20Models'%20and%20armRegionName%20eq%20'eastus'%20and%20priceType%20eq%20'Consumption'",
+        "supports_logit_bias": false,
+        "supports_stop_sequences": false,
+        "supports_sampling_params": false
     },
     "azure/us/gpt-5.2": {
         "deprecation_date": "2027-06-08",
@@ -93719,7 +94296,11 @@
             "search_context_size_low": 0.014,
             "search_context_size_medium": 0.014
         },
-        "source": "https://prices.azure.com/api/retail/prices?$filter=serviceName%20eq%20'Foundry%20Models'%20and%20armRegionName%20eq%20'eastus'%20and%20priceType%20eq%20'Consumption'"
+        "source": "https://prices.azure.com/api/retail/prices?$filter=serviceName%20eq%20'Foundry%20Models'%20and%20armRegionName%20eq%20'eastus'%20and%20priceType%20eq%20'Consumption'",
+        "supports_logit_bias": false,
+        "supports_stop_sequences": false,
+        "supports_sampling_params": false,
+        "supports_logprobs": true
     },
     "azure/us/gpt-5.2-codex": {
         "deprecation_date": "2027-07-13",
@@ -93733,7 +94314,11 @@
         "mode": "responses",
         "output_cost_per_token": 1.54e-05,
         "output_cost_per_token_batches": 7.7e-06,
-        "source": "https://prices.azure.com/api/retail/prices?$filter=serviceName%20eq%20'Foundry%20Models'%20and%20armRegionName%20eq%20'eastus'%20and%20priceType%20eq%20'Consumption'"
+        "source": "https://prices.azure.com/api/retail/prices?$filter=serviceName%20eq%20'Foundry%20Models'%20and%20armRegionName%20eq%20'eastus'%20and%20priceType%20eq%20'Consumption'",
+        "supports_logit_bias": false,
+        "supports_stop_sequences": false,
+        "supports_sampling_params": false,
+        "supports_logprobs": true
     },
     "azure/us/gpt-5.2-pro": {
         "input_cost_per_token": 2.31e-05,
@@ -93749,7 +94334,11 @@
         },
         "source": "https://prices.azure.com/api/retail/prices?$filter=serviceName%20eq%20'Foundry%20Models'%20and%20armRegionName%20eq%20'eastus'%20and%20priceType%20eq%20'Consumption'",
         "supports_minimal_reasoning_effort": false,
-        "supports_low_reasoning_effort": false
+        "supports_low_reasoning_effort": false,
+        "supports_logit_bias": false,
+        "supports_stop_sequences": false,
+        "supports_sampling_params": false,
+        "supports_logprobs": true
     },
     "azure/us/gpt-5.3-codex": {
         "successor_model": "azure/us/gpt-6-sol",
@@ -93771,7 +94360,10 @@
             "search_context_size_low": 0.014,
             "search_context_size_medium": 0.014
         },
-        "source": "https://prices.azure.com/api/retail/prices?$filter=serviceName%20eq%20'Foundry%20Models'%20and%20armRegionName%20eq%20'eastus'%20and%20priceType%20eq%20'Consumption'"
+        "source": "https://prices.azure.com/api/retail/prices?$filter=serviceName%20eq%20'Foundry%20Models'%20and%20armRegionName%20eq%20'eastus'%20and%20priceType%20eq%20'Consumption'",
+        "supports_logit_bias": false,
+        "supports_stop_sequences": false,
+        "supports_sampling_params": false
     },
     "azure/us/gpt-5.4-mini": {
         "default_reasoning_effort": "none",
@@ -93794,7 +94386,11 @@
             "search_context_size_low": 0.014,
             "search_context_size_medium": 0.014
         },
-        "source": "https://prices.azure.com/api/retail/prices?$filter=serviceName%20eq%20'Foundry%20Models'%20and%20armRegionName%20eq%20'eastus'%20and%20priceType%20eq%20'Consumption'"
+        "source": "https://prices.azure.com/api/retail/prices?$filter=serviceName%20eq%20'Foundry%20Models'%20and%20armRegionName%20eq%20'eastus'%20and%20priceType%20eq%20'Consumption'",
+        "supports_logit_bias": false,
+        "supports_stop_sequences": false,
+        "supports_sampling_params": false,
+        "supports_logprobs": true
     },
     "azure/us/gpt-5.4-nano": {
         "default_reasoning_effort": "none",
@@ -93814,7 +94410,11 @@
             "search_context_size_low": 0.014,
             "search_context_size_medium": 0.014
         },
-        "source": "https://prices.azure.com/api/retail/prices?$filter=serviceName%20eq%20'Foundry%20Models'%20and%20armRegionName%20eq%20'eastus'%20and%20priceType%20eq%20'Consumption'"
+        "source": "https://prices.azure.com/api/retail/prices?$filter=serviceName%20eq%20'Foundry%20Models'%20and%20armRegionName%20eq%20'eastus'%20and%20priceType%20eq%20'Consumption'",
+        "supports_logit_bias": false,
+        "supports_stop_sequences": false,
+        "supports_sampling_params": false,
+        "supports_logprobs": true
     },
     "azure/us/gpt-5.4-pro": {
         "successor_model": "azure/gpt-5.5-pro",
@@ -93838,6 +94438,10 @@
         "source": "https://prices.azure.com/api/retail/prices?$filter=serviceName%20eq%20'Foundry%20Models'%20and%20armRegionName%20eq%20'eastus'%20and%20priceType%20eq%20'Consumption'",
         "supports_minimal_reasoning_effort": false,
         "supports_low_reasoning_effort": false,
+        "supports_logit_bias": false,
+        "supports_stop_sequences": false,
+        "supports_sampling_params": false,
+        "supports_logprobs": true,
         "supports_none_reasoning_effort": false,
         "supports_xhigh_reasoning_effort": true
     },
@@ -100886,6 +101490,8 @@
         "supports_vision": true,
         "supports_web_search": true,
         "supports_xhigh_reasoning_effort": true,
+        "supports_logit_bias": false,
+        "supports_stop_sequences": false,
         "openai_chat_model_config": {
             "cache_creation_input_token_cost_above_12hr": 5e-06,
             "cache_creation_input_token_cost_above_12hr_above_272k_tokens": 1e-05,
@@ -101046,7 +101652,8 @@
         "supports_vision": true,
         "supports_web_search": true,
         "supports_xhigh_reasoning_effort": true,
-        "use_openai_responses_path": true
+        "use_openai_responses_path": true,
+        "supports_sampling_params": false
     },
     "bedrock_mantle/gpt-sol-latest": {
         "alias_of": "bedrock_mantle/openai.gpt-6.2-sol"
@@ -108050,7 +108657,9 @@
         "supports_tool_search": true,
         "supports_vision": true,
         "supports_web_search": true,
-        "supports_xhigh_reasoning_effort": true
+        "supports_xhigh_reasoning_effort": true,
+        "supports_logit_bias": false,
+        "supports_stop_sequences": false
     },
     "chatgpt/gpt-6-rosalind": {
         "litellm_provider": "chatgpt",
@@ -108115,7 +108724,9 @@
         "supports_response_schema": true,
         "supports_tool_search": true,
         "supports_vision": true,
-        "supports_web_search": true
+        "supports_web_search": true,
+        "supports_logit_bias": false,
+        "supports_stop_sequences": false
     },
     "gpt-6-astra-law": {
         "cache_read_input_token_cost": 1e-06,
@@ -108172,6 +108783,8 @@
         "supports_vision": true,
         "supports_web_search": true,
         "supports_xhigh_reasoning_effort": true,
+        "supports_logit_bias": false,
+        "supports_stop_sequences": false,
         "openai_chat_model_config": {
             "cache_read_input_token_cost_above_272k_tokens": 2e-06,
             "input_cost_per_token_above_272k_tokens": 2e-05,
@@ -126165,7 +126778,8 @@
         "supports_vision": true,
         "supports_web_search": false,
         "supports_xhigh_reasoning_effort": true,
-        "use_openai_responses_path": true
+        "use_openai_responses_path": true,
+        "supports_sampling_params": false
     },
     "fal_ai/fal-ai/kling-video/v2.6/pro/image-to-video": {
         "litellm_provider": "fal_ai",
@@ -129448,7 +130062,9 @@
         "supports_tool_search": true,
         "supports_vision": true,
         "supports_web_search": true,
-        "supports_xhigh_reasoning_effort": true
+        "supports_xhigh_reasoning_effort": true,
+        "supports_logit_bias": false,
+        "supports_stop_sequences": false
     },
     "chatgpt/gpt-6.2-astra-law": {
         "litellm_provider": "chatgpt",
@@ -129574,7 +130190,10 @@
         "supports_tool_choice": true,
         "supports_vision": true,
         "supports_web_search": true,
-        "supports_xhigh_reasoning_effort": true
+        "supports_xhigh_reasoning_effort": true,
+        "supports_logit_bias": false,
+        "supports_stop_sequences": false,
+        "supports_sampling_params": false
     },
     "azure/eu/gpt-6.2-astra": {
         "cache_creation_input_token_cost": 1.2e-05,
@@ -129622,7 +130241,10 @@
         "supports_tool_choice": true,
         "supports_vision": true,
         "supports_web_search": true,
-        "supports_xhigh_reasoning_effort": true
+        "supports_xhigh_reasoning_effort": true,
+        "supports_logit_bias": false,
+        "supports_stop_sequences": false,
+        "supports_sampling_params": false
     },
     "azure/apac/gpt-6.2-astra": {
         "cache_creation_input_token_cost": 1.2e-05,
@@ -129670,7 +130292,10 @@
         "supports_tool_choice": true,
         "supports_vision": true,
         "supports_web_search": true,
-        "supports_xhigh_reasoning_effort": true
+        "supports_xhigh_reasoning_effort": true,
+        "supports_logit_bias": false,
+        "supports_stop_sequences": false,
+        "supports_sampling_params": false
     },
     "azure/gpt-6.2-sol": {
         "cache_creation_input_token_cost": 2.5e-06,
@@ -129776,7 +130401,10 @@
         "supports_tool_choice": true,
         "supports_vision": true,
         "supports_web_search": true,
-        "supports_xhigh_reasoning_effort": true
+        "supports_xhigh_reasoning_effort": true,
+        "supports_logit_bias": false,
+        "supports_stop_sequences": false,
+        "supports_sampling_params": false
     },
     "azure/eu/gpt-6.2-sol": {
         "cache_creation_input_token_cost": 3e-06,
@@ -129824,7 +130452,10 @@
         "supports_tool_choice": true,
         "supports_vision": true,
         "supports_web_search": true,
-        "supports_xhigh_reasoning_effort": true
+        "supports_xhigh_reasoning_effort": true,
+        "supports_logit_bias": false,
+        "supports_stop_sequences": false,
+        "supports_sampling_params": false
     },
     "azure/apac/gpt-6.2-sol": {
         "cache_creation_input_token_cost": 3e-06,
@@ -129872,7 +130503,10 @@
         "supports_tool_choice": true,
         "supports_vision": true,
         "supports_web_search": true,
-        "supports_xhigh_reasoning_effort": true
+        "supports_xhigh_reasoning_effort": true,
+        "supports_logit_bias": false,
+        "supports_stop_sequences": false,
+        "supports_sampling_params": false
     },
     "azure_ai/kimi-k3.1-pro": {
         "cache_read_input_token_cost": 2.3e-07,
@@ -150783,7 +151417,9 @@
         "supports_tool_search": true,
         "supports_vision": true,
         "supports_web_search": true,
-        "supports_xhigh_reasoning_effort": true
+        "supports_xhigh_reasoning_effort": true,
+        "supports_logit_bias": false,
+        "supports_stop_sequences": false
     },
     "gpt-6.2-sol-healthcare": {
         "cache_creation_input_token_cost": 2.5e-06,
@@ -150872,7 +151508,9 @@
         "supports_tool_search": true,
         "supports_vision": true,
         "supports_web_search": true,
-        "supports_xhigh_reasoning_effort": true
+        "supports_xhigh_reasoning_effort": true,
+        "supports_logit_bias": false,
+        "supports_stop_sequences": false
     },
     "gpt-6-astra-healthcare": {
         "cache_read_input_token_cost": 1e-06,
@@ -150954,7 +151592,9 @@
         "supports_tool_search": true,
         "supports_vision": true,
         "supports_web_search": true,
-        "supports_xhigh_reasoning_effort": true
+        "supports_xhigh_reasoning_effort": true,
+        "supports_logit_bias": false,
+        "supports_stop_sequences": false
     },
     "gpt-6.1-sol-healthcare": {
         "cache_read_input_token_cost": 1e-07,
@@ -151036,7 +151676,9 @@
         "supports_tool_search": true,
         "supports_vision": true,
         "supports_web_search": true,
-        "supports_xhigh_reasoning_effort": true
+        "supports_xhigh_reasoning_effort": true,
+        "supports_logit_bias": false,
+        "supports_stop_sequences": false
     },
     "fireworks_ai/accounts/fireworks/models/qwen4-max": {
         "cache_read_input_token_cost": 7.5e-08,
@@ -152042,7 +152684,8 @@
         "supports_tool_choice": true,
         "supports_vision": false,
         "supports_xhigh_reasoning_effort": true,
-        "use_openai_responses_path": true
+        "use_openai_responses_path": true,
+        "supports_sampling_params": false
     },
     "baseten/zai-org/GLM-5.4": {
         "cache_read_input_token_cost": 1.8e-07,
