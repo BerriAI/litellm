@@ -13,6 +13,7 @@ import hmac
 import inspect
 import json
 import logging
+import math
 import os
 import posixpath
 import re
@@ -251,7 +252,7 @@ from litellm.types.passthrough_endpoints.tinyfish import (
     TINYFISH_REJECTED_ENVELOPE_FIELDS,
     is_allowed_tinyfish_endpoint,
 )
-from litellm.types.passthrough_endpoints.vertex_ai import VertexPassThroughCredentials
+from litellm.types.passthrough_endpoints.vertex_ai import VertexDeploymentMetadata, VertexPassThroughCredentials
 from litellm.types.router import LiteLLMParamsTypedDict, RouterRateLimitError
 from litellm.types.utils import (
     DEPLOYMENT_SCOPED_PRICING_FIELDS,
@@ -265,11 +266,13 @@ from litellm.types.vector_stores import LiteLLM_ManagedVectorStore, LiteLLM_Mana
 from litellm.utils import ProviderConfigManager, aresolve_api_key_secret_reference, with_named_credential
 from litellm.vector_stores.fallbacks import native_store_id
 
-from .passthrough_endpoint_router import PassthroughEndpointRouter
+from .passthrough_endpoint_router import PassthroughEndpointRouter, VertexCooldown
 
 if TYPE_CHECKING:
     from litellm.llms.base_llm.vector_store.transformation import BaseVectorStoreConfig
     from litellm.llms.opensearch.vector_stores.index_passthrough import IndexOperation, IndexRefusal
+    from litellm.llms.vertex_ai.interactions_passthrough.id_codec import InteractionIdCodec
+    from litellm.llms.vertex_ai.interactions_passthrough.routing import InteractionRoute
     from litellm.proxy.proxy_server import ProxyConfig as _ProxyConfig
     from litellm.router import Router
     from litellm.vector_stores.fallbacks import VectorStoreTarget
@@ -2754,12 +2757,6 @@ async def transcribe_sdk_proxy_route(
     )
 
 
-@dataclass(frozen=True, slots=True)
-class _ResolvedVertexDeployment:
-    model_info: Mapping[str, object]
-    model_name: str | None
-
-
 async def _resolve_vertex_model_from_router(
     model_id: str,
     llm_router: litellm.Router | None,
@@ -2768,7 +2765,7 @@ async def _resolve_vertex_model_from_router(
     endpoint: str,
     vertex_project: str | None,
     vertex_location: str | None,
-) -> tuple[str, str, str | None, str | None, _ResolvedVertexDeployment | None]:
+) -> tuple[str, str, str | None, str | None, VertexDeploymentMetadata | None]:
     """
     Resolve Vertex AI model configuration from router.
 
@@ -2795,13 +2792,7 @@ async def _resolve_vertex_model_from_router(
             return encoded_endpoint, endpoint, vertex_project, vertex_location, None
 
         litellm_params: Final[Mapping[str, object]] = cast(Mapping[str, object], deployment.get("litellm_params", {}))
-        model_info: Final = as_str_mapping(deployment.get("model_info"))
-        model_name: Final = deployment.get("model_name")
-        resolved_deployment: Final = (
-            _ResolvedVertexDeployment(model_info, model_name if isinstance(model_name, str) else None)
-            if model_info
-            else None
-        )
+        resolved_deployment: Final = VertexDeploymentMetadata.from_row(deployment)
 
         # Always override with router config values (they take precedence over URL values)
         config_vertex_project: Final = cast(str | None, litellm_params.get("vertex_project"))
@@ -3603,12 +3594,14 @@ def _with_vertex_labels_header(
     return {**unlabelled_headers, VERTEX_LABELS_HEADER: labels_header}, unlabelled_body
 
 
-def _with_vertex_request_labels(
+def _vertex_upstream_request(
     placement: VertexLabelPlacement | None,
+    route: InteractionRoute | None,
     headers: Mapping[str, str],
-    body: Mapping[str, object] | None,
+    hooked_body: Mapping[str, object] | None,
     litellm_params: Mapping[str, object],
 ) -> UpstreamRequest:
+    body: Final = route.upstream_body(hooked_body) if route is not None else hooked_body
     allowed_fields: Final = vertex_request_label_fields()
     if not allowed_fields:
         return headers, body
@@ -3803,14 +3796,24 @@ async def caller_headers_without_litellm_secrets(
     return MappingProxyType(await filter_iap_provider_headers(request, caller_headers, general_settings_view()))
 
 
+def _vertex_capacity_error(retry: float) -> HTTPException:
+    return HTTPException(
+        status_code=429,
+        detail="No Vertex deployment is available. Please retry later.",
+        headers={"Retry-After": str(math.ceil(retry))} if retry > 0 else None,
+    )
+
+
 async def _forwarded_headers_for_credentialless_vertex_passthrough(
-    request: Request, user_api_key_dict: UserAPIKeyAuth
+    request: Request, user_api_key_dict: UserAPIKeyAuth, cooldown: VertexCooldown | None = None
 ) -> Mapping[str, str]:
     """Caller headers to forward on the bring-your-own-credentials Vertex branch, minus LiteLLM secrets."""
     forwarded: Final = await caller_headers_without_litellm_secrets(
         request, user_api_key_dict, _HEADERS_NEVER_FORWARDED_TO_VERTEX
     )
     if _VERTEX_UPSTREAM_CREDENTIAL_HEADERS.isdisjoint(forwarded):
+        if cooldown is not None:
+            raise _vertex_capacity_error(cooldown.retry_after)
         raise HTTPException(status_code=401, detail=_CREDENTIALLESS_VERTEX_MISSING_CREDENTIAL_DETAIL)
     return forwarded
 
@@ -3875,6 +3878,8 @@ async def _prepare_vertex_auth_headers(
     vertex_project: str | None,
     vertex_location: str | None,
     user_api_key_dict: UserAPIKeyAuth,
+    interaction_route: InteractionRoute | None = None,
+    cooldown: VertexCooldown | None = None,
 ) -> tuple[Mapping[str, str], bool, str | None, str | None]:
     """
     Prepare authentication headers for Vertex AI pass-through requests.
@@ -3887,6 +3892,8 @@ async def _prepare_vertex_auth_headers(
         vertex_location: Vertex location
         user_api_key_dict: The caller's resolved authentication, so only the secret that
             authenticated them is stripped on the credential-less branch
+        interaction_route: The origin a follow-up request must retain
+        cooldown: Retry delay when the caller has no Google credentials and all matching deployments are cooling
 
     Returns:
         tuple containing:
@@ -3900,7 +3907,7 @@ async def _prepare_vertex_auth_headers(
 
     # Use headers from the incoming request if no vertex credentials are found
     if (vertex_credentials is None or vertex_credentials.vertex_project is None) and router_credentials is None:
-        headers = await _forwarded_headers_for_credentialless_vertex_passthrough(request, user_api_key_dict)
+        headers = await _forwarded_headers_for_credentialless_vertex_passthrough(request, user_api_key_dict, cooldown)
         headers_passed_through = True
         verbose_proxy_logger.debug(
             "default_vertex_config not set, forwarding caller-provided headers %s", tuple(headers.keys())
@@ -3909,6 +3916,10 @@ async def _prepare_vertex_auth_headers(
         if router_credentials is not None:
             vertex_credentials_str = None
         elif vertex_credentials is not None:
+            if interaction_route is not None and not interaction_route.accepts_credentials(
+                vertex_credentials.vertex_project, vertex_credentials.vertex_location
+            ):
+                raise HTTPException(status_code=400, detail="The originating Vertex deployment is no longer available.")
             # Use credentials from vertex_credentials
             # When vertex_credentials are provided (including default credentials),
             # use their project/location values if available
@@ -3949,6 +3960,123 @@ async def _prepare_vertex_auth_headers(
         vertex_project,
         vertex_location,
     )
+
+
+def _encode_interaction_response(
+    received_value: object,
+    codec: InteractionIdCodec,
+    vertex_project: str | None,
+    vertex_location: str | None,
+) -> object:
+    from starlette.responses import Response as StarletteResponse
+
+    from litellm.llms.vertex_ai.interactions_passthrough.routing import (
+        encode_interaction_response_id,
+    )
+
+    if not isinstance(received_value, StarletteResponse):
+        return received_value
+    body_bytes: Final = getattr(received_value, "body", None)
+    if not isinstance(body_bytes, (bytes, bytearray)):
+        return received_value
+    try:
+        payload: Final = cast(object, json.loads(bytes(body_bytes)))  # cast-ok: json.loads is Any
+    except (ValueError, UnicodeDecodeError):
+        return received_value
+    if not isinstance(payload, dict):
+        return received_value
+    typed_payload: Final = cast("dict[str, object]", payload)  # cast-ok: isinstance dict above
+    new_payload: Final = encode_interaction_response_id(typed_payload, vertex_project, vertex_location, codec)
+    if new_payload is payload:
+        return received_value
+    preserved_headers: Final = MappingProxyType(
+        {key: value for key, value in received_value.headers.items() if key.lower() != "content-length"}
+    )
+    return StarletteResponse(
+        content=json.dumps(new_payload),
+        status_code=received_value.status_code,
+        media_type="application/json",
+        headers=preserved_headers,
+    )
+
+
+def _interaction_routing_enabled(settings: Mapping[str, object]) -> bool:
+    setting: Final = settings.get("vertex_interactions_passthrough_auto_routing")
+    enabled: Final = str_to_bool(setting) if isinstance(setting, str) else setting
+    return enabled is True
+
+
+def _interaction_id_codec(endpoint: str, settings: Mapping[str, object]) -> InteractionIdCodec | None:
+    from litellm.llms.vertex_ai.common_utils import is_vertex_interactions_route
+
+    if not _interaction_routing_enabled(settings) or not is_vertex_interactions_route(endpoint):
+        return None
+
+    from litellm.llms.vertex_ai.interactions_passthrough.id_codec import InteractionIdCodec
+    from litellm.proxy.common_utils.encrypt_decrypt_utils import get_salt_key
+
+    secret: Final = get_salt_key()
+    if not secret:
+        raise HTTPException(
+            status_code=503, detail="Vertex interaction routing requires LITELLM_SALT_KEY or a proxy master key."
+        )
+    return InteractionIdCodec(secret.encode())
+
+
+async def _interaction_create_body(request: Request, endpoint: str) -> Mapping[str, object] | None:
+    from litellm.llms.vertex_ai.common_utils import get_vertex_interaction_id_from_url
+
+    if request.method != "POST" or get_vertex_interaction_id_from_url(endpoint) is not None:
+        return None
+    try:
+        body: Final = cast(object, await request.json())  # cast-ok: request.json() is Any
+    except (ValueError, RuntimeError):
+        return None
+    payload: Final = as_str_mapping(body)
+    if payload is None:
+        return None
+    return as_str_mapping(payload.get("custom_body")) or payload
+
+
+def _set_vertex_deployment_metadata(request: Request, deployment: VertexDeploymentMetadata | None) -> None:
+    if deployment is not None:
+        setattr(request.state, LITELLM_PASS_THROUGH_DEPLOYMENT_MODEL_INFO_STATE_KEY, deployment.model_info)
+        setattr(request.state, LITELLM_PASS_THROUGH_DEPLOYMENT_MODEL_NAME_STATE_KEY, deployment.model_name)
+
+
+async def _resolve_interactions_input_routing(
+    endpoint: str,
+    request: Request,
+    vertex_project: str | None,
+    vertex_location: str | None,
+    llm_router: litellm.Router | None,
+    call_id: str,
+    codec: InteractionIdCodec,
+    team_id: str | None = None,
+) -> InteractionRoute:
+    from litellm.llms.vertex_ai.interactions_passthrough.id_codec import InvalidInteractionId
+    from litellm.llms.vertex_ai.interactions_passthrough.routing import resolve_interaction_route
+
+    body: Final = await _interaction_create_body(request, endpoint)
+    route: Final = await resolve_interaction_route(
+        endpoint,
+        vertex_project,
+        vertex_location,
+        body,
+        llm_router,
+        call_id,
+        codec,
+        team_id,
+    )
+    if isinstance(route, (RouterRateLimitError, litellm.RateLimitError)):
+        retry: Final = route.cooldown_time if isinstance(route, RouterRateLimitError) else 0
+        raise _vertex_capacity_error(retry)
+    if isinstance(route, InvalidInteractionId):
+        raise HTTPException(status_code=400, detail=route.detail)
+    _set_vertex_deployment_metadata(request, route.deployment)
+    if route.body is not None:
+        setattr(request.state, LITELLM_PASS_THROUGH_CUSTOM_BODY_STATE_KEY, dict(route.body))
+    return route
 
 
 async def _base_vertex_proxy_route(
@@ -4052,19 +4180,29 @@ async def _relay_vertex_call(
                 vertex_project=vertex_project,
                 vertex_location=vertex_location,
             )
-            if resolved_deployment is not None:
-                setattr(
-                    request.state, LITELLM_PASS_THROUGH_DEPLOYMENT_MODEL_INFO_STATE_KEY, resolved_deployment.model_info
-                )
-                setattr(
-                    request.state, LITELLM_PASS_THROUGH_DEPLOYMENT_MODEL_NAME_STATE_KEY, resolved_deployment.model_name
-                )
+            _set_vertex_deployment_metadata(request, resolved_deployment)
 
-    vertex_credentials: Final = passthrough_endpoint_router.get_vertex_credentials(
-        project_id=vertex_project,
-        location=vertex_location,
+    codec: Final = _interaction_id_codec(endpoint, general_settings)
+    route: Final = (
+        await _resolve_interactions_input_routing(
+            endpoint, request, vertex_project, vertex_location, llm_router, call_id, codec, user_api_key_dict.team_id
+        )
+        if codec is not None
+        else None
     )
+    routed_endpoint: Final = route.endpoint if route else endpoint
+    routed_project: Final = route.project if route else vertex_project
+    routed_location: Final = route.location if route else vertex_location
+    routed_encoded_endpoint: Final = httpx.URL(routed_endpoint).path if route else encoded_endpoint
 
+    vertex_credentials: Final = (
+        route.credentials
+        or await passthrough_endpoint_router.get_vertex_interaction_credentials(
+            routed_project, routed_location, user_api_key_dict.team_id
+        )
+        if route is not None
+        else passthrough_endpoint_router.get_vertex_credentials(project_id=routed_project, location=routed_location)
+    )
     # Prepare authentication headers
     (
         headers,
@@ -4073,26 +4211,29 @@ async def _relay_vertex_call(
         vertex_location,
     ) = await _prepare_vertex_auth_headers(
         request=request,
-        vertex_credentials=vertex_credentials,
+        vertex_credentials=None if isinstance(vertex_credentials, VertexCooldown) else vertex_credentials,
+        cooldown=vertex_credentials if isinstance(vertex_credentials, VertexCooldown) else None,
         router_credentials=router_credentials,
-        vertex_project=vertex_project,
-        vertex_location=vertex_location,
+        vertex_project=routed_project,
+        vertex_location=routed_location,
         user_api_key_dict=user_api_key_dict,
+        interaction_route=route,
     )
 
     base_target_url: Final = get_vertex_pass_through_handler.get_default_base_target_url(vertex_location)
 
-    request_route: Final = encoded_endpoint
+    request_route: Final = routed_encoded_endpoint
     verbose_proxy_logger.debug("request_route %s", request_route)
 
     # Ensure endpoint starts with '/' for proper URL construction
-    if not encoded_endpoint.startswith("/"):
-        encoded_endpoint = "/" + encoded_endpoint
+    normalized_encoded_endpoint: Final = (
+        routed_encoded_endpoint if routed_encoded_endpoint.startswith("/") else "/" + routed_encoded_endpoint
+    )
 
     # Construct the full target URL using httpx
     updated_url: Final = construct_target_url(
         base_url=base_target_url,
-        requested_route=encoded_endpoint,
+        requested_route=normalized_encoded_endpoint,
         vertex_location=vertex_location,
         vertex_project=vertex_project,
     )
@@ -4110,7 +4251,7 @@ async def _relay_vertex_call(
 
     ## CREATE PASS-THROUGH
     endpoint_func: Final = create_pass_through_route(
-        endpoint=endpoint,
+        endpoint=routed_endpoint,
         target=target,
         custom_headers=_upstream_headers_for_vertex_route(endpoint, headers),
         is_streaming_request=is_streaming_request,
@@ -4118,7 +4259,7 @@ async def _relay_vertex_call(
             _without_dropped_anthropic_betas, _vertex_dropped_anthropic_betas(general_settings, request.headers)
         ),
         upstream_request_filter=partial(
-            _with_vertex_request_labels, _vertex_label_placement(request.method, updated_url.path)
+            _vertex_upstream_request, _vertex_label_placement(request.method, updated_url.path), route
         ),
         late_sse_framing=(GOOGLE_LATE_SSE_FRAMING if "streamGenerateContent" in endpoint else OPENAI_LATE_SSE_FRAMING),
     )  # dynamically construct pass-through endpoint based on incoming path
@@ -4133,6 +4274,9 @@ async def _relay_vertex_call(
         if headers_passed_through:
             e.message = f"No credentials found on proxy for project_name={vertex_project} + location={vertex_location}, check `/model/info` for allowed project + region combinations with `use_in_pass_through: true`. Headers were passed through directly but request failed with error: {e.message}"
         raise e
+
+    if codec is not None and not is_streaming_request:
+        return _encode_interaction_response(received_value, codec, vertex_project, vertex_location)
 
     return received_value
 
@@ -4315,7 +4459,7 @@ def _is_vertex_interactions_host(url: httpx.URL, location: str) -> bool:
         return False
 
 
-async def interactions_passthrough_poll_headers(url: httpx.URL) -> Mapping[str, str] | None:
+async def interactions_passthrough_poll_headers(url: httpx.URL, team_id: str | None = None) -> Mapping[str, str] | None:
     vertex_target: Final = _VERTEX_INTERACTIONS_TARGET.search(url.path)
     if vertex_target is None:
         if not _same_origin(url, os.getenv("GEMINI_API_BASE") or "https://generativelanguage.googleapis.com"):
@@ -4326,10 +4470,19 @@ async def interactions_passthrough_poll_headers(url: httpx.URL) -> Mapping[str, 
         return None if gemini_api_key is None else {"x-goog-api-key": gemini_api_key}
     if not _is_vertex_interactions_host(url, vertex_target["location"]):
         return None
-    vertex_credentials: Final = passthrough_endpoint_router.get_vertex_credentials(
-        project_id=vertex_target["project"], location=vertex_target["location"]
+    project: Final = vertex_target["project"]
+    location: Final = vertex_target["location"]
+    auto_route: Final = _interaction_routing_enabled(_proxy_general_settings())
+    vertex_credentials: Final = (
+        await passthrough_endpoint_router.get_vertex_interaction_credentials(project, location, team_id)
+        if auto_route
+        else passthrough_endpoint_router.get_vertex_credentials(project_id=project, location=location)
     )
-    if vertex_credentials is None or vertex_credentials.vertex_project is None:
+    if not isinstance(vertex_credentials, VertexPassThroughCredentials) or vertex_credentials.vertex_project is None:
+        return None
+    if auto_route and (
+        vertex_credentials.vertex_project != project or vertex_credentials.vertex_location not in (None, location)
+    ):
         return None
     access_token, _ = await VertexBase().ensure_access_token_async(
         credentials=vertex_credentials.vertex_credentials,

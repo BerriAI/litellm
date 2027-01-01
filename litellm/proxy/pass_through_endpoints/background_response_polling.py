@@ -1,7 +1,7 @@
 import asyncio
 import re
 from collections.abc import Awaitable, Callable, Iterable, Mapping
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta, timezone
 from typing import Final, TypeAlias
 from urllib.parse import quote
@@ -62,6 +62,7 @@ def response_url(collection_url: httpx.URL, response_id: str) -> httpx.URL:
 class BackgroundResponsePollRequest:
     url: httpx.URL
     headers: tuple[tuple[str, str], ...]
+    team_id: str | None = None
 
 
 def poll_request_for_create(create_request: httpx.Request, response_id: str) -> BackgroundResponsePollRequest:
@@ -133,12 +134,22 @@ def polls_an_interaction(url: httpx.URL) -> bool:
     return _INTERACTION_PATH.search(url.path) is not None
 
 
-async def _interactions_passthrough_poll_headers(url: httpx.URL) -> Mapping[str, str] | None:
+def _creator_team(creator: BackgroundResponseCreator) -> str | None:
+    team: Final = creator.context.metadata.get("user_api_key_team_id")
+    return team if isinstance(team, str) else None
+
+
+async def _interactions_passthrough_poll_headers(
+    url: httpx.URL, team_id: str | None, override: InteractionPollHeaders | None
+) -> Mapping[str, str] | None:
+    if override is not None:
+        return await override(url)
+
     from litellm.proxy.pass_through_endpoints.llm_passthrough_endpoints import (  # noqa: PLC0415  # that module imports this one
         interactions_passthrough_poll_headers,
     )
 
-    return await interactions_passthrough_poll_headers(url)
+    return await interactions_passthrough_poll_headers(url, team_id)
 
 
 def _api_base(url: httpx.URL) -> str:
@@ -162,7 +173,7 @@ class HttpxBackgroundResponseFetch:
     client: Callable[[], httpx.AsyncClient] = _pass_through_client
     timeout_seconds: float = BACKGROUND_RESPONSE_FETCH_TIMEOUT_SECONDS
     current_credential: PollHeaders = _openai_passthrough_poll_headers
-    interaction_credential: InteractionPollHeaders = _interactions_passthrough_poll_headers
+    interaction_credential: InteractionPollHeaders | None = None
 
     async def __call__(self, request: BackgroundResponsePollRequest) -> FetchOutcome:
         match await self._get(request.url, request.headers):
@@ -182,7 +193,7 @@ class HttpxBackgroundResponseFetch:
     async def _refreshed_headers(self, request: BackgroundResponsePollRequest) -> tuple[tuple[str, str], ...] | None:
         try:
             credential: Final = (
-                await self.interaction_credential(request.url)
+                await _interactions_passthrough_poll_headers(request.url, request.team_id, self.interaction_credential)
                 if polls_an_interaction(request.url)
                 else await self.current_credential(_api_base(request.url))
             )
@@ -330,7 +341,9 @@ class BackgroundResponsePoller:
             hold_seconds=self.schedule.timeout_seconds,
         )
         task: Final = asyncio.create_task(
-            _poll_logging_failures(creator, request, settle, self.fetch, self.schedule, lease)
+            _poll_logging_failures(
+                creator, replace(request, team_id=_creator_team(creator)), settle, self.fetch, self.schedule, lease
+            )
         )
         self.active[creator.response_id] = task
         task.add_done_callback(lambda _: self.active.pop(creator.response_id, None))
@@ -350,11 +363,19 @@ def _resumable_interaction(creator: BackgroundResponseCreator) -> bool:
 
 
 async def _resumed_poll_headers(
-    upstream_url: str, api_base: str, poll_headers: PollHeaders, interaction_poll_headers: InteractionPollHeaders
+    upstream_url: str,
+    team_id: str | None,
+    api_base: str,
+    poll_headers: PollHeaders,
+    interaction_poll_headers: InteractionPollHeaders | None,
 ) -> Mapping[str, str] | None:
     url: Final = httpx.URL(upstream_url)
     try:
-        return await interaction_poll_headers(url) if polls_an_interaction(url) else await poll_headers(api_base)
+        return (
+            await _interactions_passthrough_poll_headers(url, team_id, interaction_poll_headers)
+            if polls_an_interaction(url)
+            else await poll_headers(api_base)
+        )
     except Exception as e:  # noqa: BLE001  # one upstream without a credential must not stop the others resuming
         verbose_proxy_logger.warning("Could not read the credential to resume polls of %s: %s", upstream_url, e)
         return None
@@ -379,7 +400,7 @@ async def sweep_background_response_polls(
     api_base: str,
     poll_headers: PollHeaders,
     resumes: ResumesCreator,
-    interaction_poll_headers: InteractionPollHeaders = _interactions_passthrough_poll_headers,
+    interaction_poll_headers: InteractionPollHeaders | None = None,
     resumes_interactions: bool = True,
 ) -> tuple["asyncio.Task[None]", ...]:
     try:
@@ -402,7 +423,7 @@ async def _sweep(
     api_base: str,
     poll_headers: PollHeaders,
     resumes: ResumesCreator,
-    interaction_poll_headers: InteractionPollHeaders,
+    interaction_poll_headers: InteractionPollHeaders | None,
     resumes_interactions: bool,
 ) -> tuple["asyncio.Task[None]", ...]:
     with background_job_span("sweep_background_response_polls"):
@@ -419,14 +440,14 @@ async def _sweep(
         )
         if not candidates:
             return ()
-        upstream_urls: Final = tuple(dict.fromkeys(creator.upstream_url for creator in candidates))
-        headers_by_upstream_url: Final = dict(
+        targets: Final = tuple(dict.fromkeys((creator.upstream_url, _creator_team(creator)) for creator in candidates))
+        headers_by_target: Final = dict(
             zip(
-                upstream_urls,
+                targets,
                 await asyncio.gather(
                     *(
-                        _resumed_poll_headers(url, api_base, poll_headers, interaction_poll_headers)
-                        for url in upstream_urls
+                        _resumed_poll_headers(url, team_id, api_base, poll_headers, interaction_poll_headers)
+                        for url, team_id in targets
                     )
                 ),
                 strict=True,
@@ -435,7 +456,7 @@ async def _sweep(
         credentialed: Final = tuple(
             (creator, headers)
             for creator in candidates
-            if (headers := headers_by_upstream_url[creator.upstream_url]) is not None
+            if (headers := headers_by_target[creator.upstream_url, _creator_team(creator)]) is not None
         )
         if len(credentialed) < len(candidates):
             verbose_proxy_logger.warning(

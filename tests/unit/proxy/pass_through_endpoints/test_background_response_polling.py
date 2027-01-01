@@ -773,3 +773,83 @@ async def test_a_restart_with_only_interactions_to_resume_reads_no_openai_creden
     await asyncio.gather(*polls)
 
     assert settled.bodies == [(INTERACTION_ID, COMPLETED_INTERACTION)]
+
+
+@pytest.mark.asyncio
+async def test_recovery_uses_the_creating_teams_current_vertex_credential(monkeypatch: pytest.MonkeyPatch) -> None:
+    import json
+    from uuid import uuid4
+
+    import responses
+
+    import litellm
+    from litellm.litellm_core_utils.credential_accessor import CredentialAccessor
+    from litellm.proxy import proxy_server
+    from litellm.proxy.pass_through_endpoints.llm_passthrough_endpoints import passthrough_endpoint_router
+    from litellm.types.utils import CredentialItem
+
+    def named(project: str) -> CredentialItem:
+        auth: Final = json.dumps(
+            {
+                "type": "authorized_user",
+                "client_id": "example",
+                "client_secret": uuid4().hex,
+                "refresh_token": uuid4().hex,
+            }
+        )
+        return CredentialItem(
+            credential_name="moving",
+            credential_info={},
+            credential_values={"vertex_project": project, "vertex_location": "global", "vertex_credentials": auth},
+        )
+
+    monkeypatch.setattr(litellm, "credential_list", [named("old")])
+    monkeypatch.setitem(proxy_server.general_settings, "vertex_interactions_passthrough_auto_routing", True)
+    monkeypatch.setattr(passthrough_endpoint_router, "default_vertex_config", None)
+    router: Final = litellm.Router(
+        model_list=[
+            {
+                "model_name": "shared",
+                "model_info": {"team_id": "team-creator"},
+                "litellm_params": {
+                    "model": "vertex_ai/gemini-3.5-flash-lite",
+                    "litellm_credential_name": "moving",
+                    "use_in_pass_through": True,
+                },
+            }
+        ]
+    )
+    monkeypatch.setattr(proxy_server, "llm_router", router)
+    CredentialAccessor.upsert_credentials([named("new")])
+    url: Final = "https://aiplatform.googleapis.com/v1beta1/projects/new/locations/global/interactions"
+    owner: Final = _creator(INTERACTION_ID, url)
+    other: Final = owner.model_copy(
+        update={
+            "response_id": "other",
+            "context": owner.context.model_copy(update={"metadata": {"user_api_key_team_id": "other"}}),
+        }
+    )
+    table: Final = _CreatorTable(_row(other), _row(owner))
+    provider: Final = _Provider((httpx.Response(200, json=COMPLETED_INTERACTION),))
+    settled: Final = _Settled()
+    token: Final = uuid4().hex
+    try:
+        with responses.RequestsMock(assert_all_requests_are_fired=False) as oauth:
+            oauth.post(
+                "https://oauth2.googleapis.com/token",
+                json={"access_token": token, "expires_in": 3600, "token_type": "Bearer"},
+            )
+            polls: Final = await sweep_background_response_polls(
+                creators=_store(table),
+                poller=provider.poller(),
+                settle=settled,
+                api_base="https://api.openai.com/",
+                poll_headers=_credential,
+                resumes=lambda creator: True,
+            )
+            await asyncio.gather(*polls)
+        assert settled.bodies == [(INTERACTION_ID, COMPLETED_INTERACTION)]
+        assert table.rows["other"].poll_lease_expires_at is None
+        assert provider.requests[0].headers["authorization"] == "Bearer " + token
+    finally:
+        router.retire()

@@ -166,6 +166,7 @@ from litellm.router_rust.invoke.shaping import (
 )
 from litellm.router_rust.invoke.slots import enter_deployment_slot, max_parallel_requests_limit
 from litellm.router_rust.invoke.streaming import (
+    CONTINUATION_EXCLUDED_IDS,
     FirstOutputMissed,
     StreamAttempt,
     answered_before,
@@ -2728,6 +2729,7 @@ class RustCore(
         batch_upload: bool = False,
         batch_api: bool = False,
         override_pre_call_check: bool = True,
+        pass_through_excluded_ids: Sequence[str] = (),
         **_: object,  # kwargs-ok: the RouterCore select options this core ignores
     ) -> Mapping[str, object] | Sequence[Mapping[str, object]]:
         """Pick a deployment for ``model`` without calling it (``pick``), list the deployments a
@@ -2745,6 +2747,7 @@ class RustCore(
             specific_deployment,
             messages,
             input,
+            pass_through_excluded_ids=pass_through_excluded_ids,
             probe=kind == "healthy" and health_check_probe,
             batch_upload=batch_upload,
             batch_api=batch_api,
@@ -4588,6 +4591,7 @@ class _Selection:
         messages: object,
         input: object,
         *,
+        pass_through_excluded_ids: Sequence[str] = (),
         probe: bool = False,
         batch_upload: bool = False,
         batch_api: bool = False,
@@ -4637,6 +4641,8 @@ class _Selection:
         self._filter_error: BaseException | None = None
         if kind == "pass_through":
             fields["pass_through"] = "listed"
+            if pass_through_excluded_ids:
+                fields["body"] = {CONTINUATION_EXCLUDED_IDS: pass_through_excluded_ids}
         elif kind == "async_pass_through":
             fields["pass_through"] = "healthy"
         core._sync_routing_state()  # pyright: ignore[reportPrivateUsage]  # see above

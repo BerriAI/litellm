@@ -1,5 +1,6 @@
 import json
 import os
+import time
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Final
@@ -34,6 +35,11 @@ if TYPE_CHECKING:
 
 
 @dataclass(frozen=True, slots=True)
+class VertexCooldown:
+    retry_after: float
+
+
+@dataclass(frozen=True, slots=True)
 class _PassThroughCredentials:
     api_key: str
     api_base: str | None
@@ -43,6 +49,14 @@ def _get_proxy_llm_router() -> "Router | None":
     from litellm.proxy.proxy_server import llm_router
 
     return llm_router
+
+
+def _unpaused_deployment_id(row: Mapping[str, object]) -> str | None:
+    info: Final = row.get("model_info")
+    if not is_str_keyed_mapping(info) or info.get("blocked") is True:
+        return None
+    key: Final = info.get("id")
+    return key if isinstance(key, str) else None
 
 
 def _is_team_deployment(deployment: Mapping[str, object]) -> bool:
@@ -495,6 +509,50 @@ class PassthroughEndpointRouter:
             return self.deployment_key_to_vertex_credentials[deployment_key]
         else:
             return self.default_vertex_config
+
+    async def get_vertex_interaction_credentials(
+        self, project_id: str | None, location: str | None, team_id: str | None
+    ) -> VertexPassThroughCredentials | VertexCooldown | None:
+        router: Final = self.llm_router_getter()
+        if router is None or not project_id or not location:
+            return self.default_vertex_config
+        registry: Final = router.registry()
+        candidates: Final = tuple(
+            (deployment_id, row["model_name"], credentials)
+            for row in registry.deployments() or ()
+            if registry.includes(row, team_id=team_id)
+            and (deployment_id := _unpaused_deployment_id(row)) is not None
+            and (credentials := self._resolve_vertex_deployment_credentials(row["litellm_params"])) is not None
+            and credentials.vertex_project == project_id
+            and credentials.vertex_location == location
+        )
+        if not candidates:
+            return self.default_vertex_config
+        health: Final = router.health()
+        settings: Final = router.settings()
+        groups: Final = settings.background_health_check_model_groups
+        unhealthy: Final = (
+            await health.health_checks.async_get_unhealthy_deployment_ids()
+            if settings.enable_health_check_routing and (settings.allowed_fails_policy is None or groups is not None)
+            else frozenset[str]()
+        )
+        healthy: Final = tuple(
+            candidate
+            for candidate in candidates
+            if candidate[0] not in unhealthy or (groups is not None and candidate[1] not in groups)
+        )
+        eligible: Final = healthy or candidates
+        ids: Final = tuple(key for key, _, _ in eligible)
+        cooling: Final = await health.cooldowns.async_get_active_cooldowns(ids, parent_otel_span=None)
+        unavailable: Final = frozenset(key for key, _ in cooling)
+        for key, _, credentials in eligible:
+            if key not in unavailable:
+                return credentials
+        default: Final = self.default_vertex_config
+        if default and default.vertex_project == project_id and default.vertex_location in (None, location):
+            return default
+        earliest: Final = min(entry["timestamp"] + entry["cooldown_time"] for _, entry in cooling)
+        return VertexCooldown(max(1.0, earliest - time.time()))
 
     def _get_region_name_from_api_base(
         self,
