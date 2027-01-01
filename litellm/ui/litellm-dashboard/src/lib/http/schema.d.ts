@@ -21339,6 +21339,26 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/user/daily/activity/batch": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Batch Daily User Spend
+         * @description Read spend for selected users and teams from the daily rollups over up to 31 UTC days.
+         */
+        post: operations["batch_daily_user_spend_user_daily_activity_batch_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/user/daily/activity/export": {
         parameters: {
             query?: never;
@@ -31818,6 +31838,50 @@ export interface components {
         };
         /** BaseModel */
         BaseModel: Record<string, never>;
+        /** BatchDailyUserSpendRequest */
+        BatchDailyUserSpendRequest: {
+            /**
+             * End Date
+             * @description Last UTC day to include, in YYYY-MM-DD format
+             */
+            end_date: string;
+            /**
+             * Limit
+             * @default 100
+             */
+            limit: number;
+            /**
+             * Offset
+             * @default 0
+             */
+            offset: number;
+            /**
+             * Start Date
+             * @description First UTC day to include, in YYYY-MM-DD format
+             */
+            start_date: string;
+            /** User Ids */
+            user_ids: string[];
+        };
+        /** BatchDailyUserSpendResponse */
+        BatchDailyUserSpendResponse: {
+            /** Data */
+            data: components["schemas"]["BatchDailyUserSpendRow"][];
+            /** Has More */
+            has_more: boolean;
+        };
+        /** BatchDailyUserSpendRow */
+        BatchDailyUserSpendRow: {
+            /** Spend */
+            spend: number;
+            /**
+             * Team Id
+             * @description Null when the team cannot be identified from the daily rollups
+             */
+            team_id: string | null;
+            /** User Id */
+            user_id: string;
+        };
         /**
          * BedrockChecksConfigModel
          * @description Inline `checks` config for the resource-less Bedrock InvokeGuardrailChecks API.
@@ -92574,6 +92638,39 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["DailyActivityUserPageResponse"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    batch_daily_user_spend_user_daily_activity_batch_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["BatchDailyUserSpendRequest"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["BatchDailyUserSpendResponse"];
                 };
             };
             /** @description Validation Error */
