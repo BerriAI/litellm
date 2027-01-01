@@ -926,11 +926,15 @@ def test_a_bridged_citation_drops_its_copy_of_the_answer_only_when_the_served_an
         assert _logged_provider_fields(overlaid)["citations"] == [[expected_citation]]
 
 
-def _grounding_metadata() -> list[dict[str, object]]:
+PLAIN_QUERY = "Paris population"
+MASKED_QUERY = "[KEYWORD_REDACTED] population"
+
+
+def _grounding_metadata(query: str) -> list[dict[str, object]]:
     return [
         {
-            "webSearchQueries": ["Paris population"],
-            "searchEntryPoint": {"renderedContent": "<div>Paris population</div>"},
+            "webSearchQueries": [query],
+            "searchEntryPoint": {"renderedContent": f"<div>{query}</div>"},
             "groundingSupports": [
                 {"segment": {"startIndex": 0, "endIndex": len(RAW), "text": RAW}, "groundingChunkIndices": [0]}
             ],
@@ -939,10 +943,52 @@ def _grounding_metadata() -> list[dict[str, object]]:
     ]
 
 
-def _bridged_grounded_log() -> ModelResponse:
+def _served_grounding(*, query: str, keeps_entry_point: bool, keeps_segment_text: bool) -> list[dict[str, object]]:
+    segment: Final = {"startIndex": 0, "endIndex": len(RAW), **({"text": RAW} if keeps_segment_text else {})}
+    return [
+        {
+            "webSearchQueries": [query],
+            **({"searchEntryPoint": {"renderedContent": f"<div>{query}</div>"}} if keeps_entry_point else {}),
+            "groundingSupports": [{"segment": segment, "groundingChunkIndices": [0]}],
+            "groundingChunks": [{"web": {"uri": "https://example.com/paris", "title": "example.com"}}],
+        }
+    ]
+
+
+def _server_side_search_invocation(query: str) -> dict[str, object]:
+    return {
+        "tool_type": "GOOGLE_SEARCH_WEB",
+        "id": "call_1",
+        "args": {"queries": [query]},
+        "thought_signature": "sig-1",
+        "response": {"search_suggestions": f"<div>{query}</div>"},
+    }
+
+
+def _bridged_gemini_search_log(content: str = RAW) -> ModelResponse:
     return ModelResponse(
-        choices=[Choices(index=0, finish_reason="stop", message=Message(content=RAW, role="assistant"))],
-        vertex_ai_grounding_metadata=_grounding_metadata(),
+        choices=[
+            Choices(
+                index=0,
+                finish_reason="stop",
+                message=Message(
+                    content=content,
+                    role="assistant",
+                    provider_specific_fields={
+                        "web_search_calls": [
+                            {
+                                "id": "ws_srvtoolu_1",
+                                "type": "web_search_call",
+                                "status": "completed",
+                                "action": _web_search_action(PLAIN_QUERY),
+                            }
+                        ],
+                        "server_side_tool_invocations": [_server_side_search_invocation(PLAIN_QUERY)],
+                    },
+                ),
+            )
+        ],
+        vertex_ai_grounding_metadata=_grounding_metadata(PLAIN_QUERY),
     )
 
 
@@ -954,29 +1000,138 @@ def _logged_grounding(response: object) -> object:
 
 
 @pytest.mark.parametrize(
-    ("served_text", "expected_grounding"),
+    ("served_query", "served_text", "expected_grounding"),
     [
+        (PLAIN_QUERY, RAW, _grounding_metadata(PLAIN_QUERY)),
+        (PLAIN_QUERY, MASKED, _served_grounding(query=PLAIN_QUERY, keeps_entry_point=True, keeps_segment_text=False)),
+        (MASKED_QUERY, RAW, _served_grounding(query=MASKED_QUERY, keeps_entry_point=False, keeps_segment_text=True)),
         (
+            MASKED_QUERY,
             MASKED,
-            [
-                {
-                    "groundingSupports": [
-                        {"segment": {"startIndex": 0, "endIndex": len(RAW)}, "groundingChunkIndices": [0]}
-                    ],
-                    "groundingChunks": [{"web": {"uri": "https://example.com/paris", "title": "example.com"}}],
-                }
-            ],
+            _served_grounding(query=MASKED_QUERY, keeps_entry_point=False, keeps_segment_text=False),
         ),
-        (RAW, _grounding_metadata()),
     ],
 )
-def test_grounding_metadata_drops_its_copies_of_the_reply_only_when_the_served_reply_was_rewritten(
-    served_text: str, expected_grounding: list[dict[str, object]]
+def test_each_grounding_copy_of_a_bridged_gemini_reply_follows_the_served_query_and_answer(
+    served_query: str, served_text: str, expected_grounding: list[dict[str, object]]
 ) -> None:
     served: Final = served_stream_output_texts(
-        _served_reply_stream(_served_web_search_reply("Paris population", served_text))
+        _served_reply_stream(_served_web_search_reply(served_query, served_text))
     )
-    logged: Final = _bridged_grounded_log()
+    logged: Final = _bridged_gemini_search_log()
 
     assert _logged_grounding(with_served_output_texts(logged, served)) == expected_grounding
     assert _logged_grounding(overlay_served_output_texts(logged.model_dump(), served)) == expected_grounding
+
+
+def test_a_chat_reply_logged_with_a_repeated_tail_keeps_the_grounding_the_served_answer_still_matches() -> None:
+    logged: Final = _bridged_gemini_search_log(content=RAW + RAW[-8:])
+    served: Final = (ServedChoiceText(RAW),)
+
+    served_reply: Final = with_served_output_texts(logged, served)
+
+    assert served_reply.choices[0].message.content == RAW
+    assert _logged_grounding(served_reply) == _grounding_metadata(PLAIN_QUERY)
+    assert _logged_grounding(overlay_served_output_texts(logged.model_dump(), served)) == _grounding_metadata(
+        PLAIN_QUERY
+    )
+
+
+@pytest.mark.parametrize(
+    ("served_query", "expected_invocation"),
+    [
+        (
+            MASKED_QUERY,
+            {**_server_side_search_invocation(MASKED_QUERY), "response": {}},
+        ),
+        (PLAIN_QUERY, _server_side_search_invocation(PLAIN_QUERY)),
+    ],
+)
+def test_a_gemini_server_side_search_logs_the_served_queries_and_drops_its_suggestions_only_when_they_changed(
+    served_query: str, expected_invocation: dict[str, object]
+) -> None:
+    served: Final = served_stream_output_texts(_served_reply_stream(_served_web_search_reply(served_query, MASKED)))
+    logged: Final = _bridged_gemini_search_log()
+
+    for served_reply in (with_served_output_texts(logged, served), overlay_served_output_texts(logged.model_dump(), served)):
+        invocations = TypeAdapter(list[object]).validate_python(
+            _logged_provider_fields(served_reply)["server_side_tool_invocations"]
+        )
+        assert invocations == [expected_invocation]
+
+
+def _served_reasoning_text_reply(reasoning: str) -> ResponsesAPIResponse:
+    return ResponsesAPIResponse(
+        id="resp-1",
+        created_at=1,
+        object="response",
+        status="completed",
+        output=[
+            {
+                "type": "reasoning",
+                "id": "rs-1",
+                "summary": [],
+                "content": [{"type": "output_text", "text": reasoning, "annotations": []}],
+            },
+            {
+                "type": "message",
+                "id": "msg-1",
+                "role": "assistant",
+                "status": "completed",
+                "content": [{"type": "output_text", "text": MASKED, "annotations": []}],
+            },
+        ],
+    )
+
+
+def _bridged_unsigned_thinking_log(blocks: tuple[str, ...]) -> ModelResponse:
+    return ModelResponse(
+        choices=[
+            Choices(
+                index=0,
+                finish_reason="stop",
+                message=Message(
+                    content=RAW,
+                    role="assistant",
+                    reasoning_content="".join(blocks) if blocks else "The capital is Paris.",
+                    thinking_blocks=[{"type": "thinking", "thinking": block} for block in blocks] or None,
+                ),
+            )
+        ]
+    )
+
+
+def _logged_message(response: object) -> dict[str, object]:
+    reply: Final = TypeAdapter(dict[str, object]).validate_python(
+        response.model_dump() if isinstance(response, ModelResponse) else response
+    )
+    choices: Final = TypeAdapter(list[dict[str, object]]).validate_python(reply["choices"])
+    return TypeAdapter(dict[str, object]).validate_python(choices[0]["message"])
+
+
+@pytest.mark.parametrize(
+    ("logged_blocks", "served_reasoning", "expected_blocks"),
+    [
+        (
+            ("The capital is Paris. ", "Paris it is."),
+            "The capital is [KEYWORD_REDACTED]. [KEYWORD_REDACTED] it is.",
+            [{"type": "thinking", "thinking": "The capital is [KEYWORD_REDACTED]. [KEYWORD_REDACTED] it is."}],
+        ),
+        ((), "The capital is [KEYWORD_REDACTED].", None),
+        (
+            ("The capital is Paris. ", "Paris it is."),
+            "The capital is Paris. Paris it is.",
+            [{"type": "thinking", "thinking": "The capital is Paris. "}, {"type": "thinking", "thinking": "Paris it is."}],
+        ),
+    ],
+)
+def test_bridged_reasoning_without_signed_blocks_logs_the_served_reasoning_text(
+    logged_blocks: tuple[str, ...], served_reasoning: str, expected_blocks: list[dict[str, object]] | None
+) -> None:
+    served: Final = served_stream_output_texts(_served_reply_stream(_served_reasoning_text_reply(served_reasoning)))
+    logged: Final = _bridged_unsigned_thinking_log(logged_blocks)
+
+    for served_reply in (with_served_output_texts(logged, served), overlay_served_output_texts(logged.model_dump(), served)):
+        message = _logged_message(served_reply)
+        assert message["reasoning_content"] == served_reasoning
+        assert message.get("thinking_blocks") == expected_blocks

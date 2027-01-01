@@ -11,7 +11,7 @@ from itertools import chain
 from types import MappingProxyType
 from typing import Annotated, Final, Literal, NamedTuple, TypeAlias, TypeVar
 
-from openai.types.responses.response_function_web_search import ResponseFunctionWebSearch
+from openai.types.responses.response_function_web_search import ActionSearch, ResponseFunctionWebSearch
 from pydantic import BaseModel, ConfigDict, Field, TypeAdapter, ValidationError
 
 from litellm.litellm_core_utils.core_helpers import attribute_or_none
@@ -30,6 +30,7 @@ SERVED_OUTPUT_TEXTS_KEY: Final = "served_output_texts"
 
 _JSON_OBJECT: Final = TypeAdapter(dict[str, object])
 _JSON_LIST: Final = TypeAdapter(list[object])
+_STRINGS: Final = TypeAdapter(tuple[str, ...])
 _OUTPUT_ITEMS: Final = TypeAdapter(tuple[object, ...])
 _Response = TypeVar("_Response")
 
@@ -52,7 +53,6 @@ ServedOutput: TypeAlias = ServedTexts | ServedResponsesOutput
 _RESPONSES_TERMINAL_EVENTS: Final = (ResponseCompletedEvent, ResponseIncompleteEvent, ResponseFailedEvent)
 _OUTPUT_ITEM_IDENTITY: Final = ("type", "id")
 _GROUNDING_METADATA_KEY: Final = "vertex_ai_grounding_metadata"
-_GROUNDING_REPLY_COPIES: Final = frozenset({"webSearchQueries", "searchEntryPoint"})
 
 
 class _TextBlock(LiteLLMBaseModel):
@@ -78,6 +78,13 @@ class _ResponsesMessage(LiteLLMBaseModel):
 
     type: Literal["message"]
     content: tuple[_ResponsesContentPart, ...] = ()
+
+
+class _ResponsesReasoning(LiteLLMBaseModel):
+    model_config = ConfigDict(frozen=True)
+
+    type: Literal["reasoning"]
+    content: tuple[_ResponsesContentPart, ...] | None = None
 
 
 class _ResponsesResponse(LiteLLMBaseModel):
@@ -115,6 +122,7 @@ class _ServedCall(NamedTuple):
 class _ServedMessageParts(NamedTuple):
     arguments: Mapping[str, _ServedCall]
     thinking_by_signature: Mapping[str, str]
+    reasoning: str | None
     hosted_web_calls: Mapping[str, ResponseFunctionWebSearch]
 
 
@@ -391,8 +399,21 @@ def _served_message_parts(served: ServedResponsesOutput) -> _ServedMessageParts:
     return _ServedMessageParts(
         arguments=MappingProxyType(dict(call for call in calls if call is not None)),
         thinking_by_signature=_served_thinking_by_signature(served),
+        reasoning=_served_reasoning_text(served),
         hosted_web_calls=_served_hosted_web_calls(served),
     )
+
+
+def _served_reasoning_text(served: ServedResponsesOutput) -> str | None:
+    parts: Final = tuple(chain.from_iterable(_reasoning_parts(item) for item in served.items))
+    return _joined_text(tuple(part.text for part in parts))
+
+
+def _reasoning_parts(item: object) -> tuple[_ResponsesContentPart, ...]:
+    try:
+        return _ResponsesReasoning.model_validate(_as_json_object(item)).content or ()
+    except ValidationError:
+        return ()
 
 
 def _served_hosted_web_calls(served: ServedResponsesOutput) -> Mapping[str, ResponseFunctionWebSearch]:
@@ -438,7 +459,7 @@ def _served_call_or_none(item: object) -> tuple[str, _ServedCall] | None:
 
 
 def _choices_with_served_parts(choices: object, parts: _ServedMessageParts) -> list[object] | None:
-    if not parts.arguments and not parts.thinking_by_signature and not parts.hosted_web_calls:
+    if not any((parts.arguments, parts.thinking_by_signature, parts.reasoning is not None, parts.hosted_web_calls)):
         return None
     try:
         logged_choices: Final = _JSON_LIST.validate_python(choices)
@@ -454,9 +475,7 @@ def _choice_with_served_parts(choice: object, parts: _ServedMessageParts) -> obj
     if choice_obj is None or message is None:
         return choice
     served_message: Final = _message_with_served_hosted_web_calls(
-        _message_with_served_thinking(
-            _message_with_served_arguments(message, parts.arguments), parts.thinking_by_signature
-        ),
+        _message_with_served_thinking(_message_with_served_arguments(message, parts.arguments), parts),
         parts.hosted_web_calls,
     )
     return choice if served_message == message else {**choice_obj, "message": served_message}
@@ -472,8 +491,95 @@ def _message_with_served_hosted_web_calls(
         **fields,
         **_served_server_tool_calls(fields.get("server_tool_calls"), hosted_web_calls),
         **_served_web_search_calls(fields.get("web_search_calls"), hosted_web_calls),
+        **_served_server_side_tool_invocations(
+            fields.get("server_side_tool_invocations"), _served_queries(fields, hosted_web_calls)
+        ),
     }
     return message if served_fields == fields else {**message, "provider_specific_fields": served_fields}
+
+
+def _served_queries(
+    provider_fields: Mapping[str, object], hosted_web_calls: Mapping[str, ResponseFunctionWebSearch]
+) -> Mapping[str, str]:
+    calls: Final = provider_fields.get("web_search_calls")
+    by_key: Final = _as_json_object(calls)
+    logged: Final = tuple(by_key.values()) if by_key is not None else _object_list(calls)
+    pairs: Final = chain.from_iterable(_logged_and_served_queries(call, hosted_web_calls) for call in logged)
+    return MappingProxyType({query: served for query, served in pairs if query != served})
+
+
+def _object_list(value: object) -> tuple[object, ...]:
+    try:
+        return tuple(_JSON_LIST.validate_python(value))
+    except ValidationError:
+        return ()
+
+
+def _logged_and_served_queries(
+    call: object, hosted_web_calls: Mapping[str, ResponseFunctionWebSearch]
+) -> tuple[tuple[str, str], ...]:
+    fields: Final = _as_json_object(call)
+    item_id: Final = fields.get("id") if fields is not None else None
+    tool_id: Final = web_search_call_tool_id(item_id) if isinstance(item_id, str) else None
+    search: Final = hosted_web_calls.get(tool_id) if tool_id is not None else None
+    if fields is None or search is None or not isinstance(search.action, ActionSearch):
+        return ()
+    try:
+        logged: Final = ActionSearch.model_validate(fields.get("action"))
+    except ValidationError:
+        return ()
+    listed: Final = (
+        tuple(zip(logged.queries, search.action.queries, strict=True))
+        if logged.queries is not None
+        and search.action.queries is not None
+        and len(logged.queries) == len(search.action.queries)
+        else ()
+    )
+    return ((logged.query, search.action.query), *listed)
+
+
+def _served_server_side_tool_invocations(
+    invocations: object, served_queries: Mapping[str, str]
+) -> Mapping[str, object]:
+    if not served_queries:
+        return {}
+    try:
+        logged: Final = _JSON_LIST.validate_python(invocations)
+    except ValidationError:
+        return {}
+    return {
+        "server_side_tool_invocations": [
+            _invocation_with_served_queries(invocation, served_queries) for invocation in logged
+        ]
+    }
+
+
+def _invocation_with_served_queries(invocation: object, served_queries: Mapping[str, str]) -> object:
+    """Gemini renders a search's queries into the invocation's ``search_suggestions`` HTML, so it goes with them."""
+    fields: Final = _as_json_object(invocation)
+    args: Final = _as_json_object(fields.get("args")) if fields is not None else None
+    queries: Final = _strings_or_none(args.get("queries")) if args is not None else None
+    if fields is None or args is None or queries is None:
+        return invocation
+    if not any(query in served_queries for query in queries):
+        return invocation
+    response: Final = _as_json_object(fields.get("response"))
+    return {
+        **fields,
+        "args": {**args, "queries": [served_queries.get(query, query) for query in queries]},
+        **(
+            {"response": {key: value for key, value in response.items() if key != "search_suggestions"}}
+            if response is not None
+            else {}
+        ),
+    }
+
+
+def _strings_or_none(value: object) -> tuple[str, ...] | None:
+    try:
+        return _STRINGS.validate_python(value)
+    except ValidationError:
+        return None
 
 
 def _served_server_tool_calls(
@@ -557,13 +663,50 @@ def _message_with_served_arguments(
     return message if served_calls == tool_calls else {**message, "tool_calls": served_calls}
 
 
-def _message_with_served_thinking(
-    message: Mapping[str, object], thinking_by_signature: Mapping[str, str]
+def _message_with_served_thinking(message: Mapping[str, object], parts: _ServedMessageParts) -> Mapping[str, object]:
+    blocks: Final = _object_list(message.get("thinking_blocks"))
+    if parts.reasoning is not None and not any(_block_signature(block) for block in blocks):
+        return _message_with_served_unsigned_thinking(message, blocks, parts.reasoning)
+    return _message_with_served_signed_thinking(message, blocks, parts.thinking_by_signature)
+
+
+def _block_signature(block: object) -> str | None:
+    fields: Final = _as_json_object(block)
+    signature: Final = fields.get("signature") if fields is not None else None
+    return signature if isinstance(signature, str) else None
+
+
+def _block_thinking(block: object) -> str | None:
+    fields: Final = _as_json_object(block)
+    thinking: Final = fields.get("thinking") if fields is not None else None
+    return thinking if isinstance(thinking, str) else None
+
+
+def _message_with_served_unsigned_thinking(
+    message: Mapping[str, object], blocks: Sequence[object], served: str
 ) -> Mapping[str, object]:
-    try:
-        blocks: Final = _JSON_LIST.validate_python(message.get("thinking_blocks"))
-    except ValidationError:
+    """Blocks with no signature reach the client only as one reasoning text, so the first carries all of it."""
+    texts: Final = tuple(_block_thinking(block) for block in blocks)
+    reasoning: Final = message.get("reasoning_content")
+    logged: Final = reasoning if isinstance(reasoning, str) else _joined_text(texts)
+    if logged is None or logged == served:
         return message
+    first: Final = next((index for index, text in enumerate(texts) if text is not None), None)
+    served_blocks: Final = [
+        {**(_as_json_object(block) or {}), "thinking": served} if index == first else block
+        for index, (block, text) in enumerate(zip(blocks, texts, strict=True))
+        if index == first or text is None
+    ]
+    return {
+        **message,
+        **({"reasoning_content": served} if isinstance(reasoning, str) else {}),
+        **({"thinking_blocks": served_blocks} if first is not None else {}),
+    }
+
+
+def _message_with_served_signed_thinking(
+    message: Mapping[str, object], blocks: Sequence[object], thinking_by_signature: Mapping[str, str]
+) -> Mapping[str, object]:
     rewrites: Final = tuple(_thinking_rewrite(block, thinking_by_signature) for block in blocks)
     thinking: Final = tuple(rewrite for rewrite in rewrites if rewrite is not None)
     if all(rewrite.served == rewrite.logged for rewrite in thinking):
@@ -669,36 +812,78 @@ def overlay_served_output_texts(
     )
     if overlaid is None:
         return response_obj
-    return {**logged, **overlaid, **_grounding_of_rewritten_reply(logged, overlaid)}
+    return {**logged, **overlaid, **_served_grounding(logged, served_texts)}
 
 
-def _grounding_of_rewritten_reply(logged: Mapping[str, object], overlaid: Mapping[str, object]) -> Mapping[str, object]:
+def _served_grounding(logged: Mapping[str, object], served_texts: object) -> Mapping[str, object]:
+    """Gemini's grounding metadata copies the reply into each support's segment text and the search queries into
+    ``webSearchQueries`` and the ``searchEntryPoint`` HTML, so each copy follows what the client was served."""
     grounding: Final = logged.get(_GROUNDING_METADATA_KEY)
-    if grounding is None or all(logged.get(key) == value for key, value in overlaid.items()):
+    if grounding is None:
         return {}
+    texts: Final = _served_reply_texts(served_texts)
+    queries: Final = _served_queries_of_choices(logged.get("choices"), served_texts)
+    entries: Final = _object_list(grounding)
+    served: Final = (
+        [
+            _grounding_as_served(entry, texts[index] if index < len(texts) else None, queries)
+            for index, entry in enumerate(entries)
+        ]
+        if entries
+        else _grounding_as_served(grounding, texts[0] if texts else None, queries)
+    )
+    return {} if served == grounding else {_GROUNDING_METADATA_KEY: served}
+
+
+def _served_reply_texts(served_texts: object) -> tuple[str | None, ...]:
+    texts: Final = (
+        _responses_chat_texts(served_texts) if isinstance(served_texts, ServedResponsesOutput) else served_texts
+    )
     try:
-        entries: Final = _JSON_LIST.validate_python(grounding)
+        return tuple(text.content for text in _TEXTS.validate_python(texts))
     except ValidationError:
-        return {_GROUNDING_METADATA_KEY: _grounding_without_reply_copies(grounding)}
-    return {_GROUNDING_METADATA_KEY: [_grounding_without_reply_copies(entry) for entry in entries]}
+        return ()
 
 
-def _grounding_without_reply_copies(entry: object) -> object:
+def _served_queries_of_choices(choices: object, served_texts: object) -> Mapping[str, str]:
+    if not isinstance(served_texts, ServedResponsesOutput):
+        return MappingProxyType({})
+    hosted_web_calls: Final = _served_hosted_web_calls(served_texts)
+    messages: Final = (_as_json_object(_field(choice, "message")) for choice in _object_list(choices))
+    fields: Final = (_as_json_object(message.get("provider_specific_fields")) for message in messages if message)
+    return MappingProxyType(
+        dict(chain.from_iterable(_served_queries(field, hosted_web_calls).items() for field in fields if field))
+    )
+
+
+def _grounding_as_served(entry: object, served_text: str | None, served_queries: Mapping[str, str]) -> object:
     fields: Final = _as_json_object(entry)
     if fields is None:
         return entry
-    kept: Final = {key: value for key, value in fields.items() if key not in _GROUNDING_REPLY_COPIES}
-    try:
-        supports: Final = _JSON_LIST.validate_python(fields.get("groundingSupports"))
-    except ValidationError:
-        return kept
-    return {**kept, "groundingSupports": [_support_without_segment_text(support) for support in supports]}
+    queries: Final = _strings_or_none(fields.get("webSearchQueries"))
+    supports: Final = _object_list(fields.get("groundingSupports"))
+    return {
+        **{key: value for key, value in fields.items() if key != "searchEntryPoint" or not served_queries},
+        **(
+            {"webSearchQueries": [served_queries.get(query, query) for query in queries]}
+            if queries and served_queries
+            else {}
+        ),
+        **(
+            {"groundingSupports": [_support_as_served(support, served_text) for support in supports]}
+            if supports and served_text is not None
+            else {}
+        ),
+    }
 
 
-def _support_without_segment_text(support: object) -> object:
+def _support_as_served(support: object, served_text: str) -> object:
     fields: Final = _as_json_object(support)
     segment: Final = _as_json_object(fields.get("segment")) if fields is not None else None
-    if fields is None or segment is None:
+    text: Final = segment.get("text") if segment is not None else None
+    if fields is None or segment is None or not isinstance(text, str):
+        return support
+    if text in served_text:
         return support
     return {**fields, "segment": {key: value for key, value in segment.items() if key != "text"}}
 
