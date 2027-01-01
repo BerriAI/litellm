@@ -5118,6 +5118,7 @@ class LlmProviders(str, Enum):
     OPENINFER = "openinfer"
     INFERENCEAPIS = "inferenceapis"
     CYSUO = "cysuo"
+    HOSTLINKU = "hostlinku"
     HOSTINGER_ROUTER = "hostinger_router"
     ZEROGPU = "zerogpu"
     DARKBLOOM = "darkbloom"
