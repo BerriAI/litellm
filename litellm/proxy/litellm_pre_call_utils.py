@@ -8,7 +8,7 @@ import re
 import secrets
 import time
 from collections import OrderedDict
-from collections.abc import Iterable, Mapping, MutableMapping, Sequence
+from collections.abc import Iterable, Iterator, Mapping, MutableMapping, Sequence
 from dataclasses import dataclass
 from datetime import datetime
 from types import MappingProxyType
@@ -79,7 +79,9 @@ from litellm.integrations.custom_logger_v2.host import enter_request_scope
 from litellm.integrations.custom_logger_v2.logger import CustomLoggerV2
 from litellm.integrations.custom_logger_v2.selection import RequestSelection
 from litellm.litellm_core_utils.clientside_credential_handler import (
+    CALLER_ENDPOINTS,
     FALLBACK_ENTRY_CREDENTIALS_KWARG,
+    caller_connections,
     is_blank_configurable_credential,
     is_blank_credential,
     is_whitespace_only,
@@ -138,7 +140,9 @@ from litellm.proxy.auth.auth_utils import (
     coerce_user_id_to_str,
     get_request_route,
     get_request_route_template,
+    iter_request_fallback_targets,
     reject_unopted_credential_document,
+    user_config_litellm_params,
 )
 from litellm.proxy.auth.route_checks import RouteChecks
 from litellm.proxy.common_utils.ai_tool_identity import ai_tool_budget_tags, is_system_tag
@@ -2586,6 +2590,23 @@ def _carries_a_caller_header(headers: object) -> bool:
     return any(name.lower() not in _HEADERS_THAT_CANNOT_CHANGE_PROVIDER_AUTH for name in _request_fields(headers))
 
 
+def _fallback_targets_within_depth(sent_fields: Mapping[str, object]) -> Iterator[Mapping[str, object]]:
+    try:
+        for target in iter_request_fallback_targets(sent_fields):
+            if isinstance(target, Mapping):
+                yield _REQUEST_FIELDS.validate_python(target)
+    except ValueError:
+        return
+
+
+def _caller_endpoint_record(sent_fields: Mapping[str, object]) -> Mapping[str, object]:
+    targets: Final = _fallback_targets_within_depth(sent_fields)
+    connections: Final = caller_connections(
+        (sent_fields, *targets, *user_config_litellm_params(sent_fields, stop_at_depth_limit=True))
+    )
+    return {CALLER_ENDPOINTS: connections} if connections is not None else {}
+
+
 def caller_credential_fields(data: Mapping[str, object]) -> tuple[str, ...]:
     """Names of the request fields through which the caller can change how the provider authenticates the call:
     ``api_key``, ``organization``, and ``headers``, ``extra_headers`` or a ``provider_specific_header`` entry's
@@ -4238,6 +4259,7 @@ async def add_litellm_data_to_request(
             )
         ),
         "arrival_time": arrival_time,  # Track when request arrived at proxy
+        **_caller_endpoint_record(sent_fields),
     }
 
     safe_add_api_version_from_query_params(data, request)

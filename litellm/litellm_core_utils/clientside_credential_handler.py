@@ -11,12 +11,17 @@ If given, generate a unique model_id for the deployment.
 Ensures cooldowns are applied correctly.
 """
 
+import hashlib
+import hmac
 import re
-from collections.abc import Mapping, MutableMapping
+import secrets
+from collections.abc import Iterable, Mapping, MutableMapping
+from itertools import chain
 from types import MappingProxyType
 from typing import Final, cast  # noqa: TID251  # narrows the untyped request dict for mutation
 
-from pydantic import TypeAdapter, ValidationError
+from pydantic import ConfigDict, TypeAdapter, ValidationError, with_config
+from typing_extensions import ReadOnly, TypedDict
 
 from litellm.constants import INTERNAL_KWARG_PREFIX
 from litellm.exceptions import BadRequestError
@@ -181,6 +186,129 @@ def without_fallback_entry_holdings(request: Mapping[str, object]) -> Mapping[st
 
 def _held_whole_or_emptied(name: str, value: object, holdings: Mapping[str, tuple[str, ...] | None]) -> bool:
     return name in holdings and (holdings[name] is None or value == {})
+
+
+CALLER_ENDPOINTS: Final = "caller_endpoints"
+CALLER_ENDPOINT_FIELDS: Final = ("api_base", "aws_bedrock_runtime_endpoint")
+
+
+class CallerEndpoint(TypedDict):
+    field: ReadOnly[str]
+    endpoint: ReadOnly[str]
+
+
+class CallerAwsKeyPair(TypedDict):
+    aws_key_pair_sha256: ReadOnly[str]
+    aws_session_token_sha256: ReadOnly[str | None]
+    aws_fields: ReadOnly[tuple[str, ...]]
+
+
+@with_config(ConfigDict(hide_input_in_errors=True))
+class CallerConnections(TypedDict):
+    endpoints: ReadOnly[tuple[CallerEndpoint, ...]]
+    aws_key_pairs: ReadOnly[tuple[CallerAwsKeyPair, ...]]
+    sent_clientside_auth_params: ReadOnly[bool]
+
+
+_CALLER_CONNECTIONS: Final = TypeAdapter(CallerConnections)
+
+
+_DIGEST_KEY: Final = secrets.token_bytes(32)
+
+
+def _sha256(*parts: str) -> str:
+    return hmac.new(_DIGEST_KEY, "\0".join(parts).encode(), hashlib.sha256).hexdigest()
+
+
+def _sent_str(level: Mapping[str, object], key: str) -> str | None:
+    value: Final = level.get(key)
+    return value if isinstance(value, str) and value.strip() else None
+
+
+def _level_endpoints(level: Mapping[str, object]) -> tuple[CallerEndpoint, ...]:
+    endpoints: Final = ((field, _sent_str(level, field)) for field in CALLER_ENDPOINT_FIELDS)
+    return tuple(CallerEndpoint(field=field, endpoint=endpoint.strip()) for field, endpoint in endpoints if endpoint)
+
+
+def _level_key_pair(level: Mapping[str, object]) -> tuple[CallerAwsKeyPair, ...]:
+    from litellm.types.llms.bedrock import AWS_AUTH_PARAM_KEYS
+
+    key_id: Final = _sent_str(level, "aws_access_key_id")
+    secret: Final = _sent_str(level, "aws_secret_access_key")
+    if key_id is None or secret is None:
+        return ()
+    token: Final = _sent_str(level, "aws_session_token")
+    return (
+        CallerAwsKeyPair(
+            aws_key_pair_sha256=_sha256(key_id, secret),
+            aws_session_token_sha256=_sha256(token) if token else None,
+            aws_fields=tuple(sorted(key for key in AWS_AUTH_PARAM_KEYS if not is_blank_credential(level.get(key)))),
+        ),
+    )
+
+
+def caller_connections(levels: Iterable[Mapping[str, object]]) -> CallerConnections | None:
+    """The endpoints and AWS key pairs the caller itself sent, at each level of its request body that can carry them
+    (the root, each fallback target, each user_config deployment), and whether it sent its own
+    configurable_clientside_auth_params anywhere. A key pair is kept only as keyed digests of its exact values that
+    only this process can recompute, never the values. None when the caller sent no endpoint."""
+    collected: Final = tuple(levels)
+    endpoints: Final = tuple(chain.from_iterable(_level_endpoints(level) for level in collected))
+    if not endpoints:
+        return None
+    return CallerConnections(
+        endpoints=endpoints,
+        aws_key_pairs=tuple(chain.from_iterable(_level_key_pair(level) for level in collected)),
+        sent_clientside_auth_params=any(
+            not is_blank_credential(level.get("configurable_clientside_auth_params")) for level in collected
+        ),
+    )
+
+
+def _endpoint_key(url: str) -> str:
+    scheme, separator, rest = url.strip().rstrip("/").partition("://")
+    host, slash, path = rest.partition("/")
+    return f"{scheme.lower()}{separator}{host.lower()}{slash}{path}"
+
+
+def _recorded(proxy_server_request: Mapping[str, object] | None) -> CallerConnections | None:
+    recorded: Final = (proxy_server_request or {}).get(CALLER_ENDPOINTS)
+    if recorded is None:
+        return None
+    try:
+        return _CALLER_CONNECTIONS.validate_python(recorded)
+    except ValidationError:
+        return None
+
+
+def caller_sent_endpoint(proxy_server_request: Mapping[str, object] | None, field: str, endpoint: str) -> bool:
+    """Whether the proxy saw the caller itself send ``endpoint`` in ``field``. False for an endpoint the operator
+    configured and for a call that never came through the proxy."""
+    recorded: Final = _recorded(proxy_server_request)
+    key: Final = _endpoint_key(endpoint)
+    return recorded is not None and any(
+        sent["field"] == field and _endpoint_key(sent["endpoint"]) == key for sent in recorded["endpoints"]
+    )
+
+
+def caller_aws_key_pair(
+    proxy_server_request: Mapping[str, object] | None, key_id: str, secret: str
+) -> CallerAwsKeyPair | None:
+    """The caller's own record of exactly this key pair, else None (a model's, saved credential's, or router
+    default's keys)."""
+    recorded: Final = _recorded(proxy_server_request)
+    digest: Final = _sha256(key_id, secret)
+    pairs: Final = recorded["aws_key_pairs"] if recorded is not None else ()
+    return next((pair for pair in pairs if pair["aws_key_pair_sha256"] == digest), None)
+
+
+def caller_sent_clientside_auth_params(proxy_server_request: Mapping[str, object] | None) -> bool:
+    recorded: Final = _recorded(proxy_server_request)
+    return recorded is None or recorded["sent_clientside_auth_params"]
+
+
+def sent_aws_session_token(pair: CallerAwsKeyPair, token: str) -> bool:
+    return pair["aws_session_token_sha256"] == _sha256(token)
 
 
 def is_clientside_credential(request_kwargs: Mapping[str, object]) -> bool:

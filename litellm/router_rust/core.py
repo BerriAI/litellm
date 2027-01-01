@@ -628,6 +628,9 @@ def _shares_logging(request: Mapping[str, object]) -> bool:
     return isinstance(request.get("litellm_logging_obj"), Logging)
 
 
+_PROXY_OWNED_REQUEST_FIELDS: Final = ("proxy_server_request",)
+
+
 class RustCoreUnsupported(AttributeError):
     """A member or request the Rust core does not serve. It is never forwarded to a Python core."""
 
@@ -6115,7 +6118,7 @@ class _Driver:
         request: Final = self._request if inherited is None else inherited
         if target is None:
             return request
-        params: Final = canonical_drop_params(target)
+        params: Final = without(canonical_drop_params(target), *_PROXY_OWNED_REQUEST_FIELDS)
         policy: Final = semantic_cache_policy(self._request) if "cache" in params else None
         if policy is None:
             return {**request, **params}

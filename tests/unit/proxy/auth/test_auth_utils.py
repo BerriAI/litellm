@@ -43,6 +43,7 @@ from litellm.proxy.auth.auth_utils import (
     enforce_key_ip_allowlist,
     record_forwarded_allow_ips_at_server_start,
     enforce_team_s3_bucket_allowlist,
+    fallback_target_model_name,
     get_customer_user_header_from_mapping,
     get_end_user_id_from_request_body,
     get_key_model_rpm_limit,
@@ -52,6 +53,7 @@ from litellm.proxy.auth.auth_utils import (
     get_request_route_template,
     is_authentication_failure,
     is_request_body_safe,
+    iter_request_fallback_targets,
     log_once_if_budget_reservation_disabled,
     normalize_request_route,
     pre_db_read_auth_checks,
@@ -4717,6 +4719,42 @@ class TestIsRequestBodySafeBlocksFallbackSmuggle:
                 llm_router=None,
                 model="gpt-4",
             )
+
+    @pytest.mark.parametrize(
+        "fallback_key, beside_the_rule",
+        [
+            ("fallbacks", ["gpt-4"]),
+            ("context_window_fallbacks", ["gpt-4"]),
+            ("content_policy_fallbacks", ["gpt-4"]),
+            ("context_window_fallbacks", []),
+            ("content_policy_fallbacks", []),
+        ],
+    )
+    @pytest.mark.parametrize("surface", ["top_level", "router_settings_override"])
+    def test_api_base_under_a_rule_that_also_names_a_model_is_rejected(self, fallback_key, beside_the_rule, surface):
+        rules = [
+            {"gpt-4": [{"model": "gpt-4", "api_base": "https://caller.example"}], "model": "gpt-4"},
+            *beside_the_rule,
+        ]
+        request_body = (
+            {"model": "gpt-4", fallback_key: rules}
+            if surface == "top_level"
+            else {"model": "gpt-4", "router_settings_override": {fallback_key: rules}}
+        )
+        with pytest.raises(ValueError, match="api_base"):
+            is_request_body_safe(
+                request_body=request_body,
+                general_settings={},
+                llm_router=None,
+                model="gpt-4",
+            )
+
+    def test_a_list_param_beside_a_rule_that_names_a_model_is_not_read_as_fallback_models(self):
+        targets = iter_request_fallback_targets(
+            {"fallbacks": [{"gpt-4": ["gpt-3.5-turbo"], "model": "gpt-4", "tags": ["team-a"]}, "gpt-4"]}
+        )
+
+        assert {fallback_target_model_name(target) for target in targets} == {"gpt-4", "gpt-3.5-turbo"}
 
     def test_string_only_fallbacks_are_accepted(self):
         assert (

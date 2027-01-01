@@ -1737,6 +1737,123 @@ async def test_credential_fields_name_the_stripped_fields_the_caller_sent(
     assert updated["proxy_server_request"]["credential_fields"] == expected
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "sent, endpoints, key_pairs",
+    [
+        ({}, [], []),
+        (
+            {"api_base": "https://caller.example", "aws_access_key_id": "caller-key-id", "aws_secret_access_key": "x"},
+            [("api_base", "https://caller.example")],
+            [(("aws_access_key_id", "aws_secret_access_key"), False)],
+        ),
+        (
+            {
+                "aws_bedrock_runtime_endpoint": " https://caller.example ",
+                "base_url": "https://ignored.example",
+                "fallbacks": [{"model": "b", "api_base": "https://fallback.example", "aws_session_token": "t"}],
+            },
+            [("aws_bedrock_runtime_endpoint", "https://caller.example"), ("api_base", "https://fallback.example")],
+            [],
+        ),
+        (
+            {
+                "user_config": {
+                    "model_list": [
+                        {
+                            "model_name": "m",
+                            "litellm_params": {
+                                "model": "bedrock/cohere.rerank-v3-5:0",
+                                "api_base": "https://user-config.example",
+                                "aws_access_key_id": "caller-key-id",
+                                "aws_secret_access_key": "x",
+                                "aws_session_token": "t",
+                                "configurable_clientside_auth_params": [{"api_base": ".*"}],
+                            },
+                        }
+                    ]
+                }
+            },
+            [("api_base", "https://user-config.example")],
+            [(("aws_access_key_id", "aws_secret_access_key", "aws_session_token"), True)],
+        ),
+        ({"api_base": "", "aws_bedrock_runtime_endpoint": None}, [], []),
+        (
+            {"fallbacks": [{"m": [{"model": "m", "api_base": "https://fallback.example"}], "model": "m"}, "m"]},
+            [("api_base", "https://fallback.example")],
+            [],
+        ),
+    ],
+    ids=[
+        "no-endpoint",
+        "api-base-with-a-key-pair",
+        "runtime-endpoint-and-fallback-target",
+        "user-config-deployment",
+        "blank-endpoints",
+        "target-under-a-mixed-list-rule-that-names-a-model",
+    ],
+)
+async def test_the_proxy_records_the_endpoints_and_key_pairs_the_caller_sent(
+    sent: dict[str, object],
+    endpoints: list[tuple[str, str]],
+    key_pairs: list[tuple[tuple[str, ...], bool]],
+) -> None:
+    updated: Final = await _request_data_added_by_the_proxy(sent, {}, {})
+
+    recorded: Final = updated["proxy_server_request"].get("caller_endpoints") or {"endpoints": (), "aws_key_pairs": ()}
+    assert [(endpoint["field"], endpoint["endpoint"]) for endpoint in recorded["endpoints"]] == endpoints
+    assert [
+        (pair["aws_fields"], pair["aws_session_token_sha256"] is not None) for pair in recorded["aws_key_pairs"]
+    ] == key_pairs
+    assert "caller-key-id" not in json.dumps(recorded)
+    assert recorded.get("sent_clientside_auth_params", False) is ("user_config" in sent)
+
+
+@pytest.mark.asyncio
+async def test_fallbacks_nested_past_the_validation_depth_still_record_the_callers_root_endpoint() -> None:
+    nested: Final = functools.reduce(
+        lambda inner, _: [{"model": "m", "fallbacks": inner}], range(2 * litellm.ROUTER_MAX_FALLBACKS + 3), []
+    )
+
+    updated: Final = await _request_data_added_by_the_proxy(
+        {"api_base": "https://caller.example", "fallbacks": nested}, {}, {}
+    )
+
+    recorded: Final = updated["proxy_server_request"]["caller_endpoints"]
+    assert [(endpoint["field"], endpoint["endpoint"]) for endpoint in recorded["endpoints"]] == [
+        ("api_base", "https://caller.example")
+    ]
+
+
+@pytest.mark.asyncio
+async def test_user_config_fallbacks_nested_past_the_validation_depth_still_record_the_shallow_endpoints() -> None:
+    nested: Final = functools.reduce(
+        lambda inner, _: [{"model": "m", "fallbacks": inner}], range(2 * litellm.ROUTER_MAX_FALLBACKS + 3), []
+    )
+
+    updated: Final = await _request_data_added_by_the_proxy(
+        {
+            "user_config": {
+                "fallbacks": [*nested, {"model": "s", "api_base": "https://sibling.example"}],
+                "model_list": [
+                    {
+                        "model_name": "d",
+                        "litellm_params": {"model": "bedrock/cohere.rerank-v3-5:0", "api_base": "https://deployment.example"},
+                    }
+                ],
+            }
+        },
+        {},
+        {},
+    )
+
+    recorded: Final = updated["proxy_server_request"]["caller_endpoints"]
+    assert {(endpoint["field"], endpoint["endpoint"]) for endpoint in recorded["endpoints"]} == {
+        ("api_base", "https://deployment.example"),
+        ("api_base", "https://sibling.example"),
+    }
+
+
 async def _request_data_added_by_the_proxy(
     sent: dict[str, object], request_headers: dict[str, str], general_settings: dict[str, object]
 ) -> dict:
