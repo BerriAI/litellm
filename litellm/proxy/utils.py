@@ -1524,6 +1524,9 @@ _INPUT_ESTIMABLE_CALL_TYPES: Final = frozenset(
 
 
 _RESPONSES_CALL_TYPES: Final = frozenset((CallTypes.responses.value, CallTypes.aresponses.value))
+_PROMPT_TEMPLATE_CALL_TYPES: Final = frozenset(
+    ("completion", "acompletion", "aresponses", "anthropic_messages", "atext_completion")
+)
 _RERANK_CALL_TYPES: Final = frozenset((CallTypes.rerank.value, CallTypes.arerank.value))
 
 _FAILED_ATTEMPTS_USAGE: Final = TypeAdapter(tuple[tuple[Usage, float], ...])
@@ -4007,8 +4010,16 @@ class ProxyLogging:
         """Process prompt template if applicable."""
 
         from litellm.proxy.prompts.prompt_registry import IN_MEMORY_PROMPT_REGISTRY
+        from litellm.proxy.prompts.route_shapes import rendered_request_fields, text_completion_messages
         from litellm.responses.utils import ResponsesAPIRequestUtils
         from litellm.utils import get_non_default_completion_params
+
+        request: Final = cast("dict[str, object]", data)  # cast-ok: the untyped request body this step rewrites
+        text_prompt_messages: Final = (
+            text_completion_messages(request.get("prompt")) if call_type == "atext_completion" else ()
+        )
+        if text_prompt_messages is None:
+            return
 
         raw_prompt_environment: Final = data.get("prompt_environment", None)
         prompt_environment: Final = raw_prompt_environment if isinstance(raw_prompt_environment, str) else None
@@ -4034,6 +4045,8 @@ class ProxyLogging:
             client_messages: Final = (
                 ResponsesAPIRequestUtils.responses_input_to_chat_messages(original_responses_input)
                 if is_responses_call
+                else list(text_prompt_messages)
+                if call_type == "atext_completion"
                 else data.get("messages", [])
             )
             (
@@ -4064,7 +4077,7 @@ class ProxyLogging:
                 )
                 litellm_logging_obj.update_messages(data["input"])
             else:
-                data["messages"] = messages
+                request.update(rendered_request_fields(call_type, messages, request.get("system")))
             # prevent re-processing the prompt template
             data.pop("prompt_id", None)
             data.pop("prompt_variables", None)
@@ -4407,7 +4420,7 @@ class ProxyLogging:
             not guardrails_only
             and litellm_logging_obj is not None
             and prompt_id is not None
-            and (call_type == "completion" or call_type == "acompletion" or call_type == "aresponses")
+            and call_type in _PROMPT_TEMPLATE_CALL_TYPES
         ):
             from litellm.proxy.prompts.prompt_registry import parse_prompt_version
 

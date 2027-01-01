@@ -1211,3 +1211,207 @@ async def test_body_aws_fields_are_judged_against_the_model_a_prompt_template_sw
         )
     assert int(rejection.value.code) == 401
     assert next(iter(body_fields)) in str(rejection.value)
+
+
+_WORD_PROMPT: Final = "System: Reply with the word you are given.\nUser: The word is {{word}}"
+_ROUTE_REQUESTS: Final = {
+    "anthropic_messages": {"max_tokens": 64, "messages": [{"role": "user", "content": "go"}]},
+    "atext_completion": {"prompt": "go"},
+}
+
+
+def _register_word_prompt(monkeypatch: pytest.MonkeyPatch, dotprompt_content: str = _WORD_PROMPT) -> None:
+    from litellm.proxy.prompts.prompt_registry import IN_MEMORY_PROMPT_REGISTRY
+    from litellm.types.prompts.init_prompts import PromptLiteLLMParams, PromptSpec
+
+    monkeypatch.setattr(IN_MEMORY_PROMPT_REGISTRY, "IN_MEMORY_PROMPTS", {})
+    monkeypatch.setattr(IN_MEMORY_PROMPT_REGISTRY, "prompt_id_to_custom_prompt", {})
+    IN_MEMORY_PROMPT_REGISTRY.initialize_prompt(
+        PromptSpec(
+            prompt_id="word_prompt",
+            litellm_params=PromptLiteLLMParams(
+                prompt_id="word_prompt", prompt_integration="dotprompt", dotprompt_content=dotprompt_content
+            ),
+        )
+    )
+
+
+def _templated_request(call_type: CallTypesLiteral, word: str, **fields: object) -> dict[str, object]:
+    from datetime import datetime
+
+    from litellm.litellm_core_utils.litellm_logging import Logging
+
+    return {
+        "model": "claude",
+        **_ROUTE_REQUESTS[call_type],
+        **fields,
+        "prompt_id": "word_prompt",
+        "prompt_variables": {"word": word},
+        "litellm_logging_obj": Logging(
+            model="claude",
+            messages=[],
+            stream=False,
+            call_type=call_type,
+            start_time=datetime(2026, 1, 1),
+            litellm_call_id="call-id",
+            function_id="function-id",
+        ),
+    }
+
+
+def _word_filter(action: str) -> CustomGuardrail:
+    from litellm.proxy.guardrails.guardrail_hooks.litellm_content_filter.content_filter import (
+        ContentFilterGuardrail,
+    )
+    from litellm.types.guardrails import BlockedWord, ContentFilterAction
+
+    return ContentFilterGuardrail(
+        guardrail_name="word-filter",
+        blocked_words=[BlockedWord(keyword="zanzibar", action=ContentFilterAction(action))],
+        event_hook=GuardrailEventHooks.pre_call,
+        default_on=True,
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("call_type", ["anthropic_messages", "atext_completion"])
+async def test_a_blocked_word_in_prompt_variables_is_blocked_on_the_route(
+    proxy_logging: ProxyLogging, make_user_api_key_auth, monkeypatch: pytest.MonkeyPatch, call_type: CallTypesLiteral
+) -> None:
+    _register_word_prompt(monkeypatch)
+    monkeypatch.setattr(litellm, "callbacks", [_word_filter("BLOCK")])
+    proxy_logging.slack_alerting_instance = MagicMock(alerting=None)
+
+    with pytest.raises(HTTPException, match="zanzibar"):
+        await proxy_logging.pre_call_hook(
+            user_api_key_dict=make_user_api_key_auth(),
+            data=_templated_request(call_type, "zanzibar"),
+            call_type=call_type,
+        )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "call_type, sent_field", [("anthropic_messages", "messages"), ("atext_completion", "prompt")]
+)
+async def test_a_masked_word_in_prompt_variables_is_masked_in_what_the_route_sends(
+    proxy_logging: ProxyLogging,
+    make_user_api_key_auth,
+    monkeypatch: pytest.MonkeyPatch,
+    call_type: CallTypesLiteral,
+    sent_field: str,
+) -> None:
+    import json
+
+    _register_word_prompt(monkeypatch)
+    monkeypatch.setattr(litellm, "callbacks", [_word_filter("MASK")])
+    proxy_logging.slack_alerting_instance = MagicMock(alerting=None)
+
+    result: Final = await proxy_logging.pre_call_hook(
+        user_api_key_dict=make_user_api_key_auth(),
+        data=_templated_request(call_type, "zanzibar"),
+        call_type=call_type,
+    )
+
+    assert result is not None
+    sent: Final = json.dumps(result[sent_field])
+    assert "zanzibar" not in sent
+    assert "The word is" in sent
+    assert "prompt_variables" not in result
+
+
+@pytest.mark.asyncio
+async def test_a_stored_prompt_on_anthropic_messages_puts_its_system_text_before_the_callers(
+    proxy_logging: ProxyLogging, make_user_api_key_auth, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _register_word_prompt(monkeypatch)
+    monkeypatch.setattr(litellm, "callbacks", [])
+    proxy_logging.slack_alerting_instance = MagicMock(alerting=None)
+
+    result: Final = await proxy_logging.pre_call_hook(
+        user_api_key_dict=make_user_api_key_auth(),
+        data=_templated_request("anthropic_messages", "pineapple", system="Be brief."),
+        call_type="anthropic_messages",
+    )
+
+    assert result is not None
+    assert result["system"] == [
+        {"type": "text", "text": "Reply with the word you are given."},
+        {"type": "text", "text": "Be brief."},
+    ]
+    assert result["messages"] == [
+        {"role": "user", "content": "The word is pineapple"},
+        {"role": "user", "content": "go"},
+    ]
+    assert "prompt_id" not in result
+
+
+@pytest.mark.asyncio
+async def test_a_stored_prompt_without_system_text_leaves_the_callers_anthropic_system_alone(
+    proxy_logging: ProxyLogging, make_user_api_key_auth, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _register_word_prompt(monkeypatch, dotprompt_content="User: The word is {{word}}")
+    monkeypatch.setattr(litellm, "callbacks", [])
+    proxy_logging.slack_alerting_instance = MagicMock(alerting=None)
+
+    result: Final = await proxy_logging.pre_call_hook(
+        user_api_key_dict=make_user_api_key_auth(),
+        data=_templated_request("anthropic_messages", "pineapple", system="Be brief."),
+        call_type="anthropic_messages",
+    )
+
+    assert result is not None
+    assert result["system"] == "Be brief."
+    assert result["messages"] == [
+        {"role": "user", "content": "The word is pineapple"},
+        {"role": "user", "content": "go"},
+    ]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "prompt, expected",
+    [
+        ("go", ["Reply with the word you are given.", "The word is pineapple", "go"]),
+        (["go", "stop"], ["Reply with the word you are given.", "The word is pineapple", "go", "stop"]),
+    ],
+)
+async def test_a_stored_prompt_on_text_completions_renders_into_the_prompt(
+    proxy_logging: ProxyLogging,
+    make_user_api_key_auth,
+    monkeypatch: pytest.MonkeyPatch,
+    prompt: str | list[str],
+    expected: list[str],
+) -> None:
+    _register_word_prompt(monkeypatch)
+    monkeypatch.setattr(litellm, "callbacks", [])
+    proxy_logging.slack_alerting_instance = MagicMock(alerting=None)
+
+    result: Final = await proxy_logging.pre_call_hook(
+        user_api_key_dict=make_user_api_key_auth(),
+        data=_templated_request("atext_completion", "pineapple", prompt=prompt),
+        call_type="atext_completion",
+    )
+
+    assert result is not None
+    assert result["prompt"] == expected
+    assert "prompt_id" not in result
+
+
+@pytest.mark.asyncio
+async def test_a_token_prompt_keeps_its_stored_prompt_for_the_sdk(
+    proxy_logging: ProxyLogging, make_user_api_key_auth, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _register_word_prompt(monkeypatch)
+    monkeypatch.setattr(litellm, "callbacks", [])
+    proxy_logging.slack_alerting_instance = MagicMock(alerting=None)
+
+    result: Final = await proxy_logging.pre_call_hook(
+        user_api_key_dict=make_user_api_key_auth(),
+        data=_templated_request("atext_completion", "pineapple", prompt=[1, 2, 3]),
+        call_type="atext_completion",
+    )
+
+    assert result is not None
+    assert result["prompt"] == [1, 2, 3]
+    assert result["prompt_id"] == "word_prompt"
