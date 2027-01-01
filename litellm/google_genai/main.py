@@ -22,6 +22,7 @@ from litellm.google_genai.adapters.transformation import (
     config_request_fields,
     config_without_top_level_twins,
     generate_content_body_to_completion,
+    system_instruction_content,
 )
 from litellm.litellm_core_utils.call_kwargs import http_client_of, logging_obj_of, optional_str
 from litellm.litellm_core_utils.core_helpers import drops_unsupported_params, has_attributes
@@ -75,8 +76,15 @@ _CUSTOM_NATIVE_REQUEST_FIELDS: Final = (
 )
 _CONFIG_REQUEST_FIELDS: Final = ("systemInstruction", "tools")
 _SYSTEM_INSTRUCTION_FIELDS: Final = ("systemInstruction", "system_instruction")
-_SDK_CLIENT_CONFIG_FIELDS: Final = frozenset({"httpOptions", "automaticFunctionCalling"})
-_HTTP_OPTIONS_FIELDS: Final = ("httpOptions", "http_options")
+_SDK_CLIENT_CONFIG_FIELDS: Final = frozenset(
+    {"httpOptions", "shouldReturnHttpResponse", "automaticFunctionCalling", "automaticContinuation"}
+)
+_SDK_CLIENT_CALL_FIELDS: Final = (
+    "httpOptions",
+    "http_options",
+    "shouldReturnHttpResponse",
+    "should_return_http_response",
+)
 _GUARDRAIL_CHECKED_FIELDS: Final = frozenset({"contents", "config", "systemInstruction", "system_instruction", "tools"})
 _BUILT_IN_PROVIDERS: Final = frozenset(provider.value for provider in LlmProviders)
 _CALLER_DATA_FIELDS: Final = frozenset({"args", "response"})
@@ -284,7 +292,7 @@ class GenerateContentHelper:
         #########################################################################################
         top_level_fields: Final = generate_content_provider_config.get_generate_content_request_top_level_fields()
         config_fields: Final = _STR_KEYED_MAPPING.validate_python(request_config or {})
-        _require_droppable_http_options(config_fields, litellm_params, model, custom_llm_provider)
+        _require_droppable_sdk_call_options(config_fields, litellm_params, model, custom_llm_provider)
         request_field_names: Final = frozenset((*_CONFIG_REQUEST_FIELDS, *top_level_fields))
         loose_request_fields: Final = {field: kwargs[field] for field in top_level_fields if field in kwargs}
         sent_top_level_fields: Final = {
@@ -303,7 +311,7 @@ class GenerateContentHelper:
             },
             model=model,
         )
-        system_instruction: Final = kwargs.get("systemInstruction") or kwargs.get("system_instruction")
+        system_instruction: Final = _top_level_system_instruction(kwargs)
         # Native top-level REST fields arrive as loose kwargs and are otherwise dropped.
         native_request_fields: Final[dict[str, object]] = {**loose_request_fields, **lifted_request_fields}
         request_body: Final = generate_content_provider_config.transform_generate_content_request(
@@ -343,17 +351,23 @@ class GenerateContentHelper:
         )
 
 
-def _require_droppable_http_options(
+def _top_level_system_instruction(kwargs: Mapping[str, object]) -> object | None:
+    sent: Final = kwargs.get("systemInstruction") or kwargs.get("system_instruction")
+    return None if sent is None else system_instruction_content(sent)
+
+
+def _require_droppable_sdk_call_options(
     config_fields: Mapping[str, object], litellm_params: GenericLiteLLMParams, model: str, custom_llm_provider: str
 ) -> None:
-    if not any(config_fields.get(field) for field in _HTTP_OPTIONS_FIELDS):
+    set_fields: Final = tuple(field for field in _SDK_CLIENT_CALL_FIELDS if config_fields.get(field))
+    if not set_fields:
         return
     if litellm_params.drop_params or litellm.drop_params:
         return
     raise litellm.UnsupportedParamsError(
         message=(
-            "http_options configures the google-genai client's own HTTP call, which LiteLLM does not make. Pass "
-            "timeout, extra_headers, or extra_body to LiteLLM instead, or set drop_params=True to drop it."
+            f"{', '.join(set_fields)} configures the google-genai client's own HTTP call, which LiteLLM does not "
+            "make. Pass timeout, extra_headers, or extra_body to LiteLLM instead, or set drop_params=True to drop it."
         ),
         llm_provider=custom_llm_provider,
         model=model,
@@ -855,8 +869,7 @@ def generate_content(
                 setup_result.litellm_params.api_key,
             )
 
-        # Extract systemInstruction from kwargs to pass to handler
-        system_instruction: Final = kwargs.get("systemInstruction") or kwargs.get("system_instruction")
+        system_instruction: Final = _top_level_system_instruction(kwargs)
 
         # Check if we should use the adapter (when provider config is None)
         if setup_result.generate_content_provider_config is None:
@@ -978,8 +991,7 @@ async def agenerate_content_stream(
                 native_call.send(custom_handler.agenerate_content_stream), native_call
             )
 
-        # Extract systemInstruction from kwargs to pass to handler
-        system_instruction: Final = kwargs.get("systemInstruction") or kwargs.get("system_instruction")
+        system_instruction: Final = _top_level_system_instruction(kwargs)
 
         # Check if we should use the adapter (when provider config is None)
         if setup_result.generate_content_provider_config is None:
@@ -1093,8 +1105,7 @@ def generate_content_stream(
                 return _open_async_custom_stream(native_call.send(custom_handler.agenerate_content_stream), native_call)
             return _open_custom_stream(native_call.send(custom_handler.generate_content_stream), native_call)
 
-        # Extract systemInstruction from kwargs to pass to handler
-        system_instruction: Final = kwargs.get("systemInstruction") or kwargs.get("system_instruction")
+        system_instruction: Final = _top_level_system_instruction(kwargs)
 
         # Check if we should use the adapter (when provider config is None)
         if setup_result.generate_content_provider_config is None:

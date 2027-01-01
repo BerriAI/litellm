@@ -171,7 +171,7 @@ def _first_present(config: Mapping[str, object], keys: Sequence[str]) -> object 
     return next((config[key] for key in keys if config.get(key) is not None), None)
 
 
-def config_system_instruction(value: object) -> object:
+def system_instruction_content(value: object) -> object:
     if isinstance(value, str):
         return {"role": "user", "parts": [{"text": value}]}
     fields: Final = as_str_mapping(value)
@@ -184,7 +184,7 @@ def config_system_instruction(value: object) -> object:
 
 
 def _system_instruction_texts(value: object) -> tuple[str, ...]:
-    content: Final = as_str_mapping(config_system_instruction(value))
+    content: Final = as_str_mapping(system_instruction_content(value))
     parts: Final = _genai_message_parts(_genai_content_parts(content.get("parts"))) if content is not None else ()
     return tuple(part["text"] for part in parts if part["type"] == "text")
 
@@ -276,7 +276,7 @@ def config_request_fields(config: Mapping[str, object], fields: frozenset[str]) 
     sent_system_instruction: Final = lifted.get("systemInstruction")
     if sent_system_instruction is None:
         return lifted
-    return {**lifted, "systemInstruction": config_system_instruction(sent_system_instruction)}
+    return {**lifted, "systemInstruction": system_instruction_content(sent_system_instruction)}
 
 
 def google_genai_sent_config(data: object) -> tuple[str, Mapping[str, object]] | None:
@@ -756,7 +756,7 @@ class GoogleGenAIAdapter:
         )
         tools: Final = kwargs.get("tools") or config_fields.get("tools")
         tool_config: Final = (
-            kwargs.get("toolConfig") or kwargs.get("tool_config") or _first_present(config_fields, _TOOL_CONFIG_KEYS)
+            kwargs.get("toolConfig") or _first_present(config_fields, _TOOL_CONFIG_KEYS) or kwargs.get("tool_config")
         )
 
         # Normalize contents to list format

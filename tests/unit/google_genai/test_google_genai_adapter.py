@@ -1692,6 +1692,28 @@ def test_a_tool_mode_sent_without_any_tools_asks_for_no_tool_choice(request_fiel
     assert "tool_choice" not in completion_request
 
 
+@pytest.mark.parametrize(
+    ("top_level", "tool_choice"),
+    [
+        ({"tool_config": {"function_calling_config": {"mode": "NONE"}}}, "required"),
+        ({"toolConfig": {"functionCallingConfig": {"mode": "NONE"}}}, "none"),
+    ],
+    ids=["snake_case_top_level_yields", "camel_case_top_level_wins"],
+)
+def test_a_config_tool_config_wins_over_only_a_snake_case_top_level_copy(
+    top_level: Mapping[str, object], tool_choice: str
+) -> None:
+    completion_request: Final = GoogleGenAIAdapter().translate_generate_content_to_completion(
+        model="claude-opus-5-6",
+        contents={"role": "user", "parts": [{"text": "What time is it?"}]},
+        tools=[{"functionDeclarations": [{"name": "get_time"}, {"name": "get_weather"}]}],
+        config={"toolConfig": {"functionCallingConfig": {"mode": "ANY"}}},
+        **top_level,
+    )
+
+    assert completion_request["tool_choice"] == tool_choice
+
+
 def test_tools_transformation_reads_the_camel_case_spelling_when_a_caller_sends_both():
     camel_schema: Final = {"type": "object", "properties": {"city": {"type": "string"}}}
     snake_schema: Final = {"type": "object", "properties": {"town": {"type": "string"}}}

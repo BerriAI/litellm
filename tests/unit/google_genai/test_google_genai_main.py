@@ -2749,16 +2749,50 @@ async def test_native_gemini_never_sends_the_sdks_client_side_automatic_function
     assert "automaticFunctionCalling" not in body
 
 
-@pytest.mark.asyncio
-async def test_native_gemini_refuses_the_sdks_http_options_unless_drop_params_is_set(_httpx_transport: None) -> None:
-    config: Final = types.GenerateContentConfig(http_options=types.HttpOptions(timeout=30_000), max_output_tokens=16)
+_SDK_CALL_OPTION_CONFIGS: Final = (
+    pytest.param(
+        types.GenerateContentConfig(http_options=types.HttpOptions(timeout=30_000), max_output_tokens=16),
+        "http_options",
+        id="http_options",
+    ),
+    pytest.param(
+        types.GenerateContentConfig(should_return_http_response=True, max_output_tokens=16),
+        "should_return_http_response",
+        id="should_return_http_response",
+    ),
+)
 
-    with pytest.raises(litellm.UnsupportedParamsError, match="http_options"):
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("config", "option"), _SDK_CALL_OPTION_CONFIGS)
+async def test_native_gemini_refuses_the_sdks_http_call_options_unless_drop_params_is_set(
+    _httpx_transport: None, config: types.GenerateContentConfig, option: str
+) -> None:
+    with pytest.raises(litellm.UnsupportedParamsError, match=option):
         await _sent_gemini_body("agenerate_content", config=config)
     body: Final = await _sent_gemini_body("agenerate_content", config=config, drop_params=True)
 
     assert body["generationConfig"] == {"maxOutputTokens": 16}
-    assert "httpOptions" not in body
+    assert not {"httpOptions", "shouldReturnHttpResponse"} & body.keys()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("instruction", "sent"),
+    [
+        (_SYSTEM_TEXT, {"role": "user", "parts": [{"text": _SYSTEM_TEXT}]}),
+        ({"text": _SYSTEM_TEXT}, {"role": "user", "parts": [{"text": _SYSTEM_TEXT}]}),
+        ([_SYSTEM_TEXT], {"role": "user", "parts": [{"text": _SYSTEM_TEXT}]}),
+        ({"parts": [{"text": _SYSTEM_TEXT}]}, {"parts": [{"text": _SYSTEM_TEXT}]}),
+    ],
+    ids=["text", "part", "list", "content"],
+)
+async def test_native_gemini_sends_a_top_level_system_instruction_as_content(
+    _httpx_transport: None, instruction: object, sent: Mapping[str, object]
+) -> None:
+    body: Final = await _sent_gemini_body("agenerate_content", systemInstruction=instruction)
+
+    assert body["systemInstruction"] == sent
 
 
 @pytest.mark.asyncio
@@ -2805,18 +2839,14 @@ async def test_native_vertex_sends_a_config_request_field_at_the_top_level(
     assert body["generationConfig"] == {"max_output_tokens": 16}
 
 
-def _vertex_request_with_sdk_client_options(drop_params: bool) -> Mapping[str, object]:
+def _vertex_request_with_sdk_client_options(drop_params: bool, config: object) -> Mapping[str, object]:
     return {
         "model": "vertex_ai/gemini-3.8-flash",
         "contents": [{"role": "user", "parts": [{"text": "What is the capital of Italy?"}]}],
         "vertex_project": "proj",
         "vertex_location": "us-central1",
         "drop_params": drop_params,
-        "config": types.GenerateContentConfig(
-            http_options=types.HttpOptions(timeout=30_000),
-            automatic_function_calling=types.AutomaticFunctionCallingConfig(disable=True),
-            max_output_tokens=16,
-        ),
+        "config": config,
     }
 
 
@@ -2833,14 +2863,27 @@ async def test_native_vertex_sends_neither_sdk_client_side_option_once_drop_para
         route: Final = upstream.post(url__regex=r"https://us-central1-aiplatform\.googleapis\.com/.*").mock(
             side_effect=_gemini_reply
         )
-        await _send_through("agenerate_content", _vertex_request_with_sdk_client_options(drop_params=True))
+        await _send_through(
+            "agenerate_content",
+            _vertex_request_with_sdk_client_options(
+                drop_params=True,
+                config={
+                    "http_options": {"timeout": 30_000},
+                    "should_return_http_response": False,
+                    "automatic_function_calling": {"disable": True},
+                    "automatic_continuation": False,
+                    "max_output_tokens": 16,
+                },
+            ),
+        )
 
     assert _SENT_BODY.validate_json(route.calls.last.request.content)["generationConfig"] == {"max_output_tokens": 16}
 
 
 @pytest.mark.asyncio
-async def test_native_vertex_refuses_the_sdks_http_options_without_drop_params(
-    _httpx_transport: None, monkeypatch: pytest.MonkeyPatch
+@pytest.mark.parametrize(("config", "option"), _SDK_CALL_OPTION_CONFIGS)
+async def test_native_vertex_refuses_the_sdks_http_call_options_without_drop_params(
+    _httpx_transport: None, monkeypatch: pytest.MonkeyPatch, config: types.GenerateContentConfig, option: str
 ) -> None:
     monkeypatch.setattr(
         VertexAIGoogleGenAIConfig,
@@ -2851,8 +2894,8 @@ async def test_native_vertex_refuses_the_sdks_http_options_without_drop_params(
         route: Final = upstream.post(url__regex=r"https://us-central1-aiplatform\.googleapis\.com/.*").mock(
             side_effect=_gemini_reply
         )
-        with pytest.raises(litellm.UnsupportedParamsError, match="http_options"):
-            await _send_through("agenerate_content", _vertex_request_with_sdk_client_options(drop_params=False))
+        with pytest.raises(litellm.UnsupportedParamsError, match=option):
+            await _send_through("agenerate_content", _vertex_request_with_sdk_client_options(False, config))
 
     assert not route.called
 
