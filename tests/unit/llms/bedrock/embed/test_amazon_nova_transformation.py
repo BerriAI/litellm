@@ -8,6 +8,7 @@ import respx
 from pydantic import TypeAdapter
 
 import litellm
+from litellm.litellm_core_utils.prompt_templates.tpm_media_utils import split_embedding_media_for_tpm
 from litellm.llms.bedrock.embed.amazon_nova_transformation import AmazonNovaEmbeddingConfig
 from litellm.llms.custom_httpx.http_handler import AsyncHTTPHandler
 
@@ -692,3 +693,50 @@ async def test_async_nova_embedding_with_a_base64_encoding_format_returns_the_ve
     assert sent.url.path.endswith("/invoke")
     assert SENT_BODY.validate_json(sent.content) == NOVA_REQUEST_WITHOUT_ENCODING_FORMAT
     assert [_decoded_like_the_openai_sdk(item.embedding) for item in response.data] == [pytest.approx([0.3, 0.2, 0.1])]
+
+
+@pytest.mark.parametrize(
+    "data_url, expected",
+    [
+        ("data:image/PNG;charset=utf-8;base64,iVBORw0KGgo=", ("image/png", "iVBORw0KGgo=")),
+        ("data:image/png;;base64,iVBORw0KGgo=", ("image/png", "iVBORw0KGgo=")),
+        ("data:image/png;name=" + "a" * 120 + ";base64,iVBORw0KGgo=", ("image/png", "iVBORw0KGgo=")),
+    ],
+)
+def test_nova_reads_a_data_url_outside_the_strict_spelling_as_it_did_before(data_url: str, expected: tuple[str, str]):
+    assert AmazonNovaEmbeddingConfig()._parse_data_url(data_url) == expected
+
+
+@pytest.mark.usefixtures("fake_provider_credentials")
+def test_nova_embeds_a_data_url_with_leading_space_as_text_like_the_input_token_estimate() -> None:
+    request = AmazonNovaEmbeddingConfig().transform_request(
+        input=" data:image/png;base64,iVBORw0KGgo=",
+        inference_params={},
+        async_invoke_route=False,
+    )
+
+    params = request["singleEmbeddingParams"]
+    assert "image" not in params
+    assert params["text"]["value"] == " data:image/png;base64,iVBORw0KGgo="
+
+
+@pytest.mark.parametrize(
+    "data_url",
+    [
+        "data:image/png;base64,iVBORw0KGgo=",
+        "data:image\\/png;base64,iVBORw0KGgo=",
+        "data:image\\/png;;base64,iVBORw0KGgo=",
+        "data:image/png;;base64,iVBORw0KGgo=",
+        "data:Image/PNG;base64,iVBORw0KGgo=",
+        "data:image/png;charset=utf-8;base64,iVBORw0KGgo=",
+        " data:image/png;base64,iVBORw0KGgo=",
+    ],
+)
+@pytest.mark.usefixtures("fake_provider_credentials")
+def test_nova_sends_an_image_exactly_when_the_tpm_estimate_counts_one(data_url: str) -> None:
+    request = AmazonNovaEmbeddingConfig().transform_request(
+        input=data_url, inference_params={}, async_invoke_route=False
+    )
+    _, estimated_media = split_embedding_media_for_tpm(data_url)
+
+    assert ("image" in request["singleEmbeddingParams"]) is bool(estimated_media)
