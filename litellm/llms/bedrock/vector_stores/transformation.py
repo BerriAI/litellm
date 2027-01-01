@@ -280,7 +280,24 @@ def _flattened(disjuncts: Sequence[object]) -> Iterator[object]:
         yield from _members(disjunct, "orAll") or (disjunct,)
 
 
+_BEDROCK_FILTER_CONDITION_LIMIT: Final = 100
+
+
+def _conditions(aws_filter: object) -> int:
+    members: Final = _logical_members(aws_filter)
+    if members is None:
+        return 1
+    return sum(len(_logical_members(member) or (member,)) for member in members)
+
+
 def _without_modalities(sent_filter: object, modalities: frozenset[str]) -> Mapping[str, object] | None:
+    excluding: Final = _excluding_modalities(sent_filter, modalities)
+    if excluding is None or _conditions(excluding) > _BEDROCK_FILTER_CONDITION_LIMIT:
+        return None
+    return excluding
+
+
+def _excluding_modalities(sent_filter: object, modalities: frozenset[str]) -> Mapping[str, object] | None:
     # bounded-ok: a Bedrock metadata filter, not SQL, listing at most the three non-text modalities
     exclusion: Final[Mapping[str, object]] = {"notIn": {"key": _MODALITY_KEY, "value": sorted(modalities)}}
     if sent_filter is None:

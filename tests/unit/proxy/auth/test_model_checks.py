@@ -3324,8 +3324,14 @@ def test_bare_catch_all_with_its_own_key_under_a_name_naming_no_provider_lists_n
     [
         ("openai/team-a/*", "https://api.openai.com/v1/models", "gpt-4o-mini", "openai/team-a/gpt-4o-mini"),
         ("xai/team-a/*", "https://api.x.ai/v1/models", "grok-own-key-model", "xai/team-a/xai/grok-own-key-model"),
+        (
+            "openai/team-a/*",
+            "https://api.openai.com/v1/models",
+            "openai/open-weights-model",
+            "openai/team-a/openai/openai/open-weights-model",
+        ),
     ],
-    ids=["id-routes-by-name", "id-needs-its-provider"],
+    ids=["id-routes-by-name", "id-needs-its-provider", "id-starts-with-the-provider-name"],
 )
 def test_bare_catch_all_with_its_own_key_under_a_team_scoped_provider_name_lists_ids_that_route_to_that_provider(
     monkeypatch: pytest.MonkeyPatch, name_pattern: str, models_url: str, served_id: str, listed_id: str
@@ -3347,7 +3353,120 @@ def test_bare_catch_all_with_its_own_key_under_a_team_scoped_provider_name_lists
     assert models_route.calls.last.request.headers["authorization"] == f"Bearer {_DEPLOYMENT_KEY}"
     provider: Final = name_pattern.partition("/")[0]
     routed_model: Final = listed_id.removeprefix(name_pattern.removesuffix("*"))
-    assert litellm.get_llm_provider(routed_model)[1] == provider, f"{listed_id} routes to {routed_model}"
+    assert litellm.get_llm_provider(routed_model)[:2] == (served_id, provider), f"{listed_id} routes to {routed_model}"
+
+
+def _own_key_catch_all(name_pattern: str) -> dict[str, object]:
+    return {
+        "model_name": name_pattern,
+        "litellm_params": {"model": "*", "api_key": _DEPLOYMENT_KEY, "check_provider_endpoint": True},
+    }
+
+
+def _granted_model_info_models(model_list: list[dict[str, object]], granted_name: str) -> list[tuple[str, str]]:
+    from litellm.proxy.auth.model_checks import expand_wildcard_deployments_for_model_info
+
+    router: Final = Router(model_list=model_list)
+    rows: Final = expand_wildcard_deployments_for_model_info(
+        [dict(deployment) for deployment in router.registry().all()], router, allowed_model_names=(granted_name,)
+    )
+    return [
+        (str(row["litellm_params"]["model"]), str(row["litellm_params"]["api_key"]))
+        for row in rows
+        if row["model_name"] == granted_name
+    ]
+
+
+@pytest.mark.usefixtures("fresh_available_models_cache")
+def test_bare_catch_all_under_a_team_scoped_cohere_name_repeats_the_provider_only_on_ids_that_need_it() -> None:
+    from litellm.litellm_core_utils.get_llm_provider_logic import inferred_provider
+    from litellm.types.router import LiteLLM_Params
+
+    listed: Final = get_known_models_from_wildcard(
+        "cohere/team-a/*", LiteLLM_Params(model="*", api_key=_DEPLOYMENT_KEY, check_provider_endpoint=True)
+    )
+
+    repeated_prefix: Final = "cohere/team-a/cohere/"
+    repeats: Final = [name.removeprefix(repeated_prefix) for name in listed if name.startswith(repeated_prefix)]
+    assert f"cohere/team-a/{min(litellm.cohere_chat_models)}" in listed
+    assert [model for model in repeats if inferred_provider(model) is not None] == []
+
+
+@pytest.mark.usefixtures("fresh_available_models_cache")
+def test_bare_catch_all_under_a_team_scoped_ai21_name_lists_ids_the_cost_map_describes() -> None:
+    from litellm.proxy.auth.model_checks import model_info_cost_map_entry
+    from litellm.types.router import LiteLLM_Params
+
+    listed: Final = get_known_models_from_wildcard(
+        "ai21/team-a/*", LiteLLM_Params(model="*", api_key=_DEPLOYMENT_KEY, check_provider_endpoint=True)
+    )
+
+    assert listed
+    assert [
+        listed_id for listed_id in listed if not model_info_cost_map_entry(listed_id.removeprefix("ai21/team-a/"))
+    ] == []
+
+
+@pytest.mark.usefixtures("fresh_available_models_cache")
+@pytest.mark.parametrize("name_suffix", ["", "-prod"], ids=["whole-model", "text-after-the-star"])
+@pytest.mark.parametrize("repeats_the_provider", [False, True], ids=["bare", "with-provider"])
+@pytest.mark.parametrize(("provider", "chat_provider"), [("cohere", "cohere_chat"), ("ai21", "ai21_chat")])
+def test_model_info_keeps_one_row_for_a_key_granted_either_working_spelling_of_a_listed_model(
+    provider: str, chat_provider: str, repeats_the_provider: bool, name_suffix: str
+) -> None:
+    model: Final = next(
+        model
+        for model in sorted(litellm.models_by_provider[provider])
+        if litellm.get_llm_provider(f"{provider}/{model}")[:2] == (model, chat_provider)
+    )
+    spelling: Final = f"{provider}/{model}" if repeats_the_provider else model
+
+    rows: Final = _granted_model_info_models(
+        [_own_key_catch_all(f"{provider}/team-a/*{name_suffix}")], f"{provider}/team-a/{spelling}{name_suffix}"
+    )
+
+    assert rows == [(spelling, _DEPLOYMENT_KEY)]
+
+
+@pytest.mark.usefixtures("fresh_available_models_cache")
+def test_model_info_has_no_row_for_a_granted_spelling_that_reaches_no_provider() -> None:
+    spelling: Final = next(
+        model.removeprefix("deepseek/") for model in sorted(litellm.deepseek_models) if model.startswith("deepseek/")
+    )
+    with pytest.raises(litellm.BadRequestError):
+        litellm.get_llm_provider(spelling)
+    model_list: Final = [_own_key_catch_all("deepseek/team-a/*")]
+
+    assert _granted_model_info_models(model_list, f"deepseek/team-a/deepseek/{spelling}") == [
+        (f"deepseek/{spelling}", _DEPLOYMENT_KEY)
+    ]
+    assert _granted_model_info_models(model_list, f"deepseek/team-a/{spelling}") == []
+
+
+@pytest.mark.usefixtures("fresh_available_models_cache")
+def test_model_info_leaves_a_granted_spelling_to_the_more_specific_wildcard_that_serves_it() -> None:
+    model: Final = min(litellm.cohere_chat_models)
+    sibling: Final = {
+        "model_name": "cohere/team-a/cohere/*",
+        "litellm_params": {"model": "openai/*", "api_key": "sibling-own-key"},
+    }
+
+    rows: Final = _granted_model_info_models(
+        [_own_key_catch_all("cohere/team-a/*"), sibling], f"cohere/team-a/cohere/{model}"
+    )
+
+    assert [served_by for _, served_by in rows if served_by == _DEPLOYMENT_KEY] == []
+
+
+@pytest.mark.usefixtures("fresh_available_models_cache")
+def test_bare_catch_all_under_a_team_scoped_azure_name_skips_the_catalog_placeholder() -> None:
+    from litellm.types.router import LiteLLM_Params
+
+    listed: Final = get_known_models_from_wildcard(
+        "azure/team-a/*", LiteLLM_Params(model="*", api_key=_DEPLOYMENT_KEY, check_provider_endpoint=True)
+    )
+
+    assert [listed_id for listed_id in listed if AZURE_MODEL_PLACEHOLDER in listed_id] == []
 
 
 @respx.mock

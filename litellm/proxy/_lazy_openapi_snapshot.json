@@ -54655,6 +54655,7 @@
           "tags": [
             "mcp_management"
           ],
+          "x-litellm-admin-mcp": true,
           "x-litellm-route-category": "auth"
         }
       },
@@ -55629,6 +55630,7 @@
           "tags": [
             "mcp_management"
           ],
+          "x-litellm-admin-mcp": true,
           "x-litellm-route-category": "user_credentials"
         }
       },

@@ -1035,6 +1035,66 @@ def test_azure_drop_params_cuts_part_breakpoints_down_to_what_azure_chat_accepts
     assert _azure_request_parts(config, model, litellm_params) == _TRIMMED_AZURE_PARTS
 
 
+def _azure_request_messages_for_cache_control_mark(
+    config: AzureOpenAIConfig, model: str, litellm_params: dict[str, object]
+) -> object:
+    return config.transform_request(
+        model=model,
+        messages=[
+            {
+                "role": "system",
+                "content": [{"type": "text", "text": "Stable prefix", "cache_control": {"type": "ephemeral"}}],
+            },
+            {"role": "user", "content": "Hello"},
+        ],
+        optional_params={},
+        litellm_params=litellm_params,
+        headers={},
+    )["messages"]
+
+
+@pytest.mark.parametrize("config", [AzureOpenAIConfig(), AzureOpenAIGPT5Config()])
+@pytest.mark.parametrize(
+    "model, litellm_params",
+    [
+        ("unit-breakpoint-reader", {}),
+        ("unit-breakpoint-reader", {"drop_params": True}),
+        ("my-azure-alias", {"base_model": "azure/unit-breakpoint-reader"}),
+        ("my-azure-alias", {"model_info": {"supports_prompt_cache_breakpoint": True}}),
+    ],
+    ids=("deployment-name", "deployment-name-drop-params", "litellm-params-base-model", "model-info-declares-support"),
+)
+def test_azure_sends_cache_control_as_prompt_cache_breakpoint_to_a_deployment_that_reads_breakpoints(
+    registered_azure_breakpoint_reader: None,
+    config: AzureOpenAIConfig,
+    model: str,
+    litellm_params: dict[str, object],
+) -> None:
+    assert _azure_request_messages_for_cache_control_mark(config, model, litellm_params) == [
+        {
+            "role": "system",
+            "content": [{"type": "text", "text": "Stable prefix", "prompt_cache_breakpoint": {"mode": "explicit"}}],
+        },
+        {"role": "user", "content": "Hello"},
+    ]
+
+
+@pytest.mark.parametrize("drop_params", [False, True])
+@pytest.mark.parametrize(
+    "model", ["unit-breakpoint-ignorer", "my-azure-alias", "gpt-35-turbo", "gpt-41-mini", "gpt-5-10", "gpt-5-50-ptu"]
+)
+def test_azure_keeps_cache_control_as_written_for_a_deployment_not_known_to_read_breakpoints(
+    registered_azure_breakpoint_reader: None, model: str, drop_params: bool
+) -> None:
+    assert _azure_request_messages_for_cache_control_mark(AzureOpenAIConfig(), model, {"drop_params": drop_params}) == [
+        {
+            "role": "system",
+            "content": [{"type": "text", "text": "Stable prefix", "cache_control": {"type": "ephemeral"}}],
+        },
+        {"role": "user", "content": "Hello"},
+    ]
+
+
 @pytest.mark.parametrize("litellm_params", [{}, {"drop_params": False}], ids=("no-drop-params", "drop-params-false"))
 def test_azure_sends_part_breakpoints_as_written_without_drop_params(
     registered_azure_breakpoint_reader: None, litellm_params: dict[str, object]

@@ -1733,10 +1733,14 @@ def run_server(
                 os.environ.pop(ignored_env_var, None)
             try:
                 discovery: Final = discover_local_providers(os.environ)
-                config = str(write_ephemeral_local_config(discovery))  # rebind-ok: --local generates ephemeral config
+                config = str(  # rebind-ok: --local generates ephemeral config
+                    write_ephemeral_local_config(discovery, cli_model=model, cli_api_base=api_base)
+                )
             except LocalModeError as err:
                 raise click.ClickException(str(err)) from None
-            click.echo(format_local_banner(discovery, host=host, port=port, api_key=local_banner_api_key))
+            click.echo(
+                format_local_banner(discovery, host=host, port=port, api_key=local_banner_api_key, cli_model=model)
+            )
 
     from pydantic import ValidationError
 

@@ -19337,13 +19337,21 @@
         "jsonObject": "JSON 对象"
       },
       "classifierPrompt": "分类器提示词",
-      "classifierPromptPlaceholder": "使用 Switchyard 内置提示词"
+      "classifierPromptPlaceholder": "使用 Switchyard 内置提示词",
+      "validation": {
+        "thresholdRange": "请输入 0 到 1 之间的数字。",
+        "positiveInteger": "请输入大于 0 的整数。",
+        "toolSemanticsJson": "请输入将 observe、mutate、plan 或 new 映射到工具名称数组的 JSON 对象。"
+      }
     },
     "switchyardRouterForm": {
       "nameRequired": "请输入路由名称",
       "selfSelection": "路由不能选择自身",
       "invalidStoredConfig": "已保存的 Switchyard 配置无效。请修正后再保存。",
       "saveFailed": "无法保存 Switchyard 路由",
+      "toasts": {
+        "saved": "Switchyard 路由器已更新"
+      },
       "modelFields": {
         "description": "根据对话中的工具调用历史，在高能力模型与高效模型之间进行路由。",
         "modelsLoadFailed": "无法加载可用模型。"
@@ -21196,8 +21204,11 @@
   "addPassThrough": {
     "validation": {
       "pathRequired": "路径为必填项",
+      "pathMustStartWithSlash": "路径必须以 '/' 开头，例如 /bria。",
       "targetRequired": "目标 URL 为必填项",
-      "invalidUrl": "请输入有效的 URL。"
+      "invalidUrl": "请输入包含协议的有效 URL，例如 https://api.example.com",
+      "timeoutInvalid": "请输入大于 0 的秒数，例如 60。",
+      "costInvalid": "请输入非负数字，例如 0.002。"
     },
     "toasts": {
       "created": "透传端点已创建",

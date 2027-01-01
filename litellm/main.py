@@ -54,8 +54,8 @@ import openai
 from openai import AsyncStream, Stream
 from openai.types.audio import TranscriptionStreamEvent
 from pydantic import BaseModel, TypeAdapter, ValidationError
+from typing_extensions import ReadOnly, assert_never, overload
 from typing_extensions import TypedDict as ExtraItemsTypedDict
-from typing_extensions import assert_never, overload
 
 import litellm
 
@@ -238,6 +238,7 @@ from litellm.types.completion import (
     CompletionDispatchContext,
     _CompletionDispatchResult,
 )
+from litellm.types.integrations.custom_logger import provider_stream_params
 from litellm.types.litellm_params import (
     PROMPT_MANAGEMENT_APPLIED,
     ControlOptions,
@@ -1118,9 +1119,10 @@ async def acompletion(
     try:
         # Use a partial function to pass your keyword arguments
         kwargs.pop("acompletion", None)
+        provider_stream: Final = provider_stream_params(request_kwargs)
         func: Final = partial(
             completion,
-            **{**completion_kwargs, **prompt_overrides},
+            **{**completion_kwargs, **prompt_overrides, **provider_stream},
             **{**without(request_kwargs, *prompt_overrides), **prompt_management_marker},
         )
 
@@ -1134,13 +1136,18 @@ async def acompletion(
                 response = _model_response_from_cached_dict(init_response)
             response = init_response
         elif asyncio.iscoroutine(init_response):
-            response = await _resolved_or_resent_on_converse(
-                init_response,
-                model,
-                lambda: loop.run_in_executor(None, partial(ctx.run, partial(func, _skip_responses_api_bridge=True))),
+            response = await _read_to_end_when(
+                bool(provider_stream),
+                await _resolved_or_resent_on_converse(
+                    init_response,
+                    model,
+                    lambda: loop.run_in_executor(
+                        None, partial(ctx.run, partial(func, _skip_responses_api_bridge=True))
+                    ),
+                ),
             )
         else:
-            response = init_response
+            response = await _read_to_end_when(bool(provider_stream), init_response)
 
         if (
             custom_llm_provider == "text-completion-openai"
@@ -1203,6 +1210,14 @@ async def acompletion(
             completion_kwargs={**completion_kwargs, **prompt_overrides},
             extra_kwargs=kwargs,
         )
+
+
+async def _read_to_end_when(
+    streamed_for_the_timeout: bool, response: ModelResponse | CustomStreamWrapper
+) -> ModelResponse | CustomStreamWrapper:
+    if streamed_for_the_timeout and isinstance(response, CustomStreamWrapper):
+        return await response.read_to_end()
+    return response
 
 
 async def _resolved_or_resent_on_converse(
@@ -4943,9 +4958,21 @@ def _with_config_defaults(
             )
         )
     )
+    # OpenAI refuses `max_tokens` on GPT-5 and later, and the OpenAI-compatible mapping renames
+    # `max_completion_tokens` to it, so that config default skips the mapping and is sent as it was set
+    keeps_completion_limit_name: Final = (
+        custom_llm_provider == "custom_openai" and litellm.OpenAIGPT5Config.is_openai_gpt_5_model(model=model)
+    )
     return _CallParams(
         mapping_args=MappingProxyType(
-            {**requested_args, **{name: value for name, value in unset.items() if name in mapped}}
+            {
+                **requested_args,
+                **{
+                    name: value
+                    for name, value in unset.items()
+                    if name in mapped and not (keeps_completion_limit_name and name == "max_completion_tokens")
+                },
+            }
         ),
         raw_config_defaults=MappingProxyType(dict(config)),
     )
@@ -8116,10 +8143,11 @@ def moderation(
         litellm_params=kwargs,
     )
 
+    timeout: Final = _moderation_timeout(_MODERATION_TIMEOUT_PARAMS.validate_python(kwargs))
     if model is not None:
-        response = openai_client.moderations.create(input=input, model=model)
+        response = openai_client.moderations.create(input=input, model=model, timeout=timeout)
     else:
-        response = openai_client.moderations.create(input=input)
+        response = openai_client.moderations.create(input=input, timeout=timeout)
 
     response_dict: Final[dict] = response.model_dump()
     return litellm.utils.LiteLLMResponseObjectHandler.convert_to_moderation_response(
@@ -8158,6 +8186,20 @@ def _moderation_api_key(key_provider: str | None, api_key: str | None, dynamic_a
     if accepts_openai_key(key_provider):
         return api_key or litellm.api_key or _openai_key_fallback(key_provider)
     return api_key or litellm.api_key or dynamic_api_key or _openai_key_fallback(key_provider)
+
+
+class _ModerationTimeoutParams(ExtraItemsTypedDict, total=False):
+    timeout: ReadOnly[object]
+    request_timeout: ReadOnly[object]
+
+
+_MODERATION_TIMEOUT_PARAMS: Final = TypeAdapter(_ModerationTimeoutParams)
+
+
+def _moderation_timeout(params: _ModerationTimeoutParams) -> float | httpx.Timeout | openai.NotGiven:
+    configured: Final = (params.get("timeout"), params.get("request_timeout"), get_configured_request_timeout())
+    timeout: Final = next((value for value in configured if value is not None), None)
+    return openai.NOT_GIVEN if timeout is None else CompletionTimeout.as_limit(timeout)
 
 
 @client
@@ -8225,10 +8267,11 @@ async def amoderation(
             },
         )
 
+    timeout: Final = _moderation_timeout(_MODERATION_TIMEOUT_PARAMS.validate_python(kwargs))
     if model is not None:
-        response = await _openai_client.moderations.create(input=input, model=model)
+        response = await _openai_client.moderations.create(input=input, model=model, timeout=timeout)
     else:
-        response = await _openai_client.moderations.create(input=input)
+        response = await _openai_client.moderations.create(input=input, timeout=timeout)
     response_dict: Final[dict] = response.model_dump()
     return litellm.utils.LiteLLMResponseObjectHandler.convert_to_moderation_response(
         response_object=response_dict,

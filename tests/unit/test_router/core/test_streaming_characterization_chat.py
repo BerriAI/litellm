@@ -974,3 +974,35 @@ async def test_a_non_streaming_request_sends_no_stream_timeout(make_core: MakeCo
     core = make_core(model_list=[deployment("a", "a")], stream_timeout=4)
     await core.acompletion(model="a", messages=MESSAGES)  # pyright: ignore[reportAttributeAccessIssue]  # endpoint method
     assert "stream_timeout" not in host.calls[0].kwargs
+
+
+AGENTS_AND_THEIR_GROUP: Final = [
+    deployment("agent", "a1", model="litellm_agent/g"),
+    deployment("agent", "a2", model="litellm_agent/g"),
+    deployment("g", "g"),
+    deployment("agent-backup", "agent-backup"),
+    deployment("g-backup", "g-backup"),
+]
+AGENT_AND_GROUP_FALLBACKS: Final = [{"agent": ["agent-backup"]}, {"g": ["g-backup"]}]
+
+
+async def test_an_agents_stream_that_fails_before_content_falls_back_by_the_agents_list(
+    make_core: MakeCore, host: ScriptedHost
+) -> None:
+    host.answer("openai/g", chat_stream(error=server_error("g"), leading_role_chunk=True))
+    host.answer("openai/agent-backup", chat_stream("B"))
+    core = build(make_core, model_list=AGENTS_AND_THEIR_GROUP, fallbacks=AGENT_AND_GROUP_FALLBACKS)
+    stream = await core.acompletion(model="agent", messages=MESSAGES, stream=True)  # pyright: ignore[reportAttributeAccessIssue]  # endpoint method
+    assert await collect_texts(stream) == "B"
+    assert [call.model for call in host.calls] == ["openai/g", "openai/agent-backup"]
+
+
+def test_an_agents_sync_stream_that_fails_before_content_falls_back_by_the_agents_list(
+    make_core: MakeCore, host: ScriptedHost
+) -> None:
+    host.answer("openai/g", chat_stream(error=server_error("g"), leading_role_chunk=True, sync=True))
+    host.answer("openai/agent-backup", chat_stream("B", sync=True))
+    core = build(make_core, model_list=AGENTS_AND_THEIR_GROUP, fallbacks=AGENT_AND_GROUP_FALLBACKS)
+    stream = core.completion(model="agent", messages=MESSAGES, stream=True)  # pyright: ignore[reportAttributeAccessIssue]  # endpoint method
+    assert collect_texts_sync(stream) == "B"
+    assert [call.model for call in host.calls] == ["openai/g", "openai/agent-backup"]

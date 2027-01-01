@@ -143,10 +143,24 @@ def _insert_spend_logs(database_url: str, rows: Sequence[tuple[str, str, datetim
         )
 
 
+_VISIBILITY_SQL: Final = """
+    SELECT relpages, relallvisible FROM pg_class WHERE oid = '"LiteLLM_SpendLogs"'::regclass
+"""
+
+
+def _vacuumed_visibility(connection: psycopg.Connection[tuple[object, ...]]) -> tuple[object, ...]:
+    connection.execute('VACUUM (ANALYZE) "LiteLLM_SpendLogs"')
+    return connection.execute(_VISIBILITY_SQL).fetchone() or (0, -1)
+
+
 def _analyze(database_url: str, vacuum: bool) -> None:
     with psycopg.connect(database_url, autocommit=True) as connection:
         if vacuum:
-            connection.execute('VACUUM (ANALYZE) "LiteLLM_SpendLogs"')
+            eventually(
+                lambda: _vacuumed_visibility(connection),
+                lambda pages: pages[0] == pages[1],
+                seconds=60,
+            )
         else:
             connection.execute('ANALYZE "LiteLLM_SpendLogs"')
 

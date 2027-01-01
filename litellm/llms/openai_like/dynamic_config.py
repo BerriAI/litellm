@@ -16,7 +16,7 @@ from pydantic import TypeAdapter, ValidationError
 import litellm
 from litellm._logging import verbose_logger
 from litellm.litellm_core_utils.get_model_cost_map import GetModelCostMap
-from litellm.litellm_core_utils.model_cost_table import FailedLookup, VersionCached
+from litellm.litellm_core_utils.model_cost_table import FailedLookup, VersionCached, published
 from litellm.litellm_core_utils.prompt_templates.common_utils import (
     handle_messages_with_content_list_to_str_conversion,
     handle_messages_with_text_only_content_lists_as_str,
@@ -79,18 +79,66 @@ def _listed_or_not_chat(model: str, provider_slug: str) -> bool | FailedLookup[b
     return row["key"] in GetModelCostMap.loaded_model_cost_map() or row.get("mode") not in _CHAT_MODES
 
 
+def _wildcard_covers(key: str, name: str) -> bool:
+    return "*" in key and re.fullmatch(re.escape(key).replace(r"\*", ".*"), name) is not None
+
+
+def _row_tool_flag(row: object) -> bool | None:
+    match row:
+        case {"supports_function_calling": bool() as flag}:
+            return flag
+        case _:
+            return None
+
+
+@VersionCached
+def _deployment_row_tool_support(model: str, provider_slug: str) -> bool | None:
+    """What a deployment's ``model_info`` says about tools for an unlisted model whose own name has no row: the
+    row of a deployment that names the provider twice (``model: <provider>/<model>`` with ``custom_llm_provider``),
+    else the wildcard row with the longest pattern after its provider prefix (``<provider>/`` or, when the wildcard
+    deployment names the provider twice, ``<provider>/<provider>/``) that covers the model and sets the flag."""
+    bare: Final = model.removeprefix(f"{provider_slug}/")
+    rows: Final = published()
+    doubled_prefix: Final = f"{provider_slug}/{provider_slug}/"
+    doubled: Final = _row_tool_flag(rows.get(f"{doubled_prefix}{bare}"))
+    if doubled is not None:
+        return doubled
+    flags: Final = {
+        (pattern, key): flag
+        for key in tuple(rows)
+        if key.startswith(f"{provider_slug}/")
+        and _wildcard_covers(
+            pattern := key.removeprefix(doubled_prefix if key.startswith(doubled_prefix) else f"{provider_slug}/"),
+            bare,
+        )
+        and (flag := _row_tool_flag(rows.get(key))) is not None
+    }
+    return flags[max(flags, key=lambda entry: (len(entry[0]), entry[1]))] if flags else None
+
+
+def _unlisted_chat_model_takes_tools(model: str, provider_slug: str) -> bool:
+    return _deployment_row_tool_support(model, provider_slug) is not False
+
+
 def provider_info_for_model(model: str, provider: SimpleProviderConfig) -> ProviderSpecificModelInfo:
     declared: Final = provider.provider_info.get("supports_function_calling")
     if declared is not None or _listed_or_not_chat(model, provider.slug):
         return provider.provider_info
-    return {**provider.provider_info, "supports_function_calling": True}
+    return {
+        **provider.provider_info,
+        "supports_function_calling": _unlisted_chat_model_takes_tools(model, provider.slug),
+    }
 
 
 def unlisted_chat_model_tool_info(model: str, provider: str | None) -> ProviderSpecificModelInfo | None:
     json_provider: Final = JSONProviderRegistry.get(provider) if provider else None
     if json_provider is None or _listed_or_not_chat(model, json_provider.slug):
         return None
-    return {"supports_function_calling": json_provider.provider_info.get("supports_function_calling", True)}
+    return {
+        "supports_function_calling": json_provider.provider_info.get(
+            "supports_function_calling", _unlisted_chat_model_takes_tools(model, json_provider.slug)
+        )
+    }
 
 
 def _flattened_messages(

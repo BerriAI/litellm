@@ -3052,6 +3052,34 @@ def test_a_foundry_deployment_named_after_a_gpt_5_model_takes_reasoning_effort_b
     )
 
 
+@pytest.mark.parametrize("base_model", ["gpt-5.4", "azure_ai/gpt-5.4", "gpt-5.5"])
+@pytest.mark.parametrize(
+    "sampling_params",
+    [MappingProxyType({"top_p": 0.5}), MappingProxyType({"logprobs": True, "top_logprobs": 2})],
+)
+def test_a_gpt_5_named_custom_foundry_deployment_accepts_the_sampling_params_its_gpt_5_base_model_offers(
+    local_model_cost_map: None, base_model: str, sampling_params: MappingProxyType[str, object]
+) -> None:
+    without_sampling: Final = _foundry_outcome("gpt-5.4-prod", base_model, MappingProxyType({"max_tokens": 50}), False)
+
+    assert isinstance(without_sampling, dict)
+    assert (
+        _foundry_outcome(
+            "gpt-5.4-prod", base_model, MappingProxyType({"max_tokens": 50, **sampling_params}), False
+        )
+        == without_sampling
+    )
+
+
+@pytest.mark.parametrize(("model", "base_model"), [("gpt-5.4-prod", None), ("gpt-5.4-prod", "gpt-4o")])
+def test_a_gpt_5_named_custom_foundry_deployment_refuses_top_p_no_gpt_5_base_model_offers(
+    local_model_cost_map: None, model: str, base_model: str | None
+) -> None:
+    refusal: Final = _foundry_outcome(model, base_model, MappingProxyType({"top_p": 0.5}), False)
+
+    assert isinstance(refusal, str) and "top_p" in refusal
+
+
 _KNOWN_NAME_WITH_GPT_5_BASE_MODEL: Final = (
     ("gpt-5.5", "openai/gpt-5.5"),
     ("gpt-5.5", "azure/gpt-5.5"),

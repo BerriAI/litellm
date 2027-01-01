@@ -499,6 +499,10 @@ class AnthropicMessagesStreamingResponse:
     def has_buffered_provider_output(self) -> bool:
         return getattr(self.completion_stream, "has_buffered_provider_output", False) is True
 
+    @property
+    def holds_back_server_fulfilled_tools(self) -> bool:
+        return getattr(self.completion_stream, "holds_back_server_fulfilled_tools", False) is True
+
     def __aiter__(self) -> "AnthropicMessagesStreamingResponse":
         return self
 
@@ -595,6 +599,10 @@ class SafeguardedAnthropicSSEStream:
     @property
     def has_buffered_provider_output(self) -> bool:
         return getattr(self._stream, "has_buffered_provider_output", False) is True
+
+    @property
+    def holds_back_server_fulfilled_tools(self) -> bool:
+        return getattr(self._stream, "holds_back_server_fulfilled_tools", False) is True
 
     def __aiter__(self) -> "SafeguardedAnthropicSSEStream":
         return self

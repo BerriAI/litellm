@@ -13,6 +13,7 @@ config.yaml through to the settings the loop actually reads.
 
 import asyncio
 import json
+import threading
 import time
 from collections.abc import Awaitable, Callable, Iterator, Mapping, Sequence
 from contextlib import suppress
@@ -3144,3 +3145,55 @@ async def test_chat_completion_on_a_provider_not_verified_to_search_through_web_
     )
 
     assert converted is None
+
+
+class _LoggedParamsRecorder(CustomLogger):
+    def __init__(self) -> None:
+        super().__init__()
+        self.logged_params: Final[list[Mapping[str, object]]] = []  # mutable-ok: collects logged calls
+        self.call_logged: Final = threading.Event()
+
+    async def async_log_success_event(
+        self, kwargs: dict[str, object], response_obj: object, start_time: object, end_time: object
+    ) -> None:
+        params: Final = kwargs.get("litellm_params")
+        if isinstance(params, Mapping):
+            self.logged_params.append(params)
+            self.call_logged.set()
+
+
+class TestFollowUpLogsUnderItsOwnRecordId:
+    @pytest.mark.asyncio
+    async def test_the_follow_up_drops_the_callers_log_record_ids_and_keeps_its_trace(
+        self, monkeypatch: pytest.MonkeyPatch, anthropic_messages_upstream: RecordingUpstream
+    ) -> None:
+        """The follow-up logs as its own record, so it keeps the request's trace and identity but none of the log
+        record ids the request was sent with, in its metadata or in a Langfuse request header."""
+        recorder: Final = _LoggedParamsRecorder()
+        monkeypatch.setattr(litellm, "callbacks", [recorder])
+
+        await _run_hooks(
+            BaseLLMHTTPHandler(),
+            _InterceptingCallback(),
+            kwargs={
+                "_agentic_loop_depth": 0,
+                "max_agentic_loops": 3,
+                "litellm_metadata": {"generation_id": "gen-1", "trace_id": "trace-1", "user_api_key_team_id": "team-a"},
+                "proxy_server_request": {
+                    "headers": {"langfuse_generation_id": "gen-header", "langfuse_trace_id": "trace-header"}
+                },
+            },
+        )
+        await GLOBAL_LOGGING_WORKER.flush()
+        assert await asyncio.to_thread(recorder.call_logged.wait, 30)
+
+        assert len(anthropic_messages_upstream.bodies) == 1
+        (followup,) = recorder.logged_params
+        followup_metadata: Final = followup["metadata"]
+        assert isinstance(followup_metadata, Mapping)
+        assert {key: followup_metadata.get(key) for key in ("generation_id", "trace_id", "user_api_key_team_id")} == {
+            "generation_id": None,
+            "trace_id": "trace-1",
+            "user_api_key_team_id": "team-a",
+        }
+        assert followup["proxy_server_request"] == {"headers": {"langfuse_trace_id": "trace-header"}}

@@ -70,6 +70,7 @@ from litellm.litellm_core_utils.hidden_params import (
     get_hidden_params,
     set_extra_attribute,
     set_hidden_param,
+    set_hidden_params,
     stored_attribute,
 )
 from litellm.litellm_core_utils.model_response_utils import (
@@ -1049,6 +1050,7 @@ class CustomStreamWrapper:
         self.is_function_call = self.check_is_function_call(logging_obj=logging_obj)
         self.created: int | None = None
         self._last_returned_hidden_params: dict[str, object] | None = None
+        self._caller_logs_whole_response = False
 
         _cached_logging_provider: Final = self.logging_obj.model_call_details.get("custom_llm_provider", None)
         self._cached_logging_llm_provider: str | None = _cached_logging_provider
@@ -3597,9 +3599,28 @@ class CustomStreamWrapper:
             await self.aclose()
             await self._log_stream_failure_and_raise(e)
 
+    async def read_to_end(self) -> ModelResponse:
+        """The whole response, or the provider's own error, with the logging and caching left to the caller"""
+        from litellm.exceptions import MidStreamFallbackError
+
+        self._caller_logs_whole_response = True
+        try:
+            async for _ in self:
+                pass
+        except MidStreamFallbackError as error:
+            raise error.original_exception or error from error
+        complete: Final = await self._async_build_complete_streaming_response()
+        if not isinstance(complete, ModelResponse):
+            raise self._stream_eof_error()
+        set_hidden_params(complete, {**self._hidden_params, **(get_hidden_params(complete) or {})})
+        return complete
+
     async def _finalize_completed_stream(self, cache_hit: bool) -> "ModelResponseStream":
         from litellm.responses.streaming_iterator import spawn_logging_task
 
+        if self.sent_last_chunk is True and self._caller_logs_whole_response:
+            await self.aclose()
+            raise StopAsyncIteration
         if self.sent_last_chunk is True:
             complete_streaming_response: Final = await self._async_build_complete_streaming_response()
             response: Final = self._new_usage_chunk()
@@ -3707,9 +3728,10 @@ class CustomStreamWrapper:
             else:
                 self._record_partial_usage_for_failure()
         finally:
-            self._failure_logging = asyncio.create_task(
-                self.logging_obj.dispatch_attempt_failure_handlers(e, traceback_exception)
-            )
+            if not self._caller_logs_whole_response:
+                self._failure_logging = asyncio.create_task(
+                    self.logging_obj.dispatch_attempt_failure_handlers(e, traceback_exception)
+                )
 
     @property
     def has_dispatched_failure_logging(self) -> bool:

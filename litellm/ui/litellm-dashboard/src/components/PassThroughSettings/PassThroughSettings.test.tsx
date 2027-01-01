@@ -11,7 +11,7 @@ vi.mock("../networking", () => ({
   deletePassThroughEndpointsCall: vi.fn(),
 }));
 
-vi.mock("../add_pass_through", () => ({
+vi.mock("../AddPassThroughEndpoint", () => ({
   default: () => <div data-testid="add-pass-through" />,
 }));
 

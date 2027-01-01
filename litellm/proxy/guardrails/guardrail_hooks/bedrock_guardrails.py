@@ -220,6 +220,12 @@ class BedrockContentChunkResult(NamedTuple):
     fragment_group_size: int
 
 
+@dataclass(frozen=True, slots=True)
+class _TextSpan:
+    start: int
+    end: int
+
+
 class ApplyGuardrailMessageSelection(NamedTuple):
     """Messages selected for an apply_guardrail scan + write-back metadata."""
 
@@ -231,6 +237,12 @@ class ApplyGuardrailMessageSelection(NamedTuple):
     scanned_role_subset: bool
     # True when there is nothing to scan (e.g. no user-role message).
     skip_scan: bool = False
+    scanned_span: _TextSpan | None = None
+
+
+def _joined_strings(texts: Sequence[object]) -> str | None:
+    strings: Final = tuple(text for text in texts if isinstance(text, str))
+    return "".join(strings) if len(strings) == len(texts) else None
 
 
 def _redact_pii_matches(response_json: dict[str, object]) -> dict[str, object]:
@@ -863,6 +875,18 @@ class BedrockGuardrail(CustomGuardrail, BaseAWSLLM):
             return None
         return offset, target_count
 
+    def _locate_message_text_span(
+        self, structured_messages: Sequence[AllMessageValues], target_index: int, texts: Sequence[str]
+    ) -> _TextSpan | None:
+        if len(texts) != 1:
+            return None
+        joined: Final = tuple(_joined_strings(self._message_texts((message,))) for message in structured_messages)
+        message_texts: Final = tuple(text for text in joined if text is not None)
+        if len(message_texts) != len(joined) or "".join(message_texts) != texts[0]:
+            return None
+        start: Final = sum(map(len, message_texts[:target_index]))
+        return _TextSpan(start=start, end=start + len(message_texts[target_index]))
+
     def _select_messages_for_apply_guardrail(
         self,
         texts: Sequence[str],
@@ -932,17 +956,23 @@ class BedrockGuardrail(CustomGuardrail, BaseAWSLLM):
             )
             return ApplyGuardrailMessageSelection(None, None, True, skip_scan=True)
 
+        scanned_slice: Final = self._locate_message_texts_slice(
+            structured_messages=structured_messages,
+            target_index=latest_user_index,
+            texts=texts,
+            speech_styles_in_texts=speech_styles_in_texts,
+        )
         return ApplyGuardrailMessageSelection(
             filtered_messages=[
                 message_with_speech_styles_as_texts(selected_message) if speech_styles_in_texts else selected_message
             ],
-            scanned_slice=self._locate_message_texts_slice(
-                structured_messages=structured_messages,
-                target_index=latest_user_index,
-                texts=texts,
-                speech_styles_in_texts=speech_styles_in_texts,
-            ),
+            scanned_slice=scanned_slice,
             scanned_role_subset=True,
+            scanned_span=(
+                self._locate_message_text_span(structured_messages, latest_user_index, texts)
+                if scanned_slice is None
+                else None
+            ),
         )
 
     def _merge_masked_texts(
@@ -951,6 +981,7 @@ class BedrockGuardrail(CustomGuardrail, BaseAWSLLM):
         texts: list[str],
         scanned_slice: tuple[int, int] | None,
         scanned_role_subset: bool,
+        scanned_span: _TextSpan | None = None,
     ) -> list[str]:
         """
         Reconcile the guardrail's masked output with the flat `texts` list.
@@ -958,6 +989,9 @@ class BedrockGuardrail(CustomGuardrail, BaseAWSLLM):
         - No masked output: keep the originals (guardrail allowed content as-is).
         - A slice was scanned: write masked content back to those positions only,
           keeping the list aligned with the caller's message↔text mappings.
+        - The scanned message is one part of the one text joined from every
+          message, as an image prompt is (scanned_span): write its masked text
+          over that part only.
         - A role-selected subset was scanned but could not be mapped back to
           flat-text positions (scanned_slice is None): keep the originals rather
           than misapply masked content to the wrong message. Guarding on
@@ -974,6 +1008,8 @@ class BedrockGuardrail(CustomGuardrail, BaseAWSLLM):
             for masked_index, masked_text in enumerate(masked_texts[:length]):
                 merged_texts[offset + masked_index] = masked_text
             return merged_texts
+        if scanned_span is not None:
+            return [texts[0][: scanned_span.start] + "".join(masked_texts) + texts[0][scanned_span.end :]]
         if scanned_role_subset:
             verbose_proxy_logger.warning(
                 "Bedrock Guardrail: could not align masked texts with request texts, skipping masking write-back"
@@ -3965,6 +4001,7 @@ class BedrockGuardrail(CustomGuardrail, BaseAWSLLM):
             texts=texts,
             scanned_slice=scanned_slice,
             scanned_role_subset=scanned_role_subset,
+            scanned_span=selection.scanned_span,
         )
 
         verbose_proxy_logger.debug("Bedrock Guardrail: Successfully applied guardrail")

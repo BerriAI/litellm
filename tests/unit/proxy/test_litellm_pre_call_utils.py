@@ -5859,6 +5859,35 @@ def test_add_litellm_metadata_from_request_headers_traceparent_sets_trace_id_onl
     assert "litellm_session_id" not in data
 
 
+@pytest.mark.parametrize(
+    "ignoring, tracestate, trace_id",
+    [
+        pytest.param("true", "litellm-caller=" + "ab" * 16, "ab" * 16, id="called-back-while-ignoring"),
+        pytest.param("true", "vendor=caller, litellm-caller=" + "ab" * 16, "ab" * 16, id="after-another-vendor"),
+        pytest.param("true", "vendor=caller", "4bf92f3577b34da6a3ce929d0e0e4736", id="no-caller-named"),
+        pytest.param("true", "litellm-caller=nope", "4bf92f3577b34da6a3ce929d0e0e4736", id="malformed"),
+        pytest.param("false", "litellm-caller=" + "ab" * 16, "4bf92f3577b34da6a3ce929d0e0e4736", id="propagating"),
+    ],
+)
+def test_a_call_back_carrying_the_callers_trace_in_tracestate_keeps_that_trace_only_while_ignoring_propagation(
+    monkeypatch: pytest.MonkeyPatch, ignoring: str, tracestate: str, trace_id: str
+):
+    from litellm.integrations.otel.model.config import is_otel_v2_enabled
+
+    monkeypatch.setenv("LITELLM_OTEL_V2", "true")
+    monkeypatch.setenv("OTEL_IGNORE_CONTEXT_PROPAGATION", ignoring)
+    is_otel_v2_enabled.cache_clear()
+    headers = {"traceparent": "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01", "tracestate": tracestate}
+    data = {"metadata": {}}
+    try:
+        LiteLLMProxyRequestSetup.add_litellm_metadata_from_request_headers(
+            headers=headers, data=data, _metadata_variable_name="metadata"
+        )
+    finally:
+        is_otel_v2_enabled.cache_clear()
+    assert (data["litellm_trace_id"], data["metadata"]["trace_id"]) == (trace_id, trace_id)
+
+
 def test_add_litellm_metadata_from_request_headers_baggage_sets_session_id_only():
     """A bare baggage header (no litellm-specific headers) sets litellm_session_id
     from its session.id entry and leaves litellm_trace_id unset."""

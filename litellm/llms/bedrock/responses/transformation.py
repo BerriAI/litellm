@@ -549,6 +549,9 @@ class BedrockOpenAIResponsesConfig(BaseAWSLLM, OpenAIResponsesAPIConfig):
         )
         return {**headers, **signed.headers}
 
+    def tools_sent_to_provider(self, tools: Sequence[object]) -> Sequence[object]:
+        return drop_unsupported_tools(tools, BEDROCK_RUNTIME_SUPPORTED_RESPONSE_TOOL_TYPES)[0]
+
     def map_openai_params(
         self,
         response_api_optional_params: ResponsesAPIOptionalRequestParams,

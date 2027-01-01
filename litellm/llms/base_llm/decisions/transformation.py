@@ -757,6 +757,7 @@ class BaseDecisionsConfig(ABC):
     openai_evidence_fields: frozenset[str] = frozenset()
     provider_request_fields: tuple[str, ...] = ()
     confidence_optional: bool = False
+    asks_next_hop_about_drop_params: bool = False
     health_check_questions: Mapping[str, Mapping[str, object]] = MappingProxyType(
         {"reachable": MappingProxyType({"type": "noul", "instructions": "Is the service reachable?"})}
     )
@@ -815,6 +816,31 @@ class BaseDecisionsConfig(ABC):
         self, api_key: str | None, api_base: str, litellm_params: Mapping[str, object]
     ) -> str | None:
         return api_key
+
+    def forwards_global_drop_params(self, api_base: str, timeout: float | httpx.Timeout | None) -> bool:
+        return False
+
+    async def aforwards_global_drop_params(self, api_base: str, timeout: float | httpx.Timeout | None) -> bool:
+        return False
+
+    def server_refuses_drop_params(
+        self, api_base: str, model: str, api_key: str | None, headers: Mapping[str, str]
+    ) -> bool:
+        return False
+
+    def refuses_global_drop_params(self, api_base: str, model: str, api_key: str | None) -> bool:
+        return False
+
+    def remember_server_drop_params_refusal(
+        self, api_base: str, model: str, api_key: str | None, headers: Mapping[str, str], error: Exception
+    ) -> None:
+        return
+
+    def remember_global_drop_params_refusal(self, api_base: str, model: str, api_key: str | None) -> None:
+        return
+
+    def refused_drop_params(self, error: Exception) -> bool:
+        return False
 
     @staticmethod
     def _first_secret(names: tuple[str, ...]) -> str | None:

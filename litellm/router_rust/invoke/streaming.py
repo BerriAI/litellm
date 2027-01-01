@@ -204,6 +204,8 @@ class StreamAttempt:
     caller_key_origin: str | None = None
     # The sync call's total_timeout, which still decides whether a fallback starts after the call has returned.
     total_deadline: TotalDeadline | None = None
+    # Made for an attempt on a ``litellm_agent/`` deployment, whose own stream recovers in its place.
+    behind_an_agent: bool = False
     outcome_reported: bool = False
     # A text-completion stream's provider error before its first chunk counts nothing, as it does when
     # the client reads that chunk, so only the router's own first-output expiry is held against it.
@@ -1771,6 +1773,8 @@ def wrap_chat_stream(  # noqa: C901  # one function per Python wrapper it ports
             with anyio.CancelScope(shield=True):
                 await close_model_response()
                 slot.close()
+            if attempt.behind_an_agent:
+                raise e
             committed: Final = bool(
                 not e.is_pre_first_chunk
                 and (e.generated_content or _stream_chunks_have_generated_content(model_response.chunks))
@@ -1870,6 +1874,8 @@ def wrap_chat_stream_sync(
                 if _is_context_window(stream_error)
                 else cast("MidStreamFallbackError", stream_error)  # cast-ok: not a context window error
             )
+            if attempt.behind_an_agent:
+                raise e
             if attempt.request.get("disable_fallbacks") is True or (
                 not e.is_pre_first_chunk
                 and (e.generated_content or _stream_chunks_have_generated_content(model_response.chunks))
@@ -2257,6 +2263,12 @@ def _anthropic_stream_error_is_gateway_verdict(chunk: object) -> bool:
     return is_server_fulfilled_tool_leak_error(chunk)
 
 
+def _holds_back_server_fulfilled_tools(source_iterator: object) -> bool:
+    """Whether the stream runs tools LiteLLM fulfils itself (web search interception), so a refusal is delivered
+    as is: a fallback would rerun the tools the loop already ran."""
+    return getattr(source_iterator, "holds_back_server_fulfilled_tools", False) is True
+
+
 def _anthropic_stream_should_decline_fallback(has_generated_content: bool, error: MidStreamFallbackError) -> bool:
     return has_generated_content or not error.is_pre_first_chunk
 
@@ -2400,6 +2412,7 @@ def wrap_anthropic_stream(
 
     source_iterator: Final = response
     replays_a_finished_agentic_turn: Final = isinstance(source_iterator, FakeAnthropicMessagesStreamIterator)
+    runs_an_agentic_loop: Final = replays_a_finished_agentic_turn or _holds_back_server_fulfilled_tools(source_iterator)
     model: Final = attempt.group
     usage: Final = _AnthropicStreamUsage()
     attempt.take_outcome()
@@ -2460,7 +2473,7 @@ def wrap_anthropic_stream(
                 )
                 if (
                     refusal_stop_details is not None
-                    and not replays_a_finished_agentic_turn
+                    and not runs_an_agentic_loop
                     and attempt.refusal_fallback_available()
                 ):
                     refusal_error = safeguard_refusal_error(model=model, stop_details=refusal_stop_details)
