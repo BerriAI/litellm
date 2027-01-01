@@ -2005,7 +2005,7 @@ async def test_a_guardrail_that_masks_message_content_turns_a_paused_answer_into
     assert message.content == "Mail [MASKED]."
     assert message.reasoning_content == "The user wants"
     assert [(call.id, call.function.name, call.function.arguments) for call in message.tool_calls] == [
-        ("toolu_1", "send_mail", '{"to": "bo')
+        ("toolu_1", "send_mail", '{"to": "bo"}')
     ]
     assert message.provider_specific_fields == {
         "stop_reason": "max_tokens",
@@ -2128,7 +2128,7 @@ async def test_a_hook_that_rewrites_a_paused_responses_api_answer_sees_and_retur
         "incomplete",
         "toolu_1",
         "send_mail",
-        '{"to": "bo',
+        '{"to": "bo"}',
     )
     assert answer.provider_specific_fields == {
         "stop_details": {"type": "max_tokens", "resumption": {"type": "unavailable"}}

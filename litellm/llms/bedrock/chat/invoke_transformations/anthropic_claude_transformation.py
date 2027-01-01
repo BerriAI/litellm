@@ -27,6 +27,7 @@ from litellm.llms.anthropic.common_utils import (
     carried_thinking_keys,
     replays_tool_search,
     requests_resumption,
+    without_unallowed_resumption_fields,
 )
 from litellm.llms.bedrock.chat.invoke_transformations.base_invoke_transformation import (
     AmazonInvokeConfig,
@@ -393,7 +394,7 @@ class AmazonAnthropicClaudeConfig(AmazonInvokeConfig, AnthropicConfig):
     ) -> Mapping[str, object]:
         if serves_resumption or not drops_unsupported_params(litellm_params.get("drop_params")):
             return request
-        return {key: value for key, value in request.items() if key not in ("resumption", "server_timeout_minutes")}
+        return without_unallowed_resumption_fields(request, litellm_params)
 
     @staticmethod
     def _with_cache_ttl_opt_out(

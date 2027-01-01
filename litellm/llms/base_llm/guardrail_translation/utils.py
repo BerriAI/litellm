@@ -351,10 +351,22 @@ def _str_or_empty(value: object) -> str:
     return value if isinstance(value, str) else ""
 
 
+_PARTIAL_TOOL_INPUT: Final = TypeAdapter(dict[str, object])
+
+
+def _partial_tool_input(block: Mapping[object, object]) -> Mapping[str, object]:
+    try:
+        return _PARTIAL_TOOL_INPUT.validate_json(
+            _str_or_empty(block.get("partial_json")), experimental_allow_partial="trailing-strings"
+        )
+    except ValidationError:
+        return {}
+
+
 def _cut_off_tool_call(block: Mapping[object, object], as_object: bool) -> object:
     call_id: Final = _str_or_empty(block.get("tool_use_id")) or None
     name: Final = _str_or_empty(block.get("name"))
-    arguments: Final = _str_or_empty(block.get("partial_json"))
+    arguments: Final = json.dumps(_partial_tool_input(block))
     if as_object:
         return ChatCompletionMessageToolCall(
             function=Function(name=name, arguments=arguments), id=call_id, type="function"
@@ -396,7 +408,7 @@ def _cut_off_function_call(block: Mapping[object, object]) -> ResponseFunctionTo
     return ResponseFunctionToolCall(
         type="function_call",
         name=_str_or_empty(block.get("name")),
-        arguments=_str_or_empty(block.get("partial_json")),
+        arguments=json.dumps(_partial_tool_input(block)),
         call_id=call_id,
         id=openai_shaped_tool_call_item_id("function_call", call_id),
         status="incomplete",
@@ -420,18 +432,6 @@ def _response_with_cut_off_blocks(holder: object, fields: Mapping[object, object
         return {}
     added: Final = tuple(_cut_off_output_items(fields))
     return {"output": list(chain(stream_item_items(holder, "output"), added))} if added else {}
-
-
-_PARTIAL_TOOL_INPUT: Final = TypeAdapter(dict[str, object])
-
-
-def _partial_tool_input(block: Mapping[object, object]) -> Mapping[str, object]:
-    try:
-        return _PARTIAL_TOOL_INPUT.validate_json(
-            _str_or_empty(block.get("partial_json")), experimental_allow_partial="trailing-strings"
-        )
-    except ValidationError:
-        return {}
 
 
 def _cut_off_tool_use_block(block_type: str, block: Mapping[object, object]) -> Mapping[str, object]:

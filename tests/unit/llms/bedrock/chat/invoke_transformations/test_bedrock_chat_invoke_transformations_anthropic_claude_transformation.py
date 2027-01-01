@@ -1361,8 +1361,21 @@ def test_bedrock_chat_invoke_sends_the_resumption_beta_for_fields_passed_in_extr
         ("us.anthropic.claude-sonnet-5-6", {}, True),
         ("us-gov.anthropic.claude-sonnet-4-5-20250929-v1:0", {"drop_params": True}, False),
         ("us.anthropic.claude-haiku-5-5", {"drop_params": True}, True),
+        ("us.anthropic.claude-sonnet-5-6", {"drop_params": True, "allowed_openai_params": ["resumption"]}, True),
+        (
+            "us-gov.anthropic.claude-sonnet-4-5-20250929-v1:0",
+            {"drop_params": True, "allowed_openai_params": ["resumption"]},
+            True,
+        ),
     ),
-    ids=("unserved_drop_params", "unserved_sent_as_is", "govcloud_drop_params", "served"),
+    ids=(
+        "unserved_drop_params",
+        "unserved_sent_as_is",
+        "govcloud_drop_params",
+        "served",
+        "unserved_allowed_under_drop_params",
+        "govcloud_allowed_under_drop_params",
+    ),
 )
 def test_bedrock_chat_invoke_drops_unserved_resumption_fields_only_under_drop_params(
     local_model_cost_map, local_beta_headers_config, model: str, litellm_params: dict[str, object], kept: bool

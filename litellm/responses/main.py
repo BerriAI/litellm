@@ -878,11 +878,15 @@ def _raise_untranslatable_responses_fields(
 ) -> NoReturn:
     fields: Final = list(failure.fields)
     allowable: Final = [field for field in fields if field not in _RESUMPTION_FIELDS_THE_BRIDGED_REPLY_LOSES]
-    hint: Final = (
+    hints: Final = (
         f"If you want to use these params dynamically send allowed_openai_params={allowable} in your request."
         if allowable
-        else "To resume a Claude answer, send the request to /v1/messages or /v1/chat/completions."
+        else "",
+        "To resume a Claude answer, send the request to /v1/messages or /v1/chat/completions."
+        if len(allowable) < len(fields)
+        else "",
     )
+    hint: Final = " ".join(part for part in hints if part)
     raise UnsupportedParamsError(
         status_code=400,
         model=model,
@@ -899,13 +903,15 @@ def _raise_untranslatable_responses_fields(
 def _bridges_to_claude_messages(model: str, custom_llm_provider: str | None) -> bool:
     """A bridged call whose chat route speaks Anthropic Messages acts on ``resumption``, but the Responses
     API has no field for its token or cut-off text, and resuming through the bridge is unproven. Other
-    routes keep passing unknown fields on as before."""
+    routes, Databricks' OpenAI-style chat included, keep passing unknown fields on as before."""
     from litellm.llms.anthropic.chat.transformation import AnthropicConfig
+    from litellm.llms.openai_like.chat.transformation import OpenAILikeChatConfig
 
     provider: Final = next((member for member in litellm.LlmProviders if member.value == custom_llm_provider), None)
     if provider is None:
         return False
-    return isinstance(ProviderConfigManager.get_provider_chat_config(model=model, provider=provider), AnthropicConfig)
+    chat_config: Final = ProviderConfigManager.get_provider_chat_config(model=model, provider=provider)
+    return isinstance(chat_config, AnthropicConfig) and not isinstance(chat_config, OpenAILikeChatConfig)
 
 
 def _client_sends_resumption_beta(kwargs: Mapping[str, object], extra_headers: Mapping[str, object] | None) -> bool:

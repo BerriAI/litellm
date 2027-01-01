@@ -326,7 +326,7 @@ def _bedrock_claude_rows_reported_serving_resumption() -> frozenset[str]:
         key
         for key, row in litellm.model_cost.items()
         if "claude" in key
-        and row.get("litellm_provider") in ("bedrock", "bedrock_converse")
+        and row.get("litellm_provider") in ("bedrock", "bedrock_converse", "bedrock_mantle")
         and litellm.get_model_info(model=key, custom_llm_provider=row["litellm_provider"]).get(
             "bedrock_supports_resumption"
         )
@@ -349,7 +349,22 @@ def test_bedrock_resumption_flag_leaves_out_the_rows_anthropic_excludes(local_mo
         "eu.anthropic.claude-sonnet-4-5-20250929-v1:0",
         "anthropic.claude-opus-5-5",
         "bedrock/mantle/anthropic.claude-mythos-5",
+        "bedrock_mantle/anthropic.claude-mythos-5",
     } <= flagged
+
+
+def test_bedrock_resumption_flag_gives_both_mantle_spellings_the_same_answer(local_model_cost_map: None) -> None:
+    flagged: Final = _bedrock_claude_rows_reported_serving_resumption()
+    mantle_models: Final = frozenset(
+        key.removeprefix("bedrock/mantle/")
+        for key in litellm.model_cost
+        if key.startswith("bedrock/mantle/") and f"bedrock_mantle/{key.removeprefix('bedrock/mantle/')}" in litellm.model_cost
+    )
+
+    assert mantle_models
+    assert {model for model in mantle_models if f"bedrock/mantle/{model}" in flagged} == {
+        model for model in mantle_models if f"bedrock_mantle/{model}" in flagged
+    }
 
 
 @pytest.mark.parametrize(

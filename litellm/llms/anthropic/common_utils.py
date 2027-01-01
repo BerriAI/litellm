@@ -36,6 +36,7 @@ from litellm.constants import (
 )
 from litellm.exceptions import UnsupportedParamsError
 from litellm.litellm_core_utils.core_helpers import (
+    allowed_openai_param_names,
     as_object_list,
     as_str_mapping,
     attribute_or_none,
@@ -518,6 +519,15 @@ def requests_resumption(optional_params: Mapping[str, object]) -> bool:
         source.get("resumption") is not None or source.get("server_timeout_minutes") is not None
         for source in _resumption_sources(optional_params)
     )
+
+
+def without_unallowed_resumption_fields(
+    request: Mapping[str, object], litellm_params: Mapping[str, object]
+) -> Mapping[str, object]:
+    dropped: Final = RESUMPTION_FIELDS.difference(
+        allowed_openai_param_names(litellm_params.get("allowed_openai_params"))
+    )
+    return {key: value for key, value in request.items() if key not in dropped}
 
 
 def resumes_a_paused_answer(optional_params: Mapping[str, object]) -> bool:

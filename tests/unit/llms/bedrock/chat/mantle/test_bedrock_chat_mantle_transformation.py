@@ -642,6 +642,24 @@ def test_mantle_claude_completion_on_govcloud_adds_no_resumption_beta_and_drops_
     assert not {"resumption", "server_timeout_minutes"} & set(json.loads(dropped.content))
 
 
+def test_mantle_claude_completion_on_govcloud_sends_the_resumption_fields_allowed_openai_params_lists(
+    local_beta_headers_config: None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    sent: Final = _mantle_resumption_request(
+        "bedrock_mantle/us-gov-west-1/anthropic.claude-scripted-9",
+        monkeypatch,
+        {},
+        resumption={"type": "enabled"},
+        server_timeout_minutes=15,
+        drop_params=True,
+        allowed_openai_params=["resumption"],
+    )
+
+    body: Final = json.loads(sent.content)
+    assert body["resumption"] == {"type": "enabled"}
+    assert "server_timeout_minutes" not in body
+
+
 @pytest.mark.parametrize("model", MANTLE_CLAUDE_ROUTES)
 def test_mantle_claude_completion_outside_govcloud_keeps_the_resumption_beta_and_fields_under_drop_params(
     local_beta_headers_config: None, monkeypatch: pytest.MonkeyPatch, model: str

@@ -2618,8 +2618,21 @@ async def test_bridged_responses_refuse_resumption_listed_in_allowed_openai_para
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("model", "api_base", "chat_url"),
+    (
+        ("deepseek/deepseek-chat", "https://deepseek.test/v1", "https://deepseek.test/v1/chat/completions"),
+        (
+            "databricks/databricks-meta-llama-3-3-70b-instruct",
+            "https://dbx.test/serving-endpoints",
+            "https://dbx.test/serving-endpoints/chat/completions",
+        ),
+    ),
+    ids=("deepseek", "databricks_llama"),
+)
+@pytest.mark.parametrize("drop_params", (False, True), ids=("drop_params_off", "drop_params_on"))
 async def test_bridged_responses_pass_resumption_fields_on_to_a_route_that_does_not_speak_claude_messages(
-    monkeypatch: pytest.MonkeyPatch,
+    monkeypatch: pytest.MonkeyPatch, model: str, api_base: str, chat_url: str, drop_params: bool
 ) -> None:
     monkeypatch.setattr(litellm, "drop_params", False)
     monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
@@ -2627,26 +2640,48 @@ async def test_bridged_responses_pass_resumption_fields_on_to_a_route_that_does_
         "id": "chatcmpl-1",
         "object": "chat.completion",
         "created": 1,
-        "model": "deepseek-chat",
+        "model": model.split("/", 1)[1],
         "choices": [{"index": 0, "message": {"role": "assistant", "content": "ok"}, "finish_reason": "stop"}],
         "usage": {"prompt_tokens": 3, "completion_tokens": 1, "total_tokens": 4},
     }
 
     with respx.mock(assert_all_called=True) as router:
-        deepseek: Final = router.post("https://deepseek.test/v1/chat/completions").mock(
-            return_value=httpx.Response(200, json=reply)
-        )
+        upstream: Final = router.post(chat_url).mock(return_value=httpx.Response(200, json=reply))
         response: Final = await litellm.aresponses(
-            model="deepseek/deepseek-chat",
+            model=model,
             input="Reply with ok",
             api_key="test-key",
-            api_base="https://deepseek.test/v1",
+            api_base=api_base,
             num_retries=0,
+            drop_params=drop_params,
             resumption={"type": "enabled"},
         )
 
     assert response.status == "completed"
-    assert json.loads(deepseek.calls.last.request.content)["resumption"] == {"type": "enabled"}
+    assert json.loads(upstream.calls.last.request.content)["resumption"] == {"type": "enabled"}
+
+
+@pytest.mark.asyncio
+async def test_bridged_responses_refusal_of_resumption_and_another_field_names_both_ways_forward(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(litellm, "drop_params", False)
+    anthropic: Final = _RecordingRawAnthropicMessages()
+
+    with pytest.raises(litellm.UnsupportedParamsError, match="resumption") as refused:
+        await litellm.aresponses(
+            model=_MODEL,
+            input="Write a long story.",
+            api_key="<API_KEY>",
+            num_retries=0,
+            client=AsyncHTTPHandler(transport=httpx.MockTransport(anthropic)),
+            resumption={"type": "enabled"},
+            max_tool_calls=3,
+        )
+
+    assert anthropic.body == ""
+    assert "allowed_openai_params=['max_tool_calls']" in str(refused.value)
+    assert "/v1/messages or /v1/chat/completions" in str(refused.value)
 
 
 @pytest.mark.asyncio

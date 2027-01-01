@@ -13,7 +13,11 @@ from typing import TYPE_CHECKING, Any, Final
 from litellm.litellm_core_utils.core_helpers import drops_unsupported_params
 from litellm.litellm_core_utils.prompt_templates.image_handling import async_inline_remote_media
 from litellm.llms.anthropic.chat.transformation import AnthropicConfig, JsonModeRequest
-from litellm.llms.anthropic.common_utils import RESUMPTION_FIELDS, requests_resumption
+from litellm.llms.anthropic.common_utils import (
+    RESUMPTION_FIELDS,
+    requests_resumption,
+    without_unallowed_resumption_fields,
+)
 from litellm.llms.bedrock.chat.invoke_transformations.anthropic_claude_transformation import (
     AmazonAnthropicClaudeConfig,
 )
@@ -211,7 +215,7 @@ class AmazonMantleConfig(AmazonAnthropicClaudeConfig):
             or self._serves_mantle_resumption(model, params)
         ):
             return dict(request)
-        return {key: value for key, value in request.items() if key not in RESUMPTION_FIELDS}
+        return dict(without_unallowed_resumption_fields(request, params))
 
     def _serves_mantle_resumption(self, model: str, params: Mapping[str, object]) -> bool:
         api_base: Final = params.get("api_base")
