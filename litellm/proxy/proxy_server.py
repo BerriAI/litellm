@@ -125,6 +125,7 @@ from litellm.litellm_core_utils.prompt_templates.chat_template_tools import (
     ChatTemplateToolSection,
     chat_template_tool_choice_tokens,
     chat_template_tool_section,
+    has_host_tool_template,
     served_by_xai,
 )
 from litellm.litellm_core_utils.routing_common_utils import (
@@ -220,6 +221,10 @@ from litellm.proxy.common_utils.token_count_settings import (
     cost_map_entry,
     custom_tokenizer_not_loaded,
     resolve_token_count_settings,
+)
+from litellm.proxy.common_utils.token_count_strict_tools import (
+    azure_responses_billed_tool,
+    perplexity_responses_billed_tool,
 )
 from litellm.proxy.common_utils.token_count_thinking import (
     THINKING_SWITCHES,
@@ -17818,12 +17823,38 @@ def _serves_native_responses(
 
 
 _AZURE_PROVIDERS: Final = frozenset((litellm.LlmProviders.AZURE.value, litellm.LlmProviders.AZURE_AI.value))
-
-
-def _with_strict_by_default(tools: Sequence[Mapping[str, object]]) -> tuple[Mapping[str, object], ...]:
-    return tuple(
-        {**tool, "strict": True} if tool.get("type") == "function" and "strict" not in tool else tool for tool in tools
+_PERPLEXITY: Final = litellm.LlmProviders.PERPLEXITY.value
+_RESPONSES_HOST_BILLED_TOOL: Final[Mapping[str, Callable[[Mapping[str, object]], Mapping[str, object]]]] = (
+    MappingProxyType(
+        {
+            **dict.fromkeys(_AZURE_PROVIDERS, azure_responses_billed_tool),
+            _PERPLEXITY: perplexity_responses_billed_tool,
+        }
     )
+)
+
+
+def _host_tool_template_model(provider: str | None, model: str) -> str | None:
+    qualified: Final = None if provider is None or model.startswith(f"{provider}/") else f"{provider}/{model}"
+    return qualified if qualified is not None and has_host_tool_template(qualified) else None
+
+
+def _host_billed_tool(
+    tool_section: ChatTemplateToolSection | None,
+    provider: str | None,
+    responses_request: Mapping[str, object] | None,
+    native_responses: bool,
+    route: Target | None,
+    ends_in_responses: Callable[[], bool],
+) -> Callable[[Mapping[str, object]], Mapping[str, object]] | None:
+    if tool_section is None or not tool_section.renders_strict_only_when_true or provider is None:
+        return None
+    if responses_request is not None:
+        return _RESPONSES_HOST_BILLED_TOOL.get(provider) if native_responses else None
+    bridged_to_perplexity_responses: Final = (
+        provider == _PERPLEXITY and route == Target.CHAT_COMPLETIONS and ends_in_responses()
+    )
+    return perplexity_responses_billed_tool if bridged_to_perplexity_responses else None
 
 
 def _system_message(system: object) -> ChatCompletionSystemMessage | None:
@@ -18554,18 +18585,11 @@ async def _count_request_tokens(
     provider_carries_tools: Final = sends_function_tools(count_tools if counted_chat is None else counted_chat.tools)
     openai_model: Final = deployment_openai_model(deployment_view)
     template_model: Final = openai_model or xai_model or _deployment_base_model(deployment_view) or model_to_use
-    tool_section: Final = chat_template_tool_section(template_model)
-    strict_by_default: Final = (
-        native_responses
-        and _deployment_provider(deployment_view, request.model, responses_request) in _AZURE_PROVIDERS
-        and tool_section is not None
-        and tool_section.renders_strict_only_when_true
+    tool_template_model: Final = (
+        _host_tool_template_model(_deployment_provider(deployment_view, request.model, responses_request), model_to_use)
+        or template_model
     )
-    request_tools: Final = (
-        None
-        if count_tools is None
-        else list(_with_strict_by_default(count_tools) if strict_by_default else count_tools)
-    )
+    tool_section: Final = chat_template_tool_section(tool_template_model)
     host_tool_choice: Final = None if "tool_choice" in dropped_tools else request.tool_choice
     sent_tool_choice: Final = (
         host_tool_choice
@@ -18591,6 +18615,34 @@ async def _count_request_tokens(
     )
     forwarded_count_options: Final = _count_options_with_defaults(
         count_options, deployment_defaults, count_litellm_params.get("additional_drop_params")
+    )
+    ends_in_responses: Final = partial(
+        chat_ends_in_responses,
+        messages_format,
+        _chat_request_params(deployment_view, request.model, count_litellm_params),
+        count_tools,
+        chat_params,
+        forwarded_count_options,
+        output_format,
+    )
+    host_billed_tool: Final = _host_billed_tool(
+        tool_section,
+        _deployment_provider(deployment_view, request.model, responses_request),
+        responses_request,
+        native_responses,
+        route if messages_format == "anthropic" else Target.CHAT_COMPLETIONS,
+        ends_in_responses,
+    )
+    request_tools: Final = (
+        None
+        if count_tools is None
+        else list(count_tools)
+        if host_billed_tool is None
+        else list(map(host_billed_tool, count_tools))
+    )
+    host_renders_tools: Final = host_billed_tool is not None
+    host_template_renders_tools: Final = host_renders_tools or (
+        tool_section is not None and tool_section.rendered_by_host
     )
     provider_messages: Final = (
         [dict(message) for message in counted_chat.messages]
@@ -18673,6 +18725,7 @@ async def _count_request_tokens(
                     carries_tools=counted_carries_tools,
                     responses_api=native_responses,
                     thinking=await counted_thinking(),
+                    host_renders_tools=host_renders_tools,
                 )
                 + (chat_template_tool_choice_count(template_model, sent_tool_choice) if counted_carries_tools else 0)
                 + settings.turn_framing.tokens(provider_messages)
@@ -18738,15 +18791,7 @@ async def _count_request_tokens(
             request.model,
             count_litellm_params,
             local_system,
-            partial(
-                chat_ends_in_responses,
-                messages_format,
-                _chat_request_params(deployment_view, request.model, count_litellm_params),
-                count_tools,
-                chat_params,
-                forwarded_count_options,
-                output_format,
-            ),
+            ends_in_responses,
         )
         if responses_request is None
         else (local_system, _responses_sent_instructions(deployment_view, request.model, responses_request))
@@ -18779,6 +18824,7 @@ async def _count_request_tokens(
             carries_tools=sends_function_tools(counted_tools),
             responses_api=native_responses,
             thinking=await counted_thinking(),
+            host_renders_tools=host_template_renders_tools,
         )
         + settings.turn_framing.tokens(counted_messages)
     )
@@ -18807,7 +18853,7 @@ async def _count_request_tokens(
         )
     estimate: Final = await _local_token_estimate(
         model=openai_model or await _tokenizer_model(model_to_use, _tokenizer_base_model(deployment_view)),
-        template_model=template_model,
+        template_model=tool_template_model,
         prompt=prompt if counted_messages is None else None,
         messages=counted_messages,
         tools=counted_tools,

@@ -6322,6 +6322,7 @@ class TestModelInfoCostMapEchoFilter:
             ("azure_ai/grok-4-1-fast-reasoning", "token_count_responses_tool_framing", 0),
             ("azure_ai/grok-4-1-fast-non-reasoning", "token_count_user_turn_framing", 0),
             ("azure_ai/grok-4-1-fast-non-reasoning", "token_count_tool_call_framing", 0),
+            ("azure_ai/grok-4-1-fast-non-reasoning", "token_count_host_rendered_tool_framing", 0),
             ("baseten/deepseek-ai/DeepSeek-V4.1-Flash", "token_count_thinking_framing", 0),
             ("refuseless/deepseek-v4.1-flash-abliterated", "token_count_non_thinking_framing", 0),
             ("baseten/deepseek-ai/DeepSeek-V4.1-Flash", "token_count_thinking_on_by_default", False),

@@ -150,6 +150,7 @@ _ABSENT: Final = object()
         ("token_count_tool_framing", "tool_framing"),
         ("token_count_responses_framing", "responses_framing"),
         ("token_count_responses_tool_framing", "responses_tool_framing"),
+        ("token_count_host_rendered_tool_framing", "host_rendered_tool_framing"),
     ],
 )
 @pytest.mark.parametrize(
@@ -245,6 +246,47 @@ def test_an_operator_framing_applies_to_every_request_kind_the_cost_map_splits_m
     assert _hidden_prompts(settings) == expected
 
 
+_HOST_RENDERED_COST_MAP: Final = {**_PER_API_COST_MAP, "token_count_host_rendered_tool_framing": 90}
+
+
+@pytest.mark.parametrize(
+    ("carries_tools", "responses_api", "host_renders_tools", "expected"),
+    [
+        (True, False, True, 90),
+        (True, True, True, 90),
+        (False, False, True, 149),
+        (False, True, True, 145),
+        (True, False, False, 300),
+        (True, True, False, 104),
+    ],
+)
+def test_the_host_rendered_tool_framing_stands_in_only_for_tools_the_host_renders(
+    carries_tools: bool, responses_api: bool, host_renders_tools: bool, expected: int
+) -> None:
+    settings: Final = resolve_token_count_settings(
+        configured={}, default=_HOST_RENDERED_COST_MAP, deployment_region=_in_us_west_2
+    )
+
+    assert (
+        settings.hidden_prompt_tokens(
+            carries_tools=carries_tools,
+            responses_api=responses_api,
+            thinking=False,
+            host_renders_tools=host_renders_tools,
+        )
+        == expected
+    )
+
+
+def test_a_row_without_the_host_rendered_tool_framing_keeps_its_tool_framing_when_the_host_renders_the_tools() -> None:
+    settings: Final = resolve_token_count_settings(
+        configured={}, default=_PER_API_COST_MAP, deployment_region=_in_us_west_2
+    )
+
+    assert settings.hidden_prompt_tokens(carries_tools=True, responses_api=False, thinking=False, host_renders_tools=True) == 300
+    assert settings.hidden_prompt_tokens(carries_tools=True, responses_api=True, thinking=False, host_renders_tools=True) == 104
+
+
 @pytest.mark.parametrize(
     ("configured", "default", "expected"),
     [
@@ -302,6 +344,30 @@ _THINKING_COST_MAP: Final = {
     "token_count_thinking_framing": 23,
     "token_count_thinking_on_by_default": True,
 }
+
+
+@pytest.mark.parametrize(
+    ("configured", "expected"),
+    [
+        ({}, (90, 90)),
+        ({"token_count_host_rendered_tool_framing": 70}, (70, 70)),
+        ({"token_count_framing": 500}, (500, 500)),
+        ({"token_count_tool_framing": 250}, (250, 250)),
+        ({"token_count_responses_framing": 120}, (300, 120)),
+        ({"token_count_responses_tool_framing": 80}, (300, 80)),
+    ],
+)
+def test_an_operator_framing_key_sets_aside_the_cost_map_host_rendered_tool_framing(
+    configured: dict[str, object], expected: tuple[int, int]
+) -> None:
+    settings: Final = resolve_token_count_settings(
+        configured=configured, default=_HOST_RENDERED_COST_MAP, deployment_region=_in_us_west_2
+    )
+
+    assert (
+        settings.hidden_prompt_tokens(carries_tools=True, responses_api=False, thinking=False, host_renders_tools=True),
+        settings.hidden_prompt_tokens(carries_tools=True, responses_api=True, thinking=False, host_renders_tools=True),
+    ) == expected
 
 
 @pytest.mark.parametrize(

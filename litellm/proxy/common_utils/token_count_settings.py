@@ -41,6 +41,7 @@ _FRAMING_KEYS: Final = (
     "token_count_tool_framing",
     "token_count_responses_framing",
     "token_count_responses_tool_framing",
+    "token_count_host_rendered_tool_framing",
 )
 _THINKING_FRAMING_KEYS: Final = ("token_count_thinking_framing", "token_count_non_thinking_framing")
 _THINKS_BY_DEFAULT_KEY: Final = "token_count_thinking_on_by_default"
@@ -102,6 +103,7 @@ class TokenCountSettings:
     tool_framing: int | None = None
     responses_framing: int | None = None
     responses_tool_framing: int | None = None
+    host_rendered_tool_framing: int | None = None
     turn_framing: TurnFraming = field(default_factory=TurnFraming)
     thinking: ThinkingFraming | None = None
 
@@ -109,7 +111,13 @@ class TokenCountSettings:
     def frames_counts(self) -> bool:
         return any(
             framing is not None
-            for framing in (self.framing, self.tool_framing, self.responses_framing, self.responses_tool_framing)
+            for framing in (
+                self.framing,
+                self.tool_framing,
+                self.responses_framing,
+                self.responses_tool_framing,
+                self.host_rendered_tool_framing,
+            )
         )
 
     @property
@@ -128,10 +136,13 @@ class TokenCountSettings:
     def responses_host_switches(self) -> frozenset[TokenCountThinkingSwitch]:
         return DEFAULT_RESPONSES_THINKING_SWITCHES if self.thinking is None else self.thinking.responses_host_switches
 
-    def hidden_prompt_tokens(self, carries_tools: bool, responses_api: bool, thinking: bool) -> int:
+    def hidden_prompt_tokens(
+        self, carries_tools: bool, responses_api: bool, thinking: bool, host_renders_tools: bool = False
+    ) -> int:
+        host_rendered: Final = self.host_rendered_tool_framing if carries_tools and host_renders_tools else None
         chat: Final = self.tool_framing if carries_tools else None
         responses: Final = self.responses_tool_framing if carries_tools else self.responses_framing
-        narrower: Final = responses if responses_api else chat
+        narrower: Final = host_rendered if host_rendered is not None else (responses if responses_api else chat)
         if self.thinking is None:
             return (narrower if narrower is not None else self.framing) or 0
         thinking_tokens: Final = self.thinking.thinking - self.thinking.not_thinking if thinking else 0
@@ -194,6 +205,11 @@ def _configured_framing(configured: Mapping[str, object], default: Mapping[str, 
         _first_framing(configured, (*keys, "token_count_framing", "token_count_non_thinking_framing")) is not None
     )
     return _first_framing(configured if operator_sets_one else default, keys)
+
+
+def _host_rendered_tool_framing(configured: Mapping[str, object], default: Mapping[str, object]) -> int | None:
+    operator_sets_one: Final = _first_framing(configured, _FRAMING_KEYS) is not None
+    return _framing((configured if operator_sets_one else default).get("token_count_host_rendered_tool_framing"))
 
 
 def _has_thinking_total(default: Mapping[str, object]) -> bool:
@@ -396,6 +412,7 @@ def resolve_token_count_settings(
             "token_count_responses_framing",
             "token_count_tool_framing",
         ),
+        host_rendered_tool_framing=_host_rendered_tool_framing(configured, default),
         turn_framing=TurnFraming(
             user_turn=_configured_framing(configured, default, "token_count_user_turn_framing") or 0,
             tool_call=_configured_framing(configured, default, "token_count_tool_call_framing") or 0,
