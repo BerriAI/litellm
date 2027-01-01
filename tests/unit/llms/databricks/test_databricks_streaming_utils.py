@@ -16,6 +16,7 @@ import respx
 
 import litellm
 from litellm.llms.databricks.streaming_utils import ModelResponseIterator
+from litellm.types.utils import ModelResponseStream
 
 
 def test_chunk_parser_handles_empty_choices_usage_chunk():
@@ -32,15 +33,12 @@ def test_chunk_parser_handles_empty_choices_usage_chunk():
 
     result = iterator.chunk_parser(chunk=usage_only_chunk)
 
-    assert result["text"] == ""
-    assert result["is_finished"] is False
-    assert result["usage"] is not None
-    assert result["usage"]["prompt_tokens"] == 20
-    assert result["usage"]["completion_tokens"] == 8
+    assert result.choices == []
+    assert (result.usage.prompt_tokens, result.usage.completion_tokens) == (20, 8)
 
 
 def test_chunk_parser_empty_choices_without_usage():
-    """An empty-choices chunk with no usage block returns usage=None, no error."""
+    """An empty-choices chunk with no usage block carries no usage, no error."""
     iterator = ModelResponseIterator(streaming_response=None, sync_stream=True)
     chunk = {
         "id": "chatcmpl-x",
@@ -52,24 +50,8 @@ def test_chunk_parser_empty_choices_without_usage():
 
     result = iterator.chunk_parser(chunk=chunk)
 
-    assert result["text"] == ""
-    assert result["usage"] is None
-
-
-def test_chunk_parser_normal_content_chunk_still_works():
-    """A regular content chunk is unaffected by the empty-choices guard."""
-    iterator = ModelResponseIterator(streaming_response=None, sync_stream=True)
-    chunk = {
-        "id": "chatcmpl-x",
-        "object": "chat.completion.chunk",
-        "created": 1,
-        "model": "m",
-        "choices": [{"index": 0, "delta": {"content": "hi"}, "finish_reason": None}],
-    }
-
-    result = iterator.chunk_parser(chunk=chunk)
-
-    assert result["text"] == "hi"
+    assert result.choices == []
+    assert getattr(result, "usage", None) is None
 
 
 def test_chunk_parser_keeps_cached_tokens_on_usage_only_chunk():
@@ -90,9 +72,7 @@ def test_chunk_parser_keeps_cached_tokens_on_usage_only_chunk():
 
     result = iterator.chunk_parser(chunk=usage_only_chunk)
 
-    assert result["usage"] is not None
-    assert result["usage"]["prompt_tokens_details"] is not None
-    assert result["usage"]["prompt_tokens_details"]["cached_tokens"] == 320
+    assert result.usage.prompt_tokens_details.cached_tokens == 320
 
 
 def _sse_event(body: dict[str, object]) -> bytes:
@@ -138,6 +118,64 @@ def test_stream_usage_after_finish_chunk_reaches_the_caller(respx_mock: respx.Mo
     assert [(usage.prompt_tokens, usage.prompt_tokens_details.cached_tokens) for usage in usages] == [(340, 320)]
 
 
+def _reasoning_then_two_tool_calls_stream() -> bytes:
+    chunk_header: Final = {"id": "chatcmpl-x", "object": "chat.completion.chunk", "created": 1, "model": "m"}
+
+    def tool_call(index: int, name: str) -> dict[str, object]:
+        return {
+            "index": index,
+            "id": f"call_{name}",
+            "type": "function",
+            "function": {"name": name, "arguments": '{"city": "Paris"}'},
+        }
+
+    deltas: Final = (
+        {"role": "assistant", "reasoning_content": "Look up "},
+        {"reasoning_content": "both values."},
+        {"tool_calls": [tool_call(0, "get_weather"), tool_call(1, "get_time")]},
+    )
+    return b"".join(
+        (
+            *(_sse_event({**chunk_header, "choices": [{"index": 0, "delta": delta}]}) for delta in deltas),
+            _sse_event({**chunk_header, "choices": [{"index": 0, "delta": {}, "finish_reason": "tool_calls"}]}),
+            _sse_event(
+                {
+                    **chunk_header,
+                    "choices": [],
+                    "usage": {
+                        "prompt_tokens": 85,
+                        "completion_tokens": 64,
+                        "total_tokens": 149,
+                        "completion_tokens_details": {"reasoning_tokens": 40},
+                    },
+                }
+            ),
+            b"data: [DONE]\n\n",
+        )
+    )
+
+
+@pytest.mark.respx(assert_all_called=True)
+def test_stream_relays_reasoning_and_every_parallel_tool_call(respx_mock: respx.MockRouter) -> None:
+    respx_mock.post("http://upstream.test/chat/completions").mock(
+        return_value=httpx.Response(
+            200, headers={"content-type": "text/event-stream"}, content=_reasoning_then_two_tool_calls_stream()
+        )
+    )
+
+    chunks: Final = list(litellm.completion(**_STREAM_ARGS))
+    deltas: Final = [chunk.choices[0].delta for chunk in chunks if chunk.choices]
+    usages: Final = [chunk.usage for chunk in chunks if getattr(chunk, "usage", None)]
+
+    assert "".join(getattr(delta, "reasoning_content", None) or "" for delta in deltas) == "Look up both values."
+    assert [(call.index, call.function.name) for delta in deltas for call in delta.tool_calls or []] == [
+        (0, "get_weather"),
+        (1, "get_time"),
+    ]
+    assert [chunk.choices[0].finish_reason for chunk in chunks if chunk.choices][-1] == "tool_calls"
+    assert [usage.completion_tokens_details.reasoning_tokens for usage in usages] == [40]
+
+
 def _stream_with_sse_fields(fields: str) -> bytes:
     chunk_header: Final = {"id": "chatcmpl-x", "object": "chat.completion.chunk", "created": 1, "model": "m"}
     events: Final = (
@@ -179,6 +217,16 @@ def test_stream_usage_survives_sse_non_data_fields(respx_mock: respx.MockRouter,
     assert [(usage.prompt_tokens, usage.completion_tokens) for usage in usages] == [(74, 52)]
 
 
+def _text_finish_and_prompt_tokens(chunk: object) -> tuple[str | None, str | None, int | None]:
+    if not isinstance(chunk, ModelResponseStream):
+        return ("unparsed", None, None)
+    usage: Final = getattr(chunk, "usage", None)
+    prompt_tokens: Final = usage.prompt_tokens if usage is not None else None
+    if not chunk.choices:
+        return (None, None, prompt_tokens)
+    return (chunk.choices[0].delta.content, chunk.choices[0].finish_reason, prompt_tokens)
+
+
 @pytest.mark.asyncio
 async def test_async_stream_skips_sse_non_data_fields_and_keeps_the_usage_chunk():
     async def lines():
@@ -186,11 +234,11 @@ async def test_async_stream_skips_sse_non_data_fields_and_keeps_the_usage_chunk(
             yield line
 
     chunks: Final = [chunk async for chunk in ModelResponseIterator(streaming_response=lines(), sync_stream=False)]
-    parsed: Final = [
-        (chunk["text"], chunk["finish_reason"], (chunk["usage"] or {}).get("prompt_tokens")) for chunk in chunks
+    assert [_text_finish_and_prompt_tokens(chunk) for chunk in chunks] == [
+        ("ok", None, None),
+        (None, "stop", None),
+        (None, None, 74),
     ]
-
-    assert parsed == [("ok", "", None), ("", "stop", None), ("", "", 74)]
 
 
 def test_chunk_parser_keeps_usage_on_the_finish_chunk():
@@ -207,9 +255,7 @@ def test_chunk_parser_keeps_usage_on_the_finish_chunk():
         }
     )
 
-    assert result["is_finished"] is True
-    assert result["usage"] is not None
-    assert result["usage"]["prompt_tokens"] == 340
+    assert _text_finish_and_prompt_tokens(result) == (None, "stop", 340)
 
 
 _SSE_LINES_WITH_BLANK_SEPARATORS: Final = (
@@ -237,11 +283,11 @@ async def test_async_stream_skips_blank_sse_lines_and_keeps_the_usage_chunk():
 
     chunks: Final = [chunk async for chunk in ModelResponseIterator(streaming_response=lines(), sync_stream=False)]
 
-    assert [(chunk["text"], chunk["finish_reason"], (chunk["usage"] or {}).get("prompt_tokens")) for chunk in chunks] == [
-        ("144", "", None),
-        ("", "stop", None),
-        ("", "", None),
-        ("", "", 340),
+    assert [_text_finish_and_prompt_tokens(chunk) for chunk in chunks] == [
+        ("144", None, None),
+        (None, "stop", None),
+        ("unparsed", None, None),
+        (None, None, 340),
     ]
 
 
@@ -276,4 +322,4 @@ async def test_async_stream_without_done_marker_ends_after_the_last_chunk():
 
     chunks: Final = [chunk async for chunk in ModelResponseIterator(streaming_response=lines(), sync_stream=False)]
 
-    assert [(chunk["text"], chunk["finish_reason"]) for chunk in chunks] == [("144", ""), ("", "stop")]
+    assert [_text_finish_and_prompt_tokens(chunk)[:2] for chunk in chunks] == [("144", None), (None, "stop")]
