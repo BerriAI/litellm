@@ -3275,3 +3275,42 @@ def test_azure_ai_sends_tool_choice_only_with_tools(
     )
 
     assert request.get("tool_choice") == expected_tool_choice
+
+
+@pytest.mark.parametrize(
+    "model, expected",
+    [
+        ("gpt-4o", {"anyOf": [{"$ref": "#/$defs/Address"}], "description": "Head office"}),
+        ("DeepSeek-V3.2", {"$ref": "#/$defs/Address", "description": "Head office"}),
+    ],
+    ids=("openai-model", "other-model"),
+)
+def test_azure_ai_moves_a_strict_described_ref_under_any_of_only_for_an_openai_model(
+    model: str, expected: dict[str, object]
+) -> None:
+    request: Final = AzureAIStudioConfig().transform_request(
+        model=model,
+        messages=[{"role": "user", "content": "hi"}],
+        optional_params={
+            "response_format": {
+                "type": "json_schema",
+                "json_schema": {
+                    "name": "company",
+                    "strict": True,
+                    "schema": {
+                        "type": "object",
+                        "properties": {"address": {"$ref": "#/$defs/Address", "description": "Head office"}},
+                        "$defs": {"Address": {"type": "object", "properties": {"city": {"type": "string"}}}},
+                    },
+                },
+            }
+        },
+        litellm_params={},
+        headers={},
+    )
+
+    sent: object = request
+    for key in ("response_format", "json_schema", "schema", "properties", "address"):
+        assert isinstance(sent, Mapping)
+        sent = sent[key]
+    assert sent == expected
