@@ -1735,7 +1735,7 @@ async def test_a_filter_at_bedrocks_condition_limit_is_still_answered_after_the_
     hits: Final = await _search_multimodal_knowledge_base(asynchronous, knowledge_base, **search)
 
     assert hits == ["text at rank 1"]
-    assert [_conditions(search.get("filter")) for search in knowledge_base.searches] == [0, 1, 101, 100]
+    assert [_conditions(search.get("filter")) for search in knowledge_base.searches] == [0, 1, 100]
 
 
 @pytest.mark.parametrize("asynchronous", [False, True])

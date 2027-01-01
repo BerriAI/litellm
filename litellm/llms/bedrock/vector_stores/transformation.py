@@ -21,7 +21,6 @@ from litellm.litellm_core_utils.core_helpers import (
     keyword_arguments,
 )
 from litellm.litellm_core_utils.url_utils import encode_url_path_segment, join_api_base
-from litellm.llms.base_llm.chat.transformation import BaseLLMException
 from litellm.llms.base_llm.vector_store.transformation import BaseVectorStoreConfig, SearchAgain
 from litellm.llms.bedrock.base_aws_llm import BaseAWSLLM
 from litellm.llms.bedrock.common_utils import BedrockError
@@ -281,13 +280,26 @@ def _flattened(disjuncts: Sequence[object]) -> Iterator[object]:
         yield from _members(disjunct, "orAll") or (disjunct,)
 
 
-def _exclusion(modalities: frozenset[str]) -> Mapping[str, object]:
-    # bounded-ok: a Bedrock metadata filter, not SQL, listing at most the three non-text modalities
-    return {"notIn": {"key": _MODALITY_KEY, "value": sorted(modalities)}}
+_BEDROCK_FILTER_CONDITION_LIMIT: Final = 100
+
+
+def _conditions(aws_filter: object) -> int:
+    members: Final = _logical_members(aws_filter)
+    if members is None:
+        return 1
+    return sum(len(_logical_members(member) or (member,)) for member in members)
 
 
 def _without_modalities(sent_filter: object, modalities: frozenset[str]) -> Mapping[str, object] | None:
-    exclusion: Final = _exclusion(modalities)
+    excluding: Final = _excluding_modalities(sent_filter, modalities)
+    if excluding is None or _conditions(excluding) > _BEDROCK_FILTER_CONDITION_LIMIT:
+        return None
+    return excluding
+
+
+def _excluding_modalities(sent_filter: object, modalities: frozenset[str]) -> Mapping[str, object] | None:
+    # bounded-ok: a Bedrock metadata filter, not SQL, listing at most the three non-text modalities
+    exclusion: Final[Mapping[str, object]] = {"notIn": {"key": _MODALITY_KEY, "value": sorted(modalities)}}
     if sent_filter is None:
         return exclusion
     if not _bedrock_accepts(sent_filter):
@@ -318,33 +330,10 @@ class _QueryImageParams(TypedDict, total=False):
     query_image: ReadOnly[VectorStoreSearchQueryImage | None]
 
 
-class _CallerFilterOnlyParams(VectorStoreSearchOptionalRequestParams, total=False):
-    caller_filter_only: ReadOnly[bool]
-
-
-def _is_modality_exclusion(condition: object) -> bool:
-    excluded: Final = as_str_mapping((as_str_mapping(condition) or {}).get("notIn")) or {}
-    return excluded.get("key") == _MODALITY_KEY
-
-
-def _excludes_a_modality(aws_filter: object) -> bool:
-    members: Final = tuple(_logical_members(aws_filter) or ())
-    nested: Final = chain.from_iterable(_logical_members(member) or () for member in members)
-    return any(_is_modality_exclusion(condition) for condition in (aws_filter, *members, *nested))
-
-
-def _sent_remembered_exclusion(rejection: httpx.Response) -> bool:
-    sent_body: Final = _sent_body(rejection)
-    if sent_body is None or _store(rejection.request.url) not in _FILLED_STORES:
-        return False
-    sent_filter: Final = _vector_search_configuration(sent_body.get("retrievalConfiguration", {})).get("filter")
-    return _excludes_a_modality(sent_filter)
-
-
 def _first_call_filter(url: str, params: _QueryImageParams, retrieval_config: object) -> Mapping[str, object] | None:
     modalities: Final = _FILLED_STORES.get(_store(url))
     search: Final = _vector_search_configuration(retrieval_config)
-    if modalities is None or "rerankingConfiguration" in search or "caller_filter_only" in params:
+    if modalities is None or "rerankingConfiguration" in search:
         return None
     if "query_image" in params and params["query_image"] is not None:
         return None
@@ -744,16 +733,6 @@ class BedrockVectorStoreConfig(BaseVectorStoreConfig, BaseAWSLLM):
                 status_code=response.status_code,
                 headers=response.headers,
             )
-
-    def recover_rejected_search(
-        self,
-        rejection: httpx.Response,
-        vector_store_search_optional_params: VectorStoreSearchOptionalRequestParams,
-        litellm_params: Mapping[str, object],
-    ) -> VectorStoreSearchOptionalRequestParams | BaseLLMException | None:
-        if rejection.status_code != 400 or not _sent_remembered_exclusion(rejection):
-            return None
-        return _CallerFilterOnlyParams(**vector_store_search_optional_params, caller_filter_only=True)
 
     def search_again(
         self,
