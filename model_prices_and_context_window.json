@@ -7589,7 +7589,7 @@
     "azure/eu/gpt-4o-2024-08-06": {
         "deprecation_date": "2027-04-14",
         "deprecation_source": "https://learn.microsoft.com/en-us/azure/foundry/openai/concepts/model-retirement-schedule",
-        "successor_model": "azure/eu/gpt-6-luna",
+        "successor_model": "azure/eu/gpt-5.1",
         "cache_read_input_token_cost": 1.375e-06,
         "input_cost_per_token": 2.75e-06,
         "input_cost_per_token_batches": 1.375e-06,
@@ -7610,7 +7610,7 @@
     "azure/eu/gpt-4o": {
         "deprecation_date": "2027-04-14",
         "deprecation_source": "https://learn.microsoft.com/en-us/azure/foundry/openai/concepts/model-retirement-schedule",
-        "successor_model": "azure/eu/gpt-6-luna",
+        "successor_model": "azure/eu/gpt-5.1",
         "cache_creation_input_token_cost": 1.38e-06,
         "cache_read_input_token_cost": 1.375e-06,
         "input_cost_per_token": 2.75e-06,
@@ -7631,7 +7631,7 @@
     "azure/eu/gpt-4o-2024-11-20": {
         "deprecation_date": "2027-04-14",
         "deprecation_source": "https://learn.microsoft.com/en-us/azure/foundry/openai/concepts/model-retirement-schedule",
-        "successor_model": "azure/eu/gpt-6-luna",
+        "successor_model": "azure/eu/gpt-5.1",
         "cache_creation_input_token_cost": 1.38e-06,
         "cache_read_input_token_cost": 1.375e-06,
         "input_cost_per_token": 2.75e-06,
@@ -8108,7 +8108,7 @@
     "azure/global-standard/gpt-4o-2024-08-06": {
         "cache_read_input_token_cost": 1.25e-06,
         "deprecation_date": "2027-04-14",
-        "successor_model": "azure/gpt-6-luna",
+        "successor_model": "azure/gpt-5.1",
         "deprecation_source": "https://learn.microsoft.com/en-us/azure/foundry/openai/concepts/model-retirement-schedule",
         "input_cost_per_token": 2.5e-06,
         "input_cost_per_token_batches": 1.25e-06,
@@ -8129,7 +8129,7 @@
     "azure/global-standard/gpt-4o-2024-11-20": {
         "cache_read_input_token_cost": 1.25e-06,
         "deprecation_date": "2027-04-14",
-        "successor_model": "azure/gpt-6-luna",
+        "successor_model": "azure/gpt-5.1",
         "deprecation_source": "https://learn.microsoft.com/en-us/azure/foundry/openai/concepts/model-retirement-schedule",
         "input_cost_per_token": 2.5e-06,
         "input_cost_per_token_batches": 1.25e-06,
@@ -8173,7 +8173,7 @@
     "azure/global/gpt-4o-2024-08-06": {
         "deprecation_date": "2027-04-14",
         "deprecation_source": "https://learn.microsoft.com/en-us/azure/foundry/openai/concepts/model-retirement-schedule",
-        "successor_model": "azure/gpt-6-luna",
+        "successor_model": "azure/global/gpt-5.1",
         "cache_read_input_token_cost": 1.25e-06,
         "input_cost_per_token": 2.5e-06,
         "input_cost_per_token_batches": 1.25e-06,
@@ -8194,7 +8194,7 @@
     "azure/global/gpt-4o-2024-11-20": {
         "deprecation_date": "2027-04-14",
         "deprecation_source": "https://learn.microsoft.com/en-us/azure/foundry/openai/concepts/model-retirement-schedule",
-        "successor_model": "azure/gpt-6-luna",
+        "successor_model": "azure/global/gpt-5.1",
         "cache_read_input_token_cost": 1.25e-06,
         "input_cost_per_token": 2.5e-06,
         "input_cost_per_token_batches": 1.25e-06,
@@ -8561,7 +8561,7 @@
     "azure/gpt-4.1-mini": {
         "deprecation_date": "2027-04-14",
         "deprecation_source": "https://learn.microsoft.com/en-us/azure/foundry/openai/concepts/model-retirement-schedule",
-        "successor_model": "azure/gpt-6-luna",
+        "successor_model": "azure/gpt-5.4-mini",
         "cache_read_input_token_cost": 1e-07,
         "cache_read_input_token_cost_priority": 1.75e-07,
         "input_cost_per_token": 4e-07,
@@ -8606,7 +8606,7 @@
     "azure/gpt-4.1-mini-2025-04-14": {
         "deprecation_date": "2027-04-14",
         "deprecation_source": "https://learn.microsoft.com/en-us/azure/foundry/openai/concepts/model-retirement-schedule",
-        "successor_model": "azure/gpt-6-luna",
+        "successor_model": "azure/gpt-5.4-mini",
         "cache_read_input_token_cost": 1e-07,
         "cache_read_input_token_cost_priority": 1.75e-07,
         "input_cost_per_token": 4e-07,
@@ -8721,7 +8721,7 @@
     "azure/gpt-4o": {
         "deprecation_date": "2027-04-14",
         "deprecation_source": "https://learn.microsoft.com/en-us/azure/foundry/openai/concepts/model-retirement-schedule",
-        "successor_model": "azure/gpt-6-luna",
+        "successor_model": "azure/gpt-5.1",
         "cache_read_input_token_cost": 1.25e-06,
         "input_cost_per_token": 2.5e-06,
         "input_cost_per_token_batches": 1.25e-06,
@@ -8762,7 +8762,7 @@
     "azure/gpt-4o-2024-08-06": {
         "deprecation_date": "2027-04-14",
         "deprecation_source": "https://learn.microsoft.com/en-us/azure/foundry/openai/concepts/model-retirement-schedule",
-        "successor_model": "azure/gpt-6-luna",
+        "successor_model": "azure/gpt-5.1",
         "cache_read_input_token_cost": 1.25e-06,
         "input_cost_per_token": 2.5e-06,
         "input_cost_per_token_batches": 1.25e-06,
@@ -8783,7 +8783,7 @@
     "azure/gpt-4o-2024-11-20": {
         "deprecation_date": "2027-04-14",
         "deprecation_source": "https://learn.microsoft.com/en-us/azure/foundry/openai/concepts/model-retirement-schedule",
-        "successor_model": "azure/gpt-6-luna",
+        "successor_model": "azure/gpt-5.1",
         "cache_read_input_token_cost": 1.25e-06,
         "input_cost_per_token": 2.5e-06,
         "input_cost_per_token_batches": 1.25e-06,
@@ -15124,7 +15124,7 @@
     "azure/us/gpt-4.1-mini-2025-04-14": {
         "deprecation_date": "2027-04-14",
         "deprecation_source": "https://learn.microsoft.com/en-us/azure/foundry/openai/concepts/model-retirement-schedule",
-        "successor_model": "azure/us/gpt-6-luna",
+        "successor_model": "azure/us/gpt-5.4-mini",
         "cache_read_input_token_cost": 1.1e-07,
         "cache_read_input_token_cost_priority": 1.93e-07,
         "input_cost_per_token": 4.4e-07,
@@ -15204,7 +15204,7 @@
     "azure/us/gpt-4o-2024-08-06": {
         "deprecation_date": "2027-04-14",
         "deprecation_source": "https://learn.microsoft.com/en-us/azure/foundry/openai/concepts/model-retirement-schedule",
-        "successor_model": "azure/us/gpt-6-luna",
+        "successor_model": "azure/us/gpt-5.1",
         "cache_read_input_token_cost": 1.375e-06,
         "input_cost_per_token": 2.75e-06,
         "input_cost_per_token_batches": 1.375e-06,
@@ -15225,7 +15225,7 @@
     "azure/us/gpt-4o": {
         "deprecation_date": "2027-04-14",
         "deprecation_source": "https://learn.microsoft.com/en-us/azure/foundry/openai/concepts/model-retirement-schedule",
-        "successor_model": "azure/us/gpt-6-luna",
+        "successor_model": "azure/us/gpt-5.1",
         "cache_creation_input_token_cost": 1.38e-06,
         "cache_read_input_token_cost": 1.375e-06,
         "input_cost_per_token": 2.75e-06,
@@ -15246,7 +15246,7 @@
     "azure/us/gpt-4o-2024-11-20": {
         "deprecation_date": "2027-04-14",
         "deprecation_source": "https://learn.microsoft.com/en-us/azure/foundry/openai/concepts/model-retirement-schedule",
-        "successor_model": "azure/us/gpt-6-luna",
+        "successor_model": "azure/us/gpt-5.1",
         "cache_creation_input_token_cost": 1.38e-06,
         "cache_read_input_token_cost": 1.375e-06,
         "input_cost_per_token": 2.75e-06,
@@ -92906,7 +92906,7 @@
     "azure/eu/gpt-4.1-mini": {
         "deprecation_date": "2027-04-14",
         "deprecation_source": "https://learn.microsoft.com/en-us/azure/foundry/openai/concepts/model-retirement-schedule",
-        "successor_model": "azure/eu/gpt-6-luna",
+        "successor_model": "azure/eu/gpt-5.4-mini",
         "cache_read_input_token_cost": 1.1e-07,
         "cache_read_input_token_cost_priority": 1.93e-07,
         "input_cost_per_token": 4.4e-07,
@@ -93598,7 +93598,7 @@
     "azure/us/gpt-4.1-mini": {
         "deprecation_date": "2027-04-14",
         "deprecation_source": "https://learn.microsoft.com/en-us/azure/foundry/openai/concepts/model-retirement-schedule",
-        "successor_model": "azure/us/gpt-6-luna",
+        "successor_model": "azure/us/gpt-5.4-mini",
         "cache_read_input_token_cost": 1.1e-07,
         "cache_read_input_token_cost_priority": 1.93e-07,
         "input_cost_per_token": 4.4e-07,
