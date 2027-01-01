@@ -1613,6 +1613,7 @@ def _asks_before_dropping_input(call: DecisionsCall, forwarded: DecisionsCall) -
     return (
         forwarded.ir_request.drop_params
         and not call.ir_request.drop_params
+        and not call.ir_request.dropped_image_positions
         and (has_json_input(call.ir_request.input) or has_file_input(call.ir_request.input))
     )
 

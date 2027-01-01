@@ -1414,6 +1414,18 @@ def _sent_drop_params(route: respx.Route) -> list[object]:
     return [json.loads(call.request.content).get("drop_params") for call in route.calls]
 
 
+def _sent_json_evidence(route: respx.Route) -> list[list[object]]:
+    return [
+        [
+            part["data"]
+            for message in json.loads(call.request.content)["input"]
+            for part in message["content"]
+            if part["type"] == "input_json"
+        ]
+        for call in route.calls
+    ]
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     ("reply", "sent"),
@@ -1446,6 +1458,7 @@ async def test_a_global_drop_params_reaches_the_next_proxy_only_after_it_refuses
     )
 
     assert _sent_drop_params(route) == sent
+    assert _sent_json_evidence(route) == [[_ORDER_EVIDENCE]] * len(sent)
 
 
 def test_a_sync_global_drop_params_reaches_the_next_proxy_after_it_refuses_input_json(
@@ -1465,6 +1478,36 @@ def test_a_sync_global_drop_params_reaches_the_next_proxy_after_it_refuses_input
     )
 
     assert _sent_drop_params(route) == [None, True]
+    assert _sent_json_evidence(route) == [[_ORDER_EVIDENCE], [_ORDER_EVIDENCE]]
+
+
+@pytest.mark.asyncio
+async def test_a_global_drop_params_that_dropped_an_image_reaches_the_next_proxy_with_the_image_slot(
+    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(litellm, "drop_params", True)
+    root: Final = _unique_proxy_root()
+    _mock_liveness(respx_mock, root, _LITELLM_LIVENESS)
+    route: Final = respx_mock.post(f"{root}/v1/decisions").respond(json=_OPENAI_PREDICATE_RESPONSE)
+
+    await litellm.adecisions(
+        model="litellm_proxy/gpt-6-luna",
+        input=[
+            _evidence_message(_ORDER_EVIDENCE),
+            {"role": "user", "content": [{"type": "input_image", "image_url": "not-an-image-url"}]},
+            {"role": "user", "content": [{"type": "input_image", "image_url": _PNG_DATA_URL}]},
+        ],
+        questions=_PREDICATE_QUESTIONS,
+        api_base=root,
+        api_key="proxy-key",
+    )
+
+    sent: Final = [json.loads(call.request.content) for call in route.calls]
+    assert [body.get("drop_params") for body in sent] == [True]
+    assert [part.get("image_url") for message in sent[0]["input"] for part in message["content"]][-2:] == [
+        "",
+        _PNG_DATA_URL,
+    ]
 
 
 @pytest.mark.asyncio
