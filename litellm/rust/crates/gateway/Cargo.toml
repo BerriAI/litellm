@@ -14,6 +14,7 @@ litellm-at-rest.workspace = true
 litellm-call-scope.workspace = true
 litellm-python-compat.workspace = true
 litellm-env.workspace = true
+litellm-telemetry.workspace = true
 litellm-secret-value.workspace = true
 axum.workspace = true
 envy = "0.4.2"
