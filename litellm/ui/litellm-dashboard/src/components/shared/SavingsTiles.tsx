@@ -9,6 +9,7 @@ import {
   cachingOf,
   compressionOf,
   gatewayAttributedCachingOf,
+  hasOverlappingSavingsDrivers,
   SAVINGS_DRIVERS,
   savedTokensOf,
   sumOverDays,
@@ -20,17 +21,23 @@ import { formatNumberWithCommas } from "@/utils/dataUtils";
 // The total sums SAVINGS_DRIVERS, so it is by construction the sum of what the
 // charts plot; the donut and timelines derive from the same list in costOptimizationUtils.
 const useSavingsTotals = (results: DailyData[]) =>
-  useMemo(
-    () => ({
-      compression: sumOverDays(results, compressionOf),
-      caching: sumOverDays(results, cachingOf),
-      autorouter: sumOverDays(results, autorouterOf),
-      gatewayAttributedCaching: sumOverDays(results, gatewayAttributedCachingOf),
-      savedTokens: sumOverDays(results, savedTokensOf),
-      total: SAVINGS_DRIVERS.reduce((sum, { of }) => sum + sumOverDays(results, of), 0),
-    }),
-    [results],
-  );
+  useMemo(() => {
+    const compression = sumOverDays(results, compressionOf);
+    const caching = sumOverDays(results, cachingOf);
+    const autorouter = sumOverDays(results, autorouterOf);
+    const gatewayAttributedCaching = sumOverDays(results, gatewayAttributedCachingOf);
+    const savedTokens = sumOverDays(results, savedTokensOf);
+    const total = SAVINGS_DRIVERS.reduce((sum, { of }) => sum + sumOverDays(results, of), 0);
+    return {
+      compression,
+      caching,
+      autorouter,
+      gatewayAttributedCaching,
+      savedTokens,
+      total,
+      overlappingDrivers: hasOverlappingSavingsDrivers({ gatewayAttributedCaching, autorouter }),
+    };
+  }, [results]);
 
 const SavingsTiles = ({ results, isLoading }: { results: DailyData[]; isLoading: boolean }) => {
   const { t } = useTranslation();
@@ -40,9 +47,19 @@ const SavingsTiles = ({ results, isLoading }: { results: DailyData[]; isLoading:
     <div className="grid grid-cols-1 gap-6 sm:grid-cols-2 lg:grid-cols-4">
       <SummaryCard
         label={t("shared.savingsTiles.total.label")}
-        value={usd(totals.total)}
-        hint={isLoading ? t("shared.savingsTiles.total.loading") : t("shared.savingsTiles.total.hint")}
-        info={t("shared.savingsTiles.total.info")}
+        value={totals.overlappingDrivers ? "—" : usd(totals.total)}
+        hint={
+          isLoading
+            ? t("shared.savingsTiles.total.loading")
+            : totals.overlappingDrivers
+              ? t("shared.savingsTiles.total.nonAdditiveHint")
+              : t("shared.savingsTiles.total.hint")
+        }
+        info={
+          totals.overlappingDrivers
+            ? t("shared.savingsTiles.total.nonAdditiveInfo")
+            : t("shared.savingsTiles.total.info")
+        }
       />
       <SummaryCard
         label={t("shared.savingsTiles.compression.label")}

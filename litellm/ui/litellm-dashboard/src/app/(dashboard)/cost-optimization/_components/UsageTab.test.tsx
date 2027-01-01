@@ -35,7 +35,7 @@ vi.mock("@/components/shared/charts", () => ({
   AreaChart: ({ data, categories }: { data: unknown; categories: string[] }) => (
     <div data-testid="area-chart" data-categories={categories.join(",")} data-series={JSON.stringify(data)} />
   ),
-  DonutChart: ({ data, label }: { data: unknown; label: string }) => (
+  DonutChart: ({ data, label }: { data: unknown; label?: string }) => (
     <div data-testid="donut-chart" data-label={label} data-slices={JSON.stringify(data)} />
   ),
   BarChart: ({
@@ -347,10 +347,10 @@ describe("UsageTab", () => {
     expect(container).toHaveTextContent(/Savings/);
   });
 
-  it("subtracts a losing auto-router route from the total and keeps it out of the donut", () => {
+  it("omits the total when auto-router and LiteLLM-injected caching overlap and keeps the losing route out of the donut", () => {
     // Switching models leaves the new one with a cold cache, so a route can cost more
-    // than the baseline would have. A negative slice is meaningless in a donut, but the
-    // total has to keep the loss or the page can only ever report good news.
+    // than the baseline would have. The auto-router card keeps the loss, while the
+    // total avoids summing metrics measured against different counterfactuals.
     renderWith([
       day("2026-07-12", {
         compression_savings_spend: 0.1,
@@ -359,7 +359,10 @@ describe("UsageTab", () => {
       }),
     ]);
 
-    expect(screen.getByText("$0.0700")).toBeInTheDocument();
+    expect(screen.getByTestId("summary-card-total-recorded-savings")).toHaveTextContent("—");
+    expect(screen.getByTestId("summary-card-total-recorded-savings")).toHaveTextContent(
+      "Auto-router and caching overlap",
+    );
     expect(screen.getByText("-$0.0500")).toBeInTheDocument();
 
     const slices = JSON.parse(screen.getByTestId("donut-chart").getAttribute("data-slices") ?? "[]");
@@ -367,7 +370,7 @@ describe("UsageTab", () => {
     expect(screen.getByTestId("donut-chart")).toHaveAttribute("data-label", "$0.1200");
   });
 
-  it("carries auto-router savings into the summary card, donut slice, and cumulative series", () => {
+  it("carries auto-router savings into its summary card, donut slice, and cumulative series without summing overlapping totals", () => {
     renderWith([
       day("2026-07-12", {
         compression_savings_spend: 0.04,
@@ -381,17 +384,18 @@ describe("UsageTab", () => {
       }),
     ]);
 
-    // Total saved now sums three drivers, and the auto-router card carries its own total.
-    expect(screen.getByText("$0.2260")).toBeInTheDocument();
+    // Total saved is omitted when caching and auto-router overlap; individual cards keep their totals.
+    expect(screen.getByTestId("summary-card-total-recorded-savings")).toHaveTextContent("—");
     expect(screen.getByText("$0.0700")).toBeInTheDocument();
 
-    // The driver donut gains a third slice priced from the range totals.
+    // The driver donut gains a third slice priced from the range totals and omits the non-additive center label.
     const slices = JSON.parse(screen.getByTestId("donut-chart").getAttribute("data-slices") ?? "[]");
     expect(slices).toEqual([
       { driver: "Compression", color: "emerald", usd: expect.closeTo(0.14, 5) },
       { driver: "Prompt caching", color: "blue", usd: expect.closeTo(0.016, 5) },
       { driver: "Auto-router", color: "amber", usd: expect.closeTo(0.07, 5) },
     ]);
+    expect(screen.getByTestId("donut-chart")).not.toHaveAttribute("data-label");
 
     // And the cumulative line accumulates the auto-router series alongside the others.
     const series = readSeries(screen.getByTestId("area-chart"));

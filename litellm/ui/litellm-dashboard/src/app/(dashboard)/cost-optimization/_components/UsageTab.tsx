@@ -119,6 +119,12 @@ const UsageTab: React.FC<UsageTabProps> = ({ accessToken, activity }) => {
     [results],
   );
   const plottedDriverTotal = useMemo(() => byDriver.reduce((sum, d) => sum + d.usd, 0), [byDriver]);
+  const donutHasOverlap = useMemo(
+    () =>
+      byDriver.some((d) => d.driver === "Prompt caching") &&
+      byDriver.some((d) => d.driver === "Auto-router"),
+    [byDriver],
+  );
 
   const topTools = useMemo(() => topToolsBySpend(toolSpend?.by_tool ?? []), [toolSpend]);
   const topToolNames = useMemo(() => topTools.map((t) => t.tool_name), [topTools]);
@@ -209,8 +215,8 @@ const UsageTab: React.FC<UsageTabProps> = ({ accessToken, activity }) => {
               category="usd"
               colors={byDriver.map((d) => d.color)}
               valueFormatter={usd}
-              showLabel
-              label={usd(plottedDriverTotal)}
+              showLabel={!donutHasOverlap}
+              label={donutHasOverlap ? undefined : usd(plottedDriverTotal)}
             />
           </CardContent>
         </Card>

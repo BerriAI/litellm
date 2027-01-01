@@ -10,6 +10,7 @@ import {
   classificationRatePer1kTurns,
   computeCacheLeakage,
   formatRangeLabel,
+  hasOverlappingSavingsDrivers,
   leakageRowsFromKeyRows,
   localIsoDay,
   pct,
@@ -533,5 +534,18 @@ describe("savings driver colours", () => {
     for (const { name, color } of SAVINGS_DRIVERS) {
       expect(legend.get(color)).toBe(name);
     }
+  });
+});
+
+describe("hasOverlappingSavingsDrivers", () => {
+  it("flags when both LiteLLM-injected caching and auto-router savings are non-zero", () => {
+    expect(hasOverlappingSavingsDrivers({ gatewayAttributedCaching: 0.2, autorouter: 0.5 })).toBe(true);
+    expect(hasOverlappingSavingsDrivers({ gatewayAttributedCaching: 0.2, autorouter: -0.5 })).toBe(true);
+  });
+
+  it("allows summing when either overlapping driver is zero", () => {
+    expect(hasOverlappingSavingsDrivers({ gatewayAttributedCaching: 0.2, autorouter: 0 })).toBe(false);
+    expect(hasOverlappingSavingsDrivers({ gatewayAttributedCaching: 0, autorouter: 0.5 })).toBe(false);
+    expect(hasOverlappingSavingsDrivers({ gatewayAttributedCaching: 0, autorouter: 0 })).toBe(false);
   });
 });
