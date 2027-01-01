@@ -403,6 +403,30 @@ def test_the_background_build_leaves_the_copy_of_an_operators_running_rebuild_al
     assert _index_validity(scratch_schema) == {CALL_ID_INDEX.name: True}
 
 
+@requires_db
+def test_a_lock_timeout_that_keeps_stopping_the_rebuild_never_leaves_a_second_copy(scratch_schema: str) -> None:
+    with psycopg.connect(_base_url(), autocommit=True) as conn:
+        conn.execute(f'CREATE TABLE "{scratch_schema}"."LiteLLM_SpendLogs" ({SPEND_LOGS_COLUMNS})')
+    _leave_invalid_index(scratch_schema, "LiteLLM_SpendLogs", CALL_ID_INDEX.name, "litellm_call_id")
+    _leave_invalid_reindex_leftover(scratch_schema, "LiteLLM_SpendLogs", CALL_ID_INDEX.name)
+    url_with_a_lock_timeout: Final = f"{_base_url()}?options=-c%20lock_timeout%3D1s"
+
+    with ThreadPoolExecutor(max_workers=1) as pool, psycopg.connect(_base_url()) as reader:
+        reader.isolation_level = psycopg.IsolationLevel.REPEATABLE_READ
+        reader.execute(f'SELECT count(*) FROM "{scratch_schema}"."LiteLLM_SpendLogs"')
+        build: Final = pool.submit(
+            ensure_request_log_indexes, url_with_a_lock_timeout, scratch_schema, (CALL_ID_INDEX,)
+        )
+        _wait_until_a_leftover_drop_waits_for_a_lock(scratch_schema)
+        copies: Final = tuple(name for name in _index_validity(scratch_schema) if REBUILD_LEFTOVER_SUFFIX.search(name))
+        reader.rollback()
+        assert build.result(timeout=90) is False
+    assert copies == (f"{CALL_ID_INDEX.name}_ccnew",), "a rebuild the lock timeout can stop must not add a copy"
+
+    assert ensure_request_log_indexes(url_with_a_lock_timeout, scratch_schema, (CALL_ID_INDEX,)) is True
+    assert _index_validity(scratch_schema) == {CALL_ID_INDEX.name: True}
+
+
 class _PostgresElevenInfo(psycopg.ConnectionInfo):
     @property
     @override
