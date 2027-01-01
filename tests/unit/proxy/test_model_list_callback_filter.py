@@ -9,7 +9,7 @@ caller which of the names the route would list are kept; the rest disappear and
 
 import asyncio
 import json
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 
 import pytest
 from fastapi import HTTPException
@@ -21,6 +21,8 @@ from litellm.integrations.custom_logger import CustomLogger
 from litellm.proxy import proxy_server
 from litellm.proxy._types import LitellmUserRoles, ProxyException, UserAPIKeyAuth
 from litellm.proxy.utils import ProxyLogging
+from litellm.router import Deployment
+from litellm.router_api import ChangeSet
 
 
 class _Gate(CustomLogger):
@@ -38,14 +40,17 @@ class _Gate(CustomLogger):
 
 
 class _QueueWorkAfterFiltering(CustomLogger):
-    def __init__(self) -> None:
+    def __init__(self, work: Callable[[], object]) -> None:
         super().__init__()
-        self.progress = asyncio.Event()
+        self.work = work
+        self.queued = False
 
     async def async_filter_listed_models(
         self, user_api_key_dict: UserAPIKeyAuth, model_names: Sequence[str]
     ) -> Sequence[str]:
-        asyncio.get_running_loop().call_soon(self.progress.set)
+        if not self.queued:
+            asyncio.get_running_loop().call_soon(self.work)
+            self.queued = True
         return model_names
 
 
@@ -56,13 +61,42 @@ async def test_other_requests_can_run_before_a_large_listing_returns(
 ) -> None:
     names = tuple(f"catalog-{index:03}" for index in range(128))
     _install_router(monkeypatch, *(_deployment(name) for name in names))
-    gate = _QueueWorkAfterFiltering()
-    _register(monkeypatch, gate)
+    turns = 0
+
+    def tick() -> None:
+        nonlocal turns
+        turns += 1
+        if turns < 3:
+            asyncio.get_running_loop().call_soon(tick)
+
+    _register(monkeypatch, _QueueWorkAfterFiltering(tick))
 
     listed = await _v1_models(_admin() if scope else _non_admin(), scope=scope)
 
-    assert gate.progress.is_set()
+    assert turns == 3
     assert listed == list(names)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("scope", [None, "expand"])
+@pytest.mark.parametrize("reload_twice", [False, True])
+async def test_listing_uses_updated_limits_for_every_model_after_router_reload(
+    monkeypatch: pytest.MonkeyPatch, scope: str | None, reload_twice: bool
+) -> None:
+    names = tuple(f"catalog-{index:03}" for index in range(17))
+    router = _install_router(monkeypatch, *(_deployment(name, max_input_tokens=12345) for name in names))
+
+    def reload_limits(limit: int) -> None:
+        router.apply(ChangeSet(upsert=[Deployment(**_deployment(name, max_input_tokens=limit)) for name in names]))
+        if reload_twice and limit == 23456:
+            asyncio.get_running_loop().call_soon(reload_limits, 34567)
+
+    _register(monkeypatch, _QueueWorkAfterFiltering(lambda: reload_limits(23456)))
+
+    response = await proxy_server.model_list(user_api_key_dict=_admin() if scope else _non_admin(), scope=scope)
+
+    expected = 34567 if reload_twice else 23456
+    assert [(row["id"], row["max_input_tokens"]) for row in response["data"]] == [(name, expected) for name in names]
 
 
 class _InferenceOnlyGate(CustomLogger):
