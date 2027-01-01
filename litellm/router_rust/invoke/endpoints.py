@@ -2778,6 +2778,7 @@ class RustEndpoints:
         **kwargs: object,  # kwargs-ok: the request
     ) -> object:
         from litellm.exceptions import BadRequestError
+        from litellm.litellm_core_utils.attempt_settlement import release_in_background
         from litellm.litellm_core_utils.hidden_params import get_hidden_params
         from litellm.litellm_core_utils.streaming_handler import CustomStreamWrapper
         from litellm.types.utils import ModelResponse
@@ -2792,27 +2793,38 @@ class RustEndpoints:
             except Exception as error:  # noqa: BLE001  # see _no_exceptions
                 return error
 
+        async def discard(task: asyncio.Task[object]) -> None:
+            try:
+                response: Final = await task
+            except asyncio.CancelledError:
+                return
+            if isinstance(response, CustomStreamWrapper):
+                await response.aclose()
+
         tasks: Final = tuple(asyncio.create_task(no_exceptions(m)) for m in models)
-        pending: set[  # mutable-ok: the request kwargs the Python router mutates in place  # rebind-ok: rebound as the Python router rebinds it
-            asyncio.Task[object]
-        ] = set(tasks)
-        while pending:
-            done, pending = await asyncio.wait(pending, return_when=asyncio.FIRST_COMPLETED)
-            for task in done:
-                result = task.result()
-                if isinstance(result, (ModelResponse, CustomStreamWrapper)):
-                    for other in pending:
-                        other.cancel()
-                    hidden = get_hidden_params(result)
-                    if hidden is not None:
-                        hidden["fastest_response_batch_completion"] = True
-                    return result
-        client_errors: Final = tuple(
-            result for result in (task.result() for task in tasks) if isinstance(result, BadRequestError)
-        )
-        if tasks and len(client_errors) == len(tasks):
-            raise client_errors[0]
-        raise Exception("All tasks failed")  # noqa: TRY002  # the Python router raises a bare Exception
+        pending: Final = set(tasks)
+        try:
+            while pending:
+                done, _ = await asyncio.wait(pending, return_when=asyncio.FIRST_COMPLETED)
+                for task in done:
+                    result = task.result()
+                    if isinstance(result, (ModelResponse, CustomStreamWrapper)):
+                        hidden = get_hidden_params(result)
+                        if hidden is not None:
+                            hidden["fastest_response_batch_completion"] = True
+                        pending.remove(task)
+                        return result
+                    pending.remove(task)
+            client_errors: Final = tuple(
+                result for result in (task.result() for task in tasks) if isinstance(result, BadRequestError)
+            )
+            if tasks and len(client_errors) == len(tasks):
+                raise client_errors[0]
+            raise Exception("All tasks failed")  # noqa: TRY002  # the Python router raises a bare Exception
+        finally:
+            for other in pending:
+                other.cancel()
+                _ = release_in_background(discard(other))
 
     # -- moderation, text completion and adapter --------------------------------------------
 
