@@ -807,6 +807,33 @@ def _input_named_as_declared(stored_input: object, declared_names: frozenset[str
     return [_input_item_named_as_declared(item, declared_names) for item in items]
 
 
+def _is_an_uploaded_audio_reference(part: object) -> bool:
+    fields: Final = as_str_mapping(part)
+    return fields is not None and fields.get("type") == "input_audio" and "input_audio" not in fields
+
+
+def _tool_output_without_uploaded_audio(item: object) -> object:
+    fields: Final = as_str_mapping(item)
+    if fields is None or fields.get("type") != "function_call_output":
+        return item
+    output: Final = fields.get("output")
+    parts: Final = as_object_list(output)
+    if parts is None:
+        return {**fields, "output": json.dumps(output)} if _is_an_uploaded_audio_reference(output) else item
+    kept: Final = [part for part in parts if not _is_an_uploaded_audio_reference(part)]
+    if len(kept) == len(parts):
+        return item
+    return {**fields, "output": kept or json.dumps(output)}
+
+
+def _input_without_uploaded_audio_in_tool_outputs(stored_input: object) -> object:
+    """A model that takes no audio answers 400 to a saved audio id replayed as a file."""
+    items: Final = as_object_list(stored_input)
+    if items is None:
+        return _tool_output_without_uploaded_audio(stored_input)
+    return [_tool_output_without_uploaded_audio(item) for item in items]
+
+
 def _is_reasoning_cut_for_spend_logs(item: object) -> bool:
     fields: Final = as_str_mapping(item) or {}
     return fields.get("type") == "reasoning" and LITELLM_TRUNCATED_PAYLOAD_FIELD in str(
@@ -991,6 +1018,7 @@ class ResponsesSessionHandler:
         stored_turns: StoredTurns | None = None,
         empty_user_turn_text: str | None = None,
         keep_tool_references: bool = False,
+        keep_uploaded_audio: bool = False,
     ) -> ChatCompletionSession:
         """
         Return the chat completion message history for a previous response id
@@ -1037,6 +1065,7 @@ class ResponsesSessionHandler:
             tool_call_provider_fields,
             empty_user_turn_text,
             keep_tool_references,
+            keep_uploaded_audio,
             custom_tool_names=custom_names_by_turn[start.index : replayed_turns],
         )
         history_before_replay: Final = ResponsesSessionHandler._history_of_turns(
@@ -1047,6 +1076,7 @@ class ResponsesSessionHandler:
             tool_call_provider_fields,
             empty_user_turn_text,
             keep_tool_references,
+            keep_uploaded_audio,
             custom_tool_names=custom_names_by_turn[: start.index],
         )
         chat_completion_message_history: Final = (
@@ -1123,6 +1153,7 @@ class ResponsesSessionHandler:
         tool_call_provider_fields: bool,
         empty_user_turn_text: str | None = None,
         keep_tool_references: bool = False,
+        keep_uploaded_audio: bool = False,
         *,
         custom_tool_names: Sequence[frozenset[str]],
     ) -> list["SessionMessage"]:
@@ -1136,6 +1167,7 @@ class ResponsesSessionHandler:
                 empty_user_turn_text=empty_user_turn_text,
                 tool_names=turn[2],
                 keep_tool_references=keep_tool_references,
+                keep_uploaded_audio=keep_uploaded_audio,
                 custom_tool_names=turn[3],
             ),
             zip(spend_logs, proxy_server_requests, sent_tool_names, custom_tool_names, strict=True),
@@ -1158,6 +1190,7 @@ class ResponsesSessionHandler:
         empty_user_turn_text: str | None = None,
         keep_tool_references: bool = False,
         *,
+        keep_uploaded_audio: bool = False,
         tool_names: SentToolNames = _NO_TOOL_NAMES,
         custom_tool_names: frozenset[str] | None = None,
     ):
@@ -1177,8 +1210,9 @@ class ResponsesSessionHandler:
         # Add Input messages for this Spend Log
         ############################################################
         if proxy_server_request_dict:
-            _response_input_param: Final = _input_named_as_declared(
-                _stored_input(proxy_server_request_dict), declared_tool_names
+            named_input: Final = _input_named_as_declared(_stored_input(proxy_server_request_dict), declared_tool_names)
+            _response_input_param: Final = (
+                named_input if keep_uploaded_audio else _input_without_uploaded_audio_in_tool_outputs(named_input)
             )
             if isinstance(_response_input_param, (str, list)):
                 response_input_param = _response_input_param
