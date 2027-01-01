@@ -13,19 +13,19 @@ import { SimpleMessageBlock } from "./SimpleMessageBlock";
 const assistantRoleLabel = "ASSISTANT";
 
 interface OutputCardProps {
-  message: ParsedMessage | null;
+  messages: ParsedMessage[];
   completionTokens?: number;
   outputCost?: number;
 }
 
-export function OutputCard({ message, completionTokens, outputCost }: OutputCardProps) {
+export function OutputCard({ messages, completionTokens, outputCost }: OutputCardProps) {
   const [isCollapsed, setIsCollapsed] = useState(false);
   const { t } = useTranslation();
 
   const handleCopy = () => {
-    if (!message) return;
+    if (!messages.length) return;
 
-    void copyToClipboard(message.content || "", t("logs.detail.outputCard.copied"));
+    void copyToClipboard(messages.map((message) => message.content).join("\n\n"), t("logs.detail.outputCard.copied"));
   };
 
   return (
@@ -44,8 +44,15 @@ export function OutputCard({ message, completionTokens, outputCost }: OutputCard
         style={{ maxHeight: isCollapsed ? "0px" : "10000px", opacity: isCollapsed ? 0 : 1 }}
       >
         <div className="px-4 py-3">
-          {message ? (
-            <SimpleMessageBlock label={assistantRoleLabel} content={message.content} toolCalls={message.toolCalls} />
+          {messages.length ? (
+            messages.map((message, index) => (
+              <SimpleMessageBlock
+                key={index}
+                label={assistantRoleLabel}
+                content={message.content}
+                toolCalls={message.toolCalls}
+              />
+            ))
           ) : (
             <span className="text-[13px] text-muted-foreground italic">{t("logs.detail.outputCard.noResponse")}</span>
           )}

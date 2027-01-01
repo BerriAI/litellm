@@ -45,12 +45,28 @@ const classifyResponse = (response: unknown): ResponsePayload => {
   return { kind: "unknown" };
 };
 
+// A native Responses WebSocket log can contain several turns. Only terminal
+// snapshots carry the final output, including text already streamed as deltas.
+const responseTurns = (response: unknown): ResponsePayload[] => {
+  const direct = classifyResponse(response);
+  if (direct.kind !== "unknown") return [direct];
+  const events = isRecord(response) ? response.results : response;
+  if (!Array.isArray(events)) return [];
+  return events.flatMap((event: unknown) =>
+    isRecord(event) && (event.type === "response.completed" || event.type === "response.incomplete")
+      ? [classifyResponse(event.response)]
+      : [],
+  );
+};
+
 /**
  * Parse request messages and response message from log data
  */
 export const parseMessages = (request: unknown, response: unknown): ParsedMessages => ({
   requestMessages: parseRequestMessages(classifyRequest(request)),
-  responseMessage: parseResponseMessage(classifyResponse(response)),
+  responseMessages: responseTurns(response)
+    .map(parseResponseMessage)
+    .filter((message) => message !== null),
 });
 
 const parseRequestMessages = (payload: RequestPayload): ParsedMessage[] => {

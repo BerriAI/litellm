@@ -4,6 +4,38 @@ import { describe, it, expect } from "vitest";
 import { PrettyMessagesView } from "./PrettyMessagesView";
 
 describe("PrettyMessagesView", () => {
+  it.each(["raw", "wrapped"])("renders each terminal Responses WebSocket turn once (%s)", (shape) => {
+    const text = (value: string) => ({ type: "message", content: [{ type: "output_text", text: value }] });
+    const tool = { type: "function_call", name: "city_weather", arguments: "{}", call_id: "call_1" };
+    const events = [
+      { type: "response.created", response: { output: [text("Ignore this")] } },
+      { type: "response.output_text.delta", delta: "Ready" },
+      { type: "response.completed", response: { output: [text("Ready"), tool] } },
+      { type: "response.incomplete", response: { output: [text("Partial")] } },
+    ];
+    const request = { instructions: "Reply briefly", input: [] };
+    const response = shape === "raw" ? events : { results: events, usage: {} };
+
+    render(<PrettyMessagesView request={request} response={response} />);
+
+    expect(screen.getByText("Reply briefly")).toBeInTheDocument();
+    expect(screen.queryByText("Ignore this")).not.toBeInTheDocument();
+    expect(screen.getByText("Ready")).toBeInTheDocument();
+    expect(screen.getByText("city_weather")).toBeInTheDocument();
+    expect(screen.getByText("Partial")).toBeInTheDocument();
+    expect(screen.getAllByText("ASSISTANT")).toHaveLength(2);
+  });
+
+  it("does not invent a reply when a WebSocket stream ends before a terminal snapshot", () => {
+    const results = [{ type: "response.output_text.delta", delta: "unfinished" }, { type: "error" }];
+
+    render(<PrettyMessagesView request={{ input: "Hi" }} response={{ results }} />);
+
+    expect(screen.getByText("Hi")).toBeInTheDocument();
+    expect(screen.queryByText("unfinished")).not.toBeInTheDocument();
+    expect(screen.getByText("No response data available")).toBeInTheDocument();
+  });
+
   it("should render the component for standard chat completions", () => {
     const request = {
       messages: [{ role: "user", content: "Hello" }],
