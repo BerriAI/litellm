@@ -5,7 +5,7 @@ import pytest
 
 from litellm.redis.stores.connection import connect
 from litellm.redis.stores.router_cooldowns import RouterCooldownStore
-from litellm.router_utils.cooldown_cache import CooldownCache
+from litellm.router_utils.cooldown_cache import CooldownCache, CooldownCacheValue
 
 @pytest.mark.parametrize("message", ("Short error", "Rate limit " + "secret" * 100))
 @pytest.mark.parametrize("ttl", (None, 5.5, 30.0))
@@ -42,6 +42,18 @@ async def test_sync_and_async_router_cooldown_surfaces_share_active_state() -> N
     assert await cache.async_get_active_cooldowns(["absent", "dep"], None) == expected
     assert cache.get_min_cooldown(["dep"], None) == 30.0
     assert cache.get_min_cooldown(["absent"], None) == 60.0
+
+
+@pytest.mark.parametrize(("elapsed", "left"), ((0.0, 600), (400.5, 200), (599.2, 1), (600.0, 1)))
+def test_seconds_left_is_what_remains_of_the_cooldown_and_never_under_a_second(elapsed: float, left: int) -> None:
+    cooled_at: Final = 1_700_000_000.0
+    store: Final = RouterCooldownStore(connect(None).router_cooldowns())
+    cache: Final = CooldownCache(store, default_cooldown_time=60.0, clock=lambda: cooled_at + elapsed)
+    cooldown: Final = CooldownCacheValue(
+        exception_received="rate limited", status_code="429", timestamp=cooled_at, cooldown_time=600.0
+    )
+
+    assert cache.seconds_left(cooldown) == left
 
 
 def test_cooling_a_deployment_again_keeps_it_out_past_the_first_deadline() -> None:
