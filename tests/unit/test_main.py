@@ -4957,6 +4957,10 @@ def test_a_config_token_limit_a_provider_does_not_list_is_still_sent_under_drop_
         ("custom_openai/gpt-5-mini", {"max_tokens": 400}, {"max_tokens": 400}),
         ("custom_openai/gpt-4o-mini", {"max_completion_tokens": 400}, {"max_tokens": 400}),
         ("custom_openai/llama-3.1-8b", {"max_completion_tokens": 400}, {"max_tokens": 400}),
+        ("github/gpt-5-mini", {"max_completion_tokens": 400}, {"max_tokens": 400}),
+        ("aihubmix/gpt-5-mini", {"max_completion_tokens": 400}, {"max_tokens": 400}),
+        ("aiml/openai/gpt-6-luna", {"max_completion_tokens": 400}, {"max_tokens": 400}),
+        ("poe/gpt-5-mini", {"max_completion_tokens": 400}, {"max_tokens": 400}),
     ],
 )
 def test_a_config_completion_limit_keeps_its_name_for_models_whose_openai_api_refuses_max_tokens(
