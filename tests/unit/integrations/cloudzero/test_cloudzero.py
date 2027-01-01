@@ -1,13 +1,22 @@
+import asyncio
 import hashlib
-from datetime import datetime
+import json
+import threading
+from collections.abc import Callable
+from contextlib import suppress
+from datetime import datetime, timedelta, timezone
+from types import SimpleNamespace
+from typing import Final
 from unittest.mock import AsyncMock, MagicMock, patch
 
+import httpx
 import polars as pl
 import pytest
 
 from litellm.integrations.cloudzero.cloudzero import CloudZeroLogger
 from litellm.integrations.cloudzero.cz_stream_api import CloudZeroStreamer
 from litellm.integrations.cloudzero.database import LiteLLMDatabase
+from litellm.integrations.cloudzero.transform import CBFTransformer
 
 
 class TestCloudZeroHourlyExport:
@@ -189,3 +198,185 @@ class TestLiteLLMDatabaseUsageData:
 
         assert result["api_key_alias"].to_list() == ["joined", "batch-worker"]
         assert result["team_id"].to_list() == ["team-0", "team-1"]
+
+
+class _FakeCloudZero:
+    """Applies the documented rules for replace_hourly and sum, and refuses requests over the size limit."""
+
+    def __init__(self, max_request_bytes: int) -> None:
+        self.max_request_bytes = max_request_bytes
+        self.records: list[dict[str, str]] = []
+        self.requests = 0
+        self.on_request: Callable[[], None] = lambda: None
+
+    def handle(self, request: httpx.Request) -> httpx.Response:
+        self.requests += 1
+        self.on_request()
+        if len(request.content) > self.max_request_bytes:
+            return httpx.Response(413)
+        drop: Final = json.loads(request.content)
+        replaced: Final = (
+            {record["time/usage_start"] for record in drop["data"]} if drop["operation"] == "replace_hourly" else set()
+        )
+        self.records = [r for r in self.records if r["time/usage_start"] not in replaced] + drop["data"]
+        return httpx.Response(200)
+
+    def cost(self) -> float:
+        return sum(float(record["cost/cost"]) for record in self.records)
+
+
+class _DailySpendTable:
+    """The rows LiteLLM_DailyUserSpend holds, answering the export query the way Postgres does."""
+
+    def __init__(self) -> None:
+        self.rows: list[dict[str, object]] = []
+
+    def spend(self, key: str, at: datetime, usd: float) -> None:
+        self.rows.append(
+            {
+                "date": at.date().isoformat(),
+                "api_key": key,
+                "api_key_alias": key,
+                "user_email": "user@example.com",
+                "team_id": "team-1",
+                "team_alias": "team",
+                "model": "gpt-4o",
+                "model_group": "gpt-4o",
+                "custom_llm_provider": "openai",
+                "prompt_tokens": 1,
+                "completion_tokens": 1,
+                "spend": usd,
+                "successful_requests": 1,
+                "updated_at": at,
+            }
+        )
+
+    async def query_raw(
+        self, query: str, start: datetime | None, end: datetime | None, limit: int | None = None
+    ) -> list[dict[str, object]]:
+        updated: Final = [
+            row
+            for row in self.rows
+            if (start is None or row["updated_at"] >= start) and (end is None or row["updated_at"] <= end)
+        ]
+        dates: Final = {row["date"] for row in updated}
+        whole_days: Final = "dus.date IN (SELECT" in query
+        return ([row for row in self.rows if row["date"] in dates] if whole_days else updated)[:limit]
+
+
+@pytest.fixture
+def cloudzero(monkeypatch: pytest.MonkeyPatch) -> _FakeCloudZero:
+    max_request_bytes: Final = 5_000
+    monkeypatch.setattr(
+        "litellm.integrations.cloudzero.cz_stream_api.CLOUDZERO_MAX_REQUEST_BYTES", max_request_bytes
+    )
+    fake: Final = _FakeCloudZero(max_request_bytes)
+    client: Final = httpx.Client
+    monkeypatch.setattr(httpx, "Client", lambda **_: client(transport=httpx.MockTransport(fake.handle)))
+    return fake
+
+
+@pytest.fixture
+def table(monkeypatch: pytest.MonkeyPatch) -> _DailySpendTable:
+    daily_spend: Final = _DailySpendTable()
+    monkeypatch.setattr(
+        LiteLLMDatabase, "_ensure_prisma_client", lambda _: SimpleNamespace(db=SimpleNamespace(query_raw=daily_spend.query_raw))
+    )
+    return daily_spend
+
+
+async def _run_hourly_job(monkeypatch: pytest.MonkeyPatch, now: datetime) -> None:
+    clock: Final = MagicMock()
+    clock.now.return_value = now
+    monkeypatch.setattr("litellm.integrations.cloudzero.cloudzero.datetime", clock)
+    await CloudZeroLogger(api_key="test", connection_id="test")._hourly_usage_data_export()
+
+
+@pytest.mark.asyncio
+async def test_hourly_export_keeps_the_earlier_spend_of_keys_that_went_quiet(
+    monkeypatch: pytest.MonkeyPatch, cloudzero: _FakeCloudZero, table: _DailySpendTable
+) -> None:
+    day: Final = datetime(2026, 10, 5, tzinfo=timezone.utc)
+    table.spend("morning", day + timedelta(hours=9, minutes=30), 100.0)
+    await _run_hourly_job(monkeypatch, day + timedelta(hours=10))
+    table.spend("afternoon", day + timedelta(hours=15, minutes=30), 1.0)
+    await _run_hourly_job(monkeypatch, day + timedelta(hours=16))
+
+    assert cloudzero.cost() == 101.0
+
+
+@pytest.mark.asyncio
+async def test_a_day_larger_than_one_request_arrives_whole_and_only_once(
+    monkeypatch: pytest.MonkeyPatch, cloudzero: _FakeCloudZero, table: _DailySpendTable
+) -> None:
+    at: Final = datetime(2026, 10, 5, 9, 30, tzinfo=timezone.utc)
+    for number in range(25):
+        table.spend(f"key-{number}", at, 1.0)
+
+    for hour in (10, 11):
+        await _run_hourly_job(monkeypatch, at.replace(hour=hour, minute=0))
+        assert cloudzero.cost() == 25.0
+    assert cloudzero.requests > 2
+
+
+@pytest.mark.asyncio
+async def test_a_sum_export_of_a_window_sends_only_the_rows_updated_in_it(
+    cloudzero: _FakeCloudZero, table: _DailySpendTable
+) -> None:
+    day: Final = datetime(2026, 10, 5, tzinfo=timezone.utc)
+    table.spend("morning", day + timedelta(hours=9), 100.0)
+    table.spend("afternoon", day + timedelta(hours=15), 1.0)
+
+    await CloudZeroLogger(api_key="test", connection_id="test").export_usage_data(
+        operation="sum", start_time_utc=day + timedelta(hours=14), end_time_utc=day + timedelta(hours=16)
+    )
+
+    assert cloudzero.cost() == 1.0
+
+
+@pytest.mark.asyncio
+async def test_the_proxy_keeps_serving_while_an_export_is_transformed_and_sent(
+    monkeypatch: pytest.MonkeyPatch, cloudzero: _FakeCloudZero, table: _DailySpendTable
+) -> None:
+    loop: Final = asyncio.get_running_loop()
+    served: Final[list[bool]] = []
+
+    def another_request_is_served() -> None:
+        answered: Final = threading.Event()
+        loop.call_soon_threadsafe(answered.set)
+        served.append(answered.wait(timeout=2))
+
+    transform: Final = CBFTransformer.transform
+
+    def watched_transform(self: CBFTransformer, data: pl.DataFrame) -> pl.DataFrame:
+        another_request_is_served()
+        return transform(self, data)
+
+    monkeypatch.setattr(CBFTransformer, "transform", watched_transform)
+    cloudzero.on_request = another_request_is_served
+    table.spend("morning", datetime(2026, 10, 5, 9, 30, tzinfo=timezone.utc), 1.0)
+
+    await CloudZeroLogger(api_key="test", connection_id="test").export_usage_data()
+
+    assert served == [True, True]
+
+
+@pytest.mark.asyncio
+async def test_two_exports_at_once_do_not_double_a_day_larger_than_one_request(
+    cloudzero: _FakeCloudZero, table: _DailySpendTable
+) -> None:
+    for number in range(25):
+        table.spend(f"key-{number}", datetime(2026, 10, 5, 9, 30, tzinfo=timezone.utc), 1.0)
+    both_sending: Final = threading.Barrier(2)
+
+    def wait_for_the_other_export() -> None:
+        with suppress(threading.BrokenBarrierError):
+            both_sending.wait(timeout=0.3)
+
+    cloudzero.on_request = wait_for_the_other_export
+
+    await asyncio.gather(
+        *(CloudZeroLogger(api_key="test", connection_id="test").export_usage_data() for _ in range(2))
+    )
+
+    assert cloudzero.cost() == 25.0
