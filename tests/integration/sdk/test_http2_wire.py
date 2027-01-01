@@ -61,6 +61,7 @@ class PeerLog:
     all_held_arrived: asyncio.Event = field(default_factory=asyncio.Event)
     token_requests: queue.SimpleQueue[str] = field(default_factory=queue.SimpleQueue)
     counted_client_ports: queue.SimpleQueue[int] = field(default_factory=queue.SimpleQueue)
+    hung_up_streams: queue.SimpleQueue[str] = field(default_factory=queue.SimpleQueue)
 
 
 @dataclass(frozen=True, slots=True)
@@ -140,6 +141,17 @@ async def _peer(log: PeerLog, scope: Scope, receive: ASGIReceiveCallable, send: 
     if scope["path"].endswith(":search"):
         await _send_json(send, {"results": [{"id": f"http/{version}"}]})
         return
+    if scope["path"] == "/hang-up-stream":
+        await send(
+            HTTPResponseStartEvent(
+                type="http.response.start", status=200, headers=[(b"content-type", b"text/event-stream")]
+            )
+        )
+        await send(HTTPResponseBodyEvent(type="http.response.body", body=b"data: first\n\n", more_body=True))
+        while (await receive())["type"] != "http.disconnect":
+            pass
+        log.hung_up_streams.put(version)
+        return
     if scope["path"] == "/stream":
         await send(
             HTTPResponseStartEvent(
@@ -176,6 +188,18 @@ async def _send_json(send: ASGISendCallable, body: dict[str, object]) -> None:
 
 @pytest.fixture
 def http2_tls_peer(tmp_path_factory: pytest.TempPathFactory) -> Iterator[TlsPeer]:
+    with _serving_tls_peer(tmp_path_factory, Config().h2_max_concurrent_streams) as peer:
+        yield peer
+
+
+@pytest.fixture
+def one_stream_http2_tls_peer(tmp_path_factory: pytest.TempPathFactory) -> Iterator[TlsPeer]:
+    with _serving_tls_peer(tmp_path_factory, 1) as peer:
+        yield peer
+
+
+@contextmanager
+def _serving_tls_peer(tmp_path_factory: pytest.TempPathFactory, streams_per_connection: int) -> Iterator[TlsPeer]:
     cert_file, key_file = _write_self_signed_cert(tmp_path_factory.mktemp("h2certs"))
     port: Final = allocate_port()
     shutdown: Final = threading.Event()
@@ -188,6 +212,7 @@ def http2_tls_peer(tmp_path_factory: pytest.TempPathFactory) -> Iterator[TlsPeer
         config.certfile = str(cert_file)
         config.keyfile = str(key_file)
         config.alpn_protocols = ["h2", "http/1.1"]
+        config.h2_max_concurrent_streams = streams_per_connection
         loop.run_until_complete(
             serve(functools.partial(_peer, log), config, shutdown_trigger=lambda: asyncio.to_thread(shutdown.wait))
         )
@@ -870,6 +895,30 @@ def test_async_http2_handler_opens_another_connection_once_the_streams_run_out(
 
     assert search_ids == ["held-together"] * HELD_SEARCHES
     assert len(client_ports) == 2
+
+
+def test_async_http2_handler_answers_after_a_stream_hung_up_on_a_one_stream_server(
+    monkeypatch: pytest.MonkeyPatch, one_stream_http2_tls_peer: TlsPeer
+) -> None:
+    from litellm.llms.custom_httpx.http_handler import AsyncHTTPHandler
+
+    peer: Final = one_stream_http2_tls_peer
+    _trust_peer_without_global_http2(monkeypatch, peer)
+
+    async def _hang_up_then_search() -> list[str]:
+        handler: Final = AsyncHTTPHandler(ssl_verify=str(peer.cert_file), http2=True)
+        try:
+            async with handler.client.stream("POST", f"{peer.url}/hang-up-stream", json={}) as hung_up:
+                assert await anext(aiter(hung_up.aiter_bytes())) == b"data: first\n\n"
+            return [
+                (await handler.post(f"{peer.url}/after-hang-up:search", json={})).json()["results"][0]["id"]
+                for _ in range(3)
+            ]
+        finally:
+            await handler.close()
+
+    assert asyncio.run(_hang_up_then_search()) == ["http/2", "http/2", "http/2"]
+    assert peer.log.hung_up_streams.get(timeout=HOLD_SECONDS) == "2"
 
 
 def test_http2_transport_opens_no_more_connections_than_its_cap(http2_tls_peer: TlsPeer) -> None:

@@ -1,3 +1,4 @@
+import asyncio
 import contextlib
 import functools
 import threading
@@ -12,9 +13,9 @@ from h2.config import H2Configuration
 from h2.connection import H2Connection
 from h2.errors import ErrorCodes
 from h2.events import ConnectionTerminated, DataReceived, Event, ResponseReceived, StreamEnded, StreamReset
-from h2.exceptions import NoAvailableStreamIDError, ProtocolError
-from h2.stream import StreamState
-from hyperframe.frame import Frame, GoAwayFrame
+from h2.exceptions import NoAvailableStreamIDError, ProtocolError, StreamClosedError
+from h2.stream import StreamClosedBy, StreamState
+from hyperframe.frame import DataFrame, Frame, GoAwayFrame, RstStreamFrame
 from typing_extensions import override
 
 _AWAITING_AN_ANSWER: Final = frozenset({StreamState.OPEN, StreamState.HALF_CLOSED_LOCAL})
@@ -54,6 +55,10 @@ class DrainingH2Connection(H2Connection):
     def draining(self) -> bool:
         return self._graceful_goaway is not None
 
+    @property
+    def has_data_to_send(self) -> bool:
+        return bool(self._data_to_send)
+
     def report_goaway(self) -> ConnectionTerminated | None:
         goaway: Final = self._graceful_goaway
         if goaway is None or self._goaway_reported:
@@ -71,6 +76,13 @@ class DrainingH2Connection(H2Connection):
         if 0 < goaway.last_stream_id < stream_id:
             return httpcore.ConnectionNotAvailable()
         return httpcore.RemoteProtocolError(_terminated_by(goaway))
+
+    def cancel_if_open(self, stream_id: int) -> None:
+        stream: Final = self.streams.get(stream_id)
+        if stream is None or stream.closed:
+            return
+        with contextlib.suppress(ProtocolError):
+            self.reset_stream(stream_id, ErrorCodes.CANCEL)
 
     @override
     def get_next_available_stream_id(self) -> int:
@@ -94,6 +106,19 @@ class DrainingH2Connection(H2Connection):
             return events
         report: Final = self.report_goaway()
         return events if report is None else [*events, report]
+
+    @override
+    def _handle_data_on_closed_stream(
+        self,
+        events: list[Event],  # mutable-ok: h2 API
+        exc: StreamClosedError,
+        frame: DataFrame,
+    ) -> tuple[list[Frame], list[Event]]:  # mutable-ok: h2 API
+        frames: Final = super()._handle_data_on_closed_stream(events, exc, frame)
+        if self._stream_closed_by(frame.stream_id) is not StreamClosedBy.SEND_RST_STREAM:
+            return frames
+        replies, received = frames
+        return [reply for reply in replies if not isinstance(reply, RstStreamFrame)], received
 
     def _awaiting_an_answer(self) -> Iterator[int]:
         return (
@@ -185,6 +210,18 @@ class _DrainingAsyncHTTP2Connection(httpcore.AsyncHTTP2Connection):
     def is_available(self) -> bool:
         return super().is_available() and not self._draining_h2_state.draining
 
+    @override
+    async def _response_closed(self, stream_id: int) -> None:
+        self._draining_h2_state.cancel_if_open(stream_id)
+        await super()._response_closed(stream_id)
+
+    @override
+    async def _write_outgoing_data(self, request: httpcore.Request) -> None:
+        if self._draining_h2_state.has_data_to_send:
+            await asyncio.shield(super()._write_outgoing_data(request))
+        elif self._write_exception is not None:
+            raise self._write_exception
+
 
 class _DrainingHTTP2Connection(httpcore.HTTP2Connection):
     def __init__(
@@ -258,6 +295,7 @@ class _DrainingHTTP2Connection(httpcore.HTTP2Connection):
     @override
     def _response_closed(self, stream_id: int) -> None:
         self._draining_h2_state.done_opening(stream_id)
+        self._draining_h2_state.cancel_if_open(stream_id)
         super()._response_closed(stream_id)
 
     @override
