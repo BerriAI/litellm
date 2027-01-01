@@ -15,6 +15,7 @@ from litellm.litellm_core_utils.url_utils import (
     OutboundDNSResolutionError,
     SSRFError,
     assert_same_origin,
+    connect_host_for_bind_host,
     encode_url_path_segment,
     encode_url_path_segments,
     ensure_api_route,
@@ -61,6 +62,25 @@ def test_is_https_url_with_host(url: str, expected: bool) -> None:
 )
 def test_is_local_host_and_is_loopback_host(host: str, local: bool, loopback: bool) -> None:
     assert (is_local_host(host), is_loopback_host(host)) == (local, loopback)
+
+
+@pytest.mark.parametrize(
+    ("host", "expected"),
+    (
+        ("0.0.0.0", "127.0.0.1"),
+        ("::", "::1"),
+        ("[::]", "::1"),
+        ("0:0:0:0:0:0:0:0", "::1"),
+        ("127.0.0.1", "127.0.0.1"),
+        ("[::1]", "[::1]"),
+        ("localhost", "localhost"),
+        ("10.20.30.40", "10.20.30.40"),
+        ("proxy.example.com", "proxy.example.com"),
+        ("", ""),
+    ),
+)
+def test_connect_host_for_bind_host_only_rewrites_unspecified_addresses(host: str, expected: str) -> None:
+    assert connect_host_for_bind_host(host) == expected
 
 
 @pytest.fixture
