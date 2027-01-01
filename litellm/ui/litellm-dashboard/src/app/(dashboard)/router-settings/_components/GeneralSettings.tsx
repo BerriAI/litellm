@@ -85,14 +85,15 @@ const SettingStatusBadge: React.FC<{ storedInDb: boolean | null }> = ({ storedIn
 
 const SettingValueEditor: React.FC<{
   setting: generalSettingsItem;
+  disabled?: boolean;
   onChange: (fieldName: string, newValue: GeneralSettingsItem["field_value"]) => void;
-}> = ({ setting, onChange }) => {
+}> = ({ setting, disabled = false, onChange }) => {
   const { t } = useTranslation();
   if (setting.field_name === "request_tag_mappings") {
     return (
       <RequestTagMappingsEditor
         value={setting.field_value}
-        disabled={setting.editable === false}
+        disabled={disabled || setting.editable === false}
         onChange={(rules) => onChange(setting.field_name, rules)}
       />
     );
@@ -101,6 +102,7 @@ const SettingValueEditor: React.FC<{
     return (
       <Input
         aria-label={setting.field_name}
+        disabled={disabled}
         value={toStringValue(setting.field_value)}
         onChange={(event) => onChange(setting.field_name, event.target.value)}
       />
@@ -111,6 +113,7 @@ const SettingValueEditor: React.FC<{
       <Input
         type="number"
         step={1}
+        disabled={disabled}
         className={NUMERIC_INPUT_WIDTH}
         value={setting.field_value == null ? "" : String(setting.field_value)}
         onChange={(event) => onChange(setting.field_name, toNumericValue(event.target.value))}
@@ -120,6 +123,7 @@ const SettingValueEditor: React.FC<{
   if (setting.field_type === "Boolean") {
     return (
       <Switch
+        disabled={disabled}
         checked={setting.field_value === true || setting.field_value === "true"}
         onCheckedChange={(checked) => onChange(setting.field_name, checked)}
       />
@@ -132,6 +136,7 @@ const SettingValueEditor: React.FC<{
         min={0}
         max={1}
         step={0.05}
+        disabled={disabled}
         className={NUMERIC_INPUT_WIDTH}
         value={setting.field_value == null ? "" : String(setting.field_value)}
         onChange={(event) => onChange(setting.field_name, toNumericValue(event.target.value))}
@@ -146,6 +151,7 @@ const SettingValueEditor: React.FC<{
           type="number"
           min={0.01}
           step={0.25}
+          disabled={disabled}
           value={setting.field_value == null ? "" : String(setting.field_value)}
           onChange={(event) => onChange(setting.field_name, toNumericValue(event.target.value))}
         />
@@ -157,6 +163,7 @@ const SettingValueEditor: React.FC<{
       <Input
         key={String(setting.stored_in_db)}
         aria-label={setting.field_name}
+        disabled={disabled}
         placeholder={t("routerSettings.generalSettings.listPlaceholder")}
         defaultValue={fromListValue(setting.field_value)}
         onChange={(event) => onChange(setting.field_name, toListValue(event.target.value))}
@@ -166,6 +173,7 @@ const SettingValueEditor: React.FC<{
   if (setting.field_type === "Select") {
     return (
       <Select
+        disabled={disabled}
         value={typeof setting.field_value === "string" ? setting.field_value : null}
         onValueChange={(newValue) => onChange(setting.field_name, newValue)}
       >
@@ -190,7 +198,8 @@ export const PromptCachingPanel: React.FC<{
   accessToken: string;
   settings: generalSettingsItem[];
   onChange: (fieldName: string, newValue: GeneralSettingsItem["field_value"]) => void;
-}> = ({ accessToken, settings, onChange }) => {
+  onSaved?: (fieldName: string) => void;
+}> = ({ accessToken, settings, onChange, onSaved }) => {
   const { t } = useTranslation();
   const updateSetting = useUpdateGeneralSetting(accessToken);
   const deleteSetting = useDeleteGeneralSetting(accessToken);
@@ -218,6 +227,7 @@ export const PromptCachingPanel: React.FC<{
       } else {
         await updateSetting.mutateAsync({ field_name: fieldName, field_value: value });
       }
+      onSaved?.(fieldName);
       setSaved(true);
     } catch (error) {
       setErrorMessage(extractProxyErrorMessage(error) ?? t("routerSettings.generalSettings.updateFailed"));
@@ -314,7 +324,8 @@ const GeneralSettings: React.FC<GeneralSettingsPageProps> = ({ accessToken, user
   const updateSetting = useUpdateGeneralSetting(accessToken);
   const deleteSetting = useDeleteGeneralSetting(accessToken);
 
-  const initializedTokenRef = useRef<string | null>(null);
+  const lastTokenRef = useRef<string | null>(null);
+  const dirtyFieldsRef = useRef<Set<string>>(new Set());
   const pendingFieldsRef = useRef<Set<string>>(new Set());
   const [pendingFields, setPendingFields] = useState<Record<string, "update" | "reset" | undefined>>({});
   const [savedFields, setSavedFields] = useState<Record<string, boolean | undefined>>({});
@@ -323,14 +334,28 @@ const GeneralSettings: React.FC<GeneralSettingsPageProps> = ({ accessToken, user
     if (!accessToken || !generalSettingsQuery.data) {
       return;
     }
-    if (initializedTokenRef.current === accessToken) {
+    const tokenChanged = lastTokenRef.current !== accessToken;
+    lastTokenRef.current = accessToken;
+
+    if (tokenChanged) {
+      dirtyFieldsRef.current.clear();
+      setValue("rows", new GeneralSettingsRows(generalSettingsQuery.data));
       return;
     }
-    initializedTokenRef.current = accessToken;
-    setValue("rows", new GeneralSettingsRows(generalSettingsQuery.data));
-  }, [accessToken, generalSettingsQuery.data, setValue]);
+
+    const currentRows = getValues().rows.items;
+    const currentByName = new Map(currentRows.map((item) => [item.field_name, item]));
+    const merged = generalSettingsQuery.data.map((freshItem) => {
+      const keepLocal =
+        dirtyFieldsRef.current.has(freshItem.field_name) || pendingFieldsRef.current.has(freshItem.field_name);
+      const localItem = currentByName.get(freshItem.field_name);
+      return keepLocal && localItem ? localItem : freshItem;
+    });
+    setValue("rows", new GeneralSettingsRows(merged));
+  }, [accessToken, generalSettingsQuery.data, getValues, setValue]);
 
   const handleInputChange = (fieldName: string, newValue: GeneralSettingsItem["field_value"]) => {
+    dirtyFieldsRef.current.add(fieldName);
     clearErrors("root.serverError");
     setSavedFields((prev) => (prev[fieldName] ? { ...prev, [fieldName]: undefined } : prev));
     setValue(
@@ -351,6 +376,7 @@ const GeneralSettings: React.FC<GeneralSettingsPageProps> = ({ accessToken, user
 
     try {
       await deleteSetting.mutateAsync({ field_name: fieldName });
+      dirtyFieldsRef.current.delete(fieldName);
       const latest = generalSettingsSchema.parse(getValues()).rows.items;
       setValue("rows", resetGeneralSetting(latest, fieldName));
       setSavedFields((prev) => ({ ...prev, [fieldName]: true }));
@@ -386,6 +412,7 @@ const GeneralSettings: React.FC<GeneralSettingsPageProps> = ({ accessToken, user
 
     try {
       await updateSetting.mutateAsync({ field_name: fieldName, field_value: action.value });
+      dirtyFieldsRef.current.delete(fieldName);
       const latest = generalSettingsSchema.parse(getValues()).rows.items;
       setValue(
         "rows",
@@ -433,7 +460,12 @@ const GeneralSettings: React.FC<GeneralSettingsPageProps> = ({ accessToken, user
           <Fallbacks accessToken={accessToken} userRole={userRole} userID={userID} />
         </TabsContent>
         <TabsContent value="prompt-caching" keepMounted>
-          <PromptCachingPanel accessToken={accessToken} settings={generalSettings} onChange={handleInputChange} />
+          <PromptCachingPanel
+            accessToken={accessToken}
+            settings={generalSettings}
+            onChange={handleInputChange}
+            onSaved={(fieldName) => dirtyFieldsRef.current.delete(fieldName)}
+          />
         </TabsContent>
         <TabsContent value="general" keepMounted>
           <Card>
@@ -469,7 +501,7 @@ const GeneralSettings: React.FC<GeneralSettingsPageProps> = ({ accessToken, user
                             </p>
                           </TableCell>
                           <TableCell>
-                            <SettingValueEditor setting={value} onChange={handleInputChange} />
+                            <SettingValueEditor setting={value} disabled={isRowPending} onChange={handleInputChange} />
                           </TableCell>
                           <TableCell>
                             <SettingStatusBadge storedInDb={value.stored_in_db} />

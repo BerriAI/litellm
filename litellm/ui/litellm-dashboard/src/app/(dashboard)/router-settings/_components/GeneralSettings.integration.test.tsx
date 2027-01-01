@@ -250,11 +250,14 @@ describe("GeneralSettings General tab", () => {
     const throttleRow = await settingsRow("budget_exceeded_throttle_percentage");
 
     await user.click(within(budgetRow).getByRole("button", { name: /update/i }));
+    expect(within(budgetRow).getByRole("spinbutton")).toBeDisabled();
+    expect(within(throttleRow).getByRole("spinbutton")).toBeEnabled();
     fireEvent.change(within(throttleRow).getByRole("spinbutton"), { target: { value: "0.75" } });
     expect(numericValueIn(throttleRow)).toBe(0.75);
 
     resolvePost({});
     expect(await within(budgetRow).findByRole("status")).toHaveTextContent(/saved/i);
+    expect(within(budgetRow).getByRole("spinbutton")).toBeEnabled();
     expect(numericValueIn(throttleRow)).toBe(0.75);
 
     vi.mocked(apiClient.post).mockImplementation(
@@ -264,11 +267,45 @@ describe("GeneralSettings General tab", () => {
         }),
     );
     await user.click(within(budgetRow).getByRole("button", { name: /reset max_ui_session_budget/i }));
+    expect(within(budgetRow).getByRole("spinbutton")).toBeDisabled();
     fireEvent.change(within(throttleRow).getByRole("spinbutton"), { target: { value: "0.5" } });
 
     resolvePost({});
     expect(await within(budgetRow).findByRole("status")).toHaveTextContent(/saved/i);
     expect(numericValueIn(throttleRow)).toBe(0.5);
+  });
+
+  it("merges fresh refetched settings into untouched rows while preserving edited rows", async () => {
+    const user = userEvent.setup();
+    vi.mocked(apiClient.get)
+      .mockResolvedValueOnce(SETTINGS_FIXTURE)
+      .mockResolvedValueOnce(
+        SETTINGS_FIXTURE.map((item) => {
+          if (item.field_name === "max_ui_session_budget") {
+            return { ...item, field_value: 99 };
+          }
+          if (item.field_name === "budget_exceeded_throttle_percentage") {
+            return { ...item, field_value: 0.4 };
+          }
+          return item;
+        }),
+      );
+
+    renderWithProviders(<GeneralSettings accessToken="token" userRole="Admin" userID="user" />);
+    await user.click(screen.getByRole("tab", { name: "General" }));
+
+    const budgetRow = await settingsRow("max_ui_session_budget");
+    const throttleRow = await settingsRow("budget_exceeded_throttle_percentage");
+
+    fireEvent.change(within(throttleRow).getByRole("spinbutton"), { target: { value: "0.85" } });
+    expect(numericValueIn(throttleRow)).toBe(0.85);
+
+    await testQueryClient.invalidateQueries();
+
+    await waitFor(() => {
+      expect(numericValueIn(budgetRow)).toBe(99);
+    });
+    expect(numericValueIn(throttleRow)).toBe(0.85);
   });
 });
 
