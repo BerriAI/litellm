@@ -9,12 +9,16 @@ export default function CustomerBudgetCompactFields({
   disabled,
   id,
   modelScope,
+  invalid,
+  errorId,
 }: {
   fields: BudgetEditorFields;
   onChange: (fields: BudgetEditorFields) => void;
   disabled: boolean;
   id: string;
   modelScope?: CustomerModelScope;
+  invalid?: boolean;
+  errorId?: string;
 }) {
   return (
     <CustomerBudgetFields
@@ -23,6 +27,8 @@ export default function CustomerBudgetCompactFields({
       idPrefix={id}
       modelScope={modelScope}
       disabled={disabled}
+      invalid={invalid}
+      errorId={errorId}
       unavailablePeriods={fields.budgetWindows
         .filter(({ maxBudget }) => maxBudget.trim() !== "")
         .map(({ budget }) => budget.budget_duration)}

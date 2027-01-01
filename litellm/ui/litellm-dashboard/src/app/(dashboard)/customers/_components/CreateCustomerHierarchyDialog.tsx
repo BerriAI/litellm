@@ -177,9 +177,11 @@ function CreateForm(props: Props) {
                         ? "customerPortal.hierarchy.memberLimitsHelp"
                         : "customerPortal.hierarchy.teamLimitsHelp",
                     )}
+                    invalid={Boolean(fieldState.error)}
+                    errorId="hierarchy-budget-error"
                     onChange={(patch) => handleLimitsChange(patch, field.onChange)}
                   />
-                  <FieldError errors={[fieldState.error]} />
+                  <FieldError id="hierarchy-budget-error" errors={[fieldState.error]} />
                 </div>
               );
             }}

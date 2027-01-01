@@ -18,9 +18,19 @@ interface Props {
   disabled?: boolean;
   modelScope?: CustomerModelScope;
   unavailablePeriods?: readonly string[];
+  invalid?: boolean;
+  errorId?: string;
 }
 
-function AmountField({ fields, onChange, idPrefix, disabled, name }: Props & { name: "maxBudget" | "softBudget" }) {
+function AmountField({
+  fields,
+  onChange,
+  idPrefix,
+  disabled,
+  invalid,
+  errorId,
+  name,
+}: Props & { name: "maxBudget" | "softBudget" }) {
   const { t } = useTranslation();
   const label = t(`customerPortal.hierarchy.${name}`);
   return (
@@ -32,6 +42,8 @@ function AmountField({ fields, onChange, idPrefix, disabled, name }: Props & { n
         id={`${idPrefix}-${name}`}
         label={label}
         disabled={disabled}
+        aria-invalid={invalid}
+        aria-describedby={invalid ? errorId : undefined}
         value={fields[name]}
         onChange={(value) => onChange(name, value)}
       />
@@ -72,12 +84,16 @@ export function CustomerBudgetLimitFields({
   idPrefix,
   disabled = false,
   unavailablePeriods,
+  invalid,
+  errorId,
 }: {
   fields: Pick<BudgetFields, "maxBudget" | "budgetDuration" | "tpm" | "rpm">;
   onChange: (key: "maxBudget" | "budgetDuration" | "tpm" | "rpm", value: string) => void;
   idPrefix: string;
   disabled?: boolean;
   unavailablePeriods?: readonly string[];
+  invalid?: boolean;
+  errorId?: string;
 }) {
   const { t } = useTranslation();
   return (
@@ -90,6 +106,8 @@ export function CustomerBudgetLimitFields({
           id={`${idPrefix}-budget`}
           label={t("customerPortal.createDialog.spendLimitLabel")}
           disabled={disabled}
+          aria-invalid={invalid}
+          aria-describedby={invalid ? errorId : undefined}
           value={fields.maxBudget}
           onChange={(value) => onChange("maxBudget", value)}
         >

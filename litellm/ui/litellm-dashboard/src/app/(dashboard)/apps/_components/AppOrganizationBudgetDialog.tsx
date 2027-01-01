@@ -277,6 +277,8 @@ function OrganizationAppForm({
               onChange: changeBudget,
               disabled: busy,
               id: "org-app-override",
+              invalid: Boolean(form.formState.errors.budget),
+              errorId: "org-app-budget-error",
             }}
             source={{
               profiles: groups,
@@ -292,7 +294,7 @@ function OrganizationAppForm({
               },
             }}
           />
-          <FieldError errors={[form.formState.errors.budget]} />
+          <FieldError id="org-app-budget-error" errors={[form.formState.errors.budget]} />
         </div>
         <p className="text-xs text-muted-foreground">
           {t("apps.onlyThisPair", { customer: organizationAlias || organizationId, alias: resource.alias })}

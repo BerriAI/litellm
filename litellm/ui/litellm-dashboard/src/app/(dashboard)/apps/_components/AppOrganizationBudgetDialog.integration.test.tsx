@@ -8,6 +8,7 @@ vi.mock("sonner", () => ({ toast: { success: vi.fn(), error: vi.fn() } }));
 
 const requests: Array<{ method: string; path: string; body: unknown }> = [];
 let rejectSave = false;
+let customOverrideBudget = false;
 let holdSave: (() => void) | null = null;
 let saveHoldPromise: Promise<void> | null = null;
 const onClose = vi.fn();
@@ -28,6 +29,7 @@ const sampleApp: App = {
 beforeEach(() => {
   requests.length = 0;
   rejectSave = false;
+  customOverrideBudget = false;
   holdSave = null;
   saveHoldPromise = null;
   onClose.mockClear();
@@ -50,7 +52,7 @@ beforeEach(() => {
           app_id: "app-1",
           customer_org_id: "org-1",
           budget_id: null,
-          budget: null,
+          budget: customOverrideBudget ? { max_budget: 50, budget_duration: "30d" } : null,
         };
         return Response.json(association);
       }
@@ -79,6 +81,23 @@ afterEach(() => {
 });
 
 describe("AppOrganizationBudgetDialog", () => {
+  it("marks invalid custom budget input with aria-invalid and aria-describedby without sending a request", async () => {
+    customOverrideBudget = true;
+    renderWithProviders(
+      <AppOrganizationBudgetDialog app={sampleApp} organizationId="org-1" organizationAlias="Acme" onClose={onClose} />,
+    );
+
+    const budgetInput = await screen.findByRole("spinbutton", { name: "Max Budget (USD)" });
+    fireEvent.change(budgetInput, { target: { value: "-10" } });
+    fireEvent.click(screen.getByRole("button", { name: "Save app budget" }));
+
+    const alert = await screen.findByRole("alert");
+    expect(alert).toHaveAttribute("id", "org-app-budget-error");
+    expect(budgetInput).toHaveAttribute("aria-invalid", "true");
+    expect(budgetInput).toHaveAttribute("aria-describedby", "org-app-budget-error");
+    expect(requests).toHaveLength(0);
+  });
+
   it("renders server errors inline without closing the dialog", async () => {
     rejectSave = true;
     renderWithProviders(

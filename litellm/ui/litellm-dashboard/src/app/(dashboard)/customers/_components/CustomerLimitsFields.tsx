@@ -193,6 +193,8 @@ export default function CustomerLimitsFields({
   idPrefix,
   loading = false,
   inheritedOption,
+  invalid,
+  errorId,
 }: {
   fields: CustomerLimits;
   disabled: boolean;
@@ -203,6 +205,8 @@ export default function CustomerLimitsFields({
   idPrefix: string;
   loading?: boolean;
   inheritedOption?: { label: string; summary: string };
+  invalid?: boolean;
+  errorId?: string;
 }) {
   const selectSource = (value: string | null) => {
     if (value === "inherit") return onChange({ budgetMode: "inherit" });
@@ -242,6 +246,8 @@ export default function CustomerLimitsFields({
         }}
         disabled={disabled}
         idPrefix={idPrefix}
+        invalid={invalid}
+        errorId={errorId}
         onChange={changeLimit}
       />
     </CustomerBudgetEditor>

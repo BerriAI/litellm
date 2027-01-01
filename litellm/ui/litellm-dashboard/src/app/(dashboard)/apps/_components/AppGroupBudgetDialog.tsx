@@ -272,6 +272,8 @@ function GroupBudgetForm({
               fields: budget,
               onChange: handleBudgetChange,
               disabled: isSubmitting,
+              invalid: Boolean(form.formState.errors.budget),
+              errorId: "app-group-budget-error",
             }}
             source={{
               profiles,
@@ -285,7 +287,7 @@ function GroupBudgetForm({
               },
             }}
           />
-          <FieldError errors={[form.formState.errors.budget]} />
+          <FieldError id="app-group-budget-error" errors={[form.formState.errors.budget]} />
         </div>
         {target.kind === "group" && (
           <a className="text-sm text-primary hover:underline" href={`${uiHref("customers/settings")}?tab=app-group`}>

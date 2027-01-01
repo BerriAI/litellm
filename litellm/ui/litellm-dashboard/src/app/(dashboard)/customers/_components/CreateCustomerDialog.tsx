@@ -137,12 +137,14 @@ export default function CreateCustomerDialog({ open, onOpenChange, onCreated }: 
                       summary: t("customerPortal.budgetGroups.organizationDefaultHelp"),
                     }}
                     disabled={isSubmitting}
+                    invalid={Boolean(fieldState.error)}
+                    errorId="create-customer-limits-error"
                     onChange={(patch) => {
                       field.onChange({ ...effectiveFields, ...patch });
                       clearLimitsErrors();
                     }}
                   />
-                  <FieldError errors={[fieldState.error]} />
+                  <FieldError id="create-customer-limits-error" errors={[fieldState.error]} />
                 </div>
               );
             }}

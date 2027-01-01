@@ -12,6 +12,7 @@ export default function CustomerBudgetAmountInput({
   children,
   compact = false,
   "aria-describedby": describedBy,
+  "aria-invalid": invalid,
 }: {
   id: string;
   label: string;
@@ -22,6 +23,7 @@ export default function CustomerBudgetAmountInput({
   children?: ReactNode;
   compact?: boolean;
   "aria-describedby"?: string;
+  "aria-invalid"?: boolean;
 }) {
   const { t } = useTranslation();
   return (
@@ -35,6 +37,7 @@ export default function CustomerBudgetAmountInput({
         id={id}
         aria-label={label}
         aria-describedby={describedBy}
+        aria-invalid={invalid || undefined}
         type="number"
         min={0}
         step="any"
