@@ -7,14 +7,14 @@ use std::{
     collections::hash_map::RandomState,
     hash::BuildHasher,
     sync::{
-        Arc, Mutex,
+        Arc,
         atomic::{AtomicBool, Ordering},
     },
     time::Duration,
 };
 
 use litellm_redis_client::{RedisClient, Ttl, commands};
-use tokio::runtime::Handle;
+use tokio::{runtime::Handle, sync::watch};
 
 use crate::{
     Error,
@@ -25,13 +25,17 @@ const WRITERS: &str = "spend_counter_writers";
 
 const BEAT_EVERY: Duration = Duration::from_secs(1);
 
-/// How long a counter seeded from a twin lives while its reader cannot yet judge the twin's
-/// writers: the two heartbeats that make the reader [`Writers::ready`].
+/// How long a counter seeded from a twin lives when its reader could not judge the twin's writers
+/// within [`READY_WITHIN`], so the next seed judges them again.
 pub(super) const UNSURE_FOR: Duration = BEAT_EVERY.saturating_mul(2);
 
 /// How long a worker counts as running after its last heartbeat. A running worker judged stopped
 /// costs only what main costs, a cold counter seeded from its row alone.
 const LIVE_FOR: Duration = BEAT_EVERY.saturating_mul(5);
+
+/// How long a judgement waits for the heartbeats that make its worker [`Writers::ready`], as after
+/// a restart or once Redis takes writes again, before it keeps the twin as unsure.
+const READY_WITHIN: Duration = BEAT_EVERY.saturating_mul(3);
 
 const FORGET_AFTER: Duration = Duration::from_secs(600);
 
@@ -72,7 +76,7 @@ pub(super) struct Writers {
     started: Duration,
     now: Clock,
     beating: AtomicBool,
-    beats_in_a_row: Mutex<(u32, Duration)>,
+    beats_in_a_row: watch::Sender<(u32, Duration)>,
     /// `true` for each twin this worker vouches for, `false` while a judgement it started is due.
     vouched: Memory<bool>,
 }
@@ -87,7 +91,7 @@ impl Writers {
             vouched: Memory::new(Some(VOUCHED_TWINS), &now),
             now,
             beating: AtomicBool::new(false),
-            beats_in_a_row: Mutex::new((0, Duration::ZERO)),
+            beats_in_a_row: watch::Sender::new((0, Duration::ZERO)),
         })
     }
 
@@ -100,13 +104,14 @@ impl Writers {
         let client = client.clone();
         drop(litellm_call_scope::spawn_detached_on(runtime, async move {
             loop {
-                tokio::time::sleep(BEAT_EVERY).await;
-                let Some(writers) = writers.upgrade() else {
+                let Some(beating) = writers.upgrade() else {
                     return;
                 };
-                if let Err(error) = writers.beat(&client).await {
+                if let Err(error) = beating.beat(&client).await {
                     tracing::debug!(%error, "spend counter writer heartbeat failed");
                 }
+                drop(beating);
+                tokio::time::sleep(BEAT_EVERY).await;
             }
         }));
     }
@@ -127,32 +132,32 @@ impl Writers {
                 ),
             ))
             .await;
-        let mut beats = self
-            .beats_in_a_row
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        *beats = match sent {
-            Ok(_) => (beats.0.saturating_add(1), now),
-            Err(_) => (0, beats.1),
-        };
-        drop(beats);
+        self.beats_in_a_row.send_modify(|beats| {
+            *beats = match sent {
+                Ok(_) => (beats.0.saturating_add(1), now),
+                Err(_) => (0, beats.1),
+            };
+        });
         sent.map(drop).map_err(Error::from)
     }
 
     /// Whether Redis has taken two of this worker's heartbeats in a row, the last one recent. Only
     /// then has every running worker had a beat in since Redis last refused writes, so a worker
     /// missing from the heartbeats has stopped rather than been refused.
-    pub(super) fn ready(&self) -> bool {
-        let (in_a_row, last) = *self
-            .beats_in_a_row
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+    fn ready(&self, (in_a_row, last): (u32, Duration)) -> bool {
         in_a_row >= 2 && (self.now)().saturating_sub(last) <= LIVE_FOR
+    }
+
+    async fn became_ready(&self) -> bool {
+        let mut beats = self.beats_in_a_row.subscribe();
+        tokio::time::timeout(READY_WITHIN, beats.wait_for(|beats| self.ready(*beats)))
+            .await
+            .is_ok_and(|seen| seen.is_ok())
     }
 
     /// Whether a worker that was running at `twin`'s last renewed charge still runs.
     pub(super) async fn judge(&self, client: &RedisClient, twin: &str, ttl: Duration) -> Judged {
-        if !self.ready() {
+        if !self.became_ready().await {
             return Judged::Unknown;
         }
         let Ok(Ttl::Expires(left)) = client.send(commands::ttl(twin)).await else {

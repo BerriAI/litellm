@@ -1297,6 +1297,27 @@ async fn a_counter_seeded_before_the_reader_can_judge_the_twins_writers_lives_tw
     assert!(lives_for().await > Duration::from_secs(2));
 }
 
+/// A worker restarted after every writer of a twin stopped, as once Redis takes writes again after
+/// all workers restarted, waits for its own heartbeat to reach Redis twice before it judges the
+/// twin's writers, so its first seed already drops the twin instead of blocking a reset key.
+#[rstest]
+#[tokio::test]
+async fn a_restarted_worker_judges_a_twins_writers_once_its_own_heartbeat_reaches_redis(
+    #[values(Topology::Standalone, Topology::Cluster)] topology: Topology,
+) {
+    let deployment = RedisDeployment::start(topology).await.unwrap();
+    let counter = team("t");
+    drop(charged_a_minute_ago(&deployment, &committed(counter.clone())).await);
+    let restarted = WallClock::at(A_MINUTE_LATER).worker(&deployment);
+
+    let seeded = restarted
+        .seed(&counter, Number::Float(5.0), LostSeed::ReturnSeed)
+        .await
+        .unwrap();
+
+    assert_eq!(seeded.as_f64(), 5.0);
+}
+
 /// Every writer of a twin stopped, taking a reset Redis refused with them, and a worker restarted
 /// before it could judge the twin's writers charges it, as a request admitted before Redis took
 /// writes again and finished after does. The charge leaves the twin's expiry alone, so once the
