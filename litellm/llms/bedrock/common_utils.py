@@ -2839,6 +2839,11 @@ def bedrock_converse_min_max_tokens(model: str) -> int | None:
     return next((floor for floor in floors if floor is not None), None)
 
 
+def bedrock_converse_supports_seed(model: str) -> bool:
+    entries: Final = (_model_cost_entry(key) for key in _bedrock_catalog_keys(model))
+    return any(entry.get("bedrock_converse_supports_seed") is True for entry in entries if entry is not None)
+
+
 def bedrock_model_is_unknown(model: str) -> bool:
     model_id: Final = _bedrock_model_id_without_region(model)
     if "/" in model_id or bedrock_model_is_in_catalog(model_id):

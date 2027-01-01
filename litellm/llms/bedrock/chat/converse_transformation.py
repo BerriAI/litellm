@@ -180,6 +180,7 @@ from ..common_utils import (
     bedrock_cache_point_ttl_supported,
     bedrock_capability_model,
     bedrock_converse_supports_parallel_tool_use_config,
+    bedrock_converse_supports_seed,
     bedrock_converse_takes_reasoning_effort_block,
     bedrock_model_accepts_cache_points,
     bedrock_model_accepts_tool_cache_points,
@@ -1487,6 +1488,9 @@ class AmazonConverseConfig(BaseConfig):
             "parallel_tool_calls",
         ]
 
+        if bedrock_converse_supports_seed(model):
+            supported_params.append("seed")
+
         if "arn" in model or bedrock_model_is_unknown(model):
             supported_params.append("tools")
             supported_params.append("tool_choice")
@@ -2060,6 +2064,8 @@ class AmazonConverseConfig(BaseConfig):
                     )
                     optional_params["tool_choice"] = ToolChoiceValuesBlock(auto={})
 
+        if "seed" in request_params and bedrock_converse_supports_seed(model):
+            return {**optional_params, "seed": request_params["seed"]}
         return optional_params
 
     def _map_reasoning_effort_block(
