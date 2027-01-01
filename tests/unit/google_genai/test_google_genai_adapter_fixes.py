@@ -12,7 +12,7 @@ import pytest
 
 import litellm
 from litellm.google_genai.adapters.handler import GenerateContentToCompletionHandler
-from litellm.google_genai.adapters.transformation import GoogleGenAIAdapter
+from litellm.google_genai.adapters.transformation import GoogleGenAIAdapter, GoogleGenAIStreamWrapper
 from litellm.types.router import GenericLiteLLMParams
 from litellm.types.utils import ModelResponse
 
@@ -36,6 +36,25 @@ def test_system_instruction_handling():
     assert completion_request["messages"][0]["content"] == "You are a helpful assistant"
     assert completion_request["messages"][1]["role"] == "user"
     assert completion_request["messages"][1]["content"] == "Hello"
+
+
+def test_every_system_instruction_part_reaches_the_model():
+    completion_request = GoogleGenAIAdapter().translate_generate_content_to_completion(
+        model="gpt-3.5-turbo",
+        contents=[{"role": "user", "parts": [{"text": "Hello"}]}],
+        systemInstruction={"parts": [{"text": "You are a helpful assistant"}, {"text": "Always answer in French"}]},
+    )
+
+    assert completion_request["messages"] == [
+        {
+            "role": "system",
+            "content": [
+                {"type": "text", "text": "You are a helpful assistant"},
+                {"type": "text", "text": "Always answer in French"},
+            ],
+        },
+        {"role": "user", "content": "Hello"},
+    ]
 
 
 def test_parameters_json_schema_transformation():
@@ -157,6 +176,36 @@ def test_streaming_tool_call_with_empty_args():
         # This is a valid case in streaming where we might skip empty chunks
         # The important thing is that no exception was raised
         pass
+
+
+@pytest.mark.asyncio
+async def test_streamed_tool_calls_without_arguments_reach_the_client():
+    from litellm.types.utils import ChatCompletionDeltaToolCall, Delta, Function, ModelResponseStream, StreamingChoices
+
+    def chunk(delta: Delta, finish_reason: str | None = None) -> ModelResponseStream:
+        return ModelResponseStream(choices=[StreamingChoices(index=0, delta=delta, finish_reason=finish_reason)])
+
+    def call(index: int, name: str | None, arguments: str) -> Delta:
+        function = Function(name=name, arguments=arguments)
+        return Delta(tool_calls=[ChatCompletionDeltaToolCall(index=index, type="function", function=function)])
+
+    async def provider_stream():
+        yield chunk(call(0, "list_files", ""))
+        yield chunk(call(1, "read_file", ""))
+        yield chunk(call(1, None, '{"path": "a.txt"}'))
+        yield chunk(call(2, "get_time", ""))
+        yield chunk(Delta(), finish_reason="tool_calls")
+
+    sse = GoogleGenAIAdapter().translate_completion_output_params_streaming(provider_stream())
+    events = [json.loads(event.decode().removeprefix("data: ")) async for event in sse]
+    parts = [part for event in events for part in event["candidates"][0]["content"]["parts"]]
+
+    assert sorted((part["functionCall"] for part in parts), key=lambda function_call: function_call["name"]) == [
+        {"name": "get_time", "args": {}},
+        {"name": "list_files", "args": {}},
+        {"name": "read_file", "args": {"path": "a.txt"}},
+    ]
+    assert events[-1]["candidates"][0]["finishReason"] == "STOP"
 
 
 def test_tool_config_transformation():
@@ -354,3 +403,42 @@ def test_inner_completion_call_gets_the_request_message_logging_and_no_log_setti
     assert completion_kwargs.get("turn_off_message_logging") is True, completion_kwargs
     assert completion_kwargs.get("no-log") is True, completion_kwargs
     assert "litellm_logging_obj" not in completion_kwargs
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("last_id", "last_arguments", "expected"),
+    [
+        ("call_1", "", [{"path": "a.txt"}]),
+        (None, " ", [{"path": "a.txt"}]),
+        ("call_2", "", [{"path": "a.txt"}, {}]),
+        (None, '{"path": "b.txt"}', [{"path": "a.txt"}, {"path": "b.txt"}]),
+    ],
+    ids=("same_id", "no_id", "new_call_on_the_index", "new_arguments"),
+)
+@pytest.mark.parametrize("finishes", [True, False])
+async def test_a_server_that_names_a_finished_tool_call_again_does_not_repeat_it(
+    last_id: str | None, last_arguments: str, expected: list[dict[str, str]], finishes: bool
+) -> None:
+    from litellm.types.utils import ChatCompletionDeltaToolCall, Delta, Function, ModelResponseStream, StreamingChoices
+
+    def chunk(call_id: str | None, arguments: str) -> ModelResponseStream:
+        function = Function(name="delete_file", arguments=arguments)
+        call = ChatCompletionDeltaToolCall(id=call_id, index=0, type="function", function=function)
+        return ModelResponseStream(choices=[StreamingChoices(index=0, delta=Delta(tool_calls=[call]))])
+
+    async def provider_stream():
+        for arguments in ("", '{"path": ', '"a.txt"}'):
+            yield chunk("call_1", arguments)
+        yield chunk(last_id, last_arguments)
+        if finishes:
+            yield ModelResponseStream(choices=[StreamingChoices(index=0, delta=Delta(), finish_reason="tool_calls")])
+
+    if finishes:
+        sse = GoogleGenAIAdapter().translate_completion_output_params_streaming(provider_stream())
+        events = [json.loads(event.decode().removeprefix("data: ")) async for event in sse]
+    else:
+        events = [event async for event in GoogleGenAIStreamWrapper(provider_stream())]
+    parts = [part for event in events for part in event["candidates"][0]["content"]["parts"]]
+
+    assert [part["functionCall"] for part in parts] == [{"name": "delete_file", "args": args} for args in expected]

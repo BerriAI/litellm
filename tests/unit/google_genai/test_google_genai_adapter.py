@@ -197,6 +197,18 @@ def test_native_function_call_preserves_arguments_and_matching_response(args: ob
     ]
 
 
+@pytest.mark.parametrize("role", ("user", "tool", "function"))
+def test_a_tool_result_turn_reaches_the_model_under_every_role_gemini_accepts(role: str) -> None:
+    request: Final = GoogleGenAIAdapter().translate_generate_content_to_completion(
+        model="openai/gpt-5.6",
+        contents=[
+            {"role": "model", "parts": [{"functionCall": {"name": "lookup", "args": {}}}]},
+            {"role": role, "parts": [{"functionResponse": {"name": "lookup", "response": {"ok": True}}}]},
+        ],
+    )
+    assert request["messages"][1:] == [{"role": "tool", "tool_call_id": "call_lookup", "content": '{"ok": true}'}]
+
+
 def test_adapter_import():
     """Test that the adapter can be imported successfully"""
     from litellm.google_genai.adapters.handler import GenerateContentToCompletionHandler

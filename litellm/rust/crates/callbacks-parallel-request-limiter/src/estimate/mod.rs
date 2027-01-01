@@ -510,6 +510,16 @@ mod tests {
                "config": {}, "generationConfig": {"maxOutputTokens": 30}}),
         "generate_content", None, None, (3, 30)
     )]
+    #[case::genai_every_system_text_counts(
+        json!({"contents": [], "generationConfig": {"maxOutputTokens": 30},
+               "systemInstruction": {"parts": [{"text": "hello world!"}, {"text": "hello world!"}]}}),
+        "generate_content", None, None, (6, 30)
+    )]
+    #[case::genai_tool_turn_counts(
+        json!({"contents": [{"role": "tool", "parts": [{"text": "hello world!"}]}],
+               "generationConfig": {"maxOutputTokens": 30}}),
+        "generate_content", None, None, (3, 30)
+    )]
     fn the_estimate_matches_the_python_estimator(
         #[case] data: Value,
         #[case] call_type: &str,

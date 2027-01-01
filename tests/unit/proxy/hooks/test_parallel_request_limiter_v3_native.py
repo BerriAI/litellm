@@ -2006,9 +2006,7 @@ _AUTH_VARIANTS: Final[tuple[Mapping[str, object], ...]] = (
 )
 
 
-async def _native_first_pass(
-    side: Side, request: Request, data: dict[str, object]
-) -> "ParallelRequestLimiterState":
+async def _native_first_pass(side: Side, request: Request, data: dict[str, object]) -> "ParallelRequestLimiterState":
     native: Final = side.native
     assert native is not None
     request_state: Final = native.request_state
@@ -2750,6 +2748,13 @@ _GENAI_CONTENTS: Final[tuple[Mapping[str, object], ...]] = (
     {"contents": [{"role": 5, "parts": [{"text": "ignored"}]}, "not a content"]},
     {"contents": [], "systemInstruction": {"parts": [{"text": "be brief"}]}},
     {"contents": [], "system_instruction": {"parts": [{"text": ["x"]}]}},
+    {
+        "contents": [],
+        "systemInstruction": {"parts": [{"text": "be brief"}, {"text": "answer in French"}, {"text": ""}]},
+    },
+    {"contents": [], "systemInstruction": {"parts": {"text": "single instruction"}}},
+    {"contents": [{"role": "tool", "parts": [{"functionResponse": {"name": "f", "response": {"x": "sunny"}}}]}]},
+    {"contents": [{"role": "function", "parts": [{"functionResponse": {"name": "f", "response": {"x": "sunny"}}}]}]},
     {"contents": [], "systemInstruction": "plain"},
     {"contents": [], "systemInstruction": {"parts": "text"}},
     {"contents": [], "systemInstruction": {"parts": ["contains text"]}},
