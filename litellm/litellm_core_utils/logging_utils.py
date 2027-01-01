@@ -642,22 +642,29 @@ def _set_duration_in_model_call_details(
 
 
 def speech_create_params(
-    model: str, voice: str, input: str, optional_params: Mapping[str, object]
+    model: str, voice: str | None, input: str, optional_params: Mapping[str, object]
 ) -> "SpeechCreateParams":
     """The provider-mapped speech body, in the shape the OpenAI and Azure SDKs take."""
+    from openai import omit
     from openai.types.audio.speech_create_params import SpeechCreateParams
 
     return cast(  # cast-ok: map_openai_params already mapped these to this SDK call's params
-        SpeechCreateParams, {"model": model, "voice": voice, "input": input, **optional_params}
+        SpeechCreateParams,
+        {
+            "model": model,
+            "voice": omit if voice is None else voice,
+            "input": input,
+            **optional_params,
+        },
     )
 
 
-def speech_request_body(model: str, voice: str, optional_params: Mapping[str, object]) -> Mapping[str, object]:
+def speech_request_body(model: str, voice: str | None, optional_params: Mapping[str, object]) -> Mapping[str, object]:
     """Speech request body for telemetry, without the caller headers the provider SDKs
     take as request kwargs rather than body fields."""
     return {
         "model": model,
-        "voice": voice,
+        **({"voice": voice} if voice is not None else {}),
         **{key: value for key, value in optional_params.items() if key != "extra_headers"},
     }
 

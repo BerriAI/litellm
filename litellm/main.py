@@ -39,6 +39,7 @@ from dataclasses import dataclass, replace
 from functools import partial
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Final, Literal, Optional, Protocol, TypeAlias, Union, cast, get_args
+from urllib.parse import urlsplit
 
 from litellm._internal_context import is_resent_failure, resent_on
 from litellm._logging import redact_string
@@ -53,7 +54,7 @@ import httpx
 import openai
 from openai import AsyncStream, Stream
 from openai.types.audio import TranscriptionStreamEvent
-from pydantic import BaseModel, TypeAdapter, ValidationError
+from pydantic import BaseModel, StrictStr, TypeAdapter, ValidationError
 from typing_extensions import ReadOnly, assert_never, overload
 from typing_extensions import TypedDict as ExtraItemsTypedDict
 
@@ -66,13 +67,18 @@ from litellm.types.llms.base import LiteLLMBaseModel
 
 # Other utils are imported directly to avoid circular imports
 from litellm.utils import (
+    EXTRA_BODY_ROUTING_KEYS,
+    LITELLM_ONLY_PARAMS,
     exception_type,
     filter_out_litellm_params,
     get_litellm_params,
     get_optional_params,
+    header_auth_params,
+    is_kept_out_of_request_body,
     peek_reasoning_summary_aliases,
     reasoning_effort_with_summary_alias,
     strip_reasoning_summary_aliases_from_optional_params,
+    vector_store_params_withheld_from,
 )
 
 if TYPE_CHECKING:
@@ -149,6 +155,7 @@ from litellm.litellm_core_utils.hidden_params import (
     set_hidden_param,
 )
 from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLoggingObj
+from litellm.litellm_core_utils.llm_request_utils import ensure_extra_body_is_safe
 from litellm.litellm_core_utils.mock_functions import (
     mock_embedding,
     mock_image_generation,
@@ -179,8 +186,10 @@ from litellm.litellm_core_utils.reasoning_effort_utils import without_dropped_re
 from litellm.litellm_core_utils.request_timeout_resolver import (
     get_configured_request_timeout,
 )
+from litellm.litellm_core_utils.routing_common_utils import ROUTER_ONLY_CALL_KWARGS
 from litellm.litellm_core_utils.tokenizer import Encoding as Tokenizer
 from litellm.litellm_core_utils.tool_fields import drop_policy, raise_if_a_forced_hosted_tool_stays
+from litellm.litellm_core_utils.total_deadline import TOTAL_TIMEOUT_FIELD
 from litellm.litellm_core_utils.url_utils import ensure_api_route
 from litellm.llms.base_llm import BaseConfig, BaseImageGenerationConfig
 from litellm.llms.base_llm.auth.provider_oauth import oauth_credential_free_headers, provider_oauth_token
@@ -8752,6 +8761,145 @@ def transcription(
     return response
 
 
+_SPEECH_PROTECTED_EXTRA_BODY_KEYS: Final[frozenset[str]] = EXTRA_BODY_ROUTING_KEYS | frozenset(
+    {
+        "input",
+        "voice",
+        "instructions",
+        "response_format",
+        "speed",
+        "stream",
+        "stream_format",
+    }
+)
+
+_SPEECH_NON_BODY_KWARGS: Final[frozenset[str]] = _SPEECH_PROTECTED_EXTRA_BODY_KEYS | frozenset(
+    {
+        "api_key",
+        "api_base",
+        "api_version",
+        "organization",
+        "project",
+        "max_retries",
+        "metadata",
+        "timeout",
+        "client",
+        "headers",
+        "custom_llm_provider",
+        "aspeech",
+        "base_url",
+        "extra_body",
+        "extra_headers",
+        "extra_query",
+        "user",
+        "user_api_key_dict",
+        "user_config",
+        "config",
+        "model_id",
+        "litellm_params",
+        "drop_params",
+        "additional_drop_params",
+        "dynamic_params",
+        "original_function",
+        "disable_fallbacks",
+        "specific_deployment",
+        "model_group_retry_policy",
+        "context_window_fallbacks",
+        "content_policy_fallbacks",
+        "priority",
+        TOTAL_TIMEOUT_FIELD,
+        "_pinned_deployment_id",
+        "_excluded_deployment_ids",
+        "_retry_skipped_deployment_ids",
+        "_silent_experiment_state",
+        "_target_order",
+        "mock_testing_fallbacks",
+        "mock_testing_context_fallbacks",
+        "mock_testing_content_policy_fallbacks",
+        "mock_testing_rate_limit_error",
+        *GenericLiteLLMParams.model_fields,
+        *LITELLM_ONLY_PARAMS,
+        *ROUTER_ONLY_CALL_KWARGS,
+        *DynamicPromptManagementParamLiteral.list_all_params(),
+    }
+)
+
+
+_SPEECH_EXTRA_BODY_ADAPTER: Final[TypeAdapter[Mapping[str, object]]] = TypeAdapter(Mapping[StrictStr, object])
+
+
+def _is_default_openai_speech_endpoint(
+    custom_llm_provider: str,
+    api_base: str | None,
+    client_base_url: str | None,
+) -> bool:
+    if custom_llm_provider != "openai":
+        return False
+    effective_base: Final = client_base_url if client_base_url is not None else api_base
+    if not effective_base:
+        return True
+    try:
+        hostname: Final = (urlsplit(effective_base.strip()).hostname or "").rstrip(".").lower()
+    except ValueError:
+        return False
+    return hostname == "api.openai.com"
+
+
+def _validated_speech_extra_body(
+    raw_extra_body: object, *, model: str, custom_llm_provider: str
+) -> Mapping[str, object]:
+    if raw_extra_body is None:
+        return {}
+    try:
+        return _SPEECH_EXTRA_BODY_ADAPTER.validate_python(raw_extra_body)
+    except ValidationError as error:
+        raise litellm.BadRequestError(
+            message="'extra_body' must be a mapping with string keys when provided",
+            model=model,
+            llm_provider=custom_llm_provider,
+        ) from error
+
+
+def _speech_extra_body(
+    kwargs: Mapping[str, object], *, model: str, custom_llm_provider: str
+) -> Mapping[str, object] | None:
+    dropped_params: Final = drop_policy(kwargs).additional_drop_params
+    if "extra_body" in dropped_params:
+        return None
+    caller_extra_body: Final = _validated_speech_extra_body(
+        kwargs.get("extra_body"), model=model, custom_llm_provider=custom_llm_provider
+    )
+    withheld_params: Final = (
+        frozenset[str]()
+        if custom_llm_provider == "litellm_proxy"
+        else LITELLM_ONLY_PARAMS | vector_store_params_withheld_from(custom_llm_provider)
+    )
+    extra_body_stripped_keys: Final = (
+        _SPEECH_PROTECTED_EXTRA_BODY_KEYS | header_auth_params(custom_llm_provider) | withheld_params | dropped_params
+    )
+    top_level_excluded: Final = _SPEECH_NON_BODY_KWARGS | extra_body_stripped_keys
+    custom_kwargs: Final = {
+        key: value
+        for key, value in filter_out_litellm_params(kwargs, excluding=top_level_excluded).items()
+        if value is not None and not is_kept_out_of_request_body(key, custom_llm_provider)
+    }
+    filtered_caller_extra_body: Final = {
+        key: value for key, value in caller_extra_body.items() if key not in extra_body_stripped_keys
+    }
+    merged: Final[dict[str, object]] = {  # mutable-ok: passed to ensure_extra_body_is_safe
+        **custom_kwargs,
+        **filtered_caller_extra_body,
+    }
+    if not merged:
+        return None
+    metadata_value: Final = merged.get("metadata")
+    metadata_copy: Final = as_str_mapping(metadata_value)
+    if metadata_copy is not None:
+        merged["metadata"] = dict(metadata_copy)
+    safe_extra_body: Final = ensure_extra_body_is_safe(merged)
+    return safe_extra_body or None
+
+
 @client
 async def aspeech(*args, **kwargs) -> HttpxBinaryResponseContent:
     """
@@ -8852,10 +9000,11 @@ def speech(
     resolved_max_retries: Final = (
         (litellm.num_retries or openai.DEFAULT_MAX_RETRIES) if max_retries is None else max_retries
     )
+    speech_kwargs: Final = _REQUEST_KWARGS_ADAPTER.validate_python(kwargs)
     litellm_params_dict: Final = get_litellm_params(
         metadata=metadata,
         api_key=api_key or dynamic_api_key,
-        **_REQUEST_KWARGS_ADAPTER.validate_python(kwargs),
+        **speech_kwargs,
     )
 
     # Get provider-specific text-to-speech config and map parameters
@@ -8917,7 +9066,7 @@ def speech(
         custom_llm_provider in litellm.openai_compatible_providers
         and custom_llm_provider not in AZURE_OPENAI_AUDIO_PROVIDERS | {"opencode", "opencode_go"}
     ):
-        if voice is None or not (isinstance(voice, str)):
+        if voice is not None and not isinstance(voice, str):
             raise litellm.BadRequestError(
                 message="'voice' is required to be passed as a string for OpenAI TTS",
                 model=model,
@@ -8932,6 +9081,19 @@ def speech(
             or get_secret("OPENAI_API_BASE")
             or "https://api.openai.com/v1"
         )
+        client_base_url: Final[str | None] = (
+            str(client.base_url) if isinstance(client, openai.OpenAI | openai.AsyncOpenAI) else None
+        )
+        if voice is None and _is_default_openai_speech_endpoint(
+            custom_llm_provider=custom_llm_provider,
+            api_base=api_base,
+            client_base_url=client_base_url,
+        ):
+            raise litellm.BadRequestError(
+                message="'voice' is required to be passed as a string for OpenAI TTS",
+                model=model,
+                llm_provider=custom_llm_provider,
+            )
         caller_or_provider_api_key: Final = api_key or (
             dynamic_api_key if JSONProviderRegistry.exists(custom_llm_provider) else provider_api_key
         )
@@ -8983,14 +9145,21 @@ def speech(
             for name, value in oauth_credential_free_headers(as_str_mapping(headers)).items()
             if isinstance(value, str) and proxy_forwarded is not None and proxy_forwarded.still_forwarded(name, value)
         }
+        speech_extra_body: Final = _speech_extra_body(
+            speech_kwargs, model=model, custom_llm_provider=custom_llm_provider
+        )
+        base_optional_params: Final = _REQUEST_KWARGS_ADAPTER.validate_python(optional_params)
+        speech_optional_params: Final[Mapping[str, object]] = {
+            **base_optional_params,
+            **({"extra_body": dict(speech_extra_body)} if speech_extra_body is not None else {}),
+            **({"extra_headers": request_headers} if request_headers else {}),
+        }
 
         response = openai_chat_completions.audio_speech(
             model=model,
             input=input,
             voice=voice,
-            optional_params={**optional_params, "extra_headers": request_headers}
-            if request_headers
-            else optional_params,
+            optional_params=speech_optional_params,
             api_key=api_key,
             api_base=api_base,
             organization=organization,
