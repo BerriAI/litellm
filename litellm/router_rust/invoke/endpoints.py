@@ -1077,6 +1077,28 @@ def attempt_call(
     return dataclasses.replace(call, ignored_cache_controls=ignored) if ignored else call
 
 
+_EXTRA_BODY_MAPPING: Final = TypeAdapter(Mapping[object, object])
+
+
+def _mapping_or_none(value: object) -> Mapping[object, object] | None:
+    if not isinstance(value, Mapping):
+        return None
+    return _EXTRA_BODY_MAPPING.validate_python(value)
+
+
+def _speech_extra_body_override(data: Mapping[str, object], kwargs: Mapping[str, object]) -> Mapping[str, object]:
+    data_extra_body: Final = _mapping_or_none(data.get("extra_body"))
+    if data_extra_body is None:
+        return {}
+    if "extra_body" not in kwargs or kwargs["extra_body"] is None:
+        return {"extra_body": {**data_extra_body}}
+    caller_extra_body: Final = kwargs["extra_body"]
+    caller_mapping: Final = _mapping_or_none(caller_extra_body)
+    if caller_mapping is not None:
+        return {"extra_body": {**data_extra_body, **caller_mapping}}
+    return {"extra_body": caller_extra_body}
+
+
 def _attempt_call(
     core: EndpointCore,
     plan: Plan,
@@ -1148,8 +1170,9 @@ def _attempt_call(
                 "voice": data.get("voice") if voice is None else voice,
                 "client": model_client(core, plan, deployment, kwargs),
                 **kwargs,
+                **_speech_extra_body_override(data, kwargs),
             }
-            return AttemptCall(plan.host_op, final, kwargs, model_name, group)
+            return AttemptCall(plan.host_op, without_router_only_kwargs(final), kwargs, model_name, group)
         case "batch" | "cancel_batch" | "vector_store_create":
             if plan.kind == "cancel_batch":
                 data.update(_resolved_credentials(core, deployment, requested))

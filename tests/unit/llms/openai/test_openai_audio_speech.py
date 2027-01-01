@@ -582,3 +582,110 @@ async def test_async_token_priced_speech_bills_the_length_of_the_audio_streamed_
     assert audio == _WAV
     assert response.usage is not None
     assert response.usage.completion_tokens == _BILLED_TOKENS
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stream", [False, True])
+@pytest.mark.parametrize("is_async", [False, True])
+async def test_openai_audio_speech_omits_voice_on_wire_and_telemetry_when_voice_is_none(
+    stream: bool, is_async: bool
+) -> None:
+    requests: Final[list[dict[str, object]]] = []
+
+    def _respond(request: httpx.Request) -> httpx.Response:
+        requests.append(json.loads(request.content))
+        return httpx.Response(status_code=200, headers={"content-type": "audio/wav"}, content=b"RIFF-audio")
+
+    logging_obj: Final = Mock()
+    extra_body: Final[dict[str, object]] = {
+        "task_type": "Base",
+        "ref_audio": "data:audio/wav;base64,UklGRg==",
+        "sample_rate": 24000,
+    }
+    optional_params: Final[dict[str, object]] = {"response_format": "wav", "extra_body": extra_body}
+
+    if is_async:
+        response: Final = await OpenAIChatCompletion().async_audio_speech(
+            model="Qwen/Qwen3-TTS-12Hz-1.7B-Base",
+            input="hello",
+            voice=None,
+            optional_params=optional_params,
+            api_key="fake-key",
+            api_base="http://vllm.internal:8091/v1",
+            organization=None,
+            project=None,
+            max_retries=0,
+            timeout=10.0,
+            logging_obj=logging_obj,
+            client=AsyncOpenAI(
+                api_key="fake-key",
+                base_url="http://vllm.internal:8091/v1",
+                http_client=httpx.AsyncClient(transport=httpx.MockTransport(_respond)),
+            ),
+            stream=stream,
+        )
+        audio = b"".join([chunk async for chunk in await response.aiter_bytes()]) if stream else response.content
+    else:
+        response = OpenAIChatCompletion().audio_speech(
+            model="Qwen/Qwen3-TTS-12Hz-1.7B-Base",
+            input="hello",
+            voice=None,
+            optional_params=optional_params,
+            api_key="fake-key",
+            api_base="http://vllm.internal:8091/v1",
+            organization=None,
+            project=None,
+            max_retries=0,
+            timeout=10.0,
+            logging_obj=logging_obj,
+            client=OpenAI(
+                api_key="fake-key",
+                base_url="http://vllm.internal:8091/v1",
+                http_client=httpx.Client(transport=httpx.MockTransport(_respond)),
+            ),
+            stream=stream,
+        )
+        audio = b"".join(response.iter_bytes()) if stream else response.content
+
+    assert audio == b"RIFF-audio"
+    assert requests == [
+        {
+            "model": "Qwen/Qwen3-TTS-12Hz-1.7B-Base",
+            "input": "hello",
+            "response_format": "wav",
+            "task_type": "Base",
+            "ref_audio": "data:audio/wav;base64,UklGRg==",
+            "sample_rate": 24000,
+        }
+    ]
+    assert "voice" not in requests[0]
+    logged_body: Final = logging_obj.pre_call.call_args.kwargs["additional_args"]["complete_input_dict"]
+    assert "voice" not in logged_body
+    assert logged_body == {
+        "model": "Qwen/Qwen3-TTS-12Hz-1.7B-Base",
+        "response_format": "wav",
+        "extra_body": extra_body,
+    }
+    assert json.loads(json.dumps(logged_body)) == logged_body
+
+
+@pytest.mark.asyncio
+async def test_token_priced_speech_merges_usage_stream_with_caller_extra_body_without_mutating() -> None:
+    requests: Final[list[dict[str, object]]] = []
+    caller_extra_body: Final[dict[str, object]] = {"sample_rate": 24000}
+
+    response: Final = await _token_priced_speech(
+        requests, stream=False, frame_size=4096, optional_params={"extra_body": caller_extra_body}
+    )
+
+    assert response.content == b"first-half|second-half"
+    assert caller_extra_body == {"sample_rate": 24000}
+    assert requests == [
+        {
+            "model": "gpt-4o-mini-tts",
+            "voice": "alloy",
+            "input": "hello",
+            "sample_rate": 24000,
+            "stream_format": "sse",
+        }
+    ]

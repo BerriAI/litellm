@@ -19317,3 +19317,608 @@ def test_router_moderation_request_is_sent_with_the_configured_timeout(
         return asyncio.run(router.amoderation(input="hi", model="moderation", **request_params))
 
     assert _moderation_request_timeouts(moderate, {}) == [_every_limit(expected)]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("sync_mode", [True, False])
+@pytest.mark.parametrize("stream", [False, True])
+async def test_speech_hosted_vllm_omits_voice_and_forwards_custom_kwargs_and_extra_body(
+    respx_mock: respx.MockRouter,
+    monkeypatch: pytest.MonkeyPatch,
+    sync_mode: bool,
+    stream: bool,
+) -> None:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    route: Final = respx_mock.post("http://vllm.internal:8091/v1/audio/speech").mock(
+        return_value=httpx.Response(200, content=b"RIFF-qwen3-wav", headers={"content-type": "audio/wav"})
+    )
+    caller_extra_body: Final[dict[str, object]] = {"sample_rate": 24000, "task_type": "VoiceDesign"}
+    speech_kwargs: Final[dict[str, object]] = {
+        "model": "hosted_vllm/Qwen/Qwen3-TTS-12Hz-1.7B-Base",
+        "input": "hello from qwen3-tts",
+        "api_base": "http://vllm.internal:8091/v1",
+        "api_key": "dummy-key",
+        "response_format": "wav",
+        "task_type": "Base",
+        "ref_audio": "data:audio/wav;base64,UklGRg==",
+        "ref_text": "reference transcript",
+        "instruct": "warm and clear",
+        "extra_body": caller_extra_body,
+        "stream": stream,
+    }
+
+    response: Final = litellm.speech(**speech_kwargs) if sync_mode else await litellm.aspeech(**speech_kwargs)
+    audio: Final = (
+        (
+            b"".join(response.iter_bytes())
+            if sync_mode
+            else b"".join([chunk async for chunk in await response.aiter_bytes()])
+        )
+        if stream
+        else response.content
+    )
+
+    assert audio == b"RIFF-qwen3-wav"
+    assert caller_extra_body == {"sample_rate": 24000, "task_type": "VoiceDesign"}
+    assert route.call_count == 1
+    sent_body: Final = json.loads(route.calls[0].request.content)
+    assert "voice" not in sent_body
+    assert sent_body == {
+        "model": "Qwen/Qwen3-TTS-12Hz-1.7B-Base",
+        "input": "hello from qwen3-tts",
+        "response_format": "wav",
+        "task_type": "VoiceDesign",
+        "ref_audio": "data:audio/wav;base64,UklGRg==",
+        "ref_text": "reference transcript",
+        "instruct": "warm and clear",
+        "sample_rate": 24000,
+    }
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("sync_mode", [True, False])
+async def test_speech_openai_custom_api_base_allows_optional_voice_and_custom_params(
+    respx_mock: respx.MockRouter,
+    monkeypatch: pytest.MonkeyPatch,
+    sync_mode: bool,
+) -> None:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    route: Final = respx_mock.post("http://vllm.internal:8092/v1/audio/speech").mock(
+        return_value=httpx.Response(200, content=b"RIFF-custom-base", headers={"content-type": "audio/wav"})
+    )
+    speech_kwargs: Final[dict[str, object]] = {
+        "model": "openai/Qwen/Qwen3-TTS-12Hz-1.7B-Base",
+        "input": "hello custom base",
+        "api_base": "http://vllm.internal:8092/v1",
+        "api_key": "dummy-key",
+        "task_type": "Base",
+        "ref_audio": "data:audio/wav;base64,AAA",
+    }
+
+    response: Final = litellm.speech(**speech_kwargs) if sync_mode else await litellm.aspeech(**speech_kwargs)
+
+    assert response.content == b"RIFF-custom-base"
+    assert route.call_count == 1
+    assert json.loads(route.calls[0].request.content) == {
+        "model": "Qwen/Qwen3-TTS-12Hz-1.7B-Base",
+        "input": "hello custom base",
+        "task_type": "Base",
+        "ref_audio": "data:audio/wav;base64,AAA",
+    }
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("sync_mode", [True, False])
+async def test_speech_openai_default_endpoint_still_requires_string_voice(
+    respx_mock: respx.MockRouter,
+    monkeypatch: pytest.MonkeyPatch,
+    sync_mode: bool,
+) -> None:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    monkeypatch.setattr(litellm, "api_base", None)
+    monkeypatch.delenv("OPENAI_BASE_URL", raising=False)
+    monkeypatch.delenv("OPENAI_API_BASE", raising=False)
+
+    async def _call() -> object:
+        if sync_mode:
+            return litellm.speech(model="openai/tts-1", input="hello", api_key="fake-key")
+        return await litellm.aspeech(model="openai/tts-1", input="hello", api_key="fake-key")
+
+    with pytest.raises(litellm.BadRequestError, match="voice"):
+        await _call()
+
+    assert not respx_mock.calls
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("bad_kwargs", "expected_match"),
+    [
+        ({"voice": 123}, "voice"),
+        ({"extra_body": "not-a-mapping"}, "extra_body"),
+        ({"extra_body": {1: "non-string-key"}}, "extra_body"),
+    ],
+)
+async def test_speech_rejects_invalid_voice_or_extra_body_for_openai_compatible_provider(
+    respx_mock: respx.MockRouter,
+    bad_kwargs: dict[str, object],
+    expected_match: str,
+) -> None:
+    with pytest.raises(litellm.BadRequestError, match=expected_match):
+        await litellm.aspeech(
+            model="hosted_vllm/Qwen/Qwen3-TTS-12Hz-1.7B-Base",
+            input="hello",
+            api_base="http://vllm.internal:8091/v1",
+            api_key="dummy-key",
+            **bad_kwargs,
+        )
+
+    assert not respx_mock.calls
+
+
+@pytest.mark.asyncio
+async def test_speech_does_not_leak_internal_litellm_proxy_or_router_kwargs_into_upstream_body(
+    respx_mock: respx.MockRouter,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    route: Final = respx_mock.post("http://vllm.internal:8091/v1/audio/speech").mock(
+        return_value=httpx.Response(200, content=b"RIFF-clean", headers={"content-type": "audio/wav"})
+    )
+
+    response: Final = await litellm.aspeech(
+        model="hosted_vllm/Qwen/Qwen3-TTS-12Hz-1.7B-Base",
+        input="hello",
+        api_base="http://vllm.internal:8091/v1",
+        api_key="dummy-key",
+        user="proxy-user-123",
+        user_api_key_dict={"api_key": "sk-internal"},
+        user_config={"model_list": []},
+        model_id="dep-123",
+        drop_params=True,
+        additional_drop_params=["foo"],
+        include_fallback_errors=True,
+        silent_model="shadow-tts",
+        aws_region_name="us-east-1",
+        vertex_project="my-proj",
+        extra_headers={"x-extra": "header-only"},
+        extra_query={"query_param": "1"},
+        proxy_server_request={"url": "http://proxy/v1/audio/speech"},
+        metadata={"trace_id": "t-1"},
+        tags=["tts"],
+        task_type="Base",
+        extra_body={"sample_rate": 24000},
+    )
+
+    assert response.content == b"RIFF-clean"
+    assert route.call_count == 1
+    assert json.loads(route.calls[0].request.content) == {
+        "model": "Qwen/Qwen3-TTS-12Hz-1.7B-Base",
+        "input": "hello",
+        "task_type": "Base",
+        "sample_rate": 24000,
+    }
+
+
+@pytest.mark.asyncio
+async def test_router_aspeech_forwards_optional_voice_and_custom_params_without_router_only_leak(
+    respx_mock: respx.MockRouter,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    route: Final = respx_mock.post("http://vllm.internal:8091/v1/audio/speech").mock(
+        return_value=httpx.Response(200, content=b"RIFF-router", headers={"content-type": "audio/wav"})
+    )
+    router: Final = litellm.Router(
+        model_list=[
+            {
+                "model_name": "qwen3-tts",
+                "litellm_params": {
+                    "model": "hosted_vllm/Qwen/Qwen3-TTS-12Hz-1.7B-Base",
+                    "api_base": "http://vllm.internal:8091/v1",
+                    "api_key": "dummy-key",
+                    "rpm": 100,
+                },
+                "model_info": {"id": "qwen3-dep-1"},
+            }
+        ]
+    )
+
+    response: Final = await router.aspeech(
+        model="qwen3-tts",
+        input="router hello",
+        task_type="Base",
+        ref_audio="data:audio/wav;base64,UklGRg==",
+        ref_text="ref text",
+        extra_body={"sample_rate": 24000},
+        include_fallback_errors=True,
+        user="router-user-1",
+    )
+
+    assert response.content == b"RIFF-router"
+    assert route.call_count == 1
+    assert json.loads(route.calls[0].request.content) == {
+        "model": "Qwen/Qwen3-TTS-12Hz-1.7B-Base",
+        "input": "router hello",
+        "task_type": "Base",
+        "ref_audio": "data:audio/wav;base64,UklGRg==",
+        "ref_text": "ref text",
+        "sample_rate": 24000,
+    }
+
+
+@pytest.mark.asyncio
+async def test_speech_azure_still_requires_string_voice(
+    respx_mock: respx.MockRouter,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+
+    with pytest.raises(litellm.BadRequestError, match="Azure TTS"):
+        await litellm.aspeech(
+            model="azure/tts",
+            input="hello",
+            api_base=AZURE_TTS_BASE,
+            api_key="fake-key",
+        )
+
+    assert not respx_mock.calls
+
+
+@pytest.mark.asyncio
+async def test_speech_extra_body_cannot_override_protected_routing_or_core_fields(
+    respx_mock: respx.MockRouter,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    route: Final = respx_mock.post("http://vllm.internal:8091/v1/audio/speech").mock(
+        return_value=httpx.Response(200, content=b"RIFF-protected", headers={"content-type": "audio/wav"})
+    )
+    caller_extra_body: Final[dict[str, object]] = {
+        "model": "expensive-secret-model",
+        "input": "hijacked-input",
+        "voice": "hijacked-voice",
+        "instructions": "hijacked-instructions",
+        "response_format": "pcm",
+        "speed": 4.0,
+        "stream": True,
+        "stream_format": "audio",
+        "sample_rate": 24000,
+    }
+
+    response: Final = await litellm.aspeech(
+        model="hosted_vllm/Qwen/Qwen3-TTS-12Hz-1.7B-Base",
+        input="safe input",
+        voice="Vivian",
+        response_format="wav",
+        speed=1.25,
+        instructions="calm",
+        api_base="http://vllm.internal:8091/v1",
+        api_key="dummy-key",
+        extra_body=caller_extra_body,
+    )
+
+    assert response.content == b"RIFF-protected"
+    assert route.call_count == 1
+    assert json.loads(route.calls[0].request.content) == {
+        "model": "Qwen/Qwen3-TTS-12Hz-1.7B-Base",
+        "input": "safe input",
+        "voice": "Vivian",
+        "response_format": "wav",
+        "speed": 1.25,
+        "instructions": "calm",
+        "sample_rate": 24000,
+    }
+
+
+@pytest.mark.asyncio
+async def test_speech_extra_body_cannot_bypass_openai_mandatory_voice_check(
+    respx_mock: respx.MockRouter,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    monkeypatch.setattr(litellm, "api_base", None)
+    monkeypatch.delenv("OPENAI_BASE_URL", raising=False)
+    monkeypatch.delenv("OPENAI_API_BASE", raising=False)
+
+    with pytest.raises(litellm.BadRequestError, match="voice"):
+        await litellm.aspeech(
+            model="openai/tts-1",
+            input="hello",
+            api_key="fake-key",
+            extra_body={"voice": "alloy"},
+        )
+
+    assert not respx_mock.calls
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "stream_format_kwargs",
+    [
+        {"stream_format": "audio"},
+        {"stream_format": "sse"},
+        {"extra_body": {"stream_format": "audio"}},
+        {"extra_body": {"stream_format": "sse"}},
+    ],
+)
+async def test_speech_gpt4o_mini_tts_stream_format_cannot_disable_sse_usage_billing(
+    respx_mock: respx.MockRouter,
+    monkeypatch: pytest.MonkeyPatch,
+    stream_format_kwargs: dict[str, object],
+) -> None:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    sse_payload: Final = (
+        b'data: {"type":"speech.audio.delta","audio":"%s"}\n\n'
+        b'data: {"type":"speech.audio.done","usage":{"input_tokens":6,"output_tokens":50,"total_tokens":56}}\n\n'
+        b"data: [DONE]\n\n"
+    ) % base64.b64encode(b"billed-audio-bytes")
+    route: Final = respx_mock.post("https://api.openai.com/v1/audio/speech").mock(
+        return_value=httpx.Response(
+            200,
+            content=sse_payload,
+            headers={"content-type": "text/event-stream; charset=utf-8"},
+        )
+    )
+
+    response: Final = await litellm.aspeech(
+        model="openai/gpt-4o-mini-tts",
+        input="hello",
+        voice="alloy",
+        api_key="fake-key",
+        **stream_format_kwargs,
+    )
+
+    assert route.call_count == 1
+    assert json.loads(route.calls[0].request.content) == {
+        "model": "gpt-4o-mini-tts",
+        "input": "hello",
+        "voice": "alloy",
+        "stream_format": "sse",
+    }
+    assert response.content == b"billed-audio-bytes"
+    assert response.usage is not None
+    assert (response.usage.prompt_tokens, response.usage.completion_tokens) == (6, 50)
+
+
+@pytest.mark.asyncio
+async def test_speech_extra_body_sanitizes_prompt_metadata_without_mutating_caller(
+    respx_mock: respx.MockRouter,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    class _PromptObj:
+        def __init__(self) -> None:
+            self.name = "tts-prompt"
+
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    route: Final = respx_mock.post("http://vllm.internal:8091/v1/audio/speech").mock(
+        return_value=httpx.Response(200, content=b"RIFF-safe", headers={"content-type": "audio/wav"})
+    )
+    prompt_obj: Final = _PromptObj()
+    caller_metadata: Final[dict[str, object]] = {"prompt": prompt_obj}
+
+    response: Final = await litellm.aspeech(
+        model="hosted_vllm/Qwen/Qwen3-TTS-12Hz-1.7B-Base",
+        input="hello",
+        api_base="http://vllm.internal:8091/v1",
+        api_key="dummy-key",
+        extra_body={"metadata": caller_metadata, "sample_rate": 24000},
+    )
+
+    assert response.content == b"RIFF-safe"
+    assert caller_metadata["prompt"] is prompt_obj
+    assert json.loads(route.calls[0].request.content) == {
+        "model": "Qwen/Qwen3-TTS-12Hz-1.7B-Base",
+        "input": "hello",
+        "metadata": {"prompt": {"name": "tts-prompt"}},
+        "sample_rate": 24000,
+    }
+
+
+@pytest.mark.asyncio
+async def test_router_aspeech_openai_default_strips_deployment_and_internal_kwargs(
+    respx_mock: respx.MockRouter,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    route: Final = respx_mock.post("https://api.openai.com/v1/audio/speech").mock(
+        return_value=httpx.Response(200, content=b"ID3-openai", headers={"content-type": "audio/mpeg"})
+    )
+    router: Final = litellm.Router(
+        model_list=[
+            {
+                "model_name": "tts-default",
+                "litellm_params": {
+                    "model": "openai/tts-1",
+                    "api_key": "fake-key",
+                    "rpm": 100,
+                    "priority": 1,
+                    "valkey_password": "secret-valkey-password",
+                    "valkey_host": "valkey.internal",
+                    "valkey_port": 6379,
+                    "valkey_ssl": True,
+                    "bucket_name": "internal-bucket",
+                    "workspace_id": "ws-1",
+                    "vector_store_id": "vs-1",
+                    "milvus_db_name": "milvus-db",
+                },
+            }
+        ]
+    )
+
+    response: Final = await router.aspeech(
+        model="tts-default",
+        input="hi",
+        voice="alloy",
+        total_timeout=30.0,
+        optional_none=None,
+        additional_drop_params=["drop_me"],
+        drop_me="should-not-appear",
+        cache_control_injection_points=[{"location": "message"}],
+    )
+
+    assert response.content == b"ID3-openai"
+    assert route.call_count == 1
+    assert json.loads(route.calls[0].request.content) == {
+        "model": "tts-1",
+        "input": "hi",
+        "voice": "alloy",
+    }
+
+
+@pytest.mark.asyncio
+async def test_speech_honors_additional_drop_params_for_custom_kwargs_and_extra_body(
+    respx_mock: respx.MockRouter,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    route: Final = respx_mock.post("http://vllm.internal:8091/v1/audio/speech").mock(
+        return_value=httpx.Response(200, content=b"RIFF-drop", headers={"content-type": "audio/wav"})
+    )
+
+    await litellm.aspeech(
+        model="hosted_vllm/Qwen/Qwen3-TTS-12Hz-1.7B-Base",
+        input="hello",
+        api_base="http://vllm.internal:8091/v1",
+        api_key="dummy-key",
+        additional_drop_params=["drop_top", "drop_extra"],
+        drop_top="gone",
+        keep_top="kept",
+        extra_body={"drop_extra": "gone", "keep_extra": 24000},
+    )
+    await litellm.aspeech(
+        model="hosted_vllm/Qwen/Qwen3-TTS-12Hz-1.7B-Base",
+        input="hello",
+        api_base="http://vllm.internal:8091/v1",
+        api_key="dummy-key",
+        additional_drop_params=["extra_body"],
+        keep_top="dropped-with-extra-body",
+        extra_body={"keep_extra": 24000},
+    )
+
+    assert route.call_count == 2
+    assert json.loads(route.calls[0].request.content) == {
+        "model": "Qwen/Qwen3-TTS-12Hz-1.7B-Base",
+        "input": "hello",
+        "keep_top": "kept",
+        "keep_extra": 24000,
+    }
+    assert json.loads(route.calls[1].request.content) == {
+        "model": "Qwen/Qwen3-TTS-12Hz-1.7B-Base",
+        "input": "hello",
+    }
+
+
+@pytest.mark.asyncio
+async def test_router_aspeech_merges_deployment_extra_body_with_caller_extra_body_and_none(
+    respx_mock: respx.MockRouter,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    route: Final = respx_mock.post("http://vllm.internal:8091/v1/audio/speech").mock(
+        return_value=httpx.Response(200, content=b"RIFF-merged", headers={"content-type": "audio/wav"})
+    )
+    deployment_extra_body: Final[dict[str, object]] = {
+        "deployment_only_key": "from_deployment",
+        "shared_key": "from_deployment",
+    }
+    router: Final = litellm.Router(
+        model_list=[
+            {
+                "model_name": "qwen3-tts-extra",
+                "litellm_params": {
+                    "model": "hosted_vllm/Qwen/Qwen3-TTS-12Hz-1.7B-Base",
+                    "api_base": "http://vllm.internal:8091/v1",
+                    "api_key": "dummy-key",
+                    "extra_body": deployment_extra_body,
+                },
+            }
+        ]
+    )
+    caller_extra_body: Final[dict[str, object]] = {
+        "caller_only_key": "from_caller",
+        "shared_key": "from_caller",
+    }
+
+    await router.aspeech(model="qwen3-tts-extra", input="merged", extra_body=caller_extra_body)
+    await router.aspeech(model="qwen3-tts-extra", input="none-extra", extra_body=None)
+
+    assert deployment_extra_body == {
+        "deployment_only_key": "from_deployment",
+        "shared_key": "from_deployment",
+    }
+    assert caller_extra_body == {
+        "caller_only_key": "from_caller",
+        "shared_key": "from_caller",
+    }
+    assert route.call_count == 2
+    assert json.loads(route.calls[0].request.content) == {
+        "model": "Qwen/Qwen3-TTS-12Hz-1.7B-Base",
+        "input": "merged",
+        "deployment_only_key": "from_deployment",
+        "shared_key": "from_caller",
+        "caller_only_key": "from_caller",
+    }
+    assert json.loads(route.calls[1].request.content) == {
+        "model": "Qwen/Qwen3-TTS-12Hz-1.7B-Base",
+        "input": "none-extra",
+        "deployment_only_key": "from_deployment",
+        "shared_key": "from_deployment",
+    }
+
+    with pytest.raises(litellm.BadRequestError, match="extra_body"):
+        await router.aspeech(model="qwen3-tts-extra", input="invalid-extra", extra_body="not-a-mapping")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("sync_mode", [True, False])
+async def test_speech_openai_client_base_url_takes_precedence_over_api_base_for_voice_requirement(
+    respx_mock: respx.MockRouter,
+    monkeypatch: pytest.MonkeyPatch,
+    sync_mode: bool,
+) -> None:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    vllm_route: Final = respx_mock.post("http://vllm.internal:8093/v1/audio/speech").mock(
+        return_value=httpx.Response(200, content=b"RIFF-client-base", headers={"content-type": "audio/wav"})
+    )
+
+    openai_client: Final = (
+        OpenAI(api_key="fake-key", base_url="https://api.openai.com/v1")
+        if sync_mode
+        else AsyncOpenAI(api_key="fake-key", base_url="https://api.openai.com/v1")
+    )
+
+    async def _call_default_client() -> object:
+        kwargs: Final[dict[str, object]] = {
+            "model": "openai/tts-1",
+            "input": "hi",
+            "api_base": "http://vllm.internal:8093/v1",
+            "client": openai_client,
+        }
+        return litellm.speech(**kwargs) if sync_mode else await litellm.aspeech(**kwargs)
+
+    with pytest.raises(litellm.BadRequestError, match="voice"):
+        await _call_default_client()
+    assert not respx_mock.calls
+
+    custom_client: Final = (
+        OpenAI(api_key="fake-key", base_url="http://vllm.internal:8093/v1", http_client=httpx.Client())
+        if sync_mode
+        else AsyncOpenAI(api_key="fake-key", base_url="http://vllm.internal:8093/v1", http_client=httpx.AsyncClient())
+    )
+    custom_kwargs: Final[dict[str, object]] = {
+        "model": "openai/Qwen/Qwen3-TTS-12Hz-1.7B-Base",
+        "input": "hi custom client",
+        "api_base": "https://api.openai.com/v1",
+        "client": custom_client,
+        "task_type": "Base",
+    }
+    response: Final = litellm.speech(**custom_kwargs) if sync_mode else await litellm.aspeech(**custom_kwargs)
+
+    assert response.content == b"RIFF-client-base"
+    assert vllm_route.call_count == 1
+    assert json.loads(vllm_route.calls[0].request.content) == {
+        "model": "Qwen/Qwen3-TTS-12Hz-1.7B-Base",
+        "input": "hi custom client",
+        "task_type": "Base",
+    }
