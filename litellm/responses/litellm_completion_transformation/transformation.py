@@ -23,6 +23,8 @@ from typing import (
     runtime_checkable,
 )
 
+from openai import NotGiven as OpenAINotGiven
+from openai import Omit
 from openai.types.responses import ResponseFunctionToolCall, ResponseFunctionWebSearch, ResponseOutputRefusal
 from openai.types.responses.response_compaction_item import ResponseCompactionItem
 from openai.types.responses.response_create_params import ResponseInputParam
@@ -151,6 +153,7 @@ from litellm.types.llms.openai import (
     GenericChatCompletionMessage,
     IncompleteDetails,
     InputTokensDetails,
+    NotGiven,
     OpenAIChatCompletionTextObject,
     OpenAIMcpServerTool,
     OpenAIMessageContent,
@@ -366,11 +369,16 @@ def _bridge_can_send(name: str, value: object) -> bool:
     return (name == "instructions" and _is_instruction_part_list(value)) or _is_echoable(name, value)
 
 
+def _is_sdk_not_given(value: object) -> bool:
+    """Whether the value is an SDK marker for an argument the caller left out, which the bridge ignores."""
+    return isinstance(value, (Omit, OpenAINotGiven, NotGiven))
+
+
 def malformed_bridge_fields(request: Mapping[str, object]) -> tuple[tuple[str, str, object], ...]:
     return tuple(
         (name, expected, request[name])
         for name, expected in _FIELDS_THE_BRIDGE_CHECKS.items()
-        if name in request and not _bridge_can_send(name, request[name])
+        if name in request and not _is_sdk_not_given(request[name]) and not _bridge_can_send(name, request[name])
     )
 
 

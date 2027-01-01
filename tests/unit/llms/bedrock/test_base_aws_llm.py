@@ -26,7 +26,7 @@ from botocore.awsrequest import AWSPreparedRequest, AWSRequest
 from botocore.client import BaseClient
 from botocore.auth import SigV4Auth
 from botocore.credentials import Credentials
-from botocore.exceptions import ClientError, NoCredentialsError
+from botocore.exceptions import ClientError, NoCredentialsError, ParamValidationError
 from botocore.stub import ANY, Stubber
 
 import litellm
@@ -3935,6 +3935,60 @@ def test_explicit_session_name_on_own_role_signs_as_that_session_or_falls_back_w
     ]
     assert credentials.access_key == ("ASIAAMBIENT" if denied else "ASIAASSUMED")
     assert len(fallback_warnings) == (1 if denied else 0)
+
+
+_REJECTED_SESSION_NAMES: Final = {
+    "sts_validation_error": ClientError(
+        {"Error": {"Code": "ValidationError", "Message": "Value at 'roleSessionName' failed to satisfy constraint"}},
+        "AssumeRole",
+    ),
+    "botocore_parameter_validation": ParamValidationError(report="Invalid length for parameter RoleSessionName"),
+}
+
+
+@pytest.mark.parametrize("runtime", ["ecs", "irsa"])
+@pytest.mark.parametrize("rejection", list(_REJECTED_SESSION_NAMES))
+@pytest.mark.parametrize("runs_as_the_role", [True, False])
+def test_session_name_aws_rejects_falls_back_to_ambient_credentials_only_on_own_role(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture, runtime: str, rejection: str, runs_as_the_role: bool
+) -> None:
+    from litellm.types.llms.bedrock import AwsAuthParams
+
+    role: Final = "arn:aws:iam::123456789012:role/litellm-target"
+    own_role: Final = role if runs_as_the_role else "arn:aws:iam::123456789012:role/litellm-other"
+    sts: Final = _recording_boto3_client({})("sts")
+    sts.get_caller_identity.return_value = {"Arn": own_role.replace(":iam:", ":sts:").replace("role/", "assumed-role/") + "/gateway"}
+    sts.assume_role.side_effect = _REJECTED_SESSION_NAMES[rejection]
+    sts.assume_role_with_web_identity.side_effect = _REJECTED_SESSION_NAMES[rejection]
+    ambient: Final = Credentials(access_key="ASIAAMBIENT", secret_key="ambient-secret", token="ambient-token")
+    runtime_env: Final = (
+        {"AWS_ROLE_ARN": own_role, "AWS_WEB_IDENTITY_TOKEN_FILE": str(tmp_path / "token")} if runtime == "irsa" else {}
+    )
+    (tmp_path / "token").write_text("irsa.jwt.value")
+
+    def _resolve() -> str:
+        return (
+            BaseAWSLLM()
+            .resolve_credentials(AwsAuthParams(aws_role_name=role, aws_session_name="not a valid name"), "us-east-1")
+            .access_key
+        )
+
+    with (
+        patch.dict(os.environ, {**_os_environ_without_aws_keys(), **runtime_env}, clear=True),
+        patch("boto3.client", return_value=sts),
+        patch("boto3.Session", return_value=MagicMock(get_credentials=MagicMock(return_value=ambient))),
+        caplog.at_level(logging.WARNING, logger="LiteLLM"),
+    ):
+        if runs_as_the_role:
+            assert _resolve() == "ASIAAMBIENT"
+        else:
+            with pytest.raises(type(_REJECTED_SESSION_NAMES[rejection])):
+                _resolve()
+
+    fallback_warnings: Final = [
+        r.getMessage() for r in caplog.records if "falling back to ambient credentials" in r.getMessage()
+    ]
+    assert len(fallback_warnings) == (1 if runs_as_the_role else 0)
 
 
 def test_resolve_credentials_forwards_static_keys_role_session_and_external_id():
