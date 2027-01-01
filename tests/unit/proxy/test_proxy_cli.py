@@ -712,6 +712,30 @@ class TestProxyInitializationHelpers:
             )
             assert args["timeout_worker_healthcheck"] == 15
 
+    def test_apply_log_config_reads_utf8_yaml(self, tmp_path):
+        log_cfg = tmp_path / "log_config.yaml"
+        log_cfg.write_text(
+            'version: 1\n'
+            '# 日本語 comment\n'
+            'formatters:\n'
+            '  std:\n'
+            '    format: "litellm — %(message)s"\n'
+            'handlers:\n'
+            '  console:\n'
+            '    class: logging.StreamHandler\n'
+            '    formatter: std\n'
+            'root:\n'
+            '  level: INFO\n'
+            '  handlers: [console]\n',
+            encoding="utf-8",
+        )
+        with patch("logging.config.dictConfig") as mock_dict_config:
+            ProxyInitializationHelpers.apply_log_config(str(log_cfg))
+
+        mock_dict_config.assert_called_once()
+        loaded = mock_dict_config.call_args[0][0]
+        assert loaded["formatters"]["std"]["format"] == "litellm — %(message)s"
+
     @pytest.mark.parametrize(
         ("raw_timeout", "expected"),
         [("7.5", 7.5), ("0", 0.0), (None, DEFAULT_GRACEFUL_SHUTDOWN_TIMEOUT)],
