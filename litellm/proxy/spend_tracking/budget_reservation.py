@@ -33,6 +33,7 @@ from litellm.litellm_core_utils.duration_parser import (
 from litellm.litellm_core_utils.duration_parser import (
     get_budget_window_start as calendar_budget_window_start,
 )
+from litellm.litellm_core_utils.get_llm_provider_logic import declared_provider
 from litellm.litellm_core_utils.get_model_cost_map import model_cost_inputs
 from litellm.litellm_core_utils.tool_fields import drop_policy
 from litellm.llms.base_llm.chat.transformation import BaseLLMException
@@ -512,14 +513,23 @@ async def _forwards_subscription_oauth(
         deployments: Final = llm_router.registry().deployments(
             served_model, source="routable", request={"metadata": {"user_api_key_team_id": valid_token.team_id}}
         )
-        if not deployments or any(_uses_operator_oauth(deployment["litellm_params"]) for deployment in deployments):
-            return False
-        upstreams: Final = llm_router.registry().resolve(served_model, kind="upstreams", team_id=valid_token.team_id)
-        return bool(upstreams) and all(provider == "anthropic" for _, provider in upstreams)
+        return bool(deployments) and all(
+            _forwards_client_oauth_to_anthropic(deployment["litellm_params"]) for deployment in deployments
+        )
     try:
         return litellm.get_llm_provider(model=served_model)[1] == "anthropic"
     except litellm.BadRequestError:
         return False
+
+
+def _forwards_client_oauth_to_anthropic(params: Mapping[str, object]) -> bool:
+    model: Final = params.get("model")
+    provider: Final = params.get("custom_llm_provider")
+    return (
+        isinstance(model, str)
+        and declared_provider(model, provider if isinstance(provider, str) else None) == "anthropic"
+        and not _uses_operator_oauth(params)
+    )
 
 
 def _uses_operator_oauth(params: Mapping[str, object]) -> bool:
