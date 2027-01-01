@@ -822,7 +822,7 @@ def _map_openai_exception(
         # if no status code then it is an APIConnectionError: https://github.com/openai/openai-python#handling-errors
         # exception_mapping_worked = True
         raise APIConnectionError(
-            message=f"APIConnectionError: {exception_provider} - {message}",
+            message=f"APIConnectionError: {exception_provider} - {_error_text(message, original_exception)}",
             llm_provider=custom_llm_provider,
             model=model,
             litellm_debug_info=extra_information,
@@ -1033,7 +1033,7 @@ def _map_replicate_exception(
             )
     raise APIError(
         status_code=500,
-        message=f"ReplicateException - {original_exception}",
+        message=f"ReplicateException - {_error_text(str(original_exception), original_exception)}",
         llm_provider="replicate",
         model=model,
         request=httpx.Request(
@@ -1891,16 +1891,6 @@ def _map_cohere_exception(
             model=model,
             response=getattr(original_exception, "response", None),
         )
-    else:
-        if hasattr(original_exception, "status_code"):
-            raise APIError(
-                status_code=original_exception.status_code,
-                message=f"CohereException - {original_exception.message}",
-                llm_provider="cohere",
-                model=model,
-                request=getattr(original_exception, "request", None),
-            )
-        raise cast(Exception, original_exception)
 
 
 def _map_huggingface_exception(
@@ -2282,8 +2272,6 @@ def _map_aleph_alpha_exception(
                 model=model,
                 response=getattr(original_exception, "response", None),
             )
-        raise cast(Exception, original_exception)
-    raise cast(Exception, original_exception)
 
 
 def _map_ollama_exception(
@@ -2582,7 +2570,7 @@ def _map_azure_exception(
     else:
         # if no status code then it is an APIConnectionError: https://github.com/openai/openai-python#handling-errors
         raise APIConnectionError(
-            message=f"{exception_provider} APIConnectionError - {message or type(original_exception).__name__}",
+            message=f"{exception_provider} APIConnectionError - {_error_text(message, original_exception)}",
             llm_provider="azure",
             model=model,
             litellm_debug_info=extra_information,
@@ -2719,7 +2707,7 @@ def _map_openrouter_exception(
     else:
         # if no status code then it is an APIConnectionError: https://github.com/openai/openai-python#handling-errors
         raise APIConnectionError(
-            message=f"APIConnectionError: {exception_provider} - {message}",
+            message=f"APIConnectionError: {exception_provider} - {_error_text(message, original_exception)}",
             llm_provider=custom_llm_provider,
             model=model,
             litellm_debug_info=extra_information,
@@ -2982,6 +2970,15 @@ def _is_guardrail_block(original_exception: Exception) -> bool:
     from litellm.integrations.custom_guardrail import is_guardrail_intervention
 
     return is_guardrail_intervention(original_exception)
+
+
+def _error_text(text: str | None, exception: object) -> str:
+    return text or type(exception).__name__
+
+
+def _is_connection_error(exception: object) -> bool:
+    """Checks the httpx type first, since an httpx error with no request attached raises RuntimeError on `.request`."""
+    return isinstance(exception, httpx.RequestError) or hasattr(exception, "request")
 
 
 def _carry_source_details(source: BaseException, mapped: Exception, custom_llm_provider: str | None) -> None:
@@ -3325,12 +3322,11 @@ def exception_type(
                 exception_provider=exception_provider,
                 extra_information=extra_information,
             )
-            if hasattr(original_exception, "request"):
+            if _is_connection_error(original_exception):
                 raise APIConnectionError(
-                    message=f"{exception_provider} - {error_str}",
+                    message=f"{exception_provider} - {_error_text(error_str, original_exception)}",
                     llm_provider=custom_llm_provider,
                     model=model,
-                    request=getattr(original_exception, "request", None),
                 )
             else:
                 raise APIConnectionError(
