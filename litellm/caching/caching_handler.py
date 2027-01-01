@@ -133,8 +133,14 @@ in_memory_cache_obj: Final = InMemoryCache.for_responses()
 _CACHE_READS: Final = TypeAdapter(tuple[object, ...])
 
 
+def _is_embedding_cache_miss(entry: object) -> bool:
+    return entry is None or (as_str_mapping(entry) or {}).get("embedding") is None
+
+
 def _missed_input_indexes(cached_result: object) -> tuple[int, ...]:
-    return tuple(idx for idx, hit in enumerate(_CACHE_READS.validate_python(cached_result)) if hit is None)
+    return tuple(
+        idx for idx, entry in enumerate(_CACHE_READS.validate_python(cached_result)) if _is_embedding_cache_miss(entry)
+    )
 
 
 class _CacheCallKwargs(TypedDict, total=False, extra_items=object):
@@ -938,7 +944,7 @@ class LLMCachingHandler:
         non_null_list: Final = []
         kwargs_input_as_list: Final = self.handle_kwargs_input_list_or_str(kwargs)
         for idx, cr in enumerate(cached_result):
-            if cr is None or cr["embedding"] is None:
+            if _is_embedding_cache_miss(cr):
                 remaining_list.append(kwargs_input_as_list[idx])
             else:
                 non_null_list.append((idx, cr))
