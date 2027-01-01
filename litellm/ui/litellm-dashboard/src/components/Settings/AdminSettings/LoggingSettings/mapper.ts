@@ -5,6 +5,8 @@ import type { LoggingSettingsFormValues } from "./schema";
 
 const MINIMUM_COUNT = 1;
 
+export type StoredLoggingValue = string | number | boolean | null | undefined;
+
 const duration = (value: string): string | undefined => (value.trim() === "" ? undefined : value);
 
 // antd InputNumber applied `min` and `precision` to the committed value rather
@@ -23,10 +25,12 @@ export const countDisplay = (raw: string): string => {
   return normalized === undefined ? "" : String(normalized);
 };
 
+const toBoolean = (value: StoredLoggingValue): boolean => value === true || value === "true";
+
 export const storedValuesToForm = (
-  storedValue: (name: keyof LoggingSettingsFormValues) => unknown,
+  storedValue: (name: keyof LoggingSettingsFormValues) => StoredLoggingValue,
 ): LoggingSettingsFormValues => ({
-  store_prompts_in_spend_logs: storedValue("store_prompts_in_spend_logs") ?? false,
+  store_prompts_in_spend_logs: toBoolean(storedValue("store_prompts_in_spend_logs")),
   maximum_spend_logs_retention_period: String(storedValue("maximum_spend_logs_retention_period") ?? ""),
   maximum_spend_logs_cleanup_batch_size: String(storedValue("maximum_spend_logs_cleanup_batch_size") ?? ""),
   maximum_spend_logs_cleanup_max_batches: String(storedValue("maximum_spend_logs_cleanup_max_batches") ?? ""),
@@ -42,7 +46,7 @@ export const formToPayload = (formValues: LoggingSettingsFormValues): StoreReque
   const batchTimeout = duration(formValues.maximum_spend_logs_cleanup_batch_timeout);
 
   return {
-    store_prompts_in_spend_logs: formValues.store_prompts_in_spend_logs as boolean,
+    store_prompts_in_spend_logs: formValues.store_prompts_in_spend_logs,
     ...(retentionPeriod !== undefined && { maximum_spend_logs_retention_period: retentionPeriod }),
     ...(batchSize !== undefined && { maximum_spend_logs_cleanup_batch_size: batchSize }),
     ...(maxBatches !== undefined && { maximum_spend_logs_cleanup_max_batches: maxBatches }),

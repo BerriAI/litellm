@@ -3,10 +3,12 @@ import { renderHook, waitFor } from "@testing-library/react";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import React, { ReactNode } from "react";
 import { useUpdateUISettings } from "./useUpdateUISettings";
-import { updateUiSettings } from "@/components/networking";
+import { apiClient } from "@/components/networking";
 
 vi.mock("@/components/networking", () => ({
-  updateUiSettings: vi.fn(),
+  apiClient: {
+    patch: vi.fn(),
+  },
 }));
 
 const mockUpdateUiSettingsResponse = {
@@ -40,7 +42,7 @@ describe("useUpdateUISettings", () => {
     React.createElement(QueryClientProvider, { client: queryClient }, children);
 
   it("should render", () => {
-    (updateUiSettings as any).mockResolvedValue(mockUpdateUiSettingsResponse);
+    vi.mocked(apiClient.patch).mockResolvedValue(mockUpdateUiSettingsResponse);
 
     const { result } = renderHook(() => useUpdateUISettings("test-access-token"), { wrapper });
 
@@ -48,7 +50,7 @@ describe("useUpdateUISettings", () => {
   });
 
   it("should update UI settings when mutation is successful", async () => {
-    (updateUiSettings as any).mockResolvedValue(mockUpdateUiSettingsResponse);
+    vi.mocked(apiClient.patch).mockResolvedValue(mockUpdateUiSettingsResponse);
 
     const { result } = renderHook(() => useUpdateUISettings("test-access-token"), { wrapper });
 
@@ -63,15 +65,18 @@ describe("useUpdateUISettings", () => {
     });
 
     expect(result.current.data).toEqual(mockUpdateUiSettingsResponse);
-    expect(updateUiSettings).toHaveBeenCalledWith("test-access-token", settings);
-    expect(updateUiSettings).toHaveBeenCalledTimes(1);
+    expect(apiClient.patch).toHaveBeenCalledWith("/update/ui_settings", {
+      accessToken: "test-access-token",
+      body: settings,
+    });
+    expect(apiClient.patch).toHaveBeenCalledTimes(1);
   });
 
   it("should handle error when updateUiSettings fails", async () => {
     const errorMessage = "Failed to update UI settings";
     const testError = new Error(errorMessage);
 
-    (updateUiSettings as any).mockRejectedValue(testError);
+    vi.mocked(apiClient.patch).mockRejectedValue(testError);
 
     const { result } = renderHook(() => useUpdateUISettings("test-access-token"), { wrapper });
 
@@ -86,8 +91,11 @@ describe("useUpdateUISettings", () => {
     });
 
     expect(result.current.error).toEqual(testError);
-    expect(updateUiSettings).toHaveBeenCalledWith("test-access-token", settings);
-    expect(updateUiSettings).toHaveBeenCalledTimes(1);
+    expect(apiClient.patch).toHaveBeenCalledWith("/update/ui_settings", {
+      accessToken: "test-access-token",
+      body: settings,
+    });
+    expect(apiClient.patch).toHaveBeenCalledTimes(1);
   });
 
   it("should throw error when accessToken is missing", async () => {
@@ -104,7 +112,7 @@ describe("useUpdateUISettings", () => {
     });
 
     expect(result.current.error?.message).toBe("Access token is required");
-    expect(updateUiSettings).not.toHaveBeenCalled();
+    expect(apiClient.patch).not.toHaveBeenCalled();
   });
 
   it("should throw error when accessToken is null", async () => {
@@ -121,11 +129,11 @@ describe("useUpdateUISettings", () => {
     });
 
     expect(result.current.error?.message).toBe("Access token is required");
-    expect(updateUiSettings).not.toHaveBeenCalled();
+    expect(apiClient.patch).not.toHaveBeenCalled();
   });
 
   it("should invalidate uiSettings queries on success", async () => {
-    (updateUiSettings as any).mockResolvedValue(mockUpdateUiSettingsResponse);
+    vi.mocked(apiClient.patch).mockResolvedValue(mockUpdateUiSettingsResponse);
 
     queryClient.setQueryData(["uiSettings", "detail", "settings"], { values: {} });
 
@@ -147,7 +155,7 @@ describe("useUpdateUISettings", () => {
   });
 
   it("should handle multiple settings updates", async () => {
-    (updateUiSettings as any).mockResolvedValue(mockUpdateUiSettingsResponse);
+    vi.mocked(apiClient.patch).mockResolvedValue(mockUpdateUiSettingsResponse);
 
     const { result } = renderHook(() => useUpdateUISettings("test-access-token"), { wrapper });
 
@@ -171,13 +179,19 @@ describe("useUpdateUISettings", () => {
       expect(result.current.isSuccess).toBe(true);
     });
 
-    expect(updateUiSettings).toHaveBeenCalledTimes(2);
-    expect(updateUiSettings).toHaveBeenNthCalledWith(1, "test-access-token", settings1);
-    expect(updateUiSettings).toHaveBeenNthCalledWith(2, "test-access-token", settings2);
+    expect(apiClient.patch).toHaveBeenCalledTimes(2);
+    expect(apiClient.patch).toHaveBeenNthCalledWith(1, "/update/ui_settings", {
+      accessToken: "test-access-token",
+      body: settings1,
+    });
+    expect(apiClient.patch).toHaveBeenNthCalledWith(2, "/update/ui_settings", {
+      accessToken: "test-access-token",
+      body: settings2,
+    });
   });
 
   it("should handle empty settings object", async () => {
-    (updateUiSettings as any).mockResolvedValue(mockUpdateUiSettingsResponse);
+    vi.mocked(apiClient.patch).mockResolvedValue(mockUpdateUiSettingsResponse);
 
     const { result } = renderHook(() => useUpdateUISettings("test-access-token"), { wrapper });
 
@@ -187,13 +201,16 @@ describe("useUpdateUISettings", () => {
       expect(result.current.isSuccess).toBe(true);
     });
 
-    expect(updateUiSettings).toHaveBeenCalledWith("test-access-token", {});
+    expect(apiClient.patch).toHaveBeenCalledWith("/update/ui_settings", {
+      accessToken: "test-access-token",
+      body: {},
+    });
   });
 
   it("should handle network timeout error", async () => {
     const timeoutError = new Error("Network timeout");
 
-    (updateUiSettings as any).mockRejectedValue(timeoutError);
+    vi.mocked(apiClient.patch).mockRejectedValue(timeoutError);
 
     const { result } = renderHook(() => useUpdateUISettings("test-access-token"), { wrapper });
 
@@ -216,7 +233,7 @@ describe("useUpdateUISettings", () => {
       resolvePromise = resolve;
     });
 
-    (updateUiSettings as any).mockReturnValue(promise);
+    vi.mocked(apiClient.patch).mockReturnValue(promise);
 
     const { result } = renderHook(() => useUpdateUISettings("test-access-token"), { wrapper });
 

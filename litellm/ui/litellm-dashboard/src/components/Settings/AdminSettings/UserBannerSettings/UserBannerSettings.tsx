@@ -1,25 +1,34 @@
 "use client";
 
 import type { ParseKeys } from "i18next";
-import { useController } from "react-hook-form";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 import useAuthorized from "@/app/(dashboard)/hooks/useAuthorized";
 import { useUpdateUserBanner } from "@/app/(dashboard)/hooks/userBanner/useUpdateUserBanner";
-import { useUserBanner } from "@/app/(dashboard)/hooks/userBanner/useUserBanner";
-import { toast } from "@/lib/toast";
-import { UserBanner, UserBannerSeverity } from "@/components/networking";
+import {
+  useUserBanner,
+  type UserBanner,
+  type UserBannerSeverity,
+  type UserBannerUpdate,
+} from "@/app/(dashboard)/hooks/userBanner/useUserBanner";
 import { Alert, AlertDescription } from "@/components/shared/Alert";
-import { Button } from "@/components/ui/button";
+import { parseErrorMessage } from "@/components/shared/errorUtils";
+import { FormErrorAlert } from "@/components/shared/form/FormErrorAlert";
+import { FormField } from "@/components/shared/form/FormField";
+import { FormFooter } from "@/components/shared/form/FormFooter";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
+import { FieldGroup } from "@/components/ui/field";
 import { Label } from "@/components/ui/label";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
+import { Skeleton } from "@/components/ui/skeleton";
 import { Switch } from "@/components/ui/switch";
 import { Textarea } from "@/components/ui/textarea";
 import { SEVERITY_ICONS, UserBannerMarkdown } from "@/components/UserBanner";
-import { Skeleton } from "@/components/ui/skeleton";
+import { applyServerErrors } from "@/lib/forms/applyServerErrors";
+import { useFormSubmitLock } from "@/lib/forms/useFormSubmitLock";
 import { useZodForm } from "@/lib/forms/useZodForm";
 import { toUserBannerFields } from "./mapper";
-import { isBannerMessageMissing, userBannerSchema } from "./schema";
+import { createUserBannerSchema } from "./schema";
 
 const SEVERITY_LABELS: Record<UserBannerSeverity, ParseKeys> = {
   info: "adminPanel.userBannerSettings.severity.options.info",
@@ -34,53 +43,79 @@ const SEVERITY_ITEMS = (Object.keys(SEVERITY_LABELS) as UserBannerSeverity[]).ma
 
 const EMPTY_BANNER: UserBanner = { enabled: false, message: "", severity: "info", revision: "" };
 
+const SERVER_FIELD_MAP = {
+  enabled: "enabled",
+  message: "message",
+  severity: "severity",
+} as const;
+
 export default function UserBannerSettings() {
   const { accessToken } = useAuthorized();
   const { data: banner, isLoading } = useUserBanner(accessToken);
-  const { mutate: saveBanner, isPending } = useUpdateUserBanner(accessToken);
+  const { mutateAsync: saveBannerAsync } = useUpdateUserBanner(accessToken);
   const persisted = banner ?? EMPTY_BANNER;
 
-  return (
-    <UserBannerSettingsForm
-      key={JSON.stringify(persisted)}
-      persisted={persisted}
-      isLoading={isLoading}
-      isPending={isPending}
-      saveBanner={saveBanner}
-    />
-  );
+  return <UserBannerSettingsForm persisted={persisted} isLoading={isLoading} saveBannerAsync={saveBannerAsync} />;
 }
 
 interface UserBannerSettingsFormProps {
   persisted: UserBanner;
   isLoading: boolean;
-  isPending: boolean;
-  saveBanner: ReturnType<typeof useUpdateUserBanner>["mutate"];
+  saveBannerAsync: (banner: UserBannerUpdate) => Promise<UserBanner>;
 }
 
-function UserBannerSettingsForm({ persisted, isLoading, isPending, saveBanner }: UserBannerSettingsFormProps) {
+function UserBannerSettingsForm({ persisted, isLoading, saveBannerAsync }: UserBannerSettingsFormProps) {
   const { t } = useTranslation();
-  const { control, getValues } = useZodForm(userBannerSchema, {
+  const schema = useMemo(() => createUserBannerSchema(t("adminPanel.userBannerSettings.message.missing")), [t]);
+  const form = useZodForm(schema, {
+    mode: "onTouched",
     defaultValues: toUserBannerFields(persisted),
   });
-  const { field: enabled } = useController({ control, name: "enabled" });
-  const { field: message } = useController({ control, name: "message" });
-  const { field: severity } = useController({ control, name: "severity" });
+  const [saved, setSaved] = useState(false);
+  const lastPersistedKeyRef = useRef(JSON.stringify(persisted));
 
-  const messageMissing = isBannerMessageMissing({ enabled: enabled.value, message: message.value });
+  useEffect(() => {
+    const nextKey = JSON.stringify(persisted);
+    if (nextKey === lastPersistedKeyRef.current) {
+      return;
+    }
+    lastPersistedKeyRef.current = nextKey;
+    if (!form.formState.isDirty) {
+      form.reset(toUserBannerFields(persisted));
+    }
+  }, [persisted, form]);
 
-  const handleSave = () => {
-    const draft = userBannerSchema.safeParse(getValues());
-    if (!draft.success) return;
-    saveBanner(draft.data, {
-      onSuccess: () => {
-        toast.success(t("adminPanel.userBannerSettings.toasts.updated"));
-      },
-      onError: (error) => {
-        toast.fromError(error);
-      },
+  useEffect(() => {
+    const subscription = form.watch((_values, { type }) => {
+      if (type === "change") {
+        setSaved(false);
+      }
     });
-  };
+    return () => subscription.unsubscribe();
+  }, [form]);
+
+  const enabledValue = form.watch("enabled");
+  const messageValue = form.watch("message");
+  const severityValue = form.watch("severity");
+
+  const { isSubmitting, onSubmit: handleSubmit } = useFormSubmitLock(form, async (values) => {
+    setSaved(false);
+    form.clearErrors("root");
+    try {
+      await saveBannerAsync(values);
+      if (JSON.stringify(form.getValues()) === JSON.stringify(values)) {
+        form.reset(values);
+        setSaved(true);
+      } else {
+        form.reset(values, { keepValues: true });
+      }
+    } catch (error) {
+      applyServerErrors(error, form, {
+        fieldMap: SERVER_FIELD_MAP,
+        fallbackMessage: parseErrorMessage(error),
+      });
+    }
+  });
 
   return (
     <Card>
@@ -92,69 +127,117 @@ function UserBannerSettingsForm({ persisted, isLoading, isPending, saveBanner }:
         {isLoading ? (
           <Skeleton className="h-40 w-full" />
         ) : (
-          <div className="flex flex-col gap-4">
-            <div className="flex items-center gap-3">
-              <Switch
-                checked={enabled.value}
-                onCheckedChange={enabled.onChange}
-                aria-label={t("adminPanel.userBannerSettings.publish")}
-              />
-              <Label>{t("adminPanel.userBannerSettings.publish")}</Label>
-            </div>
-
-            <div className="flex flex-col gap-2">
-              <Label htmlFor="user-banner-message">{t("adminPanel.userBannerSettings.message.label")}</Label>
-              <Textarea
-                id="user-banner-message"
-                value={message.value}
-                maxLength={4000}
-                rows={3}
-                placeholder={t("adminPanel.userBannerSettings.message.placeholder")}
-                onChange={message.onChange}
-              />
-              {messageMissing && (
-                <p className="text-sm text-destructive">{t("adminPanel.userBannerSettings.message.missing")}</p>
-              )}
-            </div>
-
-            <div className="flex flex-col gap-2">
-              <Label>{t("adminPanel.userBannerSettings.severity.label")}</Label>
-              <Select
-                items={SEVERITY_ITEMS.map((item) => ({ value: item.value, label: t(item.label) }))}
-                value={severity.value}
-                onValueChange={(value) => severity.onChange(value ?? EMPTY_BANNER.severity)}
+          <form onSubmit={handleSubmit} noValidate>
+            <FieldGroup className="gap-4">
+              <FormField
+                control={form.control}
+                name="enabled"
+                label={t("adminPanel.userBannerSettings.publish")}
+                orientation="horizontal"
               >
-                <SelectTrigger className="w-48" aria-label={t("adminPanel.userBannerSettings.severity.ariaLabel")}>
-                  <SelectValue placeholder={t("adminPanel.userBannerSettings.severity.placeholder")} />
-                </SelectTrigger>
-                <SelectContent>
-                  {SEVERITY_ITEMS.map((item) => (
-                    <SelectItem key={item.value} value={item.value}>
-                      {t(item.label)}
-                    </SelectItem>
-                  ))}
-                </SelectContent>
-              </Select>
-            </div>
+                {({
+                  id,
+                  value,
+                  onChange,
+                  onBlur,
+                  "aria-invalid": ariaInvalid,
+                  "aria-describedby": ariaDescribedBy,
+                }) => (
+                  <Switch
+                    id={id}
+                    checked={Boolean(value)}
+                    onCheckedChange={onChange}
+                    onBlur={onBlur}
+                    aria-label={t("adminPanel.userBannerSettings.publish")}
+                    aria-invalid={ariaInvalid}
+                    aria-describedby={ariaDescribedBy}
+                  />
+                )}
+              </FormField>
 
-            {message.value.trim() !== "" && (
-              <div className="flex flex-col gap-2">
-                <Label>{t("adminPanel.userBannerSettings.preview")}</Label>
-                <Alert variant={severity.value}>
-                  {SEVERITY_ICONS[severity.value]}
-                  <AlertDescription>
-                    <UserBannerMarkdown message={message.value} />
-                  </AlertDescription>
-                </Alert>
-              </div>
-            )}
+              <FormField
+                control={form.control}
+                name="message"
+                label={t("adminPanel.userBannerSettings.message.label")}
+                required={enabledValue}
+              >
+                {({ ref, onChange, onBlur, ...control }) => (
+                  <Textarea
+                    {...control}
+                    ref={ref}
+                    maxLength={4000}
+                    rows={3}
+                    placeholder={t("adminPanel.userBannerSettings.message.placeholder")}
+                    onChange={(event) => onChange(event.target.value)}
+                    onBlur={onBlur}
+                  />
+                )}
+              </FormField>
 
-            <div className="flex justify-end">
-              <Button onClick={handleSave} disabled={isPending || messageMissing}>
-                {isPending ? t("adminPanel.userBannerSettings.saving") : t("adminPanel.userBannerSettings.save")}
-              </Button>
-            </div>
-          </div>
+              <FormField
+                control={form.control}
+                name="severity"
+                label={t("adminPanel.userBannerSettings.severity.label")}
+              >
+                {({
+                  id,
+                  ref,
+                  value,
+                  onChange,
+                  onBlur,
+                  "aria-invalid": ariaInvalid,
+                  "aria-describedby": ariaDescribedBy,
+                }) => (
+                  <Select
+                    items={SEVERITY_ITEMS.map((item) => ({ value: item.value, label: t(item.label) }))}
+                    value={value}
+                    onValueChange={(nextValue) => onChange(nextValue ?? EMPTY_BANNER.severity)}
+                  >
+                    <SelectTrigger
+                      id={id}
+                      ref={ref}
+                      className="w-48"
+                      aria-label={t("adminPanel.userBannerSettings.severity.ariaLabel")}
+                      aria-invalid={ariaInvalid}
+                      aria-describedby={ariaDescribedBy}
+                      onBlur={onBlur}
+                    >
+                      <SelectValue placeholder={t("adminPanel.userBannerSettings.severity.placeholder")} />
+                    </SelectTrigger>
+                    <SelectContent>
+                      {SEVERITY_ITEMS.map((item) => (
+                        <SelectItem key={item.value} value={item.value}>
+                          {t(item.label)}
+                        </SelectItem>
+                      ))}
+                    </SelectContent>
+                  </Select>
+                )}
+              </FormField>
+
+              {messageValue.trim() !== "" && (
+                <div className="flex flex-col gap-2">
+                  <Label>{t("adminPanel.userBannerSettings.preview")}</Label>
+                  <Alert variant={severityValue}>
+                    {SEVERITY_ICONS[severityValue]}
+                    <AlertDescription>
+                      <UserBannerMarkdown message={messageValue} />
+                    </AlertDescription>
+                  </Alert>
+                </div>
+              )}
+            </FieldGroup>
+
+            <FormErrorAlert message={form.formState.errors.root?.serverError?.message} className="mt-4" />
+
+            <FormFooter
+              submitLabel={t("adminPanel.userBannerSettings.save")}
+              submittingLabel={t("adminPanel.userBannerSettings.saving")}
+              isSubmitting={isSubmitting}
+              savedMessage={saved ? t("adminPanel.userBannerSettings.saved") : undefined}
+              className="mt-6"
+            />
+          </form>
         )}
       </CardContent>
     </Card>

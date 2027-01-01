@@ -2,14 +2,21 @@
 
 import type { ParseKeys } from "i18next";
 import { CircleHelp } from "lucide-react";
-import { Fragment, type ReactNode } from "react";
+import { Fragment, type ReactNode, type Ref, useEffect, useId, useRef, useState } from "react";
 import { Controller } from "react-hook-form";
 import { useTranslation } from "react-i18next";
 import { z } from "zod";
 
 import { useUISettings } from "@/app/(dashboard)/hooks/uiSettings/useUISettings";
-import { useUpdateUISettings } from "@/app/(dashboard)/hooks/uiSettings/useUpdateUISettings";
+import {
+  useUpdateUISettings,
+  type UpdateUISettingsRequest,
+  type UpdateUISettingsResponse,
+} from "@/app/(dashboard)/hooks/uiSettings/useUpdateUISettings";
 import useAuthorized from "@/app/(dashboard)/hooks/useAuthorized";
+import { parseErrorMessage } from "@/components/shared/errorUtils";
+import { FormErrorAlert } from "@/components/shared/form/FormErrorAlert";
+import { FormFooter } from "@/components/shared/form/FormFooter";
 import {
   parseSupportedTeamAdminEditableFields,
   parseTeamAdminEditableFields,
@@ -19,18 +26,23 @@ import {
   type TeamAdminSettingsField,
 } from "@/components/team/teamAdminEditAccess";
 import { Badge } from "@/components/ui/badge";
-import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
 import { Checkbox } from "@/components/ui/checkbox";
+import { FieldError, FieldLegend, FieldSet } from "@/components/ui/field";
 import { Skeleton } from "@/components/ui/skeleton";
 import { Tooltip, TooltipContent, TooltipProvider, TooltipTrigger } from "@/components/ui/tooltip";
 import { cn } from "@/lib/cva.config";
+import { applyServerErrors } from "@/lib/forms/applyServerErrors";
+import { useFormSubmitLock } from "@/lib/forms/useFormSubmitLock";
 import { useZodForm } from "@/lib/forms/useZodForm";
-import { toast } from "@/lib/toast";
 
 const editableFieldsSchema = z.object({ team_admin_editable_team_fields: z.array(z.string()) });
 
-type SaveEditableFields = ReturnType<typeof useUpdateUISettings>["mutate"];
+const SERVER_FIELD_MAP = {
+  team_admin_editable_team_fields: "team_admin_editable_team_fields",
+} as const;
+
+type SaveEditableFieldsAsync = (settings: UpdateUISettingsRequest) => Promise<UpdateUISettingsResponse>;
 
 const MAX_BUDGET_FIELD: TeamAdminSettingsField = "max_budget";
 
@@ -57,7 +69,7 @@ export default function TeamAdminEditableFieldsSettings() {
   const { t } = useTranslation();
   const { accessToken } = useAuthorized();
   const { data, isLoading } = useUISettings();
-  const { mutate: saveSettings, isPending } = useUpdateUISettings(accessToken);
+  const { mutateAsync: saveSettingsAsync } = useUpdateUISettings(accessToken);
   const supportedFields = parseSupportedTeamAdminEditableFields(data?.field_schema);
   const savedFields = parseTeamAdminEditableFields(data?.values);
   const enabledFields = supportedFields.filter((field) => savedFields.includes(field));
@@ -83,11 +95,9 @@ export default function TeamAdminEditableFieldsSettings() {
           <Skeleton className="h-16 w-full" />
         ) : (
           <TeamAdminEditableFieldsForm
-            key={enabledFields.join(",")}
             enabledFields={enabledFields}
             supportedFields={supportedFields}
-            isPending={isPending}
-            saveSettings={saveSettings}
+            saveSettingsAsync={saveSettingsAsync}
           />
         )}
       </CardContent>
@@ -98,31 +108,57 @@ export default function TeamAdminEditableFieldsSettings() {
 interface TeamAdminEditableFieldsFormProps {
   enabledFields: readonly string[];
   supportedFields: readonly string[];
-  isPending: boolean;
-  saveSettings: SaveEditableFields;
+  saveSettingsAsync: SaveEditableFieldsAsync;
 }
 
 function TeamAdminEditableFieldsForm({
   enabledFields,
   supportedFields,
-  isPending,
-  saveSettings,
+  saveSettingsAsync,
 }: TeamAdminEditableFieldsFormProps) {
   const { t } = useTranslation();
+  const errorId = useId();
   const form = useZodForm(editableFieldsSchema, {
+    mode: "onTouched",
     defaultValues: { team_admin_editable_team_fields: [...enabledFields] },
   });
-  const submit = form.handleSubmit((values) =>
-    saveSettings(values, {
-      onSuccess: () => {
-        form.reset(values);
-        toast.success(t("adminPanel.teamAdminEditableFields.toasts.updated"));
-      },
-      onError: (error) => {
-        toast.fromError(error);
-      },
-    }),
-  );
+  const [saved, setSaved] = useState(false);
+  const lastEnabledKeyRef = useRef(enabledFields.join(","));
+
+  useEffect(() => {
+    const nextKey = enabledFields.join(",");
+    if (nextKey === lastEnabledKeyRef.current) {
+      return;
+    }
+    lastEnabledKeyRef.current = nextKey;
+    if (!form.formState.isDirty) {
+      form.reset({ team_admin_editable_team_fields: [...enabledFields] });
+    }
+  }, [enabledFields, form]);
+
+  useEffect(() => {
+    const subscription = form.watch((_values, { type }) => {
+      if (type === "change") {
+        setSaved(false);
+      }
+    });
+    return () => subscription.unsubscribe();
+  }, [form]);
+
+  const { isSubmitting, onSubmit: submit } = useFormSubmitLock(form, async (values) => {
+    setSaved(false);
+    form.clearErrors("root");
+    try {
+      await saveSettingsAsync(values);
+      form.reset(values);
+      setSaved(true);
+    } catch (error) {
+      applyServerErrors(error, form, {
+        fieldMap: SERVER_FIELD_MAP,
+        fallbackMessage: parseErrorMessage(error),
+      });
+    }
+  });
 
   if (supportedFields.length === 0) {
     return (
@@ -133,56 +169,73 @@ function TeamAdminEditableFieldsForm({
   const raiseMaxBudgetSupported = supportedFields.includes(TEAM_ADMIN_RAISE_MAX_BUDGET_PERMISSION);
   const listedFields = supportedFields.filter((name) => name !== TEAM_ADMIN_RAISE_MAX_BUDGET_PERMISSION);
 
+  const renderFieldGroup = ({
+    field,
+    fieldState,
+  }: {
+    field: { value: string[]; onChange: (value: string[]) => void; ref: Ref<HTMLButtonElement> };
+    fieldState: { error?: { message?: string } };
+  }) => {
+    const toggle = (name: string) => (checked: boolean) =>
+      field.onChange(toggleEditableField(supportedFields, field.value, name, checked));
+    const hasError = Boolean(fieldState.error);
+    return (
+      <FieldSet
+        aria-invalid={hasError || undefined}
+        aria-describedby={hasError ? errorId : undefined}
+        className="gap-2"
+      >
+        <FieldLegend className="sr-only">{t("adminPanel.teamAdminEditableFields.title")}</FieldLegend>
+        {listedFields.map((name, index) => (
+          <Fragment key={name}>
+            <EditableFieldCheckbox
+              name={name}
+              checkboxRef={index === 0 ? field.ref : undefined}
+              checked={field.value.includes(name)}
+              disabled={isSubmitting}
+              onCheckedChange={toggle(name)}
+              help={
+                name === TEAM_ADMIN_METADATA_FIELD ? (
+                  <FieldHelp label={t(METADATA_HELP_LABEL)} text={t(METADATA_TOOLTIP)} />
+                ) : undefined
+              }
+            />
+            {name === MAX_BUDGET_FIELD && raiseMaxBudgetSupported && (
+              <EditableFieldCheckbox
+                name={TEAM_ADMIN_RAISE_MAX_BUDGET_PERMISSION}
+                checked={field.value.includes(TEAM_ADMIN_RAISE_MAX_BUDGET_PERMISSION)}
+                disabled={isSubmitting || !field.value.includes(MAX_BUDGET_FIELD)}
+                onCheckedChange={toggle(TEAM_ADMIN_RAISE_MAX_BUDGET_PERMISSION)}
+                className="ml-6"
+                help={<FieldHelp label={t(RAISE_MAX_BUDGET_HELP_LABEL)} text={t(RAISE_MAX_BUDGET_TOOLTIP)} />}
+              />
+            )}
+          </Fragment>
+        ))}
+        <FieldError id={errorId} errors={fieldState.error ? [fieldState.error] : undefined} />
+      </FieldSet>
+    );
+  };
+
   return (
-    <form onSubmit={(event) => void submit(event)} className="space-y-4">
-      <Controller
-        control={form.control}
-        name="team_admin_editable_team_fields"
-        render={({ field }) => {
-          const toggle = (name: string) => (checked: boolean) =>
-            field.onChange(toggleEditableField(supportedFields, field.value, name, checked));
-          return (
-            <div className="space-y-2">
-              {listedFields.map((name) => (
-                <Fragment key={name}>
-                  <EditableFieldCheckbox
-                    name={name}
-                    checked={field.value.includes(name)}
-                    disabled={isPending}
-                    onCheckedChange={toggle(name)}
-                    help={
-                      name === TEAM_ADMIN_METADATA_FIELD ? (
-                        <FieldHelp label={t(METADATA_HELP_LABEL)} text={t(METADATA_TOOLTIP)} />
-                      ) : undefined
-                    }
-                  />
-                  {name === MAX_BUDGET_FIELD && raiseMaxBudgetSupported && (
-                    <EditableFieldCheckbox
-                      name={TEAM_ADMIN_RAISE_MAX_BUDGET_PERMISSION}
-                      checked={field.value.includes(TEAM_ADMIN_RAISE_MAX_BUDGET_PERMISSION)}
-                      disabled={isPending || !field.value.includes(MAX_BUDGET_FIELD)}
-                      onCheckedChange={toggle(TEAM_ADMIN_RAISE_MAX_BUDGET_PERMISSION)}
-                      className="ml-6"
-                      help={<FieldHelp label={t(RAISE_MAX_BUDGET_HELP_LABEL)} text={t(RAISE_MAX_BUDGET_TOOLTIP)} />}
-                    />
-                  )}
-                </Fragment>
-              ))}
-            </div>
-          );
-        }}
+    <form onSubmit={(event) => void submit(event)} noValidate className="space-y-4">
+      <Controller control={form.control} name="team_admin_editable_team_fields" render={renderFieldGroup} />
+
+      <FormErrorAlert message={form.formState.errors.root?.serverError?.message} />
+
+      <FormFooter
+        submitLabel={t("adminPanel.teamAdminEditableFields.save")}
+        submittingLabel={t("adminPanel.teamAdminEditableFields.saving")}
+        isSubmitting={isSubmitting}
+        savedMessage={saved ? t("adminPanel.teamAdminEditableFields.saved") : undefined}
       />
-      <div className="flex justify-end">
-        <Button type="submit" disabled={isPending || !form.formState.isDirty}>
-          {isPending ? t("adminPanel.teamAdminEditableFields.saving") : t("adminPanel.teamAdminEditableFields.save")}
-        </Button>
-      </div>
     </form>
   );
 }
 
 interface EditableFieldCheckboxProps {
   name: string;
+  checkboxRef?: Ref<HTMLButtonElement>;
   checked: boolean;
   disabled: boolean;
   onCheckedChange: (checked: boolean) => void;
@@ -192,6 +245,7 @@ interface EditableFieldCheckboxProps {
 
 function EditableFieldCheckbox({
   name,
+  checkboxRef,
   checked,
   disabled,
   onCheckedChange,
@@ -202,7 +256,13 @@ function EditableFieldCheckbox({
   return (
     <div className={cn("flex items-center gap-2", className)}>
       <label htmlFor={checkboxId} className="flex cursor-pointer items-center gap-2">
-        <Checkbox id={checkboxId} checked={checked} disabled={disabled} onCheckedChange={onCheckedChange} />
+        <Checkbox
+          id={checkboxId}
+          ref={checkboxRef}
+          checked={checked}
+          disabled={disabled}
+          onCheckedChange={onCheckedChange}
+        />
         <span className="text-sm text-foreground">{teamAdminFieldLabel(name)}</span>
       </label>
       {help}

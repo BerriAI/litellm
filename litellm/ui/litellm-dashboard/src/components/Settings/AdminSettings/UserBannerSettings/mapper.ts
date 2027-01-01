@@ -1,4 +1,4 @@
-import type { UserBanner, UserBannerUpdate } from "@/components/networking";
+import type { UserBanner, UserBannerUpdate } from "@/app/(dashboard)/hooks/userBanner/useUserBanner";
 
 export const toUserBannerFields = ({ enabled, message, severity }: UserBanner): UserBannerUpdate => ({
   enabled,

@@ -2,23 +2,25 @@
 
 import { useMCPSemanticFilterSettings } from "@/app/(dashboard)/hooks/mcpSemanticFilterSettings/useMCPSemanticFilterSettings";
 import { useUpdateMCPSemanticFilterSettings } from "@/app/(dashboard)/hooks/mcpSemanticFilterSettings/useUpdateMCPSemanticFilterSettings";
-import { toast } from "@/lib/toast";
 import { Skeleton } from "@/components/ui/skeleton";
-import { CircleCheck, CircleHelp, Info, Save, X } from "lucide-react";
-import { Alert, AlertAction, AlertDescription, AlertTitle } from "@/components/shared/Alert";
-import { useEffect, useState } from "react";
+import { CircleHelp, Info } from "lucide-react";
+import { Alert, AlertDescription, AlertTitle } from "@/components/shared/Alert";
+import { parseErrorMessage } from "@/components/shared/errorUtils";
+import { FormErrorAlert } from "@/components/shared/form/FormErrorAlert";
+import { FormField } from "@/components/shared/form/FormField";
+import { FormFooter } from "@/components/shared/form/FormFooter";
+import { useEffect, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { fetchAvailableModels, ModelGroup } from "@/components/llm_calls/fetch_models";
 import { FieldGroup } from "@/components/ui/field";
-import { FormField } from "@/components/shared/form/FormField";
 import { SearchSelect } from "@/components/shared/SearchSelect";
-import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import { Input } from "@/components/ui/input";
 import { Slider } from "@/components/ui/slider";
 import { Switch } from "@/components/ui/switch";
 import { Tooltip, TooltipContent, TooltipProvider, TooltipTrigger } from "@/components/ui/tooltip";
-import { UiLoadingSpinner } from "@/components/ui/ui-loading-spinner";
+import { applyServerErrors } from "@/lib/forms/applyServerErrors";
+import { useFormSubmitLock } from "@/lib/forms/useFormSubmitLock";
 import { useZodForm } from "@/lib/forms/useZodForm";
 import {
   DEFAULT_FORM_VALUES,
@@ -44,6 +46,13 @@ interface MCPSemanticFilterFieldSchema {
 
 const NO_STORED_VALUES: StoredValues = {};
 
+const SERVER_FIELD_MAP: Record<string, keyof MCPSemanticFilterFormValues> = {
+  enabled: "enabled",
+  embedding_model: "embedding_model",
+  top_k: "top_k",
+  similarity_threshold: "similarity_threshold",
+};
+
 const SIMILARITY_THRESHOLD_MARKS = [
   { value: 0, label: "0.0" },
   { value: 0.3, label: "0.3" },
@@ -62,45 +71,18 @@ const labelWithHint = (label: string, hint: string): React.ReactNode => (
   </>
 );
 
-const SaveSuccessAlert = () => {
-  const { t } = useTranslation();
-  const [dismissed, setDismissed] = useState(false);
-
-  if (dismissed) {
-    return null;
-  }
-
-  return (
-    <Alert variant="success" className="mb-4">
-      <CircleCheck />
-      <AlertTitle>{t("mcpServers.semanticFilterSettings.saveSuccess.title")}</AlertTitle>
-      <AlertAction>
-        <Button
-          variant="ghost"
-          size="icon-sm"
-          aria-label={t("mcpServers.semanticFilterSettings.saveSuccess.close")}
-          onClick={() => setDismissed(true)}
-        >
-          <X className="size-4" />
-        </Button>
-      </AlertAction>
-    </Alert>
-  );
-};
-
 export default function MCPSemanticFilterSettings({ accessToken }: MCPSemanticFilterSettingsProps) {
   const { t } = useTranslation();
   const { data, isLoading, isError, error } = useMCPSemanticFilterSettings();
-  const {
-    mutate: updateSettings,
-    isPending: isUpdating,
-    error: updateError,
-  } = useUpdateMCPSemanticFilterSettings(accessToken || "");
-  const form = useZodForm(mcpSemanticFilterSchema, { defaultValues: DEFAULT_FORM_VALUES });
-  const [saveSuccess, setSaveSuccess] = useState(false);
-  const [isDirty, setIsDirty] = useState(false);
+  const { mutateAsync: updateSettingsAsync } = useUpdateMCPSemanticFilterSettings(accessToken || "");
+  const form = useZodForm(mcpSemanticFilterSchema, {
+    mode: "onTouched",
+    defaultValues: DEFAULT_FORM_VALUES,
+  });
+  const [saved, setSaved] = useState(false);
   const [embeddingModels, setEmbeddingModels] = useState<ModelGroup[]>([]);
   const [loadingModels, setLoadingModels] = useState(true);
+  const lastValuesKeyRef = useRef<string | null>(null);
 
   // Test section state
   const [testQuery, setTestQuery] = useState("");
@@ -109,8 +91,10 @@ export default function MCPSemanticFilterSettings({ accessToken }: MCPSemanticFi
   const [testError, setTestError] = useState<string | null>(null);
   const [isTesting, setIsTesting] = useState(false);
 
-  const schema: MCPSemanticFilterFieldSchema | undefined = data?.field_schema;
-  const values: StoredValues = data?.values ?? NO_STORED_VALUES;
+  const schema: MCPSemanticFilterFieldSchema | undefined = data?.field_schema as
+    | MCPSemanticFilterFieldSchema
+    | undefined;
+  const values: StoredValues = (data?.values as StoredValues | undefined) ?? NO_STORED_VALUES;
 
   useEffect(() => {
     const loadEmbeddingModels = async () => {
@@ -120,8 +104,8 @@ export default function MCPSemanticFilterSettings({ accessToken }: MCPSemanticFi
         const models = await fetchAvailableModels(accessToken);
         const embeddingOnly = models.filter((model) => model.mode === "embedding");
         setEmbeddingModels(embeddingOnly);
-      } catch (error) {
-        console.error("Error fetching embedding models:", error);
+      } catch (fetchError) {
+        console.error("Error fetching embedding models:", fetchError);
       } finally {
         setLoadingModels(false);
       }
@@ -131,30 +115,45 @@ export default function MCPSemanticFilterSettings({ accessToken }: MCPSemanticFi
   }, [accessToken]);
 
   useEffect(() => {
-    if (values) {
+    if (!data?.values) return;
+    const nextKey = JSON.stringify(values);
+    if (nextKey === lastValuesKeyRef.current) return;
+    lastValuesKeyRef.current = nextKey;
+    if (!form.formState.isDirty) {
       form.reset(storedValuesToForm(values));
-      setIsDirty(false);
     }
-  }, [values, form]);
+  }, [data?.values, values, form]);
 
-  const commitChange = <TValue,>(onChange: (value: TValue) => void, value: TValue) => {
-    onChange(value);
-    setIsDirty(true);
-  };
-
-  const handleSave = (formValues: MCPSemanticFilterFormValues) => {
-    updateSettings(formToPayload(formValues), {
-      onSuccess: () => {
-        setIsDirty(false);
-        setSaveSuccess(true);
-        setTimeout(() => setSaveSuccess(false), 3000);
-        toast.success(t("mcpServers.semanticFilterSettings.toasts.updated"));
-      },
-      onError: (error) => {
-        toast.fromError(error);
-      },
+  useEffect(() => {
+    const subscription = form.watch((_values, { type }) => {
+      if (type === "change") {
+        setSaved(false);
+      }
     });
-  };
+    return () => subscription.unsubscribe();
+  }, [form]);
+
+  const { isSubmitting, onSubmit: handleSubmit } = useFormSubmitLock(
+    form,
+    async (formValues: MCPSemanticFilterFormValues) => {
+      setSaved(false);
+      form.clearErrors("root");
+      try {
+        await updateSettingsAsync(formToPayload(formValues));
+        if (JSON.stringify(form.getValues()) === JSON.stringify(formValues)) {
+          form.reset(formValues);
+          setSaved(true);
+        } else {
+          form.reset(formValues, { keepValues: true });
+        }
+      } catch (saveError) {
+        applyServerErrors(saveError, form, {
+          fieldMap: SERVER_FIELD_MAP,
+          fallbackMessage: parseErrorMessage(saveError),
+        });
+      }
+    },
+  );
 
   const handleTest = async () => {
     if (!accessToken) {
@@ -183,7 +182,7 @@ export default function MCPSemanticFilterSettings({ accessToken }: MCPSemanticFi
   }
 
   return (
-    <div style={{ width: "100%" }}>
+    <div className="w-full">
       {isLoading ? (
         <div className="flex flex-col gap-3">
           <Skeleton className="h-4 w-2/5" />
@@ -204,20 +203,11 @@ export default function MCPSemanticFilterSettings({ accessToken }: MCPSemanticFi
             <AlertDescription>{t("mcpServers.semanticFilterSettings.intro.description")}</AlertDescription>
           </Alert>
 
-          {saveSuccess && <SaveSuccessAlert />}
-
-          {updateError && (
-            <Alert variant="error" className="mb-4">
-              <AlertTitle>{t("mcpServers.semanticFilterSettings.updateError.title")}</AlertTitle>
-              {updateError instanceof Error && <AlertDescription>{updateError.message}</AlertDescription>}
-            </Alert>
-          )}
-
           <div className="grid grid-cols-1 gap-x-6 lg:grid-cols-2">
             {/* Left Column - Settings */}
             <div>
               <TooltipProvider>
-                <form onSubmit={(event) => event.preventDefault()} noValidate>
+                <form onSubmit={handleSubmit} noValidate>
                   <Card className="mb-4">
                     <CardContent>
                       <FieldGroup>
@@ -230,13 +220,21 @@ export default function MCPSemanticFilterSettings({ accessToken }: MCPSemanticFi
                           )}
                           description={schema?.properties?.enabled?.description}
                         >
-                          {({ value, onChange, onBlur, id }) => (
+                          {({
+                            value,
+                            onChange,
+                            onBlur,
+                            id,
+                            "aria-invalid": ariaInvalid,
+                            "aria-describedby": ariaDescribedBy,
+                          }) => (
                             <Switch
                               id={id}
                               checked={value}
-                              onCheckedChange={(checked) => commitChange(onChange, checked)}
+                              onCheckedChange={onChange}
                               onBlur={onBlur}
-                              disabled={isUpdating}
+                              aria-invalid={ariaInvalid}
+                              aria-describedby={ariaDescribedBy}
                             />
                           )}
                         </FormField>
@@ -258,15 +256,25 @@ export default function MCPSemanticFilterSettings({ accessToken }: MCPSemanticFi
                             t("mcpServers.semanticFilterSettings.fields.embeddingModel.hint"),
                           )}
                         >
-                          {({ value, onChange, id }) => (
+                          {({
+                            ref,
+                            value,
+                            onChange,
+                            onBlur,
+                            id,
+                            "aria-invalid": ariaInvalid,
+                            "aria-describedby": ariaDescribedBy,
+                          }) => (
                             <SearchSelect
+                              ref={ref}
                               inputId={id}
                               options={embeddingModels.map((model) => ({
                                 label: model.model_group,
                                 value: model.model_group,
                               }))}
                               value={value}
-                              onValueChange={(selected) => commitChange(onChange, selected)}
+                              onValueChange={onChange}
+                              onBlur={onBlur}
                               allowClear={false}
                               placeholder={
                                 loadingModels
@@ -278,7 +286,9 @@ export default function MCPSemanticFilterSettings({ accessToken }: MCPSemanticFi
                                   ? t("mcpServers.semanticFilterSettings.fields.embeddingModel.loadingEmpty")
                                   : t("mcpServers.semanticFilterSettings.fields.embeddingModel.empty")
                               }
-                              disabled={isUpdating || loadingModels}
+                              aria-invalid={ariaInvalid}
+                              aria-describedby={ariaDescribedBy}
+                              disabled={loadingModels}
                             />
                           )}
                         </FormField>
@@ -291,7 +301,15 @@ export default function MCPSemanticFilterSettings({ accessToken }: MCPSemanticFi
                             t("mcpServers.semanticFilterSettings.fields.topK.hint"),
                           )}
                         >
-                          {({ ref, value, onChange, onBlur, id }) => (
+                          {({
+                            ref,
+                            value,
+                            onChange,
+                            onBlur,
+                            id,
+                            "aria-invalid": ariaInvalid,
+                            "aria-describedby": ariaDescribedBy,
+                          }) => (
                             <Input
                               id={id}
                               ref={ref}
@@ -299,14 +317,13 @@ export default function MCPSemanticFilterSettings({ accessToken }: MCPSemanticFi
                               min={TOP_K_MIN}
                               max={TOP_K_MAX}
                               value={value ?? ""}
-                              onChange={(event) =>
-                                commitChange(onChange, parseTopK(event.target.value, event.target.valueAsNumber))
-                              }
+                              aria-invalid={ariaInvalid}
+                              aria-describedby={ariaDescribedBy}
+                              onChange={(event) => onChange(parseTopK(event.target.value, event.target.valueAsNumber))}
                               onBlur={() => {
                                 onChange(clampTopK(value));
                                 onBlur();
                               }}
-                              disabled={isUpdating}
                             />
                           )}
                         </FormField>
@@ -319,7 +336,13 @@ export default function MCPSemanticFilterSettings({ accessToken }: MCPSemanticFi
                             t("mcpServers.semanticFilterSettings.fields.similarityThreshold.hint"),
                           )}
                         >
-                          {({ value, onChange, id }) => (
+                          {({
+                            value,
+                            onChange,
+                            id,
+                            "aria-invalid": ariaInvalid,
+                            "aria-describedby": ariaDescribedBy,
+                          }) => (
                             <div className="w-full">
                               <Slider
                                 id={id}
@@ -327,8 +350,9 @@ export default function MCPSemanticFilterSettings({ accessToken }: MCPSemanticFi
                                 max={1}
                                 step={0.05}
                                 value={[value]}
-                                onValueChange={(next) => commitChange(onChange, Array.isArray(next) ? next[0] : next)}
-                                disabled={isUpdating}
+                                aria-invalid={ariaInvalid}
+                                aria-describedby={ariaDescribedBy}
+                                onValueChange={(next) => onChange(Array.isArray(next) ? next[0] : next)}
                               />
                               <div className="relative mt-2 h-4 text-xs text-muted-foreground">
                                 {SIMILARITY_THRESHOLD_MARKS.map((mark) => (
@@ -348,16 +372,14 @@ export default function MCPSemanticFilterSettings({ accessToken }: MCPSemanticFi
                     </CardContent>
                   </Card>
 
-                  <div style={{ display: "flex", justifyContent: "flex-end", gap: 8 }}>
-                    <Button
-                      type="button"
-                      onClick={() => void form.handleSubmit(handleSave)()}
-                      disabled={!isDirty || isUpdating}
-                    >
-                      {isUpdating ? <UiLoadingSpinner className="size-4" /> : <Save />}
-                      {t("mcpServers.semanticFilterSettings.save")}
-                    </Button>
-                  </div>
+                  <FormErrorAlert message={form.formState.errors.root?.serverError?.message} className="mb-4" />
+
+                  <FormFooter
+                    submitLabel={t("mcpServers.semanticFilterSettings.save")}
+                    submittingLabel={t("mcpServers.semanticFilterSettings.saving")}
+                    isSubmitting={isSubmitting}
+                    savedMessage={saved ? t("mcpServers.semanticFilterSettings.saved") : undefined}
+                  />
                 </form>
               </TooltipProvider>
             </div>

@@ -4,23 +4,25 @@ import {
   useMCPToolSearchSettings,
   useUpdateMCPToolSearchSettings,
 } from "@/app/(dashboard)/hooks/mcpToolSearchSettings/useMCPToolSearchSettings";
-import { toast } from "@/lib/toast";
 import { Skeleton } from "@/components/ui/skeleton";
-import { CircleHelp, Info, Save } from "lucide-react";
+import { CircleHelp, Info } from "lucide-react";
 import { Alert, AlertDescription, AlertTitle } from "@/components/shared/Alert";
-import { useEffect, useState } from "react";
+import { parseErrorMessage } from "@/components/shared/errorUtils";
+import { FormErrorAlert } from "@/components/shared/form/FormErrorAlert";
+import { FormField } from "@/components/shared/form/FormField";
+import { FormFooter } from "@/components/shared/form/FormFooter";
+import { useEffect, useRef, useState } from "react";
 import { Trans, useTranslation } from "react-i18next";
 import { fetchAvailableModels, ModelGroup } from "@/components/llm_calls/fetch_models";
 import { FieldGroup } from "@/components/ui/field";
-import { FormField } from "@/components/shared/form/FormField";
 import { SearchSelect } from "@/components/shared/SearchSelect";
-import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import { Input } from "@/components/ui/input";
 import { Slider } from "@/components/ui/slider";
 import { Textarea } from "@/components/ui/textarea";
 import { Tooltip, TooltipContent, TooltipProvider, TooltipTrigger } from "@/components/ui/tooltip";
-import { UiLoadingSpinner } from "@/components/ui/ui-loading-spinner";
+import { applyServerErrors } from "@/lib/forms/applyServerErrors";
+import { useFormSubmitLock } from "@/lib/forms/useFormSubmitLock";
 import { useZodForm } from "@/lib/forms/useZodForm";
 import { DEFAULT_FORM_VALUES, TOP_K_MAX, TOP_K_MIN, clampTopK, formToPayload, storedValuesToForm } from "./mapper";
 import { toolSearchSchema, type ToolSearchFormValues } from "./schema";
@@ -31,6 +33,15 @@ interface MCPToolSearchSettingsProps {
 }
 
 const SIMILARITY_THRESHOLD_MARKS = [0, 0.3, 0.5, 0.7, 1];
+
+const SERVER_FIELD_MAP: Record<string, keyof ToolSearchFormValues> = {
+  embedding_model: "embedding_model",
+  rerank_model: "rerank_model",
+  top_k: "top_k",
+  similarity_threshold: "similarity_threshold",
+  core_tools: "core_tools_text",
+  core_tools_text: "core_tools_text",
+};
 
 const labelWithHint = (label: string, hint: string): React.ReactNode => (
   <>
@@ -45,35 +56,62 @@ const labelWithHint = (label: string, hint: string): React.ReactNode => (
 export default function MCPToolSearchSettings({ accessToken }: MCPToolSearchSettingsProps) {
   const { t } = useTranslation();
   const { data, isLoading, isError, error } = useMCPToolSearchSettings();
-  const { mutate: updateSettings, isPending: isUpdating } = useUpdateMCPToolSearchSettings();
-  const form = useZodForm(toolSearchSchema, { defaultValues: DEFAULT_FORM_VALUES });
-  const isDirty = form.formState.isDirty;
+  const { mutateAsync: updateSettingsAsync } = useUpdateMCPToolSearchSettings();
+  const form = useZodForm(toolSearchSchema, {
+    mode: "onTouched",
+    defaultValues: DEFAULT_FORM_VALUES,
+  });
+  const [saved, setSaved] = useState(false);
   const [embeddingModels, setEmbeddingModels] = useState<ModelGroup[]>([]);
   const [loadingModels, setLoadingModels] = useState(true);
   const storedValues = data?.values;
+  const lastValuesKeyRef = useRef<string | null>(null);
 
   useEffect(() => {
     if (!accessToken) return;
     fetchAvailableModels(accessToken)
       .then((models) => setEmbeddingModels(models.filter((model) => model.mode === "embedding")))
-      .catch((fetchError: unknown) => console.error("Error fetching embedding models:", fetchError))
+      .catch((fetchError) => console.error("Error fetching embedding models:", fetchError))
       .finally(() => setLoadingModels(false));
   }, [accessToken]);
 
   useEffect(() => {
     if (!storedValues) return;
-    form.reset(storedValuesToForm(storedValues));
+    const nextKey = JSON.stringify(storedValues);
+    if (nextKey === lastValuesKeyRef.current) return;
+    lastValuesKeyRef.current = nextKey;
+    if (!form.formState.isDirty) {
+      form.reset(storedValuesToForm(storedValues));
+    }
   }, [storedValues, form]);
 
-  const handleSave = (formValues: ToolSearchFormValues) => {
-    updateSettings(formToPayload(formValues), {
-      onSuccess: () => {
-        form.reset(formValues);
-        toast.success(t("mcpServers.toolSearchSettings.toasts.updated"));
-      },
-      onError: (saveError) => toast.fromError(saveError),
+  useEffect(() => {
+    const subscription = form.watch((_values, { type }) => {
+      if (type === "change") {
+        setSaved(false);
+      }
     });
-  };
+    return () => subscription.unsubscribe();
+  }, [form]);
+
+  const { isSubmitting, onSubmit: handleSubmit } = useFormSubmitLock(form, async (formValues: ToolSearchFormValues) => {
+    setSaved(false);
+    form.clearErrors("root");
+    try {
+      await updateSettingsAsync(formToPayload(formValues));
+      if (JSON.stringify(form.getValues()) === JSON.stringify(formValues)) {
+        form.reset(formValues);
+        setSaved(true);
+      } else {
+        form.reset(formValues, { keepValues: true });
+      }
+    } catch (saveError) {
+      applyServerErrors(saveError, form, {
+        fieldMap: SERVER_FIELD_MAP,
+        fallbackMessage: parseErrorMessage(saveError),
+      });
+    }
+  });
 
   if (!accessToken) {
     return (
@@ -111,7 +149,7 @@ export default function MCPToolSearchSettings({ accessToken }: MCPToolSearchSett
       </Alert>
 
       <TooltipProvider>
-        <form onSubmit={(event) => event.preventDefault()} noValidate>
+        <form onSubmit={handleSubmit} noValidate>
           <Card className="mb-4">
             <CardHeader className="border-b">
               <CardTitle>{t("mcpServers.toolSearchSettings.ranking.title")}</CardTitle>
@@ -126,12 +164,22 @@ export default function MCPToolSearchSettings({ accessToken }: MCPToolSearchSett
                     t("mcpServers.toolSearchSettings.fields.embeddingModel.hint"),
                   )}
                 >
-                  {({ value, onChange, id }) => (
+                  {({
+                    ref,
+                    value,
+                    onChange,
+                    onBlur,
+                    id,
+                    "aria-invalid": ariaInvalid,
+                    "aria-describedby": ariaDescribedBy,
+                  }) => (
                     <SearchSelect
+                      ref={ref}
                       inputId={id}
                       options={embeddingModels.map((model) => ({ label: model.model_group, value: model.model_group }))}
                       value={value}
                       onValueChange={onChange}
+                      onBlur={onBlur}
                       allowClear
                       placeholder={
                         loadingModels
@@ -143,7 +191,9 @@ export default function MCPToolSearchSettings({ accessToken }: MCPToolSearchSett
                           ? t("mcpServers.toolSearchSettings.fields.embeddingModel.loadingEmpty")
                           : t("mcpServers.toolSearchSettings.fields.embeddingModel.empty")
                       }
-                      disabled={isUpdating || loadingModels}
+                      aria-invalid={ariaInvalid}
+                      aria-describedby={ariaDescribedBy}
+                      disabled={loadingModels}
                     />
                   )}
                 </FormField>
@@ -156,7 +206,15 @@ export default function MCPToolSearchSettings({ accessToken }: MCPToolSearchSett
                     t("mcpServers.toolSearchSettings.fields.topK.hint"),
                   )}
                 >
-                  {({ ref, value, onChange, onBlur, id }) => (
+                  {({
+                    ref,
+                    value,
+                    onChange,
+                    onBlur,
+                    id,
+                    "aria-invalid": ariaInvalid,
+                    "aria-describedby": ariaDescribedBy,
+                  }) => (
                     <Input
                       id={id}
                       ref={ref}
@@ -164,12 +222,13 @@ export default function MCPToolSearchSettings({ accessToken }: MCPToolSearchSett
                       min={TOP_K_MIN}
                       max={TOP_K_MAX}
                       value={value}
+                      aria-invalid={ariaInvalid}
+                      aria-describedby={ariaDescribedBy}
                       onChange={(event) => onChange(event.target.valueAsNumber)}
                       onBlur={() => {
                         onChange(Number.isNaN(value) ? DEFAULT_FORM_VALUES.top_k : clampTopK(value));
                         onBlur();
                       }}
-                      disabled={isUpdating}
                     />
                   )}
                 </FormField>
@@ -182,7 +241,7 @@ export default function MCPToolSearchSettings({ accessToken }: MCPToolSearchSett
                     t("mcpServers.toolSearchSettings.fields.similarityThreshold.hint"),
                   )}
                 >
-                  {({ value, onChange, id }) => (
+                  {({ value, onChange, id, "aria-invalid": ariaInvalid, "aria-describedby": ariaDescribedBy }) => (
                     <div className="w-full">
                       <Slider
                         id={id}
@@ -190,8 +249,9 @@ export default function MCPToolSearchSettings({ accessToken }: MCPToolSearchSett
                         max={1}
                         step={0.05}
                         value={[value]}
+                        aria-invalid={ariaInvalid}
+                        aria-describedby={ariaDescribedBy}
                         onValueChange={(next) => onChange(Array.isArray(next) ? next[0] : next)}
-                        disabled={isUpdating}
                       />
                       <div className="relative mt-2 h-4 text-xs text-muted-foreground">
                         {SIMILARITY_THRESHOLD_MARKS.map((mark) => (
@@ -221,15 +281,24 @@ export default function MCPToolSearchSettings({ accessToken }: MCPToolSearchSett
                     t("mcpServers.toolSearchSettings.fields.coreTools.hint"),
                   )}
                 >
-                  {({ ref, value, onChange, onBlur, id }) => (
+                  {({
+                    ref,
+                    value,
+                    onChange,
+                    onBlur,
+                    id,
+                    "aria-invalid": ariaInvalid,
+                    "aria-describedby": ariaDescribedBy,
+                  }) => (
                     <Textarea
                       id={id}
                       ref={ref}
                       value={value}
                       placeholder={codeSamples.mcpServers.toolSearchToolNames}
+                      aria-invalid={ariaInvalid}
+                      aria-describedby={ariaDescribedBy}
                       onChange={(event) => onChange(event.target.value)}
                       onBlur={onBlur}
-                      disabled={isUpdating}
                     />
                   )}
                 </FormField>
@@ -237,16 +306,14 @@ export default function MCPToolSearchSettings({ accessToken }: MCPToolSearchSett
             </CardContent>
           </Card>
 
-          <div className="flex justify-end gap-2">
-            <Button
-              type="button"
-              onClick={() => void form.handleSubmit(handleSave)()}
-              disabled={!isDirty || isUpdating}
-            >
-              {isUpdating ? <UiLoadingSpinner className="size-4" /> : <Save />}
-              {t("mcpServers.toolSearchSettings.save")}
-            </Button>
-          </div>
+          <FormErrorAlert message={form.formState.errors.root?.serverError?.message} className="mb-4" />
+
+          <FormFooter
+            submitLabel={t("mcpServers.toolSearchSettings.save")}
+            submittingLabel={t("mcpServers.toolSearchSettings.saving")}
+            isSubmitting={isSubmitting}
+            savedMessage={saved ? t("mcpServers.toolSearchSettings.saved") : undefined}
+          />
         </form>
       </TooltipProvider>
     </div>

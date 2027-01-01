@@ -6786,6 +6786,7 @@
       },
       "learnMore": "Learn more",
       "saving": "Saving...",
+      "saved": "Saved",
       "save": "Save",
       "toasts": {
         "updated": "Team admin editable fields updated successfully"
@@ -7048,6 +7049,7 @@
       },
       "savingAriaLabel": "loading",
       "saving": "Saving...",
+      "saved": "Saved",
       "save": "Save Settings",
       "toasts": {
         "updated": "Spend logs settings updated successfully",
@@ -7115,6 +7117,7 @@
       },
       "preview": "Preview",
       "saving": "Saving...",
+      "saved": "Saved",
       "save": "Save banner",
       "toasts": {
         "updated": "User banner updated successfully"
@@ -15365,6 +15368,8 @@
           "hint": "Minimum similarity score (0-1) for a tool to be included"
         }
       },
+      "saving": "Saving...",
+      "saved": "Saved",
       "save": "Save Settings"
     },
     "toolSearchSettings": {
@@ -15407,6 +15412,8 @@
           "hint": "One tool name per line, e.g. my_server-get_rates. Listed before ranked results whenever the caller is allowed to use them."
         }
       },
+      "saving": "Saving...",
+      "saved": "Saved",
       "save": "Save Settings"
     },
     "connect": {
