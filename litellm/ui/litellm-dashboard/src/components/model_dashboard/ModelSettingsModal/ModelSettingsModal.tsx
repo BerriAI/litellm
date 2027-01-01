@@ -62,6 +62,7 @@ const ModelSettingsModal: React.FC<ModelSettingsModalProps> = ({ isVisible, onCa
     form.clearErrors("root.serverError");
     try {
       await mutateAsync(formValues);
+      form.reset(formValues, { keepDirtyValues: false, keepErrors: false });
       toast.success(t("modelDashboard.modelSettingsModal.toasts.saveSuccess"));
       onSuccess?.();
     } catch (error) {
