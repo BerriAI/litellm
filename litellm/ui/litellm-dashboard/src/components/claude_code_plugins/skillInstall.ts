@@ -3,6 +3,7 @@ import { z } from "zod";
 export const SKILL_AGENTS = [
   { value: "codex", label: "Codex" },
   { value: "claude-code", label: "Claude Code" },
+  { value: "opencode", label: "OpenCode" },
   { value: "cursor", label: "Cursor" },
   { value: "github-copilot", label: "GitHub Copilot" },
   { value: "gemini-cli", label: "Gemini CLI" },
