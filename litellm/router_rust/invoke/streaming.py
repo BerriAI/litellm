@@ -1251,6 +1251,40 @@ def _close_unless_it_may_end_the_stream(error: MidStreamFallbackError, close: Ca
         close()
 
 
+def _blocked_stream_logging_apart(
+    error: MidStreamFallbackError, fallback_response: object
+) -> CustomStreamWrapper | None:
+    """The blocked stream, logging as its own attempt, when the fallback that answers logs through another logging
+    object (an SDK call), so its own log is the only one that carries what the blocked provider billed. Attempts
+    of a proxy request share one, and the fallback's log carries it."""
+    if not isinstance(error, _FilteredBeforeOutputError) or error.blocked_stream is None:
+        return None
+    if (
+        error.blocked_logging is None
+        or getattr(fallback_response, "logging_obj", None) is error.blocked_stream.logging_obj
+    ):
+        return None
+    stream: Final = error.blocked_stream
+    stream.logging_obj = error.blocked_logging
+    return stream
+
+
+async def _alog_blocked_stream_apart(error: MidStreamFallbackError, fallback_response: object) -> None:
+    stream: Final = _blocked_stream_logging_apart(error, fallback_response)
+    if stream is not None:
+        with contextlib.suppress(Exception):
+            async for _ in stream:
+                pass
+
+
+def _log_blocked_stream_apart(error: MidStreamFallbackError, fallback_response: object) -> None:
+    stream: Final = _blocked_stream_logging_apart(error, fallback_response)
+    if stream is not None:
+        with contextlib.suppress(Exception):
+            for _ in stream:
+                pass
+
+
 def _is_filtered_before_output(chunk: object) -> bool:
     return _chat_chunk_is_content_filtered(chunk) and not _chat_chunk_is_output(chunk)
 
@@ -1948,6 +1982,7 @@ def wrap_chat_stream(  # noqa: C901  # one function per Python wrapper it ports
                 fallback_response = await attempt.fallback(  # rebind-ok: rebound as the stream advances
                     trigger, continuation.request if continuation is not None else None
                 )
+                await _alog_blocked_stream_apart(e, fallback_response)
                 if hasattr(fallback_response, "__aiter__"):
                     if continuation is not None:
                         _carry_partial_spend_to_fallback(fallback_response, continuation.partial)
@@ -2043,6 +2078,7 @@ def wrap_chat_stream_sync(
             try:
                 _close_unless_it_may_end_the_stream(e, close_model_response)
                 fallback_response = attempt.fallback_sync(trigger)  # rebind-ok: rebound as the stream advances
+                _log_blocked_stream_apart(e, fallback_response)
                 if hasattr(fallback_response, "__iter__"):
                     prepared = _adopt_fallback_response_headers(wrapper_ref, fallback_response)  # rebind-ok: re-adopted
                     settled = False  # rebind-ok: rebound as the stream advances

@@ -47,6 +47,7 @@ from tests.unit.test_router.core.streaming_helpers import (
     finish_chunk,
     request_logging,
     role_chunk,
+    text_chunk,
 )
 
 MakeCore = Callable[..., RouterCore]
@@ -571,6 +572,27 @@ async def test_a_stream_filtered_before_content_reports_the_deployment_that_answ
     assert headers(stream)["x-litellm-attempted-fallbacks"] == 1
 
 
+def answering_on_the_shared_logging_object(
+    opened: list[CustomStreamWrapper], sync: bool = False
+) -> Callable[..., CustomStreamWrapper]:
+    """A fallback that answers "B" on the logging object of the attempt it answers for, as a proxy request's
+    attempts share one."""
+
+    async def achunks() -> AsyncIterator[object]:
+        yield text_chunk("B")
+        yield finish_chunk()
+
+    def answer(**_request: object) -> CustomStreamWrapper:  # kwargs-ok: the host passes the request kwargs
+        return CustomStreamWrapper(
+            completion_stream=iter([text_chunk("B"), finish_chunk()]) if sync else achunks(),
+            model="b",
+            custom_llm_provider="openai",
+            logging_obj=opened[0].logging_obj,
+        )
+
+    return answer
+
+
 def owed_tokens(blocked: CustomStreamWrapper) -> list[int]:
     blocked.logging_obj.carry_failed_attempt_usage(content_policy_fallback=True)
     return [usage.total_tokens for usage, _cost in blocked.logging_obj.failed_attempts_owed_on_success]
@@ -585,7 +607,7 @@ async def test_a_stream_filtered_before_content_is_billed_on_the_fallback_that_a
         "openai/a",
         recorded(chat_stream(leading_role_chunk=True, finish_reason="content_filter", usage=blocked_usage), opened),
     )
-    host.answer("openai/b", chat_stream("B"))
+    host.answer("openai/b", answering_on_the_shared_logging_object(opened))
     stream: Final = await open_stream(build(make_core, fallbacks=None, content_policy_fallbacks=[{"a": ["b"]}]))
 
     assert await collect_texts(stream) == "B"
@@ -619,18 +641,19 @@ def filtered_then_usage(sync: bool = False) -> Callable[..., CustomStreamWrapper
 
 
 class SuccessLogs(CustomLogger):
-    """The total tokens of each response litellm logs as a success."""
+    """The model, total tokens, and first choice's finish reason of each response litellm logs as a success."""
 
     def __init__(self) -> None:
         super().__init__()
-        self.total_tokens: Final[list[int]] = []
-        self.models: Final[list[object]] = []
-        self.logged: Final = threading.Event()
+        self._rows: Final[list[tuple[object, int, object]]] = []
+        self._logged: Final = threading.Condition()
 
     def _record(self, kwargs: Mapping[str, object], response_obj: object) -> None:
-        self.models.append(kwargs.get("model"))
-        self.total_tokens.append(response_obj.usage.total_tokens)  # pyright: ignore[reportAttributeAccessIssue]  # a ModelResponse
-        self.logged.set()
+        with self._logged:
+            self._rows.append(
+                (kwargs.get("model"), response_obj.usage.total_tokens, response_obj.choices[0].finish_reason)  # pyright: ignore[reportAttributeAccessIssue]  # a ModelResponse
+            )
+            self._logged.notify_all()
 
     def log_success_event(
         self, kwargs: Mapping[str, object], response_obj: object, start_time: object, end_time: object
@@ -641,6 +664,20 @@ class SuccessLogs(CustomLogger):
         self, kwargs: Mapping[str, object], response_obj: object, start_time: object, end_time: object
     ) -> None:
         self._record(kwargs, response_obj)
+
+    def rows(self, expected: int) -> list[tuple[object, int, object]]:
+        """The rows logged, in model order, once ``expected`` of them arrived from the logging threads."""
+        with self._logged:
+            self._logged.wait_for(lambda: len(self._rows) >= expected, timeout=10)
+            return sorted(self._rows, key=str)
+
+    async def arows(self, expected: int) -> list[tuple[object, int, object]]:
+        """``rows`` for logs that run as tasks on the test's own event loop."""
+        for _ in range(1000):
+            if len(self._rows) >= expected:
+                break
+            await asyncio.sleep(0)
+        return sorted(self._rows, key=str)
 
 
 def failing_on_the_shared_logging_object(opened: list[CustomStreamWrapper]) -> Callable[..., NoReturn]:
@@ -669,11 +706,36 @@ async def test_a_stream_filtered_before_content_is_billed_the_usage_sent_after_i
     opened: Final[list[CustomStreamWrapper]] = []
 
     host.answer("openai/a", recorded(filtered_then_usage(), opened))
-    host.answer("openai/b", chat_stream("B"))
+    host.answer("openai/b", answering_on_the_shared_logging_object(opened))
     stream: Final = await open_stream(build(make_core, fallbacks=None, content_policy_fallbacks=[{"a": ["b"]}]))
 
     assert await collect_texts(stream) == "B"
     assert owed_tokens(opened[0]) == [9]
+
+
+async def test_a_stream_filtered_before_content_logs_itself_when_its_fallback_logs_on_another_object(
+    make_core: MakeCore, host: ScriptedHost, success_logs: SuccessLogs
+) -> None:
+    opened: Final[list[CustomStreamWrapper]] = []
+    host.answer("openai/a", recorded(filtered_then_usage(), opened))
+    host.answer("openai/b", chat_stream("B", logged=True))
+    stream: Final = await open_stream(build(make_core, fallbacks=None, content_policy_fallbacks=[{"a": ["b"]}]))
+
+    assert await collect_texts(stream) == "B"
+    await opened[0].logging_obj.stream_success_logged()
+    assert await success_logs.arows(expected=1) == [("a", 9, "content_filter")]
+
+
+def test_sync_stream_filtered_before_content_logs_itself_when_its_fallback_logs_on_another_object(
+    make_core: MakeCore, host: ScriptedHost, success_logs: SuccessLogs
+) -> None:
+    host.answer("openai/a", filtered_then_usage(sync=True))
+    host.answer("openai/b", chat_stream("B", sync=True, logged=True))
+    core: Final = build(make_core, fallbacks=None, content_policy_fallbacks=[{"a": ["b"]}])
+    stream: Final = core.completion(model="a", messages=MESSAGES, stream=True)  # pyright: ignore[reportAttributeAccessIssue]  # endpoint method
+
+    assert "".join(chunk.choices[0].delta.content or "" for chunk in stream if chunk.choices) == "B"
+    assert success_logs.rows(expected=1) == [("a", 9, "content_filter")]
 
 
 async def test_a_stream_filtered_before_content_keeps_and_logs_its_usage_when_the_fallback_fails(
@@ -688,7 +750,7 @@ async def test_a_stream_filtered_before_content_keeps_and_logs_its_usage_when_th
     await opened[0].logging_obj.stream_success_logged()
 
     assert [chunk.usage.total_tokens for chunk in chunks if getattr(chunk, "usage", None)] == [9]
-    assert (success_logs.models, success_logs.total_tokens) == (["a"], [9])
+    assert await success_logs.arows(expected=1) == [("a", 9, "content_filter")]
 
 
 def test_sync_stream_filtered_before_content_keeps_and_logs_its_usage_when_the_fallback_fails(
@@ -703,35 +765,34 @@ def test_sync_stream_filtered_before_content_keeps_and_logs_its_usage_when_the_f
     chunks: Final = list(stream)
 
     assert [chunk.usage.total_tokens for chunk in chunks if getattr(chunk, "usage", None)] == [9]
-    assert success_logs.logged.wait(timeout=10), "the blocked stream's success log never ran"
-    assert (success_logs.models, success_logs.total_tokens) == (["a"], [9])
+    assert success_logs.rows(expected=1) == [("a", 9, "content_filter")]
 
 
-async def test_a_stream_filtered_before_content_under_a_first_output_deadline_is_not_logged_as_a_success(
+async def test_a_stream_filtered_before_content_under_a_first_output_deadline_is_logged_by_its_fallback_alone(
     make_core: MakeCore, host: ScriptedHost, success_logs: SuccessLogs
 ) -> None:
     opened: Final[list[CustomStreamWrapper]] = []
     host.answer("openai/a", recorded(filtered_then_usage(), opened))
-    host.answer("openai/b", chat_stream("B"))
+    host.answer("openai/b", answering_on_the_shared_logging_object(opened))
     core: Final = build(make_core, fallbacks=None, content_policy_fallbacks=[{"a": ["b"]}])
     stream: Final = await open_stream(core, stream_ttft_timeout=30)
 
     assert await collect_texts(stream) == "B"
     await opened[0].logging_obj.stream_success_logged()
-    assert success_logs.total_tokens == []
+    assert await success_logs.arows(expected=1) == [("a", 9, "stop")]
 
 
-def test_sync_stream_filtered_before_content_under_a_first_output_deadline_is_billed_on_its_fallback(
+def test_sync_stream_filtered_before_content_under_a_first_output_deadline_is_logged_by_its_fallback_alone(
     make_core: MakeCore, host: ScriptedHost, success_logs: SuccessLogs
 ) -> None:
-    host.answer("openai/a", filtered_then_usage(sync=True))
-    host.answer("openai/b", chat_stream("B", sync=True))
+    opened: Final[list[CustomStreamWrapper]] = []
+    host.answer("openai/a", recorded(filtered_then_usage(sync=True), opened))
+    host.answer("openai/b", answering_on_the_shared_logging_object(opened, sync=True))
     core: Final = build(make_core, fallbacks=None, content_policy_fallbacks=[{"a": ["b"]}])
     stream: Final = core.completion(model="a", messages=MESSAGES, stream=True, stream_ttft_timeout=30)  # pyright: ignore[reportAttributeAccessIssue]  # endpoint method
 
     assert "".join(chunk.choices[0].delta.content or "" for chunk in stream if chunk.choices) == "B"
-    assert success_logs.logged.wait(timeout=10), "the fallback's success log never ran"
-    assert (success_logs.models, success_logs.total_tokens) == (["d1"], [9])
+    assert success_logs.rows(expected=1) == [("a", 9, "stop")]
 
 
 async def test_a_stream_filtered_before_content_keeps_its_own_ending_when_the_fallback_fails(
