@@ -7,6 +7,7 @@ import pytest
 import litellm
 from litellm.proxy.common_utils.timezone_utils import (
     BudgetResetSettings,
+    budget_duration_error,
     compute_budget_reset_at,
     get_budget_reset_settings,
     get_budget_reset_time,
@@ -191,3 +192,12 @@ def test_new_window_keeps_scheduled_start_once_reset_time_passed(duration: str) 
     now: Final = datetime(2025, 6, 10, 7, 0, tzinfo=timezone.utc)
     fields: Final = get_budget_window_reset_fields(duration, settings=settings, now=now)
     assert datetime.fromisoformat(fields["window_start"]) < now
+
+
+@pytest.mark.parametrize("duration", ["2mo", "3mo", "6mo", "6months", "18mo"])
+def test_budget_duration_error_accepts_multi_month_durations(duration: str) -> None:
+    assert budget_duration_error(duration) is None
+
+
+def test_budget_duration_error_rejects_zero_month_duration() -> None:
+    assert budget_duration_error("0mo") is not None
