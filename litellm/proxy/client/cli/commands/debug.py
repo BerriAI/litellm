@@ -47,6 +47,10 @@ class DebugFailure:
     message: str
 
 
+def _json_text(value: object) -> object:
+    return value if value is None or isinstance(value, str) else json.dumps(value)
+
+
 class ErrorInformation(LiteLLMBaseModel):
     model_config = ConfigDict(frozen=True, extra="ignore")
 
@@ -55,12 +59,27 @@ class ErrorInformation(LiteLLMBaseModel):
     error_message: str | None = None
     llm_provider: str | None = None
 
+    @field_validator("error_code", "error_class", "error_message", "llm_provider", mode="before")
+    @classmethod
+    def _as_text(cls, value: object) -> object:
+        return _json_text(value)
+
 
 class SpendLogMetadata(LiteLLMBaseModel):
     model_config = ConfigDict(frozen=True, extra="ignore")
 
     status: str | None = None
     error_information: ErrorInformation | None = None
+
+    @field_validator("status", mode="before")
+    @classmethod
+    def _status_text(cls, value: object) -> object:
+        return _json_text(value)
+
+    @field_validator("error_information", mode="before")
+    @classmethod
+    def _error_information_object(cls, value: object) -> object:
+        return value if value is None or isinstance(value, Mapping) else {"error_message": _json_text(value)}
 
 
 class SpendLogRow(LiteLLMBaseModel):

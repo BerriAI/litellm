@@ -4579,6 +4579,101 @@ async def test_queue_request_labels_an_upstream_failure_a_server_error_not_an_au
     assert (exc_info.value.code, exc_info.value.type) == ("500", "internal_server_error")
 
 
+class _QueuedMetadataRecorder(CustomLogger):
+    def __init__(self) -> None:
+        super().__init__()
+        self.logged = asyncio.Event()
+        self.metadata: dict[str, object] = {}
+
+    async def async_log_success_event(self, kwargs, response_obj, start_time, end_time):
+        self.metadata = dict(kwargs["litellm_params"]["metadata"])
+        self.logged.set()
+
+
+@pytest.mark.asyncio
+async def test_queue_request_sends_openai_only_the_callers_metadata_and_logs_no_caller_status(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from starlette.requests import Request
+    from starlette.responses import Response
+
+    from litellm.proxy import proxy_server
+    from litellm.proxy.proxy_server import async_queue_request
+
+    monkeypatch.setattr(litellm, "enable_preview_features", True)
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    recorder: Final = _QueuedMetadataRecorder()
+    monkeypatch.setattr(litellm, "callbacks", [recorder])
+    caller_metadata: Final = {"status": "draft", "app_flow": "checkout"}
+    body: Final = json.dumps(
+        {
+            "model": "gpt-5.4-mini",
+            "messages": [{"role": "user", "content": "hi"}],
+            "store": True,
+            "metadata": caller_metadata,
+            "priority": 0,
+        }
+    ).encode()
+
+    async def receive() -> dict[str, object]:
+        return {"type": "http.request", "body": body, "more_body": False}
+
+    request: Final = Request(
+        {
+            "type": "http",
+            "method": "POST",
+            "path": "/queue/chat/completions",
+            "headers": [(b"content-type", b"application/json")],
+            "query_string": b"",
+            "scheme": "http",
+            "server": ("testserver", 80),
+            "root_path": "",
+        },
+        receive,
+    )
+    router: Final = litellm.Router(
+        model_list=[
+            {
+                "model_name": "gpt-5.4-mini",
+                "litellm_params": {
+                    "model": "openai/gpt-5.4-mini",
+                    "api_key": "<API_KEY>",
+                    "api_base": "https://openai.example.test/v1",
+                },
+            }
+        ],
+        num_retries=0,
+    )
+    monkeypatch.setattr(proxy_server, "llm_router", router)
+
+    with respx.mock(assert_all_called=True) as respx_mock:
+        upstream: Final = respx_mock.post("https://openai.example.test/v1/chat/completions").mock(
+            return_value=httpx.Response(
+                200,
+                json={
+                    "id": "chatcmpl-1",
+                    "object": "chat.completion",
+                    "created": 1,
+                    "model": "gpt-5.4-mini",
+                    "choices": [
+                        {"index": 0, "message": {"role": "assistant", "content": "ok"}, "finish_reason": "stop"}
+                    ],
+                    "usage": {"prompt_tokens": 1, "completion_tokens": 1, "total_tokens": 2},
+                },
+            )
+        )
+        await async_queue_request(
+            request=request,
+            fastapi_response=Response(),
+            user_api_key_dict=UserAPIKeyAuth(user_id="admin-1", user_role=LitellmUserRoles.PROXY_ADMIN),
+        )
+        await asyncio.wait_for(recorder.logged.wait(), timeout=10)
+
+    assert json.loads(upstream.calls.last.request.content)["metadata"] == caller_metadata
+    assert "status" not in recorder.metadata
+    assert recorder.metadata["app_flow"] == "checkout"
+
+
 @pytest.mark.asyncio
 async def test_queue_request_refuses_a_non_admin_s3_image_outside_the_allowed_buckets(
     monkeypatch: pytest.MonkeyPatch,

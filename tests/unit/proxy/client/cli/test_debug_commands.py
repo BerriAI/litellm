@@ -106,6 +106,38 @@ def test_report_includes_spend_error_and_bodies_for_failed_turn(tmp_path):
     assert "### 2. FAILED" in saved.read_text()
 
 
+@pytest.mark.parametrize(
+    ("error_information", "shown"),
+    [
+        ("upstream said no", "upstream said no"),
+        ({"error_code": 500, "error_class": "BadRequestError", "error_message": "bad"}, "`500` BadRequestError"),
+        (["not", "an", "object"], '```\n["not", "an", "object"]\n```'),
+        (7, "```\n7\n```"),
+        (True, "```\ntrue\n```"),
+    ],
+)
+@responses.activate
+def test_report_loads_a_session_whose_failed_row_has_error_details_that_are_not_an_object(error_information, shown):
+    failed_row = {**FAILED_ROW, "metadata": {"status": "failure", "error_information": error_information}}
+    _mock_proxy([failed_row, OK_ROW], {"req-failed": {}, "req-ok": {}})
+    result = CliRunner().invoke(cli, ["debug", "claude", "--session-id", SESSION, "--recent-bodies", "0"])
+
+    assert result.exit_code == 0, result.output
+    assert "turns: 2, failed: 1" in result.output
+    assert shown in result.output
+
+
+@pytest.mark.parametrize("metadata_status", [7, {"x": 1}, ["failure"]])
+@responses.activate
+def test_report_loads_a_session_whose_row_metadata_status_is_not_text(metadata_status):
+    odd_row = {**OK_ROW, "request_id": "req-odd", "metadata": {"status": metadata_status}}
+    _mock_proxy([FAILED_ROW, odd_row], {"req-failed": {}, "req-odd": {}})
+    result = CliRunner().invoke(cli, ["debug", "claude", "--session-id", SESSION, "--recent-bodies", "0"])
+
+    assert result.exit_code == 0, result.output
+    assert "turns: 2, failed: 1" in result.output
+
+
 @responses.activate
 def test_recent_bodies_fetches_latest_turns_even_when_successful():
     _mock_proxy([OK_ROW], {"req-ok": {"proxy_server_request": {"body": {"x": 1}}, "response": {"id": "msg_1"}}})

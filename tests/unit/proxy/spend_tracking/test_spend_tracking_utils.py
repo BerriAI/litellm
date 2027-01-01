@@ -2623,6 +2623,42 @@ def test_get_logging_payload_replaces_rejected_or_prompt_shaped_models_with_the_
     assert payload["model"] == expected_model
 
 
+@pytest.mark.usefixtures("spend_log_writer")
+@pytest.mark.parametrize("error_information", [f"Invalid value for 'model' = {_RAW_MODEL_WITH_PROMPT}", 7, ["rejected"]])
+def test_get_logging_payload_writes_a_placeholdered_failure_row_whose_error_information_is_not_an_object(
+    monkeypatch: pytest.MonkeyPatch,
+    error_information: object,
+):
+    from litellm.proxy import proxy_server
+
+    monkeypatch.setattr(proxy_server, "general_settings", {"store_prompts_in_spend_logs": True})
+    metadata: Final = {"user_api_key": "<API_KEY>", "status": "failure", "error_information": error_information}
+    kwargs: Final = {
+        "model": _RAW_MODEL_WITH_PROMPT,
+        "messages": [{"role": "user", "content": "hi"}],
+        "call_type": "acompletion",
+        "litellm_params": {
+            "metadata": metadata,
+            "proxy_server_request": {
+                "url": "http://localhost:4000/v1/chat/completions",
+                "body": {"model": _RAW_MODEL_WITH_PROMPT, "metadata": metadata},
+            },
+        },
+    }
+
+    payload: Final = get_logging_payload(
+        kwargs=kwargs,
+        response_obj=ValueError("Invalid value for 'model'"),
+        start_time=datetime.datetime.now(timezone.utc),
+        end_time=datetime.datetime.now(timezone.utc),
+    )
+
+    assert payload["status"] == "failure"
+    assert _RAW_MODEL_WITH_PROMPT not in payload["model"]
+    assert "Patient has diabetes" not in str(payload["metadata"])
+    assert "Patient has diabetes" not in str(payload["proxy_server_request"])
+
+
 @pytest.mark.parametrize("requested_model", [{"bad": "value"}, ["gpt-5.2"], 1])
 def test_get_logging_payload_replaces_a_non_string_model_with_the_placeholder(
     requested_model: dict[str, str] | list[str] | int,

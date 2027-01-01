@@ -222,6 +222,16 @@ def _scrub_raw_model_from_error_information(
     )
 
 
+def _scrubbed_error_information(error_information: object, raw_model: str) -> object:
+    if isinstance(error_information, str) and raw_model:
+        return _scrub_raw_model_from_error_text(error_information, _raw_model_spellings(raw_model))
+    if not isinstance(error_information, Mapping):
+        return error_information
+    return _scrub_raw_model_from_error_information(
+        cast(StandardLoggingPayloadErrorInformation, error_information), raw_model
+    )
+
+
 def _omits_session_id_when_missing(metadata: Mapping[str, object] | None) -> bool:
     """The pre-call stamp pins `omit` on for the requests that carry it, so a config reload between pre-call and spend
     logging cannot fabricate a session. `apply_missing_session_id_policy` drops any client-supplied copy of the key
@@ -476,15 +486,13 @@ def _placeholder_stored_request_body_metadata(
     body_metadata: Final = request_body.get("metadata")
     if not isinstance(body_metadata, Mapping):
         return request_body
-    error_information: Final = body_metadata.get("error_information")
     placeholdered_fields: Final = MappingProxyType(
         {
             "model_group": persisted_model_group,
-            "error_information": _scrub_raw_model_from_error_information(
-                cast(StandardLoggingPayloadErrorInformation, error_information), raw_model
-            )
-            if isinstance(error_information, Mapping)
-            else error_information,
+            "error_information": _scrubbed_error_information(
+                cast(object, body_metadata.get("error_information")),  # cast-ok: stored metadata is free-form JSON
+                raw_model,
+            ),
         }
     )
     return MappingProxyType(
@@ -940,7 +948,10 @@ def logging_payload(
     persisted_metadata: Final = (
         {
             **metadata,
-            "error_information": _scrub_raw_model_from_error_information(metadata.get("error_information"), raw_model),
+            "error_information": _scrubbed_error_information(
+                cast(object, metadata.get("error_information")),  # cast-ok: request metadata is free-form JSON
+                raw_model,
+            ),
         }
         if model_is_placeholdered
         else metadata

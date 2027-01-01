@@ -141,7 +141,7 @@ def _without_proxy_owned_metadata(body: Mapping[str, object]) -> Mapping[str, ob
     claimed: Final = as_str_mapping(body.get("litellm_metadata"))
     if claimed is None:
         return body
-    return {**body, "litellm_metadata": LiteLLMProxyRequestSetup.caller_metadata(dict(claimed))}
+    return {**body, "litellm_metadata": LiteLLMProxyRequestSetup.logged_caller_metadata(dict(claimed))}
 
 
 def _row_metadata_object(slot: str, value: object) -> Mapping[str, object]:

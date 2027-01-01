@@ -1208,6 +1208,7 @@ async def run_responses_row_through_a_router(
         ),
         ({"metadata": {"order": "row-1", "model_info": {"base_model": "other-model"}}}, {"order": "row-1"}),
         ({"metadata": {"order": "row-1", "original_model_group": "other-group"}}, {"order": "row-1"}),
+        ({"metadata": {"order": "row-1", "status": "draft"}}, {"order": "row-1", "status": "draft"}),
     ],
     ids=[
         "row-sets-metadata",
@@ -1217,6 +1218,7 @@ async def run_responses_row_through_a_router(
         "row-metadata-sets-internal-rate-limit-keys",
         "row-metadata-sets-its-own-pricing-model",
         "row-metadata-sets-router-bookkeeping",
+        "row-metadata-keeps-its-own-status",
     ],
 )
 async def test_responses_rows_send_the_provider_only_the_rows_own_metadata(
@@ -1428,6 +1430,20 @@ async def test_rows_price_by_the_deployment_unless_the_key_allows_client_pricing
     assert ("model_info" in (as_str_mapping(call.kwargs.get("litellm_metadata")) or {})) is (
         kept and endpoint == "/v1/chat/completions"
     )
+
+
+async def test_chat_rows_log_none_of_the_status_their_litellm_metadata_claims() -> None:
+    row: Final = chat_row("row-1", "hi")
+    body: Final = row["body"]
+    assert isinstance(body, dict)
+    claimed_row: Final = {**row, "body": {**body, "litellm_metadata": {"status": "failure", "app_flow": "checkout"}}}
+    harness: Final = make_runner(content=jsonl(claimed_row))
+    await harness.create_and_finish("/v1/chat/completions")
+
+    logged: Final = as_str_mapping(harness.router.acompletion.await_args.kwargs.get("litellm_metadata"))
+    assert logged is not None
+    assert "status" not in logged
+    assert logged.get("app_flow") == "checkout"
 
 
 async def test_responses_row_cannot_claim_another_keys_semantic_cache_scope() -> None:

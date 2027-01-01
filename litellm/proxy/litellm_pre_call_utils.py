@@ -771,6 +771,20 @@ def _is_proxy_owned_metadata_key(key: str) -> bool:
     return key.startswith("user_api_key_") or key in _UNTRUSTED_METADATA_CONTROL_FIELDS
 
 
+_PROXY_OWNED_LOGGED_METADATA_FIELDS: Final = frozenset({"status"})
+
+
+def _is_proxy_owned_logged_metadata_key(key: str) -> bool:
+    return _is_proxy_owned_metadata_key(key) or key in _PROXY_OWNED_LOGGED_METADATA_FIELDS
+
+
+def _drop_proxy_owned_logged_metadata(request_body: Mapping[str, object], logged_bucket: str) -> None:
+    for metadata_key in ("litellm_metadata", logged_bucket):
+        if isinstance(metadata := request_body.get(metadata_key), dict):
+            for key in _PROXY_OWNED_LOGGED_METADATA_FIELDS:
+                cast(dict[str, object], metadata).pop(key, None)  # cast-ok: request metadata is a str-keyed JSON object
+
+
 UNTRUSTED_REQUEST_HEADER_CONTROL_FIELDS: Final = frozenset(
     {
         "litellm-disable-message-redaction",
@@ -1335,7 +1349,7 @@ _CALLER_UNSETTABLE_METADATA_FIELDS: Final = ROUTER_RESERVED_METADATA_FIELDS | fr
 
 
 def _is_proxy_or_router_owned_metadata_key(key: str) -> bool:
-    return _is_proxy_owned_metadata_key(key) or key in _CALLER_UNSETTABLE_METADATA_FIELDS
+    return _is_proxy_owned_logged_metadata_key(key) or key in _CALLER_UNSETTABLE_METADATA_FIELDS
 
 
 def _without_system_tags(tags: object) -> object:
@@ -3226,6 +3240,14 @@ class LiteLLMProxyRequestSetup:
         }
 
     @staticmethod
+    def logged_caller_metadata(value: object) -> Mapping[str, object]:
+        return {
+            key: field
+            for key, field in LiteLLMProxyRequestSetup.caller_metadata(value).items()
+            if key not in _PROXY_OWNED_LOGGED_METADATA_FIELDS
+        }
+
+    @staticmethod
     def merged_request_tags(
         request: Request,
         metadata_buckets: tuple[Mapping[str, object], ...],
@@ -4447,6 +4469,8 @@ async def add_litellm_data_to_request(
                     litellm_metadata=data[_metadata_variable_name],
                 )
             )
+
+    _drop_proxy_owned_logged_metadata(_body, _metadata_variable_name)
 
     # Merge litellm_metadata into the metadata variable (preserving existing
     # values). Runs after the user_api_key_* / _pipeline_managed_guardrails

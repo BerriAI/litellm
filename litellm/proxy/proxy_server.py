@@ -22122,10 +22122,13 @@ async def async_queue_request(
 
         data["litellm_call_id"] = litellm_call_id
 
-        caller_litellm_metadata: Final = LiteLLMProxyRequestSetup.caller_metadata(data.pop("litellm_metadata", None))
+        caller_litellm_metadata: Final = LiteLLMProxyRequestSetup.logged_caller_metadata(
+            data.pop("litellm_metadata", None)
+        )
         queued_metadata: Final = {
             **caller_litellm_metadata,
-            **LiteLLMProxyRequestSetup.caller_metadata(data.get("metadata")),
+            **LiteLLMProxyRequestSetup.logged_caller_metadata(data.get("metadata")),
+            "requester_metadata": LiteLLMProxyRequestSetup.caller_metadata(data.get("metadata")),
         }
         data["metadata"] = queued_metadata
         logged_api_key: Final = LiteLLMProxyRequestSetup.get_logged_api_key(user_api_key_dict)
