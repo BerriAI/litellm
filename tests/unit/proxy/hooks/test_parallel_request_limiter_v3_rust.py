@@ -85,6 +85,7 @@ from litellm.redis.stores.rate_limits import (
 )
 from litellm.responses.streaming_iterator import (
     ResponsesWsTokenLimits,
+    ResponsesWsTurnAdmission,
     _record_usage_for_failure,
     with_token_limit_checks,
 )
@@ -3372,6 +3373,122 @@ async def test_the_socket_turn_check_ignores_request_limits_and_charges_nothing_
         await handler.enforce_token_limits_for_frame(user_api_key_dict=user_api_key_dict, requested_model="gpt-5.4")
 
     assert _tokens_counted(handler, "api_key", api_key) == tokens_after_open
+
+
+_SOCKET_TURN_RPM_LIMIT: Final = 2
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("reservation", [True, False], ids=["tpm-reservation", "read-only-tpm-check"])
+@pytest.mark.parametrize(
+    ("auth_limits", "tag_rpm_limit"),
+    [
+        ({"rpm_limit": _SOCKET_TURN_RPM_LIMIT}, None),
+        ({"team_id": "team-ws", "team_rpm_limit": _SOCKET_TURN_RPM_LIMIT}, None),
+        ({"user_id": "user-ws", "user_rpm_limit": _SOCKET_TURN_RPM_LIMIT}, None),
+        ({"end_user_id": "end-user-ws", "end_user_rpm_limit": _SOCKET_TURN_RPM_LIMIT}, None),
+        ({}, _SOCKET_TURN_RPM_LIMIT),
+        ({"metadata": {"tag_rpm_limit": {_SOCKET_TURN_TAG: _SOCKET_TURN_RPM_LIMIT}}}, None),
+    ],
+    ids=["key", "team", "user", "end-user", "tag", "tag-per-key"],
+)
+async def test_each_socket_turn_after_the_first_counts_one_request_as_an_http_call_does_v3(
+    auth_limits: dict[str, object], tag_rpm_limit: int | None, reservation: bool, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("LITELLM_TPM_TOKEN_RESERVATION_ENABLED", str(reservation).lower())
+    local_cache: Final = DualCache()
+    resolver, _ = _static_tag_limits(
+        {} if tag_rpm_limit is None else {_SOCKET_TURN_TAG: TagRateLimit(rpm_limit=tag_rpm_limit, tpm_limit=None)}
+    )
+    handler: Final = _PROXY_MaxParallelRequestsHandler(
+        internal_usage_cache=InternalUsageCache(local_cache), tag_rate_limit_resolver=resolver
+    )
+    auth: Final = UserAPIKeyAuth(api_key=hash_token("sk-socket-turn-requests"), **auth_limits)
+    await _open_socket_with_tpm_limited_tag(handler, local_cache, auth)
+    admit: Final = with_token_limit_checks(
+        None, ResponsesWsTokenLimits((handler,), auth, "gpt-5.4"), ResponsesWsTurnHistory()
+    )
+    assert admit is not None
+
+    _ = await admit({"input": "the turn the socket opened with"})
+    _ = await admit({"input": "a second turn"})
+    with pytest.raises(ProxyRateLimitError) as exc_info:
+        await admit({"input": "a third turn"})
+
+    assert exc_info.value.status_code == 429
+
+
+async def _open_socket_on_key_with_rpm_limit_of_one(
+    handler: PROXY_MaxParallelRequestsHandler_v3, local_cache: DualCache
+) -> ResponsesWsTurnAdmission:
+    auth: Final = UserAPIKeyAuth(api_key=hash_token("sk-socket-turn-rpm-one"), rpm_limit=1)
+    await handler.async_pre_call_hook(
+        user_api_key_dict=auth,
+        cache=local_cache,
+        data={"model": "gpt-5.4", "litellm_call_id": "socket-open"},
+        call_type=CallTypes.aresponses_websocket.value,
+    )
+    admit: Final = with_token_limit_checks(
+        None, ResponsesWsTokenLimits((handler,), auth, "gpt-5.4"), ResponsesWsTurnHistory()
+    )
+    assert admit is not None
+    return admit
+
+
+@pytest.mark.asyncio
+async def test_a_warmup_frame_counts_no_request_so_the_first_real_turn_takes_the_sockets_v3() -> None:
+    local_cache: Final = DualCache()
+    handler: Final = _PROXY_MaxParallelRequestsHandler(internal_usage_cache=InternalUsageCache(local_cache))
+    admit: Final = await _open_socket_on_key_with_rpm_limit_of_one(handler, local_cache)
+
+    _ = await admit({"input": "", "generate": False})
+    _ = await admit({"input": "the first real turn"})
+    with pytest.raises(ProxyRateLimitError) as exc_info:
+        await admit({"input": "a second real turn"})
+
+    assert exc_info.value.status_code == 429
+
+
+@pytest.mark.asyncio
+async def test_a_socket_idle_past_its_window_counts_its_first_turn_in_the_new_window_v3(time_controller) -> None:
+    local_cache: Final = DualCache()
+    handler: Final = _PROXY_MaxParallelRequestsHandler(
+        internal_usage_cache=InternalUsageCache(local_cache), time_provider=time_controller.now
+    )
+    admit: Final = await _open_socket_on_key_with_rpm_limit_of_one(handler, local_cache)
+    time_controller.advance(handler.window_size + 1)
+
+    _ = await admit({"input": "the first turn, a minute after the socket opened"})
+    with pytest.raises(ProxyRateLimitError) as exc_info:
+        await admit({"input": "a second turn in the same minute"})
+
+    assert exc_info.value.status_code == 429
+
+
+@pytest.mark.asyncio
+async def test_a_socket_turn_an_rpm_limit_refuses_gives_back_the_tokens_it_reserved_v3() -> None:
+    local_cache: Final = DualCache()
+    handler: Final = _PROXY_MaxParallelRequestsHandler(internal_usage_cache=InternalUsageCache(local_cache))
+    api_key: Final = hash_token("sk-socket-turn-rpm-refund")
+    auth: Final = UserAPIKeyAuth(api_key=api_key, rpm_limit=1, tpm_limit=_SOCKET_TURN_TPM_LIMIT)
+    await handler.async_pre_call_hook(
+        user_api_key_dict=auth,
+        cache=local_cache,
+        data={"model": "gpt-5.4", "litellm_call_id": "socket-open"},
+        call_type=CallTypes.aresponses_websocket.value,
+    )
+    admit: Final = with_token_limit_checks(
+        None, ResponsesWsTokenLimits((handler,), auth, "gpt-5.4"), ResponsesWsTurnHistory()
+    )
+    assert admit is not None
+    _ = await admit({"input": "x" * 400})
+    tokens_before_refused_turn: Final = _tokens_counted(handler, "api_key", api_key)
+
+    with pytest.raises(ProxyRateLimitError) as exc_info:
+        await admit({"input": "x" * 400})
+
+    assert exc_info.value.headers["rate_limited_by"] == "api_key"
+    assert _tokens_counted(handler, "api_key", api_key) == tokens_before_refused_turn
 
 
 

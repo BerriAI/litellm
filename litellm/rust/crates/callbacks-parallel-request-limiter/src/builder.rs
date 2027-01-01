@@ -936,6 +936,11 @@ pub enum Selection {
         #[serde(default)]
         project_io: bool,
     },
+    /// The request windows one Responses WebSocket turn is charged against.
+    SocketTurnRequests {
+        #[serde(default)]
+        agent_windows: Vec<Value>,
+    },
     /// The project ITPM and OTPM quotas of the requested model.
     ProjectIo,
     /// The limits a proxy sub-call inside an admitted request is checked against.
@@ -975,7 +980,33 @@ fn is_keyed_by(descriptor: &Value, keys: &[&str]) -> bool {
         .is_some_and(|key| keys.contains(&key))
 }
 
-/// Each descriptor's token window alone, for the turns of a socket that took its slot and RPM at
+fn socket_windows<'a>(
+    built: &'a [Value],
+    agent_windows: &'a [Value],
+) -> impl Iterator<Item = &'a Value> {
+    let built_scopes: Vec<(Value, Value)> = built.iter().map(identity).collect();
+    built.iter().chain(
+        agent_windows
+            .iter()
+            .filter(move |window| !built_scopes.contains(&identity(window))),
+    )
+}
+
+fn window_alone(descriptor: &Value, member: &str) -> Option<Value> {
+    let limit = rate_limit_member(descriptor, member);
+    (!limit.is_null()).then(|| {
+        let rate_limit = serde_json::Map::from_iter([
+            (member.to_owned(), limit),
+            (
+                "window_size".to_owned(),
+                rate_limit_member(descriptor, "window_size"),
+            ),
+        ]);
+        json!({"key": descriptor["key"], "value": descriptor["value"], "rate_limit": rate_limit})
+    })
+}
+
+/// Each descriptor's token window alone, for the turns of a socket that took its slot at
 /// admission. A socket checks the windows its turns charge: a Responses WebSocket turn charges
 /// the team PTU share but no ITPM or OTPM window, and a realtime turn charges ITPM and OTPM but no
 /// PTU share.
@@ -989,28 +1020,17 @@ pub fn socket_turn_tpm_windows(
     } else {
         [&ITPM_KEYS[..], &OTPM_KEYS[..]].concat()
     };
-    let built_scopes: Vec<(Value, Value)> = built.iter().map(identity).collect();
-    built
-        .iter()
-        .chain(
-            agent_windows
-                .iter()
-                .filter(|window| !built_scopes.contains(&identity(window))),
-        )
+    socket_windows(&built, agent_windows)
         .filter(|descriptor| !is_keyed_by(descriptor, &uncounted))
-        .filter_map(|descriptor| {
-            let tokens = rate_limit_member(descriptor, "tokens_per_unit");
-            (!tokens.is_null()).then(|| {
-                json!({
-                    "key": descriptor["key"],
-                    "value": descriptor["value"],
-                    "rate_limit": {
-                        "tokens_per_unit": tokens,
-                        "window_size": rate_limit_member(descriptor, "window_size"),
-                    },
-                })
-            })
-        })
+        .filter_map(|descriptor| window_alone(descriptor, "tokens_per_unit"))
+        .collect()
+}
+
+/// Each descriptor's request window alone, which a Responses WebSocket turn is charged one
+/// request on, as an HTTP call is.
+pub fn socket_turn_request_windows(built: Vec<Value>, agent_windows: &[Value]) -> Vec<Value> {
+    socket_windows(&built, agent_windows)
+        .filter_map(|descriptor| window_alone(descriptor, "requests_per_unit"))
         .collect()
 }
 
@@ -1197,6 +1217,10 @@ impl Request<'_> {
                 self.build()?.descriptors,
                 agent_windows,
                 *project_io,
+            )),
+            Selection::SocketTurnRequests { agent_windows } => Ok(socket_turn_request_windows(
+                self.build()?.descriptors,
+                agent_windows,
             )),
             Selection::ProjectIo => self.io(),
             Selection::SubCall => {

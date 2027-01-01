@@ -305,8 +305,8 @@ mod tests {
 
     use super::*;
     use crate::builder::{
-        TpdLimit, batch_descriptors, skill_hub_publish_descriptor, socket_turn_tpm_windows,
-        sub_call_descriptor,
+        TpdLimit, batch_descriptors, skill_hub_publish_descriptor, socket_turn_request_windows,
+        socket_turn_tpm_windows, sub_call_descriptor,
     };
 
     fn descriptor(key: &str, value: &str, requests: Value, tokens: Value) -> Value {
@@ -333,6 +333,29 @@ mod tests {
                 json!({"key": "api_key", "value": "k", "rate_limit": {"tokens_per_unit": 100, "window_size": 60}}),
                 json!({"key": "agent", "value": "a", "rate_limit": {"tokens_per_unit": 7, "window_size": 60}}),
                 json!({"key": "agent_session", "value": "a:s", "rate_limit": {"tokens_per_unit": 8, "window_size": 60}}),
+            ]
+        );
+    }
+
+    #[rstest]
+    fn a_socket_turn_is_charged_on_every_request_window_including_unbuilt_agent_windows() {
+        let built = vec![
+            descriptor("api_key", "k", json!(5), json!(100)),
+            descriptor("end_user", "e", json!(1), json!(null)),
+            descriptor("model_per_team_ptu", "t:m", json!(null), json!(6)),
+            descriptor("agent", "a", json!(4), json!(7)),
+        ];
+        let agent_windows = vec![
+            descriptor("agent", "a", json!(40), json!(70)),
+            descriptor("agent_session", "a:s", json!(2), json!(8)),
+        ];
+        assert_eq!(
+            socket_turn_request_windows(built, &agent_windows),
+            vec![
+                json!({"key": "api_key", "value": "k", "rate_limit": {"requests_per_unit": 5, "window_size": 60}}),
+                json!({"key": "end_user", "value": "e", "rate_limit": {"requests_per_unit": 1, "window_size": 60}}),
+                json!({"key": "agent", "value": "a", "rate_limit": {"requests_per_unit": 4, "window_size": 60}}),
+                json!({"key": "agent_session", "value": "a:s", "rate_limit": {"requests_per_unit": 2, "window_size": 60}}),
             ]
         );
     }

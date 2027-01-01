@@ -869,7 +869,10 @@ class RequestRateLimiterStash:
     reservation_released: bool = False
     io_reservation_released: bool = False
     tpm_limited_tags: frozenset[str] = field(default_factory=frozenset)
+    rpm_limited_tags: frozenset[str] = field(default_factory=frozenset)
     socket_agent_windows: tuple[RateLimitDescriptor, ...] = ()
+    socket_admitted_at: datetime | None = None
+    socket_admission_request_claimed: bool = False
     socket_turn_owner: Mapping[str, str] = field(default_factory=lambda: MappingProxyType({}))
     socket_turn_reservations: Mapping[str, tuple[ReservationOperation, ...]] = field(
         default_factory=lambda: MappingProxyType({})
@@ -884,6 +887,16 @@ class RequestRateLimiterStash:
         if self.native_capacity_state is None:
             self.native_capacity_state = create()
         return self.native_capacity_state
+
+    def claim_socket_admission_request(self, now: datetime, window_size: int) -> bool:
+        """A socket's admission counted one request, which its first turn takes as its own inside that window."""
+        claimable: Final = (
+            not self.socket_admission_request_claimed
+            and self.socket_admitted_at is not None
+            and (now - self.socket_admitted_at).total_seconds() < window_size
+        )
+        self.socket_admission_request_claimed = True
+        return claimable
 
     def hold_socket_turn_reservation(self, refund: tuple[ReservationOperation, ...]) -> str:
         reservation_id: Final = uuid.uuid4().hex
@@ -1406,7 +1419,60 @@ class ParallelRequestLimiterHook(CustomLogger):
         turn: Mapping[str, object],
         history: ResponsesWsTurnHistory,
     ) -> ResponsesWsTurnTokenReservation | None:
+        """Reserve one Responses WebSocket turn's tokens, then count the turn as one request on every RPM limit an
+        HTTP call would count it on, giving the tokens back when an RPM limit refuses it. A warmup frame
+        (``generate: false``) answers nothing, so it counts no request."""
         connection_stash: Final = get_request_stash()
+        reservation: Final = await self._reserve_socket_turn_tokens(
+            user_api_key_dict, requested_model, turn, history, connection_stash
+        )
+        if turn.get("generate") is False:
+            return reservation
+        try:
+            await self._charge_socket_turn_request(user_api_key_dict, requested_model, connection_stash)
+        except Exception:
+            if reservation is not None:
+                await reservation.refund()
+            raise
+        return reservation
+
+    async def _charge_socket_turn_request(
+        self,
+        user_api_key_dict: UserAPIKeyAuth,
+        requested_model: str | None,
+        connection_stash: RequestRateLimiterStash | None,
+    ) -> None:
+        if connection_stash is not None and connection_stash.claim_socket_admission_request(
+            current_time(self), self.window_size
+        ):
+            return
+        tags: Final = sorted(connection_stash.rpm_limited_tags) if connection_stash is not None else []
+        agent_windows: Final = connection_stash.socket_agent_windows if connection_stash is not None else ()
+        try:
+            scoped: Final = await run_scoped(
+                self,
+                user_api_key_dict,
+                MappingProxyType({"model": requested_model, "metadata": {"tags": tags}}),
+                {"kind": "socket_turn_requests", "agent_windows": [dict(window) for window in agent_windows]},
+                {"kind": "charge", "requests": 1},
+                call_type=CallTypes.aresponses_websocket.value,
+            )
+        except RateLimitUnverifiableError as unverifiable:
+            raise ServiceUnavailableError(
+                message=RATE_LIMIT_UNVERIFIABLE_MESSAGE, llm_provider="litellm_proxy", model=requested_model or ""
+            ) from unverifiable
+        response: Final = _native_reply(scoped.reply)
+        if response["overall_code"] == "OVER_LIMIT":
+            handle_rate_limit_error(self, response, scoped.descriptors, requested_model)
+
+    async def _reserve_socket_turn_tokens(
+        self,
+        user_api_key_dict: UserAPIKeyAuth,
+        requested_model: str | None,
+        turn: Mapping[str, object],
+        history: ResponsesWsTurnHistory,
+        connection_stash: RequestRateLimiterStash | None,
+    ) -> ResponsesWsTurnTokenReservation | None:
         if not self.tpm_reservation_enabled or connection_stash is None:
             await self.enforce_token_limits_for_frame(user_api_key_dict, requested_model)
             return None
