@@ -471,15 +471,15 @@ async def test_resync_model_deployments_mutates_router_under_model_reconcile_loc
     router.registry.return_value.deployments.return_value = []
     lock_states: list[bool] = []
 
-    def record_add_deployment(db_models) -> int:
+    def record_add_deployment(db_models) -> tuple[str, ...]:
         lock_states.append(proxy_server.DB_RECONCILE_LOCK.locked())
-        return 0
+        return ()
 
     monkeypatch.setattr(proxy_server, "prisma_client", prisma_client)
     monkeypatch.setattr(proxy_server, "store_model_in_db", True)
     monkeypatch.setattr(proxy_server, "llm_router", router)
     monkeypatch.setattr(proxy_server, "llm_model_list", None)
-    monkeypatch.setattr(proxy_server.proxy_config, "_add_deployment", record_add_deployment)
+    monkeypatch.setattr(proxy_server.proxy_config, "_upsert_db_models", record_add_deployment)
 
     assert await _resync_model_deployments("lock-scope-model") is True
     assert lock_states == [True]
@@ -516,9 +516,9 @@ async def test_resync_model_deployments_loads_db_credentials_before_reconciling_
             ]
         )
 
-    def install_models(db_models: object) -> int:
+    def install_models(db_models: object) -> tuple[str, ...]:
         installed(db_models=db_models, credential=CredentialAccessor.get_credential_values("openai-cred"))
-        return 0
+        return ()
 
     monkeypatch.setattr(litellm, "credential_list", [])
     monkeypatch.setattr(proxy_server, "prisma_client", prisma_client)
@@ -526,7 +526,7 @@ async def test_resync_model_deployments_loads_db_credentials_before_reconciling_
     monkeypatch.setattr(proxy_server, "llm_router", router)
     monkeypatch.setattr(proxy_server, "llm_model_list", None)
     monkeypatch.setattr(proxy_server.proxy_config, "get_credentials", load_credentials_from_db)
-    monkeypatch.setattr(proxy_server.proxy_config, "_add_deployment", install_models)
+    monkeypatch.setattr(proxy_server.proxy_config, "_upsert_db_models", install_models)
 
     assert await _resync_model_deployments("model-created-on-a-sibling-replica") is True
     installed.assert_called_once_with(db_models=rows, credential={"api_key": "sk-from-db"})
@@ -999,7 +999,7 @@ async def test_resync_model_deployments_reconciles_every_db_row_when_the_missed_
     monkeypatch.setattr(proxy_server, "llm_router", router)
     monkeypatch.setattr(proxy_server, "llm_model_list", None)
     monkeypatch.setattr(proxy_server.proxy_config, "add_deployment", reconcile_every_row)
-    monkeypatch.setattr(proxy_server.proxy_config, "_add_deployment", reject_single_row_path)
+    monkeypatch.setattr(proxy_server.proxy_config, "_upsert_db_models", reject_single_row_path)
 
     assert await _resync_model_deployments(router_name) is router_holds_the_name_after_reconcile
     reconciled.assert_called_once_with(prisma_client=prisma_client, proxy_logging_obj=proxy_server.proxy_logging_obj)
@@ -1139,7 +1139,9 @@ async def test_vector_store_index_lookup_keeps_indexes_already_in_the_registry(
         litellm,
         "vector_store_index_registry",
         VectorStoreIndexRegistry(
-            vector_store_indexes=[LiteLLM_ManagedVectorStoreIndex.model_validate(dict(FakeVectorStoreIndexRow("loaded")))]
+            vector_store_indexes=[
+                LiteLLM_ManagedVectorStoreIndex.model_validate(dict(FakeVectorStoreIndexRow("loaded")))
+            ]
         ),
     )
     _serve_index_table(monkeypatch, AsyncMock(return_value=[FakeVectorStoreIndexRow("index-made-later")]))
@@ -1245,7 +1247,9 @@ async def test_vector_store_index_lookup_answers_a_loaded_index_without_reading_
         litellm,
         "vector_store_index_registry",
         VectorStoreIndexRegistry(
-            vector_store_indexes=[LiteLLM_ManagedVectorStoreIndex.model_validate(dict(FakeVectorStoreIndexRow("loaded")))]
+            vector_store_indexes=[
+                LiteLLM_ManagedVectorStoreIndex.model_validate(dict(FakeVectorStoreIndexRow("loaded")))
+            ]
         ),
     )
     _serve_index_table(monkeypatch, AsyncMock(side_effect=AssertionError("db read for an index already in memory")))
@@ -1366,7 +1370,9 @@ async def test_vector_store_read_through_loads_a_store_renamed_on_another_instan
         litellm,
         "vector_store_registry",
         VectorStoreRegistry(
-            vector_stores=[{"vector_store_id": "store-1", "custom_llm_provider": "azure_ai", "vector_store_name": "old"}]
+            vector_stores=[
+                {"vector_store_id": "store-1", "custom_llm_provider": "azure_ai", "vector_store_name": "old"}
+            ]
         ),
     )
     find_many: Final = AsyncMock(return_value=[FakeVectorStoreRow("new", "azure_ai", {}, "store-1")])
@@ -1522,7 +1528,9 @@ async def test_vector_store_index_lookup_respects_db_loading_settings(
     monkeypatch.setattr(
         proxy_server,
         "prisma_client",
-        _index_prisma_client(AsyncMock(side_effect=AssertionError("db hit for an object type this replica does not load"))),
+        _index_prisma_client(
+            AsyncMock(side_effect=AssertionError("db hit for an object type this replica does not load"))
+        ),
     )
     monkeypatch.setattr(proxy_server, "store_model_in_db", store_model_in_db)
     monkeypatch.setattr(proxy_server, "general_settings", general_settings)
@@ -1649,7 +1657,9 @@ async def test_resync_model_deployments_by_ids_reloads_credentials_only_for_one_
     model_params: Final = {"model": "openai/gpt-backup"}
     row: Final = _stored_model_row(
         "backup-id",
-        model_params if stored_credential_name is None else model_params | {"litellm_credential_name": stored_credential_name},
+        model_params
+        if stored_credential_name is None
+        else model_params | {"litellm_credential_name": stored_credential_name},
     )
     stored_credential: Final = CredentialItem(
         credential_name="shared-openai",

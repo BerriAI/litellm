@@ -57,7 +57,7 @@ class TestUpdateLlmRouterResilience:
                 new_callable=AsyncMock,
                 side_effect=Exception("httpcore.ReadTimeout"),
             ),
-            patch.object(proxy_config, "_add_deployment", return_value=1) as mock_add,
+            patch.object(proxy_config, "_upsert_db_models", return_value=("db-id-1",)) as mock_add,
             patch.object(
                 proxy_config,
                 "_delete_deployment",
@@ -74,7 +74,7 @@ class TestUpdateLlmRouterResilience:
                 proxy_logging_obj=mock_proxy_logging,
             )
 
-            # _add_deployment should still have been called despite get_config failure
+            # the rows should still have been loaded despite get_config failure
             mock_add.assert_called_once_with(db_models=db_models)
 
     @pytest.mark.asyncio
@@ -97,7 +97,7 @@ class TestUpdateLlmRouterResilience:
                 new_callable=AsyncMock,
                 return_value={"model_list": []},
             ),
-            patch.object(proxy_config, "_add_deployment", return_value=1) as mock_add,
+            patch.object(proxy_config, "_upsert_db_models", return_value=("db-id-1",)) as mock_add,
             patch.object(
                 proxy_config,
                 "_delete_deployment",
