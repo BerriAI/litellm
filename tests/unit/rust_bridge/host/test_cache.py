@@ -301,3 +301,28 @@ async def test_a_stream_that_holds_nothing_back_is_cached_as_the_provider_sent_i
     _, cached = await _cached_events_after_serving(monkeypatch, hold_back=False)
 
     assert cached == [frame.decode() for frame in _PROVIDER_FRAMES]
+
+
+@pytest.mark.asyncio
+async def test_a_fallback_stream_is_cached_after_a_stream_holding_back_a_tool_call_failed_unserved(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    cache: Final = Cache(type=LiteLLMCacheType.LOCAL, supported_call_types=["anthropic_messages"])
+    monkeypatch.setattr(litellm, "cache", cache)
+    request: Final = {**_REQUEST, "stream": True}
+    logging_obj: Final = _logging()
+    logging_obj.llm_caching_handler = LLMCachingHandler(
+        original_function=anthropic_messages, request_kwargs=dict(request), start_time=datetime.datetime.now()
+    )
+    provider_events: Final = [frame.decode() for frame in _PROVIDER_FRAMES]
+
+    stream_writer(logging_obj, _stream_over(logging_obj, hold_back=True))
+    fallback: Final = stream_writer(logging_obj, _stream_over(logging_obj, hold_back=False))
+    assert isinstance(fallback, AnthropicMessagesStreamCacheWriter)
+    assert [frame async for frame in fallback], "the fallback's stream served nothing"
+    await store_stream(cache, {CACHED_STREAM_EVENTS_KEY: provider_events}, **request, litellm_logging_obj=logging_obj)
+    await asyncio.gather(*_PENDING_CACHE_WRITES)
+
+    cached: Final = await cache.async_get_cache(**request)
+    assert isinstance(cached, dict), "the fallback's stream was served but never stored"
+    assert list(cached[CACHED_STREAM_EVENTS_KEY]) == provider_events

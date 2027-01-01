@@ -6,16 +6,20 @@ litellm.acompletion() for transparent server-side web search execution.
 """
 
 import asyncio
+import base64
+import binascii
 import datetime
 import json
+import struct
 import threading
-from collections.abc import Mapping
+from collections.abc import AsyncIterator, Mapping
 from typing import Final, Literal
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import httpx
 import pytest
 import respx
+from fastapi import HTTPException
 
 import litellm
 from litellm.caching.dual_cache import DualCache
@@ -789,6 +793,83 @@ def _bedrock_replies(
     return [reply(stop_reason, block) for stop_reason, block in content_of_each_turn]
 
 
+def _bedrock_event_frame(event_type: str, payload: Mapping[str, object]) -> bytes:
+    def header(name: str, value: str) -> bytes:
+        return bytes([len(name)]) + name.encode() + bytes([7]) + struct.pack(">H", len(value)) + value.encode()
+
+    body: Final = json.dumps(payload).encode()
+    headers: Final = b"".join(
+        header(name, value)
+        for name, value in (
+            (":event-type", event_type),
+            (":content-type", "application/json"),
+            (":message-type", "event"),
+        )
+    )
+    prelude: Final = struct.pack(">II", 16 + len(headers) + len(body), len(headers))
+    frame: Final = prelude + struct.pack(">I", binascii.crc32(prelude)) + headers + body
+    return frame + struct.pack(">I", binascii.crc32(frame))
+
+
+def _streamed_turn(stop_reason: str, answer: str | None, converse: bool) -> tuple[bytes, ...]:
+    query: Final = json.dumps({"query": "latest ai news"})
+    if converse:
+        start: Final = {"toolUse": {"toolUseId": "tool_1", "name": SEARCH_TOOL_NAME}} if answer is None else {}
+        delta: Final = {"toolUse": {"input": query}} if answer is None else {"text": answer}
+        return tuple(
+            _bedrock_event_frame(event_type, payload)
+            for event_type, payload in (
+                ("messageStart", {"role": "assistant"}),
+                ("contentBlockStart", {"contentBlockIndex": 0, "start": start}),
+                ("contentBlockDelta", {"contentBlockIndex": 0, "delta": delta}),
+                ("contentBlockStop", {"contentBlockIndex": 0}),
+                ("messageStop", {"stopReason": stop_reason}),
+                (
+                    "metadata",
+                    {
+                        "usage": {"inputTokens": 5, "outputTokens": 5, "totalTokens": 10},
+                        "metrics": {"latencyMs": 1},
+                    },
+                ),
+            )
+        )
+    block: Final = (
+        {"type": "tool_use", "id": "tool_1", "name": SEARCH_TOOL_NAME, "input": {}}
+        if answer is None
+        else {"type": "text", "text": ""}
+    )
+    block_delta: Final = (
+        {"type": "input_json_delta", "partial_json": query}
+        if answer is None
+        else {"type": "text_delta", "text": answer}
+    )
+    message: Final = {"id": "msg_1", "type": "message", "role": "assistant", "model": "claude-haiku-4-5", "content": []}
+    return tuple(
+        _bedrock_event_frame("chunk", {"bytes": base64.b64encode(json.dumps(event).encode()).decode()})
+        for event in (
+            {"type": "message_start", "message": {**message, "usage": {"input_tokens": 5, "output_tokens": 0}}},
+            {"type": "content_block_start", "index": 0, "content_block": block},
+            {"type": "content_block_delta", "index": 0, "delta": block_delta},
+            {"type": "content_block_stop", "index": 0},
+            {"type": "message_delta", "delta": {"stop_reason": stop_reason}, "usage": {"output_tokens": 5}},
+            {"type": "message_stop"},
+        )
+    )
+
+
+def _claude_streaming_on_bedrock(respx_mock: respx.MockRouter, model: str) -> respx.Route:
+    converse: Final = "/converse/" in model
+    return respx_mock.post(
+        url__regex=r"^https://bedrock-runtime\.us-east-1\.amazonaws\.com/model/.*"
+        r"(/converse-stream|/invoke-with-response-stream)$"
+    ).mock(
+        side_effect=[
+            httpx.Response(200, content=b"".join(_streamed_turn(stop_reason, answer, converse)))
+            for stop_reason, answer in (("tool_use", None), ("end_turn", FINAL_ANSWER))
+        ]
+    )
+
+
 def _claude_on_bedrock(respx_mock: respx.MockRouter, model: str, searches: bool = True) -> respx.Route:
     converse: Final = "/converse/" in model
     search_input: Final = {"name": SEARCH_TOOL_NAME, "input": {"query": "latest ai news"}}
@@ -899,7 +980,7 @@ async def test_bedrock_claude_chat_streams_the_answer_to_the_search_web_search_o
     bedrock_search_interception: respx.Route,
     respx_mock: respx.MockRouter,
 ):
-    claude: Final = _claude_on_bedrock(respx_mock, model)
+    claude: Final = _claude_streaming_on_bedrock(respx_mock, model)
 
     stream: Final = await litellm.acompletion(
         model=model,
@@ -914,6 +995,124 @@ async def test_bedrock_claude_chat_streams_the_answer_to_the_search_web_search_o
     assert streamed_text == FINAL_ANSWER
     assert [_bedrock_tools_and_choice(body) for body in request_bodies(claude)] == [([SEARCH_TOOL_NAME], None)] * 2
     assert bedrock_search_interception.call_count == 1
+
+
+class _OutcomeRecorder(CustomLogger):
+    def __init__(self) -> None:
+        super().__init__()
+        self.logged: Final[list[tuple[str, int, float]]] = []  # mutable-ok: collects logged chat calls
+
+    def _record(self, kwargs: Mapping[str, object]) -> None:
+        payload: Final = kwargs.get("standard_logging_object")
+        if kwargs.get("call_type") == "acompletion" and isinstance(payload, Mapping):
+            self.logged.append((payload["status"], payload["total_tokens"], payload["response_cost"]))
+
+    async def async_log_success_event(self, kwargs, response_obj, start_time, end_time) -> None:
+        self._record(kwargs)
+
+    async def async_log_failure_event(self, kwargs, response_obj, start_time, end_time) -> None:
+        self._record(kwargs)
+
+
+@pytest.fixture
+def outcome_recorder(monkeypatch: pytest.MonkeyPatch, bedrock_search_interception: respx.Route) -> _OutcomeRecorder:
+    recorder: Final = _OutcomeRecorder()
+    monkeypatch.setattr(litellm, "callbacks", [*litellm.callbacks, recorder])
+    return recorder
+
+
+async def _settled(recorder: _OutcomeRecorder) -> list[tuple[str, int, float]]:
+    for _ in range(100):
+        await GLOBAL_LOGGING_WORKER.flush()
+        if recorder.logged:
+            break
+        await asyncio.sleep(0.05)
+    await asyncio.sleep(0.1)
+    return recorder.logged
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("model", [_CONVERSE_CLAUDE, _INVOKE_CLAUDE], ids=["converse", "invoke"])
+@pytest.mark.parametrize("stream", [False, True], ids=["not streamed", "streamed"])
+async def test_a_web_search_options_request_bills_the_call_that_asked_for_the_search_and_the_one_that_answered(
+    model: str, stream: bool, outcome_recorder: _OutcomeRecorder, respx_mock: respx.MockRouter
+):
+    claude: Final = (_claude_streaming_on_bedrock if stream else _claude_on_bedrock)(respx_mock, model)
+    response: Final = await litellm.acompletion(
+        model=model,
+        messages=NEWS_QUESTION,
+        aws_region_name="us-east-1",
+        web_search_options={},
+        drop_params=True,
+        stream=stream,
+    )
+    if stream:
+        assert [chunk async for chunk in response]
+    prices: Final = litellm.get_model_info(model)
+    one_call: Final = 5 * prices["input_cost_per_token"] + 5 * prices["output_cost_per_token"]
+
+    assert await _settled(outcome_recorder) == [("success", 20, pytest.approx(2 * one_call))]
+    assert claude.call_count == 2
+
+
+@pytest.mark.asyncio
+async def test_a_streamed_web_search_options_request_bills_the_usage_the_provider_reports_when_the_caller_asks_for_none(
+    outcome_recorder: _OutcomeRecorder, respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch
+):
+    monkeypatch.setattr(
+        litellm, "callbacks", [WebSearchInterceptionLogger(enabled_providers=["groq"]), outcome_recorder]
+    )
+    chunk: Final = {"id": "chatcmpl-1", "object": "chat.completion.chunk", "created": 0, "model": "qwen3.8-27b"}
+    events: Final = (
+        {**chunk, "choices": [{"index": 0, "delta": {"role": "assistant", "content": FINAL_ANSWER}}]},
+        {**chunk, "choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}]},
+        {**chunk, "choices": [], "usage": {"prompt_tokens": 700, "completion_tokens": 50, "total_tokens": 750}},
+    )
+    provider: Final = respx_mock.post("https://api.groq.com/openai/v1/chat/completions").mock(
+        return_value=httpx.Response(
+            200,
+            headers={"content-type": "text/event-stream"},
+            content="".join(f"data: {json.dumps(event)}\n\n" for event in events) + "data: [DONE]\n\n",
+        )
+    )
+
+    response: Final = await litellm.acompletion(
+        model="groq/qwen/qwen3.8-27b",
+        messages=NEWS_QUESTION,
+        api_key="fake",
+        web_search_options={},
+        stream=True,
+    )
+
+    assert "".join([chunk.choices[0].delta.content or "" async for chunk in response]) == FINAL_ANSWER
+    assert [(status, tokens) for status, tokens, _ in await _settled(outcome_recorder)] == [("success", 750)]
+    body: Final = request_bodies(provider)[0]
+    assert (body["stream"], body["stream_options"]) == (True, {"include_usage": True})
+
+
+@pytest.mark.asyncio
+async def test_a_provider_stream_that_goes_silent_during_a_search_request_times_out_and_logs_one_failure(
+    outcome_recorder: _OutcomeRecorder, respx_mock: respx.MockRouter
+):
+    async def silent_after_the_first_words() -> AsyncIterator[bytes]:
+        for frame in _streamed_turn("end_turn", FINAL_ANSWER, converse=True)[:3]:
+            yield frame
+        raise httpx.ReadTimeout("no bytes within the timeout")
+
+    respx_mock.post(url__regex=r"^https://bedrock-runtime\.us-east-1\.amazonaws\.com/model/").mock(
+        return_value=httpx.Response(200, content=silent_after_the_first_words())
+    )
+
+    with pytest.raises(litellm.Timeout):
+        await litellm.acompletion(
+            model=_CONVERSE_CLAUDE,
+            messages=NEWS_QUESTION,
+            aws_region_name="us-east-1",
+            web_search_options={},
+            stream=True,
+        )
+
+    assert [status for status, _, _ in await _settled(outcome_recorder)] == ["failure"]
 
 
 @pytest.mark.asyncio
@@ -1230,6 +1429,83 @@ async def test_drop_params_web_search_options_search_only_for_a_key_allowed_the_
     assert response.choices[0].message.content == FINAL_ANSWER
     assert (SEARCH_TOOL_NAME in claude.calls[0].request.content.decode()) is searches
     assert (claude.call_count, perplexity_search.call_count) == ((2, 1) if searches else (1, 0))
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("response_format", "offered"),
+    [
+        ({"type": "json_object"}, []),
+        ({"type": "json_schema", "json_schema": {"name": "answer", "schema": {"type": "object"}}}, []),
+        ({"type": "text"}, [SEARCH_TOOL_NAME]),
+    ],
+    ids=["json_object", "json_schema", "text"],
+)
+async def test_drop_params_web_search_options_add_no_search_to_a_groq_request_for_json(
+    response_format: dict[str, object],
+    offered: list[str],
+    bedrock_search_interception: respx.Route,
+    respx_mock: respx.MockRouter,
+    monkeypatch: pytest.MonkeyPatch,
+):
+    monkeypatch.setattr(litellm, "callbacks", [WebSearchInterceptionLogger(enabled_providers=["groq"])])
+    provider: Final = respx_mock.post("https://api.groq.com/openai/v1/chat/completions").mock(
+        return_value=httpx.Response(
+            200,
+            json={
+                "id": "chatcmpl-1",
+                "object": "chat.completion",
+                "created": 0,
+                "model": "qwen3.8-27b",
+                "choices": [
+                    {"index": 0, "message": {"role": "assistant", "content": FINAL_ANSWER}, "finish_reason": "stop"}
+                ],
+            },
+        )
+    )
+
+    response: Final = await litellm.acompletion(
+        model="groq/qwen/qwen3.8-27b",
+        messages=NEWS_QUESTION,
+        api_key="fake",
+        web_search_options={},
+        drop_params=True,
+        response_format=response_format,
+    )
+
+    assert response.choices[0].message.content == FINAL_ANSWER
+    assert [offered_tool_names(body) for body in request_bodies(provider)] == [offered]
+
+
+@pytest.mark.asyncio
+async def test_drop_params_web_search_options_answer_without_a_search_for_a_team_the_database_does_not_hold(
+    monkeypatch: pytest.MonkeyPatch, bedrock_search_interception: respx.Route, respx_mock: respx.MockRouter
+):
+    from litellm.proxy import proxy_server
+
+    async def team_not_found(**_: object) -> None:
+        raise HTTPException(status_code=404, detail={"error": "Team doesn't exist in db. Team=team-in-our-idp"})
+
+    router: Final = MagicMock()
+    router.settings.return_value = RouterSettings(
+        search_tools=[{"search_tool_name": "router-search", "litellm_params": {"search_provider": "perplexity"}}]
+    )
+    monkeypatch.setattr(proxy_server, "llm_router", router)
+    monkeypatch.setattr("litellm.proxy.auth.auth_checks.get_team_object", team_not_found)
+    claude: Final = _claude_on_bedrock(respx_mock, _CONVERSE_CLAUDE, searches=False)
+
+    response: Final = await litellm.acompletion(
+        model=_CONVERSE_CLAUDE,
+        messages=NEWS_QUESTION,
+        aws_region_name="us-east-1",
+        web_search_options={},
+        drop_params=True,
+        metadata={"user_api_key_auth": UserAPIKeyAuth(team_id="team-in-our-idp")},
+    )
+
+    assert response.choices[0].message.content == FINAL_ANSWER
+    assert SEARCH_TOOL_NAME not in claude.calls[0].request.content.decode()
+    assert (claude.call_count, bedrock_search_interception.call_count) == (1, 0)
 
 
 @pytest.mark.asyncio

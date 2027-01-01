@@ -2647,6 +2647,7 @@ async def resolve_and_validate_end_user_id(
     if cached == "invalid":
         return raw_end_user_id if has_default_budget else None
 
+    lease: Final = await user_api_key_cache.lease(cache_key)
     is_valid: Final = await _end_user_id_exists_in_db(
         end_user_id=raw_end_user_id,
         prisma_client=prisma_client,
@@ -2656,11 +2657,12 @@ async def resolve_and_validate_end_user_id(
         route=route,
     )
 
-    await user_api_key_cache.async_set_cache(
-        key=cache_key,
-        value="valid" if is_valid else "invalid",
-        ttl=(_END_USER_VALIDATION_POSITIVE_TTL if is_valid else _END_USER_VALIDATION_NEGATIVE_TTL),
-    )
+    if not await user_api_key_cache.async_set_leased(
+        lease,
+        "valid" if is_valid else "invalid",
+        _END_USER_VALIDATION_POSITIVE_TTL if is_valid else _END_USER_VALIDATION_NEGATIVE_TTL,
+    ):
+        verbose_proxy_logger.debug("End user validation answer was evicted during its read, so it is not remembered")
 
     return raw_end_user_id if is_valid or has_default_budget else None
 

@@ -244,7 +244,8 @@ def stream_writer(logger: Logging, stream: object) -> object:
     """The stream as Python's caching handler hands a cache miss back. Rust stores the provider's stream itself,
     so the writer never persists it again. A stream that holds back a server-fulfilled tool call sends the caller
     the follow-up answer instead, so the writer stores what was sent and Rust's write of the provider's stream,
-    which still carries the internal tool call, is dropped."""
+    which still carries the internal tool call, is dropped. A fallback reuses the logger, so the last stream
+    wrapped decides which of the two writes is kept."""
     from litellm.caching.caching_handler import LLMCachingHandler
     from litellm.llms.anthropic.messages.native.response_cache import AnthropicMessagesStreamCacheWriter
 
@@ -260,6 +261,7 @@ def stream_writer(logger: Logging, stream: object) -> object:
     if getattr(getattr(stream, "completion_stream", None), "holds_back_server_fulfilled_tools", False) is True:
         _STORED_AS_DELIVERED.add(logger)
     else:
+        _STORED_AS_DELIVERED.discard(logger)
         wrapped.persisted = True
     return wrapped
 
