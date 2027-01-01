@@ -1,7 +1,7 @@
 import base64
 import json
-from collections.abc import Mapping
-from io import BytesIO
+from collections.abc import Callable, Mapping
+from io import BufferedReader, BytesIO
 from typing import Final
 
 import httpx
@@ -159,6 +159,18 @@ def _flux2_reference_request(image: object) -> dict[str, object]:
 
 def test_flux2_image_edit_reads_a_file_like_reference_image():
     assert _flux2_reference_request(BytesIO(b"png-bytes"))["input_image"] == base64.b64encode(b"png-bytes").decode()
+
+
+@pytest.mark.parametrize("wrap", [BytesIO, lambda content: BufferedReader(BytesIO(content))])
+def test_flux2_image_edit_sends_the_whole_image_after_an_earlier_attempt_read_it(
+    wrap: Callable[[bytes], BytesIO | BufferedReader],
+) -> None:
+    image: Final = wrap(b"png-bytes")
+    image.read()
+
+    sent: Final = tuple(_flux2_reference_request([image])["input_image"] for _ in range(2))
+
+    assert sent == (base64.b64encode(b"png-bytes").decode(),) * 2
 
 
 def test_flux2_image_edit_rejects_a_reference_image_it_cannot_read():

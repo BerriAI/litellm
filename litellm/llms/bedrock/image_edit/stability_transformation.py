@@ -29,6 +29,7 @@ import httpx
 from httpx._types import RequestFiles
 from pydantic import TypeAdapter
 
+from litellm.images.utils import read_upload_from_start
 from litellm.litellm_core_utils.core_helpers import decoded_json_object, has_attributes, iter_items, json_contains
 from litellm.llms.base_llm.image_edit.transformation import BaseImageEditConfig
 from litellm.llms.bedrock.common_utils import BedrockError
@@ -213,7 +214,7 @@ class BedrockStabilityImageEditConfig(BaseImageEditConfig):
             image_b64: str
             if has_attributes(image, _BinaryReadable, "read") and callable(getattr(image, "read", None)):
                 # File-like object (e.g., BufferedReader from open())
-                image_bytes: Final = image.read()
+                image_bytes: Final = read_upload_from_start(image)
                 image_b64 = base64.b64encode(image_bytes).decode("utf-8")
             elif isinstance(image, bytes):
                 # Raw bytes
@@ -245,8 +246,8 @@ class BedrockStabilityImageEditConfig(BaseImageEditConfig):
                 if isinstance(value, list) and len(value) > 0:
                     file_value = value[0]
 
-                if hasattr(file_value, "read") and callable(getattr(file_value, "read", None)):
-                    file_bytes = file_value.read()
+                if has_attributes(file_value, _BinaryReadable, "read") and callable(getattr(file_value, "read", None)):
+                    file_bytes = read_upload_from_start(file_value)
                 elif isinstance(file_value, bytes):
                     file_bytes = file_value
                 elif isinstance(file_value, str):

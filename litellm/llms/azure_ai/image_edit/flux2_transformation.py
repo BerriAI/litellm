@@ -1,12 +1,12 @@
 import base64
 from collections.abc import Mapping, Sequence
-from io import BufferedReader
 from types import MappingProxyType
 from typing import Final, Protocol
 
 from httpx._types import RequestFiles
 
 import litellm
+from litellm.images.utils import read_upload_from_start
 from litellm.litellm_core_utils.core_helpers import has_attributes
 from litellm.llms.azure_ai.common_utils import (
     AzureFoundryModelInfo,
@@ -134,13 +134,10 @@ class AzureFoundryFlux2ImageEditConfig(OpenAIImageEditConfig):
 
     def _convert_image_to_base64(self, image: object, model: str) -> str:
         """Convert image file to base64 string"""
-        if isinstance(image, BufferedReader):
-            image_bytes = image.read()
-            image.seek(0)  # Reset file pointer for potential reuse
-        elif isinstance(image, bytes):
+        if isinstance(image, bytes):
             image_bytes = image
         elif has_attributes(image, _BinaryReadable, "read"):
-            image_bytes = image.read()
+            image_bytes = read_upload_from_start(image)
         else:
             raise self._bad_request(f"Unsupported image type: {type(image)}", model)
 
