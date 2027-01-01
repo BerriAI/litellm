@@ -22,6 +22,7 @@ from pydantic import ConfigDict, TypeAdapter
 import litellm
 from litellm._internal_context import internal_sub_call
 from litellm.cost.vector_store_search.calculator import vector_store_search_cost
+from litellm.litellm_core_utils.asyncify import run_async_function
 from litellm.litellm_core_utils.core_helpers import require_attributes
 from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLoggingObj
 from litellm.rag.ingestion.base_ingestion import BaseRAGIngestion
@@ -433,16 +434,15 @@ def query(
                 **kwargs,
             )
         else:
-            return asyncio.get_event_loop().run_until_complete(
-                _execute_query_pipeline(
-                    model=model,
-                    messages=messages,
-                    retrieval_config=retrieval_config,
-                    rerank=rerank,
-                    stream=stream,
-                    vector_store_params=vector_store_params,
-                    **kwargs,
-                )
+            return run_async_function(
+                _execute_query_pipeline,
+                model=model,
+                messages=messages,
+                retrieval_config=retrieval_config,
+                rerank=rerank,
+                stream=stream,
+                vector_store_params=vector_store_params,
+                **kwargs,
             )
     except Exception as e:
         raise litellm.exception_type(
@@ -511,14 +511,13 @@ def ingest(
                 router=router,
             )
         else:
-            return asyncio.get_event_loop().run_until_complete(
-                _execute_ingest_pipeline(
-                    ingest_options=ingest_options,
-                    file_data=file_data,
-                    file_url=file_url,
-                    file_id=file_id,
-                    router=router,
-                )
+            return run_async_function(
+                _execute_ingest_pipeline,
+                ingest_options=ingest_options,
+                file_data=file_data,
+                file_url=file_url,
+                file_id=file_id,
+                router=router,
             )
     except Exception as e:
         raise litellm.exception_type(
