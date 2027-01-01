@@ -516,16 +516,16 @@ class _PROXY_MaxParallelRequestsHandler(CustomLogger):
         if global_max_parallel_requests is not None:
             # get value from cache
             _key: Final = "global_max_parallel_requests"
-            current_global_requests = _CACHED_REQUEST_COUNT.validate_python(
-                await self.internal_usage_cache.async_get_cache(
-                    key=_key,
-                    local_only=True,
-                    litellm_parent_otel_span=user_api_key_dict.parent_otel_span,
+            current_global_requests: Final = (
+                _CACHED_REQUEST_COUNT.validate_python(
+                    await self.internal_usage_cache.async_get_cache(
+                        key=_key,
+                        local_only=True,
+                        litellm_parent_otel_span=user_api_key_dict.parent_otel_span,
+                    )
                 )
+                or 0
             )
-            # check if below limit
-            if current_global_requests is None:
-                current_global_requests = 1
             # if above -> raise error
             if current_global_requests >= global_max_parallel_requests:
                 self.raise_rate_limit_error(
@@ -857,8 +857,6 @@ class _PROXY_MaxParallelRequestsHandler(CustomLogger):
             )
             user_api_key: Final = _unless_session_key(key_metadata.get("user_api_key"), key_metadata)  # pyright: ignore[reportUnknownArgumentType]  # legacy callback kwargs are untyped
             self.print_verbose(f"user_api_key: [set={user_api_key is not None}]")
-            if user_api_key is None:
-                return
 
             ## decrement call count if call failed
             if CommonProxyErrors.max_parallel_request_limit_reached.value in str(kwargs["exception"]):
@@ -885,6 +883,9 @@ class _PROXY_MaxParallelRequestsHandler(CustomLogger):
                         local_only=True,
                         litellm_parent_otel_span=litellm_parent_otel_span,
                     )
+
+                if user_api_key is None:
+                    return
 
                 precise_minute: Final = _precise_minute(self._clock())
 

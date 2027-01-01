@@ -760,16 +760,20 @@ def is_provider_owned_metadata_call_type(call_type: str | None) -> bool:
 def logged_litellm_metadata(kwargs: Mapping[str, object], call_type: str | None, default: object = None) -> object:
     """The request's `metadata` is the provider's own field on Messages and Responses calls. Like their handlers on a
     miss, they log `litellm_metadata`, which wins every key it has, beside only the provider fields the handler logs
-    (Anthropic's `user_id`). Every other call type logs `metadata`, or `default` when it is absent."""
-    litellm_metadata: Final = as_str_mapping(kwargs.get("litellm_metadata"))
+    (Anthropic's `user_id`). Without `litellm_metadata` they log those provider fields when the call set one, since the
+    handler's log then replaces `metadata` with them, and `metadata` whole otherwise. Every other call type logs
+    `metadata`, or `default` when it is absent."""
     provider_fields: Final = _PROVIDER_METADATA_FIELDS_LOGGED_BY_CALL_TYPE.get(call_type or "")
-    if provider_fields is None or not isinstance(litellm_metadata, dict):
+    if provider_fields is None:
         return kwargs.get("metadata", default)
     metadata: Final = as_str_mapping(kwargs.get("metadata")) or {}
     provider_metadata: Final = {
         key: value for key, value in metadata.items() if key in provider_fields and value is not None
     }
-    return {**provider_metadata, **litellm_metadata}
+    litellm_metadata: Final = as_str_mapping(kwargs.get("litellm_metadata"))
+    if isinstance(litellm_metadata, dict):
+        return {**provider_metadata, **litellm_metadata}
+    return provider_metadata or kwargs.get("metadata", default)
 
 
 def max_retries_per_request_hit(kwargs: Mapping[str, object], num_retries_per_request: int | None) -> bool:

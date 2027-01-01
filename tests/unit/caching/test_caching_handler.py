@@ -719,6 +719,37 @@ async def _send_twice_to_a_provider(
     return recorder
 
 
+_RESPONSES_PROVIDER_ANSWER: Final = MappingProxyType(
+    {
+        "id": "resp_provider",
+        "object": "response",
+        "created_at": 1,
+        "status": "completed",
+        "model": "gpt-6.3-astra",
+        "output": [
+            {
+                "type": "message",
+                "id": "msg_provider",
+                "status": "completed",
+                "role": "assistant",
+                "content": [{"type": "output_text", "text": "ok", "annotations": []}],
+            }
+        ],
+        "usage": {"input_tokens": 3, "output_tokens": 1, "total_tokens": 4},
+    }
+)
+_MESSAGES_PROVIDER_ANSWER: Final = MappingProxyType(
+    {
+        "id": "msg_provider",
+        "type": "message",
+        "role": "assistant",
+        "model": "claude-sonnet-5-6",
+        "content": [{"type": "text", "text": "ok"}],
+        "stop_reason": "end_turn",
+        "stop_sequence": None,
+        "usage": {"input_tokens": 3, "output_tokens": 1},
+    }
+)
 _SENT_IN_BOTH_METADATA_BUCKETS: Final = MappingProxyType(
     {
         "metadata": {"spend_logs_metadata": {"source": "metadata"}, "user_api_key_hash": "body-key", "order": "o-1"},
@@ -732,26 +763,7 @@ async def test_a_responses_cache_hit_logs_only_the_metadata_a_provider_answered_
     monkeypatch: pytest.MonkeyPatch, copilot_response_cache: Cache, respx_mock: respx.MockRouter
 ) -> None:
     provider: Final = respx_mock.post("https://api.openai.com/v1/responses").mock(
-        return_value=httpx.Response(
-            200,
-            json={
-                "id": "resp_provider",
-                "object": "response",
-                "created_at": 1,
-                "status": "completed",
-                "model": "gpt-6.3-astra",
-                "output": [
-                    {
-                        "type": "message",
-                        "id": "msg_provider",
-                        "status": "completed",
-                        "role": "assistant",
-                        "content": [{"type": "output_text", "text": "ok", "annotations": []}],
-                    }
-                ],
-                "usage": {"input_tokens": 3, "output_tokens": 1, "total_tokens": 4},
-            },
-        )
+        return_value=httpx.Response(200, json=dict(_RESPONSES_PROVIDER_ANSWER))
     )
 
     recorder: Final = await _send_twice_to_a_provider(
@@ -775,19 +787,7 @@ async def test_a_messages_cache_hit_logs_the_user_id_and_spend_logs_metadata_a_p
     monkeypatch: pytest.MonkeyPatch, copilot_response_cache: Cache, respx_mock: respx.MockRouter
 ) -> None:
     provider: Final = respx_mock.post("https://api.anthropic.com/v1/messages").mock(
-        return_value=httpx.Response(
-            200,
-            json={
-                "id": "msg_provider",
-                "type": "message",
-                "role": "assistant",
-                "model": "claude-sonnet-5-6",
-                "content": [{"type": "text", "text": "ok"}],
-                "stop_reason": "end_turn",
-                "stop_sequence": None,
-                "usage": {"input_tokens": 3, "output_tokens": 1},
-            },
-        )
+        return_value=httpx.Response(200, json=dict(_MESSAGES_PROVIDER_ANSWER))
     )
     sent: Final = copy.deepcopy(dict(_SENT_IN_BOTH_METADATA_BUCKETS))
 
@@ -806,6 +806,73 @@ async def test_a_messages_cache_hit_logs_the_user_id_and_spend_logs_metadata_a_p
 
     assert provider.call_count == 1
     logged_by_the_miss: Final = ({"source": "litellm_metadata"}, None, {"user_id": "claude-code-user"})
+    assert recorder.logged == [(None, *logged_by_the_miss), (True, *logged_by_the_miss)], recorder.logged
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("sent_metadata", "logged_by_the_miss"),
+    [
+        pytest.param(
+            {"user_id": "claude-code-user", "spend_logs_metadata": {"source": "metadata"}},
+            (None, None, {"user_id": "claude-code-user"}),
+            id="with_a_user_id",
+        ),
+        pytest.param(
+            {"spend_logs_metadata": {"source": "metadata"}},
+            ({"source": "metadata"}, None, {}),
+            id="without_a_user_id",
+        ),
+    ],
+)
+async def test_a_messages_cache_hit_without_litellm_metadata_logs_the_metadata_its_miss_logged(
+    monkeypatch: pytest.MonkeyPatch,
+    copilot_response_cache: Cache,
+    respx_mock: respx.MockRouter,
+    sent_metadata: dict[str, object],
+    logged_by_the_miss: tuple[object, object, dict[str, object]],
+) -> None:
+    provider: Final = respx_mock.post("https://api.anthropic.com/v1/messages").mock(
+        return_value=httpx.Response(200, json=dict(_MESSAGES_PROVIDER_ANSWER))
+    )
+
+    recorder: Final = await _send_twice_to_a_provider(
+        monkeypatch,
+        lambda: python_anthropic_messages(
+            model="anthropic/claude-sonnet-5-6",
+            messages=[{"role": "user", "content": "provider answered miss"}],
+            max_tokens=16,
+            api_key="test-key",
+            caching=True,
+            metadata=copy.deepcopy(sent_metadata),
+        ),
+    )
+
+    assert provider.call_count == 1
+    assert recorder.logged == [(None, *logged_by_the_miss), (True, *logged_by_the_miss)], recorder.logged
+
+
+@pytest.mark.asyncio
+async def test_a_responses_cache_hit_without_litellm_metadata_logs_the_metadata_its_miss_logged(
+    monkeypatch: pytest.MonkeyPatch, copilot_response_cache: Cache, respx_mock: respx.MockRouter
+) -> None:
+    provider: Final = respx_mock.post("https://api.openai.com/v1/responses").mock(
+        return_value=httpx.Response(200, json=dict(_RESPONSES_PROVIDER_ANSWER))
+    )
+
+    recorder: Final = await _send_twice_to_a_provider(
+        monkeypatch,
+        lambda: aresponses(
+            model="openai/gpt-6.3-astra",
+            input="provider answered miss",
+            api_key="test-key",
+            caching=True,
+            metadata={"spend_logs_metadata": {"source": "metadata"}, "order": "o-1"},
+        ),
+    )
+
+    assert provider.call_count == 1
+    logged_by_the_miss: Final = ({"source": "metadata"}, None, {"order": "o-1"})
     assert recorder.logged == [(None, *logged_by_the_miss), (True, *logged_by_the_miss)], recorder.logged
 
 

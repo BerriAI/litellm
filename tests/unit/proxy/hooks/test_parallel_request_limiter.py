@@ -1129,14 +1129,18 @@ _PROVIDER_ANSWERS: Final = MappingProxyType(
 )
 
 
-def _proxy_stamped(bucket: str) -> dict[str, object]:
+def _proxy_stamped(
+    bucket: str, *, caller: UserAPIKeyAuth = GLOBALLY_CAPPED_CALLER, global_cap: int = GLOBAL_PARALLEL_REQUEST_CAP
+) -> dict[str, object]:
     stamped: Final = LiteLLMProxyRequestSetup.add_user_api_key_auth_to_request_metadata(
-        data={bucket: {}}, user_api_key_dict=GLOBALLY_CAPPED_CALLER, _metadata_variable_name=bucket
+        data={bucket: {}}, user_api_key_dict=caller, _metadata_variable_name=bucket
     )[bucket]
-    return {**stamped, "global_max_parallel_requests": GLOBAL_PARALLEL_REQUEST_CAP}
+    return {**stamped, "global_max_parallel_requests": global_cap}
 
 
-def _proxy_request(call_type: str) -> dict[str, object]:
+def _proxy_request(
+    call_type: str, *, caller: UserAPIKeyAuth = GLOBALLY_CAPPED_CALLER, global_cap: int = GLOBAL_PARALLEL_REQUEST_CAP
+) -> dict[str, object]:
     match call_type:
         case CallTypes.anthropic_messages.value:
             return {
@@ -1144,20 +1148,20 @@ def _proxy_request(call_type: str) -> dict[str, object]:
                 "messages": [{"role": "user", "content": "hold a global slot"}],
                 "max_tokens": 16,
                 "metadata": {"user_id": "claude-code-user"},
-                "litellm_metadata": _proxy_stamped("litellm_metadata"),
+                "litellm_metadata": _proxy_stamped("litellm_metadata", caller=caller, global_cap=global_cap),
             }
         case CallTypes.aresponses.value:
             return {
                 "model": OPENAI_MODEL,
                 "input": "hold a global slot",
                 "metadata": {"order": "o-1"},
-                "litellm_metadata": _proxy_stamped("litellm_metadata"),
+                "litellm_metadata": _proxy_stamped("litellm_metadata", caller=caller, global_cap=global_cap),
             }
         case _:
             return {
                 "model": OPENAI_MODEL,
                 "messages": [{"role": "user", "content": "hold a global slot"}],
-                "metadata": _proxy_stamped("metadata"),
+                "metadata": _proxy_stamped("metadata", caller=caller, global_cap=global_cap),
             }
 
 
@@ -1178,17 +1182,22 @@ async def _logged() -> None:
     await GLOBAL_LOGGING_WORKER.flush()
 
 
-async def _admits_a_chat_call(handler: PROXY_MaxParallelRequestsHandler) -> bool:
+async def _admits(
+    handler: PROXY_MaxParallelRequestsHandler, caller: UserAPIKeyAuth, call_type: str, request: dict[str, object]
+) -> bool:
     try:
         await handler.async_pre_call_hook(
-            user_api_key_dict=GLOBALLY_CAPPED_CALLER,
-            cache=DualCache(),
-            data=_proxy_request(CallTypes.acompletion.value),
-            call_type=CallTypes.acompletion.value,
+            user_api_key_dict=caller, cache=DualCache(), data=request, call_type=call_type
         )
     except ProxyRateLimitError:
         return False
     return True
+
+
+async def _admits_a_chat_call(handler: PROXY_MaxParallelRequestsHandler) -> bool:
+    return await _admits(
+        handler, GLOBALLY_CAPPED_CALLER, CallTypes.acompletion.value, _proxy_request(CallTypes.acompletion.value)
+    )
 
 
 async def _room_under_the_global_cap(handler: PROXY_MaxParallelRequestsHandler) -> int:
@@ -1298,3 +1307,56 @@ async def test_a_responses_websocket_holds_a_global_slot_until_it_closes(monkeyp
 
     assert room_while_open == GLOBAL_PARALLEL_REQUEST_CAP - 1
     assert await _room_under_the_global_cap(handler) == GLOBAL_PARALLEL_REQUEST_CAP
+
+
+@pytest.mark.parametrize(
+    "call_type",
+    [CallTypes.anthropic_messages.value, CallTypes.aresponses.value, CallTypes.acompletion.value],
+)
+@pytest.mark.asyncio
+async def test_a_global_cap_of_one_admits_one_call_at_a_time_from_startup(
+    logging_limiter: PROXY_MaxParallelRequestsHandler, respx_mock: respx.MockRouter, call_type: str
+) -> None:
+    respx_mock.post(_PROVIDER_ROUTES[call_type]).mock(
+        return_value=httpx.Response(200, json=_PROVIDER_ANSWERS[call_type])
+    )
+    first: Final = _proxy_request(call_type, global_cap=1)
+    while_first_in_flight: Final = (
+        await _admits(logging_limiter, GLOBALLY_CAPPED_CALLER, call_type, first),
+        await _admits(logging_limiter, GLOBALLY_CAPPED_CALLER, call_type, _proxy_request(call_type, global_cap=1)),
+    )
+
+    await _finish(call_type, first)
+    await _logged()
+
+    assert while_first_in_flight == (True, False)
+    assert await _admits(logging_limiter, GLOBALLY_CAPPED_CALLER, call_type, _proxy_request(call_type, global_cap=1))
+
+
+@pytest.mark.parametrize("sign_in", ["jwt", "custom_auth", "trusted_header"])
+@pytest.mark.parametrize(
+    "call_type",
+    [CallTypes.anthropic_messages.value, CallTypes.aresponses.value, CallTypes.acompletion.value],
+)
+@pytest.mark.asyncio
+async def test_a_call_the_provider_rejects_gives_back_its_global_slot_when_the_caller_has_no_api_key(
+    logging_limiter: PROXY_MaxParallelRequestsHandler, respx_mock: respx.MockRouter, call_type: str, sign_in: str
+) -> None:
+    respx_mock.post(_PROVIDER_ROUTES[call_type]).mock(
+        return_value=httpx.Response(
+            400, json={"error": {"message": "rejected by the provider", "type": "invalid_request_error"}}
+        )
+    )
+    caller: Final = _callers(None)[sign_in]
+    rejected: Final = _proxy_request(call_type, caller=caller, global_cap=1)
+    while_rejected_in_flight: Final = (
+        await _admits(logging_limiter, caller, call_type, rejected),
+        await _admits(logging_limiter, caller, call_type, _proxy_request(call_type, caller=caller, global_cap=1)),
+    )
+
+    with pytest.raises(litellm.BadRequestError):
+        await _finish(call_type, rejected)
+    await _logged()
+
+    assert while_rejected_in_flight == (True, False)
+    assert await _admits(logging_limiter, caller, call_type, _proxy_request(call_type, caller=caller, global_cap=1))
