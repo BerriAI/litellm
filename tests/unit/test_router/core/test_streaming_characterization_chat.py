@@ -42,7 +42,9 @@ from tests.unit.test_router.core.streaming_helpers import (
     collect_texts,
     collect_texts_sync,
     drain_into,
+    finish_chunk,
     request_logging,
+    role_chunk,
 )
 
 MakeCore = Callable[..., RouterCore]
@@ -565,6 +567,33 @@ async def test_a_stream_filtered_before_content_reports_the_deployment_that_answ
     assert await collect_texts(stream) == "B"
     assert model_id(stream) == "b"
     assert headers(stream)["x-litellm-attempted-fallbacks"] == 1
+
+
+async def test_a_stream_filtered_before_content_is_read_to_its_end_before_the_fallback_answers(
+    make_core: MakeCore, host: ScriptedHost
+) -> None:
+    read_to_the_end: list[bool] = []
+
+    def filtered_with_trailing_usage(**_request: object) -> CustomStreamWrapper:  # kwargs-ok: the host's request
+        async def chunks() -> AsyncIterator[object]:
+            yield role_chunk()
+            yield finish_chunk("content_filter")
+            yield finish_chunk("content_filter", usage={"prompt_tokens": 4, "completion_tokens": 0, "total_tokens": 4})
+            read_to_the_end.append(True)
+
+        return CustomStreamWrapper(
+            completion_stream=chunks(),
+            model="a",
+            custom_llm_provider="openai",
+            logging_obj=request_logging("a"),
+        )
+
+    host.answer("openai/a", filtered_with_trailing_usage)
+    host.answer("openai/b", chat_stream("B"))
+    stream: Final = await open_stream(build(make_core, fallbacks=None, content_policy_fallbacks=[{"a": ["b"]}]))
+
+    assert await collect_texts(stream) == "B"
+    assert read_to_the_end == [True]
 
 
 async def test_a_stream_filtered_after_content_keeps_its_text_and_does_not_fall_back(
