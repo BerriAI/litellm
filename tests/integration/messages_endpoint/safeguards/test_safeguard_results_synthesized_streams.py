@@ -270,6 +270,34 @@ def test_intercepted_refusal_stream_with_a_content_policy_fallback_delivers_the_
     assert targets(synthesizing, request_nonce) == (PRIMARY_TARGET,)
 
 
+def test_intercepted_refusal_stream_with_response_caching_delivers_the_refusal_without_falling_back(
+    synthesizing: Rig,
+) -> None:
+    request_nonce: Final = nonce()
+    identity: Final = tool_id(request_nonce)
+    synthesizing.register(
+        request_nonce,
+        by_target(
+            {
+                PRIMARY_TARGET: claude_backend(refusal(identity), refusal_fields()),
+                FALLBACK_TARGET: claude_backend(answer(f"{identity}f", f"fallback answer {request_nonce}"), {}),
+            }
+        ),
+    )
+    cacheable: Final = auto_mode_body(
+        PRIMARY_MODEL, request_nonce, tools=[dict(WEB_SEARCH_TOOL)], prompt="search the web for"
+    )
+    status, raw = synthesizing.stream(cacheable)
+    assert status == 200, raw
+    assert message_delta(raw) == {
+        "stop_reason": "refusal",
+        "stop_sequence": None,
+        "stop_details": dict(REFUSAL_STOP_DETAILS),
+        "safeguard_results": list(available({})),
+    }, raw
+    assert targets(synthesizing, request_nonce) == (PRIMARY_TARGET,)
+
+
 def test_tool_permission_rewrite_keeps_only_the_delivered_tool_verdict_with_its_explanation(synthesizing: Rig) -> None:
     request_nonce: Final = nonce()
     denied: Final = tool_id(request_nonce)

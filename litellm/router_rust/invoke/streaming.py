@@ -2260,8 +2260,7 @@ def _anthropic_stream_error_is_gateway_verdict(chunk: object) -> bool:
 def _holds_back_server_fulfilled_tools(source_iterator: object) -> bool:
     """Whether the stream runs tools LiteLLM fulfils itself (web search interception), so a refusal is delivered
     as is: a fallback would rerun the tools the loop already ran."""
-    stream: Final = getattr(source_iterator, "completion_stream", source_iterator)
-    return getattr(stream, "holds_back_server_fulfilled_tools", False) is True
+    return getattr(source_iterator, "holds_back_server_fulfilled_tools", False) is True
 
 
 def _anthropic_stream_should_decline_fallback(has_generated_content: bool, error: MidStreamFallbackError) -> bool:
