@@ -458,16 +458,17 @@ async def test_messages_fields_left_out_of_a_failed_responses_call_reach_its_cha
         api_key="<API_KEY>",
         num_retries=0,
         fallbacks=[{"model": "hosted_vllm/qwen", "api_base": "https://vllm.example.com/v1"}],
-        top_k=5,
-        cache_control={"type": "ephemeral"},
+        **_MESSAGES_FIELDS_WITHOUT_RESPONSES_EQUIVALENT,
     )
 
     fallback_body: Final = json.loads(fallback_route.calls.last.request.content)
-    assert {field: fallback_body.get(field) for field in ("model", "top_k", "cache_control")} == {
+    assert {field: fallback_body.get(field) for field in ("model", *_MESSAGES_FIELDS_WITHOUT_RESPONSES_EQUIVALENT)} == {
         "model": "qwen",
         "top_k": 5,
         "cache_control": {"type": "ephemeral"},
-    }
+        "speed": None,
+        "server_timeout_minutes": None,
+    }, "only top_k and cache_control go back, a Claude fallback answers 400 to the other two"
 
 
 @respx.mock
