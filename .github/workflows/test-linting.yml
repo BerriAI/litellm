@@ -645,6 +645,9 @@ jobs:
           pytest -q --noconftest -p no:cacheprovider -c /dev/null tests/code_coverage_tests/test_check_no_publicly_known_master_key.py
           pytest -q --noconftest -p no:cacheprovider -c /dev/null tests/code_coverage_tests/test_check_example_pii.py
           python ./tests/code_coverage_tests/check_unbounded_in_lists.py
+          python ./tests/code_coverage_tests/check_unbounded_reads.py
+          pytest -q --noconftest -p no:cacheprovider -c /dev/null tests/code_coverage_tests/test_check_unbounded_reads.py
+          pytest -q --noconftest -p no:cacheprovider -c /dev/null tests/code_coverage_tests/test_sql_work_budget.py
           python ./tests/code_coverage_tests/memory_test.py
           python ./tests/documentation_tests/test_env_keys.py
           uv tool run --from 'semgrep==1.157.0' semgrep scan --config .github/semgrep/rules --exclude docs/my-website . --error
