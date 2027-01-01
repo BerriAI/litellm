@@ -527,7 +527,7 @@ class LakeraAIGuardrail(CustomGuardrail):
             if status == "success":
                 copy_lakera_response_dict: Final = dict(copy.deepcopy(lakera_response)) if lakera_response else {}
                 # payload contains PII, we don't want to log it
-                copy_lakera_response_dict.pop("payload")
+                copy_lakera_response_dict.pop("payload", None)
                 guardrail_json_response = copy_lakera_response_dict
             else:
                 guardrail_json_response = exception_str

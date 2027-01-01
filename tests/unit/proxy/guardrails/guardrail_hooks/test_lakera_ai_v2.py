@@ -2497,6 +2497,29 @@ async def test_call_v2_guard_returns_the_lakera_verdict_and_logs_it_without_the_
 
 
 @pytest.mark.asyncio
+async def test_call_v2_guard_succeeds_when_lakera_response_omits_payload() -> None:
+    guardrail: Final = LakeraAIGuardrail(
+        api_key="<API_KEY>", guardrail_name="lakera-guard", on_flagged="block", payload=False
+    )
+    verdict: Final[dict[str, object]] = {"flagged": False, "breakdown": []}
+    client: Final = _RecordingLakeraClient(verdict)
+    guardrail.async_handler = client
+    request_data: Final[dict[str, object]] = {"metadata": {}}
+
+    response, masked_entity_count = await guardrail.call_v2_guard(
+        messages=[{"role": "user", "content": "hello"}],
+        request_data=request_data,
+        event_type="pre_call",
+    )
+
+    assert (response, masked_entity_count) == (verdict, {})
+    assert client.posts[0]["json"]["payload"] is False
+    logged: Final = request_data["metadata"]["standard_logging_guardrail_information"][0]
+    assert logged["guardrail_status"] == "success"
+    assert logged["guardrail_response"] == verdict
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize(
     ("lakera_status", "expected_status"),
     [
