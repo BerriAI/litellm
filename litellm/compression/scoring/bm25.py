@@ -6,8 +6,10 @@ No external dependencies — uses only stdlib.
 
 import math
 import re
+from bisect import bisect_left
 from collections import Counter
 from collections.abc import Mapping, Sequence
+from itertools import takewhile
 from typing import Final
 
 
@@ -81,18 +83,24 @@ def bm25_score_messages(
         # Standard BM25 IDF: log((N - df + 0.5) / (df + 0.5) + 1)
         idf[term] = math.log((n - term_df + 0.5) / (term_df + 0.5) + 1.0)
 
-    # Build a prefix-expansion map per document: for each query term, find all
-    # document tokens that start with that term (min 4 chars match).  This lets
-    # "cook" match "cooking" and "auth" match "authentication" without a full
-    # stemmer dependency.
-    def _expand_tf(query_term: str, tf_counts: Counter[str]) -> int:
+    # A query term with no exact match in a document also counts the document's tokens that start with it (min 4
+    # chars), so "cook" matches "cooking" and "auth" matches "authentication" without a stemmer dependency. A pasted
+    # log as the query has thousands of distinct terms, so each is looked up once per document, in a sorted
+    # vocabulary rather than by a scan of it.
+    query_term_counts: Final = Counter(term for term in query_terms if term in idf)
+
+    def _expand_tf(query_term: str, tf_counts: Counter[str], vocabulary: Sequence[str]) -> int:
         """Sum TF across all doc tokens that are prefixed by query_term."""
         exact: Final = tf_counts.get(query_term, 0)
         if exact:
             return exact
         if len(query_term) < 4:
             return 0
-        return sum(count for token, count in tf_counts.items() if token != query_term and token.startswith(query_term))
+        from_first_candidate: Final = (
+            vocabulary[position] for position in range(bisect_left(vocabulary, query_term), len(vocabulary))
+        )
+        prefixed: Final = takewhile(lambda token: token.startswith(query_term), from_first_candidate)
+        return sum(tf_counts[token] for token in prefixed)
 
     # Score each document
     scores: Final[list[float]] = []
@@ -102,18 +110,17 @@ def bm25_score_messages(
             continue
 
         tf_counts = Counter(dt)
+        vocabulary = sorted(tf_counts)
         dl = doc_lengths[i]
         score = 0.0
 
-        for term in query_terms:
-            if term not in idf:
-                continue
-            tf = _expand_tf(term, tf_counts)
+        for term, times_in_query in query_term_counts.items():
+            tf = _expand_tf(term, tf_counts, vocabulary)
             if tf == 0:
                 continue
             numerator = tf * (k1 + 1)
             denominator = tf + k1 * (1 - b + b * dl / avgdl)
-            score += idf[term] * numerator / denominator
+            score += times_in_query * idf[term] * numerator / denominator
 
         scores.append(score)
 
