@@ -10,7 +10,7 @@ from typing import Final, Literal, cast, overload
 
 import litellm
 from litellm.constants import STREAM_USAGE_METRICS_FIELD, VLLM_STREAM_PROMPT_FIELDS
-from litellm.litellm_core_utils.core_helpers import as_str_mapping
+from litellm.litellm_core_utils.core_helpers import as_object_list, as_str_mapping
 from litellm.litellm_core_utils.prompt_templates.common_utils import (
     fill_empty_content_on_reasoning_only_assistant_messages,
 )
@@ -18,6 +18,7 @@ from litellm.litellm_core_utils.prompt_templates.factory import parse_mime_type
 from litellm.litellm_core_utils.prompt_templates.file_id_utils import (
     get_image_mime_type_from_url,
 )
+from litellm.litellm_core_utils.prompt_templates.reasoning_utils import reasoning_content_from_thinking_blocks
 from litellm.litellm_core_utils.reasoning_effort_utils import (
     reasoning_effort_from_thinking,
 )
@@ -28,6 +29,7 @@ from litellm.types.llms.openai import (
     ChatCompletionAssistantMessage,
     ChatCompletionAssistantToolCall,
     ChatCompletionFileObject,
+    ChatCompletionThinkingBlock,
     ChatCompletionUserMessage,
     ChatCompletionVideoObject,
     ChatCompletionVideoUrlObject,
@@ -83,11 +85,37 @@ def _tool_calls_update(
     return {"tool_calls": [*existing, *new_tool_calls]} if new_tool_calls else {}
 
 
+def _mappings(value: object) -> tuple[Mapping[str, object], ...]:
+    return tuple(entry for entry in map(as_str_mapping, as_object_list(value) or ()) if entry is not None)
+
+
+def _replayed_reasoning(message: Mapping[str, object]) -> Mapping[str, str]:
+    """The readable text of ``thinking_blocks`` or OpenRouter's ``reasoning_details``, in the field vLLM reads.
+
+    Only when the message brings no reasoning string of its own. Encrypted and summary entries are left out.
+    """
+    if isinstance(message.get("reasoning_content"), str) or isinstance(message.get("reasoning"), str):
+        return {}
+    blocks: Final = cast(  # cast-ok: the helper checks the type and text of every block
+        Iterable[ChatCompletionThinkingBlock], _mappings(message.get("thinking_blocks"))
+    )
+    details: Final = "".join(
+        text
+        for detail in _mappings(message.get("reasoning_details"))
+        if detail.get("type") == "reasoning.text" and isinstance(text := detail.get("text"), str)
+    )
+    reasoning: Final = reasoning_content_from_thinking_blocks(blocks) or details
+    return {"reasoning_content": reasoning} if reasoning else {}
+
+
 def _vllm_assistant_message(message: ChatCompletionAssistantMessage) -> AllMessageValues:
     dropped_keys: Final = (
         _THINKING_KEYS if isinstance(message.get("reasoning_content"), str) else _THINKING_AND_REASONING_KEYS
     )
-    kept: Final = {key: value for key, value in message.items() if key not in dropped_keys}
+    kept: Final = {
+        **{key: value for key, value in message.items() if key not in dropped_keys},
+        **_replayed_reasoning(message),
+    }
     content: Final = message.get("content")
     if not isinstance(content, list):
         return cast(AllMessageValues, kept)  # cast-ok: only keys vLLM rejects are removed
@@ -276,6 +304,7 @@ class HostedVLLMChatConfig(OpenAIGPTConfig):
         - video files from file_id or file_data to video_url
         - thinking_blocks and non-string reasoning_content on assistant messages
           are removed, and content lists are converted to strings for vLLM compatibility
+        - reasoning that only came as thinking_blocks or reasoning_details to reasoning_content
         """
         filled_messages: Final = fill_empty_content_on_reasoning_only_assistant_messages(messages)
         vllm_messages: Final = [self._vllm_message(message) for message in filled_messages]

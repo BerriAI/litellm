@@ -410,6 +410,58 @@ def test_hosted_vllm_forwards_only_string_reasoning_content(reasoning_content, e
     assert assistant_msg["content"] == "Hi"
 
 
+_THOUGHT: Final = {"type": "thinking", "thinking": "I picked otter.", "signature": "sig"}
+_DETAIL: Final = {"type": "reasoning.text", "text": "I picked otter.", "format": "unknown", "index": 0}
+
+
+@pytest.mark.parametrize(
+    ("reasoning", "expected"),
+    [
+        pytest.param({"thinking_blocks": [_THOUGHT]}, "I picked otter.", id="thinking_blocks"),
+        pytest.param({"reasoning_details": [_DETAIL]}, "I picked otter.", id="reasoning_details"),
+        pytest.param(
+            {"reasoning_details": [{**_DETAIL, "text": "I picked"}, {**_DETAIL, "text": " otter."}]},
+            "I picked otter.",
+            id="streamed reasoning_details",
+        ),
+        pytest.param({"thinking_blocks": [_THOUGHT], "reasoning_details": [_DETAIL]}, "I picked otter.", id="both"),
+        pytest.param({"thinking_blocks": [_THOUGHT], "reasoning_content": None}, "I picked otter.", id="null string"),
+        pytest.param({"thinking_blocks": [_THOUGHT], "reasoning_content": "own"}, "own", id="own reasoning_content"),
+        pytest.param({"thinking_blocks": [_THOUGHT], "reasoning_content": ""}, "", id="own empty reasoning_content"),
+        pytest.param({"reasoning_details": [_DETAIL], "reasoning": "own"}, "absent", id="own reasoning"),
+        pytest.param(
+            {
+                "thinking_blocks": [{"type": "redacted_thinking", "data": "x"}, "not a block"],
+                "reasoning_details": [{"type": "reasoning.encrypted", "data": "x"}, {"type": "reasoning.text"}],
+            },
+            "absent",
+            id="nothing readable",
+        ),
+        pytest.param({"thinking_blocks": None, "reasoning_details": "text"}, "absent", id="not lists"),
+    ],
+)
+@pytest.mark.parametrize("content", ["ready", [{"type": "text", "text": "ready"}]], ids=["string", "parts"])
+def test_hosted_vllm_sends_replayed_reasoning_in_the_field_vllm_reads(
+    reasoning: dict[str, object], expected: str, content: object
+) -> None:
+    transformed = HostedVLLMChatConfig().transform_request(
+        model="hosted_vllm/qwen3",
+        messages=[
+            {"role": "user", "content": "Pick an animal"},
+            {"role": "assistant", "content": content, **reasoning},
+            {"role": "user", "content": "Which one?"},
+        ],
+        optional_params={},
+        litellm_params={},
+        headers={},
+    )
+
+    sent = transformed["messages"][1]
+    assert sent.get("reasoning_content", "absent") == expected
+    assert sent["content"] == "ready"
+    assert "thinking_blocks" not in sent
+
+
 def test_hosted_vllm_thinking_blocks_with_list_content():
     """
     Test thinking_blocks are removed and assistant content list is converted
@@ -599,6 +651,7 @@ def test_hosted_vllm_transform_request_leaves_the_caller_messages_untouched() ->
         {
             "role": "assistant",
             "content": "It was filmed in Boston. Checking the weather.",
+            "reasoning_content": "The skyline is Boston.",
             "tool_calls": [
                 {
                     "id": "toolu_1",
