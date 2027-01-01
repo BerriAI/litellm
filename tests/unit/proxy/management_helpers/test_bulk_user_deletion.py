@@ -8,8 +8,8 @@ from typing import Final, cast
 
 import pytest
 from fastapi import HTTPException
-from pytest_mock import MockerFixture
 from pydantic import BaseModel, ConfigDict, ValidationError
+from pytest_mock import MockerFixture
 
 import litellm
 from litellm.integrations.prometheus import PrometheusLogger
@@ -130,6 +130,7 @@ class _Db:
         tokens: Sequence[Mapping[str, object]] = (),
         invitations: Sequence[Mapping[str, object]] = (),
         org_memberships: Sequence[Mapping[str, object]] = (),
+        mcp_user_env_vars: Sequence[Mapping[str, object]] = (),
         after_user_read: Callable[[dict[str, _UserRow]], None] = lambda _: None,
     ) -> None:
         self.litellm_usertable = _UserTable(users, after_user_read)
@@ -139,6 +140,7 @@ class _Db:
         self.litellm_deletedverificationtoken = _Rows()
         self.litellm_invitationlink = _Rows(invitations)
         self.litellm_organizationmembership = _Rows(org_memberships)
+        self.litellm_mcpuserenvvars = _Rows(mcp_user_env_vars)
 
 
 class _Tx:
@@ -160,6 +162,7 @@ class _Tx:
         self.litellm_deletedverificationtoken = db.litellm_deletedverificationtoken
         self.litellm_invitationlink = db.litellm_invitationlink
         self.litellm_organizationmembership = db.litellm_organizationmembership
+        self.litellm_mcpuserenvvars = db.litellm_mcpuserenvvars
         self._on_lock = on_lock
         self._fail_locks = fail_locks
         self.locks: list[str] = []
@@ -180,6 +183,13 @@ class _Tx:
             ]
             keys.rows = [k for k in keys.rows if k not in doomed]
             return [_Record.model_validate(k) for k in doomed]
+        if sql.startswith('DELETE FROM "LiteLLM_MCPUserEnvVars"'):
+            assert sql.endswith("RETURNING *") and model is not None
+            user_ids = cast(Sequence[str], args[0])
+            env_vars = self.litellm_mcpuserenvvars
+            doomed_env = [row for row in env_vars.rows if row["user_id"] in user_ids]
+            env_vars.rows = [row for row in env_vars.rows if row not in doomed_env]
+            return [_Record.model_validate(row) for row in doomed_env]
         if 'ORDER BY user_id COLLATE "C" FOR UPDATE' in sql:
             self._on_user_lock(self._db)
             user_ids = [str(user_id) for user_id in cast(Sequence[object], args[0])]
@@ -233,6 +243,7 @@ class _FakePrisma:
         tokens: Sequence[Mapping[str, object]] = (),
         invitations: Sequence[Mapping[str, object]] = (),
         org_memberships: Sequence[Mapping[str, object]] = (),
+        mcp_user_env_vars: Sequence[Mapping[str, object]] = (),
         on_lock: Callable[[str], None] = lambda _: None,
         fail_locks: frozenset[str] = frozenset(),
         fail_commit: bool = False,
@@ -241,7 +252,9 @@ class _FakePrisma:
         after_user_read: Callable[[dict[str, _UserRow]], None] = lambda _: None,
         chats: Sequence[Mapping[str, str]] = (),
     ) -> None:
-        self.db = _Db(users, teams, memberships, tokens, invitations, org_memberships, after_user_read)
+        self.db = _Db(
+            users, teams, memberships, tokens, invitations, org_memberships, mcp_user_env_vars, after_user_read
+        )
         self.writer_db = _ChatDb(chats)
         self._on_lock = on_lock
         self._on_user_lock = on_user_lock
@@ -1473,3 +1486,47 @@ async def test_team_member_removal_deletes_and_evicts_a_key_moved_in_after_it_wa
     assert prisma.db.litellm_verificationtoken.rows == []
     assert sorted(k["token"] for k in prisma.db.litellm_deletedverificationtoken.rows) == ["k1", "k2"]
     assert [cache.get_cache(key=AuthObject.virtual_key(t)) for t in ("k1", "k2")] == [None, None]
+
+
+@pytest.mark.asyncio
+async def test_user_delete_removes_mcp_user_env_vars_and_evicts_cache(monkeypatch: pytest.MonkeyPatch) -> None:
+    from litellm.proxy.mcp_server.mcp_server_manager import user_env_vars_cache, user_env_vars_cache_key
+
+    published: list[str] = []
+
+    async def fake_publish(*, cache_key: str) -> None:
+        published.append(cache_key)
+
+    monkeypatch.setattr(
+        "litellm.proxy.management_helpers.bulk_user_deletion.publish_cache_invalidation",
+        fake_publish,
+    )
+    user_env_vars_cache.flush_cache()
+    target_key: Final = user_env_vars_cache_key("u-deleted", "srv-1")
+    other_key: Final = user_env_vars_cache_key("u-kept", "srv-1")
+    user_env_vars_cache.set_cache(target_key, {"TOKEN": "env-val-a"})
+    user_env_vars_cache.set_cache(other_key, {"TOKEN": "env-val-b"})
+
+    prisma: Final = _FakePrisma(
+        users=[_user("u-deleted"), _user("u-kept")],
+        mcp_user_env_vars=[
+            {"id": "row-1", "user_id": "u-deleted", "server_id": "srv-1", "values_b64": "enc-a"},
+            {"id": "row-2", "user_id": "u-kept", "server_id": "srv-1", "values_b64": "enc-b"},
+        ],
+    )
+    deleted: Final = await delete_users_from_current_teams(
+        prisma_client=prisma,  # pyright: ignore[reportArgumentType]  # fake stands in for PrismaClient
+        user_ids=("u-deleted",),
+        user_api_key_dict=ADMIN,
+        user_api_key_cache=_cache_with(),
+        proxy_logging_obj=None,
+        litellm_changed_by=None,
+        user_keys="delete",
+    )
+
+    assert deleted == 1
+    assert [row["user_id"] for row in prisma.db.litellm_mcpuserenvvars.rows] == ["u-kept"]
+    assert user_env_vars_cache.get_cache(target_key) is None
+    assert user_env_vars_cache.get_cache(other_key) == {"TOKEN": "env-val-b"}
+    assert published == [target_key]
+    user_env_vars_cache.flush_cache()

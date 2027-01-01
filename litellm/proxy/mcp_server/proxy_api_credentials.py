@@ -22,6 +22,10 @@ from litellm.proxy.mcp_server.gateway_dcr_flow import (
     ProxyCredentialMintFailure,
     ReloadUserFailure,
 )
+from litellm.proxy.mcp_server.outbound_credentials.session_token import (
+    token_predates_user,
+    utc_timestamp_us,
+)
 from litellm.types.proxy.agent_identity import AgentStamp
 
 
@@ -56,6 +60,8 @@ async def mint_proxy_credential(
     expires_in: int | None = None,
     dpop_jkt: str | None = None,
     agent: AgentStamp | None = None,
+    token_iat: int | None = None,
+    token_user_created_at: int | None = None,
 ) -> MintedProxyCredential | ProxyCredentialMintFailure:
     """Mint the ``lite login`` credential for a consented grant. Membership is checked
     live against the database row, so a team the user left between consent and redemption (or between refreshes)
@@ -77,6 +83,12 @@ async def mint_proxy_credential(
     user: Final = await load_active_user_by_id(user_id, source="database")
     if isinstance(user, str):
         return user
+    if token_iat is not None and token_predates_user(
+        user.created_at,
+        token_user_created_at=token_user_created_at,
+        token_iat=token_iat,
+    ):
+        return "no_active_key"
     if team_id is not None and team_id not in user.teams:
         return "not_a_member"
     details: Final = await _team_details(user.teams) if user.teams else ()
@@ -107,6 +119,7 @@ async def mint_proxy_credential(
         user_role=role,
         user_email=user.user_email,
         user_alias=user.user_alias,
+        user_created_at=utc_timestamp_us(user.created_at) if user.created_at is not None else None,
     )
 
 

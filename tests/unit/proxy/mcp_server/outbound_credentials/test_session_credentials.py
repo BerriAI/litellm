@@ -303,3 +303,45 @@ def test_session_key_under_fips_refuses_an_unset_salt_key(monkeypatch: pytest.Mo
     monkeypatch.delenv("LITELLM_SALT_KEY", raising=False)
     with pytest.raises(ValueError, match="LITELLM_SALT_KEY"):
         session_keys_from_master_key(MASTER_KEY)
+
+
+def test_session_token_round_trips_user_created_at_and_iat() -> None:
+    from litellm.proxy.mcp_server.outbound_credentials.session_token import (
+        token_predates_user,
+        utc_timestamp_us,
+    )
+
+    created_first = datetime(2026, 6, 1, 12, 0, 0, 100_000, tzinfo=timezone.utc)
+    created_same_second = datetime(2026, 6, 1, 12, 0, 0, 900_000, tzinfo=timezone.utc)
+    created_later = datetime(2026, 6, 1, 12, 0, 2, 0, tzinfo=timezone.utc)
+    keys = session_keys_from_master_key(MASTER_KEY)
+    stamped = SessionPrincipal(
+        user_id="user-1",
+        client_id="client-1",
+        user_created_at=utc_timestamp_us(created_first),
+    )
+    access = mint_session_token(stamped, keys, created_first)
+    refresh = mint_session_refresh_token(stamped, keys, created_first, family="fam-1")
+
+    admitted = resolve_session_bearer(f"Bearer {access.token.get_secret_value()}", keys, created_first)
+    assert isinstance(admitted, SessionBearerAdmitted)
+    assert admitted.principal.user_created_at == utc_timestamp_us(created_first)
+    assert admitted.iat == int(created_first.timestamp())
+
+    opened = open_session_refresh_bearer(
+        refresh.token.get_secret_value(), keys, created_first, expected_client_id="client-1"
+    )
+    assert isinstance(opened, SessionRefreshOpened)
+    assert opened.principal.user_created_at == utc_timestamp_us(created_first)
+    assert opened.iat == int(created_first.timestamp())
+
+    assert not token_predates_user(
+        created_first, token_user_created_at=admitted.principal.user_created_at, token_iat=admitted.iat
+    )
+    assert token_predates_user(
+        created_same_second, token_user_created_at=admitted.principal.user_created_at, token_iat=admitted.iat
+    )
+    assert token_predates_user(None, token_user_created_at=admitted.principal.user_created_at, token_iat=admitted.iat)
+    assert token_predates_user(created_later, token_user_created_at=None, token_iat=int(created_first.timestamp()))
+    assert not token_predates_user(created_first, token_user_created_at=None, token_iat=int(created_first.timestamp()))
+    assert not token_predates_user(None, token_user_created_at=None, token_iat=int(created_first.timestamp()))

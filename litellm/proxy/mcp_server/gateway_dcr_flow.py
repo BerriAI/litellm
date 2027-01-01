@@ -100,6 +100,8 @@ from litellm.proxy.mcp_server.outbound_credentials.session_token import (
     mint_session_token,
     open_session_refresh_token,
     open_session_token,
+    token_predates_user,
+    utc_timestamp_us,
 )
 from litellm.types.llms.base import LiteLLMBaseModel
 from litellm.types.mcp_server.mcp_server_manager import MCPServer
@@ -170,7 +172,7 @@ _CONNECT_FLOW_DEBUG_KEY: Final = "gateway_connect_flow"
 _AUTH_CODE_DEBUG_KEY: Final = "gateway_authorization_code"
 
 ReloadUserFailure = Literal["unresolvable", "unavailable", "faulted", "no_active_key"]
-ReloadUser = Callable[[str], Awaitable[ReloadUserFailure | None]]
+ReloadUser = Callable[[str], Awaitable[ReloadUserFailure | datetime | None]]
 VendorCredentialState = Literal["present", "absent", "unavailable"]
 """The per-user vendor credential read has three outcomes: present, absent, or unavailable."""
 
@@ -210,6 +212,7 @@ class MintedProxyCredential(LiteLLMBaseModel):
     user_role: str | None = None
     user_email: str | None = None
     user_alias: str | None = None
+    user_created_at: int | None = None
 
 
 class MintProxyCredential(Protocol):
@@ -227,6 +230,8 @@ class MintProxyCredential(Protocol):
         expires_in: int | None = None,
         dpop_jkt: str | None = None,
         agent: AgentStamp | None = None,
+        token_iat: int | None = None,
+        token_user_created_at: int | None = None,
     ) -> Awaitable[MintedProxyCredential | ProxyCredentialMintFailure]: ...
 
 
@@ -333,6 +338,8 @@ async def _refuse_proxy_credential(
     expires_in: int | None = None,
     dpop_jkt: str | None = None,
     agent: AgentStamp | None = None,
+    token_iat: int | None = None,
+    token_user_created_at: int | None = None,
 ) -> ProxyCredentialMintFailure:
     return "unresolvable"
 
@@ -1864,6 +1871,7 @@ class _ProxyCredentialIssuer:
         claim_ttl_seconds: int,
         replayed: str,
         family: str | None = None,
+        token_iat: int | None = None,
     ) -> Response:
         ended: Final = await _family_refusal(self._guard, family)
         if ended is not None:
@@ -1875,9 +1883,16 @@ class _ProxyCredentialIssuer:
                 allowed_routes=HOSTED_CLIENT_ROUTES,
                 expires_in=HOSTED_CREDENTIAL_TTL_SECONDS,
                 dpop_jkt=principal.dpop_jkt,
+                token_iat=token_iat,
+                token_user_created_at=principal.user_created_at,
             )
             if principal.dpop_jkt is not None
-            else self._mint_proxy_credential(principal.user_id, principal.team_id)
+            else self._mint_proxy_credential(
+                principal.user_id,
+                principal.team_id,
+                token_iat=token_iat,
+                token_user_created_at=principal.user_created_at,
+            )
         )
         if not isinstance(minted, MintedProxyCredential):
             return _mint_failure_response(minted)
@@ -1887,7 +1902,12 @@ class _ProxyCredentialIssuer:
         )
         if refusal is not None:
             return refusal
-        return proxy_credential_response(minted, principal, self._signing, family=family)
+        minted_principal: Final = (
+            principal.model_copy(update={"user_created_at": minted.user_created_at})
+            if minted.user_created_at is not None and principal.user_created_at is None
+            else principal
+        )
+        return proxy_credential_response(minted, minted_principal, self._signing, family=family)
 
 
 class _GrantIssuer:
@@ -1920,12 +1940,17 @@ class _GrantIssuer:
         claim_ttl_seconds: int,
         replayed: str,
         family: str | None = None,
+        token_iat: int | None = None,
     ) -> Response:
         match principal.audience:
             case None:
-                return await self._issue_session_pair(principal, claim_key, claim_ttl_seconds, replayed, family)
+                return await self._issue_session_pair(
+                    principal, claim_key, claim_ttl_seconds, replayed, family, token_iat=token_iat
+                )
             case "proxy_api":
-                return await self._issue_proxy_credential(principal, claim_key, claim_ttl_seconds, replayed, family)
+                return await self._issue_proxy_credential(
+                    principal, claim_key, claim_ttl_seconds, replayed, family, token_iat=token_iat
+                )
             case _:
                 assert_never(principal.audience)
 
@@ -1940,29 +1965,56 @@ class _GrantIssuer:
         return _oauth_error(400, "invalid_dpop_proof", _DPOP_REQUIRED_DESCRIPTION)
 
     async def _issue_session_pair(
-        self, principal: SessionPrincipal, claim_key: str, claim_ttl_seconds: int, replayed: str, family: str | None
+        self,
+        principal: SessionPrincipal,
+        claim_key: str,
+        claim_ttl_seconds: int,
+        replayed: str,
+        family: str | None,
+        *,
+        token_iat: int | None = None,
     ) -> Response:
         ended: Final = await _family_refusal(self._guard, family)
         if ended is not None:
             return ended
-        failure: Final = await self._reload_user(principal.user_id)
-        if failure is not None:
-            return _reload_failure_response(failure)
+        reloaded: Final = await self._reload_user(principal.user_id)
+        if isinstance(reloaded, str):
+            return _reload_failure_response(reloaded)
+        if token_iat is not None and token_predates_user(
+            reloaded,
+            token_user_created_at=principal.user_created_at,
+            token_iat=token_iat,
+        ):
+            return _reload_failure_response("no_active_key")
         refusal: Final = _claim_refusal(
             await self._guard.claim(claim_key, claim_ttl_seconds),
             replayed=lambda: _oauth_error(400, "invalid_grant", replayed),
         )
         if refusal is not None:
             return refusal
-        return _session_token_pair(principal, self._signing.keys, self._signing.now, family)
+        minted_principal: Final = (
+            principal.model_copy(update={"user_created_at": utc_timestamp_us(reloaded)})
+            if reloaded is not None and principal.user_created_at is None
+            else principal
+        )
+        return _session_token_pair(minted_principal, self._signing.keys, self._signing.now, family)
 
     async def _issue_proxy_credential(
-        self, principal: SessionPrincipal, claim_key: str, claim_ttl_seconds: int, replayed: str, family: str | None
+        self,
+        principal: SessionPrincipal,
+        claim_key: str,
+        claim_ttl_seconds: int,
+        replayed: str,
+        family: str | None,
+        *,
+        token_iat: int | None = None,
     ) -> Response:
         target_refusal: Final = self._proxy_api_target_refusal()
         if target_refusal is not None:
             return target_refusal
-        return await self._proxy_credential(principal, claim_key, claim_ttl_seconds, replayed, family)
+        return await self._proxy_credential(
+            principal, claim_key, claim_ttl_seconds, replayed, family, token_iat=token_iat
+        )
 
     async def exchange(
         self, subject_token: str, client_id: str, exchange_subject_token: ExchangeSubjectToken
@@ -1982,7 +2034,14 @@ class _GrantIssuer:
         minted: Final = await self._mint_proxy_credential(principal.user_id, principal.team_id)
         if not isinstance(minted, MintedProxyCredential):
             return _mint_failure_response(minted)
-        return proxy_credential_response(minted, principal, self._signing, issued_token_type=ACCESS_TOKEN_TOKEN_TYPE)
+        minted_principal: Final = (
+            principal.model_copy(update={"user_created_at": minted.user_created_at})
+            if minted.user_created_at is not None
+            else principal
+        )
+        return proxy_credential_response(
+            minted, minted_principal, self._signing, issued_token_type=ACCESS_TOKEN_TOKEN_TYPE
+        )
 
     async def redeem_assertion(
         self, assertion: str, client_id: str, client_secret: str | None, redeem_assertion: RedeemAssertion
@@ -2164,6 +2223,7 @@ async def _refresh_token_grant(
         claim_ttl_seconds=_REFRESH_CLAIM_TTL_SECONDS,
         replayed=_REFRESH_REPLAYED_DESCRIPTION,
         family=opened.family,
+        token_iat=opened.iat,
     )
 
 
@@ -2195,6 +2255,7 @@ async def refresh_proxy_credential(
         claim_ttl_seconds=_REFRESH_CLAIM_TTL_SECONDS,
         replayed=_REFRESH_REPLAYED_DESCRIPTION,
         family=opened.family,
+        token_iat=opened.iat,
     )
 
 
@@ -2360,9 +2421,15 @@ async def introspect_gateway_token(
             return _oauth_error(503, "temporarily_unavailable", _CLAIM_UNAVAILABLE_DESCRIPTION)
         if "claimed" in (used, ended):
             return _inactive_introspection_response()
-    failure: Final = await reload_user(opened.principal.user_id)
-    if failure == "unavailable" or failure == "faulted":
-        return _reload_failure_response(failure)
-    if failure is not None:
+    reloaded: Final = await reload_user(opened.principal.user_id)
+    if isinstance(reloaded, str):
+        if reloaded in ("unavailable", "faulted"):
+            return _reload_failure_response(reloaded)
+        return _inactive_introspection_response()
+    if token_predates_user(
+        reloaded,
+        token_user_created_at=opened.principal.user_created_at,
+        token_iat=opened.iat,
+    ):
         return _inactive_introspection_response()
     return _active_introspection_response(opened)
