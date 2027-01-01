@@ -611,6 +611,45 @@ def test_models_add_refuses_a_model_without_its_upstream_model(mock_client, cli_
     mock_client.return_value.models.new.assert_not_called()
 
 
+@pytest.mark.parametrize(("command", "sender", "target"), [("add", "new", "gpt-6.1-sol"), ("update", "update", "model-123")])
+def test_models_commands_send_an_environment_reference_for_a_true_false_chat_param_as_text(
+    mock_client, cli_runner, command, sender, target
+):
+    getattr(mock_client.return_value.models, sender).return_value = {}
+
+    result = cli_runner.invoke(
+        cli, ["models", command, target, "-p", "model=openai/gpt-6.1-sol", "-p", "store=os.environ/MY_STORE"]
+    )
+
+    assert result.exit_code == 0, result.output
+    sent = getattr(mock_client.return_value.models, sender).call_args.kwargs["model_params"]
+    assert sent == {"model": "openai/gpt-6.1-sol", "store": "os.environ/MY_STORE"}
+
+
+@pytest.mark.parametrize("value", ["os.environ/MY_MAX_TOKENS", "lots"])
+def test_models_add_refuses_a_number_chat_param_that_is_not_a_number(mock_client, cli_runner, value):
+    result = cli_runner.invoke(
+        cli, ["models", "add", "gpt-6.1-sol", "-p", "model=openai/gpt-6.1-sol", "-p", f"max_tokens={value}"]
+    )
+
+    assert result.exit_code == 2, result.output
+    assert f"--param max_tokens={value} is not a valid value for max_tokens" in result.output
+    mock_client.return_value.models.new.assert_not_called()
+
+
+@pytest.mark.parametrize("value", ["maybe", "environ/MY_STORE"])
+def test_models_add_refuses_a_true_false_chat_param_that_is_neither_nor_an_environment_reference(
+    mock_client, cli_runner, value
+):
+    result = cli_runner.invoke(
+        cli, ["models", "add", "gpt-6.1-sol", "-p", "model=openai/gpt-6.1-sol", "-p", f"store={value}"]
+    )
+
+    assert result.exit_code == 2, result.output
+    assert f"--param store={value} is not a valid value for store" in result.output
+    mock_client.return_value.models.new.assert_not_called()
+
+
 @pytest.mark.parametrize("value", ["warm", "nan"])
 def test_models_update_refuses_a_chat_param_value_of_the_wrong_type(mock_client, cli_runner, value):
     result = cli_runner.invoke(cli, ["models", "update", "model-123", "-p", f"temperature={value}"])
