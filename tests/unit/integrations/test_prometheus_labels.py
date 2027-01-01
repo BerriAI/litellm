@@ -1764,6 +1764,99 @@ async def test_a_fallback_refusal_after_a_provider_failure_counts_on_the_fallbac
 
 
 @pytest.mark.asyncio
+async def test_every_throttled_attempt_the_router_retries_counts_as_a_deployment_failure(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import asyncio
+    from datetime import datetime
+
+    import httpx
+    import respx
+
+    from litellm import Router
+    from litellm.integrations.prometheus import PrometheusLogger
+    from litellm.utils import Rules, function_setup
+
+    class _CountedPrometheus(PrometheusLogger):
+        def __init__(self) -> None:
+            super().__init__()
+            self.success_logged: Final = asyncio.Event()
+
+        async def async_log_success_event(
+            self, kwargs: dict[str, object], response_obj: object, start_time: datetime, end_time: datetime
+        ) -> None:
+            await super().async_log_success_event(kwargs, response_obj, start_time, end_time)
+            self.success_logged.set()
+
+    throttled: Final = httpx.Response(429, json={"message": "Too many requests, please wait before trying again."})
+    answered: Final = httpx.Response(
+        200,
+        json={
+            "output": {"message": {"role": "assistant", "content": [{"text": "recovered"}]}},
+            "stopReason": "end_turn",
+            "usage": {"inputTokens": 3, "outputTokens": 1, "totalTokens": 4},
+        },
+    )
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    _clear_prometheus_registry()
+    try:
+        prometheus: Final = _CountedPrometheus()
+        monkeypatch.setattr(litellm, "callbacks", [prometheus])
+        router: Final = Router(
+            model_list=[
+                {
+                    "model_name": "claude-bedrock",
+                    "litellm_params": {
+                        "model": "bedrock/converse/us.anthropic.claude-sonnet-5-6",
+                        "api_key": "test-bearer",
+                        "api_base": "https://bedrock.invalid",
+                        "aws_region_name": "us-east-1",
+                    },
+                    "model_info": {"id": "dep-bedrock"},
+                }
+            ],
+            num_retries=3,
+            retry_after=0,
+            allowed_fails=100,
+        )
+        logging_obj, request = function_setup(
+            original_function="acompletion",
+            rules_obj=Rules(),
+            start_time=datetime.now(),
+            model="claude-bedrock",
+            messages=[{"role": "user", "content": "hi"}],
+            litellm_call_id="throttled-then-answered",
+        )
+        with respx.mock(assert_all_called=True) as upstream:
+            route: Final = upstream.post(url__startswith="https://bedrock.invalid/").mock(
+                side_effect=[throttled, throttled, answered]
+            )
+            response: Final = await router.acompletion(**request, litellm_logging_obj=logging_obj)
+            await asyncio.wait_for(prometheus.success_logged.wait(), 10)
+
+        assert response.choices[0].message.content == "recovered"
+        assert route.call_count == 3
+        assert {
+            metric_name: sorted(
+                (sample.labels.get("exception_status", ""), sample.value)
+                for sample in _collected_samples(metric_name)
+                if sample.labels.get("model_id") == "dep-bedrock"
+            )
+            for metric_name in (
+                "litellm_deployment_failure_responses_total",
+                "litellm_deployment_success_responses_total",
+                "litellm_deployment_total_requests_total",
+            )
+        } == {
+            "litellm_deployment_failure_responses_total": [("429", 2.0)],
+            "litellm_deployment_success_responses_total": [("", 1.0)],
+            "litellm_deployment_total_requests_total": [("", 3.0)],
+        }
+    finally:
+        _clear_prometheus_registry()
+
+
+@pytest.mark.asyncio
 async def test_failure_hook_labels_a_cli_session_with_the_per_user_alias_not_the_login_token():
     from litellm.integrations.prometheus import PrometheusLogger
     from litellm.proxy._types import UserAPIKeyAuth

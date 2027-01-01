@@ -15,7 +15,7 @@ from datetime import datetime
 from functools import partial
 from itertools import accumulate
 from types import MappingProxyType
-from typing import TYPE_CHECKING, Annotated, Any, Final, Generic, Literal, Protocol, TypeAlias, TypeVar, cast
+from typing import TYPE_CHECKING, Annotated, Any, ClassVar, Final, Generic, Literal, Protocol, TypeAlias, TypeVar, cast
 
 import openai
 from pydantic import BaseModel, Field, TypeAdapter, ValidationError
@@ -863,6 +863,7 @@ def _latency_per_output_token(
 
 class PrometheusLogger(CustomLogger):
     # Class variables or attributes
+    logs_every_failed_attempt: ClassVar[bool] = True
 
     _ADDITIVE_GUARDRAIL_MODES = frozenset((GuardrailEventHooks.pre_call.value, GuardrailEventHooks.post_call.value))
     _GUARDRAIL_ACTION_OPT_IN_LABELS: Final[frozenset[str]] = frozenset({"pattern_name", "api_key_alias"})
@@ -3401,9 +3402,6 @@ class PrometheusLogger(CustomLogger):
                 "litellm_request_queue_time_seconds",
                 _labels,
             )
-
-    def logs_failed_attempt(self, exception: BaseException) -> bool:
-        return is_answer_without_an_image(exception)
 
     async def async_log_failed_attempt(
         self,
