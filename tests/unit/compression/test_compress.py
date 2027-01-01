@@ -714,6 +714,39 @@ def test_with_no_tool_call_history_is_ranked_against_the_whole_last_message() ->
     assert sent[0]["content"] != messages[0]["content"]
 
 
+@pytest.mark.parametrize("approval", ["ok", "sounds good", "yes", "lgtm"])
+def test_the_task_is_sent_whole_in_the_tool_turn_after_a_short_approval(approval: str) -> None:
+    task: Final = "\n".join(("Fix the billing invoice rounding.", _document("billing invoice rounding")))
+    messages: Final = (
+        {"role": "user", "content": _document("kubernetes ingress certificate")},
+        {"role": "assistant", "content": "What should I do?"},
+        {"role": "user", "content": task},
+        {"role": "assistant", "content": "Shall I read the billing module first?"},
+        {"role": "user", "content": approval},
+        {
+            "role": "assistant",
+            "content": [{"type": "tool_use", "id": "toolu_1", "name": "read_file", "input": {"path": "billing.py"}}],
+        },
+        {
+            "role": "user",
+            "content": [
+                {"type": "tool_result", "tool_use_id": "toolu_1", "content": "# billing invoice rounding\nround(total)"}
+            ],
+        },
+    )
+
+    sent: Final = compress(
+        messages,
+        model="gpt-4o",
+        call_type=CallTypes.anthropic_messages,
+        compression_trigger=_tokens(task),
+        compression_target=_tokens(task) * 5 // 4,
+    )["messages"]
+
+    assert sent[2]["content"] == task
+    assert sent[0]["content"] != messages[0]["content"]
+
+
 def test_text_beside_an_earlier_tool_result_stays_while_that_result_is_stubbed() -> None:
     listing: Final = _document("old listing")
     note: Final = {"type": "text", "text": "Also check the rounding"}
