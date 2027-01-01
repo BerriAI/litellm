@@ -1227,6 +1227,93 @@ class TestResponsesInputToChatMessages:
         ]
 
 
+class TestCurrentTurnToolOutputTexts:
+    def test_returns_only_outputs_after_the_last_model_turn(self):
+        responses_input: Final = [
+            {"type": "function_call", "call_id": "c1", "name": "lookup", "arguments": "{}"},
+            {"type": "function_call_output", "call_id": "c1", "output": "earlier output"},
+            {"type": "message", "role": "assistant", "content": "done"},
+            {"role": "user", "content": "again"},
+            {"type": "function_call", "call_id": "c2", "name": "lookup", "arguments": "{}"},
+            {"type": "function_call_output", "call_id": "c2", "output": "current output"},
+            {
+                "type": "custom_tool_call_output",
+                "call_id": "c3",
+                "output": [
+                    {"type": "input_text", "text": "first part"},
+                    {"type": "input_image", "image_url": "https://example.com/a.png"},
+                    {"type": "input_text", "text": "second part"},
+                ],
+            },
+            {"type": "function_call_output", "call_id": "c4", "output": "  "},
+            {"role": "user", "content": "what now?"},
+        ]
+
+        assert ResponsesAPIRequestUtils.current_turn_tool_output_texts(responses_input) == (
+            "current output",
+            "first part\nsecond part",
+        )
+
+    def test_screens_every_output_when_parallel_calls_and_outputs_are_interleaved(self):
+        responses_input: Final = [
+            {"role": "user", "content": "read both pages"},
+            {"type": "reasoning", "id": "rs_1", "summary": []},
+            {"type": "function_call", "call_id": "c1", "name": "fetch", "arguments": "{}"},
+            {"type": "function_call_output", "call_id": "c1", "output": "first page"},
+            {"type": "function_call", "call_id": "c2", "name": "fetch", "arguments": "{}"},
+            {"type": "function_call_output", "call_id": "c2", "output": "second page"},
+        ]
+
+        assert ResponsesAPIRequestUtils.current_turn_tool_output_texts(responses_input) == (
+            "first page",
+            "second page",
+        )
+
+    def test_a_reasoning_item_starts_a_new_model_turn(self):
+        responses_input: Final = [
+            {"type": "reasoning", "id": "rs_1", "summary": []},
+            {"type": "function_call", "call_id": "c1", "name": "fetch", "arguments": "{}"},
+            {"type": "function_call_output", "call_id": "c1", "output": "earlier page"},
+            {"type": "reasoning", "id": "rs_2", "summary": []},
+            {"type": "function_call", "call_id": "c2", "name": "fetch", "arguments": "{}"},
+            {"type": "function_call_output", "call_id": "c2", "output": "current page"},
+        ]
+
+        assert ResponsesAPIRequestUtils.current_turn_tool_output_texts(responses_input) == ("current page",)
+
+    def test_reads_shell_and_apply_patch_outputs(self):
+        responses_input: Final = [
+            {"type": "local_shell_call_output", "call_id": "c1", "output": "local shell stdout"},
+            {
+                "type": "shell_call_output",
+                "call_id": "c2",
+                "output": [
+                    {"stdout": "shell stdout", "stderr": "", "outcome": {"type": "exit", "exit_code": 0}},
+                    {"stdout": "", "stderr": "shell stderr", "outcome": {"type": "exit", "exit_code": 1}},
+                ],
+            },
+            {"type": "apply_patch_call_output", "call_id": "c3", "status": "failed", "output": "patch log"},
+            {"type": "apply_patch_call_output", "call_id": "c4", "status": "completed"},
+        ]
+
+        assert ResponsesAPIRequestUtils.current_turn_tool_output_texts(responses_input) == (
+            "local shell stdout",
+            "shell stdout\nshell stderr",
+            "patch log",
+        )
+
+    def test_counts_every_output_when_no_model_turn_was_sent(self):
+        responses_input: Final = [
+            {"type": "function_call_output", "call_id": "c1", "output": "first output"},
+            {"type": "function_call_output", "call_id": "c2", "output": "second output"},
+        ]
+
+        assert ResponsesAPIRequestUtils.current_turn_tool_output_texts(responses_input) == (
+            "first output",
+            "second output",
+        )
+
+
 class TestMergeProviderSpecificHeaders:
     def test_scoped_headers_merge_only_for_matching_provider(self):
         scoped = {"custom_llm_provider": "chatgpt", "extra_headers": {"Authorization": "Bearer client-token"}}

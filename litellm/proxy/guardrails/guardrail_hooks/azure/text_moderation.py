@@ -13,6 +13,7 @@ from litellm.integrations.custom_guardrail import (
     CustomGuardrail,
     log_guardrail_information,
 )
+from litellm.litellm_core_utils.asyncify import gather_then_raise_first_failure
 from litellm.proxy._types import UserAPIKeyAuth
 from litellm.types.guardrails import GuardrailEventHooks
 from litellm.types.utils import CallTypesLiteral, GenericGuardrailAPIInputs, LLMResponseTypes
@@ -243,14 +244,15 @@ class AzureContentSafetyTextModerationGuardrail(AzureGuardrailBase, CustomGuardr
             verbose_proxy_logger.warning("Azure Text Moderation: not running guardrail. No messages in data")
             return data
         user_prompt: Final = self.get_user_prompt_from_request(data, call_type)
+        tool_outputs: Final = self.get_tool_outputs_from_request(data, call_type)
+        if not user_prompt and not tool_outputs:
+            verbose_proxy_logger.warning("Azure Text Moderation: No text found")
+            return None
 
         if user_prompt:
             verbose_proxy_logger.debug("Azure Text Moderation: User prompt: %s", user_prompt)
-            await self.async_make_request(
-                text=user_prompt,
-            )
-        else:
-            verbose_proxy_logger.warning("Azure Text Moderation: No text found")
+            await self.async_make_request(text=user_prompt)
+        await gather_then_raise_first_failure(self.async_make_request(text=text) for text in tool_outputs)
         return None
 
     async def async_post_call_success_hook(

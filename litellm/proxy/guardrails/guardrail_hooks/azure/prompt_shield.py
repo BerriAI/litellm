@@ -4,7 +4,7 @@ Azure Prompt Shield Native Guardrail Integrationfor LiteLLM
 """
 
 import math
-from collections.abc import Callable, Mapping, MutableMapping
+from collections.abc import Callable, Mapping, MutableMapping, Sequence
 from contextvars import ContextVar
 from typing import TYPE_CHECKING, ClassVar, Final, Literal, NoReturn, cast
 
@@ -19,6 +19,8 @@ from litellm.integrations.custom_guardrail import (
     CustomGuardrail,
     log_guardrail_information,
 )
+from litellm.litellm_core_utils.asyncify import gather_then_raise_first_failure
+from litellm.litellm_core_utils.core_helpers import as_object_list, as_str_mapping
 from litellm.secret_managers.main import get_secret_str
 from litellm.types.guardrails import GuardrailEventHooks
 from litellm.types.utils import (
@@ -116,6 +118,30 @@ def _price_from_value(value: object) -> float | None:
     return price
 
 
+def _count_submitted_chunk(
+    usage_accumulator: MutableMapping[str, int],  # mutable-ok: callee-filled accumulator
+    chunk: str,
+) -> None:
+    usage_accumulator["requests"] = usage_accumulator.get("requests", 0) + 1
+    usage_accumulator["input_characters"] = usage_accumulator.get("input_characters", 0) + len(chunk)
+    usage_accumulator[AZURE_PROMPT_SHIELD_TEXT_RECORD_UNIT] = usage_accumulator.get(
+        AZURE_PROMPT_SHIELD_TEXT_RECORD_UNIT, 0
+    ) + math.ceil(len(chunk) / AZURE_CONTENT_SAFETY_TEXT_RECORD_LENGTH)
+
+
+def _documents_analysis(response_json: object) -> Sequence[object]:
+    fields: Final = as_str_mapping(response_json) or {}
+    return as_object_list(fields.get("documentsAnalysis")) or ()
+
+
+def _document_attack_detected(response_json: object) -> bool | None:
+    match _documents_analysis(response_json):
+        case [{"attackDetected": bool() as attack_detected}]:
+            return attack_detected
+        case _:
+            return None
+
+
 class AzureContentSafetyPromptShieldGuardrail(AzureGuardrailBase, CustomGuardrail):
     """
     LiteLLM Built-in Guardrail for Azure Content Safety Guardrail (Prompt Shield).
@@ -198,11 +224,7 @@ class AzureContentSafetyPromptShieldGuardrail(AzureGuardrailBase, CustomGuardrai
 
             last_response = cast(AzurePromptShieldGuardrailResponse, response_json)
 
-            usage_accumulator["requests"] = usage_accumulator.get("requests", 0) + 1
-            usage_accumulator["input_characters"] = usage_accumulator.get("input_characters", 0) + len(chunk)
-            usage_accumulator[AZURE_PROMPT_SHIELD_TEXT_RECORD_UNIT] = usage_accumulator.get(
-                AZURE_PROMPT_SHIELD_TEXT_RECORD_UNIT, 0
-            ) + math.ceil(len(chunk) / AZURE_CONTENT_SAFETY_TEXT_RECORD_LENGTH)
+            _count_submitted_chunk(usage_accumulator, chunk)
 
             if last_response["userPromptAnalysis"].get("attackDetected"):
                 verbose_proxy_logger.warning(
@@ -220,6 +242,36 @@ class AzureContentSafetyPromptShieldGuardrail(AzureGuardrailBase, CustomGuardrai
         # chunks is always non-empty (split_text_by_words guarantees ≥1 element)
         assert last_response is not None
         return last_response
+
+    async def async_make_tool_output_request(
+        self,
+        tool_output: str,
+        usage_accumulator: MutableMapping[str, int],  # mutable-ok: callee-filled accumulator
+    ) -> None:
+        from .base import AZURE_CONTENT_SAFETY_MAX_TEXT_LENGTH
+
+        for chunk in self.split_text_by_words(tool_output, AZURE_CONTENT_SAFETY_MAX_TEXT_LENGTH):
+            response_json = await self._post_to_content_safety(
+                "text:shieldPrompt", {"userPrompt": "", "documents": [chunk]}
+            )
+            _count_submitted_chunk(usage_accumulator, chunk)
+            attack_detected = _document_attack_detected(response_json)
+            if attack_detected is None:
+                raise ValueError("Azure Prompt Shield: the tool output response has no documentsAnalysis verdict")
+            if attack_detected:
+                verbose_proxy_logger.warning(
+                    "Azure Prompt Shield: Attack detected in a tool output chunk of length %d",
+                    len(chunk),
+                )
+                raise HTTPException(
+                    status_code=400,
+                    detail={
+                        "error": "Violated Azure Prompt Shield guardrail policy",
+                        "detection_message": (
+                            f"Attack detected in a tool output: {list(_documents_analysis(response_json))}"
+                        ),
+                    },
+                )
 
     @log_guardrail_information
     async def apply_guardrail(
@@ -261,19 +313,23 @@ class AzureContentSafetyPromptShieldGuardrail(AzureGuardrailBase, CustomGuardrai
             verbose_proxy_logger.warning("Azure Prompt Shield: not running guardrail. No messages in data")
             return data
         user_prompt: Final = self.get_user_prompt_from_request(data, call_type)
+        tool_outputs: Final = self.get_tool_outputs_from_request(data, call_type)
+        if not user_prompt and not tool_outputs:
+            verbose_proxy_logger.warning("Azure Prompt Shield: No user prompt found")
+            return None
 
         if user_prompt:
             verbose_proxy_logger.debug("Azure Prompt Shield: User prompt: %s", user_prompt)
-            usage: Final[dict[str, int]] = {}  # mutable-ok: per-invocation billing accumulator
-            try:
-                await self.async_make_request(
-                    user_prompt=user_prompt,
-                    usage_accumulator=usage,
-                )
-            finally:
-                self._record_billing_usage(usage)
-        else:
-            verbose_proxy_logger.warning("Azure Prompt Shield: No user prompt found")
+        usage: Final[dict[str, int]] = {}  # mutable-ok: per-invocation billing accumulator
+        try:
+            if user_prompt:
+                await self.async_make_request(user_prompt=user_prompt, usage_accumulator=usage)
+            await gather_then_raise_first_failure(
+                self.async_make_tool_output_request(tool_output=tool_output, usage_accumulator=usage)
+                for tool_output in tool_outputs
+            )
+        finally:
+            self._record_billing_usage(usage)
         return None
 
     def update_in_memory_litellm_params(self, litellm_params: "LitellmParams | dict") -> None:  # mutable-ok: DB dict

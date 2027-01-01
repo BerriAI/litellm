@@ -1,7 +1,9 @@
+import asyncio
 import contextlib
 import time
 from collections.abc import AsyncGenerator, AsyncIterable, Awaitable, Callable, Generator, Iterable, Mapping, Sequence
 from enum import Enum, auto
+from functools import partial
 from itertools import accumulate, chain, repeat
 from typing import TYPE_CHECKING, ClassVar, Final, Literal, Protocol, runtime_checkable
 
@@ -20,22 +22,25 @@ import json
 import litellm
 from litellm._logging import verbose_proxy_logger
 from litellm.caching import DualCache
-from litellm.constants import DEFAULT_MAX_RECURSE_DEPTH
+from litellm.constants import DEFAULT_MAX_RECURSE_DEPTH, MODEL_ARMOR_LOGGED_SCANS_METADATA_KEY
 from litellm.integrations.custom_guardrail import (
     CustomGuardrail,
     log_guardrail_information,
 )
+from litellm.litellm_core_utils.asyncify import gather_then_raise_first_failure
 from litellm.litellm_core_utils.core_helpers import (
     get_metadata_variable_name_from_kwargs,
     get_or_create_metadata_bucket,
 )
 from litellm.litellm_core_utils.prompt_templates.common_utils import (
     convert_content_list_to_str,
+    current_turn_tool_output_fields,
     get_last_user_message,
 )
 from litellm.llms.base_llm.guardrail_translation.utils import (
     choice_refusal,
     effective_scan_only_tool_results_for_guardrail,
+    effective_skip_tool_message_for_guardrail,
 )
 from litellm.llms.custom_httpx.http_handler import (
     AsyncHTTPHandler,
@@ -44,6 +49,7 @@ from litellm.llms.custom_httpx.http_handler import (
 )
 from litellm.llms.vertex_ai.vertex_llm_base import VertexBase
 from litellm.proxy._types import UserAPIKeyAuth
+from litellm.proxy.guardrails._content_utils import split_text_at_whitespace
 from litellm.proxy.guardrails.anthropic_sse import (
     anthropic_sse_assembles_every_tool_input,
     anthropic_sse_chunks_as_scanned,
@@ -72,7 +78,6 @@ from litellm.types.utils import (
     CallTypesLiteral,
     Choices,
     GenericGuardrailAPIInputs,
-    GuardrailStatus,
     LLMResponseTypes,
     ModelResponse,
     ModelResponseStream,
@@ -81,8 +86,9 @@ from litellm.types.utils import (
 )
 
 GUARDRAIL_NAME: Final = "model_armor"
+MODEL_ARMOR_TEXT_CHUNK_CHARACTERS: Final = 40_000
 _RESPONSE_JSON: Final = TypeAdapter(object)
-_FILTER_RESULT_FIELDS: Final = TypeAdapter(Mapping[str, object])
+_STR_KEYED_FIELDS: Final = TypeAdapter(Mapping[str, object])
 
 
 def _first_difference(original: Iterable[str], redacted: Iterable[str], default: int) -> int:
@@ -188,13 +194,23 @@ class _StreamSurface(Enum):
     OPAQUE_SSE = auto()
 
 
+async def _sanitized_in_chunks(text: str, sanitized_chunk: Callable[[str], Awaitable[str | None]]) -> str | None:
+    chunks: Final = split_text_at_whitespace(text, MODEL_ARMOR_TEXT_CHUNK_CHARACTERS)
+    sanitized_chunks: Final = tuple([await sanitized_chunk(chunk) if chunk.strip() else None for chunk in chunks])
+    sanitized: Final = "".join(
+        chunk if scanned is None else scanned for chunk, scanned in zip(chunks, sanitized_chunks)
+    )
+    return sanitized if sanitized != text else None
+
+
 class ModelArmorAPIError(Exception):
     """Model Armor API failure (non-2xx), distinct from a content-block decision so
     hooks can honor fail_on_error. The detail is already sanitized per configuration."""
 
-    def __init__(self, detail: str):
+    def __init__(self, detail: str, summary: str | None = None):
         super().__init__(detail)
         self.detail = detail
+        self.summary = detail if summary is None else summary
 
 
 _SCANNED_CONTENT_KEYS: Final = frozenset({"text", "sanitizedText", "findings", "maliciousUriMatchedItems"})
@@ -293,7 +309,7 @@ class ModelArmorGuardrail(CustomGuardrail, VertexBase):
 
     def _create_sanitize_request(
         self, content: str, source: Literal["user_prompt", "model_response"]
-    ) -> dict[str, object]:
+    ) -> Mapping[str, object]:
         """Create request body for Model Armor API with correct camelCase field names."""
         if source == "user_prompt":
             return {"userPromptData": {"text": content}}
@@ -320,12 +336,11 @@ class ModelArmorGuardrail(CustomGuardrail, VertexBase):
         verbose_proxy_logger.debug("Model Armor: Skipping non-ModelResponse type: %s", type(response).__name__)
         return ""
 
-    def _build_api_error_detail(self, status_code: int, response_text: str) -> str:
-        if self.sanitize_error_detail:
-            return f"Model Armor API error (upstream {status_code})"
-        return f"Model Armor API error (upstream {status_code}): {response_text}"
+    def _api_error(self, status_code: int, response_text: str) -> ModelArmorAPIError:
+        summary: Final = f"Model Armor API error (upstream {status_code})"
+        return ModelArmorAPIError(summary if self.sanitize_error_detail else f"{summary}: {response_text}", summary)
 
-    def _build_block_error_detail(self, message: str, armor_response: Mapping[str, object]) -> dict[str, object]:
+    def _build_block_error_detail(self, message: str, armor_response: Mapping[str, object]) -> Mapping[str, object]:
         if self.sanitize_error_detail:
             return {"error": message}
         return {"error": message, "model_armor_response": armor_response}
@@ -442,24 +457,24 @@ class ModelArmorGuardrail(CustomGuardrail, VertexBase):
                 timeout=self.timeout,
             )
         except httpx.HTTPStatusError as e:
-            detail = self._build_api_error_detail(e.response.status_code, e.response.text)
+            status_error: Final = self._api_error(e.response.status_code, e.response.text)
             verbose_proxy_logger.error(
                 "Model Armor API error - Status: %s, Detail: %s",
                 e.response.status_code,
-                detail,
+                status_error.detail,
             )
-            raise ModelArmorAPIError(detail) from None
+            raise status_error from None
 
         self._log_response_debug(status_code=response.status_code, response_text=response.text)
 
         if response.status_code != 200:
-            detail = self._build_api_error_detail(response.status_code, response.text)
+            api_error: Final = self._api_error(response.status_code, response.text)
             verbose_proxy_logger.error(
                 "Model Armor API error - Status: %s, Detail: %s",
                 response.status_code,
-                detail,
+                api_error.detail,
             )
-            raise ModelArmorAPIError(detail)
+            raise api_error
 
         json_response: Final = _RESPONSE_JSON.validate_python(response.json())
         return _ModelArmorResponseRoot.model_validate(
@@ -553,7 +568,7 @@ class ModelArmorGuardrail(CustomGuardrail, VertexBase):
     def _execution_skipped(result: object) -> bool:
         if not isinstance(result, Mapping):
             return False
-        fields: Final = _FILTER_RESULT_FIELDS.validate_python(result)
+        fields: Final = _STR_KEYED_FIELDS.validate_python(result)
         return fields.get("executionState") == "EXECUTION_SKIPPED" or any(
             map(ModelArmorGuardrail._execution_skipped, fields.values())
         )
@@ -625,6 +640,41 @@ class ModelArmorGuardrail(CustomGuardrail, VertexBase):
             and self._responses_handler().stream_text_fits_message_parts(assembled_response, stream_events)
         )
 
+    @property
+    def _logged_scan_name(self) -> str:
+        return self.guardrail_name or GUARDRAIL_NAME
+
+    def _logged_scan(self, metadata: Mapping[str, object]) -> Mapping[str, object]:
+        scans: Final = metadata.get(MODEL_ARMOR_LOGGED_SCANS_METADATA_KEY)
+        if not isinstance(scans, Mapping):
+            return {}
+        scan: Final = _STR_KEYED_FIELDS.validate_python(scans).get(self._logged_scan_name)
+        return _STR_KEYED_FIELDS.validate_python(scan) if isinstance(scan, Mapping) else {}
+
+    def _logged_scans_with(
+        self, metadata: Mapping[str, object], *, response: object, status: Literal["success", "blocked"]
+    ) -> Mapping[str, object]:
+        scans: Final = metadata.get(MODEL_ARMOR_LOGGED_SCANS_METADATA_KEY)
+        return {
+            **(_STR_KEYED_FIELDS.validate_python(scans) if isinstance(scans, Mapping) else {}),
+            self._logged_scan_name: {"response": response, "status": status},
+        }
+
+    def _logged_scans_with_block(self, metadata: Mapping[str, object]) -> Mapping[str, object]:
+        return self._logged_scans_with(
+            metadata, response=self._logged_scan(metadata).get("response", {}), status="blocked"
+        )
+
+    def _logged_scans_with_added_scan(
+        self, metadata: Mapping[str, object], armor_response: Mapping[str, object], *, blocked: bool
+    ) -> Mapping[str, object]:
+        logged: Final = self._logged_scan(metadata)
+        return self._logged_scans_with(
+            metadata,
+            response=self._append_armor_response(logged.get("response"), self._build_logging_response(armor_response)),
+            status="blocked" if blocked or logged.get("status") == "blocked" else "success",
+        )
+
     @staticmethod
     def _append_armor_response(existing: object, armor_response: object) -> object:
         """Accumulate scan responses so a later text scan does not drop an earlier file scan.
@@ -659,15 +709,12 @@ class ModelArmorGuardrail(CustomGuardrail, VertexBase):
             if isinstance(request_data, dict)
             else {}
         )
-        guardrail_response: Final = metadata.get("_model_armor_response", {})
-
-        # Determine status – default to "success" but prefer the explicit value if present.
-        guardrail_status: Final[GuardrailStatus] = metadata.get("_model_armor_status", "success")
-
+        logged_scan: Final = self._logged_scan(metadata)
         self.add_standard_logging_guardrail_information_to_request_data(
-            guardrail_json_response=guardrail_response,
+            guardrail_json_response=logged_scan.get("response", {}),
             request_data=request_data,
-            guardrail_status=guardrail_status,
+            guardrail_status="guardrail_intervened" if logged_scan.get("status") == "blocked" else "success",
+            guardrail_provider="model_armor",
             duration=duration,
             start_time=start_time,
             end_time=end_time,
@@ -726,7 +773,7 @@ class ModelArmorGuardrail(CustomGuardrail, VertexBase):
             )
             verbose_proxy_logger.warning("Model Armor: %s", reason)
             if fail_on_error:
-                metadata["_model_armor_status"] = "blocked"
+                metadata[MODEL_ARMOR_LOGGED_SCANS_METADATA_KEY] = self._logged_scans_with_block(metadata)
                 raise self._unscannable_block_error(reason)
 
         for attachment in attachments:
@@ -738,7 +785,7 @@ class ModelArmorGuardrail(CustomGuardrail, VertexBase):
                 verbose_proxy_logger.warning("Model Armor: %s", reason)
                 if not fail_on_error:
                     continue
-                metadata["_model_armor_status"] = "blocked"
+                metadata[MODEL_ARMOR_LOGGED_SCANS_METADATA_KEY] = self._logged_scans_with_block(metadata)
                 raise self._unscannable_block_error(reason)
 
             try:
@@ -765,20 +812,90 @@ class ModelArmorGuardrail(CustomGuardrail, VertexBase):
             # masking fallback. Any finding must block, even when mask_request_content is enabled,
             # otherwise a PII-only (SDP deidentify) document would pass through unscrubbed.
             blocked = self._should_block_content(armor_response, allow_sanitization=False)
-            metadata["_model_armor_response"] = self._append_armor_response(
-                metadata.get("_model_armor_response"),
-                self._build_logging_response(armor_response),
+            metadata[MODEL_ARMOR_LOGGED_SCANS_METADATA_KEY] = self._logged_scans_with_added_scan(
+                metadata, armor_response, blocked=blocked
             )
-            if blocked or metadata.get("_model_armor_status") == "blocked":
-                metadata["_model_armor_status"] = "blocked"
-            else:
-                metadata["_model_armor_status"] = "success"
 
             if blocked:
                 raise HTTPException(
                     status_code=400,
                     detail=self._build_block_error_detail("Content blocked by Model Armor", armor_response),
                 )
+
+    async def _scanned_prompt_text(
+        self, content: str, data: dict[str, object], hook_name: str, *, tool_output: bool
+    ) -> str | None:
+        from litellm.proxy.common_utils.callback_utils import (
+            add_guardrail_to_applied_guardrails_header,
+        )
+
+        try:
+            armor_response: Final = await self.make_model_armor_request(
+                content=content, source="user_prompt", request_data=data
+            )
+            blocked: Final = self._should_block_content(armor_response, allow_sanitization=self.mask_request_content)
+            _, metadata = get_or_create_metadata_bucket(data)
+            metadata[MODEL_ARMOR_LOGGED_SCANS_METADATA_KEY] = self._logged_scans_with_added_scan(
+                metadata, armor_response, blocked=blocked
+            )
+            add_guardrail_to_applied_guardrails_header(request_data=data, guardrail_name=self.guardrail_name)
+            if blocked:
+                raise HTTPException(
+                    status_code=400,
+                    detail=self._build_block_error_detail("Content blocked by Model Armor", armor_response),
+                )
+            incomplete: Final = self._incomplete_scan_error(
+                armor_response,
+                skipped_filter_fails=tool_output,
+                owes_a_rewrite=tool_output and self.mask_request_content,
+            )
+            if incomplete is not None:
+                raise incomplete
+        except ModelArmorAPIError as e:
+            self._raise_if_fail_closed(e)
+            return None
+        except HTTPException:
+            raise
+        except Exception as e:
+            verbose_proxy_logger.error("Model Armor %s error: %s", hook_name, str(e), exc_info=True)
+            if self.optional_params.get("fail_on_error", True):
+                raise
+            return None
+        sanitized_content: Final = self._get_sanitized_content(armor_response) if self.mask_request_content else None
+        return sanitized_content if sanitized_content and sanitized_content != content else None
+
+    async def _scan_request_texts(
+        self, messages: Sequence[AllMessageValues], data: dict[str, object], hook_name: str
+    ) -> None:
+        from litellm.litellm_core_utils.prompt_templates.common_utils import (
+            current_turn_tool_output_fields,
+            get_last_user_message,
+            messages_with_tool_output_texts,
+            set_last_user_message,
+        )
+
+        content: Final = get_last_user_message(list(messages))
+        tool_fields: Final = (
+            () if effective_skip_tool_message_for_guardrail(self) else current_turn_tool_output_fields(messages)
+        )
+        sanitized_content: Final = (
+            await self._scanned_prompt_text(content, data, hook_name, tool_output=False) if content else None
+        )
+        scan_tool_output_chunk: Final = partial(
+            self._scanned_prompt_text, data=data, hook_name=hook_name, tool_output=True
+        )
+        sanitized_tool_texts: Final = await gather_then_raise_first_failure(
+            _sanitized_in_chunks(field.text, scan_tool_output_chunk) for field in tool_fields
+        )
+        tool_output_rewrites: Final = {
+            field: text for field, text in zip(tool_fields, sanitized_tool_texts) if text is not None
+        }
+        if sanitized_content is None and not tool_output_rewrites:
+            return
+        rewritten: Final = list(messages_with_tool_output_texts(messages, tool_output_rewrites))
+        data["messages"] = (
+            rewritten if sanitized_content is None else set_last_user_message(rewritten, sanitized_content)
+        )
 
     @log_guardrail_information
     async def async_pre_call_hook(
@@ -791,10 +908,6 @@ class ModelArmorGuardrail(CustomGuardrail, VertexBase):
         """Pre-call hook to sanitize user prompts."""
         verbose_proxy_logger.debug("Inside Model Armor Pre-Call Hook")
 
-        from litellm.proxy.common_utils.callback_utils import (
-            add_guardrail_to_applied_guardrails_header,
-        )
-
         event_type = GuardrailEventHooks.pre_call
         if call_type == CallTypes.call_mcp_tool.value:
             event_type = GuardrailEventHooks.pre_mcp_call
@@ -806,78 +919,8 @@ class ModelArmorGuardrail(CustomGuardrail, VertexBase):
             verbose_proxy_logger.warning("Model Armor: not running guardrail. No messages in data")
             return data
 
-        # Extract content from messages using helper from common_utils
-        from litellm.litellm_core_utils.prompt_templates.common_utils import (
-            get_last_user_message,
-        )
-
         await self._scan_request_files(messages=messages, data=data)
-
-        content: Final = get_last_user_message(messages)
-        if not content:
-            return data
-
-        # Make Model Armor request
-        try:
-            armor_response: Final = await self.make_model_armor_request(
-                content=content,
-                source="user_prompt",
-                request_data=data,
-            )
-
-            # Store the armor response for logging
-            # Attach Model Armor response + evaluation status directly to the per-request metadata to avoid
-            #   race-conditions between concurrent requests which share the same guardrail instance.
-            #   This ensures each request logs its own Model Armor response instead of a potentially stale value
-            #   overwritten by another coroutine.
-            blocked: Final = self._should_block_content(armor_response, allow_sanitization=self.mask_request_content)
-            if isinstance(data, dict):
-                _, metadata = get_or_create_metadata_bucket(data)  # ensures metadata exists and is unique per request
-                # Accumulate so a prior file scan on the same request is not overwritten by this text scan.
-                metadata["_model_armor_response"] = self._append_armor_response(
-                    metadata.get("_model_armor_response"),
-                    self._build_logging_response(armor_response),
-                )
-                # Pre-compute guardrail status for downstream logging. A blocked response will eventually raise
-                #   an HTTPException, however in scenarios where the caller decides to ignore the exception (e.g.
-                #   fail_on_error=False) we still want the correct status reflected.
-                if blocked or metadata.get("_model_armor_status") == "blocked":
-                    metadata["_model_armor_status"] = "blocked"
-                else:
-                    metadata["_model_armor_status"] = "success"
-
-            # Add guardrail to applied_guardrails BEFORE potential blocking
-            # This ensures guardrail is recorded even when it blocks the request
-            add_guardrail_to_applied_guardrails_header(request_data=data, guardrail_name=self.guardrail_name)
-
-            # Check if content should be blocked
-            if blocked:
-                raise HTTPException(
-                    status_code=400,
-                    detail=self._build_block_error_detail("Content blocked by Model Armor", armor_response),
-                )
-
-            # If mask_request_content is enabled, update messages with sanitized content
-            if self.mask_request_content:
-                sanitized_content: Final = self._get_sanitized_content(armor_response)
-                if sanitized_content and sanitized_content != content:
-                    # Use the helper to set the last user message with sanitized content
-                    from litellm.litellm_core_utils.prompt_templates.common_utils import (
-                        set_last_user_message,
-                    )
-
-                    data["messages"] = set_last_user_message(messages, sanitized_content)
-
-        except ModelArmorAPIError as e:
-            self._raise_if_fail_closed(e)
-        except HTTPException:
-            raise
-        except Exception as e:
-            verbose_proxy_logger.error("Model Armor pre-call error: %s", str(e), exc_info=True)
-            # Depending on configuration, either fail or continue
-            if self.optional_params.get("fail_on_error", True):
-                raise
-
+        await self._scan_request_texts(messages=messages, data=data, hook_name="pre-call")
         return data
 
     @log_guardrail_information
@@ -890,10 +933,6 @@ class ModelArmorGuardrail(CustomGuardrail, VertexBase):
         """During-call hook to sanitize user prompts in parallel with LLM call."""
         verbose_proxy_logger.debug("Inside Model Armor Moderation Hook")
 
-        from litellm.proxy.common_utils.callback_utils import (
-            add_guardrail_to_applied_guardrails_header,
-        )
-
         event_type = GuardrailEventHooks.during_call
         if call_type == CallTypes.call_mcp_tool.value:
             event_type = GuardrailEventHooks.during_mcp_call
@@ -905,69 +944,8 @@ class ModelArmorGuardrail(CustomGuardrail, VertexBase):
             verbose_proxy_logger.warning("Model Armor: not running guardrail. No messages in data")
             return data
 
-        # Extract content from messages
-        from litellm.litellm_core_utils.prompt_templates.common_utils import (
-            get_last_user_message,
-        )
-
         await self._scan_request_files(messages=messages, data=data)
-
-        content: Final = get_last_user_message(messages)
-        if not content:
-            return data
-
-        # Make Model Armor request
-        try:
-            armor_response: Final = await self.make_model_armor_request(
-                content=content,
-                source="user_prompt",
-                request_data=data,
-            )
-
-            blocked: Final = self._should_block_content(armor_response, allow_sanitization=self.mask_request_content)
-            # Store the armor response for logging
-            if isinstance(data, dict):
-                _, metadata = get_or_create_metadata_bucket(data)
-                # Accumulate so a prior file scan on the same request is not overwritten by this text scan.
-                metadata["_model_armor_response"] = self._append_armor_response(
-                    metadata.get("_model_armor_response"),
-                    self._build_logging_response(armor_response),
-                )
-                if blocked or metadata.get("_model_armor_status") == "blocked":
-                    metadata["_model_armor_status"] = "blocked"
-                else:
-                    metadata["_model_armor_status"] = "success"
-
-            # Add guardrail to applied_guardrails BEFORE potential blocking
-            # This ensures guardrail is recorded even when it blocks the request
-            add_guardrail_to_applied_guardrails_header(request_data=data, guardrail_name=self.guardrail_name)
-
-            # Check if content should be blocked
-            if blocked:
-                raise HTTPException(
-                    status_code=400,
-                    detail=self._build_block_error_detail("Content blocked by Model Armor", armor_response),
-                )
-
-            # If mask_request_content is enabled, update messages with sanitized content
-            if self.mask_request_content:
-                sanitized_content: Final = self._get_sanitized_content(armor_response)
-                if sanitized_content and sanitized_content != content:
-                    from litellm.litellm_core_utils.prompt_templates.common_utils import (
-                        set_last_user_message,
-                    )
-
-                    data["messages"] = set_last_user_message(messages, sanitized_content)
-
-        except ModelArmorAPIError as e:
-            self._raise_if_fail_closed(e)
-        except HTTPException:
-            raise
-        except Exception as e:
-            verbose_proxy_logger.error("Model Armor moderation error: %s", str(e), exc_info=True)
-            if self.optional_params.get("fail_on_error", True):
-                raise
-
+        await self._scan_request_texts(messages=messages, data=data, hook_name="moderation")
         return data
 
     @log_guardrail_information
@@ -1003,6 +981,12 @@ class ModelArmorGuardrail(CustomGuardrail, VertexBase):
                 else self._should_block_content(armor_response, allow_sanitization=self.mask_response_content)
             )
             self._log_post_call_armor_response(data, armor_response, blocked=blocked)
+            _, metadata = get_or_create_metadata_bucket(data)
+            metadata[MODEL_ARMOR_LOGGED_SCANS_METADATA_KEY] = self._logged_scans_with(
+                metadata,
+                response=self._build_logging_response(armor_response),
+                status="blocked" if blocked else "success",
+            )
 
             # Add guardrail to applied_guardrails BEFORE potential blocking
             # This ensures guardrail is recorded even when it blocks the request
@@ -1174,24 +1158,120 @@ class ModelArmorGuardrail(CustomGuardrail, VertexBase):
         )
 
     @staticmethod
-    def _latest_turn_text(messages: Sequence[AllMessageValues]) -> str:
+    def _latest_turn_text(
+        messages: Sequence[AllMessageValues], scanned_apart: frozenset[int | str] = frozenset()
+    ) -> str:
         roles: Final = tuple(message["role"] for message in messages)
         if roles[-1] in ("user", "tool", "function"):
             return get_last_user_message(list(messages)) or ""
         latest_user: Final = max((index for index, role in enumerate(roles) if role == "user"), default=0)
         turn_start: Final = next((index + 1 for index in range(latest_user - 1, -1, -1) if roles[index] != "user"), 0)
-        return "\n".join(filter(None, map(convert_content_list_to_str, messages[turn_start:])))
+        turn_messages: Final = (
+            message
+            for index, message in enumerate(messages[turn_start:], turn_start)
+            if index not in scanned_apart or message["role"] not in ("tool", "function")
+        )
+        return "\n".join(filter(None, map(convert_content_list_to_str, turn_messages)))
 
-    def _logged_content(
+    def _contents_to_scan(
         self,
         inputs: GenericGuardrailAPIInputs,
         request_data: Mapping[str, object],
         input_type: Literal["request", "response"],
         texts: tuple[str, ...],
+    ) -> tuple[str, ...]:
+        mirrors_hooks: Final = self._event_hook_is_event_type(
+            GuardrailEventHooks.logging_only
+        ) and not effective_scan_only_tool_results_for_guardrail(self)
+        contents: Final = (
+            ("\n".join(texts),)
+            if not mirrors_hooks
+            else self._logged_request_contents(inputs, texts)
+            if input_type == "request"
+            else (self._logged_response_content(inputs, request_data, texts),)
+        )
+        return tuple(content for content in contents if content.strip())
+
+    async def _scan_or_none(
+        self,
+        text: str,
+        *,
+        scanned: Callable[[str], Awaitable[_ModelArmorResponse]],
+        fails_open: Callable[[Exception], bool],
+    ) -> _ModelArmorResponse | None:
+        try:
+            return await scanned(text)
+        except Exception as e:
+            if not fails_open(e):
+                raise
+            return None
+
+    @staticmethod
+    async def _scan_outcome(
+        text: str, scanned: Callable[[str], Awaitable[_ModelArmorResponse]]
+    ) -> _ModelArmorResponse | Exception:
+        try:
+            return await scanned(text)
+        except Exception as e:  # noqa: BLE001  # a logging_only scan that fails is logged in its request's one entry
+            verbose_proxy_logger.warning("Model Armor logging_only scan failed: %s", e)
+            return e
+
+    def _logged_outcome(self, outcome: _ModelArmorResponse | Exception, *, alone: bool) -> object:
+        if not isinstance(outcome, Exception):
+            return self._build_logging_response(outcome)
+        if alone:
+            return str(outcome)
+        if isinstance(outcome, ModelArmorAPIError):
+            return {"error": outcome.summary}
+        return {"error": type(outcome).__name__}
+
+    def _record_scans(
+        self,
+        outcomes: tuple[_ModelArmorResponse | Exception, ...],
+        *,
+        request_data: dict[str, object],
+        start_time: float,
+        mask: bool,
+        partial_scan_fails: bool,
+    ) -> None:
+        logged: Final = tuple(self._logged_outcome(outcome, alone=len(outcomes) == 1) for outcome in outcomes)
+        end_time: Final = time.time()
+        self.add_standard_logging_guardrail_information_to_request_data(
+            guardrail_json_response=logged[0] if len(logged) == 1 else list(logged),
+            request_data=request_data,
+            guardrail_status=self._scans_status(outcomes, mask=mask, partial_scan_fails=partial_scan_fails),
+            guardrail_provider="model_armor",
+            start_time=start_time,
+            end_time=end_time,
+            duration=end_time - start_time,
+        )
+
+    def _scans_status(
+        self, outcomes: tuple[_ModelArmorResponse | Exception, ...], *, mask: bool, partial_scan_fails: bool
+    ) -> Literal["guardrail_flagged", "guardrail_failed_to_respond", "success"]:
+        scans: Final = tuple(outcome for outcome in outcomes if not isinstance(outcome, Exception))
+        if any(self._should_block_content(scan, allow_sanitization=mask) for scan in scans):
+            return "guardrail_flagged"
+        if len(scans) < len(outcomes) or (partial_scan_fails and any(self._skipped_a_filter(scan) for scan in scans)):
+            return "guardrail_failed_to_respond"
+        return "success"
+
+    def _logged_request_contents(self, inputs: GenericGuardrailAPIInputs, texts: tuple[str, ...]) -> tuple[str, ...]:
+        messages: Final = inputs.get("structured_messages")
+        if not messages:
+            return ("\n".join(texts),)
+        tool_fields: Final = (
+            () if effective_skip_tool_message_for_guardrail(self) else current_turn_tool_output_fields(messages)
+        )
+        prompt: Final = self._latest_turn_text(messages, frozenset(field.path[0] for field in tool_fields))
+        tool_output_chunks: Final = chain.from_iterable(
+            split_text_at_whitespace(field.text, MODEL_ARMOR_TEXT_CHUNK_CHARACTERS) for field in tool_fields
+        )
+        return (*((prompt,) if prompt else ()), *tool_output_chunks)
+
+    def _logged_response_content(
+        self, inputs: GenericGuardrailAPIInputs, request_data: Mapping[str, object], texts: tuple[str, ...]
     ) -> str:
-        if input_type == "request":
-            messages: Final = inputs.get("structured_messages")
-            return self._latest_turn_text(messages) if messages else "\n".join(texts)
         response: Final = request_data.get("response")
         legacy_function_call: Final = isinstance(response, litellm.ModelResponse) and any(
             choice.message.function_call for choice in response.choices
@@ -1426,8 +1506,11 @@ class ModelArmorGuardrail(CustomGuardrail, VertexBase):
             # Attach Model Armor response & status to this request's metadata to avoid race conditions
             if isinstance(request_data, dict):
                 _, metadata = get_or_create_metadata_bucket(request_data)
-                metadata["_model_armor_response"] = self._build_logging_response(armor_response)
-                metadata["_model_armor_status"] = "blocked" if blocked else "success"
+                metadata[MODEL_ARMOR_LOGGED_SCANS_METADATA_KEY] = self._logged_scans_with(
+                    metadata,
+                    response=self._build_logging_response(armor_response),
+                    status="blocked" if blocked else "success",
+                )
 
             # Add guardrail to applied_guardrails BEFORE potential blocking
             # This ensures guardrail is recorded even when it blocks the request
@@ -1493,12 +1576,11 @@ class ModelArmorGuardrail(CustomGuardrail, VertexBase):
     ) -> GenericGuardrailAPIInputs:
         logging_only: Final = self._event_hook_is_event_type(GuardrailEventHooks.logging_only)
         unique_texts: Final = tuple(dict.fromkeys(text for text in inputs.get("texts") or () if text.strip()))
-        content: Final = (
-            self._logged_content(inputs, request_data, input_type, unique_texts)
-            if logging_only and not effective_scan_only_tool_results_for_guardrail(self)
-            else "\n".join(unique_texts)
+        logged_request: Final = (
+            logging_only and input_type == "request" and not effective_scan_only_tool_results_for_guardrail(self)
         )
-        if not content:
+        contents: Final = self._contents_to_scan(inputs, request_data, input_type, unique_texts)
+        if not contents:
             return inputs
 
         source: Final[Literal["user_prompt", "model_response"]] = (
@@ -1539,29 +1621,25 @@ class ModelArmorGuardrail(CustomGuardrail, VertexBase):
                 raise incomplete
             return scan
 
-        try:
-            armor_response: Final = await scanned(content)
-        except Exception as e:
-            if not fails_open(e):
-                raise
+        scan_or_none: Final = partial(self._scan_or_none, scanned=scanned, fails_open=fails_open)
+        record_scans: Final = partial(
+            self._record_scans,
+            request_data=request_data,
+            start_time=start_time,
+            mask=mask,
+            partial_scan_fails=fails_on_a_skipped_filter,
+        )
+
+        if logged_request:
+            record_scans(tuple(await asyncio.gather(*(self._scan_outcome(text, scanned) for text in contents))))
             return inputs
 
+        content: Final = contents[0]
+        armor_response: Final = await scan_or_none(content)
+        if armor_response is None:
+            return inputs
+        record_scans((armor_response,))
         flagged: Final = self._should_block_content(armor_response, allow_sanitization=mask)
-        partly_scanned: Final = fails_on_a_skipped_filter and self._skipped_a_filter(armor_response)
-        end_time: Final = time.time()
-        self.add_standard_logging_guardrail_information_to_request_data(
-            guardrail_json_response=self._build_logging_response(armor_response),
-            request_data=request_data,
-            guardrail_status="guardrail_flagged"
-            if flagged
-            else "guardrail_failed_to_respond"
-            if partly_scanned
-            else "success",
-            guardrail_provider="model_armor",
-            start_time=start_time,
-            end_time=end_time,
-            duration=end_time - start_time,
-        )
         if flagged and not logging_only:
             raise HTTPException(
                 status_code=400,

@@ -29,6 +29,7 @@ from litellm.repositories.table_repositories import (
     PolicyRepository,
     SpendLogGuardrailIndexRepository,
 )
+from litellm.types.guardrails import SupportedGuardrailIntegrations
 from litellm.types.llms.base import LiteLLMBaseModel
 
 if TYPE_CHECKING:
@@ -883,6 +884,11 @@ def _usage_log_entry_from_row(
             reason_val = resp[:500]
         elif isinstance(resp, dict):
             reason_val = str(resp)[:500]
+        elif (
+            isinstance(resp, list)
+            and entry_for_guardrail.get("guardrail_provider") == SupportedGuardrailIntegrations.MODEL_ARMOR.value
+        ):
+            reason_val = str(sorted(iter_items(resp), key=_model_armor_scan_rank))[:500]
     if action_filter and action_val != action_filter:
         return None
     ts: Final = sl.startTime.isoformat() if hasattr(sl.startTime, "isoformat") else str(sl.startTime)
@@ -897,6 +903,16 @@ def _usage_log_entry_from_row(
         output_snippet=_snippet(sl.response),
         reason=reason_val,
     )
+
+
+def _model_armor_scan_rank(scan: object) -> int:
+    fields: Final = as_str_mapping(scan)
+    if fields is None:
+        return 2
+    result: Final = as_str_mapping(fields.get("sanitizationResult")) or fields
+    if result.get("filterMatchState") == "MATCH_FOUND":
+        return 0
+    return 1 if "error" in fields else 2
 
 
 def _snippet(text: object, max_len: int = 200) -> str | None:
