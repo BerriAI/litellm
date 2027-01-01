@@ -70,6 +70,14 @@ pub struct CooldownValue {
     pub cooldown_time: f64,
 }
 
+impl CooldownValue {
+    /// The host's answer for a deployment whose cooldown is over but which another request is
+    /// probing: skipped while any other deployment can serve the request.
+    pub(crate) fn is_probe_hold(&self) -> bool {
+        self.status_code == "probe_hold"
+    }
+}
+
 fn whole_as_int<S: serde::Serializer>(value: &f64, serializer: S) -> Result<S::Ok, S::Error> {
     if value.fract() == 0.0 && value.abs() < i64::MAX as f64 {
         serializer.serialize_i64(*value as i64)
@@ -443,8 +451,8 @@ impl<'a, C: RouterCache> Health<'a, C> {
         &self,
         ids: &[String],
     ) -> Result<Vec<(String, CooldownValue)>, Error> {
-        let values = self.cache.get_cooldowns(ids).await?;
         let now = self.now();
+        let values = self.cache.get_cooldowns(ids).await?;
         Ok(ids
             .iter()
             .zip(values)
@@ -475,7 +483,8 @@ impl<'a, C: RouterCache> Health<'a, C> {
             .filter_map(|(id, batch_id)| {
                 found
                     .iter()
-                    .find(|(cooled, _)| cooled == id || cooled == batch_id)
+                    .filter(|(cooled, _)| cooled == id || cooled == batch_id)
+                    .min_by_key(|(_, value)| value.is_probe_hold())
                     .map(|(_, value)| (id.clone(), value.clone()))
             })
             .collect())
@@ -919,6 +928,38 @@ mod tests {
 
     fn settings(dynamic: RouterDynamicConfig) -> Settings {
         Settings::new(&RouterConfig::default(), Arc::new(dynamic))
+    }
+
+    #[tokio::test]
+    async fn a_batch_cooldown_outweighs_a_probe_hold() {
+        let cache = InMemoryRouterCache::default();
+        let health = health(&cache);
+        let cooldown = |status: &str| CooldownValue {
+            exception_received: String::new(),
+            status_code: status.to_owned(),
+            timestamp: health.now(),
+            cooldown_time: 60.0,
+        };
+        let (minute, id) = (Duration::from_secs(60), "a".to_owned());
+        cache
+            .put_cooldown(&id, &cooldown("probe_hold"), minute)
+            .await
+            .unwrap();
+        let held = health
+            .cooling(std::slice::from_ref(&id), true)
+            .await
+            .unwrap();
+        cache
+            .put_cooldown(&batch_cooldown_id(&id), &cooldown("429"), minute)
+            .await
+            .unwrap();
+        let cooled = health
+            .cooling(std::slice::from_ref(&id), true)
+            .await
+            .unwrap();
+
+        assert!(held[0].1.is_probe_hold());
+        assert_eq!(cooled[0].1.status_code, "429");
     }
 
     #[rstest]

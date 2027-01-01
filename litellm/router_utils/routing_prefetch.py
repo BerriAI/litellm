@@ -12,6 +12,7 @@ from litellm._logging import verbose_router_logger
 from litellm.caching.redis_batch import Batch, active_request_redis_batches
 from litellm.redis.stores.router_cooldowns import ROUTER_COOLDOWNS_TARGET, ActiveCooldowns, RouterCooldowns
 from litellm.redis.stores.router_usage import ROUTER_USAGE_TARGET, RouterUsage, UsageCounter, UsageRead
+from litellm.router_utils.cooldown_cache import half_open_id
 
 _USAGE_SLOT: Final = "routing_read"
 _COOLDOWNS_SLOT: Final = "routing_cooldowns"
@@ -43,8 +44,10 @@ def arm_cooldowns(store: RouterCooldowns, model_ids: Sequence[str]) -> None:
     request: Final = active_request_redis_batches()
     if request is None or not store.has_redis or _COOLDOWNS_SLOT in request.prefetched:
         return
-    result: Final = store.active(model_ids, batch=Batch.PRE_CALL)
-    request.prefetched[_COOLDOWNS_SLOT] = ArmedCooldowns(frozenset(model_ids), result)
+    windows: Final = map(half_open_id, model_ids) if len(frozenset(model_ids)) > 1 else ()
+    read: Final = (*model_ids, *windows)
+    result: Final = store.active(read, batch=Batch.PRE_CALL)
+    request.prefetched[_COOLDOWNS_SLOT] = ArmedCooldowns(frozenset(read), result)
 
 
 def armed() -> bool:
