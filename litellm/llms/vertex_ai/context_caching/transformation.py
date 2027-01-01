@@ -77,22 +77,18 @@ def extract_ttl_from_cached_messages(messages: Sequence[AllMessageValues]) -> st
             continue
 
         for content_item in content:
-            # Type check to ensure content_item is a dictionary before calling .get()
-            if not isinstance(content_item, dict):
-                continue
-
-            cache_control = content_item.get("cache_control")
-            if not cache_control or not isinstance(cache_control, dict):
-                continue
-
-            if cache_control.get("type") != "ephemeral":
-                continue
-
-            normalized_ttl = _normalize_ttl_to_seconds(cache_control.get("ttl"))
-            if normalized_ttl is not None:
+            if (normalized_ttl := _ephemeral_ttl(content_item)) is not None:
                 return normalized_ttl
 
     return None
+
+
+def _ephemeral_ttl(content_item: object) -> str | None:
+    match content_item:
+        case {"cache_control": {"type": "ephemeral", "ttl": str() as ttl}}:
+            return _normalize_ttl_to_seconds(ttl)
+        case _:
+            return None
 
 
 _TTL_PATTERN: Final = re.compile(r"^([0-9]*\.?[0-9]+)([smh])$")
