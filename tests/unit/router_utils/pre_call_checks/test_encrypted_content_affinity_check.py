@@ -2026,6 +2026,59 @@ class TestStripEncryptedReasoningFromInput:
         ]
 
 
+    def test_strips_nested_encrypted_content_blocks_and_compaction(self):
+        wrapped = ResponsesAPIRequestUtils.wrap_encrypted_content_with_model_id("gAAAAA-blob", "deployment-a")
+        request_input = [
+            {"role": "user", "content": "first turn"},
+            {
+                "type": "agent_message",
+                "author": "subagent",
+                "recipient": "parent",
+                "content": [
+                    {"type": "input_text", "text": "readable report"},
+                    {"type": "encrypted_content", "encrypted_content": wrapped},
+                ],
+            },
+            {
+                "type": "agent_message",
+                "author": "subagent",
+                "recipient": "parent",
+                "content": [{"type": "encrypted_content", "encrypted_content": wrapped}],
+            },
+            {"type": "compaction", "id": "cmp_1", "encrypted_content": wrapped},
+            {
+                "type": "function_call",
+                "name": "lookup",
+                "arguments": "{}",
+                "call_id": "call_1",
+                "encrypted_content": wrapped,
+            },
+        ]
+        ResponsesAPIRequestUtils.strip_encrypted_reasoning_from_input(request_input)
+        assert request_input == [
+            {"role": "user", "content": "first turn"},
+            {
+                "type": "agent_message",
+                "author": "subagent",
+                "recipient": "parent",
+                "content": [{"type": "input_text", "text": "readable report"}],
+            },
+            {"type": "function_call", "name": "lookup", "arguments": "{}", "call_id": "call_1"},
+        ]
+
+    def test_predicate_keeps_nested_encrypted_content_it_selects(self):
+        wrapped = ResponsesAPIRequestUtils.wrap_encrypted_content_with_model_id("gAAAAA-blob", "deployment-a")
+        item = {
+            "type": "agent_message",
+            "content": [{"type": "encrypted_content", "encrypted_content": wrapped}],
+        }
+        request_input = [dict(item)]
+        ResponsesAPIRequestUtils.strip_encrypted_reasoning_from_input(
+            request_input, should_strip=lambda candidate: False
+        )
+        assert request_input == [item]
+
+
 @pytest.mark.asyncio
 async def test_real_router_selection_keeps_origin_reasoning_and_strips_foreign_origin():
     router = litellm.Router(
