@@ -1151,6 +1151,7 @@ from litellm.proxy.pass_through_endpoints.pass_through_endpoints import (
 )
 from litellm.proxy.prometheus_cleanup import mark_dead_workers, mark_worker_exit, remove_created_directories
 from litellm.proxy.public_endpoints import router as public_endpoints_router
+from litellm.proxy.public_endpoints.model_hub_rows import EVERY_MODEL_GROUP, published_model_group_names
 from litellm.proxy.public_endpoints.public_v1 import router as public_v1_router
 from litellm.proxy.rag_endpoints.endpoints import router as rag_router
 from litellm.proxy.rerank_endpoints.endpoints import router as rerank_router
@@ -4717,6 +4718,12 @@ async def _adaptive_router_flusher_loop():
             verbose_proxy_logger.exception("adaptive_router flusher iteration failed")
 
 
+def _names_to_health_check(public_names: Iterable[object]) -> Iterator[str]:
+    for name in public_names:
+        if isinstance(name, str) and name != EVERY_MODEL_GROUP:
+            yield name
+
+
 def _public_wildcard_children(
     public_names: Iterable[str] | None,
     router: Router | None,
@@ -4726,7 +4733,7 @@ def _public_wildcard_children(
     """Background-check entries for public models only a wildcard serves, and their ids; none without a DB to save to."""
     if router is None or not has_db or not public_names:
         return (), frozenset()
-    children: Final = public_wildcard_children(public_names, router, model_groups)
+    children: Final = public_wildcard_children(_names_to_health_check(public_names), router, model_groups)
     return children, deployment_ids(children)
 
 
@@ -21482,8 +21489,28 @@ async def model_deprecations(
     )
 
 
+async def every_model_group_name(router: Router) -> tuple[str, ...]:
+    names: Final = await run_model_listing(
+        partial(
+            get_complete_model_list,
+            key_models=(),
+            team_models=(),
+            proxy_model_list=router.registry().names(),
+            user_model=user_model,
+            infer_model_from_keys=general_settings.get("infer_model_from_keys", False),
+            return_wildcard_routes=False,
+            llm_router=router,
+        )
+    )
+    return tuple(names)
+
+
 def get_model_group_info(
-    llm_router: Router, all_models_str: Sequence[str], model_group: str | None, team_id: str | None = None
+    llm_router: Router,
+    all_models_str: Sequence[str],
+    model_group: str | None,
+    team_id: str | None = None,
+    public_names: Container[str] = (),
 ) -> list[ModelGroupInfoProxy]:
     from litellm.proxy.response_polling.polling_handler import should_use_polling_for_request
 
@@ -21531,10 +21558,9 @@ def get_model_group_info(
             model_groups.append(model_group_info)
 
     ## check for public model groups
-    if litellm.public_model_groups is not None:
-        for mg in model_groups:
-            if mg.model_group in litellm.public_model_groups:
-                mg.is_public_model_group = True
+    for mg in model_groups:
+        if mg.model_group in public_names:
+            mg.is_public_model_group = True
 
     return model_groups
 
@@ -21721,22 +21747,7 @@ async def model_group_info(
         LitellmUserRoles.PROXY_ADMIN_VIEW_ONLY,
     )
     available: Final = (
-        AvailableModels(
-            tuple(
-                await run_model_listing(
-                    partial(
-                        get_complete_model_list,
-                        key_models=(),
-                        team_models=(),
-                        proxy_model_list=llm_router.registry().names(),
-                        user_model=user_model,
-                        infer_model_from_keys=general_settings.get("infer_model_from_keys", False),
-                        return_wildcard_routes=False,
-                        llm_router=llm_router,
-                    )
-                )
-            )
-        )
+        AvailableModels(await every_model_group_name(llm_router))
         if is_proxy_admin and requested_team_id is None
         else await get_available_model_listing_for_user(
             user_api_key_dict=user_api_key_dict,
@@ -21818,6 +21829,7 @@ async def model_group_info(
         ),
     )
     lookup_ids: Final = tuple(dict.fromkeys(lookup_id for _, lookup_id in requested_entries))
+    public_names: Final = await published_model_group_names(llm_router)
     groups_by_lookup_id: Final = MappingProxyType(
         dict(
             zip(
@@ -21827,6 +21839,7 @@ async def model_group_info(
                     all_models_str=lookup_ids,
                     model_group=None,
                     team_id=effective_team_id,
+                    public_names=public_names,
                 ),
                 strict=True,
             )
@@ -21836,7 +21849,7 @@ async def model_group_info(
     return {
         "data": [
             *(
-                _model_group_row_listed_as(groups_by_lookup_id[lookup_id], listed_name, lookup_id)
+                _model_group_row_listed_as(groups_by_lookup_id[lookup_id], listed_name, lookup_id, public_names)
                 for listed_name, lookup_id in requested_entries
             ),
             *(group for group in agent_groups if group.model_group not in verdict.hidden),
@@ -21875,13 +21888,15 @@ def _listing_with_aliases_to_unpaused_models(
     )
 
 
-def _model_group_row_listed_as(row: ModelGroupInfoProxy, listed_name: str, lookup_id: str) -> ModelGroupInfoProxy:
+def _model_group_row_listed_as(
+    row: ModelGroupInfoProxy, listed_name: str, lookup_id: str, public_names: Container[str]
+) -> ModelGroupInfoProxy:
     if listed_name == lookup_id:
         return row
     return row.model_copy(
         update={
             "model_group": listed_name,
-            "is_public_model_group": listed_name in (litellm.public_model_groups or ()),
+            "is_public_model_group": listed_name in public_names,
         }
     )
 
