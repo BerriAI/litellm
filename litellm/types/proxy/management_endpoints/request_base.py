@@ -1,8 +1,11 @@
+from collections.abc import Mapping, Sequence
 from typing import Any  # noqa: TID251  # metadata and models stay Any so existing callers keep type-checking
 
-from pydantic import ConfigDict, field_validator
+from pydantic import ConfigDict, Field, field_validator, model_validator
 
-from litellm.models.team import BudgetLimitEntry
+from litellm.litellm_core_utils.core_helpers import as_str_mapping
+from litellm.models.budget import BudgetLimitList
+from litellm.types.mcp import MCPToolSearchEmbeddingModel, MCPToolSearchRanking
 from litellm.types.utils import LiteLLMPydanticObjectBase
 
 
@@ -18,7 +21,29 @@ class LiteLLM_ObjectPermissionBase(LiteLLMPydanticObjectBase):
     models: list[str] | None = None
     search_tools: list[str] | None = None
     mcp_tool_search_enabled: bool | None = None
+    mcp_tool_search_ranking: MCPToolSearchRanking | None = None
+    mcp_tool_search_embedding_model: MCPToolSearchEmbeddingModel | None = None
     skills: list[str] | None = None
+    apps: Sequence[str] | None = None
+
+    @model_validator(mode="before")
+    @classmethod
+    def reject_unsupported_profile_grants(cls, value: object) -> object:
+        if cls is LiteLLM_ObjectPermissionBase and (as_str_mapping(value) or {}).get("mcp_auth_profiles") is not None:
+            raise ValueError("mcp_auth_profiles can only be set when creating a key")
+        return value
+
+
+class PermissionWithAccounts(LiteLLM_ObjectPermissionBase):
+    model_config = ConfigDict(frozen=True)
+
+    mcp_auth_profiles: Mapping[str, str] | None = Field(
+        default=None,
+        max_length=256,
+        exclude=True,
+        repr=False,  # management alerts print the request
+        description="Proxy admins can map a listed MCP server ID to a configured profile or default. Omit to inherit.",
+    )
 
 
 class GenerateRequestBase(LiteLLMPydanticObjectBase):
@@ -40,7 +65,7 @@ class GenerateRequestBase(LiteLLMPydanticObjectBase):
     rpm_limit: int | None = None
 
     budget_duration: str | None = None
-    budget_limits: list[BudgetLimitEntry] | None = None  # multiple concurrent budget windows
+    budget_limits: BudgetLimitList | None = None
     allowed_cache_controls: list[object] | None = []
     config: dict[object, object] | None = {}
     permissions: dict[object, object] | None = {}

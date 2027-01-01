@@ -109,3 +109,5 @@ async def test_should_build_frame_from_rows_recovered_for_double_hashed_keys(mon
 
     assert result["api_key_alias"].to_list() == ["joined", "batch-worker"]
     assert result["team_id"].to_list() == ["team-0", "team-1"]
+
+

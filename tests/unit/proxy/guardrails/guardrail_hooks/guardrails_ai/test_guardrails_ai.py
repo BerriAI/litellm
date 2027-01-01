@@ -1,3 +1,4 @@
+import json
 from unittest.mock import AsyncMock, patch
 
 import httpx
@@ -227,3 +228,160 @@ async def test_guardrails_ai_process_input():
 
         # Should keep original content when no output fields are present
         assert result["messages"][0]["content"] == "Original message"
+
+
+class _RecordingGuardrailsClient:
+    def __init__(self, status_code: int, body: dict[str, object]) -> None:
+        self.status_code = status_code
+        self.body = body
+        self.posts: list[dict[str, object]] = []
+
+    async def post(self, **kwargs: object) -> httpx.Response:
+        self.posts.append(kwargs)
+        return httpx.Response(self.status_code, json=self.body)
+
+
+def _guardrails_ai() -> GuardrailsAI:
+    return GuardrailsAI(guardrail_name="test_guard", api_base="http://guardrails.test", guard_name="gibberish_guard")
+
+
+@pytest.mark.asyncio
+async def test_guardrails_ai_api_request_returns_the_passing_verdict(monkeypatch: pytest.MonkeyPatch) -> None:
+    verdict = {"callId": "call-1", "rawLlmOutput": "hello", "validatedOutput": "hello", "validationPassed": True}
+    client = _RecordingGuardrailsClient(200, verdict)
+    monkeypatch.setattr(litellm, "module_level_aclient", client)
+
+    result = await _guardrails_ai().make_guardrails_ai_api_request(llm_output="hello", request_data={})
+
+    assert result == verdict
+    assert client.posts[0]["url"] == "http://guardrails.test/guards/gibberish_guard/validate"
+    assert json.loads(client.posts[0]["data"]) == {"llmOutput": "hello"}
+
+
+@pytest.mark.asyncio
+async def test_guardrails_ai_api_request_blocks_a_failed_validation(monkeypatch: pytest.MonkeyPatch) -> None:
+    verdict = {"callId": "call-2", "rawLlmOutput": "asdfgh", "validationPassed": False}
+    monkeypatch.setattr(litellm, "module_level_aclient", _RecordingGuardrailsClient(200, verdict))
+
+    with pytest.raises(HTTPException) as exc_info:
+        await _guardrails_ai().make_guardrails_ai_api_request(llm_output="asdfgh", request_data={})
+
+    assert exc_info.value.status_code == 400
+    assert exc_info.value.detail == {"error": "Violated guardrail policy", "guardrails_ai_response": verdict}
+
+
+@pytest.mark.asyncio
+async def test_guardrails_ai_pre_call_request_returns_the_first_output_text(monkeypatch: pytest.MonkeyPatch) -> None:
+    body = {"outputs": [{"name": "text", "shape": [1], "datatype": "BYTES", "data": ["cleaned text"]}]}
+    client = _RecordingGuardrailsClient(200, body)
+    monkeypatch.setattr(litellm, "module_level_aclient", client)
+
+    result = await _guardrails_ai().make_guardrails_ai_api_request_pre_call_request(
+        text_input="raw text", request_data={}
+    )
+
+    assert result == "cleaned text"
+    assert json.loads(client.posts[0]["data"])["inputs"][0]["data"] == ["raw text"]
+
+
+class _EchoingGuardrailsClient:
+    def __init__(self, rewrite: str | None) -> None:
+        self.rewrite = rewrite
+
+    async def post(self, **kwargs: object) -> httpx.Response:
+        sent = json.loads(str(kwargs["data"]))["llmOutput"]
+        validated = sent if self.rewrite is None else self.rewrite
+        return httpx.Response(
+            200,
+            json={"callId": "call-3", "rawLlmOutput": sent, "validatedOutput": validated, "validationPassed": True},
+        )
+
+
+def _system_then_two_user_messages_with_an_image() -> list[dict[str, object]]:
+    return [
+        {"role": "system", "content": "You are a helpful assistant"},
+        {"role": "user", "content": "What is in this picture?"},
+        {
+            "role": "user",
+            "content": [
+                {"type": "text", "text": "Describe it in one line"},
+                {"type": "image_url", "image_url": {"url": "https://example.com/cat.png"}},
+            ],
+        },
+    ]
+
+
+@pytest.mark.asyncio
+async def test_guardrails_ai_logging_hook_logs_the_messages_as_sent_when_the_guard_changes_nothing(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(litellm, "module_level_aclient", _EchoingGuardrailsClient(rewrite=None))
+
+    logged_kwargs, _ = await _guardrails_ai().async_logging_hook(
+        kwargs={"messages": _system_then_two_user_messages_with_an_image()}, result=None, call_type="acompletion"
+    )
+
+    assert logged_kwargs["messages"] == _system_then_two_user_messages_with_an_image()
+
+
+@pytest.mark.asyncio
+async def test_guardrails_ai_logging_hook_logs_the_guard_rewrite_as_the_last_user_message(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(litellm, "module_level_aclient", _EchoingGuardrailsClient(rewrite="Describe the [REDACTED]"))
+    messages = _system_then_two_user_messages_with_an_image()
+
+    logged_kwargs, _ = await _guardrails_ai().async_logging_hook(
+        kwargs={"messages": messages}, result=None, call_type="acompletion"
+    )
+
+    assert logged_kwargs["messages"] == [messages[0], {"role": "user", "content": "Describe the [REDACTED]"}]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "call_type, messages",
+    [
+        ("aembedding", [{"role": "user", "content": "my phone is 212-555-0187"}]),
+        ("acompletion", [{"role": "system", "content": "You are a helpful assistant"}]),
+        ("acompletion", None),
+    ],
+    ids=["not_a_chat_call", "no_user_message", "no_messages"],
+)
+async def test_guardrails_ai_logging_hook_skips_the_guard_when_there_is_no_chat_prompt_to_validate(
+    monkeypatch: pytest.MonkeyPatch, call_type: str, messages: list[dict[str, object]] | None
+) -> None:
+    client = _RecordingGuardrailsClient(200, {"validatedOutput": "[REDACTED]", "validationPassed": True})
+    monkeypatch.setattr(litellm, "module_level_aclient", client)
+    kwargs = {"messages": messages}
+
+    logged_kwargs, logged_result = await _guardrails_ai().async_logging_hook(
+        kwargs=kwargs, result="reply", call_type=call_type
+    )
+
+    assert (logged_kwargs, logged_result) == ({"messages": messages}, "reply")
+    assert client.posts == []
+
+
+@pytest.mark.asyncio
+async def test_guardrails_ai_logging_hook_logs_the_rewrite_from_an_inputs_format_guard(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    body = {"outputs": [{"name": "text", "shape": [1], "datatype": "BYTES", "data": ["my phone is [REDACTED]"]}]}
+    client = _RecordingGuardrailsClient(200, body)
+    monkeypatch.setattr(litellm, "module_level_aclient", client)
+    guardrail = GuardrailsAI(
+        guardrail_name="test_guard",
+        api_base="http://guardrails.test",
+        guard_name="pii_guard",
+        guardrails_ai_api_input_format="inputs",
+    )
+
+    logged_kwargs, _ = await guardrail.async_logging_hook(
+        kwargs={"messages": [{"role": "user", "content": "my phone is 212-555-0187"}]},
+        result=None,
+        call_type="acompletion",
+    )
+
+    assert logged_kwargs["messages"] == [{"role": "user", "content": "my phone is [REDACTED]"}]
+    assert json.loads(client.posts[0]["data"])["inputs"][0]["data"] == ["my phone is 212-555-0187"]

@@ -5,6 +5,7 @@ Test to verify the Google GenAI generate_content adapter functionality
 
 import json
 import unittest
+from collections.abc import Mapping
 from typing import Final
 
 import pytest
@@ -13,6 +14,8 @@ import litellm
 from litellm.google_genai.adapters.transformation import GoogleGenAIAdapter
 from litellm.google_genai.main import agenerate_content
 from litellm.llms.vertex_ai.gemini.transformation import gemini_convert_messages_with_history
+from litellm.types.router import GenericLiteLLMParams
+from tests.unit.llms.anthropic_google_cloud.gateway import GOOGLE_TOKEN, MESSAGES_URL, PROJECT, WORKSPACE, Gateway
 
 
 @pytest.mark.parametrize(("data_key", "mime_key"), [("inline_data", "mime_type"), ("inlineData", "mimeType")])
@@ -265,7 +268,15 @@ def test_list_contents_transformation():
     assert completion_request["messages"][2]["content"] == "What's the weather like?"
 
 
-def test_config_parameter_mapping():
+@pytest.mark.parametrize(
+    "config",
+    [
+        {"temperature": 0.8, "maxOutputTokens": 150, "topP": 0.9, "stopSequences": ["END", "STOP"]},
+        {"temperature": 0.8, "max_output_tokens": 150, "top_p": 0.9, "stop_sequences": ["END", "STOP"]},
+    ],
+    ids=["camelCase", "snake_case"],
+)
+def test_config_parameter_mapping(config: Mapping[str, object]):
     """Test that config parameters are correctly mapped"""
     from litellm.google_genai.adapters.transformation import GoogleGenAIAdapter
 
@@ -273,12 +284,6 @@ def test_config_parameter_mapping():
 
     model = "gpt-3.5-turbo"
     contents = {"role": "user", "parts": [{"text": "Test"}]}
-    config = {
-        "temperature": 0.8,
-        "maxOutputTokens": 150,
-        "topP": 0.9,
-        "stopSequences": ["END", "STOP"],
-    }
 
     completion_request = adapter.translate_generate_content_to_completion(
         model=model, contents=contents, config=config
@@ -1122,6 +1127,25 @@ def test_api_base_and_api_key_passthrough(function_name, is_async, is_stream):
             ), f"Expected stream not True for {function_name}"
 
 
+@pytest.mark.asyncio
+async def test_a_gemini_request_reaches_the_workspace_its_claude_on_google_cloud_deployment_names(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.delenv("ANTHROPIC_GOOGLE_CLOUD_WORKSPACE_ID", raising=False)
+    monkeypatch.delenv("ANTHROPIC_GOOGLE_CLOUD_BASE_URL", raising=False)
+    gateway: Final = Gateway()
+    completion_request: Final = GoogleGenAIAdapter().translate_generate_content_to_completion(
+        model="anthropic_google_cloud/claude-opus-5-5",
+        contents=[{"role": "user", "parts": [{"text": "hi"}]}],
+        litellm_params=GenericLiteLLMParams(api_key=GOOGLE_TOKEN, vertex_project=PROJECT, workspace_id=WORKSPACE),
+    )
+
+    await litellm.acompletion(**completion_request, client=gateway.async_client())
+
+    (sent,) = gateway.sent
+    assert sent.url == MESSAGES_URL
+
+
 def test_shared_schema_normalization_utilities():
     """Test the shared schema normalization utility functions work correctly"""
     from litellm.litellm_core_utils.json_validation_rule import (
@@ -1477,6 +1501,119 @@ def test_tools_transformation_reads_parameters_declaration():
         "properties": {"park_id": {"type": "string"}, "date": {"type": "string"}},
         "required": ["park_id", "date"],
     }
+
+
+@pytest.mark.parametrize("declarations_key", ["functionDeclarations", "function_declarations"])
+@pytest.mark.parametrize("schema_key", ["parametersJsonSchema", "parameters_json_schema"])
+def test_tools_transformation_reads_function_declarations_in_either_case(declarations_key: str, schema_key: str):
+    """google-genai 3.x sends a Python function tool's schema as snake_case `parameters_json_schema`"""
+    schema: Final = {"type": "object", "properties": {"city": {"type": "string"}}, "required": ["city"]}
+    tools: Final = [{declarations_key: [{"name": "get_weather", schema_key: schema}]}]
+
+    completion_request: Final = GoogleGenAIAdapter().translate_generate_content_to_completion(
+        model="gpt-4.1", contents={"role": "user", "parts": [{"text": "Weather in Paris?"}]}, tools=tools
+    )
+
+    assert completion_request["tools"][0]["function"]["parameters"] == schema
+
+
+_WEATHER_TOOL: Final = {
+    "function_declarations": [
+        {"name": "get_weather", "parameters": {"type": "object", "properties": {"city": {"type": "string"}}}}
+    ]
+}
+
+
+@pytest.mark.parametrize(
+    "unread_tool",
+    [
+        {"function_declarations": None, "google_search": {}},
+        {"functionDeclarations": None},
+        {"google_search": {}},
+        {"function_declarations": {"name": "lookup_time"}},
+        {"function_declarations": [[{"name": "lookup_time"}]]},
+        {"function_declarations": "lookup_time"},
+        {"functionDeclarations": ["lookup_time", 7, None]},
+        "lookup_time",
+        None,
+    ],
+)
+def test_tools_transformation_skips_a_tool_it_cannot_read_without_raising(unread_tool: object):
+    completion_request: Final = GoogleGenAIAdapter().translate_generate_content_to_completion(
+        model="gpt-4.1",
+        contents={"role": "user", "parts": [{"text": "Weather in Paris?"}]},
+        tools=[unread_tool, _WEATHER_TOOL],
+    )
+
+    assert [tool["function"]["name"] for tool in completion_request["tools"]] == ["get_weather"]
+
+
+def test_tools_transformation_reads_a_declaration_tuple_skipping_null_items_and_a_null_description():
+    tools: Final = [
+        {
+            "function_declarations": (
+                {"name": "get_weather", "description": None, "parameters_json_schema": {"type": "object"}},
+                None,
+            )
+        }
+    ]
+
+    completion_request: Final = GoogleGenAIAdapter().translate_generate_content_to_completion(
+        model="gpt-4.1", contents={"role": "user", "parts": [{"text": "Weather in Paris?"}]}, tools=tools
+    )
+
+    assert completion_request["tools"] == [
+        {"type": "function", "function": {"name": "get_weather", "parameters": {"type": "object"}}}
+    ]
+
+
+@pytest.mark.parametrize("config_key", ["functionCallingConfig", "function_calling_config"])
+@pytest.mark.parametrize(
+    ("calling_config", "expected_choice"),
+    [
+        ({"mode": "NONE"}, "none"),
+        ({"mode": "ANY"}, "required"),
+        ({"mode": "UNKNOWN"}, "auto"),
+        ({"mode": ["NONE"]}, "auto"),
+        ("NONE", "auto"),
+        (None, "auto"),
+    ],
+)
+def test_tool_config_reads_function_calling_config_in_either_case(
+    config_key: str, calling_config: object, expected_choice: str
+):
+    completion_request: Final = GoogleGenAIAdapter().translate_generate_content_to_completion(
+        model="gpt-4.1",
+        contents={"role": "user", "parts": [{"text": "Weather in Paris?"}]},
+        tool_config={config_key: calling_config},
+    )
+
+    assert completion_request["tool_choice"] == expected_choice
+
+
+def test_tools_transformation_reads_the_camel_case_spelling_when_a_caller_sends_both():
+    camel_schema: Final = {"type": "object", "properties": {"city": {"type": "string"}}}
+    snake_schema: Final = {"type": "object", "properties": {"town": {"type": "string"}}}
+    tools: Final = [
+        {
+            "functionDeclarations": [
+                {"name": "get_weather", "parametersJsonSchema": camel_schema, "parameters_json_schema": snake_schema}
+            ],
+            "function_declarations": [{"name": "get_time", "parameters_json_schema": snake_schema}],
+        }
+    ]
+
+    completion_request: Final = GoogleGenAIAdapter().translate_generate_content_to_completion(
+        model="gpt-4.1",
+        contents={"role": "user", "parts": [{"text": "Weather in Paris?"}]},
+        tools=tools,
+        tool_config={"functionCallingConfig": {"mode": "NONE"}, "function_calling_config": {"mode": "ANY"}},
+    )
+
+    assert [(tool["function"]["name"], tool["function"]["parameters"]) for tool in completion_request["tools"]] == [
+        ("get_weather", camel_schema)
+    ]
+    assert completion_request["tool_choice"] == "none"
 
 
 def test_tools_transformation_prefers_parameters_json_schema_over_parameters():

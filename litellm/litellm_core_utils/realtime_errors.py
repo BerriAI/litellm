@@ -8,6 +8,7 @@ bytes, two of which hold the status code, and a longer reason makes the close
 frame itself fail, which is how a loud failure turns back into a silent one.
 """
 
+import contextlib
 import json
 from types import MappingProxyType
 from typing import Final, Protocol
@@ -15,12 +16,24 @@ from typing import Final, Protocol
 from litellm.types.realtime import RealtimeErrorDetail, RealtimeErrorEvent
 
 WEBSOCKET_CLOSE_REASON_MAX_BYTES: Final = 123
+GUARDRAIL_UNAVAILABLE_MESSAGE: Final = "A guardrail could not check this request, so the session was ended"
 
 
 class _ClientWebSocket(Protocol):
     async def send_text(self, data: str) -> None: ...
 
     async def close(self, code: int = ..., reason: str | None = ...) -> None: ...
+
+
+_HANDSHAKE_REFUSAL_PREFIX: Final = "Upstream realtime handshake rejected with HTTP "
+
+
+def refused_handshake_status(error_message: object) -> int | None:
+    """The HTTP status the provider refused the WebSocket handshake with, read from the error event's message."""
+    if not isinstance(error_message, str) or not error_message.startswith(_HANDSHAKE_REFUSAL_PREFIX):
+        return None
+    status: Final = error_message.removeprefix(_HANDSHAKE_REFUSAL_PREFIX)
+    return int(status) if status.isdecimal() else None
 
 
 def realtime_error_event(message: str, error_type: str) -> str:
@@ -60,7 +73,7 @@ def upstream_handshake_close_code(status_code: int) -> int:
 
 
 async def close_after_upstream_handshake_refusal(websocket: _ClientWebSocket, status_code: int) -> None:
-    message: Final = f"Upstream realtime handshake rejected with HTTP {status_code}"
+    message: Final = f"{_HANDSHAKE_REFUSAL_PREFIX}{status_code}"
     try:
         await websocket.send_text(realtime_error_event(message, error_type="server_error"))
     except Exception:  # noqa: BLE001  # best-effort notice: a dead client socket must not skip the close below
@@ -69,3 +82,10 @@ async def close_after_upstream_handshake_refusal(websocket: _ClientWebSocket, st
         code=upstream_handshake_close_code(status_code),
         reason=websocket_close_reason(message, fallback="Upstream handshake rejected"),
     )
+
+
+async def close_after_guardrail_outage(websocket: _ClientWebSocket) -> None:
+    with contextlib.suppress(Exception):
+        await websocket.send_text(realtime_error_event(GUARDRAIL_UNAVAILABLE_MESSAGE, error_type="guardrail_error"))
+    with contextlib.suppress(Exception):
+        await websocket.close()

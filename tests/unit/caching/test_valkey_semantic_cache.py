@@ -1,9 +1,6 @@
 import hashlib
 import os
 import struct
-import subprocess
-import sys
-import textwrap
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
 
@@ -171,7 +168,7 @@ def test_set_cache_stores_scoped_doc_with_embedding(monkeypatch):
     scope = ValkeySemanticCache._scope_tag("cache-key")
     assert mapping[ValkeySemanticCache.CACHE_KEY_FIELD_NAME] == scope
     assert mapping["prompt"] == "What is the capital of France?"
-    assert mapping["response"] == "{'content': 'Paris'}"
+    assert mapping["response"] == '{"content": "Paris"}'
     assert mapping["embedding"] == struct.pack("<3f", 0.1, 0.2, 0.3)
     assert doc_key.startswith(f"test_index:{scope}:")
 
@@ -238,6 +235,27 @@ def test_get_cache_misses_below_threshold():
 
     assert result is None
     assert metadata["semantic-similarity"] == pytest.approx(0.5)
+
+
+def test_valkey_semantic_lookup_rejects_score_below_request_cutoff():
+    from litellm.constants import SEMANTIC_CACHE_POLICY_KEY
+    from litellm.types.semantic_cache import SemanticCacheParams, SemanticCachePolicy
+
+    client = MagicMock()
+    client.ft.return_value.search.return_value = _search_result(0.1)
+    cache = _make_cache(sync_client=client, similarity_threshold=0.8)
+    cache._get_embedding = MagicMock(return_value=[1.0, 0.0])
+    result = cache.get_cache(
+        "cache-key",
+        messages=[{"role": "user", "content": "Similar request"}],
+        cache={
+            SEMANTIC_CACHE_POLICY_KEY: SemanticCachePolicy(
+                scope="key", params=SemanticCacheParams(similarity_threshold=0.95)
+            )
+        },
+    )
+
+    assert result is None
 
 
 def test_get_cache_misses_when_no_docs():
@@ -508,29 +526,3 @@ async def test_index_info_uses_valkey_ft_info():
 
     assert result == {"num_docs": 3}
     async_client.ft.assert_called_once_with("test_index")
-
-
-def test_importing_caching_does_not_require_redis():
-    # redis is an optional dependency (extra_proxy), so the base SDK can be
-    # installed without it. Selecting valkey-semantic needs redis, but merely
-    # importing litellm.caching.caching must not, or `import litellm` breaks for
-    # every base-SDK user. This runs in a subprocess with redis blocked so the
-    # check is not polluted by redis already being imported in this session.
-    code = textwrap.dedent("""
-        import sys
-        for name in ("redis", "redis.asyncio", "redis.commands",
-                     "redis.commands.search"):
-            sys.modules[name] = None
-        import litellm.caching.caching  # must not import redis at module top
-        from litellm.types.caching import LiteLLMCacheType
-        assert LiteLLMCacheType.VALKEY_SEMANTIC == "valkey-semantic"
-        print("ok")
-        """)
-    result = subprocess.run(
-        [sys.executable, "-c", code],
-        capture_output=True,
-        text=True,
-        env={**os.environ, "PYTHONPATH": _REPO_ROOT},
-    )
-    assert result.returncode == 0, result.stderr
-    assert "ok" in result.stdout

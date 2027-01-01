@@ -15,17 +15,18 @@ import litellm
 from litellm._internal_context import with_service_target
 from litellm._logging import verbose_proxy_logger
 from litellm.caching.in_memory_cache import InMemoryCache
-from litellm.litellm_core_utils.core_helpers import get_litellm_metadata_from_kwargs
 from litellm.types.integrations.slack_alerting import (
     HANGING_ALERT_BUFFER_TIME_SECONDS,
     MAX_OLDEST_HANGING_REQUESTS_TO_CHECK,
     HangingRequestData,
 )
+from litellm.types.proxy.auth.user_api_key_auth import UserAPIKeyAuth
 
 _REQUEST_STATUS_TARGET: Final = "request_status"
 
 if TYPE_CHECKING:
     from litellm.integrations.SlackAlerting.slack_alerting import SlackAlerting
+    from litellm.proxy.utils import InternalUsageCache
 else:
     SlackAlerting = Any
 
@@ -49,18 +50,24 @@ class AlertingHangingRequestCheck:
         self.hanging_request_cache = InMemoryCache(
             default_ttl=self.hanging_request_cache_ttl,
         )
+        self.hanging_tool_call_cache = InMemoryCache(
+            default_ttl=self.hanging_request_cache_ttl,
+        )
 
     async def add_request_to_hanging_request_check(
         self,
         request_data: dict | None = None,
+        user_api_key_dict: UserAPIKeyAuth | None = None,
+        is_tool_call: bool = False,
     ):
         """
         Add a request to the hanging request cache. This is the list of request_ids that gets periodicall checked for hanging requests
+
+        MCP tool calls are kept apart, so many running tool calls never push a stuck LLM request out of the list
         """
         if request_data is None:
             return
 
-        request_metadata: Final = get_litellm_metadata_from_kwargs(kwargs=request_data)
         model: Final = request_data.get("model", "")
         api_base: str | None = None
 
@@ -74,11 +81,12 @@ class AlertingHangingRequestCheck:
             request_id=request_data.get("litellm_call_id", ""),
             model=model,
             api_base=api_base,
-            key_alias=request_metadata.get("user_api_key_alias", ""),
-            team_alias=request_metadata.get("user_api_key_team_alias", ""),
+            key_alias=(user_api_key_dict.key_alias if user_api_key_dict else None) or "",
+            team_alias=(user_api_key_dict.team_alias if user_api_key_dict else None) or "",
         )
 
-        await self.hanging_request_cache.async_set_cache(
+        tracked_requests: Final = self.hanging_tool_call_cache if is_tool_call else self.hanging_request_cache
+        await tracked_requests.async_set_cache(
             key=hanging_request_data.request_id,
             value=hanging_request_data,
             ttl=self.hanging_request_cache_ttl,
@@ -94,18 +102,23 @@ class AlertingHangingRequestCheck:
 
         #########################################################
         # Find all requests that have been hanging for more than the alerting threshold
-        # Get the last 50 oldest items in the cache and check if they have completed
         #########################################################
         # check if request_id is in internal usage cache
         if proxy_logging_obj.internal_usage_cache is None:
             return
 
-        hanging_requests: Final = await self.hanging_request_cache.async_get_oldest_n_keys(
-            n=MAX_OLDEST_HANGING_REQUESTS_TO_CHECK,
+        await self._send_alerts_for(self.hanging_request_cache, proxy_logging_obj.internal_usage_cache)
+        await self._send_alerts_for(self.hanging_tool_call_cache, proxy_logging_obj.internal_usage_cache)
+
+    async def _send_alerts_for(self, cache: InMemoryCache, internal_usage_cache: "InternalUsageCache") -> None:
+        hanging_requests: Final = await cache.async_get_oldest_n_keys(
+            n=cache.max_size_in_memory,
         )
 
-        for request_id in hanging_requests:
-            hanging_request_data: HangingRequestData | None = await self.hanging_request_cache.async_get_cache(
+        for index, request_id in enumerate(hanging_requests):
+            if index > 0 and index % MAX_OLDEST_HANGING_REQUESTS_TO_CHECK == 0:
+                await asyncio.sleep(0)
+            hanging_request_data: HangingRequestData | None = await cache.async_get_cache(
                 key=request_id,
             )
 
@@ -118,7 +131,7 @@ class AlertingHangingRequestCheck:
             # this means the request status was either success or fail
             # and is not hanging
             if (
-                await proxy_logging_obj.internal_usage_cache.async_get_cache(
+                await internal_usage_cache.async_get_cache(
                     key=f"request_status:{hanging_request_data.request_id}",
                     litellm_parent_otel_span=None,
                     local_only=True,
@@ -126,7 +139,7 @@ class AlertingHangingRequestCheck:
                 is not None
             ):
                 # clear this request from hanging request cache since the request was either success or failed
-                self.hanging_request_cache._remove_key(
+                cache._remove_key(
                     key=request_id,
                 )
                 continue
@@ -144,8 +157,6 @@ class AlertingHangingRequestCheck:
             # flag so the entry is skipped on later ticks; one alert per hang,
             # with the existing TTL still handling cleanup
             hanging_request_data.alerted = True
-
-        return
 
     async def check_for_hanging_requests(
         self,

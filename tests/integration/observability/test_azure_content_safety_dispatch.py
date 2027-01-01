@@ -819,7 +819,7 @@ def test_s1_integer_messages_fails_without_dispatching_edges(azure_rig: tuple[Ga
             "/v1/chat/completions",
             {"model": model, "messages": 5, "guardrails": ["shield"]},
         )
-        assert response.status_code == 500, response.text
+        assert response.status_code == 400, response.text
         assert "error" in response.json(), response.text
         assert _azure_texts(azure) == (), response.text
         assert provider.drain() == (), response.text
@@ -829,7 +829,7 @@ def test_s1_integer_messages_fails_without_dispatching_edges(azure_rig: tuple[Ga
     ("shape", "expected_status"),
     [
         ("string", 400),
-        ("object", 200),
+        ("object", 400),
         ("empty-list", 200),
         ("oversized", 400),
         ("null", 400),
@@ -1109,7 +1109,7 @@ def test_s10_malformed_request_does_not_poison_proxy(azure_rig: tuple[Gateway, W
             "/v1/chat/completions",
             {"model": model, "messages": 5, "guardrails": ["shield"]},
         )
-        assert malformed.status_code == 500, malformed.text
+        assert malformed.status_code == 400, malformed.text
         assert _azure_texts(azure) == (), malformed.text
         assert provider.drain() == (), malformed.text
         malformed_shape: Final = candidate.request(

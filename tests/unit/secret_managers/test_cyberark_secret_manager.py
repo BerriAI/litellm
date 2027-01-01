@@ -1,5 +1,8 @@
 import asyncio
 import json
+import threading
+from collections.abc import Mapping
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Final, TypedDict, cast
 from unittest.mock import AsyncMock, MagicMock, patch
@@ -14,7 +17,7 @@ import litellm.proxy.proxy_server
 from litellm._uuid import uuid
 from litellm.secret_managers.cyberark_secret_manager import CyberArkSecretManager
 
-FIXTURE_PATH: Final = Path(__file__).resolve().parents[3] / "litellm-rust/crates/secrets-cyberark/tests/fixtures/parity.json"
+FIXTURE_PATH: Final = Path(__file__).resolve().parents[3] / "litellm/rust/crates/secrets-cyberark/tests/fixtures/parity.json"
 
 
 class ParitySecret(TypedDict):
@@ -480,3 +483,54 @@ async def test_cyberark_rotate_secret_with_new_alias(cyberark_env):
 
             old_read = cyberark_manager.sync_read_secret(secret_name=old_alias)
             assert old_read == old_value
+
+
+def test_a_forgotten_secret_is_read_from_cyberark_again(cyberark_env: None) -> None:
+    sync_client = MagicMock()
+    sync_client.client.post.return_value = create_mock_response(status_code=200, text="mock-token")
+    sync_client.client.get.side_effect = [
+        create_mock_response(status_code=200, text="before-rotation"),
+        create_mock_response(status_code=200, text="after-rotation"),
+    ]
+
+    with (
+        patch("litellm.proxy.proxy_server.premium_user", True),
+        patch("litellm.secret_managers.cyberark_secret_manager.get_httpx_client", return_value=sync_client),
+    ):
+        manager = CyberArkSecretManager()
+        first = manager.sync_read_secret("REDIS_PASSWORD")
+        cached = manager.sync_read_secret("REDIS_PASSWORD")
+        manager.forget_cached_secret("REDIS_PASSWORD")
+        reread = manager.sync_read_secret("REDIS_PASSWORD")
+
+    assert (first, cached, reread) == ("before-rotation", "before-rotation", "after-rotation")
+
+
+def test_a_read_that_started_before_a_secret_was_forgotten_does_not_cache_the_old_value(cyberark_env: None) -> None:
+    release, first_request = threading.Event(), threading.Event()
+
+    def answer(url: str, headers: Mapping[str, str]) -> MagicMock:
+        if first_request.is_set():
+            return create_mock_response(status_code=200, text="after-rotation")
+        first_request.set()
+        _ = release.wait(timeout=5)
+        return create_mock_response(status_code=200, text="before-rotation")
+
+    sync_client = MagicMock()
+    sync_client.client.post.return_value = create_mock_response(status_code=200, text="mock-token")
+    sync_client.client.get.side_effect = answer
+
+    with (
+        patch("litellm.proxy.proxy_server.premium_user", True),
+        patch("litellm.secret_managers.cyberark_secret_manager.get_httpx_client", return_value=sync_client),
+    ):
+        manager = CyberArkSecretManager()
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            in_flight = pool.submit(manager.sync_read_secret, "REDIS_PASSWORD")
+            assert first_request.wait(timeout=5), "the first read never reached CyberArk"
+            manager.forget_cached_secret("REDIS_PASSWORD")
+            release.set()
+            old_read = in_flight.result(timeout=5)
+        reread = manager.sync_read_secret("REDIS_PASSWORD")
+
+    assert (old_read, reread) == ("before-rotation", "after-rotation")

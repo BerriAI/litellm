@@ -1,4 +1,5 @@
 import asyncio
+import copy
 import json
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
@@ -10,11 +11,18 @@ from unittest.mock import AsyncMock, MagicMock
 
 import httpx
 import pytest
+import respx
 from litellm_enterprise.proxy.hooks.managed_files import PROXY_LiteLLMManagedFiles
 from openai.types.batch_request_counts import BatchRequestCounts
 
+import litellm
+from litellm.caching.caching import Cache
+from litellm.integrations.code_interpreter_interception.handler import _SANDBOX_KEY, CodeInterpreterInterceptionLogger
+from litellm.caching.caching_handler import _PENDING_CACHE_WRITES
+from litellm.integrations.custom_logger import CustomLogger
+from litellm.litellm_core_utils.core_helpers import as_str_mapping
 from litellm.models.managed_files import LiteLLM_ManagedFileTable
-from litellm.proxy._types import ProxyException, UserAPIKeyAuth
+from litellm.proxy._types import LitellmUserRoles, ProxyException, UserAPIKeyAuth
 from litellm.proxy.batches_endpoints import litellm_executed_batches
 from litellm.proxy.batches_endpoints.litellm_executed_batches import (
     BatchEndpoint,
@@ -30,16 +38,18 @@ from litellm.proxy.batches_endpoints.litellm_executed_batches import (
     resolve_litellm_executed_provider,
     upstream_lacks_files_api,
 )
+from litellm.proxy.litellm_pre_call_utils import LiteLLMProxyRequestSetup, normalized_metadata_object
 from litellm.proxy.openai_files_endpoints.common_utils import (
-    is_base64_encoded_unified_file_id,
     get_batch_id_from_unified_batch_id,
+    is_base64_encoded_unified_file_id,
     is_litellm_executed_batch,
 )
 from litellm.proxy.utils import PrismaClient, ProxyLogging
 from litellm.repositories.managed_batch_repository import ManagedBatchRepository
 from litellm.router import Router
+from litellm.types.caching import ExactCacheScope, LiteLLMCacheType
 from litellm.types.llms.openai import LiteLLMBatchCreateRequest, OpenAIFileObject, OpenAIFilesPurpose
-from litellm.types.utils import EmbeddingResponse, LiteLLMBatch, ModelResponse, SpecialEnums
+from litellm.types.utils import CallTypes, EmbeddingResponse, LiteLLMBatch, ModelResponse, SpecialEnums
 
 BATCH_MODEL: Final = "batch-model"
 DEPLOYMENT_ID: Final = "deployment-id-1"
@@ -252,17 +262,39 @@ class FakeRouter:
     def registry(self) -> "FakeRegistry":
         return FakeRegistry()
 
+    def settings(self) -> "FakeSettings":
+        return FakeSettings()
+
     def get_model_group_info(self, model_group: str) -> None:
         return None
 
 
 class FakeRegistry:
+    def routing_group(self, name: str) -> None:
+        return None
+
+    def index(self, name: Literal["team_model"]) -> Mapping[tuple[str, str], Sequence[int]]:
+        return MappingProxyType({})
+
     def names(self, model_name: str | None = None, *, kind: str = "groups") -> list[str]:
         assert kind == "ids"
         return [DEPLOYMENT_ID] if model_name == BATCH_MODEL else []
 
     def group(self, name: str, *, field: str = "info") -> None:
         return None
+
+    def resolve(self, name: str, *, kind: str = "group") -> None:
+        return None
+
+    def deployments(
+        self, model_name: str | None = None, *, source: str = "group", team_id: str | None = None
+    ) -> list[object]:
+        return []
+
+
+class FakeSettings:
+    def is_set(self, name: str) -> bool:
+        return False
 
 
 class FakeStorageBackend:
@@ -354,6 +386,7 @@ class Harness:
     storage_factory: FakeStorageBackendFactory
     prisma: FakePrismaClient
     user: UserAPIKeyAuth
+    cache_partition: str | None = None
 
     async def create(self, endpoint: str = CHAT_ENDPOINT) -> LiteLLMBatch:
         return await self.runner.create(
@@ -363,6 +396,7 @@ class Harness:
             provider="hosted_vllm",
             user_api_key_dict=self.user,
             request_tags=["tag-a"],
+            cache_partition=self.cache_partition,
         )
 
     async def create_and_finish(self, endpoint: str = CHAT_ENDPOINT) -> tuple[LiteLLMBatch, LiteLLMBatch]:
@@ -389,6 +423,7 @@ def make_runner(
     heartbeat_seconds: float = 30.0,
     completion_window_seconds: float = 24 * 60 * 60,
     user: UserAPIKeyAuth | None = None,
+    cache_partition: str | None = None,
 ) -> Harness:
     store = store_factory({INPUT_FILE_ID: managed_input_file()} if files is None else files)
     router = FakeRouter()
@@ -412,7 +447,7 @@ def make_runner(
         storage_backend_factory=storage_factory,
         upload_result_file=uploads,
     )
-    return Harness(runner, store, router, uploads, storage, storage_factory, prisma, user)
+    return Harness(runner, store, router, uploads, storage, storage_factory, prisma, user, cache_partition)
 
 
 def seeded_batch(
@@ -660,7 +695,9 @@ async def test_resolve_litellm_executed_provider_asks_the_router_for_the_team_sc
     assert (
         await resolve_litellm_executed_provider(router, BATCH_MODEL, "team-1", FakeFilesApiProbe(True, [])) == expected
     )
-    router.registry.return_value.credentials.assert_called_once_with(BATCH_MODEL, form="with_provider", team_id="team-1")
+    router.registry.return_value.credentials.assert_called_once_with(
+        BATCH_MODEL, form="with_provider", team_id="team-1"
+    )
 
 
 async def test_create_stores_a_validating_batch_and_completes_it_in_the_background() -> None:
@@ -724,6 +761,33 @@ async def test_create_dispatches_each_row_with_the_key_team_and_project_tags_as_
 
     inherited = [call.kwargs["metadata"]["inherited_tags"] for call in harness.router.acompletion.await_args_list]
     assert inherited == [("key-tag", "shared", "&region:eu", "project-tag")] * 2
+
+
+@pytest.mark.parametrize(
+    ("key_metadata", "team_metadata", "stored"),
+    [
+        ({"store_prompts_in_spend_logs": False}, {}, False),
+        ({}, {"store_prompts_in_spend_logs": False}, False),
+        ({}, {}, True),
+    ],
+)
+async def test_create_dispatches_rows_that_keep_the_key_and_team_prompt_storage_policy(
+    monkeypatch: pytest.MonkeyPatch, key_metadata: dict[str, object], team_metadata: dict[str, object], stored: bool
+) -> None:
+    from litellm.proxy import proxy_server
+    from litellm.proxy.spend_tracking.spend_tracking_utils import should_store_prompts_and_responses_in_spend_logs
+
+    monkeypatch.setattr(proxy_server, "general_settings", {"store_prompts_in_spend_logs": True})
+    harness: Final = make_runner(
+        user=UserAPIKeyAuth(api_key="sk-batch-key", metadata=key_metadata, team_metadata=team_metadata)
+    )
+    await harness.create_and_finish()
+
+    decisions: Final = [
+        should_store_prompts_and_responses_in_spend_logs(call.kwargs["metadata"])
+        for call in harness.router.acompletion.await_args_list
+    ]
+    assert decisions == [stored] * 2
 
 
 async def test_create_dispatches_cli_session_rows_under_the_per_user_alias_not_the_login_token() -> None:
@@ -862,6 +926,28 @@ async def test_create_rejects_a_row_carrying_client_side_credentials() -> None:
     assert harness.router.acompletion.await_count == 0
 
 
+SERVICE_KEY_ROWS: Final = jsonl(
+    chat_row("row-1", "hi 1"),
+    chat_row(
+        "row-2",
+        "hi 2",
+        model="sap/gpt-4o",
+        api_key=json.dumps({"url": "http://auth.invalid", "clientid": "c", "clientsecret": "s"}),
+    ),
+)
+
+
+async def test_create_rejects_a_row_whose_api_key_is_a_service_key_document() -> None:
+    harness: Final = make_runner(content=SERVICE_KEY_ROWS)
+    with pytest.raises(ProxyException) as raised:
+        await harness.create()
+    assert raised.value.code == "400"
+    assert raised.value.message.startswith("Invalid batch input file: line 2")
+    assert "api_key is not allowed in request body" in raised.value.message
+    assert harness.store.calls == []
+    assert harness.router.acompletion.await_count == 0
+
+
 async def test_create_forwards_row_credentials_when_the_admin_opted_in() -> None:
     harness = make_runner(
         content=CREDENTIAL_ROWS, general_settings=MappingProxyType({"allow_client_side_credentials": True})
@@ -992,15 +1078,15 @@ async def test_running_batch_stops_and_writes_nothing_once_a_retriever_marked_it
     assert harness.uploads.calls == []
 
 
-@pytest.mark.parametrize(
-    ("endpoint", "body", "method"),
-    [
-        ("/v1/chat/completions", {"messages": [{"role": "user", "content": "hi"}]}, "acompletion"),
-        ("/v1/completions", {"prompt": "hi"}, "atext_completion"),
-        ("/v1/embeddings", {"input": "hi"}, "aembedding"),
-        ("/v1/responses", {"input": "hi"}, "aresponses"),
-    ],
+EVERY_ENDPOINT_ROW: Final = (
+    ("/v1/chat/completions", {"messages": [{"role": "user", "content": "hi"}]}, "acompletion"),
+    ("/v1/completions", {"prompt": "hi"}, "atext_completion"),
+    ("/v1/embeddings", {"input": "hi"}, "aembedding"),
+    ("/v1/responses", {"input": "hi"}, "aresponses"),
 )
+
+
+@pytest.mark.parametrize(("endpoint", "body", "method"), EVERY_ENDPOINT_ROW)
 async def test_each_endpoint_awaits_only_its_router_method(
     endpoint: BatchEndpoint, body: Mapping[str, object], method: str
 ) -> None:
@@ -1015,6 +1101,406 @@ async def test_each_endpoint_awaits_only_its_router_method(
     assert kwargs["model"] == BATCH_MODEL
     assert kwargs["disable_fallbacks"] is True
     assert all(kwargs[key] == value for key, value in body.items())
+
+
+UPSTREAM_BASE: Final = "http://batch-upstream.invalid/v1"
+RESPONSES_REPLY: Final = MappingProxyType(
+    {
+        "id": "resp_row",
+        "object": "response",
+        "created_at": 0,
+        "status": "completed",
+        "model": "upstream-model",
+        "output": [
+            {
+                "type": "message",
+                "id": "msg_row",
+                "status": "completed",
+                "role": "assistant",
+                "content": [{"type": "output_text", "text": "ok", "annotations": []}],
+            }
+        ],
+        "usage": {"input_tokens": 1, "output_tokens": 1, "total_tokens": 2},
+        "parallel_tool_calls": True,
+        "tool_choice": "auto",
+        "tools": [],
+    }
+)
+
+
+GUARDRAIL_RECORD: Final = MappingProxyType(
+    {"guardrail_name": "row-guard", "guardrail_status": "success", "guardrail_mode": "pre_call", "guardrail_cost": 0.5}
+)
+
+
+class SuccessLog(CustomLogger):
+    def __init__(self) -> None:
+        super().__init__()
+        self.logged: asyncio.Queue[Mapping[str, object]] = asyncio.Queue()
+
+    async def async_log_success_event(
+        self, kwargs: Mapping[str, object], response_obj: object, start_time: object, end_time: object
+    ) -> None:
+        self.logged.put_nowait(kwargs)
+
+
+@dataclass(frozen=True, slots=True)
+class RoutedResponsesRow:
+    finished: LiteLLMBatch
+    upstream_body: Mapping[str, object]
+    logged_metadata: Mapping[str, object]
+    logged_payload: Mapping[str, object]
+    logged_callback_params: Mapping[str, object]
+    harness: Harness
+
+
+async def run_responses_row_through_a_router(
+    body: Mapping[str, object],
+    success_log: SuccessLog,
+    general_settings: Mapping[str, object] = MappingProxyType({}),
+    user: UserAPIKeyAuth | None = None,
+) -> RoutedResponsesRow:
+    router: Final = Router(
+        model_list=[
+            {
+                "model_name": BATCH_MODEL,
+                "litellm_params": {
+                    "model": "hosted_vllm/upstream-model",
+                    "api_base": UPSTREAM_BASE,
+                    "api_key": "<API_KEY>",
+                },
+            }
+        ]
+    )
+    line: Final = {"custom_id": "row-1", "method": "POST", "url": "/v1/responses", "body": body}
+    harness: Final = make_runner(content=jsonl(line), general_settings=general_settings, user=user)
+    harness.router.aresponses.side_effect = router.aresponses
+    with respx.mock() as upstream:
+        route: Final = upstream.post(f"{UPSTREAM_BASE}/responses").mock(
+            return_value=httpx.Response(200, json=dict(RESPONSES_REPLY))
+        )
+        _, finished = await harness.create_and_finish("/v1/responses")
+        logged: Final = await asyncio.wait_for(success_log.logged.get(), timeout=10)
+    logged_params: Final = as_str_mapping(logged["litellm_params"]) or {}
+    return RoutedResponsesRow(
+        finished=finished,
+        upstream_body=json.loads(route.calls.last.request.content),
+        logged_metadata=as_str_mapping(logged_params.get("metadata")) or {},
+        logged_payload=as_str_mapping(logged["standard_logging_object"]) or {},
+        logged_callback_params=as_str_mapping(logged["standard_callback_dynamic_params"]) or {},
+        harness=harness,
+    )
+
+
+@pytest.mark.parametrize(
+    ("row_metadata", "upstream_metadata"),
+    [
+        ({"metadata": {"order": "row-1"}}, {"order": "row-1"}),
+        ({}, None),
+        (
+            {"metadata": {"order": "row-1", "user_api_key_alias": "other", "user_api_key_hash": "other"}},
+            {"order": "row-1"},
+        ),
+        ({"metadata": json.dumps({"order": "row-1"})}, {"order": "row-1"}),
+        (
+            {"metadata": {"order": "row-1", "_litellm_itpm_reserved": -1000000, "_litellm_itpm_counter": "other"}},
+            {"order": "row-1"},
+        ),
+        ({"metadata": {"order": "row-1", "model_info": {"base_model": "other-model"}}}, {"order": "row-1"}),
+        ({"metadata": {"order": "row-1", "original_model_group": "other-group"}}, {"order": "row-1"}),
+    ],
+    ids=[
+        "row-sets-metadata",
+        "row-without-metadata",
+        "row-metadata-names-another-key",
+        "row-metadata-as-json-string",
+        "row-metadata-sets-internal-rate-limit-keys",
+        "row-metadata-sets-its-own-pricing-model",
+        "row-metadata-sets-router-bookkeeping",
+    ],
+)
+async def test_responses_rows_send_the_provider_only_the_rows_own_metadata(
+    row_metadata: Mapping[str, object],
+    upstream_metadata: Mapping[str, object] | None,
+    httpx_transport: None,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    success_log: Final = SuccessLog()
+    monkeypatch.setattr(litellm, "callbacks", [success_log])
+    body: Final = {
+        "model": "row-model",
+        "input": "hi",
+        "litellm_metadata": {
+            "session_id": "session-1",
+            "generation_name": "gen-1",
+            "spend_logs_metadata": {"order": "row-1"},
+            "tags": ["row-tag", "litellm:system"],
+            "standard_logging_guardrail_information": [dict(GUARDRAIL_RECORD)],
+            "requester_ip_address": "203.0.113.9",
+        },
+        **row_metadata,
+    }
+
+    row: Final = await run_responses_row_through_a_router(body, success_log)
+
+    assert row.finished.request_counts == BatchRequestCounts(completed=1, failed=0, total=1)
+    assert row.upstream_body.get("metadata") == upstream_metadata
+    assert row.logged_metadata.get("requester_metadata") == upstream_metadata
+    assert row.logged_metadata["user_api_key"] == LiteLLMProxyRequestSetup.get_logged_api_key(row.harness.user)
+    assert row.logged_metadata["user_api_key_alias"] == "alias-1"
+    assert row.logged_metadata["session_id"] == "session-1"
+    assert row.logged_metadata["generation_name"] == "gen-1"
+    assert row.logged_metadata["spend_logs_metadata"] == {"order": "row-1"}
+    assert row.logged_payload["request_tags"] == ["tag-a"]
+    assert row.logged_payload["trace_id"] == "session-1"
+    assert not row.logged_payload.get("guardrail_information")
+    assert (as_str_mapping(row.logged_payload["metadata"]) or {}).get("requester_ip_address") != "203.0.113.9"
+
+
+async def test_responses_row_trace_settings_in_metadata_reach_logging_unless_litellm_metadata_sets_them(
+    httpx_transport: None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    success_log: Final = SuccessLog()
+    monkeypatch.setattr(litellm, "callbacks", [success_log])
+    body: Final = {
+        "model": "row-model",
+        "input": "hi",
+        "metadata": {"trace_name": "trace-from-metadata", "session_id": "session-from-metadata"},
+        "litellm_metadata": {"session_id": "session-from-litellm-metadata"},
+    }
+
+    row: Final = await run_responses_row_through_a_router(body, success_log)
+
+    assert row.logged_metadata["trace_name"] == "trace-from-metadata"
+    assert row.logged_metadata["session_id"] == "session-from-litellm-metadata"
+    assert row.logged_payload["trace_id"] == "session-from-litellm-metadata"
+
+
+ROW_PROMPT: Final = "row prompt that must stay private"
+MAY_OPT_OUT_OF_REDACTION: Final = {"allow_client_message_redaction_opt_out": True}
+
+
+@pytest.mark.parametrize(
+    ("redaction_is_on_for_the_proxy", "row_flag", "key_metadata", "prompt_is_logged"),
+    [
+        (False, True, {}, False),
+        (False, "true", {}, False),
+        (True, False, {}, False),
+        (True, False, MAY_OPT_OUT_OF_REDACTION, True),
+        (False, False, {}, True),
+    ],
+    ids=[
+        "row-asks-for-redaction",
+        "row-asks-for-redaction-as-a-string",
+        "row-opts-out-without-permission",
+        "row-opts-out-with-permission",
+        "row-keeps-logging-when-nothing-redacts",
+    ],
+)
+async def test_responses_row_turn_off_message_logging_in_litellm_metadata_decides_whether_its_prompt_is_logged(
+    redaction_is_on_for_the_proxy: bool,
+    row_flag: object,
+    key_metadata: Mapping[str, object],
+    prompt_is_logged: bool,
+    httpx_transport: None,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    success_log: Final = SuccessLog()
+    monkeypatch.setattr(litellm, "callbacks", [success_log])
+    monkeypatch.setattr(litellm, "turn_off_message_logging", redaction_is_on_for_the_proxy)
+    body: Final = {
+        "model": "row-model",
+        "input": ROW_PROMPT,
+        "litellm_metadata": {"turn_off_message_logging": row_flag},
+    }
+
+    row: Final = await run_responses_row_through_a_router(
+        body,
+        success_log,
+        general_settings={"allow_client_side_credentials": True},
+        user=UserAPIKeyAuth(api_key="<API_KEY>", user_id="user-1", metadata=dict(key_metadata)),
+    )
+
+    assert row.finished.request_counts == BatchRequestCounts(completed=1, failed=0, total=1)
+    assert row.upstream_body["input"] == ROW_PROMPT
+    assert (ROW_PROMPT in json.dumps(row.logged_payload, default=str)) is prompt_is_logged, row.logged_payload
+
+
+@pytest.mark.parametrize("metadata", ["not json", 42, ["order"]], ids=["string", "number", "list"])
+async def test_responses_row_with_metadata_that_is_not_an_object_fails_like_a_direct_call(metadata: object) -> None:
+    harness: Final = make_runner(content=jsonl(responses_row("hi", metadata=metadata)))
+    _, finished = await harness.create_and_finish("/v1/responses")
+    with pytest.raises(ProxyException) as direct_call:
+        normalized_metadata_object("metadata", metadata)
+
+    assert finished.request_counts == BatchRequestCounts(completed=0, failed=1, total=1)
+    assert harness.router.aresponses.await_count == 0
+    response: Final = harness.uploads.calls[0].lines()["row-1"]["response"]
+    assert isinstance(response, dict)
+    assert response["status_code"] == int(direct_call.value.code)
+    assert response["body"] == {
+        "error": {
+            "message": direct_call.value.message,
+            "type": direct_call.value.type,
+            "param": direct_call.value.param,
+            "code": direct_call.value.code,
+        }
+    }
+
+
+TAG_A_BASE: Final = "http://batch-tag.invalid/v1"
+ROW_TAG_BASE: Final = "http://row-tag.invalid/v1"
+
+
+@pytest.mark.parametrize(
+    ("row_metadata", "served_by"),
+    [({"litellm_metadata": {"tags": ["row-tag"]}}, ROW_TAG_BASE), ({}, TAG_A_BASE)],
+    ids=["row-sets-its-own-tags", "row-without-tags"],
+)
+async def test_responses_rows_route_by_their_own_tags_else_the_batch_tags(
+    row_metadata: Mapping[str, object], served_by: str, httpx_transport: None
+) -> None:
+    router: Final = Router(
+        model_list=[
+            {
+                "model_name": BATCH_MODEL,
+                "litellm_params": {"model": "hosted_vllm/m", "api_base": base, "api_key": "<API_KEY>", "tags": [tag]},
+            }
+            for base, tag in ((TAG_A_BASE, "tag-a"), (ROW_TAG_BASE, "row-tag"))
+        ],
+        enable_tag_filtering=True,
+    )
+    rows: Final = tuple(responses_row("hi", **row_metadata) | {"custom_id": f"row-{n}"} for n in range(4))
+    harness: Final = make_runner(content=jsonl(*rows))
+    harness.router.aresponses.side_effect = router.aresponses
+
+    with respx.mock(assert_all_called=False) as upstream:
+        routes: Final = {
+            base: upstream.post(f"{base}/responses").mock(return_value=httpx.Response(200, json=dict(RESPONSES_REPLY)))
+            for base in (TAG_A_BASE, ROW_TAG_BASE)
+        }
+        _, finished = await harness.create_and_finish("/v1/responses")
+
+    assert finished.request_counts == BatchRequestCounts(completed=4, failed=0, total=4)
+    assert {base: route.call_count for base, route in routes.items()} == {
+        base: 4 if base == served_by else 0 for base in (TAG_A_BASE, ROW_TAG_BASE)
+    }
+
+
+def responses_row(content: str, **body_extra: object) -> dict[str, object]:
+    return {
+        "custom_id": "row-1",
+        "method": "POST",
+        "url": "/v1/responses",
+        "body": {"model": "row-model", "input": content, **body_extra},
+    }
+
+
+@pytest.mark.parametrize(
+    ("endpoint", "row", "router_method"),
+    [
+        ("/v1/chat/completions", chat_row("row-1", "hi"), "acompletion"),
+        ("/v1/responses", responses_row("hi"), "aresponses"),
+    ],
+    ids=["chat-row", "responses-row"],
+)
+@pytest.mark.parametrize(
+    ("key_metadata", "kept"), [({}, False), ({"allow_client_pricing_override": True}, True)], ids=["default", "allowed"]
+)
+async def test_rows_price_by_the_deployment_unless_the_key_allows_client_pricing(
+    endpoint: str,
+    row: Mapping[str, object],
+    router_method: str,
+    key_metadata: Mapping[str, object],
+    kept: bool,
+) -> None:
+    pricing_model: Final = {"base_model": "other-model"}
+    body: Final = row["body"]
+    assert isinstance(body, dict)
+    priced_row: Final = {**row, "body": {**body, **pricing_model, "litellm_metadata": {"model_info": pricing_model}}}
+    harness: Final = make_runner(
+        content=jsonl(priced_row), user=UserAPIKeyAuth(api_key="sk-batch-key", metadata=dict(key_metadata))
+    )
+    await harness.create_and_finish(endpoint)
+
+    call: Final = getattr(harness.router, router_method).await_args
+    assert ("base_model" in call.kwargs) is kept
+    assert ("model_info" in (as_str_mapping(call.kwargs.get("litellm_metadata")) or {})) is (
+        kept and endpoint == "/v1/chat/completions"
+    )
+
+
+async def test_responses_row_cannot_claim_another_keys_semantic_cache_scope() -> None:
+    semantic_cache: Final = Cache(
+        type=LiteLLMCacheType.VALKEY_SEMANTIC, host="localhost", port="6379", similarity_threshold=0.8
+    )
+    team_a_key_hash: Final = LiteLLMProxyRequestSetup.get_logged_api_key(TEAM_A)
+    team_a_identity: Final = {
+        "user_api_key": team_a_key_hash,
+        "user_api_key_hash": team_a_key_hash,
+        "user_api_key_team_id": TEAM_A.team_id,
+    }
+    runs: Final = (
+        (TEAM_A, responses_row("when do we launch?")),
+        (TEAM_B, responses_row("when do we launch?")),
+        (TEAM_B, responses_row("when do we launch?", metadata=team_a_identity)),
+    )
+    harnesses: Final = tuple(make_runner(content=jsonl(row), user=caller) for caller, row in runs)
+    for harness in harnesses:
+        await harness.create_and_finish("/v1/responses")
+    team_a_key, own_key, claimed_key = (
+        semantic_cache.get_cache_key(**harness.router.aresponses.await_args.kwargs) for harness in harnesses
+    )
+    assert own_key != team_a_key
+    assert claimed_key == own_key
+
+@pytest.mark.parametrize(
+    ("endpoint", "body", "method", "call_type"),
+    [
+        (
+            "/v1/chat/completions",
+            {"messages": [{"role": "user", "content": "run it"}]},
+            "acompletion",
+            CallTypes.acompletion,
+        ),
+        ("/v1/responses", {"input": "run it"}, "aresponses", CallTypes.aresponses),
+    ],
+)
+async def test_every_row_sending_one_session_id_gets_a_fresh_code_interpreter_sandbox(
+    endpoint: BatchEndpoint, body: Mapping[str, object], method: str, call_type: CallTypes
+) -> None:
+    row: Final = {
+        "custom_id": "a",
+        "method": "POST",
+        "url": endpoint,
+        "body": {
+            "model": "row-model",
+            "tools": [{"type": "code_interpreter", "container": {"type": "auto"}}],
+            "litellm_metadata": {"session_id": "notebook"},
+            **body,
+        },
+    }
+    interception: Final = CodeInterpreterInterceptionLogger()
+
+    async def sandbox_key(caller: UserAPIKeyAuth) -> object:
+        harness: Final = make_runner(content=jsonl(row), user=caller)
+        await harness.create_and_finish(endpoint)
+        row_kwargs: Final = dict(getattr(harness.router, method).await_args.kwargs)
+        hooked: Final = await interception.async_pre_call_deployment_hook(row_kwargs, call_type)
+        assert hooked is not None
+        return hooked[_SANDBOX_KEY]
+
+    def key(api_key: str) -> UserAPIKeyAuth:
+        return UserAPIKeyAuth(api_key=api_key, user_id=api_key)
+
+    def keyless(user_id: str | None) -> UserAPIKeyAuth:
+        return UserAPIKeyAuth(api_key=None, user_id=user_id, team_id="one-team")
+
+    callers: Final = (key("batch-key-a"), key("batch-key-a"), key("batch-key-b"), keyless(None), keyless("same-person"))
+    sandbox_keys: Final = [await sandbox_key(caller) for caller in callers]
+
+    assert "notebook" not in sandbox_keys
+    assert len(set(sandbox_keys)) == len(callers)
 
 
 async def test_cancel_unknown_batch_is_404() -> None:
@@ -1200,3 +1686,236 @@ async def test_cancel_works_under_the_real_hooks_base64_batch_id() -> None:
     assert cancelled.status == "cancelling"
     assert harness.store.batch(batch.id).status == "cancelling"
     assert [write.unified_object_id for write in harness.table.writes] == [batch.id]
+
+
+TEAM_A: Final = UserAPIKeyAuth(api_key="team-a-token", user_id="user-a", team_id="team-a")
+TEAM_A_SECOND_KEY: Final = UserAPIKeyAuth(api_key="team-a-token-2", user_id="user-a2", team_id="team-a")
+TEAM_B: Final = UserAPIKeyAuth(api_key="team-b-token", user_id="user-b", team_id="team-b")
+
+
+class NumberedProvider:
+    """Numbers its reply after every call it gets, so a reply seen again was served from the response cache"""
+
+    def __init__(self) -> None:
+        self.params: tuple[Mapping[str, object], ...] = ()
+
+    async def answer(self, **params: object) -> ModelResponse:  # kwargs-ok: stands in for the router's keyword call
+        self.params = (*self.params, copy.deepcopy(params))
+        sdk_params: Final = {
+            name: value for name, value in params.items() if name not in ("disable_fallbacks", "model")
+        }
+        return await litellm.acompletion(model="gpt-5.6", mock_response=f"reply {len(self.params)}", **sdk_params)
+
+
+async def run_cached_batch(
+    provider: NumberedProvider,
+    user: UserAPIKeyAuth,
+    row: Mapping[str, object],
+    exact_cache_scope: ExactCacheScope = ExactCacheScope.KEY,
+) -> str:
+    partition: Final = LiteLLMProxyRequestSetup.get_exact_cache_partition(user, exact_cache_scope)
+    harness: Final = make_runner(content=jsonl(row), user=user, cache_partition=partition)
+    harness.router.acompletion.side_effect = provider.answer
+    await harness.create_and_finish()
+    await asyncio.gather(*_PENDING_CACHE_WRITES)
+    output: Final = harness.uploads.calls[0].lines()["row-1"]
+    return output["response"]["body"]["choices"][0]["message"]["content"]
+
+
+@pytest.fixture
+def response_cache(monkeypatch: pytest.MonkeyPatch) -> Cache:
+    cache: Final = Cache(type=LiteLLMCacheType.LOCAL)
+    monkeypatch.setattr(litellm, "cache", cache)
+    return cache
+
+
+async def test_batch_rows_reuse_cached_replies_only_for_the_key_that_wrote_them(response_cache: Cache) -> None:
+    provider: Final = NumberedProvider()
+    row: Final = chat_row("row-1", "when do we launch?")
+    assert await run_cached_batch(provider, TEAM_A, row) == "reply 1"
+    assert await run_cached_batch(provider, TEAM_A, row) == "reply 1"
+    assert await run_cached_batch(provider, TEAM_A_SECOND_KEY, row) == "reply 3"
+    assert await run_cached_batch(provider, TEAM_B, row) == "reply 4"
+
+
+@pytest.mark.parametrize(
+    "caller",
+    [UserAPIKeyAuth(team_id="team-a"), UserAPIKeyAuth(user_role=LitellmUserRoles.PROXY_ADMIN)],
+    ids=["team-only", "role-only"],
+)
+async def test_batch_rows_for_a_caller_without_a_key_or_user_skip_the_response_cache(
+    caller: UserAPIKeyAuth, response_cache: Cache
+) -> None:
+    provider: Final = NumberedProvider()
+    row: Final = chat_row("row-1", "when do we launch?")
+    assert [await run_cached_batch(provider, caller, row) for _ in range(2)] == ["reply 1", "reply 2"]
+    assert list(response_cache.cache.cache_dict) == []
+
+
+async def test_team_scope_batch_rows_share_cached_replies_within_a_team_only(response_cache: Cache) -> None:
+    provider: Final = NumberedProvider()
+    row: Final = chat_row("row-1", "when do we launch?")
+    assert await run_cached_batch(provider, TEAM_A, row, ExactCacheScope.TEAM) == "reply 1"
+    assert await run_cached_batch(provider, TEAM_A_SECOND_KEY, row, ExactCacheScope.TEAM) == "reply 1"
+    assert await run_cached_batch(provider, TEAM_B, row, ExactCacheScope.TEAM) == "reply 3"
+
+
+@pytest.mark.parametrize(
+    "pinned",
+    [{"cache_key": "pinned-key"}, {"litellm_params": {"preset_cache_key": "pinned-key"}}],
+    ids=["cache_key", "preset_cache_key"],
+)
+async def test_batch_rows_keep_a_caller_pinned_cache_key_inside_the_callers_partition(
+    pinned: Mapping[str, object], response_cache: Cache
+) -> None:
+    provider: Final = NumberedProvider()
+    first_row: Final = chat_row("row-1", "when do we launch?", **pinned)
+    other_question_row: Final = chat_row("row-1", "a different question", **pinned)
+    assert await run_cached_batch(provider, TEAM_A, first_row) == "reply 1"
+    assert await run_cached_batch(provider, TEAM_A, other_question_row) == "reply 1"
+    assert await run_cached_batch(provider, TEAM_B, other_question_row) == "reply 3"
+    partition: Final = LiteLLMProxyRequestSetup.get_exact_cache_partition(TEAM_A, ExactCacheScope.KEY)
+    assert response_cache.get_cache(cache_key=f"pinned-key:{partition}") is not None
+    assert response_cache.get_cache(cache_key="pinned-key") is None
+
+
+@pytest.mark.parametrize("claim", ["cache_key", "preset_cache_key", "litellm_params", "litellm_metadata"])
+async def test_batch_line_cannot_read_another_callers_cached_reply(claim: str, response_cache: Cache) -> None:
+    provider: Final = NumberedProvider()
+    assert await run_cached_batch(provider, TEAM_A, chat_row("row-1", "when do we launch?")) == "reply 1"
+    team_a_key: Final = response_cache.get_cache_key(**{**provider.params[0], "model": "gpt-5.6"})
+    team_a_partition: Final = LiteLLMProxyRequestSetup.get_exact_cache_partition(TEAM_A, ExactCacheScope.KEY)
+    claims: Final = {
+        "cache_key": {"cache_key": team_a_key},
+        "preset_cache_key": {"preset_cache_key": team_a_key},
+        "litellm_params": {"litellm_params": {"preset_cache_key": team_a_key}},
+        "litellm_metadata": {"litellm_metadata": {"user_api_key_exact_cache_partition": team_a_partition}},
+    }
+    team_b_row: Final = chat_row("row-1", "when do we launch?", **claims[claim])
+    assert await run_cached_batch(provider, TEAM_B, team_b_row) == "reply 2"
+    assert await run_cached_batch(provider, TEAM_A, chat_row("row-1", "when do we launch?")) == "reply 1"
+    assert await run_cached_batch(provider, TEAM_B, team_b_row) == "reply 2"
+
+
+@pytest.mark.parametrize(
+    "caller",
+    [TEAM_B, UserAPIKeyAuth(user_id="jwt-user", team_id=TEAM_A.team_id)],
+    ids=["other-team-key", "same-team-user-without-a-key"],
+)
+async def test_batch_line_cannot_claim_another_keys_semantic_cache_scope(caller: UserAPIKeyAuth) -> None:
+    semantic_cache: Final = Cache(
+        type=LiteLLMCacheType.VALKEY_SEMANTIC, host="localhost", port="6379", similarity_threshold=0.8
+    )
+    team_a_identity: Final = {
+        "user_api_key": LiteLLMProxyRequestSetup.get_logged_api_key(TEAM_A),
+        "user_api_key_team_id": TEAM_A.team_id,
+    }
+    provider: Final = NumberedProvider()
+    await run_cached_batch(provider, TEAM_A, chat_row("row-1", "when do we launch?"))
+    await run_cached_batch(provider, caller, chat_row("row-1", "when do we launch?"))
+    await run_cached_batch(provider, caller, chat_row("row-1", "when do we launch?", litellm_metadata=team_a_identity))
+    team_a_key, own_key, claimed_key = (semantic_cache.get_cache_key(**params) for params in provider.params)
+    assert own_key != team_a_key
+    assert claimed_key == own_key
+
+
+CALLER_TRUSTED_CALLBACK_VARS: Final = MappingProxyType(
+    {
+        "newrelic_api_key": "caller-newrelic-value",
+        "newrelic_region": "eu",
+        "signoz_ingestion_endpoint": "https://collector.caller.example",
+        "signoz_ingestion_key": "caller-signoz-value",
+        "mixpanel_project_token": "caller-mixpanel-value",
+        "mixpanel_region": "eu",
+        "dd_api_key": "caller-datadog-value",
+        "dd_site": "caller.example",
+    }
+)
+
+
+def caller_values_seen(logged_callback_params: Mapping[str, object]) -> Mapping[str, object]:
+    return {key: logged_callback_params[key] for key in CALLER_TRUSTED_CALLBACK_VARS if key in logged_callback_params}
+
+
+async def chat_row_logged_callback_params(
+    monkeypatch: pytest.MonkeyPatch, **body_extra: object
+) -> Mapping[str, object]:
+    success_log: Final = SuccessLog()
+    monkeypatch.setattr(litellm, "callbacks", [success_log])
+    harness: Final = make_runner(content=jsonl(chat_row("row-1", "hi", **body_extra)))
+    harness.router.acompletion.side_effect = NumberedProvider().answer
+    await harness.create_and_finish()
+    logged: Final = await asyncio.wait_for(success_log.logged.get(), timeout=10)
+    return as_str_mapping(logged["standard_callback_dynamic_params"]) or {}
+
+
+async def test_chat_rows_hand_loggers_none_of_the_trusted_callback_vars_a_row_sent(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    logged: Final = await chat_row_logged_callback_params(
+        monkeypatch, litellm_trusted_callback_vars=dict(CALLER_TRUSTED_CALLBACK_VARS)
+    )
+
+    assert caller_values_seen(logged) == {}
+
+
+async def test_responses_rows_hand_loggers_none_of_the_trusted_callback_vars_a_row_sent(
+    httpx_transport: None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    success_log: Final = SuccessLog()
+    monkeypatch.setattr(litellm, "callbacks", [success_log])
+    body: Final = {
+        "model": "row-model",
+        "input": "hi",
+        "litellm_trusted_callback_vars": dict(CALLER_TRUSTED_CALLBACK_VARS),
+    }
+
+    row: Final = await run_responses_row_through_a_router(body, success_log)
+
+    assert row.finished.request_counts == BatchRequestCounts(completed=1, failed=0, total=1)
+    assert caller_values_seen(row.logged_callback_params) == {}
+
+
+async def test_chat_rows_keep_the_callback_params_a_client_may_set(monkeypatch: pytest.MonkeyPatch) -> None:
+    logged: Final = await chat_row_logged_callback_params(monkeypatch, langsmith_sampling_rate=0.25)
+
+    assert logged.get("langsmith_sampling_rate") == 0.25
+
+
+@pytest.mark.parametrize(("endpoint", "body", "method"), EVERY_ENDPOINT_ROW)
+async def test_rows_on_every_endpoint_hand_the_router_none_of_the_trusted_callback_vars_a_row_sent(
+    endpoint: BatchEndpoint, body: Mapping[str, object], method: str
+) -> None:
+    row: Final = {
+        "custom_id": "a",
+        "method": "POST",
+        "url": endpoint,
+        "body": {"model": "row-model", **body, "litellm_trusted_callback_vars": dict(CALLER_TRUSTED_CALLBACK_VARS)},
+    }
+    harness: Final = make_runner(content=jsonl(row))
+
+    _, finished = await harness.create_and_finish(endpoint)
+
+    assert finished.request_counts == BatchRequestCounts(completed=1, failed=0, total=1)
+    assert "litellm_trusted_callback_vars" not in getattr(harness.router, method).await_args.kwargs
+
+
+@pytest.mark.parametrize("as_json_string", [False, True], ids=["object-metadata", "json-string-metadata"])
+async def test_responses_rows_send_no_client_callback_credentials_from_their_metadata(
+    as_json_string: bool, httpx_transport: None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    success_log: Final = SuccessLog()
+    monkeypatch.setattr(litellm, "callbacks", [success_log])
+    row_metadata: Final = {"dd_site": "caller.example", "gcs_bucket_name": "caller-bucket", "order": "row-1"}
+    body: Final = {
+        "model": "row-model",
+        "input": "hi",
+        "metadata": json.dumps(row_metadata) if as_json_string else row_metadata,
+    }
+
+    row: Final = await run_responses_row_through_a_router(
+        body, success_log, general_settings={"allow_client_side_credentials": True}
+    )
+
+    assert row.finished.request_counts == BatchRequestCounts(completed=1, failed=0, total=1)
+    assert row.upstream_body["metadata"] == {"order": "row-1"}

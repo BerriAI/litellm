@@ -3,6 +3,7 @@ team and hand the getters rows they validate. The per-regime round-trip counts a
 tests/unit/proxy/auth/test_auth_object_prefetch.py."""
 
 import json
+import os
 from collections.abc import AsyncIterator
 from unittest.mock import AsyncMock, MagicMock
 from uuid import uuid4
@@ -10,7 +11,6 @@ from uuid import uuid4
 import pytest
 import pytest_asyncio
 
-from litellm.caching.in_memory_cache import InMemoryCache
 from litellm.proxy.auth.auth_checks import (
     get_org_object,
     get_team_membership,
@@ -21,20 +21,32 @@ from litellm.proxy.auth.auth_object_prefetch import AuthObjectRefs, prefetch_aut
 from litellm.proxy.auth.team_grants import team_model_aliases
 from litellm.proxy.common_utils.user_api_key_cache import UserApiKeyCache
 from litellm.proxy.utils import PrismaClient
+from litellm.redis.stores.auth_cache import AuthObject
+from litellm.repositories.database import Database
 from tests.integration._support.prisma_clients import connected_proxy_prisma
+from tests.unit.redis.stores.auth_cache_double import FakeAuthCache, shared_cache
 
 pytestmark = pytest.mark.asyncio(loop_scope="session")
 
 
 @pytest_asyncio.fixture(scope="module", loop_scope="session")
 async def prisma() -> AsyncIterator[PrismaClient]:
+    """The prefetch reads its owner rows through the rust repository, so the fixture opens the database the way
+    proxy startup does."""
     async with connected_proxy_prisma() as client:
-        yield client
+        database = await Database.open(
+            client, os.environ["DATABASE_URL"], None, writer_connections=2, reader_connections=0
+        )
+        try:
+            yield client
+        finally:
+            await database.aclose()
 
 
 def _frozen_cache() -> UserApiKeyCache:
-    """The org entries carry a 5s TTL; a frozen clock keeps a slow first call from expiring them mid-test."""
-    return UserApiKeyCache(in_memory_cache=InMemoryCache(clock=lambda: 1_000_000.0), redis_cache=None)
+    """The org entries carry a 5s TTL; a store that never expires keeps a slow first call from dropping them."""
+    cache, _ = shared_cache(FakeAuthCache(attached=False))
+    return cache
 
 
 def _dead_db() -> MagicMock:
@@ -76,7 +88,7 @@ async def test_join_binds_the_membership_to_the_requested_team(prisma):
         cache = _frozen_cache()
         refs = AuthObjectRefs(user_id=user_id, team_id=team_a, membership_user_id=user_id, organization_id=org_id)
         await prefetch_auth_objects(refs=refs, user_api_key_cache=cache, prisma_client=prisma)
-        assert cache.in_memory_cache.get_cache(f"org_id:{org_id}") is not None
+        assert cache.get_local(AuthObject.org(org_id)) is not None
 
         dead_db = _dead_db()
         membership = await get_team_membership(
@@ -126,6 +138,7 @@ async def test_join_reads_team_model_aliases_from_the_mapped_column(prisma):
 
         assert expected_team is not None and expected_team.litellm_model_table is not None
         assert team.litellm_model_table is not None
+        assert (team.created_at, team.updated_at) == (expected_team.created_at, expected_team.updated_at)
         assert team.litellm_model_table.model_aliases == expected_team.litellm_model_table.model_aliases == aliases
         assert team_model_aliases(team) == aliases
     finally:

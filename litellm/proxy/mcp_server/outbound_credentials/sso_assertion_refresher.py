@@ -85,6 +85,7 @@ from litellm.proxy.mcp_server.outbound_credentials.sso_assertion_store import (
     is_saml_assertion,
     persist_sso_identity_assertion,
 )
+from litellm.secret_managers.main import async_get_secret_str_with_env_fallback, get_secret_str_with_env_fallback
 from litellm.types.llms.custom_http import httpxSpecialProvider
 from litellm.types.mcp import MCPTokenEndpointAuthMethod
 
@@ -118,7 +119,11 @@ class AssertionWrite(Protocol):
 class CoordinatorFactory(Protocol):
     """Builds the cross-replica coordinator, or ``None`` when there is no shared lock to build on."""
 
-    def __call__(self) -> RefreshCoordinator | None: ...
+    def __call__(self) -> RefreshCoordinator[None] | None: ...
+
+
+def _runtime_none_coordinator() -> RefreshCoordinator[None] | None:
+    return runtime_refresh_coordinator()
 
 
 class FormPost(Protocol):
@@ -163,11 +168,45 @@ def sso_client_config(env: Mapping[str, str]) -> SSOClientConfig | None:
         )
     if env.get("MICROSOFT_CLIENT_ID") is not None:
         tenant: Final = env.get("MICROSOFT_TENANT")
+        microsoft_client_secret: Final = (
+            get_secret_str_with_env_fallback("MICROSOFT_CLIENT_SECRET", env=env)
+            if env is os.environ
+            else env.get("MICROSOFT_CLIENT_SECRET")
+        )
         return _confidential_client(
             env.get("MICROSOFT_TOKEN_ENDPOINT")
             or (_MICROSOFT_TOKEN_ENDPOINT_TEMPLATE.format(tenant=tenant) if tenant else None),
             env.get("MICROSOFT_CLIENT_ID"),
-            env.get("MICROSOFT_CLIENT_SECRET"),
+            microsoft_client_secret,
+            "client_secret_basic",
+        )
+    includes_client_id: Final = env.get("GENERIC_INCLUDE_CLIENT_ID", "false").lower() == "true"
+    return _confidential_client(
+        env.get("GENERIC_TOKEN_ENDPOINT"),
+        env.get("GENERIC_CLIENT_ID"),
+        env.get("GENERIC_CLIENT_SECRET"),
+        "client_secret_post" if includes_client_id else "client_secret_basic",
+    )
+
+
+async def async_sso_client_config(env: Mapping[str, str]) -> SSOClientConfig | None:
+    """Async counterpart to ``sso_client_config`` using async secret manager reads."""
+    if env.get("GOOGLE_CLIENT_ID") is not None:
+        return _confidential_client(
+            _GOOGLE_TOKEN_ENDPOINT, env.get("GOOGLE_CLIENT_ID"), env.get("GOOGLE_CLIENT_SECRET"), "client_secret_basic"
+        )
+    if env.get("MICROSOFT_CLIENT_ID") is not None:
+        tenant: Final = env.get("MICROSOFT_TENANT")
+        microsoft_client_secret: Final = (
+            await async_get_secret_str_with_env_fallback("MICROSOFT_CLIENT_SECRET", env=env)
+            if env is os.environ
+            else env.get("MICROSOFT_CLIENT_SECRET")
+        )
+        return _confidential_client(
+            env.get("MICROSOFT_TOKEN_ENDPOINT")
+            or (_MICROSOFT_TOKEN_ENDPOINT_TEMPLATE.format(tenant=tenant) if tenant else None),
+            env.get("MICROSOFT_CLIENT_ID"),
+            microsoft_client_secret,
             "client_secret_basic",
         )
     includes_client_id: Final = env.get("GENERIC_INCLUDE_CLIENT_ID", "false").lower() == "true"
@@ -283,7 +322,7 @@ class SSOAssertionRefresher:
         self,
         transport: TokenEndpointTransport,
         *,
-        client_config: Callable[[], SSOClientConfig | None] = lambda: sso_client_config(os.environ),
+        client_config: Callable[[], SSOClientConfig | None] | None = None,
         read: AssertionRead = fetch_sso_identity_assertion,
         write: AssertionWrite = persist_sso_identity_assertion,
     ) -> None:
@@ -311,7 +350,9 @@ class SSOAssertionRefresher:
                 user_id,
             )
             return Error(RefreshFailure.of_rejected("no refresh token was captured at sign-in"))
-        config: Final = self._client_config()
+        config: Final = (
+            await async_sso_client_config(os.environ) if self._client_config is None else self._client_config()
+        )
         if config is None:
             verbose_proxy_logger.warning(
                 "ID-JAG: the stored IdP identity assertion for user_id=%s has expired and cannot be renewed "
@@ -433,7 +474,7 @@ class RefreshingSSOAssertionStore:
         refresher: SSOAssertionRefresher,
         *,
         fresh_read: AssertionRead,
-        coordinator_factory: CoordinatorFactory = runtime_refresh_coordinator,
+        coordinator_factory: CoordinatorFactory = _runtime_none_coordinator,
         expiry_skew_seconds: float = _DEFAULT_EXPIRY_SKEW_SECONDS,
         clock: Callable[[], datetime] = lambda: datetime.now(timezone.utc),
     ) -> None:
@@ -441,8 +482,8 @@ class RefreshingSSOAssertionStore:
         self._refresher = refresher
         self._fresh_read = fresh_read
         self._coordinator_factory = coordinator_factory
-        self._in_process_coordinator = InProcessRefreshCoordinator()
-        self._distributed_coordinator: RefreshCoordinator | None = None
+        self._in_process_coordinator: InProcessRefreshCoordinator[None] = InProcessRefreshCoordinator()
+        self._distributed_coordinator: RefreshCoordinator[None] | None = None
         self._skew = timedelta(seconds=expiry_skew_seconds)
         self._clock = clock
 
@@ -464,7 +505,7 @@ class RefreshingSSOAssertionStore:
     def _expiring(self, assertion: SSOIdentityAssertion | None) -> bool:
         return assertion is not None and assertion_expired(assertion, self._clock() + self._skew)
 
-    def _coordinator(self) -> RefreshCoordinator:
+    def _coordinator(self) -> RefreshCoordinator[None]:
         """The cross-replica coordinator once Redis is reachable, else the in-process one.
 
         Built on first use and kept, because the proxy's Redis client is not wired at import time;

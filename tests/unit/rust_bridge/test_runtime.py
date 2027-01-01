@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import traceback
 from collections.abc import Callable, Generator
 from typing import Final, Protocol
 
@@ -9,7 +10,7 @@ from litellm.exceptions import APIError
 from litellm.litellm_core_utils.add_retry_fallback_headers import get_hidden_params_dict
 from litellm.llms.base_llm.ocr.transformation import OCRResponse
 from litellm.rust_bridge import bindings, configuration, runtime
-from litellm.rust_bridge._native import RustBridgeDeclined, RustUpstreamError
+from litellm.rust_bridge._rust import RustBridgeDeclined, RustUpstreamError
 from litellm.rust_bridge.catalog import Route, RouteContext, RouteRule
 from litellm.rust_bridge.configuration import Rollout
 from litellm.rust_bridge.execution import AsyncStream, Complete, StreamChunk, SyncStream
@@ -216,9 +217,12 @@ async def test_python_fallback_does_not_claim_rust_execution(missing: bool) -> N
 @pytest.mark.parametrize("shape", ("model", "dict"))
 @pytest.mark.parametrize("asynchronous", (False, True))
 @pytest.mark.parametrize("cache_key", (None, "test-cache-key"))
+@pytest.mark.parametrize("route", (Route.MESSAGES, Route.OCR))
 async def test_native_response_marker_reaches_caller_with_existing_metadata(
-    shape: str, asynchronous: bool, cache_key: str | None
+    shape: str, asynchronous: bool, cache_key: str | None, route: Route
 ) -> None:
+    context: Final = RouteContext(route, provider="anthropic", model="model")
+    required: Final = (RouteRule(route, Rollout.RUST_REQUIRED, providers=frozenset({"anthropic"})),)
     hidden: Final = {
         "additional_headers": {"x-request-id": "upstream"},
         "response_cost": 0.01,
@@ -242,6 +246,47 @@ async def test_native_response_marker_reaches_caller_with_existing_metadata(
         return python()
 
     result: Final = (
+        await runtime.arun(context, binding=bound, native=anative, python=apython, rules=required)
+        if asynchronous
+        else runtime.run(context, binding=bound, native=lambda fn: fn(), python=python, rules=required)
+    )
+    assert result is response
+    assert get_hidden_params_dict(result) == (
+        {
+            "response_cost": 0.01,
+            "additional_headers": {"x-request-id": "upstream"},
+            **({"cache_key": cache_key} if cache_key is not None else {}),
+        }
+        if shape == "dict"
+        else {
+            "response_cost": 0.01,
+            "additional_headers": {
+                "x-request-id": "upstream",
+                "x-litellm-rust": "true",
+                **({"x-litellm-cache-key": cache_key} if cache_key is not None and route is not Route.MESSAGES else {}),
+            },
+            **({"cache_key": cache_key} if cache_key is not None else {}),
+        }
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("asynchronous", (False, True))
+async def test_native_dict_response_reaches_caller_without_hidden_params_key(asynchronous: bool) -> None:
+    response: Final[dict[str, object]] = {"content": "native"}
+    bound: Final[bindings.NativeBinding[Callable[[], object]]] = bindings.NativeBinding("ocr", validate=lambda _: None)
+    bound.override(lambda: response)
+
+    def python() -> object:
+        pytest.fail("native success must not fall back")
+
+    async def anative(fn: Callable[[], object]) -> object:
+        return fn()
+
+    async def apython() -> object:
+        return python()
+
+    result: Final = (
         await runtime.arun(CONTEXT, binding=bound, native=anative, python=apython, rules=rules(Rollout.RUST_REQUIRED))
         if asynchronous
         else runtime.run(
@@ -249,15 +294,7 @@ async def test_native_response_marker_reaches_caller_with_existing_metadata(
         )
     )
     assert result is response
-    assert get_hidden_params_dict(result) == {
-        "response_cost": 0.01,
-        "additional_headers": {
-            "x-request-id": "upstream",
-            "x-litellm-rust": "true",
-            **({"x-litellm-cache-key": cache_key} if cache_key is not None else {}),
-        },
-        **({"cache_key": cache_key} if cache_key is not None else {}),
-    }
+    assert result == {"content": "native"}
 
 
 class ScriptedStreamExecution:
@@ -320,6 +357,70 @@ def test_upstream_error_maps_to_api_error_without_fallback() -> None:
 
     assert caught.value.status_code == 429
     assert calls.calls == (RUST,)
+    native_error: Final = caught.value.__cause__
+    assert isinstance(native_error, RustUpstreamError)
+    assert native_error.args == (429, "rate limited")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("asynchronous", (False, True))
+async def test_an_upstream_aws_signing_error_reaches_the_caller_without_its_signing_details(asynchronous: bool) -> None:
+    session_token: Final = "".join(("Fwo", "GZXIvYXdzEXAMPLE/session+token=="))
+    canonical_request: Final = (
+        "'POST\\n/model/m/invoke\\n\\nhost:bedrock-runtime.us-west-2.amazonaws.com\\nx-amz-date:20261225T000000Z"
+        f"\\nx-amz-security-token:{session_token}\\n\\nhost;x-amz-date;x-amz-security-token\\n{'a' * 64}'"
+    )
+    echoed: Final = (
+        '{"message":"The request signature we calculated does not match the signature you provided.'
+        f'\\n\\nThe Canonical String for this request should have been\\n{canonical_request}\\n"}}'
+    )
+    calls: Final = recorder(RustUpstreamError(403, echoed))
+
+    async def native(fn: NativeFn) -> str:
+        return fn()
+
+    async def python() -> str:
+        return calls.python()
+
+    async def call() -> str:
+        if asynchronous:
+            return await runtime.arun(
+                CONTEXT, binding=binding(calls.rust), native=native, python=python, rules=rules(Rollout.RUST_OPT_OUT)
+            )
+        return run(Rollout.RUST_OPT_OUT, calls)
+
+    with pytest.raises(APIError) as caught:
+        await call()
+
+    logged_traceback: Final = "".join(traceback.format_exception(caught.value))
+    assert caught.value.status_code == 403
+    assert "The request signature we calculated does not match" in caught.value.message
+    assert session_token not in str(caught.value)
+    assert canonical_request not in str(caught.value)
+    assert session_token not in logged_traceback
+    assert "x-amz-security-token" not in logged_traceback
+    native_error: Final = caught.value.__cause__
+    assert isinstance(native_error, RustUpstreamError)
+    assert native_error.args[0] == 403
+    assert "The request signature we calculated does not match" in str(native_error.args[1])
+    assert session_token not in str(native_error)
+
+
+def test_a_failure_linked_after_an_upstream_error_still_shows_in_its_traceback() -> None:
+    calls: Final = recorder(RustUpstreamError(503, "upstream unavailable"))
+    first_attempt: Final = RuntimeError("the first attempt failed")
+
+    with pytest.raises(APIError) as caught:
+        run(Rollout.RUST_OPT_OUT, calls)
+
+    _context_chain(caught.value)[-1].__context__ = first_attempt
+
+    assert "the first attempt failed" in "".join(traceback.format_exception(caught.value))
+
+
+def _context_chain(error: BaseException) -> tuple[BaseException, ...]:
+    context: Final = error.__context__
+    return (error,) if context is None else (error, *_context_chain(context))
 
 
 def test_other_native_errors_propagate_without_fallback() -> None:

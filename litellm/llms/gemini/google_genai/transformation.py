@@ -2,10 +2,12 @@
 Transformation for Calling Google models in their native format.
 """
 
+from collections.abc import Mapping
 from copy import deepcopy
 from typing import TYPE_CHECKING, Any, Final, Literal, Protocol, cast
 
 import httpx
+from pydantic import JsonValue
 
 import litellm
 from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLoggingObj
@@ -14,10 +16,13 @@ from litellm.llms.base_llm.google_genai.transformation import (
 )
 from litellm.llms.vertex_ai.common_utils import (
     build_vertex_schema,
+    gemini_row_flag,
+    has_const,
     supports_response_json_schema,
-    with_integer_enums_that_fit,
+    with_branch_required_names_declared,
+    with_enums_that_fit,
 )
-from litellm.llms.vertex_ai.gemini.vertex_and_google_ai_studio_gemini import VertexGeminiConfig, VertexLLM
+from litellm.llms.vertex_ai.gemini.vertex_and_google_ai_studio_gemini import VertexLLM
 from litellm.types.router import GenericLiteLLMParams
 
 if TYPE_CHECKING:
@@ -155,11 +160,11 @@ class GoogleGenAIConfig(BaseGoogleGenAIGenerateContentConfig, VertexLLM):
     def validate_environment(
         self,
         api_key: str | None,
-        headers: dict | None,
+        headers: dict[str, object] | None,
         model: str,
-        litellm_params: GenericLiteLLMParams | dict | None,
-    ) -> dict:
-        default_headers: Final = {
+        litellm_params: GenericLiteLLMParams | dict[str, object] | None,
+    ) -> dict[str, object]:
+        default_headers: Final[dict[str, object]] = {
             "Content-Type": "application/json",
         }
         # Use the passed api_key first, then fall back to litellm_params and environment
@@ -183,7 +188,7 @@ class GoogleGenAIConfig(BaseGoogleGenAIGenerateContentConfig, VertexLLM):
 
     def _get_common_auth_components(
         self,
-        litellm_params: dict,
+        litellm_params: dict[str, object],
     ) -> tuple[str | None, str | None, str | None]:
         """
         Get common authentication components used by both sync and async methods.
@@ -205,8 +210,8 @@ class GoogleGenAIConfig(BaseGoogleGenAIGenerateContentConfig, VertexLLM):
         vertex_credentials: str | None,
         stream: bool,
         api_base: str | None,
-        litellm_params: dict,
-    ) -> tuple[dict, str]:
+        litellm_params: dict[str, object],
+    ) -> tuple[dict[str, object], str]:
         """
         Build final headers and API URL from auth components.
         """
@@ -238,9 +243,9 @@ class GoogleGenAIConfig(BaseGoogleGenAIGenerateContentConfig, VertexLLM):
         self,
         api_base: str | None,
         model: str,
-        litellm_params: dict,
+        litellm_params: dict[str, object],
         stream: bool,
-    ) -> tuple[dict, str]:
+    ) -> tuple[dict[str, object], str]:
         """
         Sync version of get_auth_token_and_url.
         """
@@ -271,9 +276,9 @@ class GoogleGenAIConfig(BaseGoogleGenAIGenerateContentConfig, VertexLLM):
         self,
         api_base: str | None,
         model: str,
-        litellm_params: dict,
+        litellm_params: dict[str, object],
         stream: bool,
-    ) -> tuple[dict, str]:
+    ) -> tuple[dict[str, object], str]:
         """
         Get the complete URL for the request.
 
@@ -309,7 +314,9 @@ class GoogleGenAIConfig(BaseGoogleGenAIGenerateContentConfig, VertexLLM):
         )
 
     @staticmethod
-    def _normalize_response_schema(generate_content_config_dict: dict, model: str) -> None:
+    def _normalize_response_schema(
+        generate_content_config_dict: dict[str, object], model: str, custom_llm_provider: str | None = None
+    ) -> None:
         schema_key: Final = next(
             (k for k in ("responseSchema", "response_schema") if k in generate_content_config_dict),
             None,
@@ -326,21 +333,27 @@ class GoogleGenAIConfig(BaseGoogleGenAIGenerateContentConfig, VertexLLM):
         if not isinstance(value, dict):
             return
 
-        if supports_response_json_schema(model):
+        if supports_response_json_schema(model, custom_llm_provider):
             if json_schema_key is not None:
                 generate_content_config_dict.pop(schema_key)
                 return
             generate_content_config_dict.pop(schema_key)
             new_json_schema_key = "response_json_schema" if schema_key == "response_schema" else "responseJsonSchema"
-            generate_content_config_dict[new_json_schema_key] = value
+            generate_content_config_dict[new_json_schema_key] = with_branch_required_names_declared(
+                cast(Mapping[str, JsonValue], value)  # cast-ok: a generateContent config is a JSON request body
+            )
         else:
             if json_schema_key is not None:
                 generate_content_config_dict.pop(json_schema_key)
-            generate_content_config_dict[schema_key] = with_integer_enums_that_fit(
-                lambda send_integer_enums: build_vertex_schema(
-                    parameters=deepcopy(value), add_property_ordering=True, send_integer_enums=send_integer_enums
+            generate_content_config_dict[schema_key] = with_enums_that_fit(
+                lambda send_integer_enums, pin_consts: build_vertex_schema(
+                    parameters=deepcopy(value),
+                    add_property_ordering=True,
+                    send_integer_enums=send_integer_enums,
+                    pin_consts=pin_consts,
                 ),
-                VertexGeminiConfig.is_gemini_3_or_newer(model),
+                gemini_row_flag(model, "gemini_supports_integer_enums", custom_llm_provider=custom_llm_provider),
+                has_const(cast(JsonValue, value)),  # cast-ok: response schemas are JSON request data
             )
 
     def transform_generate_content_request(
@@ -348,15 +361,15 @@ class GoogleGenAIConfig(BaseGoogleGenAIGenerateContentConfig, VertexLLM):
         model: str,
         contents: GenerateContentContentListUnionDict,
         tools: ToolConfigDict | None,
-        generate_content_config_dict: dict,
+        generate_content_config_dict: dict[str, object],
         system_instruction: object | None = None,
-    ) -> dict:
+    ) -> dict[str, object]:
         from litellm.types.google_genai.main import (
             GenerateContentConfigDict,
             GenerateContentRequestDict,
         )
 
-        self._normalize_response_schema(generate_content_config_dict, model)
+        self._normalize_response_schema(generate_content_config_dict, model, self.custom_llm_provider)
 
         typed_generate_content_request: Final = GenerateContentRequestDict(
             model=model,
@@ -405,7 +418,7 @@ class GoogleGenAIConfig(BaseGoogleGenAIGenerateContentConfig, VertexLLM):
 
         return GenerateContentResponse(**response)
 
-    def convert_citation_sources_to_citations(self, response: dict) -> dict:
+    def convert_citation_sources_to_citations(self, response: dict) -> dict[str, object]:
         """
         Convert citation sources to citations.
         API's camelCase citationSources becomes the SDK's snake_case citations

@@ -171,7 +171,17 @@ def seed_daily_activity_fixture(connection: psycopg.Connection, *, schema: str, 
                 "INSERT INTO {} (token, key_alias, team_id, user_id, metadata, models) VALUES (%s, %s, %s, %s, %s, %s)"
             ).format(verification_token_table),
             (
-                ("key-a", "alias-a", "team-1", "user-1", '{"tags": ["blue", "gold"]}', []),
+                (
+                    "key-a",
+                    "alias-a",
+                    "team-1",
+                    "user-1",
+                    '{"tags": ["blue", "gold"], "cost_center": "cc-1", "webhook_token": "whsec_1", '
+                    '"scim_roles": ["r"], "langfuse": {"apiKey": "lf", "logging": [{"callback_name": "langfuse"}]}, '
+                    '"logging": [{"callback_name": "langfuse", "callback_vars": {"langfuse_secret_key": "sk"}}], '
+                    '"callback_settings": {"otel": {"headers": "x"}}, "secret_manager_settings": {"vault": "v"}}',
+                    [],
+                ),
                 ("key-b", "alias-b", "team-1", "user-1", '{"tags": []}', []),
                 ("key-c", "alias-c", "team-1", "user-1", '{"tags": []}', []),
                 ("key-cache", "alias-cache", "team-1", "user-1", '{"tags": []}', []),
@@ -198,8 +208,17 @@ def seed_daily_activity_fixture(connection: psycopg.Connection, *, schema: str, 
             ),
         )
         cursor.execute(
-            sql.SQL("INSERT INTO {} (user_id, user_email, models) VALUES (%s, %s, %s)").format(user_table),
-            ("user-1", "user@example.com", []),
+            sql.SQL("INSERT INTO {} (user_id, user_email, models, metadata) VALUES (%s, %s, %s, %s)").format(
+                user_table
+            ),
+            (
+                "user-1",
+                "user@example.com",
+                [],
+                '{"department": "research", "ldap_password": "pw", "logging": [{"callback_name": "langfuse"}], '
+                '"scim_enterprise": {"employeeNumber": "E-1"}, '
+                '"scim_entitlements": ["ent"], "scim_roles": ["role"]}',
+            ),
         )
         cursor.execute(
             sql.SQL("INSERT INTO {} (team_id, team_alias, admins, members, models) VALUES (%s, %s, %s, %s, %s)").format(
@@ -259,23 +278,48 @@ def seed_daily_tag_float_tie_fixture(connection: psycopg.Connection, *, schema: 
         ("key-a", 0.2),
         ("key-a", 0.1),
     )
+    entity_spends: Final = (
+        ("tag-tie-a", 0.3, 2),
+        ("tag-tie-b", 0.1, 1),
+        ("tag-tie-b", 0.2, 1),
+    )
     rows: Final = (
-        (
-            f"float-tie-{row_index}",
-            "tag-float-tie",
-            "2026-06-01",
-            api_key,
-            "float-tie-model",
-            "",
-            "provider-a",
-            None,
-            "/v1/chat/completions",
-            1,
-            spend,
-            1,
-            "2026-06-01 12:00:00",
-        )
-        for row_index, (api_key, spend) in enumerate(key_spends, start=1)
+        *(
+            (
+                f"float-tie-{row_index}",
+                "tag-float-tie",
+                "2026-06-01",
+                api_key,
+                "float-tie-model",
+                "",
+                "provider-a",
+                None,
+                "/v1/chat/completions",
+                1,
+                spend,
+                1,
+                "2026-06-01 12:00:00",
+            )
+            for row_index, (api_key, spend) in enumerate(key_spends, start=1)
+        ),
+        *(
+            (
+                f"entity-float-tie-{row_index}",
+                tag,
+                "2026-06-02",
+                f"key-entity-tie-{row_index}",
+                "float-tie-model",
+                "",
+                "provider-a",
+                None,
+                "/v1/chat/completions",
+                1,
+                spend,
+                api_requests,
+                "2026-06-02 12:00:00",
+            )
+            for row_index, (tag, spend, api_requests) in enumerate(entity_spends, start=1)
+        ),
     )
     with connection.cursor() as cursor:
         cursor.execute(

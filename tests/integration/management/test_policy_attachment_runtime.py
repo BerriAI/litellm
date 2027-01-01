@@ -1,5 +1,6 @@
 import json
 import uuid
+from collections.abc import Iterator
 from contextlib import ExitStack
 from hashlib import sha256
 from typing import Final, Literal
@@ -8,7 +9,8 @@ import httpx
 import pytest
 from integration._support.client import Gateway, Scenario, eventually, object_value, string_value
 from integration._support.database import read_rows
-from integration._support.wire import Reply, Request, wire_server
+from integration._support.process import isolated_gateway
+from integration._support.wire import Reply, Request, Wire, wire_server
 from openai import OpenAI
 from pydantic import BaseModel, ConfigDict, JsonValue, TypeAdapter
 
@@ -17,6 +19,7 @@ _MASKED: Final = "masked integration prompt"
 _MASKED_FIRST: Final = "masked original policy prompt"
 _MASKED_SECOND: Final = "masked published policy prompt"
 _PROMPT: Final = "integration prompt containing a secret"
+_PASSING_GUARDRAIL: Final = Reply(body=b'{"action":"NONE"}')
 _PROVIDER_RESPONSE: Final = {
     "id": "chatcmpl-policy-attachment",
     "object": "chat.completion",
@@ -76,6 +79,15 @@ class _ChatResponse(BaseModel):
     choices: list[_ChatChoice]
 
 
+@pytest.fixture(scope="module")
+def gateway(tmp_path_factory: pytest.TempPathFactory) -> Iterator[Gateway]:
+    with (
+        pytest.MonkeyPatch.context() as environment,
+        isolated_gateway(tmp_path_factory.mktemp("policy-gateway"), environment) as owned,
+    ):
+        yield owned
+
+
 def _delete_guardrail(gateway: Gateway, guardrail_id: str) -> None:
     deleted: Final = gateway.request("DELETE", f"/guardrails/{guardrail_id}")
     assert deleted.status_code == 200, deleted.text
@@ -94,6 +106,7 @@ def _create_guardrail(
     guardrail_name: str,
     api_base: str,
     api_key: str,
+    mode: Literal["pre_call", "post_call"] = "pre_call",
 ) -> str:
     created: Final = gateway.request(
         "POST",
@@ -103,7 +116,7 @@ def _create_guardrail(
                 "guardrail_name": guardrail_name,
                 "litellm_params": {
                     "guardrail": "generic_guardrail_api",
-                    "mode": "pre_call",
+                    "mode": mode,
                     "default_on": False,
                     "api_base": api_base,
                     "api_key": api_key,
@@ -117,11 +130,22 @@ def _create_guardrail(
     return payload.guardrail_name
 
 
-def _create_policy(gateway: Gateway, cleanups: ExitStack, policy_name: str, guardrail_name: str) -> str:
+def _create_policy(
+    gateway: Gateway,
+    cleanups: ExitStack,
+    policy_name: str,
+    guardrail_name: str,
+    pipeline_mode: Literal["pre_call", "post_call"] | None = None,
+) -> str:
+    pipeline: Final[dict[str, JsonValue]] = (
+        {}
+        if pipeline_mode is None
+        else {"pipeline": {"mode": pipeline_mode, "steps": [{"guardrail": guardrail_name, "on_pass": "next"}]}}
+    )
     created: Final = gateway.request(
         "POST",
         "/policies",
-        {"policy_name": policy_name, "guardrails_add": [guardrail_name]},
+        {"policy_name": policy_name, "guardrails_add": [guardrail_name], **pipeline},
     )
     assert created.status_code == 200, created.text
     payload: Final = _PolicyResponse.model_validate_json(created.content)
@@ -1003,12 +1027,10 @@ def test_policy_attachment_tag_scope_matches_only_tagged_requests(
             seconds=60,
         )
         expected_request_tags: Final = header_tags if tag_spelling == "header" else [tag]
-        persisted_caller_tags: Final = [
+        persisted_request_tags: Final = [
             request_tag for request_tag in spend_rows[0]["request_tags"] if not request_tag.startswith("User-Agent: ")
         ]
-        assert persisted_caller_tags == expected_request_tags, (
-            f"{tag_spelling} request tags should be persisted in caller order, excluding proxy-added User-Agent tags"
-        )
+        assert persisted_request_tags == expected_request_tags, spend_rows
         tagged_guardrail_requests: Final = guardrail.drain()
         assert len(tagged_guardrail_requests) == 1
         _assert_guardrail_request(tagged_guardrail_requests[0], _PROMPT, model, key, response=tagged)
@@ -1130,6 +1152,94 @@ def test_default_policy_attachment_applies_only_when_no_other_attachment_matches
         ]
         _assert_provider_request(provider_requests[0], "masked default policy prompt")
         _assert_provider_request(provider_requests[1], "masked scoped policy prompt")
+
+
+def _input_types(requests: tuple[Request, ...]) -> list[JsonValue]:
+    return [_JSON_OBJECT.validate_json(request.body)["input_type"] for request in requests]
+
+
+def _create_pipeline_policy(
+    gateway: Gateway,
+    cleanups: ExitStack,
+    policy_name: str,
+    guardrail: Wire,
+    mode: Literal["pre_call", "post_call"],
+) -> None:
+    guardrail_name: Final = _create_guardrail(
+        gateway,
+        cleanups,
+        f"guardrail-{policy_name}",
+        f"{guardrail.url}/beta/litellm_basic_guardrail_api",
+        "synthetic-guardrail-key",
+        mode,
+    )
+    _create_policy(gateway, cleanups, policy_name, guardrail_name, mode)
+
+
+def _attach(gateway: Gateway, cleanups: ExitStack, attachment: dict[str, JsonValue]) -> None:
+    created: Final = gateway.request("POST", "/policies/attachments", attachment)
+    assert created.status_code == 200, created.text
+    cleanups.callback(
+        _delete_attachment, gateway, _AttachmentResponse.model_validate_json(created.content).attachment_id
+    )
+
+
+def test_default_attachments_stay_on_the_hook_a_tagged_input_pipeline_override_does_not_run_on(
+    gateway: Gateway,
+) -> None:
+    with (
+        wire_server(
+            lambda _request: Reply(
+                body=json.dumps({**_PROVIDER_RESPONSE, "id": f"chatcmpl-{uuid.uuid4().hex}"}).encode()
+            )
+        ) as provider,
+        wire_server(lambda _request: _PASSING_GUARDRAIL) as default_input_guardrail,
+        wire_server(lambda _request: _PASSING_GUARDRAIL) as default_output_guardrail,
+        wire_server(lambda _request: _PASSING_GUARDRAIL) as override_guardrail,
+        gateway.scenario() as scenario,
+    ):
+        model: Final = scenario.model(api_base=f"{provider.url}/v1", api_key="synthetic-provider-key")
+        key: Final = scenario.key(models=[model])
+        prefix: Final = f"attachment-{uuid.uuid4().hex}"
+        default_input_policy: Final = f"policy-default-input-{prefix}"
+        default_output_policy: Final = f"policy-default-output-{prefix}"
+        override_policy: Final = f"policy-override-input-{prefix}"
+        _create_pipeline_policy(gateway, scenario.cleanups, default_input_policy, default_input_guardrail, "pre_call")
+        _create_pipeline_policy(
+            gateway, scenario.cleanups, default_output_policy, default_output_guardrail, "post_call"
+        )
+        _create_pipeline_policy(gateway, scenario.cleanups, override_policy, override_guardrail, "pre_call")
+        _attach(gateway, scenario.cleanups, {"policy_name": default_input_policy, "scope": "*", "default": True})
+        _attach(gateway, scenario.cleanups, {"policy_name": default_output_policy, "scope": "*", "default": True})
+        _attach(gateway, scenario.cleanups, {"policy_name": override_policy, "tags": [f"{prefix}-*"]})
+
+        tagged: Final = gateway.request(
+            "POST",
+            "/v1/chat/completions",
+            {
+                "model": model,
+                "messages": [{"role": "user", "content": _PROMPT}],
+                "metadata": {"tags": [f"{prefix}-prod"]},
+            },
+            key=key,
+        )
+        assert tagged.status_code == 200, tagged.text
+        assert set(tagged.headers.get("x-litellm-applied-policies", "").split(",")) == {
+            override_policy,
+            default_output_policy,
+        }, tagged.headers
+        assert _input_types(override_guardrail.drain()) == ["request"]
+        assert default_input_guardrail.drain() == ()
+        assert _input_types(default_output_guardrail.drain()) == ["response"]
+
+        untagged: Final = _chat(gateway, model, key, f"untagged {_PROMPT}")
+        assert set(untagged.headers.get("x-litellm-applied-policies", "").split(",")) == {
+            default_input_policy,
+            default_output_policy,
+        }, untagged.headers
+        assert override_guardrail.drain() == ()
+        assert _input_types(default_input_guardrail.drain()) == ["request"]
+        assert _input_types(default_output_guardrail.drain()) == ["response"]
 
 
 def test_policy_attachment_tag_scope_matches_tags_from_the_key_and_team(gateway: Gateway) -> None:

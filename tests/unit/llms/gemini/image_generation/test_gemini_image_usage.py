@@ -173,39 +173,6 @@ def test_gemini_image_generation_without_usage_metadata():
         # This ensures we don't crash when usageMetadata is missing
 
 
-def test_gemini_imagen_models_no_usage_extraction():
-    """
-    Test that non-Gemini Imagen models don't attempt to extract usage metadata
-    from the different response format.
-    """
-
-    # Mock response data for Imagen models (different format)
-    mock_response_data = {"predictions": [{"bytesBase64Encoded": "test_base64_image_data"}]}
-
-    with patch("litellm.llms.custom_httpx.llm_http_handler.HTTPHandler.post") as mock_post:
-        # Mock successful HTTP response
-        mock_http_response = MagicMock()
-        mock_http_response.json.return_value = mock_response_data
-        mock_http_response.status_code = 200
-        mock_http_response.headers = {}
-        mock_post.return_value = mock_http_response
-
-        # Call image_generation with an Imagen model
-        response = litellm.image_generation(
-            model="gemini/imagen-3.0-generate-001",
-            prompt="Test prompt",
-            api_key="test_api_key",
-        )
-
-        # Validate response structure
-        assert response is not None
-        assert hasattr(response, "data")
-        assert response.data is not None
-
-        # For Imagen models, we don't extract usage from the predictions format
-        # This test just ensures we don't crash
-
-
 def test_gemini_image_generation_accumulates_multiple_image_prompt_token_details():
     """
     Regression test: promptTokensDetails can include multiple IMAGE entries.

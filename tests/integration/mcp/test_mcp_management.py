@@ -9,6 +9,7 @@ import yaml
 from integration._support.client import JSON_OBJECT, Gateway, eventually
 from integration._support.database import read_rows
 from integration._support.mcp import (
+    ARTIFACTS_SERVER_ID,
     McpCaller,
     McpPeer,
     call_tool,
@@ -132,6 +133,55 @@ def test_delete_removes_listing_calls_and_database_row(gateway: Gateway) -> None
         assert tool_calls(peer.drain()) == ()
         caller: Final = McpCaller(gateway, key, "server_mcp", alias)
         assert caller.list_tools().tools == (), caller.list_tools().raw
+
+
+def test_delete_drops_the_server_id_alias_and_tool_permissions_from_unified_access_groups(gateway: Gateway) -> None:
+    with mcp_peer() as peer, gateway.scenario() as scenario:
+        deleted_alias: Final = "mgmt" + uuid.uuid4().hex[:8]
+        deleted: Final = register_mcp(scenario, peer, deleted_alias)
+        kept: Final = register_mcp(scenario, peer, "mgmt" + uuid.uuid4().hex[:8])
+        created: Final = gateway.request(
+            "POST",
+            "/v1/access_group",
+            {
+                "access_group_name": "grp" + uuid.uuid4().hex[:8],
+                "access_mcp_server_ids": [deleted, deleted_alias, kept],
+                "mcp_tool_permissions": {deleted: ["add"], deleted_alias: ["add"], kept: ["add"]},
+            },
+        )
+        assert created.status_code == 201, created.text
+        group: Final = created.json()["access_group_id"]
+        scenario.cleanups.callback(gateway.request, "DELETE", f"/v1/access_group/{group}")
+        delete_mcp(gateway, deleted)
+        stored: Final = gateway.request("GET", f"/v1/access_group/{group}")
+        assert stored.status_code == 200, stored.text
+        assert (stored.json()["access_mcp_server_ids"], stored.json()["mcp_tool_permissions"]) == (
+            [kept],
+            {kept: ["add"]},
+        ), stored.text
+
+
+def test_deleting_the_only_server_a_team_access_group_grants_does_not_open_the_organization_servers(
+    gateway: Gateway,
+) -> None:
+    with mcp_peer() as peer, gateway.scenario() as scenario:
+        granted: Final = register_mcp(scenario, peer, "mgmt" + uuid.uuid4().hex[:8])
+        organization_only: Final = register_mcp(scenario, peer, "mgmt" + uuid.uuid4().hex[:8])
+        created: Final = gateway.request(
+            "POST",
+            "/v1/access_group",
+            {"access_group_name": "grp" + uuid.uuid4().hex[:8], "access_mcp_server_ids": [granted]},
+        )
+        assert created.status_code == 201, created.text
+        group: Final = created.json()["access_group_id"]
+        scenario.cleanups.callback(gateway.request, "DELETE", f"/v1/access_group/{group}")
+        organization: Final = scenario.organization(
+            models=[], object_permission={"mcp_servers": [granted, organization_only]}
+        )
+        key: Final = scenario.key(team_id=scenario.team(organization_id=organization, access_group_ids=[group]))
+        assert set(_servers(gateway, key)) == {granted}
+        delete_mcp(gateway, granted)
+        assert set(_servers(gateway, key)) == set()
 
 
 def test_duplicate_alias_is_rejected_so_tool_prefixes_cannot_collide(gateway: Gateway) -> None:
@@ -325,6 +375,31 @@ def test_peer_worker_observes_create_edit_and_delete_without_restart(gateway: Ga
         assert tool_calls(second.drain()) == ()
 
 
+def test_registry_json_publishes_saved_description_and_server_name(gateway: Gateway, tmp_path: Path) -> None:
+    config: Final = tmp_path / "registry.yaml"
+    config.write_text(
+        yaml.safe_dump(
+            {
+                "model_list": [],
+                "general_settings": {"master_key": gateway.key, "store_model_in_db": True, "enable_mcp_registry": True},
+            }
+        )
+    )
+    with (
+        owned_proxy(gateway, tmp_path, {}, config=config, database_setup=()) as registry_proxy,
+        mcp_peer() as peer,
+        registry_proxy.scenario() as scenario,
+    ):
+        alias: Final = "reg" + uuid.uuid4().hex[:8]
+        register_mcp(scenario, peer, alias, server_name=alias + "_server", description="Docs MCP server")
+        response: Final = registry_proxy.client.get("/v1/mcp/registry.json")
+        assert response.status_code == 200, response.text
+        entry: Final = next(item["server"] for item in response.json()["servers"] if item["server"]["name"] == alias)
+        assert entry["title"] == alias + "_server", entry
+        assert entry["description"] == "Docs MCP server", entry
+        assert entry["remotes"][0]["url"].endswith(f"/{alias}/mcp"), entry
+
+
 def test_config_declared_server_behaves_like_database_server_but_is_read_only(gateway: Gateway, tmp_path: Path) -> None:
     with mcp_peer() as declared_peer, mcp_peer() as database_peer:
         config: Final = yaml.safe_load((Path(__file__).resolve().parents[1] / "proxy_config.yaml").read_text())
@@ -390,7 +465,8 @@ def test_ui_session_lists_and_fetches_team_granted_config_server(
             headers: Final = {"Authorization": f"Bearer {token}"}
             listed: Final = candidate.client.get("/v1/mcp/server", headers=headers)
             assert listed.status_code == 200, listed.text
-            assert [server["server_id"] for server in listed.json()] == [server_id], listed.text
+            listed_ids: Final = sorted(server["server_id"] for server in listed.json())
+            assert listed_ids == sorted((server_id, ARTIFACTS_SERVER_ID)), listed.text
 
             detail: Final = candidate.client.get(f"/v1/mcp/server/{server_id}", headers=headers)
 

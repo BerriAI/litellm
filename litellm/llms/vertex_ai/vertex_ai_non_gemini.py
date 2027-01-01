@@ -1,17 +1,19 @@
 import os
 import time
 import types
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Mapping, Sequence
 from typing import Any, Final, cast
 
 import httpx
+from pydantic import TypeAdapter
 
 import litellm
 from litellm.litellm_core_utils.core_helpers import map_finish_reason
+from litellm.litellm_core_utils.litellm_logging import Logging
 from litellm.llms.bedrock.common_utils import ModelResponseIterator
-from litellm.llms.custom_httpx.http_handler import _DEFAULT_TTL_FOR_HTTPX_CLIENTS
 from litellm.llms.vertex_ai.credentials_source import (
     VertexCredentialsJson,
+    VertexCredentialsSource,
     build_vertex_credentials,
     load_vertex_credentials_source,
     raise_vertex_credentials_failure,
@@ -21,7 +23,7 @@ from litellm.utils import CustomStreamWrapper, ModelResponse, Usage
 
 
 class VertexAIError(Exception):
-    def __init__(self, status_code, message):
+    def __init__(self, status_code: int, message: str):
         self.status_code = status_code
         self.message = message
         self.request = httpx.Request(method="POST", url=" https://cloud.google.com/vertex-ai/")
@@ -61,36 +63,53 @@ class TextStreamer:
             raise StopAsyncIteration  # once we run out of data to stream, we raise this error
 
 
-def _get_client_cache_key(model: str, vertex_project: str | None, vertex_location: str | None):
+_CREDENTIALS_MAPPING: Final = TypeAdapter(dict[str, object])
+
+
+def _call_credentials_source(vertex_credentials: object) -> VertexCredentialsSource | None:
+    match vertex_credentials:
+        case str():
+            return load_vertex_credentials_source(vertex_credentials)
+        case Mapping() if vertex_credentials:
+            return VertexCredentialsJson(_CREDENTIALS_MAPPING.validate_python(vertex_credentials), None)
+        case _:
+            return None
+
+
+def _is_publisher_model(model: str) -> bool:
+    publisher_model_lists: Final = (
+        litellm.vertex_language_models,
+        litellm.vertex_vision_models,
+        litellm.vertex_chat_models,
+        litellm.vertex_text_models,
+        litellm.vertex_code_text_models,
+        litellm.vertex_code_chat_models,
+    )
+    return any(model in models for models in publisher_model_lists)
+
+
+def _get_client_cache_key(model: str, vertex_project: str | None, vertex_location: object) -> str:
     _cache_key: Final = f"{model}-{vertex_project}-{vertex_location}"
     return _cache_key
 
 
-def _get_client_from_cache(client_cache_key: str):
+def _get_client_from_cache(client_cache_key: str) -> object:
     return litellm.in_memory_llm_clients_cache.get_cache(client_cache_key)
-
-
-def _set_client_in_cache(client_cache_key: str, vertex_llm_model: object):
-    litellm.in_memory_llm_clients_cache.set_cache(
-        key=client_cache_key,
-        value=vertex_llm_model,
-        ttl=_DEFAULT_TTL_FOR_HTTPX_CLIENTS,
-    )
 
 
 def completion(
     model: str,
     messages: list,
     model_response: ModelResponse,
-    print_verbose: Callable,
+    print_verbose: Callable[[str], object],
     encoding,
-    logging_obj,
+    logging_obj: Logging,
     optional_params: dict,
     vertex_project=None,
-    vertex_location=None,
-    vertex_credentials=None,
-    litellm_params=None,
-    logger_fn=None,
+    vertex_location: object = None,
+    vertex_credentials: object = None,
+    litellm_params: object = None,
+    logger_fn: object = None,
     acompletion: bool = False,
 ):
     """
@@ -135,10 +154,10 @@ def completion(
         # Load credentials - needed for both vertexai.init() and PredictionServiceClient
         from google.auth.credentials import Credentials
 
-        if vertex_credentials is not None and isinstance(vertex_credentials, str):
+        source: Final = _call_credentials_source(vertex_credentials)
+        if source is not None:
             import google.oauth2.service_account
 
-            source: Final = load_vertex_credentials_source(vertex_credentials)
             if not isinstance(source, VertexCredentialsJson):
                 raise_vertex_credentials_failure(source)
 
@@ -150,6 +169,7 @@ def completion(
             )
         else:
             creds, _ = google.auth.default(quota_project_id=vertex_project)
+        sdk_credentials: Final = cast(Credentials, creds)
 
         if _vertex_llm_model_object is None:
             print_verbose(
@@ -158,7 +178,7 @@ def completion(
             vertexai.init(
                 project=vertex_project,
                 location=vertex_location,
-                credentials=cast(Credentials, creds),
+                credentials=sdk_credentials if _is_publisher_model(model) else None,
             )
 
         ## Load Config
@@ -221,6 +241,7 @@ def completion(
                 endpoint_name=model,
                 project=vertex_project,
                 location=vertex_location,
+                credentials=sdk_credentials,
             )
             request_str += f"llm_model = aiplatform.PrivateEndpoint(endpoint_name={model}, project={vertex_project}, location={vertex_location})\n"
         else:  # assume vertex model garden on public endpoint
@@ -437,19 +458,19 @@ async def async_completion(
     mode: str,
     prompt: str,
     model: str,
-    messages: list,
+    messages: Sequence[object],
     model_response: ModelResponse,
     request_str: str,
-    print_verbose: Callable,
+    print_verbose: Callable[[str], object],
     logging_obj,
     encoding,
-    client_options=None,
-    instances=None,
-    vertex_project=None,
-    vertex_location=None,
-    vertex_credentials=None,
-    safety_settings=None,
-    **optional_params,
+    client_options: object = None,
+    instances: object = None,
+    vertex_project: object = None,
+    vertex_location: object = None,
+    vertex_credentials: object = None,
+    safety_settings: object = None,
+    **optional_params: object,
 ):
     """
     Add support for acompletion calls for gemini-pro
@@ -580,23 +601,23 @@ async def async_streaming(
     prompt: str,
     model: str,
     model_response: ModelResponse,
-    messages: list,
-    print_verbose: Callable,
+    messages: Sequence[object],
+    print_verbose: Callable[[str], object],
     logging_obj,
     request_str: str,
-    encoding=None,
-    client_options=None,
+    encoding: object = None,
+    client_options: object = None,
     instances=None,
-    vertex_project=None,
-    vertex_location=None,
-    vertex_credentials=None,
-    safety_settings=None,
-    **optional_params,
+    vertex_project: object = None,
+    vertex_location: object = None,
+    vertex_credentials: object = None,
+    safety_settings: object = None,
+    **optional_params: object,
 ):
     """
     Add support for async streaming calls for gemini-pro
     """
-    response: Any = None
+    response = None
     if mode == "chat":
         chat: Final = llm_model.start_chat()
         optional_params.pop("stream", None)  # vertex ai raises an error when passing stream in optional params

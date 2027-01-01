@@ -1,9 +1,11 @@
 import asyncio, importlib
 import json
+import logging
 from concurrent.futures import ThreadPoolExecutor
 import os
 import threading
 import time
+import uuid
 
 import boto3
 import httpx
@@ -13,16 +15,19 @@ import respx
 from fastapi.testclient import TestClient
 
 
-
-from collections.abc import Callable
+from collections.abc import Awaitable, Callable, Mapping
 from datetime import datetime, timedelta, timezone
+from pathlib import Path
+from types import MappingProxyType
 from typing import Any, Dict, Final, Optional
 from unittest.mock import MagicMock, Mock, patch
 
 from botocore.awsrequest import AWSPreparedRequest, AWSRequest
+from botocore.client import BaseClient
 from botocore.auth import SigV4Auth
 from botocore.credentials import Credentials
-from botocore.exceptions import ClientError, NoCredentialsError
+from botocore.exceptions import ClientError, NoCredentialsError, ParamValidationError
+from botocore.stub import ANY, Stubber
 
 import litellm
 from litellm.llms.bedrock.base_aws_llm import (
@@ -34,14 +39,18 @@ from litellm.llms.bedrock.base_aws_llm import (
 )
 from tests.unit.llms.bedrock.event_loop_probe import EventLoopProbe
 from litellm.llms.bedrock.common_utils import BedrockModelInfo
+from litellm.llms.bedrock.web_identity_session_policy import (
+    BEDROCK_SESSION_POLICY,
+    S3_LOGGING_SESSION_POLICY,
+    session_policy_document,
+)
 from litellm.llms.custom_httpx.http_handler import AsyncHTTPHandler, HTTPHandler
+from litellm.types.llms.bedrock import AwsSessionTag
 from tests._vcr_conftest_common import install_live_call_probe, record_vcr_outcome
 
 # Global variable for the base_aws_llm.py file path
 
-BASE_AWS_LLM_PATH = os.path.join(
-    os.path.dirname(__file__), "../../../../litellm/llms/bedrock/base_aws_llm.py"
-)
+BASE_AWS_LLM_PATH = os.path.join(os.path.dirname(__file__), "../../../../litellm/llms/bedrock/base_aws_llm.py")
 
 
 @pytest.fixture(autouse=True)
@@ -140,9 +149,7 @@ def test_ambient_env_path_boto3_session_constructed_once_when_cached():
     mock_session_instance = MagicMock()
     mock_session_instance.get_credentials.return_value = real_creds
     with patch.dict(os.environ, _os_environ_without_aws_keys(), clear=True):
-        with patch(
-            "boto3.Session", return_value=mock_session_instance
-        ) as mock_session_cls:
+        with patch("boto3.Session", return_value=mock_session_instance) as mock_session_cls:
             base_a.get_credentials()
             base_b.get_credentials()
             mock_session_cls.assert_called_once()
@@ -193,11 +200,14 @@ def test_get_credentials_does_not_expand_request_env_reference():
     env = _os_environ_without_aws_keys()
     env["SERVER_ONLY_VALUE"] = "config-managed-value"
     base = BaseAWSLLM()
-    with patch.dict(os.environ, env, clear=True), patch.object(
-        base,
-        "_auth_with_aws_profile",
-        return_value=(Credentials("ak", "sk", None), None),
-    ) as mock_profile:
+    with (
+        patch.dict(os.environ, env, clear=True),
+        patch.object(
+            base,
+            "_auth_with_aws_profile",
+            return_value=(Credentials("ak", "sk", None), None),
+        ) as mock_profile,
+    ):
         base.get_credentials(aws_profile_name="os.environ/SERVER_ONLY_VALUE")
 
     assert mock_profile.call_args.args[0] == "os.environ/SERVER_ONLY_VALUE"
@@ -212,14 +222,192 @@ def test_get_credentials_falls_back_to_ambient_aws_profile_name_env():
     env = _os_environ_without_aws_keys()
     env["AWS_PROFILE_NAME"] = "ambient-profile"
     base = BaseAWSLLM()
-    with patch.dict(os.environ, env, clear=True), patch.object(
-        base,
-        "_auth_with_aws_profile",
-        return_value=(Credentials("ak", "sk", None), None),
-    ) as mock_profile:
+    with (
+        patch.dict(os.environ, env, clear=True),
+        patch.object(
+            base,
+            "_auth_with_aws_profile",
+            return_value=(Credentials("ak", "sk", None), None),
+        ) as mock_profile,
+    ):
         base.get_credentials(aws_profile_name=None)
 
     assert mock_profile.call_args.args[0] == "ambient-profile"
+
+
+ENV_ACCESS_KEY: Final = "ASIAENVIDENTITY"
+ENV_SECRET_KEY: Final = "env-identity-secret"
+ENV_SESSION_TOKEN: Final = "env-identity-session-token"
+
+
+ENV_TEMPORARY_CREDENTIALS: Final = MappingProxyType(
+    {
+        "AWS_ACCESS_KEY_ID": ENV_ACCESS_KEY,
+        "AWS_SECRET_ACCESS_KEY": ENV_SECRET_KEY,
+        "AWS_SESSION_TOKEN": ENV_SESSION_TOKEN,
+    }
+)
+DEPLOYMENT_KEY_PAIR: Final = MappingProxyType(
+    {"aws_access_key_id": "AKIADEPLOYMENT", "aws_secret_access_key": "deployment-secret"}
+)
+
+
+@pytest.mark.parametrize(
+    "env_credentials,credential_params,expected_access_key,expected_session_token",
+    [
+        pytest.param(
+            ENV_TEMPORARY_CREDENTIALS,
+            DEPLOYMENT_KEY_PAIR,
+            "AKIADEPLOYMENT",
+            None,
+            id="deployment-key-pair-without-token",
+        ),
+        pytest.param(
+            ENV_TEMPORARY_CREDENTIALS,
+            {
+                "aws_access_key_id": "ASIADEPLOYMENT",
+                "aws_secret_access_key": "deployment-secret",
+                "aws_session_token": "deployment-session-token",
+            },
+            "ASIADEPLOYMENT",
+            "deployment-session-token",
+            id="deployment-key-pair-with-its-own-token",
+        ),
+        pytest.param(
+            ENV_TEMPORARY_CREDENTIALS,
+            {"aws_access_key_id": ENV_ACCESS_KEY, "aws_secret_access_key": ENV_SECRET_KEY},
+            ENV_ACCESS_KEY,
+            ENV_SESSION_TOKEN,
+            id="config-references-the-env-key-pair",
+        ),
+        pytest.param(ENV_TEMPORARY_CREDENTIALS, {}, ENV_ACCESS_KEY, ENV_SESSION_TOKEN, id="ambient-env-key-pair"),
+        pytest.param(
+            {"AWS_SESSION_TOKEN": ENV_SESSION_TOKEN},
+            {"aws_access_key_id": "ASIADEPLOYMENT", "aws_secret_access_key": "deployment-secret"},
+            "ASIADEPLOYMENT",
+            ENV_SESSION_TOKEN,
+            id="env-holds-only-the-token-of-the-deployment-key-pair",
+        ),
+        pytest.param(
+            {"AWS_ACCESS_KEY_ID": "", "AWS_SESSION_TOKEN": ENV_SESSION_TOKEN},
+            {"aws_access_key_id": "ASIADEPLOYMENT", "aws_secret_access_key": "deployment-secret"},
+            "ASIADEPLOYMENT",
+            ENV_SESSION_TOKEN,
+            id="env-holds-a-blank-key-id-and-the-token-of-the-deployment-key-pair",
+        ),
+        pytest.param(
+            {"AWS_SESSION_TOKEN": ENV_SESSION_TOKEN},
+            DEPLOYMENT_KEY_PAIR,
+            "AKIADEPLOYMENT",
+            None,
+            id="long-term-deployment-key-pair-beside-an-env-token-alone",
+        ),
+        pytest.param(
+            {"AWS_ACCESS_KEY_ID": "AKIAENVIDENTITY", "AWS_SECRET_ACCESS_KEY": ENV_SECRET_KEY, "AWS_SESSION_TOKEN": "stray"},
+            {},
+            "AKIAENVIDENTITY",
+            None,
+            id="long-term-env-key-pair-beside-a-stray-token",
+        ),
+        pytest.param(
+            ENV_TEMPORARY_CREDENTIALS,
+            {"aws_access_key_id": ENV_ACCESS_KEY, "aws_secret_access_key": "another-secret"},
+            ENV_ACCESS_KEY,
+            None,
+            id="config-pairs-the-env-key-id-with-another-secret",
+        ),
+        pytest.param(
+            {"AWS_ACCESS_KEY_ID": ENV_ACCESS_KEY, "AWS_SESSION_TOKEN": ENV_SESSION_TOKEN},
+            {"aws_access_key_id": ENV_ACCESS_KEY, "aws_secret_access_key": "secret-kept-under-another-name"},
+            ENV_ACCESS_KEY,
+            ENV_SESSION_TOKEN,
+            id="env-holds-the-key-id-and-token-of-a-pair-whose-secret-lives-elsewhere",
+        ),
+        pytest.param(
+            {"AWS_ACCESS_KEY_ID": ENV_ACCESS_KEY, "AWS_SESSION_TOKEN": ENV_SESSION_TOKEN},
+            {"aws_access_key_id": "ASIADEPLOYMENT", "aws_secret_access_key": "deployment-secret"},
+            "ASIADEPLOYMENT",
+            None,
+            id="env-holds-another-key-id-and-its-token-with-no-secret",
+        ),
+        pytest.param(
+            ENV_TEMPORARY_CREDENTIALS,
+            {"aws_access_key_id": "", "aws_secret_access_key": ""},
+            "",
+            None,
+            id="blank-deployment-key-pair",
+        ),
+    ],
+)
+def test_bedrock_request_carries_only_the_session_token_of_the_key_pair_that_signs_it(
+    env_credentials: Mapping[str, str],
+    credential_params: Mapping[str, str],
+    expected_access_key: str,
+    expected_session_token: str | None,
+):
+    env: Final = {**_os_environ_without_aws_keys(), **env_credentials}
+    with patch.dict(os.environ, env, clear=True):
+        headers, _ = BaseAWSLLM()._sign_request(
+            service_name="bedrock",
+            headers={},
+            optional_params={**credential_params, "aws_region_name": "us-west-2"},
+            request_data={"messages": [{"role": "user", "content": [{"text": "hi"}]}]},
+            api_base="https://bedrock-runtime.us-west-2.amazonaws.com/model/anthropic.claude-sonnet-4-6/converse",
+        )
+
+    lowered: Final = {name.lower(): value for name, value in headers.items()}
+    assert lowered["authorization"].startswith(f"AWS4-HMAC-SHA256 Credential={expected_access_key}/")
+    assert lowered.get("x-amz-security-token") == expected_session_token
+
+
+def _sts_client_answering_for_its_source_credentials(service_name: str, **client_kwargs: object) -> MagicMock:
+    sts: Final = MagicMock()
+    sts.get_caller_identity.return_value = {"Arn": "arn:aws:sts::111111111111:assumed-role/SomeOtherRole/probe"}
+    sts.assume_role.return_value = {
+        "Credentials": {
+            "AccessKeyId": "ASIAASSUMEDROLE",
+            "SecretAccessKey": "assumed-secret",
+            "SessionToken": f"assumed-by:{client_kwargs.get('aws_access_key_id')}:{client_kwargs.get('aws_session_token')}",
+            "Expiration": datetime(2100, 1, 1, tzinfo=timezone.utc),
+        }
+    }
+    return sts
+
+
+@pytest.mark.parametrize(
+    "credential_params,expected_assumed_token",
+    [
+        pytest.param({}, f"assumed-by:{ENV_ACCESS_KEY}:{ENV_SESSION_TOKEN}", id="env-key-pair"),
+        pytest.param(DEPLOYMENT_KEY_PAIR, "assumed-by:AKIADEPLOYMENT:None", id="deployment-key-pair-without-token"),
+    ],
+)
+def test_assume_role_source_session_carries_only_the_session_token_of_its_key_pair(
+    credential_params: Mapping[str, str],
+    expected_assumed_token: str,
+):
+    with (
+        patch.dict(os.environ, {**_os_environ_without_aws_keys(), **ENV_TEMPORARY_CREDENTIALS}, clear=True),
+        patch("boto3.client", side_effect=_sts_client_answering_for_its_source_credentials),
+    ):
+        credentials: Final = BaseAWSLLM().get_credentials(
+            aws_role_name="arn:aws:iam::222222222222:role/LitellmTargetRole",
+            aws_session_name="source-session",
+            aws_region_name="us-east-1",
+            **credential_params,
+        )
+
+    assert (credentials.access_key, credentials.token) == ("ASIAASSUMEDROLE", expected_assumed_token)
+
+
+def test_explicit_key_pair_without_a_region_signs_instead_of_the_env_temporary_identity():
+    with patch.dict(os.environ, {**_os_environ_without_aws_keys(), **ENV_TEMPORARY_CREDENTIALS}, clear=True):
+        credentials: Final = BaseAWSLLM().get_credentials(**DEPLOYMENT_KEY_PAIR)
+
+    assert (credentials.access_key, credentials.secret_key, credentials.token) == (
+        "AKIADEPLOYMENT",
+        "deployment-secret",
+        None,
+    )
 
 
 def test_get_credentials_ambient_fallback_resolves_aws_external_id():
@@ -231,11 +419,14 @@ def test_get_credentials_ambient_fallback_resolves_aws_external_id():
     env = _os_environ_without_aws_keys()
     env["AWS_EXTERNAL_ID"] = "ext-from-env"
     base = BaseAWSLLM()
-    with patch.dict(os.environ, env, clear=True), patch.object(
-        base,
-        "_auth_with_aws_role",
-        return_value=(Credentials("ak", "sk", "tok"), None),
-    ) as mock_role:
+    with (
+        patch.dict(os.environ, env, clear=True),
+        patch.object(
+            base,
+            "_auth_with_aws_role",
+            return_value=(Credentials("ak", "sk", "tok"), None),
+        ) as mock_role,
+    ):
         base.get_credentials(
             aws_role_name="arn:aws:iam::123456789012:role/x",
             aws_session_name="s",
@@ -277,9 +468,11 @@ def test_web_identity_token_env_reference_not_expanded(token_ref):
     env["SERVER_ONLY_VALUE"] = "server-only-value"
     captured: Dict[str, Any] = {}
     base = BaseAWSLLM()
-    with patch.dict(os.environ, env, clear=True), patch(
-        "boto3.client", side_effect=lambda *a, **k: _capturing_sts_client(captured)
-    ), patch("boto3.Session", return_value=MagicMock()):
+    with (
+        patch.dict(os.environ, env, clear=True),
+        patch("boto3.client", side_effect=lambda *a, **k: _capturing_sts_client(captured)),
+        patch("boto3.Session", return_value=MagicMock()),
+    ):
         with pytest.raises(AwsAuthError):
             base.get_credentials(
                 aws_web_identity_token=token_ref,
@@ -299,8 +492,9 @@ def test_web_identity_token_oidc_reference_still_resolved():
     """
     base = BaseAWSLLM()
     env = _os_environ_without_aws_keys()
-    with patch.dict(os.environ, env, clear=True), patch(
-        "litellm.llms.bedrock.base_aws_llm.get_secret", return_value=None
+    with (
+        patch.dict(os.environ, env, clear=True),
+        patch("litellm.llms.bedrock.base_aws_llm.get_secret", return_value=None),
     ):
         with pytest.raises(AwsAuthError) as exc:
             base.get_credentials(
@@ -310,6 +504,37 @@ def test_web_identity_token_oidc_reference_still_resolved():
             )
 
     assert exc.value.status_code == 401
+
+
+def test_configured_web_identity_policies_isolate_sts_permissions_and_cached_credentials(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("UNIT_WEB_IDENTITY_TOKEN", "policy-test-token")
+    sts: Final = MagicMock()
+    sts.assume_role_with_web_identity.side_effect = tuple(
+        {
+            "Credentials": {"AccessKeyId": key, "SecretAccessKey": "test-secret", "SessionToken": "test-session"},
+            "PackedPolicySize": 1,
+        }
+        for key in ("s3-key", "bedrock-key")
+    )
+    s3: Final = BaseAWSLLM(web_identity_session_policy=S3_LOGGING_SESSION_POLICY)
+    bedrock: Final = BaseAWSLLM()
+    with patch("boto3.client", return_value=sts):
+        credentials: Final = tuple(
+            helper.get_credentials(
+                aws_web_identity_token="oidc/env/UNIT_WEB_IDENTITY_TOKEN",
+                aws_role_name="arn:aws:iam::123456789012:role/policy-test",
+                aws_session_name="policy-test",
+                aws_region_name="eu-west-1",
+            )
+            for helper in (s3, bedrock, s3)
+        )
+    assert tuple(item.access_key for item in credentials) == ("s3-key", "bedrock-key", "s3-key")
+    assert tuple(call.kwargs["Policy"] for call in sts.assume_role_with_web_identity.call_args_list) == (
+        session_policy_document(S3_LOGGING_SESSION_POLICY),
+        session_policy_document(BEDROCK_SESSION_POLICY),
+    )
 
 
 def test_web_identity_credentials_cached_in_iam_cache():
@@ -398,9 +623,9 @@ def test_boto3_init_tracer_wrapping():
                     for i, ctx_line in enumerate(context_lines, start=start_line + 1):
                         print(f"{i}: {ctx_line}")
 
-                assert (
-                    has_trace
-                ), f"boto3 initialization '{pattern}' on line {line_number} is not wrapped with tracer.trace or @tracer.wrap"
+                assert has_trace, (
+                    f"boto3 initialization '{pattern}' on line {line_number} is not wrapped with tracer.trace or @tracer.wrap"
+                )
 
 
 def test_auth_functions_tracer_wrapping():
@@ -421,18 +646,16 @@ def test_auth_functions_tracer_wrapping():
             start_line = max(0, line_number - 2)
             context_lines = lines[start_line:line_number]
 
-            has_tracer_wrap = any(
-                "@tracer.wrap" in prev_line for prev_line in context_lines
-            )
+            has_tracer_wrap = any("@tracer.wrap" in prev_line for prev_line in context_lines)
 
             if not has_tracer_wrap:
                 print(f"\nContext for line {line_number}:")
                 for i, ctx_line in enumerate(context_lines, start=start_line + 1):
                     print(f"{i}: {ctx_line}")
 
-            assert (
-                has_tracer_wrap
-            ), f"Auth function on line {line_number} is not wrapped with @tracer.wrap: {line.strip()}"
+            assert has_tracer_wrap, (
+                f"Auth function on line {line_number} is not wrapped with @tracer.wrap: {line.strip()}"
+            )
 
 
 def test_get_aws_region_name_boto3_fallback():
@@ -587,9 +810,7 @@ def test_get_aws_region_name_for_non_llm_api_calls_rejects_malformed_param():
     base_aws_llm = BaseAWSLLM()
 
     with pytest.raises(ValueError, match="Invalid AWS region format"):
-        base_aws_llm.get_aws_region_name_for_non_llm_api_calls(
-            aws_region_name="us-east-1@example.com/"
-        )
+        base_aws_llm.get_aws_region_name_for_non_llm_api_calls(aws_region_name="us-east-1@example.com/")
 
 
 def test_get_aws_region_name_for_non_llm_api_calls_rejects_malformed_env():
@@ -615,12 +836,7 @@ def test_get_aws_region_name_for_non_llm_api_calls_rejects_malformed_env():
 def test_get_aws_region_name_for_non_llm_api_calls_accepts_valid_region():
     """The non-LLM helper still returns valid regions unchanged."""
     base_aws_llm = BaseAWSLLM()
-    assert (
-        base_aws_llm.get_aws_region_name_for_non_llm_api_calls(
-            aws_region_name="us-east-1"
-        )
-        == "us-east-1"
-    )
+    assert base_aws_llm.get_aws_region_name_for_non_llm_api_calls(aws_region_name="us-east-1") == "us-east-1"
 
 
 def test_get_aws_region_from_model_arn_rejects_malformed_region():
@@ -630,16 +846,10 @@ def test_get_aws_region_from_model_arn_rejects_malformed_region():
     """
     base_aws_llm = BaseAWSLLM()
 
-    bad_arn = (
-        "arn:aws:bedrock:us-east-1@example.com:123456789012"
-        ":foundation-model/anthropic.claude-3-sonnet"
-    )
+    bad_arn = "arn:aws:bedrock:us-east-1@example.com:123456789012:foundation-model/anthropic.claude-3-sonnet"
     assert base_aws_llm._get_aws_region_from_model_arn(bad_arn) is None
 
-    good_arn = (
-        "arn:aws:bedrock:us-east-1:123456789012"
-        ":foundation-model/anthropic.claude-3-sonnet"
-    )
+    good_arn = "arn:aws:bedrock:us-east-1:123456789012:foundation-model/anthropic.claude-3-sonnet"
     assert base_aws_llm._get_aws_region_from_model_arn(good_arn) == "us-east-1"
 
 
@@ -843,7 +1053,6 @@ def test_sigv4_matches_rust_golden_vector():
     )
 
 
-
 def test_role_assumption_without_session_name():
     """
     Test for issue 12583: Role assumption should work when only aws_role_name is provided
@@ -883,10 +1092,7 @@ def test_role_assumption_without_session_name():
 
         # Check the call arguments
         call_args = mock_sts_client.assume_role.call_args
-        assert (
-            call_args[1]["RoleArn"]
-            == "arn:aws:iam::2222222222222:role/LitellmEvalBedrockRole"
-        )
+        assert call_args[1]["RoleArn"] == "arn:aws:iam::2222222222222:role/LitellmEvalBedrockRole"
         # Session name should be auto-generated with format "litellm-session-{timestamp}"
         assert call_args[1]["RoleSessionName"].startswith("litellm-session-")
 
@@ -943,11 +1149,7 @@ def _assume_role_sts_mock(access_key: str = "assumed-access-key") -> MagicMock:
 
 
 def _env_without_irsa() -> dict:
-    return {
-        k: v
-        for k, v in os.environ.items()
-        if k not in ("AWS_ROLE_ARN", "AWS_WEB_IDENTITY_TOKEN_FILE")
-    }
+    return {k: v for k, v in os.environ.items() if k not in ("AWS_ROLE_ARN", "AWS_WEB_IDENTITY_TOKEN_FILE")}
 
 
 def test_assume_role_path_uses_process_iam_cache():
@@ -958,14 +1160,10 @@ def test_assume_role_path_uses_process_iam_cache():
 
     with patch.dict(os.environ, _env_without_irsa(), clear=True):
         with patch("boto3.client", return_value=mock_sts_client):
-            first = base_aws_llm.get_credentials(
-                aws_role_name=role_arn, aws_session_name="attributed-user-1"
-            )
+            first = base_aws_llm.get_credentials(aws_role_name=role_arn, aws_session_name="attributed-user-1")
             mock_sts_client.get_caller_identity.reset_mock()
 
-            second = base_aws_llm.get_credentials(
-                aws_role_name=role_arn, aws_session_name="attributed-user-1"
-            )
+            second = base_aws_llm.get_credentials(aws_role_name=role_arn, aws_session_name="attributed-user-1")
 
             mock_sts_client.get_caller_identity.assert_not_called()
             assert mock_sts_client.assume_role.call_count == 1
@@ -992,20 +1190,12 @@ def test_assume_role_cache_is_scoped_per_session_name():
 
     with patch.dict(os.environ, _env_without_irsa(), clear=True):
         with patch("boto3.client", return_value=mock_sts_client):
-            user_1 = base_aws_llm.get_credentials(
-                aws_role_name=role_arn, aws_session_name="attributed-user-1"
-            )
-            user_2 = base_aws_llm.get_credentials(
-                aws_role_name=role_arn, aws_session_name="attributed-user-2"
-            )
-            user_1_again = base_aws_llm.get_credentials(
-                aws_role_name=role_arn, aws_session_name="attributed-user-1"
-            )
+            user_1 = base_aws_llm.get_credentials(aws_role_name=role_arn, aws_session_name="attributed-user-1")
+            user_2 = base_aws_llm.get_credentials(aws_role_name=role_arn, aws_session_name="attributed-user-2")
+            user_1_again = base_aws_llm.get_credentials(aws_role_name=role_arn, aws_session_name="attributed-user-1")
 
     assert mock_sts_client.assume_role.call_count == 2
-    session_names = [
-        call.kwargs["RoleSessionName"] for call in mock_sts_client.assume_role.call_args_list
-    ]
+    session_names = [call.kwargs["RoleSessionName"] for call in mock_sts_client.assume_role.call_args_list]
     assert session_names == ["attributed-user-1", "attributed-user-2"]
 
     assert user_1.access_key == "assumed-access-key-attributed-user-1"
@@ -1021,9 +1211,7 @@ def test_assume_role_cache_entry_expires_with_the_sts_session():
 
     with patch.dict(os.environ, _env_without_irsa(), clear=True):
         with patch("boto3.client", return_value=mock_sts_client):
-            base_aws_llm.get_credentials(
-                aws_role_name=role_arn, aws_session_name="attributed-user-1"
-            )
+            base_aws_llm.get_credentials(aws_role_name=role_arn, aws_session_name="attributed-user-1")
 
     in_memory_cache = BaseAWSLLM._shared_iam_cache.in_memory_cache
     assert len(in_memory_cache.ttl_dict) == 1
@@ -1040,17 +1228,13 @@ def test_assume_role_credentials_expired_in_cache_trigger_a_fresh_sts_call():
 
     with patch.dict(os.environ, _env_without_irsa(), clear=True):
         with patch("boto3.client", return_value=mock_sts_client):
-            base_aws_llm.get_credentials(
-                aws_role_name=role_arn, aws_session_name="attributed-user-1"
-            )
+            base_aws_llm.get_credentials(aws_role_name=role_arn, aws_session_name="attributed-user-1")
 
             in_memory_cache = BaseAWSLLM._shared_iam_cache.in_memory_cache
             expired_key = list(in_memory_cache.ttl_dict.keys())[0]
             in_memory_cache.ttl_dict[expired_key] = time.time() - 1
 
-            base_aws_llm.get_credentials(
-                aws_role_name=role_arn, aws_session_name="attributed-user-1"
-            )
+            base_aws_llm.get_credentials(aws_role_name=role_arn, aws_session_name="attributed-user-1")
 
     assert mock_sts_client.assume_role.call_count == 2
 
@@ -1086,9 +1270,7 @@ def test_concurrent_cold_cache_calls_for_one_identity_make_a_single_sts_call():
 
     def resolve():
         barrier.wait()
-        resolved.append(
-            base_aws_llm.get_credentials(aws_role_name=role_arn, aws_session_name="attribution-1")
-        )
+        resolved.append(base_aws_llm.get_credentials(aws_role_name=role_arn, aws_session_name="attribution-1"))
 
     with patch.dict(os.environ, _env_without_irsa(), clear=True):
         with patch("boto3.client", return_value=mock_sts_client):
@@ -1220,11 +1402,7 @@ def test_eks_irsa_ambient_credentials_used(role_kwargs, expected_client_kwargs):
     This allows web identity tokens to work automatically.
     """
     # Isolate from ambient AWS_REGION/AWS_DEFAULT_REGION so no_region_or_endpoint is deterministic
-    env_without_aws_region = {
-        k: v
-        for k, v in os.environ.items()
-        if k not in ("AWS_REGION", "AWS_DEFAULT_REGION")
-    }
+    env_without_aws_region = {k: v for k, v in os.environ.items() if k not in ("AWS_REGION", "AWS_DEFAULT_REGION")}
     base_aws_llm = BaseAWSLLM()
     mock_expiry = MagicMock()
     mock_expiry.tzinfo = timezone.utc
@@ -1313,10 +1491,7 @@ def test_parse_sts_region_from_endpoint(endpoint, expected_region):
 )
 def test_resolve_sts_region(env, aws_sts_endpoint, expected_region):
     with patch.dict(os.environ, env, clear=True):
-        assert (
-            BaseAWSLLM._resolve_sts_region(aws_sts_endpoint=aws_sts_endpoint)
-            == expected_region
-        )
+        assert BaseAWSLLM._resolve_sts_region(aws_sts_endpoint=aws_sts_endpoint) == expected_region
 
 
 @pytest.mark.parametrize(
@@ -1517,12 +1692,7 @@ def test_get_aws_region_from_model_arn_partition_arns(model: str, expected_regio
     ],
 )
 def test_select_default_endpoint_url_partitions(endpoint_type: str, region: str, expected: str) -> None:
-    assert (
-        BaseAWSLLM()._select_default_endpoint_url(
-            endpoint_type=endpoint_type, aws_region_name=region
-        )
-        == expected
-    )
+    assert BaseAWSLLM()._select_default_endpoint_url(endpoint_type=endpoint_type, aws_region_name=region) == expected
 
 
 def test_irsa_cross_account_sts_client_uses_resolved_region():
@@ -1562,9 +1732,7 @@ def test_irsa_cross_account_sts_client_uses_resolved_region():
                 }
             }
 
-            with patch(
-                "boto3.client", return_value=mock_sts_client
-            ) as mock_boto3_client:
+            with patch("boto3.client", return_value=mock_sts_client) as mock_boto3_client:
                 base_aws_llm._auth_with_aws_role(
                     aws_access_key_id=None,
                     aws_secret_access_key=None,
@@ -1741,11 +1909,7 @@ def test_explicit_credentials_used_when_provided(role_kwargs, expected_client_kw
     Test that explicit credentials are used when provided (non-EKS/IRSA scenario).
     """
     # Isolate from ambient AWS_REGION/AWS_DEFAULT_REGION so no_region_or_endpoint is deterministic
-    env_without_aws_region = {
-        k: v
-        for k, v in os.environ.items()
-        if k not in ("AWS_REGION", "AWS_DEFAULT_REGION")
-    }
+    env_without_aws_region = {k: v for k, v in os.environ.items() if k not in ("AWS_REGION", "AWS_DEFAULT_REGION")}
     base_aws_llm = BaseAWSLLM()
     mock_expiry = MagicMock()
     mock_expiry.tzinfo = timezone.utc
@@ -1790,11 +1954,7 @@ def test_partial_credentials_still_use_ambient():
     Test that if only one credential is provided, we still use ambient credentials.
     This handles edge cases where configuration might be incomplete.
     """
-    env_without_aws_region = {
-        k: v
-        for k, v in os.environ.items()
-        if k not in ("AWS_REGION", "AWS_DEFAULT_REGION")
-    }
+    env_without_aws_region = {k: v for k, v in os.environ.items() if k not in ("AWS_REGION", "AWS_DEFAULT_REGION")}
     base_aws_llm = BaseAWSLLM()
 
     # Mock the boto3 STS client
@@ -1819,7 +1979,6 @@ def test_partial_credentials_still_use_ambient():
 
     with patch.dict(os.environ, env_without_aws_region, clear=True):
         with patch("boto3.client", return_value=mock_sts_client) as mock_boto3_client:
-
             # Call with only access key (missing secret key)
             credentials, ttl = base_aws_llm._auth_with_aws_role(
                 aws_access_key_id="AKIAEXAMPLE",
@@ -1849,11 +2008,7 @@ def test_cross_account_role_assumption():
     """
     Test assuming a role in a different AWS account (common in multi-account setups).
     """
-    env_without_aws_region = {
-        k: v
-        for k, v in os.environ.items()
-        if k not in ("AWS_REGION", "AWS_DEFAULT_REGION")
-    }
+    env_without_aws_region = {k: v for k, v in os.environ.items() if k not in ("AWS_REGION", "AWS_DEFAULT_REGION")}
     base_aws_llm = BaseAWSLLM()
 
     # Mock the boto3 STS client
@@ -1878,7 +2033,6 @@ def test_cross_account_role_assumption():
 
     with patch.dict(os.environ, env_without_aws_region, clear=True):
         with patch("boto3.client", return_value=mock_sts_client) as mock_boto3_client:
-
             # Assume role in different account (EKS/IRSA scenario)
             credentials, ttl = base_aws_llm._auth_with_aws_role(
                 aws_access_key_id=None,
@@ -1931,7 +2085,6 @@ def test_role_assumption_with_custom_session_name():
     mock_sts_client.assume_role.return_value = mock_sts_response
 
     with patch("boto3.client", return_value=mock_sts_client):
-
         # Use custom session name
         credentials, ttl = base_aws_llm._auth_with_aws_role(
             aws_access_key_id=None,
@@ -1976,7 +2129,6 @@ def test_role_assumption_ttl_calculation():
     mock_sts_client.assume_role.return_value = mock_sts_response
 
     with patch("boto3.client", return_value=mock_sts_client):
-
         credentials, ttl = base_aws_llm._auth_with_aws_role(
             aws_access_key_id=None,
             aws_secret_access_key=None,
@@ -2010,13 +2162,9 @@ def test_role_assumption_access_denied_falls_back_when_same_role():
     mock_creds.secret_key = "fallback-secret-key"
 
     with patch("boto3.client", return_value=mock_sts_client):
-        with patch.object(
-            base_aws_llm, "_auth_with_env_vars", return_value=(mock_creds, None)
-        ) as mock_env_auth:
+        with patch.object(base_aws_llm, "_auth_with_env_vars", return_value=(mock_creds, None)) as mock_env_auth:
             # _is_already_running_as_role returns True => fallback allowed
-            with patch.object(
-                base_aws_llm, "_is_already_running_as_role", return_value=True
-            ):
+            with patch.object(base_aws_llm, "_is_already_running_as_role", return_value=True):
                 credentials, ttl = base_aws_llm._auth_with_aws_role(
                     aws_access_key_id=None,
                     aws_secret_access_key=None,
@@ -2045,10 +2193,8 @@ def test_role_assumption_access_denied_raises_when_different_role():
 
     with patch("boto3.client", return_value=mock_sts_client):
         # _is_already_running_as_role returns False => do NOT fallback
-        with patch.object(
-            base_aws_llm, "_is_already_running_as_role", return_value=False
-        ):
-            with pytest.raises(Exception, match='An error occurred \\(AccessDenied\\) when calling the') as exc_info:
+        with patch.object(base_aws_llm, "_is_already_running_as_role", return_value=False):
+            with pytest.raises(Exception, match="An error occurred \\(AccessDenied\\) when calling the") as exc_info:
                 base_aws_llm._auth_with_aws_role(
                     aws_access_key_id=None,
                     aws_secret_access_key=None,
@@ -2073,7 +2219,7 @@ def test_role_assumption_non_access_denied_error_propagated():
     )
 
     with patch("boto3.client", return_value=mock_sts_client):
-        with pytest.raises(Exception, match='An error occurred \\(MalformedPolicyDocument\\) when calling') as exc_info:
+        with pytest.raises(Exception, match="An error occurred \\(MalformedPolicyDocument\\) when calling") as exc_info:
             base_aws_llm._auth_with_aws_role(
                 aws_access_key_id=None,
                 aws_secret_access_key=None,
@@ -2126,7 +2272,6 @@ def test_multiple_role_assumptions_in_sequence():
     mock_sts_client.assume_role.side_effect = [mock_sts_response1, mock_sts_response2]
 
     with patch("boto3.client", return_value=mock_sts_client):
-
         # First role assumption
         credentials1, ttl1 = base_aws_llm._auth_with_aws_role(
             aws_access_key_id=None,
@@ -2198,14 +2343,10 @@ def test_auth_with_aws_role_irsa_environment():
                     "Expiration": datetime.now() + timedelta(hours=1),
                 }
             }
-            mock_sts_client.assume_role_with_web_identity.return_value = (
-                mock_assume_web_identity_response
-            )
+            mock_sts_client.assume_role_with_web_identity.return_value = mock_assume_web_identity_response
             mock_sts_client.assume_role.return_value = mock_assume_role_response
 
-            with patch(
-                "boto3.client", return_value=mock_sts_client
-            ) as mock_boto3_client:
+            with patch("boto3.client", return_value=mock_sts_client) as mock_boto3_client:
                 # Call _auth_with_aws_role without explicit credentials
                 creds, ttl = base_llm._auth_with_aws_role(
                     aws_access_key_id=None,
@@ -2263,16 +2404,13 @@ def test_auth_with_aws_role_same_role_irsa():
         mock_creds.secret_key = "irsa-secret-key"
         mock_creds.token = "irsa-session-token"
 
-        with patch.object(
-            base_llm, "_auth_with_env_vars", return_value=(mock_creds, None)
-        ) as mock_env_auth:
+        with patch.object(base_llm, "_auth_with_env_vars", return_value=(mock_creds, None)) as mock_env_auth:
             # Call get_credentials instead of _auth_with_aws_role directly
             # This tests the full flow
             creds = base_llm.get_credentials(
                 aws_access_key_id=None,
                 aws_secret_access_key=None,
                 aws_role_name="arn:aws:iam::111111111111:role/LitellmRole",  # Same as AWS_ROLE_ARN
-                aws_session_name="test-session",
                 aws_region_name="us-east-1",
             )
 
@@ -2511,6 +2649,214 @@ def test_irsa_same_account_assume_role_sends_session_tags(tmp_path):
     ]
 
 
+@pytest.mark.parametrize(
+    ("aws_session_tags", "expected_warnings"),
+    [(list(_SESSION_TAGS), 1), (None, 0), ([], 0)],
+    ids=["tags", "no-tags", "empty-tags"],
+)
+def test_web_identity_login_warns_that_session_tags_are_not_sent(
+    aws_session_tags: list[AwsSessionTag] | None,
+    expected_warnings: int,
+    caplog: pytest.LogCaptureFixture,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """AssumeRoleWithWebIdentity has no Tags parameter, so configured tags are reported instead of dropped silently."""
+    monkeypatch.setenv("UNIT_WEB_IDENTITY_TOKEN", "web-identity-jwt")
+    sts: Final = MagicMock()
+    sts.assume_role_with_web_identity.return_value = {
+        "Credentials": {"AccessKeyId": "ASIAWEBIDENTITY", "SecretAccessKey": "secret", "SessionToken": "token"},
+        "PackedPolicySize": 1,
+    }
+
+    with patch("boto3.client", return_value=sts), caplog.at_level("WARNING", logger="LiteLLM"):
+        credentials: Final = tuple(
+            BaseAWSLLM().get_credentials(
+                aws_web_identity_token="oidc/env/UNIT_WEB_IDENTITY_TOKEN",
+                aws_role_name=_TAGGED_ROLE_ARN,
+                aws_session_name="web-identity-session",
+                aws_region_name="us-east-1",
+                aws_session_tags=aws_session_tags,
+            )
+            for _ in range(2)
+        )
+
+    assert tuple(item.access_key for item in credentials) == ("ASIAWEBIDENTITY", "ASIAWEBIDENTITY")
+    assert sts.assume_role_with_web_identity.call_count == 1
+    assert "Tags" not in sts.assume_role_with_web_identity.call_args.kwargs
+    unapplied: Final = [
+        record.getMessage()
+        for record in caplog.records
+        if record.levelname == "WARNING" and "aws_session_tags" in record.getMessage()
+    ]
+    assert len(unapplied) == expected_warnings
+    assert all(_TAGGED_ROLE_ARN in message and "'env'" in message and "'team'" in message for message in unapplied)
+
+
+def test_failed_web_identity_login_logs_no_tag_warning(
+    caplog: pytest.LogCaptureFixture, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The tag warning describes credentials STS issued, so a login STS refuses logs only its own error."""
+    monkeypatch.setenv("UNIT_WEB_IDENTITY_TOKEN", "web-identity-jwt")
+    sts: Final = MagicMock()
+    sts.exceptions.InvalidIdentityTokenException = type("InvalidIdentityTokenException", (Exception,), {})
+    sts.exceptions.ClientError = ClientError
+    sts.assume_role_with_web_identity.side_effect = ClientError(
+        {"Error": {"Code": "ServiceUnavailable", "Message": "sts unavailable"}}, "AssumeRoleWithWebIdentity"
+    )
+
+    with (
+        patch("boto3.client", return_value=sts),
+        caplog.at_level("WARNING", logger="LiteLLM"),
+        pytest.raises(ClientError),
+    ):
+        BaseAWSLLM().get_credentials(
+            aws_web_identity_token="oidc/env/UNIT_WEB_IDENTITY_TOKEN",
+            aws_role_name=_TAGGED_ROLE_ARN,
+            aws_session_name="web-identity-session",
+            aws_region_name="us-east-1",
+            aws_session_tags=list(_SESSION_TAGS),
+        )
+
+    assert sts.assume_role_with_web_identity.call_count == 1
+    assert [r.getMessage() for r in caplog.records if "are not applied" in r.getMessage()] == []
+
+
+@pytest.mark.parametrize(
+    ("litellm_params", "expected_warnings"),
+    [({"metadata": {"user_api_key_team_id": "team-growth"}}, 1), (None, 0)],
+    ids=["bedrock-request", "non-bedrock-caller"],
+)
+def test_web_identity_login_warns_once_that_identity_tags_are_not_sent(
+    litellm_params: Mapping[str, object] | None,
+    expected_warnings: int,
+    caplog: pytest.LogCaptureFixture,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """bedrock_session_tag_fields never reach AssumeRoleWithWebIdentity, so a Bedrock web identity deployment reports
+    it once per role instead of dropping the caller tags silently."""
+    monkeypatch.setattr(litellm, "bedrock_session_tag_fields", ["user_api_key_team_id"])
+    monkeypatch.setenv("UNIT_WEB_IDENTITY_TOKEN", "web-identity-jwt")
+    role: Final = f"arn:aws:iam::123456789012:role/identity-tags-{uuid.uuid4().hex}"
+    sts: Final = MagicMock()
+    sts.assume_role_with_web_identity.return_value = {
+        "Credentials": {"AccessKeyId": "ASIAWEBIDENTITY", "SecretAccessKey": "secret", "SessionToken": "token"},
+        "PackedPolicySize": 1,
+    }
+
+    with patch("boto3.client", return_value=sts), caplog.at_level("WARNING", logger="LiteLLM"):
+        for session_name in ("first-session", "second-session"):
+            BaseAWSLLM().get_credentials(
+                aws_web_identity_token="oidc/env/UNIT_WEB_IDENTITY_TOKEN",
+                aws_role_name=role,
+                aws_session_name=session_name,
+                aws_region_name="us-east-1",
+                litellm_params=litellm_params,
+            )
+
+    assert sts.assume_role_with_web_identity.call_count == 2
+    assert all("Tags" not in call.kwargs for call in sts.assume_role_with_web_identity.call_args_list)
+    unapplied: Final = [
+        record.getMessage()
+        for record in caplog.records
+        if record.levelname == "WARNING" and "bedrock_session_tag_fields" in record.getMessage()
+    ]
+    assert len(unapplied) == expected_warnings
+    assert all(role in message and "user_api_key_team_id" in message for message in unapplied)
+
+
+def test_assume_role_login_sends_tags_without_the_web_identity_warnings(
+    caplog: pytest.LogCaptureFixture, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """AssumeRole carries static and caller tags to STS, so none of the web identity warnings fire for it."""
+    monkeypatch.setattr(litellm, "bedrock_session_tag_fields", ["user_api_key_team_id"])
+    sts: Final = MagicMock()
+    sts.assume_role.return_value = {
+        "Credentials": {
+            "AccessKeyId": "ASIAASSUMED",
+            "SecretAccessKey": "secret",
+            "SessionToken": "token",
+            "Expiration": datetime(2099, 1, 1, tzinfo=timezone.utc),
+        }
+    }
+
+    with (
+        patch.dict(os.environ, _os_environ_without_aws_keys(), clear=True),
+        patch("boto3.client", return_value=sts),
+        caplog.at_level("WARNING", logger="LiteLLM"),
+    ):
+        credentials: Final = BaseAWSLLM().get_credentials(
+            aws_role_name=_TAGGED_ROLE_ARN,
+            aws_session_name="assume-role-session",
+            aws_region_name="us-east-1",
+            aws_session_tags=list(_SESSION_TAGS),
+            litellm_params={"metadata": {"user_api_key_team_id": "team-growth"}},
+        )
+
+    assert credentials.access_key == "ASIAASSUMED"
+    assert {tag["Key"] for tag in sts.assume_role.call_args.kwargs["Tags"]} == {"env", "team", "user_api_key_team_id"}
+    assert [record.getMessage() for record in caplog.records if "are not applied" in record.getMessage()] == []
+
+
+def test_web_identity_token_without_session_name_still_warns_that_identity_tags_are_not_sent(
+    caplog: pytest.LogCaptureFixture, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """With no session name the login falls back to AssumeRole, yet caller tags are still skipped for a web identity
+    deployment, so the warning names the fields that would have become tags and no others."""
+    monkeypatch.setattr(litellm, "bedrock_session_tag_fields", ["user_api_key_team_id", "spend_logs_metadata"])
+    role: Final = f"arn:aws:iam::123456789012:role/identity-tags-{uuid.uuid4().hex}"
+    sts: Final = MagicMock()
+    sts.get_caller_identity.return_value = {"Arn": "arn:aws:sts::123456789012:assumed-role/proxy/session"}
+    sts.assume_role.return_value = {
+        "Credentials": {
+            "AccessKeyId": "ASIAASSUMED",
+            "SecretAccessKey": "secret",
+            "SessionToken": "token",
+            "Expiration": datetime(2099, 1, 1, tzinfo=timezone.utc),
+        }
+    }
+
+    with (
+        patch.dict(os.environ, _os_environ_without_aws_keys(), clear=True),
+        patch("boto3.client", return_value=sts),
+        caplog.at_level("WARNING", logger="LiteLLM"),
+    ):
+        BaseAWSLLM().get_credentials(
+            aws_web_identity_token="oidc/env/UNIT_WEB_IDENTITY_TOKEN",
+            aws_role_name=role,
+            aws_region_name="us-east-1",
+            litellm_params={"metadata": {"user_api_key_team_id": "team-growth"}},
+        )
+
+    assert "Tags" not in sts.assume_role.call_args.kwargs
+    [message] = [r.getMessage() for r in caplog.records if "bedrock_session_tag_fields" in r.getMessage()]
+    assert role in message and "user_api_key_team_id" in message and "spend_logs_metadata" not in message
+
+
+def test_session_tags_without_a_role_warn_once_that_no_assume_role_carries_them(caplog: pytest.LogCaptureFixture) -> None:
+    """Static keys make no STS call, so configured tags are reported once instead of dropped silently."""
+    tags: Final[list[AwsSessionTag]] = [{"Key": f"cost-center-{uuid.uuid4().hex[:8]}", "Value": "growth"}]
+
+    with (
+        patch.dict(os.environ, _os_environ_without_aws_keys(), clear=True),
+        patch("boto3.client") as boto3_client,
+        caplog.at_level("WARNING", logger="LiteLLM"),
+    ):
+        credentials: Final = tuple(
+            BaseAWSLLM().get_credentials(
+                aws_access_key_id="AKIASTATIC",
+                aws_secret_access_key="static-secret",
+                aws_region_name="us-east-1",
+                aws_session_tags=tags,
+            )
+            for _ in range(2)
+        )
+
+    assert tuple(item.access_key for item in credentials) == ("AKIASTATIC", "AKIASTATIC")
+    boto3_client.assert_not_called()
+    [message] = [r.getMessage() for r in caplog.records if "sets no aws_role_name" in r.getMessage()]
+    assert tags[0]["Key"] in message
+
+
 def test_get_credentials_canonicalizes_session_tag_order_for_the_cache():
     """Two deployments listing the same tags in a different order share one STS session."""
     base_aws_llm = BaseAWSLLM()
@@ -2697,13 +3043,8 @@ def test_converse_handler_external_id_extraction():
 
                             # Verify aws_external_id was extracted and passed to get_credentials
                             assert hasattr(mock_get_credentials, "called_kwargs")
-                            assert (
-                                "aws_external_id" in mock_get_credentials.called_kwargs
-                            )
-                            assert (
-                                mock_get_credentials.called_kwargs["aws_external_id"]
-                                == "TestExternalID123"
-                            )
+                            assert "aws_external_id" in mock_get_credentials.called_kwargs
+                            assert mock_get_credentials.called_kwargs["aws_external_id"] == "TestExternalID123"
 
 
 def test_is_already_running_as_role_irsa_same_role():
@@ -2717,12 +3058,7 @@ def test_is_already_running_as_role_irsa_same_role():
             "AWS_WEB_IDENTITY_TOKEN_FILE": "/var/run/secrets/token",
         },
     ):
-        assert (
-            base_aws_llm._is_already_running_as_role(
-                "arn:aws:iam::123456789012:role/MyRole"
-            )
-            is True
-        )
+        assert base_aws_llm._is_already_running_as_role("arn:aws:iam::123456789012:role/MyRole") is True
 
 
 def test_is_already_running_as_role_irsa_different_role():
@@ -2736,12 +3072,7 @@ def test_is_already_running_as_role_irsa_different_role():
             "AWS_WEB_IDENTITY_TOKEN_FILE": "/var/run/secrets/token",
         },
     ):
-        assert (
-            base_aws_llm._is_already_running_as_role(
-                "arn:aws:iam::999999999999:role/OtherRole"
-            )
-            is False
-        )
+        assert base_aws_llm._is_already_running_as_role("arn:aws:iam::999999999999:role/OtherRole") is False
 
 
 def test_is_already_running_as_role_ecs_task_role():
@@ -2755,19 +3086,10 @@ def test_is_already_running_as_role_ecs_task_role():
 
     with patch.dict(os.environ, {}, clear=False):
         # Ensure no IRSA env vars
-        env = {
-            k: v
-            for k, v in os.environ.items()
-            if k not in ("AWS_ROLE_ARN", "AWS_WEB_IDENTITY_TOKEN_FILE")
-        }
+        env = {k: v for k, v in os.environ.items() if k not in ("AWS_ROLE_ARN", "AWS_WEB_IDENTITY_TOKEN_FILE")}
         with patch.dict(os.environ, env, clear=True):
             with patch("boto3.client", return_value=mock_sts_client):
-                assert (
-                    base_aws_llm._is_already_running_as_role(
-                        "arn:aws:iam::123456789012:role/MyEcsTaskRole"
-                    )
-                    is True
-                )
+                assert base_aws_llm._is_already_running_as_role("arn:aws:iam::123456789012:role/MyEcsTaskRole") is True
 
 
 def test_is_already_running_as_role_ecs_different_role():
@@ -2780,19 +3102,10 @@ def test_is_already_running_as_role_ecs_different_role():
     }
 
     with patch.dict(os.environ, {}, clear=False):
-        env = {
-            k: v
-            for k, v in os.environ.items()
-            if k not in ("AWS_ROLE_ARN", "AWS_WEB_IDENTITY_TOKEN_FILE")
-        }
+        env = {k: v for k, v in os.environ.items() if k not in ("AWS_ROLE_ARN", "AWS_WEB_IDENTITY_TOKEN_FILE")}
         with patch.dict(os.environ, env, clear=True):
             with patch("boto3.client", return_value=mock_sts_client):
-                assert (
-                    base_aws_llm._is_already_running_as_role(
-                        "arn:aws:iam::999999999999:role/DifferentRole"
-                    )
-                    is False
-                )
+                assert base_aws_llm._is_already_running_as_role("arn:aws:iam::999999999999:role/DifferentRole") is False
 
 
 def test_is_already_running_as_role_ecs_role_with_path():
@@ -2805,11 +3118,7 @@ def test_is_already_running_as_role_ecs_role_with_path():
     }
 
     with patch.dict(os.environ, {}, clear=False):
-        env = {
-            k: v
-            for k, v in os.environ.items()
-            if k not in ("AWS_ROLE_ARN", "AWS_WEB_IDENTITY_TOKEN_FILE")
-        }
+        env = {k: v for k, v in os.environ.items() if k not in ("AWS_ROLE_ARN", "AWS_WEB_IDENTITY_TOKEN_FILE")}
         with patch.dict(os.environ, env, clear=True):
             with patch("boto3.client", return_value=mock_sts_client):
                 # Role ARN with path
@@ -2829,19 +3138,10 @@ def test_is_already_running_as_role_get_caller_identity_fails():
     mock_sts_client.get_caller_identity.side_effect = Exception("No credentials found")
 
     with patch.dict(os.environ, {}, clear=False):
-        env = {
-            k: v
-            for k, v in os.environ.items()
-            if k not in ("AWS_ROLE_ARN", "AWS_WEB_IDENTITY_TOKEN_FILE")
-        }
+        env = {k: v for k, v in os.environ.items() if k not in ("AWS_ROLE_ARN", "AWS_WEB_IDENTITY_TOKEN_FILE")}
         with patch.dict(os.environ, env, clear=True):
             with patch("boto3.client", return_value=mock_sts_client):
-                assert (
-                    base_aws_llm._is_already_running_as_role(
-                        "arn:aws:iam::123456789012:role/SomeRole"
-                    )
-                    is False
-                )
+                assert base_aws_llm._is_already_running_as_role("arn:aws:iam::123456789012:role/SomeRole") is False
 
 
 def test_get_credentials_ecs_same_role_skips_assume_role():
@@ -3002,20 +3302,11 @@ def test_is_already_running_as_role_cross_account_same_name():
     }
 
     with patch.dict(os.environ, {}, clear=False):
-        env = {
-            k: v
-            for k, v in os.environ.items()
-            if k not in ("AWS_ROLE_ARN", "AWS_WEB_IDENTITY_TOKEN_FILE")
-        }
+        env = {k: v for k, v in os.environ.items() if k not in ("AWS_ROLE_ARN", "AWS_WEB_IDENTITY_TOKEN_FILE")}
         with patch.dict(os.environ, env, clear=True):
             with patch("boto3.client", return_value=mock_sts_client):
                 # Target is same role name but in account 222222222222
-                assert (
-                    base_aws_llm._is_already_running_as_role(
-                        "arn:aws:iam::222222222222:role/MyRole"
-                    )
-                    is False
-                )
+                assert base_aws_llm._is_already_running_as_role("arn:aws:iam::222222222222:role/MyRole") is False
 
 
 def test_is_already_running_as_role_cross_partition():
@@ -3030,20 +3321,11 @@ def test_is_already_running_as_role_cross_partition():
     }
 
     with patch.dict(os.environ, {}, clear=False):
-        env = {
-            k: v
-            for k, v in os.environ.items()
-            if k not in ("AWS_ROLE_ARN", "AWS_WEB_IDENTITY_TOKEN_FILE")
-        }
+        env = {k: v for k, v in os.environ.items() if k not in ("AWS_ROLE_ARN", "AWS_WEB_IDENTITY_TOKEN_FILE")}
         with patch.dict(os.environ, env, clear=True):
             with patch("boto3.client", return_value=mock_sts_client):
                 # Same account and role but aws-cn partition
-                assert (
-                    base_aws_llm._is_already_running_as_role(
-                        "arn:aws-cn:iam::123456789012:role/MyRole"
-                    )
-                    is False
-                )
+                assert base_aws_llm._is_already_running_as_role("arn:aws-cn:iam::123456789012:role/MyRole") is False
 
 
 def test_is_already_running_as_role_invalid_target_arn():
@@ -3127,9 +3409,7 @@ def test_sign_request_with_none_header_values():
 
         # None-valued headers must NOT appear in the returned headers
         for header_name, header_value in result_headers.items():
-            assert (
-                header_value is not None
-            ), f"Header '{header_name}' has None value in returned headers"
+            assert header_value is not None, f"Header '{header_name}' has None value in returned headers"
 
 
 def test_is_already_running_as_role_ssl_verify_passed():
@@ -3144,22 +3424,14 @@ def test_is_already_running_as_role_ssl_verify_passed():
     }
 
     with patch.dict(os.environ, {}, clear=False):
-        env = {
-            k: v
-            for k, v in os.environ.items()
-            if k not in ("AWS_ROLE_ARN", "AWS_WEB_IDENTITY_TOKEN_FILE")
-        }
+        env = {k: v for k, v in os.environ.items() if k not in ("AWS_ROLE_ARN", "AWS_WEB_IDENTITY_TOKEN_FILE")}
         with patch.dict(os.environ, env, clear=True):
-            with patch(
-                "boto3.client", return_value=mock_sts_client
-            ) as mock_boto3_client:
+            with patch("boto3.client", return_value=mock_sts_client) as mock_boto3_client:
                 base_aws_llm._is_already_running_as_role(
                     "arn:aws:iam::123456789012:role/MyRole",
                     ssl_verify="/path/to/ca-bundle.crt",
                 )
-                mock_boto3_client.assert_called_once_with(
-                    "sts", verify="/path/to/ca-bundle.crt"
-                )
+                mock_boto3_client.assert_called_once_with("sts", verify="/path/to/ca-bundle.crt")
 
 
 # ---------------------------------------------------------------------------
@@ -3189,9 +3461,7 @@ class TestGetBedrockModelIdArnHandling:
     def test_arn_with_bedrock_prefix_is_stripped_and_encoded(self):
         """bedrock/arn:... must not appear verbatim in the model_id."""
         model_id = self._call(f"bedrock/{self.ARN}")
-        assert (
-            "bedrock/arn" not in model_id
-        ), f"'bedrock/' prefix not stripped; got: {model_id}"
+        assert "bedrock/arn" not in model_id, f"'bedrock/' prefix not stripped; got: {model_id}"
         # Must be URL-encoded (colons → %3A)
         assert "%3A" in model_id, f"ARN not URL-encoded; got: {model_id}"
         assert "%2F" in model_id, f"ARN slashes not URL-encoded; got: {model_id}"
@@ -3210,14 +3480,39 @@ class TestGetBedrockModelIdArnHandling:
         strip_bedrock_routing_prefix() has no break and handles this correctly.
         """
         model_id = self._call(f"bedrock/invoke/{self.ARN}")
-        assert (
-            "invoke/" not in model_id
-        ), f"'invoke/' prefix not stripped; got: {model_id}"
-        assert (
-            "bedrock/" not in model_id
-        ), f"'bedrock/' prefix not stripped; got: {model_id}"
+        assert "invoke/" not in model_id, f"'invoke/' prefix not stripped; got: {model_id}"
+        assert "bedrock/" not in model_id, f"'bedrock/' prefix not stripped; got: {model_id}"
         assert "%3A" in model_id, f"ARN not URL-encoded; got: {model_id}"
         assert "%2F" in model_id, f"ARN slashes not URL-encoded; got: {model_id}"
+
+    @pytest.mark.parametrize(
+        "model",
+        [
+            "bedrock/us-gov-west-1/anthropic.claude-sonnet-4-5-20250929-v1:0",
+            "bedrock/invoke/us-gov-west-1/anthropic.claude-sonnet-4-5-20250929-v1:0",
+            "invoke/us-gov-west-1/anthropic.claude-sonnet-4-5-20250929-v1:0",
+            "us-gov-west-1/anthropic.claude-sonnet-4-5-20250929-v1:0",
+        ],
+    )
+    def test_region_path_segment_selects_the_region_and_leaves_the_model_id(self, model: str, monkeypatch):
+        from litellm.llms.bedrock.base_aws_llm import BaseAWSLLM
+
+        for name in ("AWS_REGION_NAME", "AWS_REGION", "AWS_DEFAULT_REGION"):
+            monkeypatch.delenv(name, raising=False)
+
+        assert (self._call(model), BaseAWSLLM()._get_aws_region_name(optional_params={}, model=model)) == (
+            "anthropic.claude-sonnet-4-5-20250929-v1:0",
+            "us-gov-west-1",
+        )
+
+    def test_explicit_region_beats_the_region_path_segment(self):
+        from litellm.llms.bedrock.base_aws_llm import BaseAWSLLM
+
+        model: Final = "bedrock/us-gov-west-1/anthropic.claude-sonnet-4-5-20250929-v1:0"
+        assert (
+            BaseAWSLLM()._get_aws_region_name(optional_params={"aws_region_name": "us-gov-east-1"}, model=model)
+            == "us-gov-east-1"
+        )
 
     def test_bare_arn_is_encoded(self):
         """Direct ARN without routing prefix must also be URL-encoded."""
@@ -3242,13 +3537,8 @@ class TestGetBedrockModelIdArnHandling:
             stream=True,
         )
         encoded_arn = urllib.parse.quote(self.ARN, safe="")
-        expected = (
-            f"https://bedrock-runtime.us-east-1.amazonaws.com"
-            f"/model/{encoded_arn}/invoke-with-response-stream"
-        )
-        assert (
-            url == expected
-        ), f"URL mismatch:\n  got:      {url}\n  expected: {expected}"
+        expected = f"https://bedrock-runtime.us-east-1.amazonaws.com/model/{encoded_arn}/invoke-with-response-stream"
+        assert url == expected, f"URL mismatch:\n  got:      {url}\n  expected: {expected}"
 
     def test_regular_model_id_unaffected(self):
         """Non-ARN model IDs must continue to work as before."""
@@ -3529,6 +3819,178 @@ def _recording_boto3_client(recorded: dict[str, dict[str, object]]) -> Callable[
     return _client
 
 
+@pytest.mark.parametrize(
+    ("identity_field", "sts_field", "first_value", "second_value"),
+    [
+        (
+            "bedrock_session_tag_fields",
+            "Tags",
+            ({"Key": "user_api_key_alias", "Value": "agent-one"},),
+            ({"Key": "user_api_key_alias", "Value": "agent-two"},),
+        ),
+        ("bedrock_session_name_fields", "RoleSessionName", "agent-one", "agent-two"),
+    ],
+)
+def test_identity_sessions_reach_sts_and_do_not_share_cached_credentials(
+    monkeypatch: pytest.MonkeyPatch, identity_field: str, sts_field: str, first_value: object, second_value: object
+) -> None:
+    from litellm.types.llms.bedrock import AwsAuthParams
+
+    monkeypatch.setattr(litellm, identity_field, ["user_api_key_alias"])
+    auth = AwsAuthParams(
+        aws_access_key_id="AKIACALLER",
+        aws_secret_access_key="caller-secret",
+        aws_role_name="arn:aws:iam::123456789012:role/litellm-target",
+    )
+    recorded: dict[str, dict[str, object]] = {}
+    with (
+        patch.dict(os.environ, _os_environ_without_aws_keys(), clear=True),
+        patch("boto3.client", side_effect=_recording_boto3_client(recorded)),
+    ):
+        aws = BaseAWSLLM()
+        first = aws.resolve_credentials(auth, "us-east-1", {"metadata": {"user_api_key_alias": "agent-one"}})
+        first_params = recorded["assume_role"]
+        second = aws.resolve_credentials(auth, "us-east-1", {"litellm_metadata": {"user_api_key_alias": "agent-two"}})
+        repeated = aws.resolve_credentials(auth, "us-east-1", {"metadata": {"user_api_key_alias": "agent-one"}})
+    assert first is repeated
+    assert first is not second
+    assert first_params[sts_field] == first_value
+    assert recorded["assume_role"][sts_field] == second_value
+
+
+@pytest.mark.parametrize("attribution", ["tags", "derived-name", "static-tags"])
+@pytest.mark.parametrize("denied", [False, True])
+def test_attributed_same_role_never_uses_ambient_credentials(
+    monkeypatch: pytest.MonkeyPatch, attribution: str, denied: bool
+) -> None:
+    from botocore.exceptions import ClientError
+
+    from litellm.types.llms.bedrock import AwsAuthParams
+
+    monkeypatch.setattr(
+        litellm, "bedrock_session_tag_fields", ["user_api_key_alias"] if attribution == "tags" else None
+    )
+    monkeypatch.setattr(
+        litellm, "bedrock_session_name_fields", ["user_api_key_alias"] if attribution == "derived-name" else None
+    )
+    recorded: dict[str, dict[str, object]] = {}
+    sts = _recording_boto3_client(recorded)("sts")
+    sts.get_caller_identity.return_value = {"Arn": "arn:aws:sts::123456789012:assumed-role/litellm-target/gateway"}
+    if denied:
+        sts.assume_role.side_effect = ClientError(
+            {"Error": {"Code": "AccessDenied", "Message": "denied"}}, "AssumeRole"
+        )
+    aws = BaseAWSLLM()
+    auth = AwsAuthParams(
+        aws_role_name="arn:aws:iam::123456789012:role/litellm-target",
+        aws_session_tags=({"Key": "deployment", "Value": "static"},) if attribution == "static-tags" else None,
+    )
+    identity = {"metadata": {"user_api_key_alias": "agent-one"}}
+    with (
+        patch.dict(os.environ, _os_environ_without_aws_keys(), clear=True),
+        patch("boto3.client", return_value=sts),
+    ):
+        if denied:
+            with pytest.raises(ClientError, match="AccessDenied"):
+                aws.resolve_credentials(auth, "us-east-1", identity)
+        else:
+            credentials = aws.resolve_credentials(auth, "us-east-1", identity)
+            assert credentials.access_key == "ASIAASSUMED"
+    assert sts.assume_role.call_count == 1
+    assert sts.get_caller_identity.call_count == 0
+
+
+@pytest.mark.parametrize("runtime", ["ecs", "irsa"])
+@pytest.mark.parametrize("denied", [False, True])
+def test_explicit_session_name_on_own_role_signs_as_that_session_or_falls_back_with_a_warning(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture, runtime: str, denied: bool
+) -> None:
+    from litellm.types.llms.bedrock import AwsAuthParams
+
+    role: Final = "arn:aws:iam::123456789012:role/litellm-target"
+    sts: Final = _recording_boto3_client({})("sts")
+    sts.get_caller_identity.return_value = {"Arn": "arn:aws:sts::123456789012:assumed-role/litellm-target/gateway"}
+    if denied:
+        sts.assume_role.side_effect = ClientError(
+            {"Error": {"Code": "AccessDenied", "Message": f"not authorized to perform: sts:AssumeRole on {role}"}},
+            "AssumeRole",
+        )
+    ambient: Final = Credentials(access_key="ASIAAMBIENT", secret_key="ambient-secret", token="ambient-token")
+    runtime_env: Final = (
+        {"AWS_ROLE_ARN": role, "AWS_WEB_IDENTITY_TOKEN_FILE": str(tmp_path / "token")} if runtime == "irsa" else {}
+    )
+    with (
+        patch.dict(os.environ, {**_os_environ_without_aws_keys(), **runtime_env}, clear=True),
+        patch("boto3.client", return_value=sts),
+        patch("boto3.Session", return_value=MagicMock(get_credentials=MagicMock(return_value=ambient))),
+        caplog.at_level(logging.WARNING, logger="LiteLLM"),
+    ):
+        credentials: Final = BaseAWSLLM().resolve_credentials(
+            AwsAuthParams(aws_role_name=role, aws_session_name="litellm-qa-named"), "us-east-1"
+        )
+
+    sts.assume_role.assert_called_once_with(RoleArn=role, RoleSessionName="litellm-qa-named")
+    fallback_warnings: Final = [
+        r.getMessage() for r in caplog.records if "falling back to ambient credentials" in r.getMessage()
+    ]
+    assert credentials.access_key == ("ASIAAMBIENT" if denied else "ASIAASSUMED")
+    assert len(fallback_warnings) == (1 if denied else 0)
+
+
+_REJECTED_SESSION_NAMES: Final = {
+    "sts_validation_error": ClientError(
+        {"Error": {"Code": "ValidationError", "Message": "Value at 'roleSessionName' failed to satisfy constraint"}},
+        "AssumeRole",
+    ),
+    "botocore_parameter_validation": ParamValidationError(report="Invalid length for parameter RoleSessionName"),
+}
+
+
+@pytest.mark.parametrize("runtime", ["ecs", "irsa"])
+@pytest.mark.parametrize("rejection", list(_REJECTED_SESSION_NAMES))
+@pytest.mark.parametrize("runs_as_the_role", [True, False])
+def test_session_name_aws_rejects_falls_back_to_ambient_credentials_only_on_own_role(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture, runtime: str, rejection: str, runs_as_the_role: bool
+) -> None:
+    from litellm.types.llms.bedrock import AwsAuthParams
+
+    role: Final = "arn:aws:iam::123456789012:role/litellm-target"
+    own_role: Final = role if runs_as_the_role else "arn:aws:iam::123456789012:role/litellm-other"
+    sts: Final = _recording_boto3_client({})("sts")
+    sts.get_caller_identity.return_value = {"Arn": own_role.replace(":iam:", ":sts:").replace("role/", "assumed-role/") + "/gateway"}
+    sts.assume_role.side_effect = _REJECTED_SESSION_NAMES[rejection]
+    sts.assume_role_with_web_identity.side_effect = _REJECTED_SESSION_NAMES[rejection]
+    ambient: Final = Credentials(access_key="ASIAAMBIENT", secret_key="ambient-secret", token="ambient-token")
+    runtime_env: Final = (
+        {"AWS_ROLE_ARN": own_role, "AWS_WEB_IDENTITY_TOKEN_FILE": str(tmp_path / "token")} if runtime == "irsa" else {}
+    )
+    (tmp_path / "token").write_text("irsa.jwt.value")
+
+    def _resolve() -> str:
+        return (
+            BaseAWSLLM()
+            .resolve_credentials(AwsAuthParams(aws_role_name=role, aws_session_name="not a valid name"), "us-east-1")
+            .access_key
+        )
+
+    with (
+        patch.dict(os.environ, {**_os_environ_without_aws_keys(), **runtime_env}, clear=True),
+        patch("boto3.client", return_value=sts),
+        patch("boto3.Session", return_value=MagicMock(get_credentials=MagicMock(return_value=ambient))),
+        caplog.at_level(logging.WARNING, logger="LiteLLM"),
+    ):
+        if runs_as_the_role:
+            assert _resolve() == "ASIAAMBIENT"
+        else:
+            with pytest.raises(type(_REJECTED_SESSION_NAMES[rejection])):
+                _resolve()
+
+    fallback_warnings: Final = [
+        r.getMessage() for r in caplog.records if "falling back to ambient credentials" in r.getMessage()
+    ]
+    assert len(fallback_warnings) == (1 if runs_as_the_role else 0)
+
+
 def test_resolve_credentials_forwards_static_keys_role_session_and_external_id():
     """Every field the role-assumption route reads must reach STS, so a dropped struct field fails here."""
     from litellm.types.llms.bedrock import AwsAuthParams
@@ -3563,6 +4025,135 @@ def test_resolve_credentials_forwards_static_keys_role_session_and_external_id()
         {"Key": "team", "Value": "genai"},
     )
     assert credentials.access_key == "ASIAASSUMED"
+
+
+_WEB_IDENTITY_ROLE_ARN: Final = "arn:aws:iam::123456789012:role/litellm-web-identity"
+
+
+def _stubbed_sts_client() -> tuple[BaseClient, Stubber]:
+    sts: Final = boto3.client(
+        "sts", region_name="us-east-1", aws_access_key_id="unused", aws_secret_access_key="unused"
+    )
+    return sts, Stubber(sts)
+
+
+def _web_identity_login(
+    sts: BaseClient, external_id_param: str | None, external_id_env: str | None
+) -> Credentials:
+    from litellm.types.llms.bedrock import AwsAuthParams
+
+    env_external_id: Final = {} if external_id_env is None else {"AWS_EXTERNAL_ID": external_id_env}
+    env: Final = {
+        **_os_environ_without_aws_keys(),
+        "LITELLM_TEST_OIDC_TOKEN": "header.payload.signature",
+        **env_external_id,
+    }
+    auth_params: Final = AwsAuthParams(
+        aws_web_identity_token="oidc/env/LITELLM_TEST_OIDC_TOKEN",
+        aws_role_name=_WEB_IDENTITY_ROLE_ARN,
+        aws_session_name="litellm-session",
+        aws_external_id=external_id_param,
+    )
+    with patch.dict(os.environ, env, clear=True), patch("boto3.client", return_value=sts):
+        return BaseAWSLLM().resolve_credentials(auth_params, "us-east-1")
+
+
+@pytest.mark.parametrize(
+    ("deployment_external_id", "env_external_id", "warns"),
+    [
+        ("litellm-external-id", None, True),
+        (None, "litellm-external-id-from-env", True),
+        (None, "", False),
+        ("", "litellm-external-id-from-env", False),
+    ],
+    ids=["deployment-param", "env-var", "empty-env-var", "empty-param-over-env-var"],
+)
+def test_web_identity_login_succeeds_and_warns_only_for_a_real_external_id(
+    deployment_external_id: str | None, env_external_id: str | None, warns: bool, caplog: pytest.LogCaptureFixture
+) -> None:
+    """STS AssumeRoleWithWebIdentity has no ExternalId, so a configured one must not stop the login before STS."""
+    sts, stubber = _stubbed_sts_client()
+    stubber.add_response(
+        "assume_role_with_web_identity",
+        {
+            "Credentials": {
+                "AccessKeyId": "web-identity-key",
+                "SecretAccessKey": "web-identity-secret",
+                "SessionToken": "web-identity-session",
+                "Expiration": datetime.now(timezone.utc) + timedelta(hours=1),
+            },
+            "PackedPolicySize": 10,
+        },
+        {
+            "RoleArn": _WEB_IDENTITY_ROLE_ARN,
+            "RoleSessionName": "litellm-session",
+            "WebIdentityToken": "header.payload.signature",
+            "DurationSeconds": 3600,
+            "Policy": ANY,
+        },
+    )
+
+    with stubber, caplog.at_level("WARNING"):
+        credentials: Final = _web_identity_login(sts, deployment_external_id, env_external_id)
+
+    stubber.assert_no_pending_responses()
+    assert credentials.access_key == "web-identity-key"
+    assert any("AWS_EXTERNAL_ID" in record.getMessage() for record in caplog.records) is warns
+
+
+@pytest.mark.parametrize(
+    ("deployment_external_id", "env_external_id"),
+    [("litellm-external-id", None), (None, "litellm-external-id-from-env")],
+    ids=["deployment-param", "env-var"],
+)
+def test_web_identity_access_denied_names_the_unsendable_external_id(
+    deployment_external_id: str | None, env_external_id: str | None
+) -> None:
+    """A trust policy requiring sts:ExternalId can never pass a web identity login, so the denial must say so."""
+    sts, stubber = _stubbed_sts_client()
+    stubber.add_client_error(
+        "assume_role_with_web_identity",
+        service_error_code="AccessDenied",
+        service_message="Not authorized to perform sts:AssumeRoleWithWebIdentity",
+        http_status_code=403,
+        response_meta={"RequestId": "sts-request-id"},
+    )
+
+    with stubber, pytest.raises(ClientError) as raised:
+        _web_identity_login(sts, deployment_external_id, env_external_id)
+
+    assert raised.value.response["Error"]["Code"] == "AccessDenied"
+    assert raised.value.response["ResponseMetadata"]["RequestId"] == "sts-request-id"
+    assert raised.value.response["ResponseMetadata"]["HTTPStatusCode"] == 403
+    assert "Not authorized to perform sts:AssumeRoleWithWebIdentity. An external id is set" in str(raised.value)
+    assert "AWS_EXTERNAL_ID" in str(raised.value)
+
+
+@pytest.mark.parametrize(
+    ("error_code", "deployment_external_id", "env_external_id"),
+    [
+        ("AccessDenied", None, None),
+        ("AccessDenied", None, ""),
+        ("IDPRejectedClaim", "litellm-external-id", None),
+    ],
+    ids=["no-external-id", "empty-env-var", "other-sts-error"],
+)
+def test_web_identity_denial_keeps_the_bare_sts_error_when_no_external_id_applies(
+    error_code: str, deployment_external_id: str | None, env_external_id: str | None
+) -> None:
+    sts, stubber = _stubbed_sts_client()
+    stubber.add_client_error(
+        "assume_role_with_web_identity",
+        service_error_code=error_code,
+        service_message="STS refused the login",
+        http_status_code=403,
+    )
+
+    with stubber, pytest.raises(ClientError) as raised:
+        _web_identity_login(sts, deployment_external_id, env_external_id)
+
+    assert raised.value.response["Error"]["Code"] == error_code
+    assert "AWS_EXTERNAL_ID" not in str(raised.value)
 
 
 @pytest.mark.parametrize(
@@ -3643,6 +4234,7 @@ def _vcr_outcome_gate(request, vcr):
     yield
     record_vcr_outcome(request, vcr)
 
+
 @pytest.fixture(scope="session")
 def event_loop():
     try:
@@ -3651,6 +4243,7 @@ def event_loop():
         loop = asyncio.new_event_loop()
     yield loop
     loop.close()
+
 
 @pytest.fixture(scope="function")
 def setup_and_teardown(event_loop):
@@ -3685,6 +4278,7 @@ def setup_and_teardown(event_loop):
     if pending:
         event_loop.run_until_complete(asyncio.gather(*pending, return_exceptions=True))
 
+
 _SCALAR_DEFAULTS = {
     "num_retries": getattr(litellm, "num_retries", None),
     "set_verbose": getattr(litellm, "set_verbose", False),
@@ -3699,13 +4293,16 @@ _SCALAR_DEFAULTS = {
     "cohere_key": getattr(litellm, "cohere_key", None),
 }
 
+
 @pytest.fixture
 def base_aws_llm():
     return BaseAWSLLM()
 
+
 @pytest.fixture
 def mock_credentials():
     return Credentials(access_key="test_access", secret_key="test_secret", token="test_token")
+
 
 @pytest.mark.usefixtures("_vcr_outcome_gate", "setup_and_teardown")
 def test_get_cache_key(base_aws_llm):
@@ -3716,6 +4313,7 @@ def test_get_cache_key(base_aws_llm):
     cache_key = base_aws_llm.get_cache_key(test_args)
     assert isinstance(cache_key, str)
     assert len(cache_key) == 64  # SHA-256 produces 64 character hex string
+
 
 @pytest.mark.usefixtures("_vcr_outcome_gate", "setup_and_teardown")
 @patch("boto3.client")
@@ -3750,6 +4348,7 @@ def test_auth_with_web_identity_token(mock_get_secret, mock_boto3_client, base_a
     assert isinstance(credentials, Credentials)
     assert ttl == 3540  # default TTL (3600 - 60)
 
+
 @pytest.mark.usefixtures("_vcr_outcome_gate", "setup_and_teardown")
 @patch("boto3.client")
 def test_auth_with_aws_role(mock_boto3_client, base_aws_llm):
@@ -3777,6 +4376,7 @@ def test_auth_with_aws_role(mock_boto3_client, base_aws_llm):
     assert isinstance(credentials, Credentials)
     assert isinstance(ttl, float)
 
+
 @pytest.mark.usefixtures("_vcr_outcome_gate", "setup_and_teardown")
 @patch("boto3.Session")
 def test_auth_with_aws_profile(mock_session, base_aws_llm, mock_credentials):
@@ -3789,6 +4389,7 @@ def test_auth_with_aws_profile(mock_session, base_aws_llm, mock_credentials):
 
     assert credentials == mock_credentials
     assert ttl is None
+
 
 @pytest.mark.usefixtures("_vcr_outcome_gate", "setup_and_teardown")
 def test_auth_with_aws_session_token(base_aws_llm):
@@ -3803,6 +4404,7 @@ def test_auth_with_aws_session_token(base_aws_llm):
     assert credentials.secret_key == "test_secret"
     assert credentials.token == "test_token"
     assert ttl is None
+
 
 @pytest.mark.usefixtures("_vcr_outcome_gate", "setup_and_teardown")
 @patch("boto3.Session")
@@ -3821,6 +4423,7 @@ def test_auth_with_access_key_and_secret_key(mock_session, base_aws_llm, mock_cr
     assert credentials == mock_credentials
     assert ttl == 3540  # default TTL (3600 - 60)
 
+
 @pytest.mark.usefixtures("_vcr_outcome_gate", "setup_and_teardown")
 @patch("boto3.Session")
 def test_auth_with_env_vars(mock_session, base_aws_llm, mock_credentials):
@@ -3833,6 +4436,7 @@ def test_auth_with_env_vars(mock_session, base_aws_llm, mock_credentials):
 
     assert credentials == mock_credentials
     assert ttl is None
+
 
 @pytest.mark.usefixtures("_vcr_outcome_gate", "setup_and_teardown")
 def test_get_runtime_endpoint(base_aws_llm):
@@ -3848,17 +4452,54 @@ def test_get_runtime_endpoint(base_aws_llm):
     assert endpoint_url == "https://bedrock-runtime.us-east-1.amazonaws.com"
     assert proxy_endpoint_url == "https://bedrock-runtime.us-east-1.amazonaws.com"
 
+
+@pytest.mark.usefixtures("_vcr_outcome_gate", "setup_and_teardown")
+@pytest.mark.parametrize(
+    ("api_base", "aws_bedrock_runtime_endpoint", "env_runtime_endpoint", "expected"),
+    (
+        ("", None, None, "https://bedrock-runtime.us-east-1.amazonaws.com"),
+        (None, "", None, "https://bedrock-runtime.us-east-1.amazonaws.com"),
+        ("", "", None, "https://bedrock-runtime.us-east-1.amazonaws.com"),
+        ("", "https://vpce-runtime.example.com", None, "https://vpce-runtime.example.com"),
+        ("", None, "https://env-runtime.example.com", "https://env-runtime.example.com"),
+        (None, "", "https://env-runtime.example.com", "https://env-runtime.example.com"),
+    ),
+)
+def test_get_runtime_endpoint_treats_an_empty_setting_as_unset(
+    base_aws_llm: BaseAWSLLM,
+    monkeypatch: pytest.MonkeyPatch,
+    api_base: str | None,
+    aws_bedrock_runtime_endpoint: str | None,
+    env_runtime_endpoint: str | None,
+    expected: str,
+) -> None:
+    if env_runtime_endpoint is None:
+        monkeypatch.delenv("AWS_BEDROCK_RUNTIME_ENDPOINT", raising=False)
+    else:
+        monkeypatch.setenv("AWS_BEDROCK_RUNTIME_ENDPOINT", env_runtime_endpoint)
+
+    endpoints: Final = base_aws_llm.get_runtime_endpoint(
+        api_base=api_base,
+        aws_bedrock_runtime_endpoint=aws_bedrock_runtime_endpoint,
+        aws_region_name="us-east-1",
+    )
+
+    assert endpoints == (expected, expected)
+
+
 @pytest.fixture
 def clear_cache(base_aws_llm):
     """Clear the cache before each test"""
     base_aws_llm.iam_cache.in_memory_cache.cache_dict = {}
     yield
 
+
 @pytest.fixture
 def _pr4_bedrock_env(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("AWS_ACCESS_KEY_ID", "pr4-test-aws-access-key")
     monkeypatch.setenv("AWS_SECRET_ACCESS_KEY", "pr4-test-aws-secret-key")
     monkeypatch.setenv("AWS_REGION_NAME", "us-east-1")
+
 
 @pytest.mark.usefixtures("_pr4_bedrock_env", "_vcr_outcome_gate", "setup_and_teardown")
 def test_bedrock_completion_with_region_name():
@@ -3916,6 +4557,7 @@ def test_bedrock_completion_with_region_name():
         pattern = r"us-west-12/bedrock/aws4_request"
         assert re.search(pattern, _authorization_header) is not None
 
+
 @pytest.mark.usefixtures("_pr4_bedrock_env", "_vcr_outcome_gate", "setup_and_teardown")
 def test_bedrock_completion_with_dynamic_authentication_params():
     litellm.turn_on_debug()
@@ -3966,6 +4608,7 @@ def test_bedrock_completion_with_dynamic_authentication_params():
         )
         assert re.search(pattern, _authorization_header) is not None
 
+
 @pytest.mark.usefixtures("_pr4_bedrock_env", "_vcr_outcome_gate", "setup_and_teardown")
 def test_bedrock_completion_with_dynamic_bedrock_runtime_endpoint():
     litellm.turn_on_debug()
@@ -4006,10 +4649,12 @@ def test_bedrock_completion_with_dynamic_bedrock_runtime_endpoint():
         mock_post.assert_called_once()
         assert mock_post.call_args.kwargs["url"] == "https://my-fake-endpoint.com/model/cohere.command-r-v1:0/invoke"
 
+
 class DummyCredentials:
     access_key = "dummy_access"
     secret_key = "dummy_secret"
     token = "dummy_token"
+
 
 @pytest.mark.usefixtures("_pr4_bedrock_env", "_vcr_outcome_gate", "setup_and_teardown")
 @pytest.mark.parametrize(
@@ -4148,9 +4793,13 @@ def test_signing_preserves_unrelated_import_failure(missing):
     with patch("builtins.__import__", side_effect=failure):
         with pytest.raises(ImportError) as error:
             llm.get_request_headers(
-                credentials=Credentials("key", "secret"), aws_region_name="us-east-1",
-                extra_headers=None, endpoint_url="https://bedrock-runtime.us-east-1.amazonaws.com",
-                data="{}", headers={}, supports_bearer_token=False,
+                credentials=Credentials("key", "secret"),
+                aws_region_name="us-east-1",
+                extra_headers=None,
+                endpoint_url="https://bedrock-runtime.us-east-1.amazonaws.com",
+                data="{}",
+                headers={},
+                supports_bearer_token=False,
             )
     if missing == "botocore":
         assert "pip install boto3" in str(error.value)
@@ -4169,11 +4818,25 @@ def test_json_signers_report_only_missing_aws_dependency(missing, shared_signer)
     from functools import partial
 
     sign = (
-        partial(sign_aws_json_post, lambda: Credentials("key", "secret"), "bedrock", "us-east-1",
-                "https://bedrock-runtime.us-east-1.amazonaws.com", "{}", {})
-        if shared_signer else
-        partial(llm._sign_request, service_name="bedrock", headers={}, optional_params={}, request_data={},
-                api_base="https://bedrock-runtime.us-east-1.amazonaws.com", api_key="")
+        partial(
+            sign_aws_json_post,
+            lambda: Credentials("key", "secret"),
+            "bedrock",
+            "us-east-1",
+            "https://bedrock-runtime.us-east-1.amazonaws.com",
+            "{}",
+            {},
+        )
+        if shared_signer
+        else partial(
+            llm._sign_request,
+            service_name="bedrock",
+            headers={},
+            optional_params={},
+            request_data={},
+            api_base="https://bedrock-runtime.us-east-1.amazonaws.com",
+            api_key="",
+        )
     )
     with patch.dict(os.environ, {}, clear=True), patch("builtins.__import__", side_effect=failure):
         with pytest.raises(ImportError) as error:
@@ -4214,11 +4877,43 @@ def test_shared_json_signer_preserves_body_and_signs_for_the_requested_service()
 
     body = '{"message":"ping"}'
     request = sign_aws_json_post(
-        lambda: Credentials("test-key", "test-secret"), "s3", "us-west-2",
-        "https://s3.us-west-2.amazonaws.com", body, {"Content-Type": "application/json"},
+        lambda: Credentials("test-key", "test-secret"),
+        "s3",
+        "us-west-2",
+        "https://s3.us-west-2.amazonaws.com",
+        body,
+        {"Content-Type": "application/json"},
     )
     assert request.body == body
     assert "/us-west-2/s3/aws4_request" in request.headers["Authorization"]
+
+
+@pytest.mark.parametrize(
+    ("api_base", "signing_region"),
+    [
+        ("https://bedrock-runtime.us-east-1.amazonaws.com/model/m/invoke", "us-east-1"),
+        ("https://bedrock-runtime-fips.us-gov-west-1.amazonaws.com/model/m/invoke", "us-gov-west-1"),
+        ("https://vpce-0abc.bedrock-runtime.eu-west-1.vpce.amazonaws.com/model/m/invoke", "eu-west-1"),
+        ("https://bedrock-runtime.cn-north-1.amazonaws.com.cn/model/m/invoke", "cn-north-1"),
+        ("https://bedrock-runtime.us-iso-west-1.c2s.ic.gov/model/m/invoke", "us-iso-west-1"),
+        ("https://bedrock-gateway.internal.example/model/m/invoke", "us-west-2"),
+        ("https://bedrock-runtime.us-east-1.amazonaws.com.corp.example/model/m/invoke", "us-west-2"),
+        ("https://abc123.execute-api.us-east-1.amazonaws.com/bedrock/model/m/invoke", "us-west-2"),
+    ],
+)
+def test_sign_request_signs_for_the_aws_host_region_over_the_model_path_region(
+    base_aws_llm: BaseAWSLLM, api_base: str, signing_region: str
+) -> None:
+    headers, _ = base_aws_llm._sign_request(
+        service_name="bedrock",
+        headers={},
+        optional_params={"aws_access_key_id": "<AWS_ACCESS_KEY_ID>", "aws_secret_access_key": "<AWS_SECRET_ACCESS_KEY>"},
+        request_data={"messages": []},
+        api_base=api_base,
+        model="us-west-2/us.anthropic.claude-sonnet-5-5",
+    )
+
+    assert f"/{signing_region}/bedrock/aws4_request" in headers["Authorization"]
 
 
 _CONVERSE_SIGNED_RESPONSE: Final = {
@@ -4226,6 +4921,235 @@ _CONVERSE_SIGNED_RESPONSE: Final = {
     "stopReason": "end_turn",
     "usage": {"inputTokens": 1, "outputTokens": 1, "totalTokens": 2},
 }
+
+_INVOKE_SIGNED_RESPONSE: Final = {
+    "id": "msg_1",
+    "type": "message",
+    "role": "assistant",
+    "model": "claude-haiku-5-5",
+    "content": [{"type": "text", "text": "signed"}],
+    "stop_reason": "end_turn",
+    "usage": {"input_tokens": 1, "output_tokens": 1},
+}
+
+
+@pytest.mark.parametrize(
+    ("model", "region_params", "api_base", "url_pattern", "reply", "signing_region"),
+    [
+        pytest.param(
+            "bedrock/us.anthropic.claude-haiku-5-5",
+            {"aws_region_name": "us-west-2"},
+            "https://bedrock-runtime.us-east-1.amazonaws.com",
+            r"https://bedrock-runtime\.us-east-1\.amazonaws\.com/model/[^/]+/converse",
+            _CONVERSE_SIGNED_RESPONSE,
+            "us-east-1",
+            id="converse-aws-host-beats-aws-region-name",
+        ),
+        pytest.param(
+            "bedrock/invoke/us.anthropic.claude-haiku-5-5",
+            {"aws_region_name": "us-west-2"},
+            "https://bedrock-runtime.us-east-1.amazonaws.com",
+            r"https://bedrock-runtime\.us-east-1\.amazonaws\.com/model/[^/]+/invoke",
+            _INVOKE_SIGNED_RESPONSE,
+            "us-east-1",
+            id="invoke-aws-host-beats-aws-region-name",
+        ),
+        pytest.param(
+            "bedrock/invoke/us-west-2/us.anthropic.claude-haiku-5-5",
+            {"model_id": "arn:aws:bedrock:us-east-1:123456789012:application-inference-profile/abc123"},
+            "https://bedrock-gateway.internal.example",
+            r"https://bedrock-gateway\.internal\.example/model/[^/]+/invoke",
+            _INVOKE_SIGNED_RESPONSE,
+            "us-west-2",
+            id="invoke-gateway-host-keeps-the-model-path-region",
+        ),
+        pytest.param(
+            "bedrock/us.anthropic.claude-haiku-5-5",
+            {"aws_region_name": "eu-central-1"},
+            "https://abc123.execute-api.us-east-1.amazonaws.com/bedrock",
+            r"https://abc123\.execute-api\.us-east-1\.amazonaws\.com/bedrock/model/[^/]+/converse",
+            _CONVERSE_SIGNED_RESPONSE,
+            "eu-central-1",
+            id="converse-api-gateway-host-keeps-aws-region-name",
+        ),
+    ],
+)
+@pytest.mark.respx(assert_all_called=True)
+def test_a_chat_call_signs_for_its_aws_host_else_the_model_path_region(
+    model: str,
+    region_params: Dict[str, str],
+    api_base: str,
+    url_pattern: str,
+    reply: Dict[str, object],
+    signing_region: str,
+    respx_mock: respx.Router,
+) -> None:
+    route: Final = respx_mock.post(re.compile(url_pattern)).mock(return_value=httpx.Response(200, json=reply))
+
+    response: Final = litellm.completion(
+        model=model,
+        messages=[{"role": "user", "content": "hi"}],
+        api_base=api_base,
+        aws_access_key_id="<AWS_ACCESS_KEY_ID>",
+        aws_secret_access_key="<AWS_SECRET_ACCESS_KEY>",
+        client=HTTPHandler(),
+        **region_params,
+    )
+
+    assert response.choices[0].message.content == "signed"
+    assert f"/{signing_region}/bedrock/aws4_request" in route.calls[0].request.headers["authorization"]
+
+
+@pytest.mark.parametrize(
+    ("endpoint_params", "url_pattern", "priced_model"),
+    [
+        pytest.param(
+            {"api_base": "https://bedrock-runtime.us-east-1.amazonaws.com", "aws_region_name": "eu-central-1"},
+            r"https://bedrock-runtime\.us-east-1\.amazonaws\.com/model/[^/]+/converse",
+            "bedrock/us-east-1/amazon.nova-pro-v1:0",
+            id="aws-host-differs-from-aws-region-name",
+        ),
+        pytest.param(
+            {
+                "api_base": "https://bedrock-runtime.eu-central-1.amazonaws.com",
+                "aws_bedrock_runtime_endpoint": "https://bedrock-runtime.us-west-1.amazonaws.com",
+                "aws_region_name": "us-east-1",
+            },
+            r"https://bedrock-runtime\.us-west-1\.amazonaws\.com/model/[^/]+/converse",
+            "bedrock/us-west-1/amazon.nova-pro-v1:0",
+            id="converse-runtime-endpoint-beats-api-base",
+        ),
+        pytest.param(
+            {
+                "api_base": "https://abc123.execute-api.us-east-1.amazonaws.com/bedrock",
+                "aws_region_name": "eu-central-1",
+            },
+            r"https://abc123\.execute-api\.us-east-1\.amazonaws\.com/bedrock/model/[^/]+/converse",
+            "bedrock/eu-central-1/amazon.nova-pro-v1:0",
+            id="api-gateway-host-keeps-aws-region-name",
+        ),
+        pytest.param(
+            {"api_base": "https://bedrock-runtime.eu-west-2.amazonaws.com"},
+            r"https://bedrock-runtime\.eu-west-2\.amazonaws\.com/model/[^/]+/converse",
+            "bedrock/eu-west-2/amazon.nova-pro-v1:0",
+            id="no-aws-region-name-prices-the-aws-host-region",
+        ),
+    ],
+)
+@pytest.mark.respx(assert_all_called=True)
+def test_a_chat_call_is_priced_for_its_aws_host_region(
+    endpoint_params: dict[str, str],
+    url_pattern: str,
+    priced_model: str,
+    respx_mock: respx.Router,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.delenv("AWS_BEDROCK_RUNTIME_ENDPOINT", raising=False)
+    respx_mock.post(re.compile(url_pattern)).mock(return_value=httpx.Response(200, json=_CONVERSE_SIGNED_RESPONSE))
+
+    response: Final = litellm.completion(
+        model="bedrock/amazon.nova-pro-v1:0",
+        messages=[{"role": "user", "content": "hi"}],
+        aws_access_key_id="<AWS_ACCESS_KEY_ID>",
+        aws_secret_access_key="<AWS_SECRET_ACCESS_KEY>",
+        client=HTTPHandler(),
+        **endpoint_params,
+    )
+    price: Final = litellm.model_cost[priced_model]
+
+    assert response._hidden_params["response_cost"] == pytest.approx(
+        price["input_cost_per_token"] + price["output_cost_per_token"]
+    )
+
+
+@pytest.mark.parametrize("route", ["converse", "invoke"])
+@pytest.mark.respx(assert_all_called=True)
+def test_a_chat_call_on_a_model_id_arn_is_priced_for_the_arn_region_over_the_model_path_region(
+    route: str, respx_mock: respx.Router, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.delenv("AWS_BEDROCK_RUNTIME_ENDPOINT", raising=False)
+    monkeypatch.delenv("AWS_REGION_NAME", raising=False)
+    respx_mock.post(re.compile(rf"https://bedrock-runtime\.us-east-1\.amazonaws\.com/model/arn[^/]+/{route}")).mock(
+        return_value=httpx.Response(200, json=_CONVERSE_SIGNED_RESPONSE)
+    )
+
+    response: Final = litellm.completion(
+        model=f"bedrock/{route}/eu-west-2/amazon.nova-pro-v1:0",
+        model_id="arn:aws:bedrock:us-east-1:123456789012:application-inference-profile/abc123",
+        messages=[{"role": "user", "content": "hi"}],
+        aws_access_key_id="<AWS_ACCESS_KEY_ID>",
+        aws_secret_access_key="<AWS_SECRET_ACCESS_KEY>",
+        client=HTTPHandler(),
+    )
+    price: Final = litellm.model_cost["bedrock/us-east-1/amazon.nova-pro-v1:0"]
+
+    assert response._hidden_params["response_cost"] == pytest.approx(
+        price["input_cost_per_token"] + price["output_cost_per_token"]
+    )
+
+
+@pytest.mark.respx(assert_all_called=True)
+def test_a_claude_platform_call_is_priced_for_aws_region_name_over_a_runtime_endpoint(
+    respx_mock: respx.Router,
+) -> None:
+    route: Final = respx_mock.post("https://aws-external-anthropic.us-west-2.api.aws/v1/messages").mock(
+        return_value=httpx.Response(200, json=_INVOKE_SIGNED_RESPONSE)
+    )
+
+    response: Final = litellm.completion(
+        model="bedrock/claude_platform/claude-haiku-5-5",
+        messages=[{"role": "user", "content": "hi"}],
+        aws_region_name="us-west-2",
+        aws_bedrock_runtime_endpoint="https://bedrock-runtime.us-east-1.amazonaws.com",
+        workspace_id="wrkspc_test",
+        aws_access_key_id="<AWS_ACCESS_KEY_ID>",
+        aws_secret_access_key="<AWS_SECRET_ACCESS_KEY>",
+        client=HTTPHandler(),
+    )
+
+    price: Final = litellm.model_cost["bedrock/claude_platform/claude-haiku-5-5"]
+
+    assert "/us-west-2/aws-external-anthropic/aws4_request" in route.calls[0].request.headers["authorization"]
+    assert response._hidden_params["response_cost"] == pytest.approx(
+        price["input_cost_per_token"] + price["output_cost_per_token"]
+    )
+
+
+@pytest.mark.parametrize(
+    ("region_params", "priced_region"),
+    [
+        pytest.param({"aws_region_name": "us-gov-west-1"}, "us-gov-east-1", id="aws-host-overrides-aws-region-name"),
+        pytest.param({}, "us-gov-east-1", id="aws-host-overrides-the-environment-region"),
+    ],
+)
+@pytest.mark.respx(assert_all_called=True)
+def test_an_embedding_signs_for_its_aws_host_and_is_priced_for_it(
+    region_params: dict[str, str],
+    priced_region: str,
+    respx_mock: respx.Router,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("AWS_REGION_NAME", "us-gov-west-1")
+    monkeypatch.delenv("AWS_REGION", raising=False)
+    route: Final = respx_mock.post(
+        re.compile(r"https://bedrock-runtime\.us-gov-east-1\.amazonaws\.com/model/[^/]+/invoke")
+    ).mock(return_value=httpx.Response(200, json={"embedding": [0.1, 0.2], "inputTextTokenCount": 3}))
+
+    response: Final = litellm.embedding(
+        model="bedrock/amazon.titan-embed-text-v2:0",
+        input=["hi"],
+        api_base="https://bedrock-runtime.us-gov-east-1.amazonaws.com",
+        aws_access_key_id="<AWS_ACCESS_KEY_ID>",
+        aws_secret_access_key="<AWS_SECRET_ACCESS_KEY>",
+        client=HTTPHandler(),
+        **region_params,
+    )
+
+    assert response.data[0]["embedding"] == [0.1, 0.2]
+    assert "/us-gov-east-1/bedrock/aws4_request" in route.calls[0].request.headers["authorization"]
+    assert response._hidden_params["response_cost"] == pytest.approx(
+        3 * litellm.model_cost[f"bedrock/{priced_region}/amazon.titan-embed-text-v2:0"]["input_cost_per_token"]
+    )
 
 
 @pytest.mark.parametrize(
@@ -4340,3 +5264,80 @@ async def test_extra_headers_and_authorization_override_reach_converse_and_invok
         "my-test-key",
     )
     assert (invoke_request.headers["test"], invoke_request.headers["authorization"]) == ("hello world", "my-test-key")
+
+
+@pytest.fixture
+def logged_out_sso_profile(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> str:
+    config: Final = tmp_path / "config"
+    config.write_text(
+        "[profile logged-out-sso]\n"
+        "sso_session = litellm-unit-test-session-never-logged-in\n"
+        "sso_account_id = 111111111111\n"
+        "sso_role_name = Dev\n"
+        "region = us-west-2\n"
+        "[sso-session litellm-unit-test-session-never-logged-in]\n"
+        "sso_start_url = https://example.awsapps.com/start\n"
+        "sso_region = us-west-2\n"
+    )
+    for name in ("AWS_ACCESS_KEY_ID", "AWS_SECRET_ACCESS_KEY", "AWS_SESSION_TOKEN", "AWS_PROFILE"):
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setenv("AWS_CONFIG_FILE", str(config))
+    monkeypatch.setenv("AWS_SHARED_CREDENTIALS_FILE", str(tmp_path / "no-credentials"))
+    monkeypatch.setenv("AWS_EC2_METADATA_DISABLED", "true")
+    return "logged-out-sso"
+
+
+_SSO_SIGNED_CALLS: Final = (
+    pytest.param(
+        lambda profile: litellm.acompletion(
+            model="bedrock/us.anthropic.claude-haiku-5-5",
+            messages=[{"role": "user", "content": "hi"}],
+            aws_profile_name=profile,
+        ),
+        id="chat",
+    ),
+    pytest.param(
+        lambda profile: litellm.acompletion(
+            model="bedrock/us.anthropic.claude-haiku-5-5",
+            messages=[{"role": "user", "content": "hi"}],
+            aws_profile_name=profile,
+            stream=True,
+        ),
+        id="chat-stream",
+    ),
+    pytest.param(
+        lambda profile: litellm.aembedding(
+            model="bedrock/amazon.titan-embed-text-v2:0", input=["hi"], aws_profile_name=profile
+        ),
+        id="embedding",
+    ),
+    pytest.param(
+        lambda profile: litellm.anthropic.messages.acreate(
+            model="bedrock/us.anthropic.claude-haiku-5-5",
+            messages=[{"role": "user", "content": "hi"}],
+            max_tokens=5,
+            aws_profile_name=profile,
+        ),
+        id="messages",
+    ),
+    pytest.param(
+        lambda profile: litellm.aresponses(
+            model="bedrock/us.anthropic.claude-haiku-5-5", input="hi", aws_profile_name=profile
+        ),
+        id="responses",
+    ),
+)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("call", _SSO_SIGNED_CALLS)
+async def test_an_sso_profile_without_a_usable_token_answers_401_instead_of_a_retryable_500(
+    logged_out_sso_profile: str, call: Callable[[str], Awaitable[object]]
+) -> None:
+    from botocore.exceptions import SSOTokenLoadError
+
+    with pytest.raises(litellm.AuthenticationError) as excinfo:
+        await call(logged_out_sso_profile)
+
+    assert excinfo.value.status_code == 401
+    assert type(excinfo.value.__context__) is SSOTokenLoadError

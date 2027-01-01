@@ -1,17 +1,16 @@
 from __future__ import annotations
 
 import json
+from collections.abc import Mapping
 from typing import TYPE_CHECKING, Any, Final
 
 import httpx
 
 import litellm
 from litellm._logging import verbose_logger
+from litellm.litellm_core_utils.core_helpers import as_str_mapping
 from litellm.litellm_core_utils.litellm_logging import Logging as LitellmLogging
 from litellm.litellm_core_utils.url_utils import join_api_base
-from litellm.llms.bedrock.image_generation.amazon_nova_canvas_transformation import (
-    AmazonNovaCanvasConfig,
-)
 from litellm.llms.bedrock.image_generation.amazon_stability1_transformation import (
     AmazonStabilityConfig,
 )
@@ -52,10 +51,7 @@ class BedrockImagePreparedRequest(LiteLLMBaseModel):
 
 
 BedrockImageConfigClass = (
-    type[AmazonTitanImageGenerationConfig]
-    | type[AmazonNovaCanvasConfig]
-    | type[AmazonStability3Config]
-    | type[AmazonStabilityConfig]
+    type[AmazonTitanImageGenerationConfig] | type[AmazonStability3Config] | type[AmazonStabilityConfig]
 )
 
 
@@ -68,8 +64,6 @@ class BedrockImageGeneration(BaseAWSLLM):
     def get_config_class(cls, model: str | None) -> BedrockImageConfigClass:
         if AmazonTitanImageGenerationConfig.is_titan_model(model):
             return AmazonTitanImageGenerationConfig
-        elif AmazonNovaCanvasConfig.is_nova_model(model):
-            return AmazonNovaCanvasConfig
         elif AmazonStability3Config.is_stability_3_model(model):
             return AmazonStability3Config
         else:
@@ -80,12 +74,12 @@ class BedrockImageGeneration(BaseAWSLLM):
         model: str,
         prompt: str,
         model_response: ImageResponse,
-        optional_params: dict,
+        optional_params: dict[str, object],
         logging_obj: LitellmLogging,
         timeout: float | httpx.Timeout | None,
         aimg_generation: bool = False,
         api_base: str | None = None,
-        extra_headers: dict | None = None,
+        extra_headers: dict[str, object] | None = None,
         client: HTTPHandler | AsyncHTTPHandler | None = None,
         api_key: str | None = None,
     ):
@@ -189,11 +183,11 @@ class BedrockImageGeneration(BaseAWSLLM):
         )
         return model_response
 
-    def _extract_headers_from_optional_params(self, optional_params: dict) -> dict:
+    def _extract_headers_from_optional_params(self, optional_params: dict[str, object]) -> dict:
         """
         Extract guardrail parameters from optional_params and convert them to headers.
         """
-        headers: Final = {}
+        headers: Final[dict[str, object]] = {}
         guardrail_identifier: Final = optional_params.pop("guardrailIdentifier", None)
         guardrail_version: Final = optional_params.pop("guardrailVersion", None)
 
@@ -207,9 +201,9 @@ class BedrockImageGeneration(BaseAWSLLM):
     def _prepare_request(
         self,
         model: str,
-        optional_params: dict,
+        optional_params: dict[str, object],
         api_base: str | None,
-        extra_headers: dict | None,
+        extra_headers: dict[str, object] | None,
         logging_obj: LitellmLogging,
         prompt: str,
         api_key: str | None,
@@ -232,8 +226,12 @@ class BedrockImageGeneration(BaseAWSLLM):
             prepped (httpx.Request): The prepared request object
             body (bytes): The request body
         """
+        model_id_region: Final = self._get_unpinned_model_id_region(optional_params)
         boto3_credentials_info: Final = self._get_boto_credentials_from_optional_params(
-            optional_params, model, bearer_token=bedrock_bearer_token(api_key)
+            optional_params,
+            model,
+            bearer_token=bedrock_bearer_token(api_key),
+            litellm_params=as_str_mapping(getattr(logging_obj, "litellm_params", None)),
         )
 
         # Use the existing ARN-aware provider detection method
@@ -247,7 +245,7 @@ class BedrockImageGeneration(BaseAWSLLM):
         _, proxy_endpoint_url = self.get_runtime_endpoint(
             api_base=api_base,
             aws_bedrock_runtime_endpoint=boto3_credentials_info.aws_bedrock_runtime_endpoint,
-            aws_region_name=boto3_credentials_info.aws_region_name,
+            aws_region_name=model_id_region or boto3_credentials_info.aws_region_name,
         )
         proxy_endpoint_url = join_api_base(proxy_endpoint_url, f"model/{modelId}/invoke")
         data: Final = self._get_request_body(
@@ -297,8 +295,8 @@ class BedrockImageGeneration(BaseAWSLLM):
         self,
         model: str,
         prompt: str,
-        optional_params: dict,
-    ) -> dict:
+        optional_params: dict[str, object],
+    ) -> dict[str, object]:
         """
         Get the request body for the Bedrock Image Generation API
 
@@ -318,7 +316,7 @@ class BedrockImageGeneration(BaseAWSLLM):
         logging_obj: LitellmLogging,
         prompt: str,
         response: httpx.Response,
-        data: dict,
+        data: Mapping[str, object],
     ) -> ImageResponse:
         """
         Transforms the Image Generation response from Bedrock to OpenAI format

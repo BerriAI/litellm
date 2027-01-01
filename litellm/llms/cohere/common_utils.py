@@ -1,20 +1,35 @@
 import json
+from collections.abc import Mapping
 from typing import Final, Literal
+
+from pydantic import TypeAdapter
 
 from litellm.llms.base_llm.base_utils import BaseLLMModelInfo
 from litellm.llms.base_llm.chat.transformation import BaseLLMException
-from litellm.types.llms.cohere import CohereV2StreamedToolCall
+from litellm.types.llms.cohere import (
+    CohereV2StreamedContent,
+    CohereV2StreamedMessageEnd,
+    CohereV2StreamedToolCall,
+    CohereV2Usage,
+)
 from litellm.types.llms.openai import AllMessageValues
 from litellm.types.utils import (
     ChatCompletionToolCallChunk,
     ChatCompletionUsageBlock,
+    Delta,
     GenericStreamingChunk,
+    ModelResponseStream,
     ProviderSpecificModelInfo,
+    StreamingChoices,
+    Usage,
+    generate_id,
 )
+
+_DECODED_JSON: Final = TypeAdapter(object)
 
 
 class CohereError(BaseLLMException):
-    def __init__(self, status_code, message):
+    def __init__(self, status_code: int, message: str) -> None:
         super().__init__(status_code=status_code, message=message)
 
 
@@ -46,14 +61,14 @@ class CohereModelInfo(BaseLLMModelInfo):
 
     def validate_environment(
         self,
-        headers: dict,
+        headers: Mapping[str, object],
         model: str,
         messages: list[AllMessageValues],
-        optional_params: dict,
-        litellm_params: dict,
+        optional_params: Mapping[str, object],
+        litellm_params: Mapping[str, object],
         api_key: str | None = None,
         api_base: str | None = None,
-    ) -> dict:
+    ) -> dict[str, object]:
         return {}
 
     @staticmethod
@@ -85,7 +100,7 @@ class CohereModelInfo(BaseLLMModelInfo):
 
 
 def validate_environment(
-    headers: dict,
+    headers: dict[str, object],
     model: str,
     messages: list[AllMessageValues],
     optional_params: dict,
@@ -119,7 +134,7 @@ class ModelResponseIterator:
     def __init__(self, streaming_response, sync_stream: bool, json_mode: bool | None = False):
         self.streaming_response = streaming_response
         self.response_iterator = self.streaming_response
-        self.content_blocks: list = []
+        self.content_blocks: list[object] = []
         self.tool_index = -1
         self.json_mode = json_mode
 
@@ -159,10 +174,10 @@ class ModelResponseIterator:
             raise ValueError(f"Failed to decode JSON from chunk: {chunk}")
 
     # Sync iterator
-    def __iter__(self):
+    def __iter__(self) -> "ModelResponseIterator":
         return self
 
-    def __next__(self):
+    def __next__(self) -> GenericStreamingChunk:
         try:
             chunk: Final = self.response_iterator.__next__()
         except StopIteration:
@@ -190,15 +205,17 @@ class ModelResponseIterator:
             if index != -1:
                 str_line = str_line[index:]
 
-        data_json: Final = json.loads(str_line)
-        return self.chunk_parser(chunk=data_json)
+        data_json: Final = _DECODED_JSON.validate_python(json.loads(str_line))
+        if isinstance(data_json, dict):
+            return self.chunk_parser(chunk=data_json)
+        raise AttributeError(f"{type(data_json).__name__!r} object has no attribute 'get'", name="get", obj=data_json)
 
     # Async iterator
-    def __aiter__(self):
+    def __aiter__(self) -> "ModelResponseIterator":
         self.async_response_iterator = self.streaming_response.__aiter__()
         return self
 
-    async def __anext__(self):
+    async def __anext__(self) -> GenericStreamingChunk:
         try:
             chunk: Final = await self.async_response_iterator.__anext__()
         except StopAsyncIteration:
@@ -214,27 +231,35 @@ class ModelResponseIterator:
             raise RuntimeError(f"Error parsing chunk: {e},\nReceived chunk: {chunk}")
 
 
+def cohere_v2_usage(usage: CohereV2Usage) -> Usage | None:
+    counted: Final = usage.billed_units or usage.tokens
+    if counted is None:
+        return None
+    reasoning: Final = None if usage.tokens is None else usage.tokens.reasoning_tokens
+    return Usage(
+        prompt_tokens=counted.input_tokens,
+        completion_tokens=counted.output_tokens,
+        total_tokens=counted.input_tokens + counted.output_tokens,
+        reasoning_tokens=None if reasoning is None else min(reasoning, counted.output_tokens),
+    )
+
+
 class CohereV2ModelResponseIterator:
     """V2-specific response iterator for Cohere streaming"""
 
     def __init__(self, streaming_response, sync_stream: bool, json_mode: bool | None = False):
         self.streaming_response = streaming_response
         self.response_iterator = self.streaming_response
-        self.content_blocks: list = []
+        self.content_blocks: list[object] = []
         self.tool_index = -1
         self.json_mode = json_mode
         self.tool_call_indexes_with_arguments: frozenset[int] = frozenset()
+        self.response_id: Final = generate_id()
 
-    def _parse_content_delta(self, chunk: dict) -> str:
-        """Parse content-delta chunks to extract text."""
-        delta: Final = chunk.get("delta", {})
-        message: Final = delta.get("message", {})
-        content: Final = message.get("content", {})
-        if isinstance(content, dict) and "text" in content:
-            return content["text"]
-        elif isinstance(content, str):
-            return content
-        return ""
+    def _parse_content_delta(self, chunk: dict) -> tuple[str, str]:
+        """Parse content-delta chunks into their answer text and their thinking text."""
+        content: Final = CohereV2StreamedContent.model_validate(chunk)
+        return content.text, content.thinking
 
     def _parse_tool_call_delta(self, chunk: dict, index: int) -> ChatCompletionToolCallChunk:
         """Parse tool-call-start and tool-call-delta chunks to extract tool calls."""
@@ -254,7 +279,7 @@ class CohereV2ModelResponseIterator:
             return None
         return {"id": None, "type": "function", "function": {"name": None, "arguments": "{}"}, "index": index}
 
-    def _parse_tool_plan_delta(self, chunk: dict) -> dict | None:
+    def _parse_tool_plan_delta(self, chunk: dict) -> dict[str, object] | None:
         """Parse tool-plan-delta events to extract tool plan."""
         data: Final = chunk.get("data", {})
         delta: Final = data.get("delta", {})
@@ -264,7 +289,7 @@ class CohereV2ModelResponseIterator:
             return {"tool_plan": tool_plan}
         return None
 
-    def _parse_citation_start(self, chunk: dict) -> dict | None:
+    def _parse_citation_start(self, chunk: dict) -> dict[str, object] | None:
         """Parse citation-start events to extract citations."""
         data: Final = chunk.get("data", {})
         delta: Final = data.get("delta", {})
@@ -281,43 +306,30 @@ class CohereV2ModelResponseIterator:
             return {"citations": [citation_data]}
         return None
 
-    def _parse_message_end(self, chunk: dict) -> tuple[bool, str, ChatCompletionUsageBlock | None]:
+    def _parse_message_end(self, chunk: dict) -> tuple[str, Usage | None]:
         """Parse message-end events to extract finish info and usage."""
-        data: Final = chunk.get("data", {})
-        delta: Final = data.get("delta", {})
-        is_finished: Final = True
-        finish_reason: Final = delta.get("finish_reason", "stop")
+        message_end: Final = CohereV2StreamedMessageEnd.model_validate(chunk)
+        finish_reason: Final = message_end.finish_reason or "COMPLETE"
+        return finish_reason, None if message_end.usage is None else cohere_v2_usage(message_end.usage)
 
-        usage = None
-        usage_data: Final = delta.get("usage", {})
-        if usage_data:
-            tokens_data: Final = usage_data.get("tokens", {})
-            usage = ChatCompletionUsageBlock(
-                prompt_tokens=tokens_data.get("input_tokens", 0),
-                completion_tokens=tokens_data.get("output_tokens", 0),
-                total_tokens=tokens_data.get("input_tokens", 0) + tokens_data.get("output_tokens", 0),
-            )
-
-        return is_finished, finish_reason, usage
-
-    def chunk_parser(self, chunk: dict) -> GenericStreamingChunk:
+    def chunk_parser(self, chunk: dict) -> GenericStreamingChunk | ModelResponseStream:
         """
         Parse Cohere v2 streaming chunks.
 
         v2 format:
-        - Content: chunk.type == "content-delta" -> chunk.delta.message.content.text
+        - Content: chunk.type == "content-delta" -> chunk.delta.message.content.text or .thinking
         - Tool calls: chunk.type in ("tool-call-start", "tool-call-delta") -> chunk.delta.message.tool_calls
         - Tool call end: chunk.type == "tool-call-end" -> "{}" arguments when the call streamed none
         - Tool plan: chunk.event == "tool-plan-delta" -> chunk.data.delta.message.tool_plan
         - Citations: chunk.event == "citation-start" -> chunk.data.delta.message.citations
-        - Finish: chunk.event == "message-end" -> chunk.data.delta.finish_reason
+        - Finish: chunk.type == "message-end" -> chunk.delta.finish_reason and chunk.delta.usage
         """
         try:
             text = ""
+            reasoning_content = ""
             tool_use: ChatCompletionToolCallChunk | None = None
-            is_finished = False
-            finish_reason = ""
-            usage: ChatCompletionUsageBlock | None = None
+            finish_reason: str | None = None
+            usage: Usage | None = None
             provider_specific_fields = None
 
             index: Final = int(chunk.get("index", 0))
@@ -326,7 +338,11 @@ class CohereV2ModelResponseIterator:
 
             # Handle different chunk types
             if chunk_type == "content-delta":
-                text = self._parse_content_delta(chunk)
+                text, reasoning_content = self._parse_content_delta(chunk)
+                if text and not reasoning_content and "citations" not in chunk:
+                    return GenericStreamingChunk(
+                        text=text, tool_use=None, is_finished=False, finish_reason="", usage=None, index=0
+                    )
             elif chunk_type in ("tool-call-start", "tool-call-delta", "tool-call-end"):
                 tool_use = (
                     self._parse_tool_call_end(index)
@@ -337,8 +353,8 @@ class CohereV2ModelResponseIterator:
                 provider_specific_fields = self._parse_tool_plan_delta(chunk)
             elif event_type == "citation-start":
                 provider_specific_fields = self._parse_citation_start(chunk)
-            elif event_type == "message-end":
-                is_finished, finish_reason, usage = self._parse_message_end(chunk)
+            elif chunk_type == "message-end":
+                finish_reason, usage = self._parse_message_end(chunk)
 
             # Handle citations in any chunk type (fallback)
             if "citations" in chunk:
@@ -346,24 +362,31 @@ class CohereV2ModelResponseIterator:
                     provider_specific_fields = {}
                 provider_specific_fields["citations"] = chunk["citations"]
 
-            return GenericStreamingChunk(
-                text=text,
-                tool_use=tool_use,
-                is_finished=is_finished,
-                finish_reason=finish_reason,
+            return ModelResponseStream(
+                choices=[
+                    StreamingChoices(
+                        index=0,
+                        delta=Delta(
+                            content=text,
+                            reasoning_content=reasoning_content or None,
+                            tool_calls=[tool_use] if tool_use is not None else None,
+                            provider_specific_fields=provider_specific_fields,
+                        ),
+                        finish_reason=finish_reason,
+                    )
+                ],
                 usage=usage,
-                index=index,
-                provider_specific_fields=provider_specific_fields,
+                id=self.response_id,
             )
 
         except Exception as e:
             raise ValueError(f"Failed to parse v2 chunk: {e}, chunk: {chunk}")
 
     # Sync iterator
-    def __iter__(self):
+    def __iter__(self) -> "CohereV2ModelResponseIterator":
         return self
 
-    def __next__(self):
+    def __next__(self) -> GenericStreamingChunk | ModelResponseStream:
         try:
             chunk: Final = self.response_iterator.__next__()
         except StopIteration:
@@ -378,9 +401,9 @@ class CohereV2ModelResponseIterator:
         except ValueError as e:
             raise RuntimeError(f"Error parsing chunk: {e},\nReceived chunk: {chunk}")
 
-    def convert_str_chunk_to_generic_chunk(self, chunk: str) -> GenericStreamingChunk:
+    def convert_str_chunk_to_generic_chunk(self, chunk: str) -> GenericStreamingChunk | ModelResponseStream:
         """
-        Convert a string chunk to a GenericStreamingChunk for v2
+        Convert a string chunk to a streaming chunk for v2
 
         Note: This is used for Cohere v2 pass through streaming logging
         """
@@ -391,15 +414,19 @@ class CohereV2ModelResponseIterator:
             if index != -1:
                 str_line = str_line[index:]
 
-        data_json: Final = json.loads(str_line)
-        return self.chunk_parser(chunk=data_json)
+        data_json: Final = _DECODED_JSON.validate_python(json.loads(str_line))
+        if isinstance(data_json, dict):
+            return self.chunk_parser(chunk=data_json)
+        raise ValueError(
+            f"Failed to parse v2 chunk: {type(data_json).__name__!r} object has no attribute 'get', chunk: {data_json}"
+        )
 
     # Async iterator
-    def __aiter__(self):
+    def __aiter__(self) -> "CohereV2ModelResponseIterator":
         self.async_response_iterator = self.streaming_response.__aiter__()
         return self
 
-    async def __anext__(self):
+    async def __anext__(self) -> GenericStreamingChunk | ModelResponseStream:
         try:
             chunk: Final = await self.async_response_iterator.__anext__()
         except StopAsyncIteration:

@@ -1,5 +1,6 @@
 from abc import ABC
-from typing import TYPE_CHECKING, Any, Final
+from collections.abc import Mapping
+from typing import TYPE_CHECKING, Final
 
 if TYPE_CHECKING:
     from opentelemetry.trace import Span
@@ -7,11 +8,11 @@ if TYPE_CHECKING:
 
 class BaseLLMObsOTELAttributes(ABC):
     @staticmethod
-    def set_messages(span: "Span", kwargs: dict[str, Any]):
+    def set_messages(span: "Span", kwargs: Mapping[str, object]):
         pass
 
     @staticmethod
-    def set_response_output_messages(span: "Span", response_obj):
+    def set_response_output_messages(span: "Span", response_obj: object):
         pass
 
 
@@ -29,7 +30,7 @@ def cast_as_primitive_value_type(value: object) -> str | bool | int | float:
         return ""
 
 
-def safe_set_attribute(span: "Span", key: str, value: Any):
+def safe_set_attribute(span: "Span", key: str, value: object):
     """
     Sets a span attribute safely with OTEL-compliant primitive typing for Arize/Phoenix.
     """

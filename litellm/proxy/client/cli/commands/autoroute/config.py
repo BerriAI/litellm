@@ -1,8 +1,9 @@
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from typing import Final, Literal
 
 from pydantic import ConfigDict, Field, JsonValue, TypeAdapter
 
+from litellm.proxy.client.cli.commands.pi import ALL_PROXY_MODELS
 from litellm.types.llms.base_model import LiteLLMBaseModel
 
 TIER_NAMES: Final[tuple[str, ...]] = ("SIMPLE", "MEDIUM", "COMPLEX", "REASONING")
@@ -33,10 +34,10 @@ class _RawModelListing(LiteLLMBaseModel):
 _RAW_MODEL_LISTING_ADAPTER: Final = TypeAdapter(list[_RawModelListing])
 
 
-def parse_discovered_models(raw: list[JsonValue]) -> tuple[DiscoveredModel, ...]:
+def parse_discovered_models(raw: Sequence[object]) -> tuple[DiscoveredModel, ...]:
     """Validate a raw `/v1/models` response into typed models."""
     parsed: Final = _RAW_MODEL_LISTING_ADAPTER.validate_python(raw)
-    return tuple(DiscoveredModel(name=item.id, mode=item.mode) for item in parsed)
+    return tuple(DiscoveredModel(name=item.id, mode=item.mode) for item in parsed if item.id != ALL_PROXY_MODELS)
 
 
 def chat_models(models: tuple[DiscoveredModel, ...]) -> tuple[DiscoveredModel, ...]:

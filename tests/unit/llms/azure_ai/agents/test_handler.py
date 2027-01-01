@@ -1,8 +1,10 @@
 import datetime
 import json
+from collections.abc import Mapping, Sequence
 from typing import Final
 
 import httpx
+import openai
 import pytest
 import respx
 
@@ -22,7 +24,13 @@ def _httpx_only_transport(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("DISABLE_AIOHTTP_TRANSPORT", "True")
 
 
-def _assistants_api(thread_id: str, answer: str, project_path: str = "/api/projects/litellm-test") -> respx.MockRouter:
+def _assistants_api(
+    thread_id: str,
+    answer: str,
+    project_path: str = "/api/projects/litellm-test",
+    run: Mapping[str, object] | None = None,
+    annotations: Sequence[Mapping[str, object]] = (),
+) -> respx.MockRouter:
     thread_path: Final = f"{project_path}/threads/{thread_id}"
     router: Final = respx.mock(assert_all_called=False)
     router.post(path=f"{project_path}/threads").respond(
@@ -42,7 +50,10 @@ def _assistants_api(thread_id: str, answer: str, project_path: str = "/api/proje
         },
     )
     router.get(path=f"{thread_path}/runs/run_1").respond(
-        200, json={"id": "run_1", "object": "thread.run", "thread_id": thread_id, "status": "completed"}
+        200,
+        json={"id": "run_1", "object": "thread.run", "thread_id": thread_id, "status": "completed"}
+        if run is None
+        else run,
     )
     router.get(path=f"{thread_path}/messages").respond(
         200,
@@ -54,7 +65,7 @@ def _assistants_api(thread_id: str, answer: str, project_path: str = "/api/proje
                     "object": "thread.message",
                     "thread_id": thread_id,
                     "role": "assistant",
-                    "content": [{"type": "text", "text": {"value": answer, "annotations": []}}],
+                    "content": [{"type": "text", "text": {"value": answer, "annotations": [*annotations]}}],
                 },
                 {
                     "id": "msg_user",
@@ -172,6 +183,50 @@ async def test_handler_acompletion_with_thread_id_reuses_that_thread() -> None:
     assert response._hidden_params["thread_id"] == "thread_existing"
 
 
+async def _complete(sync_mode: bool, request: Mapping[str, object]) -> object:
+    if sync_mode:
+        return litellm.completion(**request)
+    return await litellm.acompletion(**request)
+
+
+@pytest.mark.parametrize("status", ["failed", "cancelled", "expired"])
+@pytest.mark.parametrize("sync_mode", [True, False])
+@pytest.mark.asyncio
+async def test_a_run_that_ends_without_completing_raises_its_last_error_and_reads_no_messages(
+    sync_mode: bool, status: str
+) -> None:
+    router: Final = _assistants_api(
+        "thread_new",
+        "never read",
+        run={
+            "id": "run_1",
+            "object": "thread.run",
+            "thread_id": "thread_new",
+            "status": status,
+            "last_error": {"code": "server_error", "message": "Sorry, something went wrong."},
+        },
+    )
+    request: Final = {
+        "model": f"azure_ai/agents/{AGENT_ID}",
+        "messages": [{"role": "user", "content": "hi"}],
+        "api_base": API_BASE,
+        "api_key": "azure-ad-token",
+        "stream": False,
+    }
+
+    with router:
+        with pytest.raises(openai.APIError) as raised:
+            await _complete(sync_mode, request)
+        recorded: Final = _recorded(router)
+
+    assert raised.value.status_code == 500
+    assert f"Run {status}: Sorry, something went wrong." in raised.value.message
+    assert [(method, url.split("?")[0]) for method, url, _, _ in recorded][-1] == (
+        "GET",
+        "/api/projects/litellm-test/threads/thread_new/runs/run_1",
+    )
+
+
 def _sse(event: str, data: dict[str, object] | str) -> str:
     return f"event: {event}\ndata: {data if isinstance(data, str) else json.dumps(data, ensure_ascii=False)}\n\n"
 
@@ -243,3 +298,108 @@ async def test_acompletion_stream_keeps_unicode_line_separators_inside_a_delta(r
     chunks: Final = [(chunk.choices[0].delta.content, chunk.choices[0].finish_reason) async for chunk in response]
 
     assert chunks == [(separated_text, None), (None, "stop")]
+
+
+_CITED_ANSWER: Final = "Lit on 14 March 1887【4:0†notes.txt】[1], rows in sandbox:/mnt/data/rows.csv"
+_URL_CITATION: Final = {
+    "type": "url_citation",
+    "text": "[1]",
+    "start_index": 35,
+    "end_index": 38,
+    "url_citation": {
+        "url": "https://example.com/lighthouse",
+        "title": "Lighthouse",
+        "content": "first lit on 14 March 1887",
+    },
+}
+_FILE_CITATION: Final = {
+    "type": "file_citation",
+    "text": "【4:0†notes.txt】",
+    "start_index": 20,
+    "end_index": 35,
+    "file_citation": {"file_id": "assistant-notes"},
+}
+_FILE_PATH: Final = {
+    "type": "file_path",
+    "text": "sandbox:/mnt/data/rows.csv",
+    "start_index": 48,
+    "end_index": 74,
+    "file_path": {"file_id": "assistant-rows"},
+}
+_PAGE_CITATION: Final = {"type": "page_citation", "text": "14 March", "start_index": 7, "end_index": 15}
+_AGENT_ANNOTATIONS: Final = (_FILE_CITATION, _URL_CITATION, _PAGE_CITATION, _FILE_PATH)
+
+
+@pytest.mark.parametrize("sync_mode", [True, False])
+@pytest.mark.asyncio
+async def test_a_reply_citing_files_keeps_url_citations_on_the_message_and_the_rest_with_the_provider_fields(
+    sync_mode: bool,
+) -> None:
+    router: Final = _assistants_api("thread_new", _CITED_ANSWER, annotations=_AGENT_ANNOTATIONS)
+
+    with router:
+        response: Final = await _complete(
+            sync_mode,
+            {
+                "model": f"azure_ai/agents/{AGENT_ID}",
+                "messages": [{"role": "user", "content": "When was it first lit?"}],
+                "api_base": API_BASE,
+                "api_key": "azure-ad-token",
+            },
+        )
+
+    assert isinstance(response, ModelResponse)
+    message: Final = response.choices[0].message
+    assert message.content == _CITED_ANSWER
+    assert message.annotations == [
+        {
+            "type": "url_citation",
+            "url_citation": {
+                "url": "https://example.com/lighthouse",
+                "title": "Lighthouse",
+                "content": "first lit on 14 March 1887",
+                "start_index": 35,
+                "end_index": 38,
+            },
+        }
+    ]
+    assert message.provider_specific_fields == {"annotations": [_FILE_CITATION, _PAGE_CITATION, _FILE_PATH]}
+
+
+@pytest.mark.asyncio
+async def test_a_streamed_reply_citing_files_rebuilds_into_the_same_message_as_a_non_streamed_one() -> None:
+    message: Final = {"id": "msg_stream", "object": "thread.message", "thread_id": "thread_stream", "role": "assistant"}
+    completed_content: Final = [
+        {"type": "text", "text": {"value": _CITED_ANSWER, "annotations": [*_AGENT_ANNOTATIONS]}}
+    ]
+    router: Final = _assistants_api("thread_new", _CITED_ANSWER, annotations=_AGENT_ANNOTATIONS)
+    _ = router.post(f"{API_BASE}/threads/runs").respond(
+        200,
+        text="".join(
+            (
+                _sse("thread.created", {"id": "thread_stream", "object": "thread"}),
+                _sse("thread.message.delta", _message_delta(_CITED_ANSWER)),
+                _sse("thread.message.completed", {**message, "status": "completed", "content": completed_content}),
+                _sse("done", "[DONE]"),
+            )
+        ),
+        headers={"content-type": "text/event-stream"},
+    )
+    request: Final = {
+        "model": f"azure_ai/agents/{AGENT_ID}",
+        "messages": [{"role": "user", "content": "When was it first lit?"}],
+        "api_base": API_BASE,
+        "api_key": "azure-ad-token",
+    }
+
+    with router:
+        whole: Final = await litellm.acompletion(**request)
+        stream: Final = await litellm.acompletion(**request, stream=True)
+        chunks: Final = [chunk async for chunk in stream]
+    rebuilt: Final = litellm.stream_chunk_builder(chunks=chunks)
+
+    assert isinstance(whole, ModelResponse)
+    assert isinstance(rebuilt, ModelResponse)
+    assert rebuilt.choices[0].message.content == whole.choices[0].message.content
+    assert rebuilt.choices[0].message.annotations == whole.choices[0].message.annotations
+    assert rebuilt.choices[0].message.provider_specific_fields == whole.choices[0].message.provider_specific_fields

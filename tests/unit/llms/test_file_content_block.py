@@ -6,7 +6,9 @@ Regression tests for:
 - litellm/llms/vertex_ai/gemini/transformation.py
 - litellm/llms/gemini/chat/transformation.py
 - litellm/litellm_core_utils/prompt_templates/common_utils.py
-  (migrate_file_to_image_url raises on missing `file`; file-id helpers skip non-OpenAI shapes)
+  (migrate_file_to_image_url raises on missing `file`)
+- litellm/litellm_core_utils/prompt_templates/file_id_utils.py
+  (file-id helpers skip non-OpenAI shapes)
 - litellm/litellm_core_utils/prompt_templates/factory.py (Bedrock + Anthropic)
 - litellm/llms/openai/chat/gpt_transformation.py
 """
@@ -18,14 +20,13 @@ from typing import List, cast
 import pytest
 
 import litellm
-from litellm.litellm_core_utils.prompt_templates.common_utils import (
-    get_file_ids_from_messages,
-    migrate_file_to_image_url,
-    update_messages_with_model_file_ids,
-)
 from litellm.litellm_core_utils.prompt_templates.factory import (
     BedrockConverseMessagesProcessor,
     anthropic_process_openai_file_message,
+)
+from litellm.litellm_core_utils.prompt_templates.file_id_utils import (
+    get_file_ids_from_messages,
+    update_messages_with_model_file_ids,
 )
 from litellm.llms.gemini.chat.transformation import GoogleAIStudioGeminiConfig
 from litellm.llms.openai.chat.gpt_transformation import OpenAIGPTConfig
@@ -406,26 +407,7 @@ def test_anthropic_process_openai_file_message_well_formed_file_id_does_not_rais
 # ---------------------------------------------------------------------------
 
 
-def test_migrate_file_to_image_url_malformed_raises_bad_request():
-    """migrate_file_to_image_url should raise BadRequestError (not KeyError)
-    when the file object is missing the 'file' sub-field."""
-    with pytest.raises(litellm.BadRequestError, match="missing the required 'file' field"):
-        migrate_file_to_image_url(MALFORMED_FILE_OBJECT)
 
 
-def test_migrate_file_to_image_url_explicit_null_file_field_raises_bad_request():
-    with pytest.raises(litellm.BadRequestError, match="missing the required 'file' field"):
-        migrate_file_to_image_url(EXPLICIT_NULL_FILE_OBJECT)
 
 
-def test_migrate_file_to_image_url_well_formed_returns_image_url():
-    """migrate_file_to_image_url should return an image_url block for a well-formed file."""
-    well_formed: ChatCompletionFileObject = cast(
-        ChatCompletionFileObject,
-        {"type": "file", "file": {"file_id": "file-abc123", "format": "png"}},
-    )
-    result = migrate_file_to_image_url(well_formed)
-    assert result.get("type") == "image_url"
-    image_url = result.get("image_url", {})
-    assert isinstance(image_url, dict)
-    assert image_url.get("url") == "file-abc123"

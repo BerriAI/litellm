@@ -17,8 +17,9 @@ from botocore.credentials import Credentials
 from pydantic import JsonValue
 
 import litellm
-from litellm.rust_bridge import _native as native
-from litellm.rust_bridge.host.secret_manager import capture_secret_manager, native_secret_manager_config
+from litellm.rust_bridge import _rust as native
+from litellm.rust_bridge.host.secret_manager import native_secret_manager_config
+from litellm.secret_managers.native_config import capture_secret_manager
 from litellm.secret_managers.aws_secret_manager_v2 import AWSSecretsManagerV2
 from litellm.secret_managers.cyberark_secret_manager import CyberArkSecretManager
 from litellm.secret_managers.hashicorp_secret_manager import HashicorpSecretManager
@@ -27,7 +28,7 @@ from litellm.types.secret_managers.main import KeyManagementSettings, KeyManagem
 from tests.test_litellm_rust.support.recording_server import ResponseSpec, recording_service
 
 if TYPE_CHECKING:
-    from litellm.rust_bridge._native import _SecretManagerRuntime
+    from litellm.rust_bridge._rust import _SecretManagerRuntime
 
 
 @pytest.fixture(autouse=True)
@@ -46,10 +47,14 @@ def _vault(monkeypatch: pytest.MonkeyPatch, address: str) -> HashicorpSecretMana
     return HashicorpSecretManager()
 
 
-def _vault_body(value: str) -> dict[str, object]:
+def _vault_body(value: str, data_key: str = "key") -> dict[str, object]:
+    return _vault_fields_body({data_key: value})
+
+
+def _vault_fields_body(fields: dict[str, str]) -> dict[str, object]:
     return {
         "data": {
-            "data": {"key": value},
+            "data": fields,
             "metadata": {
                 "created_time": "",
                 "deletion_time": "",
@@ -353,6 +358,57 @@ async def test_aws_primary_json_errors_preserve_python_exception_details(
         with pytest.raises(type(reference.value)) as asynchronous:
             await handle.read_secret_async("KEY", settings_dump)
         assert asynchronous.value.args == reference.value.args
+
+
+async def test_vault_primary_secret_reads_match_python_on_every_native_entry_point(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("HCP_VAULT_DATA_KEY", "api_key")
+    fields: Final = {"api_key": "decoy", "FIRST_KEY": "first", "WANTED_KEY": "wanted"}
+    with recording_service() as server:
+        server.default_response = ResponseSpec(body=_vault_fields_body(fields))
+        server.expected_requests = None
+        manager: Final = _vault(monkeypatch, server.base_url)
+        settings: Final = KeyManagementSettings(primary_secret_name="provider-keys")
+        settings_dump: Final = settings.model_dump(mode="json")
+        handle: Final = _native_handle(manager)
+        reads: Final = (
+            manager.sync_read_secret("WANTED_KEY", primary_secret_name="provider-keys"),
+            await manager.async_read_secret("WANTED_KEY", primary_secret_name="provider-keys"),
+            get_secret_from_manager(manager, "hashicorp_vault", "WANTED_KEY", settings),
+            handle.sync_read_secret("WANTED_KEY", primary_secret_name="provider-keys"),
+            await handle.async_read_secret("WANTED_KEY", primary_secret_name="provider-keys"),
+            handle.read_secret("WANTED_KEY", settings_dump),
+            await handle.read_secret_async("WANTED_KEY", settings_dump),
+        )
+        paths: Final = {urlsplit(request.path).path for request in server.requests}
+
+    assert reads == (fields["WANTED_KEY"],) * len(reads)
+    assert paths == {"/v1/secret/data/provider-keys"}
+
+
+async def test_a_field_missing_from_the_vault_primary_secret_is_absent_on_every_native_entry_point(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("ABSENT_KEY", "must-not-fall-back")
+    with recording_service() as server:
+        server.default_response = ResponseSpec(body=_vault_fields_body({"key": "decoy", "OTHER_KEY": "other"}))
+        server.expected_requests = None
+        manager: Final = _vault(monkeypatch, server.base_url)
+        settings: Final = KeyManagementSettings(primary_secret_name="provider-keys")
+        handle: Final = _native_handle(manager)
+        reads: Final = (
+            manager.sync_read_secret("ABSENT_KEY", primary_secret_name="provider-keys"),
+            await manager.async_read_secret("ABSENT_KEY", primary_secret_name="provider-keys"),
+            handle.sync_read_secret("ABSENT_KEY", primary_secret_name="provider-keys"),
+            await handle.async_read_secret("ABSENT_KEY", primary_secret_name="provider-keys"),
+        )
+        with pytest.raises(ValueError, match="No secret found in Hashicorp Secret Manager for ABSENT_KEY"):
+            get_secret_from_manager(manager, "hashicorp_vault", "ABSENT_KEY", settings)
+        with pytest.raises(ValueError, match="did not return a secret"):
+            handle.read_secret("ABSENT_KEY", settings.model_dump(mode="json"))
+
+    assert reads == (None,) * len(reads)
 
 
 async def test_public_aws_reads_preserve_coroutines_and_per_call_credentials(
@@ -751,6 +807,26 @@ async def test_public_native_cyberark_rotation_stops_after_a_failed_write(monkey
         assert "401" in response["message"]
         assert handle.sync_read_secret("OLD") == "old-value"
         assert tuple(request.method for request in server.requests) == ("POST", "GET", "POST", "POST")
+
+
+async def test_native_vault_handle_rotates_and_reads_the_field_hcp_vault_data_key_names(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("HCP_VAULT_DATA_KEY", "api_key")
+    with recording_service() as server:
+        stored: Final = _vault_body("new-value", "api_key")
+        written: Final = {"data": {"version": 2}}
+        for body in (stored, written, stored, {}, stored):
+            server.enqueue(ResponseSpec(body=body))
+        server.expected_requests = 5
+        handle: Final = _native_handle(_vault(monkeypatch, server.base_url))
+        assert await handle.async_rotate_secret("OLD", "NEW", "new-value") == written
+        assert handle.sync_read_secret("NEW") == "new-value"
+        assert tuple(request.method for request in server.requests) == ("GET", "POST", "GET", "DELETE", "GET")
+        assert json.loads(server.requests[1].raw_body)["data"] == {
+            "api_key": "new-value",
+            "description": "Rotated from OLD",
+        }
 
 
 @pytest.mark.parametrize("description", (None, "", "purpose"))

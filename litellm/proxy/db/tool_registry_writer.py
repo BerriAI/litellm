@@ -6,14 +6,15 @@ Admins use the management endpoints to read and update input_policy / output_pol
 """
 
 import uuid
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from datetime import datetime, timezone
+from itertools import chain
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Final, Protocol
 
 from pydantic import TypeAdapter
 
-from litellm._logging import verbose_proxy_logger
+from litellm._logging import verbose_db_logger
 from litellm.constants import TOOL_DISCOVERY_COMMIT_JOB_NAME
 from litellm.proxy._types import ToolDiscoveryQueueItem
 from litellm.proxy.db.db_span import db_span
@@ -23,8 +24,13 @@ from litellm.proxy.db.db_transaction_queue.tool_discovery_queue import (
     ToolDiscoveryQueue,
     aggregate_tool_discoveries,
 )
-from litellm.proxy.db.exception_handler import call_with_db_reconnect_retry, db_write_failure_is_requeue_safe
-from litellm.proxy.db.tool_table_bulk_upsert import build_tool_bulk_upsert
+from litellm.proxy.db.exception_handler import (
+    PrismaDBExceptionHandler,
+    call_with_db_reconnect_retry,
+    db_write_never_sent,
+)
+from litellm.proxy.db.spend_log_tool_index import tool_name_fits_index
+from litellm.proxy.db.tool_table_bulk_upsert import build_tool_bulk_upsert, tool_upsert_chunks
 from litellm.repositories.object_permission_repository import ObjectPermissionRepository
 from litellm.repositories.prisma_protocols import TableActions
 from litellm.repositories.table_repositories import ToolRepository
@@ -115,27 +121,50 @@ def _row_to_model(row: object) -> LiteLLM_ToolTableRow:
 async def batch_upsert_tools(
     prisma_client: "PrismaClient",
     items: Sequence[ToolDiscoveryQueueItem],
-) -> None:
-    """Write a batch of discovered tools to LiteLLM_ToolTable in a single statement. Raises on failure so the
-    caller decides whether the rows can be retried."""
-    rows: Final = aggregate_tool_discoveries(items)
-    if not rows:
-        return
+    *,
+    can_requeue: Callable[[Exception], bool] = db_write_never_sent,
+) -> tuple[ToolDiscoveryQueueItem, ...]:
+    """Write bounded statements and return only chunks that can be retried."""
+    rows: Final = aggregate_tool_discoveries(
+        item for item in items if tool_name_fits_index(item.get("tool_name"), item.get("key_alias"))
+    )
+    return tuple(
+        chain.from_iterable(
+            [chunk for chunk in tool_upsert_chunks(rows) if await _write_tool_chunk(prisma_client, chunk, can_requeue)]
+        )
+    )
+
+
+async def _write_tool_chunk(
+    prisma_client: "PrismaClient",
+    rows: Sequence[ToolDiscoveryQueueItem],
+    can_requeue: Callable[[Exception], bool],
+) -> bool:
     sql, params = build_tool_bulk_upsert(rows)
-    async with db_span("commit_tool_discoveries", "LiteLLM_ToolTable"):
-        await prisma_client.db.execute_raw(sql, *params)  # pyright: ignore[reportAny]  # untyped prisma client
-    verbose_proxy_logger.debug("tool_registry_writer: upserted %d tool(s)", len(rows))
+    try:
+        async with db_span("commit_tool_discoveries", "LiteLLM_ToolTable"):
+            await prisma_client.db.execute_raw(sql, *params)  # pyright: ignore[reportAny]  # untyped prisma client
+    except Exception as e:  # noqa: BLE001  # a failed statement must not stop the remaining chunks
+        if can_requeue(e):
+            verbose_db_logger.warning("Tool discovery - retrying %d tool rows next tick. Error: %s", len(rows), e)
+            return True
+        verbose_db_logger.error(
+            "Tool discovery - dropped %d tool rows: the failed statement may have applied or the database "
+            "refused the data, so re-sending it is not safe. Error: %s",
+            len(rows),
+            e,
+        )
+        return False
+    verbose_db_logger.debug("tool_registry_writer: upserted %d tool(s)", len(rows))
+    return False
 
 
 async def flush_tool_discovery_queue(prisma_client: "PrismaClient", tool_discovery_queue: ToolDiscoveryQueue) -> None:
     """One worker's own rows straight to LiteLLM_ToolTable, the path without the Redis buffer."""
     items: Final = tool_discovery_queue.flush()
-    if not items:
-        return
-    try:
-        await batch_upsert_tools(prisma_client=prisma_client, items=items)
-    except Exception as e:  # noqa: BLE001  # a lost tool row only delays its discovery, the scheduler job must not fail
-        verbose_proxy_logger.debug("flush_tool_discovery_queue error (non-blocking): %s", e)
+    retryable: Final = await batch_upsert_tools(prisma_client=prisma_client, items=items)
+    if retryable:
+        tool_discovery_queue.requeue(retryable)
 
 
 async def commit_tool_discoveries(
@@ -147,8 +176,8 @@ async def commit_tool_discoveries(
 ) -> None:
     """Scheduled alongside update_spend on its own lock, so tool table writes never ride the spend commit.
 
-    With the Redis buffer every worker hands its rows to Redis and the holder of the tool lock writes them all in
-    one statement. Without it each worker writes its own rows."""
+    With the Redis buffer every worker hands its rows to Redis and the holder of the tool lock writes them.
+    Without it each worker writes its own rows."""
     if not use_redis_buffer:
         await flush_tool_discovery_queue(prisma_client=prisma_client, tool_discovery_queue=tool_discovery_queue)
         return
@@ -161,28 +190,25 @@ async def commit_tool_discoveries(
         await pod_lock_manager.release_lock(cronjob_id=TOOL_DISCOVERY_COMMIT_JOB_NAME)
 
 
+def _tool_redis_write_can_requeue(e: Exception) -> bool:
+    return (
+        db_write_never_sent(e)
+        or PrismaDBExceptionHandler.postgres_sqlstate(e) in {"25006", "40001", "40P01"}
+        or PrismaDBExceptionHandler.is_lock_timeout_error(e)
+        or PrismaDBExceptionHandler.is_statement_timeout_error(e)
+    )
+
+
 async def _commit_tool_discoveries_from_redis(
     prisma_client: "PrismaClient", redis_update_buffer: RedisUpdateBuffer
 ) -> None:
-    """Tool lock holder only: drain every worker's tool rows from Redis and write them in one statement."""
+    """Tool lock holder only: drain every worker's tool rows from Redis and write them."""
     items: Final = await redis_update_buffer.get_all_tool_discoveries_from_redis_buffer()
-    if not items:
-        return
-    try:
-        await batch_upsert_tools(prisma_client=prisma_client, items=items)
-    except Exception as e:  # noqa: BLE001  # the rows go back to redis or are dropped, the scheduler job must not fail
-        if db_write_failure_is_requeue_safe(e):
-            await redis_update_buffer.restore_tool_discoveries_to_redis(items)
-            verbose_proxy_logger.error(
-                "Tool discovery - %d tool rows went back to Redis for the next tick. Error: %s", len(items), str(e)
-            )
-            return
-        verbose_proxy_logger.error(
-            "Tool discovery - dropped %d tool rows: the failed statement may have applied or the database "
-            "refused the data, so re-sending it is not safe. Error: %s",
-            len(items),
-            str(e),
-        )
+    retryable: Final = await batch_upsert_tools(
+        prisma_client=prisma_client, items=items, can_requeue=_tool_redis_write_can_requeue
+    )
+    if retryable:
+        await redis_update_buffer.restore_tool_discoveries_to_redis(retryable)
 
 
 _NO_OWNERS: Final[Mapping[str, ToolDiscoveryUser]] = MappingProxyType({})
@@ -218,7 +244,7 @@ async def _key_owners_or_none(
     try:
         return await _key_owners(prisma_client, key_hashes)
     except PrismaError as e:
-        verbose_proxy_logger.error("tool_registry_writer owner lookup error: %s", e)
+        verbose_db_logger.error("tool_registry_writer owner lookup error: %s", e)
         return _NO_OWNERS
 
 
@@ -245,7 +271,7 @@ async def list_tools(
         )
         return list(await _with_owners(prisma_client, tuple(_row_to_model(row) for row in rows)))
     except Exception as e:
-        verbose_proxy_logger.error("tool_registry_writer list_tools error: %s", e)
+        verbose_db_logger.error("tool_registry_writer list_tools error: %s", e)
         return []
 
 
@@ -262,7 +288,7 @@ async def get_tool(
             return None
         return (await _with_owners(prisma_client, (_row_to_model(row),)))[0]
     except Exception as e:
-        verbose_proxy_logger.error("tool_registry_writer get_tool error: %s", e)
+        verbose_db_logger.error("tool_registry_writer get_tool error: %s", e)
         return None
 
 
@@ -308,7 +334,7 @@ async def update_tool_policy(
         )
         return await get_tool(prisma_client, tool_name)
     except Exception as e:
-        verbose_proxy_logger.error("tool_registry_writer update_tool_policy error: %s", e)
+        verbose_db_logger.error("tool_registry_writer update_tool_policy error: %s", e)
         return None
 
 
@@ -333,7 +359,7 @@ async def get_tools_by_names(
             for row in rows
         }
     except Exception as e:
-        verbose_proxy_logger.error("tool_registry_writer get_tools_by_names error: %s", e)
+        verbose_db_logger.error("tool_registry_writer get_tools_by_names error: %s", e)
         return {}
 
 
@@ -386,7 +412,7 @@ async def list_overrides_for_tool(
                 )
         return out
     except Exception as e:
-        verbose_proxy_logger.error("tool_registry_writer list_overrides_for_tool error: %s", e)
+        verbose_db_logger.error("tool_registry_writer list_overrides_for_tool error: %s", e)
         return []
 
 
@@ -433,17 +459,14 @@ class ToolPolicyRegistry:
                     self._blocked_tools_by_op_id[op_id] = list(blocked)
 
             self._initialized = True
-            verbose_proxy_logger.info(
+            verbose_db_logger.info(
                 "ToolPolicyRegistry: synced %d tool policies and %d object permissions from DB",
                 len(self._tool_input_policies),
                 len(self._blocked_tools_by_op_id),
             )
         except Exception as e:
-            verbose_proxy_logger.exception("ToolPolicyRegistry sync_tool_policy_from_db error: %s", e)
+            verbose_db_logger.exception("ToolPolicyRegistry sync_tool_policy_from_db error: %s", e)
             raise
-
-    def get_input_policy(self, tool_name: str) -> str:
-        return self._tool_input_policies.get(tool_name, "untrusted")
 
     def get_output_policy(self, tool_name: str) -> str:
         return self._tool_output_policies.get(tool_name, "untrusted")
@@ -509,7 +532,7 @@ async def add_tool_to_object_permission_blocked(
         )
         return True
     except Exception as e:
-        verbose_proxy_logger.error("tool_registry_writer add_tool_to_object_permission_blocked error: %s", e)
+        verbose_db_logger.error("tool_registry_writer add_tool_to_object_permission_blocked error: %s", e)
         return False
 
 
@@ -536,7 +559,7 @@ async def remove_tool_from_object_permission_blocked(
         )
         return True
     except Exception as e:
-        verbose_proxy_logger.error(
+        verbose_db_logger.error(
             "tool_registry_writer remove_tool_from_object_permission_blocked error: %s",
             e,
         )

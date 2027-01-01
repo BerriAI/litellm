@@ -31,7 +31,7 @@ uv tool run --from datamodel-code-generator==0.66.0 datamodel-codegen \
     --base-class litellm.types.llms.base.LiteLLMBaseModel
 ```
 
-The pin is the same `datamodel-code-generator` version `scripts/generate_trace_types.py` uses. The generator names
+The pin is the same `datamodel-code-generator` version `litellm/scripts/generate_trace_types.py` uses. The generator names
 inline enums by order of appearance (`Status`, `Status1`, `Status2`, ...), so a regeneration can rename them. The
 compliance tests resolve each status enum through its model's `status` field, but
 `tests/unit/interactions/test_background_cost_polling.py` and
@@ -40,6 +40,11 @@ compliance tests resolve each status enum through its model's `status` field, bu
 point at the enum the regenerated `Interaction.status` carries (a compliance test checks their members match). The
 spec has grown a lot since the 2025-12-16 generation (agents, triggers, credentials, environments), so a
 regeneration today is a review-sized change rather than a refresh
+
+The generator emits root types as pydantic's `RootModel`, which builds its schema at import. Swap each one for
+`LiteLLMRootModel` from `litellm.types.llms.base_model` and drop the `RootModel` import, so the schemas stay deferred to
+first use. `tests/integration/sdk/test_deferred_pydantic_build_real_io.py` fails when any root model in the file is
+still built at import
 
 Then add the LiteLLM-specific types at the bottom of the generated file:
 - `InteractionsAPIResponse`

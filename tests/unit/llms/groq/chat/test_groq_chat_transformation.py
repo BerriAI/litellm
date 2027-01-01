@@ -7,7 +7,7 @@ import httpx
 import pytest
 
 import litellm
-from litellm.litellm_core_utils.llm_cost_calc.tool_call_cost_tracking import (
+from litellm.cost.shared.tool_call_cost_tracking import (
     StandardBuiltInToolCostTracking,
 )
 from litellm.llms.custom_httpx.http_handler import HTTPHandler
@@ -24,6 +24,96 @@ WEB_SEARCH_MODELS = (
 )
 
 COMPOUND_MODELS = ("compound", "compound-mini", "groq/compound", "groq/compound-mini")
+
+# Groq answers 400 for each of these at any value on every chat model it serves
+# (checked 2026-12-23 on openai/gpt-oss-120b, openai/gpt-oss-20b, qwen/qwen3.8-27b and allam-2-7b)
+PARAMS_GROQ_REJECTS: Final = (
+    ("prompt_cache_key", "session-abc"),
+    ("prompt_cache_retention", "24h"),
+    ("safety_identifier", "user-1"),
+    ("modalities", ["text"]),
+    ("audio", {"voice": "alloy", "format": "wav"}),
+    ("prediction", {"type": "content", "content": "hi"}),
+    ("top_logprobs", 0),
+)
+# Groq answers 400 for these values but 200 for logprobs=false, logit_bias={}, store=false and n=1 (checked 2026-12-23)
+VALUES_GROQ_REFUSES: Final = (
+    ("logprobs", True),
+    ("logprobs", 1),
+    ("logit_bias", {"1": 1}),
+    ("n", 2),
+    ("n", 2.0),
+    ("store", True),
+)
+
+
+@pytest.mark.parametrize("param, value", PARAMS_GROQ_REJECTS + VALUES_GROQ_REFUSES)
+def test_groq_drops_a_field_it_rejects_with_drop_params(param: str, value: object):
+    optional_params = get_optional_params(
+        model="openai/gpt-oss-120b", custom_llm_provider="groq", drop_params=True, **{param: value}
+    )
+    assert param not in optional_params
+
+
+@pytest.mark.parametrize("param, value", PARAMS_GROQ_REJECTS)
+def test_groq_raises_on_a_field_it_rejects_without_drop_params(param: str, value: object):
+    with pytest.raises(litellm.UnsupportedParamsError):
+        get_optional_params(
+            model="openai/gpt-oss-120b", custom_llm_provider="groq", drop_params=False, **{param: value}
+        )
+
+
+@pytest.mark.parametrize("param, value", VALUES_GROQ_REFUSES)
+def test_groq_still_sends_a_refused_value_without_drop_params(param: str, value: object):
+    optional_params = get_optional_params(
+        model="openai/gpt-oss-120b", custom_llm_provider="groq", drop_params=False, **{param: value}
+    )
+    assert optional_params[param] == value
+
+
+def test_groq_drops_a_refused_value_when_drop_params_is_set_globally(monkeypatch: pytest.MonkeyPatch):
+    monkeypatch.setattr(litellm, "drop_params", True)
+    optional_params = get_optional_params(
+        model="openai/gpt-oss-120b", custom_llm_provider="groq", logprobs=True, n=2
+    )
+    assert "logprobs" not in optional_params
+    assert "n" not in optional_params
+
+
+def test_groq_sends_a_refused_value_the_caller_allows_even_with_drop_params():
+    optional_params = get_optional_params(
+        model="openai/gpt-oss-120b",
+        custom_llm_provider="groq",
+        drop_params=True,
+        logprobs=True,
+        allowed_openai_params=["logprobs"],
+    )
+    assert optional_params["logprobs"] is True
+
+
+def test_groq_drops_a_refused_value_without_restoring_what_the_json_workaround_removed():
+    optional_params = get_optional_params(
+        model="llama-3.3-70b-versatile",
+        custom_llm_provider="groq",
+        drop_params=True,
+        logprobs=True,
+        response_format={
+            "type": "json_schema",
+            "json_schema": {"name": "test", "schema": {"type": "object", "properties": {"name": {"type": "string"}}}},
+        },
+    )
+    assert "logprobs" not in optional_params
+    assert "response_format" not in optional_params
+    assert optional_params["tools"][0]["function"]["name"] == "json_tool_call"
+
+
+# Groq answers 200 for these values (checked 2026-12-23), though it refuses logprobs=true and a non-empty logit_bias
+@pytest.mark.parametrize("param, value", [("store", False), ("logprobs", False), ("logit_bias", {})])
+def test_groq_still_sends_values_it_accepts(param: str, value: object):
+    optional_params = get_optional_params(
+        model="openai/gpt-oss-120b", custom_llm_provider="groq", drop_params=True, **{param: value}
+    )
+    assert optional_params[param] == value
 
 
 class TestGroqWebSearchOptions:
@@ -207,6 +297,13 @@ class TestGroqWebSearchUsageSignal:
         model_response = litellm.ModelResponse()
         GroqChatConfig()._add_web_search_usage(model_response=model_response)
         assert getattr(model_response, "usage", None) is None
+
+
+def test_reply_without_service_tier_is_reported_as_auto():
+    reply_without_tier: Final = {k: v for k, v in _searched_groq_response(None).items() if k != "service_tier"}
+    response: Final = _groq_completion_with_mocked_response(reply_without_tier)
+    assert response.service_tier == "auto"
+    assert response.choices[0].message.content == "Top headline: example"
 
 
 @pytest.mark.parametrize(

@@ -56,7 +56,7 @@ from typing import Final
 from pydantic import Field
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
-from litellm._logging import verbose_proxy_logger
+from litellm._logging import verbose_db_logger
 from litellm.proxy.db.token_auth import (
     DatabaseTokenAuth,
     IAMEndpoint,
@@ -90,7 +90,9 @@ PGBOUNCER_TOKEN_RETRY_SECONDS: Final = 30.0
 PRISMA_TLS_PARAM_KEYS: Final[frozenset[str]] = frozenset(
     {"sslmode", "sslcert", "sslaccept", "sslidentity", "sslpassword", "channel_binding", "gssencmode"}
 )
-POOLED_URL_DROPPED_KEYS: Final[frozenset[str]] = PRISMA_TLS_PARAM_KEYS | frozenset(("options", "pgbouncer"))
+POOLED_URL_DROPPED_KEYS: Final[frozenset[str]] = PRISMA_TLS_PARAM_KEYS | frozenset(
+    ("libpq_sslmode", "options", "pgbouncer")
+)
 PGBOUNCER_SSLMODES: Final[frozenset[str]] = frozenset(
     {"disable", "allow", "prefer", "require", "verify-ca", "verify-full"}
 )
@@ -140,19 +142,27 @@ def _userlist_quote(value: str) -> str:
     return '"' + value.replace('"', '""') + '"'
 
 
-def _option_settings(tokens: Sequence[str]) -> tuple[str, ...] | None:
-    """The ``name=value`` settings in a libpq ``options`` string, or None if it holds anything else.
-
-    Accepts ``-c name=value``, ``-cname=value`` and ``--name=value``; a
-    detached ``-c`` is folded into the token that follows it first.
-    """
-    folded: Final = tuple(
+def fold_libpq_option_tokens(tokens: Sequence[str]) -> tuple[str, ...]:
+    """The tokens of a libpq ``options`` string with each detached ``-c`` folded into the token after it."""
+    return tuple(
         f"-c{tokens[index + 1]}" if token == "-c" and index + 1 < len(tokens) else token
         for index, token in enumerate(tokens)
         if index == 0 or tokens[index - 1] != "-c"
     )
-    settings: Final = tuple(token[2:] for token in folded if token.startswith(("-c", "--")) and "=" in token[2:])
-    return settings if len(settings) == len(folded) else None
+
+
+def libpq_option_setting(token: str) -> str | None:
+    """The ``name=value`` setting a folded ``-cname=value`` or ``--name=value`` token carries, or None."""
+    return token[2:] if token.startswith(("-c", "--")) and "=" in token[2:] else None
+
+
+def libpq_option_settings(tokens: Sequence[str]) -> tuple[str, ...] | None:
+    """The ``name=value`` settings in a libpq ``options`` string, or None if it holds anything else.
+
+    Accepts ``-c name=value``, ``-cname=value`` and ``--name=value``.
+    """
+    settings: Final = tuple(libpq_option_setting(token) for token in fold_libpq_option_tokens(tokens))
+    return None if None in settings else tuple(setting for setting in settings if setting is not None)
 
 
 def _connect_query(options: str) -> str | PgBouncerError:
@@ -163,7 +173,7 @@ def _connect_query(options: str) -> str | PgBouncerError:
     the settings are applied to each new server connection instead. Every
     client shares them, which is what the single ``DATABASE_URL`` gave anyway.
     """
-    settings: Final = _option_settings(tuple(shlex.split(options)))
+    settings: Final = libpq_option_settings(tuple(shlex.split(options)))
     if settings is None:
         return PgBouncerError(f"cannot translate the DATABASE_URL options {options!r} into PgBouncer settings")
     return "; ".join(
@@ -426,14 +436,14 @@ class PgBouncerTokenRefresher:
     def _refresh_and_report(self) -> float:
         outcome: Final = self.refresh()
         if isinstance(outcome, PgBouncerError):
-            verbose_proxy_logger.error(
+            verbose_db_logger.error(
                 "In-container pgbouncer keeps its current %s (%s); retrying in %.0fs.",
                 self._source.auth.label,
                 outcome.reason,
                 self._retry_seconds,
             )
             return self._retry_seconds
-        verbose_proxy_logger.info(
+        verbose_db_logger.info(
             "In-container pgbouncer picked up a fresh %s; the next one is due in %.0fs.",
             self._source.auth.label,
             outcome,
@@ -455,13 +465,13 @@ def _port_open(port: int) -> bool:
 
 
 def _unix_socket_open(path: Path) -> bool:
-    with socket.socket(socket.AF_UNIX) as probe:
-        probe.settimeout(0.5)
-        try:
+    try:
+        with socket.socket(socket.AF_UNIX) as probe:
+            probe.settimeout(0.5)
             probe.connect(str(path))
-        except OSError:
-            return False
-        return True
+            return True
+    except OSError:
+        return False
 
 
 def unix_socket_path(runtime_dir: Path, port: int) -> Path:
@@ -579,7 +589,11 @@ class PgBouncerProcess:
             return PgBouncerError("pgbouncer was stopped before it started")
         if isinstance(process, PgBouncerError):
             return process
-        not_ready: Final = self._wait_ready(process)
+        try:
+            not_ready: Final = self._wait_ready(process)
+        except BaseException:
+            self.stop()
+            raise
         if not_ready is not None:
             self.stop()
             return not_ready
@@ -595,7 +609,7 @@ class PgBouncerProcess:
         status: Final = process.wait()
         if self._stopping.is_set():
             return
-        verbose_proxy_logger.error(
+        verbose_db_logger.error(
             "In-container pgbouncer (pid %s) exited with status %s; restarting in %.1fs.",
             process.pid,
             status,
@@ -611,7 +625,14 @@ class PgBouncerProcess:
         if isinstance(process, PgBouncerError):
             self._retry_restart(process.reason)
             return
-        not_ready: Final = self._wait_ready(process)
+        try:
+            not_ready: Final = self._wait_ready(process)
+        except BaseException as check_error:
+            _end(process)
+            if not isinstance(check_error, Exception):
+                raise
+            self._retry_restart(f"the pgbouncer readiness check raised {check_error!r}")
+            return
         if not_ready is None:
             self._watch(process)
             return
@@ -621,7 +642,7 @@ class PgBouncerProcess:
     def _retry_restart(self, reason: str) -> None:
         if self._stopping.is_set():
             return
-        verbose_proxy_logger.error(
+        verbose_db_logger.error(
             "In-container pgbouncer could not be restarted (%s); retrying in %.1fs.", reason, self.restart_delay_seconds
         )
         threading.Thread(target=self._restart_after_delay, daemon=True, name="litellm-pgbouncer-supervisor").start()
@@ -732,7 +753,7 @@ def start_in_container_pgbouncer(
     register_exit_hook(_only_in_this_process(pooler.stop))
     if refresher is not None:
         register_exit_hook(_only_in_this_process(refresher.stop))
-    verbose_proxy_logger.info(
+    verbose_db_logger.info(
         "In-container pgbouncer (pid %s) listening on %s:%s; capping this pod at %s upstream database connections%s.",
         pooler.pid,
         PGBOUNCER_LISTEN_ADDR,

@@ -1,5 +1,7 @@
 """Langfuse-OTEL preset."""
 
+import os
+from collections.abc import Mapping
 from typing import Final
 
 from litellm.integrations.langfuse.langfuse_otel import (
@@ -14,7 +16,14 @@ from litellm.integrations.otel.presets.utils import (
     credential_gated_exporters,
     ensure_mappers,
 )
-from litellm.types.utils import StandardCallbackDynamicParams
+from litellm.types.integrations.langfuse_otel import LangfuseSpanAttributes
+
+
+def langfuse_environment_attributes(environment: str | None = None) -> Mapping[str, str]:
+    """``langfuse.environment`` for ``environment``, else for ``LANGFUSE_TRACING_ENVIRONMENT``. Langfuse reads it off
+    the resource."""
+    resolved: Final = environment or os.environ.get("LANGFUSE_TRACING_ENVIRONMENT")
+    return {LangfuseSpanAttributes.LANGFUSE_ENVIRONMENT.value: resolved} if resolved else {}
 
 
 def langfuse_preset(
@@ -45,6 +54,7 @@ def langfuse_preset(
                     endpoint=cfg.endpoint,
                     headers=cfg.headers,
                     owner=ExporterOwner.LANGFUSE_OTEL,
+                    resource_attributes=langfuse_environment_attributes(),
                 ),
             ],
             "mapper_names": mappers,
@@ -52,12 +62,12 @@ def langfuse_preset(
     )
 
 
-def langfuse_dynamic_headers(params: StandardCallbackDynamicParams) -> dict[str, str]:
+def langfuse_dynamic_headers(params: Mapping[str, object]) -> dict[str, str]:
     """Per-request Langfuse OTLP headers from team/key dynamic params."""
     public_key: Final = params.get("langfuse_public_key")
     secret_key: Final = params.get("langfuse_secret_key")
     if public_key and secret_key:
         return _V1Langfuse._build_langfuse_otel_headers(
-            _V1Langfuse._get_langfuse_authorization_header(public_key=public_key, secret_key=secret_key)
+            _V1Langfuse._get_langfuse_authorization_header(public_key=str(public_key), secret_key=str(secret_key))
         )
     return {}
