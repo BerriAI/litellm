@@ -603,8 +603,12 @@ def _select_kept_indices_for_budget(
     # Build single-message candidate units (non-span messages).
     scores_to_order: Final = [score for idx, score in enumerate(combined_scores) if idx not in kept_indices]
     some_tie: Final = len(set(scores_to_order)) < len(scores_to_order)
+    has_room: Final = current_tokens < compression_target
     ranks: Final = tuple(
-        zip(combined_scores, tie_break_scores() if tie_break_scores is not None and some_tie else combined_scores)
+        zip(
+            combined_scores,
+            tie_break_scores() if tie_break_scores is not None and some_tie and has_room else combined_scores,
+        )
     )
     candidate_units: Final[list[tuple[tuple[float, float], tuple[int, ...], bool, int | None]]] = []
     for idx in range(len(normalized_messages)):
