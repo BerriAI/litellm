@@ -127,6 +127,31 @@ _SPEND_QUERY: Final = (
 _RUNTIME_TARGET: Final = re.compile(
     r"\A/runtimes/arn:aws:bedrock-agentcore:[a-z0-9-]+:[0-9]{12}:runtime/(?P<runtime>[A-Za-z0-9_-]+)/invocations\Z"
 )
+_RUNTIME_OPERATION: Final = re.compile(
+    r"\A/runtimes/arn:aws:bedrock-agentcore:[a-z0-9-]+:[0-9]{12}:runtime/(?P<runtime>[A-Za-z0-9_-]+)/(?P<operation>[a-z]+)\Z"
+)
+_STOP_SESSION: Final = "stopruntimesession"
+_FAILED_CONTAINER_BODY: Final[dict[str, JsonValue]] = {
+    "message": "Received error (500) from runtime. Please check your CloudWatch logs for more information."
+}
+_BROKEN_SESSIONS: Final = {
+    "recovers": "audit_broken_recovers",
+    "denied": "audit_broken_denied",
+    "stopped_elsewhere": "audit_broken_stopped_elsewhere",
+    "stays_broken": "audit_broken_stays_broken",
+    "bearer": "audit_broken_bearer",
+    "stop_hangs": "audit_broken_stop_hangs",
+    "stop_dropped": "audit_broken_stop_dropped",
+}
+_STOP_HANG_SECONDS: Final = 4.0
+_BROKEN_EXTRAS: Final[Mapping[str, Mapping[str, JsonValue]]] = {"stop_hangs": {"timeout": 1}}
+_STOP_REPLIES: Final = {
+    "audit_broken_denied": (403, "AccessDeniedException", "not authorized to perform: bedrock-agentcore:StopRuntimeSession"),
+    "audit_broken_stopped_elsewhere": (404, "ResourceNotFoundException", "Session not found or has been terminated"),
+}
+_STAYS_BROKEN: Final = frozenset(
+    {"audit_broken_denied", "audit_broken_stays_broken", "audit_broken_stop_hangs", "audit_broken_stop_dropped"}
+)
 _ERROR_STATUS: Final = {"bad_request": 400, "invalid_request": 400, "loading": 503, "inference_error": 500}
 _HTTP_ERRORS: Final = {
     403: "AccessDeniedException",
@@ -196,8 +221,38 @@ def _json_reply(body: Mapping[str, JsonValue], status: int = 200, **headers: str
     return Reply(status=status, body=json.dumps(body).encode(), headers=headers)
 
 
-def _respond(outage: threading.Event, request: Request) -> Reply:
-    runtime: Final = _runtime_of(request) or ""
+def _operation_of(request: Request) -> tuple[str, str] | None:
+    match: Final = _RUNTIME_OPERATION.match(unquote(request.target))
+    return None if match is None else (match["runtime"], match["operation"])
+
+
+def _stop_reply(runtime: str) -> Reply:
+    if runtime == _BROKEN_SESSIONS["stop_hangs"]:
+        return Reply(chunks=(b"{", b"}"), pause_between_chunks=_STOP_HANG_SECONDS)
+    if runtime == _BROKEN_SESSIONS["stop_dropped"]:
+        return Reply(drop_connection=True)
+    if runtime not in _STOP_REPLIES:
+        return _json_reply({})
+    status, error_type, message = _STOP_REPLIES[runtime]
+    return _json_reply({"message": message}, status, **{"x-amzn-errortype": error_type})
+
+
+def _broken_reply(stopped: set[tuple[str, str]], runtime: str, session: str) -> Reply:
+    if runtime in _STAYS_BROKEN or (runtime, session) not in stopped:
+        return _json_reply(_FAILED_CONTAINER_BODY, 424, **{"x-amzn-errortype": "RuntimeClientError"})
+    return _json_reply({"model": _BODY_MODEL, "answers": _ANSWERS, "usage": _USAGE})
+
+
+def _respond(outage: threading.Event, stopped: set[tuple[str, str]], request: Request) -> Reply:
+    runtime, operation = _operation_of(request) or ("", "")
+    session: Final = request.headers.get(_SESSION_HEADER, "")
+    if operation == _STOP_SESSION:
+        stopped.add((runtime, session))
+        return _stop_reply(runtime)
+    if operation != "invocations":
+        return _json_reply({"message": f"unknown target {request.target}"}, 404)
+    if runtime.startswith("audit_broken_"):
+        return _broken_reply(stopped, runtime, session)
     if runtime == "audit_dropped" or (runtime == "audit_outage" and outage.is_set()):
         return Reply(drop_connection=True)
     if runtime.startswith("audit_error_"):
@@ -219,9 +274,11 @@ class _Runtime:
     tunnel: ForwardProxy
     cert: Path
     outage: threading.Event
+    stopped: set[tuple[str, str]]
 
     def reset(self) -> None:
         self.outage.clear()
+        self.stopped.clear()
         self.wire.drain()
         self.tunnel.drain()
 
@@ -260,6 +317,12 @@ def _deployments() -> list[dict[str, JsonValue]]:
         _signed_deployment(_DROPPED, "audit_dropped"),
         _signed_deployment(_OUTAGE, "audit_outage"),
         _deployment(_ENV, **_SIGNING),
+        *(
+            _deployment(f"agentcore-audit-broken-{label}", api_base=_arn(runtime), api_key=_JWT)
+            if label == "bearer"
+            else _signed_deployment(f"agentcore-audit-broken-{label}", runtime, **_BROKEN_EXTRAS.get(label, {}))
+            for label, runtime in _BROKEN_SESSIONS.items()
+        ),
         _deployment(_UNSIGNED, api_base=_arn("audit_unsigned")),
         *(_signed_deployment(f"agentcore-audit-error-{code}", f"audit_error_{code}") for code in _ERROR_STATUS),
         *(_signed_deployment(f"agentcore-audit-status-{status}", f"audit_status_{status}") for status in _HTTP_ERRORS),
@@ -322,9 +385,10 @@ def module_gateway() -> Iterator[Gateway]:
 def runtime(tmp_path_factory: pytest.TempPathFactory) -> Iterator[_Runtime]:
     cert, key = write_self_signed_cert(tmp_path_factory.mktemp("agentcore-cert"), (_host(_US_EAST), _host(_EU_WEST)))
     outage: Final = threading.Event()
-    with wire_server(partial(_respond, outage), tls=server_context(cert, key)) as wire:
+    stopped: Final[set[tuple[str, str]]] = set()
+    with wire_server(partial(_respond, outage, stopped), tls=server_context(cert, key)) as wire:
         with tunnelling_forward_proxy(int(wire.url.rsplit(":", 1)[1])) as tunnel:
-            yield _Runtime(wire, tunnel, cert, outage)
+            yield _Runtime(wire, tunnel, cert, outage, stopped)
 
 
 @pytest.fixture(scope="module")
@@ -580,6 +644,88 @@ def test_a_runtime_http_error_keeps_its_status_and_message(agentcore: Gateway, r
     assert _spend_row(response.headers["x-litellm-call-id"])["status"] == "failure"
 
 
+def _operations(calls: Sequence[Request], runtime: str) -> list[str]:
+    return [operation for name, operation in filter(None, map(_operation_of, calls)) if name == runtime]
+
+
+@pytest.mark.parametrize("route", _ROUTES, ids=[route.path for route in _ROUTES])
+def test_a_broken_runtime_session_is_stopped_once_and_the_call_answers_on_the_fresh_one(
+    agentcore: Gateway, runtime: _Runtime, route: _Route
+) -> None:
+    runtime.reset()
+    name: Final = _BROKEN_SESSIONS["recovers"]
+    model: Final = "agentcore-audit-broken-recovers"
+    _assert_answered(_decide(agentcore, model, route), model, route)
+    calls: Final = runtime.calls()
+    assert _operations(calls, name) == ["invocations", _STOP_SESSION, "invocations"], calls
+    failed, stop, retried = calls
+    assert stop.target == f"/runtimes/{quote(_arn(name), safe='')}/{_STOP_SESSION}", stop.target
+    assert json.loads(stop.body) == {}, stop.body
+    assert {call.headers[_SESSION_HEADER] for call in calls} == {_default_session(name)}, calls
+    assert (retried.target, retried.body) == (failed.target, failed.body)
+    for call in calls:
+        _assert_signed(call)
+    _assert_answered(_decide(agentcore, model, route), model, route)
+    assert _operations(runtime.calls(), name) == ["invocations"]
+
+
+def test_a_broken_session_on_a_bearer_deployment_is_stopped_with_the_same_token(
+    agentcore: Gateway, runtime: _Runtime
+) -> None:
+    runtime.reset()
+    name: Final = _BROKEN_SESSIONS["bearer"]
+    model: Final = "agentcore-audit-broken-bearer"
+    _assert_answered(_decide(agentcore, model), model)
+    calls: Final = runtime.calls()
+    assert _operations(calls, name) == ["invocations", _STOP_SESSION, "invocations"], calls
+    assert {call.headers["authorization"] for call in calls} == {f"Bearer {_JWT}"}, calls
+    assert {call.headers[_SESSION_HEADER] for call in calls} == {_default_session(name)}, calls
+
+
+def test_a_session_another_caller_already_stopped_is_retried_once(agentcore: Gateway, runtime: _Runtime) -> None:
+    runtime.reset()
+    model: Final = "agentcore-audit-broken-stopped_elsewhere"
+    _assert_answered(_decide(agentcore, model), model)
+    assert _operations(runtime.calls(), _BROKEN_SESSIONS["stopped_elsewhere"]) == [
+        "invocations",
+        _STOP_SESSION,
+        "invocations",
+    ]
+
+
+def test_a_denied_stop_keeps_the_runtime_failure_and_sends_no_retry(agentcore: Gateway, runtime: _Runtime) -> None:
+    runtime.reset()
+    response: Final = _decide(agentcore, "agentcore-audit-broken-denied")
+    assert response.status_code == 424, response.text
+    assert "Received error (500) from runtime" in response.text, response.text
+    assert "StopRuntimeSession" not in response.text, response.text
+    assert _operations(runtime.calls(), _BROKEN_SESSIONS["denied"]) == ["invocations", _STOP_SESSION]
+    assert _spend_row(response.headers["x-litellm-call-id"])["status"] == "failure"
+
+
+@pytest.mark.parametrize("label", ["stop_hangs", "stop_dropped"])
+def test_a_stop_that_times_out_or_drops_keeps_the_runtime_failure_and_sends_no_retry(
+    agentcore: Gateway, runtime: _Runtime, label: str
+) -> None:
+    runtime.reset()
+    response: Final = _decide(agentcore, f"agentcore-audit-broken-{label}")
+    assert response.status_code == 424, response.text
+    assert "Received error (500) from runtime" in response.text, response.text
+    assert _operations(runtime.calls(), _BROKEN_SESSIONS[label]) == ["invocations", _STOP_SESSION]
+
+
+def test_a_session_still_broken_after_the_stop_fails_after_one_retry(agentcore: Gateway, runtime: _Runtime) -> None:
+    runtime.reset()
+    response: Final = _decide(agentcore, "agentcore-audit-broken-stays_broken")
+    assert response.status_code == 424, response.text
+    assert "Received error (500) from runtime" in response.text, response.text
+    assert _operations(runtime.calls(), _BROKEN_SESSIONS["stays_broken"]) == [
+        "invocations",
+        _STOP_SESSION,
+        "invocations",
+    ]
+
+
 @pytest.mark.parametrize("label", tuple(_MALFORMED_SESSIONS))
 def test_a_malformed_configured_session_id_fails_only_its_own_deployment(
     agentcore: Gateway, runtime: _Runtime, label: str
@@ -728,6 +874,38 @@ async def test_sdk_sync_and_async_calls_reach_the_runtime_signed(
     (env_key,) = _calls_to(calls, "audit_sdk_env_key")
     assert env_key.headers["authorization"] == f"Bearer {_ENV_JWT}", dict(env_key.headers)
     assert "x-amz-date" not in env_key.headers, dict(env_key.headers)
+
+
+def test_the_sync_sdk_call_stops_a_broken_session_once_and_answers(
+    runtime: _Runtime, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    runtime.reset()
+    for name in _scrubbed():
+        monkeypatch.delenv(name)
+    for name, value in {
+        "HTTPS_PROXY": runtime.tunnel.url,
+        "NO_PROXY": "127.0.0.1,localhost",
+        "SSL_CERT_FILE": str(runtime.cert),
+        **_isolated_aws(tmp_path),
+    }.items():
+        monkeypatch.setenv(name, value)
+    litellm.in_memory_llm_clients_cache.flush_cache()
+    try:
+        response: Final = litellm.decisions(
+            model=_MODEL,
+            state=_STATE,
+            questions=_SDK_QUESTIONS,
+            api_base=_arn("audit_broken_sdk"),
+            aws_access_key_id=_ACCESS_KEY,
+            aws_secret_access_key=_SECRET_KEY,
+        )
+    finally:
+        litellm.in_memory_llm_clients_cache.flush_cache()
+    assert response.model_dump(mode="json") == {"model": _BODY_MODEL, "answers": _ANSWERS, "usage": _USAGE}
+    calls: Final = runtime.calls()
+    assert _operations(calls, "audit_broken_sdk") == ["invocations", _STOP_SESSION, "invocations"], calls
+    for call in calls:
+        _assert_signed(call)
 
 
 def _answering(request: Request) -> Reply:
