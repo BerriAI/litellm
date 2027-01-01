@@ -127,7 +127,8 @@ from litellm.proxy.auth.auth_utils import (
     StoredCredentialNameRejected,
     abbreviate_api_key,
     bearer_credential,
-    carries_aws_credential_or_region,
+    capped_batch_members,
+    carries_pinned_field,
     checks_team_s3_buckets_in_handler,
     enforce_request_key_ip_allowlist,
     fallback_target_model_name,
@@ -152,6 +153,9 @@ from litellm.proxy.auth.auth_utils import (
     request_fallback_model_names,
     request_fields_for_body_check,
     route_in_additonal_public_routes,
+    router_alias_of,
+    router_settings_fallback_model_names,
+    runs_as_comma_batch,
 )
 from litellm.proxy.auth.customer_hierarchy_auth import (
     CustomerBudgetExceededError,
@@ -219,6 +223,7 @@ from litellm.proxy.db.db_lookup_gate import bounded_db_lookup
 from litellm.proxy.db.exception_handler import PrismaDBExceptionHandler
 from litellm.proxy.litellm_pre_call_utils import (
     LiteLLMProxyRequestSetup,
+    caller_alias_target,
     configured_proxy_auth_header,
     pre_call_served_model,
     request_served_model,
@@ -505,11 +510,32 @@ def _handler_served_models(
 _COMPLETION_MODEL_KINDS: Final[frozenset[InferenceModelKind]] = frozenset(("completion", "image_edit"))
 
 
+def _served_batch_model(
+    body_model: object,
+    valid_token: UserAPIKeyAuth,
+    llm_router: litellm.Router | None,
+    dispatch: HandlerDispatch | None,
+    group_alias: object,
+) -> str | None:
+    from litellm.proxy import proxy_server as proxy
+
+    picked: Final = resolve_inference_model(
+        caller_alias_target(body_model, valid_token, llm_router) if isinstance(body_model, str) else body_model,
+        proxy.general_settings_view(),
+        proxy.user_model_view(),
+        dispatch.url_model if dispatch is not None else None,
+        kind=dispatch.kind if dispatch is not None else "completion",
+    )
+    return pre_call_served_model(picked, valid_token, group_alias) if isinstance(picked, str) and picked else None
+
+
 async def body_check_served_models(
     request_data: Mapping[str, object],
     valid_token: UserAPIKeyAuth,
     llm_router: litellm.Router | None,
     dispatch: HandlerDispatch | None = None,
+    *,
+    runs_as_batch: bool,
 ) -> BodyCheckServedModels:
     from litellm.proxy import proxy_server as proxy
 
@@ -530,22 +556,28 @@ async def body_check_served_models(
         else None,
     )
     group_alias: Final = router_settings.get("model_group_alias")
-    served: Final = (
-        request_served_model(name, valid_token, group_alias, llm_router)
-        for name in selected
-        if isinstance(name, str) and name
-    )
+    selected_names: Final = tuple(name for name in selected if isinstance(name, str) and name)
+    served: Final = (request_served_model(name, valid_token, group_alias, llm_router) for name in selected_names)
     served_by_handler: Final = _handler_served_models(dispatch, general_settings, cli_model, valid_token, group_alias)
-    return BodyCheckServedModels(
-        models=tuple(dict.fromkeys((*served, *served_by_handler))),
-        fallback_models=tuple(
+    models: Final = tuple(dict.fromkeys((*served, *served_by_handler)))
+    alias_of: Final = router_alias_of(llm_router)
+    batch_model: Final = _served_batch_model(request_data.get("model"), valid_token, llm_router, dispatch, group_alias)
+    members: Final = (
+        tuple(
             dict.fromkeys(
-                (
-                    *request_fallback_model_names(request_data),
-                    *request_fallback_model_names(MappingProxyType({"router_settings_override": router_settings})),
-                )
+                member for member in capped_batch_members(batch_model, runs_as_batch) if member and member not in models
             )
-        ),
+        )
+        if runs_as_batch and batch_model is not None
+        else ()
+    )
+    key_fallbacks: Final = itertools.chain.from_iterable(
+        router_settings_fallback_model_names(router_settings, names, request_data, alias_of)
+        for names in ((*selected_names, *models), *((member,) for member in members))
+    )
+    return BodyCheckServedModels(
+        models=models,
+        fallback_models=tuple(dict.fromkeys((*request_fallback_model_names(request_data), *key_fallbacks))),
     )
 
 
@@ -3139,14 +3171,20 @@ async def _recheck_request_body_after_key_lookup(
     from litellm.proxy.proxy_server import general_settings_view, llm_router
 
     body: Final = request_fields_for_body_check(request, request_data)
-    carries_aws: Final = carries_aws_credential_or_region(body)
-    if not carries_aws and getattr(request.state, "deferred_model_body_check", False) is not True:
+    carries_pinned: Final = carries_pinned_field(body, route)
+    if not carries_pinned and getattr(request.state, "deferred_model_body_check", False) is not True:
         return
     body_model: Final = request_data.get("model")
     dispatch: Final = handler_dispatch(request)
     served: Final = (
-        await body_check_served_models(request_data, user_api_key_auth_obj, llm_router, dispatch)
-        if carries_aws
+        await body_check_served_models(
+            request_data,
+            user_api_key_auth_obj,
+            llm_router,
+            dispatch,
+            runs_as_batch=runs_as_comma_batch(route, parsed_body_skips_comma_batch(request)),
+        )
+        if carries_pinned
         else None
     )
     is_request_body_safe(

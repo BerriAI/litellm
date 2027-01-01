@@ -15,7 +15,7 @@ from litellm.router_rust.invoke.endpoints import PLANS, EndpointCore
 from litellm.router_rust.invoke.shaping import (
     as_dict,
     update_kwargs_with_deployment,
-    without_caller_aws_fields_the_target_does_not_opt_in,
+    without_caller_pinned_fields_the_target_does_not_opt_in,
 )
 
 _PROMPT_MANAGEMENT_PARAMS: Final = frozenset(
@@ -98,7 +98,7 @@ async def prompt_management_acompletion(
             f"Prompt variables is set but not a dictionary. Got={prompt_variables}, type={type(prompt_variables)}"
         )
     guarded: Final[dict[str, object]] = {  # mutable-ok: the prompt managers take the request kwargs as a dict
-        **without_caller_aws_fields_the_target_does_not_opt_in(kwargs, params)  # pyright: ignore[reportUnknownArgumentType]  # the request kwargs
+        **without_caller_pinned_fields_the_target_does_not_opt_in(kwargs, params)  # pyright: ignore[reportUnknownArgumentType]  # the request kwargs
     }
     rendered_model, rendered_messages, optional_params = logging_obj.get_chat_completion_prompt(  # pyright: ignore[reportUnknownMemberType, reportUnknownVariableType, reportAttributeAccessIssue, reportOptionalMemberAccess]  # the request's Logging object
         model=litellm_model,  # pyright: ignore[reportArgumentType]  # a request value, passed as the Python router passes it
@@ -115,7 +115,7 @@ async def prompt_management_acompletion(
     target_list: Final = core.group_deployments(model_name=str(rendered_model))  # pyright: ignore[reportUnknownArgumentType]  # the core's host registry
     calls_directly: Final = target_list is None or len(target_list) == 0
     caller_kwargs: Final = (
-        without_caller_aws_fields_the_target_does_not_opt_in(
+        without_caller_pinned_fields_the_target_does_not_opt_in(
             cache_kwargs, {**params, "model": rendered_model if isinstance(rendered_model, str) else None}
         )
         if calls_directly

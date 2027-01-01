@@ -3,7 +3,7 @@ import json
 import os
 import re
 import sys
-from collections.abc import Callable, Collection, Generator, Iterator, Mapping, Sequence
+from collections.abc import Callable, Collection, Generator, Iterable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass
 from functools import cache, lru_cache, partial
@@ -770,7 +770,9 @@ _TRANSCRIPTION_SESSION_ROUTES: Final[frozenset[str]] = frozenset(
 _TRANSCRIPTION_SESSION_FIELDS: Final[frozenset[str]] = frozenset(("client_secret",))
 _TOKEN_INTROSPECTION_ROUTE: Final = "/introspect"
 _RAG_INGEST_ROUTES: Final[frozenset[str]] = frozenset(("/v1/rag/ingest", "/rag/ingest"))
-_AWS_CREDENTIAL_AND_REGION_FIELDS: Final = frozenset(AWS_CREDENTIAL_AND_REGION_PARAMS)
+_ORDERED_VERTEX_TARGET_PARAMS: Final[tuple[str, ...]] = tuple(sorted(VERTEX_TARGET_PARAMS))
+_PINNED_PARAMS: Final[tuple[str, ...]] = (*AWS_CREDENTIAL_AND_REGION_PARAMS, *_ORDERED_VERTEX_TARGET_PARAMS)
+_PINNED_FIELDS: Final = frozenset(_PINNED_PARAMS)
 _RAG_INGEST_VECTOR_STORE_FIELDS: Final[frozenset[str]] = frozenset(("aws_region_name",))
 STORED_CREDENTIAL_PARAM: Final = "litellm_credential_name"
 _BANNED_PARAMS_ALLOWED_IN_METADATA: Final[frozenset[str]] = VERTEX_TARGET_PARAMS | frozenset(
@@ -1059,7 +1061,7 @@ def parsed_body_skips_comma_batch(request: Request) -> bool:
     return body is not None and body_skips_comma_batch(get_request_route(request), body)
 
 
-def _batch_members(models: tuple[str, ...], runs_as_batch: bool) -> tuple[str, ...]:
+def batch_members(models: tuple[str, ...], runs_as_batch: bool) -> tuple[str, ...]:
     if not runs_as_batch:
         return models
     return tuple(
@@ -1067,6 +1069,20 @@ def _batch_members(models: tuple[str, ...], runs_as_batch: bool) -> tuple[str, .
             tuple(member.strip() for member in model.split(",")) if "," in model else (model,) for model in models
         )
     )
+
+
+def _too_many_opt_in_models() -> ValueError:
+    return ValueError(
+        f"Rejected Request: the request names more than {_MAX_OPT_IN_FALLBACK_MODELS} fallback models, "
+        "too many to check against configurable_clientside_auth_params."
+    )
+
+
+def capped_batch_members(model: str, runs_as_batch: bool) -> tuple[str, ...]:
+    members: Final = batch_members((model,), runs_as_batch)
+    if len(frozenset(members[1:])) > _MAX_OPT_IN_FALLBACK_MODELS:
+        raise _too_many_opt_in_models()
+    return members
 
 
 @dataclass(frozen=True, slots=True)
@@ -1130,19 +1146,22 @@ def _resolve_opt_in_groups(
     aws_fields_reach_provider: bool = True,
     runs_as_batch: bool = True,
 ) -> _OptInGroups:
-    requested: Final = (*_batch_members(models, runs_as_batch), *fallback_models)
+    requested: Final = (*batch_members(models, runs_as_batch), *fallback_models)
     if len(frozenset(requested[1:])) > _MAX_OPT_IN_FALLBACK_MODELS:
-        raise ValueError(
-            f"Rejected Request: the request names more than {_MAX_OPT_IN_FALLBACK_MODELS} fallback models, "
-            "too many to check against configurable_clientside_auth_params."
-        )
+        raise _too_many_opt_in_models()
     every: Final = _distinct_opt_in_groups(_opt_in_model_groups(requested, llm_router, team_id), llm_router, team_id)
     served: Final = (
         every
         if served_models is None
         else _distinct_opt_in_groups(
             _opt_in_model_groups(
-                (*_batch_members(served_models, runs_as_batch), *served_fallback_models) or ("",), llm_router, team_id
+                (
+                    *chain.from_iterable(capped_batch_members(model, runs_as_batch) for model in served_models),
+                    *served_fallback_models,
+                )
+                or ("",),
+                llm_router,
+                team_id,
             ),
             llm_router,
             team_id,
@@ -1151,7 +1170,9 @@ def _resolve_opt_in_groups(
     return _OptInGroups(
         every=every,
         vertex_target=tuple(
-            group for group in every if _model_group_reads(_VERTEX_TARGET_READING_PROVIDERS, group, llm_router, team_id)
+            group
+            for group in dict.fromkeys((*every, *served))
+            if _model_group_reads(_VERTEX_TARGET_READING_PROVIDERS, group, llm_router, team_id)
         ),
         aws=tuple(group for group in served if _model_group_reads_aws(group, llm_router, team_id, unresolved))
         if aws_fields_reach_provider
@@ -1361,9 +1382,13 @@ def _iter_fallback_field_values(request_body: Mapping[str, object]) -> Iterator[
                 yield source.get(field)
 
 
-def _iter_fallback_targets(value: object, depth: int) -> Iterator[str | Mapping[str, object]]:
+def _iter_fallback_targets(
+    value: object, depth: int, *, reject_too_deep: bool = True
+) -> Iterator[str | Mapping[str, object]]:
     if depth > 2 * litellm.ROUTER_MAX_FALLBACKS:
-        raise ValueError("Rejected Request: fallback nesting exceeds the allowed validation depth.")
+        if reject_too_deep:
+            raise ValueError("Rejected Request: fallback nesting exceeds the allowed validation depth.")
+        return
     if not isinstance(value, list):
         return
     for item in value:
@@ -1375,10 +1400,10 @@ def _iter_fallback_targets(value: object, depth: int) -> Iterator[str | Mapping[
                 yield item
             if isinstance(item.get("model"), str):
                 for field in _FALLBACK_FIELDS:
-                    yield from _iter_fallback_targets(item.get(field), depth + 1)
+                    yield from _iter_fallback_targets(item.get(field), depth + 1, reject_too_deep=reject_too_deep)
             else:
                 for target_list in values:
-                    yield from _iter_fallback_targets(target_list, depth + 1)
+                    yield from _iter_fallback_targets(target_list, depth + 1, reject_too_deep=reject_too_deep)
 
 
 def _reject_client_chosen_federation(litellm_params: Mapping[str, object], *, manages_deployments: bool) -> None:
@@ -1466,6 +1491,73 @@ def router_fallback_model_names(
 
 def model_name_holds_a_newline(name: object) -> bool:
     return isinstance(name, str) and "\n" in name
+
+
+@dataclass(frozen=True, slots=True)
+class _RouterSettingsFallbacks:
+    router_settings: Mapping[str, object]
+    fields: tuple[str, ...]
+    alias_of: Callable[[str], str | None]
+    requested: tuple[str, ...]
+
+
+def _with_aliases(names: Iterable[str], alias_of: Callable[[str], str | None]) -> tuple[str, ...]:
+    pairs: Final = chain.from_iterable((name, alias_of(name)) for name in names)
+    return tuple(dict.fromkeys(name for name in pairs if name is not None))
+
+
+def _router_settings_fallback_targets(fallbacks: _RouterSettingsFallbacks, model: str) -> Iterator[str]:
+    from litellm.router_api import fallback_targets
+
+    lookup: Final = _with_aliases((model, *fallbacks.requested), fallbacks.alias_of)
+    targets: Final = chain.from_iterable(
+        fallback_targets(fallbacks.router_settings.get(field), lookup) for field in fallbacks.fields
+    )
+    nested: Final = chain.from_iterable(
+        _iter_fallback_targets([target], 0, reject_too_deep=False) for target in targets
+    )
+    return (name for target in nested if (name := fallback_target_model_name(target)) is not None)
+
+
+def _router_settings_fallback_hop(
+    frontier_and_reached: tuple[frozenset[str], frozenset[str]], fallbacks: _RouterSettingsFallbacks
+) -> tuple[frozenset[str], frozenset[str]]:
+    frontier, reached = frontier_and_reached
+    next_hop: Final = (
+        frozenset(chain.from_iterable(_router_settings_fallback_targets(fallbacks, model) for model in frontier))
+        - reached
+    )
+    return next_hop, reached | next_hop
+
+
+def router_alias_of(llm_router: Router | None) -> Callable[[str], str | None]:
+    if llm_router is None:
+        return lambda _name: None
+    return partial(llm_router.registry().resolve, kind="alias")
+
+
+def router_settings_fallback_model_names(
+    router_settings: Mapping[str, object],
+    models: tuple[str, ...],
+    request_body: Mapping[str, object],
+    alias_of: Callable[[str], str | None],
+) -> tuple[str, ...]:
+    """The groups key or team router_settings fallbacks send `models` to, matched the way the router matches them:
+    each hop's chain is looked up under the hop, its config alias, and the requested models.
+
+    A fallback field the request sets itself, top level or in user_config, replaces the key's for that request.
+    """
+    user_config: Final = as_str_mapping(request_body.get("user_config")) or MappingProxyType({})
+    fallbacks: Final = _RouterSettingsFallbacks(
+        router_settings=router_settings,
+        fields=tuple(field for field in _FALLBACK_FIELDS if field not in request_body and field not in user_config),
+        alias_of=alias_of,
+        requested=models,
+    )
+    start: Final = frozenset(models)
+    hops: Final = accumulate(repeat(fallbacks), _router_settings_fallback_hop, initial=(start, start))
+    _, reached = next(hop for hop in hops if not hop[0])
+    return tuple(sorted(reached - start))
 
 
 def request_fallback_model_names(request_body: Mapping[str, object]) -> tuple[str, ...]:
@@ -1871,12 +1963,13 @@ def _mappings_in(value: object) -> tuple[Mapping[str, object], ...]:
     return tuple(mapping for entry in entries if (mapping := _coerce_metadata_to_dict(entry)) is not None)
 
 
-def carries_aws_credential_or_region(request_body: Mapping[str, object]) -> bool:
+def carries_pinned_field(request_body: Mapping[str, object], route: str | None = None) -> bool:
+    root: Final = _without_route_named_vertex_target(request_body, route)
     fallback_targets: Final = tuple(
-        target for target in iter_request_fallback_targets(request_body) if isinstance(target, Mapping)
+        target for target in iter_request_fallback_targets(root) if isinstance(target, Mapping)
     )
-    bodies: Final = (request_body, *_nested_configs(request_body), *fallback_targets)
-    return any(not _AWS_CREDENTIAL_AND_REGION_FIELDS.isdisjoint(body) for body in bodies)
+    bodies: Final = (root, *_nested_configs(root), *fallback_targets)
+    return any(not _PINNED_FIELDS.isdisjoint(body) for body in bodies)
 
 
 def _iter_carried_aws_fields(request_body: Mapping[str, object]) -> Iterator[tuple[str, object]]:
@@ -1929,36 +2022,76 @@ def _deployment_opt_ins(deployment_params: Mapping[str, object]) -> _ClientsideA
         return None
 
 
-def _unopted_aws_fields(body: Mapping[str, object], opt_ins: CONFIGURABLE_CLIENTSIDE_AUTH_PARAMS) -> frozenset[str]:
-    return frozenset(
-        param
-        for param in AWS_CREDENTIAL_AND_REGION_PARAMS
-        if param in body and not _is_param_allowed(param, body[param], opt_ins)
+def _pinned_params_read_by(provider: str | None) -> tuple[str, ...]:
+    reads_aws: Final = provider is None or provider in _AWS_CREDENTIAL_READING_OR_FORWARDING_PROVIDERS
+    reads_vertex: Final = provider is None or provider in _VERTEX_TARGET_READING_PROVIDERS
+    return (
+        *(AWS_CREDENTIAL_AND_REGION_PARAMS if reads_aws else ()),
+        *(_ORDERED_VERTEX_TARGET_PARAMS if reads_vertex else ()),
     )
 
 
-def _iter_aws_field_paths(request_body: Mapping[str, object]) -> Iterator[str]:
-    yield from (param for param in AWS_CREDENTIAL_AND_REGION_PARAMS if param in request_body)
+def _unopted_fields(
+    body: Mapping[str, object], params: tuple[str, ...], opt_ins: CONFIGURABLE_CLIENTSIDE_AUTH_PARAMS
+) -> frozenset[str]:
+    return frozenset(param for param in params if param in body and not _is_param_allowed(param, body[param], opt_ins))
+
+
+_FALLBACK_TARGET_PATH_PREFIX: Final = "fallback_target."
+
+
+def _iter_pinned_field_paths(request_body: Mapping[str, object]) -> Iterator[str]:
+    yield from (param for param in _PINNED_PARAMS if param in request_body)
     for key in _NESTED_CONFIG_KEYS:
         nested = _coerce_metadata_to_dict(request_body.get(key))
         if nested is not None:
-            yield from (f"{key}.{param}" for param in AWS_CREDENTIAL_AND_REGION_PARAMS if param in nested)
+            yield from (f"{key}.{param}" for param in _PINNED_PARAMS if param in nested)
 
 
-def caller_aws_field_paths(request_body: Mapping[str, object]) -> tuple[str, ...]:
-    return tuple(_iter_aws_field_paths(request_body))
+def _caller_fallback_target_bodies(request_body: Mapping[str, object]) -> Iterator[Mapping[str, object]]:
+    user_config: Final = _coerce_metadata_to_dict(request_body.get("user_config"))
+    user_config_values: Final = () if user_config is None else map(user_config.get, _USER_CONFIG_FALLBACK_FIELDS)
+    values: Final = chain(_iter_fallback_field_values(request_body), user_config_values)
+    targets: Final = chain.from_iterable(_iter_fallback_targets(value, 0, reject_too_deep=False) for value in values)
+    return (target for target in targets if isinstance(target, Mapping))
+
+
+def caller_pinned_field_paths(request_body: Mapping[str, object], route: str | None) -> tuple[str, ...]:
+    root: Final = _without_route_named_vertex_target(request_body, route)
+    target_paths: Final = chain.from_iterable(map(_iter_pinned_field_paths, _caller_fallback_target_bodies(root)))
+    return tuple(
+        dict.fromkeys(
+            chain(_iter_pinned_field_paths(root), (f"{_FALLBACK_TARGET_PATH_PREFIX}{path}" for path in target_paths))
+        )
+    )
+
+
+def caller_fallback_target_field_paths(caller_paths: frozenset[str] | None) -> frozenset[str] | None:
+    if caller_paths is None:
+        return None
+    return frozenset(
+        path.removeprefix(_FALLBACK_TARGET_PATH_PREFIX)
+        for path in caller_paths
+        if path.startswith(_FALLBACK_TARGET_PATH_PREFIX)
+    )
 
 
 def _caller_sent(path: str, caller_paths: frozenset[str] | None) -> bool:
     return caller_paths is None or path in caller_paths
 
 
-def _nested_without_unopted_aws_fields(
-    key: str, value: object, opt_ins: CONFIGURABLE_CLIENTSIDE_AUTH_PARAMS, caller_paths: frozenset[str] | None
+def _nested_without_unopted_pinned_fields(
+    key: str,
+    value: object,
+    params: tuple[str, ...],
+    opt_ins: CONFIGURABLE_CLIENTSIDE_AUTH_PARAMS,
+    caller_paths: frozenset[str] | None,
 ) -> Mapping[str, object] | None:
     body: Final = _coerce_metadata_to_dict(value)
     unopted: Final = (
-        frozenset(param for param in _unopted_aws_fields(body, opt_ins) if _caller_sent(f"{key}.{param}", caller_paths))
+        frozenset(
+            param for param in _unopted_fields(body, params, opt_ins) if _caller_sent(f"{key}.{param}", caller_paths)
+        )
         if body is not None
         else frozenset[str]()
     )
@@ -1967,28 +2100,27 @@ def _nested_without_unopted_aws_fields(
     return MappingProxyType({name: item for name, item in body.items() if name not in unopted})
 
 
-def without_unopted_aws_fields(
+def without_unopted_pinned_fields(
     request: Mapping[str, object],
     deployment_params: Mapping[str, object],
     general_settings: Mapping[str, object],
     caller_paths: frozenset[str] | None,
 ) -> Mapping[str, object]:
-    provider: Final = _deployment_provider(deployment_params)
-    if general_settings.get("allow_client_side_credentials") is True or (
-        provider is not None and provider not in _AWS_CREDENTIAL_READING_OR_FORWARDING_PROVIDERS
-    ):
+    params: Final = _pinned_params_read_by(_deployment_provider(deployment_params))
+    if general_settings.get("allow_client_side_credentials") is True or not params:
         return request
     declared: Final = _deployment_opt_ins(deployment_params)
     opt_ins: Final = (
         [*(declared or ()), "aws_region_name"] if _leaves_aws_region_to_caller(deployment_params) else declared
     )
     unopted: Final = frozenset(
-        param for param in _unopted_aws_fields(request, opt_ins) if _caller_sent(param, caller_paths)
+        param for param in _unopted_fields(request, params, opt_ins) if _caller_sent(param, caller_paths)
     )
     nested: Final = {
         key: stripped
         for key in _NESTED_CONFIG_KEYS
-        if (stripped := _nested_without_unopted_aws_fields(key, request.get(key), opt_ins, caller_paths)) is not None
+        if (stripped := _nested_without_unopted_pinned_fields(key, request.get(key), params, opt_ins, caller_paths))
+        is not None
     }
     if not unopted and not nested:
         return request

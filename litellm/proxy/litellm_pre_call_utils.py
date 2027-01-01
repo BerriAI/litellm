@@ -134,7 +134,7 @@ from litellm.proxy._types import (
     UserAPIKeyAuth,
 )
 from litellm.proxy.auth.auth_utils import (
-    caller_aws_field_paths,
+    caller_pinned_field_paths,
     coerce_user_id_to_str,
     get_request_route,
     get_request_route_template,
@@ -4340,8 +4340,8 @@ async def add_litellm_data_to_request(
     used_client_oauth_token: Final = add_provider_specific_headers_to_request(data=data, headers=_headers)
     caller_fields: Final = caller_credential_fields(_REQUEST_FIELDS.validate_python(data))
     data["proxy_server_request"]["caller_credential_fields"] = caller_fields  # rebind-ok: data is an out-param
-    data["proxy_server_request"]["caller_aws_fields"] = caller_aws_field_paths(  # rebind-ok: data is an out-param
-        _REQUEST_FIELDS.validate_python(data)
+    data["proxy_server_request"]["caller_pinned_fields"] = caller_pinned_field_paths(  # rebind-ok: data is an out-param
+        _REQUEST_FIELDS.validate_python(data), get_request_route(request)
     )
 
     ## Cache Controls

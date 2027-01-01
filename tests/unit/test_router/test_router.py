@@ -17916,7 +17916,7 @@ class TestRouterEmbeddingIntegration:
             api_base="https://embedding.example/v1",
             api_key="store-key",
             metadata={"configured": True, "user_api_key_team_id": "team-a"},
-            proxy_server_request={"caller_aws_fields": ()},
+            proxy_server_request={"caller_pinned_fields": ()},
         )
 
         alias_executor = RouterVectorStoreEmbeddingExecutor(

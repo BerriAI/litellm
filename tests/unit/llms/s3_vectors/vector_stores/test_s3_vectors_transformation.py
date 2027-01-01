@@ -169,7 +169,7 @@ class TestS3VectorsVectorStoreConfig:
             model="team-embeddings",
             input=["test query"],
             metadata=request_metadata,
-            proxy_server_request={"caller_aws_fields": ()},
+            proxy_server_request={"caller_pinned_fields": ()},
         )
         assert request_body["queryVector"]["float32"] == QUERY_VECTOR
 

@@ -3685,6 +3685,32 @@ async def test_deferred_body_check_uses_only_the_authenticated_teams_deployments
         ({"aliases": {"key-alias": "pinned-bedrock"}}, "key-alias", {}, False),
         ({}, "no-aws", {"completion_model": "pinned-bedrock"}, False),
         ({}, "unserved-group", {}, False),
+        ({"router_settings": {"fallbacks": [{"no-aws": ["pinned-bedrock"]}]}}, "no-aws-backup,no-aws", {}, False),
+        ({"aliases": {"no-aws": "pinned-bedrock"}}, "no-aws-backup,no-aws", {}, True),
+        (
+            {
+                "aliases": {"key-alias": "no-aws-backup,no-aws"},
+                "router_settings": {"fallbacks": [{"no-aws": ["pinned-bedrock"]}]},
+            },
+            "key-alias",
+            {},
+            False,
+        ),
+        (
+            {"router_settings": {"fallbacks": [{"no-aws": ["pinned-bedrock"]}]}},
+            "no-aws-backup,no-aws",
+            {"completion_model": "no-aws-backup"},
+            True,
+        ),
+        (
+            {
+                "team_model_aliases": {"no-aws-backup": "no-aws-backup,no-aws"},
+                "router_settings": {"fallbacks": [{"no-aws": ["pinned-bedrock"]}]},
+            },
+            "no-aws-backup",
+            {"completion_model": "no-aws-backup"},
+            True,
+        ),
     ],
     ids=[
         "plain_group",
@@ -3697,6 +3723,11 @@ async def test_deferred_body_check_uses_only_the_authenticated_teams_deployments
         "key_alias_to_bedrock",
         "completion_model_bedrock",
         "unserved_model",
+        "comma_batch_member_s_router_settings_fallback_to_bedrock",
+        "key_alias_never_renames_a_comma_batch_member",
+        "key_alias_to_a_comma_batch_whose_member_falls_back_to_bedrock",
+        "completion_model_is_served_in_place_of_a_comma_batch",
+        "team_alias_never_renames_the_completion_model",
     ],
 )
 async def test_body_aws_fields_are_checked_against_every_model_the_key_can_be_served_by(
@@ -3759,6 +3790,62 @@ async def test_body_aws_fields_are_checked_against_every_model_the_key_can_be_se
         await user_api_key_auth(request=request, api_key="Bearer <API_KEY>")
     assert int(rejection.value.code) == 401
     assert field in str(rejection.value)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("field", ["vertex_project", "aws_region_name"])
+@pytest.mark.parametrize(
+    "general_settings, member_count, is_allowed",
+    [({}, 101, True), ({}, 102, False), ({"completion_model": "model-0"}, 102, False)],
+    ids=["at_the_cap", "over_the_cap", "over_the_cap_beside_a_completion_model"],
+)
+async def test_a_key_alias_s_batch_members_count_toward_the_opt_in_model_cap(
+    monkeypatch: pytest.MonkeyPatch,
+    field: str,
+    general_settings: Mapping[str, object],
+    member_count: int,
+    is_allowed: bool,
+) -> None:
+    from litellm.proxy.utils import ProxyLogging
+
+    batch: Final = ",".join(f"model-{index}" for index in range(member_count))
+
+    async def authenticate(request: Request, api_key: str) -> UserAPIKeyAuth:
+        return UserAPIKeyAuth(api_key=api_key, user_role=LitellmUserRoles.INTERNAL_USER, aliases={"key-alias": batch})
+
+    key_cache: Final = UserApiKeyCache()
+    attributes: Final = {
+        **_proxy_attrs_for_centralized_checks(user_custom_auth=authenticate),
+        "general_settings": general_settings,
+        "llm_router": litellm.Router(
+            model_list=[{"model_name": "*", "litellm_params": {"model": "openai/*", "api_key": "configured"}}]
+        ),
+        "llm_model_list": None,
+        "user_api_key_cache": key_cache,
+        "proxy_logging_obj": ProxyLogging(user_api_key_cache=key_cache),
+    }
+    for name, attribute in attributes.items():
+        monkeypatch.setattr(litellm.proxy.proxy_server, name, attribute)
+    route: Final = "/v1/chat/completions"
+    request: Final = Request(
+        {"type": "http", "method": "POST", "path": route, "headers": [], "route": SimpleNamespace(path=route)},
+        receive=AsyncMock(
+            return_value={
+                "type": "http.request",
+                "more_body": False,
+                "body": json.dumps(
+                    {"model": "key-alias", "messages": [{"role": "user", "content": "hi"}], field: "caller-chosen"}
+                ).encode(),
+            }
+        ),
+    )
+    if is_allowed:
+        assert (await user_api_key_auth(request=request, api_key="Bearer <API_KEY>")).api_key is not None
+        return
+    with pytest.raises(ProxyException) as rejection:
+        await user_api_key_auth(request=request, api_key="Bearer <API_KEY>")
+    assert int(rejection.value.code) == 401
+    assert "more than 100 fallback models" in str(rejection.value)
 
 
 @pytest.mark.asyncio
@@ -14174,3 +14261,151 @@ async def test_only_a_proxy_admin_may_name_a_stored_credential_in_a_request_body
         await user_api_key_auth(request=request, api_key="Bearer external-token")
     assert int(rejection.value.code) == 401
     assert "litellm_credential_name is not allowed in request body" in str(rejection.value)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("field", ["vertex_project", "vertex_location"])
+@pytest.mark.parametrize(
+    "key_fields, body_model, body_fallbacks, is_allowed",
+    [
+        ({}, "no-vertex", None, True),
+        ({"router_settings": {"fallbacks": [{"no-vertex": ["no-vertex-backup"]}]}}, "no-vertex", None, True),
+        ({"router_settings": {"fallbacks": [{"no-vertex": ["pinned-vertex"]}]}}, "no-vertex", None, False),
+        ({"router_settings": {"model_group_alias": {"no-vertex": "pinned-vertex"}}}, "no-vertex", None, False),
+        ({"router_settings": {"fallbacks": [{"no-vertex": ["opted-in-vertex"]}]}}, "no-vertex", None, True),
+        ({"router_settings": {"fallbacks": [{"no-vertex": ["pinned-vertex"]}]}}, "opted-in-vertex", None, True),
+        ({"router_settings": {"fallbacks": [{"*": ["pinned-vertex"]}]}}, "opted-in-vertex", None, False),
+        (
+            {"router_settings": {"fallbacks": [{"no-vertex": ["pinned-vertex"]}]}},
+            "no-vertex",
+            ["no-vertex-backup"],
+            True,
+        ),
+        ({}, "smart-router", None, True),
+        (
+            {"router_settings": {"fallbacks": [{"no-vertex": ["cheap"]}, {"no-vertex-backup": ["pinned-vertex"]}]}},
+            "no-vertex",
+            None,
+            False,
+        ),
+        (
+            {"router_settings": {"fallbacks": [{"no-vertex": ["pinned-vertex"]}]}},
+            "no-vertex-backup, no-vertex",
+            None,
+            False,
+        ),
+        (
+            {"router_settings": {"model_group_alias": {"no-vertex": "pinned-vertex"}}},
+            "no-vertex-backup, no-vertex",
+            None,
+            True,
+        ),
+        (
+            {"router_settings": {"fallbacks": [{"no-vertex": ["no-vertex-backup"]}]}},
+            "no-vertex-backup, no-vertex",
+            None,
+            True,
+        ),
+        (
+            {
+                "aliases": {"no-vertex,no-vertex-backup": "no-vertex-backup"},
+                "router_settings": {"fallbacks": [{"no-vertex": ["pinned-vertex"]}]},
+            },
+            "no-vertex,no-vertex-backup",
+            None,
+            True,
+        ),
+    ],
+    ids=[
+        "plain_group",
+        "router_settings_fallback_to_plain_group",
+        "router_settings_fallback_to_pinned_vertex",
+        "router_settings_alias_to_pinned_vertex",
+        "router_settings_fallback_to_opted_in_vertex",
+        "another_models_router_settings_fallback_to_pinned_vertex",
+        "router_settings_generic_fallback_to_pinned_vertex",
+        "request_fallbacks_replace_the_router_settings_fallback",
+        "strategy_router_leaves_the_field_to_its_tiers",
+        "router_settings_fallback_chain_through_a_config_alias",
+        "comma_batch_member_s_router_settings_fallback_to_pinned_vertex",
+        "router_settings_alias_never_renames_a_comma_batch_member",
+        "comma_batch_with_router_settings_fallback_to_plain_group",
+        "key_alias_from_a_comma_name_to_one_group_runs_no_batch",
+    ],
+)
+async def test_body_vertex_fields_are_checked_against_every_model_the_key_can_be_served_by(
+    monkeypatch: pytest.MonkeyPatch,
+    field: str,
+    key_fields: Mapping[str, object],
+    body_model: str,
+    body_fallbacks: list[str] | None,
+    is_allowed: bool,
+) -> None:
+    from litellm.proxy.utils import ProxyLogging
+
+    async def authenticate(request: Request, api_key: str) -> UserAPIKeyAuth:
+        return UserAPIKeyAuth(api_key=api_key, user_role=LitellmUserRoles.INTERNAL_USER, **key_fields)
+
+    vertex_params: Final = {
+        "model": "vertex_ai/gemini-4-neon",
+        "vertex_project": "admin-project",
+        "vertex_location": "us-central1",
+    }
+    key_cache: Final = UserApiKeyCache()
+    attributes: Final = {
+        **_proxy_attrs_for_centralized_checks(user_custom_auth=authenticate),
+        "general_settings": {},
+        "llm_router": litellm.Router(
+            model_list=[
+                {"model_name": "no-vertex", "litellm_params": {"model": "openai/gpt-5.6", "api_key": "configured"}},
+                {
+                    "model_name": "no-vertex-backup",
+                    "litellm_params": {"model": "openai/gpt-5.6", "api_key": "configured"},
+                },
+                {"model_name": "pinned-vertex", "litellm_params": vertex_params},
+                {
+                    "model_name": "opted-in-vertex",
+                    "litellm_params": {**vertex_params, "configurable_clientside_auth_params": [field]},
+                },
+                {
+                    "model_name": "smart-router",
+                    "litellm_params": {
+                        "model": "auto_router/complexity_router/smart-router",
+                        "complexity_router_default_model": "pinned-vertex",
+                        "complexity_router_config": {"tiers": {"SIMPLE": "pinned-vertex"}},
+                    },
+                },
+            ],
+            model_group_alias={"cheap": "no-vertex-backup"},
+        ),
+        "llm_model_list": None,
+        "user_api_key_cache": key_cache,
+        "proxy_logging_obj": ProxyLogging(user_api_key_cache=key_cache),
+    }
+    for name, attribute in attributes.items():
+        monkeypatch.setattr(litellm.proxy.proxy_server, name, attribute)
+    route: Final = "/v1/chat/completions"
+    request: Final = Request(
+        {"type": "http", "method": "POST", "path": route, "headers": [], "route": SimpleNamespace(path=route)},
+        receive=AsyncMock(
+            return_value={
+                "type": "http.request",
+                "more_body": False,
+                "body": json.dumps(
+                    {
+                        "model": body_model,
+                        "messages": [{"role": "user", "content": "hi"}],
+                        field: "caller-chosen",
+                        **({} if body_fallbacks is None else {"fallbacks": body_fallbacks}),
+                    }
+                ).encode(),
+            }
+        ),
+    )
+    if is_allowed:
+        assert (await user_api_key_auth(request=request, api_key="Bearer <API_KEY>")).api_key is not None
+        return
+    with pytest.raises(ProxyException) as rejection:
+        await user_api_key_auth(request=request, api_key="Bearer <API_KEY>")
+    assert int(rejection.value.code) == 401
+    assert field in str(rejection.value)

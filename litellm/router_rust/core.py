@@ -162,6 +162,7 @@ from litellm.router_rust.invoke.shaping import (
     non_stream_timeout,
     serves_caller_credentials,
     sole_provider,
+    without_caller_target_fields_the_deployment_does_not_opt_in,
 )
 from litellm.router_rust.invoke.slots import enter_deployment_slot, max_parallel_requests_limit
 from litellm.router_rust.invoke.streaming import (
@@ -5626,7 +5627,7 @@ class _Driver:
             }
         target_params: Final = attempt_target_params(as_str_mapping(step.get("params")), deployment)
         request: Final = self._attempt_request(
-            target_params, self._inherited_request(target_params, deployment, shape, requested)
+            target_params, self._inherited_request(target_params, deployment, shape, requested), deployment
         )
         call: Final = attempt_call(
             self._core._port,  # pyright: ignore[reportPrivateUsage]  # the driver serves its own core
@@ -6108,13 +6109,19 @@ class _Driver:
         return None
 
     def _attempt_request(
-        self, target: Mapping[str, object] | None, inherited: Mapping[str, object] | None = None
+        self, target: Mapping[str, object] | None, request: Mapping[str, object], deployment: Mapping[str, object]
     ) -> Mapping[str, object]:
-        """The request as the attempt sends it: with the params a fallback's dict target sets (``kwargs.update``)."""
-        request: Final = self._request if inherited is None else inherited
+        """The request as the attempt sends it: with the params a fallback's dict target sets (``kwargs.update``),
+        less the AWS or Vertex fields the caller set in a fallback target that the deployment does not opt in to."""
         if target is None:
             return request
-        params: Final = canonical_drop_params(target)
+        params: Final = (
+            without_caller_target_fields_the_deployment_does_not_opt_in(
+                self._request, canonical_drop_params(target), as_str_mapping(deployment.get("litellm_params")) or {}
+            )
+            if self._plan.kind != "search"
+            else canonical_drop_params(target)
+        )
         policy: Final = semantic_cache_policy(self._request) if "cache" in params else None
         if policy is None:
             return {**request, **params}
