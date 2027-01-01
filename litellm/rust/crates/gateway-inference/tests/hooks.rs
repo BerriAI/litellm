@@ -19,6 +19,10 @@ use litellm_gateway_inference::{RateLimited, refused_before_body};
 use parking_lot::Mutex;
 use rstest::rstest;
 use serde_json::{Map, Value, json};
+use tokio::{
+    io::AsyncWriteExt,
+    net::{TcpListener, TcpStream},
+};
 use tower::ServiceExt;
 use wiremock::{
     Mock, MockServer, ResponseTemplate,
@@ -806,5 +810,60 @@ async fn an_answer_without_an_id_is_logged_under_the_call_id() {
             call["ids"]["call_id"].clone()
         ),
         (json!("call-7"), json!("call-7"))
+    );
+}
+
+/// Sends one request to `app` over a real connection and closes it once `upstream` has the call.
+async fn leave_while_the_provider_works(app: Router, upstream: &MockServer) {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let body = json!({
+        "model": "public/model",
+        "messages": [{"role": "user", "content": "hi"}],
+        "max_tokens": 16,
+    })
+    .to_string();
+    let mut client = TcpStream::connect(address).await.unwrap();
+    client
+        .write_all(
+            format!(
+                "POST /v1/messages HTTP/1.1\r\nhost: gateway\r\ncontent-type: application/json\r\ncontent-length: {}\r\n\r\n{body}",
+                body.len()
+            )
+            .as_bytes(),
+        )
+        .await
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while upstream.received_requests().await.unwrap().is_empty() {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .unwrap();
+    drop(client);
+}
+
+#[rstest]
+#[tokio::test]
+async fn a_complete_answer_whose_client_left_is_still_read_and_logged() {
+    let upstream = upstream_returning(message().set_delay(Duration::from_millis(300))).await;
+    let recording = Recording::silent();
+
+    leave_while_the_provider_works(app(&upstream, &recording), &upstream).await;
+
+    let seen = recording.seen(4).await;
+    assert_eq!(
+        (hooks(&seen), seen.last().map(|(_, read)| read.clone())),
+        (
+            vec![
+                Hook::PreCall,
+                Hook::PostCallSuccess,
+                Hook::ResponseHeaders,
+                Hook::AttemptEnded
+            ],
+            Some(ended("success", 108, 14, 100))
+        )
     );
 }
