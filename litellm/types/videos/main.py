@@ -147,6 +147,7 @@ class DecodedVideoId(TypedDict, total=False):
     served_model: ReadOnly[str | None]
     deployment_id: ReadOnly[str | None]
     requested_model: ReadOnly[str | None]
+    video_input: ReadOnly[bool]
 
 
 class CharacterObject(LiteLLMBaseModel):

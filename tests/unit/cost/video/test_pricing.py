@@ -1,14 +1,14 @@
 """Tests for per-second transcription cost calculation."""
 
 from collections.abc import Callable
-from typing import Final
+from typing import Final, cast
 
 import pytest
 
 import litellm
-from litellm.cost.video.calculator import default_video_cost_calculator
 from litellm.cost.shared.audio import cost_per_second
-from litellm.cost.video.pricing import video_clip_cost, video_generation_cost
+from litellm.cost.video.calculator import default_video_cost_calculator
+from litellm.cost.video.pricing import video_clip_cost, video_cost_per_million_tokens, video_generation_cost
 from litellm.types.utils import ModelInfo
 from litellm.types.videos.main import VideoObject
 
@@ -33,6 +33,75 @@ def test_video_clip_price_precedes_per_second(
         "output_cost_per_second": 0.01,
     }
     assert calculator("test-clip", duration, model_info=info, video_resolution=resolution) == pytest.approx(expected)
+
+
+def _video_input_rate_card(provider_specific_entry: object) -> ModelInfo:
+    return cast(
+        ModelInfo,
+        {
+            "output_cost_per_second": 0.2,
+            "output_cost_per_second_480p": 0.1,
+            "output_cost_per_second_720p": 0.2,
+            "provider_specific_entry": provider_specific_entry,
+        },
+    )
+
+
+@pytest.mark.parametrize("calculator", [video_generation_cost, default_video_cost_calculator])
+@pytest.mark.parametrize(
+    ("resolution", "has_video_input", "expected"),
+    [
+        ("720p", True, 0.12),
+        ("720p", False, 0.2),
+        ("480p", True, 0.1),
+        (None, True, 0.2),
+    ],
+    ids=["video-input-rate", "text-only", "tier-without-video-rate", "no-resolution"],
+)
+def test_a_video_input_bills_the_providers_lower_rate_for_its_tier(
+    calculator: Callable[..., float], resolution: str | None, has_video_input: bool, expected: float
+) -> None:
+    info: Final = _video_input_rate_card({"video_input_rates": {"720p": 0.12}})
+
+    assert calculator(
+        "test-video-input", 1.0, model_info=info, video_resolution=resolution, has_video_input=has_video_input
+    ) == pytest.approx(expected)
+
+
+@pytest.mark.parametrize(
+    "provider_specific_entry",
+    [None, "not a mapping", {"video_input_rates": "not a mapping"}, {"video_input_rates": {"720p": "not a number"}}],
+    ids=["absent", "not-a-mapping", "rates-not-a-mapping", "rate-not-a-number"],
+)
+def test_an_unreadable_video_input_rate_table_falls_back_to_the_list_rate(provider_specific_entry: object) -> None:
+    info: Final = _video_input_rate_card(provider_specific_entry)
+
+    assert video_generation_cost(
+        "test-video-input", 1.0, model_info=info, video_resolution="720p", has_video_input=True
+    ) == pytest.approx(0.2)
+
+
+def test_a_token_priced_video_reads_its_tier_rate_and_the_lower_rate_for_a_video_input() -> None:
+    info: Final = {
+        "provider_specific_entry": {
+            "video_output_cost_per_million_tokens": {"480p": 2.0},
+            "video_input_cost_per_million_tokens": {"480p": 1.5},
+        }
+    }
+
+    assert video_cost_per_million_tokens(info, "480P") == pytest.approx(2.0)
+    assert video_cost_per_million_tokens(info, "480p", has_video_input=True) == pytest.approx(1.5)
+    assert video_cost_per_million_tokens(info, "720p") is None
+    assert video_cost_per_million_tokens(info, None) is None
+
+
+@pytest.mark.parametrize(
+    "provider_specific_entry",
+    [None, "not a mapping", {"video_output_cost_per_million_tokens": "not a table"}],
+    ids=["absent", "not-a-mapping", "rates-not-a-mapping"],
+)
+def test_a_model_without_a_readable_token_rate_table_does_not_price_by_tokens(provider_specific_entry: object) -> None:
+    assert video_cost_per_million_tokens({"provider_specific_entry": provider_specific_entry}, "480p") is None
 
 
 @pytest.mark.parametrize("duration", [5.0, None])

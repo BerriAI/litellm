@@ -5,6 +5,7 @@ from typing import Final, Protocol
 from pydantic import TypeAdapter
 
 from litellm.types.utils import PassthroughCallTypes
+from litellm.types.videos.utils import VIDEO_STATUS_CALL_TYPES
 from litellm.utils import CallTypes
 
 A2A_CALL_TYPES: Final = frozenset(
@@ -21,8 +22,18 @@ VIDEO_CALL_TYPES: Final = frozenset(
         CallTypes.acreate_video.value,
         CallTypes.video_edit.value,
         CallTypes.avideo_edit.value,
+        CallTypes.video_extension.value,
+        CallTypes.avideo_extension.value,
         CallTypes.video_remix.value,
         CallTypes.avideo_remix.value,
+    }
+)
+
+
+VIDEO_POLL_CALL_TYPES: Final = VIDEO_STATUS_CALL_TYPES | frozenset(
+    {
+        CallTypes.video_retrieve.value,
+        CallTypes.avideo_retrieve.value,
     }
 )
 
