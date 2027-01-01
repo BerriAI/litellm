@@ -328,6 +328,43 @@ class TestResponsesAPIRequestUtils:
         assert decoded.get("custom_llm_provider") == "azure"
         assert decoded.get("response_id") == "cntr_x"
 
+    @pytest.mark.parametrize(
+        "usage, expected",
+        [
+            pytest.param(
+                {
+                    "prompt_tokens": 112,
+                    "completion_tokens": 2050,
+                    "total_tokens": 2162,
+                    "input_tokens": 0,
+                    "output_tokens": 0,
+                    "input_tokens_details": None,
+                },
+                (112, 2050, 2162),
+                id="hybrid",
+            ),
+            pytest.param(
+                {"prompt_tokens": 112, "completion_tokens": 2050, "total_tokens": 2162},
+                (112, 2050, 2162),
+                id="chat_only",
+            ),
+            pytest.param(
+                {"input_tokens": 112, "output_tokens": 2050, "total_tokens": 2162},
+                (112, 2050, 2162),
+                id="responses_only",
+            ),
+            pytest.param(
+                {"input_tokens": 0, "output_tokens": 0},
+                (0, 0, 0),
+                id="responses_zero_usage",
+            ),
+        ],
+    )
+    def test_transform_response_api_usage_prefers_nonzero_chat_counts(self, usage, expected):
+        result = ResponseAPILoggingUtils.transform_response_api_usage_to_chat_usage(usage)
+
+        assert (result.prompt_tokens, result.completion_tokens, result.total_tokens) == expected
+
 
 class _CountedEstimate:
     def __init__(self) -> None:
