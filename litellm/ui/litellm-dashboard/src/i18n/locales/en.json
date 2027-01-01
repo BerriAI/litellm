@@ -7165,6 +7165,8 @@
     "modelPicker": {
       "loading": "Loading models",
       "ariaLabel": "{{agent}} model",
+      "label": "Model",
+      "search": "Search models",
       "placeholder": "Choose a chat model",
       "noMatch": "No matching models",
       "noModels": "No available models"
