@@ -15,6 +15,9 @@ a budget that a real index created on a sibling then misses. An auto router's
 tiers are deployment rows of their own, so a miss on an auto router reconciles
 every row instead of just its own, or the first routed request on this replica
 would pick a tier it has not loaded.
+A check that judges a model by the provider it routes to, rather than by whether it
+exists, reloads the model rows that changed first, since a sibling's edit leaves the name
+loaded here with its old route, and reads the routes held here when that reload fails.
 """
 
 import asyncio
@@ -38,6 +41,7 @@ if TYPE_CHECKING:
         LiteLLM_ProxyModelTableWhereInput,
     )
 
+    from litellm import Router
     from litellm.integrations.custom_guardrail import CustomGuardrail
     from litellm.repositories.prisma_protocols import TableActions
     from litellm.types.agents import AgentResponse
@@ -419,6 +423,31 @@ async def _resync_vector_stores(vector_store_name: str) -> bool:
         registry.delete_vector_store_from_registry(vector_store_id)
         registry.add_vector_store_to_registry(store)
     return _vector_store_is_loaded(vector_store_name)
+
+
+async def model_router_reconciled_with_db(requested_at: float | None = None) -> "Router | None":
+    from litellm.proxy import proxy_server
+
+    prisma_client: Final = proxy_server.prisma_client
+    if prisma_client is None or not _db_backed_registries_enabled("models"):
+        return proxy_server.llm_router
+    before: Final = proxy_server.llm_router
+    version_before: Final = None if before is None else before.registry().version
+    outcome: Final = await proxy_server.proxy_config.reconcile_db_models(
+        prisma_client=prisma_client,
+        proxy_logging_obj=proxy_server.proxy_logging_obj,
+        requested_at=time.monotonic() if requested_at is None else requested_at,
+    )
+    router: Final = proxy_server.llm_router
+    if not outcome.routes_current:
+        verbose_proxy_logger.warning(
+            "Could not reload the model routes from the database, so this project model quota check reads the "
+            "routes this worker already holds"
+        )
+        return router
+    if router is not None and (router is not before or router.registry().version != version_before):
+        proxy_server.llm_model_list = router.registry().deployments()
+    return router
 
 
 def _model_is_loaded(model_name_or_id: str) -> bool:

@@ -1,5 +1,5 @@
 import re
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Final, Literal, TypeAlias
@@ -8,7 +8,11 @@ from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 import litellm
 from litellm.exceptions import BadRequestError
-from litellm.litellm_core_utils.get_llm_provider_logic import get_llm_provider, is_openai_compatible_endpoint
+from litellm.litellm_core_utils.get_llm_provider_logic import (
+    get_llm_provider,
+    inferred_provider,
+    is_openai_compatible_endpoint,
+)
 from litellm.litellm_core_utils.pattern_match_deployments import PatternMatchRouter, PatternUtils
 from litellm.litellm_core_utils.routing_common_utils import provider_for_generic_call
 from litellm.llms.azure.ptu_capacity import is_str_keyed_mapping
@@ -23,6 +27,7 @@ QuotaLimit: TypeAlias = Literal["rpm", "tpm"]
 ENFORCE_PROJECT_MODEL_QUOTA_SETTING: Final = "enforce_project_model_quota"
 
 _LIMITS: Final[tuple[QuotaLimit, ...]] = ("rpm", "tpm")
+EVERY_LIMIT: Final = frozenset(_LIMITS)
 _ROUTER_PATTERNS: Final = PatternMatchRouter()
 
 
@@ -204,25 +209,28 @@ def _is_team_deployment(deployment: Mapping[str, object]) -> bool:
     return is_str_keyed_mapping(model_info) and model_info.get("team_id") is not None
 
 
+def _route_of_deployments(deployments: Sequence[Mapping[str, object]]) -> ModelRoute:
+    shared: Final = tuple(deployment for deployment in deployments if not _is_team_deployment(deployment))
+    return ModelRoute(
+        providers=frozenset(
+            provider
+            for deployment in shared
+            if (provider := deployment_provider(deployment.get("litellm_params"))) is not None
+        ),
+        team_deployments=frozenset(
+            team_deployment(deployment.get("litellm_params"))
+            for deployment in deployments
+            if _is_team_deployment(deployment)
+        ),
+    )
+
+
 def router_model_routes(llm_router: "Router | None", team_id: str | None) -> RouteOf:
     if llm_router is None:
         return no_route
 
     def route_of(model: str) -> ModelRoute:
-        deployments: Final = _routed_deployments(llm_router, model, team_id)
-        shared: Final = tuple(deployment for deployment in deployments if not _is_team_deployment(deployment))
-        return ModelRoute(
-            providers=frozenset(
-                provider
-                for deployment in shared
-                if (provider := deployment_provider(deployment.get("litellm_params"))) is not None
-            ),
-            team_deployments=frozenset(
-                team_deployment(deployment.get("litellm_params"))
-                for deployment in deployments
-                if _is_team_deployment(deployment)
-            ),
-        )
+        return _route_of_deployments(_routed_deployments(llm_router, model, team_id))
 
     return route_of
 
@@ -230,6 +238,61 @@ def router_model_routes(llm_router: "Router | None", team_id: str | None) -> Rou
 def _deployment_id(deployment: Mapping[str, object]) -> object:
     model_info: Final = deployment.get("model_info")
     return model_info.get("id") if is_str_keyed_mapping(model_info) else None
+
+
+def _without(deployments: Sequence[Mapping[str, object]], replaced_id: str | None) -> tuple[Mapping[str, object], ...]:
+    return tuple(deployment for deployment in deployments if _deployment_id(deployment) != replaced_id)
+
+
+def _served_deployment(deployment: Mapping[str, object], matched: re.Match[str]) -> Mapping[str, object]:
+    litellm_params: Final = deployment.get("litellm_params")
+    called: Final = litellm_params.get("model") if is_str_keyed_mapping(litellm_params) else None
+    if not is_str_keyed_mapping(litellm_params) or not isinstance(called, str):
+        return deployment
+    served_model: Final = PatternMatchRouter.set_deployment_model_name(
+        matched_pattern=matched, litellm_deployment_litellm_model=called
+    )
+    return MappingProxyType(
+        {**deployment, "litellm_params": MappingProxyType({**litellm_params, "model": served_model})}
+    )
+
+
+def _pattern_matches_in_router_order(
+    pattern_router: PatternMatchRouter, model: str
+) -> Iterator[tuple[re.Match[str], Sequence[Mapping[str, object]]]]:
+    for request in (model, f"{inferred_provider(model)}/{model}"):
+        for regex, deployments in pattern_router.patterns.items():
+            if (matched := re.match(regex, request)) is not None:
+                yield matched, deployments
+
+
+def _first_pattern_deployments_without(
+    pattern_router: PatternMatchRouter | None, model: str, replaced_id: str | None
+) -> tuple[Mapping[str, object], ...]:
+    if pattern_router is None:
+        return ()
+    matches: Final = (
+        (matched, _without(deployments, replaced_id))
+        for matched, deployments in _pattern_matches_in_router_order(pattern_router, model)
+    )
+    first: Final = next(((matched, kept) for matched, kept in matches if kept), None)
+    if first is None:
+        return ()
+    first_match, kept = first
+    return tuple(_served_deployment(deployment, first_match) for deployment in kept)
+
+
+def _routed_deployments_without(
+    llm_router: "Router", model: str, team_id: str, replaced_id: str | None
+) -> tuple[Mapping[str, object], ...]:
+    registry: Final = llm_router.registry()
+    target: Final = registry.resolve(model)
+    return (
+        _without(_named_deployments(llm_router, target, team_id), replaced_id)
+        or _without(_named_deployments(llm_router, target, None), replaced_id)
+        or _first_pattern_deployments_without(registry.patterns(team=True).get(team_id), target, replaced_id)
+        or _first_pattern_deployments_without(registry.patterns(), target, replaced_id)
+    )
 
 
 def _routable_name(llm_router: "Router | None", model: str) -> str:
@@ -303,9 +366,10 @@ def team_route_after_write(
                 team_deployment(_served_params(litellm_params, public_name, target)) for litellm_params in team_params
             )
         )
-    if llm_router is None or not _routed_deployments(llm_router, model, None):
-        return None
-    return router_model_routes(llm_router, None)(model)
+    remaining: Final = (
+        () if llm_router is None else _routed_deployments_without(llm_router, model, team_id, replaced_id)
+    )
+    return _route_of_deployments(remaining) if remaining else None
 
 
 def limits_added_by_team_write(
@@ -315,13 +379,18 @@ def limits_added_by_team_write(
     public_name: str,
     replaced_id: str | None,
     written_params: Mapping[str, object] | None,
+    stored_params: Mapping[str, object] | None,
     model: str,
 ) -> frozenset[QuotaLimit]:
     after: Final = team_route_after_write(llm_router, team_id, public_name, replaced_id, written_params, model)
     if after is None:
         return frozenset()
-    now: Final = router_model_routes(llm_router, team_id)(model)
-    return required_limits(policy, model, after) - required_limits(policy, model, now)
+    before: Final = (
+        router_model_routes(llm_router, team_id)(model)
+        if stored_params is None
+        else team_route_after_write(llm_router, team_id, public_name, replaced_id, stored_params, model)
+    )
+    return required_limits(policy, model, after) - required_limits(policy, model, before or NO_ROUTE)
 
 
 def exempts_any_route(policy: ModelQuotaPolicy) -> bool:
