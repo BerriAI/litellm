@@ -842,6 +842,9 @@ class BaseDecisionsConfig(ABC):
     def refused_drop_params(self, error: Exception) -> bool:
         return False
 
+    def asks_for_drop_params(self, error: Exception) -> bool:
+        return False
+
     @staticmethod
     def _first_secret(names: tuple[str, ...]) -> str | None:
         return next((value for value in (get_secret_str(name) for name in names) if value), None)
