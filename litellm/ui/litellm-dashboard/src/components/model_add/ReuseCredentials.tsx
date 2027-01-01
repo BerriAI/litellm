@@ -64,14 +64,13 @@ const ReuseCredentialsModal: React.FC<ReuseCredentialsModalProps> = ({
     values: initialValues,
     resetOptions: {
       keepDirtyValues: true,
-      keepErrors: true,
     },
     mode: "onTouched" as const,
   };
   const form = useZodForm(reuseCredentialsSchema, formOptions);
 
   const resetForm = () => {
-    form.reset(initialValues, { keepDirtyValues: false, keepErrors: false });
+    form.reset(initialValues, { keepDirtyValues: false });
   };
 
   const { isSubmitting, onSubmit } = useFormSubmitLock(form, async (values: ReuseCredentialsFormValues) => {
