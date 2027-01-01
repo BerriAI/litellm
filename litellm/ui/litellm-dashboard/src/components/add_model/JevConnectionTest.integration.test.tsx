@@ -134,9 +134,10 @@ describe("JEV network probes", () => {
     fireEvent.click(screen.getByTestId("auto-router-routing-test-send"));
     expect(await screen.findByText("OSS classifier")).toBeInTheDocument();
     expect(screen.getByText("jev-latest")).toBeInTheDocument();
-    expect(screen.getByText("80.0%")).toBeInTheDocument();
-    expect(screen.getByText("SIMPLE: 80.0%")).toBeInTheDocument();
-    expect(screen.getByText("REASONING: 20.0%")).toBeInTheDocument();
+    expect(screen.getAllByText("80.0%")).toHaveLength(2);
+    expect(screen.getByRole("meter", { name: "SIMPLE" })).toHaveAttribute("aria-valuenow", "80");
+    expect(screen.getByRole("meter", { name: "REASONING" })).toHaveAttribute("aria-valuenow", "20");
+    expect(screen.getByText("20.0%")).toBeInTheDocument();
     expect(screen.getByText("$0.00001234")).toBeInTheDocument();
   });
 
