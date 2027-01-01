@@ -1349,8 +1349,9 @@ async def _log_passthrough_upstream_failure(
     request_payload: dict[str, object],
     logging_obj: LiteLLMLoggingObj,
     inspect_body: bool = True,
+    redirect_fails: bool = False,
 ) -> httpx.Response:
-    if response.status_code < 400:
+    if response.status_code < 400 and not (redirect_fails and response.is_redirect):
         return response
     from litellm.proxy.proxy_server import proxy_logging_obj
 
@@ -1398,6 +1399,41 @@ async def _log_passthrough_upstream_failure(
                 exc_info=True,
             )
     return relay_response
+
+
+def _logging_url(url: httpx.URL, query_params: Mapping[str, object] | None) -> str:
+    query: Final = "&".join(f"{key}={value}" for key, value in (query_params or {}).items())
+    if not query:
+        return str(url)
+    return str(url) + ("&" if "?" in str(url) else "?") + query
+
+
+async def _relayed_unfollowed_redirect(
+    response: httpx.Response,
+    follow_redirects: bool | None,
+    request: Request,
+    user_api_key_dict: UserAPIKeyAuth,
+    litellm_call_id: str,
+    hook_data: Mapping[str, object] | None,
+) -> Response | None:
+    if follow_redirects is not False or not response.is_redirect:
+        return None
+    from litellm.proxy.proxy_server import proxy_logging_obj
+
+    content: Final = await response.aread()
+    callback_headers: Final = await proxy_logging_obj.post_call_response_headers_hook(
+        data=dict(hook_data or {}),
+        user_api_key_dict=user_api_key_dict,
+        response=response,
+        request_headers=dict(redact_credential_headers(request.headers)),
+    )
+    return Response(
+        content=content,
+        status_code=response.status_code,
+        headers=HttpPassThroughEndpointHelpers.get_response_headers(
+            headers=response.headers, litellm_call_id=litellm_call_id, custom_headers=callback_headers
+        ),
+    )
 
 
 async def _relay_reporting_failures(
@@ -2328,16 +2364,7 @@ async def pass_through_request(
                         media_type="application/json",
                     )
 
-        requested_query_params_str = None
-        if requested_query_params:
-            requested_query_params_str = "&".join(f"{k}={v}" for k, v in requested_query_params.items())
-
-        logging_url = str(url)
-        if requested_query_params_str:
-            if "?" in str(url):
-                logging_url = str(url) + "&" + requested_query_params_str
-            else:
-                logging_url = str(url) + "?" + requested_query_params_str
+        logging_url: Final = _logging_url(url, requested_query_params)  # pyright: ignore[reportUnknownArgumentType]  # requested_query_params keeps its legacy untyped dict annotation
 
         outgoing_body: Final = cast("Mapping[str, object] | None", _parsed_body)  # cast-ok: json
         outbound_headers, upstream_body = _filtered_upstream_request(
@@ -2438,7 +2465,13 @@ async def pass_through_request(
                     upstream_model=upstream_model,
                 ),
                 logging_obj=logging_obj,
+                redirect_fails=follow_redirects is False,
             )
+            streamed_redirect: Final = await _relayed_unfollowed_redirect(
+                relay_response, follow_redirects, request, user_api_key_dict, litellm_call_id, outgoing_body
+            )
+            if streamed_redirect is not None:
+                return streamed_redirect
 
             # Call response headers hook for streaming pass-through
             _response_headers = HttpPassThroughEndpointHelpers.get_response_headers(
@@ -2669,7 +2702,13 @@ async def pass_through_request(
             user_api_key_dict=user_api_key_dict,
             request_payload=failure_request_payload,
             logging_obj=logging_obj,
+            redirect_fails=follow_redirects is False,
         )
+        relayed_redirect: Final = await _relayed_unfollowed_redirect(
+            response, follow_redirects, request, user_api_key_dict, litellm_call_id, outgoing_body
+        )
+        if relayed_redirect is not None:
+            return relayed_redirect
 
         if response.status_code < 400 and response_body is not None and guardrails_to_run:
             # Build an enriched data dict: _parsed_body has been stripped of
@@ -3096,6 +3135,7 @@ def create_pass_through_route(
     operation: GenAIOperation | None = None,
     keep_target_query: bool = False,
     late_sse_framing: LateSseFraming = OPENAI_LATE_SSE_FRAMING,
+    follow_redirects: bool | None = None,
 ):
     # check if target is an adapter.py or a url
     from litellm._uuid import uuid
@@ -3251,6 +3291,7 @@ def create_pass_through_route(
                         validate_redirects=validate_redirects,
                         operation=operation,
                         keep_target_query=keep_target_query,
+                        follow_redirects=follow_redirects,
                         preserve_trace_context=target_params.get("preserve_trace_context") is True,
                         strip_litellm_params=target_params.get("strip_litellm_params") is not False,
                     )
@@ -4537,14 +4578,14 @@ def _should_buffer_passthrough_response(response: httpx.Response) -> bool:
     """
     Decide from the response headers whether the body must be read into memory.
 
-    JSON bodies (including the AWS JSON protocol media types) and upstream errors
+    JSON bodies (including the AWS JSON protocol media types), upstream errors, and redirects
     stay buffered: spend logging, guardrails and managed-id rewriting inspect them,
     and they are small in practice. Everything else (jsonl batch results,
     octet-stream files, ...) is relayed to the client chunk by chunk so a large
     body is never resident in full (LIT-4009). A missing content-type is buffered
     because the body cannot be classified.
     """
-    if response.status_code >= 400:
+    if response.status_code >= 400 or response.is_redirect:
         return True
     content_type_header: Final[str] = _content_type_header(response)
     media_type: Final = content_type_header.split(";")[0].strip().lower()

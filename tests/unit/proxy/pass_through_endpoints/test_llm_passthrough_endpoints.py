@@ -3,6 +3,7 @@ import base64
 import json
 from collections.abc import Awaitable, Callable, Iterator, Mapping, Sequence
 from typing import Final
+from unittest.mock import AsyncMock
 from uuid import uuid4
 
 import httpx
@@ -1681,6 +1682,164 @@ async def test_pass_through_batch_create_refuses_an_input_file_another_team_uplo
 
     assert refused.value.status_code == 403
     assert upstream.call_count == 0, "the batch must not reach the provider"
+
+
+async def _get_a_path_the_provider_redirects_to_its_files_list(
+    provider: litellm.LlmProviders,
+    base_target_url: str,
+    endpoint: str,
+    files_list_path: str,
+    general_settings: Mapping[str, object],
+    respx_mock: "respx.MockRouter",
+    monkeypatch: pytest.MonkeyPatch,
+    is_streaming_request: bool | None = None,
+    redirect_page: bytes = b"",
+) -> tuple[object, int]:
+    """The caller's answer and how often the provider's org-wide files list was fetched"""
+    from fastapi import HTTPException, Request, Response
+
+    from litellm.proxy import proxy_server
+    from litellm.proxy.pass_through_endpoints.llm_passthrough_endpoints import BaseOpenAIPassThroughHandler
+
+    hook: Final = _managed_files_where_another_user_owns()
+    monkeypatch.setattr(proxy_server.proxy_logging_obj, "get_proxy_hook", lambda name: hook)
+    monkeypatch.setattr(proxy_server, "general_settings", dict(general_settings))
+    respx_mock.get(f"{base_target_url}/{endpoint}").mock(
+        return_value=httpx.Response(
+            307,
+            headers={"location": files_list_path, **({"content-type": "text/html"} if redirect_page else {})},
+            content=redirect_page,
+        )
+    )
+    org_list: Final = respx_mock.get(f"{base_target_url}{files_list_path}").mock(
+        return_value=httpx.Response(200, json={"object": "list", "data": [{"id": "file-org", "object": "file"}]})
+    )
+    route: Final = f"/{provider.value}/{endpoint}"
+    scope: Final = {
+        "type": "http",
+        "http_version": "1.1",
+        "method": "GET",
+        "scheme": "http",
+        "path": route,
+        "raw_path": route.encode(),
+        "root_path": "",
+        "query_string": b"",
+        "headers": [],
+        "client": ("127.0.0.1", 51234),
+        "server": ("proxy.local", 4000),
+        "state": {},
+    }
+
+    async def receive() -> dict[str, object]:
+        return {"type": "http.request", "body": b"", "more_body": False}
+
+    try:
+        answer: object = await BaseOpenAIPassThroughHandler.base_openai_pass_through_handler(
+            endpoint=endpoint,
+            request=Request(scope, receive),
+            fastapi_response=Response(),
+            user_api_key_dict=UserAPIKeyAuth(user_id="caller"),
+            base_target_url=base_target_url,
+            api_key="upstream-key",
+            custom_llm_provider=provider,
+            is_streaming_request=is_streaming_request,
+        )
+    except HTTPException as refused:
+        answer = refused
+    return answer, org_list.call_count
+
+
+_REDIRECTED_TO_THE_FILES_LIST: Final = (
+    (litellm.LlmProviders.OPENAI, "https://api.openai.com", "v1/models/normalized-by-the-provider", "/v1/files"),
+    (litellm.LlmProviders.AZURE, "https://team.openai.azure.com", "openai/models/normalized", "/openai/files"),
+)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("provider", "base_target_url", "endpoint", "files_list_path"), _REDIRECTED_TO_THE_FILES_LIST)
+async def test_managed_pass_through_never_serves_the_target_of_a_provider_redirect(
+    provider: litellm.LlmProviders,
+    base_target_url: str,
+    endpoint: str,
+    files_list_path: str,
+    respx_mock: "respx.MockRouter",
+    httpx_transport: None,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    answer, org_list_fetches = await _get_a_path_the_provider_redirects_to_its_files_list(
+        provider,
+        base_target_url,
+        endpoint,
+        files_list_path,
+        {"passthrough_managed_object_ids": True},
+        respx_mock,
+        monkeypatch,
+    )
+
+    assert org_list_fetches == 0, "the provider's org-wide list must never be fetched"
+    assert "file-org" not in str(getattr(answer, "body", "")) + str(getattr(answer, "detail", ""))
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("provider", "base_target_url", "endpoint", "files_list_path"), _REDIRECTED_TO_THE_FILES_LIST)
+async def test_pass_through_without_managed_ids_still_follows_a_provider_redirect(
+    provider: litellm.LlmProviders,
+    base_target_url: str,
+    endpoint: str,
+    files_list_path: str,
+    respx_mock: "respx.MockRouter",
+    httpx_transport: None,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _, org_list_fetches = await _get_a_path_the_provider_redirects_to_its_files_list(
+        provider, base_target_url, endpoint, files_list_path, {}, respx_mock, monkeypatch
+    )
+
+    assert org_list_fetches == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("redirect_page", [b"", b"<p>Moved</p>"], ids=["no_body", "html_body"])
+@pytest.mark.parametrize("is_streaming_request", [False, True], ids=["plain", "streamed"])
+@pytest.mark.parametrize(("provider", "base_target_url", "endpoint", "files_list_path"), _REDIRECTED_TO_THE_FILES_LIST)
+async def test_managed_pass_through_logs_a_relayed_provider_redirect_as_a_failed_call(
+    provider: litellm.LlmProviders,
+    base_target_url: str,
+    endpoint: str,
+    files_list_path: str,
+    is_streaming_request: bool,
+    redirect_page: bytes,
+    respx_mock: "respx.MockRouter",
+    httpx_transport: None,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from litellm.proxy.pass_through_endpoints.pass_through_endpoints import pass_through_endpoint_logging
+
+    success_handler: Final = AsyncMock()
+    failure_hook: Final = AsyncMock()
+    monkeypatch.setattr(pass_through_endpoint_logging, "pass_through_async_success_handler", success_handler)
+    monkeypatch.setattr(proxy_server.proxy_logging_obj, "post_call_failure_hook", failure_hook)
+
+    answer, _ = await _get_a_path_the_provider_redirects_to_its_files_list(
+        provider,
+        base_target_url,
+        endpoint,
+        files_list_path,
+        {"passthrough_managed_object_ids": True},
+        respx_mock,
+        monkeypatch,
+        is_streaming_request=is_streaming_request,
+        redirect_page=redirect_page,
+    )
+    body_iterator: Final = getattr(answer, "body_iterator", None)
+    streamed_body: Final = b"".join([chunk async for chunk in body_iterator]) if body_iterator is not None else b""
+
+    assert getattr(answer, "status_code", None) == 307
+    assert (streamed_body or getattr(answer, "body", b"")) == redirect_page
+    assert getattr(answer, "headers", {}).get("location") == files_list_path
+    assert success_handler.call_count == 0, "a redirect the proxy did not follow must not be logged as a success"
+    assert failure_hook.await_count == 1
+    assert getattr(failure_hook.await_args.kwargs["original_exception"], "status_code", None) == 307
 
 
 @pytest.mark.asyncio

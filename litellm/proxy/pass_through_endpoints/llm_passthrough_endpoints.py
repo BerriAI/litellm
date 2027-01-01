@@ -19,10 +19,10 @@ import re
 import sys
 from collections.abc import AsyncGenerator, Awaitable, Callable, Iterator, Mapping, Sequence
 from dataclasses import dataclass
-from functools import partial, reduce
+from functools import partial
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Annotated, Final, Literal, Protocol, TypeAlias, cast, runtime_checkable
-from urllib.parse import quote, unquote, urlsplit
+from urllib.parse import quote, urlsplit
 
 import httpx
 import openai
@@ -78,6 +78,11 @@ from litellm.litellm_core_utils.core_helpers import (
     require_get,
 )
 from litellm.litellm_core_utils.get_llm_provider_logic import resolve_model_and_provider_for_metadata
+from litellm.litellm_core_utils.url_utils import (
+    OVER_ENCODED_URL_PATH_DETAIL,
+    endpoint_url_path,
+    fully_decoded_url_path,
+)
 from litellm.llms.anthropic.common_utils import (
     AnthropicModelInfo,
     anthropic_pass_through_api_base,
@@ -695,15 +700,6 @@ async def _without_files_denied_to_caller(
 _METHOD_OVERRIDE_HEADERS: Final = ("x-http-method-override", "x-pass-x-http-method-override")
 
 
-_MAX_PATH_DECODE_ROUNDS: Final = 8
-_OVER_ENCODED_PATH_DETAIL: Final = "The request path is percent-encoded too many times"
-
-
-def _fully_decoded_path(path: str) -> str | None:
-    decoded: Final = reduce(lambda current, _: unquote(current), range(_MAX_PATH_DECODE_ROUNDS), path)
-    return decoded if unquote(decoded) == decoded else None
-
-
 def _gemini_methods(method: str, headers: Mapping[str, str]) -> frozenset[str]:
     return frozenset((method.upper(), *(headers.get(name, "").upper() for name in _METHOD_OVERRIDE_HEADERS)))
 
@@ -729,11 +725,11 @@ async def _enforce_gemini_passthrough_file_ownership(
     from litellm.proxy.proxy_server import proxy_logging_obj
 
     hook: Final = proxy_logging_obj.get_proxy_hook("managed_files")
-    decoded_path: Final = _fully_decoded_path(path)
+    decoded_path: Final = fully_decoded_url_path(path)
     is_single_file_method: Final = _is_gemini_get_or_delete(request.method, request.headers)
     if decoded_path is None:
         if is_single_file_method:
-            raise HTTPException(status_code=400, detail=_OVER_ENCODED_PATH_DETAIL)
+            raise HTTPException(status_code=400, detail=OVER_ENCODED_URL_PATH_DETAIL)
         return None
     file_id: Final = _gemini_passthrough_file_id(decoded_path) if is_single_file_method else None
     if file_id is not None and isinstance(hook, _ProviderFileAccessGuard):
@@ -747,10 +743,21 @@ async def _enforce_gemini_passthrough_file_ownership(
 def _is_batch_create(method: str, path: str) -> bool | None:
     if method.upper() != "POST":
         return False
-    decoded_path: Final = _fully_decoded_path(re.split("[?#]", path, 1)[0])
+    decoded_path: Final = fully_decoded_url_path(re.split("[?#]", path, 1)[0])
     if decoded_path is None:
         return None
     return "batches" in re.split(r"[/\\]", decoded_path.lower())
+
+
+def _passthrough_managed_ids_apply(custom_llm_provider: litellm.LlmProviders) -> bool:
+    from litellm.llms.base_llm.managed_resources.utils import resolve_passthrough_managed_id_provider
+    from litellm.proxy.proxy_server import proxy_logging_obj
+
+    return (
+        bool(_proxy_general_settings().get("passthrough_managed_object_ids", False))
+        and resolve_passthrough_managed_id_provider(custom_llm_provider) is not None
+        and proxy_logging_obj.get_proxy_hook("managed_files") is not None
+    )
 
 
 async def _enforce_batch_input_file_ownership(request: Request, path: str, user_api_key_dict: UserAPIKeyAuth) -> None:
@@ -761,7 +768,7 @@ async def _enforce_batch_input_file_ownership(request: Request, path: str, user_
         return
     is_batch_create: Final = _is_batch_create(request.method, path)
     if is_batch_create is None:
-        raise HTTPException(status_code=400, detail=_OVER_ENCODED_PATH_DETAIL)
+        raise HTTPException(status_code=400, detail=OVER_ENCODED_URL_PATH_DETAIL)
     if not is_batch_create:
         return
     body: Final = TypeAdapter(dict[str, object]).validate_python(await read_request_body(request))
@@ -4823,6 +4830,7 @@ class BaseOpenAIPassThroughHandler:
                 if custom_llm_provider
                 else None
             ),
+            follow_redirects=False if _passthrough_managed_ids_apply(custom_llm_provider) else None,
         )  # dynamically construct pass-through endpoint based on incoming path
         received_value: Final = await endpoint_func(
             request,
@@ -4836,10 +4844,9 @@ class BaseOpenAIPassThroughHandler:
 
     @staticmethod
     def target_url(endpoint: str, base_target_url: str, custom_llm_provider: litellm.LlmProviders) -> str:
-        encoded_endpoint: Final = httpx.URL(endpoint).path
         return _join_url_paths(
             base_url=httpx.URL(base_target_url),
-            path=encoded_endpoint if encoded_endpoint.startswith("/") else "/" + encoded_endpoint,
+            path=endpoint_url_path(endpoint),
             custom_llm_provider=custom_llm_provider,
         )
 
