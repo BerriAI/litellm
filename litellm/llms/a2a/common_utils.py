@@ -7,6 +7,7 @@ from typing import Final
 
 from pydantic import BaseModel
 
+from litellm.interactions.agents.utils import resolve_agent_secret_ref
 from litellm.litellm_core_utils.core_helpers import as_object_list, as_str_mapping, decoded_json_object, iter_items
 from litellm.litellm_core_utils.prompt_templates.common_utils import (
     convert_content_list_to_str,
@@ -195,5 +196,5 @@ async def resolve_a2a_hop_auth_header(
         return await resolve_entra_header(litellm_params)
     if custom_llm_provider or any(name.lower() == "authorization" for name in (agent_extra_headers or {})):
         return None
-    api_key: Final = litellm_params.get("api_key")
-    return {"Authorization": f"Bearer {api_key}"} if isinstance(api_key, str) and api_key else None
+    api_key: Final = resolve_agent_secret_ref(litellm_params.get("api_key"))
+    return {"Authorization": f"Bearer {api_key}"} if api_key else None
