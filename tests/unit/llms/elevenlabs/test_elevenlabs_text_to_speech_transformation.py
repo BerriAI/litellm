@@ -151,3 +151,12 @@ def test_speech_maps_wav_and_pcm_to_elevenlabs_output_formats(
     assert mock_route.called
     request_url: Final = httpx.URL(str(respx_mock.calls[0].request.url))
     assert request_url.params["output_format"] == expected_output_format
+
+
+def test_voice_mappings_avoid_retiring_dec31_default_ids() -> None:
+    config = ElevenLabsTextToSpeechConfig()
+
+    assert config._extract_voice_id("lily") == "OZ0L6eISlOejga3XjDFt"
+    assert config._extract_voice_id("sage") == "gOupLcAkjEnguROwi4oS"
+    assert "EXAVITQu4vr4xnSDxMaL" not in config.VOICE_MAPPINGS.values()
+    assert "CwhRBWXzGAHq8TQ4Fs17" not in config.VOICE_MAPPINGS.values()
