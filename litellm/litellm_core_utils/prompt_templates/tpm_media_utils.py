@@ -75,10 +75,26 @@ def _tpm_media_leaf(value: object) -> _TPMMediaProjection:
         return _tpm_file_media(part)
     if kind == "input_audio":
         audio: Final = as_str_mapping(part.get("input_audio"))
-        return _TPMMediaProjection(
-            {**part, "input_audio": _tpm_blank_fields(audio, ("data",))} if audio is not None else value,
-            ({"type": "input_audio", "input_audio": part.get("input_audio")},),
-        )
+        if audio is not None:
+            return _TPMMediaProjection(
+                {**part, "input_audio": _tpm_blank_fields(audio, ("data",))},
+                ({"type": "input_audio", "input_audio": part.get("input_audio")},),
+            )
+        audio_url: Final = part.get("audio_url")
+        if isinstance(audio_url, str) and audio_url.startswith("data:audio/"):
+            from litellm.litellm_core_utils.prompt_templates.factory import parse_mime_type
+
+            mime: Final = (parse_mime_type(audio_url[:256]) or "").split(";", 1)[0].strip().lower()
+            header_end: Final = audio_url.find(",", 0, 256)
+            encoded: Final = (
+                audio_url[header_end + 1 :] if header_end >= 0 and audio_url[:header_end].endswith(";base64") else ""
+            )
+            if mime.startswith("audio/"):
+                return _TPMMediaProjection(
+                    _tpm_blank_fields(part, ("audio_url",)),
+                    ({"type": "input_audio", "input_audio": {"data": encoded, "format": mime.removeprefix("audio/")}},),
+                )
+        return _TPMMediaProjection(value, ({"type": "input_audio", "input_audio": part.get("input_audio")},))
     if kind in ("image_url", "input_image", "image", "computer_screenshot"):
         image: Final = as_str_mapping(part.get("image_url"))
         source: Final = as_str_mapping(part.get("source"))

@@ -50,6 +50,11 @@ from litellm.litellm_core_utils.prompt_templates.tpm_media_utils import (
             {"type": "input_file", "file_data": "", "filename": "audio.wav"},
             {"type": "input_audio", "input_audio": {"data": "AUDIO", "format": "wav"}},
         ),
+        (
+            {"type": "input_audio", "audio_url": "data:audio/wav;base64,AUDIO"},
+            {"type": "input_audio", "audio_url": ""},
+            {"type": "input_audio", "input_audio": {"data": "AUDIO", "format": "wav"}},
+        ),
     ],
 )
 def test_tpm_projection_blanks_only_declared_media_transport(
