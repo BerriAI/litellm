@@ -17144,3 +17144,27 @@ def test_india_openai_profile_keeps_the_converse_route_its_us_profile_has(model:
     assert BedrockModelInfo.get_bedrock_route(us_model) == "converse"
     assert BedrockModelInfo.get_bedrock_route(f"bedrock/{model}") == "converse"
     assert BedrockModelInfo.get_bedrock_route(model) == "converse"
+
+
+@pytest.mark.parametrize("model", ["us.moonshotai.kimi-k3.2-flash", "global.moonshotai.kimi-k3.2-flash"])
+def test_converse_forwards_seed_for_moonshot_profiles(model: str, monkeypatch: pytest.MonkeyPatch) -> None:
+    """The Kimi K3.2 Flash profile rows route to Converse, which has to keep the ``seed`` the Invoke route accepted."""
+    monkeypatch.setattr(litellm, "drop_params", False)
+    assert BedrockModelInfo.get_bedrock_route(model) == "converse"
+
+    optional_params: Final = litellm.get_optional_params(model=model, custom_llm_provider="bedrock", seed=42)
+    request: Final = AmazonConverseConfig()._transform_request(
+        model=model,
+        messages=[{"role": "user", "content": "hi"}],
+        optional_params=optional_params,
+        litellm_params={},
+        headers={},
+    )
+
+    assert request["additionalModelRequestFields"] == {"seed": 42}
+
+
+def test_converse_still_rejects_seed_for_models_without_it(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(litellm, "drop_params", False)
+    with pytest.raises(litellm.UnsupportedParamsError):
+        litellm.get_optional_params(model="us.amazon.nova-pro-v1:0", custom_llm_provider="bedrock", seed=42)

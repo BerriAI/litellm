@@ -1542,6 +1542,9 @@ class AmazonConverseConfig(BaseConfig):
             supported_params.append("reasoning_effort")
             supported_params.append("output_config")
 
+        if base_model.startswith("moonshot"):
+            # Bedrock takes Moonshot's ``seed`` in ``additionalModelRequestFields``, as the Invoke route sends it.
+            supported_params.append("seed")
         if bedrock_converse_takes_reasoning_effort_block(model):
             supported_params.extend(("thinking", "output_config"))
         if base_model.startswith("anthropic"):
@@ -2060,6 +2063,8 @@ class AmazonConverseConfig(BaseConfig):
                     )
                     optional_params["tool_choice"] = ToolChoiceValuesBlock(auto={})
 
+        if "seed" in request_params and base_model.startswith("moonshot"):
+            return {**optional_params, "seed": request_params["seed"]}
         return optional_params
 
     def _map_reasoning_effort_block(
