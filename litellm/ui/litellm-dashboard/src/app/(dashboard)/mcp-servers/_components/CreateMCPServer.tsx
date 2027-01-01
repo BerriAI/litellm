@@ -446,6 +446,7 @@ const CreateMCPServerForm: React.FC<CreateMCPServerProps> = ({
       if (vendorSettings) prefillValues.credentials = vendorSettings;
     }
 
+    setLogoUrl(prefillData.icon_url || undefined);
     setFieldsValue(form, prefillValues);
     setFormValues(prefillValues);
     setAliasManuallyEdited(false);
@@ -695,7 +696,15 @@ const CreateMCPServerForm: React.FC<CreateMCPServerProps> = ({
         <DialogHeader>
           <div className="flex items-center gap-3 border-b border-border pb-4">
             {onBackToDiscovery && (
-              <Button variant="link" size="sm" className="shrink-0 px-0" onClick={onBackToDiscovery}>
+              <Button
+                variant="link"
+                size="sm"
+                className="shrink-0 px-0"
+                onClick={() => {
+                  handleCancel();
+                  onBackToDiscovery();
+                }}
+              >
                 &#8592;
               </Button>
             )}
