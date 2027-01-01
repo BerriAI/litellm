@@ -27,6 +27,9 @@ from litellm.cost.search.calculator import search_provider_cost_per_query
 from litellm.cost.shared.constants import RERANK_CALL_TYPES as _RERANK_CALL_TYPES
 from litellm.cost.shared.constants import SPEECH_CALL_TYPES as _SPEECH_CALL_TYPES
 from litellm.cost.shared.constants import TRANSCRIPTION_CALL_TYPES as _TRANSCRIPTION_CALL_TYPES
+from litellm.cost.shared.constants import (
+    VIDEO_CALL_TYPES_THAT_GENERATE_NOTHING as _VIDEO_CALL_TYPES_THAT_GENERATE_NOTHING,
+)
 from litellm.cost.shared.custom_pricing import (
     cost_per_token_custom_pricing_helper as _cost_per_token_custom_pricing_helper,
 )
@@ -220,13 +223,17 @@ def cost_per_token(
     if call_type_priced is not None:
         return call_type_priced
 
-    per_second: Final = _per_second_pricing_cost(
-        model=call.model,
-        custom_llm_provider=call.custom_llm_provider,
-        response_time_ms=response_time_ms,
-        audio_seconds=audio_transcription_file_duration,
-        api_base=api_base,
-        api_key=api_key,
+    per_second: Final = (
+        None
+        if call_type in _VIDEO_CALL_TYPES_THAT_GENERATE_NOTHING
+        else _per_second_pricing_cost(
+            model=call.model,
+            custom_llm_provider=call.custom_llm_provider,
+            response_time_ms=response_time_ms,
+            audio_seconds=audio_transcription_file_duration,
+            api_base=api_base,
+            api_key=api_key,
+        )
     )
     if per_second is not None:
         return per_second
@@ -371,11 +378,15 @@ def _override_row_cost(
     )
     if transcription_priced is not None:
         return transcription_priced
-    per_second: Final = _per_second_pricing_cost_from_info(
-        row,
-        response_time_ms,
-        audio_transcription_file_duration,
-        bills_audio_seconds=call_type in _TRANSCRIPTION_CALL_TYPES,
+    per_second: Final = (
+        None
+        if call_type in _VIDEO_CALL_TYPES_THAT_GENERATE_NOTHING
+        else _per_second_pricing_cost_from_info(
+            row,
+            response_time_ms,
+            audio_transcription_file_duration,
+            bills_audio_seconds=call_type in _TRANSCRIPTION_CALL_TYPES,
+        )
     )
     if per_second is not None:
         return per_second

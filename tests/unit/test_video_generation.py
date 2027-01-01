@@ -2647,3 +2647,26 @@ def test_edit_and_extension_route_with_encoded_video_ids(
     assert captured_data["video_id"] == encoded_video_id
     assert captured_data["custom_llm_provider"] == "vertex_ai"
     assert captured_data["model"] == "vertex-ai-sora-2"
+
+
+@pytest.mark.parametrize("priced_from", ["cost map row", "deployment row"])
+@pytest.mark.parametrize("call_type", ["avideo_status", "video_status", "avideo_list", "avideo_content"])
+def test_reading_a_video_priced_per_second_is_not_billed_for_the_time_the_read_took(
+    monkeypatch: pytest.MonkeyPatch, call_type: str, priced_from: str
+) -> None:
+    row: Final = {"litellm_provider": "openai", "output_cost_per_second": 0.4}
+    monkeypatch.setitem(litellm.model_cost, "openai/self-hosted-video", row)
+
+    def cost_of(priced_call_type: str) -> float:
+        return sum(
+            litellm.cost_per_token(
+                model="openai/self-hosted-video",
+                custom_llm_provider="openai",
+                call_type=priced_call_type,
+                response_time_ms=1500.0,
+                requested_model_info_override=row if priced_from == "deployment row" else None,
+            )
+        )
+
+    assert cost_of("acompletion") == pytest.approx(0.6)
+    assert cost_of(call_type) == 0
