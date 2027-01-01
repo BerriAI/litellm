@@ -493,6 +493,13 @@ _PROXY_SET_METADATA_KEYS: Final = frozenset(
 _METADATA_TAGS_ADAPTER: Final = TypeAdapter(tuple[object, ...])
 
 
+def _with_caller_status(metadata: Mapping[str, object], caller_metadata: Mapping[str, object]) -> Mapping[str, object]:
+    if "status" not in caller_metadata:
+        return metadata
+    merged: Final = {**metadata, "status": caller_metadata["status"]}
+    return {**{key: merged[key] for key in caller_metadata if key in merged}, **merged}
+
+
 def _requester_metadata_snapshot(metadata: Mapping[str, object]) -> Mapping[str, object]:
     requester: Final = {key: value for key, value in metadata.items() if key not in _PROXY_SET_METADATA_KEYS}
     stamp: Final = metadata.get(BAGGAGE_MAPPED_TAGS_METADATA_KEY)
@@ -767,8 +774,15 @@ _UNTRUSTED_METADATA_CONTROL_FIELDS: Final = (
 )
 
 
+_PROXY_BUCKET_CONTROL_FIELDS: Final = frozenset({"status"})
+
+
 def _is_proxy_owned_metadata_key(key: str) -> bool:
     return key.startswith("user_api_key_") or key in _UNTRUSTED_METADATA_CONTROL_FIELDS
+
+
+def _is_caller_copy_of_proxy_key(key: str, proxy_bucket: bool) -> bool:
+    return _is_proxy_owned_metadata_key(key) or (proxy_bucket and key in _PROXY_BUCKET_CONTROL_FIELDS)
 
 
 UNTRUSTED_REQUEST_HEADER_CONTROL_FIELDS: Final = frozenset(
@@ -3216,13 +3230,20 @@ class LiteLLMProxyRequestSetup:
         return tuple(tag for tag in inherited if isinstance(tag, str) and not is_system_tag(tag))
 
     @staticmethod
-    def caller_metadata(value: object) -> dict[str, object]:
+    def queued_requester_metadata(value: object) -> Mapping[str, object]:
+        caller: Final = _REQUEST_FIELDS.validate_python(value) if isinstance(value, dict) else {}
+        return _requester_metadata_snapshot(
+            _with_caller_status(LiteLLMProxyRequestSetup.caller_metadata(value), caller)
+        )
+
+    @staticmethod
+    def caller_metadata(value: object, *, proxy_bucket: bool = True) -> dict[str, object]:
         if not isinstance(value, dict):
             return {}
         return {
             key: field
             for key, field in _REQUEST_FIELDS.validate_python(value).items()
-            if not _is_proxy_owned_metadata_key(key)
+            if not _is_caller_copy_of_proxy_key(key, proxy_bucket=proxy_bucket)
         }
 
     @staticmethod
@@ -4361,6 +4382,8 @@ async def add_litellm_data_to_request(
     # profile_id) don't see attacker-injected admin slots preserved in
     # the deepcopy.
 
+    caller_metadata_before_strip: Final = dict(data["metadata"]) if isinstance(data.get("metadata"), dict) else {}
+
     # Strip internal pipeline state and admin-injection slots from user input.
     # Runs AFTER the string-to-dict parse above so JSON-string metadata (sent
     # via multipart/form-data or extra_body) cannot smuggle admin fields past
@@ -4382,7 +4405,8 @@ async def add_litellm_data_to_request(
                 _user_meta.get("headers"),
                 allow_client_message_redaction_opt_out=(_allow_client_message_redaction_opt_out),
             )
-            for _k in [k for k in _user_meta if isinstance(k, str) and _is_proxy_owned_metadata_key(k)]:
+            _proxy_bucket = _meta_key in (_metadata_variable_name, "litellm_metadata")
+            for _k in [k for k in _user_meta if isinstance(k, str) and _is_caller_copy_of_proxy_key(k, _proxy_bucket)]:
                 _user_meta.pop(_k, None)
 
     data[_metadata_variable_name]["used_client_oauth_token"] = used_client_oauth_token
@@ -4439,7 +4463,9 @@ async def add_litellm_data_to_request(
     # them — from leaking into requester_metadata where guardrails and audit
     # paths may read from it.
     if "metadata" in data and isinstance(data["metadata"], dict):
-        data[_metadata_variable_name]["requester_metadata"] = _requester_metadata_snapshot(data["metadata"])
+        data[_metadata_variable_name]["requester_metadata"] = _requester_metadata_snapshot(
+            _with_caller_status(data["metadata"], caller_metadata_before_strip)
+        )
         if _metadata_variable_name == "litellm_metadata":
             data[_metadata_variable_name].update(
                 _promoted_trace_control_fields(

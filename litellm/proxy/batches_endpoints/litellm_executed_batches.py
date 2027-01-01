@@ -181,13 +181,13 @@ def _caller_tags(fields: Mapping[str, object]) -> tuple[str, ...]:
 def _provider_metadata(body: Mapping[str, object], own: Mapping[str, object]) -> Mapping[str, object]:
     if body.get("metadata") is None:
         return {}
-    return {"metadata": LiteLLMProxyRequestSetup.caller_metadata(dict(own))}
+    return {"metadata": LiteLLMProxyRequestSetup.caller_metadata(dict(own), proxy_bucket=False)}
 
 
 def _requester_metadata(body: Mapping[str, object], own: Mapping[str, object]) -> Mapping[str, object]:
     if body.get("metadata") is None:
         return {}
-    return {"requester_metadata": LiteLLMProxyRequestSetup.caller_metadata(dict(own))}
+    return {"requester_metadata": LiteLLMProxyRequestSetup.caller_metadata(dict(own), proxy_bucket=False)}
 
 
 def _row_caller_fields(caller: Mapping[str, object], own: Mapping[str, object]) -> Mapping[str, object]:
@@ -797,6 +797,7 @@ class LiteLLMExecutedBatchRunner:
             "tags": list(run.request_tags),
             "inherited_tags": LiteLLMProxyRequestSetup.get_inherited_tags(run.user_api_key_dict),
             "batch_id": run.unified_batch_id,
+            "headers": {},
             **({} if run.cache_partition is None else {EXACT_CACHE_PARTITION_METADATA_KEY: run.cache_partition}),
         }
 

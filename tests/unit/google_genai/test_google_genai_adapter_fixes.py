@@ -353,4 +353,4 @@ def test_inner_completion_call_gets_the_request_message_logging_and_no_log_setti
 
     assert completion_kwargs.get("turn_off_message_logging") is True, completion_kwargs
     assert completion_kwargs.get("no-log") is True, completion_kwargs
-    assert "litellm_logging_obj" not in completion_kwargs
+    assert completion_kwargs.get("litellm_logging_obj") is parent_logging

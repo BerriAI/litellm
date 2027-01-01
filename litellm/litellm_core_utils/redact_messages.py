@@ -1660,6 +1660,11 @@ def perform_redaction(
         return _result
 
 
+def _request_headers_beside_routing_metadata(litellm_params: Mapping[str, object]) -> Mapping[str, object]:
+    metadata: Final = as_str_mapping(litellm_params.get("metadata"))
+    return (as_str_mapping(metadata.get("headers")) if metadata is not None else None) or {}
+
+
 def _provider_request_without_content(provider_request: Mapping[str, object]) -> Mapping[str, object]:
     """The provider request with every field but the model and the tool fields replaced by the redaction marker."""
     extra_body: Final = _as_mapping(provider_request.get("extra_body"))
@@ -1771,7 +1776,9 @@ def should_redact_message_logging(model_call_details: dict) -> bool:
         metadata = {}
 
     # Get headers from the metadata
-    request_headers: Final = metadata.get("headers", {})
+    request_headers: Final = (
+        metadata["headers"] if "headers" in metadata else _request_headers_beside_routing_metadata(litellm_params)
+    )
 
     # Check for headers that explicitly control redaction
     if request_headers and bool(request_headers.get("litellm-disable-message-redaction", False)):

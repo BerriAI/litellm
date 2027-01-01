@@ -22127,6 +22127,7 @@ async def async_queue_request(
             **caller_litellm_metadata,
             **LiteLLMProxyRequestSetup.caller_metadata(data.get("metadata")),
         }
+        queued_metadata["requester_metadata"] = LiteLLMProxyRequestSetup.queued_requester_metadata(data.get("metadata"))
         data["metadata"] = queued_metadata
         logged_api_key: Final = LiteLLMProxyRequestSetup.get_logged_api_key(user_api_key_dict)
         queued_metadata["user_api_key"] = logged_api_key
@@ -22143,6 +22144,7 @@ async def async_queue_request(
             user_api_key_dict, "team_object_permission_id", None
         )
         queued_metadata["endpoint"] = str(request.url)
+        queued_metadata["litellm_api_version"] = version
         LiteLLMProxyRequestSetup.add_litellm_metadata_from_request_headers(
             headers=_headers, data=data, _metadata_variable_name="metadata"
         )

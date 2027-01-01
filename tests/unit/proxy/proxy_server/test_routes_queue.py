@@ -26,11 +26,13 @@ from starlette.types import Message
 
 from litellm import Router
 from litellm.exceptions import BadRequestError, ServiceUnavailableError
+from litellm.litellm_core_utils.core_helpers import as_str_mapping, get_spend_log_metadata_from_kwargs
 from litellm.integrations.custom_logger import CustomLogger
 from litellm.proxy import proxy_server
 from litellm.proxy._types import UserAPIKeyAuth
 from litellm.proxy.spend_tracking.spend_tracking_utils import get_logging_payload
 from litellm.proxy.utils import ProxyLogging
+from litellm.utils import get_requester_metadata
 
 from .conftest import normalize  # type: ignore[import-not-found]
 
@@ -141,6 +143,26 @@ def test_queue_chat_completions_drops_only_the_user_api_key_fields_the_client_se
     forwarded: Final = patched_queue.schedule_acompletion.call_args.kwargs
     assert [key for key in forwarded if key.startswith("user_api_key_")] == []
     assert forwarded["mock_response"] == "body reply"
+
+
+
+def test_a_queued_call_forwards_only_the_callers_metadata_status_included_to_openai_preview_metadata(
+    client: TestClient,
+    auth_as: Callable[..., AbstractContextManager[None]],
+    patched_queue: MagicMock,
+) -> None:
+    payload: Final = {
+        "model": "gpt-4",
+        "messages": [{"role": "user", "content": "hi"}],
+        "priority": 0,
+        "metadata": {"status": "draft", "team_label": "blue", "user_api_key_hash": "forged"},
+    }
+    with auth_as():
+        response: Final = client.post("/queue/chat/completions", json=payload)
+    assert response.status_code == 200, response.text
+    forwarded: Final = patched_queue.schedule_acompletion.call_args.kwargs
+    assert get_requester_metadata(forwarded["metadata"]) == {"status": "draft", "team_label": "blue"}
+    assert "status" not in forwarded["metadata"]
 
 
 @pytest.mark.parametrize(
@@ -553,6 +575,32 @@ def test_a_queued_spend_row_ignores_key_fields_forged_in_the_litellm_metadata_bu
     )
     assert payload["team_id"] == "real-team"
     assert payload["organization_id"] != "forged-org"
+
+
+def test_a_guarded_queued_spend_row_keeps_the_spend_logs_metadata_the_caller_sent(
+    client: TestClient, auth_as: Callable[..., AbstractContextManager[None]], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _queue_router(monkeypatch, default_priority=0)
+    logger: Final = _QueueRequestLogger()
+    monkeypatch.setattr(litellm, "callbacks", [logger])
+    with auth_as():
+        response: Final = client.post(
+            "/queue/chat/completions",
+            json={
+                "model": "gpt-4",
+                "messages": [{"role": "user", "content": "hi"}],
+                "metadata": {"spend_logs_metadata": {"q_k": "q_v"}},
+            },
+        )
+    assert response.status_code == 200, response.text
+    kwargs: Final = logger.requests.get_nowait()
+    litellm_params: Final = as_str_mapping(kwargs.get("litellm_params")) or {}
+    guardrail_planted: Final = {
+        **kwargs,
+        "litellm_params": {**litellm_params, "litellm_metadata": {"user_api_key_hash": "hash"}},
+    }
+
+    assert get_spend_log_metadata_from_kwargs(guardrail_planted)["spend_logs_metadata"] == {"q_k": "q_v"}
 
 
 def test_a_queued_spend_row_stores_the_trace_id_the_caller_sent(

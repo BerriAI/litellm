@@ -63,7 +63,9 @@ from litellm.proxy.spend_tracking.legacy_spend_log_rows import (
     _get_response_for_spend_logs_payload,
     _scrub_raw_model_from_error_information,
     _stored_request_without_requester_ip_address,
+    logging_payload as legacy_logging_payload,
 )
+from litellm.proxy.spend_tracking.rust_spend_log_rows import spendlogs_payload_rust
 from litellm.proxy.spend_tracking.spend_event import (
     SpendEvent,
     build_spend_event,
@@ -338,6 +340,132 @@ def test_get_logging_payload_includes_kubernetes_pod_routing(
 
     assert json.loads(payload["metadata"])[KUBERNETES_POD_ROUTING_KEY] == expected
     assert _get_spend_logs_metadata(None)["kubernetes_pod_routing"] is None
+
+
+@pytest.mark.parametrize("build_row", (legacy_logging_payload, spendlogs_payload_rust))
+def test_spend_row_keeps_the_callers_spend_logs_metadata_beside_a_planted_litellm_metadata(
+    build_row: Callable[[dict[str, object], object, datetime.datetime, datetime.datetime, None], SpendLogsPayload],
+) -> None:
+    planted: Final = {"user_api_key_hash": "hash", "applied_guardrails": ["pre"]}
+    now: Final = datetime.datetime(2026, 1, 1, tzinfo=timezone.utc)
+    payload: Final = build_row(
+        {
+            "model": "gpt-4o-mini",
+            "litellm_params": {
+                "metadata": {
+                    "litellm_api_version": "1.0.0",
+                    "user_api_key_hash": "hash",
+                    "spend_logs_metadata": {"team": "search"},
+                },
+                "litellm_metadata": planted,
+            },
+        },
+        litellm.ModelResponse(id="chatcmpl-test", choices=[]),
+        now,
+        now,
+        None,
+    )
+
+    stored: Final = TypeAdapter(Mapping[str, object]).validate_json(payload["metadata"])
+    assert stored["spend_logs_metadata"] == {"team": "search"}
+    assert planted == {"user_api_key_hash": "hash", "applied_guardrails": ["pre"]}
+
+
+@pytest.mark.parametrize("build_row", (legacy_logging_payload, spendlogs_payload_rust))
+def test_spend_row_keeps_the_callers_spend_logs_metadata_beside_a_planted_bucket_with_its_own(
+    build_row: Callable[[dict[str, object], object, datetime.datetime, datetime.datetime, None], SpendLogsPayload],
+) -> None:
+    hashes: Final = {"block_size": 16, "hash_ids": ["h1"]}
+    now: Final = datetime.datetime(2026, 1, 1, tzinfo=timezone.utc)
+    payload: Final = build_row(
+        {
+            "model": "gpt-4o-mini",
+            "litellm_params": {
+                "metadata": {
+                    "litellm_api_version": "1.0.0",
+                    "user_api_key_hash": "hash",
+                    "spend_logs_metadata": {"team": "search", "prefix_block_hashes": {"hash_ids": ["forged"]}},
+                },
+                "litellm_metadata": {
+                    "user_api_key_hash": "hash",
+                    "spend_logs_metadata": {"prefix_block_hashes": hashes},
+                },
+            },
+        },
+        litellm.ModelResponse(id="chatcmpl-test", choices=[]),
+        now,
+        now,
+        None,
+    )
+
+    stored: Final = TypeAdapter(Mapping[str, object]).validate_json(payload["metadata"])
+    assert stored["spend_logs_metadata"] == {"team": "search", "prefix_block_hashes": hashes}
+
+
+@pytest.mark.parametrize("build_row", (legacy_logging_payload, spendlogs_payload_rust))
+@pytest.mark.parametrize(
+    ("proxy_stamped_agent", "expected_agent_id"),
+    (({}, None), ({"agent_id": "key-agent", "billing_agent_id": "key-agent"}, "key-agent")),
+)
+def test_spend_row_bills_an_agent_beside_a_planted_bucket_only_when_the_proxy_stamped_it(
+    build_row: Callable[[dict[str, object], object, datetime.datetime, datetime.datetime, None], SpendLogsPayload],
+    proxy_stamped_agent: Mapping[str, str],
+    expected_agent_id: str | None,
+) -> None:
+    now: Final = datetime.datetime(2026, 1, 1, tzinfo=timezone.utc)
+    payload: Final = build_row(
+        {
+            "model": "gpt-4o-mini",
+            "litellm_params": {
+                "metadata": {
+                    "litellm_api_version": "1.0.0",
+                    "user_api_key_hash": "hash",
+                    "user_api_key_auth": {},
+                    "agent_id": "caller-named-agent",
+                    **proxy_stamped_agent,
+                },
+                "litellm_metadata": {"user_api_key_hash": "hash", "applied_guardrails": ["pre"]},
+            },
+        },
+        litellm.ModelResponse(id="chatcmpl-test", choices=[]),
+        now,
+        now,
+        None,
+    )
+
+    assert payload["agent_id"] == expected_agent_id
+
+
+@pytest.mark.parametrize("build_row", (legacy_logging_payload, spendlogs_payload_rust))
+def test_spend_row_redacts_the_stored_request_when_the_redaction_header_sits_beside_routing_metadata(
+    monkeypatch: pytest.MonkeyPatch,
+    build_row: Callable[[dict[str, object], object, datetime.datetime, datetime.datetime, None], SpendLogsPayload],
+) -> None:
+    from litellm.proxy import proxy_server
+
+    monkeypatch.setattr(proxy_server, "general_settings", {"store_prompts_in_spend_logs": True})
+    now: Final = datetime.datetime(2026, 1, 1, tzinfo=timezone.utc)
+    payload: Final = build_row(
+        {
+            "model": "gpt-4o-mini",
+            "call_type": "acompletion",
+            "litellm_params": {
+                "metadata": {"headers": {"x-litellm-enable-message-redaction": "true"}},
+                "litellm_metadata": {"model_group": "gpt-4o-mini"},
+                "proxy_server_request": {
+                    "body": {"model": "gpt-4o-mini", "messages": [{"role": "user", "content": "private prompt"}]}
+                },
+            },
+        },
+        litellm.ModelResponse(id="chatcmpl-test", choices=[]),
+        now,
+        now,
+        None,
+    )
+
+    stored: Final = TypeAdapter(Mapping[str, object]).validate_json(payload["proxy_server_request"])
+    assert stored["model"] == "gpt-4o-mini"
+    assert "private prompt" not in payload["proxy_server_request"]
 
 
 @pytest.mark.parametrize(

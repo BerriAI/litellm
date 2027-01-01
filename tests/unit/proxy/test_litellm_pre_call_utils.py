@@ -63,6 +63,8 @@ from litellm.llms.custom_httpx.http_handler import AsyncHTTPHandler
 from litellm.llms.fireworks_ai.common_utils import get_fireworks_session_id
 from litellm.proxy._types import AddTeamCallback, LitellmUserRoles, ProxyException, TeamCallbackMetadata, UserAPIKeyAuth
 from litellm.proxy.common_utils.user_api_key_cache import UserApiKeyCache
+from litellm.llms.vertex_ai.common_utils import vertex_request_labels_from_litellm_params
+from litellm.utils import get_requester_metadata
 from litellm.proxy.route_llm_request import route_request, user_config_routers
 from litellm.proxy.litellm_pre_call_utils import (
     UNTRUSTED_REQUEST_HEADER_CONTROL_FIELDS,
@@ -2352,6 +2354,101 @@ async def test_add_litellm_data_to_request_strips_agentic_loop_controls_from_cli
     assert updated[metadata_variable_name]["trace_id"] == "kept"
     assert "_agentic_loop_depth" not in forwarded
     assert "max_agentic_loops" not in forwarded
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "path",
+    ["/v1/chat/completions", "/v1beta/models/claude-on-vertex:generateContent"],
+)
+async def test_spend_row_of_a_successful_request_ignores_a_status_set_in_the_request_metadata(path: str) -> None:
+    updated = await add_litellm_data_to_request(
+        data={
+            "model": "claude-on-vertex",
+            "messages": [{"role": "user", "content": "hello"}],
+            "metadata": {"status": "failure", "trace_id": "kept"},
+        },
+        request=_make_request_mock(path, {"Content-Type": "application/json"}),
+        user_api_key_dict=UserAPIKeyAuth(api_key="hashed-key"),
+        proxy_config=MagicMock(),
+        general_settings={},
+        version="test-version",
+    )
+    now: Final = datetime(2026, 1, 1, tzinfo=timezone.utc)
+
+    row: Final = get_logging_payload(
+        {"model": "claude-on-vertex", "litellm_params": {"metadata": updated["metadata"]}},
+        litellm.ModelResponse(id="chatcmpl-test", choices=[]),
+        now,
+        now,
+    )
+
+    assert updated["metadata"]["trace_id"] == "kept"
+    assert row["status"] == "success"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("path", ["/v1/responses", "/v1/messages", "/v1/batches"])
+async def test_provider_metadata_status_reaches_the_provider_while_the_proxy_bucket_drops_one(path: str) -> None:
+    updated = await add_litellm_data_to_request(
+        data={
+            "model": "gpt-5.4-mini",
+            "input": "hello",
+            "metadata": {"status": "draft"},
+            "litellm_metadata": {"status": "failure", "trace_id": "kept"},
+        },
+        request=_make_request_mock(path, {"Content-Type": "application/json"}),
+        user_api_key_dict=UserAPIKeyAuth(api_key="hashed-key"),
+        proxy_config=MagicMock(),
+        general_settings={},
+        version="test-version",
+    )
+
+    assert updated["metadata"] == {"status": "draft"}
+    assert updated["litellm_metadata"]["trace_id"] == "kept"
+    assert "status" not in updated["litellm_metadata"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "path",
+    ["/v1/chat/completions", "/v1/embeddings", "/v1beta/models/gemini-on-vertex:generateContent"],
+)
+async def test_a_status_in_the_request_metadata_still_becomes_a_vertex_label(path: str) -> None:
+    updated = await add_litellm_data_to_request(
+        data={
+            "model": "gemini-on-vertex",
+            "messages": [{"role": "user", "content": "hello"}],
+            "metadata": {"status": "draft", "team_label": "blue"},
+        },
+        request=_make_request_mock(path, {"Content-Type": "application/json"}),
+        user_api_key_dict=UserAPIKeyAuth(api_key="hashed-key"),
+        proxy_config=MagicMock(),
+        general_settings={},
+        version="test-version",
+    )
+
+    labels: Final = vertex_request_labels_from_litellm_params(
+        {"metadata": updated.get("metadata"), "litellm_metadata": updated.get("litellm_metadata")}
+    )
+    assert labels == {"status": "draft", "team_label": "blue"}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("path", ["/v1/chat/completions", "/v1/embeddings"])
+async def test_a_leading_metadata_status_stays_inside_openais_sixteen_key_preview_metadata(path: str) -> None:
+    caller_metadata: Final = {"status": "draft", **{f"k{index:02d}": "v" for index in range(16)}}
+    updated = await add_litellm_data_to_request(
+        data={"model": "gpt-5.4-mini", "messages": [{"role": "user", "content": "hello"}], "metadata": dict(caller_metadata)},
+        request=_make_request_mock(path, {"Content-Type": "application/json"}),
+        user_api_key_dict=UserAPIKeyAuth(api_key="hashed-key"),
+        proxy_config=MagicMock(),
+        general_settings={},
+        version="test-version",
+    )
+
+    forwarded: Final = get_requester_metadata(updated["metadata"])
+    assert forwarded == {key: value for key, value in list(caller_metadata.items())[:16]}
 
 
 @pytest.mark.asyncio

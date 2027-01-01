@@ -17,7 +17,7 @@ use crate::consts::{
     REDACTED_SEARCH_REQUEST_FIELDS, RERANK_CALL_TYPES, SEARCH_CALL_TYPES,
     VERTEX_AI_PROVIDER_METADATA_FIELDS, WEB_ACTION_LIST_FIELDS, WEB_ACTION_TEXT_FIELDS,
 };
-use crate::input::{RequestMetadata, RowInput};
+use crate::input::{LitellmParams, RequestMetadata, RowInput};
 use crate::privacy::json_serializable;
 use crate::py::{Dict, entries, get, get_or_none, has, text, truthy};
 
@@ -90,7 +90,10 @@ pub(crate) fn should_redact(config: &RowConfig, input: &RowInput) -> bool {
         RequestMetadata::Mapping(bucket) => Some(bucket),
         _ => params.metadata.mapping(),
     };
-    let headers = bucket.map_or(&Value::None, |bucket| get_or_none(bucket, "headers"));
+    let headers = match bucket {
+        Some(bucket) if has(bucket, "headers") => get_or_none(bucket, "headers"),
+        _ => request_headers_beside_routing_metadata(params),
+    };
     if truthy(headers) && truthy(get_or_none(headers, DISABLE_HEADER)) {
         return false;
     }
@@ -101,6 +104,18 @@ pub(crate) fn should_redact(config: &RowConfig, input: &RowInput) -> bool {
         .iter()
         .any(|header| truthy(get_or_none(headers, header)))
         || config.turn_off_message_logging
+}
+
+/// `_request_headers_beside_routing_metadata(litellm_params)`.
+fn request_headers_beside_routing_metadata(params: &LitellmParams) -> &Value {
+    match params
+        .metadata
+        .mapping()
+        .map(|metadata| get_or_none(metadata, "headers"))
+    {
+        Some(headers @ Value::Dict(_)) => headers,
+        _ => &Value::None,
+    }
 }
 
 fn without_classifier_audit(value: &Value) -> Value {
@@ -723,10 +738,53 @@ mod tests {
     use litellm_python_compat::{Value, json};
     use rstest::rstest;
 
-    use super::{redacted_request_body, redacted_response};
+    use super::{redacted_request_body, redacted_response, should_redact};
+    use crate::{RowConfig, RowInput};
 
     fn parsed(source: &str) -> litellm_python_compat::Value {
         json::loads(source).expect("test json parses")
+    }
+
+    fn row_input(litellm_params: &str) -> RowInput {
+        RowInput::from_json(&format!(
+            r#"{{"now": 1, "fallback_session_id": "s", "litellm_params": {litellm_params},
+                "start_time": {{"utc": "2026-01-01T00:00:00+00:00", "raw": "2026-01-01T00:00:00+00:00"}},
+                "end_time": {{"utc": "2026-01-01T00:00:01+00:00", "raw": "2026-01-01T00:00:01+00:00"}}}}"#
+        ))
+        .expect("row input")
+    }
+
+    #[rstest]
+    #[case::disable_header_beside_routing_metadata(
+        r#"{"litellm_metadata": {"model_group": "g"}, "metadata": {"headers": {"litellm-disable-message-redaction": "true"}}}"#,
+        true,
+        false
+    )]
+    #[case::enable_header_beside_routing_metadata(
+        r#"{"litellm_metadata": {"model_group": "g"}, "metadata": {"headers": {"x-litellm-enable-message-redaction": "true"}}}"#,
+        false,
+        true
+    )]
+    #[case::routing_metadata_headers_win(
+        r#"{"litellm_metadata": {"headers": {}}, "metadata": {"headers": {"litellm-disable-message-redaction": "true"}}}"#,
+        true,
+        true
+    )]
+    #[case::caller_headers_that_are_no_mapping(
+        r#"{"litellm_metadata": {"model_group": "g"}, "metadata": {"headers": "audit"}}"#,
+        false,
+        false
+    )]
+    fn redaction_reads_the_request_headers_beside_routing_metadata(
+        #[case] litellm_params: &str,
+        #[case] turn_off_message_logging: bool,
+        #[case] expected: bool,
+    ) {
+        let config = RowConfig {
+            turn_off_message_logging,
+            ..RowConfig::default()
+        };
+        assert_eq!(should_redact(&config, &row_input(litellm_params)), expected);
     }
 
     #[test]

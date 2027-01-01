@@ -714,14 +714,17 @@ def add_missing_spend_metadata_to_litellm_metadata(
 def _agent_attribution_keys_to_carry(
     litellm_metadata: Mapping[str, object], metadata: Mapping[str, object]
 ) -> frozenset[str]:
+    return frozenset(key for key in _trusted_agent_attribution_keys(metadata) if key not in litellm_metadata)
+
+
+def _trusted_agent_attribution_keys(metadata: Mapping[str, object]) -> frozenset[str]:
     stamped_by_proxy: Final = "user_api_key_auth" in metadata
     if not stamped_by_proxy:
         return frozenset()
     agent_id_is_not_a_caller_label: Final = metadata.get("billing_agent_id") is not None
-    trusted_keys: Final = (
+    return frozenset(
         key for key in AGENT_ATTRIBUTION_METADATA_KEYS if key != "agent_id" or agent_id_is_not_a_caller_label
     )
-    return frozenset(key for key in trusted_keys if key not in litellm_metadata)
 
 
 def get_metadata_variable_name_from_kwargs(
@@ -887,6 +890,35 @@ def get_litellm_metadata_from_kwargs(kwargs: dict):
             return metadata
 
     return {}
+
+
+def get_spend_log_metadata_from_kwargs(kwargs: Mapping[str, object]) -> Mapping[str, object]:
+    """
+    The request metadata a spend row records. A guardrail hook can plant `litellm_metadata` on a chat request
+    after the proxy filled `metadata`, so the row reads the planted dict over the proxy's `metadata`, in a new
+    dict, since guardrail vendors receive the planted one. The proxy writes its `litellm_api_version` into the
+    bucket it fills at request setup, and the planted dict never holds one. On /v1/messages and /v1/responses the
+    proxy fills `litellm_metadata`, and `metadata` is the provider's body field, which a caller fills freely.
+    """
+    litellm_metadata: Final = as_str_mapping(get_litellm_metadata_from_kwargs(dict(kwargs))) or {}  # pyright: ignore[reportUnknownArgumentType]  # the metadata helper returns an untyped dict
+    litellm_params: Final = as_str_mapping(kwargs.get("litellm_params")) or {}
+    metadata: Final = as_str_mapping(litellm_params.get("metadata")) or {}
+    proxy_filled_metadata_under_a_plant: Final = (
+        "litellm_api_version" in metadata and "litellm_api_version" not in litellm_metadata
+    )
+    if not proxy_filled_metadata_under_a_plant:
+        return litellm_metadata
+    untrusted_agent_keys: Final = frozenset(AGENT_ATTRIBUTION_METADATA_KEYS) - _trusted_agent_attribution_keys(metadata)
+    request_metadata: Final = {key: value for key, value in metadata.items() if key not in untrusted_agent_keys}
+    proxy_spend_metadata: Final = as_str_mapping(metadata.get("spend_logs_metadata"))
+    planted_spend_metadata: Final = as_str_mapping(litellm_metadata.get("spend_logs_metadata"))
+    if proxy_spend_metadata is None or planted_spend_metadata is None:
+        return {**request_metadata, **litellm_metadata}
+    return {
+        **request_metadata,
+        **litellm_metadata,
+        "spend_logs_metadata": {**proxy_spend_metadata, **planted_spend_metadata},
+    }
 
 
 def _budget_reservation_on_auth_object(user_api_key_auth: object) -> object:
