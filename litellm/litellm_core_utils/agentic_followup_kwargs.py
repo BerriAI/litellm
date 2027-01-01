@@ -3,6 +3,8 @@ from itertools import chain
 from types import MappingProxyType
 from typing import Final
 
+from litellm.litellm_core_utils.internal_call_metadata import without_logging_record_ids_in_call_kwargs
+
 
 def build_agentic_followup_kwargs(
     *,
@@ -14,14 +16,23 @@ def build_agentic_followup_kwargs(
     fingerprints: Sequence[str],
     fingerprint: str,
 ) -> Mapping[str, object]:
-    """Kwargs for an agentic follow-up call: the request's kwargs overlaid by the plan's, never repeating a key already sent as a request param"""
+    """Kwargs for an agentic follow-up call: the request's kwargs overlaid by the plan's, never repeating a key already
+    sent as a request param, and without the request's log record ids, since the follow-up logs as its own record"""
     seen: Final = [*fingerprints, fingerprint]
     return MappingProxyType(
         {
             key: value
             for key, value in chain(
-                ((k, v) for k, v in request_kwargs.items() if k not in request_params),
-                ((k, v) for k, v in patch_kwargs.items() if k not in request_params),
+                (
+                    (k, v)
+                    for k, v in without_logging_record_ids_in_call_kwargs(request_kwargs).items()
+                    if k not in request_params
+                ),
+                (
+                    (k, v)
+                    for k, v in without_logging_record_ids_in_call_kwargs(patch_kwargs).items()
+                    if k not in request_params
+                ),
                 (
                     ("_agentic_loop_depth", depth + 1),
                     ("max_agentic_loops", max_loops),

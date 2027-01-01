@@ -160,8 +160,12 @@ def _str_mapping(value: object) -> Mapping[str, object] | None:
     return value if _is_str_mapping(value) else None
 
 
+# The native builder parses its input at most 128 levels deep and stores 100 levels of each document
+_NATIVE_ROW_JSON_DEPTH: Final = min(DEFAULT_MAX_RECURSE_DEPTH, 100)
+
+
 def _bounded(value: object) -> object:
-    return safe_json_structure(value)
+    return safe_json_structure(value, _NATIVE_ROW_JSON_DEPTH)
 
 
 _UNSTRIPPED_SESSION_KEYS: Final = frozenset({"litellm_session_id", CALLER_SESSION_ID_METADATA_KEY})
@@ -215,10 +219,10 @@ def _metadata(metadata: Mapping[str, object]) -> Mapping[str, object]:
 def _request_body(value: object, path: frozenset[int] = frozenset(), depth: int = 0) -> object:
     identity: Final = id(value)
     if isinstance(value, BaseModel):
-        return {PYTHON_OBJECT_KEY: safe_json_structure(value, DEFAULT_MAX_RECURSE_DEPTH - depth)}
+        return {PYTHON_OBJECT_KEY: safe_json_structure(value, _NATIVE_ROW_JSON_DEPTH - depth)}
     if not isinstance(value, dict | list):
-        return safe_json_structure(value, DEFAULT_MAX_RECURSE_DEPTH - depth)
-    if depth > DEFAULT_MAX_RECURSE_DEPTH:
+        return safe_json_structure(value, _NATIVE_ROW_JSON_DEPTH - depth)
+    if depth > _NATIVE_ROW_JSON_DEPTH:
         return "MaxDepthExceeded"
     if identity in path:
         return "CircularReference Detected"
