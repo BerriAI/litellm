@@ -397,9 +397,6 @@ def _reads_prompt_cache_breakpoints(
     )
 
 
-_PROVIDERS_CACHING_WITHOUT_BREAKPOINTS: Final = frozenset({LlmProviders.BEDROCK_MANTLE.value})
-
-
 def _mention_json(items: Sequence[object]) -> bool:
     """Whether the text of these Responses input messages holds the word json_object requires."""
     contents: Final = [mapping.get("content") for item in items if (mapping := as_str_mapping(item)) is not None]
@@ -1959,12 +1956,8 @@ class LiteLLMResponsesTransformationHandler(CompletionTransformationBridge):
         supports_prompt_cache_breakpoint: Final = any(
             supports_openai_prompt_cache_breakpoint(name, provider, model_info) for name in named_models
         )
-        renames_cache_control: Final = (
-            supports_prompt_cache_breakpoint
-            and provider not in _PROVIDERS_CACHING_WITHOUT_BREAKPOINTS
-            and _reads_prompt_cache_breakpoints(
-                model, litellm_params, _PromptCacheRequest.model_validate(optional_params).prompt_cache_options
-            )
+        renames_cache_control: Final = supports_prompt_cache_breakpoint and _reads_prompt_cache_breakpoints(
+            model, litellm_params, _PromptCacheRequest.model_validate(optional_params).prompt_cache_options
         )
         bridged_messages: Final = (
             [
