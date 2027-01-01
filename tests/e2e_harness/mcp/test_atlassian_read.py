@@ -9,6 +9,7 @@ from atlassian_read import Atlassian, Issue, RovoCatalog, parse_atlassian_issue
 from dotenv import load_dotenv
 from mcp.types import CallToolResult, TextContent
 from mcp_native_read import ToolRequest
+from pydantic import ValidationError
 from run_atlassian_pagination import member_environment
 
 CLOUD_ID: Final = "01234567-89ab-cdef-0123-456789abcdef"
@@ -17,8 +18,8 @@ ISSUE_KEY: Final = "QA-42"
 MARKER: Final = "jira-summary-stub"
 
 
-def api_self(cloud_id: str) -> str:
-    return f"https://api.atlassian.com/ex/jira/{cloud_id}/rest/api/3/issue/10001"
+def api_self(cloud_id: str, issue_id: str = "10001") -> str:
+    return f"https://api.atlassian.com/ex/jira/{cloud_id}/rest/api/3/issue/{issue_id}"
 
 
 def issue_body(*, key: str = ISSUE_KEY, summary: str = MARKER, self_url: str = api_self(CLOUD_ID)) -> object:
@@ -115,6 +116,15 @@ def test_reads_key_summary_and_cloud_id_from_the_api_self_url() -> None:
     issue: Final = parse_atlassian_issue(response(issue_body()))
     assert issue == Issue(ISSUE_KEY, MARKER, CLOUD_ID)
     assert issue.is_from(CLOUD_ID)
+
+
+def test_reads_the_numeric_id_and_rejects_a_different_issue_in_the_self_url() -> None:
+    body: Final = {"key": ISSUE_KEY, "fields": {"summary": MARKER}, "self": api_self(CLOUD_ID)}
+    assert parse_atlassian_issue(response({**body, "id": "10001"})) == Issue(ISSUE_KEY, MARKER, CLOUD_ID, "10001")
+    with pytest.raises(ValueError, match="invalid Jira issue URL"):
+        parse_atlassian_issue(response({**body, "id": "10002"}))
+    with pytest.raises(ValidationError):
+        parse_atlassian_issue(response({**body, "id": ISSUE_KEY, "self": api_self(CLOUD_ID, ISSUE_KEY)}))
 
 
 def test_self_url_from_another_cloud_is_not_from_the_requested_cloud() -> None:
