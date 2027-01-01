@@ -2,7 +2,13 @@ import React, { useEffect, useState } from "react";
 import { FormProvider, useWatch, type UseFormReturn } from "react-hook-form";
 import { useTranslation } from "react-i18next";
 import { getSSOSettings, updateSSOSettings } from "./networking";
-import { CLEARED_SSO_SETTINGS } from "./Settings/AdminSettings/SSOSettings/utils";
+import {
+  CLEARED_SSO_SETTINGS,
+  detectSSOProvider,
+  getAuthentikFormFields,
+  normalizeSSOProviderFields,
+  supportsGenericMappings,
+} from "./Settings/AdminSettings/SSOSettings/utils";
 import { toast } from "@/lib/toast";
 import { parseErrorMessage } from "./shared/errorUtils";
 import { Button } from "@/components/ui/button";
@@ -48,7 +54,7 @@ const buildLegacySSOPayload = (formValues: SSOSettingsFormValues): Record<string
   } = formValues;
 
   const payload: Record<string, unknown> = {
-    ...rest,
+    ...normalizeSSOProviderFields(rest),
   };
 
   if (typeof payload.saml_allow_unsolicited === "boolean") {
@@ -89,17 +95,6 @@ const buildLegacySSOPayload = (formValues: SSOSettingsFormValues): Record<string
   return payload;
 };
 
-const detectSSOProvider = (values: Record<string, unknown>): string | null => {
-  if (values.google_client_id) return "google";
-  if (values.microsoft_client_id) return "microsoft";
-  if (values.generic_client_id) {
-    const authEndpoint =
-      typeof values.generic_authorization_endpoint === "string" ? values.generic_authorization_endpoint : "";
-    return authEndpoint.includes("okta") || authEndpoint.includes("auth0") ? "okta" : "generic";
-  }
-  if (values.saml_idp_metadata_url || values.saml_idp_metadata_xml) return "saml";
-  return null;
-};
 const SSOModals: React.FC<SSOModalsProps> = ({
   isAddSSOModalVisible,
   isInstructionsModalVisible,
@@ -116,7 +111,7 @@ const SSOModals: React.FC<SSOModalsProps> = ({
   const [isClearConfirmModalVisible, setIsClearConfirmModalVisible] = useState(false);
   const provider = useWatch({ control: form.control, name: "sso_provider" });
   const useRoleMappings = useWatch({ control: form.control, name: "use_role_mappings" });
-  const showRoleMappingToggle = provider === "okta" || provider === "generic";
+  const showRoleMappingToggle = supportsGenericMappings(provider);
 
   // Load existing SSO settings when modal opens
   useEffect(() => {
@@ -166,6 +161,7 @@ const SSOModals: React.FC<SSOModalsProps> = ({
               generic_token_endpoint: ssoData.values.generic_token_endpoint,
               generic_userinfo_endpoint: ssoData.values.generic_userinfo_endpoint,
               generic_scope: ssoData.values.generic_scope,
+              ...getAuthentikFormFields(selectedProvider, ssoData.values),
               saml_idp_metadata_url: ssoData.values.saml_idp_metadata_url,
               saml_idp_metadata_xml: ssoData.values.saml_idp_metadata_xml,
               saml_sp_entity_id: ssoData.values.saml_sp_entity_id,

@@ -2,11 +2,12 @@
 
 import React from "react";
 import type { ParseKeys, TFunction } from "i18next";
-import { FormProvider, useFormContext, useWatch, type UseFormReturn } from "react-hook-form";
+import { FormProvider, useFormContext, useWatch, type DefaultValues, type UseFormReturn } from "react-hook-form";
 import { useTranslation } from "react-i18next";
 import { z } from "zod";
 import { ssoProviderLogoMap, ssoProviderDisplayNames } from "../constants";
-import { diffSSOSettingsPayload } from "../utils";
+import { diffSSOSettingsPayload, getAuthentikEndpoints, getAuthentikOrigin, supportsGenericMappings } from "../utils";
+import { productNames } from "@/i18n/untranslated/productNames";
 import { Logo } from "@/components/molecules/logo/Logo";
 import { FieldGroup } from "@/components/ui/field";
 import { FormField } from "@/components/shared/form/FormField";
@@ -20,6 +21,8 @@ import i18n from "@/i18n/i18n";
 
 export interface SSOSettingsFormValues {
   sso_provider?: string;
+  authentik_origin?: string;
+  authentik_saved_client?: { origin: string; id: string };
   google_client_id?: string;
   google_client_secret?: string;
   microsoft_client_id?: string;
@@ -146,6 +149,31 @@ export const ssoProviderConfigs: Record<string, SSOProviderConfig> = {
       },
     ],
   },
+  authentik: {
+    envVarMap: {
+      generic_client_id: "GENERIC_CLIENT_ID",
+      generic_client_secret: "GENERIC_CLIENT_SECRET",
+      generic_authorization_endpoint: "GENERIC_AUTHORIZATION_ENDPOINT",
+      generic_token_endpoint: "GENERIC_TOKEN_ENDPOINT",
+      generic_userinfo_endpoint: "GENERIC_USERINFO_ENDPOINT",
+      generic_scope: "GENERIC_SCOPE",
+    },
+    fields: [
+      {
+        label: "adminPanel.ssoSettings.form.fields.oidcOrigin",
+        name: "authentik_origin",
+        placeholder: "https://auth.example.com",
+      },
+      { label: "adminPanel.ssoSettings.details.clientId", name: "generic_client_id" },
+      { label: "adminPanel.ssoSettings.details.clientSecret", name: "generic_client_secret", required: false },
+      {
+        label: "adminPanel.ssoSettings.form.fields.scopes",
+        name: "generic_scope",
+        placeholder: "openid profile email",
+        required: false,
+      },
+    ],
+  },
   saml: {
     envVarMap: {
       saml_idp_metadata_url: "SAML_IDP_METADATA_URL",
@@ -190,8 +218,6 @@ const ROLE_MAPPING_TEAM_FIELDS = [
   "internal_viewer_teams",
 ] as const;
 
-const supportsMappings = (provider: string | undefined): boolean => provider === "okta" || provider === "generic";
-
 const providerFieldNames = (provider: string | undefined): readonly string[] =>
   provider ? ssoProviderConfigs[provider]?.fields.map((field) => field.name) ?? [] : [];
 
@@ -199,7 +225,7 @@ export type SSOFormVariant = "sso-settings" | "admin-panel";
 
 export const mountedSSOFieldNames = (values: SSOSettingsFormValues, variant: SSOFormVariant): readonly string[] => {
   const provider = values.sso_provider;
-  const showMappingToggles = supportsMappings(provider);
+  const showMappingToggles = supportsGenericMappings(provider);
   const roleFieldsVisible =
     variant === "sso-settings"
       ? Boolean(values.use_role_mappings) && showMappingToggles
@@ -224,7 +250,7 @@ export const pickMountedSSOValues = (values: SSOSettingsFormValues, variant: SSO
   );
 
 export const buildSSOSettingsPatch = (
-  seeded: SSOSettingsFormValues,
+  seeded: DefaultValues<SSOSettingsFormValues>,
   submitted: SSOSettingsFormValues,
   variant: SSOFormVariant,
   toPayload: (values: SSOSettingsFormValues) => Record<string, unknown>,
@@ -235,7 +261,11 @@ export const buildSSOSettingsPatch = (
   const seededEditedValues: SSOSettingsFormValues = Object.fromEntries(
     Object.entries(seeded).filter(([name]) => editedFieldNames.has(name)),
   );
-  return diffSSOSettingsPayload(toPayload(seededEditedValues), toPayload(submitted));
+  const patch = diffSSOSettingsPayload(toPayload(seededEditedValues), toPayload(submitted));
+  if (seeded.authentik_saved_client && !supportsGenericMappings(submitted.sso_provider)) {
+    patch.generic_client_secret = null;
+  }
+  return patch;
 };
 
 export const submitMountedSSOValues =
@@ -284,6 +314,26 @@ export const buildSSOSettingsSchema = (variant: SSOFormVariant) =>
         }),
       });
     });
+
+    if (values.sso_provider === "authentik") {
+      const origin = getAuthentikOrigin(values.authentik_origin);
+      if (values.authentik_origin && !origin) {
+        ctx.addIssue({
+          code: "custom",
+          path: ["authentik_origin"],
+          message: i18n.t("adminPanel.ssoSettings.form.errors.oidcOrigin"),
+        });
+      }
+      const savedClient = values.authentik_saved_client;
+      const sameClient = savedClient && savedClient.origin === origin && savedClient.id === values.generic_client_id;
+      if (!values.generic_client_secret?.trim() && !sameClient) {
+        ctx.addIssue({
+          code: "custom",
+          path: ["generic_client_secret"],
+          message: i18n.t("adminPanel.ssoSettings.form.errors.oidcClientSecret"),
+        });
+      }
+    }
 
     const proxyBaseUrl = values.proxy_base_url;
     if (isBlank(proxyBaseUrl)) {
@@ -334,6 +384,30 @@ export const useSSOSettingsForm = (
     ...(values ? { values } : {}),
   });
 
+const AuthentikSetup = () => {
+  const { t } = useTranslation();
+  const { control } = useFormContext<SSOSettingsFormValues>();
+  const [value, proxyUrl] = useWatch({ control, name: ["authentik_origin", "proxy_base_url"] });
+  const origin = getAuthentikOrigin(value);
+  const endpoints = origin ? Object.values(getAuthentikEndpoints(origin)) : [];
+  const callback = proxyUrl ? proxyUrl.replace(/\/+$/, "") + "/sso/callback" : "/sso/callback";
+
+  return (
+    <div className="space-y-2 text-sm text-muted-foreground">
+      <p>{t("adminPanel.ssoSettings.form.oidcSetup", { provider: productNames.authentik, callback })}</p>
+      <p>{t("adminPanel.ssoSettings.form.oidcReachability")}</p>
+      <p>{t("adminPanel.ssoSettings.form.oidcSecurity")}</p>
+      {endpoints.length > 0 && (
+        <ul className="space-y-1 break-all font-mono">
+          {endpoints.map((endpoint) => (
+            <li key={endpoint}>{endpoint}</li>
+          ))}
+        </ul>
+      )}
+    </div>
+  );
+};
+
 const SSOProviderField = ({ field }: { field: SSOProviderConfig["fields"][number] }) => {
   const { t } = useTranslation();
   const { control } = useFormContext<SSOSettingsFormValues>();
@@ -375,7 +449,8 @@ export const renderProviderFields = (provider: string) => {
   const config = ssoProviderConfigs[provider];
   if (!config) return null;
 
-  return config.fields.map((field) => <SSOProviderField key={field.name} field={field} />);
+  const fields = config.fields.map((field) => <SSOProviderField key={field.name} field={field} />);
+  return provider === "authentik" ? [...fields, <AuthentikSetup key="authentik-setup" />] : fields;
 };
 
 export const SSOProviderSelectField = () => {
@@ -588,7 +663,7 @@ const BaseSSOSettingsForm: React.FC<BaseSSOSettingsFormProps> = ({ form, onFormS
   const provider = useWatch({ control: form.control, name: "sso_provider" });
   const useRoleMappings = useWatch({ control: form.control, name: "use_role_mappings" });
   const useTeamMappings = useWatch({ control: form.control, name: "use_team_mappings" });
-  const showMappingToggles = supportsMappings(provider);
+  const showMappingToggles = supportsGenericMappings(provider);
 
   return (
     <div>
