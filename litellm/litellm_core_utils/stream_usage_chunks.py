@@ -3,7 +3,7 @@ from typing import Final
 
 from pydantic import TypeAdapter
 
-from litellm.constants import STREAM_USAGE_METRICS_FIELD, VLLM_CHOICE_FIELDS
+from litellm.constants import STREAM_USAGE_METRICS_FIELD, TEXT_COMPLETION_VLLM_CHOICE_FIELDS
 from litellm.litellm_core_utils.hidden_params import get_hidden_params, stored_attribute
 from litellm.types.utils import ModelResponseStream, StreamingChoices
 
@@ -27,7 +27,7 @@ def is_empty_streaming_choice(choice: StreamingChoices) -> bool:
 
 def _vllm_choice_values(choice: StreamingChoices) -> Iterable[object]:
     choice_extras: Final = choice.model_extra or {}
-    return (choice_extras.get(field) for field in VLLM_CHOICE_FIELDS)
+    return (choice_extras.get(field) for field in TEXT_COMPLETION_VLLM_CHOICE_FIELDS)
 
 
 def _all_values_none(values: Iterable[object]) -> bool:

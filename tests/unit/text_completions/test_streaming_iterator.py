@@ -7,7 +7,8 @@ import httpx
 import pytest
 from openai.types.completion import Completion
 
-from litellm.exceptions import APIConnectionError
+import litellm
+from litellm.exceptions import APIConnectionError, MidStreamFallbackError
 from litellm.litellm_core_utils.litellm_logging import Logging
 from litellm.litellm_core_utils.streaming_handler import CustomStreamWrapper
 from litellm.main import _async_streaming
@@ -125,7 +126,7 @@ def _completion_chunk(text: str, finish_reason: str | None, **choice_extras: obj
     )
 
 
-def _text_completion_stream(upstream: Sequence[Completion]) -> list[TextCompletionResponse]:
+def _text_completion_frames(upstream: Sequence[Completion]) -> TextCompletionStreamWrapper:
     logging_obj: Final = Logging(
         model="m",
         messages=[{"role": "user", "content": "1, 2, 3, 4"}],
@@ -141,7 +142,11 @@ def _text_completion_stream(upstream: Sequence[Completion]) -> list[TextCompleti
         custom_llm_provider="text-completion-openai",
         logging_obj=logging_obj,
     )
-    return list(TextCompletionStreamWrapper(completion_stream=chat_stream, model="m"))
+    return TextCompletionStreamWrapper(completion_stream=chat_stream, model="m")
+
+
+def _text_completion_stream(upstream: Sequence[Completion]) -> list[TextCompletionResponse]:
+    return list(_text_completion_frames(upstream))
 
 
 @pytest.mark.parametrize("final_text", [", 5, 6", ""], ids=["text-then-finish", "finish-only"])
@@ -223,6 +228,196 @@ def test_text_completion_stream_keeps_each_choices_text_and_token_ids_on_its_own
         )
         for index in (0, 1)
     } == {0: (" 5, 6", [20, 11, 21, 11, 220]), 1: (" 7, 8", [22, 11, 220, 23])}
+
+
+_SAY_HI_PROMPT_IDS: Final = [45764, 15588, 13]
+_COUNT_PROMPT_IDS: Final = [2507, 311, 2326, 25]
+
+
+@pytest.mark.parametrize(
+    ("upstream", "expected"),
+    [
+        (
+            (
+                _completion_chunk(" What", None, prompt_token_ids=_SAY_HI_PROMPT_IDS, token_ids=[3555]),
+                _completion_chunk(" is", "length", prompt_token_ids=None, token_ids=[374]),
+            ),
+            [(0, _SAY_HI_PROMPT_IDS)],
+        ),
+        (
+            (_completion_chunk(" What", "length", prompt_token_ids=_SAY_HI_PROMPT_IDS, token_ids=[3555]),),
+            [(0, _SAY_HI_PROMPT_IDS)],
+        ),
+        (
+            (
+                _completion_chunk("", None, prompt_token_ids=_SAY_HI_PROMPT_IDS, token_ids=[11]),
+                _completion_chunk(" 5", "stop", prompt_token_ids=None, token_ids=[20]),
+            ),
+            [(0, _SAY_HI_PROMPT_IDS)],
+        ),
+        (
+            (
+                _completion_chunk(" What", None, index=0, prompt_token_ids=_SAY_HI_PROMPT_IDS, token_ids=[3555]),
+                _completion_chunk(" 1", None, index=1, prompt_token_ids=_COUNT_PROMPT_IDS, token_ids=[220]),
+                _completion_chunk(" is", "length", index=0, prompt_token_ids=None, token_ids=[374]),
+                _completion_chunk(",", "length", index=1, prompt_token_ids=None, token_ids=[16]),
+            ),
+            [(0, _SAY_HI_PROMPT_IDS), (1, _COUNT_PROMPT_IDS)],
+        ),
+        (
+            (
+                _completion_chunk(" What", "length", index=0, prompt_token_ids=_SAY_HI_PROMPT_IDS, token_ids=[3555]),
+                _completion_chunk("", None, index=1, prompt_token_ids=_COUNT_PROMPT_IDS, token_ids=[11]),
+                _completion_chunk(" 5", "stop", index=1, prompt_token_ids=None, token_ids=[20]),
+            ),
+            [(0, _SAY_HI_PROMPT_IDS), (1, _COUNT_PROMPT_IDS)],
+        ),
+        (
+            (
+                _completion_chunk(" What", "length", index=0, prompt_token_ids=_SAY_HI_PROMPT_IDS, token_ids=[3555]),
+                _completion_chunk("", None, index=1, prompt_token_ids=_COUNT_PROMPT_IDS, token_ids=[11]),
+                _completion_chunk("", None, index=1, prompt_token_ids=_COUNT_PROMPT_IDS, token_ids=[12]),
+                _completion_chunk(" 5", "stop", index=1, prompt_token_ids=None, token_ids=[20]),
+            ),
+            [(0, _SAY_HI_PROMPT_IDS), (1, _COUNT_PROMPT_IDS)],
+        ),
+        (
+            (
+                _completion_chunk(" What", "length", index=0, prompt_token_ids=_SAY_HI_PROMPT_IDS, token_ids=[3555]),
+                _completion_chunk("", None, index=1, prompt_token_ids=_COUNT_PROMPT_IDS, token_ids=[11]),
+                _completion_chunk("", None, index=1, prompt_token_ids=_SAY_HI_PROMPT_IDS, token_ids=[12]),
+                _completion_chunk(" 5", "stop", index=1, prompt_token_ids=None, token_ids=[20]),
+            ),
+            [(0, _SAY_HI_PROMPT_IDS), (1, _COUNT_PROMPT_IDS)],
+        ),
+        (
+            (_completion_chunk(" What", None, token_ids=[3555]), _completion_chunk(" is", "length", token_ids=[374])),
+            [],
+        ),
+    ],
+    ids=[
+        "first-text-chunk",
+        "first-chunk-also-finishes",
+        "token-only-first-chunk",
+        "two-prompts-interleaved",
+        "second-choice-starts-after-the-first-finishes",
+        "held-chunks-repeat-the-ids",
+        "held-chunks-send-another-list",
+        "not-asked-for",
+    ],
+)
+def test_text_completion_stream_puts_vllm_prompt_token_ids_on_each_choices_first_frame_once(
+    upstream: Sequence[Completion], expected: Sequence[tuple[int, Sequence[int]]]
+) -> None:
+    choices: Final = tuple(chain.from_iterable(response.choices for response in _text_completion_stream(upstream)))
+
+    assert sorted(
+        (choice.index, choice.get("prompt_token_ids"))
+        for choice in choices
+        if choice.get("prompt_token_ids") is not None
+    ) == list(expected)
+
+
+def _accepts_any_text(text: str) -> bool:
+    return True
+
+
+@pytest.mark.parametrize(
+    ("upstream", "expected"),
+    [
+        (
+            (
+                _completion_chunk(" What", None, prompt_token_ids=_SAY_HI_PROMPT_IDS, token_ids=[3555]),
+                _completion_chunk(" is", "length", prompt_token_ids=None, token_ids=[374]),
+            ),
+            [(0, _SAY_HI_PROMPT_IDS)],
+        ),
+        (
+            (
+                _completion_chunk("", None, prompt_token_ids=_SAY_HI_PROMPT_IDS, token_ids=[11]),
+                _completion_chunk(" 5", "stop", prompt_token_ids=None, token_ids=[20]),
+            ),
+            [(0, _SAY_HI_PROMPT_IDS)],
+        ),
+        (
+            (
+                _completion_chunk(" What", "length", index=0, prompt_token_ids=_SAY_HI_PROMPT_IDS, token_ids=[3555]),
+                _completion_chunk("", None, index=1, prompt_token_ids=_COUNT_PROMPT_IDS, token_ids=[11]),
+                _completion_chunk(" 5", "stop", index=1, prompt_token_ids=None, token_ids=[20]),
+            ),
+            [(0, _SAY_HI_PROMPT_IDS), (1, _COUNT_PROMPT_IDS)],
+        ),
+        (
+            (
+                _completion_chunk("", "length", index=0, prompt_token_ids=_SAY_HI_PROMPT_IDS, token_ids=[11]),
+                _completion_chunk("", None, index=1, prompt_token_ids=_COUNT_PROMPT_IDS, token_ids=[12]),
+                _completion_chunk(" 5", "stop", index=1, prompt_token_ids=None, token_ids=[20]),
+            ),
+            [(0, _SAY_HI_PROMPT_IDS), (1, _COUNT_PROMPT_IDS)],
+        ),
+    ],
+    ids=[
+        "first-text-chunk",
+        "token-only-first-chunk",
+        "second-choice-starts-after-the-first-finishes",
+        "second-choice-starts-after-the-first-finishes-with-no-text",
+    ],
+)
+def test_text_completion_stream_relays_vllm_prompt_token_ids_but_holds_back_token_ids_under_post_call_rules(
+    upstream: Sequence[Completion], expected: Sequence[tuple[int, Sequence[int]]], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(litellm, "post_call_rules", [_accepts_any_text])
+
+    choices: Final = tuple(chain.from_iterable(response.choices for response in _text_completion_stream(upstream)))
+
+    assert sorted(
+        (choice.index, choice.get("prompt_token_ids"))
+        for choice in choices
+        if choice.get("prompt_token_ids") is not None
+    ) == list(expected)
+    assert [choice.index for choice in choices if "token_ids" in choice] == []
+    assert all(
+        choice.get("text") or choice.get("finish_reason")
+        for choice in choices
+        if choice.get("prompt_token_ids") is not None
+    )
+
+
+def _rejects_a_two(text: str) -> bool:
+    return "2" not in text
+
+
+def test_text_completion_stream_sends_nothing_before_a_post_call_rule_rejects_its_first_text(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(litellm, "post_call_rules", [_rejects_a_two])
+    frames: Final = _text_completion_frames(
+        (
+            _completion_chunk("", None, prompt_token_ids=_SAY_HI_PROMPT_IDS, token_ids=[11]),
+            _completion_chunk(" 2", "stop", prompt_token_ids=None, token_ids=[17]),
+        )
+    )
+
+    with pytest.raises(MidStreamFallbackError, match="post-call-rule"):
+        next(frames)
+
+
+def test_text_completion_stream_sends_no_prompt_token_ids_of_a_choice_whose_first_text_a_post_call_rule_rejects(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(litellm, "post_call_rules", [_rejects_a_two])
+    frames: Final = _text_completion_frames(
+        (
+            _completion_chunk("", "length", index=0, prompt_token_ids=_SAY_HI_PROMPT_IDS, token_ids=[11]),
+            _completion_chunk("", None, index=1, prompt_token_ids=_COUNT_PROMPT_IDS, token_ids=[12]),
+            _completion_chunk(" 2", "stop", index=1, prompt_token_ids=None, token_ids=[17]),
+        )
+    )
+    first_frame: Final = next(frames)
+
+    with pytest.raises(MidStreamFallbackError, match="post-call-rule"):
+        next(frames)
+    assert [choice.get("prompt_token_ids") for choice in first_frame.choices if choice.index == 1] == []
 
 
 @pytest.mark.parametrize(
@@ -446,6 +641,34 @@ async def test_text_completion_stream_hides_only_the_usage_chunk_the_proxy_asked
     assert [
         None if frame.usage is None else (frame.usage.prompt_tokens, frame.usage.completion_tokens) for frame in frames
     ] == expected_usage
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("async_stream", (False, True))
+async def test_text_completion_stream_keeps_a_prompt_token_ids_only_frame_when_the_proxy_asked_for_usage(
+    async_stream: bool,
+) -> None:
+    prompt_only_frame: Final = ModelResponseStream(
+        choices=[StreamingChoices(index=0, delta=Delta(), prompt_token_ids=_SAY_HI_PROMPT_IDS)]
+    )
+    upstream: Final = (prompt_only_frame, *_stream_with_trailing_usage_chunk())
+
+    async def chunks() -> AsyncIterator[ModelResponseStream]:
+        for chunk in upstream:
+            yield chunk
+
+    wrapper: Final = TextCompletionStreamWrapper(
+        completion_stream=chunks() if async_stream else iter(upstream),
+        model="Qwen/Qwen3-0.6B",
+        stream_options={"include_usage": True},
+        usage_injected_by_proxy=True,
+    )
+    frames: Final = [frame async for frame in wrapper] if async_stream else list(wrapper)
+
+    assert [
+        (frame.choices[0].get("prompt_token_ids"), frame.choices[0].text, frame.choices[0].finish_reason)
+        for frame in frames
+    ] == [(_SAY_HI_PROMPT_IDS, None, None), (None, "Hi", None), (None, None, "length")]
 
 
 def test_text_completion_stream_keeps_a_finish_frame_but_hides_the_usage_the_proxy_asked_for() -> None:

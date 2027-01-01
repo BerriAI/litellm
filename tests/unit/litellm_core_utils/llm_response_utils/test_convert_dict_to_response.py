@@ -3469,6 +3469,33 @@ def test_vllm_choice_fields_cached_only_under_provider_specific_fields_come_back
     assert {field: dumped_choice.get(field, "missing") for field in vllm_choice_fields} == vllm_choice_fields
 
 
+@pytest.mark.parametrize("prompt_token_ids", [[45764, 15588, 13], None], ids=["ids", "null"])
+def test_a_chat_choices_prompt_token_ids_stay_under_its_provider_specific_fields(
+    prompt_token_ids: list[int] | None,
+) -> None:
+    upstream: Final = {
+        "id": "chatcmpl-1",
+        "object": "chat.completion",
+        "created": 1,
+        "model": "Qwen/Qwen3-0.6B",
+        "choices": [
+            {
+                "index": 0,
+                "message": {"role": "assistant", "content": "Hi"},
+                "finish_reason": "stop",
+                "prompt_token_ids": prompt_token_ids,
+            }
+        ],
+    }
+
+    response: Final = convert_to_model_response_object(response_object=upstream, model_response_object=ModelResponse())
+
+    assert isinstance(response, ModelResponse)
+    dumped_choice: Final = json.loads(response.model_dump_json())["choices"][0]
+    assert "prompt_token_ids" not in dumped_choice
+    assert dumped_choice["provider_specific_fields"]["prompt_token_ids"] == prompt_token_ids
+
+
 @pytest.mark.parametrize(
     "reported_cost",
     [

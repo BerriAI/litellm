@@ -43,7 +43,9 @@ from litellm.constants import (
     STREAM_CHUNK_CHOICE_FIELDS,
     STREAM_FINISH_CHOICE_FIELDS,
     STREAM_USAGE_METRICS_FIELD,
+    TEXT_COMPLETION_CHUNK_CHOICE_FIELDS,
     VLLM_FINISH_CHOICE_FIELDS,
+    VLLM_PROMPT_CHOICE_FIELDS,
 )
 from litellm.cost.shared.guardrail_cost import object_items
 from litellm.cost.shared.response_usage import served_service_tier
@@ -91,6 +93,7 @@ from litellm.types.router import GenericLiteLLMParams
 from litellm.types.utils import (
     CHOICE_LOGPROBS_OR_JSON,
     CacheCreationTokenDetails,
+    CallTypes,
     CompletionTokensDetailsWrapper,
     Delta,
     LlmProviders,
@@ -537,17 +540,36 @@ def _non_null_fields(fields: Mapping[str, object]) -> Mapping[str, object]:
     return MappingProxyType({field: value for field, value in fields.items() if value is not None})
 
 
-def _carries_chunk_choice_fields(choice: object) -> bool:
-    return any(attribute_or_none(choice, field) is not None for field in STREAM_CHUNK_CHOICE_FIELDS)
+def _field_names_released_under_rules(streamed_fields: Sequence[str]) -> tuple[str, ...]:
+    if not litellm.post_call_rules:
+        return tuple(streamed_fields)
+    return tuple(field for field in streamed_fields if field in VLLM_PROMPT_CHOICE_FIELDS)
 
 
-def _later_choice_indices_carrying_chunk_fields(upstream_chunk: object) -> frozenset[int]:
-    if litellm.post_call_rules:
-        return frozenset()
+def _released_chunk_choice_fields(fields: Mapping[str, object]) -> Mapping[str, object]:
+    if not litellm.post_call_rules:
+        return fields
+    return MappingProxyType({field: value for field, value in fields.items() if field in VLLM_PROMPT_CHOICE_FIELDS})
+
+
+def _merged_carried_field(field: str, carried: Mapping[str, object], current: Mapping[str, object]) -> object:
+    if field in VLLM_PROMPT_CHOICE_FIELDS:
+        return carried.get(field, current.get(field))
+    return [*object_items(carried.get(field)), *object_items(current.get(field))]
+
+
+def _carries_chunk_choice_fields(choice: object, fields: Sequence[str]) -> bool:
+    return any(attribute_or_none(choice, field) is not None for field in fields)
+
+
+def _later_choice_indices_carrying_chunk_fields(
+    upstream_chunk: object, released_fields: Sequence[str]
+) -> frozenset[int]:
     return frozenset(
         index
         for choice in object_items(attribute_or_none(upstream_chunk, "choices"))[1:]
-        if isinstance(index := attribute_or_none(choice, "index"), int) and _carries_chunk_choice_fields(choice)
+        if isinstance(index := attribute_or_none(choice, "index"), int)
+        and _carries_chunk_choice_fields(choice, released_fields)
     )
 
 
@@ -597,9 +619,11 @@ def _carries_payload(choice: StreamingChoices) -> bool:
     return choice.logprobs is not None or any(choice.delta.model_dump(exclude_none=True, exclude={"role"}).values())
 
 
-def _later_upstream_choice_carries_payload_its_finish_does_not_relay(upstream_chunk: object) -> bool:
+def _later_upstream_choice_carries_payload_its_finish_does_not_relay(
+    upstream_chunk: object, streamed_fields: Sequence[str]
+) -> bool:
     finish_chunk_yields_to_first_choice_fields: Final = bool(
-        _non_null_upstream_choice_fields(upstream_chunk, STREAM_CHUNK_CHOICE_FIELDS)
+        _non_null_upstream_choice_fields(upstream_chunk, streamed_fields)
     ) and not attribute_or_none(_upstream_first_choice(upstream_chunk), "finish_reason")
     return any(
         (
@@ -1614,7 +1638,9 @@ class CustomStreamWrapper:
                 "is_finished": is_finished,
                 "finish_reason": finish_reason,
                 "usage": usage,
-                "chunk_choice_fields": _non_null_upstream_choice_fields(chunk, STREAM_CHUNK_CHOICE_FIELDS),
+                "chunk_choice_fields": _non_null_upstream_choice_fields(
+                    chunk, self._streamed_chunk_choice_field_names()
+                ),
                 "choice_index": choice_index,
                 "sibling_finish_reason": finish_reason if choice_index != _CLOSING_CHOICE_INDEX else None,
             }
@@ -1815,7 +1841,9 @@ class CustomStreamWrapper:
             or getattr(model_response.choices[0].delta, "thinking_blocks", None)
             or getattr(model_response.choices[0].delta, "reasoning_details", None)
             or getattr(model_response.choices[0].delta, "refusal", None)
-            or _later_upstream_choice_carries_payload_its_finish_does_not_relay(response_obj.get("original_chunk"))
+            or _later_upstream_choice_carries_payload_its_finish_does_not_relay(
+                response_obj.get("original_chunk"), self._streamed_chunk_choice_field_names()
+            )
         ):
             return True
         else:
@@ -1953,10 +1981,8 @@ class CustomStreamWrapper:
 
         response_fields: Final[Mapping[str, object]] = response_obj
         is_chunk_non_empty: Final = self.is_chunk_non_empty(completion_obj, model_response, response_obj)
-        upstream_chunk_choice_fields: Final[Mapping[str, object]] = (
-            _NO_UPSTREAM_CHOICE_FIELDS
-            if litellm.post_call_rules
-            else response_obj.get("chunk_choice_fields", _NO_UPSTREAM_CHOICE_FIELDS)
+        upstream_chunk_choice_fields: Final = _released_chunk_choice_fields(
+            as_str_mapping(response_fields.get("chunk_choice_fields")) or _NO_UPSTREAM_CHOICE_FIELDS
         )
         chunk_choice_fields: Final = self._take_carried_chunk_choice_fields(response_obj, upstream_chunk_choice_fields)
         sibling_finish_reason: Final[str | None] = response_obj.get("sibling_finish_reason")
@@ -2075,8 +2101,9 @@ class CustomStreamWrapper:
             return sibling_chunk
         elif self.received_finish_reason is not None:
             chunk_upstream_index: Final = _response_choice_index(response_obj)
-            if chunk_choice_fields and self._streams_past_the_pending_finish(
-                model_response, response_obj, chunk_upstream_index
+            if chunk_choice_fields and (
+                self._holds_choice_fields_until_text(response_obj)
+                or self._streams_past_the_pending_finish(model_response, response_obj, chunk_upstream_index)
             ):
                 self.carried_chunk_choice_fields = MappingProxyType(
                     {**self.carried_chunk_choice_fields, chunk_upstream_index: chunk_choice_fields}
@@ -2159,6 +2186,11 @@ class CustomStreamWrapper:
             return model_response
         elif self._has_special_delta_content(model_response):
             return self._handle_special_delta_content(model_response)
+        elif chunk_choice_fields and litellm.post_call_rules:
+            self.carried_chunk_choice_fields = MappingProxyType(
+                {**self.carried_chunk_choice_fields, _response_choice_index(response_obj): chunk_choice_fields}
+            )
+            return self._batched_sibling_chunk(model_response, response_obj)
         elif chunk_choice_fields:
             choice_fields_chunk: Final = _choice_fields_chunk(
                 model_response, _response_choice_index(response_obj), chunk_choice_fields
@@ -2968,7 +3000,14 @@ class CustomStreamWrapper:
         emitted_indices: Final = frozenset(choice.index for choice in model_response.choices)
         model_response.choices.extend(
             self._sibling_choice(upstream_chunk, index, index in sibling_finish_reasons)
-            for index in sorted({*sibling_finish_reasons, *_later_choice_indices_carrying_chunk_fields(upstream_chunk)})
+            for index in sorted(
+                {
+                    *sibling_finish_reasons,
+                    *_later_choice_indices_carrying_chunk_fields(
+                        upstream_chunk, self._released_chunk_choice_field_names()
+                    ),
+                }
+            )
             if index not in emitted_indices
         )
         for choice in model_response.choices:
@@ -2984,7 +3023,14 @@ class CustomStreamWrapper:
         }
         sibling_choices: Final = [
             self._sibling_choice(upstream_chunk, index, index in sibling_finish_reasons)
-            for index in sorted({*sibling_finish_reasons, *_later_choice_indices_carrying_chunk_fields(upstream_chunk)})
+            for index in sorted(
+                {
+                    *sibling_finish_reasons,
+                    *_later_choice_indices_carrying_chunk_fields(
+                        upstream_chunk, self._released_chunk_choice_field_names()
+                    ),
+                }
+            )
         ]
         for choice in sibling_choices:
             if choice.index in sibling_finish_reasons:
@@ -2998,6 +3044,21 @@ class CustomStreamWrapper:
         if not sibling_choices:
             return None
         return model_response.model_copy(update={"choices": sibling_choices})
+
+    def _streamed_chunk_choice_field_names(self) -> tuple[str, ...]:
+        if self.custom_llm_provider == "text-completion-openai" and self._serves_a_text_completion_call():
+            return TEXT_COMPLETION_CHUNK_CHOICE_FIELDS
+        return STREAM_CHUNK_CHOICE_FIELDS
+
+    def _serves_a_text_completion_call(self) -> bool:
+        return self.logging_obj.call_type in (CallTypes.text_completion.value, CallTypes.atext_completion.value)
+
+    def _released_chunk_choice_field_names(self) -> tuple[str, ...]:
+        return _field_names_released_under_rules(self._streamed_chunk_choice_field_names())
+
+    @staticmethod
+    def _holds_choice_fields_until_text(response_obj: Mapping[str, object]) -> bool:
+        return bool(litellm.post_call_rules) and not response_obj.get("is_finished")
 
     def _streams_past_the_pending_finish(
         self, model_response: ModelResponseStream, response_obj: Mapping[str, object], upstream_index: int
@@ -3015,7 +3076,10 @@ class CustomStreamWrapper:
             upstream_chunk,
             index,
             self._take_carried_choice_fields_at(
-                index, _non_null_fields(_upstream_choice_fields_at(upstream_chunk, index, STREAM_CHUNK_CHOICE_FIELDS))
+                index,
+                _non_null_fields(
+                    _upstream_choice_fields_at(upstream_chunk, index, self._released_chunk_choice_field_names())
+                ),
             ),
         )
         gets_role: Final = (finishing or not self.is_delta_empty(sibling.delta)) and self._claim_role_for_choice(index)
@@ -3040,8 +3104,8 @@ class CustomStreamWrapper:
         )
         return MappingProxyType(
             {
-                field: [*object_items(carried.get(field)), *object_items(chunk_choice_fields.get(field))]
-                for field in STREAM_CHUNK_CHOICE_FIELDS
+                field: _merged_carried_field(field, carried, chunk_choice_fields)
+                for field in TEXT_COMPLETION_CHUNK_CHOICE_FIELDS
                 if field in carried or field in chunk_choice_fields
             }
         )

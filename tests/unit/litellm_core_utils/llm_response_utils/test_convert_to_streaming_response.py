@@ -146,6 +146,63 @@ async def test_a_replayed_stream_carries_the_cached_vllm_prompt_fields_on_its_fi
     assert rebuilt.model_dump(include=set(prompt_fields)) == prompt_fields
 
 
+@pytest.mark.parametrize("content", ["", "Hello world! How are you?"], ids=["single_frame", "sliced"])
+@pytest.mark.parametrize("replay", ["async", "sync"])
+@pytest.mark.asyncio
+async def test_a_replayed_stream_carries_a_cached_choices_prompt_token_ids_on_its_first_chunk_only(replay, content):
+    prompt_token_ids: Final = [45764, 15588, 13]
+    cached: Final = _async_payload(content=content)
+    cached["choices"][0]["prompt_token_ids"] = prompt_token_ids
+
+    chunks = await _collect_async(cached) if replay == "async" else list(convert_to_streaming_response(cached))
+    rebuilt = litellm.stream_chunk_builder(chunks=chunks)
+
+    assert [getattr(chunk.choices[0], "prompt_token_ids", None) for chunk in chunks] == [prompt_token_ids] + [None] * (
+        len(chunks) - 1
+    )
+    assert getattr(rebuilt.choices[0], "prompt_token_ids", None) == prompt_token_ids
+
+
+@pytest.mark.parametrize("replay", ["async", "sync"])
+@pytest.mark.asyncio
+async def test_a_replayed_stream_keeps_a_cached_choices_null_token_ids_on_its_first_chunk_only(replay):
+    cached: Final = _async_payload()
+    cached["choices"][0]["token_ids"] = None
+
+    chunks = await _collect_async(cached) if replay == "async" else list(convert_to_streaming_response(cached))
+    rebuilt = litellm.stream_chunk_builder(chunks=chunks)
+
+    assert [chunk.choices[0].model_dump(include={"token_ids"}) for chunk in chunks] == [{"token_ids": None}] + [{}] * (
+        len(chunks) - 1
+    )
+    assert rebuilt.choices[0].model_dump(include={"token_ids"}) == {"token_ids": None}
+
+
+class _PromptTokenIdsCountingTheirCopies(list[int]):
+    def __init__(self, ids: range, copies: Iterator[int]) -> None:
+        super().__init__(ids)
+        self.copies: Final = copies
+
+    def __deepcopy__(self, memo: dict[int, object] | None = None) -> list[int]:
+        next(self.copies)
+        return list(self)
+
+
+@pytest.mark.parametrize("replay", ["async", "sync"])
+@pytest.mark.asyncio
+async def test_a_replayed_stream_copies_a_cached_choices_prompt_token_ids_once_not_once_per_chunk(replay):
+    copies: Final = count()
+    cached: Final = _async_payload(content=" ".join(f"word{index}" for index in range(40)))
+    cached["choices"][0]["prompt_token_ids"] = _PromptTokenIdsCountingTheirCopies(range(4000), copies)
+
+    chunks: Final = await _collect_async(cached) if replay == "async" else list(convert_to_streaming_response(cached))
+
+    copied: Final = next(copies)
+    assert len(chunks) > 20
+    assert getattr(chunks[0].choices[0], "prompt_token_ids", None) == list(range(4000))
+    assert copied <= 1, f"{copied} copies of the prompt token ids over {len(chunks)} chunks"
+
+
 @pytest.mark.parametrize("cached_fields", [7, [1, 2], "", "x" * 5000], ids=["int", "list", "empty", "long"])
 @pytest.mark.asyncio
 async def test_the_async_replay_ignores_cached_provider_fields_that_are_not_an_object(cached_fields):

@@ -80,6 +80,7 @@ from litellm.constants import (
     SPEND_LOG_WRITE_BATCH_MAX_ROWS,
     TEAM_DELETE_TRANSACTION_TIMEOUT_SECONDS,
     VLLM_CHOICE_FIELDS,
+    VLLM_PROMPT_CHOICE_FIELDS,
 )
 from litellm.cost.realtime.calculator import BaseTokenUsageProcessor
 from litellm.cost.shared.model_resolution import (
@@ -892,16 +893,57 @@ def _holds_stream_payload(value: object) -> bool:
     return value not in _EMPTY_STREAM_VALUES
 
 
-def _choice_carries_only_token_ids(choice: object) -> bool:
+_TOKEN_ID_CHOICE_FIELDS: Final = ("index", "token_ids")
+_TOKEN_ID_AND_PROMPT_CHOICE_FIELDS: Final = (*_TOKEN_ID_CHOICE_FIELDS, *VLLM_PROMPT_CHOICE_FIELDS)
+_NO_CARRIED_PROMPT_IDS: Final[Mapping[int, object]] = MappingProxyType({})
+
+
+def _choice_carries_only_token_ids(choice: object, id_fields: tuple[str, ...] = _TOKEN_ID_CHOICE_FIELDS) -> bool:
     if stream_item_field(choice, "token_ids") is None or not isinstance(choice, BaseModel):
         return False
     fields: Final = _PLAIN_STREAM_FIELDS.validate_python(choice.model_dump())
-    return not any(_holds_stream_payload(value) for key, value in fields.items() if key not in ("index", "token_ids"))
+    return not any(_holds_stream_payload(value) for key, value in fields.items() if key not in id_fields)
 
 
 def _is_token_id_only_chunk(chunk: object) -> bool:
     choices: Final = stream_item_items(chunk, "choices")
-    return bool(choices) and all(_choice_carries_only_token_ids(choice) for choice in choices)
+    return bool(choices) and all(
+        _choice_carries_only_token_ids(choice, _TOKEN_ID_AND_PROMPT_CHOICE_FIELDS) for choice in choices
+    )
+
+
+def _prompt_ids_by_choice(chunk: object) -> Mapping[int, object]:
+    return MappingProxyType(
+        {
+            index: prompt_ids
+            for choice in stream_item_items(chunk, "choices")
+            if isinstance(index := stream_item_field(choice, "index"), int)
+            and (prompt_ids := stream_item_field(choice, "prompt_token_ids")) is not None
+        }
+    )
+
+
+def _choice_with_carried_prompt_ids(choice: object, carried: Mapping[int, object]) -> object:
+    index: Final = stream_item_field(choice, "index")
+    if not isinstance(choice, BaseModel) or not isinstance(index, int) or index not in carried:
+        return choice
+    return choice.model_copy(update={"prompt_token_ids": carried[index]})
+
+
+def _with_carried_prompt_ids(chunk: object, carried: Mapping[int, object]) -> object:
+    if not carried or not isinstance(chunk, BaseModel):
+        return chunk
+    choices: Final = stream_item_items(chunk, "choices")
+    return chunk.model_copy(update={"choices": [_choice_with_carried_prompt_ids(c, carried) for c in choices]})
+
+
+def _prompt_ids_still_owed(carried: Mapping[int, object], served: object) -> Mapping[int, object]:
+    if not carried:
+        return carried
+    served_indices: Final = frozenset(
+        stream_item_field(choice, "index") for choice in stream_item_items(served, "choices")
+    )
+    return MappingProxyType({index: ids for index, ids in carried.items() if index not in served_indices})
 
 
 def _survives_token_id_drop(choice: object) -> bool:
@@ -916,12 +958,22 @@ def _without_token_id_only_choices(chunk: object) -> object:
     return chunk.model_copy(update={"choices": kept})
 
 
+def _served_with_carried_prompt_ids(
+    chunk: object, carried: Mapping[int, object]
+) -> tuple[object, Mapping[int, object]]:
+    served: Final = _with_carried_prompt_ids(_without_token_id_only_choices(chunk), carried)
+    return served, _prompt_ids_still_owed(carried, served)
+
+
 async def _without_token_id_only_chunks(response: AsyncIterable[object]) -> AsyncGenerator[object, None]:
+    carried: Mapping[int, object] = _NO_CARRIED_PROMPT_IDS  # rebind-ok: prompt ids owed across chunks
     async for chunk in response:
         if _is_token_id_only_chunk(chunk):
             _drop_stream_chunk_token_ids(chunk)
+            carried = MappingProxyType({**_prompt_ids_by_choice(chunk), **carried})
             continue
-        yield _without_token_id_only_choices(chunk)
+        served, carried = _served_with_carried_prompt_ids(chunk, carried)
+        yield served
 
 
 def _is_messages_route(user_api_key_dict: UserAPIKeyAuth) -> bool:
