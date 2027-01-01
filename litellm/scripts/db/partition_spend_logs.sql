@@ -114,6 +114,8 @@ ALTER INDEX IF EXISTS "LiteLLM_SpendLogs_api_key_startTime_idx"
     RENAME TO "LiteLLM_SpendLogs_legacy_api_key_startTime_idx";
 ALTER INDEX IF EXISTS "LiteLLM_SpendLogs_litellm_call_id_idx"
     RENAME TO "LiteLLM_SpendLogs_legacy_litellm_call_id_idx";
+ALTER INDEX IF EXISTS "LiteLLM_SpendLogs_user_startTime_idx"
+    RENAME TO "LiteLLM_SpendLogs_legacy_user_startTime_idx";
 ALTER INDEX IF EXISTS "LiteLLM_SpendLogs_error_code_startTime_idx"
     RENAME TO "LiteLLM_SpendLogs_legacy_error_code_startTime_idx";
 
@@ -143,6 +145,9 @@ CREATE INDEX IF NOT EXISTS "LiteLLM_SpendLogs_session_id_idx"
 
 CREATE INDEX IF NOT EXISTS "LiteLLM_SpendLogs_api_key_startTime_idx"
     ON "LiteLLM_SpendLogs" ("api_key", "startTime");
+
+CREATE INDEX IF NOT EXISTS "LiteLLM_SpendLogs_user_startTime_idx"
+    ON "LiteLLM_SpendLogs" ("user", "startTime");
 
 -- Safety net: any row whose startTime has no explicit partition lands here so
 -- writes never fail. The cleanup job never drops the DEFAULT partition.

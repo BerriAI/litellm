@@ -16,6 +16,7 @@ from litellm_proxy_extras.prisma_toolchain import (
 )
 
 MIGRATION_LOCK_KEY: Final = int.from_bytes(b"llm_mig2", "big")
+DB_PUSH_LOCK_KEY: Final = int.from_bytes(b"llm_push", "big")
 PRISMA_ADVISORY_LOCK_KEY: Final = 72707369
 PRISMA_DISABLE_ADVISORY_LOCK_ENV_VAR: Final = "PRISMA_SCHEMA_DISABLE_ADVISORY_LOCK"
 MIGRATION_SESSION_PREFIX: Final = "litellm-migrate-"
@@ -212,18 +213,58 @@ def prisma_migration_lock(database_url: str) -> Generator[None, None, None]:
 
 
 @contextmanager
+def db_push_lock(database_url: str) -> Generator[None, None, None]:
+    """Mark a db push as running from its read of which request-log indexes exist until it ends, with a shared
+    hold of the db push lock on an autocommit connection, which keeps no snapshot open. An index build that
+    started in between would be in the database but not in db push's schema, and db push would drop it with a
+    plain DROP INDEX that stalls the table, so `held_migration_lock` refuses every index build step while one
+    is marked. db push itself never waits for a build, since a build on a large table, or one a killed pod
+    left running in Postgres, would keep the proxy from starting until it ends. Holds nothing without psycopg,
+    since no index build runs without it, or when the database cannot be reached, where db push fails anyway."""
+    if _psycopg_import_error() is not None:
+        yield
+        return
+    import psycopg
+
+    try:
+        connection: Final = psycopg.connect(database_url, connect_timeout=10, autocommit=True, client_encoding="utf8")
+    except psycopg.Error as exc:
+        logger.warning("Could not mark db push as running, so an index build may start during it: %s", exc)
+        yield
+        return
+    with connection:
+        connection.execute("SELECT pg_advisory_lock_shared(%s)", (DB_PUSH_LOCK_KEY,))
+        try:
+            yield
+        finally:
+            connection.execute("SELECT pg_advisory_unlock_shared(%s)", (DB_PUSH_LOCK_KEY,))
+
+
+@contextmanager
 def held_migration_lock(connection: "psycopg.Connection[tuple[object, ...]]") -> Generator[bool, None, None]:
     """A session-level, non-blocking hold of the migration coordinator lock on an autocommit
     connection, for DDL that cannot run inside a transaction (`CREATE INDEX CONCURRENTLY`).
     Yields whether the lock was acquired; a v2 resolver or another migration job's index build
-    holding it yields False. Released on exit."""
+    holding it yields False, and so does a db push `db_push_lock` marks as running. Released on exit."""
     from psycopg.rows import class_row
 
     with connection.cursor(row_factory=class_row(_LockResult)) as cursor:
         row: Final = cursor.execute("SELECT pg_try_advisory_lock(%s) AS acquired", (MIGRATION_LOCK_KEY,)).fetchone()
     acquired: Final = row is not None and row.acquired
     try:
-        yield acquired
+        yield acquired and no_db_push_running(connection)
     finally:
         if acquired:
             connection.execute("SELECT pg_advisory_unlock(%s)", (MIGRATION_LOCK_KEY,))
+
+
+def no_db_push_running(connection: "psycopg.Connection[tuple[object, ...]]") -> bool:
+    from psycopg.rows import class_row
+
+    with connection.cursor(row_factory=class_row(_LockResult)) as cursor:
+        row: Final = cursor.execute("SELECT pg_try_advisory_lock(%s) AS acquired", (DB_PUSH_LOCK_KEY,)).fetchone()
+    if row is None or not row.acquired:
+        logger.info("A db push is running, so this index build step waits for the next index build")
+        return False
+    connection.execute("SELECT pg_advisory_unlock(%s)", (DB_PUSH_LOCK_KEY,))
+    return True

@@ -5,9 +5,11 @@ recovery logic in `litellm_proxy_extras.ProxyExtrasDBManager.setup_database`
 (P3005 baseline + P3009/P3018 idempotent-error handling, retries, etc.), then
 builds the request-log indexes the migrations leave out
 (`litellm_proxy_extras.request_log_indexes`), waiting for them. The job exits
-non-zero when an index could not be built so that it is rerun. A serving proxy
-that runs the migrations itself builds the same indexes in the background once
-it serves.
+non-zero when an index could not be built so that it is rerun. An index whose
+size check and build outlast LITELLM_MIGRATION_DATA_CHECK_TIMEOUT is logged with
+the statement that builds it instead, since a rerun would run out of time again.
+A serving proxy that runs the migrations itself builds the same indexes in the
+background once it serves, with no time limit.
 
 Env vars:
   DATABASE_URL                  required unless it can be assembled at
@@ -23,6 +25,11 @@ Env vars:
                                 two LiteLLM versions contend for the same DB.
   USE_PRISMA_DB_PUSH            "true" → use `prisma db push` instead of
                                 `migrate deploy`. Default false.
+  LITELLM_MIGRATION_DATA_CHECK_TIMEOUT
+                                seconds the job spends checking and building
+                                its missing request-log indexes, all of them
+                                together, before it logs the statement that
+                                builds each one left and moves on. Default 600.
 """
 
 import os
@@ -42,8 +49,7 @@ def main() -> int:
 
     if not os.getenv("DATABASE_URL"):
         logger.error(
-            "DATABASE_URL is not set and could not be assembled from the "
-            "DATABASE_* env vars — cannot run migrations."
+            "DATABASE_URL is not set and could not be assembled from the DATABASE_* env vars — cannot run migrations."
         )
         return 1
 

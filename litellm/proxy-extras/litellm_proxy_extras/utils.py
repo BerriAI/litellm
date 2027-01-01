@@ -8,18 +8,20 @@ import subprocess
 import tempfile
 import threading
 import time
-from collections.abc import Callable, Mapping
-from contextlib import AbstractContextManager, ExitStack, nullcontext
+from collections.abc import Callable, Iterator, Mapping
+from contextlib import AbstractContextManager, ExitStack, contextmanager, nullcontext
 from dataclasses import dataclass, replace
+from functools import partial
 from pathlib import Path
 from typing import TYPE_CHECKING, Final, Protocol
 
 from litellm_proxy_extras import prisma_toolchain
 from litellm_proxy_extras._logging import logger
 from litellm_proxy_extras._redaction import _redact_credentials
+from litellm_proxy_extras.migration_data_checks import NO_MIGRATION_DATA_CHECK_TIMEOUT
 from litellm_proxy_extras.migration_dry_run import dry_run
 from litellm_proxy_extras.migration_dry_run import report as dry_run_report
-from litellm_proxy_extras.migration_lock import held_migration_lock
+from litellm_proxy_extras.migration_lock import db_push_lock, held_migration_lock
 from litellm_proxy_extras.prisma_toolchain import (
     PRISMA_COMMAND_TIMEOUT_ENV_VAR,
     PRISMA_MIGRATE_DEPLOY_TIMEOUT_ENV_VAR,
@@ -32,7 +34,9 @@ from litellm_proxy_extras.replica_identity import (
     apply_replica_identity_full,
 )
 from litellm_proxy_extras.request_log_indexes import (
+    BACKGROUND_RETRY_SECONDS,
     REQUEST_LOG_INDEXES,
+    db_push_schema_arguments,
     ensure_request_log_indexes,
     filter_request_log_index_diff,
 )
@@ -70,7 +74,6 @@ _MIGRATION_DEADLOCK_MARKER = "deadlock detected"
 _MIGRATION_LOCK_TIMEOUT_MARKER = "canceling statement due to lock timeout"
 INDEX_REPAIR_ADVISORY_LOCK_KEY: Final = int.from_bytes(b"litellm", "big")
 _TRANSIENT_INDEX_SUFFIX_RE: Final = re.compile(r"_cc(?:new|old)\d*$")
-_SIZE_CAPPED_REQUEST_LOG_INDEXES: Final = tuple(index for index in REQUEST_LOG_INDEXES if index.max_bytes is not None)
 _INVALID_LITELLM_INDEXES_SQL: Final = (
     "SELECT n.nspname AS schema, c.relname AS name, pg_size_pretty(pg_table_size(t.oid)) AS table_size, "
     't.relname AS "table" '
@@ -96,7 +99,10 @@ class _InvalidIndex:
 
     @property
     def left_to_the_request_log_index_build(self) -> bool:
-        return any(self.name == index.partition_index_name(self.table) for index in _SIZE_CAPPED_REQUEST_LOG_INDEXES)
+        """A request-log index or one of its partition copies, which the request-log index build drops and
+        rebuilds concurrently within the migration job's time budget, or leaves for an operator over its size
+        cap, where a REINDEX here would run with no limit before the proxy or the job gets any further."""
+        return any(self.name == index.partition_index_name(self.table) for index in REQUEST_LOG_INDEXES)
 
 
 MAX_MIGRATE_DEPLOY_ATTEMPTS = 4
@@ -1121,13 +1127,14 @@ class ProxyExtrasDBManager:
             original_dir = os.getcwd()
             os.chdir(migrations_dir)
             try:
-                prisma_toolchain.run_prisma(
-                    [_get_prisma_command(), "db", "push", "--accept-data-loss"],
-                    timeout=prisma_command_timeout(),
-                    env=_get_prisma_env(),
-                    stdout=None,
-                    stderr=None,
-                )
+                with ProxyExtrasDBManager.db_push_arguments(Path(migrations_dir) / "schema.prisma") as schema_arguments:
+                    prisma_toolchain.run_prisma(
+                        [_get_prisma_command(), "db", "push", "--accept-data-loss", *schema_arguments],
+                        timeout=prisma_command_timeout(),
+                        env=_get_prisma_env(),
+                        stdout=None,
+                        stderr=None,
+                    )
                 return True
             except (
                 subprocess.CalledProcessError,
@@ -1652,15 +1659,51 @@ class ProxyExtrasDBManager:
         """Build the indexes in `REQUEST_LOG_INDEXES` on the writer, in the schema the
         migrations target. Idempotent and never raises; False when an index is still
         missing or invalid, so the migration job reports it and gets rerun instead of
-        leaving the table unindexed until the next deploy."""
+        leaving the table unindexed until the next deploy. An index whose size check and
+        build outlast `LITELLM_MIGRATION_DATA_CHECK_TIMEOUT` is logged with the statement
+        that builds it and does not count, since a rerun would run out of time again."""
+        writer: Final = ProxyExtrasDBManager._request_log_index_writer()
+        return True if writer is None else build(*writer)
+
+    @staticmethod
+    def build_request_log_indexes_in_background() -> bool:
+        """`build_request_log_indexes` with no time limit on the size check or the build, trying an index again
+        every `BACKGROUND_RETRY_SECONDS` while another process holds the migration lock or a db push is running.
+        Nothing waits on a serving proxy's build, one cut off at the limit would leave the index unbuilt on every
+        boot, and one that gave up on a lock held by a build a killed pod left running in Postgres would leave the
+        rest unbuilt until the next boot."""
+        return ProxyExtrasDBManager.build_request_log_indexes(
+            partial(
+                ensure_request_log_indexes,
+                time_limit_seconds=lambda: NO_MIGRATION_DATA_CHECK_TIMEOUT,
+                retry_while_busy_seconds=BACKGROUND_RETRY_SECONDS,
+            )
+        )
+
+    @staticmethod
+    @contextmanager
+    def db_push_arguments(schema_path: Path) -> Iterator[tuple[str, ...]]:
+        """The extra `prisma db push` arguments that leave the request-log indexes to the
+        concurrent index build, so db push never builds one with a blocking CREATE INDEX. db push
+        is marked as running until it ends, so no index build starts after the schema copy is
+        made, which db push would then drop with a plain DROP INDEX."""
+        writer: Final = ProxyExtrasDBManager._request_log_index_writer()
+        if writer is None:
+            yield ()
+            return
+        with db_push_lock(writer[0]), db_push_schema_arguments(schema_path, *writer) as arguments:
+            yield arguments
+
+    @staticmethod
+    def _request_log_index_writer() -> tuple[str, str] | None:
+        """The writer URL and schema the request-log indexes are built in, None without a DATABASE_URL."""
         database_url: Final = os.environ.get("DATABASE_URL")
         if not database_url:
-            return True
+            return None
         direct_url: Final = ProxyExtrasDBManager._strip_prisma_query_params(
             os.environ.get("DIRECT_URL") or database_url
         )
-        schema: Final = ProxyExtrasDBManager._prisma_schema_param(database_url) or "public"
-        return build(direct_url, schema)
+        return direct_url, ProxyExtrasDBManager._prisma_schema_param(database_url) or "public"
 
     @staticmethod
     def run_migration_job(
@@ -1670,12 +1713,15 @@ class ProxyExtrasDBManager:
         build: Callable[[], bool] = build_request_log_indexes,
     ) -> bool:
         """The migration job's whole run: `setup_database`, then the request-log indexes,
-        built synchronously so the job exits only once they are in place. False when the
-        migrations failed or an index could not be built, so the Job is rerun."""
+        built synchronously so the job exits only once they are in place or ran out of
+        time. False when the migrations failed or an index could not be built, so the Job
+        is rerun."""
         return setup(use_migrate, use_v2_resolver) and build()
 
     @staticmethod
-    def start_request_log_index_build(build: Callable[[], bool] = build_request_log_indexes) -> threading.Thread:
+    def start_request_log_index_build(
+        build: Callable[[], bool] = build_request_log_indexes_in_background,
+    ) -> threading.Thread:
         """A serving proxy that ran the migrations itself (schema updates not disabled)
         builds the request-log indexes on a daemon thread, so a long build never delays
         readiness. A build that could not finish is logged and picked up by the next boot
@@ -1874,13 +1920,14 @@ class ProxyExtrasDBManager:
                     # Use prisma db push with increased timeout
                     ProxyExtrasDBManager.raise_if_lens_rename_pending()
                     ProxyExtrasDBManager.raise_if_customer_member_budget_rename_pending()
-                    prisma_toolchain.run_prisma(
-                        [_get_prisma_command(), "db", "push", "--accept-data-loss"],
-                        timeout=prisma_command_timeout(),
-                        stdout=None,
-                        stderr=None,
-                        env=_get_prisma_env(),
-                    )
+                    with ProxyExtrasDBManager.db_push_arguments(Path(schema_path)) as schema_arguments:
+                        prisma_toolchain.run_prisma(
+                            [_get_prisma_command(), "db", "push", "--accept-data-loss", *schema_arguments],
+                            timeout=prisma_command_timeout(),
+                            stdout=None,
+                            stderr=None,
+                            env=_get_prisma_env(),
+                        )
                     return True
             except subprocess.TimeoutExpired:
                 logger.error(

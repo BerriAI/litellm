@@ -39,6 +39,7 @@ _ALIGNMENT: Final = MappingProxyType({"c": 1, "s": 2, "i": 4, "d": 8})
 _OCTET_LENGTH_TYPES: Final = frozenset({"text", "varchar", "bpchar", "bytea", "name"})
 MIGRATION_DATA_CHECK_TIMEOUT_ENV_VAR: Final = "LITELLM_MIGRATION_DATA_CHECK_TIMEOUT"
 DEFAULT_MIGRATION_DATA_CHECK_TIMEOUT_SECONDS: Final = 600.0
+NO_MIGRATION_DATA_CHECK_TIMEOUT: Final = 0.0
 REFUSAL: Final = "Existing rows would make a pending schema change fail:"
 
 Kind = Literal["too_long"]
@@ -97,7 +98,8 @@ ColumnTypeLookup = Callable[[str, str], ColumnType | None]
 
 
 def migration_data_check_timeout_seconds() -> float:
-    """Seconds one count query may run before the preflight gives up on verifying it."""
+    """Seconds one count query may run before the preflight gives up on verifying it, and the most the
+    migration job spends checking and building its missing request-log indexes, all of them together."""
     raw: Final = os.getenv(MIGRATION_DATA_CHECK_TIMEOUT_ENV_VAR)
     if raw is None:
         return DEFAULT_MIGRATION_DATA_CHECK_TIMEOUT_SECONDS
@@ -332,6 +334,19 @@ def _run_check(
     return BlockedChange(check, rows, _too_long_detail(check, types, values, limit_bytes))
 
 
+def set_statement_timeout(connection: "psycopg.Connection[tuple[object, ...]]", milliseconds: int | str) -> None:
+    """Set the session's statement timeout. Before Postgres 17, a timeout that fires just as a statement
+    finishes cancels the next statement instead, before it runs, so a SET cancelled that way is sent again."""
+    import psycopg
+    from psycopg import sql
+
+    statement: Final = sql.SQL("SET statement_timeout = {}").format(sql.Literal(milliseconds))
+    try:
+        connection.execute(statement)
+    except psycopg.errors.QueryCanceled:
+        connection.execute(statement)
+
+
 def find_blockers(
     connection: "psycopg.Connection[tuple[object, ...]]",
     schema: str,
@@ -339,15 +354,15 @@ def find_blockers(
     timeout_seconds: float = DEFAULT_MIGRATION_DATA_CHECK_TIMEOUT_SECONDS,
 ) -> tuple[Finding, ...]:
     """Run every applicable check read-only, each under `timeout_seconds`. Never writes
-    and never takes a table lock; a check that times out is a finding, not a pass."""
+    and never takes a table lock; a check that times out is a finding, not a pass. Only the
+    table scans run under the time limit, so a limit too short for the catalog lookups still
+    reports the scans as unverified."""
     from psycopg import sql
 
     previous_timeout: Final = connection.execute("SHOW statement_timeout").fetchone()
     previous_read_only: Final = connection.execute("SHOW default_transaction_read_only").fetchone()
     block_size: Final = connection.execute("SHOW block_size").fetchone()
     limit_bytes: Final = btree_max_entry_bytes(int(str(block_size[0])) if block_size else DEFAULT_BLOCK_SIZE)
-    connection.execute("SET default_transaction_read_only = on")
-    connection.execute(sql.SQL("SET statement_timeout = {}").format(sql.Literal(int(timeout_seconds * 1000))))
     column_type: Final = column_type_lookup(connection, schema)
     typed: Final = tuple((check, _column_types(check, column_type)) for check in checks)
     applicable: Final = tuple(
@@ -355,17 +370,19 @@ def find_blockers(
         for check, types in typed
         if _applies(connection, schema, check, types)
     )
-    results: Final = tuple(
-        _run_check(connection, schema, check, types, limit_bytes, timeout_seconds) for check, types in applicable
-    )
-    connection.execute(
-        sql.SQL("SET statement_timeout = {}").format(sql.Literal(str(previous_timeout[0]) if previous_timeout else "0"))
-    )
-    connection.execute(
-        sql.SQL("SET default_transaction_read_only = {}").format(
-            sql.Literal(str(previous_read_only[0]) if previous_read_only else "off")
+    connection.execute("SET default_transaction_read_only = on")
+    set_statement_timeout(connection, int(timeout_seconds * 1000))
+    try:
+        results: Final = tuple(
+            _run_check(connection, schema, check, types, limit_bytes, timeout_seconds) for check, types in applicable
         )
-    )
+    finally:
+        set_statement_timeout(connection, str(previous_timeout[0]) if previous_timeout else "0")
+        connection.execute(
+            sql.SQL("SET default_transaction_read_only = {}").format(
+                sql.Literal(str(previous_read_only[0]) if previous_read_only else "off")
+            )
+        )
     return tuple(result for result in results if result is not None)
 
 

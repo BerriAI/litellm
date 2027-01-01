@@ -1,6 +1,6 @@
-from pathlib import Path
-from typing import Final
+from typing import Final, cast
 
+import psycopg
 import pytest
 from litellm_proxy_extras.migration_data_checks import (
     DEFAULT_MIGRATION_DATA_CHECK_TIMEOUT_SECONDS,
@@ -14,6 +14,7 @@ from litellm_proxy_extras.migration_data_checks import (
     checks_for_index,
     migration_data_check_timeout_seconds,
     report,
+    set_statement_timeout,
 )
 
 
@@ -91,3 +92,26 @@ def test_the_scan_timeout_comes_from_the_environment_and_falls_back_on_garbage(
     else:
         monkeypatch.setenv(MIGRATION_DATA_CHECK_TIMEOUT_ENV_VAR, raw)
     assert migration_data_check_timeout_seconds() == expected
+
+
+class _ConnectionWithAStaleTimeout:
+    """Answers the first statement the way Postgres 16 does when the previous statement's timeout fired as it
+    finished: cancelled before it runs."""
+
+    def __init__(self) -> None:
+        self.ran: list[str] = []
+        self.cancelled: list[str] = []
+
+    def execute(self, statement: psycopg.sql.Composable) -> None:
+        text: Final = statement.as_string(None)
+        if not self.cancelled:
+            self.cancelled.append(text)
+            raise psycopg.errors.QueryCanceled("canceling statement due to statement timeout")
+        self.ran.append(text)
+
+
+def test_a_set_that_a_stale_statement_timeout_cancelled_is_sent_again_and_runs() -> None:
+    connection: Final = _ConnectionWithAStaleTimeout()
+    set_statement_timeout(cast("psycopg.Connection[tuple[object, ...]]", connection), 0)
+    assert connection.cancelled == ["SET statement_timeout = 0"]
+    assert connection.ran == ["SET statement_timeout = 0"]
