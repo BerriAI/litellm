@@ -1503,6 +1503,38 @@ async fn a_reset_redis_refused_lands_once_redis_takes_writes_again(
     .await;
 }
 
+/// A reset Redis refused through a long outage is sent again every second, so it lands within
+/// about a second of Redis taking writes again, not after a wait that grew with the outage.
+#[tokio::test]
+async fn a_reset_refused_through_a_long_outage_lands_within_seconds_of_recovery() {
+    let deployment = RedisDeployment::start(Topology::Standalone).await.unwrap();
+    let raw = connect(&deployment);
+    let pod = store(Some(connect(&deployment)));
+    let counter = team("t");
+    pod.increment(&counter, Number::Float(20.0)).await.unwrap();
+
+    refuse_writes(&deployment, true).await;
+    let refused = pod.set(&counter, Number::Float(0.0), None).await;
+    tokio::time::sleep(Duration::from_millis(12_200)).await;
+    refuse_writes(&deployment, false).await;
+    let recovered = tokio::time::Instant::now();
+    litellm_redis_testing::eventually(async || {
+        raw.send(commands::get::<String>(&counter.key()))
+            .await
+            .unwrap()
+            .is_none()
+            .then_some(())
+    })
+    .await;
+
+    assert!(refused.is_err());
+    assert!(
+        recovered.elapsed() < Duration::from_secs(2),
+        "{:?}",
+        recovered.elapsed()
+    );
+}
+
 /// The resend of a reset Redis refused lands after an admin set the spend again through another
 /// pod: the counter is dropped rather than set back, and the newer reset's fence stays, so the
 /// next read reseeds the newer spend from the row.

@@ -60,10 +60,9 @@ const RESET_FENCE: &str = "reset_fence";
 /// The fence of a reset that does not know the spend it left, which holds every repair off.
 const FENCE_HOLDS_ALL: &str = "-";
 
-/// How soon a spend reset Redis refused is sent again, the wait doubling up to
-/// [`RESET_RETRY_MAX`].
-const RESET_RETRY_FIRST: Duration = Duration::from_secs(1);
-const RESET_RETRY_MAX: Duration = Duration::from_secs(5);
+/// How often a spend reset Redis refused is sent again, which bounds how long it outlasts the
+/// outage.
+const RESET_RETRY_EVERY: Duration = Duration::from_secs(1);
 
 /// How many locks [`SpendCounters::lock_seeds`] spreads the counters over. Two counters share one
 /// only when their keys hash to it, so a seed rarely waits on an unrelated counter, and the memory
@@ -761,9 +760,8 @@ impl SpendCounters {
 
     /// Queues `refused` to be sent again, each until Redis takes it, a newer reset of its counter is
     /// sent from this process, or its twin has had time to expire on its own. One task per process
-    /// sends every queued reset in one pipeline, waiting a second at first and doubling up to
-    /// [`RESET_RETRY_MAX`] while Redis refuses, so a bulk reset during an outage costs each worker
-    /// one pipeline a tick. A resend drops the counter rather than writing the spend back, so the
+    /// sends every queued reset in one pipeline every [`RESET_RETRY_EVERY`] while Redis refuses,
+    /// so a bulk reset during an outage costs each worker one pipeline a tick. A resend drops the counter rather than writing the spend back, so the
     /// next read reseeds it from the row, which holds any newer reset another process sent
     /// meanwhile, and it fences only a counter no newer reset has fenced.
     fn queue_resends(self: &Arc<Self>, refused: Vec<(Reset, u64)>, give_up_after: Duration) {
@@ -786,9 +784,8 @@ impl SpendCounters {
     }
 
     async fn drain_resends(self: Arc<Self>) {
-        let mut wait = RESET_RETRY_FIRST;
         loop {
-            tokio::time::sleep(wait).await;
+            tokio::time::sleep(RESET_RETRY_EVERY).await;
             let due = self.due_resends();
             let Some(remote) = self.cache.redis().get().filter(|_| !due.is_empty()) else {
                 self.resending.store(false, Ordering::Release);
@@ -798,18 +795,12 @@ impl SpendCounters {
                 continue;
             };
             let outcomes = write_resent_resets(remote, due.iter().map(|(reset, _)| reset)).await;
-            let refused = outcomes.iter().any(Result::is_err);
             let landed: Vec<(Reset, u64)> = due
                 .into_iter()
                 .zip(outcomes)
                 .filter_map(|(claim, outcome)| outcome.is_ok().then_some(claim))
                 .collect();
             self.finish_resends(&landed);
-            wait = if refused {
-                (wait * 2).min(RESET_RETRY_MAX)
-            } else {
-                RESET_RETRY_FIRST
-            };
         }
     }
 
