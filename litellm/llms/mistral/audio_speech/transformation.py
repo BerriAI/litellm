@@ -13,6 +13,8 @@ from typing import TYPE_CHECKING, Final
 import httpx
 from pydantic import ConfigDict, TypeAdapter, ValidationError
 
+from litellm._logging import verbose_logger
+from litellm.litellm_core_utils import model_cost_table
 from litellm.litellm_core_utils.url_utils import ensure_api_route, join_api_base
 from litellm.llms.base_llm.chat.transformation import BaseLLMException
 from litellm.llms.base_llm.text_to_speech.transformation import (
@@ -57,6 +59,16 @@ class MistralTextToSpeechConfig(BaseTextToSpeechConfig):
         }
     )
 
+    FORWARDED_REQUEST_FIELDS: Final[tuple[str, ...]] = (
+        "expressiveness",
+        "phoneme_hints",
+        "prompt_cache_key",
+        "watermarking",
+    )
+    COST_MAP_FLAG_BY_FIELD: Final[MappingProxyType[str, str]] = MappingProxyType(
+        {"expressiveness": "mistral_supports_expressiveness", "phoneme_hints": "mistral_supports_phoneme_hints"}
+    )
+
     def get_supported_openai_params(
         self, model: str
     ) -> list[str]:  # mutable-ok: base class contract returns a plain list
@@ -84,17 +96,46 @@ class MistralTextToSpeechConfig(BaseTextToSpeechConfig):
         voice: object = None,
         drop_params: bool = False,
         kwargs: Mapping[str, object] | None = None,
-    ) -> tuple[str | None, dict[str, str]]:  # mutable-ok: base class contract returns a plain dict
+    ) -> tuple[str | None, dict[str, object]]:  # mutable-ok: base class contract returns a plain dict
         response_format: Final = optional_params.get("response_format")
         ref_audio: Final = kwargs.get("ref_audio") if kwargs else None
         voice_id_kwarg: Final = kwargs.get("voice_id") if kwargs else None
         mapped_voice: Final = self._resolve_voice_id(voice) or self._resolve_voice_id(voice_id_kwarg)
-        mapped_params: Final = {
+        mapped_params: Final[dict[str, object]] = {  # mutable-ok: base class contract returns a plain dict
             key: value
             for key, value in (("response_format", response_format), ("ref_audio", ref_audio))
             if isinstance(value, str)
         }
-        return mapped_voice, mapped_params
+        caller_kwargs: Final = kwargs or {}
+        additional_drop_params: Final = caller_kwargs.get("additional_drop_params")
+        requested_params: Final = {
+            key: value
+            for key in self.FORWARDED_REQUEST_FIELDS
+            if not (isinstance(additional_drop_params, (list, tuple)) and key in additional_drop_params)
+            and (value := caller_kwargs.get(key)) is not None
+        }
+        unsupported_fields: Final = sorted(
+            self._fields_the_cost_map_does_not_mark_supported(model) & requested_params.keys()
+        )
+        if unsupported_fields:
+            verbose_logger.warning(
+                "The cost map does not mark Mistral model %s as supporting %s, so LiteLLM is not sending them",
+                model,
+                unsupported_fields,
+            )
+        forwarded_params: Final = {
+            key: value for key, value in requested_params.items() if key not in unsupported_fields
+        }
+        return mapped_voice, {**mapped_params, **forwarded_params}
+
+    def _fields_the_cost_map_does_not_mark_supported(self, model: str) -> frozenset[str]:
+        try:
+            row: Final = _JSON_OBJECT.validate_python(
+                model_cost_table.published().get(f"mistral/{model.removeprefix('mistral/')}")
+            )
+        except ValidationError:
+            return frozenset(self.COST_MAP_FLAG_BY_FIELD)
+        return frozenset(field for field, flag in self.COST_MAP_FLAG_BY_FIELD.items() if row.get(flag) is not True)
 
     def validate_environment(
         self,
@@ -141,6 +182,11 @@ class MistralTextToSpeechConfig(BaseTextToSpeechConfig):
                 **({"voice_id": voice} if voice else {}),
                 **({"response_format": response_format} if isinstance(response_format, str) else {}),
                 **({"ref_audio": ref_audio} if isinstance(ref_audio, str) else {}),
+                **{
+                    key: value
+                    for key in self.FORWARDED_REQUEST_FIELDS
+                    if (value := optional_params.get(key)) is not None
+                },
             },
             "headers": {"Content-Type": "application/json"},
         }
