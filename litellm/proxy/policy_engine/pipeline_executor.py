@@ -144,6 +144,9 @@ class _StreamRewriteObserver(CustomGuardrail):
     def structured_messages_cover_full_request(self) -> bool:
         return self.inner.structured_messages_cover_full_request()
 
+    def scans_output_reasoning(self, request_data: Mapping[str, object]) -> bool:
+        return self.inner.scans_output_reasoning(request_data)
+
     @_logged_by_inner_guardrail
     async def apply_guardrail(
         self,

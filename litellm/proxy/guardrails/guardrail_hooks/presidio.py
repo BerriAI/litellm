@@ -31,7 +31,7 @@ from datetime import datetime
 from functools import lru_cache, reduce
 from itertools import accumulate, chain, count, groupby, pairwise
 from types import MappingProxyType
-from typing import TYPE_CHECKING, Final, Literal, NamedTuple, Optional, Protocol, TypeAlias, cast
+from typing import TYPE_CHECKING, Final, Literal, NamedTuple, Optional, Protocol, TypeAlias, TypeVar, cast
 
 import aiohttp
 from pydantic import ConfigDict, JsonValue, TypeAdapter, with_config
@@ -46,11 +46,14 @@ from litellm.constants import (
     PRESIDIO_ANALYZE_CHUNK_OVERLAP_CHARS,
 )
 from litellm.litellm_core_utils.core_helpers import (
+    as_object_list,
+    as_str_mapping,
     attribute_items,
     attribute_or_none,
     float_of,
     int_of,
     require_attributes,
+    set_item,
 )
 from litellm.types.utils import GenericGuardrailAPIInputs
 
@@ -149,6 +152,221 @@ def _write_attribute(target: object, name: str, value: object) -> None:
     setattr(target, name, value)
 
 
+def _anthropic_block_text(block: object, text_keys: Mapping[object, str]) -> tuple[str, str] | None:
+    fields: Final = as_str_mapping(block) or {}
+    key: Final = text_keys.get(fields.get("type"))
+    text: Final = fields.get(key) if key is not None else None
+    return (key, text) if key is not None and isinstance(text, str) else None
+
+
+def _continues_the_block_before(previous: object, block: object) -> bool:
+    signature: Final = (as_str_mapping(block) or {}).get("signature")
+    return bool(signature) and (as_str_mapping(previous) or {}).get("signature") == signature
+
+
+def _thinking_block_runs(blocks: Sequence[object]) -> tuple[Sequence[object], ...]:
+    """Blocks grouped into the blocks the model wrote: a streamed Mistral reply signs each fragment of one block alike."""
+    starts: Final = tuple(
+        position
+        for position, block in enumerate(blocks)
+        if not position or not _continues_the_block_before(blocks[position - 1], block)
+    )
+    return tuple(blocks[start:end] for start, end in zip(starts, (*starts[1:], len(blocks))))
+
+
+def _run_thinking(run: Sequence[object]) -> str | None:
+    texts: Final = tuple(
+        thinking for block in run if isinstance(thinking := (as_str_mapping(block) or {}).get("thinking"), str)
+    )
+    return "".join(texts) if texts else None
+
+
+def _thinking_texts(blocks: object) -> tuple[str, ...]:
+    return tuple(
+        thinking
+        for run in _thinking_block_runs(as_object_list(blocks) or ())
+        if (thinking := _run_thinking(run)) is not None
+    )
+
+
+_REASONING_ITEM_PARTS: Final = ("summary", "content")
+
+
+def _reasoning_item_parts(item: object) -> tuple[object, ...]:
+    fields: Final = as_str_mapping(item) or {}
+    return tuple(chain.from_iterable(as_object_list(fields.get(part)) or () for part in _REASONING_ITEM_PARTS))
+
+
+def _reasoning_item_texts(items: object) -> tuple[str, ...]:
+    parts: Final = chain.from_iterable(_reasoning_item_parts(item) for item in as_object_list(items) or ())
+    return tuple(text for part in parts if isinstance(text := (as_str_mapping(part) or {}).get("text"), str))
+
+
+def _entry_with_masked_field(entry: object, field: str, masked: Mapping[str, str]) -> object:
+    fields: Final = as_str_mapping(entry)
+    text: Final = fields.get(field) if fields is not None else None
+    if fields is None or not isinstance(text, str):
+        return entry
+    return {**fields, field: masked.get(text, text)}
+
+
+def _entry_with_text(entry: object, field: str, text: str) -> object:
+    fields: Final = as_str_mapping(entry)
+    return entry if fields is None else {**fields, field: text}
+
+
+def _masked_thinking_run(run: Sequence[object], masked: Mapping[str, str]) -> tuple[object, ...]:
+    joined: Final = _run_thinking(run)
+    if len(run) == 1 or joined is None or masked.get(joined, joined) == joined:
+        return tuple(_entry_with_masked_field(block, "thinking", masked) for block in run)
+    return (
+        _entry_with_text(run[0], "thinking", masked[joined]),
+        *(_entry_with_text(b, "thinking", "") for b in run[1:]),
+    )
+
+
+def _with_masked_thinking(blocks: object, masked: Mapping[str, str]) -> object:
+    entries: Final = as_object_list(blocks)
+    if entries is None:
+        return blocks
+    return list(chain.from_iterable(_masked_thinking_run(run, masked) for run in _thinking_block_runs(entries)))
+
+
+def _reasoning_item_with_masked_text(item: object, masked: Mapping[str, str]) -> object:
+    fields: Final = as_str_mapping(item) or {}
+    return {
+        **fields,
+        **{
+            part: [_entry_with_masked_field(entry, "text", masked) for entry in entries]
+            for part in _REASONING_ITEM_PARTS
+            if (entries := as_object_list(fields.get(part))) is not None
+        },
+    }
+
+
+def _with_masked_reasoning_items(items: object, masked: Mapping[str, str]) -> object:
+    return [_reasoning_item_with_masked_text(item, masked) for item in as_object_list(items) or ()]
+
+
+_REASONING_DETAIL_TEXT_KEYS: Final = ("text", "summary")
+
+
+def _string_values(entry: object, keys: Sequence[str]) -> tuple[str, ...]:
+    fields: Final = as_str_mapping(entry) or {}
+    return tuple(text for key in keys if isinstance(text := fields.get(key), str))
+
+
+def _reasoning_detail_texts(details: object) -> tuple[str, ...]:
+    return tuple(
+        chain.from_iterable(
+            _string_values(detail, _REASONING_DETAIL_TEXT_KEYS) for detail in as_object_list(details) or ()
+        )
+    )
+
+
+def _bedrock_reasoning_texts(blocks: object) -> tuple[str, ...]:
+    return tuple(
+        chain.from_iterable(
+            _string_values((as_str_mapping(block) or {}).get("reasoningText"), ("text",))
+            for block in as_object_list(blocks) or ()
+        )
+    )
+
+
+def _reasoning_texts_of(holder: Mapping[str, object]) -> tuple[str, ...]:
+    """Every reasoning text a chat message or its provider_specific_fields holds, whichever provider shape it took."""
+    return (
+        *_string_values(holder, ("reasoning_content", "reasoning")),
+        *_thinking_texts(holder.get("thinking_blocks")),
+        *_reasoning_item_texts(holder.get("reasoning_items")),
+        *_reasoning_detail_texts(holder.get("reasoning_details")),
+        *_bedrock_reasoning_texts(holder.get("reasoningContentBlocks")),
+        *_string_values(holder.get("reasoningContent"), ("text",)),
+    )
+
+
+def _entry_with_masked_fields(entry: object, keys: Sequence[str], masked: Mapping[str, str]) -> object:
+    fields: Final = as_str_mapping(entry)
+    if fields is None:
+        return entry
+    return {**fields, **{key: masked.get(text, text) for key in keys if isinstance(text := fields.get(key), str)}}
+
+
+def _with_masked_entries(entries: object, mask_entry: Callable[[object], object]) -> object:
+    listed: Final = as_object_list(entries)
+    return entries if listed is None else [mask_entry(entry) for entry in listed]
+
+
+def _bedrock_block_with_masked_text(block: object, masked: Mapping[str, str]) -> object:
+    fields: Final = as_str_mapping(block)
+    if fields is None or "reasoningText" not in fields:
+        return block
+    return {**fields, "reasoningText": _entry_with_masked_fields(fields["reasoningText"], ("text",), masked)}
+
+
+def _masked_reasoning_of(holder: Mapping[str, object], masked: Mapping[str, str]) -> Mapping[str, object]:
+    """The reasoning entries of ``holder`` that carry text, rebuilt with that text masked."""
+    rebuilt: Final[Mapping[str, Callable[[object], object]]] = {
+        "reasoning_content": lambda text: masked.get(text, text) if isinstance(text, str) else text,
+        "reasoning": lambda text: masked.get(text, text) if isinstance(text, str) else text,
+        "thinking_blocks": lambda blocks: _with_masked_thinking(blocks, masked),
+        "reasoning_items": lambda items: _with_masked_reasoning_items(items, masked),
+        "reasoning_details": lambda details: _with_masked_entries(
+            details, lambda detail: _entry_with_masked_fields(detail, _REASONING_DETAIL_TEXT_KEYS, masked)
+        ),
+        "reasoningContentBlocks": lambda blocks: _with_masked_entries(
+            blocks, lambda block: _bedrock_block_with_masked_text(block, masked)
+        ),
+        "reasoningContent": lambda content: _entry_with_masked_fields(content, ("text",), masked),
+    }
+    return {key: rebuild(holder[key]) for key, rebuild in rebuilt.items() if holder.get(key) is not None}
+
+
+_MESSAGE_REASONING_FIELDS: Final = (
+    "reasoning_content",
+    "reasoning",
+    "thinking_blocks",
+    "reasoning_items",
+    "reasoning_details",
+)
+
+
+async def _masked_reasoning_fields(
+    message: object, masked_text: Callable[[str], Awaitable[str]]
+) -> Mapping[str, object]:
+    """The message's reasoning fields with their thinking text masked, or none when masking changed nothing."""
+    own_fields: Final = {field: attribute_or_none(message, field) for field in _MESSAGE_REASONING_FIELDS}
+    provider_fields: Final = as_str_mapping(attribute_or_none(message, "provider_specific_fields"))
+    texts: Final = (*_reasoning_texts_of(own_fields), *_reasoning_texts_of(provider_fields or {}))
+    distinct_texts: Final = tuple(text for index, text in enumerate(texts) if text and text not in texts[:index])
+    masked: Final = MappingProxyType({text: await masked_text(text) for text in distinct_texts})
+    if all(text == result for text, result in masked.items()):
+        return MappingProxyType({})
+    return MappingProxyType(
+        {
+            **_masked_reasoning_of(own_fields, masked),
+            **(
+                {"provider_specific_fields": {**provider_fields, **_masked_reasoning_of(provider_fields, masked)}}
+                if provider_fields is not None
+                else {}
+            ),
+        }
+    )
+
+
+_Unscanned = TypeVar("_Unscanned")
+
+
+async def _as_it_came_if_the_analyzer_fails(masking: Awaitable[_Unscanned], as_it_came: _Unscanned) -> _Unscanned:
+    try:
+        return await masking
+    except (BlockedPiiEntityError, GuardrailRaisedException):
+        raise
+    except Exception as e:  # noqa: BLE001  # thinking went unscanned before, so a failed call leaves it so, not the reply
+        verbose_proxy_logger.error("Presidio could not mask the reply's thinking, so it is sent as it came: %s", e)
+        return as_it_came
+
+
 _LoopSemaphores = dict[asyncio.AbstractEventLoop, asyncio.Semaphore]
 
 
@@ -241,6 +459,14 @@ def _string_pii_tokens(pii_tokens: object) -> Mapping[str, str]:
 
 _TokenCounts: TypeAlias = Mapping[str, int]
 _NO_COUNTS: Final[_TokenCounts] = MappingProxyType({})
+_RESTORED_BLOCK_TEXT_KEYS: Final[Mapping[object, str]] = MappingProxyType({"text": "text"})
+_MASKED_BLOCK_TEXT_KEYS: Final[Mapping[object, str]] = MappingProxyType(
+    {**_RESTORED_BLOCK_TEXT_KEYS, "thinking": "thinking"}
+)
+
+
+def _request_metadata(request_data: Mapping[str, object]) -> Mapping[str, object]:
+    return as_str_mapping(request_data.get("metadata")) or {}
 
 
 def _reused_pii_tokens(metadata: Mapping[str, object]) -> _TokenCounts:
@@ -755,6 +981,8 @@ class _OPTIONAL_PresidioPIIMasking(CustomGuardrail):
         presidio_entities_deny_list: list[PiiEntityType | str] | None = None,
         presidio_analyze_chunk_size_bytes: int | None = None,
         mask_tool_calls: bool = False,
+        reasoning_checked_by: CustomGuardrail | None = None,
+        streamed_reasoning_masked_elsewhere: bool = False,
         _callback_role: Literal["scan", "restore"] | None = None,
         **kwargs,
     ):
@@ -771,6 +999,8 @@ class _OPTIONAL_PresidioPIIMasking(CustomGuardrail):
         self.output_parse_pii = output_parse_pii or False
         self.apply_to_output = apply_to_output
         self.mask_tool_calls: Final = mask_tool_calls
+        self._reasoning_checked_by: Final = reasoning_checked_by
+        self._streamed_reasoning_masked_elsewhere: Final = streamed_reasoning_masked_elsewhere
         self._callback_role = _callback_role
 
         # When output_parse_pii or apply_to_output is enabled, the guardrail must
@@ -1836,20 +2066,19 @@ class _OPTIONAL_PresidioPIIMasking(CustomGuardrail):
     ) -> dict:
         """
         Process an Anthropic native message dict for PII masking/unmasking.
-        Handles content blocks with type == "text".
+        Handles the text of text blocks, and when masking also the thinking of thinking blocks.
         """
         pii_processed_text: Final = self._pii_processor(request_data, mode).text
-        content: Final = response.get("content")
-        if not isinstance(content, list):
+        content: Final = as_object_list(response.get("content"))
+        if content is None:
             return response
+        text_keys: Final = _MASKED_BLOCK_TEXT_KEYS if mode == "mask" else _RESTORED_BLOCK_TEXT_KEYS
 
-        for block in content:
-            if not isinstance(block, dict) or block.get("type") != "text":
-                continue
-            text_value = block.get("text")
-            if text_value is None:
-                continue
-            block["text"] = await pii_processed_text(text_value)
+        targets: Final = tuple(
+            (block, found) for block in content if (found := _anthropic_block_text(block, text_keys)) is not None
+        )
+        for block, (key, text_value) in targets:
+            set_item(block, key, await pii_processed_text(text_value))
 
         return response
 
@@ -1933,6 +2162,13 @@ class _OPTIONAL_PresidioPIIMasking(CustomGuardrail):
             refusal = attribute_or_none(message, "refusal")
             if isinstance(refusal, str) and refusal:
                 message.refusal = await pii_processed_text(refusal)
+
+            if mode == "mask":
+                masked_reasoning = await _as_it_came_if_the_analyzer_fails(
+                    _masked_reasoning_fields(message, pii_processed_text), MappingProxyType({})
+                )
+                for name, value in masked_reasoning.items():
+                    _write_attribute(message, name, value)
 
             # 2. Process tool calls
             for tool_call in attribute_items(message, "tool_calls"):
@@ -2156,8 +2392,9 @@ class _OPTIONAL_PresidioPIIMasking(CustomGuardrail):
     ) -> tuple[object, ...]:
         """The frames the client gets: only what Presidio read and masked, or a refusal.
 
-        A stream keeps its shape, with the text and tool input Presidio masked replaced where the upstream sent them.
-        Without ``mask_tool_calls`` a tool input is masked only along with text of its message. A stream a client could
+        A stream keeps its shape, with the text, thinking, and tool input Presidio masked replaced where the upstream
+        sent them, and a thinking block keeps its signature, which Claude still accepts on the next turn. Without
+        ``mask_tool_calls`` a tool input is masked only along with text of its message. A stream a client could
         read another way is refused, since its PII could sit where Presidio never looked, and one that failed before
         its message started is its error alone.
         """
@@ -2176,11 +2413,20 @@ class _OPTIONAL_PresidioPIIMasking(CustomGuardrail):
                 tuple(anthropic_sse_error_event_of(masked_error_data[data]) for data in error_data)
             )
         texts: Final = await masker.texts(tuple(block.text for block in blocks))
+        thinking: Final = tuple(block.thinking for block in blocks)
+        masked_thinking: Final = (
+            await _as_it_came_if_the_analyzer_fails(masker.texts(thinking), thinking) if any(thinking) else thinking
+        )
         tool_inputs: Final = [await masker.json(block.tool_input) if block.tool_input else "" for block in blocks]
         masks_tool_inputs: Final = self.mask_tool_calls or texts != tuple(block.text for block in blocks)
         masked_blocks: Final = tuple(
-            replace(block, text=text, tool_input=tool_input if masks_tool_inputs else block.tool_input)
-            for block, text, tool_input in zip(blocks, texts, tool_inputs, strict=True)
+            replace(
+                block,
+                text=text,
+                thinking=block_thinking,
+                tool_input=tool_input if masks_tool_inputs else block.tool_input,
+            )
+            for block, text, block_thinking, tool_input in zip(blocks, texts, masked_thinking, tool_inputs, strict=True)
         )
         return anthropic_sse_chunks_rewritten(chunks, blocks, masked_blocks, masked_error_data)
 
@@ -2473,15 +2719,13 @@ class _OPTIONAL_PresidioPIIMasking(CustomGuardrail):
         """
         texts: Final = inputs.get("texts", [])
 
-        metadata: Final = cast(  # cast-ok: guardrail request metadata is untyped
-            "Mapping[str, object]", (request_data.get("metadata") or {}) if request_data else {}
+        request_fields: Final = cast(  # cast-ok: apply_guardrail's request payload is untyped
+            "Mapping[str, object]", request_data or {}
         )
+        metadata: Final = _request_metadata(request_fields)
         pii_tokens: Final = _string_pii_tokens(metadata.get("pii_tokens"))
 
-        if input_type == "response" and (
-            self._callback_role == "restore"
-            or (self._callback_role is None and not self.apply_to_output and pii_tokens)
-        ):
+        if input_type == "response" and self._restores_response_text(request_fields):
             reused: Final = _reused_pii_tokens(metadata)
             return {**inputs, "texts": [self._unmask_pii_text(text, pii_tokens, reused) for text in texts]}
 
@@ -2498,6 +2742,23 @@ class _OPTIONAL_PresidioPIIMasking(CustomGuardrail):
                 list[ChatCompletionToolCallChunk], scanned_tool_calls
             ),
         }
+
+    def scans_output_reasoning(self, request_data: Mapping[str, object]) -> bool:
+        if self._restores_response_text(request_data):
+            return False
+        return self._reasoning_checked_by is None or not self._reasoning_checked_by.should_run_guardrail(
+            data=request_data, event_type=GuardrailEventHooks.post_call
+        )
+
+    def scans_output_reasoning_in_block_only_streams(self, request_data: Mapping[str, object]) -> bool:
+        return not self._streamed_reasoning_masked_elsewhere and self.scans_output_reasoning(request_data)
+
+    def _restores_response_text(self, request_data: Mapping[str, object]) -> bool:
+        return self._callback_role == "restore" or (
+            self._callback_role is None
+            and not self.apply_to_output
+            and bool(_string_pii_tokens(_request_metadata(request_data).get("pii_tokens")))
+        )
 
     def supports_scan_tool_descriptions_as_text(self) -> bool:
         return True

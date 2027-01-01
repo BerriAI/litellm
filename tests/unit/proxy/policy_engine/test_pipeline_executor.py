@@ -1621,6 +1621,121 @@ async def test_streaming_step_masks_responses_text_beside_a_tool_call_its_stream
     assert chunks[5]["delta"] == arguments
 
 
+class _ReasoningPhoneMaskingGuardrail(_PhoneMaskingGuardrail):
+    def __init__(self, scans_reasoning: bool) -> None:
+        super().__init__()
+        self.scans_reasoning: Final = scans_reasoning
+
+    def scans_output_reasoning(self, request_data: Mapping[str, object]) -> bool:
+        return self.scans_reasoning
+
+
+def _anthropic_thinking_stream() -> list[bytes]:
+    return _anthropic_sse(
+        (
+            {
+                "type": "message_start",
+                "message": {
+                    "id": "msg_1",
+                    "type": "message",
+                    "role": "assistant",
+                    "model": "m",
+                    "content": [],
+                    "stop_reason": None,
+                    "usage": {"input_tokens": 1, "output_tokens": 0},
+                },
+            },
+            {
+                "type": "content_block_start",
+                "index": 0,
+                "content_block": {"type": "thinking", "thinking": "", "signature": ""},
+            },
+            {
+                "type": "content_block_delta",
+                "index": 0,
+                "delta": {"type": "thinking_delta", "thinking": "The caller is 212-555-"},
+            },
+            {"type": "content_block_delta", "index": 0, "delta": {"type": "thinking_delta", "thinking": "0147."}},
+            {"type": "content_block_delta", "index": 0, "delta": {"type": "signature_delta", "signature": "sig-a"}},
+            {"type": "content_block_stop", "index": 0},
+            {"type": "content_block_start", "index": 1, "content_block": {"type": "text", "text": ""}},
+            {"type": "content_block_delta", "index": 1, "delta": {"type": "text_delta", "text": "I will not share it."}},
+            {"type": "content_block_stop", "index": 1},
+            {"type": "message_delta", "delta": {"stop_reason": "end_turn"}, "usage": {"output_tokens": 9}},
+            {"type": "message_stop"},
+        )
+    )
+
+
+def _content_block_deltas(chunks: Sequence[bytes]) -> list[tuple[object, object]]:
+    return [
+        (event["index"], event["delta"]) for event in _streamed_events(chunks) if event["type"] == "content_block_delta"
+    ]
+
+
+@pytest.mark.asyncio
+async def test_streaming_step_masks_messages_thinking_for_a_guardrail_that_scans_reasoning(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(litellm, "callbacks", [_ReasoningPhoneMaskingGuardrail(scans_reasoning=True)])
+    chunks: Final = _anthropic_thinking_stream()
+
+    result: Final = await _run_streaming_step(AnthropicMessagesHandler(), chunks)
+
+    assert result.terminal_action == "allow"
+    assert _content_block_deltas(chunks) == [
+        (0, {"type": "thinking_delta", "thinking": "The caller is [MASKED]."}),
+        (0, {"type": "thinking_delta", "thinking": ""}),
+        (0, {"type": "signature_delta", "signature": "sig-a"}),
+        (1, {"type": "text_delta", "text": "I will not share it."}),
+    ]
+
+
+@pytest.mark.asyncio
+async def test_streaming_step_leaves_messages_thinking_as_streamed_for_a_guardrail_that_does_not_scan_reasoning(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(litellm, "callbacks", [_ReasoningPhoneMaskingGuardrail(scans_reasoning=False)])
+    chunks: Final = _anthropic_thinking_stream()
+
+    result: Final = await _run_streaming_step(AnthropicMessagesHandler(), chunks)
+
+    assert result.terminal_action == "allow"
+    assert chunks == _anthropic_thinking_stream()
+
+
+@pytest.mark.asyncio
+async def test_streaming_step_masks_chat_reasoning_content_for_a_guardrail_that_scans_reasoning(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from litellm.llms.openai.chat.guardrail_translation.handler import OpenAIChatCompletionsHandler
+    from litellm.types.utils import Delta, ModelResponseStream, StreamingChoices
+
+    def chunk(delta: Delta, finish_reason: str | None = None) -> ModelResponseStream:
+        return ModelResponseStream(
+            id="chatcmpl-1",
+            created=1,
+            model="m",
+            object="chat.completion.chunk",
+            choices=[StreamingChoices(index=0, delta=delta, finish_reason=finish_reason)],
+        )
+
+    monkeypatch.setattr(litellm, "callbacks", [_ReasoningPhoneMaskingGuardrail(scans_reasoning=True)])
+    chunks: Final = [
+        chunk(Delta(reasoning_content="The caller is 212-555-")),
+        chunk(Delta(reasoning_content="0147.")),
+        chunk(Delta(content="I will not share it."), "stop"),
+    ]
+
+    result: Final = await _run_streaming_step(OpenAIChatCompletionsHandler(), chunks)
+
+    assert result.terminal_action == "allow"
+    assert [
+        (getattr(streamed.choices[0].delta, "reasoning_content", None), streamed.choices[0].delta.content)
+        for streamed in chunks
+    ] == [("The caller is [MASKED].", None), ("", None), (None, "I will not share it.")]
+
+
 class _BlockingStreamGuardrail(CustomGuardrail):
     def __init__(self):
         super().__init__(guardrail_name="masker", event_hook="post_call", default_on=True)

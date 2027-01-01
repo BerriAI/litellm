@@ -10,7 +10,7 @@ import logging
 import os
 import re
 import tracemalloc
-from collections.abc import AsyncIterator, Iterable, Mapping, Sequence
+from collections.abc import AsyncIterator, Awaitable, Callable, Iterable, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import asynccontextmanager
 from datetime import datetime
@@ -46,8 +46,9 @@ from litellm.proxy.guardrails.guardrail_hooks.presidio import (
     _SsePreface,
 )
 from litellm.proxy.guardrails.guardrail_initializers import initialize_presidio
-from litellm.proxy.policy_engine.pipeline_executor import UndeliverableStreamRewrite
-from litellm.types.guardrails import LitellmParams, Mode, PiiAction, PiiEntityType
+from litellm.proxy.policy_engine.pipeline_executor import PipelineExecutor, UndeliverableStreamRewrite
+from litellm.proxy.utils import ProxyLogging
+from litellm.types.guardrails import Guardrail, GuardrailEventHooks, LitellmParams, Mode, PiiAction, PiiEntityType
 from litellm.types.llms.openai import (
     BaseLiteLLMOpenAIResponseObject,
     FunctionCallArgumentsDeltaEvent,
@@ -62,6 +63,7 @@ from litellm.types.llms.openai import (
     ResponsesAPIStreamEvents,
 )
 from litellm.types.proxy.guardrails.guardrail_hooks.presidio import PresidioAnalyzeRequest, PresidioAnalyzeResponseItem
+from litellm.types.proxy.policy_engine.pipeline_types import PipelineStep
 from litellm.types.utils import (
     ChatCompletionDeltaToolCall,
     Choices,
@@ -2227,6 +2229,34 @@ async def test_anthropic_native_response_non_text_blocks_untouched():
     assert result["content"][1]["name"] == "search"
 
 
+@pytest.mark.asyncio
+async def test_apply_to_output_anthropic_native_response_masks_thinking_and_keeps_its_signature():
+    response: Final = {
+        "type": "message",
+        "id": "msg_1",
+        "role": "assistant",
+        "model": "claude",
+        "content": [
+            {"type": "thinking", "thinking": f"Restating it: {_PHONE}.", "signature": "sig-a"},
+            {"type": "redacted_thinking", "data": "opaque"},
+            {"type": "text", "text": f"Saved {_PHONE}."},
+        ],
+        "stop_reason": "end_turn",
+        "usage": {"input_tokens": 1, "output_tokens": 1},
+    }
+
+    async with _guardrail_over_regex_presidio(PiiEntityType.PHONE_NUMBER, _PHONE_PATTERN, PiiAction.MASK) as guardrail:
+        result: Final = await guardrail.async_post_call_success_hook(
+            data={}, user_api_key_dict=UserAPIKeyAuth(api_key="test-key"), response=response
+        )
+
+    assert result["content"] == [
+        {"type": "thinking", "thinking": "Restating it: <PHONE_NUMBER>.", "signature": "sig-a"},
+        {"type": "redacted_thinking", "data": "opaque"},
+        {"type": "text", "text": "Saved <PHONE_NUMBER>."},
+    ]
+
+
 # ---------------------------------------------------------------------------
 # Fix 3: Anthropic native SSE streaming — bytes passthrough
 # ---------------------------------------------------------------------------
@@ -2558,6 +2588,816 @@ async def test_apply_to_output_streaming_cached_text_completion_chunks_are_maske
 
 
 @pytest.mark.asyncio
+async def test_apply_to_output_chat_response_masks_reasoning_and_every_copy_of_its_thinking_blocks():
+    thinking_block: Final = {"type": "thinking", "thinking": f"Restating it: {_PHONE}.", "signature": "sig-a"}
+    redacted_block: Final = {"type": "redacted_thinking", "data": "opaque"}
+    response: Final = ModelResponse(
+        choices=[
+            Choices(
+                index=0,
+                finish_reason="stop",
+                message=Message(
+                    role="assistant",
+                    content=f"Saved {_PHONE}.",
+                    reasoning_content=f"Restating it: {_PHONE}.",
+                    thinking_blocks=[thinking_block, redacted_block],
+                    provider_specific_fields={"thinking_blocks": [dict(thinking_block), redacted_block]},
+                ),
+            )
+        ]
+    )
+
+    async with _guardrail_over_regex_presidio(PiiEntityType.PHONE_NUMBER, _PHONE_PATTERN, PiiAction.MASK) as guardrail:
+        result: Final = await guardrail.async_post_call_success_hook(
+            data={}, user_api_key_dict=UserAPIKeyAuth(api_key="test-key"), response=response
+        )
+
+    masked_block: Final = {"type": "thinking", "thinking": "Restating it: <PHONE_NUMBER>.", "signature": "sig-a"}
+    message: Final = result.choices[0].message
+    assert message.content == "Saved <PHONE_NUMBER>."
+    assert message.reasoning_content == "Restating it: <PHONE_NUMBER>."
+    assert message.thinking_blocks == [masked_block, redacted_block]
+    assert message.provider_specific_fields == {"thinking_blocks": [masked_block, redacted_block]}
+
+
+@pytest.mark.asyncio
+async def test_apply_to_output_chat_response_masks_reasoning_and_leaves_provider_thinking_blocks_of_another_shape():
+    provider_blocks: Final = {"unexpected": f"Restating it: {_PHONE}."}
+    response: Final = ModelResponse(
+        choices=[
+            Choices(
+                index=0,
+                finish_reason="stop",
+                message=Message(
+                    role="assistant",
+                    content="Saved.",
+                    reasoning_content=f"Restating it: {_PHONE}.",
+                    provider_specific_fields={"thinking_blocks": provider_blocks},
+                ),
+            )
+        ]
+    )
+
+    async with _guardrail_over_regex_presidio(PiiEntityType.PHONE_NUMBER, _PHONE_PATTERN, PiiAction.MASK) as guardrail:
+        result: Final = await guardrail.async_post_call_success_hook(
+            data={}, user_api_key_dict=UserAPIKeyAuth(api_key="test-key"), response=response
+        )
+
+    message: Final = result.choices[0].message
+    assert message.reasoning_content == "Restating it: <PHONE_NUMBER>."
+    assert message.provider_specific_fields == {"thinking_blocks": provider_blocks}
+
+
+@pytest.mark.asyncio
+async def test_apply_to_output_chat_response_masks_reasoning_item_text_and_keeps_its_encrypted_content():
+    reasoning_item: Final = {
+        "type": "reasoning",
+        "id": "rs_1",
+        "encrypted_content": "enc-a",
+        "summary": [{"type": "summary_text", "text": f"Restating it: {_PHONE}."}, {"type": "summary_text"}],
+        "content": [{"type": "reasoning_text", "text": f"Digits {_PHONE}"}],
+    }
+    response: Final = ModelResponse(
+        choices=[
+            Choices(
+                index=0,
+                finish_reason="stop",
+                message=Message(
+                    role="assistant",
+                    content="Saved.",
+                    reasoning_content=f"Restating it: {_PHONE}.",
+                    reasoning_items=[reasoning_item, {"type": "reasoning", "id": "rs_2", "encrypted_content": "enc-b"}],
+                ),
+            )
+        ]
+    )
+
+    async with _guardrail_over_regex_presidio(PiiEntityType.PHONE_NUMBER, _PHONE_PATTERN, PiiAction.MASK) as guardrail:
+        result: Final = await guardrail.async_post_call_success_hook(
+            data={}, user_api_key_dict=UserAPIKeyAuth(api_key="test-key"), response=response
+        )
+
+    message: Final = result.choices[0].message
+    assert message.reasoning_content == "Restating it: <PHONE_NUMBER>."
+    assert message.reasoning_items == [
+        {
+            "type": "reasoning",
+            "id": "rs_1",
+            "encrypted_content": "enc-a",
+            "summary": [{"type": "summary_text", "text": "Restating it: <PHONE_NUMBER>."}, {"type": "summary_text"}],
+            "content": [{"type": "reasoning_text", "text": "Digits <PHONE_NUMBER>"}],
+        },
+        {"type": "reasoning", "id": "rs_2", "encrypted_content": "enc-b"},
+    ]
+
+
+def _messages_reply_with_thinking(number: str) -> dict[str, object]:
+    return {
+        "type": "message",
+        "id": "msg_1",
+        "role": "assistant",
+        "model": "claude",
+        "content": [
+            {"type": "thinking", "thinking": f"Restating it: {number}.", "signature": "sig-a"},
+            {"type": "text", "text": f"Saved {number}."},
+        ],
+        "stop_reason": "end_turn",
+        "usage": {"input_tokens": 1, "output_tokens": 1},
+    }
+
+
+def _messages_reply_thinking(reply: dict[str, list[dict[str, str]]]) -> tuple[str, ...]:
+    return tuple(block["thinking"] for block in reply["content"] if block["type"] == "thinking")
+
+
+def _chat_reply_with_thinking(number: str) -> ModelResponse:
+    thinking_block: Final = {"type": "thinking", "thinking": f"Restating it: {number}.", "signature": "sig-a"}
+    return ModelResponse(
+        choices=[
+            Choices(
+                index=0,
+                finish_reason="stop",
+                message=Message(
+                    role="assistant",
+                    content=f"Saved {number}.",
+                    reasoning_content=f"Restating it: {number}.",
+                    thinking_blocks=[thinking_block],
+                    provider_specific_fields={"thinking_blocks": [dict(thinking_block)]},
+                ),
+            )
+        ]
+    )
+
+
+def _chat_reply_thinking(reply: ModelResponse) -> tuple[str, ...]:
+    message: Final = reply.choices[0].message
+    blocks: Final = (*message.thinking_blocks, *message.provider_specific_fields["thinking_blocks"])
+    return (message.reasoning_content, *(block["thinking"] for block in blocks))
+
+
+def _messages_reply_text(reply: dict[str, list[dict[str, str]]]) -> tuple[str, ...]:
+    return tuple(block["text"] for block in reply["content"] if block["type"] == "text")
+
+
+def _chat_reply_text(reply: ModelResponse) -> tuple[str, ...]:
+    return (reply.choices[0].message.content,)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("route", "reply", "thinking_of"),
+    [
+        ("/v1/messages", _messages_reply_with_thinking, _messages_reply_thinking),
+        ("/v1/chat/completions", _chat_reply_with_thinking, _chat_reply_thinking),
+    ],
+    ids=["messages", "chat_completions"],
+)
+async def test_post_call_presidio_masks_thinking_in_a_non_streamed_reply_on_the_proxy_route(
+    route: str, reply: Callable[[str], object], thinking_of: Callable[[object], tuple[str, ...]]
+) -> None:
+    from litellm.proxy.guardrails.guardrail_hooks.unified_guardrail.unified_guardrail import UnifiedLLMGuardrails
+    from litellm.proxy.utils import routes_through_apply_guardrail
+
+    async with _guardrail_over_regex_presidio(
+        PiiEntityType.PHONE_NUMBER,
+        _PHONE_PATTERN,
+        PiiAction.MASK,
+        event_hook=GuardrailEventHooks.post_call,
+        default_on=True,
+    ) as guardrail:
+        assert routes_through_apply_guardrail(guardrail)
+        result: Final = await UnifiedLLMGuardrails().async_post_call_success_hook(
+            {"guardrail_to_apply": guardrail}, UserAPIKeyAuth(api_key="test-key", request_route=route), reply(_PHONE)
+        )
+
+    assert set(thinking_of(result)) == {"Restating it: <PHONE_NUMBER>."}
+
+
+def _recording_regex_presidio_app(analyzed: list[str]) -> web.Application:  # mutable-ok: callee-filled text log
+    app: Final = _regex_presidio_app(PiiEntityType.PHONE_NUMBER, _PHONE_PATTERN)
+
+    @web.middleware
+    async def record(
+        request: web.Request, handler: Callable[[web.Request], Awaitable[web.StreamResponse]]
+    ) -> web.StreamResponse:
+        if request.path == "/analyze":
+            analyzed.append(_ANALYZE_REQUEST.validate_json(await request.read()).get("text") or "")
+        return await handler(request)
+
+    app.middlewares.append(record)
+    return app
+
+
+@asynccontextmanager
+async def _initialized_presidio_guardrails(
+    mode: str | list[str],
+    analyzed: list[str],  # mutable-ok: callee-filled text log
+    filter_scope: Literal["input", "output", "both"] | None = None,
+    phone_numbers: PiiAction = PiiAction.MASK,
+) -> AsyncIterator[tuple[OPTIONAL_PresidioPIIMasking, ...]]:
+    async with TestServer(_recording_regex_presidio_app(analyzed)) as server:
+        params: Final = LitellmParams(
+            guardrail="presidio",
+            mode=mode,
+            default_on=True,
+            presidio_analyzer_api_base=str(server.make_url("/")),
+            presidio_anonymizer_api_base=str(server.make_url("/")),
+            pii_entities_config={PiiEntityType.PHONE_NUMBER: phone_numbers},
+            presidio_filter_scope=filter_scope,
+        )
+        callbacks: Final = initialize_presidio(params, Guardrail(guardrail_name="presidio-mask", litellm_params=params))
+        presidio_callbacks: Final = tuple(
+            callback for callback in callbacks if isinstance(callback, OPTIONAL_PresidioPIIMasking)
+        )
+        assert len(presidio_callbacks) == len(callbacks)
+        try:
+            yield presidio_callbacks
+        finally:
+            for callback in presidio_callbacks:
+                await callback._close_http_session()
+
+
+async def _post_call_through_each(
+    callbacks: Sequence[OPTIONAL_PresidioPIIMasking], route: str, response: object
+) -> object:
+    from litellm.proxy.guardrails.guardrail_hooks.unified_guardrail.unified_guardrail import UnifiedLLMGuardrails
+
+    if not callbacks:
+        return response
+    data: Final = {"guardrail_to_apply": callbacks[0]}
+    checked: Final = (
+        await UnifiedLLMGuardrails().async_post_call_success_hook(
+            data, UserAPIKeyAuth(api_key="test-key", request_route=route), response
+        )
+        if callbacks[0].should_run_guardrail(data=data, event_type=GuardrailEventHooks.post_call)
+        else response
+    )
+    return await _post_call_through_each(callbacks[1:], route, checked)
+
+
+async def _logged_through_each(callbacks: Sequence[OPTIONAL_PresidioPIIMasking], result: object) -> object:
+    if not callbacks:
+        return result
+    _, logged = await callbacks[0].async_logging_hook(
+        kwargs={"litellm_call_id": "call-1", "metadata": {}}, result=result, call_type="anthropic_messages"
+    )
+    return await _logged_through_each(callbacks[1:], logged)
+
+
+_REPLIES_WITH_THINKING: Final = pytest.mark.parametrize(
+    ("route", "reply", "thinking_of"),
+    [
+        ("/v1/messages", _messages_reply_with_thinking, _messages_reply_thinking),
+        ("/v1/chat/completions", _chat_reply_with_thinking, _chat_reply_thinking),
+    ],
+    ids=["messages", "chat_completions"],
+)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "mode", ["post_call", ["pre_call", "post_call"], "pre_call"], ids=["post_call", "pre_and_post_call", "pre_call"]
+)
+@_REPLIES_WITH_THINKING
+async def test_a_presidio_guardrail_that_checks_replies_sends_a_replys_thinking_to_the_analyzer_once(
+    mode: str | list[str], route: str, reply: Callable[[str], object], thinking_of: Callable[[object], tuple[str, ...]]
+) -> None:
+    analyzed: Final[list[str]] = []  # mutable-ok: callee-filled text log
+    async with _initialized_presidio_guardrails(mode, analyzed) as callbacks:
+        result: Final = await _post_call_through_each(callbacks, route, reply(_PHONE))
+
+    assert set(thinking_of(result)) == {"Restating it: <PHONE_NUMBER>."}
+    assert len([text for text in analyzed if text.startswith("Restating it")]) == 1
+
+
+_PRESIDIO_STEP: Final = PipelineStep(guardrail="presidio-mask", on_pass="allow", on_fail="block", on_error="block")
+
+
+@pytest.mark.asyncio
+@_REPLIES_WITH_THINKING
+async def test_a_presidio_policy_pipeline_step_masks_a_replys_thinking(
+    monkeypatch: pytest.MonkeyPatch,
+    route: str,
+    reply: Callable[[str], object],
+    thinking_of: Callable[[object], tuple[str, ...]],
+) -> None:
+    monkeypatch.setattr(litellm, "callbacks", [])
+    analyzed: Final[list[str]] = []  # mutable-ok: callee-filled text log
+    sent: Final = reply(_PHONE)
+    async with _initialized_presidio_guardrails("post_call", analyzed):
+        result: Final = await PipelineExecutor.execute_steps(
+            steps=[_PRESIDIO_STEP],
+            mode="post_call",
+            data={"model": "m", "response": sent},
+            user_api_key_dict=UserAPIKeyAuth(api_key="test-key", request_route=route),
+            call_type="acompletion",
+            policy_name="pii-policy",
+        )
+
+    assert result.terminal_action == "allow"
+    assert set(thinking_of((result.modified_data or {}).get("response", sent))) == {"Restating it: <PHONE_NUMBER>."}
+
+
+@pytest.mark.asyncio
+async def test_a_presidio_policy_pipeline_step_masks_streamed_v1_messages_thinking_and_keeps_its_signature(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(litellm, "callbacks", [])
+    upstream: Final = (
+        _message_start_sse(),
+        *_thinking_block_sse(0, f"Restating it: {_PHONE}.", signature="sig-a"),
+        *_text_block_sse(1, "Saved."),
+        _block_stop_sse(1),
+        *_MESSAGE_END_SSE,
+    )
+    chunks: Final[list[object]] = list(upstream)  # mutable-ok: the pipeline rewrites the buffered stream in place
+    analyzed: Final[list[str]] = []  # mutable-ok: callee-filled text log
+    async with _initialized_presidio_guardrails("post_call", analyzed):
+        result: Final = await PipelineExecutor.execute_steps(
+            steps=[_PRESIDIO_STEP],
+            mode="post_call",
+            data={"model": "m"},
+            user_api_key_dict=UserAPIKeyAuth(api_key="test-key", request_route="/v1/messages"),
+            call_type="anthropic_messages",
+            policy_name="pii-policy",
+            streaming_chunks=chunks,
+            endpoint_translation=AnthropicMessagesHandler(),
+        )
+
+    assert result.terminal_action == "allow"
+    assert chunks == _masked_phone(upstream)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "mode", ["post_call", ["pre_call", "post_call"], "pre_call"], ids=["post_call", "pre_and_post_call", "pre_call"]
+)
+async def test_a_presidio_guardrail_that_checks_replies_masks_streamed_v1_messages_thinking_after_one_analyzer_call(
+    monkeypatch: pytest.MonkeyPatch, mode: str | list[str]
+) -> None:
+    monkeypatch.setattr(litellm, "callbacks", [])
+    upstream: Final = (
+        _message_start_sse(),
+        *_thinking_block_sse(0, f"Restating it: {_PHONE}.", signature="sig-a"),
+        *_text_block_sse(1, "Saved."),
+        _block_stop_sse(1),
+        *_MESSAGE_END_SSE,
+    )
+
+    async def reply() -> AsyncIterator[bytes]:
+        for chunk in upstream:
+            yield chunk
+
+    analyzed: Final[list[str]] = []  # mutable-ok: callee-filled text log
+    async with _initialized_presidio_guardrails(mode, analyzed):
+        streamed: Final = [
+            chunk
+            async for chunk in ProxyLogging(user_api_key_cache=DualCache()).async_post_call_streaming_iterator_hook(
+                response=reply(),
+                user_api_key_dict=UserAPIKeyAuth(api_key="test-key", request_route="/v1/messages"),
+                request_data={"model": "m"},
+            )
+        ]
+
+    assert streamed == _masked_phone(upstream)
+    assert len([text for text in analyzed if text.startswith("Restating it")]) == 1
+
+
+@pytest.mark.asyncio
+async def test_an_input_scoped_presidio_guardrail_that_checks_replies_blocks_a_number_in_streamed_v1_messages_thinking(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(litellm, "callbacks", [])
+    upstream: Final = (
+        _message_start_sse(),
+        *_thinking_block_sse(0, f"Restating it: {_PHONE}.", signature="sig-a"),
+        *_text_block_sse(1, "Saved."),
+        _block_stop_sse(1),
+        *_MESSAGE_END_SSE,
+    )
+
+    async def reply() -> AsyncIterator[bytes]:
+        for chunk in upstream:
+            yield chunk
+
+    analyzed: Final[list[str]] = []  # mutable-ok: callee-filled text log
+    async with _initialized_presidio_guardrails("post_call", analyzed, "input", PiiAction.BLOCK):
+        with pytest.raises(BlockedPiiEntityError):
+            async for _ in ProxyLogging(user_api_key_cache=DualCache()).async_post_call_streaming_iterator_hook(
+                response=reply(),
+                user_api_key_dict=UserAPIKeyAuth(api_key="test-key", request_route="/v1/messages"),
+                request_data={"model": "m"},
+            ):
+                pass
+
+
+@pytest.mark.asyncio
+async def test_a_logging_only_presidio_guardrail_masks_the_thinking_it_logs_for_v1_messages() -> None:
+    analyzed: Final[list[str]] = []  # mutable-ok: callee-filled text log
+    async with _initialized_presidio_guardrails("logging_only", analyzed) as callbacks:
+        loggers: Final = tuple(
+            callback
+            for callback in callbacks
+            if callback.should_run_guardrail(data={}, event_type=GuardrailEventHooks.logging_only) is True
+        )
+        assert loggers
+        logged: Final = await _logged_through_each(loggers, _messages_reply_with_thinking(_PHONE))
+
+    assert isinstance(logged, dict)
+    assert set(_messages_reply_thinking(logged)) == {"Restating it: <PHONE_NUMBER>."}
+
+
+def _bedrock_chat_reply_with_thinking(number: str) -> ModelResponse:
+    thinking: Final = f"Restating it: {number}."
+    return ModelResponse(
+        choices=[
+            Choices(
+                index=0,
+                finish_reason="stop",
+                message=Message(
+                    role="assistant",
+                    content=f"Saved {number}.",
+                    reasoning_content=thinking,
+                    thinking_blocks=[{"type": "thinking", "thinking": thinking, "signature": "sig-a"}],
+                    provider_specific_fields={
+                        "reasoningContentBlocks": [{"reasoningText": {"text": thinking, "signature": "sig-a"}}]
+                    },
+                ),
+            )
+        ]
+    )
+
+
+def _openrouter_chat_reply_with_thinking(number: str) -> ModelResponse:
+    thinking: Final = f"Restating it: {number}."
+    return ModelResponse(
+        choices=[
+            Choices(
+                index=0,
+                finish_reason="stop",
+                message=Message(
+                    role="assistant",
+                    content=f"Saved {number}.",
+                    reasoning_content=thinking,
+                    provider_specific_fields={
+                        "reasoning": thinking,
+                        "reasoning_details": [
+                            {"type": "reasoning.text", "text": thinking, "signature": "sig-a", "index": 0},
+                            {"type": "reasoning.summary", "summary": f"Summary: {number}.", "index": 1},
+                            {"type": "reasoning.encrypted", "data": "opaque", "index": 2},
+                        ],
+                    },
+                ),
+            )
+        ]
+    )
+
+
+async def _masked_by_apply_to_output(reply: ModelResponse) -> object:
+    async with _guardrail_over_regex_presidio(PiiEntityType.PHONE_NUMBER, _PHONE_PATTERN, PiiAction.MASK) as guardrail:
+        return await guardrail.async_post_call_success_hook(
+            data={}, user_api_key_dict=UserAPIKeyAuth(api_key="test-key"), response=reply
+        )
+
+
+async def _logged_by_logging_only(reply: ModelResponse) -> object:
+    analyzed: Final[list[str]] = []  # mutable-ok: callee-filled text log
+    async with _initialized_presidio_guardrails("logging_only", analyzed) as callbacks:
+        logger: Final = next(
+            callback
+            for callback in callbacks
+            if callback.should_run_guardrail(data={}, event_type=GuardrailEventHooks.logging_only) is True
+        )
+        _, logged = await logger.async_logging_hook(
+            kwargs={"messages": [{"role": "user", "content": "Save it."}], "litellm_call_id": "call-1", "metadata": {}},
+            result=reply,
+            call_type="acompletion",
+        )
+    return logged
+
+
+async def _masked_by_a_pipeline_step(reply: ModelResponse) -> object:
+    analyzed: Final[list[str]] = []  # mutable-ok: callee-filled text log
+    async with _initialized_presidio_guardrails("post_call", analyzed):
+        result: Final = await PipelineExecutor.execute_steps(
+            steps=[_PRESIDIO_STEP],
+            mode="post_call",
+            data={"model": "m", "response": reply},
+            user_api_key_dict=UserAPIKeyAuth(api_key="test-key", request_route="/v1/chat/completions"),
+            call_type="acompletion",
+            policy_name="pii-policy",
+        )
+    assert result.terminal_action == "allow"
+    return (result.modified_data or {}).get("response", reply)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "reply", [_bedrock_chat_reply_with_thinking, _openrouter_chat_reply_with_thinking], ids=["bedrock", "openrouter"]
+)
+@pytest.mark.parametrize(
+    "mask",
+    [_masked_by_apply_to_output, _logged_by_logging_only, _masked_by_a_pipeline_step],
+    ids=["apply_to_output", "logging_only", "pipeline_step"],
+)
+async def test_presidio_masks_the_thinking_in_every_reasoning_field_of_a_chat_reply(
+    monkeypatch: pytest.MonkeyPatch,
+    reply: Callable[[str], ModelResponse],
+    mask: Callable[[ModelResponse], Awaitable[object]],
+) -> None:
+    monkeypatch.setattr(litellm, "callbacks", [])
+    masked: Final = await mask(reply(_PHONE))
+
+    assert isinstance(masked, ModelResponse)
+    assert masked.choices[0].message.model_dump() == reply("<PHONE_NUMBER>").choices[0].message.model_dump()
+
+
+def _thinking_stream_chunk(delta: Delta, finish_reason: str | None = None) -> ModelResponseStream:
+    return ModelResponseStream(
+        id="chatcmpl-thinking",
+        choices=[StreamingChoices(index=0, delta=delta, finish_reason=finish_reason)],
+        created=1,
+        model="claude",
+        object="chat.completion.chunk",
+    )
+
+
+_THINKING_PARTS: Final = ("Restating it: 212-", "555-0147.")
+
+
+def _bedrock_thinking_stream() -> tuple[ModelResponseStream, ...]:
+    return (
+        *(
+            _thinking_stream_chunk(
+                Delta(
+                    role="assistant",
+                    reasoning_content=part,
+                    thinking_blocks=[{"type": "thinking", "thinking": part}],
+                    provider_specific_fields={"reasoningContent": {"text": part}},
+                )
+            )
+            for part in _THINKING_PARTS
+        ),
+        _thinking_stream_chunk(
+            Delta(
+                reasoning_content="",
+                thinking_blocks=[{"type": "thinking", "thinking": "", "signature": "sig-a"}],
+                provider_specific_fields={"reasoningContent": {"signature": "sig-a"}},
+            )
+        ),
+        _thinking_stream_chunk(Delta(content="Saved."), finish_reason="stop"),
+    )
+
+
+def _openrouter_thinking_stream() -> tuple[ModelResponseStream, ...]:
+    return (
+        *(
+            _thinking_stream_chunk(
+                Delta(
+                    role="assistant",
+                    reasoning_content=part,
+                    reasoning=part,
+                    reasoning_details=[{"type": "reasoning.text", "text": part, "index": 0}],
+                )
+            )
+            for part in _THINKING_PARTS
+        ),
+        _thinking_stream_chunk(
+            Delta(reasoning_details=[{"type": "reasoning.text", "text": "", "signature": "sig-a", "index": 0}])
+        ),
+        _thinking_stream_chunk(Delta(content="Saved."), finish_reason="stop"),
+    )
+
+
+def _magistral_thinking_stream() -> tuple[ModelResponseStream, ...]:
+    return (
+        *(
+            _thinking_stream_chunk(
+                Delta(
+                    role="assistant",
+                    reasoning_content=part,
+                    thinking_blocks=[{"type": "thinking", "thinking": part, "signature": "mistral"}],
+                )
+            )
+            for part in _THINKING_PARTS
+        ),
+        _thinking_stream_chunk(Delta(content="Saved."), finish_reason="stop"),
+    )
+
+
+def _delta_thinking_pieces(delta: Mapping[str, object]) -> tuple[tuple[str, str], ...]:
+    provider_reasoning: Final = stream_item_field(
+        stream_item_field(delta, "provider_specific_fields"), "reasoningContent"
+    )
+    pieces: Final = (
+        ("reasoning_content", stream_item_field(delta, "reasoning_content")),
+        ("reasoning", stream_item_field(delta, "reasoning")),
+        *(("reasoning_details", stream_item_field(detail, "text")) for detail in delta.get("reasoning_details") or ()),
+        *(("thinking_blocks", stream_item_field(block, "thinking")) for block in delta.get("thinking_blocks") or ()),
+        ("provider_specific_fields.reasoningContent", stream_item_field(provider_reasoning, "text")),
+    )
+    return tuple((field, text) for field, text in pieces if isinstance(text, str))
+
+
+def _streamed_thinking_by_field(chunks: Sequence[ModelResponseStream]) -> Mapping[str, str]:
+    pieces: Final = tuple(
+        chain.from_iterable(_delta_thinking_pieces(chunk.choices[0].delta.model_dump()) for chunk in chunks)
+    )
+    return {
+        field: "".join(text for name, text in pieces if name == field)
+        for field in dict.fromkeys(name for name, _ in pieces)
+    }
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "stream",
+    [_bedrock_thinking_stream, _openrouter_thinking_stream, _magistral_thinking_stream],
+    ids=["bedrock", "openrouter", "magistral"],
+)
+async def test_a_presidio_policy_pipeline_step_masks_every_reasoning_field_of_a_streamed_chat_reply(
+    monkeypatch: pytest.MonkeyPatch, stream: Callable[[], tuple[ModelResponseStream, ...]]
+) -> None:
+    monkeypatch.setattr(litellm, "callbacks", [])
+    chunks: Final[list[object]] = list(stream())  # mutable-ok: the pipeline rewrites the buffered stream in place
+    reasoning_fields: Final = tuple(_streamed_thinking_by_field(stream()))
+    analyzed: Final[list[str]] = []  # mutable-ok: callee-filled text log
+    async with _initialized_presidio_guardrails("post_call", analyzed):
+        result: Final = await PipelineExecutor.execute_steps(
+            steps=[_PRESIDIO_STEP],
+            mode="post_call",
+            data={"model": "m"},
+            user_api_key_dict=UserAPIKeyAuth(api_key="test-key", request_route="/v1/chat/completions"),
+            call_type="acompletion",
+            policy_name="pii-policy",
+            streaming_chunks=chunks,
+            endpoint_translation=OpenAIChatCompletionsHandler(),
+        )
+
+    assert result.terminal_action == "allow"
+    assert _streamed_thinking_by_field([chunk for chunk in chunks if isinstance(chunk, ModelResponseStream)]) == {
+        field: "Restating it: <PHONE_NUMBER>." for field in reasoning_fields
+    }
+
+
+@pytest.mark.asyncio
+async def test_apply_to_output_streaming_chat_masks_a_number_split_across_streamed_mistral_thinking_fragments():
+    async def upstream() -> AsyncIterator[ModelResponseStream]:
+        for chunk in _magistral_thinking_stream():
+            yield chunk
+
+    async with _guardrail_over_regex_presidio(PiiEntityType.PHONE_NUMBER, _PHONE_PATTERN, PiiAction.MASK) as guardrail:
+        collected: Final = [
+            chunk
+            async for chunk in guardrail.async_post_call_streaming_iterator_hook(
+                user_api_key_dict=UserAPIKeyAuth(api_key="test-key"),
+                response=upstream(),
+                request_data={"messages": [{"role": "user", "content": "Save it."}]},
+            )
+        ]
+
+    assert _streamed_thinking_by_field(collected) == {
+        "reasoning_content": "Restating it: <PHONE_NUMBER>.",
+        "thinking_blocks": "Restating it: <PHONE_NUMBER>.",
+    }
+
+
+def _presidio_app_that_stalls_on_thinking() -> web.Application:
+    app: Final = _regex_presidio_app(PiiEntityType.PHONE_NUMBER, _PHONE_PATTERN)
+
+    @web.middleware
+    async def stall(
+        request: web.Request, handler: Callable[[web.Request], Awaitable[web.StreamResponse]]
+    ) -> web.StreamResponse:
+        if request.path == "/analyze":
+            text: Final = _ANALYZE_REQUEST.validate_json(await request.read()).get("text") or ""
+            if text.startswith("Restating"):
+                await asyncio.sleep(1)
+        return await handler(request)
+
+    app.middlewares.append(stall)
+    return app
+
+
+@asynccontextmanager
+async def _presidio_that_times_out_on_thinking() -> AsyncIterator[OPTIONAL_PresidioPIIMasking]:
+    async with TestServer(_presidio_app_that_stalls_on_thinking()) as server:
+        guardrail: Final = OPTIONAL_PresidioPIIMasking(
+            apply_to_output=True,
+            presidio_analyzer_api_base=str(server.make_url("/")),
+            presidio_anonymizer_api_base=str(server.make_url("/")),
+            pii_entities_config={PiiEntityType.PHONE_NUMBER: PiiAction.MASK},
+            timeout=0.2,
+        )
+        try:
+            yield guardrail
+        finally:
+            await guardrail._close_http_session()
+
+
+@pytest.mark.asyncio
+async def test_apply_to_output_streaming_chat_keeps_its_reply_masked_when_presidio_times_out_on_the_thinking():
+    async def upstream() -> AsyncIterator[ModelResponseStream]:
+        yield _thinking_stream_chunk(Delta(role="assistant", reasoning_content=f"Restating it: {_PHONE}."))
+        yield _chat_delta_chunk(f"Saved {_PHONE}.", finish_reason="stop")
+
+    async with _presidio_that_times_out_on_thinking() as guardrail:
+        collected: Final = [
+            chunk
+            async for chunk in guardrail.async_post_call_streaming_iterator_hook(
+                user_api_key_dict=UserAPIKeyAuth(api_key="test-key"),
+                response=upstream(),
+                request_data={"messages": [{"role": "user", "content": "Save it."}]},
+            )
+        ]
+
+    assert "".join(chunk.choices[0].delta.content or "" for chunk in collected) == "Saved <PHONE_NUMBER>."
+    assert "".join(chunk.choices[0].delta.reasoning_content or "" for chunk in collected) == (
+        f"Restating it: {_PHONE}."
+    )
+
+
+@pytest.mark.asyncio
+async def test_apply_to_output_streaming_anthropic_sse_keeps_its_text_masked_when_presidio_times_out_on_the_thinking():
+    thinking: Final = _thinking_block_sse(0, f"Restating it: {_PHONE}.", signature="sig-a")
+    reply: Final = (*_text_block_sse(1, f"Saved {_PHONE}."), _block_stop_sse(1), *_MESSAGE_END_SSE)
+
+    async with _presidio_that_times_out_on_thinking() as guardrail:
+        collected: Final = [
+            chunk async for chunk in _post_call_stream(guardrail, (_message_start_sse(), *thinking, *reply))
+        ]
+
+    assert collected == [_message_start_sse(), *thinking, *_masked_phone(reply)]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("route", "reply", "thinking_of", "text_of"),
+    [
+        ("/v1/messages", _messages_reply_with_thinking, _messages_reply_thinking, _messages_reply_text),
+        ("/v1/chat/completions", _chat_reply_with_thinking, _chat_reply_thinking, _chat_reply_text),
+    ],
+    ids=["messages", "chat_completions"],
+)
+async def test_output_parse_pii_restores_a_non_streamed_reply_but_leaves_its_thinking_as_the_model_wrote_it(
+    route: str,
+    reply: Callable[[str], object],
+    thinking_of: Callable[[object], tuple[str, ...]],
+    text_of: Callable[[object], tuple[str, ...]],
+) -> None:
+    from litellm.proxy.guardrails.guardrail_hooks.unified_guardrail.unified_guardrail import UnifiedLLMGuardrails
+
+    placeholder: Final = "<PHONE_NUMBER_1>"
+    guardrail: Final = OPTIONAL_PresidioPIIMasking(
+        output_parse_pii=True,
+        mock_testing=True,
+        event_hook=GuardrailEventHooks.pre_call,
+        default_on=True,
+    )
+
+    result: Final = await UnifiedLLMGuardrails().async_post_call_success_hook(
+        {"guardrail_to_apply": guardrail, "metadata": {"pii_tokens": {placeholder: _PHONE}}},
+        UserAPIKeyAuth(api_key="test-key", request_route=route),
+        reply(placeholder),
+    )
+
+    assert set(text_of(result)) == {f"Saved {_PHONE}."}
+    assert set(thinking_of(result)) == {f"Restating it: {placeholder}."}
+
+
+@pytest.mark.asyncio
+async def test_apply_to_output_streaming_chat_masks_reasoning_split_across_deltas():
+    def reasoning_chunk(text: str) -> ModelResponseStream:
+        return ModelResponseStream(
+            id="chatcmpl-out-mask",
+            choices=[StreamingChoices(index=0, delta=Delta(reasoning_content=text, role="assistant"))],
+            created=1,
+            model="claude",
+            object="chat.completion.chunk",
+        )
+
+    async def upstream() -> AsyncIterator[ModelResponseStream]:
+        yield reasoning_chunk("Restating it: 212-")
+        yield reasoning_chunk("555-0147.")
+        yield _chat_delta_chunk("Saved.", finish_reason="stop")
+
+    async with _guardrail_over_regex_presidio(PiiEntityType.PHONE_NUMBER, _PHONE_PATTERN, PiiAction.MASK) as guardrail:
+        collected: Final = [
+            chunk
+            async for chunk in guardrail.async_post_call_streaming_iterator_hook(
+                user_api_key_dict=UserAPIKeyAuth(api_key="test-key"),
+                response=upstream(),
+                request_data={"messages": [{"role": "user", "content": "save it"}]},
+            )
+        ]
+
+    assert "".join(chunk.choices[0].delta.reasoning_content or "" for chunk in collected) == (
+        "Restating it: <PHONE_NUMBER>."
+    )
+    assert "".join(chunk.choices[0].delta.content or "" for chunk in collected) == "Saved."
+
+
+@pytest.mark.asyncio
 async def test_apply_to_output_streaming_bytes_after_chat_chunks_are_passed_through_in_order():
     """
     Once structured chunks have been buffered, a trailing bytes frame belongs to
@@ -2760,6 +3600,31 @@ def _block_stop_sse(index: int) -> bytes:
     return _anthropic_sse("content_block_stop", {"type": "content_block_stop", "index": index})
 
 
+def _thinking_block_sse(index: int, *thinking: str, signature: str = "sig-1") -> tuple[bytes, ...]:
+    return (
+        _anthropic_sse(
+            "content_block_start",
+            {
+                "type": "content_block_start",
+                "index": index,
+                "content_block": {"type": "thinking", "thinking": "", "signature": ""},
+            },
+        ),
+        *(
+            _anthropic_sse(
+                "content_block_delta",
+                {"type": "content_block_delta", "index": index, "delta": {"type": "thinking_delta", "thinking": text}},
+            )
+            for text in thinking
+        ),
+        _anthropic_sse(
+            "content_block_delta",
+            {"type": "content_block_delta", "index": index, "delta": {"type": "signature_delta", "signature": signature}},
+        ),
+        _block_stop_sse(index),
+    )
+
+
 def _regex_presidio_app(entity_type: PiiEntityType, pattern: re.Pattern[str]) -> web.Application:
     async def analyze(request: web.Request) -> web.Response:
         text: Final = _ANALYZE_REQUEST.validate_json(await request.read()).get("text") or ""
@@ -2792,7 +3657,11 @@ def _regex_presidio_app(entity_type: PiiEntityType, pattern: re.Pattern[str]) ->
 
 @asynccontextmanager
 async def _guardrail_over_regex_presidio(
-    entity_type: PiiEntityType, pattern: re.Pattern[str], action: PiiAction
+    entity_type: PiiEntityType,
+    pattern: re.Pattern[str],
+    action: PiiAction,
+    event_hook: GuardrailEventHooks | None = None,
+    default_on: bool = False,
 ) -> AsyncIterator[OPTIONAL_PresidioPIIMasking]:
     async with TestServer(_regex_presidio_app(entity_type, pattern)) as server:
         guardrail: Final = OPTIONAL_PresidioPIIMasking(
@@ -2801,6 +3670,8 @@ async def _guardrail_over_regex_presidio(
             presidio_anonymizer_api_base=str(server.make_url("/")),
             pii_entities_config={entity_type: action},
             mask_tool_calls=True,
+            event_hook=event_hook,
+            default_on=default_on,
         )
         try:
             yield guardrail
@@ -2886,6 +3757,13 @@ _STREAMS_WITH_A_READABLE_PHONE: Final = {
         _message_start_sse(),
         *_text_block_sse(0, "Sure. ", f"Call me at {_PHONE}."),
         _block_stop_sse(0),
+        *_MESSAGE_END_SSE,
+    ),
+    "thinking-delta": (
+        _message_start_sse(),
+        *_thinking_block_sse(0, "The user's number is 212-", "555-0147."),
+        *_text_block_sse(1, "Saved."),
+        _block_stop_sse(1),
         *_MESSAGE_END_SSE,
     ),
     "split-data-lines": (
@@ -3423,6 +4301,27 @@ async def test_apply_to_output_streaming_anthropic_sse_masks_a_tool_input_withou
     upstream: Final = _REPLY_WITH_THINKING_SEARCH_AND_A_TOOL_CALL
 
     assert await _masked_phone_stream(upstream) == _masked_phone(upstream)
+
+
+@pytest.mark.asyncio
+async def test_apply_to_output_streaming_anthropic_sse_masks_thinking_and_keeps_its_signature_where_it_was_sent():
+    upstream: Final = (
+        _message_start_sse(),
+        *_thinking_block_sse(0, "Restating it: 212-", "555-0147.", signature="sig-a"),
+        *_thinking_block_sse(1, "No number here.", signature="sig-b"),
+        *_text_block_sse(2, "Saved."),
+        _block_stop_sse(2),
+        *_MESSAGE_END_SSE,
+    )
+
+    assert await _masked_phone_stream(upstream) == [
+        _message_start_sse(),
+        *_thinking_block_sse(0, "Restating it: <PHONE_NUMBER>.", signature="sig-a"),
+        *_thinking_block_sse(1, "No number here.", signature="sig-b"),
+        *_text_block_sse(2, "Saved."),
+        _block_stop_sse(2),
+        *_MESSAGE_END_SSE,
+    ]
 
 
 @pytest.mark.asyncio
