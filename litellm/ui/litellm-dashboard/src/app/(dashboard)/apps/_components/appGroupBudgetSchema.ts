@@ -12,14 +12,32 @@ export type AppGroupBudgetDraft = ReturnType<typeof budgetSelectionFields> & {
   organization: string;
 };
 
+const appGroupBudgetShape = {
+  name: z.string(),
+  appResources: z.array(z.string()),
+  description: z.string(),
+  organization: z.string(),
+  budgetSource: z.string(),
+  budget: z.custom<AppGroupBudgetDraft["budget"]>(),
+  policy: z.custom<AppGroupBudgetDraft["policy"]>(),
+};
+
+function groupErrorPath(error: string): [string] {
+  if (error === "apps.groups.nameRequired") return ["name"];
+  if (error === "apps.groups.customerRequired") return ["organization"];
+  return ["budget"];
+}
+
 export const createAppGroupBudgetSchema = (
   target: GroupBudgetTarget,
   resources: readonly AppResource[],
   t: TFunction,
 ) =>
-  z.object({ draft: z.custom<AppGroupBudgetDraft>() }).transform(({ draft }, context) => {
+  z.object(appGroupBudgetShape).transform((draft, context) => {
     const result = appGroupBudgetBody(draft, target, resources);
     if (result.ok) return result.value;
-    context.addIssue({ code: "custom", message: t(result.error) });
+    context.addIssue({ code: "custom", path: groupErrorPath(result.error), message: t(result.error) });
     return z.NEVER;
   });
+
+export type AppGroupBudgetFormValues = z.input<ReturnType<typeof createAppGroupBudgetSchema>>;

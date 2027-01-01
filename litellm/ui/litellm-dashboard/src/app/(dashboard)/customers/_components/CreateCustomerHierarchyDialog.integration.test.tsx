@@ -251,4 +251,56 @@ describe("CreateCustomerHierarchyDialog", () => {
     expect(onOpenChange).not.toHaveBeenCalled();
     expect(onCreated).not.toHaveBeenCalled();
   });
+
+  it("shows an inline field error for an invalid identifier without sending a request", async () => {
+    render(
+      <CreateCustomerHierarchyDialog
+        kind="team"
+        organization={organization}
+        open
+        onOpenChange={onOpenChange}
+        onCreated={onCreated}
+      />,
+    );
+    const idInput = screen.getByRole("textbox", { name: "Custom identifier (optional)" });
+    fireEvent.change(idInput, { target: { value: "bad,id" } });
+    fireEvent.click(screen.getByRole("button", { name: "Create" }));
+    await waitFor(() => expect(idInput).toHaveAttribute("aria-invalid", "true"));
+    expect(screen.getByRole("alert")).toBeInTheDocument();
+    expect(fetchMock).not.toHaveBeenCalled();
+  });
+
+  it("locks duplicate submissions and disables Cancel while submitting", async () => {
+    let resolveCreate: ((response: Response) => void) | undefined;
+    fetchMock.mockImplementation(
+      () =>
+        new Promise<Response>((resolve) => {
+          resolveCreate = resolve;
+        }),
+    );
+    render(
+      <CreateCustomerHierarchyDialog
+        kind="team"
+        organization={organization}
+        open
+        onOpenChange={onOpenChange}
+        onCreated={onCreated}
+      />,
+    );
+    fireEvent.change(screen.getByRole("textbox", { name: "Display name" }), { target: { value: "Platform" } });
+    const createButton = screen.getByRole("button", { name: "Create" });
+    fireEvent.click(createButton);
+    fireEvent.click(createButton);
+
+    const busyButton = await screen.findByRole("button", { name: "Creating…" });
+    expect(busyButton).toBeDisabled();
+    expect(busyButton).toHaveAttribute("aria-busy", "true");
+    expect(screen.getByRole("button", { name: "Cancel" })).toBeDisabled();
+    fireEvent.click(screen.getByRole("button", { name: "Cancel" }));
+    expect(onOpenChange).not.toHaveBeenCalled();
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+
+    resolveCreate?.(json({ customer_team_id: "team-new", parent_org_id: "org-1", alias: "Platform" }));
+    await waitFor(() => expect(onCreated).toHaveBeenCalled());
+  });
 });

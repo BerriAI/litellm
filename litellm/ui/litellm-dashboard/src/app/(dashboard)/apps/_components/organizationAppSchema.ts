@@ -11,9 +11,17 @@ export interface OrganizationAppDraft {
 }
 
 export const createOrganizationAppSchema = (original: Budget | null, row: AppOrganization | null, t: TFunction) =>
-  z.object({ draft: z.custom<OrganizationAppDraft>() }).transform(({ draft }, context) => {
-    const result = organizationAppBody(draft, original, row);
-    if (result.ok) return result.value;
-    context.addIssue({ code: "custom", message: t(result.error) });
-    return z.NEVER;
-  });
+  z
+    .object({
+      source: z.string(),
+      budget: z.custom<BudgetEditorFields>(),
+      policy: z.custom<Budget | null>(),
+    })
+    .transform((draft, context) => {
+      const result = organizationAppBody(draft, original, row);
+      if (result.ok) return result.value;
+      context.addIssue({ code: "custom", path: ["budget"], message: t(result.error) });
+      return z.NEVER;
+    });
+
+export type OrganizationAppFormValues = z.input<ReturnType<typeof createOrganizationAppSchema>>;

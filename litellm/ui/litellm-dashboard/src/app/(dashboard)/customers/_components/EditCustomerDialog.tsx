@@ -1,25 +1,23 @@
 "use client";
 
-import { Controller } from "react-hook-form";
+import { useMemo } from "react";
+import type { FieldPath } from "react-hook-form";
+import { useQueryClient } from "@tanstack/react-query";
 import { useTranslation } from "react-i18next";
 import { toast } from "sonner";
 import { $api } from "@/lib/http/api";
+import { applyServerErrors } from "@/lib/forms/applyServerErrors";
+import { useFormSubmitLock } from "@/lib/forms/useFormSubmitLock";
 import { useZodForm } from "@/lib/forms/useZodForm";
 import type { EndUser } from "@/app/(dashboard)/hooks/customers/useCustomers";
-import { Button } from "@/components/ui/button";
-import {
-  Dialog,
-  DialogContent,
-  DialogDescription,
-  DialogFooter,
-  DialogHeader,
-  DialogTitle,
-} from "@/components/ui/dialog";
+import { FormDialog } from "@/components/shared/form/FormDialog";
+import { FormErrorAlert } from "@/components/shared/form/FormErrorAlert";
+import { FormField } from "@/components/shared/form/FormField";
+import { FormFooter } from "@/components/shared/form/FormFooter";
 import { Input } from "@/components/ui/input";
-import { Label } from "@/components/ui/label";
 import { decimalOnly } from "./customerForms";
 import { customerToForm, toUpdateCustomerBody } from "./editCustomerMapper";
-import { editCustomerSchema } from "./editCustomerSchema";
+import { createEditCustomerSchema, type EditCustomerFormValues } from "./editCustomerSchema";
 
 interface Props {
   open: boolean;
@@ -28,86 +26,95 @@ interface Props {
   onSaved: () => void;
 }
 
-function EditCustomerForm({ onOpenChange, customer, onSaved }: Omit<Props, "open">) {
+const EDIT_CUSTOMER_SERVER_FIELD_MAP: Record<string, FieldPath<EditCustomerFormValues>> = {
+  alias: "alias",
+  max_budget: "budget",
+};
+
+function EditCustomerForm({ open, onOpenChange, customer, onSaved }: Props) {
   const { t } = useTranslation();
-  const form = useZodForm(editCustomerSchema, { defaultValues: customerToForm(customer) });
+  const queryClient = useQueryClient();
+  const schema = useMemo(() => createEditCustomerSchema(t), [t]);
+  const form = useZodForm(schema, {
+    defaultValues: customerToForm(customer),
+    mode: "onTouched",
+  });
   const budgetId = customer.litellm_budget_table?.budget_id ?? null;
   const update = $api.useMutation("post", "/customer/update", {
-    onSuccess: () => {
+    onSettled: () =>
+      Promise.all([
+        queryClient.invalidateQueries({ queryKey: ["get", "/customer/list"] }),
+        queryClient.invalidateQueries({ queryKey: ["get", "/customer/info"] }),
+      ]),
+  });
+
+  const resetForm = () => {
+    form.reset(customerToForm(customer));
+  };
+
+  const { isSubmitting, onSubmit } = useFormSubmitLock(form, async (values) => {
+    form.clearErrors("root.serverError");
+    try {
+      await update.mutateAsync({ body: toUpdateCustomerBody(customer, values) });
       toast.success(t("customerPortal.toasts.updated"));
       onSaved();
+      resetForm();
       onOpenChange(false);
-    },
-    onError: (e: unknown) =>
-      toast.error(t("customerPortal.toasts.updateFailed", { error: e instanceof Error ? e.message : String(e) })),
+    } catch (error) {
+      applyServerErrors(error, form, { fieldMap: EDIT_CUSTOMER_SERVER_FIELD_MAP });
+    }
   });
-  const onSubmit = form.handleSubmit((values) => update.mutate({ body: toUpdateCustomerBody(customer, values) }));
+
+  const handleCancel = () => {
+    if (isSubmitting) return;
+    resetForm();
+    onOpenChange(false);
+  };
+
   return (
-    <DialogContent className="sm:max-w-md">
-      <form onSubmit={onSubmit} className="space-y-4">
-        <DialogHeader>
-          <DialogTitle>{t("customerPortal.editDialog.title")}</DialogTitle>
-          <DialogDescription>
-            <span className="font-mono text-xs">{customer.user_id}</span>
-          </DialogDescription>
-        </DialogHeader>
-        <div className="space-y-1.5">
-          <Label htmlFor="ec-alias">{t("customerPortal.editDialog.alias")}</Label>
-          <Controller
-            control={form.control}
-            name="alias"
-            render={({ field }) => (
+    <FormDialog
+      open={open}
+      onOpenChange={onOpenChange}
+      onReset={resetForm}
+      isSubmitting={isSubmitting}
+      title={t("customerPortal.editDialog.title")}
+      description={<span className="font-mono text-xs">{customer.user_id}</span>}
+      contentClassName="sm:max-w-md"
+    >
+      <form onSubmit={onSubmit} noValidate className="space-y-4">
+        <fieldset disabled={isSubmitting} className="min-w-0 space-y-4">
+          <FormField control={form.control} name="alias" label={t("customerPortal.editDialog.alias")}>
+            {(field) => <Input {...field} autoFocus />}
+          </FormField>
+          <FormField control={form.control} name="budget" label={t("customerPortal.editDialog.maxBudget")}>
+            {(field) => (
               <Input
-                id="ec-alias"
-                ref={field.ref}
-                value={field.value}
-                onChange={field.onChange}
-                onBlur={field.onBlur}
-                autoFocus
-              />
-            )}
-          />
-        </div>
-        <div className="space-y-1.5">
-          <Label htmlFor="ec-budget">{t("customerPortal.editDialog.maxBudget")}</Label>
-          <Controller
-            control={form.control}
-            name="budget"
-            render={({ field }) => (
-              <Input
-                id="ec-budget"
-                ref={field.ref}
+                {...field}
                 inputMode="decimal"
-                value={field.value}
                 onChange={(e) => field.onChange(decimalOnly(e.target.value))}
-                onBlur={field.onBlur}
                 placeholder={t("customerPortal.editDialog.maxBudgetPlaceholder")}
               />
             )}
-          />
-        </div>
-        {budgetId && (
-          <p className="text-xs text-muted-foreground">
-            {t("customerPortal.editDialog.sharedBudgetWarning", { budgetId })}
-          </p>
-        )}
-        <DialogFooter>
-          <Button type="button" variant="outline" onClick={() => onOpenChange(false)}>
-            {t("customerPortal.common.cancel")}
-          </Button>
-          <Button type="submit" disabled={update.isPending}>
-            {t("customerPortal.common.save")}
-          </Button>
-        </DialogFooter>
+          </FormField>
+          {budgetId && (
+            <p className="text-xs text-muted-foreground">
+              {t("customerPortal.editDialog.sharedBudgetWarning", { budgetId })}
+            </p>
+          )}
+        </fieldset>
+        <FormErrorAlert message={form.formState.errors.root?.serverError?.message} />
+        <FormFooter
+          isSubmitting={isSubmitting}
+          cancelLabel={t("customerPortal.common.cancel")}
+          onCancel={handleCancel}
+          submitLabel={t("customerPortal.common.save")}
+          submittingLabel={t("customerPortal.hierarchy.saving")}
+        />
       </form>
-    </DialogContent>
+    </FormDialog>
   );
 }
 
-export default function EditCustomerDialog({ open, ...form }: Props) {
-  return (
-    <Dialog open={open} onOpenChange={form.onOpenChange}>
-      {open && <EditCustomerForm {...form} />}
-    </Dialog>
-  );
+export default function EditCustomerDialog(props: Props) {
+  return props.open ? <EditCustomerForm key={props.customer.user_id} {...props} /> : null;
 }

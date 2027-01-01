@@ -16,6 +16,8 @@ import CreateCustomerDialog from "./CreateCustomerDialog";
 const creations: unknown[] = [];
 let rejectCreation = false;
 let freeTierReached = false;
+let holdCreation: (() => void) | null = null;
+let creationHoldPromise: Promise<void> | null = null;
 let catalogStatus = 200;
 let defaultBudgetId: string | null = null;
 const onCreated = vi.fn();
@@ -36,6 +38,8 @@ beforeEach(() => {
   creations.length = 0;
   rejectCreation = false;
   freeTierReached = false;
+  holdCreation = null;
+  creationHoldPromise = null;
   catalogStatus = 200;
   defaultBudgetId = null;
   vi.mocked(toast.error).mockClear();
@@ -73,6 +77,7 @@ beforeEach(() => {
         );
       if (url.pathname === "/management/v1/customer_organizations" && request.method === "POST") {
         creations.push(await request.json());
+        if (creationHoldPromise) await creationHoldPromise;
         if (freeTierReached)
           return Response.json(
             { detail: "Customer Management free tier limit reached. Upgrade to Enterprise." },
@@ -208,16 +213,50 @@ describe("CreateCustomerDialog", () => {
     expect(screen.getByLabelText("Group name 5")).toHaveValue("");
   });
 
-  it("surfaces the free-tier 403 detail", async () => {
+  it("surfaces the free-tier 403 detail inline", async () => {
     freeTierReached = true;
     renderCustomerForm("Sixth customer");
     await waitFor(() => expect(screen.getByRole("button", { name: "Create customer" })).toBeEnabled());
     fireEvent.click(screen.getByRole("button", { name: "Create customer" }));
-    await waitFor(() =>
-      expect(toast.error).toHaveBeenCalledWith(
-        expect.stringContaining("Customer Management free tier limit reached. Upgrade to Enterprise."),
-      ),
+    expect(await screen.findByRole("alert")).toHaveTextContent(
+      "Customer Management free tier limit reached. Upgrade to Enterprise.",
     );
+    expect(screen.getByLabelText("Customer name")).toHaveValue("Sixth customer");
+    expect(toast.error).not.toHaveBeenCalled();
+  });
+
+  it("shows an inline field error when customer name is blank without sending a request", async () => {
+    renderWithProviders(<Harness />);
+    await waitFor(() => expect(screen.getByRole("button", { name: "Create customer" })).toBeEnabled());
+    fireEvent.click(screen.getByRole("button", { name: "Create customer" }));
+    const nameInput = screen.getByLabelText("Customer name");
+    await waitFor(() => expect(nameInput).toHaveAttribute("aria-invalid", "true"));
+    expect(screen.getByRole("alert")).toHaveTextContent("Enter a customer name.");
+    expect(creations).toHaveLength(0);
+  });
+
+  it("locks duplicate submissions and blocks Cancel and Escape while creating", async () => {
+    creationHoldPromise = new Promise<void>((resolve) => {
+      holdCreation = resolve;
+    });
+    renderCustomerForm("Acme Corp");
+    await waitFor(() => expect(screen.getByRole("button", { name: "Create customer" })).toBeEnabled());
+    const submitButton = screen.getByRole("button", { name: "Create customer" });
+    fireEvent.click(submitButton);
+    fireEvent.click(submitButton);
+
+    const busySubmit = await screen.findByRole("button", { name: "Creating customer..." });
+    expect(busySubmit).toBeDisabled();
+    expect(busySubmit).toHaveAttribute("aria-busy", "true");
+    expect(screen.getByRole("button", { name: "Cancel" })).toBeDisabled();
+
+    fireEvent.click(screen.getByRole("button", { name: "Cancel" }));
+    fireEvent.keyDown(screen.getByRole("dialog"), { key: "Escape" });
+    expect(screen.getByRole("dialog")).toBeInTheDocument();
+    expect(creations).toHaveLength(1);
+
+    holdCreation?.();
+    await waitFor(() => expect(onCreated).toHaveBeenCalledWith("created-org"));
   });
   it("adds a custom group and selects a remaining default when that group is removed", async () => {
     const user = renderCustomerForm();
