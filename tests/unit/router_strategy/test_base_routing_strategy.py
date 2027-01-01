@@ -63,7 +63,7 @@ async def test_a_sync_moves_memory_up_to_what_every_pod_counted_in_redis():
 
 
 @pytest.mark.asyncio
-async def test_without_redis_a_sync_leaves_the_queue_and_memory_alone():
+async def test_without_redis_a_sync_leaves_memory_alone_and_no_write_waits_for_redis():
     handle: Final = FakeUsageHandle()
     strategy: Final = _strategy(handle)
     await strategy._increment_value_in_current_window(_A, 3, 60)  # pyright: ignore[reportPrivateUsage]  # a step of the sync loop the strategy runs on a timer
@@ -72,7 +72,22 @@ async def test_without_redis_a_sync_leaves_the_queue_and_memory_alone():
 
     assert handle.local == {_A: 3}
     assert handle.calls == []
-    assert strategy.redis_increment_operation_queue == [CounterIncrement(_A, 3, 60)]
+    assert strategy.redis_increment_operation_queue == []
+    assert strategy.get_in_memory_keys_to_update() == set()
+
+
+@pytest.mark.asyncio
+async def test_a_sync_never_revisits_a_counter_whose_minute_expired():
+    handle: Final = FakeUsageHandle(redis={})
+    strategy: Final = _strategy(handle)
+    await strategy._increment_value_in_current_window(_A, 1, 60)  # pyright: ignore[reportPrivateUsage]  # a step of the sync loop the strategy runs on a timer
+    await strategy._sync_in_memory_spend_with_redis()  # pyright: ignore[reportPrivateUsage]  # a step of the sync loop the strategy runs on a timer
+    del handle.local[_A]
+
+    await strategy._increment_value_in_current_window(_B, 1, 60)  # pyright: ignore[reportPrivateUsage]  # a step of the sync loop the strategy runs on a timer
+    await strategy._sync_in_memory_spend_with_redis()  # pyright: ignore[reportPrivateUsage]  # a step of the sync loop the strategy runs on a timer
+
+    assert handle.local == {_B: 1}
 
 
 @pytest.mark.asyncio

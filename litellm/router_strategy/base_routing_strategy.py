@@ -89,6 +89,8 @@ class BaseRoutingStrategy(ABC):
         """
         increment_op: Final = CounterIncrement(counter=counter, amount=value, ttl=ttl)
         result: Final = self.usage.increment_local(increment_op)
+        if not self.usage.has_redis:
+            return result
 
         self.redis_increment_operation_queue.append(increment_op)
         self.add_to_in_memory_keys_to_update(counter)
@@ -190,7 +192,7 @@ class BaseRoutingStrategy(ABC):
 
             # 2. Fetch all current provider spend from Redis to update in-memory cache
             cache_keys: Final = (
-                self.get_in_memory_keys_to_update()
+                self.get_and_reset_in_memory_keys_to_update()
             )  # if no pattern OR redis cache does not support scan_iter, use in-memory keys
 
             cache_keys_list: Final = list(cache_keys)
