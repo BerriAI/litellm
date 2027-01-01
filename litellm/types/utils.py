@@ -5115,6 +5115,7 @@ class LlmProviders(str, Enum):
     CORTECS = "cortecs"
     SCX_AI = "scx-ai"
     PRISM = "prism"
+    ANIRON = "aniron"
     OPENINFER = "openinfer"
     INFERENCEAPIS = "inferenceapis"
     CYSUO = "cysuo"
