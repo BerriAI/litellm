@@ -1483,6 +1483,7 @@ GEMINI_3_8_FLASH_TEST_CASE: Final = TranslationTestCase(
             "output_tokens": 329,
             "output_tokens_details": {"audio_tokens": None, "reasoning_tokens": 265, "text_tokens": 64},
             "total_tokens": 571,
+            # vertex_ai/gemini-3.8-flash rates in the cost map, set by #62920 on 2027-01-01
             "cost": 0.0028305,
         },
         "provider_specific_fields": {"traffic_type": "ON_DEMAND"},

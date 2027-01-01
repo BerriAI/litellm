@@ -181,6 +181,7 @@ GEMINI_3_8_FLASH_TEST_CASE: Final = TranslationTestCase(
                 "text_tokens": 64,
             },
             "total_tokens": 750,
+            # gemini/gemini-3.8-flash rates in the cost map, set by #62926 on 2027-01-01
             "cost": 0.0035009999999999998,
         },
     },
