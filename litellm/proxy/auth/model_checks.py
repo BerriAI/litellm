@@ -22,7 +22,10 @@ from litellm.constants import RUNTIME_MODEL_INFO_LOOKUP_MAX_WORKERS
 from litellm.cost.shared.batch_rates import with_batch_rates
 from litellm.litellm_core_utils.core_helpers import as_str_mapping
 from litellm.litellm_core_utils.credential_accessor import CredentialAccessor
-from litellm.litellm_core_utils.get_llm_provider_logic import inferred_provider
+from litellm.litellm_core_utils.get_llm_provider_logic import (
+    inferred_provider,
+    resolve_model_and_provider_for_metadata,
+)
 from litellm.litellm_core_utils.litellm_logging import use_custom_pricing_for_model
 from litellm.litellm_core_utils.llm_response_utils.get_api_base import configured_api_base, deployment_server
 from litellm.litellm_core_utils.pattern_match_deployments import PatternMatchRouter, PatternUtils
@@ -191,14 +194,33 @@ def _catch_all_listing_provider(name_pattern: str, litellm_params: LiteLLM_Param
     return name_provider if has_provider_prefix and name_provider in LLM_PROVIDER_PREFIXES else None
 
 
-def _id_a_catch_all_routes_to(served_model_id: str, provider: str, litellm_params: LiteLLM_Params | None) -> str:
-    provider_id_prefix: Final = f"{provider}/"
-    bare_model_id: Final = served_model_id.removeprefix(provider_id_prefix)
-    if provider not in LLM_PROVIDER_PREFIXES or litellm_params is None:
-        return bare_model_id
-    if litellm_params.model != "*" or litellm_params.custom_llm_provider:
-        return bare_model_id
-    return bare_model_id if inferred_provider(bare_model_id) == provider else f"{provider_id_prefix}{bare_model_id}"
+def _routes_by_model_name(litellm_params: LiteLLM_Params) -> bool:
+    return litellm_params.model == "*" and not litellm_params.custom_llm_provider
+
+
+def _inferred_route(model: str) -> tuple[str, str] | None:
+    try:
+        return resolve_model_and_provider_for_metadata(model)
+    except Exception:  # noqa: BLE001  # get_llm_provider raises for an unknown name, which then has no route
+        return None
+
+
+def _id_routing_to(bare_model_id: str, provider: str) -> str:
+    provider_model_id: Final = f"{provider}/{bare_model_id}"
+    bare_route: Final = _inferred_route(bare_model_id)
+    if bare_route is None or bare_route != _inferred_route(provider_model_id):
+        return provider_model_id
+    return bare_model_id if bare_route[1] == provider or catalog_entry(bare_model_id) else provider_model_id
+
+
+def _ids_a_catch_all_routes_to(
+    provider_models: Sequence[str], provider: str, litellm_params: LiteLLM_Params | None
+) -> tuple[str, ...]:
+    bare_model_ids: Final = tuple(model.removeprefix(f"{provider}/") for model in provider_models)
+    if provider not in LLM_PROVIDER_PREFIXES or litellm_params is None or not _routes_by_model_name(litellm_params):
+        return bare_model_ids
+    served_model_ids: Final = provider_models if _lists_served_model_ids(provider, litellm_params) else bare_model_ids
+    return tuple(_id_routing_to(model_id, provider) for model_id in served_model_ids)
 
 
 def _listing_provider(name_pattern: str, name_provider: str, litellm_params: LiteLLM_Params | None) -> str | None:
@@ -1116,6 +1138,11 @@ def _rival_may_take(listed_id: str, rivals: _Rivals) -> bool:
     return any(rival.match(provider_request) for rival in rivals.under_a_provider)
 
 
+_AZURE_PLACEHOLDER_IDS: Final = frozenset(
+    (AZURE_MODEL_PLACEHOLDER, f"{LlmProviders.AZURE.value}/{AZURE_MODEL_PLACEHOLDER}")
+)
+
+
 def _routes_through_alias(
     name_pattern: str,
     rivals: _Rivals | None,
@@ -1125,7 +1152,7 @@ def _routes_through_alias(
 
     def routes_through(listed_id: str) -> bool:
         alias_match: Final = alias_regex.match(listed_id)
-        if alias_match is None or alias_match.group(1) == AZURE_MODEL_PLACEHOLDER:
+        if alias_match is None or alias_match.group(1) in _AZURE_PLACEHOLDER_IDS:
             return False
         no_rival_matches: Final = rivals is not None and not _rival_may_take(listed_id, rivals)
         return no_rival_matches or routes_to_model(listed_id, alias_match.group(1))
@@ -1417,8 +1444,8 @@ def _known_models_from_wildcard(
         else:
             # add model prefix to wildcard models
             wildcard_models = [
-                f"{model_prefix}{_id_a_catch_all_routes_to(model, provider, litellm_params)}"
-                for model in wildcard_models
+                f"{model_prefix}{model_id}"
+                for model_id in _ids_a_catch_all_routes_to(wildcard_models, provider, litellm_params)
             ]
 
     listed_ids: Final = tuple(
@@ -1464,6 +1491,41 @@ def _names_no_deployment_serves_by_name(
     return tuple(name for name in names if not deployed_by_name(name, team_id))
 
 
+def _granted_names_of_listed_models(
+    name_pattern: str,
+    litellm_params: LiteLLM_Params | None,
+    listed_names: Sequence[str],
+    granted_names: Collection[str] | None,
+    routes_to_model: Callable[[str, str], bool],
+    rival_patterns: RivalPatterns,
+) -> tuple[str, ...]:
+    if not granted_names or litellm_params is None or not _routes_by_model_name(litellm_params):
+        return ()
+    name_prefix, _, name_suffix = name_pattern.partition("*")
+    provider_id_prefix: Final = f"{name_pattern.partition('/')[0]}/"
+    routes_through: Final = _routes_through_alias(name_pattern, rival_patterns(name_pattern), routes_to_model)
+
+    def model_requested_by(name: str) -> str:
+        return name.removeprefix(name_prefix).removesuffix(name_suffix)
+
+    def other_spelling(listed_name: str) -> str:
+        model: Final = model_requested_by(listed_name)
+        if model.startswith(provider_id_prefix):
+            return f"{name_prefix}{model.removeprefix(provider_id_prefix)}{name_suffix}"
+        return f"{name_prefix}{provider_id_prefix}{model}{name_suffix}"
+
+    def reaches_the_model_of(listed_name: str, granted_name: str) -> bool:
+        listed_route: Final = _inferred_route(model_requested_by(listed_name))
+        return listed_route == _inferred_route(model_requested_by(granted_name)) and routes_through(granted_name)
+
+    spellings: Final = ((listed_name, other_spelling(listed_name)) for listed_name in listed_names)
+    return tuple(
+        spelling
+        for listed_name, spelling in spellings
+        if spelling in granted_names and reaches_the_model_of(listed_name, spelling)
+    )
+
+
 def _can_expand_to_an_allowed_name(wildcard_pattern: str, allowed_model_names: Collection[str] | None) -> bool:
     if allowed_model_names is None:
         return True
@@ -1503,17 +1565,24 @@ def expand_wildcard_deployments_for_model_info(
         except Exception:
             expanded.append(deployment)
             continue
+        routes_to_model = _routes_to_model(routed_models, _deployment_team_id(deployment))
+        rival_patterns = rival_patterns_of_team(_deployment_team_id(deployment))
         expanded_names = get_known_models_from_wildcard(
             wildcard_model=model_name,
             litellm_params=litellm_params,
-            routes_to_model=_routes_to_model(routed_models, _deployment_team_id(deployment)),
-            rival_patterns=rival_patterns_of_team(_deployment_team_id(deployment)),
+            routes_to_model=routes_to_model,
+            rival_patterns=rival_patterns,
         )
         if not expanded_names:
             expanded.append(deployment)
             continue
 
-        for name in _names_no_deployment_serves_by_name(deployment, expanded_names, deployed_by_name):
+        granted_names = _granted_names_of_listed_models(
+            model_name, litellm_params, expanded_names, allowed_model_names, routes_to_model, rival_patterns
+        )
+        for name in _names_no_deployment_serves_by_name(
+            deployment, (*expanded_names, *granted_names), deployed_by_name
+        ):
             row = copy.deepcopy(deployment)
             row["model_name"] = name
             params = row.get("litellm_params")

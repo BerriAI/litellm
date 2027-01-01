@@ -350,6 +350,7 @@ _PARAM_HELP: Final = (
     """and so does any value in double quotes, which are removed, like -p guardrailVersion='"1"'. """
     "A parameter litellm does not declare whose name reads as a secret, like token, keeps its text, JSON included, "
     "except true and false, which go out as booleans. "
+    "A true/false chat parameter, like store, also takes os.environ/NAME, which the proxy reads when it loads the model. "
     "A bare null is refused"
 )
 _ADD_PARAM_HELP: Final = f"-p model=<provider>/<model>, the upstream model, is required. {_PARAM_HELP}"
@@ -440,6 +441,8 @@ def _typed_param_value(name: str, value: str) -> JsonValue:
     kind: Final = _scalar_type(annotation)
     if kind is None:
         return value if _takes_only_text(annotation) else _structured_value(annotation, value)
+    if kind is bool and value.startswith("os.environ/"):
+        return value
     try:
         return _scalar_adapter(kind).validate_python(value)
     except ValidationError:

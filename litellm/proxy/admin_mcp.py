@@ -517,7 +517,7 @@ def _create_http_app(
             else [block.model_dump(mode="json") for block in result.content]
         )
         redact: Final = partial(_redacted, mcp=operations[name].path.startswith("/v1/mcp/"))
-        output: Final = json.dumps(json.loads(json.dumps(value), object_hook=redact)).replace(
+        output: Final = json.dumps(json.loads(json.dumps(value), object_hook=redact), default=_unheld).replace(
             caller.get().headers["authorization"].partition(" ")[2], "[redacted]"
         )
         view: Final = _SETTINGS.validate_python(args.get("response", {})).get(
@@ -561,16 +561,25 @@ def _arguments(args: Mapping[str, JsonValue]) -> Mapping[str, JsonValue]:
     )
 
 
-def _has_embedded_secret(name: str, item: JsonValue) -> bool:
+def _has_embedded_secret(name: str, item: object) -> bool:
     return isinstance(item, str) and name.endswith(_MCP_LOCATION) and any(mark in item for mark in "@?#")
 
 
-def _is_number(item: JsonValue) -> bool:
+def _is_number(item: object) -> bool:
     return isinstance(item, (int, float)) and not isinstance(item, bool)
 
 
-def _redacted(fields: Mapping[str, JsonValue], mcp: bool = False) -> Mapping[str, JsonValue]:
-    def safe(key: str, item: JsonValue) -> JsonValue:
+@dataclass(frozen=True, slots=True)
+class _Held:
+    definition: JsonValue
+
+
+def _unheld(_: object) -> str:
+    return "[redacted]"
+
+
+def _redacted(fields: Mapping[str, "JsonValue | _Held"], mcp: bool = False) -> Mapping[str, "JsonValue | _Held"]:
+    def safe(key: str, item: "JsonValue | _Held") -> "JsonValue | _Held":
         name: Final = key.lower()
         if name == "litellm_params":
             try:
@@ -581,14 +590,20 @@ def _redacted(fields: Mapping[str, JsonValue], mcp: bool = False) -> Mapping[str
                 return "[redacted]"
             return {field: params[field] for field in ("model", "litellm_credential_name") if field in params}
         if mcp and (name in _MCP_SECRET or _has_embedded_secret(name, item)):
-            return "[redacted]"
+            return _Held(item) if isinstance(item, dict) else "[redacted]"
         if not _SECRET.search(key) or item is None or _is_number(item):
             return item
         if name in {"api_key", "token"} and isinstance(item, str) and _KEY_ID.fullmatch(item):
             return item
         return "[redacted]"
 
-    return {key: safe(key, item) for key, item in fields.items()}
+    safe_fields: Final = {key: safe(key, item) for key, item in fields.items()}
+    properties: Final = safe_fields.get("properties")
+    kind: Final = fields.get("type", "object")
+    if "object" not in (kind if isinstance(kind, list) else [kind]) or not isinstance(properties, dict):
+        return safe_fields
+    shown: Final = {key: item.definition if isinstance(item, _Held) else item for key, item in properties.items()}
+    return {**safe_fields, "properties": shown}
 
 
 def _profile(response: "httpx2.Response", tool: str | None) -> Authorization:

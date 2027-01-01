@@ -269,6 +269,85 @@ class TestToolParamsFollowTheModelMap:
         assert model_info["supports_function_calling"] is True
         assert model_info.get("supports_reasoning") is not True
 
+    @pytest.mark.parametrize(
+        ("deployment", "model", "tools_forwarded"),
+        [
+            ({"model": "tools_map/*"}, "any-model", False),
+            ({"model": "tools_map/v1-*"}, "v1-model", False),
+            ({"model": "tools_map/v1-*"}, "v2-model", True),
+            ({"model": "tools_map/doubled-model", "custom_llm_provider": "tools_map"}, "doubled-model", False),
+            ({"model": "tools_map/v1-*", "custom_llm_provider": "tools_map"}, "v1-model", False),
+            ({"model": "tools_map/v1-*", "custom_llm_provider": "tools_map"}, "v2-model", True),
+            ({"model": "tools_map/doubled-model", "custom_llm_provider": "tools_map"}, "other-model", True),
+        ],
+        ids=[
+            "wildcard",
+            "partial_wildcard",
+            "outside_the_wildcard",
+            "prefix_plus_provider",
+            "wildcard_plus_provider",
+            "outside_the_wildcard_plus_provider",
+            "another_model",
+        ],
+    )
+    def test_a_deployment_that_says_unsupported_drops_tools_for_the_unlisted_models_it_serves(
+        self, deployment: dict[str, str], model: str, tools_forwarded: bool, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setattr(litellm, "model_cost", dict(litellm.model_cost))
+        config: Final = self._registered_config("tools_map", monkeypatch)
+        _ = Router(
+            model_list=[
+                {
+                    "model_name": "group",
+                    "litellm_params": {**deployment, "api_key": "fake"},
+                    "model_info": {"supports_function_calling": False},
+                }
+            ]
+        )
+
+        self._assert_tools_forwarded(config, model, "tools_map", tools_forwarded)
+
+    def test_the_narrower_wildcard_decides_when_a_broader_one_names_the_provider_twice(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setattr(litellm, "model_cost", dict(litellm.model_cost))
+        config: Final = self._registered_config("tools_map", monkeypatch)
+        _ = Router(
+            model_list=[
+                {
+                    "model_name": "broad",
+                    "litellm_params": {"model": "tools_map/*", "custom_llm_provider": "tools_map", "api_key": "fake"},
+                    "model_info": {"supports_function_calling": True},
+                },
+                {
+                    "model_name": "narrow",
+                    "litellm_params": {"model": "tools_map/v1-*", "api_key": "fake"},
+                    "model_info": {"supports_function_calling": False},
+                },
+            ]
+        )
+
+        self._assert_tools_forwarded(config, "v1-model", "tools_map", False)
+        self._assert_tools_forwarded(config, "v2-model", "tools_map", True)
+
+    def test_a_wildcard_that_starts_like_the_provider_name_leaves_other_models_their_tools(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setattr(litellm, "model_cost", dict(litellm.model_cost))
+        config: Final = self._registered_config("tools_map", monkeypatch)
+        _ = Router(
+            model_list=[
+                {
+                    "model_name": "starts-like-the-provider",
+                    "litellm_params": {"model": "tools_map/too*", "api_key": "fake"},
+                    "model_info": {"supports_function_calling": False},
+                }
+            ]
+        )
+
+        self._assert_tools_forwarded(config, "other-model", "tools_map", True)
+        self._assert_tools_forwarded(config, "too-model", "tools_map", False)
+
     def test_a_row_the_map_cannot_read_drops_tools(self, monkeypatch: pytest.MonkeyPatch) -> None:
         monkeypatch.setitem(litellm.model_cost, "tools_map/unreadable-model", "not a model row")
         config: Final = self._registered_config("tools_map", monkeypatch)

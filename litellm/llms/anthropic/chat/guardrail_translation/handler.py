@@ -15,7 +15,7 @@ Pattern Overview:
 import asyncio
 import json
 import sys
-from collections import Counter
+from collections import Counter, defaultdict
 from collections.abc import Awaitable, Callable, Iterable, Iterator, Mapping, MutableSequence, Sequence
 from copy import deepcopy
 from dataclasses import dataclass
@@ -2690,9 +2690,10 @@ class AnthropicMessagesHandler(BaseTranslation):
             and delta.get("type") == "input_json_delta"
             and isinstance(partial_json := delta.get("partial_json"), str)
         )
-        return MappingProxyType(
-            {index: "".join(part for part_index, part in partials if part_index == index) for index, _ in partials}
-        )
+        parts_by_index: Final = defaultdict[int, list[str]](list)
+        for index, partial_json in partials:
+            parts_by_index[index].append(partial_json)
+        return MappingProxyType({index: "".join(parts) for index, parts in parts_by_index.items()})
 
     @classmethod
     def _write_ended_stream_mcp_rewrites(

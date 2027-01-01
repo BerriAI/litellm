@@ -45,6 +45,7 @@ from litellm.responses.mcp.round_billing import billed_for_every_round, summed_c
 from litellm.types.integrations.custom_logger import (
     CHAT_COMPLETION_AGENTIC_SURFACE,
     NON_CODE_INTERPRETER_INTERCEPTION_INTERNAL_PREFIXES,
+    WEBSEARCH_PROVIDER_STREAM_OPTIONS_KEY,
     AgenticLoopLimitError,
     AgenticLoopPlan,
     AgenticLoopRequestPatch,
@@ -554,6 +555,7 @@ async def _execute_chat_completion_agentic_plan(
                 messages=patch.messages,
                 **optional_params_for_followup,
                 **kwargs_for_followup,
+                **{key: kwargs[key] for key in (WEBSEARCH_PROVIDER_STREAM_OPTIONS_KEY,) if key in kwargs},
             )
         if _post_hook_overridden(callback):
             try:

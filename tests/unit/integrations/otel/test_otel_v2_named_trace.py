@@ -580,6 +580,45 @@ def test_a_proxy_ignoring_context_propagation_keeps_each_untraced_requests_own_c
     assert named_trace.ignored_caller_trace_id(None) is None
 
 
+@pytest.mark.parametrize(
+    "tracestate, named",
+    [
+        pytest.param({}, OTHER_HEX, id="first-hop"),
+        pytest.param({"litellm-caller": UUID_HEX}, UUID_HEX, id="called-back"),
+        pytest.param({"vendor": "caller"}, OTHER_HEX, id="another-vendors-tracestate"),
+        pytest.param({"litellm-caller": "0" * 32}, OTHER_HEX, id="all-zero"),
+        pytest.param({"litellm-caller": "not-a-trace-id"}, OTHER_HEX, id="malformed"),
+    ],
+)
+def test_a_proxy_ignoring_context_propagation_tells_its_upstream_which_callers_trace_the_request_follows(
+    monkeypatch: pytest.MonkeyPatch, tracestate: Mapping[str, str], named: str
+) -> None:
+    from litellm.integrations.otel.plumbing.context import inject_trace_context
+
+    monkeypatch.setenv("LITELLM_OTEL_V2", "1")
+    monkeypatch.setenv("OTEL_IGNORE_CONTEXT_PROPAGATION", "true")
+    is_otel_v2_enabled.cache_clear()
+    caller: Final = trace.set_span_in_context(
+        trace.NonRecordingSpan(
+            trace.SpanContext(
+                int(OTHER_HEX, 16),
+                0x00F067AA0BA902B7,
+                is_remote=True,
+                trace_flags=trace.TraceFlags(1),
+                trace_state=trace.TraceState(list(tracestate.items())),
+            )
+        )
+    )
+    tracer: Final = named_trace.ArrivalTimedTracerProvider(TracerProvider()).get_tracer("arrival-timed")
+
+    with tracer.start_as_current_span("server", context=caller, kind=SpanKind.SERVER) as server:
+        sent: Final = inject_trace_context({"tracestate": "vendor=caller"}, parent_span=server)
+
+    assert named_trace.ignored_caller_trace_id(server) == int(named, 16)
+    assert sent["traceparent"].split("-")[1] == f"{server.get_span_context().trace_id:032x}"
+    assert sent["tracestate"] == f"litellm-caller={named}"
+
+
 @pytest.mark.parametrize("setting, recorded", [("true", True), ("false", False)])
 def test_a_proxy_ignoring_context_propagation_records_a_request_whose_caller_did_not_sample_it(
     monkeypatch: pytest.MonkeyPatch, setting: str, recorded: bool
