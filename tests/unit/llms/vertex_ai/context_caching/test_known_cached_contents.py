@@ -15,7 +15,6 @@ import pytest
 import respx
 
 import litellm
-
 from litellm.integrations.custom_logger import CustomLogger
 from litellm.litellm_core_utils.logging_worker import GLOBAL_LOGGING_WORKER
 from litellm.llms.custom_httpx.http_handler import AsyncHTTPHandler, HTTPHandler
@@ -873,3 +872,69 @@ async def test_rejected_cache_rebuild_restores_classifier_input_and_model_info_a
     assert logging_obj.model_info_api_key == "original-api-key"
 
 
+_LOOKUP_TOOL: Final = {
+    "type": "function",
+    "function": {
+        "name": "lookup",
+        "description": "Look something up.",
+        "parameters": {"type": "object", "properties": {"query": {"type": "string"}}},
+    },
+}
+
+
+def _mock_cache_step_failure(respx_mock: respx.MockRouter, failing_step: str, stream: bool) -> respx.Route:
+    exhausted: Final = httpx.Response(
+        429, json={"error": {"code": 429, "status": "RESOURCE_EXHAUSTED", "message": "quota exceeded"}}
+    )
+    listed: Final = exhausted if failing_step == "list" else httpx.Response(200, json={})
+    respx_mock.get(url__regex=r".*/cachedContents.*").mock(return_value=listed)
+    respx_mock.post(url__regex=r".*/cachedContents$").mock(return_value=exhausted)
+    return respx_mock.post(url__regex=r".*:(stream)?[gG]enerateContent.*").mock(return_value=_generated(stream))
+
+
+@pytest.mark.parametrize("failing_step", ["list", "create"])
+@pytest.mark.parametrize("sync_mode", [True, False])
+@pytest.mark.parametrize("stream", [True, False])
+@pytest.mark.asyncio
+async def test_failed_cache_step_sends_the_request_uncached_with_its_tools_when_opted_in(
+    respx_mock: respx.MockRouter,
+    fake_provider_credentials: None,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    failing_step: str,
+    sync_mode: bool,
+    stream: bool,
+) -> None:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    monkeypatch.setattr(litellm, "gemini_send_uncached_on_cache_error", True)
+    generate: Final = _mock_cache_step_failure(respx_mock, failing_step, stream)
+
+    with caplog.at_level(logging.WARNING, logger="LiteLLM"):
+        assert await _complete(sync_mode, stream, tools=[_LOOKUP_TOOL]) == "ok"
+
+    sent: Final = json.loads(generate.calls.last.request.content)
+    assert "cachedContent" not in sent
+    assert "lookup" in json.dumps(sent["tools"]), sent["tools"]
+    assert "cacheable prefix" in json.dumps(sent)
+    warnings: Final = [r.getMessage() for r in caplog.records if r.levelno == logging.WARNING]
+    assert any("status=429" in msg and "sending the request uncached" in msg.lower() for msg in warnings), warnings
+
+
+@pytest.mark.parametrize("failing_step", ["list", "create"])
+@pytest.mark.parametrize("sync_mode", [True, False])
+@pytest.mark.asyncio
+async def test_failed_cache_step_fails_the_request_by_default(
+    respx_mock: respx.MockRouter,
+    fake_provider_credentials: None,
+    monkeypatch: pytest.MonkeyPatch,
+    failing_step: str,
+    sync_mode: bool,
+) -> None:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    generate: Final = _mock_cache_step_failure(respx_mock, failing_step, stream=False)
+
+    with pytest.raises(openai.APIStatusError) as raised:
+        await _complete(sync_mode, False, tools=[_LOOKUP_TOOL])
+
+    assert raised.value.status_code == 429
+    assert not generate.called
