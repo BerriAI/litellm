@@ -2,25 +2,35 @@
 Tests for the Content Filter Guardrail
 """
 
+import asyncio
 import json
 import os
-from collections.abc import AsyncGenerator, AsyncIterator, Callable
+from collections.abc import AsyncGenerator, AsyncIterator, Callable, Mapping
+from datetime import datetime
 from typing import Final
 from unittest.mock import MagicMock
 
+import httpx
 import pytest
+import respx
 from fastapi import HTTPException
 
+import litellm
 from litellm import Router
+from litellm.caching.caching import DualCache
 from litellm.constants import (
     CONTENT_FILTER_STREAMING_HOLDBACK_CHARS,
     CONTENT_FILTER_STREAMING_SCAN_CONTEXT_CHARS,
 )
+from litellm.integrations.custom_logger import CustomLogger
+from litellm.litellm_core_utils.logging_worker import GLOBAL_LOGGING_WORKER
 from litellm.llms.base_llm.guardrail_translation.utils import stream_item_field
 from litellm.proxy._types import UserAPIKeyAuth
+from litellm.proxy.common_request_processing import ProxyBaseLLMRequestProcessing
 from litellm.proxy.guardrails.guardrail_hooks.litellm_content_filter.content_filter import (
     ContentFilterGuardrail,
 )
+from litellm.proxy.utils import ProxyLogging
 from litellm.types.guardrails import (
     BlockedWord,
     ContentFilterAction,
@@ -4010,6 +4020,170 @@ async def test_streaming_hook_blocks_a_word_split_across_responses_api_events() 
 
     assert exc_info.value.status_code == 400
     assert "kumquat" in str(exc_info.value.detail)
+
+
+_SERVER_SENT_EVENTS_HEADERS: Final = {"content-type": "text/event-stream"}
+
+
+def _server_sent_events(*events: Mapping[str, object]) -> bytes:
+    return b"".join(f"event: {event['type']}\ndata: {json.dumps(event)}\n\n".encode() for event in events)
+
+
+def _openai_responses_stream_body(*deltas: str) -> bytes:
+    text: Final = "".join(deltas)
+    message: Final = {"type": "message", "id": "msg_1", "status": "in_progress", "role": "assistant", "content": []}
+    text_part: Final = {"type": "output_text", "text": "", "annotations": []}
+    done_message: Final = {**message, "status": "completed", "content": [{**text_part, "text": text}]}
+    response: Final = {"id": "resp_1", "object": "response", "created_at": 0, "model": "gpt-6.3-astra", "output": []}
+    usage: Final = {
+        "input_tokens": 12,
+        "input_tokens_details": {"cached_tokens": 0},
+        "output_tokens": 4,
+        "output_tokens_details": {"reasoning_tokens": 0},
+        "total_tokens": 16,
+    }
+    text_position: Final = {"item_id": "msg_1", "output_index": 0, "content_index": 0}
+    events: Final = (
+        {"type": "response.created", "response": {**response, "status": "in_progress"}},
+        {"type": "response.in_progress", "response": {**response, "status": "in_progress"}},
+        {"type": "response.output_item.added", "output_index": 0, "item": message},
+        {"type": "response.content_part.added", **text_position, "part": text_part},
+        *({"type": "response.output_text.delta", **text_position, "delta": delta} for delta in deltas),
+        {"type": "response.output_text.done", **text_position, "text": text},
+        {"type": "response.content_part.done", **text_position, "part": {**text_part, "text": text}},
+        {"type": "response.output_item.done", "output_index": 0, "item": done_message},
+        {
+            "type": "response.completed",
+            "response": {**response, "status": "completed", "output": [done_message], "usage": usage},
+        },
+    )
+    return _server_sent_events(*({**event, "sequence_number": index} for index, event in enumerate(events)))
+
+
+def _anthropic_messages_stream_body(*deltas: str) -> bytes:
+    message: Final = {
+        "id": "msg_1",
+        "type": "message",
+        "role": "assistant",
+        "model": "claude-sonnet-5-6",
+        "content": [],
+        "stop_reason": None,
+        "stop_sequence": None,
+        "usage": {"input_tokens": 12, "output_tokens": 1},
+    }
+    return _server_sent_events(
+        {"type": "message_start", "message": message},
+        {"type": "content_block_start", "index": 0, "content_block": {"type": "text", "text": ""}},
+        *(
+            {"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": delta}}
+            for delta in deltas
+        ),
+        {"type": "content_block_stop", "index": 0},
+        {
+            "type": "message_delta",
+            "delta": {"stop_reason": "end_turn", "stop_sequence": None},
+            "usage": {"output_tokens": 4},
+        },
+        {"type": "message_stop"},
+    )
+
+
+class _SuccessRows(CustomLogger):
+    def __init__(self) -> None:
+        super().__init__()
+        self.rows: tuple[Mapping[str, object], ...] = ()
+
+    async def async_log_success_event(
+        self, kwargs: Mapping[str, object], response_obj: object, start_time: datetime, end_time: datetime
+    ) -> None:
+        self.rows = (*self.rows, kwargs)
+
+
+async def _settle_logging(running_before: frozenset["asyncio.Task[object]"], rounds_left: int = 5) -> None:
+    await GLOBAL_LOGGING_WORKER.flush()
+    unfinished: Final = tuple(task for task in asyncio.all_tasks() - running_before if not task.done())
+    if not unfinished or rounds_left == 0:
+        return
+    await asyncio.wait(unfinished, timeout=5)
+    await _settle_logging(running_before, rounds_left - 1)
+
+
+async def _events_before_the_block(stream: AsyncIterator[object]) -> tuple[tuple[str, ...], HTTPException]:
+    delivered: Final[list[str]] = []  # mutable-ok: keeps every event the client got before the block raised
+    try:
+        async for event in stream:
+            delivered.append(str(event))
+    except HTTPException as block:
+        return tuple(delivered), block
+    raise AssertionError(f"the stream ended without a block after {len(delivered)} events")
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("local_beta_headers_config")
+@pytest.mark.parametrize(
+    ("model", "provider_url", "stream_body"),
+    [
+        ("openai/gpt-6.3-astra", "https://api.openai.com/v1/responses", _openai_responses_stream_body),
+        ("anthropic/claude-sonnet-5-6", "https://api.anthropic.com/v1/messages", _anthropic_messages_stream_body),
+    ],
+    ids=["native", "chat completion bridge"],
+)
+async def test_proxy_blocks_a_streamed_responses_api_reply_before_its_text_reaches_the_client(
+    model: str,
+    provider_url: str,
+    stream_body: Callable[..., bytes],
+    respx_mock: respx.MockRouter,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    content_filter: Final = ContentFilterGuardrail(
+        guardrail_name="fruit-filter",
+        blocked_words=[BlockedWord(keyword="kumquat", action=ContentFilterAction.BLOCK)],
+        event_hook=GuardrailEventHooks.post_call,
+        default_on=True,
+    )
+    success_rows: Final = _SuccessRows()
+    monkeypatch.setattr(litellm, "callbacks", [content_filter, success_rows])
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    litellm.in_memory_llm_clients_cache.flush_cache()
+    provider: Final = respx_mock.post(provider_url).mock(
+        return_value=httpx.Response(200, headers=_SERVER_SENT_EVENTS_HEADERS, content=stream_body("A kum", "quat tart"))
+    )
+    router: Final = Router(
+        model_list=[{"model_name": "fruit-model", "litellm_params": {"model": model, "api_key": "test-key"}}]
+    )
+    logging_obj, request = litellm.utils.function_setup(
+        original_function="aresponses",
+        rules_obj=litellm.utils.Rules(),
+        start_time=datetime.now(),
+        model="fruit-model",
+        input="Name a fruit.",
+        stream=True,
+        litellm_call_id="fruit-filter-call",
+        litellm_metadata={},
+    )
+    request_data: Final[dict[str, object]] = {**request, "litellm_logging_obj": logging_obj}
+    user_api_key_dict: Final = UserAPIKeyAuth(request_route="/v1/responses")
+    upstream: Final = await router.aresponses(**request_data)
+    ProxyBaseLLMRequestProcessing(data=request_data)._arm_deferred_stream_dispatch(
+        upstream, "aresponses", user_api_key_dict, logging_obj
+    )
+    GLOBAL_LOGGING_WORKER.start()
+    running_before: Final = frozenset(asyncio.all_tasks())
+    guarded: Final = ProxyLogging(user_api_key_cache=DualCache()).async_post_call_streaming_iterator_hook(
+        response=upstream, user_api_key_dict=user_api_key_dict, request_data=request_data
+    )
+    delivered, block = await _events_before_the_block(guarded)
+    await _settle_logging(running_before)
+
+    assert provider.call_count == 1
+    assert block.status_code == 400
+    assert "kumquat" in str(block.detail)
+    assert [event for event in delivered if "kum" in event] == []
+    assert success_rows.rows == ()
+    logged_metadata: Final = logging_obj.model_call_details["litellm_params"]["metadata"]
+    assert [entry["guardrail_status"] for entry in logged_metadata["standard_logging_guardrail_information"]] == [
+        "guardrail_intervened"
+    ]
 
 
 @pytest.mark.asyncio
