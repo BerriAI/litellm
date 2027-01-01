@@ -249,6 +249,7 @@ def poll_intervals(initial: float, maximum: float, timeout: float) -> Iterator[f
 
 
 _CUSTOM_PRICING_KEYS: Final = frozenset(CustomPricingLiteLLMParams.model_fields.keys())
+_PRICING_KEYS: Final = _CUSTOM_PRICING_KEYS | {"vertex_location"}
 
 _CARRIED_METADATA_KEYS: Final = frozenset(
     {
@@ -361,7 +362,7 @@ def _create_context(logging_obj: "LiteLLMLoggingObj", custom_llm_provider: str) 
         custom_llm_provider=custom_llm_provider,
         metadata=json_values((key, value) for key, value in metadata.items() if is_carried_metadata_key(key)),
         custom_pricing=json_values(
-            (key, value) for key, value in litellm_params.items() if key in _CUSTOM_PRICING_KEYS and value is not None
+            (key, value) for key, value in litellm_params.items() if key in _PRICING_KEYS and value is not None
         ),
     )
 
