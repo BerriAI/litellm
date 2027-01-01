@@ -88,6 +88,12 @@ def initialize_lakera_v2(litellm_params: LitellmParams, guardrail: Guardrail):
         skip_system_message_in_guardrail=litellm_params.skip_system_message_in_guardrail,
         skip_tool_message_in_guardrail=litellm_params.skip_tool_message_in_guardrail,
         advisory_system_message=litellm_params.advisory_system_message,
+        scan_tool_results_matching=litellm_params.scan_tool_results_matching,
+        skip_tool_result_paths_matching=litellm_params.skip_tool_result_paths_matching,
+        scan_tool_result_paths_matching=litellm_params.scan_tool_result_paths_matching,
+        fallback_on_error=litellm_params.fallback_on_error,
+        skip_call_types=litellm_params.skip_call_types,
+        metadata_pass_through=litellm_params.metadata_pass_through,
         timeout=litellm_params.timeout,
     )
     litellm.logging_callback_manager.add_litellm_callback(_lakera_v2_callback)
@@ -284,7 +290,7 @@ def initialize_panw_prisma_airs(litellm_params, guardrail: Guardrail):
         mask_response_content=getattr(litellm_params, "mask_response_content", False),
         include_masked_response_on_block=getattr(litellm_params, "include_masked_response_on_block", False),  # pyright: ignore[reportUnknownArgumentType]  # litellm_params is untyped in this function; pydantic extras require getattr
         app_name=getattr(litellm_params, "app_name", None),
-        fallback_on_error=getattr(litellm_params, "fallback_on_error", "block"),
+        fallback_on_error=getattr(litellm_params, "fallback_on_error", None) or "block",
         # `timeout` is now declared on BaseLitellmParams (Optional[float] = None),
         # so the attribute always exists. The Pydantic validator on LitellmParams
         # coerces strings to float, but None still means "use handler default" —
