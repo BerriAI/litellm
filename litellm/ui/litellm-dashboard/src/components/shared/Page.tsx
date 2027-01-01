@@ -58,7 +58,7 @@ export function PageTabsBar({ actions, className, ...props }: PageTabsBarProps) 
             </div>
           </>
         ) : null}
-        <PageTabsList className={cn("min-w-0 flex-1", className)} {...props} />
+        <PageTabsList className={cn("min-w-0 @3xl:flex-1", className)} {...props} />
       </div>
     </div>
   );

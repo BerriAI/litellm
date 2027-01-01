@@ -125,6 +125,50 @@ describe("scrollToReveal", () => {
     ).toBe(0);
   });
 
+  it("should show the whole selected tab beside the next tab again when a narrower strip cuts it off", () => {
+    expect(
+      reveal(
+        { left: 16, right: 184 },
+        { left: 120, right: 234 },
+        { previous: { left: 20, right: 96 }, next: { left: 258, right: 330 } },
+        "nearest",
+      ),
+    ).toBe(98);
+  });
+
+  it("should not move a strip that shows the whole selected tab and more than a peek of the tab before it", () => {
+    expect(
+      reveal(
+        { left: 16, right: 184 },
+        { left: 66, right: 180 },
+        { previous: { left: -20, right: 42 }, next: { left: 204, right: 270 } },
+        "nearest",
+      ),
+    ).toBe(0);
+  });
+
+  it("should not move a strip that shows the whole selected tab and more than a peek of the tab after it", () => {
+    expect(
+      reveal(
+        { left: 16, right: 200 },
+        { left: 22, right: 136 },
+        { previous: { left: -60, right: -2 }, next: { left: 160, right: 230 } },
+        "nearest",
+      ),
+    ).toBe(0);
+  });
+
+  it("should not move a strip that sits a fraction of a pixel from where the tab before it peeks in", () => {
+    expect(
+      reveal(
+        { left: 16, right: 146 },
+        { left: 64, right: 179 },
+        { previous: { left: -49, right: 40.4 }, next: { left: 203, right: 241 } },
+        "nearest",
+      ),
+    ).toBe(0);
+  });
+
   it("should bring the next tab into view when the selected first tab fills the strip", () => {
     expect(
       reveal({ left: 0, right: 130 }, { left: 0, right: 124 }, { next: { left: 148, right: 315 } }, "nearest"),

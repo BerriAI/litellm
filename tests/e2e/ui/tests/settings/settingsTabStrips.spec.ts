@@ -135,7 +135,58 @@ test.describe("Settings tab strips", () => {
         "true",
       );
     });
+
+    test(`the open ${title} tab shows whole again when its strip narrows`, async ({ page }) => {
+      await navigateToPage(page, settingsPage);
+      const strip = page.getByRole("tablist").filter({ has: page.getByRole("tab", { name: oneTab, exact: true }) });
+      const tabs = strip.getByRole("tab");
+      await expect(tabs.first()).toBeVisible();
+      const secondTab = await visiblePartOfTab(strip, 1);
+      await page.mouse.click(secondTab.x, secondTab.y);
+      await expect(tabs.nth(1)).toHaveAttribute("aria-selected", "true");
+      const tabWidth = await tabs.nth(1).evaluate((tab) => tab.getBoundingClientRect().width);
+      const roomBesideOneNeighbor = Math.ceil(tabWidth) + 60;
+      await page.addStyleTag({
+        content: `[role="tablist"]:has([role="tab"]) { max-width: ${roomBesideOneNeighbor}px; }`,
+      });
+      await strip.evaluate((list) => {
+        const tab = list.querySelectorAll<HTMLElement>('[role="tab"]')[1].getBoundingClientRect();
+        list.scrollLeft += tab.right - 40 - list.getBoundingClientRect().left;
+      });
+      expect((await visiblePartOfTab(strip, 1)).width, "the open tab should start out cut off").toBeLessThan(
+        tabWidth - 1,
+      );
+      await page.addStyleTag({
+        content: `[role="tablist"]:has([role="tab"]) { max-width: ${roomBesideOneNeighbor - 1}px; }`,
+      });
+
+      await expect
+        .poll(async () => (await visiblePartOfTab(strip, 1)).width, {
+          message: `the open ${title} tab should show whole after the strip narrows`,
+        })
+        .toBeGreaterThanOrEqual(tabWidth - 1);
+    });
   }
+
+  test("the Guardrails tab strip is as tall in a narrow window as in a wide one", async ({ page }) => {
+    await navigateToPage(page, Page.Guardrails);
+    const strip = page
+      .getByRole("tablist")
+      .filter({ has: page.getByRole("tab", { name: "Guardrail Garden", exact: true }) });
+    await expect(strip).toBeVisible();
+    const heightsOf = async (tabName: string) => {
+      await strip.getByRole("tab", { name: tabName, exact: true }).click();
+      await page.setViewportSize({ width: 1440, height: 900 });
+      const wide = await strip.evaluate((list) => list.getBoundingClientRect().height);
+      await page.setViewportSize({ width: 800, height: 900 });
+      const narrow = await strip.evaluate((list) => list.getBoundingClientRect().height);
+      return { wide, narrow };
+    };
+    for (const tabName of ["Guardrail Garden", "Guardrails"]) {
+      const { wide, narrow } = await heightsOf(tabName);
+      expect(narrow, `the strip on the ${tabName} tab should keep its height in a narrow window`).toBe(wide);
+    }
+  });
 
   for (const { page: settingsPage, title, oneTab } of narrowWalkStrips) {
     test(`a mouse alone steps to every ${title} tab and back in a ${NARROWEST_STRIP_WIDTH_PX}px strip`, async ({

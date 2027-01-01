@@ -14,6 +14,8 @@ export type TabReveal = {
 
 const NEIGHBOR_PEEK_PX = 24;
 
+const SUBPIXEL_PX = 1;
+
 const clamp = (value: number, low: number, high: number): number => Math.max(low, Math.min(value, high));
 
 export const scrollToReveal = ({ strip, tab, previous, next, startMargin, endMargin, toward }: TabReveal): number => {
@@ -29,11 +31,10 @@ export const scrollToReveal = ({ strip, tab, previous, next, startMargin, endMar
 
   const travelsToNext = forward ? next !== undefined : previous === undefined;
   if (toward === "travel") return travelsToNext ? showNext : keepPrevious;
-  const tabOnScreen = Math.min(tab.right, strip.right) - Math.max(tab.left, strip.left) >= NEIGHBOR_PEEK_PX;
-  const nextShows = next !== undefined && showNext <= 0;
-  const previousShows = previous !== undefined && keepPrevious >= 0;
-  if (tabOnScreen && (nextShows || previousShows)) return 0;
-  return next ? showNext : keepPrevious;
+  const besideNext = clamp(0, showNext, Math.max(showNext, tab.left - strip.left));
+  const besidePrevious = clamp(0, Math.min(keepPrevious, tab.right - strip.right), keepPrevious);
+  if (previous && Math.abs(besidePrevious) < SUBPIXEL_PX) return 0;
+  return next ? besideNext : besidePrevious;
 };
 
 const spanAt = (tabs: readonly HTMLElement[], index: number): Span | undefined =>
