@@ -2235,6 +2235,34 @@
     "default_model_placeholder": "gpt-3.5-turbo"
   },
   {
+    "provider": "HIGGSFIELD",
+    "provider_display_name": "Higgsfield",
+    "litellm_provider": "higgsfield",
+    "credential_fields": [
+      {
+        "key": "api_key",
+        "label": "API Key",
+        "placeholder": "key_id:key_secret",
+        "tooltip": "The Higgsfield key id and secret joined by a colon",
+        "required": true,
+        "field_type": "password",
+        "options": null,
+        "default_value": null
+      },
+      {
+        "key": "api_base",
+        "label": "API Base",
+        "placeholder": "https://api.higgsfield.ai",
+        "tooltip": null,
+        "required": false,
+        "field_type": "text",
+        "options": null,
+        "default_value": null
+      }
+    ],
+    "default_model_placeholder": "higgsfield/meta/muse-video-2.0/text-to-video"
+  },
+  {
     "provider": "HUGGINGFACE",
     "provider_display_name": "Huggingface",
     "litellm_provider": "huggingface",

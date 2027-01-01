@@ -5077,6 +5077,7 @@ class LlmProviders(str, Enum):
     HYPERBOLIC = "hyperbolic"
     RECRAFT = "recraft"
     FAL_AI = "fal_ai"
+    HIGGSFIELD = "higgsfield"
     STABILITY = "stability"
     HEROKU = "heroku"
     AIML = "aiml"
