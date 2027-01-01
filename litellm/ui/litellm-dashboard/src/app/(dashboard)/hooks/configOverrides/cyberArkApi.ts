@@ -1,15 +1,16 @@
 import { getProxyBaseUrl, getGlobalLitellmHeaderName } from "@/components/networking";
 import { createApiClient } from "@/lib/http/client";
+import type { components } from "@/lib/http/schema";
 
-export interface CyberArkFieldSchema {
-  description?: string;
-  properties: Record<string, { description?: string; type?: string }>;
-}
+export type CyberArkConfig = components["schemas"]["CyberArkConfig"];
 
-export interface CyberArkConfigResponse {
-  config_type: string;
-  values: Record<string, string | null>;
-  field_schema: CyberArkFieldSchema;
+export interface CyberArkConfigResponse
+  extends Omit<components["schemas"]["ConfigOverrideSettingsResponse"], "values" | "field_schema"> {
+  values: CyberArkConfig;
+  field_schema: {
+    description?: string;
+    properties: Partial<Record<keyof CyberArkConfig, { description?: string; type?: string }>>;
+  };
 }
 
 export interface CyberArkStatusResponse {
@@ -27,7 +28,7 @@ export const getCyberArkConfig = async (accessToken: string): Promise<CyberArkCo
 
 export const updateCyberArkConfig = async (
   accessToken: string,
-  config: Record<string, string>,
+  config: CyberArkConfig,
 ): Promise<CyberArkStatusResponse> =>
   apiClient.post<CyberArkStatusResponse>("/config_overrides/cyberark", { accessToken, body: config });
 

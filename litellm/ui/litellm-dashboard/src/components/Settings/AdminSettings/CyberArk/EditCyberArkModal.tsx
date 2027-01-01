@@ -1,29 +1,32 @@
 "use client";
 
+import type { CyberArkConfig } from "@/app/(dashboard)/hooks/configOverrides/cyberArkApi";
 import { useCyberArkConfig } from "@/app/(dashboard)/hooks/configOverrides/useCyberArkConfig";
 import { useUpdateCyberArkConfig } from "@/app/(dashboard)/hooks/configOverrides/useUpdateCyberArkConfig";
 import useAuthorized from "@/app/(dashboard)/hooks/useAuthorized";
 import { toast } from "@/lib/toast";
 import type { ParseKeys } from "i18next";
-import React, { useMemo } from "react";
+import React from "react";
 import { useTranslation } from "react-i18next";
 import { z } from "zod";
 import { FieldGroup } from "@/components/ui/field";
+import { FormDialog } from "@/components/shared/form/FormDialog";
+import { FormErrorAlert } from "@/components/shared/form/FormErrorAlert";
 import { FormField } from "@/components/shared/form/FormField";
+import { FormFooter } from "@/components/shared/form/FormFooter";
 import { PasswordInput } from "@/components/shared/PasswordInput";
-import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
-import { UiLoadingSpinner } from "@/components/ui/ui-loading-spinner";
 import { Separator } from "@/components/ui/separator";
+import { applyServerErrors } from "@/lib/forms/applyServerErrors";
+import { useFormSubmitLock } from "@/lib/forms/useFormSubmitLock";
 import { useZodForm } from "@/lib/forms/useZodForm";
 import i18n from "@/i18n/i18n";
 import { SENSITIVE_FIELDS, FIELD_LABELS } from "./constants";
-import { Dialog, DialogContent, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog";
 
 interface CyberArkFieldGroup {
   title: ParseKeys;
   subtitle?: ParseKeys;
-  fields: string[];
+  fields: (keyof CyberArkConfig)[];
 }
 
 const FIELD_GROUPS: CyberArkFieldGroup[] = [
@@ -48,21 +51,39 @@ const FIELD_GROUPS: CyberArkFieldGroup[] = [
   },
 ];
 
-type CyberArkFormValues = Record<string, string>;
+const cyberArkFields = {
+  cyberark_api_base: z
+    .string()
+    .min(1, { error: () => i18n.t("adminPanel.cyberArk.editModal.errors.apiBaseRequired") })
+    .regex(/^https?:\/\/.+/, { error: () => i18n.t("adminPanel.cyberArk.editModal.errors.invalidUrl") }),
+  cyberark_account: z.string(),
+  cyberark_username: z.string(),
+  cyberark_api_key: z.string(),
+  client_cert: z.string(),
+  client_key: z.string(),
+  ssl_verify: z.string(),
+  refresh_interval: z.string(),
+};
 
-const buildSchema = (fields: readonly string[]): z.ZodType<CyberArkFormValues, CyberArkFormValues> =>
-  z.object(
-    Object.fromEntries(
-      fields.map((name) => [
-        name,
-        name === "cyberark_api_base"
-          ? z.string().refine((value) => value.length === 0 || /^https?:\/\/.+/.test(value), {
-              error: () => i18n.t("adminPanel.cyberArk.editModal.errors.invalidUrl"),
-            })
-          : z.string(),
-      ]),
-    ),
-  ) as unknown as z.ZodType<CyberArkFormValues, CyberArkFormValues>;
+const cyberArkSchema = z.object(cyberArkFields);
+
+type CyberArkFormValues = z.infer<typeof cyberArkSchema>;
+
+const isCyberArkField = (name: string): name is keyof CyberArkFormValues => Object.hasOwn(cyberArkSchema.shape, name);
+
+const toFormValue = (values: CyberArkConfig | undefined, name: keyof CyberArkFormValues) =>
+  SENSITIVE_FIELDS.has(name) ? "" : values?.[name] ?? "";
+
+const toFormValues = (values: CyberArkConfig | undefined): CyberArkFormValues => ({
+  cyberark_api_base: toFormValue(values, "cyberark_api_base"),
+  cyberark_account: toFormValue(values, "cyberark_account"),
+  cyberark_username: toFormValue(values, "cyberark_username"),
+  cyberark_api_key: toFormValue(values, "cyberark_api_key"),
+  client_cert: toFormValue(values, "client_cert"),
+  client_key: toFormValue(values, "client_key"),
+  ssl_verify: toFormValue(values, "ssl_verify"),
+  refresh_interval: toFormValue(values, "refresh_interval"),
+});
 
 interface EditCyberArkModalProps {
   isVisible: boolean;
@@ -74,78 +95,66 @@ const EditCyberArkModal: React.FC<EditCyberArkModalProps> = ({ isVisible, onCanc
   const { t } = useTranslation();
   const { accessToken } = useAuthorized();
   const { data } = useCyberArkConfig();
-  const { mutate, isPending } = useUpdateCyberArkConfig(accessToken);
+  const { mutateAsync } = useUpdateCyberArkConfig(accessToken);
 
-  const properties: Record<string, { description?: string }> = useMemo(
-    () => data?.field_schema?.properties ?? {},
-    [data],
-  );
-  const rawValues: Record<string, unknown> = useMemo(() => data?.values ?? {}, [data]);
+  const properties = data?.field_schema?.properties ?? {};
+  const isVisibleField = (name: string): name is keyof CyberArkFormValues =>
+    isCyberArkField(name) && properties[name] !== undefined;
+  const rawValues = data?.values;
+  const seededValues = toFormValues(rawValues);
+  const form = useZodForm(cyberArkSchema, { values: seededValues, mode: "onTouched" });
 
-  const visibleFields = useMemo(
-    () => FIELD_GROUPS.flatMap((group) => group.fields).filter((name) => properties[name] !== undefined),
-    [properties],
-  );
+  const resetForm = () => form.reset(seededValues);
 
-  const seededValues = useMemo(
-    () =>
-      Object.fromEntries(
-        visibleFields.map((name) => [name, SENSITIVE_FIELDS.has(name) ? "" : ((rawValues[name] ?? "") as string)]),
-      ),
-    [visibleFields, rawValues],
-  );
-
-  const schema = useMemo(() => buildSchema(visibleFields), [visibleFields]);
-  const form = useZodForm(schema, { values: seededValues });
-
-  const handleSubmit = (formValues: CyberArkFormValues) => {
-    const config: Record<string, string> = Object.fromEntries(
-      Object.entries(formValues).flatMap(([key, value]) => {
-        if (value !== undefined && value !== null && value !== "") return [[key, value]];
-        if (!SENSITIVE_FIELDS.has(key)) return [[key, ""]];
-        return [];
-      }),
+  const { isSubmitting, onSubmit } = useFormSubmitLock(form, async (formValues) => {
+    form.clearErrors("root.serverError");
+    const config: CyberArkConfig = Object.fromEntries(
+      Object.entries(formValues)
+        .filter(([name]) => isVisibleField(name))
+        .filter(([name, value]) => value !== "" || !SENSITIVE_FIELDS.has(name)),
     );
 
-    mutate(config, {
-      onSuccess: () => {
-        toast.success(t("adminPanel.cyberArk.toasts.updated"));
-        onSuccess();
-      },
-      onError: (err) => {
-        toast.fromError(err);
-      },
-    });
-  };
+    try {
+      await mutateAsync(config);
+      toast.success(t("adminPanel.cyberArk.toasts.updated"));
+      form.reset({ ...formValues, cyberark_api_key: "", client_key: "" });
+      onSuccess();
+    } catch (error) {
+      applyServerErrors(error, form, {
+        fieldMap: (path) => (isVisibleField(path) ? path : undefined),
+      });
+    }
+  });
 
   const handleCancel = () => {
-    form.reset(seededValues);
+    resetForm();
     onCancel();
   };
 
-  const renderField = (fieldName: string) => {
+  const renderField = (fieldName: keyof CyberArkConfig) => {
     const fieldSchema = properties[fieldName];
     if (!fieldSchema) return null;
 
     const isSensitive = SENSITIVE_FIELDS.has(fieldName);
-    const existingValue = rawValues[fieldName];
-    const hasExistingValue = isSensitive && existingValue != null && existingValue !== "";
+    const existingValue = rawValues?.[fieldName];
+    const hasExistingValue = isSensitive && Boolean(existingValue);
     const placeholder = hasExistingValue
       ? t("adminPanel.cyberArk.editModal.keepExistingPlaceholder", { value: existingValue })
-      : fieldSchema?.description;
+      : fieldSchema.description;
 
     return (
       <FormField
         key={fieldName}
         control={form.control}
         name={fieldName}
-        label={(Object.hasOwn(FIELD_LABELS, fieldName) && t(FIELD_LABELS[fieldName])) || fieldName}
+        label={t(FIELD_LABELS[fieldName])}
+        required={fieldName === "cyberark_api_base"}
       >
-        {({ ref, ...field }) =>
+        {(field) =>
           isSensitive ? (
-            <PasswordInput ref={ref} placeholder={placeholder} {...field} />
+            <PasswordInput placeholder={placeholder} {...field} />
           ) : (
-            <Input ref={ref} placeholder={fieldSchema?.description} {...field} />
+            <Input placeholder={fieldSchema.description} {...field} />
           )
         }
       </FormField>
@@ -153,34 +162,38 @@ const EditCyberArkModal: React.FC<EditCyberArkModalProps> = ({ isVisible, onCanc
   };
 
   return (
-    <Dialog open={isVisible} onOpenChange={(open) => !open && handleCancel()}>
-      <DialogContent className="max-h-[calc(100dvh-2rem)] overflow-y-auto sm:max-w-[700px]">
-        <DialogHeader>
-          <DialogTitle>{t("adminPanel.cyberArk.editModal.title")}</DialogTitle>
-        </DialogHeader>
-        <form onSubmit={form.handleSubmit(handleSubmit)}>
-          {FIELD_GROUPS.map((group, index) => (
-            <div key={group.title}>
-              {index > 0 && <Separator className="my-6" />}
-              <h5 className="mb-1 text-base font-semibold text-foreground">{t(group.title)}</h5>
-              {group.subtitle && <p className="mb-4 text-sm text-muted-foreground">{t(group.subtitle)}</p>}
-              <FieldGroup>{group.fields.map(renderField)}</FieldGroup>
-            </div>
-          ))}
-        </form>
-        <DialogFooter>
-          <div className="flex items-center justify-end gap-2">
-            <Button type="button" variant="outline" onClick={handleCancel} disabled={isPending}>
-              {t("adminPanel.cyberArk.editModal.cancel")}
-            </Button>
-            <Button type="button" disabled={isPending} onClick={() => void form.handleSubmit(handleSubmit)()}>
-              {isPending && <UiLoadingSpinner className="size-4 mr-1" />}
-              {isPending ? t("adminPanel.cyberArk.editModal.saving") : t("adminPanel.cyberArk.editModal.save")}
-            </Button>
+    <FormDialog
+      open={isVisible}
+      onOpenChange={(open) => {
+        if (!open) onCancel();
+      }}
+      onReset={resetForm}
+      keepFocusOnButtonPress
+      isSubmitting={isSubmitting}
+      title={t("adminPanel.cyberArk.editModal.title")}
+      contentClassName="max-h-[calc(100dvh-2rem)] overflow-y-auto sm:max-w-[700px]"
+    >
+      <form onSubmit={onSubmit} noValidate>
+        {FIELD_GROUPS.map((group, index) => (
+          <div key={group.title}>
+            {index > 0 && <Separator className="my-6" />}
+            <h5 className="mb-1 text-base font-semibold text-foreground">{t(group.title)}</h5>
+            {group.subtitle && <p className="mb-4 text-sm text-muted-foreground">{t(group.subtitle)}</p>}
+            <FieldGroup>{group.fields.map(renderField)}</FieldGroup>
           </div>
-        </DialogFooter>
-      </DialogContent>
-    </Dialog>
+        ))}
+
+        <FormErrorAlert message={form.formState.errors.root?.serverError?.message} className="sticky bottom-0 mt-4" />
+
+        <FormFooter
+          isSubmitting={isSubmitting}
+          cancelLabel={t("adminPanel.cyberArk.editModal.cancel")}
+          onCancel={handleCancel}
+          submitLabel={t("adminPanel.cyberArk.editModal.save")}
+          submittingLabel={t("adminPanel.cyberArk.editModal.saving")}
+        />
+      </form>
+    </FormDialog>
   );
 };
 

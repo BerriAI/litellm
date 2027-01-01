@@ -11,6 +11,7 @@ export interface FormDialogProps {
   description?: React.ReactNode;
   isSubmitting?: boolean;
   onReset?: () => void;
+  keepFocusOnButtonPress?: boolean;
   contentClassName?: string;
   titleClassName?: string;
   children: React.ReactNode;
@@ -23,6 +24,7 @@ export function FormDialog({
   description,
   isSubmitting = false,
   onReset,
+  keepFocusOnButtonPress = false,
   contentClassName,
   titleClassName,
   children,
@@ -35,9 +37,15 @@ export function FormDialog({
     onOpenChange(nextOpen);
   };
 
+  const handleMouseDown = (event: React.MouseEvent<HTMLElement>) => {
+    if (keepFocusOnButtonPress && event.target instanceof Element && event.target.closest("button")) {
+      event.preventDefault();
+    }
+  };
+
   return (
     <Dialog open={open} disablePointerDismissal={isSubmitting} onOpenChange={handleOpenChange}>
-      <DialogContent showCloseButton={!isSubmitting} className={contentClassName}>
+      <DialogContent showCloseButton={!isSubmitting} className={contentClassName} onMouseDown={handleMouseDown}>
         <DialogHeader>
           <DialogTitle className={titleClassName}>{title}</DialogTitle>
           {description !== undefined && <DialogDescription>{description}</DialogDescription>}

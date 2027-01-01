@@ -6575,6 +6575,7 @@
         },
         "keepExistingPlaceholder": "留空则保留现有值（{{value}}）",
         "errors": {
+          "vaultAddrRequired": "请输入 Vault 地址",
           "invalidUrl": "必须以 http:// 或 https:// 开头"
         },
         "cancel": "取消",
@@ -6660,6 +6661,7 @@
         },
         "keepExistingPlaceholder": "留空则保留现有值（{{value}}）",
         "errors": {
+          "apiBaseRequired": "请输入 Conjur 服务器 URL",
           "invalidUrl": "必须以 http:// 或 https:// 开头"
         },
         "cancel": "取消",

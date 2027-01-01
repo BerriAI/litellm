@@ -92,8 +92,7 @@ export default function HashicorpVault() {
     );
   };
 
-  const renderValue = (key: string) => {
-    const value = rawValues[key];
+  const renderValue = (key: string, value: string | null | undefined) => {
     if (!value)
       return <span className="text-muted-foreground italic">{t("adminPanel.hashicorpVault.notConfigured")}</span>;
     if (!SENSITIVE_FIELDS.has(key)) return <span className="font-mono text-muted-foreground">{value}</span>;
@@ -193,9 +192,9 @@ export default function HashicorpVault() {
                   <DetailRow label={t("adminPanel.hashicorpVault.authMethodLabel")}>
                     {detectAuthMethod(rawValues, t)}
                   </DetailRow>
-                  {fieldsToShow.map(([key]) => (
+                  {fieldsToShow.map(([key, value]) => (
                     <DetailRow key={key} label={(Object.hasOwn(FIELD_LABELS, key) && t(FIELD_LABELS[key])) || key}>
-                      {renderValue(key)}
+                      {renderValue(key, value)}
                     </DetailRow>
                   ))}
                 </dl>

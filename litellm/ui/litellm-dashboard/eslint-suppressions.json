@@ -346,11 +346,6 @@
       "count": 1
     }
   },
-  "src/app/(dashboard)/hooks/cloudzero/useCloudZeroCreate.ts": {
-    "no-restricted-syntax": {
-      "count": 1
-    }
-  },
   "src/app/(dashboard)/hooks/cloudzero/useCloudZeroDryRun.ts": {
     "no-restricted-syntax": {
       "count": 1
@@ -359,16 +354,6 @@
   "src/app/(dashboard)/hooks/cloudzero/useCloudZeroExport.ts": {
     "no-restricted-syntax": {
       "count": 1
-    }
-  },
-  "src/app/(dashboard)/hooks/cloudzero/useCloudZeroSettings.ts": {
-    "no-restricted-syntax": {
-      "count": 3
-    }
-  },
-  "src/app/(dashboard)/hooks/configOverrides/hashicorpVaultApi.ts": {
-    "no-restricted-syntax": {
-      "count": 4
     }
   },
   "src/app/(dashboard)/hooks/guardrails/useRegisterGuardrail.ts": {

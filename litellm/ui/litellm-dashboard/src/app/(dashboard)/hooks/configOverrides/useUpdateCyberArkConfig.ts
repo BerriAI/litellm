@@ -1,4 +1,4 @@
-import { updateCyberArkConfig } from "./cyberArkApi";
+import { updateCyberArkConfig, type CyberArkConfig } from "./cyberArkApi";
 import { useMutation, useQueryClient } from "@tanstack/react-query";
 import { cyberArkKeys } from "./useCyberArkConfig";
 
@@ -6,7 +6,7 @@ export const useUpdateCyberArkConfig = (accessToken: string | null) => {
   const queryClient = useQueryClient();
 
   return useMutation({
-    mutationFn: async (config: Record<string, string>) => {
+    mutationFn: async (config: CyberArkConfig) => {
       if (!accessToken) {
         throw new Error("Access token is required");
       }
