@@ -262,7 +262,7 @@ class AzureAIResponsesAPIConfig(AzureOpenAIResponsesAPIConfig):
         on_project: Final = api_base is not None and bool(foundry_project_root(httpx.URL(api_base)))
         own_login: Final = is_foundry_project_agent(model) and has_explicit_azure_entra_credentials(params)
         auth_params: Final = (
-            with_foundry_agent_scope(params) if own_login else with_foundry_project_scope(params, api_base)
+            with_foundry_agent_scope(params, api_base) if own_login else with_foundry_project_scope(params, api_base)
         )
         api_key: Final = AzureFoundryModelInfo.get_api_key(params.api_key, litellm_params=auth_params)
         own_token: Final = (

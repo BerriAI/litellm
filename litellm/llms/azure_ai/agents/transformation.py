@@ -93,24 +93,6 @@ class AzureAIAgentsConfig(BaseConfig):
                 return parts[1]
         return model
 
-    def _get_openai_compatible_provider_info(
-        self,
-        api_base: str | None,
-        api_key: str | None,
-    ) -> tuple[str | None, str | None]:
-        """
-        Get Azure AI Agent Service API base and key from params or environment.
-
-        Returns:
-            Tuple of (api_base, api_key)
-        """
-        from litellm.secret_managers.main import get_secret_str
-
-        api_base = api_base or get_secret_str("AZURE_AI_API_BASE")
-        api_key = api_key or get_secret_str("AZURE_AI_API_KEY")
-
-        return api_base, api_key
-
     def get_supported_openai_params(self, model: str) -> list[str]:
         """
         Azure Agents supports minimal OpenAI params since it's an agent runtime.

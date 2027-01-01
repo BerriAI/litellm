@@ -112,18 +112,23 @@ def foundry_resource_path(base_url: httpx.URL) -> str:
     return FOUNDRY_ROUTE_SUFFIX.sub("", base_url.path.rstrip("/"))
 
 
+def _server_scope_off_azure_hosts(api_base: str | None) -> str | None:
+    """Foundry project URLs on Azure hosts accept only the https://ai.azure.com audience, whatever AZURE_SCOPE says."""
+    server_scope: Final = os.getenv("AZURE_SCOPE")
+    return None if not server_scope or (api_base is not None and is_azure_openai_host(api_base)) else server_scope
+
+
 def with_foundry_project_scope(params: GenericLiteLLMParams, api_base: str | None) -> GenericLiteLLMParams:
     if api_base is None or not foundry_project_root(httpx.URL(api_base)):
         return params
-    return params.model_copy(
-        update={"azure_scope": params.azure_scope or os.getenv("AZURE_SCOPE") or AZURE_AI_AGENTS_SCOPE}
-    )
+    server_scope: Final = _server_scope_off_azure_hosts(api_base)
+    return params.model_copy(update={"azure_scope": params.azure_scope or server_scope or AZURE_AI_AGENTS_SCOPE})
 
 
-def with_foundry_agent_scope(params: GenericLiteLLMParams) -> GenericLiteLLMParams:
+def with_foundry_agent_scope(params: GenericLiteLLMParams, api_base: str | None) -> GenericLiteLLMParams:
     """For an agent's own login. A server AZURE_SCOPE set for Azure OpenAI gets a token Foundry agents refuse."""
-    server_scope: Final = os.getenv("AZURE_SCOPE")
-    usable_scope: Final = server_scope if server_scope and "cognitiveservices." not in server_scope else None
+    server_scope: Final = _server_scope_off_azure_hosts(api_base)
+    usable_scope: Final = server_scope if server_scope and "cognitiveservices." not in server_scope.lower() else None
     return params.model_copy(update={"azure_scope": params.azure_scope or usable_scope or AZURE_AI_AGENTS_SCOPE})
 
 
