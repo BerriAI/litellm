@@ -48,12 +48,14 @@ MOCK_MODEL: Final = "synthesized-mock"
 PIPELINE_MODEL: Final = "synthesized-pipeline"
 AZURE_REFUSED_MODEL: Final = "synthesized-azure-refused"
 CACHED_FALLBACK_MODEL: Final = "synthesized-cached-fallback"
+PROXY_CLASSIFIED_MODEL: Final = "synthesized-proxy-classified"
 PRIMARY_TARGET: Final = "/primary/v1/messages"
 FALLBACK_TARGET: Final = "/fallback/v1/messages"
 REFUSED_TARGET: Final = "/refused/v1/messages"
 PIPELINE_TARGET: Final = "/pipeline/v1/messages"
 AZURE_REFUSED_TARGET: Final = "/azure/anthropic/v1/messages"
 CACHED_FALLBACK_TARGET: Final = "/cached-fallback/v1/messages"
+PROXY_CLASSIFIED_TARGET: Final = "/proxy-classified/anthropic/v1/messages"
 MOCK_ANSWER: Final = "mocked fallback answer"
 TOOL_PERMISSION: Final = "synthesized-tool-permission"
 PIPELINE_REWRITE: Final = "synthesized-pipeline-rewrite"
@@ -87,7 +89,7 @@ _FRAME_BOUNDARY: Final = re.compile(rb"(?<=\n\n)")
 
 LITELLM_SETTINGS: Final[Mapping[str, JsonValue]] = {
     "callbacks": ["websearch_interception"],
-    "websearch_interception_params": {"enabled_providers": ["anthropic"], "search_tool_name": "tavily-search"},
+    "websearch_interception_params": {"enabled_providers": ["anthropic", "deepseek"], "search_tool_name": "tavily-search"},
 }
 
 
@@ -100,6 +102,7 @@ def extra_models(wire_url: str) -> Sequence[Mapping[str, JsonValue]]:
         deployment(PIPELINE_MODEL, CLAUDE, f"{wire_url}/pipeline"),
         deployment(AZURE_REFUSED_MODEL, "azure_ai/claude-sonnet-4-6", f"{wire_url}/azure/anthropic"),
         deployment(CACHED_FALLBACK_MODEL, CLAUDE, f"{wire_url}/cached-fallback"),
+        deployment(PROXY_CLASSIFIED_MODEL, "deepseek/deepseek-v4-pro", f"{wire_url}/proxy-classified"),
     )
 
 
@@ -150,6 +153,7 @@ def top_level(wire_url: str) -> Mapping[str, JsonValue]:
                 {PRIMARY_MODEL: [FALLBACK_MODEL]},
                 {REFUSED_MODEL: [MOCK_MODEL]},
                 {AZURE_REFUSED_MODEL: [CACHED_FALLBACK_MODEL]},
+                {PROXY_CLASSIFIED_MODEL: [FALLBACK_MODEL]},
             ],
         },
     }
@@ -296,6 +300,31 @@ def test_intercepted_refusal_stream_with_response_caching_delivers_the_refusal_w
         "safeguard_results": list(available({})),
     }, raw
     assert targets(synthesizing, request_nonce) == (PRIMARY_TARGET,)
+
+
+def test_intercepted_refusal_stream_with_proxy_classified_safeguards_delivers_the_refusal_without_falling_back(
+    synthesizing: Rig,
+) -> None:
+    request_nonce: Final = nonce()
+    identity: Final = tool_id(request_nonce)
+    synthesizing.register(
+        request_nonce,
+        by_target(
+            {
+                PROXY_CLASSIFIED_TARGET: claude_backend(refusal(identity), {"stop_details": dict(REFUSAL_STOP_DETAILS)}),
+                FALLBACK_TARGET: claude_backend(answer(f"{identity}f", f"fallback answer {request_nonce}"), {}),
+            }
+        ),
+    )
+    status, raw = synthesizing.stream(search_body(PROXY_CLASSIFIED_MODEL, request_nonce))
+    assert status == 200, raw
+    assert message_delta(raw) == {
+        "stop_reason": "refusal",
+        "stop_sequence": None,
+        "stop_details": dict(REFUSAL_STOP_DETAILS),
+        "safeguard_results": list(available({})),
+    }, raw
+    assert targets(synthesizing, request_nonce) == (PROXY_CLASSIFIED_TARGET,)
 
 
 def test_tool_permission_rewrite_keeps_only_the_delivered_tool_verdict_with_its_explanation(synthesizing: Rig) -> None:
