@@ -49,6 +49,7 @@ from fastapi.testclient import TestClient
 from starlette.testclient import WebSocketTestSession
 
 from litellm.caching.dual_cache import DualCache
+from litellm.exceptions import ModifyResponseException
 from litellm.integrations.custom_guardrail import CustomGuardrail
 from litellm.integrations.custom_logger import CustomLogger
 from litellm.proxy._types import UserAPIKeyAuth
@@ -1301,6 +1302,9 @@ def test_bedrock_embedding(mock_aembedding, client_no_auth):
 
 
 class _PassthroughBlockGuardrail(CustomGuardrail):
+    failures_seen: tuple[Exception, ...] = ()
+    logged_error_codes: tuple[object, ...] = ()
+
     async def async_pre_call_hook(
         self,
         user_api_key_dict: UserAPIKeyAuth,
@@ -1310,9 +1314,26 @@ class _PassthroughBlockGuardrail(CustomGuardrail):
     ) -> None:
         self.raise_passthrough_exception(violation_message="Blocked by word policy.", request_data=data)
 
+    async def async_post_call_failure_hook(
+        self,
+        request_data: dict[str, object],
+        original_exception: Exception,
+        user_api_key_dict: UserAPIKeyAuth,
+        traceback_str: str | None = None,
+    ) -> None:
+        self.failures_seen = (*self.failures_seen, original_exception)
+
+    async def async_log_failure_event(
+        self, kwargs: dict[str, object], response_obj: object, start_time: object, end_time: object
+    ) -> None:
+        logged: Final = kwargs.get("standard_logging_object")
+        error_information: Final = logged.get("error_information") if isinstance(logged, dict) else None
+        error_code: Final = error_information.get("error_code") if isinstance(error_information, dict) else None
+        self.logged_error_codes = (*self.logged_error_codes, error_code)
+
 
 @mock_patch_aembedding()
-def test_embedding_guardrail_passthrough_block_answers_400(
+def test_embedding_guardrail_passthrough_block_answers_400_and_is_logged_as_a_400_failure_with_the_block(
     mock_aembedding: mock.AsyncMock, client_no_auth: TestClient, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     guardrail: Final = _PassthroughBlockGuardrail(
@@ -1329,6 +1350,8 @@ def test_embedding_guardrail_passthrough_block_answers_400(
         "error": "Violated guardrail policy",
         "reason": "Blocked by word policy.",
     }, response.text
+    assert [isinstance(failure, ModifyResponseException) for failure in guardrail.failures_seen] == [True]
+    assert guardrail.logged_error_codes == ("400",)
 
 
 @pytest.mark.skip(reason="AWS Suspended Account")

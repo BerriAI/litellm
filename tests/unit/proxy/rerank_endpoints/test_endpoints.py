@@ -20,7 +20,7 @@ import litellm.proxy.common_request_processing as common_request_processing_mod
 import litellm.proxy.proxy_server as proxy_server_mod
 from litellm._logging import verbose_proxy_logger
 from litellm.caching.dual_cache import DualCache
-from litellm.exceptions import ServiceUnavailableError
+from litellm.exceptions import ModifyResponseException, ServiceUnavailableError
 from litellm.integrations.custom_logger import CustomLogger
 from litellm.proxy._types import ProxyException, UserAPIKeyAuth
 from litellm.proxy.rerank_endpoints.endpoints import rerank
@@ -241,6 +241,16 @@ async def test_a_model_the_router_cannot_serve_answers_an_openai_typed_error(mon
     error = await _rerank_failure(failure, raised_before_routing=False, monkeypatch=monkeypatch)
 
     assert (error.type, error.param, error.code) == ("invalid_request_error", None, "404")
+
+
+@pytest.mark.asyncio
+async def test_a_guardrail_block_with_exceptions_disabled_answers_400_with_its_reason(monkeypatch: pytest.MonkeyPatch):
+    block: Final = ModifyResponseException(message="Blocked by word policy.", model="rerank-model", request_data={})
+
+    error: Final = await _rerank_failure(block, raised_before_routing=True, monkeypatch=monkeypatch)
+
+    assert (error.code, error.type) == ("400", "invalid_request_error")
+    assert "Blocked by word policy." in error.message
 
 
 @pytest.mark.asyncio

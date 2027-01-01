@@ -16422,6 +16422,40 @@ async def test_audio_speech_already_shaped_failure_answers_with_the_callers_lite
 
 
 @pytest.mark.asyncio
+async def test_audio_speech_guardrail_block_with_exceptions_disabled_answers_400_with_its_reason():
+    from litellm.exceptions import ModifyResponseException
+
+    block = ModifyResponseException(message="Blocked by word policy.", model="tts-1", request_data={})
+    request = MagicMock()
+    request.headers = {}
+    request.body = AsyncMock(return_value=b'{"model": "tts-1", "input": "hi", "voice": "alloy"}')
+    fake_logging = MagicMock()
+    fake_logging.post_call_failure_hook = AsyncMock()
+
+    with (
+        patch.object(
+            proxy_server_module, "add_litellm_data_to_request", new=AsyncMock(side_effect=block)
+        ),  # test-quality-ok: the route reads this module global, no injection point
+        patch.object(
+            proxy_server_module, "proxy_logging_obj", new=fake_logging
+        ),  # test-quality-ok: module global, no injection point
+        pytest.raises(HTTPException) as raised,
+    ):
+        await proxy_server_module.audio_speech(
+            request=request,
+            fastapi_response=MagicMock(),
+            user_api_key_dict=UserAPIKeyAuth(api_key="sk-test", spend=0.0),
+        )
+
+    assert (raised.value.status_code, raised.value.detail) == (
+        400,
+        {"error": "Violated guardrail policy", "reason": "Blocked by word policy."},
+    )
+    seen_by_callbacks = fake_logging.post_call_failure_hook.await_args.kwargs["original_exception"]
+    assert (isinstance(seen_by_callbacks, ModifyResponseException), seen_by_callbacks.status_code) == (True, 400)
+
+
+@pytest.mark.asyncio
 async def test_init_agents_in_db_rebuilds_registry_under_agent_reconcile_lock(monkeypatch):
     from litellm.proxy.agent_endpoints.agent_registry import (
         AGENT_RECONCILE_LOCK,

@@ -853,10 +853,12 @@ class RubrikLogger(CustomGuardrail, CustomBatchLogger):
         self, kwargs: _LogEventKwargs, response_obj: object, start_time: object, end_time: object
     ):
         # Log regular LLM failures (timeouts, upstream errors, etc.) to Rubrik.
-        # NOTE: ``ModifyResponseException`` blocks are NOT routed here; they
-        # bypass ``Logging.async_failure_handler`` entirely and reach
-        # ``async_post_call_failure_hook`` instead. So there is no risk of
-        # double-logging a block through this path.
+        if kwargs.get("_rubrik_blocked"):
+            verbose_logger.debug(
+                "Rubrik: skipping failure event for blocked request litellm_call_id=%s",
+                kwargs.get("litellm_call_id"),
+            )
+            return
         await self._enqueue_log_event(kwargs, "failure")
 
     async def async_post_call_failure_hook(

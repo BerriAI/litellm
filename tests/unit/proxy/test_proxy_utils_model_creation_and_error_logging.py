@@ -2842,6 +2842,14 @@ class TestPostCallFailureHookLLMExceptionAlerting:
         assert (await self._alerted(exc)).called is False
 
     @pytest.mark.asyncio
+    async def test_guardrail_block_answered_as_bad_request_does_not_alert(self):
+        from litellm.exceptions import ModifyResponseException
+        from litellm.proxy.common_request_processing import guardrail_block_answered_as_bad_request
+
+        block = ModifyResponseException(message="Blocked by word policy.", model="m", request_data={})
+        assert (await self._alerted(guardrail_block_answered_as_bad_request(block))).called is False
+
+    @pytest.mark.asyncio
     async def test_http_exception_does_not_alert(self):
         assert (await self._alerted(HTTPException(status_code=400, detail="blocked"))).called is False
 

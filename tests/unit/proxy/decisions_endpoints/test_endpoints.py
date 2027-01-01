@@ -12,6 +12,8 @@ from datetime import datetime
 from pathlib import Path
 from typing import Final, Literal
 
+from typing_extensions import ReadOnly, TypedDict
+
 import httpx
 import jsonschema
 import pytest
@@ -23,7 +25,9 @@ from pydantic import TypeAdapter
 from starlette.routing import Match
 
 import litellm
+from litellm.caching.dual_cache import DualCache
 from litellm.cost.shared.decisions_pricing import apply_decisions_pricing
+from litellm.exceptions import ModifyResponseException
 from litellm.integrations.custom_guardrail import CustomGuardrail
 from litellm.integrations.custom_logger import CustomLogger
 from litellm.litellm_core_utils.model_latest_aliases import expand_model_latest_alias
@@ -2186,6 +2190,84 @@ def _clairic_vendor_result(state_text: str | None = None) -> Mapping[str, object
         "usage": {"input_tokens": 52, "output_tokens": 0},
         **({"state_text": state_text} if state_text is not None else {}),
     }
+
+
+class _LoggedErrorInformation(TypedDict):
+    error_code: ReadOnly[str]
+
+
+class _LoggedFailure(TypedDict):
+    error_information: ReadOnly[_LoggedErrorInformation]
+
+
+_LOGGED_FAILURE: Final = TypeAdapter(_LoggedFailure)
+
+
+class _BlockWithoutRaising(CustomGuardrail):
+    failures_seen: tuple[Exception, ...] = ()
+    logged_error_codes: tuple[str, ...] = ()
+
+    async def async_pre_call_hook(
+        self,
+        user_api_key_dict: UserAPIKeyAuth,
+        cache: DualCache,
+        data: dict[str, object],
+        call_type: str,
+    ) -> None:
+        self.raise_passthrough_exception(
+            violation_message="Bedrock guardrail cannot scan 1 attachment(s)", request_data=data
+        )
+
+    async def async_post_call_failure_hook(
+        self,
+        request_data: dict[str, object],
+        original_exception: Exception,
+        user_api_key_dict: UserAPIKeyAuth,
+        traceback_str: str | None = None,
+    ) -> None:
+        self.failures_seen = (*self.failures_seen, original_exception)
+
+    async def async_log_failure_event(
+        self, kwargs: dict[str, object], response_obj: object, start_time: object, end_time: object
+    ) -> None:
+        logged: Final = _LOGGED_FAILURE.validate_python(kwargs.get("standard_logging_object"))
+        self.logged_error_codes = (*self.logged_error_codes, logged["error_information"]["error_code"])
+
+
+@pytest.mark.parametrize(
+    ("endpoint", "request_body", "upstream_url"),
+    (
+        ("/v1/systemone", _REQUEST, "https://api.perplexity.ai/v1/decisions"),
+        ("/v1/decisions", _OPENAI_FORMAT_REQUEST, "https://api.perplexity.ai/v1/decisions"),
+        ("/v1/extraction", _EXTRACTION_REQUEST, _CLAIRIC_UPSTREAM),
+    ),
+    ids=("systemone", "openai_format", "extraction"),
+)
+def test_a_guardrail_block_with_exceptions_disabled_answers_400_and_is_logged_as_a_400_failure_with_the_block(
+    client: TestClient,
+    monkeypatch: pytest.MonkeyPatch,
+    respx_mock: respx.MockRouter,
+    endpoint: str,
+    request_body: Mapping[str, object],
+    upstream_url: str,
+) -> None:
+    if endpoint == "/v1/extraction":
+        _route_invoice_reader_to_clairic(monkeypatch)
+    blocker: Final = _BlockWithoutRaising(
+        guardrail_name="block", event_hook=GuardrailEventHooks.pre_call, default_on=True
+    )
+    monkeypatch.setattr(litellm, "callbacks", [blocker])
+    upstream: Final = respx_mock.post(upstream_url).respond(json={})
+
+    response: Final = client.post(endpoint, json=request_body)
+
+    assert (response.status_code, upstream.called) == (400, False), response.text
+    assert response.json()["error"]["provider_specific_fields"] == {
+        "error": "Violated guardrail policy",
+        "reason": "Bedrock guardrail cannot scan 1 attachment(s)",
+    }, response.text
+    assert [isinstance(failure, ModifyResponseException) for failure in blocker.failures_seen] == [True]
+    assert blocker.logged_error_codes == ("400",)
 
 
 @pytest.mark.parametrize(

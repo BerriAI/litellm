@@ -186,6 +186,7 @@ from litellm.cost.shared.guardrail_cost import is_str_keyed_dict, object_items, 
 from litellm.cost.shared.token_cost import generic_cost_per_token
 from litellm.exceptions import (
     BlockedPiiEntityError,
+    GuardrailBlockAnsweredAsBadRequest,
     GuardrailRaisedException,
     MissingMessageRoleError,
     RejectedRequestError,
@@ -782,7 +783,14 @@ class BudgetAlertEmailer(Protocol):
 
 def _is_client_error_exception(exc: Exception) -> bool:
     if isinstance(
-        exc, (MissingMessageRoleError, UnresolvablePreviousResponseError, ImageRefusalError, UnservedImageError)
+        exc,
+        (
+            MissingMessageRoleError,
+            UnresolvablePreviousResponseError,
+            ImageRefusalError,
+            UnservedImageError,
+            GuardrailBlockAnsweredAsBadRequest,
+        ),
     ):
         return True
     if isinstance(exc, HTTPException):

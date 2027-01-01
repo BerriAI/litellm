@@ -92,6 +92,7 @@ from litellm.cost.shared.guardrail_cost import (
     object_mapping,
     proxy_recorded_entries,
 )
+from litellm.exceptions import GuardrailBlockAnsweredAsBadRequest
 from litellm.google_genai.streaming_iterator import (
     AsyncCustomGenerateContentStreamingIterator,
     BaseGoogleGenAIGenerateContentStreamingIterator,
@@ -2275,6 +2276,31 @@ class _AnthropicPassthroughBlockReply:
             chunk.decode()
             for chunk in AnthropicMessagesHandler().build_block_sse_chunks(block, stream_started=self._message_started)
         )
+
+
+def guardrail_block_answered_as_bad_request(e: Exception) -> Exception:
+    if not isinstance(e, ModifyResponseException) or isinstance(e, GuardrailBlockAnsweredAsBadRequest):
+        return e
+    return GuardrailBlockAnsweredAsBadRequest(
+        message=e.message,
+        model=e.model,
+        request_data=e.request_data,
+        guardrail_name=e.guardrail_name,
+        detection_info=e.detection_info,
+        original_response=e.original_response,
+        log_as_failure=True,
+    ).with_traceback(e.__traceback__)
+
+
+def client_failure(answered: Exception, transformed: Exception | None = None) -> Exception:
+    if transformed is not None:
+        return transformed
+    if isinstance(answered, ModifyResponseException):
+        return HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail={"error": "Violated guardrail policy", "reason": answered.message},
+        )
+    return answered
 
 
 def _responses_late_failure_frames(exc: Exception) -> tuple[str, ...]:
@@ -6248,7 +6274,9 @@ class ProxyBaseLLMRequestProcessing:
         version: str | None = None,
     ) -> Never:
         """Raises ProxyException (OpenAI API compatible) if an exception is raised"""
-        answered: Final = with_openai_overload_status(e) if self.route_type in _OPENAI_OVERLOAD_ROUTE_TYPES else e
+        answered: Final = guardrail_block_answered_as_bad_request(
+            with_openai_overload_status(e) if self.route_type in _OPENAI_OVERLOAD_ROUTE_TYPES else e
+        )
         log_llm_api_exception(answered, self.litellm_call_id)
         billing_logging_obj: Final = _REQUEST_FIELDS.validate_python(self.data).get("litellm_logging_obj")
         failed_in_agentic_follow_up: Final = is_agentic_followup_failure(e)
@@ -6259,8 +6287,7 @@ class ProxyBaseLLMRequestProcessing:
             request_data=self.data,
             dispatched_call_type=self.route_type,
         )
-        # Use transformed exception if callback returned one, otherwise use original
-        failure: Final = transformed_exception if transformed_exception is not None else answered
+        failure: Final = client_failure(answered, transformed_exception)
         litellm_debug_info: Final = getattr(failure, "litellm_debug_info", "")
         verbose_proxy_logger.debug(
             "An error occurred: %s %s",

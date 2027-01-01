@@ -65,7 +65,9 @@ from litellm.cost.image.providers.fal_ai import (
 from litellm.exceptions import (
     AuthenticationError,
     BlockedPiiEntityError,
+    GuardrailBlockAnsweredAsBadRequest,
     GuardrailRaisedException,
+    ModifyResponseException,
     ServiceUnavailableError,
 )
 from litellm.integrations.custom_guardrail import guardrail_request_data_with_streaming, is_guardrail_intervention
@@ -1780,6 +1782,8 @@ def _guardrail_refusal_status(error: Exception) -> int | None:
             return error.status_code if stamped and is_guardrail_intervention(error) else None
         case GuardrailRaisedException(blocked_content=True) | BlockedPiiEntityError():
             return error.status_code
+        case ModifyResponseException():
+            return GuardrailBlockAnsweredAsBadRequest.status_code
         case _:
             return None
 

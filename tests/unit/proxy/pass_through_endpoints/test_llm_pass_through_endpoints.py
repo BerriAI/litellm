@@ -2322,6 +2322,12 @@ class TestBedrockPassthroughAwsErrors:
                 id="guardrail-http-403",
             ),
             pytest.param(
+                ModifyResponseException(message="replaced", model="bedrock-model", request_data={}),
+                "Violated guardrail policy",
+                "400",
+                id="block-with-exceptions-disabled",
+            ),
+            pytest.param(
                 BlockedPiiEntityError(entity_type="EMAIL_ADDRESS", guardrail_name="pii"),
                 "Blocked entity detected: EMAIL_ADDRESS by Guardrail: pii. This entity is not allowed to be used in this request.",
                 "400",
@@ -2423,12 +2429,6 @@ class TestBedrockPassthroughAwsErrors:
                 "guardrail vendor unreachable",
                 "503",
                 id="guardrail-vendor-unreachable-503",
-            ),
-            pytest.param(
-                ModifyResponseException(message="replaced", model="bedrock-model", request_data={}),
-                "replaced",
-                "500",
-                id="modify-response",
             ),
         ),
     )

@@ -128,6 +128,7 @@ class GoogleDecisionsCarry:
     unsupported: tuple[str, ...]
     non_http_uris: tuple[str, ...]
     body_without_non_http_uris: Mapping[str, JsonValue]
+    untranslated_media: tuple[GoogleDecisionsMedia, ...]
 
 
 GOOGLE_REQUEST_KEY: Final = GOOGLE_DECISIONS_REQUEST_KWARG
@@ -176,6 +177,19 @@ def _untranslatable(block: GoogleDecisionsText | GoogleDecisionsMedia) -> str | 
 
 def _carried(block: GoogleDecisionsText | GoogleDecisionsMedia) -> bool:
     return _untranslatable(block) is None
+
+
+def _untranslated_media(
+    blocks: tuple[GoogleDecisionsText | GoogleDecisionsMedia, ...],
+) -> tuple[GoogleDecisionsMedia, ...]:
+    return tuple(
+        block
+        for block in blocks
+        if isinstance(block, GoogleDecisionsMedia)
+        and not _carried(block)
+        and not _has_non_http_uri(block)
+        and (block.data is not None or block.uri is not None)
+    )
 
 
 def _has_non_http_uri(block: GoogleDecisionsText | GoogleDecisionsMedia) -> bool:
@@ -325,6 +339,7 @@ def google_carry(value: object) -> GoogleDecisionsCarry | None:
         unsupported=_unsupported(body),
         non_http_uris=_non_http_uris(blocks),
         body_without_non_http_uris={**google, "input": _input_without_non_http_uris(google["input"], blocks)},
+        untranslated_media=_untranslated_media(blocks),
     )
 
 

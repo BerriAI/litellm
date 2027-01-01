@@ -587,6 +587,64 @@ def test_original_detail_sizes_a_files_api_tool_result_only_when_typed_as_an_ima
     assert result[-1]["parts"][0]["function_response"]["parts"] == [expected]
 
 
+@pytest.mark.parametrize(
+    "url",
+    [
+        pytest.param("DATA:IMAGE/PNG;BASE64,aW1hZ2U=", id="whole-header-in-capitals"),
+        pytest.param(" data:image/png;base64,aW1hZ2U=", id="leading-space"),
+        pytest.param("data:image/png;charset=utf-8;base64,aW1hZ2U=", id="parameter-before-the-base64-flag"),
+        pytest.param("data:image/png;base64;x=y,aW1hZ2U=", id="base64-flag-before-another-parameter"),
+    ],
+)
+def test_every_base64_data_url_spelling_is_sent_inline_with_its_bare_media_type(url: str) -> None:
+    messages: Final[list[AllMessageValues]] = [
+        {"role": "user", "content": [{"type": "image_url", "image_url": {"url": url}}]}
+    ]
+
+    result: Final = gemini_convert_messages_with_history(
+        messages, model="gemini-3.8-flash", custom_llm_provider="gemini"
+    )
+
+    assert result[-1]["parts"][0] == {"inline_data": {"data": "aW1hZ2U=", "mime_type": "image/png"}}
+
+
+def test_an_image_that_is_neither_a_link_nor_a_data_url_is_a_bad_request() -> None:
+    url: Final = "ftp://example.com/" + "a" * 5000
+    messages: Final[list[AllMessageValues]] = [
+        {"role": "user", "content": [{"type": "image_url", "image_url": {"url": url}}]}
+    ]
+
+    with pytest.raises(
+        litellm.BadRequestError, match=re.escape("Invalid image received - ftp://example.com/")
+    ) as raised:
+        gemini_convert_messages_with_history(messages, model="gemini-3.8-flash", custom_llm_provider="gemini")
+
+    assert raised.value.status_code == 400
+    assert url not in str(raised.value)
+
+
+def test_a_file_gemini_cannot_read_asks_for_its_format() -> None:
+    content: Final[list[object]] = [{"type": "text", "text": "hi"}, {"type": "file", "file": {"file_id": "file-abc"}}]
+    messages: Final = cast(list[AllMessageValues], [{"role": "user", "content": content}])
+    hint: Final = "Unable to determine mime type for file: file-abc, set this explicitly using message[0].content[1]"
+
+    with pytest.raises(litellm.BadRequestError, match=re.escape(hint)):
+        gemini_convert_messages_with_history(messages, model="gemini-3.8-flash", custom_llm_provider="gemini")
+
+
+@respx.mock
+def test_a_file_link_that_fails_to_download_keeps_its_fetch_error() -> None:
+    link: Final = "https://8.8.8.8/missing-report"
+    respx.get(link).mock(return_value=httpx.Response(404))
+    content: Final[list[object]] = [{"type": "text", "text": "hi"}, {"type": "file", "file": {"file_data": link}}]
+    messages: Final = cast(list[AllMessageValues], [{"role": "user", "content": content}])
+
+    with pytest.raises(litellm.ImageFetchError) as raised:
+        gemini_convert_messages_with_history(messages, model="gemini-3.8-flash", custom_llm_provider="gemini")
+
+    assert "Unable to determine mime type" not in str(raised.value)
+
+
 def test_original_detail_respects_a_model_without_per_part_resolution(monkeypatch: pytest.MonkeyPatch) -> None:
     model: Final = "gemini-4-argon"
     monkeypatch.setitem(litellm.model_cost, f"gemini/{model}", {"supports_part_media_resolution": False})

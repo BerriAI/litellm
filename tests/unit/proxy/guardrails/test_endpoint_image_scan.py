@@ -17,6 +17,7 @@ from litellm.types.proxy.guardrails.guardrail_hooks.bedrock_guardrails import Be
 
 _PNG_BASE64: Final = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg=="
 _PNG: Final = f"data:image/png;base64,{_PNG_BASE64}"
+_WEBP_BASE64: Final = "UklGRgAAAABXRUJQVlA4IA=="
 _RECORDS_KEY: Final = "standard_logging_guardrail_information"
 _EVALUATED: Final = {
     "action": "NONE",
@@ -138,7 +139,7 @@ async def test_blocked_image_raises_the_block_and_records_the_intervention() -> 
     [
         "https://example.com/cat.png",
         _PNG_BASE64,
-        f"data:image/webp;base64,{_PNG_BASE64}",
+        f"data:image/webp;base64,{_WEBP_BASE64}",
         "data:image/png;base64,bm90IGFuIGltYWdl",
         "data:image/png;base64,@@@@",
     ],

@@ -46,6 +46,7 @@ from litellm.litellm_core_utils.core_helpers import (
     attribute_or_none,
     require_attributes,
 )
+from litellm.litellm_core_utils.data_url import is_data_url, parse_base64_data_url
 from litellm.litellm_core_utils.prompt_templates.file_id_utils import get_format_from_file_id
 from litellm.litellm_core_utils.prompt_templates.mid_conversation_system import (
     anthropic_system_messages,
@@ -914,8 +915,10 @@ def convert_to_anthropic_image_obj(
     try:
         if openai_image_url.startswith("http"):
             openai_image_url = convert_url_to_base64(url=openai_image_url, max_bytes=max_bytes)
-        # Extract the media type and base64 data
-        media_type, base64_data = openai_image_url.split("data:")[1].split(";base64,")
+        data_url: Final = parse_base64_data_url(openai_image_url)
+        if data_url is None:
+            raise ValueError("not a base64 data URL")
+        media_type, base64_data = data_url
 
         if format:
             media_type = format
@@ -5163,25 +5166,12 @@ class BedrockImageProcessor:
 
     @staticmethod
     def _parse_base64_image(image_url: str) -> tuple[str, str, str]:
-        """Parse base64 encoded image data."""
         if LITELLM_TRUNCATED_PAYLOAD_FIELD in image_url and _STORED_CUT_MARKER.search(image_url):
             raise litellm.BadRequestError(message=_STORED_CUT_DATA_URL_MESSAGE, model="", llm_provider="bedrock")
-        image_metadata, separator, img_without_base_64 = image_url.partition(",")
-        if not separator or "," in img_without_base_64:
+        data_url: Final = parse_base64_data_url(image_url)
+        if data_url is None or "," in data_url.data:
             raise litellm.BadRequestError(message=_UNREADABLE_DATA_URL_MESSAGE, model="", llm_provider="bedrock")
-
-        # Extract MIME type using regular expression
-        mime_type_match: Final = re.match(r"data:(.*?);base64", image_metadata)
-
-        if mime_type_match:
-            mime_type = mime_type_match.group(1)
-            mime_type = mime_type.split(";")[0]
-            image_format = mime_type.split("/")[1]
-        else:
-            mime_type = "image/jpeg"
-            image_format = "jpeg"
-
-        return img_without_base_64, mime_type, image_format
+        return data_url.data, data_url.media_type, data_url.media_type.split("/")[1]
 
     @staticmethod
     def validate_format(mime_type: str, image_format: str) -> str:
@@ -5362,7 +5352,7 @@ class BedrockImageProcessor:
 
         if is_s3_uri(image_url):
             return cls._create_s3_block(image_url, format, bucket_owner)
-        if "base64" in image_url and not image_url.startswith(("http://", "https://")):
+        if is_data_url(image_url):
             img_bytes, mime_type, image_format = cls._parse_base64_image(image_url)
         elif "http://" in image_url or "https://" in image_url:
             img_bytes, mime_type = BedrockImageProcessor.get_image_details(image_url)
@@ -5385,7 +5375,7 @@ class BedrockImageProcessor:
 
         if is_s3_uri(image_url):
             return cls._create_s3_block(image_url, format, bucket_owner)
-        if "base64" in image_url and not image_url.startswith(("http://", "https://")):
+        if is_data_url(image_url):
             img_bytes, mime_type, image_format = cls._parse_base64_image(image_url)
         elif "http://" in image_url or "https://" in image_url:
             img_bytes, mime_type = await BedrockImageProcessor.get_image_details_async(image_url)

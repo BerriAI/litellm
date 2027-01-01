@@ -6,6 +6,8 @@ from itertools import chain
 from types import MappingProxyType
 from typing import Final, Literal, NamedTuple, TypeAlias, TypeGuard  # noqa: TID251  # narrows request JSON to str keys
 
+from litellm.decisions.google_format import GOOGLE_REQUEST_KEY, GoogleDecisionsMedia, google_carry
+from litellm.litellm_core_utils.data_url import is_data_url, parse_base64_data_url
 from litellm.types.proxy.guardrails.guardrail_hooks.bedrock_guardrails import (
     BedrockContentItem,
     BedrockImageContent,
@@ -54,8 +56,10 @@ _IMAGE_FORMAT_BY_MIME: Final[Mapping[str, BedrockImageFormat]] = MappingProxyTyp
 )
 _CHAT_CALL_TYPES: Final = frozenset({CallTypes.completion.value, CallTypes.acompletion.value})
 _RESPONSES_CALL_TYPES: Final = frozenset({CallTypes.responses.value, CallTypes.aresponses.value})
+_SYSTEMONE_CALL_TYPES: Final = frozenset({CallTypes.systemone.value, CallTypes.asystemone.value})
+_EXTRACTION_CALL_TYPES: Final = frozenset({CallTypes.extraction.value, CallTypes.aextraction.value})
 _DECISIONS_CALL_TYPES: Final = frozenset(
-    {CallTypes.decisions.value, CallTypes.adecisions.value, CallTypes.systemone.value, CallTypes.asystemone.value}
+    {CallTypes.decisions.value, CallTypes.adecisions.value, *_SYSTEMONE_CALL_TYPES}
 )
 _OPENAI_IMAGE_TYPES: Final = frozenset({"image_url", "input_image", "computer_screenshot"})
 _OPENAI_UNSCANNABLE_TYPES: Final = frozenset(
@@ -90,29 +94,71 @@ def find_request_attachments(
     messages, classify, nested_tool_blocks = _messages_and_classifier(data, call_type)
     selected: Final = messages if not latest_user_message_only else _latest_user_message(messages)
     entries: Final = chain.from_iterable(_message_blocks(message, nested_tool_blocks) for message in selected)
-    classified: Final = tuple(
-        chain.from_iterable(
+    classified: Final = (
+        *chain.from_iterable(
             _classify_entry(entry, classify)
             for entry in entries
             if _in_scope(entry, skip_tool_messages, scan_only_tool_results)
-        )
+        ),
+        *(() if scan_only_tool_results else _top_level_media(data, call_type)),
     )
-    extra_unscannable: Final = () if scan_only_tool_results else _decisions_document_unscannables(data, call_type)
     return RequestAttachments(
         images=tuple(result.item for result in classified if isinstance(result, _Image)),
-        unscannable=tuple(result.label for result in classified if isinstance(result, _Unscannable))
-        + extra_unscannable,
+        unscannable=tuple(result.label for result in classified if isinstance(result, _Unscannable)),
         document_texts=tuple(result.text for result in classified if isinstance(result, _DocumentText)),
     )
 
 
-def _decisions_document_unscannables(data: Mapping[str, object], call_type: str) -> tuple[str, ...]:
-    if call_type not in _DECISIONS_CALL_TYPES:
-        return ()
-    documents: Final = data.get("documents")
-    if _is_list(documents):
-        return ("document",) * len(documents)
+def _top_level_media(data: Mapping[str, object], call_type: str) -> tuple[_Image | _Unscannable, ...]:
+    if call_type in _EXTRACTION_CALL_TYPES:
+        return tuple(map(_classify_decisions_image, _list_items(data.get("images"))))
+    if call_type in _DECISIONS_CALL_TYPES:
+        return _decisions_media(data, call_type)
     return ()
+
+
+def _decisions_media(data: Mapping[str, object], call_type: str) -> tuple[_Image | _Unscannable, ...]:
+    return (
+        *_systemone_images(data, call_type),
+        *(_Unscannable("audio") for _ in _list_items(data.get("audio"))),
+        *(_Unscannable("video") for _ in _list_items(data.get("videos"))),
+        *(_Unscannable("document") for _ in _list_items(data.get("documents"))),
+        *_google_untranslated_media(data.get(GOOGLE_REQUEST_KEY)),
+    )
+
+
+def _systemone_images(data: Mapping[str, object], call_type: str) -> tuple[_Image | _Unscannable, ...]:
+    if call_type not in _SYSTEMONE_CALL_TYPES and "state" not in data:
+        return ()
+    assets: Final = data.get("assets")
+    return (
+        *map(_classify_decisions_image, _list_items(data.get("images"))),
+        *map(_classify_decisions_asset, assets.values() if _is_mapping(assets) else ()),
+    )
+
+
+def _google_untranslated_media(google_request: object) -> tuple[_Image | _Unscannable, ...]:
+    carried: Final = google_carry(google_request)
+    return () if carried is None else tuple(map(_classify_google_media, carried.untranslated_media))
+
+
+def _classify_google_media(block: GoogleDecisionsMedia) -> _Image | _Unscannable:
+    if block.type == "image":
+        return _classify_base64(block.mime_type, block.data, "image")
+    return _Unscannable(block.type)
+
+
+def _classify_decisions_image(image: object) -> _Image | _Unscannable:
+    if not _is_mapping(image):
+        return _classify_data_uri(image, "image")
+    return _classify_base64(image.get("content_type"), image.get("base64"), "image")
+
+
+def _classify_decisions_asset(asset: object) -> _Image | _Unscannable:
+    entries: Final[Mapping[str, object]] = asset if _is_mapping(asset) else MappingProxyType({})
+    image_format: Final = entries.get("format")
+    mime: Final = f"image/{image_format}" if isinstance(image_format, str) else None
+    return _classify_base64(mime, entries.get("data_base64"), "image")
 
 
 def _classify_entry(entry: _Block, classify: _BlockClassifier) -> tuple[_Image | _Unscannable | _DocumentText, ...]:
@@ -173,6 +219,10 @@ def _is_mapping(value: object) -> TypeGuard[Mapping[str, object]]:  # guard-ok: 
 
 def _is_list(value: object) -> TypeGuard[Sequence[object]]:  # guard-ok: isinstance narrows correctly; predicate is trivially correct  # fmt: skip
     return isinstance(value, list)
+
+
+def _list_items(value: object) -> Sequence[object]:
+    return value if _is_list(value) else ()
 
 
 def _mappings(value: object) -> tuple[Mapping[str, object], ...]:
@@ -349,29 +399,28 @@ def _converse_document_parts(source: Mapping[str, object]) -> tuple[str, ...] | 
     )
 
 
-def _classify_data_uri(url: object, label: str) -> _Classified:
-    if not isinstance(url, str) or not url.startswith("data:"):
+def _classify_data_uri(url: object, label: str) -> _Image | _Unscannable:
+    if not isinstance(url, str) or not is_data_url(url):
         return _Unscannable(f"{label} (remote URL or file id)")
-    header, _, payload = url.partition(",")
-    params: Final = header.removeprefix("data:").lower().split(";")
-    if "base64" not in params[1:]:
-        return _Unscannable(f"{label} (not base64)")
-    return _classify_base64(params[0], payload, label)
+    data_url: Final = parse_base64_data_url(url)
+    if data_url is None:
+        return _classify_base64(None, url.partition(",")[2], f"{label} (not base64)")
+    return _classify_base64(data_url.media_type, data_url.data, label)
 
 
-def _classify_base64(mime: object, encoded: object, label: str) -> _Classified:
-    image_format: Final = _IMAGE_FORMAT_BY_MIME.get(mime.lower()) if isinstance(mime, str) else None
-    if image_format is None:
-        return _Unscannable(f"{label} ({mime[:_MAX_LABEL_MIME_CHARS]})" if isinstance(mime, str) and mime else label)
+def _classify_base64(mime: object, encoded: object, label: str) -> _Image | _Unscannable:
+    declared_format: Final = _IMAGE_FORMAT_BY_MIME.get(mime.lower()) if isinstance(mime, str) else None
     standard: Final = _standard_base64(encoded)
+    decoded: Final = _decoded(standard) if len(standard) <= _MAX_IMAGE_BASE64_CHARS else None
+    actual_format: Final = _sniffed_format(decoded) if decoded is not None else None
+    if declared_format is None and actual_format is None:
+        return _Unscannable(f"{label} ({mime[:_MAX_LABEL_MIME_CHARS]})" if isinstance(mime, str) and mime else label)
     if len(standard) > _MAX_IMAGE_BASE64_CHARS:
         return _Unscannable(f"{label} (over 4 MB)")
-    decoded: Final = _decoded(standard)
     if decoded is None:
         return _Unscannable(f"{label} (invalid base64)")
     if len(decoded) > _MAX_IMAGE_BYTES:
         return _Unscannable(f"{label} (over 4 MB)")
-    actual_format: Final = _sniffed_format(decoded)
     if actual_format is None:
         return _Unscannable(f"{label} (not PNG or JPEG data)")
     if max(_pixel_size(decoded, actual_format), default=0) > _MAX_IMAGE_SIDE_PIXELS:

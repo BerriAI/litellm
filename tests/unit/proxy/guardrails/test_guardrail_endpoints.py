@@ -4517,6 +4517,7 @@ async def test_guardrail_success_delivers_sync_callback_once_with_overlapping_wo
 _GUARDRAIL_RECORDS: Final = "standard_logging_guardrail_information"
 _PNG_BASE64: Final = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg=="
 _PNG: Final = f"data:image/png;base64,{_PNG_BASE64}"
+_WEBP_BASE64: Final = "UklGRgAAAABXRUJQVlA4IA=="
 _BEDROCK_TEXT_ALLOWED: Final = {"action": "NONE", "outputs": [], "assessments": []}
 _BEDROCK_IMAGE_ALLOWED: Final = {**_BEDROCK_TEXT_ALLOWED, "guardrailCoverage": {"images": {"guarded": 1, "total": 1}}}
 _BEDROCK_BLOCKED: Final = {
@@ -5276,7 +5277,7 @@ def test_apply_guardrail_request_refuses_a_body_it_cannot_judge(body: Mapping[st
 @pytest.mark.asyncio
 async def test_apply_guardrail_refuses_an_unreadable_image_without_calling_the_guardrail(mocker: MockerFixture) -> None:
     call: Final = await _apply_bedrock_guardrail_over_http(
-        mocker, (_BEDROCK_IMAGE_ALLOWED,), {"text": "hello", "images": [f"data:image/webp;base64,{_PNG_BASE64}"]}
+        mocker, (_BEDROCK_IMAGE_ALLOWED,), {"text": "hello", "images": [f"data:image/webp;base64,{_WEBP_BASE64}"]}
     )
 
     assert call.response.status_code == 422

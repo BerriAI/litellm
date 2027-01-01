@@ -1501,6 +1501,10 @@ class ModifyResponseException(Exception):
         super().__init__(message)
 
 
+class GuardrailBlockAnsweredAsBadRequest(ModifyResponseException):
+    status_code: Final = 400
+
+
 class SensitiveDataRouteException(Exception):
     """
     Exception raised when a guardrail detects sensitive data and wants to reroute the request.
