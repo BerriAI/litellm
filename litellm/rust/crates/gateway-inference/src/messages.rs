@@ -31,7 +31,7 @@ use serde::Deserialize;
 use serde_json::{Map, Value};
 
 use crate::{
-    CallType, Checked, Error, Gateway, JsonObject,
+    CallType, Checked, Error, Gateway, JsonObject, client_left,
     error::ErrorFormat,
     model_restamp::{ReportedModel, Stamp},
     observed_stream::ObservedStream,
@@ -68,8 +68,11 @@ pub async fn create<H: Host>(Checked { call, body }: Checked<H, JsonObject>) -> 
                 .record_request_body(body, max_base64_length)
         });
     }
-    serve::run(&call, body.map(|JsonObject(body)| body), |body| {
-        MessagesAttempt::new(&call, body)
+    client_left::to_its_end(ErrorFormat::Anthropic, async move {
+        serve::run(&call, body.map(|JsonObject(body)| body), |body| {
+            MessagesAttempt::new(&call, body)
+        })
+        .await
     })
     .await
 }

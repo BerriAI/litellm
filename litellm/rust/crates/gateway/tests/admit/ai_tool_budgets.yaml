@@ -1,0 +1,77 @@
+# A team's or a member's budget for an AI tool is the budget of a tag Python names after the tool,
+# the team and the user (`ai_tool_budget_tags`) and puts on the request. The gateway checks and
+# charges no such tag, so a caller whose team or user has one goes to Python whatever tool calls.
+# Another team's or another member's tag leaves a caller in Rust.
+config:
+  model_list:
+    - model_name: claude
+      litellm_params:
+        model: anthropic/claude-haiku-5-5
+        api_key: provider-key
+  litellm_settings:
+    drop_params: true
+  general_settings:
+    master_key: gateway-key
+    disable_budget_reservation: true
+
+teams:
+  budgeted: {}
+  "eu:one": {}
+  members: {}
+  plain: {}
+
+users:
+  held: {}
+  free: {}
+
+rows:
+  - LiteLLM_BudgetTable: {budget_id: tool_budget, max_budget: 5, created_by: test, updated_by: test}
+  - LiteLLM_TagTable: {tag_name: "LITELLM_AI_TOOL:claude-code:team:budgeted", budget_id: tool_budget}
+  - LiteLLM_TagTable: {tag_name: "LITELLM_AI_TOOL:codex:team:eu%3Aone", budget_id: tool_budget}
+  - LiteLLM_TagTable: {tag_name: "LITELLM_AI_TOOL:claude-code:team:members:user:held", budget_id: tool_budget}
+  - LiteLLM_TagTable: {tag_name: "prod:team:plain", budget_id: tool_budget}
+
+keys:
+  sk-budgeted: {team_id: budgeted}
+  sk-escaped: {team_id: "eu:one"}
+  sk-held: {team_id: members, user_id: held}
+  sk-free: {team_id: members, user_id: free}
+  sk-plain: {team_id: plain}
+  sk-teamless: {user_id: held}
+
+requests:
+  - name: a key in a team with an AI tool budget
+    headers: {authorization: Bearer sk-budgeted, user-agent: claude-cli/2.1.0}
+    body: {model: claude, max_tokens: 16, messages: []}
+    expect: python
+    reason: credential
+    over: ai_tool_budget
+
+  - name: a key in a team whose id the tag escapes
+    headers: {authorization: Bearer sk-escaped}
+    body: {model: claude, max_tokens: 16, messages: []}
+    expect: python
+    reason: credential
+    over: ai_tool_budget
+
+  - name: a member with an AI tool budget
+    headers: {authorization: Bearer sk-held}
+    body: {model: claude, max_tokens: 16, messages: []}
+    expect: python
+    reason: credential
+    over: ai_tool_budget
+
+  - name: another member of that team
+    headers: {authorization: Bearer sk-free}
+    body: {model: claude, max_tokens: 16, messages: []}
+    expect: rust
+
+  - name: a key in a team only another tag ends with
+    headers: {authorization: Bearer sk-plain}
+    body: {model: claude, max_tokens: 16, messages: []}
+    expect: rust
+
+  - name: a key in no team
+    headers: {authorization: Bearer sk-teamless}
+    body: {model: claude, max_tokens: 16, messages: []}
+    expect: rust
