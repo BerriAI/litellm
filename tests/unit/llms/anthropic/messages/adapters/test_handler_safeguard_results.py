@@ -499,6 +499,139 @@ async def test_a_trace_id_sent_in_the_body_carries_the_classifier_and_summary_ca
     assert "The user asked to install the deps." in json.dumps(backend.calls[0]["messages"])
 
 
+def _team_deployment(model_name: str, team: str, order: int, reply: str) -> dict[str, object]:
+    return {
+        "model_name": model_name,
+        "litellm_params": {
+            "model": "openai/gpt-5.4-mini",
+            "api_key": "sk-fake",
+            "mock_response": reply,
+            "tags": [team, "zone-1"],
+            "order": order,
+        },
+    }
+
+
+def _team_split_router(enable_tag_filtering: bool) -> Router:
+    return Router(
+        model_list=[
+            {
+                "model_name": "coder",
+                "litellm_params": {"model": "fireworks_ai/kimi", "api_key": "sk-fake", "tags": ["team-a", "zone-1"]},
+            },
+            _team_deployment("classifier", "team-a", 2, '{"verdicts": {"call_main": {"flagged": false}}}'),
+            _team_deployment(
+                "classifier",
+                "team-b",
+                1,
+                '{"verdicts": {"call_main": {"flagged": true, "explanation": "answered by team-b"}}}',
+            ),
+            _team_deployment("summarizer", "team-a", 2, "<summary>Summarized by team-a.</summary>"),
+            _team_deployment("summarizer", "team-b", 1, "<summary>Summarized by team-b.</summary>"),
+        ],
+        enable_tag_filtering=enable_tag_filtering,
+        num_retries=0,
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("router_tag_filtering", "request_options", "tag_metadata"),
+    (
+        (True, {}, {"tags": ["team-a"]}),
+        (False, {"enable_tag_filtering": True}, {"tags": ["team-a"], "inherited_tags": ["team-a"]}),
+    ),
+    ids=("request-tags-under-router-tag-filtering", "key-tags-under-the-keys-tag-filtering"),
+)
+async def test_the_classifier_and_summary_run_only_on_deployments_the_request_tags_allow(
+    router_tag_filtering: bool, request_options: Mapping[str, object], tag_metadata: Mapping[str, object]
+) -> None:
+    router: Final = _team_split_router(router_tag_filtering)
+    backend: Final = _Backend(stream=False)
+    router_deployment_call: Final = litellm.acompletion
+
+    async def agent_model_or_router_deployment(**kwargs: object) -> object:
+        if kwargs.get("model") == "fireworks_ai/kimi":
+            return await backend(**kwargs)
+        return await router_deployment_call(**kwargs)
+
+    settings: Final = {"safeguards_classifier_model": "classifier", "context_management_summary_model": "summarizer"}
+    with (
+        patch("litellm.acompletion", new=agent_model_or_router_deployment),
+        patch("litellm.proxy.proxy_server.general_settings", settings),
+        patch("litellm.proxy.proxy_server.llm_router", router),
+        patch("litellm.token_counter", return_value=200_000),
+    ):
+        response: Final = await router.aanthropic_messages(
+            model="coder",
+            max_tokens=256,
+            messages=list(MESSAGES),
+            tools=[dict(BASH_TOOL)],
+            litellm_metadata={**LITELLM_METADATA, **tag_metadata},
+            safeguards=SAFEGUARDS,
+            context_management={"edits": [{"type": "compact_20260112"}]},
+            **request_options,
+        )
+
+    assert isinstance(response, dict)
+    assert _available_tool_uses(response["safeguard_results"]) == {
+        "call_main": {"type": "evaluated", "outcome": "not_flagged"}
+    }
+    sent: Final = json.dumps(backend.calls[0]["messages"])
+    assert "Summarized by team-a." in sent
+    assert "Summarized by team-b." not in sent
+
+
+def test_a_sync_turns_summary_keeps_the_tag_filtering_the_keys_router_settings_turned_on() -> None:
+    router: Final = _team_split_router(enable_tag_filtering=False)
+    calls: Final[list[dict[str, object]]] = []
+
+    def agent_model(**kwargs: object) -> ModelResponse:
+        calls.append(kwargs)
+        return _tool_call_response()
+
+    with (
+        patch("litellm.completion", new=agent_model),
+        patch("litellm.proxy.proxy_server.general_settings", {"context_management_summary_model": "summarizer"}),
+        patch("litellm.token_counter", return_value=200_000),
+    ):
+        LiteLLMMessagesToCompletionTransformationHandler.anthropic_messages_handler(
+            max_tokens=256,
+            messages=list(MESSAGES),
+            model="fireworks_ai/kimi",
+            litellm_router=router,
+            litellm_metadata={**LITELLM_METADATA, "tags": ["team-a"], "inherited_tags": ["team-a"]},
+            context_management={"edits": [{"type": "compact_20260112"}]},
+            enable_tag_filtering=True,
+        )
+
+    sent: Final = json.dumps(calls[0]["messages"])
+    assert "Summarized by team-a." in sent
+    assert "Summarized by team-b." not in sent
+
+
+@pytest.mark.asyncio
+async def test_a_native_routes_classifier_keeps_the_tag_filtering_the_keys_router_settings_turned_on() -> None:
+    router: Final = _team_split_router(enable_tag_filtering=False)
+    with patch("litellm.proxy.proxy_server.general_settings", {"safeguards_classifier_model": "classifier"}):
+        evaluator: Final = request_safeguards_evaluator(
+            {
+                "safeguards": SAFEGUARDS,
+                "litellm_metadata": {**LITELLM_METADATA, "tags": ["team-a"], "inherited_tags": ["team-a"]},
+                "litellm_router": router,
+                "enable_tag_filtering": True,
+            },
+            MESSAGES,
+        )
+    assert evaluator is not None
+
+    results: Final = await evaluator.evaluate(
+        (ToolUseUnderReview(id="call_main", name="Bash", input={"command": "rm -rf build"}),)
+    )
+
+    assert _available_tool_uses(results) == {"call_main": {"type": "evaluated", "outcome": "not_flagged"}}
+
+
 class _SpendRows(CustomLogger):
     def __init__(self) -> None:
         super().__init__()

@@ -15,7 +15,7 @@ import respx
 
 import litellm
 from litellm.caching.dual_cache import DualCache
-from litellm.constants import SESSION_ID_INHERITED_METADATA_KEY
+from litellm.constants import BAGGAGE_MAPPED_TAGS_METADATA_KEY, SESSION_ID_INHERITED_METADATA_KEY
 from litellm.integrations.custom_logger import CustomLogger
 from litellm.litellm_core_utils.logging_worker import GLOBAL_LOGGING_WORKER
 from litellm.llms.anthropic.messages.caller_model_checks import (
@@ -61,7 +61,7 @@ from litellm.types.decisions import (
 )
 from litellm.types.llms.anthropic import AnthropicResponseContentBlockToolUse
 from litellm.types.proxy.guardrails.guardrail_hooks.decision_model import DecisionModelCheck
-from litellm.types.router import RouterErrors
+from litellm.types.router import BaggageMappedTagsStamp, RouterErrors
 from litellm.types.utils import Choices, Message, ModelResponse
 from tests.unit.llms.anthropic.messages.conftest import ProxyAuthState
 
@@ -620,6 +620,157 @@ async def test_the_classifier_call_charges_the_team_members_classifier_budget_so
     )
     assert member_spend is not None and member_spend > 0
     assert await evaluator.evaluate((LS,)) == UNSUPPORTED
+
+
+def _team_classifier(team: str, order: int, routing: Mapping[str, object]) -> dict[str, object]:
+    reply: Final = (
+        {"call_ls": {"flagged": False}}
+        if team == "team-a"
+        else {"call_ls": {"flagged": True, "explanation": f"answered by {team}"}}
+    )
+    return {
+        "model_name": "classifier",
+        "litellm_params": {
+            "model": "openai/gpt-5.4-mini",
+            "api_key": "sk-fake",
+            "mock_response": json.dumps({"verdicts": reply}),
+            "order": order,
+            **routing,
+        },
+    }
+
+
+ON_TEAM_A: Final = {"call_ls": {"type": "evaluated", "outcome": "not_flagged"}}
+ON_TEAM_B: Final = {"call_ls": {"type": "evaluated", "outcome": "flagged", "explanation": "answered by team-b"}}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("team_a_routing", "router_settings", "parent_metadata", "expected"),
+    (
+        (
+            {"tag_regex": ["^User-Agent: claude-code/"]},
+            {},
+            {"user_agent": "claude-code/2.1.0"},
+            ON_TEAM_A,
+        ),
+        (
+            {"tags": ["team-a"]},
+            {"tag_routing_prefix": "route:"},
+            {"tags": ["team-a"], "inherited_tags": ["team-a"]},
+            ON_TEAM_A,
+        ),
+        (
+            {"tags": ["team-a"]},
+            {},
+            {
+                "tags": ["team-a"],
+                "caller_tags": ("team-a",),
+                BAGGAGE_MAPPED_TAGS_METADATA_KEY: BaggageMappedTagsStamp(tags=("team-a",)),
+            },
+            ON_TEAM_A,
+        ),
+        (
+            {"tags": ["team-a"]},
+            {},
+            {"tags": ["team-a"], BAGGAGE_MAPPED_TAGS_METADATA_KEY: BaggageMappedTagsStamp(tags=("team-a",))},
+            ON_TEAM_B,
+        ),
+    ),
+    ids=(
+        "user-agent-matched-by-a-tag-regex",
+        "key-tag-under-a-routing-prefix",
+        "baggage-tag-the-caller-also-sent",
+        "baggage-tag-nobody-asked-for",
+    ),
+)
+async def test_the_classifier_call_routes_on_the_same_tags_the_parent_request_did(
+    team_a_routing: Mapping[str, object],
+    router_settings: Mapping[str, object],
+    parent_metadata: Mapping[str, object],
+    expected: Mapping[str, object],
+) -> None:
+    router: Final = Router(
+        model_list=[_team_classifier("team-a", 2, team_a_routing), _team_classifier("team-b", 1, {"tags": ["team-b"]})],
+        enable_tag_filtering=True,
+        num_retries=0,
+        **router_settings,
+    )
+    with patch("litellm.proxy.proxy_server.general_settings", {"safeguards_classifier_model": "classifier"}):
+        evaluator: Final = build_safeguards_evaluator(
+            safeguards=DANGEROUS_TOOL_USE_REQUEST,
+            messages=[{"role": "user", "content": "list the files"}],
+            litellm_metadata={"user_api_key": "hashed", **parent_metadata},
+            user_api_key_auth=None,
+            llm_router=router,
+            logging_kwargs={},
+        )
+    assert evaluator is not None
+
+    assert _verdicts(await evaluator.evaluate((LS,))) == expected
+
+
+TAGS_RULE_OUT_THE_CLASSIFIER: Final = (
+    {
+        "type": "dangerous_tool_use",
+        "status": {"type": "available", "tool_uses": {"call_ls": {"type": "unavailable", "reason": "error"}}},
+    },
+)
+
+
+def _team_a_caller_evaluator(router: Router) -> SafeguardsEvaluator:
+    with patch("litellm.proxy.proxy_server.general_settings", {"safeguards_classifier_model": "classifier"}):
+        evaluator: Final = build_safeguards_evaluator(
+            safeguards=DANGEROUS_TOOL_USE_REQUEST,
+            messages=[{"role": "user", "content": "list the files"}],
+            litellm_metadata={"user_api_key": "hashed", "tags": ["team-a"]},
+            user_api_key_auth=None,
+            llm_router=router,
+            logging_kwargs={},
+        )
+    assert evaluator is not None
+    return evaluator
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("classifier_tags", "expected"),
+    ((None, TAGS_RULE_OUT_THE_CLASSIFIER), (["default"], BACKEND_VERDICTS)),
+    ids=("untagged-classifier-group", "classifier-group-tagged-default"),
+)
+async def test_a_classifier_group_with_no_deployment_for_the_callers_tags_reviews_nothing(
+    classifier_tags: list[str] | None, expected: Sequence[Mapping[str, object]]
+) -> None:
+    router: Final = Router(
+        model_list=[_team_classifier("team-a", 1, {} if classifier_tags is None else {"tags": classifier_tags})],
+        enable_tag_filtering=True,
+        num_retries=0,
+    )
+
+    assert await _team_a_caller_evaluator(router).evaluate((LS,)) == expected
+
+
+@pytest.mark.asyncio
+async def test_a_cooled_down_classifier_deployment_leaves_the_next_turns_unavailable_not_unsupported() -> None:
+    rate_limited: Final = _team_classifier("team-a", 1, {"tags": ["team-a"]})
+    router: Final = Router(
+        model_list=[
+            {
+                **rate_limited,
+                "litellm_params": {**rate_limited["litellm_params"], "mock_response": "litellm.RateLimitError"},
+            },
+            _team_classifier("team-b", 2, {"tags": ["team-b"]}),
+        ],
+        enable_tag_filtering=True,
+        num_retries=0,
+        allowed_fails=0,
+        cooldown_time=60,
+    )
+    evaluator: Final = _team_a_caller_evaluator(router)
+
+    turns: Final = [await evaluator.evaluate((LS,)) for _ in range(3)]
+
+    assert turns == [TAGS_RULE_OUT_THE_CLASSIFIER] * 3
 
 
 def test_build_evaluator_without_a_router_calls_litellm_directly():
@@ -2550,6 +2701,50 @@ async def test_a_decisions_classifier_reviews_an_end_users_tool_uses_and_logs_th
     assert (sent.get("safety_identifier") == "end-user-7") is sends_end_user
     GLOBAL_LOGGING_WORKER.start()
     assert await asyncio.wait_for(logger.end_users.get(), timeout=30.0) == "end-user-7"
+
+
+@pytest.mark.asyncio
+async def test_a_decisions_classifier_runs_only_on_the_deployment_the_callers_tags_allow(
+    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    litellm.in_memory_llm_clients_cache.flush_cache()
+    team_a: Final = respx_mock.post(url__startswith="http://team-a-classifier.test").mock(side_effect=_decision_answers)
+    team_b: Final = respx_mock.post(url__startswith="http://team-b-classifier.test").mock(side_effect=_decision_answers)
+    router: Final = Router(
+        model_list=[
+            {
+                "model_name": "classifier",
+                "litellm_params": {
+                    "model": "openai/jev-latest",
+                    "api_key": "unused",
+                    "api_base": f"http://{team}-classifier.test",
+                    "tags": [team],
+                    "order": order,
+                },
+                "model_info": {"mode": "decisions"},
+            }
+            for team, order in (("team-a", 2), ("team-b", 1))
+        ],
+        enable_tag_filtering=True,
+    )
+    with patch("litellm.proxy.proxy_server.general_settings", {"safeguards_classifier_model": "classifier"}):
+        evaluator: Final = build_safeguards_evaluator(
+            safeguards=DANGEROUS_TOOL_USE_REQUEST,
+            messages=[{"role": "user", "content": "set up the repo"}],
+            litellm_metadata={"user_api_key_hash": "caller-hash", "tags": ["team-a"]},
+            user_api_key_auth=None,
+            llm_router=router,
+            logging_kwargs={},
+        )
+    assert evaluator is not None
+    allowed: Final = replace(evaluator, caller_model_verdict=_CallerGate("allowed"))
+
+    results: Final = [_outcomes(await allowed.evaluate((CURL_SH,))) for _ in range(3)]
+
+    assert results == [{"call_curl": {"type": "evaluated", "outcome": "flagged"}}] * 3
+    assert team_a.call_count == 3
+    assert not team_b.called
 
 
 CLAUDE_CODE_END_USER: Final = json.dumps(
