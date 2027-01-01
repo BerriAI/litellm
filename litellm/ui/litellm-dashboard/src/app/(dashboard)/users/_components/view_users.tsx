@@ -21,12 +21,13 @@ import {
   getProxyBaseUrl,
   invitationCreateCall,
   userListCall,
+  type UserBudgetFilter,
   UserListResponse,
 } from "@/components/networking";
 import OnboardingModal, { InvitationLink } from "@/components/onboarding_link";
 
 import { DEBOUNCE_WAIT_MS } from "@/utils/debounceConstants";
-import { availableRoleDisplayLabel, all_admin_roles, isAdminRole, isProxyAdminRole } from "@/utils/roles";
+import { availableRoleDisplayLabel, all_admin_roles, canListUsers, isAdminRole, isProxyAdminRole } from "@/utils/roles";
 import { useDebouncedValue } from "@tanstack/react-pacer/debouncer";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import {
@@ -241,6 +242,9 @@ const ViewUserDashboard: React.FC<ViewUserDashboardProps> = ({
   const ssoUserIdFilter = getFilterValue("sso_user_id");
   const userRoleFilter = getFilterValue("user_role");
   const teamFilter = getFilterValue("team");
+  const budgetFilter = columnFilters.find((filter) => filter.id === "max_budget")?.value as
+    | UserBudgetFilter
+    | undefined;
   const searchFilter = searchQuery.trim() || null;
 
   const userListQueryFilters = {
@@ -251,6 +255,7 @@ const ViewUserDashboard: React.FC<ViewUserDashboardProps> = ({
     ssoUserId: ssoUserIdFilter,
     role: userRoleFilter,
     team: teamFilter,
+    budget: budgetFilter,
     sortBy,
     sortOrder,
     orgAdminOrgIds,
@@ -274,6 +279,7 @@ const ViewUserDashboard: React.FC<ViewUserDashboardProps> = ({
         sortOrder,
         orgAdminOrgIds ? orgAdminOrgIds.map((o) => o.organization_id) : null,
         searchFilter,
+        budgetFilter,
       );
     },
     enabled: canLoadUsers,
@@ -318,6 +324,7 @@ const ViewUserDashboard: React.FC<ViewUserDashboardProps> = ({
       possibleUIRoles={possibleUIRoles}
       teams={teams}
       canViewUserUsage={all_admin_roles.includes(userRole ?? "")}
+      canFilterByBudget={canListUsers(userRole)}
       sorting={sorting}
       onSortingChange={handleSortingChange}
       pagination={pagination}

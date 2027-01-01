@@ -77,6 +77,7 @@ function Harness({
         possibleUIRoles={possibleUIRoles}
         teams={[]}
         canViewUserUsage={canViewUserUsage}
+        canFilterByBudget
         sorting={sorting}
         onSortingChange={(updater) => {
           setSorting(updater);

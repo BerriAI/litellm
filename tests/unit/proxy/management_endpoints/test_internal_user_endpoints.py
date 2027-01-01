@@ -2528,6 +2528,61 @@ async def test_get_users_user_id_partial_match(mocker):
     assert captured_where_conditions["user_id"]["in"] == ["user1", "user2", "user3"]
 
 
+class _BudgetUserTable:
+    def __init__(self) -> None:
+        self.find_many: Final = AsyncMock(return_value=[])
+        self.count: Final = AsyncMock(return_value=0)
+
+
+@pytest.fixture
+def budget_user_table(mocker: MockerFixture, monkeypatch: pytest.MonkeyPatch) -> _BudgetUserTable:
+    from litellm.proxy.auth.user_api_key_auth import user_api_key_auth
+
+    table: Final = _BudgetUserTable()
+    db: Final = SimpleNamespace(
+        litellm_usertable=table,
+        litellm_verificationtoken=SimpleNamespace(group_by=AsyncMock(return_value=[])),
+    )
+    prisma: Final = SimpleNamespace(db=db)
+    mocker.patch.object(proxy_server, "prisma_client", prisma)
+    monkeypatch.setitem(
+        app.dependency_overrides,
+        user_api_key_auth,
+        lambda: UserAPIKeyAuth(user_id="admin", user_role=LitellmUserRoles.PROXY_ADMIN),
+    )
+    return table
+
+
+@pytest.mark.parametrize(("op", "value", "predicate"), (("gt", 500, "gt"), ("lt", 0.5, "lt"), ("eq", 0, "equals")))
+def test_get_users_budget_filters_rows_and_total(
+    budget_user_table: _BudgetUserTable, op: str, value: float, predicate: str
+) -> None:
+    response: Final = client.get("/user/list", params={"role": "internal_user", "budget_op": op, "budget_value": value})
+    assert response.status_code == 200, response.text
+    expected: Final = {"user_role": "internal_user", "max_budget": {predicate: value}}
+    rows: Final = budget_user_table.find_many.await_args
+    assert rows is not None and rows.kwargs["where"] == expected
+    budget_user_table.count.assert_awaited_once_with(where=expected)
+
+
+@pytest.mark.parametrize(
+    "query",
+    (
+        "budget_op=gt",
+        "budget_value=0",
+        "budget_op=bad&budget_value=1",
+        "budget_op=eq&budget_value=-1",
+        "budget_op=lt&budget_value=inf",
+        "budget_op=gt&budget_value=NaN",
+    ),
+)
+def test_get_users_rejects_invalid_budget_filter(budget_user_table: _BudgetUserTable, query: str) -> None:
+    response: Final = client.get(f"/user/list?{query}")
+    assert response.status_code in (400, 422)
+    budget_user_table.find_many.assert_not_awaited()
+    budget_user_table.count.assert_not_awaited()
+
+
 def test_get_users_search_matches_user_id_email_or_alias(mocker):
     """
     `search` ORs a case-insensitive contains match over user_id, user_email, and user_alias on both the rows

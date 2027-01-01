@@ -33,6 +33,8 @@ async def sorted_user_ids(
     sso_user_ids: str | None,
     organization_ids: str | None,
     search: str | None,
+    budget_op: Literal["gt", "lt", "eq"] | None = None,
+    budget_value: float | None = None,
 ) -> Sequence[str]:
     ids: Final = _csv_values(user_ids)
     sso_ids: Final = _csv_values(sso_user_ids)
@@ -41,7 +43,7 @@ async def sorted_user_ids(
         "CASE WHEN u.metadata->'scim_active' = 'false'::jsonb THEN 1 ELSE 0 END"
         if sort_by == "status"
         else '(SELECT COUNT(*) FROM "LiteLLM_VerificationToken" k '
-        "WHERE k.user_id = u.user_id AND k.team_id IS DISTINCT FROM $11::text)"
+        "WHERE k.user_id = u.user_id AND k.team_id IS DISTINCT FROM $13::text)"
     )
     direction: Final = "DESC" if descending else "ASC"
     sql: Final = f"""
@@ -60,6 +62,10 @@ async def sorted_user_ids(
           AND ($8::text IS NULL OR u.user_id ILIKE '%' || $8 || '%'
                OR u.user_email ILIKE '%' || $8 || '%'
                OR u.user_alias ILIKE '%' || $8 || '%')
+          AND ($11::text IS NULL
+               OR ($11 = 'gt' AND u.max_budget > $12::double precision)
+               OR ($11 = 'lt' AND u.max_budget < $12::double precision)
+               OR ($11 = 'eq' AND u.max_budget = $12::double precision))
         ORDER BY {expression} {direction}, u.user_id ASC
         LIMIT $9 OFFSET $10
     """
@@ -77,6 +83,8 @@ async def sorted_user_ids(
             search or None,
             take,
             skip,
+            budget_op,
+            budget_value,
             *((UI_SESSION_TOKEN_TEAM_ID,) if sort_by == "key_count" else ()),
         )
     )
