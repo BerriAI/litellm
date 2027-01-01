@@ -1,11 +1,13 @@
 import asyncio
 import sys
 from collections.abc import Callable, Mapping
+from contextlib import AbstractAsyncContextManager, nullcontext
 from contextvars import ContextVar
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Any, Final, Literal, NoReturn, TypeAlias
+from weakref import WeakValueDictionary
 
 from pydantic import BaseModel, TypeAdapter
 from typing_extensions import TypedDict
@@ -14,6 +16,7 @@ import litellm
 from litellm import DualCache, EmbeddingResponse, ModelResponse, TextCompletionResponse
 from litellm._internal_context import with_service_target
 from litellm._logging import verbose_proxy_logger
+from litellm.caching.evicted_client_closer import running_loop_token
 from litellm.constants import REALTIME_SESSION_SLOT_RELEASED_KEY, USAGE_ONLY_SETTLEMENT_KEY
 from litellm.exceptions import RateLimitType
 from litellm.integrations.custom_logger import CustomLogger
@@ -89,6 +92,7 @@ def _response_total_tokens(kwargs: Mapping[str, object], response_obj: object) -
 
 _CONNECTION_SCOPED_CALL_TYPES: Final = frozenset({CallTypes.aresponses_websocket.value})
 _CACHED_REQUEST_COUNT: Final = TypeAdapter(object)
+_CACHED_COUNTER: Final[TypeAdapter[Mapping[str, int] | None]] = TypeAdapter(Mapping[str, int] | None)
 
 
 def _is_websocket_passthrough_row(kwargs: Mapping[str, object]) -> bool:
@@ -136,9 +140,30 @@ class _RateLimitScope:
 
 
 @dataclass(frozen=True, slots=True)
+class _SettledCounter:
+    key: str
+    uncounted_rpm: int
+
+
+@dataclass(frozen=True, slots=True)
 class _KeyModelLimits:
     tpm_limit: int | None
     rpm_limit: int | None
+
+
+def _settled(
+    current: Mapping[str, int] | None, uncounted_requests: int, uncounted_rpm: int, released: int, total_tokens: int
+) -> Mapping[str, int]:
+    counted: Final = current or {
+        "current_requests": uncounted_requests,
+        "current_tpm": 0,
+        "current_rpm": uncounted_rpm,
+    }
+    return {
+        "current_requests": max(counted["current_requests"] - released, 0),
+        "current_tpm": counted["current_tpm"] + total_tokens,
+        "current_rpm": counted["current_rpm"],
+    }
 
 
 def _limit_or_unlimited(limit: int | None) -> int:
@@ -215,6 +240,25 @@ class _PROXY_MaxParallelRequestsHandler(CustomLogger):
     def __init__(self, internal_usage_cache: InternalUsageCache, *, clock: Callable[[], datetime] = datetime.now):
         self.internal_usage_cache = internal_usage_cache
         self._clock: Final = clock
+        self._key_locks: Final = WeakValueDictionary[tuple[int | None, str], asyncio.Lock]()
+
+    def _settling(self, api_key: str | None) -> AbstractAsyncContextManager[None]:
+        """Settle one key's counters one at a time in this process, so a socket's turn callback and its close never
+        overwrite each other's write. Per event loop, since an asyncio lock cannot wake a waiter on another loop."""
+        if api_key is None:
+            return nullcontext()
+        slot: Final = (running_loop_token(), api_key)
+        held: Final = self._key_locks.get(slot)
+        if held is not None:
+            return held
+        lock: Final = asyncio.Lock()
+        self._key_locks[slot] = lock
+        return lock
+
+    async def _counter(self, key: str, litellm_parent_otel_span: Span | None) -> Mapping[str, int] | None:
+        return _CACHED_COUNTER.validate_python(
+            await self.internal_usage_cache.async_get_cache(key=key, litellm_parent_otel_span=litellm_parent_otel_span)
+        )
 
     def print_verbose(self, print_statement: object) -> None:
         try:
@@ -674,36 +718,6 @@ class _PROXY_MaxParallelRequestsHandler(CustomLogger):
                 response_obj,
             )
 
-            # ------------
-            # Update usage - API Key
-            # ------------
-
-            values_to_update_in_cache: Final[list[tuple[str, object]]] = []
-
-            if user_api_key is not None:
-                request_count_api_key = f"{user_api_key}::{precise_minute}::request_count"
-
-                current: dict[str, int] = await self.internal_usage_cache.async_get_cache(
-                    key=request_count_api_key,
-                    litellm_parent_otel_span=litellm_parent_otel_span,
-                ) or {
-                    "current_requests": uncounted_minute_requests,
-                    "current_tpm": 0,
-                    "current_rpm": 0,
-                }
-
-                new_val = {
-                    "current_requests": max(current["current_requests"] - released, 0),
-                    "current_tpm": current["current_tpm"] + total_tokens,
-                    "current_rpm": current["current_rpm"],
-                }
-
-                self.print_verbose(f"updated_value in success call: {new_val}, precise_minute: {precise_minute}")
-                values_to_update_in_cache.append((request_count_api_key, new_val))
-
-            # ------------
-            # Update usage - model group + API Key
-            # ------------
             routed_model_group: Final = key_metadata.get("model_group")
             model_group: Final = get_model_group_from_litellm_kwargs(kwargs) or (
                 routed_model_group if isinstance(routed_model_group, str) else None
@@ -714,7 +728,7 @@ class _PROXY_MaxParallelRequestsHandler(CustomLogger):
             _success_rpm_limit: Final = (
                 get_key_model_rpm_limit(user_api_key_dict, model_name=model_group) if model_group is not None else None
             )
-            if (
+            counts_model_group: Final = (
                 user_api_key is not None
                 and model_group is not None
                 and (
@@ -724,104 +738,55 @@ class _PROXY_MaxParallelRequestsHandler(CustomLogger):
                     or _success_tpm_limit is not None
                     or _success_rpm_limit is not None
                 )
-            ):
-                request_count_api_key = f"{user_api_key}::{model_group}::{precise_minute}::request_count"
-
-                current = await self.internal_usage_cache.async_get_cache(
-                    key=request_count_api_key,
-                    litellm_parent_otel_span=litellm_parent_otel_span,
-                ) or {
-                    "current_requests": uncounted_minute_requests,
-                    "current_tpm": 0,
-                    "current_rpm": 0,
-                }
-
-                new_val = {
-                    "current_requests": max(current["current_requests"] - released, 0),
-                    "current_tpm": current["current_tpm"] + total_tokens,
-                    "current_rpm": current["current_rpm"],
-                }
-
-                self.print_verbose(f"updated_value in success call: {new_val}, precise_minute: {precise_minute}")
-                values_to_update_in_cache.append((request_count_api_key, new_val))
-
-            # ------------
-            # Update usage - User
-            # ------------
-            if user_api_key_user_id is not None:
-                request_count_api_key = f"{user_api_key_user_id}::{precise_minute}::request_count"
-
-                current = await self.internal_usage_cache.async_get_cache(
-                    key=request_count_api_key,
-                    litellm_parent_otel_span=litellm_parent_otel_span,
-                ) or {
-                    "current_requests": uncounted_minute_requests,
-                    "current_tpm": 0,
-                    "current_rpm": uncounted_minute_requests,
-                }
-
-                new_val = {
-                    "current_requests": max(current["current_requests"] - released, 0),
-                    "current_tpm": current["current_tpm"] + total_tokens,
-                    "current_rpm": current["current_rpm"],
-                }
-
-                self.print_verbose(f"updated_value in success call: {new_val}, precise_minute: {precise_minute}")
-                values_to_update_in_cache.append((request_count_api_key, new_val))
-
-            # ------------
-            # Update usage - Team
-            # ------------
-            if user_api_key_team_id is not None:
-                request_count_api_key = f"{user_api_key_team_id}::{precise_minute}::request_count"
-
-                current = await self.internal_usage_cache.async_get_cache(
-                    key=request_count_api_key,
-                    litellm_parent_otel_span=litellm_parent_otel_span,
-                ) or {
-                    "current_requests": uncounted_minute_requests,
-                    "current_tpm": 0,
-                    "current_rpm": uncounted_minute_requests,
-                }
-
-                new_val = {
-                    "current_requests": max(current["current_requests"] - released, 0),
-                    "current_tpm": current["current_tpm"] + total_tokens,
-                    "current_rpm": current["current_rpm"],
-                }
-
-                self.print_verbose(f"updated_value in success call: {new_val}, precise_minute: {precise_minute}")
-                values_to_update_in_cache.append((request_count_api_key, new_val))
-
-            # ------------
-            # Update usage - End User
-            # ------------
-            if user_api_key_end_user_id is not None:
-                request_count_api_key = f"{user_api_key_end_user_id}::{precise_minute}::request_count"
-
-                current = await self.internal_usage_cache.async_get_cache(
-                    key=request_count_api_key,
-                    litellm_parent_otel_span=litellm_parent_otel_span,
-                ) or {
-                    "current_requests": uncounted_minute_requests,
-                    "current_tpm": 0,
-                    "current_rpm": uncounted_minute_requests,
-                }
-
-                new_val = {
-                    "current_requests": max(current["current_requests"] - released, 0),
-                    "current_tpm": current["current_tpm"] + total_tokens,
-                    "current_rpm": current["current_rpm"],
-                }
-
-                self.print_verbose(f"updated_value in success call: {new_val}, precise_minute: {precise_minute}")
-                values_to_update_in_cache.append((request_count_api_key, new_val))
-
-            await self.internal_usage_cache.async_batch_set_cache(
-                cache_list=values_to_update_in_cache,
-                ttl=60,
-                litellm_parent_otel_span=litellm_parent_otel_span,
             )
+            counters: Final = tuple(
+                counter
+                for counter in (
+                    _SettledCounter(f"{user_api_key}::{precise_minute}::request_count", uncounted_rpm=0)
+                    if user_api_key is not None
+                    else None,
+                    _SettledCounter(f"{user_api_key}::{model_group}::{precise_minute}::request_count", uncounted_rpm=0)
+                    if counts_model_group
+                    else None,
+                    _SettledCounter(
+                        f"{user_api_key_user_id}::{precise_minute}::request_count", uncounted_minute_requests
+                    )
+                    if user_api_key_user_id is not None
+                    else None,
+                    _SettledCounter(
+                        f"{user_api_key_team_id}::{precise_minute}::request_count", uncounted_minute_requests
+                    )
+                    if user_api_key_team_id is not None
+                    else None,
+                    _SettledCounter(
+                        f"{user_api_key_end_user_id}::{precise_minute}::request_count", uncounted_minute_requests
+                    )
+                    if user_api_key_end_user_id is not None
+                    else None,
+                )
+                if counter is not None
+            )
+
+            async with self._settling(user_api_key):
+                currents: Final = await asyncio.gather(
+                    *(self._counter(counter.key, litellm_parent_otel_span) for counter in counters)
+                )
+                values_to_update_in_cache: Final[list[tuple[str, object]]] = [
+                    (
+                        counter.key,
+                        _settled(current, uncounted_minute_requests, counter.uncounted_rpm, released, total_tokens),
+                    )
+                    for counter, current in zip(counters, currents, strict=True)
+                ]
+                self.print_verbose(
+                    f"updated_value in success call: {[value for _, value in values_to_update_in_cache]}, "
+                    f"precise_minute: {precise_minute}"
+                )
+                await self.internal_usage_cache.async_batch_set_cache(
+                    cache_list=values_to_update_in_cache,
+                    ttl=60,
+                    litellm_parent_otel_span=litellm_parent_otel_span,
+                )
         except Exception as e:
             self.print_verbose(e)
 
@@ -874,30 +839,23 @@ class _PROXY_MaxParallelRequestsHandler(CustomLogger):
                 # ------------
                 # Update usage
                 # ------------
-                current: Final = await self.internal_usage_cache.async_get_cache(
-                    key=request_count_api_key,
-                    litellm_parent_otel_span=litellm_parent_otel_span,
-                ) or {
-                    "current_requests": _request_count_for_an_uncounted_minute(
-                        kwargs  # pyright: ignore[reportUnknownArgumentType]  # legacy callback kwargs are untyped
-                    ),
-                    "current_tpm": 0,
-                    "current_rpm": 0,
-                }
-
-                new_val: Final = {
-                    "current_requests": max(current["current_requests"] - released, 0),
-                    "current_tpm": current["current_tpm"],
-                    "current_rpm": current["current_rpm"],
-                }
-
-                self.print_verbose(f"updated_value in failure call: {new_val}")
-                await self.internal_usage_cache.async_set_cache(
-                    request_count_api_key,
-                    new_val,
-                    ttl=60,
-                    litellm_parent_otel_span=litellm_parent_otel_span,
-                )  # save in cache for up to 1 min.
+                async with self._settling(user_api_key):
+                    new_val: Final = _settled(
+                        await self._counter(request_count_api_key, litellm_parent_otel_span),
+                        _request_count_for_an_uncounted_minute(
+                            kwargs  # pyright: ignore[reportUnknownArgumentType]  # legacy callback kwargs are untyped
+                        ),
+                        0,
+                        released,
+                        0,
+                    )
+                    self.print_verbose(f"updated_value in failure call: {new_val}")
+                    await self.internal_usage_cache.async_set_cache(
+                        request_count_api_key,
+                        new_val,
+                        ttl=60,
+                        litellm_parent_otel_span=litellm_parent_otel_span,
+                    )
         except Exception as e:
             verbose_proxy_logger.exception("Inside Parallel Request Limiter: An exception occurred - %s", e)
 

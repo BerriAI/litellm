@@ -2,9 +2,10 @@
 Unit Tests for the max parallel request limiter v1 for the proxy
 """
 
+import asyncio
 import contextlib
 import itertools
-from collections.abc import Callable, Iterator, Mapping
+from collections.abc import Awaitable, Callable, Iterator, Mapping
 from datetime import datetime
 from typing import Final
 
@@ -539,6 +540,163 @@ async def test_websocket_turn_callbacks_keep_the_sockets_slot_until_the_disconne
     await handler.async_release_max_parallel_requests_on_disconnect(UserAPIKeyAuth(api_key=api_key))
     after_disconnect = await handler.internal_usage_cache.async_get_cache(key=bucket, litellm_parent_otel_span=None)
     assert after_disconnect["current_requests"] == 0, after_disconnect
+
+
+class _RedisPacedUsageCache(InternalUsageCache):
+    """Lets other tasks run between a counter's read and its write, as the Redis round trips of a real proxy do."""
+
+    async def async_get_cache(
+        self, key: str, litellm_parent_otel_span: None, local_only: bool = False, **kwargs: object
+    ) -> object:
+        value: Final = await super().async_get_cache(key, litellm_parent_otel_span, local_only, **kwargs)
+        await asyncio.sleep(0)
+        return value
+
+    async def async_batch_set_cache(
+        self,
+        cache_list: list[tuple[str, object]],
+        litellm_parent_otel_span: None,
+        local_only: bool = False,
+        **kwargs: object,
+    ) -> None:
+        await asyncio.sleep(0)
+        await super().async_batch_set_cache(cache_list, litellm_parent_otel_span, local_only, **kwargs)
+
+    async def async_set_cache(
+        self, key: str, value: object, litellm_parent_otel_span: None, local_only: bool = False, **kwargs: object
+    ) -> None:
+        await asyncio.sleep(0)
+        await super().async_set_cache(key, value, litellm_parent_otel_span, local_only, **kwargs)
+
+
+_CONCURRENT_KEY: Final = hash_token("sk-concurrent-settlements")
+_Settlement = Callable[[PROXY_MaxParallelRequestsHandler], Awaitable[None]]
+
+
+def _socket_turn_logged(handler: PROXY_MaxParallelRequestsHandler) -> Awaitable[None]:
+    return handler.async_log_success_event(
+        kwargs={
+            "call_type": CallTypes.aresponses_websocket.value,
+            "litellm_params": {"metadata": {"user_api_key": _CONCURRENT_KEY}},
+        },
+        response_obj=_socket_turn_events(input_tokens=590, output_tokens=10),
+        start_time=FROZEN_INSTANT,
+        end_time=FROZEN_INSTANT,
+    )
+
+
+def _socket_closed(handler: PROXY_MaxParallelRequestsHandler) -> Awaitable[None]:
+    return handler.async_release_max_parallel_requests_on_disconnect(UserAPIKeyAuth(api_key=_CONCURRENT_KEY))
+
+
+def _request_succeeded(handler: PROXY_MaxParallelRequestsHandler) -> Awaitable[None]:
+    return handler.async_log_success_event(
+        kwargs={
+            "call_type": CallTypes.acompletion.value,
+            "litellm_params": {"metadata": {"user_api_key": _CONCURRENT_KEY}},
+        },
+        response_obj=ModelResponse(usage=Usage(prompt_tokens=290, completion_tokens=10, total_tokens=300)),
+        start_time=FROZEN_INSTANT,
+        end_time=FROZEN_INSTANT,
+    )
+
+
+def _request_failed(handler: PROXY_MaxParallelRequestsHandler) -> Awaitable[None]:
+    return handler.async_log_failure_event(
+        kwargs={
+            "call_type": CallTypes.acompletion.value,
+            "litellm_params": {"metadata": {"user_api_key": _CONCURRENT_KEY}},
+            "exception": RuntimeError("provider returned 500"),
+        },
+        response_obj=None,
+        start_time=FROZEN_INSTANT,
+        end_time=FROZEN_INSTANT,
+    )
+
+
+@pytest.mark.parametrize(
+    "settlements, held_slots, expected",
+    [
+        (
+            (_socket_turn_logged, _socket_closed),
+            1,
+            {"current_requests": 0, "current_tpm": 600, "current_rpm": 2},
+        ),
+        (
+            (_request_succeeded, _request_succeeded),
+            2,
+            {"current_requests": 0, "current_tpm": 600, "current_rpm": 2},
+        ),
+        (
+            (_request_failed, _request_succeeded),
+            2,
+            {"current_requests": 0, "current_tpm": 300, "current_rpm": 2},
+        ),
+    ],
+    ids=["socket-turn-logged-as-the-socket-closes", "two-requests-finish-at-once", "one-fails-as-another-succeeds"],
+)
+@pytest.mark.asyncio
+async def test_settlements_of_one_counter_that_run_at_once_all_land(
+    settlements: tuple[_Settlement, ...], held_slots: int, expected: Mapping[str, int]
+):
+    handler: Final = PROXY_MaxParallelRequestsHandler(
+        internal_usage_cache=_RedisPacedUsageCache(DualCache()), clock=_frozen_clock
+    )
+    bucket: Final = f"{_CONCURRENT_KEY}::{FROZEN_INSTANT.strftime('%Y-%m-%d-%H-%M')}::request_count"
+    await handler.internal_usage_cache.async_set_cache(
+        key=bucket,
+        value={"current_requests": held_slots, "current_tpm": 0, "current_rpm": 2},
+        litellm_parent_otel_span=None,
+    )
+
+    _ = await asyncio.gather(*(settle(handler) for settle in settlements))
+
+    assert await handler.internal_usage_cache.async_get_cache(key=bucket, litellm_parent_otel_span=None) == expected
+
+
+class _FirstWriteHeldUsageCache(InternalUsageCache):
+    """Holds the first counter write until the test lets it land, so that settlement stays mid-write."""
+
+    def __init__(self, dual_cache: DualCache, first_write_allowed: asyncio.Event) -> None:
+        super().__init__(dual_cache)
+        self.first_write_started: Final = asyncio.Event()
+        self._first_write_allowed: Final = first_write_allowed
+
+    async def async_batch_set_cache(
+        self,
+        cache_list: list[tuple[str, object]],
+        litellm_parent_otel_span: None,
+        local_only: bool = False,
+        **kwargs: object,
+    ) -> None:
+        if not self.first_write_started.is_set():
+            self.first_write_started.set()
+            await self._first_write_allowed.wait()
+        await super().async_batch_set_cache(cache_list, litellm_parent_otel_span, local_only, **kwargs)
+
+
+@pytest.mark.asyncio
+async def test_a_settlement_on_another_event_loop_is_not_held_behind_this_loops_settlement_of_the_same_key():
+    first_write_allowed: Final = asyncio.Event()
+    cache: Final = _FirstWriteHeldUsageCache(DualCache(), first_write_allowed)
+    handler: Final = PROXY_MaxParallelRequestsHandler(internal_usage_cache=cache, clock=_frozen_clock)
+    held_mid_write: Final = asyncio.create_task(_request_succeeded(handler))
+    await cache.first_write_started.wait()
+
+    def settle_on_another_loop() -> None:
+        asyncio.run(asyncio.wait_for(_request_succeeded(handler), timeout=5))
+
+    try:
+        await asyncio.to_thread(settle_on_another_loop)
+        settled_on_the_other_loop: Final = await cache.async_get_cache(
+            key=f"{_CONCURRENT_KEY}::{FROZEN_INSTANT.strftime('%Y-%m-%d-%H-%M')}::request_count",
+            litellm_parent_otel_span=None,
+        )
+    finally:
+        first_write_allowed.set()
+        await held_mid_write
+
+    assert settled_on_the_other_loop == {"current_requests": 0, "current_tpm": 300, "current_rpm": 0}
 
 
 @pytest.mark.asyncio
