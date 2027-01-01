@@ -61,7 +61,8 @@ describe("useCloudZeroSettings", () => {
   });
 
   it("returns null when neither the key nor the connection id is set", async () => {
-    respond(200, { api_key_masked: null, connection_id: null, timezone: null, status: null });
+    const unconfigured = { api_key_masked: null, connection_id: null, timezone: null, status: null };
+    respond(200, unconfigured);
     const { result } = render();
 
     await waitFor(() => expect(result.current.data).toBeNull());

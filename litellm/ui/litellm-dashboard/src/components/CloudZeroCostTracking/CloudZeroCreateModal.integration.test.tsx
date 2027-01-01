@@ -2,6 +2,7 @@ import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { fireEvent, render, screen } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { ApiError } from "@/lib/http/client";
+import type { components } from "@/lib/http/schema";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
 import CloudZeroCreateModal from "./CloudZeroCreateModal";
@@ -28,9 +29,9 @@ const renderModal = ({ onOk = vi.fn(), onCancel = vi.fn() } = {}) => {
   );
 };
 
-const submittedPayload = (): Record<string, unknown> => {
+const submittedPayload = (): components["schemas"]["CloudZeroInitRequest"] => {
   expect(mutateAsync).toHaveBeenCalledTimes(1);
-  return mutateAsync.mock.calls[0][0] as Record<string, unknown>;
+  return mutateAsync.mock.calls[0][0] as components["schemas"]["CloudZeroInitRequest"];
 };
 
 describe("CloudZeroCreateModal submit payload", () => {
@@ -152,5 +153,16 @@ describe("CloudZeroCreateModal submit payload", () => {
 
     expect(onCancel).toHaveBeenCalledTimes(1);
     expect(screen.getByLabelText("Connection ID")).toHaveValue("");
+  });
+
+  it.each(["Cancel", "Close", "Create"])("does not show a new error while %s is being pressed", async (name) => {
+    const user = userEvent.setup();
+    renderModal();
+    await user.click(screen.getByLabelText("CloudZero API Key"));
+
+    await user.pointer({ keys: "[MouseLeft>]", target: screen.getByRole("button", { name }) });
+
+    expect(screen.getByLabelText("CloudZero API Key")).toHaveFocus();
+    expect(screen.queryByRole("alert")).not.toBeInTheDocument();
   });
 });

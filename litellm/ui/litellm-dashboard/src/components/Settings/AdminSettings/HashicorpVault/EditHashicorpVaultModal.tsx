@@ -58,7 +58,7 @@ const FIELD_GROUPS: VaultFieldGroup[] = [
   },
 ];
 
-const vaultSchema = z.object({
+const vaultFields = {
   vault_addr: z
     .string()
     .min(1, { error: () => i18n.t("adminPanel.hashicorpVault.editModal.errors.vaultAddrRequired") })
@@ -75,7 +75,9 @@ const vaultSchema = z.object({
   client_cert: z.string(),
   client_key: z.string(),
   vault_cert_role: z.string(),
-});
+};
+
+const vaultSchema = z.object(vaultFields);
 
 type VaultFormValues = z.infer<typeof vaultSchema>;
 
@@ -132,7 +134,8 @@ const EditHashicorpVaultModal: React.FC<EditHashicorpVaultModalProps> = ({ isVis
     try {
       await mutateAsync(config);
       toast.success(t("adminPanel.hashicorpVault.toasts.updated"));
-      form.reset({ ...formValues, vault_token: "", approle_secret_id: "", client_key: "" });
+      const savedValues = { ...formValues, vault_token: "", approle_secret_id: "", client_key: "" };
+      form.reset(savedValues);
       onSuccess();
     } catch (error) {
       applyServerErrors(error, form, {
@@ -183,6 +186,7 @@ const EditHashicorpVaultModal: React.FC<EditHashicorpVaultModalProps> = ({ isVis
         if (!open) onCancel();
       }}
       onReset={resetForm}
+      keepFocusOnButtonPress
       isSubmitting={isSubmitting}
       title={t("adminPanel.hashicorpVault.editModal.title")}
       contentClassName="max-h-[calc(100dvh-2rem)] overflow-y-auto sm:max-w-[700px]"

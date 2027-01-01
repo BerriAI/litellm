@@ -1,4 +1,4 @@
-import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import { useMutation, useQuery, useQueryClient, type UseQueryOptions } from "@tanstack/react-query";
 
 import { apiClient } from "@/components/networking";
 import type { components } from "@/lib/http/schema";
@@ -17,13 +17,14 @@ const getCloudZeroSettings = async (accessToken: string): Promise<CloudZeroSetti
 };
 
 export const useCloudZeroSettings = (accessToken: string) => {
-  return useQuery<CloudZeroSettingsView | null>({
+  const options: UseQueryOptions<CloudZeroSettingsView | null> = {
     queryKey: cloudZeroSettingsKeys.list({}),
     queryFn: async () => await getCloudZeroSettings(accessToken),
     enabled: !!accessToken,
     staleTime: 60 * 60 * 1000, // 1 hour - data rarely changes
     gcTime: 60 * 60 * 1000, // 1 hour - keep in cache for 1 hour
-  });
+  };
+  return useQuery(options);
 };
 
 export const useCloudZeroUpdateSettings = (accessToken: string) => {

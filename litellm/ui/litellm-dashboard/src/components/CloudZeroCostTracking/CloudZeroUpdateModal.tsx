@@ -74,6 +74,7 @@ export default function CloudZeroUpdateModal({ open, onOk, onCancel, settings }:
         if (!nextOpen) onCancel();
       }}
       onReset={resetForm}
+      keepFocusOnButtonPress
       isSubmitting={isSubmitting}
       title={t("loggingAndAlerts.cloudZero.updateModal.title")}
       contentClassName="max-h-[calc(100dvh-2rem)] overflow-y-auto"

@@ -49,12 +49,13 @@ describe("useCloudZeroCreate", () => {
 
     await expect(result.current.mutateAsync(params)).resolves.toEqual(SAVED);
 
-    expect(request()).toMatchObject({
+    const expectedRequest = {
       url: "https://proxy.example.com/cloudzero/init",
       method: "POST",
       headers: AUTH,
       body: params,
-    });
+    };
+    expect(request()).toMatchObject(expectedRequest);
     expect(queryClient.getQueryState(cloudZeroSettingsKeys.list({}))?.isInvalidated).toBe(true);
   });
 

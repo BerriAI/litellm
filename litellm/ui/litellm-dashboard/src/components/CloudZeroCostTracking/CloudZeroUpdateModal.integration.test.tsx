@@ -2,6 +2,7 @@ import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { fireEvent, render, screen } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { ApiError } from "@/lib/http/client";
+import type { components } from "@/lib/http/schema";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
 import CloudZeroUpdateModal from "./CloudZeroUpdateModal";
@@ -36,9 +37,9 @@ const renderModal = (settings: CloudZeroSettings = STORED_SETTINGS, { onOk = vi.
   );
 };
 
-const submittedPayload = (): Record<string, unknown> => {
+const submittedPayload = (): components["schemas"]["CloudZeroSettingsUpdate"] => {
   expect(mutateAsync).toHaveBeenCalledTimes(1);
-  return mutateAsync.mock.calls[0][0] as Record<string, unknown>;
+  return mutateAsync.mock.calls[0][0] as components["schemas"]["CloudZeroSettingsUpdate"];
 };
 
 describe("CloudZeroUpdateModal submit payload", () => {

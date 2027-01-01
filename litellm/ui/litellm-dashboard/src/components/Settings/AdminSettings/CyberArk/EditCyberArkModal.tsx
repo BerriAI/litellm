@@ -51,7 +51,7 @@ const FIELD_GROUPS: CyberArkFieldGroup[] = [
   },
 ];
 
-const cyberArkSchema = z.object({
+const cyberArkFields = {
   cyberark_api_base: z
     .string()
     .min(1, { error: () => i18n.t("adminPanel.cyberArk.editModal.errors.apiBaseRequired") })
@@ -63,7 +63,9 @@ const cyberArkSchema = z.object({
   client_key: z.string(),
   ssl_verify: z.string(),
   refresh_interval: z.string(),
-});
+};
+
+const cyberArkSchema = z.object(cyberArkFields);
 
 type CyberArkFormValues = z.infer<typeof cyberArkSchema>;
 
@@ -166,6 +168,7 @@ const EditCyberArkModal: React.FC<EditCyberArkModalProps> = ({ isVisible, onCanc
         if (!open) onCancel();
       }}
       onReset={resetForm}
+      keepFocusOnButtonPress
       isSubmitting={isSubmitting}
       title={t("adminPanel.cyberArk.editModal.title")}
       contentClassName="max-h-[calc(100dvh-2rem)] overflow-y-auto sm:max-w-[700px]"
