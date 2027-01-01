@@ -626,6 +626,18 @@ def _is_rebuild_leftover(candidate: str, name: str) -> bool:
     return candidate[: suffix.start()] == name.encode()[:room].decode(errors="ignore")
 
 
+def is_a_leftover_the_build_drops(
+    table: str, index: str, indexes: tuple[RequestLogIndex, ...] = REQUEST_LOG_INDEXES
+) -> bool:
+    """Whether `index` on `table` is a copy an interrupted rebuild of one of `indexes` left on that index's own
+    table, which every `ensure_request_log_indexes` run drops. A size-capped index can be left for an operator
+    before the build reaches its copies, so those stay with setup."""
+    return any(
+        owned.table == table and owned.max_bytes is None and _is_rebuild_leftover(index, owned.name)
+        for owned in indexes
+    )
+
+
 def _rebuild_leftovers(
     connection: "psycopg.Connection[tuple[object, ...]]", schema: str, table: str, name: str
 ) -> tuple[str, ...]:
@@ -668,11 +680,6 @@ def _drop_rebuild_leftovers(
             logger.warning("Could not drop %s on %s, leaving it for the next index build: %s", leftover, table, exc)
 
 
-def _lock_timeout_is_set(connection: "psycopg.Connection[tuple[object, ...]]") -> bool:
-    row: Final = connection.execute("SELECT current_setting('lock_timeout') <> '0'").fetchone()
-    return row is not None and row[0] is True
-
-
 def _reindex_in_place(
     connection: "psycopg.Connection[tuple[object, ...]]", schema: str, table: str, name: str
 ) -> _InPlaceRebuild:
@@ -681,15 +688,8 @@ def _reindex_in_place(
 
     if connection.info.server_version < _FIRST_SERVER_VERSION_WITH_CONCURRENT_REINDEX:
         return "drop_and_rebuild"
-    if _rebuild_leftovers(connection, schema, table, name) and _lock_timeout_is_set(connection):
-        logger.warning(
-            "Not rebuilding the invalid index %s on %s in place while an earlier rebuild's copy is still there, since "
-            "the lock timeout could stop this rebuild too and leave another copy. Leaving it for the next index build",
-            name,
-            table,
-        )
-        return "left_for_the_next_build"
     logger.info("Rebuilding the invalid index %s left by an interrupted build on %s in place", name, table)
+    connection.execute("SET lock_timeout = 0")
     try:
         connection.execute(sql.SQL("REINDEX INDEX CONCURRENTLY {}").format(sql.Identifier(schema, name)))
     except (psycopg.errors.ProgramLimitExceeded, psycopg.errors.DiskFull) as exc:
@@ -698,13 +698,7 @@ def _reindex_in_place(
         )
         return "drop_and_rebuild"
     except psycopg.Error as exc:
-        logger.warning(
-            "Could not rebuild the invalid index %s on %s in place, leaving it for the next index build: %s",
-            name,
-            table,
-            exc,
-        )
-        return "left_for_the_next_build"
+        logger.warning("The in-place rebuild of the invalid index %s on %s stopped: %s", name, table, exc)
     rebuilt: Final = _index_state(connection, schema, name)
     return "rebuilt" if rebuilt is not None and rebuilt.valid else "left_for_the_next_build"
 

@@ -403,8 +403,23 @@ def test_the_background_build_leaves_the_copy_of_an_operators_running_rebuild_al
     assert _index_validity(scratch_schema) == {CALL_ID_INDEX.name: True}
 
 
+def _wait_until_the_in_place_rebuild_has_waited_for(schema: str, seconds: float) -> None:
+    with psycopg.connect(_base_url(), autocommit=True) as conn:
+        for _ in range(800):
+            if conn.execute(
+                "SELECT 1 FROM pg_stat_activity WHERE query LIKE %s AND wait_event_type = 'Lock' "
+                "AND now() - query_start > make_interval(secs => %s)",
+                (f'REINDEX INDEX CONCURRENTLY "{schema}".%', seconds),
+            ).fetchone():
+                return
+            time.sleep(0.025)
+    pytest.fail(f"no in-place rebuild kept waiting for {seconds} s")
+
+
 @requires_db
-def test_a_lock_timeout_that_keeps_stopping_the_rebuild_never_leaves_a_second_copy(scratch_schema: str) -> None:
+def test_an_in_place_rebuild_beside_a_rebuild_copy_outwaits_a_lock_timeout_instead_of_leaving_another_copy(
+    scratch_schema: str,
+) -> None:
     with psycopg.connect(_base_url(), autocommit=True) as conn:
         conn.execute(f'CREATE TABLE "{scratch_schema}"."LiteLLM_SpendLogs" ({SPEND_LOGS_COLUMNS})')
     _leave_invalid_index(scratch_schema, "LiteLLM_SpendLogs", CALL_ID_INDEX.name, "litellm_call_id")
@@ -417,13 +432,63 @@ def test_a_lock_timeout_that_keeps_stopping_the_rebuild_never_leaves_a_second_co
         build: Final = pool.submit(
             ensure_request_log_indexes, url_with_a_lock_timeout, scratch_schema, (CALL_ID_INDEX,)
         )
-        _wait_until_a_leftover_drop_waits_for_a_lock(scratch_schema)
-        copies: Final = tuple(name for name in _index_validity(scratch_schema) if REBUILD_LEFTOVER_SUFFIX.search(name))
+        _wait_until_the_in_place_rebuild_has_waited_for(scratch_schema, 3)
         reader.rollback()
-        assert build.result(timeout=90) is False
-    assert copies == (f"{CALL_ID_INDEX.name}_ccnew",), "a rebuild the lock timeout can stop must not add a copy"
+        assert build.result(timeout=90) is True
+    assert _index_validity(scratch_schema) == {CALL_ID_INDEX.name: True}, (
+        "a rebuild the lock timeout stopped would leave another full-size copy"
+    )
 
-    assert ensure_request_log_indexes(url_with_a_lock_timeout, scratch_schema, (CALL_ID_INDEX,)) is True
+
+class _ReindexStoppedAfterTheSwapConnection(psycopg.Connection[tuple[object, ...]]):
+    """A REINDEX CONCURRENTLY that a lock timeout stops while it drops the old index, after the rebuilt one took over."""
+
+    @override
+    def execute(
+        self,
+        query: psycopg.abc.Query,
+        params: psycopg.abc.Params | None = None,
+        *,
+        prepare: bool | None = None,
+        binary: bool = False,
+    ) -> psycopg.Cursor[tuple[object, ...]]:
+        cursor: Final = super().execute(query, params, prepare=prepare, binary=binary)
+        text: Final = query.as_string(self) if isinstance(query, psycopg.sql.Composable) else str(query)
+        if text.startswith("REINDEX") and "CONCURRENTLY" in text:
+            raise psycopg.errors.LockNotAvailable("canceling statement due to lock timeout")
+        return cursor
+
+
+def _connect_with_a_rebuild_stopped_after_the_swap(database_url: str) -> psycopg.Connection[tuple[object, ...]]:
+    return _ReindexStoppedAfterTheSwapConnection.connect(database_url, autocommit=True)
+
+
+@requires_db
+def test_an_in_place_rebuild_stopped_after_the_rebuilt_index_took_over_counts_as_built(scratch_schema: str) -> None:
+    with psycopg.connect(_base_url(), autocommit=True) as conn:
+        conn.execute(f'CREATE TABLE "{scratch_schema}"."LiteLLM_SpendLogs" ({SPEND_LOGS_COLUMNS})')
+    _leave_invalid_index(scratch_schema, "LiteLLM_SpendLogs", CALL_ID_INDEX.name, "litellm_call_id")
+
+    assert (
+        ensure_request_log_indexes(
+            _base_url(), scratch_schema, (CALL_ID_INDEX,), connect=_connect_with_a_rebuild_stopped_after_the_swap
+        )
+        is True
+    )
+    assert _index_validity(scratch_schema) == {CALL_ID_INDEX.name: True}
+
+
+@requires_db
+def test_repair_leaves_a_rebuild_copy_of_a_request_log_index_to_the_background_build(scratch_schema: str) -> None:
+    _spend_logs_with_a_valid_call_id_index(scratch_schema)
+    _leave_invalid_reindex_leftover(scratch_schema, "LiteLLM_SpendLogs", CALL_ID_INDEX.name)
+
+    assert ProxyExtrasDBManager.repair_invalid_indexes() is True
+    assert _index_validity(scratch_schema) == {CALL_ID_INDEX.name: True, f"{CALL_ID_INDEX.name}_ccnew": False}, (
+        "startup must not wait on dropping a copy the background build drops"
+    )
+
+    assert ensure_request_log_indexes(_base_url(), scratch_schema, (CALL_ID_INDEX,)) is True
     assert _index_validity(scratch_schema) == {CALL_ID_INDEX.name: True}
 
 

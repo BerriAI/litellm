@@ -36,6 +36,7 @@ from litellm_proxy_extras.request_log_indexes import (
     REQUEST_LOG_INDEXES,
     ensure_request_log_indexes,
     filter_request_log_index_diff,
+    is_a_leftover_the_build_drops,
     request_log_index_locations,
 )
 
@@ -98,7 +99,9 @@ class _InvalidIndex:
 
     @property
     def left_to_the_request_log_index_build(self) -> bool:
-        return any(self.name == index.partition_index_name(self.table) for index in _SIZE_CAPPED_REQUEST_LOG_INDEXES)
+        return is_a_leftover_the_build_drops(self.table, self.name) or any(
+            self.name == index.partition_index_name(self.table) for index in _SIZE_CAPPED_REQUEST_LOG_INDEXES
+        )
 
 
 MAX_MIGRATE_DEPLOY_ATTEMPTS = 4
