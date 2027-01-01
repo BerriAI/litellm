@@ -318,6 +318,25 @@ describe("Fallbacks", () => {
     });
   });
 
+  it("saves an empty catch-all row when the catch-all row is deleted, so the config default stays off", async () => {
+    vi.mocked(networkingModule.getCallbacksCall).mockResolvedValue({
+      router_settings: { fallbacks: [{ "*": ["backup"] }, { "claude-3-opus": ["gpt-4"] }] },
+    });
+    const user = userEvent.setup();
+    renderWithQueryClient(<Fallbacks {...defaultProps} />);
+    await screen.findByText("backup");
+
+    await user.click(getFirstRowDeleteButton() as HTMLElement);
+    await user.click(await screen.findByRole("button", { name: /delete/i }));
+
+    await waitFor(() => {
+      expect(networkingModule.setCallbacksCall).toHaveBeenCalledWith(mockAccessToken, {
+        router_settings: { fallbacks: [{ "claude-3-opus": ["gpt-4"] }, { "*": [] }] },
+      });
+    });
+    expect(screen.queryByText("backup")).not.toBeInTheDocument();
+  });
+
   it("should close delete modal when cancel is clicked", async () => {
     const user = userEvent.setup();
     renderWithQueryClient(<Fallbacks {...defaultProps} />);

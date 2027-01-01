@@ -23370,6 +23370,37 @@ async def invitation_delete(
 
 
 #### CONFIG MANAGEMENT ####
+_DEFAULT_FALLBACKS_TURNED_OFF: Final[Mapping[str, JsonValue]] = MappingProxyType({"*": []})
+_STORED_SETTINGS: Final = TypeAdapter(dict[str, object])
+
+
+def _with_stored_default_fallbacks_opt_out(
+    router_settings_updates: Mapping[str, JsonValue], stored_router_settings: Mapping[str, object]
+) -> Mapping[str, JsonValue]:
+    """An empty ``"*"`` entry is how an admin turns ``default_fallbacks`` off, and the settings
+    read hides it, so a client that saves the list it read sends it back without the entry.
+    A saved list with no ``"*"`` entry keeps the stored one, so editing another row does not
+    turn the default back on."""
+    fallbacks: Final = router_settings_updates.get("fallbacks")
+    if (
+        not isinstance(fallbacks, list)
+        or any(isinstance(entry, dict) and "*" in entry for entry in fallbacks)
+        or _DEFAULT_FALLBACKS_TURNED_OFF not in (as_object_list(stored_router_settings.get("fallbacks")) or ())
+    ):
+        return router_settings_updates
+    return {**router_settings_updates, "fallbacks": [*fallbacks, dict(_DEFAULT_FALLBACKS_TURNED_OFF)]}
+
+
+def _without_turned_off_default_fallbacks(router_settings: Mapping[str, object]) -> Mapping[str, object]:
+    fallbacks: Final = as_object_list(router_settings.get("fallbacks"))
+    if fallbacks is None:
+        return router_settings
+    return {
+        **router_settings,
+        "fallbacks": [entry for entry in fallbacks if entry != _DEFAULT_FALLBACKS_TURNED_OFF],
+    }
+
+
 @router.post(
     "/config/update",
     openapi_extra=route_category(RouteCategory.DATAPLANE_LOCAL),
@@ -23564,7 +23595,12 @@ async def update_config(
         if isinstance(raw_router_settings, dict):
             existing = await _read_section("router_settings")
             before_router_settings: Final = copy.deepcopy(existing)
-            new_router_settings: Final = {**existing, **router_settings_updates}
+            new_router_settings: Final = {
+                **existing,
+                **_with_stored_default_fallbacks_opt_out(
+                    router_settings_updates, _STORED_SETTINGS.validate_python(existing)
+                ),
+            }
             await _upsert_section("router_settings", new_router_settings)
             asyncio.create_task(
                 create_config_audit_log(
@@ -24817,7 +24853,7 @@ async def get_config(
         if llm_router is None:
             _router_settings = {}
         else:
-            _router_settings = llm_router.settings().as_dict()
+            _router_settings = _without_turned_off_default_fallbacks(llm_router.settings().as_dict())
 
         return {
             "status": "success",
