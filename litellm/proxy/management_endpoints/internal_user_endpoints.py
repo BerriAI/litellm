@@ -563,6 +563,42 @@ def enforce_user_semantic_cache_admin(caller: UserAPIKeyAuth, requested: object,
     validate_semantic_cache_metadata(requested, stored)
 
 
+SCIM_EMAIL_EDITED_KEY: Final = "email_edited_outside_directory"
+
+
+def keep_stored_scim_marker(caller: object, requested: object, stored: object) -> object:
+    """The metadata a user write may save: sign-in trusts `scim_metadata` as proof the directory manages an
+    account, so only SCIM and proxy admins set it, and anyone else's write keeps the stored value"""
+    if attribute_or_none(caller, "user_role") == LitellmUserRoles.PROXY_ADMIN:
+        return requested
+    requested_mapping: Final = as_str_mapping(requested)
+    if requested is not None and not isinstance(requested_mapping, Mapping):
+        return requested
+    stored_mapping: Final = as_str_mapping(stored)
+    stored_marker: Final = stored_mapping.get("scim_metadata") if isinstance(stored_mapping, Mapping) else None
+    kept: Final = {
+        name: value
+        for name, value in (requested_mapping.items() if isinstance(requested_mapping, Mapping) else ())
+        if name != "scim_metadata"
+    }
+    if stored_marker is not None:
+        return {**kept, "scim_metadata": stored_marker}
+    return None if requested is None else kept
+
+
+def note_scim_email_edit(caller: object, metadata: object, stored_email: object, new_email: str | None) -> object:
+    """`metadata` for a write that sets `new_email`: a SCIM marker notes when someone other than a proxy admin changed
+    the email, since sign-in may match an account by email only while the directory or an admin set that email"""
+    saved: Final = as_str_mapping(metadata) or {}
+    marker: Final = as_str_mapping(saved.get("scim_metadata"))
+    if marker is None or not new_email or new_email.lower() == str(stored_email or "").lower():
+        return metadata
+    rest: Final = {name: value for name, value in marker.items() if name != SCIM_EMAIL_EDITED_KEY}
+    if attribute_or_none(caller, "user_role") == LitellmUserRoles.PROXY_ADMIN:
+        return {**saved, "scim_metadata": rest}
+    return {**saved, "scim_metadata": {**rest, SCIM_EMAIL_EDITED_KEY: True}}
+
+
 async def _license_blocks_new_user(license_check: LicenseCheck, prisma_client: "PrismaClient") -> bool:
     if license_check.user_seat_limit() is None:
         return False
@@ -708,6 +744,7 @@ async def new_user(
 
         data_json = data.json()
         data_json = _update_internal_new_user_params(data_json, data)
+        data_json["metadata"] = keep_stored_scim_marker(user_api_key_dict, data_json.get("metadata"), None)
         _validate_new_user_rollover(data_json, data.rollover_max_budget)
         allowed_ips: Final = GenerateKeyRequest.validate_allowed_ips(data_json.get("allowed_ips"))
         effective_allowed_ips: Final = (
@@ -1977,9 +2014,7 @@ async def _update_single_user_helper(
                     },
                 )
 
-    existing_metadata: Final = (
-        cast(dict, getattr(existing_user_row, "metadata", {}) or {}) if existing_user_row is not None else {}
-    )
+    existing_metadata: Final = as_str_mapping(attribute_or_none(existing_user_row, "metadata")) or {}
 
     if "metadata" in non_default_values:
         enforce_user_semantic_cache_admin(
@@ -1988,10 +2023,21 @@ async def _update_single_user_helper(
             attribute_or_none(existing_user_row, "metadata"),
         )
 
+    if "metadata" in non_default_values:
+        non_default_values["metadata"] = keep_stored_scim_marker(
+            user_api_key_dict, non_default_values["metadata"], attribute_or_none(existing_user_row, "metadata")
+        )
+
     non_default_values = prepare_metadata_fields(
         data=user_request,
         non_default_values=non_default_values,
-        existing_metadata=existing_metadata or {},
+        existing_metadata=dict(existing_metadata),
+    )
+    non_default_values["metadata"] = note_scim_email_edit(
+        user_api_key_dict,
+        non_default_values["metadata"],  # pyright: ignore[reportUnknownArgumentType]  # untyped helper result
+        attribute_or_none(existing_user_row, "user_email"),
+        user_request.user_email,
     )
 
     # Reject NaN/±inf spend before it can reach the DB / spend counter.

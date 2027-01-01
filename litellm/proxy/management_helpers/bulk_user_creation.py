@@ -50,6 +50,7 @@ from litellm.proxy.management_endpoints.internal_user_endpoints import (
     _update_internal_new_user_params,  # pyright: ignore[reportPrivateUsage, reportUnknownVariableType]  # /user/new defaults; result validated below
     check_if_default_team_set,
     enforce_user_semantic_cache_admin,
+    keep_stored_scim_marker,
 )
 from litellm.proxy.management_endpoints.key_management_endpoints import (  # noqa: F401  # legacy module exports
     _check_permissions_caller_permission,  # pyright: ignore[reportPrivateUsage,reportUnusedImport]  # backwards-compatible package export
@@ -375,7 +376,11 @@ async def _prepare_user(
 ) -> _PreparedUser | _RowFailure:
     try:
         dumped: Final = user.request.model_dump(exclude={"user_id"})
-        data: Final = {**dumped, "user_id": user.user_id}
+        data: Final = {
+            **dumped,
+            "user_id": user.user_id,
+            "metadata": keep_stored_scim_marker(caller, dumped.get("metadata"), None),
+        }
         data_json: Final = _JSON_OBJECT.validate_python(_update_internal_new_user_params(data, user.request))
         allowed_ips: Final = (
             resolve_key_allowed_ips(GenerateKeyRequest.validate_allowed_ips(data_json.get("allowed_ips")), caller)

@@ -274,10 +274,10 @@ class ResolveSubject(Protocol):
 
 
 class LookupUser(Protocol):
-    """Injected ``(user_id, user_email)`` lookup: the stored id of the existing litellm user the
-    claims name, ``None`` when the gateway knows no such user. Raises on a database outage."""
+    """Injected ``(user_id, user_email, email_verified claim)`` lookup: the stored id of the existing litellm
+    user the claims name, ``None`` when the gateway knows no such user. Raises on a database outage."""
 
-    def __call__(self, user_id: str, user_email: str | None, /) -> Awaitable[str | None]: ...
+    def __call__(self, user_id: str, user_email: str | None, email_verified: object, /) -> Awaitable[str | None]: ...
 
 
 class LookupTeams(Protocol):
@@ -288,17 +288,24 @@ class LookupTeams(Protocol):
 
 class GetUser(Protocol):
     def __call__(
-        self, *, user_id: str, user_email: str | None, sso_user_id: str
+        self, *, user_id: str, user_email: str | None, sso_user_id: str, scim_by_email: bool
     ) -> Awaitable[LiteLLM_UserTable | None]: ...
 
 
 def proxy_user_lookup(get_user: GetUser) -> LookupUser:
     """``LookupUser`` over the proxy's user table. The assertion's subject is matched as the
     local ``user_id`` and as the ``sso_user_id`` an SSO login linked, the way the JWT and SSO
-    login paths match it, so a linked account needs no email claim."""
+    login paths match it, so a linked account needs no email claim. An email the assertion says is
+    unverified does not reach a SCIM account linked to another identity."""
+    from litellm.proxy.auth.auth_checks import read_email_verified  # noqa: PLC0415  # circular import at module load
 
-    async def lookup_user(user_id: str, user_email: str | None) -> str | None:
-        user: Final = await get_user(user_id=user_id, user_email=user_email, sso_user_id=user_id)
+    async def lookup_user(user_id: str, user_email: str | None, email_verified: object) -> str | None:
+        user: Final = await get_user(
+            user_id=user_id,
+            user_email=user_email,
+            sso_user_id=user_id,
+            scim_by_email=read_email_verified(email_verified) is not False,
+        )
         return None if user is None else user.user_id
 
     return lookup_user
@@ -323,7 +330,7 @@ def subject_resolver(reader: ClaimReader, lookup_user: LookupUser, lookup_teams:
                 error="invalid_grant",
                 description="the assertion's subject email is missing or outside the allowed domain",
             )
-        user_id: Final = await lookup_user(claimed_user_id, user_email)
+        user_id: Final = await lookup_user(claimed_user_id, user_email, claims.get("email_verified"))
         if user_id is None:
             return None
         teams: Final = await lookup_teams(user_id)
