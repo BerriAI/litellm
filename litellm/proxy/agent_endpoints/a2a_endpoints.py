@@ -633,6 +633,7 @@ async def _handle_stream_message(
     request_data: dict[str, object] | None = None,
     proxy_logging_obj: ProxyLogging | None = None,
     served_version: A2AVersion = "0.3",
+    registered_agent_card: Mapping[str, object] | None = None,
 ) -> StreamingResponse:
     """Handle message/stream method via SDK functions.
 
@@ -705,6 +706,7 @@ async def _handle_stream_message(
                 proxy_server_request=proxy_server_request,
                 agent_extra_headers=agent_extra_headers,
                 agent_name=agent_name,
+                registered_agent_card=registered_agent_card,
             )
 
             if (
@@ -1139,6 +1141,7 @@ async def invoke_agent_a2a(
                 proxy_server_request=data.get("proxy_server_request"),
                 litellm_logging_obj=logging_obj,
                 agent_extra_headers=agent_extra_headers,
+                registered_agent_card=agent_card_params,
             )
 
             try:
@@ -1183,6 +1186,7 @@ async def invoke_agent_a2a(
                 request_data=guardrail_request_data_with_streaming(data, is_streaming=True),
                 proxy_logging_obj=proxy_logging_obj,
                 served_version=served_version,
+                registered_agent_card=agent_card_params,
             )
         elif method in {
             "tasks/get",
