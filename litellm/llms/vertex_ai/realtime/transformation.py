@@ -80,6 +80,10 @@ class VertexAIRealtimeConfig(GeminiRealtimeConfig):
         return ("vertex_ai", "gemini")
 
     @classmethod
+    def _checks_compression_token_counts(cls) -> bool:
+        return False
+
+    @classmethod
     def health_check_mode(cls, model: str) -> Literal["realtime"] | None:
         endpoints: Final = as_object_list(cls._model_cost_entry(model).get("supported_endpoints")) or ()
         return "realtime" if endpoints and _LIVE_ENDPOINTS.issuperset(endpoints) else None

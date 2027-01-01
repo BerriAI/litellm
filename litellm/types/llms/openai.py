@@ -2458,6 +2458,18 @@ class OpenAIRealtimeOutputVideoDelta(TypedDict):
     delta: ReadOnly[str]
 
 
+class LiteLLMRealtimeSessionGoAway(TypedDict):
+    type: ReadOnly[Literal["litellm.session.go_away"]]
+    event_id: ReadOnly[str]
+    time_left_ms: ReadOnly[int | None]
+
+
+class LiteLLMRealtimeFunctionCallCancelled(TypedDict):
+    type: ReadOnly[Literal["litellm.function_call.cancelled"]]
+    event_id: ReadOnly[str]
+    call_id: ReadOnly[str]
+
+
 class OpenAIRealtimeInputAudioBufferSpeechEvent(TypedDict):
     type: ReadOnly[Literal["input_audio_buffer.speech_started", "input_audio_buffer.speech_stopped"]]
     event_id: ReadOnly[str]
@@ -2620,6 +2632,8 @@ OpenAIRealtimeEvents = (
     | OpenAIRealtimeInputAudioBufferSpeechEvent
     | OpenAIRealtimeInputAudioBufferCleared
     | OpenAIRealtimeOutputVideoDelta
+    | LiteLLMRealtimeSessionGoAway
+    | LiteLLMRealtimeFunctionCallCancelled
     | OpenAIRealtimeInputAudioTranscriptionDelta
     | OpenAIRealtimeInputAudioTranscriptionCompleted
     | OpenAIRealtimeTranscriptionSessionCreated

@@ -3,8 +3,11 @@ This file contains the transformation logic for the Gemini realtime API.
 """
 
 import json
+import math
+import re
 from collections import OrderedDict
 from collections.abc import Mapping, Sequence
+from dataclasses import dataclass
 from itertools import chain
 from types import MappingProxyType
 from typing import Final, Literal, cast
@@ -16,9 +19,10 @@ import litellm
 from litellm import verbose_logger
 from litellm._uuid import uuid
 from litellm.constants import OPENAI_STOCK_REALTIME_VOICES
-from litellm.litellm_core_utils.core_helpers import as_str_mapping
+from litellm.cost.row_configs import with_row_configs
+from litellm.litellm_core_utils.core_helpers import as_object_list, as_str_mapping
 from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLoggingObj
-from litellm.litellm_core_utils.model_cost_table import published
+from litellm.litellm_core_utils.model_cost_table import AliasedCostEntry, published
 from litellm.litellm_core_utils.reasoning_effort_capability import declared_reasoning_efforts_for_map_key
 from litellm.litellm_core_utils.url_utils import join_api_base
 from litellm.llms.base_llm.realtime.transcription_protocol import RealtimeClientEventRefusedError, new_event_id
@@ -39,6 +43,8 @@ from litellm.types.llms.gemini import (
     BidiGenerateContentSetup,
 )
 from litellm.types.llms.openai import (
+    LiteLLMRealtimeFunctionCallCancelled,
+    LiteLLMRealtimeSessionGoAway,
     OpenAIRealtimeContentPartDone,
     OpenAIRealtimeDoneEvent,
     OpenAIRealtimeEvents,
@@ -225,6 +231,247 @@ def _translation_generation_config(value: object) -> _TranslationGenerationConfi
     return translation
 
 
+_COMPRESSION_SESSION_KEYS: Final = ("context_window_compression", "contextWindowCompression")
+_TRIGGER_TOKENS_KEYS: Final = ("trigger_tokens", "triggerTokens")
+_SLIDING_WINDOW_KEYS: Final = ("sliding_window", "slidingWindow")
+_TARGET_TOKENS_KEYS: Final = ("target_tokens", "targetTokens")
+_COMPRESSION_KEYS: Final = frozenset((*_TRIGGER_TOKENS_KEYS, *_SLIDING_WINDOW_KEYS))
+_TOKEN_COUNT: Final = re.compile(r"-?[0-9]+")
+_INT64_MIN: Final = -(2**63)
+_INT64_MAX: Final = 2**63 - 1
+_INT64_DIGITS: Final = len(str(_INT64_MAX))
+_DURATION_SECONDS: Final = re.compile(r"([0-9]+(?:\.[0-9]+)?)s")
+_LITELLM_EVENTS_KEY: Final = "litellm_events"
+_GO_AWAY_EVENT: Final = "litellm.session.go_away"
+_FUNCTION_CALL_CANCELLED_EVENT: Final = "litellm.function_call.cancelled"
+_LITELLM_EVENTS: Final = frozenset((_GO_AWAY_EVENT, _FUNCTION_CALL_CANCELLED_EVENT))
+
+
+class _SlidingWindow(TypedDict, total=False):
+    targetTokens: ReadOnly[int | float | str]
+
+
+class _ContextWindowCompression(TypedDict, total=False):
+    triggerTokens: ReadOnly[int | float | str]
+    slidingWindow: ReadOnly[_SlidingWindow]
+
+
+class _ContextWindowCompressionSetup(TypedDict, total=False):
+    contextWindowCompression: ReadOnly[_ContextWindowCompression]
+
+
+@dataclass(frozen=True, slots=True)
+class _CompressionLimits:
+    min_trigger: int
+    min_target: int
+    target_capped_at_trigger: bool
+    max_trigger: int = _INT64_MAX
+    default_trigger: int | None = None
+
+
+_AI_STUDIO_COMPRESSION_LIMITS: Final = _CompressionLimits(min_trigger=1, min_target=0, target_capped_at_trigger=True)
+_UNCHECKED_COMPRESSION_LIMITS: Final = _CompressionLimits(
+    min_trigger=_INT64_MIN, min_target=_INT64_MIN, target_capped_at_trigger=False
+)
+
+
+def _present_key(settings: Mapping[str, object], keys: tuple[str, str]) -> str | None:
+    return next((key for key in reversed(tuple(settings)) if key in keys), None)
+
+
+def _present_value(settings: Mapping[str, object], keys: tuple[str, str]) -> object:
+    key: Final = _present_key(settings, keys)
+    return None if key is None else settings[key]
+
+
+def _token_count(value: object, minimum: int, maximum: int) -> int | float | str | None:
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, (int, float)):
+        whole: Final = isinstance(value, int) or value.is_integer()
+        return value if whole and minimum <= value <= maximum else None
+    if not isinstance(value, str) or not _TOKEN_COUNT.fullmatch(value):
+        return None
+    in_range: Final = len(_significant_digits(value)) <= _INT64_DIGITS and minimum <= _token_number(value) <= maximum
+    return value if in_range else None
+
+
+def _significant_digits(count: str) -> str:
+    return count.lstrip("-").lstrip("0") or "0"
+
+
+def _cost_map_count(value: object) -> int | None:
+    return value if isinstance(value, int) and not isinstance(value, bool) else None
+
+
+def _requested_trigger(settings: Mapping[str, object], limits: _CompressionLimits) -> int | float | str | None:
+    return _token_count(_present_value(settings, _TRIGGER_TOKENS_KEYS), limits.min_trigger, limits.max_trigger)
+
+
+def _count_expectation(minimum: int, maximum: int) -> str:
+    if maximum < _INT64_MAX:
+        return f"a whole token count from {minimum} to {maximum}"
+    if minimum > _INT64_MIN:
+        return f"a whole token count of at least {minimum} that fits in 64 bits"
+    return "a whole token count that fits in 64 bits"
+
+
+def _token_number(count: float | str) -> int:
+    if not isinstance(count, str):
+        return int(count)
+    magnitude: Final = int(_significant_digits(count))
+    return -magnitude if count.startswith("-") else magnitude
+
+
+def _malformed_token_count(
+    path: str, settings: Mapping[str, object], keys: tuple[str, str], minimum: int, maximum: int
+) -> tuple[str, str] | None:
+    key: Final = _present_key(settings, keys)
+    if key is None or settings[key] is None or _token_count(settings[key], minimum, maximum) is not None:
+        return None
+    return f"{path}.{key}", _count_expectation(minimum, maximum)
+
+
+def _malformed_sliding_window(path: str, value: object, limits: _CompressionLimits) -> tuple[str, str] | None:
+    window: Final = as_str_mapping(value)
+    if window is None:
+        return path, "an object"
+    unknown_key: Final = next((key for key in window if key not in _TARGET_TOKENS_KEYS), None)
+    if unknown_key is not None:
+        return path, f"only target_tokens, not '{unknown_key}'"
+    return _malformed_token_count(path, window, _TARGET_TOKENS_KEYS, limits.min_target, _INT64_MAX)
+
+
+def _requested_target(settings: Mapping[str, object], limits: _CompressionLimits) -> int | float | str | None:
+    window: Final = as_str_mapping(_present_value(settings, _SLIDING_WINDOW_KEYS)) or {}
+    return _token_count(_present_value(window, _TARGET_TOKENS_KEYS), limits.min_target, _INT64_MAX)
+
+
+def _target_cap(trigger: float | str | None, limits: _CompressionLimits) -> int | None:
+    if not limits.target_capped_at_trigger:
+        return None
+    return limits.default_trigger if trigger is None else _token_number(trigger)
+
+
+def _kept_target(target: float | str | None, trigger: float | str | None, limits: _CompressionLimits) -> bool:
+    cap: Final = _target_cap(trigger, limits)
+    return target is not None and (cap is None or _token_number(target) <= cap)
+
+
+def _malformed_target(path: str, settings: Mapping[str, object], limits: _CompressionLimits) -> tuple[str, str] | None:
+    target: Final = _requested_target(settings, limits)
+    trigger: Final = _requested_trigger(settings, limits)
+    if target is None or _kept_target(target, trigger, limits):
+        return None
+    window_key: Final = _present_key(settings, _SLIDING_WINDOW_KEYS)
+    target_key: Final = _present_key(
+        as_str_mapping(_present_value(settings, _SLIDING_WINDOW_KEYS)) or {}, _TARGET_TOKENS_KEYS
+    )
+    expected: Final = (
+        "a count no larger than trigger_tokens"
+        if trigger is not None
+        else f"trigger_tokens beside it, or a count no larger than {limits.default_trigger}, this model's default"
+    )
+    return f"{path}.{window_key}.{target_key}", expected
+
+
+def _malformed_compression_param(path: str, value: object, limits: _CompressionLimits) -> tuple[str, str] | None:
+    settings: Final = as_str_mapping(value)
+    if settings is None:
+        return path, "an object"
+    unknown_key: Final = next((key for key in settings if key not in _COMPRESSION_KEYS), None)
+    if unknown_key is not None:
+        return path, f"only trigger_tokens and sliding_window, not '{unknown_key}'"
+    window_key: Final = _present_key(settings, _SLIDING_WINDOW_KEYS)
+    window_value: Final = None if window_key is None else settings[window_key]
+    return (
+        _malformed_token_count(path, settings, _TRIGGER_TOKENS_KEYS, limits.min_trigger, limits.max_trigger)
+        or (None if window_value is None else _malformed_sliding_window(f"{path}.{window_key}", window_value, limits))
+        or _malformed_target(path, settings, limits)
+    )
+
+
+def _context_window_compression_setup(
+    session: Mapping[str, object], limits: _CompressionLimits
+) -> _ContextWindowCompressionSetup:
+    settings: Final = as_str_mapping(_present_value(session, _COMPRESSION_SESSION_KEYS))
+    if settings is None:
+        empty: Final[_ContextWindowCompressionSetup] = {}
+        return empty
+    trigger: Final = _requested_trigger(settings, limits)
+    target: Final = _requested_target(settings, limits)
+    trigger_part: Final[_ContextWindowCompression] = {"triggerTokens": trigger} if trigger is not None else {}
+    window: Final[_SlidingWindow] = (
+        {"targetTokens": target} if target is not None and _kept_target(target, trigger, limits) else {}
+    )
+    setup: Final[_ContextWindowCompressionSetup] = {
+        "contextWindowCompression": {**trigger_part, "slidingWindow": window}
+    }
+    return setup
+
+
+def _requested_litellm_events(value: object) -> frozenset[str]:
+    return frozenset(
+        name for name in (as_object_list(value) or ()) if isinstance(name, str) and name in _LITELLM_EVENTS
+    )
+
+
+def _accepted_litellm_events(value: object, drop_params: bool) -> frozenset[str] | None:
+    if value is None:
+        return frozenset()
+    if as_object_list(value) is None or (not drop_params and _malformed_litellm_events(value) is not None):
+        return None
+    return _requested_litellm_events(value)
+
+
+def _malformed_litellm_events(value: object) -> str | None:
+    names: Final = as_object_list(value)
+    if names is None:
+        return "a list of event types"
+    unknown: Final = tuple(name for name in names if not isinstance(name, str) or name not in _LITELLM_EVENTS)
+    return f"only {' and '.join(sorted(_LITELLM_EVENTS))}, not {unknown[0]!r}" if unknown else None
+
+
+def _duration_ms(value: object) -> int | None:
+    match: Final = _DURATION_SECONDS.fullmatch(value) if isinstance(value, str) else None
+    if match is None:
+        return None
+    milliseconds: Final = float(match.group(1)) * 1000
+    return round(milliseconds) if math.isfinite(milliseconds) else None
+
+
+def _session_notices(
+    frame: Mapping[str, object], requested: frozenset[str]
+) -> tuple[LiteLLMRealtimeSessionGoAway | LiteLLMRealtimeFunctionCallCancelled, ...]:
+    go_away: Final = as_str_mapping(frame.get("goAway")) if _GO_AWAY_EVENT in requested else None
+    cancellation: Final = (
+        as_str_mapping(frame.get("toolCallCancellation")) if _FUNCTION_CALL_CANCELLED_EVENT in requested else None
+    ) or {}
+    go_away_events: Final = (
+        ()
+        if go_away is None
+        else (
+            LiteLLMRealtimeSessionGoAway(
+                type=_GO_AWAY_EVENT,
+                event_id=new_event_id(),
+                time_left_ms=_duration_ms(go_away.get("timeLeft")),
+            ),
+        )
+    )
+    cancelled_ids: Final = (
+        call_id for call_id in (as_object_list(cancellation.get("ids")) or ()) if isinstance(call_id, str)
+    )
+    return (
+        *go_away_events,
+        *(
+            LiteLLMRealtimeFunctionCallCancelled(
+                type=_FUNCTION_CALL_CANCELLED_EVENT, event_id=new_event_id(), call_id=call_id
+            )
+            for call_id in cancelled_ids
+        ),
+    )
+
+
 class _GeminiLiveSetupEnvelope(TypedDict, total=False):
     setup: ReadOnly[BidiGenerateContentSetup]
 
@@ -352,6 +599,7 @@ class GeminiRealtimeConfig(BaseRealtimeConfig):
         super().__init__()
         self.drop_params = drop_params
         self._tool_call_id_to_name: OrderedDict[str, str] = OrderedDict()
+        self._litellm_events: frozenset[str] = frozenset()
         # Gemini Live sometimes emits usageMetadata in a standalone frame between
         # turns; buffer it here so the next response.done carries the token counts.
         self._pending_usage_metadata: Mapping[str, object] | None = None
@@ -578,6 +826,8 @@ class GeminiRealtimeConfig(BaseRealtimeConfig):
             "avatar",
             "avatar_video_bitrate_bps",
             "translation_config",
+            "context_window_compression",
+            _LITELLM_EVENTS_KEY,
         ]
 
     def map_openai_params(self, optional_params: dict, non_default_params: dict, *, model: str) -> dict:
@@ -634,6 +884,7 @@ class GeminiRealtimeConfig(BaseRealtimeConfig):
             },
             **({"generationConfig": generation_config} if generation_config else {}),
             **({"avatarConfig": dict(avatar_config)} if avatar_config else {}),
+            **_context_window_compression_setup(session_params, self._compression_limits(model)),
         }
 
     @staticmethod
@@ -745,11 +996,38 @@ class GeminiRealtimeConfig(BaseRealtimeConfig):
         stripped: Final = model.split("/", 1)[-1]
         prefixed: Final = tuple(f"{prefix}/{stripped}" for prefix in cls._cost_map_provider_prefixes())
         model_cost: Final = published()
-        rows: Final = (
+        written_rows: Final = (
             as_str_mapping(model_cost.get(key)) or _NO_COST_MAP_ROW for key in reversed((model, stripped, *prefixed))
+        )
+        rows: Final = (
+            with_row_configs(
+                row, registered=row.registered_fields if isinstance(row, AliasedCostEntry) else frozenset()
+            )
+            for row in written_rows
         )
         fields: Final = chain.from_iterable(row.items() for row in rows)
         return MappingProxyType({name: value for name, value in fields if value is not None})
+
+    @classmethod
+    def _checks_compression_token_counts(cls) -> bool:
+        return True
+
+    @classmethod
+    def _compression_limits(cls, model: str) -> _CompressionLimits:
+        entry: Final = cls._model_cost_entry(model)
+        provider: Final = (
+            _AI_STUDIO_COMPRESSION_LIMITS if cls._checks_compression_token_counts() else _UNCHECKED_COMPRESSION_LIMITS
+        )
+        min_trigger: Final = _cost_map_count(entry.get("gemini_compression_min_trigger_tokens"))
+        max_trigger: Final = _cost_map_count(entry.get("gemini_compression_max_trigger_tokens"))
+        capped: Final = entry.get("gemini_compression_caps_target_at_trigger")
+        return _CompressionLimits(
+            min_trigger=provider.min_trigger if min_trigger is None else min_trigger,
+            min_target=provider.min_target,
+            target_capped_at_trigger=capped if isinstance(capped, bool) else provider.target_capped_at_trigger,
+            max_trigger=provider.max_trigger if max_trigger is None else max_trigger,
+            default_trigger=_cost_map_count(entry.get("gemini_compression_default_trigger_tokens")),
+        )
 
     @classmethod
     def _is_audio_only_live_model(cls, model: str) -> bool:
@@ -835,10 +1113,16 @@ class GeminiRealtimeConfig(BaseRealtimeConfig):
         return (
             self._avatar_rejection(session)
             or self._translation_rejection(session)
+            or self._litellm_events_rejection(session)
             or self._modality_rejection(model, session)
             or self._voice_rejection(model, session)
             or self._reasoning_rejection(model, session)
         )
+
+    def held_session_update_rejection(
+        self, model: str, held_session: Mapping[str, object]
+    ) -> RealtimeSessionUpdateRejection | None:
+        return None if self.drop_params else self._compression_rejection(model, held_session)
 
     @staticmethod
     def _translation_rejection(session: Mapping[str, object]) -> RealtimeSessionUpdateRejection | None:
@@ -847,6 +1131,42 @@ class GeminiRealtimeConfig(BaseRealtimeConfig):
         if malformed is None:
             return None
         param, expected = malformed
+        return RealtimeSessionUpdateRejection(
+            code="invalid_value",
+            message=f"Invalid value for '{param}': expected {expected}. Set drop_params to drop it instead",
+            param=param,
+        )
+
+    @classmethod
+    def _compression_rejection(cls, model: str, session: Mapping[str, object]) -> RealtimeSessionUpdateRejection | None:
+        key: Final = _present_key(session, _COMPRESSION_SESSION_KEYS)
+        value: Final = None if key is None else session[key]
+        malformed: Final = (
+            None
+            if value is None
+            else _malformed_compression_param(f"session.{key}", value, cls._compression_limits(model))
+        )
+        if malformed is None:
+            return None
+        param, expected = malformed
+        return RealtimeSessionUpdateRejection(
+            code="invalid_value",
+            message=f"Invalid value for '{param}': expected {expected}. Set drop_params to drop it instead",
+            param=param,
+        )
+
+    def session_update_rejection_after_setup(
+        self, session: Mapping[str, object]
+    ) -> RealtimeSessionUpdateRejection | None:
+        return None if self.drop_params else self._litellm_events_rejection(session)
+
+    @staticmethod
+    def _litellm_events_rejection(session: Mapping[str, object]) -> RealtimeSessionUpdateRejection | None:
+        value: Final = session.get(_LITELLM_EVENTS_KEY)
+        expected: Final = None if value is None else _malformed_litellm_events(value)
+        if expected is None:
+            return None
+        param: Final = f"session.{_LITELLM_EVENTS_KEY}"
         return RealtimeSessionUpdateRejection(
             code="invalid_value",
             message=f"Invalid value for '{param}': expected {expected}. Set drop_params to drop it instead",
@@ -984,6 +1304,13 @@ class GeminiRealtimeConfig(BaseRealtimeConfig):
         return setup
 
     def record_accepted_session_update(self, session: Mapping[str, object]) -> None:
+        accepted_events: Final = (
+            _accepted_litellm_events(session[_LITELLM_EVENTS_KEY], self.drop_params)
+            if _LITELLM_EVENTS_KEY in session
+            else None
+        )
+        if accepted_events is not None:
+            self._litellm_events = accepted_events
         # Gemini Live closes the socket (1007) when the rate changes after the first audio input.
         if self._input_audio_sample_rate_fixed:
             if _declared_input_audio_sample_rate(session) not in (None, self._input_audio_sample_rate_hz):
@@ -2084,6 +2411,7 @@ class GeminiRealtimeConfig(BaseRealtimeConfig):
         current_conversation_id = realtime_response_transform_input["current_conversation_id"]
         session_configuration_request: Final = realtime_response_transform_input["session_configuration_request"]
         server_frame: Final = as_str_mapping(json_message) or {}
+        session_notices: Final = _session_notices(server_frame, self._litellm_events)
         held_response_done: Final = (
             self._held_response_done_for_new_user_turn(
                 server_frame, current_conversation_id, session_configuration_request
@@ -2516,7 +2844,7 @@ class GeminiRealtimeConfig(BaseRealtimeConfig):
                 self._pending_usage_metadata = self._next_pending_usage_metadata(model, standalone_usage_metadata)
             if not unhandled_known_keys:
                 return {
-                    "response": returned_message,
+                    "response": [*returned_message, *session_notices],
                     "current_output_item_id": current_output_item_id,
                     "current_response_id": current_response_id,
                     "current_delta_chunks": current_delta_chunks,
@@ -2545,7 +2873,7 @@ class GeminiRealtimeConfig(BaseRealtimeConfig):
             verbose_logger.debug("Realtime Response Transform: OpenAI event=%s", event_type)
 
         return {
-            "response": returned_message,
+            "response": [*returned_message, *session_notices],
             "current_output_item_id": current_output_item_id,
             "current_response_id": current_response_id,
             "current_delta_chunks": current_delta_chunks,

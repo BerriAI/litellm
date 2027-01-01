@@ -236,7 +236,8 @@ def _merge_session_fields(
             )
         return update[key]
 
-    return MappingProxyType({key: merged_value(key) for key in dict.fromkeys((*base, *update))})
+    kept_keys: Final = tuple(key for key in base if key not in update)
+    return MappingProxyType({key: merged_value(key) for key in (*kept_keys, *update)})
 
 
 def _session_update_frame(session: Mapping[str, object]) -> str:
@@ -1384,8 +1385,12 @@ class RealTimeStreaming:
         provider_config: Final = self.provider_config
         if provider_config is None or not provider_config.builds_setup_from_session_update():
             return None
-        return provider_config.setup_session_update_rejection(
-            self.model, update, setup_sent=self.session_configuration_request is not None
+        setup_sent: Final = self.session_configuration_request is not None
+        rejection: Final = provider_config.setup_session_update_rejection(self.model, update, setup_sent=setup_sent)
+        if rejection is not None or setup_sent:
+            return rejection
+        return provider_config.held_session_update_rejection(
+            self.model, _merge_session_fields(self._held_session_update or _NO_SESSION_FIELDS, update)
         )
 
     async def _rejected_setup_session_update(self, message: str) -> bool:
@@ -1394,11 +1399,16 @@ class RealTimeStreaming:
             return False
         client_event: Final = _decode_json_object(message)
         update: Final = _session_update_fields(client_event)
-        if self._leaves_applied_setup_unchanged(update):
+        unchanged: Final = self._leaves_applied_setup_unchanged(update)
+        rejection: Final = (
+            provider_config.session_update_rejection_after_setup(update)
+            if unchanged
+            else self._setup_update_rejection(update)
+        )
+        if unchanged and rejection is None:
             provider_config.record_accepted_session_update(update)
             await self._acknowledge_session_setup(self._applied_session_fields or _NO_SESSION_FIELDS)
             return True
-        rejection: Final = self._setup_update_rejection(update)
         if rejection is None:
             return False
         await self.websocket.send_text(json.dumps(rejection.error_event(client_event.get("event_id"))))

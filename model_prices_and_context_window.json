@@ -38605,10 +38605,18 @@
             "search_context_size_medium": 0.035,
             "search_context_size_high": 0.035
         },
+        "gemini_compression_caps_target_at_trigger": true,
+        "gemini_compression_default_trigger_tokens": 32000,
+        "gemini_compression_max_trigger_tokens": 128000,
+        "gemini_compression_min_trigger_tokens": 5000,
         "gemini_native_audio": true,
         "input_cost_per_image_token": 3e-06,
         "input_cost_per_video_token": 3e-06,
         "gemini_realtime_model_config": {
+            "compression_caps_target_at_trigger": true,
+            "compression_default_trigger_tokens": 32000,
+            "compression_max_trigger_tokens": 128000,
+            "compression_min_trigger_tokens": 5000,
             "native_audio": true
         }
     },

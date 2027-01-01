@@ -46,7 +46,11 @@ from litellm.litellm_core_utils.realtime_guardrails import guardrail_voice_promp
 from litellm.litellm_core_utils.realtime_turn_limits import TURN_LIMIT_CHECK_FAILED_MESSAGE
 from litellm.proxy.common_utils.proxy_rate_limit_error import ProxyRateLimitError
 from litellm.llms.base_llm.realtime.transcription_protocol import RealtimeTranscriptionProtocolError
-from litellm.llms.base_llm.realtime.transformation import BaseRealtimeConfig, RealtimeBackend
+from litellm.llms.base_llm.realtime.transformation import (
+    BaseRealtimeConfig,
+    RealtimeBackend,
+    RealtimeSessionUpdateRejection,
+)
 from litellm.llms.elevenlabs.common_utils import ElevenLabsException
 from litellm.llms.elevenlabs.realtime.dialogue import ElevenLabsDialogueConfig
 from litellm.llms.elevenlabs.realtime.transformation import ElevenLabsRealtimeConfig
@@ -1807,6 +1811,7 @@ async def test_client_ack_caches_setup_to_prevent_duplicate_session_update_setup
 
     provider_config = MagicMock()
     provider_config.setup_session_update_rejection = MagicMock(return_value=None)
+    provider_config.held_session_update_rejection = MagicMock(return_value=None)
 
     def _transform(message: str, model: str, session_configuration_request=None):
         if session_configuration_request is None:
@@ -3458,6 +3463,7 @@ async def test_subsequent_session_update_cannot_reenable_vad_when_guardrails_act
 
     provider_config = MagicMock()
     provider_config.setup_session_update_rejection = MagicMock(return_value=None)
+    provider_config.held_session_update_rejection = MagicMock(return_value=None)
     transformed_messages = []
 
     def mock_transform(msg, model, session_config):
@@ -3511,6 +3517,7 @@ async def test_follow_up_setup_updates_cached_session_configuration_request():
 
     provider_config = MagicMock()
     provider_config.setup_session_update_rejection = MagicMock(return_value=None)
+    provider_config.held_session_update_rejection = MagicMock(return_value=None)
     follow_up_setup = json.dumps(
         {
             "setup": {
@@ -3550,6 +3557,7 @@ def _gemini_default_mode_streaming(
     model: str = "gemini-live-2.5-flash-native-audio",
     drop_params: bool = False,
     defer_setup: bool = False,
+    provider_config: BaseRealtimeConfig | None = None,
 ) -> tuple[RealTimeStreaming, MagicMock]:
     monkeypatch.setattr(litellm, "gemini_live_defer_setup", defer_setup, raising=False)
     from litellm.llms.gemini.realtime.transformation import GeminiRealtimeConfig
@@ -3563,7 +3571,7 @@ def _gemini_default_mode_streaming(
         client_ws,
         backend_ws,
         MagicMock(),
-        provider_config=GeminiRealtimeConfig(drop_params=drop_params),
+        provider_config=provider_config or GeminiRealtimeConfig(drop_params=drop_params),
         model=model,
     )
     return streaming, backend_ws
@@ -3648,6 +3656,122 @@ async def test_default_mode_merges_nested_audio_settings_across_session_updates(
     setup = json.loads(backend_ws.send.await_args_list[0].args[0])["setup"]
     assert setup["realtimeInputConfig"]["automaticActivityDetection"]["silenceDurationMs"] == 1500
     assert setup["generationConfig"]["speechConfig"]["voiceConfig"]["prebuiltVoiceConfig"]["voiceName"] == "Kore"
+
+
+def _session_update(session: Mapping[str, object], event_id: str = "evt_update") -> str:
+    return json.dumps({"type": "session.update", "event_id": event_id, "session": session})
+
+
+@pytest.mark.asyncio
+async def test_default_mode_takes_the_compression_spelling_sent_last_across_session_updates(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    streaming, backend_ws = _gemini_default_mode_streaming(
+        monkeypatch,
+        [
+            _session_update({"context_window_compression": {"trigger_tokens": 100000}}),
+            _session_update({"contextWindowCompression": {"triggerTokens": 50000}}),
+            _session_update({"context_window_compression": {"trigger_tokens": 6000}}),
+            _TEXT_ITEM_CREATE,
+            _RESPONSE_CREATE,
+        ],
+        model="gemini-live-2.5-flash",
+    )
+
+    await streaming.client_ack_messages()
+
+    setup: Final = json.loads(backend_ws.send.await_args_list[0].args[0])["setup"]
+    assert setup["contextWindowCompression"] == {"triggerTokens": 6000, "slidingWindow": {}}
+
+
+@pytest.mark.asyncio
+async def test_default_mode_refuses_a_compression_target_above_a_trigger_from_an_earlier_session_update(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    streaming, backend_ws = _gemini_default_mode_streaming(
+        monkeypatch,
+        [
+            _session_update({"context_window_compression": {"trigger_tokens": 6000}}),
+            _session_update({"context_window_compression": {"sliding_window": {"target_tokens": 9000}}}, "evt_target"),
+            _TEXT_ITEM_CREATE,
+            _RESPONSE_CREATE,
+        ],
+        model="gemini-live-2.5-flash",
+    )
+
+    await streaming.client_ack_messages()
+
+    errors: Final = [event["error"] for event in _events_sent_to_client(streaming) if event["type"] == "error"]
+    assert [(error["code"], error["param"], error["event_id"]) for error in errors] == [
+        ("invalid_value", "session.context_window_compression.sliding_window.target_tokens", "evt_target")
+    ]
+    setup: Final = json.loads(backend_ws.send.await_args_list[0].args[0])["setup"]
+    assert setup["contextWindowCompression"] == {"triggerTokens": 6000, "slidingWindow": {}}
+
+
+@pytest.mark.asyncio
+async def test_a_config_that_overrides_the_setup_check_with_its_original_signature_still_refuses_held_compression(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from litellm.llms.gemini.realtime.transformation import GeminiRealtimeConfig
+
+    class _OriginalSignatureConfig(GeminiRealtimeConfig):
+        def setup_session_update_rejection(
+            self, model: str, session: Mapping[str, object], *, setup_sent: bool
+        ) -> RealtimeSessionUpdateRejection | None:
+            return super().setup_session_update_rejection(model, session, setup_sent=setup_sent)
+
+    streaming, _ = _gemini_default_mode_streaming(
+        monkeypatch,
+        [
+            _session_update({"context_window_compression": {"trigger_tokens": 6000}}),
+            _session_update({"context_window_compression": {"sliding_window": {"target_tokens": 9000}}}, "evt_target"),
+        ],
+        model="gemini-live-2.5-flash",
+        provider_config=_OriginalSignatureConfig(),
+    )
+
+    await streaming.client_ack_messages()
+
+    errors: Final = [event["error"] for event in _events_sent_to_client(streaming) if event["type"] == "error"]
+    assert [(error["param"], error["event_id"]) for error in errors] == [
+        ("session.context_window_compression.sliding_window.target_tokens", "evt_target")
+    ]
+
+
+@pytest.mark.asyncio
+async def test_default_mode_answers_a_malformed_litellm_events_after_the_first_content_with_invalid_value(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    streaming, backend_ws = _gemini_default_mode_streaming(
+        monkeypatch,
+        [
+            _TEXT_ITEM_CREATE,
+            _session_update({"litellm_events": ["litellm.session.go_away", "litellm.go_away"]}, "evt_late"),
+        ],
+    )
+
+    await streaming.client_ack_messages()
+
+    errors: Final = [event["error"] for event in _events_sent_to_client(streaming) if event["type"] == "error"]
+    assert [(error["code"], error["param"], error["event_id"]) for error in errors] == [
+        ("invalid_value", "session.litellm_events", "evt_late")
+    ]
+    assert backend_ws.send.await_count == 2
+
+
+@pytest.mark.asyncio
+async def test_default_mode_acknowledges_a_late_session_update_whose_bad_reasoning_leaves_the_setup_unchanged(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    streaming, backend_ws = _gemini_default_mode_streaming(
+        monkeypatch, [_TEXT_ITEM_CREATE, _session_update({"reasoning": {"effort": "bogus"}}, "evt_late")]
+    )
+
+    await streaming.client_ack_messages()
+
+    assert [event["type"] for event in _events_sent_to_client(streaming)] == ["session.updated"]
+    assert backend_ws.send.await_count == 2
 
 
 def test_merge_session_fields_replaces_nested_mappings_wholesale_past_the_depth_cap():
@@ -4010,6 +4134,26 @@ _TRANSLATE_SESSION_UPDATE: Final = json.dumps(
         "session": {"modalities": ["audio"], "translation_config": {"target_language_code": "ko"}},
     }
 )
+
+
+@pytest.mark.asyncio
+async def test_default_mode_refuses_a_malformed_translation_config_sent_after_a_valid_one(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    streaming, _ = _gemini_default_mode_streaming(
+        monkeypatch,
+        [
+            _TRANSLATE_SESSION_UPDATE,
+            _session_update({"translation_config": {"targetLanguageCode": 5}}, "evt_bad"),
+            _AUDIO_APPEND,
+        ],
+        model="gemini-4-live-translate",
+    )
+
+    await streaming.client_ack_messages()
+
+    errors: Final = [event["error"] for event in _events_sent_to_client(streaming) if event["type"] == "error"]
+    assert [(error["code"], error["event_id"]) for error in errors] == [("invalid_value", "evt_bad")]
 
 
 def _sent_text_turn_refusal_then_closed_with(streaming: RealTimeStreaming, backend_ws: MagicMock) -> tuple[bool, list]:
@@ -9454,6 +9598,41 @@ def _backend_frame_kinds(backend_ws: MagicMock) -> list[str]:
 
 def _audio_append(audio: str) -> str:
     return json.dumps({"type": "input_audio_buffer.append", "audio": audio})
+
+
+@pytest.mark.asyncio
+async def test_avatar_turned_off_before_the_first_content_leaves_a_setup_with_the_new_instructions(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(litellm, "gemini_live_defer_setup", False, raising=False)
+    turn_off: Final = json.dumps(
+        {"type": "session.update", "event_id": "evt_off", "session": {"avatar": None, "instructions": "Be brief."}}
+    )
+    streaming, backend_ws = _avatar_streaming([_AVATAR_UPDATE, turn_off, _TEXT_ITEM_CREATE, _RESPONSE_CREATE])
+
+    await streaming.client_ack_messages()
+
+    assert [event for event in _events_sent_to_client(streaming) if event["type"] == "error"] == []
+    setup: Final = json.loads(backend_ws.send.await_args_list[0].args[0])["setup"]
+    assert "avatarConfig" not in setup
+    assert setup["systemInstruction"]["parts"][0]["text"] == "Be brief."
+
+
+@pytest.mark.asyncio
+async def test_avatar_session_acknowledges_a_later_update_that_resends_only_its_video_output(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(litellm, "gemini_live_defer_setup", False, raising=False)
+    resend: Final = json.dumps(
+        {"type": "session.update", "event_id": "evt_resend", "session": {"output_modalities": ["video"]}}
+    )
+    streaming, _ = _avatar_streaming([_AVATAR_UPDATE, _TEXT_ITEM_CREATE, _RESPONSE_CREATE, resend])
+
+    await streaming.client_ack_messages()
+
+    sent: Final = _events_sent_to_client(streaming)
+    events: Final = [event for event in sent if event["type"] in ("error", "session.updated")]
+    assert [event["type"] for event in events] == ["session.updated", "session.updated"]
 
 
 @pytest.mark.asyncio

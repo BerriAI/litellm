@@ -126,6 +126,18 @@ class BaseRealtimeConfig(ABC):
     ) -> RealtimeSessionUpdateRejection | None:
         return None
 
+    def held_session_update_rejection(
+        self, model: str, held_session: Mapping[str, object]
+    ) -> RealtimeSessionUpdateRejection | None:
+        """Checks the merged session.updates held before the setup is sent, once the latest passed its own check."""
+        return None
+
+    def session_update_rejection_after_setup(
+        self, session: Mapping[str, object]
+    ) -> RealtimeSessionUpdateRejection | None:
+        """Checks the session fields the proxy applies itself on an update that leaves a sent setup unchanged."""
+        return None
+
     def record_accepted_session_update(self, session: Mapping[str, object]) -> None:
         """Called once per client session.update the proxy accepts, never for a rejected one."""
 
