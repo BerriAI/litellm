@@ -3002,6 +3002,100 @@ def test_is_model_cost_zero_judges_an_alias_chain_by_the_deployment_its_entry_ro
     assert {name: is_model_cost_zero(model=name, llm_router=router) for name in order} == expected
 
 
+@pytest.mark.parametrize(
+    "route,model,billed",
+    [
+        ("/v1/chat/completions", "litellm_proxy/gpt-real", True),
+        ("/v1/decisions", "litellm_proxy/decide-real", True),
+        ("/v1/chat/completions", "openrouter/openai/gpt-6.2-sol", True),
+        ("/v1/decisions", "openrouter/openai/gpt-6-luna-decisions", True),
+        ("/v1/chat/completions", "opencode/qwen3.8-flash", True),
+        ("/v1/audio/speech", "opencode/kokoro-82m", False),
+        ("/v1/audio/speech", "opencode/gemini-3.8-flash-tts", True),
+        ("/v1/chat/completions", "xai/grok-4.20-0309-non-reasoning", True),
+        ("/v1/chat/completions", "ollama/qwen3:0.6b", False),
+        ("/v1/embeddings", "litellm_proxy/embed-real", True),
+        ("/v1/audio/speech", "litellm_proxy/tts-real", False),
+        ("/v1/images/generations", "litellm_proxy/image-real", False),
+        ("/v1/embeddings", "openrouter/openai/text-embedding-3-small", False),
+        ("/v1/audio/transcriptions", "xai/grok-voice-transcribe-2.0", False),
+        ("/v1/completions", "openrouter/openai/gpt-6.2-sol", True),
+        ("/v1/responses", "xai/grok-4.20-0309-non-reasoning", True),
+        ("/v1/embeddings", "empiriolabs/embed-real", True),
+        ("/v1/messages/count_tokens", "litellm_proxy/gpt-real", False),
+        ("/v1/audio/transcriptions", "edenai/transcribe-real", True),
+        ("/v1/embeddings", "perplexity/pplx-embed-v1-0.6b", True),
+        ("/v1/audio/transcriptions", "litellm_proxy/transcribe-real", True),
+        ("/v1/audio/speech", "edenai/tts-real", True),
+        ("/v1/chat/completions", "vercel_ai_gateway/openai/gpt-real", True),
+        ("/v1/systemone", "litellm_proxy/decide-real", True),
+    ],
+)
+@pytest.mark.asyncio
+async def test_an_over_budget_team_is_refused_a_zero_priced_deployment_billed_at_its_providers_stated_cost(
+    route: str, model: str, billed: bool
+) -> None:
+    """These providers state each call's cost, which bills over the deployment's zero price, so the zero price does
+    not waive the team's budget. Ollama states no cost, an image call keeps the deployment's price, OpenCode states no
+    cost for a per-character speech model, and OpenRouter and xAI state none for embeddings or transcription, so those
+    zero prices bill nothing and stay waived."""
+    router: Final = litellm.Router(
+        model_list=[
+            {
+                "model_name": "zero-priced",
+                "litellm_params": {
+                    "model": model,
+                    "api_base": "http://127.0.0.1:4000",
+                    "input_cost_per_token": 0,
+                    "output_cost_per_token": 0,
+                },
+            }
+        ]
+    )
+
+    async def run_checks() -> bool:
+        return await common_checks(
+            request_body={"model": "zero-priced"},
+            team_object=LiteLLM_TeamTable(team_id="test-team", spend=150.0, max_budget=100.0),
+            user_object=None,
+            end_user_object=None,
+            global_proxy_spend=None,
+            general_settings={},
+            route=route,
+            llm_router=router,
+            proxy_logging_obj=AsyncMock(),
+            valid_token=UserAPIKeyAuth(token="test-token", team_id="test-team"),
+            request=MagicMock(),
+        )
+
+    if not billed:
+        assert await run_checks() is True
+        return
+    with pytest.raises(litellm.BudgetExceededError):
+        await run_checks()
+
+
+@pytest.mark.parametrize(
+    "litellm_params",
+    [
+        {"model": "openai/gpt-real", "api_base": "http://127.0.0.1:4000", "use_litellm_proxy": True},
+        {"model": "sonar", "api_base": "https://api.perplexity.ai"},
+    ],
+    ids=["use_litellm_proxy", "perplexity_api_base"],
+)
+def test_a_zero_priced_deployment_is_judged_by_the_provider_its_calls_go_to(litellm_params: dict) -> None:
+    router: Final = litellm.Router(
+        model_list=[
+            {
+                "model_name": "zero-priced",
+                "litellm_params": {**litellm_params, "input_cost_per_token": 0, "output_cost_per_token": 0},
+            }
+        ]
+    )
+
+    assert is_model_cost_zero(model="zero-priced", llm_router=router, call_types=("acompletion",)) is False
+
+
 MCP_DISCOVERY_REST_ROUTES = [
     "/mcp-rest/tools/list",
     "/v1/mcp/tools",

@@ -747,6 +747,59 @@ class TestUnmappedModelBudgetEnforcement:
             "asked by its own name, ollama/llama3 routes to the unpriced group"
         )
 
+    def test_zero_priced_proxy_deployment_is_free_when_its_own_price_beats_the_stated_cost(
+        self, monkeypatch: pytest.MonkeyPatch
+    ):
+        monkeypatch.setattr(  # test-quality-ok: a package-level setting the proxy sets from litellm_settings, no seam
+            litellm, "custom_pricing_overrides_provider_returned_cost", True
+        )
+        router = Router(model_list=[_explicitly_free("proxied", model="litellm_proxy/gpt-real")])
+
+        assert is_model_cost_zero(model="proxied", llm_router=router, call_types=("acompletion",)) is True
+
+    def test_zero_priced_proxy_deployment_judged_with_no_known_call_type_stays_free(self):
+        router = Router(model_list=[_explicitly_free("proxied", model="litellm_proxy/gpt-real")])
+
+        assert is_model_cost_zero(model="proxied", llm_router=router) is True
+        assert is_model_cost_zero(model="proxied", llm_router=router, call_types=("acompletion",)) is False
+
+    @pytest.mark.parametrize("listed_free", [True, False])
+    def test_zero_priced_openrouter_model_its_provider_bills_nothing_stays_free(self, listed_free: bool):
+        """OpenRouter states a cost of 0 for its free variants, read from the cost map when it lists the model and
+        from the ``:free`` name when it does not, so the zero price still waives the budget there."""
+        model = "openrouter/acme/free-chat:free"
+        if listed_free:
+            litellm.model_cost[model] = {
+                "input_cost_per_token": 0.0,
+                "output_cost_per_token": 0.0,
+                "litellm_provider": "openrouter",
+                "mode": "chat",
+            }
+        router = Router(model_list=[_explicitly_free("openrouter-free", model=model)])
+
+        assert is_model_cost_zero(model="openrouter-free", llm_router=router, call_types=("acompletion",)) is True
+
+    def test_zero_priced_openrouter_model_the_cost_map_prices_is_billed_whatever_its_name(self):
+        model = "openrouter/acme/paid-chat:free"
+        litellm.model_cost[model] = {
+            "input_cost_per_token": 1e-06,
+            "output_cost_per_token": 2e-06,
+            "litellm_provider": "openrouter",
+            "mode": "chat",
+        }
+        router = Router(model_list=[_explicitly_free("openrouter-priced", model=model)])
+
+        assert is_model_cost_zero(model="openrouter-priced", llm_router=router, call_types=("acompletion",)) is False
+
+    def test_stated_cost_verdicts_for_different_call_types_do_not_share_a_cache_entry(self):
+        router = Router(model_list=[_explicitly_free("proxied", model="litellm_proxy/media-real")])
+        chat = ("acompletion", "completion")
+        image = ("aimage_generation", "image_generation")
+
+        verdicts = [is_model_cost_zero(model="proxied", llm_router=router, call_types=kind) for kind in (chat, image, chat)]
+
+        assert verdicts == [False, True, False]
+
     def test_handles_router_without_zero_cost_cache_attribute(self):
         """Tolerate router-like objects (e.g. ``MagicMock`` stand-ins) that
         do not expose ``_zero_cost_cache`` — the auth check must still

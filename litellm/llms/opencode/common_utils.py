@@ -40,6 +40,10 @@ def opencode_model_info(model: str, provider: str = OPENCODE_PROVIDER) -> Mappin
     return TypeAdapter(Mapping[str, object]).validate_python(raw)
 
 
+def opencode_speech_bills_audio_tokens(model: str, provider: str = OPENCODE_PROVIDER) -> bool:
+    return opencode_model_info(model, provider).get("output_cost_per_audio_token") is not None
+
+
 def opencode_endpoint(model: str, provider: str = OPENCODE_PROVIDER) -> str:
     endpoints: Final = TypeAdapter(tuple[str, ...]).validate_python(
         opencode_model_info(model, provider).get("supported_endpoints") or ()

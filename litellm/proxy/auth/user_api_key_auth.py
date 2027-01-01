@@ -106,6 +106,7 @@ from litellm.proxy.auth.auth_checks import (  # noqa: F401  # legacy module expo
     request_skips_budget_checks,
     resolve_and_validate_end_user_id,
     resolve_default_end_user_budget,
+    route_call_types,
     route_skips_budget_checks,
     stamp_matched_model_access_groups,
     team_and_key_allow_model,
@@ -1501,7 +1502,7 @@ async def _try_team_member_model_budget_fallback(
                     valid_token=valid_token,
                 )
             if not is_model_cost_zero(
-                model=served_model, llm_router=llm_router
+                model=served_model, llm_router=llm_router, call_types=route_call_types(route)
             ) and not await _is_within_all_fallback_model_budgets(
                 valid_token=valid_token,
                 model_max_budget_limiter=model_max_budget_limiter,
@@ -3869,7 +3870,7 @@ async def _should_skip_budget_checks(
         team_id=valid_token.team_id,
     )
     if sub_call:
-        return is_model_cost_zero(model=model, llm_router=llm_router)
+        return is_model_cost_zero(model=model, llm_router=llm_router, call_types=route_call_types(route))
     return request_skips_budget_checks(
         route=route,
         model=await budget_served_model(model, request_data, request, llm_router, valid_token),
@@ -4817,6 +4818,7 @@ async def _run_post_custom_auth_checks(
         is_model_cost_zero(
             model=await budget_served_model(current_model, request_data, request, llm_router, valid_token),
             llm_router=llm_router,
+            call_types=route_call_types(route),
         )
         if current_model is not None and llm_router is not None
         else False

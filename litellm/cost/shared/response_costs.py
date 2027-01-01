@@ -1,16 +1,17 @@
 from __future__ import annotations
 
+from collections.abc import Mapping
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Final
 
-from litellm.cost.shared.constants import IMAGE_CALL_TYPES, VIDEO_CALL_TYPES
+from litellm.cost.shared.constants import IMAGE_CALL_TYPES, SPEECH_CALL_TYPES, VIDEO_CALL_TYPES
 from litellm.cost.shared.pricing_bridge import adjusted_cost
 from litellm.cost.shared.receipt import store_cost_breakdown_in_logging_obj as _store_cost_breakdown_in_logging_obj
 from litellm.cost.shared.token_cost import get_token_type_cost_breakdown
 from litellm.litellm_core_utils.llm_response_utils.response_metadata import response_ms_since_logging_start
 from litellm.litellm_core_utils.redact_messages import should_redact_message_logging
 from litellm.types.utils import ModelInfo, Usage
-from litellm.utils import CostPerToken
+from litellm.utils import CallTypes, CostPerToken
 
 if TYPE_CHECKING:
     from litellm.litellm_core_utils.litellm_logging import Logging as LitellmLoggingObject
@@ -47,6 +48,73 @@ def provider_stated_cost_is_overridden(
                 or call_type in VIDEO_CALL_TYPES
             )
         )
+    )
+
+
+_CHAT_CALL_TYPES: Final = frozenset(
+    call_type.value
+    for call_type in (
+        CallTypes.completion,
+        CallTypes.acompletion,
+        CallTypes.text_completion,
+        CallTypes.atext_completion,
+        CallTypes.responses,
+        CallTypes.aresponses,
+        CallTypes.anthropic_messages,
+        CallTypes.generate_content,
+        CallTypes.agenerate_content,
+        CallTypes.agenerate_content_stream,
+    )
+)
+_EMBEDDING_CALL_TYPES: Final = frozenset({CallTypes.embedding.value, CallTypes.aembedding.value})
+_DECISIONS_CALL_TYPES: Final = frozenset(
+    {CallTypes.decisions.value, CallTypes.adecisions.value, CallTypes.systemone.value, CallTypes.asystemone.value}
+)
+_SEARCH_CALL_TYPES: Final = frozenset({CallTypes.search.value, CallTypes.asearch.value})
+_TRANSCRIPTION_CALL_TYPES: Final = frozenset({CallTypes.transcription.value, CallTypes.atranscription.value})
+
+PROVIDER_STATED_COST_CALL_TYPES: Final[Mapping[str, frozenset[str]]] = MappingProxyType(
+    {
+        "litellm_proxy": _CHAT_CALL_TYPES
+        | _EMBEDDING_CALL_TYPES
+        | _DECISIONS_CALL_TYPES
+        | _SEARCH_CALL_TYPES
+        | _TRANSCRIPTION_CALL_TYPES,
+        "opencode": _CHAT_CALL_TYPES
+        | _EMBEDDING_CALL_TYPES
+        | _DECISIONS_CALL_TYPES
+        | _TRANSCRIPTION_CALL_TYPES
+        | SPEECH_CALL_TYPES,
+        "opencode_go": _CHAT_CALL_TYPES | _EMBEDDING_CALL_TYPES | _DECISIONS_CALL_TYPES | _TRANSCRIPTION_CALL_TYPES,
+        "openrouter": _CHAT_CALL_TYPES | _DECISIONS_CALL_TYPES,
+        "xai": _CHAT_CALL_TYPES,
+        "perplexity": _CHAT_CALL_TYPES | _EMBEDDING_CALL_TYPES,
+        "nadir": _CHAT_CALL_TYPES,
+        "empiriolabs": _CHAT_CALL_TYPES | _EMBEDDING_CALL_TYPES,
+        "edenai": _CHAT_CALL_TYPES | _EMBEDDING_CALL_TYPES | _TRANSCRIPTION_CALL_TYPES | SPEECH_CALL_TYPES,
+        "vercel_ai_gateway": _CHAT_CALL_TYPES | _DECISIONS_CALL_TYPES,
+    }
+)
+
+
+def deployment_price_yields_to_provider_stated_cost(
+    *, custom_llm_provider: object, router_model_id: str | None, call_type: str | None
+) -> bool:
+    """Whether a call of this type to a Router deployment that sets its own price bills the cost its provider states
+    instead, for the calls each provider states one on: an upstream LiteLLM proxy's ``x-litellm-response-cost``,
+    OpenRouter's ``usage.cost``, or a provider's own usage fields. A call of no known type counts no stated cost."""
+    if not isinstance(custom_llm_provider, str) or call_type not in PROVIDER_STATED_COST_CALL_TYPES.get(
+        custom_llm_provider, frozenset()
+    ):
+        return False
+    return not provider_stated_cost_is_overridden(
+        custom_pricing=True,
+        custom_cost_per_token=None,
+        custom_cost_per_second=None,
+        requested_model_info_override=None,
+        request_set_prices=False,
+        router_model_id=router_model_id,
+        call_type=call_type,
     )
 
 

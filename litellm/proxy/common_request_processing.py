@@ -195,6 +195,7 @@ from litellm.proxy.auth.auth_checks import (
     is_model_cost_zero,
     names_vector_stores,
     request_skips_budget_checks,
+    route_call_types,
     tag_max_budget_check_for_tags,
     vector_store_access_check_for_request,
 )
@@ -3527,6 +3528,7 @@ async def _fallback_grant(
     proxy_logging_obj: ProxyLogging,
     requested_model: str,
     listed_as: str | None = None,
+    call_types: Sequence[str] = (),
 ) -> list[str] | None:
     """The model access groups a pre-call fallback to ``fallback_model`` charges, or None when the caller may not use
     it. The caller passes the group the fallback is served by, through every alias rewrite, and the name the fallback
@@ -3577,7 +3579,7 @@ async def _fallback_grant(
             can_customer_access_model(
                 model=fallback_model, end_user_object=end_user, llm_router=llm_router, valid_token=user_api_key_dict
             )
-        if not is_model_cost_zero(model=fallback_model, llm_router=llm_router):
+        if not is_model_cost_zero(model=fallback_model, llm_router=llm_router, call_types=call_types):
             budget_names: Final = tuple(
                 dict.fromkeys(
                     (listed_as or fallback_model, fallback_model, llm_router.registry().resolve(fallback_model))
@@ -3615,6 +3617,7 @@ async def _team_member_within_fallback_model_budget(
     llm_router: Router | None,
     proxy_config: ProxyConfig | None,
     proxy_logging_obj: ProxyLogging,
+    call_types: Sequence[str] = (),
 ) -> bool:
     member_caps: Final = user_api_key_dict.team_member_model_max_budget
     user_id: Final = user_api_key_dict.user_id
@@ -3642,7 +3645,7 @@ async def _team_member_within_fallback_model_budget(
             user_api_key_dict,
             router_settings.get("model_group_alias") if router_settings is not None else None,
         )
-        if is_model_cost_zero(model=served_model, llm_router=llm_router):
+        if is_model_cost_zero(model=served_model, llm_router=llm_router, call_types=call_types):
             return True
         budget_models: Final = (
             tuple(dict.fromkeys((model, served_model, llm_router.registry().resolve(served_model))))
@@ -4421,6 +4424,7 @@ class ProxyBaseLLMRequestProcessing:
                             proxy_logging_obj,
                             original_model,
                             listed_as=fallback_model,
+                            call_types=route_call_types(get_request_route(request)),
                         )
                     ) is None:
                         continue
@@ -4430,6 +4434,7 @@ class ProxyBaseLLMRequestProcessing:
                         llm_router=llm_router,
                         proxy_config=proxy_config,
                         proxy_logging_obj=proxy_logging_obj,
+                        call_types=route_call_types(get_request_route(request)),
                     ):
                         continue
                     self.data = independent_snapshot({**fallback_data, "model": fallback_model})

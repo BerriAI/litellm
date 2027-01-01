@@ -44,12 +44,16 @@ from litellm.constants import (
     REGISTRY_ERROR_NEGATIVE_CACHE_TTL,
     TAG_REGISTRY_MAX_SIZE,
 )
+from litellm.cost.shared.constants import SPEECH_CALL_TYPES
 from litellm.cost.shared.decisions_pricing import decisions_pricing_fields, decisions_request_price
 from litellm.cost.shared.pricing_bridge import rate_card
+from litellm.cost.shared.response_costs import deployment_price_yields_to_provider_stated_cost
 from litellm.litellm_core_utils.access_windows import filter_reserved_deployments
+from litellm.litellm_core_utils.api_route_to_call_types import get_call_types_for_route
 from litellm.litellm_core_utils.core_helpers import as_str_mapping
 from litellm.litellm_core_utils.dd_tracing import tracer
 from litellm.litellm_core_utils.get_llm_provider_logic import get_llm_provider
+from litellm.litellm_core_utils.litellm_logging import use_custom_pricing_for_model
 from litellm.litellm_core_utils.prompt_templates.file_id_utils import configuration_update_tool_definitions
 from litellm.litellm_core_utils.resource_ownership import is_proxy_admin
 from litellm.litellm_core_utils.routing_common_utils import team_may_use_deployment
@@ -59,6 +63,7 @@ from litellm.llms.base_llm.managed_resources.utils import (
     extract_provider_resource_id_from_unified_id,
     is_base64_encoded_unified_id,
 )
+from litellm.llms.opencode.common_utils import OPENCODE_PROVIDER, opencode_speech_bills_audio_tokens
 from litellm.models.project import LiteLLM_ProjectTable
 from litellm.models.team import LiteLLM_TeamRebuiltFromToken
 from litellm.proxy._types import (
@@ -564,7 +569,9 @@ def _get_router_zero_cost_cache(llm_router: RegistryReader) -> dict[str, bool] |
     return cache if isinstance(cache, dict) else None
 
 
-def is_model_cost_zero(model: str | Sequence[str] | None, llm_router: RegistryReader | None) -> bool:
+def is_model_cost_zero(
+    model: str | Sequence[str] | None, llm_router: RegistryReader | None, *, call_types: Sequence[str] = ()
+) -> bool:
     """
     Check if a model has zero cost (no configured pricing).
 
@@ -573,6 +580,8 @@ def is_model_cost_zero(model: str | Sequence[str] | None, llm_router: RegistryRe
     Args:
         model: The model name or list of model names
         llm_router: The LiteLLM router instance
+        call_types: The request's call types, read from its route, which decide whether a provider's stated cost
+            bills over a zero price. Empty counts no stated cost, so the zero price waives budgets as it always has
 
     Returns:
         bool: True if all costs for the model are zero, False otherwise
@@ -678,14 +687,14 @@ def is_model_cost_zero(model: str | Sequence[str] | None, llm_router: RegistryRe
             verbose_proxy_logger.debug("Error checking cost for model %s: %s, assuming it has cost", model_name, e)
             return False
 
-    # All models checked have zero cost
-    return True
+    return not any(_model_bills_a_provider_stated_cost(model_name, llm_router, call_types) for model_name in model_list)
 
 
 _is_model_cost_zero: Final = is_model_cost_zero
 
 
 _NO_MODEL_INFO: Final[Mapping[str, object]] = MappingProxyType({})
+_MODEL_INFO: Final = TypeAdapter(Mapping[str, object])
 
 
 def _deployments_served_for(model: str, llm_router: RegistryReader) -> Sequence[DeploymentTypedDict]:
@@ -725,6 +734,70 @@ def _has_ptu_flat_cost(deployments: Sequence[DeploymentTypedDict]) -> bool:
     return False
 
 
+def _model_bills_a_provider_stated_cost(model_name: str, llm_router: RegistryReader, call_types: Sequence[str]) -> bool:
+    """Whether a call of these types to ``model_name`` bills a provider's stated cost, cached beside the zero-cost
+    verdicts and cleared with them when prices change."""
+    if not call_types:
+        return False
+    cache_key: Final = f"{model_name}\x00{'|'.join(call_types)}"
+    zero_cost_cache: Final = _get_router_zero_cost_cache(llm_router)
+    cached: Final = zero_cost_cache.get(cache_key) if zero_cost_cache is not None else None
+    if cached is not None:
+        return cached
+    billed: Final = _bills_a_provider_stated_cost(_deployments_served_for(model_name, llm_router), call_types)
+    if zero_cost_cache is not None:
+        zero_cost_cache[cache_key] = billed
+    return billed
+
+
+def _bills_a_provider_stated_cost(deployments: Sequence[DeploymentTypedDict], call_types: Sequence[str]) -> bool:
+    """Whether a call of these types to any of the deployments bills the cost its provider states over its own price."""
+    return any(_deployment_bills_provider_stated_cost(deployment, call_types) for deployment in deployments)
+
+
+def _deployment_model_info(deployment: DeploymentTypedDict) -> Mapping[str, object]:
+    return _MODEL_INFO.validate_python(deployment.get("model_info") or _NO_MODEL_INFO)
+
+
+def _deployment_bills_provider_stated_cost(deployment: DeploymentTypedDict, call_types: Sequence[str]) -> bool:
+    model_info: Final = _deployment_model_info(deployment)
+    litellm_params: Final = deployment["litellm_params"]
+    if not use_custom_pricing_for_model({**litellm_params, "metadata": {"model_info": model_info}}):
+        return False
+    model_id: Final = model_info.get("id")
+    model: Final = litellm_params.get("model")
+    provider: Final = _deployment_billing_provider(litellm_params)
+    if _provider_bills_the_model_nothing(provider, model):
+        return False
+    return any(
+        _provider_states_a_cost_on(provider, model, call_type)
+        and deployment_price_yields_to_provider_stated_cost(
+            custom_llm_provider=provider,
+            router_model_id=model_id if isinstance(model_id, str) else None,
+            call_type=call_type,
+        )
+        for call_type in call_types
+    )
+
+
+def _provider_states_a_cost_on(provider: object, model: object, call_type: str) -> bool:
+    """OpenCode states a speech cost only for a model priced per audio token, and bills the rest by the character."""
+    if provider != OPENCODE_PROVIDER or call_type not in SPEECH_CALL_TYPES:
+        return True
+    return isinstance(model, str) and opencode_speech_bills_audio_tokens(model)
+
+
+def _provider_bills_the_model_nothing(provider: object, model: object) -> bool:
+    """Whether the provider states a cost of 0 for the model: the cost map prices it at 0, or, for a model the cost map
+    lacks, OpenRouter's ``:free`` naming of its free variants says so."""
+    if not isinstance(model, str):
+        return False
+    card: Final = rate_card(model)
+    if card is not None and card.input_cost_per_token is not None and card.output_cost_per_token is not None:
+        return card.input_cost_per_token == 0 and card.output_cost_per_token == 0
+    return provider == "openrouter" and model.endswith(":free")
+
+
 def _is_cost_explicitly_configured(deployments: Sequence[DeploymentTypedDict]) -> bool:
     """
     Check if any of the deployments has cost fields explicitly set in its
@@ -745,7 +818,7 @@ def _is_cost_explicitly_configured(deployments: Sequence[DeploymentTypedDict]) -
 
 def _deployment_rate_card(deployment: DeploymentTypedDict) -> RateCard | None:
     """The rate card of the cost map row a deployment registered under its id."""
-    model_id: Final = (deployment.get("model_info") or _EMPTY_COST_ENTRY).get("id")
+    model_id: Final = _deployment_model_info(deployment).get("id")
     return rate_card(model_id) if isinstance(model_id, str) else None
 
 
@@ -775,9 +848,31 @@ def _has_explicit_positive_cost(deployments: Sequence[DeploymentTypedDict]) -> b
     return False
 
 
+def _deployment_provider(litellm_params: Mapping[str, object]) -> object:
+    return litellm_params.get("custom_llm_provider") or str(litellm_params.get("model")).partition("/")[0]
+
+
+def _deployment_billing_provider(litellm_params: Mapping[str, object]) -> object:
+    """The provider a deployment's calls are sent to and billed by, resolved the way routing resolves it."""
+    if litellm_params.get("use_litellm_proxy") is True:
+        return "litellm_proxy"
+    model: Final = litellm_params.get("model")
+    provider: Final = litellm_params.get("custom_llm_provider")
+    api_base: Final = litellm_params.get("api_base")
+    try:
+        return get_llm_provider(
+            model=str(model),
+            custom_llm_provider=provider if isinstance(provider, str) else None,
+            api_base=api_base if isinstance(api_base, str) else None,
+        )[1]
+    except litellm.exceptions.BadRequestError:
+        return _deployment_provider(litellm_params)
+
+
 def _deployment_query_price(litellm_params: Mapping[str, object], cost_entry: Mapping[str, object]) -> float | None:
-    provider: Final = litellm_params.get("custom_llm_provider") or str(litellm_params.get("model")).partition("/")[0]
-    return decisions_request_price({**cost_entry, "litellm_provider": provider}, decisions_pricing_fields(cost_entry))
+    return decisions_request_price(
+        {**cost_entry, "litellm_provider": _deployment_provider(litellm_params)}, decisions_pricing_fields(cost_entry)
+    )
 
 
 _EMPTY_COST_ENTRY: Final[Mapping[str, object]] = MappingProxyType({})
@@ -1293,7 +1388,11 @@ def request_skips_budget_checks(
         or is_zero_cost_mcp_tool_call(route=route, request_body=request_body)
     ):
         return True
-    return is_model_cost_zero(model=model, llm_router=llm_router)
+    return is_model_cost_zero(model=model, llm_router=llm_router, call_types=route_call_types(route))
+
+
+def route_call_types(route: str) -> tuple[str, ...]:
+    return tuple(call_type.value for call_type in get_call_types_for_route(route) or ())
 
 
 _OPAQUE_CONTROL_ITEMS: Final = TypeAdapter(tuple[object, ...])

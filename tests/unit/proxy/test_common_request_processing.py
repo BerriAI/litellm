@@ -13616,6 +13616,38 @@ class TestPreCallWithFallbacksOnLocalRateLimit:
         assert rig[3] == [primary_model, primary_model, fallback_model]
 
 
+def test_a_zero_priced_proxy_deployment_stays_a_free_fallback_target_for_a_free_model() -> None:
+    """The budget check refuses an over-budget caller on a zero-priced deployment whose provider states the cost, but
+    the pre-call fallback step still treats it as free, so a free model's fallback to it keeps working for callers
+    that never had a budget to check."""
+    from litellm.proxy.common_request_processing import _fallback_pricing_admits
+
+    router: Final = litellm.Router(
+        model_list=[
+            {
+                "model_name": "free-local",
+                "litellm_params": {
+                    "model": "ollama/qwen3:0.6b",
+                    "api_base": "http://localhost:11434",
+                    "input_cost_per_token": 0,
+                    "output_cost_per_token": 0,
+                },
+            },
+            {
+                "model_name": "zero-priced-proxy",
+                "litellm_params": {
+                    "model": "litellm_proxy/gpt-real",
+                    "api_base": "http://127.0.0.1:4000",
+                    "input_cost_per_token": 0,
+                    "output_cost_per_token": 0,
+                },
+            },
+        ]
+    )
+
+    assert _fallback_pricing_admits("free-local", "zero-priced-proxy", router) is True
+
+
 class _RecordingSuccessLogger(CustomLogger):
     def __init__(self):
         super().__init__()
