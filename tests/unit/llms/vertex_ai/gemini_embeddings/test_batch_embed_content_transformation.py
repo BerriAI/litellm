@@ -1750,13 +1750,99 @@ class TestEmbedContentConfigParams:
         assert request["embedContentConfig"] == {"autoTruncate": False, "audioTrackExtraction": audio_track_extraction}
 
     @pytest.mark.parametrize("request_for", _REQUEST_FOR)
-    def test_a_snake_case_extra_body_config_alone_is_sent_as_given(
+    def test_a_snake_case_extra_body_config_alone_is_sent_as_the_one_config(
         self, request_for: Callable[[Mapping[str, object]], Mapping[str, object]]
     ) -> None:
         request: Final = request_for({"extra_body": {"embed_content_config": {"auto_truncate": False}}})
 
-        assert request["embed_content_config"] == {"auto_truncate": False}
-        assert "embedContentConfig" not in request
+        assert request["embedContentConfig"] == {"autoTruncate": False}
+        assert "embed_content_config" not in request
+
+    @pytest.mark.parametrize("request_for", _REQUEST_FOR)
+    @pytest.mark.parametrize(
+        ("named_params", "config_field", "named_value"),
+        [
+            ({"dimensions": 768}, "outputDimensionality", 768),
+            ({"outputDimensionality": 768}, "outputDimensionality", 768),
+            ({"task_type": "RETRIEVAL_QUERY"}, "taskType", "RETRIEVAL_QUERY"),
+            ({"title": "Client title"}, "title", "Client title"),
+        ],
+    )
+    @pytest.mark.parametrize(
+        "config_source",
+        [
+            lambda config: {"embedContentConfig": config},
+            lambda config: {"embed_content_config": config},
+            lambda config: {"extra_body": {"embedContentConfig": config}},
+        ],
+        ids=["top-level-config", "snake-case-top-level-config", "extra-body-config"],
+    )
+    def test_a_named_param_replaces_the_same_field_in_a_config(
+        self,
+        request_for: Callable[[Mapping[str, object]], Mapping[str, object]],
+        named_params: dict[str, object],
+        config_field: str,
+        named_value: object,
+        config_source: Callable[[Mapping[str, object]], dict[str, object]],
+    ) -> None:
+        request: Final = request_for(
+            {**named_params, **config_source({config_field: "deployment value", "documentOcr": True})}
+        )
+
+        assert request["embedContentConfig"] == {config_field: named_value, "documentOcr": True}
+        assert request[config_field] == named_value
+
+    @pytest.mark.parametrize("request_for", _REQUEST_FOR)
+    def test_a_named_param_adds_nothing_to_a_config_that_leaves_its_field_unset(
+        self, request_for: Callable[[Mapping[str, object]], Mapping[str, object]]
+    ) -> None:
+        request: Final = request_for(
+            {"dimensions": 768, "task_type": "RETRIEVAL_QUERY", "embedContentConfig": {"documentOcr": True}}
+        )
+
+        assert request["embedContentConfig"] == {"documentOcr": True}
+
+    @pytest.mark.parametrize("request_for", _REQUEST_FOR)
+    @pytest.mark.parametrize(
+        ("snake_case_config", "camel_case_field"),
+        [
+            ({"output_dimensionality": 768}, "outputDimensionality"),
+            ({"task_type": "RETRIEVAL_QUERY"}, "taskType"),
+        ],
+    )
+    def test_both_config_spellings_of_any_field_merge_into_one_camel_case_field(
+        self,
+        request_for: Callable[[Mapping[str, object]], Mapping[str, object]],
+        snake_case_config: dict[str, object],
+        camel_case_field: str,
+    ) -> None:
+        request: Final = request_for(
+            {"embedContentConfig": {camel_case_field: "deployment value"}, "embed_content_config": snake_case_config}
+        )
+
+        assert request["embedContentConfig"] == {camel_case_field: "deployment value"}
+        assert "embed_content_config" not in request
+
+    @pytest.mark.parametrize("request_for", _REQUEST_FOR)
+    @pytest.mark.parametrize("spelling", ["embedContentConfig", "embed_content_config"])
+    def test_drop_params_drops_the_fields_google_has_no_config_field_for(
+        self, request_for: Callable[..., Mapping[str, object]], spelling: str
+    ) -> None:
+        kept: Final = request_for({spelling: {"fooBar": True, "documentOcr": True}}, drop_params=True)
+        dropped: Final = request_for({spelling: {"fooBar": True}}, drop_params=True)
+        sent: Final = request_for({spelling: {"fooBar": True, "documentOcr": True}})
+
+        assert kept["embedContentConfig"] == {"documentOcr": True}
+        assert "embedContentConfig" not in dropped
+        assert sent["embedContentConfig"] == {"fooBar": True, "documentOcr": True}
+
+    @pytest.mark.parametrize("request_for", _REQUEST_FOR)
+    def test_drop_params_leaves_an_extra_body_config_as_given(
+        self, request_for: Callable[..., Mapping[str, object]]
+    ) -> None:
+        request: Final = request_for({"extra_body": {"embedContentConfig": {"fooBar": True}}}, drop_params=True)
+
+        assert request["embedContentConfig"] == {"fooBar": True}
 
     @pytest.mark.parametrize("request_for", _REQUEST_FOR)
     @pytest.mark.parametrize("spelling", ["embedContentConfig", "embed_content_config"])

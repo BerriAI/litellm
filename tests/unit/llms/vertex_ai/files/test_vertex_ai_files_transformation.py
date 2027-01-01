@@ -1545,6 +1545,8 @@ class TestVertexEmbeddingsBatchInputTranslation:
         [
             {"audio_track_extraction": True},
             {"extra_body": {"embedContentConfig": {"audioTrackExtraction": True}}},
+            {"extra_body": {"embed_content_config": {"audio_track_extraction": True}}},
+            {"extra_body": {"embedContentConfig": {"audio_track_extraction": True}}},
         ],
     )
     def test_should_keep_a_window_with_no_frames_when_the_row_carries_audio_track_extraction(
@@ -1564,11 +1566,11 @@ class TestVertexEmbeddingsBatchInputTranslation:
     @pytest.mark.parametrize(
         "extra_body",
         [
-            {"embed_content_config": {"audio_track_extraction": True}},
-            {"embedContentConfig": {"audio_track_extraction": True}},
+            {"embed_content_config": {"audio_track_extraction": "false"}},
+            {"embedContentConfig": {"audioTrackExtraction": False}},
         ],
     )
-    def test_should_refuse_a_window_with_no_frames_when_the_row_drops_audio_track_extraction(
+    def test_should_refuse_a_window_with_no_frames_when_the_row_turns_off_audio_track_extraction(
         self, config: VertexAIFilesConfig, extra_body: Mapping[str, object]
     ) -> None:
         from litellm.llms.vertex_ai.common_utils import VertexAIError

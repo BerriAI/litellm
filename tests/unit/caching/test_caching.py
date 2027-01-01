@@ -990,6 +990,9 @@ _CHAT_REQUEST: Final = MappingProxyType({"model": "gpt-4o-mini", "messages": [{"
         ("return_multivector", False, True),
         ("embed_dtype", "float16", "float32"),
         ("truncate_prompt_tokens", 128, 512),
+        ("parameters", {"dimensions": 256}, {"dimensions": 1024}),
+        ("version", "1", "2"),
+        ("options", {"num_ctx": 64}, {"num_ctx": 2048}),
     ],
 )
 def test_default_embedding_cache_key_tells_apart_provider_params_that_change_the_vector(
