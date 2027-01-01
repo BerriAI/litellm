@@ -43,14 +43,19 @@ const ModelSettingsModal: React.FC<ModelSettingsModalProps> = ({ isVisible, onCa
   }, [isVisible, refetch]);
 
   const initialValues = useMemo(() => configToModelSettings(proxyConfigData), [proxyConfigData]);
-  const form = useZodForm(modelSettingsSchema, {
+  const formOptions = {
     defaultValues: initialValues,
     values: initialValues,
-    mode: "onTouched",
-  });
+    resetOptions: {
+      keepDirtyValues: true,
+      keepErrors: true,
+    },
+    mode: "onTouched" as const,
+  };
+  const form = useZodForm(modelSettingsSchema, formOptions);
 
   const resetForm = () => {
-    form.reset(initialValues);
+    form.reset(initialValues, { keepDirtyValues: false, keepErrors: false });
   };
 
   const { isSubmitting, onSubmit } = useFormSubmitLock(form, async (formValues: ModelSettingsFields) => {

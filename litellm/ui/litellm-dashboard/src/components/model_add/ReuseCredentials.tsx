@@ -59,14 +59,19 @@ const ReuseCredentialsModal: React.FC<ReuseCredentialsModalProps> = ({
     () => ({ credential_name: existingCredential?.credential_name ?? "" }),
     [existingCredential?.credential_name],
   );
-  const form = useZodForm(reuseCredentialsSchema, {
+  const formOptions = {
     defaultValues: initialValues,
     values: initialValues,
-    mode: "onTouched",
-  });
+    resetOptions: {
+      keepDirtyValues: true,
+      keepErrors: true,
+    },
+    mode: "onTouched" as const,
+  };
+  const form = useZodForm(reuseCredentialsSchema, formOptions);
 
   const resetForm = () => {
-    form.reset(initialValues);
+    form.reset(initialValues, { keepDirtyValues: false, keepErrors: false });
   };
 
   const { isSubmitting, onSubmit } = useFormSubmitLock(form, async (values: ReuseCredentialsFormValues) => {

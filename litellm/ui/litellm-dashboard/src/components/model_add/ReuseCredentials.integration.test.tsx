@@ -195,6 +195,36 @@ describe("ReuseCredentialsModal", () => {
     expect(onAddCredential).not.toHaveBeenCalled();
   });
 
+  it("preserves a user-typed name when existingCredential finishes loading", async () => {
+    const onCancel = vi.fn();
+    const onAddCredential = vi.fn();
+    const setIsCredentialModalOpen = vi.fn();
+    const { rerender } = renderWithProviders(
+      <ReuseCredentialsModal
+        isVisible
+        onCancel={onCancel}
+        onAddCredential={onAddCredential}
+        existingCredential={null}
+        setIsCredentialModalOpen={setIsCredentialModalOpen}
+      />,
+    );
+
+    const nameInput = screen.getByLabelText("Credential Name:");
+    fireEvent.change(nameInput, { target: { value: "my-custom-name" } });
+
+    rerender(
+      <ReuseCredentialsModal
+        isVisible
+        onCancel={onCancel}
+        onAddCredential={onAddCredential}
+        existingCredential={EXISTING_CREDENTIAL}
+        setIsCredentialModalOpen={setIsCredentialModalOpen}
+      />,
+    );
+
+    expect(screen.getByLabelText("Credential Name:")).toHaveValue("my-custom-name");
+  });
+
   it("submits on Enter from the name field", async () => {
     const user = userEvent.setup();
     const { onAddCredential } = renderModal();
