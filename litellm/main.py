@@ -238,6 +238,7 @@ from litellm.types.completion import (
     CompletionDispatchContext,
     _CompletionDispatchResult,
 )
+from litellm.types.integrations.custom_logger import provider_stream_params
 from litellm.types.litellm_params import (
     PROMPT_MANAGEMENT_APPLIED,
     ControlOptions,
@@ -1118,9 +1119,10 @@ async def acompletion(
     try:
         # Use a partial function to pass your keyword arguments
         kwargs.pop("acompletion", None)
+        provider_stream: Final = provider_stream_params(request_kwargs)
         func: Final = partial(
             completion,
-            **{**completion_kwargs, **prompt_overrides},
+            **{**completion_kwargs, **prompt_overrides, **provider_stream},
             **{**without(request_kwargs, *prompt_overrides), **prompt_management_marker},
         )
 
@@ -1134,13 +1136,18 @@ async def acompletion(
                 response = _model_response_from_cached_dict(init_response)
             response = init_response
         elif asyncio.iscoroutine(init_response):
-            response = await _resolved_or_resent_on_converse(
-                init_response,
-                model,
-                lambda: loop.run_in_executor(None, partial(ctx.run, partial(func, _skip_responses_api_bridge=True))),
+            response = await _read_to_end_when(
+                bool(provider_stream),
+                await _resolved_or_resent_on_converse(
+                    init_response,
+                    model,
+                    lambda: loop.run_in_executor(
+                        None, partial(ctx.run, partial(func, _skip_responses_api_bridge=True))
+                    ),
+                ),
             )
         else:
-            response = init_response
+            response = await _read_to_end_when(bool(provider_stream), init_response)
 
         if (
             custom_llm_provider == "text-completion-openai"
@@ -1203,6 +1210,14 @@ async def acompletion(
             completion_kwargs={**completion_kwargs, **prompt_overrides},
             extra_kwargs=kwargs,
         )
+
+
+async def _read_to_end_when(
+    streamed_for_the_timeout: bool, response: ModelResponse | CustomStreamWrapper
+) -> ModelResponse | CustomStreamWrapper:
+    if streamed_for_the_timeout and isinstance(response, CustomStreamWrapper):
+        return await response.read_to_end()
+    return response
 
 
 async def _resolved_or_resent_on_converse(
