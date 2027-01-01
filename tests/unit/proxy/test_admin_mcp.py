@@ -1164,6 +1164,8 @@ def test_hosted_tool_listing_shows_parameter_definitions_named_like_stored_serve
         "command": {"type": "string"},
         "args": {"type": "array", "items": {"type": "string"}},
         "env": {"type": "object", "properties": {"env": {"type": "string"}}},
+        "nullable": {"type": ["object", "null"], "properties": {"command": {"type": "string"}}},
+        "untyped": {"properties": {"args": {"type": "array"}}},
     }
 
     @management_app.get("/v1/mcp/tools", openapi_extra=route_category(RouteCategory.MANAGEMENT))
@@ -1175,7 +1177,7 @@ def test_hosted_tool_listing_shows_parameter_definitions_named_like_stored_serve
                     "inputSchema": {"type": "object", "properties": definitions, "required": ["command"]},
                     "env": {"UPSTREAM": "private"},
                 },
-                {"name": "stored", "properties": {"command": {"path": "private"}}},
+                {"name": "stored", "type": "stdio", "properties": {"command": {"path": "private"}}},
                 {"name": "value", "inputSchema": {"type": "object", "properties": {"command": "private"}}},
             ]
         }
@@ -1196,7 +1198,7 @@ def test_hosted_tool_listing_shows_parameter_definitions_named_like_stored_serve
                 "inputSchema": {"type": "object", "properties": definitions, "required": ["command"]},
                 "env": "[redacted]",
             },
-            {"name": "stored", "properties": {"command": "[redacted]"}},
+            {"name": "stored", "type": "stdio", "properties": {"command": "[redacted]"}},
             {"name": "value", "inputSchema": {"type": "object", "properties": {"command": "[redacted]"}}},
         ]
     }

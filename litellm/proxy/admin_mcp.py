@@ -599,7 +599,8 @@ def _redacted(fields: Mapping[str, "JsonValue | _Held"], mcp: bool = False) -> M
 
     safe_fields: Final = {key: safe(key, item) for key, item in fields.items()}
     properties: Final = safe_fields.get("properties")
-    if fields.get("type") != "object" or not isinstance(properties, dict):
+    kind: Final = fields.get("type", "object")
+    if "object" not in (kind if isinstance(kind, list) else [kind]) or not isinstance(properties, dict):
         return safe_fields
     shown: Final = {key: item.definition if isinstance(item, _Held) else item for key, item in properties.items()}
     return {**safe_fields, "properties": shown}
