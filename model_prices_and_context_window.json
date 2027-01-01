@@ -41701,20 +41701,20 @@
     },
     "gemini/gemini-3.7-flash": {
         "prompt_cache_min_tokens": 4096,
-        "cache_read_input_token_cost": 7.5e-08,
-        "cache_read_input_token_cost_batches": 3.75e-08,
-        "cache_read_input_token_cost_flex": 3.75e-08,
-        "input_cost_per_token": 7.5e-07,
-        "input_cost_per_token_batches": 3.75e-07,
-        "input_cost_per_token_flex": 3.75e-07,
+        "cache_read_input_token_cost": 1.5e-07,
+        "cache_read_input_token_cost_batches": 7.5e-08,
+        "cache_read_input_token_cost_flex": 7.5e-08,
+        "input_cost_per_token": 1.5e-06,
+        "input_cost_per_token_batches": 7.5e-07,
+        "input_cost_per_token_flex": 7.5e-07,
         "litellm_provider": "gemini",
         "max_input_tokens": 1048576,
         "max_output_tokens": 65536,
         "mode": "chat",
-        "output_cost_per_reasoning_token": 3.75e-06,
-        "output_cost_per_token": 3.75e-06,
-        "output_cost_per_token_batches": 1.875e-06,
-        "output_cost_per_token_flex": 1.875e-06,
+        "output_cost_per_reasoning_token": 7.5e-06,
+        "output_cost_per_token": 7.5e-06,
+        "output_cost_per_token_batches": 3.75e-06,
+        "output_cost_per_token_flex": 3.75e-06,
         "rpm": 2000,
         "source": "https://ai.google.dev/gemini-api/docs/deprecations",
         "supported_endpoints": [
@@ -41751,9 +41751,9 @@
         "supports_search_tools_with_functions": true,
         "supports_native_streaming": true,
         "tpm": 800000,
-        "input_cost_per_token_priority": 1.35e-06,
-        "output_cost_per_token_priority": 6.75e-06,
-        "cache_read_input_token_cost_priority": 1.35e-07,
+        "input_cost_per_token_priority": 2.7e-06,
+        "output_cost_per_token_priority": 1.35e-05,
+        "cache_read_input_token_cost_priority": 2.7e-07,
         "search_context_cost_per_query": {
             "search_context_size_low": 0.014,
             "search_context_size_medium": 0.014,
@@ -41763,9 +41763,6 @@
         "web_search_billing_unit": "per_query",
         "google_maps_grounding_cost_per_query": 0.014,
         "successor_model": "gemini/gemini-3.8-flash",
-        "scheduled_pricing": [
-            {"effective_at":"2027-01-01T08:00:00Z","cache_read_input_token_cost":1.5e-07,"cache_read_input_token_cost_batches":7.5e-08,"cache_read_input_token_cost_flex":7.5e-08,"input_cost_per_token":1.5e-06,"input_cost_per_token_batches":7.5e-07,"input_cost_per_token_flex":7.5e-07,"output_cost_per_reasoning_token":7.5e-06,"output_cost_per_token":7.5e-06,"output_cost_per_token_batches":3.75e-06,"output_cost_per_token_flex":3.75e-06,"input_cost_per_token_priority":2.7e-06,"output_cost_per_token_priority":1.35e-05,"cache_read_input_token_cost_priority":2.7e-07,"source":"https://ai.google.dev/gemini-api/docs/pricing"}
-        ],
         "gemini_supports_function_call_id": true,
         "gemini_supports_penalty_parameters": false,
         "gemini_uses_thinking_level": true,
@@ -41774,7 +41771,7 @@
         "gemini_uses_v1alpha_api": true,
         "gemini_supports_response_json_schema": true,
         "gemini_chat_model_config": {
-            "output_cost_per_reasoning_token": 3.75e-06,
+            "output_cost_per_reasoning_token": 7.5e-06,
             "requires_thought_signature": true,
             "supports_function_call_id": true,
             "supports_integer_enums": true,
@@ -92905,6 +92902,8 @@
         "input_cost_per_token_batches": 6.875e-07,
         "input_cost_per_token_priority": 2.75e-06,
         "litellm_provider": "azure",
+        "max_input_tokens": 272000,
+        "max_output_tokens": 128000,
         "mode": "chat",
         "output_cost_per_token": 1.1e-05,
         "output_cost_per_token_batches": 5.5e-06,
@@ -92914,7 +92913,29 @@
             "search_context_size_low": 0.014,
             "search_context_size_medium": 0.014
         },
-        "source": "https://prices.azure.com/api/retail/prices?$filter=serviceName%20eq%20'Foundry%20Models'%20and%20armRegionName%20eq%20'eastus'%20and%20priceType%20eq%20'Consumption'"
+        "source": "https://prices.azure.com/api/retail/prices?$filter=serviceName%20eq%20'Foundry%20Models'%20and%20armRegionName%20eq%20'eastus'%20and%20priceType%20eq%20'Consumption'",
+        "supported_endpoints": [
+            "/v1/chat/completions",
+            "/v1/batch",
+            "/v1/responses"
+        ],
+        "supported_modalities": [
+            "text",
+            "image"
+        ],
+        "supported_output_modalities": [
+            "text"
+        ],
+        "supports_function_calling": true,
+        "supports_native_streaming": true,
+        "supports_parallel_function_calling": true,
+        "supports_pdf_input": true,
+        "supports_prompt_caching": true,
+        "supports_reasoning": true,
+        "supports_response_schema": true,
+        "supports_system_messages": true,
+        "supports_tool_choice": true,
+        "supports_vision": true
     },
     "azure/eu/gpt-5-codex": {
         "deprecation_date": "2027-03-17",
@@ -92941,6 +92962,8 @@
         "input_cost_per_token_batches": 1.375e-07,
         "input_cost_per_token_priority": 4.95e-07,
         "litellm_provider": "azure",
+        "max_input_tokens": 272000,
+        "max_output_tokens": 128000,
         "mode": "chat",
         "output_cost_per_token": 2.2e-06,
         "output_cost_per_token_batches": 1.1e-06,
@@ -92950,7 +92973,29 @@
             "search_context_size_low": 0.014,
             "search_context_size_medium": 0.014
         },
-        "source": "https://prices.azure.com/api/retail/prices?$filter=serviceName%20eq%20'Foundry%20Models'%20and%20armRegionName%20eq%20'eastus'%20and%20priceType%20eq%20'Consumption'"
+        "source": "https://prices.azure.com/api/retail/prices?$filter=serviceName%20eq%20'Foundry%20Models'%20and%20armRegionName%20eq%20'eastus'%20and%20priceType%20eq%20'Consumption'",
+        "supported_endpoints": [
+            "/v1/chat/completions",
+            "/v1/batch",
+            "/v1/responses"
+        ],
+        "supported_modalities": [
+            "text",
+            "image"
+        ],
+        "supported_output_modalities": [
+            "text"
+        ],
+        "supports_function_calling": true,
+        "supports_native_streaming": true,
+        "supports_parallel_function_calling": true,
+        "supports_pdf_input": true,
+        "supports_prompt_caching": true,
+        "supports_reasoning": true,
+        "supports_response_schema": true,
+        "supports_system_messages": true,
+        "supports_tool_choice": true,
+        "supports_vision": true
     },
     "azure/eu/gpt-5-nano": {
         "deprecation_date": "2027-02-09",
@@ -92961,6 +93006,8 @@
         "input_cost_per_token": 5.5e-08,
         "input_cost_per_token_batches": 2.75e-08,
         "litellm_provider": "azure",
+        "max_input_tokens": 272000,
+        "max_output_tokens": 128000,
         "mode": "chat",
         "output_cost_per_token": 4.4e-07,
         "output_cost_per_token_batches": 2.2e-07,
@@ -92969,7 +93016,29 @@
             "search_context_size_low": 0.014,
             "search_context_size_medium": 0.014
         },
-        "source": "https://prices.azure.com/api/retail/prices?$filter=serviceName%20eq%20'Foundry%20Models'%20and%20armRegionName%20eq%20'eastus'%20and%20priceType%20eq%20'Consumption'"
+        "source": "https://prices.azure.com/api/retail/prices?$filter=serviceName%20eq%20'Foundry%20Models'%20and%20armRegionName%20eq%20'eastus'%20and%20priceType%20eq%20'Consumption'",
+        "supported_endpoints": [
+            "/v1/chat/completions",
+            "/v1/batch",
+            "/v1/responses"
+        ],
+        "supported_modalities": [
+            "text",
+            "image"
+        ],
+        "supported_output_modalities": [
+            "text"
+        ],
+        "supports_function_calling": true,
+        "supports_native_streaming": true,
+        "supports_parallel_function_calling": true,
+        "supports_pdf_input": true,
+        "supports_prompt_caching": true,
+        "supports_reasoning": true,
+        "supports_response_schema": true,
+        "supports_system_messages": true,
+        "supports_tool_choice": true,
+        "supports_vision": true
     },
     "azure/eu/gpt-5-pro": {
         "deprecation_date": "2027-04-07",
@@ -93597,6 +93666,8 @@
         "input_cost_per_token_batches": 6.875e-07,
         "input_cost_per_token_priority": 2.75e-06,
         "litellm_provider": "azure",
+        "max_input_tokens": 272000,
+        "max_output_tokens": 128000,
         "mode": "chat",
         "output_cost_per_token": 1.1e-05,
         "output_cost_per_token_batches": 5.5e-06,
@@ -93606,7 +93677,29 @@
             "search_context_size_low": 0.014,
             "search_context_size_medium": 0.014
         },
-        "source": "https://prices.azure.com/api/retail/prices?$filter=serviceName%20eq%20'Foundry%20Models'%20and%20armRegionName%20eq%20'eastus'%20and%20priceType%20eq%20'Consumption'"
+        "source": "https://prices.azure.com/api/retail/prices?$filter=serviceName%20eq%20'Foundry%20Models'%20and%20armRegionName%20eq%20'eastus'%20and%20priceType%20eq%20'Consumption'",
+        "supported_endpoints": [
+            "/v1/chat/completions",
+            "/v1/batch",
+            "/v1/responses"
+        ],
+        "supported_modalities": [
+            "text",
+            "image"
+        ],
+        "supported_output_modalities": [
+            "text"
+        ],
+        "supports_function_calling": true,
+        "supports_native_streaming": true,
+        "supports_parallel_function_calling": true,
+        "supports_pdf_input": true,
+        "supports_prompt_caching": true,
+        "supports_reasoning": true,
+        "supports_response_schema": true,
+        "supports_system_messages": true,
+        "supports_tool_choice": true,
+        "supports_vision": true
     },
     "azure/us/gpt-5-codex": {
         "deprecation_date": "2027-03-17",
@@ -93633,6 +93726,8 @@
         "input_cost_per_token_batches": 1.375e-07,
         "input_cost_per_token_priority": 4.95e-07,
         "litellm_provider": "azure",
+        "max_input_tokens": 272000,
+        "max_output_tokens": 128000,
         "mode": "chat",
         "output_cost_per_token": 2.2e-06,
         "output_cost_per_token_batches": 1.1e-06,
@@ -93642,7 +93737,29 @@
             "search_context_size_low": 0.014,
             "search_context_size_medium": 0.014
         },
-        "source": "https://prices.azure.com/api/retail/prices?$filter=serviceName%20eq%20'Foundry%20Models'%20and%20armRegionName%20eq%20'eastus'%20and%20priceType%20eq%20'Consumption'"
+        "source": "https://prices.azure.com/api/retail/prices?$filter=serviceName%20eq%20'Foundry%20Models'%20and%20armRegionName%20eq%20'eastus'%20and%20priceType%20eq%20'Consumption'",
+        "supported_endpoints": [
+            "/v1/chat/completions",
+            "/v1/batch",
+            "/v1/responses"
+        ],
+        "supported_modalities": [
+            "text",
+            "image"
+        ],
+        "supported_output_modalities": [
+            "text"
+        ],
+        "supports_function_calling": true,
+        "supports_native_streaming": true,
+        "supports_parallel_function_calling": true,
+        "supports_pdf_input": true,
+        "supports_prompt_caching": true,
+        "supports_reasoning": true,
+        "supports_response_schema": true,
+        "supports_system_messages": true,
+        "supports_tool_choice": true,
+        "supports_vision": true
     },
     "azure/us/gpt-5-nano": {
         "deprecation_date": "2027-02-09",
@@ -93653,6 +93770,8 @@
         "input_cost_per_token": 5.5e-08,
         "input_cost_per_token_batches": 2.75e-08,
         "litellm_provider": "azure",
+        "max_input_tokens": 272000,
+        "max_output_tokens": 128000,
         "mode": "chat",
         "output_cost_per_token": 4.4e-07,
         "output_cost_per_token_batches": 2.2e-07,
@@ -93661,7 +93780,29 @@
             "search_context_size_low": 0.014,
             "search_context_size_medium": 0.014
         },
-        "source": "https://prices.azure.com/api/retail/prices?$filter=serviceName%20eq%20'Foundry%20Models'%20and%20armRegionName%20eq%20'eastus'%20and%20priceType%20eq%20'Consumption'"
+        "source": "https://prices.azure.com/api/retail/prices?$filter=serviceName%20eq%20'Foundry%20Models'%20and%20armRegionName%20eq%20'eastus'%20and%20priceType%20eq%20'Consumption'",
+        "supported_endpoints": [
+            "/v1/chat/completions",
+            "/v1/batch",
+            "/v1/responses"
+        ],
+        "supported_modalities": [
+            "text",
+            "image"
+        ],
+        "supported_output_modalities": [
+            "text"
+        ],
+        "supports_function_calling": true,
+        "supports_native_streaming": true,
+        "supports_parallel_function_calling": true,
+        "supports_pdf_input": true,
+        "supports_prompt_caching": true,
+        "supports_reasoning": true,
+        "supports_response_schema": true,
+        "supports_system_messages": true,
+        "supports_tool_choice": true,
+        "supports_vision": true
     },
     "azure/us/gpt-5-pro": {
         "deprecation_date": "2027-04-07",
@@ -160084,23 +160225,14 @@
         ],
         "max_input_tokens": 1048576,
         "max_output_tokens": 65536,
-        "input_cost_per_token": 7.5e-07,
-        "output_cost_per_token": 3.75e-06,
-        "cache_read_input_token_cost": 7.5e-08,
-        "input_cost_per_audio_token": 7.5e-07,
+        "input_cost_per_token": 1.5e-06,
+        "output_cost_per_token": 7.5e-06,
+        "cache_read_input_token_cost": 1.5e-07,
+        "input_cost_per_audio_token": 1.5e-06,
         "input_cost_per_token_batches": 3.75e-07,
         "output_cost_per_token_batches": 1.875e-06,
         "cache_read_input_token_cost_batches": 3.75e-08,
         "input_cost_per_audio_token_batches": 3.75e-07,
-        "scheduled_pricing": [
-            {
-                "input_cost_per_token": 1.5e-06,
-                "output_cost_per_token": 7.5e-06,
-                "cache_read_input_token_cost": 1.5e-07,
-                "input_cost_per_audio_token": 1.5e-06,
-                "effective_at": "2027-01-01T08:00:00Z"
-            }
-        ],
         "supports_function_calling": true,
         "supports_reasoning": true,
         "reasoning_effort_levels": [
@@ -160130,19 +160262,10 @@
         ],
         "max_input_tokens": 1048576,
         "max_output_tokens": 65536,
-        "input_cost_per_token": 7.5e-07,
-        "output_cost_per_token": 3.75e-06,
-        "cache_read_input_token_cost": 7.5e-08,
-        "input_cost_per_audio_token": 7.5e-07,
-        "scheduled_pricing": [
-            {
-                "input_cost_per_token": 1.5e-06,
-                "output_cost_per_token": 7.5e-06,
-                "cache_read_input_token_cost": 1.5e-07,
-                "input_cost_per_audio_token": 1.5e-06,
-                "effective_at": "2027-01-01T08:00:00Z"
-            }
-        ],
+        "input_cost_per_token": 1.5e-06,
+        "output_cost_per_token": 7.5e-06,
+        "cache_read_input_token_cost": 1.5e-07,
+        "input_cost_per_audio_token": 1.5e-06,
         "supports_function_calling": true,
         "supports_reasoning": true,
         "reasoning_effort_levels": [
@@ -160171,23 +160294,14 @@
         ],
         "max_input_tokens": 1048576,
         "max_output_tokens": 65536,
-        "input_cost_per_token": 7.5e-07,
-        "output_cost_per_token": 3.75e-06,
-        "cache_read_input_token_cost": 7.5e-08,
-        "input_cost_per_audio_token": 7.5e-07,
+        "input_cost_per_token": 1.5e-06,
+        "output_cost_per_token": 7.5e-06,
+        "cache_read_input_token_cost": 1.5e-07,
+        "input_cost_per_audio_token": 1.5e-06,
         "input_cost_per_token_batches": 3.75e-07,
         "output_cost_per_token_batches": 1.875e-06,
         "cache_read_input_token_cost_batches": 3.75e-08,
         "input_cost_per_audio_token_batches": 3.75e-07,
-        "scheduled_pricing": [
-            {
-                "input_cost_per_token": 1.5e-06,
-                "output_cost_per_token": 7.5e-06,
-                "cache_read_input_token_cost": 1.5e-07,
-                "input_cost_per_audio_token": 1.5e-06,
-                "effective_at": "2027-01-01T08:00:00Z"
-            }
-        ],
         "supports_function_calling": true,
         "supports_reasoning": true,
         "reasoning_effort_levels": [
@@ -160216,17 +160330,9 @@
         ],
         "max_input_tokens": 8192,
         "max_output_tokens": 16384,
-        "input_cost_per_token": 5e-07,
-        "output_cost_per_audio_token": 6e-06,
-        "output_cost_per_token": 6e-06,
-        "scheduled_pricing": [
-            {
-                "input_cost_per_token": 1e-06,
-                "output_cost_per_audio_token": 1.2e-05,
-                "output_cost_per_token": 1.2e-05,
-                "effective_at": "2027-01-01T08:00:00Z"
-            }
-        ],
+        "input_cost_per_token": 1e-06,
+        "output_cost_per_audio_token": 1.2e-05,
+        "output_cost_per_token": 1.2e-05,
         "supports_function_calling": false,
         "supports_reasoning": false,
         "supports_vision": false,
@@ -160246,17 +160352,9 @@
         ],
         "max_input_tokens": 8192,
         "max_output_tokens": 16384,
-        "input_cost_per_token": 5e-07,
-        "output_cost_per_audio_token": 9e-06,
-        "output_cost_per_token": 9e-06,
-        "scheduled_pricing": [
-            {
-                "input_cost_per_token": 1e-06,
-                "output_cost_per_audio_token": 1.8e-05,
-                "output_cost_per_token": 1.8e-05,
-                "effective_at": "2027-01-01T08:00:00Z"
-            }
-        ],
+        "input_cost_per_token": 1e-06,
+        "output_cost_per_audio_token": 1.8e-05,
+        "output_cost_per_token": 1.8e-05,
         "supports_function_calling": false,
         "supports_reasoning": false,
         "supports_vision": false,
