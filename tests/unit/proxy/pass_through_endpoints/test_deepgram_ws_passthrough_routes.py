@@ -3,7 +3,7 @@ target URL."""
 
 import asyncio
 import json
-from collections.abc import Mapping
+from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import dataclass
 from types import MappingProxyType, SimpleNamespace
 from typing import Final
@@ -687,4 +687,38 @@ def test_deepgram_speak_refuses_a_voice_the_key_is_not_allowed(query: str, monke
                 pass
 
     assert disconnect.value.code == 1008
+    assert relay.calls == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "serve, path",
+    [(_serve, "/deepgram/v1/listen"), (_serve_speak, "/deepgram/v1/speak")],
+    ids=["listen", "speak"],
+)
+async def test_a_deepgram_session_whose_pass_through_credential_is_not_loaded_closes_naming_it(
+    serve: Callable[[_FakeWebSocket], Awaitable[_FakeRelay]], path: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    llm_router: Final = litellm.Router(
+        model_list=[
+            {
+                "model_name": "nova",
+                "litellm_params": {
+                    "model": "deepgram/nova-3",
+                    "litellm_credential_name": "dg-gone",
+                    "use_in_pass_through": True,
+                },
+            }
+        ]
+    )
+    monkeypatch.setattr("litellm.proxy.proxy_server.llm_router", llm_router)
+    monkeypatch.setattr(litellm, "credential_list", [])
+    monkeypatch.setenv("DEEPGRAM_API_KEY", "dg-env-key")
+    websocket: Final = _FakeWebSocket(path, "model=nova-3")
+
+    relay: Final = await serve(websocket)
+
+    assert websocket.closed is not None
+    assert websocket.closed[0] == 1008
+    assert websocket.closed[1] == "No credential named 'dg-gone' is loaded"
     assert relay.calls == []

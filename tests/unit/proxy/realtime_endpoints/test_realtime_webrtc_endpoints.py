@@ -984,6 +984,63 @@ async def test_realtime_websocket_phase2_failure_sends_error_event_and_reasoned_
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("credential_name", "deployment_params", "team_metadata"),
+    [
+        pytest.param(
+            "rt-deployment-gone",
+            {"model": "openai/gpt-realtime", "litellm_credential_name": "rt-deployment-gone"},
+            None,
+            id="deployment",
+        ),
+        pytest.param(
+            "rt-team-gone",
+            {"model": "openai/gpt-realtime", "api_key": "deployment-own-key"},
+            {"model_config": {"gpt-realtime": {"openai": {"litellm_credentials": "rt-team-gone"}}}},
+            id="team-model-config",
+        ),
+    ],
+)
+async def test_realtime_websocket_on_an_unloaded_credential_names_it_as_a_client_error(
+    monkeypatch: pytest.MonkeyPatch,
+    credential_name: str,
+    deployment_params: Mapping[str, str],
+    team_metadata: Mapping[str, object] | None,
+) -> None:
+    from litellm.proxy import proxy_server
+
+    model_list: Final = [  # mutable-ok: Router takes a list of deployments
+        {"model_name": "gpt-realtime", "litellm_params": dict(deployment_params)}
+    ]
+    monkeypatch.setattr(litellm, "enable_model_config_credential_overrides", True)
+    monkeypatch.setattr(proxy_server, "llm_router", litellm.Router(model_list=model_list))
+    monkeypatch.setattr(proxy_server, "llm_model_list", model_list)
+    events: Final[list[tuple[str, object]]] = []  # mutable-ok: records what the client socket was sent, in order
+    websocket: Final = MagicMock()
+    websocket.headers = {}
+    websocket.scope = {"headers": []}
+    websocket.accept = AsyncMock()
+    websocket.send_text = AsyncMock(side_effect=lambda payload: events.append(("send_text", payload)))
+    websocket.close = AsyncMock(side_effect=lambda **kwargs: events.append(("close", kwargs)))
+
+    await proxy_server.realtime_websocket_endpoint(
+        websocket=websocket,
+        model="gpt-realtime",
+        intent=None,
+        guardrails=None,
+        user_api_key_dict=UserAPIKeyAuth(models=["*"], team_metadata=dict(team_metadata or {})),
+    )
+
+    assert [name for name, _ in events] == ["send_text", "close"]
+    error_event: Final = json.loads(str(events[0][1]))
+    close_kwargs: Final = events[1][1]
+    assert isinstance(close_kwargs, dict)
+    assert (error_event["error"]["type"], close_kwargs["code"]) == ("invalid_request_error", 1008)
+    assert credential_name in error_event["error"]["message"]
+    assert close_kwargs["reason"] == f"No credential named {credential_name!r} is loaded"
+
+
+@pytest.mark.asyncio
 async def test_realtime_websocket_phase2_failure_on_closed_socket_does_not_escape():
     """The lower handler layer may have already closed the client socket before
     the phase-2 handler runs (it closes on backend failures itself, then can

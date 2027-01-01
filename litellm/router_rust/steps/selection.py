@@ -265,6 +265,18 @@ class StrategySelectors:
         return selector is not None and self._overrides.get(strategy) is selector
 
 
+def _names_unloaded_credential(deployment: Mapping[str, object]) -> bool:
+    from litellm.utils import names_unloaded_credential
+
+    params: Final = as_str_mapping(deployment.get("litellm_params"))
+    return params is not None and names_unloaded_credential(params)
+
+
+def _servable(deployments: list[dict[str, object]]) -> list[dict[str, object]]:  # mutable-ok: the selectors take a list
+    loaded: Final = [deployment for deployment in deployments if not _names_unloaded_credential(deployment)]
+    return loaded or deployments
+
+
 async def pick_async(
     strategy: str,
     selector: Selector,
@@ -277,25 +289,26 @@ async def pick_async(
     routable_group: RoutableGroup = no_routable_group,
 ) -> object:
     """``_select_deployment_async``; ``reserve``: least-busy holds the pick for the request's call."""
+    servable: Final = _servable(deployments)
     match selector:
         case LeastBusyLoggingHandler() if strategy == "least-busy":
             return await selector.async_get_available_deployments(
                 model_group=model,
-                healthy_deployments=deployments,
+                healthy_deployments=servable,
                 reserve=reserve,
                 call_id=call_id_of(CALL_IDENTITY.validate_python(request_kwargs or {})),
             )  # pyright: ignore[reportUnknownMemberType, reportUnknownVariableType]  # the selectors return untyped deployment dicts
         case LowestTPMLoggingHandler() if strategy == "usage-based-routing":
             return await selector.async_get_available_deployments(  # pyright: ignore[reportUnknownMemberType, reportUnknownVariableType]  # the selectors return untyped deployment dicts
                 model_group=model,
-                healthy_deployments=deployments,
+                healthy_deployments=servable,
                 messages=messages,  # pyright: ignore[reportArgumentType]  # the request's messages, as given
                 input=input,  # pyright: ignore[reportArgumentType]  # same
             )
         case LowestTPMLoggingHandler_v2() if strategy == "usage-based-routing-v2":
             return await selector.async_get_available_deployments(  # pyright: ignore[reportUnknownMemberType, reportUnknownVariableType]  # the selectors return untyped deployment dicts
                 model_group=model,
-                healthy_deployments=deployments,
+                healthy_deployments=servable,
                 messages=messages,  # pyright: ignore[reportArgumentType]  # same
                 input=input,  # pyright: ignore[reportArgumentType]  # same
                 routable_group=routable_group,
@@ -303,14 +316,14 @@ async def pick_async(
         case LowestCostLoggingHandler() if strategy == "cost-based-routing":
             return await selector.async_get_available_deployments(  # pyright: ignore[reportUnknownMemberType, reportUnknownVariableType]  # the selectors return untyped deployment dicts
                 model_group=model,
-                healthy_deployments=deployments,
+                healthy_deployments=servable,
                 messages=messages,  # pyright: ignore[reportArgumentType]  # same
                 input=input,  # pyright: ignore[reportArgumentType]  # same
             )
         case LowestLatencyLoggingHandler() if strategy == "latency-based-routing":
             return await selector.async_get_available_deployments(  # pyright: ignore[reportUnknownMemberType, reportUnknownVariableType]  # the selectors return untyped deployment dicts
                 model_group=model,
-                healthy_deployments=deployments,
+                healthy_deployments=servable,
                 messages=messages,  # pyright: ignore[reportArgumentType]  # same
                 input=input,  # pyright: ignore[reportArgumentType]  # same
                 request_kwargs=request_kwargs,
@@ -331,25 +344,26 @@ def pick_sync(
     routable_group: RoutableGroup = no_routable_group,
 ) -> object:
     """``_select_deployment_sync``: cost-based routing has no sync pick."""
+    servable: Final = _servable(deployments)
     match selector:
         case LeastBusyLoggingHandler() if strategy == "least-busy":
             return selector.get_available_deployments(
                 model_group=model,
-                healthy_deployments=deployments,
+                healthy_deployments=servable,
                 reserve=reserve,
                 call_id=call_id_of(CALL_IDENTITY.validate_python(request_kwargs or {})),
             )  # pyright: ignore[reportUnknownMemberType, reportUnknownVariableType]  # the selectors return untyped deployment dicts
         case LowestTPMLoggingHandler() if strategy == "usage-based-routing":
             return selector.get_available_deployments(  # pyright: ignore[reportUnknownMemberType, reportUnknownVariableType]  # the selectors return untyped deployment dicts
                 model_group=model,
-                healthy_deployments=deployments,
+                healthy_deployments=servable,
                 messages=messages,  # pyright: ignore[reportArgumentType]  # same
                 input=input,  # pyright: ignore[reportArgumentType]  # same
             )
         case LowestTPMLoggingHandler_v2() if strategy == "usage-based-routing-v2":
             return selector.get_available_deployments(  # pyright: ignore[reportUnknownMemberType, reportUnknownVariableType]  # the selectors return untyped deployment dicts
                 model_group=model,
-                healthy_deployments=deployments,
+                healthy_deployments=servable,
                 messages=messages,  # pyright: ignore[reportArgumentType]  # same
                 input=input,  # pyright: ignore[reportArgumentType]  # same
                 routable_group=routable_group,
@@ -357,7 +371,7 @@ def pick_sync(
         case LowestLatencyLoggingHandler() if strategy == "latency-based-routing":
             return selector.get_available_deployments(  # pyright: ignore[reportUnknownMemberType, reportUnknownVariableType]  # the selectors return untyped deployment dicts
                 model_group=model,
-                healthy_deployments=deployments,
+                healthy_deployments=servable,
                 messages=messages,  # pyright: ignore[reportArgumentType]  # same
                 input=input,  # pyright: ignore[reportArgumentType]  # same
                 request_kwargs=request_kwargs,

@@ -1,8 +1,7 @@
 {
   "credential_list": [],
-  "warn_unknown_credential": [
-    "name",
-    "loaded"
+  "refuse_unknown_credential": [
+    "kwargs"
   ],
   "check_limits": [
     "kwargs"

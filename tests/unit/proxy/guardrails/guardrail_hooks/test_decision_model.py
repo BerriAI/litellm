@@ -406,6 +406,37 @@ def _request_data() -> dict[str, object]:
     return {"messages": [{"role": "user", "content": "hi"}], "metadata": {}}
 
 
+def _router_whose_decision_model_names_an_unloaded_credential() -> Router:
+    return Router(
+        model_list=[
+            {
+                "model_name": "jev-latest",
+                "litellm_params": {"model": "typesafe/jev-latest", "litellm_credential_name": "gone-cred"},
+            }
+        ]
+    )
+
+
+@pytest.mark.asyncio
+async def test_a_fail_closed_decision_model_naming_an_unloaded_credential_refuses_naming_it() -> None:
+    from litellm.exceptions import UnloadedCredentialError
+
+    router: Final = _router_whose_decision_model_names_an_unloaded_credential()
+    guardrail: Final = _make_guardrail(unreachable_fallback="fail_closed", router_provider=lambda: router)
+
+    with pytest.raises(UnloadedCredentialError, match="No credential named 'gone-cred' is loaded"):
+        await guardrail.apply_guardrail({"texts": ["hi"]}, _request_data(), "request")
+
+
+@pytest.mark.asyncio
+async def test_a_fail_open_decision_model_naming_an_unloaded_credential_lets_the_call_through() -> None:
+    router: Final = _router_whose_decision_model_names_an_unloaded_credential()
+    guardrail: Final = _make_guardrail(unreachable_fallback="fail_open", router_provider=lambda: router)
+    inputs: Final = {"texts": ["hi"]}
+
+    assert await guardrail.apply_guardrail(inputs, _request_data(), "request") == inputs
+
+
 @pytest.mark.asyncio
 async def test_flagged_block_check_raises_400_naming_the_check():
     router: Final = _decision_router(probability=0.9)

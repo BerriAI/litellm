@@ -2720,6 +2720,37 @@ def test_get_model_from_request_watsonx_env_fallback_names_the_requested_model(
 
 
 @pytest.mark.parametrize(
+    ("request_data", "expected"),
+    [
+        pytest.param({"model_id": "ibm/granite-4-h-small", "project_id": "project-a"}, "wx-loaded", id="loaded-sibling"),
+        pytest.param({"project_id": "project-a"}, "wx-loaded", id="request-names-no-model"),
+        pytest.param({"model_id": "ibm/granite-4-h-small", "project_id": "project-z"}, "wx-unloaded", id="only-unloaded"),
+    ],
+)
+def test_get_model_from_request_watsonx_passes_over_a_deployment_whose_credential_is_not_loaded(
+    monkeypatch: pytest.MonkeyPatch, request_data: Mapping[str, object], expected: str
+) -> None:
+    from litellm.router import Router
+
+    monkeypatch.setattr(litellm, "credential_list", [])
+    llm_router: Final = Router(
+        model_list=[
+            _flagged_watsonx("wx-unloaded", "watsonx/ibm/granite-4-h-small", litellm_credential_name="wx-gone"),
+            _flagged_watsonx("wx-loaded", "watsonx/ibm/granite-4-h-small", project_id="project-a"),
+        ]
+    )
+
+    assert (
+        get_model_from_request(
+            request_data={"input": "hi", **request_data},
+            route="/watsonx/ml/v1/text/generation",
+            llm_router=llm_router,
+        )
+        == expected
+    )
+
+
+@pytest.mark.parametrize(
     ("request_data", "route", "expected"),
     [
         pytest.param({"model": "whisper-large-v3-turbo"}, "/watsonx/ml/v1/audio/transcriptions", "wx-whisper", id="form"),

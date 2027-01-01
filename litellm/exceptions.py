@@ -12,6 +12,7 @@
 import datetime
 import enum
 from collections.abc import Mapping, Sequence
+from itertools import accumulate
 from typing import Any, Final, Protocol, SupportsIndex, SupportsInt, runtime_checkable
 
 import httpx
@@ -375,6 +376,28 @@ class BadRequestError(openai.BadRequestError):
         if self.max_retries:
             _message += f", LiteLLM Max Retries: {self.max_retries}"
         return _message
+
+
+class UnloadedCredentialError(BadRequestError):
+    def __init__(self, credential_name: object, model: str | None, llm_provider: str | None) -> None:
+        self.close_reason: Final = f"No credential named {credential_name!r} is loaded"
+        super().__init__(
+            message=(
+                f"{self.close_reason}, so the request was not sent. "
+                "Create that credential or change the litellm_credential_name that names it."
+            ),
+            model=model,
+            llm_provider=llm_provider,
+        )
+
+
+def _raised_from(error: BaseException | None, _: int) -> BaseException | None:
+    return None if error is None else error.__cause__ or error.__context__
+
+
+def unloaded_credential_cause(error: BaseException | None) -> UnloadedCredentialError | None:
+    chain: Final = accumulate(range(15), _raised_from, initial=error)
+    return next((link for link in chain if isinstance(link, UnloadedCredentialError)), None)
 
 
 class ImageFetchError(BadRequestError):

@@ -6,12 +6,13 @@ via embedding similarity. Smarter than regex (understands intent), lighter
 than an LLM call (~20-50ms per request for embedding).
 """
 
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from typing import TYPE_CHECKING, Final, Protocol
 
 from typing_extensions import ReadOnly, TypedDict, Unpack
 
 from litellm._logging import verbose_logger
+from litellm.exceptions import unloaded_credential_cause
 from litellm.integrations.custom_guardrail import (
     CustomGuardrail,
     log_guardrail_information,
@@ -31,8 +32,6 @@ except ImportError:
 _EMBEDDING_CALL_TYPES: Final = frozenset({CallTypes.embedding.value, CallTypes.aembedding.value})
 
 if TYPE_CHECKING:
-    from semantic_router.routers import SemanticRouter
-
     from litellm.caching import DualCache
     from litellm.proxy.auth.user_api_key_auth import UserAPIKeyAuth
     from litellm.router import Router
@@ -105,11 +104,17 @@ class SemanticGuardrail(CustomGuardrail):
         if not routes:
             raise ValueError("SemanticGuardrail: no routes configured. Provide route_templates or custom_routes.")
 
-        self.semantic_router: SemanticRouter = SemanticGuardRouteLoader.build_semantic_router(
-            routes=routes,
-            litellm_router=llm_router,
-            embedding_model=embedding_model,
-            global_threshold=similarity_threshold,
+        def build_router() -> "_RouteMatcher":
+            return SemanticGuardRouteLoader.build_semantic_router(
+                routes=routes,
+                litellm_router=llm_router,
+                embedding_model=embedding_model,
+                global_threshold=similarity_threshold,
+            )
+
+        self._build_router: Final = build_router
+        self.semantic_router: _RouteMatcher | None = _router_unless_its_credential_is_not_loaded(
+            build_router, guardrail_name
         )
 
         self.route_count = len(routes)
@@ -120,6 +125,17 @@ class SemanticGuardrail(CustomGuardrail):
             embedding_model,
             similarity_threshold,
         )
+
+    def _top_route(self, text: str) -> "_RouteChoice | None":
+        try:
+            semantic_router: Final = self.semantic_router or self._build_router()
+            self.semantic_router = semantic_router
+            return _get_top_route_choice(semantic_router(text=text))
+        except ValueError as error:
+            refusal: Final = unloaded_credential_cause(error)
+            if refusal is None:
+                raise
+            raise refusal from error
 
     @classmethod
     def get_supported_event_hooks(cls) -> list[GuardrailEventHooks]:
@@ -148,7 +164,7 @@ class SemanticGuardrail(CustomGuardrail):
         if not user_text:
             return
 
-        route_choice: Final = _get_top_route_choice(self.semantic_router(text=user_text))
+        route_choice: Final = self._top_route(user_text)
         if route_choice is not None and route_choice.name:
             _handle_match(
                 guardrail=self,
@@ -172,7 +188,7 @@ class SemanticGuardrail(CustomGuardrail):
         if not response_text:
             return response
 
-        route_choice: Final = _get_top_route_choice(self.semantic_router(text=response_text))
+        route_choice: Final = self._top_route(response_text)
         if route_choice is not None and route_choice.name:
             _handle_match(
                 guardrail=self,
@@ -192,14 +208,35 @@ class _RouteChoice(Protocol):
     def name(self) -> str | None: ...
 
 
-def _get_top_route_choice(result: _RouteChoice | list[_RouteChoice] | None) -> _RouteChoice | None:
+class _RouteMatcher(Protocol):
+    def __call__(self, *, text: str) -> _RouteChoice | Sequence[_RouteChoice] | None: ...
+
+
+def _router_unless_its_credential_is_not_loaded(
+    build_router: Callable[[], _RouteMatcher], guardrail_name: str
+) -> _RouteMatcher | None:
+    try:
+        return build_router()
+    except ValueError as error:
+        refusal: Final = unloaded_credential_cause(error)
+        if refusal is None:
+            raise
+        verbose_logger.warning(
+            "SemanticGuardrail '%s' embeds its routes on its first request, since %s",
+            guardrail_name,
+            refusal.close_reason,
+        )
+        return None
+
+
+def _get_top_route_choice(result: _RouteChoice | Sequence[_RouteChoice] | None) -> _RouteChoice | None:
     """Extract the top RouteChoice from SemanticRouter result.
 
     SemanticRouter.__call__ can return RouteChoice or List[RouteChoice].
     """
     if result is None:
         return None
-    if isinstance(result, list):
+    if isinstance(result, Sequence):
         return result[0] if result else None
     return result
 

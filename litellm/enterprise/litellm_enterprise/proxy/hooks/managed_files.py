@@ -899,6 +899,24 @@ def _file_hidden_params(file_object: OpenAIFileObject) -> dict[str, object]:
     )
 
 
+def _refuse_a_target_with_no_loaded_credential(llm_router: Router, target_model_names: Sequence[str]) -> None:
+    from litellm.utils import names_unloaded_credential, unloaded_credential_error
+
+    def target_params(model: str) -> tuple[Mapping[str, object], ...]:
+        return tuple(deployment["litellm_params"] for deployment in llm_router.registry().deployments(model) or ())
+
+    refused: Final = next(
+        (
+            params
+            for params in map(target_params, target_model_names)
+            if params and all(names_unloaded_credential(each) for each in params)
+        ),
+        None,
+    )
+    if refused is not None:
+        raise unloaded_credential_error(refused[0])
+
+
 def _targets_covered_by(file_objects: Sequence[OpenAIFileObject]) -> frozenset[str]:
     return frozenset(
         chain.from_iterable(
@@ -2836,6 +2854,7 @@ class _PROXY_LiteLLMManagedFiles(CustomLogger, BaseFileEndpoints):
     ) -> List[OpenAIFileObject]:
         if llm_router is None:
             raise Exception("LLM Router not initialized. Ensure models added to proxy.")
+        _refuse_a_target_with_no_loaded_credential(llm_router, target_model_names_list)
         responses: list[OpenAIFileObject] = []
         for model in target_model_names_list:
             if model in _targets_covered_by(responses):

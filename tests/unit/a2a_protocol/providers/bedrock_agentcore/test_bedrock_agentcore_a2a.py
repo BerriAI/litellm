@@ -946,12 +946,15 @@ def test_credential_region_alone_leaves_the_call_in_the_runtime_region(monkeypat
     assert "/us-west-2/bedrock-agentcore/aws4_request" in authorization
 
 
-def test_credential_that_is_gone_leaves_the_server_identity(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_credential_that_is_gone_refuses_instead_of_signing_with_the_server_identity(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from litellm.exceptions import BadRequestError
+
     _save_credential(monkeypatch, {})
 
-    _, authorization = _signed({**_NAMED_AGENT, "litellm_credential_name": "deleted"})
-
-    assert "Credential=server-id/" in authorization
+    with pytest.raises(BadRequestError, match="No credential named 'deleted' is loaded"):
+        _signed({**_NAMED_AGENT, "litellm_credential_name": "deleted"})
 
 
 @pytest.mark.parametrize("setting", ("api_key", "aws_bedrock_runtime_endpoint"))

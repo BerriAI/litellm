@@ -102,7 +102,7 @@ from litellm.types.utils import (
     oauth_token_exchange_litellm_params,
 )
 from litellm.types.videos.main import DecodedVideoId
-from litellm.utils import with_named_credential
+from litellm.utils import names_unloaded_credential, with_named_credential
 
 _PASS_THROUGH_AUTH_FLAG: Final = TypeAdapter(bool)
 
@@ -3872,6 +3872,7 @@ def get_model_from_request(
                 request_query_params or {},
                 route.removeprefix("/watsonx/"),
                 with_named_credential,
+                names_unloaded_credential,
             )
         )
 

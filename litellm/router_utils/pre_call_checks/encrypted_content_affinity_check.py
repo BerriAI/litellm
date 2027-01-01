@@ -66,7 +66,12 @@ from litellm.secret_managers.main import secret_manager_would_be_consulted
 from litellm.types.llms.openai import AllMessageValues
 from litellm.types.router import Deployment, GenericLiteLLMParams, ModelInfo
 from litellm.types.utils import LlmProviders
-from litellm.utils import ProviderConfigManager, get_order_filtered_deployments, with_named_credential
+from litellm.utils import (
+    ProviderConfigManager,
+    get_order_filtered_deployments,
+    names_unloaded_credential,
+    with_named_credential,
+)
 
 if TYPE_CHECKING:
     from litellm.router_api import RoutingContext
@@ -285,7 +290,7 @@ class EncryptedContentAffinityCheck(CustomLogger):
         does not ask it again for every candidate, while a changed credential resolves at once.
         """
         params: Final = EncryptedContentAffinityCheck._params_mapping(litellm_params)
-        if params is None:
+        if params is None or names_unloaded_credential(params):
             return None
         effective_params: Final = with_named_credential(params)
         if not any(secret_manager_would_be_consulted(name) for name in _DEFAULT_ROUTE_SECRETS):

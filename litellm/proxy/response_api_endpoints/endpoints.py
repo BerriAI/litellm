@@ -48,7 +48,7 @@ from litellm.constants import (
     TERMINAL_RESPONSE_STATUSES,
 )
 from litellm.cost.shared.response_usage import requested_background_options
-from litellm.exceptions import EndpointNotSupportedByModelError, RateLimitError
+from litellm.exceptions import EndpointNotSupportedByModelError, RateLimitError, UnloadedCredentialError
 from litellm.integrations.custom_guardrail import (
     ModifyResponseException,
     guardrail_request_data_with_streaming,
@@ -64,6 +64,7 @@ from litellm.litellm_core_utils.core_helpers import (
 from litellm.litellm_core_utils.internal_call_metadata import is_background_response, requests_background
 from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLoggingObj
 from litellm.litellm_core_utils.litellm_logging import StandardLoggingPayloadSetup
+from litellm.litellm_core_utils.realtime_errors import websocket_close_reason
 from litellm.litellm_core_utils.routing_common_utils import resolve_model_group_alias
 from litellm.litellm_core_utils.socket_logging import collect_socket_logging
 from litellm.litellm_core_utils.token_counter import usage_tokenizer_model
@@ -2395,6 +2396,20 @@ def _routing_hints_from_first_ws_frame(first_message: str) -> Mapping[str, objec
     return MappingProxyType({key: value for key, value in hints.items() if value is not None})
 
 
+def _pre_call_close_reason(failure: Exception) -> str:
+    if isinstance(failure, UnloadedCredentialError):
+        return websocket_close_reason(failure.close_reason, fallback="Pre-call error")
+    return "Pre-call error"
+
+
+def _responses_ws_close(failure: Exception) -> tuple[int, str]:
+    match failure:
+        case UnloadedCredentialError() | EndpointNotSupportedByModelError():
+            return 1008, _pre_call_close_reason(failure)
+        case _:
+            return 1011, "Internal server error"
+
+
 def _responses_ws_failure_frame(failure: Exception) -> str:
     if isinstance(failure, EndpointNotSupportedByModelError):
         return responses_ws_error_frame(400, "invalid_request_error", failure.message.split("\n\n", 1)[0])
@@ -3210,7 +3225,7 @@ async def _responses_websocket_session(
             )
         except (WebSocketDisconnect, RuntimeError, OSError):
             pass
-        await websocket.close(code=1008, reason="Pre-call error")
+        await websocket.close(code=1008, reason=_pre_call_close_reason(e))
         return
 
     proxy_logging_obj.leave_responses_websocket_reservation_to_close()
@@ -3259,13 +3274,9 @@ async def _responses_websocket_session(
             crash_row: Final = bill_socket_failure(e)
             with contextlib.suppress(Exception):
                 await websocket.send_text(_responses_ws_failure_frame(e))
+            close_code, close_reason = _responses_ws_close(e)
             with contextlib.suppress(Exception):
-                await websocket.close(
-                    code=1008 if isinstance(e, EndpointNotSupportedByModelError) else 1011,
-                    reason="Pre-call error"
-                    if isinstance(e, EndpointNotSupportedByModelError)
-                    else "Internal server error",
-                )
+                await websocket.close(code=close_code, reason=close_reason)
             return crash_row
         return bill_socket_failure(outcome) if isinstance(outcome, Exception) else None
 

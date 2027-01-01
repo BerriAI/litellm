@@ -9,10 +9,12 @@ from typing import Final
 
 from litellm.llms.chatgpt.authenticator import Authenticator, get_cached_authenticator, get_chatgpt_auth_file
 from litellm.secret_managers.main import UnresolvableSecretReference, resolve_local_oidc_reference
-from litellm.utils import with_named_credential
+from litellm.utils import names_unloaded_credential, with_named_credential
 
 
 def _chatgpt_account_id(litellm_params: Mapping[str, object]) -> str | None:
+    if names_unloaded_credential(litellm_params):
+        return None
     params: Final = with_named_credential(litellm_params)
     auth_file: Final = get_chatgpt_auth_file(params)
     if auth_file:

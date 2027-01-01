@@ -42,6 +42,7 @@ from litellm.responses.litellm_completion_transformation.transformation import (
     _redacted_history_error,
     previous_response_not_found,
 )
+from litellm.utils import unloaded_credential_error
 
 from tests.unit.proxy.router_entry_point_stubs import route_entry_points_to_stubs
 
@@ -1769,6 +1770,12 @@ class TestBackgroundStreamingTerminalEvents:
                 "invalid_value",
                 "Missing required parameter: 'input[0].role'.",
                 id="message_without_role",
+            ),
+            pytest.param(
+                unloaded_credential_error({"litellm_credential_name": "gone-cred", "model": "openai/gpt-5.4-mini"}),
+                "invalid_request_error",
+                "litellm.BadRequestError: No credential named 'gone-cred' is loaded",
+                id="unloaded_credential",
             ),
         ],
     )

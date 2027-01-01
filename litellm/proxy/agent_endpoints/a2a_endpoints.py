@@ -337,7 +337,8 @@ def _jsonrpc_error(
 
 
 def _jsonrpc_stream_error(request_id: object, error: ProxyException) -> Mapping[str, object]:
-    return {"jsonrpc": "2.0", "id": request_id, "error": {"code": -32603, "message": error.message}}
+    code: Final = -32602 if str(error.code) == "400" else -32603
+    return {"jsonrpc": "2.0", "id": request_id, "error": {"code": code, "message": error.message}}
 
 
 def _jsonrpc_stream_guardrail_error(request_id: object, error: ProxyException) -> Mapping[str, object]:
@@ -757,10 +758,9 @@ async def _handle_stream_message(
                 {
                     "jsonrpc": "2.0",
                     "id": request_id,
-                    "error": {
-                        "code": -32603,
-                        "message": f"Streaming error: {e}",
-                    },
+                    "error": {"code": -32602, "message": e.message}
+                    if isinstance(e, litellm.BadRequestError)
+                    else {"code": -32603, "message": f"Streaming error: {e}"},
                 }
             )
 

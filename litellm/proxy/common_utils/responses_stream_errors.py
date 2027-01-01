@@ -18,6 +18,7 @@ from litellm._uuid import uuid
 from litellm.exceptions import (
     MidStreamFallbackError,
     MissingResponsesMessageRoleError,
+    UnloadedCredentialError,
     UnresolvablePreviousResponseError,
 )
 from litellm.litellm_core_utils.routing_common_utils import carries_fallback_failure
@@ -260,7 +261,10 @@ def responses_failure_error(exception: Exception) -> Mapping[str, object]:
 
 
 def background_failure_error(exception: Exception) -> Mapping[str, object]:
-    if isinstance(_original_failure(exception), (UnresolvablePreviousResponseError, MissingResponsesMessageRoleError)):
+    if isinstance(
+        _original_failure(exception),
+        (UnresolvablePreviousResponseError, MissingResponsesMessageRoleError, UnloadedCredentialError),
+    ):
         return responses_failure_error(exception)
     return {"type": "internal_error", "message": str(exception), "code": "background_streaming_error"}
 

@@ -281,8 +281,10 @@ from litellm.utils import (
     acredential_updates,
     cost_map_omits_token_price,
     model_cost_registration_batch,
+    names_unloaded_credential,
     native_structured_output_support,
     ollama_routed_model,
+    unloaded_credential_error,
     with_named_credential,
 )
 
@@ -449,7 +451,7 @@ from litellm.constants import (
     WEEKLY_SPEND_REPORT_JOB_ID,
     XAI_API_BASE,
 )
-from litellm.exceptions import MissingResponsesMessageRoleError, RejectedRequestError
+from litellm.exceptions import MissingResponsesMessageRoleError, RejectedRequestError, UnloadedCredentialError
 from litellm.integrations.custom_guardrail import CustomGuardrail, ModifyResponseException
 from litellm.integrations.custom_logger import CustomLogger
 from litellm.integrations.generic_api.generic_api_callback import GenericAPILogger
@@ -3055,11 +3057,32 @@ def _include_litellm_headers() -> bool:
     return litellm.include_litellm_headers is not False
 
 
+@app.exception_handler(UnloadedCredentialError)
+async def unloaded_credential_exception_handler(
+    connection: Request | WebSocket, exc: UnloadedCredentialError
+) -> Response:
+    if isinstance(connection, WebSocket):
+        raise exc
+    return await _with_request_headers(
+        connection,
+        openai_exception_handler(
+            request=connection,
+            exc=ProxyException(
+                message=exc.message, type="invalid_request_error", param="litellm_credential_name", code=400
+            ),
+        ),
+    )
+
+
 @app.exception_handler(Exception)
 async def otel_unhandled_exception_handler(request: Request, exc: Exception):
     if isinstance(exc, (ProxyException, HTTPException, RequestValidationError)):
         raise exc
-    response: Final = await _unhandled_exception_response(request, exc)
+    return await _with_request_headers(request, _unhandled_exception_response(request, exc))
+
+
+async def _with_request_headers(request: Request, pending: Awaitable[Response]) -> Response:
+    response: Final = await pending
     response.headers.update(trace_response_headers(getattr(request.state, "parent_otel_span", None)))
     litellm_call_id: Final = attribute_of(request.state, "litellm_call_id")
     if isinstance(litellm_call_id, str):
@@ -8365,6 +8388,11 @@ class ProxyConfig:
         default_vertex_config: Final = config.get("default_vertex_config", None)
         passthrough_endpoint_router.set_default_vertex_config(config=default_vertex_config)
 
+        ## CREDENTIALS
+        credential_list_dict: Final = self.load_credential_list(config=config)
+        litellm.credential_list = credential_list_dict
+        self._bucket_credentials_accepted = tuple(credential_list_dict)
+
         ## ROUTER SETTINGS (e.g. routing_strategy, ...)
         router_settings: Final = config.get("router_settings", None)
 
@@ -8446,11 +8474,6 @@ class ProxyConfig:
             from litellm.proxy.prompts.init_prompts import init_prompts
 
             init_prompts(all_prompts=prompts, config_file_path=config_file_path)
-
-        ## CREDENTIALS
-        credential_list_dict: Final = self.load_credential_list(config=config)
-        litellm.credential_list = credential_list_dict
-        self._bucket_credentials_accepted = tuple(credential_list_dict)
 
         ## NON-LLM CONFIGS eg. MCP tools, vector stores, etc.
         await self._init_non_llm_configs(config=config, config_file_path=config_file_path)
@@ -11421,11 +11444,9 @@ class ProxyConfig:
 
         _log_pass_through_route_failures(await initialize_pass_through_endpoints_in_db())
 
-    def decrypt_credentials(self, credential: dict | BaseModel) -> CredentialItem:
-        if isinstance(credential, dict):
-            credential_object = CredentialItem(**credential)
-        elif isinstance(credential, BaseModel):
-            credential_object = CredentialItem.model_validate(credential.model_dump())
+    def decrypt_credentials(self, credential: Mapping[str, object] | BaseModel) -> CredentialItem:
+        row: Final[Mapping[str, object]] = credential.model_dump() if isinstance(credential, BaseModel) else credential
+        credential_object: Final = CredentialItem.model_validate(_with_stored_credential_info(row))
 
         decrypted_credential_values: Final = {}
         for k, v in credential_object.credential_values.items():
@@ -11436,6 +11457,17 @@ class ProxyConfig:
 
         credential_object.credential_values = decrypted_credential_values
         return credential_object
+
+    def _decrypted_or_skipped(self, credential: Mapping[str, object] | BaseModel) -> CredentialItem | None:
+        try:
+            return self.decrypt_credentials(credential)
+        except ValidationError as e:
+            verbose_proxy_logger.warning(
+                "Skipping stored credential %r because its row does not validate at %s",
+                _stored_credential_name(credential),
+                ", ".join(".".join(map(str, error["loc"])) for error in e.errors()),
+            )
+            return None
 
     async def delete_credentials(self, db_credentials: list[CredentialItem]):
         """
@@ -11471,7 +11503,7 @@ class ProxyConfig:
     async def get_credentials(self, prisma_client: PrismaClient):
         try:
             stored: Final = await CredentialsRepository(WriterPinnedClient(prisma_client.db)).find_all()
-            decrypted: Final = [self.decrypt_credentials(cred) for cred in stored]
+            decrypted: Final = [item for item in map(self._decrypted_or_skipped, stored) if item is not None]
             await self.delete_credentials(decrypted)  # delete credentials that are not in the all-up list
             credentials: Final = list(await asyncio.to_thread(resolved_credentials, decrypted))
             CredentialAccessor.upsert_credentials(credentials)  # upsert credentials that are in the all-up list
@@ -11480,6 +11512,18 @@ class ProxyConfig:
                 "litellm.proxy_server.py::get_credentials() - Error getting credentials from DB - %s", e
             )
             return []
+
+
+def _with_stored_credential_info(row: Mapping[str, object]) -> Mapping[str, object]:
+    return {**row, "credential_info": row.get("credential_info") or {}}
+
+
+def _stored_credential_name(credential: Mapping[str, object] | BaseModel) -> object:
+    return (
+        credential.get("credential_name")
+        if isinstance(credential, Mapping)
+        else getattr(credential, "credential_name", None)
+    )
 
 
 proxy_config = ProxyConfig()
@@ -16365,17 +16409,11 @@ async def _route_realtime_websocket_session(
             guardrails_only=not limits_apply,
         )
     except Exception as e:
-        if sideband_call_id is None and live_attach is None:
-            verbose_proxy_logger.exception("Realtime pre-call error")
-        else:
-            verbose_proxy_logger.warning("The proxy's sideband was not admitted to its call: %s", e)
-        await _reject_realtime_session(
+        await _reject_realtime_pre_call_failure(
             websocket,
             user_api_key_dict,
-            code=1011,
-            reason="Pre-call error",
-            error_message=str(e),
-            error_code=None if sideband_call_id is None and live_attach is None else SESSION_NOT_ADMITTED_CODE,
+            e,
+            proxy_sideband=sideband_call_id is not None or live_attach is not None,
             holds=limits_apply,
         )
         return
@@ -16398,16 +16436,23 @@ async def _route_realtime_websocket_session(
         verbose_proxy_logger.exception("Invalid status code")
         await close_after_upstream_handshake_refusal(websocket, e.response.status_code)
     except Exception as e:
-        verbose_proxy_logger.exception("Internal server error")
+        refused: Final = isinstance(e, UnloadedCredentialError)
+        if not refused:
+            verbose_proxy_logger.exception("Internal server error")
         redacted_error: Final = redact_string(str(e))
         try:
-            await websocket.send_text(realtime_error_event(redacted_error, error_type="server_error"))
+            await websocket.send_text(
+                realtime_error_event(redacted_error, error_type="invalid_request_error" if refused else "server_error")
+            )
         except Exception:  # noqa: BLE001  # best-effort notice: a dead client socket must not skip the close below
             verbose_proxy_logger.debug("Could not send realtime error event to client; closing anyway")
         try:
             await websocket.close(
-                code=1011,
-                reason=websocket_close_reason(redacted_error, fallback="Internal server error"),
+                code=status.WS_1008_POLICY_VIOLATION if refused else status.WS_1011_INTERNAL_ERROR,
+                reason=websocket_close_reason(
+                    e.close_reason if isinstance(e, UnloadedCredentialError) else redacted_error,
+                    fallback="Internal server error",
+                ),
             )
         except Exception:  # noqa: BLE001  # the lower layer may have closed the socket already; closing twice is not an error
             verbose_proxy_logger.debug("Could not close realtime client websocket; it is already gone")
@@ -16415,6 +16460,32 @@ async def _route_realtime_websocket_session(
         await _release_realtime_holds_its_logging_kept(
             user_api_key_dict, litellm_logging_obj.model_call_details, holds=limits_apply
         )
+
+
+async def _reject_realtime_pre_call_failure(
+    websocket: WebSocket,
+    user_api_key_dict: UserAPIKeyAuth,
+    error: Exception,
+    proxy_sideband: bool,
+    holds: bool,
+) -> None:
+    refused: Final = error if isinstance(error, UnloadedCredentialError) else None
+    if proxy_sideband:
+        verbose_proxy_logger.warning("The proxy's sideband was not admitted to its call: %s", error)
+    elif refused is None:
+        verbose_proxy_logger.exception("Realtime pre-call error")
+    await _reject_realtime_session(
+        websocket,
+        user_api_key_dict,
+        code=status.WS_1011_INTERNAL_ERROR if refused is None else status.WS_1008_POLICY_VIOLATION,
+        reason="Pre-call error"
+        if refused is None
+        else websocket_close_reason(refused.close_reason, fallback="Pre-call error"),
+        error_message=str(error),
+        error_type="guardrail_error" if refused is None else "invalid_request_error",
+        error_code=SESSION_NOT_ADMITTED_CODE if proxy_sideband else None,
+        holds=holds,
+    )
 
 
 async def _reject_invalid_live_session_start(
@@ -16706,6 +16777,20 @@ def _provider_count_outcome(
             rejected_before_provider_call=result.rejected_before_provider_call,
         )
     return result
+
+
+def _with_loaded_credential(litellm_params: Mapping[str, object]) -> Mapping[str, object]:
+    return litellm_params if names_unloaded_credential(litellm_params) else with_named_credential(litellm_params)
+
+
+def _refuse_a_provider_count_on_an_unloaded_credential(
+    routed: Mapping[str, object] | None, call_endpoint: bool
+) -> None:
+    if routed is None or call_endpoint is not True:
+        return
+    litellm_params: Final = _LITELLM_PARAMS_COPY.validate_python(routed.get("litellm_params", {}))
+    if names_unloaded_credential(litellm_params):
+        raise unloaded_credential_error(litellm_params)
 
 
 async def _with_resolved_api_key(litellm_params: object) -> Mapping[str, object]:
@@ -18355,6 +18440,7 @@ async def _count_request_tokens(
     tools: Final = request.tools
     system: Final = request.system
     routed: Final = count_route.deployment
+    _refuse_a_provider_count_on_an_unloaded_credential(routed, call_endpoint)
 
     deployment: dict[str, object] | None = None if routed is None else dict(routed)
     litellm_model_name = None
@@ -18364,7 +18450,7 @@ async def _count_request_tokens(
         deployment = {  # rebind-ok: merge the named credential into a copy
             **deployment,
             "litellm_params": _with_chat_timeout(
-                with_named_credential(_LITELLM_PARAMS_COPY.validate_python(deployment.get("litellm_params", {})))
+                _with_loaded_credential(_LITELLM_PARAMS_COPY.validate_python(deployment.get("litellm_params", {})))
             ),
         }
         # remove the custom_llm_provider_prefix in the litellm_model_name

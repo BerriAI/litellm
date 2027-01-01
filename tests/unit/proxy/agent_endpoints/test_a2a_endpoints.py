@@ -3003,6 +3003,41 @@ async def test_handle_stream_message_frames_mid_stream_failure_as_sse_error():
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("proxy_hooks", [True, False], ids=["proxy-hooks", "no-hooks"])
+async def test_handle_stream_message_frames_a_refusal_on_an_unloaded_credential_as_invalid_params(
+    proxy_hooks: bool
+) -> None:
+    from litellm.caching.caching import DualCache
+    from litellm.proxy._types import UserAPIKeyAuth
+    from litellm.proxy.agent_endpoints.a2a_endpoints import _handle_stream_message
+    from litellm.proxy.utils import ProxyLogging
+
+    hooks: Final = (
+        {
+            "user_api_key_dict": UserAPIKeyAuth(api_key="sk-test"),
+            "request_data": {"model": "a2a/test"},
+            "proxy_logging_obj": ProxyLogging(user_api_key_cache=DualCache()),
+        }
+        if proxy_hooks
+        else {}
+    )
+    response: Final = await _handle_stream_message(
+        api_base=None,
+        request_id="req-1",
+        params={"message": {"role": "user", "parts": [{"kind": "text", "text": "hi"}], "messageId": "msg-1"}},
+        litellm_params={"custom_llm_provider": "openai", "model": "gpt-4o-mini", "litellm_credential_name": "gone-cred"},
+        **hooks,
+    )
+
+    chunks: Final = [chunk.decode() if isinstance(chunk, bytes) else chunk async for chunk in response.body_iterator]
+
+    assert json.loads(chunks[0].removeprefix("data: ").strip())["result"]["kind"] == "task"
+    error_payload: Final = json.loads(chunks[-1].removeprefix("data: ").strip())
+    assert error_payload["error"]["code"] == -32602
+    assert "No credential named 'gone-cred' is loaded" in error_payload["error"]["message"]
+
+
+@pytest.mark.asyncio
 async def test_send_message_pascal_case_routes_to_asend_message():
     from litellm.proxy._types import UserAPIKeyAuth
 

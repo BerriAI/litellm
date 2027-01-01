@@ -15,6 +15,7 @@ from typing_extensions import ReadOnly, TypedDict
 
 import litellm
 from litellm._logging import verbose_logger
+from litellm.exceptions import UnloadedCredentialError
 from litellm.integrations.custom_guardrail import (
     CustomGuardrail,
     log_guardrail_information,  # pyright: ignore[reportUnknownVariableType]  # decorator is untyped upstream
@@ -266,6 +267,8 @@ class DecisionModelGuardrail(CustomGuardrail):
         verbose_logger.error(
             "decision_model guardrail %s: decisions call failed. Error: %s", self.guardrail_name, error
         )
+        if isinstance(error, UnloadedCredentialError):
+            raise error
         raise HTTPException(
             status_code=502,
             detail={"error": "Decision model guardrail failed to respond"},

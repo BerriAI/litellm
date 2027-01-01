@@ -79,13 +79,23 @@ def test_a_stored_credential_named_by_the_vector_store_replaces_the_caller_suppl
     }
 
 
+@pytest.mark.parametrize("credential_list", [[], [_STORED_CREDENTIAL]], ids=["none-loaded", "another-loaded"])
+def test_a_credential_name_that_matches_no_stored_credential_refuses_before_any_provider_call(
+    monkeypatch: pytest.MonkeyPatch, credential_list: list[CredentialItem]
+) -> None:
+    monkeypatch.setattr(litellm, "credential_list", credential_list)
+
+    with pytest.raises(litellm.BadRequestError, match="No credential named 'gemini-staging' is loaded"):
+        GeminiRAGIngestion(ingest_options={"vector_store": _vector_store_options("gemini-staging")})
+
+
 @pytest.mark.parametrize(
     "litellm_credential_name",
-    ["gemini-staging", "", None, 7, True, ["gemini-prod"], {"credential_name": "gemini-prod"}],
+    ["", None, 7, True, ["gemini-prod"], {"credential_name": "gemini-prod"}],
 )
-def test_a_credential_name_that_matches_no_stored_credential_leaves_the_vector_store_config_alone(
+def test_a_credential_name_that_is_no_name_leaves_the_vector_store_config_alone(
     monkeypatch: pytest.MonkeyPatch, litellm_credential_name: object
-):
+) -> None:
     monkeypatch.setattr(litellm, "credential_list", [_STORED_CREDENTIAL])
 
     ingestion: Final = GeminiRAGIngestion(
@@ -256,7 +266,9 @@ async def test_a_gemini_upstream_error_keeps_its_status_on_the_failed_ingest(
 
 
 @pytest.mark.asyncio
-async def test_a_gemini_store_with_no_api_key_anywhere_fails_without_a_caller_error_status(monkeypatch: pytest.MonkeyPatch) -> None:
+async def test_a_gemini_store_with_no_api_key_anywhere_fails_without_a_caller_error_status(
+    monkeypatch: pytest.MonkeyPatch
+) -> None:
     monkeypatch.delenv("GEMINI_API_KEY", raising=False)
     monkeypatch.delenv("GOOGLE_API_KEY", raising=False)
     ingestion: Final = GeminiRAGIngestion(ingest_options={"vector_store": {"custom_llm_provider": "gemini"}})

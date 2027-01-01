@@ -707,6 +707,21 @@ async def test_a_guardrail_that_cannot_decide_leaves_the_client_event_unscreened
     assert verdict == RealtimeGuardrailUnavailable()
 
 
+@pytest.mark.asyncio
+async def test_a_guardrail_whose_judge_names_an_unloaded_credential_ends_the_session_instead_of_a_violation() -> None:
+    from litellm.utils import unloaded_credential_error
+
+    guardrail: Final = RaisingGuardrail(
+        unloaded_credential_error({"litellm_credential_name": "gone-cred", "model": "openai/gpt-4o-mini"})
+    )
+
+    verdict: Final = await realtime_verdict_or_unavailable(
+        realtime_guardrail_verdict(("hello",), "user", (GuardrailEventHooks.pre_call,), {}, None, (guardrail,))
+    )
+
+    assert verdict == RealtimeGuardrailUnavailable()
+
+
 _TEAM_POLICY_CODE: Final = (
     "def apply_guardrail(inputs, request_data, input_type):\n"
     '    if request_data["team_id"] == "team-strict":\n'

@@ -15,6 +15,7 @@ from fastapi import HTTPException, Request, Response
 
 
 import litellm
+from litellm.exceptions import UnloadedCredentialError
 from litellm.proxy._types import ProxyException, UserAPIKeyAuth
 from litellm.router_api import ChangeSet
 from litellm.types.router import Deployment
@@ -1101,6 +1102,46 @@ async def test_watsonx_route_scopes_a_deployment_by_the_project_in_its_saved_cre
     )
 
     assert (target, iam_apikey) == (f"{expected_base}/ml/v1/text/generation", expected_key)
+
+
+@pytest.mark.asyncio
+async def test_watsonx_route_serves_a_loaded_deployment_beside_one_whose_credential_is_not_loaded(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    llm_router: Final = litellm.Router(
+        model_list=[
+            _flagged("wx-any-project", _EU_DE, "key-any"),
+            _flagged("wx-project-b", _US_SOUTH, litellm_credential_name="wx-b"),
+        ]
+    )
+
+    target, _, iam_apikey = await _route_target_and_iam_apikey(
+        monkeypatch, llm_router, env={"WATSONX_API_KEY": "watsonx-env-key"}, body=_generation(project_id="project-b")
+    )
+
+    assert (target, iam_apikey) == (f"{_EU_DE}/ml/v1/text/generation", "key-any")
+
+
+@pytest.mark.asyncio
+async def test_watsonx_route_refuses_when_only_a_deployment_whose_credential_is_not_loaded_could_serve(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    llm_router: Final = litellm.Router(
+        model_list=[
+            _flagged("wx-project-a", _EU_DE, "key-a", project_id="project-a"),
+            _flagged("wx-project-b", _US_SOUTH, litellm_credential_name="wx-b"),
+        ]
+    )
+
+    with pytest.raises(UnloadedCredentialError) as refusal:
+        await _route_target_and_iam_apikey(
+            monkeypatch,
+            llm_router,
+            env={"WATSONX_API_KEY": "watsonx-env-key"},
+            body=_generation(project_id="project-b"),
+        )
+
+    assert "'wx-b'" in refusal.value.message
 
 
 @pytest.mark.asyncio

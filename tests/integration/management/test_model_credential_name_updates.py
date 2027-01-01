@@ -134,3 +134,29 @@ def test_changing_credential_name_to_missing_credential_is_rejected(gateway: Gat
             "code": "400",
         }
         assert _stored_params(gateway, identity) == before
+
+
+def test_creating_a_model_naming_a_missing_credential_is_rejected(gateway: Gateway) -> None:
+    missing: Final = f"credential-{uuid.uuid4().hex}"
+    model_name: Final = f"integration-{uuid.uuid4().hex}"
+    rejected: Final = gateway.request(
+        "POST",
+        "/model/new",
+        {
+            "model_name": model_name,
+            "litellm_params": {
+                "model": "openai/gpt-4o-mini",
+                "api_base": f"{gateway.upstream_url}/v1",
+                "litellm_credential_name": missing,
+            },
+        },
+    )
+
+    assert rejected.status_code == 400, rejected.text
+    assert _error(rejected) == {
+        "message": f"Credential '{missing}' not found. Create it via /credentials before attaching it to a model.",
+        "type": "validation_error",
+        "param": "litellm_credential_name",
+        "code": "400",
+    }
+    assert read_rows('SELECT model_id FROM "LiteLLM_ProxyModelTable" WHERE model_name = %s', (model_name,)) == []

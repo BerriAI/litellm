@@ -12,6 +12,7 @@ from typing_extensions import NotRequired, ReadOnly, TypedDict, Unpack
 import litellm
 from litellm._logging import verbose_logger
 from litellm.constants import INTERNAL_CALL_ORIGIN_METADATA_KEY
+from litellm.exceptions import UnloadedCredentialError
 from litellm.integrations.custom_guardrail import CustomGuardrail
 from litellm.litellm_core_utils.llm_judge import (
     default_router_provider,
@@ -284,6 +285,12 @@ class LLMAsAJudgeGuardrail(CustomGuardrail):
 
             try:
                 judge_result = await self._run_judge(messages, text_under_review, input_type)
+            except UnloadedCredentialError:
+                status = "guardrail_failed_to_respond"
+                if self.on_failure == "block":
+                    raise
+                verbose_logger.warning("llm_as_a_judge guardrail: judge model names a credential that is not loaded")
+                return inputs
             except Exception as judge_err:
                 verbose_logger.warning(
                     "llm_as_a_judge guardrail: judge call failed, failing open. Error: %s", judge_err
@@ -331,7 +338,7 @@ class LLMAsAJudgeGuardrail(CustomGuardrail):
 
             return inputs
 
-        except HTTPException:
+        except (HTTPException, UnloadedCredentialError):
             raise
         except Exception as e:
             verbose_logger.warning("llm_as_a_judge guardrail unexpected error: %s", e)

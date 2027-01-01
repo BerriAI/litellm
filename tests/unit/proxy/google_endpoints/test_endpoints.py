@@ -341,47 +341,10 @@ def google_oauth() -> Iterator[responses.RequestsMock]:
         yield token_endpoint
 
 
-@pytest.fixture
-def interactions_proxy(
-    httpx_transport: None, fake_provider_credentials: None, google_oauth: responses.RequestsMock
-) -> Iterator[TestClient]:
+@contextmanager
+def _proxy_serving(router: litellm.Router) -> Iterator[TestClient]:
     from litellm.proxy import proxy_server
 
-    router: Final = litellm.Router(
-        model_list=[
-            _vertex_deployment(_VERTEX_GROUP, "vertex_ai/gemini-4-argon"),
-            _vertex_deployment(_SLASHED_VERTEX_GROUP, "vertex_ai/gemini-4-argon"),
-            _vertex_deployment(_VERTEX_DEEP_RESEARCH_GROUP, f"vertex_ai/{_DEEP_RESEARCH_AGENT}"),
-            _vertex_deployment(
-                _VERTEX_PRICED_GROUP,
-                "vertex_ai/gemini-4-argon",
-                pricing=MappingProxyType({"input_cost_per_token": 0.000001, "output_cost_per_token": 0.000003}),
-            ),
-            _vertex_deployment(
-                _VERTEX_FREE_GROUP,
-                "vertex_ai/gemini-4-argon",
-                pricing=MappingProxyType({"input_cost_per_token": 0.0, "output_cost_per_token": 0.0}),
-            ),
-            _vertex_deployment(_VERTEX_UNPRICED_GROUP, "vertex_ai/litellm-unpriced-interactions-model"),
-            _vertex_deployment(
-                _VERTEX_INPUT_ONLY_GROUP,
-                "vertex_ai/litellm-unpriced-interactions-model",
-                pricing=MappingProxyType({"input_cost_per_token": 0.000001}),
-            ),
-            _vertex_deployment(_SPLIT_GROUP, "vertex_ai/gemini-4-argon", "east-project", "split-east", order=1),
-            _vertex_deployment(_SPLIT_GROUP, "vertex_ai/gemini-4-argon", "west-project", "split-west", order=2),
-            _vertex_deployment(
-                _SHARED_GROUP,
-                "vertex_ai/gemini-4-argon",
-                "pub-project",
-                "shared-pub",
-                access_groups=("public", _LITERAL_STAR_ACCESS_GROUP),
-            ),
-            _vertex_deployment(
-                _SHARED_GROUP, "vertex_ai/gemini-4-argon", "priv-project", "shared-priv", access_groups=("private",)
-            ),
-        ]
-    )
     proxy_server.cleanup_router_config_variables()
     try:
         with pytest.MonkeyPatch.context() as proxy_globals:
@@ -400,6 +363,50 @@ def interactions_proxy(
     finally:
         router.retire()
         proxy_server.cleanup_router_config_variables()
+
+
+@pytest.fixture
+def interactions_proxy(
+    httpx_transport: None, fake_provider_credentials: None, google_oauth: responses.RequestsMock
+) -> Iterator[TestClient]:
+    with _proxy_serving(
+        litellm.Router(
+            model_list=[
+                _vertex_deployment(_VERTEX_GROUP, "vertex_ai/gemini-4-argon"),
+                _vertex_deployment(_SLASHED_VERTEX_GROUP, "vertex_ai/gemini-4-argon"),
+                _vertex_deployment(_VERTEX_DEEP_RESEARCH_GROUP, f"vertex_ai/{_DEEP_RESEARCH_AGENT}"),
+                _vertex_deployment(
+                    _VERTEX_PRICED_GROUP,
+                    "vertex_ai/gemini-4-argon",
+                    pricing=MappingProxyType({"input_cost_per_token": 0.000001, "output_cost_per_token": 0.000003}),
+                ),
+                _vertex_deployment(
+                    _VERTEX_FREE_GROUP,
+                    "vertex_ai/gemini-4-argon",
+                    pricing=MappingProxyType({"input_cost_per_token": 0.0, "output_cost_per_token": 0.0}),
+                ),
+                _vertex_deployment(_VERTEX_UNPRICED_GROUP, "vertex_ai/litellm-unpriced-interactions-model"),
+                _vertex_deployment(
+                    _VERTEX_INPUT_ONLY_GROUP,
+                    "vertex_ai/litellm-unpriced-interactions-model",
+                    pricing=MappingProxyType({"input_cost_per_token": 0.000001}),
+                ),
+                _vertex_deployment(_SPLIT_GROUP, "vertex_ai/gemini-4-argon", "east-project", "split-east", order=1),
+                _vertex_deployment(_SPLIT_GROUP, "vertex_ai/gemini-4-argon", "west-project", "split-west", order=2),
+                _vertex_deployment(
+                    _SHARED_GROUP,
+                    "vertex_ai/gemini-4-argon",
+                    "pub-project",
+                    "shared-pub",
+                    access_groups=("public", _LITERAL_STAR_ACCESS_GROUP),
+                ),
+                _vertex_deployment(
+                    _SHARED_GROUP, "vertex_ai/gemini-4-argon", "priv-project", "shared-priv", access_groups=("private",)
+                ),
+            ]
+        )
+    ) as client:
+        yield client
 
 
 @contextmanager
@@ -1122,6 +1129,25 @@ def test_a_google_model_action_post_reaches_the_deployment_under_every_api_versi
     assert response.status_code == 200, response.text
     assert answer in response.text
     assert upstream.call_count == 1
+
+
+def test_a_google_count_on_a_model_naming_an_unloaded_credential_answers_400_naming_it(
+    httpx_transport: None, fake_provider_credentials: None, respx_mock: respx.MockRouter
+) -> None:
+    upstream: Final = respx_mock.post(url__regex=r":countTokens").mock(
+        return_value=httpx.Response(200, json={"totalTokens": 4})
+    )
+    deployment: Final = {
+        "model_name": "gemini-nocred",
+        "litellm_params": {"model": "gemini/gemini-4-argon", "litellm_credential_name": "gone-cred"},
+    }
+
+    with _proxy_serving(litellm.Router(model_list=[deployment])) as client:
+        response: Final = client.post("/v1beta/models/gemini-nocred:countTokens", json=_CONTENTS)
+
+    assert response.status_code == 400, response.text
+    assert "No credential named 'gone-cred' is loaded" in response.json()["error"]["message"]
+    assert upstream.call_count == 0
 
 
 @pytest.mark.parametrize("version", ["/v1beta", "/v1", ""])

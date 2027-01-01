@@ -8,6 +8,7 @@ from fastapi.responses import JSONResponse
 from fastapi.types import DecoratedCallable
 from pydantic import BaseModel, BeforeValidator, ConfigDict, Field, JsonValue, TypeAdapter, ValidationError
 
+from litellm.exceptions import UnloadedCredentialError
 from litellm.litellm_core_utils.json_validation_rule import normalize_json_schema_types
 from litellm.proxy._types import *
 from litellm.proxy._types import ProxyException, TokenCountRequest
@@ -582,6 +583,13 @@ async def _google_count_tokens(
         return _google_error_response(request, error)
     except HTTPException as error:
         return _google_error_response(request, proxy_exception_from_http_exception(error, {}))
+    except UnloadedCredentialError as error:
+        return _google_error_response(
+            request,
+            ProxyException(
+                message=error.message, type="invalid_request_error", param="litellm_credential_name", code=400
+            ),
+        )
     except Exception as error:
         log_llm_api_exception(error, litellm_call_id)
         return _google_error_response(

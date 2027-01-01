@@ -2370,6 +2370,12 @@ class _FakeFilesRouter:
     def registry(self) -> "_FakeFilesRouter":
         return self
 
+    def deployments(self, model_name: str) -> tuple[Mapping[str, object], ...]:
+        return tuple(
+            {"model_name": model_name, "litellm_params": {"model": f"{self.provider}/{model_name}"}}
+            for _ in self.deployments_by_model.get(model_name, ())
+        )
+
     def credentials(self, model_id: str, form: str) -> dict[str, str]:
         assert form == "with_provider"
         return {"custom_llm_provider": self.provider, "api_key": f"key-of-{model_id}"}
@@ -2424,6 +2430,56 @@ async def _upload(
         user_api_key_dict=_make_team_member_api_key_dict(),
     )
 
+
+
+@pytest.mark.asyncio
+async def test_an_upload_to_a_target_whose_every_credential_is_unloaded_creates_no_file_on_any_target(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import httpx
+    import respx
+
+    import litellm
+    from litellm.exceptions import UnloadedCredentialError
+
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    router: Final = litellm.Router(
+        model_list=[
+            {
+                "model_name": "solo",
+                "litellm_params": {
+                    "model": "openai/gpt-5.4-mini",
+                    "api_key": "sk-solo",
+                    "api_base": "https://solo-files.test/v1",
+                },
+            },
+            {
+                "model_name": "allbad",
+                "litellm_params": {"model": "openai/gpt-5.4-mini", "litellm_credential_name": "typo-cred"},
+            },
+        ]
+    )
+    managed_files, _ = _make_real_managed_files_instance()
+    with respx.mock(assert_all_called=False) as provider:
+        upload: Final = provider.post(url__startswith="https://solo-files.test").mock(
+            return_value=httpx.Response(
+                200,
+                json={"id": "file-solo", "object": "file", "bytes": 2, "created_at": 1, "filename": "f", "purpose": "user_data"},
+            )
+        )
+        with pytest.raises(UnloadedCredentialError, match="No credential named 'typo-cred' is loaded"):
+            await managed_files.acreate_file(
+                create_file_request={
+                    "file": ("notes.txt", b"hi\n", "text/plain"),
+                    "purpose": "user_data",
+                    "litellm_metadata": _REQUEST_METADATA,
+                },
+                llm_router=router,
+                target_model_names_list=["solo", "allbad"],
+                litellm_parent_otel_span=None,
+                user_api_key_dict=_make_team_member_api_key_dict(),
+            )
+    assert upload.call_count == 0
 
 async def _create_managed_file(
     router: _FakeFilesRouter, target_model_names: list[str]

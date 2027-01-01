@@ -24,6 +24,7 @@ if TYPE_CHECKING:
 
 
 EffectiveParams: TypeAlias = Callable[[Mapping[str, object]], Mapping[str, object]]
+NamesUnloadedCredential: TypeAlias = Callable[[Mapping[str, object]], bool]
 
 
 @dataclass(frozen=True, slots=True)
@@ -163,14 +164,22 @@ def _pass_through_candidates(llm_router: "Router | None") -> _PassThroughCandida
 def _ranked_match(
     deployment: DeploymentTypedDict, upstream_model: str, selector: WatsonxSelector, effective_params: EffectiveParams
 ) -> tuple[tuple[int, int], MatchedWatsonxPassThroughDeployment] | None:
-    model_match: Final = _model_match(deployment["model_name"], upstream_model, selector.model_id)
-    if model_match is None:
+    model_ranked: Final = _model_ranked_match(deployment, upstream_model, selector)
+    if model_ranked is None:
         return None
-    model_rank, model_group = model_match
     scope_rank: Final = _scope_rank(deployment["litellm_params"], selector, effective_params)
     if scope_rank is None:
         return None
-    return (scope_rank, model_rank), MatchedWatsonxPassThroughDeployment(deployment=deployment, model_group=model_group)
+    return (scope_rank, model_ranked[0]), model_ranked[1]
+
+
+def _model_ranked_match(
+    deployment: DeploymentTypedDict, upstream_model: str, selector: WatsonxSelector
+) -> tuple[int, MatchedWatsonxPassThroughDeployment] | None:
+    model_match: Final = _model_match(deployment["model_name"], upstream_model, selector.model_id)
+    if model_match is None:
+        return None
+    return model_match[0], MatchedWatsonxPassThroughDeployment(deployment=deployment, model_group=model_match[1])
 
 
 def _decoded_path(endpoint: str) -> str:
@@ -261,6 +270,7 @@ def select_watsonx_pass_through_deployment(
     query_params: Mapping[str, object],
     endpoint: str,
     effective_params: EffectiveParams,
+    names_unloaded_credential: NamesUnloadedCredential,
 ) -> WatsonxPassThroughSelection:
     decoded_path: Final = _decoded_path(endpoint)
     if _has_unsafe_segment(decoded_path):
@@ -271,14 +281,25 @@ def select_watsonx_pass_through_deployment(
     usable: Final = _pass_through_candidates(llm_router)
     if not usable:
         return NoWatsonxPassThroughDeployment(selector=selector)
+    loaded: Final = tuple(
+        candidate for candidate in usable if not names_unloaded_credential(candidate[0]["litellm_params"])
+    )
     ranked: Final = tuple(
         match
-        for deployment, upstream_model in usable
+        for deployment, upstream_model in loaded
         if (match := _ranked_match(deployment, upstream_model, selector, effective_params)) is not None
     )
-    if not ranked:
-        return NoMatchingWatsonxPassThroughDeployment(selector=selector)
-    return min(ranked, key=itemgetter(0))[1]
+    if ranked:
+        return min(ranked, key=itemgetter(0))[1]
+    unloaded: Final = tuple(
+        model_ranked
+        for deployment, upstream_model in usable
+        if names_unloaded_credential(deployment["litellm_params"])
+        and (model_ranked := _model_ranked_match(deployment, upstream_model, selector)) is not None
+    )
+    if unloaded:
+        return min(unloaded, key=itemgetter(0))[1]
+    return NoMatchingWatsonxPassThroughDeployment(selector=selector)
 
 
 def watsonx_pass_through_model_group(selection: WatsonxPassThroughSelection) -> str | None:

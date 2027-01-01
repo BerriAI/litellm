@@ -26,6 +26,7 @@ import pytest
 import respx
 from fastapi import Depends, FastAPI, HTTPException, Request, Response
 from fastapi.exceptions import RequestValidationError
+from fastapi.middleware.cors import CORSMiddleware
 from fastapi.testclient import TestClient
 from starlette.datastructures import Headers
 from starlette.exceptions import HTTPException as StarletteHTTPException
@@ -870,6 +871,25 @@ async def test_otel_unhandled_exception_handler_returns_500_generic_payload():
             "type": "internal_server_error",
         }
     }
+
+
+def test_an_unloaded_credential_refusal_a_route_lets_escape_answers_400_inside_the_middleware_stack() -> None:
+    from litellm.proxy.proxy_server import app as proxy_app
+    from litellm.utils import unloaded_credential_error
+
+    async def refused_pass_through() -> None:
+        raise unloaded_credential_error({"litellm_credential_name": "gone-cred", "model": "anthropic/claude-haiku-5-5"})
+
+    app: Final = FastAPI(exception_handlers=dict(proxy_app.exception_handlers))
+    app.add_middleware(CORSMiddleware, allow_origins=["*"])
+    app.add_api_route("/anthropic/v1/messages", refused_pass_through, methods=["POST"])
+
+    response: Final = TestClient(app).post("/anthropic/v1/messages", headers={"Origin": "https://ui.example"})
+
+    assert response.status_code == 400
+    assert response.headers["access-control-allow-origin"] == "*"
+    assert response.json()["error"]["type"] == "invalid_request_error"
+    assert "No credential named 'gone-cred' is loaded, so the request was not sent" in response.json()["error"]["message"]
 
 
 @pytest.mark.asyncio

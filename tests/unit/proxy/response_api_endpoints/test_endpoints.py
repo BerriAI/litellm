@@ -32,6 +32,7 @@ import litellm
 from litellm.caching.base_cache import BaseCache
 from litellm.caching.caching import DualCache
 from litellm.constants import EMPTY_MAPPING
+from litellm.exceptions import UnloadedCredentialError
 from litellm.cost.shared.guardrail_cost import proxy_recorded
 from litellm.integrations.custom_guardrail import CustomGuardrail
 from litellm.integrations.custom_logger import CustomLogger
@@ -3942,8 +3943,14 @@ class TestResponsesWSFirstFrameModelAuth:
                 False,
             ),
             (ValueError("bad metadata"), (500, "server_error"), "Pre-call error", True),
+            (
+                UnloadedCredentialError("gone-cred", "gpt-5.4", "openai"),
+                (400, "invalid_request_error"),
+                "No credential named 'gone-cred' is loaded",
+                True,
+            ),
         ],
-        ids=["rate-limited", "other-failure"],
+        ids=["rate-limited", "other-failure", "unloaded-credential"],
     )
     async def test_endpoint_refuses_a_rate_limited_open_with_the_turn_refusal_frame(
         self,
@@ -6579,6 +6586,64 @@ class TestResponsesWSFirstFrameModelAuth:
         assert booked["original_exception"] is rejection
         assert booked["user_api_key_dict"] is user_api_key_dict
         assert booked["request_data"]["model"] == "gpt-4o-mini"
+
+    @pytest.mark.asyncio
+    async def test_a_turn_on_a_model_naming_an_unloaded_credential_closes_1008_naming_it(self) -> None:
+        from litellm import Router
+        from litellm.proxy.response_api_endpoints.endpoints import responses_websocket_endpoint
+
+        router: Final = Router(
+            model_list=[
+                {
+                    "model_name": "gpt-4o-mini",
+                    "litellm_params": {"model": "openai/gpt-4o-mini", "litellm_credential_name": "gone-cred"},
+                }
+            ]
+        )
+        ws: Final = MagicMock()
+        ws.headers = {}
+        ws.query_params = {}
+        ws.scope = {"headers": []}
+        ws.url = "ws://testserver/v1/responses"
+        ws.accept = AsyncMock()
+        ws.receive_text = AsyncMock(
+            return_value=json.dumps({"type": "response.create", "model": "gpt-4o-mini", "input": []})
+        )
+        ws.send_text = AsyncMock()
+        ws.close = AsyncMock()
+        processor: Final = MagicMock()
+        processor.common_processing_pre_call_logic = AsyncMock(
+            return_value=({"model": "gpt-4o-mini", "litellm_metadata": {}}, MagicMock())
+        )
+        proxy_logging_obj: Final = MagicMock(during_call_hook=AsyncMock())
+        proxy_logging_obj.post_call_failure_hook = AsyncMock(return_value=None)
+        proxy_logging_obj.arelease_responses_websocket_slot = AsyncMock(return_value=None)
+
+        with (
+            patch(  # test-quality-ok: first-frame model auth needs a live router and key table and has its own tests above
+                "litellm.proxy.response_api_endpoints.endpoints._enforce_responses_ws_first_frame_model_auth",
+                new_callable=AsyncMock,
+            ),
+            patch(  # test-quality-ok: the pre-call processor needs a live proxy; what the endpoint tells the client is under test
+                "litellm.proxy.response_api_endpoints.endpoints.ProxyBaseLLMRequestProcessing",
+                return_value=processor,
+            ),
+            patch(  # test-quality-ok: the failure hook is the proxy's only path to a failed spend log row
+                "litellm.proxy.proxy_server.proxy_logging_obj",
+                proxy_logging_obj,
+            ),
+            patch(  # test-quality-ok: the proxy's router global is how the endpoint reaches a real Router
+                "litellm.proxy.proxy_server.llm_router",
+                router,
+            ),
+        ):
+            await responses_websocket_endpoint(websocket=ws, model=None, user_api_key_dict=MagicMock())
+        router.retire()
+
+        frame: Final = json.loads(ws.send_text.await_args.args[0])
+        assert frame["error"]["type"] == "invalid_request_error"
+        assert "No credential named 'gone-cred' is loaded" in frame["error"]["message"]
+        ws.close.assert_awaited_once_with(code=1008, reason="No credential named 'gone-cred' is loaded")
 
     @pytest.mark.asyncio
     async def test_reruns_model_auth_for_first_frame_model(self):
