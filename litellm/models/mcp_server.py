@@ -24,6 +24,8 @@ from litellm.types.mcp import (
     MCPTransportType,
 )
 from litellm.types.mcp_server.mcp_server_manager import (
+    JwtClaimPath,
+    MCPAcceptedIssuers,
     MCPInfo,
     MCPOAuthIdentityBinding,
     MCPServerEventsConfig,
@@ -136,6 +138,11 @@ class LiteLLM_MCPServerTable(LiteLLMPydanticObjectBase):
     delegate_auth_to_upstream: bool = False
     oauth_passthrough: bool = False
     dcr_bridge: bool | None = None
+    accepted_issuers: MCPAcceptedIssuers = ()
+    accepted_audiences: tuple[str, ...] = ()
+    accepted_scopes: tuple[str, ...] = ()
+    required_scopes: tuple[str, ...] = ()
+    scopes_jwt_field: JwtClaimPath = None
     per_server_oauth_discovery: bool = False
     oauth_identity_binding: MCPOAuthIdentityBinding | None = None
     forward_client_meta: bool = False
@@ -174,6 +181,11 @@ class LiteLLM_MCPServerTable(LiteLLMPydanticObjectBase):
     @classmethod
     def decode_stored_config(cls, value: object) -> object:
         return json.loads(value) if isinstance(value, str) and value else value
+
+    @field_validator("accepted_issuers", mode="before")
+    @classmethod
+    def decode_stored_issuers(cls, value: object) -> object:
+        return json.loads(value) if isinstance(value, str) and value else value or ()
 
     @field_validator("pinned_tools", mode="before")
     @classmethod

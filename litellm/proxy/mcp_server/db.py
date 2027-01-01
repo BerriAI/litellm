@@ -17,6 +17,7 @@ from litellm.litellm_core_utils.core_helpers import as_str_mapping
 from litellm.litellm_core_utils.safe_json_dumps import safe_dumps
 from litellm.llms.custom_httpx.http_handler import get_async_httpx_client
 from litellm.proxy._types import (
+    MCP_TOKEN_CHECK_FIELDS,
     LiteLLM_MCPServerTable,
     MCPApprovalStatus,
     MCPEnvVar,
@@ -63,8 +64,19 @@ from litellm.repositories.table_repositories import (
     PrismaTableRepository,
 )
 from litellm.types.llms.custom_http import httpxSpecialProvider
-from litellm.types.mcp import MCPCredentials, MCPTransportType, MCPUpstreamProtocol, validate_mcp_protocol_transport
-from litellm.types.mcp_server.mcp_server_manager import MCPInfo, PinnedMCPTool, resolve_configured_oauth2_flow
+from litellm.types.mcp import (
+    MCPCredentials,
+    MCPTransportType,
+    MCPUpstreamProtocol,
+    validate_mcp_protocol_transport,
+)
+from litellm.types.mcp_server.mcp_server_manager import (
+    MCPInfo,
+    PinnedMCPTool,
+    resolve_configured_oauth2_flow,
+    token_check_error,
+    unused_issuers_error,
+)
 
 if TYPE_CHECKING:
     from prisma import Prisma
@@ -110,11 +122,16 @@ class McpInvalidIdentityBinding:
     detail: str
 
 
-McpServerWriteFailure: TypeAlias = McpIdentifierConflict | McpInvalidIdentityBinding
+@dataclass(frozen=True, slots=True)
+class McpInvalidTokenCheck:
+    detail: str
 
 
-class _RollbackInvalidBinding(Exception):
-    def __init__(self, failure: McpInvalidIdentityBinding) -> None:
+McpServerWriteFailure: TypeAlias = McpIdentifierConflict | McpInvalidIdentityBinding | McpInvalidTokenCheck
+
+
+class _RollbackInvalidRow(Exception):
+    def __init__(self, failure: McpInvalidIdentityBinding | McpInvalidTokenCheck) -> None:
         super().__init__(failure.detail)
         self.failure = failure
 
@@ -500,6 +517,10 @@ def _prepare_mcp_server_data(
                 data_dict[json_map_field] = {}
     else:
         data_dict = data.model_dump(exclude_none=True)
+        # An unset token check writes nothing, so the column keeps its database default.
+        for token_check in MCP_TOKEN_CHECK_FIELDS:
+            if not data_dict.get(token_check):
+                data_dict.pop(token_check, None)
         # Ensure alias is always present in the dict (even if None)
         if "alias" not in data_dict:
             data_dict["alias"] = getattr(data, "alias", None)
@@ -560,6 +581,11 @@ def _prepare_mcp_server_data(
 
     if "oauth_identity_binding" in data_dict:
         data_dict["oauth_identity_binding"] = safe_dumps(data_dict["oauth_identity_binding"])
+    if "accepted_issuers" in data_dict:
+        data_dict["accepted_issuers"] = safe_dumps(data_dict["accepted_issuers"])
+    for claim_list in ("accepted_audiences", "accepted_scopes", "required_scopes"):
+        if claim_list in data_dict:
+            data_dict[claim_list] = list(data_dict[claim_list])
     if "events" in data_dict:
         return {**data_dict, "events": safe_dumps(_DECODED_JSON.validate_python(data_dict["events"]))}
     return data_dict
@@ -812,6 +838,7 @@ async def _mcp_server_write_if_identifier_free(
     write: "Callable[[TableActions[prisma_db_models.LiteLLM_MCPServerTable]], Awaitable[prisma_db_models.LiteLLM_MCPServerTable | None]]",
     lock_server_id: str | None = None,
     validate_binding: bool = False,
+    token_checked: Mapping[str, object] | None = None,
     accounts: AccountsWrite | _KindEdit | None = None,
 ) -> "prisma_db_models.LiteLLM_MCPServerTable | McpServerWriteFailure | None":
     """Run ``write`` only when no other live row owns ``server_name``/``alias``.
@@ -837,10 +864,16 @@ async def _mcp_server_write_if_identifier_free(
                 await _lock_mcp_server(tx, lock_server_id)
             row: Final = await write(tx.litellm_mcpservertable)
             if validate_binding and row is not None and (failure := _stored_binding_failure(row)):
-                raise _RollbackInvalidBinding(failure)
+                raise _RollbackInvalidRow(failure)
+            if (
+                token_checked is not None
+                and row is not None
+                and (refused := _stored_token_check_failure(row, token_checked))
+            ):
+                raise _RollbackInvalidRow(refused)
             await _save_accounts(accounts, tx, row)
             return row
-    except _RollbackInvalidBinding as exc:
+    except _RollbackInvalidRow as exc:
         return exc.failure
 
 
@@ -1230,6 +1263,25 @@ def _stored_binding_failure(row: "prisma_db_models.LiteLLM_MCPServerTable") -> M
     return None
 
 
+# A change to any of these can leave a token check on a server that forwards the token unchecked.
+_TOKEN_CHECK_JUDGED_FIELDS: Final = MCP_TOKEN_CHECK_FIELDS | frozenset(
+    ("auth_type", "extra_headers", "oauth_passthrough", "delegate_auth_to_upstream")
+)
+# The row's other columns may hold JSON text the model refuses, and must not fail the save.
+_TOKEN_CHECK_ROW_FIELDS: Final = _TOKEN_CHECK_JUDGED_FIELDS | frozenset(("server_id", "transport"))
+
+
+def _stored_token_check_failure(
+    row: "prisma_db_models.LiteLLM_MCPServerTable", written: Mapping[str, object]
+) -> McpInvalidTokenCheck | None:
+    if not (row.accepted_issuers or row.accepted_audiences or row.accepted_scopes or row.required_scopes):
+        return None
+    server: Final = LiteLLM_MCPServerTable.model_validate(row.model_dump(include=set(_TOKEN_CHECK_ROW_FIELDS)))
+    sends_issuers: Final = written.get("accepted_issuers") not in (None, "[]")
+    error: Final = (unused_issuers_error(server) if sends_issuers else None) or token_check_error(server)
+    return None if error is None else McpInvalidTokenCheck(error)
+
+
 async def create_mcp_server_if_identifier_free(
     prisma_client: PrismaClient,
     data: NewMCPServerRequest,
@@ -1262,6 +1314,7 @@ async def create_mcp_server_if_identifier_free(
         exclude_server_id=None,
         write=_create,
         validate_binding=True,
+        token_checked=data_dict,
         accounts=accounts,
     )
     if isinstance(written, McpServerWriteFailure):
@@ -1405,6 +1458,32 @@ async def _update_matching_revision(
     return saved
 
 
+async def _mcp_server_write_alone(
+    prisma_client: PrismaClient,
+    *,
+    write: "Callable[[TableActions[prisma_db_models.LiteLLM_MCPServerTable]], Awaitable[prisma_db_models.LiteLLM_MCPServerTable | None]]",
+    lock_server_id: str | None,
+    token_checked: Mapping[str, object] | None,
+    accounts: AccountsWrite | _KindEdit | None,
+) -> "prisma_db_models.LiteLLM_MCPServerTable | McpServerWriteFailure | None":
+    """``write`` for an edit that needs no identifier check, in a transaction that waits for a busy row."""
+    try:
+        async with _conditional_write_transaction(prisma_client) as tx:
+            if lock_server_id is not None:
+                await _lock_mcp_server(tx, lock_server_id)
+            row: Final = await write(tx.litellm_mcpservertable)
+            if (
+                token_checked is not None
+                and row is not None
+                and (refused := _stored_token_check_failure(row, token_checked))
+            ):
+                raise _RollbackInvalidRow(refused)
+            await _save_accounts(accounts, tx, row)
+            return row
+    except _RollbackInvalidRow as exc:
+        return exc.failure
+
+
 async def _update_mcp_server_row(
     prisma_client: PrismaClient,
     *,
@@ -1453,17 +1532,23 @@ async def _update_mcp_server_row(
 
     binding_write: Final = not _BINDING_FLOW_FIELDS.isdisjoint(data_dict)
 
+    token_write: Final = not _TOKEN_CHECK_JUDGED_FIELDS.isdisjoint(data_dict)
+
+    token_checked: Final = data_dict if token_write else None
     lock_row: Final = protocol_write or binding_write or replaced is not None
     judged: Final = accounts or (None if _KIND_COLUMNS.isdisjoint(data_dict) else _KindEdit())
     if not identifier_write and not protocol_write and not binding_write:
-        if expected_updated_at is None and replaced is None and judged is None:
+        transactional: Final = replaced is not None or judged is not None or token_write
+        if expected_updated_at is None and not transactional:
             return await _update(_mcp_server_table_actions(prisma_client))
-        async with _conditional_write_transaction(prisma_client) as tx:
-            if replaced is not None:
-                await _lock_mcp_server(tx, server_id)
-            written: Final = await _update(tx.litellm_mcpservertable)
-            await _save_accounts(judged, tx, written)
-        if expected_updated_at is None:
+        written: Final = await _mcp_server_write_alone(
+            prisma_client,
+            write=_update,
+            lock_server_id=server_id if replaced is not None else None,
+            token_checked=token_checked,
+            accounts=judged,
+        )
+        if expected_updated_at is None and not isinstance(written, McpServerWriteFailure):
             await publish_config_change_for_object_type(MCPServerRepository.table_name)
         return written
     if "alias" in data_dict and not data_dict["alias"] and "server_name" not in data_dict:
@@ -1482,6 +1567,7 @@ async def _update_mcp_server_row(
             write=_update,
             lock_server_id=server_id if lock_row else None,
             validate_binding=binding_write,
+            token_checked=token_checked,
             accounts=judged,
         )
     return await _mcp_server_write_if_identifier_free(
@@ -1492,12 +1578,20 @@ async def _update_mcp_server_row(
         write=_update,
         lock_server_id=server_id if lock_row else None,
         validate_binding=binding_write,
+        token_checked=token_checked,
         accounts=judged,
     )
 
 
 _STORED_AS_JSON: Final = frozenset(
-    {"credentials", "mcp_info", "env_vars", "tool_name_to_display_name", "tool_name_to_description"}
+    {
+        "credentials",
+        "mcp_info",
+        "env_vars",
+        "tool_name_to_display_name",
+        "tool_name_to_description",
+        "accepted_issuers",
+    }
 )
 
 

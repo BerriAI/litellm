@@ -30,6 +30,7 @@ from litellm.exceptions import (
 from litellm.integrations.custom_guardrail import MCP_SERVER_GUARDRAILS_KEY
 from litellm.litellm_core_utils.core_helpers import unpackable_mapping
 from litellm.proxy._types import (
+    MCP_TOKEN_CHECK_FIELDS,
     LitellmUserRoles,
     UserAPIKeyAuth,
     user_api_key_has_admin_view,
@@ -1800,13 +1801,24 @@ if MCP_AVAILABLE:
             and headers.get(MCPRequestHandler.LITELLM_API_KEY_HEADER_NAME_PRIMARY)
             else None
         )
-        preview_request: Final = (
-            request.model_copy(
-                update={"mcp_info": {**(request.mcp_info or {}), "protocol_version": saved_server.protocol_version}}
-            )
-            if saved_server is not None and "protocol_version" not in (request.mcp_info or {})
-            else request
+        preview_updates: Final = (
+            {
+                **(
+                    {"mcp_info": {**(request.mcp_info or {}), "protocol_version": saved_server.protocol_version}}
+                    if "protocol_version" not in (request.mcp_info or {})
+                    else {}
+                ),
+                # Sent token checks preview the staged server, which needs the saved ones for the rest.
+                **{
+                    name: getattr(saved_server, name)
+                    for name in MCP_TOKEN_CHECK_FIELDS - new_mcp_server_request.model_fields_set
+                    if not MCP_TOKEN_CHECK_FIELDS.isdisjoint(new_mcp_server_request.model_fields_set)
+                },
+            }
+            if saved_server is not None
+            else {}
         )
+        preview_request: Final = request.model_copy(update=preview_updates) if preview_updates else request
         return _StagedServerTest(
             request=preview_request, mcp_auth_header=mcp_auth_header, oauth2_headers=oauth2_headers
         )
@@ -1858,9 +1870,16 @@ if MCP_AVAILABLE:
 
             # Static previews inherit credentials before this step, but must not resolve back to
             # the saved record during client creation and discard the edited connection settings.
+            # The registered record has the saved token checks, so only sent ones have to survive it.
+            stages_token_checks: Final = request.auth_type in (
+                MCPAuth.true_passthrough,
+                MCPAuth.oauth_delegate,
+            ) and not MCP_TOKEN_CHECK_FIELDS.isdisjoint(request.model_fields_set)
             preview_server_id: Final = (
                 ""
-                if request.auth_type in _STAGED_AUTH_VALUE_AUTH_TYPES or request.auth_type in (None, MCPAuth.none)
+                if request.auth_type in _STAGED_AUTH_VALUE_AUTH_TYPES
+                or request.auth_type in (None, MCPAuth.none)
+                or stages_token_checks
                 else request.server_id or ""
             )
             server_model: Final = MCPServer(
@@ -1884,6 +1903,11 @@ if MCP_AVAILABLE:
                 registration_url=request.registration_url,
                 oauth2_flow=_oauth2_flow,
                 instructions=request.instructions,
+                accepted_issuers=request.accepted_issuers,
+                accepted_audiences=request.accepted_audiences,
+                accepted_scopes=request.accepted_scopes,
+                required_scopes=request.required_scopes,
+                scopes_jwt_field=request.scopes_jwt_field,
             )
 
             stdio_env: Final = global_mcp_server_manager.build_stdio_env(server_model, raw_headers)

@@ -87,10 +87,13 @@ from litellm.types.mcp import (
     validate_mcp_protocol_transport,
 )
 from litellm.types.mcp_server.mcp_server_manager import (
+    JwtClaimPath,
+    MCPAcceptedIssuers,
     MCPEventCallbackBase,
     MCPInfo,
     MCPOAuthIdentityBinding,
     MCPServerEventsConfig,
+    OAuthScopeToken,
 )
 from litellm.types.proxy.agent_identity import OKTA_ISSUER_PATTERN, ManagedAgentContext
 from litellm.types.proxy.auth.special_headers import (
@@ -1542,6 +1545,27 @@ def _validate_mcp_transport_fields(values: object) -> None:
         )
 
 
+MCP_TOKEN_CHECK_FIELDS: Final = frozenset(
+    {"accepted_issuers", "accepted_audiences", "accepted_scopes", "required_scopes", "scopes_jwt_field"}
+)
+
+
+def set_token_checks(server: LiteLLMPydanticObjectBase) -> tuple[str, ...]:
+    """The token check fields ``server`` gives a value. One sent empty, as a read returns it, sets nothing."""
+    sent: Final = server.model_dump(include=MCP_TOKEN_CHECK_FIELDS)
+    return tuple(sorted(name for name, value in sent.items() if value))
+
+
+def _null_is_no_values(value: object) -> object:
+    return () if value is None else value
+
+
+# Creating and editing a server both read a null list as no values.
+_NULL_CLEARS_TOKEN_CHECKS: Final = field_validator(
+    "accepted_issuers", "accepted_audiences", "accepted_scopes", "required_scopes", mode="before", check_fields=False
+)(_null_is_no_values)
+
+
 class NewMCPServerRequest(LiteLLMPydanticObjectBase):
     server_id: str | None = None
     server_name: str | None = None
@@ -1583,6 +1607,12 @@ class NewMCPServerRequest(LiteLLMPydanticObjectBase):
     delegate_auth_to_upstream: bool = False
     oauth_passthrough: bool = False
     dcr_bridge: bool | None = None
+    accepted_issuers: MCPAcceptedIssuers = ()
+    accepted_audiences: tuple[str, ...] = ()
+    accepted_scopes: tuple[OAuthScopeToken, ...] = ()
+    required_scopes: tuple[OAuthScopeToken, ...] = ()
+    scopes_jwt_field: JwtClaimPath = None
+    _null_clears_token_checks = _NULL_CLEARS_TOKEN_CHECKS
     per_server_oauth_discovery: bool = False
     forward_client_meta: bool = False
     is_byok: bool = False
@@ -1707,6 +1737,12 @@ class UpdateMCPServerRequest(LiteLLMPydanticObjectBase):
     delegate_auth_to_upstream: bool = False
     oauth_passthrough: bool = False
     dcr_bridge: bool | None = None
+    accepted_issuers: MCPAcceptedIssuers = ()
+    accepted_audiences: tuple[str, ...] = ()
+    accepted_scopes: tuple[OAuthScopeToken, ...] = ()
+    required_scopes: tuple[OAuthScopeToken, ...] = ()
+    scopes_jwt_field: JwtClaimPath = None
+    _null_clears_token_checks = _NULL_CLEARS_TOKEN_CHECKS
     per_server_oauth_discovery: bool = False
     oauth_identity_binding: MCPOAuthIdentityBinding | None = None
     forward_client_meta: bool = False

@@ -162,6 +162,7 @@ if MCP_AVAILABLE:
             return _ToolNameValidationResult()
 
     from litellm.proxy._types import (
+        MCP_TOKEN_CHECK_FIELDS,
         AdminNewMCPServerRequest,
         LiteLLM_MCPServerTable,
         LiteLLM_ObjectPermissionTable,
@@ -186,6 +187,7 @@ if MCP_AVAILABLE:
         UserAPIKeyAuth,
         UserMCPManagementMode,
         is_per_server_oauth_discovery_eligible,
+        set_token_checks,
     )
     from litellm.proxy.auth.user_api_key_auth import (  # noqa: F401  # legacy module exports
         _user_api_key_auth_builder,  # pyright: ignore[reportPrivateUsage,reportUnusedImport]  # backwards-compatible package export
@@ -228,6 +230,7 @@ if MCP_AVAILABLE:
     from litellm.proxy.mcp_server.db import (
         McpIdentifierConflict,
         McpInvalidIdentityBinding,
+        McpInvalidTokenCheck,
         McpServerWriteFailure,
         approve_mcp_server,
         changed_meanwhile,
@@ -842,6 +845,12 @@ if MCP_AVAILABLE:
         allowed_routes: Final = getattr(user_api_key_dict, "allowed_routes", None)
         return isinstance(allowed_routes, list) and len(allowed_routes) > 0
 
+    def _without_token_checks(server: LiteLLM_MCPServerTable) -> LiteLLM_MCPServerTable:
+        fields: Final = LiteLLM_MCPServerTable.model_fields
+        return server.model_copy(
+            update={name: fields[name].get_default(call_default_factory=True) for name in MCP_TOKEN_CHECK_FIELDS}
+        )
+
     def _sanitize_mcp_server_for_non_admin(
         mcp_server: LiteLLM_MCPServerTable,
     ) -> LiteLLM_MCPServerTable:
@@ -857,7 +866,7 @@ if MCP_AVAILABLE:
         ``LiteLLM_MCPServerTable`` (``None`` for Optional fields,
         ``[]``/``{}`` for required list/dict fields).
         """
-        sanitized: Final = _redact_mcp_credentials(mcp_server)
+        sanitized: Final = _without_token_checks(_redact_mcp_credentials(mcp_server))
         sanitized.credentials = None
         sanitized.needs_oauth_client = None
         sanitized.pinned_tools = None
@@ -904,7 +913,7 @@ if MCP_AVAILABLE:
           credentials.
         """
 
-        sanitized: Final = _redact_mcp_credentials(mcp_server)
+        sanitized: Final = _without_token_checks(_redact_mcp_credentials(mcp_server))
         sanitized.credentials = None
         sanitized.needs_oauth_client = None
         sanitized.pinned_tools = None
@@ -1772,6 +1781,11 @@ if MCP_AVAILABLE:
             )
 
         refuse_accounts(payload.auth_profiles)
+        if token_checks := set_token_checks(payload):
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail={"error": f"Only a proxy admin can set {', '.join(token_checks)}."},
+            )
 
         prisma_client: Final = get_prisma_client_or_throw("Database not connected. Connect a database to your proxy")
 
@@ -2589,7 +2603,7 @@ if MCP_AVAILABLE:
             except Exception as e:  # noqa: BLE001  # any create failure must become a per-entry error, not a 500
                 verbose_proxy_logger.exception("Error importing mcp server %s: %s", conversion.name, e)
                 return MCPConnectorImportFailure(name=conversion.name, error=str(e))
-            if isinstance(created, McpInvalidIdentityBinding):
+            if isinstance(created, McpInvalidIdentityBinding | McpInvalidTokenCheck):
                 return MCPConnectorImportFailure(name=conversion.name, error=created.detail)
             if isinstance(created, McpIdentifierConflict):
                 return MCPConnectorImportSkipped(name=conversion.name, reason=mcp_identifier_conflict_message(created))

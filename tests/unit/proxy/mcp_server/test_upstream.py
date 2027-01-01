@@ -2327,3 +2327,58 @@ def test_accepted_issuers_need_a_server_that_forwards_the_token(fields: Mapping[
     error: Final = "accepted_issuers needs auth_type true_passthrough or oauth_delegate"
 
     assert unused_issuers_error(server) == (error if refused else None)
+
+
+_CONFIG_SERVER: Final = {**_SERVER, "accepted_audiences": [_AUDIENCE]}
+_FORWARDS_UNCHECKED: Final = {"auth_type": "none", "extra_headers": ["Authorization"]}
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("_idps")
+@pytest.mark.parametrize(
+    ("fields", "error"),
+    [
+        ({"accepted_issuers": [{"issuer": _OWN, "jwks_url": _OWN_KEYS_URL}]}, None),
+        ({"accepted_issuers": [{"issuer": _OWN}, {"issuer": _OWN}]}, "lists an issuer twice"),
+        ({"accepted_issuers": None}, "accepted_issuers"),
+        ({"accepted_issuers": [{"issuer": _OWN, "jwks_url": None}]}, "null jwks_url"),
+        (
+            {"accepted_issuers": [{"issuer": _OWN}], "accepted_audiences": []},
+            "requires at least one accepted_audiences",
+        ),
+        ({"accepted_issuers": [{"issuer": _OWN}], **_FORWARDS_UNCHECKED}, "accepted_issuers needs auth_type"),
+        ({"accepted_issuers": [{"issuer": _OWN}], "auth_type": "api_key"}, "accepted_issuers needs auth_type"),
+    ],
+    ids=["enforced", "twice", "null-list", "null-jwks-url", "no-audience", "unchecked-auth-type", "unused"],
+)
+async def test_config_accepted_issuers(
+    config_only_mcp_manager_factory: type[MCPServerManager], fields: Mapping[str, object], error: str | None
+) -> None:
+    manager: Final = config_only_mcp_manager_factory()
+    servers: Final = {"billing": {**_CONFIG_SERVER, **fields}}
+
+    if error is not None:
+        with pytest.raises(ValueError, match=error):
+            await manager.load_servers_from_config(servers)
+        return
+
+    await manager.load_servers_from_config(servers)
+    server: Final = next(iter(manager.config_mcp_servers.values()))
+    own: Final = _bearer(_token({"iss": _OWN}, _OTHER_KEY))
+    assert await _forward_to(server, own) == own
+    with pytest.raises(MCPUpstreamAuthError) as refused:
+        await _forward_to(server, _bearer(_token({})))
+    assert refused.value.status_code == 401
+
+
+@pytest.mark.asyncio
+async def test_config_audiences_on_an_unchecked_auth_type_still_load(
+    config_only_mcp_manager_factory: type[MCPServerManager], caplog: pytest.LogCaptureFixture
+) -> None:
+    manager: Final = config_only_mcp_manager_factory()
+
+    with caplog.at_level("WARNING", logger="LiteLLM Proxy"):
+        await manager.load_servers_from_config({"billing": {**_CONFIG_SERVER, **_FORWARDS_UNCHECKED}})
+
+    assert [server.accepted_audiences for server in manager.config_mcp_servers.values()] == [(_AUDIENCE,)]
+    assert any("ignores its audience and scope checks" in record.getMessage() for record in caplog.records)

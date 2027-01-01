@@ -25,7 +25,15 @@ _FUTURE_EXPIRATION: Final = datetime.now(timezone.utc) + timedelta(hours=1)
 def _prisma_for_update() -> MagicMock:
     client: Final = MagicMock()
     row: Final = models.LiteLLM_MCPServerTable.model_construct(
-        server_id="test-server", transport="http", env={}, env_vars=[], is_byok=False
+        server_id="test-server",
+        transport="http",
+        env={},
+        env_vars=[],
+        is_byok=False,
+        accepted_audiences=[],
+        accepted_scopes=[],
+        required_scopes=[],
+        accepted_issuers=None,
     )
     client.db.litellm_mcpservertable.update = AsyncMock(return_value=row)
     client.db.execute_raw = AsyncMock()

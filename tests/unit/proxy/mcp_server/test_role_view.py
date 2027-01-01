@@ -63,7 +63,8 @@ _SEEN_WITH_CONFIG_READ: Final = frozenset(
 _SEEN_IN_OUR_FORM: Final = frozenset({"mcp_info", "health_check_error"})
 _NEVER_SEEN: Final = frozenset(
     """credentials command args env pinned_tools oauth_identity_binding needs_oauth_client
-    can_add_to_toolset auth_profiles""".split()
+    can_add_to_toolset auth_profiles accepted_issuers accepted_audiences accepted_scopes required_scopes
+    scopes_jwt_field""".split()
 )
 
 
@@ -139,6 +140,11 @@ _FILLED: Final = {
     "submitted_at": "2026-01-04T00:00:00Z",
     "reviewed_at": "2026-01-05T00:00:00Z",
     "review_notes": "n",
+    "accepted_issuers": [{"issuer": "https://id.example.com"}],
+    "accepted_audiences": ["a"],
+    "accepted_scopes": ["s"],
+    "required_scopes": ["r"],
+    "scopes_jwt_field": "scp",
 }
 
 

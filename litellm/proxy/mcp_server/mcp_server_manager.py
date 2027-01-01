@@ -77,6 +77,7 @@ from litellm.constants import (
 from litellm.exceptions import BlockedPiiEntityError, GuardrailRaisedException
 from litellm.integrations.custom_guardrail import MCP_SERVER_GUARDRAILS_KEY
 from litellm.litellm_core_utils.core_helpers import as_object_list, decoded_json_object
+from litellm.litellm_core_utils.untyped import is_list
 from litellm.litellm_core_utils.url_utils import SSRFError, async_get_configured_url, async_safe_get, validate_url
 from litellm.llms.custom_httpx.http_handler import get_async_httpx_client
 from litellm.mcp_client.client import (
@@ -289,12 +290,16 @@ from litellm.types.mcp_server.auth_profile import MCPAuthProfile
 from litellm.types.mcp_server.mcp_server_manager import (
     MAX_TOOLS_LIST_CACHE_TTL_SECONDS,
     BuiltinToolServer,
+    MCPAcceptedIssuer,
+    MCPAcceptedIssuers,
     MCPInfo,
     MCPOAuthMetadata,
     MCPServer,
     MCPServerEventsConfig,
     parse_pinned_tools,
     resolve_configured_oauth2_flow,
+    token_check_error,
+    unused_issuers_error,
 )
 from litellm.types.proxy.auth.user_api_key_auth import MCPUnsignedCaller
 from litellm.types.utils import CallTypes
@@ -500,6 +505,7 @@ class MCPServerConfig(TypedDict, total=False):
     upstream_resource_metadata_url: ReadOnly[str]
     use_litellm_resource_url: ReadOnly[bool]
     resource_metadata_cache_ttl_seconds: ReadOnly[int]
+    accepted_issuers: ReadOnly[object]
     accepted_audiences: ReadOnly[_StringList]
     accepted_scopes: ReadOnly[_StringList]
     required_scopes: ReadOnly[_StringList]
@@ -630,10 +636,35 @@ def _config_claim_list(
         ) from e
 
 
+_CONFIG_ISSUERS: Final = TypeAdapter[tuple[MCPAcceptedIssuer, ...]](MCPAcceptedIssuers)
+
+
+def _config_accepted_issuers(server_config: MCPServerConfig, server_ref: str) -> tuple[MCPAcceptedIssuer, ...]:
+    """A null stops the load: an unset ``os.environ/`` value arrives as one."""
+    if "accepted_issuers" not in server_config:
+        return ()
+    raw: Final = server_config.get("accepted_issuers")
+    entries: Final = raw if is_list(raw) else ()
+    if any(isinstance(entry, Mapping) and "jwks_url" in entry and entry["jwks_url"] is None for entry in entries):
+        raise ValueError(f"Invalid config for MCP server '{server_ref}': accepted_issuers has a null jwks_url.")
+    try:
+        return _CONFIG_ISSUERS.validate_python(raw)
+    except ValidationError as e:
+        raise ValueError(f"Invalid config for MCP server '{server_ref}': accepted_issuers: {e}") from e
+
+
+def _refuse_config_token_checks(server: MCPServer, server_ref: str) -> None:
+    # Audiences alone on a server that forwards the token unchecked loaded before, so they only warn.
+    error: Final = unused_issuers_error(server) or (None if server.accepted_audiences else token_check_error(server))
+    if error:
+        raise ValueError(f"Invalid config for MCP server '{server_ref}': {error}.")
+
+
 def _config_token_claims(
     server_config: MCPServerConfig, server_ref: str
-) -> tuple[tuple[str, ...], tuple[str, ...], tuple[str, ...], str | None]:
+) -> tuple[tuple[str, ...], tuple[MCPAcceptedIssuer, ...], tuple[str, ...], tuple[str, ...], str | None]:
     accepted_audiences: Final = _config_claim_list(server_config, "accepted_audiences", server_ref)
+    accepted_issuers: Final = _config_accepted_issuers(server_config, server_ref)
     accepted_scopes: Final = _config_claim_list(server_config, "accepted_scopes", server_ref)
     required_scopes: Final = _config_claim_list(server_config, "required_scopes", server_ref)
     from litellm.types.mcp_server.mcp_server_manager import validate_oauth_scope_token
@@ -645,12 +676,7 @@ def _config_token_claims(
             except ValueError as e:
                 raise ValueError(f"Invalid config for MCP server '{server_ref}': {scope_field}: {e}") from e
     scopes_jwt_field: Final = _config_scopes_jwt_field(server_config, server_ref)
-    if (accepted_scopes or required_scopes) and not accepted_audiences:
-        raise ValueError(
-            f"Invalid config for MCP server '{server_ref}': "
-            "accepted_scopes and required_scopes require at least one accepted_audiences entry."
-        )
-    return accepted_audiences, accepted_scopes, required_scopes, scopes_jwt_field
+    return accepted_audiences, accepted_issuers, accepted_scopes, required_scopes, scopes_jwt_field
 
 
 def _pinned_config_server_id(raw_server_id: object, server_name: str) -> str | None:
@@ -3445,6 +3471,7 @@ class MCPServerManager:
 
             (
                 config_accepted_audiences,
+                config_accepted_issuers,
                 config_accepted_scopes,
                 config_required_scopes,
                 config_scopes_jwt_field,
@@ -3522,6 +3549,7 @@ class MCPServerManager:
                 use_litellm_resource_url=server_config.get("use_litellm_resource_url", False),
                 resource_metadata_cache_ttl_seconds=server_config.get("resource_metadata_cache_ttl_seconds"),
                 accepted_audiences=config_accepted_audiences,
+                accepted_issuers=config_accepted_issuers,
                 accepted_scopes=config_accepted_scopes,
                 required_scopes=config_required_scopes,
                 scopes_jwt_field=config_scopes_jwt_field,
@@ -3564,6 +3592,7 @@ class MCPServerManager:
                 oauth_identity_binding=server_config.get("oauth_identity_binding", None),
                 auth_profiles=profiles.get(server_name) or None,
             )
+            _refuse_config_token_checks(new_server, server_name or server_id)
             self.assign_unique_short_prefix(new_server)
             _warn_overlapping_tool_policies(new_server)
             _warn_unknown_server_guardrails(new_server)
@@ -4148,6 +4177,11 @@ class MCPServerManager:
             delegate_auth_to_upstream=bool(getattr(mcp_server, "delegate_auth_to_upstream", False)),
             oauth_passthrough=bool(getattr(mcp_server, "oauth_passthrough", False)),
             dcr_bridge=getattr(mcp_server, "dcr_bridge", None),
+            accepted_issuers=mcp_server.accepted_issuers,
+            accepted_audiences=mcp_server.accepted_audiences,
+            accepted_scopes=mcp_server.accepted_scopes,
+            required_scopes=mcp_server.required_scopes,
+            scopes_jwt_field=mcp_server.scopes_jwt_field,
             per_server_oauth_discovery=bool(getattr(mcp_server, "per_server_oauth_discovery", False)),
             oauth_identity_binding=mcp_server.oauth_identity_binding,
             forward_client_meta=bool(getattr(mcp_server, "forward_client_meta", False)),
@@ -9024,6 +9058,11 @@ class MCPServerManager:
             registration_url=server.configured_registration_url,
             oauth2_flow=server.oauth2_flow,
             dcr_bridge=server.dcr_bridge,
+            accepted_issuers=server.accepted_issuers,
+            accepted_audiences=server.accepted_audiences,
+            accepted_scopes=server.accepted_scopes,
+            required_scopes=server.required_scopes,
+            scopes_jwt_field=server.scopes_jwt_field,
             per_server_oauth_discovery=server.per_server_oauth_discovery,
             oauth_identity_binding=server.oauth_identity_binding,
             forward_client_meta=server.forward_client_meta,
@@ -9152,6 +9191,11 @@ class MCPServerManager:
             delegate_auth_to_upstream=server.delegate_auth_to_upstream,
             oauth_passthrough=getattr(server, "oauth_passthrough", False),
             dcr_bridge=server.dcr_bridge,
+            accepted_issuers=server.accepted_issuers,
+            accepted_audiences=server.accepted_audiences,
+            accepted_scopes=server.accepted_scopes,
+            required_scopes=server.required_scopes,
+            scopes_jwt_field=server.scopes_jwt_field,
             per_server_oauth_discovery=server.per_server_oauth_discovery,
             oauth_identity_binding=server.oauth_identity_binding,
             forward_client_meta=server.forward_client_meta,
