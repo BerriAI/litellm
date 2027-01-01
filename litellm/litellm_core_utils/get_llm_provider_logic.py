@@ -1,5 +1,6 @@
+from types import MappingProxyType
 from typing import Final, cast
-from urllib.parse import urlparse
+from urllib.parse import ParseResult, urlparse
 
 from pydantic import ValidationError
 
@@ -21,6 +22,12 @@ from litellm.secret_managers.main import get_secret, get_secret_str
 
 from ..types.router import GenericLiteLLMParams, LiteLLM_Params
 
+_DEFAULT_PORT_BY_SCHEME: Final = MappingProxyType({"http": 80, "https": 443})
+
+
+class ProviderApiBaseOriginError(litellm.exceptions.BadRequestError):
+    pass
+
 
 def _get_together_ai_api_key() -> str | None:
     return next(filter(None, (get_secret_str(name) for name in TOGETHER_AI_API_KEY_ENV_VARS)), None)
@@ -30,6 +37,11 @@ def invalid_provider_routing_hints_message(error: ValidationError) -> str:
     return "; ".join(
         f"Invalid {'.'.join(str(part) for part in detail['loc'])}: {detail['msg']}" for detail in error.errors()
     )
+
+
+def _parse_endpoint_url(value: str) -> ParseResult:
+    # Ensure urlparse sees a scheme so it populates hostname / path.
+    return urlparse(value if "://" in value else f"https://{value}")
 
 
 def _endpoint_matches_api_base(endpoint: str, api_base: str) -> bool:
@@ -48,14 +60,8 @@ def _endpoint_matches_api_base(endpoint: str, api_base: str) -> bool:
     into reading the server's GROQ_API_KEY from the environment and
     forwarding it to the attacker's host as a Bearer credential.
     """
-
-    def _parse(value: str):
-        # Ensure urlparse sees a scheme so it populates hostname / path.
-        normalized: Final = value if "://" in value else f"https://{value}"
-        return urlparse(normalized)
-
-    parsed_endpoint: Final = _parse(endpoint)
-    parsed_url: Final = _parse(api_base)
+    parsed_endpoint: Final = _parse_endpoint_url(endpoint)
+    parsed_url: Final = _parse_endpoint_url(api_base)
 
     endpoint_host: Final = (parsed_endpoint.hostname or "").lower()
     url_host: Final = (parsed_url.hostname or "").lower()
@@ -69,14 +75,23 @@ def _endpoint_matches_api_base(endpoint: str, api_base: str) -> bool:
     return url_path == endpoint_path or url_path.startswith(endpoint_path + "/")
 
 
-def _is_default_https_origin(api_base: str) -> bool:
-    """True when ``api_base`` is HTTPS on the default port, the only origin a provider is inferred for."""
-    parsed: Final = urlparse(api_base if "://" in api_base else f"https://{api_base}")
+def _effective_port(parsed: ParseResult) -> int | None:
     try:
         port: Final = parsed.port
     except ValueError:
-        return False
-    return parsed.scheme.lower() == "https" and port in (None, 443)
+        return None
+    return port if port is not None else _DEFAULT_PORT_BY_SCHEME.get(parsed.scheme)
+
+
+def _shares_endpoint_origin(endpoint: str, api_base: str) -> bool:
+    parsed_endpoint: Final = _parse_endpoint_url(endpoint)
+    parsed_url: Final = _parse_endpoint_url(api_base)
+    url_port: Final = _effective_port(parsed_url)
+    return (
+        url_port is not None
+        and parsed_url.scheme == parsed_endpoint.scheme
+        and url_port == _effective_port(parsed_endpoint)
+    )
 
 
 def is_openai_compatible_endpoint(api_base: str) -> bool:
@@ -321,6 +336,17 @@ def _get_llm_provider(
         if api_base:
             for endpoint in litellm.openai_compatible_endpoints:
                 if _endpoint_matches_api_base(endpoint, api_base):
+                    if not _shares_endpoint_origin(endpoint, api_base):
+                        raise ProviderApiBaseOriginError(
+                            message=(
+                                "This api_base reaches a known provider's host on another scheme or port, so LiteLLM "
+                                "will not pick that provider or send its key there. Use the provider's https URL on "
+                                "the default port."
+                            ),
+                            model=model,
+                            response=None,
+                            llm_provider="",
+                        )
                     if endpoint == "api.perplexity.ai":
                         custom_llm_provider = "perplexity"
                         dynamic_api_key = get_secret_str("PERPLEXITYAI_API_KEY")
@@ -393,7 +419,7 @@ def _get_llm_provider(
                     elif endpoint in (
                         "api.tokenfactory.nebius.com/v1",
                         "api.studio.nebius.ai/v1",
-                    ) and _is_default_https_origin(api_base):
+                    ):
                         custom_llm_provider = "nebius"  # rebind-ok: endpoint inference, like every branch
                         dynamic_api_key = litellm.NebiusConfig.get_api_key(api_key)
                     elif endpoint == litellm.NscaleConfig.API_BASE_URL:
@@ -446,7 +472,7 @@ def _get_llm_provider(
                     elif endpoint in (
                         "https://api.hyperbolic.ai/inference/v1",
                         "https://api.hyperbolic.xyz/v1",
-                    ) and _is_default_https_origin(api_base):
+                    ):
                         custom_llm_provider = "hyperbolic"
                         dynamic_api_key = api_key or get_secret_str("HYPERBOLIC_API_KEY")
                     elif endpoint == "https://ai-gateway.vercel.sh/v1":

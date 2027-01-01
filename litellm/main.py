@@ -130,6 +130,7 @@ from litellm.litellm_core_utils.get_litellm_params import (
     with_control_options,
 )
 from litellm.litellm_core_utils.get_llm_provider_logic import (
+    ProviderApiBaseOriginError,
     get_provider_affinity_header,
     invalid_provider_routing_hints_message,
 )
@@ -8179,6 +8180,8 @@ def _moderation_provider_route(
             api_base=optional_params.api_base,
             api_key=optional_params.api_key,
         )
+    except ProviderApiBaseOriginError:
+        raise
     except litellm.BadRequestError:
         return model, custom_llm_provider, None, None
 
