@@ -695,6 +695,10 @@ async fn the_request_sees_its_committed_charge_settle_when_the_deadline_sends_th
     let store = store(Some(connect(&deployment)));
     let request = RequestRedis::new(Handle::current(), Duration::from_millis(50));
     let counter = committed(team("t"));
+    store
+        .seed(&counter, Number::Float(0.0), LostSeed::ReturnSeed)
+        .await
+        .unwrap();
 
     assert!(store.increment_many_post_call(&request, &[(counter.clone(), Number::Float(2.5))]));
 
@@ -738,6 +742,13 @@ async fn every_write_gives_a_committed_twin_the_committed_ttl_and_other_counters
     ))
     .await
     .unwrap();
+    for charged in [&incremented, &pipelined, &post_call] {
+        store
+            .seed(charged, Number::Float(0.0), LostSeed::ReturnSeed)
+            .await
+            .unwrap();
+        raw.send(commands::del(&[&charged.key()])).await.unwrap();
+    }
 
     store
         .increment(&incremented, Number::Float(1.0))
@@ -1048,9 +1059,11 @@ async fn a_cold_counter_seeds_no_lower_than_its_committed_twin(
     let pod = store(Some(connect(&deployment)));
     let [lagging, caught_up] = [team("lagging"), team("caught_up")];
     for counter in [&lagging, &caught_up] {
-        pod.increment(&committed(counter.clone()), Number::Float(20.0))
+        let twin = committed(counter.clone());
+        pod.seed(&twin, Number::Float(0.0), LostSeed::ReturnSeed)
             .await
             .unwrap();
+        pod.increment(&twin, Number::Float(20.0)).await.unwrap();
     }
 
     let seeds = [
@@ -1113,6 +1126,10 @@ async fn charged_a_minute_ago(
     let clock = WallClock::at(STARTED);
     let writer = clock.worker(deployment);
     writer.beat_writers().await.unwrap();
+    writer
+        .seed(twin, Number::Float(0.0), LostSeed::ReturnSeed)
+        .await
+        .unwrap();
     writer.increment(twin, Number::Float(20.0)).await.unwrap();
     assert!(
         connect(deployment)
@@ -1352,6 +1369,57 @@ async fn a_charge_from_a_worker_that_cannot_judge_a_twins_writers_does_not_renew
     assert_eq!(seeded.as_f64(), 0.0);
 }
 
+/// Every worker restarted at once, so none vouches for a twin the stopped workers charged. The
+/// first charge of a restarted worker finds every writer stopped and drops the twin, a charge from a
+/// request that read the twin before the drop does not bring it back, and the next request seeds
+/// it from its row, so the restarted workers' charges that have not reached the DB still hold the
+/// cold counter up.
+#[rstest]
+#[tokio::test]
+async fn a_restarted_workers_charges_hold_the_next_cold_counter_up_after_every_worker_restarted(
+    #[values(Topology::Standalone, Topology::Cluster)] topology: Topology,
+) {
+    let deployment = RedisDeployment::start(topology).await.unwrap();
+    let counter = team("t");
+    let twin = committed(counter.clone());
+    drop(charged_a_minute_ago(&deployment, &twin).await);
+    let restarted = WallClock::at(A_MINUTE_LATER).worker(&deployment);
+    let read_twin = async || {
+        restarted
+            .read_many(RedisSend::Now, std::slice::from_ref(&twin))
+            .unwrap()
+            .await
+            .unwrap()
+            .unwrap()
+            .remove(0)
+    };
+    let charge_twin = async || {
+        let request = RequestRedis::new(Handle::current(), LONG_DEADLINE);
+        assert!(
+            restarted.increment_many_post_call(&request, &[(twin.clone(), Number::Float(1.0))])
+        );
+        request.flush_post().await;
+    };
+
+    assert!(read_twin().await.is_some());
+    charge_twin().await;
+    litellm_redis_testing::eventually(async || read_twin().await.is_none().then_some(())).await;
+    charge_twin().await;
+    let after_a_charge_read_before_the_drop = read_twin().await;
+    let reseeded = restarted
+        .seed(&twin, Number::Float(5.0), LostSeed::ReturnSeed)
+        .await
+        .unwrap();
+    charge_twin().await;
+    let cold = restarted
+        .seed(&counter, Number::Float(5.0), LostSeed::ReturnSeed)
+        .await
+        .unwrap();
+
+    assert_eq!(after_a_charge_read_before_the_drop, None);
+    assert_eq!([reseeded, cold].map(Number::as_f64), [5.0, 6.0]);
+}
+
 /// A worker that finds every writer of a twin stopped sets the twin to the row its counter seeds
 /// from, so the charges that follow count on from there and hold the next cold counter up by
 /// themselves alone.
@@ -1538,6 +1606,9 @@ async fn a_twin_reset_sets_the_spend_it_left_even_when_redis_refuses_deletes() {
     let counter = team("t");
     let twin = committed(counter.clone());
     pod.increment(&counter, Number::Float(20.0)).await.unwrap();
+    pod.seed(&twin, Number::Float(0.0), LostSeed::ReturnSeed)
+        .await
+        .unwrap();
     pod.increment(&twin, Number::Float(20.0)).await.unwrap();
 
     deployment
@@ -1607,6 +1678,9 @@ async fn a_seed_inside_a_resets_fence_keeps_the_charges_its_twin_took_after_the_
     let pod = store(Some(connect(&deployment)));
     let counter = team("t");
     let twin = committed(counter.clone());
+    pod.seed(&twin, Number::Float(0.0), LostSeed::ReturnSeed)
+        .await
+        .unwrap();
     pod.increment(&twin, Number::Float(20.0)).await.unwrap();
 
     pod.delete_after_reset(&[

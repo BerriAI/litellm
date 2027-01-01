@@ -63,11 +63,19 @@ const ANY_RUNNING_SINCE: &str = concat!(
     "return 0"
 );
 
+/// Drops `KEYS[1]` unless a charge renewed it since its TTL read `ARGV[1]`.
+const DROP_ORPHAN: &str = concat!(
+    "local left = redis.call('TTL', KEYS[1]) ",
+    "if left >= 0 and left <= tonumber(ARGV[1]) then redis.call('DEL', KEYS[1]) end"
+);
+
 /// What a reader can tell about the workers that were running at a twin's last renewed charge.
 pub(super) enum Judged {
     Running,
     /// Every one has stopped, as read when the twin had this long left to live.
     Stopped(Duration),
+    /// The twin is gone, dropped or expired since its reader read it.
+    Gone,
     Unknown,
 }
 
@@ -160,8 +168,10 @@ impl Writers {
         if !self.became_ready().await {
             return Judged::Unknown;
         }
-        let Ok(Ttl::Expires(left)) = client.send(commands::ttl(twin)).await else {
-            return Judged::Unknown;
+        let left = match client.send(commands::ttl(twin)).await {
+            Ok(Ttl::Expires(left)) => left,
+            Ok(Ttl::Missing) => return Judged::Gone,
+            Ok(Ttl::Persistent) | Err(_) => return Judged::Unknown,
         };
         match self
             .all_stopped_since(client, ttl.saturating_sub(left))
@@ -192,7 +202,8 @@ impl Writers {
     }
 
     /// Judges `twin`'s writers on `runtime`, at most once a heartbeat for a twin this worker does
-    /// not vouch for.
+    /// not vouch for, and drops the twin once every one of them has stopped, so the next read
+    /// seeds it again from its row.
     pub(super) fn start_judging(
         self: &Arc<Self>,
         client: &RedisClient,
@@ -209,7 +220,19 @@ impl Writers {
         let client = client.clone();
         let twin = twin.to_owned();
         drop(litellm_call_scope::spawn_detached_on(runtime, async move {
-            writers.judge(&client, &twin, ttl).await
+            let Judged::Stopped(left) = writers.judge(&client, &twin, ttl).await else {
+                return;
+            };
+            let dropped = client
+                .send(commands::eval_source::<()>(
+                    DROP_ORPHAN,
+                    &[&twin],
+                    left.as_secs().to_string(),
+                ))
+                .await;
+            if let Err(error) = dropped {
+                tracing::debug!(%error, "dropping a spend counter twin whose writers all stopped failed");
+            }
         }));
     }
 

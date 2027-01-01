@@ -61,11 +61,11 @@ pub const RESET_FENCE_TTL: Duration = Duration::from_secs(30);
 const RESET_FENCE: &str = "reset_fence";
 
 /// `INCRBYFLOAT` that leaves a standing expiry alone, for a charge that must not renew a committed
-/// twin, while a twin the charge creates gets its TTL (`ARGV[2]`).
+/// twin. A missing twin stays missing, so the next read seeds it from its row, and the charge
+/// answers what the twin would have held.
 const CHARGE_KEEPING_EXPIRY: &str = concat!(
-    "local total = redis.call('INCRBYFLOAT', KEYS[1], ARGV[1]) ",
-    "if redis.call('TTL', KEYS[1]) == -1 then redis.call('EXPIRE', KEYS[1], ARGV[2]) end ",
-    "return total"
+    "if redis.call('EXISTS', KEYS[1]) == 0 then return ARGV[1] end ",
+    "return redis.call('INCRBYFLOAT', KEYS[1], ARGV[1])"
 );
 
 /// Sets a committed twin to `ARGV[1]` for `ARGV[3]` seconds, unless a charge renewed it since its
@@ -470,9 +470,10 @@ impl SpendCounters {
     }
 
     /// A charge's `INCRBYFLOAT` with `expiry`. On a committed twin this worker does not vouch for
-    /// (see [`writers::Writers::judge`]) the charge leaves the expiry alone, so it cannot renew a
-    /// twin whose every writer stopped, and starts judging the twin's writers, so the worker's
-    /// later charges renew it once one is known to run.
+    /// (see [`writers::Writers::judge`]) the charge leaves the expiry alone and never creates the
+    /// twin, so it cannot renew a twin whose every writer stopped nor stand in for its row, and
+    /// starts judging the twin's writers, so the worker's later charges renew it once one is known
+    /// to run.
     fn charge(
         &self,
         client: &RedisClient,
@@ -487,11 +488,7 @@ impl SpendCounters {
             return commands::incr_by_float(&key, amount.into(), Some(expiry));
         }
         self.writers.start_judging(client, &key, ttl, runtime);
-        commands::eval_source(
-            CHARGE_KEEPING_EXPIRY,
-            &[&key],
-            (to_str(&amount.to_value()), ttl.as_secs().to_string()),
-        )
+        commands::eval_source(CHARGE_KEEPING_EXPIRY, &[&key], to_str(&amount.to_value()))
     }
 
     /// `_repair_stale_spend_counter`: raise Redis to `spend`, never lowering it nor past a standing
@@ -715,6 +712,7 @@ impl SpendCounters {
         {
             writers::Judged::Running => Owed::Twin(committed),
             writers::Judged::Stopped(left) => Owed::Orphaned(left),
+            writers::Judged::Gone => Owed::Nothing,
             writers::Judged::Unknown => Owed::Unsure(committed),
         }
     }

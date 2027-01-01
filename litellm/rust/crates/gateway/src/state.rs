@@ -383,7 +383,9 @@ impl FromRef<AppState> for Option<Pools> {
 mod tests {
     use litellm_gateway_auth_core::Token;
     use litellm_redis_store::{
-        Number, cache_invalidation::Invalidation, spend_counters::SpendCounter,
+        Number,
+        cache_invalidation::Invalidation,
+        spend_counters::{LostSeed, SpendCounter},
     };
     use litellm_redis_testing::{RedisServer, eventually};
     use rstest::rstest;
@@ -649,7 +651,7 @@ mod tests {
         .unwrap();
 
         counters
-            .increment(&committed, Number::Float(1.0))
+            .seed(&committed, Number::Float(1.0), LostSeed::ReturnSeed)
             .await
             .unwrap();
 
