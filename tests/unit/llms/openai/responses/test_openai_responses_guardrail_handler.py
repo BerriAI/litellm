@@ -6958,11 +6958,12 @@ async def _deliver(events: list, guardrail: CustomGuardrail | None = None) -> li
     )
 
 
-def _paused_claude_response(*output: object) -> ResponsesAPIResponse:
+def _paused_claude_response(*output: object, cut_off_blocks: list | None = None) -> ResponsesAPIResponse:
     response: Final = _response(*output)
     response.provider_specific_fields = {
         "stop_reason": "max_tokens",
-        "incomplete_content": [{"type": "incomplete_text", "text": "then a persimmon and", "citations": None}],
+        "incomplete_content": cut_off_blocks
+        or [{"type": "incomplete_text", "text": "then a persimmon and", "citations": None}],
     }
     return response
 
@@ -6989,6 +6990,19 @@ class TestIncompleteContentReachesOutputGuardrails:
         assert response.output[0].content[0].text == "first a [MASKED]"
         assert response.provider_specific_fields["incomplete_content"] == [
             {"type": "incomplete_text", "text": "then a [MASKED] and", "citations": None}
+        ]
+
+    @pytest.mark.asyncio
+    async def test_cut_off_thinking_is_masked_like_finished_reasoning(self) -> None:
+        response: Final = _paused_claude_response(
+            _openai_reasoning_item("I think of a persimmon"),
+            cut_off_blocks=[{"type": "incomplete_thinking", "thinking": "and then a persimmon"}],
+        )
+
+        await OpenAIResponsesHandler().process_output_response(response, PersimmonTextMaskingGuardrail())
+
+        assert response.provider_specific_fields["incomplete_content"] == [
+            {"type": "incomplete_thinking", "thinking": "and then a [MASKED]"}
         ]
 
     @pytest.mark.asyncio

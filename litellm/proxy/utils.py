@@ -284,6 +284,8 @@ from litellm.llms import load_guardrail_translation_mappings
 from litellm.llms.base_llm.guardrail_translation.utils import (
     answer_fingerprint,
     as_ordinary_cut_off_answer,
+    as_unresumable,
+    finished_answer_fingerprint,
     has_cut_off_content,
     stream_item_field,
     stream_item_items,
@@ -2917,11 +2919,21 @@ class _PostCallV2Run:
     facts: Callable[[], CallFacts]
 
 
+async def _with_finished_answer_checked(run: HookRun[_T], hooks: Callable[[], Awaitable[None]]) -> None:
+    finished_answer: Final = finished_answer_fingerprint(run.response)
+    await hooks()
+    if finished_answer_fingerprint(run.response) != finished_answer:
+        run.hold(as_unresumable(run.response))
+
+
 async def _with_cut_off_blocks_folded(
     run: HookRun[_T], hooks_read_outside_apply_guardrail: Callable[[], bool], hooks: Callable[[], Awaitable[None]]
 ) -> None:
-    if not (has_cut_off_content(run.response) and hooks_read_outside_apply_guardrail()):
+    if not has_cut_off_content(run.response):
         await hooks()
+        return
+    if not hooks_read_outside_apply_guardrail():
+        await _with_finished_answer_checked(run, hooks)
         return
     paused: Final = run.response
     run.hold(as_ordinary_cut_off_answer(paused))

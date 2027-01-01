@@ -2114,6 +2114,111 @@ async def test_a_hook_that_rewrites_a_paused_responses_api_answer_sees_and_retur
     }
 
 
+@pytest.mark.asyncio
+async def test_an_apply_guardrail_mask_on_a_paused_answers_finished_text_makes_it_unresumable(monkeypatch):
+    answer = await _checked_paused_answer(
+        monkeypatch,
+        [_MasksThroughApplyGuardrail(event_hook=GuardrailEventHooks.post_call, default_on=True)],
+        _paused_chat_answer(content="Mail alice@example.com."),
+    )
+
+    message = answer.choices[0].message
+    assert message.content == "Mail [MASKED]."
+    assert message.provider_specific_fields["incomplete_content"] == [
+        {"type": "incomplete_text", "text": " Then mail [MASKED]"}
+    ]
+    assert message.provider_specific_fields["stop_details"] == {
+        "type": "max_tokens",
+        "resumption": {"type": "unavailable"},
+    }
+
+
+class _MasksCutOffToolInput(CustomLogger):
+    async def async_post_call_success_hook(self, data, user_api_key_dict, response):
+        for block in response.choices[0].message.provider_specific_fields["incomplete_content"]:
+            block["partial_json"] = block["partial_json"].replace("alice@example.com", "[MASKED]")
+        return response
+
+
+@pytest.mark.asyncio
+async def test_a_hook_sees_and_masks_a_cut_off_server_tool_call_the_fold_has_no_ordinary_place_for(monkeypatch):
+    server_tool_call = {
+        "type": "incomplete_server_tool_use",
+        "id": "srvtoolu_1",
+        "name": "web_search",
+        "partial_json": '{"query": "alice@example.com',
+    }
+
+    answer = await _checked_paused_answer(
+        monkeypatch, [_MasksCutOffToolInput()], _paused_chat_answer(cut_off_blocks=[server_tool_call])
+    )
+
+    message = answer.choices[0].message
+    assert message.content == "Step one."
+    assert message.provider_specific_fields["incomplete_content"] == [
+        {**server_tool_call, "partial_json": '{"query": "[MASKED]'}
+    ]
+    assert message.provider_specific_fields["stop_details"]["resumption"] == {"type": "unavailable"}
+
+
+class _ReadsMessagesText(CustomGuardrail):
+    def __init__(self, **kwargs):
+        super().__init__(guardrail_name="reads_messages_text", **kwargs)
+        self.seen_texts = []
+
+    async def async_post_call_success_hook(self, data, user_api_key_dict, response):
+        self.seen_texts.extend(block["text"] for block in response["content"] if block["type"] == "text")
+        return response
+
+
+class _MasksMessagesText(CustomLogger):
+    async def async_post_call_success_hook(self, data, user_api_key_dict, response):
+        for block in (block for block in response["content"] if block["type"] == "text"):
+            block["text"] = block["text"].replace("alice@example.com", "[MASKED]")
+        return response
+
+
+def _paused_messages_answer():
+    return {
+        "id": "msg_1",
+        "type": "message",
+        "role": "assistant",
+        "model": "claude",
+        "content": [{"type": "text", "text": "Step one."}],
+        "stop_reason": "max_tokens",
+        "stop_details": copy.deepcopy(_PAUSED_STOP_DETAILS),
+        "incomplete_content": [
+            {"type": "incomplete_thinking", "thinking": "The user wants"},
+            *copy.deepcopy(_PAUSED_RESPONSES_CUT_OFF_BLOCKS),
+        ],
+    }
+
+
+@pytest.mark.asyncio
+async def test_a_guardrail_reading_a_paused_messages_answer_sees_its_cut_off_text_and_the_client_keeps_the_token(
+    monkeypatch,
+):
+    guardrail = _ReadsMessagesText(event_hook=GuardrailEventHooks.post_call, default_on=True)
+
+    answer = await _checked_paused_answer(monkeypatch, [guardrail], _paused_messages_answer())
+
+    assert guardrail.seen_texts == ["Step one.", " Then mail alice@example.com"]
+    assert answer == _paused_messages_answer()
+
+
+@pytest.mark.asyncio
+async def test_a_hook_that_rewrites_a_paused_messages_answer_returns_its_cut_off_text_as_content(monkeypatch):
+    answer = await _checked_paused_answer(monkeypatch, [_MasksMessagesText()], _paused_messages_answer())
+
+    assert answer["content"] == [
+        {"type": "text", "text": "Step one."},
+        {"type": "thinking", "thinking": "The user wants", "signature": ""},
+        {"type": "text", "text": " Then mail [MASKED]"},
+    ]
+    assert answer["incomplete_content"] == [_PAUSED_RESPONSES_CUT_OFF_BLOCKS[1]]
+    assert answer["stop_details"] == {"type": "max_tokens", "resumption": {"type": "unavailable"}}
+
+
 def test_callback_capabilities_excludes_opted_out_guardrail_from_iterator_overrides(monkeypatch):
     """An opted-out guardrail must not be registered as an apply_guardrail iterator
     override, or its streamed responses run through the unified pipeline instead of

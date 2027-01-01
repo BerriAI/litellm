@@ -2119,7 +2119,10 @@ class OpenAIResponsesHandler(BaseTranslation):
         texts_to_check.extend(text for _, text in cut_off_texts)
         task_mappings.extend(position for position, _ in cut_off_texts)
 
-        reasoning_texts: Final = _response_reasoning_texts(response)
+        reasoning_texts: Final = (
+            *_response_reasoning_texts(response),
+            *incomplete_texts(stream_item_field(response, "provider_specific_fields"), ("thinking",)),
+        )
         reasoning_in_answer_call: Final = guardrail_to_apply.scans_all_response_texts_in_one_call()
         if reasoning_in_answer_call:
             texts_to_check.extend(text for _, text in reasoning_texts)
@@ -2436,7 +2439,7 @@ class OpenAIResponsesHandler(BaseTranslation):
     async def _apply_guardrail_to_reasoning_texts(
         self,
         response: Union["ResponsesAPIResponse", ResponseOutputEnvelope],
-        reasoning_texts: Sequence[tuple[_ReasoningTextPosition, str]],
+        reasoning_texts: Sequence[tuple[_ReasoningTextPosition | IncompleteTextPosition, str]],
         guardrail_to_apply: "CustomGuardrail",
         litellm_logging_obj: "LiteLLMLoggingObj | None",
         request_data: dict[str, object],

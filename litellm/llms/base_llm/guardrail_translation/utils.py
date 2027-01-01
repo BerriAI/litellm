@@ -5,6 +5,7 @@ import json
 import uuid
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from dataclasses import dataclass
+from functools import partial
 from itertools import chain
 from types import MappingProxyType
 from typing import (
@@ -299,18 +300,24 @@ class IncompleteTextPosition:
     field: str
 
 
-def _incomplete_block_texts(block_index: int, block: object) -> Iterator[tuple[IncompleteTextPosition, str]]:
-    fields: Final = _dict_or_none(block)
-    if fields is None:
+def _incomplete_block_texts(
+    block_index: int, block: object, fields: tuple[str, ...]
+) -> Iterator[tuple[IncompleteTextPosition, str]]:
+    block_fields: Final = _dict_or_none(block)
+    if block_fields is None:
         return
-    for field in _INCOMPLETE_BLOCK_TEXT_FIELDS:
-        if isinstance(text := fields.get(field), str) and text:
+    for field in fields:
+        if isinstance(text := block_fields.get(field), str) and text:
             yield IncompleteTextPosition(block_index, field), text
 
 
-def incomplete_texts(holder: object) -> tuple[tuple[IncompleteTextPosition, str], ...]:
+def incomplete_texts(
+    holder: object, fields: tuple[str, ...] = _INCOMPLETE_BLOCK_TEXT_FIELDS
+) -> tuple[tuple[IncompleteTextPosition, str], ...]:
     blocks: Final = enumerate(stream_item_items(holder, "incomplete_content"))
-    return tuple(chain.from_iterable(_incomplete_block_texts(block_index, block) for block_index, block in blocks))
+    return tuple(
+        chain.from_iterable(_incomplete_block_texts(block_index, block, fields) for block_index, block in blocks)
+    )
 
 
 def write_incomplete_text(holder: object, position: IncompleteTextPosition, text: str) -> None:
@@ -319,27 +326,9 @@ def write_incomplete_text(holder: object, position: IncompleteTextPosition, text
         block[position.field] = text
 
 
-def _cut_off_fields(holder: object) -> Mapping[object, object] | None:
-    fields: Final = _dict_or_none(stream_item_field(holder, "provider_specific_fields"))
-    return fields if fields is not None and fields.get("incomplete_content") else None
-
-
-def _chat_messages(response: object) -> tuple[object, ...]:
-    return tuple(stream_item_field(choice, "message") for choice in stream_item_items(response, "choices"))
-
-
-def has_cut_off_content(response: object) -> bool:
-    return any(_cut_off_fields(holder) is not None for holder in (*_chat_messages(response), response))
-
-
-def _fields_without_cut_off_content(fields: Mapping[object, object]) -> Mapping[object, object]:
-    stop_details: Final = _dict_or_none(fields.get("stop_details"))
-    unresumable: Final = (
-        {"stop_details": {**stop_details, "resumption": {"type": "unavailable"}}}
-        if stop_details is not None and "resumption" in stop_details
-        else {}
-    )
-    return {**{key: value for key, value in fields.items() if key != "incomplete_content"}, **unresumable}
+_Fold: TypeAlias = Callable[[object, Mapping[object, object]], Mapping[str, object]]
+_PROVIDER_FIELDS: Final = "provider_specific_fields"
+_ABSENT: Final = object()
 
 
 def _cut_off_blocks(fields: Mapping[object, object], block_type: str) -> tuple[Mapping[object, object], ...]:
@@ -433,48 +422,173 @@ def _response_with_cut_off_blocks(holder: object, fields: Mapping[object, object
     return {"output": list(chain(stream_item_items(holder, "output"), added))} if added else {}
 
 
-_Fold: TypeAlias = Callable[[object, Mapping[object, object]], Mapping[str, object]]
+def _cut_off_message_block(block: Mapping[object, object]) -> Mapping[str, object] | None:
+    match block.get("type"):
+        case "incomplete_text":
+            return {"type": "text", "text": _str_or_empty(block.get("text"))}
+        case "incomplete_thinking":
+            return {"type": "thinking", "thinking": _str_or_empty(block.get("thinking")), "signature": ""}
+        case _:
+            return None
 
 
-def _ordinary_cut_off_fields(holder: object, fold: _Fold) -> Mapping[str, object]:
-    fields: Final = _cut_off_fields(holder)
+def _messages_response_with_cut_off_blocks(holder: object, fields: Mapping[object, object]) -> Mapping[str, object]:
+    blocks: Final = filter(None, map(_dict_or_none, stream_item_items(fields, "incomplete_content")))
+    added: Final = tuple(filter(None, map(_cut_off_message_block, blocks)))
+    return {"content": list(chain(stream_item_items(holder, "content"), added))} if added else {}
+
+
+@dataclass(frozen=True, slots=True)
+class _AnswerShape:
+    answer_fields: tuple[str, ...]
+    moved_blocks: frozenset[str]
+    fold: _Fold
+    paused_fields_at: str | None
+
+
+_CHAT_MESSAGE: Final = _AnswerShape(
+    ("content", "reasoning_content", "tool_calls"),
+    frozenset({"incomplete_text", "incomplete_thinking", "incomplete_tool_use"}),
+    _message_with_cut_off_blocks,
+    _PROVIDER_FIELDS,
+)
+_RESPONSES_RESPONSE: Final = _AnswerShape(
+    ("output",),
+    frozenset({"incomplete_text", "incomplete_thinking", "incomplete_tool_use"}),
+    _response_with_cut_off_blocks,
+    _PROVIDER_FIELDS,
+)
+_MESSAGES_RESPONSE: Final = _AnswerShape(
+    ("content",),
+    frozenset({"incomplete_text", "incomplete_thinking"}),
+    _messages_response_with_cut_off_blocks,
+    None,
+)
+
+
+def _chat_messages(response: object) -> tuple[object, ...]:
+    return tuple(stream_item_field(choice, "message") for choice in stream_item_items(response, "choices"))
+
+
+def _answer_holders(response: object) -> tuple[tuple[object, _AnswerShape], ...]:
+    messages: Final = tuple((message, _CHAT_MESSAGE) for message in _chat_messages(response))
+    top: Final = _MESSAGES_RESPONSE if stream_item_field(response, "type") == "message" else _RESPONSES_RESPONSE
+    return (*messages, (response, top))
+
+
+def _paused_fields_of(holder: object, shape: _AnswerShape) -> Mapping[object, object] | None:
+    return _dict_or_none(
+        holder if shape.paused_fields_at is None else stream_item_field(holder, shape.paused_fields_at)
+    )
+
+
+def _cut_off_fields(holder: object, shape: _AnswerShape) -> Mapping[object, object] | None:
+    fields: Final = _paused_fields_of(holder, shape)
+    return fields if fields is not None and fields.get("incomplete_content") else None
+
+
+def has_cut_off_content(response: object) -> bool:
+    return any(_cut_off_fields(holder, shape) is not None for holder, shape in _answer_holders(response))
+
+
+def _unresumable(fields: Mapping[object, object]) -> Mapping[str, object]:
+    stop_details: Final = _dict_or_none(fields.get("stop_details"))
+    if stop_details is None or "resumption" not in stop_details:
+        return {}
+    return {"stop_details": {**stop_details, "resumption": {"type": "unavailable"}}}
+
+
+def _fields_without_cut_off_content(
+    fields: Mapping[object, object], moved_blocks: frozenset[str]
+) -> Mapping[object, object]:
+    unmoved: Final = tuple(
+        block
+        for block in stream_item_items(fields, "incomplete_content")
+        if stream_item_field(block, "type") not in moved_blocks
+    )
+    kept: Final = {"incomplete_content": list(unmoved)} if unmoved else {}
+    others: Final = {key: value for key, value in fields.items() if key != "incomplete_content"}
+    return {**others, **kept, **_unresumable(fields)}
+
+
+def _paused_field_values(
+    shape: _AnswerShape, fields: Mapping[object, object], replacement: Mapping[object, object]
+) -> Mapping[str, object]:
+    if shape.paused_fields_at is not None:
+        return {shape.paused_fields_at: dict(replacement)}
+    return {str(key): replacement.get(key, _ABSENT) for key in ("incomplete_content", "stop_details") if key in fields}
+
+
+def _ordinary_cut_off_fields(holder: object, shape: _AnswerShape) -> Mapping[str, object]:
+    fields: Final = _cut_off_fields(holder, shape)
     if fields is None:
         return {}
-    return {**fold(holder, fields), "provider_specific_fields": dict(_fields_without_cut_off_content(fields))}
-
-
-def _answer_holders(response: object) -> tuple[tuple[object, _Fold], ...]:
-    messages: Final = tuple((message, _message_with_cut_off_blocks) for message in _chat_messages(response))
-    return (*messages, (response, _response_with_cut_off_blocks))
+    replacement: Final = _fields_without_cut_off_content(fields, shape.moved_blocks)
+    return {**shape.fold(holder, fields), **_paused_field_values(shape, fields, replacement)}
 
 
 _T = TypeVar("_T")
+_Write: TypeAlias = tuple[object, str, object]
+
+
+def _with_writes(response: _T, writes: Callable[[object], Iterator[_Write]]) -> _T:
+    written: Final = copy.deepcopy(response)
+    for holder, field, value in writes(written):
+        if isinstance(holder, dict) and value is _ABSENT and field in holder:
+            del holder[field]
+        elif isinstance(holder, dict) and value is not _ABSENT:
+            holder[field] = value
+        elif not isinstance(holder, dict) and value is _ABSENT and hasattr(holder, field):
+            delattr(holder, field)
+        elif not isinstance(holder, dict) and value is not _ABSENT:
+            setattr(holder, field, value)
+    return written
+
+
+def _holder_writes(
+    response: object, writes: Callable[[object, _AnswerShape], Mapping[str, object]]
+) -> Iterator[_Write]:
+    for holder, shape in _answer_holders(response):
+        for field, value in writes(holder, shape).items():
+            yield holder, field, value
 
 
 def as_ordinary_cut_off_answer(response: _T) -> _T:
-    converted: Final = copy.deepcopy(response)
-    for holder, fold in _answer_holders(converted):
-        for field, value in _ordinary_cut_off_fields(holder, fold).items():
-            if isinstance(holder, dict):
-                holder[field] = value
-            else:
-                setattr(holder, field, value)
-    return converted
+    return _with_writes(response, partial(_holder_writes, writes=_ordinary_cut_off_fields))
 
 
-_CHAT_ANSWER_FIELDS: Final = ("content", "reasoning_content", "tool_calls")
+def _unresumable_fields(holder: object, shape: _AnswerShape) -> Mapping[str, object]:
+    fields: Final = _cut_off_fields(holder, shape)
+    if fields is None:
+        return {}
+    return _paused_field_values(shape, fields, {**fields, **_unresumable(fields)})
+
+
+def as_unresumable(response: _T) -> _T:
+    return _with_writes(response, partial(_holder_writes, writes=_unresumable_fields))
 
 
 def _json_default(value: object) -> object:
     return value.model_dump() if isinstance(value, BaseModel) else str(value)
 
 
-def _message_answer(message: object) -> tuple[object, ...]:
-    return tuple(stream_item_field(message, field) for field in _CHAT_ANSWER_FIELDS)
+def _holder_answer(holder: object, shape: _AnswerShape) -> tuple[object, ...]:
+    return tuple(stream_item_field(holder, field) for field in shape.answer_fields)
+
+
+def finished_answer_fingerprint(response: object) -> str:
+    answer: Final = tuple(_holder_answer(holder, shape) for holder, shape in _answer_holders(response))
+    return json.dumps(answer, sort_keys=True, default=_json_default)
+
+
+def _holder_answer_with_cut_off_blocks(holder: object, shape: _AnswerShape) -> tuple[object, ...]:
+    return (*_holder_answer(holder, shape), stream_item_field(_paused_fields_of(holder, shape), "incomplete_content"))
 
 
 def answer_fingerprint(response: object) -> str:
-    answer: Final = (tuple(map(_message_answer, _chat_messages(response))), stream_item_field(response, "output"))
+    answer: Final = tuple(
+        _holder_answer_with_cut_off_blocks(holder, shape) for holder, shape in _answer_holders(response)
+    )
     return json.dumps(answer, sort_keys=True, default=_json_default)
 
 
@@ -482,15 +596,15 @@ def answer_fingerprint(response: object) -> str:
 class _PausedField:
     name: str
     value: object
-    present: bool
 
 
 def _has_field(holder: object, field: str) -> bool:
     return field in holder if isinstance(holder, dict) else hasattr(holder, field)
 
 
-def _resumable_provider_fields(checked: object, paused_fields: Mapping[object, object]) -> Mapping[object, object]:
-    checked_fields: Final = _dict_or_none(stream_item_field(checked, "provider_specific_fields")) or {}
+def _resumable_fields(
+    checked_fields: Mapping[object, object], paused_fields: Mapping[object, object]
+) -> Mapping[str, object]:
     paused_stop_details: Final = _dict_or_none(paused_fields.get("stop_details"))
     checked_stop_details: Final = _dict_or_none(checked_fields.get("stop_details")) or paused_stop_details
     resumption: Final = (
@@ -498,44 +612,37 @@ def _resumable_provider_fields(checked: object, paused_fields: Mapping[object, o
         if paused_stop_details is not None and checked_stop_details is not None and "resumption" in paused_stop_details
         else {}
     )
-    return {
-        **checked_fields,
-        "incomplete_content": copy.deepcopy(paused_fields.get("incomplete_content")),
-        **resumption,
-    }
+    return {"incomplete_content": copy.deepcopy(paused_fields.get("incomplete_content")), **resumption}
 
 
-def _paused_fields(checked: object, paused: object, fold: _Fold) -> tuple[_PausedField, ...]:
-    fields: Final = _cut_off_fields(paused)
+def _paused_fields(checked: object, paused: object, shape: _AnswerShape) -> tuple[_PausedField, ...]:
+    fields: Final = _cut_off_fields(paused, shape)
     if fields is None:
         return ()
     answer: Final = tuple(
-        _PausedField(field, copy.deepcopy(stream_item_field(paused, field)), _has_field(paused, field))
-        for field in fold(paused, fields)
+        _PausedField(field, copy.deepcopy(stream_item_field(paused, field)) if _has_field(paused, field) else _ABSENT)
+        for field in shape.fold(paused, fields)
     )
-    return (*answer, _PausedField("provider_specific_fields", dict(_resumable_provider_fields(checked, fields)), True))
+    checked_fields: Final = _paused_fields_of(checked, shape) or {}
+    resumable: Final = _resumable_fields(checked_fields, fields)
+    provider_fields: Final = (
+        (_PausedField(shape.paused_fields_at, {**checked_fields, **resumable}),)
+        if shape.paused_fields_at is not None
+        else tuple(_PausedField(field, value) for field, value in resumable.items())
+    )
+    return (*answer, *provider_fields)
 
 
-def _paused_field_writes(restored: object, paused: object) -> Iterator[tuple[object, _PausedField]]:
-    for (holder, fold), (paused_holder, _) in zip(_answer_holders(restored), _answer_holders(paused), strict=False):
-        for field in _paused_fields(holder, paused_holder, fold):
-            yield holder, field
+def _paused_field_writes(restored: object, paused: object) -> Iterator[_Write]:
+    for (holder, shape), (paused_holder, _) in zip(_answer_holders(restored), _answer_holders(paused), strict=False):
+        for field in _paused_fields(holder, paused_holder, shape):
+            yield holder, field.name, field.value
 
 
 def with_paused_answer_restored(checked: _T, paused: object, checked_answer: str) -> _T:
     if answer_fingerprint(checked) != checked_answer:
         return checked
-    restored: Final = copy.deepcopy(checked)
-    for holder, field in _paused_field_writes(restored, paused):
-        if isinstance(holder, dict) and field.present:
-            holder[field.name] = field.value
-        elif isinstance(holder, dict) and field.name in holder:
-            del holder[field.name]
-        elif field.present and not isinstance(holder, dict):
-            setattr(holder, field.name, field.value)
-        elif not isinstance(holder, dict) and hasattr(holder, field.name):
-            delattr(holder, field.name)
-    return restored
+    return _with_writes(checked, partial(_paused_field_writes, paused=paused))
 
 
 def blocked_chat_stream_usage(original_response: object) -> tuple[int, int]:
