@@ -25,7 +25,10 @@ respective location (URL path, query params, JSON body) and calls
      mismatch.
 
 When a value does not decode as a passthrough managed ID it is passed through
-untouched (deliberate opt-out for raw OpenAI IDs).
+untouched (deliberate opt-out for raw OpenAI IDs). With
+``allow_unmanaged_passthrough_ids=False``, raw file and batch IDs on their
+resource routes or known ID fields are rejected with 404 instead; see
+``_should_reject_unmanaged_raw_id``.
 """
 
 from __future__ import annotations
@@ -33,6 +36,7 @@ from __future__ import annotations
 import json
 import re
 from collections.abc import AsyncGenerator, Callable, Mapping, Sequence
+from functools import reduce
 from typing import (
     TYPE_CHECKING,
     Final,
@@ -182,6 +186,49 @@ _FILE_PREFIXES: Final[frozenset[str]] = frozenset({"file-"})
 # Raw provider-ID prefixes that live in the object table (batches, responses).
 _OBJECT_PREFIXES: Final[frozenset[str]] = frozenset({"batch_", "resp_"})
 
+# Raw IDs accepted by the strict guard. A value is only treated as a raw ID when
+# it is a single ``file-``/``batch_`` token in a known ID field or after its
+# resource path segment, so prose and metadata values are not mistaken for IDs.
+_RAW_UNMANAGED_ID_RE: Final = re.compile(r"^(?:file-[A-Za-z0-9_-]+|batch_[A-Za-z0-9_-]+)$")
+_RAW_UNMANAGED_ID_KEYS: Final[frozenset[str]] = frozenset(
+    {
+        "after",
+        "batch_id",
+        "before",
+        "error_file_id",
+        "file_id",
+        "file_ids",
+        "input_file_id",
+        "output_file_id",
+        "training_file",
+        "validation_file",
+    }
+)
+
+
+def _should_reject_unmanaged_raw_id(
+    raw_id: str,
+    allow_unmanaged_passthrough_ids: bool | None,
+    *,
+    path_parent: str | None = None,
+    key: str | None = None,
+) -> bool:
+    if allow_unmanaged_passthrough_ids is not False or _RAW_UNMANAGED_ID_RE.fullmatch(raw_id) is None:
+        return False
+    if path_parent is not None:
+        return (path_parent == "files" and raw_id.startswith("file-")) or (
+            path_parent == "batches" and raw_id.startswith("batch_")
+        )
+    return key in _RAW_UNMANAGED_ID_KEYS
+
+
+_MAX_PATH_DECODE_ROUNDS: Final = 8
+
+
+def _fully_decoded_path_segment(segment: str) -> str:
+    return reduce(lambda current, _: unquote(current), range(_MAX_PATH_DECODE_ROUNDS), segment)
+
+
 # Guards request-body rewriting against stack exhaustion from adversarially
 # deep payloads. Real OpenAI files/batches bodies nest only a few levels.
 _MAX_BODY_REWRITE_DEPTH: Final = 64
@@ -198,11 +245,12 @@ _MAX_RAW_ID_GUARD_LOOKUPS: Final = 100
 class _RawIdGuardBudget:
     """Per-request de-dupe + cap for raw-provider-id guard DB lookups."""
 
-    __slots__ = ("_remaining", "_seen")
+    __slots__ = ("_remaining", "_seen", "_unmanaged")
 
     def __init__(self, limit: int = _MAX_RAW_ID_GUARD_LOOKUPS) -> None:
         self._remaining = limit
         self._seen: set[str] = set()
+        self._unmanaged: set[str] = set()  # mutable-ok: per-request cache of unmanaged lookup verdicts
 
     def reserve(self, raw_id: str) -> bool:
         """Return True when a guard lookup for *raw_id* should run. Returns
@@ -218,6 +266,14 @@ class _RawIdGuardBudget:
         self._remaining -= 1
         self._seen.add(raw_id)
         return True
+
+    def mark_unmanaged(self, raw_id: str) -> None:
+        """Remember that *raw_id* had no ownership row or its lookup failed."""
+        self._unmanaged.add(raw_id)
+
+    def is_unmanaged(self, raw_id: str) -> bool:
+        """Return True when a lookup found no row or failed for *raw_id*."""
+        return raw_id in self._unmanaged
 
 
 # ---------------------------------------------------------------------------
@@ -412,12 +468,87 @@ async def _resolve_one(
     return payload.raw_provider_id
 
 
+async def _guard_raw_file_id(
+    raw_id: str,
+    provider: str,
+    user_api_key_dict: UserAPIKeyAuth,
+    prisma_client: PrismaClient,
+    budget: _RawIdGuardBudget | None,
+    reject_unmanaged_raw_id: bool,
+) -> None:
+    if budget is not None and not budget.reserve(raw_id):
+        if reject_unmanaged_raw_id and budget.is_unmanaged(raw_id):
+            raise HTTPException(status_code=404, detail="Managed resource not found.")
+        return
+    # File rows have no provider column, so fetch every row holding this raw
+    # id and scope to the current provider in the application layer (same as
+    # _mint_or_reuse_file's dedup).
+    try:
+        candidates: Final = await _file_table(prisma_client).find_many(
+            where={"flat_model_file_ids": {"has": raw_id}},
+        )
+    except Exception:
+        verbose_proxy_logger.debug("managed_id_rewriter: raw file-id guard lookup failed", exc_info=True)
+        if budget is not None:
+            budget.mark_unmanaged(raw_id)
+        if reject_unmanaged_raw_id:
+            raise HTTPException(status_code=404, detail="Managed resource not found.")
+        return
+    provider_rows: Final = [
+        row for row in (candidates or []) if _managed_id_matches_provider(row.unified_file_id, provider)
+    ]
+    if provider_rows:
+        if not any(can_access_resource(user_api_key_dict, row.created_by, row.team_id) for row in provider_rows):
+            raise HTTPException(status_code=404, detail="Managed resource not found.")
+        return
+    if budget is not None:
+        budget.mark_unmanaged(raw_id)
+    if reject_unmanaged_raw_id:
+        raise HTTPException(status_code=404, detail="Managed resource not found.")
+
+
+async def _guard_raw_object_id(
+    raw_id: str,
+    provider: str,
+    user_api_key_dict: UserAPIKeyAuth,
+    prisma_client: PrismaClient,
+    budget: _RawIdGuardBudget | None,
+    reject_unmanaged_raw_id: bool,
+) -> None:
+    if budget is not None and not budget.reserve(raw_id):
+        if reject_unmanaged_raw_id and budget.is_unmanaged(raw_id):
+            raise HTTPException(status_code=404, detail="Managed resource not found.")
+        return
+    # Object rows store model_object_id as "passthrough:{provider}:{raw}", so
+    # the lookup is exact and already provider-scoped.
+    try:
+        existing: Final = await _object_table(prisma_client).find_first(
+            where={"model_object_id": f"passthrough:{provider}:{raw_id}"}
+        )
+    except Exception:
+        verbose_proxy_logger.debug("managed_id_rewriter: raw object-id guard lookup failed", exc_info=True)
+        if budget is not None:
+            budget.mark_unmanaged(raw_id)
+        if reject_unmanaged_raw_id:
+            raise HTTPException(status_code=404, detail="Managed resource not found.")
+        return
+    if existing is not None:
+        if not can_access_resource(user_api_key_dict, existing.created_by, existing.team_id):
+            raise HTTPException(status_code=404, detail="Managed resource not found.")
+        return
+    if budget is not None:
+        budget.mark_unmanaged(raw_id)
+    if reject_unmanaged_raw_id:
+        raise HTTPException(status_code=404, detail="Managed resource not found.")
+
+
 async def _guard_raw_provider_id(
     raw_id: str,
     provider: str,
     user_api_key_dict: UserAPIKeyAuth,
     prisma_client: PrismaClient | None,
     budget: _RawIdGuardBudget | None = None,
+    reject_unmanaged_raw_id: bool = False,
 ) -> None:
     """Deny a raw provider ID that maps to a managed resource the caller does
     not own, before it is forwarded upstream.
@@ -429,48 +560,25 @@ async def _guard_raw_provider_id(
     delete would execute upstream before the response-side ownership check ever
     runs.  Resolving the access check here, on input, keeps the raw fallback
     from becoming a cross-tenant bypass.  Genuinely unmanaged raw IDs (no DB
-    row) are left untouched; ``HTTPException(404)`` mirrors the managed-ID
-    resolver so callers cannot probe which raw IDs exist.
+    row) are left untouched unless the caller passes
+    ``reject_unmanaged_raw_id=True`` for an ID matching its raw-ID shape
+    predicate; then raw file and batch ids without an ownership row are
+    rejected too. ``resp_`` ids stay governed by their own setting.
+    ``HTTPException(404)`` mirrors the managed-ID resolver so callers cannot
+    probe which raw IDs exist. When rejection is enabled, lookup failures and a
+    missing DB client fail closed instead of forwarding the raw id.
     """
     if prisma_client is None:
+        if reject_unmanaged_raw_id:
+            raise HTTPException(status_code=404, detail="Managed resource not found.")
         return
 
     if any(raw_id.startswith(p) for p in _FILE_PREFIXES):
-        if budget is not None and not budget.reserve(raw_id):
-            return
-        # File rows have no provider column, so fetch every row holding this raw
-        # id and scope to the current provider in the application layer (same as
-        # _mint_or_reuse_file's dedup).
-        try:
-            candidates: Final = await _file_table(prisma_client).find_many(
-                where={"flat_model_file_ids": {"has": raw_id}},
-            )
-        except Exception:
-            verbose_proxy_logger.debug("managed_id_rewriter: raw file-id guard lookup failed", exc_info=True)
-            return
-        provider_rows: Final = [
-            row for row in (candidates or []) if _managed_id_matches_provider(row.unified_file_id, provider)
-        ]
-        if provider_rows and not any(
-            can_access_resource(user_api_key_dict, row.created_by, row.team_id) for row in provider_rows
-        ):
-            raise HTTPException(status_code=404, detail="Managed resource not found.")
+        await _guard_raw_file_id(raw_id, provider, user_api_key_dict, prisma_client, budget, reject_unmanaged_raw_id)
         return
 
     if any(raw_id.startswith(p) for p in _OBJECT_PREFIXES):
-        if budget is not None and not budget.reserve(raw_id):
-            return
-        # Object rows store model_object_id as "passthrough:{provider}:{raw}", so
-        # the lookup is exact and already provider-scoped.
-        try:
-            existing: Final = await _object_table(prisma_client).find_first(
-                where={"model_object_id": f"passthrough:{provider}:{raw_id}"}
-            )
-        except Exception:
-            verbose_proxy_logger.debug("managed_id_rewriter: raw object-id guard lookup failed", exc_info=True)
-            return
-        if existing is not None and not can_access_resource(user_api_key_dict, existing.created_by, existing.team_id):
-            raise HTTPException(status_code=404, detail="Managed resource not found.")
+        await _guard_raw_object_id(raw_id, provider, user_api_key_dict, prisma_client, budget, reject_unmanaged_raw_id)
 
 
 # ---------------------------------------------------------------------------
@@ -1230,6 +1338,7 @@ async def rewrite_path_ids(
     user_api_key_dict: UserAPIKeyAuth,
     prisma_client: PrismaClient | None,
     managed_files_hook: CustomLogger | None,
+    allow_unmanaged_passthrough_ids: bool | None = True,
 ) -> str:
     """
     Walk URL path segments and resolve any passthrough managed IDs to raw
@@ -1238,6 +1347,7 @@ async def rewrite_path_ids(
     budget: Final = _RawIdGuardBudget()
     segments: Final = path.split("/")
     new_segments: Final[list[str]] = []
+    normalized_segments: Final[list[str]] = []  # mutable-ok: path normalization stack for current request
     changed = False
     for seg in segments:
         decoded_seg = unquote(seg)
@@ -1252,8 +1362,28 @@ async def rewrite_path_ids(
             new_segments.append(quote(raw, safe="-_.~"))
             changed = True
         else:
-            await _guard_raw_provider_id(decoded_seg, provider, user_api_key_dict, prisma_client, budget)
             new_segments.append(seg)
+        for part in _fully_decoded_path_segment(seg).split("/"):
+            if part in ("", "."):
+                continue
+            if part == "..":
+                if normalized_segments:
+                    normalized_segments.pop()
+                continue
+            if not is_managed(part):
+                await _guard_raw_provider_id(
+                    part,
+                    provider,
+                    user_api_key_dict,
+                    prisma_client,
+                    budget,
+                    reject_unmanaged_raw_id=_should_reject_unmanaged_raw_id(
+                        part,
+                        allow_unmanaged_passthrough_ids,
+                        path_parent=normalized_segments[-1].lower() if normalized_segments else None,
+                    ),
+                )
+            normalized_segments.append(part)
     if changed:
         verbose_proxy_logger.debug("managed_id_rewriter: path ids rewritten provider=%s", provider)
     return "/".join(new_segments) if changed else path
@@ -1265,6 +1395,7 @@ async def rewrite_query_ids(
     user_api_key_dict: UserAPIKeyAuth,
     prisma_client: PrismaClient | None,
     managed_files_hook: CustomLogger | None,
+    allow_unmanaged_passthrough_ids: bool | None = True,
 ) -> dict[str, object] | None:
     """
     Walk query param values and resolve any passthrough managed IDs.
@@ -1281,7 +1412,18 @@ async def rewrite_query_ids(
                 mutated[key] = await _resolve_one(val, provider, user_api_key_dict, prisma_client, managed_files_hook)
                 rewritten_keys.append(key)
             else:
-                await _guard_raw_provider_id(val, provider, user_api_key_dict, prisma_client, budget)
+                await _guard_raw_provider_id(
+                    val,
+                    provider,
+                    user_api_key_dict,
+                    prisma_client,
+                    budget,
+                    reject_unmanaged_raw_id=_should_reject_unmanaged_raw_id(
+                        val,
+                        allow_unmanaged_passthrough_ids,
+                        key=key,
+                    ),
+                )
     if rewritten_keys:
         verbose_proxy_logger.debug(
             "managed_id_rewriter: query ids rewritten provider=%s keys=%s",
@@ -1298,6 +1440,7 @@ async def rewrite_body_ids(
     user_api_key_dict: UserAPIKeyAuth,
     prisma_client: PrismaClient | None,
     managed_files_hook: CustomLogger | None,
+    allow_unmanaged_passthrough_ids: bool | None = True,
 ) -> dict[str, object] | None: ...
 
 
@@ -1308,6 +1451,7 @@ async def rewrite_body_ids(
     user_api_key_dict: UserAPIKeyAuth,
     prisma_client: PrismaClient | None,
     managed_files_hook: CustomLogger | None,
+    allow_unmanaged_passthrough_ids: bool | None = True,
 ) -> list[object]: ...
 
 
@@ -1318,6 +1462,7 @@ async def rewrite_body_ids(
     user_api_key_dict: UserAPIKeyAuth,
     prisma_client: PrismaClient | None,
     managed_files_hook: CustomLogger | None,
+    allow_unmanaged_passthrough_ids: bool | None = True,
 ) -> object: ...
 
 
@@ -1327,6 +1472,7 @@ async def rewrite_body_ids(
     user_api_key_dict: UserAPIKeyAuth,
     prisma_client: PrismaClient | None,
     managed_files_hook: CustomLogger | None,
+    allow_unmanaged_passthrough_ids: bool | None = True,
 ) -> object:
     """
     Recursively walk a request body dict/list and resolve any passthrough
@@ -1346,29 +1492,40 @@ async def rewrite_body_ids(
             if _is_litellm_internal_key(k):
                 result[k] = v
                 continue
-            new_v = await _walk(v, depth + 1)
+            new_v = await _walk(v, depth + 1, key=k)
             result[k] = new_v
             if new_v is not v:
                 changed_inner = True
         return result if changed_inner else node
 
-    async def _walk_sequence(node: list[object], depth: int) -> list[object]:
-        new_list: Final = [await _walk(item, depth + 1) for item in node]
+    async def _walk_sequence(node: list[object], depth: int, key: str | None = None) -> list[object]:
+        new_list: Final = [await _walk(item, depth + 1, key=key) for item in node]
         if any(n is not o for n, o in zip(new_list, node)):
             return new_list
         return node
 
-    async def _walk(node: object, depth: int) -> object:
+    async def _walk(node: object, depth: int, key: str | None = None) -> object:
         if depth >= _MAX_BODY_REWRITE_DEPTH:
             return node
         if isinstance(node, dict):
             return await _walk_mapping(node, depth)
         elif isinstance(node, list):
-            return await _walk_sequence(node, depth)
+            return await _walk_sequence(node, depth, key)
         elif isinstance(node, str):
             if is_managed(node):
                 return await _resolve_one(node, provider, user_api_key_dict, prisma_client, managed_files_hook)
-            await _guard_raw_provider_id(node, provider, user_api_key_dict, prisma_client, budget)
+            await _guard_raw_provider_id(
+                node,
+                provider,
+                user_api_key_dict,
+                prisma_client,
+                budget,
+                reject_unmanaged_raw_id=_should_reject_unmanaged_raw_id(
+                    node,
+                    allow_unmanaged_passthrough_ids,
+                    key=key,
+                ),
+            )
             return node
         return node
 
