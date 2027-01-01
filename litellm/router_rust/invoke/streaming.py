@@ -1187,7 +1187,7 @@ class _FilteredBeforeOutputError(MidStreamFallbackError):
 
 
 def _content_filter_stream_error(
-    attempt: StreamAttempt, llm_provider: str, blocked: _FirstChunk[_RestT]
+    attempt: StreamAttempt, llm_provider: str, blocked: _FirstChunk[_RestT], trailing: tuple[object, ...] = ()
 ) -> _FilteredBeforeOutputError:
     error: Final = _FilteredBeforeOutputError(
         message="Response output was blocked.",
@@ -1198,7 +1198,7 @@ def _content_filter_stream_error(
         ),
         is_pre_first_chunk=True,
     )
-    error.blocked_chunks = (*blocked.held, blocked.chunk)
+    error.blocked_chunks = (*blocked.held, blocked.chunk, *trailing)
     return error
 
 
@@ -1221,10 +1221,12 @@ def _owes_a_usage_chunk(model_response: CustomStreamWrapper) -> bool:
     return model_response.send_stream_usage and not model_response.sent_stream_usage
 
 
-async def _aread_trailing_usage(model_response: CustomStreamWrapper, rest: AsyncIterator[object]) -> None:
+async def _aread_trailing_usage(model_response: CustomStreamWrapper, rest: AsyncIterator[object]) -> tuple[object, ...]:
     if _owes_a_usage_chunk(model_response):
         with contextlib.suppress(Exception):
-            await anext(rest, None)
+            usage_chunk: Final = await anext(rest, None)
+            return () if usage_chunk is None else (usage_chunk,)
+    return ()
 
 
 def _owe_blocked_attempt(model_response: CustomStreamWrapper) -> None:
@@ -1247,9 +1249,9 @@ async def _achat_chunks(
         return
     taken: Final = await _aread_until(chunks, _chat_chunk_ends_preamble)
     if _is_filtered_before_output(taken.chunk):
-        await _aread_trailing_usage(model_response, taken.rest)
+        trailing: Final = await _aread_trailing_usage(model_response, taken.rest)
         _owe_blocked_attempt(model_response)
-        raise _content_filter_stream_error(attempt, model_response.custom_llm_provider or "", taken)
+        raise _content_filter_stream_error(attempt, model_response.custom_llm_provider or "", taken, trailing)
     async for item in _achunks_with_first(model_response, taken):
         yield item
 
