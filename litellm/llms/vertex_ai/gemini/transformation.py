@@ -104,7 +104,7 @@ from ..common_utils import (
     get_supports_system_message,
     normalize_youtube_url,
     raise_speech_metadata_rejected,
-    with_forced_bare_root_unions_on_parameters,
+    with_forced_bare_root_unions_google_accepts,
     with_integer_enums_that_fit,
     youtube_video_mime_type,
 )
@@ -1781,7 +1781,7 @@ def _tools_fit_for_caller_tool_config(
         return tools
     json_tools: Final = cast(JsonValue, tools)  # cast-ok: LiteLLM built these tools as JSON request data
     fitted: Final = with_integer_enums_that_fit(
-        partial(with_forced_bare_root_unions_on_parameters, json_tools, tool_config),
+        partial(with_forced_bare_root_unions_google_accepts, json_tools, tool_config),
         gemini_row_flag(model, "gemini_supports_integer_enums", custom_llm_provider=custom_llm_provider),
     )
     return cast(Tools, fitted)  # cast-ok: same shape back
