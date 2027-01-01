@@ -8307,6 +8307,47 @@ async def test_async_connection_drop_after_custom_provider_finished_a_nonzero_ch
     assert "stop" in _finish_reason_by_choice(received).values()
 
 
+def test_sync_connection_drop_with_an_unfinished_custom_provider_choice_raises(
+    logging_obj: Logging, monkeypatch: pytest.MonkeyPatch
+):
+    monkeypatch.setattr(litellm, "_custom_providers", ["my-custom-llm"])
+    received: Final[list[ModelResponseStream]] = []
+
+    with pytest.raises(MidStreamFallbackError):
+        received.extend(
+            _dropped_stream(
+                logging_obj,
+                _TWO_CHOICES_SECOND_UNFINISHED,
+                httpx.ReadError("connection dropped"),
+                custom_llm_provider="my-custom-llm",
+            )
+        )
+
+    assert 1 not in _finish_reason_by_choice(received)
+
+
+@pytest.mark.asyncio
+async def test_async_connection_drop_with_an_unfinished_custom_provider_choice_raises(
+    logging_obj: Logging, monkeypatch: pytest.MonkeyPatch
+):
+    monkeypatch.setattr(litellm, "_custom_providers", ["my-custom-llm"])
+    received: Final[list[ModelResponseStream]] = []
+
+    async def drain() -> None:
+        async for chunk in _dropped_stream(
+            logging_obj,
+            _TWO_CHOICES_SECOND_UNFINISHED,
+            httpx.ReadError("connection dropped"),
+            custom_llm_provider="my-custom-llm",
+        ):
+            received.append(chunk)
+
+    with pytest.raises(MidStreamFallbackError):
+        await drain()
+
+    assert 1 not in _finish_reason_by_choice(received)
+
+
 @pytest.mark.parametrize(
     ("upstream_chunks", "unfinished_choice"),
     [
