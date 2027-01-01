@@ -665,6 +665,7 @@ mod tests {
             provider_refused_window: false,
             failover_excluded: Arc::from([]),
             attempted_targets: Vec::new(),
+            pending: Vec::new(),
         }
     }
 

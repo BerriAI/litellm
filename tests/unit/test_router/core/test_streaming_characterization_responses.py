@@ -288,6 +288,22 @@ async def test_a_context_window_error_before_output_uses_the_context_window_chai
     assert host.deployments_called() == ["a", "b"]
 
 
+async def test_a_fallback_whose_own_chain_leads_back_hands_the_stream_to_the_next_group_of_the_chain_above(
+    make_core: MakeCore, host: ScriptedHost
+) -> None:
+    overflows: Final = responses_stream(Event(CREATED), error=context_window())
+    host.answer("openai/a", overflows, overflows)
+    host.answer("openai/b", overflows)
+    host.answer("openai/c", fallback_ok())
+    core = build(
+        make_core,
+        model_list=[*GROUPS_AB, deployment("c", "c")],
+        fallbacks=[{"a": ["b"]}, {"b": [{"model": "a", "max_tokens": 5}, "c"]}],
+    )
+    assert await collect_event_types(await open_stream(core)) == [CREATED, TEXT_DELTA, COMPLETED]
+    assert host.deployments_called() == ["a", "b", "a", "c"]
+
+
 async def test_a_context_window_error_after_output_is_raised(make_core: MakeCore, host: ScriptedHost) -> None:
     host.answer("openai/a", responses_stream(Event(CREATED), Event(TEXT_DELTA), error=context_window()))
     host.answer("openai/b", fallback_ok())

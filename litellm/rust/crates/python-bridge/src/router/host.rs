@@ -25,8 +25,9 @@ use litellm_router_core::{
     Deployment, DeploymentBuildCall, Error, HealthState, LimitCounter, Outcomes, PreRoute,
     PreRouted, Provided, Randomness, RegistryHost, RouterCache, RouterEvent, RouterHost,
     RouterResponse, RoutingContext, SecretRef, SelectStage, Served, ThreadRandomness, UsageCounts,
-    UsageWindow, build::BuiltDeployment, fallback::FallbackTarget, health::CooldownValue,
-    host::ModelInfoLookup, model_info::MergedModelInfo, precall::PreCallFacts, shape::AttemptShape,
+    UsageWindow, build::BuiltDeployment, call::Pending, fallback::FallbackTarget,
+    health::CooldownValue, host::ModelInfoLookup, model_info::MergedModelInfo,
+    precall::PreCallFacts, shape::AttemptShape,
 };
 use pyo3::{PyResult, Python, types::PyAnyMethods};
 use serde_json::{Map, Value};
@@ -263,6 +264,8 @@ pub(crate) enum HostCall {
         provider_refused_window: bool,
         failover_excluded: Arc<[String]>,
         attempted_targets: Vec<FallbackTarget>,
+        /// The targets the chains above the attempt's level had left, as the stream origin reads them back.
+        pending: Vec<Pending>,
     },
     Sleep {
         seconds: f64,
@@ -900,6 +903,7 @@ impl RouterHost for PythonRouterHost {
             provider_refused_window: attempt.provider_refused_window,
             failover_excluded: attempt.failover_excluded.clone(),
             attempted_targets: attempt.attempted_targets.clone(),
+            pending: attempt.pending.clone(),
         };
         let (result, cached_tokens, blocked, deferred, tracks_usage) = match call_host(call).await {
             HostCallResponse::Attempt(result) => (result, 0, None, false, None),
