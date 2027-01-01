@@ -4585,9 +4585,6 @@ _CONVERSE_FIELD_BY_CHAT_PARAM: Final[Mapping[str, str]] = MappingProxyType(
 )
 
 
-_CHAT_TOOL_CHOICE_BY_CONVERSE_MODE: Final[Mapping[str, str]] = MappingProxyType({"auto": "auto", "any": "required"})
-
-
 def _bridge_params_with_chat_names_for_converse_fields(
     mapped_params: dict[str, object],  # mutable-ok: completion's optional_params, which the Responses bridge takes
     chat_params: Mapping[str, object],
@@ -4672,17 +4669,10 @@ def _responses_bridge_optional_params(
         and bool(chat_name)
         and "tool_choice" not in drop_policy(routing_kwargs).additional_drop_params
     )
-    bedrock_choice_mode: Final = (
-        next((chat for converse, chat in _CHAT_TOOL_CHOICE_BY_CONVERSE_MODE.items() if converse in mapped_choice), None)
-        if custom_llm_provider == "bedrock"
-        else None
-    )
     optional_params: Final = _bridge_params_without_unretrievable_background_run(
         _bridge_params_without_dropped_reasoning_fields(
             {**bridge_params, "tool_choice": {"type": "function", "function": {"name": chat_name}}}
             if keeps_named_bedrock_choice
-            else {**bridge_params, "tool_choice": bedrock_choice_mode}
-            if bedrock_choice_mode is not None
             else bridge_params,
             routing_kwargs,
         ),
@@ -5823,7 +5813,7 @@ def completion(
         )
         bedrock_responses_bridge_allowed: Final = all(
             (
-                acompletion is True,
+                acompletion is True or bridges_to_responses_api,
                 not skip_responses_api_bridge,
                 custom_llm_provider != "bedrock" or bedrock_responses_bridge_carries_every_content_part(messages),
             )
