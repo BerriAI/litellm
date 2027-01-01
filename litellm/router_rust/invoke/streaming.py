@@ -786,12 +786,12 @@ async def _aread_first_chunk(
     returned."""
     timed: Final = deadline is not None and expired is not None
     rest: Final = (
-        _until_first_output(stream.__aiter__(), deadline, _chat_chunk_is_output, expired)
+        _until_first_output(stream.__aiter__(), deadline, _chat_chunk_ends_preamble, expired)
         if deadline is not None and expired is not None
         else stream.__aiter__()
     )
     try:
-        return await _aread_until(rest, _chat_chunk_is_output if timed else lambda _chunk: True)
+        return await _aread_until(rest, _chat_chunk_ends_preamble if timed else lambda _chunk: True)
     except MidStreamFallbackError as e:
         raise _mid_stream_retry_trigger(e) from e
 
@@ -945,14 +945,14 @@ def _read_through_gate(stream: CustomStreamWrapper, due: FirstOutputDue) -> _Fir
         _call_before(fetch, due, lambda _late: stream.close())
     source: Final = cast("object", stream.completion_stream)  # cast-ok: an untyped attribute
     if not isinstance(source, Iterator):
-        return _read_until(iter(stream), _chat_chunk_is_output)
+        return _read_until(iter(stream), _chat_chunk_ends_preamble)
     chunks: Final = cast("Iterator[object]", source)  # cast-ok: a provider's chunks
     response: Final = _source_response(chunks)
     if response is not None:
         due.record(response)
     gate: Final = _FirstOutputGate(chunks, due, stream)
     stream.completion_stream = gate  # rebind-ok: the stream reads its provider through the deadline
-    taken: Final = _read_until(iter(stream), _chat_chunk_is_output)
+    taken: Final = _read_until(iter(stream), _chat_chunk_ends_preamble)
     if stream.completion_stream is gate:
         stream.completion_stream = source  # rebind-ok: output arrived, so the provider is read directly again
     return taken
@@ -983,7 +983,7 @@ def _generator_read_from_first_output_sync(
     due: Final = first_output.due
     try:
         taken: Final = _call_before(
-            lambda: _call_logging_its_miss_once(attempt, due, lambda: _read_until(chunks, _chat_chunk_is_output)),
+            lambda: _call_logging_its_miss_once(attempt, due, lambda: _read_until(chunks, _chat_chunk_ends_preamble)),
             due,
             lambda _late: chunks.close(),
         )

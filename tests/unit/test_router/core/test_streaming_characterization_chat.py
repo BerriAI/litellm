@@ -707,6 +707,33 @@ def test_sync_stream_filtered_before_content_keeps_and_logs_its_usage_when_the_f
     assert (success_logs.models, success_logs.total_tokens) == (["a"], [9])
 
 
+async def test_a_stream_filtered_before_content_under_a_first_output_deadline_is_not_logged_as_a_success(
+    make_core: MakeCore, host: ScriptedHost, success_logs: SuccessLogs
+) -> None:
+    opened: Final[list[CustomStreamWrapper]] = []
+    host.answer("openai/a", recorded(filtered_then_usage(), opened))
+    host.answer("openai/b", chat_stream("B"))
+    core: Final = build(make_core, fallbacks=None, content_policy_fallbacks=[{"a": ["b"]}])
+    stream: Final = await open_stream(core, stream_ttft_timeout=30)
+
+    assert await collect_texts(stream) == "B"
+    await opened[0].logging_obj.stream_success_logged()
+    assert success_logs.total_tokens == []
+
+
+def test_sync_stream_filtered_before_content_under_a_first_output_deadline_is_billed_on_its_fallback(
+    make_core: MakeCore, host: ScriptedHost, success_logs: SuccessLogs
+) -> None:
+    host.answer("openai/a", filtered_then_usage(sync=True))
+    host.answer("openai/b", chat_stream("B", sync=True))
+    core: Final = build(make_core, fallbacks=None, content_policy_fallbacks=[{"a": ["b"]}])
+    stream: Final = core.completion(model="a", messages=MESSAGES, stream=True, stream_ttft_timeout=30)  # pyright: ignore[reportAttributeAccessIssue]  # endpoint method
+
+    assert "".join(chunk.choices[0].delta.content or "" for chunk in stream if chunk.choices) == "B"
+    assert success_logs.logged.wait(timeout=10), "the fallback's success log never ran"
+    assert (success_logs.models, success_logs.total_tokens) == (["d1"], [9])
+
+
 async def test_a_stream_filtered_before_content_keeps_its_own_ending_when_the_fallback_fails(
     make_core: MakeCore, host: ScriptedHost
 ) -> None:
