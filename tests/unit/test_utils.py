@@ -5980,6 +5980,17 @@ def test_gemini_3_flash_and_31_pro_preview_resolve_4096_cache_minimum(local_mode
     assert not wrong, f"prompt_cache_min_tokens must be 4096: {wrong}"
 
 
+def test_get_prompt_cache_min_tokens_is_an_int_when_the_cost_map_writes_a_whole_float(
+    local_model_cost_map: None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    model: Final = "gemini/gemini-3.8-flash"
+    entry: Final = {**litellm.model_cost[model], "prompt_cache_min_tokens": 2048.0}
+    monkeypatch.setitem(litellm.model_cost, model, entry)
+    litellm.utils._invalidate_model_cost_lowercase_map()
+    min_tokens: Final = get_prompt_cache_min_tokens(model=model)
+    assert (type(min_tokens), min_tokens) == (int, 2048)
+
+
 def test_get_prompt_cache_min_tokens_unmapped_model_falls_back_to_default(local_model_cost_map: None) -> None:
     """get_model_info raises for a model it has no entry for. The resolver must swallow that and
     fall back to the default, otherwise the raise reaches callers that would read it as

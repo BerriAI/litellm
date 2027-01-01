@@ -13603,7 +13603,7 @@ def get_prompt_cache_min_tokens(model: str) -> int:
         return DEFAULT_MINIMUM_PROMPT_CACHE_TOKEN_COUNT
     if min_tokens is None:
         return DEFAULT_MINIMUM_PROMPT_CACHE_TOKEN_COUNT
-    return min_tokens
+    return int(min_tokens)
 
 
 def is_prompt_caching_valid_prompt(
