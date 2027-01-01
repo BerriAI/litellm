@@ -7,6 +7,7 @@ Tests the flow: create_audit_log_for_update -> _dispatch_audit_log_to_callbacks 
 import asyncio
 import json
 from datetime import datetime, timezone
+from typing import Final
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
@@ -510,3 +511,52 @@ class TestS3AuditCallbackParamsDecoupling:
             assert second is not None
             assert id(second) != id(first)
             assert second.s3_bucket_name == "second"
+
+
+@pytest.mark.asyncio
+async def test_team_update_audit_row_reaches_callbacks_without_secret_manager_credentials(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from litellm._uuid import uuid
+    from litellm.proxy._types import LiteLLM_TeamTable, UserAPIKeyAuth
+    from litellm.proxy.common_utils.callback_config_validation import CALLBACK_VARS_REDACTED
+    from litellm.proxy.management_endpoints.team_endpoints import _create_team_update_audit_log
+
+    secrets: Final = {
+        name: f"{name}-{uuid.uuid4().hex}" for name in ("aws_access_key_id", "aws_secret_access_key", "aws_session_token")
+    }
+    captured: Final[list[StandardAuditLogPayload]] = []
+
+    class _CapturingLogger(CustomLogger):
+        async def async_log_audit_log_event(self, audit_log: StandardAuditLogPayload) -> None:
+            captured.append(audit_log)
+
+    monkeypatch.setattr(litellm, "audit_log_callbacks", [_CapturingLogger()])
+    monkeypatch.setattr(litellm, "store_audit_logs", True)
+    monkeypatch.setattr("litellm.proxy.proxy_server.premium_user", True)
+    monkeypatch.setattr("litellm.proxy.proxy_server.prisma_client", None)
+
+    await _create_team_update_audit_log(
+        existing_team_row=LiteLLM_TeamTable(
+            team_id="team-1", metadata={"secret_manager_settings": {**secrets, "aws_region_name": "us-west-2"}}
+        ),
+        updated_kv={
+            "team_id": "team-1",
+            "metadata": json.dumps({"secret_manager_settings": {**secrets, "aws_region_name": "eu-west-1"}}),
+        },
+        team_id="team-1",
+        litellm_changed_by=None,
+        user_api_key_dict=UserAPIKeyAuth(user_id="admin-1"),
+        litellm_proxy_admin_name="admin",
+    )
+    for _ in range(200):
+        if captured:
+            break
+        await asyncio.sleep(0.01)
+
+    [row] = captured
+    before: Final = json.loads(row["before_value"])["metadata"]["secret_manager_settings"]
+    assert before == {**dict.fromkeys(secrets, CALLBACK_VARS_REDACTED), "aws_region_name": "us-west-2"}
+    assert json.loads(row["updated_values"])["metadata"] == json.dumps(
+        {"secret_manager_settings": {**dict.fromkeys(secrets, CALLBACK_VARS_REDACTED), "aws_region_name": "eu-west-1"}}
+    )

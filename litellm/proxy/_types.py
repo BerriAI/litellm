@@ -3889,6 +3889,10 @@ AUDIT_ACTIONS = Literal["created", "updated", "deleted", "blocked", "unblocked",
 
 def masked_audit_log_value(value: object) -> object:
     from litellm.litellm_core_utils.sensitive_data_masker import SensitiveDataMasker, mask_credentials_in_payload
+    from litellm.proxy.management_helpers.team_secret_manager_settings import (
+        with_secret_manager_settings_from,
+        without_secret_manager_secrets,
+    )
 
     def decoded() -> object:
         if not isinstance(value, str):
@@ -3898,7 +3902,10 @@ def masked_audit_log_value(value: object) -> object:
         except json.JSONDecodeError:
             return value
 
-    return mask_credentials_in_payload(decoded(), SensitiveDataMasker(sensitive_patterns={"key"}))
+    team_masked: Final = without_secret_manager_secrets(decoded())
+    return with_secret_manager_settings_from(
+        team_masked, mask_credentials_in_payload(team_masked, SensitiveDataMasker(sensitive_patterns={"key"}))
+    )
 
 
 class LiteLLM_AuditLogs(LiteLLMPydanticObjectBase):

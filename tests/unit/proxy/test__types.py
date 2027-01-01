@@ -941,6 +941,90 @@ def test_config_update_keeps_the_request_parser_setting() -> None:
     assert settings.model_dump(exclude_unset=True)["parse_request_body_like_route"] is False
 
 
+@pytest.mark.parametrize(
+    "stored_row",
+    [
+        {"team_id": "team-1", "metadata": "SETTINGS"},
+        {"organization_id": "org-1", "teams": [{"team_id": "team-1", "metadata": "SETTINGS"}]},
+    ],
+    ids=["team-row", "organization-row-with-teams"],
+)
+def test_stored_audit_rows_are_shown_without_secret_manager_credentials(stored_row: dict[str, object]) -> None:
+    from litellm._uuid import uuid
+    from litellm.proxy._types import masked_audit_log_value
+    from litellm.proxy.common_utils.callback_config_validation import CALLBACK_VARS_REDACTED
+
+    def with_metadata(metadata: Mapping[str, object]) -> object:
+        return json.loads(json.dumps(stored_row).replace('"SETTINGS"', json.dumps(metadata)))
+
+    stored_metadata: Final = {
+        "secret_manager_settings": {
+            "aws_secret_access_key": f"abcd{'*' * 32}wxyz",
+            "aws_session_token": f"session-{uuid.uuid4().hex}",
+            "vault_token": f"vault-{uuid.uuid4().hex}",
+            "aws_web_identity_token": "os.environ/QA_WEB_IDENTITY_TOKEN",
+            "aws_access_key_id": "os.environ/QA_ACCESS_KEY_ID",
+            "aws_region_name": "us-west-2",
+        },
+        "team_tier": "gold",
+    }
+
+    shown: Final = masked_audit_log_value(json.dumps(with_metadata(stored_metadata)))
+
+    assert shown == with_metadata(
+        {
+            "secret_manager_settings": {
+                "aws_secret_access_key": CALLBACK_VARS_REDACTED,
+                "aws_session_token": CALLBACK_VARS_REDACTED,
+                "vault_token": CALLBACK_VARS_REDACTED,
+                "aws_web_identity_token": "os.environ/QA_WEB_IDENTITY_TOKEN",
+                "aws_access_key_id": "os.environ/QA_ACCESS_KEY_ID",
+                "aws_region_name": "us-west-2",
+            },
+            "team_tier": "gold",
+        }
+    )
+
+
+def _nested(levels: int) -> object:
+    return {"leaf": "kept"} if levels == 0 else {"level": _nested(levels - 1)}
+
+
+@pytest.mark.parametrize(
+    "notes_json",
+    [
+        pytest.param(json.dumps(_nested(250)), id="nested-past-the-parser-depth-limit"),
+        pytest.param("9" * 5000, id="number-past-the-parser-digit-limit"),
+    ],
+)
+def test_stored_audit_text_too_large_to_parse_is_shown_without_secret_manager_credentials(notes_json: str) -> None:
+    from litellm._uuid import uuid
+    from litellm.proxy._types import masked_audit_log_value
+    from litellm.proxy.common_utils.callback_config_validation import CALLBACK_VARS_REDACTED
+
+    settings_json: Final = json.dumps({"vault_token": f"vault-{uuid.uuid4().hex}"})
+    metadata_text: Final = f'{{"secret_manager_settings": {settings_json}, "notes": {notes_json}}}'
+
+    shown: Final = masked_audit_log_value(json.dumps({"team_id": "team-1", "metadata": metadata_text}))
+
+    assert shown == {"team_id": "team-1", "metadata": CALLBACK_VARS_REDACTED}
+
+
+@pytest.mark.parametrize(
+    "description",
+    [
+        pytest.param('Set "secret_manager_settings": {"aws_region_name": ...} on each team', id="plain-text"),
+        pytest.param(f'{"9" * 5000} teams set "secret_manager_settings": {{...}}', id="text-opening-with-a-long-number"),
+    ],
+)
+def test_stored_audit_text_that_only_quotes_the_secret_manager_settings_key_is_shown_whole(description: str) -> None:
+    from litellm.proxy._types import masked_audit_log_value
+
+    stored_row: Final = {"model_name": "qa-model", "model_info": {"description": description}}
+
+    assert masked_audit_log_value(json.dumps(stored_row)) == stored_row
+
+
 def test_a_proxy_exception_keeps_the_aws_signing_details_out_of_what_it_reports() -> None:
     session_token: Final = "".join(("Fwo", "GZXIvYXdzEXAMPLE/session+token=="))
     canonical_request: Final = (

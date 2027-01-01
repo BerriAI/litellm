@@ -295,7 +295,7 @@ from litellm.proxy._types import (
 )
 from litellm.proxy.agent_endpoints.auth.agent_access_groups import CeilingResolver, resolve_agent_access_group_ceiling
 from litellm.proxy.auth.route_checks import RouteChecks
-from litellm.proxy.common_utils.callback_utils import add_guardrail_to_applied_guardrails_header
+from litellm.proxy.common_utils.callback_utils import add_guardrail_to_applied_guardrails_header, strip_callback_config
 from litellm.proxy.common_utils.config_sync_pubsub import publish_config_param_change
 from litellm.proxy.common_utils.timezone_utils import get_budget_reset_settings
 from litellm.proxy.common_utils.user_api_key_cache import UserApiKeyCache
@@ -3417,8 +3417,12 @@ class ProxyLogging:
                 data=synthetic_data,
                 metadata_variable_name="metadata",
             )
-            synthetic_metadata["user_api_key_metadata"] = copy.deepcopy(user_api_key_auth.metadata)
-            synthetic_metadata["user_api_key_team_metadata"] = copy.deepcopy(user_api_key_auth.team_metadata)
+            synthetic_metadata["user_api_key_metadata"] = copy.deepcopy(
+                strip_callback_config(user_api_key_auth.metadata)
+            )
+            synthetic_metadata["user_api_key_team_metadata"] = copy.deepcopy(
+                strip_callback_config(user_api_key_auth.team_metadata)
+            )
         merged_guardrails: Final = (
             *TypeAdapter(tuple[object, ...]).validate_python(synthetic_metadata.get("guardrails") or ()),
             *TypeAdapter(tuple[object, ...]).validate_python(parent_metadata.get("guardrails") or ()),

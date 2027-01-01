@@ -1547,8 +1547,6 @@ async def _get_user_info_for_proxy_admin(user_api_key_dict: UserAPIKeyAuth):
 
     results: Final = await _fetch_admin_teams_and_keys_rows(prisma_client, sql_query)
 
-    verbose_proxy_logger.debug("results_keys: %s", results)
-
     _keys_in_db: Final[Sequence[object]] = results[0]["keys"] or []
     # cast all keys to LiteLLM_VerificationToken
     keys_in_db: Final = []

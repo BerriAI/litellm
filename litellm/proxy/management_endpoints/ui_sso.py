@@ -4372,7 +4372,6 @@ class SSOAuthenticationHandler:
             team_obj: Final = await _team_detail_db(TeamRepository(prisma_client)).find_first(
                 where={"team_id": litellm_team_id}
             )
-            verbose_proxy_logger.debug("Team object: %s", team_obj)
 
             # only create a new team if it doesn't exist
             if team_obj:
