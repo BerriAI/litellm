@@ -491,4 +491,23 @@
       "/v1/completions"
     ]
   }
+,
+  "supertoken": {
+    "base_url": "https://api.supertoken.id/v1",
+    "api_key_env": "SUPERTOKEN_API_KEY",
+    "api_base_env": "SUPERTOKEN_API_BASE",
+    "param_mappings": {
+      "max_completion_tokens": "max_tokens"
+    }
+  }
 }
+
+
+
+
+
+
+
+
+
+

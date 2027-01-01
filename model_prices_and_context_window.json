@@ -163289,6 +163289,42 @@
         ],
         "source": "https://opencode.ai/inference/v1/models"
     },
+    "supertoken/supertoken/glm-5.3-flash": {
+        "litellm_provider": "supertoken",
+        "mode": "chat",
+        "max_input_tokens": 1000000,
+        "max_output_tokens": 128000,
+        "source": "https://supertoken.id/models",
+        "supports_function_calling": true,
+        "supports_reasoning": true
+    },
+    "supertoken/supertoken/deepseek-v4.1-flash-1017": {
+        "litellm_provider": "supertoken",
+        "mode": "chat",
+        "max_input_tokens": 1000000,
+        "max_output_tokens": 384000,
+        "source": "https://supertoken.id/models",
+        "supports_function_calling": true,
+        "supports_reasoning": true
+    },
+    "supertoken/supertoken/deepseek-v4.1-flash-1214": {
+        "litellm_provider": "supertoken",
+        "mode": "chat",
+        "max_input_tokens": 1000000,
+        "max_output_tokens": 384000,
+        "source": "https://supertoken.id/models",
+        "supports_function_calling": true,
+        "supports_reasoning": true
+    },
+    "supertoken/supertoken/gpt-6-luna": {
+        "litellm_provider": "supertoken",
+        "mode": "chat",
+        "max_input_tokens": 1050000,
+        "max_output_tokens": 128000,
+        "source": "https://supertoken.id/models",
+        "supports_function_calling": true,
+        "supports_reasoning": true
+  },
     "fireworks_ai/accounts/fireworks/routers/glm-5p4-spot": {
         "cache_read_input_token_cost": 1.3e-07,
         "input_cost_per_token": 7e-07,
