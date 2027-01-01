@@ -5563,8 +5563,10 @@ def test_download_counters_for_many_files_do_not_evict_rate_limit_state(monkeypa
     )
     rate_limit_cache: Final = proxy_logging.internal_usage_cache.dual_cache
     rate_limit_window_key: Final = "{api_key:hashed-caller-key}:window"
+    rate_limit_capacity: Final = 50
+    monkeypatch.setattr(rate_limit_cache.in_memory_cache, "max_size_in_memory", rate_limit_capacity)
     rate_limit_cache.set_cache(key=rate_limit_window_key, value=12345, local_only=True, ttl=60)
-    distinct_files: Final = rate_limit_cache.in_memory_cache.max_size_in_memory + 1
+    distinct_files: Final = rate_limit_capacity + 1
 
     try:
         statuses = [

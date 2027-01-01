@@ -14,7 +14,7 @@ from fastapi import HTTPException
 from litellm.caching.caching import DualCache
 from litellm.proxy._types import UserAPIKeyAuth
 from litellm.proxy.hooks.max_iterations_limiter import PROXY_MaxIterationsHandler
-from litellm.proxy.utils import InternalUsageCache
+from litellm.proxy.utils import InternalUsageCache, ProxyLogging
 from litellm.types.agents import AgentResponse
 
 
@@ -128,6 +128,27 @@ async def test_max_iterations_different_sessions_independent():
                 data={"metadata": {"session_id": "session-B"}},
                 call_type="",
             )
+
+
+@pytest.mark.asyncio
+async def test_max_iterations_cap_holds_while_hundreds_of_other_sessions_run_without_redis():
+    handler = PROXY_MaxIterationsHandler(
+        internal_usage_cache=ProxyLogging(user_api_key_cache=MagicMock()).internal_usage_cache,
+    )
+    key = UserAPIKeyAuth(metadata={"max_iterations": 1})
+
+    async def call(session_id: str) -> None:
+        await handler.async_pre_call_hook(
+            user_api_key_dict=key, cache=DualCache(), data={"metadata": {"session_id": session_id}}, call_type=""
+        )
+
+    await call("capped-session")
+    for other_session in range(300):
+        await call(f"other-session-{other_session}")
+
+    with pytest.raises(HTTPException) as exc_info:
+        await call("capped-session")
+    assert exc_info.value.status_code == 429
 
 
 @pytest.mark.asyncio
