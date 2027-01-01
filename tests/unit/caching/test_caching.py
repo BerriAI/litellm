@@ -11,6 +11,7 @@ import uuid
 from collections import OrderedDict, UserDict
 from collections.abc import AsyncIterator, Awaitable, Callable, Iterable, Mapping, Sequence
 from contextlib import asynccontextmanager
+from dataclasses import dataclass
 from datetime import timedelta
 from enum import Enum
 from functools import reduce
@@ -29,7 +30,7 @@ import litellm.caching.redis_cache as redis_cache_module
 from litellm import CustomLLM, acompletion, aembedding, completion, embedding
 from litellm._internal_context import current_service_target
 from litellm.caching.caching import Cache, CacheMode, enable_cache, response_cache_phase, update_cache
-from litellm.caching.caching_handler import _PENDING_CACHE_WRITES
+from litellm.caching.caching_handler import _PENDING_CACHE_WRITES, _drop_logging_obj_from_kwargs
 from litellm.caching.dual_cache import DualCache
 from litellm.caching.in_memory_cache import InMemoryCache
 from litellm.caching.redis_cache import RedisCache, RedisTimeoutLogThrottle
@@ -917,6 +918,256 @@ async def test_embedding_cache_serves_base64_string_embeddings_on_repeat(monkeyp
 
     assert embedder.provider_calls == 1, "a string embedding written to the cache must be served on repeat"
     assert [item["embedding"] for item in second.data] == [item["embedding"] for item in first.data] == ["AACAPwAAAEA="]
+
+
+@dataclass(frozen=True, slots=True)
+class _LoggedCall:
+    call_type: str
+
+
+_EMBEDDING_REQUEST: Final = MappingProxyType({"model": "gemini/gemini-embedding-001", "input": ["a red apple"]})
+_CHAT_REQUEST: Final = MappingProxyType({"model": "gpt-4o-mini", "messages": [{"role": "user", "content": "hi"}]})
+
+
+@pytest.mark.parametrize("call_type", ["embedding", "aembedding"])
+@pytest.mark.parametrize(
+    ("param", "first", "second"),
+    [
+        ("task_type", "RETRIEVAL_QUERY", "RETRIEVAL_DOCUMENT"),
+        ("title", "Fruit", "Vehicles"),
+        ("outputDimensionality", 128, 256),
+        ("embedContentConfig", {"audioTrackExtraction": True}, {"audioTrackExtraction": False}),
+        ("document_ocr", True, False),
+        ("audio_track_extraction", True, False),
+        ("auto_truncate", True, False),
+        ("input_type", "search_query", "search_document"),
+        ("embedding_types", ["float"], ["int8"]),
+        ("output_dtype", "float", "int8"),
+        ("normalize", True, False),
+        ("embedding_dimension", 256, 1024),
+        ("embeddingScope", ["clip"], ["asset"]),
+        ("output_s3_uri", "s3://bucket/a/", "s3://bucket/b/"),
+        ("task", "retrieval.query", "retrieval.passage"),
+        ("late_chunking", True, False),
+        ("prompt_name", "query", "passage"),
+        ("modality", "text", "image"),
+        ("truncate_input_tokens", 128, 512),
+        ("media_source", {"base64String": "Y2F0"}, {"base64String": "ZG9n"}),
+        ("startSec", 0, 5),
+        ("segmentation", {"method": "fixed"}, {"method": "dynamic"}),
+        ("instances", [{"text": "a"}], [{"text": "b"}]),
+        ("taskType", "RETRIEVAL_QUERY", "RETRIEVAL_DOCUMENT"),
+        ("outputDimensions", 128, 256),
+        ("output_dimension", 256, 512),
+        ("embeddingDimension", 256, 1024),
+        ("embed_content_config", {"document_ocr": True}, {"document_ocr": False}),
+        ("embeddingConfig", {"outputDimensionality": 128}, {"outputDimensionality": 256}),
+        ("documentOcr", True, False),
+        ("audioTrackExtraction", True, False),
+        ("autoTruncate", True, False),
+        ("truncate", "END", "NONE"),
+        ("truncation", True, False),
+        ("textTruncate", "END", "NONE"),
+        ("inputType", "query", "document"),
+        ("embeddingPurpose", "GENERIC_INDEX", "TEXT_RETRIEVAL"),
+        ("type", "text", "document"),
+        ("masking", {"type": "anonymization"}, {"type": "pseudonymization"}),
+        ("embeddingTypes", ["float"], ["int8"]),
+        ("embedding_type", "float", "binary"),
+        ("embeddingType", "float", "binary"),
+        ("embeddingOption", ["visual"], ["audio"]),
+        ("output_encoding", "float", "base64"),
+        ("normalized", True, False),
+        ("media_sources", [{"base64String": "Y2F0"}], [{"base64String": "ZG9n"}]),
+        ("endSec", 5, 10),
+        ("lengthSec", 2, 6),
+        ("useFixedLengthSec", 2, 6),
+        ("minClipSec", 1, 4),
+        ("text", {"value": "x", "truncationMode": "END"}, {"value": "x", "truncationMode": "NONE"}),
+        ("image", {"detailLevel": "STANDARD_IMAGE"}, {"detailLevel": "DOCUMENT_IMAGE"}),
+        ("video", {"embeddingMode": "AUDIO_VIDEO_COMBINED"}, {"embeddingMode": "AUDIO_VIDEO_SEPARATE"}),
+        ("audio", {"source": {"bytes": "Y2F0"}}, {"source": {"bytes": "ZG9n"}}),
+        ("return_multivector", False, True),
+        ("embed_dtype", "float16", "float32"),
+        ("truncate_prompt_tokens", 128, 512),
+        ("parameters", {"dimensions": 256}, {"dimensions": 1024}),
+        ("version", "1", "2"),
+        ("options", {"num_ctx": 64}, {"num_ctx": 2048}),
+    ],
+)
+def test_default_embedding_cache_key_tells_apart_provider_params_that_change_the_vector(
+    monkeypatch: pytest.MonkeyPatch, call_type: str, param: str, first: object, second: object
+) -> None:
+    monkeypatch.setattr(litellm, "enable_caching_on_provider_specific_optional_params", False)
+    cache: Final = Cache(type=LiteLLMCacheType.LOCAL)
+
+    def key_of(**params: object) -> str:
+        return cache.get_cache_key(**_EMBEDDING_REQUEST, litellm_logging_obj=_LoggedCall(call_type), **params)
+
+    unset_key: Final = key_of()
+    first_key: Final = key_of(**{param: first})
+
+    assert len({unset_key, first_key, key_of(**{param: second})}) == 3
+    assert key_of(**{param: copy.deepcopy(first)}) == first_key
+    assert key_of(**{param: None}) == unset_key
+
+
+@pytest.mark.parametrize(
+    ("call_type", "title_is_keyed"),
+    [("embedding", True), ("aembedding", True), ("aresponses", False), ("acompletion", False)],
+)
+def test_the_key_from_the_kwargs_the_caching_handler_keeps_matches_the_key_of_the_request(
+    monkeypatch: pytest.MonkeyPatch, call_type: str, title_is_keyed: bool
+) -> None:
+    monkeypatch.setattr(litellm, "enable_caching_on_provider_specific_optional_params", False)
+    cache: Final = Cache(type=LiteLLMCacheType.LOCAL)
+    request: Final = {"model": "gpt-5.4-nano", "input": "same question", "stream": True}
+    logged: Final = {**request, "litellm_logging_obj": _LoggedCall(call_type)}
+
+    request_key: Final = cache.get_cache_key(**logged, title="Fruit")
+
+    assert cache.get_cache_key(**_drop_logging_obj_from_kwargs({**logged, "title": "Fruit"})) == request_key
+    assert (request_key != cache.get_cache_key(**logged)) is title_is_keyed
+
+
+@pytest.mark.parametrize(
+    ("param", "first", "second"),
+    [
+        ("vertex_location", "us-central1", "us-east4"),
+        ("vertex_ai_location", "us-central1", "us-east4"),
+        ("vertex_project", "project-a", "project-b"),
+        ("oci_region", "us-chicago-1", "eu-frankfurt-1"),
+        ("oci_compartment_id", "compartment-a", "compartment-b"),
+        ("oci_signer", object(), object()),
+        ("watsonx_region", "us-south", "eu-de"),
+        ("project_id", "project-a", "project-b"),
+        ("databricks_user_agent", "agent-a", "agent-b"),
+        ("use_psc_endpoint_format", True, False),
+        ("additional_drop_params", ["user"], ["dimensions"]),
+        ("labels", {"team": "a"}, {"team": "b"}),
+        ("replace_ttl", True, False),
+        ("client_trace_id", "trace-a", "trace-b"),
+        ("aws_region_name", "us-east-1", "us-west-2"),
+        ("timeout", 30, 600),
+        ("drop_params", True, False),
+        ("extra_headers", {"x-trace-id": "a"}, {"x-trace-id": "b"}),
+        ("litellm_params", {"metadata": {"request": "a"}}, {"metadata": {"request": "b"}}),
+    ],
+)
+def test_default_embedding_cache_key_ignores_deployment_settings(
+    monkeypatch: pytest.MonkeyPatch, param: str, first: object, second: object
+) -> None:
+    monkeypatch.setattr(litellm, "enable_caching_on_provider_specific_optional_params", False)
+    cache: Final = Cache(type=LiteLLMCacheType.LOCAL)
+
+    def key_of(**params: object) -> str:
+        return cache.get_cache_key(**_EMBEDDING_REQUEST, litellm_logging_obj=_LoggedCall("aembedding"), **params)
+
+    assert key_of(**{param: first}) == key_of(**{param: second}) == key_of()
+
+
+@pytest.mark.parametrize("logged_call", [_LoggedCall("acompletion"), _LoggedCall("arerank"), None])
+@pytest.mark.parametrize(("param", "value"), [("title", "Fruit"), ("task", "summarize"), ("truncate", "END")])
+def test_default_cache_key_of_other_calls_ignores_provider_params(
+    monkeypatch: pytest.MonkeyPatch, logged_call: _LoggedCall | None, param: str, value: object
+) -> None:
+    monkeypatch.setattr(litellm, "enable_caching_on_provider_specific_optional_params", False)
+    cache: Final = Cache(type=LiteLLMCacheType.LOCAL)
+    logging_kwargs: Final = {} if logged_call is None else {"litellm_logging_obj": logged_call}
+
+    assert cache.get_cache_key(**_CHAT_REQUEST, **logging_kwargs, **{param: value}) == cache.get_cache_key(
+        **_CHAT_REQUEST, **logging_kwargs
+    )
+
+
+@pytest.mark.asyncio
+async def test_a_repeated_multivector_embedding_never_comes_back_empty(monkeypatch: pytest.MonkeyPatch) -> None:
+    multivector: Final = {"embeddings": [[0.1, 0.2], [0.3, 0.4]], "index": 0, "object": "embedding"}
+
+    class MultivectorEmbedder(CustomLLM):
+        provider_calls: int = 0
+
+        async def aembedding(self, model, input, model_response, **kwargs) -> EmbeddingResponse:
+            self.provider_calls += 1
+            return EmbeddingResponse(model=model, data=[multivector])
+
+    embedder: Final = MultivectorEmbedder()
+    monkeypatch.setattr(litellm, "custom_provider_map", [{"provider": "embed-multi", "custom_handler": embedder}])
+    monkeypatch.setattr(litellm, "provider_list", [*litellm.provider_list, "embed-multi"])
+    monkeypatch.setattr(litellm, "_custom_providers", [*litellm._custom_providers, "embed-multi"])
+    monkeypatch.setattr(litellm, "cache", Cache(type=LiteLLMCacheType.LOCAL))
+
+    await litellm.aembedding(model="embed-multi/m", input="same text", return_multivector=True)
+    await asyncio.gather(*_PENDING_CACHE_WRITES)
+    repeat: Final = await litellm.aembedding(model="embed-multi/m", input="same text", return_multivector=True)
+
+    assert repeat.data[0] is not None
+    assert embedder.provider_calls == 2
+
+
+@pytest.mark.asyncio
+async def test_embedding_cache_serves_a_repeated_list_request_with_a_ttl_without_calling_the_provider(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    class CountingEmbedder(CustomLLM):
+        embedded_inputs: int = 0
+
+        async def aembedding(self, model, input, model_response, **kwargs) -> EmbeddingResponse:
+            self.embedded_inputs += len(input)
+            return EmbeddingResponse(
+                model=model,
+                data=[Embedding(embedding=[float(idx)], index=idx, object="embedding") for idx, _ in enumerate(input)],
+            )
+
+    embedder: Final = CountingEmbedder()
+    monkeypatch.setattr(litellm, "enable_caching_on_provider_specific_optional_params", False)
+    monkeypatch.setattr(litellm, "custom_provider_map", [{"provider": "embed-ttl", "custom_handler": embedder}])
+    monkeypatch.setattr(litellm, "provider_list", [*litellm.provider_list, "embed-ttl"])
+    monkeypatch.setattr(litellm, "_custom_providers", [*litellm._custom_providers, "embed-ttl"])
+    monkeypatch.setattr(litellm, "cache", Cache(type=LiteLLMCacheType.LOCAL))
+
+    for _ in range(3):
+        await litellm.aembedding(
+            model="embed-ttl/m", input=["a", "b", "c"], task_type="RETRIEVAL_QUERY", cache={"ttl": 300}
+        )
+        await asyncio.gather(*_PENDING_CACHE_WRITES)
+
+    assert embedder.embedded_inputs == 3
+
+
+@pytest.mark.asyncio
+async def test_embedding_cache_sends_a_call_with_another_task_type_to_the_provider(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    class CountingEmbedder(CustomLLM):
+        provider_calls: int = 0
+
+        async def aembedding(self, model, input, model_response, **kwargs) -> EmbeddingResponse:
+            self.provider_calls += 1
+            vector: Final = [float(self.provider_calls)]
+            return EmbeddingResponse(
+                model=model,
+                data=[Embedding(embedding=vector, index=idx, object="embedding") for idx, _ in enumerate(input)],
+            )
+
+    embedder: Final = CountingEmbedder()
+    monkeypatch.setattr(litellm, "enable_caching_on_provider_specific_optional_params", False)
+    monkeypatch.setattr(litellm, "custom_provider_map", [{"provider": "embed-task", "custom_handler": embedder}])
+    monkeypatch.setattr(litellm, "provider_list", [*litellm.provider_list, "embed-task"])
+    monkeypatch.setattr(litellm, "_custom_providers", [*litellm._custom_providers, "embed-task"])
+    monkeypatch.setattr(litellm, "cache", Cache(type=LiteLLMCacheType.LOCAL))
+
+    async def vector_for(task_type: str) -> object:
+        response: Final = await litellm.aembedding(model="embed-task/m", input=["a red apple"], task_type=task_type)
+        await asyncio.gather(*_PENDING_CACHE_WRITES)
+        return response.data[0]["embedding"]
+
+    query_vector: Final = await vector_for("RETRIEVAL_QUERY")
+    document_vector: Final = await vector_for("RETRIEVAL_DOCUMENT")
+    repeated_query_vector: Final = await vector_for("RETRIEVAL_QUERY")
+
+    assert embedder.provider_calls == 2
+    assert (query_vector, document_vector, repeated_query_vector) == ([1.0], [2.0], [1.0])
 
 
 def test_provider_specific_cache_key_ignores_litellm_owned_kwargs(monkeypatch: pytest.MonkeyPatch) -> None:

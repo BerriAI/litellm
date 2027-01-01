@@ -30,10 +30,12 @@ from litellm._internal_context import is_internal_call, post_response_phase
 from litellm._logging import print_verbose, verbose_logger
 from litellm.caching import InMemoryCache
 from litellm.caching.caching import (
+    CACHE_CALL_TYPE_KWARG,
     S3Cache,
     SerializedResponse,
     has_per_input_extra_body,
     kwargs_for_input,
+    logged_call_type,
     prompt_is_filled_after_the_cache_lookup,
     response_cache_phase,
     serialized_response,
@@ -131,8 +133,14 @@ in_memory_cache_obj: Final = InMemoryCache.for_responses()
 _CACHE_READS: Final = TypeAdapter(tuple[object, ...])
 
 
+def _is_embedding_cache_miss(entry: object) -> bool:
+    return entry is None or (as_str_mapping(entry) or {}).get("embedding") is None
+
+
 def _missed_input_indexes(cached_result: object) -> tuple[int, ...]:
-    return tuple(idx for idx, hit in enumerate(_CACHE_READS.validate_python(cached_result)) if hit is None)
+    return tuple(
+        idx for idx, entry in enumerate(_CACHE_READS.validate_python(cached_result)) if _is_embedding_cache_miss(entry)
+    )
 
 
 class _CacheCallKwargs(TypedDict, total=False, extra_items=object):
@@ -146,13 +154,15 @@ def _drop_logging_obj_from_kwargs(request_kwargs: dict[str, object]) -> dict[str
     inside ``request_kwargs`` closes a reference cycle
     (Logging -> LLMCachingHandler -> kwargs -> Logging) that keeps the full
     request payload (messages included) alive until a generational GC pass
-    instead of being freed by refcount when the request ends. Nothing in the
-    caching layer reads the logging object from these kwargs; cache-key
-    generation ignores litellm-internal params.
+    instead of being freed by refcount when the request ends. The call type
+    the cache key reads from the logging object is kept as a litellm-internal
+    param, which the key itself ignores.
     """
     if "litellm_logging_obj" not in request_kwargs:
         return request_kwargs
-    return {k: v for k, v in request_kwargs.items() if k != "litellm_logging_obj"}
+    call_type: Final = logged_call_type(request_kwargs)
+    kept: Final = {k: v for k, v in request_kwargs.items() if k != "litellm_logging_obj"}
+    return kept if call_type is None else {**kept, CACHE_CALL_TYPE_KWARG: call_type}
 
 
 def _is_response_cache_excluded(model: str | None, kwargs: Mapping[str, object]) -> bool:
@@ -979,7 +989,7 @@ class LLMCachingHandler:
         non_null_list: Final = []
         kwargs_input_as_list: Final = self.handle_kwargs_input_list_or_str(kwargs)
         for idx, cr in enumerate(cached_result):
-            if cr is None:
+            if _is_embedding_cache_miss(cr):
                 remaining_list.append(kwargs_input_as_list[idx])
             else:
                 non_null_list.append((idx, cr))

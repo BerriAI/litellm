@@ -1547,6 +1547,8 @@ class TestVertexEmbeddingsBatchInputTranslation:
         [
             {"audio_track_extraction": True},
             {"extra_body": {"embedContentConfig": {"audioTrackExtraction": True}}},
+            {"extra_body": {"embed_content_config": {"audio_track_extraction": True}}},
+            {"extra_body": {"embedContentConfig": {"audio_track_extraction": True}}},
         ],
     )
     def test_should_keep_a_window_with_no_frames_when_the_row_carries_audio_track_extraction(
@@ -1566,11 +1568,11 @@ class TestVertexEmbeddingsBatchInputTranslation:
     @pytest.mark.parametrize(
         "extra_body",
         [
-            {"embed_content_config": {"audio_track_extraction": True}},
-            {"embedContentConfig": {"audio_track_extraction": True}},
+            {"embed_content_config": {"audio_track_extraction": "false"}},
+            {"embedContentConfig": {"audioTrackExtraction": False}},
         ],
     )
-    def test_should_refuse_a_window_with_no_frames_when_the_row_drops_audio_track_extraction(
+    def test_should_refuse_a_window_with_no_frames_when_the_row_turns_off_audio_track_extraction(
         self, config: VertexAIFilesConfig, extra_body: Mapping[str, object]
     ) -> None:
         from litellm.llms.vertex_ai.common_utils import VertexAIError
@@ -2873,6 +2875,81 @@ def test_batch_line_with_a_malformed_history_signature_is_refused_without_drop_p
             config,
             {"gcs_bucket_name": "my-bucket", "model": "vertex_ai/gemini-3.1-flash-image"},
             [_image_edit_entry()],
+        )
+    assert exc_info.value.status_code == 400
+
+
+_EMBEDDINGS_DEPLOYMENT: Final = MappingProxyType(
+    {"gcs_bucket_name": "my-bucket", "model": "vertex_ai/gemini-embedding-2"}
+)
+
+
+def _embeddings_entry_with(**body: object) -> dict[str, object]:
+    return _embeddings_entry(body={"model": "gemini-embedding-2", "input": "hello world", **body})
+
+
+@pytest.mark.parametrize(
+    ("entry_body", "deployment_params", "proxy_drop_params"),
+    [
+        pytest.param({"drop_params": True}, {}, False, id="line-drop-params"),
+        pytest.param({}, {"drop_params": True}, False, id="deployment-drop-params"),
+        pytest.param({}, {}, True, id="proxy-drop-params"),
+    ],
+)
+def test_embeddings_batch_line_drops_a_config_that_is_not_an_object_under_drop_params(
+    config: VertexAIFilesConfig,
+    monkeypatch: pytest.MonkeyPatch,
+    entry_body: Mapping[str, object],
+    deployment_params: Mapping[str, object],
+    proxy_drop_params: bool,
+) -> None:
+    monkeypatch.setattr(litellm, "drop_params", proxy_drop_params)
+    deployment: Final = {**_EMBEDDINGS_DEPLOYMENT, **deployment_params}
+
+    (row,) = _uploaded_rows(
+        config, deployment, [_embeddings_entry_with(embedContentConfig="audioTrackExtraction", **entry_body)]
+    )
+
+    assert row == _uploaded_rows(config, deployment, [_embeddings_entry_with(**entry_body)])[0]
+
+
+@pytest.mark.parametrize(
+    ("block", "known_fields"),
+    [
+        pytest.param(
+            {"type": "text", "text": "hello", "unknown_field": 1}, {"type": "text", "text": "hello"}, id="text"
+        ),
+        pytest.param(
+            {"type": "file", "file": {"file_id": "gs://my-bucket/clip.mp4", "unknown_field": 1}},
+            {"type": "file", "file": {"file_id": "gs://my-bucket/clip.mp4"}},
+            id="file",
+        ),
+    ],
+)
+def test_embeddings_batch_line_drops_an_unknown_content_block_key_under_deployment_drop_params(
+    config: VertexAIFilesConfig,
+    monkeypatch: pytest.MonkeyPatch,
+    block: Mapping[str, object],
+    known_fields: Mapping[str, object],
+) -> None:
+    monkeypatch.setattr(litellm, "drop_params", False)
+    deployment: Final = {**_EMBEDDINGS_DEPLOYMENT, "drop_params": True}
+
+    (row,) = _uploaded_rows(config, deployment, [_embeddings_entry_with(input=[block])])
+
+    assert row == _uploaded_rows(config, deployment, [_embeddings_entry_with(input=[known_fields])])[0]
+
+
+def test_embeddings_batch_line_with_a_config_that_is_not_an_object_is_refused_without_drop_params(
+    config: VertexAIFilesConfig, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from litellm.llms.vertex_ai.common_utils import VertexAIError
+
+    monkeypatch.setattr(litellm, "drop_params", False)
+
+    with pytest.raises(VertexAIError, match=r"line 1 .*embedContentConfig must be a JSON object") as exc_info:
+        _uploaded_rows(
+            config, _EMBEDDINGS_DEPLOYMENT, [_embeddings_entry_with(embedContentConfig="audioTrackExtraction")]
         )
     assert exc_info.value.status_code == 400
 

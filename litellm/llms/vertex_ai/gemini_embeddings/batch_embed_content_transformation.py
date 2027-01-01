@@ -551,6 +551,9 @@ _AUDIO_TRACK_EXTRACTION_SPELLINGS: Final = (_AUDIO_TRACK_EXTRACTION_FIELD, "audi
 _GOOGLE_TRUE_VALUES: Final = frozenset({"true", "t", "yes", "y", "1", "1.0"})
 _STRING_KEYED_FIELDS: Final = TypeAdapter(Mapping[str, object])
 _ANY_KEYED_FIELDS: Final = TypeAdapter(Mapping[object, object])
+_KNOWN_EMBED_CONTENT_CONFIG_FIELDS: Final = frozenset(
+    {"title", "taskType", "autoTruncate", "outputDimensionality", "documentOcr", "audioTrackExtraction"}
+)
 _EMBED_CONTENT_CONFIG_FIELD_BY_PARAM: Final = MappingProxyType(
     {
         "document_ocr": "documentOcr",
@@ -580,7 +583,8 @@ def vertex_batch_row_audio_track_extraction_enabled(optional_params: Mapping[str
 
 
 def _embed_content_request_fields(optional_params: Mapping[str, object]) -> Mapping[str, object]:
-    return {**extra_body_fields(optional_params), **_embed_content_config(optional_params)}
+    config: Final = _embed_content_config(optional_params, drop_params=False)
+    return {**_extra_body_beside_config(extra_body_fields(optional_params), bool(config)), **config}
 
 
 def _turns_on_audio_track_extraction(config: object) -> bool:
@@ -594,26 +598,26 @@ def _is_google_true(value: object) -> bool:
     return str(value).lower() in _GOOGLE_TRUE_VALUES
 
 
-def _embed_content_config(optional_params: Mapping[str, object]) -> Mapping[str, object]:
-    """The named config params under `embedContentConfig`, on top of any config the caller sent in `extra_body`."""
-    named_config: Final = {
-        field: optional_params[param]
-        for param, field in _EMBED_CONTENT_CONFIG_FIELD_BY_PARAM.items()
-        if optional_params.get(param) is not None
-    }
-    if not named_config:
-        return {}
+def _google_config_field(key: object) -> object:
+    if not isinstance(key, str):
+        return key
+    words: Final = key.split("_")
+    return words[0] + "".join(word[:1].upper() + word[1:] for word in words[1:])
+
+
+def _spelled_embed_content_config(fields: Mapping[str, object]) -> Mapping[object, object]:
+    configs: Final = tuple(
+        _ANY_KEYED_FIELDS.validate_python(config)
+        for config in (fields.get(spelling) for spelling in reversed(_EMBED_CONTENT_CONFIG_SPELLINGS))
+        if isinstance(config, Mapping)
+    )
     return {
-        _EMBED_CONTENT_CONFIG_FIELD: {
-            **embed_content_config_fields(extra_body_fields(optional_params)),
-            **named_config,
-        }
+        _google_config_field(key): value
+        for key, value in itertools.chain.from_iterable(config.items() for config in configs)
     }
 
 
-def _filter_embed_params(optional_params: Mapping[str, object]) -> dict:
-    """Map and filter optional_params to only include Gemini embedding fields."""
-    params: Final = _STRING_KEYED_FIELDS.validate_python(optional_params)
+def _named_request_fields(params: Mapping[str, object]) -> Mapping[str, object]:
     gemini_params: Final = {
         **params,
         **{
@@ -622,10 +626,63 @@ def _filter_embed_params(optional_params: Mapping[str, object]) -> dict:
             if openai_param in params
         },
     }
-    return {
-        **{k: v for k, v in gemini_params.items() if k in _SUPPORTED_EMBED_PARAMS},
-        **_embed_content_config(params),
+    return {k: v for k, v in gemini_params.items() if k in _SUPPORTED_EMBED_PARAMS}
+
+
+def _embed_content_config(optional_params: Mapping[str, object], drop_params: bool) -> Mapping[str, object]:
+    """The `embedContentConfig` a caller set as named params, over any config it sent in `extra_body`, over a top-level
+    config object, so a top-level config only fills fields the other two leave unset. Google reads a config's
+    `outputDimensionality`, `taskType`, and `title` over the request's own, so a named one replaces the top-level
+    config's, while an `extra_body` config keeps its own as Google would."""
+    named_config: Final = {
+        field: optional_params[param]
+        for param, field in _EMBED_CONTENT_CONFIG_FIELD_BY_PARAM.items()
+        if optional_params.get(param) is not None
     }
+    spelled_top_level_config: Final = _spelled_embed_content_config(optional_params)
+    top_level_config: Final = (
+        {k: v for k, v in spelled_top_level_config.items() if k in _KNOWN_EMBED_CONTENT_CONFIG_FIELDS}
+        if drop_params
+        else spelled_top_level_config
+    )
+    extra_body_config: Final = _spelled_embed_content_config(extra_body_fields(optional_params))
+    if not named_config and not top_level_config and not extra_body_config:
+        return {}
+    return {
+        _EMBED_CONTENT_CONFIG_FIELD: {
+            **top_level_config,
+            **{k: v for k, v in _named_request_fields(optional_params).items() if k in top_level_config},
+            **extra_body_config,
+            **named_config,
+        }
+    }
+
+
+def _extra_body_beside_config(extra_body: Mapping[str, object], sends_config: bool) -> Mapping[str, object]:
+    """The `extra_body` fields to send, without the config objects a request that `sends_config` already merged,
+    since Google rejects a request that sets `embedContentConfig` in both spellings."""
+    if not sends_config:
+        return extra_body
+    return {
+        k: v for k, v in extra_body.items() if not (k in _EMBED_CONTENT_CONFIG_SPELLINGS and isinstance(v, Mapping))
+    }
+
+
+def _embed_content_config_error(optional_params: Mapping[str, object], drop_params: bool) -> str | None:
+    malformed_spellings: Final = tuple(
+        spelling
+        for spelling in _EMBED_CONTENT_CONFIG_SPELLINGS
+        if not isinstance(optional_params.get(spelling), (Mapping, type(None)))
+    )
+    if drop_params or not malformed_spellings:
+        return None
+    return f"{malformed_spellings[0]} must be a JSON object"
+
+
+def _filter_embed_params(optional_params: Mapping[str, object], drop_params: bool) -> dict:
+    """Map and filter optional_params to only include Gemini embedding fields."""
+    params: Final = _STRING_KEYED_FIELDS.validate_python(optional_params)
+    return {**_named_request_fields(params), **_embed_content_config(params, drop_params)}
 
 
 def _embed_content_request(
@@ -637,6 +694,9 @@ def _embed_content_request(
     drop_params: bool,
     custom_llm_provider: _EmbeddingProvider,
 ) -> Mapping[str, object]:
+    config_error: Final = _embed_content_config_error(input_params, drop_params)
+    if config_error is not None:
+        raise _invalid_input(config_error)
     audio_track_extraction: Final = audio_track_extraction_enabled(input_params)
     if isinstance(element, list) and not element:
         raise ValueError("Nested input list must not be empty")
@@ -654,7 +714,7 @@ def _embed_content_request(
     request: Final = EmbedContentRequest(
         model=model,
         content=ContentType(parts=parts),
-        **_filter_embed_params(input_params),
+        **_filter_embed_params(input_params, drop_params),
     )
     return _STRING_KEYED_FIELDS.validate_python(request)
 
@@ -708,7 +768,13 @@ def transform_openai_input_gemini_content(
     return VertexAIBatchEmbeddingsRequestBody(
         requests=cast(  # cast-ok: extra_body carries raw Gemini fields the TypedDict does not list
             list[EmbedContentRequest],
-            over_extra_body_items(input_extra_bodies, requests),
+            over_extra_body_items(
+                [
+                    _extra_body_beside_config(extra, _EMBED_CONTENT_CONFIG_FIELD in request)
+                    for request, extra in zip(requests, input_extra_bodies)
+                ],
+                requests,
+            ),
         )
     )
 
@@ -735,9 +801,12 @@ def transform_openai_input_gemini_embed_content(
     Returns:
         dict: Gemini embedContent request body with content.parts
     """
+    config_error: Final = _embed_content_config_error(optional_params, drop_params)
+    if config_error is not None:
+        raise _invalid_input(config_error)
     resolved_files = resolved_files or {}
 
-    gemini_params: Final = _filter_embed_params(optional_params)
+    gemini_params: Final = _filter_embed_params(optional_params, drop_params)
 
     input_list: Final = _top_level_elements(input)
     extracts_audio_track: Final = (
@@ -762,7 +831,7 @@ def transform_openai_input_gemini_embed_content(
         )
 
     request_body: Final[dict[str, object]] = {
-        **extra_body_fields(optional_params),
+        **_extra_body_beside_config(extra_body_fields(optional_params), _EMBED_CONTENT_CONFIG_FIELD in gemini_params),
         "content": ContentType(parts=parts),
         **gemini_params,
     }

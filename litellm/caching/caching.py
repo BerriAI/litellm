@@ -55,6 +55,7 @@ from litellm.types.caching import CallerMessageCount
 from litellm.types.litellm_params import prompt_management_applied
 from litellm.types.semantic_cache import response_cache_policy_ttl, semantic_cache_policy
 from litellm.types.utils import (
+    CallTypes,
     EmbeddingResponse,
     ModelResponse,
     RebuiltStreamLogprobs,
@@ -87,10 +88,103 @@ _ALWAYS_KEYED_PROVIDER_PARAMS: Final = frozenset(
         "generation_config",
     }
 )
+_EMBEDDING_CALL_TYPES: Final = frozenset({CallTypes.embedding.value, CallTypes.aembedding.value})
+_EMBEDDING_VECTOR_PARAMS: Final = frozenset(
+    {
+        "task_type",
+        "taskType",
+        "title",
+        "outputDimensionality",
+        "outputDimensions",
+        "output_dimension",
+        "embedding_dimension",
+        "embeddingDimension",
+        "embedContentConfig",
+        "embed_content_config",
+        "embeddingConfig",
+        "document_ocr",
+        "documentOcr",
+        "audio_track_extraction",
+        "audioTrackExtraction",
+        "auto_truncate",
+        "autoTruncate",
+        "truncate",
+        "truncation",
+        "textTruncate",
+        "truncate_input_tokens",
+        "input_type",
+        "inputType",
+        "embeddingPurpose",
+        "task",
+        "type",
+        "prompt_name",
+        "modality",
+        "masking",
+        "parameters",
+        "version",
+        "options",
+        "embedding_types",
+        "embeddingTypes",
+        "embedding_type",
+        "embeddingType",
+        "embeddingOption",
+        "embeddingScope",
+        "output_dtype",
+        "output_encoding",
+        "normalize",
+        "normalized",
+        "late_chunking",
+        "output_s3_uri",
+        "media_source",
+        "media_sources",
+        "startSec",
+        "endSec",
+        "segmentation",
+        "lengthSec",
+        "useFixedLengthSec",
+        "minClipSec",
+        "instances",
+        "text",
+        "image",
+        "video",
+        "audio",
+        "return_multivector",
+        "embed_dtype",
+        "truncate_prompt_tokens",
+    }
+)
 _DECODED_LITERAL: Final = TypeAdapter(object)
 _REDIS_STARTUP_NODES_ADAPTER: Final = TypeAdapter(
     list[dict[str, object]], config=ConfigDict(strict=True, hide_input_in_errors=True)
 )
+
+
+class _SupportsCallType(Protocol):
+    @property
+    def call_type(self) -> object: ...
+
+
+CACHE_CALL_TYPE_KWARG: Final = "_litellm_cache_call_type"
+
+
+def logged_call_type(kwargs: Mapping[str, object]) -> object:
+    logging_obj: Final = kwargs.get("litellm_logging_obj")
+    if has_attributes(logging_obj, _SupportsCallType, "call_type"):
+        return logging_obj.call_type
+    return kwargs.get(CACHE_CALL_TYPE_KWARG)
+
+
+def _is_embedding_call(kwargs: Mapping[str, object]) -> bool:
+    call_type: Final = logged_call_type(kwargs)
+    return isinstance(call_type, str) and call_type in _EMBEDDING_CALL_TYPES
+
+
+def _keys_provider_param(param: str, value: object, embedding_call: bool) -> bool:
+    if value is None or is_litellm_owned_kwarg(param):
+        return False
+    if litellm.enable_caching_on_provider_specific_optional_params is True:
+        return True
+    return embedding_call and param in _EMBEDDING_VECTOR_PARAMS
 
 
 class _SupportsAsyncPing(Protocol):
@@ -977,6 +1071,7 @@ class Cache:
         scope_excluded_params: Final[frozenset[str]] = (
             self._SEMANTIC_CACHE_SCOPE_EXCLUDED_PARAMS if is_semantic_cache else frozenset()
         )
+        embedding_call: Final = _is_embedding_call(kwargs)
         for param in kwargs:
             if param in scope_excluded_params:
                 continue
@@ -989,11 +1084,7 @@ class Cache:
                     param not in _ALWAYS_KEYED_PROVIDER_PARAMS or param_value
                 ):
                     yield param, param_value
-            elif (
-                not is_litellm_owned_kwarg(param)
-                and litellm.enable_caching_on_provider_specific_optional_params is True
-                and kwargs[param] is not None
-            ):
+            elif _keys_provider_param(param, kwargs[param], embedding_call):
                 yield param, kwargs[param]
             elif param == "extra_body" and (forwarded := _extra_body_beyond_always_keyed_params(kwargs[param])):
                 yield param, forwarded

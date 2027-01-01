@@ -783,6 +783,7 @@ def _vertex_embeddings_row(key: str | None, embed_content_request: Mapping[str, 
 
 def _openai_batch_jsonl_entry_to_vertex_embeddings_rows(
     openai_entry: Mapping[str, object],
+    deployment_drop_params: object,
 ) -> tuple[Mapping[str, object], ...]:
     """
     Transforms a single OpenAI `/v1/embeddings` batch entry into Vertex Gemini Embedding
@@ -815,14 +816,15 @@ def _openai_batch_jsonl_entry_to_vertex_embeddings_rows(
     if not elements:
         raise ValueError("`input` on /v1/embeddings batch requests must not be empty")
 
-    audio_track_extraction: Final = vertex_batch_row_audio_track_extraction_enabled(
-        _JSON_OBJECT.validate_python(openai_request_body)
-    )
+    request_body: Final = _JSON_OBJECT.validate_python(openai_request_body)
+    audio_track_extraction: Final = vertex_batch_row_audio_track_extraction_enabled(request_body)
+    drop_params: Final = row_or_deployment_drop_params(request_body, deployment_drop_params)
     embed_content_requests = tuple(
         transform_openai_input_gemini_embed_content(
             input=element,
             model=openai_request_body.get("model", ""),
             optional_params=openai_request_body,
+            drop_params=drop_params,
             audio_track_extraction=audio_track_extraction,
         )
         for element in elements
@@ -1457,7 +1459,9 @@ def _openai_batch_jsonl_entry_to_vertex_line(
                 status_code=400,
                 message=f"Vertex AI batch embeddings are not supported for Claude models ('{model}')",
             )
-        return _VertexBatchLine(rows=_openai_batch_jsonl_entry_to_vertex_embeddings_rows(openai_entry))
+        return _VertexBatchLine(
+            rows=_openai_batch_jsonl_entry_to_vertex_embeddings_rows(openai_entry, deployment_params.get("drop_params"))
+        )
 
     if not isinstance(entry_body, dict):
         raise TypeError("`body` on batch requests must be a JSON object, but was missing or not an object")

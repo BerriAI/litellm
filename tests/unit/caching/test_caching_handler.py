@@ -2953,6 +2953,37 @@ async def test_a_partial_embedding_cache_hit_sends_each_missed_input_with_its_ow
 
 
 @pytest.mark.asyncio
+async def test_a_cached_embedding_with_no_vector_is_resent_with_its_own_extra_body_item(
+    monkeypatch: pytest.MonkeyPatch, respx_mock: respx.MockRouter
+) -> None:
+    import litellm
+    from litellm.caching.caching import Cache
+
+    monkeypatch.setattr(litellm, "cache", Cache(type="local"))
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    monkeypatch.setattr(litellm, "in_memory_llm_clients_cache", LLMClientCache())
+    route: Final = _gemini_echoes_output_dimensionality(respx_mock)
+    extra_body: Final = {"requests": [{"outputDimensionality": 1}, {"outputDimensionality": 2}]}
+
+    async def embed(input: list[str]) -> litellm.EmbeddingResponse:
+        response: Final = await litellm.aembedding(
+            model="gemini/gemini-embedding-001", input=input, extra_body=extra_body, api_key="k"
+        )
+        await asyncio.gather(*_PENDING_CACHE_WRITES)
+        return response
+
+    await embed(["vectorless"])
+    _rewrite_stored_embeddings(monkeypatch, lambda entry: {**entry, "embedding": None})
+    refetched: Final = await embed(["vectorless", "miss"])
+
+    assert [item["embedding"] for item in refetched.data] == [[1.0], [2.0]]
+    assert [
+        [(r["content"]["parts"][0]["text"], r["outputDimensionality"]) for r in body["requests"]]
+        for body in (json.loads(call.request.content) for call in route.calls)
+    ] == [[("vectorless", 1)], [("vectorless", 1), ("miss", 2)]]
+
+
+@pytest.mark.asyncio
 async def test_a_partial_embedding_cache_hit_leaves_extra_body_whole_for_a_provider_without_per_input_items(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
