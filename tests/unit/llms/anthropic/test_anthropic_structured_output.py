@@ -7,7 +7,7 @@ are properly converted to Anthropic-compatible JSON schemas.
 
 import pytest
 from pydantic import BaseModel, Field
-from typing import List
+from typing import Final, List
 
 
 class TestAnthropicStructuredOutput:
@@ -204,3 +204,33 @@ class TestAnthropicOutputFormatSchemaBudget:
         assert resolved["a"]["type"] == "string"
         assert resolved["b"]["type"] == "string"
         assert "$ref" not in str(resolved)
+
+    def test_ref_keeps_its_own_title_and_description(self):
+        from litellm.llms.anthropic.chat.transformation import AnthropicConfig
+
+        address: Final = {
+            "type": "object",
+            "title": "Address",
+            "description": "A postal address",
+            "properties": {"city": {"type": "string"}},
+            "required": ["city"],
+        }
+        schema: Final = {
+            "type": "object",
+            "$defs": {"Address": address},
+            "properties": {
+                "home": {"$ref": "#/$defs/Address", "title": "Home", "description": "Where the person lives"},
+                "work": {"$ref": "#/$defs/Address", "title": "Work", "description": "Where the person works"},
+            },
+            "required": ["home", "work"],
+        }
+
+        output_format: Final = AnthropicConfig().map_response_format_to_anthropic_output_format(
+            self._response_format(schema)
+        )
+
+        assert output_format is not None
+        resolved: Final = output_format["schema"]["properties"]
+        assert (resolved["home"]["title"], resolved["home"]["description"]) == ("Home", "Where the person lives")
+        assert (resolved["work"]["title"], resolved["work"]["description"]) == ("Work", "Where the person works")
+        assert resolved["home"]["properties"] == address["properties"]
