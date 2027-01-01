@@ -1240,6 +1240,29 @@ class TestPrintTokenCommand:
         assert result.exit_code == 0
         assert json.loads(result.output) == {"Authorization": "Bearer sk-prod-fresh"}
 
+    def test_mcp_headers_prints_the_key_under_the_gateway_header_and_leaves_authorization_to_oauth(
+        self, isolated_home, secret_vault_factory
+    ):
+        key: Final = "stored-login-key"
+        _write_token_file(isolated_home, key=key)
+
+        result = self.runner.invoke(print_token, ["--mcp-headers"], obj={"secret_vault": secret_vault_factory()})
+
+        assert result.exit_code == 0
+        assert json.loads(result.output) == {"x-litellm-api-key": f"Bearer {key}"}
+
+    def test_both_header_flags_together_are_refused_since_each_prints_a_different_header(
+        self, isolated_home, secret_vault_factory
+    ):
+        _write_token_file(isolated_home, key="stored-login-key")
+
+        result = self.runner.invoke(
+            print_token, ["--otel-headers", "--mcp-headers"], obj={"secret_vault": secret_vault_factory()}
+        )
+
+        assert result.exit_code == 2
+        assert "pass only one" in result.output and "stored-login-key" not in result.output
+
     def test_explicit_base_url_mismatch_fails_cleanly(self):
         """When the caller *does* explicitly pass --base-url, a token issued
         for a different server must never be printed. This is the exact

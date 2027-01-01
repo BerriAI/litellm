@@ -93,6 +93,32 @@ class _ModelGroupList(LiteLLMBaseModel):
     data: tuple[_ModelGroup, ...]
 
 
+def get_listing(
+    base_url: str,
+    path: str,
+    what: str,
+    api_key: str,
+    *,
+    get: Callable[..., requests.Response],
+    headers: Mapping[str, str] = MappingProxyType({}),
+) -> requests.Response | PiSyncError:
+    try:
+        resp: Final = get(
+            base_url.rstrip("/") + path,
+            headers={"Authorization": f"Bearer {api_key}", **headers},
+            timeout=10,
+        )
+    except requests.RequestException as e:
+        return PiSyncError(f"Could not list {what} from the proxy: {e}", kind=ListingFailure.UNREACHABLE)
+    if resp.status_code != 200:
+        return PiSyncError(
+            f"The proxy returned HTTP {resp.status_code} for {path}; cannot list {what}.",
+            resp.status_code,
+            ListingFailure.REJECTED if resp.status_code in _REJECTED_STATUSES else ListingFailure.OTHER,
+        )
+    return resp
+
+
 def fetch_model_listing(
     base_url: str,
     api_key: str,
@@ -100,21 +126,9 @@ def fetch_model_listing(
     get: Callable[..., requests.Response] = requests.get,
     headers: Mapping[str, str] = MappingProxyType({}),
 ) -> tuple[ListedModel, ...] | PiSyncError:
-    url: Final = base_url.rstrip("/") + "/v1/models"
-    try:
-        resp: Final = get(
-            url,
-            headers={"Authorization": f"Bearer {api_key}", **headers},
-            timeout=10,
-        )
-    except requests.RequestException as e:
-        return PiSyncError(f"Could not list models from the proxy: {e}", kind=ListingFailure.UNREACHABLE)
-    if resp.status_code != 200:
-        return PiSyncError(
-            f"The proxy returned HTTP {resp.status_code} for /v1/models; cannot list models.",
-            resp.status_code,
-            ListingFailure.REJECTED if resp.status_code in _REJECTED_STATUSES else ListingFailure.OTHER,
-        )
+    resp: Final = get_listing(base_url, "/v1/models", "models", api_key, get=get, headers=headers)
+    if isinstance(resp, PiSyncError):
+        return resp
     try:
         listing: Final = _ModelList.model_validate(resp.json())
     except (ValueError, ValidationError) as e:
