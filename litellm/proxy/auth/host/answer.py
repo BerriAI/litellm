@@ -7,6 +7,7 @@ from collections.abc import Awaitable, Callable
 from typing import TYPE_CHECKING, Final
 
 import litellm
+from litellm.constants import LITELLM_PROXY_MASTER_KEY_ALIAS
 from litellm.models.organization import LiteLLM_OrganizationTable
 from litellm.models.team import LiteLLM_TeamTable
 from litellm.models.user import LiteLLM_UserTable
@@ -21,6 +22,7 @@ from litellm.proxy.auth.host.facts import (
     key_facts,
     user_facts,
 )
+from litellm.proxy.auth.master_key_boot_check import master_key_is_disabled
 from litellm.rust_bridge._rust import RustAuth, RustAuthStep
 from litellm.types.proxy.auth.user_api_key_auth import UserAPIKeyAuth
 
@@ -28,8 +30,19 @@ if TYPE_CHECKING:
     from litellm.proxy.auth.host.python import PythonAuthHost
 
 
+def _is_a_disabled_master_key(row: UserAPIKeyAuth) -> bool:
+    """Whether ``row`` is the cached identity of a master key the proxy now runs without."""
+    from litellm.proxy import proxy_server  # noqa: PLC0415  # proxy_server imports this module
+
+    return (
+        row.api_key == LITELLM_PROXY_MASTER_KEY_ALIAS
+        and proxy_server.master_key is None
+        and master_key_is_disabled(proxy_server.current_general_settings())
+    )
+
+
 def _key_row(call: RustAuth, row: UserAPIKeyAuth | None) -> None:
-    if row is None:
+    if row is None or _is_a_disabled_master_key(row):
         call.key()
     else:
         call.key(key_facts(row), row)

@@ -1,13 +1,17 @@
 import re
+import threading
 from typing import Final, NoReturn, TypeGuard
 
 import pytest
 
-from litellm.proxy._types import LiteLLM_JWTAuth
-from litellm.proxy.auth import core
+from litellm.constants import LITELLM_PROXY_MASTER_KEY_ALIAS
+from litellm.proxy import proxy_server
+from litellm.proxy._types import LiteLLM_JWTAuth, LitellmUserRoles
+from litellm.proxy.auth import core, master_key_boot_check
 from litellm.proxy.auth.host.answer import answer
 from litellm.proxy.auth.host.python import PythonAuthHost
 from litellm.rust_bridge._rust import RustAuth, RustAuthSettings, RustAuthStep
+from litellm.types.proxy.auth.user_api_key_auth import UserAPIKeyAuth
 
 _FIELD_VALUES: Final = {
     "upsert": True,
@@ -78,3 +82,45 @@ async def test_every_step_the_core_parks_on_asks_the_python_host_method_of_its_n
 
     assert asked.value.method == method
     assert callable(getattr(PythonAuthHost, method, None))
+
+
+class _KeyAnswer:
+    """Records what `answer` hands the core for a key read."""
+
+    def __init__(self) -> None:
+        self.answered: tuple[object, ...] | None = None
+
+    def key(self, *row: object) -> None:
+        self.answered = row
+
+
+class _CachingHost:
+    def __init__(self, cached: UserAPIKeyAuth) -> None:
+        self.cached: Final = cached
+
+    async def cached_key(self, hash: str) -> UserAPIKeyAuth:
+        return self.cached
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("master_key_disabled", [False, True], ids=["master-key-set", "master-key-disabled"])
+async def test_a_cached_master_key_identity_is_a_miss_only_while_the_master_key_is_disabled(
+    monkeypatch: pytest.MonkeyPatch, master_key_disabled: bool
+) -> None:
+    monkeypatch.setattr(master_key_boot_check, "_master_key_disabled_at_load", threading.Event())
+    if master_key_disabled:
+        master_key_boot_check.disable_master_key_until_restart()
+    monkeypatch.setattr(proxy_server, "master_key", None if master_key_disabled else "<MASTER_KEY>")
+    master_key_identity: Final = UserAPIKeyAuth(
+        api_key=LITELLM_PROXY_MASTER_KEY_ALIAS, token="master-hash", user_role=LitellmUserRoles.PROXY_ADMIN
+    )
+    recorded: Final = _KeyAnswer()
+
+    await answer(
+        recorded,  # pyright: ignore[reportArgumentType]  # records the key the core is handed
+        RustAuthStep.CachedKey(hash="master-hash"),
+        _CachingHost(master_key_identity),  # pyright: ignore[reportArgumentType]  # serves one cached key
+    )
+
+    assert recorded.answered is not None
+    assert (recorded.answered == ()) is master_key_disabled

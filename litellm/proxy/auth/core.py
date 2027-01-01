@@ -4,6 +4,7 @@ proxy's settings, and the loop that runs a call to its outcome by answering each
 
 from __future__ import annotations
 
+import ssl
 import time
 from collections.abc import Mapping
 from dataclasses import dataclass
@@ -12,6 +13,7 @@ from typing import TYPE_CHECKING, Final
 import litellm
 from litellm.proxy.auth.auth_utils import mark_authentication_failure
 from litellm.proxy.auth.host.answer import answer
+from litellm.proxy.auth.master_key_boot_check import master_key_disabled_at_load, master_key_is_disabled
 from litellm.proxy.auth.route_checks import RouteChecks
 from litellm.rust_bridge._rust import (
     RustAuth,
@@ -119,20 +121,32 @@ def request(
     )
 
 
+_UNPRESENTABLE_MASTER_KEY: Final = ssl.RAND_bytes(32).hex()
+
+
+def core_master_key(master_key: str | None, general_settings: Mapping[str, object]) -> str | None:
+    """The master key the auth core checks credentials against. With ``disable_master_key`` on, a random key no
+    caller holds."""
+    if master_key is None and master_key_is_disabled(general_settings):
+        return _UNPRESENTABLE_MASTER_KEY
+    return master_key
+
+
 def proxy_settings() -> RustAuthSettings:
     """The auth settings as the proxy's globals stand now. A config load or a settings endpoint can change them
     while the proxy serves, so a request builds its own once and passes it to every call it makes."""
     from litellm.proxy import proxy_server  # noqa: PLC0415  # proxy_server imports this module
 
+    general_settings: Final = proxy_server.current_general_settings()
     return RustAuthSettings(
-        proxy_server.current_general_settings(),
+        general_settings,
         proxy_server.litellm_jwtauth,
         HostFacts(
-            master_key=proxy_server.master_key,
+            master_key=core_master_key(proxy_server.master_key, general_settings),
             premium=proxy_server.premium_user,
             has_db=proxy_server.prisma_client is not None,
             db_configured=proxy_server.prisma_client is not None or proxy_server.database_url_configured,
-            ui_login=proxy_server.ui_login_enabled,
+            ui_login=proxy_server.ui_login_enabled and not master_key_disabled_at_load(),
             proxy_budget=litellm.max_budget > 0,
             metrics_require_auth=litellm.require_auth_for_metrics_endpoint is not False,
         ),
