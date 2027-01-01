@@ -632,27 +632,27 @@ def _named_request_fields(params: Mapping[str, object]) -> Mapping[str, object]:
 def _embed_content_config(optional_params: Mapping[str, object], drop_params: bool) -> Mapping[str, object]:
     """The `embedContentConfig` a caller set as named params, over any config it sent in `extra_body`, over a top-level
     config object, so a top-level config only fills fields the other two leave unset. Google reads a config's
-    `outputDimensionality`, `taskType`, and `title` over the request's own, so a named one replaces the config's."""
+    `outputDimensionality`, `taskType`, and `title` over the request's own, so a named one replaces the top-level
+    config's, while an `extra_body` config keeps its own as Google would."""
     named_config: Final = {
         field: optional_params[param]
         for param, field in _EMBED_CONTENT_CONFIG_FIELD_BY_PARAM.items()
         if optional_params.get(param) is not None
     }
-    top_level_config: Final = _spelled_embed_content_config(optional_params)
-    sent_config: Final = {
-        **(
-            {k: v for k, v in top_level_config.items() if k in _KNOWN_EMBED_CONTENT_CONFIG_FIELDS}
-            if drop_params
-            else top_level_config
-        ),
-        **_spelled_embed_content_config(extra_body_fields(optional_params)),
-    }
-    if not named_config and not sent_config:
+    spelled_top_level_config: Final = _spelled_embed_content_config(optional_params)
+    top_level_config: Final = (
+        {k: v for k, v in spelled_top_level_config.items() if k in _KNOWN_EMBED_CONTENT_CONFIG_FIELDS}
+        if drop_params
+        else spelled_top_level_config
+    )
+    extra_body_config: Final = _spelled_embed_content_config(extra_body_fields(optional_params))
+    if not named_config and not top_level_config and not extra_body_config:
         return {}
     return {
         _EMBED_CONTENT_CONFIG_FIELD: {
-            **sent_config,
-            **{k: v for k, v in _named_request_fields(optional_params).items() if k in sent_config},
+            **top_level_config,
+            **{k: v for k, v in _named_request_fields(optional_params).items() if k in top_level_config},
+            **extra_body_config,
             **named_config,
         }
     }

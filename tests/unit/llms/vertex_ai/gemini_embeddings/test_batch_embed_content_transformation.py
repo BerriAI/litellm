@@ -1770,14 +1770,10 @@ class TestEmbedContentConfigParams:
     )
     @pytest.mark.parametrize(
         "config_source",
-        [
-            lambda config: {"embedContentConfig": config},
-            lambda config: {"embed_content_config": config},
-            lambda config: {"extra_body": {"embedContentConfig": config}},
-        ],
-        ids=["top-level-config", "snake-case-top-level-config", "extra-body-config"],
+        [lambda config: {"embedContentConfig": config}, lambda config: {"embed_content_config": config}],
+        ids=["top-level-config", "snake-case-top-level-config"],
     )
-    def test_a_named_param_replaces_the_same_field_in_a_config(
+    def test_a_named_param_replaces_the_same_field_in_a_top_level_config(
         self,
         request_for: Callable[[Mapping[str, object]], Mapping[str, object]],
         named_params: dict[str, object],
@@ -1791,6 +1787,31 @@ class TestEmbedContentConfigParams:
 
         assert request["embedContentConfig"] == {config_field: named_value, "documentOcr": True}
         assert request[config_field] == named_value
+
+    @pytest.mark.parametrize("request_for", _REQUEST_FOR)
+    @pytest.mark.parametrize(
+        ("named_params", "config_field"),
+        [
+            ({"dimensions": 256}, "outputDimensionality"),
+            ({"task_type": "RETRIEVAL_DOCUMENT"}, "taskType"),
+            ({"title": "Deployment title"}, "title"),
+        ],
+    )
+    def test_an_extra_body_config_keeps_its_own_value_over_a_named_param(
+        self,
+        request_for: Callable[[Mapping[str, object]], Mapping[str, object]],
+        named_params: dict[str, object],
+        config_field: str,
+    ) -> None:
+        request: Final = request_for(
+            {
+                **named_params,
+                "embedContentConfig": {config_field: "top-level value"},
+                "extra_body": {"embedContentConfig": {config_field: "client value"}},
+            }
+        )
+
+        assert request["embedContentConfig"] == {config_field: "client value"}
 
     @pytest.mark.parametrize("request_for", _REQUEST_FOR)
     def test_a_named_param_adds_nothing_to_a_config_that_leaves_its_field_unset(
