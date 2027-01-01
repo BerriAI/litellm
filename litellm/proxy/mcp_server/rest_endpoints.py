@@ -89,6 +89,7 @@ if TYPE_CHECKING:
     from litellm.proxy.utils import ProxyLogging
 from litellm.proxy.common_utils.http_parsing_utils import (  # noqa: F401  # legacy module exports
     _safe_get_request_headers,  # pyright: ignore[reportPrivateUsage,reportUnusedImport]  # backwards-compatible package export
+    read_json_route_body,
     safe_get_request_headers,
 )
 from litellm.types.mcp import MCPAuth
@@ -382,6 +383,7 @@ if MCP_AVAILABLE:
             handle_mcp_tool_call,
             handle_mcp_tool_search,
             handle_skill_search,
+            non_object_tool_arguments_error,
         )
         from litellm.proxy.proxy_server import general_settings, proxy_config, proxy_logging_obj
 
@@ -390,6 +392,9 @@ if MCP_AVAILABLE:
                 status_code=403,
                 detail={"error": "forbidden", "message": f"{tool_name} requires mcp_tool_search_enabled on the key"},
             )
+        arguments_error: Final = non_object_tool_arguments_error(data.get("arguments"))
+        if arguments_error is not None:
+            raise arguments_error
         tool_arguments: Final = data.get("arguments") or _NO_TOOL_ARGUMENTS
         if tool_name == AGENT_SEARCH_TOOL_NAME:
             return await handle_agent_search(
@@ -1303,10 +1308,12 @@ if MCP_AVAILABLE:
                         return (), classify_list_exception(e)
                     return tools_result, ServerListOk(tool_count=len(tools_result))
 
+                from litellm.proxy.mcp_server.artifact_tools import is_hidden_builtin_artifacts
+
                 registered_servers: Final = tuple(
                     server
                     for server in map(global_mcp_server_manager.get_mcp_server_by_id, allowed_server_ids)
-                    if server is not None
+                    if server is not None and not is_hidden_builtin_artifacts(server)
                 )
                 resolutions: Final = await resolve_effective_servers(
                     registered_servers, user_api_key_dict, preflight_token=False
@@ -1379,6 +1386,8 @@ if MCP_AVAILABLE:
         logging_obj: "LiteLLMLoggingObj | None",
         guardrail_auth: UserAPIKeyAuth,
     ) -> "tuple[CallToolResult | InputRequiredResult, datetime]":
+        from litellm.proxy.mcp_server.tool_search import non_object_tool_arguments_error
+
         (
             mcp_auth_header,
             mcp_server_auth_headers,
@@ -1408,6 +1417,9 @@ if MCP_AVAILABLE:
             if target_server is not None and target_server.auth_type in _CLIENT_FORWARDED_TOKEN_AUTH_TYPES
             else None
         )
+        arguments_error: Final = non_object_tool_arguments_error(tool_arguments)
+        if arguments_error is not None:
+            raise arguments_error
         tool_start_time: Final = datetime.now()
         executed: Final = await execute_mcp_tool(
             name=tool_name,
@@ -1486,9 +1498,10 @@ if MCP_AVAILABLE:
         )
 
         reject_disallowed_mcp_client(request.headers, user_api_key_dict)
+        raw_body: Final = await read_json_route_body(request)
         try:
             user_api_key_dict = await acting_user_auth(user_api_key_dict)
-            body: Final = await request.json()
+            body: Final = json.loads(raw_body)
 
             tool_name: Final[str | None] = body.get("name")
             decoded_body: Final = _DECODED_JSON.validate_python(body)

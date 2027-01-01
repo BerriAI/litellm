@@ -1319,12 +1319,17 @@ class Cache:
                             kwargs["ttl"] = v
 
                 ttl: Final = response_cache_policy_ttl(kwargs)
-                cached_data: Final = {
+                entry: Final = {
                     "timestamp": time.time(),
                     **_stored_response_fields(result),
                     **self._prompt_follows_cache_key(cache_key, kwargs),
                     **({"response_cache_ttl": ttl} if ttl is not None and not self._is_semantic_cache() else {}),
                 }
+                cached_data: Final = (
+                    {name: value for name, value in entry.items() if name != CACHE_ENTRY_STREAM_LOGPROBS_KEY}
+                    if self._stream_logprobs_pass_memory_limit(entry)
+                    else entry
+                )
                 if ttl is not None:
                     if self.type == LiteLLMCacheType.LOCAL:
                         return cache_key, cached_data, {**kwargs, "ttl": ttl, "replace_ttl": True}
@@ -1336,6 +1341,13 @@ class Cache:
                 raise Exception("cache key is None")
         except Exception as e:
             raise e
+
+    def _stream_logprobs_pass_memory_limit(self, entry: Mapping[str, object]) -> bool:
+        return (
+            CACHE_ENTRY_STREAM_LOGPROBS_KEY in entry
+            and isinstance(self.cache, InMemoryCache)
+            and not self.cache.check_value_size(entry)
+        )
 
     def _request_ttl_replaces_live_expiry(
         self, write_kwargs: Mapping[str, object], cache_controls: Mapping[str, object] | None

@@ -63,7 +63,7 @@ The routes are listed in the order `cost_route` checks them.
 | Route | Call types | Priced by |
 | --- | --- | --- |
 | `A2ARoute` | `send_message`, `asend_message` | `tools/a2a.py` |
-| `McpRoute` | `call_mcp_tool` | `tools/mcp.py` |
+| `McpRoute` | `call_mcp_tool`, `list_mcp_tools` | `tools/mcp.py` |
 | `SearchRoute` | `search`, `asearch` | `search/calculator.py` |
 | `RerankRoute` | `rerank`, `arerank` | `rerank/route.py` |
 | `SpeechRoute` | `speech`, `aspeech` | `speech/route.py` |

@@ -1692,8 +1692,6 @@ def test_tool_search_usage_tracking():
     assert usage.server_tool_use.tool_search_requests == 2
 
 
-
-
 def test_defer_loading_preserved_in_transformation():
     """Test that defer_loading parameter is preserved when transforming tools"""
     config = AnthropicConfig()
@@ -2441,6 +2439,187 @@ def test_anthropic_chat_drops_only_a_non_object_output_format_and_only_under_dro
     assert result.get("output_format") == (output_format if forwarded else None)
 
 
+_WEATHER_TOOL: Final = {
+    "type": "function",
+    "function": {"name": "get_weather", "parameters": {"type": "object", "properties": {}}},
+}
+_NAMED_WEATHER_TOOL: Final = {"type": "function", "function": {"name": "get_weather"}}
+_REJECTED_WITH_THINKING: Final = ("temperature", "top_p", "top_k", "tool_choice")
+_SENT_WITH_THINKING: Final = (*_REJECTED_WITH_THINKING, "thinking")
+_MANUAL_THINKING: Final = {"type": "enabled", "budget_tokens": 1024}
+
+
+def _anthropic_chat_request_fields(
+    model: str, openai_params: dict[str, object], drop_params: bool, fields: Sequence[str]
+) -> dict[str, object]:
+    config: Final = AnthropicConfig()
+    request: Final = config.transform_request(
+        model=model,
+        messages=[{"role": "user", "content": "Hello"}],
+        optional_params={
+            **config.map_openai_params(
+                non_default_params={key: value for key, value in openai_params.items() if key != "top_k"},
+                optional_params={},
+                model=model,
+                drop_params=drop_params,
+            ),
+            **{key: value for key, value in openai_params.items() if key == "top_k"},
+        },
+        litellm_params={"drop_params": drop_params},
+        headers={},
+    )
+    return {field: request[field] for field in fields if field in request}
+
+
+@pytest.mark.parametrize(
+    ("model", "thinking_params", "rejected_params", "sent"),
+    [
+        pytest.param(
+            "claude-haiku-4-5",
+            {"reasoning_effort": "low"},
+            {"temperature": 0.2},
+            {"thinking": _MANUAL_THINKING},
+            id="temperature",
+        ),
+        pytest.param(
+            "claude-haiku-4-5", {"reasoning_effort": "low"}, {"top_p": 0.5}, {"thinking": _MANUAL_THINKING}, id="top_p"
+        ),
+        pytest.param(
+            "claude-haiku-4-5", {"reasoning_effort": "low"}, {"top_k": 5}, {"thinking": _MANUAL_THINKING}, id="top_k"
+        ),
+        pytest.param(
+            "claude-haiku-4-5",
+            {"reasoning_effort": "low"},
+            {"tools": [_WEATHER_TOOL], "tool_choice": "required"},
+            {"tool_choice": {"type": "auto"}, "thinking": _MANUAL_THINKING},
+            id="required_tool_choice",
+        ),
+        pytest.param(
+            "claude-haiku-4-5",
+            {"thinking": _MANUAL_THINKING},
+            {"tools": [_WEATHER_TOOL], "tool_choice": _NAMED_WEATHER_TOOL, "parallel_tool_calls": False},
+            {"tool_choice": {"type": "auto", "disable_parallel_tool_use": True}, "thinking": _MANUAL_THINKING},
+            id="named_tool_choice_keeps_parallel_flag",
+        ),
+        pytest.param(
+            "claude-sonnet-4-6",
+            {"reasoning_effort": "low"},
+            {"temperature": 0.2, "top_p": 0.5, "top_k": 5, "tools": [_WEATHER_TOOL], "tool_choice": "required"},
+            {"tool_choice": {"type": "any"}, "thinking": {"type": "adaptive", "display": "summarized"}},
+            id="adaptive_thinking_keeps_forced_tool_choice",
+        ),
+        pytest.param(
+            "claude-haiku-4-5",
+            {"reasoning_effort": "low"},
+            {"temperature": 1, "top_p": 0.95, "tools": [_WEATHER_TOOL], "tool_choice": "auto"},
+            {"temperature": 1, "top_p": 0.95, "tool_choice": {"type": "auto"}, "thinking": _MANUAL_THINKING},
+            id="accepted_values_kept",
+        ),
+        pytest.param(
+            "claude-haiku-4-5",
+            {},
+            {"temperature": 0.2, "top_p": 0.5, "top_k": 5, "tools": [_WEATHER_TOOL], "tool_choice": "required"},
+            {"temperature": 0.2, "top_p": 0.5, "top_k": 5, "tool_choice": {"type": "any"}},
+            id="kept_without_thinking",
+        ),
+    ],
+)
+def test_anthropic_chat_drop_params_drops_the_params_anthropic_rejects_with_thinking(
+    model: str,
+    thinking_params: dict[str, object],
+    rejected_params: dict[str, object],
+    sent: dict[str, object],
+    monkeypatch: pytest.MonkeyPatch,
+):
+    monkeypatch.setattr(litellm, "drop_params", False)
+
+    assert (
+        _anthropic_chat_request_fields(
+            model, {**thinking_params, **rejected_params}, drop_params=True, fields=_SENT_WITH_THINKING
+        )
+        == sent
+    )
+
+
+_EXTRA_BODY_THINKING_REQUEST: Final = {
+    "max_tokens": 2048,
+    "temperature": 0.2,
+    "top_k": 5,
+    "tool_choice": {"type": "any"},
+}
+
+
+@pytest.mark.parametrize(
+    ("request_body", "extra_body", "drop_params", "sent"),
+    [
+        pytest.param(
+            {"thinking": _MANUAL_THINKING, "max_tokens": 2048},
+            {"temperature": 0.2, "top_k": 5, "tool_choice": {"type": "any"}, "metadata": {"user_id": "u1"}},
+            True,
+            {
+                "thinking": _MANUAL_THINKING,
+                "max_tokens": 2048,
+                "tool_choice": {"type": "auto"},
+                "metadata": {"user_id": "u1"},
+            },
+            id="rejected_params_in_extra_body",
+        ),
+        pytest.param(
+            _EXTRA_BODY_THINKING_REQUEST,
+            {"thinking": _MANUAL_THINKING},
+            True,
+            {"max_tokens": 2048, "tool_choice": {"type": "auto"}, "thinking": _MANUAL_THINKING},
+            id="thinking_in_extra_body",
+        ),
+        pytest.param(
+            _EXTRA_BODY_THINKING_REQUEST,
+            {"thinking": _MANUAL_THINKING},
+            False,
+            {**_EXTRA_BODY_THINKING_REQUEST, "thinking": _MANUAL_THINKING},
+            id="without_drop_params",
+        ),
+    ],
+)
+def test_anthropic_chat_extra_body_cannot_add_the_params_anthropic_rejects_with_thinking(
+    request_body: dict[str, object],
+    extra_body: dict[str, object],
+    drop_params: bool,
+    sent: dict[str, object],
+    monkeypatch: pytest.MonkeyPatch,
+):
+    monkeypatch.setattr(litellm, "drop_params", False)
+
+    assert (
+        AnthropicConfig().merge_extra_body(
+            extra_body=extra_body,
+            request=request_body,
+            model="claude-haiku-4-5",
+            litellm_params={"drop_params": drop_params},
+        )
+        == sent
+    )
+
+
+def test_anthropic_chat_forwards_the_params_anthropic_rejects_with_thinking_without_drop_params(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    monkeypatch.setattr(litellm, "drop_params", False)
+
+    assert _anthropic_chat_request_fields(
+        "claude-haiku-4-5",
+        {
+            "reasoning_effort": "low",
+            "temperature": 0.2,
+            "top_p": 0.5,
+            "top_k": 5,
+            "tools": [_WEATHER_TOOL],
+            "tool_choice": "required",
+        },
+        drop_params=False,
+        fields=_REJECTED_WITH_THINKING,
+    ) == {"temperature": 0.2, "top_p": 0.5, "top_k": 5, "tool_choice": {"type": "any"}}
+
+
 @pytest.mark.parametrize(
     ("output_config", "sent"),
     [
@@ -2630,7 +2809,12 @@ def test_anthropic_chat_request_drop_params_on_a_registered_model_name_prefers_t
     monkeypatch.setitem(
         litellm.model_cost,
         "claude-house-opus",
-        {"input_cost_per_token": 1e-06, "output_cost_per_token": 2e-06, "litellm_provider": "anthropic", "mode": "chat"},
+        {
+            "input_cost_per_token": 1e-06,
+            "output_cost_per_token": 2e-06,
+            "litellm_provider": "anthropic",
+            "mode": "chat",
+        },
     )
 
     result: Final = AnthropicConfig().transform_request(
@@ -2752,6 +2936,7 @@ _PRICES_ONLY_ROW: Final = {
     "litellm_provider": "anthropic",
     "mode": "chat",
 }
+_EFFORT_TEST_FORMAT: Final = {"type": "json_schema", "schema": {"type": "object", "properties": {}}}
 
 
 @pytest.mark.parametrize(
@@ -2787,6 +2972,76 @@ def test_anthropic_chat_request_keeps_an_effort_level_the_name_supports_over_a_n
     )
 
     assert result.get("output_config") == {"effort": "xhigh"}
+
+
+@pytest.mark.parametrize(
+    ("model", "litellm_params"),
+    [
+        pytest.param("deepseek-chat", {"drop_params": True}, id="name_listed_for_another_provider"),
+        pytest.param("glm-latest", {"drop_params": True}, id="alias_listed_for_another_provider"),
+        pytest.param("kimi-latest", {"drop_params": True}, id="second_alias_listed_for_another_provider"),
+        pytest.param(
+            "house-alias", {"drop_params": True, "base_model": "deepseek-chat"}, id="base_model_listed_elsewhere"
+        ),
+        pytest.param(
+            "house-alias",
+            {"drop_params": True, "base_model": "kimi-latest"},
+            id="base_model_is_an_alias_listed_elsewhere",
+        ),
+        pytest.param(
+            "house-alias", {"drop_params": True, "base_model": "zai.glm-5"}, id="base_model_listed_for_bedrock"
+        ),
+    ],
+)
+@pytest.mark.parametrize(
+    ("output_config", "expected"),
+    [
+        pytest.param({"effort": "low"}, {"effort": "low"}, id="accepted_level_is_sent"),
+        pytest.param(
+            {"effort": "low", "format": _EFFORT_TEST_FORMAT},
+            {"effort": "low", "format": _EFFORT_TEST_FORMAT},
+            id="accepted_level_is_sent_with_format",
+        ),
+        pytest.param({"effort": "xhigh"}, None, id="rejected_level_is_dropped"),
+        pytest.param(
+            {"effort": "xhigh", "format": _EFFORT_TEST_FORMAT},
+            {"format": _EFFORT_TEST_FORMAT},
+            id="rejected_level_is_dropped_keeping_format",
+        ),
+    ],
+)
+def test_anthropic_chat_request_drop_params_keeps_an_accepted_effort_on_a_name_listed_for_another_provider(
+    model: str,
+    litellm_params: dict[str, object],
+    output_config: dict[str, object],
+    expected: dict[str, object] | None,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(litellm, "drop_params", False)
+    result: Final = AnthropicConfig().transform_request(
+        model=model,
+        messages=[{"role": "user", "content": "Hello"}],
+        optional_params={"output_config": output_config},
+        litellm_params=litellm_params,
+        headers={},
+    )
+
+    assert result.get("output_config") == expected
+
+
+def test_anthropic_chat_request_global_drop_params_still_drops_effort_on_a_name_listed_for_another_provider(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(litellm, "drop_params", True)
+    result: Final = AnthropicConfig().transform_request(
+        model="deepseek-chat",
+        messages=[{"role": "user", "content": "Hello"}],
+        optional_params={"output_config": {"effort": "low"}},
+        litellm_params={"drop_params": True},
+        headers={},
+    )
+
+    assert "output_config" not in result
 
 
 @pytest.mark.parametrize(
@@ -2891,9 +3146,7 @@ def test_anthropic_chat_request_drop_params_keeps_an_effort_the_deployment_model
     "litellm_params",
     [
         pytest.param({"model_info": {"supports_xhigh_reasoning_effort": False}}, id="no_drop_params"),
-        pytest.param(
-            {"drop_params": True, "model_info": {"supports_xhigh_reasoning_effort": False}}, id="drop_params"
-        ),
+        pytest.param({"drop_params": True, "model_info": {"supports_xhigh_reasoning_effort": False}}, id="drop_params"),
     ],
 )
 def test_anthropic_chat_request_on_a_shipped_name_keeps_a_level_its_call_model_info_disables(

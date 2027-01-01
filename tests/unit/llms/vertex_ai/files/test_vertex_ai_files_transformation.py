@@ -1190,7 +1190,9 @@ class TestVertexBatchCustomIdLabels:
                         "labels": {key: row["request"].get("labels", {}).get(key) for key in label_keys},
                     },
                     "response": {
-                        "candidates": [{"content": {"parts": [{"text": "ok"}], "role": "model"}, "finishReason": "STOP"}],
+                        "candidates": [
+                            {"content": {"parts": [{"text": "ok"}], "role": "model"}, "finishReason": "STOP"}
+                        ],
                         "modelVersion": "gemini-2.5-flash",
                         "usageMetadata": {"promptTokenCount": 5, "candidatesTokenCount": 1, "totalTokenCount": 6},
                     },
@@ -2654,6 +2656,30 @@ class TestVertexClaudeBatch:
         assert row["request"]["messages"] == [{"role": "user", "content": [{"type": "text", "text": "hi"}]}]
         assert row["request"]["top_k"] == 3
 
+    @pytest.mark.parametrize(
+        "body",
+        [
+            {"thinking": {"type": "enabled", "budget_tokens": 1024}, "temperature": 0.2, "top_k": 5},
+            {"thinking": {"type": "enabled", "budget_tokens": 1024}, "extra_body": {"temperature": 0.2, "top_k": 5}},
+            {"extra_body": {"thinking": {"type": "enabled", "budget_tokens": 1024}}, "temperature": 0.2, "top_k": 5},
+        ],
+        ids=["normal_fields", "rejected_in_extra_body", "thinking_in_extra_body"],
+    )
+    def test_claude_row_drops_the_params_claude_rejects_with_thinking_under_drop_params(
+        self, config: VertexAIFilesConfig, body: Mapping[str, object]
+    ) -> None:
+        entry: Final = _claude_chat_entry("r1", "hi", max_tokens=2048, **body)
+
+        (row,) = _uploaded_rows(
+            config, {**CLAUDE_DEPLOYMENT, "model": "vertex_ai/claude-haiku-4-5", "drop_params": True}, [entry]
+        )
+
+        assert {key: row["request"].get(key) for key in ("thinking", "temperature", "top_k")} == {
+            "thinking": {"type": "enabled", "budget_tokens": 1024},
+            "temperature": None,
+            "top_k": None,
+        }
+
     def test_claude_row_merges_extra_body_into_the_request(self, config):
         (row,) = _uploaded_rows(
             config, CLAUDE_DEPLOYMENT, [_claude_chat_entry("r1", "hi", max_tokens=10, extra_body={"top_k": 3})]
@@ -3111,6 +3137,21 @@ def test_a_json_schema_row_keeps_its_whole_generation_config() -> None:
         "response_mime_type": "application/json",
         "response_json_schema": dict(_ANSWER_SCHEMA),
     }
+
+
+def test_a_json_schema_row_gets_no_branch_copy_its_sibling_rows_would_inherit_as_nulls() -> None:
+    item: Final = {
+        "type": ["object", "null"],
+        "anyOf": [{"properties": {"name": {"enum": ["People"]}}}, {"properties": {"name": {"enum": ["Email"]}}}],
+        "required": ["name"],
+    }
+    schema: Final = {"type": "object", "properties": {"item": item}, "required": ["item"]}
+    knobs: Final = {"response_format": {"type": "json_schema", "json_schema": {"name": "pick", "schema": schema}}}
+
+    (row,) = _wrap_entries([_chat_entry("gemini-2.5-flash", knobs)])
+    config: Final = TypeAdapter(dict[str, object]).validate_python(_request_of(row)["generation_config"])
+
+    assert config["response_json_schema"] == schema
 
 
 def test_a_responses_row_with_a_json_schema_uses_the_same_column_as_a_chat_row() -> None:
@@ -3813,7 +3854,11 @@ def _claude_function_result_image_entry(url: str) -> dict[str, object]:
 
 def _claude_responses_image_entry() -> dict[str, object]:
     image: Final = {"type": "input_image", "image_url": _CLAUDE_MEDIA_URL}
-    body: Final = {"model": "claude-sonnet-4-6", "max_output_tokens": 5, "input": [{"role": "user", "content": [image]}]}
+    body: Final = {
+        "model": "claude-sonnet-4-6",
+        "max_output_tokens": 5,
+        "input": [{"role": "user", "content": [image]}],
+    }
     return _responses_entry(body, custom_id="r2")
 
 

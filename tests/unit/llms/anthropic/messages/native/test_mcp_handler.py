@@ -1,4 +1,6 @@
+from collections.abc import Callable, Sequence
 from importlib import import_module
+from itertools import chain
 from typing import Final
 from unittest.mock import AsyncMock, patch
 
@@ -18,6 +20,7 @@ from litellm.llms.anthropic.messages.native.mcp_handler import (
     _build_tool_result_message,
     _extract_tool_use_blocks,
 )
+from tests.test_litellm_rust.support.recording_server import ResponseSpec, recording_service
 
 MCP_REFERENCE = {
     "type": "mcp",
@@ -149,6 +152,16 @@ def test_build_tool_result_message_uses_anthropic_tool_result_blocks():
     assert message["content"] == [{"type": "tool_result", "tool_use_id": "toolu_1", "content": "9 sections"}]
 
 
+def test_build_tool_result_message_tells_the_model_a_failed_call_failed():
+    message: Final = _build_tool_result_message(
+        [{"tool_call_id": "toolu_1", "result": "Tool call failed: disk full", "name": "save", "is_error": True}]
+    )
+
+    assert message["content"] == [
+        {"type": "tool_result", "tool_use_id": "toolu_1", "content": "Tool call failed: disk full", "is_error": True}
+    ]
+
+
 def test_build_tool_result_message_survives_the_chat_completions_bridge():
     """
     Regression test (LIT-8474): a non-Anthropic model behind /v1/messages must see
@@ -204,7 +217,7 @@ async def test_anthropic_messages_with_mcp_forwards_the_callers_mcp_credentials(
         guardrail_context={"metadata": {"guardrails": ("block-all",)}},
     )
 
-    process = AsyncMock(return_value=([], {}))
+    process = AsyncMock(return_value=([], {"t": "deepwiki"}))
     execute = AsyncMock(return_value=[{"tool_call_id": "toolu_1", "result": "ok", "name": "t"}])
     responses = [
         {"stop_reason": "tool_use", "content": [{"type": "tool_use", "id": "toolu_1", "name": "t", "input": {}}]},
@@ -353,7 +366,7 @@ async def test_anthropic_messages_with_mcp_stops_when_every_tool_call_is_skipped
         patch.object(
             import_module("litellm.responses.mcp.litellm_proxy_mcp_handler").LiteLLM_Proxy_MCP_Handler,
             "process_mcp_tools_without_openai_transform",
-            new=AsyncMock(return_value=([], {})),
+            new=AsyncMock(return_value=([], {"gone": "deepwiki"})),
         ),
         patch.object(
             import_module("litellm.responses.mcp.litellm_proxy_mcp_handler").LiteLLM_Proxy_MCP_Handler,
@@ -407,7 +420,7 @@ async def test_anthropic_messages_with_mcp_classifies_only_the_response_the_clie
         patch.object(
             import_module("litellm.responses.mcp.litellm_proxy_mcp_handler").LiteLLM_Proxy_MCP_Handler,
             "process_mcp_tools_without_openai_transform",
-            new=AsyncMock(return_value=([], {})),
+            new=AsyncMock(return_value=([], {"t": "deepwiki"})),
         ),
         patch.object(
             import_module("litellm.responses.mcp.litellm_proxy_mcp_handler").LiteLLM_Proxy_MCP_Handler,
@@ -482,3 +495,443 @@ async def test_anthropic_messages_with_mcp_loads_a_filtered_routes_beta_map_off_
 @pytest.mark.asyncio
 async def test_anthropic_messages_with_mcp_never_loads_the_beta_map_for_first_party_anthropic():
     assert await _mcp_safeguards_turn_recording_beta_map_loads("anthropic", "claude-sonnet-4-6") == ()
+
+
+READ_TOOL: Final = {
+    "name": "Read",
+    "description": "Read a local file",
+    "input_schema": {"type": "object", "properties": {"file_path": {"type": "string"}}},
+}
+GATEWAY_ADD_CALL: Final = {"type": "tool_use", "id": "toolu_add", "name": "add", "input": {"a": 2, "b": 3}}
+GATEWAY_ADD_MORE_CALL: Final = {"type": "tool_use", "id": "toolu_add_more", "name": "add", "input": {"a": 4, "b": 5}}
+CLIENT_READ_CALL: Final = {"type": "tool_use", "id": "toolu_read", "name": "Read", "input": {"file_path": "/etc/hostname"}}
+SURFACED_ADD_CALL: Final = {
+    "type": "mcp_tool_use",
+    "id": "litellm_mcp_0_toolu_add",
+    "name": "add",
+    "server_name": "math",
+    "input": {"a": 2, "b": 3},
+}
+SURFACED_ADD_RESULT: Final = {
+    "type": "mcp_tool_result",
+    "tool_use_id": "litellm_mcp_0_toolu_add",
+    "is_error": False,
+    "content": [{"type": "text", "text": "5"}],
+}
+SURFACED_ADD_CALL_FROM_AN_EARLIER_ROUND: Final = {**SURFACED_ADD_CALL, "id": "litellm_mcp_1_toolu_add"}
+SURFACED_ADD_RESULT_FROM_AN_EARLIER_ROUND: Final = {**SURFACED_ADD_RESULT, "tool_use_id": "litellm_mcp_1_toolu_add"}
+CLIENT_READ_RESULT: Final = {"type": "tool_result", "tool_use_id": "toolu_read", "content": "laptop"}
+ADD_RAN: Final = {"tool_call_id": "toolu_add", "result": "5", "name": "add"}
+ADD_MORE_RAN: Final = {"tool_call_id": "toolu_add_more", "result": "9", "name": "add"}
+ADD_FAILED: Final = {"tool_call_id": "toolu_add", "result": "Tool call failed: overflow", "name": "add", "is_error": True}
+END_TURN: Final = {"stop_reason": "end_turn", "content": [{"type": "text", "text": "5"}]}
+END_TURN_MESSAGE: Final = {
+    **END_TURN,
+    "id": "msg_replayed",
+    "type": "message",
+    "role": "assistant",
+    "model": "claude-haiku-5-5",
+    "stop_sequence": None,
+    "usage": {"input_tokens": 1, "output_tokens": 1},
+}
+
+
+async def _run_gateway_turn(
+    tools: list[dict[str, object]],  # mutable-ok: mirrors the request body's tools list
+    served_map: dict[str, str],  # mutable-ok: mirrors process_mcp_tools_without_openai_transform's return
+    *turns: dict[str, object],  # mutable-ok: raw provider response bodies, in the order the provider returns them
+    messages: tuple[dict[str, object], ...] = ({"role": "user", "content": "read /etc/hostname"},),
+    stream: bool = False,
+    executed: tuple[dict[str, object], ...] = (ADD_RAN,),
+) -> tuple[object, AsyncMock, AsyncMock]:
+    from mcp.types import Tool
+
+    from litellm.llms.anthropic.messages.native import mcp_handler
+    from litellm.responses.mcp.request_context import MCPRequestContext
+
+    served: Final = [Tool(name=name, description="Add two integers", inputSchema={"type": "object"}) for name in served_map]
+    execute: Final = AsyncMock(return_value=list(executed))
+    backend: Final = AsyncMock(side_effect=[*turns, END_TURN])
+
+    with (
+        patch.object(MCPRequestContext, "resolve", return_value=MCPRequestContext(user_api_key_auth="auth")),
+        patch.object(
+            import_module("litellm.responses.mcp.litellm_proxy_mcp_handler").LiteLLM_Proxy_MCP_Handler,
+            "process_mcp_tools_without_openai_transform",
+            new=AsyncMock(return_value=(served, served_map)),
+        ),
+        patch.object(
+            import_module("litellm.responses.mcp.litellm_proxy_mcp_handler").LiteLLM_Proxy_MCP_Handler,
+            "execute_tool_calls",
+            new=execute,
+        ),
+        patch("litellm.anthropic_messages", new=backend),
+    ):
+        result: Final = await mcp_handler.anthropic_messages_with_mcp(
+            max_tokens=100,
+            messages=list(messages),
+            model="claude-haiku-5-5",
+            tools=tools,
+            stream=stream,
+        )
+    return result, execute, backend
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("served_map", [{"add": "math"}, {}], ids=["gateway-serves-add", "gateway-serves-nothing"])
+async def test_anthropic_messages_with_mcp_hands_a_client_tool_use_back_untouched(
+    served_map: dict[str, str],  # mutable-ok: mirrors process_mcp_tools_without_openai_transform's return
+) -> None:
+    turn: Final = {"stop_reason": "tool_use", "content": [CLIENT_READ_CALL]}
+
+    result, execute, backend = await _run_gateway_turn([MCP_REFERENCE, READ_TOOL], served_map, turn)
+
+    assert not execute.called, "A tool the client declared has no MCP server, so the gateway must not run it"
+    assert backend.await_count == 1
+    assert result == turn
+
+
+@pytest.mark.asyncio
+async def test_anthropic_messages_with_mcp_runs_its_own_call_in_a_mixed_turn_and_shows_it_to_the_client() -> None:
+    text: Final = {"type": "text", "text": "Adding and reading."}
+    turn: Final = {"stop_reason": "tool_use", "content": [text, CLIENT_READ_CALL, GATEWAY_ADD_CALL]}
+
+    result, execute, backend = await _run_gateway_turn([MCP_REFERENCE, READ_TOOL], {"add": "math"}, turn)
+
+    assert [call["name"] for call in execute.call_args.kwargs["tool_calls"]] == ["add"]
+    assert backend.await_count == 1, "The turn still waits on the client's Read, so the model is not called again"
+    assert result["content"] == [text, CLIENT_READ_CALL, SURFACED_ADD_CALL, SURFACED_ADD_RESULT]
+    assert result["stop_reason"] == "tool_use"
+
+
+@pytest.mark.asyncio
+async def test_anthropic_messages_with_mcp_shows_the_client_a_failed_call_it_ran_as_an_error() -> None:
+    turn: Final = {"stop_reason": "tool_use", "content": [CLIENT_READ_CALL, GATEWAY_ADD_CALL]}
+
+    result, _, _ = await _run_gateway_turn(
+        [MCP_REFERENCE, READ_TOOL], {"add": "math"}, turn, executed=(ADD_FAILED,)
+    )
+
+    assert result["content"][-1] == {
+        **SURFACED_ADD_RESULT,
+        "is_error": True,
+        "content": [{"type": "text", "text": "Tool call failed: overflow"}],
+    }
+
+
+@pytest.mark.asyncio
+async def test_anthropic_messages_with_mcp_shows_the_client_the_calls_it_ran_before_handing_a_turn_back() -> None:
+    gateway_turn: Final = {"stop_reason": "tool_use", "content": [GATEWAY_ADD_CALL]}
+    client_turn: Final = {"stop_reason": "tool_use", "content": [CLIENT_READ_CALL]}
+
+    result, execute, backend = await _run_gateway_turn(
+        [MCP_REFERENCE, READ_TOOL], {"add": "math"}, gateway_turn, client_turn
+    )
+
+    assert execute.await_count == 1
+    assert backend.await_count == 2
+    assert result["content"] == [
+        SURFACED_ADD_CALL_FROM_AN_EARLIER_ROUND,
+        SURFACED_ADD_RESULT_FROM_AN_EARLIER_ROUND,
+        CLIENT_READ_CALL,
+    ]
+
+
+async def _history_the_model_gets(
+    tools: list[dict[str, object]],  # mutable-ok: mirrors the request body's tools list
+    history: tuple[dict[str, object], ...],
+) -> object:
+    from mcp.types import Tool
+
+    from litellm.responses.mcp.request_context import MCPRequestContext
+
+    served: Final = [Tool(name="add", description="Add two integers", inputSchema={"type": "object"})]
+    with (
+        recording_service() as upstream,
+        patch.object(MCPRequestContext, "resolve", return_value=MCPRequestContext(user_api_key_auth="auth")),
+        patch.object(
+            import_module("litellm.responses.mcp.litellm_proxy_mcp_handler").LiteLLM_Proxy_MCP_Handler,
+            "process_mcp_tools_without_openai_transform",
+            new=AsyncMock(return_value=(served, {"add": "math"})),
+        ),
+    ):
+        upstream.enqueue(ResponseSpec(body=END_TURN_MESSAGE))
+        await litellm.anthropic.messages.acreate(
+            max_tokens=100,
+            messages=list(history),
+            model="anthropic/claude-haiku-5-5",
+            api_base=upstream.base_url,
+            api_key="test-api-key",
+            tools=tools,
+        )
+    sent: Final = upstream.requests[-1].body
+    assert isinstance(sent, dict)
+    return sent["messages"]
+
+
+def _result_for_the_model(tool_use_id: str, text: str) -> dict[str, object]:
+    return {"type": "tool_result", "tool_use_id": tool_use_id, "content": [{"type": "text", "text": text}], "is_error": False}
+
+
+def _as_returned(content: Sequence[dict[str, object]]) -> list[dict[str, object]]:
+    return list(content)
+
+
+def _with_its_result(
+    block: dict[str, object], results: dict[object, dict[str, object]]
+) -> tuple[dict[str, object], ...]:
+    return (block, results[block["id"]]) if block["type"] == "mcp_tool_use" else (block,)
+
+
+def _as_claude_code_stores_it(content: Sequence[dict[str, object]]) -> list[dict[str, object]]:
+    results: Final = {block["tool_use_id"]: block for block in content if block["type"] == "mcp_tool_result"}
+    return list(
+        chain.from_iterable(
+            _with_its_result(block, results) for block in content if block["type"] != "mcp_tool_result"
+        )
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "tools",
+    [[MCP_REFERENCE, READ_TOOL], [READ_TOOL]],
+    ids=["model-with-the-mcp-server", "model-without-the-mcp-server"],
+)
+@pytest.mark.parametrize(
+    "stored", [_as_returned, _as_claude_code_stores_it], ids=["kept-as-returned", "reordered-by-claude-code"]
+)
+@pytest.mark.parametrize(
+    ("turns", "executed", "turns_the_model_gets"),
+    [
+        pytest.param(
+            (
+                {"stop_reason": "tool_use", "content": [GATEWAY_ADD_CALL]},
+                {"stop_reason": "tool_use", "content": [CLIENT_READ_CALL]},
+            ),
+            (ADD_RAN,),
+            (
+                {"role": "assistant", "content": [GATEWAY_ADD_CALL]},
+                {"role": "user", "content": [_result_for_the_model("toolu_add", "5")]},
+                {"role": "assistant", "content": [CLIENT_READ_CALL]},
+                {"role": "user", "content": [CLIENT_READ_RESULT]},
+            ),
+            id="call-from-an-earlier-round",
+        ),
+        pytest.param(
+            (
+                {"stop_reason": "tool_use", "content": [GATEWAY_ADD_CALL, GATEWAY_ADD_MORE_CALL]},
+                {"stop_reason": "tool_use", "content": [CLIENT_READ_CALL]},
+            ),
+            (ADD_RAN, ADD_MORE_RAN),
+            (
+                {"role": "assistant", "content": [GATEWAY_ADD_CALL, GATEWAY_ADD_MORE_CALL]},
+                {
+                    "role": "user",
+                    "content": [_result_for_the_model("toolu_add", "5"), _result_for_the_model("toolu_add_more", "9")],
+                },
+                {"role": "assistant", "content": [CLIENT_READ_CALL]},
+                {"role": "user", "content": [CLIENT_READ_RESULT]},
+            ),
+            id="calls-made-together-in-an-earlier-round",
+        ),
+        pytest.param(
+            ({"stop_reason": "tool_use", "content": [CLIENT_READ_CALL, GATEWAY_ADD_CALL]},),
+            (ADD_RAN,),
+            (
+                {"role": "assistant", "content": [CLIENT_READ_CALL, GATEWAY_ADD_CALL]},
+                {"role": "user", "content": [_result_for_the_model("toolu_add", "5"), CLIENT_READ_RESULT]},
+            ),
+            id="call-made-beside-the-clients-call",
+        ),
+        pytest.param(
+            ({"stop_reason": "tool_use", "content": [CLIENT_READ_CALL, GATEWAY_ADD_CALL, GATEWAY_ADD_MORE_CALL]},),
+            (ADD_RAN, ADD_MORE_RAN),
+            (
+                {"role": "assistant", "content": [CLIENT_READ_CALL, GATEWAY_ADD_CALL, GATEWAY_ADD_MORE_CALL]},
+                {
+                    "role": "user",
+                    "content": [
+                        _result_for_the_model("toolu_add", "5"),
+                        _result_for_the_model("toolu_add_more", "9"),
+                        CLIENT_READ_RESULT,
+                    ],
+                },
+            ),
+            id="calls-made-together-beside-the-clients-call",
+        ),
+        pytest.param(
+            ({"stop_reason": "tool_use", "content": [CLIENT_READ_CALL, GATEWAY_ADD_CALL]},),
+            (ADD_FAILED,),
+            (
+                {"role": "assistant", "content": [CLIENT_READ_CALL, GATEWAY_ADD_CALL]},
+                {
+                    "role": "user",
+                    "content": [
+                        {
+                            **_result_for_the_model("toolu_add", "Tool call failed: overflow"),
+                            "is_error": True,
+                        },
+                        CLIENT_READ_RESULT,
+                    ],
+                },
+            ),
+            id="failed-call-beside-the-clients-call",
+        ),
+    ],
+)
+async def test_a_replayed_turn_gives_the_model_back_every_call_the_gateway_ran_as_the_model_made_it(
+    turns: tuple[dict[str, object], ...],
+    executed: tuple[dict[str, object], ...],
+    turns_the_model_gets: tuple[dict[str, object], ...],
+    stored: Callable[[Sequence[dict[str, object]]], list[dict[str, object]]],
+    tools: list[dict[str, object]],  # mutable-ok: mirrors the request body's tools list
+) -> None:
+    prompt: Final = {"role": "user", "content": "add 2 and 3, then read /etc/hostname"}
+    first, _, _ = await _run_gateway_turn(
+        [MCP_REFERENCE, READ_TOOL], {"add": "math"}, *turns, messages=(prompt,), executed=executed
+    )
+    replayed: Final = (
+        prompt,
+        {"role": "assistant", "content": stored(first["content"])},
+        {"role": "user", "content": [CLIENT_READ_RESULT]},
+    )
+
+    assert await _history_the_model_gets(tools, replayed) == [prompt, *turns_the_model_gets]
+
+
+@pytest.mark.asyncio
+async def test_a_replayed_turn_leaves_mcp_blocks_the_gateway_did_not_run_untouched() -> None:
+    connector_call: Final = {**SURFACED_ADD_CALL, "id": "mcptoolu_add"}
+    connector_result: Final = {**SURFACED_ADD_RESULT, "tool_use_id": "mcptoolu_add"}
+    history: Final = (
+        {"role": "user", "content": "hi"},
+        {"role": "assistant", "content": [connector_call, connector_result, CLIENT_READ_CALL]},
+        {"role": "user", "content": [CLIENT_READ_RESULT]},
+    )
+
+    assert await _history_the_model_gets([MCP_REFERENCE, READ_TOOL], history) == list(history)
+
+
+def _mixed_turn_with_surfaced_add_id(surfaced_id: str) -> tuple[dict[str, object], ...]:
+    return (
+        {"role": "user", "content": "hi"},
+        {
+            "role": "assistant",
+            "content": [
+                {**SURFACED_ADD_CALL, "id": surfaced_id},
+                {**SURFACED_ADD_RESULT, "tool_use_id": surfaced_id},
+                CLIENT_READ_CALL,
+            ],
+        },
+        {"role": "user", "content": [CLIENT_READ_RESULT]},
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("round_digits", [str(2**64), "9" * 5000])
+async def test_a_round_too_big_for_u64_replays_as_round_zero_like_the_rust_path(round_digits: str) -> None:
+    tagged: Final = f"{round_digits}_toolu_add"
+
+    sent: Final = await _history_the_model_gets(
+        [MCP_REFERENCE, READ_TOOL], _mixed_turn_with_surfaced_add_id(f"litellm_mcp_{tagged}")
+    )
+
+    assert isinstance(sent, list)
+    assert sent[1:] == [
+        {"role": "assistant", "content": [{**GATEWAY_ADD_CALL, "id": tagged}, CLIENT_READ_CALL]},
+        {"role": "user", "content": [_result_for_the_model(tagged, "5"), CLIENT_READ_RESULT]},
+    ]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("round_", ["0", "1"])
+async def test_a_zero_padded_round_replays_like_the_round_it_names(round_: str) -> None:
+    padded: Final = await _history_the_model_gets(
+        [MCP_REFERENCE, READ_TOOL], _mixed_turn_with_surfaced_add_id(f"litellm_mcp_{'0' * 5000}{round_}_toolu_add")
+    )
+    plain: Final = await _history_the_model_gets(
+        [MCP_REFERENCE, READ_TOOL], _mixed_turn_with_surfaced_add_id(f"litellm_mcp_{round_}_toolu_add")
+    )
+
+    assert padded == plain
+
+
+@pytest.mark.asyncio
+async def test_a_replayed_turn_keeps_the_clients_cache_breakpoints_on_the_gateway_call() -> None:
+    breakpoint: Final = {"type": "ephemeral"}
+    history: Final = (
+        {"role": "user", "content": "hi"},
+        {
+            "role": "assistant",
+            "content": [
+                {**SURFACED_ADD_CALL, "cache_control": breakpoint},
+                {**SURFACED_ADD_RESULT, "cache_control": breakpoint},
+                CLIENT_READ_CALL,
+            ],
+        },
+        {"role": "user", "content": [CLIENT_READ_RESULT]},
+    )
+
+    sent: Final = await _history_the_model_gets([MCP_REFERENCE, READ_TOOL], history)
+
+    assert isinstance(sent, list)
+    assert sent[1:] == [
+        {"role": "assistant", "content": [{**GATEWAY_ADD_CALL, "cache_control": breakpoint}, CLIENT_READ_CALL]},
+        {
+            "role": "user",
+            "content": [{**_result_for_the_model("toolu_add", "5"), "cache_control": breakpoint}, CLIENT_READ_RESULT],
+        },
+    ]
+
+
+@pytest.mark.asyncio
+async def test_a_replayed_turn_drops_a_gateway_call_that_lost_its_result() -> None:
+    history: Final = (
+        {"role": "user", "content": "hi"},
+        {"role": "assistant", "content": [SURFACED_ADD_CALL, CLIENT_READ_CALL]},
+        {"role": "user", "content": [CLIENT_READ_RESULT]},
+    )
+
+    sent: Final = await _history_the_model_gets([MCP_REFERENCE, READ_TOOL], history)
+
+    assert isinstance(sent, list)
+    assert sent[1] == {"role": "assistant", "content": [CLIENT_READ_CALL]}
+
+
+@pytest.mark.asyncio
+async def test_anthropic_messages_with_mcp_streams_each_call_it_ran_whole_in_its_content_block_start() -> None:
+    import json
+
+    turn: Final = {"stop_reason": "tool_use", "content": [CLIENT_READ_CALL, GATEWAY_ADD_CALL]}
+
+    result, _, _ = await _run_gateway_turn([MCP_REFERENCE, READ_TOOL], {"add": "math"}, turn, stream=True)
+
+    events: Final = [json.loads(chunk.decode().split("data: ", 1)[1]) async for chunk in result]
+    starts: Final = {event["index"]: event["content_block"] for event in events if event["type"] == "content_block_start"}
+    deltas: Final = {event["index"] for event in events if event["type"] == "content_block_delta"}
+    assert list(starts.values()) == [{**CLIENT_READ_CALL, "input": {}}, SURFACED_ADD_CALL, SURFACED_ADD_RESULT]
+    assert deltas == {0}, "Claude Code rejects the stream when an mcp_tool_use input arrives as a delta"
+
+
+@pytest.mark.asyncio
+async def test_anthropic_messages_with_mcp_leaves_a_tool_the_client_also_declares_to_the_client() -> None:
+    client_add: Final = {"name": "add", "description": "The client's own add", "input_schema": {"type": "object"}}
+    turn: Final = {"stop_reason": "tool_use", "content": [GATEWAY_ADD_CALL]}
+
+    result, execute, backend = await _run_gateway_turn([MCP_REFERENCE, client_add], {"add": "math"}, turn)
+
+    assert not execute.called, "An MCP tool must never take over a call to a tool of the same name the client declared"
+    assert backend.await_count == 1
+    assert result == turn
+
+
+@pytest.mark.asyncio
+async def test_anthropic_messages_with_mcp_still_runs_a_turn_of_only_its_own_tools() -> None:
+    turn: Final = {"stop_reason": "tool_use", "content": [GATEWAY_ADD_CALL]}
+
+    result, execute, backend = await _run_gateway_turn([MCP_REFERENCE, READ_TOOL], {"add": "math"}, turn)
+
+    assert [call["name"] for call in execute.call_args.kwargs["tool_calls"]] == ["add"]
+    assert backend.await_count == 2
+    assert result["content"] == [{"type": "text", "text": "5"}]

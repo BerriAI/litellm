@@ -201,6 +201,7 @@ from litellm.proxy.management_helpers.holder_permissions import (
     permission_save_tx,
     plan_permission_edit,
     save_permission_edit,
+    show_accounts,
 )
 from litellm.proxy.management_helpers.key_settings_audit import with_settings_updated_at
 from litellm.proxy.management_helpers.managed_resource_owner_sync import repoint_key_owned_managed_resources
@@ -3078,7 +3079,7 @@ async def generate_key_fn(
 
 @router.post(
     "/key/service-account/generate",
-    openapi_extra=route_category(RouteCategory.AUTH),
+    openapi_extra={**route_category(RouteCategory.AUTH), "x-litellm-admin-mcp": True},
     tags=["key management"],
     dependencies=[Depends(user_api_key_auth)],
 )
@@ -6185,7 +6186,10 @@ async def info_key_fn(
         if budget_limits_usage is not None:
             key_info_dict["budget_limits_usage"] = budget_limits_usage
 
-        return {"key": key, "info": await attach_object_permission_to_dict(key_info_dict, prisma_client)}
+        attached: Final = await attach_object_permission_to_dict(key_info_dict, prisma_client)
+        info: Final = cast("Mapping[str, object]", attached)  # cast-ok: the dumped key row
+        (shown,) = await show_accounts(prisma_client, user_api_key_dict, (info,))
+        return {"key": key, "info": shown}
     except (ProxyException, HTTPException) as e:
         raise handle_exception_on_proxy(e)
     except Exception as e:
@@ -8463,7 +8467,8 @@ async def list_keys(
 
         verbose_proxy_logger.debug("Successfully prepared response")
 
-        return response
+        listed: Final = await show_accounts(prisma_client, user_api_key_dict, response.get("keys", ()))
+        return {**response, "keys": list(listed)}
 
     except Exception as e:
         verbose_proxy_logger.exception("Error in list_keys: %s", e)

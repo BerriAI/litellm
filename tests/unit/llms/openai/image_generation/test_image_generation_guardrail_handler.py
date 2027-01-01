@@ -14,6 +14,7 @@ import pytest
 from fastapi import HTTPException
 
 
+from litellm.exceptions import BadRequestError
 from litellm.integrations.custom_guardrail import CustomGuardrail
 from litellm.llms import get_guardrail_translation_mapping
 from litellm.llms.custom_httpx.http_handler import AsyncHTTPHandler
@@ -277,6 +278,144 @@ async def test_image_edit_prompt_is_scanned_even_when_the_caller_sends_benign_me
             {"prompt": "a forbidden scene", "messages": [{"role": "user", "content": "a harmless scene"}]},
             _BlockingGuardrail(guardrail_name="block-forbidden"),
         )
+
+
+class _EmailMaskingGuardrail(CustomGuardrail):
+    async def apply_guardrail(  # pyright: ignore[reportIncompatibleMethodOverride]  # test double takes only what it reads
+        self, inputs: Mapping[str, list[str]], **_: object
+    ) -> dict[str, list[str]]:
+        return {"texts": [text.replace("jane@example.com", "[EMAIL]") for text in inputs["texts"]]}
+
+
+class _RecordingGuardrail(CustomGuardrail):
+    def __init__(self, guardrail_name: str) -> None:
+        super().__init__(guardrail_name=guardrail_name)
+        self.seen: list[list[str]] = []  # mutable-ok: the double records each call it receives
+
+    async def apply_guardrail(  # pyright: ignore[reportIncompatibleMethodOverride]  # test double takes only what it reads
+        self, inputs: Mapping[str, list[str]], **_: object
+    ) -> dict[str, list[str]]:
+        self.seen.append(list(inputs["texts"]))
+        return {"texts": list(inputs["texts"])}
+
+
+_TEXT_PARTS_PROMPT: Final = [{"type": "text", "text": "card for "}, {"type": "text", "text": "jane@example.com"}]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("call_type", "data", "expected"),
+    [
+        pytest.param(
+            CallTypes.aimage_generation,
+            {"prompt": _TEXT_PARTS_PROMPT, "messages": [{"role": "user", "content": _TEXT_PARTS_PROMPT}]},
+            {"prompt": "card for [EMAIL]", "messages": [{"role": "user", "content": "card for [EMAIL]"}]},
+            id="generation_text_parts_prompt",
+        ),
+        pytest.param(
+            CallTypes.aimage_edit,
+            {"prompt": _TEXT_PARTS_PROMPT},
+            {"prompt": "card for [EMAIL]"},
+            id="edit_text_parts_prompt",
+        ),
+    ],
+)
+async def test_prompt_text_in_any_shape_is_replaced_by_the_guarded_text(
+    call_type: CallTypes, data: dict[str, object], expected: dict[str, object]
+) -> None:
+    result: Final = await get_guardrail_translation_mapping(call_type)().process_input_messages(
+        data, _EmailMaskingGuardrail(guardrail_name="mask-email")
+    )
+
+    assert {key: result[key] for key in ("prompt", "messages") if key in result} == expected
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("call_type", [CallTypes.aimage_generation, CallTypes.aimage_edit])
+@pytest.mark.parametrize(
+    "prompt",
+    [
+        pytest.param([{"type": "text", "text": {"value": "card"}}], id="part_text_is_an_object"),
+        pytest.param(["card for ", "jane@example.com"], id="list_of_plain_strings"),
+        pytest.param(12345, id="number"),
+        pytest.param({"type": "text", "text": "card for jane@example.com"}, id="single_part_object"),
+    ],
+)
+async def test_a_prompt_the_guardrail_cannot_read_is_refused_as_a_bad_request(
+    call_type: CallTypes, prompt: object
+) -> None:
+    with pytest.raises(BadRequestError, match="Invalid prompt"):
+        await get_guardrail_translation_mapping(call_type)().process_input_messages(
+            {"model": "gpt-image-1", "prompt": prompt, "messages": [{"role": "user", "content": prompt}]},
+            _EmailMaskingGuardrail(guardrail_name="mask-email"),
+        )
+
+
+class _PromptReadingGuardrail(CustomGuardrail):
+    def __init__(self, guardrail_name: str) -> None:
+        super().__init__(guardrail_name=guardrail_name)
+        self.prompts: list[object] = []  # mutable-ok: the double records the request prompt each call hands it
+
+    async def apply_guardrail(  # pyright: ignore[reportIncompatibleMethodOverride]  # test double takes only what it reads
+        self, inputs: Mapping[str, list[str]], request_data: Mapping[str, object], **_: object
+    ) -> dict[str, list[str]]:
+        self.prompts.append(request_data.get("prompt"))
+        return {"texts": list(inputs["texts"])}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("call_type", "data"),
+    [
+        pytest.param(
+            CallTypes.aimage_generation,
+            {"prompt": _TEXT_PARTS_PROMPT, "messages": [{"role": "user", "content": _TEXT_PARTS_PROMPT}]},
+            id="generation",
+        ),
+        pytest.param(CallTypes.aimage_edit, {"prompt": _TEXT_PARTS_PROMPT}, id="edit"),
+    ],
+)
+async def test_a_guardrail_reading_the_request_prompt_sees_the_text_it_scans(
+    call_type: CallTypes, data: dict[str, object]
+) -> None:
+    guardrail: Final = _PromptReadingGuardrail(guardrail_name="vendor")
+
+    await get_guardrail_translation_mapping(call_type)().process_input_messages(data, guardrail)
+
+    assert guardrail.prompts == ["card for jane@example.com"]
+
+
+class _LoggingThenBlockingGuardrail(CustomGuardrail):
+    async def apply_guardrail(  # pyright: ignore[reportIncompatibleMethodOverride]  # test double takes only what it reads
+        self, inputs: Mapping[str, list[str]], request_data: dict[str, object], **_: object
+    ) -> dict[str, list[str]]:
+        request_data["block_log"] = "blocked"  # rebind-ok: a guardrail may write into the request it is given
+        raise ValueError("blocked")
+
+
+@pytest.mark.asyncio
+async def test_a_key_a_blocking_guardrail_writes_reaches_the_live_request() -> None:
+    data: Final[dict[str, object]] = {
+        "prompt": _TEXT_PARTS_PROMPT,
+        "messages": [{"role": "user", "content": _TEXT_PARTS_PROMPT}],
+    }
+
+    with pytest.raises(ValueError, match="blocked"):
+        await OpenAIImageGenerationHandler().process_input_messages(
+            data, _LoggingThenBlockingGuardrail(guardrail_name="block-and-log")
+        )
+
+    assert data["block_log"] == "blocked"
+
+
+@pytest.mark.asyncio
+async def test_a_logged_image_request_without_a_prompt_is_not_scanned() -> None:
+    guardrail: Final = _RecordingGuardrail(guardrail_name="log-scan")
+    data: Final = {"messages": [{"role": "user", "content": "card for jane@example.com"}]}
+
+    result: Final = await OpenAIImageGenerationHandler().process_input_messages(data, guardrail)
+
+    assert (result, guardrail.seen) == (data, [])
 
 
 @pytest.mark.asyncio
@@ -630,3 +769,114 @@ async def test_an_email_in_a_note_with_an_odd_role_is_masked_by_a_latest_user_me
     )
 
     assert result["prompt"] == "a kite for {EMAIL} drawn by {EMAIL}"
+
+
+@pytest.mark.parametrize(
+    ("messages", "expected_prompt"),
+    [
+        (
+            [{"role": "system", "content": "Flat style. "}, {"role": "user", "content": "a kite for jane@example.com"}],
+            "Flat style. a kite for {EMAIL}",
+        ),
+        (
+            [
+                {"role": UserString("system"), "content": "Flat style. "},
+                {"role": "user", "content": "a kite for jane@example.com"},
+            ],
+            "Flat style. a kite for {EMAIL}",
+        ),
+        (
+            [
+                {"role": "system", "content": "Flat style. "},
+                {"role": "user", "content": [{"type": "input_text", "text": "a kite for jane@example.com"}]},
+            ],
+            "Flat style. a kite for {EMAIL}",
+        ),
+        (
+            [{"role": "user", "content": "a kite for jane@example.com"}, {"role": "system", "content": " Flat style."}],
+            "a kite for {EMAIL} Flat style.",
+        ),
+        (
+            [
+                {"role": "user", "content": "drawn for jane@example.com, "},
+                {"role": "assistant", "content": "noted, "},
+                {"role": "user", "content": "a kite for jane@example.com"},
+            ],
+            "drawn for jane@example.com, noted, a kite for {EMAIL}",
+        ),
+    ],
+    ids=["system then user", "str-like system role", "system then input_text user", "user then system", "two users"],
+)
+@pytest.mark.asyncio
+async def test_a_latest_user_message_bedrock_guardrail_masks_its_part_of_a_prompt_a_hook_joins_from_several_messages(
+    messages: list[dict[str, object]], expected_prompt: str
+) -> None:
+    guardrail: Final = BedrockGuardrail(
+        guardrail_name="bedrock-pre",
+        guardrailIdentifier="test-guardrail",
+        guardrailVersion="DRAFT",
+        aws_access_key_id="test-access-key",
+        aws_secret_access_key="test-secret-key",
+        aws_region_name="us-east-1",
+        async_handler=AsyncHTTPHandler(transport=httpx.MockTransport(_bedrock_masking_emails)),
+        experimental_use_latest_role_message_only=True,
+    )
+
+    result: Final = await OpenAIImageGenerationHandler().process_input_messages(
+        {"prompt": "A kite", "messages": messages}, guardrail
+    )
+
+    assert result["prompt"] == expected_prompt
+    assert result["messages"] == [{"role": "user", "content": expected_prompt}]
+
+
+@pytest.mark.asyncio
+async def test_a_latest_user_message_bedrock_guardrail_masks_the_prompt_when_a_hook_sets_messages_the_endpoint_ignores() -> (
+    None
+):
+    guardrail: Final = BedrockGuardrail(
+        guardrail_name="bedrock-pre",
+        guardrailIdentifier="test-guardrail",
+        guardrailVersion="DRAFT",
+        aws_access_key_id="test-access-key",
+        aws_secret_access_key="test-secret-key",
+        aws_region_name="us-east-1",
+        async_handler=AsyncHTTPHandler(transport=httpx.MockTransport(_bedrock_masking_emails)),
+        experimental_use_latest_role_message_only=True,
+    )
+    hook_messages: Final = (
+        {
+            "role": "user",
+            "content": [
+                {"type": "text", "text": "A kite for jane@example.com"},
+                {"type": "text", "text": " Flat style."},
+            ],
+        },
+    )
+
+    result: Final = await OpenAIImageGenerationHandler().process_input_messages(
+        {"prompt": "A kite for jane@example.com", "messages": hook_messages}, guardrail
+    )
+
+    assert result["prompt"] == "A kite for {EMAIL}"
+
+
+class _MessagesRecordingGuardrail(CustomGuardrail):
+    async def apply_guardrail(  # pyright: ignore[reportIncompatibleMethodOverride]  # test double takes only what it reads
+        self, inputs: Mapping[str, list[str]], request_data: Mapping[str, object], **_: object
+    ) -> dict[str, list[str]]:
+        return {"texts": [json.dumps(request_data["messages"])]}
+
+
+@pytest.mark.parametrize("hook_messages", [[], (), "a hook note", {"note": "a hook note"}], ids=["empty list", "tuple", "string", "dict"])
+@pytest.mark.asyncio
+async def test_a_guardrail_reading_messages_sees_the_prompt_when_a_hook_sets_messages_the_endpoint_ignores(
+    hook_messages: object,
+) -> None:
+    result: Final = await OpenAIImageGenerationHandler().process_input_messages(
+        {"prompt": "A kite", "messages": hook_messages}, _MessagesRecordingGuardrail(guardrail_name="messages-reader")
+    )
+
+    assert json.loads(result["prompt"]) == [{"role": "user", "content": "A kite"}]
+    assert result["messages"] == hook_messages
+
