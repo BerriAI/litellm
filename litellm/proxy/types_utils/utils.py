@@ -8,6 +8,8 @@ from typing import Any, Final, Literal, get_type_hints
 
 from typing_extensions import ReadOnly, TypedDict
 
+from litellm.litellm_core_utils.logging_callback_manager import remember_config_path
+
 
 class _AttributeView(TypedDict):
     value: ReadOnly[object]
@@ -76,6 +78,11 @@ def get_instance_fn(value: str, config_file_path: str | None = None) -> Any:
             raise e
     except Exception as e:
         raise e
+
+
+def load_configured_callback(config_path: str, config_file_path: str | None) -> object:
+    loaded: Final[_AttributeView] = {"value": get_instance_fn(value=config_path, config_file_path=config_file_path)}
+    return remember_config_path(loaded["value"], config_path)
 
 
 def _load_instance_from_remote_storage(remote_url: str, config_file_path: str | None = None) -> object:

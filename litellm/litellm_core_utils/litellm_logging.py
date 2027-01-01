@@ -1001,6 +1001,16 @@ class _ColdStorageS3Logger(Protocol):
     s3_path: str | None
 
 
+_SYNC_STREAMING_CALL_TYPES: Final = frozenset(
+    (
+        CallTypes.completion.value,
+        CallTypes.text_completion.value,
+        CallTypes.responses.value,
+        CallTypes.generate_content_stream.value,
+    )
+)
+
+
 def _failure_callback_mapping(value: object) -> Mapping[str, object]:
     try:
         return _LITELLM_PARAMS.validate_python(value or {})
@@ -6393,8 +6403,16 @@ class Logging(LiteLLMLoggingBaseClass):
             dynamic_success_callbacks=self.dynamic_async_success_callbacks,
             global_callbacks=litellm._async_success_callback,
         )
+        listed_for_sync: Final = self.get_combined_callback_list(
+            dynamic_success_callbacks=self.dynamic_success_callbacks,
+            global_callbacks=litellm.success_callback,
+        )
         delivery_callbacks: Final = (
-            self._get_completed_success_callbacks(asynchronous=True) if not self.stream else callbacks
+            self._get_completed_success_callbacks(asynchronous=True)
+            if not self.stream
+            else tuple(callbacks)
+            if self.call_type in _SYNC_STREAMING_CALL_TYPES
+            else (*callbacks, *litellm.logging_callback_manager.unlisted_loggers(listed_for_sync, callbacks))
         )
 
         self._snapshot_held_sync_success()
@@ -7419,6 +7437,9 @@ class Logging(LiteLLMLoggingBaseClass):
         )
         selected: Final = async_callbacks if asynchronous else sync_callbacks
         other: Final = sync_callbacks if asynchronous else async_callbacks
+        unlisted: Final = (
+            litellm.logging_callback_manager.unlisted_loggers(sync_callbacks, async_callbacks) if asynchronous else ()
+        )
         return tuple(
             callback
             for callback in self.get_combined_callback_list(selected, other)
@@ -7436,7 +7457,7 @@ class Logging(LiteLLMLoggingBaseClass):
                     )
                 )
                 if isinstance(callback, CustomLogger)
-                else callback in selected
+                else (callback in selected or callback in unlisted)
                 and (
                     asynchronous
                     or (
@@ -7495,13 +7516,18 @@ class Logging(LiteLLMLoggingBaseClass):
             )
         )
 
-    def _async_failure_callbacks(self) -> tuple[str | Callable[..., object] | CustomLogger, ...]:
-        return tuple(
-            self.get_combined_callback_list(
-                dynamic_success_callbacks=self.dynamic_async_failure_callbacks,
-                global_callbacks=litellm._async_failure_callback,
-            )
+    def _async_failure_callbacks(self) -> tuple[str | Callable[..., object] | CustomLogger | CustomLoggerV2, ...]:
+        listed: Final = self.get_combined_callback_list(
+            dynamic_success_callbacks=self.dynamic_async_failure_callbacks,
+            global_callbacks=litellm._async_failure_callback,
         )
+        if self.is_sync_litellm_request(_failure_callback_mapping(self._model_call_details_view.get("litellm_params"))):
+            return tuple(listed)
+        listed_for_sync: Final = self.get_combined_callback_list(
+            dynamic_success_callbacks=self.dynamic_failure_callbacks,
+            global_callbacks=litellm.failure_callback,
+        )
+        return (*listed, *litellm.logging_callback_manager.unlisted_loggers(listed_for_sync, listed))
 
     def get_combined_callback_list(
         self,

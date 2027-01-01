@@ -48,7 +48,7 @@ from litellm.proxy.common_utils.encrypt_decrypt_utils import (
     encrypt_value_helper,
 )
 from litellm.proxy.common_utils.fips import fips_mode_active
-from litellm.proxy.types_utils.utils import get_instance_fn
+from litellm.proxy.types_utils.utils import load_configured_callback
 from litellm.types.guardrails import GuardrailEventHooks
 from litellm.types.utils import (
     StandardLoggingGuardrailInformation,
@@ -442,12 +442,7 @@ def initialize_callbacks_on_proxy(
                 imported_list.append(
                     _loaded_callback_or_raise(
                         entry=callback,
-                        loaded=_LOADED_CALLBACK.validate_python(
-                            get_instance_fn(
-                                value=callback,
-                                config_file_path=config_file_path,
-                            )
-                        ),
+                        loaded=_LOADED_CALLBACK.validate_python(load_configured_callback(callback, config_file_path)),
                     )
                 )
         if isinstance(litellm.callbacks, list):
