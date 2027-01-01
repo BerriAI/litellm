@@ -12,6 +12,7 @@ from unittest.mock import MagicMock, patch
 
 import httpx
 import pytest
+import respx
 from pydantic import JsonValue, TypeAdapter
 
 import litellm
@@ -759,3 +760,84 @@ def test_vertex_gemini_edit_answers_a_dead_reference_link_as_the_callers_error(
         )
 
     assert caught.value.status_code == status_code
+
+
+@pytest.mark.parametrize("asynchronous", (False, True))
+@pytest.mark.parametrize(
+    "write",
+    (
+        "untouched",
+        "item",
+        "update",
+        "replace",
+        "unrelated",
+        "replace-unrelated",
+        "request",
+        "aliases",
+        "mapping",
+        "mapping-override",
+    ),
+)
+async def test_vertex_gemini_edit_preserves_explicit_client_encoding(asynchronous: bool, write: str) -> None:
+    handler: Final = AsyncHTTPHandler() if asynchronous else HTTPHandler()
+    original: Final = handler.client.headers["accept-encoding"]
+    if write == "item":
+        handler.client.headers["aCcEpT-EnCoDiNg"] = original
+    elif write == "update":
+        handler.client.headers.update(handler.client.headers.raw)
+    elif write == "replace":
+        handler.client.headers = handler.client.headers.raw
+    elif write == "unrelated":
+        handler.client.headers.update({"X-Test": "1"})
+    elif write == "replace-unrelated":
+        handler.client.headers = {"X-Test": "1"}
+
+    client_defaults: Final = handler.client.headers.raw
+    try:
+        with respx.mock(using="httpx") as upstream:
+            route: Final = upstream.post("https://vertex.test/edit").respond(
+                json={
+                    "candidates": [{"content": {"parts": [{"inlineData": {"mimeType": "image/png", "data": "aW1n"}}]}}]
+                }
+            )
+            args: Final = dict(
+                model="vertex_ai/gemini-3.1-flash-image",
+                prompt="mountains",
+                api_base="https://vertex.test/edit",
+                client=handler,
+                headers={
+                    "aliases": {"Accept-Encoding": "gzip", "accept-encoding": "br"},
+                    "mapping": httpx.Headers({"Accept-Encoding": "gzip, identity;q=0"}),
+                    "mapping-override": httpx.Headers({"accept-encoding": "gzip", "X-Local": "private"}),
+                }.get(write, {}),
+                extra_headers={
+                    "request": {"aCcEpT-EnCoDiNg": "br"},
+                    "aliases": {"Accept-Encoding": "identity"},
+                    "mapping-override": {"aCcEpT-EnCoDiNg": "br"},
+                }.get(write),
+            )
+            image: Final = BytesIO(b"\x89PNG\r\n\x1a\nimage")
+            if asynchronous:
+                await litellm.aimage_edit(image=image, **args)
+            else:
+                litellm.image_edit(image=image, **args)
+            expected: Final = {
+                "item": original,
+                "update": original,
+                "replace": original,
+                "request": "br",
+                "mapping": "gzip, identity;q=0",
+                "mapping-override": "br",
+            }.get(write, "identity")
+            assert route.calls.last.request.headers.get_list("accept-encoding") == [expected]
+            assert "X-Local" not in route.calls.last.request.headers
+            assert handler.client.headers.raw == client_defaults
+    finally:
+        if isinstance(handler, AsyncHTTPHandler):
+            await handler.close()
+        else:
+            handler.close()
+
+
+def test_vertex_gemini_edit_lowercase_request_encoding_replaces_client_encoding() -> None:
+    assert _sent_gemini_edit({"accept-encoding": "br"}).headers.get_list("accept-encoding") == ["br"]
