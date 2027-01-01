@@ -8964,7 +8964,7 @@ def test_gateway_challenge_metadata_contains_the_public_resource(
     from starlette.requests import Request
     from starlette.types import Scope
 
-    from litellm.proxy.mcp_server.auth.user_api_key_auth_mcp import _gateway_dcr_challenge
+    from litellm.proxy.mcp_server.auth.user_api_key_auth_mcp import gateway_dcr_challenge
     from litellm.proxy.mcp_server.discoverable_endpoints import (
         _build_aggregate_protected_resource_response,
         oauth_protected_resource_root,
@@ -8980,7 +8980,7 @@ def test_gateway_challenge_metadata_contains_the_public_resource(
         "headers": [(b"host", b"gateway.example.com")],
     }
     request: Final = Request(scope)
-    challenge: Final = _gateway_dcr_challenge(request, "/mcp", None, invalid_token)
+    challenge: Final = gateway_dcr_challenge(request, "/mcp", None, invalid_token)
     header: Final = (challenge.headers or {})["WWW-Authenticate"]
     metadata_url: Final = header.split('resource_metadata="', 1)[1].split('"', 1)[0]
     toolset: Final = public_path in ("/toolset/analysis/mcp", "/analysis/mcp")
