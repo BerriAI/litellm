@@ -69,6 +69,7 @@ OPT_IN_FIELDS: Final = frozenset(
         "aws_secret_access_key",
         "aws_session_token",
         "aws_region_name",
+        "aws_bedrock_project_id",
         "vertex_credentials",
     }
 )
@@ -559,16 +560,22 @@ def test_one_callers_undefined_aws_profile_leaves_textract_ocr_serving_other_cal
     _assert_a_callers_undefined_aws_profile_leaves_textract_serving(proxy_wide_rig)
 
 
-@pytest.mark.parametrize("resent", (False, True), ids=("plain-caller", "caller-resends-it"))
-def test_a_textract_deployments_own_undefined_profile_still_cools_it_down(rig: Rig, resent: bool) -> None:
-    """guard: when the deployment's own aws_profile_name is undefined, the next caller gets 429, whether or not the
-    failing request repeated that same profile."""
+@pytest.mark.parametrize(
+    "sent",
+    ({}, {"aws_profile_name": UNDEFINED_OPERATOR_PROFILE}, {"aws_bedrock_project_id": "caller-project"}),
+    ids=("plain-caller", "caller-resends-it", "caller-sends-a-field-textract-ignores"),
+)
+def test_a_textract_deployments_own_undefined_profile_still_cools_it_down(
+    rig: Rig, sent: Mapping[str, JsonValue]
+) -> None:
+    """guard: when the deployment's own aws_profile_name is undefined, the next caller gets 429, whether the failing
+    request sent no AWS field, repeated that same profile, or sent a field Textract does not read."""
     fields: Final[Mapping[str, JsonValue]] = {"aws_profile_name": UNDEFINED_OPERATOR_PROFILE}
     with rig.gateway.scenario() as scenario:
         model: Final = rig.deployment(
-            scenario, Backend.TEXTRACT, fields, aws_access_key_id=None, aws_secret_access_key=None, **fields
+            scenario, Backend.TEXTRACT, {**fields, **sent}, aws_access_key_id=None, aws_secret_access_key=None, **fields
         )
-        first: Final = rig.ocr(model, scenario.key(), **(fields if resent else {}))
+        first: Final = rig.ocr(model, scenario.key(), **sent)
         assert first.status_code == 401, first.text
         assert_cooled_down(rig.ocr(model, scenario.key()))
 

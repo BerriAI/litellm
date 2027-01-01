@@ -16888,6 +16888,21 @@ async def test_router_failure_a_caller_field_can_cause_leaves_the_shared_deploym
             None,
             id="field_bedrock_does_not_read",
         ),
+        *(
+            pytest.param(
+                {"model": "aws_textract/detect-document-text", **_AWS_DEPLOYMENT},
+                {field: value},
+                litellm.AuthenticationError,
+                None,
+                id=f"{field}_textract_does_not_read",
+            )
+            for field, value in (
+                ("aws_bedrock_project_id", "caller-project"),
+                ("aws_bedrock_runtime_endpoint", "https://bedrock-runtime.example.com"),
+                ("aws_bedrock_control_plane_endpoint", "https://bedrock.example.com"),
+                ("aws_session_tags", [{"Key": "team", "Value": "caller"}]),
+            )
+        ),
         pytest.param(
             {"model": "openai/gpt-6.2-sol", **_OPENAI_DEPLOYMENT},
             {"organization": "org-caller"},
