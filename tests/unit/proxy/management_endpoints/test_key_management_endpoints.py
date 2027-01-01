@@ -10358,6 +10358,37 @@ async def test_key_does_not_override_explicit_budget_duration():
 
 
 @pytest.mark.asyncio
+async def test_reencrypt_credentials_stops_before_writing_when_a_model_row_cannot_be_read(monkeypatch):
+    from litellm.proxy.management_endpoints.key_management_endpoints import reencrypt_credentials_for_aes_migration
+
+    monkeypatch.delenv("UNSET_DB_MODEL_NAME", raising=False)
+    monkeypatch.setenv("LITELLM_SALT_KEY", "salt-for-this-test")
+    rows = [
+        SimpleNamespace(
+            model_id=model_id,
+            model_name=model_id,
+            model_info={"id": model_id},
+            litellm_params={"model": model},
+            blocked=False,
+        )
+        for model_id, model in (("readable", "openai/mock"), ("unset", "os.environ/UNSET_DB_MODEL_NAME"))
+    ]
+    prisma_client = AsyncMock()
+    prisma_client.db = MagicMock()
+    prisma_client.db.litellm_proxymodeltable.find_many = AsyncMock(return_value=rows)
+
+    with pytest.raises(ValidationError):
+        await reencrypt_credentials_for_aes_migration(
+            prisma_client=prisma_client,
+            user_api_key_dict=UserAPIKeyAuth(user_role=LitellmUserRoles.PROXY_ADMIN, user_id="test-user"),
+            current_master_key="old-master",
+            new_master_key="new-master",
+        )
+
+    prisma_client.db.tx.assert_not_called()
+
+
+@pytest.mark.asyncio
 @patch("litellm.proxy.management_endpoints.key_management_endpoints.rotate_mcp_server_credentials_master_key")
 async def test_reencrypt_credentials_for_aes_migration_reencrypts_model_params_in_place(
     mock_rotate_mcp,
