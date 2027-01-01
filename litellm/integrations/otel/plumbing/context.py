@@ -501,8 +501,35 @@ def inject_trace_context(headers: Mapping[str, str], parent_span: object = None)
     if context is None:
         return dict(headers)
     carrier: Final = {key: value for key, value in headers.items() if key.lower() not in _W3C_TRACE_HEADERS}
-    _PROPAGATOR.inject(carrier, context=_propagated_context(headers, context))
+    propagated: Final = _propagated_context(headers, context)
+    _PROPAGATOR.inject(carrier, context=propagated)
+    caller: Final = _ignored_caller_of(propagated)
+    if caller is not None:
+        sent: Final = carrier.get("tracestate")
+        carrier["tracestate"] = f"{caller},{sent}" if sent else caller
     return carrier
+
+
+def _ignored_caller_of(propagated: Context) -> str | None:
+    """The ``tracestate`` member naming the trace id of the caller this request did not continue, when the proxy
+    ignores context propagation, so a call the upstream makes back to the proxy keeps the caller's LiteLLM trace
+    id and spend-log session."""
+    from litellm.integrations.otel.model.config import CALLER_TRACE_STATE_KEY, ignores_context_propagation
+
+    if not ignores_context_propagation():
+        return None
+    try:
+        from litellm.integrations.otel.plumbing.named_trace import ignored_caller_trace_id
+    except ImportError:  # the OTel SDK is not installed, so no server span of ours remembered a caller
+        return None
+
+    sent_span: Final = get_current_span(propagated)
+    root: Final = request_root_span()
+    in_root_trace: Final = (
+        root is not None and root.get_span_context().trace_id == sent_span.get_span_context().trace_id
+    )
+    caller: Final = ignored_caller_trace_id(sent_span) or (ignored_caller_trace_id(root) if in_root_trace else None)
+    return None if caller is None else f"{CALLER_TRACE_STATE_KEY}={caller:032x}"
 
 
 # The OTLP destinations this request's key or team pointed its traces at, resolved
