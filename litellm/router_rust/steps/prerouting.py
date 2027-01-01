@@ -752,6 +752,7 @@ class PreRoutingStrategies:
             config=config,
             model_to_prefs={name: prefs for name, (prefs, _) in terms.items() if prefs is not None},
             model_to_cost={name: cost for name, (_, cost) in terms.items() if cost is not None},
+            ctx=self._ctx,  # pyright: ignore[reportArgumentType]  # the core's RoutingContext
         )
 
     def _sync_adaptive_router_hooks(self) -> None:
