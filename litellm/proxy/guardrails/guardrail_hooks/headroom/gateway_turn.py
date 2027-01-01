@@ -258,6 +258,10 @@ def _known_effort(key: str, value: object) -> str | None:
     return _known_level(_EFFORT_LEVELS[key], level)
 
 
+def efforts_within(efforts: Mapping[str, object], levels: Sequence[str]) -> Mapping[str, object]:
+    return {key: value for key, value in efforts.items() if _known_effort(key, value) in levels}
+
+
 def applied_request_fields(
     request: Mapping[str, object], fields: Mapping[str, object]
 ) -> Mapping[str, AppliedRequestField]:

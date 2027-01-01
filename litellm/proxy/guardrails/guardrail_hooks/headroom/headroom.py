@@ -61,6 +61,7 @@ from litellm.proxy.guardrails.guardrail_hooks.headroom.gateway_turn import (
     client_anthropic_beta,
     compression_stats,
     effort_rewrites,
+    efforts_within,
     extra_headers_with_beta,
     gateway_payload,
     gateway_session_id,
@@ -586,6 +587,33 @@ def _fallback_hops_allowed(request_data: Mapping[str, object]) -> bool:
         return False
     limit: Final = _with_router_settings(request_data).get("max_fallbacks", getattr(llm_router, "max_fallbacks", None))
     return not isinstance(limit, int) or isinstance(limit, bool) or limit > 0
+
+
+def _efforts_the_model_takes(
+    request_data: Mapping[str, object], model: object, efforts: Mapping[str, object]
+) -> Mapping[str, object]:
+    """The lowered efforts ``model`` takes. Under drop_params LiteLLM drops a level the model refuses, running the
+    model's default effort, so only a level its model group declares is kept. When the cost map declares none, the
+    level is kept only if the router falls back from an unsupported param to the caller's effort."""
+    from litellm.proxy.proxy_server import llm_router
+
+    if not efforts:
+        return efforts
+    auth: Final = request_user_api_key_auth(request_data)
+    group: Final = (
+        llm_router.registry().group(
+            model, include_hidden=True, team_id=auth.team_id if isinstance(auth, UserAPIKeyAuth) else None
+        )
+        if llm_router is not None and isinstance(model, str)
+        else None
+    )
+    levels: Final = group.supported_reasoning_efforts if group is not None else None
+    if levels is not None:
+        return efforts_within(efforts, levels)
+    fallback_setting: Final = _with_router_settings(request_data).get(
+        "fallback_on_unsupported_params", getattr(llm_router, "fallback_on_unsupported_params", True)
+    )
+    return efforts if fallback_setting is not False else {}
 
 
 def _fallbacks_to_requested(
@@ -1240,11 +1268,13 @@ class HeadroomGuardrail(CustomGuardrail):
         self, request_data: Mapping[str, object], payload: Mapping[str, object], body: Mapping[str, object]
     ) -> Mapping[str, object]:
         """The request fields beyond rows and tools that the config lets Headroom change, as Headroom returned them."""
-        efforts: Final[Mapping[str, object]] = (
-            effort_rewrites(request_data, body) if "reasoning_effort" in self.gateway_turn_request_fields else {}
-        )
         returned: Final = body.get("model")
         effort_model: Final = returned if isinstance(returned, str) else payload.get("model")
+        efforts: Final[Mapping[str, object]] = (
+            _efforts_the_model_takes(request_data, effort_model, effort_rewrites(request_data, body))
+            if "reasoning_effort" in self.gateway_turn_request_fields
+            else {}
+        )
         if effort_model == request_data.get("model"):
             # A model may reject the lowered level, so it runs only with a fallback hop to the caller's own.
             return efforts if _fallback_hops_allowed(request_data) else {}

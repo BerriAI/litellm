@@ -86,9 +86,10 @@ class HeadroomGuardrailConfigModel(GuardrailConfigModel[BaseModel]):
             "a request with fallbacks disabled never moves, and the response names the model that ran. "
             "'reasoning_effort' "
             "sends Headroom only the effort level the caller set (`reasoning_effort`, `reasoning.effort` or "
-            "`output_config.effort`) and takes the level Headroom returns in its place, never adding one, and LiteLLM "
-            "then fits it to the deployment as it does a caller's own. Spend is tracked on the model the request is "
-            "sent to."
+            "`output_config.effort`) and takes a lower level Headroom returns in its place, never adding or raising one, "
+            "unless the model that runs is known to refuse that level, or its levels are unknown and "
+            "`fallback_on_unsupported_params` is off, and never when the guardrail's `model` is set. Spend is "
+            "tracked on the model the request is sent to."
         ),
     )
 

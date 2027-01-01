@@ -707,6 +707,8 @@ _UNTRUSTED_ROOT_CONTROL_FIELDS: Final = (
     "keepalive_timeout",
 )
 
+REQUESTED_POLICIES_METADATA_KEY: Final = "_requested_policies"
+
 _UNTRUSTED_METADATA_CONTROL_FIELDS: Final = (
     "user_api_key",
     "used_client_oauth_token",
@@ -723,6 +725,7 @@ _UNTRUSTED_METADATA_CONTROL_FIELDS: Final = (
     "pillar_session_id_response",
     "applied_guardrails",
     "applied_policies",
+    REQUESTED_POLICIES_METADATA_KEY,
     "policy_sources",
     "guardrail_scan_ids",
     "guardrail_scan_metadata",
@@ -6123,9 +6126,6 @@ def policy_match_context(
     )
 
 
-REQUESTED_POLICIES_METADATA_KEY: Final = "requested_policies"
-
-
 @dataclass(frozen=True, slots=True)
 class RequestBodyPolicies:
     names: tuple[str, ...]
@@ -6169,14 +6169,11 @@ def _policy_items(raw: object) -> tuple[str, ...]:
 
 
 def _record_requested_policies(data: Mapping[str, object], metadata_variable_name: str, raw: object) -> None:
-    """Keeps the request's own ``policies`` in its metadata, replacing any the caller put there, since they leave the
-    body before the guardrails run and a guardrail that moves the request to another model has to match them on it."""
+    """Keeps the request's own ``policies`` in its metadata, since they leave the body before the guardrails run and a
+    guardrail that moves the request to another model has to match them on it."""
     metadata: Final = _mutable_metadata(data.get(metadata_variable_name))
-    if metadata is None:
-        return
-    _ = metadata.pop(REQUESTED_POLICIES_METADATA_KEY, None)
     items: Final = _policy_items(raw)
-    if items:
+    if metadata is not None and items:
         metadata[REQUESTED_POLICIES_METADATA_KEY] = items
 
 
@@ -6211,7 +6208,6 @@ async def add_guardrails_from_policy_engine(
 
     # Extract dynamic policies from request body (if present)
     request_body_policies_raw: Final = data.pop("policies", None)
-    _record_requested_policies(data, metadata_variable_name, request_body_policies_raw)
 
     registry: Final = get_policy_registry()
     verbose_proxy_logger.debug(
@@ -6222,6 +6218,7 @@ async def add_guardrails_from_policy_engine(
     if not registry.is_initialized():
         verbose_proxy_logger.debug("Policy engine not initialized, skipping policy matching")
         return
+    _record_requested_policies(data, metadata_variable_name, request_body_policies_raw)
 
     context: Final = policy_match_context(data, metadata_variable_name, user_api_key_dict)
 

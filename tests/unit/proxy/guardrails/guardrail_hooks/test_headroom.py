@@ -4919,7 +4919,7 @@ _PINNED_MASKING_VERSION: Final = "00000000-0000-4000-8000-000000000001"
             None,
             ["gpt-5-mini"],
             "gpt-5",
-            id="policies_the_caller_put_in_metadata_are_not_trusted",
+            id="policies_the_caller_put_in_metadata_are_not_read",
         ),
     ],
 )
@@ -5457,6 +5457,77 @@ async def test_an_effort_the_model_rejects_is_retried_at_the_callers_effort(
 
     assert response.choices[0].message.content == "pong"
     assert attempts == expected_attempts
+
+
+def _recording_openai(attempts: list[tuple[str, object]]) -> Callable[[httpx.Request], httpx.Response]:
+    def reply(request: httpx.Request) -> httpx.Response:
+        body: Final = json.loads(request.content)
+        attempts.append((body["model"], body.get("reasoning_effort")))
+        return httpx.Response(200, json=_openai_completion_payload({"role": "assistant", "content": "pong"}, "stop"))
+
+    return reply
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("takes_minimal", "sent_effort"),
+    [
+        pytest.param(False, "low", id="model_refuses_the_level"),
+        pytest.param(True, "minimal", id="model_takes_the_level"),
+    ],
+)
+async def test_gateway_turn_lowers_effort_under_drop_params_only_to_a_level_the_model_takes(
+    monkeypatch: pytest.MonkeyPatch, respx_mock: respx.MockRouter, takes_minimal: bool, sent_effort: str
+) -> None:
+    from litellm.proxy.route_llm_request import route_request
+
+    attempts: Final[list[tuple[str, object]]] = []
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    monkeypatch.setattr(litellm, "drop_params", True)
+    respx_mock.post("https://api.openai.com/v1/chat/completions").mock(side_effect=_recording_openai(attempts))
+    models: Final = [
+        {**_PROXY_MODELS[0], "model_info": {"supports_minimal_reasoning_effort": takes_minimal}},
+        _PROXY_MODELS[1],
+    ]
+    data: Final = _routed_request(["all-proxy-models"], reasoning_effort="low")
+    router, _ = await _gateway_turn_on_proxy(
+        monkeypatch,
+        data,
+        {"reasoning_effort": "minimal"},
+        model_list=models,
+        router_settings={"num_retries": 0},
+        gateway_turn_request_fields=frozenset({"reasoning_effort"}),
+    )
+
+    await (await route_request(data=data, llm_router=router, user_model=None, route_type="acompletion"))
+
+    assert attempts == [("gpt-5", sent_effort)]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("router_settings", "sent_effort"),
+    [
+        pytest.param({}, "minimal", id="router_falls_back_from_a_refused_level"),
+        pytest.param({"fallback_on_unsupported_params": False}, "high", id="router_never_falls_back_from_it"),
+    ],
+)
+async def test_gateway_turn_lowers_effort_for_a_model_with_unknown_levels_only_when_a_refusal_falls_back(
+    monkeypatch: pytest.MonkeyPatch, router_settings: dict[str, object], sent_effort: str
+) -> None:
+    models: Final = [{"model_name": "gpt-5", "litellm_params": {"model": "openai/house-reasoner", "api_key": "fake"}}]
+    data: Final = _routed_request(["gpt-5"], reasoning_effort="high")
+
+    await _gateway_turn_on_proxy(
+        monkeypatch,
+        data,
+        {"reasoning_effort": "minimal"},
+        model_list=models,
+        router_settings=router_settings,
+        gateway_turn_request_fields=frozenset({"reasoning_effort"}),
+    )
+
+    assert data["reasoning_effort"] == sent_effort
 
 
 @pytest.mark.asyncio
