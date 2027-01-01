@@ -96,7 +96,12 @@ from litellm.google_genai.streaming_iterator import (
     AsyncCustomGenerateContentStreamingIterator,
     BaseGoogleGenAIGenerateContentStreamingIterator,
 )
-from litellm.integrations.custom_guardrail import GUARDRAIL_REFUSAL_ERRORS, CustomGuardrail, ModifyResponseException
+from litellm.integrations.custom_guardrail import (
+    GUARDRAIL_REFUSAL_ERRORS,
+    CustomGuardrail,
+    ModifyResponseException,
+    is_guardrail_intervention,
+)
 from litellm.integrations.custom_logger import subclass_overrides_hook
 from litellm.integrations.custom_logger_v2.enums import Field, Hook
 from litellm.integrations.custom_logger_v2.legacy import hook_subscribers
@@ -456,6 +461,7 @@ from litellm.proxy.litellm_pre_call_utils import (
     global_then_key_alias_target,
     is_custom_guardrail_billing_prepared,
     pre_call_served_model,
+    redact_blocked_request_body_snapshot,
     refresh_proxy_server_request_body_snapshot,
     reject_url_valued_destination,
     sanitize_for_log,
@@ -3344,6 +3350,11 @@ def _timing_values(
     return getattr(logging_obj, "response_timing_metrics", None) or {}
 
 
+def _redact_snapshot_when_guardrail_blocked(exc: BaseException, data: Mapping[str, object]) -> None:
+    if isinstance(exc, Exception) and is_guardrail_intervention(exc):
+        redact_blocked_request_body_snapshot(data)
+
+
 def _fallback_refusal_ends_the_walk(
     exc: Exception, at_saturation: bool, general_settings: Mapping[str, object]
 ) -> bool:
@@ -4239,13 +4250,17 @@ class ProxyBaseLLMRequestProcessing:
             cast("Mapping[str, object]", self.data),  # cast-ok: the request body is an untyped JSON dict
             route_type,
         )
-        self.data = await proxy_logging_obj.pre_call_hook(
-            user_api_key_dict=user_api_key_dict,
-            data=self.data,
-            call_type=route_type,
-            guardrails_only=guardrails_only,
-            skip_guardrails=skip_guardrails,
-        )
+        try:
+            self.data = await proxy_logging_obj.pre_call_hook(
+                user_api_key_dict=user_api_key_dict,
+                data=self.data,
+                call_type=route_type,
+                guardrails_only=guardrails_only,
+                skip_guardrails=skip_guardrails,
+            )
+        except Exception as e:
+            _redact_snapshot_when_guardrail_blocked(e, self.data)  # pyright: ignore[reportUnknownMemberType, reportUnknownArgumentType]  # self.data is the untyped request dict
+            raise
         await _enforce_guardrail_added_tag_budgets(
             data=self.data,
             tags_before_guardrails=self._tags_before_guardrails,
@@ -4516,8 +4531,9 @@ class ProxyBaseLLMRequestProcessing:
                     route_type=route_type,  # pyright: ignore[reportArgumentType]  # the proxy hands its route literal over as str, as the two calls above take it
                     llm_router=llm_router,
                 )
-            except BaseException:
+            except BaseException as e:
                 user_api_key_dict.matched_model_access_groups = requested_groups  # rebind-ok: undo the fallback
+                _redact_snapshot_when_guardrail_blocked(e, rate_limited_data)  # pyright: ignore[reportUnknownArgumentType]  # the untyped request dict
                 self.data = rate_limited_data
                 raise
         finally:
