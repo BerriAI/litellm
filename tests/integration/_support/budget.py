@@ -9,6 +9,8 @@ from typing import Final
 
 IMPORT_SECONDS_VARIABLE: Final = "INTEGRATION_IMPORT_SECONDS"
 READINESS_OVERRIDE_VARIABLE: Final = "INTEGRATION_PROXY_READY_SECONDS"
+DEADLINE_VARIABLE: Final = "INTEGRATION_DEADLINE"
+DEADLINE_REASON: Final = "integration deadline reached"
 READINESS_IMPORTS: Final = 12
 CALL_IMPORTS: Final = 6
 PROXY_IMPORT: Final = "import litellm.proxy.proxy_server"
@@ -62,3 +64,8 @@ def readiness_seconds(workers: int = 1) -> float:
 
 def case_timeout_seconds() -> float:
     return case_timeout_for(import_seconds())
+
+
+def deadline_passed() -> bool:
+    deadline: Final = os.environ.get(DEADLINE_VARIABLE)
+    return bool(deadline) and time.time() >= float(deadline)

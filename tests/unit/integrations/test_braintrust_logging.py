@@ -2,8 +2,8 @@ import json
 import os
 import unittest
 from datetime import datetime
-from typing import Final
-from unittest.mock import MagicMock, Mock, patch
+from typing import Final, Literal
+from unittest.mock import AsyncMock, MagicMock, Mock, patch
 
 import httpx
 import litellm
@@ -13,7 +13,7 @@ from litellm.litellm_core_utils import litellm_logging
 from litellm.integrations.braintrust_logging import BraintrustLogger
 
 
-class TestBraintrustLogger(unittest.TestCase):
+class TestBraintrustLogger(unittest.IsolatedAsyncioTestCase):
     @patch.dict(os.environ, {"BRAINTRUST_API_KEY": "test-env-api-key"})
     @patch.dict(os.environ, {"BRAINTRUST_API_BASE": "https://test-env-api.com/v1"})
     def test_init_with_env_var(self):
@@ -162,7 +162,7 @@ class TestBraintrustLogger(unittest.TestCase):
         mock_response = Mock()
         mock_response.json.return_value = {"id": "test-project-id"}
         mock_http_handler = MagicMock()
-        mock_http_handler.post = MagicMock(return_value=mock_response)
+        mock_http_handler.post = AsyncMock(return_value=mock_response)
         mock_get_http_handler.return_value = mock_http_handler
 
         # Setup
@@ -215,7 +215,7 @@ class TestBraintrustLogger(unittest.TestCase):
         mock_response = Mock()
         mock_response.json.return_value = {"id": "test-project-id"}
         mock_http_handler = MagicMock()
-        mock_http_handler.post = MagicMock(return_value=mock_response)
+        mock_http_handler.post = AsyncMock(return_value=mock_response)
         mock_get_http_handler.return_value = mock_http_handler
 
         # Setup
@@ -409,3 +409,86 @@ def test_braintrust_logger_initialization_reuses_instance(monkeypatch: pytest.Mo
 
     assert isinstance(first, BraintrustLogger)
     assert second is first
+
+
+_TEXT_PART: Final = {"type": "text", "text": "What is in this picture?"}
+_IMAGE_PART: Final = {"type": "image_url", "image_url": {"url": "data:image/png;base64,iVBORw0KGgoAAAANSUhEUg=="}}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("log_path", ["sync", "async"])
+@pytest.mark.parametrize(
+    ("strip_files", "logged_content"),
+    [(True, [_TEXT_PART]), (False, [_TEXT_PART, _IMAGE_PART])],
+)
+async def test_braintrust_event_input_drops_attachments_only_when_strip_base64_files_from_logs_is_on(
+    monkeypatch: pytest.MonkeyPatch,
+    log_path: Literal["sync", "async"],
+    strip_files: bool,
+    logged_content: list[dict[str, object]],
+) -> None:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    monkeypatch.setattr(litellm, "strip_base64_files_from_logs", strip_files)
+    logger: Final = BraintrustLogger(api_key="test-key", api_base="https://api.braintrustdata.com/v1")
+    logger.default_project_id = "default-project"
+    kwargs: Final = {
+        "messages": [{"role": "user", "content": [_TEXT_PART, _IMAGE_PART]}],
+        "litellm_params": {"metadata": {}},
+        "litellm_call_id": "call-attachment",
+        "standard_logging_object": {},
+    }
+    call_time: Final = datetime(2026, 1, 1)
+
+    with respx.mock(assert_all_called=True) as router:
+        insert: Final = router.post("https://api.braintrustdata.com/v1/project_logs/default-project/insert").mock(
+            return_value=httpx.Response(200, json={"ok": True})
+        )
+        match log_path:
+            case "sync":
+                logger.log_success_event(kwargs, None, call_time, call_time)
+            case "async":
+                await logger.async_log_success_event(kwargs, None, call_time, call_time)
+
+    event: Final = json.loads(insert.calls[0].request.content)["events"][0]
+    assert event["input"] == [{"role": "user", "content": logged_content}]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("log_path", ["sync", "async"])
+@pytest.mark.parametrize(
+    ("caller_metadata", "logged_version"),
+    [({"litellm_version": "caller-v1"}, "caller-v1"), ({"team": "search"}, "server-v2")],
+    ids=["caller-sends-a-version", "caller-sends-none"],
+)
+async def test_braintrust_event_keeps_the_callers_litellm_version_without_changing_the_shared_payload(
+    monkeypatch: pytest.MonkeyPatch,
+    log_path: Literal["sync", "async"],
+    caller_metadata: dict[str, str],
+    logged_version: str,
+) -> None:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    logger: Final = BraintrustLogger(api_key="test-key", api_base="https://api.braintrustdata.com/v1")
+    logger.default_project_id = "default-project"
+    payload: Final = {"id": "log-1", "litellm_version": "server-v2"}
+    kwargs: Final = {
+        "messages": [{"role": "user", "content": "hi"}],
+        "litellm_params": {"metadata": caller_metadata},
+        "litellm_call_id": "call-version",
+        "standard_logging_object": payload,
+    }
+    call_time: Final = datetime(2026, 1, 1)
+
+    with respx.mock(assert_all_called=True) as router:
+        insert: Final = router.post("https://api.braintrustdata.com/v1/project_logs/default-project/insert").mock(
+            return_value=httpx.Response(200, json={"ok": True})
+        )
+        match log_path:
+            case "sync":
+                logger.log_success_event(kwargs, None, call_time, call_time)
+            case "async":
+                await logger.async_log_success_event(kwargs, None, call_time, call_time)
+
+    event: Final = json.loads(insert.calls[0].request.content)["events"][0]
+    assert event["metadata"]["litellm_version"] == logged_version
+    assert event["metadata"]["id"] == "log-1"
+    assert payload["litellm_version"] == "server-v2"

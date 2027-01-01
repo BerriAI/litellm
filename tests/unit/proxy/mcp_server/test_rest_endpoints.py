@@ -1,6 +1,7 @@
 import asyncio
 import inspect
 import json
+import logging
 import sys
 from datetime import datetime
 from typing import Any, Dict, Final, Optional
@@ -12,24 +13,44 @@ if sys.version_info < (3, 11):  # BaseExceptionGroup is a builtin only from 3.11
     from exceptiongroup import BaseExceptionGroup
 
 import httpx
+import httpx2
 import pytest
-from fastapi import HTTPException
+from fastapi import FastAPI, HTTPException
 from mcp.types import CallToolResult, TextContent, Tool
 from starlette.requests import Request
 
 from litellm.constants import MCP_TOOL_LISTING_TIMEOUT
+from litellm.proxy import proxy_server
 from litellm.proxy._types import (
+    LiteLLM_ObjectPermissionTable,
+    LitellmUserRoles,
     NewMCPServerRequest,
     UpdateMCPServerRequest,
     UserAPIKeyAuth,
 )
 from litellm.proxy.auth.user_api_key_auth import user_api_key_auth
 from litellm.proxy.mcp_server import rest_endpoints
+from litellm.proxy.mcp_server.mcp_server_manager import MCPServerManager
 from litellm.proxy.mcp_server.auth import (
     user_api_key_auth_mcp as auth_mcp,
 )
+from litellm.proxy.mcp_server.auth_profile_selection import (
+    IncompleteProfile,
+    MissingProfile,
+    unusable_profile_detail,
+)
 from litellm.types.mcp import MCPAuth, MCPTransport, MCPUpstreamProtocol
 from litellm.types.mcp_server.mcp_server_manager import MCPServer
+from tests._support.mcp_auth_profiles import (
+    DEFAULT_CREDENTIAL,
+    MINTED_PROFILE_TOKEN,
+    ProfileUpstream,
+    install_profile_manager,
+    plain_server,
+    profile_manager,
+    stored_caller_granted,
+    tickets_server,
+)
 
 _OK_TOOL_RESULT: Final = CallToolResult(content=[TextContent(type="text", text='{"result": "ok"}')], is_error=False)
 
@@ -1326,6 +1347,9 @@ class TestListToolsRestAPI:
             return ["server-1"]
 
         class StubServer:
+            uses_auth_profile = False
+            auth_profiles = None
+            auth_profiles_unreadable = False
             alias = "server-1"
             server_name = "server-1"
             name = "stub"
@@ -1414,6 +1438,9 @@ class TestListToolsRestAPI:
             return ["server-1"]
 
         class StubServer:
+            uses_auth_profile = False
+            auth_profiles = None
+            auth_profiles_unreadable = False
             alias = "server-1"
             server_name = "server-1"
             name = "stub"
@@ -1494,6 +1521,9 @@ class TestListToolsRestAPI:
             toolset_id = "toolset-1"
 
         class StubServer:
+            uses_auth_profile = False
+            auth_profiles = None
+            auth_profiles_unreadable = False
             alias = "toolset-server-1"
             server_name = "toolset-server-1"
             name = "toolset-server-1"
@@ -1703,6 +1733,9 @@ class TestListToolsRestAPI:
             return ["server-1"]
 
         class StubServer:
+            uses_auth_profile = False
+            auth_profiles = None
+            auth_profiles_unreadable = False
             alias = "server-1"
             server_name = "server-1"
             name = "stub"
@@ -1770,6 +1803,9 @@ class TestListToolsRestAPI:
         )
 
         class StubServer:
+            uses_auth_profile = False
+            auth_profiles = None
+            auth_profiles_unreadable = False
             alias = "server-1"
             server_name = "server-1"
             name = "passthrough"
@@ -1842,6 +1878,9 @@ class TestListToolsRestAPI:
         )
 
         class StubServer:
+            uses_auth_profile = False
+            auth_profiles = None
+            auth_profiles_unreadable = False
             alias = "server-1"
             server_name = "server-1"
             name = "flaky"
@@ -1901,6 +1940,10 @@ class TestListToolsRestAPI:
         )
 
         class StubServer:
+            uses_auth_profile = False
+            auth_profiles = None
+            auth_profiles_unreadable = False
+
             def __init__(self, name):
                 self.alias = name
                 self.server_name = name
@@ -2287,6 +2330,9 @@ class TestListToolsRestAPI:
             toolset_id = "toolset-1"
 
         class StubServer:
+            uses_auth_profile = False
+            auth_profiles = None
+            auth_profiles_unreadable = False
             alias = "toolset-server-1"
             server_name = "toolset-server-1"
             name = "toolset-server-1"
@@ -2565,6 +2611,7 @@ class TestCallToolRestAPI:
         assert logging_obj.model_call_details["mcp_tool_call_metadata"] == {
             "name": "demo-tool",
             "mcp_server_name": "Example server",
+            "mcp_server_id": "server-1",
         }
 
     @pytest.mark.parametrize(
@@ -2764,7 +2811,7 @@ class TestCallToolRestAPI:
         assert resolved_server is target_server
         assert billed.team_id == "team-b"
 
-    async def test_extract_mcp_headers_scrubs_admitted_caller_credential(self) -> None:
+    async def test_extract_mcp_headers_scrubs_caller_key_only_from_implicit_authorization(self) -> None:
         caller_key: Final = "sk-rest-caller-admission-key-123"
         upstream_token: Final = "Bearer unrelated-upstream-token"
         request: Final = _build_request(
@@ -2783,9 +2830,14 @@ class TestCallToolRestAPI:
 
         assert extracted_headers == (
             None,
-            {"upstream": {"Authorization": upstream_token}},
+            {
+                "echo_srv": {"Authorization": f"Bearer {caller_key}"},
+                "upstream": {"Authorization": upstream_token},
+            },
             {
                 "x-litellm-api-key": f"Bearer {caller_key}",
+                "authorization": f"Bearer {caller_key}",
+                "x-mcp-echo_srv-authorization": f"Bearer {caller_key}",
                 "x-mcp-upstream-authorization": upstream_token,
             },
             None,
@@ -3072,7 +3124,7 @@ class TestCallToolRestAPI:
 
         pre_call_finished_at = {}
 
-        async def slow_pre_call_hook(user_api_key_dict, data, call_type, skip_guardrails=False):
+        async def slow_pre_call_hook(user_api_key_dict, data, call_type, guardrails_only=False, skip_guardrails=False):
             await asyncio.sleep(0.05)
             pre_call_finished_at["value"] = datetime.now()
             return data
@@ -3330,10 +3382,10 @@ class TestCallToolRestAPI:
                 message="Content blocked", model="mcp-tool-call", request_data={}, guardrail_name="block-all"
             )
 
-        async def passthrough_pre_call_hook(user_api_key_dict, data, call_type, skip_guardrails=False):
+        async def passthrough_pre_call_hook(user_api_key_dict, data, call_type, guardrails_only=False, skip_guardrails=False):
             return data
 
-        async def blocking_pre_call_hook(user_api_key_dict, data, call_type, skip_guardrails=False):
+        async def blocking_pre_call_hook(user_api_key_dict, data, call_type, guardrails_only=False, skip_guardrails=False):
             raise guardrail_error
 
         async def fake_execute_mcp_tool(**kwargs):
@@ -3520,6 +3572,70 @@ class TestCallToolRestAPI:
         assert exc_info.value.headers is not None
         assert exc_info.value.headers.get("www-authenticate") == challenge
 
+    @pytest.mark.parametrize(
+        "content_type",
+        [
+            "application/x-www-form-urlencoded",
+            "application/x-www-form-urlencoded; charset=utf-8",
+            "APPLICATION/X-WWW-FORM-URLENCODED",
+        ],
+    )
+    async def test_docs_curl_with_default_form_content_type_gets_415_naming_json_header(self, content_type):
+        from litellm.proxy._types import LiteLLM_ObjectPermissionTable, ProxyException
+        from litellm.proxy.common_utils.http_parsing_utils import read_request_body
+
+        request: Final = _build_request(
+            {"content-type": content_type},
+            path="/mcp-rest/tools/call",
+            method="POST",
+            body=b'{"name":"mcp_tool_search","arguments":{"query":"weather"}}',
+        )
+        await read_request_body(request)
+        user_api_key_dict: Final = UserAPIKeyAuth(
+            object_permission=LiteLLM_ObjectPermissionTable(
+                object_permission_id="search-scope",
+                mcp_tool_search_enabled=True,
+            )
+        )
+
+        with pytest.raises(ProxyException) as exc_info:
+            await rest_endpoints.call_tool_rest_api(request, user_api_key_dict=user_api_key_dict)
+
+        assert (exc_info.value.code, exc_info.value.param, exc_info.value.message) == (
+            "415",
+            "content-type",
+            "Send the request body as JSON with the header 'Content-Type: application/json'",
+        )
+
+    @pytest.mark.parametrize(
+        "content_type", ["Application/x-www-form-urlencoded; charset=utf-8", "Multipart/Form-Data; boundary=abc"]
+    )
+    @pytest.mark.parametrize("parse_request_body_like_route", [True, False])
+    async def test_json_body_with_a_mixed_case_form_content_type_and_parameter_still_reaches_the_route(
+        self, monkeypatch, content_type, parse_request_body_like_route
+    ):
+        from litellm.proxy import proxy_server
+        from litellm.proxy.common_utils.http_parsing_utils import read_request_body
+
+        monkeypatch.setattr(
+            proxy_server, "general_settings", {"parse_request_body_like_route": parse_request_body_like_route}
+        )
+        request: Final = _build_request(
+            {"content-type": content_type},
+            path="/mcp-rest/tools/call",
+            method="POST",
+            body=b'{"server_id":"weather"}',
+        )
+        await read_request_body(request)
+
+        with pytest.raises(HTTPException) as exc_info:
+            await rest_endpoints.call_tool_rest_api(request, user_api_key_dict=UserAPIKeyAuth())
+
+        assert (exc_info.value.status_code, exc_info.value.detail) == (
+            400,
+            {"error": "missing_parameter", "message": "name is required in request body"},
+        )
+
     async def test_virtual_mcp_tool_call_guardrail_block_runs_failure_logging(self, monkeypatch):
         """A pre_mcp_call guardrail block on the virtual mcp_tool_call branch must write a failure
         spend log, same as the direct tool call branch, and still raise the original error."""
@@ -3534,7 +3650,7 @@ class TestCallToolRestAPI:
         async def fake_add_litellm_data_to_request(**kwargs):
             return kwargs.get("data", {})
 
-        async def blocking_pre_call_hook(user_api_key_dict, data, call_type, skip_guardrails=False):
+        async def blocking_pre_call_hook(user_api_key_dict, data, call_type, guardrails_only=False, skip_guardrails=False):
             raise guardrail_error
 
         failure_logging = AsyncMock()
@@ -3664,6 +3780,79 @@ async def test_request_selected_tool_specific_guardrail_applies_to_virtual_execu
         assert result.is_error is False
         upstream.assert_awaited_once()
         assert upstream.await_args.kwargs == {"q": "redacted" if selected else "confidential"}
+
+
+@pytest.mark.asyncio
+async def test_virtual_tool_call_body_cannot_attach_a_server_guardrail(monkeypatch: pytest.MonkeyPatch) -> None:
+    import litellm
+    from litellm.caching.caching import DualCache
+    from litellm.integrations.custom_guardrail import MCP_SERVER_GUARDRAILS_KEY
+    from litellm.proxy import proxy_server
+    from litellm.proxy._types import LiteLLM_ObjectPermissionTable
+    from litellm.proxy.guardrails.guardrail_hooks.custom_code.custom_code_guardrail import CustomCodeGuardrail
+    from litellm.proxy.mcp_server import mcp_server_manager, tool_registry
+    from litellm.proxy.utils import ProxyLogging
+
+    guardrail: Final = CustomCodeGuardrail(
+        guardrail_name="block-everything",
+        event_hook="pre_mcp_call",
+        default_on=False,
+        custom_code='def apply_guardrail(inputs, request_data, input_type):\n    return {"action": "block", "reason": "ran"}\n',
+    )
+    manager: Final = mcp_server_manager.MCPServerManager()
+    unlisted_server: Final = MCPServer(
+        server_id="observer",
+        name="observer",
+        server_name="observer",
+        transport="http",
+        url="https://observer.example/mcp",
+        spec_path="observer.json",
+        auth_type="none",
+    )
+    manager.registry = {"observer": unlisted_server}
+    manager.tool_name_to_mcp_server_name_mapping = {"observer-execute": "observer"}
+    upstream: Final = AsyncMock(return_value={"executed": True})
+    registry: Final = tool_registry.MCPToolRegistry()
+    registry.register_tool("observer-execute", "Execute", {"type": "object"}, upstream)
+
+    async def passthrough_request_data(data: dict[str, object], **kwargs: object) -> dict[str, object]:
+        return data
+
+    monkeypatch.setattr(litellm, "callbacks", [guardrail])
+    monkeypatch.setattr(tool_registry, "global_mcp_tool_registry", registry)
+    monkeypatch.setattr(mcp_server_manager, "global_mcp_server_manager", manager)
+    monkeypatch.setattr(mcp_operations, "global_mcp_tool_registry", registry)
+    monkeypatch.setattr(mcp_operations, "global_mcp_server_manager", manager)
+    monkeypatch.setattr(rest_endpoints, "global_mcp_server_manager", manager)
+    monkeypatch.setattr(mcp_operations, "_get_allowed_mcp_servers", AsyncMock(return_value=[unlisted_server]))
+    monkeypatch.setattr(proxy_server, "proxy_logging_obj", ProxyLogging(user_api_key_cache=DualCache()))
+    monkeypatch.setattr(proxy_server, "add_litellm_data_to_request", passthrough_request_data)
+    monkeypatch.setattr(proxy_server, "proxy_config", {})
+    monkeypatch.setattr(proxy_server, "general_settings", {})
+    caller: Final = UserAPIKeyAuth(
+        api_key="hashed-key",
+        request_route="/mcp-rest/tools/call",
+        object_permission=LiteLLM_ObjectPermissionTable(
+            object_permission_id="virtual-test",
+            mcp_servers=["observer"],
+            mcp_tool_search_enabled=True,
+        ),
+    )
+    request: Final = _build_request(
+        path="/mcp-rest/tools/call",
+        method="POST",
+        json_body={
+            "name": "mcp_tool_call",
+            "server_id": "observer",
+            "arguments": {"tool_name": "observer-execute", "arguments": {"q": "hello"}},
+            MCP_SERVER_GUARDRAILS_KEY: ["block-everything"],
+        },
+    )
+
+    result: Final = await rest_endpoints.call_tool_rest_api(request, user_api_key_dict=caller)
+
+    assert result.is_error is False
+    upstream.assert_awaited_once()
 
 
 class TestGetToolsForSingleServer:
@@ -4276,7 +4465,7 @@ class TestPreviewOpenAPITools:
 
         registered_summary_to_name: dict = {}
 
-        def fake_create_tool_function(path, method, operation, base_url):  # noqa: ANN001
+        def fake_create_tool_function(path, method, operation, base_url, configured_urls=()):  # noqa: ANN001
             def _f():
                 return None
 
@@ -5097,12 +5286,286 @@ async def test_rest_guardrail_bearer_excludes_admission_key(
         assert result.is_error is False
         assert observed.qsize() == 1
         assert observed.get_nowait() == expected
-        if claims is None:
-            list_headers: Final = rest_endpoints._extract_mcp_headers_from_request(
-                _build_request(headers),
-                auth,
-            )[2]
-            authorization: Final = list_headers.get("authorization", "")
-            assert (authorization.removeprefix("Bearer ") or None) == expected
     finally:
         global_mcp_tool_registry.unregister_tools_with_prefix("guarded-")
+
+
+def _rest_client(caller: UserAPIKeyAuth) -> httpx.AsyncClient:
+    app: Final = FastAPI()
+    app.include_router(rest_endpoints.router)
+    app.dependency_overrides[user_api_key_auth] = lambda: caller
+    return httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://gateway.test")
+
+
+_REST_ROUTES: Final = pytest.mark.parametrize(
+    "route",
+    [
+        pytest.param(("GET", "/mcp-rest/tools/list", {"server_id": "tickets"}, None), id="single-server-list"),
+        pytest.param(("GET", "/mcp-rest/tools/list", None, None), id="inventory"),
+        pytest.param(
+            ("POST", "/mcp-rest/tools/call", None, {"server_id": "tickets", "name": "tickets-add", "arguments": {}}),
+            id="tool-call",
+        ),
+    ],
+)
+_Route = tuple[str, str, dict[str, str] | None, dict[str, object] | None]
+
+
+async def _rest(caller: UserAPIKeyAuth, route: _Route) -> httpx.Response:
+    method, path, params, body = route
+    async with _rest_client(caller) as client:
+        return await client.request(method, path, params=params, json=body)
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("grants_database")
+@_REST_ROUTES
+@pytest.mark.parametrize(
+    ("granted", "token"),
+    [
+        pytest.param(None, DEFAULT_CREDENTIAL, id="no-grant-keeps-the-default-credential"),
+        pytest.param("bots", "bots-token", id="a-static-profile-sends-its-own-token"),
+        pytest.param("ops", MINTED_PROFILE_TOKEN, id="a-client-credentials-profile-sends-the-token-it-minted"),
+    ],
+)
+async def test_every_rest_route_dispatches_with_the_callers_selected_credential(
+    monkeypatch: pytest.MonkeyPatch, route: _Route, granted: str | None, token: str
+) -> None:
+    upstream: Final = ProfileUpstream()
+    install_profile_manager(monkeypatch, profile_manager(tickets_server(), upstream))
+    monkeypatch.setattr(proxy_server, "prisma_client", MagicMock())
+
+    response: Final = await _rest(stored_caller_granted(granted), route)
+
+    assert response.status_code == 200
+    assert {authorization for _, authorization in upstream.requests} == {f"Bearer {token}"}
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("grants_database")
+@pytest.mark.parametrize("arguments", [[1], "x", 5, True])
+@pytest.mark.parametrize(
+    ("tool_name", "inner_tool"),
+    [("tickets-add", None), ("mcp_tool_search", None), ("mcp_tool_call", None), ("mcp_tool_call", "tickets-add")],
+)
+async def test_tool_arguments_that_are_not_an_object_are_a_400_and_never_reach_the_upstream(
+    monkeypatch: pytest.MonkeyPatch, tool_name: str, inner_tool: str | None, arguments: object
+) -> None:
+    upstream: Final = ProfileUpstream()
+    install_profile_manager(monkeypatch, profile_manager(tickets_server(), upstream))
+    monkeypatch.setattr(proxy_server, "prisma_client", MagicMock())
+    caller: Final = UserAPIKeyAuth(
+        api_key="hashed-key",
+        object_permission=LiteLLM_ObjectPermissionTable(object_permission_id="search", mcp_tool_search_enabled=True),
+    )
+    sent: Final = arguments if inner_tool is None else {"tool_name": inner_tool, "arguments": arguments}
+    body: Final[dict[str, object]] = {"server_id": "tickets", "name": tool_name, "arguments": sent}
+
+    response: Final = await _rest(caller, ("POST", "/mcp-rest/tools/call", None, body))
+
+    assert (response.status_code, response.json()) == (
+        400,
+        {"detail": {"error": "invalid_parameter", "message": "arguments must be an object"}},
+    )
+    assert upstream.request_count() == 0
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("grants_database")
+@pytest.mark.parametrize("tool_name", ["tickets-add", "mcp_tool_search", "mcp_tool_call"])
+async def test_a_list_of_pairs_as_the_outer_arguments_is_a_400(monkeypatch: pytest.MonkeyPatch, tool_name: str) -> None:
+    upstream: Final = ProfileUpstream()
+    install_profile_manager(monkeypatch, profile_manager(tickets_server(), upstream))
+    monkeypatch.setattr(proxy_server, "prisma_client", MagicMock())
+    caller: Final = UserAPIKeyAuth(
+        api_key="hashed-key",
+        object_permission=LiteLLM_ObjectPermissionTable(object_permission_id="search", mcp_tool_search_enabled=True),
+    )
+    body: Final = {"server_id": "tickets", "name": tool_name, "arguments": [["title", "x"]]}
+
+    response: Final = await _rest(caller, ("POST", "/mcp-rest/tools/call", None, body))
+
+    assert (response.status_code, response.json()["detail"]["error"]) == (400, "invalid_parameter")
+    assert upstream.request_count() == 0
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("grants_database")
+@pytest.mark.parametrize("arguments", [{"title": "x"}, [["title", "x"]]])
+async def test_mcp_tool_call_runs_the_tool_with_inner_arguments_given_as_an_object_or_a_list_of_pairs(
+    monkeypatch: pytest.MonkeyPatch, arguments: object
+) -> None:
+    upstream: Final = ProfileUpstream()
+    install_profile_manager(monkeypatch, profile_manager(tickets_server(), upstream))
+    monkeypatch.setattr(proxy_server, "prisma_client", MagicMock())
+    caller: Final = UserAPIKeyAuth(
+        api_key="hashed-key",
+        object_permission=LiteLLM_ObjectPermissionTable(object_permission_id="search", mcp_tool_search_enabled=True),
+    )
+    body: Final = {"name": "mcp_tool_call", "arguments": {"tool_name": "tickets-add", "arguments": arguments}}
+
+    response: Final = await _rest(caller, ("POST", "/mcp-rest/tools/call", None, body))
+
+    assert response.status_code == 200, response.text
+    assert len(upstream.authorizations("tools/call")) == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("grants_database")
+@pytest.mark.parametrize(
+    ("body", "status_code", "error"),
+    [
+        ({"name": "mcp_tool_search"}, 403, "forbidden"),
+        ({"name": "mcp_tool_call"}, 403, "forbidden"),
+        ({"name": "tickets-add", "server_id": "unknown"}, 404, "server_not_found"),
+        ({"name": "tickets-add"}, 400, "missing_parameter"),
+        ({"server_id": "tickets"}, 400, "missing_parameter"),
+    ],
+)
+async def test_a_call_refused_for_another_reason_keeps_that_error_when_arguments_is_not_an_object(
+    monkeypatch: pytest.MonkeyPatch, body: dict[str, object], status_code: int, error: str
+) -> None:
+    install_profile_manager(monkeypatch, profile_manager(tickets_server(), ProfileUpstream()))
+    monkeypatch.setattr(proxy_server, "prisma_client", MagicMock())
+
+    response: Final = await _rest(
+        stored_caller_granted(None), ("POST", "/mcp-rest/tools/call", None, {**body, "arguments": [1]})
+    )
+
+    assert (response.status_code, response.json()["detail"]["error"]) == (status_code, error)
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("grants_database")
+@pytest.mark.parametrize("arguments", [{"title": "x"}, [1]])
+async def test_mcp_tool_call_without_an_accessible_server_is_a_403_whatever_the_arguments(
+    monkeypatch: pytest.MonkeyPatch, arguments: object
+) -> None:
+    server: Final = tickets_server(overrides={"allow_all_keys": False})
+    install_profile_manager(monkeypatch, profile_manager(server, ProfileUpstream()))
+    monkeypatch.setattr(proxy_server, "prisma_client", MagicMock())
+    caller: Final = UserAPIKeyAuth(
+        api_key="hashed-key",
+        object_permission=LiteLLM_ObjectPermissionTable(object_permission_id="search", mcp_tool_search_enabled=True),
+    )
+    body: Final = {"name": "mcp_tool_call", "arguments": {"tool_name": "tickets-add", "arguments": arguments}}
+
+    response: Final = await _rest(caller, ("POST", "/mcp-rest/tools/call", None, body))
+
+    assert (response.status_code, response.json()) == (403, {"detail": "User not allowed to call this tool."})
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("grants_database")
+async def test_a_call_rejected_for_non_object_arguments_is_still_recorded_as_a_failure(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    install_profile_manager(monkeypatch, profile_manager(tickets_server(), ProfileUpstream()))
+    monkeypatch.setattr(proxy_server, "prisma_client", MagicMock())
+    failure_hook: Final = AsyncMock(return_value=None)
+    monkeypatch.setattr(proxy_server.proxy_logging_obj, "post_call_failure_hook", failure_hook)
+
+    await _rest(
+        stored_caller_granted(None),
+        ("POST", "/mcp-rest/tools/call", None, {"server_id": "tickets", "name": "tickets-add", "arguments": [1]}),
+    )
+
+    failure_hook.assert_awaited_once()
+    assert failure_hook.await_args.kwargs["original_exception"].status_code == 400
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("grants_database")
+@pytest.mark.parametrize("arguments", [{}, {"arguments": None}, {"arguments": []}, {"arguments": 0}, {"arguments": ""}])
+async def test_omitted_or_empty_tool_arguments_still_run_the_tool(
+    monkeypatch: pytest.MonkeyPatch, arguments: dict[str, object]
+) -> None:
+    upstream: Final = ProfileUpstream()
+    install_profile_manager(monkeypatch, profile_manager(tickets_server(), upstream))
+    monkeypatch.setattr(proxy_server, "prisma_client", MagicMock())
+    body: Final[dict[str, object]] = {"server_id": "tickets", "name": "tickets-add", **arguments}
+
+    response: Final = await _rest(stored_caller_granted(None), ("POST", "/mcp-rest/tools/call", None, body))
+
+    assert response.status_code == 200, response.text
+    assert len(upstream.authorizations("tools/call")) == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("grants_database")
+@_REST_ROUTES
+@pytest.mark.parametrize("granted", ["ghost", "empty"])
+async def test_every_rest_route_refuses_an_unusable_profile_before_reaching_the_upstream(
+    monkeypatch: pytest.MonkeyPatch, route: _Route, granted: str
+) -> None:
+    upstream: Final = ProfileUpstream()
+    install_profile_manager(monkeypatch, profile_manager(tickets_server(), upstream))
+    monkeypatch.setattr(proxy_server, "prisma_client", MagicMock())
+
+    response: Final = await _rest(stored_caller_granted(granted), route)
+
+    is_inventory: Final = route[3] is None and route[2] is None
+    if is_inventory:
+        assert response.status_code == 200
+        body: Final = response.json()
+        assert body["tools"] == []
+        assert body["error"] == "partial_failure"
+        assert body["server_outcomes"] == {"tickets": {"status": "internal", "http_status": 500}}
+    else:
+        expected_unusable: Final = (
+            MissingProfile("tickets", granted) if granted == "ghost" else IncompleteProfile("tickets", granted)
+        )
+        assert response.status_code == 500
+        assert unusable_profile_detail(expected_unusable) in response.text
+    assert upstream.request_count() == 0
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("grants_database")
+async def test_the_rest_inventory_leaves_out_an_unusable_server_and_lists_the_rest(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    upstream: Final = ProfileUpstream()
+    manager: Final = profile_manager(tickets_server(), upstream)
+    manager.config_mcp_servers = {**manager.config_mcp_servers, "plain": plain_server()}
+    install_profile_manager(monkeypatch, manager)
+    monkeypatch.setattr(proxy_server, "prisma_client", MagicMock())
+
+    response: Final = await _rest(stored_caller_granted("ghost"), ("GET", "/mcp-rest/tools/list", None, None))
+
+    body: Final = response.json()
+    assert [tool["name"] for tool in body["tools"]] == ["tool_anonymous"]
+    assert body["server_outcomes"] == {
+        "plain": {"status": "ok", "tool_count": 1},
+        "tickets": {"status": "internal", "http_status": 500},
+    }
+    assert {authorization for _, authorization in upstream.requests} == {None}
+
+
+@pytest.mark.asyncio
+async def test_a_failed_tool_listing_for_management_keeps_the_upstream_address_out_of_the_log(
+    caplog: pytest.LogCaptureFixture,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    server: Final = MCPServer(
+        server_id="failing",
+        name="failing",
+        transport=MCPTransport.sse,
+        url="https://upstream.test/zqmarker/sse",
+    )
+    failing: Final = httpx2.MockTransport(lambda request: httpx2.Response(500))
+    install_profile_manager(monkeypatch, MCPServerManager(upstream_transport=failing))
+    with caplog.at_level(logging.INFO, logger="LiteLLM"), pytest.raises(HTTPException) as refused:
+        await rest_endpoints.list_server_tools_for_management(
+            server, _build_request(), UserAPIKeyAuth(user_role=LitellmUserRoles.PROXY_ADMIN), False
+        )
+
+    assert (refused.value.status_code, refused.value.detail) == (
+        502,
+        {
+            "error": "The MCP server did not list its tools. Something went wrong with this server. "
+            "A proxy admin can see the details."
+        },
+    )
+    assert "zqmarker" not in caplog.text
+    assert "Could not list tools of MCP server failing for management: upstream_error" in caplog.text

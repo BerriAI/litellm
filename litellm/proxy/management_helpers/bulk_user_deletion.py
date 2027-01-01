@@ -12,13 +12,14 @@ user row delete lands or none of them does.
 import asyncio
 import json
 from collections.abc import Awaitable, Iterable, Mapping, Sequence
+from collections.abc import Set as AbstractSet
 from dataclasses import dataclass
 from datetime import timedelta
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Final, Literal
 
 from fastapi import HTTPException
-from typing_extensions import ReadOnly, TypedDict
+from typing_extensions import LiteralString, ReadOnly, TypedDict
 
 from litellm._logging import verbose_proxy_logger
 from litellm.integrations.prometheus import PrometheusLogger
@@ -30,7 +31,8 @@ from litellm.proxy._types import (
     UserAPIKeyAuth,
 )
 from litellm.proxy.auth.auth_checks import delete_cache_key_objects, get_jwt_key_mapping_cache_keys_for_tokens
-from litellm.proxy.common_utils.auth_cache_invalidation_pubsub import evict_and_broadcast
+from litellm.proxy.chat_store import PrismaChatStore
+from litellm.proxy.common_utils.cache_invalidation_pubsub import evict_and_broadcast
 from litellm.proxy.common_utils.user_api_key_cache import UserApiKeyCache
 from litellm.proxy.hooks.key_management_event_hooks import KeyManagementEventHooks
 from litellm.proxy.hooks.user_management_event_hooks import UserManagementEventHooks
@@ -46,11 +48,13 @@ from litellm.proxy.management_helpers.access_group_team_sync import (
     TEAM_ADVISORY_LOCK_SQL,
     USER_ROWS_LOCK_SQL,
 )
+from litellm.proxy.spend_tracking.committed_spend import drop_committed_spend
 from litellm.proxy.utils import PrismaClient, ProxyLogging
+from litellm.redis.stores.spend_counters import user_counter
 from litellm.repositories.table_repositories import (
     OrganizationMembershipRepository,
-    TeamMembershipRepository,
 )
+from litellm.repositories.team_membership_repository import TeamMembershipRepository
 from litellm.repositories.team_repository import TeamRepository
 from litellm.repositories.user_repository import UserRepository
 from litellm.types.proxy.management_endpoints.internal_user_endpoints import (
@@ -72,6 +76,9 @@ if TYPE_CHECKING:
 _AUDIT_LOG_CONCURRENCY: Final = 10
 _BATCH_TX_TIMEOUT: Final = timedelta(seconds=60)
 _USER_DELETE_ATTEMPTS: Final = 3
+_GLOBAL_ADMIN_ROLES: Final = frozenset(
+    {LitellmUserRoles.PROXY_ADMIN.value, LitellmUserRoles.PROXY_ADMIN_VIEW_ONLY.value}
+)
 
 _UserKeys = Literal["delete", "keep"]
 
@@ -133,7 +140,7 @@ class _DeletedUserRows:
     users: int
 
 
-def _team_not_found(team_id: str) -> ManagementProblem:
+def team_not_found(team_id: str) -> ManagementProblem:
     return ManagementProblem(
         ProblemDetail(
             type=f"{PROBLEM_TYPE_BASE}team-not-found",
@@ -144,7 +151,7 @@ def _team_not_found(team_id: str) -> ManagementProblem:
     )
 
 
-def _forbidden(detail: str) -> ManagementProblem:
+def forbidden(detail: str) -> ManagementProblem:
     return ManagementProblem(
         ProblemDetail(type=f"{PROBLEM_TYPE_BASE}forbidden", title="Forbidden", status=403, detail=detail)
     )
@@ -178,8 +185,28 @@ def _membership_tx_db(tx: "Prisma") -> "TableActions[prisma_models.LiteLLM_TeamM
     return tx.litellm_teammembership  # pyright: ignore[reportReturnType]  # TableActions widens the generated inputs to Mapping, as the repositories do
 
 
-def _token_tx_db(tx: "Prisma") -> "TableActions[prisma_models.LiteLLM_VerificationToken]":
-    return tx.litellm_verificationtoken  # pyright: ignore[reportReturnType]  # TableActions widens the generated inputs to Mapping, as the repositories do
+# Keys are selected by their owner when the delete runs, so the deleted set is exactly the returned rows: a key moved
+# away after any earlier read survives, and a key moved in is deleted with the rest.
+_DELETE_USER_KEYS_SQL: Final = 'DELETE FROM "LiteLLM_VerificationToken" WHERE user_id = ANY($1::text[]) RETURNING *'
+_DELETE_TEAM_USER_KEYS_SQL: Final = (
+    'DELETE FROM "LiteLLM_VerificationToken" WHERE team_id = $1 AND user_id = ANY($2::text[]) RETURNING *'
+)
+
+
+async def _delete_owned_keys(
+    prisma_client: PrismaClient, tx: "Prisma", sql: LiteralString, *owner: str | Sequence[str]
+) -> _DeletedKeys:
+    from prisma.models import (  # noqa: PLC0415  # local import: prisma may be ungenerated at module load in some tools
+        LiteLLM_VerificationToken as PrismaVerificationToken,
+    )
+
+    keys: Final = tuple(await tx.query_raw(sql, *owner, model=PrismaVerificationToken))
+    # Read outside the transaction, which still sees the JWT mappings this delete cascades.
+    jwt_mapping_cache_keys: Final = await get_jwt_key_mapping_cache_keys_for_tokens(
+        hashed_tokens=tuple(k.token for k in keys),
+        prisma_client=prisma_client,
+    )
+    return _DeletedKeys(keys=keys, jwt_mapping_cache_keys=jwt_mapping_cache_keys)
 
 
 def _invitation_tx_db(tx: "Prisma") -> "TableActions[prisma_models.LiteLLM_InvitationLink]":
@@ -244,7 +271,7 @@ async def _remove_members_from_team(
     await tx.query_raw(TEAM_ADVISORY_LOCK_SQL, team_id)
     roster: Final = await TeamRepository(prisma_client).get_members_with_roles_locked(tx, team_id)
     if roster is None:
-        raise _team_not_found(team_id)
+        raise team_not_found(team_id)
 
     requested_ids: Final = frozenset(r.user_id for r in members if r.user_id is not None)
     requested_emails: Final = frozenset(r.user_email for r in members if r.user_id is None and r.user_email)
@@ -269,11 +296,6 @@ async def _remove_members_from_team(
         for i, r in enumerate(requests)
         if any(_addresses_member(m, r) for m in removed_members) or any(_addresses_user(u, r) for u in stale_rows)
     )
-    keys: Final = await _token_tx_db(tx).find_many(where=_team_users_filter(team_id, cleanup_ids))
-    jwt_mapping_cache_keys: Final = await get_jwt_key_mapping_cache_keys_for_tokens(
-        hashed_tokens=tuple(k.token for k in keys),
-        prisma_client=prisma_client,
-    )
 
     if removed_members:
         roster_data: Final[_RosterData] = {
@@ -286,15 +308,17 @@ async def _remove_members_from_team(
     if stale_ids:
         _ = await tx.execute_raw(DETACH_TEAM_FROM_USERS_SQL, team_id, sorted(stale_ids))
     await _membership_tx_db(tx).delete_many(where=_team_users_filter(team_id, cleanup_ids))
-    if keys:
+    deleted: Final = await _delete_owned_keys(
+        prisma_client, tx, _DELETE_TEAM_USER_KEYS_SQL, team_id, sorted(cleanup_ids)
+    )
+    if deleted.keys:
         await persist_deleted_verification_tokens(
-            keys=keys,  # pyright: ignore[reportArgumentType]  # generated row model carries the same columns as LiteLLM_VerificationToken
+            keys=list(deleted.keys),  # pyright: ignore[reportArgumentType]  # generated row model carries the same columns as LiteLLM_VerificationToken
             prisma_client=prisma_client,
             user_api_key_dict=user_api_key_dict,
             litellm_changed_by=None,
             tx=tx,
         )
-        await _token_tx_db(tx).delete_many(where=_team_users_filter(team_id, cleanup_ids))
 
     return _TeamRemoval(
         team=LiteLLM_TeamTable(
@@ -304,8 +328,8 @@ async def _remove_members_from_team(
         ),
         removed=cleanup_ids,
         matched=matched,
-        deleted_keys=tuple(keys),
-        jwt_mapping_cache_keys=jwt_mapping_cache_keys,
+        deleted_keys=deleted.keys,
+        jwt_mapping_cache_keys=deleted.jwt_mapping_cache_keys,
     )
 
 
@@ -341,10 +365,10 @@ async def bulk_remove_team_members(
 ) -> tuple[TeamMemberDeleteResult, ...]:
     team: Final = await TeamRepository(prisma_client).find_by_id(team_id)
     if team is None:
-        raise _team_not_found(team_id)
+        raise team_not_found(team_id)
 
     if not await get_team_access().allows(user_api_key_dict, team, TEAM_OR_ORG_ADMIN):
-        raise _forbidden(
+        raise forbidden(
             "Call not allowed. User not proxy admin OR team admin OR org admin for this team. "
             f"route='/management/v1/teams/{team_id}/members/bulk_delete'"
         )
@@ -399,13 +423,24 @@ async def _caller_admin_org_ids(prisma_client: PrismaClient, user_api_key_dict: 
     return frozenset(m.organization_id for m in memberships if m.organization_id)
 
 
-def _scope_error(user_id: str, target_org_ids: frozenset[str], caller_admin_org_ids: frozenset[str]) -> str | None:
-    if target_org_ids and target_org_ids <= caller_admin_org_ids:
+def _global_admin_error(user_id: str, target_role: str | None) -> str | None:
+    if target_role not in _GLOBAL_ADMIN_ROLES:
         return None
     return (
-        f"User {user_id} is not within your admin scope. "
-        "Only PROXY_ADMIN may delete users outside your administered organizations."
+        f"User {user_id} is a global admin. "
+        "Only PROXY_ADMIN may delete a global PROXY_ADMIN or PROXY_ADMIN_VIEW_ONLY user."
     )
+
+
+def delete_scope_error(
+    user_id: str, target_role: str | None, target_org_ids: AbstractSet[str], caller_admin_org_ids: AbstractSet[str]
+) -> str | None:
+    if not target_org_ids or not target_org_ids <= caller_admin_org_ids:
+        return (
+            f"User {user_id} is not within your admin scope. "
+            "Only PROXY_ADMIN may delete users outside your administered organizations."
+        )
+    return _global_admin_error(user_id, target_role)
 
 
 async def _delete_user_keys(
@@ -415,21 +450,16 @@ async def _delete_user_keys(
     user_api_key_dict: UserAPIKeyAuth,
     litellm_changed_by: str | None,
 ) -> _DeletedKeys:
-    keys: Final = await _token_tx_db(tx).find_many(where=_in_filter("user_id", user_ids))
-    jwt_mapping_cache_keys: Final = await get_jwt_key_mapping_cache_keys_for_tokens(
-        hashed_tokens=tuple(k.token for k in keys),
-        prisma_client=prisma_client,
-    )
-    if keys:
+    deleted: Final = await _delete_owned_keys(prisma_client, tx, _DELETE_USER_KEYS_SQL, sorted(user_ids))
+    if deleted.keys:
         await persist_deleted_verification_tokens(
-            keys=keys,  # pyright: ignore[reportArgumentType]  # generated row model carries the same columns as LiteLLM_VerificationToken
+            keys=list(deleted.keys),  # pyright: ignore[reportArgumentType]  # generated row model carries the same columns as LiteLLM_VerificationToken
             prisma_client=prisma_client,
             user_api_key_dict=user_api_key_dict,
             litellm_changed_by=litellm_changed_by,
             tx=tx,
         )
-        await _token_tx_db(tx).delete_many(where=_in_filter("user_id", user_ids))
-    return _DeletedKeys(keys=tuple(keys), jwt_mapping_cache_keys=jwt_mapping_cache_keys)
+    return deleted
 
 
 async def _delete_user_rows(
@@ -489,8 +519,10 @@ async def _delete_users_tx(
     taking one team's lock after writing a member it shares would deadlock against that push. The
     user rows are then locked through ``USER_ROWS_LOCK_SQL``, before the per-team rewrites touch them.
     A push that committed while this waited on those rows can have added a user to a team ``teams_of``
-    missed, so the teams are read again under the row locks and an unlocked one returns them for a retry."""
+    missed, so the teams are read again under the row locks and an unlocked one returns them for a retry.
+    A caller below PROXY_ADMIN is refused, before any write, when a locked row now holds a global admin role."""
     user_ids: Final = frozenset(u.user_id for u in users)
+    caller_is_proxy_admin: Final = user_api_key_dict.user_role == LitellmUserRoles.PROXY_ADMIN.value
     async with prisma_client.tx(timeout=_BATCH_TX_TIMEOUT) as tx:
         existing_team_ids: Final = frozenset(
             t.team_id for t in await _team_tx_db(tx).find_many(where=_in_filter("team_id", _all_teams(teams_of)))
@@ -501,9 +533,19 @@ async def _delete_users_tx(
         team_rows: Final = await _team_tx_db(tx).find_many(where=_in_filter("team_id", existing_team_ids))
         team_ids: Final = tuple(sorted(t.team_id for t in team_rows))
         alias_of: Final = MappingProxyType({t.team_id: t.team_alias for t in team_rows})
+        locked_users: Final = await _user_tx_db(tx).find_many(where=_in_filter("user_id", user_ids))
+        refusal: Final = (
+            None
+            if caller_is_proxy_admin
+            else next(
+                filter(None, (_global_admin_error(u.user_id, u.user_role) for u in locked_users)),
+                None,
+            )
+        )
+        if refusal is not None:
+            raise HTTPException(status_code=403, detail={"error": refusal})
         current_teams_of: Final = _teams_of(
-            await _user_tx_db(tx).find_many(where=_in_filter("user_id", user_ids)),
-            await _membership_tx_db(tx).find_many(where=_in_filter("user_id", user_ids)),
+            locked_users, await _membership_tx_db(tx).find_many(where=_in_filter("user_id", user_ids))
         )
         if not _all_teams(current_teams_of) <= _all_teams(teams_of):
             return _TeamsChanged(teams_of=current_teams_of)
@@ -585,6 +627,9 @@ async def _after_users_deleted(
     )
     await evict_and_broadcast(cache_keys=deletion.jwt_mapping_cache_keys, user_api_key_cache=user_api_key_cache)
     await evict_and_broadcast(cache_keys=sorted(user_ids), user_api_key_cache=user_api_key_cache)
+    from litellm.proxy.proxy_server import spend_counter_store
+
+    await drop_committed_spend(spend_counter_store, tuple(user_counter(user_id) for user_id in sorted(user_ids)))
     for removal in deletion.removals.values():
         _emit_team_members_metric(removal.team)
 
@@ -596,10 +641,13 @@ async def delete_users_from_current_teams(
     user_api_key_cache: UserApiKeyCache,
     proxy_logging_obj: ProxyLogging | None,
     litellm_changed_by: str | None,
+    user_keys: _UserKeys = "keep",
 ) -> int | str:
     """Deletes the users and the rows referencing them after taking them off every team they are on once
     their rows are locked, so a group push that added them while the caller cleaned up cannot leave them
-    listed. Their keys are left for the caller. Returns how many users were deleted, or why none were."""
+    listed. When ``user_keys`` is ``"delete"`` their keys go in the same transaction, then the chats of the users
+    and of the keys it deleted, else the keys are left for the caller. Returns how many users were deleted, or
+    why none were."""
     unique_ids: Final = frozenset(user_ids)
     users: Final = await UserRepository(prisma_client).table.find_many(where=_in_filter("user_id", unique_ids))
     if not users:
@@ -608,13 +656,17 @@ async def delete_users_from_current_teams(
         where=_in_filter("user_id", unique_ids)
     )
     deletion: Final = await _delete_users_on_current_teams(
-        prisma_client, users, _teams_of(users, memberships), "keep", user_api_key_dict, litellm_changed_by
+        prisma_client, users, _teams_of(users, memberships), user_keys, user_api_key_dict, litellm_changed_by
     )
     if isinstance(deletion, str):
         return deletion
     await _after_users_deleted(
         deletion, unique_ids, user_api_key_dict, user_api_key_cache, proxy_logging_obj, litellm_changed_by
     )
+    if user_keys == "delete":
+        await PrismaChatStore(prisma_client).delete_for_principals(
+            user_ids=sorted(unique_ids), key_hashes=deletion.deleted_key_tokens
+        )
     return deletion.deleted_users
 
 
@@ -672,7 +724,7 @@ async def bulk_delete_users(
     caller_is_proxy_admin: Final = user_api_key_dict.user_role == LitellmUserRoles.PROXY_ADMIN.value
     caller_admin_org_ids: Final = await _caller_admin_org_ids(prisma_client, user_api_key_dict)
     if not caller_is_proxy_admin and not caller_admin_org_ids:
-        raise _forbidden("Only PROXY_ADMIN or ORG_ADMIN users may delete users.")
+        raise forbidden("Only PROXY_ADMIN or ORG_ADMIN users may delete users.")
 
     unique_ids: Final = frozenset(data.user_ids)
     rows: Final = await UserRepository(prisma_client).table.find_many(where=_in_filter("user_id", unique_ids))
@@ -693,7 +745,7 @@ async def bulk_delete_users(
         org_ids: Final = frozenset(
             m.organization_id for m in target_memberships if m.user_id == user_id and m.organization_id
         )
-        return _scope_error(user_id, org_ids, caller_admin_org_ids)
+        return delete_scope_error(user_id, rows_by_id[user_id].user_role, org_ids, caller_admin_org_ids)
 
     precheck_errors: Final = MappingProxyType({uid: precheck_error(uid) for uid in unique_ids})
     candidates: Final = tuple(rows_by_id[uid] for uid in sorted(unique_ids) if precheck_errors[uid] is None)

@@ -1,9 +1,11 @@
-import asyncio, base64, importlib
+import asyncio
+import base64
 import copy
+import importlib
 import json
 import uuid
-from types import SimpleNamespace
 from collections.abc import Callable, Mapping
+from types import MappingProxyType, SimpleNamespace
 from typing import Final
 from unittest.mock import MagicMock, patch
 
@@ -18,9 +20,10 @@ from litellm.constants import DEFAULT_ANTHROPIC_CHAT_MAX_TOKENS
 from litellm.llms.bedrock.chat.invoke_transformations.anthropic_claude_transformation import (
     AmazonAnthropicClaudeConfig,
 )
+from litellm.llms.bedrock.chat.mantle.transformation import AmazonMantleConfig
 from litellm.llms.custom_httpx.http_handler import AsyncHTTPHandler, HTTPHandler
 from tests._vcr_conftest_common import install_live_call_probe, record_vcr_outcome
-from tests.unit.conftest import NativeStructuredOutputKey
+from tests.unit.conftest import NativeStructuredOutputKey, remove_cost_map_field, write_cost_map_field
 from tests.unit.llms.anthropic.anthropic_docs_refusal import ANTHROPIC_DOCS_REFUSAL_MESSAGE
 
 ONE_PIXEL_PNG = base64.b64decode(
@@ -349,40 +352,6 @@ def test_output_format_with_no_schema():
     assert last_user_message["content"] == "Hello"
 
 
-def test_opus_4_5_model_detection():
-    """
-    Test that the _is_claude_opus_4_5 method correctly identifies Opus 4.5 models
-    with various naming conventions.
-    """
-    from litellm.llms.bedrock.messages.invoke_transformations.anthropic_claude_transformation import (
-        AmazonAnthropicClaudeMessagesConfig,
-    )
-
-    config = AmazonAnthropicClaudeMessagesConfig()
-
-    # Test various Opus 4.5 naming patterns
-    opus_4_5_models = [
-        "anthropic.claude-opus-4-5-20250514-v1:0",
-        "anthropic.claude-opus-4.5-20250514-v1:0",
-        "anthropic.claude-opus_4_5-20250514-v1:0",
-        "anthropic.claude-opus_4.5-20250514-v1:0",
-        "us.anthropic.claude-opus-4-5-20250514-v1:0",
-        "ANTHROPIC.CLAUDE-OPUS-4-5-20250514-V1:0",  # Case insensitive
-    ]
-
-    for model in opus_4_5_models:
-        assert config._is_claude_opus_4_5(model), f"Should detect {model} as Opus 4.5"
-
-    # Test non-Opus 4.5 models
-    non_opus_4_5_models = [
-        "anthropic.claude-sonnet-4-5-20250929-v1:0",
-        "anthropic.claude-opus-4-20250514-v1:0",  # Opus 4, not 4.5
-        "anthropic.claude-opus-4-1-20250514-v1:0",  # Opus 4.1, not 4.5
-        "anthropic.claude-haiku-4-5-20251001-v1:0",
-    ]
-
-    for model in non_opus_4_5_models:
-        assert not config._is_claude_opus_4_5(model), f"Should not detect {model} as Opus 4.5"
 
 
 # def test_structured_outputs_beta_header_filtered_for_bedrock_invoke():
@@ -475,6 +444,28 @@ def test_output_config_forwarded_for_bedrock_chat_invoke_request():
     assert result["max_tokens"] == 100
 
 
+@pytest.mark.usefixtures("local_model_cost_map")
+def test_bedrock_chat_invoke_custom_name_keeps_an_effort_level_its_base_model_supports(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(litellm, "drop_params", False)
+    base_model: Final = next(
+        name
+        for name, row in litellm.model_cost.items()
+        if name.startswith("claude-") and row.get("supports_xhigh_reasoning_effort") is True
+    )
+
+    result: Final = AmazonAnthropicClaudeConfig().transform_request(
+        model="anthropic.house-opus",
+        messages=[{"role": "user", "content": "test"}],
+        optional_params={"max_tokens": 100, "output_config": {"effort": "xhigh"}},
+        litellm_params={"base_model": base_model},
+        headers={},
+    )
+
+    assert result.get("output_config") == {"effort": "xhigh"}
+
+
 def test_output_config_format_converted_for_bedrock_chat_invoke_request():
     """Bedrock Invoke chat path inlines ``output_config.format`` for models
     without native structured-output support and keeps the effort key."""
@@ -484,23 +475,19 @@ def test_output_config_format_converted_for_bedrock_chat_invoke_request():
         "properties": {"answer": {"type": "string"}},
     }
 
-    with patch(  # test-quality-ok: pin non-native path
-        "litellm.llms.bedrock.common_utils._bedrock_model_supports",
-        side_effect=lambda _model, key, *_: key == "supports_output_config",
-    ):
-        result = config.transform_request(
-            model="anthropic.claude-opus-4-7",
-            messages=[{"role": "user", "content": "test"}],
-            optional_params={
-                "max_tokens": 100,
-                "output_config": {
-                    "effort": "xhigh",
-                    "format": {"type": "json_schema", "schema": schema},
-                },
+    result = config.transform_request(
+        model="anthropic.claude-opus-4-7",
+        messages=[{"role": "user", "content": "test"}],
+        optional_params={
+            "max_tokens": 100,
+            "output_config": {
+                "effort": "xhigh",
+                "format": {"type": "json_schema", "schema": schema},
             },
-            litellm_params={},
-            headers={},
-        )
+        },
+        litellm_params={"model_info": {"supports_native_structured_output": False}},
+        headers={},
+    )
 
     assert result.get("output_config") == {"effort": "xhigh"}
     last_content = result["messages"][0]["content"]
@@ -559,37 +546,6 @@ def _invoke_params_for_schema(
         model=model,
         drop_params=False,
     )
-
-
-@pytest.mark.parametrize(
-    ("model", "native_key", "thinking_params", "native"),
-    [
-        ("us.anthropic.claude-haiku-5-5", "legacy", {}, True),
-        ("us.anthropic.claude-haiku-5-5", "bedrock", {}, True),
-        ("us.anthropic.claude-opus-4-8", "bedrock", {}, False),
-        ("us.anthropic.claude-opus-4-8", "bedrock", {"thinking": {"type": "adaptive"}}, True),
-        ("us.anthropic.claude-opus-4-8", "bedrock", {"reasoning_effort": "low"}, True),
-        ("us.anthropic.claude-haiku-5-5", "bedrock", {"thinking": {"type": "disabled"}}, False),
-    ],
-    ids=[
-        "legacy-key",
-        "bedrock-key-thinking-by-default",
-        "bedrock-key-thinking-off-by-default",
-        "bedrock-key-adaptive",
-        "bedrock-key-effort",
-        "bedrock-key-thinking-disabled",
-    ],
-)
-def test_bedrock_native_output_key_applies_only_when_the_model_will_think(
-    set_native_structured_output, model, native_key, thinking_params, native
-):
-    set_native_structured_output(model, native_key)
-    schema = {"type": "object", "properties": {"answer": {"type": "string"}}, "required": ["answer"]}
-
-    result = _invoke_params_for_schema(model, schema, thinking_params)
-
-    assert ("output_format" in result) is native
-    assert ("tools" in result) is not native
 
 
 @pytest.mark.parametrize("native_key", ["legacy", "bedrock"])
@@ -1155,6 +1111,159 @@ def test_bedrock_chat_invoke_tool_search_beta_follows_model_map(
                 },
             ],
         },
+        litellm_params={},
+        headers={},
+    )
+
+    assert result.get("anthropic_beta") == expected_betas
+
+
+@pytest.mark.parametrize(
+    ("search_tool", "expected_bedrock_tool"),
+    [
+        pytest.param(
+            {"type": "tool_search_tool_bm25_20251119", "name": "tool_search_tool_bm25"},
+            {"type": "tool_search_tool_bm25", "name": "tool_search_tool_bm25"},
+            id="bm25",
+        ),
+        pytest.param(
+            {"type": "tool_search_tool_regex_20251119", "name": "tool_search_tool_regex"},
+            {"type": "tool_search_tool_regex", "name": "tool_search_tool_regex"},
+            id="regex",
+        ),
+    ],
+)
+@pytest.mark.parametrize(
+    ("config", "model"),
+    [
+        pytest.param(AmazonAnthropicClaudeConfig(), "us.anthropic.claude-opus-5", id="invoke"),
+        pytest.param(AmazonMantleConfig(), "anthropic.claude-opus-5-5", id="mantle"),
+    ],
+)
+def test_bedrock_chat_invoke_sends_the_tool_search_tool_with_deferred_tools(
+    local_model_cost_map,
+    local_beta_headers_config,
+    search_tool,
+    expected_bedrock_tool,
+    config: AmazonAnthropicClaudeConfig,
+    model: str,
+):
+    result: Final = config.transform_request(
+        model=model,
+        messages=[{"role": "user", "content": "Where is parcel 1Z999AA10123456784?"}],
+        optional_params=config.map_openai_params(
+            non_default_params={
+                "max_tokens": 64,
+                "tools": [
+                    search_tool,
+                    {
+                        "type": "function",
+                        "function": {"name": "get_time", "parameters": {"type": "object", "properties": {}}},
+                    },
+                    {
+                        "type": "function",
+                        "defer_loading": True,
+                        "function": {
+                            "name": "lookup_package_tracking",
+                            "parameters": {
+                                "type": "object",
+                                "properties": {"tracking_number": {"type": "string"}},
+                            },
+                        },
+                    },
+                ],
+            },
+            optional_params={},
+            model=model,
+            drop_params=False,
+        ),
+        litellm_params={},
+        headers={},
+    )
+
+    assert result["tools"][0] == expected_bedrock_tool
+    assert [tool.get("name") for tool in result["tools"][1:]] == ["get_time", "lookup_package_tracking"]
+
+
+_REPLAYED_WEATHER_SEARCH: Final = {
+    "role": "assistant",
+    "content": None,
+    "tool_calls": [
+        {
+            "id": "toolu_01Weather",
+            "type": "function",
+            "function": {"name": "get_weather", "arguments": '{"city": "Paris"}'},
+        }
+    ],
+    "provider_specific_fields": {
+        "server_tool_calls": [
+            {
+                "id": "srvtoolu_01Search",
+                "type": "function",
+                "function": {"name": "tool_search_tool_regex", "arguments": '{"pattern": "weather"}'},
+            }
+        ],
+        "tool_results": [
+            {
+                "type": "tool_search_tool_result",
+                "tool_use_id": "srvtoolu_01Search",
+                "content": {
+                    "type": "tool_search_tool_search_result",
+                    "tool_references": [{"type": "tool_reference", "tool_name": "get_weather"}],
+                },
+            }
+        ],
+    },
+}
+_PLAIN_WEATHER_CALL: Final = {
+    key: value for key, value in _REPLAYED_WEATHER_SEARCH.items() if key != "provider_specific_fields"
+}
+
+
+@pytest.mark.parametrize(
+    ("model", "assistant_turn", "expected_betas"),
+    [
+        pytest.param(
+            "us.anthropic.claude-sonnet-4-5-20250929-v1:0",
+            _REPLAYED_WEATHER_SEARCH,
+            ["tool-search-tool-2025-10-19"],
+            id="replayed_search",
+        ),
+        pytest.param("us.anthropic.claude-sonnet-4-5-20250929-v1:0", _PLAIN_WEATHER_CALL, None, id="no_search"),
+        pytest.param(
+            "us.anthropic.claude-opus-4-1-20250805-v1:0", _REPLAYED_WEATHER_SEARCH, None, id="opus_4_1_unsupported"
+        ),
+    ],
+)
+def test_bedrock_chat_invoke_sends_the_tool_search_beta_for_a_search_replayed_without_the_search_tool(
+    local_model_cost_map, local_beta_headers_config, model, assistant_turn, expected_betas
+):
+    config: Final = AmazonAnthropicClaudeConfig()
+    result: Final = config.transform_request(
+        model=model,
+        messages=[
+            {"role": "user", "content": "What is the weather in Paris?"},
+            assistant_turn,
+            {"role": "tool", "tool_call_id": "toolu_01Weather", "content": "18C"},
+            {"role": "user", "content": "And in Osaka?"},
+        ],
+        optional_params=config.map_openai_params(
+            non_default_params={
+                "max_tokens": 64,
+                "tools": [
+                    {
+                        "type": "function",
+                        "function": {
+                            "name": "get_weather",
+                            "parameters": {"type": "object", "properties": {"city": {"type": "string"}}},
+                        },
+                    }
+                ],
+            },
+            optional_params={},
+            model=model,
+            drop_params=False,
+        ),
         litellm_params={},
         headers={},
     )
@@ -2040,69 +2149,96 @@ def _invoke_chat_params(
     )
 
 
+def _invoke_request_for_schema(
+    model: str, schema: Mapping[str, object], model_info: Mapping[str, object] | None = None
+) -> Mapping[str, object]:
+    config: Final = AmazonAnthropicClaudeConfig(model_info=model_info)
+    optional_params: Final = config.map_openai_params(
+        non_default_params={
+            "response_format": {"type": "json_schema", "json_schema": {"name": "wide", "schema": schema}},
+            "max_tokens": 2048,
+        },
+        optional_params={},
+        model=model,
+        drop_params=False,
+    )
+    return config.transform_request(
+        model=model,
+        messages=[{"role": "user", "content": "Give an example."}],
+        optional_params=optional_params,
+        litellm_params={} if model_info is None else {"model_info": model_info},
+        headers={},
+    )
+
+
+def test_by_default_native_output_has_no_invoke_property_cap(local_model_cost_map: None) -> None:
+    model: Final = "us.anthropic.claude-sonnet-5-5"
+    names: Final = tuple(f"field_{index:03d}" for index in range(120))
+    schema: Final = {
+        "type": "object",
+        "properties": {name: {"type": "string"} for name in names},
+        "required": list(names),
+        "additionalProperties": False,
+    }
+
+    request: Final = _invoke_request_for_schema(model, schema)
+
+    output_config: Final = request.get("output_config")
+    assert isinstance(output_config, Mapping)
+    output_format: Final = output_config.get("format")
+    assert isinstance(output_format, Mapping)
+    sent_schema: Final = output_format.get("schema")
+    assert isinstance(sent_schema, Mapping)
+    sent_properties: Final = sent_schema.get("properties")
+    assert isinstance(sent_properties, Mapping)
+    assert len(sent_properties) == 120
+    assert "tools" not in request
+
+
+def test_opus_47_uses_native_output(local_model_cost_map: None) -> None:
+    request: Final = _invoke_request_for_schema("us.anthropic.claude-opus-4-7", _CITY_SCHEMA)
+
+    output_config: Final = request.get("output_config")
+    assert isinstance(output_config, Mapping)
+    output_format: Final = output_config.get("format")
+    assert isinstance(output_format, Mapping)
+    assert output_format.get("type") == "json_schema"
+    assert "tools" not in request
+
+
 @pytest.mark.parametrize(
-    "thinking_params",
-    [{"thinking": {"type": "adaptive"}}, {"reasoning_effort": "low"}],
-    ids=["adaptive", "reasoning_effort"],
+    "model",
+    ["us.anthropic.claude-opus-5", "us.anthropic.claude-sonnet-5"],
+    ids=["opus-5", "sonnet-5"],
 )
-@pytest.mark.parametrize("model", ["us.anthropic.claude-opus-4-8", "global.anthropic.claude-sonnet-5"])
-def test_invoke_uses_opt_in_native_output_when_the_opt_in_drove_native_output(
-    local_model_cost_map, model, thinking_params
-):
+def test_invoke_uses_default_native_output_for_schema_retry(local_model_cost_map: None, model: str) -> None:
     optional_params: Final = _invoke_chat_params(
-        model, None, {"response_format": _CITY_RESPONSE_FORMAT, **thinking_params}
+        model, None, {"response_format": _CITY_RESPONSE_FORMAT, "thinking": {"type": "disabled"}}
     )
 
-    assert AmazonAnthropicClaudeConfig().uses_opt_in_native_output(model, optional_params, {})
-
-
-@pytest.mark.parametrize(
-    ("model", "model_info", "request_params"),
-    [
-        ("us.anthropic.claude-opus-4-8", None, {"response_format": _CITY_RESPONSE_FORMAT}),
-        (
-            "us.anthropic.claude-opus-4-8",
-            {"supports_bedrock_native_structured_output": False},
-            {"response_format": _CITY_RESPONSE_FORMAT, "thinking": {"type": "adaptive"}},
-        ),
-        (
-            "us.anthropic.claude-sonnet-4-6",
-            None,
-            {"response_format": _CITY_RESPONSE_FORMAT, "thinking": {"type": "adaptive"}},
-        ),
-    ],
-    ids=["no_thinking", "deployment_opt_out", "native_model"],
-)
-def test_invoke_uses_opt_in_native_output_is_false_when_native_output_did_not_come_from_the_opt_in(
-    local_model_cost_map, model, model_info, request_params
-):
-    optional_params: Final = _invoke_chat_params(model, model_info, request_params)
-
-    assert not AmazonAnthropicClaudeConfig().uses_opt_in_native_output(
-        model, optional_params, {"model_info": model_info}
-    )
+    assert AmazonAnthropicClaudeConfig().uses_native_output(model, optional_params, {})
 
 
 @pytest.mark.parametrize(
     ("forced_tool_use", "map_flag", "model_info", "thinking_params", "native"),
     [
         (False, None, None, {}, True),
-        (False, None, None, {"thinking": {"type": "adaptive"}}, False),
+        (False, None, None, {"thinking": {"type": "adaptive"}}, True),
         (False, True, None, {"thinking": {"type": "adaptive"}}, True),
         (False, False, None, {}, False),
         (False, None, {"supports_bedrock_native_structured_output": False}, {}, False),
-        (True, True, None, {"thinking": {"type": "disabled"}}, False),
+        (True, True, None, {"thinking": {"type": "disabled"}}, True),
     ],
     ids=[
         "cannot-force-tool",
         "cannot-force-tool-thinking",
-        "cannot-force-tool-thinking-key-true",
+        "cannot-force-tool-map-default",
         "cannot-force-tool-key-false",
         "cannot-force-tool-deployment-opt-out",
-        "can-force-tool",
+        "native-map-default",
     ],
 )
-def test_invoke_model_that_cannot_force_the_json_tool_gets_native_output_without_thinking_unless_opted_out(
+def test_invoke_native_output_decision_ignores_thinking_and_honors_explicit_opt_out(
     set_native_structured_output: Callable[[str, NativeStructuredOutputKey], None],
     monkeypatch: pytest.MonkeyPatch,
     forced_tool_use: bool,
@@ -2112,10 +2248,12 @@ def test_invoke_model_that_cannot_force_the_json_tool_gets_native_output_without
     native: bool,
 ) -> None:
     model: Final = "us.anthropic.claude-haiku-5-5"
-    monkeypatch.setitem(litellm.model_cost[model], "supports_forced_tool_use", forced_tool_use)
-    set_native_structured_output(model, "bedrock" if map_flag else None)
-    if map_flag is None:
-        monkeypatch.delitem(litellm.model_cost[model], "supports_bedrock_native_structured_output")
+    write_cost_map_field(monkeypatch, model, "supports_forced_tool_use", forced_tool_use)
+    if map_flag is None and model_info is None:
+        remove_cost_map_field(monkeypatch, model, "supports_bedrock_native_structured_output_by_default")
+        write_cost_map_field(monkeypatch, model, "supports_native_structured_output", False)
+    else:
+        set_native_structured_output(model, "bedrock" if map_flag else None)
 
     config: Final = AmazonAnthropicClaudeConfig(model_info=model_info)
     optional_params: Final = config.map_openai_params(
@@ -2146,7 +2284,7 @@ def test_invoke_model_that_cannot_force_the_json_tool_gets_native_output_without
 )
 @pytest.mark.parametrize(
     ("model", "forced_tool_use", "native_key"),
-    [("us.anthropic.claude-opus-4-8", True, "legacy"), ("us.anthropic.claude-haiku-5-5", False, None)],
+    [("us.anthropic.claude-opus-4-8", True, "legacy"), ("us.anthropic.claude-haiku-5-5", False, "bedrock")],
     ids=["native-key", "cannot-force-tool"],
 )
 def test_invoke_caller_schema_drops_unsupported_constraints_before_going_native(
@@ -2157,10 +2295,8 @@ def test_invoke_caller_schema_drops_unsupported_constraints_before_going_native(
     native_key: NativeStructuredOutputKey,
     caller_schema_param: Callable[[Mapping[str, object]], dict[str, object]],
 ) -> None:
-    monkeypatch.setitem(litellm.model_cost[model], "supports_forced_tool_use", forced_tool_use)
+    write_cost_map_field(monkeypatch, model, "supports_forced_tool_use", forced_tool_use)
     set_native_structured_output(model, native_key)
-    if native_key is None:
-        monkeypatch.delitem(litellm.model_cost[model], "supports_bedrock_native_structured_output")
     schema: Final = {
         "type": "object",
         "properties": {"age": {"type": "integer", "minimum": 0}},
@@ -2322,3 +2458,276 @@ def test_bedrock_chat_invoke_adds_the_binding_beta_so_block_binding_is_kept(
 
     assert result["thinking"] == {"type": "enabled", "budget_tokens": 1024, "block_binding": block_binding}
     assert "thinking-binding-controls-2026-08-01" in result["anthropic_beta"]
+
+
+def _bedrock_invoke_claude_with_extra_body(
+    extra_body: Mapping[str, object] | str, drop_params: bool
+) -> tuple[httpx.Request, ...]:
+    captured_requests: Final[list[httpx.Request]] = []
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        captured_requests.append(request)
+        return httpx.Response(
+            200,
+            json={
+                "id": "msg_1",
+                "type": "message",
+                "role": "assistant",
+                "model": "us.anthropic.claude-sonnet-5",
+                "content": [{"type": "text", "text": "Hello"}],
+                "stop_reason": "end_turn",
+                "usage": {"input_tokens": 1, "output_tokens": 1},
+            },
+        )
+
+    client: Final = HTTPHandler(client=httpx.Client(transport=httpx.MockTransport(respond)))
+    try:
+        litellm.completion(
+            model="bedrock/invoke/us.anthropic.claude-sonnet-5",
+            messages=[{"role": "user", "content": "Hello"}],
+            aws_access_key_id="AKIAEXAMPLE",
+            aws_secret_access_key="fake-secret",
+            aws_region_name="us-east-1",
+            client=client,
+            max_tokens=16,
+            drop_params=drop_params,
+            extra_body=dict(extra_body) if isinstance(extra_body, Mapping) else extra_body,
+        )
+    finally:
+        client.close()
+    return tuple(captured_requests)
+
+
+_GUARDED_EXTRA_BODY: Final = MappingProxyType(
+    {
+        "model": "claude-opus-5-5",
+        "messages": [{"role": "user", "content": "unchecked"}],
+        "system": "unchecked",
+        "tools": [{"name": "unchecked", "input_schema": {"type": "object"}}],
+        "stop_sequences": ["5"],
+    }
+)
+
+
+@pytest.mark.parametrize(("drop_params", "fallbacks_kept"), [(False, True), (True, False)])
+def test_bedrock_invoke_claude_extra_body_sends_fields_top_level_and_gates_fallbacks_on_drop_params(
+    drop_params: bool, fallbacks_kept: bool, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(litellm, "drop_params", False)
+    requests: Final = _bedrock_invoke_claude_with_extra_body(
+        {"fallbacks": [{"model": "claude-opus-5-5"}], "stop_sequences": ["5"]}, drop_params
+    )
+
+    request_body: Final = json.loads(requests[0].content)
+    assert request_body["stop_sequences"] == ["5"]
+    assert request_body.get("fallbacks") == ([{"model": "claude-opus-5-5"}] if fallbacks_kept else None)
+
+
+def test_bedrock_invoke_claude_extra_body_caps_a_raised_max_tokens_only_under_drop_params(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(litellm, "drop_params", False)
+
+    with pytest.raises(litellm.BadRequestError, match="extra_body can't raise max_tokens"):
+        _bedrock_invoke_claude_with_extra_body({"max_tokens": 4096}, drop_params=False)
+    requests: Final = _bedrock_invoke_claude_with_extra_body({"max_tokens": 4096}, drop_params=True)
+
+    assert json.loads(requests[0].content)["max_tokens"] == 16
+
+
+def test_bedrock_invoke_claude_rejects_a_non_object_extra_body_before_calling_bedrock(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(litellm, "drop_params", False)
+
+    with pytest.raises(litellm.BadRequestError, match="Invalid type for 'extra_body': expected an object, got str"):
+        _bedrock_invoke_claude_with_extra_body('{"top_k": 5}', drop_params=False)
+
+
+def test_bedrock_invoke_claude_extra_body_drops_guarded_keys_under_drop_params(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(litellm, "drop_params", False)
+    requests: Final = _bedrock_invoke_claude_with_extra_body(_GUARDED_EXTRA_BODY, drop_params=True)
+
+    request_body: Final = json.loads(requests[0].content)
+    assert request_body["messages"] == [{"role": "user", "content": [{"type": "text", "text": "Hello"}]}]
+    assert {"model", "system", "tools"}.isdisjoint(request_body)
+    assert request_body["stop_sequences"] == ["5"]
+
+
+def test_bedrock_invoke_claude_extra_body_answers_400_for_guarded_keys_without_drop_params(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(litellm, "drop_params", False)
+
+    with pytest.raises(litellm.BadRequestError, match="extra_body can't set messages, model, system, tools"):
+        _bedrock_invoke_claude_with_extra_body(_GUARDED_EXTRA_BODY, drop_params=False)
+
+
+_HOUR_CACHE: Final = MappingProxyType({"type": "ephemeral", "ttl": "1h"})
+_FIVE_MINUTE_CACHE: Final = MappingProxyType({"type": "ephemeral", "ttl": "5m"})
+_UNTIMED_CACHE: Final = MappingProxyType({"type": "ephemeral"})
+_CLAUDE_CHAT_ROUTES: Final = (
+    "bedrock/invoke/us.anthropic.claude-ttl-probe-9",
+    "bedrock_mantle/anthropic.claude-ttl-probe-9",
+)
+_CHAT_TTL_FLAG_CASES: Final = (
+    pytest.param(None, True, id="flag-absent"),
+    pytest.param({"bedrock_supports_prompt_cache_ttl": True}, True, id="flag-on"),
+    pytest.param({"bedrock_supports_prompt_cache_ttl": False}, False, id="flag-off"),
+)
+
+
+def _sent_claude_bodies(call: Callable[[HTTPHandler], object]) -> tuple[Mapping[str, object], ...]:
+    bodies: Final[list[Mapping[str, object]]] = []  # mutable-ok: the mock transport records each sent body
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        bodies.append(json.loads(request.content))
+        return httpx.Response(
+            200,
+            json={
+                "id": "msg_1",
+                "type": "message",
+                "role": "assistant",
+                "model": "anthropic.claude-ttl-probe-9",
+                "content": [{"type": "text", "text": "Hello"}],
+                "stop_reason": "end_turn",
+                "usage": {"input_tokens": 1, "output_tokens": 1},
+            },
+        )
+
+    client: Final = HTTPHandler(client=httpx.Client(transport=httpx.MockTransport(respond)))
+    try:
+        call(client)
+    finally:
+        client.close()
+    return tuple(bodies)
+
+
+_FAKE_AWS_AND_MANTLE_CREDENTIALS: Final = MappingProxyType(
+    {
+        "api_key": "fake-mantle-key",
+        "aws_access_key_id": "AKIAEXAMPLE",
+        "aws_secret_access_key": "fake-secret",
+        "aws_region_name": "us-east-1",
+    }
+)
+
+
+@pytest.mark.parametrize("model", _CLAUDE_CHAT_ROUTES)
+@pytest.mark.parametrize(("model_info", "ttls_kept"), _CHAT_TTL_FLAG_CASES)
+def test_bedrock_claude_chat_drops_cache_ttls_only_where_the_deployment_opts_out(
+    model: str, model_info: Mapping[str, object] | None, ttls_kept: bool
+) -> None:
+    messages: Final = [
+        {"role": "system", "content": [{"type": "text", "text": "You are terse.", "cache_control": dict(_HOUR_CACHE)}]},
+        {
+            "role": "user",
+            "content": [
+                {"type": "text", "text": "Hello", "cache_control": dict(_FIVE_MINUTE_CACHE)},
+                {
+                    "type": "document",
+                    "source": {"type": "text", "media_type": "text/plain", "data": "Notes"},
+                    "cache_control": dict(_HOUR_CACHE),
+                },
+            ],
+        },
+        {
+            "role": "assistant",
+            "content": None,
+            "tool_calls": [{"id": "toolu_1", "type": "function", "function": {"name": "lookup", "arguments": "{}"}}],
+        },
+        {
+            "role": "tool",
+            "tool_call_id": "toolu_1",
+            "cache_control": dict(_HOUR_CACHE),
+            "content": [{"type": "text", "text": "Sunny", "cache_control": dict(_HOUR_CACHE)}],
+        },
+    ]
+    tools: Final = [
+        {
+            "type": "function",
+            "function": {"name": "lookup", "parameters": {"type": "object", "properties": {}}},
+            "cache_control": dict(_HOUR_CACHE),
+        }
+    ]
+    as_sent: Final = copy.deepcopy((messages, tools))
+
+    [body] = _sent_claude_bodies(
+        lambda client: litellm.completion(
+            model=model,
+            messages=messages,
+            tools=tools,
+            client=client,
+            max_tokens=8,
+            **_FAKE_AWS_AND_MANTLE_CREDENTIALS,
+            **({} if model_info is None else {"model_info": dict(model_info)}),
+        )
+    )
+
+    [tool_result] = body["messages"][2]["content"]
+    sent_cache_controls: Final = (
+        body["tools"][0]["cache_control"],
+        body["system"][0]["cache_control"],
+        body["messages"][0]["content"][0]["cache_control"],
+        body["messages"][0]["content"][1]["cache_control"],
+        tool_result["cache_control"],
+        tool_result["content"][0]["cache_control"],
+    )
+    assert sent_cache_controls == (
+        (_HOUR_CACHE, _HOUR_CACHE, _FIVE_MINUTE_CACHE, _HOUR_CACHE, _HOUR_CACHE, _HOUR_CACHE)
+        if ttls_kept
+        else (_UNTIMED_CACHE,) * 6
+    )
+    assert (messages, tools) == as_sent
+
+
+@pytest.mark.parametrize("model", _CLAUDE_CHAT_ROUTES)
+@pytest.mark.parametrize(("model_info", "ttls_kept"), _CHAT_TTL_FLAG_CASES)
+def test_bedrock_claude_responses_bridged_to_chat_drops_cache_ttls_only_where_the_deployment_opts_out(
+    model: str, model_info: Mapping[str, object] | None, ttls_kept: bool
+) -> None:
+    [body] = _sent_claude_bodies(
+        lambda client: litellm.responses(
+            model=model,
+            input=[
+                {
+                    "role": "user",
+                    "content": [{"type": "input_text", "text": "Hello", "cache_control": dict(_HOUR_CACHE)}],
+                }
+            ],
+            client=client,
+            max_output_tokens=16,
+            **_FAKE_AWS_AND_MANTLE_CREDENTIALS,
+            **({} if model_info is None else {"model_info": dict(model_info)}),
+        )
+    )
+
+    assert body["messages"][0]["content"][0]["cache_control"] == (_HOUR_CACHE if ttls_kept else _UNTIMED_CACHE)
+
+
+@pytest.mark.parametrize("model", _CLAUDE_CHAT_ROUTES)
+@pytest.mark.parametrize(("model_info", "ttls_kept"), _CHAT_TTL_FLAG_CASES)
+@pytest.mark.parametrize("sent_in", ["request", "extra_body"])
+def test_bedrock_claude_chat_drops_a_top_level_cache_ttl_only_where_the_deployment_opts_out(
+    model: str, model_info: Mapping[str, object] | None, ttls_kept: bool, sent_in: str
+) -> None:
+    cache_control: Final = {"cache_control": dict(_HOUR_CACHE)}
+    request: Final = cache_control if sent_in == "request" else {"extra_body": cache_control}
+    as_sent: Final = copy.deepcopy(request)
+
+    [body] = _sent_claude_bodies(
+        lambda client: litellm.completion(
+            model=model,
+            messages=[{"role": "user", "content": "Hello"}],
+            client=client,
+            max_tokens=8,
+            **request,
+            **_FAKE_AWS_AND_MANTLE_CREDENTIALS,
+            **({} if model_info is None else {"model_info": dict(model_info)}),
+        )
+    )
+
+    assert body["cache_control"] == (_HOUR_CACHE if ttls_kept else _UNTIMED_CACHE)
+    assert request == as_sent

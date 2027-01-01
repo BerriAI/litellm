@@ -4,13 +4,14 @@ may not be set from any list, which metadata bucket names the caller's team, the
 the async pass-through pick, and a name several teams share falling back.
 """
 
+import json
 from typing import Final
 
 import pytest
 
 import litellm
 from litellm.proxy._types import UserAPIKeyAuth
-from litellm.types.router import CustomRoutingStrategyBase, RouterRateLimitError
+from litellm.types.router import CustomRoutingStrategyBase
 from tests.unit.test_router.core.fallbacks_helpers import (
     MakeCore,
     build,
@@ -22,6 +23,18 @@ from tests.unit.test_router.core.scripted_host import ScriptedHost, content_poli
 from tests.unit.test_router.core.test_selection_characterization_prerouting import Narrowing
 
 OIDC_TARGET: Final = {"model": "b", "api_key": "oidc/google/x"}
+SERVER_FILE_KEY_TARGET: Final = {
+    "model": "b",
+    "api_key": json.dumps(
+        {
+            "certurl": "https://auth.example",
+            "clientid": "client",
+            "cert_file_path": "/srv/sap/cert.pem",
+            "key_file_path": "/srv/sap/key.pem",
+            "serviceurls": {"AI_API_URL": "https://api.example"},
+        }
+    ),
+}
 
 # --- dict fallback targets from a router's lists ---------------------------------------------------
 
@@ -29,8 +42,8 @@ OIDC_TARGET: Final = {"model": "b", "api_key": "oidc/google/x"}
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     "target",
-    [OIDC_TARGET, {"model": "b", "anthropic_issuer_url": "https://issuer.example"}],
-    ids=["oidc-api-key", "federation-field"],
+    [OIDC_TARGET, {"model": "b", "anthropic_issuer_url": "https://issuer.example"}, SERVER_FILE_KEY_TARGET],
+    ids=["oidc-api-key", "federation-field", "credential-document-naming-server-files"],
 )
 async def test_a_router_level_dict_target_refuses_the_whole_chain(
     make_core: MakeCore, host: ScriptedHost, target: dict[str, str]
@@ -141,13 +154,9 @@ async def test_the_first_bucket_holding_a_team_routes_the_call(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize(
-    ("bucket", "raised"),
-    [("metadata", litellm.RateLimitError), ("litellm_metadata", RouterRateLimitError)],
-    ids=["one-level-listed-so-the-level-raises-its-own-error", "no-team-listed-so-the-second-level-raises"],
-)
-async def test_the_order_levels_of_a_failed_group_read_only_the_metadata_bucket(
-    make_core: MakeCore, host: ScriptedHost, bucket: str, raised: type[Exception]
+@pytest.mark.parametrize("bucket", ["metadata", "litellm_metadata"])
+async def test_a_failed_group_lists_only_the_callers_team_order_levels_and_raises_the_provider_error(
+    make_core: MakeCore, host: ScriptedHost, bucket: str
 ) -> None:
     core: Final = make_core(
         model_list=[
@@ -158,9 +167,10 @@ async def test_the_order_levels_of_a_failed_group_read_only_the_metadata_bucket(
     )
     host.answer("openai/own", rate_limit())
 
-    with pytest.raises(raised):
+    with pytest.raises(litellm.RateLimitError) as raised:
         await complete(core, "g", **{bucket: dict(_TEAM)})
 
+    assert raised.value is host.raised[-1]
     assert host.deployments_called("acompletion") == ["own"]
 
 

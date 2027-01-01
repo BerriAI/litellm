@@ -6,6 +6,7 @@ import threading
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
+from types import MappingProxyType
 from typing import Final
 
 import httpx
@@ -256,11 +257,18 @@ def write_hook_count_config(
 
 
 def send(
-    proxy: Gateway, surface: str, outcome: str, call_id: str, *, key: str | None = None, stream: bool = False
+    proxy: Gateway,
+    surface: str,
+    outcome: str,
+    call_id: str,
+    *,
+    key: str | None = None,
+    stream: bool = False,
+    extra_headers: Mapping[str, str] = MappingProxyType({}),
 ) -> httpx.Response:
     model: Final = f"hooks-{surface}-{outcome}"
     nonce: Final = f"hook-count-{call_id}"
-    headers: Final = {"Authorization": f"Bearer {key or proxy.key}", "x-litellm-call-id": call_id}
+    headers: Final = {"Authorization": f"Bearer {key or proxy.key}", "x-litellm-call-id": call_id, **extra_headers}
     if surface == "transcription":
         return proxy.client.post(
             "/v1/audio/transcriptions",

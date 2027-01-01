@@ -15,11 +15,12 @@ from typing import Final
 import pytest
 
 import litellm
+from litellm.router_rust.invoke.endpoints import _covered_targets
 from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLogging
 from litellm.router_core import RouterCore
 from litellm.types.utils import LiteLLMBatch, ModelResponse
 from tests.unit.test_router.core.endpoints_helpers import EndpointHost
-from tests.unit.test_router.core.scripted_host import ScriptedHost, bad_request, deployment
+from tests.unit.test_router.core.scripted_host import ScriptedHost, bad_request, deployment, server_error
 
 MESSAGES: Final = [{"role": "user", "content": "hi"}]
 MakeCore = Callable[..., RouterCore]
@@ -123,6 +124,169 @@ async def test_acreate_file_sends_target_model_names_to_a_litellm_proxy_deployme
     core: Final = make_core(model_list=[deployment("g", "d1", model="litellm_proxy/remote-model")])
     await core.acreate_file(model="g", file=_jsonl(), purpose="batch", extra_body={"keep": 1})
     assert dict(host.calls[0].kwargs["extra_body"]) == {"keep": 1, "target_model_names": "remote-model"}  # pyright: ignore[reportArgumentType]  # a mapping
+
+
+async def _sent_target_model_names(core: RouterCore, host: EndpointHost, targets: tuple[str, ...]) -> list[str]:
+    for target in targets:
+        await core.acreate_file(model=target, target_model_names=targets, file=_jsonl(), purpose="user_data")
+    assert all("target_model_names" not in call.kwargs for call in host.calls)
+    return [_bucket(call.kwargs, "extra_body")["target_model_names"] for call in host.calls]
+
+
+async def test_acreate_file_sends_every_target_a_litellm_proxy_wildcard_serves(make_core: MakeCore, host: EndpointHost):
+    core: Final = make_core(model_list=[deployment("litellm_proxy/*", "wild", model="litellm_proxy/*")])
+    targets: Final = ("litellm_proxy/gpt-a", "litellm_proxy/claude-b")
+    assert await _sent_target_model_names(core, host, targets) == ["gpt-a,claude-b", "gpt-a,claude-b"]
+
+
+async def test_acreate_file_sends_each_litellm_proxy_deployment_only_the_target_it_serves(
+    make_core: MakeCore, host: EndpointHost
+):
+    core: Final = make_core(
+        model_list=[
+            deployment("proxy-gpt", "d-gpt", model="litellm_proxy/gpt-a"),
+            deployment("proxy-claude", "d-claude", model="litellm_proxy/claude-b"),
+        ]
+    )
+    assert await _sent_target_model_names(core, host, ("proxy-gpt", "proxy-claude")) == ["gpt-a", "claude-b"]
+
+
+async def test_acreate_file_leaves_out_a_target_no_deployment_serves_and_keeps_the_rest(
+    make_core: MakeCore, host: EndpointHost
+):
+    core: Final = make_core(model_list=[deployment("litellm_proxy/*", "wild", model="litellm_proxy/*")])
+    await core.acreate_file(
+        model="litellm_proxy/gpt-a",
+        target_model_names=("unknown-model", "litellm_proxy/gpt-a", "litellm_proxy/claude-b"),
+        file=_jsonl(),
+        purpose="user_data",
+    )
+    assert _bucket(host.calls[0].kwargs, "extra_body")["target_model_names"] == "gpt-a,claude-b"
+
+
+async def test_acreate_file_names_a_repeated_target_once(make_core: MakeCore, host: EndpointHost):
+    core: Final = make_core(model_list=[deployment("litellm_proxy/*", "wild", model="litellm_proxy/*")])
+    targets: Final = ("litellm_proxy/gpt-a", "litellm_proxy/claude-b", "litellm_proxy/gpt-a")
+    await core.acreate_file(model="litellm_proxy/gpt-a", target_model_names=targets, file=_jsonl(), purpose="user_data")
+    assert _bucket(host.calls[0].kwargs, "extra_body")["target_model_names"] == "gpt-a,claude-b"
+
+
+async def test_acreate_file_sends_other_providers_no_target_model_names(make_core: MakeCore, host: EndpointHost):
+    core: Final = make_core(model_list=[*TWO_DEPLOYMENTS, deployment("h", "d3")])
+    response: Final = await core.acreate_file(model="g", target_model_names=("g", "h"), file=_jsonl(), purpose="batch")
+    assert sorted(host.deployments_called("acreate_file")) == ["d1", "d2"]
+    assert all("target_model_names" not in call.kwargs and "extra_body" not in call.kwargs for call in host.calls)
+    assert response._hidden_params["covered_target_model_names"] == ()
+    assert response._hidden_params["target_model_names_by_deployment"] == {}
+
+
+async def test_acreate_file_reports_the_other_targets_its_litellm_proxy_upload_already_serves(
+    make_core: MakeCore, host: EndpointHost
+):
+    core: Final = make_core(
+        model_list=[
+            deployment("litellm_proxy/*", "wild", model="litellm_proxy/*"),
+            deployment("proxy-claude", "d-claude", model="litellm_proxy/claude-c"),
+        ]
+    )
+    response: Final = await core.acreate_file(
+        model="litellm_proxy/gpt-a",
+        target_model_names=("litellm_proxy/gpt-a", "litellm_proxy/claude-b", "proxy-claude", "unknown-model"),
+        file=_jsonl(),
+        purpose="user_data",
+    )
+    assert host.deployments_called("acreate_file") == ["wild"]
+    assert response._hidden_params["covered_target_model_names"] == ("litellm_proxy/claude-b",)
+    assert response._hidden_params["target_model_names_by_deployment"] == {
+        "wild": ("litellm_proxy/gpt-a", "litellm_proxy/claude-b")
+    }
+
+
+async def test_acreate_file_sends_each_batch_upload_to_a_litellm_proxy_wildcard_only_its_own_target(
+    make_core: MakeCore, host: EndpointHost
+):
+    core: Final = make_core(model_list=[deployment("litellm_proxy/*", "wild", model="litellm_proxy/*")])
+    response: Final = await core.acreate_file(
+        model="litellm_proxy/gpt-a",
+        target_model_names=("litellm_proxy/gpt-a", "litellm_proxy/claude-b"),
+        file=_jsonl(),
+        purpose="batch",
+    )
+    assert _bucket(host.calls[0].kwargs, "extra_body")["target_model_names"] == "gpt-a"
+    assert response._hidden_params["covered_target_model_names"] == ()
+    assert response._hidden_params["target_model_names_by_deployment"] == {"wild": ("litellm_proxy/gpt-a",)}
+
+
+async def test_acreate_file_after_an_order_fallback_names_every_target_downstream_and_still_uploads_the_other_one(
+    make_core: MakeCore, host: EndpointHost
+):
+    host.answer("*", lambda **kwargs: server_error() if kwargs.get("api_base") == "http://low" else None)
+    core: Final = make_core(
+        model_list=[
+            deployment("litellm_proxy/*", "wild-low", model="litellm_proxy/*", api_base="http://low", order=1),
+            deployment("litellm_proxy/*", "wild-high", model="litellm_proxy/*", api_base="http://high", order=2),
+        ],
+        num_retries=0,
+    )
+    response: Final = await core.acreate_file(
+        model="litellm_proxy/gpt-a",
+        target_model_names=("litellm_proxy/gpt-a", "litellm_proxy/claude-b"),
+        file=_jsonl(),
+        purpose="user_data",
+    )
+    assert host.deployments_called("acreate_file") == ["wild-low", "wild-high"]
+    assert response._hidden_params["covered_target_model_names"] == ()
+    assert _bucket(host.calls[1].kwargs, "extra_body")["target_model_names"] == "gpt-a,claude-b"
+    assert response._hidden_params["target_model_names_by_deployment"] == {
+        "wild-high": ("litellm_proxy/gpt-a", "litellm_proxy/claude-b")
+    }
+
+
+@pytest.mark.parametrize(
+    "chat_route,names_on_proxy_copies,covered",
+    [
+        ({"wild-high": "claude-b"}, {"wild-high": ("litellm_proxy/gpt-a",)}, ()),
+        (
+            {"wild-high": "claude-b"},
+            {"wild-high": ("litellm_proxy/gpt-a", "litellm_proxy/claude-b")},
+            ("litellm_proxy/claude-b",),
+        ),
+        ({"direct": "claude-b"}, {"wild-high": ("litellm_proxy/gpt-a",)}, ("litellm_proxy/claude-b",)),
+        ({"direct": "claude-b", "wild-high": "claude-b"}, {"wild-high": ("litellm_proxy/gpt-a",)}, ()),
+        ({"wild-low": "claude-b"}, {"wild-high": ("litellm_proxy/gpt-a", "litellm_proxy/claude-b")}, ()),
+    ],
+)
+def test_a_target_counts_as_covered_only_when_every_upload_on_its_chat_route_serves_it(
+    chat_route: Mapping[str, str], names_on_proxy_copies: Mapping[str, tuple[str, ...]], covered: tuple[str, ...]
+):
+    uploaded_to: Final = frozenset({"wild-high", "direct"})
+    assert _covered_targets({"litellm_proxy/claude-b": chat_route}, uploaded_to, names_on_proxy_copies) == covered
+
+
+@pytest.mark.parametrize(
+    "request_bucket,expected_bucket", [({}, "model-bucket"), ({"s3_bucket_name": "team-a-bucket"}, "team-a-bucket")]
+)
+async def test_acreate_file_prefers_the_request_s3_bucket_over_the_deployment_bucket(
+    make_core: MakeCore, host: EndpointHost, request_bucket: dict[str, str], expected_bucket: str
+):
+    core: Final = make_core(model_list=[deployment("g", "d1", s3_bucket_name="model-bucket")])
+    await core.acreate_file(model="g", file=_jsonl(), purpose="batch", **request_bucket)
+    assert host.calls[0].kwargs["s3_bucket_name"] == expected_bucket
+
+
+@pytest.mark.parametrize(
+    "request_bucket,expected_bucket",
+    [({}, "model-bucket"), ({"s3_output_bucket_name": "team-a-bucket"}, "team-a-bucket")],
+)
+async def test_acreate_batch_prefers_the_request_output_bucket_over_the_deployment_bucket(
+    make_core: MakeCore, host: EndpointHost, request_bucket: dict[str, str], expected_bucket: str
+):
+    host.answer("openai/d1", _batch())
+    core: Final = make_core(model_list=[deployment("g", "d1", s3_output_bucket_name="model-bucket")])
+    await core.acreate_batch(
+        model="g", input_file_id="f", endpoint="/v1/chat/completions", completion_window="24h", **request_bucket
+    )
+    assert host.calls[0].kwargs["s3_output_bucket_name"] == expected_bucket
 
 
 async def test_acreate_file_sends_the_deployment_gcs_bucket_in_litellm_metadata(
@@ -340,8 +504,19 @@ async def test_fastest_response_returns_the_first_success_marked_in_hidden_param
     assert response._hidden_params["fastest_response_batch_completion"] is True
 
 
-async def test_fastest_response_raises_when_every_model_fails(make_core: MakeCore, host: EndpointHost):
-    host.answer("*", bad_request())
+async def test_fastest_response_raises_the_client_error_every_model_answered(make_core: MakeCore, host: EndpointHost):
+    host.answer("*", bad_request(message="additional_drop_params must be a list of parameter names"))
+    core: Final = make_core(model_list=[deployment("a", "d1"), deployment("b", "d2")], num_retries=0)
+    with pytest.raises(litellm.BadRequestError, match="additional_drop_params must be a list") as raised:
+        await core.abatch_completion_fastest_response(model="a,b", messages=MESSAGES)
+    assert raised.value.status_code == 400
+
+
+async def test_fastest_response_raises_all_tasks_failed_when_a_model_fails_on_the_server(
+    make_core: MakeCore, host: EndpointHost
+):
+    host.answer("openai/d1", bad_request("d1"))
+    host.answer("openai/d2", server_error("d2"))
     core: Final = make_core(model_list=[deployment("a", "d1"), deployment("b", "d2")], num_retries=0)
     with pytest.raises(Exception, match="All tasks failed"):
         await core.abatch_completion_fastest_response(model="a,b", messages=MESSAGES)
@@ -514,6 +689,194 @@ async def test_litellm_agent_group_naming_another_group_routes_into_it_with_the_
     # The agent deployment's api_key travels as a request credential, so the target gets a request-scoped id.
     assert call.deployment_id != "d1"
     assert response._hidden_params["additional_headers"]["x-litellm-model-group"] == "g"
+
+
+def _agent_pair(**params: object) -> list[dict[str, object]]:  # kwargs-ok: litellm_params of both agent deployments
+    return [deployment("pair", name, model="litellm_agent/g", **params) for name in ("p1", "p2")]
+
+
+def _call_targets(host: EndpointHost) -> list[tuple[str, str | None, object]]:
+    return [(call.op, call.model, call.kwargs.get("api_base")) for call in host.calls]
+
+
+GROUP_BASE: Final = "https://group.test/v1"
+
+
+@pytest.mark.parametrize(
+    ("op", "payload"),
+    [("acompletion", {"messages": MESSAGES}), ("atext_completion", {"prompt": "hi"})],
+)
+async def test_an_agent_pair_naming_another_group_calls_that_groups_deployment(
+    make_core: MakeCore, host: EndpointHost, op: str, payload: Mapping[str, object]
+):
+    core: Final = make_core(
+        model_list=[
+            *_agent_pair(litellm_system_prompt="be kind"),
+            deployment("g", "d1", model="openai/gpt-4o", api_base=GROUP_BASE),
+        ]
+    )
+    await getattr(core, op)(model="pair", **payload)
+    assert _call_targets(host) == [(op, "openai/gpt-4o", GROUP_BASE)]
+    assert host.calls[0].kwargs["litellm_system_prompt"] == "be kind"
+
+
+@pytest.mark.parametrize(
+    ("op", "payload"),
+    [("completion", {"messages": MESSAGES}), ("text_completion", {"prompt": "hi"})],
+)
+def test_a_sync_call_to_an_agent_naming_another_group_calls_that_groups_deployment(
+    make_core: MakeCore, host: EndpointHost, op: str, payload: Mapping[str, object]
+):
+    core: Final = make_core(
+        model_list=[deployment("agent", "a1", model="litellm_agent/g"), deployment("g", "d1", api_base=GROUP_BASE)]
+    )
+    getattr(core, op)(model="agent", **payload)
+    assert _call_targets(host) == [(op, "openai/d1", GROUP_BASE)]
+
+
+async def test_a_text_completion_on_a_lone_agent_calls_the_deployment_of_the_group_it_names(
+    make_core: MakeCore, host: EndpointHost
+):
+    core: Final = make_core(
+        model_list=[deployment("agent", "a1", model="litellm_agent/g"), deployment("g", "d1", api_base=GROUP_BASE)]
+    )
+    await core.atext_completion(model="agent", prompt="hi")
+    assert _call_targets(host) == [("atext_completion", "openai/d1", GROUP_BASE)]
+
+
+@pytest.mark.parametrize(
+    ("served_model", "prompt", "sent"),
+    [
+        ("openai/gpt-4o", "hi", ("hi", "be kind")),
+        ("openai/my-llama", "hi", ("be kind\n\nhi", None)),
+        ("hosted_vllm/my-llama", ["hi", "yo"], (["be kind\n\nhi", "be kind\n\nyo"], None)),
+        ("fireworks_ai/my-llama", "hi", ("be kind\n\nhi", None)),
+        ("hyperbolic/my-llama", "hi", ("be kind\n\nhi", None)),
+        ("llamafile/my-llama", "hi", ("be kind\n\nhi", None)),
+        ("wandb/my-llama", "hi", ("be kind\n\nhi", None)),
+        ("moonshot/kimi-k3", "hi", ("hi", "be kind")),
+        ("text-completion-inception/mercury", "hi", ("hi", "be kind")),
+        ("text-completion-openai/gpt-3.5-turbo-instruct", [1, 2], ([1, 2], "be kind")),
+    ],
+    ids=[
+        "chat-model",
+        "openai-compatible",
+        "prompt-list",
+        "vendor",
+        "hyperbolic",
+        "llamafile",
+        "wandb",
+        "unchecked-vendor",
+        "unchecked-fim",
+        "token-ids",
+    ],
+)
+async def test_a_text_completion_through_an_agent_leads_a_raw_prompt_with_the_agents_system_prompt(
+    make_core: MakeCore, host: EndpointHost, served_model: str, prompt: object, sent: tuple[object, str | None]
+):
+    core: Final = make_core(
+        model_list=[
+            deployment("agent", "a1", model="litellm_agent/g", litellm_system_prompt="be kind"),
+            deployment("g", "d1", model=served_model),
+        ]
+    )
+    await core.atext_completion(model="agent", prompt=prompt)
+    (call,) = host.calls
+    assert call.model == served_model
+    assert (call.kwargs["prompt"], call.kwargs.get("litellm_system_prompt")) == sent
+
+
+async def test_a_fallback_to_an_agent_calls_the_deployment_of_the_group_it_names(
+    make_core: MakeCore, host: EndpointHost
+):
+    core: Final = make_core(
+        model_list=[
+            deployment("down", "x1"),
+            deployment("agent", "a1", model="litellm_agent/g"),
+            deployment("g", "d1", api_base=GROUP_BASE),
+        ],
+        fallbacks=[{"down": ["agent"]}],
+        num_retries=0,
+    )
+    host.answer("openai/x1", bad_request("down"))
+    await core.acompletion(model="down", messages=MESSAGES)
+    assert _call_targets(host) == [
+        ("acompletion", "openai/x1", None),
+        ("acompletion", "openai/d1", GROUP_BASE),
+    ]
+
+
+async def test_an_agent_pair_retries_once_per_retry_and_never_walks_the_served_groups_fallbacks(
+    make_core: MakeCore, host: EndpointHost
+):
+    core: Final = make_core(
+        model_list=[*_agent_pair(), deployment("g", "d1"), deployment("backup", "b1")],
+        fallbacks=[{"g": ["backup"]}],
+        num_retries=1,
+    )
+    host.answer("openai/d1", server_error("down"), server_error("down"))
+    with pytest.raises(litellm.InternalServerError):
+        await core.acompletion(model="pair", messages=MESSAGES)
+    assert [call.model for call in host.calls] == ["openai/d1", "openai/d1"]
+
+
+@pytest.mark.parametrize(
+    ("agent_params", "request_params", "expected"),
+    [({}, {}, 33.0), ({"timeout": 9}, {}, 9.0), ({"timeout": 9}, {"timeout": 3}, 3.0)],
+)
+async def test_an_agent_pair_times_out_by_the_caller_then_the_agent_then_the_served_deployment(
+    make_core: MakeCore,
+    host: EndpointHost,
+    agent_params: Mapping[str, object],
+    request_params: Mapping[str, object],
+    expected: float,
+):
+    core: Final = make_core(model_list=[*_agent_pair(**agent_params), deployment("g", "d1", timeout=33)])
+    await core.acompletion(model="pair", messages=MESSAGES, **request_params)
+    assert (host.calls[0].model, host.calls[0].kwargs["timeout"]) == ("openai/d1", expected)
+
+
+def test_a_sync_agent_call_keeps_its_total_timeout_in_the_served_group(make_core: MakeCore, host: EndpointHost):
+    core: Final = make_core(model_list=[*_agent_pair(), deployment("g", "d1", timeout=30)])
+    core.completion(model="pair", messages=MESSAGES, total_timeout=1)
+    assert (host.calls[0].model, host.calls[0].kwargs["timeout"]) == ("openai/d1", 1.0)
+
+
+async def test_agents_that_name_an_agent_group_reach_the_group_at_the_end(make_core: MakeCore, host: EndpointHost):
+    core: Final = make_core(
+        model_list=[
+            *_agent_pair(),
+            deployment("g", "g1", model="litellm_agent/last"),
+            deployment("g", "g2", model="litellm_agent/last"),
+            deployment("last", "d1", api_base=GROUP_BASE),
+        ]
+    )
+    await core.acompletion(model="pair", messages=MESSAGES)
+    assert _call_targets(host) == [("acompletion", "openai/d1", GROUP_BASE)]
+
+
+@pytest.mark.parametrize(
+    "model_list",
+    [
+        [deployment("g", name, model="litellm_agent/g") for name in ("g1", "g2")],
+        [deployment(a, a + i, model=f"litellm_agent/{b}") for a, b in (("g", "h"), ("h", "g")) for i in "12"],
+    ],
+    ids=["names-itself", "names-each-other"],
+)
+async def test_agents_that_lead_back_to_their_own_group_make_one_call(
+    make_core: MakeCore, host: EndpointHost, model_list: list[dict[str, object]]
+):
+    core: Final = make_core(model_list=model_list)
+    await core.acompletion(model="g", messages=MESSAGES)
+    assert [call.model for call in host.calls] == ["litellm_agent/g"]
+
+
+async def test_an_agent_deployment_that_names_its_provider_is_called_as_configured(
+    make_core: MakeCore, host: EndpointHost
+):
+    core: Final = make_core(model_list=[*_agent_pair(custom_llm_provider="openai"), deployment("g", "d1")])
+    await core.acompletion(model="pair", messages=MESSAGES)
+    assert [call.model for call in host.calls] == ["litellm_agent/g"]
 
 
 async def test_a_group_with_two_prompt_management_deployments_routes_normally(make_core: MakeCore, host: ScriptedHost):

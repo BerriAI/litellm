@@ -77,9 +77,9 @@ curl -X POST 'http://localhost:4000/v1/images/generations' \
 
 ### Input Processing
 
-- **Field**: `prompt` (string)
-- **Processing**: Applies guardrail to prompt text
-- **Result**: Updated prompt in request
+- **Field**: `prompt`, a string or a list of text parts
+- **Processing**: Reads the prompt text the way the image generation endpoint rebuilds it (from the `messages` it mirrors the prompt into), then applies the guardrail to that text
+- **Result**: The guarded text becomes the prompt, and a prompt that cannot be read as text answers 400
 
 ### Output Processing
 
@@ -97,6 +97,7 @@ Override these methods to customize behavior:
 
 - `CallTypes.image_generation` - Synchronous image generation
 - `CallTypes.aimage_generation` - Asynchronous image generation
+- `CallTypes.image_edit` and `CallTypes.aimage_edit` - Image edits, through `OpenAIImageEditHandler`, which reads only `prompt`
 
 ## Notes
 

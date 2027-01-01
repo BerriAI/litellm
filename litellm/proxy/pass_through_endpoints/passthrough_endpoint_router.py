@@ -3,16 +3,20 @@ import os
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Final
+from urllib.parse import urlparse
 
 from fastapi import HTTPException
 
 import litellm
 from litellm._logging import verbose_router_logger
-from litellm.integrations.vector_store_integrations.vector_store_pre_call_hook import (
-    LiteLLM_ManagedVectorStore,
-)
 from litellm.litellm_core_utils.credential_accessor import CredentialAccessor
 from litellm.llms.azure.ptu_capacity import is_str_keyed_mapping
+from litellm.llms.openai.chat.gpt_transformation import OpenAIGPTConfig
+from litellm.llms.watsonx.passthrough.transformation import (
+    WatsonxPassThroughAuth,
+    WatsonxPassThroughSelection,
+    select_watsonx_pass_through_deployment,
+)
 from litellm.secret_managers.main import (
     GOOGLE_OIDC_SECRET_PREFIX,
     UnresolvableSecretReference,
@@ -22,6 +26,8 @@ from litellm.secret_managers.main import (
 from litellm.types.llms.vertex_ai import VERTEX_CREDENTIALS_TYPES
 from litellm.types.passthrough_endpoints.vertex_ai import VertexPassThroughCredentials
 from litellm.types.router import DeploymentTypedDict, LiteLLMParamsTypedDict
+from litellm.types.utils import DEPLOYMENT_SCOPED_PRICING_FIELDS, CustomPricingLiteLLMParams
+from litellm.utils import with_named_credential
 
 if TYPE_CHECKING:
     from litellm.router import Router
@@ -44,7 +50,38 @@ def _is_team_deployment(deployment: Mapping[str, object]) -> bool:
     return is_str_keyed_mapping(model_info) and bool(model_info.get("team_id"))
 
 
-def _get_str_value(values: dict[str, object] | None, key: str) -> str | None:
+_DEPLOYMENT_PRICING_FIELDS: Final = (
+    frozenset(CustomPricingLiteLLMParams.model_fields) | DEPLOYMENT_SCOPED_PRICING_FIELDS
+)
+
+
+def _str_keyed(value: object) -> Mapping[str, object]:
+    return value if is_str_keyed_mapping(value) else {}
+
+
+def _declared_pricing(deployment: Mapping[str, object]) -> frozenset[tuple[str, str]]:
+    declared: Final = {**_str_keyed(deployment.get("model_info")), **_str_keyed(deployment.get("litellm_params"))}
+    return frozenset(
+        (field, json.dumps(declared[field], sort_keys=True, default=str))
+        for field in _DEPLOYMENT_PRICING_FIELDS
+        if declared.get(field) is not None
+    )
+
+
+def _deployment_id(deployment: Mapping[str, object]) -> str | None:
+    model_id: Final = _str_keyed(deployment.get("model_info")).get("id")
+    return model_id if isinstance(model_id, str) else None
+
+
+def _is_under_api_base(called_url: str, api_base: str) -> bool:
+    called: Final = urlparse(called_url)
+    base: Final = urlparse(api_base)
+    return (called.scheme, called.netloc.lower()) == (base.scheme, base.netloc.lower()) and (
+        f"{called.path}/".startswith(f"{base.path.rstrip('/')}/")
+    )
+
+
+def _get_str_value(values: Mapping[str, object] | None, key: str) -> str | None:
     value: Final = values.get(key) if values is not None else None
     return value if isinstance(value, str) else None
 
@@ -77,6 +114,11 @@ def _resolve_oidc_reference(credential: str | None) -> str | None:
             )
         case str() as resolved:
             return resolved
+
+
+def _locally_resolved(credential: str) -> str | None:
+    resolved: Final = resolve_local_oidc_reference(credential)
+    return resolved if isinstance(resolved, str) else None
 
 
 class PassthroughEndpointRouter:
@@ -132,18 +174,34 @@ class PassthroughEndpointRouter:
             api_base=deployment_credentials.api_base if deployment_credentials is not None else None,
         )
 
-    def get_proxy_wide_deployment_credentials(self, custom_llm_provider: str) -> _PassThroughCredentials | None:
-        deployment_credentials: Final = self._get_deployment_credentials(
-            custom_llm_provider=custom_llm_provider,
-            region_name=None,
-            include_team_deployments=False,
+    def select_watsonx_deployment(
+        self,
+        request_body: Mapping[str, object],
+        query_params: Mapping[str, object],
+        endpoint: str,
+        preferred_model_group: str | None = None,
+    ) -> WatsonxPassThroughSelection:
+        return select_watsonx_pass_through_deployment(
+            self.llm_router_getter(),
+            request_body,
+            query_params,
+            endpoint,
+            with_named_credential,
+            preferred_model_group,
         )
-        if deployment_credentials is None:
-            return None
-        api_key: Final = _resolve_oidc_reference(deployment_credentials.api_key)
-        if not api_key:
-            return None
-        return _PassThroughCredentials(api_key=api_key, api_base=deployment_credentials.api_base)
+
+    @staticmethod
+    def get_watsonx_deployment_auth(deployment: DeploymentTypedDict) -> WatsonxPassThroughAuth:
+        effective_params: Final = with_named_credential(_str_keyed(deployment["litellm_params"]))
+        api_key, api_base, token, zen_api_key = (
+            _get_str_value(effective_params, field) for field in ("api_key", "api_base", "token", "zen_api_key")
+        )
+        return WatsonxPassThroughAuth(
+            api_key=_resolve_oidc_reference(api_key),
+            api_base=api_base,
+            token=_resolve_oidc_reference(token),
+            zen_api_key=_resolve_oidc_reference(zen_api_key),
+        )
 
     def has_credentials(self, custom_llm_provider: str) -> bool:
         if (
@@ -195,34 +253,82 @@ class PassthroughEndpointRouter:
             return None
         if self._get_deployment_provider(litellm_params) != custom_llm_provider:
             return None
-        credential_name: Final = litellm_params.get("litellm_credential_name")
-        credential_values: Final = (
-            CredentialAccessor.get_credential_values(credential_name) if credential_name is not None else None
-        )
-        api_base: Final = _get_str_value(credential_values, "api_base") or litellm_params.get("api_base")
+        api_key, api_base = self._get_deployment_api_key_and_base(litellm_params)
         deployment_region: Final = self._get_region_name_from_api_base(
             custom_llm_provider=custom_llm_provider,
             api_base=api_base,
         )
         if deployment_region != region_name:
             return None
-        api_key: Final = _get_str_value(credential_values, "api_key") or litellm_params.get("api_key")
         return _PassThroughCredentials(api_key=api_key, api_base=api_base) if api_key is not None else None
 
     def _get_deployment_provider(self, litellm_params: LiteLLMParamsTypedDict) -> str | None:
+        provider_model: Final = self._get_deployment_provider_model(litellm_params)
+        return provider_model[0] if provider_model is not None else None
+
+    def _get_deployment_provider_model(self, litellm_params: LiteLLMParamsTypedDict) -> tuple[str, str] | None:
         model: Final = litellm_params.get("model")
         if model is None:
             return None
         try:
-            _, provider, _, _ = litellm.get_llm_provider(
+            provider_model, provider, _, _ = litellm.get_llm_provider(
                 model=model,
                 custom_llm_provider=litellm_params.get("custom_llm_provider"),
             )
         except litellm.exceptions.BadRequestError:
             return None
-        return provider
+        return provider, provider_model
 
-    def get_vertex_credentials_from_router_deployments(self, model: str | None) -> VertexPassThroughCredentials | None:
+    def get_openai_pricing_deployment_id(self, model: str, called_url: str) -> str | None:
+        """
+        A pass-through call is never routed, so its deployment is inferred from the upstream model, api base
+        and key it used. Deployments that disagree on price leave the call on the cost map
+        """
+        llm_router: Final = self.llm_router_getter()
+        if llm_router is None:
+            return None
+        provider: Final = litellm.LlmProviders.OPENAI.value
+        pass_through_api_key: Final = self._get_sent_api_key(provider)
+        if pass_through_api_key is None:
+            return None
+        default_api_key: Final = get_secret_str(self._get_default_env_variable_name_passthrough_endpoint(provider))
+        default_api_base: Final = OpenAIGPTConfig.get_api_base()
+        if default_api_base is None:
+            return None
+        candidates: Final = tuple(
+            deployment
+            for deployment in (llm_router.registry().deployments() or ())
+            if not _is_team_deployment(deployment)
+            and self._get_deployment_provider_model(deployment["litellm_params"]) == (provider, model)
+            and (credentials := self._get_deployment_api_key_and_base(deployment["litellm_params"]))
+            and _locally_resolved(credentials[0] or default_api_key or "") == pass_through_api_key
+            and _is_under_api_base(called_url, credentials[1] or default_api_base)
+        )
+        prices: Final = frozenset(_declared_pricing(deployment) for deployment in candidates)
+        if len(prices) != 1 or not next(iter(prices)):
+            return None
+        return _deployment_id(candidates[0])
+
+    def _get_sent_api_key(self, custom_llm_provider: str) -> str | None:
+        try:
+            return self.get_credentials(custom_llm_provider=custom_llm_provider, region_name=None)
+        except HTTPException:
+            return None
+
+    @staticmethod
+    def _get_deployment_api_key_and_base(litellm_params: LiteLLMParamsTypedDict) -> tuple[str | None, str | None]:
+        credential_name: Final = litellm_params.get("litellm_credential_name")
+        credential_values: Final = (
+            CredentialAccessor.get_credential_values(credential_name) if credential_name is not None else None
+        )
+        return (
+            _get_str_value(credential_values, "api_key") or litellm_params.get("api_key"),
+            _get_str_value(credential_values, "api_base") or litellm_params.get("api_base"),
+        )
+
+    def get_vertex_deployment_from_router(
+        self, model: str | None
+    ) -> tuple[DeploymentTypedDict, VertexPassThroughCredentials] | None:
         """
         Resolve vertex pass-through credentials from the live router deployments flagged ``use_in_pass_through``.
 
@@ -242,7 +348,7 @@ class PassthroughEndpointRouter:
         )
         matched: Final = next(
             (
-                credentials
+                (deployment, credentials)
                 for deployment, credentials in resolved
                 if model is not None and self._deployment_matches_model(deployment, model)
             ),
@@ -260,7 +366,7 @@ class PassthroughEndpointRouter:
         )
         if len(targets) != 1:
             return None
-        return resolved[0][1]
+        return resolved[0]
 
     def _resolve_vertex_deployment_credentials(
         self, litellm_params: LiteLLMParamsTypedDict
@@ -371,19 +477,6 @@ class PassthroughEndpointRouter:
         if project_id is None or location is None:
             return None
         return f"{project_id}-{location}"
-
-    def get_vector_store_credentials(self, vector_store_id: str) -> LiteLLM_ManagedVectorStore | None:
-        """
-        Get the vector store credentials for the given vector store id
-        """
-        if litellm.vector_store_registry is None:
-            return None
-        vector_store_to_run: Final[LiteLLM_ManagedVectorStore | None] = (
-            litellm.vector_store_registry.get_litellm_managed_vector_store_from_registry(
-                vector_store_id=vector_store_id
-            )
-        )
-        return vector_store_to_run
 
     def get_vertex_credentials(
         self, project_id: str | None, location: str | None

@@ -2,10 +2,11 @@
 Handler for transforming interactions API requests to litellm.responses requests.
 """
 
-from collections.abc import AsyncIterator, Callable, Coroutine, Iterator
-from typing import Any, Final
+from collections.abc import AsyncIterator, Callable, Coroutine, Iterator, Mapping
+from typing import Final
 
 import litellm
+from litellm.exceptions import MalformedRequestFieldError
 from litellm.interactions.litellm_responses_transformation.streaming_iterator import (
     LiteLLMResponsesInteractionsStreamingIterator,
 )
@@ -55,16 +56,17 @@ class LiteLLMResponsesInteractionsHandler:
             InteractionsAPIResponse or streaming iterator
         """
         # Transform interactions request to responses request
-        responses_request: Final = (
-            LiteLLMResponsesInteractionsConfig.transform_interactions_request_to_responses_request(
-                model=model,
-                input=input,
-                optional_params=optional_params,
-                custom_llm_provider=custom_llm_provider,
-                stream=stream,
-                **kwargs,
-            )
+        transformed: Final = LiteLLMResponsesInteractionsConfig.transform_interactions_request_to_responses_request(
+            model=model,
+            input=input,
+            optional_params=optional_params,
+            custom_llm_provider=custom_llm_provider,
+            stream=stream,
+            **kwargs,
         )
+        if isinstance(transformed, MalformedRequestFieldError):
+            raise transformed
+        responses_request: Final = transformed
 
         if _is_async:
             return self.async_interactions_api_handler(
@@ -72,6 +74,7 @@ class LiteLLMResponsesInteractionsHandler:
                 model=model,
                 input=input,
                 optional_params=optional_params,
+                custom_llm_provider=custom_llm_provider,
                 **kwargs,
             )
 
@@ -108,10 +111,11 @@ class LiteLLMResponsesInteractionsHandler:
 
     async def async_interactions_api_handler(
         self,
-        responses_request: dict[str, Any],
+        responses_request: Mapping[str, object],
         model: str,
         input: InteractionInput | None,
         optional_params: InteractionsAPIOptionalRequestParams,
+        custom_llm_provider: str | None = None,
         **kwargs,
     ) -> InteractionsAPIResponse | AsyncIterator[InteractionsAPIStreamingResponse]:
         """Async handler for interactions API requests."""
@@ -128,7 +132,7 @@ class LiteLLMResponsesInteractionsHandler:
                 litellm_custom_stream_wrapper=responses_response,
                 request_input=input,
                 optional_params=optional_params,
-                custom_llm_provider=responses_request.get("custom_llm_provider"),
+                custom_llm_provider=custom_llm_provider,
                 litellm_metadata=kwargs.get("litellm_metadata", {}),
             )
 
@@ -139,5 +143,5 @@ class LiteLLMResponsesInteractionsHandler:
         return LiteLLMResponsesInteractionsConfig.transform_responses_response_to_interactions_response(
             responses_response=responses_api_response,
             model=model,
-            custom_llm_provider=responses_request.get("custom_llm_provider"),
+            custom_llm_provider=custom_llm_provider,
         )

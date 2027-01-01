@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Mapping
-from typing import Final
+from typing import TYPE_CHECKING, Final
 
 from pydantic import TypeAdapter
 
@@ -18,6 +18,9 @@ from litellm.rust_bridge.detectors import (
     retries_fallbacks,
 )
 from litellm.rust_bridge.public_call import NativeCall, optional_sequence, optional_str
+
+if TYPE_CHECKING:
+    from litellm.llms.base_llm.chat.transformation import BaseConfig
 
 _PARAMS: Final = TypeAdapter(dict[str, object])
 
@@ -38,7 +41,8 @@ def model_list(request: NativeCall) -> bool:
 
 def model_alias_map(request: NativeCall) -> bool:
     """Python rewrites this model through the configured alias map."""
-    return bool(litellm.model_alias_map) and str(request.resolved["model"]) in litellm.model_alias_map
+    model: Final = str(request.resolved["model"])
+    return model in litellm.model_alias_map
 
 
 def chat_retries_fallbacks(request: NativeCall) -> bool:
@@ -120,13 +124,32 @@ def chat_model_param_gating(request: NativeCall) -> bool:
     if config is None:
         return False
     try:
-        strict: Final = _PARAMS.validate_python(
-            config.map_openai_params(dict(params), {}, model, drop_params=False)  # pyright: ignore[reportUnknownMemberType]  # returns a bare dict
-        )
+        strict: Final = _mapped_params(config, params, model, request, drop_params=False)
     except UnsupportedParamsError:
         return True
-    return strict != _PARAMS.validate_python(
-        config.map_openai_params(dict(params), {}, model, drop_params=True)  # pyright: ignore[reportUnknownMemberType]  # returns a bare dict
+    return strict != _mapped_params(config, params, model, request, drop_params=True)
+
+
+def _mapped_params(
+    config: BaseConfig, params: Mapping[str, object], model: str, request: NativeCall, *, drop_params: bool
+) -> Mapping[str, object]:
+    from litellm.llms.zai.chat.transformation import ZAIChatConfig
+    from litellm.utils import deployment_model_info, own_token_limit
+
+    if isinstance(config, ZAIChatConfig):
+        return _PARAMS.validate_python(
+            config.map_openai_params(
+                dict(params),
+                {},
+                model,
+                drop_params=drop_params,
+                own_max_output_tokens=own_token_limit(
+                    deployment_model_info(dict(request.resolved)), "max_output_tokens"
+                ),
+            )
+        )
+    return _PARAMS.validate_python(
+        config.map_openai_params(dict(params), {}, model, drop_params=drop_params)  # pyright: ignore[reportUnknownMemberType]  # returns a bare dict
     )
 
 

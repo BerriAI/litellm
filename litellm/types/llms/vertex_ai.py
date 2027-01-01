@@ -1,23 +1,38 @@
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from enum import Enum
 from typing import Final, Literal, Protocol
 
+from pydantic import JsonValue
 from typing_extensions import (
+    NotRequired,
     ReadOnly,
     Required,
     TypedDict,
 )
 
-from litellm.types.llms.openai import ChatCompletionFileObject, EmbeddingInput
+from litellm.types.llms.openai import (
+    ChatCompletionFileObject,
+    EmbeddingInput,
+    ImageURLListItem,
+    OpenAIChatCompletionTextObject,
+)
 from litellm.types.token_count import TokenCountSourceFields
 
 # Gemini supports nested-list inputs (e.g. [["text", "image"]]) as an explicit
 # opt-in for combined embeddings — a provider-specific extension of the
 # OpenAI-faithful EmbeddingInput shape.
-GeminiEmbeddingElement = str | ChatCompletionFileObject
+GeminiEmbeddingElement = str | ChatCompletionFileObject | OpenAIChatCompletionTextObject
 GeminiEmbeddingInput = (
     EmbeddingInput | list[GeminiEmbeddingElement] | list[list[str]] | list[list[GeminiEmbeddingElement]]
 )
+
+
+class GeminiImageProviderSpecificFields(TypedDict, total=False):
+    thought_signature: ReadOnly[str]
+
+
+class GeminiImageURLListItem(ImageURLListItem):
+    provider_specific_fields: ReadOnly[GeminiImageProviderSpecificFields]
 
 
 class FunctionResponse(TypedDict, total=False):
@@ -47,27 +62,42 @@ class BlobType(TypedDict, total=False):
     data: Required[str]
 
 
-class FunctionResponsePartType(TypedDict, total=False):
-    inline_data: BlobType
-    file_data: FileDataType
+class GeminiFileInspectionMetadata(TypedDict, total=False):
+    document_metadata: ReadOnly[Mapping[str, object]]
+    spreadsheet_metadata: ReadOnly[Mapping[str, object]]
+    audio_metadata: ReadOnly[Mapping[str, object]]
+    media_resolution: ReadOnly[Mapping[str, str]]
 
 
 class VideoMetadataType(TypedDict, total=False):
     fps: ReadOnly[float]
     startOffset: ReadOnly[str]
     endOffset: ReadOnly[str]
+    contentLayers: ReadOnly[Sequence[str]]
 
 
-class PartType(TypedDict, total=False):
+class FunctionResponsePartType(GeminiFileInspectionMetadata, total=False):
+    inline_data: BlobType
+    file_data: FileDataType
+    video_metadata: ReadOnly[VideoMetadataType]
+
+
+class SpeechMetadataType(TypedDict, total=False):
+    style: ReadOnly[str]
+    speaker: ReadOnly[str]
+
+
+class PartType(GeminiFileInspectionMetadata, total=False):
     text: str
+    speechMetadata: ReadOnly[SpeechMetadataType]
     inline_data: BlobType
     file_data: FileDataType
     function_call: FunctionCall
     function_response: FunctionResponse
     thought: bool
     thoughtSignature: str
-    media_resolution: Literal["low", "medium", "high"]
     video_metadata: ReadOnly[VideoMetadataType]
+    media_processing: ReadOnly[str]
 
 
 class HttpxFunctionCall(TypedDict, total=False):
@@ -163,6 +193,7 @@ class FunctionDeclaration(TypedDict, total=False):
     name: Required[str]
     description: str
     parameters: Schema | dict
+    parametersJsonSchema: ReadOnly[Mapping[str, JsonValue]]
     response: Schema
 
 
@@ -175,7 +206,7 @@ class Retrieval(TypedDict):
 
 
 class FunctionCallingConfig(TypedDict, total=False):
-    mode: Literal["ANY", "AUTO", "NONE"]
+    mode: ReadOnly[Literal["ANY", "AUTO", "NONE", "VALIDATED"]]
     allowed_function_names: list[str]
 
 
@@ -216,14 +247,14 @@ class SafetSettingsConfig(TypedDict, total=False):
 class GeminiThinkingConfig(TypedDict, total=False):
     includeThoughts: bool
     thinkingBudget: int
-    thinkingLevel: Literal["minimal", "low", "medium", "high"]
+    thinkingLevel: ReadOnly[Literal["minimal", "low", "medium", "high", "xhigh", "max"]]
 
 
 GeminiResponseModalities = Literal["TEXT", "IMAGE", "AUDIO", "VIDEO"]
 
 GeminiImageAspectRatio = Literal["1:1", "2:3", "3:2", "3:4", "4:3", "9:16", "16:9", "21:9"]
 
-GeminiImageSize = Literal["1K", "2K", "4K"]
+GeminiImageSize = Literal["1K", "2K", "4K", "8K"]
 
 
 class GeminiImageConfig(TypedDict, total=False):
@@ -252,6 +283,11 @@ class SpeechConfig(TypedDict, total=False):
     voiceConfig: VoiceConfig
     multiSpeakerVoiceConfig: ReadOnly[MultiSpeakerVoiceConfig]
     languageCode: str
+
+
+class TranslationConfig(TypedDict, total=False):
+    targetLanguageCode: ReadOnly[str]
+    echoTargetLanguage: ReadOnly[bool]
 
 
 class GenerationConfig(TypedDict, total=False):
@@ -312,8 +348,8 @@ class TTL(TypedDict, total=False):
 
 
 class PromptTokensDetails(TypedDict):
-    modality: Literal["TEXT", "AUDIO", "IMAGE", "VIDEO"]
-    tokenCount: int
+    modality: ReadOnly[str]
+    tokenCount: ReadOnly[int]
 
 
 class UsageMetadata(TypedDict, total=False):
@@ -381,11 +417,6 @@ class CachedContentRequestBody(TypedDict, total=False):
     model: Required[str]  # Format: models/{model}
     ttl: str  # ending in 's' - Example: "3.5s".
     displayName: str
-
-
-class CachedContentListAllResponseBody(TypedDict, total=False):
-    cachedContents: list[CachedContent]
-    nextPageToken: str
 
 
 class SafetyRatings(TypedDict):
@@ -591,6 +622,7 @@ class Instance(TypedDict, total=False):
 class VertexMultimodalEmbeddingRequest(TypedDict, total=False):
     instances: Required[list[Instance]]
     parameters: dict
+    labels: ReadOnly[Mapping[str, str]]
 
 
 class VideoEmbedding(TypedDict):
@@ -607,11 +639,6 @@ class MultimodalPrediction(TypedDict, total=False):
 
 class MultimodalPredictions(TypedDict):
     predictions: list[MultimodalPrediction]
-
-
-class VertexAICachedContentResponseObject(TypedDict):
-    name: str
-    model: str
 
 
 class TaskTypeEnum(Enum):
@@ -636,10 +663,6 @@ class ContentEmbeddings(TypedDict):
     values: list[int]
 
 
-class VertexAITextEmbeddingsResponseObject(TypedDict):
-    embedding: ContentEmbeddings
-
-
 class EmbedContentRequest(VertexAITextEmbeddingsRequestBody):
     model: Required[str]
 
@@ -650,17 +673,7 @@ class VertexAIBatchEmbeddingsRequestBody(TypedDict, total=False):
 
 class VertexAIBatchEmbeddingsResponseObject(TypedDict):
     embeddings: list[ContentEmbeddings]
-
-
-class GeminiEmbedContentRequestBody(TypedDict, total=False):
-    content: Required[ContentType]
-    taskType: TaskTypeEnum
-    title: str
-    outputDimensionality: int
-
-
-class GeminiEmbedContentResponseObject(TypedDict):
-    embedding: ContentEmbeddings
+    usageMetadata: NotRequired[ReadOnly[object]]
 
 
 # Vertex AI Batch Prediction
@@ -738,6 +751,18 @@ class VertexAIBatchPredictionJob(TypedDict):
     model: str
     inputConfig: InputConfig
     outputConfig: OutputConfig
+    labels: NotRequired[ReadOnly[Mapping[str, str]]]
+
+
+class VertexRpcStatus(TypedDict, total=False):
+    code: ReadOnly[int]
+    message: ReadOnly[str]
+
+
+class VertexCompletionStats(TypedDict, total=False):
+    successfulCount: ReadOnly[int | str]
+    failedCount: ReadOnly[int | str]
+    incompleteCount: ReadOnly[int | str]
 
 
 class VertexBatchPredictionResponse(TypedDict, total=False):
@@ -749,8 +774,12 @@ class VertexBatchPredictionResponse(TypedDict, total=False):
     outputInfo: OutputInfo
     state: str
     createTime: str
+    startTime: ReadOnly[str]
+    endTime: ReadOnly[str]
     updateTime: str
     modelVersionId: str
+    completionStats: ReadOnly[VertexCompletionStats]
+    error: ReadOnly[VertexRpcStatus]
 
 
 class VertexVideoImage(TypedDict, total=False):
@@ -758,45 +787,6 @@ class VertexVideoImage(TypedDict, total=False):
 
     bytesBase64Encoded: str
     mimeType: str
-
-
-class VertexVideoGenerationInstance(TypedDict, total=False):
-    """Instance object for Vertex AI video generation request"""
-
-    prompt: Required[str]
-    image: VertexVideoImage
-
-
-class VertexVideoGenerationParameters(TypedDict, total=False):
-    """Parameters for Vertex AI video generation"""
-
-    aspectRatio: Literal["9:16", "16:9"]
-    durationSeconds: int
-
-
-class VertexVideoGenerationRequest(TypedDict):
-    """Complete request body for Vertex AI video generation"""
-
-    instances: Required[list[VertexVideoGenerationInstance]]
-    parameters: VertexVideoGenerationParameters
-
-
-class VertexVideoOutput(TypedDict, total=False):
-    """Video output in response"""
-
-    bytesBase64Encoded: str
-    mimeType: str
-    gcsUri: str
-
-
-class VertexVideoGenerationResponse(TypedDict, total=False):
-    """Response body for Vertex AI video generation"""
-
-    name: str
-    done: bool
-    response: ReadOnly[dict[str, object]]
-    metadata: ReadOnly[dict[str, object]]
-    error: ReadOnly[dict[str, object]]
 
 
 VERTEX_CREDENTIALS_TYPES = str | dict[str, str]

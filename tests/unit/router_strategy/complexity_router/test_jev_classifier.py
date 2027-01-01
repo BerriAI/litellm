@@ -223,6 +223,10 @@ async def test_jev_accounts_once_with_parent_identity_even_when_the_verdict_fail
         "user_api_key_org_id": "org-a",
         "user_api_key_budget_reservation": {"reservation_id": "parent-reservation"},
         "user_api_key_auth": {"budget_reservation": {"reservation_id": "parent-reservation"}},
+        "trace_id": "parent-trace",
+        "generation_id": "parent-generation",
+        "run_id": "parent-run",
+        "parent_run_id": "grandparent-run",
     }
     result: Final = await router.async_pre_routing_hook(
         model="jev-router",
@@ -262,6 +266,10 @@ async def test_jev_accounts_once_with_parent_identity_even_when_the_verdict_fail
     assert logged_metadata["user_api_key"] == "hashed-test-key"
     assert "user_api_key_budget_reservation" not in logged_metadata
     assert logged_metadata["user_api_key_auth"] == {}
+    assert logged_metadata["trace_id"] == "parent-trace"
+    assert "generation_id" not in logged_metadata
+    assert "run_id" not in logged_metadata
+    assert logged_metadata["parent_run_id"] == "grandparent-run"
     assert metadata["user_api_key_budget_reservation"] == {"reservation_id": "parent-reservation"}
     assert params["litellm_session_id"] == "session-a"
     assert event["litellm_trace_id"] == "trace-a"
@@ -1203,6 +1211,50 @@ async def test_jev_budget_uses_effective_headers_and_every_deployment(
     if explicit_cap is not None:
         assert telemetry["classifier_input_budget_tokens"] < explicit_cap
     assert (ask in sent.state) is (expected_status == "within_budget")
+
+
+@pytest.mark.asyncio
+async def test_jev_budget_keeps_known_limits_when_drop_params_drops_a_bad_header(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    monkeypatch.setitem(litellm.model_cost, "typesafe/jev-latest", deepcopy(litellm.model_cost["typesafe/jev-latest"]))
+    header: Final = "TypeSafe-Danger-Zone-Long-Context"
+    router: Final = litellm.Router(
+        model_list=[
+            {
+                "model_name": "budget-model",
+                "litellm_params": {
+                    "model": "typesafe/jev-latest",
+                    "api_key": "test",
+                    "api_base": "https://budget.test",
+                    "drop_params": True,
+                    "extra_headers": {header: "false", "X-Bad": 1},
+                },
+            }
+        ],
+        num_retries=0,
+    )
+    classifier: Final = ComplexityRouter(
+        "bounded-classifier",
+        router,
+        {
+            "classifier_type": "oss_classifier",
+            "opensource_classifier_config": {"deployment_name": "budget-model"},
+            "tiers": {"SIMPLE": "cheap"},
+        },
+        derive_savings_baseline=False,
+    )
+    ask: Final = "Explain this code " + "word001 word002 word003 " * 12000
+    with respx.mock(assert_all_called=True) as upstream:
+        route: Final = upstream.route(method="POST").respond(json={"answers": {"tier": _answer().model_dump()}})
+        outcome: Final = await classifier.aclassify(ask)
+    assert outcome.cause == "jev_classifier"
+    telemetry: Final = outcome.classifier_input_telemetry
+    assert telemetry is not None and telemetry["classifier_input_budget_status"] == "truncated"
+    sent: Final = route.calls[0].request.headers
+    assert sent[header] == "false"
+    assert "x-bad" not in sent
 
 
 @pytest.mark.asyncio

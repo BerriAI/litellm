@@ -3,6 +3,7 @@ import json
 from collections.abc import Iterator, Mapping
 from copy import deepcopy
 from functools import partial
+from types import MappingProxyType
 from typing import Final, Literal
 
 import httpx
@@ -10,8 +11,17 @@ import pytest
 import respx
 
 import litellm
+from litellm.constants import CALLER_SESSION_ID_METADATA_KEY, SESSION_ID_GENERATED_METADATA_KEY
+from litellm.litellm_core_utils.provider_affinity import get_sent_session_id
 from litellm.llms import compaction as native
+from litellm.llms.vertex_ai.gemini.web_search_calls import gemini_web_search_calls
+from litellm.caching.dual_cache import DualCache
+from litellm.proxy._types import UserAPIKeyAuth
+from litellm.proxy.hooks.max_iterations_limiter import PROXY_MaxIterationsHandler
+from litellm.proxy.spend_tracking.spend_tracking_utils import caller_session_for_accounting
+from litellm.proxy.utils import InternalUsageCache
 from litellm.router_api import RoutingContext
+from litellm.router_rust.steps.precall import STAND_IN_OVERCOUNT_MARGIN, stand_in_tokenizer
 from litellm.router_strategy.complexity_router.config import ContextCompactionConfig
 from litellm.router_strategy.complexity_router.context_compaction import (
     CompactionState,
@@ -22,6 +32,7 @@ from litellm.router_strategy.complexity_router.context_compaction import (
 )
 from litellm.types.llms.anthropic import ANTHROPIC_BETA_HEADER_VALUES
 from litellm.types.router import Deployment
+from tests.unit.conftest import write_cost_map_field
 
 pytestmark: Final = [pytest.mark.asyncio, pytest.mark.usefixtures("local_model_cost_map")]
 SCHEMA: Final = {"type": "object", "properties": {"code": {"type": "string"}}}
@@ -68,6 +79,9 @@ def make_router(
     ], enable_pre_call_checks=True, num_retries=0, disable_cooldowns=True,
         retry_policy={"InternalServerErrorRetries": 1},
         context_window_fallbacks=[{"auto": ["large"]}] if context_fallback else [])
+
+
+PIXEL: Final = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg=="
 
 
 def exchange(surface: Surface, phase: str) -> list[dict[str, object]]:
@@ -224,6 +238,150 @@ async def test_all_surfaces_compact_and_keep_selected_answerer(
     assert payload == original
 
 
+@pytest.mark.parametrize(
+    ("surface", "replayed"),
+    [
+        ("responses", {"type": "message", "role": "assistant", "id": "msg_replayed", "status": "completed",
+            "content": [{"type": "output_text", "text": "Recorded as HAZEL-9"}]}),
+        ("chat", {"role": "assistant", "content": [{"type": "text", "text": "Recorded as HAZEL-9"}]}),
+    ],
+)
+async def test_compaction_accepts_assistant_history_sent_as_content_parts(
+    wire: tuple[respx.Route, respx.Route], surface: Surface, replayed: Mapping[str, object],
+) -> None:
+    payload: Final = history(surface)
+    key: Final = "input" if surface == "responses" else "messages"
+    sent: Final = {**payload, key: [
+        replayed if item == {"role": "assistant", "content": "Recorded"} else item for item in payload[key]
+    ]}
+    assert replayed in sent[key]
+    compactor, answer = wire
+    response: Final = await invoke(make_router(settings={"enable_context_window_escalation": True}), surface, sent)
+    assert compactor.call_count == answer.call_count == 1
+    assert "Recorded as HAZEL-9" in str(json.loads(compactor.calls[0].request.content)["messages"])
+    assert "MAPLE-47" in str(response)
+
+
+async def test_fitting_responses_history_with_assistant_content_parts_is_answered_without_compaction(
+    wire: tuple[respx.Route, respx.Route],
+) -> None:
+    compactor, answer = wire
+    response: Final = await invoke(
+        make_router(window=32000, settings={"enable_context_window_escalation": True}),
+        "responses",
+        {"input": [
+            {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "Answer with the project code"}]},
+            {"type": "message", "role": "assistant", "id": "msg_replayed", "status": "completed", "content": [
+                {"type": "output_text", "text": "MAPLE-47"},
+            ]},
+            {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "Answer again"}]},
+        ]},
+    )
+    assert (compactor.call_count, answer.call_count) == (0, 1)
+    assert "MAPLE-47" in str(response)
+
+
+async def test_responses_compaction_keeps_cache_markers_out_of_the_compactor_request(
+    wire: tuple[respx.Route, respx.Route],
+) -> None:
+    payload: Final = history("responses")
+    marked: Final = {"type": "message", "role": "user", "content": [
+        {"type": "input_text", "text": "Project code MAPLE-47. Background detail. " * 30, "cache_control": {"type": "ephemeral"}}
+        for _ in range(5)
+    ]}
+    tool_output: Final = {"type": "function_call_output", "call_id": "prefix-call", "output": [
+        {"type": "input_text", "text": "prefix result"},
+        {"type": "input_image", "image_url": f"data:image/png;base64,{PIXEL}", "cache_control": {"type": "ephemeral"}},
+    ]}
+    sent: Final = {**payload, "input": [
+        marked if item.get("role") == "user" and str(item.get("content")).startswith("Project code")
+        else tool_output if item.get("call_id") == "prefix-call" and item.get("type") == "function_call_output"
+        else item
+        for item in payload["input"]
+    ]}
+    assert marked in sent["input"]
+    assert tool_output in sent["input"]
+    compactor, answer = wire
+    response: Final = await invoke(make_router(settings={"enable_context_window_escalation": True}), "responses", sent)
+    assert compactor.call_count == answer.call_count == 1
+    summarized: Final = compactor.calls[0].request.content.decode()
+    assert "Background detail" in summarized
+    assert PIXEL in summarized
+    assert "cache_control" not in summarized
+    assert "MAPLE-47" in str(response)
+
+
+async def _compaction_child(
+    surface: Surface, parent_metadata: Mapping[str, object]
+) -> tuple[native.CompactionProtocol, Mapping[str, object]]:
+    router: Final = make_router(
+        settings={"enable_context_window_escalation": True, "context_compaction": {"model": "large", "max_tokens": 512}}
+    )
+    children: Final = asyncio.Queue[tuple[native.CompactionProtocol, Mapping[str, object]]]()
+
+    async def execute(
+        protocol: native.CompactionProtocol, request: Mapping[str, object], parent_model: str | None = None
+    ) -> Mapping[str, object]:
+        children.put_nowait((protocol, request))
+        return await native.dispatch(RoutingContext(router), protocol, request)
+
+    metadata_key: Final = "metadata" if surface == "chat" else "litellm_metadata"
+    token: Final = compaction_executor.set(execute)
+    try:
+        await invoke(
+            router,
+            surface,
+            {**history(surface), "litellm_session_id": "parent-session", metadata_key: {**parent_metadata}},
+        )
+    finally:
+        compaction_executor.reset(token)
+    return children.get_nowait()
+
+
+_MINTED_PARENT: Final = MappingProxyType({"session_id": "parent-session", SESSION_ID_GENERATED_METADATA_KEY: True})
+
+
+@pytest.mark.parametrize("surface", ["chat", "messages", "responses"])
+@pytest.mark.parametrize(
+    ("parent_metadata", "counted_session"),
+    [(_MINTED_PARENT, None), ({}, "parent-session")],
+    ids=["minted-by-the-proxy", "sent-by-the-caller"],
+)
+async def test_compaction_counts_the_parents_session_as_the_callers_only_when_the_caller_sent_it(
+    wire: tuple[respx.Route, respx.Route],
+    surface: Surface,
+    parent_metadata: Mapping[str, object],
+    counted_session: str | None,
+) -> None:
+    protocol, child = await _compaction_child(surface, parent_metadata)
+    child_metadata_key: Final = "litellm_metadata" if protocol == "messages" else "metadata"
+    child_params: Final = {"litellm_session_id": child["litellm_session_id"], child_metadata_key: child[child_metadata_key]}
+    assert caller_session_for_accounting({"litellm_params": child_params}) == counted_session
+
+
+@pytest.mark.parametrize("surface", ["chat", "messages", "responses"])
+@pytest.mark.parametrize(
+    ("sent", "session"), [({}, None), ({CALLER_SESSION_ID_METADATA_KEY: "sent"}, "sent")], ids=["trace-only", "both"]
+)
+async def test_compaction_passes_on_a_session_the_caller_sent_and_never_the_trace_id_header(
+    wire: tuple[respx.Route, respx.Route], surface: Surface, sent: Mapping[str, object], session: str | None
+) -> None:
+    _, child = await _compaction_child(surface, {"headers": {"x-litellm-trace-id": "parent-session"}, **sent})
+    assert get_sent_session_id(child) == session
+    assert child["litellm_session_id"] == "parent-session"
+
+
+@pytest.mark.parametrize("surface", ["chat", "messages", "responses"])
+@pytest.mark.parametrize("parent_metadata", [_MINTED_PARENT, {}], ids=["minted-by-the-proxy", "sent-by-the-caller"])
+async def test_compaction_never_uses_up_a_turn_of_the_parents_session(
+    wire: tuple[respx.Route, respx.Route], surface: Surface, parent_metadata: Mapping[str, object]
+) -> None:
+    _, child = await _compaction_child(surface, parent_metadata)
+    limiter: Final = PROXY_MaxIterationsHandler(InternalUsageCache(DualCache()))
+    no_turns_left: Final = UserAPIKeyAuth(metadata={"max_iterations": 0})
+    assert await limiter.async_pre_call_hook(no_turns_left, DualCache(), dict(child), "acompletion") is None
+
+
 @pytest.mark.parametrize("surface", ["chat", "messages", "responses"])
 @pytest.mark.parametrize("mode", ["fitting", "false", "null"])
 async def test_fitting_and_disabled_requests_do_not_compact(
@@ -273,11 +431,28 @@ async def test_uncompactable_overflow_uses_explicit_context_fallback(
     assert "compaction" not in json.loads(compactor.calls[0].request.content)
 
 
+async def test_claude_on_google_cloud_compacts_natively_where_its_cost_row_says_so() -> None:
+    rows: Final = {
+        key: row for key, row in litellm.model_cost.items() if row.get("litellm_provider") == "anthropic_google_cloud"
+    }
+    flagged: Final = {key: row.get("supports_anthropic_compaction") is True for key, row in rows.items()}
+
+    assert any(flagged.values())
+    assert {key: native.get_native_compaction_provider({"model": key}) is not None for key in rows} == flagged
+    assert {
+        key: native.get_native_compaction_provider(
+            {"model": key.split("/", 1)[1], "custom_llm_provider": "anthropic_google_cloud"}
+        )
+        is not None
+        for key in rows
+    } == flagged
+
+
 @pytest.mark.parametrize("escalate", [False, True])
 async def test_no_native_compactor_respects_explicit_escalation(
     wire: tuple[respx.Route, respx.Route], monkeypatch: pytest.MonkeyPatch, escalate: bool,
 ) -> None:
-    monkeypatch.setitem(litellm.model_cost["summary-fixture"], "supports_anthropic_compaction", False)
+    write_cost_map_field(monkeypatch, "summary-fixture", "supports_anthropic_compaction", False)
     router: Final = make_router(settings={"enable_context_window_escalation": escalate})
     compactor, answer = wire
     compactor.mock(return_value=httpx.Response(200, json={**native_reply().json(),
@@ -361,6 +536,22 @@ async def test_unsafe_responses_reject_only_when_compaction_needed(
         assert compactor.call_count == 0 and answer.call_count == 1
 
 
+async def test_resent_gemini_web_searches_never_block_responses_compaction(
+    wire: tuple[respx.Route, respx.Route],
+) -> None:
+    payload: Final = history("responses")
+    searches: Final = [search.model_dump() for search in gemini_web_search_calls("resp_1", ["maple registry"])]
+    request: Final = {**payload, "input": [*payload["input"][:3], *searches, *payload["input"][3:], *searches]}
+
+    response: Final = await invoke(make_router(), "responses", request)
+
+    compactor, answer = wire
+    assert compactor.call_count == answer.call_count == 1
+    assert "maple registry" not in compactor.calls[0].request.content.decode()
+    assert "maple registry" not in answer.calls[0].request.content.decode()
+    assert "MAPLE-47" in str(response)
+
+
 @pytest.mark.parametrize("owned", [
     {"previous_response_id": "resp_parent"}, {"conversation": "conv_parent"},
     {"context_management": [{"type": "compaction", "compact_threshold": 1000}]}, {"compaction": {"type": "summarize"}},
@@ -412,6 +603,28 @@ async def test_client_managed_overflow_keeps_context_window_admission(
         assert compactor.call_count == 1
         assert "compaction" not in json.loads(compactor.calls[0].request.content)
     assert answer.call_count == 0
+
+
+async def test_client_managed_admission_leaves_an_estimated_overflow_within_the_margin_to_the_provider(
+    wire: tuple[respx.Route, respx.Route],
+) -> None:
+    payload: Final = history("chat")
+    estimate: Final = litellm.token_counter(
+        custom_tokenizer=stand_in_tokenizer(), messages=payload["messages"], tools=payload["tools"]
+    )
+    window: Final = min(estimate, make_router()._count_pre_call_check_tokens(payload["messages"], None, payload)) - 1
+    assert estimate <= window * STAND_IN_OVERCOUNT_MARGIN
+    router: Final = make_router(window=window)
+    deployment: Final = router.get_deployment(model_id="pinned-answer")
+    assert deployment is not None
+    request: Final = {**payload, "model": "small", "max_tokens": 64, "_context_compaction_state": CompactionState()}
+    await arm_compaction(request, ContextCompactionConfig(), ("large",))
+    managed: Final = {**request, "context_management": {"edits": []}}
+
+    admitted: Final = await compact_to_fit(RoutingContext(router), deployment.model_dump(), managed, "chat")
+
+    assert admitted is managed
+    assert all(route.call_count == 0 for route in wire)
 
 
 @pytest.mark.parametrize("case", ["conflicting_defaults", "small_window", "capability_false", "capability_missing"])
@@ -503,3 +716,72 @@ async def test_retry_reuses_summary_or_terminal_cancellation(outcome: Literal["s
         assert calls.qsize() == 1 and stopped.is_set()
     finally:
         compaction_executor.reset(token)
+
+
+@pytest.fixture(autouse=True)
+def _python_messages(monkeypatch: pytest.MonkeyPatch) -> None:
+    from litellm.rust_bridge import catalog
+    from litellm.rust_bridge.configuration import Rollout
+
+    monkeypatch.setattr(
+        catalog,
+        "RULES",
+        tuple(
+            rule
+            for rule in catalog.RULES
+            if not (rule.route is catalog.Route.MESSAGES and rule.rollout is Rollout.RUST_REQUIRED)
+        ),
+    )
+
+
+@pytest.mark.respx(assert_all_called=False)
+@pytest.mark.parametrize("declared_window", [None, 512])
+async def test_tier_served_by_a_wildcard_deployment_uses_only_its_declared_limits_when_its_model_has_no_cost_map_row(
+    respx_mock: respx.MockRouter, declared_window: int | None,
+) -> None:
+    compactor: Final = respx_mock.post("https://compact.test/v1/messages").mock(return_value=native_reply())
+    answer: Final = respx_mock.route(method="POST", host="answer.test").mock(
+        side_effect=partial(answer_reply, expected_model="unmapped-q4")
+    )
+    router: Final = litellm.Router(
+        model_list=[
+            {
+                "model_name": "auto",
+                "litellm_params": {
+                    "model": "auto_router/complexity_router",
+                    "complexity_router_config": {
+                        "tiers": {tier: "openai/unmapped-q4" for tier in ("SIMPLE", "MEDIUM", "COMPLEX", "REASONING")},
+                        **(
+                            {}
+                            if declared_window is None
+                            else {"context_compaction": {"model": "large", "max_tokens": 512}}
+                        ),
+                        "enable_context_window_escalation": False,
+                        "max_tokens_from_tier_model": False,
+                    },
+                },
+            },
+            {
+                "model_name": "openai/*",
+                "litellm_params": {"model": "openai/*", "api_base": "https://answer.test/v1", "api_key": "answer-test"},
+                "model_info": {"max_input_tokens": declared_window, "max_output_tokens": 64},
+            },
+            {
+                "model_name": "large",
+                "litellm_params": {
+                    "model": "anthropic/summary-fixture", "api_base": "https://compact.test", "api_key": "compact-test",
+                },
+                "model_info": {"max_input_tokens": 32000, "max_output_tokens": 4096},
+            },
+        ],
+        num_retries=0,
+    )
+    assert "openai/unmapped-q4" not in litellm.model_cost
+
+    response: Final = await router.acompletion(model="auto", max_tokens=64, num_retries=0, **history("chat"))
+
+    assert response.choices[0].message.content == "MAPLE-47"
+    sent: Final = answer.calls[0].request.content.decode()
+    assert (compactor.call_count, answer.call_count, "Background detail" in sent) == (
+        (0, 1, True) if declared_window is None else (1, 1, False)
+    )

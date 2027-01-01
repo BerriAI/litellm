@@ -1,18 +1,18 @@
 import json
-import threading
 import os
 import re
 import signal
 import subprocess
 import sys
+import threading
 import time
 import uuid
 from collections.abc import Callable, Generator, Iterable, Iterator, Mapping
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import AbstractContextManager, contextmanager, suppress
 from dataclasses import dataclass
-from enum import Enum
 from datetime import UTC, datetime, timedelta
+from enum import Enum
 from ipaddress import IPv4Address
 from itertools import accumulate
 from pathlib import Path
@@ -29,9 +29,10 @@ from cryptography.hazmat.primitives.asymmetric import rsa
 from cryptography.x509.oid import NameOID
 from pydantic import TypeAdapter
 
+from litellm.proxy.db.connection_budget import MIN_CONNECTION_LIMIT, ConnectionBudget, rust_writer_reserve
 from tests.integration._support.budget import import_seconds, readiness_for, readiness_seconds
 from tests.integration._support.client import GATEWAY_LIMITS, Gateway, gateway_from_environment
-from tests.integration._support.database import scratch_database
+from tests.integration._support.database import SCHEMA_TEMPLATE_VARIABLE, scratch_database
 from tests.integration._support.ports import allocate_port
 from tests.integration._support.redis_process import owned_redis
 from tests.integration._support.workers import gateway_profile, replica_urls
@@ -73,8 +74,13 @@ def boots_private_state(
 
 
 @contextmanager
-def private_state(directory: Path, inherited: Mapping[str, str]) -> Iterator[PrivateState]:
-    with scratch_database("owned") as database, owned_redis(directory, inherited=inherited) as cache:
+def private_state(
+    directory: Path, inherited: Mapping[str, str], *, template: str | None = None
+) -> Iterator[PrivateState]:
+    with (
+        scratch_database("owned", template=template) as database,
+        owned_redis(directory, inherited=inherited) as cache,
+    ):
         replica: Final = replica_urls(database, inherited) if gateway_profile(inherited).replica else None
         yield PrivateState(
             database,
@@ -88,9 +94,16 @@ def private_state(directory: Path, inherited: Mapping[str, str]) -> Iterator[Pri
                     ),
                     "REDIS_HOST": cache.host,
                     "REDIS_PORT": str(cache.port),
+                    **({} if template is None else {"DISABLE_SCHEMA_UPDATE": "true"}),
                 }
             ),
         )
+
+
+def pushed_schema_template(database_setup: tuple[str, ...], inherited: Mapping[str, str]) -> str | None:
+    if database_setup != DB_PUSH or gateway_profile(inherited).replica:
+        return None
+    return inherited.get(SCHEMA_TEMPLATE_VARIABLE) or None
 
 
 @dataclass(frozen=True, slots=True)
@@ -107,11 +120,16 @@ def owned_environment(
     state: OwnedState | None,
     inherited: Mapping[str, str],
     private: PrivateStateFactory = private_state,
+    template: str | None = None,
 ) -> Iterator[OwnedEnvironment]:
     if not boots_private_state(state, overrides, remove_environment, inherited):
         yield OwnedEnvironment(overrides, None)
         return
-    with private(directory, inherited) as booted:
+    with (
+        private(directory, inherited)
+        if template is None
+        else private_state(directory, inherited, template=template) as booted
+    ):
         kept: Final = {name: value for name, value in booted.environment.items() if name not in remove_environment}
         yield OwnedEnvironment(MappingProxyType({**kept, **overrides}), booted.database_url)
 
@@ -143,6 +161,11 @@ def signal_group(group: int, action: int) -> None:
         os.killpg(group, action)
     except ProcessLookupError:
         pass
+
+
+def send_signal(process: subprocess.Popen[bytes], signum: signal.Signals) -> None:
+    with suppress(ProcessLookupError):
+        process.send_signal(signum)
 
 
 def graceful_stop_seconds() -> float:
@@ -407,6 +430,18 @@ def stop_process_group(process: subprocess.Popen[bytes] | subprocess.Popen[str],
     except subprocess.TimeoutExpired:
         signal_group(process.pid, signal.SIGKILL)
         process.wait(timeout=grace_seconds)
+
+
+def kill_run(process: subprocess.Popen[bytes] | subprocess.Popen[str]) -> None:
+    signal_group(process.pid, signal.SIGKILL)
+    process.wait(timeout=STRICT_HEALTHCHECK_SECONDS)
+
+
+def kill_process_group(process: subprocess.Popen[bytes] | subprocess.Popen[str]) -> None:
+    members: Final = group_members(process.pid)
+    signal_group(process.pid, signal.SIGKILL)
+    process.wait(timeout=STRICT_HEALTHCHECK_SECONDS)
+    psutil.wait_procs(members, timeout=STRICT_HEALTHCHECK_SECONDS)
 
 
 def kill_stray_process(pid: int) -> None:
@@ -733,6 +768,20 @@ def private_configuration(config: Path, directory: Path) -> Path:
     return destination
 
 
+def pool_limit_for_prisma(connections: int, *, rust_spend_log_writer: bool = False) -> int:
+    """The smallest ``database_connection_pool_limit`` that leaves Prisma ``connections`` on the writer after the
+    Rust writer pool's share, which leaves out the spend log writer's reserve since the ledger is off by default.
+    Pass ``rust_spend_log_writer=True`` for a proxy configured with ``use_spend_logs_ledger: true``."""
+    if connections < 1:
+        raise ValueError(f"Prisma needs at least one connection, not {connections}")
+    reserved: Final = rust_writer_reserve(rust_spend_log_writer=rust_spend_log_writer)
+    return next(
+        total
+        for total in range(MIN_CONNECTION_LIMIT, connections + reserved + 1)
+        if ConnectionBudget.split(total, reserved).python == connections
+    )
+
+
 def worker_configuration(config: Path, directory: Path, inherited: Mapping[str, str] = os.environ) -> Path:
     if inherited.get("INTEGRATION_WORKER_ISOLATION") != "1":
         return config
@@ -755,7 +804,12 @@ def worker_configuration(config: Path, directory: Path, inherited: Mapping[str, 
         return destination
     configured: Final = {
         **settings,
-        "general_settings": {"database_connection_pool_limit": 2, **CONFIGURATION.validate_python(general)},
+        "general_settings": {
+            "database_connection_pool_limit": pool_limit_for_prisma(
+                2, rust_spend_log_writer=general.get("use_spend_logs_ledger") is True
+            ),
+            **CONFIGURATION.validate_python(general),
+        },
     }
     destination.write_text(yaml.safe_dump(configured, sort_keys=False))
     return destination
@@ -785,10 +839,15 @@ def _proxy_environment(
         {
             **{name: value for name, value in inherited.items() if name not in removed},
             "LITELLM_MASTER_KEY": gateway.key,
-            "LITELLM_SALT_KEY": source.get("LITELLM_SALT_KEY", "sk-integration-salt"),
+            **(
+                {}
+                if "LITELLM_SALT_KEY" in removed
+                else {"LITELLM_SALT_KEY": source.get("LITELLM_SALT_KEY", "sk-integration-salt")}
+            ),
             "STORE_MODEL_IN_DB": "True",
             "PYTHON_DOTENV_DISABLED": "1",
             **overrides,
+            "PYTHONFAULTHANDLER": "1",
             "LITELLM_WORKER_STARTUP_HOOKS": ",".join(
                 hook
                 for hook in (
@@ -852,7 +911,14 @@ def owned_proxy_process(
 ) -> Iterator[OwnedProxy]:
     assert "--timeout_worker_healthcheck" not in extra_arguments, "Choose the worker healthcheck with `healthcheck`"
     root: Final = _proxy_root()
-    with owned_environment(directory, overrides, remove_environment, state, inherited) as owned:
+    with owned_environment(
+        directory,
+        overrides,
+        remove_environment,
+        state,
+        inherited,
+        template=pushed_schema_template(database_setup, inherited),
+    ) as owned:
         configured: Final = worker_configuration(
             config or root / "tests/integration/proxy_config.yaml", directory, inherited
         )
@@ -941,19 +1007,28 @@ def configless_proxy_process(
         _stop_launch(launch)
 
 
+def _gateway_environment(
+    gateway: Gateway, overrides: Mapping[str, str], source: Mapping[str, str] = os.environ
+) -> Mapping[str, str]:
+    root: Final = _proxy_root()
+    environment: Final = _proxy_environment(gateway, overrides, (), source)
+    paths: Final = (str(root / "litellm/runtime"), str(root / "tests"), str(root), environment.get("PYTHONPATH", ""))
+    return MappingProxyType({**environment, "PYTHONPATH": os.pathsep.join(path for path in paths if path)})
+
+
 @contextmanager
 def owned_gateway_image(
     gateway: Gateway, directory: Path, overrides: Mapping[str, str], *, config: Path, workers: int
 ) -> Iterator[OwnedProxy]:
-    """The componentized gateway started the way its image starts it: `docker/component_entrypoint.sh` running
+    """The componentized gateway started the way its image starts it: `docker-entrypoint.sh` running
     `python -m gateway.launch`, with the config handed over as `CONFIG_FILE_PATH`. It serves the data plane only,
     so keys come from a proxy that shares its database."""
     root: Final = _proxy_root()
-    environment: Final = _proxy_environment(gateway, {**overrides, "CONFIG_FILE_PATH": str(config)}, ())
+    environment: Final = _gateway_environment(gateway, {**overrides, "CONFIG_FILE_PATH": str(config)})
     output: Final = Path(os.environ.get("INTEGRATION_RESULTS_DIR", str(directory)))
     output.mkdir(parents=True, exist_ok=True)
     command: Final = (
-        str(root / "docker" / "component_entrypoint.sh"),
+        str(root / "litellm/deploy/docker/docker-entrypoint.sh"),
         sys.executable,
         "-m",
         "gateway.launch",

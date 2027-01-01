@@ -8,11 +8,20 @@ This module handles transforming between:
 
 from collections.abc import Mapping, Sequence
 from types import MappingProxyType
-from typing import Final, cast
+from typing import Final, Protocol, cast
 
 from pydantic import BaseModel
 
-from litellm.litellm_core_utils.core_helpers import billed_usage_cost
+from litellm.exceptions import MalformedRequestFieldError
+from litellm.litellm_core_utils.core_helpers import (
+    attribute_or_none,
+    billed_usage_cost,
+    drops_unsupported_params,
+    has_attributes,
+)
+from litellm.litellm_core_utils.hidden_params import fireworks_provider_headers_hidden_params
+from litellm.litellm_core_utils.prompt_templates.common_utils import invalid_type_message
+from litellm.responses.litellm_completion_transformation.transformation import malformed_bridge_fields
 from litellm.types.interactions import (
     InteractionInput,
     InteractionsAPIOptionalRequestParams,
@@ -27,6 +36,25 @@ from litellm.types.llms.openai import (
 _STEP_TYPE_ROLES: Final = MappingProxyType({"user_input": "user", "model_output": "assistant"})
 
 
+class _IsoFormattable(Protocol):
+    def isoformat(self) -> object: ...
+
+
+def _invalid_system_instruction(value: object, model: str) -> MalformedRequestFieldError:
+    message: Final = invalid_type_message("system_instruction", value, "a string or a list of content parts")
+    return MalformedRequestFieldError(
+        message=message,
+        model=model,
+        llm_provider="",
+        body={
+            "message": message,
+            "type": "invalid_request_error",
+            "param": "system_instruction",
+            "code": "invalid_type",
+        },
+    )
+
+
 class LiteLLMResponsesInteractionsConfig:
     """Configuration class for transforming between Interactions API and Responses API."""
 
@@ -36,7 +64,7 @@ class LiteLLMResponsesInteractionsConfig:
         input: InteractionInput | None,
         optional_params: InteractionsAPIOptionalRequestParams,
         **kwargs: object,
-    ) -> dict[str, object]:
+    ) -> dict[str, object] | MalformedRequestFieldError:
         """
         Transform an Interactions API request to a Responses API request.
 
@@ -56,9 +84,14 @@ class LiteLLMResponsesInteractionsConfig:
                 LiteLLMResponsesInteractionsConfig._transform_interactions_input_to_responses_input(input)
             )
 
-        # Transform system_instruction -> instructions
-        if optional_params.get("system_instruction"):
-            responses_request["instructions"] = optional_params["system_instruction"]
+        system_instruction: Final = optional_params.get("system_instruction")
+        unusable: Final = bool(system_instruction) and bool(
+            malformed_bridge_fields({"instructions": system_instruction})
+        )
+        if unusable and not drops_unsupported_params(kwargs.get("drop_params")):
+            return _invalid_system_instruction(system_instruction, model)
+        if system_instruction and not unusable:
+            responses_request["instructions"] = system_instruction
 
         # Transform tools (similar format, pass through for now)
         if optional_params.get("tools"):
@@ -232,12 +265,12 @@ class LiteLLMResponsesInteractionsConfig:
                         )
 
         # Convert created_at to ISO string
-        created_at: Final = getattr(responses_response, "created_at", None)
+        created_at: Final = attribute_or_none(responses_response, "created_at")
         if isinstance(created_at, int):
             from datetime import datetime
 
             created = datetime.fromtimestamp(created_at).isoformat()
-        elif created_at is not None and hasattr(created_at, "isoformat"):
+        elif created_at is not None and has_attributes(created_at, _IsoFormattable, "isoformat"):
             created = created_at.isoformat()
         else:
             created = None
@@ -278,4 +311,6 @@ class LiteLLMResponsesInteractionsConfig:
         # Add updated (same as created for now)
         interactions_response_dict["updated"] = created
 
-        return InteractionsAPIResponse.model_validate(interactions_response_dict)
+        interactions_response: Final = InteractionsAPIResponse.model_validate(interactions_response_dict)
+        interactions_response.hidden_params.update(fireworks_provider_headers_hidden_params(responses_response))
+        return interactions_response

@@ -1,12 +1,15 @@
 import json
 import logging
 from datetime import datetime, timedelta, timezone
+from typing import Final
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 from fastapi.testclient import TestClient
 
 
+from litellm._logging import verbose_db_logger, verbose_proxy_logger
+from litellm._logging_facilities import configure_logging_facilities
 from litellm.caching.redis_cache import RedisCircuitBreakerOpenError
 from litellm.constants import DEFAULT_CRON_JOB_LOCK_TTL_SECONDS
 from litellm.proxy.db.db_transaction_queue.pod_lock_manager import PodLockManager
@@ -216,6 +219,25 @@ async def test_redis_error_handling(pod_lock_manager, mock_redis):
         cronjob_id="test_job",
     )
 
+
+@pytest.mark.asyncio
+async def test_shared_cron_lock_lines_follow_the_proxy_level_while_the_database_level_is_quiet(
+    pod_lock_manager, mock_redis, caplog
+):
+    mock_redis.async_set_cache.return_value = True
+    original_levels: Final = tuple((logger, logger.level) for logger in (verbose_proxy_logger, verbose_db_logger))
+    caplog.set_level(logging.DEBUG)
+    try:
+        configure_logging_facilities({"facilities": {"proxy": "INFO", "database": "ERROR"}})
+        assert await pod_lock_manager.acquire_lock(cronjob_id="slack_alerting_job") is True
+    finally:
+        configure_logging_facilities(None)
+        for logger, level in original_levels:
+            logger.setLevel(level)
+
+    assert [(r.name, r.levelname) for r in caplog.records if "successfully acquired" in r.getMessage()] == [
+        ("LiteLLM Proxy", "INFO")
+    ]
 
 @pytest.mark.asyncio
 async def test_lock_refused_by_the_open_circuit_breaker_is_not_logged_as_an_error(pod_lock_manager, mock_redis, caplog):
@@ -471,3 +493,33 @@ async def test_acquire_lock_own_lock_not_reentrant(pod_lock_manager, mock_redis)
 
     assert await pod_lock_manager.acquire_lock(cronjob_id="test_job", allow_reentrant=False) is False
     assert await pod_lock_manager.acquire_lock(cronjob_id="test_job") is True
+
+
+@pytest.mark.asyncio
+async def test_extend_lock_refuses_non_atomic_renewal_without_lua(
+    pod_lock_manager: PodLockManager, mock_redis: MockRedisCache
+) -> None:
+    assert await pod_lock_manager.extend_lock(cronjob_id="test_job", ttl=60) is False
+    mock_redis.async_set_cache.assert_not_called()
+
+    failing_script: Final = AsyncMock(side_effect=RuntimeError("NOSCRIPT"))
+    mock_redis.async_register_script = MagicMock(return_value=failing_script)
+    assert await pod_lock_manager.extend_lock(cronjob_id="test_job", ttl=60) is False
+    mock_redis.async_set_cache.assert_not_called()
+    assert pod_lock_manager._extend_lock_script is None
+
+
+@pytest.mark.asyncio
+async def test_extend_lock_uses_atomic_lua_compare_and_expire(
+    pod_lock_manager: PodLockManager, mock_redis: MockRedisCache
+) -> None:
+    script_callable: Final = AsyncMock(return_value=1)
+    mock_redis.async_register_script = MagicMock(return_value=script_callable)
+
+    assert await pod_lock_manager.extend_lock(cronjob_id="test_job", ttl=90) is True
+
+    lock_key: Final = pod_lock_manager.get_redis_lock_key(cronjob_id="test_job")
+    script_callable.assert_called_once_with(
+        keys=[lock_key],
+        args=[json.dumps(pod_lock_manager.pod_id), "90"],
+    )

@@ -1,6 +1,7 @@
 import asyncio
 import json
 import logging
+from collections.abc import Callable, Mapping
 from typing import Final
 from unittest.mock import MagicMock, patch
 
@@ -10,12 +11,20 @@ import pytest
 import respx
 
 import litellm
+from litellm.integrations.custom_secret_manager import CustomSecretManager
 from litellm.litellm_core_utils.token_counter import token_counter
+from litellm.llms.base_llm.chat.transformation import BaseLLMException
 from litellm.llms.openai.common_utils import (
+    SecretManagerOpenAIApiBase,
+    openai_api_base_from_secrets,
+    start_reading_openai_api_base_from_secrets,
     BaseOpenAILLM,
+    create_may_already_exist,
     drop_params_from_unprocessable_entity_error,
     is_openai_backed_api_base,
+    read_create_answer,
 )
+from litellm.types.secret_managers.main import KeyManagementSettings, KeyManagementSystem
 
 # Test parameters for different API functions
 API_FUNCTION_PARAMS = [
@@ -563,7 +572,7 @@ def _sdk_api_client(
     from litellm.llms.azure.common_utils import BaseAzureLLM
     from litellm.llms.openai.fine_tuning.handler import OpenAIFineTuningAPI
     from litellm.llms.openai.image_variations.handler import OpenAIImageVariationsHandler
-    from litellm.llms.openai.openai import OpenAIAssistantsAPI, OpenAIBatchesAPI, OpenAIFilesAPI
+    from litellm.llms.openai.openai import OpenAIBatchesAPI, OpenAIFilesAPI
 
     kwargs: Final = {
         "api_key": "transport-only",
@@ -573,13 +582,6 @@ def _sdk_api_client(
         "organization": None,
         "client": client,
     }
-    if api == "assistants":
-        assistant_factory: Final = OpenAIAssistantsAPI()
-        return (
-            assistant_factory.async_get_openai_client(**kwargs)
-            if is_async
-            else assistant_factory.get_openai_client(**kwargs)
-        )
     if api == "image_variations":
         variation_factory: Final = OpenAIImageVariationsHandler()
         return (
@@ -628,7 +630,7 @@ async def _list_model_ids(sdk_client: openai.OpenAI | openai.AsyncOpenAI) -> lis
     return [model.id for model in page.data]
 
 
-@pytest.mark.parametrize("api", ["files", "batches", "assistants", "fine_tuning", "image_variations", "azure_gateway"])
+@pytest.mark.parametrize("api", ["files", "batches", "fine_tuning", "image_variations", "azure_gateway"])
 @pytest.mark.parametrize("is_async", [False, True])
 @pytest.mark.asyncio
 async def test_sdk_api_factories_keep_httpx_transport_and_request_timeouts(api: str, is_async: bool) -> None:
@@ -694,7 +696,6 @@ async def test_azure_gateway_and_image_variations_use_the_callers_async_session(
         assert not session.is_closed
 
 
-
 def test_reasoning_drop_warning_caps_a_large_caller_value(caplog: pytest.LogCaptureFixture) -> None:
     error: Final = httpx.HTTPStatusError(
         message="422",
@@ -713,3 +714,339 @@ def test_reasoning_drop_warning_caps_a_large_caller_value(caplog: pytest.LogCapt
     assert len(drop_warnings) == 1
     assert len(drop_warnings[0]) < 300
     assert all(fragment in drop_warnings[0] for fragment in ("reasoning_effort='xxx", "'gpt-6.1-sol'", "422"))
+
+
+def test_drop_params_from_422_warns_on_non_reasoning_params(caplog: pytest.LogCaptureFixture) -> None:
+    error: Final = httpx.HTTPStatusError(
+        message="422",
+        request=httpx.Request("POST", "https://example.invalid/v1/chat/completions"),
+        response=httpx.Response(
+            422,
+            json={
+                "error": {
+                    "message": json.dumps(
+                        {"detail": [{"type": "extra_forbidden", "loc": ["body", "custom_flag"], "msg": "Extra inputs"}]}
+                    )
+                }
+            },
+        ),
+    )
+    data: Final[dict[str, object]] = {"model": "gpt-6.1-sol", "messages": [], "custom_flag": True}
+
+    with caplog.at_level(logging.WARNING, logger="LiteLLM"):
+        retried: Final = drop_params_from_unprocessable_entity_error(
+            error, data, model="gpt-6.1-sol", drop_params_gated=True
+        )
+    drop_warnings: Final = [record.getMessage() for record in caplog.records if "Dropping" in record.getMessage()]
+
+    assert "custom_flag" not in retried
+    assert len(drop_warnings) == 1
+    assert all(
+        fragment in drop_warnings[0] for fragment in ("custom_flag", "'gpt-6.1-sol'", "422", "(drop_params=True)")
+    )
+
+
+@pytest.mark.parametrize("upstream_body", ["upstream is down", "<html>bad gateway</html>", "[1, 2]", "12345"])
+@respx.mock
+def test_an_error_body_that_is_not_a_json_object_keeps_the_upstream_status(upstream_body: str) -> None:
+    respx.post("https://errors.example.invalid/v1/chat/completions").mock(
+        return_value=httpx.Response(400, text=upstream_body)
+    )
+
+    with pytest.raises(litellm.BadRequestError) as raised:
+        litellm.completion(
+            model="openai/test-model",
+            api_base="https://errors.example.invalid/v1",
+            api_key="test-key",
+            messages=[{"role": "user", "content": "hi"}],
+            max_retries=0,
+        )
+
+    assert raised.value.status_code == 400
+    assert upstream_body in raised.value.message
+
+
+@pytest.mark.parametrize(("method", "may_exist"), [("GET", False), ("POST", True)])
+def test_a_gateway_timeout_says_a_create_may_exist_only_when_it_answered_a_write(method: str, may_exist: bool) -> None:
+    response: Final = httpx.Response(504, request=httpx.Request(method, "https://files.example.invalid/v1/files"))
+
+    assert create_may_already_exist(openai.APIStatusError("Gateway Timeout", response=response, body=None)) is may_exist
+
+
+@pytest.mark.parametrize(("operation", "may_exist"), [("fetchPredictOperation", False), ("predictLongRunning", True)])
+def test_a_vertex_post_that_timed_out_says_a_create_may_exist_only_when_it_was_not_an_operation_lookup(
+    operation: str, may_exist: bool
+) -> None:
+    sent: Final = httpx.Request(
+        "POST",
+        "https://us-central1-aiplatform.googleapis.com/v1/projects/p/locations/us-central1"
+        f"/publishers/google/models/veo-3.1-lite-generate-001:{operation}",
+    )
+
+    assert create_may_already_exist(httpx.ReadTimeout("no answer in time", request=sent)) is may_exist
+
+
+def test_a_create_answer_the_provider_config_reads_as_a_rejection_keeps_its_error() -> None:
+    rejection: Final = BaseLLMException(status_code=400, message="the provider did not return a video task id")
+
+    def read() -> object:
+        raise rejection
+
+    with pytest.raises(BaseLLMException) as raised:
+        read_create_answer(read)
+
+    assert raised.value is rejection
+    assert create_may_already_exist(raised.value) is False
+
+
+def test_a_gateway_timeout_on_a_followed_redirect_says_the_create_may_exist() -> None:
+    upload: Final = httpx.Response(303, request=httpx.Request("POST", "https://files.example.invalid/v1/files"))
+    followed: Final = httpx.Response(
+        504, request=httpx.Request("GET", "https://files.example.invalid/v1/files"), history=[upload]
+    )
+
+    assert create_may_already_exist(openai.APIStatusError("Gateway Timeout", response=followed, body=None))
+
+
+
+class _StoredSecrets(CustomSecretManager):
+    def __init__(self, secrets: dict[str, str]) -> None:
+        super().__init__(secret_manager_name="stored-secrets")
+        self.secrets: Final = secrets
+        self.reads: list[str] = []
+
+    async def async_read_secret(
+        self, secret_name: str, optional_params: Mapping[str, object] | None = None, timeout: object = None
+    ) -> str | None:
+        return self.sync_read_secret(secret_name, optional_params, timeout)
+
+    def sync_read_secret(
+        self, secret_name: str, optional_params: Mapping[str, object] | None = None, timeout: object = None
+    ) -> str | None:
+        self.reads.append(secret_name)
+        return self.secrets.get(secret_name)
+
+
+def _use_secret_manager(
+    monkeypatch: pytest.MonkeyPatch, secrets: dict[str, str], hosted_keys: list[str] | None = None
+) -> _StoredSecrets:
+    manager: Final = _StoredSecrets(secrets)
+    monkeypatch.setattr(litellm, "secret_manager_client", manager)
+    monkeypatch.setattr(litellm, "_key_management_system", KeyManagementSystem.CUSTOM)
+    monkeypatch.setattr(
+        litellm, "_key_management_settings", KeyManagementSettings(access_mode="read_only", hosted_keys=hosted_keys)
+    )
+    return manager
+
+
+class _Clock:
+    def __init__(self) -> None:
+        self.now = 0.0
+
+    def __call__(self) -> float:
+        return self.now
+
+
+class _QueuedRefreshes:
+    def __init__(self) -> None:
+        self.pending: list[Callable[[], None]] = []
+
+    def __call__(self, refresh: Callable[[], None]) -> None:
+        self.pending.append(refresh)
+
+    def run_all(self) -> None:
+        while self.pending:
+            self.pending.pop(0)()
+
+
+@pytest.fixture
+def no_openai_api_base_env(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delenv("OPENAI_BASE_URL", raising=False)
+    monkeypatch.delenv("OPENAI_API_BASE", raising=False)
+
+
+@pytest.mark.usefixtures("no_openai_api_base_env")
+@pytest.mark.parametrize("secret_name", ["OPENAI_BASE_URL", "OPENAI_API_BASE"])
+def test_openai_api_base_from_secrets_reads_the_secret_manager(monkeypatch: pytest.MonkeyPatch, secret_name: str):
+    _use_secret_manager(monkeypatch, {secret_name: "https://gateway.example/v1"})
+
+    assert openai_api_base_from_secrets() == "https://gateway.example/v1"
+
+
+@pytest.mark.usefixtures("no_openai_api_base_env")
+def test_openai_api_base_from_secrets_prefers_openai_base_url(monkeypatch: pytest.MonkeyPatch):
+    _use_secret_manager(
+        monkeypatch, {"OPENAI_BASE_URL": "https://gateway.example/v1", "OPENAI_API_BASE": "https://other.example/v1"}
+    )
+
+    assert openai_api_base_from_secrets() == "https://gateway.example/v1"
+
+
+@pytest.mark.usefixtures("no_openai_api_base_env")
+def test_a_fresh_stored_base_is_served_without_asking_the_manager_again(monkeypatch: pytest.MonkeyPatch):
+    manager: Final = _use_secret_manager(monkeypatch, {})
+    clock: Final = _Clock()
+    refreshes: Final = _QueuedRefreshes()
+    stored_base: Final = SecretManagerOpenAIApiBase(clock=clock, start_refresh=refreshes)
+
+    first: Final = stored_base.read()
+    clock.now = 9.9
+
+    assert (first, stored_base.read()) == (None, None)
+    assert (manager.reads, refreshes.pending) == (["OPENAI_BASE_URL", "OPENAI_API_BASE"], [])
+
+
+@pytest.mark.usefixtures("no_openai_api_base_env")
+def test_a_stale_stored_base_is_served_while_a_background_refresh_reads_it_again(monkeypatch: pytest.MonkeyPatch):
+    manager: Final = _use_secret_manager(monkeypatch, {"OPENAI_BASE_URL": "https://old.example/v1"})
+    clock: Final = _Clock()
+    refreshes: Final = _QueuedRefreshes()
+    stored_base: Final = SecretManagerOpenAIApiBase(clock=clock, start_refresh=refreshes)
+    stored_base.read()
+    manager.secrets["OPENAI_BASE_URL"] = "https://new.example/v1"
+    clock.now = 10.0
+
+    served_while_stale: Final = (stored_base.read(), stored_base.read())
+    reads_before_the_refresh_ran: Final = list(manager.reads)
+    refreshes.run_all()
+
+    assert served_while_stale == ("https://old.example/v1", "https://old.example/v1")
+    assert reads_before_the_refresh_ran == ["OPENAI_BASE_URL"]
+    assert (stored_base.read(), manager.reads) == ("https://new.example/v1", ["OPENAI_BASE_URL", "OPENAI_BASE_URL"])
+
+
+@pytest.mark.usefixtures("no_openai_api_base_env")
+def test_a_new_secret_manager_is_read_at_once(monkeypatch: pytest.MonkeyPatch):
+    stored_base: Final = SecretManagerOpenAIApiBase(clock=_Clock(), start_refresh=_QueuedRefreshes())
+    _use_secret_manager(monkeypatch, {"OPENAI_BASE_URL": "https://old.example/v1"})
+    stored_base.read()
+    _use_secret_manager(monkeypatch, {"OPENAI_BASE_URL": "https://new.example/v1"})
+
+    assert stored_base.read() == "https://new.example/v1"
+
+
+@pytest.mark.usefixtures("no_openai_api_base_env")
+def test_an_env_edit_is_read_at_once_with_a_secret_manager(monkeypatch: pytest.MonkeyPatch):
+    _use_secret_manager(monkeypatch, {})
+    stored_base: Final = SecretManagerOpenAIApiBase(clock=_Clock(), start_refresh=_QueuedRefreshes())
+    monkeypatch.setenv("OPENAI_BASE_URL", "https://old.example/v1")
+    first: Final = stored_base.read()
+    monkeypatch.setenv("OPENAI_BASE_URL", "https://new.example/v1")
+
+    assert (first, stored_base.read()) == ("https://old.example/v1", "https://new.example/v1")
+
+
+@pytest.mark.usefixtures("no_openai_api_base_env")
+def test_openai_api_base_from_secrets_reads_the_env_on_every_call_when_no_manager_holds_the_names(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    manager: Final = _use_secret_manager(monkeypatch, {}, hosted_keys=["OPENAI_API_KEY"])
+    monkeypatch.setenv("OPENAI_BASE_URL", "https://old.example/v1")
+    first: Final = openai_api_base_from_secrets()
+    monkeypatch.setenv("OPENAI_BASE_URL", "https://new.example/v1")
+
+    assert (first, openai_api_base_from_secrets()) == ("https://old.example/v1", "https://new.example/v1")
+    assert manager.reads == []
+
+
+@pytest.mark.usefixtures("no_openai_api_base_env")
+def test_a_cold_read_on_the_event_loop_answers_from_the_env_and_reads_the_manager_in_the_background(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    manager: Final = _use_secret_manager(monkeypatch, {"OPENAI_BASE_URL": "https://gateway.example/v1"})
+    monkeypatch.setenv("OPENAI_API_BASE", "https://env.example/v1")
+    refreshes: Final = _QueuedRefreshes()
+    stored_base: Final = SecretManagerOpenAIApiBase(
+        clock=_Clock(), start_refresh=refreshes, event_loop_running=lambda: True
+    )
+
+    before_the_manager_answers: Final = stored_base.read()
+    reads_on_the_calling_thread: Final = list(manager.reads)
+    refreshes.run_all()
+
+    assert (before_the_manager_answers, reads_on_the_calling_thread) == ("https://env.example/v1", [])
+    assert stored_base.read() == "https://gateway.example/v1"
+
+
+@pytest.mark.usefixtures("no_openai_api_base_env")
+def test_a_background_read_started_ahead_of_requests_is_served_without_a_manager_call(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    manager: Final = _use_secret_manager(monkeypatch, {"OPENAI_BASE_URL": "https://gateway.example/v1"})
+    refreshes: Final = _QueuedRefreshes()
+    stored_base: Final = SecretManagerOpenAIApiBase(
+        clock=_Clock(), start_refresh=refreshes, event_loop_running=lambda: True
+    )
+    stored_base.refresh_in_background()
+    refreshes.run_all()
+
+    assert (stored_base.read(), manager.reads, refreshes.pending) == (
+        "https://gateway.example/v1",
+        ["OPENAI_BASE_URL"],
+        [],
+    )
+
+
+_OPENAI_WITH_NO_API_BASE: Final = {"model_name": "gpt", "litellm_params": {"model": "openai/gpt-5.4-mini"}}
+_OPENAI_WITH_ITS_OWN_API_BASE: Final = {
+    "model_name": "gateway",
+    "litellm_params": {"model": "openai/gpt-5.4-mini", "api_base": "https://gateway.example/v1"},
+}
+_ANTHROPIC: Final = {"model_name": "claude", "litellm_params": {"model": "anthropic/claude-sonnet-5-6"}}
+
+
+@pytest.mark.usefixtures("no_openai_api_base_env")
+@pytest.mark.parametrize(
+    "deployments, starts_a_read",
+    [
+        pytest.param([_ANTHROPIC, _OPENAI_WITH_NO_API_BASE], True, id="an openai deployment with no api_base"),
+        pytest.param([{"model_name": "gpt", "litellm_params": {"model": "gpt-5.4"}}], True, id="a bare openai model"),
+        pytest.param([_ANTHROPIC, _OPENAI_WITH_ITS_OWN_API_BASE], False, id="every deployment has its own base"),
+        pytest.param(
+            [{"model_name": "codex", "litellm_params": {"model": "chatgpt/gpt-5.4"}}], False, id="a chatgpt deployment"
+        ),
+        pytest.param([], False, id="no deployments"),
+    ],
+)
+def test_startup_reads_the_secret_manager_only_when_a_deployment_will_use_the_base(
+    monkeypatch: pytest.MonkeyPatch, deployments: list[dict[str, object]], starts_a_read: bool
+):
+    manager: Final = _use_secret_manager(monkeypatch, {"OPENAI_BASE_URL": "https://gateway.example/v1"})
+    refreshes: Final = _QueuedRefreshes()
+    stored_base: Final = SecretManagerOpenAIApiBase(clock=_Clock(), start_refresh=refreshes, event_loop_running=lambda: True)
+
+    start_reading_openai_api_base_from_secrets(deployments, stored_base=stored_base)
+    refreshes.run_all()
+
+    base_reads: Final = [name for name in manager.reads if name in ("OPENAI_BASE_URL", "OPENAI_API_BASE")]
+    assert base_reads == (["OPENAI_BASE_URL"] if starts_a_read else [])
+
+
+@pytest.mark.usefixtures("no_openai_api_base_env")
+def test_startup_reads_nothing_when_no_secret_manager_is_asked_for_the_base(monkeypatch: pytest.MonkeyPatch):
+    manager: Final = _use_secret_manager(monkeypatch, {}, hosted_keys=["OPENAI_API_KEY"])
+    refreshes: Final = _QueuedRefreshes()
+    stored_base: Final = SecretManagerOpenAIApiBase(clock=_Clock(), start_refresh=refreshes, event_loop_running=lambda: True)
+
+    start_reading_openai_api_base_from_secrets([_OPENAI_WITH_NO_API_BASE], stored_base=stored_base)
+
+    assert (refreshes.pending, [name for name in manager.reads if name.startswith("OPENAI_")]) == ([], [])
+
+
+@pytest.mark.usefixtures("no_openai_api_base_env")
+def test_startup_check_asks_the_secret_manager_nothing_for_deployments_that_do_not_use_the_base(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    manager: Final = _use_secret_manager(monkeypatch, {})
+    stored_base: Final = SecretManagerOpenAIApiBase(
+        clock=_Clock(), start_refresh=_QueuedRefreshes(), event_loop_running=lambda: True
+    )
+    deployments: Final = [
+        {"model_name": f"claude-{index}", "litellm_params": {"model": "anthropic/claude-sonnet-5-6"}}
+        for index in range(50)
+    ]
+
+    start_reading_openai_api_base_from_secrets(deployments, stored_base=stored_base)
+
+    assert manager.reads == []
+

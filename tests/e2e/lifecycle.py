@@ -9,6 +9,8 @@ the fixture's teardown releases them all even when the test body raises.
 """
 
 from builtins import ExceptionGroup
+from collections.abc import Generator
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from typing import Callable, Final, List, Protocol, runtime_checkable
 
@@ -89,6 +91,18 @@ class ResourceManager:
         )
         if failures and self.strict_cleanup:
             raise ExceptionGroup("Resource cleanup failed", failures)
+
+
+@contextmanager
+def owned_resources(client: ResourceClient) -> Generator[ResourceManager]:
+    """A ResourceManager for a fixture wider than one test: its cleanups run when the block exits, a failed setup
+    included."""
+    manager: Final = ResourceManager(client=client)
+    manager.init()
+    try:
+        yield manager
+    finally:
+        manager.teardown()
 
 
 def _run_cleanup(cleanup: Callable[[], object]) -> Exception | None:

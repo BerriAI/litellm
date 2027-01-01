@@ -47,9 +47,9 @@ O(number of rules); callers must only invoke them on a cache miss.
 
 import logging
 import re
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
-from typing import Final
+from typing import Final, TypeAlias
 
 verbose_logger: Final = logging.getLogger("LiteLLM")
 NAME_FIELD: Final = "name"
@@ -58,25 +58,27 @@ MODEL_INFO_FIELD: Final = "model_info"
 PROVIDER_KEY: Final = "litellm_provider"
 FILL_MISSING_FOR_PROVIDERS_FIELD: Final = "fill_missing_for_providers"
 EXTENDS_FIELD: Final = "extends"
+CAPABILITY_MATCH_CACHE_SIZE: Final = 1024
 
 
 @dataclass(frozen=True, slots=True)
 class _RoutingRule:
-    pattern: re.Pattern
+    pattern: re.Pattern[str]
     provider: str
 
 
 @dataclass(frozen=True, slots=True)
 class _CapabilityRule:
-    pattern: re.Pattern
+    pattern: re.Pattern[str]
     model_info: dict
     fill_missing_for_providers: frozenset[str]
 
 
 _CompiledRule = _RoutingRule | _CapabilityRule
+_MatchingRules: TypeAlias = tuple[_CapabilityRule, ...]
 
 
-def _parse_fill_missing_for_providers(rule: Mapping[str, object], pattern_label: object) -> frozenset[str] | None:
+def _parse_fill_missing_for_providers(rule: Mapping[object, object], pattern_label: object) -> frozenset[str] | None:
     if FILL_MISSING_FOR_PROVIDERS_FIELD not in rule:
         return frozenset()
     raw_fill_missing_for_providers: Final = rule.get(FILL_MISSING_FOR_PROVIDERS_FIELD)
@@ -102,8 +104,13 @@ def _warn_old_format_rule(rule_label: str, reason: str) -> None:
     )
 
 
-def _compile_rule(rule: object) -> _CompiledRule | None:
-    if not isinstance(rule, dict):
+def _as_dict(value: object) -> Mapping[object, object] | None:
+    return value if isinstance(value, dict) else None
+
+
+def _compile_rule(raw_rule: object) -> _CompiledRule | None:
+    rule: Final = _as_dict(raw_rule)
+    if rule is None:
         return None
     pattern: Final = rule.get(PATTERN_FIELD)
     model_info: Final = rule.get(MODEL_INFO_FIELD)
@@ -155,18 +162,22 @@ class _FallbackGeneralizations:
     """Holds the raw rule list and its install-time-compiled routing and capability rules."""
 
     def __init__(self) -> None:
-        self.rules: list = []
-        self.routing_rules: tuple = ()
-        self.capability_rules: tuple = ()
+        self.rules: list[object] = []
+        self.version: int = 0
+        self.routing_rules: tuple[_RoutingRule, ...] = ()
+        self.capability_rules: tuple[_CapabilityRule, ...] = ()
         self.fill_missing_rules: tuple[_CapabilityRule, ...] = ()
+        self.capability_matches: dict[str, _MatchingRules] = {}  # mutable-ok: bounded memo filled per looked up name
 
-    def set_rules(self, rules: list | None) -> None:
+    def set_rules(self, rules: Sequence[object] | None) -> None:
         installed: Final = rules if isinstance(rules, list) else []
         compiled: Final = tuple(kind for kind in map(_compile_rule, installed) if kind is not None)
         self.rules = installed
+        self.version = self.version + 1
         self.routing_rules = tuple(rule for rule in compiled if isinstance(rule, _RoutingRule))
         self.capability_rules = tuple(rule for rule in compiled if isinstance(rule, _CapabilityRule))
         self.fill_missing_rules = tuple(rule for rule in self.capability_rules if rule.fill_missing_for_providers)
+        self.capability_matches = {}
 
     def match_routing(self, model: str) -> str | None:
         if not model:
@@ -176,21 +187,35 @@ class _FallbackGeneralizations:
             None,
         )
 
-    def match_capabilities(self, model: str) -> dict | None:
+    def match_capabilities(self, model: str) -> dict[object, object] | None:
         if not model:
             return None
-        matched = tuple(rule.model_info for rule in self.capability_rules if rule.pattern.search(model) is not None)
+        matched = tuple(rule.model_info for rule in self._matching_capability_rules(model))
         if not matched:
             return None
         return {key: value for model_info in matched for key, value in model_info.items()}
 
+    def _matching_capability_rules(self, model: str) -> tuple[_CapabilityRule, ...]:
+        """Remembered per name, since one model info lookup asks about each candidate spelling several times."""
+        matches: Final = self.capability_matches
+        remembered: Final = matches.get(model)
+        if remembered is not None:
+            return remembered
+        matched: Final = tuple(rule for rule in self.capability_rules if rule.pattern.search(model) is not None)
+        if len(matches) >= CAPABILITY_MATCH_CACHE_SIZE:
+            matches.clear()
+        matches[model] = matched
+        return matched
+
     def match_fill_missing(self, model: str, provider: str) -> Mapping[str, object] | None:
         if not model or not provider:
             return None
+        if not any(provider in rule.fill_missing_for_providers for rule in self.fill_missing_rules):
+            return None
         matched = tuple(
             rule.model_info
-            for rule in self.fill_missing_rules
-            if provider in rule.fill_missing_for_providers and rule.pattern.search(model) is not None
+            for rule in self._matching_capability_rules(model)
+            if provider in rule.fill_missing_for_providers
         )
         if not matched:
             return None
@@ -200,7 +225,7 @@ class _FallbackGeneralizations:
 _registry: Final = _FallbackGeneralizations()
 
 
-def set_fallback_generalizations(rules: list | None) -> None:
+def set_fallback_generalizations(rules: Sequence[object] | None) -> None:
     """Install the active rule list, compiling and classifying each rule.
 
     Malformed, mixed-kind, and invalid-regex rules are warned about and skipped.
@@ -209,9 +234,14 @@ def set_fallback_generalizations(rules: list | None) -> None:
     _registry.set_rules(rules)
 
 
-def get_fallback_generalization_rules() -> list:
+def get_fallback_generalization_rules() -> list[object]:
     """Return the raw rule list (read-only view for callers/tests)."""
     return _registry.rules
+
+
+def fallback_generalizations_version() -> int:
+    """How many rule lists have been installed, so a cache of the compiled rules knows when to drop them."""
+    return _registry.version
 
 
 def match_routing_generalization(model: str) -> str | None:

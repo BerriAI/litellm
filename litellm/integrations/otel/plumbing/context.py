@@ -2,13 +2,13 @@
 
 import os
 from collections.abc import Generator, Mapping
-from contextlib import contextmanager
+from contextlib import AbstractContextManager, contextmanager, nullcontext
 from contextvars import ContextVar, Token
+from types import MappingProxyType
 from typing import TYPE_CHECKING, Final
 
 from opentelemetry import baggage
-from opentelemetry.context import Context, get_current
-from opentelemetry.sdk.trace import ReadableSpan
+from opentelemetry.context import Context, attach, detach, get_current
 from opentelemetry.trace import (
     INVALID_SPAN,
     Link,
@@ -23,7 +23,8 @@ from opentelemetry.trace.propagation.tracecontext import (
 )
 
 from litellm._internal_context import in_post_response_phase
-from litellm.integrations.otel.model.semconv import HTTP
+from litellm.integrations.otel.model.metadata import usable_user_id
+from litellm.integrations.otel.model.semconv import HTTP, User
 
 if TYPE_CHECKING:
     from litellm.integrations.otel.model.destination import OtelDestination
@@ -96,8 +97,23 @@ def request_root_http_route() -> str | None:
     where the FastAPI instrumentation did not mount.
     """
     span: Final = request_root_span()
+    from opentelemetry.sdk.trace import ReadableSpan
+
     route: Final = span.attributes.get(HTTP.ROUTE) if isinstance(span, ReadableSpan) and span.attributes else None
     return route if isinstance(route, str) and route else None
+
+
+_litellm_server_span: Final["ContextVar[Span | None]"] = ContextVar(
+    "litellm_otel_traceresponse_server_span", default=None
+)
+
+
+def claim_server_span(span: Span) -> None:
+    _litellm_server_span.set(span)
+
+
+def claimed_server_span() -> "Span | None":
+    return _litellm_server_span.get()
 
 
 # The W3C trace-context carrier (``traceparent``/``tracestate``/``baggage``) the
@@ -213,11 +229,6 @@ def set_request_baggage(values: Mapping[str, str], context: Context | None = Non
     return ctx if ctx is not None else (context or get_current())
 
 
-def get_baggage_attributes(context: Context | None = None) -> dict[str, str]:
-    """All Baggage entries on ``context`` as strings."""
-    return {key: str(value) for key, value in baggage.get_all(context).items()}
-
-
 def context_from_span(span: Span, context: Context | None = None) -> Context:
     """A context with ``span`` as the active span (for explicit parenting)."""
     return set_span_in_context(span, context=context)
@@ -278,6 +289,8 @@ def post_response_root(span: Span) -> Generator[None]:
 
 
 def _is_post_response(parent: Span, end_time_ns: int | None) -> bool:
+    from opentelemetry.sdk.trace import ReadableSpan
+
     if not isinstance(parent, ReadableSpan):
         return False
     if in_post_response_phase():
@@ -409,6 +422,40 @@ def extract_traceparent(headers: Mapping[str, str]) -> Context | None:
     return _PROPAGATOR.extract(carrier)
 
 
+@contextmanager
+def _attached_context(context: Context) -> Generator[None]:
+    token: Final = attach(context)
+    try:
+        yield
+    finally:
+        detach(token)
+
+
+def mcp_operation_trace_scope(*, queued: bool) -> AbstractContextManager[None]:
+    """Capture the submitting message's parent before a persistent worker takes ownership."""
+    current: Final = get_current_span()
+    message: Final = mcp_message_transport_span()
+    root: Final = request_root_span() if message is None and not current.get_span_context().is_valid else None
+    anchor: Final = root if root is not None and root.is_recording() else message
+    parent: Final = getattr(current, "parent", None)
+    span: Final = (
+        anchor
+        if anchor is not None and anchor.get_span_context() not in (current.get_span_context(), parent)
+        else current
+    )
+    if not queued and span is current:
+        return nullcontext()
+    return _attached_context(set_span_in_context(span, Context() if queued else get_current()))
+
+
+def mcp_trace_headers(headers: Mapping[str, str]) -> Mapping[str, str]:
+    span: Final = get_current_span()
+    if not span.get_span_context().is_valid:
+        return {}
+    propagated: Final = inject_trace_context(headers, parent_span=span)
+    return {key: propagated[key] for key in _W3C_TRACE_HEADERS if key in propagated}
+
+
 def _outgoing_trace_context(parent_span: object) -> Context | None:
     if isinstance(parent_span, Span) and is_recordable_span(parent_span):
         return context_from_span(parent_span)
@@ -426,9 +473,13 @@ def _outgoing_trace_context(parent_span: object) -> Context | None:
 def _propagated_context(headers: Mapping[str, str], request_context: Context) -> Context:
     """``request_context`` when it continues the trace ``headers`` already name, else the
     caller's own context, so an explicit upstream ``traceparent`` (``x-pass-traceparent``)
-    is never swapped for an unrelated trace and its ``tracestate`` survives."""
+    is never swapped for an unrelated trace and its ``tracestate`` survives. Always
+    ``request_context`` when the proxy ignores context propagation, so the upstream joins
+    the proxy's own trace even when a route forwards the caller's ``traceparent``."""
+    from litellm.integrations.otel.model.config import ignores_context_propagation
+
     caller: Final = extract_traceparent(headers)
-    if caller is None:
+    if caller is None or ignores_context_propagation():
         return request_context
     caller_span: Final = get_current_span(caller).get_span_context()
     request_span: Final = get_current_span(request_context).get_span_context()
@@ -443,14 +494,42 @@ def inject_trace_context(headers: Mapping[str, str], parent_span: object = None)
     Parent preference: ``parent_span`` (the request span auth stashed on the key), then
     the anchored request root span, then the ambient active span. Only trace context is
     injected, never Baggage. Unchanged when no valid span exists anywhere. A ``traceparent``
-    already in ``headers`` from a different trace is forwarded as-is instead of replaced.
+    already in ``headers`` from a different trace is forwarded as-is instead of replaced, unless the proxy ignores
+    context propagation.
     """
     context: Final = _outgoing_trace_context(parent_span)
     if context is None:
         return dict(headers)
     carrier: Final = {key: value for key, value in headers.items() if key.lower() not in _W3C_TRACE_HEADERS}
-    _PROPAGATOR.inject(carrier, context=_propagated_context(headers, context))
+    propagated: Final = _propagated_context(headers, context)
+    _PROPAGATOR.inject(carrier, context=propagated)
+    caller: Final = _ignored_caller_of(propagated)
+    if caller is not None:
+        sent: Final = carrier.get("tracestate")
+        carrier["tracestate"] = f"{caller},{sent}" if sent else caller
     return carrier
+
+
+def _ignored_caller_of(propagated: Context) -> str | None:
+    """The ``tracestate`` member naming the trace id of the caller this request did not continue, when the proxy
+    ignores context propagation, so a call the upstream makes back to the proxy keeps the caller's LiteLLM trace
+    id and spend-log session."""
+    from litellm.integrations.otel.model.config import CALLER_TRACE_STATE_KEY, ignores_context_propagation
+
+    if not ignores_context_propagation():
+        return None
+    try:
+        from litellm.integrations.otel.plumbing.named_trace import ignored_caller_trace_id
+    except ImportError:  # the OTel SDK is not installed, so no server span of ours remembered a caller
+        return None
+
+    sent_span: Final = get_current_span(propagated)
+    root: Final = request_root_span()
+    in_root_trace: Final = (
+        root is not None and root.get_span_context().trace_id == sent_span.get_span_context().trace_id
+    )
+    caller: Final = ignored_caller_trace_id(sent_span) or (ignored_caller_trace_id(root) if in_root_trace else None)
+    return None if caller is None else f"{CALLER_TRACE_STATE_KEY}={caller:032x}"
 
 
 # The OTLP destinations this request's key or team pointed its traces at, resolved
@@ -464,18 +543,123 @@ _request_destinations: Final['ContextVar[tuple["OtelDestination", ...]]'] = Cont
 )
 
 
+#: The trace whose sampling was decided when its request arrived, and the anchored
+#: destinations whose rates drop that trace whether or not a span of it fails.
+_NOTHING_SAMPLED_OUT: Final['tuple[int, tuple["OtelDestination", ...]]'] = (0, ())
+_request_sampled_out: Final['ContextVar[tuple[int, tuple["OtelDestination", ...]]]'] = ContextVar(
+    "litellm_otel_request_sampled_out", default=_NOTHING_SAMPLED_OUT
+)
+
+
 def set_request_destinations(destinations: 'tuple["OtelDestination", ...]') -> "Token[tuple[OtelDestination, ...]]":
-    """Anchor the destinations this request exports to and return a reset token."""
+    """Anchor the destinations this request exports to and return a reset token. A
+    sampling decision made for an earlier anchoring does not carry over."""
+    _request_sampled_out.set(_NOTHING_SAMPLED_OUT)
     return _request_destinations.set(destinations)
+
+
+def set_request_sampled_out(trace_id: int, destinations: 'tuple["OtelDestination", ...]') -> None:
+    """Record the anchored destinations that will drop every span of ``trace_id``."""
+    _request_sampled_out.set((trace_id, destinations) if trace_id and destinations else _NOTHING_SAMPLED_OUT)
+
+
+def exporting_request_destinations(trace_id: int) -> 'tuple["OtelDestination", ...]':
+    """The anchored destinations a span of ``trace_id`` can still be exported to: all of
+    them, less the ones already known to drop that trace. The dropped ones stay anchored,
+    so the operator's exporter keeps standing down for their backend."""
+    anchored: Final = _request_destinations.get()
+    decided_trace, dropped = _request_sampled_out.get()
+    if not dropped or trace_id != decided_trace:
+        return anchored
+    return tuple(destination for destination in anchored if not any(destination is gone for gone in dropped))
 
 
 def reset_request_destinations(token: "Token[tuple[OtelDestination, ...]]") -> None:
     _request_destinations.reset(token)
 
 
+_request_user_id: Final[ContextVar[str | None]] = ContextVar("litellm_otel_request_user_id", default=None)
+
+
+def set_request_user_id(user_id: str | None) -> None:
+    """Name the caller, inside the ``auth`` span so that span carries the id too. Each span reads the id as it ends,
+    on the task that ended it, so a request's id never labels another request's span."""
+    _request_user_id.set(user_id)
+
+
+def request_user_id() -> str | None:
+    return _request_user_id.get()
+
+
+def inbound_user_id() -> str | None:
+    """The ``user.id`` in the W3C Baggage around this call, which an unauthenticated caller can write too, so it is
+    read only once the request has passed auth."""
+    return usable_user_id(baggage.get_baggage(User.ID))
+
+
 def request_destinations() -> 'tuple["OtelDestination", ...]':
     """The destinations resolved for this request, empty outside a proxy request."""
     return _request_destinations.get()
+
+
+# The request's flattened metadata as identity seeding last read it, kept beside the
+# destinations so the fan-out can export the extra ``metadata_keys`` a destination asked
+# for onto that destination's spans alone, never into the Baggage every exporter reads.
+_request_metadata: Final["ContextVar[Mapping[str, str]]"] = ContextVar(
+    "litellm_otel_request_metadata", default=MappingProxyType({})
+)
+
+
+def set_request_metadata(metadata: Mapping[str, str]) -> None:
+    """Record the flattened metadata of the request on this context."""
+    _request_metadata.set(metadata)
+
+
+def request_metadata() -> Mapping[str, str]:
+    """The flattened metadata seeded for this request, empty before seeding or outside one."""
+    return _request_metadata.get()
+
+
+_ending_span_masked_observations: Final["ContextVar[frozenset[str]]"] = ContextVar(
+    "litellm_otel_ending_span_masked_observations", default=frozenset()
+)
+
+
+@contextmanager
+def ending_with_masked_observations(observations: frozenset[str]) -> Generator[None]:
+    """Hand the span ending inside this block's masked Langfuse observations to each ``SpanProcessor.on_end`` it
+    fires, without the attribute slots a span at its limit cannot spare."""
+    token: Final = _ending_span_masked_observations.set(observations)
+    try:
+        yield
+    finally:
+        _ending_span_masked_observations.reset(token)
+
+
+def ending_span_masked_observations() -> frozenset[str]:
+    return _ending_span_masked_observations.get()
+
+
+_ending_datastore: Final[ContextVar[tuple[SpanContext, str] | None]] = ContextVar(
+    "litellm_otel_ending_datastore", default=None
+)
+
+
+@contextmanager
+def ending_with_datastore(context: SpanContext, system: str) -> Generator[None]:
+    token: Final = _ending_datastore.set((context, system))
+    try:
+        yield
+    finally:
+        _ending_datastore.reset(token)
+
+
+def ending_datastore_for(context: SpanContext | None) -> str | None:
+    ending: Final = _ending_datastore.get()
+    if context is None or ending is None:
+        return None
+    recorded, system = ending
+    return system if (context.trace_id, context.span_id) == (recorded.trace_id, recorded.span_id) else None
 
 
 #: ``litellm_settings: otel_tenant_destination_mode`` and its env equivalent.

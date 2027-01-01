@@ -41,6 +41,14 @@ class PluginArchiveMetadata:
     description: str | None = None
     has_agent_skill_metadata: bool = False
     updated_at: datetime | None = None
+    created_at: datetime | None = None
+    created_by: str | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class PluginReview:
+    approved_by: str
+    security_scan_passed: bool
 
 
 @dataclass(frozen=True, slots=True)
@@ -51,6 +59,7 @@ class PluginPublication:
     manifest: Mapping[str, object]
     created_by: str | None
     content: bytes | None = None
+    review: PluginReview | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -66,6 +75,10 @@ class PublishedPlugin:
     version: str
     enabled: bool
     updated_at: datetime
+    created_at: datetime | None = None
+    created_by: str | None = None
+    review: PluginReview | None = None
+    published_by: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -144,6 +157,8 @@ class PluginUploadStore(Protocol):
         self, publication: PluginPublication, expected: PluginPublicationBase | None = None
     ) -> PublishedPlugin | PluginPublicationError: ...
 
+    async def drop_manifest_key(self, snapshot: PluginSnapshot, key: str) -> bool: ...
+
     async def versions(self, metadata: PluginArchiveMetadata, limit: int, offset: int) -> tuple[PluginVersion, ...]: ...
 
     async def version(self, metadata: PluginArchiveMetadata, version_id: str) -> PluginVersion | None: ...
@@ -156,10 +171,14 @@ class PluginUploadStore(Protocol):
 
     def public_metadata(self) -> AsyncIterator[PluginArchiveMetadata]: ...
 
+    def all_metadata(self) -> AsyncIterator[PluginArchiveMetadata]: ...
+
     async def record_download(
         self, metadata: PluginArchiveMetadata, digest: str, downloader: PluginDownloader
     ) -> PluginDownloadResult: ...
 
     async def downloads(self, name: str, limit: int, cursor: int | None) -> PluginDownloadsResponse | None: ...
+
+    def export_downloads(self, plugin_id: str) -> AsyncIterator[PluginDownloadEvent]: ...
 
     async def download_counts(self, plugin_ids: tuple[str, ...]) -> Mapping[str, int]: ...

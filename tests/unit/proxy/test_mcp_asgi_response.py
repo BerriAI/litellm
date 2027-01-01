@@ -33,6 +33,23 @@ async def test_completed_response_finishes_handler_cleanup():
 
 
 @pytest.mark.asyncio
+async def test_response_ends_when_the_handler_returns_with_the_stream_still_open():
+    async def handle_fn(_scope: Scope, _receive: Receive, send: Send) -> None:
+        await send({"type": "http.response.start", "status": 200, "headers": []})
+        await send({"type": "http.response.body", "body": b"event", "more_body": True})
+
+    async def receive() -> Message:
+        return {"type": "http.request", "body": b"", "more_body": False}
+
+    response: Final = await _stream_mcp_asgi_response(
+        handle_fn, {"type": "http", "method": "GET", "path": "/mcp", "headers": []}, receive
+    )
+    body: Final = aiter(response.body_iterator)
+    assert await anext(body) == b"event"
+    assert await asyncio.wait_for(anext(body, None), timeout=5) is None
+
+
+@pytest.mark.asyncio
 async def test_disconnected_response_cancels_handler():
     body_received: Final = asyncio.Event()
     cancelled: Final = asyncio.Event()
@@ -71,9 +88,7 @@ async def test_stream_mcp_asgi_response_propagates_pre_header_http_exception():
         raise HTTPException(
             status_code=401,
             detail="Unauthorized",
-            headers={
-                "WWW-Authenticate": "Bearer authorization_uri=https://example.test/auth"
-            },
+            headers={"WWW-Authenticate": "Bearer authorization_uri=https://example.test/auth"},
         )
 
     async def receive():
@@ -90,6 +105,4 @@ async def test_stream_mcp_asgi_response_propagates_pre_header_http_exception():
         )
 
     assert exc_info.value.status_code == 401
-    assert exc_info.value.headers == {
-        "WWW-Authenticate": "Bearer authorization_uri=https://example.test/auth"
-    }
+    assert exc_info.value.headers == {"WWW-Authenticate": "Bearer authorization_uri=https://example.test/auth"}

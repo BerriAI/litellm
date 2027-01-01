@@ -95,7 +95,7 @@ _TOOL_SEARCH_PROMPT = (
 )
 
 
-def _acquire(model: str, rate_limiter: RateLimiter | None) -> None:
+def acquire_rate_limit_token(model: str, rate_limiter: RateLimiter | None = None) -> None:
     """Take one token from the cross-process per-provider limiter so probe
     traffic counts against the same aggregate budget as the CLI rows. Without
     this, an HTTP-probe row would fire unthrottled requests in parallel with
@@ -123,7 +123,7 @@ def probe_count_tokens(
     status, non-JSON body, missing/non-int `input_tokens` -- is a regression the
     cell flips red on (see `assert_count_tokens_shape`).
     """
-    _acquire(model, rate_limiter)
+    acquire_rate_limit_token(model, rate_limiter)
     return client.count_tokens(
         api_key,
         CountTokensBody(model=model, messages=[ChatMessage(role="user", content=message)]),
@@ -155,7 +155,7 @@ def probe_tool_search(
     would couple this row to Claude Code's model behavior heuristics, which change
     weekly.
     """
-    _acquire(model, rate_limiter)
+    acquire_rate_limit_token(model, rate_limiter)
     return client.messages(
         api_key,
         AnthropicMessagesBody(
@@ -257,7 +257,7 @@ def probe_tool_search_multiturn(
         return ToolSearchReplay(first_turn=first_turn, history=(), second_turn=None)
 
     history = _replay_history(first_turn.data)
-    _acquire(model, rate_limiter)
+    acquire_rate_limit_token(model, rate_limiter)
     return ToolSearchReplay(
         first_turn=first_turn,
         history=history,

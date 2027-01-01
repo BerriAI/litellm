@@ -8,13 +8,14 @@ import io
 
 import asyncio
 import logging
+from typing import Final
 
 import pytest
 from fastapi import Request
 from starlette.datastructures import URL, Headers, QueryParams
 
 import litellm
-from litellm.proxy._types import LiteLLMRoutes
+from litellm.proxy._types import BUILTIN_OPENAI_ROUTES
 from litellm.proxy.auth.auth_utils import get_request_route
 from litellm.proxy.auth.route_checks import RouteChecks
 from litellm.proxy.proxy_server import app
@@ -38,11 +39,11 @@ def test_routes_on_litellm_proxy():
     # missing-route regressions.
     import importlib
 
-    from litellm.proxy._lazy_features import LAZY_FEATURES
+    from litellm.proxy._lazy_features import LAZY_FEATURES, loaded_lazy_modules
 
-    registered_paths = [getattr(r, "path", "") for r in app.routes]
+    already_loaded: Final = loaded_lazy_modules(app)
     for feat in LAZY_FEATURES:
-        if any(rp.startswith(p) for p in feat.path_prefixes for rp in registered_paths):
+        if feat.module_path in already_loaded:
             continue
         try:
             module = importlib.import_module(feat.module_path)
@@ -61,9 +62,9 @@ def test_routes_on_litellm_proxy():
 
     print("ALL ROUTES on LiteLLM Proxy:", _all_routes)
     print("\n\n")
-    print("ALL OPENAI ROUTES:", LiteLLMRoutes.openai_routes.value)
+    print("ALL OPENAI ROUTES:", BUILTIN_OPENAI_ROUTES)
 
-    for route in LiteLLMRoutes.openai_routes.value:
+    for route in BUILTIN_OPENAI_ROUTES:
         # realtime routes - /realtime?model=gpt-4o
         if "realtime" in route:
             assert "/realtime" in _all_routes
@@ -93,10 +94,6 @@ def test_routes_on_litellm_proxy():
         # Test routes with placeholders
         ("/engines/gpt-4/chat/completions", True),
         ("/openai/deployments/gpt-3.5-turbo/chat/completions", True),
-        ("/threads/thread_49EIN5QF32s4mH20M7GFKdlZ", True),
-        ("/v1/threads/thread_49EIN5QF32s4mH20M7GFKdlZ", True),
-        ("/threads/thread_49EIN5QF32s4mH20M7GFKdlZ/messages", True),
-        ("/v1/threads/thread_49EIN5QF32s4mH20M7GFKdlZ/runs", True),
         ("/v1/batches/123456", True),
         # Test non-OpenAI routes
         ("/some/random/route", False),

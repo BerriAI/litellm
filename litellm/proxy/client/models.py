@@ -1,13 +1,28 @@
 import builtins
 from collections.abc import Mapping
+from itertools import chain
 from typing import Any, Final
 
 import requests
-from pydantic import ConfigDict, TypeAdapter
+from pydantic import BaseModel, ConfigDict, TypeAdapter
+
+from litellm.litellm_core_utils.core_helpers import decoded_json_object
 
 from .exceptions import NotFoundError, UnauthorizedError
 
 _JSON_OBJECT: Final = TypeAdapter(dict[str, object], config=ConfigDict(strict=True))
+_DECODED_JSON: Final = TypeAdapter(object)
+
+
+class _ModelPage(BaseModel):
+    model_config = ConfigDict(frozen=True)
+
+    data: tuple[Mapping[str, object], ...] = ()
+    total_pages: int = 1
+
+
+_WILDCARD_PAGE_SIZE: Final = 500
+_MAX_WILDCARD_PAGES: Final = 20
 
 
 class ModelsManagementClient:
@@ -31,7 +46,7 @@ class ModelsManagementClient:
         Returns:
             Dict[str, str]: Headers to use for API requests
         """
-        headers: Final = {}
+        headers: Final[dict[str, str]] = {}
         if self._api_key:
             headers["Authorization"] = f"Bearer {self._api_key}"
         return headers
@@ -195,9 +210,11 @@ class ModelsManagementClient:
 
         # Find the matching model
         for model in models:
-            if (model_id and model.get("model_info", {}).get("id") == model_id) or (
-                model_name and model.get("model_name") == model_name
-            ):
+            if (
+                model_id
+                and decoded_json_object(_DECODED_JSON.validate_python(model.get("model_info", {}))).get("id")
+                == model_id
+            ) or (model_name and model.get("model_name") == model_name):
                 return model
 
         # If we get here, no model was found
@@ -213,6 +230,35 @@ class ModelsManagementClient:
                 response=requests.Response(),  # Empty response since we didn't make a direct request
             )
         )
+
+    def wildcard_groups(self) -> tuple[Mapping[str, object], ...]:
+        """
+        Get the deployments whose model name is a wildcard pattern, such as `anthropic/*`.
+
+        `info` lists each model a wildcard serves under its own name, so the pattern itself is only here.
+
+        Raises:
+            UnauthorizedError: If the request fails with a 401 status code
+            requests.exceptions.RequestException: If the request fails with any other error
+        """
+        first: Final = self._wildcard_page(1)
+        later: Final = map(self._wildcard_page, range(2, min(first.total_pages, _MAX_WILDCARD_PAGES) + 1))
+        return (*first.data, *chain.from_iterable(page.data for page in later))
+
+    def _wildcard_page(self, page: int) -> "_ModelPage":
+        try:
+            response: Final = requests.get(
+                f"{self._base_url}/v2/model/info",
+                headers=self._get_headers(),
+                params={"wildcard_only": "true", "page": page, "size": _WILDCARD_PAGE_SIZE},
+                timeout=self._timeout,
+            )
+            response.raise_for_status()
+        except requests.exceptions.HTTPError as e:
+            if e.response.status_code == 401:
+                raise UnauthorizedError(e)
+            raise
+        return _ModelPage.model_validate_json(response.content)
 
     def info(self, return_request: bool = False) -> builtins.list[dict[str, Any]] | requests.Request:
         """
@@ -268,17 +314,20 @@ class ModelsManagementClient:
 
         Raises:
             UnauthorizedError: If the request fails with a 401 status code
+            ValueError: If model_info carries an id other than model_id
             NotFoundError: If the model is not found
             requests.exceptions.RequestException: If the request fails with any other error
         """
+        info_id: Final = (model_info or {}).get("id")
+        if info_id is not None and str(info_id) != str(model_id):
+            raise ValueError(f"model_info id {info_id!r} does not match model_id {model_id!r}")
+
         url: Final = f"{self._base_url}/model/update"
 
         data: Final = {
-            "id": model_id,
             "litellm_params": model_params,
+            "model_info": {**(model_info or {}), "id": model_id},
         }
-        if model_info:
-            data["model_info"] = model_info
 
         request: Final = requests.Request("POST", url, headers=self._get_headers(), json=data)
 

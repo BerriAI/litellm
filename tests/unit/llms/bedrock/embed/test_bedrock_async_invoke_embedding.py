@@ -1,5 +1,7 @@
 import json
 import asyncio
+import hashlib
+from typing import Final
 from unittest.mock import Mock, patch
 
 import httpx
@@ -7,29 +9,24 @@ import pytest
 import respx
 
 import litellm
+from litellm.llms.bedrock.embed.embedding import BedrockEmbedding
 from litellm.llms.custom_httpx.http_handler import AsyncHTTPHandler, HTTPHandler
 from litellm.types.llms.base import HiddenParams
 from tests.unit.llms.bedrock.event_loop_probe import EventLoopProbe
 
 # Mock async invoke responses
-async_invoke_response = {
-    "invocationArn": "arn:aws:bedrock:us-east-1:123456789012:async-invoke/abc123def456"
-}
+async_invoke_response = {"invocationArn": "arn:aws:bedrock:us-east-1:123456789012:async-invoke/abc123def456"}
 
 async_invoke_status_response = {
     "status": "InProgress",
     "invocationArn": "arn:aws:bedrock:us-east-1:123456789012:async-invoke/abc123def456",
-    "outputDataConfig": {
-        "s3OutputDataConfig": {"s3Uri": "s3://test-bucket/async-invoke-output/"}
-    },
+    "outputDataConfig": {"s3OutputDataConfig": {"s3Uri": "s3://test-bucket/async-invoke-output/"}},
 }
 
 async_invoke_completed_response = {
     "status": "Completed",
     "invocationArn": "arn:aws:bedrock:us-east-1:123456789012:async-invoke/abc123def456",
-    "outputDataConfig": {
-        "s3OutputDataConfig": {"s3Uri": "s3://test-bucket/async-invoke-output/"}
-    },
+    "outputDataConfig": {"s3OutputDataConfig": {"s3Uri": "s3://test-bucket/async-invoke-output/"}},
 }
 
 # Test data
@@ -103,9 +100,7 @@ class TestBedrockAsyncInvokeEmbedding:
             ("bedrock/async_invoke/twelvelabs.marengo-embed-2-7-v1:0", "audio"),
         ],
     )
-    def test_async_invoke_twelvelabs_embedding_request_transformation(
-        self, model, input_type
-    ):
+    def test_async_invoke_twelvelabs_embedding_request_transformation(self, model, input_type):
         """Test that async invoke requests are properly transformed for TwelveLabs."""
         from litellm.llms.bedrock.embed.twelvelabs_marengo_transformation import (
             TwelveLabsMarengoEmbeddingConfig,
@@ -408,10 +403,7 @@ class TestBedrockAsyncInvokeEmbedding:
 
             # For async invoke, the endpoint should be modified
             async_endpoint = f"{endpoint_url}/async-invoke"
-            assert (
-                async_endpoint
-                == "https://bedrock-runtime.us-east-1.amazonaws.com/async-invoke"
-            )
+            assert async_endpoint == "https://bedrock-runtime.us-east-1.amazonaws.com/async-invoke"
 
 
 @pytest.mark.asyncio
@@ -443,3 +435,81 @@ async def test_async_invoke_status_signs_off_the_event_loop(monkeypatch):
     assert status["status"] == "InProgress"
     assert "Authorization" in route.calls.last.request.headers
     assert probe.served_during_refresh is True
+
+
+@pytest.mark.parametrize(
+    ("poll_params", "status_url_pattern"),
+    [
+        ({}, r"https://bedrock-runtime\.eu-west-1\.amazonaws\.com/async-invoke/.*"),
+        (
+            {"api_base": "https://bedrock-gateway.internal.example"},
+            r"https://bedrock-gateway\.internal\.example/async-invoke/.*",
+        ),
+    ],
+)
+@pytest.mark.asyncio
+async def test_async_invoke_status_is_polled_and_signed_where_the_job_was_submitted(
+    monkeypatch, poll_params, status_url_pattern
+):
+    monkeypatch.delenv("AWS_BEARER_TOKEN_BEDROCK", raising=False)
+    monkeypatch.delenv("AWS_BEDROCK_RUNTIME_ENDPOINT", raising=False)
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    litellm.in_memory_llm_clients_cache.flush_cache()
+    job_arn = "arn:aws:bedrock:eu-west-1:123456789012:async-invoke/abc123def456"
+
+    with respx.mock:
+        route = respx.get(url__regex=status_url_pattern).mock(
+            return_value=httpx.Response(200, json={**async_invoke_completed_response, "invocationArn": job_arn})
+        )
+        status = await BedrockEmbedding().get_async_invoke_status(
+            invocation_arn=job_arn,
+            aws_region_name="us-east-1",
+            aws_access_key_id="<AWS_ACCESS_KEY_ID>",
+            aws_secret_access_key="<AWS_SECRET_ACCESS_KEY>",
+            **poll_params,
+        )
+
+    assert status["invocationArn"] == job_arn
+    assert "/eu-west-1/bedrock/aws4_request" in route.calls.last.request.headers["Authorization"]
+
+
+@pytest.mark.asyncio
+async def test_a_rejected_async_invoke_status_poll_keeps_the_signing_credential_out_of_the_error(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.delenv("AWS_BEARER_TOKEN_BEDROCK", raising=False)
+    monkeypatch.delenv("AWS_BEDROCK_RUNTIME_ENDPOINT", raising=False)
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    litellm.in_memory_llm_clients_cache.flush_cache()
+    session_token: Final = "".join(("Fwo", "GZXIvYXdzEXAMPLE/session+token=="))
+
+    def rejecting_the_signature(request: httpx.Request) -> httpx.Response:
+        canonical_request: Final = (
+            f"GET\n{request.url.raw_path.decode()}\n\nhost:{request.url.host}\n"
+            f"x-amz-security-token:{request.headers['x-amz-security-token']}\n\nhost;x-amz-security-token\n"
+            f"{hashlib.sha256(b'').hexdigest()}"
+        )
+        return httpx.Response(
+            403,
+            json={
+                "message": "The request signature we calculated does not match the signature you provided."
+                f"\n\nThe Canonical String for this request should have been\n'{canonical_request}'\n"
+            },
+        )
+
+    with respx.mock:
+        route: Final = respx.get(url__regex=r"https://bedrock-runtime\.us-east-1\.amazonaws\.com/async-invoke/.*").mock(
+            side_effect=rejecting_the_signature
+        )
+        with pytest.raises(Exception, match=r"^Failed to get async invoke status: 403 - ") as raised:
+            await BedrockEmbedding().get_async_invoke_status(
+                invocation_arn=async_invoke_status_response["invocationArn"],
+                aws_region_name="us-east-1",
+                aws_access_key_id="<AWS_ACCESS_KEY_ID>",
+                aws_secret_access_key="<AWS_SECRET_ACCESS_KEY>",
+                aws_session_token=session_token,
+            )
+
+    assert route.calls.last.request.headers["x-amz-security-token"] == session_token
+    assert "should have been\\nREDACTED" in str(raised.value)
+    assert session_token not in str(raised.value)
