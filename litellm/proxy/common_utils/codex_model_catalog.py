@@ -42,15 +42,17 @@ import hashlib
 import json
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import asdict, dataclass, replace
-from functools import cache
+from functools import cache, lru_cache
 from itertools import accumulate, pairwise
 from pathlib import Path
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Final, Generic, Literal, Protocol, TypeAlias, TypeVar
+from weakref import ref
 
 from pydantic import BaseModel, ConfigDict, TypeAdapter, ValidationError
 
 from litellm._logging import verbose_proxy_logger
+from litellm.litellm_core_utils.model_cost_table import ModelCostVersion, model_cost_version
 from litellm.proxy.common_utils.codex_model_translation import (
     TOKEN_PRICE_KEY,
     CodexDeploymentCapabilities,
@@ -1067,9 +1069,9 @@ def upstream_codex_slugs(upstream_body: bytes) -> frozenset[str] | None:
 
 
 def _group_reasoning_efforts(
-    row: ModelInfoResponse, lookup_id: str, registry: RouterRegistry | None, team_id: str | None
+    model_id: str, mode: str | None, lookup_id: str, registry: RouterRegistry | None, team_id: str | None
 ) -> tuple[str, ...] | None:
-    if registry is None or not _codex_can_drive(row["id"], row.get("mode")):
+    if registry is None or not _codex_can_drive(model_id, mode):
         return None
     group: Final = registry.group(lookup_id, include_hidden=True, team_id=team_id)
     return group.supported_reasoning_efforts if group is not None else None
@@ -1109,19 +1111,24 @@ def _deployment_capabilities(
     )
 
 
+@lru_cache(maxsize=4096)
 def _catalog_row(
-    row: ModelInfoResponse,
+    model_id: str,
+    mode: str | None,
+    max_input_tokens: int | None,
     lookup_id: str,
     label_id: str,
-    llm_router: Router | None,
+    router_ref: ref[Router] | None,
     team_id: str | None,
+    _version: tuple[int, ModelCostVersion] | None,
     description: str | None = None,
 ) -> CodexCatalogRow:
+    llm_router: Final = router_ref() if router_ref is not None else None
     registry: Final = llm_router.registry() if llm_router is not None else None
     return CodexCatalogRow(
-        id=row["id"],
-        mode=row.get("mode"),
-        max_input_tokens=row.get("max_input_tokens"),
+        id=model_id,
+        mode=mode,
+        max_input_tokens=max_input_tokens,
         upstream_model=registry.resolve(lookup_id, kind="upstream", team_id=team_id) if registry is not None else None,
         upstream_provider=(
             registry.resolve(lookup_id, kind="upstream_provider", team_id=team_id) if registry is not None else None
@@ -1134,7 +1141,7 @@ def _catalog_row(
             else None
         ),
         service_tiers=registry.group(lookup_id, field="service_tiers", team_id=team_id) if registry is not None else (),
-        supported_reasoning_efforts=_group_reasoning_efforts(row, lookup_id, registry, team_id),
+        supported_reasoning_efforts=_group_reasoning_efforts(model_id, mode, lookup_id, registry, team_id),
         search_tool_support=(
             registry.resolve(lookup_id, kind="search_tool_support", team_id=team_id) if registry is not None else ()
         ),
@@ -1179,13 +1186,18 @@ def codex_catalog_rows(
     `descriptions` maps a row's id to its configured `model_info.description`."""
     lookup_ids: Final = MappingProxyType(dict(entries))
     label_ids: Final = lookup_ids if label_entries is None else MappingProxyType(dict(label_entries))
+    router_ref: Final = ref(llm_router) if llm_router is not None else None
+    version: Final = (llm_router.registry().version, model_cost_version()) if llm_router is not None else None
     return tuple(
         _catalog_row(
-            row,
+            row["id"],
+            row.get("mode"),
+            row.get("max_input_tokens"),
             lookup_ids.get(row["id"], row["id"]),
             label_ids.get(row["id"], row["id"]),
-            llm_router,
+            router_ref,
             team_id,
+            version,
             descriptions.get(row["id"]),
         )
         for row in rows
@@ -1234,7 +1246,7 @@ def codex_entry_names_default_reasoning_level(
     "default"."""
     listed: Final[ModelInfoResponse] = {"id": model_id, "object": "model", "created": 0, "owned_by": ""}
     (entry,) = _entries(
-        (_catalog_row(listed, model_id, model_id, llm_router, team_id),),
+        codex_catalog_rows((listed,), (), llm_router, team_id),
         None,
         "",
         0,
