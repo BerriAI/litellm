@@ -1,8 +1,10 @@
 import asyncio
+import base64
 import json
 from collections.abc import Mapping, Sequence
 from types import SimpleNamespace
 from typing import Final, get_args
+from unittest.mock import AsyncMock
 
 import pytest
 from fastapi import HTTPException
@@ -37,6 +39,15 @@ def prisma(monkeypatch: pytest.MonkeyPatch, rust_auth_stores: RustAuthStores) ->
     monkeypatch.setattr(proxy_server, "general_settings", {"artifacts_enabled": True})
     monkeypatch.setenv("PROXY_BASE_URL", "https://gateway.example")
     return database
+
+
+@pytest.fixture
+def listing_prisma(prisma: SimpleNamespace) -> SimpleNamespace:
+    prisma.db.litellm_mcpservertable = SimpleNamespace(
+        find_many=AsyncMock(return_value=[]),
+        find_unique=AsyncMock(return_value=None),
+    )
+    return prisma
 
 
 def _session_key_scoped_to(*server_ids: str) -> UserAPIKeyAuth:
@@ -1170,6 +1181,235 @@ async def test_artifacts_turned_off_in_config_are_not_listed_to_any_caller(prism
 
     refused = await _call_gateway_tool("litellm_list_artifacts", {}, OWNER_KEY)
     assert refused.is_error and "not enabled" in _text(refused)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("artifacts_enabled", "view_all", "caller", "listed"),
+    [
+        (False, False, UserAPIKeyAuth(user_id="owner", api_key="hashed-owner-key"), False),
+        (False, True, UserAPIKeyAuth(user_id="owner", api_key="hashed-owner-key"), False),
+        (
+            False,
+            False,
+            UserAPIKeyAuth(user_id="owner", api_key="hashed-owner-key").with_role_permissions(
+                frozenset({"mcp.server.read", "mcp.server.health.run"})
+            ),
+            False,
+        ),
+        (False, False, ADMIN_KEY, True),
+        (False, False, UserAPIKeyAuth(user_id="viewer", user_role=LitellmUserRoles.PROXY_ADMIN_VIEW_ONLY), True),
+        (None, False, UserAPIKeyAuth(user_id="owner", api_key="hashed-owner-key"), True),
+        (True, False, UserAPIKeyAuth(user_id="owner", api_key="hashed-owner-key"), True),
+    ],
+    ids=[
+        "off-for-a-user",
+        "off-for-a-user-in-view-all",
+        "off-for-a-role-holder",
+        "off-for-an-admin",
+        "off-for-a-view-only-admin",
+        "unset-for-a-user",
+        "on-for-a-user",
+    ],
+)
+async def test_the_artifacts_server_is_listed_to_users_only_while_artifacts_are_not_off_in_config(
+    listing_prisma, monkeypatch, artifacts_enabled, view_all, caller, listed
+):
+    from starlette.requests import Request
+
+    from litellm.proxy.management_endpoints import mcp_management_endpoints as management
+
+    settings = {"user_mcp_management_mode": "view_all"} if view_all else {}
+    if artifacts_enabled is not None:
+        settings["artifacts_enabled"] = artifacts_enabled
+    monkeypatch.setattr(proxy_server, "general_settings", settings)
+    request = Request({"type": "http", "method": "GET", "path": "/v1/mcp/server", "headers": []})
+
+    servers = await management.fetch_all_mcp_servers(
+        user_api_key_dict=caller, team_id=None, user_id=None, connected_app_view=False
+    )
+    health = await management.health_check_servers(
+        server_ids=None, user_api_key_dict=caller, include_reachability=False
+    )
+
+    assert (ARTIFACTS_MCP_ID in {server.server_id for server in servers}) is listed
+    assert (ARTIFACTS_MCP_ID in {entry["server_id"] for entry in health}) is listed
+    if listed:
+        detail = await management.fetch_mcp_server(
+            request, ARTIFACTS_MCP_ID, user_api_key_dict=caller, include_reachability=False
+        )
+        assert detail.server_id == ARTIFACTS_MCP_ID
+        managed = await management._authorize_and_fetch_mcp_server(listing_prisma, caller, ARTIFACTS_MCP_ID)
+        assert managed.server_id == ARTIFACTS_MCP_ID
+    else:
+        for identifier in (ARTIFACTS_MCP_ID, "artifacts"):
+            with pytest.raises(HTTPException) as exc_info:
+                await management.fetch_mcp_server(
+                    request, identifier, user_api_key_dict=caller, include_reachability=False
+                )
+            assert exc_info.value.status_code == 404
+        with pytest.raises(HTTPException) as forbidden_info:
+            await management._authorize_and_fetch_mcp_server(listing_prisma, caller, ARTIFACTS_MCP_ID)
+        assert forbidden_info.value.status_code == 403
+
+
+@pytest.mark.asyncio
+async def test_artifacts_server_visibility_respects_team_scope_and_settings_store_ownership(
+    listing_prisma, monkeypatch, rust_auth_stores
+):
+    from litellm.proxy.config_resolvers import SettingsStore
+    from litellm.proxy.management_endpoints import mcp_management_endpoints as management
+
+    rust_auth_stores.team.rows["team-a"] = {
+        "team_id": "team-a",
+        "members_with_roles": [{"user_id": "owner", "role": "user"}],
+    }
+    caller = UserAPIKeyAuth(user_id="owner", team_id="team-a")
+
+    store = SettingsStore("general_settings")
+    monkeypatch.setattr(proxy_server, "general_settings", store)
+    store.apply_db_row("ui_settings", {"artifacts_enabled": False})
+
+    db_disabled = await management.fetch_all_mcp_servers(
+        user_api_key_dict=caller, team_id="team-a", user_id=None, connected_app_view=False
+    )
+    assert ARTIFACTS_MCP_ID in {server.server_id for server in db_disabled}
+
+    store.load_yaml({"artifacts_enabled": False})
+
+    config_disabled = await management.fetch_all_mcp_servers(
+        user_api_key_dict=caller, team_id="team-a", user_id=None, connected_app_view=False
+    )
+    assert ARTIFACTS_MCP_ID not in {server.server_id for server in config_disabled}
+    admin_team_scoped = await management.fetch_all_mcp_servers(
+        user_api_key_dict=ADMIN_KEY, team_id="team-a", user_id=None, connected_app_view=False
+    )
+    assert ARTIFACTS_MCP_ID in {server.server_id for server in admin_team_scoped}
+
+
+@pytest.mark.asyncio
+async def test_custom_server_named_artifacts_stays_listed_when_artifacts_are_off_in_config(listing_prisma, monkeypatch):
+    from litellm.proxy.management_endpoints import mcp_management_endpoints as management
+    from litellm.proxy.mcp_server.artifact_tools import ARTIFACTS_MCP_NAME
+    from litellm.proxy.mcp_server.mcp_server_manager import global_mcp_server_manager
+    from litellm.types.mcp import MCPTransport
+    from litellm.types.mcp_server.mcp_server_manager import MCPServer
+
+    custom = MCPServer(
+        server_id="custom-artifacts-id",
+        name=ARTIFACTS_MCP_NAME,
+        server_name=ARTIFACTS_MCP_NAME,
+        url="https://custom.example.com/mcp",
+        transport=MCPTransport.http,
+        allow_all_keys=True,
+    )
+    monkeypatch.setattr(global_mcp_server_manager, "config_mcp_servers", {"custom-artifacts-id": custom})
+    monkeypatch.setitem(proxy_server.general_settings, "artifacts_enabled", False)
+    caller = UserAPIKeyAuth(user_id="owner", api_key="hashed-owner-key")
+
+    servers = await management.fetch_all_mcp_servers(
+        user_api_key_dict=caller, team_id=None, user_id=None, connected_app_view=False
+    )
+
+    assert [server.server_id for server in servers] == ["custom-artifacts-id"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("artifacts_enabled", "reported"),
+    [(False, False), (None, True), (True, True)],
+    ids=["off", "unset", "on"],
+)
+async def test_the_tools_inventory_reports_the_artifacts_server_only_while_artifacts_are_not_off_in_config(
+    listing_prisma, monkeypatch, artifacts_enabled, reported
+):
+    from starlette.requests import Request
+
+    from litellm.proxy.mcp_server import rest_endpoints
+
+    settings = {} if artifacts_enabled is None else {"artifacts_enabled": artifacts_enabled}
+    monkeypatch.setattr(proxy_server, "general_settings", settings)
+    request = Request({"type": "http", "method": "GET", "path": "/mcp-rest/tools/list", "headers": []})
+
+    inventory = await rest_endpoints.list_tool_rest_api(
+        request,
+        server_id=None,
+        mcp_server_name=None,
+        toolset_name=None,
+        include_disabled_tools=False,
+        user_api_key_dict=OWNER_KEY,
+    )
+
+    assert inventory["error"] is None
+    assert ("artifacts" in inventory["server_outcomes"]) is reported
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("artifacts_enabled", "advertised"),
+    [(False, False), (None, True), (True, True)],
+    ids=["off", "unset", "on"],
+)
+async def test_the_public_registry_advertises_the_artifacts_server_only_while_artifacts_are_not_off_in_config(
+    listing_prisma, monkeypatch, artifacts_enabled, advertised
+):
+    from starlette.requests import Request
+
+    from litellm.proxy.management_endpoints import mcp_management_endpoints as management
+
+    settings = {"enable_mcp_registry": True}
+    if artifacts_enabled is not None:
+        settings["artifacts_enabled"] = artifacts_enabled
+    monkeypatch.setattr(proxy_server, "general_settings", settings)
+    request = Request(
+        {
+            "type": "http",
+            "method": "GET",
+            "scheme": "http",
+            "server": ("gateway.example.com", 80),
+            "path": "/v1/mcp/registry.json",
+            "query_string": b"",
+            "headers": [],
+            "client": ("127.0.0.1", 50000),
+        }
+    )
+
+    registry = await management.get_mcp_registry(request)
+
+    assert ("artifacts" in {entry["server"]["title"] for entry in registry["servers"]}) is advertised
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("artifacts_enabled", "caller", "listed"),
+    [
+        (False, OWNER_KEY, ("other-server",)),
+        (False, ADMIN_KEY, (ARTIFACTS_MCP_ID, "other-server")),
+        (None, OWNER_KEY, (ARTIFACTS_MCP_ID, "other-server")),
+        (True, OWNER_KEY, (ARTIFACTS_MCP_ID, "other-server")),
+    ],
+    ids=["off-for-a-user", "off-for-an-admin", "unset-for-a-user", "on-for-a-user"],
+)
+async def test_a_saved_artifacts_credential_is_listed_to_users_only_while_artifacts_are_not_off_in_config(
+    listing_prisma, monkeypatch, artifacts_enabled, caller, listed
+):
+    from litellm.proxy.management_endpoints import mcp_management_endpoints as management
+
+    settings = {} if artifacts_enabled is None else {"artifacts_enabled": artifacts_enabled}
+    monkeypatch.setattr(proxy_server, "general_settings", settings)
+    stored = base64.urlsafe_b64encode(json.dumps({"type": "oauth2", "access_token": "saved"}).encode()).decode()
+    listing_prisma.db.litellm_mcpusercredentials = SimpleNamespace(
+        find_many=AsyncMock(
+            return_value=[
+                SimpleNamespace(user_id=caller.user_id, server_id=server_id, credential_b64=stored)
+                for server_id in (ARTIFACTS_MCP_ID, "other-server")
+            ]
+        )
+    )
+
+    credentials = await management.list_mcp_user_credentials(user_api_key_dict=caller)
+
+    assert tuple(credential.server_id for credential in credentials) == listed
 
 
 @pytest.mark.asyncio

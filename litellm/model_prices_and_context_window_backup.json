@@ -67481,21 +67481,12 @@
         "supports_vision": true
     },
     "vercel_ai_gateway/typesafe-ai/jev-1.16.0": {
-        "input_cost_per_token": 2.1e-08,
+        "input_cost_per_token": 4.2e-08,
         "litellm_provider": "vercel_ai_gateway",
         "max_input_tokens": 32000,
-        "metadata": {
-            "notes": "Vercel AI Gateway model list entry typesafe-ai/jev-1.16.0, read 2026-12-16: input 0.000000021 per token, output 0, context window 32000. That is TypeSafe's introductory rate. Vercel's list states no end date, so the scheduled price follows TypeSafe's models page, which applies the standard $0.042 per million input tokens from January 1, 2027 at 00:00 UTC."
-        },
+        "metadata": {"notes":"Vercel AI Gateway model list entry typesafe-ai/jev-1.16.0, read 2027-01-01: input 0.000000042 per token, output 0, context window 32000."},
         "mode": "decisions",
         "output_cost_per_token": 0.0,
-        "scheduled_pricing": [
-            {
-                "effective_at": "2027-01-01T00:00:00Z",
-                "input_cost_per_token": 4.2e-08,
-                "source": "https://docs.typesafe.ai/models"
-            }
-        ],
         "source": "https://ai-gateway.vercel.sh/v1/models",
         "supported_modalities": [
             "text",
@@ -95832,21 +95823,11 @@
         "supports_vision": true
     },
     "typesafe/jev-1.16.0": {
-        "input_cost_per_token": 2.1e-08,
+        "input_cost_per_token": 4.2e-08,
         "litellm_provider": "typesafe",
         "max_input_tokens": 65536,
-        "metadata": {
-            "notes": "TypeSafe's models page, read 2026-12-16: 50% off Jev 1.16 API usage through December 31, 2026 (UTC), the introductory rate for jev-1.16.0 is $0.021 per million input tokens and the standard rate of $0.042 applies from January 1, 2027 at 00:00 UTC."
-        },
         "mode": "decisions",
         "output_cost_per_token": 0.0,
-        "scheduled_pricing": [
-            {
-                "effective_at": "2027-01-01T00:00:00Z",
-                "input_cost_per_token": 4.2e-08,
-                "source": "https://docs.typesafe.ai/models"
-            }
-        ],
         "source": "https://docs.typesafe.ai/models",
         "supports_box_questions": true,
         "supports_vision": true
@@ -95890,21 +95871,12 @@
         "supports_vision": true
     },
     "typesafe/jev-preview": {
-        "input_cost_per_token": 2.1e-08,
+        "input_cost_per_token": 4.2e-08,
         "litellm_provider": "typesafe",
         "max_input_tokens": 65536,
-        "metadata": {
-            "notes": "The models page, read 2026-12-16, points the jev-preview alias to jev-1.16.0, so it carries that row's price. TypeSafe's models page, read 2026-12-16: 50% off Jev 1.16 API usage through December 31, 2026 (UTC), the introductory rate for jev-1.16.0 is $0.021 per million input tokens and the standard rate of $0.042 applies from January 1, 2027 at 00:00 UTC."
-        },
+        "metadata": {"notes":"The models page, read 2027-01-01, points the jev-preview alias to jev-1.16.0, so it carries that row's price."},
         "mode": "decisions",
         "output_cost_per_token": 0.0,
-        "scheduled_pricing": [
-            {
-                "effective_at": "2027-01-01T00:00:00Z",
-                "input_cost_per_token": 4.2e-08,
-                "source": "https://docs.typesafe.ai/models"
-            }
-        ],
         "source": "https://docs.typesafe.ai/models",
         "supports_box_questions": true,
         "supports_vision": true
@@ -155980,14 +155952,14 @@
     },
     "together_ai/deepseek-ai/DeepSeek-V4.1-Flash-1214-spot": {
         "cache_read_input_token_cost": 1.5e-09,
-        "input_cost_per_token": 7.5e-08,
+        "input_cost_per_token": 9e-08,
         "litellm_provider": "together_ai",
         "token_count_thinking_framing": 23,
         "token_count_thinking_on_by_default": true,
         "max_input_tokens": 1048576,
         "max_output_tokens": 1048576,
         "mode": "chat",
-        "output_cost_per_token": 3e-07,
+        "output_cost_per_token": 3.6e-07,
         "source": "https://api.together.ai/v1/models",
         "supports_function_calling": true,
         "supports_prompt_caching": true,
@@ -165732,6 +165704,57 @@
         "supports_regex_lookaround": false,
         "supports_response_schema": true,
         "supports_system_messages": true,
+        "supports_tool_choice": true,
+        "supports_vision": true
+    },
+    "xai/grok-5-beta": {
+        "cache_read_input_token_cost": 1e-07,
+        "cache_read_input_token_cost_above_256k_tokens": 2e-07,
+        "input_cost_per_image_token": 1e-06,
+        "input_cost_per_token": 1e-06,
+        "input_cost_per_token_above_256k_tokens": 2e-06,
+        "litellm_provider": "xai",
+        "max_input_tokens": 576000,
+        "max_output_tokens": 128000,
+        "metadata": {"notes":"Prices are xAI's promotional beta rates, 50% off list price during the beta, with no end date published. List prices per 1M tokens are $2.00 input, $0.20 cached input, and $6.00 output below 256k prompt tokens, and $4.00, $0.40, and $12.00 from 256k prompt tokens."},
+        "mode": "responses",
+        "output_cost_per_token": 3e-06,
+        "output_cost_per_token_above_256k_tokens": 6e-06,
+        "source": "https://docs.x.ai/docs/models",
+        "supported_endpoints": [
+            "/v1/responses"
+        ],
+        "supported_modalities": [
+            "text",
+            "image"
+        ],
+        "supports_function_calling": true,
+        "supports_prompt_caching": true,
+        "supports_reasoning": true,
+        "supports_response_schema": true,
+        "supports_tool_choice": true,
+        "supports_vision": true,
+        "supports_web_search": true
+    },
+    "together_ai/moonshotai/Kimi-K3.1-Pro-spot": {
+        "cache_read_input_token_cost": 1e-07,
+        "input_cost_per_token": 1e-06,
+        "litellm_provider": "together_ai",
+        "max_input_tokens": 1048576,
+        "max_output_tokens": 1048576,
+        "mode": "chat",
+        "output_cost_per_token": 5e-06,
+        "reasoning_effort_levels": [
+            "low",
+            "high",
+            "max"
+        ],
+        "source": "https://api.together.ai/v1/models",
+        "supports_function_calling": true,
+        "supports_parallel_function_calling": true,
+        "supports_prompt_caching": true,
+        "supports_reasoning": true,
+        "supports_response_schema": true,
         "supports_tool_choice": true,
         "supports_vision": true
     }
