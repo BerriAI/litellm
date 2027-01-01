@@ -239,6 +239,7 @@ class RequestContext:
         cls,
         payload: StandardLoggingPayload,
         named_user_id: str | None = None,
+        provider_response_model: str | None = None,
     ) -> RequestContext:
         raw_meta: Final = cast(Mapping[str, object], payload.get("metadata") or {})
         hidden: Final = cast(Mapping[str, object], payload.get("hidden_params") or {})
@@ -253,7 +254,8 @@ class RequestContext:
             # group. Empty string (never None) so the span name builder and the mapper
             # see a plain string.
             request_model=routed_model_name(model_group, model_group, decision) or as_str(payload.get("model")) or "",
-            response_model=routed_model_name(as_str(response.get("model")), model_group, decision),
+            response_model=provider_response_model
+            or routed_model_name(as_str(response.get("model")), model_group, decision),
             model_group=model_group,
             model_id=as_str(payload.get("model_id")) or _model_info_id(raw_meta.get("model_info")),
             api_base=as_str(payload.get("api_base")) or as_str(hidden.get("api_base")),
@@ -326,6 +328,7 @@ class LLMCallEvent:
     trace: TraceControls
     session_id: str | None
     caller_user_id: str | None = None
+    provider_response_model: str | None = None
 
     @property
     def reached_a_provider(self) -> bool:
@@ -356,6 +359,7 @@ class LLMCallEvent:
             trace=trace,
             session_id=caller_session_id(kwargs, trace),
             caller_user_id=caller_user_id_in_call(kwargs),
+            provider_response_model=as_str(kwargs.get("provider_response_model")),
         )
 
 

@@ -5186,6 +5186,8 @@ class ProxyBaseLLMRequestProcessing:
                     return _early
 
             prepare_response_cost(logging_obj, response, datetime.now(timezone.utc))
+            if requested_model_from_client or path_model_for_response:
+                logging_obj.record_provider_response_model(response)  # pyright: ignore[reportUnknownArgumentType]  # the routed call returns an untyped response
             response = await proxy_logging_obj.post_call_success_hook(
                 data=self.data,
                 user_api_key_dict=user_api_key_dict,

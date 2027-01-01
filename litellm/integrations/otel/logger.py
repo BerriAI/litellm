@@ -771,6 +771,7 @@ class OpenTelemetryV2(CustomLogger):
             metadata_keys=tuple(self.config.baggage_metadata_keys),
             named_user_id=call.caller_user_id or inbound_user_id(),
             operation=call.operation,
+            provider_response_model=call.provider_response_model,
         )
         end_time_ns: Final = to_ns(end_time)
         if carrier is not None and carrier.span is not None:

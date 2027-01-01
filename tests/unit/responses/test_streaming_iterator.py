@@ -25,10 +25,14 @@ from pydantic_core import PydanticSerializationError
 
 import litellm
 from litellm.exceptions import MidStreamFallbackError
+from litellm.completion_extras.litellm_responses_transformation.transformation import (
+    OpenAiResponsesToChatCompletionStreamIterator,
+)
 from litellm.integrations.custom_logger import CustomLogger
 from litellm.litellm_core_utils.core_helpers import UPSTREAM_USAGE_COST, billed_usage_cost
 from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLoggingObj, StandardLoggingPayloadSetup
 from litellm.litellm_core_utils.model_cost_table import changed_in_place
+from litellm.litellm_core_utils.streaming_handler import CustomStreamWrapper
 from litellm.llms.base_llm.responses.transformation import BaseResponsesAPIConfig
 from litellm.llms.openai.responses.transformation import OpenAIResponsesAPIConfig
 from litellm.llms.bigmodel.responses.transformation import BigModelResponsesAPIConfig
@@ -1541,6 +1545,7 @@ async def test_cache_hit_on_a_faked_azure_stream_shows_only_what_the_deployment_
         logging_obj.llm_caching_handler = SimpleNamespace(
             request_kwargs={"model": deployment, "input": "hello", "stream": True},
             preset_cache_key="faked-azure-stream",
+            cached_upstream_model=None,
             original_function=litellm.aresponses,
             _should_store_result_in_cache=lambda original_function, kwargs: True,
         )
@@ -1707,7 +1712,9 @@ def _capture_dispatch(logged: list):
     return _dispatch
 
 
-def _headers_config(*, transform_hidden_params: dict | None = None, usage: dict | None = None) -> Mock:
+def _headers_config(
+    *, transform_hidden_params: dict | None = None, usage: dict | None = None, served_model: str | None = None
+) -> Mock:
     """Config whose completed event carries a real ResponsesAPIResponse, so the logging copy
     performs a genuine model_dump/model_validate round trip."""
     mock_config = Mock(spec=BaseResponsesAPIConfig)
@@ -1726,6 +1733,7 @@ def _headers_config(*, transform_hidden_params: dict | None = None, usage: dict 
             tool_choice="auto",
             tools=[],
             usage=usage,
+            model=served_model,
         )
         if transform_hidden_params is not None:
             response._hidden_params.update(transform_hidden_params)
@@ -1759,6 +1767,37 @@ def _make_header_iterator(
         litellm_metadata={},
         custom_llm_provider="azure",
     )
+
+
+@pytest.mark.asyncio
+async def test_a_stream_held_for_guardrails_leaves_the_provider_model_for_the_chat_log() -> None:
+    logging_obj: Final = LiteLLMLoggingObj(
+        model="gpt-4o-mini",
+        messages=[],
+        stream=True,
+        call_type="acompletion",
+        start_time=datetime.now(),
+        litellm_call_id="call-1",
+        function_id="1",
+    )
+    logging_obj._on_deferred_stream_complete = AsyncMock()
+    iterator: Final = _make_header_iterator(
+        headers={}, config=_headers_config(served_model="gpt-4o-mini-2024-07-18"), logging_obj=logging_obj
+    )
+    chat_stream: Final = CustomStreamWrapper(
+        completion_stream=OpenAiResponsesToChatCompletionStreamIterator(iterator, sync_stream=False),
+        model="gpt-4o-mini",
+        logging_obj=logging_obj,
+        custom_llm_provider="openai",
+    )
+    async for _ in chat_stream:
+        pass
+    assembled: Final = logging_obj._deferred_stream_complete_args[0]
+    assert isinstance(assembled, litellm.ModelResponse)
+
+    logging_obj.record_provider_response_model(assembled)
+
+    assert logging_obj.model_call_details["provider_response_model"] == "gpt-4o-mini-2024-07-18"
 
 
 @pytest.mark.asyncio

@@ -44,6 +44,7 @@ from litellm.constants import (
     CACHE_WRITE_SHUTDOWN_FLUSH_TIMEOUT_SECONDS,
     LITELLM_MODEL_PREFIX_HIDDEN_PARAM,
     RESPONSE_CACHE_EXCLUDED_PROVIDERS,
+    UPSTREAM_RESPONSE_MODEL_HIDDEN_PARAM,
 )
 from litellm.litellm_core_utils.hidden_params import get_hidden_params, recorded_model_prefix
 from litellm.litellm_core_utils.llm_response_utils.response_metadata import (
@@ -447,6 +448,18 @@ def _stored_model_prefix(cached_result: object) -> str | None:
     return prefix if isinstance(prefix, str) else None
 
 
+def _stored_upstream_model(cached_result: object) -> str | None:
+    model: Final = (as_str_mapping(cached_result) or {}).get(UPSTREAM_RESPONSE_MODEL_HIDDEN_PARAM)
+    return model if isinstance(model, str) else None
+
+
+def _keep_streamed_model(response: ModelResponse | TextCompletionResponse) -> None:
+    hidden_params: Final = get_hidden_params(response) or {}
+    streamed_model: Final = hidden_params.get("provider_response_model")
+    if streamed_model and not hidden_params.get(UPSTREAM_RESPONSE_MODEL_HIDDEN_PARAM):
+        _set_cached_hidden_param(response, UPSTREAM_RESPONSE_MODEL_HIDDEN_PARAM, streamed_model)
+
+
 def _with_bridged_model_prefix(result: object, logging_obj: object) -> object:
     from litellm.litellm_core_utils.litellm_logging import Logging
 
@@ -457,7 +470,9 @@ def _with_bridged_model_prefix(result: object, logging_obj: object) -> object:
     return result if model_prefix is None else SerializedResponse(response=entry, model_prefix=model_prefix)
 
 
-_STORED_ENTRY_FIELDS: Final = frozenset((LITELLM_MODEL_PREFIX_HIDDEN_PARAM, CACHE_ENTRY_PROMPT_FOLLOWS_KEY))
+_STORED_ENTRY_FIELDS: Final = frozenset(
+    (LITELLM_MODEL_PREFIX_HIDDEN_PARAM, UPSTREAM_RESPONSE_MODEL_HIDDEN_PARAM, CACHE_ENTRY_PROMPT_FOLLOWS_KEY)
+)
 
 
 def _without_stored_entry_fields(cached_result: object) -> object:
@@ -571,6 +586,7 @@ class LLMCachingHandler:
         self.sync_streaming_chunks: list[object] = []
         self.request_kwargs = _drop_logging_obj_from_kwargs(request_kwargs)
         self.preset_cache_key: object = None
+        self.cached_upstream_model: str | None = None
         self.original_function = original_function
         self.start_time = start_time
         if litellm.cache is not None and isinstance(litellm.cache.cache, RedisCache):
@@ -719,6 +735,7 @@ class LLMCachingHandler:
             args=args,
         )
         cache_check_end_time: Final = time.perf_counter()
+        self.cached_upstream_model = _stored_upstream_model(stored)
         if _is_cache_miss(stored):
             return CacheRead(kwargs=read_kwargs, checked=True, cached_result=stored)
         cached_result: Final = _without_stored_entry_fields(stored)
@@ -802,6 +819,7 @@ class LLMCachingHandler:
             if is_response_without_output(cached_result):
                 verbose_logger.debug("LiteLLM Cache: cached response has no output, treating it as a miss")
                 return CachingHandlerResponse(cached_result=None)
+            self.cached_upstream_model = _stored_upstream_model(cached_result)
             if cached_result is not None:
                 if json_contains(cached_result, "detail"):
                     # implies an error occurred
@@ -1749,6 +1767,7 @@ class LLMCachingHandler:
         )
         if complete_streaming_response is None or _assembled_stream_without_output(complete_streaming_response):
             return
+        _keep_streamed_model(complete_streaming_response)
         await self.async_set_cache(
             result=complete_streaming_response,
             original_function=self.original_function,
@@ -1779,6 +1798,7 @@ class LLMCachingHandler:
 
         if complete_streaming_response is None or _assembled_stream_without_output(complete_streaming_response):
             return
+        _keep_streamed_model(complete_streaming_response)
         self.sync_set_cache(
             result=complete_streaming_response,
             kwargs=self.request_kwargs,

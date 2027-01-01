@@ -799,6 +799,7 @@ class BaseResponsesAPIStreamingIterator:
         response: Final[object] = getattr(logging_response, "response", None)
         if not isinstance(response, ResponsesAPIResponse):
             return logging_coroutine
+        self.logging_obj.parked_response_model = response.model
         price: Final = (
             UncachedPrice(0.0, None)
             if self._completed_response_cache_hit

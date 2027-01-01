@@ -58,6 +58,7 @@ from litellm.proxy.utils import model_dump_with_preserved_fields
 import logging
 import json
 import httpx
+import openai
 import respx
 from fastapi.testclient import TestClient
 from contextlib import nullcontext
@@ -4201,6 +4202,71 @@ def _stream_chunk(choices: list[StreamingChoices]) -> ModelResponseStream:
 
 def _closing_chunk_without_output() -> ModelResponseStream:
     return _stream_chunk([StreamingChoices(finish_reason="stop", index=0, delta=Delta())])
+
+
+def _provider_streaming_as(model: str) -> httpx.MockTransport:
+    chunk: Final = {"id": "chatcmpl-1", "object": "chat.completion.chunk", "created": 1, "model": model}
+    choices: Final = (
+        {"index": 0, "delta": {"role": "assistant", "content": "hi"}, "finish_reason": None},
+        {"index": 0, "delta": {}, "finish_reason": "stop"},
+    )
+    frames: Final = tuple(f"data: {json.dumps({**chunk, 'choices': [choice]})}\n\n" for choice in choices)
+    body: Final = "".join((*frames, "data: [DONE]\n\n"))
+    return httpx.MockTransport(lambda _: httpx.Response(200, headers={"content-type": "text/event-stream"}, text=body))
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("call_async", [True, False], ids=["acompletion", "completion"])
+async def test_a_cached_stream_records_the_model_the_provider_returned(
+    monkeypatch: pytest.MonkeyPatch, call_async: bool
+) -> None:
+    monkeypatch.setattr(litellm, "cache", Cache(type=LiteLLMCacheType.LOCAL))
+    transport: Final = _provider_streaming_as("gpt-4o-mini-2024-07-18")
+    request: Final = {"model": "openai/gpt-4o-mini", "messages": _unique_messages(), "stream": True, "caching": True}
+
+    async def send() -> tuple[CustomStreamWrapper, tuple[str | None, ...]]:
+        if call_async:
+            async_client: Final = openai.AsyncOpenAI(api_key="k", http_client=httpx.AsyncClient(transport=transport))
+            async_stream: Final = await litellm.acompletion(**request, client=async_client)
+            async_models: Final = tuple([chunk.model async for chunk in async_stream])
+            await asyncio.gather(*_PENDING_CACHE_WRITES)
+            return async_stream, async_models
+        client: Final = openai.OpenAI(api_key="k", http_client=httpx.Client(transport=transport))
+        stream: Final = litellm.completion(**request, client=client)
+        return stream, tuple(chunk.model for chunk in stream)
+
+    await send()
+    replay, replayed_models = await send()
+    replay.logging_obj._client_facing_streaming_response(litellm.stream_chunk_builder(replay.chunks))
+
+    assert replay.custom_llm_provider == "cached_response"
+    assert "gpt-4o-mini-2024-07-18" not in replayed_models
+    assert replay.logging_obj.model_call_details["provider_response_model"] == "gpt-4o-mini-2024-07-18"
+
+
+def test_an_uncached_call_after_a_cache_hit_records_the_model_its_own_reply_names(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(litellm, "cache", Cache(type=LiteLLMCacheType.LOCAL))
+    messages: Final = _unique_messages()
+
+    def send(model: str, caching: bool, **shared: object) -> CustomStreamWrapper:
+        client: Final = openai.OpenAI(api_key="k", http_client=httpx.Client(transport=_provider_streaming_as(model)))
+        stream: Final = litellm.completion(
+            model="openai/gpt-4o-mini", messages=messages, stream=True, caching=caching, client=client, **shared
+        )
+        tuple(stream)
+        return stream
+
+    send("gpt-4o-mini-2024-07-18", caching=True)
+    replay: Final = send("gpt-4o-mini-2024-07-18", caching=True)
+    assert replay.custom_llm_provider == "cached_response"
+
+    live: Final = send("gpt-4o-mini-2025-01-01", caching=False, litellm_logging_obj=replay.logging_obj)
+    live.logging_obj._client_facing_streaming_response(litellm.stream_chunk_builder(live.chunks))
+
+    assert live.logging_obj is replay.logging_obj
+    assert live.logging_obj.model_call_details["provider_response_model"] == "gpt-4o-mini-2025-01-01"
 
 
 def _closing_chunk_with_only_a_thought_signature() -> ModelResponseStream:

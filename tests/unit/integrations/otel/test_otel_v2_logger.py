@@ -217,6 +217,22 @@ def test_an_sdk_call_names_its_user_in_the_call_or_in_the_baggage_around_it(
     assert [span.attributes.get("user.id") for span in model_calls] == [expected]
 
 
+@pytest.mark.parametrize(
+    ("recorded", "expected"),
+    [("gpt-4o-mini-2024-07-18", "gpt-4o-mini-2024-07-18"), (None, "support-bot")],
+    ids=["provider-model-recorded", "nothing-recorded"],
+)
+def test_response_model_is_the_recorded_provider_model_after_the_proxy_restamps_the_response(
+    recorded: str | None, expected: str
+) -> None:
+    logger, exporter = _logger()
+    payload: Final = _payload(model_group="support-bot", response={"id": "resp_1", "model": "support-bot"})
+    _emit_llm(logger, {**_kwargs(payload), "provider_response_model": recorded})
+    (span,) = exporter.get_finished_spans()
+    assert span.attributes["gen_ai.response.model"] == expected
+    assert span.attributes["gen_ai.request.model"] == "support-bot"
+
+
 def test_to_ns_handles_datetime_and_float():
     dt = datetime(2026, 5, 26, 12, 0, 0, tzinfo=timezone.utc)
     assert to_ns(dt) == int(dt.timestamp() * 1e9)

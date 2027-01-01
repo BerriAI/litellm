@@ -68,6 +68,7 @@ from litellm.constants import (
     REALTIME_METERED_USAGE_KEY,
     REDACTED_BY_LITELLM,
     REDACTED_HEADER_VALUE,
+    UPSTREAM_RESPONSE_MODEL_HIDDEN_PARAM,
 )
 from litellm.cost.entry import get_response_cost_from_hidden_params
 from litellm.cost.realtime.calculator import (
@@ -196,6 +197,7 @@ from litellm.litellm_core_utils.guardrail_token_map import GuardrailTokenMaps
 from litellm.litellm_core_utils.hidden_params import (
     HIDDEN_PARAMS_ATTR,
     get_hidden_params,
+    recorded_model_prefix,
     served_from_cache,
     set_hidden_param,
     set_hidden_params,
@@ -506,15 +508,20 @@ _METADATA_MAPPING: Final = TypeAdapter(Mapping[str, object])
 _REQUEST_MAPPING: Final = TypeAdapter(Mapping[str, object])
 _RESPONSE_MAPPING: Final = TypeAdapter(Mapping[str, object])
 _MODEL_INFO_CUSTOM_PRICING_KEYS: Final[frozenset[str]] = _CUSTOM_PRICING_KEYS | DEPLOYMENT_SCOPED_PRICING_FIELDS
-_LOGGING_OWNED_BILLING_FIELDS: Final = frozenset(
-    {"failed_attempts_billed_on_success", "failed_attempt_deployments_billed_on_success", "cache_hit"}
+_LOGGING_OWNED_FIELDS: Final = frozenset(
+    {
+        "failed_attempts_billed_on_success",
+        "failed_attempt_deployments_billed_on_success",
+        "cache_hit",
+        "provider_response_model",
+    }
 )
 COMBINED_USAGE_BILLING_KWARGS: Final = frozenset({"failed_attempts_billed_on_success", "continued_partial_usage"})
 COMPLETED_INTERACTION_EVENT_TYPES: Final = frozenset({"interaction.completed", "interaction.complete"})
 
 
-def _without_logging_owned_billing_fields(request_fields: Mapping[str, object]) -> Mapping[str, object]:
-    return {key: value for key, value in request_fields.items() if key not in _LOGGING_OWNED_BILLING_FIELDS}
+def _without_logging_owned_fields(request_fields: Mapping[str, object]) -> Mapping[str, object]:
+    return {key: value for key, value in request_fields.items() if key not in _LOGGING_OWNED_FIELDS}
 
 
 _UNSERIALIZABLE_METADATA_KEYS: Final[frozenset[str]] = frozenset(
@@ -1578,6 +1585,7 @@ class Logging(LiteLLMLoggingBaseClass):
     success_logged_by_inner_completion: bool = False
     failed_call_response: object = None
     cached_model_prefix: str | None = None
+    parked_response_model: str | None = None
     _native_messages_logging_override: "tuple[Response, AnthropicConfig] | None" = None
     classifier_input: Mapping[str, JsonValue] | None = None
     baseline_cache_context: "BaselineCacheContext | None" = None
@@ -2238,9 +2246,9 @@ class Logging(LiteLLMLoggingBaseClass):
                 "litellm_call_id": self.litellm_call_id,
                 "completion_start_time": self.completion_start_time,
                 "standard_callback_dynamic_params": self.standard_callback_dynamic_params,
-                **_without_logging_owned_billing_fields(_LITELLM_PARAMS.validate_python(optional_params)),
+                **_without_logging_owned_fields(_LITELLM_PARAMS.validate_python(optional_params)),
                 "call_type": str(self.call_type),
-                **_without_logging_owned_billing_fields(additional_params),
+                **_without_logging_owned_fields(additional_params),
             }
         )
         self._copy_logged_provider_to_litellm_params(logged_provider)
@@ -5108,6 +5116,21 @@ class Logging(LiteLLMLoggingBaseClass):
             setattr(result, "usage", transformed_usage)
         return result
 
+    def record_provider_response_model(self, response: object) -> None:
+        returned: Final = self.bridged_model_response or response
+        hidden_params: Final = get_hidden_params(returned) or {}
+        fields: Final = as_str_mapping(returned)
+        model: Final = (
+            (self.llm_caching_handler.cached_upstream_model if self.llm_caching_handler is not None else None)
+            or hidden_params.get(UPSTREAM_RESPONSE_MODEL_HIDDEN_PARAM)
+            or (hidden_params.get("provider_response_model") if self.stream else None)
+            or self.parked_response_model
+            or (fields.get("model") if fields is not None else getattr(returned, "model", None))
+        )
+        litellm_prefix: Final = recorded_model_prefix(returned) or self.cached_model_prefix or ""
+        if isinstance(model, str) and model:
+            self.model_call_details["provider_response_model"] = model.removeprefix(litellm_prefix) or model
+
     def _with_client_facing_stream_model(
         self,
         response: ModelResponse | TextCompletionResponse | ResponsesAPIResponse | InteractionsAPIResponse,
@@ -5171,6 +5194,7 @@ class Logging(LiteLLMLoggingBaseClass):
         self,
         response: ModelResponse | TextCompletionResponse | ResponsesAPIResponse | InteractionsAPIResponse,
     ) -> ModelResponse | TextCompletionResponse | ResponsesAPIResponse | InteractionsAPIResponse:
+        self.record_provider_response_model(response)
         continued_response_id: Final = self.model_call_details.get("continued_response_id")
         return self._with_response_id(
             self._with_response_id(

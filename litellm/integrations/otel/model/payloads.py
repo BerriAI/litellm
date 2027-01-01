@@ -489,13 +489,16 @@ class LLMCallSpanData:
         metadata_keys: tuple[str, ...] = (),
         named_user_id: str | None = None,
         operation: GenAIOperation | None = None,
+        provider_response_model: str | None = None,
     ) -> LLMCallSpanData:
         params: Final = cast(Mapping[str, object], payload.get("model_parameters") or {})
         cache_hit: Final = as_bool(payload.get("cache_hit")) is True  # pyright: ignore[reportUnknownMemberType]  # TypedDict .get on a str key is partially unknown
         # The single parse of the request's metadata — the request-vs-provider
         # model split, the response model, api base, and identity all come from
         # here rather than being re-derived from the raw payload dicts.
-        context: Final = RequestContext.from_standard_logging_payload(payload, named_user_id=named_user_id)
+        context: Final = RequestContext.from_standard_logging_payload(
+            payload, named_user_id=named_user_id, provider_response_model=provider_response_model
+        )
         metadata: Final = payload.get("metadata")
         decision: Final = metadata["routing_decision"] if metadata and "routing_decision" in metadata else None
         promoted_metadata: Final = allowlisted_metadata(context.identity.metadata, metadata_keys)

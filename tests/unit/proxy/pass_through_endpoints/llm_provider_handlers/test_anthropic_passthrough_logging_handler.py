@@ -1719,6 +1719,30 @@ class TestInterruptedStreamOutputTokenRecovery:
         # provider count is preserved verbatim.
         assert usage.completion_tokens == final
 
+    def test_a_stream_records_the_model_it_named_over_the_requested_one(self) -> None:
+        logging_obj: Final = LiteLLMLoggingObj(
+            model=self._PRICED_MODEL,
+            messages=[{"role": "user", "content": "hi"}],
+            stream=True,
+            call_type="anthropic_messages",
+            start_time=datetime.now(),
+            litellm_call_id="lit-12388",
+            function_id="lit-12388",
+        )
+        handled: Final = AnthropicPassthroughLoggingHandler._handle_logging_anthropic_collected_chunks(
+            litellm_logging_obj=logging_obj,
+            passthrough_success_handler_obj=MagicMock(),
+            url_route="/v1/messages",
+            request_body={"model": self._PRICED_MODEL, "stream": True},
+            endpoint_type="messages",
+            start_time=datetime.now(),
+            all_chunks=self._interrupted_chunks(model="claude-served-by-provider"),
+            end_time=datetime.now(),
+        )
+        logging_obj.record_provider_response_model(handled["result"])
+        assert logging_obj.model_call_details["provider_response_model"] == "claude-served-by-provider"
+        assert handled["result"].model == self._PRICED_MODEL
+
     @pytest.mark.asyncio
     async def test_interrupted_stream_logs_cost_of_recovered_tokens(self):
         """

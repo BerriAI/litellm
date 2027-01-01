@@ -39,10 +39,11 @@ from litellm.constants import (
     JWT_SESSION_KEY_PREFIX,
     LITELLM_MODEL_PREFIX_HIDDEN_PARAM,
     SEMANTIC_CACHE_POLICY_KEY,
+    UPSTREAM_RESPONSE_MODEL_HIDDEN_PARAM,
 )
 from litellm.integrations.otel.runtime import phase_span
 from litellm.litellm_core_utils.core_helpers import as_str_mapping, has_attributes, require_attributes
-from litellm.litellm_core_utils.hidden_params import recorded_model_prefix
+from litellm.litellm_core_utils.hidden_params import get_hidden_params, recorded_model_prefix
 from litellm.litellm_core_utils.model_param_helper import (
     ModelParamHelper,
     embeds_thought_signature_in_tool_call_id,
@@ -401,6 +402,7 @@ class SerializedResponse:
     response: str | Mapping[str, object]
     model_prefix: str | None
     stream_logprobs: Sequence[Mapping[str, object] | None] | None = None
+    upstream_model: object = None
 
 
 def _rebuilt_logprobs(choice: object) -> RebuiltStreamLogprobs | None:
@@ -408,9 +410,15 @@ def _rebuilt_logprobs(choice: object) -> RebuiltStreamLogprobs | None:
     return logprobs if isinstance(logprobs, RebuiltStreamLogprobs) else None
 
 
+def _upstream_model(result: BaseModel) -> object:
+    return (get_hidden_params(result) or {}).get(UPSTREAM_RESPONSE_MODEL_HIDDEN_PARAM)
+
+
 def _serialized_whole(result: BaseModel) -> SerializedResponse:
     return SerializedResponse(
-        response=result.model_dump_json(exclude_unset=True), model_prefix=recorded_model_prefix(result)
+        response=result.model_dump_json(exclude_unset=True),
+        model_prefix=recorded_model_prefix(result),
+        upstream_model=_upstream_model(result),
     )
 
 
@@ -436,6 +444,7 @@ def serialized_response(result: BaseModel) -> SerializedResponse:
         stream_logprobs=[
             None if logprobs is None else logprobs.model_dump(mode="json", exclude_unset=True) for logprobs in rebuilt
         ],
+        upstream_model=_upstream_model(result),
     )
 
 
@@ -446,13 +455,16 @@ def _stored_response_fields(result: object) -> Mapping[str, object]:
         "response": result.response,
         **({} if result.model_prefix is None else {LITELLM_MODEL_PREFIX_HIDDEN_PARAM: result.model_prefix}),
         **({} if result.stream_logprobs is None else {CACHE_ENTRY_STREAM_LOGPROBS_KEY: result.stream_logprobs}),
+        **({} if result.upstream_model is None else {UPSTREAM_RESPONSE_MODEL_HIDDEN_PARAM: result.upstream_model}),
     }
 
 
 def _stored_entry_fields(entry: Mapping[str, object]) -> Mapping[str, object]:
     model_prefix: Final = entry.get(LITELLM_MODEL_PREFIX_HIDDEN_PARAM)
+    upstream_model: Final = entry.get(UPSTREAM_RESPONSE_MODEL_HIDDEN_PARAM)
     return {
         **({LITELLM_MODEL_PREFIX_HIDDEN_PARAM: model_prefix} if isinstance(model_prefix, str) else {}),
+        **({UPSTREAM_RESPONSE_MODEL_HIDDEN_PARAM: upstream_model} if isinstance(upstream_model, str) else {}),
         **({CACHE_ENTRY_PROMPT_FOLLOWS_KEY: True} if entry.get(CACHE_ENTRY_PROMPT_FOLLOWS_KEY) is True else {}),
     }
 
