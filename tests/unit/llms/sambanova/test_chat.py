@@ -137,6 +137,84 @@ class TestSambanovaContentListHandling:
         ]
 
     @pytest.mark.parametrize("is_async", [False, True])
+    def test_uppercase_image_subtype_reaches_the_request(self, is_async: bool):
+        messages: Final = [
+            {
+                "role": "user",
+                "content": [
+                    {"type": "text", "text": "What is in this image?"},
+                    _image({"url": "data:image/PNG;base64,aGVsbG8="}),
+                ],
+            },
+        ]
+
+        transformed: Final = SambanovaConfig().transform_messages(
+            messages=messages, model="sambanova/gemma-4-31B-it", is_async=is_async
+        )
+        transformed_messages: Final = asyncio.run(transformed) if is_async else transformed
+
+        assert transformed_messages == [
+            {
+                "role": "user",
+                "content": [
+                    {"type": "text", "text": "What is in this image?"},
+                    {"type": "image_url", "image_url": {"url": "data:image/PNG;base64,aGVsbG8="}},
+                ],
+            }
+        ]
+
+    @pytest.mark.parametrize("is_async", [False, True])
+    @pytest.mark.parametrize(
+        "image_parts",
+        [
+            [_image({"url": "https://example.test/chart.png"})],
+            [_image({"url": "data:image/gif;base64,R0lGODlhAQABAAAAACw="})],
+            [
+                _image({"url": "data:image/png;base64,aGVsbG8="}),
+                _image({"url": "https://example.test/chart.png"}),
+            ],
+            [_image({"url": ""})],
+            [_image(None)],
+            [{"type": "image_url"}],
+            [_image("data:video/mp4;base64,aGVsbG8=")],
+        ],
+    )
+    def test_unaccepted_image_raises_instead_of_dropping_every_image(self, is_async: bool, image_parts: list):
+        messages: Final = [
+            {"role": "user", "content": [{"type": "text", "text": "What is in this image?"}, *image_parts]},
+        ]
+
+        with pytest.raises(litellm.UnsupportedParamsError, match="only accepts base64"):
+            SambanovaConfig().transform_messages(messages=messages, model="sambanova/gemma-4-31B-it", is_async=is_async)
+
+    def test_drop_params_keeps_accepted_images_and_drops_unaccepted_ones(self, monkeypatch):
+        monkeypatch.setattr(litellm, "drop_params", True)
+        messages: Final = [
+            {
+                "role": "user",
+                "content": [
+                    {"type": "text", "text": "What is in this image?"},
+                    _image({"url": "data:image/png;base64,aGVsbG8="}),
+                    _image({"url": "https://example.test/chart.png"}),
+                ],
+            },
+        ]
+
+        transformed_messages: Final = SambanovaConfig().transform_messages(
+            messages=messages, model="sambanova/gemma-4-31B-it", is_async=False
+        )
+
+        assert transformed_messages == [
+            {
+                "role": "user",
+                "content": [
+                    {"type": "text", "text": "What is in this image?"},
+                    {"type": "image_url", "image_url": {"url": "data:image/png;base64,aGVsbG8="}},
+                ],
+            }
+        ]
+
+    @pytest.mark.parametrize("is_async", [False, True])
     def test_images_are_not_sent_to_a_model_without_vision_support(self, is_async: bool):
         messages: Final = [
             {
@@ -161,17 +239,6 @@ class TestSambanovaContentListHandling:
         messages: Final = [
             {"role": "user", "content": [{"text": "untyped "}, {"type": "input_text", "text": "text parts"}]},
             {"role": "tool", "tool_call_id": "call_1", "content": [{"type": "text", "text": "a chart"}, image_part]},
-            {"role": "user", "content": [{"type": "text", "text": "no url"}, image_part, {"type": "image_url"}]},
-            {
-                "role": "user",
-                "content": [{"type": "text", "text": "null url"}, {"type": "image_url", "image_url": None}],
-            },
-            {"role": "user", "content": [{"type": "text", "text": "empty url"}, _image({"url": ""})]},
-            {"role": "user", "content": [{"type": "text", "text": "a link"}, _image("https://example.test/chart.png")]},
-            {
-                "role": "user",
-                "content": [{"type": "text", "text": "a video"}, _image("data:video/mp4;base64,aGVsbG8=")],
-            },
             {"role": "user", "content": [{"type": "text", "text": "no text"}, {"type": "text"}, image_part]},
             {
                 "role": "user",
@@ -191,11 +258,6 @@ class TestSambanovaContentListHandling:
         assert transformed_messages == [
             {"role": "user", "content": "untyped text parts"},
             {"role": "tool", "tool_call_id": "call_1", "content": "a chart"},
-            {"role": "user", "content": "no url"},
-            {"role": "user", "content": "null url"},
-            {"role": "user", "content": "empty url"},
-            {"role": "user", "content": "a link"},
-            {"role": "user", "content": "a video"},
             {"role": "user", "content": "no text"},
             {"role": "user", "content": "a clip"},
         ]
