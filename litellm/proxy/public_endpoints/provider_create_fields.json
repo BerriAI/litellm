@@ -3759,6 +3759,34 @@
     "default_model_placeholder": "hostinger_router/claude-sonnet-5"
   },
   {
+    "provider": "QUICKSILVERPRO",
+    "provider_display_name": "QuickSilver Pro",
+    "litellm_provider": "quicksilverpro",
+    "credential_fields": [
+      {
+        "key": "api_base",
+        "label": "API Base",
+        "placeholder": "https://api.quicksilverpro.io/v1",
+        "tooltip": null,
+        "required": false,
+        "field_type": "text",
+        "options": null,
+        "default_value": null
+      },
+      {
+        "key": "api_key",
+        "label": "API Key",
+        "placeholder": null,
+        "tooltip": null,
+        "required": true,
+        "field_type": "password",
+        "options": null,
+        "default_value": null
+      }
+    ],
+    "default_model_placeholder": "quicksilverpro/deepseek-v4.1-flash-1214"
+  },
+  {
     "provider": "RECRAFT",
     "provider_display_name": "Recraft",
     "litellm_provider": "recraft",
