@@ -39,6 +39,7 @@ from litellm.types.integrations.custom_logger import (
     AgenticLoopRequestPatch,
 )
 from litellm.types.utils import CallTypes
+from litellm.utils import ModelInfoLookupMiss, lookup_model_info_for_registration
 
 LITELLM_CONTENT_RETRIEVE_TOOL_NAME: Final = "litellm_content_retrieve"
 _CACHE_TTL_SECONDS: Final = 15 * 60
@@ -99,9 +100,20 @@ def _is_github_copilot(model: str, kwargs: Mapping[str, object]) -> bool:
     return provider == "github_copilot"
 
 
-def _known_context_window(model: str, model_info: Mapping[str, object]) -> int | None:
+def _context_window(model: str, model_info: Mapping[str, object]) -> int:
     deployment_limit: Final = model_info.get("max_input_tokens")
-    return deployment_limit if isinstance(deployment_limit, int) else max_input_tokens(model)
+    limit: Final = deployment_limit if isinstance(deployment_limit, int) else max_input_tokens(model)
+    return _ASSUMED_CONTEXT_WINDOW if limit is None else limit
+
+
+def _window_is_known(model: str, model_info: Mapping[str, object]) -> bool:
+    if isinstance(model_info.get("max_input_tokens"), int):
+        return True
+    mapped: Final = lookup_model_info_for_registration(model, None)
+    if isinstance(mapped, ModelInfoLookupMiss):
+        return False
+    limit: Final = mapped.get("max_input_tokens")
+    return isinstance(limit, int) and limit > 0
 
 
 def _compression_savings_from_counts(
@@ -235,9 +247,9 @@ class CompressionInterceptionLogger(CustomLogger):
         )
         # TODO(#61439): compress GitHub Copilot like every other route once a Copilot login that can call Claude on
         # /v1/messages gives live proof there. Until then its requests are compressed as before that change, apart
-        # from the character cut on a request that would overflow the window.
-        known_window: Final = _known_context_window(catalog_model, model_info)
-        context_window: Final = _ASSUMED_CONTEXT_WINDOW if known_window is None else known_window
+        # from the character cut on a request that would overflow a known window.
+        context_window: Final = _context_window(catalog_model, model_info)
+        window_is_known: Final = _window_is_known(catalog_model, model_info)
         reads_back: Final = not _is_github_copilot(model, kwargs)
         left_whole_until_overflow: Final = reads_back and (
             not self._route_answers_retrieval(model, kwargs)
@@ -270,24 +282,27 @@ class CompressionInterceptionLogger(CustomLogger):
         # rejects. That request is compressed as before #61439, dropping left-out tool exchanges: one on a route
         # left whole below that size, and one whose kept tool calls alone still overflow the window. A route left
         # whole cannot answer a read-back, so its request is never offered the retrieval tool. A GitHub Copilot
-        # request cannot read a cut back either, so its messages are cut by characters only on that second pass. A
-        # pass that cannot read its cut back cuts by characters only past a known window, since a request past the
-        # assumed one may still fit the model's real window whole.
+        # request cannot read a cut back either, so it gets the second pass, the only one that cuts its messages by
+        # characters, only past a known window. A pass that cannot read its cut back cuts by characters only past a
+        # window from the model's own cost map row or the deployment, since a request past an assumed or
+        # family-default window may still fit the real one.
         first_pass: Final = await compress_request(
             drops_left_out_tool_exchanges=not reads_back or left_whole_until_overflow,
             trigger=max(self.compression_trigger, context_window)
             if left_whole_until_overflow
             else self.compression_trigger,
-            cuts_by_characters=reads_back and (known_window is not None or not left_whole_until_overflow),
+            cuts_by_characters=reads_back and (window_is_known or not left_whole_until_overflow),
         )
-        still_overflows: Final = not left_whole_until_overflow and _counts_past(
-            first_pass.get("compressed_tokens"), context_window
+        still_overflows: Final = (
+            not left_whole_until_overflow
+            and (reads_back or window_is_known)
+            and _counts_past(first_pass.get("compressed_tokens"), context_window)
         )
         compressed: Final = (
             await compress_request(
                 drops_left_out_tool_exchanges=True,
                 trigger=self.compression_trigger,
-                cuts_by_characters=known_window is not None,
+                cuts_by_characters=window_is_known,
             )
             if still_overflows
             else first_pass

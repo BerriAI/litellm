@@ -2,6 +2,7 @@
 Unit tests for Compression Interception Handler.
 """
 
+import copy
 from collections.abc import Iterator, Mapping
 from typing import Final
 from unittest.mock import MagicMock
@@ -1015,7 +1016,7 @@ async def test_a_github_copilot_request_cuts_a_long_line_by_characters_only_when
     assert (_ONE_LINE_EXPORT not in sent_texts) is cut_by_characters
 
 
-_ONE_LINE_EXPORT_PAST_THE_ASSUMED_WINDOW: Final = "".join(f"record {i} shipped; " for i in range(30_000))
+_ONE_LINE_EXPORT_PAST_THE_ASSUMED_WINDOW: Final = "".join(f"record {i} shipped; " for i in range(40_000))
 
 
 @pytest.mark.asyncio
@@ -1023,6 +1024,7 @@ _ONE_LINE_EXPORT_PAST_THE_ASSUMED_WINDOW: Final = "".join(f"record {i} shipped; 
     ("deployment", "cut_by_characters"),
     [
         ({"model": "openai/my-company-finetune"}, False),
+        ({"model": "openrouter/anthropic/claude-sonnet-99"}, False),
         ({"model": "openai/my-company-finetune", "model_info": {"max_input_tokens": 128_000}}, True),
         (
             {
@@ -1033,7 +1035,12 @@ _ONE_LINE_EXPORT_PAST_THE_ASSUMED_WINDOW: Final = "".join(f"record {i} shipped; 
             False,
         ),
     ],
-    ids=["unmapped_model", "declared_window", "unmapped_github_copilot_model"],
+    ids=[
+        "unmapped_model",
+        "unmapped_model_with_a_family_default_window",
+        "declared_window",
+        "unmapped_github_copilot_model",
+    ],
 )
 async def test_a_route_that_cannot_read_a_cut_back_cuts_a_long_line_only_past_a_known_window(
     deployment: dict[str, object], cut_by_characters: bool
@@ -1056,6 +1063,81 @@ async def test_a_route_that_cannot_read_a_cut_back_cuts_a_long_line_only_past_a_
         [str(message.get("content")) for message in _MESSAGES.validate_python(sent["messages"])] if sent else []
     )
     assert (_ONE_LINE_EXPORT_PAST_THE_ASSUMED_WINDOW not in sent_texts) is cut_by_characters
+
+
+_COPILOT_SCREENSHOT: Final = {
+    "type": "image",
+    "source": {"type": "base64", "media_type": "image/png", "data": "iVBORw0KGgo="},
+}
+
+
+@pytest.mark.asyncio
+async def test_a_github_copilot_request_past_an_assumed_window_is_sent_as_before() -> None:
+    messages: Final = [
+        {
+            "role": "user",
+            "content": [{"type": "text", "text": _ONE_LINE_EXPORT_PAST_THE_ASSUMED_WINDOW}, _COPILOT_SCREENSHOT],
+        },
+        {"role": "assistant", "content": "got it"},
+        {"role": "user", "content": "which record shipped"},
+    ]
+    logger: Final = CompressionInterceptionLogger(compression_trigger=5000, compression_target=2000)
+
+    sent: Final = await logger.async_pre_call_deployment_hook(
+        kwargs={
+            "model": "github_copilot/my-company-model",
+            "litellm_credential_name": "copilot-team",
+            "github_copilot_auth_type": "per_user_oauth",
+            "messages": copy.deepcopy(messages),
+        },
+        call_type=CallTypes.anthropic_messages,
+    )
+
+    assert sent is not None
+    assert sent["messages"] == messages
+
+
+def _write_file_exchange(index: int) -> tuple[dict[str, object], ...]:
+    source: Final = "\n".join(f"def function_{index}_{line}():\n    return {line}" for line in range(1_250))
+    tool_use_id: Final = f"toolu_write_{index}"
+    return (
+        {
+            "role": "assistant",
+            "content": [
+                {
+                    "type": "tool_use",
+                    "id": tool_use_id,
+                    "name": "write_file",
+                    "input": {"path": f"module_{index}.py", "content": source},
+                }
+            ],
+        },
+        {"role": "user", "content": [{"type": "tool_result", "tool_use_id": tool_use_id, "content": "written"}]},
+    )
+
+
+@pytest.mark.asyncio
+async def test_a_request_whose_old_tool_calls_alone_overflow_the_window_is_sent_within_it() -> None:
+    window: Final = 60_000
+    logger: Final = CompressionInterceptionLogger(compression_trigger=5000, compression_target=2000)
+
+    sent: Final = await logger.async_pre_call_deployment_hook(
+        kwargs={
+            "model": "anthropic/claude-haiku-5-5",
+            "model_info": {"max_input_tokens": window},
+            "messages": [
+                {"role": "user", "content": "write the project modules"},
+                *(message for index in range(6) for message in _write_file_exchange(index)),
+                {"role": "user", "content": _ONE_LINE_EXPORT},
+                {"role": "assistant", "content": "got it"},
+                {"role": "user", "content": "which record shipped"},
+            ],
+        },
+        call_type=CallTypes.anthropic_messages,
+    )
+
+    assert sent is not None
+    assert token_counter(model="anthropic/claude-haiku-5-5", messages=sent["messages"]) <= window
 
 
 @pytest.mark.asyncio

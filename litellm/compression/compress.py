@@ -833,7 +833,6 @@ def _left_out_tool_results(
 
 def _left_out_exchange_costs(
     messages: Sequence[Mapping[str, object]],
-    normalized_messages: Sequence[Mapping[str, object]],
     span: AbstractSet[int],
     model: str,
     stubbed_tool_results: Mapping[int, _SentMessage],
@@ -841,9 +840,7 @@ def _left_out_exchange_costs(
     stubbed: Final = stubbed_tool_results.get(max(span))
     if stubbed is not None:
         return _tool_exchange_costs(messages, span, model, stubbed[0])
-    dropped: Final = sum(
-        token_counter(model=model, text=str(normalized_messages[index].get("content", "") or "")) for index in span
-    )
+    dropped: Final = sum(_exchange_message_tokens(model, messages[index]) for index in span)
     return dropped, 0
 
 
@@ -1146,7 +1143,7 @@ def compress(
     tool_exchange_costs: Final = tuple(
         (0, 0)
         if span & kept_indices
-        else _left_out_exchange_costs(original_messages, normalized_messages, span, model, stubbed_tool_results)
+        else _left_out_exchange_costs(original_messages, span, model, stubbed_tool_results)
         for span in tool_exchange_spans
     )
     ranking_target: Final = compression_target + _whole_search_result_tokens(
