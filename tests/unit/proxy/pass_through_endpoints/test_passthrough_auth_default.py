@@ -815,6 +815,60 @@ async def test_a_keyless_call_stays_closed_while_the_registered_routes_lag_the_c
     assert not child.called
 
 
+_OPEN_PARENT_WITHOUT_SUBPATH: Final = {"id": "nested-parent-saved", "path": "/nested", "target": _PARENT_UPSTREAM, "auth": False}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("registered_parent", "saved_parent", "status"),
+    [
+        (_OPEN_PARENT, _OPEN_PARENT_WITHOUT_SUBPATH, 200),
+        (_OPEN_PARENT, _OPEN_PARENT_WITHOUT_SUBPATH | {"auth": True}, 401),
+        (_OPEN_PARENT, {key: value for key, value in _OPEN_PARENT_WITHOUT_SUBPATH.items() if key != "auth"}, 401),
+        (_PARENT_WITHOUT_AUTH, _OPEN_PARENT_WITHOUT_SUBPATH, 401),
+        (_PROTECTED_PARENT, _OPEN_PARENT_WITHOUT_SUBPATH, 401),
+    ],
+    ids=[
+        "open-parent-saved-open",
+        "open-parent-saved-with-auth",
+        "open-parent-saved-without-auth",
+        "parent-without-auth-saved-open",
+        "auth-true-parent-saved-open",
+    ],
+)
+async def test_a_keyless_call_to_an_open_child_follows_its_parent_saved_again_without_include_subpath(
+    monkeypatch: pytest.MonkeyPatch,
+    httpx_transport: None,
+    respx_mock: respx.MockRouter,
+    registered_parent: dict[str, object],
+    saved_parent: dict[str, object],
+    status: int,
+) -> None:
+    """The parent's subpath route keeps forwarding the child's path after the parent is saved without include_subpath."""
+    app: Final = FastAPI(exception_handlers={ProxyException: openai_exception_handler})
+    monkeypatch.setattr("litellm.proxy.proxy_server.master_key", _MASTER_KEY_STUB)
+    registered: Final = [registered_parent, _OPEN_CHILD]
+    monkeypatch.setattr("litellm.proxy.proxy_server.general_settings", {"pass_through_endpoints": registered})
+    for entry in registered:
+        await _register_pass_through_endpoint(endpoint=entry, app=app, premium_user=False, visited_endpoints=set())
+    monkeypatch.setattr(
+        "litellm.proxy.proxy_server.general_settings", {"pass_through_endpoints": [_OPEN_CHILD, saved_parent]}
+    )
+    parent: Final = respx_mock.route(url__startswith=_PARENT_UPSTREAM).respond(json={"from": "parent"})
+    child: Final = respx_mock.get(_CHILD_UPSTREAM).respond(json={"from": "child"})
+
+    try:
+        with TestClient(app) as client:
+            response: Final = client.get("/nested/inner")
+    finally:
+        for entry in registered:
+            InitPassThroughEndpointHelpers.remove_endpoint_routes(endpoint_id=str(entry["id"]))
+
+    assert response.status_code == status, response.text
+    assert parent.called is (status == 200)
+    assert not child.called
+
+
 @pytest.mark.asyncio
 async def test_an_open_entry_at_a_builtin_websocket_path_does_not_open_it(monkeypatch: pytest.MonkeyPatch) -> None:
     from starlette.websockets import WebSocket
