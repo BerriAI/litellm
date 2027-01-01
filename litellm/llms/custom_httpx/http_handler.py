@@ -930,7 +930,9 @@ def _with_utf8_charset(content_type: str) -> str:
     return "; ".join((parts[0], *kept_params, "charset=utf-8"))
 
 
-_CREDENTIAL_HEADERS: Final = frozenset(("authorization", "api-key", "x-api-key", "x-goog-api-key"))
+_CREDENTIAL_HEADERS: Final = frozenset(
+    ("authorization", "api-key", "x-api-key", "x-goog-api-key", "x-amz-security-token")
+)
 _CREDENTIAL_QUERY_PARAMS: Final = frozenset(("key", "api_key", "api-key"))
 _MIN_ECHOED_SECRET_LENGTH: Final = 8
 _MIN_LETTERS_ONLY_SECRET_LENGTH: Final = 20
@@ -1662,8 +1664,6 @@ class AsyncHTTPHandler:
         try:
             response.raise_for_status()
         except httpx.HTTPStatusError as e:
-            if not stream:
-                raise
             await _raise_masked_async_error(e, stream)
         return response
 

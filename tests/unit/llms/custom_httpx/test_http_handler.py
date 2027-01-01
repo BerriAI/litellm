@@ -1860,6 +1860,44 @@ async def test_connection_error_retry_forwards_content(method: str):
         await handler.close()
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("method", ["post", "put", "patch", "delete"])
+@pytest.mark.parametrize("dropped_connection", [False, True])
+async def test_a_rejection_masks_the_credential_it_echoes_with_or_without_a_dropped_connection(
+    method: str, dropped_connection: bool
+) -> None:
+    session_token: Final = "-".join(("unit", "session", "token", "value"))
+
+    async def reject_echoing_the_token(request: httpx.Request) -> httpx.Response:
+        echoed: Final = request.headers["x-amz-security-token"]
+        return httpx.Response(403, request=request, content=f"signature mismatch for token {echoed}".encode())
+
+    async def raise_connection_error(request: httpx.Request) -> httpx.Response:
+        raise httpx.ConnectError("connection dropped", request=request)
+
+    first: Final = httpx.AsyncClient(
+        transport=httpx.MockTransport(raise_connection_error if dropped_connection else reject_echoing_the_token)
+    )
+    retry: Final = httpx.AsyncClient(transport=httpx.MockTransport(reject_echoing_the_token))
+    async with first, retry:
+        handler: Final = _RetryClientHandler(first=first, retry=retry)
+        with pytest.raises(MaskedHTTPStatusError) as exc_info:
+            await getattr(handler, method)(
+                "https://bedrock-runtime.us-east-1.amazonaws.com/model/m/converse",
+                headers={"x-amz-security-token": session_token},
+                content=b"{}",
+            )
+        await handler.close()
+
+    error: Final = exc_info.value
+    assert error.response.status_code == 403
+    assert error.text == "signature mismatch for token [REDACTED_API_KEY]"
+    assert session_token not in error.message
+    assert session_token not in error.response.text
+    assert session_token not in str(error)
+    assert session_token not in str(error.request.headers)
+
+
 class _WifClock:
     def __init__(self) -> None:
         self.now = 1_000.0  # mutable-ok: fake clock advanced by the test

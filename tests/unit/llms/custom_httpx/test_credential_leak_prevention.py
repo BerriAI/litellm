@@ -704,6 +704,10 @@ class TestEchoedRequestCredentialMasking:
             (f"https://example.com/v1/m:generateContent?key={secret}", {}),
             ("https://example.com/v1/m:generateContent", {"x-goog-api-key": secret}),
             ("https://example.com/v1/chat/completions", {"authorization": f"Bearer {secret}"}),
+            (
+                "https://runtime.sagemaker.us-east-1.amazonaws.com/endpoints/e/invocations",
+                {"x-amz-security-token": secret},
+            ),
         ],
     )
     def test_the_credential_the_request_sent_is_masked_in_any_echo_format(
@@ -724,6 +728,7 @@ class TestEchoedRequestCredentialMasking:
         assert self.secret not in err.message
         assert self.secret not in err.response.text
         assert self.secret not in str(err)
+        assert self.secret not in str(err.request.headers)
         assert err.text.endswith("\nhere")
 
     @pytest.mark.parametrize("placeholder", ["short", "anything", "placeholderkey"])
