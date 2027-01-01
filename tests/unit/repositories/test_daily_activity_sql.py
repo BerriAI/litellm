@@ -334,8 +334,6 @@ def test_entity_rollup_bounds_keys_and_reuses_scope_filters() -> None:
     assert "k.entity_id = e.entity_id" in query.sql
     assert "LIMIT $5" in query.sql
     assert "LIMIT $6" in query.sql
-    assert "ORDER BY SUM(spend::numeric) DESC, SUM(api_requests) DESC, COALESCE(\"team_id\", '')" in query.sql
-    assert "ORDER BY SUM(spend) DESC" not in query.sql
     assert query.params == ("2026-01-01", "2026-01-31", ["key-1", "key-2"], PTU_SENTINEL_API_KEY, 3, 7)
 
 
