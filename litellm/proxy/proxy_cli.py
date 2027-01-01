@@ -283,6 +283,27 @@ WORKER_LOGGING_SETTINGS_ENV: Final = "LITELLM_WORKER_LOGGING_SETTINGS"
 _LOG_CONFIG: Final = TypeAdapter[str | Mapping[str, object]](str | Mapping[str, object])
 _LOG_CONFIG_FILE: Final = TypeAdapter[Mapping[str, object]](Mapping[str, object])
 _GENERAL_SETTINGS: Final = TypeAdapter[Mapping[str, object]](Mapping[str, object])
+_LITELLM_SETTINGS: Final = TypeAdapter[Mapping[str, object]](Mapping[str, object])
+_CONFIG_VALUE: Final = TypeAdapter[object](object)
+
+
+def _refuse_a_default_user_budget_user_new_refuses(litellm_settings: object) -> None:
+    if not isinstance(litellm_settings, Mapping):
+        return
+    default_user_params: Final = _LITELLM_SETTINGS.validate_python(litellm_settings).get("default_internal_user_params")
+    if default_user_params is None:
+        return
+    from litellm.proxy.proxy_server import ProxyConfig
+    from litellm.types.proxy.management_endpoints.user_requests import default_internal_user_params_error
+
+    resolved: Final = ProxyConfig().with_environment_references_resolved(
+        {"default_internal_user_params": default_user_params}
+    )
+    budget_error: Final = default_internal_user_params_error(resolved.get("default_internal_user_params"))
+    if budget_error is not None:
+        raise click.ClickException(budget_error)
+
+
 _DECODED_JSON: Final = TypeAdapter[object](object)
 
 
@@ -467,7 +488,10 @@ class ProxyInitializationHelpers:
         from litellm.proxy.proxy_server import ProxyConfig
 
         async def _load() -> int:
-            _, model_list, _ = await ProxyConfig().load_config(router=None, config_file_path=config)
+            proxy_config: Final = ProxyConfig()
+            config_file: Final = await proxy_config.read_config_file(config_file_path=config)
+            _refuse_a_default_user_budget_user_new_refuses(config_file.get("litellm_settings"))
+            _, model_list, _ = await proxy_config.load_config(router=None, config_file_path=config)
             return len(model_list)
 
         try:
@@ -1901,9 +1925,9 @@ def run_server(
         ):
             import asyncio
 
-            env_config: Final = _CONFIG_STARTUP_OUTPUT_SETTINGS.validate_python(
-                asyncio.run(ProxyConfig().read_config_file(config_file_path=env_config_file))
-            )
+            env_config_contents: Final = asyncio.run(ProxyConfig().read_config_file(config_file_path=env_config_file))
+            _refuse_a_default_user_budget_user_new_refuses(env_config_contents.get("litellm_settings"))
+            env_config: Final = _CONFIG_STARTUP_OUTPUT_SETTINGS.validate_python(env_config_contents)
             _apply_config_suppress_startup_output(env_config.get("litellm_settings"))
             ProxyInitializationHelpers.configure_logging_facilities_for_workers(env_config.get("logging_settings"))
         if config is not None:
@@ -1923,6 +1947,7 @@ def run_server(
 
             ### LITELLM SETTINGS ###
             litellm_settings = _config.get("litellm_settings", None)
+            _refuse_a_default_user_budget_user_new_refuses(_CONFIG_VALUE.validate_python(litellm_settings))
             startup_settings: Final = _CONFIG_STARTUP_OUTPUT_SETTINGS.validate_python(_config)
             _apply_config_logging_settings(startup_settings.get("litellm_settings"))
             ProxyInitializationHelpers.configure_logging_facilities_for_workers(

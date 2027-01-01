@@ -14187,6 +14187,41 @@ async def test_delete_config_general_settings_emits_deleted_audit_log(monkeypatc
     assert "max_parallel_requests" not in after
 
 
+@pytest.mark.parametrize(
+    ("litellm_settings", "expected_error"),
+    [
+        ({"default_internal_user_params": {"budget_duration": "banana"}}, "Invalid budget_duration 'banana'"),
+        (
+            {"default_internal_user_params": {"budget_limits": [{"budget_duration": "banana", "max_budget": 5}]}},
+            "Invalid budget_duration 'banana'",
+        ),
+        ({"default_internal_user_params": "banana"}, "default_internal_user_params: Input should be an object"),
+        ({"default_internal_user_params": {"budget_duration": "30d"}}, None),
+        (
+            {"default_internal_user_params": {"budget_limits": [{"budget_duration": "1d", "max_budget": 2}]}},
+            None,
+        ),
+    ],
+    ids=["bad-scalar", "bad-window", "not-an-object", "good-scalar", "good-window"],
+)
+def test_update_config_refuses_a_default_user_budget_that_user_new_refuses(
+    _update_config_setup, litellm_settings, expected_error
+):
+    client, prisma, restore = _update_config_setup(initial_rows={"litellm_settings": {"drop_params": True}})
+    try:
+        resp: Final = client.post("/config/update", json={"litellm_settings": litellm_settings})
+        stored: Final = prisma.db.litellm_config.rows["litellm_settings"]
+        if expected_error is not None:
+            assert resp.status_code == 400, resp.text
+            assert expected_error in resp.text
+            assert stored == {"drop_params": True}
+        else:
+            assert resp.status_code == 200, resp.text
+            assert {key: stored[key] for key in litellm_settings} == litellm_settings
+    finally:
+        restore()
+
+
 def test_update_config_audits_every_written_section(_update_config_setup, monkeypatch):
     """/config/update must emit one audit row per section it writes, so each
     of the four call sites (general_settings, environment_variables,

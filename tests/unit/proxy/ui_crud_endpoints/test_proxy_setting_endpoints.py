@@ -494,6 +494,24 @@ class TestProxySettingEndpoints:
         # Verify save_config was called exactly once
         assert mock_proxy_config["save_call_count"]() == 1
 
+    def test_update_internal_user_settings_refuses_a_budget_duration_user_new_refuses(
+        self, mock_proxy_config, mock_auth, monkeypatch
+    ):
+        import litellm
+        from litellm.proxy.common_utils.timezone_utils import budget_duration_error
+
+        monkeypatch.setattr("litellm.proxy.proxy_server.store_model_in_db", True)
+        monkeypatch.setattr(litellm, "default_internal_user_params", {"budget_duration": "7d"})
+
+        response: Final = client.patch(
+            "/update/internal_user_settings", json={"budget_duration": "banana", "max_budget": 5}
+        )
+
+        assert response.status_code == 400, response.text
+        assert budget_duration_error("banana") in response.text
+        assert litellm.default_internal_user_params == {"budget_duration": "7d"}
+        assert mock_proxy_config["save_call_count"]() == 0
+
     def test_get_default_team_settings(self, mock_proxy_config, mock_auth):
         """Test getting the default team settings"""
         response = client.get("/get/default_team_settings")

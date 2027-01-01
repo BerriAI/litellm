@@ -1304,6 +1304,7 @@ from litellm.types.proxy.management_endpoints.ui_sso import (
     DefaultTeamSSOParams,
     LiteLLM_UpperboundKeyGenerateParams,
 )
+from litellm.types.proxy.management_endpoints.user_requests import default_internal_user_params_error
 from litellm.types.proxy.model_deprecation import (
     DEFAULT_DEPRECATION_WARN_DAYS,
     ModelDeprecationResponse,
@@ -6664,6 +6665,7 @@ class ProxyConfig:
         self._bucket_credentials_kept_in_use: frozenset[str] = frozenset()
         self._bucket_config_unreadable_reason: str | None = None
         self._bucket_config_refusal_logged: tuple[Mapping[str, object], str] | None = None
+        self._default_user_params_refusal_logged: str | None = None
         self._bucket_models_refused: tuple[Mapping[str, object], frozenset[str]] | None = None
         self._bucket_config_at_start: Mapping[str, object] | None = None
         self._db_environment_set_aside: Mapping[str, str] = MappingProxyType({})
@@ -6753,6 +6755,9 @@ class ProxyConfig:
         for section, store in self._settings_stores.items():
             if isinstance(config.get(section), Mapping):
                 store.apply_runtime_values(_as_settings_mapping(config[section]))
+
+    def with_environment_references_resolved(self, config: Mapping[str, object]) -> Mapping[str, object]:
+        return _RESOLVED_CONFIG.validate_python(self._check_for_os_environ_vars(config=dict(config)))
 
     def is_yaml(self, config_file_path: str) -> bool:
         if not os.path.isfile(config_file_path):
@@ -7814,10 +7819,15 @@ class ProxyConfig:
                     litellm.default_max_internal_user_budget = float(value)
                     if litellm.max_internal_user_budget is None:
                         litellm.max_internal_user_budget = litellm.default_max_internal_user_budget
-                elif key == "default_internal_user_params" and isinstance(value, dict):
+                elif key == "default_internal_user_params":
+                    self._log_refused_default_user_params(key, _UNTYPED_VALUE.validate_python(value))
                     litellm.default_internal_user_params = (
-                        {**value, "max_budget": float(value["max_budget"])}
-                        if value.get("max_budget") is not None
+                        (
+                            {**value, "max_budget": float(value["max_budget"])}
+                            if value.get("max_budget") is not None
+                            else value
+                        )
+                        if isinstance(value, dict)
                         else value
                     )
                     verbose_proxy_logger.debug(
@@ -9706,7 +9716,20 @@ class ProxyConfig:
             _apply_background_response_settings(self.litellm_settings.get("responses", {}))
         for key in LITELLM_SETTINGS_SAFE_DB_OVERRIDES:
             if key in db_values and (value := self.litellm_settings.get(key)) is not None:
+                self._log_refused_default_user_params(key, value)
                 setattr(litellm, key, value)
+
+    def _log_refused_default_user_params(self, key: str, value: object) -> None:
+        if key != "default_internal_user_params" or value is None:
+            return
+        budget_error: Final = default_internal_user_params_error(value)
+        if budget_error is not None and budget_error != self._default_user_params_refusal_logged:
+            verbose_proxy_logger.error(
+                "litellm_settings.default_internal_user_params has a value /user/new refuses. It still applies as it "
+                "did before this check existed, so fix it in the config file or with /config/update: %s",
+                budget_error,
+            )
+        self._default_user_params_refusal_logged = budget_error
 
     def _should_load_db_object(self, object_type: str | SupportedDBObjectType) -> bool:
         return should_load_db_object(object_type=object_type)
@@ -9929,7 +9952,7 @@ class ProxyConfig:
         in_use: Final = self._with_general_settings_in_use(content)
         raw: Final = MappingProxyType({section: in_use.get(section) for section in _RELOADED_BUCKET_SECTIONS})
         try:
-            resolved: Final = _RESOLVED_CONFIG.validate_python(self._check_for_os_environ_vars(config=dict(raw)))
+            resolved: Final = self.with_environment_references_resolved(raw)
             model_list: Final = _CONFIG_MODEL_LIST.validate_python(resolved.get("model_list") or [])
             prepare_config_models(model_list, capability_limit=_license_check.auto_router_capability_limit())
             models: Final = config_models_by_id(model_list)
@@ -10324,6 +10347,7 @@ class ProxyConfig:
             }
         )
         for key, value in applied.items():
+            self._log_refused_default_user_params(key, value)
             setattr(litellm, key, value)
 
     def _reload_router_settings(self, upload: _BucketConfigUpload, llm_router: Router) -> None:
@@ -23436,6 +23460,11 @@ async def update_config(
                 config_info.litellm_settings if config_info.litellm_settings is not None else {}
             )
         )
+        default_user_params: Final = raw_litellm_settings.get("default_internal_user_params")
+        if default_user_params is not None and (
+            budget_error := default_internal_user_params_error(default_user_params)
+        ):
+            raise HTTPException(status_code=400, detail={"error": budget_error})
         incoming_success_callback: Final = raw_litellm_settings.get("success_callback")
         updated_litellm_settings: Final[Mapping[str, JsonValue]] = _CONFIG_SECTION_VALUES.validate_python(
             {
