@@ -403,6 +403,122 @@ async def test_acancel_batch_routes_with_litellm_metadata(make_core: MakeCore, h
     assert response._hidden_params["model_id"] == "d1"
 
 
+ROUTED_BATCH_AND_FILE_REQUESTS: Final[Mapping[str, Callable[[], Mapping[str, object]]]] = {
+    "acreate_batch": lambda: {"input_file_id": "f", "endpoint": "/v1/chat/completions", "completion_window": "24h"},
+    "acancel_batch": lambda: {"batch_id": "b1"},
+    "acreate_file": lambda: {"file": _jsonl(), "purpose": "batch"},
+}
+
+
+@pytest.mark.parametrize("endpoint", sorted(ROUTED_BATCH_AND_FILE_REQUESTS))
+async def test_routed_batch_and_file_calls_refuse_a_callers_other_provider(
+    make_core: MakeCore, host: EndpointHost, endpoint: str
+):
+    core: Final = make_core(model_list=[deployment("g", "d1", model="azure/d1", api_base="https://d1.example")])
+    with pytest.raises(litellm.UnsupportedParamsError, match="custom_llm_provider=openai does not match azure"):
+        await getattr(core, endpoint)(
+            model="g", custom_llm_provider="openai", **ROUTED_BATCH_AND_FILE_REQUESTS[endpoint]()
+        )
+    assert host.calls == []
+
+
+@pytest.mark.parametrize("endpoint", sorted(ROUTED_BATCH_AND_FILE_REQUESTS))
+async def test_routed_batch_and_file_calls_drop_a_callers_other_provider_under_drop_params(
+    make_core: MakeCore, host: EndpointHost, endpoint: str
+):
+    core: Final = make_core(model_list=[deployment("g", "d1", model="azure/d1", api_base="https://d1.example")])
+    await getattr(core, endpoint)(
+        model="g", custom_llm_provider="openai", drop_params=True, **ROUTED_BATCH_AND_FILE_REQUESTS[endpoint]()
+    )
+    call: Final = host.calls[0]
+    assert (call.op, call.deployment_id, call.kwargs["custom_llm_provider"]) == (endpoint, "d1", "azure"), call.kwargs
+
+
+WILDCARD_PROVIDER_CASES: Final = {
+    "wildcard naming no provider keeps the caller's": ("*", {}, {}, "gpt-4o", "azure", "azure"),
+    "team wildcard naming no provider keeps the caller's": (
+        "model_name_t1_u1",
+        {"model_info": {"team_id": "t1", "team_public_model_name": "*"}},
+        {"litellm_metadata": {"user_api_key_team_id": "t1"}},
+        "gpt-4o",
+        "azure",
+        "azure",
+    ),
+    "provider-prefixed wildcard refuses another": ("openai/*", {}, {}, "openai/gpt-4o", "azure", None),
+    "json-registry wildcard refuses another": ("veniceai/*", {}, {}, "veniceai/llama-3.3-70b", "openai", None),
+    "wildcard declaring a provider refuses another": ("*", {"custom_llm_provider": "azure"}, {}, "gpt-4o", "openai", None),
+    "json-registry wildcard drops another under drop_params": (
+        "veniceai/*",
+        {},
+        {"drop_params": True},
+        "veniceai/llama-3.3-70b",
+        "openai",
+        "veniceai",
+    ),
+}
+
+
+@pytest.mark.parametrize("case", sorted(WILDCARD_PROVIDER_CASES))
+@pytest.mark.parametrize("endpoint", sorted(ROUTED_BATCH_AND_FILE_REQUESTS))
+async def test_routed_batch_and_file_calls_on_a_wildcard_keep_the_callers_provider_only_when_it_names_none(
+    make_core: MakeCore, host: EndpointHost, endpoint: str, case: str
+):
+    model_name, params, extra, model, requested, expected = WILDCARD_PROVIDER_CASES[case]
+    pattern: Final = model_name if "*" in model_name else "*"
+    core: Final = make_core(model_list=[deployment(model_name, "d1", model=pattern, **params)])
+    request: Final = {"model": model, "custom_llm_provider": requested, **extra, **ROUTED_BATCH_AND_FILE_REQUESTS[endpoint]()}
+    if expected is None:
+        with pytest.raises(litellm.UnsupportedParamsError):
+            await getattr(core, endpoint)(**request)
+        assert host.calls == []
+        return
+    await getattr(core, endpoint)(**request)
+    assert host.calls[0].kwargs["custom_llm_provider"] == expected, host.calls[0].kwargs
+
+
+@pytest.mark.parametrize(
+    ("requested", "expected"),
+    [({}, "anthropic"), ({"custom_llm_provider": "anthropic"}, "anthropic"), ({"custom_llm_provider": "openai", "drop_params": True}, "anthropic")],
+    ids=["none", "matching", "other provider under drop_params"],
+)
+async def test_alist_batches_runs_each_deployment_on_its_own_provider(
+    make_core: MakeCore, host: EndpointHost, requested: Mapping[str, object], expected: str
+):
+    host.answer("*", SimpleNamespace(first_id=None, last_id=None, data=[], has_more=False))
+    core: Final = make_core(model_list=[deployment("g", "d1", model="anthropic/claude-haiku-5-5")])
+    await core.alist_batches(model="g", **requested)
+    assert host.calls[0].kwargs["custom_llm_provider"] == expected, host.calls[0].kwargs
+
+
+async def test_alist_batches_refuses_a_callers_other_provider(make_core: MakeCore, host: EndpointHost):
+    core: Final = make_core(model_list=[deployment("g", "d1", model="anthropic/claude-haiku-5-5")])
+    with pytest.raises(litellm.UnsupportedParamsError, match="does not match anthropic"):
+        await core.alist_batches(model="g", custom_llm_provider="openai")
+    assert host.calls == []
+
+
+async def test_alist_batches_raises_when_no_deployment_of_the_group_can_list(make_core: MakeCore, host: EndpointHost):
+    host.answer("anthropic/claude-haiku-5-5", bad_request("claude-haiku-5-5", "anthropic cannot list batches"))
+    core: Final = make_core(model_list=[deployment("g", "d1", model="anthropic/claude-haiku-5-5")])
+    with pytest.raises(litellm.BadRequestError, match="cannot list batches"):
+        await core.alist_batches(model="g")
+
+
+async def test_alist_batches_returns_an_empty_list_when_every_listing_deployment_fails(
+    make_core: MakeCore, host: EndpointHost
+):
+    host.answer("openai/d1", server_error("d1"))
+    host.answer("openai/d2", server_error("d2"))
+    core: Final = make_core(model_list=TWO_DEPLOYMENTS)
+    assert await core.alist_batches(model="g") == {
+        "object": "list",
+        "data": [],
+        "first_id": None,
+        "last_id": None,
+        "has_more": False,
+    }
+
+
 async def test_alist_batches_merges_the_lists_of_every_deployment(make_core: MakeCore, host: EndpointHost):
     host.answer("openai/d1", SimpleNamespace(first_id="a", last_id="b", data=[1, 2], has_more=False))
     host.answer("openai/d2", SimpleNamespace(first_id="c", last_id="d", data=[3], has_more=True))

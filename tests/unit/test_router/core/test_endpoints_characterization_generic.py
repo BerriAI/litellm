@@ -1459,6 +1459,50 @@ async def test_sync_vector_store_file_endpoints_never_route_even_with_a_model(
     )
 
 
+async def test_avector_store_create_with_a_model_refuses_a_callers_other_provider(
+    make_core: MakeCore, host: EndpointHost
+):
+    core: Final = make_core(model_list=[deployment("g", "d1", model="azure/d1", api_base="https://d1.example")])
+    with pytest.raises(litellm.UnsupportedParamsError, match="custom_llm_provider=openai does not match azure"):
+        await core.avector_store_create(model="g", name="n", custom_llm_provider="openai")
+    await core.avector_store_create(model="g", name="n", custom_llm_provider="openai", drop_params=True)
+    assert [(call.op, call.kwargs["custom_llm_provider"]) for call in host.calls] == [("vs.acreate", "azure")]
+
+
+def test_sync_generic_call_refuses_a_callers_other_provider(make_core: MakeCore, host: EndpointHost):
+    core: Final = make_core(model_list=[deployment("g", "d1", model="azure/d1", api_base="https://d1.example")])
+    with pytest.raises(litellm.UnsupportedParamsError, match="custom_llm_provider=openai does not match azure"):
+        core.vector_store_search(model="g", vector_store_id="v", query="q", custom_llm_provider="openai")
+    core.vector_store_search(model="g", vector_store_id="v", query="q", custom_llm_provider="openai", drop_params=True)
+    assert [(call.op, call.kwargs["custom_llm_provider"]) for call in host.calls] == [("vs.search", "azure")]
+
+
+async def test_routed_vector_store_calls_keep_a_caller_value_that_names_the_deployments_own_provider(
+    make_core: MakeCore, host: EndpointHost
+):
+    core: Final = make_core(model_list=[deployment("g", "d1", model="vertex_ai/gemini-2.5-pro")])
+    await core.avector_store_create(model="g", name="n", custom_llm_provider="vertex_ai/search_api")
+    core.vector_store_search(model="g", vector_store_id="v", query="q", custom_llm_provider="vertex_ai/search_api")
+    assert [call.kwargs["custom_llm_provider"] for call in host.calls] == ["vertex_ai/search_api"] * 2
+
+
+def test_sync_generic_call_on_a_wildcard_keeps_the_callers_provider_for_a_known_model(
+    make_core: MakeCore, host: EndpointHost
+):
+    core: Final = make_core(model_list=[deployment("*", "d1", model="*")])
+    core.vector_store_search(model="gpt-4o", vector_store_id="v", query="q", custom_llm_provider="azure")
+    assert host.calls[0].kwargs["custom_llm_provider"] == "azure", host.calls[0].kwargs
+
+
+def test_sync_generic_call_keeps_the_callers_provider_when_the_deployment_names_none(
+    make_core: MakeCore, host: EndpointHost
+):
+    core: Final = make_core(model_list=[deployment("*", "d1", model="*")])
+    core.vector_store_search(model="my-unmapped-model", vector_store_id="v", query="q", custom_llm_provider="milvus")
+    call: Final = host.calls[0]
+    assert (call.op, call.deployment_id, call.kwargs["custom_llm_provider"]) == ("vs.search", "d1", "milvus")
+
+
 async def test_avector_store_create_with_a_model_routes_with_metadata_and_no_model_group(
     make_core: MakeCore, host: EndpointHost
 ):
