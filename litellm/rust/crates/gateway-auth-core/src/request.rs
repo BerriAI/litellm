@@ -37,7 +37,7 @@ pub struct Request<'a> {
     /// The `x-litellm-team-id` header.
     pub team_header: Option<&'a str>,
     pub is_llm_api_route: bool,
-    /// `RouteChecks.runs_inference_checks(route)`: an LLM API route or the queued chat route.
+    /// An LLM API route, the queued chat route, or a configured pass-through that keeps auth on serving the request.
     pub runs_inference_checks: bool,
     /// `RouteChecks.is_auth_enforced_pass_through_route(route, method)`, read from the host's
     /// registered pass-through endpoints.

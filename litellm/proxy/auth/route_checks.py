@@ -1,6 +1,7 @@
 import posixpath
 import re
 from collections.abc import Collection, Iterable, Mapping
+from functools import lru_cache
 from itertools import accumulate, chain
 from typing import Final, cast
 
@@ -173,6 +174,30 @@ def is_proxy_credential_pass_through_route(route: str) -> bool:
 
 def _allowed_passthrough_routes(metadata: Mapping[str, object] | None) -> object:
     return (metadata or {}).get("allowed_passthrough_routes")
+
+
+@lru_cache(maxsize=1024)
+def _route_template_regex(pattern: str) -> re.Pattern[str]:
+    def _placeholder_to_regex(match: re.Match[str]) -> str:
+        placeholder: Final = match.group(0).strip("{}")
+        if not placeholder.endswith(":path"):
+            return r"[^/]+"
+        # A ":path" placeholder takes whatever the router's own path
+        # converter takes, slashes and colons alike, so an id spelled with
+        # either (or both) still matches the template it was mounted under.
+        #
+        # Before a ":" literal of the template's own (the Google routes end
+        # in ":generateContent" and friends) the value may also be empty,
+        # since those routes then take the model from the body. The "$"
+        # anchor below keeps that suffix from matching a different verb.
+        #
+        # "[\s\S]" rather than ".", because "." stops at a newline and the
+        # path converter does not: a %0A anywhere in the value would leave
+        # the route unmatched here while still reaching the handler, which
+        # turns this gate into a bypass for the lists built on it.
+        return r"[\s\S]*" if ":" in match.string[match.end() :] else r"[\s\S]+"
+
+    return re.compile("^" + re.sub(r"\{[^}]+\}", _placeholder_to_regex, pattern) + "$")
 
 
 class RouteChecks:
@@ -454,7 +479,7 @@ class RouteChecks:
                 valid_token=valid_token,
                 jwt_team_allowed_routes=RouteChecks._jwt_team_allowed_routes(valid_token=valid_token),
             )
-        elif RouteChecks._served_by_pass_through_without_auth_opt_out(route=route, request=request):
+        elif RouteChecks.served_by_pass_through_that_keeps_auth(route=route, request=request):
             RouteChecks._configured_pass_through_access_check(
                 user_obj=user_obj,
                 _user_role=_user_role,
@@ -625,22 +650,42 @@ class RouteChecks:
         if RouteChecks.is_raw_provider_fine_tuning_job_route(route=route):
             return False
 
-        if route in openai_routes:
+        if (
+            route in openai_routes
+            or route in LiteLLMRoutes.anthropic_routes.value
+            or route in LiteLLMRoutes.google_routes.value
+        ):
+            return True
+        return RouteChecks._on_llm_api_route_lists(
+            route,
+            tuple(openai_routes),
+            tuple(LiteLLMRoutes.anthropic_routes.value),
+            tuple(LiteLLMRoutes.google_routes.value),
+            tuple(LiteLLMRoutes.mcp_inference_routes.value),
+            tuple(LiteLLMRoutes.agent_inference_routes.value),
+            tuple(LiteLLMRoutes.litellm_native_routes.value),
+            tuple(LiteLLMRoutes.mapped_pass_through_routes.value),
+        ) or RouteChecks.is_builtin_eu_jev_decision_route(route=route)
+
+    @staticmethod
+    @lru_cache(maxsize=1024)
+    def _on_llm_api_route_lists(
+        route: str,
+        openai_routes: tuple[str, ...],
+        anthropic_routes: tuple[str, ...],
+        google_routes: tuple[str, ...],
+        mcp_inference_routes: tuple[str, ...],
+        agent_inference_routes: tuple[str, ...],
+        litellm_native_routes: tuple[str, ...],
+        mapped_pass_through_routes: tuple[str, ...],
+    ) -> bool:
+        if RouteChecks.check_route_access(route=route, allowed_routes=mcp_inference_routes):
             return True
 
-        if route in LiteLLMRoutes.anthropic_routes.value:
+        if RouteChecks.check_route_access(route=route, allowed_routes=agent_inference_routes):
             return True
 
-        if route in LiteLLMRoutes.google_routes.value:
-            return True
-
-        if RouteChecks.check_route_access(route=route, allowed_routes=LiteLLMRoutes.mcp_inference_routes.value):
-            return True
-
-        if RouteChecks.check_route_access(route=route, allowed_routes=LiteLLMRoutes.agent_inference_routes.value):
-            return True
-
-        if RouteChecks.check_route_access(route=route, allowed_routes=LiteLLMRoutes.litellm_native_routes.value):
+        if RouteChecks.check_route_access(route=route, allowed_routes=litellm_native_routes):
             return True
 
         # fuzzy match routes like "/v1/threads/thread_49EIN5QF32s4mH20M7GFKdlZ"
@@ -657,13 +702,13 @@ class RouteChecks:
                     return True
 
         # Check for Google routes with placeholders like "/v1beta/models/{model_name}:generateContent"
-        for google_route in LiteLLMRoutes.google_routes.value:
+        for google_route in google_routes:
             if "{" in google_route:
                 if RouteChecks._route_matches_pattern(route=route, pattern=google_route):
                     return True
 
         # Check for Anthropic routes with placeholders
-        for anthropic_route in LiteLLMRoutes.anthropic_routes.value:
+        for anthropic_route in anthropic_routes:
             if "{" in anthropic_route:
                 if RouteChecks._route_matches_pattern(route=route, pattern=anthropic_route):
                     return True
@@ -671,10 +716,10 @@ class RouteChecks:
         if RouteChecks._is_azure_openai_route(route=route):
             return True
 
-        for _llm_passthrough_route in LiteLLMRoutes.mapped_pass_through_routes.value:
+        for _llm_passthrough_route in mapped_pass_through_routes:
             if route == _llm_passthrough_route or route.startswith(_llm_passthrough_route + "/"):
                 return True
-        return RouteChecks.is_builtin_eu_jev_decision_route(route=route)
+        return False
 
     @staticmethod
     def _serves_builtin_llm_api_route(route: str, request: Request | None) -> bool:
@@ -700,7 +745,9 @@ class RouteChecks:
         request_data: Mapping[str, object],
     ) -> None:
         RouteChecks._raise_if_passthrough_route_denied(route=route, valid_token=valid_token)
-        if RouteChecks._granted_configured_pass_through(route=route, valid_token=valid_token):
+        if RouteChecks._decided_at_its_own_path(route=route, request=request) or (
+            RouteChecks._granted_configured_pass_through(route=route, valid_token=valid_token)
+        ):
             return
         if _user_role == LitellmUserRoles.PROXY_ADMIN_VIEW_ONLY.value:
             RouteChecks._check_proxy_admin_viewer_access(
@@ -722,17 +769,39 @@ class RouteChecks:
         )
 
     @staticmethod
-    def _served_by_pass_through_without_auth_opt_out(route: str, request: Request) -> bool:
-        if not RouteChecks._dispatched_to_configured_pass_through(request):
-            return False
+    def _deciding_pass_through_route(route: str, request: Request) -> Mapping[str, object] | None:
+        """The route that forwards the request, or, when it opted out of auth, an entry at the request's own
+        path that keeps auth, since key auth then still demands a key there."""
         from litellm.proxy.pass_through_endpoints.pass_through_endpoints import (  # noqa: PLC0415  # pass_through_endpoints imports the auth stack
             InitPassThroughEndpointHelpers,
         )
 
-        forwarding: Final = InitPassThroughEndpointHelpers.get_registered_pass_through_route(
-            route=route, method=RouteChecks.get_request_method(request=request)
+        serving: Final = tuple(
+            InitPassThroughEndpointHelpers.registered_pass_through_routes(
+                route=route, method=RouteChecks.get_request_method(request=request)
+            )
         )
-        return forwarding is None or forwarding.get("auth_opt_out") is not True
+        if not serving:
+            return None
+        forwarding: Final = serving[0]
+        if forwarding.get("auth_opt_out") is not True:
+            return forwarding
+        return next(
+            (entry for entry in serving if entry["type"] == "exact" and entry.get("auth_opt_out") is not True),
+            forwarding,
+        )
+
+    @staticmethod
+    def _decided_at_its_own_path(route: str, request: Request) -> bool:
+        deciding: Final = RouteChecks._deciding_pass_through_route(route=route, request=request)
+        return deciding is not None and deciding.get("type") == "exact"
+
+    @staticmethod
+    def served_by_pass_through_that_keeps_auth(route: str, request: Request | None) -> bool:
+        if request is None or not RouteChecks._dispatched_to_configured_pass_through(request):
+            return False
+        deciding: Final = RouteChecks._deciding_pass_through_route(route=route, request=request)
+        return deciding is None or deciding.get("auth_opt_out") is not True
 
     @staticmethod
     def is_builtin_eu_jev_decision_route(route: str) -> bool:
@@ -828,32 +897,7 @@ class RouteChecks:
         # Ensure route is a string before attempting regex matching
         if not isinstance(route, str):
             return False
-
-        def _placeholder_to_regex(match: re.Match[str]) -> str:
-            placeholder: Final = match.group(0).strip("{}")
-            if not placeholder.endswith(":path"):
-                return r"[^/]+"
-            # A ":path" placeholder takes whatever the router's own path
-            # converter takes, slashes and colons alike, so an id spelled with
-            # either (or both) still matches the template it was mounted under.
-            #
-            # Before a ":" literal of the template's own (the Google routes end
-            # in ":generateContent" and friends) the value may also be empty,
-            # since those routes then take the model from the body. The "$"
-            # anchor below keeps that suffix from matching a different verb.
-            #
-            # "[\s\S]" rather than ".", because "." stops at a newline and the
-            # path converter does not: a %0A anywhere in the value would leave
-            # the route unmatched here while still reaching the handler, which
-            # turns this gate into a bypass for the lists built on it.
-            return r"[\s\S]*" if ":" in match.string[match.end() :] else r"[\s\S]+"
-
-        pattern = re.sub(r"\{[^}]+\}", _placeholder_to_regex, pattern)
-        # Anchor the pattern to match the entire string
-        pattern = f"^{pattern}$"
-        if re.match(pattern, route):
-            return True
-        return False
+        return _route_template_regex(pattern).match(route) is not None
 
     @staticmethod
     def is_wildcard_pattern(pattern: str) -> bool:

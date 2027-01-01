@@ -21,10 +21,12 @@ defaults to ``True`` so a config dict (raw, not Pydantic) without an
 
 from collections.abc import Awaitable, Callable, Iterator
 from typing import Final
-from unittest.mock import MagicMock
+from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 import respx
+
+import litellm
 from fastapi import Depends, FastAPI, HTTPException, Request
 from fastapi.routing import APIRoute
 from fastapi.testclient import TestClient
@@ -45,14 +47,17 @@ from litellm.proxy.auth.user_api_key_auth import (
     get_api_key,
     run_centralized_common_checks,
     user_api_key_auth,
+    user_api_key_auth_builder,
 )
+from litellm.proxy.common_utils.user_api_key_cache import UserApiKeyCache
 
 from litellm.proxy.auth.user_api_key_auth import pass_through_auth_off, pass_through_key
 from litellm.proxy.pass_through_endpoints.pass_through_endpoints import (
     InitPassThroughEndpointHelpers,
     _register_pass_through_endpoint,
 )
-from litellm.proxy.proxy_server import openai_exception_handler
+from litellm.proxy.proxy_server import hash_token, openai_exception_handler
+from litellm.redis.stores.auth_cache import AuthObject
 from litellm.types.passthrough_endpoints.pass_through_endpoints import LITELLM_PASS_THROUGH_ENDPOINT_MARKER
 
 
@@ -217,7 +222,6 @@ def registry_cleanup() -> Iterator[None]:
 def test_runtime_check_reads_every_spelling_of_auth_the_way_registration_does(auth: object, key_required: bool) -> None:
     is_open: Final = pass_through_request_is_open(
         [_endpoint(auth)], _ROUTE, Request(scope={"type": "http", "method": "GET", "endpoint": _configured_pass_through_handler}),
-        default_auth=True,
     )
 
     assert is_open is not key_required
@@ -247,39 +251,63 @@ async def test_a_keyless_request_gets_the_same_answer_for_every_spelling_of_auth
     assert upstream.called is not key_required
 
 
-@pytest.mark.asyncio
-@pytest.mark.parametrize(("auth", "grant_required"), [*_AUTH_SPELLINGS, (_MISSING, False)], ids=[*_ROW_IDS, "missing"])
-async def test_a_non_admin_key_needs_a_grant_for_every_spelling_that_requires_auth(
-    registry_cleanup: None, monkeypatch: pytest.MonkeyPatch, auth: object, grant_required: bool
-) -> None:
+async def _dispatched_request(
+    monkeypatch: pytest.MonkeyPatch, *endpoints: dict[str, object], route: str = _ROUTE
+) -> Request:
     from litellm.proxy import proxy_server
 
-    endpoint: Final = _endpoint(auth)
     for name, value in {
         "prisma_client": None,
         "user_api_key_cache": DualCache(),
-        "general_settings": {"pass_through_endpoints": [endpoint]},
+        "general_settings": {"pass_through_endpoints": list(endpoints)},
         "llm_router": None,
         "user_custom_auth": None,
         "litellm_proxy_admin_name": "admin",
         "master_key": _MASTER_KEY_STUB,
     }.items():
         monkeypatch.setattr(proxy_server, name, value)
-    await _register_pass_through_endpoint(endpoint=endpoint, app=FastAPI(), premium_user=False, visited_endpoints=set())
-    request: Final = MagicMock()
-    request.method = "GET"
-    request.query_params = {}
-    request.scope = {"type": "http", "method": "GET", "endpoint": _configured_pass_through_handler}
+    app: Final = FastAPI()
+    for endpoint in endpoints:
+        await _register_pass_through_endpoint(endpoint=endpoint, app=app, premium_user=False, visited_endpoints=set())
+    handler: Final = next(
+        api_route.endpoint
+        for api_route in app.routes
+        if isinstance(api_route, APIRoute) and api_route.path_regex.match(route) is not None
+    )
+    return Request(
+        scope={
+            "type": "http",
+            "method": "GET",
+            "path": route,
+            "headers": [],
+            "query_string": b"",
+            "client": ("127.0.0.1", 50000),
+            "endpoint": handler,
+        }
+    )
+
+
+async def _run_checks_as(key: UserAPIKeyAuth, request: Request) -> None:
+    await run_centralized_common_checks(
+        user_api_key_auth_obj=key, request=request, request_data={}, route=request.url.path
+    )
+
+
+def _internal_user_key(**fields: object) -> UserAPIKeyAuth:
+    return UserAPIKeyAuth.model_validate(
+        {"token": "test-token", "user_id": "u1", "user_role": LitellmUserRoles.INTERNAL_USER, **fields}
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("auth", "grant_required"), [*_AUTH_SPELLINGS, (_MISSING, False)], ids=[*_ROW_IDS, "missing"])
+async def test_a_non_admin_key_needs_a_grant_for_every_spelling_that_requires_auth(
+    registry_cleanup: None, monkeypatch: pytest.MonkeyPatch, auth: object, grant_required: bool
+) -> None:
+    request: Final = await _dispatched_request(monkeypatch, _endpoint(auth))
 
     async def run_checks() -> None:
-        await run_centralized_common_checks(
-            user_api_key_auth_obj=UserAPIKeyAuth(
-                token="test-token", user_id="u1", user_role=LitellmUserRoles.INTERNAL_USER
-            ),
-            request=request,
-            request_data={},
-            route=_ROUTE,
-        )
+        await _run_checks_as(_internal_user_key(), request)
 
     if grant_required:
         with pytest.raises(HTTPException) as raised:
@@ -287,6 +315,187 @@ async def test_a_non_admin_key_needs_a_grant_for_every_spelling_that_requires_au
         assert raised.value.status_code == 403
     else:
         await run_checks()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("auth", "status"), [(_MISSING, 403), (False, 200)], ids=["auth-missing", "auth-false"])
+@pytest.mark.parametrize(
+    "key_fields",
+    [{"allowed_ips": ["10.255.255.1"]}, {"metadata": {"denied_passthrough_routes": [_ROUTE]}}],
+    ids=["ip-not-allowed", "route-denied"],
+)
+async def test_a_key_the_proxy_refuses_elsewhere_is_refused_on_the_own_path_unless_auth_is_false(
+    registry_cleanup: None, monkeypatch: pytest.MonkeyPatch, auth: object, status: int, key_fields: dict[str, object]
+) -> None:
+    request: Final = await _dispatched_request(monkeypatch, _endpoint(auth))
+
+    try:
+        await _run_checks_as(_internal_user_key(**key_fields), request)
+        answered = 200
+    except HTTPException as refused:
+        answered = refused.status_code
+
+    assert answered == status
+
+
+_OVERLAP_ID: Final = "auth-spelling-overlap"
+
+
+@pytest.fixture
+def overlap_cleanup(registry_cleanup: None) -> Iterator[None]:
+    yield
+    InitPassThroughEndpointHelpers.remove_endpoint_routes(endpoint_id=_OVERLAP_ID)
+
+
+_SHADOWED_ROUTE: Final = f"{_ROUTE}/locked"
+
+
+def _entries(shadowed: bool) -> tuple[tuple[dict[str, object], ...], str]:
+    if not shadowed:
+        return (_endpoint(_MISSING),), _ROUTE
+    open_parent: Final = _endpoint(False) | {"include_subpath": True}
+    child_without_auth: Final[dict[str, object]] = {"id": _OVERLAP_ID, "path": _SHADOWED_ROUTE, "target": _UPSTREAM}
+    return (open_parent, child_without_auth), _SHADOWED_ROUTE
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("key_fields", "status"), [({}, 200), ({"allowed_ips": ["10.255.255.1"]}, 403)], ids=["plain", "ip-not-allowed"]
+)
+async def test_an_entry_without_auth_under_an_open_include_subpath_entry_admits_any_key_with_the_checks(
+    overlap_cleanup: None, monkeypatch: pytest.MonkeyPatch, key_fields: dict[str, object], status: int
+) -> None:
+    entries, route = _entries(shadowed=True)
+    request: Final = await _dispatched_request(monkeypatch, *entries, route=route)
+
+    try:
+        await _run_checks_as(_internal_user_key(**key_fields), request)
+        answered = 200
+    except HTTPException as refused:
+        answered = refused.status_code
+    except ProxyException as refused:
+        answered = int(refused.code)
+
+    assert answered == status
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("shadowed", [False, True], ids=["own-entry", "under-open-include-subpath-entry"])
+@pytest.mark.parametrize(("max_budget", "refused"), [(0.0, True), (10.0, False)], ids=["over-budget", "under-budget"])
+async def test_a_key_over_its_own_budget_is_refused_on_the_own_path_of_an_entry_without_auth(
+    overlap_cleanup: None, monkeypatch: pytest.MonkeyPatch, max_budget: float, refused: bool, shadowed: bool
+) -> None:
+    from litellm.proxy import proxy_server
+
+    entries, route = _entries(shadowed)
+    request: Final = await _dispatched_request(monkeypatch, *entries, route=route)
+    api_key: Final = "sk-own-path-budget-test"
+    key_cache: Final = UserApiKeyCache()
+    await key_cache.async_set_cache(
+        key=AuthObject.virtual_key(hash_token(api_key)),
+        value=UserAPIKeyAuth(
+            api_key=api_key,
+            token=hash_token(api_key),
+            user_role=LitellmUserRoles.INTERNAL_USER,
+            max_budget=max_budget,
+            spend=0.0,
+        ),
+        model_type=UserAPIKeyAuth,
+    )
+    logging_obj: Final = MagicMock()
+    logging_obj.internal_usage_cache.dual_cache = AsyncMock()
+    logging_obj.budget_alerts = AsyncMock()
+    logging_obj.post_call_failure_hook = AsyncMock(return_value=None)
+    for name, value in {
+        "prisma_client": MagicMock(),
+        "user_api_key_cache": key_cache,
+        "proxy_logging_obj": logging_obj,
+        "llm_model_list": [],
+        "open_telemetry_logger": None,
+        "model_max_budget_limiter": MagicMock(),
+    }.items():
+        monkeypatch.setattr(proxy_server, name, value)
+
+    try:
+        await user_api_key_auth_builder(
+            request=request,
+            api_key=f"Bearer {api_key}",
+            azure_api_key_header="",
+            anthropic_api_key_header=None,
+            google_ai_studio_api_key_header=None,
+            azure_apim_header=None,
+            request_data={},
+        )
+        answered = "admitted"
+    except ProxyException as refusal:
+        answered = refusal.type
+
+    assert answered == ("budget_exceeded" if refused else "admitted")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("max_budget", "refused"), [(0.0, True), (10.0, False)], ids=["over-budget", "under-budget"])
+async def test_a_custom_auth_key_over_its_own_budget_is_refused_on_the_own_path_of_an_entry_without_auth(
+    registry_cleanup: None, monkeypatch: pytest.MonkeyPatch, max_budget: float, refused: bool
+) -> None:
+    from litellm.proxy import proxy_server
+
+    endpoint: Final = _endpoint(_MISSING)
+    request: Final = await _dispatched_request(monkeypatch, endpoint)
+    monkeypatch.setattr(proxy_server, "user_custom_auth", MagicMock())
+    monkeypatch.setattr(
+        proxy_server,
+        "general_settings",
+        {"pass_through_endpoints": [endpoint], "custom_auth_run_common_checks": True},
+    )
+    monkeypatch.setattr(proxy_server, "proxy_logging_obj", MagicMock(budget_alerts=AsyncMock()))
+    key: Final = _internal_user_key(max_budget=max_budget, spend=0.0).model_copy(
+        update={"authenticated_by_custom_auth": True}
+    )
+
+    try:
+        await _run_checks_as(key, request)
+        answered = "admitted"
+    except litellm.BudgetExceededError:
+        answered = "budget_exceeded"
+
+    assert answered == ("budget_exceeded" if refused else "admitted")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("auth_false_first", [True, False], ids=["auth-false-first", "auth-missing-first"])
+async def test_a_key_reaches_a_path_shared_by_an_entry_without_auth_and_an_auth_false_entry(
+    overlap_cleanup: None, monkeypatch: pytest.MonkeyPatch, auth_false_first: bool
+) -> None:
+    without_auth: Final = _endpoint(_MISSING)
+    auth_false: Final = _endpoint(False) | {"id": _OVERLAP_ID}
+    entries: Final = (auth_false, without_auth) if auth_false_first else (without_auth, auth_false)
+    request: Final = await _dispatched_request(monkeypatch, *entries)
+
+    try:
+        await _run_checks_as(_internal_user_key(), request)
+        answered = 200
+    except ProxyException as refused:
+        answered = int(refused.code)
+
+    assert answered == 200
+
+
+@pytest.mark.asyncio
+async def test_an_entry_without_auth_still_needs_a_grant_below_its_own_path(
+    registry_cleanup: None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    sub_route: Final = f"{_ROUTE}/sub"
+    request: Final = await _dispatched_request(
+        monkeypatch, _endpoint(_MISSING) | {"include_subpath": True}, route=sub_route
+    )
+
+    with pytest.raises(ProxyException) as raised:
+        await _run_checks_as(_internal_user_key(), request)
+    granted: Final = _internal_user_key(metadata={"allowed_passthrough_routes": [sub_route]})
+    await _run_checks_as(granted, request)
+
+    assert raised.value.code == "401"
 
 
 @pytest.mark.asyncio
@@ -352,7 +561,6 @@ def test_a_request_without_a_method_matches_only_an_entry_without_methods(
         [entry],
         _SPLIT_ROUTE,
         Request(scope={"type": "http", "headers": [], "endpoint": _configured_pass_through_handler}),
-        default_auth=True,
     )
 
     assert is_open is not key_required
@@ -421,7 +629,6 @@ async def test_overlapping_entries_with_different_auth_keep_auth_on(
                 "endpoint": _configured_pass_through_handler,
             }
         ),
-        default_auth=True,
     )
 
     assert is_open is not key_required
@@ -480,7 +687,6 @@ def test_a_head_request_reads_the_entry_for_get(method: str, key_required: bool)
                 "endpoint": _configured_pass_through_handler,
             }
         ),
-        default_auth=True,
     )
 
     assert is_open is not key_required
@@ -535,7 +741,6 @@ def test_an_open_head_entry_serves_head_next_to_a_protected_get_entry(monkeypatc
                 "endpoint": _configured_pass_through_handler,
             }
         ),
-        default_auth=True,
     )
     monkeypatch.setattr(
         "litellm.proxy.pass_through_endpoints.pass_through_endpoints._registered_pass_through_routes",

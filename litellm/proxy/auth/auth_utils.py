@@ -147,9 +147,7 @@ def pass_through_serving_entries(
     return tuple(endpoint for endpoint in entries if pass_through_entry_serves(endpoint, route, as_get))
 
 
-def _forwarded_by_a_closed_entry(
-    endpoints: Sequence[object], route: str, request: Request, *, default_auth: bool
-) -> bool:
+def _forwarded_by_a_closed_entry(endpoints: Sequence[object], route: str, request: Request) -> bool:
     """The handler forwards with the first registered entry for the path. When that is a broader include_subpath
     entry, its own auth setting decides, since the registry stores a missing auth and auth: false alike."""
     from litellm.proxy.pass_through_endpoints.pass_through_endpoints import InitPassThroughEndpointHelpers
@@ -168,18 +166,16 @@ def _forwarded_by_a_closed_entry(
         )
         if entry.get("include_subpath") is True
     )
-    return not parents or any(pass_through_auth_enabled(entry, default=default_auth) for entry in parents)
+    return not parents or any(pass_through_auth_enabled(entry, default=True) for entry in parents)
 
 
-def pass_through_request_is_open(
-    endpoints: Sequence[object], route: str, request: Request, *, default_auth: bool
-) -> bool:
+def pass_through_request_is_open(endpoints: Sequence[object], route: str, request: Request) -> bool:
     if not request_dispatched_to_pass_through_endpoint(request) or _forwarded_by_a_closed_entry(
-        endpoints, route, request, default_auth=default_auth
+        endpoints, route, request
     ):
         return False
     serving: Final = pass_through_serving_entries(endpoints, route, request)
-    return bool(serving) and not any(pass_through_auth_enabled(endpoint, default=default_auth) for endpoint in serving)
+    return bool(serving) and not any(pass_through_auth_enabled(endpoint, default=True) for endpoint in serving)
 
 
 def is_unauthorized_error(exception: BaseException | None) -> bool:
