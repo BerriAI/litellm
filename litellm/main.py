@@ -4672,9 +4672,13 @@ def _responses_bridge_optional_params(
         and bool(chat_name)
         and "tool_choice" not in drop_policy(routing_kwargs).additional_drop_params
     )
+    chat_response_format: Final = chat_params.get("response_format")
+    carries_no_schema_tool: Final = (
+        chat_response_format is None or (as_str_mapping(chat_response_format) or {}).get("type") == "text"
+    )
     bedrock_choice_mode: Final = (
         next((chat for converse, chat in _CHAT_TOOL_CHOICE_BY_CONVERSE_MODE.items() if converse in mapped_choice), None)
-        if custom_llm_provider == "bedrock" and chat_params.get("response_format") is None
+        if custom_llm_provider == "bedrock" and carries_no_schema_tool
         else None
     )
     optional_params: Final = _bridge_params_without_unretrievable_background_run(

@@ -899,9 +899,10 @@ def test_chat_tool_choice_mode_reaches_the_responses_api_as_sent(
     assert request["tool_choice"] == tool_choice
 
 
+@pytest.mark.parametrize("response_format", [None, {"type": "text"}])
 @pytest.mark.parametrize("tool_choice", ["auto", "required"])
 def test_chat_tool_choice_mode_survives_a_param_that_keeps_converse_mapping(
-    bedrock_responses_route: respx.Route, tool_choice: str
+    bedrock_responses_route: respx.Route, tool_choice: str, response_format: dict[str, str] | None
 ) -> None:
     litellm.completion(
         model=f"bedrock/responses/{MODEL}",
@@ -912,6 +913,7 @@ def test_chat_tool_choice_mode_survives_a_param_that_keeps_converse_mapping(
             {"type": "function", "function": {"name": "lookup_color", "parameters": {"type": "object", "properties": {}}}}
         ],
         tool_choice=tool_choice,
+        response_format=response_format,
         top_k=5,
     )
     request: Final = json.loads(bedrock_responses_route.calls.last.request.content)
