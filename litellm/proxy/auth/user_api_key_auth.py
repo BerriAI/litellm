@@ -4601,6 +4601,7 @@ async def enforce_key_and_fallback_model_access(
                 valid_token=valid_token,
                 llm_router=llm_router,
                 team_aliases_grant_access=team_aliases_grant_access,
+                route=route,
             )
 
         fallback_names: Final = tuple(

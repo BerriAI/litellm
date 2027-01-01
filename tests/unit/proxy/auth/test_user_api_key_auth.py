@@ -4002,3 +4002,36 @@ async def test_master_key_impersonates_on_uncached_and_cached_requests(monkeypat
     second: Final = await authenticate()
     assert (first.user_id, first.impersonated_by) == (subject_id, "litellm_proxy_master_key")
     assert (second.user_id, second.impersonated_by) == (subject_id, "litellm_proxy_master_key")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("route", "allowed"),
+    [
+        ("/openai/v1/chat/completions", True),
+        ("/openai_passthrough/v1/responses", True),
+        ("/anthropic/v1/messages", True),
+        ("/v1/containers", True),
+        ("/v1/chat/completions", False),
+        ("/v1/messages", False),
+    ],
+)
+async def test_a_teamless_group_key_keeps_routes_that_select_no_deployment(route: str, allowed: bool) -> None:
+    from litellm.proxy.auth.user_api_key_auth import enforce_key_and_fallback_model_access
+
+    async def run_key_check() -> None:
+        await enforce_key_and_fallback_model_access(
+            valid_token=UserAPIKeyAuth(api_key="hashed-key", models=["nova-group"]),
+            request_data={"model": _TEAM_B_INTERNAL_NAME},
+            route=route,
+            request=None,
+            llm_model_list=None,
+            llm_router=_router_where_team_b_shares_access_groups(),
+        )
+
+    if allowed:
+        await run_key_check()
+        return
+    with pytest.raises(ProxyException) as refused:
+        await run_key_check()
+    assert refused.value.code == "403"

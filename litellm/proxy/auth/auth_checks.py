@@ -1679,7 +1679,7 @@ async def common_checks(
                 llm_router=llm_router,
                 user_object=user_object,
                 key_model_aliases=key_model_aliases_for_auth_check(valid_token),
-                teamless_caller=teamless_caller_auth(valid_token),
+                teamless_caller=teamless_caller_auth(valid_token, route),
             )
 
     if end_user_object is not None and end_user_object.models:
@@ -5214,8 +5214,27 @@ def _resolve_all_team_model_sentinel_for_auth_check(
     return list(dict.fromkeys(non_sentinel_models + proxy_models))
 
 
-def teamless_caller_auth(valid_token: UserAPIKeyAuth | None) -> UserAPIKeyAuth | None:
+_ROUTE_PREFIXES_THAT_SELECT_NO_DEPLOYMENT: Final = (
+    "/openai/",
+    "/openai_passthrough/",
+    "/anthropic/",
+    "/containers",
+    "/v1/containers",
+)
+
+
+def route_selects_no_deployment(route: str | None) -> bool:
+    """
+    The native OpenAI and Anthropic pass-throughs and the containers API forward with the gateway's own provider
+    credential and never ask the router for a deployment, so no team's deployment can serve or refuse the call.
+    """
+    return route is not None and route.startswith(_ROUTE_PREFIXES_THAT_SELECT_NO_DEPLOYMENT)
+
+
+def teamless_caller_auth(valid_token: UserAPIKeyAuth | None, route: str | None = None) -> UserAPIKeyAuth | None:
     if valid_token is None or valid_token.team_id is not None or is_proxy_admin(valid_token):
+        return None
+    if route_selects_no_deployment(route):
         return None
     return valid_token
 
@@ -5919,6 +5938,7 @@ async def can_key_call_model(
     llm_router: RegistryReader | None,
     prisma_client: DatabaseClient | None = None,
     team_aliases_grant_access: bool = False,
+    route: str | None = None,
 ) -> Literal[True]:
     """
     Checks if token can call a given model
@@ -5965,7 +5985,7 @@ async def can_key_call_model(
             key_model_aliases=key_model_aliases_for_auth_check(valid_token),
             object_type="key",
             team_aliases_grant_access=inherits_team_models,
-            teamless_caller=teamless_caller_auth(valid_token),
+            teamless_caller=teamless_caller_auth(valid_token, route),
         )
     except ProxyException:
         # Fallback: check key's access_group_ids
@@ -5985,7 +6005,7 @@ async def can_key_call_model(
                     key_model_aliases=key_model_aliases_for_auth_check(valid_token),
                     object_type="key",
                     team_aliases_grant_access=inherits_team_models,
-                    teamless_caller=teamless_caller_auth(valid_token),
+                    teamless_caller=teamless_caller_auth(valid_token, route),
                 )
         raise
 
