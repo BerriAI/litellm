@@ -1179,40 +1179,53 @@ def _context_window_stream_fallback_error(
     return error
 
 
-def _content_filter_stream_error(attempt: StreamAttempt, llm_provider: str) -> MidStreamFallbackError:
-    return _stream_pre_content_error(
-        litellm_exceptions.ContentPolicyViolationError(
+class _FilteredBeforeOutputError(MidStreamFallbackError):
+    """A stream the provider blocked before any output, with the chunks it ended on, which the client still
+    gets when no fallback answers."""
+
+    blocked_chunks: tuple[object, ...] = ()
+
+
+def _content_filter_stream_error(
+    attempt: StreamAttempt, llm_provider: str, blocked: _FirstChunk[_RestT]
+) -> _FilteredBeforeOutputError:
+    error: Final = _FilteredBeforeOutputError(
+        message="Response output was blocked.",
+        model=attempt.group,
+        llm_provider=llm_provider,
+        original_exception=litellm_exceptions.ContentPolicyViolationError(
             message="Response output was blocked.", model=attempt.group, llm_provider=llm_provider
         ),
-        attempt.group,
-        llm_provider,
+        is_pre_first_chunk=True,
     )
+    error.blocked_chunks = (*blocked.held, blocked.chunk)
+    return error
+
+
+def _unanswered_block(error: MidStreamFallbackError, fallback_response: object) -> tuple[object, ...]:
+    """The blocked stream's own ending, when no fallback opened a stream to answer it."""
+    if isinstance(error, _FilteredBeforeOutputError) and fallback_response is None:
+        return error.blocked_chunks
+    return ()
 
 
 def _is_filtered_before_output(chunk: object) -> bool:
     return _chat_chunk_is_content_filtered(chunk) and not _chat_chunk_is_output(chunk)
 
 
-async def _aread_to_the_end(chunks: AsyncIterator[object]) -> None:
-    """Reads a blocked stream out so its usage is logged. The block is already known, so a failure
-    while reading the rest, which the stream logs itself, does not replace it."""
-    with contextlib.suppress(Exception):
-        async for _ in chunks:
-            pass
-
-
-def _read_to_the_end(chunks: Iterator[object]) -> None:
-    with contextlib.suppress(Exception):
-        for _ in chunks:
-            pass
+def _owe_blocked_attempt(model_response: CustomStreamWrapper) -> None:
+    """What the provider billed for a stream it blocked is owed by the attempt that answers instead, the way a
+    blocked whole response is."""
+    blocked: Final = model_response.partial_response()
+    served: Final = model_response.logging_obj.served_round(blocked) if blocked is not None else None
+    model_response.logging_obj.record_served_rounds_for_failure(() if served is None else (served,))
 
 
 async def _achat_chunks(
     attempt: StreamAttempt, model_response: CustomStreamWrapper, first_chunk: _FirstChunk[AsyncIterator[object]]
 ) -> AsyncIterator[object]:
     """The attempt's chunks. Where a fallback would answer a content-filtered response, the chunks before the
-    first output are held, so a stream the provider filters before any output fails over as that response does.
-    The filtered stream is read to its end first, so the blocked attempt's usage is still logged."""
+    first output are held, so a stream the provider filters before any output fails over as that response does."""
     chunks: Final = _achunks_with_first(model_response, first_chunk)
     if not attempt.content_filter_fallback_available():
         async for item in chunks:
@@ -1220,8 +1233,8 @@ async def _achat_chunks(
         return
     taken: Final = await _aread_until(chunks, _chat_chunk_ends_preamble)
     if _is_filtered_before_output(taken.chunk):
-        await _aread_to_the_end(taken.rest)
-        raise _content_filter_stream_error(attempt, model_response.custom_llm_provider or "")
+        _owe_blocked_attempt(model_response)
+        raise _content_filter_stream_error(attempt, model_response.custom_llm_provider or "", taken)
     async for item in _achunks_with_first(model_response, taken):
         yield item
 
@@ -1235,8 +1248,8 @@ def _chat_chunks(
         return
     taken: Final = _read_until(chunks, _chat_chunk_ends_preamble)
     if _is_filtered_before_output(taken.chunk):
-        _read_to_the_end(taken.rest)
-        raise _content_filter_stream_error(attempt, model_response.custom_llm_provider or "")
+        _owe_blocked_attempt(model_response)
+        raise _content_filter_stream_error(attempt, model_response.custom_llm_provider or "", taken)
     yield from _chunks_with_first(model_response, taken)
 
 
@@ -1901,7 +1914,11 @@ def wrap_chat_stream(  # noqa: C901  # one function per Python wrapper it ports
                     yield None
             except Exception as fallback_error:  # noqa: BLE001  # as the Python wrapper: logged, then the stream's error raises
                 verbose_router_logger.error("Fallback also failed: %s", fallback_error)
-                _raise_fallback_failure(fallback_error)
+                unanswered_block: Final = _unanswered_block(e, fallback_response)
+                if not unanswered_block:
+                    _raise_fallback_failure(fallback_error)
+                for blocked_chunk in unanswered_block:
+                    yield blocked_chunk
         finally:
             # An attempt the proxy can still drain after a client disconnect stays open.
             # The wrapper's aclose closes it once the drain is done.
@@ -1989,7 +2006,10 @@ def wrap_chat_stream_sync(
             except Exception as fallback_error:  # noqa: BLE001  # as the Python wrapper: logged, then the stream's error raises
                 if not skipped_for_total_timeout:
                     verbose_router_logger.error("Fallback also failed: %s", fallback_error)
-                _raise_fallback_failure(fallback_error)
+                unanswered_block: Final = _unanswered_block(e, fallback_response)
+                if not unanswered_block:
+                    _raise_fallback_failure(fallback_error)
+                yield from unanswered_block
         finally:
             close_model_response()
             close: Final = getattr(fallback_response, "close", None)
