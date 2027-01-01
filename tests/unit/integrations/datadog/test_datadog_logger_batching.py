@@ -1,4 +1,6 @@
 import asyncio
+import json
+from contextlib import nullcontext as does_not_raise
 from unittest.mock import AsyncMock, Mock, patch
 
 import httpx
@@ -7,6 +9,7 @@ from httpx import Request, Response
 from pydantic import BaseModel, computed_field
 
 from litellm.integrations.datadog.datadog import DataDogLogger
+from litellm.litellm_core_utils.litellm_logging import create_dummy_standard_logging_payload
 from litellm.llms.custom_httpx.http_handler import MaskedHTTPStatusError
 from litellm.types.integrations.datadog import (
     DD_MAX_BATCH_SIZE,
@@ -558,3 +561,45 @@ async def test_raised_intake_error_preserves_datadog_requeue_behavior(datadog_en
     await logger.async_send_batch()
 
     assert [event["message"] for event in logger.log_queue] == ['{"event": 0}', '{"event": 1}']
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "failure, escapes",
+    [
+        (httpx.ConnectError("refused"), does_not_raise()),
+        (asyncio.CancelledError(), pytest.raises(asyncio.CancelledError)),
+    ],
+    ids=["refused", "cancelled"],
+)
+async def test_failed_flush_keeps_only_the_newest_max_queue_size_events(datadog_env, failure, escapes):
+    with patch("asyncio.create_task"):
+        logger = DataDogLogger(max_queue_size=3)
+    events = _payloads(4)
+    logger.log_queue = events[:2]
+
+    async def _late_events_then_fail(_batch):
+        logger.log_queue.extend(events[2:])
+        raise failure
+
+    logger.async_send_compressed_data = _late_events_then_fail
+    with escapes:
+        await logger.flush_queue()
+
+    assert logger.log_queue == events[1:]
+
+
+@pytest.mark.asyncio
+async def test_max_queue_size_drops_nothing_while_datadog_accepts(datadog_env):
+    with patch("asyncio.create_task"):
+        logger = DataDogLogger(max_queue_size=2)
+    logger.async_send_compressed_data = AsyncMock(return_value=Response(202))
+    ids = [f"event-{i}" for i in range(5)]
+
+    for event_id in ids:
+        payload = {**create_dummy_standard_logging_payload(), "id": event_id}
+        await logger.async_log_success_event({"standard_logging_object": payload}, {}, None, None)
+    await logger.flush_queue()
+
+    (sent,) = logger.async_send_compressed_data.await_args.args
+    assert [json.loads(event["message"])["id"] for event in sent] == ids
