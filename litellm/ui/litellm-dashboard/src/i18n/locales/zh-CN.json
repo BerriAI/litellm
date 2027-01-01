@@ -16716,9 +16716,6 @@
     "tagFilteringEnabled": "标签筛选：已启用",
     "fallbacks": "回退模型："
   },
-  "labeledField": {
-    "copy": "复制{{label}}"
-  },
   "guardrailSelector": {
     "premiumOnly": "设置护栏是高级版功能。",
     "placeholder": "选择护栏"
