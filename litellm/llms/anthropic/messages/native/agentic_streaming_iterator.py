@@ -57,7 +57,6 @@ AGENTIC_LOOP_LIMIT_ERROR_SSE_BYTES: Final = (
 )
 _AGENTIC_HOOK_RESULT: Final = TypeAdapter(object)
 _CONTENT_BLOCKS: Final = TypeAdapter(list[object])
-_HOLD_START_EVENTS: Final = frozenset(("message_delta", "message_stop"))
 _CONTENT_BLOCK_EVENTS: Final = frozenset(("content_block_start", "content_block_delta", "content_block_stop"))
 _THINKING_BLOCK_TYPES: Final = frozenset(("thinking", "redacted_thinking"))
 
@@ -101,8 +100,11 @@ def _starts_hold(frame: bytes) -> bool:
     event: Final = _frame_event(frame)
     if event is None:
         return False
-    if event.get("type") in _HOLD_START_EVENTS:
+    if event.get("type") == "message_stop":
         return True
+    if event.get("type") == "message_delta":
+        delta: Final = object_mapping(event.get("delta"))
+        return delta is not None and delta.get("stop_reason") is not None
     block: Final = object_mapping(event.get("content_block"))
     return event.get("type") == "content_block_start" and block is not None and block.get("type") == "tool_use"
 
