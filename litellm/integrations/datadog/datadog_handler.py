@@ -7,6 +7,8 @@ import re
 from collections.abc import Sequence
 from typing import Final
 
+import httpx
+
 from litellm.types.utils import StandardLoggingPayload
 
 
@@ -43,6 +45,14 @@ def normalize_datadog_tag_value(value: object) -> str:
         character if character.isalnum() or character in "_-:./" else "_" for character in str(value).lower()
     )
     return re.sub(r"_+", "_", normalized_value).strip("_")
+
+
+def datadog_refused_for_good(error: Exception) -> bool:
+    return (
+        isinstance(error, httpx.HTTPStatusError)
+        and error.response.status_code != 429
+        and error.response.status_code < 500
+    )
 
 
 def get_datadog_tags(
