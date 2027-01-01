@@ -6938,7 +6938,8 @@ class PersonalKeyOwnerTeams:
     withheld: tuple[LiteLLM_TeamTableCachedObj, ...]
 
 
-async def personal_key_owner_teams_with_status(
+async def _eligible_teams_for_ids_with_status(
+    team_ids: Sequence[str],
     valid_token: UserAPIKeyAuth,
     prisma_client: PrismaClient | None,
     user_api_key_cache: UserApiKeyCache | None,
@@ -6946,20 +6947,11 @@ async def personal_key_owner_teams_with_status(
     *,
     check_db_only: bool = False,
 ) -> PersonalKeyOwnerTeams:
-    """The owner's current, loadable, unblocked, within-budget teams: the grant sources a personal key inherits
-    MCP server, MCP tool and agent access from under ``personal_key_model_access_from_teams``."""
-    if valid_token.user_id is None or prisma_client is None or user_api_key_cache is None or proxy_logging_obj is None:
+    if prisma_client is None or user_api_key_cache is None or proxy_logging_obj is None:
         return PersonalKeyOwnerTeams(teams=(), unreadable=False, withheld=())
-    owner: Final = await _personal_key_owner(
-        valid_token=valid_token,
-        prisma_client=prisma_client,
-        user_api_key_cache=user_api_key_cache,
-        proxy_logging_obj=proxy_logging_obj,
-        check_db_only=check_db_only,
-    )
-    if owner is None:
+    deduped_ids: Final = tuple(team_id for team_id in dict.fromkeys(team_ids) if team_id and team_id != UI_TEAM_ID)
+    if not deduped_ids:
         return PersonalKeyOwnerTeams(teams=(), unreadable=False, withheld=())
-    team_ids: Final = tuple(team_id for team_id in dict.fromkeys(owner.teams) if team_id and team_id != UI_TEAM_ID)
     team_loads: Final = await asyncio.gather(
         *(
             _load_personal_key_team_with_status(
@@ -6970,7 +6962,7 @@ async def personal_key_owner_teams_with_status(
                 proxy_logging_obj=proxy_logging_obj,
                 check_db_only=check_db_only,
             )
-            for team_id in team_ids
+            for team_id in deduped_ids
         )
     )
     blocked_teams: Final = tuple(
@@ -7012,6 +7004,62 @@ async def personal_key_owner_teams_with_status(
             *(team for team, allowed in zip(eligible, within_budget, strict=True) if not allowed),
         ),
     )
+
+
+async def personal_key_owner_teams_with_status(
+    valid_token: UserAPIKeyAuth,
+    prisma_client: PrismaClient | None,
+    user_api_key_cache: UserApiKeyCache | None,
+    proxy_logging_obj: ProxyLogging | None,
+    *,
+    check_db_only: bool = False,
+) -> PersonalKeyOwnerTeams:
+    """The owner's current, loadable, unblocked, within-budget teams: the grant sources a personal key inherits
+    MCP server, MCP tool and agent access from under ``personal_key_model_access_from_teams``."""
+    if valid_token.user_id is None or prisma_client is None:
+        return PersonalKeyOwnerTeams(teams=(), unreadable=False, withheld=())
+    if user_api_key_cache is None or proxy_logging_obj is None:
+        return PersonalKeyOwnerTeams(teams=(), unreadable=False, withheld=())
+    owner: Final = await _personal_key_owner(
+        valid_token=valid_token,
+        prisma_client=prisma_client,
+        user_api_key_cache=user_api_key_cache,
+        proxy_logging_obj=proxy_logging_obj,
+        check_db_only=check_db_only,
+    )
+    if owner is None:
+        return PersonalKeyOwnerTeams(teams=(), unreadable=False, withheld=())
+    return await _eligible_teams_for_ids_with_status(
+        team_ids=owner.teams,
+        valid_token=valid_token,
+        prisma_client=prisma_client,
+        user_api_key_cache=user_api_key_cache,
+        proxy_logging_obj=proxy_logging_obj,
+        check_db_only=check_db_only,
+    )
+
+
+async def jwt_db_fallback_teams(
+    team_ids: Sequence[str],
+    valid_token: UserAPIKeyAuth,
+    prisma_client: PrismaClient | None,
+    user_api_key_cache: UserApiKeyCache | None,
+    proxy_logging_obj: ProxyLogging | None,
+    *,
+    check_db_only: bool = False,
+) -> tuple[LiteLLM_TeamTableCachedObj, ...]:
+    """Loadable, unblocked, org-compatible, within-budget DB teams for a modelless raw-JWT
+    caller whose team was selected via ``fallback_to_db_teams``."""
+    return (
+        await _eligible_teams_for_ids_with_status(
+            team_ids=team_ids,
+            valid_token=valid_token,
+            prisma_client=prisma_client,
+            user_api_key_cache=user_api_key_cache,
+            proxy_logging_obj=proxy_logging_obj,
+            check_db_only=check_db_only,
+        )
+    ).teams
 
 
 async def personal_key_owner_teams(

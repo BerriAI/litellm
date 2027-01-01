@@ -7373,7 +7373,7 @@ class MCPServerManager:
             )
             if base_guardrail_auth is not None
             and user_api_key_auth is not None
-            and MCPRequestHandler.is_personal_key_inheriting_team_grants(user_api_key_auth)
+            and MCPRequestHandler.inherits_multi_team_mcp_grants(user_api_key_auth)
             and base_guardrail_auth.mcp_source_team_rpm_limits is None
             else base_guardrail_auth
         )

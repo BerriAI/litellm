@@ -1986,7 +1986,10 @@ if MCP_AVAILABLE:
         of its grant sources. Admins pass unless the key is bound to a real team.
         """
         from litellm.proxy.mcp_server.auth.auth_profile_grants import toolset_scope_permission
-        from litellm.proxy.mcp_server.auth.user_api_key_auth_mcp import has_team_unbound_mcp_admin_view
+        from litellm.proxy.mcp_server.auth.user_api_key_auth_mcp import (
+            MCPRequestHandler,
+            has_team_unbound_mcp_admin_view,
+        )
 
         # A key scoped to no MCP servers opts out of every MCP path. Enforce it
         # here too, since toolset scoping replaces mcp_servers and would otherwise
@@ -2017,6 +2020,8 @@ if MCP_AVAILABLE:
                     status_code=403,
                     detail=f"API key does not have access to toolset '{toolset_id}'.",
                 )
+            return acting.model_copy(update={"mcp_toolset_id": toolset_id})
+        if MCPRequestHandler.is_jwt_db_fallback_inheriting_team_grants(acting):
             return acting.model_copy(update={"mcp_toolset_id": toolset_id})
 
         tool_permissions = await operations.global_mcp_server_manager.resolve_toolset_tool_permissions(

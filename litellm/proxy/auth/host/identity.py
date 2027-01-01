@@ -12,6 +12,7 @@ import litellm
 from litellm.constants import LITELLM_PROXY_MASTER_KEY_ALIAS
 from litellm.models.user import LiteLLM_UserTable
 from litellm.proxy.auth.auth_checks import cache_key_object
+from litellm.proxy.auth.core import team_header
 from litellm.proxy.auth.host.facts import (
     EndUserParams,
     EndUserRow,
@@ -20,7 +21,7 @@ from litellm.proxy.auth.host.facts import (
     with_project,
     with_team,
 )
-from litellm.proxy.auth.jwt import auth_from_result, jwt_result
+from litellm.proxy.auth.jwt import auth_from_result, db_fallback_team_ids, jwt_result
 from litellm.rust_bridge._rust import (
     RustAuthOutcome,
     RustIdentity,
@@ -81,7 +82,12 @@ def _context_token(context: RustKeyContext) -> UserAPIKeyAuth:
     return with_project(_with_team_grant(with_owner(context.key, context.owner), context.team), context.project)
 
 
-async def project(outcome: RustAuthOutcome, host: PythonAuthHost) -> UserAPIKeyAuth:
+async def project(
+    outcome: RustAuthOutcome,
+    host: PythonAuthHost,
+    *,
+    requested_model: str | None = None,
+) -> UserAPIKeyAuth:
     """The one place an authenticated outcome becomes a UserAPIKeyAuth."""
     match outcome.identity:
         case RustIdentity.UserAuthRoute():
@@ -126,7 +132,20 @@ async def project(outcome: RustAuthOutcome, host: PythonAuthHost) -> UserAPIKeyA
         ):
             return with_project(auto_registered_key(key, claims, end_user_id, user_email, org_id, policy_user), project)
         case RustIdentity.Jwt() as jwt_identity:
-            return auth_from_result(jwt_result(jwt_identity, host.api_key), host.parent_otel_span)
+            base_result: Final = jwt_result(jwt_identity, host.api_key)
+            fallback_team_ids: Final = db_fallback_team_ids(
+                base_result,
+                host.litellm_jwtauth,
+                verified_claims=jwt_identity.claims,
+                team_header_value=team_header(host.http.request.headers) if host.http is not None else None,
+                requested_model=requested_model,
+            )
+            result: Final = (
+                base_result
+                if fallback_team_ids is None
+                else jwt_result(jwt_identity, host.api_key, jwt_db_fallback_team_ids=fallback_team_ids)
+            )
+            return auth_from_result(result, host.parent_otel_span)
         case None:
             raise RuntimeError("rust auth projected an outcome with no identity")
         case unreachable:
