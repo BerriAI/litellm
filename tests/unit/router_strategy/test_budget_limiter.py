@@ -152,7 +152,11 @@ _SERVED: Final = ModelResponse(model="gpt-4o-mini", usage=Usage(prompt_tokens=10
 
 
 def _openai_attempt(
-    limiter: RouterBudgetLimiting, *, stream: bool, call_id: str, request_params: Mapping[str, object] = MappingProxyType({})
+    limiter: RouterBudgetLimiting,
+    *,
+    stream: bool,
+    call_id: str,
+    request_params: Mapping[str, object] = MappingProxyType({}),
 ) -> LitellmLogging:
     logging_obj: Final = LitellmLogging(
         model="gpt-4o-mini",
@@ -856,9 +860,78 @@ async def test_batch_charge_is_shared_across_workers_and_requires_redis_confirma
     await client.aclose()
 
 
+@pytest.mark.asyncio
+async def test_cancelled_router_batch_charge_after_claim_does_not_strand_marker(disable_budget_sync: None):
+    entered_start_lookup: Final = asyncio.Event()
+    gate: Final = asyncio.Event()
+    inner_memory: Final = InMemoryCache()
+
+    class _PausingDualCache(DualCache):
+        async def async_get_cache(self, key: object, **kwargs: object):
+            if str(key).startswith("provider_budget_start_time:"):
+                entered_start_lookup.set()
+                await gate.wait()
+            return await super().async_get_cache(key, **kwargs)
+
+    dual_cache: Final = _PausingDualCache(in_memory_cache=inner_memory)
+    limiter: Final = RouterBudgetLimiting(
+        dual_cache=dual_cache,
+        provider_budget_config={"openai": {"budget_limit": 100, "time_period": "1d"}},
+    )
+    kwargs: Final = _success_kwargs(
+        provider_in_litellm_params=None, provider_in_payload="openai", call_type="aretrieve_batch"
+    )
+    finished: Final = _completed_budget_batch("batch-cancelled")
+
+    first_task: Final = asyncio.create_task(limiter.async_log_success_event(kwargs, finished, None, None))
+    await entered_start_lookup.wait()
+    first_task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await first_task
+
+    assert inner_memory.get_cache("provider_spend:openai:1d") in (None, 0.0)
+
+    gate.set()
+    await limiter.async_log_success_event(kwargs, finished, None, None)
+    await limiter.async_log_success_event(kwargs, finished, None, None)
+
+    assert inner_memory.get_cache("provider_spend:openai:1d") == pytest.approx(0.25)
+
+
+@pytest.mark.asyncio
+async def test_cancelled_router_batch_charge_waiting_for_queue_lock_releases_marker(disable_budget_sync: None):
+    inner_memory: Final = InMemoryCache()
+    dual_cache: Final = DualCache(in_memory_cache=inner_memory)
+    limiter: Final = RouterBudgetLimiting(
+        dual_cache=dual_cache,
+        provider_budget_config={"openai": {"budget_limit": 100, "time_period": "1d"}},
+    )
+    kwargs: Final = _success_kwargs(
+        provider_in_litellm_params=None, provider_in_payload="openai", call_type="aretrieve_batch"
+    )
+    finished: Final = _completed_budget_batch("batch-lock-cancelled")
+
+    await limiter._redis_increment_queue_lock.acquire()
+    task: Final = asyncio.create_task(limiter.async_log_success_event(kwargs, finished, None, None))
+    await asyncio.sleep(0)
+    await asyncio.sleep(0)
+    assert inner_memory.get_cache("provider_spend:openai:1d:batch:batch-lock-cancelled") == 1
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    limiter._redis_increment_queue_lock.release()
+
+    assert inner_memory.get_cache("provider_spend:openai:1d:batch:batch-lock-cancelled") is None
+    await limiter.async_log_success_event(kwargs, finished, None, None)
+    await limiter.async_log_success_event(kwargs, finished, None, None)
+    assert inner_memory.get_cache("provider_spend:openai:1d") == pytest.approx(0.25)
+
+
 _IMAGE_USAGE: Final = {"promptTokenCount": 9, "candidatesTokenCount": 7, "totalTokenCount": 16}
 _SERVED_IMAGE: Final = {
-    "candidates": [{"finishReason": "STOP", "content": {"parts": [{"inlineData": {"mimeType": "image/png", "data": "aW1n"}}]}}],
+    "candidates": [
+        {"finishReason": "STOP", "content": {"parts": [{"inlineData": {"mimeType": "image/png", "data": "aW1n"}}]}}
+    ],
     "usageMetadata": _IMAGE_USAGE,
 }
 _BILLED_REFUSAL: Final = {
@@ -904,7 +977,9 @@ async def _billed_image_request(
     )
     with respx.mock(assert_all_called=False) as upstream:
         for group, answer in zip(_IMAGE_GROUPS, answers, strict=False):
-            upstream.post(url__startswith=f"https://{group}.invalid/").mock(side_effect=partial(_upstream_answer, answer))
+            upstream.post(url__startswith=f"https://{group}.invalid/").mock(
+                side_effect=partial(_upstream_answer, answer)
+            )
         try:
             await router.aimage_generation(**request, litellm_logging_obj=logging_obj)
         except litellm.ContentPolicyViolationError:
@@ -957,7 +1032,9 @@ async def test_billed_image_refusals_count_toward_router_budgets_once_each(disab
 
 
 @pytest.mark.asyncio
-async def test_each_refusal_before_a_served_fallback_counts_once_toward_router_budgets(disable_budget_sync, monkeypatch):
+async def test_each_refusal_before_a_served_fallback_counts_once_toward_router_budgets(
+    disable_budget_sync, monkeypatch
+):
     router, served, limiter = _budgeted_image_router(monkeypatch, deployments=3)
 
     served_alone: Final = await _billed_image_request(router, served, "served", (_SERVED_IMAGE,) * 3)

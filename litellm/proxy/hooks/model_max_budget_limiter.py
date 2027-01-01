@@ -1896,16 +1896,23 @@ class _PROXY_VirtualKeyModelMaxBudgetLimiter(RouterBudgetLimiting):
             budget_duration=budget_duration,
         )
         shares_window: Final = self._shares_windows_in_database(entity_type)
-        if shares_window:
-            await self._join_shared_window(
-                spend_key=spend_key, start_time_key=start_time_key, budget_duration=budget_duration
+        spend_written: bool = False  # rebind-ok: tracks whether spend write finished before cancellation
+        try:
+            if shares_window:
+                await self._join_shared_window(
+                    spend_key=spend_key, start_time_key=start_time_key, budget_duration=budget_duration
+                )
+            await self._increment_spend_for_key(
+                budget_config=resolved.budget_config,
+                spend_key=spend_key,
+                start_time_key=start_time_key,
+                response_cost=response_cost,
             )
-        await self._increment_spend_for_key(
-            budget_config=resolved.budget_config,
-            spend_key=spend_key,
-            start_time_key=start_time_key,
-            response_cost=response_cost,
-        )
+            spend_written = True
+        except BaseException:
+            if job is not None and not spend_written:
+                await self._release_job_charge(spend_key=spend_key, job=job)
+            raise
         if shares_window:
             await self._share_spend(
                 spend_key=spend_key,
