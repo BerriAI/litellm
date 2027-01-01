@@ -8288,6 +8288,14 @@ class TestResponsesInputTokens:
         assert ("assistant", "That is Paris.") in [(message["role"], message["content"]) for message in counted]
         assert TurnFraming(user_turn=19).tokens(counted) == 2 * 19
 
+    def test_a_single_message_object_as_input_is_still_counted(self) -> None:
+        response, counter = self._post_input_tokens(
+            {"model": "perplexity/xai/grok-4.3", "input": {"role": "user", "content": "hi"}}
+        )
+
+        assert response.status_code == 200, response.text
+        assert counter.call_args.kwargs["request"].messages == [{"role": "user", "content": "hi"}]
+
     def test_resent_gemini_web_searches_are_left_out_of_the_counted_messages(self) -> None:
         question: Final = {"role": "user", "content": "Find a fruit tree"}
         follow_up: Final = {"role": "user", "content": "Which one fruits first?"}

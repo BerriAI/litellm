@@ -1914,7 +1914,7 @@ def _responses_input_as_token_count_messages(
     )
 
     transformed: Final = LiteLLMCompletionResponsesConfig.transform_responses_api_input_to_messages(
-        input=input_value if isinstance(input_value, str) else _reasoning_items_as_model_output(input_value),
+        input=_reasoning_items_as_model_output(input_value) if isinstance(input_value, list) else input_value,
         responses_api_request={
             "instructions": request_params.get("instructions"),
             "tools": request_params.get("tools"),
