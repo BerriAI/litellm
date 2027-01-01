@@ -22,12 +22,15 @@ _RAW_PROMPT_PROVIDERS: Final = frozenset(
         "featherless_ai",
         "fireworks_ai",
         "hosted_vllm",
+        "hyperbolic",
+        "llamafile",
         "nebius",
         "publicai",
         "synthetic",
         "tensormesh",
         "text-completion-openai",
         "together_ai",
+        "wandb",
     }
 )
 _ATTEMPT_ONLY_KEYS: Final = ("client", "caching", "timeout", "stream_timeout")
