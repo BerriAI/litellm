@@ -18,19 +18,6 @@ class AzureOpenAIFineTuningAPI(OpenAIFineTuningAPI, BaseAzureLLM):
     AzureOpenAI methods to support fine tuning, inherits from OpenAIFineTuningAPI.
     """
 
-    @staticmethod
-    def _ensure_training_type(create_fine_tuning_job_data: dict[str, object]) -> None:
-        """
-        Azure requires trainingType in extra_body. Default to 1 (supervised) if omitted.
-        """
-        extra_body = create_fine_tuning_job_data.get("extra_body") or {}
-        if not isinstance(extra_body, dict):
-            extra_body = {}
-        if extra_body.get("trainingType") is None:
-            extra_body["trainingType"] = 1
-            create_fine_tuning_job_data["extra_body"] = extra_body
-            verbose_logger.debug("Azure fine-tuning: defaulting trainingType=1 (supervised)")
-
     async def acreate_fine_tuning_job(
         self,
         create_fine_tuning_job_data: dict,
@@ -68,8 +55,6 @@ class AzureOpenAIFineTuningAPI(OpenAIFineTuningAPI, BaseAzureLLM):
         client: OpenAI | AsyncOpenAI | AzureOpenAI | AsyncAzureOpenAI | None = None,
         litellm_params: Mapping[str, object] | None = None,
     ) -> LiteLLMFineTuningJob | Coroutine[object, object, LiteLLMFineTuningJob]:
-        self._ensure_training_type(create_fine_tuning_job_data)
-
         openai_client: Final[OpenAI | AsyncOpenAI | AzureOpenAI | AsyncAzureOpenAI | None] = self.get_openai_client(
             api_key=api_key,
             api_base=api_base,

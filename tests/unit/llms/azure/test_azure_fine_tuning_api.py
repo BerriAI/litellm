@@ -139,12 +139,3 @@ async def test_azure_acancel_fine_tuning_job_request_and_output_match_expected_j
 
     assert response.status == "cancelled"
 
-
-def test_azure_trainingtype_defaults_to_one():
-    handler = AzureOpenAIFineTuningAPI()
-    create_data = {"model": "gpt-4o-mini", "training_file": "file-test"}
-
-    handler._ensure_training_type(create_data)
-
-    assert "extra_body" in create_data
-    assert create_data["extra_body"]["trainingType"] == 1
