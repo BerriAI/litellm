@@ -42,6 +42,7 @@ pytestmark: Final = [pytest.mark.timeout(_CELL_SECONDS), pytest.mark.shares_work
 _PROXY_CONFIG: Final = Path(__file__).resolve().parents[1] / "proxy_config.yaml"
 _NO_CACHE: Final[Mapping[str, JsonValue]] = MappingProxyType({"cache": {"no-cache": True}})
 _USAGE: Final[Mapping[str, JsonValue]] = MappingProxyType({"include_usage": True})
+_SEARCH_TURN_USAGE: Final = {name: iv.FIRST_USAGE[name] + iv.FOLLOWUP_USAGE[name] for name in iv.FOLLOWUP_USAGE}
 _OBFUSCATION: Final[Mapping[str, JsonValue]] = MappingProxyType({"include_obfuscation": True})
 _PARAMETERS: Final[Mapping[str, JsonValue]] = MappingProxyType(
     {"type": "object", "properties": {"query": {"type": "string"}}, "required": ["query"]}
@@ -395,7 +396,7 @@ def _chunk_text(chunk: ChatCompletionChunk) -> str:
 def _assert_sdk_chunks(chunks: Sequence[ChatCompletionChunk], deployment: _Deployment) -> str:
     assert "".join(map(_chunk_text, chunks)) == iv.answer(deployment.name), chunks
     usages: Final = tuple(chunk.usage for chunk in chunks if chunk.usage is not None)
-    assert [usage.total_tokens for usage in usages] == [iv.FOLLOWUP_USAGE["total_tokens"]], chunks
+    assert [usage.total_tokens for usage in usages] == [_SEARCH_TURN_USAGE["total_tokens"]], chunks
     (identity,) = {chunk.id for chunk in chunks}
     return identity
 
@@ -741,7 +742,7 @@ def test_per_request_fallback_from_a_missing_deployment_restreams_with_usage(rig
     good: Final = _deploy(rig, scenario, "search")
     body: Final = _chat_body(missing, extra={**_NO_CACHE, "stream_options": dict(_USAGE), "fallbacks": [good.model]})
     stream: Final = _chat(rig, {**body, "messages": [{"role": "user", "content": "Search the web"}]})
-    identity: Final = _assert_restreamed(stream, iv.answer(good.name), usage=iv.FOLLOWUP_USAGE)
+    identity: Final = _assert_restreamed(stream, iv.answer(good.name), usage=_SEARCH_TURN_USAGE)
     drained: Final = rig.wire.drain()
     _assert_upstream(iv.received(drained, missing.name), model_calls=1, searches=0)
     _assert_upstream(iv.received(drained, good.name), model_calls=2, searches=1)
@@ -751,7 +752,7 @@ def test_per_request_fallback_from_a_missing_deployment_restreams_with_usage(rig
 def test_chat_stream_cache_hit_replays_the_answer_without_calling_azure(rig: _Rig, scenario: Scenario) -> None:
     deployment: Final = _deploy(rig, scenario, "search")
     body: Final = _chat_body(deployment, extra={"stream_options": dict(_USAGE)})
-    first: Final = _assert_restreamed(_chat(rig, body), iv.answer(deployment.name), usage=iv.FOLLOWUP_USAGE)
+    first: Final = _assert_restreamed(_chat(rig, body), iv.answer(deployment.name), usage=_SEARCH_TURN_USAGE)
     _assert_upstream(_upstream(rig, deployment), model_calls=2, searches=1)
     second: Final = _chat(rig, body)
     assert second.status == 200 and second.content == iv.answer(deployment.name), second.text
@@ -881,7 +882,7 @@ def test_failed_follow_up_call_answers_with_the_providers_error_instead_of_the_s
 def test_search_outage_still_restreams_the_follow_up_answer(rig: _Rig, scenario: Scenario) -> None:
     deployment: Final = _deploy(rig, scenario, "search-down")
     stream: Final = _chat(rig, _chat_body(deployment, extra={**_NO_CACHE, "stream_options": dict(_USAGE)}))
-    identity: Final = _assert_restreamed(stream, iv.answer(deployment.name), usage=iv.FOLLOWUP_USAGE)
+    identity: Final = _assert_restreamed(stream, iv.answer(deployment.name), usage=_SEARCH_TURN_USAGE)
     _assert_search_turn(rig, deployment, identity)
 
 
@@ -934,7 +935,7 @@ def test_repeated_identical_streams_each_land_their_own_row(rig: _Rig, scenario:
     deployment: Final = _deploy(rig, scenario, "search")
     body: Final = _chat_body(deployment, extra={**_NO_CACHE, "stream_options": dict(_USAGE)})
     identities: Final = frozenset(
-        _assert_restreamed(_chat(rig, body), iv.answer(deployment.name), usage=iv.FOLLOWUP_USAGE) for _ in range(3)
+        _assert_restreamed(_chat(rig, body), iv.answer(deployment.name), usage=_SEARCH_TURN_USAGE) for _ in range(3)
     )
     assert len(identities) == 3, identities
     _assert_upstream(_upstream(rig, deployment), model_calls=6, searches=3)
@@ -985,13 +986,13 @@ async def test_concurrent_burst_across_chat_and_responses_answers_each_and_lands
     )
     served: Final = await _burst(rig.base_url, rig.gateway.key, requests)
     chat_ids: Final = frozenset(
-        _assert_restreamed(item.stream, iv.answer(chat.name), usage=iv.FOLLOWUP_USAGE) for item in served[:8]
+        _assert_restreamed(item.stream, iv.answer(chat.name), usage=_SEARCH_TURN_USAGE) for item in served[:8]
     )
     response_ids: Final = tuple(
         _assert_responses_restreamed(item.stream, iv.answer(responses.name)) for item in served[8:16]
     )
     outage_ids: Final = frozenset(
-        _assert_restreamed(item.stream, iv.answer(outage.name), usage=iv.FOLLOWUP_USAGE) for item in served[16:]
+        _assert_restreamed(item.stream, iv.answer(outage.name), usage=_SEARCH_TURN_USAGE) for item in served[16:]
     )
     drained: Final = rig.wire.drain()
     _assert_upstream(iv.received(drained, chat.name), model_calls=16, searches=8)
@@ -1014,7 +1015,7 @@ def test_always_include_stream_usage_restreams_usage_on_chat_and_strips_it_from_
             chat: Final = _deploy(owned, opened, "search")
             responses: Final = _deploy(owned, opened, "search")
             stream: Final = _chat(owned, _chat_body(chat))
-            identity: Final = _assert_restreamed(stream, iv.answer(chat.name), usage=iv.FOLLOWUP_USAGE)
+            identity: Final = _assert_restreamed(stream, iv.answer(chat.name), usage=_SEARCH_TURN_USAGE)
             replayed: Final = _assert_responses_restreamed(
                 _responses(owned, _responses_body(responses)), iv.answer(responses.name)
             )
@@ -1099,12 +1100,12 @@ async def test_worker_sigkill_mid_burst_leaves_the_sibling_restreaming_with_usag
             assert held_by[survivor_pid] >= 10, held_by
             assert len(served) == held_by[survivor_pid], (held_by, len(served))
             identities: Final = frozenset(
-                _assert_restreamed(item.stream, iv.answer(_BURST_DEPLOYMENT), usage=iv.FOLLOWUP_USAGE)
+                _assert_restreamed(item.stream, iv.answer(_BURST_DEPLOYMENT), usage=_SEARCH_TURN_USAGE)
                 for item in served
             )
             (follow_up,) = await _burst(owned.base_url, owned.gateway.key, (_chat_request(deployment),))
             recovered: Final = _assert_restreamed(
-                follow_up.stream, iv.answer(_BURST_DEPLOYMENT), usage=iv.FOLLOWUP_USAGE
+                follow_up.stream, iv.answer(_BURST_DEPLOYMENT), usage=_SEARCH_TURN_USAGE
             )
         rows: Final = _spend_rows(_BURST_MODEL, len(identities) + 1)
         landed: Final = tuple(string_value(row["request_id"]) for row in rows if row["status"] == "success")
