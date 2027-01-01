@@ -24,7 +24,7 @@ import {
 } from "@/components/networking";
 import { canDecideSubmission, type McpPageAccess, roleMayApprove } from "./mcpAccess";
 import { MCPServer, MCPSubmissionsSummary } from "@/components/mcp_tools/types";
-import type { generalSettingsItem } from "@/app/(dashboard)/router-settings/_components/general_settings";
+import type { generalSettingsItem } from "@/app/(dashboard)/router-settings/_components/GeneralSettings";
 import { useZodForm } from "@/lib/forms/useZodForm";
 import { ApiError } from "@/lib/http/client";
 import { toast } from "@/lib/toast";

@@ -1,5 +1,5 @@
 import { z } from "zod";
-import type { generalSettingsItem } from "./general_settings";
+import type { generalSettingsItem } from "./GeneralSettings";
 
 export class GeneralSettingsRows {
   // Preserve the raw values and row order through React Hook Form's object cloning and comparison.

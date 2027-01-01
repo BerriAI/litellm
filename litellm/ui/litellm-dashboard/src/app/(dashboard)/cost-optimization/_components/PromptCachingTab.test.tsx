@@ -9,7 +9,7 @@ vi.mock("@/components/networking", () => ({
   getGeneralSettingsCall: (...args: unknown[]) => mockGetGeneralSettingsCall(...args),
 }));
 
-vi.mock("@/app/(dashboard)/router-settings/_components/general_settings", () => ({
+vi.mock("@/app/(dashboard)/router-settings/_components/GeneralSettings", () => ({
   PromptCachingPanel: () => <div data-testid="caching-settings" />,
 }));
 

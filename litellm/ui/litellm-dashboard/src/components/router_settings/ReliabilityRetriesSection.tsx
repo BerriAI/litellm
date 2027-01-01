@@ -1,18 +1,27 @@
 import React from "react";
 import { useTranslation } from "react-i18next";
 import { CONFIG_OWNED_HINT, ConfigOwnedBadge, RouterSettingsSource, isOwnedByConfig } from "./ConfigOwned";
+import { FieldError } from "@/components/ui/field";
 import { Input } from "@/components/ui/input";
+
+const fieldErrorId = (name: string) => `${name}-error`;
 
 interface ReliabilityRetriesSectionProps {
   routerSettings: { [key: string]: any };
   routerFieldsMetadata: { [key: string]: any };
   routerSettingsSource?: RouterSettingsSource;
+  fieldErrors?: Record<string, string | undefined>;
+  onFieldBlur?: (name: string, value: string) => void;
+  onFieldChange?: (name: string, value: string) => void;
 }
 
 const ReliabilityRetriesSection: React.FC<ReliabilityRetriesSectionProps> = ({
   routerSettings,
   routerFieldsMetadata,
   routerSettingsSource = {},
+  fieldErrors,
+  onFieldBlur,
+  onFieldChange,
 }) => {
   const { t } = useTranslation();
   return (
@@ -35,33 +44,42 @@ const ReliabilityRetriesSection: React.FC<ReliabilityRetriesSectionProps> = ({
               param != "model_group_retry_policy" &&
               param != "routing_groups",
           )
-          .map(([param, value]) => (
-            <div key={param} className="space-y-2">
-              <label className="block">
-                <span className="text-xs font-medium text-foreground uppercase tracking-wide">
-                  {routerFieldsMetadata[param]?.ui_field_name || param}
-                </span>
-                {isOwnedByConfig(routerSettingsSource, param) && <ConfigOwnedBadge />}
-                <p className="text-xs text-muted-foreground mt-0.5 mb-2">
-                  {routerFieldsMetadata[param]?.field_description || ""}
-                </p>
-                <Input
-                  name={param}
-                  defaultValue={
-                    value === null || value === undefined || value === "null"
-                      ? ""
-                      : typeof value === "object"
-                        ? JSON.stringify(value, null, 2)
-                        : value?.toString() || ""
-                  }
-                  placeholder="—"
-                  disabled={isOwnedByConfig(routerSettingsSource, param)}
-                  title={isOwnedByConfig(routerSettingsSource, param) ? t(CONFIG_OWNED_HINT) : undefined}
-                  className="font-mono text-sm w-full"
-                />
-              </label>
-            </div>
-          ))}
+          .map(([param, value]) => {
+            const error = fieldErrors?.[param];
+            const errorId = fieldErrorId(param);
+            return (
+              <div key={param} className="space-y-2">
+                <label className="block">
+                  <span className="text-xs font-medium text-foreground uppercase tracking-wide">
+                    {routerFieldsMetadata[param]?.ui_field_name || param}
+                  </span>
+                  {isOwnedByConfig(routerSettingsSource, param) && <ConfigOwnedBadge />}
+                  <p className="text-xs text-muted-foreground mt-0.5 mb-2">
+                    {routerFieldsMetadata[param]?.field_description || ""}
+                  </p>
+                  <Input
+                    name={param}
+                    defaultValue={
+                      value === null || value === undefined || value === "null"
+                        ? ""
+                        : typeof value === "object"
+                          ? JSON.stringify(value, null, 2)
+                          : value?.toString() || ""
+                    }
+                    placeholder="—"
+                    disabled={isOwnedByConfig(routerSettingsSource, param)}
+                    title={isOwnedByConfig(routerSettingsSource, param) ? t(CONFIG_OWNED_HINT) : undefined}
+                    aria-invalid={error ? true : undefined}
+                    aria-describedby={error ? errorId : undefined}
+                    onBlur={(e) => onFieldBlur?.(param, e.target.value)}
+                    onChange={(e) => onFieldChange?.(param, e.target.value)}
+                    className="font-mono text-sm w-full"
+                  />
+                </label>
+                {error ? <FieldError id={errorId} errors={[{ message: error }]} /> : null}
+              </div>
+            );
+          })}
       </div>
     </div>
   );

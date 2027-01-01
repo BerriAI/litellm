@@ -1,18 +1,27 @@
-import { fireEvent, renderWithProviders, screen, within } from "../../../../../tests/test-utils";
+import {
+  fireEvent,
+  renderWithProviders,
+  screen,
+  testQueryClient,
+  waitFor,
+  within,
+} from "../../../../../tests/test-utils";
 import userEvent from "@testing-library/user-event";
 import { beforeEach, describe, expect, it, vi } from "vitest";
-import GeneralSettings from "./general_settings";
-import { deleteConfigFieldSetting, getGeneralSettingsCall, updateConfigFieldSetting } from "@/components/networking";
+import GeneralSettings from "./GeneralSettings";
+import { apiClient } from "@/components/networking";
 
 vi.mock("@/components/networking", () => ({
-  getGeneralSettingsCall: vi.fn(),
-  updateConfigFieldSetting: vi.fn().mockResolvedValue({}),
-  deleteConfigFieldSetting: vi.fn().mockResolvedValue({}),
+  apiClient: {
+    get: vi.fn(),
+    post: vi.fn(),
+  },
 }));
 
 vi.mock("@/components/router_settings", () => ({ default: () => null }));
 vi.mock("@/components/Settings/RouterSettings/Fallbacks/Fallbacks", () => ({ default: () => null }));
 vi.mock("@/components/routing_groups", () => ({ default: () => null }));
+
 // Mirrors the /config/list ordering: the two prompt-caching rows sit between the
 // General-tab rows in the unfiltered response but are filtered out of the General
 // tab's table, so any index-based lookup into the unfiltered array reads the wrong
@@ -73,11 +82,16 @@ const settingsRow = async (fieldName: string) => {
 
 const numericValueIn = (row: HTMLElement) => Number((within(row).getByRole("spinbutton") as HTMLInputElement).value);
 
+const mockGeneralSettingsList = (items: unknown[]) => {
+  vi.mocked(apiClient.get).mockResolvedValue(items);
+};
+
 describe("GeneralSettings General tab", () => {
   beforeEach(() => {
-    vi.mocked(getGeneralSettingsCall).mockResolvedValue([...SETTINGS_FIXTURE.map((s) => ({ ...s }))]);
-    vi.mocked(updateConfigFieldSetting).mockClear();
-    vi.mocked(deleteConfigFieldSetting).mockClear();
+    testQueryClient.clear();
+    vi.clearAllMocks();
+    mockGeneralSettingsList([...SETTINGS_FIXTURE.map((s) => ({ ...s }))]);
+    vi.mocked(apiClient.post).mockResolvedValue({});
   });
 
   it.each([
@@ -89,7 +103,7 @@ describe("GeneralSettings General tab", () => {
     ["mcp_client_id_header", "x-client-id", "X-MCP-Client.ID"],
     ["safeguards_classifier_model", null, "jev"],
   ])("displays, updates and resets the String setting %s", async (fieldName, initialValue, updatedValue) => {
-    vi.mocked(getGeneralSettingsCall).mockResolvedValue([
+    mockGeneralSettingsList([
       ...SETTINGS_FIXTURE,
       {
         field_name: fieldName,
@@ -108,12 +122,28 @@ describe("GeneralSettings General tab", () => {
     fireEvent.change(input, { target: { value: updatedValue } });
     const row = screen.getByRole("row", { name: new RegExp(fieldName) });
     await user.click(within(row).getByRole("button", { name: "Update" }));
-    expect(vi.mocked(updateConfigFieldSetting).mock.calls).toEqual([["token", fieldName, updatedValue]]);
+    await waitFor(() => {
+      expect(apiClient.post).toHaveBeenCalledWith("/config/field/update", {
+        accessToken: "token",
+        body: {
+          field_name: fieldName,
+          field_value: updatedValue,
+          config_type: "general_settings",
+        },
+      });
+    });
     expect(within(row).getByText("In DB")).toBeInTheDocument();
-    const resetIcon = row.querySelectorAll("td")[3].querySelector("svg");
-    expect(resetIcon).not.toBeNull();
-    await user.click(resetIcon as unknown as Element);
-    expect(vi.mocked(deleteConfigFieldSetting).mock.calls).toEqual([["token", fieldName]]);
+    expect(within(row).getByRole("status")).toHaveTextContent(/saved/i);
+    await user.click(within(row).getByRole("button", { name: new RegExp(`reset ${fieldName}`, "i") }));
+    await waitFor(() => {
+      expect(apiClient.post).toHaveBeenCalledWith("/config/field/delete", {
+        accessToken: "token",
+        body: {
+          field_name: fieldName,
+          config_type: "general_settings",
+        },
+      });
+    });
     expect(input).toHaveValue("");
   });
 
@@ -126,7 +156,16 @@ describe("GeneralSettings General tab", () => {
 
     await user.click(within(row).getByRole("button", { name: /update/i }));
 
-    expect(updateConfigFieldSetting).toHaveBeenCalledWith("token", "max_ui_session_budget", 7.5);
+    await waitFor(() => {
+      expect(apiClient.post).toHaveBeenCalledWith("/config/field/update", {
+        accessToken: "token",
+        body: {
+          field_name: "max_ui_session_budget",
+          field_value: 7.5,
+          config_type: "general_settings",
+        },
+      });
+    });
   });
 
   it("reset shows the field's default value instead of an empty input", async () => {
@@ -137,21 +176,70 @@ describe("GeneralSettings General tab", () => {
     const row = await settingsRow("max_ui_session_budget");
     expect(numericValueIn(row)).toBe(7.5);
 
-    const actionCell = row.querySelectorAll("td")[3];
-    const resetIcon = actionCell.querySelector("svg");
-    expect(resetIcon).not.toBeNull();
-    await user.click(resetIcon as unknown as Element);
+    await user.click(within(row).getByRole("button", { name: /reset max_ui_session_budget/i }));
 
-    expect(deleteConfigFieldSetting).toHaveBeenCalledWith("token", "max_ui_session_budget");
+    await waitFor(() => {
+      expect(apiClient.post).toHaveBeenCalledWith("/config/field/delete", {
+        accessToken: "token",
+        body: {
+          field_name: "max_ui_session_budget",
+          config_type: "general_settings",
+        },
+      });
+    });
     expect(numericValueIn(row)).toBe(1);
+  });
+
+  it("locks Update while saving so rapid double-clicks only send one request", async () => {
+    const user = userEvent.setup();
+    let resolvePost!: (value: unknown) => void;
+    vi.mocked(apiClient.post).mockImplementation(
+      () =>
+        new Promise((resolve) => {
+          resolvePost = resolve;
+        }),
+    );
+
+    renderWithProviders(<GeneralSettings accessToken="token" userRole="Admin" userID="user" />);
+    await user.click(screen.getByRole("tab", { name: "General" }));
+    const row = await settingsRow("max_ui_session_budget");
+    const updateButton = within(row).getByRole("button", { name: /update/i });
+
+    await user.click(updateButton);
+    await user.click(updateButton);
+
+    expect(apiClient.post).toHaveBeenCalledTimes(1);
+    expect(updateButton).toBeDisabled();
+    expect(updateButton).toHaveAttribute("aria-busy", "true");
+
+    resolvePost({});
+    expect(await within(row).findByRole("status")).toHaveTextContent(/saved/i);
+  });
+
+  it("shows a FormErrorAlert and preserves user input when update fails", async () => {
+    const user = userEvent.setup();
+    vi.mocked(apiClient.post).mockRejectedValue(new Error("Invalid config field value"));
+
+    renderWithProviders(<GeneralSettings accessToken="token" userRole="Admin" userID="user" />);
+    await user.click(screen.getByRole("tab", { name: "General" }));
+    const row = await settingsRow("max_ui_session_budget");
+    const spinbutton = within(row).getByRole("spinbutton");
+    fireEvent.change(spinbutton, { target: { value: "12.5" } });
+
+    await user.click(within(row).getByRole("button", { name: /update/i }));
+
+    expect(await screen.findByRole("alert")).toHaveTextContent(/invalid config field value/i);
+    expect(within(row).queryByRole("status")).not.toBeInTheDocument();
+    expect(numericValueIn(row)).toBe(12.5);
   });
 });
 
 describe("GeneralSettings Prompt Caching tab", () => {
   beforeEach(() => {
-    vi.mocked(getGeneralSettingsCall).mockResolvedValue([...SETTINGS_FIXTURE.map((s) => ({ ...s }))]);
-    vi.mocked(updateConfigFieldSetting).mockClear();
-    vi.mocked(deleteConfigFieldSetting).mockClear();
+    testQueryClient.clear();
+    vi.clearAllMocks();
+    mockGeneralSettingsList([...SETTINGS_FIXTURE.map((s) => ({ ...s }))]);
+    vi.mocked(apiClient.post).mockResolvedValue({});
   });
 
   it("persists openai_system_messages_first when its switch is turned on", async () => {
@@ -165,8 +253,17 @@ describe("GeneralSettings Prompt Caching tab", () => {
     await user.click(toggle);
 
     expect(toggle).toBeChecked();
-    expect(updateConfigFieldSetting).toHaveBeenCalledWith("token", "openai_system_messages_first", true);
-    expect(deleteConfigFieldSetting).not.toHaveBeenCalled();
+    await waitFor(() => {
+      expect(apiClient.post).toHaveBeenCalledWith("/config/field/update", {
+        accessToken: "token",
+        body: {
+          field_name: "openai_system_messages_first",
+          field_value: true,
+          config_type: "general_settings",
+        },
+      });
+    });
+    expect(await screen.findByRole("status")).toHaveTextContent(/saved/i);
   });
 
   it("keeps the prompt caching rows off the General tab table", async () => {
@@ -183,7 +280,9 @@ describe("GeneralSettings Prompt Caching tab", () => {
 // The five tabs here are proxy-wide settings. Auto-routers moved to Models + Endpoints.
 describe("GeneralSettings tabs", () => {
   beforeEach(() => {
-    vi.mocked(getGeneralSettingsCall).mockResolvedValue([]);
+    testQueryClient.clear();
+    vi.clearAllMocks();
+    mockGeneralSettingsList([]);
   });
 
   it("renders the proxy-wide tabs and no auto-router tab", async () => {
@@ -197,7 +296,9 @@ describe("GeneralSettings tabs", () => {
 });
 
 it("persists a List setting typed as comma-separated text as a trimmed string array", async () => {
-  vi.mocked(getGeneralSettingsCall).mockResolvedValue([
+  testQueryClient.clear();
+  vi.clearAllMocks();
+  mockGeneralSettingsList([
     {
       field_name: "transcribe_media_buckets",
       field_type: "List",
@@ -206,7 +307,7 @@ it("persists a List setting typed as comma-separated text as a trimmed string ar
       stored_in_db: true,
     },
   ]);
-  vi.mocked(updateConfigFieldSetting).mockClear();
+  vi.mocked(apiClient.post).mockResolvedValue({});
   const user = userEvent.setup();
   renderWithProviders(<GeneralSettings accessToken="token" userRole="Admin" userID="user" />);
   await user.click(screen.getByRole("tab", { name: "General" }));
@@ -216,13 +317,22 @@ it("persists a List setting typed as comma-separated text as a trimmed string ar
   await user.click(
     within(screen.getByRole("row", { name: /transcribe_media_buckets/ })).getByRole("button", { name: "Update" }),
   );
-  expect(vi.mocked(updateConfigFieldSetting).mock.calls).toEqual([
-    ["token", "transcribe_media_buckets", ["team-audio", "shared.audio"]],
-  ]);
+  await waitFor(() => {
+    expect(apiClient.post).toHaveBeenCalledWith("/config/field/update", {
+      accessToken: "token",
+      body: {
+        field_name: "transcribe_media_buckets",
+        field_value: ["team-audio", "shared.audio"],
+        config_type: "general_settings",
+      },
+    });
+  });
 });
 
 it("clears a stored List setting when Update is clicked on an emptied input", async () => {
-  vi.mocked(getGeneralSettingsCall).mockResolvedValue([
+  testQueryClient.clear();
+  vi.clearAllMocks();
+  mockGeneralSettingsList([
     {
       field_name: "transcribe_media_buckets",
       field_type: "List",
@@ -231,8 +341,7 @@ it("clears a stored List setting when Update is clicked on an emptied input", as
       stored_in_db: true,
     },
   ]);
-  vi.mocked(updateConfigFieldSetting).mockClear();
-  vi.mocked(deleteConfigFieldSetting).mockClear();
+  vi.mocked(apiClient.post).mockResolvedValue({});
   const user = userEvent.setup();
   renderWithProviders(<GeneralSettings accessToken="token" userRole="Admin" userID="user" />);
   await user.click(screen.getByRole("tab", { name: "General" }));
@@ -241,13 +350,23 @@ it("clears a stored List setting when Update is clicked on an emptied input", as
   await user.click(
     within(screen.getByRole("row", { name: /transcribe_media_buckets/ })).getByRole("button", { name: "Update" }),
   );
-  expect(vi.mocked(deleteConfigFieldSetting).mock.calls).toEqual([["token", "transcribe_media_buckets"]]);
-  expect(updateConfigFieldSetting).not.toHaveBeenCalled();
+  await waitFor(() => {
+    expect(apiClient.post).toHaveBeenCalledWith("/config/field/delete", {
+      accessToken: "token",
+      body: {
+        field_name: "transcribe_media_buckets",
+        config_type: "general_settings",
+      },
+    });
+  });
+  expect(apiClient.post).toHaveBeenCalledTimes(1);
   expect(screen.getByRole("textbox", { name: "transcribe_media_buckets" })).toHaveValue("");
 });
 
 it("should delete only the Default setting and retain explicit false and zero", async () => {
-  vi.mocked(getGeneralSettingsCall).mockResolvedValue([
+  testQueryClient.clear();
+  vi.clearAllMocks();
+  mockGeneralSettingsList([
     {
       field_name: "synthetic_choice",
       field_type: "Select",
@@ -271,8 +390,7 @@ it("should delete only the Default setting and retain explicit false and zero", 
       stored_in_db: true,
     },
   ]);
-  vi.mocked(updateConfigFieldSetting).mockClear();
-  vi.mocked(deleteConfigFieldSetting).mockClear();
+  vi.mocked(apiClient.post).mockResolvedValue({});
   const user = userEvent.setup();
   renderWithProviders(<GeneralSettings accessToken="token" userRole="Admin" userID="user" />);
   await user.click(screen.getByRole("tab", { name: "General" }));
@@ -284,15 +402,38 @@ it("should delete only the Default setting and retain explicit false and zero", 
   await user.click(
     within(screen.getByRole("row", { name: /synthetic_count/ })).getByRole("button", { name: "Update" }),
   );
-  expect(vi.mocked(deleteConfigFieldSetting).mock.calls).toEqual([["token", "synthetic_choice"]]);
-  expect(vi.mocked(updateConfigFieldSetting).mock.calls).toEqual([
-    ["token", "synthetic_flag", false],
-    ["token", "synthetic_count", 0],
-  ]);
+  await waitFor(() => {
+    expect(apiClient.post).toHaveBeenCalledTimes(3);
+  });
+  expect(apiClient.post).toHaveBeenNthCalledWith(1, "/config/field/delete", {
+    accessToken: "token",
+    body: {
+      field_name: "synthetic_choice",
+      config_type: "general_settings",
+    },
+  });
+  expect(apiClient.post).toHaveBeenNthCalledWith(2, "/config/field/update", {
+    accessToken: "token",
+    body: {
+      field_name: "synthetic_flag",
+      field_value: false,
+      config_type: "general_settings",
+    },
+  });
+  expect(apiClient.post).toHaveBeenNthCalledWith(3, "/config/field/update", {
+    accessToken: "token",
+    body: {
+      field_name: "synthetic_count",
+      field_value: 0,
+      config_type: "general_settings",
+    },
+  });
 });
 
 it("keeps a new baggage mapping unsaved until every field the backend requires is filled in", async () => {
-  vi.mocked(getGeneralSettingsCall).mockResolvedValue([
+  testQueryClient.clear();
+  vi.clearAllMocks();
+  mockGeneralSettingsList([
     {
       field_name: "request_tag_mappings",
       field_type: "List",
@@ -302,7 +443,7 @@ it("keeps a new baggage mapping unsaved until every field the backend requires i
       editable: true,
     },
   ]);
-  vi.mocked(updateConfigFieldSetting).mockClear();
+  vi.mocked(apiClient.post).mockResolvedValue({});
   const user = userEvent.setup();
   renderWithProviders(<GeneralSettings accessToken="token" userRole="Admin" userID="user" />);
   await user.click(screen.getByRole("tab", { name: "General" }));
@@ -316,7 +457,14 @@ it("keeps a new baggage mapping unsaved until every field the backend requires i
   expect(update).toBeDisabled();
   fireEvent.change(screen.getByLabelText("Mapping 1 tag"), { target: { value: "app:support" } });
   await user.click(update);
-  expect(vi.mocked(updateConfigFieldSetting).mock.calls).toEqual([
-    ["token", "request_tag_mappings", [{ header: "baggage", key: "service", value: "a", tag: "app:support" }]],
-  ]);
+  await waitFor(() => {
+    expect(apiClient.post).toHaveBeenCalledWith("/config/field/update", {
+      accessToken: "token",
+      body: {
+        field_name: "request_tag_mappings",
+        field_value: [{ header: "baggage", key: "service", value: "a", tag: "app:support" }],
+        config_type: "general_settings",
+      },
+    });
+  });
 });

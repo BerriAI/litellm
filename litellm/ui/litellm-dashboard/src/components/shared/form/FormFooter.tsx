@@ -12,6 +12,7 @@ export interface FormFooterProps {
   submittingLabel?: React.ReactNode;
   submitIcon?: React.ReactNode;
   submitDisabled?: boolean;
+  submitTitle?: string;
   cancelLabel?: React.ReactNode;
   onCancel?: () => void;
   savedMessage?: React.ReactNode;
@@ -25,6 +26,7 @@ export function FormFooter({
   submittingLabel,
   submitIcon,
   submitDisabled,
+  submitTitle,
   cancelLabel,
   onCancel,
   savedMessage,
@@ -45,7 +47,12 @@ export function FormFooter({
           {cancelLabel}
         </Button>
       ) : null}
-      <FormSubmitButton isSubmitting={isSubmitting} submittingLabel={submittingLabel} disabled={submitDisabled}>
+      <FormSubmitButton
+        isSubmitting={isSubmitting}
+        submittingLabel={submittingLabel}
+        disabled={submitDisabled}
+        title={submitTitle}
+      >
         {!isSubmitting ? submitIcon : null}
         {submitLabel}
       </FormSubmitButton>

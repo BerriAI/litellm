@@ -1,8 +1,16 @@
 import { PageContent } from "@/components/shared/Page";
 import { PageHeader, PageHeaderTitle, PageHeaderDescription } from "@/components/shared/PageHeader";
-import React, { useEffect } from "react";
+import React, { useEffect, useRef, useState } from "react";
 import { useController } from "react-hook-form";
 import { useTranslation } from "react-i18next";
+import {
+  useDeleteGeneralSetting,
+  useGeneralSettings,
+  useUpdateGeneralSetting,
+  type GeneralSettingsItem,
+} from "@/app/(dashboard)/hooks/routerSettings/useGeneralSettings";
+import { FormErrorAlert } from "@/components/shared/form/FormErrorAlert";
+import { FormSubmitButton } from "@/components/shared/form/FormSubmitButton";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardTitle } from "@/components/ui/card";
 import { Input } from "@/components/ui/input";
@@ -11,10 +19,11 @@ import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@
 import { Switch } from "@/components/ui/switch";
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
-import { getGeneralSettingsCall, updateConfigFieldSetting, deleteConfigFieldSetting } from "@/components/networking";
 import { Route, Trash2 } from "lucide-react";
 import { StatusBadge } from "@/components/shared/table_cells";
+import { applyServerErrors } from "@/lib/forms/applyServerErrors";
 import { useZodForm } from "@/lib/forms/useZodForm";
+import { extractProxyErrorMessage } from "@/lib/http/client";
 
 import RouterSettings from "@/components/router_settings";
 import Fallbacks from "@/components/Settings/RouterSettings/Fallbacks/Fallbacks";
@@ -28,7 +37,7 @@ const ENABLE_ANTHROPIC_PROMPT_CACHING = "enable_anthropic_prompt_caching";
 const ANTHROPIC_PROMPT_CACHING_TTL = "anthropic_prompt_caching_ttl";
 const OPENAI_SYSTEM_MESSAGES_FIRST = "openai_system_messages_first";
 
-const isOn = (value: unknown) => value === true || value === "true";
+const isOn = (value: GeneralSettingsItem["field_value"]) => value === true || value === "true";
 
 interface GeneralSettingsPageProps {
   accessToken: string | null;
@@ -36,17 +45,11 @@ interface GeneralSettingsPageProps {
   userID: string | null;
 }
 
-export interface generalSettingsItem {
-  field_name: string;
-  field_type: string;
-  field_value: any;
-  field_description: string;
-  stored_in_db: boolean | null;
-  editable?: boolean;
-  field_options?: string[] | null;
-  field_tab?: string | null;
-  field_default_value?: any;
-}
+export type generalSettingsItem = Omit<
+  GeneralSettingsItem,
+  "editable" | "source" | "premium_field" | "field_default_value"
+> &
+  Partial<Pick<GeneralSettingsItem, "editable" | "source" | "premium_field" | "field_default_value">>;
 
 const NUMERIC_INPUT_WIDTH = "w-36";
 
@@ -60,11 +63,29 @@ const toListValue = (raw: string): string[] | null => {
   return items.length === 0 ? null : items;
 };
 
-const fromListValue = (value: unknown): string => (Array.isArray(value) ? value.join(", ") : "");
+const fromListValue = (value: GeneralSettingsItem["field_value"]): string =>
+  Array.isArray(value) ? value.join(", ") : "";
+
+const toStringValue = (value: GeneralSettingsItem["field_value"]): string => {
+  if (typeof value === "string") return value;
+  if (value == null) return "";
+  return String(value);
+};
+
+const SettingStatusBadge: React.FC<{ storedInDb: boolean | null }> = ({ storedInDb }) => {
+  const { t } = useTranslation();
+  if (storedInDb === true) {
+    return <StatusBadge tone="success" label={t("routerSettings.generalSettings.status.inDb")} />;
+  }
+  if (storedInDb === false) {
+    return <StatusBadge tone="neutral" label={t("routerSettings.generalSettings.status.inConfig")} />;
+  }
+  return <StatusBadge tone="neutral" label={t("routerSettings.generalSettings.status.notSet")} />;
+};
 
 const SettingValueEditor: React.FC<{
   setting: generalSettingsItem;
-  onChange: (fieldName: string, newValue: any) => void;
+  onChange: (fieldName: string, newValue: GeneralSettingsItem["field_value"]) => void;
 }> = ({ setting, onChange }) => {
   const { t } = useTranslation();
   if (setting.field_name === "request_tag_mappings") {
@@ -80,7 +101,7 @@ const SettingValueEditor: React.FC<{
     return (
       <Input
         aria-label={setting.field_name}
-        value={setting.field_value ?? ""}
+        value={toStringValue(setting.field_value)}
         onChange={(event) => onChange(setting.field_name, event.target.value)}
       />
     );
@@ -91,7 +112,7 @@ const SettingValueEditor: React.FC<{
         type="number"
         step={1}
         className={NUMERIC_INPUT_WIDTH}
-        value={setting.field_value ?? ""}
+        value={setting.field_value == null ? "" : String(setting.field_value)}
         onChange={(event) => onChange(setting.field_name, toNumericValue(event.target.value))}
       />
     );
@@ -112,7 +133,7 @@ const SettingValueEditor: React.FC<{
         max={1}
         step={0.05}
         className={NUMERIC_INPUT_WIDTH}
-        value={setting.field_value ?? ""}
+        value={setting.field_value == null ? "" : String(setting.field_value)}
         onChange={(event) => onChange(setting.field_name, toNumericValue(event.target.value))}
       />
     );
@@ -125,7 +146,7 @@ const SettingValueEditor: React.FC<{
           type="number"
           min={0.01}
           step={0.25}
-          value={setting.field_value ?? ""}
+          value={setting.field_value == null ? "" : String(setting.field_value)}
           onChange={(event) => onChange(setting.field_name, toNumericValue(event.target.value))}
         />
       </InputGroup>
@@ -144,7 +165,10 @@ const SettingValueEditor: React.FC<{
   }
   if (setting.field_type === "Select") {
     return (
-      <Select value={setting.field_value ?? null} onValueChange={(newValue) => onChange(setting.field_name, newValue)}>
+      <Select
+        value={typeof setting.field_value === "string" ? setting.field_value : null}
+        onValueChange={(newValue) => onChange(setting.field_name, newValue)}
+      >
         <SelectTrigger className="min-w-32">
           <SelectValue placeholder={t("routerSettings.generalSettings.selectDefault")} />
         </SelectTrigger>
@@ -165,43 +189,65 @@ const SettingValueEditor: React.FC<{
 export const PromptCachingPanel: React.FC<{
   accessToken: string;
   settings: generalSettingsItem[];
-  onChange: (fieldName: string, newValue: any) => void;
+  onChange: (fieldName: string, newValue: GeneralSettingsItem["field_value"]) => void;
 }> = ({ accessToken, settings, onChange }) => {
   const { t } = useTranslation();
+  const updateSetting = useUpdateGeneralSetting(accessToken);
+  const deleteSetting = useDeleteGeneralSetting(accessToken);
+  const [errorMessage, setErrorMessage] = useState<string | null>(null);
+  const [saved, setSaved] = useState(false);
+
   const enableSetting = settings.find((s) => s.field_name === ENABLE_ANTHROPIC_PROMPT_CACHING);
   const ttlSetting = settings.find((s) => s.field_name === ANTHROPIC_PROMPT_CACHING_TTL);
   const systemFirstSetting = settings.find((s) => s.field_name === OPENAI_SYSTEM_MESSAGES_FIRST);
 
-  // The rows come from the same registry the General tab reads; if they
-  // are not loaded yet there is nothing to render.
   if (!enableSetting) {
     return null;
   }
 
   const enabled = isOn(enableSetting.field_value);
+  const isSaving = updateSetting.isPending || deleteSetting.isPending;
 
-  // Apply immediately: a toggle and a dropdown are direct controls, so there is
-  // no separate Update button. Clearing the ttl resets it to the provider default.
-  const persist = (fieldName: string, value: any) => {
+  const persist = async (fieldName: string, value: GeneralSettingsItem["field_value"]) => {
+    setErrorMessage(null);
+    setSaved(false);
     onChange(fieldName, value);
-    if (value === "" || value === null || value === undefined) {
-      deleteConfigFieldSetting(accessToken, fieldName);
-    } else {
-      updateConfigFieldSetting(accessToken, fieldName, value);
+    try {
+      if (value === "" || value === null || value === undefined) {
+        await deleteSetting.mutateAsync({ field_name: fieldName });
+      } else {
+        await updateSetting.mutateAsync({ field_name: fieldName, field_value: value });
+      }
+      setSaved(true);
+    } catch (error) {
+      setErrorMessage(extractProxyErrorMessage(error) ?? t("routerSettings.generalSettings.updateFailed"));
     }
   };
 
   return (
     <Card>
       <CardContent>
-        <CardTitle>{t("routerSettings.promptCaching.title")}</CardTitle>
+        <div className="flex items-center justify-between gap-4">
+          <CardTitle>{t("routerSettings.promptCaching.title")}</CardTitle>
+          {saved && !isSaving ? (
+            <span role="status" className="text-sm text-muted-foreground">
+              {t("routerSettings.generalSettings.saved")}
+            </span>
+          ) : null}
+        </div>
+
+        <FormErrorAlert message={errorMessage ?? undefined} className="mt-4" />
 
         <div className="mt-6 flex items-start justify-between gap-8">
           <div className="min-w-0 max-w-2xl">
             <p className="font-medium">{t("routerSettings.promptCaching.anthropicCaching")}</p>
             <p className="mt-1 break-words text-xs text-muted-foreground">{enableSetting.field_description}</p>
           </div>
-          <Switch checked={enabled} onCheckedChange={(checked) => persist(ENABLE_ANTHROPIC_PROMPT_CACHING, checked)} />
+          <Switch
+            disabled={isSaving}
+            checked={enabled}
+            onCheckedChange={(checked) => void persist(ENABLE_ANTHROPIC_PROMPT_CACHING, checked)}
+          />
         </div>
 
         {ttlSetting && (
@@ -213,9 +259,9 @@ export const PromptCachingPanel: React.FC<{
               <p className="mt-1 break-words text-xs text-muted-foreground">{ttlSetting.field_description}</p>
             </div>
             <Select
-              disabled={!enabled}
-              value={ttlSetting.field_value ?? null}
-              onValueChange={(newValue) => persist(ANTHROPIC_PROMPT_CACHING_TTL, newValue)}
+              disabled={!enabled || isSaving}
+              value={typeof ttlSetting.field_value === "string" ? ttlSetting.field_value : null}
+              onValueChange={(newValue) => void persist(ANTHROPIC_PROMPT_CACHING_TTL, newValue)}
             >
               <SelectTrigger className="min-w-40">
                 <SelectValue placeholder={t("routerSettings.promptCaching.ttlDefault")} />
@@ -240,8 +286,9 @@ export const PromptCachingPanel: React.FC<{
             </div>
             <Switch
               aria-label={t("routerSettings.promptCaching.systemMessagesFirst")}
+              disabled={isSaving}
               checked={isOn(systemFirstSetting.field_value)}
-              onCheckedChange={(checked) => persist(OPENAI_SYSTEM_MESSAGES_FIRST, checked)}
+              onCheckedChange={(checked) => void persist(OPENAI_SYSTEM_MESSAGES_FIRST, checked)}
             />
           </div>
         )}
@@ -252,33 +299,73 @@ export const PromptCachingPanel: React.FC<{
 
 const GeneralSettings: React.FC<GeneralSettingsPageProps> = ({ accessToken, userRole, userID }) => {
   const { t } = useTranslation();
-  const { control, getValues, setValue } = useZodForm(generalSettingsSchema, {
+  const form = useZodForm(generalSettingsSchema, {
     defaultValues: { rows: new GeneralSettingsRows([]) },
+    mode: "onTouched",
   });
+  const { control, getValues, setValue, clearErrors } = form;
   const {
     field: {
       value: { items: generalSettings },
     },
   } = useController({ control, name: "rows" });
 
+  const generalSettingsQuery = useGeneralSettings(accessToken);
+  const updateSetting = useUpdateGeneralSetting(accessToken);
+  const deleteSetting = useDeleteGeneralSetting(accessToken);
+
+  const initializedTokenRef = useRef<string | null>(null);
+  const pendingFieldsRef = useRef<Set<string>>(new Set());
+  const [pendingFields, setPendingFields] = useState<Record<string, "update" | "reset" | undefined>>({});
+  const [savedFields, setSavedFields] = useState<Record<string, boolean | undefined>>({});
+
   useEffect(() => {
-    if (!accessToken) {
+    if (!accessToken || !generalSettingsQuery.data) {
       return;
     }
-    getGeneralSettingsCall(accessToken).then((data) => {
-      setValue("rows", new GeneralSettingsRows(data));
-    });
-  }, [accessToken, setValue]);
+    if (initializedTokenRef.current === accessToken) {
+      return;
+    }
+    initializedTokenRef.current = accessToken;
+    setValue("rows", new GeneralSettingsRows(generalSettingsQuery.data));
+  }, [accessToken, generalSettingsQuery.data, setValue]);
 
-  const handleInputChange = (fieldName: string, newValue: unknown) => {
+  const handleInputChange = (fieldName: string, newValue: GeneralSettingsItem["field_value"]) => {
+    clearErrors("root.serverError");
+    setSavedFields((prev) => (prev[fieldName] ? { ...prev, [fieldName]: undefined } : prev));
     setValue(
       "rows",
       mapGeneralSetting(generalSettings, fieldName, (setting) => ({ ...setting, field_value: newValue })),
     );
   };
 
+  const handleResetField = async (fieldName: string) => {
+    if (!accessToken || pendingFieldsRef.current.has(fieldName)) {
+      return;
+    }
+
+    pendingFieldsRef.current.add(fieldName);
+    setPendingFields((prev) => ({ ...prev, [fieldName]: "reset" }));
+    setSavedFields((prev) => ({ ...prev, [fieldName]: undefined }));
+    clearErrors("root.serverError");
+
+    try {
+      const snapshot = generalSettingsSchema.parse(getValues()).rows.items;
+      await deleteSetting.mutateAsync({ field_name: fieldName });
+      setValue("rows", resetGeneralSetting(snapshot, fieldName));
+      setSavedFields((prev) => ({ ...prev, [fieldName]: true }));
+    } catch (error) {
+      applyServerErrors(error, form, {
+        fallbackMessage: t("routerSettings.generalSettings.resetFailed"),
+      });
+    } finally {
+      pendingFieldsRef.current.delete(fieldName);
+      setPendingFields((prev) => ({ ...prev, [fieldName]: undefined }));
+    }
+  };
+
   const handleUpdateField = async (fieldName: string) => {
-    if (!accessToken) {
+    if (!accessToken || pendingFieldsRef.current.has(fieldName)) {
       return;
     }
 
@@ -286,31 +373,31 @@ const GeneralSettings: React.FC<GeneralSettingsPageProps> = ({ accessToken, user
     const action = toGeneralSettingUpdate(snapshot, fieldName);
 
     if (action.kind !== "update") {
-      if (action.kind === "reset") handleResetField(fieldName);
+      if (action.kind === "reset") {
+        await handleResetField(fieldName);
+      }
       return;
     }
+
+    pendingFieldsRef.current.add(fieldName);
+    setPendingFields((prev) => ({ ...prev, [fieldName]: "update" }));
+    setSavedFields((prev) => ({ ...prev, [fieldName]: undefined }));
+    clearErrors("root.serverError");
+
     try {
-      await updateConfigFieldSetting(accessToken, fieldName, action.value);
+      await updateSetting.mutateAsync({ field_name: fieldName, field_value: action.value });
       setValue(
         "rows",
         mapGeneralSetting(snapshot, fieldName, (setting) => ({ ...setting, stored_in_db: true })),
       );
+      setSavedFields((prev) => ({ ...prev, [fieldName]: true }));
     } catch (error) {
-      // do something
-    }
-  };
-
-  const handleResetField = (fieldName: string) => {
-    if (!accessToken) {
-      return;
-    }
-
-    try {
-      const snapshot = generalSettingsSchema.parse(getValues()).rows.items;
-      deleteConfigFieldSetting(accessToken, fieldName);
-      setValue("rows", resetGeneralSetting(snapshot, fieldName));
-    } catch (error) {
-      // do something
+      applyServerErrors(error, form, {
+        fallbackMessage: t("routerSettings.generalSettings.updateFailed"),
+      });
+    } finally {
+      pendingFieldsRef.current.delete(fieldName);
+      setPendingFields((prev) => ({ ...prev, [fieldName]: undefined }));
     }
   };
 
@@ -350,6 +437,7 @@ const GeneralSettings: React.FC<GeneralSettingsPageProps> = ({ accessToken, user
         <TabsContent value="general" keepMounted>
           <Card>
             <CardContent>
+              <FormErrorAlert message={form.formState.errors.root?.serverError?.message} className="mb-4" />
               <Table>
                 <TableHeader>
                   <TableRow>
@@ -362,54 +450,64 @@ const GeneralSettings: React.FC<GeneralSettingsPageProps> = ({ accessToken, user
                 <TableBody>
                   {generalSettings
                     .filter((value) => value.field_type !== "TypedDictionary" && value.field_tab !== PROMPT_CACHING_TAB)
-                    .map((value, index) => (
-                      <TableRow key={index}>
-                        <TableCell className="whitespace-normal">
-                          <p className="break-words">{value.field_name}</p>
-                          <p
-                            style={{
-                              fontSize: "0.65rem",
-                              color: "#808080",
-                              fontStyle: "italic",
-                            }}
-                            className="mt-1 break-words"
-                          >
-                            {value.field_description}
-                          </p>
-                        </TableCell>
-                        <TableCell>
-                          <SettingValueEditor setting={value} onChange={handleInputChange} />
-                        </TableCell>
-                        <TableCell>
-                          {value.stored_in_db == true ? (
-                            <StatusBadge tone="success" label={t("routerSettings.generalSettings.status.inDb")} />
-                          ) : value.stored_in_db == false ? (
-                            <StatusBadge tone="neutral" label={t("routerSettings.generalSettings.status.inConfig")} />
-                          ) : (
-                            <StatusBadge tone="neutral" label={t("routerSettings.generalSettings.status.notSet")} />
-                          )}
-                        </TableCell>
-                        <TableCell>
-                          <Button
-                            disabled={
-                              value.field_name === "request_tag_mappings" &&
-                              (value.editable === false || !requestTagMappingsAreValid(value.field_value))
-                            }
-                            onClick={() => handleUpdateField(value.field_name)}
-                          >
-                            {t("routerSettings.generalSettings.update")}
-                          </Button>
-                          {value.field_name === "request_tag_mappings" && value.editable === false ? null : (
-                            <span
-                              onClick={() => handleResetField(value.field_name)}
-                              className="inline-flex shrink-0 cursor-pointer items-center justify-center px-1.5 py-1.5 text-destructive"
-                            >
-                              <Trash2 className="h-5 w-5 shrink-0" />
-                            </span>
-                          )}
-                        </TableCell>
-                      </TableRow>
-                    ))}
+                    .map((value) => {
+                      const pendingAction = pendingFields[value.field_name];
+                      const isRowPending = Boolean(pendingAction);
+                      const isSaved = Boolean(savedFields[value.field_name]) && !isRowPending;
+                      const isInvalidBaggageMapping =
+                        value.field_name === "request_tag_mappings" &&
+                        (value.editable === false || !requestTagMappingsAreValid(value.field_value));
+                      const isUpdateDisabled = isRowPending || isInvalidBaggageMapping;
+
+                      return (
+                        <TableRow key={value.field_name}>
+                          <TableCell className="whitespace-normal">
+                            <p className="break-words">{value.field_name}</p>
+                            <p className="mt-1 break-words text-xs italic text-muted-foreground">
+                              {value.field_description}
+                            </p>
+                          </TableCell>
+                          <TableCell>
+                            <SettingValueEditor setting={value} onChange={handleInputChange} />
+                          </TableCell>
+                          <TableCell>
+                            <SettingStatusBadge storedInDb={value.stored_in_db} />
+                          </TableCell>
+                          <TableCell>
+                            <div className="flex items-center gap-2">
+                              <FormSubmitButton
+                                type="button"
+                                isSubmitting={pendingAction === "update"}
+                                disabled={isUpdateDisabled}
+                                onClick={() => void handleUpdateField(value.field_name)}
+                              >
+                                {t("routerSettings.generalSettings.update")}
+                              </FormSubmitButton>
+                              {value.field_name === "request_tag_mappings" && value.editable === false ? null : (
+                                <Button
+                                  type="button"
+                                  variant="ghost"
+                                  size="icon-sm"
+                                  aria-label={t("routerSettings.generalSettings.resetField", {
+                                    field: value.field_name,
+                                  })}
+                                  disabled={isRowPending}
+                                  onClick={() => void handleResetField(value.field_name)}
+                                  className="text-destructive"
+                                >
+                                  <Trash2 className="h-4 w-4 shrink-0" />
+                                </Button>
+                              )}
+                              {isSaved ? (
+                                <span role="status" className="text-xs text-muted-foreground">
+                                  {t("routerSettings.generalSettings.saved")}
+                                </span>
+                              ) : null}
+                            </div>
+                          </TableCell>
+                        </TableRow>
+                      );
+                    })}
                 </TableBody>
               </Table>
             </CardContent>

@@ -7,8 +7,33 @@ interface RoutingStrategyArgs {
 }
 
 const numberKeys = new Set(["allowed_fails", "cooldown_time", "num_retries", "timeout", "retry_after"]);
+const latencyNumberKeys = new Set(["ttl", "lowest_latency_buffer"]);
 const jsonKeys = new Set(["model_group_alias"]);
 const tabOwnedKeys = new Set(["retry_policy", "model_group_retry_policy", "routing_groups"]);
+
+export type RouterSettingInputError = "invalidNumber" | "invalidJson";
+
+export function validateRouterSettingInput(key: string, raw: string | undefined): RouterSettingInputError | null {
+  if (raw === undefined) return null;
+  const v = raw.trim();
+  if (v === "" || v.toLowerCase() === "null") return null;
+
+  if (numberKeys.has(key) || latencyNumberKeys.has(key)) {
+    const n = Number(v);
+    return Number.isFinite(n) ? null : "invalidNumber";
+  }
+
+  if (jsonKeys.has(key)) {
+    try {
+      JSON.parse(v);
+      return null;
+    } catch {
+      return "invalidJson";
+    }
+  }
+
+  return null;
+}
 
 const parseInputValue = (key: string, raw: string | undefined, fallback: unknown) => {
   if (raw === undefined) return fallback;
