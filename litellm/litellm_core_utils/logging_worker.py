@@ -139,7 +139,12 @@ class LoggingWorker:
     def _create_callback_task(self, task: LoggingTask) -> asyncio.Task[object]:
         context: Final = task["context"].copy()
         context.run(_CALLBACK_DEADLINE.set, asyncio.get_running_loop().time() + self.timeout)
-        return context.run(asyncio.create_task, _run_callback(task["coroutine"]))
+        callback: Final = _run_callback(task["coroutine"])
+        try:
+            return context.run(asyncio.create_task, callback)
+        except BaseException:
+            callback.close()
+            raise
 
     def _discard_if_unstarted(self, task: LoggingTask) -> None:
         if inspect.getcoroutinestate(task["coroutine"]) == inspect.CORO_CREATED:
@@ -229,15 +234,16 @@ class LoggingWorker:
         """Runs the logging task and handles cleanup. Releases semaphore when done."""
         try:
             if self._queue is not None:
-                # Run the coroutine in its original context
-                callback_task: Final = self._create_callback_task(task)
                 try:
-                    await asyncio.wait_for(callback_task, timeout=self.timeout)
-                except asyncio.TimeoutError as e:
-                    if callback_task.cancelled():
-                        self._record_callback_timeout(task["coroutine"])
-                    else:
-                        verbose_logger.exception("LoggingWorker error: %s", e)
+                    # Run the coroutine in its original context
+                    callback_task: Final = self._create_callback_task(task)
+                    try:
+                        await asyncio.wait_for(callback_task, timeout=self.timeout)
+                    except asyncio.TimeoutError as e:
+                        if callback_task.cancelled():
+                            self._record_callback_timeout(task["coroutine"])
+                        else:
+                            verbose_logger.exception("LoggingWorker error: %s", e)
                 except Exception as e:
                     verbose_logger.exception("LoggingWorker error: %s", e)
                 finally:
@@ -317,6 +323,17 @@ class LoggingWorker:
         Add a coroutine to the logging queue.
         Hot path: never blocks, aggressively clears queue if full.
         """
+        item: Final[object] = coroutine
+        if not inspect.iscoroutine(item):
+            verbose_logger.error(
+                "LoggingWorker: refused a logging callback that is not a coroutine: %s",
+                type(item).__qualname__,
+                stack_info=True,
+            )
+            if on_discard is not None:
+                on_discard()
+            return
+
         # Capture the current context when enqueueing
         task: Final = LoggingTask(coroutine=coroutine, context=contextvars.copy_context(), on_discard=on_discard)
         if self._queue is None:
