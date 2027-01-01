@@ -13,9 +13,7 @@ from litellm.litellm_core_utils.core_helpers import as_object_list, without
 from litellm.router_rust.invoke.endpoints import EndpointCore, Plan
 from litellm.router_rust.invoke.shaping import as_dict
 
-_RAW_PROMPT_PROVIDERS: Final = frozenset(
-    {"azure_text", "text-completion-openai", "text-completion-codestral", "text-completion-inception"}
-)
+_RAW_PROMPT_PROVIDERS: Final = frozenset({"text-completion-openai", "text-completion-inception"})
 _ATTEMPT_ONLY_KEYS: Final = ("client", "caching", "timeout", "stream_timeout")
 
 
@@ -47,6 +45,7 @@ def request_into_the_group(
         **{key: value for key, value in timeouts.items() if value is not None},
         "model": group,
         "num_retries": 0,
+        "disable_fallbacks": True,
     }
 
 

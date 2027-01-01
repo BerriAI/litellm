@@ -819,6 +819,12 @@ async def test_an_agent_pair_times_out_by_the_caller_then_the_agent_then_the_ser
     assert (host.calls[0].model, host.calls[0].kwargs["timeout"]) == ("openai/d1", expected)
 
 
+def test_a_sync_agent_call_keeps_its_total_timeout_in_the_served_group(make_core: MakeCore, host: EndpointHost):
+    core: Final = make_core(model_list=[*_agent_pair(), deployment("g", "d1", timeout=30)])
+    core.completion(model="pair", messages=MESSAGES, total_timeout=1)
+    assert (host.calls[0].model, host.calls[0].kwargs["timeout"]) == ("openai/d1", 1.0)
+
+
 async def test_agents_that_name_an_agent_group_reach_the_group_at_the_end(make_core: MakeCore, host: EndpointHost):
     core: Final = make_core(
         model_list=[

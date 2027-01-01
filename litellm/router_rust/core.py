@@ -3335,7 +3335,7 @@ class RustCore(
     ) -> object:
         # The sync routed calls pick with `picks_reserve(True)` inside `owning_picks`.
         with (
-            under_total_deadline(None),
+            under_total_deadline(current_total_deadline() if agent_groups else None),
             (
                 sync_total_timeout_keyword(request, self._resolved.default_litellm_params, self._host.monotonic)
                 if plan.endpoint in _TOTAL_TIMEOUT_SYNC_ENDPOINTS
@@ -5741,6 +5741,7 @@ class _Driver:
             generic=self._plan.kind in _GENERIC_API_KINDS,
             caller_key_origin=self._caller_key_origin,
             total_deadline=current_total_deadline(),
+            behind_an_agent=bool(self._agent_groups),
         )
 
     def _is_create_that_may_already_exist(self, error: BaseException) -> bool:
@@ -6346,7 +6347,6 @@ class _Driver:
         return (core._call_sync if self._sync else core._drive)(  # pyright: ignore[reportPrivateUsage]  # see above
             self._plan,
             request_into_the_group(group, kwargs, request, deployment),
-            {"disable_fallbacks": True},
             prepared_already=True,
             agent_groups=visited,
         )
