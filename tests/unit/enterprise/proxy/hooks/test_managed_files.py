@@ -8323,12 +8323,17 @@ async def test_image_edit_naming_64_distinct_files_is_not_rejected_for_size() ->
 
 _STORED_PDF: Final = b"%PDF-1.4 stored by the proxy, never uploaded to a provider"
 _STORED_PDF_DATA_URI: Final = "data:application/pdf;base64," + base64.b64encode(_STORED_PDF).decode()
+_STORED_PNG: Final = base64.b64decode(
+    "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg=="
+)
+_STORED_PNG_DATA_URI: Final = "data:image/png;base64," + base64.b64encode(_STORED_PNG).decode()
 _CHAT_API_BASE: Final = "https://llm.example.test/v1"
 
 
 class _InMemoryBlobStorage:
     def __init__(self) -> None:
         self.objects: dict[str, bytes] = {}
+        self.downloads: list[str] = []
 
     async def upload_file(
         self,
@@ -8343,6 +8348,7 @@ class _InMemoryBlobStorage:
         return url
 
     async def download_file(self, storage_url: str) -> bytes:
+        self.downloads.append(storage_url)
         return self.objects[storage_url]
 
 
@@ -8478,19 +8484,20 @@ async def test_responses_api_sends_a_target_storage_file_inline() -> None:
         patch("litellm.proxy.openai_files_endpoints.storage_backend_service.get_storage_backend", return_value=storage),
         patch("litellm_enterprise.proxy.hooks.managed_files.get_storage_backend", return_value=storage),
     ):
-        uploaded: Final = await StorageBackendFileService.upload_file_to_storage_backend(
-            file_data={
-                "filename": "report.pdf",
-                "content": _STORED_PDF,
-                "content_type": "application/pdf",
-                "headers": {},
-            },
-            target_storage="azure_storage",
-            target_model_names=["gpt-4.1"],
-            purpose="user_data",
-            proxy_logging_obj=MagicMock(get_proxy_hook=MagicMock(return_value=hook)),
-            user_api_key_dict=user,
-        )
+        report, chart = [
+            await StorageBackendFileService.upload_file_to_storage_backend(
+                file_data={"filename": filename, "content": content, "content_type": content_type, "headers": {}},
+                target_storage="azure_storage",
+                target_model_names=["gpt-4.1"],
+                purpose="user_data",
+                proxy_logging_obj=MagicMock(get_proxy_hook=MagicMock(return_value=hook)),
+                user_api_key_dict=user,
+            )
+            for filename, content, content_type in (
+                ("report.pdf", _STORED_PDF, "application/pdf"),
+                ("chart.png", _STORED_PNG, "image/png"),
+            )
+        ]
         data: Final = await hook.async_pre_call_hook(
             user_api_key_dict=user,
             cache=DualCache(),
@@ -8501,8 +8508,9 @@ async def test_responses_api_sends_a_target_storage_file_inline() -> None:
                         "role": "user",
                         "content": [
                             {"type": "input_text", "text": "Summarise the attached report."},
-                            {"type": "input_file", "file_id": uploaded.id},
-                            {"type": "input_image", "file_id": uploaded.id, "detail": "low"},
+                            {"type": "input_file", "file_id": report.id},
+                            {"type": "input_image", "file_id": chart.id, "detail": "low"},
+                            {"type": "input_file", "file_id": report.id},
                         ],
                     }
                 ],
@@ -8521,7 +8529,9 @@ async def test_responses_api_sends_a_target_storage_file_inline() -> None:
 
     sent_parts: Final = json.loads(responses_route.calls[0].request.content)["input"][0]["content"]
     assert sent_parts[1] == {"type": "input_file", "file_data": _STORED_PDF_DATA_URI, "filename": "report.pdf"}
-    assert sent_parts[2] == {"type": "input_image", "image_url": _STORED_PDF_DATA_URI, "detail": "low"}
+    assert sent_parts[2] == {"type": "input_image", "image_url": _STORED_PNG_DATA_URI, "detail": "low"}
+    assert sent_parts[3] == sent_parts[1]
+    assert storage.downloads == list(storage.objects), "each stored file is downloaded once per request"
 
 
 @pytest.mark.asyncio

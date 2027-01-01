@@ -2448,7 +2448,9 @@ class _PROXY_LiteLLMManagedFiles(CustomLogger, BaseFileEndpoints):
                     responses_file_ids, user_api_key_dict, include_gemini_files_api_uris=True
                 )
 
-                stored_files: Final = await self._stored_files(responses_file_ids, user_api_key_dict.parent_otel_span)
+                stored_files: Final = await self._stored_files(
+                    list(dict.fromkeys(responses_file_ids)), user_api_key_dict.parent_otel_span
+                )
                 input_items: Final = as_object_list(cast(object, input_data))
                 if stored_files and input_items is not None:
                     data["input"] = [_inlined_responses_item(item, stored_files) for item in input_items]
