@@ -5977,9 +5977,7 @@ def matched_policies(
     verbose_proxy_logger.debug("Policy engine: matched policies via attachments: %s", matching_policy_names)
 
     # Combine attachment-based policies with dynamic request body policies
-    request_body_policies_list: Final = (
-        tuple(request_body_policies) if request_body_policies and isinstance(request_body_policies, list) else ()
-    )
+    request_body_policies_list: Final = () if isinstance(request_body_policies, str) else tuple(request_body_policies)
     all_policy_names: Final = tuple(dict.fromkeys((*matching_policy_names, *request_body_policies_list)))
     if request_body_policies_list:
         verbose_proxy_logger.debug("Policy engine: added dynamic policies from request body: %s", request_body_policies)
@@ -6125,6 +6123,63 @@ def policy_match_context(
     )
 
 
+REQUESTED_POLICIES_METADATA_KEY: Final = "requested_policies"
+
+
+@dataclass(frozen=True, slots=True)
+class RequestBodyPolicies:
+    names: tuple[str, ...]
+    policies_override: Mapping[str, "Policy"] | None
+
+
+def request_body_policies(raw: object) -> RequestBodyPolicies:
+    """The policies a request names in its body, by name or by a ``policy_<uuid>`` version id, with the registry
+    overlaid by the pinned versions whenever the request pins any."""
+    from litellm.proxy.policy_engine.policy_registry import get_policy_registry
+
+    registry: Final = get_policy_registry()
+    items: Final = _policy_items(raw)
+    version_ids: Final = tuple(
+        policy_id for policy_id in map(_extract_policy_id, filter(_is_policy_version_id, items)) if policy_id
+    )
+    fetched: Final = tuple(
+        found for found in (registry.get_policy_by_id_for_request(policy_id=pid) for pid in version_ids) if found
+    )
+    return RequestBodyPolicies(
+        names=(*(item for item in items if not _is_policy_version_id(item)), *(name for name, _ in fetched)),
+        policies_override=MappingProxyType({**registry.get_all_policies(), **dict(fetched)}) if version_ids else None,
+    )
+
+
+_POLICY_ENTRIES: Final = TypeAdapter(list[object])
+
+
+def _mutable_metadata(value: object) -> dict[str, object] | None:
+    return value if isinstance(value, dict) else None
+
+
+def _policy_items(raw: object) -> tuple[str, ...]:
+    if raw is None:
+        return ()
+    try:
+        entries: Final = _POLICY_ENTRIES.validate_python(raw)
+    except PydanticValidationError:
+        return ()
+    return tuple(entry for entry in entries if isinstance(entry, str))
+
+
+def _record_requested_policies(data: Mapping[str, object], metadata_variable_name: str, raw: object) -> None:
+    """Keeps the request's own ``policies`` in its metadata, replacing any the caller put there, since they leave the
+    body before the guardrails run and a guardrail that moves the request to another model has to match them on it."""
+    metadata: Final = _mutable_metadata(data.get(metadata_variable_name))
+    if metadata is None:
+        return
+    _ = metadata.pop(REQUESTED_POLICIES_METADATA_KEY, None)
+    items: Final = _policy_items(raw)
+    if items:
+        metadata[REQUESTED_POLICIES_METADATA_KEY] = items
+
+
 async def add_guardrails_from_policy_engine(
     data: dict[str, object],  # mutable-ok: pops the request's policies and records the resolved guardrails in place
     metadata_variable_name: str,
@@ -6156,6 +6211,7 @@ async def add_guardrails_from_policy_engine(
 
     # Extract dynamic policies from request body (if present)
     request_body_policies_raw: Final = data.pop("policies", None)
+    _record_requested_policies(data, metadata_variable_name, request_body_policies_raw)
 
     registry: Final = get_policy_registry()
     verbose_proxy_logger.debug(
@@ -6177,42 +6233,17 @@ async def add_guardrails_from_policy_engine(
         context.tags,
     )
 
-    # Separate policy names from policy version IDs (policy_<uuid>)
-    request_body_names: Final[list[str]] = []
-    request_body_version_ids: Final[list[str]] = []
-    if request_body_policies_raw and isinstance(request_body_policies_raw, list):
-        for item in request_body_policies_raw:
-            if not isinstance(item, str):
-                continue
-            if _is_policy_version_id(item):
-                policy_id = _extract_policy_id(item)
-                if policy_id:
-                    request_body_version_ids.append(policy_id)
-            else:
-                request_body_names.append(item)
-
-    # Resolve policy versions by ID from in-memory cache (populated by sync job; no DB in hot path)
-    merged_policies: Final[dict[str, Policy]] = dict(registry.get_all_policies())
-    fetched_policy_names: Final[list[str]] = []
-    for policy_id in request_body_version_ids:
-        result = registry.get_policy_by_id_for_request(policy_id=policy_id)
-        if result is not None:
-            pname, policy = result
-            merged_policies[pname] = policy
-            fetched_policy_names.append(pname)
-            verbose_proxy_logger.debug("Policy engine: loaded version by ID policy_%s -> %s", policy_id, pname)
-        else:
-            verbose_proxy_logger.debug("Policy engine: policy version %s not found in cache, skipping", policy_id)
-
-    # Build request body list: names + policy names from fetched versions
-    request_body_policies: Final = request_body_names + fetched_policy_names
+    body_policies: Final = request_body_policies(request_body_policies_raw)
+    merged_policies: Final = (
+        dict(body_policies.policies_override) if body_policies.policies_override is not None else None
+    )
 
     # Match and track policies (with merged_policies when we have version overrides)
     applied_policy_names, _ = _match_and_track_policies(
         data,
         context,
-        request_body_policies,
-        policies_override=merged_policies if request_body_version_ids else None,
+        body_policies.names,
+        policies_override=merged_policies,
         directly_enabled_guardrails=directly_enabled_guardrails,
     )
 
@@ -6223,7 +6254,7 @@ async def add_guardrails_from_policy_engine(
         metadata_variable_name,
         context,
         policy_names=applied_policy_names if applied_policy_names else None,
-        policies=merged_policies if request_body_version_ids else None,
+        policies=merged_policies,
     )
 
 

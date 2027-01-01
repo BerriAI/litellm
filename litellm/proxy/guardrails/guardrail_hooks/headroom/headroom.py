@@ -95,6 +95,7 @@ if TYPE_CHECKING:
     from litellm import Router
     from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLoggingObj
     from litellm.llms.base_llm.anthropic_messages.transformation import BaseAnthropicMessagesConfig
+    from litellm.proxy.litellm_pre_call_utils import RequestBodyPolicies
     from litellm.types.guardrails import LitellmParams
     from litellm.types.proxy.guardrails.guardrail_hooks.base import GuardrailConfigModel
     from litellm.types.proxy.policy_engine import PolicyMatchContext
@@ -640,14 +641,26 @@ def _without_proxy_owned_keys(metadata: object) -> object:
 
 def _model_adds_policies(request_data: Mapping[str, object], model: str, auth: UserAPIKeyAuth) -> bool:
     from litellm.litellm_core_utils.core_helpers import get_metadata_variable_name_from_kwargs
-    from litellm.proxy.litellm_pre_call_utils import policy_match_context
+    from litellm.proxy.litellm_pre_call_utils import (
+        REQUESTED_POLICIES_METADATA_KEY,
+        RequestBodyPolicies,
+        policy_match_context,
+        request_body_policies,
+    )
     from litellm.proxy.policy_engine.policy_registry import get_policy_registry
 
     if not get_policy_registry().is_initialized():
         return False
-    requested: Final = policy_match_context(request_data, get_metadata_variable_name_from_kwargs(request_data), auth)
+    metadata_name: Final = get_metadata_variable_name_from_kwargs(request_data)
+    requested: Final = policy_match_context(request_data, metadata_name, auth)
     returned: Final = requested.model_copy(update={"model": model})
-    named: Final = _metadata_policy_names(auth)
+    in_body: Final = request_body_policies(
+        (as_str_mapping(request_data.get(metadata_name)) or {}).get(REQUESTED_POLICIES_METADATA_KEY)
+    )
+    named: Final = RequestBodyPolicies(
+        names=tuple(dict.fromkeys((*_metadata_policy_names(auth), *in_body.names))),
+        policies_override=in_body.policies_override,
+    )
     return not _policy_controls(returned, named) <= _policy_controls(requested, named)
 
 
@@ -674,15 +687,20 @@ def _str_items(value: object) -> tuple[str, ...]:
     return tuple(item for item in value if isinstance(item, str)) if _is_object_list(value) else ()
 
 
-def _policy_controls(context: PolicyMatchContext, named: Sequence[str]) -> frozenset[tuple[str, str]]:
+def _policy_controls(context: PolicyMatchContext, named: RequestBodyPolicies) -> frozenset[tuple[str, str]]:
     """The policies a request matches, by attachment or by name, with the guardrails and pipelines they resolve to,
     since one policy matched on two models can add a guardrail on only one of them."""
     from litellm.proxy.litellm_pre_call_utils import matched_policies
     from litellm.proxy.policy_engine.policy_resolver import PolicyResolver
 
-    names: Final = list(matched_policies(context, list(named))[0])
-    guardrails: Final = PolicyResolver.resolve_guardrails_for_context(context=context, policy_names=names)
-    pipelines: Final = PolicyResolver.resolve_pipelines_for_context(context=context, policy_names=names)
+    override: Final = dict(named.policies_override) if named.policies_override is not None else None
+    names: Final = list(matched_policies(context, named.names, named.policies_override)[0])
+    guardrails: Final = PolicyResolver.resolve_guardrails_for_context(
+        context=context, policies=override, policy_names=names
+    )
+    pipelines: Final = PolicyResolver.resolve_pipelines_for_context(
+        context=context, policies=override, policy_names=names
+    )
     return frozenset(
         (
             *(("policy", name) for name in names),

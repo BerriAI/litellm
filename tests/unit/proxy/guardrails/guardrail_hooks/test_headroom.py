@@ -4866,6 +4866,89 @@ async def test_gateway_turn_keeps_the_model_when_a_policy_on_the_callers_metadat
     assert data["model"] == sent_model
 
 
+_PINNED_MASKING_VERSION: Final = "00000000-0000-4000-8000-000000000001"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    (
+        "body_policies",
+        "caller_metadata",
+        "current_masked_models",
+        "pinned_masked_models",
+        "attached_models",
+        "sent_model",
+    ),
+    [
+        pytest.param(["masking"], {}, "gpt-5-mini", None, [], "gpt-5", id="body_policy_masks_only_on_it"),
+        pytest.param(["masking"], {}, ["gpt-5", "gpt-5-mini"], None, [], "gpt-5-mini", id="body_policy_masks_on_both"),
+        pytest.param(
+            [f"policy_{_PINNED_MASKING_VERSION}"],
+            {},
+            ["gpt-5", "gpt-5-mini"],
+            "gpt-5-mini",
+            [],
+            "gpt-5",
+            id="pinned_body_policy_version_masks_only_on_it",
+        ),
+        pytest.param(
+            None,
+            {"requested_policies": ["masking"]},
+            None,
+            None,
+            ["gpt-5-mini"],
+            "gpt-5",
+            id="policies_the_caller_put_in_metadata_are_not_trusted",
+        ),
+    ],
+)
+async def test_gateway_turn_keeps_the_model_when_a_policy_in_the_request_body_adds_a_guardrail_on_the_returned_one(
+    monkeypatch: pytest.MonkeyPatch,
+    body_policies: list[str] | None,
+    caller_metadata: dict[str, list[str]],
+    current_masked_models: str | list[str] | None,
+    pinned_masked_models: str | None,
+    attached_models: list[str],
+    sent_model: str,
+) -> None:
+    from litellm.proxy.litellm_pre_call_utils import add_guardrails_from_policy_engine
+    from litellm.proxy.policy_engine.attachment_registry import get_attachment_registry
+    from litellm.proxy.policy_engine.policy_registry import get_policy_registry
+    from litellm.types.proxy.policy_engine import Policy, PolicyAttachment, PolicyCondition, PolicyGuardrails
+
+    def masking(models: str | list[str] | None) -> Policy:
+        return Policy(guardrails=PolicyGuardrails(add=["pii-mask"]), condition=PolicyCondition(model=models))
+
+    policies: Final = get_policy_registry()
+    attachments: Final = get_attachment_registry()
+    monkeypatch.setattr(policies, "_policies", {"masking": masking(current_masked_models)})
+    monkeypatch.setattr(
+        policies,
+        "_policies_by_id",
+        {_PINNED_MASKING_VERSION: ("masking", masking(pinned_masked_models))} if pinned_masked_models else {},
+    )
+    monkeypatch.setattr(policies, "_initialized", True)
+    monkeypatch.setattr(
+        attachments,
+        "_attachments",
+        [PolicyAttachment(policy="masking", models=attached_models)] if attached_models else [],
+    )
+    monkeypatch.setattr(attachments, "_initialized", True)
+    auth: Final = UserAPIKeyAuth(api_key="hashed-key", models=["gpt-5", "gpt-5-mini"])
+    data: Final = {
+        **_routed_request(["gpt-5", "gpt-5-mini"]),
+        "metadata": {"user_api_key_auth": auth, **caller_metadata},
+        **({"policies": body_policies} if body_policies is not None else {}),
+    }
+    await add_guardrails_from_policy_engine(data=data, metadata_variable_name="metadata", user_api_key_dict=auth)
+
+    await _gateway_turn_on_proxy(
+        monkeypatch, data, {"model": "gpt-5-mini"}, gateway_turn_request_fields=frozenset({"model"})
+    )
+
+    assert data["model"] == sent_model
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     ("model_rpm_limit", "sent_model"),
