@@ -194,10 +194,9 @@ impl MessagesDialect for AnthropicMessagesConfig {
     }
 
     fn request_headers(&self, headers: Headers, request: &MessagesRequest) -> Headers {
-        merge_beta_headers(
-            headers,
-            provider_feature_betas(request, BetaProvider::Anthropic),
-        )
+        let betas =
+            provider_feature_betas(request, &existing_betas(&headers), BetaProvider::Anthropic);
+        merge_beta_headers(headers, betas)
     }
 
     /// Python's transform strips the thinking and system fields the final header does not
@@ -543,17 +542,22 @@ pub(crate) fn update_headers_with_safeguards_beta(
     request: &MessagesRequest,
     provider: BetaProvider,
 ) -> Headers {
+    let host_betas = mapped_host_betas(&request.params, &existing_betas(&headers));
     merge_beta_headers(
         headers,
-        feature_betas(request).union(on_provider(mapped_host_betas(&request.params), provider)),
+        feature_betas(request).union(on_provider(host_betas, provider)),
     )
 }
 
 /// The betas a request needs on a host with a column in the beta map, filtered and renamed
 /// through that column.
-pub(crate) fn provider_feature_betas(request: &MessagesRequest, provider: BetaProvider) -> BetaSet {
+pub(crate) fn provider_feature_betas(
+    request: &MessagesRequest,
+    sent: &BetaSet,
+    provider: BetaProvider,
+) -> BetaSet {
     on_provider(
-        feature_betas(request).union(mapped_host_betas(&request.params)),
+        feature_betas(request).union(mapped_host_betas(&request.params, sent)),
         provider,
     )
 }
@@ -581,9 +585,10 @@ pub(crate) fn without_unserved_resumption(
     }
 }
 
-fn mapped_host_betas(params: &MessagesOptionalParams) -> BetaSet {
+fn mapped_host_betas(params: &MessagesOptionalParams, sent: &BetaSet) -> BetaSet {
     [
-        carries_safeguards(params).then_some(AnthropicBeta::DangerousToolUse20260903),
+        (carries_safeguards(params) && !sent.iter().any(AnthropicBeta::is_dangerous_tool_use))
+            .then_some(AnthropicBeta::DangerousToolUse20260903),
         carries_resumption(params).then_some(AnthropicBeta::Resumption20261008),
     ]
     .into_iter()
@@ -2395,7 +2400,7 @@ mod tests {
             feature_betas(&request)
         );
         assert_eq!(
-            provider_feature_betas(&request, BetaProvider::Anthropic),
+            provider_feature_betas(&request, &BetaSet::default(), BetaProvider::Anthropic),
             feature_betas(&request)
         );
     }
@@ -2413,8 +2418,38 @@ mod tests {
         #[case] expected: &[&str],
     ) {
         assert_eq!(
-            provider_feature_betas(&request(json!({"safeguards": safeguards})), provider),
+            provider_feature_betas(
+                &request(json!({"safeguards": safeguards})),
+                &BetaSet::default(),
+                provider
+            ),
             betas(expected)
+        );
+    }
+
+    #[rstest]
+    #[case::default_only(&["dangerous-tool-use-2026-09-03"])]
+    #[case::newer_only(&["dangerous-tool-use-2099-01-01"])]
+    #[case::newer_with_another_beta(&["context-1m-2025-08-07", "dangerous-tool-use-2099-01-01"])]
+    #[case::default_and_newer(&["dangerous-tool-use-2026-09-03", "dangerous-tool-use-2099-01-01"])]
+    fn safeguards_add_no_dangerous_tool_use_beta_when_the_caller_sent_one(
+        #[values(
+            BetaProvider::Anthropic,
+            BetaProvider::AzureAi,
+            BetaProvider::Bedrock,
+            BetaProvider::BedrockMantle,
+            BetaProvider::VertexAi
+        )]
+        provider: BetaProvider,
+        #[case] sent: &[&str],
+    ) {
+        assert_eq!(
+            provider_feature_betas(
+                &request(json!({"safeguards": [{"type": "dangerous_tool_use"}]})),
+                &betas(sent),
+                provider
+            ),
+            BetaSet::default()
         );
     }
 
@@ -2430,7 +2465,7 @@ mod tests {
         #[case] expected: &[&str],
     ) {
         assert_eq!(
-            provider_feature_betas(&request(fields), provider),
+            provider_feature_betas(&request(fields), &BetaSet::default(), provider),
             betas(expected)
         );
     }
@@ -2481,7 +2516,7 @@ mod tests {
             ],
         });
         assert_eq!(
-            provider_feature_betas(&request(fields), provider),
+            provider_feature_betas(&request(fields), &BetaSet::default(), provider),
             betas(expected)
         );
     }
@@ -2540,6 +2575,26 @@ mod tests {
         &[("anthropic-beta", "claude-code-20250219,interleaved-thinking-2025-05-14")],
         json!({"safeguards": [{"type": "dangerous_tool_use"}]}),
         &[("anthropic-beta", "claude-code-20250219,dangerous-tool-use-2026-09-03,interleaved-thinking-2025-05-14")],
+    )]
+    #[case::safeguards_forward_a_newer_dangerous_tool_use_beta_alone(
+        &[("anthropic-beta", "dangerous-tool-use-2099-01-01")],
+        json!({"safeguards": [{"type": "dangerous_tool_use"}]}),
+        &[("anthropic-beta", "dangerous-tool-use-2099-01-01")],
+    )]
+    #[case::safeguards_forward_a_newer_dangerous_tool_use_beta_beside_other_betas(
+        &[("anthropic-beta", "dangerous-tool-use-2099-01-01,context-1m-2025-08-07")],
+        json!({"safeguards": [{"type": "dangerous_tool_use"}]}),
+        &[("anthropic-beta", "context-1m-2025-08-07,dangerous-tool-use-2099-01-01")],
+    )]
+    #[case::safeguards_forward_both_dangerous_tool_use_betas_the_caller_sent(
+        &[("anthropic-beta", "dangerous-tool-use-2099-01-01,dangerous-tool-use-2026-09-03")],
+        json!({"safeguards": [{"type": "dangerous_tool_use"}]}),
+        &[("anthropic-beta", "dangerous-tool-use-2026-09-03,dangerous-tool-use-2099-01-01")],
+    )]
+    #[case::null_safeguards_forward_a_newer_dangerous_tool_use_beta(
+        &[("anthropic-beta", "dangerous-tool-use-2099-01-01")],
+        json!({"safeguards": null}),
+        &[("anthropic-beta", "dangerous-tool-use-2099-01-01")],
     )]
     fn request_headers_merge_the_feature_betas(
         #[case] input: &[(&str, &str)],

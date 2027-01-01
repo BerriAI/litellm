@@ -9,6 +9,8 @@ use std::{
 
 use strum::VariantArray;
 
+const DANGEROUS_TOOL_USE_PREFIX: &str = "dangerous-tool-use-";
+
 /// A provider column of `litellm/anthropic_beta_headers_config.json`: which betas a host accepts
 /// and under which name.
 #[derive(
@@ -296,6 +298,10 @@ impl AnthropicBeta {
         self.as_ref()
     }
 
+    pub fn is_dangerous_tool_use(&self) -> bool {
+        self.as_str().starts_with(DANGEROUS_TOOL_USE_PREFIX)
+    }
+
     pub fn on(&self, provider: BetaProvider) -> Option<Self> {
         let resolved = match self {
             Self::Other(raw) => raw.parse().unwrap(),
@@ -421,6 +427,9 @@ impl AnthropicBeta {
                 BetaProvider::Databricks,
             ],
             Self::StructuredOutputs20251113 => &[BetaProvider::Bedrock],
+            Self::Other(_) if self.is_dangerous_tool_use() => {
+                Self::DangerousToolUse20260903.rejected_by()
+            }
             Self::Other(_) => BetaProvider::VARIANTS,
         }
     }
@@ -738,6 +747,43 @@ mod tests {
             AnthropicBeta::Other("example-beta-2099-01-01".into()).on(provider),
             None
         );
+    }
+
+    #[rstest]
+    #[case::anthropic(BetaProvider::Anthropic, true)]
+    #[case::azure_ai(BetaProvider::AzureAi, true)]
+    #[case::bedrock_converse(BetaProvider::BedrockConverse, false)]
+    #[case::bedrock(BetaProvider::Bedrock, true)]
+    #[case::bedrock_mantle(BetaProvider::BedrockMantle, true)]
+    #[case::vertex_ai(BetaProvider::VertexAi, true)]
+    #[case::databricks(BetaProvider::Databricks, true)]
+    fn a_newer_dangerous_tool_use_beta_follows_the_default_cell_unchanged(
+        #[case] provider: BetaProvider,
+        #[case] forwarded: bool,
+    ) {
+        let newer = AnthropicBeta::Other("dangerous-tool-use-2099-01-01".into());
+        assert_eq!(
+            newer.on(provider).map(|beta| beta.to_string()),
+            forwarded.then(|| "dangerous-tool-use-2099-01-01".to_string())
+        );
+        assert_eq!(
+            AnthropicBeta::DangerousToolUse20260903
+                .on(provider)
+                .is_some(),
+            forwarded
+        );
+    }
+
+    #[rstest]
+    #[case::default(AnthropicBeta::DangerousToolUse20260903, true)]
+    #[case::newer(AnthropicBeta::Other("dangerous-tool-use-2099-01-01".into()), true)]
+    #[case::unrelated(AnthropicBeta::Context1m20250807, false)]
+    #[case::prefix_without_dash(AnthropicBeta::Other("dangerous-tool-use".into()), false)]
+    fn dangerous_tool_use_family_is_the_prefix(
+        #[case] beta: AnthropicBeta,
+        #[case] expected: bool,
+    ) {
+        assert_eq!(beta.is_dangerous_tool_use(), expected);
     }
 
     #[test]

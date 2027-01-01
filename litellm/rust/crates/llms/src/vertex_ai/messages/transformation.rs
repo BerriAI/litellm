@@ -182,8 +182,8 @@ impl MessagesDialect for VertexAiMessagesConfig {
     /// `update_headers_with_filtered_beta` over the `vertex_ai` row.
     fn request_headers(&self, headers: Headers, request: &MessagesRequest) -> Headers {
         let headers = without_headers(headers, &[VERSION_HEADER]);
-        BetaPolicy::Filter(BetaProvider::VertexAi)
-            .apply(merge_beta_headers(headers, vertex_feature_betas(request)))
+        let betas = vertex_feature_betas(request, &existing_betas(&headers));
+        BetaPolicy::Filter(BetaProvider::VertexAi).apply(merge_beta_headers(headers, betas))
     }
 
     /// Python's transform strips the thinking and system fields the final, filtered header does
@@ -432,9 +432,9 @@ fn has_web_search_tool(tools: Option<&[Recognized<MessagesTool>]>) -> bool {
 /// Python's Vertex `validate_anthropic_messages_environment` beta set: the shared feature
 /// betas under Vertex's policy, less structured outputs, which Python never derives for Vertex,
 /// plus the web search beta Vertex needs spelled out.
-fn vertex_feature_betas(request: &MessagesRequest) -> BetaSet {
+fn vertex_feature_betas(request: &MessagesRequest, sent: &BetaSet) -> BetaSet {
     let params = &request.params;
-    provider_feature_betas(request, BetaProvider::VertexAi)
+    provider_feature_betas(request, sent, BetaProvider::VertexAi)
         .into_iter()
         .filter(|beta| *beta != AnthropicBeta::StructuredOutputs20251113)
         .chain(
@@ -1527,6 +1527,7 @@ mod tests {
     #[case::structured_outputs_kept("structured-outputs-2025-11-13", &["structured-outputs-2025-11-13"])]
     #[case::unsupported_dropped("files-api-2025-04-14,mcp-client-2025-11-20", &[])]
     #[case::unknown_dropped("not-a-beta-2099-01-01", &[])]
+    #[case::newer_dangerous_tool_use_kept("dangerous-tool-use-2099-01-01", &["dangerous-tool-use-2099-01-01"])]
     #[case::mixed(
         " files-api-2025-04-14 , context-1m-2025-08-07,unknown ",
         &["context-1m-2025-08-07"]
@@ -1536,6 +1537,29 @@ mod tests {
         #[case] expected: &[&str],
     ) {
         assert_eq!(betas(&[("anthropic-beta", sent)], json!({})), expected);
+    }
+
+    #[rstest]
+    #[case::newer_only("dangerous-tool-use-2099-01-01", &["dangerous-tool-use-2099-01-01"])]
+    #[case::newer_with_another_beta(
+        "dangerous-tool-use-2099-01-01,context-1m-2025-08-07",
+        &["context-1m-2025-08-07", "dangerous-tool-use-2099-01-01"]
+    )]
+    #[case::default_and_newer(
+        "dangerous-tool-use-2099-01-01,dangerous-tool-use-2026-09-03",
+        &["dangerous-tool-use-2026-09-03", "dangerous-tool-use-2099-01-01"]
+    )]
+    fn safeguards_forward_the_dangerous_tool_use_betas_the_caller_sent(
+        #[case] sent: &str,
+        #[case] expected: &[&str],
+    ) {
+        assert_eq!(
+            betas(
+                &[("anthropic-beta", sent)],
+                json!({"safeguards": [{"type": "dangerous_tool_use"}]})
+            ),
+            expected
+        );
     }
 
     #[rstest]

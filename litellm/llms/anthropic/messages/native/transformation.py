@@ -18,6 +18,7 @@ from litellm.anthropic_beta_headers_manager import (
     get_unsupported_headers,
     has_beta_headers_config,
     is_beta_header_supported_by_bundled_config,
+    is_dangerous_tool_use_beta,
 )
 from litellm.exceptions import AuthenticationError, UnsupportedParamsError
 from litellm.litellm_core_utils.core_helpers import as_str_mapping, drops_unsupported_params, keyword_arguments
@@ -1147,9 +1148,13 @@ class AnthropicMessagesConfig(BaseAnthropicMessagesConfig):
         if optional_params.get("speed") == "fast":
             beta_values.add(ANTHROPIC_BETA_HEADER_VALUES.FAST_MODE_2026_02_01.value)
 
-        if optional_params.get("safeguards") is not None and is_beta_header_supported_by_bundled_config(
-            ANTHROPIC_BETA_HEADER_VALUES.DANGEROUS_TOOL_USE_2026_09_03.value,
-            beta_map_provider or custom_llm_provider,
+        if (
+            optional_params.get("safeguards") is not None
+            and not any(is_dangerous_tool_use_beta(beta) for beta in beta_values)
+            and is_beta_header_supported_by_bundled_config(
+                ANTHROPIC_BETA_HEADER_VALUES.DANGEROUS_TOOL_USE_2026_09_03.value,
+                beta_map_provider or custom_llm_provider,
+            )
         ):
             beta_values.add(ANTHROPIC_BETA_HEADER_VALUES.DANGEROUS_TOOL_USE_2026_09_03.value)
 
@@ -1181,10 +1186,12 @@ class AnthropicMessagesConfig(BaseAnthropicMessagesConfig):
             else ()
         )
         all_beta_values: Final = beta_values.union(thinking_betas, tool_change_betas)
-        dangerous_tool_use: Final = ANTHROPIC_BETA_HEADER_VALUES.DANGEROUS_TOOL_USE_2026_09_03.value
+        dangerous_tool_use_betas: Final = frozenset(
+            beta for beta in all_beta_values if is_dangerous_tool_use_beta(beta)
+        )
         forwarded_beta_values: Final = (  # pyright: ignore[reportUnknownVariableType]  # derived from the bare beta set
-            all_beta_values - {dangerous_tool_use}
-            if dangerous_tool_use in all_beta_values
+            all_beta_values - dangerous_tool_use_betas
+            if dangerous_tool_use_betas
             and self.drops_safeguards(
                 optional_params.get("safeguards"),  # pyright: ignore[reportUnknownArgumentType]  # the optional params arrive as a bare dict
                 drop_params,

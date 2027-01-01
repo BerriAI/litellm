@@ -24,6 +24,7 @@ from pydantic import JsonValue, TypeAdapter
 pytestmark: Final = pytest.mark.shares_worker_state
 
 BETA: Final = "dangerous-tool-use-2026-09-03"
+NEWER_BETA: Final = "dangerous-tool-use-2099-01-01"
 SAFEGUARDS: Final[list[JsonValue]] = [
     {"type": "dangerous_tool_use", "classifier_context": {"v": 1, "permission_mode": "auto"}}
 ]
@@ -38,6 +39,9 @@ _CLAUDE_CODE_BETAS: Final = (
 _CLIENT_BETAS: Final = ",".join(_CLAUDE_CODE_BETAS)
 _CLIENT_BETAS_WITH_DANGEROUS: Final = ",".join((*_CLAUDE_CODE_BETAS, BETA))
 _MERGED_BETAS: Final = ",".join(sorted((*_CLAUDE_CODE_BETAS, BETA)))
+_CLIENT_BETAS_WITH_NEWER: Final = ",".join((*_CLAUDE_CODE_BETAS, NEWER_BETA))
+_MERGED_BETAS_WITH_NEWER: Final = ",".join(sorted((*_CLAUDE_CODE_BETAS, NEWER_BETA)))
+_CONTEXT_1M_BETA: Final = "context-1m-2025-08-07"
 _FOUNDRY_MODEL: Final = "azure_ai/claude-sonnet-4-6"
 _FOUNDRY_BETA_COLUMN: Final = object_value(
     object_value(json.loads(Path("litellm/anthropic_beta_headers_config.json").read_text()))["azure_ai"]
@@ -286,6 +290,18 @@ _ANTHROPIC_SHAPES: Final = MappingProxyType(
         "D4_empty_safeguards": _ShapeCase([], [], None, BETA),
         "D5_null_safeguards": _ShapeCase(None, OMITTED, None, None),
         "D6_missing_safeguards": _ShapeCase(OMITTED, OMITTED, None, None),
+        "D25_safeguards_with_a_newer_dangerous_tool_use_header": _ShapeCase(
+            SAFEGUARDS, SAFEGUARDS, NEWER_BETA, NEWER_BETA
+        ),
+        "D26_safeguards_with_a_newer_dangerous_tool_use_header_beside_another_beta": _ShapeCase(
+            SAFEGUARDS, SAFEGUARDS, f"{NEWER_BETA},{_CONTEXT_1M_BETA}", f"{_CONTEXT_1M_BETA},{NEWER_BETA}"
+        ),
+        "D27_safeguards_with_both_dangerous_tool_use_headers": _ShapeCase(
+            SAFEGUARDS, SAFEGUARDS, f"{NEWER_BETA},{BETA}", f"{BETA},{NEWER_BETA}"
+        ),
+        "D28_null_safeguards_with_a_newer_dangerous_tool_use_header": _ShapeCase(
+            None, OMITTED, NEWER_BETA, NEWER_BETA
+        ),
     }
 )
 
@@ -305,6 +321,15 @@ _FOUNDRY_SHAPES: Final = MappingProxyType(
         "D12_null_safeguards": _ShapeCase(None, OMITTED, None, None),
         "D13_missing_safeguards_with_claude_code_header_lacking_the_beta": _ShapeCase(
             OMITTED, OMITTED, _CLIENT_BETAS, _foundry_betas(*_CLAUDE_CODE_BETAS)
+        ),
+        "D29_streamed_safeguards_with_a_newer_dangerous_tool_use_header": _ShapeCase(
+            SAFEGUARDS, SAFEGUARDS, NEWER_BETA, NEWER_BETA, stream=True
+        ),
+        "D30_safeguards_with_a_newer_dangerous_tool_use_header_beside_claude_code_header": _ShapeCase(
+            SAFEGUARDS, SAFEGUARDS, _CLIENT_BETAS_WITH_NEWER, _MERGED_BETAS_WITH_NEWER
+        ),
+        "D31_missing_safeguards_with_a_newer_dangerous_tool_use_header": _ShapeCase(
+            OMITTED, OMITTED, NEWER_BETA, NEWER_BETA
         ),
     }
 )
@@ -618,6 +643,69 @@ _PROVIDERS: Final = MappingProxyType(
             keys=frozenset({"anthropic_beta", "anthropic_version", "max_tokens", "messages"}),
             body_beta=[BETA],
         ),
+        "D32_bedrock_claude_platform_with_a_newer_dangerous_tool_use_header": _ProviderCase(
+            parameters={
+                "model": f"bedrock/claude_platform/{ANTHROPIC_MODEL}",
+                "api_key": "synthetic-platform-key",
+                "workspace_id": "ws-synthetic",
+                "aws_region_name": "us-east-1",
+            },
+            client_beta=_CLIENT_BETAS_WITH_NEWER,
+            auth=("x-api-key", "synthetic-platform-key"),
+            expected_beta=_MERGED_BETAS_WITH_NEWER,
+            extra_headers={"anthropic-workspace-id": "ws-synthetic"},
+        ),
+        "D33_bedrock_invoke_with_a_newer_dangerous_tool_use_header": _ProviderCase(
+            parameters={
+                "model": "bedrock/anthropic.claude-sonnet-4-5-20250929-v1:0",
+                "api_key": "synthetic-bedrock-bearer",
+                "aws_region_name": "us-east-1",
+            },
+            client_beta=f"{NEWER_BETA},{_CONTEXT_1M_BETA}",
+            target="/model/anthropic.claude-sonnet-4-5-20250929-v1:0/invoke",
+            auth=("authorization", "Bearer synthetic-bedrock-bearer"),
+            expected_beta=_CONTEXT_1M_BETA,
+            keys=frozenset({"anthropic_beta", "anthropic_version", "max_tokens", "messages"}),
+            body_beta=[_CONTEXT_1M_BETA, NEWER_BETA],
+        ),
+        "D35_bedrock_invoke_with_only_a_newer_dangerous_tool_use_header": _ProviderCase(
+            parameters={
+                "model": "bedrock/anthropic.claude-sonnet-4-5-20250929-v1:0",
+                "api_key": "synthetic-bedrock-bearer",
+                "aws_region_name": "us-east-1",
+            },
+            client_beta=NEWER_BETA,
+            target="/model/anthropic.claude-sonnet-4-5-20250929-v1:0/invoke",
+            auth=("authorization", "Bearer synthetic-bedrock-bearer"),
+            expected_beta=None,
+            keys=frozenset({"anthropic_beta", "anthropic_version", "max_tokens", "messages"}),
+            body_beta=[NEWER_BETA],
+        ),
+        "D36_bedrock_invoke_with_the_default_dangerous_tool_use_header_beside_another_beta": _ProviderCase(
+            parameters={
+                "model": "bedrock/anthropic.claude-sonnet-4-5-20250929-v1:0",
+                "api_key": "synthetic-bedrock-bearer",
+                "aws_region_name": "us-east-1",
+            },
+            client_beta=f"{BETA},{_CONTEXT_1M_BETA}",
+            target="/model/anthropic.claude-sonnet-4-5-20250929-v1:0/invoke",
+            auth=("authorization", "Bearer synthetic-bedrock-bearer"),
+            expected_beta=f"{_CONTEXT_1M_BETA},{BETA}",
+            keys=frozenset({"anthropic_beta", "anthropic_version", "max_tokens", "messages"}),
+            body_beta=[_CONTEXT_1M_BETA, BETA],
+        ),
+        "D34_bedrock_mantle_with_a_newer_dangerous_tool_use_header": _ProviderCase(
+            parameters={
+                "model": "bedrock_mantle/anthropic.claude-sonnet-5-v1:0",
+                "api_key": "synthetic-mantle-bearer",
+                "aws_region_name": "us-east-1",
+            },
+            client_beta=NEWER_BETA,
+            target="/anthropic/v1/messages",
+            auth=("authorization", "Bearer synthetic-mantle-bearer"),
+            expected_beta=NEWER_BETA,
+            keys=frozenset({"max_tokens", "messages", "model"}),
+        ),
         "D24_bedrock_mantle": _ProviderCase(
             parameters={
                 "model": "bedrock_mantle/anthropic.claude-sonnet-5-v1:0",
@@ -803,6 +891,25 @@ def test_chat_completions_forward_safeguards_verbatim_without_deriving_the_beta(
             keys=frozenset({"max_tokens", "messages", "model"}),
         )
         _spend_row(completion.id)
+
+
+def test_chat_completions_keep_an_unlisted_dangerous_tool_use_beta_from_the_provider(gateway: Gateway) -> None:
+    marker: Final = uuid.uuid4().hex
+    with wire_server(anthropic_peer) as wire, gateway.scenario() as scenario:
+        model: Final = scenario.model(model=f"anthropic/{ANTHROPIC_MODEL}", api_base=wire.url, api_key=ANTHROPIC_KEY)
+        client: Final = openai.OpenAI(
+            base_url=str(gateway.client.base_url).rstrip("/") + "/v1", api_key=gateway.key, max_retries=0
+        )
+        completion: Final = client.chat.completions.create(
+            model=model,
+            messages=[{"role": "user", "content": f"Question marker-{marker}"}],
+            extra_body=_SDK_EXTRA,
+            extra_headers={"anthropic-beta": f"{NEWER_BETA},{BETA},{_CONTEXT_1M_BETA}"},
+        )
+        assert completion.choices[0].message.content == f"answer marker-{marker}", completion
+        observed: Final = _only(wire)
+        assert sorted((observed.beta or "").split(",")) == [_CONTEXT_1M_BETA, BETA], observed.beta
+        assert observed.body.get("safeguards") == SAFEGUARDS, observed.keys
 
 
 async def test_responses_stream_forwards_safeguards_verbatim_without_deriving_the_beta(gateway: Gateway) -> None:

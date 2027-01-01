@@ -363,6 +363,67 @@ def test_unjudged_routes_forward_safeguards_and_the_beta_as_sent(
     assert _derived_beta_header(config)["anthropic-beta"] == DANGEROUS_TOOL_USE_BETA
 
 
+NEWER_DANGEROUS_TOOL_USE_BETA: Final = "dangerous-tool-use-2099-01-01"
+
+
+@pytest.mark.parametrize("beta_map_provider", ["anthropic", "azure_ai", "bedrock", "bedrock_mantle", "vertex_ai"])
+@pytest.mark.parametrize(
+    ("client_beta", "forwarded_beta"),
+    (
+        pytest.param(None, DANGEROUS_TOOL_USE_BETA, id="none_sent"),
+        pytest.param(DANGEROUS_TOOL_USE_BETA, DANGEROUS_TOOL_USE_BETA, id="default_sent"),
+        pytest.param(NEWER_DANGEROUS_TOOL_USE_BETA, NEWER_DANGEROUS_TOOL_USE_BETA, id="newer_sent"),
+        pytest.param(
+            f"{NEWER_DANGEROUS_TOOL_USE_BETA},context-1m-2025-08-07",
+            f"context-1m-2025-08-07,{NEWER_DANGEROUS_TOOL_USE_BETA}",
+            id="newer_sent_beside_another_beta",
+        ),
+        pytest.param(
+            f"{NEWER_DANGEROUS_TOOL_USE_BETA},{DANGEROUS_TOOL_USE_BETA}",
+            f"{DANGEROUS_TOOL_USE_BETA},{NEWER_DANGEROUS_TOOL_USE_BETA}",
+            id="both_sent",
+        ),
+    ),
+)
+def test_safeguards_add_the_default_dangerous_tool_use_beta_only_when_the_caller_sent_none(
+    beta_map_provider: str, client_beta: str | None, forwarded_beta: str, local_beta_headers_config: None
+) -> None:
+    headers: Final = AnthropicMessagesConfig()._update_headers_with_anthropic_beta(
+        headers={} if client_beta is None else {"anthropic-beta": client_beta},
+        optional_params={"safeguards": list(AUTO_MODE_SAFEGUARDS)},
+        messages=[],
+        beta_map_provider=beta_map_provider,
+    )
+
+    assert headers["anthropic-beta"] == forwarded_beta
+
+
+@pytest.mark.parametrize(
+    ("drop_params", "forwarded_beta"),
+    (
+        pytest.param(True, "context-1m-2025-08-07", id="safeguards_dropped_under_drop_params"),
+        pytest.param(
+            False,
+            f"context-1m-2025-08-07,{DANGEROUS_TOOL_USE_BETA},{NEWER_DANGEROUS_TOOL_USE_BETA}",
+            id="safeguards_forwarded_as_sent",
+        ),
+    ),
+)
+def test_dropping_safeguards_drops_every_dangerous_tool_use_beta(
+    drop_params: bool, forwarded_beta: str, local_beta_headers_config: None
+) -> None:
+    headers: Final = _BetaMapRejectsTheClassifierConfig()._update_headers_with_anthropic_beta(
+        headers={
+            "anthropic-beta": f"{NEWER_DANGEROUS_TOOL_USE_BETA},context-1m-2025-08-07,{DANGEROUS_TOOL_USE_BETA}"
+        },
+        optional_params={"safeguards": list(AUTO_MODE_SAFEGUARDS)},
+        messages=[],
+        drop_params=drop_params,
+    )
+
+    assert headers["anthropic-beta"] == forwarded_beta
+
+
 _CLASSIFIER_SETTINGS: Final = {"safeguards_classifier_model": "classifier"}
 
 
