@@ -5017,9 +5017,10 @@ class LiteLLMCompletionResponsesConfig:
                             id=mint_reasoning_item_id(),
                             status=LiteLLMCompletionResponsesConfig.responses_status_for_choice(choice),
                             role="assistant",
+                            summary=[],
                             content=[
                                 OutputText(
-                                    type="output_text",
+                                    type="reasoning_text",
                                     text=text,
                                     annotations=[],
                                 )
