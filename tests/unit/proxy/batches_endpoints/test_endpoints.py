@@ -185,6 +185,7 @@ class Harness:
     creds_resolver: MagicMock
     upstream: respx.MockRouter
     upstream_files_route: respx.Route
+    caller_router_settings: AsyncMock
 
     @property
     def router_acreate(self) -> AsyncMock:
@@ -283,7 +284,12 @@ def harness(monkeypatch: pytest.MonkeyPatch):
         stack.enter_context(patch.object(proxy_server, "llm_router", router))
         stack.enter_context(patch.object(proxy_server, "proxy_logging_obj", logging))
         stack.enter_context(patch.object(proxy_server, "general_settings", {}))
-        stack.enter_context(patch.object(proxy_server, "proxy_config", MagicMock()))
+        caller_router_settings = AsyncMock(return_value=None)
+        stack.enter_context(
+            patch.object(
+                proxy_server, "proxy_config", MagicMock(_get_hierarchical_router_settings=caller_router_settings)
+            )
+        )
         stack.enter_context(patch.object(proxy_server, "version", "test-version"))
         stack.enter_context(patch.object(proxy_server, "prisma_client", None))
 
@@ -300,6 +306,7 @@ def harness(monkeypatch: pytest.MonkeyPatch):
             creds_resolver=creds_resolver,
             upstream=upstream,
             upstream_files_route=upstream_files_route,
+            caller_router_settings=caller_router_settings,
         )
         yield h
 
@@ -1074,6 +1081,26 @@ async def test_create__executed_batch_carries_the_callers_resolved_cache_partiti
     expected: Final = LiteLLMProxyRequestSetup.get_exact_cache_partition(caller, ExactCacheScope.KEY)
     assert expected not in ("", "claimed-partition")
     assert runner.create.call_args.kwargs["cache_partition"] == expected
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("caller_router_settings", "expected"),
+    [({"enable_tag_filtering": True}, True), ({"enable_tag_filtering": False}, False), (None, False)],
+    ids=["turned-on", "turned-off", "unset"],
+)
+async def test_create__executed_batch_follows_the_callers_tag_filtering_router_setting(
+    harness, executed_runner, caller_router_settings: dict[str, object] | None, expected: bool
+):
+    harness.caller_router_settings.return_value = caller_router_settings
+    runner, _ = executed_runner
+    set_body(
+        harness,
+        {"input_file_id": _managed_input_file_id("my-vllm"), "endpoint": "/v1/chat/completions", "completion_window": "24h"},
+    )
+    await call_create(harness, user=UserAPIKeyAuth(api_key="hashed-key", team_id="team-vllm"))
+
+    assert runner.create.call_args.kwargs["enable_tag_filtering"] is expected
 
 
 @pytest.mark.asyncio

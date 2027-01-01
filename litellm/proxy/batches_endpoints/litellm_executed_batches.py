@@ -33,7 +33,7 @@ from litellm.llms.base_llm.files.storage_backend import BaseFileStorageBackend
 from litellm.llms.base_llm.files.storage_backend_factory import get_storage_backend
 from litellm.llms.custom_httpx.http_handler import get_async_httpx_client
 from litellm.models.managed_files import LiteLLM_ManagedFileTable
-from litellm.proxy._types import ProxyErrorTypes, ProxyException, UserAPIKeyAuth
+from litellm.proxy._types import ProxyErrorTypes, ProxyException, UserAPIKeyAuth, proxy_exception_status_code
 from litellm.proxy.auth.auth_utils import is_request_body_safe
 from litellm.proxy.common_utils.ai_tool_identity import is_system_tag
 from litellm.proxy.litellm_pre_call_utils import (
@@ -141,7 +141,8 @@ def _without_proxy_owned_metadata(body: Mapping[str, object]) -> Mapping[str, ob
     claimed: Final = as_str_mapping(body.get("litellm_metadata"))
     if claimed is None:
         return body
-    return {**body, "litellm_metadata": LiteLLMProxyRequestSetup.caller_metadata(dict(claimed))}
+    caller: Final = LiteLLMProxyRequestSetup.caller_metadata(dict(claimed))
+    return {**body, "litellm_metadata": {key: value for key, value in caller.items() if key != "inherited_tags"}}
 
 
 def _row_metadata_object(slot: str, value: object) -> Mapping[str, object]:
@@ -238,6 +239,7 @@ class _BatchRun:
     request_tags: tuple[str, ...]
     deadline: float
     cache_partition: str | None = None
+    enable_tag_filtering: bool = False
 
 
 @runtime_checkable
@@ -434,7 +436,8 @@ def _status_code_of(error: Exception) -> int:
     if isinstance(error, ProxyException) and error.code.isdigit():
         return int(error.code)
     status_code: Final[object] = getattr(error, "status_code", None)
-    return status_code if isinstance(status_code, int) else 500
+    carried: Final = status_code if isinstance(status_code, int) else 500
+    return int(proxy_exception_status_code(str(error), str(carried)))
 
 
 def _error_body(error: Exception) -> _ErrorBody:
@@ -549,6 +552,7 @@ class LiteLLMExecutedBatchRunner:
         user_api_key_dict: UserAPIKeyAuth,
         request_tags: Sequence[str] | None,
         cache_partition: str | None = None,
+        enable_tag_filtering: bool = False,
     ) -> LiteLLMBatch:
         endpoint: Final = _validate_endpoint(create_request.get("endpoint"))
         content: Final = await self._download_input(unified_input_file_id, user_api_key_dict)
@@ -595,6 +599,7 @@ class LiteLLMExecutedBatchRunner:
             request_tags=tuple(request_tags or ()),
             deadline=now + self.completion_window_seconds,
             cache_partition=cache_partition,
+            enable_tag_filtering=enable_tag_filtering,
         )
         task: Final = asyncio.create_task(self._run(run))
         _RUNNING_BATCHES.add(task)
@@ -755,6 +760,7 @@ class LiteLLMExecutedBatchRunner:
                 "model": run.model,
                 **self._proxy_metadata(run, body),
                 "disable_fallbacks": True,
+                "enable_tag_filtering": run.enable_tag_filtering,
             }
         )
         return _dump(await self._router_call(run.endpoint)(**params))
