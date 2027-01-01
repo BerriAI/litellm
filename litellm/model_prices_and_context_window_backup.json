@@ -51401,8 +51401,8 @@
         ]
     },
     "hips/deepseek-v4.1-flash": {
-        "cache_read_input_token_cost": 4.2e-09,
-        "input_cost_per_token": 1.4e-07,
+        "cache_read_input_token_cost": 4.445e-09,
+        "input_cost_per_token": 1.48149e-07,
         "litellm_provider": "hips",
         "max_input_tokens": 1048576,
         "max_output_tokens": 393216,
@@ -51428,7 +51428,7 @@
         "max_input_tokens": 1048576,
         "max_output_tokens": 393216,
         "mode": "chat",
-        "output_cost_per_token": 4.116e-07,
+        "output_cost_per_token": 4.23281e-07,
         "source": "https://hips.com/api/models",
         "supports_function_calling": true,
         "supports_prompt_caching": true,
@@ -51449,7 +51449,7 @@
         "max_input_tokens": 1048576,
         "max_output_tokens": 393216,
         "mode": "chat",
-        "output_cost_per_token": 4.116e-07,
+        "output_cost_per_token": 4.23281e-07,
         "source": "https://hips.com/api/models",
         "supports_function_calling": true,
         "supports_prompt_caching": true,
@@ -51485,13 +51485,13 @@
         ]
     },
     "hips/deepseek-v4-pro": {
-        "cache_read_input_token_cost": 1.00001e-07,
-        "input_cost_per_token": 1.3e-06,
+        "cache_read_input_token_cost": 1.40002e-07,
+        "input_cost_per_token": 1.82e-06,
         "litellm_provider": "hips",
         "max_input_tokens": 1048576,
         "max_output_tokens": 393216,
         "mode": "chat",
-        "output_cost_per_token": 2.8e-06,
+        "output_cost_per_token": 3.64e-06,
         "source": "https://hips.com/api/models",
         "supports_function_calling": true,
         "supports_prompt_caching": true,
@@ -51506,13 +51506,13 @@
         ]
     },
     "hips/kimi-k3.1-pro": {
-        "cache_read_input_token_cost": 2.1e-07,
-        "input_cost_per_token": 2.1e-06,
+        "cache_read_input_token_cost": 2.11641e-07,
+        "input_cost_per_token": 2.116403e-06,
         "litellm_provider": "hips",
         "max_input_tokens": 1048576,
         "max_output_tokens": 1048576,
         "mode": "chat",
-        "output_cost_per_token": 1.05e-05,
+        "output_cost_per_token": 1.0582011e-05,
         "source": "https://hips.com/api/models",
         "supports_function_calling": true,
         "supports_prompt_caching": true,
@@ -51546,7 +51546,7 @@
         ]
     },
     "hips/glm-5.3": {
-        "cache_read_input_token_cost": 1.25e-07,
+        "cache_read_input_token_cost": 1.32276e-07,
         "input_cost_per_token": 1.05e-06,
         "litellm_provider": "hips",
         "max_input_tokens": 1048576,
@@ -51921,7 +51921,6 @@
         "supports_tool_choice": true,
         "supports_vision": true,
         "reasoning_effort_levels": [
-            "none",
             "low",
             "medium",
             "high"
@@ -51964,6 +51963,11 @@
         "supported_output_modalities": [
             "text",
             "image"
+        ],
+        "reasoning_effort_levels": [
+            "minimal",
+            "medium",
+            "high"
         ]
     },
     "hips/gemini-neon-latest": {
@@ -51977,9 +51981,15 @@
         "source": "https://hips.com/api/models",
         "supports_function_calling": true,
         "supports_prompt_caching": true,
-        "supports_reasoning": false,
+        "supports_reasoning": true,
         "supports_tool_choice": true,
-        "supports_vision": true
+        "supports_vision": true,
+        "reasoning_effort_levels": [
+            "low",
+            "medium",
+            "high",
+            "xhigh"
+        ]
     },
     "hips/huihui-qwen3.8-27b-abliterated": {
         "cache_read_input_token_cost": 9.114e-09,
