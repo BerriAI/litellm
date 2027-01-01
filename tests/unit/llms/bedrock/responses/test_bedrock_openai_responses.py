@@ -918,6 +918,29 @@ def test_chat_tool_choice_mode_survives_a_param_that_keeps_converse_mapping(
     assert request["tool_choice"] == tool_choice
 
 
+@pytest.mark.parametrize("tool_choice", ["auto", "required"])
+def test_converse_mapped_schema_never_reaches_the_responses_api_as_an_optional_tool(
+    bedrock_responses_route: respx.Route, tool_choice: str
+) -> None:
+    litellm.completion(
+        model=f"bedrock/responses/{MODEL}",
+        aws_region_name="us-east-1",
+        api_key="synthetic-bedrock-token",
+        messages=[{"role": "user", "content": "Look up blue."}],
+        tools=[
+            {"type": "function", "function": {"name": "lookup_color", "parameters": {"type": "object", "properties": {}}}}
+        ],
+        tool_choice=tool_choice,
+        response_format={
+            "type": "json_schema",
+            "json_schema": {"name": "color", "schema": {"type": "object", "properties": {}}},
+        },
+        top_k=5,
+    )
+    request: Final = json.loads(bedrock_responses_route.calls.last.request.content)
+    assert "format" in request.get("text", {}) or request["tool_choice"] != tool_choice
+
+
 @pytest.mark.parametrize("name", ["lookup_color", RESPONSE_FORMAT_TOOL_NAME])
 def test_dropped_choice_leaves_schema_tool_selection_intact(bedrock_responses_route: respx.Route, name: str) -> None:
     for choice in (None, {"type": "function", "function": {"name": name}}):

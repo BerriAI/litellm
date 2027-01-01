@@ -4674,7 +4674,7 @@ def _responses_bridge_optional_params(
     )
     bedrock_choice_mode: Final = (
         next((chat for converse, chat in _CHAT_TOOL_CHOICE_BY_CONVERSE_MODE.items() if converse in mapped_choice), None)
-        if custom_llm_provider == "bedrock"
+        if custom_llm_provider == "bedrock" and chat_params.get("response_format") is None
         else None
     )
     optional_params: Final = _bridge_params_without_unretrievable_background_run(
