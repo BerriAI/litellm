@@ -1862,6 +1862,9 @@ JSON_MODE_PREAMBLE_TEXT_KEY: Final = "json_mode_preamble_text"
 RESPONSE_FORMAT_UNFORCED_TOOL_DESCRIPTION: Final = (
     "When you are ready to answer, call this tool with your final answer as its input. Do not reply in plain text."
 )
+RESPONSE_FORMAT_UNFORCED_TOOL_AFTER_OTHER_TOOLS_DESCRIPTION: Final = (
+    "Use the other tools first whenever they can help. " + RESPONSE_FORMAT_UNFORCED_TOOL_DESCRIPTION
+)
 
 ########################### Logging Callback Constants ###########################
 AZURE_STORAGE_MSFT_VERSION: Final = "2019-07-07"
