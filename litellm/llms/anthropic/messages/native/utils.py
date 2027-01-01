@@ -8,7 +8,7 @@ from pydantic import ConfigDict, JsonValue, TypeAdapter, ValidationError, with_c
 from litellm._logging import verbose_logger
 from litellm.exceptions import BadRequestError, UnsupportedParamsError
 from litellm.integrations.anthropic_cache_control_hook import AnthropicCacheControlHook
-from litellm.litellm_core_utils.core_helpers import as_str_mapping, drops_unsupported_params
+from litellm.litellm_core_utils.core_helpers import as_object_list, as_str_mapping, drops_unsupported_params
 from litellm.litellm_core_utils.get_llm_provider_logic import resolve_model_and_provider_for_metadata
 from litellm.llms.anthropic.common_utils import (
     AnthropicModelInfo,
@@ -39,8 +39,8 @@ from litellm.types.llms.anthropic import (
 from litellm.types.llms.anthropic_messages.anthropic_response import (
     AnthropicMessagesResponse,
 )
-from litellm.types.llms.openai import ChatCompletionSystemMessage
-from litellm.types.utils import LlmProviders, LlmProvidersSet
+from litellm.types.llms.openai import ChatCompletionSystemMessage, ResponseCompletedEvent
+from litellm.types.utils import LlmProviders, LlmProvidersSet, ModelResponse
 from litellm.utils import ProviderConfigManager
 
 if TYPE_CHECKING:
@@ -218,7 +218,7 @@ def _responses_message_refusal_text(item: object) -> str | None:
 
     if isinstance(item, ResponseOutputMessage):
         return next(
-            (part.refusal for part in item.content if isinstance(part, ResponseOutputRefusal) and part.refusal),
+            (part.refusal for part in item.content or () if isinstance(part, ResponseOutputRefusal) and part.refusal),
             None,
         )
     raw_parts: Final = _mapping_field(item, "content")
@@ -245,6 +245,20 @@ def responses_output_refusal_text(output: Iterable[object]) -> str | None:
         (text for item in output if (text := _responses_message_refusal_text(item)) is not None),
         None,
     )
+
+
+def is_refused_stream(result: object) -> bool:
+    """Whether what a completed ``/v1/messages`` stream hands to logging, an assembled chat response or the Responses
+    event it was bridged from, ended in a refusal."""
+    if isinstance(result, ModelResponse):
+        choices: Final[object] = getattr(result, "choices", None)
+        return any(
+            getattr(choice, "finish_reason", None) == "content_filter" for choice in as_object_list(choices) or ()
+        )
+    if not isinstance(result, ResponseCompletedEvent):
+        return False
+    output: Final[object] = getattr(result.response, "output", None)
+    return responses_output_refusal_text(as_object_list(output) or ()) is not None
 
 
 def safeguard_refusal_error(model: str, stop_details: Mapping[str, object]) -> "ContentPolicyViolationError":

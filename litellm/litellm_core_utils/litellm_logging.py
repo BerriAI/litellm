@@ -252,6 +252,7 @@ from litellm.litellm_core_utils.tool_fields import (
     with_renamed_tool_calls,
 )
 from litellm.llms.anthropic.messages.native.fake_stream_iterator import FakeAnthropicMessagesStreamIterator
+from litellm.llms.anthropic.messages.native.utils import is_refused_stream
 from litellm.llms.base_llm.ocr.transformation import OCRResponse
 from litellm.llms.base_llm.search.transformation import SearchResponse
 from litellm.llms.custom_httpx.first_output_deadline import outside_first_output_deadline
@@ -1212,6 +1213,9 @@ class _OwnHookOutcome:
     result: object
 
 
+_ABSENT: Final = object()
+
+
 @dataclass(slots=True, eq=False)
 class _LogHookRun:
     details: dict[str, object]  # mutable-ok: legacy logging hooks take and return the live call details
@@ -1585,6 +1589,7 @@ class Logging(LiteLLMLoggingBaseClass):
     _on_failure_payload_built: "Callable[[], None] | None" = None
     _telemetry_failure_logged_attempt: object = None
     _active_failure_handlers: int = 0
+    _refusal_log: "tuple[Logging, Mapping[str, object]] | None" = None
     _failure_exception_ref: weakref.ref[Exception] | None = None
     v2_scope: RequestScope | None = None
     v2_auth: object = None
@@ -4267,8 +4272,40 @@ class Logging(LiteLLMLoggingBaseClass):
         the state the request's other attempts share untouched."""
         attempt: Final = copy.copy(self)
         attempt._active_failure_handlers = 0
+        attempt._refusal_log = None
         attempt.model_call_details = dict(self.model_call_details)
         return attempt
+
+    def _share_refusal_log_changes(self) -> None:
+        """A redacted log of a refused /v1/messages stream is delivered from its own copy, because a content policy
+        fallback writes its own request into the shared call details meanwhile. The sync and failure callbacks still
+        read the shared details, so what that log changed goes back there. A value the fallback has already replaced
+        there stays the fallback's."""
+        if self._refusal_log is None:
+            return
+        log, before = self._refusal_log
+        after: Final = MappingProxyType({**log.model_call_details})
+        unclaimed: Final = frozenset(
+            key
+            for key in before.keys() | after.keys()
+            if self.model_call_details.get(key, _ABSENT) is before.get(key, _ABSENT)
+        )
+        for key in unclaimed - after.keys():
+            self.model_call_details.pop(key, None)
+        self.model_call_details.update(
+            (key, after[key]) for key in unclaimed & after.keys() if after[key] is not before.get(key, _ABSENT)
+        )
+        self._refusal_log = (log, after)
+
+    def _hand_failure_to_refusal_log(self) -> None:
+        """A refusal's log that a failed fallback overtakes bills and names that failure, redacted or not."""
+        if self._refusal_log is None:
+            return
+        self._share_refusal_log_changes()
+        details: Final = {**self.model_call_details}
+        _ = details.pop("exception", None)
+        _ = redact_message_input_output_from_logging(model_call_details=details, result=None)
+        self._refusal_log[0].model_call_details.update(details)
 
     def failure_callbacks_blocked_for_attempt(self) -> bool:
         current_marker: Final = self._model_call_details_view.get("current_attempt_api_call_start_time")
@@ -4352,6 +4389,7 @@ class Logging(LiteLLMLoggingBaseClass):
         }
         scoped: Final = copy.copy(self)
         scoped._active_failure_handlers = 0
+        scoped._refusal_log = None
         scoped.litellm_params = litellm_params
         scoped.model_call_details = {**self.model_call_details, "litellm_params": litellm_params}
         return scoped
@@ -4359,6 +4397,7 @@ class Logging(LiteLLMLoggingBaseClass):
     def dispatch_attempt_failure_handlers(
         self, exception: Exception, traceback_exception: str
     ) -> Coroutine[None, None, None]:
+        self._share_refusal_log_changes()
         shared_payload: Final = self.model_call_details.get("standard_logging_object")
         attempt_marker: Final = self.model_call_details.get("current_attempt_api_call_start_time")
         attempt: Final = self.attempt_scoped_copy()
@@ -4372,6 +4411,7 @@ class Logging(LiteLLMLoggingBaseClass):
                 and same_attempt_marker(current_marker, attempt_marker)
             ):
                 self.model_call_details["standard_logging_object"] = attempt_payload
+                self._hand_failure_to_refusal_log()
 
         attempt._on_failure_payload_built = publish
 
@@ -6203,6 +6243,13 @@ class Logging(LiteLLMLoggingBaseClass):
         ):  # prevent double logging (non-streaming)
             return
 
+        redacts_refused_stream: Final = (
+            self.stream is True
+            and self.call_type == CallTypes.anthropic_messages.value
+            and should_redact_message_logging(self.model_call_details)
+            and is_refused_stream(result)
+        )
+
         ## CALCULATE COST FOR BATCH JOBS
         if self.call_type == CallTypes.aretrieve_batch.value and isinstance(result, LiteLLMBatch):
             if self._is_batch_poll_without_logging(result):
@@ -6398,54 +6445,60 @@ class Logging(LiteLLMLoggingBaseClass):
         )
 
         self._snapshot_held_sync_success()
+        delivery: Final = self.attempt_scoped_copy() if redacts_refused_stream else self
+        if delivery is not self:
+            self._refusal_log = (delivery, MappingProxyType({**delivery.model_call_details}))
         result = _REDACTED_RESULT.validate_python(
             redact_message_input_output_from_logging(
-                model_call_details=(self.model_call_details if hasattr(self, "model_call_details") else {}),
+                model_call_details=delivery.model_call_details,
                 result=result,
             )
         )
+        self._share_refusal_log_changes()
 
         ## LOGGING HOOK ##
 
         hook_callbacks: Final = _log_prepare_callbacks((*callbacks, *delivery_callbacks), self.call_type)
         include_v2: Final = self.stream is not True or delivers_final_stream_log
-        prepared: Final = _LogHookRun(details=self.model_call_details, result=self._with_full_tool_names(result))
+        prepared: Final = _LogHookRun(details=delivery.model_call_details, result=self._with_full_tool_names(result))
         await _run_callbacks(
             Hook.log_prepare,
             hook_callbacks,
-            self.model_call_details,
-            functools.partial(self._async_logging_hook_start, prepared),
+            delivery.model_call_details,
+            functools.partial(delivery._async_logging_hook_start, prepared),
             include_v2=include_v2,
-            owner=self,
+            owner=delivery,
             args=HookArgs(
-                request=self.model_call_details,
+                request=delivery.model_call_details,
                 result=result,
                 start_time=start_time,
                 end_time=end_time,
-                logging_obj=self,
+                logging_obj=delivery,
             ),
         )
         result = prepared.result  # rebind-ok: logging hooks may replace the result
-        self.model_call_details = call_details_for_callbacks(self.model_call_details)
+        delivery.model_call_details = call_details_for_callbacks(delivery.model_call_details)
+        self._share_refusal_log_changes()
 
         self.mark_logging_complete(event_type="async_success")
         self.release_held_sync_success()
 
         await _deliver_attempt_ended(
             delivery_callbacks,
-            self.model_call_details,
-            functools.partial(self._deliver_async_success, result, start_time, end_time, delivers_final_stream_log),
+            delivery.model_call_details,
+            functools.partial(delivery._deliver_async_success, result, start_time, end_time, delivers_final_stream_log),
             include_v2,
-            self,
+            delivery,
             HookArgs(
-                request=self.model_call_details,
+                request=delivery.model_call_details,
                 result=result,
                 start_time=start_time,
                 end_time=end_time,
                 outcome=Outcome.success,
-                logging_obj=self,
+                logging_obj=delivery,
             ),
         )
+        self._share_refusal_log_changes()
         if not self.stream:
             try:
                 self.handle_sync_success_callbacks_for_async_calls(
@@ -6726,6 +6779,7 @@ class Logging(LiteLLMLoggingBaseClass):
         # on some exceptions, model_call_details is not always initialized, this ensures that we still log those exceptions
         if not hasattr(self, "model_call_details"):
             self.model_call_details = {}
+        self._share_refusal_log_changes()
         self._copy_logged_provider_to_litellm_params()
         self._label_prepared_failure_usage_with_served_tier()
 
@@ -6801,6 +6855,7 @@ class Logging(LiteLLMLoggingBaseClass):
             if failure_payload is not None and should_redact_message_logging(self.model_call_details)
             else failure_payload
         )
+        self._hand_failure_to_refusal_log()
         self.model_call_details = call_details_for_callbacks(self.model_call_details)
         return start_time, end_time
 
