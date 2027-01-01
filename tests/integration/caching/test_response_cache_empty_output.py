@@ -685,7 +685,7 @@ def test_upstream_errors_reach_the_caller_and_are_never_cached(gateway: Gateway,
 
 
 def test_cache_delete_on_the_entry_key_makes_the_next_request_reach_upstream(gateway: Gateway) -> None:
-    """``/cache/delete`` clears the Redis entry; a worker's in-memory copy of it serves until the entry's ttl lapses."""
+    """``/cache/delete`` clears the Redis entry and every worker's in-memory copy of it."""
     upstream: Final = Upstream(gateway.upstream_url)
     store: Final = redis_store()
     text: Final = prompt()
