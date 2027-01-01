@@ -90,6 +90,7 @@ ROW_CONFIG_TYPES: Final[Mapping[str, RowConfigType]] = MappingProxyType(
                         "output_config_effort_ceiling",
                         "supports_converse_cache_point_after_non_pdf_document",
                         "supports_converse_tool_max_items_above_10000",
+                        "supports_converse_tool_result_status",
                         "supports_converse_ultrafast_service_tier",
                         "supports_converse_unsigned_reasoning_replay",
                         "supports_tool_call_streaming",

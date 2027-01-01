@@ -12154,6 +12154,173 @@ def test_anthropic_messages_pt_sends_a_search_result_back_in_the_later_turn_that
     ], "a result is replayed only in answer to a server_tool_use an earlier turn left unanswered"
 
 
+_DEPLOY_CALL: Final = {
+    "role": "assistant",
+    "content": "",
+    "tool_calls": [
+        {"id": "call_deploy", "type": "function", "index": 0, "function": {"name": "deploy", "arguments": "{}"}}
+    ],
+}
+
+
+def _deploy_function_response(message: ChatCompletionToolMessage) -> object:
+    part: Final = cast(Mapping[str, Mapping[str, object]], convert_to_gemini_tool_call_result(message, _DEPLOY_CALL))
+    return part["function_response"]["response"]
+
+
+@pytest.mark.parametrize(
+    ("content", "error"),
+    [
+        pytest.param("exit code 1: migration failed", "exit code 1: migration failed", id="text"),
+        pytest.param(
+            '{"code": 1, "reason": "migration failed"}', {"code": 1, "reason": "migration failed"}, id="json_object"
+        ),
+        pytest.param('["migration failed"]', '["migration failed"]', id="json_array"),
+        pytest.param("", True, id="empty"),
+        pytest.param("  ", True, id="blank"),
+    ],
+)
+def test_a_failed_tool_result_reaches_gemini_under_response_error(content: str, error: object) -> None:
+    failed: Final = ChatCompletionToolMessage(role="tool", tool_call_id="call_deploy", content=content, is_error=True)
+    succeeded: Final = ChatCompletionToolMessage(
+        role="tool", tool_call_id="call_deploy", content=content, is_error=False
+    )
+    unflagged: Final = ChatCompletionToolMessage(role="tool", tool_call_id="call_deploy", content=content)
+
+    assert _deploy_function_response(failed) == {"error": error}
+    assert _deploy_function_response(succeeded) == _deploy_function_response(unflagged)
+    assert "error" not in cast(Mapping[str, object], _deploy_function_response(unflagged))
+
+
+def _bedrock_deploy_result(model: str, tool_message: ChatCompletionToolMessage) -> object:
+    turns: Final = _bedrock_converse_messages_pt(
+        [{"role": "user", "content": "deploy to prod"}, _DEPLOY_CALL, tool_message], model, "bedrock"
+    )
+    return turns[-1]["content"][0].get("toolResult")
+
+
+@pytest.mark.parametrize(
+    "model",
+    ["us.amazon.nova-2-lite-v1:0", "converse/us.anthropic.claude-haiku-5-5", "anthropic.claude-sonnet-5-5"],
+)
+def test_a_failed_tool_result_reaches_bedrock_claude_and_nova_with_status_error(model: str) -> None:
+    failed: Final = ChatCompletionToolMessage(
+        role="tool", tool_call_id="call_deploy", content="exit code 1: migration failed", is_error=True
+    )
+    succeeded: Final = ChatCompletionToolMessage(
+        role="tool", tool_call_id="call_deploy", content="exit code 1: migration failed", is_error=False
+    )
+
+    assert _bedrock_deploy_result(model, failed) == {
+        "content": [{"text": "exit code 1: migration failed"}],
+        "toolUseId": "call_deploy",
+        "status": "error",
+    }
+    assert "status" not in cast(Mapping[str, object], _bedrock_deploy_result(model, succeeded))
+
+
+_ONE_PIXEL_PNG: Final = (
+    "data:image/png;base64,"
+    "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg=="
+)
+
+
+def test_a_failed_tool_result_with_an_image_reaches_bedrock_claude_marked_in_text_without_status() -> None:
+    parts: Final = [
+        {"type": "text", "text": "screenshot of the failed deploy"},
+        {"type": "image_url", "image_url": {"url": _ONE_PIXEL_PNG}},
+    ]
+    failed: Final = ChatCompletionToolMessage(role="tool", tool_call_id="call_deploy", content=parts, is_error=True)
+    succeeded: Final = ChatCompletionToolMessage(role="tool", tool_call_id="call_deploy", content=parts)
+
+    model: Final = "converse/us.anthropic.claude-haiku-5-5"
+    failed_result: Final = cast(Mapping[str, object], _bedrock_deploy_result(model, failed))
+    succeeded_result: Final = cast(Mapping[str, object], _bedrock_deploy_result(model, succeeded))
+
+    assert "status" not in failed_result
+    assert failed_result["content"] == [{"text": "[tool error]"}, *cast(list[object], succeeded_result["content"])]
+
+
+def test_a_failed_tool_result_with_search_results_reaches_bedrock_claude_like_a_succeeded_one() -> None:
+    search_results: Final = [
+        {"source": "kb://refunds", "title": "Refund policy", "content": [{"text": "Index was partial."}]}
+    ]
+    succeeded: Final = {
+        "role": "tool",
+        "tool_call_id": "call_deploy",
+        "content": "search timed out",
+        "search_results": search_results,
+    }
+    failed: Final = {**succeeded, "is_error": True}
+
+    model: Final = "converse/us.anthropic.claude-haiku-5-5"
+
+    assert _bedrock_deploy_result(model, cast(ChatCompletionToolMessage, failed)) == _bedrock_deploy_result(
+        model, cast(ChatCompletionToolMessage, succeeded)
+    )
+
+
+@pytest.mark.parametrize("image_first", [True, False])
+def test_two_failed_results_for_one_call_one_with_an_image_reach_bedrock_claude_marked_without_status(
+    image_first: bool,
+) -> None:
+    text_failure: Final = ChatCompletionToolMessage(
+        role="tool", tool_call_id="call_deploy", content="exit code 1", is_error=True
+    )
+    image_failure: Final = ChatCompletionToolMessage(
+        role="tool",
+        tool_call_id="call_deploy",
+        content=[{"type": "image_url", "image_url": {"url": _ONE_PIXEL_PNG}}],
+        is_error=True,
+    )
+    results: Final = (image_failure, text_failure) if image_first else (text_failure, image_failure)
+
+    turns: Final = _bedrock_converse_messages_pt(
+        [{"role": "user", "content": "deploy to prod"}, _DEPLOY_CALL, *results],
+        "converse/us.anthropic.claude-haiku-5-5",
+        "bedrock",
+    )
+    tool_result: Final = cast(Mapping[str, object], turns[-1]["content"][0].get("toolResult"))
+
+    assert "status" not in tool_result
+    assert cast(list[object], tool_result["content"])[0] == {"text": "[tool error]"}
+
+
+@pytest.mark.parametrize("failure_first", [True, False])
+def test_a_failed_result_repeating_a_succeeded_one_for_the_same_call_reaches_bedrock_claude_as_failed(
+    failure_first: bool,
+) -> None:
+    succeeded: Final = ChatCompletionToolMessage(role="tool", tool_call_id="call_deploy", content="exit code 1")
+    failed: Final = ChatCompletionToolMessage(
+        role="tool", tool_call_id="call_deploy", content="exit code 1", is_error=True
+    )
+    results: Final = (failed, succeeded) if failure_first else (succeeded, failed)
+
+    turns: Final = _bedrock_converse_messages_pt(
+        [{"role": "user", "content": "deploy to prod"}, _DEPLOY_CALL, *results],
+        "converse/us.anthropic.claude-haiku-5-5",
+        "bedrock",
+    )
+
+    assert cast(Mapping[str, object], turns[-1]["content"][0].get("toolResult"))["status"] == "error"
+
+
+@pytest.mark.parametrize(
+    "model",
+    [
+        "us.meta.llama4-maverick-17b-instruct-v1:0",
+        "deepseek.v3-v1:0",
+        "arn:aws:bedrock:us-east-1:123456789012:application-inference-profile/deploy",
+    ],
+)
+def test_a_bedrock_model_without_tool_result_status_gets_none(model: str) -> None:
+    failed: Final = ChatCompletionToolMessage(
+        role="tool", tool_call_id="call_deploy", content="exit code 1: migration failed", is_error=True
+    )
+
+    assert "status" not in cast(Mapping[str, object], _bedrock_deploy_result(model, failed))
+
+
 def test_anthropic_messages_pt_keeps_an_unrun_web_search_after_the_tool_call_claude_wrote_before_it():
     """Claude signs later thinking over the order it wrote, so a reply of thinking, a tool call
     and a web search it has not run yet must be sent back in that order."""

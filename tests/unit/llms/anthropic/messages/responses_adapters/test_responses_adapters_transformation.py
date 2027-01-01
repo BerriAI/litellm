@@ -3939,3 +3939,52 @@ class TestDropAndPassthroughDeferredTools:
             "mcp__weather__get_forecast": True,
         }
         assert {tool["type"] for tool in request["tools"]} == {"function"}
+
+
+@pytest.mark.parametrize(
+    ("tool_result_fields", "output"),
+    [
+        pytest.param({"is_error": True}, "[tool error] exit code 1: migration failed", id="failed"),
+        pytest.param({"is_error": False}, "exit code 1: migration failed", id="succeeded"),
+        pytest.param({}, "exit code 1: migration failed", id="unflagged"),
+        pytest.param({"is_error": "true"}, "exit code 1: migration failed", id="not_a_bool"),
+    ],
+)
+def test_a_failed_tool_result_keeps_its_failure_in_the_function_call_output(
+    tool_result_fields: Mapping[str, object], output: str
+) -> None:
+    tool_result: Final = {
+        "type": "tool_result",
+        "tool_use_id": "call_deploy",
+        "content": "exit code 1: migration failed",
+        **tool_result_fields,
+    }
+
+    assert _translate_messages([{"role": "user", "content": [tool_result]}]) == [
+        {"type": "function_call_output", "call_id": "call_deploy", "output": output}
+    ]
+
+
+def test_a_failed_tool_result_with_no_text_still_says_it_failed() -> None:
+    tool_result: Final = {"type": "tool_result", "tool_use_id": "call_deploy", "content": "", "is_error": True}
+
+    assert _translate_messages([{"role": "user", "content": [tool_result]}]) == [
+        {"type": "function_call_output", "call_id": "call_deploy", "output": "[tool error]"}
+    ]
+
+
+def test_a_failed_json_tool_result_reaches_responses_under_an_error_key() -> None:
+    tool_result: Final = {
+        "type": "tool_result",
+        "tool_use_id": "call_deploy",
+        "content": '{"code": 42, "message": "quota exceeded"}',
+        "is_error": True,
+    }
+
+    assert _translate_messages([{"role": "user", "content": [tool_result]}]) == [
+        {
+            "type": "function_call_output",
+            "call_id": "call_deploy",
+            "output": '{"error": {"code": 42, "message": "quota exceeded"}}',
+        }
+    ]

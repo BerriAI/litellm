@@ -1,5 +1,6 @@
 import base64
 import copy
+import functools
 import hashlib
 import itertools
 import json
@@ -91,6 +92,7 @@ from litellm.types.utils import GenericImageParsingChunk
 
 from .common_utils import (
     DEFS_MAX_INLINED_BYTES,
+    TOOL_ERROR_MARKER,
     DefsInliningBudgetExceededError,
     as_openai_image_part,
     converse_redacted_content,
@@ -1889,6 +1891,28 @@ def _function_response_part(part: VertexPartType, *, include_file_inspection: bo
     return inline | file | resolution | clip | selection
 
 
+def _json_object_tool_output(content: str) -> Mapping[str, object] | None:
+    if not content.strip().startswith(("{", "[")):
+        return None
+    try:
+        parsed: Final = as_str_mapping(_DECODED_JSON.validate_python(json.loads(content)))
+        if isinstance(parsed, dict) and not (_may_spell_ref_key(content) and _contains_part_reference(parsed)):
+            return parsed
+    except (json.JSONDecodeError, ValueError):
+        return None
+    return None
+
+
+def _function_response_payload(
+    is_error: bool, content: str, json_object: Mapping[str, object] | None
+) -> Mapping[str, object]:
+    if json_object is not None:
+        return {"error": json_object} if is_error else json_object
+    if not is_error:
+        return {"content": content}
+    return {"error": content if content.strip() else True}
+
+
 def convert_to_gemini_tool_call_result(
     message: ChatCompletionToolMessage | ChatCompletionFunctionMessage,
     last_message_with_tool_calls: dict | None,
@@ -1996,28 +2020,13 @@ def convert_to_gemini_tool_call_result(
             f"Missing corresponding tool call for tool response message. Received - message={message}, last_message_with_tool_calls={last_message_with_tool_calls}"
         )
 
-    # Parse response data - support both JSON string and plain string
-    # For Computer Use, the response should contain structured data like {"url": "..."}
-    response_data: dict
-    try:
-        if content_str.strip().startswith("{") or content_str.strip().startswith("["):
-            # Try to parse as JSON (for Computer Use structured responses)
-            parsed: Final = as_str_mapping(_DECODED_JSON.validate_python(json.loads(content_str)))
-            if isinstance(parsed, dict) and not (_may_spell_ref_key(content_str) and _contains_part_reference(parsed)):
-                response_data = parsed  # Use the parsed JSON directly
-            else:
-                response_data = {"content": content_str}
-        else:
-            response_data = {"content": content_str}
-    except (json.JSONDecodeError, ValueError):
-        # Not valid JSON, wrap in content field
-        response_data = {"content": content_str}
-
-    # We can't determine from openai message format whether it's a successful or
-    # error call result so default to the successful result template
     _function_response: Final = VertexFunctionResponse(
         name=name,
-        response=response_data,
+        response=dict(
+            _function_response_payload(
+                message.get("is_error") is True, content_str, _json_object_tool_output(content_str)
+            )
+        ),
     )
     if gemini_call_id:
         _function_response["id"] = gemini_call_id
@@ -5811,6 +5820,7 @@ def _build_bedrock_tool_result_content_blocks(
 def _convert_to_bedrock_tool_call_result(
     message: ChatCompletionToolMessage | ChatCompletionFunctionMessage,
     drop_params: bool = False,
+    reads_status: Callable[[], bool] = lambda: False,
 ) -> BedrockContentBlock:
     """
     OpenAI message with a tool result looks like:
@@ -5859,8 +5869,17 @@ def _convert_to_bedrock_tool_call_result(
     message.get("name", "")
     id: Final = _sanitize_bedrock_tool_use_id(str(message.get("tool_call_id", str(uuid.uuid4()))))
 
-    tool_result: Final = BedrockToolResultBlock(content=tool_result_content_blocks, toolUseId=id)
-    if used_search_results:
+    marks_failure: Final = message.get("is_error") is True and not used_search_results and reads_status()
+    takes_status: Final = marks_failure and all("text" in block for block in tool_result_content_blocks)
+    content: Final = (
+        [BedrockToolResultContentBlock(text=TOOL_ERROR_MARKER), *tool_result_content_blocks]
+        if marks_failure and not takes_status
+        else tool_result_content_blocks
+    )
+    tool_result: Final = BedrockToolResultBlock(content=content, toolUseId=id)
+    if takes_status:
+        tool_result["status"] = "error"
+    elif used_search_results:
         tool_result["status"] = "success"
 
     content_block: Final = BedrockContentBlock(toolResult=tool_result)
@@ -5927,7 +5946,7 @@ def _deduplicate_bedrock_content_blocks(
 @dataclass(frozen=True, slots=True)
 class _AnsweredBedrockToolResult:
     sent: list[BedrockToolResultBlock]  # mutable-ok: search results cannot share a toolResult with other content
-    outputs: list[Sequence[BedrockToolResultContentBlock]]  # mutable-ok: grows as later outputs fold into `sent`
+    outputs: list[tuple[Sequence[BedrockToolResultContentBlock], str | None]]  # mutable-ok: grows as outputs fold in
 
 
 def _on_a_new_line(
@@ -5963,7 +5982,8 @@ def _fold_repeated_bedrock_tool_results(
             kept.append(block)
             continue
         answer = answered.setdefault(tool_result["toolUseId"], _AnsweredBedrockToolResult([], []))
-        if tool_result["content"] in answer.outputs:
+        output = (tool_result["content"], tool_result.get("status"))
+        if output in answer.outputs:
             continue
         target = next(
             (sent for sent in answer.sent if not _mixes_search_results([*sent["content"], *tool_result["content"]])),
@@ -5974,18 +5994,32 @@ def _fold_repeated_bedrock_tool_results(
             if any(id(earlier.get("toolResult")) in sent_ids for earlier in kept):
                 continue
             answer.sent.append(tool_result)
-            answer.outputs.append(tool_result["content"])
+            answer.outputs.append(output)
             kept.append(block)
             continue
         verbose_logger.warning(
             "Bedrock Converse: folding repeated toolResult for toolUseId=%s into the first result for that ID.",
             tool_result["toolUseId"],
         )
-        answer.outputs.append(tool_result["content"])
-        target["content"] = [*target["content"], *_on_a_new_line(target["content"], tool_result["content"])]
+        answer.outputs.append(output)
+        content = [*target["content"], *_on_a_new_line(target["content"], tool_result["content"])]
+        failed = "error" in (target.get("status"), tool_result.get("status"))
+        if failed and not all("text" in part for part in content):
+            target.pop("status", None)
+            target["content"] = _led_by_tool_error_marker(content)
+            continue
+        target["content"] = content
         if "status" in tool_result:
             target["status"] = tool_result["status"]
     return kept
+
+
+def _led_by_tool_error_marker(
+    content: Sequence[BedrockToolResultContentBlock],
+) -> list[BedrockToolResultContentBlock]:
+    if content and content[0] == BedrockToolResultContentBlock(text=TOOL_ERROR_MARKER):
+        return list(content)
+    return [BedrockToolResultContentBlock(text=TOOL_ERROR_MARKER), *content]
 
 
 def _has_bedrock_tool_result(blocks: Sequence[BedrockContentBlock]) -> bool:
@@ -6585,6 +6619,7 @@ class BedrockConverseMessagesProcessor:
         model_info: Mapping[str, object] | None = None,
     ) -> list[BedrockMessageBlock]:
         from litellm.llms.bedrock.common_utils import (
+            bedrock_converse_reads_tool_result_status,
             bedrock_converse_reasoning_target,
             bedrock_converse_rejects_assistant_prefill,
             bedrock_converse_rejects_signed_thinking,
@@ -6595,6 +6630,9 @@ class BedrockConverseMessagesProcessor:
         msg_i = 0
         reasoning_target: Final = bedrock_converse_reasoning_target(model, base_model, model_info)
         drop_signed_thinking: Final = bedrock_converse_rejects_signed_thinking(model, base_model)
+        reads_tool_status: Final = functools.cache(
+            functools.partial(bedrock_converse_reads_tool_result_status, model, base_model, model_info)
+        )
 
         messages = BedrockConverseMessagesProcessor._initial_message_setup(
             messages, model, llm_provider, user_continue_message
@@ -6704,7 +6742,9 @@ class BedrockConverseMessagesProcessor:
             tool_content: list[BedrockContentBlock] = []
             while msg_i < message_count and messages[msg_i]["role"] == "tool":
                 current_message = messages[msg_i]
-                tool_call_result = _convert_to_bedrock_tool_call_result(current_message, drop_params=drop_params)
+                tool_call_result = _convert_to_bedrock_tool_call_result(
+                    current_message, drop_params=drop_params, reads_status=reads_tool_status
+                )
                 tool_content.append(tool_call_result)
                 tool_content.extend(
                     _bedrock_tool_results_for_split_ids(
@@ -7146,6 +7186,7 @@ def _bedrock_converse_messages_pt(
     - Conversation blocks and tool result blocks cannot be provided in the same turn. Issue: https://github.com/BerriAI/litellm/issues/6053
     """
     from litellm.llms.bedrock.common_utils import (
+        bedrock_converse_reads_tool_result_status,
         bedrock_converse_reasoning_target,
         bedrock_converse_rejects_assistant_prefill,
         bedrock_converse_rejects_signed_thinking,
@@ -7156,6 +7197,9 @@ def _bedrock_converse_messages_pt(
     msg_i = 0
     reasoning_target: Final = bedrock_converse_reasoning_target(model, base_model, model_info)
     drop_signed_thinking: Final = bedrock_converse_rejects_signed_thinking(model, base_model)
+    reads_tool_status: Final = functools.cache(
+        functools.partial(bedrock_converse_reads_tool_result_status, model, base_model, model_info)
+    )
 
     messages = BedrockConverseMessagesProcessor._initial_message_setup(
         messages, model, llm_provider, user_continue_message
@@ -7262,7 +7306,9 @@ def _bedrock_converse_messages_pt(
         ## MERGE CONSECUTIVE TOOL CALL MESSAGES ##
         tool_content: list[BedrockContentBlock] = []
         while msg_i < message_count and messages[msg_i]["role"] == "tool":
-            tool_call_result = _convert_to_bedrock_tool_call_result(messages[msg_i], drop_params=drop_params)
+            tool_call_result = _convert_to_bedrock_tool_call_result(
+                messages[msg_i], drop_params=drop_params, reads_status=reads_tool_status
+            )
             current_message = messages[msg_i]
 
             # Add the tool result first

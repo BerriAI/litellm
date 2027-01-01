@@ -42,7 +42,7 @@ from litellm.litellm_core_utils.reasoning_effort_utils import (
 )
 from litellm.llms.anthropic.common_utils import system_without_claude_code_billing_header
 from litellm.llms.anthropic.messages.adapters.transformation import is_anthropic_web_search_tool
-from litellm.llms.anthropic.messages.convertible_blocks import tool_result_text_parts
+from litellm.llms.anthropic.messages.convertible_blocks import tool_error_text, tool_result_text_parts
 from litellm.llms.anthropic.messages.deferred_tools import (
     DeferredToolsMode,
     client_tool_search_name,
@@ -1054,7 +1054,9 @@ class LiteLLMAnthropicToResponsesAPIAdapter:
                                     "type": "function_call_output",
                                     "call_id": tool_use_id,
                                     "output": self._tool_result_output_value(
-                                        output_text,
+                                        tool_error_text(output_text)
+                                        if tool_result_block.get("is_error") is True
+                                        else output_text,
                                         tool_file_parts,
                                         None if images_inside_breakpoint else tool_breakpoint,
                                     ),

@@ -32,6 +32,7 @@ class BedrockProviderCostMapConfig(BaseProviderCostMapConfig):
     supports_converse_reasoning_effort_block: StrictBool | None = None
     supports_converse_tool_max_items_above_10000: StrictBool | None = None
     supports_converse_tool_result_images: StrictBool | None = None
+    supports_converse_tool_result_status: StrictBool | None = None
     supports_converse_ultrafast_service_tier: StrictBool | None = None
     supports_converse_unsigned_reasoning_replay: StrictBool | None = None
     supports_embedding_image_input: StrictBool | None = None

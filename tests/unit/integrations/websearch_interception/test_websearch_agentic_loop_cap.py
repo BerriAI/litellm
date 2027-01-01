@@ -2701,6 +2701,34 @@ async def test_responses_pinned_openai_chat_completion_runs_the_search_its_web_s
 
 
 @pytest.mark.asyncio
+async def test_sdk_call_with_a_model_list_offers_its_deployment_the_search_tool_its_web_search_options_ask_for(
+    monkeypatch: pytest.MonkeyPatch,
+    respx_mock: respx.MockRouter,
+    perplexity_search: respx.Route,
+):
+    monkeypatch.setattr(litellm, "callbacks", [WebSearchInterceptionLogger(enabled_providers=["bedrock"])])
+    litellm.in_memory_llm_clients_cache.flush_cache()
+    deployment_route: Final = respx_mock.post(f"{OPENAI_COMPATIBLE_API_BASE}/responses").mock(
+        side_effect=_responses_reply_asking_for_searches_until(1)
+    )
+    name: Final = "bedrock/us.anthropic.claude-haiku-5-5"
+    deployment: Final = {
+        "model": "openai/responses/gpt-5.6",
+        "api_key": "<API_KEY>",
+        "api_base": OPENAI_COMPATIBLE_API_BASE,
+    }
+
+    await litellm.acompletion(
+        model=name,
+        model_list=[{"model_name": name, "litellm_params": deployment}],
+        messages=[{"role": "user", "content": "Who won the last World Cup?"}],
+        web_search_options={},
+    )
+
+    assert INTERNAL_TOOL_NAME in offered_tool_names(json.loads(deployment_route.calls[0].request.content))
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("set_globally", [False, True], ids=["per-call fallbacks", "litellm.model_fallbacks"])
 async def test_sdk_fallback_to_a_provider_without_interception_is_never_offered_the_internal_search_tool(
     set_globally: bool,
@@ -2864,7 +2892,7 @@ async def test_responses_pinned_chat_completion_drops_web_search_options_the_dep
     monkeypatch.setattr(litellm, "callbacks", [WebSearchInterceptionLogger(enabled_providers=["openai"])])
     litellm.in_memory_llm_clients_cache.flush_cache()
     responses_route: Final = respx_mock.post(f"{OPENAI_COMPATIBLE_API_BASE}/responses").mock(
-        side_effect=_responses_reply_asking_for_searches_until(0)
+        side_effect=_responses_reply_asking_for_searches_until(1)
     )
 
     response: Final = await litellm.acompletion(

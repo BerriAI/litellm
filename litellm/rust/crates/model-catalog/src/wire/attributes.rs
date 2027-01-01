@@ -389,6 +389,7 @@ provider_config! {
         supports_converse_reasoning_effort_block: bool,
         supports_converse_tool_max_items_above_10000: bool,
         supports_converse_tool_result_images: bool,
+        supports_converse_tool_result_status: bool,
         supports_converse_ultrafast_service_tier: bool,
         supports_converse_unsigned_reasoning_replay: bool,
         supports_embedding_image_input: bool,
