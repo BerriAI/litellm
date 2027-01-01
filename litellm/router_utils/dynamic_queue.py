@@ -308,6 +308,14 @@ class DynamicQueue:
     def attempt(self, request: WaitRequest, admitted: Admitted) -> Attempt:
         return Attempt(self._backend, self._timer, request, admitted.grant)
 
+    async def report_congestion(
+        self, capacity: str, waiter_id: str, outcome: MatchingFailure
+    ) -> None | CoordinationUnavailable:
+        sent: Final = asyncio.create_task(self._backend.report(capacity, waiter_id, PassThrough(0), outcome))
+        if not await _clean_up(self._timer, _operation_s(self._backend), sent):
+            return CoordinationUnavailable(reason=OPERATION_TIMED_OUT)
+        return sent.result()
+
     def _delay(self, waiting: Waiting) -> float:
         settings: Final = self._backend.settings
         if waiting.ahead is None and waiting.probe_in_ms is not None:

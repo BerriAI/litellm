@@ -124,6 +124,7 @@ from litellm.llms.custom_httpx.stream_close import (
 from litellm.responses.streaming_iterator import BaseResponsesAPIStreamingIterator
 from litellm.router_rust.invoke.slots import hold_slot_until_closed
 from litellm.router_rust.surface.health import failure_already_logged, logged_call
+from litellm.router_utils.dynamic_queue_router import bound_request_queue
 from litellm.types.llms.openai import ResponsesAPIStreamEvents
 from litellm.types.utils import CostBreakdown, ModelResponse, ModelResponseStream, Usage
 
@@ -132,6 +133,7 @@ if TYPE_CHECKING:
     from litellm.redis.stores.router_pod_sessions import PodAttemptLease
     from litellm.router_python_host import PythonHost
     from litellm.router_rust.core import RustCore
+    from litellm.router_utils.dynamic_queue_router import RequestQueue
     from litellm.router_utils.pre_call_checks.continuation_prefill_check import ContinuationOutput, ContinuedPartial
     from litellm.types.llms.openai import ResponseAPIUsage, ResponseIncompleteEvent, ResponsesAPIResponse
 
@@ -204,6 +206,10 @@ class StreamAttempt:
     caller_key_origin: str | None = None
     # The sync call's total_timeout, which still decides whether a fallback starts after the call has returned.
     total_deadline: TotalDeadline | None = None
+    # The request's dynamic queue, kept so a mid-stream fallback waits in the same queue and budget.
+    request_queue: "RequestQueue | None" = None
+    # The dynamic queue capacity this attempt was admitted on, to report a mid-stream 429 or 529.
+    queue_capacity: str | None = None
     outcome_reported: bool = False
     # A text-completion stream's provider error before its first chunk counts nothing, as it does when
     # the client reads that chunk, so only the router's own first-output expiry is held against it.
@@ -283,14 +289,15 @@ class StreamAttempt:
     async def fallback(self, trigger: BaseException, request: Mapping[str, object] | None = None) -> object:
         """The fallback walk for this stream's failure; raises when no fallback answers."""
         await self.release_stream_resources()
-        return await self.core.recover_stream(
-            "fallback",
-            self.op,
-            request or self.request,
-            {**self.origin(), "resumes_output": request is not None},
-            trigger,
-            caller_key_origin=self.caller_key_origin,
-        )
+        with bound_request_queue(self.request_queue):
+            return await self.core.recover_stream(
+                "fallback",
+                self.op,
+                request or self.request,
+                {**self.origin(), "resumes_output": request is not None},
+                trigger,
+                caller_key_origin=self.caller_key_origin,
+            )
 
     def total_timeout_spent(self) -> bool:
         return self.total_deadline is not None and self.total_deadline.remaining() == 0
@@ -305,16 +312,17 @@ class StreamAttempt:
     async def retry(self, trigger: BaseException) -> "tuple[object, int, int] | BaseException":
         """A same-group retry: the retried response with the retry count and budget, or the newest failure."""
         await self.release_stream_resources()
-        retried: Final = await self.core.retry_stream(
-            self.op,
-            self.request,
-            self.origin(),
-            trigger,
-            pod_scope=self.core.pod_scope(
-                self.core.called_pod(self.deployment_id, self.kwargs, sync=False), sync=False
-            ),
-            caller_key_origin=self.caller_key_origin,
-        )
+        with bound_request_queue(self.request_queue):
+            retried: Final = await self.core.retry_stream(
+                self.op,
+                self.request,
+                self.origin(),
+                trigger,
+                pod_scope=self.core.pod_scope(
+                    self.core.called_pod(self.deployment_id, self.kwargs, sync=False), sync=False
+                ),
+                caller_key_origin=self.caller_key_origin,
+            )
         if len(retried) == 3:
             return retried
         failure, self.failover_excluded = retried
@@ -410,15 +418,33 @@ class StreamAttempt:
             provider_error(error), self.kwargs, self.generic
         )
 
+    def _congestion_recording(self, error: BaseException) -> Coroutine[object, None, None] | None:
+        if self.request_queue is None or self.queue_capacity is None or not self.request_queue.coordinated:
+            return None
+        from litellm.router_rust.core import retry_after_seconds
+        from litellm.router_utils.dynamic_queue import MatchingFailure
+
+        cause: Final = provider_error(error)
+        outcome: Final = self.request_queue.router.outcome_of(cause, retry_after_seconds(cause))
+        if not isinstance(outcome, MatchingFailure):
+            return None
+        return self.request_queue.report_congestion(self.queue_capacity, outcome)
+
     def report_failure(self, error: BaseException) -> None:
         """The stream failed after it opened: count the failure, cool down by the rules and count one
         more request (``async_deployment_callback_on_failure``), in the background."""
-        if self._claim() and not self._exempt(error, "async_failure"):
-            self.failure_recording = _record_in_background(
-                self.core.report_stream_failure(
-                    self.failure_logged(error), self._callbacks(sync=False), sent=self.request
-                )
+        if not self._claim():
+            return
+        congestion: Final = self._congestion_recording(error)
+        if not self._exempt(error, "async_failure"):
+            failure: Final = self.core.report_stream_failure(
+                self.failure_logged(error), self._callbacks(sync=False), sent=self.request
             )
+            self.failure_recording = _record_in_background(
+                _record_both(congestion, failure) if congestion is not None else failure
+            )
+        elif congestion is not None:
+            self.failure_recording = _record_in_background(congestion)
 
     async def failure_recorded(self) -> None:
         """Wait for the stream's failure to be recorded, if one is being recorded."""
@@ -477,6 +503,15 @@ def _record_in_background(recording: Coroutine[object, None, object]) -> "asynci
     _RECORDINGS.add(task)
     task.add_done_callback(_RECORDINGS.discard)
     return task
+
+
+async def _record_both(first: Coroutine[object, None, object], second: Coroutine[object, None, object]) -> None:
+    try:
+        _ = await first
+    except Exception as error:  # noqa: BLE001  # a congestion report never blocks the stream failure record
+        verbose_router_logger.warning("a stream's queue congestion was not recorded: %s", error)
+    finally:
+        _ = await second
 
 
 def _record_now(recording: Callable[[], object]) -> None:

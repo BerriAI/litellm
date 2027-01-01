@@ -1,7 +1,7 @@
 """The router's side of ``dynamic_queue``: the ``router_settings.dynamic_queue`` block, the queue time each request
 owns across its attempts, per-attempt admission, and the public errors a refused wait raises.
 
-Enabled, every async non-streaming chat completion attempt on a deployment the router owns and picked as it always
+Enabled, every async chat completion attempt on a deployment the router owns and picked as it always
 does waits for that deployment's turn, and its outcome is reported back. Only a failure whose provider answered 429 or
 529 congests a deployment. A full queue or a spent queue time ends the request with no retry, fallback or cooldown.
 When the queue's Redis cannot be reached, the request goes on as it would without the queue.
@@ -164,6 +164,18 @@ class RequestQueue:
 
     def lose_coordination(self) -> None:
         self.coordinated = False
+
+    async def report_congestion(self, capacity: str, outcome: MatchingFailure) -> None:
+        """Report a provider 429 or 529 raised after a stream opened, so later attempts on ``capacity`` wait."""
+        if not self.coordinated:
+            return
+        queue: Final = self.router.queue()
+        if isinstance(queue, CoordinationUnavailable):
+            self.lose_coordination()
+            return
+        reported: Final = await queue.report_congestion(capacity, f"{self._request_id}:stream", outcome)
+        if isinstance(reported, CoordinationUnavailable):
+            self.lose_coordination()
 
     def _budget_s(self) -> float:
         deadline: Final = self._deadline or async_total_deadline()
