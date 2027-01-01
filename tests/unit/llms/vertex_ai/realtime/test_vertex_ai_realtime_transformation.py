@@ -1124,3 +1124,108 @@ async def test_vertex_live_translate_setup_carries_the_client_translation_config
     setup: Final = _LIVE_SETUP_FRAME.validate_json(backend_frames[0])["setup"]
     assert setup["model"] == "projects/my-proj/locations/global/publishers/google/models/gemini-4-live-translate"
     assert setup["generationConfig"]["translationConfig"] == {"targetLanguageCode": "es"}
+
+
+def test_vertex_gemini_4_live_translate_routes_global_and_passes_health_mode(
+    local_model_cost_map: None,
+) -> None:
+    from litellm.llms.vertex_ai.realtime.transformation import vertex_realtime_config
+
+    cfg: Final = vertex_realtime_config(
+        model="gemini-4-live-translate",
+        access_token="tok",
+        resolve_access_token=AsyncMock(return_value="tok"),
+        project="my-proj",
+        location=None,
+        drop_params=False,
+    )
+
+    assert isinstance(cfg, VertexAIRealtimeConfig)
+    assert cfg.get_complete_url(api_base=None, model="gemini-4-live-translate") == (
+        "wss://aiplatform.googleapis.com/ws/google.cloud.aiplatform.v1.LlmBidiService/BidiGenerateContent"
+    )
+    assert VertexAIRealtimeConfig.health_check_mode("gemini-4-live-translate") == "realtime"
+
+
+def test_vertex_session_configuration_request_sets_default_translation_config_only_for_translation_models(
+    local_model_cost_map: None,
+) -> None:
+    cfg: Final = VertexAIRealtimeConfig(access_token="tok", project="my-proj", location="global")
+
+    translate_setup: Final = _LIVE_SETUP_FRAME.validate_json(
+        cfg.session_configuration_request("gemini-4-live-translate")
+    )["setup"]
+    live_setup: Final = json.loads(cfg.session_configuration_request("gemini-3.8-live"))["setup"]
+
+    assert translate_setup["generationConfig"]["translationConfig"] == {"targetLanguageCode": "en"}
+    assert "translationConfig" not in live_setup["generationConfig"]
+
+
+@pytest.mark.parametrize("drop_params", [False, True])
+def test_vertex_live_translation_accepts_and_forwards_expanded_prebuilt_voices(
+    local_model_cost_map: None, drop_params: bool
+) -> None:
+    cfg: Final = VertexAIRealtimeConfig(
+        access_token="tok", project="my-proj", location="global", drop_params=drop_params
+    )
+    voice: Final = "es-ES-Chirp3-HD-Aoede"
+    session: Final[dict[str, object]] = {"voice": voice}
+
+    assert cfg.setup_session_update_rejection("gemini-4-live-translate", session, setup_sent=False) is None
+    messages: Final = cfg.transform_realtime_request(
+        json.dumps({"type": "session.update", "session": session}),
+        "gemini-4-live-translate",
+        session_configuration_request=None,
+    )
+    speech_config: Final = json.loads(messages[0])["setup"]["generationConfig"]["speechConfig"]
+    assert speech_config["voiceConfig"]["prebuiltVoiceConfig"]["voiceName"] == voice
+
+
+def test_vertex_non_translation_model_rejects_expanded_prebuilt_voice(local_model_cost_map: None) -> None:
+    cfg: Final = VertexAIRealtimeConfig(access_token="tok", project="my-proj", location="us-central1")
+
+    rejection: Final = cfg.setup_session_update_rejection(
+        "gemini-3.8-live", {"voice": "es-ES-Chirp3-HD-Aoede"}, setup_sent=False
+    )
+
+    assert rejection is not None
+    assert (rejection.code, rejection.param) == ("invalid_value", "session.voice")
+
+
+def test_vertex_gemini_4_live_translate_resolves_and_bills_audio_tokens(local_model_cost_map: None) -> None:
+    model_info: Final = litellm.get_model_info("vertex_ai/gemini-4-live-translate")
+    assert model_info["mode"] == "realtime"
+
+    cfg: Final = VertexAIRealtimeConfig(access_token="tok", project="my-proj", location="global")
+    transform_input: Final = {
+        "session_configuration_request": cfg.session_configuration_request("gemini-4-live-translate"),
+        "current_output_item_id": None,
+        "current_response_id": None,
+        "current_conversation_id": None,
+        "current_delta_chunks": [],
+        "current_item_chunks": [],
+        "current_delta_type": None,
+    }
+    usage_frame: Final = json.dumps(
+        {
+            "usageMetadata": {
+                "promptTokenCount": 25,
+                "candidatesTokenCount": 25,
+                "totalTokenCount": 50,
+                "promptTokensDetails": [{"modality": "AUDIO", "tokenCount": 25}],
+                "candidatesTokensDetails": [{"modality": "AUDIO", "tokenCount": 25}],
+            }
+        }
+    )
+
+    cfg.transform_realtime_response(usage_frame, "gemini-4-live-translate", MagicMock(), transform_input)
+    flushed: Final = cfg.unbilled_response_on_session_close("gemini-4-live-translate")
+    assert flushed is not None
+
+    cost: Final = litellm.completion_cost(
+        completion_response=flushed["response"],
+        model="vertex_ai/gemini-4-live-translate",
+    )
+    assert cost == pytest.approx(
+        25 * model_info["input_cost_per_audio_token"] + 25 * model_info["output_cost_per_audio_token"]
+    )
