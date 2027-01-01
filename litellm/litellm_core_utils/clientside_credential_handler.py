@@ -93,11 +93,16 @@ _ADMIN_CONFIG_FIELDS_TO_CLEAR_ON_BASE_OVERRIDE: Final = _admin_config_fields_to_
 UPSTREAM_BOUND_PARAMS: Final = frozenset((*clientside_credential_keys, *_ADMIN_CONFIG_FIELDS_TO_CLEAR_ON_BASE_OVERRIDE))
 CREDENTIAL_AND_ENDPOINT_PARAMS: Final = UPSTREAM_BOUND_PARAMS | frozenset(
     (
+        "custom_llm_provider",
+        "deployment_url",
         "gemini_api_key",
         "gigachat_access_token",
+        "gigachat_auth_url",
+        "gigachat_scope",
         "headers",
         "litellm_credential_name",
         "provider_specific_header",
+        "sagemaker_base_url",
         "secret_fields",
         "token",
         "use_xai_oauth",
