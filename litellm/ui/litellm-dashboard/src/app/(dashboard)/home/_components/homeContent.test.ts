@@ -1,6 +1,14 @@
 import { describe, expect, it } from "vitest";
 import type { BlogPost } from "@/app/(dashboard)/hooks/blogPosts/useBlogPosts";
-import { DAY_ZERO_TAG, cardProvider, cardSummary, cardTitle, firstSentence, latestLaunches } from "./homeContent";
+import {
+  DAY_ZERO_TAG,
+  cardProvider,
+  cardSummary,
+  cardTitle,
+  firstSentence,
+  formatRelativeDate,
+  latestLaunches,
+} from "./homeContent";
 
 const post = (title: string, date: string, tags: string[] = [DAY_ZERO_TAG]): BlogPost => ({
   title,
@@ -71,5 +79,21 @@ describe("card fields", () => {
     expect(cardProvider(argon)).toBe("gemini");
     expect(cardProvider(legacy)).toBe("xai");
     expect(cardProvider(post("x", "2026-10-01", ["nano banana", DAY_ZERO_TAG]))).toBeUndefined();
+  });
+});
+
+describe("formatRelativeDate", () => {
+  it.each([
+    ["2026-12-29", "2026-12-29T08:00:00", "today"],
+    ["2026-12-29", "2026-12-29T18:00:00", "today"],
+    ["2026-12-28", "2026-12-29T23:59:00", "yesterday"],
+    ["2026-12-28", "2026-12-29T00:01:00", "yesterday"],
+    ["2026-12-27", "2026-12-29T18:00:00", "2 days ago"],
+    ["2026-03-08", "2026-03-09T00:01:00", "yesterday"],
+    ["2026-11-01", "2026-11-02T00:01:00", "yesterday"],
+    ["2026-12-30", "2026-12-29T18:00:00", "today"],
+    ["invalid-date", "2026-12-29T18:00:00", "invalid-date"],
+  ])("formats %s at %s as %s", (published, now, expected) => {
+    expect(formatRelativeDate(published, new Date(now))).toBe(expected);
   });
 });

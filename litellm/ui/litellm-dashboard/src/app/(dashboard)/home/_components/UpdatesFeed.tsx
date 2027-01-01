@@ -7,21 +7,10 @@ import { useBlogPostsHidden } from "@/app/(dashboard)/hooks/blogPosts/useBlogPos
 import { Button } from "@/components/ui/button";
 import { Skeleton } from "@/components/ui/skeleton";
 
+import { formatRelativeDate } from "./homeContent";
+
 export const BLOG_URL = "https://docs.litellm.ai/blog";
 const MAX_ROWS = 6;
-const DAY_MS = 86_400_000;
-
-const relativeTime = new Intl.RelativeTimeFormat("en", { numeric: "auto" });
-
-export const formatRelativeDate = (isoDate: string, now: Date = new Date()): string => {
-  const published = new Date(`${isoDate}T00:00:00`);
-  if (Number.isNaN(published.getTime())) return isoDate;
-  const days = Math.max(0, Math.round((now.getTime() - published.getTime()) / DAY_MS));
-  if (days < 7) return relativeTime.format(-days, "day");
-  if (days < 30) return relativeTime.format(-Math.round(days / 7), "week");
-  if (days < 365) return relativeTime.format(-Math.round(days / 30), "month");
-  return relativeTime.format(-Math.round(days / 365), "year");
-};
 
 const Row = ({ children }: { children: React.ReactNode }) => (
   <li className="flex gap-3 py-3">
