@@ -3981,6 +3981,7 @@ class AnthropicConfig(AnthropicModelInfo, BaseConfig):
         ]
         if server_tool_calls:
             provider_specific_fields["server_tool_calls"] = server_tool_calls
+            provider_specific_fields["text_length"] = text_before[-1]
 
         stop_reason_fields: Final = stop_reason_provider_specific_fields(
             STOP_REASON_FIELDS.validate_python(completion_response)

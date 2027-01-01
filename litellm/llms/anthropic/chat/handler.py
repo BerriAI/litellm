@@ -1748,6 +1748,8 @@ class ModelResponseIterator:
             )
             refusal_fields: Final = refusal_params(provider_specific_fields)
             self._streamed_text_length += len(text)
+            if type_chunk == "message_delta" and self._server_tool_calls:
+                provider_specific_fields["text_length"] = self._streamed_text_length
 
             returned_chunk: Final = ModelResponseStream(
                 choices=[

@@ -3,6 +3,7 @@ import itertools
 import json
 import logging
 import sys
+import tracemalloc
 from collections import deque
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass
@@ -12446,6 +12447,59 @@ def test_a_tool_turn_with_searches_run_at_once_goes_back_as_claude_wrote_it(loca
     )
 
     assert request["messages"][1] == {"role": "assistant", "content": list(written)}
+
+
+_WRITTEN_AROUND_A_SEARCH: Final = (
+    {"type": "text", "text": "Let me look that up."},
+    *_finished_search("srvtoolu_capital"),
+    _signed_thinking("answer"),
+    {"type": "text", "text": "Tokyo is the capital."},
+)
+
+
+def _returned_reply(written: tuple[dict, ...]) -> dict:
+    reply: Final = _transform_message_body({**_refusal_message_body("end_turn", None), "content": list(written)})
+    return json.loads(reply.choices[0].message.model_dump_json(exclude_none=True))
+
+
+def test_a_search_answer_edited_before_it_goes_back_keeps_its_text_whole(local_model_cost_map):
+    returned: Final = _returned_reply(_WRITTEN_AROUND_A_SEARCH)
+    edited: Final = {**returned, "content": returned["content"].replace("Tokyo", "<LOCATION>")}
+
+    request: Final = _chat_request(
+        AnthropicConfig(),
+        UNFLAGGED_CLAUDE,
+        [{"role": "user", "content": "Capital of Japan?"}, edited, {"role": "user", "content": "And France?"}],
+    )
+
+    assert [block["text"] for block in request["messages"][1]["content"] if block["type"] == "text"] == [
+        edited["content"]
+    ]
+
+
+def test_a_server_call_placed_far_past_its_turn_is_replayed_without_memory_growing_with_the_position(
+    local_model_cost_map,
+):
+    returned: Final = _returned_reply(_WRITTEN_AROUND_A_SEARCH)
+    fields: Final = returned["provider_specific_fields"]
+    misplaced: Final = {
+        **returned,
+        "provider_specific_fields": {
+            **fields,
+            "server_tool_calls": [{**call, "index": 2_000_000} for call in fields["server_tool_calls"]],
+        },
+    }
+    history: Final = [{"role": "user", "content": "Capital of Japan?"}, misplaced, {"role": "user", "content": "And France?"}]
+
+    tracemalloc.start()
+    try:
+        request: Final = _chat_request(AnthropicConfig(), UNFLAGGED_CLAUDE, history)
+        _, peak = tracemalloc.get_traced_memory()
+    finally:
+        tracemalloc.stop()
+
+    assert peak < 20_000_000
+    assert [block["type"] for block in request["messages"][1]["content"]].count("server_tool_use") == 1
 
 
 @_PAUSED_SEARCH_TURNS

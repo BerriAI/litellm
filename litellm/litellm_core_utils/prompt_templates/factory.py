@@ -2642,6 +2642,8 @@ def _text_of_a_placeable_turn(
         return None
     if provider_fields.get("compaction_blocks") or len(raw_thinking) != len(thinking_blocks):
         return None
+    if provider_fields.get("text_length") != len(content or ""):
+        return None
     return (content or "") if _results_answer_own_or_carried_calls(message, provider_fields, carried_ids) else None
 
 
@@ -2724,8 +2726,10 @@ def _server_tool_turn_in_written_order(
     """
     An unstreamed reply gives each tool call its block ``index``, and each server call and thinking block
     the length of the text written before it, so a turn goes back exactly as Claude wrote it, which a
-    resumed answer needs. ``None`` when those leave any block's place open, as after a stream. The results
-    of an earlier reply's calls, which a resumed reply starts with, sit ahead of the blocks placed here.
+    resumed answer needs. ``None`` when those leave any block's place open, as after a stream, or when the
+    text no longer has the ``text_length`` the reply recorded, since a client or guardrail that edits it moves
+    every cut. The results of an earlier reply's calls, which a resumed reply starts with, sit ahead of the
+    blocks placed here.
     """
     raw_thinking: Final = as_object_list(with_forwarded_text_offsets(message, message.get("thinking_blocks"))) or []
     carried_ids: Final = _server_tool_result_ids(carried_results)
@@ -2752,8 +2756,10 @@ def _server_tool_turn_in_written_order(
     taken: Final = tuple(
         itertools.chain.from_iterable(range(placed.position, placed.position + placed.width) for placed in tool_entries)
     )
+    if len(frozenset(taken)) != len(taken) or max(taken) >= len(taken) + len(free_entries):
+        return None
     gaps: Final = sorted(frozenset(range(max(taken) + 1)) - frozenset(taken))
-    if len(frozenset(taken)) != len(taken) or len(free_entries) < len(gaps):
+    if len(free_entries) < len(gaps):
         return None
     by_position: Final = MappingProxyType(
         {
