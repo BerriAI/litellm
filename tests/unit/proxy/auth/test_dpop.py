@@ -53,6 +53,68 @@ def test_a_server_behind_a_tls_ending_proxy_accepts_only_the_https_form_of_its_o
     assert (opened is not None) is accepted
 
 
+@pytest.mark.parametrize(
+    "server_url, proof_url, accepted",
+    [
+        ("https://llm.example.com/v1/responses", "https://llm.example.com:443/v1/responses", True),
+        ("https://llm.example.com:443/v1/responses", "https://llm.example.com/v1/responses", True),
+        ("https://llm.example.com/v1/responses", "https://llm.example.com:/v1/responses", True),
+        ("https://llm.example.com/v1/responses", "HTTPS://LLM.Example.COM/v1/responses", True),
+        ("https://LLM.example.com/v1/responses", "https://llm.example.com/v1/responses", True),
+        ("http://llm.example.com:80/v1/responses", "http://llm.example.com/v1/responses", True),
+        ("http://llm.example.com:80/v1/responses", "https://llm.example.com/v1/responses", True),
+        ("http://llm.example.com/v1/responses", "https://llm.example.com:443/v1/responses", True),
+        ("https://[::1]/v1/responses", "https://[::1]:443/v1/responses", True),
+        ("https://llm.example.com/v1/a~b", "https://llm.example.com/v1/a%7Eb", True),
+        ("https://llm.example.com/v1/a%2Fb", "https://llm.example.com/v1/a%2fb", True),
+        ("https://llm.example.com", "https://llm.example.com/", True),
+        ("https://llm.example.com/v1/responses", "https://llm.example.com/V1/responses", False),
+        ("https://llm.example.com/v1/a/b", "https://llm.example.com/v1/a%2Fb", False),
+        ("https://llm.example.com/v1/responses", "http://llm.example.com:443/v1/responses", False),
+        ("https://llm.example.com/v1/responses", "https://llm.example.com:80/v1/responses", False),
+        ("https://llm.example.com/v1/responses", "https://llm.example.com:8443/v1/responses", False),
+        ("https://llm.example.com/v1/responses", "https://llm.example.com./v1/responses", False),
+        ("https://llm.example.com/v1/responses", "https://llm.example.com/v1/responses?x=1", False),
+        ("https://llm.example.com/v1/responses", "https://llm.example.com/v1/responses#x", False),
+        ("https://llm.example.com/v1/responses", "https://user@llm.example.com/v1/responses", False),
+        ("https://llm.example.com/v1/responses", "https://llm.example.com:99999/v1/responses", False),
+        ("https://llm.example.com/v1/responses", "https://llm.example.com:https/v1/responses", False),
+        ("https://llm.example.com/v1/responses", "wss://llm.example.com/v1/responses", False),
+        ("https://llm.example.com/v1/responses", "//llm.example.com/v1/responses", False),
+        ("https://llm.example.com/v1/responses", "", False),
+        ("https://llm.example.com/v1/responses", "https://llm.exam\tple.com/v1/responses", False),
+        ("https://llm.example.com/v1/responses", " https://llm.example.com/v1/responses", False),
+        ("https://llm.example.com/v1/responses", "https://llm.example.com/v1/responses\n", False),
+        ("https://llm.example.com/v1/responses", 443, False),
+    ],
+)
+def test_a_proof_names_this_server_under_any_spelling_of_the_same_uri(server_url, proof_url, accepted):
+    opened = open_dpop_proof(dpop_proof(url=proof_url), method="POST", url=server_url, now=time.time())
+    assert (opened is not None) is accepted
+
+
+@pytest.mark.parametrize(
+    "issued_at, accepted",
+    [
+        (1000, True),
+        (1000.5, True),
+        (940, True),
+        (1060, True),
+        (939.5, False),
+        (1060.5, False),
+        (True, False),
+        (False, False),
+        ("1000", False),
+        (float("nan"), False),
+        (float("inf"), False),
+        (float("-inf"), False),
+    ],
+)
+def test_a_proof_issued_at_any_numeric_date_inside_the_window_is_accepted(issued_at, accepted):
+    opened = open_dpop_proof(dpop_proof(iat=issued_at), method="POST", url=URL, now=1000.0)
+    assert (opened is not None) is accepted
+
+
 def _signed_by_another_key():
     header, payload, _ = dpop_proof().split(".")
     return ".".join((header, payload, dpop_proof(OTHER_KEY).split(".")[2]))
