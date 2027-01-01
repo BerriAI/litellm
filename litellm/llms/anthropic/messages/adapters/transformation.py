@@ -19,6 +19,7 @@ from litellm.litellm_core_utils.core_helpers import (
 )
 from litellm.litellm_core_utils.get_model_cost_map import GetModelCostMap
 from litellm.litellm_core_utils.hidden_params import fireworks_provider_headers_hidden_params, get_hidden_params
+from litellm.litellm_core_utils.safe_json_dumps import escape_surrogates
 from litellm.litellm_core_utils.tool_fields import truncate_tool_name
 from litellm.llms.anthropic.chat.transformation import AnthropicConfig, openai_service_tier
 from litellm.llms.anthropic.common_utils import (
@@ -910,7 +911,9 @@ class LiteLLMAnthropicMessagesAdapter:
                                 tool_name = truncate_tool_name(content.get("name", ""))
                                 function_chunk: ChatCompletionToolCallFunctionChunk = {
                                     "name": tool_name,
-                                    "arguments": json.dumps(content.get("input", {})),
+                                    "arguments": escape_surrogates(
+                                        json.dumps(content.get("input", {}), ensure_ascii=False)
+                                    ),
                                 }
                                 signature = self._extract_signature_from_tool_use_content(
                                     cast(dict[str, object], content)

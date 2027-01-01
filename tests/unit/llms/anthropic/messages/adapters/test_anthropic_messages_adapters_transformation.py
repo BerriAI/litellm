@@ -1168,6 +1168,35 @@ def test_translate_anthropic_messages_to_openai_converts_midturn_system_correcti
     ]
 
 
+@pytest.mark.parametrize(
+    "tool_input, expected_arguments",
+    [
+        ({"city": "กรุงเทพมหานคร"}, '{"city": "กรุงเทพมหานคร"}'),
+        ({"จังหวัด": "น่าน"}, '{"จังหวัด": "น่าน"}'),
+        ({"note": "ฝนตก 😀"}, '{"note": "ฝนตก 😀"}'),
+        ({"note": "ฝน \ud83d"}, '{"note": "ฝน \\ud83d"}'),
+        ({"city": "Paris"}, '{"city": "Paris"}'),
+    ],
+    ids=("thai-value", "thai-key", "emoji", "lone-surrogate", "ascii"),
+)
+def test_translate_anthropic_messages_to_openai_keeps_non_ascii_tool_input_readable(
+    tool_input: dict[str, str], expected_arguments: str
+) -> None:
+    result: Final = LiteLLMAnthropicMessagesAdapter().translate_anthropic_messages_to_openai(
+        messages=[
+            {
+                "role": "assistant",
+                "content": [{"type": "tool_use", "id": "toolu_1", "name": "get_weather", "input": tool_input}],
+            }
+        ],
+        model="hosted_vllm/gpt-oss-20b",
+    )
+
+    arguments: Final = result[0]["tool_calls"][0]["function"]["arguments"]
+    assert arguments == expected_arguments
+    assert json.loads(arguments.encode("utf-8")) == tool_input
+
+
 def test_translate_anthropic_messages_to_openai_preserves_midturn_system_cache_control():
     """
     `cache_control` on an in-sequence system text block survives, matching how the

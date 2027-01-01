@@ -21,6 +21,7 @@ from litellm.litellm_core_utils.prompt_templates.file_id_utils import (
 from litellm.litellm_core_utils.reasoning_effort_utils import (
     reasoning_effort_from_thinking,
 )
+from litellm.litellm_core_utils.safe_json_dumps import escape_surrogates
 from litellm.llms.base_llm.chat.transformation import ChatCallTarget
 from litellm.secret_managers.main import get_secret_str
 from litellm.types.llms.openai import (
@@ -59,7 +60,9 @@ def _tool_use_as_tool_call(part: Mapping[str, object]) -> ChatCompletionAssistan
             "type": "function",
             "function": {
                 "name": part.get("name"),
-                "arguments": tool_input if isinstance(tool_input, str) else json.dumps(tool_input),
+                "arguments": tool_input
+                if isinstance(tool_input, str)
+                else escape_surrogates(json.dumps(tool_input, ensure_ascii=False)),
             },
         },
     )
