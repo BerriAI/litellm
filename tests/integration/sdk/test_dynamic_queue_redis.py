@@ -345,6 +345,85 @@ async def test_a_full_queue_refuses_until_a_waiter_passes_its_deadline(capacity:
 
 
 @pytest.mark.asyncio
+async def test_abandon_after_an_admit_retry_leaves_no_waiter_to_take_the_next_probe(
+    capacity: str, workers: WorkerFactory
+) -> None:
+    clock: Final = SharedClock()
+    first, second = workers.pair(clock, max_waiting=2)
+    await _congest(first, capacity)
+    request: Final = WaitRequest(capacity, "cancelled", 0)
+    assert isinstance(await first.admit(request, FAR), Waiting)
+    assert isinstance(await first.admit(request, FAR), Waiting)
+    assert await first.abandon(capacity, request.waiter_id) is None
+
+    clock.ms = 1_000
+    assert isinstance(await second.admit(WaitRequest(capacity, "next", 0), FAR), Probe)
+
+
+@pytest.mark.asyncio
+async def test_admit_retry_in_a_full_queue_keeps_the_original_deadline(capacity: str, workers: WorkerFactory) -> None:
+    clock: Final = SharedClock()
+    first, second = workers.pair(clock, max_waiting=1)
+    await _congest(first, capacity)
+    request: Final = WaitRequest(capacity, "first", 0)
+    assert isinstance(await first.admit(request, 1_000), Waiting)
+
+    clock.ms = 250
+    assert isinstance(await first.admit(request, 1_000), Waiting)
+    assert isinstance(await second.admit(WaitRequest(capacity, "other", 0), FAR), QueueFull)
+    clock.ms = 1_000
+    assert isinstance(await first.admit(request, 1_000), Gone)
+    assert isinstance(await second.admit(WaitRequest(capacity, "next", 0), FAR), Probe)
+
+
+@pytest.mark.asyncio
+async def test_admit_retry_preserves_readiness_and_fifo_order_during_recovery(
+    capacity: str, workers: WorkerFactory
+) -> None:
+    clock: Final = SharedClock()
+    first, second = workers.pair(clock, required_successes=1)
+    await _congest(first, capacity)
+    request: Final = WaitRequest(capacity, "first", 0)
+    assert isinstance(await first.admit(request, FAR, ready_in_ms=1_500), Waiting)
+    await _enqueue(capacity, [("next", 0, second)])
+
+    clock.ms = 1_000
+    probe: Final = await second.admit(WaitRequest(capacity, "probe", -1), FAR)
+    assert isinstance(probe, Probe)
+    assert await second.report(capacity, "probe", probe, Succeeded()) is None
+    clock.ms = 1_500
+    assert isinstance(await first.admit(request, FAR, ready_in_ms=1_500), Released)
+    assert isinstance(await second.poll(capacity, "next"), Released)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("queued", [True, False], ids=["poll", "admit"])
+async def test_retrying_a_probe_reply_returns_the_same_token_without_renewing_the_lease(
+    capacity: str, workers: WorkerFactory, queued: bool
+) -> None:
+    clock: Final = SharedClock()
+    first, second = workers.pair(clock, lease_ms=3_000, liveness_ms=FAR)
+    await _congest(first, capacity)
+    request: Final = WaitRequest(capacity, "owner", 0)
+    if queued:
+        assert isinstance(await first.admit(request, FAR), Waiting)
+
+    async def claim() -> AdmitReply:
+        return await first.poll(capacity, "owner") if queued else await first.admit(request, FAR)
+
+    clock.ms = 1_000
+    probe: Final = await claim()
+    assert isinstance(probe, Probe)
+    clock.ms = 1_250
+    assert await claim() == probe
+    assert isinstance(await second.admit(WaitRequest(capacity, "next", 0), FAR), Waiting)
+    clock.ms = 4_000
+    assert isinstance(await claim(), Gone)
+    assert isinstance(await second.poll(capacity, "next"), Probe)
+    assert await first.renew(capacity, "owner", probe.token) is False
+
+
+@pytest.mark.asyncio
 async def test_an_abandoned_waiter_frees_its_place_on_every_worker(capacity: str, workers: WorkerFactory) -> None:
     clock: Final = SharedClock()
     first, second = workers.pair(clock, max_waiting=1)
