@@ -10313,7 +10313,7 @@ def read_config_args(config_path) -> object:
         import os
 
         os.getcwd()
-        with open(config_path, "r") as config_file:
+        with open(config_path, "r", encoding="utf-8") as config_file:
             config: Final = _OPAQUE_VALUE.validate_python(json.load(config_file))
 
         # read keys/ values from config file and return them

@@ -14697,3 +14697,11 @@ def test_remove_strict_from_schema_keeps_a_schema_named_strict_and_drops_the_key
         name_map: {"strict": {"type": "object"}, "query": {"type": "string"}},
         "required": ["strict", "query"],
     }
+
+
+def test_read_config_args_reads_utf8_json(tmp_path: Path) -> None:
+    config_path: Final = tmp_path / "config.json"
+    expected: Final = {"model": "gpt-4o", "note": "café — 日本語"}
+    config_path.write_text(json.dumps(expected, ensure_ascii=False), encoding="utf-8")
+
+    assert litellm.utils.read_config_args(config_path) == expected
