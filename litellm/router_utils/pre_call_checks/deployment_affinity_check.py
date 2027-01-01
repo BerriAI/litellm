@@ -126,11 +126,13 @@ class DeploymentAffinityCheck(CustomLogger):
         | None = None,
         registered_deployment_ids: Callable[[str, str | None], Sequence[str]] | None = None,
         deployments_named: Callable[[str], Sequence[Mapping[str, object]]] | None = None,
+        is_routing_group: Callable[[str], bool] | None = None,
     ):
         super().__init__()
         self.session_pin_admits = session_pin_admits
         self.registered_deployment_ids = registered_deployment_ids
         self.deployments_named = deployments_named
+        self.is_routing_group = is_routing_group
         self.pins: Final = pins
         self.ttl_seconds = ttl_seconds
         self.enable_user_key_affinity = enable_user_key_affinity
@@ -266,11 +268,22 @@ class DeploymentAffinityCheck(CustomLogger):
     def _team_pin_group(team_id: str, public_name: str) -> str:
         return f"team:{len(team_id)}:{team_id}:{public_name}"
 
-    @classmethod
-    def _pin_group(cls, request_kwargs: Mapping[str, object], model_group: str) -> str:
+    def _request_group(self, request_kwargs: Mapping[str, object], model_group: str | None) -> str | None:
+        """The routing group a call uses when its deployments have separate internal model names."""
+        if self.is_routing_group is None:
+            return model_group
+        requested: Final = self._first_metadata_value(self._iter_metadata_dicts(request_kwargs), "model_group")
+        for candidate in (requested, model_group):
+            if candidate and self.is_routing_group(candidate):
+                return candidate
+        return model_group
+
+    def _pin_group(self, request_kwargs: Mapping[str, object], model_group: str) -> str:
         """The name ``model_group``'s pins are stored under, which is per team for a team-scoped deployment."""
-        team_model: Final = cls._team_model(cls._served_model_info(request_kwargs))
-        return model_group if team_model is None else cls._team_pin_group(*team_model)
+        team_model: Final = self._team_model(self._served_model_info(request_kwargs))
+        if team_model is not None:
+            return self._team_pin_group(*team_model)
+        return self._request_group(request_kwargs, model_group) or model_group
 
     @classmethod
     def _served_model_info(cls, request_kwargs: Mapping[str, object]) -> Mapping[str, object] | None:
@@ -300,10 +313,11 @@ class DeploymentAffinityCheck(CustomLogger):
         ``model_name`` wins over its team's public name, since a group mixing shared and team-scoped
         deployments is configured, and read, under that one name."""
         deployment_name: Final = self.get_served_deployment_name(request_kwargs)
+        request_group: Final = self._request_group(request_kwargs, model_group) or model_group
         return self._get_effective_flags(
             deployment_name
             if deployment_name is not None and deployment_name in self.model_group_affinity_config
-            else model_group
+            else request_group
         )
 
     @classmethod
@@ -317,6 +331,10 @@ class DeploymentAffinityCheck(CustomLogger):
             ),
             None,
         )
+
+    def _routing_group_fallback_keys(self, request_kwargs: Mapping[str, object], model: str) -> tuple[str, ...]:
+        request_group: Final = self._request_group(request_kwargs, model) or model
+        return (request_group,) if request_group else ()
 
     @staticmethod
     def _get_stable_model_map_keys_from_deployments(
@@ -585,7 +603,7 @@ class DeploymentAffinityCheck(CustomLogger):
 
         stable_model_map_keys: Final = self._get_stable_model_map_keys_from_deployments(
             healthy_deployments=typed_healthy_deployments
-        )
+        ) or self._routing_group_fallback_keys(request_kwargs, model)
         if not stable_model_map_keys:
             return typed_healthy_deployments
 
@@ -789,7 +807,8 @@ class DeploymentAffinityCheck(CustomLogger):
         return self._served_group(request_kwargs)[1]
 
     def get_repin_model_group(self, request_kwargs: Mapping[str, object]) -> str | None:
-        model_group, _ = self._served_group(request_kwargs)
+        served_group, _ = self._served_group(request_kwargs)
+        model_group: Final = self._request_group(request_kwargs, served_group) if served_group is not None else None
         if model_group is None or self._get_session_id_from_request_kwargs(request_kwargs) is None:
             return None
         if (

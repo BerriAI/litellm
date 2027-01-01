@@ -262,14 +262,20 @@ class OptionalChecks:
             session_pin_admits=self._session_pin_admits,
             registered_deployment_ids=self._registered_deployment_ids,
             deployments_named=self._deployments_named,
+            is_routing_group=self._is_routing_group,
         )
 
     def _deployments_named(self, model_name: str) -> Sequence[Mapping[str, object]]:
         return self._hosted._core_deployments_named(model_name) or ()  # pyright: ignore[reportPrivateUsage]  # the host registry's name index
 
+    def _is_routing_group(self, model_group: str) -> bool:
+        return self._hosted.get_routing_group(model_group) is not None
+
     def _registered_deployment_ids(self, model_group: str, team_id: str | None) -> Sequence[str]:
         if team_id is None:
-            return self._hosted._core_get_model_ids(model_group)  # pyright: ignore[reportPrivateUsage]  # the host registry's id lookup
+            registered: Final = self._hosted._core_get_model_ids(model_group)  # pyright: ignore[reportPrivateUsage]  # the host registry's id lookup
+            if registered:
+                return registered
         return tuple(self._hosted._core_get_candidate_model_ids_for_route(model=model_group, team_id=team_id))  # pyright: ignore[reportPrivateUsage]  # the host registry's candidate lookup
 
     async def _session_pin_admits(
@@ -319,6 +325,7 @@ class OptionalChecks:
         existing.session_pin_admits = self._session_pin_admits
         existing.registered_deployment_ids = self._registered_deployment_ids
         existing.deployments_named = self._deployments_named
+        existing.is_routing_group = self._is_routing_group
         if self.model_group_affinity_config:
             existing.model_group_affinity_config = self.model_group_affinity_config
 

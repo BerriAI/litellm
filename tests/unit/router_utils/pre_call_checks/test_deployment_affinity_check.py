@@ -1838,7 +1838,10 @@ async def test_a_caller_pinned_to_shared_still_gets_a_pin_through_its_teams_publ
         model_group_alias={"an-alias-of-public-g": "public-g"},
         model_list=[
             _mock_deployment("shared"),
-            *({**MIXED_TEAM_DEPLOYMENT, "model_info": {**MIXED_TEAM_DEPLOYMENT["model_info"], "id": name}} for name in "ab"),
+            *(
+                {**MIXED_TEAM_DEPLOYMENT, "model_info": {**MIXED_TEAM_DEPLOYMENT["model_info"], "id": name}}
+                for name in "ab"
+            ),
         ],
         optional_pre_call_checks=["deployment_affinity"],
     )
@@ -1902,3 +1905,41 @@ async def test_a_caller_pinned_to_shared_still_gets_a_team_pin_when_an_auto_rout
 
     assert kept == [MIXED_TEAM_DEPLOYMENT]
     assert team_pin is not None
+
+
+def _routing_group_deployment(model_id: str) -> dict[str, object]:
+    return {
+        "model_name": f"provider_a/{model_id}",
+        "litellm_params": {"model": "openai/gpt-4o-mini", "api_key": "synthetic", "mock_response": "hi"},
+        "model_info": {"id": model_id},
+    }
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("global_check", [True, False], ids=["global-check", "group-config"])
+async def test_session_affinity_holds_for_a_callable_routing_group(global_check: bool):
+    router: Final = litellm.Router(
+        model_list=[_routing_group_deployment("a"), _routing_group_deployment("b")],
+        routing_groups=[
+            {
+                "group_name": "public-model",
+                "models": ["provider_a/a", "provider_a/b"],
+                "routing_strategy": "usage-based-routing-v2",
+            }
+        ],
+        **({"optional_pre_call_checks": ["session_affinity"]} if global_check else {}),
+        model_group_affinity_config={"public-model": ["session_affinity"]},
+    )
+
+    served: Final = [
+        (
+            await router.acompletion(
+                model="public-model",
+                messages=[{"role": "user", "content": "hi"}],
+                metadata={"user_api_key_hash": "caller-1", "session_id": "sess-1"},
+            )
+        )._hidden_params["model_id"]
+        for _ in range(10)
+    ]
+
+    assert set(served) == {served[0]}
