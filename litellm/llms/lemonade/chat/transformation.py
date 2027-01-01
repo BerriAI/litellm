@@ -20,6 +20,7 @@ from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLogging
 from litellm.litellm_core_utils.model_cost_table import AnsweredLate, FailedLookup, LookupUnanswered
 from litellm.litellm_core_utils.url_utils import join_api_base
 from litellm.secret_managers.main import get_secret_str
+from litellm.types.utils import CompletionTokensDetailsWrapper
 from litellm.types.llms.openai import (
     AllMessageValues,
 )
@@ -309,4 +310,59 @@ class LemonadeChatConfig(OpenAILikeChatConfig):
         # Storing lemonade in the model response for easier cost calculation later
         setattr(model_response, "model", "lemonade/" + model)
 
+        self._fill_reasoning_tokens(model_response, encoding)
+
         return model_response
+
+    # ---------------------------------------------------------------------------------------------
+    # Reasoning accounting
+    #
+    # Lemonade's llama.cpp backends report only prompt_tokens / completion_tokens / total_tokens.
+    # llama.cpp predicts reasoning and answer tokens through the same counter, so the split cannot be
+    # read from `usage` - but the reasoning TEXT is in the response, so it can be measured here.
+    # Mirrors what the provider transformation modules do for Anthropic (`thinking`), Bedrock
+    # (`reasoningContent`) and Gemini (`thoughtsTokenCount`): never override a reported value.
+    # ---------------------------------------------------------------------------------------------
+    @staticmethod
+    def _reasoning_text(choice: object) -> str:
+        message = getattr(choice, "message", None)
+        value = getattr(message, "reasoning_content", None) if message is not None else None
+        return value if isinstance(value, str) else ""
+
+    def _fill_reasoning_tokens(
+        self,
+        model_response: ModelResponse,
+        encoding: "Tokenizer | None",
+    ) -> None:
+        usage = getattr(model_response, "usage", None)
+        if usage is None:
+            return
+
+        details = getattr(usage, "completion_tokens_details", None)
+        if details is not None and getattr(details, "reasoning_tokens", None):
+            return  # the provider reported the split - never override it
+
+        reasoning = "".join(self._reasoning_text(choice) for choice in (getattr(model_response, "choices", None) or []))
+        if not reasoning:
+            return  # no reasoning text means nothing to account for
+
+        count: int | None = None
+        try:
+            if encoding is not None:
+                # exact: the tokenizer the request was already built with
+                count = len(encoding.encode(reasoning))
+            else:
+                # approximate: no tokenizer in scope, so fall back to the generic counter
+                count = litellm.token_counter(text=reasoning)
+        except Exception:
+            verbose_logger.debug("lemonade: could not tokenize reasoning text, leaving usage untouched")
+            count = None
+
+        completion_tokens = getattr(usage, "completion_tokens", None)
+        if not count or (completion_tokens is not None and count > completion_tokens):
+            return  # a reasoning count larger than the completion count would be a lie
+
+        try:
+            usage.completion_tokens_details = CompletionTokensDetailsWrapper(reasoning_tokens=count)
+        except Exception:
+            verbose_logger.debug("lemonade: could not set reasoning_tokens on the usage object")
