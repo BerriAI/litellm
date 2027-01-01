@@ -941,6 +941,8 @@ class PrometheusLogger(CustomLogger):
                 self._histogram_factory = self._create_metric_factory(Histogram)
                 self.otlp_metrics_pusher: OtlpMetricsPusher | None = None
             else:
+                from litellm.integrations.otel.plumbing.export_metrics import span_export_counters_on_the_otel_meter
+
                 # Imported here because it imports prometheus_client, which the proxy must start without and
                 # which fixes its single or multi-process mode when first imported
                 from litellm.integrations.prometheus_helpers.otlp_push_metrics import (
@@ -988,7 +990,10 @@ class PrometheusLogger(CustomLogger):
                     exporter=otlp_metric_exporter or build_otlp_metric_exporter(),
                     interval_seconds=push_interval_seconds(os.environ),
                     read_registry_metrics=RegistryMetricsReader(
-                        registry=REGISTRY, not_read=lambda: _push_store.metrics.keys() | self.exclude_metrics
+                        registry=REGISTRY,
+                        not_read=lambda: (
+                            _push_store.metrics.keys() | self.exclude_metrics | span_export_counters_on_the_otel_meter()
+                        ),
                     ).read,
                 )
                 self.otlp_metrics_pusher.start()

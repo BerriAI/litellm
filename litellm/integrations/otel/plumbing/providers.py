@@ -5,7 +5,7 @@ import queue
 import threading
 import time
 import weakref
-from collections import OrderedDict
+from collections import Counter, OrderedDict
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from hashlib import sha256
 from types import MappingProxyType
@@ -86,6 +86,14 @@ from litellm.integrations.otel.plumbing.context import (
     request_traces_excluded,
     request_user_id,
     suppressed_backends,
+)
+from litellm.integrations.otel.plumbing.export_metrics import (
+    ExportScope,
+    ExportTarget,
+    SpanExportRecorder,
+    counted_processor,
+    otel_meter_exports_span_export_counters,
+    process_span_export_metrics,
 )
 from litellm.integrations.otel.plumbing.metric_reader import periodic_metric_reader
 from litellm.integrations.otel.plumbing.named_trace import NamedTraceSpanProcessor, named_trace_id_of
@@ -254,16 +262,30 @@ def _exporter_from_spec(spec: ExporterSpec) -> SpanExporter:
     return ConsoleSpanExporter()
 
 
-def _processor_for(exporter: SpanExporter, use_simple: bool | None) -> SpanProcessor:
+def _processor_for(
+    exporter: SpanExporter,
+    use_simple: bool | None,
+    counted_as: ExportTarget | None = None,
+) -> SpanProcessor:
     """Pick a Simple or Batch span processor for ``exporter``.
 
     When ``use_simple`` is unset, default to Simple for console and in-memory
     exporters (spans export synchronously, which tests rely on) and Batch for
     everything else (the right export semantics for production).
+
+    An exporter that sends to a destination is ``counted_as`` that destination: its
+    deliveries, failed exports, and dropped spans go to the process-wide recorder.
     """
-    if use_simple is None:
-        use_simple = isinstance(exporter, (ConsoleSpanExporter, InMemorySpanExporter))
-    return SimpleSpanProcessor(exporter) if use_simple else BatchSpanProcessor(exporter)
+    simple: Final = (
+        isinstance(exporter, (ConsoleSpanExporter, InMemorySpanExporter)) if use_simple is None else use_simple
+    )
+    if counted_as is not None:
+        return counted_processor(exporter, simple, process_span_export_metrics(), counted_as)
+    return SimpleSpanProcessor(exporter) if simple else BatchSpanProcessor(exporter)
+
+
+def _tenant_target(destination: "OtelDestination") -> ExportTarget:
+    return ExportTarget(destination.callback_name or _GENERIC_DESTINATION, "tenant")
 
 
 #: Distinct tenant destinations whose exporters stay alive. Each holds a connection
@@ -284,6 +306,9 @@ _MAX_PENDING_DRAINS: Final = 64
 #: no processor under one. Bounded: an exporter that never returns must not hold the
 #: proxy open.
 _SHUTDOWN_DRAIN_SECONDS: Final = 5.0
+
+#: The ``destination`` label of an exporter no preset owns: a plain OTLP endpoint.
+_GENERIC_DESTINATION: Final = "otel"
 
 #: An exporter's account: its normalized endpoint and the credentials it presents.
 _SinkKey = tuple[str, tuple[tuple[str, str], ...]]
@@ -1053,7 +1078,9 @@ class TenantFanOutSpanProcessor(SpanProcessor):
         langfuse_mapped: bool = True,
         *,
         operator_datastore_sinks: "Mapping[str, Mapping[_SinkKey, OtelSpanScope]]" = MappingProxyType({}),
+        export_recorder: SpanExportRecorder | None = None,
     ) -> None:
+        self._recorder: Final = export_recorder if export_recorder is not None else process_span_export_metrics()
         self._operator_sinks: Final = operator_sinks
         self._operator_datastore_sinks: Final = operator_datastore_sinks
         self._langfuse_mapped: Final = langfuse_mapped
@@ -1164,6 +1191,7 @@ class TenantFanOutSpanProcessor(SpanProcessor):
     def _forward(self, span: ReadableSpan, destination: "OtelDestination") -> None:
         processor: Final = self._acquire(destination)
         if processor is None:
+            self._recorder.dropped(_tenant_target(destination), "forward_failed", 1)
             return
         try:
             langfuse: Final = destination.callback_name == ExporterOwner.LANGFUSE_OTEL
@@ -1182,6 +1210,7 @@ class TenantFanOutSpanProcessor(SpanProcessor):
             processor.on_end(_typed_for_langfuse(span, exported) if langfuse else exported)
         except Exception as exc:  # noqa: BLE001  # one destination's failure must not cost the others their span
             verbose_logger.debug("OTel V2 fan-out: forwarding to %s failed: %s", destination.endpoint, exc)
+            self._recorder.dropped(_tenant_target(destination), "forward_failed", 1)
         finally:
             self._release(processor)
 
@@ -1208,12 +1237,26 @@ class TenantFanOutSpanProcessor(SpanProcessor):
             tree.held.append((span, destination))
             if failed:
                 tree.failed = True
-            if self._draining or len(tree.held) >= _MAX_PENDING_SPANS_PER_TREE:
+            if self._draining:
                 return self._decide_locked(request)
+            if len(tree.held) >= _MAX_PENDING_SPANS_PER_TREE:
+                return self._decide_at_cap_locked(request)
             if len(self._pending) > _MAX_PENDING_TREES:
-                oldest: Final = next(iter(self._pending))
-                return self._decide_locked(oldest)
+                return self._decide_at_cap_locked(next(iter(self._pending)))
             return ()
+
+    def _decide_at_cap_locked(self, request: _RequestKey) -> "tuple[tuple[ReadableSpan, OtelDestination], ...]":
+        """Decide a tree a pending cap would not let wait for its request's outcome, counting the spans the
+        early verdict drops: a span that fails later would have answered to the error rate instead."""
+        tree: Final = self._pending.get(request)
+        held: Final = tuple(tree.held) if tree is not None else ()
+        kept: Final = self._decide_locked(request)
+        dropped: Final = Counter(_tenant_target(destination) for _, destination in held) - Counter(
+            _tenant_target(destination) for _, destination in kept
+        )
+        for target, spans in dropped.items():
+            self._recorder.dropped(target, "pending_cap", spans)
+        return kept
 
     def _decide(self, request: _RequestKey) -> "tuple[tuple[ReadableSpan, OtelDestination], ...]":
         with self._lock:
@@ -1483,7 +1526,7 @@ def _destination_processor(destination: "OtelDestination") -> SpanProcessor | No
             headers=destination.header_string(),
             owner=None,
         )
-        return _processor_for(_exporter_from_spec(spec), use_simple=False)
+        return _processor_for(_exporter_from_spec(spec), use_simple=False, counted_as=_tenant_target(destination))
     except Exception as exc:  # noqa: BLE001  # a malformed destination must not break the request or the other destinations
         verbose_logger.debug("OTel V2 fan-out: no processor for %s: %s", destination.endpoint, exc)
         return None
@@ -1914,6 +1957,7 @@ def resolve_meter_provider(
 
     provider: Final = build_meter_provider(config)
     metrics.set_meter_provider(provider)
+    otel_meter_exports_span_export_counters()
     return provider
 
 
@@ -1935,10 +1979,17 @@ def _spec_processor(
     strip_message_content: bool,
     strip_destination_langfuse_attributes: bool,
     langfuse_mapped: bool,
+    export_scope: "ExportScope | Callable[[ExporterSpec], ExportScope] | None",
 ) -> SpanProcessor:
+    scope: Final = export_scope(spec) if callable(export_scope) else export_scope
     batching: Final = _processor_for(
         _exporter_from_spec(spec),
         (spec.use_simple_processor if spec.use_simple_processor is not None else use_simple_processor),
+        counted_as=(
+            ExportTarget(spec.owner.value if spec.owner is not None else _GENERIC_DESTINATION, scope)
+            if scope is not None and _exports_to_the_wire(spec)
+            else None
+        ),
     )
     exporting: Final = _ExporterResource(batching, spec.resource_attributes) if spec.resource_attributes else batching
     labels_user_id: Final = spec.owner is ExporterOwner.MIXPANEL
@@ -1988,6 +2039,7 @@ def build_tracer_provider(
     tenant_overrides: bool = False,
     strip_message_content: bool = False,
     console_default: bool = False,
+    export_scope: "ExportScope | Callable[[ExporterSpec], ExportScope] | None" = "operator",
 ) -> TracerProvider:
     """Build the shared :class:`TracerProvider`.
 
@@ -2016,6 +2068,11 @@ def build_tracer_provider(
     The console spec ``config._normalize`` folds in when nothing was configured
     prints only under ``console_default``, which the ``otel`` callback passes: a
     vendor preset or the proxy's background global logger was never asked to print.
+
+    ``export_scope`` labels the span export counters of every exporter that sends to
+    a destination: ``tenant`` for an exporter that sends to a key's or team's own account,
+    chosen per exporter when a callable is given, and ``None`` for a provider outside
+    OTel v2, whose exports are not counted.
     """
     excluded_db_systems: Final[frozenset[str]] = (
         config.excluded_services
@@ -2051,6 +2108,7 @@ def build_tracer_provider(
             strip_message_content,
             strip_destination_langfuse_attributes=spec.owner is not ExporterOwner.LANGFUSE_OTEL,
             langfuse_mapped=langfuse_mapped,
+            export_scope=export_scope,
         )
         owner = spec.owner.value if tenant_overrides and spec.owner is not None else None
         scope = _operator_scope(config, spec)

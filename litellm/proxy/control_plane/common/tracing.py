@@ -340,6 +340,7 @@ def build_provider(settings: ControlPlaneSettings, exporter: SpanExporter | None
         baggage_processor=SpanProcessor(),
         use_simple_processor=None if exporter is None else True,
         console_default=exporter is None,
+        export_scope=None,
     )
 
 

@@ -15,6 +15,7 @@ import threading
 from collections import OrderedDict
 from collections.abc import Mapping
 from dataclasses import dataclass
+from functools import partial
 from types import MappingProxyType
 from typing import Final, TypeAlias
 from urllib.parse import quote
@@ -26,6 +27,7 @@ from litellm._logging import verbose_logger
 from litellm.constants import OTEL_SERVICE_NAME_METADATA_KEYS
 from litellm.integrations.otel.model.config import ExporterSpec, OpenTelemetryV2Config
 from litellm.integrations.otel.plumbing.context import destination_backends
+from litellm.integrations.otel.plumbing.export_metrics import ExportScope
 from litellm.integrations.otel.plumbing.providers import (
     build_tracer_provider,
     exporter_transport,
@@ -294,9 +296,18 @@ class TenantTracerCache:
             self._routed_config(credential_headers, project_headers, endpoint, service_name),
             strip_message_content=not self._config.capture_span_content,
             console_default=self._console_default,
+            export_scope=partial(self._export_scope, bool(credential_headers) or bool(project_headers)),
         )
         self._providers[cache_key] = built
         return built
+
+    def _export_scope(self, tenant_account: bool, spec: ExporterSpec) -> ExportScope:
+        """Only the exporter the route stamped a key's or team's credentials or project onto sends to a tenant.
+        A route for a service name alone, and every co-configured exporter, still sends to the operator."""
+        routed_to_tenant: Final = (
+            tenant_account and spec.owner == self._callback_name and spec.kind.lower() not in _NON_OTLP_KINDS
+        )
+        return "tenant" if routed_to_tenant else "operator"
 
     def _evicted_on_overflow_locked(self) -> TracerProvider | None:
         """Pop the LRU provider past the cap; return it if the caller must shut it down.

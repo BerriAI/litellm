@@ -405,6 +405,18 @@ lives in [`plumbing/`](./plumbing):
   `TracerProvider` so one logger serves many tenants. The cache is a bounded LRU
   that flushes + shuts down evicted providers, since the key derives from
   request-supplied credentials and must not grow (or leak threads) without limit.
+- [`export_metrics.py`](./plumbing/export_metrics.py) — span export counters, so trace loss
+  is alertable. Every exporter that sends to a destination (the operator's, a key's, a
+  team's) reports `litellm_otel_spans_exported_total`,
+  `litellm_otel_span_export_failures_total`, and `litellm_otel_spans_dropped_total` on
+  `/metrics`, and the same three as `litellm.otel.*` counters on the `litellm` meter.
+  Labels are `destination` (the backend, such as `arize`, `langfuse_otel`, or `otel` for a
+  plain OTLP endpoint), `scope` (`operator` or `tenant`), and on the dropped counter
+  `reason` (`export_failed`, `queue_full`, `forward_failed`, `pending_cap`). The endpoint
+  and credentials are never labels. The failure counter carries no status code, since the
+  SDK exporters return only success or failure. Set `OTEL_PYTHON_SDK_INTERNAL_METRICS_ENABLED=true`
+  to get the SDK's own `otel.sdk.exporter.*` metrics with the gRPC or HTTP status, at the
+  cost of one series per exporter instance.
 - [`metrics.py`](./plumbing/metrics.py) — GenAI client metric instruments. The
   six `gen_ai.client.*` histograms are recorded through the meter resolved by
   `providers.resolve_meter_provider`: an injected provider wins (tests/DI),

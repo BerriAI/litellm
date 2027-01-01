@@ -4,6 +4,7 @@ import asyncio
 import json
 import os
 import shutil
+import threading
 import time
 from collections.abc import Callable, Iterator
 from pathlib import Path
@@ -11,11 +12,13 @@ from typing import Final, TypeAlias
 
 import pytest
 from fastapi import FastAPI
+from opentelemetry import metrics as otel_metrics
 from opentelemetry.sdk.metrics.export import MetricExportResult, MetricsData
 from prometheus_client import REGISTRY, CollectorRegistry, Counter, Gauge, Histogram, generate_latest
 from prometheus_client.metrics_core import Metric
 
 import litellm
+from litellm.integrations.otel.plumbing import export_metrics
 from litellm.integrations.prometheus import PrometheusLogger
 from litellm.integrations.prometheus_helpers.event_loop_lag import EVENT_LOOP_LAG_METRIC, sample_event_loop_lag
 from litellm.integrations.prometheus_helpers.metrics_export_mode import store_prometheus_startup_settings
@@ -575,6 +578,36 @@ def test_an_excluded_metric_created_outside_the_callback_is_not_pushed(
 
     assert _points(exporter.pushes[0], "litellm_redis_circuit_breaker_state") == [({}, 1.0)]
     assert _points(exporter.pushes[0], "litellm_in_flight_requests") == []
+
+
+def _asked_for_the_global_meter_provider() -> None:
+    raise AssertionError("a push asked for the global meter provider, which loads and claims it")
+
+
+@pytest.mark.parametrize(
+    ("otel_v2_published_its_meter_provider", "pushed"),
+    [(False, [({"destination": "arize", "scope": "tenant"}, 3.0)]), (True, [])],
+    ids=["no-otel-v2-meter-exports-them", "the-otel-v2-meter-already-exports-them"],
+)
+def test_span_export_counters_reach_the_backend_once_whether_or_not_the_otel_v2_meter_exports_them(
+    monkeypatch: pytest.MonkeyPatch,
+    pushing_logger: PushingLogger,
+    otel_v2_published_its_meter_provider: bool,
+    pushed: list[tuple[dict, float]],
+) -> None:
+    monkeypatch.setattr(otel_metrics, "get_meter_provider", _asked_for_the_global_meter_provider)
+    monkeypatch.setattr(export_metrics, "_OTEL_METER_EXPORTS_THE_COUNTERS", threading.Event())
+    if otel_v2_published_its_meter_provider:
+        export_metrics.otel_meter_exports_span_export_counters()
+    logger, exporter = pushing_logger("otlp")
+    counters: Final = export_metrics.prometheus_export_counters()
+    assert counters is not None
+    counters.exported.labels(destination="arize", scope="tenant").inc(3)
+    Gauge("litellm_in_flight_requests", "In flight").set(7)
+    logger.otlp_metrics_pusher.push()
+
+    assert _points(exporter.pushes[0], "litellm_in_flight_requests") == [({}, 7.0)]
+    assert _points(exporter.pushes[0], "litellm_otel_spans_exported") == pushed
 
 
 def test_a_collector_that_fails_to_collect_does_not_stop_the_callback_metrics(pushing_logger: PushingLogger) -> None:

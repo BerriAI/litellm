@@ -17,6 +17,7 @@ from opentelemetry.semconv.attributes.error_attributes import ERROR_TYPE
 from opentelemetry.trace import Span, SpanKind, StatusCode, format_trace_id, use_span
 from opentelemetry.trace.span import SpanContext
 
+from litellm.integrations.otel.plumbing import providers as otel_providers
 from litellm.proxy.control_plane.auth.rbac import EDITOR_ROLE
 from litellm.proxy.control_plane.common.tracing import (
     ClientSpan,
@@ -504,3 +505,18 @@ def test_app_shutdown_flushes_the_server_span() -> None:
     assert reply.status_code == 200, reply.text
     server_spans: Final = _by_kind(exporter.get_finished_spans(), SpanKind.SERVER)
     assert tuple(span.name for span in server_spans) == (PROXY_ROUTE,)
+
+
+def test_a_control_plane_that_exports_traces_does_not_count_them_as_otel_v2_span_exports(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    asked_for_the_span_export_recorder: Final[list[None]] = []
+    monkeypatch.setenv("OTEL_EXPORTER", "otlp_http")
+    monkeypatch.setenv("OTEL_ENDPOINT", "http://127.0.0.1:9")
+    monkeypatch.setattr(
+        otel_providers, "process_span_export_metrics", lambda: asked_for_the_span_export_recorder.append(None)
+    )
+
+    build_provider(_settings()).shutdown()
+
+    assert asked_for_the_span_export_recorder == []
