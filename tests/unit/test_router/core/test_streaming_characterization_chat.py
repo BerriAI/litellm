@@ -624,19 +624,35 @@ class SuccessLogs(CustomLogger):
     def __init__(self) -> None:
         super().__init__()
         self.total_tokens: Final[list[int]] = []
+        self.models: Final[list[object]] = []
         self.logged: Final = threading.Event()
 
-    def _record(self, response_obj: object) -> None:
+    def _record(self, kwargs: Mapping[str, object], response_obj: object) -> None:
+        self.models.append(kwargs.get("model"))
         self.total_tokens.append(response_obj.usage.total_tokens)  # pyright: ignore[reportAttributeAccessIssue]  # a ModelResponse
         self.logged.set()
 
-    def log_success_event(self, kwargs: object, response_obj: object, start_time: object, end_time: object) -> None:
-        self._record(response_obj)
+    def log_success_event(
+        self, kwargs: Mapping[str, object], response_obj: object, start_time: object, end_time: object
+    ) -> None:
+        self._record(kwargs, response_obj)
 
     async def async_log_success_event(
-        self, kwargs: object, response_obj: object, start_time: object, end_time: object
+        self, kwargs: Mapping[str, object], response_obj: object, start_time: object, end_time: object
     ) -> None:
-        self._record(response_obj)
+        self._record(kwargs, response_obj)
+
+
+def failing_on_the_shared_logging_object(opened: list[CustomStreamWrapper]) -> Callable[..., NoReturn]:
+    """A fallback that fails after taking over the logging object of the attempt it answers for, as a proxy
+    request's attempts share one."""
+
+    def answer(**_request: object) -> NoReturn:  # kwargs-ok: the host passes the request kwargs
+        opened[0].logging_obj.carry_failed_attempt_usage(content_policy_fallback=True)
+        opened[0].logging_obj.model_call_details["model"] = "b"
+        raise server_error()
+
+    return answer
 
 
 @pytest.fixture
@@ -665,21 +681,22 @@ async def test_a_stream_filtered_before_content_keeps_and_logs_its_usage_when_th
 ) -> None:
     opened: Final[list[CustomStreamWrapper]] = []
     host.answer("openai/a", recorded(filtered_then_usage(), opened))
-    host.answer("openai/b", server_error())
+    host.answer("openai/b", failing_on_the_shared_logging_object(opened))
     stream: Final = await open_stream(build(make_core, fallbacks=None, content_policy_fallbacks=[{"a": ["b"]}]))
 
     chunks: Final = [chunk async for chunk in stream]
     await opened[0].logging_obj.stream_success_logged()
 
     assert [chunk.usage.total_tokens for chunk in chunks if getattr(chunk, "usage", None)] == [9]
-    assert success_logs.total_tokens == [9]
+    assert (success_logs.models, success_logs.total_tokens) == (["a"], [9])
 
 
 def test_sync_stream_filtered_before_content_keeps_and_logs_its_usage_when_the_fallback_fails(
     make_core: MakeCore, host: ScriptedHost, success_logs: SuccessLogs
 ) -> None:
-    host.answer("openai/a", filtered_then_usage(sync=True))
-    host.answer("openai/b", server_error())
+    opened: Final[list[CustomStreamWrapper]] = []
+    host.answer("openai/a", recorded(filtered_then_usage(sync=True), opened))
+    host.answer("openai/b", failing_on_the_shared_logging_object(opened))
     core: Final = build(make_core, fallbacks=None, content_policy_fallbacks=[{"a": ["b"]}])
     stream: Final = core.completion(model="a", messages=MESSAGES, stream=True)  # pyright: ignore[reportAttributeAccessIssue]  # endpoint method
 
@@ -687,7 +704,7 @@ def test_sync_stream_filtered_before_content_keeps_and_logs_its_usage_when_the_f
 
     assert [chunk.usage.total_tokens for chunk in chunks if getattr(chunk, "usage", None)] == [9]
     assert success_logs.logged.wait(timeout=10), "the blocked stream's success log never ran"
-    assert success_logs.total_tokens == [9]
+    assert (success_logs.models, success_logs.total_tokens) == (["a"], [9])
 
 
 async def test_a_stream_filtered_before_content_keeps_its_own_ending_when_the_fallback_fails(

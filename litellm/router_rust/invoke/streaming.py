@@ -1181,16 +1181,19 @@ def _context_window_stream_fallback_error(
 
 class _FilteredBeforeOutputError(MidStreamFallbackError):
     """A stream the provider blocked before any output, with the chunks it ended on, which the client still
-    gets when no fallback answers, followed by the rest of that stream, whose end logs what the provider billed."""
+    gets when no fallback answers, followed by the rest of that stream, whose end logs what the provider billed
+    through the attempt's own copy of the logging object, which a fallback has since taken over."""
 
     blocked_chunks: tuple[object, ...] = ()
     blocked_stream: CustomStreamWrapper | None = None
+    blocked_logging: "LiteLLMLogging | None" = None
 
 
 def _content_filter_stream_error(
     attempt: StreamAttempt,
     model_response: CustomStreamWrapper,
     blocked: _FirstChunk[_RestT],
+    blocked_logging: "LiteLLMLogging",
     trailing: tuple[object, ...] = (),
 ) -> _FilteredBeforeOutputError:
     llm_provider: Final = model_response.custom_llm_provider or ""
@@ -1205,6 +1208,7 @@ def _content_filter_stream_error(
     )
     error.blocked_chunks = (*blocked.held, blocked.chunk, *trailing)
     error.blocked_stream = model_response
+    error.blocked_logging = blocked_logging
     return error
 
 
@@ -1223,8 +1227,10 @@ async def _ablocked_ending(
     blocked: Final = _unanswered_block(error, fallback_response, fallback_error)
     for chunk in blocked.blocked_chunks:
         yield chunk
-    if blocked.blocked_stream is not None:
-        async for chunk in blocked.blocked_stream:
+    stream: Final = blocked.blocked_stream
+    if stream is not None and blocked.blocked_logging is not None:
+        stream.logging_obj = blocked.blocked_logging
+        async for chunk in stream:
             yield chunk
 
 
@@ -1233,8 +1239,10 @@ def _blocked_ending(
 ) -> Iterator[object]:
     blocked: Final = _unanswered_block(error, fallback_response, fallback_error)
     yield from blocked.blocked_chunks
-    if blocked.blocked_stream is not None:
-        yield from blocked.blocked_stream
+    stream: Final = blocked.blocked_stream
+    if stream is not None and blocked.blocked_logging is not None:
+        stream.logging_obj = blocked.blocked_logging
+        yield from stream
 
 
 def _close_unless_it_may_end_the_stream(error: MidStreamFallbackError, close: Callable[[], None]) -> None:
@@ -1282,8 +1290,9 @@ async def _achat_chunks(
     taken: Final = await _aread_until(chunks, _chat_chunk_ends_preamble)
     if _is_filtered_before_output(taken.chunk):
         trailing: Final = await _aread_trailing_usage(model_response, taken.rest)
+        blocked_logging: Final = model_response.logging_obj.attempt_scoped_copy()
         _owe_blocked_attempt(model_response)
-        raise _content_filter_stream_error(attempt, model_response, taken, trailing)
+        raise _content_filter_stream_error(attempt, model_response, taken, blocked_logging, trailing)
     async for item in _achunks_with_first(model_response, taken):
         yield item
 
@@ -1297,8 +1306,9 @@ def _chat_chunks(
         return
     taken: Final = _read_until(chunks, _chat_chunk_ends_preamble)
     if _is_filtered_before_output(taken.chunk):
+        blocked_logging: Final = model_response.logging_obj.attempt_scoped_copy()
         _owe_blocked_attempt(model_response)
-        raise _content_filter_stream_error(attempt, model_response, taken)
+        raise _content_filter_stream_error(attempt, model_response, taken, blocked_logging)
     yield from _chunks_with_first(model_response, taken)
 
 
