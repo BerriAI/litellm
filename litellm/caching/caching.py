@@ -16,6 +16,7 @@ import time
 import traceback
 from collections.abc import Awaitable, Callable, Generator, Iterable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
+from copy import copy
 from dataclasses import dataclass
 from enum import Enum
 from functools import partial
@@ -129,6 +130,47 @@ class _UnvalidatedCachedEmbedding(TypedDict):
 
 def _embedding_item(response: _SupportsEmbeddingData, index: int) -> object:
     return response.data[index]
+
+
+def _embedding_index(row: object) -> object:
+    fields: Final = as_str_mapping(row)
+    return fields.get("index") if fields is not None else getattr(row, "index", None)
+
+
+def embedding_row_positions(response: _SupportsEmbeddingData) -> Sequence[int]:
+    """Map each input to its response row when the provider supplies a complete permutation of indices."""
+    order: Final = range(len(response.data))
+    positions: Final = {
+        index: position
+        for position, row in enumerate(response.data)
+        if type(index := _embedding_index(row)) is int and index in order
+    }
+    if len(positions) != len(order):
+        return order
+    return tuple(positions[index] for index in order)
+
+
+def _row_for_write(row: object) -> object:
+    mapping: Final = as_str_mapping(row)
+    # Read-only mappings may reject copy's item assignments. Object rows need
+    # to retain their provider's model_dump() when the cache serializes them.
+    return dict(mapping) if mapping is not None else copy(row)
+
+
+def _embedding_rows_for_write(result: _SupportsEmbeddingData) -> Sequence[object]:
+    """Keep the provider's indices even if the caller relabels rows before the write runs."""
+    return [_row_for_write(row) for row in result.data]
+
+
+def _in_input_order(result: EmbeddingResponse) -> EmbeddingResponse:
+    positions: Final = embedding_row_positions(result)
+    if all(index == position for index, position in enumerate(positions)):
+        return result
+    usage: Final = result.item_usage
+    return result.with_embedding_rows(
+        rows=[_embedding_item(result, position) for position in positions],
+        item_usage=tuple(usage[position] for position in positions) if len(usage) == len(positions) else (),
+    )
 
 
 def _embedding_fields(embedding_response: object) -> _SupportsFieldLookup:
@@ -1548,15 +1590,33 @@ class Cache:
         )
         return preset_cache_key, cached_data, kwargs
 
+    @contextmanager
+    def _handle_embedding_cache_errors(self) -> Generator[None]:
+        try:
+            yield
+        except Exception as e:
+            self._log_add_cache_failure(e)
+
+    def prepare_embedding_cache_write(
+        self, result: EmbeddingResponse, request: Mapping[str, object], dynamic_cache_object: BaseCache | None = None
+    ) -> Callable[[], Awaitable[None]] | None:
+        """Capture the row indices before exposing the response to the caller."""
+        with self._handle_embedding_cache_errors():
+            if not self.should_use_cache(**request):
+                return None
+            snapshot: Final = result.with_embedding_rows(_embedding_rows_for_write(result), result.item_usage)
+            return partial(
+                self.async_add_cache_pipeline,
+                snapshot,
+                dynamic_cache_object=dynamic_cache_object,
+                **request,
+            )
+        return None
+
     async def async_add_cache_pipeline(
         self, result: EmbeddingResponse, dynamic_cache_object: BaseCache | None = None, **kwargs: object
-    ):
-        """
-        Async implementation of add_cache for Embedding calls
-
-        Does a bulk write, to prevent using too many clients
-        """
-        try:
+    ) -> None:
+        with self._handle_embedding_cache_errors():
             if self.should_use_cache(**kwargs) is not True:
                 return
 
@@ -1570,6 +1630,7 @@ class Cache:
                     )
                     return
 
+                ordered: Final = _in_input_order(result)
                 # set default ttl if not set
                 if self.ttl is not None:
                     kwargs["ttl"] = self.ttl
@@ -1581,7 +1642,7 @@ class Cache:
                             cache_key,
                             cached_data,
                             kwargs,
-                        ) = self.add_embedding_response_to_cache(result, i, kwargs, idx)
+                        ) = self.add_embedding_response_to_cache(ordered, i, kwargs, idx)
                         cache_list.append((cache_key, cached_data))
                 elif isinstance(kwargs["input"], str):
                     cache_key, cached_data, kwargs = self.add_embedding_response_to_cache(
@@ -1593,8 +1654,6 @@ class Cache:
                     await dynamic_cache_object.async_set_cache_pipeline(cache_list=cache_list, **kwargs)
                 else:
                     await self.cache.async_set_cache_pipeline(cache_list=cache_list, **kwargs)
-        except Exception as e:
-            self._log_add_cache_failure(e)
 
     def should_use_cache(self, **kwargs: object) -> bool:
         """

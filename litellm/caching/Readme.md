@@ -63,6 +63,12 @@ router_settings:
   redis_port: 6379
 ```
 
+## Embedding response order
+
+When the provider returns rows out of order, the cache uses each row's `index` to match it to its input. This works for a full batch and for the subset sent after a partial cache hit. Changing row indices after `await litellm.aembedding(...)` leaves these assignments intact. Providers without a complete set of zero-based indices keep their original row order.
+
+Version 2 entries could hold a vector for the wrong input. LiteLLM treats older per-input entries as misses and stores version 3 on the next write. Expect extra embedding calls as the cache warms up.
+
 ## Documentation
 - [Caching on LiteLLM Gateway](https://docs.litellm.ai/docs/proxy/caching)
 - [Caching on LiteLLM Python](https://docs.litellm.ai/docs/caching/all_caches)

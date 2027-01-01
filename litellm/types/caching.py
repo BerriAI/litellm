@@ -144,7 +144,8 @@ class HealthCheckCacheParams(LiteLLMBaseModel):
     redis_version: str | int | float | None = None
 
 
-EMBEDDING_CACHE_FORMAT_VERSION: Final = 2
+# Version 2 could store a valid vector under the wrong input. Refresh those entries on read.
+EMBEDDING_CACHE_FORMAT_VERSION: Final = 3
 
 CACHED_STREAM_EVENTS_KEY: Final = "litellm_cached_anthropic_sse_events"
 
