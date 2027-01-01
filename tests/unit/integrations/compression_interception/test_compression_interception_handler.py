@@ -1015,6 +1015,49 @@ async def test_a_github_copilot_request_cuts_a_long_line_by_characters_only_when
     assert (_ONE_LINE_EXPORT not in sent_texts) is cut_by_characters
 
 
+_ONE_LINE_EXPORT_PAST_THE_ASSUMED_WINDOW: Final = "".join(f"record {i} shipped; " for i in range(30_000))
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("deployment", "cut_by_characters"),
+    [
+        ({"model": "openai/my-company-finetune"}, False),
+        ({"model": "openai/my-company-finetune", "model_info": {"max_input_tokens": 128_000}}, True),
+        (
+            {
+                "model": "github_copilot/my-company-model",
+                "litellm_credential_name": "copilot-team",
+                "github_copilot_auth_type": "per_user_oauth",
+            },
+            False,
+        ),
+    ],
+    ids=["unmapped_model", "declared_window", "unmapped_github_copilot_model"],
+)
+async def test_a_route_that_cannot_read_a_cut_back_cuts_a_long_line_only_past_a_known_window(
+    deployment: dict[str, object], cut_by_characters: bool
+) -> None:
+    logger: Final = CompressionInterceptionLogger(compression_trigger=5000, compression_target=2000)
+
+    sent: Final = await logger.async_pre_call_deployment_hook(
+        kwargs={
+            **deployment,
+            "messages": [
+                {"role": "user", "content": _ONE_LINE_EXPORT_PAST_THE_ASSUMED_WINDOW},
+                {"role": "assistant", "content": "got it"},
+                {"role": "user", "content": "which record shipped"},
+            ],
+        },
+        call_type=CallTypes.anthropic_messages,
+    )
+
+    sent_texts: Final = (
+        [str(message.get("content")) for message in _MESSAGES.validate_python(sent["messages"])] if sent else []
+    )
+    assert (_ONE_LINE_EXPORT_PAST_THE_ASSUMED_WINDOW not in sent_texts) is cut_by_characters
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     ("model", "request_sent_whole"),

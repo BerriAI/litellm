@@ -99,10 +99,9 @@ def _is_github_copilot(model: str, kwargs: Mapping[str, object]) -> bool:
     return provider == "github_copilot"
 
 
-def _context_window(model: str, model_info: Mapping[str, object]) -> int:
+def _known_context_window(model: str, model_info: Mapping[str, object]) -> int | None:
     deployment_limit: Final = model_info.get("max_input_tokens")
-    limit: Final = deployment_limit if isinstance(deployment_limit, int) else max_input_tokens(model)
-    return _ASSUMED_CONTEXT_WINDOW if limit is None else limit
+    return deployment_limit if isinstance(deployment_limit, int) else max_input_tokens(model)
 
 
 def _compression_savings_from_counts(
@@ -237,7 +236,8 @@ class CompressionInterceptionLogger(CustomLogger):
         # TODO(#61439): compress GitHub Copilot like every other route once a Copilot login that can call Claude on
         # /v1/messages gives live proof there. Until then its requests are compressed as before that change, apart
         # from the character cut on a request that would overflow the window.
-        context_window: Final = _context_window(catalog_model, model_info)
+        known_window: Final = _known_context_window(catalog_model, model_info)
+        context_window: Final = _ASSUMED_CONTEXT_WINDOW if known_window is None else known_window
         reads_back: Final = not _is_github_copilot(model, kwargs)
         left_whole_until_overflow: Final = reads_back and (
             not self._route_answers_retrieval(model, kwargs)
@@ -270,20 +270,24 @@ class CompressionInterceptionLogger(CustomLogger):
         # rejects. That request is compressed as before #61439, dropping left-out tool exchanges: one on a route
         # left whole below that size, and one whose kept tool calls alone still overflow the window. A route left
         # whole cannot answer a read-back, so its request is never offered the retrieval tool. A GitHub Copilot
-        # request cannot read a cut back either, so its messages are cut by characters only on that second pass.
+        # request cannot read a cut back either, so its messages are cut by characters only on that second pass. A
+        # pass that cannot read its cut back cuts by characters only past a known window, since a request past the
+        # assumed one may still fit the model's real window whole.
         first_pass: Final = await compress_request(
             drops_left_out_tool_exchanges=not reads_back or left_whole_until_overflow,
             trigger=max(self.compression_trigger, context_window)
             if left_whole_until_overflow
             else self.compression_trigger,
-            cuts_by_characters=reads_back,
+            cuts_by_characters=reads_back and (known_window is not None or not left_whole_until_overflow),
         )
         still_overflows: Final = not left_whole_until_overflow and _counts_past(
             first_pass.get("compressed_tokens"), context_window
         )
         compressed: Final = (
             await compress_request(
-                drops_left_out_tool_exchanges=True, trigger=self.compression_trigger, cuts_by_characters=True
+                drops_left_out_tool_exchanges=True,
+                trigger=self.compression_trigger,
+                cuts_by_characters=known_window is not None,
             )
             if still_overflows
             else first_pass
