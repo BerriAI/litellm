@@ -21127,6 +21127,7 @@ async def test_regenerate_key_writes_soft_budget_to_the_budget_row_not_the_key_r
     tx.litellm_verificationtoken.update = AsyncMock(return_value={"token": "new-hashed-token"})
     tx.litellm_budgettable.create = AsyncMock(return_value=SimpleNamespace(budget_id="new-budget"))
     tx.litellm_budgettable.update = AsyncMock()
+    tx.query_raw = AsyncMock(return_value=[])
 
     with _patch_regenerate_side_effects():
         response: Final = await _execute_virtual_key_regeneration(
@@ -22627,6 +22628,7 @@ async def test_update_key_soft_budget_updates_existing_budget_row():
     mock_db = MagicMock()
     mock_db.litellm_budgettable.update = AsyncMock()
     mock_db.litellm_budgettable.create = AsyncMock()
+    mock_db.query_raw = AsyncMock(return_value=[])
 
     result = await _update_key_soft_budget(
         db=mock_db,
@@ -22652,6 +22654,7 @@ async def test_update_key_soft_budget_clears_existing_budget_row():
     mock_db = MagicMock()
     mock_db.litellm_budgettable.update = AsyncMock()
     mock_db.litellm_budgettable.create = AsyncMock()
+    mock_db.query_raw = AsyncMock(return_value=[])
 
     result = await _update_key_soft_budget(
         db=mock_db,
@@ -22778,6 +22781,7 @@ async def test_apply_soft_budget_update_keeps_existing_budget_id_out_of_token_up
     mock_db = MagicMock()
     mock_db.litellm_budgettable.update = AsyncMock()
     mock_db.litellm_budgettable.create = AsyncMock()
+    mock_db.query_raw = AsyncMock(return_value=[])
 
     result = await _apply_soft_budget_update(
         data=UpdateKeyRequest(key="sk-test", soft_budget=40.0),
@@ -22792,6 +22796,62 @@ async def test_apply_soft_budget_update_keeps_existing_budget_id_out_of_token_up
         where={"budget_id": "budget-123"},
         data={"soft_budget": 40.0, "updated_by": "user-1"},
     )
+
+
+class _KeyBudgetStore:
+    """A budget table that runs soft-budget edits through the real shared-budget copy logic for a key holder."""
+
+    def __init__(self, rows: Mapping[str, Mapping[str, object]], key_budget_id: str, shared: frozenset[str]) -> None:
+        self.rows: Final[dict[str, dict[str, object]]] = {
+            budget_id: {"budget_id": budget_id, **row} for budget_id, row in rows.items()
+        }
+        self._key_budget_id: Final = key_budget_id
+        self._shared: Final = shared
+        self.litellm_budgettable: Final = self
+
+    async def query_raw(self, query: str, *args: str) -> Sequence[Mapping[str, object]]:
+        if "FOR UPDATE" in query:
+            return [{"budget_id": self._key_budget_id}]
+        return [{"referenced": args[0] in self._shared}]
+
+    async def find_unique(self, where: Mapping[str, str]) -> SimpleNamespace | None:
+        row: Final = self.rows.get(where["budget_id"])
+        return None if row is None else SimpleNamespace(model_dump=lambda: dict(row))
+
+    async def create(self, data: Mapping[str, object]) -> SimpleNamespace:
+        budget_id: Final = f"copy-{len(self.rows)}"
+        self.rows[budget_id] = {"budget_id": budget_id, **data}
+        return SimpleNamespace(budget_id=budget_id)
+
+    async def update(self, where: Mapping[str, str], data: Mapping[str, object]) -> None:
+        self.rows[where["budget_id"]] = {**self.rows[where["budget_id"]], **data}
+
+
+@pytest.mark.asyncio
+async def test_apply_soft_budget_update_moves_a_shared_key_onto_a_copy_of_the_named_budget():
+    """Naming a new budget alongside soft_budget must copy that named tier, not the key's old shared tier."""
+    from litellm.proxy.management_endpoints.key_management_endpoints import _apply_soft_budget_update
+
+    existing_key: Final = LiteLLM_VerificationToken(token="test-token", budget_id="old-tier")
+    store: Final = _KeyBudgetStore(
+        rows={"old-tier": {"max_budget": 100.0, "soft_budget": 80.0}, "new-tier": {"max_budget": 9.0, "soft_budget": 5.0}},
+        key_budget_id="old-tier",
+        shared=frozenset({"old-tier", "new-tier"}),
+    )
+
+    result: Final = await _apply_soft_budget_update(
+        data=UpdateKeyRequest(key="sk-test", budget_id="new-tier", soft_budget=3.0),
+        non_default_values={"soft_budget": 3.0, "budget_id": "new-tier"},
+        db=store,
+        existing_key_row=existing_key,
+        changed_by="user-1",
+    )
+
+    landed: Final = str(result["budget_id"])
+    assert landed not in {"old-tier", "new-tier"}
+    assert store.rows[landed]["max_budget"] == 9.0
+    assert store.rows[landed]["soft_budget"] == 3.0
+    assert store.rows["old-tier"] == {"budget_id": "old-tier", "max_budget": 100.0, "soft_budget": 80.0}
 
 
 @pytest.mark.asyncio

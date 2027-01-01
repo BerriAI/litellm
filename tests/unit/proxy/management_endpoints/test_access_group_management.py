@@ -835,6 +835,7 @@ class _FakePrismaClient:
             litellm_customerorganizationtable=SimpleNamespace(find_many=AsyncMock(return_value=[])),
             litellm_modelaccessgroupbudgettable=self.access_group_budget_table,
             litellm_proxymodeltable=self.model_table,
+            query_raw=AsyncMock(return_value=[]),
             tx=lambda timeout=None: _FakeModelTableTx(journal, self.model_table),
         )
         self.writer_db = self.db
