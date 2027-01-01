@@ -113,6 +113,7 @@ from litellm.litellm_core_utils.cloud_storage_security import (
 )
 from litellm.litellm_core_utils.core_helpers import (
     FinishEvidence,
+    as_str_mapping,
     attribute_or_none,
     finish_evidence_of,
     finite_cost,
@@ -3035,14 +3036,16 @@ def _cache_age_header_value(
     logging_obj: LiteLLMLoggingObj | None,
     use_logging_obj: bool = True,
 ) -> str | None:
-    raw_age: object = hidden_params.get("cache_age")
-    if raw_age is None and use_logging_obj and logging_obj is not None:
-        caching_details: Final = attribute_or_none(logging_obj, "caching_details")
-        if isinstance(caching_details, Mapping):
-            raw_age = caching_details.get("cache_age")
+    hidden_age: Final[object] = hidden_params.get("cache_age")
+    caching_details: Final = (
+        as_str_mapping(attribute_or_none(logging_obj, "caching_details"))
+        if hidden_age is None and use_logging_obj and logging_obj is not None
+        else None
+    )
+    raw_age: Final[object] = caching_details.get("cache_age") if caching_details is not None else hidden_age
     if isinstance(raw_age, (int, float)) and not isinstance(raw_age, bool):
         age: Final = float(raw_age)
-        if math.isfinite(age):
+        if math.isfinite(age) and age >= 0.0:
             return str(age)
     return None
 

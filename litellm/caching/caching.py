@@ -511,6 +511,20 @@ def _wrap_cached_response_with_timestamp(response: object, entry: Mapping[str, o
     return unwrapped
 
 
+def _decode_cached_response(raw_cached_response: object) -> object:
+    if as_str_mapping(raw_cached_response) is not None:
+        return raw_cached_response
+    if not isinstance(raw_cached_response, (str, bytes, bytearray)):
+        raise TypeError(f"Unsupported cached response payload type: {type(raw_cached_response).__name__}")
+    try:
+        return _DECODED_LITERAL.validate_python(json.loads(raw_cached_response))
+    except (ValueError, TypeError):
+        literal_text: Final[str] = (
+            raw_cached_response if isinstance(raw_cached_response, str) else raw_cached_response.decode("utf-8")
+        )
+        return _DECODED_LITERAL.validate_python(ast.literal_eval(literal_text))
+
+
 def _with_stored_entry_fields(response: object, entry: Mapping[str, object]) -> object:
     fields: Final = as_str_mapping(response)
     if fields is None:
@@ -1205,23 +1219,7 @@ class Cache:
 
             # If the response is fresh, or there's no max-age requirement, return the cached response
             # cached_response is in `b{} convert it to ModelResponse
-            raw_cached_response: Final[object] = entry_mapping.get("response")
-            cached_response: object
-            try:
-                if as_str_mapping(raw_cached_response) is not None:
-                    cached_response = raw_cached_response
-                elif isinstance(raw_cached_response, (str, bytes, bytearray)):
-                    cached_response = _DECODED_LITERAL.validate_python(
-                        json.loads(raw_cached_response)
-                    )  # Convert string to dictionary
-                else:
-                    cached_response = raw_cached_response
-            except Exception:
-                cached_response = (
-                    _DECODED_LITERAL.validate_python(ast.literal_eval(raw_cached_response))
-                    if isinstance(raw_cached_response, str)
-                    else raw_cached_response
-                )
+            cached_response: Final[object] = _decode_cached_response(entry_mapping.get("response"))
             return _wrap_cached_response_with_timestamp(cached_response, entry_mapping)
         return cached_result
 
