@@ -252,6 +252,7 @@ _LIMIT_ATTRIBUTES: Final = (
     "organization_rpm_limit",
     "organization_tpm_limit",
 )
+_LIMITED_AGENT_ATTRIBUTES: Final = ("agent_id", "invoked_agent_id", "managed_agent_policy", "invoked_agent_policy")
 
 
 _AGENT_POLICY_LIMITS: Final = ("rpm_limit", "tpm_limit", "session_rpm_limit", "session_tpm_limit")
@@ -287,6 +288,16 @@ def _customer_scopes(auth: object) -> tuple[CustomerScope, ...] | None:
             },
         )
         for scope in hierarchy.scopes
+    )
+
+
+def limited_without_a_model(auth: object) -> bool:
+    """Whether a request carrying ``auth`` could be over a limit before its model and tags are known."""
+    hierarchy: Final = _customer_hierarchy(auth)
+    return (
+        any(getattr(auth, name, None) is not None for name in _LIMIT_ATTRIBUTES)
+        or any(getattr(auth, name, None) is not None for name in _LIMITED_AGENT_ATTRIBUTES)
+        or (hierarchy is not None and bool(hierarchy.scopes))
     )
 
 
