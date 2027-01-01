@@ -36,9 +36,11 @@ from apscheduler.schedulers.asyncio import AsyncIOScheduler
 from pydantic import BaseModel
 from typing_extensions import TypedDict
 
+import litellm
 import litellm.proxy.proxy_server as ps
 from litellm.proxy.management_helpers.audit_logs import track_audit_task
 from litellm.proxy.proxy_server import (
+    ProxyConfig,
     ProxyStartupEvent,
     cleanup_router_config_variables,
     cost_tracking,
@@ -682,6 +684,181 @@ async def test_initialize_from_worker_config_drops_legacy_telemetry_key():
     assert ps.user_request_timeout == 77
     with pytest.raises(TypeError):
         await initialize_from_worker_config({"this_is_not_a_real_kwarg": True})
+
+
+@pytest.mark.parametrize(
+    ("flag_version", "expected_version"),
+    [(None, "2025-04-01-preview"), ("2024-10-21", "2024-10-21")],
+    ids=["config-env-survives", "flag-wins-over-config-env"],
+)
+@pytest.mark.asyncio
+async def test_initialize_from_worker_config_keeps_azure_api_version_from_config_environment_variables(
+    tmp_path, monkeypatch, flag_version: str | None, expected_version: str
+):
+    config_file: Final = tmp_path / "config.yaml"
+    config_file.write_text("environment_variables:\n  AZURE_API_VERSION: 2025-04-01-preview\nmodel_list: []\n")
+    monkeypatch.setenv("AZURE_API_VERSION", "2024-06-01")
+
+    await _initialize_without_a_database(monkeypatch, config_file=str(config_file), api_version=flag_version)
+
+    assert os.environ["AZURE_API_VERSION"] == expected_version
+
+
+@pytest.mark.asyncio
+async def test_initialize_from_worker_config_gives_config_models_the_api_version_flag_over_the_exported_one(
+    tmp_path, monkeypatch
+):
+    config_file: Final = tmp_path / "config.yaml"
+    config_file.write_text(
+        "model_list:\n"
+        "  - model_name: azure-chat\n"
+        "    litellm_params:\n"
+        "      model: azure/gpt-chat\n"
+        "      api_base: https://azure.invalid\n"
+        "      api_version: os.environ/AZURE_API_VERSION\n"
+    )
+    monkeypatch.setenv("AZURE_API_VERSION", "2025-04-01-preview")
+
+    await _initialize_without_a_database(monkeypatch, config_file=str(config_file), api_version="2024-10-21")
+
+    assert ps.llm_router is not None
+    (served_id,) = ps.llm_router.registry().names("azure-chat", kind="ids")
+    served: Final = ps.llm_router.registry().deployment(served_id)
+    assert served is not None
+    assert served.litellm_params.api_version == "2024-10-21"
+
+
+@pytest.mark.asyncio
+async def test_the_db_sync_keeps_a_config_model_as_loaded_when_only_the_proxy_wrote_the_default_api_version(
+    tmp_path, monkeypatch
+):
+    config_file: Final = tmp_path / "config.yaml"
+    config_file.write_text(
+        "model_list:\n"
+        "  - model_name: azure-chat\n"
+        "    litellm_params:\n"
+        "      model: azure/gpt-chat\n"
+        "      api_base: https://azure.invalid\n"
+        "      api_version: os.environ/AZURE_API_VERSION\n"
+    )
+    monkeypatch.setenv("AZURE_API_VERSION", "")
+    monkeypatch.delenv("AZURE_API_VERSION")
+    await _initialize_without_a_database(monkeypatch, config_file=str(config_file), api_version=None)
+    assert ps.llm_router is not None
+    registry: Final = ps.llm_router.registry()
+    loaded_ids: Final = tuple(registry.names("azure-chat", kind="ids"))
+    assert os.environ.get("AZURE_API_VERSION")
+
+    await ps.proxy_config._delete_deployment(db_models=[])
+
+    assert tuple(registry.names("azure-chat", kind="ids")) == loaded_ids
+    (served_id,) = loaded_ids
+    served: Final = registry.deployment(served_id)
+    assert served is not None
+    assert served.litellm_params.api_version is None
+
+
+@pytest.mark.asyncio
+async def test_the_db_sync_gives_config_models_an_api_version_saved_in_the_db_that_equals_the_default(
+    tmp_path, monkeypatch
+):
+    config_file: Final = tmp_path / "config.yaml"
+    config_file.write_text(
+        "model_list:\n"
+        "  - model_name: azure-chat\n"
+        "    litellm_params:\n"
+        "      model: azure/gpt-chat\n"
+        "      api_base: https://azure.invalid\n"
+        "      api_version: os.environ/AZURE_API_VERSION\n"
+    )
+    monkeypatch.setenv("AZURE_API_VERSION", "")
+    monkeypatch.delenv("AZURE_API_VERSION")
+    await _initialize_without_a_database(monkeypatch, config_file=str(config_file), api_version=None)
+    assert ps.llm_router is not None
+    registry: Final = ps.llm_router.registry()
+
+    ps.proxy_config._apply_db_environment_variables(
+        {"AZURE_API_VERSION": litellm.AZURE_DEFAULT_API_VERSION},
+        revision=None,
+        environment_before_db=dict(os.environ),
+        read=2**31,
+    )
+    await ps.proxy_config._delete_deployment(db_models=[])
+
+    (served_id,) = registry.names("azure-chat", kind="ids")
+    served: Final = registry.deployment(served_id)
+    assert served is not None
+    assert served.litellm_params.api_version == litellm.AZURE_DEFAULT_API_VERSION
+
+
+@pytest.mark.asyncio
+async def test_the_db_sync_leaves_config_models_without_an_api_version_when_the_db_saves_it_blank(
+    tmp_path, monkeypatch
+):
+    config_file: Final = tmp_path / "config.yaml"
+    config_file.write_text(
+        "model_list:\n"
+        "  - model_name: azure-chat\n"
+        "    litellm_params:\n"
+        "      model: azure/gpt-chat\n"
+        "      api_base: https://azure.invalid\n"
+        "      api_version: os.environ/AZURE_API_VERSION\n"
+    )
+    monkeypatch.setenv("AZURE_API_VERSION", "")
+    monkeypatch.delenv("AZURE_API_VERSION")
+    await _initialize_without_a_database(monkeypatch, config_file=str(config_file), api_version=None)
+    assert ps.llm_router is not None
+    registry: Final = ps.llm_router.registry()
+
+    ps.proxy_config._apply_db_environment_variables(
+        {"AZURE_API_VERSION": ""},
+        revision=None,
+        environment_before_db=ps.proxy_config._captured_environment_before_db(),
+        read=2**31,
+    )
+    assert os.environ.get("AZURE_API_VERSION") == ""
+    await ps.proxy_config._delete_deployment(db_models=[])
+
+    (served_id,) = registry.names("azure-chat", kind="ids")
+    served: Final = registry.deployment(served_id)
+    assert served is not None
+    assert not served.litellm_params.api_version
+
+
+async def _initialize_without_a_database(
+    monkeypatch: pytest.MonkeyPatch, *, config_file: str, api_version: str | None
+) -> None:
+    monkeypatch.delenv("LITELLM_CONFIG_BUCKET_NAME", raising=False)
+    for name, value in (
+        ("prisma_client", None),
+        ("store_model_in_db", False),
+        ("llm_router", None),
+        ("llm_model_list", None),
+        ("general_settings", {}),
+        ("user_config_file_path", None),
+        ("proxy_config", ProxyConfig()),
+    ):
+        monkeypatch.setattr(ps, name, value)
+    monkeypatch.setattr(litellm, "secret_manager_client", None)
+
+    await initialize_from_worker_config(
+        {
+            "config": config_file,
+            "api_version": api_version,
+            "request_timeout": None,
+            "drop_params": False,
+            "add_function_to_prompt": False,
+        }
+    )
+
+
+@pytest.mark.asyncio
+async def test_initialize_from_worker_config_without_api_version_leaves_azure_api_version_unset(monkeypatch):
+    monkeypatch.delenv("AZURE_API_VERSION", raising=False)
+
+    await initialize_from_worker_config({"request_timeout": None, "drop_params": False, "add_function_to_prompt": False})
+
+    assert "AZURE_API_VERSION" not in os.environ
 
 
 # ---------------------------------------------------------------------------
