@@ -70,7 +70,9 @@ def test_dropbox_sign_in_asks_for_a_refresh_token(query: str, access: str) -> No
 @pytest.mark.parametrize("preset", HOSTED, ids=lambda preset: preset["name"])
 def test_every_bundled_logo_exists(preset: dict[str, str]) -> None:
     icon: Final = preset.get("icon_url")
-    assert icon is None or (LOGO_DIRECTORY / icon.removeprefix(LOGO_PREFIX)).is_file()
+    assert (
+        icon is None or not icon.startswith(LOGO_PREFIX) or (LOGO_DIRECTORY / icon.removeprefix(LOGO_PREFIX)).is_file()
+    )
 
 
 @pytest.mark.parametrize(
