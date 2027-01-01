@@ -77,6 +77,8 @@ class Scheduler:
             default_redis_ttl=default_in_memory_ttl,
         )
         self.polling_interval = polling_interval or DEFAULT_POLLING_INTERVAL  # default to 3ms
+        # monotonic time of the last admission per model group while no deployment was healthy
+        self._last_admission: dict[str, float] = {}
 
     async def add_request(self, request: FlowItem):
         # We use the priority directly, as lower values indicate higher priority
@@ -110,7 +112,8 @@ class Scheduler:
         queue: Final = await self.get_queue(model_name=request.model_name)
         entry: Final = (request.priority, request.request_id)
         print_verbose(f"queue: {queue}, seeking {entry}")
-        if entry not in queue:
+        requeued: Final = entry not in queue
+        if requeued:
             print_verbose(f"queue no longer holds {entry}, re-enqueueing it")
             heapq.heappush(queue, entry)
             if queue[0] != entry:
@@ -118,6 +121,16 @@ class Scheduler:
                 return False
         elif queue[0] != entry:
             return False
+
+        # Admit at most one request per polling interval, so the next head stays queued and a
+        # higher-priority request that arrives in the meantime can still overtake it.
+        now: Final = time.monotonic()
+        last_admission: Final = self._last_admission.get(request.model_name)
+        if last_admission is not None and now - last_admission < self.polling_interval:
+            if requeued:
+                await self.save_queue(queue=queue, model_name=request.model_name)
+            return False
+        self._last_admission[request.model_name] = now
 
         heapq.heappop(queue)
         await self.save_queue(queue=queue, model_name=request.model_name)
