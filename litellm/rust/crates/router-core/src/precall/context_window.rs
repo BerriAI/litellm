@@ -17,6 +17,7 @@ pub(super) struct Overflow {
     limit: i64,
     tokens: i64,
     estimated: bool,
+    limit_name: &'static str,
 }
 
 impl Overflow {
@@ -26,24 +27,44 @@ impl Overflow {
 
     pub(super) fn detail(&self) -> String {
         format!(
-            "Model={}, Max Input Tokens={}, Got={}",
-            self.model, self.limit, self.tokens
+            "Model={}, {}={}, Got={}",
+            self.model, self.limit_name, self.limit, self.tokens
         )
     }
 }
 
-/// Whether the prompt overflows `deployment`, by the count the host made for it. A deployment
-/// without a window, an uncounted prompt, or one that may not be counted (a compaction is
-/// pending) always fits.
+/// Whether the prompt exceeds the deployment's aggregate embedding token limit
+/// or individual context window, using the counts supplied by the host.
 pub(super) fn overflow(deployment: &Deployment, facts: &PreCallFacts) -> Option<Overflow> {
+    if !facts.countable {
+        return None;
+    }
+
     let found = facts.of(deployment);
+
+    if let Some((limit, tokens)) = found
+        .max_embedding_request_tokens
+        .zip(found.embedding_request_tokens)
+        .filter(|(limit, tokens)| tokens > limit)
+    {
+        return Some(Overflow {
+            model: named_model(deployment),
+            limit,
+            tokens,
+            estimated: false,
+            limit_name: "Max Embedding Request Tokens",
+        });
+    }
+
     let limit = found.max_input_tokens?;
-    let tokens = found.input_tokens.filter(|_| facts.countable)?;
+    let tokens = found.input_tokens?;
+
     (tokens > limit).then(|| Overflow {
         model: named_model(deployment),
         limit,
         tokens,
         estimated: found.estimated,
+        limit_name: "Max Input Tokens",
     })
 }
 
