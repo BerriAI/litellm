@@ -18,6 +18,8 @@ from litellm.llms.deepgram.common_utils import (
     deepgram_listen_registry_key,
     deepgram_listen_requested_model,
     deepgram_listen_transcript,
+    deepgram_listen_v2_requested_model,
+    deepgram_listen_v2_websocket_target,
     deepgram_listen_websocket_target,
     deepgram_speak_character_rate,
     deepgram_speak_registry_key,
@@ -27,6 +29,7 @@ from litellm.llms.deepgram.common_utils import (
 from litellm.types.passthrough_endpoints.pass_through_endpoints import WebSocketSessionUsage
 
 NOVA_3_URL: Final = "wss://api.deepgram.com/v1/listen?model=nova-3&encoding=linear16&sample_rate=16000"
+FLUX_URL: Final = "wss://api.deepgram.com/v2/listen?model=flux-general-en&encoding=linear16&sample_rate=16000"
 
 
 def _results(
@@ -48,6 +51,19 @@ def _results(
 
 def _metadata(duration: object, channels: object = 1) -> dict[str, object]:
     return {"type": "Metadata", "request_id": "req-1", "duration": duration, "channels": channels}
+
+
+def _turn_info(event: str, audio_window_end: object, transcript: str = "") -> dict[str, object]:
+    return {
+        "type": "TurnInfo",
+        "event": event,
+        "turn_index": 0,
+        "audio_window_start": 0.0,
+        "audio_window_end": audio_window_end,
+        "transcript": transcript,
+        "words": [],
+        "end_of_turn_confidence": 0.5,
+    }
 
 
 @pytest.mark.parametrize(
@@ -108,6 +124,60 @@ def test_deepgram_listen_websocket_target(api_base: str | None, query_string: st
 
 
 @pytest.mark.parametrize(
+    ("api_base", "query_string", "expected"),
+    [
+        pytest.param(
+            None,
+            "model=flux-general-en&encoding=linear16",
+            "wss://api.deepgram.com/v2/listen?model=flux-general-en&encoding=linear16",
+            id="default",
+        ),
+        pytest.param(
+            None,
+            "encoding=linear16&eager_eot_threshold=0.5",
+            "wss://api.deepgram.com/v2/listen?encoding=linear16&eager_eot_threshold=0.5&model=flux-general-en",
+            id="flux model added when missing",
+        ),
+        pytest.param(
+            "https://api.eu.deepgram.com/v1/",
+            "model=flux-general-multi",
+            "wss://api.eu.deepgram.com/v2/listen?model=flux-general-multi",
+            id="v1 base becomes v2",
+        ),
+        pytest.param(
+            "http://localhost:9000/v1",
+            "model=flux-general-en",
+            "ws://localhost:9000/v2/listen?model=flux-general-en",
+            id="custom base becomes ws",
+        ),
+        pytest.param(
+            "wss://dg.internal",
+            "model=flux-general-en",
+            "wss://dg.internal/v2/listen?model=flux-general-en",
+            id="unversioned base gains v2",
+        ),
+        pytest.param(
+            None,
+            "model=flux-general-en&model=flux-general-multi",
+            "wss://api.deepgram.com/v2/listen?model=flux-general-en",
+            id="only the authorized first model reaches deepgram",
+        ),
+    ],
+)
+def test_deepgram_listen_v2_websocket_target(api_base: str | None, query_string: str, expected: str):
+    assert deepgram_listen_v2_websocket_target(api_base, query_string) == expected
+
+
+@pytest.mark.parametrize(
+    "query_string",
+    ["model=flux-general-multi", "", "model=&encoding=linear16", "model=flux-general-en-v1.5&model=nova-3"],
+)
+def test_v2_requested_model_is_the_only_model_the_upstream_target_carries(query_string: str):
+    target: Final = deepgram_listen_v2_websocket_target(None, query_string)
+    assert parse_qs(urlparse(target).query)["model"] == [deepgram_listen_v2_requested_model(query_string)]
+
+
+@pytest.mark.parametrize(
     ("query_string", "expected"),
     [
         pytest.param("model=nova-3&encoding=linear16", (), id="no callback"),
@@ -143,6 +213,21 @@ def test_deepgram_listen_callback_params(query_string: str, expected: tuple[str,
         pytest.param((_results(0.0, 1.5), _metadata(-3.0)), 1.5, id="negative metadata is ignored"),
         pytest.param((_results(0.0, 1.5), _metadata(math.nan), _metadata(math.inf)), 1.5, id="nan/inf ignored"),
         pytest.param((_results("0", 2.0), _results(0.0, None), _results(0.0, 0.75)), 0.75, id="malformed results"),
+        pytest.param(
+            (_turn_info("StartOfTurn", 0.5), _turn_info("EndOfTurn", 3.25), _turn_info("Update", 4.75)),
+            4.75,
+            id="flux turn windows, latest end",
+        ),
+        pytest.param(
+            (
+                _turn_info("Update", 2.0),
+                _turn_info("Update", "9"),
+                _turn_info("Update", -1.0),
+                _turn_info("Update", None),
+            ),
+            2.0,
+            id="malformed flux windows ignored",
+        ),
         pytest.param(({"type": "SpeechStarted", "timestamp": 3.0}, {"type": "UtteranceEnd"}), 0.0, id="no usage"),
         pytest.param((), 0.0, id="no frames"),
     ],
@@ -220,6 +305,19 @@ def test_deepgram_listen_transcript_joins_final_results_only():
     assert deepgram_listen_transcript(frames) == "hello world goodbye"
 
 
+def test_deepgram_listen_transcript_joins_flux_end_of_turn_transcripts_only():
+    frames = (
+        {"type": "Connected", "request_id": "req-1", "sequence_id": 0},
+        _turn_info("StartOfTurn", 0.5, "hi"),
+        _turn_info("EagerEndOfTurn", 1.0, "hi there"),
+        _turn_info("TurnResumed", 1.2, "hi there"),
+        _turn_info("EndOfTurn", 1.8, "hi there friend"),
+        _turn_info("Update", 2.5, "how"),
+        _turn_info("EndOfTurn", 3.0, "how are you"),
+    )
+    assert deepgram_listen_transcript(frames) == "hi there friend how are you"
+
+
 @pytest.mark.parametrize(
     ("upstream_url", "expected_model"),
     [
@@ -293,6 +391,13 @@ NOVA_2_URL: Final = "wss://api.deepgram.com/v1/listen?model=nova-2"
         pytest.param("wss://api.deepgram.com/v1/listen?model=nova-99-unmapped", (), False, id="nothing priced"),
         pytest.param(NOVA_2_URL, ("deepgram/streaming/nova-2",), True, id="operator-supplied streaming entry"),
         pytest.param(NOVA_2_URL, ("streaming/nova-2",), False, id="a row under another key is not the entry"),
+        pytest.param(FLUX_URL, (), True, id="flux english streaming entry present"),
+        pytest.param(
+            "wss://api.deepgram.com/v2/listen?model=flux-general-multi", (), True, id="flux multilingual entry present"
+        ),
+        pytest.param(
+            "wss://api.deepgram.com/v2/listen?model=flux-general-en-v1.5", (), True, id="pinned flux version present"
+        ),
     ],
 )
 def test_deepgram_listen_is_priced(

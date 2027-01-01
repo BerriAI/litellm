@@ -108,6 +108,8 @@ pub enum Endpoint {
     Ocr,
     #[serde(rename = "/v1/listen")]
     Listen,
+    #[serde(rename = "/v2/listen")]
+    ListenV2,
     #[serde(rename = "/v1/systemone")]
     SystemOne,
     #[serde(rename = "/v1/decisions")]

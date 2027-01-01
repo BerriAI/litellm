@@ -1,4 +1,4 @@
-"""Deepgram ``/v1/listen`` and ``/v1/speak`` passthrough WebSocket routes: registration, auth, credential injection,
+"""Deepgram ``/v1/listen``, ``/v2/listen`` and ``/v1/speak`` passthrough WebSocket routes: registration, auth, credential injection,
 target URL."""
 
 import asyncio
@@ -25,6 +25,7 @@ from litellm.proxy.auth.auth_checks import cache_key_object
 from litellm.proxy.proxy_server import UserApiKeyCache
 from litellm.proxy.pass_through_endpoints.llm_passthrough_endpoints import (
     _websocket_relay,
+    deepgram_listen_v2_websocket_route,
     deepgram_listen_websocket_route,
     deepgram_speak_websocket_route,
     router,
@@ -38,6 +39,7 @@ GET_CREDENTIALS: Final = (
 )
 USER_API_KEY_AUTH: Final = "litellm.proxy.auth.user_api_key_auth.user_api_key_auth"
 LISTEN_PATHS: Final = ("/deepgram/v1/listen", "/deepgram/listen")
+LISTEN_V2_PATH: Final = "/deepgram/v2/listen"
 SPEAK_PATHS: Final = ("/deepgram/v1/speak", "/deepgram/speak")
 NOVA_2_STREAMING_KEY: Final = "deepgram/streaming/nova-2"
 
@@ -498,6 +500,131 @@ def test_deepgram_listen_echoes_the_browser_subprotocol_that_carries_the_litellm
         MappingProxyType({"Authorization": "Token dg-provider-key"})
     ]
     assert [call.forward_headers for call in relay.calls] == [False]
+
+
+async def _serve_v2(websocket: _FakeWebSocket, user_api_key_dict: UserAPIKeyAuth | None = None) -> _FakeRelay:
+    relay: Final = _FakeRelay()
+    await deepgram_listen_v2_websocket_route(
+        websocket=websocket,
+        user_api_key_dict=user_api_key_dict or UserAPIKeyAuth(),
+        relay=relay,
+    )
+    return relay
+
+
+def test_deepgram_listen_v2_is_a_registered_lazily_loaded_mapped_pass_through_route():
+    ws_paths: Final = {route.path for route in router.routes if isinstance(route, WebSocketRoute)}
+    feature: Final = next(feature for feature in LAZY_FEATURES if feature.name == "llm_passthrough")
+    assert LISTEN_V2_PATH in ws_paths
+    assert feature.matches(LISTEN_V2_PATH)
+    assert any(LISTEN_V2_PATH.startswith(prefix) for prefix in LiteLLMRoutes.mapped_pass_through_routes.value)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("query", "expected_target"),
+    [
+        pytest.param(
+            "encoding=linear16&sample_rate=16000&eager_eot_threshold=0.5",
+            "wss://api.deepgram.com/v2/listen?encoding=linear16&sample_rate=16000&eager_eot_threshold=0.5"
+            "&model=flux-general-en",
+            id="flux english by default",
+        ),
+        pytest.param(
+            "model=flux-general-multi&language_hint=en&language_hint=es",
+            "wss://api.deepgram.com/v2/listen?model=flux-general-multi&language_hint=en&language_hint=es",
+            id="caller chosen flux model",
+        ),
+    ],
+)
+async def test_deepgram_listen_v2_relays_to_deepgrams_v2_endpoint_with_only_provider_auth(
+    query: str, expected_target: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.delenv("DEEPGRAM_API_BASE", raising=False)
+    websocket: Final = _FakeWebSocket(LISTEN_V2_PATH, query)
+    caller: Final = UserAPIKeyAuth(api_key="sk-litellm-virtual", team_id="team-stt")
+
+    with patch(GET_CREDENTIALS, return_value="dg-provider-key"):
+        relay: Final = await _serve_v2(websocket, caller)
+
+    assert relay.calls == [
+        _RelayCall(
+            target=expected_target,
+            custom_headers=MappingProxyType({"Authorization": "Token dg-provider-key"}),
+            user_api_key_dict=caller,
+            forward_headers=False,
+            endpoint=LISTEN_V2_PATH,
+            accept_websocket=False,
+        )
+    ]
+    assert websocket.closed is None
+
+
+@pytest.mark.asyncio
+async def test_deepgram_listen_v2_moves_the_server_configured_v1_api_base_to_v2(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("DEEPGRAM_API_BASE", "https://api.eu.deepgram.com/v1")
+
+    with patch(GET_CREDENTIALS, return_value="dg-provider-key"):
+        relay: Final = await _serve_v2(_FakeWebSocket(LISTEN_V2_PATH, ""))
+
+    assert [call.target for call in relay.calls] == ["wss://api.eu.deepgram.com/v2/listen?model=flux-general-en"]
+
+
+@pytest.mark.asyncio
+async def test_deepgram_listen_v2_refuses_a_model_it_cannot_price(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delenv("DEEPGRAM_API_BASE", raising=False)
+    websocket: Final = _FakeWebSocket(LISTEN_V2_PATH, "model=flux-general-xx")
+
+    with patch(GET_CREDENTIALS, return_value="dg-provider-key"):
+        relay: Final = await _serve_v2(websocket)
+
+    assert relay.calls == []
+    assert websocket.closed == (
+        1008,
+        "No streaming price for 'deepgram/streaming/flux-general-xx': add it to the model cost map to enable it",
+    )
+
+
+@pytest.mark.parametrize(
+    ("allowed_model", "expect_relay"),
+    [
+        pytest.param("flux-general-en", True, id="default flux model allowed"),
+        pytest.param("nova-3", False, id="only the v1 default allowed"),
+    ],
+)
+def test_deepgram_listen_v2_authorizes_the_flux_model_it_will_send_upstream(
+    allowed_model: str, expect_relay: bool, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.delenv("DEEPGRAM_API_BASE", raising=False)
+    monkeypatch.setattr(litellm, "max_budget", 0.0)
+    cache: Final = asyncio.run(_cache_restricted_key("sk-one-model", [allowed_model]))
+    relay: Final = _FakeRelay()
+    client: Final = TestClient(_app_with_relay(relay))
+
+    with (
+        patch(GET_CREDENTIALS, return_value="dg-provider-key"),
+        patch.multiple(  # test-quality-ok: the real key auth path reads these proxy_server globals and has no injection seam
+            "litellm.proxy.proxy_server",
+            master_key="sk-master",
+            prisma_client=prisma_with_empty_config(),
+            user_api_key_cache=cache,
+            llm_model_list=None,
+            llm_router=None,
+        ),
+    ):
+        if expect_relay:
+            with client.websocket_connect(LISTEN_V2_PATH, headers={"Authorization": "Bearer sk-one-model"}):
+                pass
+            assert [call.target for call in relay.calls] == ["wss://api.deepgram.com/v2/listen?model=flux-general-en"]
+            return
+        with pytest.raises(WebSocketDisconnect) as disconnect:
+            with client.websocket_connect(LISTEN_V2_PATH, headers={"Authorization": "Bearer sk-one-model"}):
+                pass
+
+    assert disconnect.value.code == 1008
+    assert relay.calls == []
 
 
 async def _serve_speak(websocket: _FakeWebSocket, user_api_key_dict: UserAPIKeyAuth | None = None) -> _FakeRelay:

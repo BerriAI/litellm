@@ -1,4 +1,4 @@
-"""Deepgram ``/v1/listen`` WebSocket passthrough: duration extraction and duration based cost tracking."""
+"""Deepgram ``/v1/listen`` and ``/v2/listen`` WebSocket passthrough: duration extraction and duration based cost."""
 
 from datetime import datetime
 from types import SimpleNamespace
@@ -18,6 +18,7 @@ from litellm.types.passthrough_endpoints.pass_through_endpoints import Passthrou
 from litellm.types.utils import StandardLoggingPayload, TranscriptionResponse
 
 NOVA_3_URL: Final = "wss://api.deepgram.com/v1/listen?model=nova-3&encoding=linear16&sample_rate=16000"
+FLUX_URL: Final = "wss://api.deepgram.com/v2/listen?model=flux-general-en&encoding=linear16&sample_rate=16000"
 
 pytestmark: Final = pytest.mark.usefixtures("local_model_cost_map")
 
@@ -36,10 +37,15 @@ def _metadata(duration: object, channels: int = 1) -> dict[str, object]:
     return {"type": "Metadata", "request_id": "req-1", "duration": duration, "channels": channels}
 
 
+def _turn_info(event: str, audio_window_end: float, transcript: str = "") -> dict[str, object]:
+    return {"type": "TurnInfo", "event": event, "audio_window_end": audio_window_end, "transcript": transcript}
+
+
 @pytest.mark.parametrize(
     ("url_route", "expected"),
     [
         ("/deepgram/v1/listen", True),
+        ("/deepgram/v2/listen", True),
         ("/deepgram/listen", True),
         ("/deepgram/v1/listen?model=nova-3", True),
         ("/litellm/deepgram/v1/listen", True),
@@ -228,6 +234,27 @@ def test_handler_bills_the_declared_channels_when_the_stream_dies_before_any_fra
 
     assert handler_result["result"]._hidden_params["audio_transcription_duration"] == 30.0
     assert handler_result["kwargs"]["response_cost"] == pytest.approx(_registry_cost("streaming/nova-3", 30.0))
+
+
+def test_handler_bills_a_flux_session_by_its_last_turn_window_at_the_flux_rate():
+    """Flux on ``/v2/listen`` sends no ``Metadata`` summary, only ``TurnInfo`` frames for the audio it has
+    transcribed, so the furthest window end is the billed duration"""
+    frames: Final = (
+        {"type": "Connected", "request_id": "req-1", "sequence_id": 0},
+        _turn_info("StartOfTurn", 0.48, "book a"),
+        _turn_info("EagerEndOfTurn", 1.6, "book a table"),
+        _turn_info("EndOfTurn", 1.92, "book a table"),
+        _turn_info("Update", 12.4),
+    )
+
+    handler_result: Final = DeepgramListenPassthroughLoggingHandler().deepgram_listen_passthrough_handler(
+        websocket_messages=frames, logging_obj=_logging_obj(), upstream_url=FLUX_URL
+    )
+
+    assert handler_result["result"].text == "book a table"
+    assert handler_result["result"]._hidden_params["audio_transcription_duration"] == 12.4
+    assert handler_result["kwargs"]["model"] == "flux-general-en"
+    assert handler_result["kwargs"]["response_cost"] == pytest.approx(_registry_cost("streaming/flux-general-en", 12.4))
 
 
 class _CapturingLogger(CustomLogger):

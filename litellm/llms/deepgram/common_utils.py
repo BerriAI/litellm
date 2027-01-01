@@ -11,7 +11,12 @@ import httpx
 from pydantic import TypeAdapter
 
 import litellm
-from litellm.constants import DEEPGRAM_DEFAULT_API_BASE, DEEPGRAM_LISTEN_DEFAULT_MODEL, DEEPGRAM_SPEAK_DEFAULT_MODEL
+from litellm.constants import (
+    DEEPGRAM_DEFAULT_API_BASE,
+    DEEPGRAM_LISTEN_DEFAULT_MODEL,
+    DEEPGRAM_LISTEN_V2_DEFAULT_MODEL,
+    DEEPGRAM_SPEAK_DEFAULT_MODEL,
+)
 from litellm.litellm_core_utils.url_utils import join_api_base
 from litellm.llms.base_llm.chat.transformation import BaseLLMException
 from litellm.types.passthrough_endpoints.pass_through_endpoints import WebSocketSessionUsage
@@ -57,12 +62,28 @@ def _first_occurrences(query_string: str) -> httpx.QueryParams:
     )
 
 
-def deepgram_listen_websocket_target(api_base: str | None, query_string: str) -> str:
-    listen_url: Final = httpx.URL(join_api_base(api_base or DEEPGRAM_DEFAULT_API_BASE, "listen"))
+def _listen_websocket_target(api_base: str, query_string: str, default_model: str) -> str:
+    listen_url: Final = httpx.URL(join_api_base(api_base, "listen"))
     websocket_url: Final = listen_url.copy_with(scheme=_WEBSOCKET_SCHEMES.get(listen_url.scheme, listen_url.scheme))
     params: Final = _first_occurrences(query_string)
-    query: Final = params if params.get("model") else params.remove("model").add("model", DEEPGRAM_LISTEN_DEFAULT_MODEL)
+    query: Final = params if params.get("model") else params.remove("model").add("model", default_model)
     return f"{websocket_url}?{query}"
+
+
+def deepgram_listen_websocket_target(api_base: str | None, query_string: str) -> str:
+    return _listen_websocket_target(api_base or DEEPGRAM_DEFAULT_API_BASE, query_string, DEEPGRAM_LISTEN_DEFAULT_MODEL)
+
+
+def deepgram_listen_v2_websocket_target(api_base: str | None, query_string: str) -> str:
+    """Flux is served only on ``/v2/listen``. ``DEEPGRAM_API_BASE`` names the v1 API, so its trailing ``/v1`` becomes
+    ``/v2``"""
+    v1_base: Final = (api_base or DEEPGRAM_DEFAULT_API_BASE).rstrip("/")
+    return _listen_websocket_target(f"{v1_base.removesuffix('/v1')}/v2", query_string, DEEPGRAM_LISTEN_V2_DEFAULT_MODEL)
+
+
+def deepgram_listen_v2_requested_model(query_string: str) -> str:
+    """Read off the upstream target, so the model a key is authorized for is the model Deepgram receives"""
+    return deepgram_listen_model(deepgram_listen_v2_websocket_target(None, query_string))
 
 
 def deepgram_listen_callback_params(query_string: str) -> tuple[str, ...]:
@@ -169,6 +190,18 @@ def _results_frame_end(frame: Mapping[str, object]) -> float | None:
     return None if start is None or duration is None else start + duration
 
 
+def _streamed_audio_end(frame: Mapping[str, object]) -> float | None:
+    """Where the audio a frame covers ends: a v1 ``Results`` frame, or a v2 (Flux) ``TurnInfo`` frame, which Flux sends
+    for about every quarter second of audio it has transcribed"""
+    match frame.get("type"):
+        case "Results":
+            return _results_frame_end(frame)
+        case "TurnInfo":
+            return _seconds(frame.get("audio_window_end"))
+        case _:
+            return None
+
+
 def _final_transcript(frame: Mapping[str, object]) -> str | None:
     if frame.get("is_final") is not True:
         return None
@@ -179,7 +212,26 @@ def _final_transcript(frame: Mapping[str, object]) -> str | None:
     return transcript if isinstance(transcript, str) and transcript else None
 
 
+def _end_of_turn_transcript(frame: Mapping[str, object]) -> str | None:
+    if frame.get("event") != "EndOfTurn":
+        return None
+    transcript: Final = frame.get("transcript")
+    return transcript if isinstance(transcript, str) and transcript else None
+
+
+def _frame_transcript(frame: Mapping[str, object]) -> str | None:
+    match frame.get("type"):
+        case "Results":
+            return _final_transcript(frame)
+        case "TurnInfo":
+            return _end_of_turn_transcript(frame)
+        case _:
+            return None
+
+
 def deepgram_listen_audio_seconds(websocket_messages: Sequence[Mapping[str, object]]) -> float:
+    """The last v1 ``Metadata`` duration, else the furthest point the streamed frames reached. Flux sends no
+    ``Metadata`` summary on ``/v2/listen``"""
     metadata_durations: Final = tuple(
         duration
         for frame in websocket_messages
@@ -189,23 +241,13 @@ def deepgram_listen_audio_seconds(websocket_messages: Sequence[Mapping[str, obje
     if metadata_durations:
         return metadata_durations[-1]
     return max(
-        (
-            end
-            for frame in websocket_messages
-            if frame.get("type") == "Results"
-            if (end := _results_frame_end(frame)) is not None
-        ),
+        (end for frame in websocket_messages if (end := _streamed_audio_end(frame)) is not None),
         default=0.0,
     )
 
 
 def deepgram_listen_transcript(websocket_messages: Sequence[Mapping[str, object]]) -> str:
-    return " ".join(
-        transcript
-        for frame in websocket_messages
-        if frame.get("type") == "Results"
-        if (transcript := _final_transcript(frame)) is not None
-    )
+    return " ".join(transcript for frame in websocket_messages if (transcript := _frame_transcript(frame)) is not None)
 
 
 _AURA_GENERATION: Final = re.compile(r"aura(?:-\d+)?(?=-[a-z])")
