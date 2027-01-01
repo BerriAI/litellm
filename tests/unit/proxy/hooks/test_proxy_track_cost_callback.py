@@ -220,11 +220,36 @@ def _deployment(model_name: str, model_id: str, model: str, api_base: str | None
 _TIMED_OUT_AT: Final = datetime(2026, 10, 20, 21, 24, 48, tzinfo=timezone.utc)
 
 
-async def _spend_log_payloads_of_a_retried_timeout_across_a_fallback() -> list[SpendLogsPayload]:
+_FINAL_ATTEMPT_METADATA: Final = MappingProxyType(
+    {"attempted_retries": 1, "model_group": "essay", "model_info": MappingProxyType({"id": "dep-anthropic"})}
+)
+
+
+def _final_attempt_metadata_maps(placement: str) -> Mapping[str, Mapping[str, object]]:
+    """Where a route leaves the final attempt's router fields: chat completions keep them in ``metadata``, while
+    /v1/messages and /v1/responses keep them in ``litellm_params.litellm_metadata`` and leave ``metadata`` to the
+    caller's own metadata. ``get_logging_payload`` reads ``litellm_metadata`` first when it is there."""
+    final_fields: Final = json.loads(json.dumps(_FINAL_ATTEMPT_METADATA, default=dict))
+    return {
+        "metadata": {"metadata": final_fields},
+        "both maps": {"metadata": final_fields, "litellm_metadata": json.loads(json.dumps(final_fields))},
+        "litellm_metadata alone": {"metadata": {"user_id": "caller-native-metadata"}, "litellm_metadata": final_fields},
+    }[placement]
+
+
+_METADATA_PLACEMENTS: Final = ("metadata", "both maps", "litellm_metadata alone")
+
+
+async def _spend_log_payloads_of_a_retried_timeout_across_a_fallback(
+    placement: str = "metadata",
+) -> list[SpendLogsPayload]:
     """The spend-log payloads a timed-out request writes when attempt 0 and 1 ran on the anthropic
     deployment of group ``essay`` and the request then fell back to the openai deployment of group
     ``essay-fallback``: the final row first, then one row per earlier billed attempt."""
     from litellm.proxy.utils import BilledFailedAttempt
+
+    maps: Final = _final_attempt_metadata_maps(placement)
+    litellm_metadata: Final = {"litellm_metadata": maps["litellm_metadata"]} if "litellm_metadata" in maps else {}
 
     deployments = {
         "dep-anthropic": _deployment("essay", "dep-anthropic", "anthropic/claude-sonnet-4-6", None),
@@ -235,7 +260,7 @@ async def _spend_log_payloads_of_a_retried_timeout_across_a_fallback() -> list[S
         "model": "anthropic/claude-sonnet-4-6",
         "custom_llm_provider": "anthropic",
         "litellm_call_id": "call-1",
-        "litellm_params": {"api_base": "https://api.anthropic.com/v1/messages"},
+        "litellm_params": {"api_base": "https://api.anthropic.com/v1/messages", **litellm_metadata},
         "standard_logging_object": {
             "id": "call-1",
             "model": "anthropic/claude-sonnet-4-6",
@@ -247,7 +272,7 @@ async def _spend_log_payloads_of_a_retried_timeout_across_a_fallback() -> list[S
             "hidden_params": {},
             "model_map_information": {},
         },
-        "metadata": {"attempted_retries": 1, "model_group": "essay", "model_info": {"id": "dep-anthropic"}},
+        "metadata": maps["metadata"],
         "combined_usage_object": usage,
         "response_cost": 7.2e-05,
         "billed_failed_attempts": (
@@ -277,10 +302,12 @@ async def _spend_log_payloads_of_a_retried_timeout_across_a_fallback() -> list[S
 
 
 @pytest.mark.asyncio
-async def test_attempt_rows_are_attributed_to_the_deployment_that_billed_them():
+@pytest.mark.parametrize("placement", _METADATA_PLACEMENTS)
+async def test_attempt_rows_are_attributed_to_the_deployment_that_billed_them(placement: str):
     """Regression since #47416: an earlier attempt that ran on another deployment was written with the
-    final row's model, provider and api_base. Each attempt row names the deployment it ran on."""
-    final_row, attempt_0, attempt_1 = await _spend_log_payloads_of_a_retried_timeout_across_a_fallback()
+    final row's model, provider and api_base. Each attempt row names the deployment it ran on, whichever
+    metadata map the route keeps the router's fields in."""
+    final_row, attempt_0, attempt_1 = await _spend_log_payloads_of_a_retried_timeout_across_a_fallback(placement)
 
     assert (final_row["model"], final_row["custom_llm_provider"], final_row["model_id"]) == (
         "anthropic/claude-sonnet-4-6",
@@ -306,10 +333,12 @@ async def test_attempt_rows_are_attributed_to_the_deployment_that_billed_them():
 
 
 @pytest.mark.asyncio
-async def test_attempt_rows_add_spend_but_not_requests_to_daily_spend():
+@pytest.mark.parametrize("placement", _METADATA_PLACEMENTS)
+async def test_attempt_rows_add_spend_but_not_requests_to_daily_spend(placement: str):
     """Regression since #47416: one caller request with N billed earlier attempts counted N+1 requests in
-    the daily spend tables. The attempt rows keep their spend, tokens and model usage and count zero requests."""
-    payloads = await _spend_log_payloads_of_a_retried_timeout_across_a_fallback()
+    the daily spend tables. The attempt rows keep their spend, tokens and model usage and count zero requests,
+    whichever metadata map the route keeps the router's fields in."""
+    payloads = await _spend_log_payloads_of_a_retried_timeout_across_a_fallback(placement)
     prisma = MagicMock()
     prisma.get_request_status = MagicMock(return_value="failure")
 
