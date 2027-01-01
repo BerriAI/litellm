@@ -11,7 +11,7 @@ from litellm.types.llms.openai import ALL_RESPONSES_API_TOOL_PARAMS, OpenAIToolS
 from litellm.types.responses.main import OutputToolSearchCall
 from litellm.types.utils import LlmProviders, Message
 
-from .custom_tools import openai_shaped_tool_call_item_id
+from .custom_tools import openai_shaped_tool_call_item_id, responses_call_id
 
 if TYPE_CHECKING:
     from litellm.llms.base_llm.chat.transformation import BaseConfig
@@ -409,7 +409,7 @@ def build_tool_search_call(
     arguments: Final = _parsed_arguments(arguments_json)
     return OutputToolSearchCall(
         id=openai_shaped_tool_call_item_id("tool_search_call", tool_id),
-        call_id=tool_id,
+        call_id=responses_call_id(tool_id),
         arguments={} if arguments is None else arguments,
         execution=execution,
         status="incomplete" if arguments is None else status,

@@ -153,7 +153,7 @@ GEMINI_3_8_FLASH_TEST_CASE: Final = TranslationTestCase(
             },
             {
                 "arguments": '{"path": "shop/validation.py", "start_line": 1, "end_line": 50}',
-                "call_id": "call_23592__thought__" + GEMINI_3_8_FLASH_THOUGHT_SIGNATURE,
+                "call_id": "call_23592_b226ffa21a05",
                 "name": "read_file",
                 "type": "function_call",
                 "id": "fc_call_23592__thought__" + GEMINI_3_8_FLASH_THOUGHT_SIGNATURE,
@@ -300,7 +300,7 @@ GEMINI_3_1_PRO_PREVIEW_TEST_CASE: Final = TranslationTestCase(
             },
             {
                 "arguments": '{"end_line": 50, "start_line": 1, "path": "shop/validation.py"}',
-                "call_id": "call_25410__thought__" + GEMINI_3_1_PRO_PREVIEW_THOUGHT_SIGNATURE,
+                "call_id": "call_25410_7a87cef65712",
                 "name": "read_file",
                 "type": "function_call",
                 "id": "fc_call_25410__thought__" + GEMINI_3_1_PRO_PREVIEW_THOUGHT_SIGNATURE,
@@ -465,7 +465,7 @@ GEMINI_4_ARGON_TEST_CASE: Final = TranslationTestCase(
             },
             {
                 "arguments": '{"path": "shop/validation.py", "start_line": 1, "end_line": 50}',
-                "call_id": "call_31641__thought__" + GEMINI_4_ARGON_THOUGHT_SIGNATURE,
+                "call_id": "call_31641_7415a64dd70e",
                 "name": "read_file",
                 "type": "function_call",
                 "id": "fc_call_31641__thought__" + GEMINI_4_ARGON_THOUGHT_SIGNATURE,

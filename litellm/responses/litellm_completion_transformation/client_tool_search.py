@@ -22,7 +22,7 @@ from litellm.types.llms.openai import (
     ResponseInputParam,
 )
 
-from .custom_tools import function_chat_tool
+from .custom_tools import function_chat_tool, openai_shaped_tool_call_item_id, signed_tool_call_id
 from .tool_search import CLIENT_TOOL_SEARCH_FUNCTION_NAME, has_client_tool_search
 
 __all__ = [
@@ -57,6 +57,7 @@ class _ClientToolSearchItem(LiteLLMBaseModel):
     model_config = ConfigDict(frozen=True)
 
     type: str = ""
+    id: str | None = None
     execution: str | None = None
     call_id: str | None = None
     arguments: object = None
@@ -253,8 +254,17 @@ def _bridged_item(item: ResponseInputItemParam) -> ResponseInputItemParam | None
     if not parsed.call_id:
         return None
     if parsed.type == "tool_search_call":
+        signed: Final = signed_tool_call_id({"type": parsed.type, "id": parsed.id, "call_id": parsed.call_id})
+        if signed is None:
+            return ResponseFunctionToolCallParam(
+                type="function_call",
+                call_id=parsed.call_id,
+                name=CLIENT_TOOL_SEARCH_FUNCTION_NAME,
+                arguments=_search_arguments_json(parsed.arguments),
+            )
         return ResponseFunctionToolCallParam(
             type="function_call",
+            id=openai_shaped_tool_call_item_id("function_call", signed[1]),
             call_id=parsed.call_id,
             name=CLIENT_TOOL_SEARCH_FUNCTION_NAME,
             arguments=_search_arguments_json(parsed.arguments),
