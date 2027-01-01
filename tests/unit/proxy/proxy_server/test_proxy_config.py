@@ -5259,6 +5259,381 @@ async def test_ProxyConfig_reload_search_tools_from_db_honors_supported_db_objec
     mock_init.assert_not_awaited()
 
 
+@pytest.fixture
+def worker_serving_a_saved_open_pass_through(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> Iterator[tuple[ProxyConfig, str]]:
+    from fastapi import FastAPI
+
+    from litellm.proxy import proxy_server
+    from litellm.proxy.pass_through_endpoints.pass_through_endpoints import _registered_pass_through_routes
+
+    stored: Final = SimpleNamespace(
+        param_name="general_settings",
+        param_value={
+            "pass_through_endpoints": [
+                {"id": "team-open", "path": "/team-open/decide", "target": "https://team-open.example", "auth": False}
+            ]
+        },
+    )
+    prisma: Final = MagicMock()
+    prisma.writer_db.litellm_config.find_first = AsyncMock(return_value=stored)
+    monkeypatch.setattr(proxy_server, "prisma_client", prisma)
+    monkeypatch.setattr(proxy_server, "store_model_in_db", False)
+    monkeypatch.setattr(proxy_server, "app", FastAPI())
+    monkeypatch.setattr(proxy_server, "config_passthrough_endpoints", None)
+    monkeypatch.setattr(proxy_server, "general_settings", {})
+    config_file: Final = tmp_path / "config.yaml"
+    config_file.write_text("general_settings: {}\n")
+    saved_registry: Final = dict(_registered_pass_through_routes)
+    yield ProxyConfig(), str(config_file)
+    _registered_pass_through_routes.clear()
+    _registered_pass_through_routes.update(saved_registry)
+
+
+def _open_to_a_caller_with_no_key(proxy_config: ProxyConfig, route: str) -> bool:
+    from fastapi import Request
+
+    from litellm.proxy.auth.auth_utils import pass_through_request_is_open
+
+    endpoints: Final = proxy_config.settings.get("pass_through_endpoints")
+    request: Final = Request(
+        {"type": "http", "method": "GET", "path": route, "headers": [], "endpoint": _configured_pass_through_handler}
+    )
+    return pass_through_request_is_open(
+        endpoints if isinstance(endpoints, list) else [], route, request, default_auth=True
+    )
+
+
+@pytest.mark.asyncio
+async def test_a_saved_open_pass_through_stays_open_after_an_admin_read_back_on_a_reloaded_worker(
+    worker_serving_a_saved_open_pass_through: tuple[ProxyConfig, str],
+) -> None:
+    proxy_config, config_file = worker_serving_a_saved_open_pass_through
+
+    await proxy_config.reload_pass_through_endpoints_from_db()
+    before_read_back: Final = _open_to_a_caller_with_no_key(proxy_config, "/team-open/decide")
+    await proxy_config.get_config(config_file_path=config_file)
+    after_read_back: Final = _open_to_a_caller_with_no_key(proxy_config, "/team-open/decide")
+
+    assert (before_read_back, after_read_back) == (True, True)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("declared_in_an_included_file", [False, True])
+async def test_an_admin_save_writes_only_the_config_files_own_pass_throughs_back_to_it(
+    worker_serving_a_saved_open_pass_through: tuple[ProxyConfig, str],
+    monkeypatch: pytest.MonkeyPatch,
+    declared_in_an_included_file: bool,
+) -> None:
+    from litellm.proxy import proxy_server
+
+    proxy_config, config_file = worker_serving_a_saved_open_pass_through
+    file_pass_throughs: Final = [
+        {
+            "path": "/config-route/decide",
+            "target": "https://config-route.example/decide",
+            "headers": {"Authorization": "Bearer os.environ/PT_FILE_ROUTE_KEY"},
+        }
+    ]
+    declared: Final = yaml.safe_dump({"general_settings": {"pass_through_endpoints": file_pass_throughs}})
+    if declared_in_an_included_file:
+        Path(config_file).with_name("included.yaml").write_text(declared)
+        Path(config_file).write_text(yaml.safe_dump({"include": ["included.yaml"]}))
+    else:
+        Path(config_file).write_text(declared)
+    monkeypatch.setenv("PT_FILE_ROUTE_KEY", "file-route-value")
+    monkeypatch.setattr(proxy_server, "user_config_file_path", config_file)
+
+    await proxy_config.reload_pass_through_endpoints_from_db()
+    await proxy_config.save_config(new_config=await proxy_config.get_config(config_file_path=config_file))
+
+    written: Final = yaml.safe_load(Path(config_file).read_text())
+    assert written["general_settings"]["pass_through_endpoints"] == file_pass_throughs
+
+
+@pytest.mark.asyncio
+async def test_an_admin_save_still_rewrites_config_yaml_after_a_file_it_includes_is_removed(
+    worker_serving_a_saved_open_pass_through: tuple[ProxyConfig, str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from litellm.proxy import proxy_server
+
+    proxy_config, config_file = worker_serving_a_saved_open_pass_through
+    own_pass_throughs: Final = [{"path": "/config-route/decide", "target": "https://config-route.example/decide"}]
+    included: Final = Path(config_file).with_name("included.yaml")
+    included.write_text(yaml.safe_dump({"litellm_settings": {"drop_params": True}}))
+    Path(config_file).write_text(
+        yaml.safe_dump({"include": ["included.yaml"], "general_settings": {"pass_through_endpoints": own_pass_throughs}})
+    )
+    monkeypatch.setattr(proxy_server, "user_config_file_path", config_file)
+    await proxy_config.reload_pass_through_endpoints_from_db()
+    loaded: Final = await proxy_config.get_config(config_file_path=config_file)
+    included.unlink()
+
+    await proxy_config.save_config(new_config={**loaded, "litellm_settings": {"drop_params": False}})
+
+    written: Final = yaml.safe_load(Path(config_file).read_text())
+    assert (written["litellm_settings"], written["general_settings"]["pass_through_endpoints"]) == (
+        {"drop_params": False},
+        own_pass_throughs,
+    )
+
+
+@pytest.mark.asyncio
+async def test_an_admin_save_still_rewrites_config_yaml_that_no_longer_parses(
+    worker_serving_a_saved_open_pass_through: tuple[ProxyConfig, str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from litellm.proxy import proxy_server
+
+    proxy_config, config_file = worker_serving_a_saved_open_pass_through
+    monkeypatch.setattr(proxy_server, "user_config_file_path", config_file)
+    loaded: Final = await proxy_config.get_config(config_file_path=config_file)
+    Path(config_file).write_text("general_settings: [unclosed")
+
+    await proxy_config.save_config(new_config={**loaded, "litellm_settings": {"drop_params": False}})
+
+    assert yaml.safe_load(Path(config_file).read_text())["litellm_settings"] == {"drop_params": False}
+
+
+@pytest.mark.asyncio
+async def test_an_admin_save_keeps_config_yaml_pass_throughs_when_another_worker_just_emptied_the_file(
+    worker_serving_a_saved_open_pass_through: tuple[ProxyConfig, str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from litellm.proxy import proxy_server
+
+    proxy_config, config_file = worker_serving_a_saved_open_pass_through
+    own_pass_throughs: Final = [{"path": "/config-route/decide", "target": "https://config-route.example/decide"}]
+    Path(config_file).write_text(yaml.safe_dump({"general_settings": {"pass_through_endpoints": own_pass_throughs}}))
+    monkeypatch.setattr(proxy_server, "user_config_file_path", config_file)
+    await proxy_config.reload_pass_through_endpoints_from_db()
+    loaded: Final = await proxy_config.get_config(config_file_path=config_file)
+    Path(config_file).write_text("")
+
+    await proxy_config.save_config(new_config={**loaded, "litellm_settings": {"drop_params": False}})
+
+    written: Final = yaml.safe_load(Path(config_file).read_text())
+    assert written["general_settings"]["pass_through_endpoints"] == own_pass_throughs
+
+
+@pytest.mark.asyncio
+async def test_a_worker_reading_config_yaml_during_an_admin_save_reads_the_whole_previous_file(
+    worker_serving_a_saved_open_pass_through: tuple[ProxyConfig, str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from litellm.proxy import proxy_server
+
+    proxy_config, config_file = worker_serving_a_saved_open_pass_through
+    monkeypatch.setattr(proxy_server, "user_config_file_path", config_file)
+    loaded: Final = await proxy_config.get_config(config_file_path=config_file)
+    previous: Final = Path(config_file).read_text()
+
+    with open(config_file) as other_worker:
+        await proxy_config.save_config(new_config={**loaded, "litellm_settings": {"drop_params": False}})
+        read_during_the_save: Final = other_worker.read()
+
+    assert (read_during_the_save, yaml.safe_load(Path(config_file).read_text())["litellm_settings"]) == (
+        previous,
+        {"drop_params": False},
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.skipif(os.geteuid() == 0, reason="root can create files in a read-only folder")
+async def test_an_admin_save_writes_config_yaml_in_a_folder_it_cannot_create_files_in(
+    worker_serving_a_saved_open_pass_through: tuple[ProxyConfig, str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from litellm.proxy import proxy_server
+
+    proxy_config, config_file = worker_serving_a_saved_open_pass_through
+    folder: Final = Path(config_file).parent
+    monkeypatch.setattr(proxy_server, "user_config_file_path", config_file)
+    loaded: Final = await proxy_config.get_config(config_file_path=config_file)
+    folder.chmod(0o500)
+    try:
+        await proxy_config.save_config(new_config={**loaded, "litellm_settings": {"drop_params": False}})
+    finally:
+        folder.chmod(0o700)
+
+    assert yaml.safe_load(Path(config_file).read_text())["litellm_settings"] == {"drop_params": False}
+
+
+@pytest.mark.asyncio
+@pytest.mark.skipif(os.geteuid() == 0, reason="root can write a read-only file")
+async def test_an_admin_save_leaves_a_read_only_config_yaml_unchanged(
+    worker_serving_a_saved_open_pass_through: tuple[ProxyConfig, str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from litellm.proxy import proxy_server
+
+    proxy_config, config_file = worker_serving_a_saved_open_pass_through
+    monkeypatch.setattr(proxy_server, "user_config_file_path", config_file)
+    loaded: Final = await proxy_config.get_config(config_file_path=config_file)
+    previous: Final = Path(config_file).read_text()
+    Path(config_file).chmod(0o444)
+
+    with pytest.raises(PermissionError):
+        await proxy_config.save_config(new_config={**loaded, "litellm_settings": {"drop_params": False}})
+
+    assert Path(config_file).read_text() == previous
+
+
+@pytest.mark.asyncio
+async def test_an_admin_save_updates_every_hard_link_to_config_yaml(
+    worker_serving_a_saved_open_pass_through: tuple[ProxyConfig, str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from litellm.proxy import proxy_server
+
+    proxy_config, config_file = worker_serving_a_saved_open_pass_through
+    other_name: Final = Path(config_file).with_name("linked-config.yaml")
+    os.link(config_file, other_name)
+    monkeypatch.setattr(proxy_server, "user_config_file_path", config_file)
+    loaded: Final = await proxy_config.get_config(config_file_path=config_file)
+
+    await proxy_config.save_config(new_config={**loaded, "litellm_settings": {"drop_params": False}})
+
+    assert yaml.safe_load(other_name.read_text())["litellm_settings"] == {"drop_params": False}
+
+
+@pytest.mark.asyncio
+async def test_an_admin_save_keeps_config_yaml_extended_attributes(
+    worker_serving_a_saved_open_pass_through: tuple[ProxyConfig, str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from litellm.proxy import proxy_server
+
+    proxy_config, config_file = worker_serving_a_saved_open_pass_through
+    try:
+        os.setxattr(config_file, "user.litellm-test", b"kept")
+    except (AttributeError, OSError):
+        pytest.skip("this filesystem has no user extended attributes")
+    monkeypatch.setattr(proxy_server, "user_config_file_path", config_file)
+    loaded: Final = await proxy_config.get_config(config_file_path=config_file)
+
+    await proxy_config.save_config(new_config={**loaded, "litellm_settings": {"drop_params": False}})
+
+    assert (
+        os.getxattr(config_file, "user.litellm-test"),
+        yaml.safe_load(Path(config_file).read_text())["litellm_settings"],
+    ) == (b"kept", {"drop_params": False})
+
+
+@pytest.mark.asyncio
+async def test_an_admin_save_keeps_a_symlinked_config_yaml_a_symlink_with_its_file_mode(
+    worker_serving_a_saved_open_pass_through: tuple[ProxyConfig, str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import stat
+
+    from litellm.proxy import proxy_server
+
+    proxy_config, config_file = worker_serving_a_saved_open_pass_through
+    linked: Final = Path(config_file)
+    real_file: Final = linked.with_name("mounted-config.yaml")
+    real_file.write_text(linked.read_text())
+    real_file.chmod(0o640)
+    linked.unlink()
+    linked.symlink_to(real_file)
+    monkeypatch.setattr(proxy_server, "user_config_file_path", config_file)
+    loaded: Final = await proxy_config.get_config(config_file_path=config_file)
+
+    await proxy_config.save_config(new_config={**loaded, "litellm_settings": {"drop_params": False}})
+
+    assert (
+        linked.is_symlink(),
+        stat.S_IMODE(real_file.stat().st_mode),
+        yaml.safe_load(real_file.read_text())["litellm_settings"],
+    ) == (True, 0o640, {"drop_params": False})
+
+
+@pytest.mark.asyncio
+async def test_a_reload_with_the_saved_list_unchanged_restores_the_auth_view_a_settings_write_replaced(
+    worker_serving_a_saved_open_pass_through: tuple[ProxyConfig, str],
+) -> None:
+    proxy_config, _ = worker_serving_a_saved_open_pass_through
+
+    await proxy_config.reload_pass_through_endpoints_from_db()
+    proxy_config.settings["pass_through_endpoints"] = []
+    replaced: Final = _open_to_a_caller_with_no_key(proxy_config, "/team-open/decide")
+    await proxy_config.reload_pass_through_endpoints_from_db()
+    after_the_next_reload: Final = _open_to_a_caller_with_no_key(proxy_config, "/team-open/decide")
+
+    assert (replaced, after_the_next_reload) == (False, True)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("saved_id", "open_to_a_caller_with_no_key"), [("another-route", False), ("config-route", True)])
+async def test_a_saved_open_pass_through_at_a_config_routes_path_opens_it_only_when_it_is_a_copy_of_that_route(
+    monkeypatch: pytest.MonkeyPatch, saved_id: str, open_to_a_caller_with_no_key: bool
+) -> None:
+    from fastapi import FastAPI
+
+    from litellm.proxy import proxy_server
+    from litellm.proxy.pass_through_endpoints.pass_through_endpoints import (
+        _registered_pass_through_routes,
+        initialize_pass_through_endpoints,
+    )
+
+    config_route: Final = {"id": "config-route", "path": "/team/models", "target": "https://config.example"}
+    stored: Final = SimpleNamespace(
+        param_name="general_settings",
+        param_value={
+            "pass_through_endpoints": [
+                {**config_route, "id": saved_id, "target": "https://saved.example", "auth": False}
+            ]
+        },
+    )
+    prisma: Final = MagicMock()
+    prisma.writer_db.litellm_config.find_first = AsyncMock(return_value=stored)
+    monkeypatch.setattr(proxy_server, "prisma_client", prisma)
+    monkeypatch.setattr(proxy_server, "store_model_in_db", False)
+    monkeypatch.setattr(proxy_server, "app", FastAPI())
+    monkeypatch.setattr(proxy_server, "config_passthrough_endpoints", [config_route])
+    monkeypatch.setattr(proxy_server, "general_settings", {})
+    proxy_config: Final = ProxyConfig()
+    saved_registry: Final = dict(_registered_pass_through_routes)
+
+    try:
+        await initialize_pass_through_endpoints(pass_through_endpoints=[config_route])
+        await proxy_config.reload_pass_through_endpoints_from_db()
+
+        assert _open_to_a_caller_with_no_key(proxy_config, "/team/models") is open_to_a_caller_with_no_key
+    finally:
+        _registered_pass_through_routes.clear()
+        _registered_pass_through_routes.update(saved_registry)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("supported_db_objects", "served"), [(["models"], False), (["pass_through_endpoints"], True)])
+async def test_ProxyConfig_reload_pass_through_endpoints_from_db_honors_supported_db_objects(
+    monkeypatch: pytest.MonkeyPatch, supported_db_objects: list[str], served: bool
+) -> None:
+    from fastapi import FastAPI
+
+    from litellm.proxy import proxy_server
+    from litellm.proxy.pass_through_endpoints.pass_through_endpoints import (
+        InitPassThroughEndpointHelpers,
+        _registered_pass_through_routes,
+    )
+
+    stored: Final = SimpleNamespace(
+        param_name="general_settings",
+        param_value={
+            "pass_through_endpoints": [{"id": "team-a", "path": "/team-a/decide", "target": "https://team-a.example"}]
+        },
+    )
+    prisma: Final = MagicMock()
+    prisma.writer_db.litellm_config.find_first = AsyncMock(return_value=stored)
+    monkeypatch.setattr(proxy_server, "prisma_client", prisma)
+    monkeypatch.setattr(proxy_server, "app", FastAPI())
+    monkeypatch.setattr(proxy_server, "config_passthrough_endpoints", None)
+    monkeypatch.setattr(proxy_server, "general_settings", {"supported_db_objects": supported_db_objects})
+    saved_registry: Final = dict(_registered_pass_through_routes)
+
+    try:
+        await ProxyConfig().reload_pass_through_endpoints_from_db()
+
+        assert InitPassThroughEndpointHelpers.is_registered_pass_through_route("/team-a/decide") is served
+    finally:
+        _registered_pass_through_routes.clear()
+        _registered_pass_through_routes.update(saved_registry)
+
+
 @pytest.mark.asyncio
 async def test_ProxyConfig_reload_search_tools_from_db_serializes_overlapping_refreshes(monkeypatch):
     """An older snapshot must not land last and restore a tool a newer refresh deleted."""

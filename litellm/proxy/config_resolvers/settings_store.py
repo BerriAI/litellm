@@ -93,6 +93,9 @@ class SettingsStore(MutableMapping[str, JsonValue]):
             self._unmanaged_db_keys = frozenset(key for key in db_row if key not in applied_row)
         self._clear_runtime_keys(changed)
 
+    def apply_db_value(self, row: DbRow, key: str, value: JsonValue) -> None:
+        self.apply_db_row(row, {**self._database_rows.get(row, _EMPTY_VALUES), key: value})
+
     def unmanaged_db_keys(self) -> tuple[str, ...]:
         return tuple(sorted(self._unmanaged_db_keys))
 

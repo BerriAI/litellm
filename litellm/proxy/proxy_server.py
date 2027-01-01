@@ -12,8 +12,10 @@ import random
 import re
 import secrets
 import socket
+import stat
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 import traceback
@@ -1145,6 +1147,7 @@ from litellm.proxy.pass_through_endpoints.pass_through_endpoints import (
     InitPassThroughEndpointHelpers,
     PassThroughRouteFailure,
     initialize_pass_through_endpoints,
+    with_config_pass_through_ids,
 )
 from litellm.proxy.pass_through_endpoints.pass_through_endpoints import (
     router as pass_through_router,
@@ -6421,6 +6424,76 @@ def _clear_db_settings_beside_pass_through_endpoints(section: Section, store: Se
     )
 
 
+def _only_pass_through_endpoints(config: Mapping[str, object]) -> Mapping[str, object]:
+    general_settings: Final = as_str_mapping(config.get("general_settings")) or {}
+    return MappingProxyType(
+        {key: copy.deepcopy(value) for key, value in general_settings.items() if key == "pass_through_endpoints"}
+    )
+
+
+def _write_config_file(config_file_path: str, config: Mapping[str, object]) -> None:
+    target: Final = os.path.realpath(config_file_path)
+    rendered: Final = yaml.dump(dict(config), default_flow_style=False)
+    if _replaced_with(target, rendered):
+        return
+    with open(target, "w") as config_file:
+        config_file.write(rendered)
+
+
+def _replaced_with(target: str, contents: str) -> bool:
+    current: Final = os.stat(target) if os.path.exists(target) else None
+    if not hasattr(os, "listxattr"):
+        return False
+    if current is not None and (current.st_nlink > 1 or not os.access(target, os.W_OK)):
+        return False
+    try:
+        staged_fd, staged_path = tempfile.mkstemp(
+            dir=os.path.dirname(target), prefix=f".{os.path.basename(target)}.", suffix=".tmp"
+        )
+    except OSError as staging_error:
+        verbose_proxy_logger.debug(
+            "Writing %s in place, since no file can be staged beside it: %s", target, staging_error
+        )
+        return False
+    try:
+        with os.fdopen(staged_fd, "w") as staged:
+            staged.write(contents)
+    except OSError:
+        os.unlink(staged_path)
+        raise
+    try:
+        if current is not None:
+            _match_file_metadata(staged_path, target, current)
+        os.replace(staged_path, target)
+    except OSError as replace_error:
+        verbose_proxy_logger.debug("Writing %s in place, since it cannot be replaced: %s", target, replace_error)
+        os.unlink(staged_path)
+        return False
+    return True
+
+
+def _match_file_metadata(path: str, original_path: str, original: os.stat_result) -> None:
+    for name in os.listxattr(original_path):
+        os.setxattr(path, name, os.getxattr(original_path, name))
+    os.chown(path, original.st_uid, original.st_gid)
+    os.chmod(path, stat.S_IMODE(original.st_mode))
+
+
+def _with_only_file_pass_through_endpoints(
+    config: Mapping[str, object], file_general_settings: Mapping[str, object]
+) -> Mapping[str, object]:
+    section: Final = as_str_mapping(config.get("general_settings"))
+    if section is None:
+        return config
+    kept: Final = {key: value for key, value in section.items() if key != "pass_through_endpoints"}
+    if "pass_through_endpoints" not in file_general_settings:
+        return {**config, "general_settings": kept}
+    return {
+        **config,
+        "general_settings": {**kept, "pass_through_endpoints": file_general_settings["pass_through_endpoints"]},
+    }
+
+
 def _general_settings_row_is_readable(row: _ConfigParamValueRow | None) -> bool:
     return row is None or row.param_value is None or isinstance(row.param_value, Mapping)
 
@@ -6659,6 +6732,7 @@ class ProxyConfig:
         self._config_models_on_router: Mapping[str, Mapping[str, object]] = MappingProxyType({})
         self._config_models_file_path: str | None = None
         self._bucket_config_read: Mapping[str, object] = MappingProxyType({})
+        self._file_pass_through_endpoints: Mapping[str, object] = MappingProxyType({})
         self._bucket_config_accepted: Mapping[str, object] = MappingProxyType({})
         self._bucket_credentials_accepted: tuple[CredentialItem, ...] = ()
         self._bucket_credentials_kept_in_use: frozenset[str] = frozenset()
@@ -6716,6 +6790,9 @@ class ProxyConfig:
         self._warned_shadowed_keys: frozenset[tuple[Section, str]] = frozenset()
         self._warned_unmanaged_keys: frozenset[str] = frozenset()
         self._warned_unreadable_db_general_settings: bool = False
+        # Held by the periodic pass-through reload from its row read through its serve, and by every admin save from its
+        # settings store update through its serve, so a reload that read the row first cannot leave the old list behind.
+        self.pass_through_serve_lock: Final = asyncio.Lock()
         self._db_config_callback_entries: Mapping[tuple[str, str], _DbCallbackRegistration] = MappingProxyType({})
         self._settings_stores: Final[Mapping[Section, SettingsStore]] = MappingProxyType(
             {
@@ -6727,6 +6804,7 @@ class ProxyConfig:
         )
 
     def _load_yaml_settings_stores(self, config: Mapping[str, object]) -> None:
+        self._file_pass_through_endpoints = _only_pass_through_endpoints(config)
         (
             self.claude_code_gateway,
             self.agentcore_caller_token_runtime_arns,
@@ -6889,8 +6967,10 @@ class ProxyConfig:
                 new_config.update_baseline(config=next_config)
             return
 
-        with open(f"{user_config_file_path}", "w") as config_file:
-            yaml.dump(dict(new_config), config_file, default_flow_style=False)
+        _write_config_file(
+            f"{user_config_file_path}",
+            _with_only_file_pass_through_endpoints(new_config, self._file_pass_through_endpoints),
+        )
 
     async def _save_changed_config_section(
         self,
@@ -8227,9 +8307,9 @@ class ProxyConfig:
 
             ## pass through endpoints
             if general_settings.get("pass_through_endpoints", None) is not None:
-                config_passthrough_endpoints = general_settings["pass_through_endpoints"]
+                config_passthrough_endpoints = with_config_pass_through_ids(general_settings["pass_through_endpoints"])
                 config_route_failures: Final = await initialize_pass_through_endpoints(
-                    pass_through_endpoints=general_settings["pass_through_endpoints"],
+                    pass_through_endpoints=config_passthrough_endpoints,
                     config_file_path=config_file_path,
                 )
                 if config_route_failures:
@@ -9365,7 +9445,8 @@ class ProxyConfig:
     async def _apply_pass_through_settings(self, db_values: Mapping[str, SettingsJsonValue]) -> None:
         db_endpoints: Final = db_values.get("pass_through_endpoints")
         if isinstance(db_endpoints, list):
-            await self.serve_pass_through_endpoints(db_endpoints)
+            async with self.pass_through_serve_lock:
+                await self.serve_pass_through_endpoints(db_endpoints)
             return
         if "pass_through_endpoints" not in self.settings:
             self._publish_pass_through_endpoints(())
@@ -11399,6 +11480,24 @@ class ProxyConfig:
         async with DB_RECONCILE_LOCK:
             await self._init_search_tools_in_db(prisma_client=prisma_client)
 
+    async def reload_pass_through_endpoints_from_db(self) -> None:
+        if prisma_client is None or not self._should_load_db_object(object_type="pass_through_endpoints"):
+            return
+        async with self.pass_through_serve_lock:
+            with _applying_db_setting("pass_through_endpoints"):
+                row: Final = await _config_param_table(prisma_client, use_writer=True).find_first(
+                    where={"param_name": "general_settings"}
+                )
+                if not _general_settings_row_is_readable(row):
+                    self._warn_about_unreadable_db_general_settings()
+                    return
+                stored: Final = (
+                    None if row is None or row.param_value is None else row.param_value.get("pass_through_endpoints")
+                )
+                db_endpoints: Final = stored if isinstance(stored, list) else []
+                self.settings.apply_db_value("general_settings", "pass_through_endpoints", db_endpoints)
+                await self.serve_pass_through_endpoints(db_endpoints)
+
     @staticmethod
     def _merge_config_and_db_search_tools(
         config_search_tools: Sequence[SearchToolTypedDict],
@@ -11419,7 +11518,8 @@ class ProxyConfig:
             initialize_pass_through_endpoints_in_db,
         )
 
-        _log_pass_through_route_failures(await initialize_pass_through_endpoints_in_db())
+        async with self.pass_through_serve_lock:
+            _log_pass_through_route_failures(await initialize_pass_through_endpoints_in_db())
 
     def decrypt_credentials(self, credential: dict | BaseModel) -> CredentialItem:
         if isinstance(credential, dict):
@@ -13458,11 +13558,18 @@ class ProxyStartupEvent:
             # Without this branch's own refresh, a UI-created search tool never reaches the router:
             # the add_deployment job that carries it in store_model_in_db=True mode is not scheduled.
             await proxy_config.reload_search_tools_from_db()
+            await proxy_config.reload_pass_through_endpoints_from_db()
             if prisma_client is not None:
                 for job_id, job in (
                     (
                         "reload_search_tools_job",
                         traced_background_job("search_tools_reload", proxy_config.reload_search_tools_from_db),
+                    ),
+                    (
+                        "reload_pass_through_endpoints_job",
+                        traced_background_job(
+                            "pass_through_endpoints_reload", proxy_config.reload_pass_through_endpoints_from_db
+                        ),
                     ),
                     (
                         "sync_ui_settings_job",
@@ -23797,11 +23904,14 @@ async def update_config_general_settings(
         },
     )
     await invalidate_config_param("general_settings")
-    proxy_config.settings.apply_db_row("general_settings", general_settings)
-    _bind_general_settings_store(proxy_config.settings)
-    if is_resource_list("general_settings", data.field_name):
-        stored_endpoints: Final = general_settings.get("pass_through_endpoints")
-        await proxy_config.serve_pass_through_endpoints(stored_endpoints if isinstance(stored_endpoints, list) else ())
+    async with proxy_config.pass_through_serve_lock:
+        proxy_config.settings.apply_db_row("general_settings", general_settings)
+        _bind_general_settings_store(proxy_config.settings)
+        if is_resource_list("general_settings", data.field_name):
+            stored_endpoints: Final = general_settings.get("pass_through_endpoints")
+            await proxy_config.serve_pass_through_endpoints(
+                stored_endpoints if isinstance(stored_endpoints, list) else ()
+            )
     asyncio.create_task(
         create_config_audit_log(
             "general_settings", "updated", before_general_settings, general_settings, user_api_key_dict
@@ -24463,11 +24573,14 @@ async def delete_config_general_settings(
         },
     )
     await invalidate_config_param("general_settings")
-    proxy_config.settings.apply_db_row("general_settings", remaining)
-    _bind_general_settings_store(proxy_config.settings)
-    if is_resource_list("general_settings", data.field_name):
-        stored_endpoints: Final = remaining.get("pass_through_endpoints")
-        await proxy_config.serve_pass_through_endpoints(stored_endpoints if isinstance(stored_endpoints, list) else ())
+    async with proxy_config.pass_through_serve_lock:
+        proxy_config.settings.apply_db_row("general_settings", remaining)
+        _bind_general_settings_store(proxy_config.settings)
+        if is_resource_list("general_settings", data.field_name):
+            stored_endpoints: Final = remaining.get("pass_through_endpoints")
+            await proxy_config.serve_pass_through_endpoints(
+                stored_endpoints if isinstance(stored_endpoints, list) else ()
+            )
     asyncio.create_task(
         create_config_audit_log("general_settings", "deleted", dict(stored), remaining, user_api_key_dict)
     )

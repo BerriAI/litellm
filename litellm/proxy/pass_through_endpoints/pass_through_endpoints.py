@@ -5276,7 +5276,53 @@ def _get_combined_pass_through_endpoints(
     config_pass_through_endpoints: list[dict[str, object]],
 ):
     """Get combined pass-through endpoints from db + config"""
-    return pass_through_endpoints + config_pass_through_endpoints
+    saved_copies: Final = frozenset(map(_saved_route_key, pass_through_endpoints)) - {None}
+    return pass_through_endpoints + [
+        endpoint for endpoint in config_pass_through_endpoints if _saved_route_key(endpoint) not in saved_copies
+    ]
+
+
+_ALL_PASS_THROUGH_METHODS: Final = ("GET", "POST", "PUT", "DELETE", "PATCH")
+
+
+def _saved_route_key(endpoint: object) -> tuple[str, str, frozenset[str], bool] | None:
+    try:
+        validated: Final = (
+            endpoint
+            if isinstance(endpoint, PassThroughGenericEndpoint)
+            else PassThroughGenericEndpoint.model_validate(endpoint)
+        )
+    except ValidationError:
+        return None
+    if validated.id is None:
+        return None
+    methods: Final = frozenset(method.upper() for method in validated.methods or _ALL_PASS_THROUGH_METHODS)
+    return (validated.id, validated.path, methods, validated.include_subpath)
+
+
+_CONFIG_PASS_THROUGH_ID_NAMESPACE: Final = uuid.UUID("74603332-83e9-4053-a63b-68e1a23d4c24")
+
+
+def _config_pass_through_id(position: int, endpoint: Mapping[str, object]) -> str:
+    methods: Final = as_object_list(endpoint.get("methods")) or ()
+    method_names: Final = sorted(str(method).upper() for method in methods)
+    identity: Final = f"{position}:{endpoint.get('path')}:{','.join(method_names)}:{endpoint.get('include_subpath')}"
+    return str(uuid.uuid5(_CONFIG_PASS_THROUGH_ID_NAMESPACE, identity.encode()))
+
+
+_ConfigEndpoint: TypeAlias = dict[str, object]
+_ConfigEndpoints: TypeAlias = list[_ConfigEndpoint]
+
+
+def _with_config_pass_through_id(position: int, endpoint: _ConfigEndpoint) -> _ConfigEndpoint:
+    declared: Final = as_str_mapping(endpoint)
+    if declared is None or declared.get("id") is not None:
+        return endpoint
+    return {**declared, "id": _config_pass_through_id(position, declared)}
+
+
+def with_config_pass_through_ids(endpoints: _ConfigEndpoints) -> _ConfigEndpoints:
+    return [_with_config_pass_through_id(position, endpoint) for position, endpoint in enumerate(endpoints)]
 
 
 async def _register_pass_through_endpoint(
