@@ -1,4 +1,5 @@
 from collections.abc import Callable
+from datetime import datetime
 from typing import ClassVar
 
 from pydantic import ConfigDict, Field
@@ -13,6 +14,7 @@ class MCPTool(LiteLLMBaseModel):
     input_schema: dict[str, object]
     handler: Callable
     server_id: str | None = Field(default=None, frozen=True)
+    server_updated_at: datetime | None = Field(default=None, frozen=True)
 
 
 class CallToolRequest(LiteLLMBaseModel):
