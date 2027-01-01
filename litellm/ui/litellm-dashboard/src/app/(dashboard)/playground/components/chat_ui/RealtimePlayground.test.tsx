@@ -173,6 +173,21 @@ describe("RealtimePlayground", () => {
     expect(update.session.type).toBe("realtime");
   });
 
+  it("transcribes the microphone with a model OpenAI still serves", async () => {
+    const user = userEvent.setup();
+    render(<RealtimePlayground {...props} />);
+
+    await connect(user);
+    await act(async () => {
+      latestSocket().emit({ type: "session.created" });
+    });
+
+    const update = JSON.parse(latestSocket().sent[0]);
+    // gpt-4o-mini-transcribe shuts down on 2027-02-26. gpt-transcribe works with
+    // server_vad and emits input_audio_transcription.completed, which this view reads.
+    expect(update.session.input_audio_transcription).toEqual({ model: "gpt-transcribe" });
+  });
+
   it("starts recording on the configuration the session was created with", async () => {
     const user = userEvent.setup();
     render(<RealtimePlayground {...props} />);

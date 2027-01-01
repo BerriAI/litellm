@@ -32,7 +32,7 @@ const sessionUpdate = (voice: string) =>
       voice,
       input_audio_format: "pcm16",
       output_audio_format: "pcm16",
-      input_audio_transcription: { model: "gpt-4o-mini-transcribe" },
+      input_audio_transcription: { model: "gpt-transcribe" },
       turn_detection: { type: "server_vad" },
     },
   });
