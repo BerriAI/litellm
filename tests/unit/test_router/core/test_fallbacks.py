@@ -245,6 +245,30 @@ async def test_a_chain_keyed_with_or_without_the_provider_prefix_matches_the_gro
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "request_fallbacks",
+    [
+        pytest.param([{"openai/gpt-4o": ["c"]}, {"gpt-4o": ["b"]}], id="exact-beats-inferred"),
+        pytest.param([{"*": ["c"]}, {"openai/gpt-4o": ["b"]}], id="inferred-beats-wildcard"),
+        pytest.param([{"azure/gpt-4o": ["c"]}, {"*": ["b"]}], id="wrong-provider-uses-wildcard"),
+    ],
+)
+async def test_request_fallbacks_respect_provider_key_precedence(
+    make_core: MakeCore, host: ScriptedHost, request_fallbacks: list[dict[str, list[str]]]
+) -> None:
+    core = build(
+        make_core,
+        model_list=[deployment("gpt-4o", "p"), deployment("b", "b"), deployment("c", "c")],
+        fallbacks=[{"openai/gpt-4o": ["c"]}],
+    )
+    host.answer("openai/p", rate_limit())
+
+    await complete(core, model="gpt-4o", fallbacks=request_fallbacks)
+
+    assert host.deployments_called("acompletion") == ["p", "b"]
+
+
+@pytest.mark.asyncio
 async def test_a_prefixed_key_does_not_match_a_group_whose_provider_cannot_be_inferred(
     make_core: MakeCore, host: ScriptedHost
 ) -> None:
