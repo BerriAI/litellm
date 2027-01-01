@@ -386,6 +386,15 @@ def streaming_providers(monkeypatch: pytest.MonkeyPatch, respx_mock: respx.MockR
                 "model_name": "openai/*",
                 "litellm_params": {"model": "openai/*", "api_key": "fake-provider-key", "drop_params": True},
             },
+            {
+                "model_name": "openai-configured",
+                "litellm_params": {
+                    "model": _OPENAI,
+                    "api_key": "fake-provider-key",
+                    "drop_params": True,
+                    "stream_options": {"include_usage": True, "include_obfuscation": False},
+                },
+            },
         ],
         num_retries=2,
     )
@@ -438,15 +447,22 @@ def test_a_stream_with_a_non_object_stream_options_is_a_400_that_never_calls_the
         (_OPENAI, {"additional_drop_params": ["stream_options"]}),
         ("openai-dropping", {}),
         (_WILDCARD_OPENAI, {}),
+        ("openai-configured", {}),
     ],
 )
 @pytest.mark.parametrize("stream_options", _MALFORMED_STREAM_OPTIONS)
-@pytest.mark.parametrize("general_settings", [{}, {"always_include_stream_usage": True}], ids=["default", "always"])
+@pytest.mark.parametrize(
+    "general_settings",
+    [{}, {"always_include_stream_usage": True}, {"always_include_stream_usage": False}],
+    ids=["default", "always", "never"],
+)
 def test_a_dropped_non_object_stream_options_is_sent_and_answered_like_an_absent_one(
     client, auth_as, streaming_providers, monkeypatch, model, drop_fields, stream_options, general_settings
 ):
     monkeypatch.setattr(proxy_server, "general_settings", general_settings)
-    provider: Final = streaming_providers[_OPENAI if model in ("openai-dropping", _WILDCARD_OPENAI) else model]
+    provider: Final = streaming_providers[
+        _OPENAI if model in ("openai-dropping", _WILDCARD_OPENAI, "openai-configured") else model
+    ]
 
     dropped: Final = _stream(client, auth_as, model, stream_options=stream_options, **drop_fields)
     sent_when_dropped: Final = _sent_stream_options(provider)

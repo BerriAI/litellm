@@ -642,6 +642,7 @@ local_cache: Final[dict[str, str] | None] = {}
 last_fetched_at: Final = None
 last_fetched_at_keys: Final = None
 _OPAQUE_VALUE: Final = TypeAdapter(object)
+_REQUEST_FIELDS: Final = TypeAdapter(Mapping[str, object])
 ######## Model Response #########################
 
 # All liteLLM Model responses will be in this format, Follows the OpenAI Format
@@ -2284,16 +2285,7 @@ async def async_pre_call_deployment_hook(
             llm_provider=_deployment_provider(kwargs),
             body={"type": "invalid_request_error", "param": resolved.field},
         )
-    modified_kwargs = (
-        {
-            **resolved,
-            "stream_options": stream_options_or_refuse(
-                resolved.get("stream_options"), str(resolved.get("model") or ""), resolved
-            ),
-        }
-        if call_type in _STREAM_OPTIONS_CALL_TYPES and "stream_options" in resolved
-        else dict(resolved)
-    )
+    modified_kwargs = {**resolved, **resolved_stream_options_fields(call_type, resolved)}
     callbacks: Final = litellm.callbacks
     if (
         include_v2
@@ -2831,6 +2823,9 @@ def client(original_function):
             # [OPTIONAL] CHECK MAX RETRIES / REQUEST
             if max_retries_per_request_hit(kwargs, litellm.num_retries_per_request):
                 raise Exception("Max retries per request hit!")
+
+            if "stream_options" in kwargs:
+                kwargs.update(resolved_stream_options_fields(call_type, _REQUEST_FIELDS.validate_python(kwargs)))
 
             # [OPTIONAL] CHECK CACHE
             print_verbose(
@@ -11481,6 +11476,16 @@ def resolve_stream_options(
         if not drop_policy(call_kwargs).drops("stream_options"):
             return RefusedStreamOptions(first_validation_error(e, prefix=("stream_options",)))
         return {"include_usage": True} if call_kwargs.get(STREAM_USAGE_INJECTED_FIELD) is True else None
+
+
+def resolved_stream_options_fields(call_type: str, request: Mapping[str, object]) -> Mapping[str, object]:
+    if call_type not in _STREAM_OPTIONS_CALL_TYPES or "stream_options" not in request:
+        return MappingProxyType({})
+    return {
+        "stream_options": stream_options_or_refuse(
+            request.get("stream_options"), str(request.get("model") or ""), request
+        )
+    }
 
 
 def stream_options_or_refuse(

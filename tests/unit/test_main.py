@@ -878,9 +878,29 @@ async def test_web_search_interception_streams_once_when_drop_params_drops_a_non
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("stream_options", [5, "yes", [], True])
-async def test_a_deployment_that_asks_for_stream_usage_keeps_asking_when_it_drops_a_non_object_stream_options(
-    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch, stream_options: object
+@pytest.mark.parametrize(
+    "deployment_stream_options",
+    [{"include_usage": True}, {"include_usage": True, "include_obfuscation": False}, {"include_obfuscation": False}],
+    ids=["usage", "usage_and_obfuscation", "obfuscation"],
+)
+@pytest.mark.parametrize(
+    ("stream_options", "drop_setting"),
+    [
+        (5, {"drop_params": True}),
+        ("yes", {"drop_params": True}),
+        ([], {"drop_params": True}),
+        (True, {"drop_params": True}),
+        (NOT_GIVEN, {}),
+        (omit, {}),
+    ],
+    ids=["int", "str", "list", "bool", "not_given", "omit"],
+)
+async def test_a_deployment_sends_its_own_stream_options_when_the_request_drops_or_leaves_out_its_own(
+    respx_mock: respx.MockRouter,
+    monkeypatch: pytest.MonkeyPatch,
+    deployment_stream_options: dict[str, object],
+    stream_options: object,
+    drop_setting: dict[str, object],
 ):
     monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
     provider: Final = respx_mock.post("https://upstream.test/v1/chat/completions").mock(
@@ -894,8 +914,8 @@ async def test_a_deployment_that_asks_for_stream_usage_keeps_asking_when_it_drop
                     "model": "openai/gpt-5.4-mini",
                     "api_key": "fake-openai-key",
                     "api_base": "https://upstream.test/v1",
-                    "drop_params": True,
-                    "stream_options": {"include_usage": True},
+                    "stream_options": deployment_stream_options,
+                    **drop_setting,
                 },
             }
         ]
@@ -907,7 +927,7 @@ async def test_a_deployment_that_asks_for_stream_usage_keeps_asking_when_it_drop
     text: Final = "".join([chunk.choices[0].delta.content or "" async for chunk in stream])
 
     assert text == "Hi"
-    assert json.loads(provider.calls.last.request.content).get("stream_options") == {"include_usage": True}
+    assert json.loads(provider.calls.last.request.content).get("stream_options") == deployment_stream_options
 
 
 async def _cache_written(cache: Cache) -> None:
@@ -973,6 +993,34 @@ async def test_a_cached_answer_does_not_serve_a_non_object_stream_options_reques
 
     with pytest.raises(litellm.BadRequestError, match="stream_options: Input should be a valid dictionary"):
         await litellm.acompletion(**request)
+    assert provider.call_count == 1
+
+
+@pytest.mark.parametrize("stream_options", [5, "yes", [], True])
+def test_a_sync_cached_answer_does_not_serve_a_non_object_stream_options_request_that_does_not_drop_it(
+    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch, stream_options: object
+):
+    cache: Final = Cache(type="local")
+    monkeypatch.setattr(litellm, "cache", cache)
+    provider: Final = respx_mock.post("https://api.mistral.ai/v1/chat/completions").mock(
+        return_value=httpx.Response(200, json=_MISTRAL_ANSWER)
+    )
+    request: Final = {
+        "model": "mistral/mistral-small-latest",
+        "api_key": "fake-mistral-key",
+        "messages": [{"role": "user", "content": "Hi"}],
+        "stream_options": stream_options,
+        "caching": True,
+    }
+
+    assert litellm.completion(**request, drop_params=True).choices[0].message.content == "Hi"
+    deadline: Final = time.monotonic() + 10
+    while not cache.cache.cache_dict and time.monotonic() < deadline:  # pyright: ignore[reportAttributeAccessIssue, reportUnknownMemberType]  # local cache store
+        time.sleep(0.05)
+    assert cache.cache.cache_dict  # pyright: ignore[reportAttributeAccessIssue, reportUnknownMemberType]  # local cache store
+
+    with pytest.raises(litellm.BadRequestError, match="stream_options: Input should be a valid dictionary"):
+        litellm.completion(**request)
     assert provider.call_count == 1
 
 
