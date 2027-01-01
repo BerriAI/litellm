@@ -123,6 +123,7 @@ _CALLER_FIELDS_BY_PROVIDER: Final[Mapping[str, tuple[_CallerField, ...]]] = Mapp
         "sagemaker": _AWS_FIELDS,
         "sagemaker_chat": _AWS_FIELDS,
         "sagemaker_nova": _AWS_FIELDS,
+        "aws_textract": _AWS_FIELDS,
         "vertex_ai": _VERTEX_FIELDS,
         "vertex_ai_beta": _VERTEX_FIELDS,
         "azure": _AZURE_FIELDS,

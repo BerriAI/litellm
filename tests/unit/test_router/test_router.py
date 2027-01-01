@@ -16787,6 +16787,12 @@ async def _shared_deployments_cooled_after(
             id="sagemaker_nova",
         ),
         pytest.param(
+            {"model": "aws_textract/detect-document-text", **_AWS_DEPLOYMENT},
+            {"aws_profile_name": "caller-profile"},
+            litellm.AuthenticationError,
+            id="aws_textract",
+        ),
+        pytest.param(
             {"model": "vertex_ai_beta/gemini-4-neon", **_VERTEX_DEPLOYMENT},
             {"vertex_ai_credentials": "caller-credentials"},
             litellm.AuthenticationError,
