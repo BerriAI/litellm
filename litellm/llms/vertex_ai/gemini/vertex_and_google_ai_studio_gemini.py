@@ -140,8 +140,8 @@ from ..common_utils import (
     parameters_json_schema_for,
     supports_response_json_schema,
     whole_part,
-    with_enums_and_merges_that_fit,
     with_enums_that_fit,
+    with_integer_enums_beside_whole_request_rewrites,
     with_merges_that_fit,
     with_pins_that_fit,
 )
@@ -1838,7 +1838,7 @@ class VertexGeminiConfig(VertexAIBaseConfig, BaseConfig):
         allow_parameters_json_schema: bool,
         budget_parts: Callable[[object], Sequence[JsonValue]],
     ) -> Sequence[Tools]:
-        return with_enums_and_merges_that_fit(
+        return with_integer_enums_beside_whole_request_rewrites(
             partial(
                 self._function_tools_and_merge_budget,
                 value,
@@ -2624,7 +2624,7 @@ class VertexGeminiConfig(VertexAIBaseConfig, BaseConfig):
         response_params: Final[dict[str, object]] = {}  # mutable-ok: the transformation writes the schema into it
         self.apply_response_schema_transformation(response_format, response_params, model, allow_integer_enums)
         tools: Final = [
-            with_enums_and_merges_that_fit(
+            with_integer_enums_beside_whole_request_rewrites(
                 self._tools_builder(
                     param,
                     request_params,
@@ -2763,7 +2763,7 @@ class VertexGeminiConfig(VertexAIBaseConfig, BaseConfig):
                 optional_params["logprobs"] = value
             elif (param == "tools" or param == "functions") and isinstance(value, list) and value:
                 # Pass optional_params so _map_function can add toolConfig if needed
-                mapped_tools = with_enums_and_merges_that_fit(
+                mapped_tools = with_integer_enums_beside_whole_request_rewrites(
                     self._tools_builder(
                         param,
                         typed_request_params,

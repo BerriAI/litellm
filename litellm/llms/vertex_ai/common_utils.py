@@ -968,7 +968,7 @@ def enums_fit(request_parts: JsonValue) -> bool:
     return all(total <= GEMINI_MAX_ENUM_BYTES for total in accumulate(map(_enum_bytes, _json_nodes(request_parts))))
 
 
-def _integer_enums_fit(schema: JsonValue) -> bool:
+def integer_enums_fit(schema: JsonValue) -> bool:
     return enums_fit(schema) or not any(map(_is_integer_enum, _json_nodes(schema)))
 
 
@@ -1126,7 +1126,7 @@ def with_integer_enums_that_fit(
     if not send_integer_enums:
         return build(False)
     with_integer_enums: Final = build(True)
-    if all(map(_integer_enums_fit, budget_parts(with_integer_enums))):
+    if all(map(integer_enums_fit, budget_parts(with_integer_enums))):
         return with_integer_enums
     verbose_logger.debug(
         "Gemini integer enums dropped: the request's enum values exceed %s bytes", GEMINI_MAX_ENUM_BYTES
@@ -1199,7 +1199,7 @@ def _whole_request_rewrites(
     )[1]
 
 
-def with_enums_and_merges_that_fit(
+def with_integer_enums_beside_whole_request_rewrites(
     build: Callable[[bool, bool, bool], tuple[_GeminiRequestPart, AnyOfMergeBudget]],
     send_integer_enums: bool,
     pin_consts: bool,
@@ -1207,24 +1207,16 @@ def with_enums_and_merges_that_fit(
 ) -> _GeminiRequestPart:
     built_once: Final = lru_cache(maxsize=None)(build)
     whole_request: Final = _whole_request_rewrites(built_once, send_integer_enums, pin_consts)
-    whole_request_tools: Final = whole_part(
-        built_once(whole_request.integer_enums, whole_request.pins, whole_request.copies_enums)[0]
-    )
-    keeps_the_whole_request_under_budget: Final = enums_fit(whole_request_tools) and any(
-        map(_is_integer_enum, _json_nodes(whole_request_tools))
-    )
-
-    def adds_fit(integer_enums: bool, pins: bool, part_fits: Callable[[JsonValue], bool]) -> bool:
-        built: Final = built_once(integer_enums, pins, whole_request.copies_enums)[0]
-        return all(map(part_fits, budget_parts(built))) and (
-            not keeps_the_whole_request_under_budget or enums_fit(whole_part(built))
-        )
-
     integer_enums: Final = whole_request.integer_enums or (
-        send_integer_enums and adds_fit(True, whole_request.pins, _integer_enums_fit)
+        send_integer_enums
+        and all(
+            map(
+                integer_enums_fit,
+                budget_parts(built_once(True, whole_request.pins, whole_request.copies_enums)[0]),
+            )
+        )
     )
-    pins: Final = whole_request.pins or (pin_consts and adds_fit(integer_enums, True, enums_fit))
-    return built_once(integer_enums, pins, whole_request.copies_enums)[0]
+    return built_once(integer_enums, whole_request.pins, whole_request.copies_enums)[0]
 
 
 _KEYWORDS_OF_A_NON_STRING_NODE: Final = frozenset(

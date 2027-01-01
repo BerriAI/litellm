@@ -103,6 +103,7 @@ from ..common_utils import (
     gemini_video_metadata_from_openai,
     get_supports_response_schema,
     get_supports_system_message,
+    integer_enums_fit,
     normalize_youtube_url,
     raise_speech_metadata_rejected,
     with_forced_bare_root_unions_on_parameters,
@@ -1848,17 +1849,21 @@ def tools_fit_for_the_sent_request(
     if not caller_picks_functions and not json_output:
         return tools
     tool_config: Final = caller_tool_config if caller_picks_functions else built_tool_config
+    sends_integer_enums: Final = gemini_row_flag(
+        model, "gemini_supports_integer_enums", custom_llm_provider=custom_llm_provider
+    )
+    with_every_integer_enum: Final = with_forced_bare_root_unions_on_parameters(tools, tool_config, True)
     budget_parts: Final = gemini_enum_budget_view(
         tool_config, json_output, lambda: without_integer_enums_in_parameters(tools)
     )
+    if sends_integer_enums and all(map(integer_enums_fit, budget_parts(with_every_integer_enum))):
+        return with_every_integer_enum
+    whole_request_tools: Final = tools if integer_enums_fit(tools) else without_integer_enums_in_parameters(tools)
+    if not caller_picks_functions:
+        return whole_request_tools
     return with_integer_enums_that_fit(
-        lambda send_integer_enums: with_forced_bare_root_unions_on_parameters(
-            tools if send_integer_enums else without_integer_enums_in_parameters(tools),
-            tool_config,
-            send_integer_enums,
-        ),
-        gemini_row_flag(model, "gemini_supports_integer_enums", custom_llm_provider=custom_llm_provider),
-        budget_parts,
+        partial(with_forced_bare_root_unions_on_parameters, whole_request_tools, caller_tool_config),
+        sends_integer_enums,
     )
 
 

@@ -5257,22 +5257,22 @@ def test_gemini_tool_enums_count_only_the_declarations_the_call_mode_constrains(
     assert small["level"] == (
         {"type": "integer", "enum": ["1", "2", "5"]} if kept and sends_integer_enums else {"type": "integer"}
     )
-    assert small["mode"] == ({"type": "string", "enum": ["fast"]} if kept else {"type": "string"})
+    assert small["mode"] == {"type": "string"}
     assert "status" not in small["entry"]["anyOf"][0]["properties"]
 
 
 @pytest.mark.parametrize(
-    ("const", "pinned"),
-    [("a" * GEMINI_MAX_ENUM_BYTES, True), ("账" * (GEMINI_MAX_ENUM_BYTES // 3 + 1), False)],
-    ids=["at-budget", "one-byte-past"],
+    ("value_count", "kept"),
+    [(GEMINI_MAX_ENUM_BYTES // 10, True), (GEMINI_MAX_ENUM_BYTES // 10 + 1, False)],
+    ids=["at-budget", "one-value-past"],
 )
 def test_gemini_named_tool_choice_measures_only_the_named_tool_against_the_enum_budget(
-    const: str, pinned: bool
+    value_count: int, kept: bool
 ) -> None:
     request_params: Final = VertexGeminiConfig().map_openai_params(
         non_default_params={
             "tools": [
-                _tool("record", {"source": {"type": "string", "const": const}}),
+                _ten_digit_integer_enum_tool("record", value_count),
                 _tool("pick_region", {"region": _REGION_PROPERTIES_PAST_THE_ENUM_BUDGET["region"]}),
             ],
             "tool_choice": {"type": "function", "function": {"name": "record"}},
@@ -5282,9 +5282,8 @@ def test_gemini_named_tool_choice_measures_only_the_named_tool_against_the_enum_
         drop_params=False,
     )
 
-    assert request_params["tools"][0]["function_declarations"][0]["parameters"]["properties"]["source"] == (
-        {"type": "string", "enum": [const]} if pinned else {"type": "string"}
-    )
+    level: Final = request_params["tools"][0]["function_declarations"][0]["parameters"]["properties"]["level"]
+    assert ("enum" in level) is kept
 
 
 @pytest.mark.parametrize(
@@ -5482,6 +5481,36 @@ def test_gemini_keeps_a_small_integer_enum_that_alone_pushes_a_normal_call_past_
                 _LEVEL_TOOL,
             ]
         },
+        optional_params={},
+        model="gemini-3.8-flash",
+        drop_params=False,
+    )
+
+    declarations: Final = request_params["tools"][0]["function_declarations"]
+    assert declarations[1]["parameters"]["properties"]["level"] == {"type": "integer", "enum": ["1", "2"]}
+
+
+def test_gemini_keeps_a_small_integer_enum_next_to_a_union_tool_that_carries_integer_codes() -> None:
+    union_with_ids: Final = {
+        "type": "function",
+        "function": {
+            "name": "pick_region",
+            "parameters": {
+                "anyOf": [
+                    {
+                        "type": "object",
+                        "properties": {
+                            "region": {"type": "string", "enum": [f"region-{n:03d}-zone-abcd" for n in range(96)]}
+                        },
+                    },
+                    {"type": "object", "properties": {"region_id": {"type": "integer", "enum": list(range(45))}}},
+                ]
+            },
+        },
+    }
+
+    request_params: Final = VertexGeminiConfig().map_openai_params(
+        non_default_params={"tools": [union_with_ids, _LEVEL_TOOL]},
         optional_params={},
         model="gemini-3.8-flash",
         drop_params=False,
