@@ -182,6 +182,29 @@ def redact_logged_api_key(
     return hash_token(stripped)
 
 
+def _extract_supplier_response_id(*sources: Mapping[str, object] | None) -> str | None:
+    configured: Final = getattr(litellm, "supplier_response_id_headers", None)
+    if not configured:
+        return None
+
+    target_keys: Final[tuple[str, ...]] = (
+        (configured.lower().strip(),)
+        if isinstance(configured, str)
+        else tuple(str(k).lower().strip() for k in configured if k)
+    )
+    for source in sources:
+        if not isinstance(source, Mapping):
+            continue
+        for target_key in target_keys:
+            val: Final = source.get(target_key)
+            if val is not None:
+                return str(val)
+        for k, v in source.items():
+            if str(k).lower().strip() in target_keys and v is not None:
+                return str(v)
+    return None
+
+
 _STAMPED_METADATA_KEYS: Final = frozenset(
     (
         "router_metadata",
@@ -208,6 +231,7 @@ _STAMPED_METADATA_KEYS: Final = frozenset(
         "user_api_key_customer_member_id",
         "user_api_key_customer_member_alias",
         "agent_actor_chain",
+        "supplier_response_id",
     )
 )
 
@@ -304,6 +328,7 @@ def _get_spend_logs_metadata(  # pyright: ignore[reportUnusedFunction]  # shared
     kubernetes_pod_routing: StandardLoggingKubernetesPodRouting | None = None,
     is_silent_experiment: bool = False,
     route_call_type: str | None = None,
+    supplier_response_id: str | None = None,
 ) -> SpendLogsMetadata:
     upstream_provider_metadata: Final[_UpstreamProviderMetadata] = (
         {"upstream_provider": upstream_provider} if upstream_provider is not None else {}
@@ -361,6 +386,7 @@ def _get_spend_logs_metadata(  # pyright: ignore[reportUnusedFunction]  # shared
             used_client_oauth_token=used_client_oauth_token,
             claude_subscription_usage=subscription_usage,
             kubernetes_pod_routing=None,
+            supplier_response_id=supplier_response_id,
         )
     verbose_proxy_logger.debug("getting payload for SpendLogs, available keys in metadata: %s", [*metadata])
 
@@ -384,6 +410,7 @@ def _get_spend_logs_metadata(  # pyright: ignore[reportUnusedFunction]  # shared
         used_client_oauth_token=used_client_oauth_token,
         claude_subscription_usage=subscription_usage,
         kubernetes_pod_routing=kubernetes_pod_routing,
+        supplier_response_id=supplier_response_id,
         litellm_roi_estimator=metadata.get("litellm_roi_estimator") is True,
         **(SilentExperimentFlag(is_silent_experiment=True) if is_silent_experiment else SilentExperimentFlag()),
         billed_retry_attempt=billed_retry_attempt,

@@ -8070,6 +8070,8 @@ class ProxyConfig:
         _hc_staleness = None
         _hc_ignore_transient = False
         if general_settings:
+            if "supplier_response_id_headers" in general_settings:
+                litellm.supplier_response_id_headers = general_settings["supplier_response_id_headers"]
             ### LOAD KEY MANAGEMENT SETTINGS ###
             # The secret manager itself is brought up by get_config(), which runs before the
             # `os.environ/` references in this config were resolved. Re-reading the settings here

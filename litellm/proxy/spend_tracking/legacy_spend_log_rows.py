@@ -1055,6 +1055,15 @@ def logging_payload(
             and isinstance(standard_logging_payload.get("hidden_params"), Mapping)
             else None,
         ),
+        supplier_response_id=spend_tracking_utils._extract_supplier_response_id(
+            kwargs.get("response_headers")
+            if isinstance(kwargs.get("response_headers"), Mapping)
+            else None,
+            standard_logging_payload["hidden_params"].get("additional_headers")
+            if standard_logging_payload is not None
+            and isinstance(standard_logging_payload.get("hidden_params"), Mapping)
+            else None,
+        ),
     )
 
     special_usage_fields: Final = ["completion_tokens", "prompt_tokens", "total_tokens"]
