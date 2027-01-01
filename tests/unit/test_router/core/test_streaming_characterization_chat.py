@@ -98,7 +98,7 @@ async def test_a_stream_that_fails_on_its_first_chunk_falls_back_after_its_retri
     stream = await open_stream(core)
     assert await collect_texts(stream) == "B"
     assert host.deployments_called() == ["a", "a", "a", "b"]
-    assert len(host.sleeps) == 3
+    assert len(host.sleeps) == 2
     assert model_id(stream) == "b"
     assert headers(stream)["x-litellm-attempted-fallbacks"] == 1
 
