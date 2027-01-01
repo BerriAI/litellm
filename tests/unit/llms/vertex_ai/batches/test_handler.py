@@ -472,13 +472,14 @@ def test_create_batch_input_file_id_without_model_raises_400_before_post():
 # =========================================================================== #
 
 
-def test_retrieve_batch_sync_uses_safe_get_with_batch_id_url():
+def test_retrieve_batch_sync_default_url_uses_client_get_without_redirects():
     h = _make_handler()
     sync_client = MagicMock()
+    sync_client.get.return_value = _http_response()
 
     with (
         patch(f"{HMOD}.get_httpx_client", return_value=sync_client),
-        patch(f"{HMOD}.safe_get", return_value=_http_response()) as safe_get,
+        patch(f"{HMOD}.safe_get") as safe_get,
     ):
         out = h.retrieve_batch(
             _is_async=False,
@@ -493,26 +494,52 @@ def test_retrieve_batch_sync_uses_safe_get_with_batch_id_url():
 
     assert isinstance(out, LiteLLMBatch)
     assert out.id == BATCH_ID
-    # SSRF-wrapped fetch fired with the batch-id-appended url + bearer header
+    kwargs = sync_client.get.call_args.kwargs
+    assert kwargs["url"].endswith(f"/batchPredictionJobs/{BATCH_ID}")
+    assert kwargs["headers"]["Authorization"] == f"Bearer {TOKEN}"
+    assert kwargs["follow_redirects"] is False
+    safe_get.assert_not_called()
+
+
+def test_retrieve_batch_sync_custom_api_base_uses_safe_get():
+    h = _make_handler()
+    sync_client = MagicMock()
+    custom_url = f"https://proxy.internal/v1/projects/{PROJECT}/locations/{LOCATION}/batchPredictionJobs/{BATCH_ID}"
+
+    with (
+        patch.object(h, "_check_custom_proxy", return_value=(None, custom_url)),
+        patch(f"{HMOD}.get_httpx_client", return_value=sync_client),
+        patch(f"{HMOD}.safe_get", return_value=_http_response()) as safe_get,
+    ):
+        out = h.retrieve_batch(
+            _is_async=False,
+            batch_id=BATCH_ID,
+            api_base="https://proxy.internal",
+            vertex_credentials=None,
+            vertex_project=PROJECT,
+            vertex_location=LOCATION,
+            timeout=600.0,
+            max_retries=None,
+        )
+
+    assert isinstance(out, LiteLLMBatch)
+    assert out.id == BATCH_ID
     args, kwargs = safe_get.call_args
     assert args[0] is sync_client
-    assert args[1].endswith(f"/batchPredictionJobs/{BATCH_ID}")
+    assert args[1] == custom_url
     assert kwargs["headers"]["Authorization"] == f"Bearer {TOKEN}"
-    # plain client.get must NOT be used (SSRF wrapper is the seam)
     sync_client.get.assert_not_called()
 
 
-def test_retrieve_batch_async_returns_coroutine_uses_async_safe_get():
+def test_retrieve_batch_async_default_url_uses_client_get_without_redirects():
     h = _make_handler()
     async_client = MagicMock()
+    async_client.get = AsyncMock(return_value=_http_response())
 
     with (
         patch(f"{HMOD}.get_httpx_client", return_value=MagicMock()),
         patch(f"{HMOD}.get_async_httpx_client", return_value=async_client),
-        patch(
-            f"{HMOD}.async_safe_get",
-            new=AsyncMock(return_value=_http_response()),
-        ) as async_safe_get,
+        patch(f"{HMOD}.async_safe_get", new=AsyncMock()) as async_safe_get,
     ):
         coro = h.retrieve_batch(
             _is_async=True,
@@ -528,17 +555,53 @@ def test_retrieve_batch_async_returns_coroutine_uses_async_safe_get():
         out = _run(coro)
 
     assert isinstance(out, LiteLLMBatch)
+    async_client.get.assert_awaited_once()
+    kwargs = async_client.get.await_args.kwargs
+    assert kwargs["url"].endswith(f"/batchPredictionJobs/{BATCH_ID}")
+    assert kwargs["follow_redirects"] is False
+    async_safe_get.assert_not_awaited()
+
+
+def test_retrieve_batch_async_custom_api_base_uses_async_safe_get():
+    h = _make_handler()
+    async_client = MagicMock()
+    async_client.get = AsyncMock()
+    custom_url = f"https://proxy.internal/v1/projects/{PROJECT}/locations/{LOCATION}/batchPredictionJobs/{BATCH_ID}"
+
+    with (
+        patch.object(h, "_check_custom_proxy", return_value=(None, custom_url)),
+        patch(f"{HMOD}.get_httpx_client", return_value=MagicMock()),
+        patch(f"{HMOD}.get_async_httpx_client", return_value=async_client),
+        patch(
+            f"{HMOD}.async_safe_get",
+            new=AsyncMock(return_value=_http_response()),
+        ) as async_safe_get,
+    ):
+        coro = h.retrieve_batch(
+            _is_async=True,
+            batch_id=BATCH_ID,
+            api_base="https://proxy.internal",
+            vertex_credentials=None,
+            vertex_project=PROJECT,
+            vertex_location=LOCATION,
+            timeout=600.0,
+            max_retries=None,
+        )
+        assert asyncio.iscoroutine(coro)
+        out = _run(coro)
+
+    assert isinstance(out, LiteLLMBatch)
     async_safe_get.assert_awaited_once()
     args, _ = async_safe_get.await_args
-    assert args[1].endswith(f"/batchPredictionJobs/{BATCH_ID}")
+    assert args[1] == custom_url
+    async_client.get.assert_not_awaited()
 
 
 def test_retrieve_batch_sync_non_200_raises():
     h = _make_handler()
-    with (
-        patch(f"{HMOD}.get_httpx_client", return_value=MagicMock()),
-        patch(f"{HMOD}.safe_get", return_value=_http_response(status_code=404)),
-    ):
+    sync_client = MagicMock()
+    sync_client.get.return_value = _http_response(status_code=404)
+    with patch(f"{HMOD}.get_httpx_client", return_value=sync_client):
         with pytest.raises(VertexAIError, match="Error: 404"):
             h.retrieve_batch(
                 _is_async=False,
@@ -560,10 +623,9 @@ def test_retrieve_batch_sync_invokes_logging_pre_call():
     h = _make_handler()
     logging_obj = MagicMock(spec=LiteLLMLogging)
 
-    with (
-        patch(f"{HMOD}.get_httpx_client", return_value=MagicMock()),
-        patch(f"{HMOD}.safe_get", return_value=_http_response()),
-    ):
+    sync_client = MagicMock()
+    sync_client.get.return_value = _http_response()
+    with patch(f"{HMOD}.get_httpx_client", return_value=sync_client):
         h.retrieve_batch(
             _is_async=False,
             batch_id=BATCH_ID,
@@ -887,13 +949,11 @@ def test_create_batch_async_httpstatuserror_carries_vertex_status_body_and_heade
 
 def test_async_retrieve_batch_non_200_raises():
     h = _make_handler()
-    with (
+    async_client = MagicMock()
+    async_client.get = AsyncMock(return_value=_http_response(status_code=500))
+    with(
         patch(f"{HMOD}.get_httpx_client", return_value=MagicMock()),
-        patch(f"{HMOD}.get_async_httpx_client", return_value=MagicMock()),
-        patch(
-            f"{HMOD}.async_safe_get",
-            new=AsyncMock(return_value=_http_response(status_code=500)),
-        ),
+        patch(f"{HMOD}.get_async_httpx_client", return_value=async_client),
     ):
         coro = h.retrieve_batch(
             _is_async=True,
@@ -914,14 +974,12 @@ def test_async_retrieve_batch_invokes_logging_pre_call():
 
     h = _make_handler()
     logging_obj = MagicMock(spec=LiteLLMLogging)
+    async_client = MagicMock()
+    async_client.get = AsyncMock(return_value=_http_response())
 
     with (
         patch(f"{HMOD}.get_httpx_client", return_value=MagicMock()),
-        patch(f"{HMOD}.get_async_httpx_client", return_value=MagicMock()),
-        patch(
-            f"{HMOD}.async_safe_get",
-            new=AsyncMock(return_value=_http_response()),
-        ),
+        patch(f"{HMOD}.get_async_httpx_client", return_value=async_client),
     ):
         coro = h.retrieve_batch(
             _is_async=True,
