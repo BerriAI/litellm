@@ -60,5 +60,4 @@ class NscaleConfig(OpenAIGPTConfig):
             "tools",
             "tool_choice",
             "parallel_tool_calls",
-            "reasoning_effort",
         ]
