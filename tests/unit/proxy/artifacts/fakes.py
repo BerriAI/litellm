@@ -362,14 +362,16 @@ class FakeTransaction:
         self.litellm_teamtable = database.litellm_teamtable
         self.litellm_organizationmembership = database.litellm_organizationmembership
         self.users = users
-        self._tx_id: str | None = None
+        self._statement_ran = True
 
-    @property
-    def _engine(self) -> "FakeTransaction":
-        return self
-
-    async def start_transaction(self, *, content: str) -> str:
-        if json.loads(content)["isolation_level"] == "RepeatableRead":
+    async def execute_raw(self, statement: str) -> int:
+        """Postgres behind Prisma's pgbouncer mode, where Prisma has run a statement before the caller's first."""
+        if statement == "ROLLBACK AND CHAIN":
+            self._statement_ran = False
+            return 0
+        if "ISOLATION LEVEL" in statement:
+            if self._statement_ran:
+                raise RuntimeError("SET TRANSACTION ISOLATION LEVEL must be called before any query")
             (
                 self.litellm_artifacttable,
                 self.litellm_config,
@@ -383,18 +385,7 @@ class FakeTransaction:
                     self.litellm_organizationmembership,
                 )
             )
-        return "listing"
-
-    async def commit_transaction(self, tx_id: str) -> None:
-        return None
-
-    async def rollback_transaction(self, tx_id: str) -> None:
-        return None
-
-    async def execute_raw(self, statement: str) -> int:
-        """Postgres behind Prisma's pgbouncer mode, where Prisma has run a statement before the caller's first."""
-        if "ISOLATION LEVEL" in statement:
-            raise RuntimeError("SET TRANSACTION ISOLATION LEVEL must be called before any query")
+        self._statement_ran = True
         return 0
 
     async def __aenter__(self) -> "FakeTransaction":
@@ -461,7 +452,7 @@ def fake_prisma(
         tx=lambda: config,
     )
     transaction = partial(FakeTransaction, database, people)
-    database._copy = transaction
+    database.tx = lambda **bounds: transaction() if bounds else config
     return SimpleNamespace(db=database, writer_db=database, tx=transaction, users=people)
 
 
