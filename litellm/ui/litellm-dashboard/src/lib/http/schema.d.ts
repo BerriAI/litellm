@@ -495,8 +495,15 @@ export interface paths {
          *       -H "Authorization: Bearer $LITELLM_MASTER_KEY"
          *     ```
          *
+         *     Parameters:
+         *     - scope: Optional[str] - Only 'expand' is supported. For proxy admins and view-only admins it adds the
+         *       deployments defined in config.yaml, which are left out by default
+         *
          *     Returns:
          *     - ListAccessGroupsResponse with all access groups
+         *
+         *     Raises:
+         *     - HTTPException 400: If scope is anything other than 'expand'
          */
         get: operations["list_access_groups_access_group_list_get"];
         put?: never;
@@ -693,11 +700,14 @@ export interface paths {
          *
          *     Parameters:
          *     - access_group: str - The access group name (URL path parameter)
+         *     - scope: Optional[str] - Only 'expand' is supported. For proxy admins and view-only admins it adds the
+         *       deployments defined in config.yaml, which are left out by default
          *
          *     Returns:
          *     - AccessGroupInfo with the access group details, its shared budget and its spend
          *
          *     Raises:
+         *     - HTTPException 400: If scope is anything other than 'expand'
          *     - HTTPException 404: If access group not found
          */
         get: operations["get_access_group_info_access_group__access_group__info_get"];
@@ -28612,6 +28622,11 @@ export interface components {
             /** Access Group */
             access_group: string;
             budget?: components["schemas"]["AccessGroupBudget"] | null;
+            /**
+             * Budget Writable
+             * @default true
+             */
+            budget_writable: boolean;
             /** Deployment Count */
             deployment_count: number;
             /** Model Names */
@@ -61724,7 +61739,9 @@ export interface operations {
     };
     list_access_groups_access_group_list_get: {
         parameters: {
-            query?: never;
+            query?: {
+                scope?: string | null;
+            };
             header?: never;
             path?: never;
             cookie?: never;
@@ -61738,6 +61755,15 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["ListAccessGroupsResponse"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
                 };
             };
         };
@@ -61905,7 +61931,9 @@ export interface operations {
     };
     get_access_group_info_access_group__access_group__info_get: {
         parameters: {
-            query?: never;
+            query?: {
+                scope?: string | null;
+            };
             header?: never;
             path: {
                 access_group: string;

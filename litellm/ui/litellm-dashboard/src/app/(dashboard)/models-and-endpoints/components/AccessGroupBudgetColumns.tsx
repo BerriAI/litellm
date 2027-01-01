@@ -12,7 +12,10 @@ import { buttonVariants } from "@/components/ui/button";
 import {
   DropdownMenu,
   DropdownMenuContent,
+  DropdownMenuGroup,
   DropdownMenuItem,
+  DropdownMenuLabel,
+  DropdownMenuSeparator,
   DropdownMenuTrigger,
 } from "@/components/ui/dropdown-menu";
 import { cn } from "@/lib/cva.config";
@@ -33,6 +36,7 @@ const writeBlockedReason = (
   t: TFunction = i18n.t.bind(i18n),
 ): string | undefined => {
   if (!canWrite) return t("modelsAndEndpoints.accessGroupBudgetColumns.blocked.notAdmin");
+  if (accessGroup.budget_writable === false) return t("modelsAndEndpoints.accessGroupBudgetColumns.blocked.configOnly");
   if (!isBudgetAddressable(accessGroup.access_group)) {
     return t("modelsAndEndpoints.accessGroupBudgetColumns.blocked.unsafePathSegment");
   }
@@ -63,6 +67,14 @@ function AccessGroupRowActions({ accessGroup, canWrite, onSetBudget, onClearBudg
         <MoreHorizontal className="size-4" />
       </DropdownMenuTrigger>
       <DropdownMenuContent align="end" className="w-52">
+        {blocked !== undefined && (
+          <>
+            <DropdownMenuGroup>
+              <DropdownMenuLabel>{blocked}</DropdownMenuLabel>
+            </DropdownMenuGroup>
+            <DropdownMenuSeparator />
+          </>
+        )}
         <DropdownMenuItem
           disabled={blocked !== undefined}
           title={blocked}

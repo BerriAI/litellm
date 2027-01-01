@@ -18,6 +18,7 @@ import itertools
 import json
 import time
 from collections.abc import Awaitable, Callable, Iterator, Mapping, Sequence
+from dataclasses import dataclass
 from datetime import datetime, timedelta
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Annotated, Final, Protocol
@@ -27,7 +28,7 @@ from pydantic import BaseModel, ConfigDict, TypeAdapter
 from typing_extensions import ReadOnly, TypedDict
 
 from litellm._logging import verbose_proxy_logger
-from litellm.litellm_core_utils.core_helpers import json_contains, require_attributes
+from litellm.litellm_core_utils.core_helpers import as_object_list, json_contains, require_attributes
 from litellm.proxy._types import UserAPIKeyAuth
 from litellm.proxy.auth.user_api_key_auth import user_api_key_auth
 from litellm.proxy.common_utils.config_sync_pubsub import publish_model_rows_written
@@ -48,6 +49,7 @@ from litellm.redis.stores.auth_cache import AuthObject
 from litellm.repositories.chunked_in import find_many_in
 from litellm.repositories.model_access_group_budget_repository import ModelAccessGroupBudgetRepository
 from litellm.repositories.model_repository import ModelRepository
+from litellm.types.proxy.auth.user_api_key_auth import user_api_key_has_admin_view
 from litellm.types.proxy.management_endpoints.model_management_endpoints import (
     AccessGroupBudget,
     AccessGroupBudgetRequest,
@@ -297,13 +299,7 @@ async def _model_access_group_budget_rows(
 def _with_budget(info: AccessGroupInfo, row: _ModelAccessGroupBudgetRow | None) -> AccessGroupInfo:
     """The group as listed, plus whatever budget hangs off it. A group with no row has spent
     nothing, because clearing a budget drops the row that recorded the spend."""
-    return AccessGroupInfo(
-        access_group=info.access_group,
-        model_names=info.model_names,
-        deployment_count=info.deployment_count,
-        spend=row.spend if row is not None else 0.0,
-        budget=_budget_or_none(row),
-    )
+    return info.model_copy(update={"spend": row.spend if row is not None else 0.0, "budget": _budget_or_none(row)})
 
 
 def _budget_or_none(row: _ModelAccessGroupBudgetRow | None) -> AccessGroupBudget | None:
@@ -778,8 +774,44 @@ async def get_all_access_groups_from_db(
     return dict(_access_groups_of_deployments(await ModelRepository(prisma_client).table.find_many()))
 
 
-def _access_groups_of_deployments(deployments: Sequence[_DeploymentRow]) -> Mapping[str, AccessGroupInfo]:
-    model_names_by_group: Final[dict[str, list[str]]] = {}
+@dataclass(frozen=True, slots=True)
+class _ConfigMembership:
+    model_id: str
+    model_name: str
+    model_info: Mapping[str, object]
+
+
+def _config_memberships(router: "Router") -> Iterator[_ConfigMembership]:
+    for row in router.registry().deployments(source="config"):
+        if not (info := model_info_as_mapping(row.get("model_info"))):
+            continue
+        if not isinstance(model_id := info.get("id"), str) or not isinstance(name := row.get("model_name"), str):
+            continue
+        if groups := as_object_list(info.get("access_groups")):
+            yield _ConfigMembership(model_id, name, {"access_groups": tuple(g for g in groups if isinstance(g, str))})
+
+
+def _router_in_scope(scope: str | None, caller: UserAPIKeyAuth, router: "Router | None") -> "Router | None":
+    if scope is not None and scope != "expand":
+        raise _http_error(400, f"Invalid scope parameter. Only 'expand' is currently supported. Received: {scope}")
+    return router if scope == "expand" and user_api_key_has_admin_view(caller) else None
+
+
+async def _access_groups_in_scope(
+    prisma_client: PrismaClient, router: "Router | None"
+) -> Mapping[str, AccessGroupInfo]:
+    if router is None:
+        return await get_all_access_groups_from_db(prisma_client)
+    stored: Final = await ModelRepository(prisma_client).table.find_many()
+    stored_ids: Final = frozenset(row.model_id for row in stored)
+    config: Final = tuple(row for row in _config_memberships(router) if row.model_id not in stored_ids)
+    return _access_groups_of_deployments((*stored, *config), stored_ids=stored_ids)
+
+
+def _access_groups_of_deployments(
+    deployments: Sequence[_DeploymentRow], *, stored_ids: frozenset[str] | None = None
+) -> Mapping[str, AccessGroupInfo]:
+    members_by_group: Final[dict[str, list[tuple[str, str]]]] = {}
 
     for deployment in deployments:
         model_info = deployment.model_info or {}
@@ -789,19 +821,20 @@ def _access_groups_of_deployments(deployments: Sequence[_DeploymentRow]) -> Mapp
         model_name = deployment.model_name
 
         for access_group in access_groups:
-            if access_group not in model_names_by_group:
-                model_names_by_group[access_group] = []
+            if access_group not in members_by_group:
+                members_by_group[access_group] = []
 
-            model_names_by_group[access_group].append(model_name)
+            members_by_group[access_group].append((deployment.model_id, model_name))
 
     # Convert to AccessGroupInfo objects
     return {
         access_group: AccessGroupInfo(
             access_group=access_group,
-            model_names=sorted(frozenset(model_names)),
-            deployment_count=len(model_names),
+            model_names=sorted({name for _, name in members}),
+            deployment_count=len(members) if stored_ids is None else len({model_id for model_id, _ in members}),
+            budget_writable=stored_ids is None or any(model_id in stored_ids for model_id, _ in members),
         )
-        for access_group, model_names in model_names_by_group.items()
+        for access_group, members in members_by_group.items()
     }
 
 
@@ -976,6 +1009,7 @@ async def create_model_group(
 )
 async def list_access_groups(
     user_api_key_dict: Annotated[UserAPIKeyAuth, Depends(user_api_key_auth)],
+    scope: str | None = None,
 ):
     """
     List all access groups.
@@ -989,10 +1023,17 @@ async def list_access_groups(
       -H "Authorization: Bearer $LITELLM_MASTER_KEY"
     ```
     
+    Parameters:
+    - scope: Optional[str] - Only 'expand' is supported. For proxy admins and view-only admins it adds the
+      deployments defined in config.yaml, which are left out by default
+    
     Returns:
     - ListAccessGroupsResponse with all access groups
+    
+    Raises:
+    - HTTPException 400: If scope is anything other than 'expand'
     """
-    from litellm.proxy.proxy_server import prisma_client
+    from litellm.proxy.proxy_server import llm_router, prisma_client
 
     if prisma_client is None:
         raise HTTPException(
@@ -1000,8 +1041,10 @@ async def list_access_groups(
             detail={"error": "Database not connected."},
         )
 
+    router_in_scope: Final = _router_in_scope(scope, user_api_key_dict, llm_router)
+
     try:
-        access_groups_map: Final = await get_all_access_groups_from_db(prisma_client=prisma_client)
+        access_groups_map: Final = await _access_groups_in_scope(prisma_client, router_in_scope)
         budget_rows: Final = await _model_access_group_budget_rows(prisma_client)
 
         access_groups_list: Final = sorted(
@@ -1027,6 +1070,7 @@ async def list_access_groups(
 async def get_access_group_info(
     access_group: str,
     user_api_key_dict: Annotated[UserAPIKeyAuth, Depends(user_api_key_auth)],
+    scope: str | None = None,
 ):
     """
     Get information about a specific access group.
@@ -1039,14 +1083,17 @@ async def get_access_group_info(
     
     Parameters:
     - access_group: str - The access group name (URL path parameter)
+    - scope: Optional[str] - Only 'expand' is supported. For proxy admins and view-only admins it adds the
+      deployments defined in config.yaml, which are left out by default
     
     Returns:
     - AccessGroupInfo with the access group details, its shared budget and its spend
     
     Raises:
+    - HTTPException 400: If scope is anything other than 'expand'
     - HTTPException 404: If access group not found
     """
-    from litellm.proxy.proxy_server import prisma_client
+    from litellm.proxy.proxy_server import llm_router, prisma_client
 
     if prisma_client is None:
         raise HTTPException(
@@ -1054,8 +1101,10 @@ async def get_access_group_info(
             detail={"error": "Database not connected."},
         )
 
+    router_in_scope: Final = _router_in_scope(scope, user_api_key_dict, llm_router)
+
     try:
-        access_groups_map: Final = await get_all_access_groups_from_db(prisma_client=prisma_client)
+        access_groups_map: Final = await _access_groups_in_scope(prisma_client, router_in_scope)
 
         if access_group not in access_groups_map:
             raise HTTPException(

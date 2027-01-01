@@ -21549,6 +21549,7 @@
     "accessGroupBudgetColumns": {
       "blocked": {
         "notAdmin": "Only a proxy admin can change an access group budget",
+        "configOnly": "Budgets can only be changed for groups with database-backed deployments",
         "unsafePathSegment": "A budget cannot be set on a group whose name has an unsafe path segment"
       },
       "actions": {

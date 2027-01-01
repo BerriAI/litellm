@@ -7,6 +7,7 @@ from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import datetime
 from types import SimpleNamespace
+from typing import Final
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
@@ -880,9 +881,14 @@ def _seed_budget(prisma, access_group, spend=0.0, budget_id="budget-seed", **bud
 
 
 @contextmanager
-def _proxy(prisma):
-    with patch(  # test-quality-ok: the endpoints import proxy_server.prisma_client themselves; no parameter to inject
-        "litellm.proxy.proxy_server.prisma_client", prisma
+def _proxy(prisma, llm_router=None):
+    with (
+        patch(  # test-quality-ok: the endpoints import proxy_server.prisma_client themselves; no parameter to inject
+            "litellm.proxy.proxy_server.prisma_client", prisma
+        ),
+        patch(  # test-quality-ok: the endpoints import proxy_server.llm_router themselves; no parameter to inject
+            "litellm.proxy.proxy_server.llm_router", llm_router
+        ),
     ):
         yield
 
@@ -1311,6 +1317,175 @@ async def test_list_access_groups_carries_each_group_budget_and_spend():
     assert by_name["prod-models"].budget.max_budget == 100.0
     assert by_name["prod-models"].budget.budget_duration == "30d"
     assert journal.count("access_group_budget.find_many") == 1
+
+
+@contextmanager
+def _proxy_with_config_membership():
+    prisma = _FakePrismaClient([], deployments=[_deployment("db-id", "db-model", ("mixed", "mixed"))])
+    router = Router(
+        model_list=[
+            {
+                "model_name": name,
+                "litellm_params": {"model": "openai/test"},
+                "model_info": {"id": deployment_id, "access_groups": groups},
+            }
+            for deployment_id, name, groups in (
+                ("db-id", "old-name", ["stale"]),
+                ("config-id", "config-model", ["mixed", "config-only", "mixed"]),
+            )
+        ]
+    )
+    with _proxy(prisma, router):
+        yield
+
+
+def _membership(groups):
+    return [(group.access_group, group.model_names, group.deployment_count, group.budget_writable) for group in groups]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("user_role", ["proxy_admin", "proxy_admin_viewer"])
+async def test_expanded_scope_shows_admin_roles_config_membership_in_the_list_and_the_lookup(user_role):
+    from litellm.proxy._types import LitellmUserRoles, UserAPIKeyAuth
+    from litellm.proxy.management_endpoints.model_access_group_management_endpoints import (
+        get_access_group_info,
+        list_access_groups,
+    )
+
+    caller = UserAPIKeyAuth(user_role=LitellmUserRoles(user_role))
+    with _proxy_with_config_membership():
+        listing = await list_access_groups(user_api_key_dict=caller, scope="expand")
+        lookups = [
+            await get_access_group_info(access_group=name, user_api_key_dict=caller, scope="expand")
+            for name in ("config-only", "mixed")
+        ]
+
+    assert _membership(listing.access_groups) == [
+        ("config-only", ["config-model"], 1, False),
+        ("mixed", ["config-model", "db-model"], 2, True),
+    ]
+    assert lookups == listing.access_groups
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("user_role", "scope"),
+    [("proxy_admin", None), ("proxy_admin_viewer", None), ("org_admin", "expand"), ("internal_user", "expand")],
+)
+async def test_config_membership_stays_out_without_both_expanded_scope_and_an_admin_role(user_role, scope):
+    from fastapi import HTTPException
+
+    from litellm.proxy._types import LitellmUserRoles, UserAPIKeyAuth
+    from litellm.proxy.management_endpoints.model_access_group_management_endpoints import (
+        get_access_group_info,
+        list_access_groups,
+    )
+
+    caller = UserAPIKeyAuth(user_role=LitellmUserRoles(user_role))
+    with _proxy_with_config_membership():
+        listing = await list_access_groups(user_api_key_dict=caller, scope=scope)
+        mixed = await get_access_group_info(access_group="mixed", user_api_key_dict=caller, scope=scope)
+        with pytest.raises(HTTPException) as config_only:
+            await get_access_group_info(access_group="config-only", user_api_key_dict=caller, scope=scope)
+
+    assert [(group.access_group, group.model_names) for group in listing.access_groups] == [("mixed", ["db-model"])]
+    assert mixed == listing.access_groups[0]
+    assert mixed.budget_writable is True
+    assert mixed.deployment_count == 2
+    assert config_only.value.status_code == 404
+
+
+@pytest.mark.asyncio
+async def test_expanded_scope_shows_every_group_of_config_deployments_that_differ_only_in_their_groups():
+    from litellm.proxy.management_endpoints.model_access_group_management_endpoints import (
+        get_access_group_info,
+        list_access_groups,
+    )
+
+    router = Router(
+        model_list=[
+            {
+                "model_name": "twin",
+                "litellm_params": {"model": "openai/test"},
+                "model_info": {"access_groups": [group]},
+            }
+            for group in ("twin-a", "twin-b")
+        ]
+    )
+    with _proxy(_FakePrismaClient([], deployments=[]), router):
+        listing = await list_access_groups(user_api_key_dict=_admin(), scope="expand")
+        lookups = [
+            await get_access_group_info(access_group=name, user_api_key_dict=_admin(), scope="expand")
+            for name in ("twin-a", "twin-b")
+        ]
+
+    assert _membership(listing.access_groups) == [("twin-a", ["twin"], 1, False), ("twin-b", ["twin"], 1, False)]
+    assert lookups == listing.access_groups
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "model_info",
+    [{"id": "other-id"}, {"id": "other-id", "access_groups": [2024]}],
+    ids=["no-access-groups", "label-is-not-text"],
+)
+async def test_expanded_list_shows_the_text_groups_next_to_a_config_model_without_one(model_info):
+    from litellm.proxy.management_endpoints.model_access_group_management_endpoints import list_access_groups
+
+    router: Final = Router(
+        model_list=[
+            {"model_name": name, "litellm_params": {"model": "openai/test"}, "model_info": info}
+            for name, info in (
+                ("other-model", model_info),
+                ("grouped-model", {"id": "grouped-id", "access_groups": ["text-group"]}),
+            )
+        ]
+    )
+    with _proxy(_FakePrismaClient([], deployments=[]), router):
+        listing: Final = await list_access_groups(user_api_key_dict=_admin(), scope="expand")
+
+    assert _membership(listing.access_groups) == [("text-group", ["grouped-model"], 1, False)]
+
+
+@pytest.mark.asyncio
+async def test_a_caller_without_an_admin_role_also_gets_a_400_for_an_unknown_scope():
+    from fastapi import HTTPException
+
+    from litellm.proxy._types import LitellmUserRoles, UserAPIKeyAuth
+    from litellm.proxy.management_endpoints.model_access_group_management_endpoints import (
+        get_access_group_info,
+        list_access_groups,
+    )
+
+    caller: Final = UserAPIKeyAuth(user_role=LitellmUserRoles.INTERNAL_USER)
+    with _proxy_with_config_membership():
+        with pytest.raises(HTTPException) as listed:
+            await list_access_groups(user_api_key_dict=caller, scope="all")
+        with pytest.raises(HTTPException) as looked_up:
+            await get_access_group_info(access_group="mixed", user_api_key_dict=caller, scope="all")
+
+    assert [raised.value.status_code for raised in (listed, looked_up)] == [400, 400]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("scope", ["all", ""])
+async def test_access_group_reads_reject_an_unknown_scope(scope):
+    from fastapi import HTTPException
+
+    from litellm.proxy.management_endpoints.model_access_group_management_endpoints import (
+        get_access_group_info,
+        list_access_groups,
+    )
+
+    with _proxy_with_config_membership():
+        with pytest.raises(HTTPException) as listed:
+            await list_access_groups(user_api_key_dict=_admin(), scope=scope)
+        with pytest.raises(HTTPException) as looked_up:
+            await get_access_group_info(access_group="mixed", user_api_key_dict=_admin(), scope=scope)
+
+    assert [raised.value.status_code for raised in (listed, looked_up)] == [400, 400]
+    assert "Only 'expand' is currently supported" in listed.value.detail["error"]
+    assert looked_up.value.detail == listed.value.detail
 
 
 @pytest.mark.asyncio

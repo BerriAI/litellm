@@ -11,7 +11,7 @@ export type ModelAccessGroup = components["schemas"]["AccessGroupInfo"];
 export const modelAccessGroupKeys = createQueryKeys("modelAccessGroups");
 
 const fetchModelAccessGroups = async (): Promise<ModelAccessGroup[]> => {
-  const { data } = await fetchClient.GET("/access_group/list");
+  const { data } = await fetchClient.GET("/access_group/list", { params: { query: { scope: "expand" } } });
   return data?.access_groups ?? [];
 };
 

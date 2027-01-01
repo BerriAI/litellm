@@ -69,7 +69,7 @@ describe("AccessGroupBudgetsPanel", () => {
     expect(screen.getByText("$1.2500")).toBeInTheDocument();
     expect(screen.getByText("of $2.50")).toBeInTheDocument();
     expect(screen.getByText("monthly")).toBeInTheDocument();
-    expect(GET).toHaveBeenCalledWith("/access_group/list");
+    expect(GET).toHaveBeenCalledWith("/access_group/list", { params: { query: { scope: "expand" } } });
   });
 
   it("keeps a sub-cent budget readable instead of rounding it away to $0.00", async () => {
@@ -90,6 +90,25 @@ describe("AccessGroupBudgetsPanel", () => {
 
     expect(await screen.findByText("Set budget")).toBeInTheDocument();
     expect(screen.getByTestId("access-group-action-clear-budget")).toHaveAttribute("aria-disabled", "true");
+  });
+
+  it("disables budget changes for a group defined only in configuration", async () => {
+    GET.mockResolvedValue({ data: { access_groups: [{ ...BUDGETED_GROUP, budget_writable: false }] } });
+    renderPanel();
+    await openActions("premium");
+
+    expect(await screen.findByTestId("access-group-action-set-budget")).toHaveAttribute("aria-disabled", "true");
+    expect(screen.getByTestId("access-group-action-clear-budget")).toHaveAttribute("aria-disabled", "true");
+  });
+
+  it("tells the admin why a group defined only in configuration takes no budget", async () => {
+    GET.mockResolvedValue({ data: { access_groups: [{ ...BUDGETED_GROUP, budget_writable: false }] } });
+    renderPanel();
+    await openActions("premium");
+
+    expect(
+      await screen.findByText("Budgets can only be changed for groups with database-backed deployments"),
+    ).toBeVisible();
   });
 
   it("sends the filled fields to the group's budget route", async () => {
