@@ -1,11 +1,13 @@
 "use client";
 
 import { useId, useState } from "react";
+import type { Control } from "react-hook-form";
 import { Input } from "@/components/ui/input";
 import { Textarea } from "@/components/ui/textarea";
 import { Slider } from "@/components/ui/slider";
 import { Switch } from "@/components/ui/switch";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
+import { FormField } from "@/components/shared/form/FormField";
 import ModelChoiceCombobox, { type ModelChoice } from "./ModelChoiceCombobox";
 import {
   stageConfidence,
@@ -14,6 +16,7 @@ import {
   parseToolSemantics,
   type SwitchyardConfig,
 } from "./switchyard_config";
+import type { SwitchyardEditInput } from "./switchyard-edit/schema";
 import { useTranslation } from "react-i18next";
 import { codeSamples } from "@/i18n/untranslated/codeSamples";
 
@@ -22,7 +25,10 @@ interface Props {
   onChange: (value: SwitchyardConfig) => void;
   models: ModelChoice[];
   decisionModels: ModelChoice[];
-  onToolSemanticsError: (error: string | null) => void;
+  onToolSemanticsError?: (error: string | null) => void;
+  control?: Control<SwitchyardEditInput>;
+  advancedOpen?: boolean;
+  onAdvancedOpenChange?: (open: boolean) => void;
 }
 
 const TIERS = ["capable", "efficient"] as const;
@@ -33,6 +39,13 @@ const LLM_NUMBER_FIELDS = [
   ["max_output_tokens", "addModel.switchyardConfigFields.llmFields.maxOutputTokens"],
   ["recent_turn_window", "addModel.switchyardConfigFields.llmFields.recentTurnWindow"],
 ] as const;
+
+type LlmNumberKey = (typeof LLM_NUMBER_FIELDS)[number][0];
+
+const parseLlmNumberInput = (key: LlmNumberKey, raw: string): number | undefined => {
+  if (raw !== "") return Number(raw);
+  return key === "recent_turn_window" ? undefined : Number.NaN;
+};
 
 const isStructured = (instructions: unknown): instructions is Record<string, unknown> =>
   typeof instructions === "object" && instructions !== null;
@@ -45,6 +58,9 @@ export default function SwitchyardConfigFields({
   models,
   decisionModels,
   onToolSemanticsError,
+  control,
+  advancedOpen,
+  onAdvancedOpenChange,
 }: Props) {
   const { t } = useTranslation();
   const id = useId();
@@ -67,9 +83,9 @@ export default function SwitchyardConfigFields({
     try {
       const parsed = parseToolSemantics(text);
       onChange({ ...value, options: { ...value.options, tool_semantics: parsed } });
-      onToolSemanticsError(null);
+      onToolSemanticsError?.(null);
     } catch {
-      onToolSemanticsError("Tool semantics must be JSON mapping observe, mutate, plan, or new to arrays of tool names");
+      onToolSemanticsError?.(t("addModel.switchyardConfigFields.validation.toolSemanticsJson"));
     }
   };
   return (
@@ -124,24 +140,55 @@ export default function SwitchyardConfigFields({
             <p className="text-sm text-muted-foreground">{t("addModel.switchyardConfigFields.qualityFirstWarning")}</p>
           )}
         </div>
-        {TIERS.map((tier) => (
-          <div key={tier} className="min-w-0 space-y-2">
-            <label htmlFor={`${id}-${tier}`} className="text-sm font-medium">
-              {tier === "capable"
-                ? t("addModel.switchyardConfigFields.capableModel")
-                : t("addModel.switchyardConfigFields.efficientModel")}
-            </label>
-            <ModelChoiceCombobox
-              id={`${id}-${tier}`}
-              value={value.models[tier]}
-              onChange={(model) => onChange({ ...value, models: { ...value.models, [tier]: model ?? "" } })}
-              choices={models}
-              placeholder={t("addModel.switchyardConfigFields.selectModel")}
-              ariaInvalid={undefined}
-              ariaDescribedBy={undefined}
-            />
-          </div>
-        ))}
+        {TIERS.map((tier) => {
+          const label =
+            tier === "capable"
+              ? t("addModel.switchyardConfigFields.capableModel")
+              : t("addModel.switchyardConfigFields.efficientModel");
+          if (control) {
+            return (
+              <FormField
+                key={tier}
+                control={control}
+                name={`config.models.${tier}` as const}
+                label={label}
+                required
+                className="min-w-0"
+              >
+                {(field) => (
+                  <ModelChoiceCombobox
+                    ref={field.ref}
+                    id={field.id}
+                    value={field.value}
+                    onChange={(model) => field.onChange(model ?? "")}
+                    onBlur={field.onBlur}
+                    choices={models}
+                    placeholder={t("addModel.switchyardConfigFields.selectModel")}
+                    ariaInvalid={field["aria-invalid"]}
+                    ariaDescribedBy={field["aria-describedby"]}
+                    ariaRequired={field["aria-required"]}
+                  />
+                )}
+              </FormField>
+            );
+          }
+          return (
+            <div key={tier} className="min-w-0 space-y-2">
+              <label htmlFor={`${id}-${tier}`} className="text-sm font-medium">
+                {label}
+              </label>
+              <ModelChoiceCombobox
+                id={`${id}-${tier}`}
+                value={value.models[tier]}
+                onChange={(model) => onChange({ ...value, models: { ...value.models, [tier]: model ?? "" } })}
+                choices={models}
+                placeholder={t("addModel.switchyardConfigFields.selectModel")}
+                ariaInvalid={undefined}
+                ariaDescribedBy={undefined}
+              />
+            </div>
+          );
+        })}
       </div>
       <div className="rounded-lg border p-4 space-y-4">
         <div className="flex items-center justify-between gap-4">
@@ -184,26 +231,59 @@ export default function SwitchyardConfigFields({
                 </SelectContent>
               </Select>
             </div>
-            <div className="min-w-0 space-y-2">
-              <label htmlFor={`${id}-judge`} className="text-sm font-medium">
-                {decision
-                  ? t("addModel.switchyardConfigFields.decisionModel")
-                  : t("addModel.switchyardConfigFields.judgeModel")}
-              </label>
-              <ModelChoiceCombobox
-                id={`${id}-judge`}
-                value={value.models.judge ?? ""}
-                onChange={(judge) => onChange({ ...value, models: { ...value.models, judge: judge ?? "" } })}
-                choices={decision ? decisionModels : models}
-                placeholder={
+            {control ? (
+              <FormField
+                control={control}
+                name="config.models.judge"
+                label={
                   decision
-                    ? t("addModel.switchyardConfigFields.selectDecisionModel")
-                    : t("addModel.switchyardConfigFields.selectJudgeModel")
+                    ? t("addModel.switchyardConfigFields.decisionModel")
+                    : t("addModel.switchyardConfigFields.judgeModel")
                 }
-                ariaInvalid={undefined}
-                ariaDescribedBy={undefined}
-              />
-            </div>
+                required
+                className="min-w-0"
+              >
+                {(field) => (
+                  <ModelChoiceCombobox
+                    ref={field.ref}
+                    id={field.id}
+                    value={field.value ?? ""}
+                    onChange={(judge) => field.onChange(judge ?? "")}
+                    onBlur={field.onBlur}
+                    choices={decision ? decisionModels : models}
+                    placeholder={
+                      decision
+                        ? t("addModel.switchyardConfigFields.selectDecisionModel")
+                        : t("addModel.switchyardConfigFields.selectJudgeModel")
+                    }
+                    ariaInvalid={field["aria-invalid"]}
+                    ariaDescribedBy={field["aria-describedby"]}
+                    ariaRequired={field["aria-required"]}
+                  />
+                )}
+              </FormField>
+            ) : (
+              <div className="min-w-0 space-y-2">
+                <label htmlFor={`${id}-judge`} className="text-sm font-medium">
+                  {decision
+                    ? t("addModel.switchyardConfigFields.decisionModel")
+                    : t("addModel.switchyardConfigFields.judgeModel")}
+                </label>
+                <ModelChoiceCombobox
+                  id={`${id}-judge`}
+                  value={value.models.judge ?? ""}
+                  onChange={(judge) => onChange({ ...value, models: { ...value.models, judge: judge ?? "" } })}
+                  choices={decision ? decisionModels : models}
+                  placeholder={
+                    decision
+                      ? t("addModel.switchyardConfigFields.selectDecisionModel")
+                      : t("addModel.switchyardConfigFields.selectJudgeModel")
+                  }
+                  ariaInvalid={undefined}
+                  ariaDescribedBy={undefined}
+                />
+              </div>
+            )}
           </div>
         )}
       </div>
@@ -233,52 +313,123 @@ export default function SwitchyardConfigFields({
             : t("addModel.switchyardConfigFields.fallbackToDefault")}
         </p>
       </div>
-      <details className="rounded-lg border p-4">
+      <details
+        className="rounded-lg border p-4"
+        open={advancedOpen}
+        onToggle={(event) => onAdvancedOpenChange?.(event.currentTarget.open)}
+      >
         <summary className="cursor-pointer text-sm font-medium">
           {t("addModel.switchyardConfigFields.advancedSettings")}
         </summary>
         <div className="mt-5 space-y-5">
           <h3 className="text-sm font-semibold">{t("addModel.switchyardConfigFields.sections.stage")}</h3>
-          <div className="min-w-0 space-y-2">
-            <label htmlFor={`${id}-recent`}>{t("addModel.switchyardConfigFields.recentWindow")}</label>
-            <Input
-              id={`${id}-recent`}
-              type="number"
-              min={1}
-              value={value.options.recent_window ?? ""}
-              placeholder={t("addModel.switchyardConfigFields.libraryDefault")}
-              onChange={(event) => setOption("recent_window", event.target.value)}
-            />
-          </div>
-          <div className="min-w-0 space-y-2">
-            <label htmlFor={`${id}-tools`}>{t("addModel.switchyardConfigFields.toolSemantics")}</label>
-            <Textarea
-              id={`${id}-tools`}
-              value={toolSemantics}
-              placeholder={codeSamples.models.toolSemanticsJson}
-              onChange={(event) => changeToolSemantics(event.target.value)}
-            />
-          </div>
+          {control ? (
+            <FormField
+              control={control}
+              name="config.options.recent_window"
+              label={t("addModel.switchyardConfigFields.recentWindow")}
+              className="min-w-0"
+            >
+              {(field) => (
+                <Input
+                  ref={field.ref}
+                  id={field.id}
+                  name={field.name}
+                  type="number"
+                  min={1}
+                  value={field.value ?? ""}
+                  placeholder={t("addModel.switchyardConfigFields.libraryDefault")}
+                  aria-invalid={field["aria-invalid"]}
+                  aria-describedby={field["aria-describedby"]}
+                  onBlur={field.onBlur}
+                  onChange={(event) =>
+                    field.onChange(event.target.value === "" ? undefined : Number(event.target.value))
+                  }
+                />
+              )}
+            </FormField>
+          ) : (
+            <div className="min-w-0 space-y-2">
+              <label htmlFor={`${id}-recent`}>{t("addModel.switchyardConfigFields.recentWindow")}</label>
+              <Input
+                id={`${id}-recent`}
+                type="number"
+                min={1}
+                value={value.options.recent_window ?? ""}
+                placeholder={t("addModel.switchyardConfigFields.libraryDefault")}
+                onChange={(event) => setOption("recent_window", event.target.value)}
+              />
+            </div>
+          )}
+          {control ? (
+            <FormField
+              control={control}
+              name="toolSemanticsText"
+              label={t("addModel.switchyardConfigFields.toolSemantics")}
+              className="min-w-0"
+            >
+              {(field) => <Textarea {...field} placeholder={codeSamples.models.toolSemanticsJson} />}
+            </FormField>
+          ) : (
+            <div className="min-w-0 space-y-2">
+              <label htmlFor={`${id}-tools`}>{t("addModel.switchyardConfigFields.toolSemantics")}</label>
+              <Textarea
+                id={`${id}-tools`}
+                value={toolSemantics}
+                placeholder={codeSamples.models.toolSemanticsJson}
+                onChange={(event) => changeToolSemantics(event.target.value)}
+              />
+            </div>
+          )}
           {decision && (
             <>
               <h3 className="text-sm font-semibold">{t("addModel.switchyardConfigFields.sections.decisionModel")}</h3>
-              <div className="min-w-0 space-y-2">
-                <label htmlFor={`${id}-cutoff`}>{t("addModel.switchyardConfigFields.advantageCutoff")}</label>
-                <Input
-                  id={`${id}-cutoff`}
-                  type="number"
-                  min={0}
-                  max={1}
-                  step={0.01}
-                  value={decision.cutoff}
-                  onChange={(event) =>
-                    onChange({ ...value, classifier: { ...decision, cutoff: Number(event.target.value) } })
-                  }
-                />
-                <p className="text-sm text-muted-foreground">
-                  {t("addModel.switchyardConfigFields.advantageCutoffHelp")}
-                </p>
-              </div>
+              {control ? (
+                <FormField
+                  control={control}
+                  name="config.classifier.cutoff"
+                  label={t("addModel.switchyardConfigFields.advantageCutoff")}
+                  description={t("addModel.switchyardConfigFields.advantageCutoffHelp")}
+                  className="min-w-0"
+                >
+                  {(field) => (
+                    <Input
+                      ref={field.ref}
+                      id={field.id}
+                      name={field.name}
+                      type="number"
+                      min={0}
+                      max={1}
+                      step={0.01}
+                      value={Number.isNaN(field.value) ? "" : field.value ?? ""}
+                      aria-invalid={field["aria-invalid"]}
+                      aria-describedby={field["aria-describedby"]}
+                      onBlur={field.onBlur}
+                      onChange={(event) =>
+                        field.onChange(event.target.value === "" ? Number.NaN : Number(event.target.value))
+                      }
+                    />
+                  )}
+                </FormField>
+              ) : (
+                <div className="min-w-0 space-y-2">
+                  <label htmlFor={`${id}-cutoff`}>{t("addModel.switchyardConfigFields.advantageCutoff")}</label>
+                  <Input
+                    id={`${id}-cutoff`}
+                    type="number"
+                    min={0}
+                    max={1}
+                    step={0.01}
+                    value={decision.cutoff}
+                    onChange={(event) =>
+                      onChange({ ...value, classifier: { ...decision, cutoff: Number(event.target.value) } })
+                    }
+                  />
+                  <p className="text-sm text-muted-foreground">
+                    {t("addModel.switchyardConfigFields.advantageCutoffHelp")}
+                  </p>
+                </div>
+              )}
               <div className="min-w-0 space-y-2">
                 <label htmlFor={`${id}-instructions`}>
                   {t("addModel.switchyardConfigFields.decisionInstructions")}
@@ -302,20 +453,47 @@ export default function SwitchyardConfigFields({
             <>
               <h3 className="text-sm font-semibold">{t("addModel.switchyardConfigFields.sections.classifier")}</h3>
               <div className="grid gap-4 md:grid-cols-2">
-                {LLM_NUMBER_FIELDS.map(([key, labelKey]) => (
-                  <div key={key} className="min-w-0 space-y-2">
-                    <label htmlFor={`${id}-${key}`}>{t(labelKey)}</label>
-                    <Input
-                      id={`${id}-${key}`}
-                      type="number"
-                      min={key.includes("threshold") ? 0 : 1}
-                      max={key.includes("threshold") ? 1 : undefined}
-                      step={key.includes("threshold") ? 0.01 : 1}
-                      value={llm[key] ?? ""}
-                      onChange={(event) => setClassifierNumber(key, event.target.value)}
-                    />
-                  </div>
-                ))}
+                {LLM_NUMBER_FIELDS.map(([key, labelKey]) =>
+                  control ? (
+                    <FormField
+                      key={key}
+                      control={control}
+                      name={`config.classifier.${key}` as const}
+                      label={t(labelKey)}
+                      className="min-w-0"
+                    >
+                      {(field) => (
+                        <Input
+                          ref={field.ref}
+                          id={field.id}
+                          name={field.name}
+                          type="number"
+                          min={key.includes("threshold") ? 0 : 1}
+                          max={key.includes("threshold") ? 1 : undefined}
+                          step={key.includes("threshold") ? 0.01 : 1}
+                          value={typeof field.value === "number" && !Number.isNaN(field.value) ? field.value : ""}
+                          aria-invalid={field["aria-invalid"]}
+                          aria-describedby={field["aria-describedby"]}
+                          onBlur={field.onBlur}
+                          onChange={(event) => field.onChange(parseLlmNumberInput(key, event.target.value))}
+                        />
+                      )}
+                    </FormField>
+                  ) : (
+                    <div key={key} className="min-w-0 space-y-2">
+                      <label htmlFor={`${id}-${key}`}>{t(labelKey)}</label>
+                      <Input
+                        id={`${id}-${key}`}
+                        type="number"
+                        min={key.includes("threshold") ? 0 : 1}
+                        max={key.includes("threshold") ? 1 : undefined}
+                        step={key.includes("threshold") ? 0.01 : 1}
+                        value={llm[key] ?? ""}
+                        onChange={(event) => setClassifierNumber(key, event.target.value)}
+                      />
+                    </div>
+                  ),
+                )}
               </div>
               <div className="min-w-0 space-y-2">
                 <label htmlFor={`${id}-format`}>{t("addModel.switchyardConfigFields.responseFormat")}</label>

@@ -1563,12 +1563,9 @@ class BaseLLMHTTPHandler:
             transformed: dict[str, object],  # mutable-ok: async_completion takes dict
         ) -> tuple[dict[str, object], dict[str, object], bytes | None]:  # mutable-ok: async_completion takes dict
             data: Final = (
-                {
-                    **transformed,
-                    **provider_config.transform_extra_body(
-                        extra_body=extra_body, request=transformed, model=model, litellm_params=litellm_params
-                    ),
-                }
+                provider_config.merge_extra_body(
+                    extra_body=extra_body, request=transformed, model=model, litellm_params=litellm_params
+                )
                 if extra_body is not None
                 else transformed
             )
