@@ -10228,6 +10228,8 @@ class PrismaClient:
         model_id: str | None = None,
     ):
         """Save health check result to database"""
+        from prisma import Json
+
         try:
             # Build base data with required fields
             health_check_data: Final = {
@@ -10248,6 +10250,8 @@ class PrismaClient:
 
             # Add only non-None optional fields
             health_check_data.update({k: v for k, v in optional_fields.items() if v is not None})
+            if "details" in health_check_data:
+                health_check_data["details"] = Json(health_check_data["details"])
 
             verbose_db_logger.debug("Saving health check data: %s", health_check_data)
             return await HealthCheckRepository(self).table.create(data=health_check_data)

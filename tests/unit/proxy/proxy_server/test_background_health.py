@@ -14,6 +14,9 @@ Pins covered:
 from __future__ import annotations
 
 import asyncio
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
+from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
 from typing import Final, NoReturn
 from unittest.mock import AsyncMock, MagicMock
@@ -25,8 +28,9 @@ from fastapi import Response
 from pydantic import TypeAdapter
 
 import litellm
+from litellm.types.router import AllowedFailsPolicy
 from litellm.caching.redis_cache import RedisCache
-from litellm.constants import BACKGROUND_HEALTH_CHECK_DB_SAVE_JOB_NAME
+from litellm.constants import BACKGROUND_HEALTH_CHECK_DB_SAVE_JOB_NAME, DEFAULT_SHARED_HEALTH_CHECK_TTL
 from litellm.proxy import proxy_server
 from litellm.proxy._types import LitellmUserRoles, UserAPIKeyAuth
 from litellm.proxy.health_endpoints._health_endpoints import health_endpoint
@@ -683,6 +687,150 @@ async def test_run_background_health_check_runs_one_cycle_then_cancels(monkeypat
     }
 
 
+class _DatabaseWhereAnotherPodHoldsTheHealthCheck:
+    """Postgres as a pod sees it when another pod already claimed this interval and saved its verdict."""
+
+    def __init__(self, saved_checks: list[dict[str, object]]) -> None:
+        self.saved_checks = saved_checks
+        self.db = self
+
+    @asynccontextmanager
+    async def tx(self, timeout: timedelta) -> AsyncIterator[_DatabaseWhereAnotherPodHoldsTheHealthCheck]:
+        yield self
+
+    async def query_raw(self, sql: str, *args: object) -> list[dict[str, object]]:
+        if "pg_try_advisory_xact_lock" in sql:
+            return [{"locked": False}]
+        return self.saved_checks if "LiteLLM_HealthCheckTable" in sql else []
+
+    async def execute_raw(self, sql: str, *args: object) -> int:
+        return 0
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("configured", [None, True], ids=["setting-left-out", "setting-on"])
+async def test_background_health_check_without_redis_reuses_the_verdict_another_pod_saved_instead_of_probing(
+    monkeypatch: pytest.MonkeyPatch, configured: bool | None
+) -> None:
+    checked_at: Final = datetime.now(timezone.utc) - timedelta(seconds=30)
+    database: Final = _DatabaseWhereAnotherPodHoldsTheHealthCheck(
+        [
+            {
+                "health_check_id": "check-1",
+                "model_name": "image",
+                "model_id": "image-1",
+                "status": "healthy",
+                "checked_at": checked_at,
+                "created_at": checked_at,
+                "updated_at": checked_at,
+            }
+        ]
+    )
+    monkeypatch.setattr(proxy_server, "health_check_interval", 60)
+    monkeypatch.setattr(proxy_server, "health_check_concurrency", 1)
+    monkeypatch.setattr(proxy_server, "health_check_details", True)
+    monkeypatch.setattr(proxy_server, "use_shared_health_check", configured)
+    monkeypatch.setattr(proxy_server, "redis_usage_cache", None)
+    monkeypatch.setattr(proxy_server, "prisma_client", database)
+    monkeypatch.setattr(proxy_server, "background_health_check_loop_active", False)
+    monkeypatch.setattr(proxy_server, "llm_router", None)
+    monkeypatch.setattr(
+        proxy_server,
+        "llm_model_list",
+        [
+            {
+                "model_name": "image",
+                "litellm_params": {"model": "gemini/image-model"},
+                "model_info": {"id": "image-1", "mode": "image_generation"},
+            }
+        ],
+    )
+    monkeypatch.setattr(proxy_server, "health_check_results", {"healthy_endpoints": [], "unhealthy_endpoints": []})
+    probes: Final[list[object]] = []
+
+    async def _paid_probe(*args: object, **_kwargs: object) -> tuple[list[object], list[object], dict[str, object]]:
+        probes.append(args)
+        return [], [], {}
+
+    monkeypatch.setattr(proxy_server, "_run_direct_health_check_with_instrumentation", _paid_probe)
+
+    async def _stop_sleep(_seconds: float) -> NoReturn:
+        raise asyncio.CancelledError
+
+    monkeypatch.setattr(proxy_server.asyncio, "sleep", _stop_sleep)
+
+    with pytest.raises(asyncio.CancelledError):
+        await _run_background_health_check()
+
+    assert probes == []
+    assert proxy_server.health_check_results["healthy_endpoints"] == [
+        {"model": "gemini/image-model", "model_id": "image-1"}
+    ]
+    assert proxy_server.health_check_results["unhealthy_endpoints"] == []
+
+
+class _RedisHoldingAnotherPodsHealthCheck:
+    """Redis as a pod sees it when another pod probed moments ago and cached its results."""
+
+    def __init__(self, healthy_endpoints: list[dict[str, object]]) -> None:
+        self.cached: Final = {"healthy_endpoints": healthy_endpoints, "unhealthy_endpoints": [], "timestamp": 2**40}
+
+    async def async_get_cache(self, key: str, **_kwargs: object) -> dict[str, object] | None:
+        return self.cached if key == "health_check_results" else None
+
+
+@pytest.mark.asyncio
+async def test_background_health_check_with_redis_probes_the_deployments_the_other_pod_did_not_cover(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(proxy_server, "health_check_interval", 60)
+    monkeypatch.setattr(proxy_server, "health_check_concurrency", 1)
+    monkeypatch.setattr(proxy_server, "health_check_details", True)
+    monkeypatch.setattr(proxy_server, "use_shared_health_check", None)
+    monkeypatch.setattr(
+        proxy_server,
+        "redis_usage_cache",
+        _RedisHoldingAnotherPodsHealthCheck(
+            [{"model": "openai/chat", "model_id": "shared-1"}, {"model": "openai/chat", "model_id": "other-pod-1"}]
+        ),
+    )
+    monkeypatch.setattr(proxy_server, "prisma_client", None)
+    monkeypatch.setattr(proxy_server, "background_health_check_loop_active", False)
+    monkeypatch.setattr(proxy_server, "llm_router", None)
+    monkeypatch.setattr(
+        proxy_server,
+        "llm_model_list",
+        [
+            {"model_name": "chat", "litellm_params": {"model": "openai/chat"}, "model_info": {"id": "shared-1"}},
+            {"model_name": "chat", "litellm_params": {"model": "openai/chat"}, "model_info": {"id": "this-pod-1"}},
+        ],
+    )
+    monkeypatch.setattr(proxy_server, "health_check_results", {"healthy_endpoints": [], "unhealthy_endpoints": []})
+    probed: Final[list[object]] = []
+
+    async def _probe(
+        model_list: list[dict[str, dict[str, object]]], **_kwargs: object
+    ) -> tuple[list[object], list[object], dict[str, object]]:
+        probed.extend(deployment["model_info"]["id"] for deployment in model_list)
+        return [], [{"model": "openai/chat", "model_id": "this-pod-1", "error": "down"}], {}
+
+    monkeypatch.setattr(proxy_server, "_run_direct_health_check_with_instrumentation", _probe)
+
+    async def _stop_sleep(_seconds: float) -> NoReturn:
+        raise asyncio.CancelledError
+
+    monkeypatch.setattr(proxy_server.asyncio, "sleep", _stop_sleep)
+
+    with pytest.raises(asyncio.CancelledError):
+        await _run_background_health_check()
+
+    assert probed == ["this-pod-1"]
+    assert proxy_server.health_check_results["healthy_endpoints"] == [{"model": "openai/chat", "model_id": "shared-1"}]
+    assert proxy_server.health_check_results["unhealthy_endpoints"] == [
+        {"model": "openai/chat", "model_id": "this-pod-1", "error": "down"}
+    ]
+
+
 @pytest.mark.asyncio
 async def test_run_background_health_check_probes_only_listed_model_groups(monkeypatch):
     monkeypatch.setattr(proxy_server, "health_check_interval", 60)
@@ -923,7 +1071,7 @@ async def test_run_background_health_check_saves_eligible_public_wildcard_childr
     ) -> None:
         saved.update(model_list=model_list, healthy=healthy)
 
-    def _record_routing(healthy: object, *_a: object) -> None:
+    def _record_routing(healthy: object, *_a: object, **_kw: object) -> None:
         routed.update(healthy=healthy)
 
     _one_cycle_with(monkeypatch, router, [served])
@@ -963,3 +1111,372 @@ async def test_run_background_health_check_keeps_checking_when_building_wildcard
         await _run_background_health_check()
 
     assert proxy_server.health_check_results["healthy_endpoints"] == [{"model": "m", "model_id": "explicit"}]
+
+
+@pytest.mark.parametrize(
+    ("configured", "interval", "expected_ttl"),
+    [
+        pytest.param(None, 20, 20, id="shared by default keeps probing once per interval"),
+        pytest.param(None, 3600, DEFAULT_SHARED_HEALTH_CHECK_TTL, id="a long interval never caches longer than before"),
+        pytest.param(True, 20, DEFAULT_SHARED_HEALTH_CHECK_TTL, id="an explicit opt in keeps its cache lifetime"),
+    ],
+)
+def test_redis_shared_health_checks_reuse_a_result_for_one_interval_unless_the_operator_opted_in(
+    monkeypatch: pytest.MonkeyPatch, configured: bool | None, interval: int, expected_ttl: int
+) -> None:
+    monkeypatch.setattr(proxy_server, "use_shared_health_check", configured)
+    monkeypatch.setattr(proxy_server, "health_check_interval", interval)
+
+    assert proxy_server._shared_health_check_ttl_seconds() == expected_ttl
+
+
+def test_a_pod_reusing_a_saved_unhealthy_verdict_cools_the_deployment_down_under_allowed_fails_policy(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    router: Final = litellm.Router(
+        model_list=[
+            {
+                "model_name": "chat",
+                "litellm_params": {"model": "openai/good", "api_key": "<API_KEY>"},
+                "model_info": {"id": "good"},
+            },
+            {
+                "model_name": "chat",
+                "litellm_params": {"model": "openai/bad", "api_key": "<API_KEY>"},
+                "model_info": {"id": "bad"},
+            },
+        ],
+        enable_health_check_routing=True,
+        allowed_fails_policy=AllowedFailsPolicy(AuthenticationErrorAllowedFails=1),
+    )
+    monkeypatch.setattr(proxy_server, "llm_router", router)
+    saved_verdict: Final = [{"model": "openai/bad", "model_id": "bad", "error": "invalid key", "exception_status": 401}]
+
+    _write_health_state_to_router_cache([{"model": "openai/good", "model_id": "good"}], saved_verdict, {})
+    _write_health_state_to_router_cache([{"model": "openai/good", "model_id": "good"}], saved_verdict, {})
+
+    assert (
+        router.health().cooldowns.get_active_cooldowns(model_ids=["good", "bad"], parent_otel_span=None)[0][0] == "bad"
+    )
+
+
+@pytest.mark.asyncio
+async def test_background_health_check_with_redis_counts_one_cached_failed_probe_against_a_deployment_once(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    model_list: Final = [
+        {
+            "model_name": "chat",
+            "litellm_params": {"model": "openai/bad", "api_key": "<API_KEY>"},
+            "model_info": {"id": "bad"},
+        }
+    ]
+    router: Final = litellm.Router(
+        model_list=model_list,
+        enable_health_check_routing=True,
+        allowed_fails_policy=AllowedFailsPolicy(AuthenticationErrorAllowedFails=1),
+    )
+    redis: Final = _RedisHoldingAnotherPodsHealthCheck([])
+    redis.cached["unhealthy_endpoints"] = [
+        {"model": "openai/bad", "model_id": "bad", "error": "invalid key", "exception_status": 401}
+    ]
+    monkeypatch.setattr(proxy_server, "health_check_interval", 60)
+    monkeypatch.setattr(proxy_server, "health_check_concurrency", 1)
+    monkeypatch.setattr(proxy_server, "health_check_details", True)
+    monkeypatch.setattr(proxy_server, "use_shared_health_check", True)
+    monkeypatch.setattr(proxy_server, "redis_usage_cache", redis)
+    monkeypatch.setattr(proxy_server, "prisma_client", None)
+    monkeypatch.setattr(proxy_server, "background_health_check_loop_active", False)
+    monkeypatch.setattr(proxy_server, "llm_router", router)
+    monkeypatch.setattr(proxy_server, "llm_model_list", model_list)
+    monkeypatch.setattr(proxy_server, "health_check_results", {"healthy_endpoints": [], "unhealthy_endpoints": []})
+    intervals_left: Final = iter(range(3))
+
+    async def _sleep_for_three_intervals(_seconds: float) -> None:
+        if next(intervals_left, None) is None:
+            raise asyncio.CancelledError
+
+    monkeypatch.setattr(proxy_server.asyncio, "sleep", _sleep_for_three_intervals)
+
+    with pytest.raises(asyncio.CancelledError):
+        await _run_background_health_check()
+
+    assert proxy_server.health_check_results["unhealthy_count"] == 1
+    assert router.health().cooldowns.get_active_cooldowns(model_ids=["bad"], parent_otel_span=None) == []
+
+
+class _InMemoryRedis:
+    def __init__(self) -> None:
+        self.values: Final[dict[str, object]] = {}
+
+    async def async_get_cache(self, key: str, **_kwargs: object) -> object:
+        return self.values.get(key)
+
+    async def async_set_cache(self, key: str, value: object, nx: bool = False, **_kwargs: object) -> bool:
+        if nx and key in self.values:
+            return False
+        self.values[key] = value
+        return True
+
+    async def async_delete_cache(self, key: str) -> None:
+        _ = self.values.pop(key, None)
+
+
+@pytest.mark.asyncio
+async def test_background_health_check_with_redis_counts_the_failed_probe_a_pod_ran_itself_once(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from litellm.proxy.health_check_utils import shared_health_check_manager
+
+    model_list: Final = [
+        {
+            "model_name": "chat",
+            "litellm_params": {"model": "openai/bad", "api_key": "<API_KEY>"},
+            "model_info": {"id": "bad"},
+        }
+    ]
+    router: Final = litellm.Router(
+        model_list=model_list,
+        enable_health_check_routing=True,
+        allowed_fails_policy=AllowedFailsPolicy(AuthenticationErrorAllowedFails=1),
+    )
+    probes: Final[list[str]] = []
+
+    async def _provider_rejects_the_key(
+        **_kwargs: object,
+    ) -> tuple[list[object], list[dict[str, object]], dict[str, Exception]]:
+        probes.append("bad")
+        rejected: Final = litellm.AuthenticationError(message="invalid key", llm_provider="openai", model="bad")
+        return (
+            [],
+            [{"model": "openai/bad", "model_id": "bad", "error": "invalid key", "exception_status": 401}],
+            {"bad": rejected},
+        )
+
+    monkeypatch.setattr(shared_health_check_manager, "perform_health_check", _provider_rejects_the_key)
+    monkeypatch.setattr(proxy_server, "health_check_interval", 60)
+    monkeypatch.setattr(proxy_server, "health_check_concurrency", 1)
+    monkeypatch.setattr(proxy_server, "health_check_details", True)
+    monkeypatch.setattr(proxy_server, "use_shared_health_check", True)
+    monkeypatch.setattr(proxy_server, "redis_usage_cache", _InMemoryRedis())
+    monkeypatch.setattr(proxy_server, "prisma_client", None)
+    monkeypatch.setattr(proxy_server, "background_health_check_loop_active", False)
+    monkeypatch.setattr(proxy_server, "llm_router", router)
+    monkeypatch.setattr(proxy_server, "llm_model_list", model_list)
+    monkeypatch.setattr(proxy_server, "health_check_results", {"healthy_endpoints": [], "unhealthy_endpoints": []})
+    intervals_left: Final = iter(range(3))
+
+    async def _sleep_for_three_intervals(_seconds: float) -> None:
+        if next(intervals_left, None) is None:
+            raise asyncio.CancelledError
+
+    monkeypatch.setattr(proxy_server.asyncio, "sleep", _sleep_for_three_intervals)
+
+    with pytest.raises(asyncio.CancelledError):
+        await _run_background_health_check()
+
+    assert probes == ["bad"]
+    assert router.health().cooldowns.get_active_cooldowns(model_ids=["bad"], parent_otel_span=None) == []
+
+
+_ONE_BAD_DEPLOYMENT: Final = [
+    {
+        "model_name": "chat",
+        "litellm_params": {"model": "openai/bad", "api_key": "<API_KEY>"},
+        "model_info": {"id": "bad"},
+    }
+]
+
+
+def _pod_reusing_health_checks_for_three_intervals(
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    redis: object,
+    database: object,
+    configured: bool | None,
+    router_redis: "RedisCache | None" = None,
+) -> tuple[litellm.Router, list[object]]:
+    router: Final = litellm.Router(
+        model_list=_ONE_BAD_DEPLOYMENT,
+        enable_health_check_routing=True,
+        allowed_fails_policy=AllowedFailsPolicy(AuthenticationErrorAllowedFails=1),
+    )
+    monkeypatch.setattr(proxy_server, "health_check_interval", 60)
+    monkeypatch.setattr(proxy_server, "health_check_concurrency", 1)
+    monkeypatch.setattr(proxy_server, "health_check_details", True)
+    monkeypatch.setattr(proxy_server, "use_shared_health_check", configured)
+    monkeypatch.setattr(proxy_server, "redis_usage_cache", redis)
+    monkeypatch.setattr(proxy_server, "prisma_client", database)
+    monkeypatch.setattr(proxy_server, "background_health_check_loop_active", False)
+    monkeypatch.setattr(proxy_server, "llm_router", router)
+    if router_redis is not None:
+        router.update_redis_cache(cache=router_redis)
+    monkeypatch.setattr(proxy_server, "llm_model_list", _ONE_BAD_DEPLOYMENT)
+    monkeypatch.setattr(proxy_server, "health_check_results", {"healthy_endpoints": [], "unhealthy_endpoints": []})
+    intervals: Final[list[object]] = []
+
+    async def _sleep_for_three_intervals(_seconds: float) -> None:
+        intervals.append(_seconds)
+        if len(intervals) == 3:
+            raise asyncio.CancelledError
+
+    monkeypatch.setattr(proxy_server.asyncio, "sleep", _sleep_for_three_intervals)
+    return router, intervals
+
+
+def _saved_auth_failure(confirmed_at: datetime) -> dict[str, object]:
+    return {
+        "health_check_id": "check-1",
+        "model_name": "chat",
+        "model_id": "bad",
+        "status": "unhealthy",
+        "error_message": "invalid key",
+        "details": {"exception_status": 401},
+        "checked_at": confirmed_at,
+        "created_at": confirmed_at,
+        "updated_at": confirmed_at,
+    }
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("probes_the_other_pod_ran", "cooled_down"),
+    [(1, []), (3, ["bad"])],
+    ids=["one-failed-probe-read-three-times", "three-failed-probes"],
+)
+async def test_background_health_check_without_redis_counts_each_failed_probe_another_pod_saved_once(
+    monkeypatch: pytest.MonkeyPatch, probes_the_other_pod_ran: int, cooled_down: list[str]
+) -> None:
+    first_probe: Final = datetime.now(timezone.utc) - timedelta(seconds=30)
+    database: Final = _DatabaseWhereAnotherPodHoldsTheHealthCheck([_saved_auth_failure(first_probe)])
+    router, intervals = _pod_reusing_health_checks_for_three_intervals(
+        monkeypatch, redis=None, database=database, configured=None
+    )
+    read_saved_checks: Final = database.query_raw
+
+    async def _the_other_pod_probes_between_reads(sql: str, *args: object) -> list[dict[str, object]]:
+        probe: Final = min(len(intervals), probes_the_other_pod_ran - 1)
+        database.saved_checks = [_saved_auth_failure(first_probe + timedelta(seconds=probe))]
+        return await read_saved_checks(sql, *args)
+
+    monkeypatch.setattr(database, "query_raw", _the_other_pod_probes_between_reads)
+
+    with pytest.raises(asyncio.CancelledError):
+        await _run_background_health_check()
+
+    assert [
+        model_id
+        for model_id, _ in router.health().cooldowns.get_active_cooldowns(model_ids=["bad"], parent_otel_span=None)
+    ] == cooled_down
+
+
+class _UnreachableDatabase:
+    def __init__(self) -> None:
+        self.db = self
+
+    @asynccontextmanager
+    async def tx(self, timeout: timedelta) -> AsyncIterator[NoReturn]:
+        raise ConnectionError("database unreachable")
+        yield
+
+    async def query_raw(self, sql: str, *args: object) -> NoReturn:
+        raise ConnectionError("database unreachable")
+
+
+@pytest.mark.asyncio
+async def test_background_health_check_without_redis_probes_itself_while_postgres_is_unreachable(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _ = _pod_reusing_health_checks_for_three_intervals(
+        monkeypatch, redis=None, database=_UnreachableDatabase(), configured=None
+    )
+    found_unhealthy: Final = [{"model": "openai/bad", "model_id": "bad", "error": "invalid key"}]
+
+    async def _probe(*_args: object, **_kwargs: object) -> tuple[list[object], list[object], dict[str, object]]:
+        return [], list(found_unhealthy), {}
+
+    monkeypatch.setattr(proxy_server, "_run_direct_health_check_with_instrumentation", _probe)
+
+    with pytest.raises(asyncio.CancelledError):
+        await _run_background_health_check()
+
+    assert proxy_server.health_check_results["unhealthy_endpoints"] == found_unhealthy
+
+
+class _RedisWhereAnotherPodProbesEveryInterval:
+    def __init__(self) -> None:
+        self.probes = 0
+
+    async def async_get_cache(self, key: str, **_kwargs: object) -> dict[str, object] | None:
+        if key != "health_check_results":
+            return None
+        self.probes += 1
+        return {
+            "healthy_endpoints": [],
+            "unhealthy_endpoints": [
+                {"model": "openai/bad", "model_id": "bad", "error": "invalid key", "exception_status": 401}
+            ],
+            "timestamp": 2**40 + self.probes,
+        }
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("configured", "cooled_down"), [(None, ["bad"]), (True, [])], ids=["setting-left-out", "setting-on"]
+)
+async def test_background_health_check_with_redis_counts_another_pods_failed_probes_unless_the_operator_opted_in(
+    monkeypatch: pytest.MonkeyPatch, configured: bool | None, cooled_down: list[str]
+) -> None:
+    router, _ = _pod_reusing_health_checks_for_three_intervals(
+        monkeypatch, redis=_RedisWhereAnotherPodProbesEveryInterval(), database=None, configured=configured
+    )
+
+    with pytest.raises(asyncio.CancelledError):
+        await _run_background_health_check()
+
+    assert [
+        model_id
+        for model_id, _ in router.health().cooldowns.get_active_cooldowns(model_ids=["bad"], parent_otel_span=None)
+    ] == cooled_down
+
+
+@pytest.mark.asyncio
+async def test_background_health_check_leaves_another_pods_failed_probe_to_that_pod_when_the_fleet_shares_one_counter(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from tests.unit.conftest import redis_cache_double
+
+    router, _ = _pod_reusing_health_checks_for_three_intervals(
+        monkeypatch,
+        redis=_RedisWhereAnotherPodProbesEveryInterval(),
+        database=None,
+        configured=None,
+        router_redis=redis_cache_double(),
+    )
+
+    with pytest.raises(asyncio.CancelledError):
+        await _run_background_health_check()
+
+    assert proxy_server.health_check_results["unhealthy_count"] == 1
+    assert router.health().cooldowns.get_active_cooldowns(model_ids=["bad"], parent_otel_span=None) == []
+
+
+@pytest.mark.parametrize(
+    ("saved_status", "limit_for_that_error"),
+    [(503, "ServiceUnavailableErrorAllowedFails"), (504, "TimeoutErrorAllowedFails")],
+)
+def test_a_saved_verdict_counts_against_the_allowed_fails_limit_of_the_error_the_probing_pod_saw(
+    monkeypatch: pytest.MonkeyPatch, saved_status: int, limit_for_that_error: str
+) -> None:
+    router: Final = litellm.Router(
+        model_list=_ONE_BAD_DEPLOYMENT,
+        enable_health_check_routing=True,
+        allowed_fails_policy=AllowedFailsPolicy(**{"InternalServerErrorAllowedFails": 0, limit_for_that_error: 5}),
+    )
+    monkeypatch.setattr(proxy_server, "llm_router", router)
+
+    _write_health_state_to_router_cache(
+        [], [{"model": "openai/bad", "model_id": "bad", "error": "overloaded", "exception_status": saved_status}], {}
+    )
+
+    assert router.health().cooldowns.get_active_cooldowns(model_ids=["bad"], parent_otel_span=None) == []
