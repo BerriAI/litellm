@@ -8289,6 +8289,23 @@ def test_sync_connection_drop_after_custom_provider_finished_a_nonzero_choice_en
     assert "stop" in _finish_reason_by_choice(received).values()
 
 
+def test_sync_connection_drop_after_custom_provider_finished_both_choices_ends_stream_normally(
+    logging_obj: Logging, monkeypatch: pytest.MonkeyPatch
+):
+    monkeypatch.setattr(litellm, "_custom_providers", ["my-custom-llm"])
+
+    received: Final = list(
+        _dropped_stream(
+            logging_obj,
+            _TWO_CHOICES_BOTH_FINISHED,
+            httpx.ReadError("connection dropped"),
+            custom_llm_provider="my-custom-llm",
+        )
+    )
+
+    assert _content_by_choice(received) == {0: "Hello", 1: "World"}
+
+
 def test_sync_connection_drop_with_an_unfinished_custom_provider_choice_raises(
     logging_obj: Logging, monkeypatch: pytest.MonkeyPatch
 ):

@@ -2223,10 +2223,10 @@ class CustomStreamWrapper:
                 and chunk.choices[0].delta is not None
                 and (chunk.choices[0].delta.content or chunk.choices[0].delta.tool_calls)
             )
+            self._record_finishes(chunk)
             if self.received_finish_reason is not None:
                 if not _has_content:
                     raise StopIteration
-            self._record_finishes(chunk)
             if chunk.choices and chunk.choices[0].finish_reason:
                 self.received_finish_reason = chunk.choices[0].finish_reason
                 if not _has_content:
