@@ -24,6 +24,7 @@ from typing import Final
 from unittest.mock import patch
 
 import httpx
+import openai
 import pytest
 import respx
 
@@ -52,6 +53,7 @@ from litellm.responses.utils import ResponsesAPIRequestUtils
 from litellm.router_api import RoutingContext
 from litellm.router_utils.cooldown_handlers import _should_cooldown_deployment
 from litellm.types.caching import CachingSupportedCallTypes, LiteLLMCacheType
+from litellm.types.llms.openai import NOT_GIVEN as LITELLM_NOT_GIVEN
 from litellm.types.llms.openai import ResponsesAPIOptionalRequestParams, ResponsesAPIResponse
 from litellm.types.router import RetryPolicy
 from litellm.types.utils import ADDRESSED_RESPONSE_ID_FIELD, ChatCompletionDeltaToolCall, ModelResponseStream
@@ -235,6 +237,39 @@ async def test_bridged_turn_refuses_a_malformed_field_before_calling_the_provide
         code,
     )
     assert upstream.call_count == 0
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("asynchronous", [False, True], ids=["sync", "async"])
+@pytest.mark.parametrize("field", ["instructions", "truncation", "text"])
+@pytest.mark.parametrize(
+    "not_given", [openai.Omit(), openai.NOT_GIVEN, LITELLM_NOT_GIVEN], ids=["omit", "openai-not-given", "litellm-not-given"]
+)
+async def test_bridged_turn_answers_when_a_checked_field_is_an_sdk_not_given_marker(
+    respx_mock: respx.MockRouter,
+    monkeypatch: pytest.MonkeyPatch,
+    asynchronous: bool,
+    field: str,
+    not_given: object,
+) -> None:
+    api_base: Final = "http://provider.example/v1"
+    upstream: Final = _bridged_chat_reply(respx_mock, monkeypatch, api_base)
+    request: Final = {
+        "model": "openai/chat_completions/chat-model",
+        "api_base": api_base,
+        "api_key": "test-key",
+        "input": "Reply with exactly the word BANANA.",
+        field: not_given,
+    }
+
+    result: Final = await litellm.aresponses(**request) if asynchronous else litellm.responses(**request)
+
+    sent: Final = json.loads(upstream.calls.last.request.content)
+    assert upstream.call_count == 1
+    assert [message["role"] for message in sent["messages"]] == ["user"]
+    assert "response_format" not in sent
+    assert result.output[0].content[0].text == "BANANA"
+    assert result.model_dump(exclude_none=True).get(field) in (None, {})
 
 
 @pytest.mark.parametrize(("field", "value", "code"), _MALFORMED_BRIDGE_FIELDS)
