@@ -29,6 +29,7 @@ from litellm.caching.redis_cache import log_redis_failure
 from litellm.constants import (
     CLIENT_OUTPUT_CEILING_METADATA_KEY,
     CONSUMED_REQUEST_TAGS_METADATA_KEY,
+    DEFAULT_AUTO_ROUTER_INPUT_TRUNCATION,
     DEFAULT_AUTO_ROUTER_MAX_INPUT_CHARS,
     OUTPUT_TOKEN_CEILING_PARAMS,
     SESSION_DEPLOYMENT_AFFINITY_CONVERSATION_METADATA_KEY,
@@ -481,6 +482,7 @@ class PreRoutingStrategies:
                 "auto_router_embedding_model is required for auto-router deployments. Please set it in the litellm_params"
             )
         max_input_chars: Final = params.auto_router_max_input_chars
+        input_truncation: Final = params.auto_router_input_truncation
         router: Final = AutoRouter(
             model_name=deployment.model_name,
             auto_router_config_path=params.auto_router_config_path,
@@ -489,6 +491,9 @@ class PreRoutingStrategies:
             embedding_model=params.auto_router_embedding_model,
             ctx=self._ctx,  # pyright: ignore[reportArgumentType]  # the core's RoutingContext
             max_input_chars=max_input_chars if max_input_chars is not None else DEFAULT_AUTO_ROUTER_MAX_INPUT_CHARS,
+            input_truncation=(
+                input_truncation if input_truncation is not None else DEFAULT_AUTO_ROUTER_INPUT_TRUNCATION
+            ),
         )
         self._register(self.auto, deployment, router, "Auto-router", replace_existing=replace_existing)
 

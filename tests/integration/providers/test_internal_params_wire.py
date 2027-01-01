@@ -372,6 +372,7 @@ WALK_SEEDS: Final[Mapping[str, object]] = MappingProxyType(
         "auto_router_default_model": "wire-default",
         "auto_router_embedding_model": "wire-embedding",
         "auto_router_max_input_chars": 64,
+        "auto_router_input_truncation": "tail",
         "auto_router_routing_compression": "wire",
         "auto_router_model_compression": "wire",
         "complexity_router_config": {"wire": 1},
