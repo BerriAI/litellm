@@ -21,6 +21,7 @@ from litellm.litellm_core_utils.core_helpers import (
     keyword_arguments,
 )
 from litellm.litellm_core_utils.url_utils import encode_url_path_segment, join_api_base
+from litellm.llms.base_llm.chat.transformation import BaseLLMException
 from litellm.llms.base_llm.vector_store.transformation import BaseVectorStoreConfig, SearchAgain
 from litellm.llms.bedrock.base_aws_llm import BaseAWSLLM
 from litellm.llms.bedrock.common_utils import BedrockError
@@ -280,9 +281,13 @@ def _flattened(disjuncts: Sequence[object]) -> Iterator[object]:
         yield from _members(disjunct, "orAll") or (disjunct,)
 
 
-def _without_modalities(sent_filter: object, modalities: frozenset[str]) -> Mapping[str, object] | None:
+def _exclusion(modalities: frozenset[str]) -> Mapping[str, object]:
     # bounded-ok: a Bedrock metadata filter, not SQL, listing at most the three non-text modalities
-    exclusion: Final[Mapping[str, object]] = {"notIn": {"key": _MODALITY_KEY, "value": sorted(modalities)}}
+    return {"notIn": {"key": _MODALITY_KEY, "value": sorted(modalities)}}
+
+
+def _without_modalities(sent_filter: object, modalities: frozenset[str]) -> Mapping[str, object] | None:
+    exclusion: Final = _exclusion(modalities)
     if sent_filter is None:
         return exclusion
     if not _bedrock_accepts(sent_filter):
@@ -313,10 +318,29 @@ class _QueryImageParams(TypedDict, total=False):
     query_image: ReadOnly[VectorStoreSearchQueryImage | None]
 
 
+class _CallerFilterOnlyParams(VectorStoreSearchOptionalRequestParams, total=False):
+    caller_filter_only: ReadOnly[bool]
+
+
+def _excludes_a_modality(aws_filter: object) -> bool:
+    excluded: Final = as_str_mapping((as_str_mapping(aws_filter) or {}).get("notIn")) or {}
+    return excluded.get("key") == _MODALITY_KEY or any(
+        _excludes_a_modality(member) for member in _logical_members(aws_filter) or ()
+    )
+
+
+def _sent_remembered_exclusion(rejection: httpx.Response) -> bool:
+    sent_body: Final = _sent_body(rejection)
+    if sent_body is None or _store(rejection.request.url) not in _FILLED_STORES:
+        return False
+    sent_filter: Final = _vector_search_configuration(sent_body.get("retrievalConfiguration", {})).get("filter")
+    return _excludes_a_modality(sent_filter)
+
+
 def _first_call_filter(url: str, params: _QueryImageParams, retrieval_config: object) -> Mapping[str, object] | None:
     modalities: Final = _FILLED_STORES.get(_store(url))
     search: Final = _vector_search_configuration(retrieval_config)
-    if modalities is None or "rerankingConfiguration" in search:
+    if modalities is None or "rerankingConfiguration" in search or "caller_filter_only" in params:
         return None
     if "query_image" in params and params["query_image"] is not None:
         return None
@@ -716,6 +740,16 @@ class BedrockVectorStoreConfig(BaseVectorStoreConfig, BaseAWSLLM):
                 status_code=response.status_code,
                 headers=response.headers,
             )
+
+    def recover_rejected_search(
+        self,
+        rejection: httpx.Response,
+        vector_store_search_optional_params: VectorStoreSearchOptionalRequestParams,
+        litellm_params: Mapping[str, object],
+    ) -> VectorStoreSearchOptionalRequestParams | BaseLLMException | None:
+        if rejection.status_code != 400 or not _sent_remembered_exclusion(rejection):
+            return None
+        return _CallerFilterOnlyParams(**vector_store_search_optional_params, caller_filter_only=True)
 
     def search_again(
         self,
