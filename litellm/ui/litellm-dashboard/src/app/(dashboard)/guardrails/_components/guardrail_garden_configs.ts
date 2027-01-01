@@ -393,6 +393,12 @@ export const GUARDRAIL_PRESETS: Record<string, GuardrailPreset> = {
     mode: ["pre_call", "post_call"],
     defaultOn: false,
   },
+  mint_security: {
+    provider: "Mint-security",
+    guardrailNameSuggestion: "Mint Security",
+    mode: ["pre_call", "post_call"],
+    defaultOn: false,
+  },
   collieai: {
     provider: "Collieai",
     guardrailNameSuggestion: "CollieAi",
