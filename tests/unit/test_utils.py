@@ -29,6 +29,7 @@ from unittest import mock
 from unittest.mock import AsyncMock, MagicMock, Mock, patch
 
 import httpx
+import pydantic
 import pytest
 import respx
 from jsonschema import Draft7Validator, validate
@@ -4267,6 +4268,230 @@ def test_completion_keeps_vector_store_routing_keys_out_of_provider_requests(
     assert request_body["model"] == model
     assert "vector_store_id" not in request_body
     assert "vector_store_ids" not in request_body
+
+
+@pytest.mark.parametrize(
+    ("model", "provider_kwargs"),
+    (
+        ("azure_ai/claude-opus-5-5", {"api_base": "https://foundry.test", "api_key": "test-key"}),
+        ("openai/gpt-6.1-terra", {"api_key": "test-key"}),
+        ("hosted_vllm/qwen", {"api_base": "https://vllm.test/v1"}),
+        ("anthropic/claude-sonnet-5-5", {"api_key": "test-key"}),
+        (
+            "bedrock/invoke/mistral.mistral-large-2402-v1:0",
+            {"aws_access_key_id": "test", "aws_secret_access_key": "test", "aws_region_name": "us-east-1"},
+        ),
+        ("gemini/gemini-3.5-flash", {"api_key": "test-key"}),
+    ),
+)
+@pytest.mark.parametrize("extra_body", ('{"top_k": 5}', "", ["top_k", 5], [{"top_k": 5}], 5, False))
+@pytest.mark.parametrize("stream", (False, True), ids=("whole", "streamed"))
+def test_a_non_object_extra_body_answers_400_naming_it_before_any_provider_call(
+    model: str, provider_kwargs: Mapping[str, str], extra_body: object, stream: bool, respx_mock: respx.MockRouter
+) -> None:
+    with pytest.raises(litellm.BadRequestError) as raised:
+        litellm.completion(
+            model=model,
+            messages=[{"role": "user", "content": "Say hi"}],
+            max_tokens=16,
+            stream=stream,
+            extra_body=extra_body,
+            **provider_kwargs,
+        )
+
+    assert raised.value.status_code == 400
+    assert f"Invalid type for 'extra_body': expected an object, got {type(extra_body).__name__}" in str(raised.value)
+    assert not respx_mock.calls
+
+
+class _EchoExtraBody(litellm.CustomLLM):
+    def completion(self, *args: object, **kwargs: object) -> litellm.ModelResponse:
+        optional_params: Final = kwargs.get("optional_params")
+        extra_body: Final = optional_params.get("extra_body") if isinstance(optional_params, Mapping) else None
+        return litellm.ModelResponse(choices=[{"message": {"role": "assistant", "content": repr(extra_body)}}])
+
+
+@pytest.mark.parametrize("extra_body", ('{"top_k": 5}', "", ["top_k", 5]))
+def test_a_custom_handler_still_receives_a_non_object_extra_body_as_sent(
+    extra_body: object, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(
+        litellm, "custom_provider_map", [{"provider": "echo-extra-body", "custom_handler": _EchoExtraBody()}]
+    )
+    response: Final = litellm.completion(
+        model="echo-extra-body/m", messages=[{"role": "user", "content": "Say hi"}], extra_body=extra_body
+    )
+
+    assert response.choices[0].message.content == repr(extra_body)
+
+
+_OPENAI_REPLY: Final = {
+    "id": "chatcmpl-dropped-extra-body",
+    "object": "chat.completion",
+    "created": 0,
+    "model": "gpt-6.1-terra",
+    "choices": [{"index": 0, "message": {"role": "assistant", "content": "ok"}, "finish_reason": "stop"}],
+    "usage": {"prompt_tokens": 1, "completion_tokens": 1, "total_tokens": 2},
+}
+_ANTHROPIC_REPLY: Final = {
+    "id": "msg-dropped-extra-body",
+    "type": "message",
+    "role": "assistant",
+    "model": "claude-sonnet-5-5",
+    "content": [{"type": "text", "text": "ok"}],
+    "stop_reason": "end_turn",
+    "stop_sequence": None,
+    "usage": {"input_tokens": 1, "output_tokens": 1},
+}
+_BEDROCK_MISTRAL_REPLY: Final = {"outputs": [{"text": "ok", "stop_reason": "stop"}]}
+_BEDROCK_MISTRAL_URL: Final = (
+    "https://bedrock-runtime.us-east-1.amazonaws.com/model/mistral.mistral-large-2402-v1:0/invoke"
+)
+_FAKE_AWS: Final = MappingProxyType(
+    {"aws_access_key_id": "test", "aws_secret_access_key": "test", "aws_region_name": "us-east-1"}
+)
+
+
+@pytest.mark.parametrize(
+    ("model", "url", "reply", "provider_kwargs"),
+    (
+        (
+            "openai/gpt-6.1-terra",
+            "https://api.openai.com/v1/chat/completions",
+            _OPENAI_REPLY,
+            MappingProxyType({"api_key": "test-key"}),
+        ),
+        ("bedrock/invoke/mistral.mistral-large-2402-v1:0", _BEDROCK_MISTRAL_URL, _BEDROCK_MISTRAL_REPLY, _FAKE_AWS),
+        (
+            "anthropic/claude-sonnet-5-5",
+            "https://api.anthropic.com/v1/messages",
+            _ANTHROPIC_REPLY,
+            MappingProxyType({"api_key": "test-key"}),
+        ),
+    ),
+    ids=("openai-compatible", "bedrock-invoke", "anthropic"),
+)
+@pytest.mark.parametrize(
+    "drop_setting",
+    ({"drop_params": True}, {"additional_drop_params": ["extra_body"]}),
+    ids=("drop_params", "additional_drop_params"),
+)
+def test_a_non_object_extra_body_is_dropped_when_the_caller_drops_it(
+    model: str,
+    url: str,
+    reply: Mapping[str, object],
+    provider_kwargs: Mapping[str, str],
+    drop_setting: Mapping[str, object],
+    respx_mock: respx.MockRouter,
+) -> None:
+    upstream: Final = respx_mock.post(url).respond(200, json=dict(reply))
+
+    response: Final = litellm.completion(
+        model=model,
+        messages=[{"role": "user", "content": "Say hi"}],
+        max_tokens=16,
+        extra_body='{"top_k": 5}',
+        **provider_kwargs,
+        **drop_setting,
+    )
+
+    sent: Final[Mapping[str, object]] = json.loads(upstream.calls.last.request.content)
+    assert response.choices[0].message.content == "ok"
+    assert "top_k" not in sent
+    assert "extra_body" not in sent
+
+
+@pytest.mark.parametrize("configured", ("", False))
+def test_a_deployment_configured_with_a_non_object_extra_body_answers_400_unless_it_drops_params(
+    configured: object, respx_mock: respx.MockRouter
+) -> None:
+    respx_mock.post("https://api.openai.com/v1/chat/completions").respond(200, json=dict(_OPENAI_REPLY))
+    params: Final = {"model": "openai/gpt-6.1-terra", "api_key": "test-key", "extra_body": configured}
+    router: Final = litellm.Router(
+        model_list=[
+            {"model_name": "strict", "litellm_params": params},
+            {"model_name": "lenient", "litellm_params": {**params, "drop_params": True}},
+        ]
+    )
+
+    with pytest.raises(litellm.BadRequestError, match="Invalid type for 'extra_body'"):
+        router.completion(model="strict", messages=[{"role": "user", "content": "Say hi"}])
+    lenient: Final = router.completion(model="lenient", messages=[{"role": "user", "content": "Say hi"}])
+
+    assert lenient.choices[0].message.content == "ok"
+
+
+class _TopK(pydantic.BaseModel):
+    model_config = pydantic.ConfigDict(frozen=True)
+    top_k: int = 5
+
+
+@pytest.mark.parametrize(
+    "object_like",
+    (
+        [["top_k", 5]],
+        (("top_k", 5),),
+        _TopK(),
+        MappingProxyType({"top_k": 5}),
+        {"top_k": 5}.items(),
+    ),
+    ids=("pair-list", "pair-tuple", "pydantic-model", "mapping-proxy", "dict-items"),
+)
+def test_an_object_like_extra_body_still_reaches_an_openai_compatible_provider_as_an_object(
+    object_like: object, respx_mock: respx.MockRouter
+) -> None:
+    upstream: Final = respx_mock.post("https://api.openai.com/v1/chat/completions").respond(200, json=dict(_OPENAI_REPLY))
+
+    litellm.completion(
+        model="openai/gpt-6.1-terra",
+        messages=[{"role": "user", "content": "Say hi"}],
+        api_key="test-key",
+        extra_body=object_like,
+    )
+
+    assert json.loads(upstream.calls.last.request.content)["top_k"] == 5
+
+
+_EMBEDDING_REPLY: Final = {
+    "object": "list",
+    "data": [{"object": "embedding", "index": 0, "embedding": [0.1, 0.2]}],
+    "model": "text-embedding-3-small",
+    "usage": {"prompt_tokens": 1, "total_tokens": 1},
+}
+
+
+def test_a_string_extra_body_on_an_openai_compatible_embedding_answers_400_before_any_provider_call(
+    respx_mock: respx.MockRouter,
+) -> None:
+    with pytest.raises(litellm.BadRequestError) as raised:
+        litellm.embedding(model="openai/text-embedding-3-small", input=["hi"], api_key="test-key", extra_body="x")
+
+    assert raised.value.status_code == 400
+    assert "Invalid type for 'extra_body': expected an object, got str" in str(raised.value)
+    assert not respx_mock.calls
+
+
+@pytest.mark.parametrize("empty", ("", False, 0))
+def test_an_empty_extra_body_on_an_openai_compatible_embedding_is_still_ignored(
+    empty: object, respx_mock: respx.MockRouter
+) -> None:
+    upstream: Final = respx_mock.post("https://api.openai.com/v1/embeddings").respond(200, json=_EMBEDDING_REPLY)
+
+    litellm.embedding(model="openai/text-embedding-3-small", input=["hi"], api_key="test-key", extra_body=empty)
+
+    assert set(json.loads(upstream.calls.last.request.content)) <= {"model", "input", "encoding_format"}
+
+
+def test_a_string_extra_body_on_an_openai_compatible_embedding_is_dropped_under_drop_params(
+    respx_mock: respx.MockRouter,
+) -> None:
+    upstream: Final = respx_mock.post("https://api.openai.com/v1/embeddings").respond(200, json=_EMBEDDING_REPLY)
+
+    litellm.embedding(
+        model="openai/text-embedding-3-small", input=["hi"], api_key="test-key", extra_body="x", drop_params=True
+    )
+
+    assert set(json.loads(upstream.calls.last.request.content)) <= {"model", "input", "encoding_format"}
 
 
 class TestExtraBodyCannotOverrideModel:
