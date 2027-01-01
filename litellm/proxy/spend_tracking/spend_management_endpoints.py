@@ -3366,6 +3366,8 @@ def _hydrate_spend_log_metadata(rows: Sequence[Mapping[str, object]]) -> None:
     is silently undefined, so failure rows looked like successes (#29674). Every
     ``query_raw`` reader of this column goes through here so a new one cannot
     reintroduce that.
+
+    Failure rows also get their error code, class, and message at the top level (#27735).
     """
     for row in rows:
         if not isinstance(row, dict):
@@ -3376,6 +3378,14 @@ def _hydrate_spend_log_metadata(rows: Sequence[Mapping[str, object]]) -> None:
                 row["metadata"] = json.loads(md)
             except (ValueError, TypeError):
                 row["metadata"] = {}
+        if row.get("status") == "failure":
+            row.update(_spend_log_error_fields(row.get("metadata")))
+
+
+def _spend_log_error_fields(metadata: object) -> Mapping[str, object]:
+    fields: Final = as_str_mapping(metadata) or {}
+    error_information: Final = as_str_mapping(fields.get("error_information")) or {}
+    return {field: error_information.get(field) for field in ("error_code", "error_class", "error_message")}
 
 
 def _cold_storage_object_key_from_metadata(
