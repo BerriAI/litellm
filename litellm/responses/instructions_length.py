@@ -1,14 +1,14 @@
 """A system prompt too long for the Responses `instructions` field goes in `input` instead."""
 
 from collections.abc import Mapping
-from typing import Final, Literal
+from typing import Final, Literal, TypeAlias
 
 from litellm.litellm_core_utils.core_helpers import as_object_list, as_str_mapping
 
 # OpenAI and Azure answer longer `instructions` with 400 string_above_max_length, counting code points (2026-11-19)
 RESPONSES_INSTRUCTIONS_MAX_LENGTH: Final = 1_048_576
 
-SystemInputRole = Literal["system", "developer"]
+SystemInputRole: TypeAlias = Literal["system", "developer"]
 
 
 def system_input_role_for(provider: str | None) -> SystemInputRole:
