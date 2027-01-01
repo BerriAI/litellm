@@ -61,6 +61,7 @@ attributes! {
     bedrock_converse_min_max_tokens: u64 as NumericCount,
     bedrock_converse_reasoning_signer: String,
     bedrock_converse_supports_sampling_params: bool,
+    bedrock_converse_supports_seed: bool,
     bedrock_converse_supports_strict_tools: bool,
     bedrock_invoke_takes_openai_chat_body: bool,
     /// Highest reasoning effort the Bedrock output_config accepts for this model.
@@ -81,6 +82,8 @@ attributes! {
     /// Whether Bedrock takes a ttl on prompt cache_control for this model. Without it, a 1h cache write price means it does.
     bedrock_supports_prompt_cache_ttl: bool,
     bedrock_supports_tool_call_streaming: bool,
+    /// When an unforced Converse JSON tool tells the model to call it: `always`, `beside_caller_tools` or `never`.
+    bedrock_uses_unforced_json_tool_ask: String,
     comment: String,
     /// Reasoning effort the provider applies when the request omits reasoning_effort. Gates whether a non-default temperature or the top_p/logprobs sampling params are accepted, which hold only when the effort resolves to 'none'.
     default_reasoning_effort: EffortLevel,
@@ -756,6 +759,8 @@ mod tests {
     #[case::bedrock_unsigned_reasoning_replay("bedrock_supports_converse_unsigned_reasoning_replay", json!(true), true)]
     #[case::bedrock_unsigned_reasoning_replay_not_a_flag("bedrock_supports_converse_unsigned_reasoning_replay", json!("yes"), false)]
     #[case::bedrock_unsigned_reasoning_replay_in_provider_config("bedrock_provider_config", json!({"supports_converse_unsigned_reasoning_replay": true}), true)]
+    #[case::unforced_json_tool_ask("bedrock_uses_unforced_json_tool_ask", json!("beside_caller_tools"), true)]
+    #[case::unforced_json_tool_ask_not_a_name("bedrock_uses_unforced_json_tool_ask", json!(false), false)]
     #[case::gemini_thinking_level("gemini_uses_thinking_level", json!(false), true)]
     #[case::gemini_thinking_level_not_a_flag("gemini_uses_thinking_level", json!("yes"), false)]
     #[case::gemini_media_resolution("gemini_supports_media_resolution", json!(false), true)]

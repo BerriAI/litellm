@@ -74,7 +74,7 @@ from openai.types.responses import ResponseFunctionWebSearch
 import litellm
 import litellm.exceptions as litellm_exceptions
 from litellm._internal_context import resent_on
-from litellm._logging import verbose_router_logger
+from litellm._logging import routed_request_correlation, verbose_router_logger
 from litellm.exceptions import MidStreamFallbackError, is_stream_ttft_expiry
 from litellm.files.types import FileContentStreamingResult
 from litellm.google_genai.streaming_iterator import AsyncGoogleGenAIGenerateContentStreamingIterator
@@ -1957,7 +1957,8 @@ def wrap_chat_stream(  # noqa: C901  # one function per Python wrapper it ports
                     # A fallback that answers without a stream yields None (an oddity kept as is).
                     yield None
             except Exception as fallback_error:  # noqa: BLE001  # as the Python wrapper: logged, then the stream's error raises
-                verbose_router_logger.error("Fallback also failed: %s", fallback_error)
+                with routed_request_correlation(attempt.request):
+                    verbose_router_logger.error("Fallback also failed: %s", fallback_error)
                 async for blocked_chunk in _ablocked_ending(e, fallback_response, fallback_error):
                     yield blocked_chunk
         finally:
@@ -2884,7 +2885,8 @@ async def _anthropic_fallback_attempt(
             for held_item in held:
                 yield held_item
     except Exception as fallback_error:  # noqa: BLE001  # as the Python wrapper: logged, then the stream's error raises
-        verbose_router_logger.error("Anthropic messages streaming fallback also failed: %s", fallback_error)
+        with routed_request_correlation(attempt.request):
+            verbose_router_logger.error("Anthropic messages streaming fallback also failed: %s", fallback_error)
         wrapper.await_fallback(holding)
         _raise_stream_failure(attempt, fallback_error, not content_seen, trigger_message)
 
@@ -3638,7 +3640,8 @@ async def _responses_fallback_attempt(
             fallback_yielded = True  # rebind-ok: rebound as the stream advances
             yield fallback_response
     except Exception as fallback_error:  # noqa: BLE001  # as the Python wrapper: logged, then the stream's error raises
-        verbose_router_logger.error("Responses streaming fallback also failed: %s", fallback_error)
+        with routed_request_correlation(attempt.request):
+            verbose_router_logger.error("Responses streaming fallback also failed: %s", fallback_error)
         if not fallback_yielded:
             for held_event in held:
                 yield held_event

@@ -1,0 +1,181 @@
+suite: keep referenced resource names as strings
+templates:
+  - gateway/deployment.yaml
+  - gateway/configmap.yaml
+  - backend/deployment.yaml
+  - ui/deployment.yaml
+  - migrations-job.yaml
+  - serviceaccount.yaml
+  - secret-masterkey.yaml
+  - liteadmin.yaml
+  - ingress.yaml
+values:
+  - ./values/required.yaml
+tests:
+  - it: creates ServiceAccounts whose boolean looking names are strings
+    set:
+      serviceAccounts:
+        gateway: {create: true, name: "true"}
+        backend: {create: true, name: "true"}
+        ui: {create: true, name: "true"}
+    template: serviceaccount.yaml
+    asserts:
+      - equal:
+          path: metadata.name
+          value: "true"
+
+  - it: references boolean looking ServiceAccount names as strings
+    set:
+      serviceAccounts:
+        gateway: {name: "true"}
+        backend: {name: "true"}
+        ui: {name: "true"}
+      migrationJob.serviceAccountName: "true"
+    templates:
+      - gateway/deployment.yaml
+      - backend/deployment.yaml
+      - ui/deployment.yaml
+      - migrations-job.yaml
+    asserts:
+      - equal:
+          path: spec.template.spec.serviceAccountName
+          value: "true"
+
+  - it: keeps numeric looking Secret names and keys as strings in the gateway env
+    set:
+      masterKey: {secretName: "0012", secretKey: "0013"}
+      database.writer.passwordSecret: {name: "0012", usernameKey: "0013", passwordKey: "0014"}
+      database.reader:
+        host: replica.example.com
+        dbname: litellm
+        passwordSecret: {name: "0012", usernameKey: "0013", passwordKey: "0014"}
+      redis.host: redis.example.com
+      redis.passwordSecret: {name: "0012", passwordKey: "0014"}
+      billingMetrics: {enabled: true, secretName: "0012"}
+      gateway.envConfigMaps: ["0012"]
+      gateway.envSecrets: ["0012"]
+    template: gateway/deployment.yaml
+    asserts:
+      - equal:
+          path: spec.template.spec.containers[0].env[?(@.name == "LITELLM_MASTER_KEY")].valueFrom.secretKeyRef
+          value: {name: "0012", key: "0013"}
+      - equal:
+          path: spec.template.spec.containers[0].env[?(@.name == "DATABASE_USER")].valueFrom.secretKeyRef
+          value: {name: "0012", key: "0013"}
+      - equal:
+          path: spec.template.spec.containers[0].env[?(@.name == "DATABASE_USERNAME")].valueFrom.secretKeyRef
+          value: {name: "0012", key: "0013"}
+      - equal:
+          path: spec.template.spec.containers[0].env[?(@.name == "DATABASE_PASSWORD")].valueFrom.secretKeyRef
+          value: {name: "0012", key: "0014"}
+      - equal:
+          path: spec.template.spec.containers[0].env[?(@.name == "DATABASE_USER_READ_REPLICA")].valueFrom.secretKeyRef
+          value: {name: "0012", key: "0013"}
+      - equal:
+          path: spec.template.spec.containers[0].env[?(@.name == "DATABASE_PASSWORD_READ_REPLICA")].valueFrom.secretKeyRef
+          value: {name: "0012", key: "0014"}
+      - equal:
+          path: spec.template.spec.containers[0].env[?(@.name == "REDIS_PASSWORD")].valueFrom.secretKeyRef
+          value: {name: "0012", key: "0014"}
+      - equal:
+          path: spec.template.spec.containers[0].env[?(@.name == "LITELLM_BILLING_METRICS_CLIENT_ID")].valueFrom.secretKeyRef.name
+          value: "0012"
+      - equal:
+          path: spec.template.spec.containers[0].env[?(@.name == "LITELLM_BILLING_METRICS_CLIENT_SECRET")].valueFrom.secretKeyRef.name
+          value: "0012"
+      - contains:
+          path: spec.template.spec.containers[0].envFrom
+          content: {configMapRef: {name: "0012"}}
+      - contains:
+          path: spec.template.spec.containers[0].envFrom
+          content: {secretRef: {name: "0012"}}
+
+  - it: stores the generated master key under the same numeric looking key the workloads read
+    set:
+      masterKey: {generate: true, secretName: "", secretKey: "0012"}
+    asserts:
+      - matchRegex:
+          path: data["0012"]
+          pattern: ^c2st
+        template: secret-masterkey.yaml
+      - equal:
+          path: spec.template.spec.containers[0].env[?(@.name == "LITELLM_MASTER_KEY")].valueFrom.secretKeyRef.key
+          value: "0012"
+        template: gateway/deployment.yaml
+
+  - it: keeps a boolean looking LiteAdmin Secret name as a string
+    set:
+      liteadmin: {enabled: true, existingSecret: "true", gatewayUrl: "http://gateway:4000", model: gpt-4o-mini}
+    asserts:
+      - equal:
+          path: spec.template.spec.containers[0].envFrom[0].secretRef.name
+          value: "true"
+        template: liteadmin.yaml
+        documentIndex: 0
+      - equal:
+          path: spec.template.spec.containers[0].env[?(@.valueFrom.secretKeyRef.key == "ADMIN_AGENT_SERVICE_TOKEN")].valueFrom.secretKeyRef.name
+          value: "true"
+        template: backend/deployment.yaml
+
+  - it: keeps a boolean looking Lens Service name as a string in the Ingress backend
+    set:
+      ingress.enabled: true
+      lens: {enabled: true, url: "http://lens:4318", publicUrl: "https://lens.example.com", service: {name: "true"}, gatewaySecret: {name: g}, serviceTokenSecret: {name: s}}
+    template: ingress.yaml
+    asserts:
+      - equal:
+          path: spec.rules[0].http.paths[?(@.path == "/lens-ingest")].backend.service.name
+          value: "true"
+
+  - it: keeps a boolean looking Lens Service name as a string on the gateway component host
+    set:
+      ingress.enabled: true
+      ingress.componentHosts: {ui: ui.example.com, backend: backend.example.com, gateway: gateway.example.com}
+      backend.gatewayUrl: https://gateway.example.com
+      ui.publicUrl: https://ui.example.com
+      ui.backendUrl: https://backend.example.com
+      lens: {enabled: true, url: "http://lens:4318", publicUrl: "https://lens.example.com", service: {name: "true"}, gatewaySecret: {name: g}, serviceTokenSecret: {name: s}}
+    template: ingress.yaml
+    asserts:
+      - equal:
+          path: spec.rules[?(@.host == "gateway.example.com")].http.paths[?(@.path == "/lens-ingest")].backend.service.name
+          value: "true"
+
+  - it: keeps the read replica username Secret a string under IAM auth
+    set:
+      database.writer.useIAMAuth: true
+      database.reader:
+        host: replica.example.com
+        dbname: litellm
+        useIAMAuth: true
+        passwordSecret: {name: "0012", usernameKey: "0013"}
+    template: gateway/deployment.yaml
+    asserts:
+      - equal:
+          path: spec.template.spec.containers[0].env[?(@.name == "DATABASE_USER_READ_REPLICA")].valueFrom.secretKeyRef
+          value: {name: "0012", key: "0013"}
+
+  - it: still accepts a Secret name that was quoted by hand or ends in a newline
+    set:
+      masterKey.secretName: "\"0012\""
+      gateway.envSecrets: ["existing-secret\n"]
+    template: gateway/deployment.yaml
+    asserts:
+      - equal:
+          path: spec.template.spec.containers[0].env[?(@.name == "LITELLM_MASTER_KEY")].valueFrom.secretKeyRef.name
+          value: "0012"
+      - contains:
+          path: spec.template.spec.containers[0].envFrom
+          content: {secretRef: {name: existing-secret}}
+
+  - it: stores the generated master key under a key YAML would read as infinity
+    set:
+      masterKey: {generate: true, secretName: "", secretKey: ".inf"}
+    asserts:
+      - exists:
+          path: data[".inf"]
+        template: secret-masterkey.yaml
+      - equal:
+          path: spec.template.spec.containers[0].env[?(@.name == "LITELLM_MASTER_KEY")].valueFrom.secretKeyRef.key
+          value: ".inf"
+        template: gateway/deployment.yaml

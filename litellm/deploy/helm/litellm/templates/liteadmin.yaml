@@ -12,12 +12,12 @@ spec:
   selector:
     matchLabels:
       app.kubernetes.io/name: {{ $name }}
-      app.kubernetes.io/instance: {{ .Release.Name }}
+      app.kubernetes.io/instance: {{ include "litellm.stringScalar" .Release.Name }}
   template:
     metadata:
       labels:
         app.kubernetes.io/name: {{ $name }}
-        app.kubernetes.io/instance: {{ .Release.Name }}
+        app.kubernetes.io/instance: {{ include "litellm.stringScalar" .Release.Name }}
     spec:
       automountServiceAccountToken: false
       terminationGracePeriodSeconds: 75
@@ -42,7 +42,7 @@ spec:
               drop: [ALL]
           envFrom:
             - secretRef:
-                name: {{ $secret }}
+                name: {{ include "litellm.stringScalar" $secret }}
           env:
             - name: CONNECTION_AUTH_MODE
               value: native
@@ -92,7 +92,7 @@ spec:
   type: ClusterIP
   selector:
     app.kubernetes.io/name: {{ $name }}
-    app.kubernetes.io/instance: {{ .Release.Name }}
+    app.kubernetes.io/instance: {{ include "litellm.stringScalar" .Release.Name }}
   ports:
     - port: 10000
       targetPort: health

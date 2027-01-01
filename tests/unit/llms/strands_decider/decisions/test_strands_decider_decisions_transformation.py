@@ -254,3 +254,47 @@ def test_runtime_reply_that_is_not_an_error_envelope_keeps_the_unexpected_respon
 
     assert raised.value.status_code == 500
     assert raised.value.message.startswith("Decisions provider 'strands_decider' returned an unexpected response")
+
+
+_FAILED_CONTAINER: Final = "Received error (500) from runtime. Please check your CloudWatch logs for more information."
+
+
+def _status_error(api_base: str, status: int, content: bytes) -> httpx.HTTPStatusError:
+    request: Final = httpx.Request("POST", StrandsDeciderDecisionsConfig().get_complete_url(api_base=api_base, model="m"))
+    return httpx.HTTPStatusError("failed", request=request, response=httpx.Response(status, content=content))
+
+
+def test_a_failed_container_reply_names_the_stop_url_of_the_same_runtime() -> None:
+    error: Final = _status_error(_ARN, 424, json.dumps({"message": _FAILED_CONTAINER}).encode())
+
+    assert StrandsDeciderDecisionsConfig().broken_session_stop_url(error, _ARN) == (
+        "https://bedrock-agentcore.us-west-2.amazonaws.com/runtimes/"
+        "arn%3Aaws%3Abedrock-agentcore%3Aus-west-2%3A123456789012%3Aruntime%2Fqa_decider-AbC123xyz0/stopruntimesession"
+    )
+
+
+@pytest.mark.parametrize(
+    ("status", "content"),
+    [
+        (424, json.dumps({"message": "Received error (400) from runtime."}).encode()),
+        (424, json.dumps({"message": "dependency failed"}).encode()),
+        (424, b"not json"),
+        (424, json.dumps({"detail": _FAILED_CONTAINER}).encode()),
+        (500, json.dumps({"message": _FAILED_CONTAINER}).encode()),
+        (409, json.dumps({"message": "Session operation in progress, please retry"}).encode()),
+        (403, json.dumps({"message": "not authorized"}).encode()),
+    ],
+)
+def test_other_runtime_failures_leave_the_session_running(status: int, content: bytes) -> None:
+    assert StrandsDeciderDecisionsConfig().broken_session_stop_url(_status_error(_ARN, status, content), _ARN) is None
+
+
+def test_a_plain_api_base_never_stops_a_session() -> None:
+    api_base: Final = "https://decider.example.com"
+    error: Final = _status_error(api_base, 424, json.dumps({"message": _FAILED_CONTAINER}).encode())
+
+    assert StrandsDeciderDecisionsConfig().broken_session_stop_url(error, api_base) is None
+
+
+def test_a_connection_failure_never_stops_a_session() -> None:
+    assert StrandsDeciderDecisionsConfig().broken_session_stop_url(httpx.ConnectError("refused"), _ARN) is None

@@ -1361,6 +1361,56 @@ async def _check_opaque_team_member_budget(
     check_opaque_inference_controls(default_budget.model_copy(update={"max_budget": effective_budget}).model_dump())
 
 
+async def team_and_key_allow_model(
+    model: str,
+    team_object: LiteLLM_TeamTable | None,
+    valid_token: UserAPIKeyAuth,
+    llm_router: Router | None,
+    request: Request,
+) -> bool:
+    """Whether the key's team, when it has one, and the key itself are both allowed `model`."""
+    return (
+        team_object is None or await _team_allows_model(model, team_object, valid_token, llm_router)
+    ) and await _key_allows_model(model, valid_token, llm_router, request)
+
+
+async def _team_allows_model(
+    model: str, team_object: LiteLLM_TeamTable, valid_token: UserAPIKeyAuth, llm_router: Router | None
+) -> bool:
+    key_model_aliases: Final = key_model_aliases_for_auth_check(valid_token)
+    try:
+        await can_team_access_model(
+            model=model,
+            team_object=team_object,
+            llm_router=llm_router,
+            team_model_aliases=valid_token.team_model_aliases,
+            key_model_aliases=key_model_aliases,
+        )
+    except ProxyException as team_denial:
+        return team_denial.type == ProxyErrorTypes.team_model_access_denied and await key_access_group_grants_model(
+            model=model,
+            valid_token=valid_token,
+            team_object=team_object,
+            llm_router=llm_router,
+            key_model_aliases=key_model_aliases,
+        )
+    return True
+
+
+async def _key_allows_model(
+    model: str, valid_token: UserAPIKeyAuth, llm_router: Router | None, request: Request
+) -> bool:
+    if _key_inherits_team_models(valid_token):
+        return True
+    try:
+        await can_key_call_model(
+            model=model, llm_model_list=None, valid_token=valid_token, llm_router=llm_router, request=request
+        )
+    except ProxyException:
+        return False
+    return True
+
+
 async def common_checks(
     request_body: dict[str, object],
     team_object: LiteLLM_TeamTable | None,
