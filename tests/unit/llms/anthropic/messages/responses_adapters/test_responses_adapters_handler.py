@@ -1379,11 +1379,11 @@ def _tool_call_sse_body() -> bytes:
     )
 
 
-def _classifier_router() -> Router:
+def _classifier_router(model_name: str = "classifier") -> Router:
     return Router(
         model_list=[
             {
-                "model_name": "classifier",
+                "model_name": model_name,
                 "litellm_params": {
                     "model": "openai/classifier",
                     "api_key": "sk-classifier-test",
@@ -1402,6 +1402,7 @@ async def _bridge_response(
     *,
     stream: bool,
     settings: Mapping[str, object],
+    model_group: str | None = None,
     **extra: object,
 ) -> object:
     monkeypatch.setenv("OPENAI_API_KEY", "sk-safeguards-test")
@@ -1420,8 +1421,8 @@ async def _bridge_response(
             tools=[dict(BASH_TOOL)],
             stream=stream,
             custom_llm_provider="openai",
-            litellm_router=_classifier_router(),
-            litellm_metadata={"user_api_key": "hashed-key"},
+            litellm_router=_classifier_router(model_group or "classifier"),
+            litellm_metadata={"user_api_key": "hashed-key", **({} if model_group is None else {"model_group": model_group})},
             **extra,
         )
         if not stream:
@@ -1477,15 +1478,27 @@ async def test_streamed_bridge_response_carries_the_verdict_in_the_final_message
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("stream", [False, True])
+async def test_bridge_response_without_the_setting_has_its_routed_model_group_review_the_tool_use(
+    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch, stream: bool
+):
+    response: Final = await _bridge_response(
+        respx_mock, monkeypatch, stream=stream, settings={}, model_group="gpt-coder", safeguards=SAFEGUARDS
+    )
+    results: Final = _final_delta(response)["safeguard_results"] if stream else response["safeguard_results"]
+    assert _tool_uses(results) == FLAGGED_CURL
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stream", [False, True])
 @pytest.mark.parametrize(
     "settings, extra",
     [
         ({}, {"safeguards": SAFEGUARDS}),
         ({"safeguards_classifier_model": "classifier"}, {}),
     ],
-    ids=["no-classifier-setting", "no-safeguards-in-request"],
+    ids=["no-classifier-setting-or-model-group", "no-safeguards-in-request"],
 )
-async def test_bridge_response_gets_no_results_without_both_the_setting_and_the_request(
+async def test_bridge_response_gets_no_results_without_both_a_classifier_and_the_request(
     respx_mock: respx.MockRouter,
     monkeypatch: pytest.MonkeyPatch,
     stream: bool,

@@ -391,14 +391,16 @@ def native_messages_config(
     )
 
 
-async def _proxy_classifies(model: str, safeguards: object, native_config: BaseAnthropicMessagesConfig | None) -> bool:
-    if not proxy_serves_safeguards(safeguards):
+async def _proxy_classifies(
+    model: str, safeguards: object, litellm_metadata: object, native_config: BaseAnthropicMessagesConfig | None
+) -> bool:
+    if not proxy_serves_safeguards(safeguards, litellm_metadata):
         return False
     if native_config is None:
         return True
     if native_config.should_filter_anthropic_beta_headers():
         await aload_beta_headers_config()
-    return not native_config.supports_safeguards() or native_route_classifies(model, safeguards)
+    return not native_config.supports_safeguards() or native_route_classifies(model, safeguards, litellm_metadata)
 
 
 async def proxy_classifies_tool_uses(model: str, custom_llm_provider: str | None, kwargs: Mapping[str, object]) -> bool:
@@ -407,6 +409,7 @@ async def proxy_classifies_tool_uses(model: str, custom_llm_provider: str | None
     return await _proxy_classifies(
         model,
         kwargs.get("safeguards"),
+        kwargs.get("litellm_metadata"),
         native_messages_config(
             model, custom_llm_provider, kwargs.get("model_info"), api_base if isinstance(api_base, str) else None
         ),
@@ -1126,7 +1129,13 @@ def anthropic_messages_handler(
         return native_response
     return _with_native_safeguard_results(
         native_response,
-        partial(_proxy_classifies, model, safeguard_kwargs.get("safeguards"), anthropic_messages_provider_config),
+        partial(
+            _proxy_classifies,
+            model,
+            safeguard_kwargs.get("safeguards"),
+            safeguard_kwargs.get("litellm_metadata"),
+            anthropic_messages_provider_config,
+        ),
         partial(_native_safeguards_evaluator, safeguard_kwargs, messages),
     )
 

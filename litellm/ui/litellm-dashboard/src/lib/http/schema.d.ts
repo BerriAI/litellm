@@ -35594,9 +35594,9 @@ export interface components {
             return_wildcard_routes?: boolean | null;
             /**
              * Safeguards Classifier Model
-             * @description Model from your model list that reviews each tool call for Claude Code's auto mode when the model behind /v1/messages cannot. Takes a chat model, or a decision model such as Jev. A self-hosted decision model behind a provider that also serves chat needs model_info.mode set to decisions. Unset means no review.
+             * @description Model from your model list that reviews each tool call for Claude Code's auto mode when the model behind /v1/messages cannot. Takes a chat model, or a decision model such as Jev. A self-hosted decision model behind a provider that also serves chat needs model_info.mode set to decisions. Unset means the model the request was routed to reviews its own tool calls, and false turns the review off so Claude Code runs its own classifier.
              */
-            safeguards_classifier_model?: string | null;
+            safeguards_classifier_model?: string | false | null;
             /**
              * Safeguards Classifier Threshold
              * @description Probability, above 0 and up to 1, from which a decision model set as safeguards_classifier_model flags a tool call. Lower catches more and raises more false alarms. Chat models ignore it. Unset means 0.7.

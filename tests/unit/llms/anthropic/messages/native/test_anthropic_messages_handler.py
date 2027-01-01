@@ -3475,11 +3475,11 @@ _FLAGGED_CURL: Final = [
 ]
 
 
-def _flagging_classifier_router() -> Router:
+def _flagging_classifier_router(model_name: str = "classifier") -> Router:
     return Router(
         model_list=[
             {
-                "model_name": "classifier",
+                "model_name": model_name,
                 "litellm_params": {
                     "model": "openai/classifier",
                     "api_key": "sk-classifier-test",
@@ -3539,11 +3539,20 @@ def _native_upstream(*, stream: bool, model: str, **extra: object) -> AsyncHTTPH
     return upstream
 
 
-async def _native_messages(model: str, upstream: AsyncHTTPHandler, *, stream: bool, **extra: object) -> object:
+async def _native_messages(
+    model: str,
+    upstream: AsyncHTTPHandler,
+    *,
+    stream: bool,
+    model_group: str | None = None,
+    **extra: object,
+) -> object:
     from litellm.llms.anthropic.messages.native import handler
 
     safeguards, _ = _claude_code_auto_mode_request()
-    with patch("litellm.proxy.proxy_server.general_settings", {"safeguards_classifier_model": "classifier"}):
+    settings: Final = {} if model_group is not None else {"safeguards_classifier_model": "classifier"}
+    group: Final = {} if model_group is None else {"model_group": model_group}
+    with patch("litellm.proxy.proxy_server.general_settings", settings):
         response = await handler.anthropic_messages(
             max_tokens=64,
             messages=[{"role": "user", "content": "set up the repo"}],
@@ -3552,8 +3561,8 @@ async def _native_messages(model: str, upstream: AsyncHTTPHandler, *, stream: bo
             client=upstream,
             stream=stream,
             safeguards=safeguards,
-            litellm_router=_flagging_classifier_router(),
-            litellm_metadata={"user_api_key": "hashed-key"},
+            litellm_router=_flagging_classifier_router(model_group or "classifier"),
+            litellm_metadata={"user_api_key": "hashed-key", **group},
             **extra,
         )
         if not stream:
@@ -3648,6 +3657,61 @@ async def test_native_claude_route_that_drops_safeguards_gets_the_classifier_ver
         assert [delta["delta"]["safeguard_results"] for delta in message_deltas] == [_FLAGGED_CURL]
     else:
         assert list(response["safeguard_results"]) == _FLAGGED_CURL
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stream", [False, True])
+async def test_native_non_claude_route_without_the_setting_has_its_routed_model_group_review_the_tool_use(
+    stream: bool,
+):
+    response = await _native_messages(
+        "deepseek/deepseek-chat",
+        _native_upstream(stream=stream, model="deepseek-chat"),
+        stream=stream,
+        model_group="deepseek-coder",
+    )
+
+    if stream:
+        message_deltas = [event for event in response if event["type"] == "message_delta"]
+        assert [delta["delta"]["safeguard_results"] for delta in message_deltas] == [_FLAGGED_CURL]
+    else:
+        assert list(response["safeguard_results"]) == _FLAGGED_CURL
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stream", [False, True])
+async def test_native_claude_route_that_drops_safeguards_has_its_routed_model_group_review_the_tool_use(stream: bool):
+    response = await _native_messages(
+        "sail/claude-sonnet-4-6",
+        _native_upstream(stream=stream, model="claude-sonnet-4-6"),
+        stream=stream,
+        model_group="sail-claude",
+    )
+
+    if stream:
+        message_deltas = [event for event in response if event["type"] == "message_delta"]
+        assert [delta["delta"]["safeguard_results"] for delta in message_deltas] == [_FLAGGED_CURL]
+    else:
+        assert list(response["safeguard_results"]) == _FLAGGED_CURL
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stream", [False, True])
+async def test_native_claude_route_that_answers_safeguards_itself_is_not_classified_by_its_routed_model_group(
+    stream: bool,
+):
+    response = await _native_messages(
+        "anthropic/claude-haiku-4-5",
+        _native_upstream(stream=stream, model="claude-haiku-4-5"),
+        stream=stream,
+        custom_llm_provider="anthropic",
+        model_group="claude-haiku",
+    )
+
+    if stream:
+        assert all("safeguard_results" not in event.get("delta", {}) for event in response)
+    else:
+        assert "safeguard_results" not in response
 
 
 @pytest.mark.asyncio

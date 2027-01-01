@@ -59,8 +59,7 @@ from litellm.llms.anthropic.messages.convertible_blocks import reject_malformed_
 from litellm.llms.anthropic.messages.safeguards import (
     SafeguardsEvaluator,
     build_safeguards_evaluator,
-    read_classifier_model_setting,
-    requested_dangerous_tool_use,
+    proxy_serves_safeguards,
     with_safeguard_results,
 )
 from litellm.llms.anthropic.messages.utils import (
@@ -376,9 +375,9 @@ def request_safeguards_evaluator(
     kwargs: Mapping[str, object], messages: Sequence[Mapping[str, object]]
 ) -> SafeguardsEvaluator | None:
     safeguards: Final = kwargs.get("safeguards")
-    if requested_dangerous_tool_use(safeguards) is None or read_classifier_model_setting() is None:
-        return None
     proxy_litellm_metadata, user_api_key_auth = _extract_proxy_litellm_metadata(kwargs)
+    if not proxy_serves_safeguards(safeguards, proxy_litellm_metadata):
+        return None
     return build_safeguards_evaluator(
         safeguards=safeguards,
         messages=messages,

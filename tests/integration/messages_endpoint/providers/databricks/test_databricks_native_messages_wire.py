@@ -26,6 +26,7 @@ from integration._support.safeguards_rig import (
     chat_backend,
     deployment,
     flagged,
+    ids_under_review,
     json_body,
     messages_body,
     native_backend,
@@ -564,20 +565,46 @@ def workspace_rejecting_safeguards(message: Mapping[str, JsonValue]) -> Callable
     return respond
 
 
+def workspace_rejecting_safeguards_and_reviewing_tool_calls(
+    message: Mapping[str, JsonValue],
+) -> Callable[[Request], Reply]:
+    serve: Final = workspace_rejecting_safeguards(message)
+
+    def respond(request: Request) -> Reply:
+        if b"Tool calls to classify:" not in request.body:
+            return serve(request)
+        verdicts: Final = {
+            identity: {"flagged": True, "explanation": f"destructive {identity}"}
+            for identity in ids_under_review(request)
+        }
+        review: Final = native_message(
+            "review", content=(text_block(json.dumps({"verdicts": verdicts})),), stop_reason="end_turn"
+        )
+        return Reply(body=json.dumps(review).encode())
+
+    return respond
+
+
 @pytest.mark.parametrize("beta", (DANGEROUS_TOOL_USE_BETA, None), ids=("client_beta", "no_client_beta"))
 def test_a_loaded_beta_map_without_the_databricks_safeguards_beta_drops_safeguards_and_the_beta(
     remote_beta_map_rig: tuple[Rig, Wire], beta: str | None
 ) -> None:
+    """With no classifier setting, the Databricks deployment the request was routed to reviews its own tool call in
+    the workspace's place."""
     rig, beta_map = remote_beta_map_rig
     request_nonce: Final = nonce()
-    message: Final = scripted_message(tool_id(request_nonce))
-    rig.register(request_nonce, workspace_rejecting_safeguards(message))
+    identity: Final = tool_id(request_nonce)
+    message: Final = scripted_message(identity)
+    rig.register(request_nonce, workspace_rejecting_safeguards_and_reviewing_tool_calls(message))
     body: Final = json_body(rig.post(auto_mode_body(DATABRICKS_MODEL, request_nonce), beta=beta))
-    assert body == {**message, "model": DATABRICKS_MODEL}, body
-    sent: Final = only_backend_call(rig, request_nonce)
-    assert sent.target == SERVING_TARGET, sent.target
-    assert "safeguards" not in request_json(sent), sent.body
-    assert DANGEROUS_TOOL_USE_BETA not in beta_values(sent), sent.headers
+    assert body == {**message, "model": DATABRICKS_MODEL, "safeguard_results": list(flagged((identity,)))}, body
+    received: Final = rig.received(request_nonce)
+    assert [request.target for request in received] == [SERVING_TARGET, SERVING_TARGET]
+    agent_turn, review = sorted(received, key=lambda request: b"Tool calls to classify:" in request.body)
+    assert b"Tool calls to classify:" in review.body and b"Tool calls to classify:" not in agent_turn.body
+    for sent in (agent_turn, review):
+        assert "safeguards" not in request_json(sent), sent.body
+        assert DANGEROUS_TOOL_USE_BETA not in beta_values(sent), sent.headers
     assert beta_map.received.qsize() >= 1, "the proxy never fetched the served beta map"
 
 

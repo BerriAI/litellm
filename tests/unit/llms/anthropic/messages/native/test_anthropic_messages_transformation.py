@@ -374,6 +374,27 @@ _CLASSIFIER_SETTINGS: Final = {"safeguards_classifier_model": "classifier"}
         pytest.param(GenericLiteLLMParams(drop_params=True), False, {}, None, id="deployment_drop_params"),
         pytest.param(GenericLiteLLMParams(), True, {}, None, id="global_drop_params"),
         pytest.param(GenericLiteLLMParams(), False, _CLASSIFIER_SETTINGS, None, id="proxy_classifier"),
+        pytest.param(
+            GenericLiteLLMParams(litellm_metadata={"model_group": "sail-claude"}),
+            False,
+            {},
+            None,
+            id="routed_model_group_as_classifier",
+        ),
+        pytest.param(
+            GenericLiteLLMParams(litellm_metadata={"model_group": ""}),
+            False,
+            {},
+            AUTO_MODE_SAFEGUARDS,
+            id="blank_group",
+        ),
+        pytest.param(
+            GenericLiteLLMParams(litellm_metadata={"model_group": "sail-claude"}),
+            False,
+            {"safeguards_classifier_model": False},
+            AUTO_MODE_SAFEGUARDS,
+            id="classifier_set_to_false",
+        ),
     ),
 )
 def test_a_route_without_the_classifier_drops_safeguards_only_under_drop_params_or_the_proxy_classifier(
@@ -387,7 +408,8 @@ def test_a_route_without_the_classifier_drops_safeguards_only_under_drop_params_
 ) -> None:
     """A platform without the classifier answers 400 to `safeguards`, which is how litellm treats any
     unsupported param: dropped under drop_params, forwarded as sent without it. The proxy's own
-    classifier answers in the platform's place, so the field is dropped then too."""
+    classifier answers in the platform's place, the configured one or else the model group the
+    router sent the request to, so the field is dropped then too."""
     monkeypatch.setattr(litellm, "drop_params", global_drop_params)
     with patch("litellm.proxy.proxy_server.general_settings", general_settings):
         request: Final = _safeguards_request(config, litellm_params)
@@ -396,17 +418,25 @@ def test_a_route_without_the_classifier_drops_safeguards_only_under_drop_params_
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    ("drop_params", "forwarded", "forwarded_beta"),
+    ("drop_params", "litellm_metadata", "forwarded", "forwarded_beta"),
     (
-        pytest.param(False, AUTO_MODE_SAFEGUARDS, f"context-1m-2025-08-07,{DANGEROUS_TOOL_USE_BETA}", id="as_sent"),
-        pytest.param(True, None, "context-1m-2025-08-07", id="drop_params"),
+        pytest.param(
+            False, None, AUTO_MODE_SAFEGUARDS, f"context-1m-2025-08-07,{DANGEROUS_TOOL_USE_BETA}", id="as_sent"
+        ),
+        pytest.param(True, None, None, "context-1m-2025-08-07", id="drop_params"),
+        pytest.param(False, {"model_group": "sail-claude"}, None, "context-1m-2025-08-07", id="routed_model_group"),
     ),
 )
 async def test_a_json_provider_gets_safeguards_and_the_beta_together_unless_drop_params_drops_both(
-    drop_params: bool, forwarded: list[dict] | None, forwarded_beta: str, local_beta_headers_config: None
+    drop_params: bool,
+    litellm_metadata: dict[str, str] | None,
+    forwarded: list[dict] | None,
+    forwarded_beta: str,
+    local_beta_headers_config: None,
 ) -> None:
     """JSON-configured OpenAI-compatible providers forward every beta header untouched, so under
-    drop_params the request transform itself drops the beta along with the field."""
+    drop_params, or when the model group the router sent the request to answers in the platform's
+    place, the request transform itself drops the beta along with the field."""
     import json
 
     import httpx
@@ -445,6 +475,7 @@ async def test_a_json_provider_gets_safeguards_and_the_beta_together_unless_drop
             extra_headers={"anthropic-beta": f"context-1m-2025-08-07,{DANGEROUS_TOOL_USE_BETA}"},
             drop_params=drop_params,
             client=upstream,
+            **({} if litellm_metadata is None else {"litellm_metadata": litellm_metadata}),
         )
     finally:
         await upstream.close()

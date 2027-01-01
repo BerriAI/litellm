@@ -2533,6 +2533,8 @@ def _handler_model(request: Mapping[str, object]) -> tuple[str, str | None]:
 
 
 def safeguards(request: Mapping[str, object]) -> MessagesSafeguards | None:
-    if "safeguards" not in request or not native_route_classifies(str(request["model"]), request["safeguards"]):
+    if "safeguards" not in request or not native_route_classifies(
+        str(request["model"]), request["safeguards"], request.get("litellm_metadata")
+    ):
         return None
     return MessagesSafeguards(request)

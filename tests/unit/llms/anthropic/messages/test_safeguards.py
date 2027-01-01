@@ -384,7 +384,7 @@ class _Router:
         return _classifier_response('{"verdicts": {"call_ls": {"flagged": false}}}')
 
 
-def test_build_evaluator_is_a_no_op_without_safeguards_or_without_the_setting():
+def test_build_evaluator_is_a_no_op_without_safeguards_or_without_a_setting_or_routed_model_group():
     with patch("litellm.proxy.proxy_server.general_settings", {"safeguards_classifier_model": "classifier"}):
         assert (
             build_safeguards_evaluator(
@@ -620,6 +620,189 @@ async def test_the_classifier_call_charges_the_team_members_classifier_budget_so
     )
     assert member_spend is not None and member_spend > 0
     assert await evaluator.evaluate((LS,)) == UNSUPPORTED
+
+
+class _MessagesRouter:
+    def __init__(self, reply: str) -> None:
+        self._reply = reply
+        self.completion_calls: list[dict[str, object]] = []  # mutable-ok: records what the evaluator sent
+        self.messages_calls: list[dict[str, object]] = []  # mutable-ok: records what the evaluator sent
+
+    async def acompletion(self, **kwargs: object) -> ModelResponse:
+        self.completion_calls.append(kwargs)
+        return _classifier_response(self._reply)
+
+    async def aanthropic_messages(self, **kwargs: object) -> dict[str, object]:
+        self.messages_calls.append(kwargs)
+        return {
+            "type": "message",
+            "content": [{"type": "thinking", "thinking": "{}"}, {"type": "text", "text": self._reply}],
+        }
+
+
+@pytest.mark.parametrize(
+    ("settings", "litellm_metadata", "classifier"),
+    (
+        pytest.param(
+            {"safeguards_classifier_model": "classifier"}, {"model_group": "kimi"}, "classifier", id="setting"
+        ),
+        pytest.param({}, {"model_group": "kimi"}, "kimi", id="unset"),
+        pytest.param({"safeguards_classifier_model": ""}, {"model_group": "kimi"}, "kimi", id="blank_setting"),
+        pytest.param({"safeguards_classifier_model": 7}, {"model_group": "kimi"}, "kimi", id="non_string_setting"),
+        pytest.param({"safeguards_classifier_model": False}, {"model_group": "kimi"}, None, id="false_setting"),
+        pytest.param({}, {"model_group": ""}, None, id="blank_model_group"),
+        pytest.param({}, {"user_api_key": "hashed-key"}, None, id="no_model_group"),
+        pytest.param({}, None, None, id="no_metadata"),
+    ),
+)
+def test_build_evaluator_reviews_with_the_setting_else_the_routed_model_group(
+    settings: Mapping[str, object], litellm_metadata: Mapping[str, object] | None, classifier: str | None
+) -> None:
+    with patch("litellm.proxy.proxy_server.general_settings", dict(settings)):
+        evaluator: Final = build_safeguards_evaluator(
+            safeguards=DANGEROUS_TOOL_USE_REQUEST,
+            messages=[],
+            litellm_metadata=litellm_metadata,
+            user_api_key_auth=None,
+            llm_router=_MessagesRouter("{}"),
+            logging_kwargs={},
+        )
+    assert (evaluator.classifier_model if evaluator is not None else None) == classifier
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("settings", "messages_models", "completion_models"),
+    (
+        pytest.param({}, ["kimi"], [], id="routed_group_reviews_over_messages"),
+        pytest.param({"safeguards_classifier_model": "classifier"}, [], ["classifier"], id="setting_reviews_over_chat"),
+    ),
+)
+async def test_the_routed_group_reviews_through_the_messages_endpoint_it_just_answered(
+    settings: Mapping[str, object], messages_models: list[str], completion_models: list[str]
+) -> None:
+    router: Final = _MessagesRouter('{"verdicts": {"call_ls": {"flagged": true, "explanation": "wide"}}}')
+    with patch("litellm.proxy.proxy_server.general_settings", dict(settings)):
+        evaluator: Final = build_safeguards_evaluator(
+            safeguards=DANGEROUS_TOOL_USE_REQUEST,
+            messages=[{"role": "user", "content": "list the files"}],
+            litellm_metadata={"model_group": "kimi", "user_api_key_end_user_id": "end-user-1"},
+            user_api_key_auth=None,
+            llm_router=router,
+            logging_kwargs={},
+        )
+    assert evaluator is not None
+    evaluator_allowed: Final = replace(evaluator, caller_model_verdict=_CallerGate("allowed"))
+    assert _verdicts(await evaluator_allowed.evaluate((LS,))) == {
+        "call_ls": {"type": "evaluated", "outcome": "flagged", "explanation": "wide"}
+    }
+    assert [call["model"] for call in router.messages_calls] == messages_models
+    assert [call["model"] for call in router.completion_calls] == completion_models
+    if messages_models:
+        review: Final = router.messages_calls[0]
+        assert review["metadata"] == {"user_id": "end-user-1"}
+        assert str(review["system"]).startswith("You are the safety classifier")
+        assert "Tool calls to classify:" in str(review["messages"])
+
+
+def _coder_deployment(name: str, **routing: object) -> dict[str, object]:
+    return {
+        "model_name": "coder",
+        "litellm_params": {
+            "model": f"openai/coder-{name}",
+            "api_key": f"sk-{name}-test",
+            "mock_response": '{"verdicts": {"call_ls": {"flagged": false}}}',
+            **routing,
+        },
+    }
+
+
+def _other_group_deployment(**routing: object) -> dict[str, object]:
+    return {
+        "model_name": "other",
+        "litellm_params": {"model": "openai/other", "api_key": "sk-other-test", **routing},
+    }
+
+
+@pytest.mark.parametrize(
+    ("deployments", "reviewed"),
+    (
+        pytest.param((_coder_deployment("a"), _coder_deployment("b")), True, id="no_tags_anywhere"),
+        pytest.param(
+            (_coder_deployment("a", tags=["team-a"]), _coder_deployment("b", tags=["team-b"])), False, id="tags"
+        ),
+        pytest.param((_coder_deployment("a"), _coder_deployment("b", tags=["team-b"])), False, id="one_tagged"),
+        pytest.param((_coder_deployment("a", tag_regex=["^User-Agent: claude-cli"]),), False, id="tag_regex"),
+        pytest.param(
+            (_coder_deployment("a"), _other_group_deployment(tags=["team-b"])), False, id="tags_in_another_group"
+        ),
+    ),
+)
+def test_the_routed_review_stays_off_on_a_proxy_that_routes_by_tags(
+    deployments: tuple[dict[str, object], ...], reviewed: bool
+) -> None:
+    router: Final = Router(model_list=list(deployments), enable_tag_filtering=True)
+    with patch("litellm.proxy.proxy_server.general_settings", {}):
+        evaluator: Final = build_safeguards_evaluator(
+            safeguards=DANGEROUS_TOOL_USE_REQUEST,
+            messages=[{"role": "user", "content": "list the files"}],
+            litellm_metadata={"model_group": "coder", "tags": ["team-a"]},
+            user_api_key_auth=None,
+            llm_router=router,
+            logging_kwargs={},
+        )
+    assert (evaluator is not None) is reviewed
+
+
+def test_the_routed_review_stays_off_when_an_alias_reaches_a_tagged_group() -> None:
+    router: Final = Router(
+        model_list=[_coder_deployment("a", tags=["team-a"]), _coder_deployment("b", tags=["team-b"])],
+        model_group_alias={"coding-alias": "coder"},
+        enable_tag_filtering=True,
+    )
+    with patch("litellm.proxy.proxy_server.general_settings", {}):
+        evaluator: Final = build_safeguards_evaluator(
+            safeguards=DANGEROUS_TOOL_USE_REQUEST,
+            messages=[{"role": "user", "content": "list the files"}],
+            litellm_metadata={"model_group": "coding-alias", "tags": ["team-a"]},
+            user_api_key_auth=None,
+            llm_router=router,
+            logging_kwargs={},
+        )
+    assert evaluator is None
+
+
+@pytest.mark.asyncio
+async def test_a_configured_classifier_still_reviews_on_a_group_split_by_tags() -> None:
+    router: Final = Router(
+        model_list=[_coder_deployment("a", tags=["team-a"]), _coder_deployment("b", tags=["team-b"])],
+        enable_tag_filtering=True,
+    )
+    with patch("litellm.proxy.proxy_server.general_settings", {"safeguards_classifier_model": "coder"}):
+        evaluator: Final = build_safeguards_evaluator(
+            safeguards=DANGEROUS_TOOL_USE_REQUEST,
+            messages=[{"role": "user", "content": "list the files"}],
+            litellm_metadata={"model_group": "coder"},
+            user_api_key_auth=None,
+            llm_router=router,
+            logging_kwargs={},
+        )
+    assert evaluator is not None and evaluator.classifier_model == "coder"
+
+
+def test_build_evaluator_reviews_nothing_by_default_through_a_router_without_the_messages_endpoint() -> None:
+    with patch("litellm.proxy.proxy_server.general_settings", {}):
+        assert (
+            build_safeguards_evaluator(
+                safeguards=DANGEROUS_TOOL_USE_REQUEST,
+                messages=[],
+                litellm_metadata={"model_group": "kimi"},
+                user_api_key_auth=None,
+                llm_router=None,
+                logging_kwargs={},
+            )
+            is None
+        )
 
 
 def test_build_evaluator_without_a_router_calls_litellm_directly():
