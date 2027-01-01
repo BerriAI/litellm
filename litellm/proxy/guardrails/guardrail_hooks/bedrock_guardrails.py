@@ -3383,7 +3383,7 @@ class BedrockGuardrail(CustomGuardrail, BaseAWSLLM):
                 # Preserve upstream usage from the LLM call we already
                 # consumed. Non-streaming blocks carry it via
                 # ModifyResponseException.original_response +
-                # _blocked_response_usage; streaming has to do the copy
+                # blocked_reply_usage; streaming has to do the copy
                 # itself since the exception can't escape this generator.
                 _original_usage: Final = getattr(assembled_model_response, "usage", None)
                 assembled_model_response = ModelResponse(

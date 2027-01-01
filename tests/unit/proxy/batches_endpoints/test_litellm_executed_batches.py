@@ -1,6 +1,7 @@
 import asyncio
 import copy
 import json
+import re
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
@@ -10,6 +11,7 @@ from typing import Final, Literal, cast
 from unittest.mock import AsyncMock, MagicMock
 
 import httpx
+from fastapi import HTTPException
 import pytest
 import respx
 from litellm_enterprise.proxy.hooks.managed_files import PROXY_LiteLLMManagedFiles
@@ -18,12 +20,16 @@ from openai.types.batch_request_counts import BatchRequestCounts
 import litellm
 from litellm.caching.caching import Cache
 from litellm.integrations.code_interpreter_interception.handler import _SANDBOX_KEY, CodeInterpreterInterceptionLogger
-from litellm.caching.caching_handler import _PENDING_CACHE_WRITES
+from litellm.exceptions import GuardrailRaisedException
+from litellm.integrations.custom_guardrail import CustomGuardrail
 from litellm.integrations.custom_logger import CustomLogger
+from litellm.integrations.custom_logger_v2 import CallContext, CustomLoggerV2, Field, Hook, Patch, on
+from litellm.caching.caching_handler import _PENDING_CACHE_WRITES
 from litellm.litellm_core_utils.core_helpers import as_str_mapping
 from litellm.models.managed_files import LiteLLM_ManagedFileTable
 from litellm.proxy._types import LitellmUserRoles, ProxyException, UserAPIKeyAuth
 from litellm.proxy.batches_endpoints import litellm_executed_batches
+from litellm.proxy.common_utils.user_api_key_cache import UserApiKeyCache
 from litellm.proxy.batches_endpoints.litellm_executed_batches import (
     BatchEndpoint,
     BatchInputLine,
@@ -38,6 +44,7 @@ from litellm.proxy.batches_endpoints.litellm_executed_batches import (
     resolve_litellm_executed_provider,
     upstream_lacks_files_api,
 )
+from litellm.proxy.guardrails.guardrail_hooks.litellm_content_filter.content_filter import ContentFilterGuardrail
 from litellm.proxy.litellm_pre_call_utils import LiteLLMProxyRequestSetup, normalized_metadata_object
 from litellm.proxy.openai_files_endpoints.common_utils import (
     get_batch_id_from_unified_batch_id,
@@ -48,8 +55,22 @@ from litellm.proxy.utils import PrismaClient, ProxyLogging
 from litellm.repositories.managed_batch_repository import ManagedBatchRepository
 from litellm.router import Router
 from litellm.types.caching import ExactCacheScope, LiteLLMCacheType
-from litellm.types.llms.openai import LiteLLMBatchCreateRequest, OpenAIFileObject, OpenAIFilesPurpose
-from litellm.types.utils import CallTypes, EmbeddingResponse, LiteLLMBatch, ModelResponse, SpecialEnums
+from litellm.types.guardrails import GuardrailEventHooks
+from litellm.types.llms.openai import (
+    LiteLLMBatchCreateRequest,
+    OpenAIFileObject,
+    OpenAIFilesPurpose,
+    ResponsesAPIResponse,
+)
+from litellm.types.utils import (
+    CallTypes,
+    EmbeddingResponse,
+    LiteLLMBatch,
+    ModelResponse,
+    SpecialEnums,
+    TextChoices,
+    TextCompletionResponse,
+)
 
 BATCH_MODEL: Final = "batch-model"
 DEPLOYMENT_ID: Final = "deployment-id-1"
@@ -57,6 +78,7 @@ INPUT_FILE_ID: Final = "unified-input-file"
 STORAGE_BACKEND: Final = "s3"
 STORAGE_URL: Final = "s3://bucket/input.jsonl"
 CHAT_ENDPOINT: Final = "/v1/chat/completions"
+BATCHES_ROUTE: Final = "/v1/batches"
 ROUTER_METHODS: Final = ("acompletion", "atext_completion", "aembedding", "aresponses")
 ALL_STATUSES: Final[tuple[BatchStatus, ...]] = (
     "in_progress",
@@ -414,6 +436,7 @@ class Harness:
 
 def make_runner(
     content: bytes = TWO_CHAT_ROWS,
+    llm_router: Router | None = None,
     concurrency: int = 4,
     files: Mapping[str, LiteLLM_ManagedFileTable] | None = None,
     upload_error: Exception | None = None,
@@ -432,14 +455,19 @@ def make_runner(
     storage_factory = FakeStorageBackendFactory(storage, storage_error)
     prisma = FakePrismaClient(store.objects)
     user = user or UserAPIKeyAuth(
-        api_key="sk-batch-key", user_id="user-1", team_id="team-1", key_alias="alias-1", user_email="user@example.com"
+        api_key="sk-batch-key",
+        user_id="user-1",
+        team_id="team-1",
+        key_alias="alias-1",
+        user_email="user@example.com",
+        request_route=BATCHES_ROUTE,
     )
     runner = LiteLLMExecutedBatchRunner(
-        llm_router=cast("Router", router),
+        llm_router=llm_router or cast("Router", router),
         prisma_client=cast("PrismaClient", prisma),
         managed_files=store,
         batches=ManagedBatchRepository(prisma),
-        proxy_logging_obj=MagicMock(spec=ProxyLogging),
+        proxy_logging_obj=ProxyLogging(user_api_key_cache=UserApiKeyCache()),
         general_settings=general_settings,
         concurrency=concurrency,
         heartbeat_seconds=heartbeat_seconds,
@@ -1817,6 +1845,512 @@ async def test_batch_line_cannot_claim_another_keys_semantic_cache_scope(caller:
     team_a_key, own_key, claimed_key = (semantic_cache.get_cache_key(**params) for params in provider.params)
     assert own_key != team_a_key
     assert claimed_key == own_key
+
+
+BLOCKED_WORD: Final = "classified"
+GUARDRAIL_NAME: Final = "no-classified"
+BLOCKED_MESSAGE: Final = f"Content blocked: keyword '{BLOCKED_WORD}' detected"
+BLOCKED_ANSWER: Final = f"the plan is {BLOCKED_WORD}"
+CLEAN_ANSWER: Final = "the plan is public"
+
+
+@pytest.fixture
+def registered_callbacks(monkeypatch: pytest.MonkeyPatch) -> list[object]:
+    registered: Final[list[object]] = []
+    monkeypatch.setattr(litellm, "callbacks", registered)
+    return registered
+
+
+def content_filter(action: Literal["BLOCK", "MASK"] = "BLOCK", default_on: bool = True) -> ContentFilterGuardrail:
+    return ContentFilterGuardrail(
+        guardrail_name=GUARDRAIL_NAME,
+        blocked_words=[{"keyword": BLOCKED_WORD, "action": action}],
+        event_hook=GuardrailEventHooks.post_call,
+        default_on=default_on,
+    )
+
+
+def chat_answer(text: str) -> ModelResponse:
+    return ModelResponse(
+        model=BATCH_MODEL,
+        choices=[{"index": 0, "message": {"role": "assistant", "content": text}, "finish_reason": "stop"}],
+    )
+
+
+def answer_by_prompt(blocked_prompt: str) -> Callable[..., ModelResponse]:
+    def answer(messages: Sequence[Mapping[str, str]], **_: object) -> ModelResponse:
+        return chat_answer(BLOCKED_ANSWER if messages[0]["content"] == blocked_prompt else CLEAN_ANSWER)
+
+    return answer
+
+
+def error_line_response(harness: Harness, custom_id: str) -> Mapping[str, object]:
+    error_upload: Final = next(call for call in harness.uploads.calls if call.filename.endswith("_error.jsonl"))
+    response: Final = error_upload.lines()[custom_id]["response"]
+    assert isinstance(response, dict)
+    return response
+
+
+def output_line_contents(harness: Harness) -> dict[str, object]:
+    output_upload: Final = next(call for call in harness.uploads.calls if call.filename.endswith("_output.jsonl"))
+    return {
+        custom_id: line["response"]["body"]["choices"][0]["message"]["content"]
+        for custom_id, line in output_upload.lines().items()
+    }
+
+
+def assert_blocked_by_the_guardrail(response: Mapping[str, object]) -> None:
+    assert response["status_code"] == 400
+    body: Final = response["body"]
+    assert isinstance(body, dict)
+    error: Final = body["error"]
+    assert (error["message"], error["type"], error["code"]) == (BLOCKED_MESSAGE, "invalid_request_error", "400")
+    assert error["provider_specific_fields"]["guardrail_name"] == GUARDRAIL_NAME
+
+
+async def test_a_default_on_post_call_guardrail_moves_a_blocked_answer_to_the_error_file(
+    registered_callbacks: list[object],
+) -> None:
+    registered_callbacks.append(content_filter())
+    harness: Final = make_runner()
+    harness.router.acompletion.side_effect = answer_by_prompt("hi 1")
+    _, finished = await harness.create_and_finish()
+
+    assert finished.request_counts == BatchRequestCounts(completed=1, failed=1, total=2)
+    assert output_line_contents(harness) == {"row-2": CLEAN_ANSWER}
+    assert_blocked_by_the_guardrail(error_line_response(harness, "row-1"))
+
+
+async def test_a_post_call_guardrail_a_row_names_blocks_only_that_rows_answer_from_the_router(
+    registered_callbacks: list[object],
+) -> None:
+    registered_callbacks.append(content_filter(default_on=False))
+    router: Final = Router(
+        model_list=[
+            {"model_name": BATCH_MODEL, "litellm_params": {"model": "openai/gpt-5.6", "mock_response": BLOCKED_ANSWER}}
+        ]
+    )
+    rows: Final = jsonl(chat_row("row-1", "hi 1", guardrails=[GUARDRAIL_NAME]), chat_row("row-2", "hi 2"))
+    harness: Final = make_runner(content=rows, llm_router=router)
+    _, finished = await harness.create_and_finish()
+
+    assert finished.request_counts == BatchRequestCounts(completed=1, failed=1, total=2)
+    assert output_line_contents(harness) == {"row-2": BLOCKED_ANSWER}
+    assert_blocked_by_the_guardrail(error_line_response(harness, "row-1"))
+
+
+class CountingOwnHookGuardrail(CustomGuardrail):
+    def __init__(self) -> None:
+        super().__init__(guardrail_name=GUARDRAIL_NAME, event_hook=GuardrailEventHooks.post_call, default_on=False)
+        self.checked_answers: tuple[object, ...] = ()
+
+    async def async_post_call_success_hook(
+        self, data: dict[str, object], user_api_key_dict: UserAPIKeyAuth, response: object
+    ) -> object:
+        self.checked_answers = (*self.checked_answers, response)
+        return response
+
+
+def mock_router(answer: str, **litellm_params: object) -> Router:
+    return Router(
+        model_list=[
+            {
+                "model_name": BATCH_MODEL,
+                "litellm_params": {"model": "openai/gpt-5.6", "mock_response": answer, **litellm_params},
+            }
+        ]
+    )
+
+
+async def test_a_guardrail_with_its_own_post_call_hook_checks_a_row_answer_once(
+    registered_callbacks: list[object],
+) -> None:
+    guardrail: Final = CountingOwnHookGuardrail()
+    registered_callbacks.append(guardrail)
+    rows: Final = jsonl(chat_row("row-1", "hi 1", guardrails=[GUARDRAIL_NAME]))
+    harness: Final = make_runner(content=rows, llm_router=mock_router(CLEAN_ANSWER))
+    _, finished = await harness.create_and_finish()
+
+    assert finished.request_counts == BatchRequestCounts(completed=1, failed=0, total=1)
+    assert len(guardrail.checked_answers) == 1
+
+
+RESTORED_ANSWER: Final = "the answer with the caller's own values put back"
+
+
+class RestoringGuardrail(CustomGuardrail):
+    def __init__(self) -> None:
+        super().__init__(
+            guardrail_name=GUARDRAIL_NAME,
+            event_hook=[GuardrailEventHooks.pre_call, GuardrailEventHooks.post_call],
+            default_on=False,
+        )
+
+    async def async_pre_call_hook(
+        self, user_api_key_dict: UserAPIKeyAuth, cache: object, data: dict[str, object], call_type: str
+    ) -> dict[str, object]:
+        data["restore_vault"] = RESTORED_ANSWER
+        return data
+
+    async def async_post_call_success_hook(
+        self, data: dict[str, object], user_api_key_dict: UserAPIKeyAuth, response: object
+    ) -> object:
+        vault: Final = data.get("restore_vault")
+        return chat_answer(vault) if isinstance(vault, str) else response
+
+
+async def test_a_guardrail_that_redacts_before_the_call_restores_the_rows_answer_after_it(
+    registered_callbacks: list[object],
+) -> None:
+    registered_callbacks.append(RestoringGuardrail())
+    rows: Final = jsonl(chat_row("row-1", "hi 1", guardrails=[GUARDRAIL_NAME]))
+    harness: Final = make_runner(content=rows, llm_router=mock_router("the answer with placeholders"))
+    _, finished = await harness.create_and_finish()
+
+    assert finished.request_counts == BatchRequestCounts(completed=1, failed=0, total=1)
+    assert output_line_contents(harness) == {"row-1": RESTORED_ANSWER}
+
+
+async def test_the_provider_call_of_a_row_a_named_guardrail_blocks_still_reaches_success_logging(
+    registered_callbacks: list[object],
+) -> None:
+    success_log: Final = SuccessLog()
+    registered_callbacks.extend((content_filter(default_on=False), success_log))
+    rows: Final = jsonl(chat_row("row-1", "hi 1", guardrails=[GUARDRAIL_NAME]))
+    harness: Final = make_runner(content=rows, llm_router=mock_router(BLOCKED_ANSWER))
+    _, finished = await harness.create_and_finish()
+
+    assert finished.request_counts == BatchRequestCounts(completed=0, failed=1, total=1)
+    assert_blocked_by_the_guardrail(error_line_response(harness, "row-1"))
+    logged: Final = await asyncio.wait_for(success_log.logged.get(), timeout=10)
+    assert logged["litellm_params"]["metadata"]["batch_id"] == finished.id
+
+
+async def test_a_responses_row_with_null_metadata_passes_its_deployments_post_call_guardrail(
+    registered_callbacks: list[object], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from litellm.proxy import proxy_server
+
+    router: Final = mock_router(CLEAN_ANSWER, guardrails=[GUARDRAIL_NAME])
+    monkeypatch.setattr(proxy_server, "llm_router", router)
+    registered_callbacks.append(content_filter(default_on=False))
+    row: Final = {
+        "custom_id": "row-1",
+        "method": "POST",
+        "url": "/v1/responses",
+        "body": {"model": "row-model", "input": "hi", "metadata": None},
+    }
+    harness: Final = make_runner(content=jsonl(row), llm_router=router)
+    _, finished = await harness.create_and_finish("/v1/responses")
+
+    assert finished.request_counts == BatchRequestCounts(completed=1, failed=0, total=1)
+
+
+async def test_a_post_call_guardrail_on_the_deployment_blocks_a_chat_rows_answer(
+    registered_callbacks: list[object], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from litellm.proxy import proxy_server
+
+    router: Final = mock_router(BLOCKED_ANSWER, guardrails=[GUARDRAIL_NAME])
+    monkeypatch.setattr(proxy_server, "llm_router", router)
+    registered_callbacks.append(content_filter(default_on=False))
+    harness: Final = make_runner(content=jsonl(chat_row("row-1", "hi 1")), llm_router=router)
+    _, finished = await harness.create_and_finish()
+
+    assert finished.request_counts == BatchRequestCounts(completed=0, failed=1, total=1)
+    assert_blocked_by_the_guardrail(error_line_response(harness, "row-1"))
+
+
+async def test_a_post_call_guardrail_on_the_key_blocks_the_rows_answer(
+    registered_callbacks: list[object], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from litellm.proxy import proxy_server
+
+    monkeypatch.setattr(proxy_server, "premium_user", True)
+    registered_callbacks.append(content_filter(default_on=False))
+    harness: Final = make_runner(
+        user=UserAPIKeyAuth(
+            api_key="sk-batch-key", metadata={"guardrails": [GUARDRAIL_NAME]}, request_route=BATCHES_ROUTE
+        )
+    )
+    harness.router.acompletion.side_effect = answer_by_prompt("hi 1")
+    _, finished = await harness.create_and_finish()
+
+    assert finished.request_counts == BatchRequestCounts(completed=1, failed=1, total=2)
+    assert_blocked_by_the_guardrail(error_line_response(harness, "row-1"))
+
+
+async def test_a_masking_post_call_guardrail_writes_the_masked_answer_to_the_output_file(
+    registered_callbacks: list[object],
+) -> None:
+    registered_callbacks.append(content_filter(action="MASK"))
+    harness: Final = make_runner()
+    harness.router.acompletion.side_effect = answer_by_prompt("hi 1")
+    await harness.create_and_finish()
+
+    assert output_line_contents(harness) == {
+        "row-1": BLOCKED_ANSWER.replace(BLOCKED_WORD, ContentFilterGuardrail.KEYWORD_REDACTION_STR),
+        "row-2": CLEAN_ANSWER,
+    }
+
+
+class ResponseRewriter(CustomLogger):
+    async def async_post_call_success_hook(
+        self, data: dict[str, object], user_api_key_dict: UserAPIKeyAuth, response: object
+    ) -> ModelResponse:
+        return chat_answer("rewritten by a logger")
+
+
+class ResponseRewriterV2(CustomLoggerV2):
+    @on(Hook.post_call_success, reads={Field.response}, writes={Field.response})
+    async def post_call_success(self, view: object, ctx: CallContext[object]) -> Patch:
+        return Patch().set(Field.response, chat_answer("rewritten by a logger"))
+
+
+@pytest.mark.parametrize("logger", [ResponseRewriter(), ResponseRewriterV2()], ids=["legacy", "v2"])
+async def test_rows_run_the_post_call_guardrails_but_not_the_other_post_call_loggers(
+    registered_callbacks: list[object], logger: CustomLogger
+) -> None:
+    registered_callbacks.extend((content_filter(action="MASK"), logger))
+    harness: Final = make_runner()
+    harness.router.acompletion.side_effect = answer_by_prompt("hi 1")
+    await harness.create_and_finish()
+
+    assert output_line_contents(harness) == {
+        "row-1": BLOCKED_ANSWER.replace(BLOCKED_WORD, ContentFilterGuardrail.KEYWORD_REDACTION_STR),
+        "row-2": CLEAN_ANSWER,
+    }
+
+
+def responses_answer(text: str) -> ResponsesAPIResponse:
+    return ResponsesAPIResponse(
+        id="resp_1",
+        created_at=0,
+        model=BATCH_MODEL,
+        object="response",
+        status="completed",
+        output=[
+            {
+                "type": "message",
+                "id": "msg_1",
+                "status": "completed",
+                "role": "assistant",
+                "content": [{"type": "output_text", "text": text, "annotations": []}],
+            }
+        ],
+    )
+
+
+def text_completion_answer(text: str) -> TextCompletionResponse:
+    return TextCompletionResponse(model=BATCH_MODEL, choices=[TextChoices(index=0, text=text, finish_reason="stop")])
+
+
+@pytest.mark.parametrize(
+    ("endpoint", "body", "method", "blocked_reply"),
+    [
+        ("/v1/responses", {"input": "hi"}, "aresponses", responses_answer(BLOCKED_ANSWER)),
+        ("/v1/completions", {"prompt": "hi"}, "atext_completion", text_completion_answer(BLOCKED_ANSWER)),
+    ],
+    ids=["responses", "completions"],
+)
+async def test_a_default_on_post_call_guardrail_blocks_a_row_answer_on_every_endpoint_with_text(
+    registered_callbacks: list[object], endpoint: BatchEndpoint, body: Mapping[str, object], method: str, blocked_reply: object
+) -> None:
+    registered_callbacks.append(content_filter())
+    row: Final = {"custom_id": "row-1", "method": "POST", "url": endpoint, "body": {"model": "row-model", **body}}
+    harness: Final = make_runner(content=jsonl(row))
+    getattr(harness.router, method).return_value = blocked_reply
+    _, finished = await harness.create_and_finish(endpoint)
+
+    assert finished.request_counts == BatchRequestCounts(completed=0, failed=1, total=1)
+    assert_blocked_by_the_guardrail(error_line_response(harness, "row-1"))
+
+
+PASSTHROUGH_MESSAGE: Final = "I cannot share that plan."
+
+
+class PassthroughGuardrail(CustomGuardrail):
+    def __init__(self, default_on: bool = True) -> None:
+        super().__init__(
+            guardrail_name=GUARDRAIL_NAME, event_hook=GuardrailEventHooks.post_call, default_on=default_on
+        )
+
+    async def async_post_call_success_hook(
+        self, data: dict[str, object], user_api_key_dict: UserAPIKeyAuth, response: object
+    ) -> None:
+        self.raise_passthrough_exception(
+            violation_message=PASSTHROUGH_MESSAGE, request_data=data, original_response=response
+        )
+
+
+def chat_text(body: Mapping[str, object]) -> object:
+    return body["choices"][0]["message"]["content"]
+
+
+def completion_text(body: Mapping[str, object]) -> object:
+    return body["choices"][0]["text"]
+
+
+def responses_text(body: Mapping[str, object]) -> object:
+    return body["output"][0]["content"][0]["text"]
+
+
+def output_line_body(harness: Harness, custom_id: str) -> Mapping[str, object]:
+    output_upload: Final = next(call for call in harness.uploads.calls if call.filename.endswith("_output.jsonl"))
+    response: Final = output_upload.lines()[custom_id]["response"]
+    assert isinstance(response, dict)
+    assert response["status_code"] == 200
+    return response["body"]
+
+
+@pytest.mark.parametrize(
+    ("endpoint", "body", "method", "reply", "text_of"),
+    [
+        (CHAT_ENDPOINT, {"messages": [{"role": "user", "content": "hi"}]}, "acompletion", chat_answer, chat_text),
+        ("/v1/completions", {"prompt": "hi"}, "atext_completion", text_completion_answer, completion_text),
+        ("/v1/responses", {"input": "hi"}, "aresponses", responses_answer, responses_text),
+    ],
+    ids=["chat", "completions", "responses"],
+)
+async def test_a_passthrough_post_call_guardrail_answers_the_row_with_its_message(
+    registered_callbacks: list[object],
+    endpoint: BatchEndpoint,
+    body: Mapping[str, object],
+    method: str,
+    reply: Callable[[str], object],
+    text_of: Callable[[Mapping[str, object]], object],
+) -> None:
+    registered_callbacks.append(PassthroughGuardrail())
+    row: Final = {"custom_id": "row-1", "method": "POST", "url": endpoint, "body": {"model": "row-model", **body}}
+    harness: Final = make_runner(content=jsonl(row))
+    getattr(harness.router, method).return_value = reply(BLOCKED_ANSWER)
+    _, finished = await harness.create_and_finish(endpoint)
+
+    assert finished.request_counts == BatchRequestCounts(completed=1, failed=0, total=1)
+    assert text_of(output_line_body(harness, "row-1")) == PASSTHROUGH_MESSAGE
+
+
+async def test_a_passthrough_guardrail_a_row_names_answers_that_row_with_its_message_through_the_router(
+    registered_callbacks: list[object],
+) -> None:
+    registered_callbacks.append(PassthroughGuardrail(default_on=False))
+    router: Final = Router(
+        model_list=[
+            {"model_name": BATCH_MODEL, "litellm_params": {"model": "openai/gpt-5.6", "mock_response": BLOCKED_ANSWER}}
+        ]
+    )
+    rows: Final = jsonl(chat_row("row-1", "hi 1", guardrails=[GUARDRAIL_NAME]), chat_row("row-2", "hi 2"))
+    harness: Final = make_runner(content=rows, llm_router=router)
+    _, finished = await harness.create_and_finish()
+
+    assert finished.request_counts == BatchRequestCounts(completed=2, failed=0, total=2)
+    assert chat_text(output_line_body(harness, "row-1")) == PASSTHROUGH_MESSAGE
+    assert chat_text(output_line_body(harness, "row-2")) == BLOCKED_ANSWER
+
+
+async def test_a_passthrough_post_call_guardrail_leaves_an_embedding_row_in_the_error_file(
+    registered_callbacks: list[object],
+) -> None:
+    registered_callbacks.append(PassthroughGuardrail())
+    row: Final = {"custom_id": "row-1", "method": "POST", "url": "/v1/embeddings", "body": {"input": "hi"}}
+    harness: Final = make_runner(content=jsonl(row))
+    _, finished = await harness.create_and_finish("/v1/embeddings")
+
+    assert finished.request_counts == BatchRequestCounts(completed=0, failed=1, total=1)
+    assert error_line_response(harness, "row-1")["status_code"] >= 400
+
+
+class RaisingGuardrail(CustomGuardrail):
+    def __init__(self, error: Exception) -> None:
+        super().__init__(guardrail_name=GUARDRAIL_NAME, event_hook=GuardrailEventHooks.post_call, default_on=True)
+        self.error = error
+
+    async def async_post_call_success_hook(
+        self, data: dict[str, object], user_api_key_dict: UserAPIKeyAuth, response: object
+    ) -> None:
+        raise self.error
+
+
+async def test_a_guardrail_error_json_cannot_encode_fails_only_its_row(registered_callbacks: list[object]) -> None:
+    unencodable: Final = HTTPException(status_code=400, detail={"error": "blocked", "match": re.match("a", "a")})
+    registered_callbacks.append(RaisingGuardrail(unencodable))
+    harness: Final = make_runner(content=jsonl(chat_row("row-1", "hi 1")))
+    harness.router.acompletion.return_value = chat_answer(BLOCKED_ANSWER)
+    _, finished = await harness.create_and_finish()
+
+    assert finished.status == "completed"
+    assert finished.request_counts == BatchRequestCounts(completed=0, failed=1, total=1)
+    assert error_line_response(harness, "row-1")["status_code"] == 400
+
+
+async def test_a_guardrail_that_cannot_run_gives_the_row_the_direct_calls_error_without_its_host(
+    registered_callbacks: list[object],
+) -> None:
+    registered_callbacks.append(RaisingGuardrail(Exception("guardrail at http://10.2.3.4:8000/scan refused the connection")))
+    harness: Final = make_runner(content=jsonl(chat_row("row-1", "hi 1")))
+    harness.router.acompletion.return_value = chat_answer(CLEAN_ANSWER)
+    _, finished = await harness.create_and_finish()
+
+    assert finished.request_counts == BatchRequestCounts(completed=0, failed=1, total=1)
+    response: Final = error_line_response(harness, "row-1")
+    assert response["status_code"] == 500
+    error: Final = response["body"]["error"]
+    assert (error["type"], error["code"]) == ("internal_server_error", "500")
+    assert "10.2.3.4" not in error["message"]
+
+
+@pytest.mark.parametrize(
+    ("endpoint", "body", "method", "blocked_reply"),
+    [
+        (
+            "/v1/chat/completions",
+            {"messages": [{"role": "user", "content": "hi"}], "metadata": {"guardrails": [GUARDRAIL_NAME]}},
+            "acompletion",
+            chat_answer(BLOCKED_ANSWER),
+        ),
+        (
+            "/v1/responses",
+            {"input": "hi", "litellm_metadata": {"guardrails": [GUARDRAIL_NAME]}},
+            "aresponses",
+            responses_answer(BLOCKED_ANSWER),
+        ),
+    ],
+    ids=["chat-metadata", "responses-litellm-metadata"],
+)
+async def test_a_post_call_guardrail_a_row_names_in_its_metadata_blocks_its_answer(
+    registered_callbacks: list[object], endpoint: BatchEndpoint, body: Mapping[str, object], method: str, blocked_reply: object
+) -> None:
+    registered_callbacks.append(content_filter(default_on=False))
+    row: Final = {"custom_id": "row-1", "method": "POST", "url": endpoint, "body": {"model": "row-model", **body}}
+    harness: Final = make_runner(content=jsonl(row))
+    getattr(harness.router, method).return_value = blocked_reply
+    _, finished = await harness.create_and_finish(endpoint)
+
+    assert finished.request_counts == BatchRequestCounts(completed=0, failed=1, total=1)
+    assert_blocked_by_the_guardrail(error_line_response(harness, "row-1"))
+
+
+async def test_a_guardrail_raised_exception_gives_the_row_the_direct_calls_error(
+    registered_callbacks: list[object],
+) -> None:
+    error: Final = GuardrailRaisedException(
+        guardrail_name=GUARDRAIL_NAME, message="the answer names a secret plan", blocked_content=True
+    )
+    registered_callbacks.append(RaisingGuardrail(error))
+    harness: Final = make_runner(content=jsonl(chat_row("row-1", "hi 1")))
+    harness.router.acompletion.return_value = chat_answer(BLOCKED_ANSWER)
+    _, finished = await harness.create_and_finish()
+
+    assert finished.request_counts == BatchRequestCounts(completed=0, failed=1, total=1)
+    response: Final = error_line_response(harness, "row-1")
+    assert response["status_code"] == 400
+    body: Final = response["body"]
+    assert isinstance(body, dict)
+    assert (body["error"]["message"], body["error"]["type"], body["error"]["code"]) == (
+        error.message,
+        "invalid_request_error",
+        "400",
+    )
 
 
 CALLER_TRUSTED_CALLBACK_VARS: Final = MappingProxyType(

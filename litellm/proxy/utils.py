@@ -5965,11 +5965,23 @@ class ProxyLogging:
         stamp_server_span_metadata(data)
         return guarded
 
+    async def post_call_guardrail_hook(
+        self,
+        data: dict[str, object],  # mutable-ok: guardrail_to_apply is written into the request
+        response: LLMResponseTypes,
+        user_api_key_dict: UserAPIKeyAuth,
+    ) -> LLMResponseTypes:
+        return await without_hidden_token_data(
+            response, self._post_call_success_response(data, response, user_api_key_dict, run_loggers=False)
+        )
+
     async def _post_call_success_response(
         self,
         data: dict[str, object],  # mutable-ok: guardrail_to_apply is written into the live request
         response: LLMResponseTypes,
         user_api_key_dict: UserAPIKeyAuth,
+        *,
+        run_loggers: bool = True,
     ) -> LLMResponseTypes:
         from litellm.proxy.proxy_server import llm_router
 
@@ -5984,6 +5996,7 @@ class ProxyLogging:
         pipeline_managed: Final = pipeline_managed_guardrail_names(data, "post_call")
         request_view: Final = _REQUEST_FIELDS.validate_python(data)
         guardrail_callbacks, other_callbacks = _partition_post_call_callbacks()
+        loggers: Final = other_callbacks if run_loggers else ()
         guardrails: Final = _PostCallGuardrails(
             data=data,
             guardrail_data=check_and_merge_model_level_guardrails(data=data, llm_router=llm_router),
@@ -5992,7 +6005,7 @@ class ProxyLogging:
             user_api_key_dict=user_api_key_dict,
         )
         if not any(isinstance(callback, CustomLoggerV2) for callback in other_callbacks):
-            await self._post_call_without_v2(run, guardrails, guardrail_callbacks, other_callbacks)
+            await self._post_call_without_v2(run, guardrails, guardrail_callbacks, loggers)
             return run.response
         fields: Final = with_sources(
             TokenDataCheckedFields(hook_fields(data, run, Field.response)),
@@ -6008,7 +6021,7 @@ class ProxyLogging:
         )
         run.raise_flow_change()
         await run_hook_subscribers(
-            hook_subscribers(Hook.post_call_success, other_callbacks),
+            hook_subscribers(Hook.post_call_success, loggers),
             fields,
             partial(self._post_call_logger, run, data, user_api_key_dict),
             call=facts,

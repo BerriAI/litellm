@@ -402,6 +402,11 @@ MAX_CALLBACKS: Final = get_env_int("LITELLM_MAX_CALLBACKS", 100)
 # so the deployment-level hook does not re-run them for the same request
 PRE_CALL_EXECUTED_GUARDRAILS_KEY: Final = "_pre_call_executed_guardrails"
 
+# Metadata flag a caller sets when it runs the post_call guardrails itself once the call returns (the
+# LiteLLM-run batch runner), so the deployment-level hook leaves them to it, except for a guardrail whose
+# deployment-level pre_call step ran on the request and may have left state only its own post_call step reads
+POST_CALL_GUARDRAILS_RUN_BY_CALLER_KEY: Final = "_post_call_guardrails_run_by_caller"
+
 # Attribute stamped on log_guardrail_information wrappers so __init_subclass__ does not wrap them again
 LOGS_GUARDRAIL_INFORMATION_MARKER: Final = "_litellm_logs_guardrail_information"
 

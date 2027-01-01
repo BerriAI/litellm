@@ -261,10 +261,8 @@ from litellm.types.caching import EXACT_CACHE_SCOPE_PARAM, ExactCacheScope
 from litellm.types.utils import (
     PRICING_OVERRIDES_KEY,
     CallTypes,
-    Choices,
     CountContextManagement,
     LlmProviders,
-    Message,
     ModelResponse,
     ModelResponseStream,
     StreamingChoices,
@@ -861,6 +859,7 @@ from litellm.proxy.guardrails.init_guardrails import (
     init_guardrails_v2,
     initialize_guardrails,
 )
+from litellm.proxy.guardrails.passthrough_replies import chat_passthrough_reply, text_completion_passthrough_reply
 from litellm.proxy.health_check import (
     deployment_ids,
     filter_deployments_to_model_groups,
@@ -14997,30 +14996,6 @@ async def model_info(
     return {**response, "id": response_id}
 
 
-def _blocked_response_usage(original_response: object | None) -> "litellm.Usage":
-    """
-    Token usage for a synthetic guardrail-blocked response.
-
-    A post-call block replaces the LLM's response with the violation message,
-    but the upstream call already consumed tokens -- report that real usage
-    (carried on ``ModifyResponseException.original_response``) rather than
-    discarding it. Pre-call blocks never invoked the LLM (no original_response),
-    so usage is zero.
-    """
-    usage: Final = getattr(original_response, "usage", None) if original_response is not None else None
-    if isinstance(usage, litellm.Usage):
-        return usage
-    return litellm.Usage(prompt_tokens=0, completion_tokens=0, total_tokens=0)
-
-
-def _passthrough_block_response(e: ModifyResponseException) -> ModelResponse:
-    return ModelResponse(
-        model=e.model,
-        choices=[Choices(message=Message(content=e.message), finish_reason="content_filter")],
-        usage=_blocked_response_usage(e.original_response),
-    )
-
-
 async def _record_passthrough_block(
     e: ModifyResponseException, user_api_key_dict: UserAPIKeyAuth, *, reply_logs_success: bool = False
 ) -> None:
@@ -15045,7 +15020,7 @@ async def _stream_chat_passthrough_block(
     await _record_passthrough_block(e, user_api_key_dict, reply_logs_success=True)
     streaming_response: Final = litellm.CustomStreamWrapper(
         completion_stream=litellm.utils.ModelResponseIterator(
-            model_response=_passthrough_block_response(e), convert_to_delta=True
+            model_response=chat_passthrough_reply(e), convert_to_delta=True
         ),
         model=e.model,
         custom_llm_provider="cached_response",
@@ -15069,7 +15044,7 @@ async def _stream_text_completion_passthrough_block(
     await _record_passthrough_block(e, user_api_key_dict)
     streaming_response: Final = litellm.TextCompletionStreamWrapper(
         completion_stream=litellm.utils.ModelResponseIterator(
-            model_response=_passthrough_block_response(e), convert_to_delta=True
+            model_response=chat_passthrough_reply(e), convert_to_delta=True
         ),
         model=e.model,
     )
@@ -15187,7 +15162,7 @@ async def chat_completion(
         if data.get("stream") is True:
             return await _stream_chat_passthrough_block(e, user_api_key_dict, request, base_llm_response_processor)
         await _record_passthrough_block(e, user_api_key_dict)
-        return _passthrough_block_response(e)
+        return chat_passthrough_reply(e)
     except RejectedRequestError as e:
         _data = e.request_data
         await proxy_logging_obj.post_call_failure_hook(
@@ -15310,12 +15285,7 @@ async def completion(
         if e.request_data.get("stream") is True:
             return await _stream_text_completion_passthrough_block(e, user_api_key_dict, request)
         await _record_passthrough_block(e, user_api_key_dict)
-        text_completion_response: Final = litellm.TextCompletionResponse()
-        text_completion_response.choices[0].text = e.message
-        text_completion_response.choices[0].finish_reason = "content_filter"
-        text_completion_response.model = e.model
-        text_completion_response.usage = _blocked_response_usage(e.original_response)
-        return text_completion_response
+        return text_completion_passthrough_reply(e)
     except RejectedRequestError as e:
         _data = e.request_data
         await proxy_logging_obj.post_call_failure_hook(

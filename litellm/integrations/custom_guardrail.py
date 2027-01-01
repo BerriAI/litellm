@@ -73,6 +73,7 @@ from litellm.constants import (
     DEFAULT_MAX_RECURSE_DEPTH,
     GUARDRAIL_SCANNED_MESSAGES_CACHE_TTL_SECONDS,
     LOGS_GUARDRAIL_INFORMATION_MARKER,
+    POST_CALL_GUARDRAILS_RUN_BY_CALLER_KEY,
     PRE_CALL_EXECUTED_GUARDRAILS_KEY,
     SERVER_STREAMING_CLASSIFICATION_KEY,
     SERVER_STREAMING_CLASSIFICATION_MARKER,
@@ -100,6 +101,7 @@ _PRE_CALL_EXECUTED_TOKEN: Final = secrets.token_hex(16)
 _WEB_SEARCH_DENIED_MARKER: Final = f"web_search_denied:{_PRE_CALL_EXECUTED_TOKEN}"
 _PRE_CALL_RAISED_TOKEN: Final = secrets.token_hex(16)
 _DEPLOYMENT_HOOK_RAN_TOKEN: Final = secrets.token_hex(16)
+_DEPLOYMENT_PRE_CALL_RAN_TOKEN: Final = secrets.token_hex(16)
 _POST_CALL_CHECKED_TOKEN: Final = secrets.token_hex(16)
 
 _GUARDRAIL_BLOCK_STATUS_CODES: Final = frozenset({400, 403, 422})
@@ -551,6 +553,11 @@ def _str_collection(value: object) -> frozenset[str]:
         return frozenset()
     items: Final = cast("Iterable[object]", value)  # cast-ok: a metadata collection of guardrail names
     return frozenset(item for item in items if isinstance(item, str))
+
+
+def _post_call_guardrails_run_by_caller(data: Mapping[str, object]) -> bool:
+    buckets: Final = (_str_keyed_dict(data.get("metadata")), _str_keyed_dict(data.get("litellm_metadata")))
+    return any(bucket is not None and bucket.get(POST_CALL_GUARDRAILS_RUN_BY_CALLER_KEY) is True for bucket in buckets)
 
 
 def _request_carries_marker(data: Mapping[str, object], marker: str | None) -> bool:
@@ -1443,6 +1450,8 @@ class CustomGuardrail(CustomLogger):
                 )
             finally:
                 self._record_deployment_hook_run(kwargs)
+            if _post_call_guardrails_run_by_caller(kwargs):
+                _record_guardrail_marker(kwargs, self._marker(_DEPLOYMENT_PRE_CALL_RAN_TOKEN))
 
             if result is not None and isinstance(result, dict):
                 result_messages: Final = result.get("messages")
@@ -1500,8 +1509,12 @@ class CustomGuardrail(CustomLogger):
     def runs_post_call_deployment_hook(self, request_data: Mapping[str, object]) -> bool:
         return (
             isinstance(request_data.get("guardrails"), list)
+            and (not _post_call_guardrails_run_by_caller(request_data) or self._deployment_pre_call_ran(request_data))
             and self.should_run_guardrail(data=request_data, event_type=GuardrailEventHooks.post_call) is True
         )
+
+    def _deployment_pre_call_ran(self, data: Mapping[str, object]) -> bool:
+        return _request_carries_marker(data, self._marker(_DEPLOYMENT_PRE_CALL_RAN_TOKEN))
 
     async def async_post_call_success_deployment_hook(
         self,

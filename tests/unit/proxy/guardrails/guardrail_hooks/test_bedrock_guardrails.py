@@ -3488,7 +3488,7 @@ async def test_streaming_post_call_block_yields_synthetic_stream_not_raise():
 async def test_streaming_post_call_block_preserves_upstream_usage():
     """LIT-4186: streaming block must report the usage the upstream LLM call
     actually consumed. Non-streaming blocks carry it via original_response +
-    _blocked_response_usage in the endpoint handler; streaming has to copy it
+    blocked_reply_usage in the endpoint handler; streaming has to copy it
     onto the synthetic ModelResponse directly since the exception can't escape
     the SSE generator. Without this, clients see accurate billing on
     non-streaming blocks and zero on streaming blocks -- silent revenue leak."""
