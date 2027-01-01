@@ -92,6 +92,10 @@ attributes! {
     gemini_audio_only_live: bool,
     /// What a Gemini model does on every API that serves it.
     gemini_chat_model_config: GeminiChatModelCostMapConfig,
+    gemini_compression_caps_target_at_trigger: bool,
+    gemini_compression_default_trigger_tokens: u64 as Count,
+    gemini_compression_max_trigger_tokens: u64 as Count,
+    gemini_compression_min_trigger_tokens: u64 as Count,
     /// Largest `imageSize` tier the model generates. A row without it tops out at 4K.
     gemini_max_image_size: GeminiImageSize,
     gemini_native_audio: bool,
@@ -296,6 +300,14 @@ chat_model_config! {
 pub struct GeminiRealtimeModelCostMapConfig {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub audio_only_live: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub compression_caps_target_at_trigger: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub compression_default_trigger_tokens: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub compression_max_trigger_tokens: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub compression_min_trigger_tokens: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub native_audio: Option<bool>,
 }
@@ -838,6 +850,21 @@ mod tests {
     #[case::openai_chat_model_config_image_price("openai_chat_model_config", json!({"input_cost_per_pixel": 1e-8}), false)]
     #[case::gemini_realtime_model_config("gemini_realtime_model_config", json!({"native_audio": true, "audio_only_live": false}), true)]
     #[case::gemini_realtime_model_config_empty("gemini_realtime_model_config", json!({}), true)]
+    #[case::gemini_realtime_model_config_compression_limits(
+        "gemini_realtime_model_config",
+        json!({
+            "compression_caps_target_at_trigger": true,
+            "compression_default_trigger_tokens": 32000,
+            "compression_max_trigger_tokens": 128000,
+            "compression_min_trigger_tokens": 5000
+        }),
+        true
+    )]
+    #[case::gemini_realtime_model_config_compression_limit_not_a_count(
+        "gemini_realtime_model_config",
+        json!({"compression_min_trigger_tokens": "5000"}),
+        false
+    )]
     #[case::gemini_realtime_model_config_chat_key("gemini_realtime_model_config", json!({"supports_vision": true}), false)]
     #[case::gemini_realtime_model_config_price("gemini_realtime_model_config", json!({"input_cost_per_token": 1e-6}), false)]
     #[case::gemini_chat_model_config_empty("gemini_chat_model_config", json!({}), true)]
