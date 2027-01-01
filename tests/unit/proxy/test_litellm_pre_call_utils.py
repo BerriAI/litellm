@@ -90,6 +90,7 @@ from litellm.proxy.litellm_pre_call_utils import (
     normalized_metadata_slot,
     resolve_tenant_otel_destinations,
     strip_caller_system_tags,
+    with_masked_user_config,
 )
 from litellm.proxy.pricing_currency import ReferenceRateLookup
 from litellm.proxy.spend_tracking.spend_tracking_utils import caller_session_for_accounting, get_logging_payload
@@ -1222,6 +1223,197 @@ async def test_chat_completions_body_field_named_request_headers_stays_in_the_lo
     )
 
     assert enriched["proxy_server_request"]["body"]["request_headers"] == client_field
+
+
+@pytest.mark.asyncio
+async def test_logged_body_masks_the_provider_keys_in_user_config_while_routing_keeps_them() -> None:
+    from litellm.proxy.proxy_server import ProxyConfig
+
+    secrets: Final = {
+        name: f"caller-{name}-{uuid.uuid4().hex}"
+        for name in ("deployment", "defaults", "search", "url_query", "url_token", "url_password")
+    }
+    user_config: Final = {
+        "model_list": [
+            {
+                "model_name": "my-own-openai",
+                "litellm_params": {
+                    "model": "openai/gpt-6-luna",
+                    "api_key": secrets["deployment"],
+                    "api_base": "https://api.openai.com/v1",
+                },
+                "model_info": {"access_groups": ["beta-users"]},
+            },
+            {
+                "model_name": "my-gateway",
+                "litellm_params": {
+                    "model": "openai/gpt-6-luna",
+                    "api_base": f"https://caller:{secrets['url_password']}@gw.example/v1?access_token={secrets['url_token']}",
+                },
+            },
+        ],
+        "default_litellm_params": {
+            "api_key": secrets["defaults"],
+            "api_base": f"https://generativelanguage.example/v1?monkey=banana&key={secrets['url_query']}&region=us",
+            "prompt_cache_key": "session-7",
+        },
+        "search_tools": [
+            {"search_tool_name": "web", "litellm_params": {"search_provider": "tavily", "api_key": secrets["search"]}}
+        ],
+    }
+    request: Final = Request(
+        {
+            "type": "http",
+            "method": "POST",
+            "path": "/chat/completions",
+            "scheme": "http",
+            "server": ("localhost", 4000),
+            "query_string": b"",
+            "headers": [(b"authorization", b"Bearer sk-litellm-key")],
+        }
+    )
+
+    enriched: Final = await add_litellm_data_to_request(
+        data={
+            "model": "my-own-openai",
+            "messages": [{"role": "user", "content": "hello"}],
+            "user_config": user_config,
+            "prompt_cache_key": "session-1",
+        },
+        request=request,
+        user_api_key_dict=UserAPIKeyAuth(api_key="hashed-key"),
+        proxy_config=ProxyConfig(),
+        general_settings={"allow_client_side_credentials": True},
+    )
+
+    logged: Final = enriched["proxy_server_request"]["body"]
+    logged_text: Final = json.dumps(logged, default=str)
+    assert sorted(name for name, value in secrets.items() if value in logged_text) == []
+    logged_deployment: Final = logged["user_config"]["model_list"][0]["litellm_params"]
+    assert logged_deployment["model"] == "openai/gpt-6-luna"
+    assert logged_deployment["api_base"] == "https://api.openai.com/v1"
+    assert logged_deployment["api_key"], "a masked credential must stay non-blank so logs still show one was sent"
+    assert logged["user_config"]["model_list"][0]["model_info"]["access_groups"] == ["beta-users"]
+    logged_defaults: Final = logged["user_config"]["default_litellm_params"]
+    assert logged_defaults["prompt_cache_key"] == "session-7"
+    assert logged_defaults["api_base"].startswith("https://generativelanguage.example/v1?monkey=banana&key=")
+    assert logged_defaults["api_base"].endswith("&region=us")
+    assert logged["prompt_cache_key"] == "session-1"
+    assert enriched["user_config"] == user_config
+
+
+@pytest.mark.parametrize(
+    "url_template",
+    [
+        "https://gw.example/v1?scope=a:b@c&q=a%20b&flag&apikey={secret}&region=us-east/1",
+        "https://gw.example/v1?key={secret}",
+        "https://acct.blob.example/c?sv=2024&sig={secret}",
+        "https://fn.example/api/run?code={secret}",
+        "https://caller:{secret}@gw.example/v1",
+        "https://{secret}@git.example/org/repo",
+        "https://bucket.s3.example/obj?X-Amz-Algorithm=AWS4-HMAC-SHA256&X-Amz-Signature={secret}",
+        "https://idp.example/callback#access_token={secret}&state=xyz",
+        "https://gw.example/v1?region=us;token={secret};mode=fast",
+    ],
+    ids=[
+        "apikey_beside_other_params",
+        "key",
+        "sas_sig",
+        "functions_code",
+        "url_password",
+        "token_as_user",
+        "presigned_signature",
+        "fragment_token",
+        "semicolon_separated",
+    ],
+)
+def test_logged_user_config_masks_a_credential_inside_any_url_and_keeps_the_rest_as_sent(url_template: str) -> None:
+    secret: Final = uuid.uuid4().hex
+    logged: Final = with_masked_user_config(
+        {
+            "user_config": {
+                "model_list": [
+                    {
+                        "model_name": "my-bedrock",
+                        "litellm_params": {
+                            "model": "bedrock/my-model",
+                            "aws_bedrock_runtime_endpoint": url_template.format(secret=secret),
+                        },
+                    }
+                ]
+            }
+        }
+    )
+    logged_url: Final = logged["user_config"]["model_list"][0]["litellm_params"]["aws_bedrock_runtime_endpoint"]
+    before_secret, after_secret = url_template.split("{secret}")
+    assert secret not in logged_url
+    assert logged_url.startswith(before_secret)
+    assert logged_url.endswith(after_secret)
+
+
+def test_logged_user_config_sent_as_text_masks_the_key_inside_it() -> None:
+    secret: Final = uuid.uuid4().hex
+    user_config: Final = {
+        "model_list": [
+            {"model_name": "my-own-openai", "litellm_params": {"model": "openai/gpt-6-luna", "api_key": secret}}
+        ]
+    }
+
+    logged_json: Final = with_masked_user_config({"user_config": json.dumps(user_config)})["user_config"]
+    logged_text: Final = with_masked_user_config({"user_config": f"not json {secret}"})["user_config"]
+
+    assert secret not in logged_json
+    assert json.loads(logged_json)["model_list"][0]["litellm_params"]["model"] == "openai/gpt-6-luna"
+    assert secret not in logged_text
+
+
+def test_logged_user_config_sent_as_bracketed_form_fields_masks_each_key() -> None:
+    secrets: Final = {
+        name: uuid.uuid4().hex for name in ("api_key", "url_query", "list_value", "indexed_value")
+    }
+    logged: Final = with_masked_user_config(
+        {
+            "model": "whisper-1",
+            "user_config[model_list][][model_name]": "my-own-whisper",
+            "user_config[model_list][][litellm_params][model]": "openai/whisper-1",
+            "user_config[model_list][][litellm_params][api_key]": secrets["api_key"],
+            "user_config[model_list][][litellm_params][api_base]": f"https://gw.example/v1?key={secrets['url_query']}",
+            "user_config[model_list][][litellm_params][extra_headers][Authorization][]": secrets["list_value"],
+            "user_config[model_list][0][litellm_params][extra_headers][Authorization][0]": secrets["indexed_value"],
+        }
+    )
+
+    assert sorted(name for name, value in secrets.items() if value in json.dumps(logged)) == []
+    assert logged["user_config[model_list][][litellm_params][model]"] == "openai/whisper-1"
+    assert logged["user_config[model_list][][litellm_params][api_base]"].startswith("https://gw.example/v1?key=")
+    assert logged["model"] == "whisper-1"
+
+
+def test_logged_user_config_masks_keys_under_apikey_and_camel_case_names_and_keeps_nested_schemas() -> None:
+    secrets: Final = {name: uuid.uuid4().hex for name in ("apikey", "apiKey", "accessToken")}
+    schema: Final = {
+        "type": "object",
+        "properties": {"address": {"type": "object", "properties": {"city": {"type": "string"}}}},
+    }
+    litellm_params: Final = {
+        "model": "watsonx/my-model",
+        "apikey": secrets["apikey"],
+        "extra_headers": {"apiKey": secrets["apiKey"]},
+        "watsonx_credentials": {"accessToken": secrets["accessToken"]},
+        "promptCacheKey": "session-7",
+        "accessMode": "read-only",
+        "bos_token": "<s>",
+        "extra_body": {"response_format": {"type": "json_schema", "json_schema": {"name": "address", "schema": schema}}},
+    }
+    logged: Final = with_masked_user_config(
+        {"user_config": {"model_list": [{"model_name": "my-watsonx", "litellm_params": litellm_params}]}}
+    )
+    logged_params: Final = logged["user_config"]["model_list"][0]["litellm_params"]
+    assert sorted(name for name, value in secrets.items() if value in json.dumps(logged)) == []
+    assert logged_params["promptCacheKey"] == "session-7"
+    assert logged_params["accessMode"] == "read-only"
+    assert logged_params["bos_token"] == "<s>"
+    assert logged_params["extra_body"]["response_format"]["json_schema"]["schema"] == schema
 
 
 @pytest.mark.asyncio
@@ -5665,6 +5857,35 @@ def test_add_litellm_metadata_from_request_headers_traceparent_sets_trace_id_onl
     assert data["litellm_trace_id"] == "4bf92f3577b34da6a3ce929d0e0e4736"
     assert data["metadata"]["trace_id"] == "4bf92f3577b34da6a3ce929d0e0e4736"
     assert "litellm_session_id" not in data
+
+
+@pytest.mark.parametrize(
+    "ignoring, tracestate, trace_id",
+    [
+        pytest.param("true", "litellm-caller=" + "ab" * 16, "ab" * 16, id="called-back-while-ignoring"),
+        pytest.param("true", "vendor=caller, litellm-caller=" + "ab" * 16, "ab" * 16, id="after-another-vendor"),
+        pytest.param("true", "vendor=caller", "4bf92f3577b34da6a3ce929d0e0e4736", id="no-caller-named"),
+        pytest.param("true", "litellm-caller=nope", "4bf92f3577b34da6a3ce929d0e0e4736", id="malformed"),
+        pytest.param("false", "litellm-caller=" + "ab" * 16, "4bf92f3577b34da6a3ce929d0e0e4736", id="propagating"),
+    ],
+)
+def test_a_call_back_carrying_the_callers_trace_in_tracestate_keeps_that_trace_only_while_ignoring_propagation(
+    monkeypatch: pytest.MonkeyPatch, ignoring: str, tracestate: str, trace_id: str
+):
+    from litellm.integrations.otel.model.config import is_otel_v2_enabled
+
+    monkeypatch.setenv("LITELLM_OTEL_V2", "true")
+    monkeypatch.setenv("OTEL_IGNORE_CONTEXT_PROPAGATION", ignoring)
+    is_otel_v2_enabled.cache_clear()
+    headers = {"traceparent": "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01", "tracestate": tracestate}
+    data = {"metadata": {}}
+    try:
+        LiteLLMProxyRequestSetup.add_litellm_metadata_from_request_headers(
+            headers=headers, data=data, _metadata_variable_name="metadata"
+        )
+    finally:
+        is_otel_v2_enabled.cache_clear()
+    assert (data["litellm_trace_id"], data["metadata"]["trace_id"]) == (trace_id, trace_id)
 
 
 def test_add_litellm_metadata_from_request_headers_baggage_sets_session_id_only():

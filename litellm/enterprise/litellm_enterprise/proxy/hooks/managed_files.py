@@ -324,6 +324,40 @@ _PROXY_ADDED_REQUEST_FIELDS: Final = frozenset(
 )
 
 
+@dataclass(frozen=True, slots=True)
+class _StoredFile:
+    data_uri: str
+    content_type: str
+    filename: str | None
+
+
+def _inlined_responses_part(part: object, stored_files: Mapping[str, _StoredFile]) -> object:
+    fields: Final = as_str_mapping(part)
+    file_id: Final = _own_file_id(part)
+    stored: Final = stored_files.get(file_id) if file_id is not None else None
+    if fields is None or stored is None:
+        return part
+    other_fields: Final = {key: value for key, value in fields.items() if key != "file_id"}
+    if fields.get("type") == "input_file":
+        filename: Final = fields.get("filename") or stored.filename
+        return {**other_fields, "file_data": stored.data_uri, **({"filename": filename} if filename else {})}
+    if fields.get("type") == "input_image":
+        return {**other_fields, "image_url": stored.data_uri}
+    return part
+
+
+def _inlined_responses_item(item: object, stored_files: Mapping[str, _StoredFile]) -> object:
+    fields: Final = as_str_mapping(_inlined_responses_part(item, stored_files))
+    if fields is None:
+        return item
+    return {
+        key: [_inlined_responses_part(part, stored_files) for part in parts]
+        if key in ("content", "output") and (parts := as_object_list(value)) is not None
+        else value
+        for key, value in fields.items()
+    }
+
+
 def _child_values(value: object) -> Sequence[object]:
     fields: Final = as_str_mapping(value)
     if fields is not None:
@@ -2373,22 +2407,17 @@ class _PROXY_LiteLLMManagedFiles(CustomLogger, BaseFileEndpoints):
 
         if is_completion_call:
             messages = data.get("messages")
-            model = data.get("model", "")
             if messages:
                 file_ids = self.get_file_ids_from_messages(messages)
                 if file_ids:
                     # Check user has access to all managed files
                     await self.check_file_ids_access(file_ids, user_api_key_dict, include_gemini_files_api_uris=True)
 
-                    # Check if any files are stored in storage backends and need base64 conversion
-                    # This is needed for Vertex AI/Gemini which requires base64 content
-                    is_vertex_ai = model and ("vertex_ai" in model or "gemini" in model.lower())
-                    if is_vertex_ai:
-                        await self._convert_storage_files_to_base64(
-                            messages=messages,
-                            file_ids=file_ids,
-                            litellm_parent_otel_span=user_api_key_dict.parent_otel_span,
-                        )
+                    await self._convert_storage_files_to_base64(
+                        messages=messages,
+                        file_ids=file_ids,
+                        litellm_parent_otel_span=user_api_key_dict.parent_otel_span,
+                    )
 
                     model_file_id_mapping = await self.get_model_file_id_mapping(
                         file_ids, user_api_key_dict.parent_otel_span
@@ -2418,6 +2447,13 @@ class _PROXY_LiteLLMManagedFiles(CustomLogger, BaseFileEndpoints):
                 await self.check_file_ids_access(
                     responses_file_ids, user_api_key_dict, include_gemini_files_api_uris=True
                 )
+
+                stored_files: Final = await self._stored_files(
+                    list(dict.fromkeys(responses_file_ids)), user_api_key_dict.parent_otel_span
+                )
+                input_items: Final = as_object_list(cast(object, input_data))
+                if stored_files and input_items is not None:
+                    data["input"] = [_inlined_responses_item(item, stored_files) for item in input_items]
 
                 model_file_id_mapping = await self.get_model_file_id_mapping(
                     responses_file_ids, user_api_key_dict.parent_otel_span
@@ -3630,63 +3666,53 @@ class _PROXY_LiteLLMManagedFiles(CustomLogger, BaseFileEndpoints):
             batch_input_format=BatchInputFormat.OPENAI if purpose == "batch" else BatchInputFormat.UNKNOWN,
         )
 
+    async def _stored_files(
+        self, file_ids: Sequence[str], litellm_parent_otel_span: Span | None
+    ) -> dict[str, _StoredFile]:
+        """Download the files that only a storage backend holds, since no provider has a copy of them."""
+        stored_files: Final[dict[str, _StoredFile]] = {}
+        for file_id in file_ids:
+            if not _is_base64_encoded_unified_file_id(file_id):
+                continue
+
+            db_file = await self.get_unified_file_id(file_id, litellm_parent_otel_span)
+
+            if not db_file or not db_file.storage_backend or not db_file.storage_url:
+                continue
+
+            try:
+                try:
+                    storage_backend = get_storage_backend(db_file.storage_backend, prisma_client=self.prisma_client)
+                except ValueError as e:
+                    verbose_logger.warning(
+                        f"Storage backend '{db_file.storage_backend}' error for file {file_id}: {str(e)}"
+                    )
+                    continue
+
+                file_content = await storage_backend.download_file(db_file.storage_url)
+                content_type = self._get_content_type_from_file_object(
+                    db_file.file_object.model_dump() if db_file.file_object else None
+                )
+                stored_files[file_id] = _StoredFile(
+                    data_uri=f"data:{content_type};base64,{base64.b64encode(file_content).decode('utf-8')}",
+                    content_type=content_type,
+                    filename=db_file.file_object.filename if db_file.file_object else None,
+                )
+            except Exception as e:
+                verbose_logger.exception(f"Error converting file {file_id} from storage backend to base64: {str(e)}")
+                continue
+        return stored_files
+
     async def _convert_storage_files_to_base64(
         self,
         messages: List[AllMessageValues],
         file_ids: List[str],
         litellm_parent_otel_span: Optional[Span],
     ) -> None:
-        """
-        Convert files stored in storage backends to base64 format for Vertex AI/Gemini.
-
-        This method checks if any managed files are stored in storage backends,
-        downloads them, and converts them to base64 format in the messages.
-        """
-        # Check each file_id to see if it's stored in a storage backend
-        for file_id in file_ids:
-            # Check if this is a base64 encoded unified file ID
-            decoded_unified_file_id = _is_base64_encoded_unified_file_id(file_id)
-
-            if not decoded_unified_file_id:
-                continue
-
-            # Check database for storage backend info
-            # IMPORTANT: The database stores the base64 encoded unified_file_id (not the decoded version)
-            # So we query with the original file_id (which is base64 encoded)
-            db_file = await _managed_file_table(self.prisma_client).find_first(where={"unified_file_id": file_id})
-
-            if not db_file or not db_file.storage_backend or not db_file.storage_url:
-                continue
-
-            # File is stored in a storage backend, download and convert to base64
-            try:
-                storage_backend_name = db_file.storage_backend
-                storage_url = db_file.storage_url
-
-                # Get storage backend (uses same env vars as callback)
-                try:
-                    storage_backend = get_storage_backend(storage_backend_name, prisma_client=self.prisma_client)
-                except ValueError as e:
-                    verbose_logger.warning(
-                        f"Storage backend '{storage_backend_name}' error for file {file_id}: {str(e)}"
-                    )
-                    continue
-
-                file_content = await storage_backend.download_file(storage_url)
-
-                # Determine content type from file object
-                content_type = self._get_content_type_from_file_object(db_file.file_object)
-
-                # Convert to base64
-                base64_data = base64.b64encode(file_content).decode("utf-8")
-                base64_data_uri = f"data:{content_type};base64,{base64_data}"
-
-                # Update messages to use base64 instead of file_id
-                self._update_messages_with_base64_data(messages, file_id, base64_data_uri, content_type)
-            except Exception as e:
-                verbose_logger.exception(f"Error converting file {file_id} from storage backend to base64: {str(e)}")
-                # Continue with other files even if one fails
-                continue
+        for file_id, stored in (await self._stored_files(file_ids, litellm_parent_otel_span)).items():
+            self._update_messages_with_base64_data(
+                messages, file_id, stored.data_uri, stored.content_type, filename=stored.filename
+            )
 
     def _get_content_type_from_file_object(self, file_object: object) -> str:
         """
@@ -3714,6 +3740,7 @@ class _PROXY_LiteLLMManagedFiles(CustomLogger, BaseFileEndpoints):
         file_id: str,
         base64_data_uri: str,
         content_type: str,
+        filename: str | None = None,
     ) -> None:
         """
         Update messages to replace file_id with base64 data URI.
@@ -3723,6 +3750,7 @@ class _PROXY_LiteLLMManagedFiles(CustomLogger, BaseFileEndpoints):
             file_id: The file ID to replace
             base64_data_uri: The base64 data URI to use as replacement
             content_type: The MIME type of the file (e.g., "image/jpeg", "application/pdf")
+            filename: The uploaded file's name, which Azure OpenAI requires next to inline file data
         """
         for message in messages:
             if message.get("role") == "user":
@@ -3738,6 +3766,8 @@ class _PROXY_LiteLLMManagedFiles(CustomLogger, BaseFileEndpoints):
                                 file_element_file["file_data"] = base64_data_uri
                                 # Set format to help Gemini determine mime type
                                 file_element_file["format"] = content_type
+                                if filename and not file_element_file.get("filename"):
+                                    file_element_file["filename"] = filename
                                 # Remove file_id to ensure only file_data is used
                                 file_element_file.pop("file_id", None)
 

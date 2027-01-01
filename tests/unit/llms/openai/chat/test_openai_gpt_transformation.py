@@ -3788,3 +3788,65 @@ def test_openai_responses_route_model_reads_the_prices_the_openai_provider_names
 
     assert routed == litellm.cost_per_token(model="openai/gpt-4o", prompt_tokens=1000, completion_tokens=500)
     assert routed[0] > 0 and routed[1] > 0
+
+
+_DESCRIBED_REF_SCHEMA: Final = {
+    "type": "object",
+    "properties": {"address": {"$ref": "#/$defs/Address", "description": "Head office"}},
+    "$defs": {"Address": {"type": "object", "properties": {"city": {"type": "string"}}}},
+}
+
+
+def _strict_described_ref_params() -> dict[str, object]:
+    return {
+        "response_format": {
+            "type": "json_schema",
+            "json_schema": {"name": "company", "strict": True, "schema": copy.deepcopy(_DESCRIBED_REF_SCHEMA)},
+        }
+    }
+
+
+def _sent_address_schema(request: Mapping[str, object]) -> object:
+    node: object = request
+    for key in ("response_format", "json_schema", "schema", "properties", "address"):
+        assert isinstance(node, Mapping)
+        node = node[key]
+    return node
+
+
+_ADDRESS_UNDER_ANY_OF: Final = {"anyOf": [{"$ref": "#/$defs/Address"}], "description": "Head office"}
+
+
+@pytest.mark.parametrize(
+    ("litellm_params", "sent_address"),
+    [
+        pytest.param({"custom_llm_provider": "openai"}, _ADDRESS_UNDER_ANY_OF, id="openai"),
+        pytest.param(
+            {"custom_llm_provider": "openai", "api_base": "https://api.openai.com/v1"},
+            _ADDRESS_UNDER_ANY_OF,
+            id="openai host",
+        ),
+        pytest.param(
+            {"custom_llm_provider": "openai", "api_base": "https://gateway.example.com/v1"},
+            _DESCRIBED_REF_SCHEMA["properties"]["address"],
+            id="custom api base",
+        ),
+        pytest.param({"custom_llm_provider": "groq"}, _DESCRIBED_REF_SCHEMA["properties"]["address"], id="groq"),
+        pytest.param(
+            {"custom_llm_provider": "cerebras"}, _DESCRIBED_REF_SCHEMA["properties"]["address"], id="cerebras"
+        ),
+        pytest.param({}, _DESCRIBED_REF_SCHEMA["properties"]["address"], id="no provider"),
+    ],
+)
+def test_only_openai_hosts_get_a_strict_described_ref_moved_under_any_of(
+    litellm_params: dict[str, object], sent_address: Mapping[str, object]
+) -> None:
+    request: Final = OpenAIGPTConfig().transform_request(
+        model="gpt-4o-mini",
+        messages=[{"role": "user", "content": "hi"}],
+        optional_params=_strict_described_ref_params(),
+        litellm_params=litellm_params,
+        headers={},
+    )
+
+    assert _sent_address_schema(request) == sent_address

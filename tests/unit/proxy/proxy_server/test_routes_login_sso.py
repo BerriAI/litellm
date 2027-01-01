@@ -784,3 +784,42 @@ def test_login_resume_ignores_a_return_to_without_a_valid_dashboard_session(clie
     client.cookies.clear()
     assert response.status_code == 303
     assert response.headers["location"].endswith("/ui?login=success")
+
+
+@pytest.mark.parametrize(
+    ("proxy_base_url", "origin"),
+    [
+        pytest.param("", "", id="empty_stays_on_the_address_the_browser_used"),
+        pytest.param(None, "http://gateway.internal:4000", id="unset_uses_the_request_address"),
+        pytest.param("https://gateway.example.com", "https://gateway.example.com", id="set_uses_the_public_address"),
+    ],
+)
+def test_sign_in_sends_the_browser_to_the_dashboard_on_the_configured_address(
+    client: TestClient, monkeypatch: pytest.MonkeyPatch, proxy_base_url: str | None, origin: str
+) -> None:
+    _install_login_mocks(monkeypatch)
+    monkeypatch.delenv("SERVER_ROOT_PATH", raising=False)
+    if proxy_base_url is None:
+        monkeypatch.delenv("PROXY_BASE_URL", raising=False)
+    else:
+        monkeypatch.setenv("PROXY_BASE_URL", proxy_base_url)
+    host: Final = {"host": "gateway.internal:4000"}
+    credentials: Final = {"username": "admin", "password": "password"}
+
+    client.cookies.clear()
+    sent_to: Final = {
+        "GET /fallback/login": client.get("/fallback/login", headers=host, follow_redirects=False).headers["location"],
+        "GET /login/resume": client.get("/login/resume", headers=host, follow_redirects=False).headers["location"],
+        "POST /login": client.post("/login", data=credentials, headers=host, follow_redirects=False).headers[
+            "location"
+        ],
+        "POST /v2/login": client.post("/v2/login", json=credentials, headers=host).json()["redirect_url"],
+    }
+    client.cookies.clear()
+
+    assert sent_to == {
+        "GET /fallback/login": f"{origin}/ui/login",
+        "GET /login/resume": f"{origin}/ui?login=success",
+        "POST /login": f"{origin}/ui?login=success",
+        "POST /v2/login": f"{origin}/ui?login=success",
+    }

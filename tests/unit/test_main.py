@@ -4690,6 +4690,354 @@ def test_azure_chat_sends_the_effort_of_a_mode_no_row_refuses_without_drop_param
     assert json.loads(azure_chat_route.calls[0].request.content)["reasoning_effort"] == "low"
 
 
+_TOKEN_LIMIT_FIELDS: Final = ("max_tokens", "max_completion_tokens")
+_KEY_COMPLETION_DOES_NOT_TAKE: Final = "custom_flag"
+_UNLISTED_DEFAULT_FIELDS: Final = ("frequency_penalty", "presence_penalty")
+
+
+@pytest.fixture
+def provider_config_defaults() -> Iterator[None]:
+    yield
+    for config in (litellm.OpenAIConfig, litellm.AzureOpenAIConfig, litellm.AzureOpenAIO1Config):
+        for field in (
+            *_TOKEN_LIMIT_FIELDS,
+            *_UNLISTED_DEFAULT_FIELDS,
+            "n",
+            "stop",
+            "temperature",
+            _KEY_COMPLETION_DOES_NOT_TAKE,
+        ):
+            setattr(config, field, None)
+
+
+def _openai_chat(model: str, **params: object) -> None:
+    litellm.completion(model=model, messages=[{"role": "user", "content": "hello"}], api_key="fake-key", **params)
+
+
+def _sent_token_limits(route: respx.Route) -> Mapping[str, object]:
+    body: Final = _REQUEST_BODY.validate_json(route.calls.last.request.content)
+    return {field: body[field] for field in _TOKEN_LIMIT_FIELDS if field in body}
+
+
+@pytest.mark.usefixtures("provider_config_defaults")
+@pytest.mark.parametrize(
+    "model, sent_field",
+    [
+        ("gpt-5.4-mini", "max_completion_tokens"),
+        ("gpt-6-luna", "max_completion_tokens"),
+        ("gpt-4.1-mini", "max_tokens"),
+    ],
+)
+def test_openai_config_max_tokens_is_sent_under_the_name_the_model_accepts(
+    model: str, sent_field: str, openai_chat_route: respx.Route
+):
+    litellm.OpenAIConfig(max_tokens=200)
+
+    _openai_chat(model)
+
+    assert _sent_token_limits(openai_chat_route) == {sent_field: 200}
+
+
+@pytest.mark.usefixtures("provider_config_defaults")
+@pytest.mark.parametrize(
+    "config_default, caller_limit, model, sent",
+    [
+        ({"max_tokens": 2000}, {"max_tokens": 300}, "gpt-5.4-mini", {"max_completion_tokens": 300}),
+        ({"max_tokens": 2000}, {"max_tokens": 300}, "gpt-4.1-mini", {"max_tokens": 300}),
+        ({"max_tokens": 2000}, {"max_completion_tokens": 300}, "gpt-5.4-mini", {"max_completion_tokens": 300}),
+        ({"max_tokens": 2000}, {"max_completion_tokens": 300}, "gpt-4.1-mini", {"max_completion_tokens": 300}),
+        ({"max_completion_tokens": 2000}, {"max_tokens": 300}, "gpt-5.4-mini", {"max_completion_tokens": 300}),
+        ({"max_completion_tokens": 2000}, {"max_tokens": 300}, "gpt-4.1-mini", {"max_tokens": 300}),
+    ],
+)
+def test_the_callers_token_limit_replaces_an_openai_config_token_limit(
+    config_default: Mapping[str, int],
+    caller_limit: Mapping[str, int],
+    model: str,
+    sent: Mapping[str, int],
+    openai_chat_route: respx.Route,
+):
+    litellm.OpenAIConfig(**config_default)
+
+    _openai_chat(model, **caller_limit)
+
+    assert _sent_token_limits(openai_chat_route) == sent
+
+
+@pytest.mark.usefixtures("provider_config_defaults")
+@pytest.mark.parametrize("drop_params", [False, True], ids=["without-drop-params", "with-drop-params"])
+def test_an_openai_config_default_other_than_a_token_limit_is_sent_as_set(
+    drop_params: bool, openai_chat_route: respx.Route
+):
+    litellm.OpenAIConfig(temperature=0)
+
+    _openai_chat("gpt-5.4-mini", reasoning_effort="low", drop_params=drop_params)
+
+    assert _REQUEST_BODY.validate_json(openai_chat_route.calls.last.request.content)["temperature"] == 0
+
+
+@pytest.mark.usefixtures("provider_config_defaults")
+def test_the_callers_value_keeps_an_openai_config_default_the_model_rejects_out(openai_chat_route: respx.Route):
+    litellm.OpenAIConfig(temperature=0)
+
+    _openai_chat("gpt-5.4-mini", reasoning_effort="low", temperature=1)
+
+    assert _REQUEST_BODY.validate_json(openai_chat_route.calls.last.request.content)["temperature"] == 1
+
+
+@pytest.mark.usefixtures("provider_config_defaults")
+def test_an_openai_config_key_completion_does_not_take_still_reaches_the_request(openai_chat_route: respx.Route):
+    setattr(litellm.OpenAIConfig, _KEY_COMPLETION_DOES_NOT_TAKE, True)
+
+    _openai_chat("gpt-4.1-mini")
+
+    body: Final = _REQUEST_BODY.validate_json(openai_chat_route.calls.last.request.content)
+    assert body[_KEY_COMPLETION_DOES_NOT_TAKE] is True
+
+
+@pytest.mark.usefixtures("provider_config_defaults")
+def test_openai_chat_without_config_defaults_sends_only_the_callers_params(openai_chat_route: respx.Route):
+    _openai_chat("gpt-5.4-mini", max_tokens=300)
+
+    body: Final = _REQUEST_BODY.validate_json(openai_chat_route.calls.last.request.content)
+    assert body.keys() - {"model", "messages"} == {"max_completion_tokens"}
+
+
+@pytest.mark.usefixtures("provider_config_defaults")
+@pytest.mark.parametrize(
+    "config, deployment",
+    [(litellm.AzureOpenAIConfig, "gpt-5.4-mini"), (litellm.AzureOpenAIO1Config, "o_series/o9")],
+    ids=["gpt-5", "o-series"],
+)
+def test_azure_config_max_tokens_reaches_a_reasoning_deployment_as_max_completion_tokens(
+    config: type[litellm.AzureOpenAIConfig] | type[litellm.AzureOpenAIO1Config],
+    deployment: str,
+    azure_chat_route: respx.Route,
+):
+    config(max_tokens=200)
+
+    _azure_chat(deployment)
+
+    assert _sent_token_limits(azure_chat_route) == {"max_completion_tokens": 200}
+
+
+@pytest.mark.usefixtures("provider_config_defaults")
+def test_a_provider_config_default_keeps_the_reasoning_effort_drop_warning_to_one(
+    azure_upstream_routes: AzureUpstreamRoutes, caplog: pytest.LogCaptureFixture
+):
+    litellm.AzureOpenAIConfig(max_tokens=200)
+
+    with caplog.at_level(logging.WARNING, logger="LiteLLM"):
+        litellm.completion(
+            model=_UNLISTED_AZURE_GPT_5_MODEL,
+            messages=[{"role": "user", "content": "hello"}],
+            api_base=_AZURE_TEST_API_BASE,
+            api_key="fake-key",
+            api_version="2025-04-01-preview",
+            drop_params=True,
+            reasoning_effort="none",
+        )
+
+    assert json.loads(azure_upstream_routes.chat.calls[0].request.content)["max_completion_tokens"] == 200
+    assert len([r for r in caplog.records if "Dropping reasoning_effort" in r.getMessage()]) == 1
+
+
+@pytest.mark.usefixtures("provider_config_defaults")
+@pytest.mark.parametrize("field", _UNLISTED_DEFAULT_FIELDS)
+def test_an_openai_config_default_litellm_does_not_list_for_the_model_is_still_sent_without_drop_params(
+    field: str, openai_chat_route: respx.Route
+):
+    litellm.OpenAIConfig(**{field: 0.1})
+
+    _openai_chat("gpt-5.4-mini")
+
+    assert _REQUEST_BODY.validate_json(openai_chat_route.calls.last.request.content)[field] == 0.1
+
+
+@pytest.mark.usefixtures("provider_config_defaults")
+def test_an_openai_compatible_provider_gets_an_openai_config_default_its_params_do_not_list(
+    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch
+):
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    nvidia_route: Final = respx_mock.post("https://integrate.api.nvidia.com/v1/chat/completions").respond(
+        json=_OPENAI_CHAT_ANSWER
+    )
+    litellm.OpenAIConfig(n=2)
+
+    litellm.completion(
+        model="nvidia_nim/nvidia/nemotron-3.5-lightning-30b-a3b",
+        messages=[{"role": "user", "content": "hello"}],
+        api_key="fake-key",
+        api_base="https://integrate.api.nvidia.com/v1",
+    )
+
+    assert _REQUEST_BODY.validate_json(nvidia_route.calls.last.request.content)["n"] == 2
+
+
+@pytest.mark.usefixtures("provider_config_defaults")
+def test_an_openai_config_default_fills_in_for_a_call_value_drop_params_removed(openai_chat_route: respx.Route):
+    litellm.OpenAIConfig(frequency_penalty=0.1)
+
+    _openai_chat("gpt-5.4-mini", frequency_penalty=0.3, drop_params=True)
+
+    assert _REQUEST_BODY.validate_json(openai_chat_route.calls.last.request.content)["frequency_penalty"] == 0.1
+
+
+@pytest.mark.usefixtures("provider_config_defaults")
+@pytest.mark.parametrize(
+    "model, api_base, config_limit, call_params, sent",
+    [
+        (
+            "nscale/Qwen/Qwen3.8-27B",
+            "https://inference.api.nscale.com/v1",
+            {"max_completion_tokens": 40},
+            {"max_completion_tokens": 40, "drop_params": True},
+            {"max_completion_tokens": 40},
+        ),
+        (
+            "gpt-4.1-mini",
+            "https://api.openai.com/v1",
+            {"max_tokens": 200},
+            {"max_tokens": 300, "additional_drop_params": ["max_tokens"]},
+            {"max_tokens": 200},
+        ),
+    ],
+    ids=["drop-params-drops-the-call-limit", "additional-drop-params-drops-the-call-limit"],
+)
+def test_a_config_token_limit_fills_in_when_the_calls_own_limit_is_dropped(
+    model: str,
+    api_base: str,
+    config_limit: Mapping[str, int],
+    call_params: Mapping[str, object],
+    sent: Mapping[str, int],
+    respx_mock: respx.MockRouter,
+    monkeypatch: pytest.MonkeyPatch,
+):
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    route: Final = respx_mock.post(f"{api_base}/chat/completions").respond(json=_OPENAI_CHAT_ANSWER)
+    litellm.OpenAIConfig(**config_limit)
+
+    litellm.completion(
+        model=model,
+        messages=[{"role": "user", "content": "hello"}],
+        api_key="fake-key",
+        api_base=api_base,
+        **call_params,
+    )
+
+    assert _sent_token_limits(route) == sent
+
+
+@pytest.mark.usefixtures("provider_config_defaults")
+def test_a_config_token_limit_a_provider_does_not_list_is_still_sent_under_drop_params(
+    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch
+):
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    nscale_route: Final = respx_mock.post("https://inference.api.nscale.com/v1/chat/completions").respond(
+        json=_OPENAI_CHAT_ANSWER
+    )
+    litellm.OpenAIConfig(max_completion_tokens=40)
+
+    litellm.completion(
+        model="nscale/Qwen/Qwen3.8-27B",
+        messages=[{"role": "user", "content": "hello"}],
+        api_key="fake-key",
+        drop_params=True,
+    )
+
+    assert _REQUEST_BODY.validate_json(nscale_route.calls.last.request.content)["max_completion_tokens"] == 40
+
+
+@pytest.mark.usefixtures("provider_config_defaults")
+@pytest.mark.parametrize(
+    "model, config_limit, sent_limit",
+    [
+        ("custom_openai/gpt-5-mini", {"max_completion_tokens": 400}, {"max_completion_tokens": 400}),
+        ("custom_openai/gpt-6", {"max_completion_tokens": 400}, {"max_completion_tokens": 400}),
+        ("custom_openai/gpt-5-mini", {"max_tokens": 400}, {"max_tokens": 400}),
+        ("custom_openai/gpt-4o-mini", {"max_completion_tokens": 400}, {"max_tokens": 400}),
+        ("custom_openai/llama-3.1-8b", {"max_completion_tokens": 400}, {"max_tokens": 400}),
+        ("github/gpt-5-mini", {"max_completion_tokens": 400}, {"max_tokens": 400}),
+        ("aihubmix/gpt-5-mini", {"max_completion_tokens": 400}, {"max_tokens": 400}),
+        ("aiml/openai/gpt-6-luna", {"max_completion_tokens": 400}, {"max_tokens": 400}),
+        ("poe/gpt-5-mini", {"max_completion_tokens": 400}, {"max_tokens": 400}),
+    ],
+)
+def test_a_config_completion_limit_keeps_its_name_for_models_whose_openai_api_refuses_max_tokens(
+    model: str,
+    config_limit: Mapping[str, int],
+    sent_limit: Mapping[str, int],
+    respx_mock: respx.MockRouter,
+    monkeypatch: pytest.MonkeyPatch,
+):
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    route: Final = respx_mock.post("https://compatible.example.com/v1/chat/completions").respond(
+        json=_OPENAI_CHAT_ANSWER
+    )
+    litellm.OpenAIConfig(**config_limit)
+
+    litellm.completion(
+        model=model,
+        messages=[{"role": "user", "content": "hello"}],
+        api_key="fake-key",
+        api_base="https://compatible.example.com/v1",
+    )
+
+    assert _sent_token_limits(route) == sent_limit
+
+
+@pytest.mark.usefixtures("provider_config_defaults")
+@pytest.mark.parametrize(
+    "model, bridging_params",
+    [("gpt-5.4-pro", {}), ("gpt-5.4-mini", {"tools": [_FUNCTION_TOOL], "reasoning_effort": "low"})],
+    ids=["responses-only-model", "tools-with-reasoning"],
+)
+@pytest.mark.parametrize(
+    "caller_limit, sent_limit", [({}, 200), ({"max_tokens": 300}, 300)], ids=["config-limit", "caller-limit"]
+)
+def test_an_openai_config_token_limit_reaches_a_call_bridged_to_the_responses_api(
+    model: str,
+    bridging_params: Mapping[str, object],
+    caller_limit: Mapping[str, int],
+    sent_limit: int,
+    openai_responses_route: respx.Route,
+):
+    litellm.OpenAIConfig(max_tokens=200)
+
+    _openai_chat(model, **bridging_params, **caller_limit)
+
+    body: Final = _REQUEST_BODY.validate_json(openai_responses_route.calls.last.request.content)
+    assert body["max_output_tokens"] == sent_limit
+
+
+@pytest.mark.parametrize(
+    "route, error, message",
+    [
+        ({"model": "chat-bison", "custom_llm_provider": "palm"}, litellm.APIConnectionError, "Palm was decommissioned"),
+        ({"model": "voyage/voyage-3"}, litellm.exceptions.LiteLLMUnknownProvider, "Unmapped LLM provider"),
+    ],
+    ids=["decommissioned-provider", "provider-without-a-chat-route"],
+)
+def test_a_provider_without_a_chat_route_fails_with_its_own_error(
+    route: Mapping[str, str], error: type[Exception], message: str
+):
+    with pytest.raises(error, match=message):
+        litellm.completion(messages=[{"role": "user", "content": "hello"}], api_key="fake-key", **route)
+
+
+@pytest.mark.parametrize(
+    "route",
+    [{"model": "chat-bison", "custom_llm_provider": "palm"}, {"model": "voyage/voyage-3"}],
+    ids=["decommissioned-provider", "provider-without-a-chat-route"],
+)
+def test_a_mocked_call_to_a_provider_without_a_chat_route_still_returns_the_mock(route: Mapping[str, str]):
+    response: Final = litellm.completion(
+        messages=[{"role": "user", "content": "hello"}], mock_response="mocked answer", **route
+    )
+
+    assert response.choices[0].message.content == "mocked answer"
+
+
 _FOUNDRY_HOST: Final = "https://reasoning.services.ai.azure.com"
 
 
@@ -16403,7 +16751,9 @@ def test_pdf_to_ollama_is_rejected_without_drop_params() -> None:
 
 def _model_without_pdf_input() -> str:
     return next(
-        name for name, entry in litellm.model_cost.items() if "/" not in name and entry.get("supports_pdf_input") is False
+        name
+        for name, entry in litellm.model_cost.items()
+        if "/" not in name and entry.get("supports_pdf_input") is False
     )
 
 
@@ -18851,3 +19201,119 @@ def test_sync_moderation_with_an_explicit_provider_never_sends_the_openai_key(on
 
     assert only_the_openai_key_is_set not in route.calls.last.request.headers["authorization"]
     assert json.loads(route.calls.last.request.content)["model"] == "some-model"
+
+
+def _moderation_call(**params: object) -> Mapping[str, object]:
+    return {"input": "hi", "model": "some-model", "api_base": _OTHER_PROVIDER_MODERATION_BASE, **params}
+
+
+def _moderate_sync_with(**params: object) -> object:
+    return litellm.moderation(**_moderation_call(**params))
+
+
+def _moderate_async_with(**params: object) -> object:
+    return asyncio.run(litellm.amoderation(**_moderation_call(**params)))
+
+
+def _moderation_request_timeouts(moderate: Callable[..., object], *calls: Mapping[str, object]) -> list[object]:
+    with respx.mock() as upstream:
+        route: Final = upstream.post(f"{_OTHER_PROVIDER_MODERATION_BASE}/moderations").respond(
+            200, json=dict(_MODERATION_RESPONSE)
+        )
+        for params in calls:
+            moderate(**params)
+    return [call.request.extensions["timeout"] for call in route.calls]
+
+
+def _every_limit(seconds: float) -> Mapping[str, float]:
+    return {"connect": seconds, "read": seconds, "write": seconds, "pool": seconds}
+
+
+_BOTH_MODERATION_ENTRY_POINTS: Final = pytest.mark.parametrize(
+    "moderate", (_moderate_sync_with, _moderate_async_with), ids=("sync", "async")
+)
+
+
+@_BOTH_MODERATION_ENTRY_POINTS
+@pytest.mark.parametrize(
+    ("params", "expected"),
+    (
+        ({"timeout": 0.5}, _every_limit(0.5)),
+        ({"timeout": "0.5"}, _every_limit(0.5)),
+        ({"timeout": httpx.Timeout(9.0, connect=2.0)}, {"connect": 2.0, "read": 9.0, "write": 9.0, "pool": 9.0}),
+        ({"request_timeout": 0.5}, _every_limit(0.5)),
+        ({"timeout": 0.5, "request_timeout": 9.0}, _every_limit(0.5)),
+        ({"model": None, "timeout": 0.5}, _every_limit(0.5)),
+    ),
+    ids=("number", "string", "httpx-timeout", "request-timeout", "timeout-wins", "no-model"),
+)
+def test_moderation_request_is_sent_with_the_callers_timeout(
+    only_the_openai_key_is_set: str,
+    moderate: Callable[..., object],
+    params: Mapping[str, object],
+    expected: Mapping[str, float],
+):
+    assert _moderation_request_timeouts(moderate, params) == [expected]
+
+
+@_BOTH_MODERATION_ENTRY_POINTS
+def test_moderation_request_is_sent_with_the_configured_global_timeout(
+    only_the_openai_key_is_set: str, monkeypatch: pytest.MonkeyPatch, moderate: Callable[..., object]
+):
+    monkeypatch.setattr(litellm, "request_timeout", 0.5)
+    monkeypatch.setattr(litellm, "request_timeout_explicitly_set", True)
+
+    assert _moderation_request_timeouts(moderate, {}, {"timeout": 0.25}) == [_every_limit(0.5), _every_limit(0.25)]
+
+
+@_BOTH_MODERATION_ENTRY_POINTS
+def test_moderation_timeout_only_applies_to_its_own_request(
+    only_the_openai_key_is_set: str, monkeypatch: pytest.MonkeyPatch, moderate: Callable[..., object]
+):
+    monkeypatch.setattr(litellm, "request_timeout_explicitly_set", False)
+
+    before, limited, after = _moderation_request_timeouts(moderate, {}, {"timeout": 0.5}, {})
+
+    assert (limited, after) == (_every_limit(0.5), before)
+    assert before != limited
+
+
+@pytest.mark.parametrize(
+    ("router_timeout", "deployment_timeout", "request_params", "expected"),
+    (
+        (0.5, None, {}, 0.5),
+        (None, 0.5, {}, 0.5),
+        (9.0, 0.5, {}, 0.5),
+        (None, 9.0, {"timeout": 0.5}, 0.5),
+        (None, 0.5, {"timeout": 9.0}, 9.0),
+        (9.0, None, {"timeout": 0.5}, 0.5),
+    ),
+    ids=(
+        "router",
+        "deployment",
+        "deployment-wins",
+        "request-wins-shorter",
+        "request-wins-longer",
+        "request-over-router",
+    ),
+)
+def test_router_moderation_request_is_sent_with_the_configured_timeout(
+    only_the_openai_key_is_set: str,
+    router_timeout: float | None,
+    deployment_timeout: float | None,
+    request_params: Mapping[str, object],
+    expected: float,
+):
+    deployment: Final = {
+        "model": "openai/some-model",
+        "api_base": _OTHER_PROVIDER_MODERATION_BASE,
+        "timeout": deployment_timeout,
+    }
+    router: Final = litellm.Router(
+        model_list=[{"model_name": "moderation", "litellm_params": deployment}], timeout=router_timeout
+    )
+
+    def moderate() -> object:
+        return asyncio.run(router.amoderation(input="hi", model="moderation", **request_params))
+
+    assert _moderation_request_timeouts(moderate, {}) == [_every_limit(expected)]

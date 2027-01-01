@@ -2,6 +2,7 @@
 ## Unit tests for user_api_key_auth helper functions
 
 
+import base64
 import contextlib
 import json
 import logging
@@ -50,12 +51,14 @@ from litellm.proxy.auth.user_api_key_auth import (
     get_api_key,
     get_api_key_from_custom_header,
     is_model_allowed_for_key,
+    pass_through_key,
     user_api_key_auth,
     user_api_key_auth_builder,
 )
 from litellm.proxy.common_utils.user_api_key_cache import UserApiKeyCache
 from litellm.proxy.proxy_server import hash_token
 from litellm.redis.stores.auth_cache import AuthObject
+from litellm.types.passthrough_endpoints.pass_through_endpoints import LITELLM_PASS_THROUGH_ENDPOINT_MARKER
 from litellm.types.proxy.auth.customer_hierarchy import (
     CustomerHierarchyAuth,
     CustomerRequestIdentity,
@@ -1529,6 +1532,76 @@ def _assert_api_key_from_custom_header(headers, custom_header_name, expected_api
     request.headers = headers
     api_key = get_api_key_from_custom_header(request=request, custom_litellm_key_header_name=custom_header_name)
     assert api_key == expected_api_key
+
+
+def _built_in_route_handler() -> None:
+    return None
+
+
+def _configured_pass_through_handler() -> None:
+    return None
+
+
+setattr(_configured_pass_through_handler, LITELLM_PASS_THROUGH_ENDPOINT_MARKER, True)
+
+
+def _request_served_by(handler: object, route: str, headers: list[tuple[bytes, bytes]]) -> StarletteRequest:
+    return StarletteRequest(
+        scope={"type": "http", "method": "GET", "path": route, "headers": headers, "endpoint": handler}
+    )
+
+
+@pytest.mark.parametrize(
+    ("handler", "expected_key"),
+    [(_built_in_route_handler, ""), (_configured_pass_through_handler, "key-from-entry-header")],
+    ids=["built-in route", "configured pass-through"],
+)
+def test_an_entry_key_header_is_read_only_where_its_own_handler_serves(handler: object, expected_key: str) -> None:
+    entry: Final = {
+        "path": "/v1/models",
+        "target": "https://upstream.example/v1/models",
+        "auth": True,
+        "headers": {"litellm_user_api_key": "x-alt-key"},
+    }
+
+    api_key, _ = get_api_key(
+        custom_litellm_key_header=None,
+        api_key="",
+        azure_api_key_header=None,
+        anthropic_api_key_header=None,
+        google_ai_studio_api_key_header=None,
+        azure_apim_header=None,
+        pass_through_endpoints=[entry],
+        route="/v1/models",
+        request=_request_served_by(handler, "/v1/models", [(b"x-alt-key", b"key-from-entry-header")]),
+    )
+
+    assert api_key == expected_key
+
+
+@pytest.mark.parametrize(
+    ("handler", "sent_key", "expected_key"),
+    [
+        (_built_in_route_handler, "key-sent-as-bearer", "key-sent-as-bearer"),
+        (
+            _configured_pass_through_handler,
+            "Basic " + base64.b64encode(b"langfuse-public-key:langfuse-secret").decode(),
+            "langfuse-public-key",
+        ),
+    ],
+    ids=["built-in route", "configured pass-through"],
+)
+def test_an_entry_langfuse_key_parser_applies_only_where_its_own_handler_serves(
+    handler: object, sent_key: str, expected_key: str
+) -> None:
+    entry: Final = {
+        "path": "/models",
+        "target": "https://upstream.example/v1/models",
+        "auth": True,
+        "custom_auth_parser": "langfuse",
+    }
+
+    assert pass_through_key(_request_served_by(handler, "/models", []), "/models", [entry], sent_key) == expected_key
 
 
 def test_get_api_key_from_custom_header_bearer_token():
@@ -3929,3 +4002,78 @@ async def test_master_key_impersonates_on_uncached_and_cached_requests(monkeypat
     second: Final = await authenticate()
     assert (first.user_id, first.impersonated_by) == (subject_id, "litellm_proxy_master_key")
     assert (second.user_id, second.impersonated_by) == (subject_id, "litellm_proxy_master_key")
+
+
+def _request_matched_to(template: str, path: str) -> StarletteRequest:
+    from starlette.routing import Route
+
+    return StarletteRequest(
+        {
+            "type": "http",
+            "method": "POST",
+            "path": path,
+            "headers": (),
+            "route": Route(template, endpoint=lambda request: None),
+        }
+    )
+
+
+_ROUTES_A_TEAMLESS_GROUP_GRANT_IS_CHECKED_ON: Final = [
+    ("/openai/{endpoint:path}", "/openai/v1/chat/completions", True),
+    ("/openai_passthrough/{endpoint:path}", "/openai_passthrough/v1/responses", True),
+    ("/anthropic/{endpoint:path}", "/anthropic/v1/messages", True),
+    ("/v1/containers", "/v1/containers", True),
+    ("/openai/v1/responses", "/openai/v1/responses", False),
+    ("/openai/deployments/{model:path}/chat/completions", "/openai/deployments/x/chat/completions", False),
+    ("/v1/chat/completions", "/v1/chat/completions", False),
+    ("/v1/messages", "/v1/messages", False),
+]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("template", "path", "allowed"), _ROUTES_A_TEAMLESS_GROUP_GRANT_IS_CHECKED_ON)
+async def test_a_teamless_group_key_keeps_routes_that_select_no_deployment(
+    template: str, path: str, allowed: bool
+) -> None:
+    from litellm.proxy.auth.user_api_key_auth import enforce_key_and_fallback_model_access
+
+    async def run_key_check() -> None:
+        await enforce_key_and_fallback_model_access(
+            valid_token=UserAPIKeyAuth(api_key="hashed-key", models=["nova-group"]),
+            request_data={"model": _TEAM_B_INTERNAL_NAME},
+            route=path,
+            request=_request_matched_to(template, path),
+            llm_model_list=None,
+            llm_router=_router_where_team_b_shares_access_groups(),
+        )
+
+    if allowed:
+        await run_key_check()
+        return
+    with pytest.raises(ProxyException) as refused:
+        await run_key_check()
+    assert refused.value.code == "403"
+
+
+@pytest.mark.parametrize(("template", "path", "allowed"), _ROUTES_A_TEAMLESS_GROUP_GRANT_IS_CHECKED_ON)
+def test_a_teamless_keys_end_user_group_keeps_routes_that_select_no_deployment(
+    template: str, path: str, allowed: bool
+) -> None:
+    from litellm.proxy._types import LiteLLM_EndUserTable
+    from litellm.proxy.auth.auth_checks import can_customer_access_model
+
+    def run_end_user_check() -> bool:
+        return can_customer_access_model(
+            model=_TEAM_B_INTERNAL_NAME,
+            end_user_object=LiteLLM_EndUserTable(user_id="end-user", blocked=False, models=["nova-group"]),
+            llm_router=_router_where_team_b_shares_access_groups(),
+            valid_token=UserAPIKeyAuth(api_key="hashed-key"),
+            request=_request_matched_to(template, path),
+        )
+
+    if allowed:
+        assert run_end_user_check() is True
+        return
+    with pytest.raises(ProxyException) as refused:
+        run_end_user_check()
+    assert refused.value.code == "403"

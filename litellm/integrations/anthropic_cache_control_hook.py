@@ -80,6 +80,8 @@ MAX_CACHE_CONTROL_BLOCKS: Final = 4
 CACHE_BREAKPOINT_KEYS: Final = ("cache_control", "prompt_cache_breakpoint")
 OPENAI_PROMPT_CACHE_BREAKPOINT_MIN_GPT_VERSION: Final = (5, 6)
 _GPT_VERSION_PATTERN: Final = re.compile(r"^gpt-(\d+)(?:\.(\d+)|-(0|[1-9]\d?)(?![\da-z]))?")
+_AZURE_DEPLOYMENT_GPT_VERSION_PATTERN: Final = re.compile(r"^gpt-(\d+)(?:\.(\d+)|-(\d)(?![\da-z]))?")
+_AZURE_UNDOTTED_GPT_VERSION_DIGITS: Final = 2
 _FINE_TUNED_BASE_PATTERN: Final = re.compile(r"^ft:([^:]+)")
 _O_SERIES_PATTERN: Final = re.compile(r"^o\d+(?:-|$)")
 OPENAI_PROMPT_CACHE_BREAKPOINT_BLOCK_TYPES: Final = frozenset(
@@ -393,8 +395,10 @@ def openai_prompt_cache_breakpoint_support(
         return model_map_flag
     fine_tuned_base: Final = _FINE_TUNED_BASE_PATTERN.match(model.rsplit("/", 1)[-1])
     if fine_tuned_base is not None:
-        return False if _named_model_breakpoint_support(fine_tuned_base.group(1)) is False else None
-    return _named_model_breakpoint_support(model)
+        return (
+            False if _named_model_breakpoint_support(fine_tuned_base.group(1), custom_llm_provider) is False else None
+        )
+    return _named_model_breakpoint_support(model, custom_llm_provider)
 
 
 class _DeclaredBaseModels(BaseModel):
@@ -426,14 +430,29 @@ def deployment_prompt_cache_breakpoint_support(
     return next((support for support in supports if support is not None), None)
 
 
-def _named_model_breakpoint_support(model: str) -> bool | None:
+def _named_model_breakpoint_support(model: str, custom_llm_provider: str | None) -> bool | None:
     bare_model: Final = model.rsplit("/", 1)[-1].lower()
     if _O_SERIES_PATTERN.match(bare_model) is not None:
         return False
+    if custom_llm_provider == "azure":
+        return _azure_deployment_name_breakpoint_support(bare_model)
     version_match: Final = _GPT_VERSION_PATTERN.match(bare_model)
     if version_match is None:
         return None
     version: Final = (int(version_match.group(1)), int(version_match.group(2) or version_match.group(3) or 0))
+    return version >= OPENAI_PROMPT_CACHE_BREAKPOINT_MIN_GPT_VERSION
+
+
+def _azure_deployment_name_breakpoint_support(bare_model: str) -> bool | None:
+    version_match: Final = _AZURE_DEPLOYMENT_GPT_VERSION_PATTERN.match(bare_model)
+    if version_match is None:
+        return None
+    major: Final = version_match.group(1)
+    if len(major) > _AZURE_UNDOTTED_GPT_VERSION_DIGITS:
+        return None
+    if len(major) == _AZURE_UNDOTTED_GPT_VERSION_DIGITS and version_match.group(2) is None:
+        return (int(major[0]), int(major[1])) >= OPENAI_PROMPT_CACHE_BREAKPOINT_MIN_GPT_VERSION
+    version: Final = (int(major), int(version_match.group(2) or version_match.group(3) or 0))
     return version >= OPENAI_PROMPT_CACHE_BREAKPOINT_MIN_GPT_VERSION
 
 

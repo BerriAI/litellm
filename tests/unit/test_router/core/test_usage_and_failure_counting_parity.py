@@ -371,9 +371,27 @@ def test_a_sync_target_whose_stream_breaks_is_counted_past_a_logged_401(
     assert core.health().failures_this_minute("b") == 1
 
 
+AZURE_ENTRA_VARIABLES: Final = (
+    "AZURE_AD_TOKEN",
+    "AZURE_TENANT_ID",
+    "AZURE_CLIENT_ID",
+    "AZURE_CLIENT_SECRET",
+    "AZURE_USERNAME",
+    "AZURE_PASSWORD",
+)
+
+
 @pytest.mark.parametrize(
     ("provider", "unrelated_key"),
-    [("openai", None), ("sambanova", None), ("gemini", None), ("opencode", "OPENAI_API_KEY")],
+    [
+        ("openai", None),
+        ("sambanova", None),
+        ("gemini", None),
+        ("opencode", "OPENAI_API_KEY"),
+        ("azure", None),
+        ("azure", "AZURE_CLIENT_ID"),
+        ("azure_ai", "AZURE_OPENAI_API_KEY"),
+    ],
 )
 async def test_a_keyless_request_leaves_a_retry_target_that_takes_caller_keys_up(
     provider: str,
@@ -382,8 +400,16 @@ async def test_a_keyless_request_leaves_a_retry_target_that_takes_caller_keys_up
     host: SharedLoggingHost,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    monkeypatch.delenv("OPENAI_API_KEY", raising=False)
-    monkeypatch.delenv("OPENCODE_API_KEY", raising=False)
+    for variable in (
+        "OPENAI_API_KEY",
+        "OPENCODE_API_KEY",
+        "AZURE_API_KEY",
+        "AZURE_AI_API_KEY",
+        "AZURE_OPENAI_API_KEY",
+        *AZURE_ENTRA_VARIABLES,
+    ):
+        monkeypatch.delenv(variable, raising=False)
+    monkeypatch.setattr(litellm, "enable_azure_ad_token_refresh", False)
     if unrelated_key is not None:
         monkeypatch.setenv(unrelated_key, "another-provider's-key")
     monkeypatch.delenv("SAMBANOVA_API_KEY", raising=False)
@@ -423,6 +449,59 @@ async def test_a_keyless_request_cools_a_retry_target_whose_shared_environment_k
 ) -> None:
     monkeypatch.setenv(variable, "rejected-by-the-provider")
     takes_caller_keys: Final = {"api_key": None, "configurable_clientside_auth_params": ["api_key"]}
+    core: Final = make_core(
+        model_list=[
+            deployment("g", "a", f"{provider}/a", order=1, **takes_caller_keys),
+            deployment("g", "b", f"{provider}/b", order=2, **takes_caller_keys),
+        ],
+        num_retries=2,
+        cooldown_time=60,
+    )
+    host.answer("*", fresh(auth_error))
+    host.unstamped_models = frozenset({f"{provider}/a", f"{provider}/b"})
+
+    _ = await attempt(core, "g", litellm_logging_obj=request_logging())
+
+    assert sorted(cooled_down(core, ["a", "b"])) == ["a", "b"]
+
+
+@pytest.mark.parametrize(
+    ("provider", "configured", "environment"),
+    [
+        ("azure", {}, {"AZURE_OPENAI_API_KEY": "rejected-by-azure"}),
+        ("azure_text", {}, {"AZURE_OPENAI_API_KEY": "rejected-by-azure"}),
+        ("azure", {"azure_ad_token": "rejected-by-azure"}, {}),
+        ("azure_ai", {"azure_ad_token": "rejected-by-azure"}, {}),
+        ("azure", {"tenant_id": "tenant", "client_id": "client", "client_secret": "rejected-by-azure"}, {}),
+        ("azure", {"client_id": "client", "azure_username": "user", "azure_password": "rejected-by-azure"}, {}),
+        ("azure", {"tenant_id": "tenant"}, {"AZURE_CLIENT_ID": "client", "AZURE_CLIENT_SECRET": "rejected-by-azure"}),
+        ("azure", {}, {"AZURE_AD_TOKEN": "rejected-by-azure"}),
+    ],
+    ids=[
+        "azure-openai-key-variable",
+        "azure-text-openai-key-variable",
+        "entra-token",
+        "azure-ai-entra-token",
+        "entra-client-secret",
+        "entra-password",
+        "entra-client-secret-from-environment",
+        "entra-token-from-environment",
+    ],
+)
+async def test_a_keyless_request_cools_a_retry_target_whose_shared_azure_login_is_rejected(
+    provider: str,
+    configured: dict[str, str],
+    environment: dict[str, str],
+    make_core: MakeCore,
+    host: SharedLoggingHost,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    for variable in ("AZURE_API_KEY", "AZURE_AI_API_KEY", "AZURE_OPENAI_API_KEY", *AZURE_ENTRA_VARIABLES):
+        monkeypatch.delenv(variable, raising=False)
+    for variable, value in environment.items():
+        monkeypatch.setenv(variable, value)
+    monkeypatch.setattr(litellm, "enable_azure_ad_token_refresh", False)
+    takes_caller_keys: Final = {"api_key": None, "configurable_clientside_auth_params": ["api_key"], **configured}
     core: Final = make_core(
         model_list=[
             deployment("g", "a", f"{provider}/a", order=1, **takes_caller_keys),

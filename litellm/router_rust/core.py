@@ -36,6 +36,7 @@ from pydantic import BaseModel, ConfigDict, Field, TypeAdapter, ValidationError,
 from typing_extensions import assert_never
 
 from litellm._internal_context import request_parent_otel_span, service_target
+from litellm._logging import routed_request_correlation
 from litellm.constants import (
     DEFAULT_COOLDOWN_TIME_SECONDS,
     DEFAULT_MAX_RECURSE_DEPTH,
@@ -115,6 +116,11 @@ from litellm.router_api import (
 from litellm.router_attempt import for_requested_model, request_from_call
 from litellm.router_config import RouterConfig, RouterDynamicConfig, detached
 from litellm.router_python_host import PythonHost
+from litellm.router_rust.invoke.agent_groups import (
+    group_behind_the_agent,
+    request_into_the_group,
+    with_system_prompt_in_the_raw_prompt,
+)
 from litellm.router_rust.invoke.cache_controls import (
     IGNORED_CACHE_CONTROLS_HEADER,
     cache_lock,
@@ -3217,6 +3223,7 @@ class RustCore(
         *,
         passthrough: "Callable[[Mapping[str, object], str], Awaitable[object]] | None" = None,
         prepared_already: bool = False,
+        agent_groups: tuple[str, ...] = (),
     ) -> object:
         routed: Final = (
             overrides if passthrough is None else {**(overrides or {}), "passthrough_on_no_deployment": True}
@@ -3233,7 +3240,9 @@ class RustCore(
                 picks_reserve(plan.endpoint not in _UNRESERVED_OPS),
                 self._usage_read_scope(str(prepared_for_run.get("model")), prepared_for_run),
             ):
-                driver, step = await self._run(plan, call, prepared_for_run, fresh=True, passthrough=passthrough)
+                driver, step = await self._run(
+                    plan, call, prepared_for_run, fresh=True, passthrough=passthrough, agent_groups=agent_groups
+                )
             if step["kind"] == "failed":
                 raise driver.failed(step)
             return await driver.finish_async(step)
@@ -3249,12 +3258,14 @@ class RustCore(
         fresh: bool = False,
         passthrough: "Callable[[Mapping[str, object], str], Awaitable[object]] | None" = None,
         caller_key_origin: str | None = None,
+        agent_groups: tuple[str, ...] = (),
     ) -> "tuple[_Driver, Mapping[str, object]]":
         """Drive ``call`` to its ``done`` or ``failed`` step, answering every step on the host.
         ``cut_deployment`` is the attempt whose stream failed, for a recovery call, and
         ``stream_failure`` the level it served with the failure a fallback walk re-enters from.
         ``fresh`` is a call from the top, through the retry and fallback wrappers, and
-        ``passthrough`` serves an attempt whose pick failed."""
+        ``passthrough`` serves an attempt whose pick failed. ``agent_groups`` are the groups whose
+        ``litellm_agent/`` deployments led to this call."""
         driver: Final = _Driver(
             self,
             plan,
@@ -3264,9 +3275,10 @@ class RustCore(
             fresh=fresh,
             passthrough=passthrough,
             caller_key_origin=caller_key_origin,
+            agent_groups=agent_groups,
         )
         try:
-            with under_total_deadline(async_total_deadline()):
+            with under_total_deadline(async_total_deadline()), routed_request_correlation(prepared):
                 return await self._run_steps(driver, call)
         except BaseException:
             driver.clear_errors()
@@ -3314,11 +3326,17 @@ class RustCore(
                     raise RuntimeError(f"router-core returned an unknown step {other!r}")
 
     def _call_sync(
-        self, plan: Plan, request: Mapping[str, object], overrides: Mapping[str, object] | None = None
+        self,
+        plan: Plan,
+        request: Mapping[str, object],
+        overrides: Mapping[str, object] | None = None,
+        *,
+        prepared_already: bool = False,
+        agent_groups: tuple[str, ...] = (),
     ) -> object:
         # The sync routed calls pick with `picks_reserve(True)` inside `owning_picks`.
         with (
-            under_total_deadline(None),
+            under_total_deadline(current_total_deadline() if agent_groups else None),
             (
                 sync_total_timeout_keyword(request, self._resolved.default_litellm_params, self._host.monotonic)
                 if plan.endpoint in _TOTAL_TIMEOUT_SYNC_ENDPOINTS
@@ -3327,9 +3345,9 @@ class RustCore(
             request_parent_otel_span(get_parent_otel_span_from_kwargs(routed)),
             owning_picks(self._selectors.reservations, call_id_of(CALL_IDENTITY.validate_python(routed))),
         ):
-            call, prepared = self._start(plan, routed, overrides)
+            call, prepared = self._start(plan, routed, overrides, prepared_already=prepared_already)
             with picks_reserve(plan.endpoint not in _UNRESERVED_OPS):
-                driver, step = self._run_sync(plan, call, prepared, fresh=True)
+                driver, step = self._run_sync(plan, call, prepared, fresh=True, agent_groups=agent_groups)
             if step["kind"] == "failed":
                 raise driver.failed(step)
             return driver.finish(step)
@@ -3344,6 +3362,7 @@ class RustCore(
         *,
         fresh: bool = False,
         caller_key_origin: str | None = None,
+        agent_groups: tuple[str, ...] = (),
     ) -> "tuple[_Driver, Mapping[str, object]]":
         driver: Final = _Driver(
             self,
@@ -3354,6 +3373,7 @@ class RustCore(
             sync=True,
             fresh=fresh,
             caller_key_origin=caller_key_origin,
+            agent_groups=agent_groups,
         )
         try:
             return self._run_sync_steps(driver, call)
@@ -4983,8 +5003,10 @@ class _Driver:
         fresh: bool = False,
         passthrough: "Callable[[Mapping[str, object], str], Awaitable[object]] | None" = None,
         caller_key_origin: str | None = None,
+        agent_groups: tuple[str, ...] = (),
     ) -> None:
         self._core: Final = core
+        self._agent_groups: Final = agent_groups
         self._sync: Final = sync
         self._passthrough: Final = passthrough
         self._plan: Final = plan
@@ -5720,6 +5742,7 @@ class _Driver:
             generic=self._plan.kind in _GENERIC_API_KINDS,
             caller_key_origin=self._caller_key_origin,
             total_deadline=current_total_deadline(),
+            behind_an_agent=bool(self._agent_groups),
         )
 
     def _is_create_that_may_already_exist(self, error: BaseException) -> bool:
@@ -6224,7 +6247,6 @@ class _Driver:
             if call.refused is not None:
                 await log_refused_call(call, call.refused)
                 raise call.refused
-            host: Final = self._core._host  # pyright: ignore[reportPrivateUsage]  # the driver serves its own core
             try:
                 compacted: Final = await compacted_attempt(self._core._port, self._plan, deployment, call)  # pyright: ignore[reportPrivateUsage]  # see above
             except Exception as refused:  # noqa: BLE001  # raised before the provider call, so no cooldown reads it
@@ -6247,7 +6269,7 @@ class _Driver:
                         self._request.get("specific_deployment"),
                     )
                     if self._plan.kind == "create_file"
-                    else host.invoke(call.host_op)(**compacted)
+                    else self._invoked(call, compacted, request, deployment)
                 )
                 # The generic helper awaits whatever the handler returns, as the Python router does.
                 awaited: Final = self._plan.kind == "generic" or inspect.isawaitable(pending)
@@ -6306,6 +6328,30 @@ class _Driver:
         await self._count_realtime_session(call, stream, deployment)
         return served
 
+    def _invoked(
+        self,
+        call: AttemptCall,
+        kwargs: Mapping[str, object],
+        request: Mapping[str, object],
+        deployment: Mapping[str, object],
+    ) -> object:
+        core: Final = self._core
+        visited: Final = (*self._agent_groups, call.group)
+        group: Final = group_behind_the_agent(core._port, self._plan, kwargs, visited)  # pyright: ignore[reportPrivateUsage]  # the driver serves its own core
+        if group is None:
+            sent: Final = (
+                with_system_prompt_in_the_raw_prompt(kwargs)
+                if self._agent_groups and self._plan.kind == "text"
+                else kwargs
+            )
+            return core._host.invoke(call.host_op)(**sent)  # pyright: ignore[reportPrivateUsage]  # see above
+        return (core._call_sync if self._sync else core._drive)(  # pyright: ignore[reportPrivateUsage]  # see above
+            self._plan,
+            request_into_the_group(group, kwargs, request, deployment),
+            prepared_already=True,
+            agent_groups=visited,
+        )
+
     async def _count_realtime_session(
         self, call: AttemptCall, stream: StreamAttempt, deployment: Mapping[str, object]
     ) -> None:
@@ -6349,7 +6395,7 @@ class _Driver:
         if refused_call is not None:
             return {**self._failed(step, self._default_copy(step), None, refused_call), "recorded": True}
         try:
-            deployment, call, _ = self._call(step)  # rebind-ok: rebound as the Python router rebinds it
+            deployment, call, request = self._call(step)  # rebind-ok: rebound as the Python router rebinds it
             if call.refused is not None:
                 log_refused_call_sync(call, call.refused)
                 raise call.refused
@@ -6367,10 +6413,11 @@ class _Driver:
             first_to_log: Final = not failure_already_logged(call.kwargs, "sync_failure")
             logs_failure = first_to_log  # rebind-ok: see attempt
             in_call = True  # rebind-ok: see attempt
-            invoke: Final = self._core._host.invoke(call.host_op)  # pyright: ignore[reportPrivateUsage]  # a sync endpoint
             first_output_attempt: Final = self._stream_attempt(step, call.kwargs)
             first_output: Final = first_output_deadline_sync(self._op, self._request, first_output_attempt)
-            answered: Final = answered_before_sync(lambda: invoke(**bounded), first_output, first_output_attempt)
+            answered: Final = answered_before_sync(
+                lambda: self._invoked(call, bounded, request, deployment), first_output, first_output_attempt
+            )
             if isinstance(answered, FirstOutputMissed):
                 raise first_output_expiry_sync(first_output_attempt, answered)
             logs_failure = False  # rebind-ok: see attempt

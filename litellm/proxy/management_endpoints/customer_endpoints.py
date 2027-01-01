@@ -143,8 +143,17 @@ async def _evict_end_user_cache_keys(cache_keys: Sequence[str]) -> None:
 
 
 def _end_user_cache_keys(user_ids: Sequence[str]) -> tuple[str, ...]:
-    """The per-id entries plus the registry, which any restriction change can move ids in or out of."""
-    return (*(AuthObject.end_user(user_id).key for user_id in user_ids), AuthObject.end_user_restricted_registry().key)
+    """
+    The per-id entries plus the registry, which any restriction change can move ids in or out of.
+
+    The ``validate_end_user_id_in_db`` answer goes too, or an id that was sent before it was registered stays
+    remembered as unknown, and its requests skip the new row's model list and bill nobody.
+    """
+    return (
+        *(AuthObject.end_user(user_id).key for user_id in user_ids),
+        *(AuthObject.end_user_validation(user_id).key for user_id in user_ids),
+        AuthObject.end_user_restricted_registry().key,
+    )
 
 
 def _to_customer_response(record: BaseModel) -> CustomerResponse:

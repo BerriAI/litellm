@@ -108,6 +108,7 @@ from litellm.proxy.auth.auth_checks import (  # noqa: F401  # legacy module expo
     resolve_default_end_user_budget,
     route_skips_budget_checks,
     stamp_matched_model_access_groups,
+    team_and_key_allow_model,
     team_member_max_budget_alert_check,  # pyright: ignore[reportUnusedImport]  # backwards-compatible package export
     team_model_aliases_for_auth_check,
     teamless_caller_auth,
@@ -124,6 +125,7 @@ from litellm.proxy.auth.auth_object_prefetch import (
 )
 from litellm.proxy.auth.auth_utils import (
     GOOGLE_NATIVE_MODEL_PATH_PARAM,
+    WATSONX_PASS_THROUGH_KEY_ALLOWED_MODEL_GROUP,
     StoredCredentialNameRejected,
     abbreviate_api_key,
     bearer_credential,
@@ -152,6 +154,7 @@ from litellm.proxy.auth.auth_utils import (
     request_fallback_model_names,
     request_fields_for_body_check,
     route_in_additonal_public_routes,
+    watsonx_pass_through_other_equal_model_groups,
 )
 from litellm.proxy.auth.customer_hierarchy_auth import (
     CustomerBudgetExceededError,
@@ -2020,7 +2023,7 @@ def get_api_key(
         passed_in_key = google_auth_key
         api_key = google_auth_key
     elif pass_through_endpoints is not None:
-        for endpoint in pass_through_serving_entries(pass_through_endpoints, route, request):
+        for endpoint in _dispatched_pass_through_entries(pass_through_endpoints, route, request):
             headers = endpoint.get("headers")
             if isinstance(headers, dict):
                 header_key = _REQUEST_HEADERS_ADAPTER.validate_python(headers).get("litellm_user_api_key")
@@ -2028,6 +2031,14 @@ def get_api_key(
                     api_key = request.headers[header_key]
                     passed_in_key = api_key
     return api_key, passed_in_key
+
+
+def _dispatched_pass_through_entries(
+    endpoints: Sequence[object], route: str, request: Request
+) -> tuple[Mapping[str, object], ...]:
+    if not request_dispatched_to_pass_through_endpoint(request):
+        return ()
+    return pass_through_serving_entries(endpoints, route, request)
 
 
 def _route_pass_through_endpoints(
@@ -2073,7 +2084,7 @@ def pass_through_key(
     )
     return reduce(
         _endpoint_key,
-        pass_through_serving_entries(pass_through_endpoints or (), route, request),
+        _dispatched_pass_through_entries(pass_through_endpoints or (), route, request),
         api_key if mapped_header is None else mapped_header,
     )
 
@@ -3949,6 +3960,9 @@ async def _authorize_authenticated_request_checks(
         has_customer: Final = customer_identity is not None and not RustAuth.is_public_route(
             route, core.proxy_settings()
         )
+        await settle_watsonx_pass_through_pick(
+            user_api_key_auth_obj, request_data, route, request, llm_router, prisma_client, user_api_key_cache
+        )
         if has_customer or RouteChecks.runs_inference_checks(route):
             key_metadata: Final = _KEY_METADATA_ADAPTER.validate_python(
                 getattr(user_api_key_auth_obj, "metadata", None) or {}
@@ -4559,6 +4573,62 @@ async def _lookup_end_user_and_apply_budget(
     return valid_token, end_user_object
 
 
+async def _watsonx_pick_team_object(
+    valid_token: UserAPIKeyAuth,
+    prisma_client: PrismaClient | None,
+    user_api_key_cache: UserApiKeyCache,
+) -> LiteLLM_TeamTable | None:
+    """The key's team with its access groups, or the team fields on the key when the team cannot be read."""
+    if valid_token.team_id is None:
+        return None
+    if valid_token.team_id == UI_TEAM_ID:
+        return _team_obj_from_token(valid_token)
+    from litellm.proxy.proxy_server import proxy_logging_obj
+
+    try:
+        return await get_team_object(
+            team_id=valid_token.team_id,
+            prisma_client=prisma_client,
+            user_api_key_cache=user_api_key_cache,
+            parent_otel_span=None,
+            proxy_logging_obj=proxy_logging_obj,
+            for_auth=True,
+            auth_user_id=valid_token.user_id,
+        )
+    except Exception:  # noqa: BLE001  # the team lookup that decides access runs later and reports its own failure
+        return _team_obj_from_token(valid_token)
+
+
+async def settle_watsonx_pass_through_pick(
+    valid_token: UserAPIKeyAuth,
+    request_data: Mapping[str, object],
+    route: str,
+    request: Request,
+    llm_router: litellm.Router | None,
+    prisma_client: PrismaClient | None,
+    user_api_key_cache: UserApiKeyCache,
+) -> None:
+    """When several flagged watsonx deployments match a `/watsonx` request equally, choose the first of them
+    the key and its team are both allowed and keep it on the request. It runs before every model check, so
+    the customer, key, team and budget checks and the handler all use that one deployment. When none is
+    allowed the first stays chosen and the checks refuse it.
+    """
+    others: Final = watsonx_pass_through_other_equal_model_groups(request_data, route, request, llm_router)
+    if not others:
+        return
+    first: Final = get_model_from_request_context(request_data, route, request, llm_router, team_id=valid_token.team_id)
+    if not isinstance(first, str):
+        return
+    team_object: Final = await _watsonx_pick_team_object(valid_token, prisma_client, user_api_key_cache)
+    granted_token: Final = valid_token.model_copy()
+    granted_token.apply_access_group_rule_grants(await access_group_ids_for_identity(valid_token))
+    for group in (first, *others):
+        if await team_and_key_allow_model(group, team_object, granted_token, llm_router, request):
+            if group != first:
+                request.scope[WATSONX_PASS_THROUGH_KEY_ALLOWED_MODEL_GROUP] = group  # rebind-ok: request state
+            return
+
+
 async def enforce_key_and_fallback_model_access(
     *,
     valid_token: UserAPIKeyAuth,
@@ -4593,6 +4663,7 @@ async def enforce_key_and_fallback_model_access(
                 valid_token=valid_token,
                 llm_router=llm_router,
                 team_aliases_grant_access=team_aliases_grant_access,
+                request=request,
             )
 
         fallback_names: Final = tuple(

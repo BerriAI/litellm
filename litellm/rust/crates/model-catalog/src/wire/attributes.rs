@@ -61,6 +61,7 @@ attributes! {
     bedrock_converse_min_max_tokens: u64 as NumericCount,
     bedrock_converse_reasoning_signer: String,
     bedrock_converse_supports_sampling_params: bool,
+    bedrock_converse_supports_seed: bool,
     bedrock_converse_supports_strict_tools: bool,
     bedrock_invoke_takes_openai_chat_body: bool,
     /// Highest reasoning effort the Bedrock output_config accepts for this model.
@@ -71,6 +72,7 @@ attributes! {
     bedrock_supports_converse_cache_point_after_non_pdf_document: bool,
     /// Whether Bedrock Converse takes a tool schema `maxItems` above 10000 for this model.
     bedrock_supports_converse_tool_max_items_above_10000: bool,
+    bedrock_supports_converse_tool_result_status: bool,
     /// Whether Bedrock Converse serves the ultrafast service tier for this model.
     bedrock_supports_converse_ultrafast_service_tier: bool,
     /// Whether Bedrock Converse takes the model's unsigned reasoning back as reasoningContent in history.
@@ -80,6 +82,8 @@ attributes! {
     /// Whether Bedrock takes a ttl on prompt cache_control for this model. Without it, a 1h cache write price means it does.
     bedrock_supports_prompt_cache_ttl: bool,
     bedrock_supports_tool_call_streaming: bool,
+    /// When an unforced Converse JSON tool tells the model to call it: `always`, `beside_caller_tools` or `never`.
+    bedrock_uses_unforced_json_tool_ask: String,
     comment: String,
     /// Reasoning effort the provider applies when the request omits reasoning_effort. Gates whether a non-default temperature or the top_p/logprobs sampling params are accepted, which hold only when the effort resolves to 'none'.
     default_reasoning_effort: EffortLevel,
@@ -204,6 +208,8 @@ attributes! {
     web_search_billing_unit: WebSearchBillingUnit,
     /// USD cost per call of the GA web_search tool, keyed by search context size, where it differs from search_context_cost_per_query.
     web_search_tool_cost_per_query: SearchContextCostPerQuery,
+    /// Whether xAI takes `reasoning_effort: none` for this model.
+    xai_supports_none_reasoning_effort: bool,
 }
 
 /// The model whose provider token counter counts tokens for this entry.
@@ -741,6 +747,8 @@ mod tests {
     #[case::reasoning_signer_not_a_name("bedrock_converse_reasoning_signer", json!(["oai"]), false)]
     #[case::invoke_chat_body("bedrock_invoke_takes_openai_chat_body", json!(true), true)]
     #[case::invoke_chat_body_not_a_flag("bedrock_invoke_takes_openai_chat_body", json!("yes"), false)]
+    #[case::tool_result_status("bedrock_supports_converse_tool_result_status", json!(true), true)]
+    #[case::tool_result_status_not_a_flag("bedrock_supports_converse_tool_result_status", json!("yes"), false)]
     #[case::bedrock_native_output_default_v2("bedrock_supports_native_structured_output_by_default_v2", json!(true), true)]
     #[case::bedrock_native_output_default_v2_not_a_flag("bedrock_supports_native_structured_output_by_default_v2", json!("false"), false)]
     #[case::prompt_cache_ttl("bedrock_supports_prompt_cache_ttl", json!(false), true)]
@@ -751,6 +759,8 @@ mod tests {
     #[case::bedrock_unsigned_reasoning_replay("bedrock_supports_converse_unsigned_reasoning_replay", json!(true), true)]
     #[case::bedrock_unsigned_reasoning_replay_not_a_flag("bedrock_supports_converse_unsigned_reasoning_replay", json!("yes"), false)]
     #[case::bedrock_unsigned_reasoning_replay_in_provider_config("bedrock_provider_config", json!({"supports_converse_unsigned_reasoning_replay": true}), true)]
+    #[case::unforced_json_tool_ask("bedrock_uses_unforced_json_tool_ask", json!("beside_caller_tools"), true)]
+    #[case::unforced_json_tool_ask_not_a_name("bedrock_uses_unforced_json_tool_ask", json!(false), false)]
     #[case::gemini_thinking_level("gemini_uses_thinking_level", json!(false), true)]
     #[case::gemini_thinking_level_not_a_flag("gemini_uses_thinking_level", json!("yes"), false)]
     #[case::gemini_media_resolution("gemini_supports_media_resolution", json!(false), true)]
@@ -760,6 +770,8 @@ mod tests {
     #[case::elevenlabs_realtime_dialogue_not_a_flag("elevenlabs_supports_realtime_dialogue", json!("yes"), false)]
     #[case::opencode_thinking_content_parts("opencode_supports_thinking_content_parts", json!(true), true)]
     #[case::opencode_thinking_content_parts_not_a_flag("opencode_supports_thinking_content_parts", json!("yes"), false)]
+    #[case::xai_none_reasoning_effort("xai_supports_none_reasoning_effort", json!(false), true)]
+    #[case::xai_none_reasoning_effort_not_a_flag("xai_supports_none_reasoning_effort", json!("no"), false)]
     #[case::mistral_expressiveness("mistral_supports_expressiveness", json!(false), true)]
     #[case::mistral_phoneme_hints_not_a_flag("mistral_supports_phoneme_hints", json!("yes"), false)]
     #[case::gemini_max_image_size("gemini_max_image_size", json!("8K"), true)]

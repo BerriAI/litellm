@@ -13,7 +13,7 @@ import sys
 import threading
 import traceback
 import weakref
-from collections.abc import Awaitable, Callable, Iterator, Mapping
+from collections.abc import Awaitable, Callable, Generator, Iterator, Mapping
 from datetime import datetime
 from logging import Formatter
 from types import FrameType, MappingProxyType, TracebackType
@@ -54,6 +54,15 @@ from litellm.litellm_core_utils.secret_redaction import (
     redact_structured_value,
 )
 from litellm.litellm_core_utils.secret_redaction import (
+    client_message_status_text as _client_message_status_text,
+)
+from litellm.litellm_core_utils.secret_redaction import (
+    redact_aws_sigv4_echoes as _redact_aws_sigv4_echoes,
+)
+from litellm.litellm_core_utils.secret_redaction import (
+    redact_aws_sigv4_echoes_in_body as _redact_aws_sigv4_echoes_in_body,
+)
+from litellm.litellm_core_utils.secret_redaction import (
     redact_string as redact_secret_string,
 )
 from litellm.rust_bridge import diagnostics
@@ -62,6 +71,9 @@ set_verbose = False
 
 session_id_var: Final[contextvars.ContextVar[str]] = contextvars.ContextVar("session_id", default="")
 trace_id_var: Final[contextvars.ContextVar[str]] = contextvars.ContextVar("trace_id", default="")
+_routed_request_ids: Final[contextvars.ContextVar[tuple[str, str]]] = contextvars.ContextVar(
+    "routed_request_ids", default=("", "")
+)
 
 _MAX_CORRELATION_ID_LENGTH: Final = 256
 
@@ -91,6 +103,32 @@ def set_trace_id(trace_id: str) -> "contextvars.Token[str]":
     return trace_id_var.set(_sanitize_correlation_id(trace_id))
 
 
+def current_correlation_ids() -> tuple[str, str]:
+    """The (session_id, trace_id) of the LLM call in progress, or of the routed request between its attempts."""
+    call_ids: Final = (session_id_var.get(), trace_id_var.get())
+    return call_ids if any(call_ids) else _routed_request_ids.get()
+
+
+@contextlib.contextmanager
+def routed_request_correlation(request: Mapping[str, object]) -> Generator[None]:
+    """Correlate the lines the router logs inside this block, outside any one attempt, with ``request``.
+
+    Kept apart from ``trace_id_var``/``session_id_var``: each attempt restores those to their own earlier values.
+    """
+    if not litellm.request_correlation_in_logs:
+        yield
+        return
+    session_id, trace_id = (
+        _sanitize_correlation_id(str(request.get(field) or "")) for field in ("litellm_session_id", "litellm_trace_id")
+    )
+    token: Final = _routed_request_ids.set((session_id, trace_id))
+    try:
+        yield
+    finally:
+        with contextlib.suppress(ValueError):
+            _routed_request_ids.reset(token)
+
+
 if set_verbose is True:
     logging.warning(
         "`litellm.set_verbose` is deprecated. Please set `os.environ['LITELLM_LOG'] = 'DEBUG'` for debug logs."
@@ -103,6 +141,45 @@ def redact_string(value: str) -> str:
     if not _ENABLE_SECRET_REDACTION:
         return value
     return redact_secret_string(value)
+
+
+def redact_aws_sigv4_echoes(value: str) -> str:
+    if not _ENABLE_SECRET_REDACTION:
+        return value
+    return _redact_aws_sigv4_echoes(value)
+
+
+def redact_aws_sigv4_echoes_in_body(body: bytes) -> bytes:
+    if not _ENABLE_SECRET_REDACTION:
+        return body
+    return _redact_aws_sigv4_echoes_in_body(body)
+
+
+_ECHO_FIELDS: Final = TypeAdapter(dict[object, object])
+_ECHO_ITEMS: Final = TypeAdapter(list[object])
+
+
+def _without_aws_sigv4_echoes(value: object, depth: int = 0) -> object:
+    if isinstance(value, str):
+        return _redact_aws_sigv4_echoes(value)
+    if isinstance(value, (dict, list, tuple)) and depth > DEFAULT_MAX_RECURSE_DEPTH:
+        return REDACTED
+    if isinstance(value, dict):
+        return {
+            key: _without_aws_sigv4_echoes(child, depth + 1)
+            for key, child in _ECHO_FIELDS.validate_python(value).items()
+        }
+    if isinstance(value, (list, tuple)):
+        return [_without_aws_sigv4_echoes(child, depth + 1) for child in _ECHO_ITEMS.validate_python(value)]
+    return value
+
+
+def redact_aws_sigv4_echoes_in_fields(
+    fields: Mapping[str, object],
+) -> dict[str, object]:  # mutable-ok: error replies carry their provider_specific_fields as a dict
+    if not _ENABLE_SECRET_REDACTION:
+        return dict(fields)
+    return {key: _without_aws_sigv4_echoes(value) for key, value in fields.items()}
 
 
 _redact_string = redact_string
@@ -162,6 +239,10 @@ def redact_internal_details_from_client_message(value: str) -> str:
     if not _ENABLE_SECRET_REDACTION:
         return value
     return redact_internal_details(value)
+
+
+def client_message_status_text(value: str) -> str:
+    return _client_message_status_text(value) if _ENABLE_SECRET_REDACTION else value
 
 
 _CLIENT_FIELDS: Final = TypeAdapter(dict[str, object])
@@ -730,10 +811,9 @@ class CorrelationContextFilter(logging.Filter):
     def filter(self, record: logging.LogRecord) -> bool:
         if not litellm.request_correlation_in_logs:
             return True
-        trace_id: Final = trace_id_var.get()
+        session_id, trace_id = current_correlation_ids()
         if trace_id:
             record.trace_id = trace_id  # rebind-ok: stamping the LogRecord is the Filter interface's contract
-        session_id: Final = session_id_var.get()
         if session_id:
             record.session_id = session_id  # rebind-ok: stamping the LogRecord is the Filter interface's contract
         return True

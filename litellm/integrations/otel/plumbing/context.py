@@ -473,9 +473,13 @@ def _outgoing_trace_context(parent_span: object) -> Context | None:
 def _propagated_context(headers: Mapping[str, str], request_context: Context) -> Context:
     """``request_context`` when it continues the trace ``headers`` already name, else the
     caller's own context, so an explicit upstream ``traceparent`` (``x-pass-traceparent``)
-    is never swapped for an unrelated trace and its ``tracestate`` survives."""
+    is never swapped for an unrelated trace and its ``tracestate`` survives. Always
+    ``request_context`` when the proxy ignores context propagation, so the upstream joins
+    the proxy's own trace even when a route forwards the caller's ``traceparent``."""
+    from litellm.integrations.otel.model.config import ignores_context_propagation
+
     caller: Final = extract_traceparent(headers)
-    if caller is None:
+    if caller is None or ignores_context_propagation():
         return request_context
     caller_span: Final = get_current_span(caller).get_span_context()
     request_span: Final = get_current_span(request_context).get_span_context()
@@ -490,14 +494,42 @@ def inject_trace_context(headers: Mapping[str, str], parent_span: object = None)
     Parent preference: ``parent_span`` (the request span auth stashed on the key), then
     the anchored request root span, then the ambient active span. Only trace context is
     injected, never Baggage. Unchanged when no valid span exists anywhere. A ``traceparent``
-    already in ``headers`` from a different trace is forwarded as-is instead of replaced.
+    already in ``headers`` from a different trace is forwarded as-is instead of replaced, unless the proxy ignores
+    context propagation.
     """
     context: Final = _outgoing_trace_context(parent_span)
     if context is None:
         return dict(headers)
     carrier: Final = {key: value for key, value in headers.items() if key.lower() not in _W3C_TRACE_HEADERS}
-    _PROPAGATOR.inject(carrier, context=_propagated_context(headers, context))
+    propagated: Final = _propagated_context(headers, context)
+    _PROPAGATOR.inject(carrier, context=propagated)
+    caller: Final = _ignored_caller_of(propagated)
+    if caller is not None:
+        sent: Final = carrier.get("tracestate")
+        carrier["tracestate"] = f"{caller},{sent}" if sent else caller
     return carrier
+
+
+def _ignored_caller_of(propagated: Context) -> str | None:
+    """The ``tracestate`` member naming the trace id of the caller this request did not continue, when the proxy
+    ignores context propagation, so a call the upstream makes back to the proxy keeps the caller's LiteLLM trace
+    id and spend-log session."""
+    from litellm.integrations.otel.model.config import CALLER_TRACE_STATE_KEY, ignores_context_propagation
+
+    if not ignores_context_propagation():
+        return None
+    try:
+        from litellm.integrations.otel.plumbing.named_trace import ignored_caller_trace_id
+    except ImportError:  # the OTel SDK is not installed, so no server span of ours remembered a caller
+        return None
+
+    sent_span: Final = get_current_span(propagated)
+    root: Final = request_root_span()
+    in_root_trace: Final = (
+        root is not None and root.get_span_context().trace_id == sent_span.get_span_context().trace_id
+    )
+    caller: Final = ignored_caller_trace_id(sent_span) or (ignored_caller_trace_id(root) if in_root_trace else None)
+    return None if caller is None else f"{CALLER_TRACE_STATE_KEY}={caller:032x}"
 
 
 # The OTLP destinations this request's key or team pointed its traces at, resolved

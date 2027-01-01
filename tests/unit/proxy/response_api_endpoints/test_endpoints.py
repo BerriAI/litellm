@@ -4989,6 +4989,80 @@ class TestResponsesWSFirstFrameModelAuth:
         assert policy_pick.inputs == ["hi"]
         assert json.loads(guarded.frame) == {"type": "response.create", "input": "hi"}
 
+    @pytest.mark.parametrize(
+        ("key_guardrails", "frame_pick", "blocked"),
+        [
+            pytest.param([], {"input": "hi", "policies": []}, False, id="default-pipeline-allows"),
+            pytest.param([], {"response": {"input": "hi", "policies": []}}, False, id="nested-frame"),
+            pytest.param(["soft-scan"], {"input": "hi", "policies": []}, True, id="enabled-on-the-key"),
+            pytest.param(
+                [], {"input": "hi", "policies": [], "guardrails": ["soft-scan"]}, True, id="enabled-by-the-frame"
+            ),
+        ],
+    )
+    @pytest.mark.asyncio
+    async def test_frame_policies_keep_the_default_pipeline_whose_guardrail_no_caller_enabled(
+        self, key_guardrails: list[str], frame_pick: dict[str, object], blocked: bool
+    ):
+        from litellm.proxy.litellm_pre_call_utils import move_guardrails_to_metadata
+        from litellm.proxy.policy_engine.attachment_registry import get_attachment_registry
+        from litellm.proxy.policy_engine.policy_registry import get_policy_registry
+        from litellm.proxy.response_api_endpoints.endpoints import _responses_ws_frame_guard
+        from litellm.types.proxy.policy_engine import (
+            GuardrailPipeline,
+            PipelineStep,
+            Policy,
+            PolicyAttachment,
+            PolicyGuardrails,
+        )
+
+        soft_scan = _FrameGuardrail("soft-scan", blocks=True)
+        output_scan = _FrameGuardrail("custom-output-scan", event_hook=GuardrailEventHooks.post_call)
+        key = UserAPIKeyAuth(api_key="hashed", metadata={"guardrails": key_guardrails} if key_guardrails else {})
+        admitted: dict[str, object] = {"model": "gpt-4o-mini", "litellm_metadata": {"tags": ["custom-out"]}}
+        policy_registry = get_policy_registry()
+        attachment_registry = get_attachment_registry()
+        policy_registry._policies = {
+            "default-soft": Policy(
+                guardrails=PolicyGuardrails(add=["soft-scan"]),
+                pipeline=GuardrailPipeline(
+                    mode="pre_call", steps=[PipelineStep(guardrail="soft-scan", on_pass="next", on_fail="allow")]
+                ),
+            ),
+            "custom-output": Policy(
+                guardrails=PolicyGuardrails(add=["custom-output-scan"]),
+                pipeline=GuardrailPipeline(
+                    mode="post_call", steps=[PipelineStep(guardrail="custom-output-scan", on_pass="next")]
+                ),
+            ),
+        }
+        policy_registry._initialized = True
+        attachment_registry._attachments = [
+            PolicyAttachment(policy="default-soft", scope="*", default=True),
+            PolicyAttachment(policy="custom-output", tags=["custom-out"]),
+        ]
+        attachment_registry._initialized = True
+        try:
+            with (
+                _guardrails_on(soft_scan, output_scan) as proxy_logging_obj,
+                patch("litellm.proxy.proxy_server.premium_user", True),
+            ):
+                await move_guardrails_to_metadata(admitted, "litellm_metadata", key)
+                guard = _responses_ws_frame_guard(admitted, key, proxy_logging_obj, MagicMock())
+                frame: Final = json.dumps({"type": "response.create", **frame_pick})
+                if blocked:
+                    with pytest.raises(ValueError, match=r"^Content blocked by soft-scan$"):
+                        await guard(frame)
+                else:
+                    await guard(frame)
+        finally:
+            policy_registry._policies = {}
+            policy_registry._initialized = False
+            attachment_registry._attachments = []
+            attachment_registry._initialized = False
+
+        assert soft_scan.inputs == ["hi"]
+
     @pytest.mark.asyncio
     async def test_frame_guard_copies_an_admitted_bucket_that_holds_the_otel_parent_span(self):
         import threading
@@ -8253,6 +8327,48 @@ class TestResponsesInputTokens:
             {"role": "system", "content": "Long handbook"},
             {"role": "user", "content": "What does a reviewer do first?"},
         ]
+
+    def test_resent_reasoning_notes_are_not_counted_as_user_turns(self) -> None:
+        from litellm.litellm_core_utils.token_counter import TurnFraming
+
+        def note(text: str) -> dict[str, object]:
+            return {"type": "reasoning", "id": "rs_1", "summary": [{"type": "summary_text", "text": text}]}
+
+        def reply(text: str) -> dict[str, object]:
+            return {"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": text}]}
+
+        response, counter = self._post_input_tokens(
+            {
+                "model": "perplexity/xai/grok-4.3",
+                "input": [
+                    {"role": "user", "content": "What is the capital of France?"},
+                    note("That is Paris."),
+                    reply("Paris."),
+                    {"role": "user", "content": "And of Spain?"},
+                    note("That is Madrid."),
+                    reply("Madrid."),
+                    {"role": "user", "content": "And of Italy?"},
+                ],
+            }
+        )
+
+        assert response.status_code == 200, response.text
+        counted: Final = counter.call_args.kwargs["request"].messages
+        assert [(message["role"], message["content"]) for message in counted if message["role"] == "user"] == [
+            ("user", "What is the capital of France?"),
+            ("user", "And of Spain?"),
+            ("user", "And of Italy?"),
+        ]
+        assert ("assistant", "That is Paris.") in [(message["role"], message["content"]) for message in counted]
+        assert TurnFraming(user_turn=19).tokens(counted) == 2 * 19
+
+    def test_a_single_message_object_as_input_is_still_counted(self) -> None:
+        response, counter = self._post_input_tokens(
+            {"model": "perplexity/xai/grok-4.3", "input": {"role": "user", "content": "hi"}}
+        )
+
+        assert response.status_code == 200, response.text
+        assert counter.call_args.kwargs["request"].messages == [{"role": "user", "content": "hi"}]
 
     def test_resent_gemini_web_searches_are_left_out_of_the_counted_messages(self) -> None:
         question: Final = {"role": "user", "content": "Find a fruit tree"}

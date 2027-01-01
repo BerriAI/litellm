@@ -21,6 +21,7 @@ from litellm.constants import OPENAI_CHAT_COMPLETION_PARAMS
 from litellm.litellm_core_utils.asyncify import run_async_function
 from litellm.litellm_core_utils.core_helpers import as_object_list, as_str_mapping, drops_unsupported_params
 from litellm.litellm_core_utils.dot_notation_indexing import delete_nested_value
+from litellm.litellm_core_utils.fallback_utils import MESSAGES_FIELDS_LEFT_OUT_OF_RESPONSES_KWARG, uses_fallbacks
 from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLoggingObject
 from litellm.litellm_core_utils.model_param_helper import peek_reasoning_summary_aliases
 from litellm.litellm_core_utils.prompt_templates.reasoning_utils import (
@@ -105,6 +106,8 @@ _DATA_RESIDENCY_FIELDS: Final[frozenset[str]] = frozenset({"inference_geo"})
 _MESSAGES_FIELDS_WITHOUT_RESPONSES_EQUIVALENT: Final = frozenset(
     AnthropicMessagesRequestOptionalParams.__annotations__
 ).difference(ResponsesAPIOptionalRequestParams.__annotations__, OPENAI_CHAT_COMPLETION_PARAMS, _DATA_RESIDENCY_FIELDS)
+# The other fields the Responses bridge leaves out make a Claude chat fallback refuse the request
+_MESSAGES_FIELDS_A_CHAT_FALLBACK_TAKES_BACK: Final = frozenset({"top_k", "cache_control"})
 _REQUEST_KWARGS: Final = TypeAdapter(Mapping[str, object])
 _PREPARED_REQUEST_PARAMS: Final = frozenset(
     {
@@ -1194,9 +1197,17 @@ class LiteLLMMessagesToCompletionTransformationHandler:
         if chat_reasoning is not None and chat_reasoning.summary is not None:
             completion_kwargs["reasoning_summary"] = chat_reasoning.summary
 
-        for unsendable_field in _fields_the_responses_bridge_cannot_send(completion_kwargs):
+        unsendable_fields: Final = _fields_the_responses_bridge_cannot_send(completion_kwargs)
+        taken_back: Final = {
+            field: completion_kwargs[field]
+            for field in unsendable_fields
+            if field in _MESSAGES_FIELDS_A_CHAT_FALLBACK_TAKES_BACK
+        }
+        for unsendable_field in unsendable_fields:
             verbose_logger.debug("Dropping /v1/messages field %s, the Responses API has none", unsendable_field)
             del completion_kwargs[unsendable_field]
+        if taken_back and uses_fallbacks(completion_kwargs):
+            completion_kwargs[MESSAGES_FIELDS_LEFT_OUT_OF_RESPONSES_KWARG] = taken_back
 
         return completion_kwargs, tool_name_mapping
 

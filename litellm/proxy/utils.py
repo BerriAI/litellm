@@ -252,6 +252,7 @@ from litellm.litellm_core_utils.deployment_pricing import pricing_models
 from litellm.litellm_core_utils.duration_parser import get_budget_window_start
 from litellm.litellm_core_utils.env_utils import get_env_float, get_env_int
 from litellm.litellm_core_utils.get_llm_provider_logic import resolve_model_and_provider_for_metadata
+from litellm.litellm_core_utils.guardrail_token_map import token_maps_of
 from litellm.litellm_core_utils.internal_call_metadata import is_background_response
 from litellm.litellm_core_utils.litellm_logging import (
     BilledRoundsDispatch,
@@ -361,6 +362,7 @@ from litellm.proxy.guardrails.guardrail_hooks.unified_guardrail.unified_guardrai
     UnifiedLLMGuardrails,
     resolve_endpoint_translation,
 )
+from litellm.proxy.guardrails.latency_added import GuardrailRun
 from litellm.proxy.hooks import PROXY_HOOKS, get_proxy_hook
 from litellm.proxy.hooks.cache_control_check import (  # noqa: F401, RUF100  # legacy module exports
     PROXY_CacheControlCheck,
@@ -3937,6 +3939,7 @@ class ProxyLogging:
         mutation is discarded and a warning is logged so the misconfiguration
         is visible instead of silently forwarding unredacted content.
         """
+        unified_guardrail.open_token_map_slot(callback, data, call_type, user_api_key_dict)
         scans_raw_request: Final = callback.scan_raw_request
         should_use_raw_snapshot: Final = scans_raw_request and raw_request_snapshot is not None
         input_data: Final = independent_snapshot(raw_request_snapshot) if should_use_raw_snapshot else data
@@ -4953,8 +4956,9 @@ class ProxyLogging:
         error_type: str | None = None
         caught_exc: BaseException | None = None  # rebind-ok: captured across try/except for finally metrics
         completed = False  # rebind-ok: distinguishes normal completion from CancelledError/GeneratorExit
+        beside_a_call: Final = GuardrailRun.beside_a_call(callback) if hook_type == "during_call" else None
         try:
-            result: Final = await coro
+            result: Final = await (coro if beside_a_call is None else beside_a_call.timed(coro))
         except SensitiveDataRouteException as e:
             status = "intervened"
             caught_exc = e  # rebind-ok: captured across try/except for finally metrics
@@ -5519,6 +5523,7 @@ class ProxyLogging:
 
         logging_obj: Final[object] = request_data.get("litellm_logging_obj")  # pyright: ignore[reportUnknownVariableType, reportUnknownMemberType]  # legacy request data is narrowed to Logging below
         if isinstance(logging_obj, Logging):
+            token_maps_of(logging_obj).drop_after_failure()
             await logging_obj.stream_success_logged()
         if isinstance(logging_obj, Logging) and logging_obj.baseline_cache_context is not None:
             await logging_obj.invalidate_baseline_cache_estimate("failed_request", completed=True)
@@ -11940,11 +11945,42 @@ def get_custom_url(request_base_url: str, route: str | None = None) -> str:
         return join_paths(base_url, server_root_path)
 
 
+def get_browser_redirect_url(request_base_url: str, route: str | None = None) -> str:
+    """Where to send the caller's own browser on this proxy. An empty PROXY_BASE_URL keeps it a path, so the
+    browser stays on the address it used instead of the one the proxy received."""
+    return get_custom_url("" if get_proxy_base_url() == "" else request_base_url, route=route)
+
+
 def get_proxy_base_url() -> str | None:
     """
     Get the proxy base url from the environment variables.
     """
     return os.getenv("PROXY_BASE_URL")
+
+
+def get_gateway_base_url() -> str | None:
+    """The gateway's public URL, which a backend component is given as LITELLM_GATEWAY_URL."""
+    gateway_url: Final = os.getenv("LITELLM_GATEWAY_URL", "").strip().rstrip("/")
+    return gateway_url or None
+
+
+def get_gateway_custom_url(request_base_url: str, route: str | None = None) -> str:
+    """
+    Public URL of a route only the gateway serves, such as /a2a/{agent_id}.
+
+    A backend component that knows its gateway's address links there, since the
+    backend itself answers 404 for the route. Any other proxy links to itself.
+    """
+    gateway_url: Final = get_gateway_base_url()
+    if gateway_url is None:
+        return get_custom_url(request_base_url, route=route)
+
+    from litellm.proxy.middleware.per_request_root_path_middleware import (  # noqa: PLC0415  # lazy: middleware imports utils
+        get_request_root_path,
+    )
+
+    base_url: Final = join_paths(gateway_url, get_request_root_path())
+    return base_url if route is None else join_paths(base_url, route)
 
 
 def get_server_root_path() -> str:

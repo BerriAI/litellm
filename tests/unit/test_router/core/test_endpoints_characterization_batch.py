@@ -504,9 +504,7 @@ async def test_fastest_response_returns_the_first_success_marked_in_hidden_param
     assert response._hidden_params["fastest_response_batch_completion"] is True
 
 
-async def test_fastest_response_raises_the_client_error_every_model_answered(
-    make_core: MakeCore, host: EndpointHost
-):
+async def test_fastest_response_raises_the_client_error_every_model_answered(make_core: MakeCore, host: EndpointHost):
     host.answer("*", bad_request(message="additional_drop_params must be a list of parameter names"))
     core: Final = make_core(model_list=[deployment("a", "d1"), deployment("b", "d2")], num_retries=0)
     with pytest.raises(litellm.BadRequestError, match="additional_drop_params must be a list") as raised:
@@ -691,6 +689,194 @@ async def test_litellm_agent_group_naming_another_group_routes_into_it_with_the_
     # The agent deployment's api_key travels as a request credential, so the target gets a request-scoped id.
     assert call.deployment_id != "d1"
     assert response._hidden_params["additional_headers"]["x-litellm-model-group"] == "g"
+
+
+def _agent_pair(**params: object) -> list[dict[str, object]]:  # kwargs-ok: litellm_params of both agent deployments
+    return [deployment("pair", name, model="litellm_agent/g", **params) for name in ("p1", "p2")]
+
+
+def _call_targets(host: EndpointHost) -> list[tuple[str, str | None, object]]:
+    return [(call.op, call.model, call.kwargs.get("api_base")) for call in host.calls]
+
+
+GROUP_BASE: Final = "https://group.test/v1"
+
+
+@pytest.mark.parametrize(
+    ("op", "payload"),
+    [("acompletion", {"messages": MESSAGES}), ("atext_completion", {"prompt": "hi"})],
+)
+async def test_an_agent_pair_naming_another_group_calls_that_groups_deployment(
+    make_core: MakeCore, host: EndpointHost, op: str, payload: Mapping[str, object]
+):
+    core: Final = make_core(
+        model_list=[
+            *_agent_pair(litellm_system_prompt="be kind"),
+            deployment("g", "d1", model="openai/gpt-4o", api_base=GROUP_BASE),
+        ]
+    )
+    await getattr(core, op)(model="pair", **payload)
+    assert _call_targets(host) == [(op, "openai/gpt-4o", GROUP_BASE)]
+    assert host.calls[0].kwargs["litellm_system_prompt"] == "be kind"
+
+
+@pytest.mark.parametrize(
+    ("op", "payload"),
+    [("completion", {"messages": MESSAGES}), ("text_completion", {"prompt": "hi"})],
+)
+def test_a_sync_call_to_an_agent_naming_another_group_calls_that_groups_deployment(
+    make_core: MakeCore, host: EndpointHost, op: str, payload: Mapping[str, object]
+):
+    core: Final = make_core(
+        model_list=[deployment("agent", "a1", model="litellm_agent/g"), deployment("g", "d1", api_base=GROUP_BASE)]
+    )
+    getattr(core, op)(model="agent", **payload)
+    assert _call_targets(host) == [(op, "openai/d1", GROUP_BASE)]
+
+
+async def test_a_text_completion_on_a_lone_agent_calls_the_deployment_of_the_group_it_names(
+    make_core: MakeCore, host: EndpointHost
+):
+    core: Final = make_core(
+        model_list=[deployment("agent", "a1", model="litellm_agent/g"), deployment("g", "d1", api_base=GROUP_BASE)]
+    )
+    await core.atext_completion(model="agent", prompt="hi")
+    assert _call_targets(host) == [("atext_completion", "openai/d1", GROUP_BASE)]
+
+
+@pytest.mark.parametrize(
+    ("served_model", "prompt", "sent"),
+    [
+        ("openai/gpt-4o", "hi", ("hi", "be kind")),
+        ("openai/my-llama", "hi", ("be kind\n\nhi", None)),
+        ("hosted_vllm/my-llama", ["hi", "yo"], (["be kind\n\nhi", "be kind\n\nyo"], None)),
+        ("fireworks_ai/my-llama", "hi", ("be kind\n\nhi", None)),
+        ("hyperbolic/my-llama", "hi", ("be kind\n\nhi", None)),
+        ("llamafile/my-llama", "hi", ("be kind\n\nhi", None)),
+        ("wandb/my-llama", "hi", ("be kind\n\nhi", None)),
+        ("moonshot/kimi-k3", "hi", ("hi", "be kind")),
+        ("text-completion-inception/mercury", "hi", ("hi", "be kind")),
+        ("text-completion-openai/gpt-3.5-turbo-instruct", [1, 2], ([1, 2], "be kind")),
+    ],
+    ids=[
+        "chat-model",
+        "openai-compatible",
+        "prompt-list",
+        "vendor",
+        "hyperbolic",
+        "llamafile",
+        "wandb",
+        "unchecked-vendor",
+        "unchecked-fim",
+        "token-ids",
+    ],
+)
+async def test_a_text_completion_through_an_agent_leads_a_raw_prompt_with_the_agents_system_prompt(
+    make_core: MakeCore, host: EndpointHost, served_model: str, prompt: object, sent: tuple[object, str | None]
+):
+    core: Final = make_core(
+        model_list=[
+            deployment("agent", "a1", model="litellm_agent/g", litellm_system_prompt="be kind"),
+            deployment("g", "d1", model=served_model),
+        ]
+    )
+    await core.atext_completion(model="agent", prompt=prompt)
+    (call,) = host.calls
+    assert call.model == served_model
+    assert (call.kwargs["prompt"], call.kwargs.get("litellm_system_prompt")) == sent
+
+
+async def test_a_fallback_to_an_agent_calls_the_deployment_of_the_group_it_names(
+    make_core: MakeCore, host: EndpointHost
+):
+    core: Final = make_core(
+        model_list=[
+            deployment("down", "x1"),
+            deployment("agent", "a1", model="litellm_agent/g"),
+            deployment("g", "d1", api_base=GROUP_BASE),
+        ],
+        fallbacks=[{"down": ["agent"]}],
+        num_retries=0,
+    )
+    host.answer("openai/x1", bad_request("down"))
+    await core.acompletion(model="down", messages=MESSAGES)
+    assert _call_targets(host) == [
+        ("acompletion", "openai/x1", None),
+        ("acompletion", "openai/d1", GROUP_BASE),
+    ]
+
+
+async def test_an_agent_pair_retries_once_per_retry_and_never_walks_the_served_groups_fallbacks(
+    make_core: MakeCore, host: EndpointHost
+):
+    core: Final = make_core(
+        model_list=[*_agent_pair(), deployment("g", "d1"), deployment("backup", "b1")],
+        fallbacks=[{"g": ["backup"]}],
+        num_retries=1,
+    )
+    host.answer("openai/d1", server_error("down"), server_error("down"))
+    with pytest.raises(litellm.InternalServerError):
+        await core.acompletion(model="pair", messages=MESSAGES)
+    assert [call.model for call in host.calls] == ["openai/d1", "openai/d1"]
+
+
+@pytest.mark.parametrize(
+    ("agent_params", "request_params", "expected"),
+    [({}, {}, 33.0), ({"timeout": 9}, {}, 9.0), ({"timeout": 9}, {"timeout": 3}, 3.0)],
+)
+async def test_an_agent_pair_times_out_by_the_caller_then_the_agent_then_the_served_deployment(
+    make_core: MakeCore,
+    host: EndpointHost,
+    agent_params: Mapping[str, object],
+    request_params: Mapping[str, object],
+    expected: float,
+):
+    core: Final = make_core(model_list=[*_agent_pair(**agent_params), deployment("g", "d1", timeout=33)])
+    await core.acompletion(model="pair", messages=MESSAGES, **request_params)
+    assert (host.calls[0].model, host.calls[0].kwargs["timeout"]) == ("openai/d1", expected)
+
+
+def test_a_sync_agent_call_keeps_its_total_timeout_in_the_served_group(make_core: MakeCore, host: EndpointHost):
+    core: Final = make_core(model_list=[*_agent_pair(), deployment("g", "d1", timeout=30)])
+    core.completion(model="pair", messages=MESSAGES, total_timeout=1)
+    assert (host.calls[0].model, host.calls[0].kwargs["timeout"]) == ("openai/d1", 1.0)
+
+
+async def test_agents_that_name_an_agent_group_reach_the_group_at_the_end(make_core: MakeCore, host: EndpointHost):
+    core: Final = make_core(
+        model_list=[
+            *_agent_pair(),
+            deployment("g", "g1", model="litellm_agent/last"),
+            deployment("g", "g2", model="litellm_agent/last"),
+            deployment("last", "d1", api_base=GROUP_BASE),
+        ]
+    )
+    await core.acompletion(model="pair", messages=MESSAGES)
+    assert _call_targets(host) == [("acompletion", "openai/d1", GROUP_BASE)]
+
+
+@pytest.mark.parametrize(
+    "model_list",
+    [
+        [deployment("g", name, model="litellm_agent/g") for name in ("g1", "g2")],
+        [deployment(a, a + i, model=f"litellm_agent/{b}") for a, b in (("g", "h"), ("h", "g")) for i in "12"],
+    ],
+    ids=["names-itself", "names-each-other"],
+)
+async def test_agents_that_lead_back_to_their_own_group_make_one_call(
+    make_core: MakeCore, host: EndpointHost, model_list: list[dict[str, object]]
+):
+    core: Final = make_core(model_list=model_list)
+    await core.acompletion(model="g", messages=MESSAGES)
+    assert [call.model for call in host.calls] == ["litellm_agent/g"]
+
+
+async def test_an_agent_deployment_that_names_its_provider_is_called_as_configured(
+    make_core: MakeCore, host: EndpointHost
+):
+    core: Final = make_core(model_list=[*_agent_pair(custom_llm_provider="openai"), deployment("g", "d1")])
+    await core.acompletion(model="pair", messages=MESSAGES)
+    assert [call.model for call in host.calls] == ["litellm_agent/g"]
 
 
 async def test_a_group_with_two_prompt_management_deployments_routes_normally(make_core: MakeCore, host: ScriptedHost):

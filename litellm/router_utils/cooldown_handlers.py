@@ -69,6 +69,16 @@ else:
 _ADVISOR_ORCHESTRATION_FAILURE_ATTR: Final = "_litellm_advisor_orchestration_failure"
 _DEPLOYMENT_SELECTION_FAILURE_ATTR: Final = "_litellm_deployment_selection_failure"
 _CREDENTIAL_VALUES_ADAPTER: Final = TypeAdapter(Mapping[str, object])
+_AZURE_OPENAI_PROVIDERS: Final = frozenset({"azure", "azure_text"})
+_AZURE_ENTRA_LOGIN_FIELDS: Final = (
+    "azure_ad_token_provider",
+    "azure_ad_token",
+    "tenant_id",
+    "client_id",
+    "client_secret",
+    "azure_username",
+    "azure_password",
+)
 
 
 @dataclass(frozen=True, slots=True)
@@ -96,6 +106,15 @@ _AWS_FIELDS: Final = (
     *(_CallerField(name, _ANY_FAILURE) for name in sorted(AWS_CREDENTIAL_KWARGS_KEYS - {"aws_region_name"})),
     _CallerField("aws_region_name", _NOT_FOUND),
 )
+_AWS_FIELDS_TEXTRACT_OCR_IGNORES: Final = frozenset(
+    {
+        "aws_bedrock_control_plane_endpoint",
+        "aws_bedrock_project_id",
+        "aws_bedrock_runtime_endpoint",
+        "aws_session_tags",
+    }
+)
+_TEXTRACT_FIELDS: Final = tuple(field for field in _AWS_FIELDS if field.name not in _AWS_FIELDS_TEXTRACT_OCR_IGNORES)
 _VERTEX_FIELDS: Final = (
     _CallerField("vertex_credentials", _AUTH_REJECTED_OR_NOT_FOUND, ("vertex_ai_credentials",)),
     _CallerField("vertex_ai_credentials", _AUTH_REJECTED_OR_NOT_FOUND, ("vertex_credentials",)),
@@ -113,6 +132,7 @@ _CALLER_FIELDS_BY_PROVIDER: Final[Mapping[str, tuple[_CallerField, ...]]] = Mapp
         "sagemaker": _AWS_FIELDS,
         "sagemaker_chat": _AWS_FIELDS,
         "sagemaker_nova": _AWS_FIELDS,
+        "aws_textract": _TEXTRACT_FIELDS,
         "vertex_ai": _VERTEX_FIELDS,
         "vertex_ai_beta": _VERTEX_FIELDS,
         "azure": _AZURE_FIELDS,
@@ -1007,9 +1027,10 @@ def is_missing_caller_api_key_failure(
         return False
     if _call_credential_values(model_call_details).get("api_key"):
         return False
-    if _first_configured(_configured_by_precedence(deployment, router_defaults), "api_key"):
+    configured: Final = _configured_by_precedence(deployment, router_defaults)
+    if _first_configured(configured, "api_key"):
         return False
-    return not _has_shared_provider_key(deployment)
+    return not (_has_shared_provider_key(deployment) or _has_shared_azure_login(deployment, configured))
 
 
 def _has_shared_provider_key(deployment: Deployment) -> bool:
@@ -1031,6 +1052,31 @@ def _has_shared_provider_key(deployment: Deployment) -> bool:
     ):
         return True
     return any(_resolves_a_key(lookup, model, provider) for lookup in (_routing_key, _model_info_key))
+
+
+def _has_shared_azure_login(deployment: Deployment, configured: tuple[Mapping[str, object], ...]) -> bool:
+    """Whether a keyless call to an Azure deployment still signs in with a login everyone shares: the key variable
+    only Azure OpenAI reads, or an Entra ID login from the deployment's settings or the environment."""
+    provider: Final = deployment.litellm_params.custom_llm_provider or inferred_provider(
+        deployment.litellm_params.model
+    )
+    if provider is None or not provider.startswith("azure"):
+        return False
+    if provider in _AZURE_OPENAI_PROVIDERS and os.environ.get("AZURE_OPENAI_API_KEY"):
+        return True
+    if os.environ.get("AZURE_AD_TOKEN"):
+        return True
+    from litellm.llms.azure.common_utils import uses_azure_entra_id_auth
+
+    return uses_azure_entra_id_auth(
+        {
+            field: value
+            for field in _AZURE_ENTRA_LOGIN_FIELDS
+            if (value := _first_configured(configured, field)) is not None
+        },
+        os.environ,
+        litellm.enable_azure_ad_token_refresh is True,
+    )
 
 
 def _resolves_a_key(lookup: Callable[[str, str], object], model: str, provider: str) -> bool:

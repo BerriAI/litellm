@@ -203,6 +203,573 @@ def test_cache_control_protection_does_not_duplicate_already_protected_rows():
     assert len(protected) == len(set(protected))
 
 
+_SEARCH_CALL: Final[Mapping[str, object]] = {
+    "role": "assistant",
+    "content": [{"type": "tool_use", "id": "toolu_1", "name": "search", "input": {}}],
+}
+_SEARCH_RESULT: Final[Mapping[str, object]] = {
+    "type": "tool_result",
+    "tool_use_id": "toolu_1",
+    "content": "kubernetes ingress certificate",
+}
+_SCREENSHOT_URL: Final = "https://example.com/screenshot.png"
+_SCREENSHOT: Final[Mapping[str, object]] = {"type": "image", "source": {"type": "url", "url": _SCREENSHOT_URL}}
+
+
+def _document(topic: str, lines: int = 400) -> str:
+    return "\n".join(f"{topic} alpha bravo charlie delta echo foxtrot golf hotel {line}" for line in range(lines))
+
+
+def _tokens(text: str) -> int:
+    return token_counter(model="gpt-4o", text=text)
+
+
+@pytest.mark.parametrize(
+    "turns_after_the_documents",
+    [
+        ({"role": "user", "content": "Fix the rounding"},),
+        (
+            {"role": "user", "content": "Fix the rounding"},
+            _SEARCH_CALL,
+            {"role": "user", "content": [_SEARCH_RESULT]},
+        ),
+        (
+            _SEARCH_CALL,
+            {"role": "user", "content": [_SEARCH_RESULT, {"type": "text", "text": "Fix the rounding"}]},
+        ),
+        (
+            {"role": "user", "content": "Fix the rounding"},
+            {"role": "assistant", "content": "Can you share a screenshot?"},
+            {"role": "user", "content": [_SCREENSHOT]},
+            _SEARCH_CALL,
+            {"role": "user", "content": [_SEARCH_RESULT]},
+        ),
+    ],
+    ids=["no tool call", "tool result after the request", "tool result beside the request", "image after the request"],
+)
+def test_history_is_ranked_against_the_users_request_not_a_tool_result(
+    turns_after_the_documents: tuple[Mapping[str, object], ...],
+) -> None:
+    billing: Final = _document("billing invoice rounding")
+    messages: Final = (
+        {"role": "user", "content": _document("kubernetes ingress certificate")},
+        {"role": "assistant", "content": "ok"},
+        {"role": "user", "content": billing},
+        {"role": "assistant", "content": "ok"},
+        {"role": "user", "content": _document("memo")},
+        {"role": "assistant", "content": "ok"},
+        *turns_after_the_documents,
+    )
+
+    sent: Final = compress(
+        messages,
+        model="gpt-4o",
+        call_type=CallTypes.anthropic_messages,
+        compression_trigger=_tokens(billing),
+        compression_target=_tokens(billing) * 5 // 4,
+    )["messages"]
+
+    assert sent[2]["content"] == billing
+    assert sent[0]["content"] != messages[0]["content"]
+
+
+_REQUEST: Final = "\n".join(
+    ("Fix the billing invoice ledger. Do not touch the production database.", _document("requirement", 150))
+)
+
+
+@pytest.mark.parametrize(
+    "request_turns",
+    [
+        ({"role": "user", "content": _REQUEST},),
+        ({"role": "user", "content": [{"type": "text", "text": _REQUEST}]},),
+        (
+            {"role": "user", "content": _REQUEST},
+            {"role": "assistant", "content": "Can you share a screenshot?"},
+            {"role": "user", "content": [_SCREENSHOT]},
+        ),
+    ],
+    ids=["string", "text block", "screenshot sent after it"],
+)
+def test_the_users_request_is_sent_whole_while_the_agent_calls_tools(
+    request_turns: tuple[Mapping[str, object], ...],
+) -> None:
+    messages: Final = (
+        {"role": "user", "content": _document("kubernetes ingress certificate")},
+        {"role": "assistant", "content": "ok"},
+        *request_turns,
+        _SEARCH_CALL,
+        {"role": "user", "content": [_SEARCH_RESULT]},
+    )
+
+    sent: Final = compress(
+        messages,
+        model="gpt-4o",
+        call_type=CallTypes.anthropic_messages,
+        compression_trigger=_tokens(_REQUEST) * 2,
+        compression_target=_tokens(_REQUEST),
+        stub_attachments_past_tokens=_tokens(_REQUEST) * 2,
+    )["messages"]
+
+    assert sent[2] == messages[2]
+    assert sent[0]["content"] != messages[0]["content"]
+
+
+def test_a_harness_reminder_beside_a_tool_result_is_not_taken_for_the_users_request() -> None:
+    reminder: Final = {"type": "text", "text": "<system-reminder>Keep the todo list current.</system-reminder>"}
+    messages: Final = (
+        {"role": "user", "content": _document("kubernetes ingress certificate")},
+        {"role": "assistant", "content": "ok"},
+        {"role": "user", "content": _REQUEST},
+        _SEARCH_CALL,
+        {"role": "user", "content": [_SEARCH_RESULT, reminder]},
+    )
+
+    sent: Final = compress(
+        messages,
+        model="gpt-4o",
+        call_type=CallTypes.anthropic_messages,
+        compression_trigger=_tokens(_REQUEST) * 2,
+        compression_target=_tokens(_REQUEST),
+        stub_attachments_past_tokens=_tokens(_REQUEST) * 2,
+    )["messages"]
+
+    assert sent[2] == messages[2]
+    assert sent[0]["content"] != messages[0]["content"]
+
+
+@pytest.mark.parametrize("limit_share_of_the_result", [2.0, 0.5], ids=["fits beside it", "past the limit alone"])
+def test_a_short_request_is_sent_whole_when_a_large_tool_result_fills_the_target(
+    limit_share_of_the_result: float,
+) -> None:
+    request: Final = "Fix the billing invoice ledger. Do not touch the production database."
+    messages: Final = (
+        {"role": "user", "content": request},
+        _SEARCH_CALL,
+        {"role": "user", "content": [{**_SEARCH_RESULT, "content": _document("old listing")}]},
+        _SEARCH_CALL,
+        {"role": "user", "content": [{**_SEARCH_RESULT, "content": _document("new listing")}]},
+    )
+    tool_result_tokens: Final = _tokens(_document("new listing"))
+
+    result: Final = compress(
+        messages,
+        model="gpt-4o",
+        call_type=CallTypes.anthropic_messages,
+        compression_trigger=tool_result_tokens,
+        compression_target=tool_result_tokens // 2,
+        stub_attachments_past_tokens=int(tool_result_tokens * limit_share_of_the_result),
+    )
+
+    assert result["compressed_tokens"] < result["original_tokens"]
+    assert result["messages"][0]["content"] == request
+
+
+@pytest.mark.parametrize(
+    ("room_past_the_kept_rows", "request_whole"),
+    [(100, True), (-100, False)],
+    ids=["fits under the overflow limit", "would pass the overflow limit"],
+)
+def test_a_request_is_kept_whole_only_while_it_fits_beside_the_rows_already_kept(
+    room_past_the_kept_rows: int, request_whole: bool
+) -> None:
+    latest_result: Final = {"role": "user", "content": [{**_SEARCH_RESULT, "content": _document("new listing")}]}
+    messages: Final = (
+        {"role": "user", "content": _document("old notes")},
+        {"role": "assistant", "content": "ok"},
+        {"role": "user", "content": _REQUEST},
+        _SEARCH_CALL,
+        latest_result,
+    )
+    limit: Final = token_counter(model="gpt-4o", messages=[dict(m) for m in messages[2:]]) + room_past_the_kept_rows
+
+    sent: Final = compress(
+        messages,
+        model="gpt-4o",
+        call_type=CallTypes.anthropic_messages,
+        compression_trigger=_tokens(_REQUEST) * 2,
+        compression_target=_tokens(_REQUEST),
+        stub_attachments_past_tokens=limit,
+    )["messages"]
+
+    assert (sent[2]["content"] == _REQUEST) is request_whole
+    assert sent[4] == latest_result
+
+
+@pytest.mark.parametrize(
+    ("model", "request_whole"),
+    [("gpt-4o", True), ("my-unmapped-house-model", False)],
+    ids=["half the model's window", "the trigger for a model the cost map lacks"],
+)
+def test_without_an_overflow_limit_the_request_is_capped_by_the_models_window(model: str, request_whole: bool) -> None:
+    request: Final = "\n".join(("Fix the billing invoice ledger.", _document("requirement", 40)))
+    messages: Final = (
+        {"role": "user", "content": _document("old notes", 300)},
+        {"role": "assistant", "content": "ok"},
+        {"role": "user", "content": request},
+        _SEARCH_CALL,
+        {"role": "user", "content": [{**_SEARCH_RESULT, "content": _document("new listing")}]},
+    )
+    trigger: Final = _tokens(_document("new listing")) * 4 // 5
+
+    sent: Final = compress(
+        messages,
+        model=model,
+        call_type=CallTypes.anthropic_messages,
+        compression_trigger=trigger,
+        compression_target=trigger,
+    )["messages"]
+
+    assert (sent[2]["content"] == request) is request_whole
+    assert sent[0]["content"] != messages[0]["content"]
+
+
+def test_tool_calls_sent_with_stubbed_results_count_against_the_request_limit() -> None:
+    writes: Final = tuple(
+        message
+        for index in range(3)
+        for message in (
+            {
+                "role": "assistant",
+                "content": [
+                    {
+                        "type": "tool_use",
+                        "id": f"toolu_w{index}",
+                        "name": "write",
+                        "input": {"text": _document("draft", 80)},
+                    }
+                ],
+            },
+            {
+                "role": "user",
+                "content": [{"type": "tool_result", "tool_use_id": f"toolu_w{index}", "content": "saved"}],
+            },
+        )
+    )
+    request_and_latest: Final = (
+        {"role": "user", "content": _REQUEST},
+        _SEARCH_CALL,
+        {"role": "user", "content": [_SEARCH_RESULT]},
+    )
+    messages: Final = (
+        {"role": "user", "content": _document("old notes")},
+        {"role": "assistant", "content": "ok"},
+        request_and_latest[0],
+        *writes,
+        *request_and_latest[1:],
+    )
+
+    sent: Final = compress(
+        messages,
+        model="gpt-4o",
+        call_type=CallTypes.anthropic_messages,
+        compression_trigger=_tokens(_REQUEST) * 2,
+        compression_target=_tokens(_REQUEST),
+        stub_attachments_past_tokens=token_counter(model="gpt-4o", messages=[dict(m) for m in request_and_latest])
+        + 100,
+    )["messages"]
+
+    assert sent[2]["content"] != _REQUEST
+    assert [m for m in sent if m in writes[::2]] == list(writes[::2])
+
+
+def test_a_search_result_kept_whole_counts_once_against_the_request_limit() -> None:
+    sources: Final = _document("billing invoice source")
+    search_call: Final = {
+        "role": "assistant",
+        "content": [{"type": "tool_use", "id": "toolu_s", "name": "search", "input": {}}],
+    }
+    search_result: Final = {
+        "role": "user",
+        "content": [
+            {
+                "type": "tool_result",
+                "tool_use_id": "toolu_s",
+                "content": [
+                    {
+                        "type": "search_result",
+                        "source": "https://example.com/billing",
+                        "title": "Billing",
+                        "content": [{"type": "text", "text": sources}],
+                    }
+                ],
+            }
+        ],
+    }
+    request_and_latest: Final = (
+        {"role": "user", "content": _REQUEST},
+        _SEARCH_CALL,
+        {"role": "user", "content": [_SEARCH_RESULT]},
+    )
+    messages: Final = (
+        {"role": "user", "content": _document("old notes", 200)},
+        {"role": "assistant", "content": "ok"},
+        search_call,
+        search_result,
+        *request_and_latest,
+    )
+
+    sent: Final = compress(
+        messages,
+        model="gpt-4o",
+        call_type=CallTypes.anthropic_messages,
+        compression_trigger=_tokens(_REQUEST) * 2,
+        compression_target=_tokens(_REQUEST),
+        stub_attachments_past_tokens=token_counter(model="gpt-4o", messages=[dict(m) for m in messages]) + 100,
+    )["messages"]
+
+    assert sent[3] == search_result
+    assert sent[4]["content"] == _REQUEST
+
+
+def test_a_request_bigger_than_the_trigger_is_compressed_as_before() -> None:
+    messages: Final = (
+        {"role": "user", "content": _document("old notes")},
+        {"role": "assistant", "content": "ok"},
+        {"role": "user", "content": _REQUEST},
+        _SEARCH_CALL,
+        {"role": "user", "content": [_SEARCH_RESULT]},
+    )
+
+    sent: Final = compress(
+        messages,
+        model="gpt-4o",
+        call_type=CallTypes.anthropic_messages,
+        compression_trigger=_tokens(_REQUEST) // 2,
+        compression_target=_tokens(_REQUEST) // 2,
+        stub_attachments_past_tokens=_tokens(_REQUEST) * 10,
+    )["messages"]
+
+    assert sent[2]["content"] != _REQUEST
+    assert sent[4] == messages[4]
+
+
+def test_a_request_holding_an_image_is_left_to_the_attachment_rules() -> None:
+    request: Final = {"role": "user", "content": [{"type": "text", "text": _REQUEST}, _SCREENSHOT]}
+    messages: Final = (
+        {"role": "user", "content": _document("old notes")},
+        {"role": "assistant", "content": "ok"},
+        request,
+        _SEARCH_CALL,
+        {"role": "user", "content": [_SEARCH_RESULT]},
+    )
+    request_and_latest: Final = token_counter(model="gpt-4o", messages=[dict(m) for m in messages[2:]])
+
+    sent: Final = compress(
+        messages,
+        model="gpt-4o",
+        call_type=CallTypes.anthropic_messages,
+        compression_trigger=_tokens(_REQUEST) * 2,
+        compression_target=_tokens(_REQUEST),
+        stub_attachments_past_tokens=request_and_latest + 100,
+    )["messages"]
+
+    assert sent[2] != request
+
+
+def test_environment_details_beside_tool_results_are_not_taken_for_the_users_request() -> None:
+    def details(listing: str) -> Mapping[str, object]:
+        return {"type": "text", "text": f"<environment_details>\n{listing}\n</environment_details>"}
+
+    request: Final = {
+        "role": "user",
+        "content": [{"type": "text", "text": _REQUEST}, details("Current time: 09:00")],
+    }
+    messages: Final = (
+        {"role": "user", "content": _document("kubernetes ingress certificate")},
+        {"role": "assistant", "content": "ok"},
+        request,
+        _SEARCH_CALL,
+        {"role": "user", "content": [_SEARCH_RESULT, details("Current time: 09:01")]},
+    )
+
+    sent: Final = compress(
+        messages,
+        model="gpt-4o",
+        call_type=CallTypes.anthropic_messages,
+        compression_trigger=_tokens(_REQUEST) * 2,
+        compression_target=_tokens(_REQUEST),
+        stub_attachments_past_tokens=_tokens(_REQUEST) * 10,
+    )["messages"]
+
+    assert sent[2] == request
+    assert sent[0]["content"] != messages[0]["content"]
+
+
+def test_a_task_notification_beside_a_tool_result_is_not_taken_for_the_users_request() -> None:
+    notice: Final = {
+        "type": "text",
+        "text": "\n".join(
+            (
+                "<task-notification>",
+                "<status>completed</status>",
+                "<summary>Build finished</summary>",
+                "</task-notification>",
+            )
+        ),
+    }
+    messages: Final = (
+        {"role": "user", "content": _document("kubernetes ingress certificate")},
+        {"role": "assistant", "content": "ok"},
+        {"role": "user", "content": _REQUEST},
+        _SEARCH_CALL,
+        {"role": "user", "content": [_SEARCH_RESULT, notice]},
+    )
+
+    sent: Final = compress(
+        messages,
+        model="gpt-4o",
+        call_type=CallTypes.anthropic_messages,
+        compression_trigger=_tokens(_REQUEST) * 2,
+        compression_target=_tokens(_REQUEST),
+        stub_attachments_past_tokens=_tokens(_REQUEST) * 10,
+    )["messages"]
+
+    assert sent[2] == messages[2]
+    assert sent[0]["content"] != messages[0]["content"]
+
+
+@pytest.mark.parametrize(
+    ("call_type", "screenshot", "request_whole"),
+    [
+        (CallTypes.anthropic_messages, _SCREENSHOT, True),
+        (CallTypes.completion, {"type": "image_url", "image_url": {"url": _SCREENSHOT_URL}}, False),
+    ],
+    ids=["anthropic messages", "chat completions as before"],
+)
+def test_a_question_before_a_screenshot_is_the_request_only_on_anthropic_messages(
+    call_type: CallTypes, screenshot: Mapping[str, object], request_whole: bool
+) -> None:
+    messages: Final = (
+        {"role": "user", "content": _document("billing invoice rounding")},
+        {"role": "assistant", "content": "ok"},
+        {"role": "user", "content": _REQUEST},
+        {"role": "assistant", "content": "Can you share a screenshot?"},
+        {"role": "user", "content": [screenshot]},
+    )
+
+    sent: Final = compress(
+        messages,
+        model="gpt-4o",
+        call_type=call_type,
+        compression_trigger=_tokens(_REQUEST) * 2,
+        compression_target=_tokens(_REQUEST),
+    )["messages"]
+
+    assert (sent[2]["content"] == _REQUEST) is request_whole
+
+
+@pytest.mark.parametrize(
+    ("drops_left_out_tool_exchanges", "request_whole"),
+    [(False, True), (True, False)],
+    ids=["keeps left-out tool calls", "drops them as before"],
+)
+def test_a_route_that_drops_left_out_tool_exchanges_keeps_the_last_user_message_as_the_request(
+    drops_left_out_tool_exchanges: bool, request_whole: bool
+) -> None:
+    messages: Final = (
+        {"role": "user", "content": _document("kubernetes ingress certificate")},
+        {"role": "assistant", "content": "ok"},
+        {"role": "user", "content": _REQUEST},
+        _SEARCH_CALL,
+        {"role": "user", "content": [_SEARCH_RESULT]},
+    )
+
+    sent: Final = compress(
+        messages,
+        model="gpt-4o",
+        call_type=CallTypes.anthropic_messages,
+        compression_trigger=_tokens(_REQUEST) * 2,
+        compression_target=_tokens(_REQUEST),
+        stub_attachments_past_tokens=_tokens(_REQUEST) * 10,
+        drops_left_out_tool_exchanges=drops_left_out_tool_exchanges,
+    )["messages"]
+
+    assert (sent[2]["content"] == _REQUEST) is request_whole
+
+
+def test_with_no_tool_call_history_is_ranked_against_the_whole_last_message() -> None:
+    billing: Final = _document("billing invoice rounding")
+    reminder: Final = "<system-reminder>This repo is the billing invoice rounding service.</system-reminder>"
+    messages: Final = (
+        {"role": "user", "content": _document("kubernetes ingress certificate")},
+        {"role": "assistant", "content": "ok"},
+        {"role": "user", "content": billing},
+        {"role": "assistant", "content": "ok"},
+        {
+            "role": "user",
+            "content": [{"type": "text", "text": reminder}, {"type": "text", "text": "Fix the failing test"}],
+        },
+    )
+
+    sent: Final = compress(
+        messages,
+        model="gpt-4o",
+        call_type=CallTypes.anthropic_messages,
+        compression_trigger=_tokens(billing),
+        compression_target=_tokens(billing) * 5 // 4,
+    )["messages"]
+
+    assert sent[2]["content"] == billing
+    assert sent[0]["content"] != messages[0]["content"]
+
+
+@pytest.mark.parametrize("approval", ["ok", "sounds good", "yes", "lgtm"])
+def test_the_task_is_sent_whole_in_the_tool_turn_after_a_short_approval(approval: str) -> None:
+    task: Final = "\n".join(("Fix the billing invoice rounding.", _document("billing invoice rounding")))
+    messages: Final = (
+        {"role": "user", "content": _document("kubernetes ingress certificate")},
+        {"role": "assistant", "content": "What should I do?"},
+        {"role": "user", "content": task},
+        {"role": "assistant", "content": "Shall I read the billing module first?"},
+        {"role": "user", "content": approval},
+        {
+            "role": "assistant",
+            "content": [{"type": "tool_use", "id": "toolu_1", "name": "read_file", "input": {"path": "billing.py"}}],
+        },
+        {
+            "role": "user",
+            "content": [
+                {"type": "tool_result", "tool_use_id": "toolu_1", "content": "# billing invoice rounding\nround(total)"}
+            ],
+        },
+    )
+
+    sent: Final = compress(
+        messages,
+        model="gpt-4o",
+        call_type=CallTypes.anthropic_messages,
+        compression_trigger=_tokens(task),
+        compression_target=_tokens(task) * 5 // 4,
+    )["messages"]
+
+    assert sent[2]["content"] == task
+    assert sent[0]["content"] != messages[0]["content"]
+
+
+def test_text_beside_an_earlier_tool_result_stays_while_that_result_is_stubbed() -> None:
+    listing: Final = _document("old listing")
+    note: Final = {"type": "text", "text": "Also check the rounding"}
+    messages: Final = (
+        {"role": "user", "content": "Fix the billing invoice ledger"},
+        _SEARCH_CALL,
+        {"role": "user", "content": [{**_SEARCH_RESULT, "content": listing}, note]},
+        {**_SEARCH_CALL, "content": [{"type": "tool_use", "id": "toolu_2", "name": "search", "input": {}}]},
+        {"role": "user", "content": [{**_SEARCH_RESULT, "tool_use_id": "toolu_2", "content": "kubernetes ingress"}]},
+    )
+
+    sent: Final = compress(
+        messages,
+        model="gpt-4o",
+        call_type=CallTypes.anthropic_messages,
+        compression_trigger=_tokens(listing) // 2,
+    )["messages"]
+
+    result_turn: Final = _TOOL_RESULT_BLOCKS.validate_python(sent[2]["content"])
+    assert result_turn[1] == note
+    assert result_turn[0]["content"] != listing
+
+
 def test_content_that_is_not_a_list_of_mappings_is_not_treated_as_cache_control():
     # Defensive: a plain string content, or a list of non-dict items, must not
     # raise or be misread as carrying a breakpoint.
