@@ -177,9 +177,26 @@ Secret the chart generates when `masterKey.generate` is true.
 {{- $origin -}}
 {{- end -}}
 
+{{/*
+Quotes only text that YAML would read as a boolean or a number, which Kubernetes
+rejects. Everything else stays as written, so values that install today render
+the same on upgrade.
+*/}}
+{{- define "litellm.stringScalar" -}}
+{{- $parsed := "" -}}
+{{- if kindIs "string" . -}}
+{{- $parsed = get (fromYaml (printf "value: %s" .)) "value" -}}
+{{- end -}}
+{{- if or (kindIs "bool" $parsed) (kindIs "float64" $parsed) -}}
+{{- quote . -}}
+{{- else -}}
+{{- . -}}
+{{- end -}}
+{{- end -}}
+
 {{- define "litellm.releaseLabels" -}}
-app.kubernetes.io/name: {{ include "litellm.name" . | toYaml }}
-app.kubernetes.io/instance: {{ toYaml .Release.Name }}
+app.kubernetes.io/name: {{ include "litellm.name" . | include "litellm.stringScalar" }}
+app.kubernetes.io/instance: {{ include "litellm.stringScalar" .Release.Name }}
 {{- end -}}
 
 {{- define "litellm.commonLabels" -}}
@@ -200,12 +217,12 @@ helm.sh/chart: {{ printf "%s-%s" .Chart.Name .Chart.Version | replace "+" "_" }}
 - name: LITELLM_BILLING_METRICS_CLIENT_ID
   valueFrom:
     secretKeyRef:
-      name: {{ required "billingMetrics.secretName is required when billingMetrics.enabled is true" .Values.billingMetrics.secretName | toYaml }}
+      name: {{ required "billingMetrics.secretName is required when billingMetrics.enabled is true" .Values.billingMetrics.secretName | include "litellm.stringScalar" }}
       key: client-id
 - name: LITELLM_BILLING_METRICS_CLIENT_SECRET
   valueFrom:
     secretKeyRef:
-      name: {{ required "billingMetrics.secretName is required when billingMetrics.enabled is true" .Values.billingMetrics.secretName | toYaml }}
+      name: {{ required "billingMetrics.secretName is required when billingMetrics.enabled is true" .Values.billingMetrics.secretName | include "litellm.stringScalar" }}
       key: client-secret
 {{- with .Values.billingMetrics.exportIntervalMs }}
 - name: LITELLM_BILLING_METRICS_EXPORT_INTERVAL_MS
@@ -233,7 +250,8 @@ app.kubernetes.io/component: ui
 {{- end -}}
 
 {{- define "litellm.controlPlane.selectorLabels" -}}
-{{ include "litellm.releaseLabels" . }}
+app.kubernetes.io/name: {{ include "litellm.name" . | include "litellm.stringScalar" }}
+app.kubernetes.io/instance: {{ .Release.Name | quote }}
 app.kubernetes.io/component: control-plane
 {{- end -}}
 
@@ -347,8 +365,8 @@ litellm/runtime/migrations/run.py never reads the key, so the Job must not refer
 - name: {{ . }}
   valueFrom:
     secretKeyRef:
-      name: {{ include "litellm.masterKey.secretName" $ | toYaml }}
-      key: {{ $.Values.masterKey.secretKey | default "master-key" | toYaml }}
+      name: {{ include "litellm.masterKey.secretName" $ | include "litellm.stringScalar" }}
+      key: {{ $.Values.masterKey.secretKey | default "master-key" | include "litellm.stringScalar" }}
 {{- end }}
 {{- end -}}
 
@@ -435,13 +453,13 @@ IAM_TOKEN_DB_AUTH / AZURE_POSTGRESQL_AUTH toggle that only the writer sets.
 - name: DATABASE_USER
   valueFrom:
     secretKeyRef:
-      name: {{ required "database.writer.passwordSecret.name is required" .passwordSecret.name | toYaml }}
-      key: {{ .passwordSecret.usernameKey | default "username" | toYaml }}
+      name: {{ required "database.writer.passwordSecret.name is required" .passwordSecret.name | include "litellm.stringScalar" }}
+      key: {{ .passwordSecret.usernameKey | default "username" | include "litellm.stringScalar" }}
 - name: DATABASE_USERNAME
   valueFrom:
     secretKeyRef:
-      name: {{ toYaml .passwordSecret.name }}
-      key: {{ .passwordSecret.usernameKey | default "username" | toYaml }}
+      name: {{ include "litellm.stringScalar" .passwordSecret.name }}
+      key: {{ .passwordSecret.usernameKey | default "username" | include "litellm.stringScalar" }}
 - name: DATABASE_NAME
   value: {{ required "database.writer.dbname is required" .dbname | quote }}
 {{- if .schema }}
@@ -469,8 +487,8 @@ IAM_TOKEN_DB_AUTH / AZURE_POSTGRESQL_AUTH toggle that only the writer sets.
 - name: DATABASE_PASSWORD
   valueFrom:
     secretKeyRef:
-      name: {{ toYaml .passwordSecret.name }}
-      key: {{ .passwordSecret.passwordKey | default "password" | toYaml }}
+      name: {{ include "litellm.stringScalar" .passwordSecret.name }}
+      key: {{ .passwordSecret.passwordKey | default "password" | include "litellm.stringScalar" }}
 {{- end }}
 {{- end }}
 {{- end }}
@@ -524,8 +542,8 @@ IAM_TOKEN_DB_AUTH / AZURE_POSTGRESQL_AUTH toggle that only the writer sets.
 - name: DATABASE_USER_READ_REPLICA
   valueFrom:
     secretKeyRef:
-      name: {{ toYaml .passwordSecret.name }}
-      key: {{ .passwordSecret.usernameKey | default "username" | toYaml }}
+      name: {{ include "litellm.stringScalar" .passwordSecret.name }}
+      key: {{ .passwordSecret.usernameKey | default "username" | include "litellm.stringScalar" }}
 {{- end }}
 {{- else }}
 {{- if not .passwordSecret.name }}
@@ -534,13 +552,13 @@ IAM_TOKEN_DB_AUTH / AZURE_POSTGRESQL_AUTH toggle that only the writer sets.
 - name: DATABASE_USER_READ_REPLICA
   valueFrom:
     secretKeyRef:
-      name: {{ toYaml .passwordSecret.name }}
-      key: {{ .passwordSecret.usernameKey | default "username" | toYaml }}
+      name: {{ include "litellm.stringScalar" .passwordSecret.name }}
+      key: {{ .passwordSecret.usernameKey | default "username" | include "litellm.stringScalar" }}
 - name: DATABASE_PASSWORD_READ_REPLICA
   valueFrom:
     secretKeyRef:
-      name: {{ toYaml .passwordSecret.name }}
-      key: {{ .passwordSecret.passwordKey | default "password" | toYaml }}
+      name: {{ include "litellm.stringScalar" .passwordSecret.name }}
+      key: {{ .passwordSecret.passwordKey | default "password" | include "litellm.stringScalar" }}
 {{- end }}
 {{- end }}
 {{- end }}
@@ -595,8 +613,8 @@ harmless no-op for the Job and authoritative for the app pods.
 - name: REDIS_PASSWORD
   valueFrom:
     secretKeyRef:
-      name: {{ toYaml $root.Values.redis.passwordSecret.name }}
-      key: {{ $root.Values.redis.passwordSecret.passwordKey | default "password" | toYaml }}
+      name: {{ include "litellm.stringScalar" $root.Values.redis.passwordSecret.name }}
+      key: {{ $root.Values.redis.passwordSecret.passwordKey | default "password" | include "litellm.stringScalar" }}
 {{- end }}
 {{- if $root.Values.redis.cluster }}
 {{/* The proxy falls back to REDIS_CLUSTER_NODES (JSON) to build a cluster-mode
@@ -758,7 +776,7 @@ than silently replaced by the fallback.
 apiVersion: policy/v1
 kind: PodDisruptionBudget
 metadata:
-  name: {{ toYaml .fullname }}
+  name: {{ include "litellm.stringScalar" .fullname }}
   labels:
     {{- include "litellm.commonLabels" $root | nindent 4 }}
     app.kubernetes.io/component: {{ .componentName }}
@@ -790,11 +808,11 @@ when both lists are empty so the container spec stays clean.
 envFrom:
 {{- range $component.envConfigMaps }}
   - configMapRef:
-      name: {{ toYaml . }}
+      name: {{ include "litellm.stringScalar" . }}
 {{- end }}
 {{- range $component.envSecrets }}
   - secretRef:
-      name: {{ toYaml . }}
+      name: {{ include "litellm.stringScalar" . }}
 {{- end }}
 {{- end }}
 {{- end -}}
@@ -889,7 +907,7 @@ shutdown drain window.
 - name: ADMIN_AGENT_SERVICE_TOKEN
   valueFrom:
     secretKeyRef:
-      name: {{ required "liteadmin.existingSecret is required" .existingSecret | toYaml }}
+      name: {{ required "liteadmin.existingSecret is required" .existingSecret | include "litellm.stringScalar" }}
       key: ADMIN_AGENT_SERVICE_TOKEN
 {{- $envMap := $.component.extraEnvMap | default dict }}
 {{- $hasProxyBaseUrl := ne (index $envMap "PROXY_BASE_URL") nil }}

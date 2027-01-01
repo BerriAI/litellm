@@ -80,6 +80,9 @@ tests:
       - equal:
           path: spec.template.spec.containers[0].env[?(@.name == "LITELLM_BILLING_METRICS_CLIENT_ID")].valueFrom.secretKeyRef.name
           value: "0012"
+      - equal:
+          path: spec.template.spec.containers[0].env[?(@.name == "LITELLM_BILLING_METRICS_CLIENT_SECRET")].valueFrom.secretKeyRef.name
+          value: "0012"
       - contains:
           path: spec.template.spec.containers[0].envFrom
           content: {configMapRef: {name: "0012"}}
@@ -123,3 +126,44 @@ tests:
       - equal:
           path: spec.rules[0].http.paths[?(@.path == "/lens-ingest")].backend.service.name
           value: "true"
+
+  - it: keeps a boolean looking Lens Service name as a string on the gateway component host
+    set:
+      ingress.enabled: true
+      ingress.componentHosts: {ui: ui.example.com, backend: backend.example.com, gateway: gateway.example.com}
+      backend.gatewayUrl: https://gateway.example.com
+      ui.publicUrl: https://ui.example.com
+      ui.backendUrl: https://backend.example.com
+      lens: {enabled: true, url: "http://lens:4318", publicUrl: "https://lens.example.com", service: {name: "true"}, gatewaySecret: {name: g}, serviceTokenSecret: {name: s}}
+    template: ingress.yaml
+    asserts:
+      - equal:
+          path: spec.rules[?(@.host == "gateway.example.com")].http.paths[?(@.path == "/lens-ingest")].backend.service.name
+          value: "true"
+
+  - it: keeps the read replica username Secret a string under IAM auth
+    set:
+      database.writer.useIAMAuth: true
+      database.reader:
+        host: replica.example.com
+        dbname: litellm
+        useIAMAuth: true
+        passwordSecret: {name: "0012", usernameKey: "0013"}
+    template: gateway/deployment.yaml
+    asserts:
+      - equal:
+          path: spec.template.spec.containers[0].env[?(@.name == "DATABASE_USER_READ_REPLICA")].valueFrom.secretKeyRef
+          value: {name: "0012", key: "0013"}
+
+  - it: still accepts a Secret name that was quoted by hand or ends in a newline
+    set:
+      masterKey.secretName: "\"0012\""
+      gateway.envSecrets: ["existing-secret\n"]
+    template: gateway/deployment.yaml
+    asserts:
+      - equal:
+          path: spec.template.spec.containers[0].env[?(@.name == "LITELLM_MASTER_KEY")].valueFrom.secretKeyRef.name
+          value: "0012"
+      - contains:
+          path: spec.template.spec.containers[0].envFrom
+          content: {secretRef: {name: existing-secret}}
