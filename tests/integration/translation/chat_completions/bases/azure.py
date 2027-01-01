@@ -1259,3 +1259,177 @@ GPT_5_6_TERRA_TEST_CASE: Final = TranslationTestCase(
         "tool_usage": AZURE_RESPONSES_RESPONSE["tool_usage"],
     },
 )
+
+
+GPT_6_3_ASTRA_CONTENT_FILTERS: Final = [
+    {
+        "blocked": False,
+        "source_type": "prompt",
+        "content_filter_raw": [],
+        "content_filter_results": {
+            "defender_for_ai": {
+                "detected": False,
+                "filtered": False,
+                "details": {
+                    "evaluation": "unavailable",
+                    "evaluationReason": "missing_or_unknown_provider_evaluation_status",
+                },
+            },
+            "hate": {"filtered": False, "severity": "safe"},
+            "sexual": {"filtered": False, "severity": "safe"},
+            "violence": {"filtered": False, "severity": "safe"},
+            "self_harm": {"filtered": False, "severity": "safe"},
+            "jailbreak": {"detected": False, "filtered": False},
+        },
+        "content_filter_offsets": {"start_offset": 0, "end_offset": 575, "check_offset": 0},
+    },
+    {
+        "blocked": False,
+        "source_type": "completion",
+        "content_filter_raw": [],
+        "content_filter_results": {
+            "protected_material_text": {"detected": False, "filtered": False},
+            "protected_material_code": {"detected": False, "filtered": False},
+            "hate": {"filtered": False, "severity": "safe"},
+            "sexual": {"filtered": False, "severity": "safe"},
+            "violence": {"filtered": False, "severity": "safe"},
+            "self_harm": {"filtered": False, "severity": "safe"},
+            "defender_for_ai": {
+                "detected": False,
+                "filtered": False,
+                "details": {
+                    "evaluation": "unavailable",
+                    "evaluationReason": "missing_or_unknown_provider_evaluation_status",
+                },
+            },
+        },
+        "content_filter_offsets": {"start_offset": 0, "end_offset": 161, "check_offset": 0},
+    },
+]
+
+GPT_6_3_ASTRA_TEST_CASE: Final = TranslationTestCase(
+    scenario="basic",
+    litellm_endpoint="/v1/chat/completions",
+    litellm_request={**CHAT_COMPLETIONS_REQUEST, "model": "azure/gpt-6.3-astra"},
+    expected_provider_endpoint="/openai/responses?api-version=2025-04-01-preview",
+    expected_provider_headers={"content-type": "application/json", "api-key": "synthetic-azure-key"},
+    expected_provider_request={
+        **AZURE_RESPONSES_BRIDGE_REQUEST,
+        "model": "gpt-6.3-astra",
+        "stream": False,
+    },
+    mock_provider_response={
+        **AZURE_RESPONSES_RESPONSE,
+        "id": "resp_02f688d490f43db4006b23f876a83087d1838f2e50288b6db3",
+        "created_at": 1797519478,
+        "access_programs": {"cyber": "standard"},
+        "completed_at": 1797519482,
+        "content_filters": GPT_6_3_ASTRA_CONTENT_FILTERS,
+        "image": {"context_compression": "disabled"},
+        "input_transformations": [],
+        "instructions": None,
+        "model": "gpt-6.3-astra",
+        "output": [
+            {
+                "id": "msg_02f688d490f43db4006b23f879b0c887d19e8ab01e18664372",
+                "type": "message",
+                "status": "completed",
+                "content": [
+                    {
+                        "type": "output_text",
+                        "annotations": [],
+                        "logprobs": [],
+                        "text": "I’ll read `shop/validation.py` first to see how it handles zero, negative, and non-integer quantities.",
+                    }
+                ],
+                "phase": "commentary",
+                "role": "assistant",
+            },
+            {
+                "id": "fc_02f688d490f43db4006b23f87a057c87d1b29446987f8c253d",
+                "type": "function_call",
+                "status": "completed",
+                "arguments": '{"path":"shop/validation.py","start_line":1,"end_line":100}',
+                "call_id": "call_Lby8YqzeChIqzKy59fCPdWe5",
+                "name": "read_file",
+            },
+        ],
+        "top_p": 1.0,
+        "usage": {
+            "input_tokens": 312,
+            "input_tokens_details": {
+                "cache_write_tokens": 0,
+                "cache_write_tokens_details": {"ttl_12h_tokens": 0, "ttl_30m_tokens": 0},
+                "cached_tokens": 0,
+            },
+            "output_tokens": 63,
+            "output_tokens_details": {"reasoning_tokens": 0},
+            "total_tokens": 375,
+        },
+    },
+    expected_litellm_response={
+        **CHAT_COMPLETIONS_RESPONSE,
+        "model": "azure/gpt-6.3-astra",
+        "choices": [
+            {
+                "finish_reason": "tool_calls",
+                "index": 0,
+                "message": {
+                    "content": "I’ll read `shop/validation.py` first to see how it handles zero, negative, and non-integer quantities.",
+                    "role": "assistant",
+                    "tool_calls": [
+                        {
+                            "index": 0,
+                            "function": {
+                                "arguments": '{"path":"shop/validation.py","start_line":1,"end_line":100}',
+                                "name": "read_file",
+                            },
+                            "id": "call_Lby8YqzeChIqzKy59fCPdWe5",
+                            "type": "function",
+                        }
+                    ],
+                    "provider_specific_fields": {
+                        "phase": "commentary",
+                        "openai_responses_replay": {
+                            "version": 1,
+                            "items": [
+                                {"type": "message", "parts": [102], "phase": "commentary"},
+                                {"type": "function_call", "index": 0},
+                            ],
+                            "checksum": "dd6a36915dc8bd7cd52750e067103480aa80a426ad29927986c567518e784d94",
+                        },
+                    },
+                },
+            }
+        ],
+        "usage": {
+            "completion_tokens": 63,
+            "prompt_tokens": 312,
+            "total_tokens": 375,
+            "completion_tokens_details": {"reasoning_tokens": 0},
+            "prompt_tokens_details": {
+                "cached_tokens": 0,
+                "cache_write_tokens": 0,
+                "cache_creation_tokens": 0,
+                "cache_creation_token_details": {"ephemeral_30m_input_tokens": 0, "ephemeral_12h_input_tokens": 0},
+            },
+        },
+        "access_programs": {"cyber": "standard"},
+        "content_filters": GPT_6_3_ASTRA_CONTENT_FILTERS,
+        "frequency_penalty": 0.0,
+        "image": {"context_compression": "disabled"},
+        "input_transformations": [],
+        "presence_penalty": 0.0,
+        "service_tier": "default",
+        "tool_usage": {
+            "image_gen": {
+                "input_tokens": 0,
+                "input_tokens_details": {"image_tokens": 0, "text_tokens": 0},
+                "output_tokens": 0,
+                "output_tokens_details": {"image_tokens": 0, "text_tokens": 0},
+                "total_tokens": 0,
+            },
+            "web_search": {"num_requests": 0},
+        },
+    },
+)
