@@ -1199,6 +1199,7 @@ _LIVE_CALL_HOST_SUFFIXES = (
     ".azure.com",
     ".tavily.com",
     ".serper.dev",
+    ".serpwiz.com",
     ".searchapi.io",
     ".firecrawl.dev",
     ".exa.ai",
