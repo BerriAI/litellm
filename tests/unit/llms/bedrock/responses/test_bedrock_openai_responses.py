@@ -882,6 +882,26 @@ def test_chat_named_tool_choice_selects_a_declared_responses_function(
         assert name not in json.dumps(request.get("tool_choice"))
 
 
+@pytest.mark.parametrize("model", [f"bedrock/{MODEL}", f"bedrock/responses/{MODEL}"])
+@pytest.mark.parametrize("tool_choice", ["auto", "required"])
+def test_chat_tool_choice_mode_reaches_the_responses_api_as_sent(
+    bedrock_responses_route: respx.Route, model: str, tool_choice: str
+) -> None:
+    litellm.completion(
+        model=model,
+        model_info={"mode": "responses"},
+        aws_region_name="us-east-1",
+        api_key="synthetic-bedrock-token",
+        messages=[{"role": "user", "content": "Look up blue."}],
+        tools=[
+            {"type": "function", "function": {"name": "lookup_color", "parameters": {"type": "object", "properties": {}}}}
+        ],
+        tool_choice=tool_choice,
+    )
+    request: Final = json.loads(bedrock_responses_route.calls.last.request.content)
+    assert request["tool_choice"] == tool_choice
+
+
 @pytest.mark.parametrize("name", ["lookup_color", RESPONSE_FORMAT_TOOL_NAME])
 def test_dropped_choice_leaves_schema_tool_selection_intact(bedrock_responses_route: respx.Route, name: str) -> None:
     for choice in (None, {"type": "function", "function": {"name": name}}):
