@@ -1,7 +1,8 @@
 import asyncio
 import io
 import json
-from collections.abc import Awaitable, Iterator
+from collections.abc import Awaitable, Iterator, Mapping
+from dataclasses import dataclass
 from datetime import datetime
 from queue import Empty, Queue
 from typing import Final
@@ -14,11 +15,15 @@ from pydantic import BaseModel
 import litellm
 from litellm.images.streaming import AsyncImageStream, ImageStream
 from litellm.integrations.custom_logger import CustomLogger
+from litellm.litellm_core_utils.provider_error_fields import relayed_provider_specific_fields
 from litellm.redis.stores.router_pod_sessions import PodAttemptLease, PodReservation, RouterPodSessionStore
 from litellm.types.utils import ImageResponse
 
 MODEL: Final = "openai/gpt-image-1"
 API_BASE: Final = "https://openai.test/v1"
+AZURE_API_BASE: Final = "https://azure.test"
+AZURE_API_VERSION: Final = "2025-04-01-preview"
+AZURE_AI_API_BASE: Final = "https://unit-test.services.ai.azure.com"
 PNG: Final = b"\x89PNG\r\n\x1a\n" + b"\x00" * 16
 FINAL_IMAGE: Final = "RklOQUw="
 USAGE: Final = {
@@ -27,7 +32,30 @@ USAGE: Final = {
     "output_tokens": 200,
     "input_tokens_details": {"text_tokens": 20, "image_tokens": 0},
 }
-ROUTES: Final = {"generation": ("generations", "image_generation"), "edit": ("edits", "image_edit")}
+
+
+@dataclass(frozen=True, slots=True)
+class _Route:
+    url: str
+    event_prefix: str
+    params: Mapping[str, object]
+
+
+ROUTES: Final = {
+    "generation": _Route(f"{API_BASE}/images/generations", "image_generation", {"model": MODEL, "api_base": API_BASE}),
+    "edit": _Route(f"{API_BASE}/images/edits", "image_edit", {"model": MODEL, "api_base": API_BASE}),
+    "azure_generation": _Route(
+        f"{AZURE_API_BASE}/openai/deployments/gpt-image-1-mini/images/generations?api-version={AZURE_API_VERSION}",
+        "image_generation",
+        {"model": "azure/gpt-image-1-mini", "api_base": AZURE_API_BASE, "api_version": AZURE_API_VERSION},
+    ),
+    "azure_ai_generation": _Route(
+        f"{AZURE_AI_API_BASE}/openai/deployments/gpt-image-2/images/generations?api-version={AZURE_API_VERSION}",
+        "image_generation",
+        {"model": "azure_ai/gpt-image-2", "api_base": AZURE_AI_API_BASE, "api_version": AZURE_API_VERSION},
+    ),
+}
+KINDS: Final = tuple(ROUTES)
 
 
 def _sse(event_type: str, **fields: object) -> bytes:
@@ -57,7 +85,6 @@ def _unstreamed() -> httpx.Response:
 
 def _provider(respx_mock: respx.MockRouter, kind: str, streamed_body: bytes | None) -> None:
     """Answers `stream=true` with `streamed_body` as an event stream, and anything else with a JSON image."""
-    path, _ = ROUTES[kind]
 
     def answer(request: httpx.Request) -> httpx.Response:
         body: Final = request.content
@@ -66,12 +93,13 @@ def _provider(respx_mock: respx.MockRouter, kind: str, streamed_body: bytes | No
             return httpx.Response(200, headers={"content-type": "text/event-stream"}, content=streamed_body)
         return _unstreamed()
 
-    respx_mock.post(f"{API_BASE}/images/{path}").mock(side_effect=answer)
+    respx_mock.post(ROUTES[kind].url).mock(side_effect=answer)
 
 
 class _Outcomes:
     def __init__(self) -> None:
         self.logged: Queue[tuple[str, object]] = Queue()
+        self.responses: Queue[object] = Queue()
 
     async def next_outcome(self) -> tuple[str, object]:
         for _ in range(1000):
@@ -80,6 +108,14 @@ class _Outcomes:
             except Empty:
                 await asyncio.sleep(0.01)
         raise AssertionError("the call was never logged")
+
+    async def next_logged_response(self) -> object:
+        for _ in range(1000):
+            try:
+                return self.responses.get_nowait()
+            except Empty:
+                await asyncio.sleep(0.01)
+        raise AssertionError("no success callback received a response")
 
     async def has_no_more(self) -> bool:
         await asyncio.sleep(0.2)
@@ -98,6 +134,7 @@ class _SyncCallLogger(CustomLogger):
     ) -> None:
         if kwargs.get("call_type") in ("image_generation", "image_edit"):
             self.outcomes.logged.put(("success", kwargs.get("response_cost")))
+            self.outcomes.responses.put(response_obj)
 
     def log_failure_event(
         self, kwargs: dict[str, object], response_obj: object, start_time: datetime, end_time: datetime
@@ -115,6 +152,7 @@ class _AsyncCallLogger(CustomLogger):
         self, kwargs: dict[str, object], response_obj: object, start_time: datetime, end_time: datetime
     ) -> None:
         self.outcomes.logged.put(("success", kwargs.get("response_cost")))
+        self.outcomes.responses.put(response_obj)
 
     async def async_log_failure_event(
         self, kwargs: dict[str, object], response_obj: object, start_time: datetime, end_time: datetime
@@ -138,8 +176,8 @@ def outcomes(monkeypatch: pytest.MonkeyPatch) -> _Outcomes:
 
 
 def _call(kind: str, is_async: bool, **params: object) -> object:
-    common: Final = {"model": MODEL, "api_key": "test", "api_base": API_BASE, **params}
-    if kind == "generation":
+    common: Final = {**ROUTES[kind].params, "api_key": "test", **params}
+    if kind != "edit":
         generate: Final = litellm.aimage_generation if is_async else litellm.image_generation
         return generate(prompt="A red circle", **common)
     edit: Final = litellm.aimage_edit if is_async else litellm.image_edit
@@ -160,11 +198,11 @@ async def _events(stream: object) -> list[BaseModel]:
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("is_async", [False, True], ids=["sync", "async"])
-@pytest.mark.parametrize("kind", ["generation", "edit"])
+@pytest.mark.parametrize("kind", KINDS)
 async def test_stream_true_yields_the_provider_events_and_bills_like_the_unstreamed_call(
     respx_mock: respx.MockRouter, outcomes: _Outcomes, kind: str, is_async: bool
 ) -> None:
-    prefix: Final = ROUTES[kind][1]
+    prefix: Final = ROUTES[kind].event_prefix
     _provider(respx_mock, kind, _partial(prefix) + _completed(prefix))
 
     await _settled(_call(kind, is_async))
@@ -180,11 +218,32 @@ async def test_stream_true_yields_the_provider_events_and_bills_like_the_unstrea
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("kind", ["generation", "edit"])
+@pytest.mark.parametrize("is_async", [False, True], ids=["sync", "async"])
+@pytest.mark.parametrize("kind", KINDS)
+async def test_turn_off_message_logging_keeps_a_streamed_image_out_of_success_callbacks(
+    respx_mock: respx.MockRouter, outcomes: _Outcomes, monkeypatch: pytest.MonkeyPatch, kind: str, is_async: bool
+) -> None:
+    prefix: Final = ROUTES[kind].event_prefix
+    _provider(respx_mock, kind, _partial(prefix) + _completed(prefix))
+    monkeypatch.setattr(litellm, "turn_off_message_logging", True)
+
+    events: Final = await _events(await _settled(_call(kind, is_async, stream=True, partial_images=1)))
+    status, cost = await outcomes.next_outcome()
+    logged: Final = await outcomes.next_logged_response()
+
+    assert events[-1].b64_json == FINAL_IMAGE
+    assert status == "success" and cost > 0
+    assert isinstance(logged, ImageResponse)
+    assert FINAL_IMAGE not in logged.model_dump_json()
+    assert logged.model_dump()["usage"]["output_tokens"] == USAGE["output_tokens"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("kind", KINDS)
 async def test_a_stream_closed_after_its_first_event_is_still_billed_for_the_image(
     respx_mock: respx.MockRouter, outcomes: _Outcomes, kind: str
 ) -> None:
-    prefix: Final = ROUTES[kind][1]
+    prefix: Final = ROUTES[kind].event_prefix
     _provider(respx_mock, kind, _partial(prefix) + _completed(prefix))
 
     await _settled(_call(kind, True))
@@ -223,7 +282,7 @@ class _HeldEventStream(httpx.AsyncByteStream):
 async def test_a_stream_whose_pending_read_is_cancelled_is_still_billed_for_the_image(
     respx_mock: respx.MockRouter, outcomes: _Outcomes, kind: str, previews_received: int, end: str
 ) -> None:
-    path, prefix = ROUTES[kind]
+    prefix: Final = ROUTES[kind].event_prefix
     _provider(respx_mock, kind, None)
     await _settled(_call(kind, True))
     unstreamed_outcome: Final = await outcomes.next_outcome()
@@ -232,7 +291,7 @@ async def test_a_stream_whose_pending_read_is_cancelled_is_still_billed_for_the_
         if previews_received
         else _HeldEventStream(_partial(prefix) + _completed(prefix))
     )
-    respx_mock.post(f"{API_BASE}/images/{path}").mock(
+    respx_mock.post(ROUTES[kind].url).mock(
         return_value=httpx.Response(200, headers={"content-type": "text/event-stream"}, stream=held)
     )
 
@@ -281,12 +340,12 @@ async def test_a_stream_whose_pending_read_is_cancelled_is_still_billed_for_the_
 async def test_a_stream_whose_first_read_is_cancelled_is_still_billed_for_the_image(
     respx_mock: respx.MockRouter, outcomes: _Outcomes, kind: str
 ) -> None:
-    path, prefix = ROUTES[kind]
+    prefix: Final = ROUTES[kind].event_prefix
     _provider(respx_mock, kind, None)
     await _settled(_call(kind, True))
     unstreamed_outcome: Final = await outcomes.next_outcome()
     held: Final = _HeldEventStream(_partial(prefix) + _completed(prefix))
-    respx_mock.post(f"{API_BASE}/images/{path}").mock(
+    respx_mock.post(ROUTES[kind].url).mock(
         return_value=httpx.Response(200, headers={"content-type": "text/event-stream"}, stream=held)
     )
 
@@ -306,11 +365,11 @@ async def test_a_stream_whose_first_read_is_cancelled_is_still_billed_for_the_im
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("is_async", [False, True], ids=["sync", "async"])
-@pytest.mark.parametrize("kind", ["generation", "edit"])
+@pytest.mark.parametrize("kind", KINDS)
 async def test_a_stream_that_ends_without_a_completed_event_raises_and_is_logged_as_a_failure(
     respx_mock: respx.MockRouter, outcomes: _Outcomes, kind: str, is_async: bool
 ) -> None:
-    prefix: Final = ROUTES[kind][1]
+    prefix: Final = ROUTES[kind].event_prefix
     _provider(respx_mock, kind, _partial(prefix))
 
     with pytest.raises(litellm.BadGatewayError, match="ended before its completed event"):
@@ -341,7 +400,7 @@ async def test_an_error_event_inside_an_edit_stream_raises_and_is_logged_as_a_fa
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("is_async", [False, True], ids=["sync", "async"])
-@pytest.mark.parametrize("kind", ["generation", "edit"])
+@pytest.mark.parametrize("kind", KINDS)
 @pytest.mark.parametrize(
     ("error", "expected"),
     [
@@ -382,9 +441,44 @@ async def test_a_request_error_event_raises_the_same_error_class_as_the_unstream
     assert await outcomes.has_no_more()
 
 
+async def _blocked_error(kind: str, stream: bool) -> BaseException:
+    with pytest.raises(litellm.ContentPolicyViolationError) as raised:
+        await _events(await _settled(_call(kind, True, **({"stream": True} if stream else {}))))
+    return raised.value
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("kind", KINDS)
+async def test_a_blocked_stream_carries_the_same_provider_error_fields_as_the_unstreamed_block(
+    respx_mock: respx.MockRouter, kind: str
+) -> None:
+    error: Final = {
+        "type": "image_generation_user_error",
+        "code": "moderation_blocked",
+        "message": "Your request was rejected by the safety system.",
+        "param": None,
+    }
+    frame: Final = json.dumps({"type": "error", "error": error, "sequence_number": 0})
+
+    def answer(request: httpx.Request) -> httpx.Response:
+        if b'"stream":true' in request.content.replace(b" ", b"") or b'name="stream"\r\n\r\ntrue' in request.content:
+            return httpx.Response(
+                200, headers={"content-type": "text/event-stream"}, content=f"event: error\ndata: {frame}\n\n".encode()
+            )
+        return httpx.Response(400, json={"error": error})
+
+    respx_mock.post(ROUTES[kind].url).mock(side_effect=answer)
+
+    unstreamed: Final = await _blocked_error(kind, stream=False)
+    streamed: Final = await _blocked_error(kind, stream=True)
+
+    assert relayed_provider_specific_fields(unstreamed) == {"code": "moderation_blocked"}
+    assert relayed_provider_specific_fields(streamed) == relayed_provider_specific_fields(unstreamed)
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize("is_async", [False, True], ids=["sync", "async"])
-@pytest.mark.parametrize("kind", ["generation", "edit"])
+@pytest.mark.parametrize("kind", KINDS)
 async def test_a_provider_that_answers_stream_true_with_json_still_returns_the_image_and_its_cost(
     respx_mock: respx.MockRouter, outcomes: _Outcomes, kind: str, is_async: bool
 ) -> None:

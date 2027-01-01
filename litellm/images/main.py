@@ -538,7 +538,7 @@ def image_generation(
                 if k not in headers:
                     headers[k] = v
 
-            model_response = azure_chat_completions.image_generation(
+            return azure_chat_completions.image_generation(
                 model=model,
                 prompt=prompt,
                 timeout=timeout_limit,
@@ -660,7 +660,7 @@ def image_generation(
                 **headers,
             }
 
-            model_response = azure_chat_completions.image_generation(
+            return azure_chat_completions.image_generation(
                 model=model,
                 prompt=prompt,
                 timeout=timeout_limit,
