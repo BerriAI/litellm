@@ -9,6 +9,7 @@ while one that raises later fails while the caller iterates.
 """
 
 import asyncio
+import threading
 from collections.abc import AsyncIterator, Callable, Mapping, Sequence
 from itertools import chain
 from typing import Final, NoReturn
@@ -21,6 +22,7 @@ from openai.types.chat import ChatCompletionChunk
 
 import litellm
 from litellm.exceptions import MidStreamFallbackError
+from litellm.integrations.custom_logger import CustomLogger
 from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLogging
 from litellm.litellm_core_utils.streaming_handler import CustomStreamWrapper
 from litellm.llms.custom_httpx.http_handler import MaskedHTTPStatusError
@@ -590,23 +592,59 @@ async def test_a_stream_filtered_before_content_is_billed_on_the_fallback_that_a
     assert owed_tokens(opened[0]) == [4]
 
 
-def filtered_then_usage(**_request: object) -> CustomStreamWrapper:  # kwargs-ok: the host passes the request kwargs
-    async def chunks() -> AsyncIterator[object]:
-        yield role_chunk()
-        yield finish_chunk("content_filter")
+def filtered_then_usage(sync: bool = False) -> Callable[..., CustomStreamWrapper]:
+    """A stream blocked before any output, whose provider sends its usage (9 tokens) after the finish."""
+
+    def blocked_chunks() -> list[object]:
         usage_chunk: Final = finish_chunk(
             "content_filter", usage={"prompt_tokens": 9, "completion_tokens": 0, "total_tokens": 9}
         )
         usage_chunk.choices = []
-        yield usage_chunk
+        return [role_chunk(), finish_chunk("content_filter"), usage_chunk]
 
-    return CustomStreamWrapper(
-        completion_stream=chunks(),
-        model="a",
-        custom_llm_provider="openai",
-        logging_obj=request_logging("a"),
-        stream_options={"include_usage": True},
-    )
+    async def achunks() -> AsyncIterator[object]:
+        for chunk in blocked_chunks():
+            yield chunk
+
+    def answer(**_request: object) -> CustomStreamWrapper:  # kwargs-ok: the host passes the request kwargs
+        return CustomStreamWrapper(
+            completion_stream=iter(blocked_chunks()) if sync else achunks(),
+            model="a",
+            custom_llm_provider="openai",
+            logging_obj=request_logging("a"),
+            stream_options={"include_usage": True},
+        )
+
+    return answer
+
+
+class SuccessLogs(CustomLogger):
+    """The total tokens of each response litellm logs as a success."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.total_tokens: Final[list[int]] = []
+        self.logged: Final = threading.Event()
+
+    def _record(self, response_obj: object) -> None:
+        self.total_tokens.append(response_obj.usage.total_tokens)  # pyright: ignore[reportAttributeAccessIssue]  # a ModelResponse
+        self.logged.set()
+
+    def log_success_event(self, kwargs: object, response_obj: object, start_time: object, end_time: object) -> None:
+        self._record(response_obj)
+
+    async def async_log_success_event(
+        self, kwargs: object, response_obj: object, start_time: object, end_time: object
+    ) -> None:
+        self._record(response_obj)
+
+
+@pytest.fixture
+def success_logs(monkeypatch: pytest.MonkeyPatch) -> SuccessLogs:
+    logs: Final = SuccessLogs()
+    monkeypatch.setattr(litellm, "success_callback", [logs])
+    monkeypatch.setattr(litellm, "_async_success_callback", [logs])
+    return logs
 
 
 async def test_a_stream_filtered_before_content_is_billed_the_usage_sent_after_its_finish(
@@ -614,7 +652,7 @@ async def test_a_stream_filtered_before_content_is_billed_the_usage_sent_after_i
 ) -> None:
     opened: Final[list[CustomStreamWrapper]] = []
 
-    host.answer("openai/a", recorded(filtered_then_usage, opened))
+    host.answer("openai/a", recorded(filtered_then_usage(), opened))
     host.answer("openai/b", chat_stream("B"))
     stream: Final = await open_stream(build(make_core, fallbacks=None, content_policy_fallbacks=[{"a": ["b"]}]))
 
@@ -622,15 +660,34 @@ async def test_a_stream_filtered_before_content_is_billed_the_usage_sent_after_i
     assert owed_tokens(opened[0]) == [9]
 
 
-async def test_a_stream_filtered_before_content_keeps_the_usage_sent_after_its_finish_when_the_fallback_fails(
-    make_core: MakeCore, host: ScriptedHost
+async def test_a_stream_filtered_before_content_keeps_and_logs_its_usage_when_the_fallback_fails(
+    make_core: MakeCore, host: ScriptedHost, success_logs: SuccessLogs
 ) -> None:
-    host.answer("openai/a", filtered_then_usage)
+    opened: Final[list[CustomStreamWrapper]] = []
+    host.answer("openai/a", recorded(filtered_then_usage(), opened))
     host.answer("openai/b", server_error())
     stream: Final = await open_stream(build(make_core, fallbacks=None, content_policy_fallbacks=[{"a": ["b"]}]))
 
     chunks: Final = [chunk async for chunk in stream]
+    await opened[0].logging_obj.stream_success_logged()
+
     assert [chunk.usage.total_tokens for chunk in chunks if getattr(chunk, "usage", None)] == [9]
+    assert success_logs.total_tokens == [9]
+
+
+def test_sync_stream_filtered_before_content_keeps_and_logs_its_usage_when_the_fallback_fails(
+    make_core: MakeCore, host: ScriptedHost, success_logs: SuccessLogs
+) -> None:
+    host.answer("openai/a", filtered_then_usage(sync=True))
+    host.answer("openai/b", server_error())
+    core: Final = build(make_core, fallbacks=None, content_policy_fallbacks=[{"a": ["b"]}])
+    stream: Final = core.completion(model="a", messages=MESSAGES, stream=True)  # pyright: ignore[reportAttributeAccessIssue]  # endpoint method
+
+    chunks: Final = list(stream)
+
+    assert [chunk.usage.total_tokens for chunk in chunks if getattr(chunk, "usage", None)] == [9]
+    assert success_logs.logged.wait(timeout=10), "the blocked stream's success log never ran"
+    assert success_logs.total_tokens == [9]
 
 
 async def test_a_stream_filtered_before_content_keeps_its_own_ending_when_the_fallback_fails(

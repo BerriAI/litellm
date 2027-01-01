@@ -1181,14 +1181,19 @@ def _context_window_stream_fallback_error(
 
 class _FilteredBeforeOutputError(MidStreamFallbackError):
     """A stream the provider blocked before any output, with the chunks it ended on, which the client still
-    gets when no fallback answers."""
+    gets when no fallback answers, followed by the rest of that stream, whose end logs what the provider billed."""
 
     blocked_chunks: tuple[object, ...] = ()
+    blocked_stream: CustomStreamWrapper | None = None
 
 
 def _content_filter_stream_error(
-    attempt: StreamAttempt, llm_provider: str, blocked: _FirstChunk[_RestT], trailing: tuple[object, ...] = ()
+    attempt: StreamAttempt,
+    model_response: CustomStreamWrapper,
+    blocked: _FirstChunk[_RestT],
+    trailing: tuple[object, ...] = (),
 ) -> _FilteredBeforeOutputError:
+    llm_provider: Final = model_response.custom_llm_provider or ""
     error: Final = _FilteredBeforeOutputError(
         message="Response output was blocked.",
         model=attempt.group,
@@ -1199,16 +1204,37 @@ def _content_filter_stream_error(
         is_pre_first_chunk=True,
     )
     error.blocked_chunks = (*blocked.held, blocked.chunk, *trailing)
+    error.blocked_stream = model_response
     return error
 
 
-def _blocked_ending_or_raise(
+def _unanswered_block(
     error: MidStreamFallbackError, fallback_response: object, fallback_error: Exception
-) -> tuple[object, ...]:
-    """The blocked stream's own ending when no fallback opened a stream to answer it, else the fallback's failure."""
+) -> _FilteredBeforeOutputError:
+    """The blocked stream no fallback opened a stream to answer, else the fallback's failure raises."""
     if isinstance(error, _FilteredBeforeOutputError) and fallback_response is None:
-        return error.blocked_chunks
+        return error
     _raise_fallback_failure(fallback_error)
+
+
+async def _ablocked_ending(
+    error: MidStreamFallbackError, fallback_response: object, fallback_error: Exception
+) -> AsyncIterator[object]:
+    blocked: Final = _unanswered_block(error, fallback_response, fallback_error)
+    for chunk in blocked.blocked_chunks:
+        yield chunk
+    if blocked.blocked_stream is not None:
+        async for chunk in blocked.blocked_stream:
+            yield chunk
+
+
+def _blocked_ending(
+    error: MidStreamFallbackError, fallback_response: object, fallback_error: Exception
+) -> Iterator[object]:
+    blocked: Final = _unanswered_block(error, fallback_response, fallback_error)
+    yield from blocked.blocked_chunks
+    if blocked.blocked_stream is not None:
+        yield from blocked.blocked_stream
 
 
 def _is_filtered_before_output(chunk: object) -> bool:
@@ -1251,7 +1277,7 @@ async def _achat_chunks(
     if _is_filtered_before_output(taken.chunk):
         trailing: Final = await _aread_trailing_usage(model_response, taken.rest)
         _owe_blocked_attempt(model_response)
-        raise _content_filter_stream_error(attempt, model_response.custom_llm_provider or "", taken, trailing)
+        raise _content_filter_stream_error(attempt, model_response, taken, trailing)
     async for item in _achunks_with_first(model_response, taken):
         yield item
 
@@ -1266,7 +1292,7 @@ def _chat_chunks(
     taken: Final = _read_until(chunks, _chat_chunk_ends_preamble)
     if _is_filtered_before_output(taken.chunk):
         _owe_blocked_attempt(model_response)
-        raise _content_filter_stream_error(attempt, model_response.custom_llm_provider or "", taken)
+        raise _content_filter_stream_error(attempt, model_response, taken)
     yield from _chunks_with_first(model_response, taken)
 
 
@@ -1888,7 +1914,8 @@ def wrap_chat_stream(  # noqa: C901  # one function per Python wrapper it ports
                 else cast("MidStreamFallbackError", stream_error)  # cast-ok: not a context window error
             )
             with anyio.CancelScope(shield=True):
-                await close_model_response()
+                if not isinstance(e, _FilteredBeforeOutputError):
+                    await close_model_response()
                 slot.close()
             if attempt.behind_an_agent:
                 raise e
@@ -1931,7 +1958,7 @@ def wrap_chat_stream(  # noqa: C901  # one function per Python wrapper it ports
                     yield None
             except Exception as fallback_error:  # noqa: BLE001  # as the Python wrapper: logged, then the stream's error raises
                 verbose_router_logger.error("Fallback also failed: %s", fallback_error)
-                for blocked_chunk in _blocked_ending_or_raise(e, fallback_response, fallback_error):
+                async for blocked_chunk in _ablocked_ending(e, fallback_response, fallback_error):
                     yield blocked_chunk
         finally:
             # An attempt the proxy can still drain after a client disconnect stays open.
@@ -1997,7 +2024,8 @@ def wrap_chat_stream_sync(
             trigger: Final = _fallback_trigger(e, _ERRORS_WITH_THEIR_OWN_FALLBACK_LIST)
             skipped_for_total_timeout: Final = attempt.total_timeout_spent()
             try:
-                close_model_response()
+                if not isinstance(e, _FilteredBeforeOutputError):
+                    close_model_response()
                 fallback_response = attempt.fallback_sync(trigger)  # rebind-ok: rebound as the stream advances
                 if hasattr(fallback_response, "__iter__"):
                     prepared = _adopt_fallback_response_headers(wrapper_ref, fallback_response)  # rebind-ok: re-adopted
@@ -2020,7 +2048,7 @@ def wrap_chat_stream_sync(
             except Exception as fallback_error:  # noqa: BLE001  # as the Python wrapper: logged, then the stream's error raises
                 if not skipped_for_total_timeout:
                     verbose_router_logger.error("Fallback also failed: %s", fallback_error)
-                yield from _blocked_ending_or_raise(e, fallback_response, fallback_error)
+                yield from _blocked_ending(e, fallback_response, fallback_error)
         finally:
             close_model_response()
             close: Final = getattr(fallback_response, "close", None)
