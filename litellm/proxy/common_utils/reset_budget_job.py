@@ -462,8 +462,7 @@ _KEY_DEFAULT_TIERS_QUERY: Final = (
 )
 
 
-_KEY_DEFAULT_CUSTOMERS_QUERY: Final = (
-    """SELECT spent.user_id, MIN(spent.budget_id) AS budget_id FROM ("""
+_KEY_DEFAULT_SPENT_SUBQUERY: Final = (
     """SELECT daily.end_user_id AS user_id, token.metadata->>'end_user_budget_id' AS budget_id """
     """FROM "LiteLLM_DailyEndUserSpend" daily JOIN "LiteLLM_VerificationToken" token ON token.token = daily.api_key """
     """WHERE daily.end_user_id = ANY($1::text[]) """
@@ -476,7 +475,21 @@ _KEY_DEFAULT_CUSTOMERS_QUERY: Final = (
     """AND NOT EXISTS (SELECT 1 FROM "LiteLLM_VerificationToken" holder WHERE holder.token = daily.api_key) """
     """AND NOT EXISTS (SELECT 1 FROM "LiteLLM_DeletedVerificationToken" later """
     """WHERE later.token = former.token AND later.deleted_at > former.deleted_at)"""
-    """) spent WHERE spent.budget_id = ANY($2::text[]) GROUP BY spent.user_id"""
+)
+
+
+_KEY_DEFAULT_CUSTOMERS_QUERY: Final = (
+    f"""SELECT spent.user_id, MIN(spent.budget_id) AS budget_id FROM ({_KEY_DEFAULT_SPENT_SUBQUERY}) spent """
+    """WHERE spent.budget_id = ANY($2::text[]) GROUP BY spent.user_id"""
+)
+
+
+_KEY_DEFAULT_PROXY_FALLBACK_QUERY: Final = (
+    """SELECT spent.user_id, """
+    """MIN(spent.budget_id) FILTER (WHERE spent.budget_id = ANY($2::text[])) AS budget_id """
+    f"""FROM ({_KEY_DEFAULT_SPENT_SUBQUERY}) spent """
+    """JOIN "LiteLLM_BudgetTable" budget ON budget.budget_id = spent.budget_id """
+    """GROUP BY spent.user_id"""
 )
 
 
@@ -1050,13 +1063,10 @@ class ResetBudgetJob:
     async def _key_default_tiers(self, budget_ids: Sequence[str]) -> frozenset[str]:
         """The expiring tiers some key names as its ``end_user_budget_id``.
 
-        Not read when a proxy-wide default is set, which owns the unlinked customers then.
         Read from the writer like ``_closing_windows``: a replica lagging behind a new key would
         let the tier advance past its customers.
         Raises on a failed read so the tiers stay due rather than advance past customers left unreset.
         """
-        if litellm.max_end_user_budget_id is not None:
-            return frozenset()
         writer: Final = self.prisma_client.writer_db
         database: Final = cast("BudgetLimitsTransaction", writer)  # cast-ok: typed raw query boundary
         rows: Final = await self._with_db_retry(
@@ -1079,32 +1089,31 @@ class ResetBudgetJob:
         """
         linked: Final = {row.user_id: row.budget_id for row in rows if row.budget_id is not None}
         unlinked: Final = tuple(row.user_id for row in rows if row.budget_id is None)
-        if cascade.unlinked_enduser_tier is not None:
-            return MappingProxyType({**linked, **dict.fromkeys(unlinked, cascade.unlinked_enduser_tier)})
-        if not unlinked or not cascade.key_default_tiers:
+        if not unlinked or (cascade.unlinked_enduser_tier is None and not cascade.key_default_tiers):
             return MappingProxyType(linked)
+        query: Final = (
+            _KEY_DEFAULT_PROXY_FALLBACK_QUERY
+            if cascade.unlinked_enduser_tier is not None
+            else _KEY_DEFAULT_CUSTOMERS_QUERY
+        )
         writer: Final = self.prisma_client.writer_db
         database: Final = cast("BudgetLimitsTransaction", writer)  # cast-ok: typed raw query boundary
         key_customers: Final = await self._with_db_retry(
             lambda: db_spanned(
                 "reset_budget_key_default_customers",
                 "LiteLLM_DailyEndUserSpend",
-                lambda: database.query_raw(
-                    _KEY_DEFAULT_CUSTOMERS_QUERY, list(unlinked), sorted(cascade.key_default_tiers)
-                ),
+                lambda: database.query_raw(query, list(unlinked), sorted(cascade.key_default_tiers)),
             ),
             reason="reset_budget_read_key_default_customers_failure",
         )
-        return MappingProxyType(
-            {
-                **linked,
-                **{
-                    user_id: tier
-                    for row in key_customers
-                    if isinstance(user_id := row.get("user_id"), str) and isinstance(tier := row.get("budget_id"), str)
-                },
-            }
-        )
+        key_owned: Final = {
+            user_id: tier if isinstance(tier := row.get("budget_id"), str) else None
+            for row in key_customers
+            if isinstance(user_id := row.get("user_id"), str)
+        }
+        raw_unlinked: Final = {user_id: key_owned.get(user_id, cascade.unlinked_enduser_tier) for user_id in unlinked}
+        resolved_unlinked: Final = {user_id: tier for user_id, tier in raw_unlinked.items() if tier is not None}
+        return MappingProxyType({**linked, **resolved_unlinked})
 
     async def _invalidate_enduser_caches(self, cascade: _BudgetCascade) -> _EndUserWalk:
         """Drop the cached spend of every customer the committed tier reset zeroed.
