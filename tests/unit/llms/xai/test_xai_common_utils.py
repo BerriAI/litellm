@@ -7,7 +7,7 @@ import respx
 from pydantic import ValidationError
 
 import litellm
-from litellm.llms.xai.common_utils import XAIModelInfo
+from litellm.llms.xai.common_utils import XAIModelInfo, xai_takes_reasoning_effort_none
 
 MODELS_URL = "https://api.x.ai/v1/models"
 MANY_MODELS = [{"id": f"grok-{index}"} for index in range(500)]
@@ -133,3 +133,48 @@ def test_get_valid_models_lists_xai_models_and_falls_back_to_empty_on_a_malforme
         models = litellm.get_valid_models(check_provider_endpoint=True, custom_llm_provider="xai", api_key=api_key)
 
     assert models == expected
+
+
+# api.x.ai answered 400 to reasoning_effort none on grok-4.5, 4.6, 4.7 and grok-build-latest, and 200 on grok-4.3,
+# grok-4-latest, and grok-4.20-multi-agent, checked 2026-12-26 and 2026-12-30
+@pytest.mark.parametrize(
+    "model, takes_none",
+    [
+        ("grok-4.3", True),
+        ("xai/grok-4.3-latest", True),
+        ("grok-4-latest", True),
+        ("grok-3-mini", True),
+        ("grok-4.5", False),
+        ("xai/grok-4.7", False),
+        ("grok-4.20-multi-agent", True),
+        ("grok-5", False),
+        ("grok-latest", False),
+        ("grok-build-latest", False),
+        ("grok-" + "9" * 5000, False),
+    ],
+    ids=lambda value: value[:24] if isinstance(value, str) else None,
+)
+def test_grok_4_5_and_later_and_unversioned_names_refuse_reasoning_effort_none(model: str, takes_none: bool) -> None:
+    assert xai_takes_reasoning_effort_none(model) is takes_none
+
+
+@pytest.mark.parametrize(
+    "model, deployment_model_info, takes_none",
+    [
+        ("grok-4.7", {"supports_none_reasoning_effort": True}, True),
+        ("grok-4.7", {"reasoning_effort_levels": ["none", "low"]}, True),
+        ("grok-4.3", {"supports_none_reasoning_effort": False}, False),
+        ("grok-4.3", {"reasoning_effort_levels": ["low", "high"]}, False),
+        ("my-grok", {"base_model": "xai/grok-4.3"}, True),
+        ("grok-4-latest", {"base_model": "xai/grok-4.7"}, False),
+        ("grok-4.3", {"base_model": "XAI/grok-4.3"}, True),
+        ("grok-4.3", {"base_model": "azure_ai/grok-4.3"}, True),
+        ("grok-4.7", {"base_model": "azure_ai/grok-4.3"}, True),
+        ("grok-4.7", {"base_model": "xai/Grok-4.3"}, True),
+        ("grok-4.3", {"base_model": "xai/grok-latest"}, True),
+    ],
+)
+def test_a_deployments_own_declaration_beats_the_version(
+    model: str, deployment_model_info: dict[str, object], takes_none: bool
+) -> None:
+    assert xai_takes_reasoning_effort_none(model, deployment_model_info) is takes_none

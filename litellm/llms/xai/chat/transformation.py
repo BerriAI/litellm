@@ -14,12 +14,13 @@ from litellm.cost.chat.providers.xai import (
     apply_server_side_tool_usage_details_to_usage,
 )
 from litellm.exceptions import AuthenticationError
-from litellm.litellm_core_utils.core_helpers import as_str_mapping, attribute_or_none
+from litellm.litellm_core_utils.core_helpers import as_str_mapping, attribute_or_none, drops_unsupported_params
 from litellm.litellm_core_utils.prompt_templates.common_utils import (
     filter_value_from_dict,
     strip_name_from_messages,
 )
-from litellm.llms.xai.common_utils import XAIModelInfo, xai_reported_cost_in_usd
+from litellm.litellm_core_utils.reasoning_effort_utils import warn_dropped_reasoning
+from litellm.llms.xai.common_utils import XAIModelInfo, xai_reported_cost_in_usd, xai_takes_reasoning_effort_none
 from litellm.secret_managers.main import get_secret_str
 from litellm.types.llms.openai import AllMessageValues
 from litellm.types.utils import (
@@ -40,6 +41,7 @@ if TYPE_CHECKING:
 
 _RESPONSE_BODY: Final = TypeAdapter(dict[object, object], config=ConfigDict(hide_input_in_errors=True))
 _FILTERED_TOOL: Final = TypeAdapter(object)
+_REQUESTED_VALUE: Final = TypeAdapter(object)
 
 
 @runtime_checkable
@@ -222,17 +224,34 @@ class XAIChatConfig(OpenAIGPTConfig):
             return False
         return True
 
+    @staticmethod
+    def _refuses_reasoning_effort(model: str, value: object, deployment_model_info: object) -> bool:
+        effort_options: Final = as_str_mapping(value)
+        effort: Final = effort_options.get("effort") if effort_options is not None else value
+        return effort == "none" and not xai_takes_reasoning_effort_none(model, deployment_model_info)
+
     def map_openai_params(
         self,
         non_default_params: dict,
         optional_params: dict[str, object],
         model: str,
         drop_params: bool = False,
+        deployment_model_info: Mapping[str, object] | None = None,
     ) -> dict[str, object]:
         supported_openai_params: Final = self.get_supported_openai_params(model=model)
         for param, value in non_default_params.items():
             if param == "max_completion_tokens":
                 optional_params["max_tokens"] = value
+            elif (
+                param == "reasoning_effort"
+                and drops_unsupported_params(drop_params)
+                and self._refuses_reasoning_effort(
+                    model, effort := _REQUESTED_VALUE.validate_python(value), deployment_model_info
+                )
+            ):
+                warn_dropped_reasoning(
+                    "reasoning_effort", effort, model, "xAI refuses it on this model", drop_params_gated=True
+                )
             elif param == "tools" and value is not None:
                 tools = [
                     filtered_tool

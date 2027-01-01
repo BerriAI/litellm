@@ -810,6 +810,22 @@ def drops_off_switch(
     )
 
 
+def chat_reasoning_off_level(model: str, custom_llm_provider: str | None, *, deployment_model_info: object) -> str:
+    if custom_llm_provider != "xai":
+        return REASONING_EFFORT_OFF
+    model_info: Final = _deployment_model_info(model, custom_llm_provider, deployment_model_info)
+    levels: Final = _resolved_reasoning_efforts(model_info, model, custom_llm_provider)
+    if levels is not None:
+        return _lowest_tier_instead_of_off(levels, model_info) or REASONING_EFFORT_OFF
+    from litellm.llms.xai.common_utils import xai_takes_reasoning_effort_none
+
+    return (
+        REASONING_EFFORT_OFF
+        if xai_takes_reasoning_effort_none(model, deployment_model_info)
+        else _UNCONFIRMED_MINIMAL_LOWEST_TIERS[0]
+    )
+
+
 def _reasons_without_confirming_none(model_info: Mapping[str, object] | None) -> bool:
     return _declares(model_info, "supports_reasoning") and not _declares(model_info, "supports_none_reasoning_effort")
 

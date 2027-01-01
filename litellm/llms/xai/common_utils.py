@@ -1,11 +1,13 @@
 import re
 from collections.abc import Iterable, Mapping
+from decimal import Decimal
 from typing import Final
 
 import httpx
 from pydantic import ConfigDict, TypeAdapter
 
 import litellm
+from litellm.litellm_core_utils.core_helpers import as_str_mapping
 from litellm.litellm_core_utils.url_utils import ensure_api_route, join_api_base
 from litellm.llms.base_llm.base_utils import BaseLLMModelInfo, BaseTokenCounter
 from litellm.secret_managers.main import get_secret_str
@@ -16,6 +18,32 @@ USD_TICKS_PER_DOLLAR: Final = 10_000_000_000
 _JSON_OBJECT: Final = TypeAdapter(Mapping[str, object], config=ConfigDict(hide_input_in_errors=True))
 _JSON_VALUES: Final = TypeAdapter(Iterable[object], config=ConfigDict(hide_input_in_errors=True))
 _MODEL_ID: Final = TypeAdapter(str, config=ConfigDict(strict=True, hide_input_in_errors=True))
+_GROK_VERSION: Final = re.compile(r"grok-(\d{1,4})(?:\.(\d{1,4}))?")
+# api.x.ai answered 400 to reasoning_effort none on grok-4.5, 4.6, 4.7 and grok-build-latest, and 200 on grok-4.3,
+# grok-4.20-multi-agent, and grok-4-latest, which it serves with grok-4.3, checked 2026-12-26 and 2026-12-30. xAI numbers
+# versions as decimals, so grok-4.20 (released between grok-4.1 and grok-4.3) reads as 4.2
+_FIRST_GROK_REFUSING_REASONING_EFFORT_NONE: Final = Decimal("4.5")
+
+
+def _grok_version(model: str) -> re.Match[str] | None:
+    return _GROK_VERSION.match(model.rsplit("/", 1)[-1].lower())
+
+
+def xai_takes_reasoning_effort_none(model: str, deployment_model_info: object = None) -> bool:
+    from litellm.litellm_core_utils.reasoning_effort_capability import deployment_reasoning_effort_levels
+
+    declared_levels: Final = deployment_reasoning_effort_levels(deployment_model_info)
+    if declared_levels is not None:
+        return "none" in declared_levels
+    own_info: Final = as_str_mapping(deployment_model_info) or {}
+    declared_none: Final = own_info.get("supports_none_reasoning_effort")
+    if isinstance(declared_none, bool):
+        return declared_none
+    base_model: Final = own_info.get("base_model")
+    version: Final = (_grok_version(base_model) if isinstance(base_model, str) else None) or _grok_version(model)
+    return (
+        version is not None and Decimal(f"{version[1]}.{version[2] or 0}") < _FIRST_GROK_REFUSING_REASONING_EFFORT_NONE
+    )
 
 
 def xai_reported_cost_in_usd(cost_in_usd_ticks: object) -> float | None:

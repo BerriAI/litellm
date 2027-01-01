@@ -1141,6 +1141,121 @@ class TestTheOffSwitchUsesMinimalOnlyWhereTheDeploymentConfirmsIt:
         assert (sent["reasoning_effort"] if uses_chat_route else sent["reasoning"]["effort"]) == expected
 
 
+_XAI_CHAT_COMPLETIONS: Final = r"https://api\.x\.ai/v1/chat/completions"
+
+
+class TestThinkingOffOnXai:
+    @pytest.fixture(autouse=True)
+    def _httpx_transport(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "model", ["xai/grok-4.7", "xai/grok-4.7-latest", "xai/grok-latest", "xai/grok-build-latest", "xai/grok-4.5"]
+    )
+    @pytest.mark.parametrize("drop_params", [False, True], ids=["no-drop_params", "drop_params"])
+    async def test_disabled_sends_the_lowest_level_the_model_accepts(
+        self, respx_mock: respx.MockRouter, local_model_cost_map: None, model: str, drop_params: bool
+    ) -> None:
+        sent: Final = await _body_sent_upstream(
+            respx_mock,
+            {"model": model, "api_key": "fake-key", "drop_params": drop_params},
+            {},
+            _XAI_CHAT_COMPLETIONS,
+            _CHAT_COMPLETION,
+            thinking={"type": "disabled"},
+        )
+
+        # api.x.ai answered 400 to reasoning_effort none and 200 to low on grok-4.5 and grok-4.7, checked 2026-12-25
+        assert sent["reasoning_effort"] == "low"
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "model, model_info",
+        [
+            ("xai/grok-4.3", {}),
+            ("xai/grok-4-latest", {"supports_reasoning": True}),
+            ("xai/grok-4.20-0309-reasoning", {}),
+            ("xai/grok-4.3", {"base_model": "xai/grok-latest"}),
+        ],
+    )
+    async def test_disabled_sends_none_to_a_grok_older_than_4_5(
+        self, respx_mock: respx.MockRouter, local_model_cost_map: None, model: str, model_info: dict[str, object]
+    ) -> None:
+        sent: Final = await _body_sent_upstream(
+            respx_mock,
+            {"model": model, "api_key": "fake-key"},
+            model_info,
+            _XAI_CHAT_COMPLETIONS,
+            _CHAT_COMPLETION,
+            thinking={"type": "disabled"},
+        )
+
+        assert sent["reasoning_effort"] == "none"
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("drop_params", [False, True], ids=["no-drop_params", "drop_params"])
+    async def test_disabled_sends_none_to_a_deployment_that_confirms_it(
+        self, respx_mock: respx.MockRouter, local_model_cost_map: None, drop_params: bool
+    ) -> None:
+        sent: Final = await _body_sent_upstream(
+            respx_mock,
+            {"model": "xai/grok-4.7", "api_key": "fake-key", "drop_params": drop_params},
+            {"supports_none_reasoning_effort": True},
+            _XAI_CHAT_COMPLETIONS,
+            _CHAT_COMPLETION,
+            thinking={"type": "disabled"},
+        )
+
+        assert sent["reasoning_effort"] == "none"
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("pinned_effort", [{}, {"reasoning_effort": "high"}], ids=["no-pin", "pinned-high"])
+    async def test_disabled_keeps_none_for_a_deployment_that_declares_no_levels(
+        self, respx_mock: respx.MockRouter, local_model_cost_map: None, pinned_effort: dict[str, str]
+    ) -> None:
+        sent: Final = await _body_sent_upstream(
+            respx_mock,
+            {"model": "xai/grok-4.3", "api_key": "fake-key", **pinned_effort},
+            {"reasoning_effort_levels": []},
+            _XAI_CHAT_COMPLETIONS,
+            _CHAT_COMPLETION,
+            thinking={"type": "disabled"},
+        )
+
+        assert sent.get("reasoning_effort") == "none"
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("messages_params", _CLIENT_EFFORT_NONE, ids=["adaptive", "bare"])
+    @pytest.mark.parametrize("drop_params", [False, True], ids=["no-drop_params", "drop_params"])
+    async def test_a_client_effort_none_is_dropped_only_under_drop_params(
+        self,
+        respx_mock: respx.MockRouter,
+        local_model_cost_map: None,
+        messages_params: Mapping[str, object],
+        drop_params: bool,
+    ) -> None:
+        sent: Final = await _body_sent_upstream(
+            respx_mock,
+            {"model": "xai/grok-4.7", "api_key": "fake-key", "drop_params": drop_params},
+            {},
+            _XAI_CHAT_COMPLETIONS,
+            _CHAT_COMPLETION,
+            **messages_params,
+        )
+
+        assert sent.get("reasoning_effort") == (None if drop_params else "none")
+
+
+@pytest.mark.parametrize("model, provider", [("moonshot/kimi-k3", "moonshot"), ("gemini/gemini-2.5-flash", "gemini")])
+def test_disabled_still_sends_none_to_a_chat_provider_that_maps_it_itself(
+    local_model_cost_map: None, model: str, provider: str
+) -> None:
+    sent: Final = _chat_completion_kwargs(model, provider, thinking={"type": "disabled"}, messages=MESSAGES)
+
+    assert sent["reasoning_effort"] == "none"
+
+
 @pytest.mark.parametrize("drop_params", [True, False], ids=["drop_params", "no-drop_params"])
 def test_an_explicit_effort_the_model_raises_beside_a_thinking_budget_is_sent_as_beside_adaptive_thinking(
     azure_model_without_low_tiers: str, drop_params: bool
