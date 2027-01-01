@@ -24,8 +24,9 @@ from litellm.integrations.custom_logger_v2 import (
 from litellm.integrations.custom_logger_v2.host import V2Outcome, reset_host_for_tests
 from litellm.proxy._types import ProxyException, UserAPIKeyAuth
 from litellm.proxy.common_request_processing import ProxyBaseLLMRequestProcessing
+from litellm.proxy.guardrails.guardrail_hooks.custom_code import initialize_guardrail
 from litellm.proxy.utils import ProxyLogging
-from litellm.types.guardrails import GuardrailEventHooks
+from litellm.types.guardrails import GuardrailEventHooks, LitellmParams
 from litellm.types.proxy.policy_engine.pipeline_types import GuardrailPipeline, PipelineStep
 from litellm.types.utils import CallTypesLiteral, GenericGuardrailAPIInputs, ModelResponse
 from litellm.utils import (
@@ -1168,6 +1169,35 @@ async def test_post_mcp_call_v2_callback_between_two_guardrails_replaces_the_res
     assert second.seen == [["from v2"]]
     assert result is replacement
     assert _texts(result) == ["from v2-2"]
+
+
+@pytest.mark.parametrize("action", ['block("Report content blocked")', 'modify(texts=["Reviewed"] * len(texts))'])
+async def test_custom_code_post_mcp_call_applies_the_configured_action_to_tool_results(
+    monkeypatch: pytest.MonkeyPatch, proxy_logging: ProxyLogging, action: str
+) -> None:
+    monkeypatch.setattr(litellm, "callbacks", [])
+    params: Final = LitellmParams(
+        guardrail="custom_code",
+        mode="post_mcp_call",
+        default_on=True,
+        custom_code=(
+            "def apply_guardrail(inputs, request_data, input_type):\n"
+            '    texts = inputs["texts"]\n'
+            '    if input_type == "response" and "Internal report" in texts:\n'
+            f"        return {action}\n"
+            "    return allow()\n"
+        ),
+    )
+    initialize_guardrail(params, {"guardrail_name": "report-screen", "litellm_params": params})
+    response: Final = _tool_result("Internal report")
+    if action.startswith("block"):
+        with pytest.raises(HTTPException, match="Report content blocked"):
+            await proxy_logging.post_mcp_call_hook(response=response, request_data={}, user_api_key_dict=AUTH)
+    else:
+        result: Final = await proxy_logging.post_mcp_call_hook(
+            response=response, request_data={}, user_api_key_dict=AUTH
+        )
+        assert _texts(result) == ["Reviewed"]
 
 
 async def _deferred(dispatch: _SuccessDispatch) -> None:
