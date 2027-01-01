@@ -574,7 +574,7 @@ def _select_kept_indices_for_budget(
     tool_exchange_costs: Sequence[tuple[int, int]],
     notes_removed_parts: bool = True,
     kept_whole_for_content: AbstractSet[int] = frozenset(),
-    tie_break_scores: Sequence[float] | None = None,
+    tie_break_scores: Callable[[], Sequence[float]] | None = None,
 ) -> tuple[set[int], dict[int, dict[str, object]]]:
     kept_indices: Final = set(initial_kept_indices)
     current_tokens = sum(
@@ -601,7 +601,11 @@ def _select_kept_indices_for_budget(
             span_id_by_index[idx] = span_id
 
     # Build single-message candidate units (non-span messages).
-    ranks: Final = tuple(zip(combined_scores, combined_scores if tie_break_scores is None else tie_break_scores))
+    scores_to_order: Final = [score for idx, score in enumerate(combined_scores) if idx not in kept_indices]
+    some_tie: Final = len(set(scores_to_order)) < len(scores_to_order)
+    ranks: Final = tuple(
+        zip(combined_scores, tie_break_scores() if tie_break_scores is not None and some_tie else combined_scores)
+    )
     candidate_units: Final[list[tuple[tuple[float, float], tuple[int, ...], bool, int | None]]] = []
     for idx in range(len(normalized_messages)):
         if idx in span_id_by_index or idx in kept_indices:
@@ -1194,7 +1198,7 @@ def compress(
         tool_exchange_costs=tool_exchange_costs,
         notes_removed_parts=not drops_left_out_tool_exchanges,
         kept_whole_for_content=attachments_kept_whole | server_tool_turns,
-        tie_break_scores=_scores_against_the_last_user_turn(normalized_messages, query, combined_scores),
+        tie_break_scores=partial(_scores_against_the_last_user_turn, normalized_messages, query, combined_scores),
     )
 
     # Build compressed messages and cache
