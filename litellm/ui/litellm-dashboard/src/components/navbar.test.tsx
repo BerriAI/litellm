@@ -15,6 +15,7 @@ vi.mock("@/components/networking", () => ({
   }),
   getUiPageUrl: (url: string) => url,
   serverRootPath: "",
+  switchToWorkerUrl: vi.fn(),
 }));
 
 vi.mock("@/app/(dashboard)/hooks/useDisableBouncingIcon", () => ({

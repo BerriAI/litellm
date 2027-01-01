@@ -3,6 +3,7 @@ import type { Response } from "openai/resources/responses/responses";
 import type { TFunction } from "i18next";
 import i18n from "@/i18n/i18n";
 import { getGatewayBaseUrl } from "@/components/networking";
+import { guardedFetch } from "@/lib/http/runtime";
 import { parseUsageCost } from "@/components/llm_calls/usage_cost";
 import { extractPromptCacheTokens } from "@/utils/promptCacheUsage";
 import type { AssistantMessageUpdate, ChatBackgroundRun, ChatCitation, MCPEvent } from "./types";
@@ -101,12 +102,15 @@ export function backgroundResponseUpdate(
   };
 }
 
-const backgroundClient = (accessToken: string) =>
-  new OpenAI({
+const backgroundClient = (accessToken: string) => {
+  const options = {
     apiKey: accessToken,
     baseURL: getGatewayBaseUrl(),
     dangerouslyAllowBrowser: true,
-  });
+    fetch: guardedFetch,
+  };
+  return new OpenAI(options);
+};
 
 function waitForPoll(signal: AbortSignal): Promise<void> {
   return new Promise((resolve, reject) => {

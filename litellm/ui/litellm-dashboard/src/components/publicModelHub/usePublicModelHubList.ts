@@ -1,7 +1,7 @@
 "use client";
 
 import type { SortingState } from "@tanstack/react-table";
-import { useCallback } from "react";
+import { useCallback, useMemo } from "react";
 
 import {
   useResourceList,
@@ -9,8 +9,9 @@ import {
   type ResourceListQuery,
   type ResourceListResult,
 } from "@/app/(dashboard)/hooks/common/useResourceList";
-import { apiClient } from "@/components/networking";
+import { apiClient, getProxyBaseUrl } from "@/components/networking";
 import type { ModelGroupInfo } from "@/components/PublicModelHubTableColumns";
+import { useWorkerRouteLoading } from "@/contexts/AuthContext";
 
 import {
   FEATURE_FILTER_ID,
@@ -48,14 +49,17 @@ const fetchPage = async (query: ResourceListQuery, signal: AbortSignal): Promise
   }
 };
 
-export const usePublicModelHubList = (enabled: boolean): PublicModelHubListResult => {
+export const usePublicModelHubList = (enabled: boolean, deployment?: string): PublicModelHubListResult => {
+  const isWorkerLoading = useWorkerRouteLoading();
+  const resolvedDeployment = deployment ?? getProxyBaseUrl();
+  const queryKey = useMemo(() => [...QUERY_KEY, resolvedDeployment] as const, [resolvedDeployment]);
   const listOptions = {
-    queryKey: QUERY_KEY,
+    queryKey,
     fetchPage,
     serializeFilters: serializePublicModelHubFilters,
     defaultSorting: DEFAULT_SORTING,
     defaultPageSize: PUBLIC_MODEL_HUB_PAGE_SIZE,
-    enabled,
+    enabled: enabled && !isWorkerLoading,
   };
   const list = useResourceList<ModelGroupInfo>(listOptions);
 

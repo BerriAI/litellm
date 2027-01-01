@@ -8,10 +8,12 @@ import { useCurrentUser } from "./currentUser/useCurrentUser";
 import { redirectToLogin } from "./redirectToLogin";
 import { useUIConfig } from "./uiConfig/useUIConfig";
 import { useControlPlane } from "@/contexts/ControlPlaneContext";
+import { useWorkerRouteLoading } from "@/contexts/AuthContext";
 
 const useAuthorized = () => {
   const controlPlane = useControlPlane();
   const { data: uiConfig, isLoading: isUIConfigLoading } = useUIConfig();
+  const isWorkerLoading = useWorkerRouteLoading();
 
   const token = !controlPlane && typeof document !== "undefined" ? getCookie("token") : null;
 
@@ -23,7 +25,7 @@ const useAuthorized = () => {
     isError: isCurrentUserError,
   } = useCurrentUser(isTokenValid ? decoded?.key ?? null : null, decoded?.auth_header_name, !isUIConfigLoading);
   const serverRole = currentUser?.user_role ?? "";
-  const isLoading = isUIConfigLoading || isCurrentUserLoading;
+  const isLoading = isWorkerLoading || isUIConfigLoading || isCurrentUserLoading;
   const isAuthorized = isTokenValid && !uiConfig?.admin_ui_disabled && !isCurrentUserError;
 
   // Single useEffect for all redirect logic

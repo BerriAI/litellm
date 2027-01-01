@@ -15,6 +15,22 @@ export function uiHref(routeSegment: string): string {
   return `${uiBase()}/${routeSegment.replace(/^\/+/, "")}`;
 }
 
+export function workerLoginHref(workerId: string | null): string {
+  const login = uiHref("login/");
+  return workerId ? `${login}?worker=${encodeURIComponent(workerId)}` : login;
+}
+
+export function navigateToUiDocument(href: string): void {
+  const { location } = window;
+  const target = new URL(href, location.origin);
+  const current = `${location.origin}${location.pathname}${location.search}`;
+  if (current === `${target.origin}${target.pathname}${target.search}`) {
+    location.reload();
+  } else {
+    location.assign(href);
+  }
+}
+
 /** First route segment under the UI base, e.g. "/ui/logs/" -> "logs" and "/ui/" -> "". */
 export function routeSegmentForPathname(pathname: string): string {
   const base = process.env.NODE_ENV === "development" ? "/ui" : uiBase();

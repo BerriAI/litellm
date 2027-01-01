@@ -1,4 +1,5 @@
 import { observeResponseHeaders, type ResponseHeadersListener } from "@/lib/http/observeResponseHeaders";
+import { guardedFetch } from "@/lib/http/runtime";
 import Anthropic from "@anthropic-ai/sdk";
 import { MessageType } from "@/components/chat_ui/types";
 import { TokenUsage } from "@/components/chat_ui/ResponseMetrics";
@@ -58,7 +59,7 @@ export async function makeAnthropicMessagesRequest(
     baseURL: proxyBaseUrl,
     dangerouslyAllowBrowser: true,
     defaultHeaders: headers,
-    ...(onResponseHeaders ? { fetch: observeResponseHeaders(onResponseHeaders) } : {}),
+    fetch: onResponseHeaders ? observeResponseHeaders(onResponseHeaders) : guardedFetch,
   });
 
   try {

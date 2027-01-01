@@ -5,8 +5,9 @@ import { useState } from "react";
 
 import type { ResourceListPage } from "@/app/(dashboard)/hooks/common/useResourceList";
 import type { Plugin } from "@/components/claude_code_plugins/types";
-import { apiClient, getPublicModelHubInfo, getUiConfig } from "@/components/networking";
+import { apiClient, getProxyBaseUrl, getPublicModelHubInfo, getUiConfig } from "@/components/networking";
 import type { AgentCard, MCPServerData, ModelGroupInfo } from "@/components/PublicModelHubTableColumns";
+import { useWorkerRouteLoading } from "@/contexts/AuthContext";
 
 import type { HubTab } from "./useHubUrlState";
 import { usePublicModelHubFacets } from "./usePublicModelHubFacets";
@@ -44,35 +45,37 @@ function mcpRows(servers: MCPServerData[]) {
 }
 
 export function useHubData(activeCatalog?: HubTab) {
+  const isWorkerLoading = useWorkerRouteLoading();
   const config = useQuery(UI_CONFIG_QUERY);
-  const ready = config.isSuccess || config.isError;
+  const ready = !isWorkerLoading && (config.isSuccess || config.isError);
+  const deployment = getProxyBaseUrl();
 
   const info = useQuery<HubInfo>({
-    queryKey: ["publicAiHub", "info"],
+    queryKey: ["publicAiHub", deployment, "info"],
     queryFn: () => getPublicModelHubInfo(),
     enabled: ready,
   });
   const agents = useQuery({
-    queryKey: ["publicAiHub", "agents"],
+    queryKey: ["publicAiHub", deployment, "agents"],
     queryFn: ({ signal }) => apiClient.get<AgentCard[]>("/public/agent_hub", { signal }).then(agentRows),
     enabled: ready && activeCatalog === "agents",
   });
   const mcp = useQuery({
-    queryKey: ["publicAiHub", "mcp"],
+    queryKey: ["publicAiHub", deployment, "mcp"],
     queryFn: ({ signal }) => apiClient.get<MCPServerData[]>("/public/mcp_hub", { signal }).then(mcpRows),
     enabled: ready && activeCatalog === "mcp",
   });
   const skills = useQuery<Plugin[]>({
-    queryKey: ["publicAiHub", "skills"],
+    queryKey: ["publicAiHub", deployment, "skills"],
     queryFn: async ({ signal }) =>
       (await apiClient.get<{ plugins?: Plugin[] }>("/public/skill_hub", { signal })).plugins ?? [],
     enabled: ready,
   });
 
-  const list = usePublicModelHubList(ready);
+  const list = usePublicModelHubList(ready, deployment);
   const listLoading = !ready || list.isLoading;
   const models = { ...list, isLoading: listLoading && list.rows.length === 0 };
-  const facets = usePublicModelHubFacets(ready);
+  const facets = usePublicModelHubFacets(ready, deployment);
   const [modelTotal, setModelTotal] = useState<number | undefined>(undefined);
   const settledTotal = !listLoading && !models.hasActiveQuery && !models.error ? models.rowCount : modelTotal;
   if (settledTotal !== modelTotal) setModelTotal(settledTotal);
@@ -82,8 +85,8 @@ export function useHubData(activeCatalog?: HubTab) {
 
 export type HubData = ReturnType<typeof useHubData>;
 
-const openedModelQuery = (open: string | null, enabled: boolean) => ({
-  queryKey: ["publicAiHub", "openedModel", open],
+const openedModelQuery = (deployment: string, open: string | null, enabled: boolean) => ({
+  queryKey: ["publicAiHub", deployment, "openedModel", open],
   queryFn: ({ signal }: { signal: AbortSignal }) =>
     apiClient.get<ResourceListPage<ModelGroupInfo>>(PUBLIC_MODEL_HUB_PATH, {
       query: { q: open ?? "", page_size: PUBLIC_MODEL_HUB_PAGE_SIZE },
@@ -94,10 +97,13 @@ const openedModelQuery = (open: string | null, enabled: boolean) => ({
 });
 
 export function useOpenedModel(open: string | null, rows: ModelGroupInfo[], enabled: boolean) {
+  const isWorkerLoading = useWorkerRouteLoading();
+  const deployment = getProxyBaseUrl();
   const onPage = rows.find((model) => model.model_group === open);
   const [kept, setKept] = useState<ModelGroupInfo | undefined>(undefined);
   const known = onPage ?? (kept?.model_group === open ? kept : undefined);
-  const lookup = useQuery(openedModelQuery(open, enabled && open !== null && known === undefined));
+  const needsLookup = open !== null && known === undefined;
+  const lookup = useQuery(openedModelQuery(deployment, open, enabled && !isWorkerLoading && needsLookup));
   const model = known ?? lookup.data?.data.find((found) => found.model_group === open);
   if (model !== undefined && model !== kept) setKept(model);
   return { model, pending: model === undefined && lookup.isLoading };

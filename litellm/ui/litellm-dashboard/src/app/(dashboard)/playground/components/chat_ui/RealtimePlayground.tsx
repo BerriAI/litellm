@@ -8,6 +8,7 @@ import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { getGatewayBaseUrl } from "@/components/networking";
+import { assertRequestAllowed } from "@/lib/http/runtime";
 import { OPEN_AI_VOICE_SELECT_OPTIONS } from "./chatConstants";
 
 interface RealtimeMessage {
@@ -112,6 +113,7 @@ const RealtimePlayground: React.FC<RealtimePlaygroundProps> = ({
     setIsConnecting(true);
 
     try {
+      assertRequestAllowed();
       audioContextRef.current = new AudioContext({ sampleRate: 24000 });
 
       const baseUrl = customProxyBaseUrl || getGatewayBaseUrl();

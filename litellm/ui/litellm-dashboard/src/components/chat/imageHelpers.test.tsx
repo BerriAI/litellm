@@ -1,6 +1,7 @@
 import { toResponsesMessages } from "./attachmentHelpers";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import OpenAI from "openai";
+import { guardedFetch } from "@/lib/http/runtime";
 import { generateChatImages, isChatImageUrl, MAX_CHAT_IMAGE_BYTES, readChatImage } from "./imageHelpers";
 
 const { generate } = vi.hoisted(() => ({ generate: vi.fn() }));
@@ -79,11 +80,13 @@ describe("chat image helpers", () => {
       signal,
     };
     const result = await generateChatImages(request);
-    expect(OpenAI).toHaveBeenCalledWith({
+    const expectedClientOptions = {
       apiKey: "test-token",
       baseURL: "https://gateway.example/v1",
       dangerouslyAllowBrowser: true,
-    });
+      fetch: guardedFetch,
+    };
+    expect(OpenAI).toHaveBeenCalledWith(expectedClientOptions);
     expect(generate).toHaveBeenCalledWith({ model: "company-image-model", prompt: "A small boat" }, { signal });
     expect(result.map((entry) => entry.url)).toEqual(["https://images.example/generated.png", image.url]);
   });

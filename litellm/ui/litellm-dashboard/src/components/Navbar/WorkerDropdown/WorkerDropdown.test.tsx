@@ -120,7 +120,7 @@ describe("WorkerDropdown", () => {
     expect(mockOnWorkerSwitch).toHaveBeenCalledWith("w3");
   });
 
-  it("does not call onWorkerSwitch when the already-current worker is picked", async () => {
+  it("calls onWorkerSwitch when the already-current worker is picked", async () => {
     mockUseWorker.mockReturnValue({
       isControlPlane: true,
       selectedWorker: workers[1],
@@ -134,11 +134,8 @@ describe("WorkerDropdown", () => {
       expect(screen.getByText("Worker 3")).toBeInTheDocument();
     });
 
-    for (const currentWorkerNode of screen.getAllByText("Worker 2")) {
-      fireEvent.click(currentWorkerNode);
-    }
-
-    expect(mockOnWorkerSwitch).not.toHaveBeenCalled();
+    fireEvent.click(screen.getByRole("option", { name: "Worker 2" }));
+    expect(mockOnWorkerSwitch).toHaveBeenCalledExactlyOnceWith("w2");
   });
 
   it("filters the worker options by the typed search text", async () => {
@@ -174,7 +171,7 @@ describe("WorkerDropdown", () => {
 
     render(<WorkerDropdown compact onWorkerSwitch={mockOnWorkerSwitch} />);
     await user.click(screen.getByRole("combobox", { name: "Switch worker, current: Worker 2" }));
-    expect(await screen.findByRole("option", { name: "Worker 2" })).toHaveAttribute("aria-disabled", "true");
+    expect(await screen.findByRole("option", { name: "Worker 2" })).toHaveAttribute("aria-selected", "true");
     await user.type(screen.getByRole("combobox", { name: "Search workers" }), "Worker 3");
     expect(screen.queryByRole("option", { name: "Worker 1" })).not.toBeInTheDocument();
     await user.click(screen.getByRole("option", { name: "Worker 3" }));
