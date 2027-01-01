@@ -6718,6 +6718,159 @@ async def test_model_level_masking_guardrail_drops_vllm_token_data_of_the_answer
     assert mask_paris.post_call_already_checked({}, response) is True
 
 
+_PAUSED_STOP_DETAILS: Final = {"type": "max_tokens", "resumption": {"type": "available", "token": "state"}}
+
+
+def _paused_claude_chat_answer(content: str) -> ModelResponse:
+    from litellm.types.utils import Message
+
+    return ModelResponse(
+        choices=[
+            Choices(
+                finish_reason="length",
+                message=Message(
+                    role="assistant",
+                    content=content,
+                    provider_specific_fields={
+                        "stop_details": copy.deepcopy(_PAUSED_STOP_DETAILS),
+                        "incomplete_content": [{"type": "incomplete_text", "text": " Then Paris again"}],
+                    },
+                ),
+            )
+        ]
+    )
+
+
+_PAUSED_ANSWER_REQUEST: Final = {"messages": [{"role": "user", "content": "What is the capital of France?"}]}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("answer", "served_answer", "served_resumption"),
+    [
+        ("The capital is Paris.", "The capital is [KEYWORD_REDACTED].", {"type": "unavailable"}),
+        ("The capital is Lyon.", "The capital is Lyon.", _PAUSED_STOP_DETAILS["resumption"]),
+    ],
+    ids=["finished_text_masked", "only_cut_off_text_masked"],
+)
+async def test_a_deployment_guardrail_that_masks_a_paused_answers_finished_text_makes_it_unresumable(
+    monkeypatch: pytest.MonkeyPatch, answer: str, served_answer: str, served_resumption: object
+) -> None:
+    from litellm.proxy.guardrails.guardrail_hooks.litellm_content_filter.content_filter import (
+        ContentFilterGuardrail,
+    )
+    from litellm.proxy.hooks.litellm_skills import SkillsInjectionHook
+    from litellm.types.guardrails import BlockedWord, ContentFilterAction, GuardrailEventHooks
+
+    monkeypatch.setattr(
+        litellm,
+        "callbacks",
+        [
+            SkillsInjectionHook(),
+            ContentFilterGuardrail(
+                guardrail_name="mask-paris",
+                blocked_words=[BlockedWord(keyword="Paris", action=ContentFilterAction.MASK)],
+                event_hook=GuardrailEventHooks.post_call,
+            ),
+        ],
+    )
+
+    served: Final = await async_post_call_success_deployment_hook(
+        request_data={**_PAUSED_ANSWER_REQUEST, "guardrails": ["mask-paris"]},
+        response=_paused_claude_chat_answer(answer),
+        call_type=CallTypes.acompletion,
+    )
+
+    assert isinstance(served, ModelResponse)
+    message: Final = served.choices[0].message
+    assert message.content == served_answer
+    assert message.provider_specific_fields["incomplete_content"] == [
+        {"type": "incomplete_text", "text": " Then [KEYWORD_REDACTED] again"}
+    ]
+    assert message.provider_specific_fields["stop_details"]["resumption"] == served_resumption
+
+
+class _ChecksChatContentAtTheDeployment(CustomGuardrail):
+    def __init__(self, masks: bool) -> None:
+        from litellm.types.guardrails import GuardrailEventHooks
+
+        super().__init__(guardrail_name="content-check", event_hook=GuardrailEventHooks.post_call)
+        self.masks: Final = masks
+        self.seen_contents: tuple[object, ...] = ()
+
+    async def async_post_call_success_hook(
+        self, data: dict[str, object], user_api_key_dict: object, response: ModelResponse
+    ) -> ModelResponse:
+        message: Final = response.choices[0].message
+        self.seen_contents = (*self.seen_contents, message.content)
+        if self.masks:
+            message.content = message.content.replace("Paris", "[MASKED]")
+        return response
+
+
+@pytest.mark.asyncio
+async def test_a_deployment_guardrail_reading_message_content_sees_a_paused_answers_cut_off_text(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    guardrail: Final = _ChecksChatContentAtTheDeployment(masks=False)
+    monkeypatch.setattr(litellm, "callbacks", [guardrail])
+
+    served: Final = await async_post_call_success_deployment_hook(
+        request_data={**_PAUSED_ANSWER_REQUEST, "guardrails": ["content-check"]},
+        response=_paused_claude_chat_answer("The capital is Lyon."),
+        call_type=CallTypes.acompletion,
+    )
+
+    assert guardrail.seen_contents == ("The capital is Lyon. Then Paris again",)
+    assert isinstance(served, ModelResponse)
+    message: Final = served.choices[0].message
+    assert message.content == "The capital is Lyon."
+    assert message.provider_specific_fields == {
+        "stop_details": _PAUSED_STOP_DETAILS,
+        "incomplete_content": [{"type": "incomplete_text", "text": " Then Paris again"}],
+    }
+
+
+@pytest.mark.asyncio
+async def test_a_user_deployment_hook_sees_a_paused_answers_cut_off_text_as_content(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    hook: Final = _RecordingSuccessDeploymentHook()
+    monkeypatch.setattr(litellm, "callbacks", [hook])
+
+    served: Final = await async_post_call_success_deployment_hook(
+        request_data=dict(_PAUSED_ANSWER_REQUEST),
+        response=_paused_claude_chat_answer("The capital is Lyon."),
+        call_type=CallTypes.acompletion,
+    )
+
+    assert [response.choices[0].message.content for response in hook.seen_responses] == [
+        "The capital is Lyon. Then Paris again"
+    ]
+    assert isinstance(served, ModelResponse)
+    assert served.choices[0].message.provider_specific_fields["stop_details"] == _PAUSED_STOP_DETAILS
+
+
+@pytest.mark.asyncio
+async def test_a_deployment_guardrail_that_masks_message_content_masks_the_cut_off_text_and_drops_the_token(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(litellm, "callbacks", [_ChecksChatContentAtTheDeployment(masks=True)])
+
+    served: Final = await async_post_call_success_deployment_hook(
+        request_data={**_PAUSED_ANSWER_REQUEST, "guardrails": ["content-check"]},
+        response=_paused_claude_chat_answer("The capital is Lyon."),
+        call_type=CallTypes.acompletion,
+    )
+
+    assert isinstance(served, ModelResponse)
+    message: Final = served.choices[0].message
+    assert message.content == "The capital is Lyon. Then [MASKED] again"
+    assert message.provider_specific_fields == {
+        "stop_details": {"type": "max_tokens", "resumption": {"type": "unavailable"}}
+    }
+
+
 class _SearchResultsDeploymentHook(CustomLogger):
     async def async_post_call_success_deployment_hook(
         self, request_data: dict[str, object], response: object, call_type: CallTypes | None

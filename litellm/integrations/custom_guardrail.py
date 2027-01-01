@@ -30,7 +30,7 @@ from litellm._internal_context import with_service_target
 from litellm._logging import verbose_logger
 from litellm.caching import DualCache
 from litellm.cost.shared.guardrail_cost import proxy_recorded, proxy_recorded_entries
-from litellm.integrations.custom_logger import CustomLogger
+from litellm.integrations.custom_logger import CustomLogger, subclass_overrides_hook
 from litellm.litellm_core_utils.core_helpers import (
     as_str_mapping,
     attribute_or_none,
@@ -1491,6 +1491,14 @@ class CustomGuardrail(CustomLogger):
         return (
             isinstance(request_data.get("guardrails"), list)
             and self.should_run_guardrail(data=request_data, event_type=GuardrailEventHooks.post_call) is True
+        )
+
+    def reads_post_call_reply_itself(self) -> bool:
+        routes_through_apply_guardrail: Final = (
+            self.uses_apply_guardrail_interface() and not self.use_native_lifecycle_hooks
+        )
+        return not routes_through_apply_guardrail and subclass_overrides_hook(
+            type(self), "async_post_call_success_hook"
         )
 
     async def async_post_call_success_deployment_hook(

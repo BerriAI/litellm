@@ -575,6 +575,49 @@ async def test_logging_hook_multimodal_message_format(presidio_guardrail):
 
 
 @pytest.mark.asyncio
+async def test_logging_hook_masks_the_cut_off_text_of_a_paused_chat_answer(presidio_guardrail):
+    async def mock_check_pii(text, output_parse_pii, presidio_config, request_data):
+        return text.replace("jane@example.com", "[EMAIL]")
+
+    presidio_guardrail.check_pii = mock_check_pii
+    result: Final = ModelResponse(
+        choices=[
+            Choices(
+                finish_reason="length",
+                message=Message(
+                    role="assistant",
+                    content="Finished part, mail jane@example.com",
+                    provider_specific_fields={
+                        "stop_details": {"type": "max_tokens", "resumption": {"type": "available", "token": "state"}},
+                        "incomplete_content": [
+                            {"type": "incomplete_text", "text": " and jane@example.com again"},
+                            {
+                                "type": "incomplete_tool_use",
+                                "tool_use_id": "toolu_1",
+                                "name": "send_mail",
+                                "partial_json": '{"to": "jane@example.com',
+                            },
+                        ],
+                    },
+                ),
+            )
+        ]
+    )
+
+    _, logged = await presidio_guardrail.async_logging_hook(
+        kwargs={"messages": [{"role": "user", "content": "hi"}], "model": "claude"},
+        result=result,
+        call_type="acompletion",
+    )
+
+    message: Final = logged.choices[0].message
+    assert message.content == "Finished part, mail [EMAIL]"
+    assert [
+        block.get("text", block.get("partial_json")) for block in message.provider_specific_fields["incomplete_content"]
+    ] == [" and [EMAIL] again", '{"to": "[EMAIL]']
+
+
+@pytest.mark.asyncio
 async def test_logging_hook_multiple_content_items(presidio_guardrail):
     """
     Test Presidio async_logging_hook with multiple content items in a single message.

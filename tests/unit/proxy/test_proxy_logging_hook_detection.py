@@ -2045,6 +2045,27 @@ async def test_a_masking_apply_guardrail_beside_a_logger_hook_masks_the_cut_off_
     assert answer._hidden_params["additional_headers"] == {"x-checked": "yes"}
 
 
+class _MasksThroughApplyGuardrailWithItsOwnHook(_MasksThroughApplyGuardrail):
+    async def async_post_call_success_hook(self, data, user_api_key_dict, response):
+        return response
+
+
+@pytest.mark.asyncio
+async def test_a_guardrail_with_apply_guardrail_and_its_own_hook_masks_cut_off_text_in_place_and_keeps_the_token(
+    monkeypatch,
+):
+    answer = await _checked_paused_answer(
+        monkeypatch, [_MasksThroughApplyGuardrailWithItsOwnHook(event_hook=GuardrailEventHooks.post_call, default_on=True)]
+    )
+
+    message = answer.choices[0].message
+    assert message.content == "Step one."
+    assert message.provider_specific_fields["incomplete_content"] == [
+        {"type": "incomplete_text", "text": " Then mail [MASKED]"}
+    ]
+    assert message.provider_specific_fields["stop_details"] == _PAUSED_STOP_DETAILS
+
+
 @pytest.mark.asyncio
 async def test_a_hook_edit_outside_the_answer_text_survives_when_a_paused_answer_gets_its_token_back(monkeypatch):
     answer = await _checked_paused_answer(
@@ -2165,9 +2186,11 @@ class _ReadsMessagesText(CustomGuardrail):
     def __init__(self, **kwargs):
         super().__init__(guardrail_name="reads_messages_text", **kwargs)
         self.seen_texts = []
+        self.seen_tool_inputs = []
 
     async def async_post_call_success_hook(self, data, user_api_key_dict, response):
         self.seen_texts.extend(block["text"] for block in response["content"] if block["type"] == "text")
+        self.seen_tool_inputs.extend(block["input"] for block in response["content"] if block["type"] == "tool_use")
         return response
 
 
@@ -2203,20 +2226,98 @@ async def test_a_guardrail_reading_a_paused_messages_answer_sees_its_cut_off_tex
     answer = await _checked_paused_answer(monkeypatch, [guardrail], _paused_messages_answer())
 
     assert guardrail.seen_texts == ["Step one.", " Then mail alice@example.com"]
+    assert guardrail.seen_tool_inputs == [{"to": "bo"}]
     assert answer == _paused_messages_answer()
 
 
 @pytest.mark.asyncio
-async def test_a_hook_that_rewrites_a_paused_messages_answer_returns_its_cut_off_text_as_content(monkeypatch):
+async def test_a_hook_that_rewrites_a_paused_messages_answer_returns_its_cut_off_text_and_tool_call_as_content(
+    monkeypatch,
+):
     answer = await _checked_paused_answer(monkeypatch, [_MasksMessagesText()], _paused_messages_answer())
 
     assert answer["content"] == [
         {"type": "text", "text": "Step one."},
-        {"type": "thinking", "thinking": "The user wants", "signature": ""},
         {"type": "text", "text": " Then mail [MASKED]"},
+        {"type": "tool_use", "id": "toolu_1", "name": "send_mail", "input": {"to": "bo"}},
     ]
-    assert answer["incomplete_content"] == [_PAUSED_RESPONSES_CUT_OFF_BLOCKS[1]]
+    assert answer["incomplete_content"] == [{"type": "incomplete_thinking", "thinking": "The user wants"}]
     assert answer["stop_details"] == {"type": "max_tokens", "resumption": {"type": "unavailable"}}
+
+
+def _paused_answer_that_stopped_between_blocks(content, cut_off_fields):
+    answer = _paused_chat_answer(content=content)
+    fields = answer.choices[0].message.provider_specific_fields
+    del fields["incomplete_content"]
+    fields.update(cut_off_fields)
+    return answer
+
+
+_BETWEEN_BLOCKS_CUT_OFF_FIELDS: Final = (
+    pytest.param({"incomplete_content": []}, id="empty_cut_off_content"),
+    pytest.param({}, id="no_cut_off_content"),
+)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("cut_off_fields", _BETWEEN_BLOCKS_CUT_OFF_FIELDS)
+async def test_an_apply_guardrail_mask_on_a_paused_answer_that_stopped_between_blocks_makes_it_unresumable(
+    monkeypatch, cut_off_fields
+):
+    answer = await _checked_paused_answer(
+        monkeypatch,
+        [_MasksThroughApplyGuardrail(event_hook=GuardrailEventHooks.post_call, default_on=True)],
+        _paused_answer_that_stopped_between_blocks("Mail alice@example.com.", cut_off_fields),
+    )
+
+    message = answer.choices[0].message
+    assert message.content == "Mail [MASKED]."
+    assert message.provider_specific_fields == {
+        "stop_reason": "max_tokens",
+        "stop_details": {"type": "max_tokens", "resumption": {"type": "unavailable"}},
+        **cut_off_fields,
+    }
+
+
+@pytest.mark.asyncio
+async def test_a_hook_that_rewrites_an_answer_that_cannot_be_resumed_gets_it_as_sent(monkeypatch):
+    unresumable = _paused_answer_that_stopped_between_blocks("Mail alice@example.com.", {"incomplete_content": []})
+    unresumable.choices[0].message.provider_specific_fields["stop_details"] = {
+        "type": "max_tokens",
+        "resumption": {"type": "unavailable"},
+    }
+
+    answer = await _checked_paused_answer(
+        monkeypatch, [_MasksMessageContent(event_hook=GuardrailEventHooks.post_call, default_on=True)], unresumable
+    )
+
+    message = answer.choices[0].message
+    assert message.content == "Mail [MASKED]."
+    assert message.provider_specific_fields == {
+        "stop_reason": "max_tokens",
+        "stop_details": {"type": "max_tokens", "resumption": {"type": "unavailable"}},
+        "incomplete_content": [],
+    }
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("cut_off_fields", _BETWEEN_BLOCKS_CUT_OFF_FIELDS)
+async def test_a_paused_answer_that_stopped_between_blocks_comes_back_unchanged_when_no_hook_changes_it(
+    monkeypatch, cut_off_fields
+):
+    answer = await _checked_paused_answer(
+        monkeypatch,
+        [_ReadsMessageContent(event_hook=GuardrailEventHooks.post_call, default_on=True), _AddsResponseHeader()],
+        _paused_answer_that_stopped_between_blocks("Step one.", cut_off_fields),
+    )
+
+    message = answer.choices[0].message
+    assert message.content == "Step one."
+    assert message.provider_specific_fields == {
+        "stop_reason": "max_tokens",
+        "stop_details": _PAUSED_STOP_DETAILS,
+        **cut_off_fields,
+    }
 
 
 def test_callback_capabilities_excludes_opted_out_guardrail_from_iterator_overrides(monkeypatch):

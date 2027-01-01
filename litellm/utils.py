@@ -590,11 +590,12 @@ if TYPE_CHECKING:
     from litellm.llms.claude_subscription_preference import SubscriptionWithApiKey
 
 from litellm.integrations.custom_guardrail import CustomGuardrail
-from litellm.integrations.custom_logger import CustomLogger
+from litellm.integrations.custom_logger import LITELLM_PACKAGES, CustomLogger, subclass_overrides_hook
 from litellm.integrations.custom_logger_v2.hook_point_fields import ResultFields
 from litellm.integrations.custom_logger_v2.legacy import (
     PROXY_REQUEST_KEYS,
     Admit,
+    HookSubscribers,
     KwargsFields,
     hook_subscribers,
     kwargs_after,
@@ -2344,9 +2345,47 @@ async def async_post_call_success_deployment_hook(
     Allow modifying / reviewing the response just after it's received from the deployment.
     """
     from litellm.litellm_core_utils.redact_messages import without_hidden_token_data
+    from litellm.llms.base_llm.guardrail_translation.utils import checked_paused_answer
 
     return await without_hidden_token_data(
-        response, _post_call_success_deployment_response(request_data, response, call_type, include_v2=include_v2)
+        response,
+        checked_paused_answer(
+            response,
+            partial(_deployment_hooks_read_reply_outside_apply_guardrail, request_data, include_v2=include_v2),
+            partial(_post_call_success_deployment_response, request_data, call_type=call_type, include_v2=include_v2),
+        ),
+    )
+
+
+def _post_deployment_success_v2_subscribers(callbacks: Sequence[object], include_v2: bool) -> HookSubscribers | None:
+    if not include_v2 or Hook.post_deployment_success not in CustomLoggerV2.declared_hooks:
+        return None
+    subscribers: Final = hook_subscribers(Hook.post_deployment_success, callbacks, admit=Admit.every_logger)
+    return subscribers if subscribers.has_v2 else None
+
+
+def _deployment_hook_reads_reply_itself(callback: object, request_data: Mapping[str, object]) -> bool:
+    custom_guardrail_class: Final = _get_cached_custom_guardrail()
+    if isinstance(callback, custom_guardrail_class):
+        return subclass_overrides_hook(
+            type(callback), "async_post_call_success_deployment_hook", custom_guardrail_class
+        ) or (callback.runs_post_call_deployment_hook(request_data) and callback.reads_post_call_reply_itself())
+    return isinstance(callback, CustomLogger) and _runs_a_user_deployment_hook(callback)
+
+
+def _runs_a_user_deployment_hook(callback: CustomLogger) -> bool:
+    hook_owner: Final = next(
+        (cls for cls in type(callback).__mro__ if "async_post_call_success_deployment_hook" in vars(cls)), CustomLogger
+    )
+    return hook_owner is not CustomLogger and hook_owner.__module__.partition(".")[0] not in LITELLM_PACKAGES
+
+
+def _deployment_hooks_read_reply_outside_apply_guardrail(
+    request_data: Mapping[str, object], *, include_v2: bool
+) -> bool:
+    callbacks: Final = litellm.callbacks
+    return _post_deployment_success_v2_subscribers(callbacks, include_v2) is not None or any(
+        _deployment_hook_reads_reply_itself(callback, request_data) for callback in callbacks
     )
 
 
@@ -2363,11 +2402,7 @@ async def _post_call_success_deployment_response(
         typed_call_type = None  # unknown call type
 
     callbacks: Final = litellm.callbacks
-    if (
-        include_v2
-        and Hook.post_deployment_success in CustomLoggerV2.declared_hooks
-        and (subscribers := hook_subscribers(Hook.post_deployment_success, callbacks, admit=Admit.every_logger)).has_v2
-    ):
+    if (subscribers := _post_deployment_success_v2_subscribers(callbacks, include_v2)) is not None:
         from litellm.litellm_core_utils.redact_messages import TokenDataCheckedFields
 
         fields: Final = ResultFields(request_data, PROXY_REQUEST_KEYS, Field.response, response)  # pyright: ignore[reportUnknownArgumentType]  # the attempt's request dict

@@ -75,9 +75,11 @@ from litellm.llms.anthropic.messages.stream_assembly import (
 )
 from litellm.llms.base_llm.guardrail_translation.utils import (
     MessageTextSlot,
+    incomplete_texts,
     message_speech_styles,
     stream_item_field,
     with_speech_style,
+    write_incomplete_text,
 )
 from litellm.proxy._types import UserAPIKeyAuth
 from litellm.proxy.common_utils.sse_keepalive import last_sse_frame_end
@@ -1928,6 +1930,8 @@ class _OPTIONAL_PresidioPIIMasking(CustomGuardrail):
                         continue
                     item["text"] = await pii_processed_text(text_value)
 
+            await self._process_cut_off_texts_for_pii(message, pii_processed_text)
+
             await self._process_server_tool_calls_for_pii(message, pii_processed_arguments)
 
             refusal = attribute_or_none(message, "refusal")
@@ -1947,6 +1951,15 @@ class _OPTIONAL_PresidioPIIMasking(CustomGuardrail):
             if isinstance(legacy_args, str):
                 _write_attribute(function_call, "arguments", await pii_processed_arguments(legacy_args))
         return response
+
+    @staticmethod
+    async def _process_cut_off_texts_for_pii(
+        message: Message,
+        pii_processed_text: Callable[[str], Awaitable[str]],
+    ) -> None:
+        paused_fields: Final = stream_item_field(message, "provider_specific_fields")
+        for position, cut_off_text in incomplete_texts(paused_fields):
+            write_incomplete_text(paused_fields, position, await pii_processed_text(cut_off_text))
 
     @staticmethod
     async def _process_server_tool_calls_for_pii(

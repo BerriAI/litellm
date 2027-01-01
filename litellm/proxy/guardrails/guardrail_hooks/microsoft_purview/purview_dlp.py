@@ -22,7 +22,7 @@ from litellm.integrations.custom_guardrail import (
     CustomGuardrail,
     log_guardrail_information,
 )
-from litellm.llms.base_llm.guardrail_translation.utils import hosted_web_tool_arguments
+from litellm.llms.base_llm.guardrail_translation.utils import cut_off_texts, hosted_web_tool_arguments
 from litellm.responses.litellm_completion_transformation.compaction_items import output_compaction_summary
 from litellm.types.guardrails import GuardrailEventHooks
 from litellm.types.utils import (
@@ -285,6 +285,7 @@ class MicrosoftPurviewDLPGuardrail(PurviewGuardrailBase, CustomGuardrail):
                     parts.append(raw)
                 # Include tool-call arguments returned by the model
                 parts.extend(self._extract_tool_call_args_from_message(msg))
+        parts.extend(cut_off_texts(result))
         return parts
 
     def _assemble_responses_api_from_chunks(self, chunks: Sequence[object]) -> tuple[bool, ResponsesAPIResponse | None]:

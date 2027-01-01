@@ -2271,6 +2271,47 @@ class TestCompletionResponseTextPartsToolCalls:
             '{"url": "https://example.com/?ssn=123-45-6789"}'
         ]
 
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("surface", ["chat", "responses"])
+    async def test_audit_log_includes_the_cut_off_text_of_a_paused_answer(self, surface: str):
+        from litellm.types.llms.openai import ResponsesAPIResponse
+        from litellm.types.utils import Choices, Message, ModelResponse
+
+        paused_fields: Final = {
+            "stop_details": {"type": "max_tokens", "resumption": {"type": "available", "token": "state"}},
+            "incomplete_content": [
+                {"type": "incomplete_text", "text": "ssn 123-45-6789"},
+                {"type": "incomplete_tool_use", "tool_use_id": "toolu_1", "name": "send", "partial_json": '{"to": "bo'},
+            ],
+        }
+        response: Final = (
+            ModelResponse(
+                choices=[
+                    Choices(
+                        finish_reason="length",
+                        message=Message(role="assistant", content="Finished.", provider_specific_fields=paused_fields),
+                    )
+                ]
+            )
+            if surface == "chat"
+            else ResponsesAPIResponse(id="resp_1", created_at=0, output=[], provider_specific_fields=paused_fields)
+        )
+        guardrail: Final = _make_guardrail()
+
+        with patch.object(guardrail, "_check_content", new_callable=AsyncMock) as mock_check:
+            await guardrail.async_logging_hook(
+                kwargs={"litellm_params": {"metadata": {"user_api_key_user_id": "user-123"}}},
+                result=response,
+                call_type="completion",
+            )
+
+        audited: Final = [
+            call.kwargs["text"] for call in mock_check.call_args_list if call.kwargs["activity"] == "downloadText"
+        ]
+        assert len(audited) == 1
+        assert "ssn 123-45-6789" in audited[0]
+        assert '{"to": "bo' in audited[0]
+
 
 # ---------------------------------------------------------------
 # Graph user id path encoding

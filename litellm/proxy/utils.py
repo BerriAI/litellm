@@ -282,14 +282,9 @@ from litellm.litellm_core_utils.token_counter import offload_token_count, usage_
 from litellm.litellm_core_utils.total_deadline import TotalTimeoutExpired
 from litellm.llms import load_guardrail_translation_mappings
 from litellm.llms.base_llm.guardrail_translation.utils import (
-    answer_fingerprint,
-    as_ordinary_cut_off_answer,
-    as_unresumable,
-    finished_answer_fingerprint,
-    has_cut_off_content,
+    checked_paused_answer,
     stream_item_field,
     stream_item_items,
-    with_paused_answer_restored,
 )
 from litellm.llms.custom_httpx.http_handler import AsyncHTTPHandler
 from litellm.llms.custom_httpx.stream_close import aclose_if_supported
@@ -2740,8 +2735,7 @@ def _runs_a_post_call_guardrail_outside_apply_guardrail(
         check_and_merge_model_level_guardrails(data=dict(data), llm_router=llm_router)
     )
     return any(
-        _overrides_hook(callback, "async_post_call_success_hook")
-        and not routes_through_apply_guardrail(callback)
+        callback.reads_post_call_reply_itself()
         and (
             callback.guardrail_name in pipeline_managed
             or callback.should_run_guardrail(  # pyright: ignore[reportUnknownMemberType]  # its data parameter is untyped
@@ -2919,27 +2913,20 @@ class _PostCallV2Run:
     facts: Callable[[], CallFacts]
 
 
-async def _with_finished_answer_checked(run: HookRun[_T], hooks: Callable[[], Awaitable[None]]) -> None:
-    finished_answer: Final = finished_answer_fingerprint(run.response)
+async def _hooks_run_on(run: HookRun[_T], hooks: Callable[[], Awaitable[None]], response: _T) -> _T:
+    run.hold(response)
     await hooks()
-    if finished_answer_fingerprint(run.response) != finished_answer:
-        run.hold(as_unresumable(run.response))
+    return run.response
 
 
-async def _with_cut_off_blocks_folded(
+async def _with_paused_answer_checked(
     run: HookRun[_T], hooks_read_outside_apply_guardrail: Callable[[], bool], hooks: Callable[[], Awaitable[None]]
 ) -> None:
-    if not has_cut_off_content(run.response):
-        await hooks()
-        return
-    if not hooks_read_outside_apply_guardrail():
-        await _with_finished_answer_checked(run, hooks)
-        return
-    paused: Final = run.response
-    run.hold(as_ordinary_cut_off_answer(paused))
-    checked_answer: Final = answer_fingerprint(run.response)
-    await hooks()
-    run.hold(with_paused_answer_restored(run.response, paused, checked_answer))
+    run.hold(
+        await checked_paused_answer(
+            run.response, hooks_read_outside_apply_guardrail, partial(_hooks_run_on, run, hooks)
+        )
+    )
 
 
 def _merge_as_latest(
@@ -6051,12 +6038,12 @@ class ProxyLogging:
             if any(isinstance(callback, CustomLoggerV2) for callback in other_callbacks)
             else None
         )
-        await _with_cut_off_blocks_folded(
+        await _with_paused_answer_checked(
             run,
             partial(_runs_a_post_call_guardrail_outside_apply_guardrail, data, llm_router, guardrail_callbacks),
             partial(self._post_call_guardrail_hooks, run, data, user_api_key_dict, llm_router, guardrail_callbacks, v2),
         )
-        await _with_cut_off_blocks_folded(
+        await _with_paused_answer_checked(
             run,
             partial(_runs_a_post_call_logger_hook, other_callbacks),
             partial(self._post_call_logger_hooks, run, data, user_api_key_dict, other_callbacks, v2),
