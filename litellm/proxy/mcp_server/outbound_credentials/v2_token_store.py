@@ -48,6 +48,7 @@ def _to_oauth_token(payload: Mapping[str, object]) -> OAuthToken | None:
     expires_at: Final = payload.get("expires_at")
     binding_proof: Final = payload.get("identity_binding_proof")
     cimd_client_id: Final = payload.get("cimd_client_id")
+    refused_since: Final = payload.get("refresh_refused_since")
     return OAuthToken(
         access_token=access_token,
         expires_at=_iso_to_epoch(expires_at) if isinstance(expires_at, str) else None,
@@ -55,6 +56,7 @@ def _to_oauth_token(payload: Mapping[str, object]) -> OAuthToken | None:
         scopes=_to_scopes(payload.get("scopes")),
         identity_binding_proof=binding_proof if isinstance(binding_proof, str) else None,
         cimd_client_id=cimd_client_id if isinstance(cimd_client_id, str) else None,
+        refresh_refused_since=refused_since if isinstance(refused_since, float) else None,
     )
 
 

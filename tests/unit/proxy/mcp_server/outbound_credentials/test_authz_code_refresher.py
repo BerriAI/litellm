@@ -14,6 +14,14 @@ from litellm.proxy.mcp_server.outbound_credentials.oauth_token_store import (
 )
 from litellm.proxy.mcp_server.outbound_credentials.result import Error, Ok
 
+_DEAD_GRANT_CODES: Final = (
+    "invalid_grant",
+    "bad_refresh_token",
+    "invalid_refresh_token",
+    "token_expired",
+    "token_revoked",
+)
+
 
 class _Server:
     def __init__(
@@ -439,10 +447,13 @@ async def test_invalid_grant_revokes_only_the_failed_credential_generation():
         (403, {"error": "unauthorized_client"}, "unauthorized", False),
         (403, {"error": "temporarily_unavailable"}, "upstream_unavailable", False),
         (403, {}, "misconfigured", False),
-        (400, {}, "unauthorized", True),
-        (400, {"error": "invalid_request"}, "unauthorized", True),
+        (400, {}, "upstream_unavailable", False),
+        (400, {"error": "invalid_request"}, "upstream_unavailable", False),
+        (401, {"error": "access_denied"}, "upstream_unavailable", False),
         (400, {"error": "unauthorized_client"}, "unauthorized", False),
-        (400, {"error": []}, "unauthorized", True),
+        (400, {"error": []}, "upstream_unavailable", False),
+        (400, {"errors": ["Bad Request"]}, "upstream_unavailable", False),
+        *((400, {"error": code}, "unauthorized", True) for code in _DEAD_GRANT_CODES),
     ],
 )
 async def test_transient_client_and_dead_refresh_failures_keep_their_error_classes(
@@ -475,7 +486,7 @@ async def test_transient_client_and_dead_refresh_failures_keep_their_error_class
             True,
         ),
         ({"ok": False, "error": "invalid_refresh_token"}, "unauthorized", True),
-        ({"ok": False}, "unauthorized", True),
+        ({"ok": False}, "upstream_unavailable", False),
         ({"error": "unauthorized_client"}, "unauthorized", False),
         ({"error": "invalid_client"}, "misconfigured", False),
         ({"error": "incorrect_client_credentials"}, "misconfigured", False),
@@ -502,3 +513,83 @@ async def test_http_200_error_bodies_without_access_token_classify_by_error(
     assert isinstance(outcome, Error)
     assert outcome.error.tag == expected
     assert revoked == ([("alice", "srv", "old-at", "rt")] if should_revoke else [])
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "refused_since, error, expected, recorded, revoked",
+    [
+        (None, None, "upstream_unavailable", [("alice", "srv", "old-at", "rt", 1000.0)], []),
+        (700.1, None, "upstream_unavailable", [], []),
+        (700.0, None, "unauthorized", [], [("alice", "srv", "old-at", "rt")]),
+        (None, "invalid_grant", "unauthorized", [], [("alice", "srv", "old-at", "rt")]),
+        (1.0, "temporarily_unavailable", "upstream_unavailable", [], []),
+        (1.0, "invalid_client", "misconfigured", [], []),
+    ],
+)
+async def test_unclear_refusal_ends_the_login_only_after_the_grace_period(
+    refused_since: float | None,
+    error: str | None,
+    expected: str,
+    recorded: list[tuple[str, str, str, str, float]],
+    revoked: list[tuple[str, str, str, str | None]],
+) -> None:
+    from litellm.proxy.mcp_server.outbound_credentials.authz_code_refresher import AuthorizationCodeTokenDenied
+
+    notes: Final[list[tuple[str, str, str, str, float]]] = []
+    ended: Final[list[tuple[str, str, str, str | None]]] = []
+
+    async def endpoint(url: str, form: dict[str, str], headers: dict[str, str]) -> AuthorizationCodeTokenDenied:
+        return AuthorizationCodeTokenDenied(status_code=400, body={"error": error} if error else {}, detail="denied")
+
+    async def record(user_id: str, server_id: str, access_token: str, refresh_token: str, since: float) -> None:
+        notes.append((user_id, server_id, access_token, refresh_token, since))
+
+    async def revoke(user_id: str, server_id: str, access_token: str, refresh_token: str | None) -> None:
+        ended.append((user_id, server_id, access_token, refresh_token))
+
+    refresher: Final = AuthorizationCodeRefresher(
+        _lookup(_Server()),
+        endpoint,
+        _recording_persist([]),
+        revoke=revoke,
+        record_refusal=record,
+        clock=lambda: 1000.0,
+    )
+    outcome: Final = await refresher.refresh(
+        "alice", "srv", OAuthToken("old-at", refresh_token="rt", refresh_refused_since=refused_since)
+    )
+    assert isinstance(outcome, Error)
+    assert (outcome.error.tag, notes, ended) == (expected, recorded, revoked)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "body, logged",
+    [
+        (
+            {"error": "invalid_grant", "error_description": "stub-refresh was revoked"},
+            "error=invalid_grant; ending login",
+        ),
+        ({"error": "invalid_request", "stub-refresh": "stubsecret"}, "error=invalid_request; keeping login"),
+        ({"errors": ["Bad Request"]}, "error=none; keeping login"),
+        ({"error": "stub-refresh"}, "error=unlisted; keeping login"),
+        ({"error": "invalid_client_stubsecret"}, "error=unlisted; keeping login"),
+        ({"error": {"code": "stub-refresh"}}, "error=unlisted; keeping login"),
+    ],
+)
+async def test_refused_refresh_logs_the_provider_reason_without_the_token(
+    body: dict[str, object], logged: str, caplog: pytest.LogCaptureFixture
+) -> None:
+    from litellm.proxy.mcp_server.outbound_credentials.authz_code_refresher import AuthorizationCodeTokenDenied
+
+    async def endpoint(url: str, form: dict[str, str], headers: dict[str, str]) -> AuthorizationCodeTokenDenied:
+        return AuthorizationCodeTokenDenied(status_code=400, body=body, detail="denied")
+
+    refresher: Final = AuthorizationCodeRefresher(
+        _lookup(_Server(client_secret="stubsecret")), endpoint, _recording_persist([])
+    )
+    with caplog.at_level("WARNING", logger="LiteLLM"):
+        await refresher.refresh("alice", "srv", OAuthToken("old-at", refresh_token="stub-refresh"))
+    assert f"HTTP 400, {logged}" in caplog.text
+    assert not any(secret in caplog.text for secret in ("stub-refresh", "stubsecret", "old-at"))
