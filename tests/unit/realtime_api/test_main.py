@@ -789,6 +789,52 @@ async def test_openai_realtime_bills_the_region_of_the_host_it_connects_to(
     assert (captured.values["api_base"], logged.litellm_params["data_residency"]) == (connected_to, billed_residency)
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "query_params, connected_to, billed_residency",
+    [
+        pytest.param(
+            {"call_id": "rtc_1"}, "https://us.api.openai.com/v1", "us", id="a WebRTC call's metering session"
+        ),
+        pytest.param({"model": "gpt-realtime"}, "https://api.openai.com/", None, id="a WebSocket session"),
+    ],
+)
+async def test_openai_webrtc_metering_follows_the_call_to_the_host_in_openai_api_base(
+    monkeypatch: pytest.MonkeyPatch,
+    query_params: RealtimeQueryParams,
+    connected_to: str,
+    billed_residency: str | None,
+) -> None:
+    monkeypatch.delenv("OPENAI_BASE_URL", raising=False)
+    monkeypatch.setenv("OPENAI_API_BASE", "https://us.api.openai.com/v1")
+    monkeypatch.setattr(litellm, "api_base", None)
+    captured: Final = _CallCapture()
+    logged: Final = _LoggedParams()
+
+    def mock_get_llm_provider(
+        model: str,
+        api_base: str | None,
+        api_key: str | None,
+        custom_llm_provider: str | None = None,
+    ) -> tuple[str, str, str | None, str | None]:
+        return "gpt-realtime", "openai", "resolved-key", api_base
+
+    class FakeRealtimeHandler:
+        async def async_realtime(self, **kwargs: object) -> None:
+            captured.values = kwargs
+
+    monkeypatch.setattr(realtime_main, "get_llm_provider", mock_get_llm_provider)
+    monkeypatch.setattr(realtime_main, "openai_realtime", FakeRealtimeHandler())
+
+    await realtime_main._arealtime.__wrapped__(
+        model="gpt-realtime", websocket=MagicMock(), query_params=query_params, litellm_logging_obj=logged
+    )
+
+    assert captured.values is not None
+    assert logged.litellm_params is not None
+    assert (captured.values["api_base"], logged.litellm_params["data_residency"]) == (connected_to, billed_residency)
+
+
 class _ServerEvents(Protocol):
     async def recv(self) -> str: ...
 
