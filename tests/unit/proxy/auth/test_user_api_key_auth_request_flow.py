@@ -11559,6 +11559,7 @@ async def test_claude_view_normalizes_before_model_access(monkeypatch, route):
         llm_router=router,
     )
     assert data["model"] == source
+    assert get_client_requested_model(request) == encoded
     assert (await request.json())["model"] == source
     assert json.loads(await request.body())["model"] == source
     assert request.scope["parsed_body"][1]["model"] == source
