@@ -4,9 +4,11 @@ from typing import Final
 import pytest
 
 import litellm.proxy.proxy_server as ps
-from litellm.proxy.spend_tracking.rust_spend_log_rows import uses_spend_logs_ledger
+from litellm.proxy.spend_tracking.rust_spend_log_rows import drains_spend_logs_ledger, uses_spend_logs_ledger
 from litellm.proxy.spend_tracking.spend_logs_ledger_setting import (
+    DRAIN_BACKLOG_ENV,
     capture_spend_logs_ledger_setting,
+    drains_spend_logs_backlog,
     note_spend_logs_delivery_stored,
     spend_logs_ledger_drains,
     spend_logs_ledger_enabled,
@@ -84,3 +86,19 @@ def test_an_unset_setting_captured_at_startup_outlives_later_settings() -> None:
         assert spend_logs_ledger_enabled(_LEDGER_ON) is False
     finally:
         forget()
+
+
+@pytest.mark.parametrize(
+    ("written", "drains"), [("true", True), ("false", False), ("2026-12-01", False), (None, False)]
+)
+def test_a_process_with_the_ledger_off_applies_stored_deliveries_only_while_the_backlog_drain_is_on(
+    monkeypatch: pytest.MonkeyPatch, written: str | None, drains: bool
+) -> None:
+    capture_spend_logs_ledger_setting(_LEDGER_OFF)()
+    monkeypatch.setattr(ps, "general_settings", dict(_LEDGER_OFF))
+    monkeypatch.delenv(DRAIN_BACKLOG_ENV, raising=False)
+    if written is not None:
+        monkeypatch.setenv(DRAIN_BACKLOG_ENV, written)
+
+    assert drains_spend_logs_backlog({} if written is None else {DRAIN_BACKLOG_ENV: written}) is drains
+    assert drains_spend_logs_ledger() is drains
