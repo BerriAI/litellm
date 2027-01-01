@@ -281,3 +281,80 @@ def test_watsonx_passthrough_checks_the_keys_models_against_the_requested_model_
                 assert served.json()["results"][0]["generated_text"] == "env"
         forwarded: Final = tuple((request.method, request.target.split("?")[0]) for request in wire.drain())
         assert forwarded == (("POST", "/identity/token"), ("POST", "/ml/v1/text/generation")), forwarded
+
+
+def _one_project_two_deployments_config(directory: Path, wire_url: str) -> Path:
+    stock: Final = object_value(yaml.safe_load(Path("tests/integration/proxy_config.yaml").read_text()))
+    config: Final[dict[str, JsonValue]] = {
+        **stock,
+        "model_list": [
+            {
+                "model_name": f"wx-{name}",
+                "litellm_params": {
+                    "model": f"watsonx/ibm/{name}-model",
+                    "api_key": f"synthetic-key-{name}",
+                    "api_base": f"{wire_url}/{name}",
+                    "project_id": "shared-project",
+                    "use_in_pass_through": True,
+                },
+            }
+            for name in ("first", "second")
+        ],
+    }
+    path: Final = directory / "watsonx-one-project-two-deployments.yaml"
+    path.write_text(yaml.safe_dump(config))
+    return path
+
+
+def test_watsonx_passthrough_serves_a_model_less_call_with_the_equal_deployment_the_key_is_allowed(
+    gateway: Gateway, tmp_path: Path
+) -> None:
+    def respond(request: Request) -> Reply:
+        if request.method == "POST" and request.target == "/identity/token":
+            name: Final = "second" if b"apikey=synthetic-key-second" in request.body else "first"
+            return Reply(body=json.dumps({"access_token": f"token-{name}", "expires_in": 3600}).encode())
+        if request.method == "GET" and request.target.startswith(
+            ("/first/ml/v4/deployments?", "/second/ml/v4/deployments?")
+        ):
+            served_by: Final = request.target.split("/")[1]
+            assert request.headers["authorization"] == f"Bearer token-{served_by}", request.headers
+            return Reply(body=json.dumps({"resources": [], "served_by": served_by}).encode())
+        return Reply(status=404)
+
+    params: Final = {"project_id": "shared-project"}
+    with wire_server(respond) as wire:
+        with owned_proxy(
+            gateway,
+            tmp_path,
+            {"WATSONX_IAM_URL": f"{wire.url}/identity/token"},
+            config=_one_project_two_deployments_config(tmp_path, wire.url),
+            remove_environment=_WATSONX_ENV,
+        ) as candidate:
+            with candidate.scenario() as scenario:
+                refused: Final = candidate.request(
+                    "GET",
+                    "/watsonx/ml/v4/deployments",
+                    key=scenario.key(models=["something-else"], allowed_passthrough_routes=["/watsonx"]),
+                    params=params,
+                )
+                assert refused.status_code == 403, refused.text
+                assert refused.json()["error"]["type"] == "key_model_access_denied", refused.text
+                assert wire.drain() == (), "a key allowed neither deployment reached the upstream"
+
+                second: Final = candidate.request(
+                    "GET",
+                    "/watsonx/ml/v4/deployments",
+                    key=scenario.key(models=["wx-second"], allowed_passthrough_routes=["/watsonx"]),
+                    params=params,
+                )
+                assert second.status_code == 200, second.text
+                assert second.json()["served_by"] == "second", second.text
+
+                first: Final = candidate.request(
+                    "GET",
+                    "/watsonx/ml/v4/deployments",
+                    key=scenario.key(models=["wx-first", "wx-second"], allowed_passthrough_routes=["/watsonx"]),
+                    params=params,
+                )
+                assert first.status_code == 200, first.text
+                assert first.json()["served_by"] == "first", first.text

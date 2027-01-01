@@ -208,12 +208,14 @@ from .auth_checks_organization import (
     organization_role_based_access_check,
 )
 from .auth_utils import (
+    WATSONX_PASS_THROUGH_KEY_ALLOWED_MODEL_GROUP,
     get_model_from_request,
     get_request_route,
     get_request_route_template,
     mark_authentication_failure,
     request_dispatched_to_pass_through_endpoint,
     request_fallback_model_names,
+    watsonx_pass_through_other_equal_model_groups,
 )
 
 if TYPE_CHECKING:
@@ -1361,6 +1363,67 @@ async def _check_opaque_team_member_budget(
     check_opaque_inference_controls(default_budget.model_copy(update={"max_budget": effective_budget}).model_dump())
 
 
+async def _team_and_key_allow_model(
+    model: str,
+    team_object: LiteLLM_TeamTable,
+    valid_token: UserAPIKeyAuth | None,
+    llm_router: Router | None,
+    request: Request,
+) -> bool:
+    key_model_aliases: Final = key_model_aliases_for_auth_check(valid_token)
+    try:
+        await can_team_access_model(
+            model=model,
+            team_object=team_object,
+            llm_router=llm_router,
+            team_model_aliases=(valid_token.team_model_aliases if valid_token else None),
+            key_model_aliases=key_model_aliases,
+        )
+    except ProxyException as team_denial:
+        if team_denial.type != ProxyErrorTypes.team_model_access_denied or not await key_access_group_grants_model(
+            model=model,
+            valid_token=valid_token,
+            team_object=team_object,
+            llm_router=llm_router,
+            key_model_aliases=key_model_aliases,
+        ):
+            return False
+    if valid_token is None:
+        return True
+    try:
+        await can_key_call_model(
+            model=model, llm_model_list=None, valid_token=valid_token, llm_router=llm_router, request=request
+        )
+    except ProxyException:
+        return False
+    return True
+
+
+async def _team_allowed_watsonx_pass_through_pick(
+    model: str,
+    request_body: Mapping[str, object],
+    route: str,
+    request: Request | None,
+    llm_router: Router | None,
+    team_object: LiteLLM_TeamTable | None,
+    valid_token: UserAPIKeyAuth | None,
+) -> str:
+    """When several flagged watsonx deployments match a `/watsonx` request equally and the team is not
+    allowed the picked one, pick the first of them the team and the key are both allowed instead. The
+    choice is kept on the request so the later checks and the handler use the same deployment.
+    """
+    if team_object is None or request is None:
+        return model
+    others: Final = watsonx_pass_through_other_equal_model_groups(request_body, route, request, llm_router)
+    if not others or await _team_and_key_allow_model(model, team_object, valid_token, llm_router, request):
+        return model
+    for other in others:
+        if other != model and await _team_and_key_allow_model(other, team_object, valid_token, llm_router, request):
+            request.scope[WATSONX_PASS_THROUGH_KEY_ALLOWED_MODEL_GROUP] = other  # rebind-ok: request state
+            return other
+    return model
+
+
 async def common_checks(
     request_body: dict[str, object],
     team_object: LiteLLM_TeamTable | None,
@@ -1399,7 +1462,7 @@ async def common_checks(
     from litellm.proxy.litellm_pre_call_utils import LiteLLMProxyRequestSetup, metadata_variable_name_for_request
     from litellm.proxy.proxy_server import prisma_client, user_api_key_cache
 
-    _model: Final[str | list[str] | None] = get_model_from_request(
+    requested_model: Final = get_model_from_request(
         request_data=request_body,
         route=route,
         request_headers=safe_get_request_headers(request=request),
@@ -1407,6 +1470,13 @@ async def common_checks(
         llm_router=llm_router,
         request=request,
         team_id=valid_token.team_id if valid_token is not None else None,
+    )
+    _model: Final[str | list[str] | None] = (
+        await _team_allowed_watsonx_pass_through_pick(
+            requested_model, request_body, route, request, llm_router, team_object, valid_token
+        )
+        if isinstance(requested_model, str)
+        else requested_model
     )
 
     skip_all_budget_checks: Final = (

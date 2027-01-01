@@ -124,6 +124,7 @@ from litellm.proxy.auth.auth_object_prefetch import (
 )
 from litellm.proxy.auth.auth_utils import (
     GOOGLE_NATIVE_MODEL_PATH_PARAM,
+    WATSONX_PASS_THROUGH_KEY_ALLOWED_MODEL_GROUP,
     StoredCredentialNameRejected,
     abbreviate_api_key,
     bearer_credential,
@@ -152,6 +153,7 @@ from litellm.proxy.auth.auth_utils import (
     request_fallback_model_names,
     request_fields_for_body_check,
     route_in_additonal_public_routes,
+    watsonx_pass_through_other_equal_model_groups,
 )
 from litellm.proxy.auth.customer_hierarchy_auth import (
     CustomerBudgetExceededError,
@@ -4567,6 +4569,31 @@ async def _lookup_end_user_and_apply_budget(
     return valid_token, end_user_object
 
 
+async def _first_key_allowed_model(
+    models: Sequence[str],
+    valid_token: UserAPIKeyAuth,
+    llm_model_list: Sequence[object] | None,
+    llm_router: litellm.Router | None,
+    request: Request | None,
+    *,
+    team_aliases_grant_access: bool,
+) -> str | None:
+    for model in models:
+        try:
+            await can_key_call_model(
+                model=model,
+                llm_model_list=llm_model_list,
+                valid_token=valid_token,
+                llm_router=llm_router,
+                team_aliases_grant_access=team_aliases_grant_access,
+                request=request,
+            )
+        except ProxyException:
+            continue
+        return model
+    return None
+
+
 async def enforce_key_and_fallback_model_access(
     *,
     valid_token: UserAPIKeyAuth,
@@ -4595,14 +4622,27 @@ async def enforce_key_and_fallback_model_access(
         )
 
         if model is not None:
-            await can_key_call_model(
-                model=model,
-                llm_model_list=llm_model_list,
-                valid_token=valid_token,
-                llm_router=llm_router,
-                team_aliases_grant_access=team_aliases_grant_access,
-                request=request,
-            )
+            try:
+                await can_key_call_model(
+                    model=model,
+                    llm_model_list=llm_model_list,
+                    valid_token=valid_token,
+                    llm_router=llm_router,
+                    team_aliases_grant_access=team_aliases_grant_access,
+                    request=request,
+                )
+            except ProxyException:
+                allowed_group: Final = await _first_key_allowed_model(
+                    watsonx_pass_through_other_equal_model_groups(request_data, route, request, llm_router),
+                    valid_token,
+                    llm_model_list,
+                    llm_router,
+                    request,
+                    team_aliases_grant_access=team_aliases_grant_access,
+                )
+                if allowed_group is None or request is None:
+                    raise
+                request.scope[WATSONX_PASS_THROUGH_KEY_ALLOWED_MODEL_GROUP] = allowed_group  # rebind-ok: request state
 
         fallback_names: Final = tuple(
             name
