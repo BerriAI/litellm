@@ -106,6 +106,7 @@ def get_next_standardized_reset_time(
     reset_time_of_day: time = time(0, 0),
     *,
     elapsed_anchor: datetime | None = None,
+    weekly_reset_day: int = 0,
 ) -> datetime:
     """
     Get the next standardized reset time based on the duration.
@@ -146,9 +147,9 @@ def get_next_standardized_reset_time(
 
     # Handle different time units
     if unit == "d":
-        return _handle_day_reset(current_time, base_midnight, value, reset_time_of_day)
+        return _handle_day_reset(current_time, base_midnight, value, reset_time_of_day, weekly_reset_day=weekly_reset_day)
     elif unit == "w":
-        return _handle_day_reset(current_time, base_midnight, value * 7, reset_time_of_day)
+        return _handle_day_reset(current_time, base_midnight, value * 7, reset_time_of_day, weekly_reset_day=weekly_reset_day)
     elif unit == "h":
         whole_days: Final = _whole_days_in_hours(value)
         if whole_days is not None:
@@ -341,6 +342,8 @@ def _handle_day_reset(
     base_midnight: datetime,
     value: int,
     reset_time_of_day: time,
+    *,
+    weekly_reset_day: int = 0,
 ) -> datetime:
     """Handle day-based reset times."""
     # Handle zero value - immediate expiration
@@ -350,9 +353,9 @@ def _handle_day_reset(
     if value == 1:  # Daily reset at the configured time of day
         return _next_occurrence(base_midnight, reset_time_of_day, current_time, timedelta(days=1))
     elif value == 7:  # Weekly reset on Monday at the configured time of day
-        days_until_monday: Final = (7 - current_time.weekday()) % 7
-        upcoming_monday: Final = base_midnight + timedelta(days=days_until_monday)
-        return _next_occurrence(upcoming_monday, reset_time_of_day, current_time, timedelta(days=7))
+        days_until_reset_day: Final = (weekly_reset_day - current_time.weekday()) % 7
+        upcoming_reset_day: Final = base_midnight + timedelta(days=days_until_reset_day)
+        return _next_occurrence(upcoming_reset_day, reset_time_of_day, current_time, timedelta(days=7))
     elif value == 30:  # Monthly reset on 1st at the configured time of day
         return _handle_month_reset(current_time, base_midnight, 1, reset_time_of_day)
     else:  # Custom day value - next interval is value days from the start of today
