@@ -24,6 +24,7 @@ INTERACTIONS_API_OPTIONAL_PARAMS: Final = {
     "previous_interaction_id",
     "continuation_token",
     "agent_config",
+    "service_tier",
 }
 
 

@@ -119,3 +119,42 @@ def test_create_interaction_route_forwards_agent_config(proxy_client: TestClient
 
     assert response.status_code == 200, response.text
     assert json.loads(upstream.calls.last.request.content) == request_body
+
+
+@pytest.mark.usefixtures("fake_provider_credentials", "httpx_transport")
+def test_create_interaction_route_forwards_service_tier_and_returns_the_served_tier(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, respx_mock: respx.MockRouter
+):
+    from litellm.proxy.proxy_server import app, cleanup_router_config_variables, initialize
+
+    config: Final = tmp_path / "config.yaml"
+    config.write_text(
+        "model_list:\n"
+        "  - model_name: gemini-flash-lite\n"
+        "    litellm_params:\n"
+        "      model: gemini/gemini-3.5-flash-lite\n"
+        "      api_key: os.environ/GEMINI_API_KEY\n"
+    )
+    monkeypatch.setenv("LITELLM_DANGEROUSLY_PERMIT_WEAK_OR_UNSET_MASTER_KEY", "true")
+    monkeypatch.setenv("GEMINI_API_KEY", "<API_KEY>")
+    cleanup_router_config_variables()
+    asyncio.run(initialize(config=str(config)))
+    request_body: Final = {
+        "model": "gemini-flash-lite",
+        "input": "Say hi in one word.",
+        "background": True,
+        "store": True,
+        "service_tier": "flex",
+    }
+    upstream: Final = respx_mock.post("https://generativelanguage.googleapis.com/v1beta/interactions").mock(
+        return_value=httpx.Response(
+            200,
+            json={"id": "interaction-flex", "object": "interaction", "status": "queued", "service_tier": "flex"},
+        )
+    )
+
+    response: Final = TestClient(app).post("/v1beta/interactions", json=request_body)
+
+    assert response.status_code == 200, response.text
+    assert json.loads(upstream.calls.last.request.content) == {**request_body, "model": "gemini-3.5-flash-lite"}
+    assert response.json()["service_tier"] == "flex", response.text
