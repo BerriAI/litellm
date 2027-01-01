@@ -650,14 +650,26 @@ def test_size_mapping_respects_model_image_limits(prefix: str, model: str, size:
 
 @pytest.mark.parametrize("prefix", ("", "gemini/", "vertex_ai/"))
 @pytest.mark.parametrize(
-    "drop_params, expected_image_size", ((False, "8K"), (True, "4K")), ids=("sent as asked", "capped when dropping")
+    "model, size, sent_as_asked, adjusted",
+    (
+        ("gemini-3-pro-image", "8192x8192", "8K", "4K"),
+        ("gemini-3-pro-image", "512x512", "512", "1K"),
+        ("gemini-3-pro-image", "256x256", "512", "1K"),
+        ("gemini-3.1-flash-lite-image", "512x512", "512", "1K"),
+        ("gemini-3.1-flash-lite-image", "2048x2048", "2K", "1K"),
+        ("gemini-3.1-flash-lite-image", "4096x4096", "4K", "1K"),
+    ),
 )
-def test_size_above_the_largest_tier_is_only_capped_with_drop_params(
-    prefix: str, drop_params: bool, expected_image_size: str
+def test_size_outside_the_model_tiers_is_only_adjusted_with_drop_params(
+    prefix: str, model: str, size: str, sent_as_asked: str, adjusted: str
 ) -> None:
-    assert map_openai_image_params_to_gemini(
-        {"size": "8192x8192"}, prefix + "gemini-3-pro-image", ["size"], drop_params=drop_params
-    ) == {"imageConfig": {"aspectRatio": "1:1", "imageSize": expected_image_size}}
+    """Tiers as of 2026-12-24, https://ai.google.dev/gemini-api/docs/image-generation#aspect_ratios_and_image_size."""
+    assert [
+        map_openai_image_params_to_gemini({"size": size}, prefix + model, ["size"], drop_params=drop_params)
+        for drop_params in (False, True)
+    ] == [
+        {"imageConfig": {"aspectRatio": "1:1", "imageSize": image_size}} for image_size in (sent_as_asked, adjusted)
+    ]
 
 
 @pytest.mark.parametrize(
