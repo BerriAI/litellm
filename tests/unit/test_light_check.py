@@ -1,5 +1,6 @@
 """Tests for litellm/scripts/light_check.py, the changed-files-only pre-push lint."""
 
+from pathlib import Path
 from typing import Final
 
 import light_check as light
@@ -70,3 +71,35 @@ def test_a_base_with_no_shared_history_stops_instead_of_diffing_against_its_tip(
     assert light.shared_base_point("origin/main", git("abc123\n")) == "abc123"
     with pytest.raises(SystemExit, match="shallow"):
         light.shared_base_point("origin/main", git(""))
+
+
+def test_a_fail_names_each_flagged_file_and_every_file_an_unlocated_breach_covers() -> None:
+    scope: Final = light.parse_scope("M\tlitellm/a.py\nM\tlitellm/b.py\nM\ttests/unit/test_c.py\n")
+    located: Final = light.Breach("ruff", "E501", 0, 1, (light.Finding("litellm/a.py", 3, "E501", "long"),))
+    unlocated: Final = light.Breach("test-quality", "TQ001", 0, 1, ())
+    capped: Final = light.Breach(
+        "basedpyright", "reportAny", 3, 4, (light.Finding("litellm/b.py", 1, "reportAny", "any"),)
+    )
+    assert light.failing_files((located, unlocated, capped), ("litellm/d.py",), scope) == (
+        "litellm/a.py",
+        "litellm/d.py",
+        "tests/unit/test_c.py",
+    )
+
+
+def test_each_run_replaces_the_saved_log_and_saves_what_it_prints(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    log: Final = tmp_path / "check_light.log"
+    _ = log.write_text("check-light: failed on litellm/a.py\ncheck-light: FAIL in 3s\n")
+    say: Final = light.printer(light.start_log(lambda _cmd: f"{log}\n"))
+    assert log.read_text() == ""
+    say("check-light: PASS in 2s. CI still runs the whole-tree gates.")
+    assert log.read_text() == "check-light: PASS in 2s. CI still runs the whole-tree gates.\n"
+    assert capsys.readouterr().out == "check-light: PASS in 2s. CI still runs the whole-tree gates.\n"
+
+
+def test_an_unwritable_log_still_prints_the_run(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    assert light.start_log(lambda _cmd: str(tmp_path)) is None
+    light.printer(None)("check-light: FAIL in 1s")
+    assert capsys.readouterr().out == "check-light: FAIL in 1s\n"
