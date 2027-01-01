@@ -644,6 +644,7 @@ def _model_adds_policies(request_data: Mapping[str, object], model: str, auth: U
     from litellm.proxy.litellm_pre_call_utils import (
         REQUESTED_POLICIES_METADATA_KEY,
         RequestBodyPolicies,
+        metadata_variable_name_for_request,
         policy_match_context,
         request_body_policies,
     )
@@ -651,7 +652,11 @@ def _model_adds_policies(request_data: Mapping[str, object], model: str, auth: U
 
     if not get_policy_registry().is_initialized():
         return False
-    metadata_name: Final = get_metadata_variable_name_from_kwargs(request_data)
+    metadata_name: Final = (
+        get_metadata_variable_name_from_kwargs(request_data)
+        if auth.request_route is None
+        else metadata_variable_name_for_request(auth.request_route, request_data)
+    )
     requested: Final = policy_match_context(request_data, metadata_name, auth)
     returned: Final = requested.model_copy(update={"model": model})
     in_body: Final = request_body_policies(

@@ -4552,6 +4552,27 @@ async def _gateway_turn_on_proxy(
     return router, received
 
 
+async def _gateway_turn_through_the_pre_call_hook(
+    monkeypatch: pytest.MonkeyPatch,
+    data: dict[str, object],
+    returned: dict[str, object],
+    auth: UserAPIKeyAuth,
+    call_type: str,
+    **config: object,
+) -> dict[str, object]:
+    from litellm.caching.dual_cache import DualCache
+    from litellm.proxy.guardrails.guardrail_hooks.unified_guardrail.unified_guardrail import UnifiedLLMGuardrails
+
+    monkeypatch.setattr("litellm.proxy.proxy_server.llm_router", litellm.Router(model_list=_PROXY_MODELS))
+    row_key: Final = "input" if "input" in data else "messages"
+    guardrail, _ = _headroom(_gateway_answer({row_key: data[row_key], **returned}), **config)
+    sent: Final = await UnifiedLLMGuardrails().async_pre_call_hook(
+        user_api_key_dict=auth, cache=DualCache(), data={**data, "guardrail_to_apply": guardrail}, call_type=call_type
+    )
+    assert isinstance(sent, dict)
+    return sent
+
+
 @pytest.mark.asyncio
 async def test_gateway_turn_keeps_model_and_effort_when_no_request_fields_are_allowed(
     monkeypatch: pytest.MonkeyPatch,
@@ -4902,8 +4923,19 @@ _PINNED_MASKING_VERSION: Final = "00000000-0000-4000-8000-000000000001"
         ),
     ],
 )
+@pytest.mark.parametrize(
+    ("route", "metadata_name", "row_key", "call_type"),
+    [
+        pytest.param("/v1/chat/completions", "metadata", "messages", "acompletion", id="chat_completions"),
+        pytest.param("/v1/responses", "litellm_metadata", "input", "aresponses", id="responses"),
+    ],
+)
 async def test_gateway_turn_keeps_the_model_when_a_policy_in_the_request_body_adds_a_guardrail_on_the_returned_one(
     monkeypatch: pytest.MonkeyPatch,
+    route: str,
+    metadata_name: str,
+    row_key: str,
+    call_type: str,
     body_policies: list[str] | None,
     caller_metadata: dict[str, list[str]],
     current_masked_models: str | list[str] | None,
@@ -4934,19 +4966,20 @@ async def test_gateway_turn_keeps_the_model_when_a_policy_in_the_request_body_ad
         [PolicyAttachment(policy="masking", models=attached_models)] if attached_models else [],
     )
     monkeypatch.setattr(attachments, "_initialized", True)
-    auth: Final = UserAPIKeyAuth(api_key="hashed-key", models=["gpt-5", "gpt-5-mini"])
+    auth: Final = UserAPIKeyAuth(api_key="hashed-key", models=["gpt-5", "gpt-5-mini"], request_route=route)
     data: Final = {
-        **_routed_request(["gpt-5", "gpt-5-mini"]),
-        "metadata": {"user_api_key_auth": auth, **caller_metadata},
+        **_routed_request(["gpt-5", "gpt-5-mini"], row_key=row_key),
+        "metadata": {},
+        metadata_name: {"user_api_key_auth": auth, **caller_metadata},
         **({"policies": body_policies} if body_policies is not None else {}),
     }
-    await add_guardrails_from_policy_engine(data=data, metadata_variable_name="metadata", user_api_key_dict=auth)
+    await add_guardrails_from_policy_engine(data=data, metadata_variable_name=metadata_name, user_api_key_dict=auth)
 
-    await _gateway_turn_on_proxy(
-        monkeypatch, data, {"model": "gpt-5-mini"}, gateway_turn_request_fields=frozenset({"model"})
+    sent: Final = await _gateway_turn_through_the_pre_call_hook(
+        monkeypatch, data, {"model": "gpt-5-mini"}, auth, call_type, gateway_turn_request_fields=frozenset({"model"})
     )
 
-    assert data["model"] == sent_model
+    assert sent["model"] == sent_model
 
 
 @pytest.mark.asyncio
