@@ -12,21 +12,41 @@ from litellm.litellm_core_utils.secret_redaction import REDACTED
 _DEFAULT_SENSITIVE_PATTERNS: Final = frozenset(
     (
         "password",
+        "passphrase",
+        "passwd",
+        "pwd",
         "secret",
         "key",
         "token",
         "auth",
         "authorization",
+        "bearer",
         "cookie",
         "credential",
-        # Plural form: Vertex uses ``vertex_credentials``; segment-exact
-        # matching otherwise misses it because "credential" != "credentials".
+        "dsn",
+        # Plural forms: Vertex uses ``vertex_credentials`` and key lists use
+        # ``api_keys``; segment-exact matching otherwise misses both because
+        # "credential" != "credentials" and "key" != "keys".
+        "passwords",
+        "passphrases",
+        "secrets",
+        "keys",
+        "authorizations",
+        "cookies",
         "credentials",
         "access",
         "private",
         "certificate",
+        "certificates",
         "fingerprint",
+        "fingerprints",
         "tenancy",
+        # Whole key names whose segments are not secret-shaped on their own,
+        # but whose values routinely embed a password or a signing secret.
+        "database_url",
+        "db_url",
+        "webhook_url",
+        "slack_webhook_url",
     )
 )
 
@@ -102,7 +122,9 @@ class SensitiveDataMasker:
         if any(override in key_segments for override in self.non_sensitive_overrides):
             return False
 
-        result: Final = any(pattern in key_segments for pattern in self.sensitive_patterns)
+        result: Final = any(
+            pattern in key_segments or pattern in (key_lower, camel_lower) for pattern in self.sensitive_patterns
+        )
         return result
 
     def _mask_sequence(
