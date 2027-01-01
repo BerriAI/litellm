@@ -29276,15 +29276,19 @@
         "supports_tool_choice": true
     },
     "databricks/databricks-gemini-3-8-flash": {
-        "cache_creation_input_token_cost": 7.4998e-07,
-        "cache_read_input_token_cost": 7.497e-08,
-        "input_cost_per_token": 7.4998e-07,
+        "cache_creation_input_token_cost": 1.49996e-06,
+        "cache_creation_input_token_cost_priority": 2.70004e-06,
+        "cache_read_input_token_cost": 1.4994e-07,
+        "cache_read_input_token_cost_priority": 2.7006e-07,
+        "input_cost_per_token": 1.49996e-06,
+        "input_cost_per_token_priority": 2.70004e-06,
         "litellm_provider": "databricks",
         "max_input_tokens": 1048576,
         "max_output_tokens": 65536,
-        "metadata": {"notes":"Costs per token are the published Global DBU rates times $0.070 per DBU. The '*_dbu_cost_per_token' fields are provided for reference; cost calculation reads the dollar '*_cost_per_token' fields. The published rates reflect a 50% promotion in effect through December 31, 2026. From January 1, 2027 the standard rates, twice those shown, apply: input 21.428, output 107.142, and cache read 2.142 DBU per 1M tokens, and on Priority 38.572, 192.858, and 3.858."},
+        "metadata": {"notes":"Costs per token are the published Global DBU rates times $0.070 per DBU. The '*_dbu_cost_per_token' fields are provided for reference; cost calculation reads the dollar '*_cost_per_token' fields. The pricing page shows half these rates (input 10.714, output 53.571, and cache read 1.071 DBU per 1M tokens, and on Priority 19.286, 96.429, and 1.929) with a footnote saying they reflect a 50% promotion in effect through December 31, 2026 and that the standard rates, twice those shown, take effect afterward. The row carries the standard rates: input 21.428, output 107.142, and cache read 2.142 DBU per 1M tokens, and on Priority 38.572, 192.858, and 3.858."},
         "mode": "chat",
-        "output_cost_per_token": 3.74997e-06,
+        "output_cost_per_token": 7.49994e-06,
+        "output_cost_per_token_priority": 1.350006e-05,
         "source": "https://docs.databricks.com/aws/en/machine-learning/foundation-model-apis/supported-models",
         "supported_modalities": [
             "text",
@@ -29295,32 +29299,32 @@
         "supported_output_modalities": [
             "text"
         ],
+        "supports_audio_input": true,
         "supports_function_calling": true,
         "supports_reasoning": true,
         "supports_sampling_params": false,
         "supports_tool_choice": true,
-        "supports_vision": true,
-        "input_cost_per_token_priority": 1.35002e-06,
-        "output_cost_per_token_priority": 6.75003e-06,
-        "cache_read_input_token_cost_priority": 1.3503e-07,
-        "cache_creation_input_token_cost_priority": 1.35002e-06,
-        "scheduled_pricing": [
-            {"effective_at":"2027-01-01T08:00:00Z","input_cost_per_token":0.00000149996,"output_cost_per_token":0.00000749994,"cache_read_input_token_cost":1.4994e-7,"cache_creation_input_token_cost":0.00000149996,"input_cost_per_token_priority":0.00000270004,"output_cost_per_token_priority":0.00001350006,"cache_read_input_token_cost_priority":2.7006e-7,"cache_creation_input_token_cost_priority":0.00000270004,"source":"https://www.databricks.com/product/pricing/proprietary-foundation-model-serving"}
-        ],
-        "supports_audio_input": true,
-        "supports_video_input": true
+        "supports_video_input": true,
+        "supports_vision": true
     },
     "databricks/databricks-gemini-3-7-flash": {
-        "cache_creation_input_token_cost": 7.4998e-07,
-        "cache_read_input_token_cost": 7.497e-08,
-        "input_cost_per_token": 7.4998e-07,
+        "cache_creation_input_token_cost": 1.49996e-06,
+        "cache_creation_input_token_cost_priority": 2.70004e-06,
+        "cache_read_input_token_cost": 1.4994e-07,
+        "cache_read_input_token_cost_priority": 2.7006e-07,
+        "deprecation_date": "2027-01-14",
+        "deprecation_source": "https://docs.databricks.com/aws/en/machine-learning/retired-models-policy",
+        "input_cost_per_token": 1.49996e-06,
+        "input_cost_per_token_priority": 2.70004e-06,
         "litellm_provider": "databricks",
         "max_input_tokens": 1048576,
         "max_output_tokens": 65536,
-        "metadata": {"notes":"Costs per token are the published Global DBU rates times $0.070 per DBU. The '*_dbu_cost_per_token' fields are provided for reference; cost calculation reads the dollar '*_cost_per_token' fields. The published rates reflect a 50% promotion in effect through December 31, 2026. From January 1, 2027 the standard rates, twice those shown, apply: input 21.428, output 107.142, and cache read 2.142 DBU per 1M tokens, and on Priority 38.572, 192.858, and 3.858."},
+        "metadata": {"notes":"Costs per token are the published Global DBU rates times $0.070 per DBU. The '*_dbu_cost_per_token' fields are provided for reference; cost calculation reads the dollar '*_cost_per_token' fields. The pricing page shows half these rates (input 10.714, output 53.571, and cache read 1.071 DBU per 1M tokens, and on Priority 19.286, 96.429, and 1.929) with a footnote saying they reflect a 50% promotion in effect through December 31, 2026 and that the standard rates, twice those shown, take effect afterward. The row carries the standard rates: input 21.428, output 107.142, and cache read 2.142 DBU per 1M tokens, and on Priority 38.572, 192.858, and 3.858."},
         "mode": "chat",
-        "output_cost_per_token": 3.74997e-06,
+        "output_cost_per_token": 7.49994e-06,
+        "output_cost_per_token_priority": 1.350006e-05,
         "source": "https://docs.databricks.com/aws/en/machine-learning/foundation-model-apis/supported-models",
+        "successor_model": "databricks/system.ai.gemini-4-hydrogen",
         "supported_modalities": [
             "text",
             "image",
@@ -29330,23 +29334,13 @@
         "supported_output_modalities": [
             "text"
         ],
+        "supports_audio_input": true,
         "supports_function_calling": true,
         "supports_reasoning": true,
         "supports_sampling_params": false,
         "supports_tool_choice": true,
-        "supports_vision": true,
-        "input_cost_per_token_priority": 1.35002e-06,
-        "output_cost_per_token_priority": 6.75003e-06,
-        "cache_read_input_token_cost_priority": 1.3503e-07,
-        "cache_creation_input_token_cost_priority": 1.35002e-06,
-        "deprecation_date": "2027-01-14",
-        "deprecation_source": "https://docs.databricks.com/aws/en/machine-learning/retired-models-policy",
-        "scheduled_pricing": [
-            {"effective_at":"2027-01-01T08:00:00Z","input_cost_per_token":0.00000149996,"output_cost_per_token":0.00000749994,"cache_read_input_token_cost":1.4994e-7,"cache_creation_input_token_cost":0.00000149996,"input_cost_per_token_priority":0.00000270004,"output_cost_per_token_priority":0.00001350006,"cache_read_input_token_cost_priority":2.7006e-7,"cache_creation_input_token_cost_priority":0.00000270004,"source":"https://www.databricks.com/product/pricing/proprietary-foundation-model-serving"}
-        ],
-        "successor_model": "databricks/system.ai.gemini-4-hydrogen",
-        "supports_audio_input": true,
-        "supports_video_input": true
+        "supports_video_input": true,
+        "supports_vision": true
     },
     "databricks/databricks-gemini-3-6-flash": {
         "cache_creation_input_token_cost": 7.4998e-07,
@@ -155928,18 +155922,15 @@
         "supports_vision": true
     },
     "databricks/system.ai.typesafeai-jev-1-16-0": {
-        "cache_creation_input_token_cost": 2.1e-08,
-        "cache_read_input_token_cost": 2.1e-08,
-        "input_cost_per_token": 2.1e-08,
+        "cache_creation_input_token_cost": 4.2e-08,
+        "cache_read_input_token_cost": 4.2e-08,
+        "input_cost_per_token": 4.2e-08,
         "input_dbu_cost_per_token": 6e-07,
         "litellm_provider": "databricks",
-        "metadata": {"notes":"TypeSafe AI Jev 1.16.0, provider-hosted by TypeSafe AI and served only through Unity Gateway with the model service name system.ai.typesafeai-jev-1-16-0, queried through the System One API. The proprietary pricing page lists 'Jev 1.14, 1.16' at 0.600 DBU per 1M input tokens and says the rate for Jev 1.16 does not include a promotional discount of 50% that expires on December 31, 2026, so input_cost_per_token is 0.600 DBU times $0.070 per DBU less 50% until then, and the regular $0.042 per 1M input tokens from January 1, 2027. Output is free. No cache rates are published, so cache tokens bill at the input rate. The '*_dbu_cost_per_token' fields are the published DBU rates before the discount and are provided for reference; cost calculation reads the dollar '*_cost_per_token' fields."},
+        "metadata": {"notes":"TypeSafe AI Jev 1.16.0, provider-hosted by TypeSafe AI and served only through Unity Gateway with the model service name system.ai.typesafeai-jev-1-16-0, queried through the System One API. The proprietary pricing page lists 'Jev 1.14, 1.16' at 0.600 DBU per 1M input tokens, so input_cost_per_token is 0.600 DBU times $0.070 per DBU, $0.042 per 1M input tokens. The 50% promotional discount on Jev 1.16 expired on December 31, 2026. Output is free. No cache rates are published, so cache tokens bill at the input rate. The '*_dbu_cost_per_token' fields are the published DBU rates and are provided for reference; cost calculation reads the dollar '*_cost_per_token' fields."},
         "mode": "decisions",
         "output_cost_per_token": 0.0,
         "output_dbu_cost_per_token": 0.0,
-        "scheduled_pricing": [
-            {"effective_at":"2027-01-01T00:00:00Z","cache_creation_input_token_cost":4.2e-8,"cache_read_input_token_cost":4.2e-8,"input_cost_per_token":4.2e-8,"source":"https://www.databricks.com/product/pricing/proprietary-foundation-model-serving"}
-        ],
         "source": "https://www.databricks.com/product/pricing/proprietary-foundation-model-serving",
         "supported_modalities": [
             "text",
@@ -164464,24 +164455,21 @@
         "supports_vision": true
     },
     "databricks/system.ai.gemini-3-7-flash": {
-        "cache_creation_input_token_cost": 7.4998e-07,
-        "cache_creation_input_token_cost_priority": 1.35002e-06,
-        "cache_read_input_token_cost": 7.497e-08,
-        "cache_read_input_token_cost_priority": 1.3503e-07,
+        "cache_creation_input_token_cost": 1.49996e-06,
+        "cache_creation_input_token_cost_priority": 2.70004e-06,
+        "cache_read_input_token_cost": 1.4994e-07,
+        "cache_read_input_token_cost_priority": 2.7006e-07,
         "deprecation_date": "2027-01-14",
         "deprecation_source": "https://docs.databricks.com/aws/en/machine-learning/retired-models-policy",
-        "input_cost_per_token": 7.4998e-07,
-        "input_cost_per_token_priority": 1.35002e-06,
+        "input_cost_per_token": 1.49996e-06,
+        "input_cost_per_token_priority": 2.70004e-06,
         "litellm_provider": "databricks",
         "max_input_tokens": 1048576,
         "max_output_tokens": 65536,
-        "metadata": {"notes":"Costs per token are the published Global DBU rates times $0.070 per DBU. The '*_dbu_cost_per_token' fields are provided for reference; cost calculation reads the dollar '*_cost_per_token' fields. The published rates reflect a 50% promotion in effect through December 31, 2026. From January 1, 2027 the standard rates, twice those shown, apply: input 21.428, output 107.142, and cache read 2.142 DBU per 1M tokens, and on Priority 38.572, 192.858, and 3.858."},
+        "metadata": {"notes":"Costs per token are the published Global DBU rates times $0.070 per DBU. The '*_dbu_cost_per_token' fields are provided for reference; cost calculation reads the dollar '*_cost_per_token' fields. The pricing page shows half these rates (input 10.714, output 53.571, and cache read 1.071 DBU per 1M tokens, and on Priority 19.286, 96.429, and 1.929) with a footnote saying they reflect a 50% promotion in effect through December 31, 2026 and that the standard rates, twice those shown, take effect afterward. The row carries the standard rates: input 21.428, output 107.142, and cache read 2.142 DBU per 1M tokens, and on Priority 38.572, 192.858, and 3.858."},
         "mode": "chat",
-        "output_cost_per_token": 3.74997e-06,
-        "output_cost_per_token_priority": 6.75003e-06,
-        "scheduled_pricing": [
-            {"effective_at":"2027-01-01T08:00:00Z","input_cost_per_token":0.00000149996,"output_cost_per_token":0.00000749994,"cache_read_input_token_cost":1.4994e-7,"cache_creation_input_token_cost":0.00000149996,"input_cost_per_token_priority":0.00000270004,"output_cost_per_token_priority":0.00001350006,"cache_read_input_token_cost_priority":2.7006e-7,"cache_creation_input_token_cost_priority":0.00000270004,"source":"https://www.databricks.com/product/pricing/proprietary-foundation-model-serving"}
-        ],
+        "output_cost_per_token": 7.49994e-06,
+        "output_cost_per_token_priority": 1.350006e-05,
         "source": "https://docs.databricks.com/aws/en/machine-learning/foundation-model-apis/supported-models",
         "successor_model": "databricks/system.ai.gemini-4-hydrogen",
         "supported_modalities": [
@@ -164502,22 +164490,19 @@
         "supports_vision": true
     },
     "databricks/system.ai.gemini-3-8-flash": {
-        "cache_creation_input_token_cost": 7.4998e-07,
-        "cache_creation_input_token_cost_priority": 1.35002e-06,
-        "cache_read_input_token_cost": 7.497e-08,
-        "cache_read_input_token_cost_priority": 1.3503e-07,
-        "input_cost_per_token": 7.4998e-07,
-        "input_cost_per_token_priority": 1.35002e-06,
+        "cache_creation_input_token_cost": 1.49996e-06,
+        "cache_creation_input_token_cost_priority": 2.70004e-06,
+        "cache_read_input_token_cost": 1.4994e-07,
+        "cache_read_input_token_cost_priority": 2.7006e-07,
+        "input_cost_per_token": 1.49996e-06,
+        "input_cost_per_token_priority": 2.70004e-06,
         "litellm_provider": "databricks",
         "max_input_tokens": 1048576,
         "max_output_tokens": 65536,
-        "metadata": {"notes":"Costs per token are the published Global DBU rates times $0.070 per DBU. The '*_dbu_cost_per_token' fields are provided for reference; cost calculation reads the dollar '*_cost_per_token' fields. The published rates reflect a 50% promotion in effect through December 31, 2026. From January 1, 2027 the standard rates, twice those shown, apply: input 21.428, output 107.142, and cache read 2.142 DBU per 1M tokens, and on Priority 38.572, 192.858, and 3.858."},
+        "metadata": {"notes":"Costs per token are the published Global DBU rates times $0.070 per DBU. The '*_dbu_cost_per_token' fields are provided for reference; cost calculation reads the dollar '*_cost_per_token' fields. The pricing page shows half these rates (input 10.714, output 53.571, and cache read 1.071 DBU per 1M tokens, and on Priority 19.286, 96.429, and 1.929) with a footnote saying they reflect a 50% promotion in effect through December 31, 2026 and that the standard rates, twice those shown, take effect afterward. The row carries the standard rates: input 21.428, output 107.142, and cache read 2.142 DBU per 1M tokens, and on Priority 38.572, 192.858, and 3.858."},
         "mode": "chat",
-        "output_cost_per_token": 3.74997e-06,
-        "output_cost_per_token_priority": 6.75003e-06,
-        "scheduled_pricing": [
-            {"effective_at":"2027-01-01T08:00:00Z","input_cost_per_token":0.00000149996,"output_cost_per_token":0.00000749994,"cache_read_input_token_cost":1.4994e-7,"cache_creation_input_token_cost":0.00000149996,"input_cost_per_token_priority":0.00000270004,"output_cost_per_token_priority":0.00001350006,"cache_read_input_token_cost_priority":2.7006e-7,"cache_creation_input_token_cost_priority":0.00000270004,"source":"https://www.databricks.com/product/pricing/proprietary-foundation-model-serving"}
-        ],
+        "output_cost_per_token": 7.49994e-06,
+        "output_cost_per_token_priority": 1.350006e-05,
         "source": "https://docs.databricks.com/aws/en/machine-learning/foundation-model-apis/supported-models",
         "supported_modalities": [
             "text",
