@@ -109,6 +109,7 @@ from litellm.llms.bedrock.common_utils import (
     bedrock_cleaned_output_schema,
     bedrock_converse_min_max_tokens,
     bedrock_converse_rejects_assistant_prefill,
+    bedrock_converse_service_tiers_for_model,
     bedrock_model_is_in_catalog,
     bedrock_model_is_unknown,
     bedrock_model_supports_regex_lookaround,
@@ -2022,6 +2023,7 @@ class AmazonConverseConfig(BaseConfig):
                     REQUEST_PARAMS.validate_python(request_params)["service_tier"],
                     model,
                     drop_params,
+                    bedrock_converse_service_tiers_for_model(model),
                 ):
                     case str(tier):
                         optional_params["serviceTier"] = {"type": tier}  # rebind-ok: out-param store like siblings

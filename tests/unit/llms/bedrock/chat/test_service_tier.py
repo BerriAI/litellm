@@ -391,7 +391,7 @@ def _converse_cost(monkeypatch: pytest.MonkeyPatch, *, stream: bool, **request_p
 
     with httpx.Client(transport=httpx.MockTransport(respond)) as transport:
         response: Final = litellm.completion(
-            model="bedrock/global.openai.gpt-6.2-astra",
+            model="bedrock/global.openai.gpt-6-astra",
             messages=[{"role": "user", "content": "Hello!"}],
             tools=[_WEATHER_TOOL],
             api_key="test-bearer",
@@ -451,7 +451,7 @@ def test_completion_bills_a_sent_service_tier_after_an_attempt_on_the_same_loggi
             )
 
     dropped_attempt: Final = complete(
-        "bedrock/global.openai.gpt-6.2-astra", service_tier="ultrafast", drop_params=True, stream=True, fake_stream=True
+        "bedrock/global.openai.gpt-6-astra", service_tier="ultrafast", drop_params=True, stream=True, fake_stream=True
     )
     list(dropped_attempt)
     priority_cost: Final = complete("bedrock/us.amazon.nova-2-lite-v1:0", service_tier="priority")._hidden_params[
@@ -465,6 +465,69 @@ def test_completion_bills_a_sent_service_tier_after_an_attempt_on_the_same_loggi
     assert priority_cost_on_reused_logging_object == pytest.approx(priority_cost), (
         "a tier that reached Bedrock must be billed even when an earlier attempt dropped one"
     )
+
+
+_CONVERSE_ULTRAFAST_RESPONSE: Final = {
+    "output": {"message": {"role": "assistant", "content": [{"text": "{}"}]}},
+    "stopReason": "end_turn",
+    "usage": {"inputTokens": 10, "outputTokens": 5, "totalTokens": 15},
+    "serviceTier": {"type": "ultrafast"},
+}
+
+
+@pytest.mark.parametrize(
+    "converse_only_params",
+    [{"tools": [_WEATHER_TOOL]}, {"response_format": {"type": "json_object"}}],
+    ids=["tools", "json_object"],
+)
+@pytest.mark.parametrize("drop_params", [True, False])
+@pytest.mark.parametrize(
+    ("requested_model", "deployment_params"),
+    [
+        ("bedrock/global.openai.gpt-6.2-astra", {}),
+        ("bedrock/arn:aws:bedrock:us-east-1:123456789012:inference-profile/global.openai.gpt-6.2-astra", {}),
+        (
+            "bedrock/arn:aws:bedrock:us-east-1:123456789012:application-inference-profile/abc123",
+            {"base_model": "global.openai.gpt-6.2-astra"},
+        ),
+    ],
+    ids=["profile_id", "profile_arn", "application_profile_arn_with_base_model"],
+)
+def test_completion_sends_ultrafast_on_converse_for_a_model_converse_serves_it_on(
+    converse_only_params: dict[str, object],
+    drop_params: bool,
+    requested_model: str,
+    deployment_params: dict[str, object],
+    monkeypatch: pytest.MonkeyPatch,
+):
+    monkeypatch.setattr(litellm, "drop_params", False)
+    monkeypatch.setenv("AWS_ACCESS_KEY_ID", "test-access-key-id")
+    monkeypatch.setenv("AWS_SECRET_ACCESS_KEY", "test-secret-access-key")
+    model: Final = "global.openai.gpt-6.2-astra"
+    monkeypatch.setitem(
+        litellm.model_cost,
+        model,
+        {**litellm.model_cost[model], "bedrock_supports_converse_ultrafast_service_tier": True},
+    )
+    client: Final = MagicMock(spec=HTTPHandler)
+    client.post.return_value = httpx.Response(
+        200, json=_CONVERSE_ULTRAFAST_RESPONSE, request=httpx.Request("POST", "https://bedrock.test/converse")
+    )
+
+    response: Final = litellm.completion(
+        model=requested_model,
+        messages=[{"role": "user", "content": "What is the weather in Paris? Answer in json."}],
+        service_tier="ultrafast",
+        drop_params=drop_params,
+        aws_region_name="us-east-1",
+        client=client,
+        **converse_only_params,
+        **deployment_params,
+    )
+
+    assert response.service_tier == "ultrafast"
+    request: Final = client.post.call_args.kwargs
+    assert json.loads(request["data"])["serviceTier"] == {"type": "ultrafast"}
 
 
 def test_completion_bills_the_requested_service_tier_when_a_bedrock_attempt_sharing_the_logging_object_dropped_it(

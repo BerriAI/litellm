@@ -130038,6 +130038,7 @@
         "supported_output_modalities": [
             "text"
         ],
+        "bedrock_supports_converse_ultrafast_service_tier": true,
         "supports_bedrock_converse_tool_result_images": false,
         "bedrock_converse_reasoning_signer": "oai",
         "supports_bedrock_runtime_chat_completions_response_format": true,
@@ -130176,6 +130177,7 @@
         "supported_output_modalities": [
             "text"
         ],
+        "bedrock_supports_converse_ultrafast_service_tier": true,
         "supports_bedrock_converse_tool_result_images": false,
         "bedrock_converse_reasoning_signer": "oai",
         "supports_bedrock_runtime_chat_completions_response_format": true,
