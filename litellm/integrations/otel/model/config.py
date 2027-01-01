@@ -104,6 +104,7 @@ class ExporterOwner(str, Enum):
     AGENTOPS = "agentops"
     NEWRELIC = "newrelic"
     SIGNOZ = "signoz"
+    WILDEDGE = "wildedge"
     MIXPANEL = "mixpanel"
 
 

@@ -3726,8 +3726,6 @@ def test_mark_logging_complete_flags_by_stream_and_event(
         assert "async_failure_logged_attempt" not in logging_obj.model_call_details
 
 
-
-
 @pytest.mark.asyncio
 @pytest.mark.parametrize("stream", [False, True])
 @pytest.mark.parametrize("concurrent", [False, True])
@@ -6797,9 +6795,7 @@ async def test_the_s3_callback_of_a_stream_logs_the_served_reply_a_logging_only_
 
     await logging_obj.dispatch_success_handlers(_chat_reply(_REPLY_WITH_PHONE), start_time=start, end_time=start)
 
-    stored: Final = TypeAdapter(dict[str, object]).validate_json(
-        await asyncio.to_thread(stored_bodies.get, timeout=10)
-    )
+    stored: Final = TypeAdapter(dict[str, object]).validate_json(await asyncio.to_thread(stored_bodies.get, timeout=10))
     assert _reply_text(stored["response"]) == _phone_masked(served_reply)
 
 
@@ -21991,3 +21987,49 @@ def test_error_information_tolerates_non_string_keys_and_non_dict_mapping_body()
         original_exception=_MappingProxyBodyError()
     )
     assert fallback_info.get("provider_specific_fields") == {"innererror": {"code": "ContentFiltered"}}
+
+
+@pytest.mark.parametrize(
+    ("enabled", "secret", "setting"),
+    (
+        ("false", "private-test-key", "LITELLM_OTEL_V2"),
+        ("true", None, "WILDEDGE_PROJECT_SECRET"),
+        ("true", "  ", "WILDEDGE_PROJECT_SECRET"),
+    ),
+)
+def test_wildedge_configuration_error(
+    monkeypatch: pytest.MonkeyPatch, enabled: str, secret: str | None, setting: str
+) -> None:
+    from litellm.integrations.otel.model.config import is_otel_v2_enabled
+    from litellm.litellm_core_utils.litellm_logging import build_custom_logger_compatible_class
+
+    monkeypatch.setenv("LITELLM_OTEL_V2", enabled)
+    if secret is None:
+        monkeypatch.delenv("WILDEDGE_PROJECT_SECRET", raising=False)
+    else:
+        monkeypatch.setenv("WILDEDGE_PROJECT_SECRET", secret)
+    is_otel_v2_enabled.cache_clear()
+    try:
+        with pytest.raises(ValueError, match=setting) as exc:
+            build_custom_logger_compatible_class("wildedge", None, None)
+        assert "private-test-key" not in str(exc.value)
+    finally:
+        is_otel_v2_enabled.cache_clear()
+
+
+def test_wildedge_logger_can_be_retrieved_by_callback_name(monkeypatch: pytest.MonkeyPatch) -> None:
+    from litellm.integrations.otel.model.config import is_otel_v2_enabled
+    from litellm.litellm_core_utils import litellm_logging as logging_module
+
+    monkeypatch.setenv("LITELLM_OTEL_V2", "true")
+    monkeypatch.setenv("WILDEDGE_PROJECT_SECRET", "<PROJECT_SECRET>")
+    monkeypatch.setenv("WILDEDGE_INGEST_URL", "http://127.0.0.1:4318")
+    monkeypatch.setattr(logging_module, "_in_memory_loggers", [])
+    is_otel_v2_enabled.cache_clear()
+    try:
+        logger: Final = logging_module.build_custom_logger_compatible_class("wildedge", None, None)
+        assert logger is not None
+        assert logging_module.get_custom_logger_compatible_class("wildedge") is logger
+        assert logging_module.get_custom_logger_compatible_class("mixpanel") is None
+    finally:
+        is_otel_v2_enabled.cache_clear()

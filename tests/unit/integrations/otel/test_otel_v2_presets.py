@@ -4,6 +4,7 @@ lazily on its first export (in the BatchSpanProcessor worker thread)."""
 
 import json
 from typing import Final
+from urllib.parse import unquote
 
 import httpx
 import pytest
@@ -367,3 +368,26 @@ def test_mixpanel_with_a_token_keeps_the_operators_collector_beside_its_own_expo
     cfg: Final = mixpanel_preset(config_overrides=OpenTelemetryV2Config(exporters=[collector]))
     assert [spec.owner for spec in cfg.exporters] == [None, ExporterOwner.MIXPANEL]
     assert "user.id" not in cfg.baggage_promoted_keys
+
+
+@pytest.mark.parametrize("secret", ("cloud-project-key", "  cloud-project-key\n"))
+def test_wildedge_cloud_requires_only_the_project_secret(monkeypatch: pytest.MonkeyPatch, secret: str) -> None:
+    from litellm.integrations.otel.presets import PRESET_BY_CALLBACK
+
+    monkeypatch.delenv("WILDEDGE_INGEST_URL", raising=False)
+    monkeypatch.setenv("WILDEDGE_PROJECT_SECRET", secret)
+    config: Final = PRESET_BY_CALLBACK["wildedge"]()
+    (exporter,) = (exporter for exporter in config.exporters if exporter.owner == "wildedge")
+    # Cloud endpoint requested 2026-11-18: https://github.com/BerriAI/litellm/issues/52290#issuecomment-6983160742
+    assert exporter.endpoint == "https://ingest.wildedge.dev/api/otlp"
+    assert unquote(exporter.headers or "").partition("=")[2] == "cloud-project-key"
+    assert providers.parse_headers(exporter.headers) == {"x-project-secret": "cloud-project-key"}
+
+
+def test_wildedge_empty_self_hosted_url_is_a_configuration_error(monkeypatch: pytest.MonkeyPatch) -> None:
+    from litellm.integrations.otel.presets import PRESET_BY_CALLBACK
+
+    monkeypatch.setenv("WILDEDGE_INGEST_URL", " ")
+    monkeypatch.setenv("WILDEDGE_PROJECT_SECRET", "self-hosted-secret")
+    with pytest.raises(ValueError, match="WILDEDGE_INGEST_URL"):
+        PRESET_BY_CALLBACK["wildedge"]()
