@@ -565,6 +565,7 @@ jobs:
       - uses: actions/checkout@08eba0b27e820071cde6df949e0beb9ba4906955 # v4.3.0
         with:
           persist-credentials: false
+          fetch-depth: 2
 
       - name: Set up Python
         uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
@@ -602,6 +603,13 @@ jobs:
           path: docs/my-website
           persist-credentials: false
 
+      - name: Check README provider docs links
+        if: github.event_name == 'pull_request'
+        run: |
+          if ! git diff --quiet HEAD^1 HEAD -- README.md .github/scripts/ci/check_readme_provider_links.py; then
+            uv run --no-sync python .github/scripts/ci/check_readme_provider_links.py
+          fi
+
       - name: Run the code-quality checks that do not import litellm
         run: |
           uv run --no-sync python .github/scripts/ci/run_parallel_checks.py --jobs 4 <<'EOF'
@@ -612,6 +620,7 @@ jobs:
           python ./tests/code_coverage_tests/check_workflow_startup_safety.py
           python ./tests/code_coverage_tests/check_workflow_job_name_collisions.py
           pytest -q --noconftest -p no:cacheprovider -c /dev/null tests/code_coverage_tests/test_workflow_job_name_collisions.py
+          pytest -q --noconftest -p no:cacheprovider -c /dev/null tests/code_coverage_tests/test_check_readme_provider_links.py
           pytest -q --noconftest -p no:cacheprovider -c /dev/null tests/code_coverage_tests/test_check_breaking_change_plan.py
           pytest -q --noconftest -p no:cacheprovider -c /dev/null tests/code_coverage_tests/test_unit_passed_gate.py
           pytest -q --noconftest -p no:cacheprovider -c /dev/null tests/code_coverage_tests/test_scan_bundled_crypto.py
