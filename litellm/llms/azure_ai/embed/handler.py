@@ -128,9 +128,9 @@ def _headers_snapshot(response: EmbeddingResponse | None) -> Mapping[str, object
 
 
 def _combined_header(name: str, text_value: object, image_value: object) -> object:
-    if not (isinstance(text_value, str) and text_value.isdigit()):
+    if not (isinstance(text_value, str) and text_value.isascii() and text_value.isdigit()):
         return text_value
-    if not (isinstance(image_value, str) and image_value.isdigit()):
+    if not (isinstance(image_value, str) and image_value.isascii() and image_value.isdigit()):
         return text_value
     if name in _SUMMED_HEADERS:
         return str(int(text_value) + int(image_value))

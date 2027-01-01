@@ -142,7 +142,7 @@ def _retrieved_s3_file_size(raw_response: Response) -> int:
     if status_code == 206:
         content_range: Final = _header_or_empty(raw_response.headers, "Content-Range")
         range_parts: Final = content_range.removeprefix("bytes 0-0/")
-        if content_range.startswith("bytes 0-0/") and range_parts.isdigit():
+        if content_range.startswith("bytes 0-0/") and range_parts.isascii() and range_parts.isdigit():
             return int(range_parts)
         raise BedrockError(
             status_code=status_code,
@@ -152,7 +152,7 @@ def _retrieved_s3_file_size(raw_response: Response) -> int:
         )
     if status_code == 200:
         content_length: Final = _header_or_empty(raw_response.headers, "Content-Length")
-        if content_length.isdigit():
+        if content_length.isascii() and content_length.isdigit():
             return int(content_length)
         raise BedrockError(
             status_code=status_code,
@@ -726,7 +726,9 @@ def _uploaded_object_size(litellm_params: Mapping[str, object], response_headers
     if isinstance(uploaded_size, int):
         return uploaded_size
     response_content_length: Final = response_headers.get("Content-Length", "0")
-    return int(response_content_length) if response_content_length.isdigit() else 0
+    return (
+        int(response_content_length) if response_content_length.isascii() and response_content_length.isdigit() else 0
+    )
 
 
 class BedrockFilesConfig(BaseAWSLLM, BaseFilesConfig):

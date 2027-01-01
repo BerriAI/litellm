@@ -293,7 +293,7 @@ class GitLab:
             commit_count=len(commits),
             incomplete_metadata=any(diff.collapsed or diff.too_large for diff in diffs)
             or detail.changes_count is None
-            or not detail.changes_count.isdigit()
+            or not (detail.changes_count.isascii() and detail.changes_count.isdigit())
             or int(detail.changes_count) != len(files),
         )
 

@@ -357,7 +357,10 @@ def _get_litellm_batch_custom_id_from_labels(labels: Mapping[str, object] | None
         indexed_chunks: Final = sorted(
             (int(key[len(chunk_prefix) :]), value)
             for key, value in labels.items()
-            if key.startswith(chunk_prefix) and key[len(chunk_prefix) :].isdigit() and isinstance(value, str)
+            if key.startswith(chunk_prefix)
+            and key[len(chunk_prefix) :].isascii()
+            and key[len(chunk_prefix) :].isdigit()
+            and isinstance(value, str)
         )
         decoded: Final = _decode_gcp_label_value_chunks(
             [raw, *(raw_label_chunk for _, raw_label_chunk in indexed_chunks)]

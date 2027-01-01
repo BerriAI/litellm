@@ -24,9 +24,9 @@ async def parse_csv_value(value: str, field_type: str) -> Any:
     elif field_type == "float":
         return float(value)
     elif field_type == "int":
-        return int(value) if value.isdigit() else None
+        return int(value) if value.isascii() and value.isdigit() else None
     elif field_type == "bigint":
-        return int(value) if value.isdigit() else None
+        return int(value) if value.isascii() and value.isdigit() else None
     elif field_type == "datetime":
         try:
             return datetime.fromisoformat(value.replace("Z", "+00:00"))

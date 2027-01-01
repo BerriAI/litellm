@@ -87,7 +87,7 @@ def _response_payload(response: object) -> object:
 
 
 def _path_step(current: object, key: str) -> object:
-    return subscript(current, int(key) if key.isdigit() else key)
+    return subscript(current, int(key) if key.isascii() and key.isdigit() else key)
 
 
 @dataclass(frozen=True, slots=True)

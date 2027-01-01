@@ -502,7 +502,7 @@ def configured_max_retries() -> int:
     raw: Final = os.environ.get("LANGFUSE_MAX_RETRIES")
     if raw is None:
         return _DEFAULT_MAX_RETRIES
-    if not raw.strip().isdigit():
+    if not (raw.strip().isascii() and raw.strip().isdigit()):
         verbose_logger.warning(
             "LANGFUSE_MAX_RETRIES=%r is not a whole number; retrying %d times", raw, _DEFAULT_MAX_RETRIES
         )
@@ -545,7 +545,7 @@ def configured_flush_at() -> int:
     raw: Final = os.environ.get("LANGFUSE_FLUSH_AT")
     if raw is None:
         return _DEFAULT_FLUSH_AT
-    parsed: Final = int(raw) if raw.strip().isdigit() else None
+    parsed: Final = int(raw) if raw.strip().isascii() and raw.strip().isdigit() else None
     if parsed is None or not 0 < parsed <= _MAX_QUEUE_SIZE:
         verbose_logger.warning(
             "LANGFUSE_FLUSH_AT=%r is not a whole number between 1 and %d; exporting batches of %d",

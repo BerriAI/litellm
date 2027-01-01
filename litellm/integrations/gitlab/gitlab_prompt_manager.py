@@ -219,9 +219,9 @@ class GitLabTemplateManager:
                 value = value.strip()
                 if value.lower() in ["true", "false"]:
                     result[key] = value.lower() == "true"
-                elif value.isdigit():
+                elif value.isascii() and value.isdigit():
                     result[key] = int(value)
-                elif value.replace(".", "").isdigit():
+                elif value.isascii() and value.replace(".", "").isdigit():
                     try:
                         result[key] = float(value)
                     except ValueError:

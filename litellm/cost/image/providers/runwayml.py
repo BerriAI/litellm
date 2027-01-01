@@ -31,7 +31,7 @@ def _resolution_tier(ratio: object) -> str | None:
     if not isinstance(ratio, str):
         return None
     width, separator, height = ratio.partition(":")
-    if not separator or not width.isdigit() or not height.isdigit():
+    if not separator or not (width.isascii() and width.isdigit()) or not (height.isascii() and height.isdigit()):
         return None
     return "720p" if min(int(width), int(height)) <= _MAX_720P_SHORT_SIDE else "1080p"
 

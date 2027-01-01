@@ -57,14 +57,14 @@ def _int_field(mapping: Mapping[str, object], key: str) -> int:
     value: Final = mapping.get(key)
     if isinstance(value, int) and not isinstance(value, bool):
         return value
-    return int(value) if isinstance(value, str) and value.isdigit() else 0
+    return int(value) if isinstance(value, str) and value.isascii() and value.isdigit() else 0
 
 
 def _vertex_count(stats: Mapping[str, object], key: str) -> int | None:
     value: Final = stats.get(key, 0)
     if isinstance(value, int) and not isinstance(value, bool):
         return value if value >= 0 else None
-    return int(value) if isinstance(value, str) and value.isdigit() else None
+    return int(value) if isinstance(value, str) and value.isascii() and value.isdigit() else None
 
 
 def _parse_optional_vertex_datetime(value: str | None) -> int | None:

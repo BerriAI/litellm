@@ -153,6 +153,14 @@ def test_host_and_port_query_parameters_are_honoured_together():
     )
 
 
+def test_a_unicode_superscript_port_query_falls_back_to_the_default_port():
+    """``"²".isdigit()`` is True but ``int("²")`` raises, so the port guard
+    must require ASCII digits and degrade to the default instead."""
+    assert parse_database_endpoint("postgresql://ignored/litellm?host=real.internal&port=²") == DatabaseEndpoint(
+        address="real.internal", port=5432, namespace="litellm"
+    )
+
+
 def test_percent_encoded_password_still_resolves_the_endpoint():
     """The encoded spelling is the one a driver accepts, so it must keep working."""
     assert parse_database_endpoint("postgresql://litellm:pa%2Fssw0rd@db.internal:5432/litellm") == DatabaseEndpoint(

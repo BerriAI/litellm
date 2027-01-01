@@ -168,7 +168,9 @@ def _google_error_response(request: Request, error: ProxyException) -> JSONRespo
         _close_dangling_otel_server_span,  # pyright: ignore[reportPrivateUsage]  # proxy_server keeps the span-close helper private; error JSONResponses returned by the route must stamp the OTel server span like the global ProxyException handler does
     )
 
-    status_code: Final = int(error.code) if error.code is not None and error.code.isdigit() else 500
+    status_code: Final = (
+        int(error.code) if error.code is not None and error.code.isascii() and error.code.isdigit() else 500
+    )
     _close_dangling_otel_server_span(request, status_code, exc=error)
     return JSONResponse(
         status_code=status_code,

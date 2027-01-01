@@ -252,7 +252,7 @@ def _ratio_from_size(size: object, model: str) -> str:
 def _whole_seconds(seconds: object) -> int:
     if isinstance(seconds, int) and not isinstance(seconds, bool):
         return seconds
-    if isinstance(seconds, str) and seconds.isdigit():
+    if isinstance(seconds, str) and seconds.isascii() and seconds.isdigit():
         return int(seconds)
     return 0
 

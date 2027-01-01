@@ -2720,7 +2720,7 @@ def _roster_write_status(exc: Exception) -> int:
     if isinstance(exc, HTTPException):
         return exc.status_code
     if isinstance(exc, ProxyException):
-        return int(exc.code) if exc.code.isdigit() else 500
+        return int(exc.code) if exc.code.isascii() and exc.code.isdigit() else 500
     return 500
 
 

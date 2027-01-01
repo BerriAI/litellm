@@ -89,7 +89,7 @@ def list_orphaned_engine_pids(parent_pid: int, proc_root: str = "/proc") -> tupl
         entries: Final = os.listdir(proc_root)
     except (FileNotFoundError, OSError):
         return ()
-    candidate_pids: Final = (int(entry) for entry in entries if entry.isdigit())
+    candidate_pids: Final = (int(entry) for entry in entries if entry.isascii() and entry.isdigit())
     return tuple(
         pid
         for pid in candidate_pids
@@ -104,7 +104,7 @@ def list_zombie_child_pids(parent_pid: int, proc_root: str = "/proc") -> frozens
         entries: Final = os.listdir(proc_root)
     except (FileNotFoundError, OSError):
         return frozenset()
-    candidate_pids: Final = (int(entry) for entry in entries if entry.isdigit())
+    candidate_pids: Final = (int(entry) for entry in entries if entry.isascii() and entry.isdigit())
     return frozenset(
         pid
         for pid in candidate_pids

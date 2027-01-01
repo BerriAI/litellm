@@ -213,6 +213,6 @@ def _is_server_error(denied: Exception) -> bool:
         case HTTPException(status_code=status_code):
             return status_code >= 500
         case ProxyException(code=code):
-            return code.isdigit() and int(code) >= 500
+            return code.isascii() and code.isdigit() and int(code) >= 500
         case _:
             return False

@@ -255,7 +255,7 @@ def _size_params(size: object, profile: _ModelProfile) -> Mapping[str, str]:
     if normalized_size.count("x") != 1:
         return MappingProxyType({})
     width_text, height_text = normalized_size.split("x")
-    if not (width_text.isdigit() and height_text.isdigit()):
+    if not (width_text.isascii() and width_text.isdigit() and height_text.isascii() and height_text.isdigit()):
         return MappingProxyType({})
     width: Final[int] = int(width_text)
     height: Final[int] = int(height_text)

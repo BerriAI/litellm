@@ -1195,7 +1195,7 @@ class LangFuseLogger:
         raw: Final = os.getenv("LANGFUSE_FLUSH_INTERVAL")
         if not raw:
             return flush_interval
-        parsed: Final = int(raw) if raw.strip().isdigit() else None
+        parsed: Final = int(raw) if raw.strip().isascii() and raw.strip().isdigit() else None
         if parsed is None or parsed <= 0:
             verbose_logger.warning(
                 "LANGFUSE_FLUSH_INTERVAL=%r is not a whole number of seconds above 0; flushing every %d s",

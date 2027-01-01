@@ -132,7 +132,7 @@ def _results_channel_count(frame: Mapping[str, object]) -> int | None:
 
 def _declared_channel_count(upstream_url: str) -> int | None:
     declared: Final = parse_qs(urlparse(upstream_url).query).get("channels")
-    if not declared or not declared[0].isdigit():
+    if not declared or not (declared[0].isascii() and declared[0].isdigit()):
         return None
     return _channel_count(int(declared[0]))
 
