@@ -87,6 +87,7 @@ from litellm.proxy.auth.auth_checks import (  # noqa: F401  # legacy module expo
     delete_cache_key_objects,
     get_jwt_key_mapping_cache_keys_for_token,
     get_key_end_user_budget_id,
+    get_object_permission,
     get_org_object,
     get_project_object,
     get_team_object,
@@ -192,6 +193,7 @@ from litellm.proxy.management_helpers.access_group_key_sync import (
     sync_key_regeneration_access_group_membership,
     sync_key_update_access_group_membership,
 )
+from litellm.proxy.management_helpers.admin_only_key_grants import key_has_admin_only_grants
 from litellm.proxy.management_helpers.audit_logs import create_object_audit_log, track_audit_task, with_audit_actor
 from litellm.proxy.management_helpers.budget_limits_usage import budget_limit_windows, build_budget_limits_usage
 from litellm.proxy.management_helpers.holder_permissions import (
@@ -219,6 +221,7 @@ from litellm.proxy.management_helpers.object_permission_utils import (  # noqa: 
     validate_key_search_tools_against_team,
     validate_key_vector_stores_against_team,
 )
+from litellm.proxy.management_helpers.restarting_key_limits import key_has_limits_that_restart_when_regenerated
 from litellm.proxy.management_helpers.team_member_permission_checks import (
     TeamMemberPermissionChecks,
 )
@@ -445,6 +448,15 @@ def _writer_project_table(
     return cast(  # cast-ok: writer_db exposes generated Prisma tables through a dynamic wrapper
         "TableActions[prisma_models.LiteLLM_ProjectTable]",
         prisma_client.writer_db.litellm_projecttable,
+    )
+
+
+def _writer_budget_table(
+    prisma_client: PrismaClient,
+) -> "TableActions[prisma_models.LiteLLM_BudgetTable]":
+    return cast(  # cast-ok: writer_db exposes generated Prisma tables through a dynamic wrapper
+        "TableActions[prisma_models.LiteLLM_BudgetTable]",
+        prisma_client.writer_db.litellm_budgettable,
     )
 
 
@@ -689,6 +701,105 @@ def _regenerate_request_as_update_request(key: str, data: RegenerateKeyRequest) 
     if not changed_fields:
         return None
     return UpdateKeyRequest.model_validate(MappingProxyType({"key": key, **changed_fields}))
+
+
+_ROTATION_ONLY_FIELDS: Final = frozenset({"key", "new_key", "grace_period"})
+_REGENERATE_FORBIDDEN_ERROR: Final = "You are not authorized to regenerate this key"
+
+
+async def _key_holds_mcp_access_outside_its_team(
+    object_permission: LiteLLM_ObjectPermissionTable | None,
+    team: LiteLLM_TeamTableCachedObj | None,
+    prisma_client: PrismaClient,
+) -> bool:
+    if object_permission is None:
+        return False
+    team_permission: Final = team.object_permission if team is not None else None
+    team_toolsets: Final = (team_permission.mcp_toolsets if team_permission is not None else None) or ()
+    if any(toolset not in team_toolsets for toolset in object_permission.mcp_toolsets or ()):
+        return True
+    try:
+        await validate_key_mcp_servers_against_team(
+            object_permission=ObjectPermissionDict(
+                mcp_servers=object_permission.mcp_servers,
+                mcp_access_groups=object_permission.mcp_access_groups,
+                mcp_tool_permissions=object_permission.mcp_tool_permissions,
+                mcp_toolsets=object_permission.mcp_toolsets,
+            ),
+            team_obj=team,
+            prisma_client=prisma_client,
+        )
+    except HTTPException:
+        return True
+    return False
+
+
+def _key_holds_a_managed_lens_switch(key: LiteLLM_VerificationToken) -> bool:
+    stored_metadata: Final = _StoredKeyMetadata.model_validate(key, from_attributes=True).metadata
+    return lens_switch_changed(None, as_str_mapping(stored_metadata))
+
+
+async def _member_regenerate_denial(
+    data: RegenerateKeyRequest | None,
+    key: LiteLLM_VerificationToken,
+    prisma_client: PrismaClient,
+    user_api_key_cache: UserApiKeyCache,
+) -> str | None:
+    if key.team_id is None or key.user_id:
+        return _REGENERATE_FORBIDDEN_ERROR
+    if data is not None and not data.model_fields_set <= _ROTATION_ONLY_FIELDS:
+        return (
+            "Team members can regenerate a team key that has no owner, but cannot change its settings "
+            "in the same request. Send only key, new_key, and grace_period."
+        )
+    object_permission: Final = (
+        await get_object_permission(
+            key.object_permission_id,
+            prisma_client,
+            user_api_key_cache,
+            check_db_only=True,
+            require_profile_grants=True,
+        )
+        if key.object_permission_id
+        else None
+    )
+    team: Final = (
+        await get_team_object(
+            team_id=key.team_id,
+            prisma_client=prisma_client,
+            user_api_key_cache=user_api_key_cache,
+            check_db_only=True,
+        )
+        if key.access_group_ids or object_permission is not None
+        else None
+    )
+    if (
+        key_has_admin_only_grants(
+            key=key,
+            object_permission=object_permission,
+            member_allowed_routes=_NON_ADMIN_SAFE_ALLOWED_ROUTES_PRESETS.union(
+                _configured_default_allowed_routes() or ()
+            ),
+            team_access_group_ids=(team.access_group_ids if team is not None else None) or (),
+        )
+        or _key_holds_a_managed_lens_switch(key)
+        or await _key_holds_mcp_access_outside_its_team(object_permission, team, prisma_client)
+    ):
+        return (
+            "This key has access or limits that only an admin can grant, so a team member cannot regenerate it. "
+            "Ask a team admin or proxy admin to regenerate it."
+        )
+    linked_budget: Final = (
+        await _writer_budget_table(prisma_client).find_unique(where={"budget_id": key.budget_id})
+        if key.budget_id
+        else None
+    )
+    if key_has_limits_that_restart_when_regenerated(key, linked_budget):
+        return (
+            "This key has a budget or daily limit that regenerating could reset, so a team member cannot regenerate "
+            "it. Ask a team admin or proxy admin to regenerate it."
+        )
+    return None
 
 
 class _LegacyDumpable(Protocol):
@@ -6690,6 +6801,34 @@ async def can_modify_verification_token(
     return False
 
 
+async def _enforce_caller_can_regenerate_key(
+    data: RegenerateKeyRequest | None,
+    key: LiteLLM_VerificationToken,
+    user_api_key_dict: UserAPIKeyAuth,
+    prisma_client: PrismaClient,
+    user_api_key_cache: UserApiKeyCache,
+) -> None:
+    if await can_modify_verification_token(
+        key_info=key,
+        user_api_key_cache=user_api_key_cache,
+        user_api_key_dict=user_api_key_dict,
+        prisma_client=prisma_client,
+    ):
+        return
+    denial: Final = await _member_regenerate_denial(
+        data=data, key=key, prisma_client=prisma_client, user_api_key_cache=user_api_key_cache
+    )
+    if denial is None and await can_modify_verification_token(
+        key_info=key,
+        user_api_key_cache=user_api_key_cache,
+        user_api_key_dict=user_api_key_dict,
+        prisma_client=prisma_client,
+        team_member_route=KeyManagementRoutes.KEY_REGENERATE,
+    ):
+        return
+    raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail={"error": denial or _REGENERATE_FORBIDDEN_ERROR})
+
+
 @with_service_target(AUTH_OBJECTS_TARGET)
 async def delete_verification_tokens(
     tokens: list,
@@ -7773,16 +7912,13 @@ async def regenerate_key_fn(
         )
 
         # check if user has ownership permission to regenerate key
-        if not await can_modify_verification_token(
-            key_info=_key_in_db,
-            user_api_key_cache=user_api_key_cache,
+        await _enforce_caller_can_regenerate_key(
+            data=data,
+            key=_key_in_db,
             user_api_key_dict=user_api_key_dict,
             prisma_client=prisma_client,
-        ):
-            raise HTTPException(
-                status_code=status.HTTP_403_FORBIDDEN,
-                detail={"error": "You are not authorized to regenerate this key"},
-            )
+            user_api_key_cache=user_api_key_cache,
+        )
         check_denied_passthrough_routes_caller_permission(
             data,
             user_api_key_dict,

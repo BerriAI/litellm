@@ -11,7 +11,7 @@ from litellm.repositories.prisma_protocols import TableActions
 from litellm.types.proxy.management_endpoints.customer_hierarchy import Budget
 
 CustomerIdentifier: TypeAlias = Annotated[str, Field(strict=True, min_length=1, max_length=256)]
-_IDENTITY_FIELDS: Final = ("customer_org_id", "customer_team_id", "customer_member_id")
+CUSTOMER_IDENTITY_FIELDS: Final = ("customer_org_id", "customer_team_id", "customer_member_id")
 CUSTOMER_USAGE_METADATA_KEY: Final = "user_api_key_customer_usage"
 _FIELDS: Final = TypeAdapter(Mapping[str, object])
 
@@ -129,9 +129,9 @@ def normalize_customer_key_metadata(
         return metadata
     stored: Final = existing_metadata or {}
     requested: Final = metadata or {}
-    if any(name in requested and requested[name] != stored.get(name) for name in _IDENTITY_FIELDS):
+    if any(name in requested and requested[name] != stored.get(name) for name in CUSTOMER_IDENTITY_FIELDS):
         return CustomerUsageFailure(CustomerUsageError.KEY_BINDING_FORBIDDEN)
-    bindings: Final = {name: stored[name] for name in _IDENTITY_FIELDS if stored.get(name) is not None}
+    bindings: Final = {name: stored[name] for name in CUSTOMER_IDENTITY_FIELDS if stored.get(name) is not None}
     if not bindings:
         return metadata
     return {**requested, **bindings}
@@ -140,13 +140,13 @@ def normalize_customer_key_metadata(
 def _input(metadata: Mapping[str, object], binding: Mapping[str, object]) -> CustomerUsageInput | CustomerUsageFailure:
     if any(
         name in metadata and name in binding and metadata[name] != binding[name]
-        for name in _IDENTITY_FIELDS
+        for name in CUSTOMER_IDENTITY_FIELDS
         if binding.get(name) is not None
     ):
         return CustomerUsageFailure(CustomerUsageError.FORBIDDEN)
     try:
         return CustomerUsageInput.model_validate(
-            {**metadata, **{name: binding[name] for name in _IDENTITY_FIELDS if binding.get(name) is not None}}
+            {**metadata, **{name: binding[name] for name in CUSTOMER_IDENTITY_FIELDS if binding.get(name) is not None}}
         )
     except ValidationError:
         return CustomerUsageFailure(CustomerUsageError.INVALID)
@@ -221,7 +221,9 @@ async def resolve_customer_usage(
 
 
 def customer_usage_requested(metadata: Mapping[str, object], key_metadata: Mapping[str, object]) -> bool:
-    return any(metadata.get(name) is not None or key_metadata.get(name) is not None for name in _IDENTITY_FIELDS)
+    return any(
+        metadata.get(name) is not None or key_metadata.get(name) is not None for name in CUSTOMER_IDENTITY_FIELDS
+    )
 
 
 def customer_usage_fields(value: object) -> Mapping[str, object]:
