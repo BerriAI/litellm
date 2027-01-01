@@ -20,6 +20,7 @@ import litellm.litellm_core_utils.llm_response_utils.response_metadata as respon
 import litellm.proxy.common_request_processing as common_request_processing_mod
 from litellm.cost.shared.model_resolution import select_model_name_for_cost_calc
 from litellm.litellm_core_utils.litellm_logging import Logging
+from litellm.litellm_core_utils.llm_response_utils.get_api_base import get_api_base
 from litellm.litellm_core_utils.llm_response_utils.response_metadata import (
     ResponseMetadata,
     _union_duration_ms,
@@ -29,7 +30,7 @@ from litellm.litellm_core_utils.llm_response_utils.response_metadata import (
 from litellm.llms.custom_httpx.http_handler import AsyncHTTPHandler
 from litellm.proxy._types import UserAPIKeyAuth
 from litellm.proxy.common_request_processing import ProxyBaseLLMRequestProcessing
-from litellm.types.llms.openai import ResponsesAPIResponse
+from litellm.types.llms.openai import HttpxBinaryResponseContent, ResponsesAPIResponse
 from litellm.types.utils import ModelResponse, Usage
 
 
@@ -849,3 +850,259 @@ async def test_bedrock_reported_api_base_names_the_host_called(
     )
 
     assert response._hidden_params["api_base"] == expected_api_base
+
+
+def _logged_call(
+    model: str, call_type: str, deployment: dict[str, str], called_url: str | None, custom_llm_provider: str
+) -> Logging:
+    logging_obj: Final = Logging(
+        model=model,
+        messages=[],
+        stream=False,
+        call_type=call_type,
+        start_time=datetime.datetime(2026, 12, 15, 12, 0, 0),
+        litellm_call_id="vertex-reported-api-base",
+        function_id="f",
+    )
+    logging_obj.update_environment_variables(
+        model=model, litellm_params=dict(deployment), optional_params={}, custom_llm_provider=custom_llm_provider
+    )
+    return logging_obj
+
+
+def _reported_api_base_of(
+    logging_obj: Logging, model: str, request: dict[str, object], cache_hit: bool = False
+) -> object:
+    result: Final = HttpxBinaryResponseContent(httpx.Response(200, content=b"audio"))
+    update_response_metadata(
+        result=result,
+        logging_obj=logging_obj,
+        model=model,
+        kwargs=dict(request),
+        start_time=datetime.datetime(2026, 12, 15, 12, 0, 0),
+        end_time=datetime.datetime(2026, 12, 15, 12, 0, 1),
+        cache_hit=cache_hit,
+    )
+    return result.hidden_params.get("api_base")
+
+
+def _call_reported_api_base(
+    model: str,
+    call_type: str,
+    deployment: dict[str, str],
+    called_url: str | None,
+    custom_llm_provider: str = "vertex_ai",
+    cache_hit: bool = False,
+) -> tuple[object, object]:
+    logging_obj: Final = _logged_call(model, call_type, deployment, called_url, custom_llm_provider)
+    if not cache_hit:
+        logging_obj.pre_call(
+            input=[], api_key="", additional_args={} if called_url is None else {"api_base": called_url}
+        )
+    reported: Final = _reported_api_base_of(logging_obj, model, dict(deployment), cache_hit)
+    return reported, logging_obj.model_call_details["litellm_params"].get("api_base")
+
+
+@pytest.mark.parametrize("custom_llm_provider", ["vertex_ai", "vertex_ai_beta"])
+@pytest.mark.parametrize(
+    ("model", "call_type", "deployment", "called_url"),
+    [
+        (
+            "vertex_ai/chirp",
+            "aspeech",
+            {"vertex_project": "proj", "vertex_location": "eu"},
+            "https://eu-texttospeech.googleapis.com/v1/text:synthesize",
+        ),
+        (
+            "vertex_ai/chirp",
+            "speech",
+            {"vertex_project": "proj", "vertex_location": "global"},
+            "https://texttospeech.googleapis.com/v1/text:synthesize",
+        ),
+        (
+            "vertex_ai/chirp",
+            "aspeech",
+            {"vertex_project": "proj"},
+            "https://texttospeech.googleapis.com/v1/text:synthesize",
+        ),
+        (
+            "vertex_ai/gemini-3.8-flash",
+            "acompletion",
+            {"vertex_project": "proj", "vertex_location": "global"},
+            "https://aiplatform.googleapis.com/v1/projects/proj/locations/global/publishers/google/models/"
+            "gemini-3.8-flash:generateContent",
+        ),
+    ],
+)
+def test_vertex_reported_api_base_matches_the_logged_url_called(
+    model: str, call_type: str, deployment: dict[str, str], called_url: str, custom_llm_provider: str
+) -> None:
+    reported, logged = _call_reported_api_base(model, call_type, deployment, called_url, custom_llm_provider)
+
+    assert reported == logged == called_url
+
+
+_MODEL_PATH_API_BASE: Final = (
+    "https://psc.example.internal/v1/projects/proj/locations/us-central1/publishers/google/models/gemini-2.5-flash"
+)
+
+
+@pytest.mark.parametrize(
+    ("model", "call_type", "api_base", "called_url"),
+    [
+        (
+            "vertex_ai/chirp",
+            "aspeech",
+            "https://tts-gateway.example.com",
+            "https://tts-gateway.example.com/v1/text:synthesize",
+        ),
+        ("vertex_ai/gemini-2.5-flash", "acompletion", _MODEL_PATH_API_BASE, f"{_MODEL_PATH_API_BASE}:generateContent"),
+        ("vertex_ai/gemini-2.5-flash", "acompletion", f"{_MODEL_PATH_API_BASE}/", f"{_MODEL_PATH_API_BASE}:predict"),
+    ],
+)
+def test_vertex_reported_api_base_keeps_the_deployment_api_base_the_call_went_to(
+    model: str, call_type: str, api_base: str, called_url: str
+) -> None:
+    deployment: Final = {"vertex_project": "proj", "vertex_location": "us-central1", "api_base": api_base}
+
+    reported, _ = _call_reported_api_base(model, call_type, deployment, called_url)
+
+    assert reported == api_base
+
+
+@pytest.mark.parametrize(
+    "called_url",
+    [
+        f"{_MODEL_PATH_API_BASE}-lite:generateContent",
+        _MODEL_PATH_API_BASE.replace("psc.example.internal", "psc.example.internal:8443") + ":generateContent",
+        _MODEL_PATH_API_BASE.replace("https://", "http://") + ":generateContent",
+        _MODEL_PATH_API_BASE.replace("psc.example.internal", "other.example.internal") + ":generateContent",
+    ],
+)
+def test_vertex_reported_api_base_names_the_called_url_when_it_left_the_deployment_api_base(called_url: str) -> None:
+    deployment: Final = {"vertex_project": "proj", "vertex_location": "us-central1", "api_base": _MODEL_PATH_API_BASE}
+
+    reported, logged = _call_reported_api_base("vertex_ai/gemini-2.5-flash", "acompletion", deployment, called_url)
+
+    assert reported == logged == called_url
+
+
+def test_vertex_reported_api_base_drops_the_username_and_password_of_a_proxy_wide_api_base() -> None:
+    userinfo: Final = ":".join(("gateway-user", "gateway-" + "secret"))
+    called_path: Final = (
+        "/v1/projects/proj/locations/us-central1/publishers/google/models/gemini-2.5-flash:generateContent"
+    )
+    called_url: Final = f"https://{userinfo}@vertex-gateway.example.com:8443{called_path}"
+    deployment: Final = {"vertex_project": "proj", "vertex_location": "us-central1"}
+
+    reported, logged = _call_reported_api_base("vertex_ai/gemini-2.5-flash", "acompletion", deployment, called_url)
+
+    assert logged == called_url
+    assert reported == f"https://vertex-gateway.example.com:8443{called_path}"
+
+
+def test_vertex_reported_api_base_keeps_the_guess_when_the_call_logged_no_url() -> None:
+    deployment: Final = {"vertex_project": "proj", "vertex_location": "us-central1"}
+
+    reported, _ = _call_reported_api_base("vertex_ai/chat-bison", "acompletion", deployment, None)
+
+    assert reported is not None
+    assert reported == get_api_base(model="vertex_ai/chat-bison", optional_params=deployment)
+
+
+def test_vertex_reported_api_base_keeps_the_guess_on_a_cache_hit_without_a_deployment_api_base() -> None:
+    deployment: Final = {"vertex_project": "proj", "vertex_location": "us-central1"}
+
+    reported, _ = _call_reported_api_base(
+        "vertex_ai/gemini-3.8-flash", "acompletion", deployment, None, cache_hit=True
+    )
+
+    assert reported is not None
+    assert reported == get_api_base(model="vertex_ai/gemini-3.8-flash", optional_params=deployment)
+
+
+@pytest.mark.parametrize("base_key", ["api_base", "base_url"])
+@pytest.mark.parametrize("custom_llm_provider", ["vertex_ai", "vertex_ai_beta"])
+def test_vertex_reported_api_base_keeps_the_deployment_api_base_on_a_cache_hit(
+    custom_llm_provider: str, base_key: str
+) -> None:
+    deployment: Final = {
+        "vertex_project": "proj",
+        "vertex_location": "us-central1",
+        base_key: "https://us-central1-aiplatform.googleapis.com",
+    }
+
+    reported, _ = _call_reported_api_base(
+        "vertex_ai/gemini-2.5-flash-lite", "acompletion", deployment, None, custom_llm_provider, cache_hit=True
+    )
+
+    assert reported == "https://us-central1-aiplatform.googleapis.com"
+
+
+_GLOBAL_FLASH_URL: Final = (
+    "https://aiplatform.googleapis.com/v1/projects/proj/locations/global/publishers/google/models/"
+    "gemini-3.8-flash:generateContent"
+)
+
+
+@pytest.mark.parametrize(
+    ("model", "deployment", "racer_model", "racer_provider", "racer_url"),
+    [
+        ("openai/gpt-5.4-mini", {}, "vertex_ai/gemini-3.8-flash", "vertex_ai", _GLOBAL_FLASH_URL),
+        (
+            "vertex_ai/gemini-2.5-flash-lite",
+            {"vertex_project": "proj", "vertex_location": "us-central1"},
+            "vertex_ai/gemini-3.8-flash",
+            "vertex_ai",
+            _GLOBAL_FLASH_URL,
+        ),
+    ],
+)
+@pytest.mark.parametrize("fastest_response", [True, "true", 1])
+def test_reported_api_base_of_a_fastest_response_racer_ignores_the_url_another_racer_logged(
+    model: str,
+    deployment: dict[str, str],
+    racer_model: str,
+    racer_provider: str,
+    racer_url: str,
+    fastest_response: object,
+) -> None:
+    shared_logging_obj: Final = _logged_call(racer_model, "acompletion", {}, racer_url, racer_provider)
+    shared_logging_obj.pre_call(input=[], api_key="", additional_args={"api_base": racer_url})
+    request: Final[dict[str, object]] = {**deployment, "fastest_response": fastest_response}
+
+    reported: Final = _reported_api_base_of(shared_logging_obj, model, request)
+
+    assert reported is not None
+    assert reported == get_api_base(model=model, optional_params=request)
+
+
+@pytest.mark.parametrize("fastest_response", [True, "true", 1])
+def test_bedrock_reported_api_base_of_a_fastest_response_request_names_the_runtime_host_called(
+    fastest_response: object,
+) -> None:
+    model: Final = "bedrock/us.openai.gpt-6.1-sol"
+    deployment: Final = {
+        "api_base": "https://gateway.example.com",
+        "aws_bedrock_runtime_endpoint": "https://runtime.example.com",
+    }
+    logging_obj: Final = _logged_call(model, "acompletion", deployment, None, "bedrock")
+    logging_obj.pre_call(
+        input=[], api_key="", additional_args={"api_base": f"https://runtime.example.com/model/{model}/converse"}
+    )
+
+    reported: Final = _reported_api_base_of(logging_obj, model, {**deployment, "fastest_response": fastest_response})
+
+    assert reported == "https://runtime.example.com"
+
+
+def test_reported_api_base_of_a_provider_without_a_called_url_rule_stays_the_configured_one() -> None:
+    reported, _ = _call_reported_api_base(
+        "azure/gpt-6.1",
+        "acompletion",
+        {"api_base": "https://gateway.example.com/openai"},
+        "https://eastus.api.cognitive.microsoft.com/openai/deployments/gpt-6.1/chat/completions",
+        custom_llm_provider="azure",
+    )
+
+    assert reported == "https://gateway.example.com/openai"
