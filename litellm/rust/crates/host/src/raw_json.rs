@@ -1,7 +1,10 @@
 use std::{borrow::Cow, io};
 
 use serde::Serialize;
-use serde_json::ser::{CharEscape, CompactFormatter, Formatter};
+use serde_json::{
+    Value,
+    ser::{CharEscape, CompactFormatter, Formatter},
+};
 
 const MARK: char = '\u{F8FF}';
 const PREFIX: &str = "\u{F8FF}litellm-raw-json:";
@@ -19,10 +22,46 @@ pub fn is_marked(text: &str) -> bool {
 }
 
 pub fn to_vec<T: Serialize + ?Sized>(value: &T) -> serde_json::Result<Vec<u8>> {
-    let mut out = Vec::with_capacity(128);
+    to_vec_in(value, Vec::with_capacity(128))
+}
+
+/// [`to_vec`] into a buffer sized for `value` up front, so a large body is written without
+/// growing the buffer as it goes.
+pub fn value_to_vec(value: &Value) -> serde_json::Result<Vec<u8>> {
+    let length = unescaped_length(value);
+    to_vec_in(value, Vec::with_capacity(length + length / ESCAPE_HEADROOM))
+}
+
+fn to_vec_in<T: Serialize + ?Sized>(value: &T, mut out: Vec<u8>) -> serde_json::Result<Vec<u8>> {
     let mut serializer = serde_json::Serializer::with_formatter(&mut out, RawLeaves::default());
     value.serialize(&mut serializer)?;
     Ok(out)
+}
+
+/// Escapes add to a string's length: one byte for a quote, backslash or newline, five for other
+/// control characters. Counting them would read every byte, so the buffer takes this much more
+/// instead, and grows once past it.
+const ESCAPE_HEADROOM: usize = 8;
+
+/// The length `value` serializes to without escapes, numbers at the longest they can be written.
+fn unescaped_length(value: &Value) -> usize {
+    match value {
+        Value::Null | Value::Bool(_) => 5,
+        Value::Number(_) => 24,
+        Value::String(text) => text.len() + 2,
+        Value::Array(items) => {
+            2 + items
+                .iter()
+                .map(|item| unescaped_length(item) + 1)
+                .sum::<usize>()
+        }
+        Value::Object(fields) => {
+            2 + fields
+                .iter()
+                .map(|(name, item)| name.len() + 4 + unescaped_length(item))
+                .sum::<usize>()
+        }
+    }
 }
 
 pub fn mark_wide_numbers(text: &str) -> Cow<'_, str> {
@@ -358,5 +397,46 @@ mod tests {
     #[case::control(json!(["\u{1}\t"]))]
     fn unmarked_documents_serialize_as_serde_json_does(#[case] body: Value) {
         assert_eq!(to_vec(&body).unwrap(), serde_json::to_vec(&body).unwrap());
+    }
+
+    #[rstest]
+    #[case::plain(json!({"a": "text", "b": ["", "\"quoted\"\n", "\u{F8FF}"], "c": 1.5, "d": null}))]
+    #[case::marked(json!({"leaf": encode("18446744073709551616"), "list": [encode("NaN"), true]}))]
+    #[case::control(json!(["\u{1}\t"]))]
+    #[case::empty(json!({}))]
+    fn a_sized_buffer_writes_what_to_vec_writes(#[case] body: Value) {
+        assert_eq!(value_to_vec(&body).unwrap(), to_vec(&body).unwrap());
+    }
+
+    fn large_body(turn: &str) -> Value {
+        let text = turn.repeat(32_000 / turn.len());
+        let messages: Vec<Value> = (0..64)
+            .map(|_| json!({"role": "user", "content": [{"type": "text", "text": text}]}))
+            .collect();
+        json!({"model": "m", "max_tokens": 8, "messages": messages, "\"key\"": 1.5})
+    }
+
+    fn sized(body: &Value) -> usize {
+        let length = unescaped_length(body);
+        length + length / ESCAPE_HEADROOM
+    }
+
+    #[rstest]
+    #[case::prose("the request latency of the gateway ")]
+    #[case::code("    let x = 1;\n")]
+    fn a_large_body_is_written_into_the_buffer_it_was_sized_for(#[case] turn: &str) {
+        let body = large_body(turn);
+        let written = value_to_vec(&body).unwrap();
+        assert_eq!(written.capacity(), sized(&body));
+    }
+
+    #[rstest]
+    #[case::json_tool_result(r#"{"path":"src/main.rs","lines":[1,2,3],"ok":true}"#)]
+    #[case::controls("\u{1}\u{8}\u{c}\r\\ ")]
+    fn a_body_past_the_headroom_still_writes_what_to_vec_writes(#[case] turn: &str) {
+        let body = large_body(turn);
+        let written = value_to_vec(&body).unwrap();
+        assert!(written.len() > sized(&body));
+        assert_eq!(written, to_vec(&body).unwrap());
     }
 }
