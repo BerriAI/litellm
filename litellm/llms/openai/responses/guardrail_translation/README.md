@@ -104,10 +104,10 @@ The handler can be customized by overriding these methods:
 
 ## Testing
 
-Comprehensive tests are available in `tests/llm_translation/test_openai_responses_guardrail_handler.py`:
+Comprehensive tests are available in `tests/unit/llms/openai/responses/test_openai_responses_guardrail_handler.py`:
 
 ```bash
-pytest tests/llm_translation/test_openai_responses_guardrail_handler.py -v
+pytest tests/unit/llms/openai/responses/test_openai_responses_guardrail_handler.py -v
 ```
 
 ## Implementation Details
