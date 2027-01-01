@@ -1022,3 +1022,20 @@ class TestRouterEmbeddingBatchLimit:
             )
             await _call_embedding(router, sync=sync, model="embed", input=["a", "b", "c"])
             assert (capped_route.call_count, fallback_route.call_count) == (0, 1)
+
+
+@pytest.mark.parametrize("flag", [False, True])
+def test_boolean_max_embedding_batch_size_is_ignored(flag: bool) -> None:
+    from litellm.router_utils.embedding_batch_size_check import (
+        deployments_admitting_embedding_batch,
+        embedding_deployment_selection,
+    )
+
+    deployment: Final[dict[str, object]] = {
+        "model_name": "embed",
+        "litellm_params": {"model": "openai/text-embedding-3-small"},
+        "model_info": {"id": "bool-limit", "max_embedding_batch_size": flag},
+    }
+    with embedding_deployment_selection():
+        admitted: Final = deployments_admitting_embedding_batch([deployment], ["a", "b"], {})
+    assert admitted == [deployment]
