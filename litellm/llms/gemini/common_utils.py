@@ -570,6 +570,7 @@ class GoogleAIStudioTokenCounter(BaseTokenCounter):
         from litellm.llms.vertex_ai.count_tokens.context import (
             VertexGeminiCountContextError,
             count_context_error_response,
+            gemini_count_call_params,
             gemini_count_contents,
             malformed_messages_error,
             provider_error_response,
@@ -587,7 +588,12 @@ class GoogleAIStudioTokenCounter(BaseTokenCounter):
         if isinstance(request_view, InferenceRequestViewError):
             return count_context_error_response(request_view, request_model, model_to_use)
         count_context: Final = vertex_gemini_count_context(
-            system=request_view.system, tools=tools, model=model_to_use, custom_llm_provider="gemini"
+            system=request_view.system,
+            tools=tools,
+            model=model_to_use,
+            custom_llm_provider="gemini",
+            chat_params=gemini_count_call_params(messages_format, chat_params, count_options, output_format),
+            extra_body=litellm_params.get("extra_body"),
         )
         if isinstance(count_context, VertexGeminiCountContextError):
             return count_context_error_response(count_context, request_model, model_to_use)

@@ -1,6 +1,7 @@
 import json
 import math
 import re
+from collections import Counter
 from collections.abc import Callable, Collection, Iterable, Iterator, Mapping, Sequence
 from copy import deepcopy
 from dataclasses import dataclass, replace
@@ -26,6 +27,7 @@ from litellm.litellm_core_utils import model_cost_table
 from litellm.litellm_core_utils.fallback_generalizations import match_fill_missing_generalizations
 from litellm.litellm_core_utils.model_cost_table import AliasedCostEntry
 from litellm.litellm_core_utils.prompt_templates.common_utils import unpack_defs
+from litellm.litellm_core_utils.tool_fields import declared_function_name
 from litellm.llms.base_llm.base_utils import BaseLLMModelInfo, BaseTokenCounter
 from litellm.llms.base_llm.chat.transformation import BaseLLMException
 from litellm.llms.gemini.common_utils import (
@@ -971,7 +973,7 @@ def enums_fit(request_parts: JsonValue) -> bool:
     return all(total <= GEMINI_MAX_ENUM_BYTES for total in accumulate(map(_enum_bytes, _json_nodes(request_parts))))
 
 
-def _integer_enums_fit(schema: JsonValue) -> bool:
+def integer_enums_fit(schema: JsonValue) -> bool:
     return enums_fit(schema) or not any(map(_is_integer_enum, _json_nodes(schema)))
 
 
@@ -990,15 +992,146 @@ class AnyOfMergeBudget:
 _FULL_MERGE_BUDGET: Final = AnyOfMergeBudget()
 
 
+def whole_part(part: object) -> JsonValue:
+    return cast(JsonValue, part)  # cast-ok: built tools and schemas are JSON request data
+
+
+def _tool_declarations(tool: JsonValue) -> Sequence[JsonValue]:
+    match tool:
+        case {"function_declarations": list() as declarations} | {"functionDeclarations": list() as declarations}:
+            return declarations
+        case _:
+            return ()
+
+
+def _function_calling_config(tool_config: JsonValue) -> Mapping[str, JsonValue]:
+    match tool_config:
+        case {"functionCallingConfig": dict() as config} | {"function_calling_config": dict() as config}:
+            return config
+        case _:
+            return {}
+
+
+def _allowed_function_names(function_calling_config: Mapping[str, JsonValue]) -> frozenset[str]:
+    match function_calling_config:
+        case {"allowed_function_names": [_, *_] as names} | {"allowedFunctionNames": [_, *_] as names}:
+            return frozenset(name for name in names if isinstance(name, str))
+        case _:
+            return frozenset()
+
+
+def _constrains_declaration(
+    function_calling_config: Mapping[str, JsonValue], asks_for_json: bool
+) -> Callable[[JsonValue], bool]:
+    mode: Final = function_calling_config.get("mode")
+    match mode.upper() if isinstance(mode, str) else mode:
+        case "ANY":
+            allowed: Final = _allowed_function_names(function_calling_config)
+            return lambda declaration: not allowed or declared_function_name(declaration) in allowed
+        case None | "AUTO" | "VALIDATED":
+            return lambda _declaration: asks_for_json
+        case _:
+            return lambda _declaration: True
+
+
+def _declarations_of(tools: JsonValue) -> Sequence[JsonValue]:
+    return list(chain.from_iterable(map(_tool_declarations, tools if isinstance(tools, list) else ())))
+
+
+def _enum_nodes(schema: JsonValue) -> Sequence[JsonValue]:
+    return [
+        {"type": node.get("type"), "enum": node["enum"]}
+        for node in _json_nodes(schema)
+        if isinstance(node, dict) and isinstance(node.get("enum"), list)
+    ]
+
+
+def _added_enum_nodes(declarations: JsonValue, bare_declarations: JsonValue) -> Sequence[JsonValue]:
+    nodes_by_key: Final = {json.dumps(node, sort_keys=True): node for node in _enum_nodes(declarations)}
+    added: Final = Counter(json.dumps(node, sort_keys=True) for node in _enum_nodes(declarations)) - Counter(
+        json.dumps(node, sort_keys=True) for node in _enum_nodes(bare_declarations)
+    )
+    return [nodes_by_key[key] for key in added.elements()]
+
+
+def whole_request_parts(part: object) -> Sequence[JsonValue]:
+    return (whole_part(part),)
+
+
+def gemini_enum_budget_parts(
+    tools: JsonValue, tool_config: JsonValue, asks_for_json: bool, bare_tools: Callable[[], JsonValue]
+) -> Sequence[JsonValue]:
+    declarations: Final = _declarations_of(tools)
+    constrains: Final = _constrains_declaration(_function_calling_config(tool_config), asks_for_json)
+    constrained: Final[JsonValue] = [declaration for declaration in declarations if constrains(declaration)]
+    unconstrained: Final = [declaration for declaration in declarations if not constrains(declaration)]
+    unconstrained_enums: Final[JsonValue] = [*_enum_nodes(unconstrained)]
+    if enums_fit(unconstrained_enums):
+        return constrained, unconstrained_enums
+    unconstrained_names: Final = frozenset(map(declared_function_name, unconstrained))
+    bare_unconstrained: Final[JsonValue] = [
+        declaration
+        for declaration in _declarations_of(bare_tools())
+        if declared_function_name(declaration) in unconstrained_names
+    ]
+    return constrained, [*_added_enum_nodes(unconstrained, bare_unconstrained)]
+
+
+def gemini_enum_budget_view(
+    tool_config: JsonValue, asks_for_json: bool, bare_tools: Callable[[], object]
+) -> Callable[[object], Sequence[JsonValue]]:
+    bare_once: Final = lru_cache(maxsize=1)(lambda: whole_part(bare_tools()))
+    return lambda tools: gemini_enum_budget_parts(whole_part(tools), tool_config, asks_for_json, bare_once)
+
+
+def _without_integer_enums(schema: JsonValue, depth: int = 0) -> JsonValue:
+    if depth > DEFAULT_MAX_RECURSE_DEPTH:
+        return schema
+    match schema:
+        case dict():
+            drops_enum: Final = _is_integer_enum(schema)
+            return {
+                key: _without_integer_enums(value, depth + 1)
+                for key, value in schema.items()
+                if not drops_enum or key != "enum"
+            }
+        case list():
+            return [_without_integer_enums(item, depth + 1) for item in schema]
+        case _:
+            return schema
+
+
+def _declaration_without_integer_enums(declaration: JsonValue) -> JsonValue:
+    match declaration:
+        case {"parameters": parameters}:
+            return {**declaration, "parameters": _without_integer_enums(parameters)}
+        case _:
+            return declaration
+
+
+def _tool_without_integer_enums(tool: JsonValue) -> JsonValue:
+    match tool:
+        case {"function_declarations": list() as declarations}:
+            return {**tool, "function_declarations": list(map(_declaration_without_integer_enums, declarations))}
+        case {"functionDeclarations": list() as declarations}:
+            return {**tool, "functionDeclarations": list(map(_declaration_without_integer_enums, declarations))}
+        case _:
+            return tool
+
+
+def without_integer_enums_in_parameters(tools: JsonValue) -> JsonValue:
+    return list(map(_tool_without_integer_enums, tools)) if isinstance(tools, list) else tools
+
+
 def with_integer_enums_that_fit(
-    build: Callable[[bool], _GeminiRequestPart], send_integer_enums: bool
+    build: Callable[[bool], _GeminiRequestPart],
+    send_integer_enums: bool,
+    budget_parts: Callable[[_GeminiRequestPart], Sequence[JsonValue]] = whole_request_parts,
 ) -> _GeminiRequestPart:
     if not send_integer_enums:
         return build(False)
     with_integer_enums: Final = build(True)
-    if _integer_enums_fit(
-        cast(JsonValue, with_integer_enums)  # cast-ok: built tools and schemas are JSON request data
-    ):
+    if all(map(integer_enums_fit, budget_parts(with_integer_enums))):
         return with_integer_enums
     verbose_logger.debug(
         "Gemini integer enums dropped: the request's enum values exceed %s bytes", GEMINI_MAX_ENUM_BYTES
@@ -1006,11 +1139,15 @@ def with_integer_enums_that_fit(
     return build(False)
 
 
-def with_pins_that_fit(build: Callable[[bool], _GeminiRequestPart], pin_consts: bool) -> _GeminiRequestPart:
+def with_pins_that_fit(
+    build: Callable[[bool], _GeminiRequestPart],
+    pin_consts: bool,
+    budget_parts: Callable[[_GeminiRequestPart], Sequence[JsonValue]] = whole_request_parts,
+) -> _GeminiRequestPart:
     if not pin_consts:
         return build(False)
     pinned: Final = build(True)
-    if enums_fit(cast(JsonValue, pinned)):  # cast-ok: built tools and schemas are JSON
+    if all(map(enums_fit, budget_parts(pinned))):
         return pinned
     verbose_logger.debug(
         "Gemini consts sent unpinned: the request's enum values exceed %s bytes", GEMINI_MAX_ENUM_BYTES
@@ -1022,7 +1159,7 @@ def with_merges_that_fit(
     build: Callable[[bool], tuple[_GeminiRequestPart, AnyOfMergeBudget]],
 ) -> _GeminiRequestPart:
     copying, budget = build(True)
-    if not budget.copied_enums or enums_fit(cast(JsonValue, copying)):  # cast-ok: built tools and schemas are JSON
+    if not budget.copied_enums or enums_fit(whole_part(copying)):
         return copying
     verbose_logger.debug(
         "Gemini anyOf merges that copy enum values skipped: the request's enum values exceed %s bytes",
@@ -1032,11 +1169,59 @@ def with_merges_that_fit(
 
 
 def with_enums_that_fit(
-    build: Callable[[bool, bool], _GeminiRequestPart], send_integer_enums: bool, pin_consts: bool
+    build: Callable[[bool, bool], _GeminiRequestPart],
+    send_integer_enums: bool,
+    pin_consts: bool,
+    budget_parts: Callable[[_GeminiRequestPart], Sequence[JsonValue]] = whole_request_parts,
 ) -> _GeminiRequestPart:
     return with_integer_enums_that_fit(
-        lambda integer_enums: with_pins_that_fit(partial(build, integer_enums), pin_consts), send_integer_enums
+        lambda integer_enums: with_pins_that_fit(partial(build, integer_enums), pin_consts, budget_parts),
+        send_integer_enums,
+        budget_parts,
     )
+
+
+@dataclass(frozen=True, slots=True)
+class _EnumRewrites:
+    integer_enums: bool
+    pins: bool
+    copies_enums: bool
+
+
+def _whole_request_rewrites(
+    build: Callable[[bool, bool, bool], tuple[_GeminiRequestPart, AnyOfMergeBudget]],
+    send_integer_enums: bool,
+    pin_consts: bool,
+) -> _EnumRewrites:
+    def merged_if_it_fits(integer_enums: bool, pins: bool) -> tuple[_GeminiRequestPart, _EnumRewrites]:
+        copying, budget = build(integer_enums, pins, True)
+        if not budget.copied_enums or enums_fit(whole_part(copying)):
+            return copying, _EnumRewrites(integer_enums, pins, copies_enums=True)
+        return build(integer_enums, pins, False)[0], _EnumRewrites(integer_enums, pins, copies_enums=False)
+
+    return with_enums_that_fit(
+        merged_if_it_fits, send_integer_enums, pin_consts, lambda built: whole_request_parts(built[0])
+    )[1]
+
+
+def with_integer_enums_beside_whole_request_rewrites(
+    build: Callable[[bool, bool, bool], tuple[_GeminiRequestPart, AnyOfMergeBudget]],
+    send_integer_enums: bool,
+    pin_consts: bool,
+    budget_parts: Callable[[_GeminiRequestPart], Sequence[JsonValue]],
+) -> _GeminiRequestPart:
+    built_once: Final = lru_cache(maxsize=None)(build)
+    whole_request: Final = _whole_request_rewrites(built_once, send_integer_enums, pin_consts)
+    integer_enums: Final = whole_request.integer_enums or (
+        send_integer_enums
+        and all(
+            map(
+                integer_enums_fit,
+                budget_parts(built_once(True, whole_request.pins, whole_request.copies_enums)[0]),
+            )
+        )
+    )
+    return built_once(integer_enums, whole_request.pins, whole_request.copies_enums)[0]
 
 
 _KEYWORDS_OF_A_NON_STRING_NODE: Final = frozenset(
@@ -2540,6 +2725,7 @@ class VertexAITokenCounter(BaseTokenCounter):
             from litellm.llms.vertex_ai.count_tokens.context import (
                 VertexGeminiCountContextError,
                 count_context_error_response,
+                gemini_count_call_params,
                 gemini_count_contents,
                 malformed_messages_error,
                 provider_error_response,
@@ -2563,6 +2749,8 @@ class VertexAITokenCounter(BaseTokenCounter):
                 model=model_to_use,
                 allow_parameters_json_schema=False,
                 custom_llm_provider="vertex_ai",
+                chat_params=gemini_count_call_params(messages_format, chat_params, count_options, output_format),
+                extra_body=gemini_litellm_params.get("extra_body"),
             )
             if isinstance(count_context, VertexGeminiCountContextError):
                 return count_context_error_response(count_context, request_model, model_to_use)

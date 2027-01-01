@@ -92,6 +92,7 @@ from litellm.types.utils import LlmProviders
 from ..common_utils import (
     SpeechMetadataRejected,
     check_text_in_content,
+    gemini_enum_budget_view,
     gemini_fetches_url_itself,
     gemini_rejects_part_media_resolution,
     gemini_row_flag,
@@ -102,10 +103,12 @@ from ..common_utils import (
     gemini_video_metadata_from_openai,
     get_supports_response_schema,
     get_supports_system_message,
+    integer_enums_fit,
     normalize_youtube_url,
     raise_speech_metadata_rejected,
     with_forced_bare_root_unions_on_parameters,
     with_integer_enums_that_fit,
+    without_integer_enums_in_parameters,
     youtube_video_mime_type,
 )
 from .long_decode import with_default_output_budget
@@ -1715,7 +1718,7 @@ def _without_search_tools_next_to_functions(tools: Tools) -> Tools:
     return cast(Tools, list(kept))  # cast-ok: a subset of the caller's tools list
 
 
-def _caller_tool_config(extra_body: object) -> JsonValue | None:
+def caller_tool_config(extra_body: object) -> JsonValue | None:
     extra_body_fields: Final = as_str_mapping(extra_body)
     if extra_body_fields is None:
         return None
@@ -1737,24 +1740,41 @@ class _ToolFields:
     tool_config: ToolConfig | None
 
 
-def _settled_tool_fields(optional_params: Mapping[str, object]) -> _ToolFields:
+def _settled_tool_fields(
+    optional_params: Mapping[str, object], model: str, custom_llm_provider: str | None
+) -> _ToolFields:
     from .vertex_and_google_ai_studio_gemini import VertexGeminiConfig
 
+    extra_body: Final = optional_params.get("extra_body")
+    extra_body_tool_config: Final = caller_tool_config(extra_body)
     drops_search_next_to_functions: Final = optional_params.get(
         "includeServerSideToolInvocations"
-    ) is False or VertexGeminiConfig.caller_tool_config_keeps_the_old_search_drop(
-        _caller_tool_config(optional_params.get("extra_body"))
-    )
+    ) is False or VertexGeminiConfig.caller_tool_config_keeps_the_old_search_drop(extra_body_tool_config)
     tools: Final = cast(Tools | None, optional_params.get("tools"))  # cast-ok: map_openai_params built these tools
     tool_choice: Final = cast(ToolConfig | None, optional_params.get("tool_choice"))  # cast-ok: mapped params
     flags_server_side_tools: Final = (
         optional_params.get("include_server_side_tool_invocations") is True and not drops_search_next_to_functions
     )
+    kept_tools: Final = (
+        _without_search_tools_next_to_functions(tools)
+        if drops_search_next_to_functions and tools is not None
+        else tools
+    )
     return _ToolFields(
         tools=(
-            _without_search_tools_next_to_functions(tools)
-            if drops_search_next_to_functions and tools is not None
-            else tools
+            None
+            if kept_tools is None
+            else cast(  # cast-ok: the recount gives back the same tool list shape
+                Tools,
+                tools_fit_for_the_sent_request(
+                    cast(JsonValue, kept_tools),  # cast-ok: LiteLLM built these tools as JSON request data
+                    cast(JsonValue, tool_choice),  # cast-ok: the built tool config is JSON request data
+                    extra_body_tool_config,
+                    asks_for_json(optional_params) or caller_asks_for_json(extra_body),
+                    model,
+                    custom_llm_provider,
+                ),
+            )
         ),
         tool_config=(
             ToolConfig({**(tool_choice or ToolConfig()), "includeServerSideToolInvocations": True})
@@ -1764,8 +1784,10 @@ def _settled_tool_fields(optional_params: Mapping[str, object]) -> _ToolFields:
     )
 
 
-def _with_settled_tool_fields(optional_params: Mapping[str, object]) -> Mapping[str, object]:
-    fields: Final = _settled_tool_fields(optional_params)
+def _with_settled_tool_fields(
+    optional_params: Mapping[str, object], model: str, custom_llm_provider: str | None
+) -> Mapping[str, object]:
+    fields: Final = _settled_tool_fields(optional_params, model, custom_llm_provider)
     rest: Final = {k: v for k, v in optional_params.items() if k not in _TOOL_FIELD_KEYS}
     return {
         **rest,
@@ -1774,17 +1796,75 @@ def _with_settled_tool_fields(optional_params: Mapping[str, object]) -> Mapping[
     }
 
 
-def _tools_fit_for_caller_tool_config(
-    tools: Tools, tool_config: JsonValue | None, model: str, custom_llm_provider: str | None = None
-) -> Tools:
-    if tool_config is None:
-        return tools
-    json_tools: Final = cast(JsonValue, tools)  # cast-ok: LiteLLM built these tools as JSON request data
-    fitted: Final = with_integer_enums_that_fit(
-        partial(with_forced_bare_root_unions_on_parameters, json_tools, tool_config),
-        gemini_row_flag(model, "gemini_supports_integer_enums", custom_llm_provider=custom_llm_provider),
+def _picks_functions(tool_config: JsonValue) -> bool:
+    match tool_config:
+        case {"functionCallingConfig": dict() as calling} | {"function_calling_config": dict() as calling}:
+            return not _CALLER_PICKS_FUNCTIONS.isdisjoint(calling)
+        case _:
+            return False
+
+
+_RESPONSE_SCHEMA_KEYS: Final = frozenset(("response_schema", "response_json_schema"))
+_RESPONSE_MIME_TYPE_KEYS: Final = frozenset(("response_mime_type",))
+_RESPONSE_FORMAT_KEYS: Final = frozenset(("response_format",))
+
+
+def _response_format_asks_for_json(response_format: object) -> bool:
+    text: Final = as_str_mapping((as_str_mapping(response_format) or {}).get("text"))
+    mime_type: Final = None if text is None else text.get("mimeType", text.get("mime_type"))
+    return text is not None and (
+        text.get("schema") is not None
+        or (isinstance(mime_type, str) and mime_type.upper().replace("/", "_") == "APPLICATION_JSON")
     )
-    return cast(Tools, fitted)  # cast-ok: same shape back
+
+
+def asks_for_json(params: Mapping[str, object]) -> bool:
+    return any(
+        (value is not None and _get_equivalent_key(key, _RESPONSE_SCHEMA_KEYS) is not None)
+        or (value == "application/json" and _get_equivalent_key(key, _RESPONSE_MIME_TYPE_KEYS) is not None)
+        or (_get_equivalent_key(key, _RESPONSE_FORMAT_KEYS) is not None and _response_format_asks_for_json(value))
+        for key, value in params.items()
+    )
+
+
+def caller_asks_for_json(extra_body: object) -> bool:
+    caller_fields: Final = as_str_mapping(extra_body)
+    caller_generation_config: Final = (
+        None
+        if caller_fields is None
+        else as_str_mapping(caller_fields.get("generationConfig", caller_fields.get("generation_config")))
+    )
+    return caller_generation_config is not None and asks_for_json(caller_generation_config)
+
+
+def tools_fit_for_the_sent_request(
+    tools: JsonValue,
+    built_tool_config: JsonValue | None,
+    caller_tool_config: JsonValue | None,
+    json_output: bool,
+    model: str,
+    custom_llm_provider: str | None = None,
+) -> JsonValue:
+    caller_picks_functions: Final = _picks_functions(caller_tool_config)
+    if not caller_picks_functions and not json_output:
+        return tools
+    tool_config: Final = caller_tool_config if caller_picks_functions else built_tool_config
+    sends_integer_enums: Final = gemini_row_flag(
+        model, "gemini_supports_integer_enums", custom_llm_provider=custom_llm_provider
+    )
+    with_every_integer_enum: Final = with_forced_bare_root_unions_on_parameters(tools, tool_config, True)
+    budget_parts: Final = gemini_enum_budget_view(
+        tool_config, json_output, lambda: without_integer_enums_in_parameters(tools)
+    )
+    if sends_integer_enums and all(map(integer_enums_fit, budget_parts(with_every_integer_enum))):
+        return with_every_integer_enum
+    whole_request_tools: Final = tools if integer_enums_fit(tools) else without_integer_enums_in_parameters(tools)
+    if not caller_picks_functions:
+        return whole_request_tools
+    return with_integer_enums_that_fit(
+        partial(with_forced_bare_root_unions_on_parameters, whole_request_tools, caller_tool_config),
+        sends_integer_enums,
+    )
 
 
 def _has_google_maps_tool(tools: object) -> bool:
@@ -1889,7 +1969,7 @@ def transform_request_body(
             remove_keys.append(k)
 
     tool_settings: Final = cast(Mapping[str, object], optional_params)  # cast-ok: untyped shared signature
-    tool_fields: Final = _settled_tool_fields(tool_settings)
+    tool_fields: Final = _settled_tool_fields(tool_settings, model, custom_llm_provider)
     optional_params = {k: v for k, v in optional_params.items() if k not in remove_keys and k not in _TOOL_FIELD_KEYS}
 
     try:
@@ -1918,9 +1998,6 @@ def transform_request_body(
                 param="top_k",
                 drop_params=drops_unsupported_params(request_params.get("drop_params")),
             )
-        caller_tool_config: Final = _caller_tool_config(
-            cast(Mapping[str, object], optional_params).get("extra_body")  # cast-ok: untyped shared signature
-        )
         config_keys: Final = set(config_fields) - {"top_k"} if drops_top_k else set(config_fields)
         filtered_params = {k: v for k, v in optional_params.items() if _get_equivalent_key(k, config_keys)}
 
@@ -1943,9 +2020,7 @@ def transform_request_body(
             if system_instructions is not None:
                 data["system_instruction"] = system_instructions
             if tool_fields.tools is not None:
-                data["tools"] = _tools_fit_for_caller_tool_config(
-                    tool_fields.tools, caller_tool_config, model, custom_llm_provider
-                )
+                data["tools"] = tool_fields.tools
             if tool_fields.tool_config is not None:
                 data["toolConfig"] = tool_fields.tool_config
         if safety_settings is not None:
@@ -2019,7 +2094,7 @@ def sync_transform_request_body(
         cached_content,
     ) = context_caching_endpoints.check_and_create_cache(
         messages=messages,
-        optional_params=dict(_with_settled_tool_fields(tool_settings)),
+        optional_params=dict(_with_settled_tool_fields(tool_settings, model, custom_llm_provider)),
         api_key=gemini_api_key or "dummy",
         api_base=api_base,
         model=model,
@@ -2168,7 +2243,7 @@ async def async_transform_request_body(
         cached_content,
     ) = await context_caching_endpoints.async_check_and_create_cache(
         messages=messages,
-        optional_params=dict(_with_settled_tool_fields(tool_settings)),
+        optional_params=dict(_with_settled_tool_fields(tool_settings, model, custom_llm_provider)),
         api_key=gemini_api_key or "dummy",
         api_base=api_base,
         model=model,

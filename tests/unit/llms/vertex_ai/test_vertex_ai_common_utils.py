@@ -22,6 +22,7 @@ from litellm.constants import DEFAULT_MAX_RECURSE_DEPTH
 from litellm.llms.custom_httpx.http_handler import AsyncHTTPHandler
 from litellm.llms.gemini.count_tokens import handler as gemini_count_tokens_handler
 from litellm.llms.vertex_ai.common_utils import (
+    GEMINI_MAX_ENUM_BYTES,
     MAX_ANYOF_MERGE_GROWTH_BYTES,
     GeminiRowFlag,
     VertexAITokenCounter,
@@ -30,6 +31,7 @@ from litellm.llms.vertex_ai.common_utils import (
     build_vertex_schema,
     convert_anyof_null_to_nullable,
     convert_vertex_datetime_to_openai_datetime,
+    gemini_enum_budget_parts,
     gemini_row_flag,
     get_vertex_location_from_url,
     get_vertex_project_id_from_url,
@@ -3628,6 +3630,81 @@ def test_forced_bare_root_unions_skip_anyof_merges_whose_enum_copies_pass_the_re
     assert "parameters" in converted[1]["function_declarations"][0]
 
 
+_LOOKUP_DECLARATION: Final[JsonValue] = {
+    "name": "lookup",
+    "parameters": {"type": "object", "properties": {"zone": {"type": "integer", "enum": ["1", "2"]}}},
+}
+_WEATHER_DECLARATION: Final[JsonValue] = {
+    "name": "weather",
+    "parametersJsonSchema": {
+        "type": "object",
+        "properties": {"station": {"enum": [f"station-{n:04d}" for n in range(GEMINI_MAX_ENUM_BYTES // 12 + 1)]}},
+    },
+}
+
+
+@pytest.mark.parametrize(
+    ("tool_config", "asks_for_json", "constrained_names"),
+    [
+        (None, False, ()),
+        (None, True, ("lookup", "weather")),
+        ({"functionCallingConfig": {"mode": "AUTO"}}, False, ()),
+        ({"functionCallingConfig": {"mode": "AUTO"}}, True, ("lookup", "weather")),
+        ({"function_calling_config": {"mode": "validated"}}, False, ()),
+        ({"functionCallingConfig": {"mode": "VALIDATED"}}, True, ("lookup", "weather")),
+        ({"functionCallingConfig": {"mode": "NONE"}}, True, ("lookup", "weather")),
+        ({"functionCallingConfig": {"mode": "none"}}, False, ("lookup", "weather")),
+        ({"functionCallingConfig": {"mode": "ANY"}}, False, ("lookup", "weather")),
+        ({"functionCallingConfig": {"mode": "ANY", "allowedFunctionNames": []}}, False, ("lookup", "weather")),
+        ({"function_calling_config": {"mode": "any", "allowed_function_names": ["weather"]}}, False, ("weather",)),
+        ({"functionCallingConfig": {"mode": "ANY", "allowedFunctionNames": ["lookup"]}}, True, ("lookup",)),
+        ({"functionCallingConfig": {"streamFunctionCallArguments": True}}, False, ()),
+        ({"retrievalConfig": {"languageCode": "en"}}, True, ("lookup", "weather")),
+        ({"functionCallingConfig": {"mode": 2}}, False, ("lookup", "weather")),
+        ({"functionCallingConfig": {"mode": "MODE_UNSPECIFIED"}}, False, ("lookup", "weather")),
+    ],
+    ids=[
+        "no-config",
+        "no-config-with-response-schema",
+        "auto",
+        "auto-with-response-schema",
+        "validated",
+        "validated-with-response-schema",
+        "none-with-response-schema",
+        "none",
+        "any",
+        "any-with-empty-allowed-names",
+        "any-allowing-one",
+        "any-allowing-one-with-response-schema",
+        "no-mode",
+        "no-calling-config-with-response-schema",
+        "numeric-mode",
+        "unknown-mode",
+    ],
+)
+def test_gemini_enum_budget_counts_the_compiled_declarations_whole_and_only_added_enums_on_the_rest(
+    tool_config: JsonValue, asks_for_json: bool, constrained_names: tuple[str, ...]
+) -> None:
+    tools: Final[JsonValue] = [
+        {"function_declarations": [_LOOKUP_DECLARATION]},
+        {"googleSearch": {}},
+        {"functionDeclarations": [_WEATHER_DECLARATION]},
+    ]
+    bare_lookup: Final[JsonValue] = {
+        "name": "lookup",
+        "parameters": {"type": "object", "properties": {"zone": {"type": "integer"}}},
+    }
+    bare_tools: Final[JsonValue] = [
+        {"function_declarations": [bare_lookup]},
+        {"googleSearch": {}},
+        {"functionDeclarations": [_WEATHER_DECLARATION]},
+    ]
+
+    budget_parts: Final = gemini_enum_budget_parts(tools, tool_config, asks_for_json, lambda: bare_tools)
+
+    assert all(map(enums_fit, budget_parts)) is ("weather" not in constrained_names)
+
+
 def test_map_function_types_each_const_it_sends_unpinned_by_its_value():
     from litellm.llms.vertex_ai.gemini.vertex_and_google_ai_studio_gemini import VertexGeminiConfig
 
@@ -4318,9 +4395,7 @@ def test_build_vertex_schema_sends_a_union_written_with_no_branches_as_written()
 def test_gemini_tool_mapping_keeps_a_true_property_nested_in_an_anyof_branch() -> None:
     parameters: Final = {
         "type": "object",
-        "properties": {
-            "source": {"anyOf": [{"type": "string"}, {"type": "object", "properties": {"evidence": True}}]}
-        },
+        "properties": {"source": {"anyOf": [{"type": "string"}, {"type": "object", "properties": {"evidence": True}}]}},
     }
     tools: Final = [{"type": "function", "function": {"name": "browse", "parameters": parameters}}]
 

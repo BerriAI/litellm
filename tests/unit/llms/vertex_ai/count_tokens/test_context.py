@@ -18,6 +18,7 @@ from litellm.llms.anthropic.messages.context_management.inference_view import (
 from litellm.llms.vertex_ai.count_tokens.context import (
     VertexGeminiCountContext,
     VertexGeminiCountContextError,
+    gemini_count_call_params,
     gemini_count_contents,
     unconvertible_messages_error,
     vertex_gemini_count_context,
@@ -76,7 +77,8 @@ def test_function_tool_shapes_map_to_vertex_declarations(tool: JsonValue) -> Non
 
 def test_long_anthropic_tool_name_is_truncated_for_vertex() -> None:
     name: Final = "mcp__docs__" + "a" * 70
-    context: Final = vertex_gemini_count_context(model="gemini-2.5-flash", 
+    context: Final = vertex_gemini_count_context(
+        model="gemini-2.5-flash",
         system=None,
         tools=[{"name": name, "description": "Look up a value", "input_schema": _SCHEMA}],
     )
@@ -98,7 +100,8 @@ def test_long_anthropic_tool_name_is_truncated_for_vertex() -> None:
 
 def test_64_character_anthropic_tool_name_is_unchanged_for_vertex() -> None:
     name: Final = "mcp__docs__" + "a" * 53
-    context: Final = vertex_gemini_count_context(model="gemini-2.5-flash", 
+    context: Final = vertex_gemini_count_context(
+        model="gemini-2.5-flash",
         system=None,
         tools=[{"name": name, "input_schema": _SCHEMA}],
     )
@@ -109,7 +112,8 @@ def test_64_character_anthropic_tool_name_is_unchanged_for_vertex() -> None:
 
 def test_long_openai_chat_tool_name_is_unchanged_for_vertex() -> None:
     name: Final = "mcp__docs__" + "a" * 70
-    context: Final = vertex_gemini_count_context(model="gemini-2.5-flash", 
+    context: Final = vertex_gemini_count_context(
+        model="gemini-2.5-flash",
         system=None,
         tools=[{"type": "function", "function": {"name": name, "parameters": _SCHEMA}}],
     )
@@ -119,7 +123,8 @@ def test_long_openai_chat_tool_name_is_unchanged_for_vertex() -> None:
 
 
 def test_unknown_tools_are_omitted() -> None:
-    context: Final = vertex_gemini_count_context(model="gemini-2.5-flash", 
+    context: Final = vertex_gemini_count_context(
+        model="gemini-2.5-flash",
         system=None,
         tools=[{"type": "web_search_preview"}, {"type": "computer_use"}],
     )
@@ -129,7 +134,8 @@ def test_unknown_tools_are_omitted() -> None:
 
 
 def test_text_block_system_instruction_keeps_one_part_per_block() -> None:
-    context: Final = vertex_gemini_count_context(model="gemini-2.5-flash", 
+    context: Final = vertex_gemini_count_context(
+        model="gemini-2.5-flash",
         system=[{"type": "text", "text": "First instruction."}, {"type": "text", "text": "Second instruction."}],
         tools=None,
     )
@@ -139,14 +145,17 @@ def test_text_block_system_instruction_keeps_one_part_per_block() -> None:
 
 
 def test_string_system_instruction_maps_to_one_part() -> None:
-    context: Final = vertex_gemini_count_context(model="gemini-2.5-flash", system="Follow this instruction.", tools=None)
+    context: Final = vertex_gemini_count_context(
+        model="gemini-2.5-flash", system="Follow this instruction.", tools=None
+    )
 
     assert isinstance(context, VertexGeminiCountContext)
     assert context.system_instruction == {"parts": ({"text": "Follow this instruction."},)}
 
 
 def test_non_text_system_block_returns_an_error_value() -> None:
-    context: Final = vertex_gemini_count_context(model="gemini-2.5-flash", 
+    context: Final = vertex_gemini_count_context(
+        model="gemini-2.5-flash",
         system=[{"type": "image", "source": {"type": "base64", "data": "AAAA"}}],
         tools=None,
     )
@@ -188,9 +197,138 @@ def test_anthropic_tools_count_the_same_declarations_inference_sends(tool: dict[
     ]
 
 
-@pytest.mark.parametrize("model", ("gemini-3.8-flash", "gemini-2.5-flash"))
+_ANSWER_FORMAT: Final[JsonValue] = {"type": "json_schema", "schema": {"type": "object", "properties": {}}}
+_REGION_PAST_THE_BUDGET: Final[JsonValue] = {
+    "type": "string",
+    "enum": [f"region_{n:03d}".ljust(32, "x") for n in range(70)],
+}
+
+
+def _nested_schema(depth: int) -> JsonValue:
+    return {"type": "object"} if depth == 0 else {"type": "object", "properties": {"inner": _nested_schema(depth - 1)}}
+
+
+_DEEP_SCHEMA: Final = _nested_schema(400)
+
+
+@pytest.mark.parametrize(
+    ("extra_body", "budget_counts_the_tool"),
+    (
+        (None, False),
+        ({"toolConfig": {"functionCallingConfig": {"mode": "AUTO"}}}, False),
+        ({"toolConfig": {"functionCallingConfig": {"mode": "ANY"}}}, True),
+        ({"generationConfig": {"responseMimeType": "application/json"}}, True),
+        ({"generation_config": {"response_schema": {"type": "object"}}}, True),
+        ({"generationConfig": {"responseFormat": {"text": {"mimeType": "APPLICATION_JSON"}}}}, True),
+    ),
+    ids=(
+        "no-extra-body",
+        "extra-body-auto",
+        "extra-body-forces-a-call",
+        "extra-body-json-mime",
+        "extra-body-schema",
+        "extra-body-gemini-json-response-format",
+    ),
+)
+def test_a_count_counts_the_integer_enums_its_extra_body_call_sends(
+    extra_body: JsonValue, budget_counts_the_tool: bool
+) -> None:
+    ids: Final = range(1, 3)
+    tool: Final = {
+        "type": "function",
+        "function": {
+            "name": "open_record",
+            "parameters": {
+                "type": "object",
+                "properties": {"record_id": {"type": "integer", "enum": list(ids)}, "region": _REGION_PAST_THE_BUDGET},
+                "required": ["record_id"],
+            },
+        },
+    }
+
+    context: Final = vertex_gemini_count_context(
+        model="gemini-3.8-flash", system=None, tools=[tool], extra_body=extra_body
+    )
+
+    assert isinstance(context, VertexGeminiCountContext)
+    assert context.tools is not None
+    assert context.tools[0]["functionDeclarations"][0]["parameters"]["properties"]["record_id"] == (
+        {"type": "integer"}
+        if budget_counts_the_tool
+        else {"type": "integer", "enum": [str(record_id) for record_id in ids]}
+    )
+
+
+@pytest.mark.parametrize(
+    ("count_options", "output_format", "budget_counts_the_tool"),
+    (
+        ({}, None, False),
+        ({"tool_choice": {"type": "auto"}}, None, False),
+        ({"tool_choice": {"type": "any"}}, None, True),
+        ({"tool_choice": {"type": "tool", "name": "open_record"}}, None, True),
+        ({}, _ANSWER_FORMAT, True),
+        ({"output_config": {"format": _ANSWER_FORMAT}}, None, True),
+        ({"tool_choice": {"type": "bogus"}}, None, False),
+        ({"tool_choice": {"type": "tool", "name": 7}}, None, False),
+        ({}, {"type": "json_schema", "schema": _DEEP_SCHEMA}, True),
+    ),
+    ids=(
+        "no-tool-choice",
+        "auto",
+        "any",
+        "named-tool",
+        "output-format",
+        "output-config-format",
+        "malformed-tool-choice",
+        "malformed-tool-name",
+        "deeply-nested-output-format",
+    ),
+)
+def test_an_anthropic_count_counts_the_integer_enums_its_messages_call_sends(
+    count_options: dict[str, JsonValue], output_format: JsonValue, budget_counts_the_tool: bool
+) -> None:
+    ids: Final = range(1, 3)
+    tool: Final = {
+        "name": "open_record",
+        "input_schema": {
+            "type": "object",
+            "properties": {"record_id": {"type": "integer", "enum": list(ids)}, "region": _REGION_PAST_THE_BUDGET},
+            "required": ["record_id"],
+        },
+    }
+
+    context: Final = vertex_gemini_count_context(
+        model="gemini-3.8-flash",
+        system=None,
+        tools=[tool],
+        chat_params=gemini_count_call_params("anthropic", {}, count_options, output_format),
+    )
+
+    assert isinstance(context, VertexGeminiCountContext)
+    assert context.tools is not None
+    assert context.tools[0]["functionDeclarations"][0]["parameters"]["properties"]["record_id"] == (
+        {"type": "integer"}
+        if budget_counts_the_tool
+        else {"type": "integer", "enum": [str(record_id) for record_id in ids]}
+    )
+
+
+@pytest.mark.parametrize(
+    "chat_params",
+    (
+        {},
+        {"tool_choice": "required"},
+        {"tool_choice": {"type": "function", "function": {"name": "open_record"}}},
+        {"response_format": {"type": "json_schema", "json_schema": {"name": "a", "schema": {"type": "object"}}}},
+        {"response_format": {"type": "json_object"}},
+    ),
+    ids=("no-tool-choice", "required", "named", "json-schema-response", "json-object-response"),
+)
+@pytest.mark.parametrize(("model", "sends_integer_enums"), (("gemini-3.8-flash", True), ("gemini-2.5-flash", False)))
 @pytest.mark.parametrize("ids", (range(3), range(10**12, 10**12 + 200)), ids=("small-enum", "past-enum-budget"))
-def test_count_context_counts_the_integer_enums_inference_sends(model: str, ids: range) -> None:
+def test_count_context_counts_the_integer_enums_inference_sends(
+    model: str, sends_integer_enums: bool, ids: range, chat_params: dict[str, JsonValue]
+) -> None:
     tool: Final = {
         "type": "function",
         "function": {
@@ -203,16 +341,22 @@ def test_count_context_counts_the_integer_enums_inference_sends(model: str, ids:
         },
     }
     inference_params: Final = VertexGeminiConfig().map_openai_params(
-        non_default_params={"tools": [tool]}, optional_params={}, model=model, drop_params=False
+        non_default_params={"tools": [tool], **chat_params}, optional_params={}, model=model, drop_params=False
     )
 
-    context: Final = vertex_gemini_count_context(model=model, system=None, tools=[tool])
+    context: Final = vertex_gemini_count_context(model=model, system=None, tools=[tool], chat_params=chat_params)
 
     assert isinstance(context, VertexGeminiCountContext)
     assert context.tools is not None
     assert [tool_value["functionDeclarations"] for tool_value in context.tools] == [
         inference_tool["function_declarations"] for inference_tool in inference_params["tools"]
     ]
+    past_the_budget: Final = len(ids) > 3
+    assert context.tools[0]["functionDeclarations"][0]["parameters"]["properties"]["record_id"] == (
+        {"type": "integer", "enum": [str(record_id) for record_id in ids]}
+        if sends_integer_enums and not past_the_budget
+        else {"type": "integer"}
+    )
 
 
 @pytest.mark.parametrize(
