@@ -1951,8 +1951,8 @@ def _last_provider_specific_fields(choices: Iterable[object]) -> Mapping[str, ob
     return carried[-1] if carried else None
 
 
-def _delta_reasoning_items(delta: object) -> Sequence[object]:
-    items: Final = _field_of(delta, "reasoning_items")
+def _delta_reasoning_items(delta: object, field: str = "reasoning_items") -> Sequence[object]:
+    items: Final = _field_of(delta, field)
     return cast(Sequence[object], items) if isinstance(items, list) else ()  # cast-ok: items forwarded verbatim
 
 
@@ -1963,8 +1963,8 @@ def _chunk_first_delta(chunk: object) -> object:
     return _field_of(cast(Sequence[object], choices)[0], "delta")  # cast-ok: untyped chunk
 
 
-def _chunk_reasoning_items(chunk: object) -> Sequence[object]:
-    return _delta_reasoning_items(_chunk_first_delta(chunk))
+def _chunk_reasoning_items(chunk: object, field: str = "reasoning_items") -> Sequence[object]:
+    return _delta_reasoning_items(_chunk_first_delta(chunk), field)
 
 
 def _chunk_refusal(chunk: object) -> str:
@@ -2010,6 +2010,7 @@ _NON_TEXT_DELTA_FIELDS: Final = (
     "function_call",
     "reasoning_content",
     "reasoning_items",
+    "reasoning_details",
     "thinking_blocks",
     "annotations",
     "audio",
@@ -2238,6 +2239,10 @@ def _assembled_message_fields(processor: ChunkProcessor, chunks: Sequence) -> It
     )
     citation_fields: Final = {"citations": _joined_streamed_citations(streamed_citations)} if streamed_citations else {}
     provider_annotation_fields: Final = {"annotations": list(provider_annotations)} if provider_annotations else {}
+    reasoning_details: Final = tuple(
+        chain.from_iterable(_chunk_reasoning_items(chunk, "reasoning_details") for chunk in typed_chunks)
+    )
+    reasoning_detail_fields: Final = {"reasoning_details": list(reasoning_details)} if reasoning_details else {}
     combined_provider_fields: Final = {
         key: value
         for fields in (
@@ -2247,6 +2252,7 @@ def _assembled_message_fields(processor: ChunkProcessor, chunks: Sequence) -> It
             _joined_gemini_replay_fields(
                 provider_field_dicts  # pyright: ignore[reportUnknownArgumentType]  # chunks is an untyped Sequence
             ),
+            reasoning_detail_fields,
         )
         for key, value in fields.items()
         if key != "citation"
