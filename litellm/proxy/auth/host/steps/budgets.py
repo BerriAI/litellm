@@ -17,7 +17,7 @@ After the move:
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Mapping, Sequence
+from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from typing import TYPE_CHECKING, Final
@@ -41,6 +41,7 @@ from litellm.proxy.auth.auth_checks import (
 )
 from litellm.proxy.auth.host.facts import with_owner
 from litellm.proxy.auth.route_checks import RouteChecks
+from litellm.proxy.auth.team_grants import team_model_aliases
 from litellm.proxy.auth.user_api_key_auth import (
     budget_served_model,
     check_key_model_budget_with_fallback,
@@ -49,6 +50,8 @@ from litellm.proxy.auth.user_api_key_auth import (
     fetch_global_spend_with_event_coordination,
     get_model_from_request_context,
     get_model_names_for_budget_checks,
+    user_budget_model_names,
+    user_budget_served_model,
 )
 from litellm.proxy.common_utils.user_api_key_cache import UserApiKeyCache
 from litellm.proxy.db.db_lookup_gate import bounded_db_lookup
@@ -62,6 +65,7 @@ from litellm.types.proxy.auth.user_api_key_auth import UserAPIKeyAuth
 _MODEL_MAX_BUDGET: Final[TypeAdapter[Mapping[str, object] | None]] = TypeAdapter(Mapping[str, object] | None)
 
 if TYPE_CHECKING:
+    from litellm.proxy._types import LiteLLM_TeamTable
     from litellm.proxy.hooks.model_max_budget_limiter import PROXY_VirtualKeyModelMaxBudgetLimiter
     from litellm.proxy.utils import PrismaClient, ProxyLogging
     from litellm.router import Router
@@ -205,27 +209,57 @@ class BudgetChecks:
                     llm_model_list=self.llm_model_list,
                     llm_router=self.llm_router,
                 )
-            await self._user_model(token, self._request_models(token))
+            await self._user_model(token)
             return
-        await self._user_model(token, models)
+        await self._user_model(token)
 
-    async def jwt_user_model(self, user: LiteLLM_UserTable, user_id: str, team_id: str | None) -> None:
-        """The per-model budget of the user a JWT acts as, under the same zero-cost model skip as the key path."""
-        model: Final = self._requested_model(team_id)
-        if self._skips_budget_checks_for(model):
+    async def jwt_user_model(
+        self,
+        user: LiteLLM_UserTable,
+        user_id: str,
+        team_id: str | None,
+        team_row: Callable[[str], Awaitable[LiteLLM_TeamTable | None]],
+    ) -> None:
+        """The per-model budget of the user a JWT acts as, on the model it names and the one its team's and the
+        proxy's aliases serve it with, under the same zero-cost model skip on the served model as the key path."""
+        user_model_max_budget: Final = _MODEL_MAX_BUDGET.validate_python(attribute_or_none(user, "model_max_budget"))
+        if not user_model_max_budget:
+            return
+        requested: Final = self._requested_model(team_id)
+        served: Final = await user_budget_served_model(
+            requested, self.request_data, self.request, self.llm_router, await _jwt_caller(team_id, team_row)
+        )
+        if self._skips_budget_checks_for(served):
             return
         await enforce_user_model_budget(
             user_id=user_id,
-            user_model_max_budget=_MODEL_MAX_BUDGET.validate_python(attribute_or_none(user, "model_max_budget")),
+            user_model_max_budget=user_model_max_budget,
             team_id=team_id,
             model_max_budget_limiter=self.model_max_budget_limiter,
-            models=get_model_names_for_budget_checks(model=model),
+            models=user_budget_model_names(requested, served),
         )
 
-    async def _user_model(self, token: UserAPIKeyAuth, models: Sequence[str]) -> None:
-        await check_user_model_budget(
-            valid_token=token, model_max_budget_limiter=self.model_max_budget_limiter, models=models
+    async def _user_model(self, token: UserAPIKeyAuth) -> None:
+        """The key owner's per-model budget on the model the request names and the one the key's and its team's
+        aliases serve it with."""
+        if token.user_id is None or not token.user_model_max_budget:
+            return
+        requested: Final = self._requested_model(token.team_id)
+        served: Final = await user_budget_served_model(
+            requested, self.request_data, self.request, self.llm_router, token
         )
+        await check_user_model_budget(
+            valid_token=token,
+            model_max_budget_limiter=self.model_max_budget_limiter,
+            models=user_budget_model_names(requested, served),
+        )
+
+
+async def _jwt_caller(
+    team_id: str | None, team_row: Callable[[str], Awaitable[LiteLLM_TeamTable | None]]
+) -> UserAPIKeyAuth:
+    aliases: Final = team_model_aliases(None if team_id is None else await team_row(team_id))
+    return UserAPIKeyAuth(team_id=team_id, team_model_aliases=None if aliases is None else dict(aliases))
 
 
 async def proxy_budget_alert(

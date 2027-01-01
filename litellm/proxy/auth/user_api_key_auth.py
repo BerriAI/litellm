@@ -429,13 +429,9 @@ async def budget_served_model(
         return model
     if get_request_route_template(request) == _PERSISTENT_CHAT_TURN_ROUTE:
         return await _persistent_chat_budget_model(request_data, llm_router, valid_token)
-    if not isinstance(model, str):
+    if not isinstance(model, str) or not _serves_body_model(model, request_data, request):
         return model
-    if get_request_route_template(request) not in _SERVED_MODEL_BUDGET_WAIVER_ROUTES:
-        return model
-    if request.scope.get(MODEL_GROUP_ALIAS_RESOLVED_SCOPE_KEY) is not True or request_data.get("model") != model:
-        return model
-    if "model" in safe_get_request_query_params(request=request) or _inference_model_overridden():
+    if request.scope.get(MODEL_GROUP_ALIAS_RESOLVED_SCOPE_KEY) is not True:
         return model
     if not (
         key_model_aliases_for_auth_check(valid_token)
@@ -443,13 +439,61 @@ async def budget_served_model(
         or model in litellm.model_alias_map
     ):
         return model
+    return await _served_through_caller_aliases(model, llm_router, valid_token)
+
+
+async def user_budget_served_model(
+    model: str | Sequence[str] | None,
+    request_data: Mapping[str, object],
+    request: Request | None,
+    llm_router: litellm.Router | None,
+    caller: UserAPIKeyAuth,
+) -> str | Sequence[str] | None:
+    """The model a chat, completions, responses, messages or persistent chat request is served with through the
+    caller's team, key, global and router aliases. Unlike `budget_served_model` it also resolves a body that auth
+    never rewrote through the router aliases, as a JWT's and default custom auth's are."""
+    if request is None or llm_router is None:
+        return model
+    if get_request_route_template(request) == _PERSISTENT_CHAT_TURN_ROUTE:
+        return await _persistent_chat_budget_model(request_data, llm_router, caller)
+    if not isinstance(model, str) or not _serves_body_model(model, request_data, request):
+        return model
+    rewritten_by_auth: Final = request.scope.get(MODEL_GROUP_ALIAS_RESOLVED_SCOPE_KEY) is True
+    return await _served_through_caller_aliases(
+        model, llm_router, caller, apply_router_alias_first=not rewritten_by_auth
+    )
+
+
+def user_budget_model_names(
+    requested: str | Sequence[str] | None, served: str | Sequence[str] | None
+) -> tuple[str, ...]:
+    return tuple(
+        dict.fromkeys(
+            (*get_model_names_for_budget_checks(model=requested), *get_model_names_for_budget_checks(model=served))
+        )
+    )
+
+
+def _serves_body_model(model: str, request_data: Mapping[str, object], request: Request) -> bool:
+    return (
+        get_request_route_template(request) in _SERVED_MODEL_BUDGET_WAIVER_ROUTES
+        and request_data.get("model") == model
+        and "model" not in safe_get_request_query_params(request=request)
+        and not _inference_model_overridden()
+    )
+
+
+async def _served_through_caller_aliases(
+    model: str, llm_router: litellm.Router, caller: UserAPIKeyAuth, *, apply_router_alias_first: bool = False
+) -> str:
     from litellm.proxy.proxy_server import prisma_client, proxy_config, proxy_logging_obj
 
     settings: Final = await proxy_config.get_hierarchical_router_settings(
-        user_api_key_dict=valid_token, prisma_client=prisma_client, proxy_logging_obj=proxy_logging_obj
+        user_api_key_dict=caller, prisma_client=prisma_client, proxy_logging_obj=proxy_logging_obj
     )
     group_alias: Final[object] = settings.get("model_group_alias") if isinstance(settings, Mapping) else None
-    return request_served_model(model, valid_token, group_alias, llm_router)
+    staged: Final = (resolve_model_group_alias(group_alias, model) or model) if apply_router_alias_first else model
+    return request_served_model(staged, caller, group_alias, llm_router)
 
 
 @dataclass(frozen=True, slots=True)
@@ -836,13 +880,13 @@ async def _can_personal_key_owner_call_model(
 
 
 def get_model_names_for_budget_checks(
-    model: str | list[str] | None,
+    model: str | Sequence[str] | None,
 ) -> list[str]:
     if model is None:
         return []
     if isinstance(model, str):
         return [model]
-    return model
+    return list(model)
 
 
 async def normalize_model_for_auth(
@@ -4706,7 +4750,7 @@ async def _run_post_custom_auth_checks(
         route=route, http_method=RouteChecks.get_request_method(request)
     ) or (
         is_model_cost_zero(
-            model=await budget_served_model(current_model, request_data, request, llm_router, valid_token),
+            model=await user_budget_served_model(current_model, request_data, request, llm_router, valid_token),
             llm_router=llm_router,
         )
         if current_model is not None and llm_router is not None
@@ -4762,10 +4806,13 @@ async def _run_post_custom_auth_checks(
     )
     valid_token.user_model_max_budget = user_budget  # rebind-ok: the spend hook reads it off this token
     if not skip_budget_checks and current_models:
+        user_served: Final = await user_budget_served_model(
+            current_model, request_data, request, llm_router, valid_token
+        )
         await check_user_model_budget(
             valid_token=valid_token,
             model_max_budget_limiter=model_max_budget_limiter,
-            models=current_models,
+            models=user_budget_model_names(current_model, user_served),
         )
 
     # 4. Check end-user model_max_budget
