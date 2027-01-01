@@ -16,6 +16,13 @@ from tests.unit.proxy.management.roles.role_switch import switch_roles
 
 NAMES_OTHERS: Final = {"allow_litellm_changed_by_header": True}
 BEFORE: Final = MCPToolset(toolset_id="set", toolset_name="search", description="old", updated_by="first")
+BEFORE_RECORDED: Final = {
+    "toolset_id": "set",
+    "toolset_name": "search",
+    "description": "old",
+    "tools": [],
+    "updated_by": "first",
+}
 AFTER: Final = MCPToolset(
     toolset_id="set",
     toolset_name="search",
@@ -59,7 +66,7 @@ async def test_a_toolset_change_writes_what_was_there_and_what_is_there_now(
     assert (row.action, row.table_name.value, row.object_id) == (action, "LiteLLM_MCPToolsetTable", "set")
     assert (row.before_value is None, row.updated_values is None) == (before is None, after is None)
     if before is not None:
-        assert json.loads(row.before_value) == before.model_dump(mode="json", exclude_none=True)
+        assert json.loads(row.before_value) == BEFORE_RECORDED
     if after is not None:
         assert json.loads(row.updated_values).get("changed_fields") == changed
 
