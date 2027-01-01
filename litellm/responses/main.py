@@ -64,6 +64,11 @@ from litellm.litellm_core_utils.get_llm_provider_logic import (
     declared_authenticating_provider,
     get_provider_affinity_header,
 )
+from litellm.litellm_core_utils.guardrail_token_map import (
+    UNRESTORABLE_TOKEN_MAP,
+    RefusedTokenMap,
+    token_maps_of,
+)
 from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLoggingObj
 from litellm.litellm_core_utils.litellm_logging import StandardLoggingPayloadSetup
 from litellm.litellm_core_utils.per_call_pricing import per_call_model_info, request_set_prices
@@ -145,6 +150,10 @@ else:
 from litellm.litellm_core_utils.get_litellm_params import get_litellm_params
 from litellm.litellm_core_utils.get_llm_provider_logic import is_openai_compatible_endpoint
 from litellm.llms.openai.data_residency import infer_openai_data_residency
+from litellm.llms.openai.responses.guardrail_translation.token_map import (
+    rejects_responses_token_map,
+    requests_json_text,
+)
 from litellm.llms.openai.responses.transformation import OpenAIResponsesAPIConfig
 from litellm.types.litellm_params import (
     PROMPT_TEMPLATE_APPLIED,
@@ -1596,6 +1605,29 @@ def _resolve_prompt_swapped_provider(
     )
 
 
+def _remember_responses_format(
+    logging_obj: LiteLLMLoggingObj, params: Mapping[str, object], extra_body: Mapping[str, object] | None
+) -> None:
+    state: Final = token_maps_of(logging_obj)
+    if litellm.cache is not None or state.restores_native_reply(CallTypes.aresponses.value):
+        state.native_json_reply = requests_json_text({**params, "extra_body": extra_body})
+
+
+def _check_token_map_delivery(
+    logging_obj: object,
+    request_kwargs: Mapping[str, object],
+    *,
+    tools: object,
+    extra_body: Mapping[str, object] | None,
+    background: bool | None,
+) -> None:
+    if not token_maps_of(logging_obj).restores_native_reply(CallTypes.aresponses.value):
+        return
+    effective: Final = {**request_kwargs, "tools": tools, **(extra_body or {})}
+    if background or rejects_responses_token_map(effective):
+        raise RefusedTokenMap(message=UNRESTORABLE_TOKEN_MAP, should_wrap_with_default_message=False)
+
+
 def _record_model_for_the_responses_agentic_loop(
     logging_obj: LiteLLMLoggingObj, model: str, request_kwargs: Mapping[str, object]
 ) -> None:
@@ -2081,6 +2113,9 @@ def responses(
                 use_chat_completions_api=use_chat_completions_api,
             )
         )
+        _check_token_map_delivery(
+            litellm_logging_obj, request_kwargs, tools=tools, extra_body=extra_body, background=background
+        )
         _record_model_for_the_responses_agentic_loop(litellm_logging_obj, model, request_kwargs)
 
         from litellm.litellm_core_utils.core_helpers import attribute_or_none
@@ -2320,6 +2355,7 @@ def responses(
             return _file_search_dispatch
 
         if _bridges_to_chat_completions(responses_api_provider_config, use_chat_completions_api):
+            _remember_responses_format(litellm_logging_obj, checked_optional_params, checked_extra_body)
             chat_kwargs: Final = _chat_completions_bridge_kwargs(
                 kwargs,
                 responses_api_provider_config,
@@ -2347,16 +2383,19 @@ def responses(
 
         # Get optional parameters for the responses API
         request_drop_params: Final = kwargs.get("drop_params")
-        responses_api_request_params: Final[dict] = ResponsesAPIRequestUtils.get_optional_params_responses_api(
-            model=model,
-            responses_api_provider_config=responses_api_provider_config,
-            response_api_optional_params=response_api_optional_params,
-            allowed_openai_params=allowed_openai_params,
-            drop_params=normalize_drop_params(request_drop_params),
-            declared_reasoning_efforts=deployment_reasoning_effort_levels(deployment_model_info) or (),
-            base_model=_deployment_base_model(request_kwargs, deployment_model_info),
+        responses_api_request_params: Final[dict[str, object]] = (
+            ResponsesAPIRequestUtils.get_optional_params_responses_api(
+                model=model,
+                responses_api_provider_config=responses_api_provider_config,
+                response_api_optional_params=response_api_optional_params,
+                allowed_openai_params=allowed_openai_params,
+                drop_params=normalize_drop_params(request_drop_params),
+                declared_reasoning_efforts=deployment_reasoning_effort_levels(deployment_model_info) or (),
+                base_model=_deployment_base_model(request_kwargs, deployment_model_info),
+            )
         )
 
+        _remember_responses_format(litellm_logging_obj, responses_api_request_params, checked_extra_body)
         litellm_logging_obj.update_from_kwargs(
             kwargs=kwargs,
             model=model,

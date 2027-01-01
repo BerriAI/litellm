@@ -61,6 +61,7 @@ from litellm.litellm_core_utils.core_helpers import (
     as_str_mapping,
     get_metadata_variable_name_from_kwargs,
 )
+from litellm.litellm_core_utils.guardrail_token_map import NativeTokenMapRoute
 from litellm.litellm_core_utils.internal_call_metadata import is_background_response, requests_background
 from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLoggingObj
 from litellm.litellm_core_utils.litellm_logging import StandardLoggingPayloadSetup
@@ -71,6 +72,11 @@ from litellm.litellm_core_utils.tool_fields import TOOL_FIELDS, first_validation
 from litellm.llms.openai.responses.guardrail_translation.handler import (
     OpenAIResponsesHandler,
     build_blocked_response,
+)
+from litellm.llms.openai.responses.guardrail_translation.token_map import (
+    rejects_responses_token_map,
+    requests_json_text,
+    restored_client_response,
 )
 from litellm.proxy._types import *
 from litellm.proxy.auth.auth_checks import (
@@ -394,6 +400,14 @@ async def _resolve_cursor_model_variant_before_auth(request: Request) -> None:
         safe_set_request_parsed_body(request=request, parsed_body=resolved)
 
 
+_HTTP_TOKEN_MAP_ROUTE: Final = NativeTokenMapRoute(
+    call_type=CallTypes.aresponses.value,
+    restore_reply=restored_client_response,
+    rejects_tools=rejects_responses_token_map,
+    json_reply=requests_json_text,
+)
+
+
 @router.post(
     "/v1/responses",
     dependencies=[Depends(user_api_key_auth)],
@@ -575,7 +589,10 @@ async def responses_api(
         return initial_state
 
     # Normal response flow
-    processor = ProxyBaseLLMRequestProcessing(data=data)
+    background_requested: Final = requests_background(_PROXY_SERVER_REQUEST_ADAPTER.validate_python(data))
+    processor = ProxyBaseLLMRequestProcessing(
+        data=data, native_token_map_route=None if background_requested else _HTTP_TOKEN_MAP_ROUTE
+    )
     try:
         response: Final = await processor.base_process_llm_request(
             request=request,
@@ -588,7 +605,7 @@ async def responses_api(
             proxy_config=proxy_config,
             select_data_generator=(
                 partial(_streamed_background_data_generator, native_data_generator, proxy_logging_obj)
-                if requests_background(_PROXY_SERVER_REQUEST_ADAPTER.validate_python(data))
+                if background_requested
                 else native_data_generator
             ),
             sse_framing=RESPONSES_SSE_FRAMING,

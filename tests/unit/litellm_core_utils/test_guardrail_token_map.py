@@ -13,6 +13,8 @@ from litellm.litellm_core_utils.guardrail_token_map import (
     UNRESTORABLE_TOKEN_MAP,
     GuardrailTokenMaps,
     RefusedTokenMap,
+    StreamingJsonReply,
+    StreamingTokenText,
     TokenMap,
     refuse_hidden_tool_calls,
     restored_json,
@@ -48,6 +50,35 @@ def _park(token_maps: GuardrailTokenMaps, guardrail_name: str, returned: object)
 
 def _values(token_maps: GuardrailTokenMaps) -> dict[str, str]:
     return dict(token_maps.restoring.values)
+
+
+def test_stream_restores_the_longest_alias_and_composes_answers_without_delaying_ordinary_text() -> None:
+    earlier: Final = token_map_of({"<A>": "short", "<A>B": "long"})
+    cursor: Final = StreamingTokenText(token_map_of({"!": "<A>"}, earlier))
+
+    assert cursor.append("ordinary text! ") == "ordinary textshort "
+    assert cursor.append("then !") == "then "
+    assert cursor.has_pending
+    assert cursor.append("B and &lt;A&gt;") == "long and "
+    assert cursor.append("! unfinished <") == "shortshort unfinished "
+    assert cursor.finish() == "<"
+    assert not cursor.has_pending
+
+
+@pytest.mark.parametrize(
+    ("chunks", "expected"),
+    [
+        (("[4", "2]"), "[42]"),
+        (('["first","', r"\u0034", r'\u0032"]'), '["first","Jane"]'),
+        (('{"4', '2":1,"Jane":2,"name":"4', '2"}'), '{"42":1,"Jane":2,"name":"Jane"}'),
+        (("[4", "2]", " is missing"), "[Jane] is missing"),
+        (('{"nested":"[', '42]","name":"4', '2"}'), '{"nested":"[42]","name":"Jane"}'),
+    ],
+)
+def test_late_json_or_prose_decision_preserves_numeric_values(chunks: tuple[str, ...], expected: str) -> None:
+    cursor: Final = StreamingJsonReply(token_map_of({"42": "Jane"}))
+    emitted: Final = "".join(cursor.append(chunk) for chunk in chunks)
+    assert emitted + cursor.finish() == expected
 
 
 def test_every_placeholder_is_replaced_by_its_value() -> None:

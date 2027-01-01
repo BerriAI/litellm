@@ -143,6 +143,7 @@ from litellm.litellm_core_utils.dd_tracing import NullTracer, tracer
 from litellm.litellm_core_utils.get_supported_openai_params import (
     get_supported_openai_params,
 )
+from litellm.litellm_core_utils.guardrail_token_map import NativeTokenMapRoute
 from litellm.litellm_core_utils.hidden_params import fireworks_provider_headers
 from litellm.litellm_core_utils.internal_call_metadata import is_unbilled_non_inference_call_from_params
 from litellm.litellm_core_utils.litellm_logging import BilledRoundsDispatch
@@ -3769,7 +3770,15 @@ def _stream_chunk_text(proxy_logging_obj: ProxyLogging, chunk: object) -> str:
 
 
 class ProxyBaseLLMRequestProcessing:
-    def __init__(self, data: dict, served_model: str | None = None, route_type: str | None = None):
+    def __init__(
+        self,
+        data: dict,
+        served_model: str | None = None,
+        route_type: str | None = None,
+        *,
+        native_token_map_route: NativeTokenMapRoute | None = None,
+    ):
+        self._native_token_map_route: Final = native_token_map_route
         self.data = data
         self.served_model = served_model
         self.dashboard_fallback_model: str | None = None
@@ -4199,6 +4208,8 @@ class ProxyBaseLLMRequestProcessing:
         )
 
         self.data["litellm_logging_obj"] = logging_obj
+        if self._native_token_map_route is not None:
+            logging_obj.guardrail_token_maps.native_route = self._native_token_map_route
         raise_if_body_param_mistyped(route_type, _REQUEST_FIELDS.validate_python(self.data))
 
         # Merge model-level guardrails before pre_call_hook so DB/UI-configured

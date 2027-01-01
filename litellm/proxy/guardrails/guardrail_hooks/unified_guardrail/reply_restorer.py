@@ -5,27 +5,17 @@ from litellm.integrations.custom_guardrail import (
     CustomGuardrail,
     log_guardrail_information,  # pyright: ignore[reportUnknownVariableType]  # decorator is untyped upstream
 )
-from litellm.litellm_core_utils.core_helpers import as_str_mapping, attribute_or_none
+from litellm.litellm_core_utils.core_helpers import as_str_mapping
 from litellm.litellm_core_utils.guardrail_token_map import (
     RestoredText,
     TokenMap,
+    asks_for_a_json_reply,
     restored_json,
     restored_json_reply,
     restored_text,
     token_maps_of,
 )
 from litellm.types.utils import GenericGuardrailAPIInputs
-
-_JSON_REPLY_FORMATS: Final = ("json_object", "json_schema")
-
-
-def _asks_for_a_json_reply(request_data: Mapping[str, object], logging_obj: object) -> bool:
-    """The model that answered can set the format itself, as ``text`` when it is called through the Responses API."""
-    model_params: Final = as_str_mapping(attribute_or_none(logging_obj, "optional_params")) or {}
-    text: Final = as_str_mapping(model_params.get("text")) or {}
-    asked: Final = (request_data.get("response_format"), model_params.get("response_format"), text.get("format"))
-    formats: Final = (as_str_mapping(each) or {} for each in asked)
-    return any(each.get("type") in _JSON_REPLY_FORMATS for each in formats)
 
 
 def _with_restored_arguments(tool_call: object, token_map: TokenMap) -> object:
@@ -50,7 +40,7 @@ class ReplyRestorer(CustomGuardrail):
     ) -> GenericGuardrailAPIInputs:
         token_maps: Final = token_maps_of(logging_obj)
         token_map: Final = token_maps.restoring
-        as_json: Final = _asks_for_a_json_reply(request_data, logging_obj)
+        as_json: Final = asks_for_a_json_reply(request_data, logging_obj)
         is_whole_json: Final = as_json and not token_maps.serves_a_stream
         texts: Final = tuple(
             RestoredText(restored_json_reply(text, token_map), 0)

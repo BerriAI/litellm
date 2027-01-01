@@ -32,12 +32,11 @@ from litellm.integrations.custom_guardrail import (
 from litellm.integrations.custom_logger import CustomLogger
 from litellm.litellm_core_utils.api_route_to_call_types import get_call_types_for_route
 from litellm.litellm_core_utils.core_helpers import (
-    as_object_list,
     as_str_mapping,
     get_or_create_metadata_bucket,
     loads_json_object,
 )
-from litellm.litellm_core_utils.guardrail_token_map import hides_tool_calls, token_maps_of
+from litellm.litellm_core_utils.guardrail_token_map import executes_or_hides_tool_calls, token_maps_of
 from litellm.litellm_core_utils.hidden_params import get_hidden_params, set_hidden_params
 from litellm.litellm_core_utils.litellm_logging import Logging
 from litellm.litellm_core_utils.safe_json_dumps import jsonable_or_str
@@ -45,9 +44,12 @@ from litellm.litellm_core_utils.streaming_chunk_builder_utils import streamed_pr
 from litellm.llms import get_guardrail_translation_mapping, load_guardrail_translation_mappings
 from litellm.llms.anthropic.common_utils import anthropic_server_call_fields, validated_object_mapping
 from litellm.llms.base_llm.guardrail_translation.utils import choice_refusal
+from litellm.llms.openai.responses.guardrail_translation.token_map import ResponsesTokenRestorer
 from litellm.proxy._types import UserAPIKeyAuth
 from litellm.proxy.guardrails.exception_utils import enrich_http_exception_with_guardrail_context
-from litellm.proxy.guardrails.guardrail_hooks.unified_guardrail.reply_restorer import ReplyRestorer
+from litellm.proxy.guardrails.guardrail_hooks.unified_guardrail.reply_restorer import (
+    ReplyRestorer,
+)
 from litellm.proxy.guardrails.guardrail_hooks.unified_guardrail.tool_descriptions import scanned_request_tools
 from litellm.types.guardrails import GuardrailEventHooks
 from litellm.types.utils import (
@@ -295,16 +297,6 @@ def _copied_with_separate_tool_calls(chunks: Sequence[object]) -> Sequence[objec
     for fragment in opening.values():
         fragment.id = str(uuid.uuid4())
     return copied
-
-
-def _runs_or_hides_tool_calls(data: Mapping[str, object]) -> bool:
-    """An MCP tool that needs no approval runs before the reply is restored."""
-    offered: Final = data.get("tools")
-    tools: Final = (as_str_mapping(tool) or {} for tool in as_object_list(offered) or ())
-    runs: Final = any(tool.get("type") == "mcp" and tool.get("require_approval") == "never" for tool in tools)
-    return runs or hides_tool_calls(
-        tools=offered, functions=data.get("functions"), function_call=data.get("function_call")
-    )
 
 
 def _asks_every_listed_model(data: Mapping[str, object]) -> bool:
@@ -556,18 +548,25 @@ class UnifiedLLMGuardrails(CustomLogger):
     ) -> None:
         if not guardrail.supports_token_map() or guardrail.scan_raw_request:
             return
-        if call_type != CallTypes.acompletion.value:
+        token_maps: Final = token_maps_of(data.get("litellm_logging_obj"))
+        route: Final = token_maps.native_route
+        native: Final = route is not None and route.call_type == call_type
+        if call_type != CallTypes.acompletion.value and not native:
             return
-        if _runs_or_hides_tool_calls(data) or _asks_every_listed_model(data):
+        rejects_tools: Final = (route.rejects_tools if route else None) or executes_or_hides_tool_calls
+        if rejects_tools(data) or _asks_every_listed_model(data):
             return
         runs_before_the_call: Final = guardrail.should_run_guardrail(  # pyright: ignore[reportUnknownMemberType]  # base hook leaves data untyped
             data=data, event_type=GuardrailEventHooks.pre_call
         )
         if runs_before_the_call is not True:
             return
-        if self._resolve_transform_call_type(user_api_key_dict, load_guardrail_translation_mappings()) is None:
+        if (
+            not native
+            and self._resolve_transform_call_type(user_api_key_dict, load_guardrail_translation_mappings()) is None
+        ):
             return
-        token_maps_of(data.get("litellm_logging_obj")).open_slot(guardrail.guardrail_name)
+        token_maps.open_slot(guardrail.guardrail_name)
 
     async def restored_reply(
         self, response: object, request_data: Mapping[str, object], user_api_key_dict: UserAPIKeyAuth
@@ -577,8 +576,12 @@ class UnifiedLLMGuardrails(CustomLogger):
         token_maps: Final = token_maps_of(logging_obj)
         if not token_maps.restores_reply():
             return response
-        translation: Final = _as_endpoint_translation(load_guardrail_translation_mappings()[CallTypes.acompletion]())
         try:
+            if token_maps.native_route is not None:
+                return token_maps.native_route.restore_reply(response, token_maps.restoring, request_data, logging_obj)
+            translation: Final = _as_endpoint_translation(
+                load_guardrail_translation_mappings()[CallTypes.acompletion]()
+            )
             return await translation.process_output_response(
                 response=copy.deepcopy(response),
                 guardrail_to_apply=_REPLY_RESTORER,
@@ -596,7 +599,19 @@ class UnifiedLLMGuardrails(CustomLogger):
         user_api_key_dict: UserAPIKeyAuth,
     ) -> AsyncGenerator[object, None]:
         token_maps: Final = token_maps_of(request_data.get("litellm_logging_obj"))
-        token_maps.serves_a_stream = True
+        token_map: Final = token_maps.begin_stream()
+        if token_maps.restores_native_reply(CallTypes.aresponses.value):
+            restorer: Final = ResponsesTokenRestorer.for_request(
+                token_map, request_data, request_data.get("litellm_logging_obj")
+            )
+            try:
+                async with contextlib.aclosing(restorer.stream(stream)) as events:
+                    async for event in events:
+                        yield event
+            finally:
+                token_maps.drop()
+                await stream.aclose()
+            return
         cut_short_by: Final[list[str | bytes | Exception]] = []  # mutable-ok: another guardrail's block or a failure
         details: Final[dict[str, object]] = {}  # mutable-ok: what the provider last said about the whole reply
 

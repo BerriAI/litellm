@@ -14,7 +14,7 @@ from contextlib import asynccontextmanager
 from datetime import timedelta
 from enum import Enum
 from functools import reduce
-from types import MappingProxyType
+from types import MappingProxyType, SimpleNamespace
 from typing import Final
 from unittest.mock import AsyncMock, MagicMock, call, patch
 
@@ -41,8 +41,10 @@ from litellm.constants import (
     LITELLM_MODEL_PREFIX_HIDDEN_PARAM,
     SEMANTIC_CACHE_POLICY_KEY,
 )
+from litellm.litellm_core_utils.guardrail_token_map import GuardrailTokenMaps
 from litellm.litellm_core_utils.hidden_params import set_hidden_param
 from litellm.litellm_core_utils.logging_worker import GLOBAL_LOGGING_WORKER
+from litellm.llms.openai.responses.guardrail_translation.token_map import ResponsesTokenRestorer
 from litellm.types.caching import (
     DEFAULT_CACHING_SUPPORTED_CALL_TYPES,
     EMBEDDING_CACHE_FORMAT_VERSION,
@@ -3617,3 +3619,32 @@ def test_responses_cache_key_differs_when_only_the_storage_routing_key_differs()
     assert key_for("tenant-a") == key_for("tenant-a")
     assert key_for("tenant-a") != key_for("tenant-b")
     assert key_for("tenant-a") != cache.get_cache_key(model="gpt-4.1-mini", input="hi", store=True)
+
+
+@pytest.mark.parametrize("format_type", [None, "text", "json_schema"])
+def test_old_responses_cache_entries_replay_only_when_the_late_prompt_format_is_known(format_type: str | None) -> None:
+    cache: Final = Cache(type=LiteLLMCacheType.LOCAL)
+    key: Final = uuid.uuid4().hex
+    original: Final = 'A "quoted" name'
+    raw: Final = '{"name":"<NAME>"}' if format_type == "json_schema" else "<NAME>"
+    envelope: Final = {
+        "object": "response",
+        "output": [{"type": "message", "content": [{"type": "output_text", "text": raw}]}],
+        **({"text": {"format": {"type": format_type}}} if format_type is not None else {}),
+    }
+    cache.add_cache(json.dumps(envelope), cache_key=key)
+    maps: Final = GuardrailTokenMaps()
+    maps.open_slot("pii")
+    maps.keep("pii", {"<NAME>": original})
+    carrier: Final = SimpleNamespace(call_type="aresponses", guardrail_token_maps=maps)
+    replay: Final = cache.get_cache(cache_key=key, litellm_logging_obj=carrier, prompt_id="late")
+    if format_type is None:
+        assert replay is None
+        return
+    assert replay == envelope
+    visible: Final = ResponsesTokenRestorer.for_request(maps.restoring, {}, carrier).reply(replay)
+    expected_text: Final = '{"name":' + json.dumps(original) + "}" if format_type == "json_schema" else original
+    assert visible == {
+        **envelope,
+        "output": [{"type": "message", "content": [{"type": "output_text", "text": expected_text}]}],
+    }

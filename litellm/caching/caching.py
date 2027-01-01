@@ -41,7 +41,13 @@ from litellm.constants import (
     SEMANTIC_CACHE_POLICY_KEY,
 )
 from litellm.integrations.otel.runtime import phase_span
-from litellm.litellm_core_utils.core_helpers import as_str_mapping, has_attributes, require_attributes
+from litellm.litellm_core_utils.core_helpers import (
+    as_str_mapping,
+    attribute_or_none,
+    has_attributes,
+    require_attributes,
+)
+from litellm.litellm_core_utils.guardrail_token_map import GuardrailTokenMaps, asks_for_a_json_reply
 from litellm.litellm_core_utils.hidden_params import recorded_model_prefix
 from litellm.litellm_core_utils.model_param_helper import (
     ModelParamHelper,
@@ -401,6 +407,7 @@ class SerializedResponse:
     response: str | Mapping[str, object]
     model_prefix: str | None
     stream_logprobs: Sequence[Mapping[str, object] | None] | None = None
+    native_json_format: bool | None = None
 
 
 def _rebuilt_logprobs(choice: object) -> RebuiltStreamLogprobs | None:
@@ -439,11 +446,47 @@ def serialized_response(result: BaseModel) -> SerializedResponse:
     )
 
 
+_NATIVE_JSON_FORMAT: Final = "litellm_responses_json_format"
+
+
+def _responses_format_state(request: Mapping[str, object]) -> GuardrailTokenMaps | None:
+    logging_obj: Final = request.get("litellm_logging_obj")
+    state: Final = attribute_or_none(logging_obj, "guardrail_token_maps")
+    if not isinstance(state, GuardrailTokenMaps) or attribute_or_none(logging_obj, "call_type") not in (
+        "responses",
+        "aresponses",
+    ):
+        return None
+    return state
+
+
+def _can_restore_cached_responses_format(
+    request: Mapping[str, object], entry: Mapping[str, object], response: object
+) -> bool:
+    state: Final = _responses_format_state(request)
+    if state is None or not state.restores_reply():
+        return True
+    recorded: Final = entry.get(_NATIVE_JSON_FORMAT)
+    if isinstance(recorded, bool):
+        state.native_json_reply = recorded
+        return True
+    if not prompt_is_filled_after_the_cache_lookup(request.get("model"), request):
+        return True
+    fields: Final = as_str_mapping(response) or {}
+    text: Final = as_str_mapping(fields.get("text")) or {}
+    kind: Final = (as_str_mapping(text.get("format")) or {}).get("type")
+    if kind not in ("text", "json_object", "json_schema"):
+        return False
+    state.native_json_reply = asks_for_a_json_reply({}, None, request_text=text)
+    return True
+
+
 def _stored_response_fields(result: object) -> Mapping[str, object]:
     if not isinstance(result, SerializedResponse):
         return {"response": result}
     return {
         "response": result.response,
+        **({_NATIVE_JSON_FORMAT: result.native_json_format} if result.native_json_format is not None else {}),
         **({} if result.model_prefix is None else {LITELLM_MODEL_PREFIX_HIDDEN_PARAM: result.model_prefix}),
         **({} if result.stream_logprobs is None else {CACHE_ENTRY_STREAM_LOGPROBS_KEY: result.stream_logprobs}),
     }
@@ -1160,10 +1203,12 @@ class Cache:
         self,
         cached_result: object | None,
         max_age: float | None,
+        request: Mapping[str, object] | None = None,
     ) -> object | None:
         """
         Common get cache logic across sync + async implementations
         """
+        fields: Final = as_str_mapping(cached_result) if request is not None else None
         # Check if a timestamp was stored with the cached response
         if cached_result is not None and isinstance(cached_result, dict) and "timestamp" in cached_result:
             if not response_cache_entry_is_fresh(cached_result, max_age):
@@ -1181,7 +1226,14 @@ class Cache:
                     )  # Convert string to dictionary
             except Exception:
                 cached_response = _DECODED_LITERAL.validate_python(ast.literal_eval(cached_response))
-            return _with_stored_entry_fields(cached_response, cached_result)
+            response: Final = _with_stored_entry_fields(cached_response, cached_result)
+            if (
+                request is not None
+                and fields is not None
+                and not _can_restore_cached_responses_format(request, fields, response)
+            ):
+                return None
+            return response
         return cached_result
 
     _get_cache_logic = get_cache_logic
@@ -1270,7 +1322,7 @@ class Cache:
                         original_kwargs=kwargs,
                         cache_lookup_kwargs=cache_lookup_kwargs,
                     )
-                    return self.get_cache_logic(cached_result=cached_result, max_age=max_age)
+                    return self.get_cache_logic(cached_result=cached_result, max_age=max_age, request=kwargs)
         except Exception:
             print_verbose(f"An exception occurred: {traceback.format_exc()}")
             return None
@@ -1293,7 +1345,7 @@ class Cache:
                     backend: Final[BaseCache] = self.cache if dynamic_cache_object is None else dynamic_cache_object
                     cache_lookup_kwargs: Final = self._response_cache_lookup_kwargs(backend, kwargs, max_age)
                     cached_result: Final[object] = await backend.async_get_cache(cache_key, **cache_lookup_kwargs)
-                    return self.get_cache_logic(cached_result=cached_result, max_age=max_age)
+                    return self.get_cache_logic(cached_result=cached_result, max_age=max_age, request=kwargs)
         except Exception:
             print_verbose(f"An exception occurred: {traceback.format_exc()}")
             return None
@@ -1319,8 +1371,11 @@ class Cache:
                             kwargs["ttl"] = v
 
                 ttl: Final = response_cache_policy_ttl(kwargs)
+                format_state: Final = _responses_format_state(kwargs)
+                native_format: Final = format_state.native_json_reply if format_state is not None else None
                 entry: Final = {
                     "timestamp": time.time(),
+                    **({_NATIVE_JSON_FORMAT: native_format} if native_format is not None else {}),
                     **_stored_response_fields(result),
                     **self._prompt_follows_cache_key(cache_key, kwargs),
                     **({"response_cache_ttl": ttl} if ttl is not None and not self._is_semantic_cache() else {}),

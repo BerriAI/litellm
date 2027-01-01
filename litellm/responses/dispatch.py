@@ -5,6 +5,7 @@ from typing import Final, TypeAlias, cast  # noqa: TID251  # native binding sele
 
 from litellm.exceptions import BadRequestError
 from litellm.litellm_core_utils.get_llm_provider_logic import get_llm_provider
+from litellm.litellm_core_utils.guardrail_token_map import token_maps_of
 from litellm.responses import main
 from litellm.responses.streaming_iterator import BaseResponsesAPIStreamingIterator
 from litellm.rust_bridge import detectors
@@ -26,6 +27,7 @@ from litellm.rust_bridge.responses.entrypoints import (
     NATIVE_RESPONSES,
 )
 from litellm.types.llms.openai import ResponsesAPIResponse
+from litellm.types.utils import CallTypes
 
 __all__ = ("aresponses", "responses")
 
@@ -145,6 +147,10 @@ def responses(
 
 
 async def aresponses(*args: object, **kwargs: object) -> ResponsesResult:  # kwargs-ok: preserve the public call shape
+    if (logging_obj := kwargs.get("litellm_logging_obj")) is not None:
+        token_maps: Final = token_maps_of(logging_obj)
+        if token_maps.restores_native_reply(CallTypes.aresponses.value):
+            token_maps.prepare_native_request(kwargs)
     python: Final = _PYTHON_ARESPONSES
     return await _ADISPATCH.arun(
         args,
