@@ -16937,6 +16937,64 @@ async def test_router_failure_a_caller_field_cannot_cause_cools_down_the_shared_
     assert await _shared_deployments_cooled_after(router, failure, caller_fields) is True
 
 
+def _shared_azure_chat(router: Router, azure_ad_token: str) -> Awaitable[object]:
+    return router.acompletion(
+        model="shared-model", messages=[{"role": "user", "content": "hi"}], azure_ad_token=azure_ad_token
+    )
+
+
+def _shared_azure_responses(router: Router, azure_ad_token: str) -> Awaitable[object]:
+    return router.aresponses(model="shared-model", input="hi", azure_ad_token=azure_ad_token)
+
+
+@pytest.mark.usefixtures("_vcr_outcome_gate", "isolate_litellm_state", "setup_and_teardown")
+@pytest.mark.parametrize(
+    ("call", "caller_token", "azure_status", "cooled"),
+    [
+        pytest.param(_shared_azure_chat, "caller-t\u00f6ken", 500, False, id="chat_token_with_a_non_ascii_character"),
+        pytest.param(_shared_azure_responses, "caller-token ", 500, False, id="responses_token_ending_in_a_space"),
+        pytest.param(
+            _shared_azure_responses, "caller-token ", 429, True, id="responses_token_ending_in_a_space_azure_answered_429"
+        ),
+        pytest.param(_shared_azure_chat, "caller-token", 500, True, id="chat_token_azure_answered_with_a_500"),
+        pytest.param(_shared_azure_responses, "caller-token", 500, True, id="responses_token_azure_answered_with_a_500"),
+    ],
+)
+async def test_router_azure_failure_cools_down_the_shared_deployment_unless_the_caller_token_could_not_be_sent(
+    call: Callable[[Router, str], Awaitable[object]],
+    caller_token: str,
+    azure_status: int,
+    cooled: bool,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    router: Final = Router(
+        model_list=[
+            {
+                "model_name": "shared-model",
+                "litellm_params": {
+                    "model": "azure/gpt-6.2-sol",
+                    "api_base": "https://litellm-qa.openai.azure.com",
+                    "api_version": "2025-04-01-preview",
+                },
+                "model_info": {"id": deployment_id},
+            }
+            for deployment_id in ("shared-a", "shared-b")
+        ],
+        num_retries=0,
+        allowed_fails=0,
+    )
+
+    with respx.mock:
+        respx.post(url__startswith="https://litellm-qa.openai.azure.com").mock(
+            return_value=httpx.Response(azure_status, json={"error": {"message": "The server had an error."}})
+        )
+        with pytest.raises(openai.APIError):
+            await call(router, caller_token)
+
+    assert bool(await router.health().cooldowns.async_get_active_cooldowns(["shared-a", "shared-b"], None)) is cooled
+
+
 @pytest.mark.usefixtures("_vcr_outcome_gate", "isolate_litellm_state", "setup_and_teardown")
 @pytest.mark.parametrize(
     ("caller_organization", "cooled"),

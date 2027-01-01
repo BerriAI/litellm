@@ -92,9 +92,14 @@ class _OnlyStatuses:
 
 
 @dataclass(frozen=True, slots=True)
+class _OnlyStatusesOrUnsendable:
+    statuses: frozenset[int]
+
+
+@dataclass(frozen=True, slots=True)
 class _CallerField:
     name: str
-    blamed_for: _AnyFailure | _OnlyStatuses
+    blamed_for: _AnyFailure | _OnlyStatuses | _OnlyStatusesOrUnsendable
     configured_as: tuple[str, ...] = ()
 
 
@@ -102,6 +107,8 @@ _ANY_FAILURE: Final = _AnyFailure()
 _NOT_FOUND: Final = _OnlyStatuses(frozenset({404}))
 _AUTH_REJECTED: Final = _OnlyStatuses(frozenset({401, 403}))
 _AUTH_REJECTED_OR_NOT_FOUND: Final = _OnlyStatuses(frozenset({401, 403, 404}))
+_AUTH_REJECTED_OR_UNSENDABLE: Final = _OnlyStatusesOrUnsendable(frozenset({401, 403}))
+_LOCAL_SEND_FAILURE_STATUS: Final = 500
 _AWS_FIELDS: Final = (
     *(_CallerField(name, _ANY_FAILURE) for name in sorted(AWS_CREDENTIAL_KWARGS_KEYS - {"aws_region_name"})),
     _CallerField("aws_region_name", _NOT_FOUND),
@@ -123,7 +130,10 @@ _VERTEX_FIELDS: Final = (
     _CallerField("vertex_location", _NOT_FOUND, ("vertex_ai_location",)),
     _CallerField("vertex_ai_location", _NOT_FOUND, ("vertex_location",)),
 )
-_AZURE_FIELDS: Final = (_CallerField("azure_ad_token", _AUTH_REJECTED), _CallerField("api_version", _NOT_FOUND))
+_AZURE_FIELDS: Final = (
+    _CallerField("azure_ad_token", _AUTH_REJECTED_OR_UNSENDABLE),
+    _CallerField("api_version", _NOT_FOUND),
+)
 _OPENAI_FIELDS: Final = (_CallerField("organization", _AUTH_REJECTED),)
 _CALLER_FIELDS_BY_PROVIDER: Final[Mapping[str, tuple[_CallerField, ...]]] = MappingProxyType(
     {
@@ -1115,7 +1125,7 @@ def is_caller_credential_failure(
     sent: Final = tuple(
         field
         for field in _CALLER_FIELDS_BY_PROVIDER.get(provider or "", ())
-        if _blamed(field.blamed_for, status) and call_params.get(field.name)
+        if call_params.get(field.name) and _blamed(field.blamed_for, status, call_params.get(field.name))
     )
     if not sent:
         return False
@@ -1123,12 +1133,18 @@ def is_caller_credential_failure(
     return any(call_params.get(field.name) != _configured_value(configured_by_precedence, field) for field in sent)
 
 
-def _blamed(blamed_for: _AnyFailure | _OnlyStatuses, status: int) -> bool:
+def _blamed(blamed_for: _AnyFailure | _OnlyStatuses | _OnlyStatusesOrUnsendable, status: int, sent: object) -> bool:
     match blamed_for:
         case _AnyFailure():
             return True
         case _OnlyStatuses(statuses=statuses):
             return status in statuses
+        case _OnlyStatusesOrUnsendable(statuses=statuses):
+            return status in statuses or (status == _LOCAL_SEND_FAILURE_STATUS and not _is_sendable_header_value(sent))
+
+
+def _is_sendable_header_value(value: object) -> bool:
+    return not isinstance(value, str) or (value.isascii() and value.isprintable() and value == value.strip())
 
 
 def _configured_value(sources: tuple[Mapping[str, object], ...], field: _CallerField) -> object:

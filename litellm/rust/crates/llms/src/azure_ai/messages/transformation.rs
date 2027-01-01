@@ -317,6 +317,13 @@ fn entra_id_auth(
     let password = setting("azure_password", AZURE_PASSWORD_ENV);
     let named_provider = litellm_params.extra.get(CALLER_TOKEN_PROVIDER_PARAM);
     let caller_provider = named_provider.is_some();
+    let call_token =
+        param("azure_ad_token").filter(|token| !caller_provider && !token.starts_with(OIDC_PREFIX));
+    if let Some(token) = call_token {
+        return AuthScheme::AzureAdTokenValue {
+            secret: SecretValue::new(token),
+        };
+    }
 
     let client_secret_flow = match (&tenant_id, &client_id, &client_secret) {
         (Some(tenant_id), Some(client_id), Some(client_secret)) if !caller_provider => {
@@ -798,10 +805,20 @@ mod tests {
         &[("AZURE_SCOPE", "api://scope/.default")],
         "client_secret:t:api://scope/.default:Python:PythonRequests"
     )]
-    #[case::client_secret_outranks_a_token(
+    #[case::a_call_token_outranks_client_secret(
         json!({"tenant_id": "t", "client_id": "c", "client_secret": "s", "azure_ad_token": "tok"}),
         &[],
-        SECRET
+        "bearer:tok"
+    )]
+    #[case::a_call_token_outranks_client_secret_from_the_process_environment(
+        json!({"azure_ad_token": "tok"}),
+        &[("AZURE_TENANT_ID", "t"), ("AZURE_CLIENT_ID", "c"), ("AZURE_CLIENT_SECRET", "s")],
+        "bearer:tok"
+    )]
+    #[case::a_call_token_outranks_username_and_password(
+        json!({"azure_ad_token": "tok", "azure_username": "u", "azure_password": "p", "client_id": "c"}),
+        &[],
+        "bearer:tok"
     )]
     #[case::the_caller_provider_skips_client_secret(
         json!({"tenant_id": "t", "client_id": "c", "client_secret": "s", "azure_ad_token_provider": "callable"}),
@@ -848,10 +865,10 @@ mod tests {
         &[],
         "bearer:oidc/env/ASSERTION"
     )]
-    #[case::token_refresh_with_a_static_token_is_left_to_python(
+    #[case::a_call_token_outranks_token_refresh(
         json!({"azure_ad_token": "tok", "enable_azure_ad_token_refresh": true}),
         &[],
-        "host"
+        "bearer:tok"
     )]
     #[case::token_refresh_alone_is_left_to_python(json!({"enable_azure_ad_token_refresh": true}), &[], "host")]
     #[case::token_refresh_after_the_caller_provider(
@@ -879,6 +896,12 @@ mod tests {
         &[("AZURE_AD_TOKEN", "secret-tok")],
         &[],
         "bearer:secret-tok"
+    )]
+    #[case::a_token_from_the_secret_lookup_does_not_outrank_client_secret(
+        json!({"tenant_id": "t", "client_id": "c", "client_secret": "s"}),
+        &[("AZURE_AD_TOKEN", "secret-tok")],
+        &[],
+        SECRET
     )]
     #[case::a_token_only_in_the_process_environment_is_not_read_there(
         json!({}),
