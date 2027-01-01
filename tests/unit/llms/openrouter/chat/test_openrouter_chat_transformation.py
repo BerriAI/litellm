@@ -17,6 +17,7 @@ from pydantic import TypeAdapter
 import litellm
 from litellm.integrations.custom_logger import CustomLogger
 from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLogging
+from litellm.llms.base_llm.chat.transformation import ChatCallTarget
 from litellm.llms.custom_httpx.http_handler import AsyncHTTPHandler, HTTPHandler
 from litellm.llms.openai.chat.gpt_transformation import OpenAIGPTConfig
 from litellm.llms.openrouter.chat.transformation import (
@@ -600,20 +601,185 @@ def test_openrouter_non_reasoning_models_support_reasoning_params():
     assert "thinking" in supported_params
 
 
-def test_openrouter_reasoning_effort_max_maps_to_xhigh():
-    """
-    OpenRouter expects 'xhigh' instead of 'max' for reasoning_effort.
-    """
-    config = OpenrouterConfig()
+_EFFORT_REJECTION: Final = "Unexpected reasoning effort {}. Supported types are xhigh (default), medium, and low."
 
-    result = config.map_openai_params(
-        non_default_params={"reasoning_effort": "max"},
-        optional_params={},
-        model="openrouter/deepseek/deepseek-r1",
-        drop_params=False,
+
+def _openrouter_replies(sent_efforts: list[object], rejected: tuple[str, ...], stream: bool, message: str, status: int):
+    def respond(request: httpx.Request) -> httpx.Response:
+        effort: Final = json.loads(request.content).get("reasoning_effort")
+        sent_efforts.append(effort)
+        if effort in rejected:
+            raw: Final = json.dumps({"error": {"message": message.format(effort)}})
+            return httpx.Response(
+                status, json={"error": {"message": "Provider returned error", "code": status, "metadata": {"raw": raw}}}
+            )
+        if stream:
+            return httpx.Response(200, text="data: [DONE]\n\n", headers={"content-type": "text/event-stream"})
+        return httpx.Response(
+            200,
+            json={
+                "id": "gen-1",
+                "object": "chat.completion",
+                "created": 1700000000,
+                "model": "z-ai/glm-5.4",
+                "choices": [{"index": 0, "finish_reason": "stop", "message": {"role": "assistant", "content": "hi"}}],
+            },
+        )
+
+    return httpx.MockTransport(respond)
+
+
+async def _efforts_sent_to_openrouter(
+    requested: str,
+    *,
+    use_async: bool = False,
+    stream: bool = False,
+    rejected: tuple[str, ...] = (),
+    message: str = _EFFORT_REJECTION,
+    status: int = 400,
+    **request: object,
+) -> list[object]:
+    sent_efforts: Final[list[object]] = []
+    transport: Final = _openrouter_replies(sent_efforts, rejected, stream, message, status)
+    params: Final = {
+        "model": "openrouter/z-ai/glm-5.4",
+        "messages": [{"role": "user", "content": "hi"}],
+        "reasoning_effort": requested,
+        "stream": stream,
+        "api_key": "<API_KEY>",
+        "num_retries": 0,
+        **request,
+    }
+    try:
+        if use_async:
+            async_client: Final = AsyncHTTPHandler()
+            async_client.client = httpx.AsyncClient(transport=transport)
+            await litellm.acompletion(**params, client=async_client)
+        else:
+            litellm.completion(**params, client=HTTPHandler(client=httpx.Client(transport=transport)))
+    except litellm.BadRequestError:
+        sent_efforts.append("raised")
+    return sent_efforts
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("use_async", [False, True])
+@pytest.mark.parametrize("stream", [False, True])
+@pytest.mark.parametrize("effort", ["max", "xhigh", "high", "medium", "low", "minimal", "none"])
+async def test_openrouter_sends_the_requested_reasoning_effort(effort: str, stream: bool, use_async: bool):
+    assert await _efforts_sent_to_openrouter(effort, stream=stream, use_async=use_async) == [effort]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("use_async", [False, True])
+@pytest.mark.parametrize("stream", [False, True])
+@pytest.mark.parametrize("status", [400, 422])
+async def test_openrouter_retries_once_with_xhigh_when_the_model_rejects_max(
+    status: int, stream: bool, use_async: bool
+):
+    sent: Final = await _efforts_sent_to_openrouter(
+        "max", stream=stream, use_async=use_async, rejected=("max",), status=status
     )
 
-    assert result["reasoning_effort"] == "xhigh"
+    assert sent == ["max", "xhigh"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "message",
+    [
+        "reasoning_effort: 'max' is not supported",
+        "Invalid value 'max' for reasoning.effort",
+        "This model does not support effort level 'max'",
+    ],
+)
+async def test_openrouter_retries_however_the_provider_names_the_effort_parameter(message: str):
+    assert await _efforts_sent_to_openrouter("max", rejected=("max",), message=message) == ["max", "xhigh"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("use_async", [False, True])
+@pytest.mark.parametrize(
+    ("requested", "rejected", "message", "sent"),
+    [
+        ("max", ("max", "xhigh"), _EFFORT_REJECTION, ["max", "xhigh", "raised"]),
+        ("high", ("high",), _EFFORT_REJECTION, ["high", "raised"]),
+        ("max", ("max",), "max_tokens is too large", ["max", "raised"]),
+        ("max", ("max",), "Tool name 'effort level' is invalid", ["max", "raised"]),
+        ("max", ("max",), "Invalid function name: 'max effort!!'", ["max", "raised"]),
+        ("max", ("max",), "qa/max-effort-model is not a valid model ID", ["max", "raised"]),
+    ],
+)
+async def test_openrouter_raises_a_rejection_that_lowering_max_cannot_fix(
+    requested: str, rejected: tuple[str, ...], message: str, sent: list[str], use_async: bool
+):
+    assert (
+        await _efforts_sent_to_openrouter(requested, rejected=rejected, message=message, use_async=use_async) == sent
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("use_async", [False, True])
+@pytest.mark.parametrize("fallbacks", [{"models": ["openai/gpt-5"]}, {"extra_body": {"models": ["openai/gpt-5"]}}])
+@pytest.mark.parametrize(("requested", "sent"), [("max", "xhigh"), ("high", "high"), ("minimal", "minimal")])
+async def test_openrouter_lowers_only_max_when_the_request_lists_fallback_models(
+    requested: str, sent: str, fallbacks: dict[str, object], use_async: bool
+):
+    assert await _efforts_sent_to_openrouter(requested, use_async=use_async, **fallbacks) == [sent]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("fallbacks", [{"models": []}, {"extra_body": {"models": []}}, {"extra_body": {}}])
+async def test_openrouter_keeps_max_when_no_fallback_model_is_listed(fallbacks: dict[str, object]):
+    assert await _efforts_sent_to_openrouter("max", **fallbacks) == ["max"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("use_async", [False, True])
+@pytest.mark.parametrize("in_extra_body", [False, True])
+@pytest.mark.parametrize(
+    ("reasoning", "sent"),
+    [({"effort": "xhigh"}, "xhigh"), ({"effort": "max"}, "max"), ({"effort": "low"}, "max"), ({"exclude": True}, "max")],
+)
+async def test_openrouter_lowers_max_only_to_match_an_xhigh_reasoning_object(
+    reasoning: dict[str, object], sent: str, in_extra_body: bool, use_async: bool
+):
+    request: Final = {"extra_body": {"reasoning": reasoning}} if in_extra_body else {"reasoning": reasoning}
+
+    assert await _efforts_sent_to_openrouter("max", use_async=use_async, **request) == [sent]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("in_extra_body", "sent"), [({}, "max"), ({"effort": "max"}, "max"), ({"effort": "xhigh"}, "xhigh")])
+async def test_openrouter_matches_max_to_the_reasoning_object_that_is_sent(in_extra_body: dict[str, object], sent: str):
+    request: Final = {"reasoning": {"effort": "xhigh"}, "extra_body": {"reasoning": in_extra_body}}
+
+    assert await _efforts_sent_to_openrouter("max", **request) == [sent]
+
+
+@pytest.mark.parametrize("class_extra_body", [{"reasoning": {"effort": "xhigh"}}, {"models": ["openai/gpt-5-nano"]}])
+@pytest.mark.parametrize("request_extra_body", [{}, {"extra_body": {"transforms": ["middle-out"]}}])
+def test_openrouter_lowers_max_for_class_level_extra_body(
+    class_extra_body: dict[str, object], request_extra_body: dict[str, dict[str, object]]
+):
+    class ConfigWithExtraBody(OpenrouterConfig):
+        extra_body = class_extra_body
+
+    target: Final = ChatCallTarget(
+        model="z-ai/glm-5.4",
+        api_key="<API_KEY>",
+        api_base=None,
+        headers=None,
+        optional_params={"reasoning_effort": "max", **copy.deepcopy(request_extra_body)},
+        litellm_params={},
+        stream=False,
+        extra_headers=None,
+    )
+
+    assert ConfigWithExtraBody().resolve_chat_call_target(target).optional_params == {
+        "reasoning_effort": "xhigh",
+        "extra_body": {**request_extra_body.get("extra_body", {}), **class_extra_body},
+    }
 
 
 def test_openrouter_reasoning_effort_max_does_not_mutate_caller_dict():
