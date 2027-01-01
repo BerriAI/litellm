@@ -1196,7 +1196,9 @@ async def test_over_budget_deployment_error_names_the_budget_it_crossed(disable_
         "arealtime_calls",
         "acreate_realtime_translation_client_secret",
         "arealtime_translation_calls",
+        "avideo_content",
         CallTypes.acreate_realtime_client_secret,
+        CallTypes.avideo_content,
     ],
 )
 async def test_payloadless_call_types_skip_standard_logging_payload_requirement(
