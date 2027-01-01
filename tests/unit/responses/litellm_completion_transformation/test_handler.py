@@ -24,6 +24,7 @@ from typing import Final
 from unittest.mock import patch
 
 import httpx
+import openai
 import pytest
 import respx
 
@@ -52,6 +53,7 @@ from litellm.responses.utils import ResponsesAPIRequestUtils
 from litellm.router_api import RoutingContext
 from litellm.router_utils.cooldown_handlers import _should_cooldown_deployment
 from litellm.types.caching import CachingSupportedCallTypes, LiteLLMCacheType
+from litellm.types.llms.openai import NOT_GIVEN as LITELLM_NOT_GIVEN
 from litellm.types.llms.openai import ResponsesAPIOptionalRequestParams, ResponsesAPIResponse
 from litellm.types.router import RetryPolicy
 from litellm.types.utils import ADDRESSED_RESPONSE_ID_FIELD, ChatCompletionDeltaToolCall, ModelResponseStream
@@ -235,6 +237,93 @@ async def test_bridged_turn_refuses_a_malformed_field_before_calling_the_provide
         code,
     )
     assert upstream.call_count == 0
+
+
+def _bridged_chat_stream(respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch, api_base: str) -> respx.Route:
+    monkeypatch.setenv("DISABLE_AIOHTTP_TRANSPORT", "True")
+    litellm.in_memory_llm_clients_cache.flush_cache()
+    chunk: Final = {"id": "chatcmpl-not-given", "created": 1, "model": "chat-model", "object": "chat.completion.chunk"}
+    frames: Final = (
+        {**chunk, "choices": [{"index": 0, "delta": {"role": "assistant", "content": "BANANA"}, "finish_reason": None}]},
+        {**chunk, "choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}]},
+        {**chunk, "choices": [], "usage": {"prompt_tokens": 3, "completion_tokens": 2, "total_tokens": 5}},
+    )
+    return respx_mock.post(api_base + "/chat/completions").mock(
+        return_value=httpx.Response(
+            200,
+            headers={"Content-Type": "text/event-stream"},
+            text="".join(f"data: {json.dumps(frame)}\n\n" for frame in frames) + "data: [DONE]\n\n",
+        )
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("asynchronous", [False, True], ids=["sync", "async"])
+@pytest.mark.parametrize("field", ["instructions", "truncation", "text"])
+@pytest.mark.parametrize(
+    "not_given", [openai.Omit(), openai.NOT_GIVEN, LITELLM_NOT_GIVEN], ids=["omit", "openai-not-given", "litellm-not-given"]
+)
+async def test_bridged_turn_answers_when_a_checked_field_is_an_sdk_not_given_marker(
+    respx_mock: respx.MockRouter,
+    monkeypatch: pytest.MonkeyPatch,
+    asynchronous: bool,
+    field: str,
+    not_given: object,
+) -> None:
+    api_base: Final = "http://provider.example/v1"
+    upstream: Final = _bridged_chat_reply(respx_mock, monkeypatch, api_base)
+    request: Final = {
+        "model": "openai/chat_completions/chat-model",
+        "api_base": api_base,
+        "api_key": "test-key",
+        "input": "Reply with exactly the word BANANA.",
+        field: not_given,
+    }
+
+    result: Final = await litellm.aresponses(**request) if asynchronous else litellm.responses(**request)
+
+    sent: Final = json.loads(upstream.calls.last.request.content)
+    assert upstream.call_count == 1
+    assert [message["role"] for message in sent["messages"]] == ["user"]
+    assert "response_format" not in sent
+    assert result.output[0].content[0].text == "BANANA"
+    assert result.model_dump(exclude_none=True).get(field) in (None, {})
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("asynchronous", [False, True], ids=["sync", "async"])
+@pytest.mark.parametrize("field", ["instructions", "truncation", "text"])
+@pytest.mark.parametrize(
+    "not_given", [openai.Omit(), openai.NOT_GIVEN, LITELLM_NOT_GIVEN], ids=["omit", "openai-not-given", "litellm-not-given"]
+)
+async def test_streamed_bridged_turn_completes_when_a_checked_field_is_an_sdk_not_given_marker(
+    respx_mock: respx.MockRouter,
+    monkeypatch: pytest.MonkeyPatch,
+    asynchronous: bool,
+    field: str,
+    not_given: object,
+) -> None:
+    api_base: Final = "http://provider.example/v1"
+    upstream: Final = _bridged_chat_stream(respx_mock, monkeypatch, api_base)
+    request: Final = {
+        "model": "openai/chat_completions/chat-model",
+        "api_base": api_base,
+        "api_key": "test-key",
+        "input": "Reply with exactly the word BANANA.",
+        "stream": True,
+        field: not_given,
+    }
+
+    result: Final = await litellm.aresponses(**request) if asynchronous else litellm.responses(**request)
+    events: Final = [event async for event in result] if asynchronous else list(result)
+
+    sent: Final = json.loads(upstream.calls.last.request.content)
+    assert upstream.call_count == 1
+    assert [message["role"] for message in sent["messages"]] == ["user"]
+    assert "response_format" not in sent
+    assert "".join(event.delta for event in events if event.type == "response.output_text.delta") == "BANANA"
+    assert events[-1].type == "response.completed"
+    assert events[-1].response.model_dump(exclude_none=True).get(field) in (None, {})
 
 
 @pytest.mark.parametrize(("field", "value", "code"), _MALFORMED_BRIDGE_FIELDS)
