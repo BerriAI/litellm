@@ -309,3 +309,40 @@ def test_transform_request_strips_azure_auth_params_for_azure_model_prefix() -> 
     )
 
     assert result["extra_body"] == {"custom_key": "kept"}
+
+
+def test_convert_content_base64_file_block_becomes_input_file_with_data_url() -> None:
+    handler: Final = LiteLLMResponsesTransformationHandler()
+
+    result: Final = handler._convert_content_to_responses_format(
+        [{"type": "file", "source_type": "base64", "data": "QUJD", "mime_type": "application/pdf"}],
+        "user",
+    )
+
+    assert result == [
+        {"type": "input_file", "filename": "document.pdf", "file_data": "data:application/pdf;base64,QUJD"}
+    ]
+
+
+def test_convert_content_base64_image_block_becomes_input_image_with_data_url() -> None:
+    handler: Final = LiteLLMResponsesTransformationHandler()
+
+    result: Final = handler._convert_content_to_responses_format(
+        [{"type": "image", "source_type": "base64", "data": "QUJD", "mime_type": "image/png"}],
+        "user",
+    )
+
+    assert result == [{"type": "input_image", "image_url": "data:image/png;base64,QUJD"}]
+
+
+def test_convert_content_nested_file_block_still_uses_file_value() -> None:
+    handler: Final = LiteLLMResponsesTransformationHandler()
+
+    result: Final = handler._convert_content_to_responses_format(
+        [{"type": "file", "file": {"file_data": "data:application/pdf;base64,QUJD", "filename": "a.pdf"}}],
+        "user",
+    )
+
+    assert result == [
+        {"type": "input_file", "file_data": "data:application/pdf;base64,QUJD", "filename": "a.pdf"}
+    ]
