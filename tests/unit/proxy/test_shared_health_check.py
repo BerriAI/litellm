@@ -367,6 +367,7 @@ class TestSharedHealthCheckManager:
             "other_pod",  # Iteration 1: lock check (still held)
             None,  # Iteration 2: cache check
             "other_pod",  # Iteration 2: lock check (still held)
+            None,  # Final cache read before fallback
         ]
         mock_redis_cache.async_set_cache.return_value = False  # Lock acquisition fails
 
@@ -410,6 +411,7 @@ class TestSharedHealthCheckManager:
             None,  # Initial cache check
             None,  # Iteration 1: cache check (still no cache)
             None,  # Iteration 1: lock check -> lock gone (holder crashed)
+            None,  # Final cache read before fallback
         ]
         mock_redis_cache.async_set_cache.return_value = False  # Lock acquisition fails
 
@@ -594,3 +596,43 @@ class TestSharedHealthCheckManager:
         assert status["redis_available"] is False
         assert status["lock_ttl"] == 60
         assert status["cache_ttl"] == 300
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("acquired", [True, False], ids=["after-lock", "after-poll"])
+    @pytest.mark.parametrize("result", ["healthy", "unhealthy", "empty", "expired", "miss"])
+    async def test_recheck_before_probe(self, mock_redis_cache, acquired, result):
+        manager = SharedHealthCheckManager(redis_cache=mock_redis_cache, lock_ttl=5)
+        healthy = [{"model": "alpha"}] if result == "healthy" else []
+        unhealthy = [{"model": "alpha"}] if result == "unhealthy" else []
+        peer = None if result == "miss" else {
+            "healthy_endpoints": healthy,
+            "unhealthy_endpoints": unhealthy,
+            "timestamp": 0 if result == "expired" else 600,
+        }
+        results = iter([None, peer] if acquired else [None, None, peer])
+
+        def read(key):
+            if key == manager.get_health_check_lock_key():
+                return manager.pod_id if acquired else None
+            return next(results, None)
+
+        mock_redis_cache.async_set_cache.return_value = acquired
+        mock_redis_cache.async_get_cache.side_effect = read
+        with (
+            patch("litellm.proxy.health_check_utils.shared_health_check_manager.time") as clock,
+            patch("asyncio.sleep", AsyncMock()),
+            patch("litellm.proxy.health_check_utils.shared_health_check_manager.perform_health_check") as probe,
+        ):
+            clock.time.return_value = 600
+            probe.return_value = ([{"model": "local"}], [], {})
+            actual = await manager.perform_shared_health_check([{"model_name": "alpha"}])
+        if result in ("miss", "expired"):
+            probe.assert_awaited_once()
+            assert actual == probe.return_value
+        else:
+            probe.assert_not_awaited()
+            assert actual == (healthy, unhealthy, {})
+        if acquired:
+            mock_redis_cache.async_delete_cache.assert_awaited_once_with(manager.get_health_check_lock_key())
+        else:
+            mock_redis_cache.async_delete_cache.assert_not_awaited()

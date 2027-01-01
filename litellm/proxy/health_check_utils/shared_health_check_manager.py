@@ -234,6 +234,11 @@ class SharedHealthCheckManager:
 
         if lock_acquired:
             try:
+                # Another pod may have published and unlocked after our first miss.
+                after_lock: Final = await self.get_cached_health_check_results()
+                if after_lock is not None:
+                    return after_lock.get("healthy_endpoints", []), after_lock.get("unhealthy_endpoints", []), {}
+
                 # We have the lock, run health check
                 verbose_proxy_logger.info(
                     "Pod %s running health check for %d models",
@@ -313,6 +318,11 @@ class SharedHealthCheckManager:
                 except Exception:
                     # Redis hiccup — continue polling rather than crashing out
                     pass
+
+            # Publication may have raced the last poll and the lock read.
+            after_poll: Final = await self.get_cached_health_check_results()
+            if after_poll is not None:
+                return after_poll.get("healthy_endpoints", []), after_poll.get("unhealthy_endpoints", []), {}
 
             # Exhausted wait — fall back to local health check
             verbose_proxy_logger.warning(
