@@ -5,8 +5,9 @@ import pytest
 from pydantic import TypeAdapter
 
 from litellm import completion_cost, cost_per_token, get_model_info
+from litellm.cost.realtime.calculator import handle_realtime_stream_cost_calculation
 from litellm.litellm_core_utils.get_llm_provider_logic import get_llm_provider
-from litellm.types.utils import TranscriptionResponse
+from litellm.types.utils import TranscriptionResponse, Usage
 
 REPO_ROOT: Final = Path(__file__).parents[4]
 MAIN_COST_MAP: Final = REPO_ROOT / "model_prices_and_context_window.json"
@@ -30,7 +31,9 @@ TOKEN_PRICED_NAMES: Final = (
     "claude-opus-5-5-fast",
 )
 GROK_4_20_NAMES: Final = ("grok-4-20-reasoning", "grok-4-20-non-reasoning")
-CATALOG_NAMES: Final = TOKEN_PRICED_NAMES + ("whisper",)
+LIVE_REALTIME_NAMES: Final = ("gpt-live-1", "gpt-live-1.1", "gpt-live-1.2")
+LIVE_NAMES: Final = (*LIVE_REALTIME_NAMES, "gpt-live-transcribe")
+CATALOG_NAMES: Final = TOKEN_PRICED_NAMES + ("whisper", *LIVE_NAMES)
 
 
 def _cost_map_entry(path: Path, catalog_name: str) -> dict[str, object]:
@@ -100,6 +103,37 @@ def test_azure_ai_whisper_catalog_name_is_priced_per_second() -> None:
     one_hour_cost: Final = _whisper_transcription_cost(AN_HOUR_IN_SECONDS)
     assert one_second_cost > 0
     assert one_hour_cost == pytest.approx(AN_HOUR_IN_SECONDS * one_second_cost)
+
+
+@pytest.mark.usefixtures("local_model_cost_map")
+@pytest.mark.parametrize("catalog_name", LIVE_NAMES)
+def test_azure_ai_live_catalog_name_resolves_to_its_own_entry_at_the_azure_rate(catalog_name: str) -> None:
+    entry: Final = get_model_info(f"azure_ai/{catalog_name}")
+    azure_entry: Final = get_model_info(f"azure/{catalog_name}")
+
+    assert entry["key"] == f"azure_ai/{catalog_name}"
+    assert entry["litellm_provider"] == "azure_ai"
+    assert entry["input_cost_per_second"] == azure_entry["input_cost_per_second"]
+    assert entry["mode"] == azure_entry["mode"]
+    assert entry["supported_endpoints"] == azure_entry["supported_endpoints"]
+
+
+@pytest.mark.usefixtures("local_model_cost_map")
+@pytest.mark.parametrize("catalog_name", LIVE_REALTIME_NAMES)
+def test_azure_ai_live_catalog_name_bills_a_closed_session_at_its_second_rate(catalog_name: str) -> None:
+    entry: Final = get_model_info(f"azure_ai/{catalog_name}")
+    results: Final = [
+        {"type": "session.started", "session": {"model": catalog_name}},
+        {"type": "session.closed", "usage": {"seconds": AN_HOUR_IN_SECONDS}},
+    ]
+    cost: Final = handle_realtime_stream_cost_calculation(
+        results=results,
+        combined_usage_object=Usage(),
+        custom_llm_provider="azure_ai",
+        litellm_model_name=f"azure_ai/{catalog_name}",
+    )
+
+    assert cost == pytest.approx(AN_HOUR_IN_SECONDS * entry["input_cost_per_second"])
 
 
 @pytest.mark.parametrize("catalog_name", CATALOG_NAMES)

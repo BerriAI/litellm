@@ -606,7 +606,7 @@
         "ocr": true,
         "search": false,
         "moderations": false,
-        "realtime": false,
+        "realtime": true,
         "video_generations": false,
         "batches": true,
         "messages": true,
