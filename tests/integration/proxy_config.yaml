@@ -161,6 +161,16 @@ model_list:
       model: anthropic/claude-opus-5-5
       api_base: http://127.0.0.1:8191
       api_key: synthetic-anthropic-key
+  - model_name: anthropic/claude-sonnet-5-6
+    litellm_params:
+      model: anthropic/claude-sonnet-5-6
+      api_base: http://127.0.0.1:8191
+      api_key: synthetic-anthropic-key
+  - model_name: anthropic/claude-opus-5-6
+    litellm_params:
+      model: anthropic/claude-opus-5-6
+      api_base: http://127.0.0.1:8191
+      api_key: synthetic-anthropic-key
   - model_name: anthropic/claude-fable-5-1
     litellm_params:
       model: anthropic/claude-fable-5-1
@@ -488,6 +498,20 @@ model_list:
   - model_name: vertex_ai/claude-opus-5-5@default
     litellm_params:
       model: vertex_ai/claude-opus-5-5@default
+      api_base: http://127.0.0.1:8191
+      vertex_project: synthetic-vertex-project
+      vertex_location: global
+      vertex_credentials: '{"type": "external_account", "audience": "synthetic-vertex-audience", "subject_token_type": "urn:ietf:params:oauth:token-type:jwt", "token_url": "http://127.0.0.1:8190/_oauth/token", "credential_source": {"url": "http://127.0.0.1:8190/health"}}'
+  - model_name: vertex_ai/claude-sonnet-5-6@default
+    litellm_params:
+      model: vertex_ai/claude-sonnet-5-6@default
+      api_base: http://127.0.0.1:8191
+      vertex_project: synthetic-vertex-project
+      vertex_location: global
+      vertex_credentials: '{"type": "external_account", "audience": "synthetic-vertex-audience", "subject_token_type": "urn:ietf:params:oauth:token-type:jwt", "token_url": "http://127.0.0.1:8190/_oauth/token", "credential_source": {"url": "http://127.0.0.1:8190/health"}}'
+  - model_name: vertex_ai/claude-opus-5-6@default
+    litellm_params:
+      model: vertex_ai/claude-opus-5-6@default
       api_base: http://127.0.0.1:8191
       vertex_project: synthetic-vertex-project
       vertex_location: global

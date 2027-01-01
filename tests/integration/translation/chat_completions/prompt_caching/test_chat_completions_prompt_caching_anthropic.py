@@ -5,7 +5,10 @@ import pytest
 from integration._support.client import Gateway
 from integration._support.provider import SharedProvider
 from integration.translation.case import TranslationTestCase
-from integration.translation.chat_completions.bases.anthropic import CLAUDE_SONNET_5_5_TEST_CASE
+from integration.translation.chat_completions.bases.anthropic import (
+    CLAUDE_SONNET_5_5_TEST_CASE,
+    CLAUDE_SONNET_5_6_TEST_CASE,
+)
 from integration.translation.runner import assert_translation
 
 CLAUDE_SONNET_5_5_CACHE_HIT_THINKING_SIGNATURE_0: Final = (
@@ -217,6 +220,130 @@ CLAUDE_SONNET_5_5_CACHE_HIT_TEST_CASE: Final = replace(
             "cache_read_input_tokens": 876,
             "inference_geo": "global",
             "service_tier": "standard",
+        },
+    },
+)
+
+
+CLAUDE_SONNET_5_6_CACHE_HIT_THINKING_SIGNATURE_0: Final = (
+    "CAQSoAcKEAgkGAI4AUIIdGhpbmtpbmcSDGSi34IpQ8IjhmYQOBoM689DpOhxcVqrgPkCIjDjDmrKJTpe/CZ08Nrx04UXU3Qr7UJZSaiGZ3Kb"
+    "ypQv+omICmnQAL4cV5yvttS+G4wqvQaLOXG1wxmCJAA1tGOtjbU9K+7E+FuvsYYtifmaEhxBXsH8u8bf4snIjujmGQ5tV34lQthLdv/h8me4"
+    "GRfme0xsDMfVXv48kIgmvz6N7y5WYqH09EE63MX/uKj+EQKQsB+IjdgDrbB/paBlKrrF5rHXTEfM5IETRNOre+iVESBmToyQYYcbe4QG02Pr"
+    "qvRrglb8rUyKmItJSAgMVDdjpYwAgAipOdCh7f38jr/zAZcYkFUERkIShIvdCJWm3Ra7+D2nH1hv86Oo6M4FmKkOf24qiDfMtd5IBoT9JL6F"
+    "rPupLzUymVhwOnUk0uYmv77YBP/s6Ej+VIef3dKf75fp+ILoQfTAhBClClH1YJA18I/83QiUcImHgSKkA3keKdxavFpY8kjqYna0hua4TrwT"
+    "73C5p20RDcPCyBMve68/iWGiVFpOyhZLYJMmOSBjICO8cElqWWdo14S0fVa1zkdgQjWBV8iRsuGjrSitaaxQiAwJSX20E4TIOm/eNH0PZ0XA"
+    "wIipaDYqjxHI08kAXi0PE+C8K9Ad1URyh+FXJgiUJw2fpOoyR/TbsiKsjQWoaoFcYpD3f1UBMTTzcknA5qZXq/KxIvNtfwFBXfNZG8wCjXM8"
+    "0vjq++6bWBd4e3FfMCgXgJY4BxrhhkizMjXlM91SoXQHZDno39G7MmmDjdrFyaLi0HOiGMAaAh2NvvJkPH80S+QTmvfyZfJ1dlTQ77BJE73T"
+    "j0VNaBrG93vOg1iN0kRlrD3hkIjVPMiTsnLr70uqzTndjlbWfT4yBBzgsmC1D51lgrfjvyqAiJhEDnQWMgL/M32ZnM3g63JmQ4VDW/zqywDv"
+    "kAxCpDWT9CQGCXTQBMJWb7y+zzIxyJdio7m535TDW8ObQRxhbfWAnmI3/iQzFX7QBjgOIpWcjEQG4zPa7eSCpK08pZ0SJbJ4gp+02Mtwedlt"
+    "d48KU3CvcuLu141AG+xQX3IvYj0HsZ7xSocdRdJdMAOWymaNQtENXiSU5YO5SBfW1IIOww4rgYVyK0vuBm3HkM8xDeorPbtbrJpiQ1TbA6cq"
+    "ye1z8RiH129IVJ3jXXbuzDc/ZU/GJB2BxPCFrW66Xa/ey2SklGcBjuhtGAE="
+)
+
+CLAUDE_SONNET_5_6_CACHE_HIT_TEST_CASE: Final = replace(
+    CLAUDE_SONNET_5_6_TEST_CASE,
+    scenario="prompt_cache_hit",
+    mock_provider_response={
+        **CLAUDE_SONNET_5_6_TEST_CASE.mock_provider_response,
+        **{
+            "id": "msg_011CiGxVoffsdcjNaBqQgNhF",
+            "content": [
+                {
+                    "type": "thinking",
+                    "thinking": "I'll read the validation file first, since that's what's been asked, and I'm checking line 18 and the whole file. Before I choose a range, I need to consider zero, negative, and non-integer inputs. The range I'm settling on is 1 to 60.\n\n",
+                    "signature": CLAUDE_SONNET_5_6_CACHE_HIT_THINKING_SIGNATURE_0,
+                },
+                {
+                    "type": "text",
+                    "text": "I'll read `shop/validation.py` first, since it defines `validate_quantity` (line 18). I'll check how it treats zero, negative values and non-integers such as `1.5`, `\"2\"` or `True`.",
+                },
+                {
+                    "type": "tool_use",
+                    "id": "toolu_017oBPQCeTn2Rdd6HCxFbh24",
+                    "name": "read_file",
+                    "input": {"path": "shop/validation.py", "start_line": 1, "end_line": 60},
+                    "caller": {"type": "direct"},
+                },
+            ],
+            "container": None,
+            "stop_reason": "tool_use",
+            "stop_sequence": None,
+            "stop_details": None,
+            "usage": {
+                "input_tokens": 4,
+                "cache_creation_input_tokens": 0,
+                "cache_read_input_tokens": 875,
+                "cache_creation": {"ephemeral_5m_input_tokens": 0, "ephemeral_1h_input_tokens": 0},
+                "output_tokens": 252,
+                "output_tokens_details": {"thinking_tokens": 83},
+                "service_tier": "standard",
+                "inference_geo": "global",
+                "speed": "standard",
+            },
+            "diagnostics": None,
+        },
+    },
+    expected_litellm_response={
+        **CLAUDE_SONNET_5_6_TEST_CASE.expected_litellm_response,
+        **{
+            "choices": [
+                {
+                    "finish_reason": "tool_calls",
+                    "index": 0,
+                    "message": {
+                        "content": "I'll read `shop/validation.py` first, since it defines `validate_quantity` (line 18). I'll check how it treats zero, negative values and non-integers such as `1.5`, `\"2\"` or `True`.",
+                        "role": "assistant",
+                        "tool_calls": [
+                            {
+                                "index": 2,
+                                "caller": {"type": "direct"},
+                                "function": {
+                                    "arguments": '{"path": "shop/validation.py", "start_line": 1, "end_line": 60}',
+                                    "name": "read_file",
+                                },
+                                "id": "toolu_017oBPQCeTn2Rdd6HCxFbh24",
+                                "type": "function",
+                            }
+                        ],
+                        "reasoning_content": "I'll read the validation file first, since that's what's been asked, and I'm checking line 18 and the whole file. Before I choose a range, I need to consider zero, negative, and non-integer inputs. The range I'm settling on is 1 to 60.\n\n",
+                        "thinking_blocks": [
+                            {
+                                "type": "thinking",
+                                "thinking": "I'll read the validation file first, since that's what's been asked, and I'm checking line 18 and the whole file. Before I choose a range, I need to consider zero, negative, and non-integer inputs. The range I'm settling on is 1 to 60.\n\n",
+                                "signature": CLAUDE_SONNET_5_6_CACHE_HIT_THINKING_SIGNATURE_0,
+                            }
+                        ],
+                        "provider_specific_fields": {
+                            "citations": None,
+                            "thinking_blocks": [
+                                {
+                                    "type": "thinking",
+                                    "thinking": "I'll read the validation file first, since that's what's been asked, and I'm checking line 18 and the whole file. Before I choose a range, I need to consider zero, negative, and non-integer inputs. The range I'm settling on is 1 to 60.\n\n",
+                                    "signature": CLAUDE_SONNET_5_6_CACHE_HIT_THINKING_SIGNATURE_0,
+                                }
+                            ],
+                        },
+                    },
+                }
+            ],
+            "usage": {
+                "completion_tokens": 252,
+                "prompt_tokens": 879,
+                "total_tokens": 1131,
+                "completion_tokens_details": {"reasoning_tokens": 83, "text_tokens": 169},
+                "prompt_tokens_details": {
+                    "cached_tokens": 875,
+                    "text_tokens": 4,
+                    "cache_write_tokens": 0,
+                    "cache_creation_tokens": 0,
+                    "cache_creation_token_details": {"ephemeral_5m_input_tokens": 0, "ephemeral_1h_input_tokens": 0},
+                },
+                "cache_creation_input_tokens": 0,
+                "cache_read_input_tokens": 875,
+                "inference_geo": "global",
+                "speed": "standard",
+                "service_tier": "standard",
+            },
         },
     },
 )

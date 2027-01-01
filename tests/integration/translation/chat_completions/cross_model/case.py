@@ -138,6 +138,16 @@ MID: Final[tuple[AgentCases, ...]] = (
         anthropic.CLAUDE_SONNET_5_5_AGENT_STREAMING_TEST_CASE,
     ),
     (
+        anthropic.CLAUDE_SONNET_5_6_AGENT_TEST_CASE,
+        anthropic.CLAUDE_SONNET_5_6_AGENT_FOLLOWUP_TEST_CASE,
+        anthropic.CLAUDE_SONNET_5_6_AGENT_STREAMING_TEST_CASE,
+    ),
+    (
+        anthropic.CLAUDE_OPUS_5_6_AGENT_TEST_CASE,
+        anthropic.CLAUDE_OPUS_5_6_AGENT_FOLLOWUP_TEST_CASE,
+        anthropic.CLAUDE_OPUS_5_6_AGENT_STREAMING_TEST_CASE,
+    ),
+    (
         bedrock_converse.CLAUDE_OPUS_5_TEST_CASE,
         bedrock_converse.CLAUDE_OPUS_5_AGENT_FOLLOWUP_TEST_CASE,
         bedrock_converse.CLAUDE_OPUS_5_AGENT_STREAMING_TEST_CASE,
@@ -192,6 +202,16 @@ MID: Final[tuple[AgentCases, ...]] = (
         vertex_ai.CLAUDE_SONNET_5_5_AGENT_TEST_CASE,
         vertex_ai.CLAUDE_SONNET_5_5_AGENT_FOLLOWUP_TEST_CASE,
         vertex_ai.CLAUDE_SONNET_5_5_AGENT_STREAMING_TEST_CASE,
+    ),
+    (
+        vertex_ai.CLAUDE_SONNET_5_6_AGENT_TEST_CASE,
+        vertex_ai.CLAUDE_SONNET_5_6_AGENT_FOLLOWUP_TEST_CASE,
+        vertex_ai.CLAUDE_SONNET_5_6_AGENT_STREAMING_TEST_CASE,
+    ),
+    (
+        vertex_ai.CLAUDE_OPUS_5_6_AGENT_TEST_CASE,
+        vertex_ai.CLAUDE_OPUS_5_6_AGENT_FOLLOWUP_TEST_CASE,
+        vertex_ai.CLAUDE_OPUS_5_6_AGENT_STREAMING_TEST_CASE,
     ),
     (
         vertex_ai.GEMINI_3_8_FLASH_AGENT_TEST_CASE,

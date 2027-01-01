@@ -7,7 +7,10 @@ import pytest
 from integration._support.client import Gateway
 from integration._support.provider import SharedProvider
 from integration.translation.case import TranslationTestCase
-from integration.translation.responses.bases.anthropic import CLAUDE_SONNET_5_5_TEST_CASE
+from integration.translation.responses.bases.anthropic import (
+    CLAUDE_SONNET_5_5_TEST_CASE,
+    CLAUDE_SONNET_5_6_TEST_CASE,
+)
 from integration.translation.runner import assert_translation
 
 CLAUDE_SONNET_5_5_CACHE_HIT_THINKING_SIGNATURE_0: Final = (
@@ -194,6 +197,140 @@ CLAUDE_SONNET_5_5_CACHE_HIT_TEST_CASE: Final = replace(
                     "signature": CLAUDE_SONNET_5_5_CACHE_HIT_THINKING_SIGNATURE_1,
                 },
             ],
+        },
+    },
+)
+
+
+CLAUDE_SONNET_5_6_CACHE_HIT_THINKING_SIGNATURE_0: Final = (
+    "CAQSvAcKEAgkGAI4AUIIdGhpbmtpbmcSDA0/EVUdQa4UXW8FzxoMA5y51NFiRq6hvpcqIjD8utVui5o758IU8w0JO3eLBOgeA6kGB59+ofhX"
+    "+J2Qn8xWgCWvJ8xYgGv8UfgzqfYq2QastvSeAKLvc+ZCA/VfiNKWeN/dAF5G7UjeSaTvucaVUE1NhLBewjMqZZsNROAoN0ZNS1jzJ5NgYG0S"
+    "moPwxMZASaZKJg8rBDf5LpXAr3F2t+2br72VuyGZgdmsvi2hkm1Bsc8m7tUkfreeLf37a23pJ+/iNkkpXcC4py6errbong2QKp3r67Ek6jeq"
+    "GEUH3GeX0erBjMBRUNyfbt2PmbfeAK3JUnY9QQFRFhzckottGSFQdB81txPiqYUMJimmrn3WbMVmm1yJT+9MuOGebwXezZxPLgXaYTy2m2wp"
+    "xZaWm99zPrDK8I0X2Kj0quoMpErUJIjT8XhG/O0e3rvJ9ZPIh7wu/rf+YegePAAhJVGlwqXXjsTC7i/alkvVF+z9C5OTsN/XMzkT2WWQoAzp"
+    "hmhJXgyL6K3lck0uP5mBdUITcUC4s764KiDMYTmOU+PB/Z1DhlC3OoQTA52GNrXmUfzxEGJfpUFnQw6np40UNJKqPbY4QSmv5x5sQF6v2wHJ"
+    "8kdFOXPcZSeY3bNmvfl+YtmBHDP+63VB+sxA2Jjb12PNXgnpO7B8QgllDuSuFpafp/AS4Fj+k1PuwujjBB6uNa7RmdLCgmLG1Q7ijLkzaQeN"
+    "rAx+G312QQzuS9qzLg6NZp9CLAWbDD97QeizIGeX6g3vbPpq08pNfDSSPBkRwQGgytYreKve2/LQcib47ZFzhkWoqI24MQJiwqBaGOxufVWE"
+    "wjOaUl02r9XrCHAb5wS1ZRKMMHkfjpFSJH9tc3/vKQbWUBjzWfXUxukrrI7dPOVbmso91JZP0yv/HMdJHGZ00/iXnp09dBO4oomHOTvl6VJq"
+    "+KjKrH02vTe/24Qv3v7zCv6nvJbgmG7VGT3OL0nV7iM0ox8yY6VlejvJYXU7/ltney7rWuLpGaeAb+/Z0zhq7tdC/hlAuVvDtzfUjL9Zdvk+"
+    "o+pKKcwhOQR+kSH6rudRYABT6m708oA484E/x99vGStel87z6qvP4qr7LlO3BX4dgj3EB9prFtJaQJ+rv5T+xJ1k/vSOsaQlnu61904mxxTA"
+    "TyAb4SjqsEJKbPV3FJLARP/feF+hIwA0KCmVi0kUZsnAuya3P8ZFJPNjjHgyVuPEFiX/QxZHOyuIfgrZwfbjX6sBhaGgBRgB"
+)
+
+CLAUDE_SONNET_5_6_CACHE_HIT_TEST_CASE: Final = replace(
+    CLAUDE_SONNET_5_6_TEST_CASE,
+    scenario="prompt_cache_hit",
+    mock_provider_response={
+        **CLAUDE_SONNET_5_6_TEST_CASE.mock_provider_response,
+        **{
+            "id": "msg_011CiGxYAx9NKszPN3vimM9g",
+            "content": [
+                {
+                    "type": "thinking",
+                    "thinking": "I'll read shop/validation.py, lines 1 to 60, since I don't know where the relevant code starts. The system prompt also asks me to say which file I'm reading before making the call. I should keep zero, negative, and non-integer quantities in mind when deciding what to look for. The user only asked for the validation file first, so I'll do just that read and nothing more, and no time estimate is needed.\n\n",
+                    "signature": CLAUDE_SONNET_5_6_CACHE_HIT_THINKING_SIGNATURE_0,
+                },
+                {
+                    "type": "text",
+                    "text": 'Next I\'ll read `shop/validation.py`, where `validate_quantity` is defined, to see how it treats zero, negative numbers and non-integers such as 1.5, `True` or `"2"`.',
+                },
+                {
+                    "type": "tool_use",
+                    "id": "toolu_01WF8M4S3enANEu3oNTWHbU3",
+                    "name": "read_file",
+                    "input": {"path": "shop/validation.py", "start_line": 1, "end_line": 60},
+                    "caller": {"type": "direct"},
+                },
+            ],
+            "container": None,
+            "stop_reason": "tool_use",
+            "stop_sequence": None,
+            "stop_details": None,
+            "usage": {
+                "input_tokens": 4,
+                "cache_creation_input_tokens": 0,
+                "cache_read_input_tokens": 872,
+                "cache_creation": {"ephemeral_5m_input_tokens": 0, "ephemeral_1h_input_tokens": 0},
+                "output_tokens": 257,
+                "output_tokens_details": {"thinking_tokens": 92},
+                "service_tier": "standard",
+                "inference_geo": "global",
+                "speed": "standard",
+            },
+            "diagnostics": None,
+        },
+    },
+    expected_litellm_response={
+        **CLAUDE_SONNET_5_6_TEST_CASE.expected_litellm_response,
+        **{
+            "output": [
+                {
+                    "type": "reasoning",
+                    "id": ANY,
+                    "status": "completed",
+                    "role": "assistant",
+                    "content": [
+                        {
+                            "type": "output_text",
+                            "text": "I'll read shop/validation.py, lines 1 to 60, since I don't know where the relevant code starts. The system prompt also asks me to say which file I'm reading before making the call. I should keep zero, negative, and non-integer quantities in mind when deciding what to look for. The user only asked for the validation file first, so I'll do just that read and nothing more, and no time estimate is needed.\n\n",
+                            "annotations": [],
+                        }
+                    ],
+                    "phase": None,
+                    "encrypted_content": '[{"type":"thinking","thinking":"I\'ll read shop/validation.py, lines 1 to 60, since I don\'t know where the relevant code starts. The system prompt also asks me to say which file I\'m reading before making the call. I should keep zero, negative, and non-integer quantities in mind when deciding what to look for. The user only asked for the validation file first, so I\'ll do just that read and nothing more, and no time estimate is needed.\\n\\n","signature":"CAQSvAcKEAgkGAI4AUIIdGhpbmtpbmcSDA0/EVUdQa4UXW8FzxoMA5y51NFiRq6hvpcqIjD8utVui5o758IU8w0JO3eLBOgeA6kGB59+ofhX+J2Qn8xWgCWvJ8xYgGv8UfgzqfYq2QastvSeAKLvc+ZCA/VfiNKWeN/dAF5G7UjeSaTvucaVUE1NhLBewjMqZZsNROAoN0ZNS1jzJ5NgYG0SmoPwxMZASaZKJg8rBDf5LpXAr3F2t+2br72VuyGZgdmsvi2hkm1Bsc8m7tUkfreeLf37a23pJ+/iNkkpXcC4py6errbong2QKp3r67Ek6jeqGEUH3GeX0erBjMBRUNyfbt2PmbfeAK3JUnY9QQFRFhzckottGSFQdB81txPiqYUMJimmrn3WbMVmm1yJT+9MuOGebwXezZxPLgXaYTy2m2wpxZaWm99zPrDK8I0X2Kj0quoMpErUJIjT8XhG/O0e3rvJ9ZPIh7wu/rf+YegePAAhJVGlwqXXjsTC7i/alkvVF+z9C5OTsN/XMzkT2WWQoAzphmhJXgyL6K3lck0uP5mBdUITcUC4s764KiDMYTmOU+PB/Z1DhlC3OoQTA52GNrXmUfzxEGJfpUFnQw6np40UNJKqPbY4QSmv5x5sQF6v2wHJ8kdFOXPcZSeY3bNmvfl+YtmBHDP+63VB+sxA2Jjb12PNXgnpO7B8QgllDuSuFpafp/AS4Fj+k1PuwujjBB6uNa7RmdLCgmLG1Q7ijLkzaQeNrAx+G312QQzuS9qzLg6NZp9CLAWbDD97QeizIGeX6g3vbPpq08pNfDSSPBkRwQGgytYreKve2/LQcib47ZFzhkWoqI24MQJiwqBaGOxufVWEwjOaUl02r9XrCHAb5wS1ZRKMMHkfjpFSJH9tc3/vKQbWUBjzWfXUxukrrI7dPOVbmso91JZP0yv/HMdJHGZ00/iXnp09dBO4oomHOTvl6VJq+KjKrH02vTe/24Qv3v7zCv6nvJbgmG7VGT3OL0nV7iM0ox8yY6VlejvJYXU7/ltney7rWuLpGaeAb+/Z0zhq7tdC/hlAuVvDtzfUjL9Zdvk+o+pKKcwhOQR+kSH6rudRYABT6m708oA484E/x99vGStel87z6qvP4qr7LlO3BX4dgj3EB9prFtJaQJ+rv5T+xJ1k/vSOsaQlnu61904mxxTATyAb4SjqsEJKbPV3FJLARP/feF+hIwA0KCmVi0kUZsnAuya3P8ZFJPNjjHgyVuPEFiX/QxZHOyuIfgrZwfbjX6sBhaGgBRgB"}]',
+                },
+                {
+                    "type": "message",
+                    "id": ANY,
+                    "status": "completed",
+                    "role": "assistant",
+                    "content": [
+                        {
+                            "type": "output_text",
+                            "text": 'Next I\'ll read `shop/validation.py`, where `validate_quantity` is defined, to see how it treats zero, negative numbers and non-integers such as 1.5, `True` or `"2"`.',
+                            "annotations": [],
+                        }
+                    ],
+                    "phase": None,
+                },
+                {
+                    "arguments": '{"path": "shop/validation.py", "start_line": 1, "end_line": 60}',
+                    "call_id": "toolu_01WF8M4S3enANEu3oNTWHbU3",
+                    "name": "read_file",
+                    "type": "function_call",
+                    "id": "fc_toolu_01WF8M4S3enANEu3oNTWHbU3",
+                    "namespace": None,
+                    "status": "completed",
+                },
+            ],
+            "status": "completed",
+            "usage": {
+                "input_tokens": 876,
+                "input_tokens_details": {
+                    "audio_tokens": None,
+                    "cached_tokens": 872,
+                    "cached_tokens_details": None,
+                    "cache_write_tokens": 0,
+                    "image_tokens": None,
+                    "text_tokens": 4,
+                    "video_tokens": None,
+                },
+                "output_tokens": 257,
+                "output_tokens_details": {"audio_tokens": None, "reasoning_tokens": 92, "text_tokens": 165},
+                "total_tokens": 1133,
+                "cost": 0.0026652000000000004,
+                "speed": "standard",
+            },
+            "provider_specific_fields": {
+                "citations": None,
+                "thinking_blocks": [
+                    {
+                        "type": "thinking",
+                        "thinking": "I'll read shop/validation.py, lines 1 to 60, since I don't know where the relevant code starts. The system prompt also asks me to say which file I'm reading before making the call. I should keep zero, negative, and non-integer quantities in mind when deciding what to look for. The user only asked for the validation file first, so I'll do just that read and nothing more, and no time estimate is needed.\n\n",
+                        "signature": CLAUDE_SONNET_5_6_CACHE_HIT_THINKING_SIGNATURE_0,
+                    }
+                ],
+            },
         },
     },
 )
