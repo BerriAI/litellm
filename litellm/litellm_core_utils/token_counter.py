@@ -3081,6 +3081,8 @@ def _format_type(props: object, indent: int) -> str:
         return "boolean"
     elif type == "null":
         return "null"
+    elif isinstance(enum, list):
+        return " | ".join([f'"{item}"' for item in enum])
     else:
         # This is a guess, as an empty string doesn't yield the expected token count
         return "any"

@@ -861,6 +861,14 @@ def test_token_counter_counts_a_malformed_schema_keyword_as_absent(malformed: ob
     assert _count_with_property_schema(malformed) == _count_with_property_schema(without_keyword)
 
 
+def test_token_counter_counts_a_typeless_enum_like_an_explicit_string_enum() -> None:
+    typeless_enum: Final = {"enum": ["red", "green"]}
+    explicit_string_enum: Final = {"type": "string", "enum": ["red", "green"]}
+    assert _count_with_property_schema(typeless_enum) == _count_with_property_schema(explicit_string_enum), (
+        "a JSON Schema enum with no type should be counted by its members, not discarded as any"
+    )
+
+
 def _count_with_property_schema(property_schema: object) -> int:
     tool: Final = {
         "type": "function",
