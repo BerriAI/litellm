@@ -717,6 +717,10 @@ class OpenAIResponsesAPIConfig(BaseResponsesAPIConfig):
         if sanitized_tools is not None:
             response_api_optional_request_params["tools"] = sanitized_tools
         tools_override: Final[Mapping[str, object]] = {} if sanitized_tools is None else {"tools": sanitized_tools}
+        model_info: Final = deployment_model_info(litellm_params)
+        store_override: Final[Mapping[str, object]] = (
+            {"store": False} if model_info is not None and model_info.get("force_store_false") is True else {}
+        )
         final_request_params: Final = cast(  # cast-ok: typed dict spread is inferred as Unknown by basedpyright
             dict[str, object],
             {
@@ -724,6 +728,7 @@ class OpenAIResponsesAPIConfig(BaseResponsesAPIConfig):
                 "input": replay_safe_input,
                 **placed_params,
                 **tools_override,
+                **store_override,
                 **self._prompt_cache_options_with_original_comparison_id(request_params),
             },
         )
