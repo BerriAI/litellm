@@ -2609,6 +2609,7 @@ _CONFIG_REQUEST_FIELDS: Final = (
     ({"labels": {"team": "search"}}, "labels", {"team": "search"}),
     ({"cached_content": "cachedContents/abc123"}, "cachedContent", "cachedContents/abc123"),
     ({"continuationToken": "dG9rLTE="}, "continuationToken", "dG9rLTE="),
+    ({"system_instruction": {}}, "systemInstruction", {}),
 )
 _ENTRYPOINTS: Final = ("generate_content", "agenerate_content", "generate_content_stream", "agenerate_content_stream")
 _OBJECT_LIST: Final = TypeAdapter(Sequence[object])
@@ -2784,13 +2785,15 @@ async def test_native_gemini_refuses_the_sdks_http_call_options_unless_drop_para
         ({"text": _SYSTEM_TEXT}, {"role": "user", "parts": [{"text": _SYSTEM_TEXT}]}),
         ([_SYSTEM_TEXT], {"role": "user", "parts": [{"text": _SYSTEM_TEXT}]}),
         ({"parts": [{"text": _SYSTEM_TEXT}]}, {"parts": [{"text": _SYSTEM_TEXT}]}),
+        ({}, {}),
     ],
-    ids=["text", "part", "list", "content"],
+    ids=["text", "part", "list", "content", "empty_content"],
 )
+@pytest.mark.parametrize("spelling", ["systemInstruction", "system_instruction"])
 async def test_native_gemini_sends_a_top_level_system_instruction_as_content(
-    _httpx_transport: None, instruction: object, sent: Mapping[str, object]
+    _httpx_transport: None, spelling: str, instruction: object, sent: Mapping[str, object]
 ) -> None:
-    body: Final = await _sent_gemini_body("agenerate_content", systemInstruction=instruction)
+    body: Final = await _sent_gemini_body("agenerate_content", **{spelling: instruction})
 
     assert body["systemInstruction"] == sent
 

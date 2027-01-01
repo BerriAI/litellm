@@ -352,7 +352,7 @@ class GenerateContentHelper:
 
 
 def _top_level_system_instruction(kwargs: Mapping[str, object]) -> object | None:
-    sent: Final = kwargs.get("systemInstruction") or kwargs.get("system_instruction")
+    sent: Final = next((kwargs[key] for key in _SYSTEM_INSTRUCTION_FIELDS if kwargs.get(key) is not None), None)
     return None if sent is None else system_instruction_content(sent)
 
 

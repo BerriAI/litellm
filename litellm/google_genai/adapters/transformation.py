@@ -176,7 +176,7 @@ def system_instruction_content(value: object) -> object:
         return {"role": "user", "parts": [{"text": value}]}
     fields: Final = as_str_mapping(value)
     if fields is not None:
-        return value if _CONTENT_KEYS & fields.keys() else {"role": "user", "parts": [fields]}
+        return value if fields.keys() <= _CONTENT_KEYS else {"role": "user", "parts": [fields]}
     parts: Final = _validated(_GENAI_CONTENT_PARTS, value)
     if parts is None:
         return value
