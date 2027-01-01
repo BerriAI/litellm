@@ -892,13 +892,28 @@ async fn provider_failure(
     })
 }
 
+/// Some Anthropic-compatible hosts leave `signature` out of a non-streamed thinking block while
+/// their stream sends an empty `signature_delta`, so a client that requires the field fails on one
+/// shape only. Fill in the same empty value the stream carries.
+fn fill_thinking_signatures(content: &mut [Value]) {
+    for block in content {
+        if let Some(block) = block.as_object_mut()
+            && block.get("type").and_then(Value::as_str) == Some("thinking")
+        {
+            block
+                .entry("signature")
+                .or_insert_with(|| Value::String(String::new()));
+        }
+    }
+}
+
 fn decode_response(
     config: &dyn BaseMessagesConfig,
     model: &str,
     text: &str,
 ) -> Result<MessagesBody, Error> {
     let marked = litellm_host::raw_json::mark_wide_numbers(text);
-    let response = match serde_json::from_str::<MessagesResponse>(&marked) {
+    let mut response = match serde_json::from_str::<MessagesResponse>(&marked) {
         Ok(response) => response,
         Err(err) => {
             let Ok(mut body) = serde_json::from_str::<Map<String, Value>>(&marked) else {
@@ -908,6 +923,9 @@ fn decode_response(
                 )));
             };
             body.entry("stop_sequence").or_insert(Value::Null);
+            if let Some(Value::Array(content)) = body.get_mut("content") {
+                fill_thinking_signatures(content);
+            }
             return config
                 .transform_unchecked_response(body)
                 .map(MessagesBody::Unchecked)
@@ -915,6 +933,7 @@ fn decode_response(
                 .map_err(Error::after_send);
         }
     };
+    fill_thinking_signatures(&mut response.content);
     let message = config
         .transform_anthropic_messages_response(model, response)
         .map_err(Error::from)
@@ -1340,5 +1359,48 @@ mod tests {
             panic!("an error envelope decodes unchecked");
         };
         assert_eq!(body.get("usage").cloned(), expected);
+    }
+
+    #[rstest]
+    #[case::missing_signature(
+        json!({"type": "thinking", "thinking": "plan"}),
+        json!({"type": "thinking", "thinking": "plan", "signature": ""})
+    )]
+    #[case::signature_kept(
+        json!({"type": "thinking", "thinking": "plan", "signature": "sig"}),
+        json!({"type": "thinking", "thinking": "plan", "signature": "sig"})
+    )]
+    #[case::text_untouched(json!({"type": "text", "text": "ok"}), json!({"type": "text", "text": "ok"}))]
+    fn a_thinking_block_without_a_signature_decodes_with_an_empty_one(
+        #[case] block: Value,
+        #[case] expected: Value,
+        #[values(true, false)] parses_as_a_message: bool,
+    ) {
+        let model = "claude-sonnet-5-5";
+        let config = messages_provider(
+            litellm_core_utils::get_llm_provider_logic::LlmProviders::Anthropic,
+            model,
+        )
+        .unwrap()
+        .config();
+        let mut body = json!({
+            "id": "msg_test",
+            "type": "message",
+            "role": "assistant",
+            "model": model,
+            "content": [block],
+            "stop_reason": "end_turn",
+            "stop_sequence": null,
+            "usage": {"input_tokens": 1, "output_tokens": 1},
+        });
+        if !parses_as_a_message {
+            body.as_object_mut().unwrap().remove("id");
+        }
+        let first_block = match decode_response(config, model, &body.to_string()) {
+            Ok(MessagesBody::Message(message)) if parses_as_a_message => message.content[0].clone(),
+            Ok(MessagesBody::Unchecked(body)) if !parses_as_a_message => body["content"][0].clone(),
+            _ => panic!("unexpected decode result"),
+        };
+        assert_eq!(first_block, expected);
     }
 }
