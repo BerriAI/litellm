@@ -12,7 +12,7 @@ from litellm.types.llms.base import LiteLLMBaseModel
 from litellm.types.llms.openai import ResponseCompletedEvent, ResponseIncompleteEvent, ResponsesAPIResponse
 from litellm.types.utils import ModelResponse, ModelResponseStream
 
-_SYSTEM_KEYS: Final = ("system", "instructions")
+_SYSTEM_KEYS: Final = ("system", "instructions", "system_instructions")
 _TURNS: Final = TypeAdapter(tuple[object, ...])
 _MESSAGES: Final = TypeAdapter(list[object] | None)
 

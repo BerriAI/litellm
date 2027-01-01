@@ -228,6 +228,12 @@ def test_content_on_destination_stamps_langfuse_root_io_when_global_capture_is_o
     assert json.loads(attrs[OUTPUT_ATTR]) == [{"role": "assistant", "content": "pong"}]
 
 
+def test_request_input_folds_gemini_system_instructions_into_the_input():
+    assert json.loads(
+        request_input({"messages": [{"role": "user", "content": "ping"}], "system_instructions": "be terse"})
+    ) == [{"role": "system", "content": "be terse"}, {"role": "user", "content": "ping"}]
+
+
 def test_responses_request_folds_instructions_into_input_and_stamps_output_items():
     logger, exporter = _logger()
     data = {"model": "gpt-5.4-mini", "instructions": "be terse", "input": "ping"}
