@@ -302,6 +302,68 @@ async def test_shutdown_commits_spend_an_agents_row_logs_while_waiting_rows_drai
 
 
 @pytest.mark.asyncio
+async def test_shutdown_commits_the_spend_of_batch_lines_that_finish_while_batches_drain():
+    from litellm.responses.streaming_iterator import spawn_logging_task
+
+    queued: Final[list[str]] = []
+    committed: Final[list[str]] = []
+
+    async def commit_spend() -> None:
+        committed.extend(queued)
+        queued.clear()
+
+    async def line_success_callback() -> None:
+        await asyncio.sleep(0.01)
+        queued.append("batch line spend")
+
+    async def drain_batches(_budget_seconds: float) -> None:
+        await asyncio.sleep(0.01)
+        spawn_logging_task(asyncio.get_running_loop(), line_success_callback(), task_name="batch line")
+
+    await litellm.proxy.proxy_server._flush_spend_around_logging_drain_on_shutdown(  # pyright: ignore[reportPrivateUsage]  # the shutdown sequence under test
+        flush_spend=commit_spend, drain_batches=drain_batches
+    )
+
+    assert committed == ["batch line spend"]
+
+
+@pytest.mark.asyncio
+async def test_shutdown_gives_the_batch_drain_only_the_time_left_after_the_teardown_headroom(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from litellm.litellm_core_utils.logging_worker import LoggingWorker
+    from litellm.proxy.shutdown.graceful_shutdown_manager import GracefulShutdownManager
+
+    monkeypatch.setenv("GRACEFUL_SHUTDOWN_TIMEOUT", "14.0")
+    worker: Final = LoggingWorker()
+    journal: Final[list[str]] = []
+    GracefulShutdownManager.start_shutdown(clock=lambda: 100.0)
+
+    async def drain_batches(budget_seconds: float) -> None:
+        journal.append(f"batches {budget_seconds:.1f}")
+
+    async def flush_spend() -> None:
+        journal.append("spend")
+
+    async def no_wait(timeout: float) -> None:
+        return None
+
+    try:
+        await litellm.proxy.proxy_server._flush_spend_around_logging_drain_on_shutdown(  # pyright: ignore[reportPrivateUsage]  # the shutdown sequence under test
+            flush_spend,
+            worker=worker,
+            clock=lambda: 100.0,
+            drain_tasks=no_wait,
+            drain_deferred_rows=no_wait,
+            drain_batches=drain_batches,
+        )
+        assert journal[:2] == ["batches 4.0", "spend"]
+    finally:
+        GracefulShutdownManager.reset()
+        await worker.stop()
+
+
+@pytest.mark.asyncio
 async def test_shutdown_commits_an_agents_row_still_logging_when_the_callback_budget_runs_out(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

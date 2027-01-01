@@ -74,6 +74,7 @@ from litellm.llms.base_llm.managed_resources.isolation import (
 from litellm.llms.openai.common_utils import CreatedButNotRecorded
 from litellm.llms.vertex_ai.common_utils import GEMINI_FILES_API_URI_PREFIXES
 from litellm.llms.xai.batches.transformation import is_xai_batch_results_id
+from litellm.proxy.common_utils.token_count_log import deployment_model_id
 from litellm.proxy._types import (
     CallTypes,
     LiteLLM_ManagedFileTable,
@@ -86,7 +87,6 @@ from litellm.proxy.litellm_pre_call_utils import (
     LiteLLMProxyRequestSetup,
     sanitize_for_log,
 )
-from litellm.repositories.chunked_in import IN_LIST_CHUNK_SIZE, find_many_in
 from litellm.proxy.openai_files_endpoints.common_utils import (
     BATCH_CREATE_HIDDEN_PARAM,
     BATCH_CREATE_MODEL_HIDDEN_PARAM,
@@ -115,6 +115,7 @@ from litellm.proxy.openai_files_endpoints.common_utils import (
 from litellm.proxy.pass_through_endpoints.llm_provider_handlers.batch_attribution import (
     request_tags_from_metadata,
 )
+from litellm.repositories.chunked_in import IN_LIST_CHUNK_SIZE, find_many_in
 from litellm.repositories.managed_file_repository import ManagedFileRepository
 from litellm.responses.streaming_iterator import spawn_logging_task
 from litellm.responses.utils import ResponsesAPIRequestUtils
@@ -160,6 +161,7 @@ if TYPE_CHECKING:
 
     from litellm.proxy.utils import InternalUsageCache as _InternalUsageCache
     from litellm.proxy.utils import PrismaClient as _PrismaClient
+    from litellm.types.router import Deployment
 
     Span = _Span
     InternalUsageCache = _InternalUsageCache
@@ -189,6 +191,88 @@ def _sanitized_parse_error(e: Exception) -> str:
 
 def _decode_json_blob(blob: object) -> object:
     return json.loads(blob) if isinstance(blob, str) else blob
+
+
+def _model_provider(model: str, custom_llm_provider: str | None) -> str | None:
+    try:
+        return litellm.get_llm_provider(model=model, custom_llm_provider=custom_llm_provider)[1]
+    except Exception:  # noqa: BLE001  # a deployment whose model maps to no provider matches no provider filter
+        return None
+
+
+def _deployment_provider(deployment: "Deployment") -> str | None:
+    return _model_provider(deployment.litellm_params.model, deployment.litellm_params.custom_llm_provider)
+
+
+def _model_list_entry_provider(entry: Mapping[str, object]) -> str | None:
+    match entry:
+        case {"litellm_params": {"model": str() as model, "custom_llm_provider": str() as custom_llm_provider}}:
+            return _model_provider(model, custom_llm_provider)
+        case {"litellm_params": {"model": str() as model}}:
+            return _model_provider(model, None)
+        case _:
+            return None
+
+
+def _model_name_provider(model: str, llm_router: Router, team_id: str | None) -> str | None:
+    registry: Final = llm_router.registry()
+    named: Final = frozenset(
+        _deployment_provider(deployment)
+        for model_id in registry.names(model, kind="ids")
+        if (deployment := registry.deployment(model_id)) is not None
+    )
+    providers: Final = named or frozenset(
+        _model_list_entry_provider(entry) for entry in registry.deployments(model, source="wildcard", team_id=team_id)
+    )
+    return next(iter(providers)) if len(providers) == 1 else None
+
+
+def _stored_model_provider(row: "PrismaManagedObjectRow", llm_router: Router) -> str | None:
+    batch_obj: Final = _parse_managed_batch_row(row)
+    if batch_obj is None or batch_obj.model is None:
+        return None
+    return _model_name_provider(batch_obj.model, llm_router, row.team_id)
+
+
+def _encoded_model_provider(row: "PrismaManagedObjectRow", llm_router: Router) -> str | None:
+    model: Final = decode_model_from_file_id(row.unified_object_id)
+    if model is None:
+        return _stored_model_provider(row, llm_router)
+    return _model_name_provider(model, llm_router, row.team_id) or _model_provider(model, None)
+
+
+def _batch_row_provider(row: "PrismaManagedObjectRow", llm_router: Router) -> str | None:
+    unified_batch_id: Final = _is_base64_encoded_unified_file_id(row.unified_object_id)
+    if not unified_batch_id:
+        return _encoded_model_provider(row, llm_router)
+    model_id: Final = get_model_id_from_unified_batch_id(unified_batch_id)
+    deployment: Final = llm_router.registry().deployment(model_id) if model_id else None
+    return _stored_model_provider(row, llm_router) if deployment is None else _deployment_provider(deployment)
+
+
+def _batch_id_prefix(model_id: str) -> str:
+    known: Final = SpecialEnums.LITELLM_MANAGED_BATCH_COMPLETE_STR.value.format(model_id, "").encode()
+    return base64.urlsafe_b64encode(known[: len(known) // 3 * 3]).decode()
+
+
+def _without_other_providers_batches(provider: str, llm_router: Router) -> Mapping[str, object]:
+    other_ids: Final = tuple(
+        model_id
+        for entry in llm_router.registry().deployments() or ()
+        if (model_id := deployment_model_id(entry)) is not None and _model_list_entry_provider(entry) != provider
+    )
+    if not other_ids:
+        return MappingProxyType({})
+    return MappingProxyType(
+        {"NOT": [{"unified_object_id": {"startswith": _batch_id_prefix(model_id)}} for model_id in other_ids]}
+    )
+
+
+def _batch_row_on_provider(row: "PrismaManagedObjectRow", provider: str, llm_router: Router) -> bool:
+    row_provider: Final = _batch_row_provider(row, llm_router)
+    if row_provider is None:
+        return not _is_base64_encoded_unified_file_id(row.unified_object_id)
+    return row_provider == provider
 
 
 def _parse_managed_batch_row(row: "PrismaManagedObjectRow") -> Optional[LiteLLMBatch]:
@@ -2102,10 +2186,7 @@ class _PROXY_LiteLLMManagedFiles(CustomLogger, BaseFileEndpoints):
         target_model_names: Optional[str] = None,
         llm_router: Optional[Router] = None,
     ) -> Dict[str, object]:
-        # Provider filtering is not supported for managed batches
-        # This is because the encoded object ids stored in the managed objects table do not contain the provider information
-        # To support provider filtering, we would need to store the provider information in the encoded object ids
-        if provider:
+        if provider and llm_router is None:
             raise ProxyException(
                 message="Filtering by 'provider' is not supported when using managed batches.",
                 type="invalid_request_error",
@@ -2132,12 +2213,17 @@ class _PROXY_LiteLLMManagedFiles(CustomLogger, BaseFileEndpoints):
             return build_list_page([])
 
         where_clause: Dict[str, object] = {"file_purpose": "batch", **owner_filter}
+        keep_row: Final = (
+            partial(_batch_row_on_provider, provider=provider, llm_router=llm_router)
+            if provider and llm_router
+            else None
+        )
 
         if after:
             cursor_row = await _managed_object_table(self.prisma_client).find_first(
                 where={**where_clause, "unified_object_id": after}
             )
-            if cursor_row is None:
+            if cursor_row is None or (keep_row is not None and not keep_row(cursor_row)):
                 raise HTTPException(
                     status_code=400,
                     detail=f"Invalid 'after' cursor: no batch found with id '{after}'.",
@@ -2145,10 +2231,13 @@ class _PROXY_LiteLLMManagedFiles(CustomLogger, BaseFileEndpoints):
 
         page_size: Final = min(limit or 20, 100)
         matches: Final = await self._collect_listed_batches(
-            where_clause=where_clause,
+            where_clause={**where_clause, **_without_other_providers_batches(provider, llm_router)}
+            if provider and llm_router
+            else where_clause,
             after=after,
             wanted=page_size + 1,
             user_api_key_dict=user_api_key_dict,
+            keep_row=keep_row,
         )
         return build_list_page(list(matches[:page_size]), has_more=len(matches) > page_size)
 
@@ -2158,6 +2247,7 @@ class _PROXY_LiteLLMManagedFiles(CustomLogger, BaseFileEndpoints):
         after: Optional[str],
         wanted: int,
         user_api_key_dict: UserAPIKeyAuth,
+        keep_row: Callable[["PrismaManagedObjectRow"], bool] | None = None,
     ) -> tuple[LiteLLMBatch, ...]:
         """Read chunks newest-first until ``wanted`` batches survive parsing and
         file-id resolution or the caller's rows run out, so a run of rows that will
@@ -2178,7 +2268,9 @@ class _PROXY_LiteLLMManagedFiles(CustomLogger, BaseFileEndpoints):
                 **cursor_args,
             )
             matches = matches + await self._resolve_listed_rows(
-                rows=chunk, wanted=wanted - len(matches), user_api_key_dict=user_api_key_dict
+                rows=chunk if keep_row is None else tuple(filter(keep_row, chunk)),
+                wanted=wanted - len(matches),
+                user_api_key_dict=user_api_key_dict,
             )
             if len(chunk) < chunk_size:
                 break
