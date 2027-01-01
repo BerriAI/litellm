@@ -1543,14 +1543,20 @@ class _ResponsesVectorStoreAccessChecker(Protocol):
     ) -> None: ...
 
 
+async def refuse_response_vector_stores_of_other_tenants(
+    data: Mapping[str, object], user_api_key_dict: UserAPIKeyAuth, managed_files: object
+) -> None:
+    await _authorize_response_file_search_vector_stores(data, user_api_key_dict)
+    if isinstance(managed_files, _ResponsesVectorStoreAccessChecker):
+        await managed_files.check_responses_vector_store_access(data, user_api_key_dict)
+
+
 async def refuse_response_vector_stores_the_key_may_not_use(
     data: Mapping[str, object], user_api_key_dict: UserAPIKeyAuth, managed_files: object
 ) -> None:
     if names_vector_stores(data):
         await vector_store_access_check_for_request(data, user_api_key_dict)
-    await _authorize_response_file_search_vector_stores(data, user_api_key_dict)
-    if isinstance(managed_files, _ResponsesVectorStoreAccessChecker):
-        await managed_files.check_responses_vector_store_access(data, user_api_key_dict)
+    await refuse_response_vector_stores_of_other_tenants(data, user_api_key_dict, managed_files)
 
 
 async def resolve_per_request_model_group_alias(

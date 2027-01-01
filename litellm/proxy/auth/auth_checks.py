@@ -9484,6 +9484,76 @@ def names_vector_stores(request_body: Mapping[str, object]) -> bool:
     )
 
 
+async def _current_object_permission(
+    object_permission_id: str | None,
+    loaded: LiteLLM_ObjectPermissionTable | None,
+    prisma_client: PrismaClient,
+    caller: UserAPIKeyAuth,
+) -> LiteLLM_ObjectPermissionTable | None:
+    from litellm.proxy.proxy_server import proxy_logging_obj, user_api_key_cache
+
+    if object_permission_id is None:
+        return loaded
+    current: Final = await get_object_permission(
+        object_permission_id=object_permission_id,
+        prisma_client=prisma_client,
+        user_api_key_cache=user_api_key_cache,
+        parent_otel_span=caller.parent_otel_span,
+        proxy_logging_obj=proxy_logging_obj,
+    )
+    if current is not None:
+        return current
+    if PrismaDBExceptionHandler.should_allow_request_on_db_unavailable():
+        return loaded
+    raise ProxyException(
+        message="Could not read the vector store grant to check vector store access",
+        type=ProxyErrorTypes.internal_server_error,
+        param="vector_store",
+        code=status.HTTP_503_SERVICE_UNAVAILABLE,
+    )
+
+
+async def _current_team_object_permission_id(caller: UserAPIKeyAuth, prisma_client: PrismaClient) -> str | None:
+    from litellm.proxy.proxy_server import proxy_logging_obj, user_api_key_cache
+
+    if caller.team_object_permission_id is not None or caller.team_id is None or caller.team_id == UI_TEAM_ID:
+        return caller.team_object_permission_id
+    try:
+        current_team: Final = await get_team_object(
+            team_id=caller.team_id,
+            prisma_client=prisma_client,
+            user_api_key_cache=user_api_key_cache,
+            parent_otel_span=caller.parent_otel_span,
+            proxy_logging_obj=proxy_logging_obj,
+        )
+    except Exception:  # noqa: BLE001  # a team that cannot be read keeps the grant it was authorized with
+        return None
+    return current_team.object_permission_id
+
+
+async def with_current_object_permissions(caller: UserAPIKeyAuth) -> UserAPIKeyAuth:
+    from litellm.proxy.proxy_server import prisma_client
+
+    if prisma_client is None:
+        return caller
+    team_grant_id: Final = await _current_team_object_permission_id(caller, prisma_client)
+    key_grant: Final = await _current_object_permission(
+        caller.object_permission_id, caller.object_permission, prisma_client, caller
+    )
+    team_grant: Final = await _current_object_permission(
+        team_grant_id, caller.team_object_permission, prisma_client, caller
+    )
+    return caller.model_copy(
+        update=MappingProxyType(
+            {
+                "object_permission": key_grant,
+                "team_object_permission_id": team_grant_id,
+                "team_object_permission": team_grant,
+            }
+        )
+    )
+
+
 async def vector_store_access_check_for_caller(store_ids: tuple[str, ...], caller: UserAPIKeyAuth) -> None:
     await vector_store_access_check_for_request({"vector_store_ids": list(store_ids)}, caller)
 

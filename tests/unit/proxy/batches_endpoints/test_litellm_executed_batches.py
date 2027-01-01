@@ -1,13 +1,16 @@
 import asyncio
 import copy
 import json
-from collections.abc import Callable, Mapping, Sequence
+from base64 import urlsafe_b64encode
+from collections.abc import Callable, Iterator, Mapping, Sequence
+from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
+from itertools import chain
 from pathlib import Path
 from types import MappingProxyType
 from typing import Final, Literal, cast
-from unittest.mock import AsyncMock, MagicMock
+from unittest.mock import AsyncMock, MagicMock, patch
 
 import httpx
 import pytest
@@ -22,7 +25,14 @@ from litellm.caching.caching_handler import _PENDING_CACHE_WRITES
 from litellm.integrations.custom_logger import CustomLogger
 from litellm.litellm_core_utils.core_helpers import as_str_mapping
 from litellm.models.managed_files import LiteLLM_ManagedFileTable
-from litellm.proxy._types import LitellmUserRoles, ProxyException, UserAPIKeyAuth
+from litellm.proxy._types import (
+    LiteLLM_ManagedVectorStoresTable,
+    LiteLLM_ObjectPermissionTable,
+    LitellmUserRoles,
+    ProxyException,
+    UserAPIKeyAuth,
+)
+from litellm.proxy.auth.auth_checks import delete_cache_team_object
 from litellm.proxy.batches_endpoints import litellm_executed_batches
 from litellm.proxy.batches_endpoints.litellm_executed_batches import (
     BatchEndpoint,
@@ -38,7 +48,10 @@ from litellm.proxy.batches_endpoints.litellm_executed_batches import (
     resolve_litellm_executed_provider,
     upstream_lacks_files_api,
 )
+from litellm.proxy.common_utils.user_api_key_cache import UserApiKeyCache
+from litellm.proxy.db.db_lookup_gate import DBLookupDeadlineExceeded
 from litellm.proxy.litellm_pre_call_utils import LiteLLMProxyRequestSetup, normalized_metadata_object
+from litellm.proxy.management_helpers.object_permission_utils import invalidate_cached_object_permissions
 from litellm.proxy.openai_files_endpoints.common_utils import (
     get_batch_id_from_unified_batch_id,
     is_base64_encoded_unified_file_id,
@@ -50,6 +63,8 @@ from litellm.router import Router
 from litellm.types.caching import ExactCacheScope, LiteLLMCacheType
 from litellm.types.llms.openai import LiteLLMBatchCreateRequest, OpenAIFileObject, OpenAIFilesPurpose
 from litellm.types.utils import CallTypes, EmbeddingResponse, LiteLLMBatch, ModelResponse, SpecialEnums
+from litellm.vector_stores.vector_store_registry import VectorStoreRegistry
+from tests.unit.proxy.rust_auth_stores import RustAuthStores
 
 BATCH_MODEL: Final = "batch-model"
 DEPLOYMENT_ID: Final = "deployment-id-1"
@@ -446,6 +461,7 @@ def make_runner(
         completion_window_seconds=completion_window_seconds,
         storage_backend_factory=storage_factory,
         upload_result_file=uploads,
+        access_check_retry_seconds=0.0,
     )
     return Harness(runner, store, router, uploads, storage, storage_factory, prisma, user, cache_partition)
 
@@ -1501,6 +1517,622 @@ async def test_every_row_sending_one_session_id_gets_a_fresh_code_interpreter_sa
 
     assert "notebook" not in sandbox_keys
     assert len(set(sandbox_keys)) == len(callers)
+
+
+def row_for(endpoint: str, custom_id: str, **body_extra: object) -> dict[str, object]:
+    row: Final = (
+        chat_row(custom_id, "hi", **body_extra) if endpoint == CHAT_ENDPOINT else responses_row("hi", **body_extra)
+    )
+    return {**row, "custom_id": custom_id}
+
+
+def file_search(store_id: str) -> list[dict[str, object]]:
+    return [{"type": "file_search", "vector_store_ids": [store_id]}]
+
+
+def row_response(harness: Harness, custom_id: str) -> object:
+    lines: Final = dict(chain.from_iterable(call.lines().items() for call in harness.uploads.calls))
+    return lines[custom_id]["response"]
+
+
+def forbidden(message: str) -> dict[str, object]:
+    return {"error": {"message": message, "type": "permission_error", "param": None, "code": "403"}}
+
+
+@pytest.mark.parametrize(
+    ("endpoint", "router_method", "field", "naming"),
+    [
+        (CHAT_ENDPOINT, "acompletion", "vector_store_ids", lambda store: [store]),
+        (CHAT_ENDPOINT, "acompletion", "tools", file_search),
+        ("/v1/responses", "aresponses", "tools", file_search),
+    ],
+    ids=["chat-vector-store-ids", "chat-file-search", "responses-file-search"],
+)
+async def test_a_row_naming_a_store_outside_the_key_allowlist_fails_like_a_direct_call_while_the_other_row_runs(
+    endpoint: str, router_method: str, field: str, naming: Callable[[str], object]
+) -> None:
+    key: Final = UserAPIKeyAuth(
+        api_key="sk-batch-key",
+        user_id="user-1",
+        object_permission_id="key-permission",
+        object_permission=LiteLLM_ObjectPermissionTable(
+            object_permission_id="key-permission", vector_stores=["vs_granted"]
+        ),
+    )
+    harness: Final = make_runner(
+        content=jsonl(
+            row_for(endpoint, "denied", **{field: naming("vs_other")}),
+            row_for(endpoint, "granted", **{field: naming("vs_granted")}),
+        ),
+        user=key,
+    )
+    _, finished = await harness.create_and_finish(endpoint)
+
+    assert finished.request_counts == BatchRequestCounts(completed=1, failed=1, total=2)
+    assert [set(call.lines()) for call in harness.uploads.calls] == [{"granted"}, {"denied"}]
+    denied: Final = row_response(harness, "denied")
+    assert isinstance(denied, dict)
+    assert (denied["status_code"], denied["body"]["error"]["type"]) == (401, "key_vector_store_access_denied")
+    router_call: Final = getattr(harness.router, router_method)
+    router_call.assert_awaited_once()
+    assert router_call.await_args.kwargs[field] == naming("vs_granted")
+
+
+@pytest.mark.parametrize(
+    ("caller_team", "status_code"), [("team-1", 403), ("team-b", 200)], ids=["another-team", "owning-team"]
+)
+async def test_a_responses_row_naming_a_store_registered_to_another_team_fails_like_a_direct_call(
+    caller_team: str, status_code: int
+) -> None:
+    registry: Final = VectorStoreRegistry(
+        [{"vector_store_id": "vs_team_b", "custom_llm_provider": "openai", "team_id": "team-b"}]
+    )
+    harness: Final = make_runner(
+        content=jsonl(row_for("/v1/responses", "row-1", tools=file_search("vs_team_b"))),
+        user=UserAPIKeyAuth(api_key="sk-batch-key", user_id="user-1", team_id=caller_team),
+    )
+    with patch.object(litellm, "vector_store_registry", registry):
+        await harness.create_and_finish("/v1/responses")
+
+    response: Final = row_response(harness, "row-1")
+    assert isinstance(response, dict)
+    reply: Final = harness.router.aresponses.return_value.model_dump(mode="json")
+    assert harness.router.aresponses.await_count == (1 if status_code == 200 else 0)
+    assert (response["status_code"], response["body"]) == (
+        status_code,
+        reply
+        if status_code == 200
+        else forbidden("Access denied: You do not have permission to access this vector store"),
+    )
+
+
+S3_DOCUMENT: Final = "s3://media-bucket/doc.pdf"
+S3_MEDIA_PARTS: Final = MappingProxyType(
+    {
+        CHAT_ENDPOINT: {
+            "messages": [{"role": "user", "content": [{"type": "file", "file": {"file_id": S3_DOCUMENT}}]}]
+        },
+        "/v1/responses": {"input": [{"role": "user", "content": [{"type": "input_file", "file_url": S3_DOCUMENT}]}]},
+    }
+)
+
+
+@pytest.mark.parametrize(
+    ("endpoint", "router_method"), [(CHAT_ENDPOINT, "acompletion"), ("/v1/responses", "aresponses")]
+)
+@pytest.mark.parametrize(
+    ("user_role", "general_settings", "status_code"),
+    [
+        (LitellmUserRoles.INTERNAL_USER, {}, 403),
+        (LitellmUserRoles.PROXY_ADMIN, {}, 200),
+        (LitellmUserRoles.INTERNAL_USER, {"allowed_client_side_s3_buckets": ["media-bucket"]}, 200),
+    ],
+    ids=["unlisted-bucket", "proxy-admin", "listed-bucket"],
+)
+async def test_a_row_reading_s3_media_from_an_unlisted_bucket_fails_like_a_direct_call(
+    endpoint: str,
+    router_method: str,
+    user_role: LitellmUserRoles,
+    general_settings: Mapping[str, object],
+    status_code: int,
+) -> None:
+    harness: Final = make_runner(
+        content=jsonl(row_for(endpoint, "row-1", **S3_MEDIA_PARTS[endpoint])),
+        user=UserAPIKeyAuth(api_key="sk-batch-key", user_id="user-1", user_role=user_role),
+        general_settings=general_settings,
+    )
+    await harness.create_and_finish(endpoint)
+
+    response: Final = row_response(harness, "row-1")
+    assert isinstance(response, dict)
+    router_call: Final = getattr(harness.router, router_method)
+    assert router_call.await_count == (1 if status_code == 200 else 0)
+    assert (response["status_code"], response["body"]) == (
+        status_code,
+        router_call.return_value.model_dump(mode="json")
+        if status_code == 200
+        else forbidden(
+            "Raw s3:// URIs can only name a bucket listed in `general_settings.allowed_client_side_s3_buckets` "
+            f"({S3_DOCUMENT}). Ask the proxy admin to list the bucket there."
+        ),
+    )
+
+
+def key_grant(*vector_stores: str) -> LiteLLM_ObjectPermissionTable:
+    return LiteLLM_ObjectPermissionTable(object_permission_id="key-permission", vector_stores=list(vector_stores))
+
+
+def allowlisted_key(*vector_stores: str) -> UserAPIKeyAuth:
+    return UserAPIKeyAuth(
+        api_key="sk-batch-key",
+        user_id="user-1",
+        object_permission_id="key-permission",
+        object_permission=key_grant(*vector_stores),
+    )
+
+
+@pytest.mark.parametrize(
+    ("endpoint", "router_method"), [(CHAT_ENDPOINT, "acompletion"), ("/v1/responses", "aresponses")]
+)
+async def test_a_row_naming_a_store_outside_the_allowlist_and_an_unlisted_s3_file_fails_on_the_allowlist_first(
+    endpoint: str, router_method: str
+) -> None:
+    harness: Final = make_runner(
+        content=jsonl(row_for(endpoint, "row-1", tools=file_search("vs_other"), **S3_MEDIA_PARTS[endpoint])),
+        user=allowlisted_key("vs_granted"),
+    )
+    await harness.create_and_finish(endpoint)
+
+    response: Final = row_response(harness, "row-1")
+    assert isinstance(response, dict)
+    assert (response["status_code"], response["body"]["error"]["type"]) == (401, "key_vector_store_access_denied")
+    assert getattr(harness.router, router_method).await_count == 0
+
+
+class StoreLookup:
+    def __init__(self, stalls: int, rows: Sequence[LiteLLM_ManagedVectorStoresTable] = ()) -> None:
+        self.stalls = stalls
+        self.rows = rows
+        self.calls: list[list[str]] = []
+
+    async def __call__(self, *, uuids: list[str], **_: object) -> list[LiteLLM_ManagedVectorStoresTable]:
+        self.calls.append(list(uuids))
+        if len(self.calls) <= self.stalls:
+            raise DBLookupDeadlineExceeded("managed_vector_store", 10)
+        return [row for row in self.rows if row.vector_store_id in uuids]
+
+
+def stored_vector_store(vector_store_id: str, team_id: str) -> LiteLLM_ManagedVectorStoresTable:
+    return LiteLLM_ManagedVectorStoresTable(
+        vector_store_id=vector_store_id,
+        custom_llm_provider="openai",
+        vector_store_name=None,
+        vector_store_description=None,
+        vector_store_metadata=None,
+        created_at=None,
+        updated_at=None,
+        litellm_credential_name=None,
+        litellm_params={},
+        team_id=team_id,
+        user_id=None,
+    )
+
+
+@contextmanager
+def proxy_database(lookup: StoreLookup) -> Iterator[None]:
+    with (
+        patch.object(litellm, "vector_store_registry", None),
+        patch("litellm.proxy.proxy_server.prisma_client", MagicMock()),
+        patch("litellm.proxy.proxy_server.user_api_key_cache", UserApiKeyCache()),
+        patch("litellm.proxy.auth.auth_checks.get_managed_vector_store_rows_by_uuids", lookup),
+    ):
+        yield
+
+
+def internal_error(message: str) -> dict[str, object]:
+    return {"error": {"message": message, "type": "internal_server_error", "param": None, "code": "500"}}
+
+
+@pytest.mark.parametrize(
+    ("stalls", "store_team", "lookups", "status_code"),
+    [(0, None, 1, 200), (1, None, 2, 200), (2, None, 3, 200), (3, None, 3, 500), (0, "team-b", 1, 403)],
+    ids=["answers", "stalls-once", "stalls-twice", "never-answers", "another-teams-store"],
+)
+async def test_a_stalled_store_lookup_is_retried_before_the_row_fails_and_a_refusal_is_not(
+    stalls: int, store_team: str | None, lookups: int, status_code: int, rust_auth_stores: RustAuthStores
+) -> None:
+    lookup: Final = StoreLookup(
+        stalls=stalls, rows=() if store_team is None else (stored_vector_store("vs_native", store_team),)
+    )
+    harness: Final = make_runner(
+        content=jsonl(row_for("/v1/responses", "row-1", tools=file_search("vs_native"))),
+        user=UserAPIKeyAuth(api_key="sk-batch-key", user_id="user-1"),
+    )
+    with proxy_database(lookup):
+        await harness.create_and_finish("/v1/responses")
+
+    response: Final = row_response(harness, "row-1")
+    assert isinstance(response, dict)
+    expected_body: Final = {
+        200: harness.router.aresponses.return_value.model_dump(mode="json"),
+        403: forbidden("Access denied: You do not have permission to access this vector store"),
+        500: internal_error("Unable to validate vector store access"),
+    }[status_code]
+    assert (response["status_code"], response["body"]) == (status_code, expected_body)
+    assert lookup.calls == [["vs_native"]] * lookups
+    assert harness.router.aresponses.await_count == (1 if status_code == 200 else 0)
+
+
+async def test_a_store_removed_from_the_key_grant_mid_batch_is_refused_from_the_next_row_on(
+    rust_auth_stores: RustAuthStores,
+) -> None:
+    grants: Final = rust_auth_stores.object_permission
+    grants.seed("key-permission", key_grant("vs_granted"))
+    cache: Final = UserApiKeyCache()
+    harness: Final = make_runner(
+        content=jsonl(
+            row_for(CHAT_ENDPOINT, "first", vector_store_ids=["vs_granted"]),
+            row_for(CHAT_ENDPOINT, "second", vector_store_ids=["vs_granted"]),
+        ),
+        concurrency=1,
+        user=allowlisted_key("vs_granted"),
+    )
+
+    async def answer_while_an_admin_removes_the_store(**_: object) -> ModelResponse:
+        grants.seed("key-permission", key_grant("vs_other"))
+        await invalidate_cached_object_permissions(("key-permission",), cache)
+        return chat_response("first")
+
+    harness.router.acompletion.side_effect = answer_while_an_admin_removes_the_store
+    with (
+        patch("litellm.proxy.proxy_server.prisma_client", MagicMock()),
+        patch("litellm.proxy.proxy_server.user_api_key_cache", cache),
+    ):
+        _, finished = await harness.create_and_finish()
+
+    assert finished.request_counts == BatchRequestCounts(completed=1, failed=1, total=2)
+    second: Final = row_response(harness, "second")
+    assert isinstance(second, dict)
+    assert (second["status_code"], second["body"]["error"]["type"]) == (401, "key_vector_store_access_denied")
+    harness.router.acompletion.assert_awaited_once()
+
+
+def team_grant(*vector_stores: str) -> LiteLLM_ObjectPermissionTable:
+    return LiteLLM_ObjectPermissionTable(object_permission_id="team-permission", vector_stores=list(vector_stores))
+
+
+async def test_another_teams_store_removed_from_the_team_grant_mid_batch_is_refused_from_the_next_row_on(
+    rust_auth_stores: RustAuthStores,
+) -> None:
+    grants: Final = rust_auth_stores.object_permission
+    grants.seed("team-permission", team_grant("vs_team_b"))
+    rust_auth_stores.team.rows["team-1"] = {"team_id": "team-1", "object_permission_id": "team-permission"}
+    cache: Final = UserApiKeyCache()
+    harness: Final = make_runner(
+        content=jsonl(
+            row_for("/v1/responses", "first", tools=file_search("vs_team_b")),
+            row_for("/v1/responses", "second", tools=file_search("vs_team_b")),
+        ),
+        concurrency=1,
+        user=UserAPIKeyAuth(
+            api_key="sk-batch-key",
+            user_id="user-1",
+            team_id="team-1",
+            team_object_permission_id="team-permission",
+            team_object_permission=team_grant("vs_team_b"),
+        ),
+    )
+    reply: Final = harness.router.aresponses.return_value
+
+    async def answer_while_an_admin_removes_the_store(**_: object) -> ModelResponse:
+        grants.seed("team-permission", team_grant())
+        await invalidate_cached_object_permissions(("team-permission",), cache)
+        return reply
+
+    harness.router.aresponses.side_effect = answer_while_an_admin_removes_the_store
+    registry: Final = VectorStoreRegistry(
+        [{"vector_store_id": "vs_team_b", "custom_llm_provider": "openai", "team_id": "team-b"}]
+    )
+    with (
+        patch.object(litellm, "vector_store_registry", registry),
+        patch("litellm.proxy.proxy_server.prisma_client", MagicMock()),
+        patch("litellm.proxy.proxy_server.user_api_key_cache", cache),
+    ):
+        _, finished = await harness.create_and_finish("/v1/responses")
+
+    assert finished.request_counts == BatchRequestCounts(completed=1, failed=1, total=2)
+    second: Final = row_response(harness, "second")
+    assert isinstance(second, dict)
+    assert (second["status_code"], second["body"]) == (
+        403,
+        forbidden("Access denied: You do not have permission to access this vector store"),
+    )
+    harness.router.aresponses.assert_awaited_once()
+
+
+async def test_a_team_given_its_first_grant_mid_batch_reaches_the_store_it_lists_from_the_next_row_on(
+    rust_auth_stores: RustAuthStores,
+) -> None:
+    rust_auth_stores.team.rows["team-1"] = {"team_id": "team-1"}
+    cache: Final = UserApiKeyCache()
+    harness: Final = make_runner(
+        content=jsonl(
+            row_for("/v1/responses", "first"),
+            row_for("/v1/responses", "second", tools=file_search("vs_team_b")),
+        ),
+        concurrency=1,
+        user=UserAPIKeyAuth(api_key="sk-batch-key", user_id="user-1", team_id="team-1"),
+    )
+    reply: Final = harness.router.aresponses.return_value
+
+    async def answer_while_an_admin_grants_the_team_another_teams_store(**_: object) -> ModelResponse:
+        rust_auth_stores.object_permission.seed("team-permission", team_grant("vs_team_b"))
+        rust_auth_stores.team.rows["team-1"] = {"team_id": "team-1", "object_permission_id": "team-permission"}
+        await delete_cache_team_object("team-1", None, cache, None)
+        return reply
+
+    harness.router.aresponses.side_effect = answer_while_an_admin_grants_the_team_another_teams_store
+    registry: Final = VectorStoreRegistry(
+        [{"vector_store_id": "vs_team_b", "custom_llm_provider": "openai", "team_id": "team-b"}]
+    )
+    with (
+        patch.object(litellm, "vector_store_registry", registry),
+        patch("litellm.proxy.proxy_server.prisma_client", MagicMock()),
+        patch("litellm.proxy.proxy_server.user_api_key_cache", cache),
+    ):
+        _, finished = await harness.create_and_finish("/v1/responses")
+
+    assert finished.request_counts == BatchRequestCounts(completed=2, failed=0, total=2)
+    assert harness.router.aresponses.await_count == 2
+
+
+async def test_a_key_grant_the_database_does_not_answer_for_fails_the_row_instead_of_using_the_grant_from_batch_create(
+    rust_auth_stores: RustAuthStores,
+) -> None:
+    rust_auth_stores.object_permission.seed("key-permission", ConnectionError("object permission table unreachable"))
+    harness: Final = make_runner(
+        content=jsonl(row_for(CHAT_ENDPOINT, "granted-at-create", vector_store_ids=["vs_granted"])),
+        user=allowlisted_key("vs_granted"),
+    )
+    with (
+        patch("litellm.proxy.proxy_server.prisma_client", MagicMock()),
+        patch("litellm.proxy.proxy_server.user_api_key_cache", UserApiKeyCache()),
+    ):
+        _, finished = await harness.create_and_finish()
+
+    assert finished.request_counts == BatchRequestCounts(completed=0, failed=1, total=1)
+    row: Final = row_response(harness, "granted-at-create")
+    assert isinstance(row, dict)
+    assert (row["status_code"], row["body"]["error"]["type"]) == (503, "internal_server_error")
+    assert rust_auth_stores.object_permission.lookups == [("key-permission", False)] * 3
+    harness.router.acompletion.assert_not_awaited()
+
+
+async def test_a_key_grant_the_database_does_not_answer_for_keeps_the_grant_from_batch_create_when_requests_are_allowed_on_db_outages(
+    rust_auth_stores: RustAuthStores,
+) -> None:
+    rust_auth_stores.object_permission.seed("key-permission", ConnectionError("object permission table unreachable"))
+    harness: Final = make_runner(
+        content=jsonl(
+            row_for(CHAT_ENDPOINT, "denied", vector_store_ids=["vs_other"]),
+            row_for(CHAT_ENDPOINT, "granted", vector_store_ids=["vs_granted"]),
+        ),
+        user=allowlisted_key("vs_granted"),
+    )
+    with (
+        patch("litellm.proxy.proxy_server.prisma_client", MagicMock()),
+        patch("litellm.proxy.proxy_server.user_api_key_cache", UserApiKeyCache()),
+        patch("litellm.proxy.proxy_server.general_settings", {"allow_requests_on_db_unavailable": True}),
+    ):
+        _, finished = await harness.create_and_finish()
+
+    assert finished.request_counts == BatchRequestCounts(completed=1, failed=1, total=2)
+    denied: Final = row_response(harness, "denied")
+    assert isinstance(denied, dict)
+    assert (denied["status_code"], denied["body"]["error"]["type"]) == (401, "key_vector_store_access_denied")
+    assert rust_auth_stores.object_permission.lookups == [("key-permission", False)] * 2
+
+
+class HookCheckedBatchStore(FakeManagedBatchStore):
+    def __init__(self, files: Mapping[str, LiteLLM_ManagedFileTable], hook: PROXY_LiteLLMManagedFiles) -> None:
+        super().__init__(files)
+        self.hook = hook
+
+    async def can_user_call_unified_file_id(self, unified_file_id: str, user_api_key_dict: UserAPIKeyAuth) -> bool:
+        return await self.hook.can_user_call_unified_file_id(unified_file_id, user_api_key_dict)
+
+    async def can_user_call_unified_object_id(self, unified_object_id: str, user_api_key_dict: UserAPIKeyAuth) -> bool:
+        return await self.hook.can_user_call_unified_object_id(unified_object_id, user_api_key_dict)
+
+    async def check_responses_vector_store_access(
+        self, data: Mapping[str, object], user_api_key_dict: UserAPIKeyAuth
+    ) -> None:
+        await self.hook.check_responses_vector_store_access(data, user_api_key_dict)
+
+
+def hook_checked(
+    hook: PROXY_LiteLLMManagedFiles,
+) -> Callable[[Mapping[str, LiteLLM_ManagedFileTable]], FakeManagedBatchStore]:
+    return lambda files: HookCheckedBatchStore(files, hook)
+
+
+def unified_id(decoded: str) -> str:
+    return urlsafe_b64encode(decoded.encode()).decode().rstrip("=")
+
+
+MANAGED_STORE_ID: Final = unified_id("litellm_proxy:vector_store;unified_id,uuid-owned;resource_id,vs_owned;model_id,m")
+
+
+@pytest.mark.parametrize(
+    ("caller_team", "status_code"), [("team-other", 403), ("team-owner", 200)], ids=["another-team", "owning-team"]
+)
+async def test_a_responses_row_naming_a_managed_store_of_another_team_fails_like_a_direct_call(
+    rust_auth_stores: RustAuthStores, caller_team: str, status_code: int
+) -> None:
+    rust_auth_stores.team.rows.update({team: {"team_id": team} for team in ("team-other", "team-owner")})
+    harness: Final = make_runner(
+        content=jsonl(row_for("/v1/responses", "row-1", tools=file_search(MANAGED_STORE_ID))),
+        store_factory=hook_checked(
+            PROXY_LiteLLMManagedFiles(internal_usage_cache=MagicMock(), prisma_client=MagicMock())
+        ),
+        user=UserAPIKeyAuth(api_key="sk-batch-key", user_id="user-1", team_id=caller_team),
+    )
+    with proxy_database(StoreLookup(stalls=0, rows=[stored_vector_store("uuid-owned", "team-owner")])):
+        await harness.create_and_finish("/v1/responses")
+
+    response: Final = row_response(harness, "row-1")
+    assert isinstance(response, dict)
+    assert harness.router.aresponses.await_count == (1 if status_code == 200 else 0)
+    assert (response["status_code"], response["body"]) == (
+        status_code,
+        harness.router.aresponses.return_value.model_dump(mode="json")
+        if status_code == 200
+        else forbidden(
+            "Team 'team-other' does not have access to vector store 'uuid-owned'. "
+            "The store belongs to team 'team-owner'."
+        ),
+    )
+
+
+MANAGED_S3_OBJECT: Final = "s3://media-bucket/litellm-bedrock-files/upload.pdf"
+MANAGED_S3_FILE_ID: Final = unified_id(
+    SpecialEnums.LITELLM_MANAGED_FILE_COMPLETE_STR.value.format(
+        "application/pdf", "u1", "nova", MANAGED_S3_OBJECT, "deployment-1"
+    )
+)
+MANAGED_FILE_PARTS: Final = MappingProxyType(
+    {
+        CHAT_ENDPOINT: {
+            "messages": [{"role": "user", "content": [{"type": "file", "file": {"file_id": MANAGED_S3_FILE_ID}}]}]
+        },
+        "/v1/responses": {
+            "input": [{"role": "user", "content": [{"type": "input_file", "file_id": MANAGED_S3_FILE_ID}]}]
+        },
+    }
+)
+
+
+class ManagedFileRows:
+    def __init__(self, rows: Mapping[str, LiteLLM_ManagedFileTable]) -> None:
+        self.rows = rows
+
+    async def find_first(self, where: Mapping[str, str]) -> LiteLLM_ManagedFileTable | None:
+        return self.rows.get(where["unified_file_id"])
+
+
+@pytest.mark.parametrize(
+    ("endpoint", "router_method"), [(CHAT_ENDPOINT, "acompletion"), ("/v1/responses", "aresponses")]
+)
+@pytest.mark.parametrize(("caller", "status_code"), [("user-1", 403), ("file-owner", 200)], ids=["other", "owner"])
+async def test_a_row_naming_a_managed_s3_file_another_user_created_fails_like_a_direct_call(
+    endpoint: str, router_method: str, caller: str, status_code: int
+) -> None:
+    stored: Final = LiteLLM_ManagedFileTable(
+        unified_file_id=MANAGED_S3_FILE_ID, model_mappings={}, flat_model_file_ids=[], created_by="file-owner"
+    )
+    file_prisma: Final = MagicMock()
+    file_prisma.db.litellm_managedfiletable = ManagedFileRows({MANAGED_S3_FILE_ID: stored})
+    harness: Final = make_runner(
+        content=jsonl(row_for(endpoint, "row-1", **MANAGED_FILE_PARTS[endpoint])),
+        store_factory=hook_checked(
+            PROXY_LiteLLMManagedFiles(internal_usage_cache=MagicMock(), prisma_client=file_prisma)
+        ),
+        user=UserAPIKeyAuth(api_key="sk-batch-key", user_id=caller),
+    )
+    await harness.create_and_finish(endpoint)
+
+    response: Final = row_response(harness, "row-1")
+    assert isinstance(response, dict)
+    router_call: Final = getattr(harness.router, router_method)
+    assert router_call.await_count == (1 if status_code == 200 else 0)
+    assert (response["status_code"], response["body"]) == (
+        status_code,
+        router_call.return_value.model_dump(mode="json")
+        if status_code == 200
+        else forbidden(
+            f"Raw s3:// URIs under LiteLLM-managed storage can only be sent by a proxy admin key "
+            f"({MANAGED_S3_OBJECT}). Use a LiteLLM managed file id that this key's user or team created."
+        ),
+    )
+
+
+class UnreachableManagedFileRows:
+    def __init__(self, error: Exception) -> None:
+        self.error = error
+        self.reads = 0
+
+    async def find_first(self, where: Mapping[str, str]) -> LiteLLM_ManagedFileTable | None:
+        self.reads += 1
+        raise self.error
+
+
+async def test_a_check_failing_with_a_raw_database_error_ends_the_row_with_the_redacted_body_of_a_direct_call() -> None:
+    password: Final = "-".join(("row", "check", "password"))
+    database_url: Final = "".join(("postgresql://litellm:", password, "@db.internal:5432/litellm"))
+    rows: Final = UnreachableManagedFileRows(RuntimeError(f"could not connect to {database_url}"))
+    file_prisma: Final = MagicMock()
+    file_prisma.db.litellm_managedfiletable = rows
+    harness: Final = make_runner(
+        content=jsonl(row_for(CHAT_ENDPOINT, "row-1", **MANAGED_FILE_PARTS[CHAT_ENDPOINT])),
+        store_factory=hook_checked(
+            PROXY_LiteLLMManagedFiles(internal_usage_cache=MagicMock(), prisma_client=file_prisma)
+        ),
+        user=UserAPIKeyAuth(api_key="sk-batch-key", user_id="user-1"),
+    )
+    await harness.create_and_finish()
+
+    response: Final = row_response(harness, "row-1")
+    assert isinstance(response, dict)
+    assert (response["status_code"], response["body"]) == (
+        500,
+        internal_error("could not connect to postgresql://REDACTED@REDACTED:5432/litellm"),
+    )
+    assert password not in json.dumps(response)
+    assert (rows.reads, harness.router.acompletion.await_count) == (3, 0)
+
+
+DROPS_VECTOR_STORE_IDS: Final = MappingProxyType({"additional_drop_params": ["vector_store_ids"]})
+DROPS_NOTHING: Final = MappingProxyType({})
+
+
+@pytest.mark.parametrize(
+    ("batch_model_params", "row_model_params", "status_code"),
+    [(DROPS_VECTOR_STORE_IDS, DROPS_NOTHING, 200), (DROPS_NOTHING, DROPS_VECTOR_STORE_IDS, 400)],
+    ids=["batch-model-drops", "row-model-drops"],
+)
+async def test_a_row_is_checked_with_the_drop_settings_of_the_batch_model_not_the_model_it_names(
+    batch_model_params: Mapping[str, object], row_model_params: Mapping[str, object], status_code: int
+) -> None:
+    proxy_router: Final = Router(
+        model_list=[
+            {
+                "model_name": model_name,
+                "litellm_params": {"model": f"hosted_vllm/{model_name}", "api_base": "http://127.0.0.1:1/v1", **params},
+            }
+            for model_name, params in ((BATCH_MODEL, batch_model_params), ("row-model", row_model_params))
+        ]
+    )
+    harness: Final = make_runner(
+        content=jsonl(row_for(CHAT_ENDPOINT, "row-1", vector_store_ids=["vs_granted", 7])),
+        user=allowlisted_key("vs_granted"),
+    )
+    with patch("litellm.proxy.proxy_server.llm_router", proxy_router):
+        await harness.create_and_finish()
+
+    response: Final = row_response(harness, "row-1")
+    assert isinstance(response, dict)
+    malformed: Final = {
+        "error": {
+            "message": "vector_store_ids must be a list of strings",
+            "type": "invalid_request_error",
+            "param": "vector_store_ids",
+            "code": "400",
+        }
+    }
+    assert (response["status_code"], response["body"]) == (
+        status_code,
+        harness.router.acompletion.return_value.model_dump(mode="json") if status_code == 200 else malformed,
+    )
 
 
 async def test_cancel_unknown_batch_is_404() -> None:

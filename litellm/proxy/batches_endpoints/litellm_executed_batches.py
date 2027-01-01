@@ -34,7 +34,17 @@ from litellm.llms.base_llm.files.storage_backend_factory import get_storage_back
 from litellm.llms.custom_httpx.http_handler import get_async_httpx_client
 from litellm.models.managed_files import LiteLLM_ManagedFileTable
 from litellm.proxy._types import ProxyErrorTypes, ProxyException, UserAPIKeyAuth
+from litellm.proxy.auth.auth_checks import (
+    names_vector_stores,
+    vector_store_access_check_for_request,
+    with_current_object_permissions,
+)
 from litellm.proxy.auth.auth_utils import is_request_body_safe
+from litellm.proxy.common_request_processing import (
+    proxy_exception_from_route_error,
+    refuse_response_vector_stores_of_other_tenants,
+    refuse_s3_media_the_key_may_not_read,
+)
 from litellm.proxy.common_utils.ai_tool_identity import is_system_tag
 from litellm.proxy.litellm_pre_call_utils import (
     ROUTER_RESERVED_METADATA_FIELDS,
@@ -77,6 +87,8 @@ _HEARTBEAT_SECONDS: Final = 30.0
 _STALE_AFTER_SECONDS: Final = 180.0
 _FILES_API_PROBE_TIMEOUT_SECONDS: Final = 5.0
 _COMPLETION_WINDOW_SECONDS: Final = 24 * 60 * 60
+_ACCESS_CHECK_ATTEMPTS: Final = 3
+_ACCESS_CHECK_RETRY_SECONDS: Final = 1.0
 _RUNNER_LOST_MESSAGE: Final = "the proxy replica running this batch stopped before it finished; resubmit the batch"
 _EXPIRED_MESSAGE: Final = "This request could not be executed before the completion window expired."
 _ROUTER_METHODS: Final[Mapping[BatchEndpoint, str]] = MappingProxyType(
@@ -527,6 +539,7 @@ class LiteLLMExecutedBatchRunner:
         completion_window_seconds: float = _COMPLETION_WINDOW_SECONDS,
         storage_backend_factory: _StorageBackendFactory = get_storage_backend,
         upload_result_file: _ResultFileUploader = StorageBackendFileService.upload_file_to_storage_backend,
+        access_check_retry_seconds: float = _ACCESS_CHECK_RETRY_SECONDS,
     ) -> None:
         self.llm_router = llm_router
         self.prisma_client = prisma_client
@@ -539,6 +552,7 @@ class LiteLLMExecutedBatchRunner:
         self.completion_window_seconds = completion_window_seconds
         self.storage_backend_factory = storage_backend_factory
         self.upload_result_file = upload_result_file
+        self.access_check_retry_seconds = access_check_retry_seconds
 
     async def create(
         self,
@@ -749,6 +763,7 @@ class LiteLLMExecutedBatchRunner:
         body: Final = without_client_callback_credentials(
             _with_object_provider_metadata(_without_client_pricing(line.body, run.user_api_key_dict), run.endpoint)
         )
+        await self._refuse_what_the_key_may_not_send(run, {**body, "model": run.model})
         params: Final = MappingProxyType(
             {
                 **_without_proxy_owned_metadata(body),
@@ -758,6 +773,35 @@ class LiteLLMExecutedBatchRunner:
             }
         )
         return _dump(await self._router_call(run.endpoint)(**params))
+
+    async def _refuse_what_the_key_may_not_send(
+        self, run: _BatchRun, row: Mapping[str, object], attempts_left: int = _ACCESS_CHECK_ATTEMPTS
+    ) -> None:
+        refusal: Final = await self._access_refusal(run, row)
+        if refusal is None:
+            return
+        if attempts_left <= 1 or _status_code_of(refusal) < 500:
+            raise refusal
+        await asyncio.sleep(self.access_check_retry_seconds)
+        await self._refuse_what_the_key_may_not_send(run, row, attempts_left - 1)
+
+    async def _access_refusal(self, run: _BatchRun, row: Mapping[str, object]) -> ProxyException | None:
+        try:
+            await self._check_access(run, row)
+        except Exception as e:  # noqa: BLE001  # every check failure is mapped the way the direct route maps it
+            return proxy_exception_from_route_error(e)
+        return None
+
+    async def _check_access(self, run: _BatchRun, row: Mapping[str, object]) -> None:
+        names_stores: Final = names_vector_stores(row)
+        caller: Final = (
+            await with_current_object_permissions(run.user_api_key_dict) if names_stores else run.user_api_key_dict
+        )
+        if names_stores:
+            await vector_store_access_check_for_request(row, caller)
+        await refuse_s3_media_the_key_may_not_read(row, caller, self.general_settings, self.managed_files)
+        if run.endpoint == "/v1/responses":
+            await refuse_response_vector_stores_of_other_tenants(row, caller, self.managed_files)
 
     def _proxy_metadata(self, run: _BatchRun, body: Mapping[str, object]) -> Mapping[str, object]:
         if metadata_variable_name_for_route(run.endpoint) == "metadata":
