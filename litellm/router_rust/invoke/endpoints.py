@@ -2810,8 +2810,10 @@ class RustEndpoints:
         client_errors: Final = tuple(
             result for result in (task.result() for task in tasks) if isinstance(result, BadRequestError)
         )
-        if tasks and len(client_errors) == len(tasks):
-            raise client_errors[0]
+        if tasks and len(client_errors) == len(tasks) and all(error.status_code == 400 for error in client_errors):
+            if all(error.message == client_errors[0].message for error in client_errors):
+                raise client_errors[0]
+            raise BadRequestError(message="All tasks failed", model=model, llm_provider=None)
         raise Exception("All tasks failed")  # noqa: TRY002  # the Python router raises a bare Exception
 
     # -- moderation, text completion and adapter --------------------------------------------
