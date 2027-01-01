@@ -15,7 +15,7 @@ import logging
 from collections.abc import Mapping, Sequence
 from contextlib import AbstractContextManager
 from datetime import datetime
-from typing import Final
+from typing import Final, Literal
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import httpx
@@ -522,6 +522,135 @@ class TestPanwAirsMaskingFunctionality:
         assert handler.mask_on_block is True
         assert handler.mask_request_content is True
         assert handler.mask_response_content is True
+
+    _MASK_SETTING_SIDES: Final = (
+        ("mask_on_block", "request"),
+        ("mask_on_block", "response"),
+        ("mask_request_content", "request"),
+        ("mask_response_content", "response"),
+    )
+
+    @staticmethod
+    def _dlp_block_airs_client() -> AsyncHTTPHandler:
+        verdict: Final = {
+            "action": "block",
+            "category": "dlp",
+            "scan_id": "scan-dlp",
+            "prompt_detected": {"dlp": True},
+            "response_detected": {"dlp": True},
+            "prompt_masked_data": {"data": "masked request"},
+            "response_masked_data": {"data": "masked response"},
+        }
+        return AsyncHTTPHandler(transport=httpx.MockTransport(lambda _: httpx.Response(200, json=verdict)))
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "raw", [None, False, "false", "False", " false ", "no", "NO", "off", " Off ", "0", 0, "n", "", 0.0]
+    )
+    @pytest.mark.parametrize(("setting", "input_type"), _MASK_SETTING_SIDES)
+    async def test_false_like_mask_setting_blocks_instead_of_masking(
+        self, setting: str, input_type: Literal["request", "response"], raw: object
+    ) -> None:
+        handler: Final = make_handler(http_client=self._dlp_block_airs_client(), **{setting: raw})
+
+        with pytest.raises(HTTPException) as exc_info:
+            await handler.apply_guardrail(
+                inputs={"texts": ["my ssn is 123-45-6789"]},
+                request_data={"litellm_call_id": "call-mask-flag"},
+                input_type=input_type,
+            )
+
+        assert exc_info.value.status_code == 400
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "raw", [True, "true", "TRUE", " true ", "yes", "Yes", "on", "ON", "1", 1, "enabled", "disabled", 2, 1.0]
+    )
+    @pytest.mark.parametrize(("setting", "input_type"), _MASK_SETTING_SIDES)
+    async def test_true_like_or_unrecognised_non_empty_mask_setting_masks_instead_of_blocking(
+        self, setting: str, input_type: Literal["request", "response"], raw: object
+    ) -> None:
+        handler: Final = make_handler(http_client=self._dlp_block_airs_client(), **{setting: raw})
+
+        result: Final = await handler.apply_guardrail(
+            inputs={"texts": ["my ssn is 123-45-6789"]},
+            request_data={"litellm_call_id": "call-mask-flag"},
+            input_type=input_type,
+        )
+
+        assert result["texts"] == [f"masked {input_type}"]
+
+    @pytest.mark.parametrize("raw", ["disabled", "null", "False.", "enabled", "", 2, -1, 0.5])
+    @pytest.mark.parametrize("setting", ["mask_on_block", "mask_request_content", "mask_response_content"])
+    def test_unrecognised_mask_setting_warns_naming_the_guardrail_and_setting_but_not_the_value(
+        self, setting: str, raw: object, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        with caplog.at_level(logging.WARNING, logger="LiteLLM Proxy"):
+            make_handler(guardrail_name="panw-team-a", **{setting: raw})
+
+        warnings: Final = [record.getMessage() for record in caplog.records if record.levelno >= logging.WARNING]
+        assert len(warnings) == 1
+        assert "panw-team-a" in warnings[0]
+        assert setting in warnings[0]
+        assert f"type {type(raw).__name__}" in warnings[0]
+        assert repr(raw) not in warnings[0]
+
+    @pytest.mark.parametrize("raw", [None, True, False, " Off ", "no", "0", "YES", " on ", "1", 0, 1, 0.0, 1.0])
+    @pytest.mark.parametrize("setting", ["mask_on_block", "mask_request_content", "mask_response_content"])
+    def test_recognised_mask_setting_loads_without_a_warning(
+        self, setting: str, raw: object, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        with caplog.at_level(logging.WARNING, logger="LiteLLM Proxy"):
+            make_handler(**{setting: raw})
+
+        assert [record.getMessage() for record in caplog.records if record.levelno >= logging.WARNING] == []
+
+    @pytest.mark.parametrize("raw", ["false", "False", " false ", "no", "off", "0", 0, ""])
+    def test_false_like_mask_on_block_in_config_leaves_masking_off(self, raw: object) -> None:
+        litellm_params: Final = LitellmParams(
+            guardrail="panw_prisma_airs",
+            mode="pre_call",
+            api_key="test_key",
+            profile_name="test_profile",
+            mask_on_block=raw,
+        )
+
+        handler: Final = initialize_guardrail(litellm_params, {"guardrail_name": "test"})
+
+        assert handler.mask_request_content is False, f"mask_on_block={raw!r} did not load as masking off"
+        assert handler.mask_response_content is False, f"mask_on_block={raw!r} did not load as masking off"
+
+    @pytest.mark.parametrize(("raw", "expected"), [(" false ", False), (" Off ", False), (" true ", True), (" on ", True)])
+    @pytest.mark.parametrize("setting", ["mask_request_content", "mask_response_content"])
+    def test_mask_content_setting_with_surrounding_spaces_in_config_loads_the_guardrail(
+        self, setting: str, raw: str, expected: bool
+    ) -> None:
+        litellm_params: Final = LitellmParams(
+            guardrail="panw_prisma_airs",
+            mode="pre_call",
+            api_key="test_key",
+            profile_name="test_profile",
+            **{setting: raw},
+        )
+
+        handler: Final = initialize_guardrail(litellm_params, {"guardrail_name": "test"})
+
+        assert getattr(handler, setting) is expected
+
+    @pytest.mark.parametrize("raw", ["true", "YES", " on ", "1", 1, "enabled", "disabled", 2])
+    def test_true_like_or_unrecognised_non_empty_mask_on_block_in_config_turns_masking_on(self, raw: object) -> None:
+        litellm_params: Final = LitellmParams(
+            guardrail="panw_prisma_airs",
+            mode="pre_call",
+            api_key="test_key",
+            profile_name="test_profile",
+            mask_on_block=raw,
+        )
+
+        handler: Final = initialize_guardrail(litellm_params, {"guardrail_name": "test"})
+
+        assert handler.mask_request_content is True, f"mask_on_block={raw!r} did not load as masking on"
+        assert handler.mask_response_content is True, f"mask_on_block={raw!r} did not load as masking on"
 
     @pytest.mark.asyncio
     async def test_prompt_masking_on_block(self):
@@ -6536,7 +6665,7 @@ class TestPanwAirsIncludeMaskedResponseOnBlock:
         assert result["texts"] == ["XXXXXXXXX response data"]
 
     @pytest.mark.asyncio
-    @pytest.mark.parametrize("raw", ["false", "False", " false "])
+    @pytest.mark.parametrize("raw", ["false", "False", " false ", "no", "off", " Off ", "0", 0])
     async def test_string_false_withholds_response_masked_data(self, raw):
         """A persisted "false" string must not be truthy on the withhold check."""
         handler = make_handler(include_masked_response_on_block=raw)
@@ -6559,7 +6688,7 @@ class TestPanwAirsIncludeMaskedResponseOnBlock:
         assert error["code"] == "panw_prisma_airs_response_blocked"
 
     @pytest.mark.asyncio
-    @pytest.mark.parametrize("raw", ["true", "TRUE"])
+    @pytest.mark.parametrize("raw", ["true", "TRUE", "yes", " on ", "1", 1])
     async def test_string_true_includes_response_masked_data(self, raw):
         handler = make_handler(include_masked_response_on_block=raw)
         inputs: GenericGuardrailAPIInputs = {"texts": ["Sensitive response data"]}
@@ -6579,10 +6708,26 @@ class TestPanwAirsIncludeMaskedResponseOnBlock:
         error = exc_info.value.detail["error"]
         assert error["response_masked_data"] == self._CUSTOMER_BLOCK_RESPONSE["response_masked_data"]
 
-    @pytest.mark.parametrize("raw", ["yes", 1, ""])
+    @pytest.mark.parametrize("raw", ["maybe", "disabled", 2, ""])
     def test_non_boolean_value_fails_closed(self, raw):
         with pytest.raises(ValueError, match="include_masked_response_on_block"):
             make_handler(include_masked_response_on_block=raw)
+
+    @pytest.mark.parametrize(
+        ("raw", "expected"), [("no", False), ("off", False), (" Off ", False), ("0", False), ("yes", True), ("on", True)]
+    )
+    def test_on_off_spelling_in_config_loads_the_guardrail(self, raw: str, expected: bool) -> None:
+        litellm_params: Final = LitellmParams(
+            guardrail="panw_prisma_airs",
+            mode="post_call",
+            api_key="test_key",
+            profile_name="test_profile",
+            include_masked_response_on_block=raw,
+        )
+
+        handler: Final = initialize_guardrail(litellm_params, {"guardrail_name": "test"})
+
+        assert handler.include_masked_response_on_block is expected
 
 
 class TestPanwAirsToolCallBlockMaskedDataRouting:
