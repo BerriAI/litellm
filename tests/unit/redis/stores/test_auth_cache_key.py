@@ -13,11 +13,13 @@ from pydantic import ValidationError
 
 from litellm.models.object_permission import LiteLLM_ObjectPermissionTable
 from litellm.proxy._types import LiteLLM_VerificationTokenView, UserAPIKeyAuth
+from litellm.proxy.auth import auth_checks
 from litellm.proxy.auth.auth_checks import cache_key_object, get_key_object
 from litellm.proxy.common_utils.cache_pydantic_utils import CacheCodec
 from litellm.proxy.common_utils.user_api_key_cache import UserApiKeyCache
 from litellm.redis.stores.auth_cache import AuthObject
 from tests.unit.proxy.rust_auth_stores import install_rust_auth_stores
+from tests.unit.redis.stores.auth_cache_double import shared_cache
 
 STAMP: Final = 1763546400.5
 
@@ -405,3 +407,73 @@ def test_python_re_caches_a_read_empty_entry_without_its_receipt() -> None:
         json.dumps(CacheCodec.serialize(permission, model_type=LiteLLM_ObjectPermissionTable))
         == GRANTS_NOT_READ_PERMISSION_ENTRY
     )
+
+
+@pytest.mark.asyncio
+async def test_cache_key_object_refuses_a_lease_an_eviction_voided() -> None:
+    """A ``/key/update`` evicts the key, bumping the generation the refill's lease names. A refill that
+    read the pre-update row must not write it back with a fresh TTL (a null budget that then serves until
+    it expires): the eviction voided the lease, so the write is refused and the cache stays empty."""
+    cache, _ = shared_cache()
+    hashed_token: Final = "a" * 64
+    key: Final = AuthObject.virtual_key(hashed_token)
+    lease: Final = await cache.lease(key)
+
+    # /key/update's eviction path, which bumps the shared generation the lease names.
+    await cache.async_delete_cache(key.key)
+
+    await cache_key_object(
+        hashed_token=hashed_token,
+        user_api_key_obj=UserAPIKeyAuth.model_validate(
+            {"token": hashed_token, "max_budget": None, "budget_id": None}
+        ),
+        user_api_key_cache=cache,
+        proxy_logging_obj=None,
+        lease=lease,
+    )
+
+    assert cache.get_cache(key) is None
+
+
+@pytest.mark.asyncio
+async def test_load_key_object_does_not_resurrect_a_key_evicted_mid_read(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The #26672 race: a refill reads the pre-``/key/update`` row, the update evicts the key, then the
+    refill writes. The lease taken before the read is voided by that eviction, so the write is refused and
+    the cached object stays absent; the next request must re-read the database rather than serve the stale
+    (budget-less) row that the refill had in hand."""
+    cache, fake = shared_cache()
+    stores: Final = install_rust_auth_stores(monkeypatch)
+    hashed_token: Final = "a" * 64
+    stores.key.rows[hashed_token] = {"token": hashed_token, "max_budget": None, "budget_id": None}
+
+    real_fetch = auth_checks._fetch_key
+
+    async def _fetch_key_evicting_after_read(*args: object, **kwargs: object) -> object:
+        row: Final = await real_fetch(*args, **kwargs)  # type: ignore[arg-type]
+        # The /key/update lands between the DB read and the refill write.
+        await cache.async_delete_cache(AuthObject.virtual_key(hashed_token).key)
+        return row
+
+    monkeypatch.setattr(auth_checks, "_fetch_key", _fetch_key_evicting_after_read)
+
+    first: Final = await get_key_object(
+        hashed_token=hashed_token,
+        prisma_client=MagicMock(),
+        user_api_key_cache=cache,
+    )
+    assert first.max_budget is None
+
+    # The stale refill must not have been written back despite having read the row.
+    assert cache.get_cache(AuthObject.virtual_key(hashed_token)) is None
+    assert cache.get_local(AuthObject.virtual_key(hashed_token)) is None
+
+    # The next request re-reads the database instead of serving a resurrected copy.
+    second: Final = await get_key_object(
+        hashed_token=hashed_token,
+        prisma_client=MagicMock(),
+        user_api_key_cache=cache,
+    )
+    assert second.max_budget is None
+    assert len(stores.key.lookups) == 2
