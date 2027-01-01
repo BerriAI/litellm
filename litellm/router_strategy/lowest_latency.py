@@ -19,7 +19,9 @@ from litellm.caching.redis_cache import RedisCache
 from litellm.integrations.custom_logger import CustomLogger
 from litellm.litellm_core_utils.batch_utils import is_batch_retrieve_call_type
 from litellm.litellm_core_utils.core_helpers import (
+    as_object_list,
     as_str_mapping,
+    get_metadata_variable_name_from_kwargs,
     get_parent_otel_span_from_kwargs,
     require_get,
     safe_divide_seconds,
@@ -570,6 +572,49 @@ class LowestLatencyLoggingHandler(CustomLogger):
                 "litellm.proxy.hooks.prompt_injection_detection.py::async_pre_call_hook(): Exception occured - %s", e
             )
 
+    def _with_timeout_penalty(
+        self,
+        latency_map: dict[str, dict[str, object]],  # mutable-ok: see _adopt_shared_samples
+        deployment_id: str,
+        stream: bool,
+    ) -> dict[str, dict[str, object]]:  # mutable-ok: see _adopt_shared_samples
+        """
+        Give a 1000s penalty for failing. Streaming selection ranks by
+        time_to_first_token_seconds, so a failed stream is penalized there too.
+        """
+        recorded: Final = latency_map.setdefault(deployment_id, {})
+        max_size: Final = max(1, self.routing_args.max_latency_list_size)
+        for field in _SAMPLE_FIELDS if stream else _SAMPLE_FIELDS[:1]:
+            recorded[field] = [*(as_object_list(recorded.get(field)) or ()), 1000.0][-max_size:]
+        return latency_map
+
+    @with_service_target(ROUTER_USAGE_TARGET)
+    def log_failure_event(
+        self, kwargs: Mapping[str, object], response_obj: object, start_time: object, end_time: object
+    ) -> None:
+        if is_batch_retrieve_call_type(kwargs.get("call_type")):
+            return
+        try:
+            if not isinstance(kwargs.get("exception", None), litellm.Timeout):
+                return
+            litellm_params: Final = as_str_mapping(kwargs.get("litellm_params")) or {}
+            metadata: Final = as_str_mapping(litellm_params.get(get_metadata_variable_name_from_kwargs(kwargs))) or {}
+            model_group: Final = metadata.get("model_group", None)
+            id: Final = (as_str_mapping(litellm_params.get("model_info")) or {}).get("id", None)
+            if model_group is None or id is None:
+                return
+
+            latency_key: Final = f"{model_group}_map"
+            stream: Final = kwargs.get("stream", None) is True
+            request_count_dict: Final = self._with_timeout_penalty(
+                self.router_cache.get_cache(key=latency_key) or {}, f"{id}", stream
+            )
+            self._record_samples(latency_key, request_count_dict, f"{id}", "1000.0", 1000.0 if stream else None)
+        except Exception as e:  # noqa: BLE001  # same as async_log_failure_event, routing stats are best effort
+            verbose_logger.exception(
+                "litellm.router_strategy.lowest_latency.py::log_failure_event(): Exception occured - %s", e
+            )
+
     @with_service_target(ROUTER_USAGE_TARGET)
     async def async_log_failure_event(
         self, kwargs: Mapping[str, object], response_obj: object, start_time: object, end_time: object
@@ -611,23 +656,13 @@ class LowestLatencyLoggingHandler(CustomLogger):
                     }
                     """
                     latency_key: Final = f"{model_group}_map"
-                    request_count_dict: Final = await self.router_cache.async_get_cache(key=latency_key) or {}
-
-                    if id not in request_count_dict:
-                        request_count_dict[id] = {}
-
-                    ## Latency - give 1000s penalty for failing
-                    if (
-                        len(request_count_dict[id].get("latency_normalized", []))
-                        < self.routing_args.max_latency_list_size
-                    ):
-                        request_count_dict[id].setdefault("latency_normalized", []).append(1000.0)
-                    else:
-                        request_count_dict[id]["latency_normalized"] = request_count_dict[id]["latency_normalized"][
-                            1:
-                        ] + [1000.0]
-
-                    await self._async_record_samples(latency_key, request_count_dict, f"{id}", "1000.0", None)
+                    stream: Final = kwargs.get("stream", None) is True
+                    request_count_dict: Final = self._with_timeout_penalty(
+                        await self.router_cache.async_get_cache(key=latency_key) or {}, f"{id}", stream
+                    )
+                    await self._async_record_samples(
+                        latency_key, request_count_dict, f"{id}", "1000.0", 1000.0 if stream else None
+                    )
             else:
                 # do nothing if it's not a timeout error
                 return

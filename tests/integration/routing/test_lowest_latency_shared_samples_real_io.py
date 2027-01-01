@@ -51,9 +51,15 @@ async def _succeed(
         await worker.async_log_success_event(streamed, litellm.EmbeddingResponse(), 0.0, seconds)
 
 
-async def _time_out(worker: LowestLatencyLoggingHandler, deployment_id: str) -> None:
+async def _time_out(
+    worker: LowestLatencyLoggingHandler, deployment_id: str, sync_mode: bool = False, stream: bool = False
+) -> None:
     timeout: Final = litellm.Timeout(message="request timed out", model="slow", llm_provider="openai")
-    await worker.async_log_failure_event({**_call(deployment_id), "exception": timeout}, None, 0.0, 3.0)
+    failed: Final = {**_call(deployment_id), "exception": timeout, "stream": stream}
+    if sync_mode:
+        worker.log_failure_event(failed, None, 0.0, 3.0)
+    else:
+        await worker.async_log_failure_event(failed, None, 0.0, 3.0)
 
 
 async def _shared_samples(server: OwnedRedis, field: str) -> Mapping[str, list[float]]:
@@ -79,6 +85,16 @@ async def test_workers_add_their_samples_to_the_shared_latency_map(redis_server:
         "only-first": [0.5],
         "both": [1.0, 2.0],
     }
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("sync_mode", [True, False], ids=["sync", "async"])
+async def test_a_timed_out_stream_is_penalized_in_the_shared_map(redis_server: OwnedRedis, sync_mode: bool) -> None:
+    await _succeed(_worker(redis_server), "both", 2.0)
+    await _time_out(_worker(redis_server), "both", sync_mode, stream=True)
+
+    assert await _shared_samples(redis_server, "latency_normalized") == {"both": [2.0, 1000.0]}
+    assert await _shared_samples(redis_server, "time_to_first_token_seconds") == {"both": [1.0, 1000.0]}
 
 
 @pytest.mark.asyncio
