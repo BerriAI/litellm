@@ -8328,6 +8328,9 @@ async def list_keys(
     ),
     project_id: str | None = Query(None, description="Filter keys by project ID"),
     access_group_id: str | None = Query(None, description="Filter keys by access group ID"),
+    access_group: Annotated[
+        str | None, Query(description="Only return keys whose 'models' list names this model access group")
+    ] = None,
     agent_id: str | None = Query(None, description="Filter keys by agent ID"),
     substring_matching: bool = Query(
         False,
@@ -8458,6 +8461,7 @@ async def list_keys(
             status=status,
             project_id=project_id,
             access_group_id=access_group_id,
+            access_group=access_group,
             agent_id=agent_id,
             use_substring_matching=use_substring_matching,
             use_key_alias_substring_matching=use_key_alias_substring_matching,
@@ -8734,6 +8738,7 @@ def _build_key_filter_conditions(
     include_created_by_keys: bool = False,
     project_id: str | None = None,
     access_group_id: str | None = None,
+    access_group: str | None = None,
     agent_id: str | None = None,
     use_substring_matching: bool = False,
     use_key_alias_substring_matching: bool = False,
@@ -8846,6 +8851,7 @@ def _build_key_filter_conditions(
         *(({"team_id": team_id},) if team_id and isinstance(team_id, str) else ()),
         *(({"project_id": project_id},) if project_id else ()),
         *(({"access_group_ids": {"hasSome": [access_group_id]}},) if access_group_id else ()),
+        *(({"models": {"has": access_group}},) if access_group else ()),
         *(({"agent_id": agent_id},) if agent_id and isinstance(agent_id, str) else ()),
         *(
             (_build_expires_where_clause(expires_filter, now),)
@@ -8880,6 +8886,7 @@ async def list_key_helper(
     status: str | None = None,
     project_id: str | None = None,
     access_group_id: str | None = None,
+    access_group: str | None = None,
     agent_id: str | None = None,
     use_substring_matching: bool = False,
     use_key_alias_substring_matching: bool = False,
@@ -8920,6 +8927,7 @@ async def list_key_helper(
         include_created_by_keys=include_created_by_keys,
         project_id=project_id,
         access_group_id=access_group_id,
+        access_group=access_group,
         agent_id=agent_id,
         use_substring_matching=use_substring_matching,
         use_key_alias_substring_matching=use_key_alias_substring_matching,

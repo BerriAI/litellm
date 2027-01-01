@@ -6483,6 +6483,7 @@ async def _build_team_list_where_conditions(
     own_team_ids: tuple[str, ...] = (),
     user_api_key_cache: UserApiKeyCache | None = None,
     proxy_logging_obj: ProxyLogging | None = None,
+    access_group: str | None = None,
 ) -> dict[str, object] | None:
     """
     Build where conditions for team list query.
@@ -6497,6 +6498,9 @@ async def _build_team_list_where_conditions(
 
     if team_id:
         where_conditions["team_id"] = team_id
+
+    if access_group:
+        where_conditions["models"] = {"has": access_group}
 
     if team_alias:
         where_conditions["team_alias"] = {
@@ -6900,6 +6904,10 @@ async def list_team_v2(
     ),
     sort_order: str = fastapi.Query(default="asc", description="Sort order ('asc' or 'desc')"),
     status: str | None = fastapi.Query(default=None, description="Filter by status (e.g. 'deleted')"),
+    access_group: Annotated[
+        str | None,
+        fastapi.Query(description="Only return teams whose 'models' list names this model access group"),
+    ] = None,
     user_api_key_dict: UserAPIKeyAuth = Depends(user_api_key_auth),
 ) -> TeamListResponse:
     """
@@ -6924,6 +6932,8 @@ async def list_team_v2(
             Sort order ('asc' or 'desc')
         status: Optional[str]
             Filter by status. Currently supports "deleted" to query deleted teams.
+        access_group: Optional[str]
+            Only return teams whose `models` list names this model access group
     """
     from litellm.proxy.proxy_server import (
         prisma_client,
@@ -6973,6 +6983,7 @@ async def list_team_v2(
         own_team_ids=own_team_ids,
         user_api_key_cache=user_api_key_cache,
         proxy_logging_obj=proxy_logging_obj,
+        access_group=access_group,
     )
 
     if where_conditions is None:
