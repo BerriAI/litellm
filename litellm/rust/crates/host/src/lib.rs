@@ -7,6 +7,7 @@
 //! may rewrite the wire request before it is sent.
 
 pub mod call;
+pub mod detached;
 pub mod hooks;
 pub mod interceptors;
 pub mod lifecycle;
