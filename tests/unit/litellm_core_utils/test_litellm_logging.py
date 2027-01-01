@@ -9,6 +9,7 @@ import gc
 import importlib.abc
 import inspect
 import io
+import itertools
 import json
 import logging
 import os
@@ -3726,8 +3727,6 @@ def test_mark_logging_complete_flags_by_stream_and_event(
         assert "async_failure_logged_attempt" not in logging_obj.model_call_details
 
 
-
-
 @pytest.mark.asyncio
 @pytest.mark.parametrize("stream", [False, True])
 @pytest.mark.parametrize("concurrent", [False, True])
@@ -6797,9 +6796,7 @@ async def test_the_s3_callback_of_a_stream_logs_the_served_reply_a_logging_only_
 
     await logging_obj.dispatch_success_handlers(_chat_reply(_REPLY_WITH_PHONE), start_time=start, end_time=start)
 
-    stored: Final = TypeAdapter(dict[str, object]).validate_json(
-        await asyncio.to_thread(stored_bodies.get, timeout=10)
-    )
+    stored: Final = TypeAdapter(dict[str, object]).validate_json(await asyncio.to_thread(stored_bodies.get, timeout=10))
     assert _reply_text(stored["response"]) == _phone_masked(served_reply)
 
 
@@ -11848,7 +11845,12 @@ async def test_a_native_messages_reply_that_rescues_a_blocked_bridged_one_logs_i
 
 
 def _messages_call_after_a_discarded_reply(
-    *, route_cost: float | None, content_policy_fallback: bool
+    *,
+    route_cost: float | None,
+    content_policy_fallback: bool,
+    reported_cost: float | None = None,
+    leftover_cost: float | None = None,
+    usage: Mapping[str, object] | None = MappingProxyType({"input_tokens": 9, "output_tokens": 0}),
 ) -> LitellmLogging:
     from litellm.utils import _schedule_async_success_logging
 
@@ -11857,12 +11859,17 @@ def _messages_call_after_a_discarded_reply(
     logging_obj.stream = False
     logging_obj.optional_params = {}
     logging_obj.defer_async_logging = True
+    logging_obj.model_call_details["custom_llm_provider"] = "edenai" if reported_cost else "anthropic"
     if route_cost is not None:
         logging_obj.record_route_cost(route_cost)
-    refused: Final = ModelResponse(model="claude-haiku-5-5", usage=Usage(prompt_tokens=9, total_tokens=9))
+    if reported_cost is not None:
+        logging_obj.record_upstream_charge(reported_cost)
+    if leftover_cost is not None:
+        logging_obj.model_call_details["response_cost"] = leftover_cost
+    reply: Final = {**_upstream_messages_reply(dict(usage or {})), "model": "claude-haiku-5-5"}
+    refused: Final = {key: value for key, value in reply.items() if usage is not None or key != "usage"}
     _schedule_async_success_logging(logging_obj, refused, now, now, False)
     logging_obj.carry_failed_attempt_usage(content_policy_fallback=content_policy_fallback)
-    logging_obj.model_call_details.pop("response_cost", None)
     return logging_obj
 
 
@@ -11895,6 +11902,1016 @@ def test_the_route_price_of_a_discarded_reply_does_not_price_the_answer_that_rep
 
     assert [cost for _, cost in logging_obj.failed_attempts_owed_on_success] == [0.5]
     assert logging_obj.response_cost_calculator(result=answer) != 0.5
+
+
+@pytest.mark.parametrize(("route_cost", "reported_cost"), [(0.5, None), (None, 0.5)])
+def test_an_answer_without_a_cost_of_its_own_is_priced_from_its_own_tokens_after_a_discarded_reply(
+    route_cost: float | None, reported_cost: float | None
+) -> None:
+    logging_obj: Final = _messages_call_after_a_discarded_reply(
+        route_cost=route_cost, reported_cost=reported_cost, content_policy_fallback=True
+    )
+    logging_obj.model_call_details["custom_llm_provider"] = "deepseek"
+    answer: Final = {**_upstream_messages_reply({"input_tokens": 12, "output_tokens": 7}), "model": "deepseek-chat"}
+    price: Final = litellm.get_model_info("deepseek-chat", custom_llm_provider="deepseek")
+
+    logging_obj._success_handler_helper_fn(result=answer)
+
+    payload: Final = logging_obj.model_call_details["standard_logging_object"]
+    own_cost: Final = 12 * price["input_cost_per_token"] + 7 * price["output_cost_per_token"]
+    assert own_cost > 0
+    assert (payload["prompt_tokens"], payload["completion_tokens"]) == (21, 7)
+    assert payload["response_cost"] == pytest.approx(0.5 + own_cost)
+
+
+@pytest.mark.parametrize("usage", [None, {"input_tokens": 30, "output_tokens": 1, "cache_read_input_tokens": "7"}])
+def test_the_cost_a_discarded_reply_reported_is_owed_with_its_margin_when_its_usage_cannot_be_read(
+    monkeypatch: pytest.MonkeyPatch, usage: dict[str, object] | None
+) -> None:
+    monkeypatch.setattr(litellm, "cost_margin_config", {"edenai": {"percentage": 0.1}})
+    logging_obj: Final = _messages_call_after_a_discarded_reply(
+        route_cost=None, reported_cost=0.5, usage=usage, content_policy_fallback=True
+    )
+
+    owed: Final = [(usage.total_tokens, cost) for usage, cost in logging_obj.failed_attempts_owed_on_success]
+    assert owed == [(0, pytest.approx(0.55))]
+
+
+@pytest.mark.parametrize("margin,discount,spend", [(0.0, 0.0, 0.03), (0.1, 0.0, 0.0315), (0.0, 0.2, 0.027)])
+def test_a_refusal_and_an_answer_with_stated_costs_adjust_only_the_refusal(
+    monkeypatch: pytest.MonkeyPatch, margin: float, discount: float, spend: float
+) -> None:
+    monkeypatch.setattr(litellm, "cost_margin_config", {"edenai": {"percentage": margin}})
+    monkeypatch.setattr(litellm, "cost_discount_config", {"edenai": discount})
+    logging_obj: Final = _messages_call_after_a_discarded_reply(
+        route_cost=None, reported_cost=0.015, content_policy_fallback=True
+    )
+    logging_obj.record_upstream_charge(0.015)
+    logging_obj._success_handler_helper_fn(result=_upstream_messages_reply({"input_tokens": 12, "output_tokens": 7}))
+
+    assert logging_obj.model_call_details["standard_logging_object"]["response_cost"] == pytest.approx(spend)
+
+
+def test_a_reported_cost_of_zero_prices_a_discarded_reply_like_a_direct_one() -> None:
+    direct: Final = _anthropic_messages_logging_obj()
+    direct.stream = False
+    direct.optional_params = {}
+    direct.model_call_details["custom_llm_provider"] = "anthropic"
+    direct.record_upstream_charge(0.0)
+    direct._success_handler_helper_fn(result=ModelResponse(model="claude-haiku-5-5", usage=Usage(prompt_tokens=9)))
+    discarded: Final = _messages_call_after_a_discarded_reply(
+        route_cost=None, reported_cost=0.0, content_policy_fallback=True
+    )
+
+    own_cost: Final = direct.model_call_details["response_cost"]
+    assert own_cost > 0
+    assert [cost for _, cost in discarded.failed_attempts_owed_on_success] == [pytest.approx(own_cost)]
+
+
+def test_a_cost_left_by_another_round_does_not_price_the_discarded_reply() -> None:
+    logging_obj: Final = _messages_call_after_a_discarded_reply(
+        route_cost=None, leftover_cost=0.5, content_policy_fallback=True
+    )
+    price: Final = litellm.get_model_info("claude-haiku-5-5", custom_llm_provider="anthropic")
+
+    assert [cost for _, cost in logging_obj.failed_attempts_owed_on_success] == [
+        pytest.approx(9 * price["input_cost_per_token"])
+    ]
+
+
+def test_the_cost_one_reply_reported_is_not_charged_for_the_next_discarded_reply() -> None:
+    from litellm.utils import _schedule_async_success_logging
+
+    now: Final = datetime.datetime.now()
+    logging_obj: Final = _messages_call_after_a_discarded_reply(
+        route_cost=None, reported_cost=0.5, content_policy_fallback=False
+    )
+    logging_obj.model_call_details["custom_llm_provider"] = "anthropic"
+    refused: Final = ModelResponse(model="claude-haiku-5-5", usage=Usage(prompt_tokens=20, total_tokens=20))
+    _schedule_async_success_logging(logging_obj, refused, now, now, False)
+    logging_obj.carry_failed_attempt_usage(content_policy_fallback=True)
+    price: Final = litellm.get_model_info("claude-haiku-5-5", custom_llm_provider="anthropic")
+
+    assert logging_obj.failed_attempts_owed_on_success[-1][1] == pytest.approx(20 * price["input_cost_per_token"])
+
+
+@pytest.mark.parametrize("stated_by_provider", [False, True])
+def test_every_round_of_a_refused_tool_loop_is_billed_at_its_own_cost(stated_by_provider: bool) -> None:
+    from litellm.utils import _schedule_async_success_logging
+
+    now: Final = datetime.datetime.now()
+    logging_obj: Final = _anthropic_messages_logging_obj()
+    logging_obj.stream = False
+    logging_obj.optional_params = {}
+    logging_obj.defer_async_logging = True
+    logging_obj.model_call_details["custom_llm_provider"] = "edenai" if stated_by_provider else "anthropic"
+    for tokens, cost in ((10, 0.1), (20, 0.2), (40, 0.4)):
+        reply = _upstream_messages_reply({"input_tokens": tokens, "output_tokens": 1})
+        (logging_obj.record_upstream_charge if stated_by_provider else logging_obj.record_route_cost)(cost)
+        _schedule_async_success_logging(logging_obj, reply, now, now, False)
+        logging_obj.record_tool_loop_reply(reply)
+    logging_obj.carry_failed_attempt_usage(content_policy_fallback=True)
+    logging_obj.model_call_details["custom_llm_provider"] = "deepseek"
+    answer: Final = {**_upstream_messages_reply({"input_tokens": 12, "output_tokens": 7}), "model": "deepseek-chat"}
+    price: Final = litellm.get_model_info("deepseek-chat", custom_llm_provider="deepseek")
+
+    logging_obj._success_handler_helper_fn(result=answer)
+
+    payload: Final = logging_obj.model_call_details["standard_logging_object"]
+    own_cost: Final = 12 * price["input_cost_per_token"] + 7 * price["output_cost_per_token"]
+    assert (payload["prompt_tokens"], payload["completion_tokens"]) == (82, 10)
+    assert payload["response_cost"] == pytest.approx(0.7 + own_cost)
+
+
+def test_a_refused_tool_loop_bills_no_cached_round_and_survives_unreadable_usage() -> None:
+    from litellm.utils import _schedule_async_success_logging
+
+    now: Final = datetime.datetime.now()
+    logging_obj: Final = _anthropic_messages_logging_obj()
+    logging_obj.stream = False
+    logging_obj.optional_params = {}
+    logging_obj.defer_async_logging = True
+    logging_obj.model_call_details["custom_llm_provider"] = "anthropic"
+    for usage, cache_hit in (
+        ({"input_tokens": 10, "output_tokens": 1}, True),
+        ({"input_tokens": 20, "output_tokens": 1}, False),
+        ({"input_tokens": None, "output_tokens": None}, False),
+        ({"input_tokens": 30, "output_tokens": 1, "cache_read_input_tokens": "7"}, False),
+    ):
+        reply = {**_upstream_messages_reply(usage), "model": "claude-haiku-5-5"}
+        logging_obj.model_call_details["cache_hit"] = cache_hit
+        _schedule_async_success_logging(logging_obj, reply, now, now, False)
+        logging_obj.record_tool_loop_reply(reply)
+    logging_obj.carry_failed_attempt_usage(content_policy_fallback=True)
+
+    cached, live = logging_obj.failed_attempts_owed_on_success
+    price: Final = litellm.get_model_info("claude-haiku-5-5", custom_llm_provider="anthropic")
+    assert cached[1] == 0
+    assert live[1] == pytest.approx(20 * price["input_cost_per_token"] + price["output_cost_per_token"])
+
+
+@pytest.mark.parametrize("priced_by", ["usage", "route", "bridge"])
+def test_a_refused_tool_loop_pays_the_fixed_margin_once(monkeypatch: pytest.MonkeyPatch, priced_by: str) -> None:
+    from litellm.utils import _schedule_async_success_logging
+
+    fee: Final = 0.5
+    monkeypatch.setattr(litellm, "cost_margin_config", {"anthropic": {"fixed_amount": fee}})
+    now: Final = datetime.datetime.now()
+    logging_obj: Final = _anthropic_messages_logging_obj()
+    logging_obj.stream = False
+    logging_obj.optional_params = {}
+    logging_obj.defer_async_logging = True
+    logging_obj.model_call_details["custom_llm_provider"] = "anthropic"
+    price: Final = litellm.get_model_info("claude-haiku-5-5", custom_llm_provider="anthropic")
+    token_costs: Final = tuple(
+        tokens * price["input_cost_per_token"] + price["output_cost_per_token"] for tokens in (10, 20, 40)
+    )
+    for tokens, token_cost, cache_hit in zip((10, 20, 40), token_costs, (True, False, False)):
+        reply = {
+            **_upstream_messages_reply({"input_tokens": tokens, "output_tokens": 1}),
+            "model": "claude-haiku-5-5",
+        }
+        logging_obj.model_call_details["cache_hit"] = cache_hit
+        if priced_by != "usage":
+            logging_obj.cost_breakdown = {"margin_fixed_amount": fee, "total_cost": token_cost + fee}
+        if priced_by == "route":
+            logging_obj.record_route_cost(token_cost + fee)
+        if priced_by == "bridge":
+            bridged = ModelResponse(model="claude-haiku-5-5", usage=Usage(prompt_tokens=tokens, completion_tokens=1))
+            bridged._hidden_params["response_cost"] = token_cost + fee
+            logging_obj.record_bridged_model_response(bridged)
+        _schedule_async_success_logging(logging_obj, reply, now, now, False)
+        logging_obj.record_tool_loop_reply(reply)
+    logging_obj.carry_failed_attempt_usage(content_policy_fallback=True)
+
+    assert [cost for _, cost in logging_obj.failed_attempts_owed_on_success] == pytest.approx(
+        [0, token_costs[1] + fee, token_costs[2]]
+    )
+
+
+@pytest.mark.parametrize("tool_rounds", [1, 2])
+def test_a_tool_loop_ending_in_a_refusal_anthropic_does_not_bill_raises_no_zero_cost_warning(tool_rounds: int) -> None:
+    from litellm.utils import _schedule_async_success_logging
+
+    now: Final = datetime.datetime.now()
+    logging_obj: Final = _anthropic_messages_logging_obj()
+    logging_obj.model = "claude-haiku-5-5"
+    logging_obj.stream = False
+    logging_obj.optional_params = {}
+    logging_obj.defer_async_logging = True
+    logging_obj.model_call_details["custom_llm_provider"] = "anthropic"
+    reply: Final = {
+        **_upstream_messages_reply({"input_tokens": 100, "output_tokens": 5}),
+        "model": "claude-haiku-5-5",
+    }
+    refusal: Final = {
+        **reply,
+        "content": [],
+        "stop_reason": "refusal",
+        "usage": {"input_tokens": 500, "output_tokens": 0},
+    }
+    for served in (*(reply for _ in range(tool_rounds)), refusal):
+        _schedule_async_success_logging(logging_obj, served, now, now, False)
+        logging_obj.record_tool_loop_reply(served)
+    logging_obj.carry_failed_attempt_usage(content_policy_fallback=True)
+
+    costs: Final = [cost for _, cost in logging_obj.failed_attempts_owed_on_success]
+    assert all(cost > 0 for cost in costs[:-1])
+    assert (len(costs), costs[-1]) == (tool_rounds + 1, 0)
+    assert not logging_obj.zero_cost_warned
+
+
+@pytest.mark.parametrize(
+    "margin,factor,fee", [({"fixed_amount": 0.5}, 1.0, 0.5), ({"percentage": 0.1}, 1.1, 0.0), ({}, 1.0, 0.0)]
+)
+def test_a_refused_tool_loop_with_stated_costs_pays_the_fixed_margin_once(
+    monkeypatch: pytest.MonkeyPatch, margin: dict[str, float], factor: float, fee: float
+) -> None:
+    from litellm.utils import _schedule_async_success_logging
+
+    monkeypatch.setattr(litellm, "cost_margin_config", {"edenai": margin} if margin else {})
+    unpriced: Final = {"mode": "chat", "litellm_provider": "edenai"}
+    monkeypatch.setitem(litellm.model_cost, "edenai/anthropic/claude-haiku-5-5", unpriced)
+    now: Final = datetime.datetime.now()
+    reply: Final = _upstream_messages_reply({"input_tokens": 11, "output_tokens": 2})
+    logging_obj: Final = _logging_obj_answered_by(reply, False, "edenai")
+    logging_obj.model = "anthropic/claude-haiku-5-5"
+    logging_obj.stream = False
+    logging_obj.defer_async_logging = True
+    for charge in (0.02, 0.04, 0.03):
+        logging_obj.record_upstream_charge(charge)
+        _schedule_async_success_logging(logging_obj, reply, now, now, False)
+        logging_obj.record_tool_loop_reply(reply)
+    logging_obj.carry_failed_attempt_usage(content_policy_fallback=True)
+
+    assert [cost for _, cost in logging_obj.failed_attempts_owed_on_success] == pytest.approx(
+        [0.02 * factor + fee, 0.04 * factor, 0.03 * factor]
+    )
+
+
+def test_a_refused_tool_loop_prices_each_reply_a_provider_without_a_stated_cost_sent() -> None:
+    from litellm.utils import _schedule_async_success_logging
+
+    now: Final = datetime.datetime.now()
+    replies: Final = tuple(
+        {**_upstream_messages_reply({"input_tokens": tokens, "output_tokens": 1}), "model": "claude-haiku-4-5"}
+        for tokens in (10, 200, 3000)
+    )
+    logging_obj: Final = _logging_obj_answered_by(replies[0], False, "opencode")
+    logging_obj.model = "claude-haiku-4-5"
+    logging_obj.stream = False
+    logging_obj.defer_async_logging = True
+    for reply in replies:
+        logging_obj.model_call_details["httpx_response"] = httpx.Response(
+            200, json=reply, request=httpx.Request("POST", "https://upstream.test/v1/messages")
+        )
+        _schedule_async_success_logging(logging_obj, reply, now, now, False)
+        logging_obj.record_tool_loop_reply(reply)
+    logging_obj.carry_failed_attempt_usage(content_policy_fallback=True)
+
+    price: Final = litellm.get_model_info("claude-haiku-4-5", custom_llm_provider="opencode")
+    assert [cost for _, cost in logging_obj.failed_attempts_owed_on_success] == pytest.approx(
+        [tokens * price["input_cost_per_token"] + price["output_cost_per_token"] for tokens in (10, 200, 3000)]
+    )
+
+
+@pytest.mark.parametrize("cached_after_each", [False, True])
+def test_a_tool_loop_holds_only_the_last_request_it_sent(cached_after_each: bool) -> None:
+    logging_obj: Final = _anthropic_messages_logging_obj()
+    reply: Final = _upstream_messages_reply({"input_tokens": 10, "output_tokens": 1})
+    sent: Final[list[weakref.ref[httpx.Request]]] = []
+    for _ in range(4):
+        request = httpx.Request("POST", "https://upstream.test/v1/messages", content=b"prompt")
+        sent.append(weakref.ref(request))
+        logging_obj.model_call_details["httpx_response"] = httpx.Response(200, json=reply, request=request)
+        del request
+        logging_obj.record_tool_loop_reply(reply)
+        if cached_after_each:
+            logging_obj.record_tool_loop_reply(reply)
+    gc.collect()
+
+    assert [request() is not None for request in sent] == [False, False, False, True]
+
+
+def test_pricing_a_refused_tool_loop_leaves_the_last_response_with_its_request_and_headers_on_the_call() -> None:
+    from litellm.utils import _schedule_async_success_logging
+
+    now: Final = datetime.datetime.now()
+    logging_obj: Final = _anthropic_messages_logging_obj()
+    logging_obj.stream = False
+    logging_obj.optional_params = {}
+    logging_obj.defer_async_logging = True
+    priced: Final = _upstream_messages_reply({"input_tokens": 10, "output_tokens": 1})
+    without_usage: Final = {key: value for key, value in priced.items() if key != "usage"}
+    for number, reply in enumerate((priced, priced, without_usage)):
+        logging_obj.model_call_details["httpx_response"] = httpx.Response(
+            200, json=reply, request=httpx.Request("POST", "https://upstream.test/v1/messages", json={"turn": number})
+        )
+        logging_obj.model_call_details["response_headers"] = {"turn": str(number)}
+        _schedule_async_success_logging(logging_obj, reply, now, now, False)
+        logging_obj.record_tool_loop_reply(reply)
+    logging_obj.carry_failed_attempt_usage(content_policy_fallback=True)
+
+    assert json.loads(logging_obj.model_call_details["httpx_response"].request.content) == {"turn": 2}
+    assert logging_obj.model_call_details["response_headers"] == {"turn": "2"}
+
+
+@pytest.mark.parametrize("last_round_tokens,reason", [(0, "missing_pricing_key"), (5, None)])
+def test_a_refused_tool_loop_reports_the_missing_price_of_its_rounds_only_when_it_cost_nothing(
+    monkeypatch: pytest.MonkeyPatch, last_round_tokens: int, reason: str | None
+) -> None:
+    from litellm.utils import _schedule_async_success_logging
+
+    rates: Final = {"output_cost_per_token": 0.001}
+    monkeypatch.setitem(litellm.model_cost, "priced-deployment", {**rates, "litellm_provider": "anthropic"})
+    now: Final = datetime.datetime.now()
+    logging_obj: Final = _anthropic_messages_logging_obj()
+    logging_obj.update_from_kwargs(
+        kwargs={},
+        optional_params={},
+        litellm_params={**rates, "metadata": {"model_info": {"id": "priced-deployment", **rates}}},
+    )
+    logging_obj.model_call_details["custom_llm_provider"] = "anthropic"
+    logging_obj.stream = False
+    logging_obj.defer_async_logging = True
+    refusal: Final = {
+        **_upstream_messages_reply({"input_tokens": 100, "output_tokens": 0}),
+        "content": [],
+        "stop_reason": "refusal",
+    }
+    for reply in (
+        _upstream_messages_reply({"input_tokens": 100, "output_tokens": 0}),
+        _upstream_messages_reply({"input_tokens": 100, "output_tokens": last_round_tokens}),
+        refusal,
+    ):
+        _schedule_async_success_logging(logging_obj, reply, now, now, False)
+        logging_obj.record_tool_loop_reply(reply)
+    logging_obj.carry_failed_attempt_usage(content_policy_fallback=True)
+
+    diagnostic: Final = logging_obj.model_call_details["zero_cost_diagnostic"]
+    assert (diagnostic and diagnostic["reason"]) == reason
+
+
+def test_a_refused_tool_loop_keeps_the_token_details_of_each_bridged_reply() -> None:
+    from litellm.utils import _schedule_async_success_logging
+
+    now: Final = datetime.datetime.now()
+    logging_obj: Final = _anthropic_messages_logging_obj()
+    logging_obj.stream = False
+    logging_obj.optional_params = {}
+    logging_obj.defer_async_logging = True
+    logging_obj.model_call_details["custom_llm_provider"] = "gemini"
+    for reasoning, audio, cache_hit in ((20, 5, False), (30, 7, False), (0, 0, True)):
+        if not cache_hit:
+            logging_obj.record_bridged_model_response(
+                ModelResponse(
+                    model="gemini-2.5-flash",
+                    usage=Usage(
+                        prompt_tokens=10,
+                        completion_tokens=40,
+                        prompt_tokens_details={"audio_tokens": audio},
+                        completion_tokens_details={"reasoning_tokens": reasoning},
+                    ),
+                )
+            )
+        logging_obj.model_call_details["cache_hit"] = cache_hit
+        served = _upstream_messages_reply({"input_tokens": 10, "output_tokens": 40})
+        _schedule_async_success_logging(logging_obj, served, now, now, False)
+        logging_obj.record_tool_loop_reply(served)
+    logging_obj.carry_failed_attempt_usage(content_policy_fallback=True)
+
+    owed: Final = tuple(usage for usage, _ in logging_obj.failed_attempts_owed_on_success)
+    assert [(usage.prompt_tokens, usage.completion_tokens) for usage in owed] == [(10, 40)] * 3
+    assert [usage.completion_tokens_details.reasoning_tokens for usage in owed[:2]] == [20, 30]
+    assert owed[2].completion_tokens_details is None
+    assert [usage.prompt_tokens_details.audio_tokens for usage in owed[:2]] == [5, 7]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("counts_cached_tokens", [True, False])
+@pytest.mark.parametrize("tool_rounds", [0, 1, 2])
+async def test_refused_tool_rounds_stay_on_the_row_but_out_of_the_answering_deployments_token_limits(
+    monkeypatch: pytest.MonkeyPatch, tool_rounds: int, counts_cached_tokens: bool
+) -> None:
+    from litellm.redis.stores.connection import connect
+    from litellm.redis.stores.router_usage import RouterUsageStore, UsageCounter
+    from litellm.router_strategy import lowest_tpm_rpm_v2
+    from litellm.router_utils.pre_call_checks.model_rate_limit_check import ModelRateLimitingCheck
+    from litellm.utils import _schedule_async_success_logging
+
+    now: Final = datetime.datetime(2026, 1, 1, 12, 0, tzinfo=datetime.timezone.utc)
+    monkeypatch.setattr(lowest_tpm_rpm_v2, "get_utc_datetime", lambda: now)
+    deployment: Final = "anthropic/claude-haiku-5-5"
+    refusing, answering = (
+        {
+            "metadata": {
+                "model_group": served_by,
+                "deployment": deployment,
+                "model_info": {"id": served_by, "tpm_counts_cached_tokens": counts_cached_tokens},
+            }
+        }
+        for served_by in ("refusing", "answering")
+    )
+    logging_obj: Final = _anthropic_messages_logging_obj()
+    logging_obj.update_from_kwargs(kwargs={}, optional_params={}, litellm_params=refusing)
+    logging_obj.stream = False
+    logging_obj.defer_async_logging = True
+    logging_obj.model_call_details["custom_llm_provider"] = "anthropic"
+    refused: Final = _upstream_messages_reply({"input_tokens": 100, "output_tokens": 5, "cache_read_input_tokens": 40})
+    for _ in range(tool_rounds + 1):
+        _schedule_async_success_logging(logging_obj, refused, now, now, False)
+        logging_obj.record_tool_loop_reply(refused)
+    logging_obj.carry_failed_attempt_usage(content_policy_fallback=True)
+    logging_obj.update_from_kwargs(kwargs={}, optional_params={}, litellm_params=answering)
+    logging_obj._success_handler_helper_fn(result=_upstream_messages_reply({"input_tokens": 12, "output_tokens": 7}))
+
+    fields: Final = logging_obj.model_call_details
+    payload: Final = fields["standard_logging_object"]
+    payload["hidden_params"]["litellm_model_name"] = deployment
+    assert payload["total_tokens"] == 145 * (tool_rounds + 1) + 19
+    routing, limits = (RouterUsageStore(connect(None).router_usage()) for _ in range(2))
+    await lowest_tpm_rpm_v2.LowestTPMLoggingHandler_v2(usage=routing).async_log_success_event(fields, {}, now, now)
+    await ModelRateLimitingCheck(usage=limits, clock=lambda: now).async_log_success_event(fields, {}, now, now)
+    minute: Final = UsageCounter.for_deployment("answering", deployment, "tpm", "12-00")
+    assert (routing.get_local(minute), limits.get_local(minute)) == (19, 19)
+
+
+@pytest.mark.parametrize("bridged", [False, True])
+def test_a_refused_tool_loop_priced_per_second_pays_for_the_model_time_and_not_for_the_tools(
+    monkeypatch: pytest.MonkeyPatch, bridged: bool
+) -> None:
+    from litellm.utils import _schedule_async_success_logging
+
+    rates: Final = {"input_cost_per_second": 0.01, "output_cost_per_second": 0.0}
+    monkeypatch.setitem(litellm.model_cost, "priced-deployment", {**rates, "litellm_provider": "anthropic"})
+    now: Final = datetime.datetime.now()
+    logging_obj: Final = _anthropic_messages_logging_obj()
+    logging_obj.start_time = now
+    logging_obj.update_from_kwargs(
+        kwargs={},
+        optional_params={},
+        litellm_params={"metadata": {"model_info": {"id": "priced-deployment", **rates}}},
+    )
+    logging_obj.model_call_details["custom_llm_provider"] = "anthropic"
+    logging_obj.stream = False
+    logging_obj.defer_async_logging = True
+    refused: Final = _upstream_messages_reply({"input_tokens": 100, "output_tokens": 5})
+    for model_seconds, elapsed_seconds, cached in (
+        (1.0, 1.0, False),
+        (2.0, 8.0, False),
+        (2.0, 9.0, True),
+        (0.5, 14.5, False),
+    ):
+        logging_obj.model_call_details["cache_hit"] = cached
+        logging_obj.set_response_timing_metrics({"_response_ms": elapsed_seconds * 1000.0})
+        logging_obj.model_call_details["llm_api_duration_ms"] = model_seconds * 1000.0
+        if bridged:
+            logging_obj.bridged_model_response = ModelResponse(
+                usage=Usage(prompt_tokens=100, completion_tokens=5, total_tokens=105),
+                _response_ms=elapsed_seconds * 1000.0,
+            )
+            logging_obj.bridged_model_response._hidden_params = {"response_cost": elapsed_seconds * 0.01}
+        _schedule_async_success_logging(logging_obj, refused, now, now, False)
+        logging_obj.record_tool_loop_reply(refused)
+    logging_obj.carry_failed_attempt_usage(content_policy_fallback=True)
+
+    assert [cost for _, cost in logging_obj.failed_attempts_owed_on_success] == pytest.approx([0.01, 0.02, 0.0, 0.005])
+    assert not logging_obj.zero_cost_warned
+
+
+@pytest.mark.parametrize(
+    "first_reply,first_reply_cost",
+    [
+        ("cached", 0.0),
+        ("priced by the route", 0.5),
+        ("cost in its usage", 0.5),
+        ("cost beside cache counts", 0.5),
+        ("list cost", 0.5),
+    ],
+)
+def test_a_refused_tool_loop_priced_per_second_pays_for_the_model_time_after_a_reply_it_does_not_time(
+    monkeypatch: pytest.MonkeyPatch, first_reply: str, first_reply_cost: float
+) -> None:
+    from litellm.utils import _schedule_async_success_logging
+
+    rates: Final = {"input_cost_per_second": 0.01, "output_cost_per_second": 0.0}
+    provider: Final = "opencode" if first_reply == "list cost" else "anthropic"
+    monkeypatch.setitem(litellm.model_cost, "priced-deployment", {**rates, "litellm_provider": provider})
+    now: Final = datetime.datetime.now()
+    refused: Final = _upstream_messages_reply({"input_tokens": 100, "output_tokens": 5})
+    logging_obj: Final = _logging_obj_answered_by(refused, False, provider)
+    logging_obj.update_from_kwargs(
+        kwargs={},
+        optional_params={},
+        litellm_params={**rates, "metadata": {"model_info": {"id": "priced-deployment", **rates}}},
+    )
+    logging_obj.stream = False
+    logging_obj.defer_async_logging = True
+    logging_obj.model_call_details["llm_api_duration_ms"] = 2000.0
+    logging_obj.model_call_details["cache_hit"] = first_reply == "cached"
+    if first_reply == "priced by the route":
+        logging_obj.record_route_cost(first_reply_cost)
+    stated: Final = {
+        "cost in its usage": {"cost": first_reply_cost},
+        "cost beside cache counts": {
+            "cost": first_reply_cost,
+            "cache_read_input_tokens": 0,
+            "cache_creation_input_tokens": 0,
+        },
+        "list cost": {"opencode": {"list_cost": first_reply_cost}},
+    }.get(first_reply, {})
+    first: Final = _upstream_messages_reply({"input_tokens": 100, "output_tokens": 5, **stated})
+    _set_upstream_reply(logging_obj, first)
+    _schedule_async_success_logging(logging_obj, first, now, now, False)
+    logging_obj.record_tool_loop_reply(first)
+    logging_obj.model_call_details["cache_hit"] = False
+    logging_obj._route_priced_cost = None
+    for _ in range(2):
+        _set_upstream_reply(logging_obj, refused)
+        logging_obj.record_tool_loop_reply(refused)
+    logging_obj.carry_failed_attempt_usage(content_policy_fallback=True)
+
+    assert [cost for _, cost in logging_obj.failed_attempts_owed_on_success] == pytest.approx(
+        [first_reply_cost, 0.02, 0.02]
+    )
+
+
+def _set_upstream_reply(logging_obj: LitellmLogging, reply: Mapping[str, object]) -> None:
+    logging_obj.model_call_details["httpx_response"] = httpx.Response(
+        200, json=dict(reply), request=httpx.Request("POST", "https://upstream.test/v1/messages")
+    )
+
+
+@pytest.mark.parametrize(
+    "replies_through_the_gateway_tools,billed", [(0, [0.0001]), (1, [0.02]), (2, [0.02] * 2), (3, [0.02] * 3)]
+)
+def test_a_cost_stated_in_usage_beats_the_route_price_only_for_a_reply_served_through_gateway_tools(
+    replies_through_the_gateway_tools: int, billed: list[float]
+) -> None:
+    from litellm.utils import _schedule_async_success_logging
+
+    now: Final = datetime.datetime.now()
+    reply: Final = _upstream_messages_reply({"input_tokens": 9, "output_tokens": 1, "cost": 0.02})
+    logging_obj: Final = _logging_obj_answered_by(reply, False, "anthropic")
+    logging_obj.stream = False
+    logging_obj.defer_async_logging = True
+    logging_obj.record_route_cost(0.0001)
+    _schedule_async_success_logging(logging_obj, reply, now, now, False)
+    for _ in range(replies_through_the_gateway_tools):
+        logging_obj.record_route_cost(0.0001)
+        logging_obj.record_tool_loop_reply(reply)
+    logging_obj.carry_failed_attempt_usage(content_policy_fallback=True)
+
+    assert [cost for _, cost in logging_obj.failed_attempts_owed_on_success] == billed
+
+
+def test_a_reply_that_states_its_cost_does_not_make_the_tool_time_of_later_per_second_replies_billable(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from litellm.utils import _schedule_async_success_logging
+
+    rates: Final = {"input_cost_per_second": 0.01, "output_cost_per_second": 0.0}
+    monkeypatch.setitem(litellm.model_cost, "priced-deployment", {**rates, "litellm_provider": "openai"})
+    now: Final = datetime.datetime.now()
+    logging_obj: Final = _anthropic_messages_logging_obj()
+    logging_obj.update_from_kwargs(
+        kwargs={},
+        optional_params={},
+        litellm_params={**rates, "metadata": {"model_info": {"id": "priced-deployment", **rates}}},
+    )
+    logging_obj.model_call_details["custom_llm_provider"] = "openai"
+    logging_obj.model_call_details["llm_api_duration_ms"] = 2000.0
+    logging_obj.stream = False
+    logging_obj.defer_async_logging = True
+    reply: Final = _upstream_messages_reply({"input_tokens": 100, "output_tokens": 5})
+    cost_with_tool_time: Final = 0.4
+    for stated, stamped in (({"cost": 0.5}, {}), ({}, {"response_cost": cost_with_tool_time})):
+        bridged = ModelResponse(
+            model="priced-deployment", usage=Usage(prompt_tokens=100, completion_tokens=5, total_tokens=105, **stated)
+        )
+        bridged._hidden_params = {"custom_llm_provider": "openai", **stamped}
+        logging_obj.record_bridged_model_response(bridged)
+        _schedule_async_success_logging(logging_obj, reply, now, now, False)
+        logging_obj.record_tool_loop_reply(reply)
+    logging_obj.carry_failed_attempt_usage(content_policy_fallback=True)
+
+    assert [cost for _, cost in logging_obj.failed_attempts_owed_on_success] == pytest.approx([0.5, 0.02])
+
+
+@pytest.mark.parametrize("headers_on", ["reply", "call"])
+@pytest.mark.parametrize("spilled", [*itertools.product((False, True), repeat=2), (False, True, False)])
+def test_each_reply_of_a_refused_tool_loop_is_free_only_when_reserved_capacity_served_it(
+    monkeypatch: pytest.MonkeyPatch, headers_on: str, spilled: tuple[bool, ...]
+) -> None:
+    from litellm.utils import _schedule_async_success_logging
+
+    monkeypatch.setenv("LITELLM_ENABLE_PTU_COST_ATTRIBUTION", "True")
+    monkeypatch.setitem(
+        litellm.model_cost,
+        "azure/spilled-model",
+        {"input_cost_per_token": 0.001, "output_cost_per_token": 0.0, "litellm_provider": "azure", "mode": "chat"},
+    )
+    now: Final = datetime.datetime.now()
+    logging_obj: Final = _anthropic_messages_logging_obj()
+    logging_obj.model = "spilled-model"
+    reservation: Final = {
+        "team_id": "team-1",
+        "ptu_count": 1,
+        "cost_per_ptu_per_hour": 1.0,
+        "ptu_effective_from": "2026-01-01",
+    }
+    logging_obj.update_from_kwargs(
+        kwargs={},
+        optional_params={},
+        litellm_params={"metadata": {"model_info": {"id": "ptu-deployment", **reservation}}},
+    )
+    logging_obj.model_call_details["custom_llm_provider"] = "azure"
+    logging_obj.stream = False
+    logging_obj.defer_async_logging = True
+    reply: Final = _upstream_messages_reply({"input_tokens": 10, "output_tokens": 0})
+    for spills in spilled:
+        header = {"x-ms-is-spilled-over": "true"} if spills else {}
+        bridged = ModelResponse(
+            model="spilled-model", usage=Usage(prompt_tokens=10, completion_tokens=0, total_tokens=10)
+        )
+        bridged._hidden_params = {
+            "custom_llm_provider": "azure",
+            "additional_headers": {f"llm_provider-{name}": value for name, value in header.items()}
+            if headers_on == "reply"
+            else {},
+        }
+        if headers_on == "call":
+            logging_obj.model_call_details["response_headers"] = header
+        logging_obj.record_bridged_model_response(bridged)
+        _schedule_async_success_logging(logging_obj, reply, now, now, False)
+        logging_obj.record_tool_loop_reply(reply)
+    logging_obj.carry_failed_attempt_usage(content_policy_fallback=True)
+
+    assert [cost for _, cost in logging_obj.failed_attempts_owed_on_success] == pytest.approx(
+        [0.01 if spills else 0.0 for spills in spilled]
+    )
+
+
+@pytest.mark.parametrize("tool_rounds", [0, 2])
+@pytest.mark.parametrize("own_price", [0.0, 0.001])
+@pytest.mark.parametrize(
+    "margin,discount,factor,fee",
+    [
+        ({}, {}, 1.0, 0.0),
+        ({"percentage": 0.1}, {}, 1.1, 0.0),
+        ({"fixed_amount": 0.5}, {}, 1.0, 0.5),
+        ({}, {"edenai": 0.2}, 0.8, 0.0),
+        ({}, {"edenai": 1.0}, 0.0, 0.0),
+    ],
+)
+@pytest.mark.parametrize("own_price_wins", [False, True])
+def test_a_discarded_reply_pays_the_stated_cost_unless_the_deployments_own_price_is_set_to_win(
+    monkeypatch: pytest.MonkeyPatch,
+    margin: dict[str, float],
+    discount: dict[str, float],
+    factor: float,
+    fee: float,
+    own_price_wins: bool,
+    own_price: float,
+    tool_rounds: int,
+) -> None:
+    from litellm.utils import _schedule_async_success_logging
+
+    monkeypatch.setattr(litellm, "cost_margin_config", {"edenai": margin} if margin else {})
+    monkeypatch.setattr(litellm, "cost_discount_config", discount)
+    monkeypatch.setattr(litellm, "custom_pricing_overrides_provider_returned_cost", own_price_wins)
+    rates: Final = {"input_cost_per_token": own_price, "output_cost_per_token": 2 * own_price}
+    monkeypatch.setitem(litellm.model_cost, "priced-deployment", {**rates, "litellm_provider": "edenai"})
+    now: Final = datetime.datetime.now()
+    refused: Final = {**_upstream_messages_reply({"input_tokens": 11, "output_tokens": 2}), "cost": 0.03}
+    logging_obj: Final = _logging_obj_answered_by(refused, False, "edenai")
+    logging_obj.update_from_kwargs(
+        kwargs={},
+        optional_params={},
+        litellm_params={**rates, "metadata": {"model_info": {"id": "priced-deployment", **rates}}},
+    )
+    logging_obj.stream = False
+    logging_obj.defer_async_logging = True
+    for _ in range(tool_rounds + 1):
+        logging_obj.record_upstream_charge(0.03)
+        _schedule_async_success_logging(logging_obj, refused, now, now, False)
+        if tool_rounds:
+            logging_obj.record_tool_loop_reply(refused)
+    logging_obj.carry_failed_attempt_usage(content_policy_fallback=True)
+
+    assert sum(cost for _, cost in logging_obj.failed_attempts_owed_on_success) == pytest.approx(
+        (15 * own_price if own_price_wins else 0.03) * factor * (tool_rounds + 1) + fee
+    )
+
+
+@pytest.mark.parametrize("own_price_wins", [False, True])
+@pytest.mark.parametrize(
+    "base_model,price,discount,request_prices",
+    [
+        ("listed-model", 0.0, 0.0, {}),
+        ("listed-model", 0.001, 1.0, {}),
+        ("listed-model", 0.001, 0.2, {}),
+        ("anthropic/listed-model", 0.0, 0.0, {}),
+        ("unlisted-model", 0.001, 0.0, {}),
+        (None, 0.001, 0.0, {}),
+        (None, 0.001, 0.0, {"input_cost_per_token": 0.0005, "output_cost_per_token": 0.0007}),
+    ],
+)
+def test_a_discarded_reply_pays_the_stated_cost_whatever_its_base_model_lists(
+    monkeypatch: pytest.MonkeyPatch,
+    base_model: str | None,
+    price: float,
+    discount: float,
+    request_prices: dict[str, float],
+    own_price_wins: bool,
+) -> None:
+    from litellm.utils import _schedule_async_success_logging
+
+    monkeypatch.setattr(litellm, "cost_discount_config", {"edenai": discount})
+    monkeypatch.setattr(litellm, "custom_pricing_overrides_provider_returned_cost", own_price_wins)
+    rates: Final = {"input_cost_per_token": price, "output_cost_per_token": price}
+    monkeypatch.setitem(litellm.model_cost, "listed-model", {**rates, "litellm_provider": "edenai", "mode": "chat"})
+    monkeypatch.setitem(litellm.model_cost, "based-deployment", {})
+    earlier_rates: Final = {"input_cost_per_token": 0.5, "output_cost_per_token": 0.5}
+    monkeypatch.setitem(litellm.model_cost, "earlier-deployment", {**earlier_rates, "litellm_provider": "edenai"})
+    model_info: Final = {"id": "based-deployment", "base_model": base_model}
+    litellm.Router(
+        model_list=[
+            {
+                "model_name": "refusing",
+                "litellm_params": {"model": "edenai/unpriced-model", "api_key": "unused"},
+                "model_info": model_info,
+            }
+        ]
+    )
+    now: Final = datetime.datetime.now()
+    refused: Final = _upstream_messages_reply({"input_tokens": 11, "output_tokens": 2})
+    logging_obj: Final = _logging_obj_answered_by(refused, False, "edenai")
+    logging_obj.stream = False
+    logging_obj.defer_async_logging = True
+    if base_model is None:
+        monkeypatch.delitem(litellm.model_cost, "based-deployment")
+    earlier: Final = {**earlier_rates, "metadata": {"model_info": {"id": "earlier-deployment"}}}
+    for litellm_params in (earlier, {**request_prices, "metadata": {"model_info": model_info}}):
+        logging_obj.update_from_kwargs(kwargs={}, optional_params={}, litellm_params=litellm_params)
+        logging_obj.response_cost_calculator(result=refused)
+        logging_obj.record_upstream_charge(0.03)
+        _schedule_async_success_logging(logging_obj, refused, now, now, False)
+        logging_obj.carry_failed_attempt_usage(content_policy_fallback=True)
+
+    assert [cost for _, cost in logging_obj.failed_attempts_owed_on_success] == pytest.approx(
+        [(6.5 if own_price_wins else 0.03) * (1 - discount), 0.03 * (1 - discount)]
+    )
+
+
+@pytest.mark.parametrize("own_price", [None, 0.0])
+@pytest.mark.parametrize("pricing_provider", ["opencode", "opencode_go", "empiriolabs", "xai", "perplexity"])
+def test_a_discarded_reply_pays_the_stated_cost_whatever_provider_its_rates_come_from(
+    monkeypatch: pytest.MonkeyPatch, pricing_provider: str, own_price: float | None
+) -> None:
+    from litellm.utils import _schedule_async_success_logging
+
+    rates: Final = {} if own_price is None else dict.fromkeys(("input_cost_per_token", "output_cost_per_token"), 0.0)
+    monkeypatch.setitem(litellm.model_cost, "borrowing-deployment", {**rates, "litellm_provider": "edenai"})
+    now: Final = datetime.datetime.now()
+    refused: Final = {**_upstream_messages_reply({"input_tokens": 11, "output_tokens": 2}), "cost": 0.03}
+    logging_obj: Final = _logging_obj_answered_by(refused, False, "edenai")
+    model_info: Final = {"id": "borrowing-deployment", "pricing_provider": pricing_provider, **rates}
+    logging_obj.update_from_kwargs(
+        kwargs={}, optional_params={}, litellm_params={**rates, "metadata": {"model_info": model_info}}
+    )
+    logging_obj.stream = False
+    logging_obj.defer_async_logging = True
+    logging_obj.record_upstream_charge(0.03)
+    _schedule_async_success_logging(logging_obj, refused, now, now, False)
+    logging_obj.carry_failed_attempt_usage(content_policy_fallback=True)
+
+    assert [cost for _, cost in logging_obj.failed_attempts_owed_on_success] == pytest.approx([0.03])
+
+
+@pytest.mark.parametrize("stated_cost", [float("nan"), float("inf"), -1.0])
+def test_a_discarded_reply_is_priced_from_its_usage_when_the_stated_cost_is_not_a_charge(
+    monkeypatch: pytest.MonkeyPatch, stated_cost: float
+) -> None:
+    from litellm.utils import _schedule_async_success_logging
+
+    rates: Final = {"input_cost_per_token": 0.001, "output_cost_per_token": 0.002}
+    monkeypatch.setitem(litellm.model_cost, "priced-deployment", {**rates, "litellm_provider": "edenai"})
+    now: Final = datetime.datetime.now()
+    refused: Final = _upstream_messages_reply({"input_tokens": 11, "output_tokens": 2})
+    logging_obj: Final = _logging_obj_answered_by(refused, False, "edenai")
+    logging_obj.update_from_kwargs(
+        kwargs={},
+        optional_params={},
+        litellm_params={**rates, "metadata": {"model_info": {"id": "priced-deployment", **rates}}},
+    )
+    logging_obj.stream = False
+    logging_obj.defer_async_logging = True
+    logging_obj.record_upstream_charge(stated_cost)
+    _schedule_async_success_logging(logging_obj, refused, now, now, False)
+    logging_obj.carry_failed_attempt_usage(content_policy_fallback=True)
+
+    assert [cost for _, cost in logging_obj.failed_attempts_owed_on_success] == pytest.approx([0.015])
+
+
+@pytest.mark.parametrize("own_price_wins", [False, True])
+@pytest.mark.parametrize("cached_before", [(), (True,), (False,), (False, True)])
+def test_a_refusal_from_the_response_cache_costs_nothing_though_its_provider_stated_a_cost(
+    monkeypatch: pytest.MonkeyPatch, cached_before: tuple[bool, ...], own_price_wins: bool
+) -> None:
+    from litellm.utils import _schedule_async_success_logging
+
+    monkeypatch.setattr(litellm, "custom_pricing_overrides_provider_returned_cost", own_price_wins)
+    rates: Final = {"input_cost_per_token": 0.002, "output_cost_per_token": 0.004}
+    monkeypatch.setitem(litellm.model_cost, "priced-deployment", {**rates, "litellm_provider": "edenai"})
+    now: Final = datetime.datetime.now()
+    refused: Final = {**_upstream_messages_reply({"input_tokens": 11, "output_tokens": 2}), "cost": 0.03}
+    logging_obj: Final = _logging_obj_answered_by(refused, False, "edenai")
+    logging_obj.update_from_kwargs(
+        kwargs={},
+        optional_params={},
+        litellm_params={**rates, "metadata": {"model_info": {"id": "priced-deployment", **rates}}},
+    )
+    logging_obj.stream = False
+    logging_obj.defer_async_logging = True
+    for cached in (*cached_before, True):
+        logging_obj.model_call_details["cache_hit"] = cached
+        if not cached:
+            logging_obj.record_upstream_charge(0.03)
+        _schedule_async_success_logging(logging_obj, refused, now, now, cached)
+        if cached_before:
+            logging_obj.record_tool_loop_reply(refused)
+    logging_obj.carry_failed_attempt_usage(content_policy_fallback=True)
+
+    assert [cost for _, cost in logging_obj.failed_attempts_owed_on_success] == pytest.approx(
+        [0.0 if cached else 0.03 for cached in (*cached_before, True)]
+    )
+
+
+@pytest.mark.parametrize("failed_after_a_tool_round", [False, True])
+def test_the_route_price_of_a_failed_attempt_does_not_price_the_refusal_of_the_next_one(
+    failed_after_a_tool_round: bool,
+) -> None:
+    from litellm.utils import _schedule_async_success_logging
+
+    now: Final = datetime.datetime.now()
+    refused: Final = _upstream_messages_reply({"input_tokens": 11, "output_tokens": 2})
+    logging_obj: Final = _logging_obj_answered_by(refused, False, "edenai")
+    logging_obj.stream = False
+    logging_obj.defer_async_logging = True
+    logging_obj.record_route_cost(0.5)
+    if failed_after_a_tool_round:
+        _schedule_async_success_logging(logging_obj, refused, now, now, False)
+        logging_obj.record_tool_loop_reply(refused)
+    logging_obj.carry_failed_attempt_usage()
+    logging_obj.record_upstream_charge(0.03)
+    _schedule_async_success_logging(logging_obj, refused, now, now, False)
+    logging_obj.carry_failed_attempt_usage(content_policy_fallback=True)
+
+    earlier: Final = [0.5] if failed_after_a_tool_round else []
+    assert [cost for _, cost in logging_obj.failed_attempts_owed_on_success] == pytest.approx([*earlier, 0.03])
+
+
+@pytest.mark.parametrize("charge", [None, 0.03])
+def test_a_refusal_after_a_failed_bridged_tool_round_is_billed_for_its_own_tokens(charge: float | None) -> None:
+    from litellm.utils import _schedule_async_success_logging
+
+    now: Final = datetime.datetime.now()
+    refused: Final = _upstream_messages_reply({"input_tokens": 11, "output_tokens": 2})
+    logging_obj: Final = _logging_obj_answered_by(refused, False, "edenai" if charge else "anthropic")
+    logging_obj.stream = False
+    logging_obj.defer_async_logging = True
+    bridged: Final = ModelResponse(usage=Usage(prompt_tokens=100, completion_tokens=5, total_tokens=105))
+    bridged._hidden_params = {"response_cost": 0.5}
+    logging_obj.record_bridged_model_response(bridged)
+    first_round: Final = _upstream_messages_reply({"input_tokens": 100, "output_tokens": 5})
+    _schedule_async_success_logging(logging_obj, first_round, now, now, False)
+    logging_obj.record_tool_loop_reply(first_round)
+    logging_obj.carry_failed_attempt_usage()
+    if charge is None:
+        logging_obj.record_route_cost(0.07)
+    else:
+        logging_obj.record_upstream_charge(charge)
+    _schedule_async_success_logging(logging_obj, refused, now, now, False)
+    logging_obj.carry_failed_attempt_usage(content_policy_fallback=True)
+
+    owed: Final = [(usage.total_tokens, cost) for usage, cost in logging_obj.failed_attempts_owed_on_success]
+    assert owed == [(105, 0.5), (13, pytest.approx(charge or 0.07))]
+
+
+def test_two_failed_attempts_are_both_owed_on_top_of_the_answer() -> None:
+    from litellm.utils import _schedule_async_success_logging
+
+    now: Final = datetime.datetime.now()
+    reply: Final = _upstream_messages_reply({"input_tokens": 1000, "output_tokens": 200})
+    logging_obj: Final = _logging_obj_answered_by(reply, False, "anthropic")
+    logging_obj.stream = False
+    logging_obj.defer_async_logging = True
+    logging_obj.record_route_cost(0.5)
+    for provider, charge in (("anthropic", None), ("edenai", 0.03)):
+        logging_obj.model_call_details["custom_llm_provider"] = provider
+        if charge is not None:
+            logging_obj.record_upstream_charge(charge)
+        _schedule_async_success_logging(logging_obj, reply, now, now, False)
+        logging_obj.record_tool_loop_reply(reply)
+        logging_obj.carry_failed_attempt_usage()
+    logging_obj.model_call_details["custom_llm_provider"] = "anthropic"
+    alone: Final = _logging_obj_answered_by(reply, False, "anthropic").response_cost_calculator(result=reply)
+    logging_obj._success_handler_helper_fn(result=reply)
+
+    payload: Final = logging_obj.model_call_details["standard_logging_object"]
+    assert payload["total_tokens"] == 3600
+    assert payload["response_cost"] == pytest.approx(0.5 + 0.03 + alone)
+
+
+def test_a_free_refusal_the_route_priced_does_not_hide_the_stated_cost_of_the_next_one() -> None:
+    from litellm.utils import _schedule_async_success_logging
+
+    now: Final = datetime.datetime.now()
+    refused: Final = _upstream_messages_reply({"input_tokens": 11, "output_tokens": 2})
+    logging_obj: Final = _logging_obj_answered_by(refused, False, "anthropic")
+    logging_obj.stream = False
+    logging_obj.defer_async_logging = True
+    logging_obj.cost_breakdown = {"original_cost": 0.001, "discount_percent": 1.0, "total_cost": 0.0}
+    logging_obj.record_route_cost(0.0)
+    _schedule_async_success_logging(logging_obj, refused, now, now, False)
+    logging_obj.carry_failed_attempt_usage(content_policy_fallback=True)
+
+    logging_obj.model_call_details["custom_llm_provider"] = "edenai"
+    logging_obj.model = "unpriced-model"
+    logging_obj.record_upstream_charge(0.03)
+    _schedule_async_success_logging(logging_obj, refused, now, now, False)
+    logging_obj.carry_failed_attempt_usage(content_policy_fallback=True)
+
+    assert [cost for _, cost in logging_obj.failed_attempts_owed_on_success] == [0.0, 0.03]
+
+
+def test_the_stated_cost_of_every_tool_round_is_owed_when_the_next_call_fails() -> None:
+    from litellm.utils import _schedule_async_success_logging
+
+    now: Final = datetime.datetime.now()
+    reply: Final = _upstream_messages_reply({"input_tokens": 11, "output_tokens": 2})
+    logging_obj: Final = _logging_obj_answered_by(reply, False, "edenai")
+    logging_obj.stream = False
+    logging_obj.defer_async_logging = True
+    for charge in (0.03, 0.04):
+        logging_obj.record_upstream_charge(charge)
+        _schedule_async_success_logging(logging_obj, reply, now, now, False)
+        logging_obj.record_tool_loop_reply(reply)
+    logging_obj.carry_failed_attempt_usage()
+
+    assert [cost for _, cost in logging_obj.failed_attempts_owed_on_success] == pytest.approx([0.03, 0.04])
+
+
+def test_the_row_of_an_answer_with_a_stated_cost_shows_what_the_discarded_reply_added() -> None:
+    from litellm.utils import _schedule_async_success_logging
+
+    now: Final = datetime.datetime.now()
+    refused: Final = {
+        **_upstream_messages_reply({"input_tokens": 100, "output_tokens": 5}),
+        "model": "claude-haiku-5-5",
+    }
+    logging_obj: Final = _logging_obj_answered_by(refused, False, "anthropic")
+    logging_obj.stream = False
+    logging_obj.defer_async_logging = True
+    logging_obj.response_cost_calculator(result=refused, litellm_model_name="claude-haiku-5-5")
+    _schedule_async_success_logging(logging_obj, refused, now, now, False)
+    logging_obj.carry_failed_attempt_usage(content_policy_fallback=True)
+    owed: Final = sum(cost for _, cost in logging_obj.failed_attempts_owed_on_success)
+    logging_obj.model_call_details["custom_llm_provider"] = "edenai"
+    logging_obj.record_upstream_charge(0.5)
+    logging_obj._success_handler_helper_fn(result=_upstream_messages_reply({"input_tokens": 12, "output_tokens": 7}))
+
+    breakdown: Final = logging_obj.model_call_details["standard_logging_object"]["cost_breakdown"]
+    assert owed > 0
+    assert breakdown["total_cost"] == pytest.approx(0.5 + owed)
+    assert breakdown["additional_costs"]["failed_attempts_cost"] == pytest.approx(owed)
+
+
+def test_a_tool_loop_an_ordinary_error_ended_is_not_charged_for_a_later_refusal() -> None:
+    from litellm.utils import _schedule_async_success_logging
+
+    now: Final = datetime.datetime.now()
+    logging_obj: Final = _messages_call_after_a_discarded_reply(route_cost=0.5, content_policy_fallback=False)
+    logging_obj.record_tool_loop_reply(_upstream_messages_reply({"input_tokens": 10, "output_tokens": 1}))
+    logging_obj.carry_failed_attempt_usage()
+    owed_before: Final = logging_obj.failed_attempts_owed_on_success
+    refused: Final = ModelResponse(model="claude-haiku-5-5", usage=Usage(prompt_tokens=20, total_tokens=20))
+    _schedule_async_success_logging(logging_obj, refused, now, now, False)
+    logging_obj.carry_failed_attempt_usage(content_policy_fallback=True)
+
+    assert [usage.prompt_tokens for usage, _ in logging_obj.failed_attempts_owed_on_success[len(owed_before) :]] == [20]
+
+
+def test_a_discarded_reply_is_still_billed_when_the_answer_reports_no_usage() -> None:
+    logging_obj: Final = _messages_call_after_a_discarded_reply(route_cost=0.5, content_policy_fallback=True)
+    logging_obj.model_call_details["custom_llm_provider"] = "deepseek"
+    answer: Final = {**_upstream_messages_reply({}), "model": "deepseek-chat", "usage": None}
+
+    for _ in range(2):
+        logging_obj._success_handler_helper_fn(result=dict(answer))
+        payload = logging_obj.model_call_details["standard_logging_object"]
+        assert (payload["prompt_tokens"], payload["response_cost"]) == (9, pytest.approx(0.5))
 
 
 def _upstream_messages_reply(usage: Mapping[str, object], message_id: str | None = None) -> dict[str, object]:

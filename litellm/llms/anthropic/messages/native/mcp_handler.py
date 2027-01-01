@@ -163,6 +163,7 @@ async def anthropic_messages_with_mcp(
     upstream provider as a url it cannot reach.
     """
     import litellm
+    from litellm.litellm_core_utils.litellm_logging import Logging
     from litellm.llms.anthropic.messages.adapters.handler import request_safeguards_evaluator
     from litellm.llms.anthropic.messages.native.handler import proxy_classifies_tool_uses
     from litellm.llms.anthropic.messages.safeguards import with_safeguard_results
@@ -233,6 +234,7 @@ async def anthropic_messages_with_mcp(
         if classified_here
         else base_call_args
     )
+    logging_obj: Final = kwargs.get("litellm_logging_obj")
 
     async def run_gateway_calls(tool_calls: Sequence[Mapping[str, object]]) -> Sequence[Mapping[str, object]]:
         return await LiteLLM_Proxy_MCP_Handler.execute_tool_calls(
@@ -279,6 +281,8 @@ async def anthropic_messages_with_mcp(
             {"role": "assistant", "content": list(content_blocks(response))},
             _build_tool_result_message(tool_results),
         )
+        if isinstance(logging_obj, Logging):
+            logging_obj.record_tool_loop_reply(response)
         response = await _AnthropicMessagesCall(fn=litellm.anthropic_messages).fn(
             messages=list(working_messages), stream=False, **loop_call_args
         )
@@ -288,6 +292,9 @@ async def anthropic_messages_with_mcp(
             MAX_MCP_TOOL_USE_ITERATIONS,
             model,
         )
+
+    if isinstance(logging_obj, Logging):
+        logging_obj.record_tool_loop_reply(response)
 
     gateway_calls_in_turn: Final = _gateway_calls_in_a_turn_for_the_client(response, gateway_tool_names)
     handed_back: Final = _turn_for_the_client(

@@ -61,6 +61,9 @@ def response_time_ms_for_cost(
     litellm_logging_obj: LitellmLoggingObject | None,
     total_time: float | None,
 ) -> float:
+    discarded_reply_ms: Final = getattr(litellm_logging_obj, "discarded_reply_ms", None)
+    if isinstance(discarded_reply_ms, float):
+        return discarded_reply_ms
     stamped: Final = getattr(completion_response, "_response_ms", None)
     if isinstance(stamped, (int, float)):
         return float(stamped)

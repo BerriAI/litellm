@@ -68,7 +68,7 @@ class EdenAIAnthropicMessagesConfig(JSONProviderAnthropicMessagesConfig):
         )
         cost: Final = reported_cost(response)
         if cost is not None:
-            logging_obj.model_call_details["response_cost"] = cost  # rebind-ok: the per-call record spend logging reads
+            logging_obj.record_upstream_charge(cost)
         return response
 
     def get_error_class(

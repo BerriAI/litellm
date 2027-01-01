@@ -25,7 +25,7 @@ from functools import lru_cache
 from types import FunctionType, MappingProxyType, MethodType, TracebackType
 from typing import TYPE_CHECKING, Annotated, Any, Final, Literal, NamedTuple, Protocol, TypeAlias, TypeVar, cast
 
-from httpx import Response, Timeout
+from httpx import Request, Response, Timeout
 from openai import AsyncStream as OpenAIAsyncStream
 from openai import Stream as OpenAIStream
 from pydantic import AllowInfNan, BaseModel, JsonValue, NonNegativeFloat, TypeAdapter, ValidationError
@@ -69,6 +69,7 @@ from litellm.constants import (
     REDACTED_BY_LITELLM,
     REDACTED_HEADER_VALUE,
 )
+from litellm.cost.chat.providers.anthropic_refusal import is_unbilled_anthropic_refusal
 from litellm.cost.entry import get_response_cost_from_hidden_params
 from litellm.cost.realtime.calculator import (
     BaseTokenUsageProcessor,
@@ -91,6 +92,7 @@ from litellm.cost.shared.model_resolution import (
     base_model_for_pricing,
     base_model_pricing_provider,
     bedrock_arn_without_rates,
+    cost_map_key_declared_prices,
     declared_cost_map_pricing,
     foreign_deployment_model_info,
     pricing_entry_for_cost_calc,
@@ -168,6 +170,7 @@ from litellm.litellm_core_utils.core_helpers import (
     as_object_list,
     as_str_mapping,
     attribute_or_none,
+    billed_usage_cost,
     claude_subscription_covers_cost,
     claude_subscription_usage,
     decoded_json_object,
@@ -423,6 +426,35 @@ class _EnterpriseAlertingLoggers(NamedTuple):
     resend_email: type[CustomLogger]
     sendgrid_email: type[CustomLogger]
     smtp_email: type[CustomLogger]
+
+
+class _ServedReply(NamedTuple):
+    """A reply with the costs and the chat completion it was served with, which the next reply on the call replaces."""
+
+    response: object
+    upstream_charge: float | None
+    route_cost: float | None
+    breakdown: CostBreakdown | None
+    bridged: ModelResponse | None
+    httpx_response: object
+    response_headers: object
+    cache_hit: bool
+    provider_ms: float | None
+    states_a_cost: bool
+
+    def without_the_request(self) -> "_ServedReply":
+        """The request holds the whole prompt, and a reply is priced from its response alone."""
+        if not isinstance(self.httpx_response, Response):
+            return self
+        kept: Final = copy.copy(self.httpx_response)
+        kept.request = Request("POST", "")
+        return self._replace(httpx_response=kept)
+
+
+class _DiscardedRound(NamedTuple):
+    usage: Usage
+    cost: float
+    fixed_margin: float
 
 
 class BridgedChatRequest(NamedTuple):
@@ -1794,6 +1826,12 @@ class Logging(LiteLLMLoggingBaseClass):
         self.billed_token_rates: BilledTokenRates | None = None
         self._provider_reported_cost: float | None = None
         self._route_priced_cost: float | None = None
+        self._upstream_charge: float | None = None
+        self._tool_loop_replies: tuple[_ServedReply, ...] = ()
+        self._failed_attempt_bridged: ModelResponse | None = None
+        self.discarded_reply_ms: float | None = None
+        self._pricing_refused_tool_loop: bool = False
+        self._refused_loop_bills_time: bool | None = None
         self._route_prices: bool = False
 
         # Init Caching related details
@@ -3548,6 +3586,11 @@ class Logging(LiteLLMLoggingBaseClass):
         self._route_priced_cost = cost
         self.model_call_details["response_cost"] = cost
 
+    def record_upstream_charge(self, cost: float) -> None:
+        """The cost the provider stated for this reply, which is billed as is instead of being priced from its usage."""
+        self._upstream_charge = cost
+        self.model_call_details["response_cost"] = cost
+
     def record_route_metering(self) -> None:
         """The Rust route prices this stream once its usage is final and injects the cost of each event it prices."""
         self._route_prices = True
@@ -3712,16 +3755,8 @@ class Logging(LiteLLMLoggingBaseClass):
                 if isinstance(reported_cost, float)
                 and math.isfinite(reported_cost)
                 and reported_cost >= 0
-                and not provider_stated_cost_is_overridden(
-                    custom_pricing=custom_pricing,
-                    custom_cost_per_token=self.custom_cost_per_token if custom_pricing else None,
-                    custom_cost_per_second=self.custom_cost_per_second if custom_pricing else None,
-                    requested_model_info_override=self.custom_model_info
-                    if custom_pricing and self.per_call_pricing_beats_provider_total
-                    else None,
-                    request_set_prices=self.prices_set_by_request,
-                    router_model_id=router_model_id if isinstance(router_model_id, str) else None,
-                    call_type=str(self.call_type),
+                and not self._own_price_beats_the_stated_cost(
+                    custom_pricing, router_model_id if isinstance(router_model_id, str) else None
                 )
                 and base_model is None
                 else litellm.response_cost_calculator(**response_cost_calculator_kwargs)
@@ -3765,6 +3800,19 @@ class Logging(LiteLLMLoggingBaseClass):
         return None
 
     _response_cost_calculator = response_cost_calculator
+
+    def _own_price_beats_the_stated_cost(self, custom_pricing: bool, router_model_id: str | None) -> bool:
+        return provider_stated_cost_is_overridden(
+            custom_pricing=custom_pricing,
+            custom_cost_per_token=self.custom_cost_per_token if custom_pricing else None,
+            custom_cost_per_second=self.custom_cost_per_second if custom_pricing else None,
+            requested_model_info_override=self.custom_model_info
+            if custom_pricing and self.per_call_pricing_beats_provider_total
+            else None,
+            request_set_prices=self.prices_set_by_request,
+            router_model_id=router_model_id,
+            call_type=str(self.call_type),
+        )
 
     def _a2a_agent_response_cost(self, cost_per_query: object) -> float | None:
         provider: Final[object] = self.model_call_details.get("custom_llm_provider")
@@ -3853,7 +3901,8 @@ class Logging(LiteLLMLoggingBaseClass):
         except Exception as e:  # noqa: BLE001  # the pricing helpers raise plain Exception and a diagnostic must never break cost tracking
             verbose_logger.debug("zero_cost_diagnostic skipped: %s", e)
             return
-        self.model_call_details["zero_cost_diagnostic"] = finding[0] if finding is not None else None
+        if finding is not None or response_cost or not self._pricing_refused_tool_loop:
+            self.model_call_details["zero_cost_diagnostic"] = finding[0] if finding is not None else None
         if finding is None or self.zero_cost_warned:
             return
         self.zero_cost_warned = True
@@ -3878,6 +3927,8 @@ class Logging(LiteLLMLoggingBaseClass):
             return None
         model: Final = litellm_model_name or self.model
         custom_llm_provider: Final = self.model_call_details.get("custom_llm_provider")
+        if self._pricing_refused_tool_loop and is_unbilled_anthropic_refusal(result, model, custom_llm_provider, usage):
+            return None
         pricing: Final = pricing_entry_for_cost_calc(
             model=model,
             completion_response=result,
@@ -4385,7 +4436,11 @@ class Logging(LiteLLMLoggingBaseClass):
         own usage while the request's failure log still bills every attempt."""
         failure_logged: Final = self._stash_failure_logged
         self._stash_failure_logged = False
-        if self._carry_parked_success(content_policy_fallback):
+        tool_loop_replies: Final = self._tool_loop_replies
+        self._tool_loop_replies = ()
+        carried: Final = self._carry_parked_success(content_policy_fallback, tool_loop_replies)
+        self._failed_attempt_bridged = self.bridged_model_response
+        if carried:
             return
         usage: Final = self._model_call_details_view.get("combined_usage_object")
         response_cost: Final = self._model_call_details_view.get("response_cost")
@@ -4411,24 +4466,158 @@ class Logging(LiteLLMLoggingBaseClass):
         if failure_logged:
             self._failure_logged_cost_owed_on_success = self._failure_logged_cost_owed_on_success + attempt[1]
 
-    def _carry_parked_success(self, content_policy_fallback: bool) -> bool:
+    def _take_reply(self, response: object) -> _ServedReply:
+        charge: Final = self._upstream_charge
+        provider_ms: Final = self._model_call_details_view.get("llm_api_duration_ms")
+        provider: Final = self._model_call_details_view.get("custom_llm_provider")
+        bridged: Final = (
+            None if self.bridged_model_response is self._failed_attempt_bridged else self.bridged_model_response
+        )
+        states_a_cost: Final = (
+            billed_usage_cost(bridged or response, provider if isinstance(provider, str) else None) is not None
+        )
+        self._upstream_charge = None
+        return _ServedReply(
+            response=response,
+            upstream_charge=charge,
+            route_cost=self._route_priced_cost if charge is None else None,
+            breakdown=self.cost_breakdown if charge is None else None,
+            bridged=bridged,
+            httpx_response=self._model_call_details_view.get("httpx_response"),
+            response_headers=self._model_call_details_view.get("response_headers"),
+            cache_hit=self._model_call_details_view.get("cache_hit") is True,
+            provider_ms=provider_ms if isinstance(provider_ms, float) else None,
+            states_a_cost=states_a_cost,
+        )
+
+    def record_tool_loop_reply(self, response: object) -> None:
+        """Only the first reply of a gateway tool loop is parked, so each reply is kept with what it was served at, for
+        a content policy fallback to owe them all. A cost stated in its usage beats the price the route gave it."""
+        served: Final = self._take_reply(response)
+        reply: Final = served._replace(route_cost=None) if served.states_a_cost else served
+        self._tool_loop_replies = (
+            *(
+                earlier if earlier.httpx_response is reply.httpx_response else earlier.without_the_request()
+                for earlier in self._tool_loop_replies
+            ),
+            reply,
+        )
+
+    def _discarded_usage(self, response: object) -> Usage | None:
+        try:
+            usage: Final = _billed_usage(response)
+        except (ValidationError, TypeError):
+            verbose_logger.warning("A discarded reply reported usage that cannot be read, so its tokens are not billed")
+            return None
+        return None if usage is None else usage_with_service_tier(usage, served_service_tier(response, None))
+
+    def _discarded_price(self, discarded: _ServedReply, reply_ms: float | None) -> UncachedPrice:
+        """Every other price ignores the time, so a price that moves with it is one per second.
+        One deployment serves a whole tool loop, so the first reply without its own cost answers that for the loop."""
+        charge: Final = discarded.upstream_charge or 0.0
+        deployment_id: Final = self.get_router_model_id()
+        sets_a_price: Final = deployment_id is not None and bool(cost_map_key_declared_prices(deployment_id))
+        if 0 < charge < math.inf and not self._own_price_beats_the_stated_cost(sets_a_price, deployment_id):
+            provider: Final = self._model_call_details_view.get("custom_llm_provider")
+            stated_cost: Final = billed_flat_cost(
+                base_cost=charge,
+                custom_llm_provider=self.get_router_pricing_provider()
+                or (provider if isinstance(provider, str) else None),
+                model=self.model,
+                litellm_logging_obj=self,
+            )
+            return UncachedPrice(cost=stated_cost, cost_breakdown=self.cost_breakdown)
+        served: Final = discarded.response if discarded.bridged is None or discarded.cache_hit else discarded.bridged
+        if reply_ms is not None and not discarded.cache_hit and self._refused_loop_bills_time is not False:
+            timed: Final = self._price_for_duration(served, reply_ms)
+            if self._refused_loop_bills_time:
+                return timed
+            a_second_longer: Final = self._price_for_duration(served, reply_ms + 1000.0)
+            bills_time: Final = timed.cost != a_second_longer.cost
+            if discarded.route_cost is None and timed.cost is not None and not discarded.states_a_cost:
+                self._refused_loop_bills_time = bills_time
+            if bills_time:
+                return timed
+        return self._price_for_duration(served, reply_ms, discarded.cache_hit, ignore_stamped_cost=False)
+
+    def _price_for_duration(
+        self, response: object, reply_ms: float | None, cache_hit: bool = False, ignore_stamped_cost: bool = True
+    ) -> UncachedPrice:
+        self.discarded_reply_ms = reply_ms
+        try:
+            return self._price_without_recording(response, cache_hit=cache_hit, ignore_stamped_cost=ignore_stamped_cost)
+        finally:
+            self.discarded_reply_ms = None
+
+    def _discarded_round(self, discarded: _ServedReply, in_tool_loop: bool) -> _DiscardedRound | None:
+        usage: Final = self._discarded_usage(
+            discarded.response if discarded.bridged is None or discarded.cache_hit else discarded.bridged
+        )
+        if usage is None and not discarded.upstream_charge:
+            return None
+        self._route_priced_cost = discarded.route_cost
+        self.bridged_model_response = discarded.bridged
+        if discarded.httpx_response is not None:
+            self.model_call_details["httpx_response"] = discarded.httpx_response
+        self.model_call_details["response_headers"] = discarded.response_headers
+        with self.pricing_left_unrecorded():
+            self.cost_breakdown = discarded.breakdown
+            self._pricing_refused_tool_loop = in_tool_loop
+            price: Final = self._discarded_price(discarded, discarded.provider_ms if in_tool_loop else None)
+        self._pricing_refused_tool_loop = False
+        cost: Final = price.cost or 0.0
+        breakdown: Final = price.cost_breakdown
+        priced_by_breakdown: Final = breakdown is not None and math.isclose(breakdown.get("total_cost", 0.0), cost)
+        fee: Final = min(_fixed_margin(breakdown), cost) if priced_by_breakdown else 0.0
+        return _DiscardedRound(usage or Usage(), cost, fee)
+
+    def _discarded_rounds(self, replies: tuple[_ServedReply, ...]) -> tuple[ServedRound, ...]:
+        """The fixed margin is a per-request fee, so a tool loop pays it once however many replies it took."""
+        self._refused_loop_bills_time = None
+        last_response: Final = self._model_call_details_view.get("httpx_response")
+        last_headers: Final = self._model_call_details_view.get("response_headers")
+        rounds: Final = tuple(
+            each for each in (self._discarded_round(reply, len(replies) > 1) for reply in replies) if each is not None
+        )
+        if last_response is not None:
+            self.model_call_details["httpx_response"] = last_response
+        self.model_call_details["response_headers"] = last_headers
+        fee_payer: Final = next((index for index, each in enumerate(rounds) if each.fixed_margin), None)
+        return tuple(
+            (each.usage, each.cost if index == fee_payer else each.cost - each.fixed_margin)
+            for index, each in enumerate(rounds)
+        )
+
+    def _carry_parked_success(self, content_policy_fallback: bool, tool_loop_replies: tuple[_ServedReply, ...]) -> bool:
         """A billed response the router discards after its success log was parked (a safeguard refusal it falls
         back from) is owed by whichever attempt ends the request, instead of being logged in its place."""
         parked: Final = self.deferred_success_result
+        last_reply: Final = self._take_reply(None if parked is None else parked[0])
         if parked is None or not self.unpark_success_log():
             return False
-        served: Final = self.served_round(parked[0])
+        replies: Final = tool_loop_replies or (last_reply,)
+        own_prices: Final = content_policy_fallback or any(reply.upstream_charge for reply in replies)
+        parked_round: Final = None if own_prices else self.served_round(parked[0])
+        served: Final = (
+            self._discarded_rounds(replies) if own_prices else (() if parked_round is None else (parked_round,))
+        )
+        if own_prices:
+            self.model_call_details.pop("response_cost", None)
         if content_policy_fallback:
             self.bridged_model_response = None
             self._route_priced_cost = None
+            self.litellm_params = {
+                key: value for key, value in self._litellm_params_view.items() if key not in _CUSTOM_PRICING_KEYS
+            }
             self._owes_discarded_success = True
-        if served is None:
+        if not served:
             return True
         self.model_call_details["failed_attempts_usage"] = (
             *self.model_call_details.get("failed_attempts_usage", ()),
-            served,
+            *served,
         )
-        self._owe_failed_attempt_on_success(served)
+        for attempt in served:
+            self._owe_failed_attempt_on_success(attempt)
         return True
 
     def _owe_failed_attempt_on_success(self, attempt: ServedRound) -> None:
@@ -4481,7 +4670,7 @@ class Logging(LiteLLMLoggingBaseClass):
         return combined_usage
 
     def _add_failed_attempts_spend(self, own_usage: Usage | None) -> None:
-        if own_usage is None:
+        if own_usage is None and not self._owes_discarded_success:
             return
         failed_attempts: Final = self._failed_attempts_owed_on_success
         if not failed_attempts:
@@ -4496,7 +4685,9 @@ class Logging(LiteLLMLoggingBaseClass):
             self._failed_attempt_deployments_owed_on_success
         )
         self.model_call_details["combined_usage_object"] = BaseTokenUsageProcessor.combine_usage_objects(
-            usage_objects=[own_usage, *(usage for usage, _ in failed_attempts)]
+            usage_objects=[
+                usage for usage in (own_usage, *(usage for usage, _ in failed_attempts)) if usage is not None
+            ]
         )
         self.model_call_details["response_cost"] = own_cost + failed_attempts_cost
         continued_partial_logged: Final = self.model_call_details.get("failure_logged_cost_billed_on_success")
