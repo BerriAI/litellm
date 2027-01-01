@@ -890,34 +890,39 @@ def test_a_web_search_query_the_guardrail_left_alone_keeps_the_logged_arguments_
     assert _logged_web_search(overlay_served_output_texts(logged.model_dump(), served)) == expected
 
 
-@pytest.mark.parametrize(
-    ("served_text", "expected_citation"),
-    [
-        (MASKED, {"type": "web_search_result_location", "url": "https://example.com/paris", "title": "Paris"}),
-        (
-            RAW,
-            {
-                "type": "web_search_result_location",
-                "url": "https://example.com/paris",
-                "title": "Paris",
-                "supported_text": RAW,
-            },
-        ),
-    ],
-)
-def test_a_bridged_citation_drops_its_copy_of_the_answer_only_when_the_served_answer_was_rewritten(
-    served_text: str, expected_citation: dict[str, object]
-) -> None:
-    citation: Final = {
+def _citation(supported_text: str) -> dict[str, object]:
+    return {
         "type": "web_search_result_location",
         "url": "https://example.com/paris",
         "title": "Paris",
-        "supported_text": RAW,
+        "supported_text": supported_text,
     }
+
+
+CITATION_WITHOUT_ANSWER_TEXT: Final = {
+    "type": "web_search_result_location",
+    "url": "https://example.com/paris",
+    "title": "Paris",
+}
+
+
+@pytest.mark.parametrize(
+    ("served_text", "supported_text", "expected_citation"),
+    [
+        (MASKED, RAW, CITATION_WITHOUT_ANSWER_TEXT),
+        (MASKED, "Card:", _citation("Card:")),
+        (RAW, RAW, _citation(RAW)),
+    ],
+)
+def test_a_bridged_citation_keeps_its_copy_of_the_answer_only_while_the_served_answer_contains_it(
+    served_text: str, supported_text: str, expected_citation: dict[str, object]
+) -> None:
     served: Final = served_stream_output_texts(
         _served_reply_stream(_served_web_search_reply("Paris population", served_text))
     )
-    logged: Final = _bridged_web_search_log('{"query": "Paris population"}', "Paris population", [[citation]])
+    logged: Final = _bridged_web_search_log(
+        '{"query": "Paris population"}', "Paris population", [[_citation(supported_text)]]
+    )
 
     for overlaid in (
         with_served_output_texts(logged, served),
@@ -1024,17 +1029,26 @@ def test_each_grounding_copy_of_a_bridged_gemini_reply_follows_the_served_query_
     assert _logged_grounding(overlay_served_output_texts(logged.model_dump(), served)) == expected_grounding
 
 
-def test_a_chat_reply_logged_with_a_repeated_tail_keeps_the_grounding_the_served_answer_still_matches() -> None:
-    logged: Final = _bridged_gemini_search_log(content=RAW + RAW[-8:])
-    served: Final = (ServedChoiceText(RAW),)
+@pytest.mark.parametrize(("logged_content", "served_content"), [(RAW, MASKED), (RAW + RAW[-8:], RAW)])
+def test_a_chat_reply_logs_the_grounding_and_citations_the_client_got_as_they_came(
+    logged_content: str, served_content: str
+) -> None:
+    gemini_log: Final = _bridged_gemini_search_log(content=logged_content)
+    claude_log: Final = _bridged_web_search_log('{"query": "Paris population"}', "Paris population", [[_citation(RAW)]])
+    served: Final = (ServedChoiceText(served_content),)
 
-    served_reply: Final = with_served_output_texts(logged, served)
-
-    assert served_reply.choices[0].message.content == RAW
-    assert _logged_grounding(served_reply) == _grounding_metadata(PLAIN_QUERY)
-    assert _logged_grounding(overlay_served_output_texts(logged.model_dump(), served)) == _grounding_metadata(
-        PLAIN_QUERY
-    )
+    for overlaid in (
+        with_served_output_texts(gemini_log, served),
+        overlay_served_output_texts(gemini_log.model_dump(), served),
+    ):
+        assert _logged_message(overlaid)["content"] == served_content
+        assert _logged_grounding(overlaid) == _grounding_metadata(PLAIN_QUERY)
+    for overlaid in (
+        with_served_output_texts(claude_log, served),
+        overlay_served_output_texts(claude_log.model_dump(), served),
+    ):
+        assert _logged_message(overlaid)["content"] == served_content
+        assert _logged_provider_fields(overlaid)["citations"] == [[_citation(RAW)]]
 
 
 @pytest.mark.parametrize(

@@ -389,9 +389,23 @@ def _overlaid_output(logged: Mapping[str, object], served: ServedResponsesOutput
 def _overlaid_chat_log(logged: Mapping[str, object], served: ServedResponsesOutput) -> Mapping[str, object] | None:
     chat_texts: Final = _responses_chat_texts(served)
     with_texts: Final = _overlaid_choices(logged, chat_texts) if chat_texts is not None else None
-    choices: Final = (with_texts or logged).get("choices")
+    with_citations: Final = _with_served_citations(with_texts) if with_texts is not None else None
+    choices: Final = (with_citations or logged).get("choices")
     with_parts: Final = _choices_with_served_parts(choices, _served_message_parts(served))
-    return {"choices": with_parts} if with_parts is not None else with_texts
+    return {"choices": with_parts} if with_parts is not None else with_citations
+
+
+def _with_served_citations(overlaid: Mapping[str, object]) -> Mapping[str, object]:
+    return {"choices": [_choice_with_served_citations(choice) for choice in _object_list(overlaid.get("choices"))]}
+
+
+def _choice_with_served_citations(choice: object) -> object:
+    choice_obj: Final = _as_json_object(choice)
+    message: Final = _as_json_object(choice_obj.get("message")) if choice_obj is not None else None
+    content: Final = message.get("content") if message is not None else None
+    if choice_obj is None or message is None or not isinstance(content, str):
+        return choice
+    return {**choice_obj, "message": _message_with_served_citations(message, content)}
 
 
 def _served_message_parts(served: ServedResponsesOutput) -> _ServedMessageParts:
@@ -812,10 +826,13 @@ def overlay_served_output_texts(
     )
     if overlaid is None:
         return response_obj
-    return {**logged, **overlaid, **_served_grounding(logged, served_texts)}
+    grounding: Final[Mapping[str, object]] = (
+        _served_grounding(logged, served_texts) if isinstance(served_texts, ServedResponsesOutput) else {}
+    )
+    return {**logged, **overlaid, **grounding}
 
 
-def _served_grounding(logged: Mapping[str, object], served_texts: object) -> Mapping[str, object]:
+def _served_grounding(logged: Mapping[str, object], served_texts: ServedResponsesOutput) -> Mapping[str, object]:
     """Gemini's grounding metadata copies the reply into each support's segment text and the search queries into
     ``webSearchQueries`` and the ``searchEntryPoint`` HTML, so each copy follows what the client was served."""
     grounding: Final = logged.get(_GROUNDING_METADATA_KEY)
@@ -835,19 +852,11 @@ def _served_grounding(logged: Mapping[str, object], served_texts: object) -> Map
     return {} if served == grounding else {_GROUNDING_METADATA_KEY: served}
 
 
-def _served_reply_texts(served_texts: object) -> tuple[str | None, ...]:
-    texts: Final = (
-        _responses_chat_texts(served_texts) if isinstance(served_texts, ServedResponsesOutput) else served_texts
-    )
-    try:
-        return tuple(text.content for text in _TEXTS.validate_python(texts))
-    except ValidationError:
-        return ()
+def _served_reply_texts(served_texts: ServedResponsesOutput) -> tuple[str | None, ...]:
+    return tuple(text.content for text in _responses_chat_texts(served_texts) or ())
 
 
-def _served_queries_of_choices(choices: object, served_texts: object) -> Mapping[str, str]:
-    if not isinstance(served_texts, ServedResponsesOutput):
-        return MappingProxyType({})
+def _served_queries_of_choices(choices: object, served_texts: ServedResponsesOutput) -> Mapping[str, str]:
     hosted_web_calls: Final = _served_hosted_web_calls(served_texts)
     messages: Final = (_as_json_object(_field(choice, "message")) for choice in _object_list(choices))
     fields: Final = (_as_json_object(message.get("provider_specific_fields")) for message in messages if message)
@@ -930,7 +939,7 @@ def _without_token_data(holder: Mapping[str, object]) -> Mapping[str, object]:
     return {**dropped, "provider_specific_fields": {**fields, "token_ids": None}}
 
 
-def _without_cited_answer_text(message: Mapping[str, object]) -> Mapping[str, object]:
+def _message_with_served_citations(message: Mapping[str, object], served: str) -> Mapping[str, object]:
     fields: Final = _as_json_object(message.get("provider_specific_fields"))
     if fields is None:
         return message
@@ -942,22 +951,25 @@ def _without_cited_answer_text(message: Mapping[str, object]) -> Mapping[str, ob
         **message,
         "provider_specific_fields": {
             **fields,
-            "citations": [_citation_group_without_answer_text(group) for group in groups],
+            "citations": [_citation_group_as_served(group, served) for group in groups],
         },
     }
 
 
-def _citation_group_without_answer_text(group: object) -> object:
+def _citation_group_as_served(group: object, served: str) -> object:
     try:
         citations: Final = _JSON_LIST.validate_python(group)
     except ValidationError:
-        return _citation_without_answer_text(group)
-    return [_citation_without_answer_text(citation) for citation in citations]
+        return _citation_as_served(group, served)
+    return [_citation_as_served(citation, served) for citation in citations]
 
 
-def _citation_without_answer_text(citation: object) -> object:
+def _citation_as_served(citation: object, served: str) -> object:
     fields: Final = _as_json_object(citation)
-    return citation if fields is None else {key: value for key, value in fields.items() if key != "supported_text"}
+    text: Final = fields.get("supported_text") if fields is not None else None
+    if fields is None or not isinstance(text, str) or text in served:
+        return citation
+    return {key: value for key, value in fields.items() if key != "supported_text"}
 
 
 def keeps_original_output(original: object, served: object) -> bool:
@@ -982,9 +994,7 @@ def _choice_with_message_texts(
     served_message: Final = {**message, **changed}
     if all(keeps_original_output(message.get(field), text) for field, text in changed.items()):
         return {**choice_obj, "message": served_message}
-    return _without_token_data(
-        {**choice_obj, "message": _without_token_data(_without_cited_answer_text(served_message))}
-    )
+    return _without_token_data({**choice_obj, "message": _without_token_data(served_message)})
 
 
 def _choice_with_text(choice: object, served: ServedChoiceText) -> object:
