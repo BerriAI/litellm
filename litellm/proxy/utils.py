@@ -231,6 +231,7 @@ from litellm.integrations.custom_logger_v2.outcomes import (
 )
 from litellm.integrations.custom_logger_v2.patches import LiveFields, apply_patch
 from litellm.integrations.prometheus import PrometheusLogger
+from litellm.integrations.SlackAlerting.hanging_request_check import MISSING_CALL_ID
 from litellm.integrations.SlackAlerting.slack_alerting import SlackAlerting
 from litellm.integrations.SlackAlerting.utils import add_langfuse_trace_id_to_alert
 from litellm.litellm_core_utils import model_cost_table
@@ -5528,8 +5529,13 @@ class ProxyLogging:
         if isinstance(logging_obj, Logging) and logging_obj.baseline_cache_context is not None:
             await logging_obj.invalidate_baseline_cache_estimate("failed_request", completed=True)
 
+        if not request_data.get("litellm_call_id"):
+            logged_call_id: Final = logging_obj.litellm_call_id if isinstance(logging_obj, Logging) else None
+            request_data["litellm_call_id"] = logged_call_id or str(uuid.uuid4())  # rebind-ok: spend rows key on it
+            await self.update_request_status(litellm_call_id=MISSING_CALL_ID, status="fail")
+
         ### ALERTING ###
-        await self.update_request_status(litellm_call_id=request_data.get("litellm_call_id", ""), status="fail")
+        await self.update_request_status(litellm_call_id=request_data["litellm_call_id"], status="fail")
         if (
             AlertType.llm_exceptions in self.alert_types
             and not _is_client_error_exception(original_exception)
@@ -5752,7 +5758,6 @@ class ProxyLogging:
             user_api_key_dict=user_api_key_dict
         )
         if litellm_logging_obj is None:
-            from litellm._uuid import uuid
             from litellm.proxy.litellm_pre_call_utils import refused_request_logging_fields
             from litellm.proxy.proxy_server import proxy_config
 

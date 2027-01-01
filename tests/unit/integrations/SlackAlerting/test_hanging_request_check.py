@@ -8,15 +8,20 @@ from typing import Final, Optional
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
+from fastapi import HTTPException, Request
+from starlette.datastructures import Headers, QueryParams
 import time_machine
 
 # Adds the grandparent directory to sys.path to allow importing project modules
 
 from litellm.integrations.SlackAlerting.hanging_request_check import (
+    MISSING_CALL_ID,
     AlertingHangingRequestCheck,
 )
+from litellm.proxy._types import ProxyException
 from litellm.proxy import proxy_server
 from litellm.proxy.common_utils.user_api_key_cache import UserApiKeyCache
+from litellm.proxy.pass_through_endpoints.pass_through_endpoints import pass_through_request
 from litellm.proxy.utils import ProxyLogging
 from litellm.types.mcp import MCPPreCallRequestObject
 from litellm.types.utils import CallTypes
@@ -587,3 +592,56 @@ async def test_hanging_alert_names_the_key_and_team_that_sent_the_request(alerti
     alerts: Final = [item["payload"]["text"] for item in alerting_proxy.logger.slack_alerting_instance.log_queue]
     assert len(alerts) == 1, alerts
     assert alerts[0].endswith("Key Alias: `my-app-key`\nTeam Alias: `platform-team`"), alerts[0]
+
+
+@pytest.mark.asyncio
+async def test_a_failed_request_registered_without_a_call_id_never_alerts_as_hanging(alerting_proxy: AlertingProxy):
+    registered_at: Final = START
+    alerting_proxy.clock.now = registered_at
+    request_data: Final[dict[str, object]] = {"model": "realtime-badkey"}
+    with time_machine.travel(registered_at, tick=False):
+        await alerting_proxy.checker.add_request_to_hanging_request_check(request_data=request_data)
+    assert await alerting_proxy.checker.hanging_request_cache.async_get_cache(key=MISSING_CALL_ID) is not None
+
+    await alerting_proxy.logger.post_call_failure_hook(
+        request_data=request_data,
+        original_exception=HTTPException(status_code=400, detail="blocked by guardrail"),
+        user_api_key_dict=UserAPIKeyAuth(),
+        route="/v1/realtime/client_secrets",
+    )
+    for elapsed in (300, 450):
+        alerting_proxy.clock.now = registered_at + elapsed
+        await alerting_proxy.checker.send_alerts_for_hanging_requests()
+
+    assert alerting_proxy.alerted_models() == ()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("body_call_id", [{}, {"litellm_call_id": "caller-chosen-id"}], ids=["no_body_id", "body_id"])
+async def test_a_pass_through_call_refused_for_an_unknown_guardrail_never_alerts_as_hanging(
+    alerting_proxy: AlertingProxy, body_call_id: dict[str, str]
+):
+    registered_at: Final = START
+    alerting_proxy.clock.now = registered_at
+    request: Final = MagicMock(spec=Request)
+    request.method = "POST"
+    request.headers = Headers({})
+    request.query_params = QueryParams({})
+
+    with (
+        time_machine.travel(registered_at, tick=False),
+        patch.dict("litellm.proxy.proxy_server.general_settings", {"reject_unregistered_guardrails": True}),
+        pytest.raises(ProxyException),
+    ):
+        await pass_through_request(
+            request=request,
+            target="http://test.com",
+            custom_headers={},
+            user_api_key_dict=UserAPIKeyAuth(),
+            custom_body={"model": "pass-through-refused", "guardrails": ["not-registered"], **body_call_id},
+        )
+    for elapsed in (300, 450):
+        alerting_proxy.clock.now = registered_at + elapsed
+        await alerting_proxy.checker.send_alerts_for_hanging_requests()
+
+    assert alerting_proxy.alerted_models() == ()

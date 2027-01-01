@@ -3290,7 +3290,10 @@ async def log_mcp_tool_result(
 
     if proxy_logging_obj:
         await proxy_logging_obj.post_call_failure_hook(
-            request_data=failed_tool_call_request_data(request_data or {}),
+            request_data={
+                **failed_tool_call_request_data(request_data or {}),
+                "litellm_call_id": logging_obj.litellm_call_id,
+            },
             original_exception=tool_error,
             user_api_key_dict=user_api_key_auth,
             route="/mcp/call_tool",

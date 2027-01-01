@@ -5,7 +5,7 @@ import json
 import os
 from collections.abc import Callable, Coroutine, Iterator, Sequence
 from datetime import datetime, timedelta
-from types import SimpleNamespace
+from types import MappingProxyType, SimpleNamespace
 from typing import Final, Literal
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -9985,6 +9985,47 @@ async def test_fire_mcp_tool_call_logging_iserror_logs_failure():
 
 
 @pytest.mark.asyncio
+async def test_a_tool_error_result_without_a_call_id_is_logged_under_the_tool_calls_traced_id(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import litellm
+    from litellm.integrations.custom_logger import CustomLogger
+    from litellm.proxy.common_utils.user_api_key_cache import UserApiKeyCache
+    from litellm.proxy.mcp_server.server import (
+        _fire_mcp_tool_call_logging,
+    )
+    from litellm.proxy.utils import ProxyLogging
+
+    logged: Final[list[tuple[object, object, object]]] = []
+
+    class _RecordingLogger(CustomLogger):
+        async def async_post_call_failure_hook(
+            self,
+            request_data: dict[str, object],
+            original_exception: Exception,
+            user_api_key_dict: UserAPIKeyAuth,
+            traceback_str: str | None = None,
+        ) -> None:
+            logged.append((request_data.get("name"), request_data.get("arguments"), request_data.get("litellm_call_id")))
+
+    logging_obj: Final = _mock_mcp_logging_obj()
+    logging_obj.litellm_call_id = "traced-tool-call"
+    monkeypatch.setattr(litellm, "callbacks", [_RecordingLogger()])
+
+    with patch("litellm.proxy.proxy_server.proxy_logging_obj", ProxyLogging(user_api_key_cache=UserApiKeyCache())):
+        await _fire_mcp_tool_call_logging(
+            logging_obj=logging_obj,
+            result=_call_tool_result(True, "upstream exploded"),
+            start_time=datetime.now(),
+            end_time=datetime.now(),
+            user_api_key_auth=UserAPIKeyAuth(api_key="test-key", user_id="test-user"),
+            request_data=MappingProxyType({"name": "lookup", "arguments": {}}),
+        )
+
+    assert logged == [("lookup", {}, "traced-tool-call")]
+
+
+@pytest.mark.asyncio
 async def test_fire_mcp_tool_call_logging_success_path_unchanged():
     """is_error=False must keep today's behavior: success handler fires, no
     failure logging, no post_call_failure_hook."""
@@ -10106,6 +10147,7 @@ async def test_fire_mcp_tool_call_logging_strips_credentials_from_failure_hook()
     )
 
     logging_obj = _mock_mcp_logging_obj()
+    logging_obj.litellm_call_id = "cid"
     proxy_logging_mock = _mock_mcp_proxy_logging()
     user_auth = UserAPIKeyAuth(api_key="test-key", user_id="test-user")
     request_data = {

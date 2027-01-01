@@ -85,6 +85,7 @@ from litellm.integrations.custom_guardrail import (
 from litellm.integrations.custom_logger import CustomLogger
 from litellm.integrations.lens.policy import LENS_LOGGING_POLICY_PARAM, lens_policy_for_auth
 from litellm.integrations.otel.model.semconv import PASSTHROUGH_OPERATION_KEY, GenAIOperation
+from litellm.integrations.SlackAlerting.hanging_request_check import MISSING_CALL_ID
 from litellm.litellm_core_utils.clientside_credential_handler import is_blank_credential
 from litellm.litellm_core_utils.core_helpers import (
     as_object_list,
@@ -1142,6 +1143,20 @@ def _passthrough_google_model(url_route: str, google_provider: str | None) -> st
             return _without_operation_poll_suffix(VertexPassthroughLoggingHandler.model_from_url_route(url_route))
         case _:
             return None
+
+
+async def _failure_kwargs_for_refused_call(
+    proxy_logging: "ProxyLogging",
+    parsed_body: Mapping[str, object] | None,
+    kwargs: Mapping[str, object] | None,
+    logging_obj: LiteLLMLoggingObj | None,
+    litellm_call_id: str,
+) -> Mapping[str, object]:
+    if kwargs is None and logging_obj is not None:
+        await proxy_logging.update_request_status(
+            litellm_call_id=(parsed_body or {}).get("litellm_call_id", MISSING_CALL_ID), status="fail"
+        )
+    return kwargs or {"litellm_call_id": litellm_call_id}
 
 
 def _build_passthrough_failure_request_payload(
@@ -2896,7 +2911,9 @@ async def pass_through_request(
         #########################################################
         request_payload: Final = _build_passthrough_failure_request_payload(
             parsed_body=_parsed_body,
-            kwargs=kwargs,
+            kwargs=await _failure_kwargs_for_refused_call(
+                proxy_logging_obj, _RELAY_METADATA.validate_python(_parsed_body), kwargs, logging_obj, litellm_call_id
+            ),
             logging_obj=logging_obj,
             custom_llm_provider=custom_llm_provider,
             url=url,
