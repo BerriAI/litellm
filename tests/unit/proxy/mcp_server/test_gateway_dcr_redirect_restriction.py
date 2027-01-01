@@ -8,6 +8,7 @@ from base64 import urlsafe_b64encode
 from typing import Final
 
 import pytest
+from pydantic import TypeAdapter
 from starlette.requests import Request
 from starlette.responses import Response
 
@@ -48,7 +49,7 @@ class _HostedOriginSpy:
 
 
 @pytest.fixture(autouse=True)
-def _salt_and_clean_env(monkeypatch: pytest.MonkeyPatch) -> None:
+def salt_and_clean_env(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("LITELLM_SALT_KEY", MASTER_KEY)
     monkeypatch.delenv("MCP_TRUSTED_REDIRECT_ORIGINS", raising=False)
     monkeypatch.delenv("PROXY_BASE_URL", raising=False)
@@ -90,8 +91,11 @@ def _request(
     )
 
 
+_JSON_OBJECT_ADAPTER: Final = TypeAdapter(dict[str, object])
+
+
 def _json_body(response: Response) -> dict[str, object]:
-    return json.loads(bytes(response.body))
+    return _JSON_OBJECT_ADAPTER.validate_json(bytes(response.body))
 
 
 async def _connected_moyai() -> str | None:
@@ -103,9 +107,19 @@ async def _lookup_teams(user_id: str) -> tuple[ConsentTeam, ...]:
 
 
 def test_config_general_settings_accepts_mcp_restrict_client_redirect_uris() -> None:
-    assert ConfigGeneralSettings().mcp_restrict_client_redirect_uris is None
-    assert ConfigGeneralSettings(mcp_restrict_client_redirect_uris=True).mcp_restrict_client_redirect_uris is True
-    assert ConfigGeneralSettings(mcp_restrict_client_redirect_uris=False).mcp_restrict_client_redirect_uris is False
+    assert ConfigGeneralSettings.model_validate({}).mcp_restrict_client_redirect_uris is None
+    assert (
+        ConfigGeneralSettings.model_validate(
+            {"mcp_restrict_client_redirect_uris": True}
+        ).mcp_restrict_client_redirect_uris
+        is True
+    )
+    assert (
+        ConfigGeneralSettings.model_validate(
+            {"mcp_restrict_client_redirect_uris": False}
+        ).mcp_restrict_client_redirect_uris
+        is False
+    )
 
 
 @pytest.mark.asyncio
@@ -169,7 +183,7 @@ async def test_restriction_on_with_empty_or_unset_allowlist_refuses_untrusted_an
 
     # Loopback, same-origin, and allowlisted native callbacks remain accepted.
     for allowed_uri in (LOOPBACK_REDIRECT, SAME_ORIGIN_REDIRECT, NATIVE_CALLBACK_REDIRECT):
-        ok: Final = await register_aggregate_client(
+        ok = await register_aggregate_client(
             request=_request(path="/register", method="POST"),
             request_body={"redirect_uris": [allowed_uri]},
             token_exchange_available=True,
@@ -481,6 +495,8 @@ async def test_register_and_native_authorize_avoid_unnecessary_hosted_origin_loo
         [CONNECTED_APP_CALLBACK, UNTRUSTED_REDIRECT],
         [f"{CONNECTED_APP_CALLBACK}?x=1"],
         [f"{CONNECTED_APP_CALLBACK}?"],
+        [f"{CONNECTED_APP_CALLBACK};x=1"],
+        [f"{CONNECTED_APP_CALLBACK};"],
     )
     for uris in zero_lookup_rejects:
         resp = await register_aggregate_client(

@@ -583,6 +583,11 @@ def _rejected_restricted_redirect_uri(request: Request, redirect_uri: str) -> Re
     return None
 
 
+def _first_rejected_restricted_redirect_uri(request: Request, uris: Sequence[str]) -> Response | None:
+    rejections: Final = (_rejected_restricted_redirect_uri(request, uri) for uri in uris)
+    return next((rejection for rejection in rejections if rejection is not None), None)
+
+
 async def register_aggregate_client(
     request: Request,
     request_body: Mapping[str, object],
@@ -644,12 +649,7 @@ async def register_aggregate_client(
             "each redirect URI must be https, http on a loopback host, or a registered native callback",
         )
     if _restrict_dcr_redirect_uris_enabled():
-        first_rejection: Response | None = None
-        for uri in uris:
-            rejected_uri = _rejected_restricted_redirect_uri(request, uri)
-            if rejected_uri is not None:
-                first_rejection = rejected_uri
-                break
+        first_rejection: Final = _first_rejected_restricted_redirect_uri(request, uris)
         if first_rejection is not None:
             hosted_lookup: Final = lookup_hosted_redirect_origin or _no_hosted_redirect_origin
             if await _connected_app_for(uris, hosted_lookup) is None:
@@ -881,6 +881,19 @@ _MOYAI_NOT_CONNECTED: Final = "the Moyai deployment this sign-in was issued to i
 MOYAI_SIGN_IN_CALLBACK_PATH: Final = "/auth/litellm/callback"
 
 
+def _is_hosted_moyai_callback_candidate(uri: str) -> bool:
+    if not _origin_only(uri):
+        return False
+    if "?" in uri or "#" in uri or uri.endswith(";"):
+        return False
+    parsed: Final = urlparse(uri)
+    if parsed.params or parsed.query or parsed.fragment:
+        return False
+    if is_loopback_redirect_host(parsed):
+        return False
+    return parsed.path.endswith(MOYAI_SIGN_IN_CALLBACK_PATH)
+
+
 async def _connected_app_for(
     redirect_uris: Iterable[str], lookup_hosted_redirect_origin: Callable[[], Awaitable[str | None]]
 ) -> str | None:
@@ -891,16 +904,7 @@ async def _connected_app_for(
     if len(unique_uris) != 1:
         return None
     sole_uri: Final = next(iter(unique_uris))
-    parsed: Final = urlparse(sole_uri)
-    if (
-        not _origin_only(sole_uri)
-        or parsed.query
-        or parsed.fragment
-        or "?" in sole_uri
-        or "#" in sole_uri
-        or is_loopback_redirect_host(parsed)
-        or not parsed.path.endswith(MOYAI_SIGN_IN_CALLBACK_PATH)
-    ):
+    if not _is_hosted_moyai_callback_candidate(sole_uri):
         return None
     connected: Final = (await lookup_hosted_redirect_origin() or "").rstrip("/")
     callback: Final = connected + MOYAI_SIGN_IN_CALLBACK_PATH
@@ -946,22 +950,24 @@ async def native_client_authorize(
     )
     if rejected is not None:
         return rejected
-    connected_app_checked = False
-    connected_app: str | None = None
-    if _restrict_dcr_redirect_uris_enabled():
-        restricted_rejection: Final = _rejected_restricted_redirect_uri(request, redirect_uri)
-        if restricted_rejection is not None:
-            connected_app_checked = True
-            connected_app = await _connected_app_for((redirect_uri,), lookup_hosted_redirect_origin)
-            if connected_app is None:
-                return restricted_rejection
+    restricted_rejection: Final = _rejected_restricted_redirect_uri(request, redirect_uri)
+    prechecked_connected_app: Final = (
+        await _connected_app_for((redirect_uri,), lookup_hosted_redirect_origin)
+        if restricted_rejection is not None
+        else None
+    )
+    if restricted_rejection is not None and prechecked_connected_app is None:
+        return restricted_rejection
     base_url: Final = get_request_base_url(request)
     if session_user_id is None:
         return _login_redirect(base_url, request)
     hosted: Final = not is_loopback_redirect_host(urlparse(redirect_uri))
     if hosted:
-        if not connected_app_checked:
-            connected_app = await _connected_app_for((redirect_uri,), lookup_hosted_redirect_origin)
+        connected_app: Final = (
+            prechecked_connected_app
+            if prechecked_connected_app is not None
+            else await _connected_app_for((redirect_uri,), lookup_hosted_redirect_origin)
+        )
         if connected_app is None:
             return _oauth_error(
                 400,
