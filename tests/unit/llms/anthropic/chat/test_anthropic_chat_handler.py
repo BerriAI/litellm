@@ -6694,11 +6694,29 @@ _PAUSED_SEARCH_WITH_THINKING: Final = (
 )
 
 
-def test_streamed_paused_search_turn_sent_back_as_assembled_replays_its_blocks_unchanged():
+_PAUSED_SEARCHES_RUN_AT_ONCE: Final = (
+    {"type": "thinking", "thinking": "Plan the searches.", "signature": "sig-plan"},
+    {"type": "text", "text": "Searching now."},
+    _finished_search("srvtoolu_a")[0],
+    _finished_search("srvtoolu_b")[0],
+    _finished_search("srvtoolu_a")[1],
+    _finished_search("srvtoolu_b")[1],
+    {"type": "thinking", "thinking": "Two more.", "signature": "sig-more"},
+    {"type": "server_tool_use", "id": "srvtoolu_pending", "name": "web_search", "input": {"query": "next"}},
+)
+
+
+@pytest.mark.parametrize(
+    "written",
+    [_PAUSED_SEARCH_WITH_THINKING, _PAUSED_SEARCHES_RUN_AT_ONCE],
+    ids=["one_search_at_a_time", "searches_run_at_once"],
+)
+def test_streamed_paused_search_turn_sent_back_as_assembled_replays_its_blocks_unchanged(
+    written: tuple[dict[str, object], ...],
+):
     iterator: Final = ModelResponseIterator(streaming_response=MagicMock(), sync_stream=True, json_mode=False)
     chunks: Final = [
-        iterator.chunk_parser(event)
-        for event in _anthropic_stream_events(_PAUSED_SEARCH_WITH_THINKING, stop_reason="pause_turn")
+        iterator.chunk_parser(event) for event in _anthropic_stream_events(written, stop_reason="pause_turn")
     ]
     user_message: Final = {"role": "user", "content": "Find sister cities"}
 
@@ -6706,7 +6724,7 @@ def test_streamed_paused_search_turn_sent_back_as_assembled_replays_its_blocks_u
     history: Final = [user_message, json.loads(assistant.model_dump_json(exclude_none=True))]
     replayed: Final = anthropic_messages_pt(messages=history, model="claude-opus-5-6", llm_provider="anthropic")
 
-    assert replayed[1]["content"] == list(_PAUSED_SEARCH_WITH_THINKING)
+    assert replayed[1]["content"] == list(written)
 
 
 def test_streamed_thinking_written_after_text_goes_back_where_claude_wrote_it():

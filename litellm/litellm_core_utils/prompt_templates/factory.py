@@ -2628,6 +2628,60 @@ def _placed_tool_groups(
     return tuple((group, placed[str(_block_id(group[0]))]) for group in groups)
 
 
+_PlacedGroup: TypeAlias = tuple[tuple[_AnthropicToolInvokeItem, ...], _PlacedToolCall]
+
+
+class _PlacedEntry(NamedTuple):
+    position: int
+    width: int
+    entry: _WrittenEntry
+
+
+def _group_position(placed_group: _PlacedGroup) -> int:
+    return placed_group[1].position
+
+
+def _run_key(numbered: tuple[int, _PlacedGroup]) -> int:
+    return numbered[1][1].position - numbered[0]
+
+
+def _run_entries(run: Sequence[_PlacedGroup], kept_ids: frozenset[str]) -> tuple[_PlacedEntry, ...]:
+    widths: Final = tuple(len(group) - 1 for group, _ in run)
+    starts: Final = itertools.accumulate(widths, initial=run[-1][1].position + 1)
+    calls: Final = tuple(
+        _PlacedEntry(
+            where.position,
+            1,
+            _WrittenEntry(
+                where.text_before,
+                where.text_before,
+                (_as_assistant_block(group[0]),) if _block_id(group[0]) in kept_ids else (),
+            ),
+        )
+        for group, where in run
+    )
+    results: Final = tuple(
+        _PlacedEntry(start, width, _WrittenEntry(None, None, tuple(map(_as_assistant_block, group[1:]))))
+        for (group, _), start, width in zip(run, starts, widths)
+        if width
+    )
+    return (*calls, *results)
+
+
+def _placed_tool_entries(placed_groups: Sequence[_PlacedGroup], kept_ids: frozenset[str]) -> tuple[_PlacedEntry, ...]:
+    """
+    Claude writes the server calls it runs at once back to back, then their results in the same order,
+    so the results of each run of calls at consecutive positions follow that run.
+    """
+    numbered: Final = enumerate(sorted(placed_groups, key=_group_position))
+    return tuple(
+        itertools.chain.from_iterable(
+            _run_entries(tuple(group for _, group in run), kept_ids)
+            for _, run in itertools.groupby(numbered, key=_run_key)
+        )
+    )
+
+
 def _server_tool_turn_in_written_order(
     message: Mapping[str, object],
     tool_invokes: Sequence[_AnthropicToolInvokeItem],
@@ -2645,40 +2699,28 @@ def _server_tool_turn_in_written_order(
     placed_groups: Final = _placed_tool_groups(message, tool_invokes, rename_tool_use_id)
     if text is None or placed_groups is None:
         return None
-    groups: Final = tuple(group for group, _ in placed_groups)
-    placements: Final = tuple(where for _, where in placed_groups)
-    kept_ids: Final = _str_ids(map(_block_id, replayed_tool_invokes))
-    tool_entries: Final = tuple(
-        _WrittenEntry(
-            where.text_before,
-            where.text_before,
-            tuple(map(_as_assistant_block, group)) if _block_id(group[0]) in kept_ids else (),
-        )
-        for where, group in zip(placements, groups)
-    )
+    tool_entries: Final = _placed_tool_entries(placed_groups, _str_ids(map(_block_id, replayed_tool_invokes)))
     thinking_offsets: Final = tuple(_text_offset(as_str_mapping(block)) for block in raw_thinking)
     free_entries: Final = sorted(
         (
             *(_WrittenEntry(offset, offset, (block,)) for offset, block in zip(thinking_offsets, thinking_blocks)),
             *_text_entries(
                 text,
-                (*thinking_offsets, *(where.text_before or 0 for where in placements)),
+                (*thinking_offsets, *(where.text_before or 0 for _, where in placed_groups)),
                 {"cache_control": message["cache_control"]} if "cache_control" in message else {},
             ),
         ),
         key=_written_before,
     )
     taken: Final = tuple(
-        itertools.chain.from_iterable(
-            range(where.position, where.position + len(group)) for where, group in zip(placements, groups)
-        )
+        itertools.chain.from_iterable(range(placed.position, placed.position + placed.width) for placed in tool_entries)
     )
     gaps: Final = sorted(frozenset(range(max(taken) + 1)) - frozenset(taken))
     if len(frozenset(taken)) != len(taken) or len(free_entries) < len(gaps):
         return None
     by_position: Final = MappingProxyType(
         {
-            **{where.position: entry for where, entry in zip(placements, tool_entries)},
+            **{placed.position: placed.entry for placed in tool_entries},
             **dict(zip(gaps, free_entries)),
         }
     )

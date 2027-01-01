@@ -12326,6 +12326,11 @@ def _finished_search(search_id: str) -> tuple[dict, dict]:
     )
 
 
+def _searches_run_at_once(*search_ids: str) -> tuple[dict, ...]:
+    searches: Final = tuple(map(_finished_search, search_ids))
+    return (*(call for call, _ in searches), *(result for _, result in searches))
+
+
 _SEARCHING_NOW: Final = {"type": "text", "text": "Searching now."}
 _FOUND_TOKYO: Final = {"type": "text", "text": "Found Tokyo."}
 _PAUSED_SEARCH_TURNS: Final = pytest.mark.parametrize(
@@ -12358,6 +12363,17 @@ _PAUSED_SEARCH_TURNS: Final = pytest.mark.parametrize(
             (_SEARCHING_NOW, *_finished_search("srvtoolu_a"), _FOUND_TOKYO, _PENDING_SEARCH),
             id="without_thinking",
         ),
+        pytest.param(
+            (
+                _signed_thinking("plan"),
+                _SEARCHING_NOW,
+                *_searches_run_at_once("srvtoolu_a", "srvtoolu_b"),
+                *_searches_run_at_once("srvtoolu_c", "srvtoolu_d"),
+                _signed_thinking("more"),
+                _PENDING_SEARCH,
+            ),
+            id="searches_run_at_once",
+        ),
     ],
 )
 
@@ -12388,6 +12404,31 @@ def test_a_paused_search_turn_sent_back_as_returned_resumes_with_its_blocks_unch
     )
 
     assert request["messages"][-1] == {"role": "assistant", "content": list(paused_blocks)}
+
+
+def test_a_tool_turn_with_searches_run_at_once_goes_back_as_claude_wrote_it(local_model_cost_map):
+    written: Final = (
+        *_finished_search("srvtoolu_a"),
+        _signed_thinking("compare"),
+        {"type": "text", "text": "Checking two more."},
+        *_searches_run_at_once("srvtoolu_b", "srvtoolu_c"),
+        _signed_thinking("save"),
+        {"type": "tool_use", "id": "toolu_note", "name": "save_note", "input": {"note": "done"}},
+    )
+    reply: Final = _transform_message_body({**_refusal_message_body("tool_use", None), "content": list(written)})
+    returned: Final = json.loads(reply.choices[0].message.model_dump_json(exclude_none=True))
+
+    request: Final = _chat_request(
+        AnthropicConfig(),
+        UNFLAGGED_CLAUDE,
+        [
+            {"role": "user", "content": "Research and save a note."},
+            returned,
+            {"role": "tool", "tool_call_id": "toolu_note", "content": "saved"},
+        ],
+    )
+
+    assert request["messages"][1] == {"role": "assistant", "content": list(written)}
 
 
 @_PAUSED_SEARCH_TURNS
