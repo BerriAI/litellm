@@ -23,10 +23,11 @@ import { matchesWildcard } from "@/lib/wildcard_routes";
 interface ResourceActivityProps {
   scope: "key" | "team" | "user" | "model";
   id: string;
+  modelGroup?: string;
   activity?: ActivityDateRange;
 }
 
-export default function ResourceActivity({ scope, id, activity }: ResourceActivityProps) {
+export default function ResourceActivity({ scope, id, modelGroup, activity }: ResourceActivityProps) {
   const { t } = useTranslation();
   const { accessToken, userId, userRole } = useAuthorized();
   const localActivity = useActivityDateRange();
@@ -49,14 +50,15 @@ export default function ResourceActivity({ scope, id, activity }: ResourceActivi
           apiKey,
           apiKeyLimit: 1,
           includeEntityBreakdown: scope === "model" ? false : undefined,
-          model: scope === "model" && !wildcard ? id : undefined,
+          model: scope === "model" && !wildcard && !modelGroup ? id : undefined,
+          modelGroup: scope === "model" ? modelGroup : undefined,
           includeCurrentUtcDay: true,
         }
       : null;
   const { data, loading, failed, errorMessage, reload } = useAggregatedDailyActivity({
     fetch: (signal) => dailyActivityAggregatedCall(entity, { ...(request as DailyActivityRequest), signal }),
     enabled: request !== null,
-    deps: [accessToken, scope, id, entityId, dateValue.from, dateValue.to],
+    deps: [accessToken, scope, id, modelGroup, entityId, dateValue.from, dateValue.to],
   });
   const results = useMemo(() => toDailyData(data), [data]);
   const metrics = useMemo(
