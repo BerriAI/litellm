@@ -203,3 +203,15 @@ def test_projected_cost_sizes_an_inline_file_whose_filename_is_a_url(manager: li
     )
 
     assert large > small > _CURRENT_COST
+
+
+@pytest.mark.parametrize("duration", ["hourly", ""], ids=["unsupported-unit", "empty"])
+def test_create_budget_with_an_invalid_duration_leaves_every_budget_untouched(
+    manager: litellm.BudgetManager, duration: str
+) -> None:
+    with pytest.raises(ValueError, match="duration needs to be one of"):
+        manager.create_budget(total_budget=10.0, user="reader", duration=duration)  # pyright: ignore[reportArgumentType]  # invalid duration on purpose
+    with pytest.raises(ValueError, match="duration needs to be one of"):
+        manager.create_budget(total_budget=10.0, user="new-user", duration=duration)  # pyright: ignore[reportArgumentType]  # invalid duration on purpose
+
+    assert manager.user_dict == {"reader": {"current_cost": _CURRENT_COST}}
