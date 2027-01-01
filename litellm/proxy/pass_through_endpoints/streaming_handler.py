@@ -1,5 +1,5 @@
 import traceback
-from collections.abc import Callable, Coroutine, Mapping, Sequence
+from collections.abc import Awaitable, Callable, Coroutine, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from typing import Final, Literal, Protocol
@@ -60,6 +60,10 @@ from .success_handler import PassThroughEndpointLogging
 
 _JSON_OBJECT: Final = TypeAdapter(Mapping[str, object])
 _REQUEST_FIELDS: Final = TypeAdapter(dict[str, object])
+
+
+async def _nothing_to_settle() -> None:
+    return None
 
 
 class RouteStreamingLogging(Protocol):
@@ -250,6 +254,7 @@ class PassThroughStreamingHandler:
         url_route: str,
         route_streaming_logging: RouteStreamingLogging | None = None,
         on_upstream_error: Callable[[Exception], object] = lambda _: None,
+        on_left_before_output: Callable[[], Awaitable[None]] = _nothing_to_settle,
     ):
         resolved_route_streaming_logging: Final[RouteStreamingLogging] = (
             route_streaming_logging or PassThroughStreamingHandler.route_streaming_logging_to_handler
@@ -390,6 +395,8 @@ class PassThroughStreamingHandler:
                     ),
                     success_logging=_build_logging_coroutine,
                 )
+            elif not logging_scheduled and not stream_ended and response.status_code < 400:
+                await on_left_before_output()
             PassThroughStreamingHandler._schedule_background_create_registration(
                 passthrough_success_handler_obj=passthrough_success_handler_obj,
                 endpoint_type=endpoint_type,
