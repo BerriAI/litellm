@@ -8170,6 +8170,7 @@ class BaseLLMHTTPHandler:
         frame_guard: "ResponsesWsFrameGuard | None" = None,
         on_unfinished_turn: Callable[[], None] | None = None,
         socket_model_check: "ResponsesWsModelCheck | None" = None,
+        opening_model: str | None = None,
         **kwargs: object,
     ) -> Exception | None:
         """
@@ -8240,6 +8241,7 @@ class BaseLLMHTTPHandler:
                 frame_guard=frame_guard,
                 on_unfinished_turn=on_unfinished_turn,
                 socket_model_check=socket_model_check,
+                opening_model=opening_model,
                 **kwargs,
             )
             return await handler.run()

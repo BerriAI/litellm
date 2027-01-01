@@ -36,13 +36,20 @@ from litellm.cost.shared.guardrail_cost import proxy_recorded
 from litellm.integrations.custom_guardrail import CustomGuardrail
 from litellm.integrations.custom_logger import CustomLogger
 from litellm.llms.vertex_ai.gemini.web_search_calls import gemini_web_search_calls
-from litellm.proxy._types import ProxyException, UserAPIKeyAuth
+from litellm.proxy._types import (
+    LiteLLM_TeamMembership,
+    LiteLLM_TeamTableCachedObj,
+    ProxyException,
+    UserAPIKeyAuth,
+)
 from litellm.proxy.common_utils.proxy_rate_limit_error import ProxyRateLimitError
+from litellm.proxy.common_utils.user_api_key_cache import UserApiKeyCache
 from litellm.proxy.hooks import PROXY_HOOKS
 from litellm.proxy.hooks.parallel_request_limiter import PROXY_MaxParallelRequestsHandler
 from litellm.proxy.hooks.parallel_request_limiter_v3 import ParallelRequestLimiterHook
 from litellm.proxy.proxy_server import app
 from litellm.proxy.utils import InternalUsageCache, ProxyLogging
+from litellm.redis.stores.auth_cache import AuthObject
 from litellm.responses.streaming_iterator import ResponsesAPIStreamingIterator
 from litellm.types.guardrails import GuardrailEventHooks
 from litellm.types.llms.openai import ResponseAPIUsage, ResponsesAPIResponse
@@ -2882,10 +2889,10 @@ class TestResponsesWSStreamingFirstMessage:
 def test_responses_ws_failure_frame_uses_the_http_status_for_the_same_failure(
     failure: Exception, expected_status: int, expected_type: str
 ):
-    from litellm.proxy.response_api_endpoints.endpoints import _responses_ws_failure_frame
+    from litellm.proxy.response_api_endpoints.endpoints import _responses_ws_failure_reply
     from litellm.proxy.utils import handle_exception_on_proxy
 
-    frame: Final = json.loads(_responses_ws_failure_frame(failure))
+    frame: Final = json.loads(_responses_ws_failure_reply(failure)[0])
 
     assert frame["status"] == expected_status
     assert frame["error"]["type"] == expected_type
@@ -2894,14 +2901,14 @@ def test_responses_ws_failure_frame_uses_the_http_status_for_the_same_failure(
 
 def test_responses_ws_failure_frame_shows_only_the_refusal_for_a_model_that_refuses_the_endpoint():
     from litellm.exceptions import EndpointNotSupportedByModelError
-    from litellm.proxy.response_api_endpoints.endpoints import _responses_ws_failure_frame
+    from litellm.proxy.response_api_endpoints.endpoints import _responses_ws_failure_reply
 
     refusal: Final = "/v1/responses is not supported by model=embed-only. Supported endpoints: /v1/embeddings"
     failure: Final = EndpointNotSupportedByModelError(
         message=f"{refusal}\n\nLiteLLM: model group 'embed-only' failed with the error above", model="embed-only"
     )
 
-    assert json.loads(_responses_ws_failure_frame(failure)) == {
+    assert json.loads(_responses_ws_failure_reply(failure)[0]) == {
         "type": "error",
         "status": 400,
         "error": {"type": "invalid_request_error", "message": refusal},
@@ -3578,17 +3585,67 @@ class TestResponsesWSFirstFrameModelAuth:
         assert sent_models == ["claude-sonnet-5-6", "claude-sonnet-5-6"]
 
     @pytest.mark.parametrize(
+        "path", ["/v1/responses?model=managed-backup", "/v1/responses"], ids=["query", "first-frame"]
+    )
+    def test_managed_websocket_opened_on_a_router_settings_alias_serves_every_turn_from_its_target(
+        self, monkeypatch: pytest.MonkeyPatch, path: str
+    ) -> None:
+        _serve_managed_fallback(
+            monkeypatch,
+            UserAPIKeyAuth(
+                api_key="hashed-fixture-key",
+                router_settings={"model_group_alias": {"managed-backup": "managed-group"}},
+            ),
+            ("managed-group", "anthropic/claude-sonnet-5-6"),
+            ("managed-backup", "anthropic/claude-haiku-5-5"),
+        )
+
+        with respx.mock(assert_all_called=False) as transport:
+            transport.post(_PRIMARY_BASE + "/v1/messages").mock(side_effect=_anthropic_turn)
+            transport.post(_BACKUP_BASE + "/v1/messages").mock(side_effect=_anthropic_turn)
+            with TestClient(app).websocket_connect(path) as websocket:
+                turn_endings: Final = (
+                    _turn_ending(websocket, "managed-backup", "one"),
+                    _turn_ending(websocket, "managed-group", "two"),
+                )
+            sent_models: Final = [json.loads(call.request.content)["model"] for call in transport.calls]
+
+        assert turn_endings == ("response.completed", "response.completed")
+        assert sent_models == ["claude-sonnet-5-6", "claude-sonnet-5-6"]
+
+    @pytest.mark.parametrize("path", ["/v1/responses?model=ghost", "/v1/responses"], ids=["query", "first-frame"])
+    def test_managed_websocket_on_an_alias_whose_target_spent_its_key_budget_serves_every_turn_from_the_fallback(
+        self, monkeypatch: pytest.MonkeyPatch, path: str
+    ) -> None:
+        _serve_managed_fallback(
+            monkeypatch,
+            UserAPIKeyAuth(
+                api_key="hashed-fixture-key",
+                token="hashed-fixture-key",
+                router_settings={"model_group_alias": {"ghost": "managed-group"}},
+                model_max_budget={"managed-group": {"max_budget": 0.0, "budget_duration": "1d"}},
+                budget_fallbacks={"managed-group": ["managed-backup"]},
+            ),
+            ("managed-group", "anthropic/claude-sonnet-5-6"),
+            ("managed-backup", "anthropic/claude-haiku-5-5"),
+        )
+
+        with respx.mock(assert_all_called=False) as transport:
+            transport.post(_PRIMARY_BASE + "/v1/messages").mock(side_effect=_anthropic_turn)
+            transport.post(_BACKUP_BASE + "/v1/messages").mock(side_effect=_anthropic_turn)
+            with TestClient(app).websocket_connect(path) as websocket:
+                turn_endings: Final = (
+                    _turn_ending(websocket, "ghost", "one"),
+                    _turn_ending(websocket, "ghost", "two"),
+                )
+            sent_models: Final = [json.loads(call.request.content)["model"] for call in transport.calls]
+
+        assert turn_endings == ("response.completed", "response.completed")
+        assert sent_models == ["claude-haiku-5-5", "claude-haiku-5-5"]
+
+    @pytest.mark.parametrize(
         ("caller", "path", "turn_models", "socket_model"),
         [
-            (
-                UserAPIKeyAuth(
-                    api_key="hashed-fixture-key",
-                    router_settings={"model_group_alias": {"managed-backup": "managed-group"}},
-                ),
-                "/v1/responses?model=managed-backup",
-                ("managed-backup", "managed-group"),
-                "claude-haiku-5-5",
-            ),
             (
                 UserAPIKeyAuth(api_key="hashed-fixture-key", models=["router-alias"]),
                 "/v1/responses",
@@ -3596,7 +3653,7 @@ class TestResponsesWSFirstFrameModelAuth:
                 "claude-sonnet-5-6",
             ),
         ],
-        ids=["group-the-opening-routes-away-from", "group-the-key-cannot-call"],
+        ids=["group-the-key-cannot-call"],
     )
     def test_managed_websocket_later_turn_naming_a_group_http_would_not_serve_from_the_socket_is_not_answered(
         self,
@@ -3657,8 +3714,9 @@ class TestResponsesWSFirstFrameModelAuth:
         assert turn_endings == ("response.completed", "response.completed")
         assert sent_models == ["claude-sonnet-5-6", "claude-sonnet-5-6"]
 
-    def test_managed_websocket_later_turn_naming_the_opening_name_http_routes_elsewhere_is_not_answered(
-        self, monkeypatch: pytest.MonkeyPatch
+    @pytest.mark.parametrize("path", ["/v1/responses?model=fast", "/v1/responses"], ids=["query", "first-frame"])
+    def test_managed_websocket_on_a_key_alias_the_router_settings_also_alias_follows_the_router_settings_like_http(
+        self, monkeypatch: pytest.MonkeyPatch, path: str
     ) -> None:
         _serve_managed_fallback(
             monkeypatch,
@@ -3674,15 +3732,15 @@ class TestResponsesWSFirstFrameModelAuth:
         with respx.mock(assert_all_called=False) as transport:
             transport.post(_PRIMARY_BASE + "/v1/messages").mock(side_effect=_anthropic_turn)
             transport.post(_BACKUP_BASE + "/v1/messages").mock(side_effect=_anthropic_turn)
-            with TestClient(app).websocket_connect("/v1/responses?model=fast") as websocket:
+            with TestClient(app).websocket_connect(path) as websocket:
                 turn_endings: Final = (
-                    _turn_ending(websocket, "managed-group", "one"),
-                    _turn_ending(websocket, "fast", "two"),
+                    _turn_ending(websocket, "fast", "one"),
+                    _turn_ending(websocket, "managed-group", "two"),
                 )
             sent_models: Final = [json.loads(call.request.content)["model"] for call in transport.calls]
 
         assert turn_endings == ("response.completed", "error")
-        assert sent_models == ["claude-sonnet-5-6"]
+        assert sent_models == ["claude-haiku-5-5"]
 
     def test_managed_websocket_alias_turns_hold_no_budget_beyond_the_sockets_own(
         self, monkeypatch: pytest.MonkeyPatch
@@ -6515,10 +6573,50 @@ class TestResponsesWSFirstFrameModelAuth:
         assert closes == [(1011, "Internal server error")]
 
     @pytest.mark.asyncio
-    async def test_endpoint_sends_an_error_frame_when_routing_rejects_the_connection(self):
+    @pytest.mark.parametrize(
+        "rejection,status,error_type,message,close",
+        [
+            (
+                litellm.RateLimitError(
+                    message="origin deployment is cooling down", model="gpt-4o-mini", llm_provider="openai"
+                ),
+                429,
+                "rate_limit_exceeded",
+                "cooling down",
+                (1011, "Internal server error"),
+            ),
+            (
+                litellm.BadRequestError(
+                    message="Invalid model name passed in model=gpt-4o-mini", model="gpt-4o-mini", llm_provider="openai"
+                ),
+                400,
+                "invalid_request_error",
+                "Invalid model name",
+                (1008, "Pre-call error"),
+            ),
+        ],
+        ids=["rate-limited-deployment", "bad-request"],
+    )
+    async def test_endpoint_sends_an_error_frame_when_routing_rejects_the_connection(
+        self,
+        rejection: Exception,
+        status: int,
+        error_type: str,
+        message: str,
+        close: tuple[int, str],
+    ):
+        import logging
+
+        from litellm._logging import verbose_proxy_logger
         from litellm.proxy.response_api_endpoints.endpoints import (
             responses_websocket_endpoint,
         )
+
+        class _Recorder(logging.Handler):
+            records: tuple[logging.LogRecord, ...] = ()
+
+            def emit(self, record: logging.LogRecord) -> None:
+                self.records = (*self.records, record)
 
         ws = MagicMock()
         ws.headers = {}
@@ -6536,49 +6634,52 @@ class TestResponsesWSFirstFrameModelAuth:
         processor.common_processing_pre_call_logic = AsyncMock(
             return_value=({"model": "gpt-4o-mini", "litellm_metadata": {}}, MagicMock())
         )
-        rejection = litellm.RateLimitError(
-            message="origin deployment is cooling down", model="gpt-4o-mini", llm_provider="openai"
-        )
         proxy_logging_obj = MagicMock(during_call_hook=AsyncMock())
         proxy_logging_obj.post_call_failure_hook = AsyncMock(return_value=None)
         proxy_logging_obj.arelease_responses_websocket_slot = AsyncMock(return_value=None)
         user_api_key_dict = MagicMock()
 
-        with (
-            patch(  # test-quality-ok: first-frame model auth needs a live router and key table and has its own tests above
-                "litellm.proxy.response_api_endpoints.endpoints._enforce_responses_ws_first_frame_model_auth",
-                new_callable=AsyncMock,
-            ),
-            patch(  # test-quality-ok: the pre-call processor needs a live proxy; what the endpoint tells the client is under test
-                "litellm.proxy.response_api_endpoints.endpoints.ProxyBaseLLMRequestProcessing",
-                return_value=processor,
-            ),
-            patch(  # test-quality-ok: routing is the seam that raises the affinity rejection
-                "litellm.proxy.route_llm_request.route_request",
-                new_callable=AsyncMock,
-                side_effect=rejection,
-            ),
-            patch(  # test-quality-ok: the failure hook is the proxy's only path to a failed spend log row
-                "litellm.proxy.proxy_server.proxy_logging_obj",
-                proxy_logging_obj,
-            ),
-        ):
-            await responses_websocket_endpoint(
-                websocket=ws,
-                model=None,
-                user_api_key_dict=user_api_key_dict,
-            )
+        recorder: Final = _Recorder(level=logging.ERROR)
+        verbose_proxy_logger.addHandler(recorder)
+        try:
+            with (
+                patch(  # test-quality-ok: first-frame model auth needs a live router and key table and has its own tests above
+                    "litellm.proxy.response_api_endpoints.endpoints._enforce_responses_ws_first_frame_model_auth",
+                    new_callable=AsyncMock,
+                ),
+                patch(  # test-quality-ok: the pre-call processor needs a live proxy; what the endpoint tells the client is under test
+                    "litellm.proxy.response_api_endpoints.endpoints.ProxyBaseLLMRequestProcessing",
+                    return_value=processor,
+                ),
+                patch(  # test-quality-ok: routing is the seam that raises the affinity rejection
+                    "litellm.proxy.route_llm_request.route_request",
+                    new_callable=AsyncMock,
+                    side_effect=rejection,
+                ),
+                patch(  # test-quality-ok: the failure hook is the proxy's only path to a failed spend log row
+                    "litellm.proxy.proxy_server.proxy_logging_obj",
+                    proxy_logging_obj,
+                ),
+            ):
+                await responses_websocket_endpoint(
+                    websocket=ws,
+                    model=None,
+                    user_api_key_dict=user_api_key_dict,
+                )
+        finally:
+            verbose_proxy_logger.removeHandler(recorder)
 
         frame = json.loads(ws.send_text.await_args.args[0])
         assert frame["type"] == "error"
-        assert frame["status"] == 429
-        assert frame["error"]["type"] == "rate_limit_exceeded"
-        assert "cooling down" in frame["error"]["message"]
-        ws.close.assert_awaited_once_with(code=1011, reason="Internal server error")
+        assert frame["status"] == status
+        assert frame["error"]["type"] == error_type
+        assert message in frame["error"]["message"]
+        ws.close.assert_awaited_once_with(code=close[0], reason=close[1])
         booked = proxy_logging_obj.post_call_failure_hook.await_args.kwargs
         assert booked["original_exception"] is rejection
         assert booked["user_api_key_dict"] is user_api_key_dict
         assert booked["request_data"]["model"] == "gpt-4o-mini"
+        assert [record.exc_info[1] for record in recorder.records if record.exc_info] == [rejection]
 
     @pytest.mark.asyncio
     async def test_reruns_model_auth_for_first_frame_model(self):
@@ -6589,7 +6690,7 @@ class TestResponsesWSFirstFrameModelAuth:
         )
 
         request = Request({"type": "http", "method": "POST", "path": "/v1/responses", "headers": []})
-        user_api_key_dict = MagicMock()
+        user_api_key_dict = UserAPIKeyAuth()
         llm_router = MagicMock()
         empty_settings: Final[dict[str, object]] = {}
 
@@ -6701,6 +6802,475 @@ class TestResponsesWSFirstFrameModelAuth:
             error_frame: Final = json.loads(ws.send_text.await_args.args[0])
             assert error_frame["status"] == 403
             assert "Client IP is not allowed" in error_frame["error"]["message"]
+
+    @staticmethod
+    async def _open_socket_on_router_settings_alias(
+        *,
+        opening: Literal["query", "first_frame"],
+        model: object,
+        key_models: list[str],
+        pre_call_model: str | None = None,
+        pre_call_error: Exception | None = None,
+        model_group_alias: Mapping[str, str] = MappingProxyType({"ws-named": "ws-target", "ws-ghost": "ws-target"}),
+        key_fields: Mapping[str, object] = MappingProxyType({}),
+        router_fallbacks: Sequence[Mapping[str, list[str]]] = (),
+        user_api_key_cache: UserApiKeyCache | None = None,
+        custom_auth: bool = False,
+        general_settings: Mapping[str, object] = MappingProxyType({}),
+        real_pre_call: bool = False,
+        zero_cost_models: frozenset[str] = frozenset(),
+    ) -> tuple[MagicMock, AsyncMock]:
+        from litellm.proxy import proxy_server
+        from litellm.proxy.response_api_endpoints.endpoints import responses_websocket_endpoint
+
+        ws: Final = MagicMock()
+        ws.headers = {}
+        ws.query_params = {"model": model} if opening == "query" else {}
+        ws.scope = {"headers": [], "client": ("192.0.2.10", 54321)}
+        ws.url = URL("ws://testserver/v1/responses")
+        ws.accept = AsyncMock()
+        ws.receive_text = AsyncMock(return_value=json.dumps({"type": "response.create", "model": model, "input": []}))
+        ws.send_text = AsyncMock()
+        ws.close = AsyncMock()
+
+        def pre_call_processor(data: dict[str, object]) -> MagicMock:
+            processor: Final = MagicMock()
+            admitted: Final = data if pre_call_model is None else {**data, "model": pre_call_model}
+            processor.common_processing_pre_call_logic = (
+                AsyncMock(side_effect=pre_call_error)
+                if pre_call_error is not None
+                else AsyncMock(return_value=(admitted, MagicMock()))
+            )
+            return processor
+
+        async def keep_request_data(*_args: object, **kwargs: object) -> object:
+            return kwargs["data"]
+
+        async def no_turns() -> None:
+            return None
+
+        async def route_stub(**_kwargs: object) -> Awaitable[None]:
+            return no_turns()
+
+        routed: Final = AsyncMock(side_effect=route_stub)
+        free: Final = {"input_cost_per_token": 0.0, "output_cost_per_token": 0.0}
+        router: Final = litellm.Router(
+            model_list=[
+                {
+                    "model_name": name,
+                    "litellm_params": {
+                        "model": "anthropic/claude-haiku-5-5",
+                        "api_key": "<API_KEY>",
+                        **(free if name in zero_cost_models else {}),
+                    },
+                }
+                for name in ("ws-named", "ws-target", "ws-fb")
+            ],
+            fallbacks=[dict(fallback) for fallback in router_fallbacks],
+        )
+        user_api_key_dict: Final = UserAPIKeyAuth(
+            token="key-hash",
+            models=key_models,
+            router_settings={"model_group_alias": dict(model_group_alias)},
+            **key_fields,
+        )
+        user_api_key_dict.authenticated_by_custom_auth = custom_auth
+        proxy_general_settings: Final[dict[str, object]] = dict(general_settings)
+
+        with (
+            patch("litellm.proxy.proxy_server.master_key", "master-key-for-test"),
+            patch("litellm.proxy.proxy_server.user_custom_auth", AsyncMock() if custom_auth else None),
+            patch("litellm.proxy.proxy_server.general_settings", proxy_general_settings),
+            patch("litellm.proxy.proxy_server.llm_model_list", []),
+            patch("litellm.proxy.proxy_server.llm_router", router),
+            patch("litellm.proxy.proxy_server.prisma_client", None),
+            patch("litellm.proxy.proxy_server.user_api_key_cache", user_api_key_cache or UserApiKeyCache()),
+            (
+                patch.object(
+                    proxy_server.proxy_logging_obj,
+                    "pre_call_hook",
+                    AsyncMock(side_effect=lambda **kwargs: kwargs["data"]),
+                )
+                if real_pre_call
+                else patch(  # test-quality-ok: the pre-call processor needs a live proxy; the routed model is under test
+                    "litellm.proxy.response_api_endpoints.endpoints.ProxyBaseLLMRequestProcessing",
+                    side_effect=pre_call_processor,
+                )
+            ),
+            (
+                patch("litellm.proxy.common_request_processing.add_litellm_data_to_request", keep_request_data)
+                if real_pre_call
+                else contextlib.nullcontext()
+            ),
+            patch("litellm.proxy.route_llm_request.route_request", routed),
+        ):
+            await responses_websocket_endpoint(
+                websocket=ws,
+                model=model if opening == "query" else None,
+                user_api_key_dict=user_api_key_dict,
+            )
+        return ws, routed
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("opening", ["query", "first_frame"])
+    @pytest.mark.parametrize("model", ["ws-named", "ws-ghost"], ids=["alias-names-a-group", "alias-names-no-group"])
+    async def test_socket_opened_on_a_router_settings_alias_routes_its_target(
+        self, opening: Literal["query", "first_frame"], model: str
+    ):
+        ws, routed = await self._open_socket_on_router_settings_alias(
+            opening=opening, model=model, key_models=["ws-target"]
+        )
+
+        ws.close.assert_not_awaited()
+        assert routed.await_args.kwargs["data"]["model"] == "ws-target"
+
+    @pytest.mark.asyncio
+    async def test_frames_repeating_the_alias_reach_the_alias_targets_deployment(self, monkeypatch):
+        from fastapi import WebSocketDisconnect
+
+        from litellm.litellm_core_utils.litellm_logging import Logging
+        from litellm.proxy.response_api_endpoints.endpoints import responses_websocket_endpoint
+        from litellm.types.utils import CallTypes
+
+        def frame(text: str) -> str:
+            return json.dumps({"type": "response.create", "model": "ws-named", "input": text})
+
+        ws: Final = MagicMock()
+        ws.headers = {}
+        ws.query_params = {}
+        ws.scope = {"headers": [], "client": ("192.0.2.10", 54321)}
+        ws.url = "ws://testserver/v1/responses"
+        ws.accept = AsyncMock()
+        ws.receive_text = AsyncMock(side_effect=[frame("turn 1"), frame("turn 2"), WebSocketDisconnect(code=1000)])
+        ws.send_text = AsyncMock()
+        ws.close = AsyncMock()
+
+        socket_logging: Final = Logging(
+            model="ws-target",
+            messages=[],
+            stream=False,
+            call_type=CallTypes.aresponses_websocket.value,
+            start_time=0,
+            litellm_call_id="socket",
+            function_id="socket",
+        )
+
+        def pre_call_processor(data: dict[str, object]) -> MagicMock:
+            processor: Final = MagicMock()
+            processor.common_processing_pre_call_logic = AsyncMock(
+                return_value=({**data, "litellm_logging_obj": socket_logging}, socket_logging)
+            )
+            return processor
+
+        def route_to_target_deployment(*, data: Mapping[str, object], **_kwargs: object) -> Awaitable[object]:
+            return litellm._aresponses_websocket(
+                **{
+                    **data,
+                    "model": "anthropic/claude-haiku-5-5",
+                    "api_key": "<API_KEY>",
+                    "litellm_metadata": {"model_group": data["model"]},
+                }
+            )
+
+        async def no_events():
+            return
+            yield {}
+
+        aresponses: Final = AsyncMock(side_effect=lambda **kwargs: no_events())
+        monkeypatch.setattr(litellm, "aresponses", aresponses)
+        router: Final = litellm.Router(
+            model_list=[
+                {"model_name": name, "litellm_params": {"model": "anthropic/claude-haiku-5-5", "api_key": "<API_KEY>"}}
+                for name in ("ws-named", "ws-target")
+            ]
+        )
+        empty_settings: Final[dict[str, object]] = {}
+
+        with (
+            patch("litellm.proxy.proxy_server.master_key", "master-key-for-test"),
+            patch("litellm.proxy.proxy_server.user_custom_auth", None),
+            patch("litellm.proxy.proxy_server.general_settings", empty_settings),
+            patch("litellm.proxy.proxy_server.llm_model_list", []),
+            patch("litellm.proxy.proxy_server.llm_router", router),
+            patch("litellm.proxy.proxy_server.prisma_client", None),
+            patch(  # test-quality-ok: the pre-call processor needs a live proxy; the turns the socket serves are under test
+                "litellm.proxy.response_api_endpoints.endpoints.ProxyBaseLLMRequestProcessing",
+                side_effect=pre_call_processor,
+            ),
+            patch(  # test-quality-ok: the router's deployment pick needs live providers; it hands over the target group
+                "litellm.proxy.route_llm_request.route_request",
+                AsyncMock(side_effect=route_to_target_deployment),
+            ),
+        ):
+            await responses_websocket_endpoint(
+                websocket=ws,
+                model=None,
+                user_api_key_dict=UserAPIKeyAuth(
+                    token="key-hash",
+                    models=["ws-target"],
+                    router_settings={"model_group_alias": {"ws-named": "ws-target"}},
+                ),
+            )
+
+        served_models: Final = [call.kwargs["model"] for call in aresponses.await_args_list]
+        assert served_models == ["claude-haiku-5-5", "claude-haiku-5-5"]
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("opening", ["query", "first_frame"])
+    async def test_the_model_the_pre_call_step_settles_on_is_routed_unchanged_when_no_alias_names_it(
+        self, opening: Literal["query", "first_frame"]
+    ):
+        ws, routed = await self._open_socket_on_router_settings_alias(
+            opening=opening, model="ws-ghost", key_models=[], pre_call_model="ws-named-pinned"
+        )
+
+        ws.close.assert_not_awaited()
+        assert routed.await_args.kwargs["data"]["model"] == "ws-named-pinned"
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("model", [["ws-named"], {"name": "ws-named"}], ids=["list", "dict"])
+    async def test_a_first_frame_model_that_is_not_a_string_gets_the_pre_call_refusal(self, model: object):
+        from litellm.proxy._types import ProxyException
+
+        ws, routed = await self._open_socket_on_router_settings_alias(
+            opening="first_frame",
+            model=model,
+            key_models=[],
+            pre_call_error=ProxyException(
+                message="'model' must be a string.", type="bad_request_error", param="model", code=400
+            ),
+        )
+
+        routed.assert_not_awaited()
+        ws.close.assert_awaited_once_with(code=1008, reason="Pre-call error")
+        error_frame: Final = json.loads(ws.send_text.await_args.args[0])
+        assert error_frame["status"] == 400
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("opening", ["query", "first_frame"])
+    async def test_socket_on_an_alias_is_refused_when_the_key_cannot_call_its_target(
+        self, opening: Literal["query", "first_frame"]
+    ):
+        ws, routed = await self._open_socket_on_router_settings_alias(
+            opening=opening, model="ws-named", key_models=["ws-named"]
+        )
+
+        routed.assert_not_awaited()
+        ws.close.assert_awaited_once_with(code=1008, reason="Pre-call error")
+        error_frame: Final = json.loads(ws.send_text.await_args.args[0])
+        assert error_frame["status"] == 403
+        assert "ws-target" in error_frame["error"]["message"]
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("opening", ["query", "first_frame"])
+    async def test_socket_on_an_alias_whose_target_spent_its_key_budget_is_served_by_the_keys_budget_fallback(
+        self, opening: Literal["query", "first_frame"]
+    ):
+        ws, routed = await self._open_socket_on_router_settings_alias(
+            opening=opening,
+            model="ws-named",
+            key_models=["ws-target", "ws-fb"],
+            key_fields={
+                "model_max_budget": {"ws-target": {"max_budget": 0.0, "budget_duration": "1d"}},
+                "budget_fallbacks": {"ws-target": ["ws-fb"]},
+            },
+        )
+
+        ws.close.assert_not_awaited()
+        assert routed.await_args.kwargs["data"]["model"] == "ws-fb"
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("opening", ["query", "first_frame"])
+    async def test_socket_on_an_alias_whose_target_spent_a_team_member_budget_is_served_by_the_router_fallback(
+        self, opening: Literal["query", "first_frame"]
+    ):
+        cache: Final = UserApiKeyCache()
+        await cache.async_set_cache(
+            key=AuthObject.team_membership_reservation(user_id="member-1", team_id="team-a"),
+            value=LiteLLM_TeamMembership(user_id="member-1", team_id="team-a"),
+            model_type=LiteLLM_TeamMembership,
+        )
+        await cache.async_set_cache(
+            key=AuthObject.team("team-a"),
+            value=LiteLLM_TeamTableCachedObj(team_id="team-a", models=["ws-target", "ws-fb"]),
+            model_type=LiteLLM_TeamTableCachedObj,
+        )
+
+        ws, routed = await self._open_socket_on_router_settings_alias(
+            opening=opening,
+            model="ws-named",
+            key_models=["ws-target", "ws-fb"],
+            key_fields={
+                "user_id": "member-1",
+                "team_id": "team-a",
+                "team_member_model_max_budget": {"ws-target": {"max_budget": 0.0, "budget_duration": "1d"}},
+            },
+            router_fallbacks=[{"ws-target": ["ws-fb"]}],
+            user_api_key_cache=cache,
+        )
+
+        ws.close.assert_not_awaited()
+        assert routed.await_args.kwargs["data"]["model"] == "ws-fb"
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("opening", ["query", "first_frame"])
+    @pytest.mark.parametrize(
+        "key_fields",
+        [
+            {"model_max_budget": {"ws-target": {"max_budget": 0.0, "budget_duration": "1d"}}},
+            {
+                "team_id": "team-a",
+                "team_model_max_budget": {"ws-target": {"max_budget": 0.0, "budget_duration": "1d"}},
+                "budget_fallbacks": {"ws-target": ["ws-fb"]},
+            },
+            {
+                "user_id": "member-1",
+                "team_id": "team-a",
+                "team_member_model_max_budget": {"ws-target": {"max_budget": 0.0, "budget_duration": "1d"}},
+            },
+        ],
+        ids=[
+            "key-budget-without-a-fallback",
+            "team-budget-a-key-fallback-does-not-cover",
+            "team-member-budget-without-a-router-fallback",
+        ],
+    )
+    async def test_socket_on_an_alias_whose_target_spent_its_budget_is_refused_like_http(
+        self, opening: Literal["query", "first_frame"], key_fields: Mapping[str, object]
+    ):
+        ws, routed = await self._open_socket_on_router_settings_alias(
+            opening=opening, model="ws-named", key_models=["ws-target", "ws-fb"], key_fields=key_fields
+        )
+
+        routed.assert_not_awaited()
+        ws.close.assert_awaited_once_with(code=1008, reason="Pre-call error")
+        error_frame: Final = json.loads(ws.send_text.await_args.args[0])
+        assert error_frame["status"] == litellm.budget_exceeded_status_code
+        assert "ws-target" in error_frame["error"]["message"]
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("opening", ["query", "first_frame"])
+    async def test_custom_auth_socket_on_an_alias_checks_its_target_budget_only_under_post_custom_auth_checks(
+        self, opening: Literal["query", "first_frame"]
+    ):
+        spent_target: Final = {"model_max_budget": {"ws-target": {"max_budget": 0.0, "budget_duration": "1d"}}}
+        with patch.object(litellm, "enable_post_custom_auth_checks", False, create=True):
+            served_ws, served_routed = await self._open_socket_on_router_settings_alias(
+                opening=opening, model="ws-named", key_models=["ws-target"], key_fields=spent_target, custom_auth=True
+            )
+        with patch.object(litellm, "enable_post_custom_auth_checks", True, create=True):
+            refused_ws, refused_routed = await self._open_socket_on_router_settings_alias(
+                opening=opening, model="ws-named", key_models=["ws-target"], key_fields=spent_target, custom_auth=True
+            )
+
+        served_ws.close.assert_not_awaited()
+        assert served_routed.await_args.kwargs["data"]["model"] == "ws-target"
+        refused_routed.assert_not_awaited()
+        refused_ws.close.assert_awaited_once_with(code=1008, reason="Pre-call error")
+        error_frame: Final = json.loads(refused_ws.send_text.await_args.args[0])
+        assert error_frame["status"] == litellm.budget_exceeded_status_code
+        assert "ws-target" in error_frame["error"]["message"]
+
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("opening", ["query", "first_frame"])
+    async def test_socket_on_a_key_alias_whose_target_the_router_settings_alias_again_is_served_like_http(
+        self, opening: Literal["query", "first_frame"]
+    ):
+        ws, routed = await self._open_socket_on_router_settings_alias(
+            opening=opening,
+            model="k-alias",
+            key_models=["k-alias", "ws-named", "ws-target"],
+            key_fields={"aliases": {"k-alias": "ws-named"}},
+            real_pre_call=True,
+        )
+
+        ws.close.assert_not_awaited()
+        assert routed.await_args.kwargs["data"]["model"] == "ws-target"
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("opening", ["query", "first_frame"])
+    async def test_socket_whose_alias_target_a_key_alias_serves_from_a_free_group_skips_the_spent_budget_like_http(
+        self, opening: Literal["query", "first_frame"]
+    ):
+        ws, routed = await self._open_socket_on_router_settings_alias(
+            opening=opening,
+            model="ws-named",
+            key_models=["ws-target", "ws-fb"],
+            key_fields={
+                "aliases": {"ws-target": "ws-fb"},
+                "model_max_budget": {"ws-target": {"max_budget": 0.0, "budget_duration": "1d"}},
+            },
+            zero_cost_models=frozenset({"ws-fb"}),
+        )
+
+        ws.close.assert_not_awaited()
+        assert routed.await_args.kwargs["data"]["model"] == "ws-target"
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("opening", ["query", "first_frame"])
+    async def test_custom_auth_socket_on_a_chained_alias_is_refused_the_last_target_its_team_leaves_out_like_http(
+        self, opening: Literal["query", "first_frame"]
+    ):
+        ws, routed = await self._open_socket_on_router_settings_alias(
+            opening=opening,
+            model="ws-named",
+            key_models=[],
+            model_group_alias=MappingProxyType({"ws-named": "ws-target", "ws-target": "ws-fb"}),
+            key_fields={"team_id": "team-ws", "team_models": ["ws-named", "ws-target"]},
+            custom_auth=True,
+            general_settings={"custom_auth_run_common_checks": True, "custom_auth_enforce_key_models": False},
+            real_pre_call=True,
+        )
+
+        routed.assert_not_awaited()
+        ws.close.assert_awaited_once_with(code=1008, reason="Pre-call error")
+        error_frame: Final = json.loads(ws.send_text.await_args.args[0])
+        assert error_frame["status"] == 403
+        assert "ws-fb" in error_frame["error"]["message"]
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("opening", ["query", "first_frame"])
+    @pytest.mark.parametrize(
+        "general_settings,zero_cost_models,refused",
+        [
+            ({}, frozenset(), False),
+            ({"custom_auth_run_common_checks": True, "custom_auth_enforce_key_models": False}, frozenset(), False),
+            ({"custom_auth_run_common_checks": True}, frozenset(), True),
+            ({"custom_auth_run_common_checks": True}, frozenset({"ws-target"}), True),
+        ],
+        ids=[
+            "default-custom-auth",
+            "common-checks-without-key-models",
+            "common-checks-with-key-models",
+            "common-checks-with-key-models-free-target",
+        ],
+    )
+    async def test_custom_auth_socket_on_an_alias_its_models_leave_out_follows_http_key_model_enforcement(
+        self,
+        opening: Literal["query", "first_frame"],
+        general_settings: dict[str, object],
+        zero_cost_models: frozenset[str],
+        refused: bool,
+    ):
+        ws, routed = await self._open_socket_on_router_settings_alias(
+            opening=opening,
+            model="ws-named",
+            key_models=["ws-named"],
+            custom_auth=True,
+            general_settings=general_settings,
+            zero_cost_models=zero_cost_models,
+        )
+
+        if refused:
+            routed.assert_not_awaited()
+            ws.close.assert_awaited_once_with(code=1008, reason="Pre-call error")
+            error_frame: Final = json.loads(ws.send_text.await_args.args[0])
+            assert error_frame["status"] == 403
+            assert "ws-target" in error_frame["error"]["message"]
+            return
+        ws.close.assert_not_awaited()
+        assert routed.await_args.kwargs["data"]["model"] == "ws-target"
 
 
 class TestReadWSModelFromFirstFrameErrors:

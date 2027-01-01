@@ -2509,6 +2509,10 @@ def _should_enforce_custom_auth_key_models() -> bool:
     )
 
 
+def key_model_allowlist_applies(token: UserAPIKeyAuth) -> bool:
+    return not token.authenticated_by_custom_auth or _should_enforce_custom_auth_key_models()
+
+
 async def _custom_auth_identity(
     token: UserAPIKeyAuth,
     request: Request,

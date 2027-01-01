@@ -4319,6 +4319,7 @@ class ManagedResponsesWebSocketHandler:
         on_unfinished_turn: Callable[[], None] | None = None,
         token_limits: ResponsesWsTokenLimits | None = None,
         socket_model_check: ResponsesWsModelCheck | None = None,
+        opening_model: str | None = None,
         **kwargs: object,
     ) -> None:
         self.websocket = websocket
@@ -4333,6 +4334,7 @@ class ManagedResponsesWebSocketHandler:
         self.litellm_metadata: Mapping[str, object] = litellm_metadata or {}
         self.model_group: str | None = _connection_model_group(self.litellm_metadata)
         self.socket_model_check: ResponsesWsModelCheck | None = socket_model_check
+        self._opening_model: str | None = opening_model
         self.api_key = api_key
         self.api_base = api_base
         self.timeout = timeout
@@ -4585,7 +4587,7 @@ class ManagedResponsesWebSocketHandler:
     def _build_warmup_response(self, msg_obj: _MutableJsonObject) -> dict[str, object]:
         """Build a minimal completed Responses API object for a warmup ack."""
         source: Final = self._warmup_source_params(msg_obj)
-        wire_model: Final = source.get("model") or self.model_group or self.model
+        wire_model: Final = source.get("model") or self._opening_model or self.model_group or self.model
         return {
             "id": f"{self._own_warmup_id_prefix}{uuid.uuid4().hex}",
             "object": "response",
