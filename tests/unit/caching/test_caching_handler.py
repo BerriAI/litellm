@@ -522,6 +522,61 @@ async def test_async_set_get_cache(response):
 
 
 @pytest.mark.asyncio
+async def test_async_set_cache_dict_result_writes_through_dual_cache(monkeypatch):
+    """A non-streaming Anthropic Messages body is a plain dict, and its cache
+    write must update the in-memory tier of the dual cache, not only Redis.
+    Otherwise the bridged inner chat completion entry stays in memory under
+    the same key and the next Messages hit replays the OpenAI body."""
+
+    class _TieredCache:
+        supported_call_types = ["anthropic_messages"]
+        cache = None
+
+        def __init__(self):
+            self.redis_entry = None
+            self.dual_entry = {"object": "chat.completion", "choices": [{"message": {"content": "stale"}}]}
+
+        async def async_add_cache(self, result, dynamic_cache_object=None, **kwargs):
+            if dynamic_cache_object is None:
+                self.redis_entry = result
+            else:
+                self.dual_entry = result
+                self.redis_entry = result
+
+    async def anthropic_messages(model, messages, max_tokens):
+        raise AssertionError("the handler only needs the function name")
+
+    tiered_cache = _TieredCache()
+    monkeypatch.setattr(litellm, "cache", tiered_cache)
+    handler = LLMCachingHandler(original_function=anthropic_messages, request_kwargs={}, start_time=datetime.now())
+    handler.dual_cache = DualCache(in_memory_cache=InMemoryCache())
+    anthropic_body = {
+        "id": "msg_1",
+        "type": "message",
+        "role": "assistant",
+        "model": "claude-sonnet-4-5",
+        "content": [{"type": "text", "text": "ALPHA"}],
+        "stop_reason": "end_turn",
+        "usage": {"input_tokens": 10, "output_tokens": 3},
+    }
+
+    await handler.async_set_cache(
+        result=anthropic_body,
+        original_function=anthropic_messages,
+        kwargs={
+            "model": "bedrock/us.anthropic.claude-sonnet-4-5",
+            "messages": [{"role": "user", "content": "which greek letter?"}],
+            "max_tokens": 64,
+        },
+    )
+    for _ in range(5):
+        await asyncio.sleep(0)
+
+    assert tiered_cache.dual_entry == anthropic_body
+    assert tiered_cache.redis_entry == anthropic_body
+
+
+@pytest.mark.asyncio
 async def test_async_log_cache_hit_on_callbacks():
     """
     Assert logging callbacks are called after a cache hit
