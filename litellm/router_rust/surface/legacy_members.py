@@ -332,6 +332,7 @@ class RustLegacyMembers(RustRegistryMembers, RustOptionalChecks):
         deployment: dict[str, object],  # mutable-ok: CustomLogger takes the deployment dict
         parent_otel_span: "Span | None",
         logging_obj: "Logging | None" = None,
+        requested_model_group: str | None = None,
     ) -> None:
         """``async_routing_strategy_pre_call_checks``: a check's rate limit cools the deployment down
         under the Python rules (``set_cooldown_deployments``, cooldown event included)."""
@@ -349,6 +350,7 @@ class RustLegacyMembers(RustRegistryMembers, RustOptionalChecks):
                         original_exception=e,
                         deployment=deployment["model_info"]["id"],  # pyright: ignore[reportIndexIssue, reportUnknownArgumentType]  # read as the Python core reads it
                         time_to_cooldown=self._cooldown_given,  # pyright: ignore[reportArgumentType]  # the value as given, as the Python core stores it
+                        requested_model_group=requested_model_group,
                     )
                     raise
                 except Exception as e:
