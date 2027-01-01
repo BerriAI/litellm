@@ -15,6 +15,7 @@ Respect the current package boundaries:
 litellm/proxy/mcp_server/
   AGENTS.md
   server.py                  # ASGI/MCP route handling, sessions, tool calls   [PR7: 7-arm only — move BYOK/OAuth pre-fetch into resolver]
+  operations.py              # shared MCP operation policy and dispatch (GatewayOperations, execute_mcp_tool)
   mcp_server_manager.py      # upstream server registry, clients, tool routing  [PR7: _create_mcp_client swaps resolve_mcp_auth -> resolve_credentials]
   auth/
     user_api_key_auth_mcp.py # LiteLLM admission auth and MCP request headers
@@ -104,7 +105,7 @@ one. Use subdirectories that match the implementation path, such as
 `guardrail_translation/test_mcp_guardrail_handler.py` for
 `guardrail_translation/handler.py`.
 
-Use `tests/mcp_tests/` only when extending an existing broader MCP integration
+Use `tests/integration/mcp/` only when extending an existing broader MCP integration
 scenario that already lives there. Route, auth, tool listing, tool execution,
 OAuth, sampling, elicitation, DB, and dashboard-session changes should have
 focused coverage in the mirrored `tests/unit/proxy/...` path first.
