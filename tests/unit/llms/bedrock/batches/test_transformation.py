@@ -599,6 +599,77 @@ def test_create_request_rejects_malformed_bedrock_tags(config, bad_tags):
     mock_sign.assert_not_called()
 
 
+VPC_CONFIG: Final = {"subnetIds": ["subnet-0a1b2c3d", "subnet-4e5f6a7b"], "securityGroupIds": ["sg-0123abcd"]}
+
+
+def _sent_create_request(
+    config: BedrockBatchesConfig, optional_params: dict[str, object], litellm_params: dict[str, object]
+) -> dict[str, object]:
+    with (
+        patch.object(config.common_utils, "generate_unique_job_name", return_value="litellm-batch-1"),
+        patch.object(config.common_utils, "sign_aws_request") as mock_sign,
+    ):
+        mock_sign.return_value = ({}, b"{}")
+        config.transform_create_batch_request(
+            model="m",
+            create_batch_data={"input_file_id": "s3://b/in.jsonl"},
+            optional_params=optional_params,
+            litellm_params={"aws_batch_role_arn": "arn:aws:iam::1:role/r", **litellm_params},
+        )
+    return mock_sign.call_args.kwargs["data"]
+
+
+def test_create_request_forwards_vpc_config_from_litellm_params(config: BedrockBatchesConfig) -> None:
+    sent: Final = _sent_create_request(config, {}, {"bedrock_vpc_config": VPC_CONFIG})
+
+    assert sent["vpcConfig"] == VPC_CONFIG
+
+
+def test_create_request_forwards_vpc_config_from_optional_params(config: BedrockBatchesConfig) -> None:
+    sent: Final = _sent_create_request(config, {"bedrock_vpc_config": VPC_CONFIG}, {})
+
+    assert sent["vpcConfig"] == VPC_CONFIG
+
+
+def test_create_request_deployment_vpc_config_wins_over_optional_params(config: BedrockBatchesConfig) -> None:
+    other: Final = {"subnetIds": ["subnet-ffff0000"], "securityGroupIds": ["sg-ffff0000"]}
+
+    sent: Final = _sent_create_request(config, {"bedrock_vpc_config": other}, {"bedrock_vpc_config": VPC_CONFIG})
+
+    assert sent["vpcConfig"] == VPC_CONFIG
+
+
+def test_create_request_omits_vpc_config_when_absent(config: BedrockBatchesConfig) -> None:
+    sent: Final = _sent_create_request(config, {}, {})
+
+    assert "vpcConfig" not in sent
+
+
+@pytest.mark.parametrize(
+    "bad_vpc_config",
+    [
+        {"subnetIds": ["subnet-0a1b2c3d"]},
+        {"securityGroupIds": ["sg-0123abcd"]},
+        {"subnetIds": "subnet-0a1b2c3d", "securityGroupIds": ["sg-0123abcd"]},
+        {"subnetIds": ["subnet-0a1b2c3d"], "securityGroupIds": [123]},
+        ["subnet-0a1b2c3d", "sg-0123abcd"],
+    ],
+)
+def test_create_request_rejects_malformed_vpc_config(config: BedrockBatchesConfig, bad_vpc_config: object) -> None:
+    with (
+        patch.object(config.common_utils, "generate_unique_job_name", return_value="litellm-batch-1"),
+        patch.object(config.common_utils, "sign_aws_request") as mock_sign,
+    ):
+        with pytest.raises(ValueError, match="Invalid 'bedrock_vpc_config' value"):
+            config.transform_create_batch_request(
+                model="m",
+                create_batch_data={"input_file_id": "s3://b/in.jsonl"},
+                optional_params={},
+                litellm_params={"aws_batch_role_arn": "arn:aws:iam::1:role/r", "bedrock_vpc_config": bad_vpc_config},
+            )
+    mock_sign.assert_not_called()
+
+
 # --------------------------------------------------------------------------- #
 # transform_create_batch_response - status mapping + LiteLLMBatch shape
 # --------------------------------------------------------------------------- #
