@@ -24556,6 +24556,10 @@
         "mode": "video_generation",
         "source": "https://www.alibabacloud.com/help/en/model-studio/happywan",
         "output_cost_per_second": 0.165026,
+        "input_cost_per_second": 0.165026,
+        "input_cost_per_second_480p": 0.041256,
+        "input_cost_per_second_720p": 0.082513,
+        "input_cost_per_second_1080p": 0.165026,
         "output_cost_per_second_480p": 0.041256,
         "output_cost_per_second_720p": 0.082513,
         "output_cost_per_second_1080p": 0.165026,
@@ -24611,7 +24615,7 @@
             }
         },
         "metadata": {
-            "comment": "HappyWan all-in-one video generation (text, first/last frame, multimodal reference, edit, extend). Billed duration is usage.duration, which adds input video seconds for the edit and extend modes. China (Beijing) list price per output second, USD, matching this prefix's default host. The base rate is the 1080P default tier. The default duration is smart (-1), so litellm requires an explicit duration. Served only on workspace-specific {WorkspaceId}.{region}.maas.aliyuncs.com hosts, not the public DashScope domain. The reference_video media type is rejected since input video seconds cannot be billed at create time."
+            "comment": "HappyWan all-in-one video generation (text, first/last frame, multimodal reference, edit, extend). Billed duration is usage.duration, which adds input video seconds for the edit and extend modes. China (Beijing) list price per output second, USD, matching this prefix's default host. The base rate is the 1080P default tier. The default duration is smart (-1), so litellm requires an explicit duration. Served only on workspace-specific {WorkspaceId}.{region}.maas.aliyuncs.com hosts, not the public DashScope domain. Input video seconds are billed at the input_cost_per_second tier rates when the completed task reports usage.input_video_duration, so reference_video is supported."
         }
     },
     "dashscope/happywan-prime": {
@@ -24619,6 +24623,12 @@
         "mode": "video_generation",
         "source": "https://www.alibabacloud.com/help/en/model-studio/happywan-prime",
         "output_cost_per_second": 0.247538,
+        "input_cost_per_second": 0.148523,
+        "input_cost_per_second_480p": 0.037131,
+        "input_cost_per_second_720p": 0.074261,
+        "input_cost_per_second_1080p": 0.148523,
+        "input_cost_per_second_4k": 0.272292,
+        "input_cost_per_second_4k_hdr": 0.272292,
         "output_cost_per_second_480p": 0.061885,
         "output_cost_per_second_720p": 0.123769,
         "output_cost_per_second_1080p": 0.247538,
@@ -24686,7 +24696,7 @@
             }
         },
         "metadata": {
-            "comment": "HappyWan Prime fast all-in-one video generation (text, first/last frame, multimodal reference, edit, extend). Billed duration is usage.duration, which adds input video seconds for the edit and extend modes. China (Beijing) list price per output second, USD, matching this prefix's default host. The base rate is the 1080P default tier. The default duration is smart (-1), so litellm requires an explicit duration. Served only on workspace-specific {WorkspaceId}.{region}.maas.aliyuncs.com hosts, not the public DashScope domain. Input video is billed at 0.6x the output rate and is not modeled. The reference_video media type is rejected since input video seconds cannot be billed at create time."
+            "comment": "HappyWan Prime fast all-in-one video generation (text, first/last frame, multimodal reference, edit, extend). Billed duration is usage.duration, which adds input video seconds for the edit and extend modes. China (Beijing) list price per output second, USD, matching this prefix's default host. The base rate is the 1080P default tier. The default duration is smart (-1), so litellm requires an explicit duration. Served only on workspace-specific {WorkspaceId}.{region}.maas.aliyuncs.com hosts, not the public DashScope domain. Input video is priced at 0.6x the output rate except 4K HDR input, which matches the 4K SDR input rate. Input video seconds are billed at the input_cost_per_second tier rates when the completed task reports usage.input_video_duration, so reference_video is supported."
         }
     },
     "dashscope/happywan-prime-us": {
@@ -24694,6 +24704,12 @@
         "mode": "video_generation",
         "source": "https://www.alibabacloud.com/help/en/model-studio/happywan-prime-us",
         "output_cost_per_second": 0.28,
+        "input_cost_per_second": 0.168,
+        "input_cost_per_second_480p": 0.0408,
+        "input_cost_per_second_720p": 0.084,
+        "input_cost_per_second_1080p": 0.168,
+        "input_cost_per_second_4k": 0.31,
+        "input_cost_per_second_4k_hdr": 0.31,
         "output_cost_per_second_480p": 0.068,
         "output_cost_per_second_720p": 0.14,
         "output_cost_per_second_1080p": 0.28,
@@ -24761,7 +24777,7 @@
             }
         },
         "metadata": {
-            "comment": "HappyWan Prime fast all-in-one video generation (text, first/last frame, multimodal reference, edit, extend). Billed duration is usage.duration, which adds input video seconds for the edit and extend modes. United States (Virginia) list price per output second, USD, matching this prefix's default host. The base rate is the 1080P default tier. The default duration is smart (-1), so litellm requires an explicit duration. Served only on workspace-specific {WorkspaceId}.{region}.maas.aliyuncs.com hosts, not the public DashScope domain. Input video is billed at 0.6x the output rate and is not modeled. The reference_video media type is rejected since input video seconds cannot be billed at create time."
+            "comment": "HappyWan Prime fast all-in-one video generation (text, first/last frame, multimodal reference, edit, extend). Billed duration is usage.duration, which adds input video seconds for the edit and extend modes. United States (Virginia) list price per output second, USD, matching this prefix's default host. The base rate is the 1080P default tier. The default duration is smart (-1), so litellm requires an explicit duration. Served only on workspace-specific {WorkspaceId}.{region}.maas.aliyuncs.com hosts, not the public DashScope domain. Input video is priced at 0.6x the output rate except 4K HDR input, which matches the 4K SDR input rate. Input video seconds are billed at the input_cost_per_second tier rates when the completed task reports usage.input_video_duration, so reference_video is supported."
         }
     },
     "dashscope/wan2.7-t2v": {
@@ -26585,6 +26601,10 @@
         "mode": "video_generation",
         "source": "https://www.alibabacloud.com/help/en/model-studio/happywan",
         "output_cost_per_second": 0.2,
+        "input_cost_per_second": 0.2,
+        "input_cost_per_second_480p": 0.05,
+        "input_cost_per_second_720p": 0.1,
+        "input_cost_per_second_1080p": 0.2,
         "output_cost_per_second_480p": 0.05,
         "output_cost_per_second_720p": 0.1,
         "output_cost_per_second_1080p": 0.2,
@@ -26640,7 +26660,7 @@
             }
         },
         "metadata": {
-            "comment": "HappyWan all-in-one video generation (text, first/last frame, multimodal reference, edit, extend). Billed duration is usage.duration, which adds input video seconds for the edit and extend modes. Singapore list price per output second, USD, matching this prefix's default host. The base rate is the 1080P default tier. The default duration is smart (-1), so litellm requires an explicit duration. Served only on workspace-specific {WorkspaceId}.{region}.maas.aliyuncs.com hosts, not the public DashScope domain. The reference_video media type is rejected since input video seconds cannot be billed at create time."
+            "comment": "HappyWan all-in-one video generation (text, first/last frame, multimodal reference, edit, extend). Billed duration is usage.duration, which adds input video seconds for the edit and extend modes. Singapore list price per output second, USD, matching this prefix's default host. The base rate is the 1080P default tier. The default duration is smart (-1), so litellm requires an explicit duration. Served only on workspace-specific {WorkspaceId}.{region}.maas.aliyuncs.com hosts, not the public DashScope domain. Input video seconds are billed at the input_cost_per_second tier rates when the completed task reports usage.input_video_duration, so reference_video is supported."
         }
     },
     "qwencloud/happywan-prime": {
@@ -26648,6 +26668,12 @@
         "mode": "video_generation",
         "source": "https://www.alibabacloud.com/help/en/model-studio/happywan-prime",
         "output_cost_per_second": 0.28,
+        "input_cost_per_second": 0.168,
+        "input_cost_per_second_480p": 0.0408,
+        "input_cost_per_second_720p": 0.084,
+        "input_cost_per_second_1080p": 0.168,
+        "input_cost_per_second_4k": 0.31,
+        "input_cost_per_second_4k_hdr": 0.31,
         "output_cost_per_second_480p": 0.068,
         "output_cost_per_second_720p": 0.14,
         "output_cost_per_second_1080p": 0.28,
@@ -26715,7 +26741,7 @@
             }
         },
         "metadata": {
-            "comment": "HappyWan Prime fast all-in-one video generation (text, first/last frame, multimodal reference, edit, extend). Billed duration is usage.duration, which adds input video seconds for the edit and extend modes. Singapore list price per output second, USD, matching this prefix's default host. The base rate is the 1080P default tier. The default duration is smart (-1), so litellm requires an explicit duration. Served only on workspace-specific {WorkspaceId}.{region}.maas.aliyuncs.com hosts, not the public DashScope domain. Input video is billed at 0.6x the output rate and is not modeled. The reference_video media type is rejected since input video seconds cannot be billed at create time."
+            "comment": "HappyWan Prime fast all-in-one video generation (text, first/last frame, multimodal reference, edit, extend). Billed duration is usage.duration, which adds input video seconds for the edit and extend modes. Singapore list price per output second, USD, matching this prefix's default host. The base rate is the 1080P default tier. The default duration is smart (-1), so litellm requires an explicit duration. Served only on workspace-specific {WorkspaceId}.{region}.maas.aliyuncs.com hosts, not the public DashScope domain. Input video is priced at 0.6x the output rate except 4K HDR input, which matches the 4K SDR input rate. Input video seconds are billed at the input_cost_per_second tier rates when the completed task reports usage.input_video_duration, so reference_video is supported."
         }
     },
     "qwencloud/happywan-prime-us": {
@@ -26723,6 +26749,12 @@
         "mode": "video_generation",
         "source": "https://www.alibabacloud.com/help/en/model-studio/happywan-prime-us",
         "output_cost_per_second": 0.28,
+        "input_cost_per_second": 0.168,
+        "input_cost_per_second_480p": 0.0408,
+        "input_cost_per_second_720p": 0.084,
+        "input_cost_per_second_1080p": 0.168,
+        "input_cost_per_second_4k": 0.31,
+        "input_cost_per_second_4k_hdr": 0.31,
         "output_cost_per_second_480p": 0.068,
         "output_cost_per_second_720p": 0.14,
         "output_cost_per_second_1080p": 0.28,
@@ -26790,7 +26822,7 @@
             }
         },
         "metadata": {
-            "comment": "HappyWan Prime fast all-in-one video generation (text, first/last frame, multimodal reference, edit, extend). Billed duration is usage.duration, which adds input video seconds for the edit and extend modes. United States (Virginia) list price per output second, USD, matching this prefix's default host. The base rate is the 1080P default tier. The default duration is smart (-1), so litellm requires an explicit duration. Served only on workspace-specific {WorkspaceId}.{region}.maas.aliyuncs.com hosts, not the public DashScope domain. Input video is billed at 0.6x the output rate and is not modeled. The reference_video media type is rejected since input video seconds cannot be billed at create time."
+            "comment": "HappyWan Prime fast all-in-one video generation (text, first/last frame, multimodal reference, edit, extend). Billed duration is usage.duration, which adds input video seconds for the edit and extend modes. United States (Virginia) list price per output second, USD, matching this prefix's default host. The base rate is the 1080P default tier. The default duration is smart (-1), so litellm requires an explicit duration. Served only on workspace-specific {WorkspaceId}.{region}.maas.aliyuncs.com hosts, not the public DashScope domain. Input video is priced at 0.6x the output rate except 4K HDR input, which matches the 4K SDR input rate. Input video seconds are billed at the input_cost_per_second tier rates when the completed task reports usage.input_video_duration, so reference_video is supported."
         }
     },
     "qwencloud/wan2.7-t2v": {
@@ -28836,6 +28868,10 @@
         "mode": "video_generation",
         "source": "https://www.alibabacloud.com/help/en/model-studio/happywan",
         "output_cost_per_second": 0.165026,
+        "input_cost_per_second": 0.165026,
+        "input_cost_per_second_480p": 0.041256,
+        "input_cost_per_second_720p": 0.082513,
+        "input_cost_per_second_1080p": 0.165026,
         "output_cost_per_second_480p": 0.041256,
         "output_cost_per_second_720p": 0.082513,
         "output_cost_per_second_1080p": 0.165026,
@@ -28891,7 +28927,7 @@
             }
         },
         "metadata": {
-            "comment": "HappyWan all-in-one video generation (text, first/last frame, multimodal reference, edit, extend). Billed duration is usage.duration, which adds input video seconds for the edit and extend modes. China (Beijing) list price per output second, USD, matching this prefix's default host. The base rate is the 1080P default tier. The default duration is smart (-1), so litellm requires an explicit duration. Served only on workspace-specific {WorkspaceId}.{region}.maas.aliyuncs.com hosts, not the public DashScope domain. The reference_video media type is rejected since input video seconds cannot be billed at create time."
+            "comment": "HappyWan all-in-one video generation (text, first/last frame, multimodal reference, edit, extend). Billed duration is usage.duration, which adds input video seconds for the edit and extend modes. China (Beijing) list price per output second, USD, matching this prefix's default host. The base rate is the 1080P default tier. The default duration is smart (-1), so litellm requires an explicit duration. Served only on workspace-specific {WorkspaceId}.{region}.maas.aliyuncs.com hosts, not the public DashScope domain. Input video seconds are billed at the input_cost_per_second tier rates when the completed task reports usage.input_video_duration, so reference_video is supported."
         }
     },
     "qwen_ai_platform/happywan-prime": {
@@ -28899,6 +28935,12 @@
         "mode": "video_generation",
         "source": "https://www.alibabacloud.com/help/en/model-studio/happywan-prime",
         "output_cost_per_second": 0.247538,
+        "input_cost_per_second": 0.148523,
+        "input_cost_per_second_480p": 0.037131,
+        "input_cost_per_second_720p": 0.074261,
+        "input_cost_per_second_1080p": 0.148523,
+        "input_cost_per_second_4k": 0.272292,
+        "input_cost_per_second_4k_hdr": 0.272292,
         "output_cost_per_second_480p": 0.061885,
         "output_cost_per_second_720p": 0.123769,
         "output_cost_per_second_1080p": 0.247538,
@@ -28966,7 +29008,7 @@
             }
         },
         "metadata": {
-            "comment": "HappyWan Prime fast all-in-one video generation (text, first/last frame, multimodal reference, edit, extend). Billed duration is usage.duration, which adds input video seconds for the edit and extend modes. China (Beijing) list price per output second, USD, matching this prefix's default host. The base rate is the 1080P default tier. The default duration is smart (-1), so litellm requires an explicit duration. Served only on workspace-specific {WorkspaceId}.{region}.maas.aliyuncs.com hosts, not the public DashScope domain. Input video is billed at 0.6x the output rate and is not modeled. The reference_video media type is rejected since input video seconds cannot be billed at create time."
+            "comment": "HappyWan Prime fast all-in-one video generation (text, first/last frame, multimodal reference, edit, extend). Billed duration is usage.duration, which adds input video seconds for the edit and extend modes. China (Beijing) list price per output second, USD, matching this prefix's default host. The base rate is the 1080P default tier. The default duration is smart (-1), so litellm requires an explicit duration. Served only on workspace-specific {WorkspaceId}.{region}.maas.aliyuncs.com hosts, not the public DashScope domain. Input video is priced at 0.6x the output rate except 4K HDR input, which matches the 4K SDR input rate. Input video seconds are billed at the input_cost_per_second tier rates when the completed task reports usage.input_video_duration, so reference_video is supported."
         }
     },
     "qwen_ai_platform/happywan-prime-us": {
@@ -28974,6 +29016,12 @@
         "mode": "video_generation",
         "source": "https://www.alibabacloud.com/help/en/model-studio/happywan-prime-us",
         "output_cost_per_second": 0.28,
+        "input_cost_per_second": 0.168,
+        "input_cost_per_second_480p": 0.0408,
+        "input_cost_per_second_720p": 0.084,
+        "input_cost_per_second_1080p": 0.168,
+        "input_cost_per_second_4k": 0.31,
+        "input_cost_per_second_4k_hdr": 0.31,
         "output_cost_per_second_480p": 0.068,
         "output_cost_per_second_720p": 0.14,
         "output_cost_per_second_1080p": 0.28,
@@ -29041,7 +29089,7 @@
             }
         },
         "metadata": {
-            "comment": "HappyWan Prime fast all-in-one video generation (text, first/last frame, multimodal reference, edit, extend). Billed duration is usage.duration, which adds input video seconds for the edit and extend modes. United States (Virginia) list price per output second, USD, matching this prefix's default host. The base rate is the 1080P default tier. The default duration is smart (-1), so litellm requires an explicit duration. Served only on workspace-specific {WorkspaceId}.{region}.maas.aliyuncs.com hosts, not the public DashScope domain. Input video is billed at 0.6x the output rate and is not modeled. The reference_video media type is rejected since input video seconds cannot be billed at create time."
+            "comment": "HappyWan Prime fast all-in-one video generation (text, first/last frame, multimodal reference, edit, extend). Billed duration is usage.duration, which adds input video seconds for the edit and extend modes. United States (Virginia) list price per output second, USD, matching this prefix's default host. The base rate is the 1080P default tier. The default duration is smart (-1), so litellm requires an explicit duration. Served only on workspace-specific {WorkspaceId}.{region}.maas.aliyuncs.com hosts, not the public DashScope domain. Input video is priced at 0.6x the output rate except 4K HDR input, which matches the 4K SDR input rate. Input video seconds are billed at the input_cost_per_second tier rates when the completed task reports usage.input_video_duration, so reference_video is supported."
         }
     },
     "qwen_ai_platform/wan2.7-t2v": {

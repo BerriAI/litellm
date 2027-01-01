@@ -27,7 +27,7 @@ pub enum TokenKind {
     Video,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum InputUnit {
     Token(TokenKind),
     Character,
@@ -35,7 +35,7 @@ pub enum InputUnit {
     Pixel,
     Query { over_results: Option<NonZeroU64> },
     Request,
-    Second,
+    Second(Option<Resolution>),
     TextMessage,
     AudioSecond,
     VideoSecond { over_seconds: Option<NonZeroU64> },

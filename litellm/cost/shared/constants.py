@@ -27,6 +27,16 @@ VIDEO_CALL_TYPES: Final = frozenset(
 )
 
 
+VIDEO_STATUS_COST_CALL_TYPES: Final = frozenset(
+    {
+        CallTypes.video_retrieve.value,
+        CallTypes.avideo_retrieve.value,
+        "video_status",
+        "avideo_status",
+    }
+)
+
+
 IMAGE_CALL_TYPES: Final = frozenset(
     {
         CallTypes.image_generation.value,

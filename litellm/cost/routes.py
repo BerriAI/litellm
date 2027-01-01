@@ -13,6 +13,7 @@ from litellm.cost.shared.constants import (
     SPEECH_CALL_TYPES,
     TRANSCRIPTION_CALL_TYPES,
     VIDEO_CALL_TYPES,
+    VIDEO_STATUS_COST_CALL_TYPES,
 )
 
 
@@ -57,6 +58,11 @@ class VideoRoute:
 
 
 @dataclass(frozen=True, slots=True)
+class VideoStatusRoute:
+    """A video status poll: its first completed answer carries the input video seconds deferred from creation."""
+
+
+@dataclass(frozen=True, slots=True)
 class RealtimeRoute:
     pass
 
@@ -75,6 +81,7 @@ CostRoute: TypeAlias = (
     | TranscriptionRoute
     | ImageRoute
     | VideoRoute
+    | VideoStatusRoute
     | RealtimeRoute
     | TokenRoute
 )
@@ -87,6 +94,7 @@ _SPEECH: Final = SpeechRoute()
 _TRANSCRIPTION: Final = TranscriptionRoute()
 _IMAGE: Final = ImageRoute()
 _VIDEO: Final = VideoRoute()
+_VIDEO_STATUS: Final = VideoStatusRoute()
 _REALTIME: Final = RealtimeRoute()
 _TOKEN: Final = TokenRoute()
 
@@ -108,6 +116,8 @@ def cost_route(call_type: str) -> CostRoute:
         return _IMAGE
     if call_type in VIDEO_CALL_TYPES:
         return _VIDEO
+    if call_type in VIDEO_STATUS_COST_CALL_TYPES:
+        return _VIDEO_STATUS
     if call_type == AREALTIME_CALL_TYPE:
         return _REALTIME
     return _TOKEN

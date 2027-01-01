@@ -4,7 +4,7 @@ delete or remix endpoint, so those raise.
 """
 
 import json
-from collections.abc import Mapping
+from collections.abc import Iterator, Mapping
 from datetime import datetime
 from math import log
 from types import MappingProxyType
@@ -172,7 +172,8 @@ _CALLER_PARAMETERS_FIELD: Final = "dashscope_parameters"
 
 _NOT_CALLER_PARAMETERS: Final = frozenset({*_INPUT_KEYS, *_REQUEST_METADATA, "input_reference", "parameters"})
 
-# DashScope bills a reference video's own seconds on top of the output (usage.duration = input + output).
+# DashScope bills a reference video's own seconds on top of the output (usage.duration = input + output) and reports
+# them as usage.input_video_duration, which litellm bills on the first completed status poll.
 _INPUT_VIDEO_MEDIA_TYPE: Final = "reference_video"
 
 _TIER_COST_FIELDS: Final = MappingProxyType(
@@ -377,6 +378,12 @@ def _available_frames(
     )
 
 
+def _available_sizes(available: Mapping[str, Mapping[str, str]]) -> Iterator[tuple[str, str, str]]:
+    for tier, tier_frames in available.items():
+        for ratio_name, pixels in tier_frames.items():
+            yield ratio_name, tier.upper(), pixels
+
+
 def _frames_size_fields(
     size: str,
     frames: Mapping[str, Mapping[str, str]],
@@ -393,9 +400,8 @@ def _frames_size_fields(
         return None
     exact: Final = next(
         (
-            (ratio_name, tier.upper())
-            for tier, tier_frames in available.items()
-            for ratio_name, pixels in tier_frames.items()
+            (ratio_name, tier)
+            for ratio_name, tier, pixels in _available_sizes(available)
             if _size_dimensions(pixels) == dimensions
         ),
         None,
@@ -424,6 +430,17 @@ def _ratio_problem(ratio: object, tier: str, frames: Mapping[str, Mapping[str, s
             return None
     options: Final = ", ".join((_ADAPTIVE_RATIO, *tier_frames))
     return f"ratio {ratio!r} is not accepted at resolution {tier_key.upper()}, use one of {options}"
+
+
+def _extend_ratio_problem(task_type: object, ratio: object, ratio_dropped: bool) -> str | None:
+    if task_type != "extend" or ratio_dropped or not isinstance(ratio, str):
+        return None
+    if ratio.strip() == _ADAPTIVE_RATIO:
+        return None
+    return (
+        "reference_task_type 'extend' requires ratio 'adaptive'; pass parameters ratio='adaptive' with an explicit "
+        "resolution instead of size"
+    )
 
 
 def _size_fields(size: object, model: str, drop_params: bool) -> Mapping[str, object]:
@@ -505,42 +522,42 @@ def _caller_parameters(parameters: Mapping[str, object], extra_body: object) -> 
     )
 
 
-class _MediaEntry(BaseModel, frozen=True):
-    type: str | None = None
-
-
 class _MediaItem(BaseModel, frozen=True):
     type: StrictStr
     url: StrictStr
 
 
-_MEDIA_ADAPTER: Final = TypeAdapter(tuple[_MediaEntry, ...])
 _MEDIA_ITEMS_ADAPTER: Final = TypeAdapter(tuple[_MediaItem, ...])
 
 
-def _has_input_video(media: object) -> bool:
+def _is_oss_url(value: object) -> bool:
+    return isinstance(value, str) and value.startswith("oss://")
+
+
+def _media_entries(media: object) -> tuple[_MediaItem, ...]:
     try:
-        entries: Final = _MEDIA_ADAPTER.validate_python(media)
+        return _MEDIA_ITEMS_ADAPTER.validate_python(media)
     except ValidationError:
-        return False
-    return any(entry.type == _INPUT_VIDEO_MEDIA_TYPE for entry in entries)
+        return ()
+
+
+def _uses_oss_resource(request_input: Mapping[str, object]) -> bool:
+    if any(_is_oss_url(entry.url) for entry in _media_entries(request_input.get("media"))):
+        return True
+    return any(_is_oss_url(request_input.get(key)) for key in _LEGACY_INPUT_KEYS)
 
 
 def _media_problem(media: object, task_type: str | None, limits: Mapping[str, int]) -> str | None:
     if task_type == "edit":
         return (
-            "reference_task_type 'edit' edits an input video with smart duration, which is not supported through "
-            "litellm: DashScope bills the input video's seconds on top of the output, and neither is known at create "
-            "time"
+            "reference_task_type 'edit' is not supported through litellm: it takes smart duration (duration=-1) and "
+            "an adaptive ratio, and smart duration cannot be billed when the task is created"
         )
     if media is None:
         if task_type in ("reference", "extend"):
             return f"reference_task_type {task_type!r} needs reference media in the media array"
         return None
-    try:
-        entries: Final = _MEDIA_ITEMS_ADAPTER.validate_python(media)
-    except ValidationError:
-        return "media must be a non-empty array of objects with a string 'type' and a string 'url'"
+    entries: Final = _media_entries(media)
     if not entries:
         return "media must be a non-empty array of objects with a string 'type' and a string 'url'"
     unsupported: Final = next((entry.type for entry in entries if entry.type not in limits), None)
@@ -548,16 +565,17 @@ def _media_problem(media: object, task_type: str | None, limits: Mapping[str, in
         return f"media type {unsupported!r} is not supported, use one of: {', '.join(limits)}"
     over_limit: Final = next(
         (
-            (medium, count, limits[medium])
+            (medium, limits[medium])
             for medium in limits
-            if (count := sum(1 for entry in entries if entry.type == medium)) > limits[medium]
+            if sum(1 for entry in entries if entry.type == medium) > limits[medium]
         ),
         None,
     )
     if over_limit is not None:
-        medium, count, limit = over_limit
+        medium, limit = over_limit
+        occurrences: Final = sum(1 for entry in entries if entry.type == medium)
         noun: Final = "entry" if limit == 1 else "entries"
-        return f"media array accepts at most {limit} {noun} of type {medium}, got {count}"
+        return f"media array accepts at most {limit} {noun} of type {medium}, got {occurrences}"
     types: Final = frozenset(entry.type for entry in entries)
     if types & _FRAME_MEDIA_TYPES and types & _REFERENCE_MEDIA_TYPES:
         return "first_frame and last_frame cannot be combined with reference_image, reference_video or reference_audio"
@@ -621,16 +639,15 @@ def _media_reference_type(model: str) -> str | None:
     return value if isinstance(value, str) and value in _MEDIA_REFERENCE_TYPES else None
 
 
+def _plain_int(value: object) -> int | None:
+    return value if isinstance(value, int) and not isinstance(value, bool) else None
+
+
 def _duration_range(model: str) -> tuple[int, int] | None:
     specific: Final = _provider_specific(model)
-    minimum: Final = specific.get(_MIN_DURATION_FIELD)
-    maximum: Final = specific.get(_MAX_DURATION_FIELD)
-    if (
-        isinstance(minimum, int)
-        and not isinstance(minimum, bool)
-        and isinstance(maximum, int)
-        and not isinstance(maximum, bool)
-    ):
+    minimum: Final = _plain_int(specific.get(_MIN_DURATION_FIELD))
+    maximum: Final = _plain_int(specific.get(_MAX_DURATION_FIELD))
+    if minimum is not None and maximum is not None:
         return min(minimum, maximum), max(minimum, maximum)
     return None
 
@@ -677,6 +694,7 @@ def _resolution_label(
 def _video_usage(usage: _TaskUsage | None, requested: Mapping[str, object]) -> Mapping[str, object]:
     """
     ``usage.duration`` is DashScope's billed duration, including input video seconds, so it beats the request.
+    ``usage.input_video_duration`` is carried separately because those seconds are billed once the task completes.
     """
     billed_duration: Final = usage.duration if usage is not None else None
     requested_duration: Final = requested.get("duration")
@@ -689,11 +707,21 @@ def _video_usage(usage: _TaskUsage | None, requested: Mapping[str, object]) -> M
         and requested_duration > 0
         else None
     )
+    input_duration: Final = usage.input_video_duration if usage is not None else None
+    input_video_duration_seconds: Final = (
+        float(input_duration)
+        if isinstance(input_duration, (int, float)) and not isinstance(input_duration, bool) and input_duration > 0
+        else None
+    )
     resolution: Final = _resolution_label(usage, requested.get("resolution"), requested.get("dynamic_range"))
     return MappingProxyType(
         {
             key: value
-            for key, value in (("duration_seconds", duration_seconds), ("video_resolution", resolution))
+            for key, value in (
+                ("duration_seconds", duration_seconds),
+                ("input_video_duration_seconds", input_video_duration_seconds),
+                ("video_resolution", resolution),
+            )
             if value is not None
         }
     )
@@ -957,16 +985,8 @@ class DashScopeVideoConfig(BaseVideoConfig):
                 **(_object_fields(video_create_optional_request_params.get(_CALLER_PARAMETERS_FIELD)) or _EMPTY_PARAMS),
             }
         )
-        if _has_input_video(request_input.get("media")):
-            raise UnsupportedParamsError(
-                message=(
-                    "Video input (a reference_video media entry) is not supported through litellm: DashScope bills "
-                    "the input video's seconds on top of the output, and the video is billed when the task is "
-                    "created, before that length is known."
-                ),
-                model=model,
-                llm_provider="dashscope",
-            )
+        if _uses_oss_resource(request_input):
+            headers["X-DashScope-OssResourceResolve"] = "enable"  # rebind-ok: request headers are mutable
         drop_params: Final = _drops_params(litellm_params)
         malformed: Final = _malformed_parameters(requested_parameters)
         if malformed and not drop_params:
@@ -1026,6 +1046,9 @@ class DashScopeVideoConfig(BaseVideoConfig):
         )
         if media_problem is not None:
             raise _invalid_request(model, media_problem)
+        extend_ratio_problem: Final = _extend_ratio_problem(task_type, ratio, ratio_dropped)
+        if extend_ratio_problem is not None:
+            raise _invalid_request(model, extend_ratio_problem)
         dropped_fields: Final = dropped | (frozenset({"ratio"}) if ratio_dropped else frozenset[str]())
         parameters: Final[dict[str, object]] = {  # mutable-ok: request body dict, JSON-serialized by the handler
             key: value for key, value in requested_parameters.items() if key not in dropped_fields

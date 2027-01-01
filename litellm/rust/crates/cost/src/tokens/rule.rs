@@ -195,7 +195,7 @@ fn bills_seconds(row: &impl LoweredRow) -> bool {
     };
     let per_second = [
         Meter::WallClockSecond,
-        Meter::Input(InputUnit::Second),
+        Meter::Input(InputUnit::Second(None)),
         Meter::Output(OutputUnit::Second(None)),
     ];
     !positive(Meter::TEXT_INPUT)

@@ -8,7 +8,7 @@ import pytest
 import litellm
 from litellm.cost.video.calculator import default_video_cost_calculator
 from litellm.cost.shared.audio import cost_per_second
-from litellm.cost.video.pricing import video_clip_cost, video_generation_cost
+from litellm.cost.video.pricing import video_clip_cost, video_generation_cost, video_input_cost_per_second
 from litellm.types.utils import ModelInfo
 from litellm.types.videos.main import VideoObject
 
@@ -149,3 +149,32 @@ def test_shipped_per_second_models_bill_a_non_zero_cost(model, provider):
     prompt_cost, completion_cost = cost_per_second(model=model, custom_llm_provider=provider, duration=60.0)
 
     assert prompt_cost + completion_cost > 0.0
+
+
+@pytest.mark.parametrize(
+    ("resolution", "expected"),
+    [
+        ("720p", 0.082513),
+        ("720P", 0.082513),
+        ("4k_hdr", 0.272292),
+        ("1080p", 0.165026),
+        ("2k", 0.165026),
+        ("720p; drop", 0.165026),
+        (None, 0.165026),
+        ("", 0.165026),
+    ],
+)
+def test_video_input_rate_prefers_the_tier_then_falls_back_to_the_base_rate(
+    resolution: str | None, expected: float
+) -> None:
+    info: Final[ModelInfo] = {
+        "input_cost_per_second": 0.165026,
+        "input_cost_per_second_720p": 0.082513,
+        "input_cost_per_second_4k_hdr": 0.272292,
+    }
+
+    assert video_input_cost_per_second(info, resolution) == pytest.approx(expected)
+
+
+def test_video_input_rate_never_falls_back_to_the_output_rate() -> None:
+    assert video_input_cost_per_second({"output_cost_per_second": 0.4}, "720p") is None

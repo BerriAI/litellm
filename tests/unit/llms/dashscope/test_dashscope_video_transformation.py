@@ -31,6 +31,7 @@ from litellm.proxy.auth.auth_checks import _can_object_call_model
 from litellm.proxy.auth.auth_utils import _resolve_model_id_with_router
 from litellm.router import Router
 from litellm.types.router import GenericLiteLLMParams
+from litellm.types.utils import CallTypes
 from litellm.types.videos.utils import (
     decode_video_id_with_provider,
     encode_video_id_with_provider,
@@ -131,16 +132,15 @@ class TestDashScopeVideoCreateRequest:
         assert data["input"]["negative_prompt"] == "blurry"
         assert data["parameters"] == {"seed": 7}
 
-    def test_input_video_is_rejected_because_its_seconds_cannot_be_billed(self):
-        """DashScope bills a reference video's own seconds on top of the output, and
-        that length is unknown when the create call is billed, so an edit or extend
-        would record a fraction of what DashScope charges."""
+    def test_reference_video_is_accepted_as_a_media_entry(self):
+        """Input video seconds are billed from the completed task's usage, so a
+        reference_video entry is sent through like any other media."""
         media = [{"type": "reference_video", "url": "https://x/v.mp4"}]
 
-        with pytest.raises(UnsupportedParamsError, match="reference_video") as raised:
-            _create({"media": media, "duration": 5})
+        data, _, _ = _create({"media": media, "duration": 5}, model="happywan")
 
-        assert raised.value.status_code == 400
+        assert data["input"]["media"] == media
+        assert data["parameters"] == {"duration": 5}
 
     @pytest.mark.parametrize("model", ["wan2.7-t2v", "happyhorse-1.0-t2v"])
     def test_a_tier_the_model_is_not_offered_at_raises_unless_dropped(self, model):
@@ -325,6 +325,15 @@ def _video_cost(video_obj, model: str, provider: str = "dashscope") -> float:
         duration_seconds=video_obj.usage["duration_seconds"],
         model_info=info,
         video_resolution=video_obj.usage["video_resolution"],
+    )
+
+
+def _video_status_cost(video_obj, model: str, provider: str = "dashscope") -> float:
+    return litellm.completion_cost(
+        completion_response=video_obj,
+        model=model,
+        custom_llm_provider=provider,
+        call_type=CallTypes.video_retrieve.value,
     )
 
 
@@ -851,29 +860,103 @@ class TestDashScopeHappyWanMedia:
             assert data["input"]["media"] == media
 
     @pytest.mark.parametrize("model", _HAPPYWAN_MODELS)
-    @pytest.mark.parametrize("task_type", [None, "auto", "reference", "edit", "extend"])
+    @pytest.mark.parametrize("task_type", [None, "auto", "reference", "extend"])
     @pytest.mark.parametrize("drop_params", [False, True])
-    def test_reference_video_is_rejected_regardless_of_task_type_or_drop_params(self, model, task_type, drop_params):
-        params: dict = {
-            "duration": 5,
-            "media": [{"type": "reference_video", "url": "https://x/v.mp4"}],
-        }
+    def test_reference_video_is_accepted_for_the_task_types_that_take_it(self, model, task_type, drop_params):
+        media = [{"type": "reference_video", "url": "https://x/v.mp4"}]
+        params: dict = {"duration": 5, "media": media}
         if task_type is not None:
             params["reference_task_type"] = task_type
 
-        with pytest.raises(UnsupportedParamsError, match="Video input") as raised:
-            _create(params, model=model, drop_params=drop_params)
+        data, _, _ = _create(params, model=model, drop_params=drop_params)
+
+        assert data["input"]["media"] == media
+        if task_type is not None:
+            assert data["parameters"]["reference_task_type"] == task_type
+
+    @pytest.mark.parametrize("model", _HAPPYWAN_MODELS)
+    def test_extend_rejects_a_fixed_ratio(self, model):
+        media = [{"type": "reference_video", "url": "https://x/v.mp4"}]
+
+        with pytest.raises(UnsupportedParamsError, match="requires ratio 'adaptive'") as raised:
+            _create({"duration": 5, "ratio": "16:9", "media": media, "reference_task_type": "extend"}, model=model)
 
         assert raised.value.status_code == 400
 
     @pytest.mark.parametrize("model", _HAPPYWAN_MODELS)
-    def test_reference_video_mixed_with_other_media_is_still_rejected(self, model):
+    def test_extend_accepts_an_adaptive_ratio_with_an_explicit_resolution(self, model):
+        media = [{"type": "reference_video", "url": "https://x/v.mp4"}]
+
+        data, _, _ = _create(
+            {
+                "duration": 5,
+                "ratio": "adaptive",
+                "resolution": "720P",
+                "media": media,
+                "reference_task_type": "extend",
+            },
+            model=model,
+        )
+
+        assert data["input"]["media"] == media
+        assert data["parameters"]["ratio"] == "adaptive"
+        assert data["parameters"]["resolution"] == "720P"
+        assert data["parameters"]["reference_task_type"] == "extend"
+
+    @pytest.mark.parametrize("model", _HAPPYWAN_MODELS)
+    @pytest.mark.parametrize("task_type", ["auto", "reference"])
+    def test_reference_video_can_be_combined_with_other_reference_media(self, model, task_type):
         media = [
             {"type": "reference_video", "url": "https://x/v.mp4"},
             *_media_entries("reference_image", 1),
+            *_media_entries("reference_audio", 1),
         ]
-        with pytest.raises(UnsupportedParamsError, match="Video input"):
+
+        data, _, _ = _create({"duration": 5, "media": media, "reference_task_type": task_type}, model=model)
+
+        assert data["input"]["media"] == media
+        assert data["parameters"]["reference_task_type"] == task_type
+
+    @pytest.mark.parametrize("model", _HAPPYWAN_MODELS)
+    def test_reference_video_cannot_be_combined_with_frames(self, model):
+        media = [
+            *_media_entries("first_frame", 1),
+            {"type": "reference_video", "url": "https://x/v.mp4"},
+        ]
+
+        with pytest.raises(UnsupportedParamsError, match="cannot be combined") as raised:
             _create({"duration": 5, "media": media, "reference_task_type": "auto"}, model=model)
+
+        assert raised.value.status_code == 400
+
+    @pytest.mark.parametrize("model", _HAPPYWAN_MODELS)
+    @pytest.mark.parametrize(
+        "params,resolves_oss",
+        [
+            ({"media": [{"type": "reference_video", "url": "oss://bucket/ref.mp4"}]}, True),
+            ({"media": [{"type": "reference_image", "url": "oss://bucket/ref.png"}]}, True),
+            ({"input_reference": "oss://bucket/first.png"}, True),
+            ({"img_url": "oss://bucket/first.png"}, True),
+            ({"media": [{"type": "reference_video", "url": "https://x/v.mp4"}]}, False),
+        ],
+    )
+    def test_oss_media_asks_dashscope_to_resolve_oss_resources(self, model, params, resolves_oss):
+        """DashScope refuses an oss:// URL unless the request opts into OSS resource resolution."""
+        headers: dict[str, str] = {}
+
+        DashScopeVideoConfig().transform_video_create_request(
+            model=model,
+            prompt="a cat on a roof",
+            api_base=API_BASE,
+            video_create_optional_request_params={"duration": 5, **params},
+            litellm_params=GenericLiteLLMParams(),
+            headers=headers,
+        )
+
+        if resolves_oss:
+            assert headers["X-DashScope-OssResourceResolve"] == "enable"
+        else:
+            assert "X-DashScope-OssResourceResolve" not in headers
 
     @pytest.mark.parametrize("model", _HAPPYWAN_MODELS)
     def test_input_reference_becomes_a_first_frame_for_every_happywan_model(self, model):
@@ -1465,8 +1548,8 @@ class TestDashScopeVideoStatus:
         assert video_obj.usage == {"duration_seconds": 5.0, "video_resolution": "720p"}
 
     def test_billed_duration_includes_input_video_seconds(self):
-        """For edit and extend, DashScope bills usage.duration (output plus
-        input video seconds), which is larger than the output alone."""
+        """For reference tasks, DashScope bills usage.duration (output plus input
+        video seconds); the input part is reported separately so the poll can bill it."""
         payload = {
             "output": {"task_id": "t1", "task_status": "SUCCEEDED", "video_url": "https://x/v.mp4"},
             "usage": {"duration": 12.0, "input_video_duration": 7.0, "output_video_duration": 5.0, "SR": 1080},
@@ -1475,7 +1558,11 @@ class TestDashScopeVideoStatus:
             raw_response=_mock_response(payload), logging_obj=None, custom_llm_provider="dashscope"
         )
 
-        assert video_obj.usage == {"duration_seconds": 12.0, "video_resolution": "1080p"}
+        assert video_obj.usage == {
+            "duration_seconds": 12.0,
+            "input_video_duration_seconds": 7.0,
+            "video_resolution": "1080p",
+        }
 
     def test_size_is_rebuilt_from_shortest_side_and_ratio(self):
         """DashScope splits geometry across SR and ratio; OpenAI's size field is
@@ -2068,10 +2155,14 @@ class TestDashScopeHappyWanBilling:
             ("1080p", "output_cost_per_second_1080p"),
         ):
             assert info.get(cost_field, 0) > 0, (provider, model, tier)
+            assert info.get(cost_field.replace("output_", "input_"), 0) > 0, (provider, model, tier)
+        assert info["input_cost_per_second"] == info["input_cost_per_second_1080p"]
         has_4k = info.get("output_cost_per_second_4k") is not None
         has_4k_hdr = info.get("output_cost_per_second_4k_hdr") is not None
         assert has_4k == ("4k" in entry["dashscope_video_frames"])
         assert has_4k_hdr == has_4k
+        assert (info.get("input_cost_per_second_4k") is not None) == has_4k
+        assert (info.get("input_cost_per_second_4k_hdr") is not None) == has_4k
 
     @pytest.mark.parametrize("provider", _HAPPYWAN_PROVIDERS)
     @pytest.mark.parametrize("model,size,expected_tier", _HAPPYWAN_BILLING_SIZE_CASES)
@@ -2145,15 +2236,44 @@ class TestDashScopeHappyWanBilling:
 
     @pytest.mark.parametrize("provider", _HAPPYWAN_PROVIDERS)
     @pytest.mark.parametrize("model", _HAPPYWAN_4K_MODELS)
-    def test_a_delivered_task_bills_input_video_seconds_on_top_of_output(self, provider, model):
+    def test_a_delivered_task_reports_and_bills_its_input_video_seconds(self, provider, model):
         video_obj = _delivered_video(
             {"duration": 12.0, "input_video_duration": 7.0, "output_video_duration": 5.0, "SR": 2160, "ratio": "16:9"}
         )
         info = get_model_info(model=model, custom_llm_provider=provider)
 
-        assert video_obj.usage == {"duration_seconds": 12.0, "video_resolution": "4k"}
+        assert video_obj.usage == {
+            "duration_seconds": 12.0,
+            "input_video_duration_seconds": 7.0,
+            "video_resolution": "4k",
+        }
         assert _video_cost(video_obj, model, provider) == pytest.approx(12.0 * info["output_cost_per_second_4k"])
-        assert _video_cost(video_obj, model, provider) > 5.0 * info["output_cost_per_second_4k"]
+        assert _video_status_cost(video_obj, model, provider) == pytest.approx(7.0 * info["input_cost_per_second_4k"])
+        assert info["input_cost_per_second_4k"] < info["output_cost_per_second_4k"]
+
+    @pytest.mark.parametrize("provider", _HAPPYWAN_PROVIDERS)
+    @pytest.mark.parametrize("model,tier,sr,dynamic_range", _HAPPYWAN_DELIVERED_TIER_CASES)
+    def test_a_completed_poll_bills_input_video_seconds_at_the_delivered_tier(
+        self, provider, model, tier, sr, dynamic_range
+    ):
+        usage = {"duration": 8.0, "input_video_duration": 3.0, "output_video_duration": 5.0, "SR": sr, "ratio": "16:9"}
+        if dynamic_range is not None:
+            usage["dynamic_range"] = dynamic_range
+        video_obj = _delivered_video(usage, model=model)
+        info = get_model_info(model=model, custom_llm_provider=provider)
+
+        assert _video_status_cost(video_obj, model, provider) == pytest.approx(
+            3.0 * info[f"input_cost_per_second_{tier}"]
+        )
+
+    @pytest.mark.parametrize("provider", _HAPPYWAN_PROVIDERS)
+    @pytest.mark.parametrize("model", _HAPPYWAN_MODELS)
+    def test_a_completed_poll_without_input_video_bills_nothing(self, provider, model):
+        """Output seconds are billed at create time, so the status poll only ever bills input video seconds."""
+        video_obj = _delivered_video({"duration": 5.0, "SR": 1080, "ratio": "16:9"}, model=model)
+
+        assert "input_video_duration_seconds" not in video_obj.usage
+        assert _video_status_cost(video_obj, model, provider) == 0.0
 
     @pytest.mark.parametrize("provider", _HAPPYWAN_PROVIDERS)
     def test_a_delivered_task_overrides_the_create_time_estimate(self, provider):
@@ -2466,26 +2586,35 @@ class TestDashScopeVideoEndToEndRequest:
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize("model", _HAPPYWAN_MODELS)
-    @pytest.mark.parametrize("task_type", [None, "auto", "reference", "edit", "extend"])
-    @pytest.mark.parametrize("drop_params", [False, True])
-    async def test_happywan_reference_video_never_reaches_dashscope(self, model, task_type, drop_params):
-        kwargs: dict = {
-            "model": f"dashscope/{model}",
-            "prompt": "p",
-            "seconds": "5",
-            "media": [{"type": "reference_video", "url": "https://x/v.mp4"}],
-            "drop_params": drop_params,
-        }
+    @pytest.mark.parametrize("task_type", [None, "auto", "reference", "extend"])
+    async def test_happywan_reference_video_reaches_dashscope(self, model, task_type):
+        media = [{"type": "reference_video", "url": "https://x/v.mp4"}]
+        kwargs: dict = {"model": f"dashscope/{model}", "prompt": "p", "seconds": "5", "media": media}
         if task_type is not None:
             kwargs["reference_task_type"] = task_type
 
-        sent, video, error = await self._capture(**kwargs)
+        captured = await self._wire_request(**kwargs)
 
-        assert sent == []
-        assert video is None
-        assert isinstance(error, UnsupportedParamsError)
-        assert error.status_code == 400
-        assert "Video input" in str(error)
+        assert captured["serialized"]["input"]["media"] == media
+        headers = {k.lower(): v for k, v in captured["headers"].items()}
+        assert "x-dashscope-ossresourceresolve" not in headers
+
+    @pytest.mark.asyncio
+    async def test_happywan_oss_reference_video_sets_the_oss_resolve_header(self):
+        """A temp-uploaded reference video is only readable by DashScope when the request asks for OSS resolution."""
+        media = [{"type": "reference_video", "url": "oss://bucket/ref.mp4"}]
+
+        captured = await self._wire_request(
+            model="dashscope/happywan-prime",
+            prompt="p",
+            seconds="5",
+            media=media,
+            reference_task_type="extend",
+        )
+
+        assert captured["serialized"]["input"]["media"] == media
+        headers = {k.lower(): v for k, v in captured["headers"].items()}
+        assert headers["x-dashscope-ossresourceresolve"] == "enable"
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize(

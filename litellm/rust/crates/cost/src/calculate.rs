@@ -79,7 +79,7 @@ fn prompt_charges(quote: &Quote<'_>, usage: &Usage) -> Vec<Vec<Charge>> {
             .collect(),
         tokens_unless(TokenKind::Audio, InputUnit::AudioSecond, !audio.is_zero()),
         tokens_unless(TokenKind::Image, InputUnit::Image, usage.images.input > 0),
-        tokens_unless(TokenKind::Video, video_second, !video.is_zero()),
+        tokens_unless(TokenKind::Video, video_second.clone(), !video.is_zero()),
         usage
             .tokens
             .cache_write
