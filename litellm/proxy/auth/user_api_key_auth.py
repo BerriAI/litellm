@@ -108,6 +108,7 @@ from litellm.proxy.auth.auth_checks import (  # noqa: F401  # legacy module expo
     resolve_default_end_user_budget,
     route_skips_budget_checks,
     stamp_matched_model_access_groups,
+    team_and_key_allow_model,
     team_member_max_budget_alert_check,  # pyright: ignore[reportUnusedImport]  # backwards-compatible package export
     team_model_aliases_for_auth_check,
     teamless_caller_auth,
@@ -3959,6 +3960,7 @@ async def _authorize_authenticated_request_checks(
         has_customer: Final = customer_identity is not None and not RustAuth.is_public_route(
             route, core.proxy_settings()
         )
+        await settle_watsonx_pass_through_pick(user_api_key_auth_obj, request_data, route, request, llm_router)
         if has_customer or RouteChecks.runs_inference_checks(route):
             key_metadata: Final = _KEY_METADATA_ADAPTER.validate_python(
                 getattr(user_api_key_auth_obj, "metadata", None) or {}
@@ -4569,29 +4571,30 @@ async def _lookup_end_user_and_apply_budget(
     return valid_token, end_user_object
 
 
-async def _first_key_allowed_model(
-    models: Sequence[str],
+async def settle_watsonx_pass_through_pick(
     valid_token: UserAPIKeyAuth,
-    llm_model_list: Sequence[object] | None,
+    request_data: Mapping[str, object],
+    route: str,
+    request: Request,
     llm_router: litellm.Router | None,
-    request: Request | None,
-    *,
-    team_aliases_grant_access: bool,
-) -> str | None:
-    for model in models:
-        try:
-            await can_key_call_model(
-                model=model,
-                llm_model_list=llm_model_list,
-                valid_token=valid_token,
-                llm_router=llm_router,
-                team_aliases_grant_access=team_aliases_grant_access,
-                request=request,
-            )
-        except ProxyException:
-            continue
-        return model
-    return None
+) -> None:
+    """When several flagged watsonx deployments match a `/watsonx` request equally, choose the first of them
+    the key and its team are both allowed and keep it on the request. It runs before every model check, so
+    the customer, key, team and budget checks and the handler all use that one deployment. When none is
+    allowed the first stays chosen and the checks refuse it.
+    """
+    others: Final = watsonx_pass_through_other_equal_model_groups(request_data, route, request, llm_router)
+    if not others:
+        return
+    first: Final = get_model_from_request_context(request_data, route, request, llm_router, team_id=valid_token.team_id)
+    if not isinstance(first, str):
+        return
+    team_object: Final = _team_obj_from_token(valid_token) if valid_token.team_id is not None else None
+    for group in (first, *others):
+        if await team_and_key_allow_model(group, team_object, valid_token, llm_router, request):
+            if group != first:
+                request.scope[WATSONX_PASS_THROUGH_KEY_ALLOWED_MODEL_GROUP] = group  # rebind-ok: request state
+            return
 
 
 async def enforce_key_and_fallback_model_access(
@@ -4622,27 +4625,14 @@ async def enforce_key_and_fallback_model_access(
         )
 
         if model is not None:
-            try:
-                await can_key_call_model(
-                    model=model,
-                    llm_model_list=llm_model_list,
-                    valid_token=valid_token,
-                    llm_router=llm_router,
-                    team_aliases_grant_access=team_aliases_grant_access,
-                    request=request,
-                )
-            except ProxyException:
-                allowed_group: Final = await _first_key_allowed_model(
-                    watsonx_pass_through_other_equal_model_groups(request_data, route, request, llm_router),
-                    valid_token,
-                    llm_model_list,
-                    llm_router,
-                    request,
-                    team_aliases_grant_access=team_aliases_grant_access,
-                )
-                if allowed_group is None or request is None:
-                    raise
-                request.scope[WATSONX_PASS_THROUGH_KEY_ALLOWED_MODEL_GROUP] = allowed_group  # rebind-ok: request state
+            await can_key_call_model(
+                model=model,
+                llm_model_list=llm_model_list,
+                valid_token=valid_token,
+                llm_router=llm_router,
+                team_aliases_grant_access=team_aliases_grant_access,
+                request=request,
+            )
 
         fallback_names: Final = tuple(
             name

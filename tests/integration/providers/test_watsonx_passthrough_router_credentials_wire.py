@@ -358,3 +358,28 @@ def test_watsonx_passthrough_serves_a_model_less_call_with_the_equal_deployment_
                 )
                 assert first.status_code == 200, first.text
                 assert first.json()["served_by"] == "first", first.text
+
+                team_second: Final = candidate.request(
+                    "GET",
+                    "/watsonx/ml/v4/deployments",
+                    key=scenario.key(
+                        team_id=scenario.team(models=["wx-second"]), allowed_passthrough_routes=["/watsonx"]
+                    ),
+                    params=params,
+                )
+                assert team_second.status_code == 200, team_second.text
+                assert team_second.json()["served_by"] == "second", team_second.text
+
+                _ = wire.drain()
+                no_common: Final = candidate.request(
+                    "GET",
+                    "/watsonx/ml/v4/deployments",
+                    key=scenario.key(
+                        team_id=scenario.team(models=["wx-first"]),
+                        models=["wx-second"],
+                        allowed_passthrough_routes=["/watsonx"],
+                    ),
+                    params=params,
+                )
+                assert no_common.status_code == 403, no_common.text
+                assert wire.drain() == (), "a key and team with no deployment in common reached the upstream"
