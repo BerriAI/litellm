@@ -6,6 +6,7 @@ import copy
 import hashlib
 import io
 import json
+import logging
 import re
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass
@@ -21,7 +22,7 @@ import litellm
 import litellm.litellm_core_utils
 import litellm.types
 import litellm.types.utils
-from litellm._logging import verbose_logger
+from litellm._logging import redact_string, verbose_logger
 from litellm.anthropic_beta_gated_fields import strip_beta_gated_request_body
 from litellm.anthropic_beta_headers_manager import (
     update_request_with_filtered_beta,
@@ -645,6 +646,23 @@ def _log_failed_guess(target: _RequestTarget, error: AnthropicError, failure: An
     )
 
 
+def _log_resend(target: _RequestTarget, rejection: AnthropicError | Timeout) -> None:
+    host: Final = urlparse(target.api_base).hostname
+    verbose_logger.info(
+        "%s at %s answered %s, so LiteLLM sends the request once more with a repair",
+        target.model,
+        host,
+        rejection.status_code,
+    )
+    if verbose_logger.isEnabledFor(logging.DEBUG):
+        verbose_logger.debug(
+            "%s at %s answered the request before the repair with: %.500s",
+            target.model,
+            host,
+            redact_string(str(rejection)),
+        )
+
+
 def _send_repairing_rejected_requests(
     send: Callable[[Mapping[str, object]], "ModelResponse | CustomStreamWrapper"],
     request: Mapping[str, object],
@@ -666,16 +684,18 @@ def _send_repairing_rejected_requests(
                 raise
             _log_failed_guess(target, error_if_send_fails, failure)
             raise error_if_send_fails from failure
-        repaired_response: Final = _send_repairing_rejected_requests(
-            send, repair.request, target, strict_forwarded_tool_names, repairs_left - 1, repair.error_if_resend_fails
-        )
-        if repair.remember_unsigned_thinking_rejection:
-            _remember_unsigned_thinking_rejection(target)
-        if repair.remember_guessed_resend_answered:
-            _remember_guessed_resend_answered(target)
-        return repaired_response
-    _remember_unsigned_thinking_acceptance(request, target)
-    return response
+        _log_resend(target, failure)
+    else:
+        _remember_unsigned_thinking_acceptance(request, target)
+        return response
+    repaired_response: Final = _send_repairing_rejected_requests(
+        send, repair.request, target, strict_forwarded_tool_names, repairs_left - 1, repair.error_if_resend_fails
+    )
+    if repair.remember_unsigned_thinking_rejection:
+        _remember_unsigned_thinking_rejection(target)
+    if repair.remember_guessed_resend_answered:
+        _remember_guessed_resend_answered(target)
+    return repaired_response
 
 
 async def _asend_repairing_rejected_requests(
@@ -699,16 +719,18 @@ async def _asend_repairing_rejected_requests(
                 raise
             _log_failed_guess(target, error_if_send_fails, failure)
             raise error_if_send_fails from failure
-        repaired_response: Final = await _asend_repairing_rejected_requests(
-            send, repair.request, target, strict_forwarded_tool_names, repairs_left - 1, repair.error_if_resend_fails
-        )
-        if repair.remember_unsigned_thinking_rejection:
-            _remember_unsigned_thinking_rejection(target)
-        if repair.remember_guessed_resend_answered:
-            _remember_guessed_resend_answered(target)
-        return repaired_response
-    _remember_unsigned_thinking_acceptance(request, target)
-    return response
+        _log_resend(target, failure)
+    else:
+        _remember_unsigned_thinking_acceptance(request, target)
+        return response
+    repaired_response: Final = await _asend_repairing_rejected_requests(
+        send, repair.request, target, strict_forwarded_tool_names, repairs_left - 1, repair.error_if_resend_fails
+    )
+    if repair.remember_unsigned_thinking_rejection:
+        _remember_unsigned_thinking_rejection(target)
+    if repair.remember_guessed_resend_answered:
+        _remember_guessed_resend_answered(target)
+    return repaired_response
 
 
 class AnthropicChatCompletion(BaseLLM):
