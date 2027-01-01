@@ -165575,12 +165575,16 @@
         "supports_vision": true
     },
     "fireworks_ai/accounts/fireworks/routers/kimi-k3p2-flash-flex": {
-        "cache_read_input_token_cost": 3e-09,
+        "cache_read_input_token_cost": 0.0,
         "input_cost_per_token": 1.5e-07,
         "litellm_provider": "fireworks_ai",
         "max_input_tokens": 1048576,
+        "metadata": {"notes":"Cached input is free from December 31, 2026 through January 31, 2027. From February 1, 2027 the regular cached input price of $0.003 per 1M tokens applies."},
         "mode": "chat",
         "output_cost_per_token": 6e-07,
+        "scheduled_pricing": [
+            {"effective_at":"2027-02-01T00:00:00Z","cache_read_input_token_cost":3e-9,"source":"https://docs.fireworks.ai/serverless/pricing.md"}
+        ],
         "source": "https://api.fireworks.ai/v1/serverless/models?format=nested",
         "supports_function_calling": true,
         "supports_mid_conversation_system": true,
