@@ -11,6 +11,11 @@ interface UserDropdownProps {
   disabled?: boolean;
   pageSize?: number;
   id?: string;
+  ref?: React.Ref<HTMLInputElement>;
+  onBlur?: () => void;
+  "aria-required"?: true | undefined;
+  "aria-invalid"?: true | undefined;
+  "aria-describedby"?: string;
 }
 
 export const userOptionLabel = (user: Pick<UserInfo, "user_id" | "user_alias" | "user_email">): string => {
@@ -19,7 +24,18 @@ export const userOptionLabel = (user: Pick<UserInfo, "user_id" | "user_alias" | 
   return user.user_id;
 };
 
-const UserDropdown: React.FC<UserDropdownProps> = ({ value, onChange, disabled, pageSize = 50, id }) => {
+const UserDropdown: React.FC<UserDropdownProps> = ({
+  value,
+  onChange,
+  disabled,
+  pageSize = 50,
+  id,
+  ref,
+  onBlur,
+  "aria-required": ariaRequired,
+  "aria-invalid": ariaInvalid,
+  "aria-describedby": ariaDescribedBy,
+}) => {
   const { t } = useTranslation();
   const [search, setSearch] = useState("");
 
@@ -61,6 +77,11 @@ const UserDropdown: React.FC<UserDropdownProps> = ({ value, onChange, disabled, 
         loadingText={t("userDropdown.loading")}
         disabled={disabled}
         inputId={id}
+        inputRef={ref}
+        onBlur={onBlur}
+        aria-required={ariaRequired}
+        aria-invalid={ariaInvalid}
+        aria-describedby={ariaDescribedBy}
       />
     </div>
   );

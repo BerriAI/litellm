@@ -1,4 +1,4 @@
-import { fireEvent, screen } from "@testing-library/react";
+import { fireEvent, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { renderWithProviders } from "../../../tests/test-utils";
@@ -122,22 +122,56 @@ describe("BulkAddMembersDialog", () => {
     expect(onMembersAdded).toHaveBeenCalledTimes(1);
   });
 
-  it("blocks submission for an empty list, a bad budget or more than 500 emails", () => {
+  it("blocks submission for an empty list, a bad budget or more than 500 emails", async () => {
+    const user = userEvent.setup();
     renderDialog();
 
-    expect(screen.getByRole("button", { name: "Add 0 members" })).toBeDisabled();
+    const submit = screen.getByRole("button", { name: "Add 0 members" });
+    expect(submit).toBeEnabled();
+    await user.click(submit);
+    expect(await screen.findByText("Enter at least one new valid email address.")).toBeInTheDocument();
+    expect(screen.getByLabelText("Email addresses")).toHaveFocus();
+    expect(POST).not.toHaveBeenCalled();
 
     pasteEmails("ada@uni.edu");
     fireEvent.change(screen.getByLabelText("Member budget (USD)"), { target: { value: "-3" } });
-    expect(screen.getByRole("button", { name: "Add 1 member" })).toBeDisabled();
-    expect(screen.getByText("Enter a number that is 0 or more.")).toBeInTheDocument();
+    await user.click(screen.getByRole("button", { name: "Add 1 member" }));
+    expect(await screen.findByText("Enter a number that is 0 or more.")).toBeInTheDocument();
+    expect(screen.getByLabelText("Member budget (USD)")).toHaveFocus();
+    expect(POST).not.toHaveBeenCalled();
 
     fireEvent.change(screen.getByLabelText("Member budget (USD)"), { target: { value: "" } });
     pasteEmails(Array.from({ length: 501 }, (_, index) => `student${index}@uni.edu`).join("\n"));
-    expect(screen.getByRole("button", { name: "Add 501 members" })).toBeDisabled();
+    await user.click(screen.getByRole("button", { name: "Add 501 members" }));
     expect(
-      screen.getByText("At most 500 members can be added at once. Split the list and add it in parts."),
+      await screen.findByText("At most 500 members can be added at once. Split the list and add it in parts."),
     ).toBeInTheDocument();
+    expect(POST).not.toHaveBeenCalled();
+  });
+
+  it("locks duplicate submissions and blocks Cancel and Escape while adding members", async () => {
+    let resolveRequest!: (value: unknown) => void;
+    POST.mockImplementation(
+      () =>
+        new Promise((resolve) => {
+          resolveRequest = resolve;
+        }),
+    );
+    const user = userEvent.setup();
+    renderDialog();
+
+    pasteEmails("ada@uni.edu");
+    const submit = screen.getByRole("button", { name: "Add 1 member" });
+    fireEvent.click(submit);
+    fireEvent.click(submit);
+
+    await waitFor(() => expect(POST).toHaveBeenCalledTimes(1));
+    expect(screen.getByRole("button", { name: "Cancel" })).toBeDisabled();
+    await user.keyboard("{Escape}");
+    expect(onClose).not.toHaveBeenCalled();
+
+    resolveRequest({ data: { team_id: "team-1", updated_users: [{ user_id: "u1", user_email: "ada@uni.edu" }] } });
+    expect(await screen.findByText("1 added, 0 already a member")).toBeInTheDocument();
   });
 
   it("resets form inputs and submission results when dismissed through the dialog close button", async () => {

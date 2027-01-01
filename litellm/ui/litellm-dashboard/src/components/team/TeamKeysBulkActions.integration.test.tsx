@@ -116,7 +116,11 @@ describe("Team keys bulk actions", () => {
     const dialog = await openAction(user, "Change expiry");
     expect(within(dialog).getByRole("heading", { name: "Change expiry on 2 keys" })).toBeInTheDocument();
     const apply = within(dialog).getByRole("button", { name: "Apply to 2 keys" });
-    expect(apply).toBeDisabled();
+    expect(apply).toBeEnabled();
+    await user.click(apply);
+    expect(await within(dialog).findByText("Enter a duration such as 30s, 15m, 12h, 14d, 2w or 1mo.")).toBeInTheDocument();
+    expect(api.posts).not.toHaveBeenCalled();
+
     fireEvent.change(within(dialog).getByRole("textbox", { name: "Expires in" }), { target: { value: "14d" } });
     await user.click(apply);
 
@@ -268,5 +272,62 @@ describe("Team keys bulk actions", () => {
     await user.click(screen.getByRole("button", { name: /apply/i }));
 
     await waitFor(() => expect(screen.getByRole("status")).toHaveTextContent("0 keys selected"));
+  });
+
+  it("locks duplicate submissions, blocks Cancel while submitting, and shows server errors inline", async () => {
+    const api = installApi();
+    let resolvePost!: (response: Response) => void;
+    api.posts.mockImplementation(
+      () =>
+        new Promise<Response>((resolve) => {
+          resolvePost = resolve;
+        }),
+    );
+    const user = userEvent.setup();
+    renderTable();
+    await selectKeys("student-0");
+
+    const dialog = await openAction(user, "Set budget");
+    fireEvent.change(within(dialog).getByLabelText("Budget per key (USD)"), { target: { value: "50" } });
+    const apply = within(dialog).getByRole("button", { name: "Apply to 1 key" });
+    fireEvent.click(apply);
+    fireEvent.click(apply);
+
+    await waitFor(() => expect(api.posts).toHaveBeenCalledTimes(1));
+    expect(within(dialog).getByRole("button", { name: "Cancel" })).toBeDisabled();
+    await user.keyboard("{Escape}");
+    expect(screen.getByRole("dialog")).toBeInTheDocument();
+
+    resolvePost(Response.json({ detail: "Team budget exceeded" }, { status: 400 }));
+
+    expect(await within(dialog).findByRole("alert")).toHaveTextContent("Team budget exceeded");
+    expect(within(dialog).getByLabelText("Budget per key (USD)")).toHaveValue(50);
+    expect(within(dialog).getByRole("button", { name: "Apply to 1 key" })).toBeEnabled();
+  });
+
+  it("locks duplicate delete confirmations so rapid double-clicks send one /key/delete request", async () => {
+    const api = installApi();
+    let resolveDelete!: (response: Response) => void;
+    api.posts.mockImplementation(
+      () =>
+        new Promise<Response>((resolve) => {
+          resolveDelete = resolve;
+        }),
+    );
+    const user = userEvent.setup();
+    renderTable();
+    await selectKeys("student-0");
+
+    const dialog = await openAction(user, "Delete");
+    fireEvent.change(within(dialog).getByRole("textbox"), { target: { value: "confirm delete" } });
+    const confirmDeleteButton = within(dialog).getByRole("button", { name: "Delete" });
+    fireEvent.click(confirmDeleteButton);
+    fireEvent.click(confirmDeleteButton);
+
+    await waitFor(() => expect(api.posts).toHaveBeenCalledTimes(1));
+    expect(api.posts).toHaveBeenCalledWith("/key/delete", { keys: ["hashed-token-0"] });
+
+    resolveDelete(Response.json({ deleted_keys: ["hashed-token-0"] }));
+    await waitFor(() => expect(screen.queryByRole("dialog")).not.toBeInTheDocument());
   });
 });

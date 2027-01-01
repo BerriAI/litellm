@@ -1,4 +1,4 @@
-import { fireEvent, screen } from "@testing-library/react";
+import { fireEvent, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { keyKeys } from "@/app/(dashboard)/hooks/keys/useKeys";
@@ -75,15 +75,22 @@ describe("BulkGenerateKeysDialog", () => {
     expect(onKeysCreated).toHaveBeenCalledTimes(1);
   });
 
-  it("blocks submission while the alias pattern lacks {user_id}", () => {
+  it("blocks submission while the alias pattern lacks {user_id}", async () => {
+    const user = userEvent.setup();
     renderDialog();
 
-    fireEvent.change(screen.getByLabelText("Key alias pattern"), { target: { value: "same-for-all" } });
+    const aliasInput = screen.getByLabelText("Key alias pattern");
+    fireEvent.change(aliasInput, { target: { value: "same-for-all" } });
+    const submit = screen.getByRole("button", { name: "Create keys" });
+    expect(submit).toBeEnabled();
 
-    expect(screen.getByRole("button", { name: "Create keys" })).toBeDisabled();
+    await user.click(submit);
+
     expect(
-      screen.getByText("The pattern must contain {user_id} so every key gets a different alias"),
+      await screen.findByText("The pattern must contain {user_id} so every key gets a different alias"),
     ).toBeInTheDocument();
+    expect(aliasInput).toHaveFocus();
+    expect(POST).not.toHaveBeenCalled();
   });
 
   it("warns about members with no email address only once emailing is chosen", async () => {
@@ -98,15 +105,50 @@ describe("BulkGenerateKeysDialog", () => {
     expect(screen.getByText("bob")).toBeInTheDocument();
   });
 
-  it("keeps the form open and does not refresh the team when the request fails", async () => {
+  it("keeps the form open and shows the server error alert when the request fails", async () => {
     POST.mockRejectedValue(new Error("Only team admins can create keys"));
     const user = userEvent.setup();
     renderDialog();
 
+    fireEvent.change(screen.getByLabelText("Expires after"), { target: { value: "30d" } });
     await user.click(screen.getByRole("button", { name: "Create keys" }));
 
-    expect(await screen.findByRole("button", { name: "Create keys" })).toBeEnabled();
+    expect(await screen.findByRole("alert")).toHaveTextContent("Only team admins can create keys");
+    expect(screen.getByLabelText("Expires after")).toHaveValue("30d");
+    expect(screen.getByRole("button", { name: "Create keys" })).toBeEnabled();
     expect(onKeysCreated).not.toHaveBeenCalled();
+  });
+
+  it("locks duplicate submissions and blocks Cancel and Escape while creating keys", async () => {
+    let resolveRequest!: (value: unknown) => void;
+    POST.mockImplementation(
+      () =>
+        new Promise((resolve) => {
+          resolveRequest = resolve;
+        }),
+    );
+    const user = userEvent.setup();
+    renderDialog();
+
+    const submit = screen.getByRole("button", { name: "Create keys" });
+    fireEvent.click(submit);
+    fireEvent.click(submit);
+
+    await waitFor(() => expect(POST).toHaveBeenCalledTimes(1));
+    expect(screen.getByRole("button", { name: "Cancel" })).toBeDisabled();
+    await user.keyboard("{Escape}");
+    expect(onClose).not.toHaveBeenCalled();
+
+    resolveRequest({
+      data: {
+        total_requested: 1,
+        created_keys: [{ user_id: "alice", key: "sk-alice-secret", email_status: "not_requested" }],
+        skipped_members: [],
+        failed_members: [],
+        members_remaining: 0,
+      },
+    });
+    expect(await screen.findByText("sk-alice-secret")).toBeInTheDocument();
   });
 
   it("does not refresh the team when every member was skipped", async () => {

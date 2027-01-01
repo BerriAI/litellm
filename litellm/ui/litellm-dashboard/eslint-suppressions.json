@@ -1891,11 +1891,6 @@
       "count": 1
     }
   },
-  "src/components/team/EditMembership.tsx": {
-    "no-nested-ternary": {
-      "count": 1
-    }
-  },
   "src/components/team/TeamInfo.tsx": {
     "max-lines": {
       "count": 1

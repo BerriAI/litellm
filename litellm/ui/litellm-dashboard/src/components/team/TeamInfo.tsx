@@ -1012,12 +1012,11 @@ const TeamInfoView: React.FC<TeamInfoProps> = ({
       } else if (error?.message) {
         errMsg = error.message;
       }
-      setIsEditMemberModalVisible(false);
 
-      toast.dismiss(); // Remove all existing toasts
-
-      toast.fromError(errMsg);
       console.error("Error updating team member:", error);
+      throw error?.raw?.detail?.includes("Assigning team admins is a premium feature")
+        ? new Error(errMsg)
+        : error;
     }
   };
 
