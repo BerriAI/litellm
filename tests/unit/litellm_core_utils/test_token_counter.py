@@ -861,10 +861,19 @@ def test_token_counter_counts_a_malformed_schema_keyword_as_absent(malformed: ob
     assert _count_with_property_schema(malformed) == _count_with_property_schema(without_keyword)
 
 
-def test_token_counter_counts_a_typeless_enum_like_an_explicit_string_enum() -> None:
-    typeless_enum: Final = {"enum": ["red", "green"]}
-    explicit_string_enum: Final = {"type": "string", "enum": ["red", "green"]}
-    assert _count_with_property_schema(typeless_enum) == _count_with_property_schema(explicit_string_enum), (
+@pytest.mark.parametrize(
+    ("typeless", "explicit_string"),
+    [
+        ({"enum": ["red", "green"]}, {"type": "string", "enum": ["red", "green"]}),
+        (
+            {"type": "array", "items": {"enum": ["red", "green"]}},
+            {"type": "array", "items": {"type": "string", "enum": ["red", "green"]}},
+        ),
+    ],
+    ids=["top_level", "nested_array_items"],
+)
+def test_token_counter_counts_a_typeless_enum_like_an_explicit_string_enum(typeless: object, explicit_string: object) -> None:
+    assert _count_with_property_schema(typeless) == _count_with_property_schema(explicit_string), (
         "a JSON Schema enum with no type should be counted by its members, not discarded as any"
     )
 
