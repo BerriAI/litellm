@@ -3,17 +3,19 @@
 import { ConfigType, useProxyConfig } from "@/app/(dashboard)/hooks/proxyConfig/useProxyConfig";
 import { useStoreModelInDB } from "@/app/(dashboard)/hooks/storeModelInDB/useStoreModelInDB";
 import { toast } from "@/lib/toast";
-import { parseErrorMessage } from "@/components/shared/errorUtils";
 import { FieldGroup } from "@/components/ui/field";
+import { FormDialog } from "@/components/shared/form/FormDialog";
+import { FormErrorAlert } from "@/components/shared/form/FormErrorAlert";
 import { FormField } from "@/components/shared/form/FormField";
+import { FormFooter } from "@/components/shared/form/FormFooter";
+import { labelWithHint } from "@/components/shared/form/LabelWithHint";
 import { Switch } from "@/components/ui/switch";
-import { Tooltip, TooltipContent, TooltipProvider, TooltipTrigger } from "@/components/ui/tooltip";
+import { TooltipProvider } from "@/components/ui/tooltip";
 import { Skeleton } from "@/components/ui/skeleton";
-import { Button } from "@/components/ui/button";
-import { CircleHelp } from "lucide-react";
 import React, { useEffect, useMemo } from "react";
 import { useTranslation } from "react-i18next";
-import { Dialog, DialogContent, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog";
+import { applyServerErrors } from "@/lib/forms/applyServerErrors";
+import { useFormSubmitLock } from "@/lib/forms/useFormSubmitLock";
 import { useZodForm } from "@/lib/forms/useZodForm";
 import { configToModelSettings } from "./mapper";
 import { modelSettingsSchema, type ModelSettingsFields } from "./schema";
@@ -24,22 +26,16 @@ interface ModelSettingsModalProps {
   onSuccess?: () => void;
 }
 
-const labelWithHint = (label: string, hint: string): React.ReactNode => (
-  <>
-    {label}
-    <Tooltip>
-      <TooltipTrigger render={<CircleHelp className="size-3.5 shrink-0 cursor-help text-muted-foreground" />} />
-      <TooltipContent>{hint}</TooltipContent>
-    </Tooltip>
-  </>
-);
+const MODEL_SETTINGS_SERVER_FIELD_MAP: Record<string, keyof ModelSettingsFields> = {
+  field_value: "store_model_in_db",
+  store_model_in_db: "store_model_in_db",
+};
 
 const ModelSettingsModal: React.FC<ModelSettingsModalProps> = ({ isVisible, onCancel, onSuccess }) => {
   const { t } = useTranslation();
   const { mutateAsync, isPending } = useStoreModelInDB();
   const { data: proxyConfigData, isLoading: isLoadingConfig, refetch } = useProxyConfig(ConfigType.GENERAL_SETTINGS);
 
-  // Refetch config when modal opens to ensure we have the latest values
   useEffect(() => {
     if (isVisible) {
       refetch();
@@ -47,85 +43,112 @@ const ModelSettingsModal: React.FC<ModelSettingsModalProps> = ({ isVisible, onCa
   }, [isVisible, refetch]);
 
   const initialValues = useMemo(() => configToModelSettings(proxyConfigData), [proxyConfigData]);
-  const form = useZodForm(modelSettingsSchema, { defaultValues: initialValues, values: initialValues });
+  const formOptions = {
+    defaultValues: initialValues,
+    values: initialValues,
+    resetOptions: {
+      keepDirtyValues: true,
+      keepErrors: true,
+    },
+    mode: "onTouched" as const,
+  };
+  const form = useZodForm(modelSettingsSchema, formOptions);
 
-  const handleFormSubmit = async (formValues: ModelSettingsFields) => {
-    try {
-      await mutateAsync(formValues, {
-        onSuccess: () => {
-          toast.success(t("modelDashboard.modelSettingsModal.toasts.saveSuccess"));
-          refetch();
-          onSuccess?.();
-        },
-        onError: (error) => {
-          toast.fromError(
-            t("modelDashboard.modelSettingsModal.toasts.saveFailed", { error: parseErrorMessage(error) }),
-          );
-        },
-      });
-    } catch (error) {
-      toast.fromError(t("modelDashboard.modelSettingsModal.toasts.saveFailed", { error: parseErrorMessage(error) }));
-    }
+  const resetForm = () => {
+    form.reset(initialValues, { keepDirtyValues: false, keepErrors: false });
   };
 
+  const { isSubmitting, onSubmit } = useFormSubmitLock(form, async (formValues: ModelSettingsFields) => {
+    form.clearErrors("root.serverError");
+    try {
+      await mutateAsync(formValues);
+      form.reset(formValues, { keepDirtyValues: false, keepErrors: false });
+      toast.success(t("modelDashboard.modelSettingsModal.toasts.saveSuccess"));
+      onSuccess?.();
+    } catch (error) {
+      applyServerErrors(error, form, {
+        fieldMap: MODEL_SETTINGS_SERVER_FIELD_MAP,
+        fallbackMessage: t("modelDashboard.modelSettingsModal.saveFailedFallback"),
+      });
+    }
+  });
+
+  const submitting = isSubmitting || isPending;
+
   const handleCancel = () => {
-    form.reset(initialValues);
+    if (submitting) return;
+    resetForm();
     onCancel();
   };
 
   return (
-    <Dialog open={isVisible} onOpenChange={(open) => !open && handleCancel()}>
-      <DialogContent className="max-h-[calc(100dvh-2rem)] overflow-y-auto">
-        <DialogHeader>
-          <DialogTitle className="text-base">{t("modelDashboard.modelSettingsModal.title")}</DialogTitle>
-        </DialogHeader>
-        <TooltipProvider>
-          <form onSubmit={(event) => event.preventDefault()}>
-            <FieldGroup>
-              <FormField
-                control={form.control}
-                name="store_model_in_db"
-                label={labelWithHint(
-                  t("modelDashboard.modelSettingsModal.storeModelInDb.label"),
-                  proxyConfigData?.find((f) => f.field_name === "store_model_in_db")?.field_description ||
-                    t("modelDashboard.modelSettingsModal.storeModelInDb.hint"),
-                )}
-              >
-                {({ id, value, onChange, onBlur }) =>
-                  isLoadingConfig ? (
-                    <Skeleton
-                      role="status"
-                      aria-label={t("modelDashboard.modelSettingsModal.loading")}
-                      className="h-[18.4px] w-8 rounded-full"
-                    />
-                  ) : (
-                    <Switch
-                      id={id}
-                      checked={Boolean(value)}
-                      onCheckedChange={onChange}
-                      onBlur={onBlur}
-                      className="w-fit"
-                    />
-                  )
-                }
-              </FormField>
-            </FieldGroup>
-          </form>
-        </TooltipProvider>
-        <DialogFooter>
-          <Button variant="outline" onClick={handleCancel} disabled={isPending || isLoadingConfig}>
-            {t("modelDashboard.modelSettingsModal.cancel")}
-          </Button>
-          <Button
-            disabled={isPending || isLoadingConfig}
-            aria-busy={isPending}
-            onClick={() => void form.handleSubmit(handleFormSubmit)()}
-          >
-            {isPending ? t("modelDashboard.modelSettingsModal.saving") : t("modelDashboard.modelSettingsModal.save")}
-          </Button>
-        </DialogFooter>
-      </DialogContent>
-    </Dialog>
+    <FormDialog
+      open={isVisible}
+      onOpenChange={(open) => {
+        if (!open) onCancel();
+      }}
+      onReset={resetForm}
+      isSubmitting={submitting}
+      title={t("modelDashboard.modelSettingsModal.title")}
+      titleClassName="text-base"
+      contentClassName="max-h-[calc(100dvh-2rem)] overflow-y-auto"
+    >
+      <TooltipProvider>
+        <form onSubmit={onSubmit} noValidate>
+          <FieldGroup>
+            <FormField
+              control={form.control}
+              name="store_model_in_db"
+              label={labelWithHint(
+                t("modelDashboard.modelSettingsModal.storeModelInDb.label"),
+                proxyConfigData?.find((f) => f.field_name === "store_model_in_db")?.field_description ||
+                  t("modelDashboard.modelSettingsModal.storeModelInDb.hint"),
+              )}
+            >
+              {({
+                id,
+                ref,
+                value,
+                onChange,
+                onBlur,
+                "aria-invalid": ariaInvalid,
+                "aria-describedby": ariaDescribedBy,
+              }) =>
+                isLoadingConfig ? (
+                  <Skeleton
+                    role="status"
+                    aria-label={t("modelDashboard.modelSettingsModal.loading")}
+                    className="h-[18.4px] w-8 rounded-full"
+                  />
+                ) : (
+                  <Switch
+                    id={id}
+                    ref={ref}
+                    checked={Boolean(value)}
+                    onCheckedChange={onChange}
+                    onBlur={onBlur}
+                    aria-invalid={ariaInvalid}
+                    aria-describedby={ariaDescribedBy}
+                    className="w-fit"
+                  />
+                )
+              }
+            </FormField>
+          </FieldGroup>
+
+          <FormErrorAlert message={form.formState.errors.root?.serverError?.message} className="mt-4" />
+
+          <FormFooter
+            isSubmitting={submitting}
+            submitDisabled={isLoadingConfig}
+            cancelLabel={t("modelDashboard.modelSettingsModal.cancel")}
+            onCancel={handleCancel}
+            submitLabel={t("modelDashboard.modelSettingsModal.save")}
+            submittingLabel={t("modelDashboard.modelSettingsModal.saving")}
+          />
+        </form>
+      </TooltipProvider>
+    </FormDialog>
   );
 };
 

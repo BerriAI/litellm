@@ -21240,7 +21240,8 @@
       "needHelp": "Need Help?",
       "helpTooltip": "Get help on our github",
       "cancel": "Cancel",
-      "submit": "Reuse Credentials"
+      "submit": "Reuse Credentials",
+      "saveFailed": "Failed to store credential"
     },
     "openaiFederation": {
       "fields": {
@@ -21296,7 +21297,8 @@
     "newApiKey": "New API Key",
     "newApiKeyPlaceholder": "Enter the new API key",
     "cancel": "Cancel",
-    "submit": "Update API Key"
+    "submit": "Update API Key",
+    "updateFailed": "Failed to update API key"
   },
   "credentialIdentity": {
     "manual": "Manual"
@@ -21520,7 +21522,8 @@
     },
     "accessGroupBudgetModal": {
       "validation": {
-        "atLeastOne": "Set at least one of max budget, soft budget or reset window"
+        "atLeastOne": "Set at least one of max budget, soft budget or reset window",
+        "nonNegative": "Enter a budget of 0 or greater"
       },
       "title": "{{action}} budget for \"{{accessGroup}}\"",
       "edit": "Edit",
@@ -21542,7 +21545,8 @@
       "blankFieldNote": "A field left blank keeps whatever the budget already has. Use Clear budget to remove the budget itself.",
       "cancel": "Cancel",
       "saving": "Saving...",
-      "save": "Save Budget"
+      "save": "Save Budget",
+      "saveFailed": "Failed to save access group budget"
     },
     "accessGroupBudgetColumns": {
       "blocked": {
@@ -21930,7 +21934,8 @@
       "toasts": {
         "saveSuccess": "Model storage settings updated successfully",
         "saveFailed": "Failed to save model storage settings: {{error}}"
-      }
+      },
+      "saveFailedFallback": "Failed to save model storage settings"
     }
   },
   "modelInfo": {

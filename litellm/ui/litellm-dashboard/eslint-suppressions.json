@@ -182,7 +182,7 @@
   },
   "src/app/(dashboard)/guardrails-monitor/_components/GuardrailsOverview.tsx": {
     "no-nested-ternary": {
-      "count": 5
+      "count": 2
     }
   },
   "src/app/(dashboard)/guardrails/_components/GuardrailTestPlayground.tsx": {
@@ -441,11 +441,6 @@
       "count": 1
     }
   },
-  "src/app/(dashboard)/hooks/storeModelInDB/useStoreModelInDB.ts": {
-    "no-restricted-syntax": {
-      "count": 1
-    }
-  },
   "src/app/(dashboard)/hooks/storeRequestInSpendLogs/useStoreRequestInSpendLogs.ts": {
     "no-restricted-syntax": {
       "count": 1
@@ -684,9 +679,6 @@
     },
     "no-nested-ternary": {
       "count": 8
-    },
-    "react-hooks/preserve-manual-memoization": {
-      "count": 3
     }
   },
   "src/app/(dashboard)/playground/llm_calls/a2a_send_message.tsx": {
@@ -1621,11 +1613,6 @@
       "count": 1
     }
   },
-  "src/components/model_add/reuse_credentials.tsx": {
-    "local/filename-pascal-case": {
-      "count": 1
-    }
-  },
   "src/components/model_filters.tsx": {
     "local/filename-pascal-case": {
       "count": 1
@@ -1641,7 +1628,7 @@
       "count": 1
     },
     "prefer-const": {
-      "count": 2
+      "count": 1
     },
     "react-hooks/set-state-in-effect": {
       "count": 1
@@ -1666,7 +1653,7 @@
       "count": 5
     },
     "no-restricted-syntax": {
-      "count": 130
+      "count": 129
     },
     "prefer-const": {
       "count": 26
@@ -1972,11 +1959,6 @@
   "src/components/ui/toggle-group.tsx": {
     "local/no-ad-hoc-z-index": {
       "count": 2
-    }
-  },
-  "src/components/update_model_credentials_modal.tsx": {
-    "local/filename-pascal-case": {
-      "count": 1
     }
   },
   "src/components/user_agent_activity.tsx": {

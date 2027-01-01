@@ -33,3 +33,26 @@ it("saves the stored string value unchanged when the switch is left alone", asyn
     fetchSpy.mockRestore();
   }
 });
+
+it("displays server error inline in FormErrorAlert when /config/field/update returns 400", async () => {
+  const fetchSpy = vi.spyOn(globalThis, "fetch").mockImplementation(async (url) => {
+    if (String(url).includes("/config/list")) {
+      return jsonResponse([{ field_name: "store_model_in_db", field_value: false }]);
+    }
+    return jsonResponse({ detail: { error: "Only proxy admins can update settings" } }, 400);
+  });
+
+  try {
+    const onSuccess = vi.fn();
+    renderWithProviders(<ModelSettingsModal isVisible onCancel={vi.fn()} onSuccess={onSuccess} />);
+    const toggle = await screen.findByRole("switch", { checked: false });
+    await userEvent.setup().click(toggle);
+    await userEvent.setup().click(screen.getByRole("button", { name: "Save Settings" }));
+
+    expect(await screen.findByText("Only proxy admins can update settings")).toBeInTheDocument();
+    expect(onSuccess).not.toHaveBeenCalled();
+    expect(toggle).toBeChecked();
+  } finally {
+    fetchSpy.mockRestore();
+  }
+});

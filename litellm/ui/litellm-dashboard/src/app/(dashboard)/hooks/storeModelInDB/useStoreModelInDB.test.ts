@@ -1,27 +1,29 @@
-import { describe, it, expect, vi, beforeEach, afterEach, type Mock } from "vitest";
+import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
 import { renderHook, waitFor } from "@testing-library/react";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import React, { ReactNode } from "react";
+import { apiClient } from "@/components/networking";
+import { proxyConfigKeys } from "../proxyConfig/useProxyConfig";
 import { useStoreModelInDB } from "./useStoreModelInDB";
 
 vi.mock("@/components/networking", () => ({
-  getProxyBaseUrl: vi.fn(() => ""),
-  getGlobalLitellmHeaderName: vi.fn(() => "Authorization"),
+  apiClient: {
+    post: vi.fn(),
+  },
 }));
+
+const mockApiPost = vi.mocked(apiClient.post);
 
 describe("useStoreModelInDB", () => {
   let queryClient: QueryClient;
-  let fetchSpy: Mock;
 
   beforeEach(() => {
+    vi.clearAllMocks();
     queryClient = new QueryClient({
       defaultOptions: {
         mutations: { retry: false },
       },
     });
-
-    fetchSpy = vi.fn();
-    global.fetch = fetchSpy;
   });
 
   afterEach(() => {
@@ -31,11 +33,9 @@ describe("useStoreModelInDB", () => {
   const wrapper = ({ children }: { children: ReactNode }) =>
     React.createElement(QueryClientProvider, { client: queryClient }, children);
 
-  it("should send correct request body to /config/field/update", async () => {
-    fetchSpy.mockResolvedValue({
-      ok: true,
-      json: async () => ({ message: "Success" }),
-    });
+  it("sends the ConfigFieldUpdate body to /config/field/update and invalidates proxyConfig queries", async () => {
+    mockApiPost.mockResolvedValue({ message: "Success" });
+    const invalidateSpy = vi.spyOn(queryClient, "invalidateQueries");
 
     const { result } = renderHook(() => useStoreModelInDB(), { wrapper });
 
@@ -45,24 +45,19 @@ describe("useStoreModelInDB", () => {
       expect(result.current.isSuccess).toBe(true);
     });
 
-    expect(fetchSpy).toHaveBeenCalledWith(
-      "/config/field/update",
-      expect.objectContaining({
-        method: "POST",
-        body: JSON.stringify({
-          field_name: "store_model_in_db",
-          field_value: true,
-          config_type: "general_settings",
-        }),
-      }),
-    );
+    expect(mockApiPost).toHaveBeenCalledWith("/config/field/update", {
+      accessToken: expect.any(String),
+      body: {
+        field_name: "store_model_in_db",
+        field_value: true,
+        config_type: "general_settings",
+      },
+    });
+    expect(invalidateSpy).toHaveBeenCalledWith({ queryKey: proxyConfigKeys.all });
   });
 
-  it("should handle setting store_model_in_db to false", async () => {
-    fetchSpy.mockResolvedValue({
-      ok: true,
-      json: async () => ({ message: "Success" }),
-    });
+  it("handles setting store_model_in_db to false", async () => {
+    mockApiPost.mockResolvedValue({ message: "Success" });
 
     const { result } = renderHook(() => useStoreModelInDB(), { wrapper });
 
@@ -72,19 +67,17 @@ describe("useStoreModelInDB", () => {
       expect(result.current.isSuccess).toBe(true);
     });
 
-    expect(fetchSpy).toHaveBeenCalledWith(
-      "/config/field/update",
-      expect.objectContaining({
-        body: JSON.stringify({
-          field_name: "store_model_in_db",
-          field_value: false,
-          config_type: "general_settings",
-        }),
-      }),
-    );
+    expect(mockApiPost).toHaveBeenCalledWith("/config/field/update", {
+      accessToken: expect.any(String),
+      body: {
+        field_name: "store_model_in_db",
+        field_value: false,
+        config_type: "general_settings",
+      },
+    });
   });
 
-  it("should throw error when access token is missing", async () => {
+  it("throws when access token is missing", async () => {
     vi.spyOn(await import("../useAuthorized"), "default").mockReturnValue({
       accessToken: null,
       userRole: null,
@@ -94,7 +87,7 @@ describe("useStoreModelInDB", () => {
       premiumUser: false,
       disabledPersonalKeyCreation: null,
       showSSOBanner: false,
-    } as any);
+    } as never);
 
     const { result } = renderHook(() => useStoreModelInDB(), { wrapper });
 
@@ -105,14 +98,12 @@ describe("useStoreModelInDB", () => {
     });
 
     expect(result.current.error?.message).toBe("Access token is required");
-    expect(fetchSpy).not.toHaveBeenCalled();
+    expect(mockApiPost).not.toHaveBeenCalled();
   });
 
-  it("should handle API error response", async () => {
-    fetchSpy.mockResolvedValue({
-      ok: false,
-      json: async () => ({ detail: "Unauthorized" }),
-    });
+  it("propagates API errors from apiClient", async () => {
+    const error = new Error("Unauthorized");
+    mockApiPost.mockRejectedValue(error);
 
     const { result } = renderHook(() => useStoreModelInDB(), { wrapper });
 
@@ -122,23 +113,6 @@ describe("useStoreModelInDB", () => {
       expect(result.current.isError).toBe(true);
     });
 
-    expect(result.current.error?.message).toBe("Unauthorized");
-  });
-
-  it("should use fallback error message when API returns empty error", async () => {
-    fetchSpy.mockResolvedValue({
-      ok: false,
-      json: async () => ({}),
-    });
-
-    const { result } = renderHook(() => useStoreModelInDB(), { wrapper });
-
-    result.current.mutate({ store_model_in_db: true });
-
-    await waitFor(() => {
-      expect(result.current.isError).toBe(true);
-    });
-
-    expect(result.current.error?.message).toBe("Failed to update model storage settings");
+    expect(result.current.error).toBe(error);
   });
 });

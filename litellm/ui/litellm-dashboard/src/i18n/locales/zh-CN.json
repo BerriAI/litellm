@@ -20829,7 +20829,8 @@
       "needHelp": "需要帮助？",
       "helpTooltip": "在 GitHub 上寻求帮助",
       "cancel": "取消",
-      "submit": "复用凭据"
+      "submit": "复用凭据",
+      "saveFailed": "保存凭据失败"
     },
     "openaiFederation": {
       "fields": {
@@ -20880,7 +20881,8 @@
     "newApiKey": "新 API 密钥",
     "newApiKeyPlaceholder": "输入新的 API 密钥",
     "cancel": "取消",
-    "submit": "更新 API 密钥"
+    "submit": "更新 API 密钥",
+    "updateFailed": "更新 API 密钥失败"
   },
   "credentialIdentity": {
     "manual": "手动"
@@ -21104,7 +21106,8 @@
     },
     "accessGroupBudgetModal": {
       "validation": {
-        "atLeastOne": "请至少设置预算上限、预算预警阈值或重置周期中的一项"
+        "atLeastOne": "请至少设置预算上限、预算预警阈值或重置周期中的一项",
+        "nonNegative": "请输入大于或等于 0 的预算"
       },
       "title": "{{action}}“{{accessGroup}}”的预算",
       "edit": "编辑",
@@ -21126,7 +21129,8 @@
       "blankFieldNote": "留空的字段保留现有值。要移除预算，请使用“清除预算”。",
       "cancel": "取消",
       "saving": "正在保存…",
-      "save": "保存预算"
+      "save": "保存预算",
+      "saveFailed": "保存访问组预算失败"
     },
     "accessGroupBudgetColumns": {
       "blocked": {
@@ -21514,7 +21518,8 @@
       "toasts": {
         "saveSuccess": "模型存储设置已更新",
         "saveFailed": "保存模型存储设置失败：{{error}}"
-      }
+      },
+      "saveFailedFallback": "保存模型存储设置失败"
     }
   },
   "modelInfo": {
