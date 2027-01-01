@@ -10,6 +10,7 @@ repository.workspace = true
 flate2.workspace = true
 litellm-error.workspace = true
 litellm-http.workspace = true
+reqwest.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 serde_with.workspace = true
