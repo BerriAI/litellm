@@ -388,7 +388,9 @@ async def test_store_unified_object_id_persists_key_and_tags_on_create():
     """Regression (spend loss): the batch create persists the creating key hash and tags so
     CheckBatchCost can write an attributed spend row instead of a blank one the DB drops."""
     instance, store = _in_memory_managed_files()
-    creator = UserAPIKeyAuth(user_id="alice", team_id="team-alpha", api_key="hash-alice", org_id="org-acme")
+    creator = UserAPIKeyAuth(
+        user_id="alice", team_id="team-alpha", api_key="hash-alice", org_id="org-acme", project_id="project-1"
+    )
 
     await instance.store_unified_object_id(
         unified_object_id="unified-b",
@@ -403,6 +405,7 @@ async def test_store_unified_object_id_persists_key_and_tags_on_create():
 
     row = store["unified-b"]
     assert row["api_key"] == "hash-alice"
+    assert row["project_id"] == "project-1"
     assert row["created_by"] == "alice"
     assert row["team_id"] == "team-alpha"
     assert row["org_id"] == "org-acme"
@@ -483,7 +486,7 @@ async def test_store_unified_object_id_omits_key_and_tags_without_persist_attrib
     generic post-call hook on a retrieve) carries a real hashed key, but must never have it
     recorded as the batch's paying key. created_by/team_id keep their existing behavior."""
     instance, store = _in_memory_managed_files()
-    poller = UserAPIKeyAuth(user_id="bob", team_id="team-bravo", api_key="hash-bob")
+    poller = UserAPIKeyAuth(user_id="bob", team_id="team-bravo", api_key="hash-bob", project_id="project-bravo")
 
     await instance.store_unified_object_id(
         unified_object_id="unified-b",
@@ -497,6 +500,7 @@ async def test_store_unified_object_id_omits_key_and_tags_without_persist_attrib
 
     row = store["unified-b"]
     assert "api_key" not in row
+    assert "project_id" not in row
     assert "request_tags" not in row
     assert row["created_by"] == "bob"
 

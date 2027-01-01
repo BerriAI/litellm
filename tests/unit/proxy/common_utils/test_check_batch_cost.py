@@ -197,6 +197,28 @@ class TestCheckBatchCost:
         assert check_batch_cost_instance._has_batch_processed_column is False
 
     @pytest.mark.asyncio
+    async def test_a_pending_migration_on_another_column_keeps_the_batch_processed_claim(
+        self, check_batch_cost_instance, mock_prisma_client
+    ):
+        pending_migration: Final = Exception(
+            "The column `LiteLLM_ManagedObjectTable.project_id` does not exist in the current database."
+        )
+        table: Final = mock_prisma_client.db.litellm_managedobjecttable
+        table.find_first = AsyncMock(side_effect=pending_migration)
+        table.find_many = AsyncMock(side_effect=pending_migration)
+        table.update_many = AsyncMock(return_value=1)
+
+        await check_batch_cost_instance.confirm_batch_processed_support()
+        with pytest.raises(Exception, match="project_id"):
+            await check_batch_cost_instance.check_batch_cost()
+
+        table.find_many = AsyncMock(return_value=[])
+        await check_batch_cost_instance.check_batch_cost()
+
+        assert table.find_many.call_args[1]["where"]["batch_processed"] is False
+        assert check_batch_cost_instance.batch_processed_support_confirmed is True
+
+    @pytest.mark.asyncio
     async def test_startup_probe_transient_error_defers_to_poll_cycle(
         self, check_batch_cost_instance, mock_prisma_client
     ):
@@ -2524,6 +2546,66 @@ class TestBatchCostAttribution:
 
         assert metadata["user_api_key_project_id"] == "project-1"
         assert metadata["user_api_key_project_alias"] == "Project One"
+
+    @pytest.mark.asyncio
+    async def test_metadata_carries_the_project_a_keyless_creator_had_at_create(self):
+        """A JWT or custom auth creator has no key row, so the project stored on the row at
+        create is the only way the cost event can bill that project."""
+        from types import SimpleNamespace
+
+        prisma = self._prisma()
+        prisma.db.litellm_projecttable.find_unique = AsyncMock(
+            side_effect=lambda where, include: (
+                SimpleNamespace(project_alias="Project One") if where == {"project_id": "project-1"} else None
+            )
+        )
+        instance = self._instance(prisma=prisma)
+
+        metadata = await instance.batch_metadata(
+            self._job(api_key="hashed-jwt-alice", project_id="project-1"), "batch-1"
+        )
+
+        assert metadata["user_api_key_project_id"] == "project-1"
+        assert metadata["user_api_key_project_alias"] == "Project One"
+
+    @pytest.mark.asyncio
+    async def test_metadata_bills_the_project_from_create_after_the_key_moves(self):
+        """Like its team and organization, a batch bills the project its creator had at create,
+        even when the key moved to another project before the batch finished."""
+        from types import SimpleNamespace
+
+        prisma = self._prisma(
+            key_row=SimpleNamespace(
+                key_alias="prod-key",
+                project_id="project-2",
+                litellm_project_table=SimpleNamespace(project_alias="Project Two"),
+            )
+        )
+        prisma.db.litellm_projecttable.find_unique = AsyncMock(
+            side_effect=lambda where, include: (
+                SimpleNamespace(project_alias="Project One") if where == {"project_id": "project-1"} else None
+            )
+        )
+        instance = self._instance(prisma=prisma)
+
+        metadata = await instance.batch_metadata(self._job(project_id="project-1"), "batch-1")
+
+        assert metadata["user_api_key_project_id"] == "project-1"
+        assert metadata["user_api_key_project_alias"] == "Project One"
+
+    @pytest.mark.asyncio
+    async def test_project_lookup_failure_still_bills_the_project(self):
+        """A failed alias lookup costs the alias only, never the project the spend is billed to."""
+        prisma = self._prisma()
+        prisma.db.litellm_projecttable.find_unique = AsyncMock(side_effect=Exception("db down"))
+        instance = self._instance(prisma=prisma)
+
+        metadata = await instance.batch_metadata(
+            self._job(api_key="hashed-jwt-alice", project_id="project-1"), "batch-1"
+        )
+
+        assert metadata["user_api_key_project_id"] == "project-1"
+        assert metadata["user_api_key_project_alias"] is None
 
     @pytest.mark.asyncio
     async def test_metadata_tolerates_legacy_row_without_columns(self):
