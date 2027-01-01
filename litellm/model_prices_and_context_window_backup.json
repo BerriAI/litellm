@@ -52012,12 +52012,77 @@
             "xhigh"
         ]
     },
+    "hips/agent-venus-35ba3b-57b": {
+        "cache_read_input_token_cost": 2.352e-09,
+        "input_cost_per_token": 2.352e-08,
+        "litellm_provider": "hips",
+        "max_input_tokens": 1048576,
+        "max_output_tokens": 32768,
+        "mode": "chat",
+        "output_cost_per_token": 1.4112e-07,
+        "source": "https://hips.com/api/models",
+        "supports_function_calling": true,
+        "supports_prompt_caching": true,
+        "supports_reasoning": true,
+        "supports_tool_choice": true,
+        "supports_vision": true,
+        "reasoning_effort_levels": [
+            "none",
+            "low",
+            "high",
+            "xhigh"
+        ]
+    },
+    "hips/qwen4-35b-a3b": {
+        "cache_read_input_token_cost": 2.352e-09,
+        "input_cost_per_token": 2.352e-08,
+        "litellm_provider": "hips",
+        "max_input_tokens": 1048576,
+        "max_output_tokens": 32768,
+        "mode": "chat",
+        "output_cost_per_token": 1.4112e-07,
+        "source": "https://hips.com/api/models",
+        "supports_function_calling": false,
+        "supports_prompt_caching": true,
+        "supports_reasoning": true,
+        "supports_tool_choice": false,
+        "supports_vision": true,
+        "reasoning_effort_levels": [
+            "none",
+            "low",
+            "high",
+            "xhigh"
+        ]
+    },
+    "hips/qwen3.6-40b-uncensor": {
+        "cache_read_input_token_cost": 1.96e-08,
+        "input_cost_per_token": 1.96e-07,
+        "litellm_provider": "hips",
+        "max_input_tokens": 262144,
+        "max_output_tokens": 32768,
+        "mode": "chat",
+        "output_cost_per_token": 2.94e-06,
+        "source": "https://hips.com/api/models",
+        "supports_function_calling": true,
+        "supports_prompt_caching": true,
+        "supports_reasoning": true,
+        "supports_tool_choice": true,
+        "supports_vision": true
+    },
     "hips/qwen3-embedding-8b": {
         "input_cost_per_token": 1.4e-08,
         "litellm_provider": "hips",
         "max_input_tokens": 32768,
         "mode": "embedding",
         "output_vector_size": 4096,
+        "source": "https://hips.com/api/models"
+    },
+    "hips/qwen3-embedding-0.6b": {
+        "input_cost_per_token": 2e-08,
+        "litellm_provider": "hips",
+        "max_input_tokens": 32767,
+        "mode": "embedding",
+        "output_vector_size": 1024,
         "source": "https://hips.com/api/models"
     },
     "hips/chatterbox-multilingual": {
@@ -52376,6 +52441,15 @@
             "/v1/images/edits"
         ]
     },
+    "hips/qwen-image-edit-2511-20b": {
+        "litellm_provider": "hips",
+        "mode": "image_edit",
+        "output_cost_per_image": 0.0196,
+        "source": "https://hips.com/api/models",
+        "supported_endpoints": [
+            "/v1/images/edits"
+        ]
+    },
     "hips/qwen-image-3.0-pro": {
         "litellm_provider": "hips",
         "mode": "image_generation",
@@ -52434,6 +52508,35 @@
         "supported_endpoints": [
             "/v1/images/generations",
             "/v1/images/edits"
+        ]
+    },
+    "hips/flux.2-klein-4b": {
+        "litellm_provider": "hips",
+        "mode": "image_generation",
+        "output_cost_per_image": 0.001125,
+        "source": "https://hips.com/api/models",
+        "supported_endpoints": [
+            "/v1/images/generations",
+            "/v1/images/edits"
+        ]
+    },
+    "hips/flux.2-klein-9b": {
+        "litellm_provider": "hips",
+        "mode": "image_generation",
+        "output_cost_per_image": 0.006165,
+        "source": "https://hips.com/api/models",
+        "supported_endpoints": [
+            "/v1/images/generations",
+            "/v1/images/edits"
+        ]
+    },
+    "hips/z-image-turbo-6.2b": {
+        "litellm_provider": "hips",
+        "mode": "image_generation",
+        "output_cost_per_image": 0.0049,
+        "source": "https://hips.com/api/models",
+        "supported_endpoints": [
+            "/v1/images/generations"
         ]
     },
     "hostinger_router/gpt-5.2": {
