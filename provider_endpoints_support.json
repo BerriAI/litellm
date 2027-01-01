@@ -33,6 +33,32 @@
     }
   },
   "providers": {
+    "ainestra": {
+      "display_name": "Ainestra Cloud (`ainestra`)",
+      "url": "https://docs.ainestracloud.com/",
+      "endpoints": {
+        "chat_completions": true,
+        "responses": true,
+        "text_completion": true,
+        "embeddings": false,
+        "image_generations": true,
+        "image_edits": true,
+        "audio_transcriptions": false,
+        "audio_speech": false,
+        "rerank": false,
+        "ocr": false,
+        "search": false,
+        "moderations": false,
+        "realtime": false,
+        "video_generations": true,
+        "batches": false,
+        "messages": true,
+        "interactions": false,
+        "systemone": false,
+        "a2a": false,
+        "generateContent": true
+      }
+    },
     "oathbreaker": {
       "display_name": "Oathbreaker (`oathbreaker`)",
       "url": "https://docs.litellm.ai/docs/providers/oathbreaker",
