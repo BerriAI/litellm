@@ -731,6 +731,7 @@ llama_models: Set[str] = set()
 nscale_models: Set[str] = set()
 nebius_models: Set[str] = set()
 nebius_embedding_models: Set[str] = set()
+agentgates_models: Final[set[str]] = set()  # mutable-ok: populated when the shared model catalog loads
 aiml_models: Set[str] = set()
 deepgram_models: Set[str] = set()
 elevenlabs_models: Set[str] = set()
@@ -922,6 +923,7 @@ def _provider_model_sets() -> Mapping[str, set[str]]:  # mutable-ok: live provid
             "novita": novita_models,
             "nebius": nebius_models,
             "nebius-embedding-models": nebius_embedding_models,
+            "agentgates": agentgates_models,
             "aiml": aiml_models,
             "assemblyai": assemblyai_models,
             "jina_ai": jina_ai_models,
@@ -1281,6 +1283,7 @@ def _known_models() -> frozenset[str]:
         | llama_models
         | featherless_ai_models
         | nscale_models
+        | agentgates_models
         | deepgram_models
         | elevenlabs_models
         | gradium_models
@@ -1427,6 +1430,7 @@ def _build_models_by_provider() -> dict[str, Collection[str]]:
         "scaledown": scaledown_models,
         "novita": novita_models,
         "nebius": nebius_models | nebius_embedding_models,
+        "agentgates": agentgates_models,
         "aiml": aiml_models,
         "assemblyai": assemblyai_models,
         "jina_ai": jina_ai_models,

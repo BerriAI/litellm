@@ -5079,6 +5079,7 @@ class LlmProviders(str, Enum):
     FAL_AI = "fal_ai"
     STABILITY = "stability"
     HEROKU = "heroku"
+    AGENTGATES = "agentgates"
     AIML = "aiml"
     COMETAPI = "cometapi"
     OCI = "oci"

@@ -37,6 +37,11 @@
       "max_completion_tokens": "max_tokens"
     }
   },
+  "agentgates": {
+    "base_url": "https://api.agentgates.ai/api/inference/v1",
+    "api_key_env": "AGENTGATES_API_KEY",
+    "api_base_env": "AGENTGATES_API_BASE"
+  },
   "apertis": {
     "base_url": "https://api.stima.tech/v1",
     "api_key_env": "STIMA_API_KEY",
