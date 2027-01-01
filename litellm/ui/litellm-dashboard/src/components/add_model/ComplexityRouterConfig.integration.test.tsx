@@ -445,6 +445,51 @@ describe("ComplexityRouterConfig", () => {
     );
   });
 
+  it.each([
+    [undefined, "Automatic"],
+    ["include", "Always send"],
+  ] as const)("should check the caller system prompt option for a stored %s", async (mode, checkedLabel) => {
+    const llmValue: ComplexityRouterConfigValue = {
+      ...defaultValue,
+      classifier_type: "llm",
+      classifier_llm_config: { model: "gpt-3.5-turbo", timeout_ms: 3000 },
+      classifier_caller_system_prompt: mode,
+    };
+    renderWithProviders(<ComplexityRouterConfig modelInfo={mockModelInfo} value={llmValue} onChange={vi.fn()} />);
+
+    openAutoRouterAdvanced("Classification Method");
+
+    expect(screen.getByRole("radio", { name: new RegExp(checkedLabel) })).toBeChecked();
+  });
+
+  it.each(["jev", "llm_v2"] as const)(
+    "should call onChange with the caller system prompt mode picked for %s",
+    async (classifierType) => {
+      const onChange = vi.fn();
+      const classifierValue: ComplexityRouterConfigValue = { ...defaultValue, classifier_type: classifierType };
+      renderWithProviders(
+        <ComplexityRouterConfig modelInfo={mockModelInfo} value={classifierValue} onChange={onChange} />,
+      );
+
+      openAutoRouterAdvanced("Classification Method");
+      fireEvent.click(screen.getByRole("radio", { name: /Never send/ }));
+
+      expect(onChange).toHaveBeenCalledWith(expect.objectContaining({ classifier_caller_system_prompt: "omit" }));
+    },
+  );
+
+  it.each(["heuristic", "capability"] as const)(
+    "should hide the caller system prompt options for %s",
+    async (classifierType) => {
+      const classifierValue: ComplexityRouterConfigValue = { ...defaultValue, classifier_type: classifierType };
+      renderWithProviders(
+        <ComplexityRouterConfig modelInfo={mockModelInfo} value={classifierValue} onChange={vi.fn()} />,
+      );
+      openAutoRouterAdvanced("Classification Method");
+      expect(screen.queryByText("Caller System Prompt")).not.toBeInTheDocument();
+    },
+  );
+
   it("should hide classifier context fields when classifier_type is heuristic", async () => {
     renderWithProviders(<ComplexityRouterConfig modelInfo={mockModelInfo} value={defaultValue} onChange={vi.fn()} />);
     openAutoRouterAdvanced("Classification Method");

@@ -19,3 +19,6 @@ export const usesLlmClassifier = (classifierType: ClassifierType): boolean =>
 
 export const usesClassifierContext = (classifierType: ClassifierType): boolean =>
   classifierType === "jev" || usesLlmClassifier(classifierType);
+
+export const usesCallerSystemPrompt = (classifierType: ClassifierType): boolean =>
+  classifierType !== "capability" && usesClassifierContext(classifierType);
