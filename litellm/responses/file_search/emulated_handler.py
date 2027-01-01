@@ -18,7 +18,7 @@ from asyncio import CancelledError
 from collections.abc import Generator, Iterable, Mapping, Sequence
 from contextlib import contextmanager
 from itertools import chain
-from typing import Final, TypeAlias, cast  # noqa: TID251  # see cast-ok markers
+from typing import Final, Literal, TypeAlias, cast  # noqa: TID251  # see cast-ok markers
 
 from pydantic import TypeAdapter
 
@@ -28,7 +28,10 @@ from litellm.litellm_core_utils.core_helpers import require_attributes
 from litellm.litellm_core_utils.hidden_params import served_from_cache
 from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLoggingObj
 from litellm.litellm_core_utils.prompt_templates.mid_conversation_system import parts_of
+from litellm.responses.mcp.round_billing import billed_for_every_round, summed_cost_breakdown
+from litellm.responses.streaming_iterator import AssembledResponsesAPIStreamingIterator
 from litellm.types.llms.openai import ResponseOutputItem, ResponsesAPIResponse
+from litellm.types.utils import CostBreakdown
 from litellm.types.vector_stores import VectorStoreSearchResult
 
 # Keep ToolParam broad so we stay compatible with both dict and Pydantic forms
@@ -296,15 +299,22 @@ def _build_file_citation_annotations(
     return annotations
 
 
+def _answer_status(response: ResponsesAPIResponse) -> Literal["completed", "incomplete"]:
+    return "incomplete" if getattr(response, "status", None) == "incomplete" else "completed"
+
+
 def _build_message_output(
     response_text: str,
     results: list[VectorStoreSearchResult],
+    status: Literal["completed", "incomplete"] = "completed",
 ) -> dict[str, object]:
     """Build the message output item with optional file_citation annotations."""
     annotations: Final = _build_file_citation_annotations(results, response_text)
     return {
+        "id": f"msg_{uuid.uuid4().hex[:24]}",
         "type": "message",
         "role": "assistant",
+        "status": status,
         "content": [
             {
                 "type": "output_text",
@@ -338,41 +348,55 @@ def _synthesize_responses_api_response(
     file_search_call_output: dict[str, object],
     message_output: dict[str, object],
     first_response: ResponsesAPIResponse | None = None,
+    first_breakdown: CostBreakdown | None = None,
+    final_breakdown: CostBreakdown | None = None,
 ) -> ResponsesAPIResponse:
     """
     Return a new ResponsesAPIResponse with:
       output[0] = file_search_call item
       output[1] = message item (with citations)
 
-    When first_response is provided, its response_cost is accumulated into the
-    synthesized _hidden_params so that billing callbacks see the total cost of
-    both provider calls that the emulated flow makes.
+    When first_response is provided, the response carries the usage and cost of
+    both provider calls, so billing sees the whole emulated request.
     """
     synthesized_output: Final[list[dict[str, object]]] = [file_search_call_output, message_output]
+    status: Final = _answer_status(original_response)
     synthesized: Final = ResponsesAPIResponse(
         id=getattr(original_response, "id", f"resp_{uuid.uuid4().hex}"),
         object="response",
         created_at=getattr(original_response, "created_at", int(time.time())),
-        status="completed",
+        status=status,
+        incomplete_details=getattr(original_response, "incomplete_details", None) if status == "incomplete" else None,
         model=getattr(original_response, "model", ""),
         output=cast(list[ResponseOutputItem | dict[str, object]], synthesized_output),  # cast-ok: list is invariant
         usage=getattr(original_response, "usage", None),
         error=None,
     )
     if hasattr(original_response, "_hidden_params"):
-        hidden: Final = dict(getattr(original_response, "_hidden_params") or {})
-        if first_response is not None and hasattr(first_response, "_hidden_params"):
-            first_hidden: Final[object] = getattr(first_response, "_hidden_params") or {}
-            first_cost: Final = (
-                first_hidden.get("response_cost")
-                if isinstance(first_hidden, dict)
-                else getattr(first_hidden, "response_cost", None)
-            )
-            if first_cost is not None:
-                current_cost: Final = hidden.get("response_cost") if isinstance(hidden, dict) else 0
-                hidden["response_cost"] = (current_cost or 0) + first_cost
-        synthesized.hidden_params = hidden
-    return synthesized
+        synthesized.hidden_params = dict(getattr(original_response, "_hidden_params") or {})
+    if first_response is None:
+        return synthesized
+    return billed_for_every_round(
+        first=first_response, first_breakdown=first_breakdown, final=synthesized, final_breakdown=final_breakdown
+    )
+
+
+def _round_breakdown(kwargs: Mapping[str, object]) -> CostBreakdown | None:
+    logging_obj: Final = kwargs.get("litellm_logging_obj")
+    return logging_obj.cost_breakdown if isinstance(logging_obj, LiteLLMLoggingObj) else None
+
+
+def _as_requested(
+    response: ResponsesAPIResponse, kwargs: Mapping[str, object]
+) -> ResponsesAPIResponse | AssembledResponsesAPIStreamingIterator:
+    if kwargs.get("stream") is not True:
+        return response
+    return AssembledResponsesAPIStreamingIterator(
+        response=response,
+        logging_obj=cast(LiteLLMLoggingObj, kwargs["litellm_logging_obj"]),  # cast-ok: responses() always sets it
+        litellm_metadata=cast(Mapping[str, object] | None, kwargs.get("litellm_metadata")),  # cast-ok: router metadata
+        custom_llm_provider=cast(str | None, kwargs.get("custom_llm_provider")),  # cast-ok: responses() resolved it
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -408,7 +432,7 @@ def _prepare_emulated_file_search_call(
     updated_kwargs: dict[str, object] = kwargs
     if original_stream:
         verbose_logger.debug(
-            "Streaming is not yet supported for emulated file_search. Disabling stream for this request."
+            "emulated file_search runs its provider calls unstreamed and streams the assembled response back"
         )
         updated_kwargs = {**kwargs, "stream": False}
 
@@ -524,7 +548,7 @@ async def aresponses_with_emulated_file_search(
     tools: Iterable[ToolParam] | None = None,
     # Pass-through params — forwarded as-is to the underlying aresponses call
     **kwargs: object,  # kwargs-ok: pass-through params forwarded as-is to the underlying aresponses call
-) -> ResponsesAPIResponse:
+) -> ResponsesAPIResponse | AssembledResponsesAPIStreamingIterator:
     """
     Emulated file_search for providers that don't support it natively.
 
@@ -554,6 +578,7 @@ async def aresponses_with_emulated_file_search(
         )
     finally:
         is_internal_call.set(_prev_internal)
+    first_breakdown: Final = _round_breakdown(call_kwargs)
 
     # 3. Look for a file_search function_call in the output
     file_search_calls: Final = [
@@ -576,7 +601,7 @@ async def aresponses_with_emulated_file_search(
         # Return as-is wrapped in OpenAI format.
         call_id: Final = f"fs_{uuid.uuid4().hex[:24]}"
         response_text = _extract_text_from_responses_output(first_response)
-        return _synthesize_responses_api_response(
+        direct_answer: Final = _synthesize_responses_api_response(
             original_response=first_response,
             file_search_call_output=_build_file_search_call_output(
                 call_id=call_id,
@@ -584,8 +609,9 @@ async def aresponses_with_emulated_file_search(
                 results=None,
                 include_search_results=False,
             ),
-            message_output=_build_message_output(response_text, []),
+            message_output=_build_message_output(response_text, [], _answer_status(first_response)),
         )
+        return _as_requested(direct_answer, kwargs)
 
     with _first_round_billed_on_failure(kwargs.get("litellm_logging_obj"), first_response):
         # 4. Execute each file_search tool call
@@ -619,11 +645,20 @@ async def aresponses_with_emulated_file_search(
             )
         finally:
             is_internal_call.set(_prev_internal)
+        final_breakdown: Final = _round_breakdown(call_kwargs)
+        logging_obj: Final = call_kwargs.get("litellm_logging_obj")
+        if isinstance(logging_obj, LiteLLMLoggingObj):
+            logging_obj.cost_breakdown = summed_cost_breakdown(
+                first=first_response,
+                first_breakdown=first_breakdown,
+                final=final_response,
+                final_breakdown=final_breakdown,
+            )
 
         # 7. Synthesize OpenAI-format output
         response_text = _extract_text_from_responses_output(final_response)
 
-        return _synthesize_responses_api_response(
+        answer: Final = _synthesize_responses_api_response(
             original_response=final_response,
             file_search_call_output=_build_file_search_call_output(
                 call_id=file_search_call_id,
@@ -631,6 +666,9 @@ async def aresponses_with_emulated_file_search(
                 results=all_results,
                 include_search_results=_include_search_results,
             ),
-            message_output=_build_message_output(response_text, all_results),
+            message_output=_build_message_output(response_text, all_results, _answer_status(final_response)),
             first_response=first_response,
+            first_breakdown=first_breakdown,
+            final_breakdown=final_breakdown,
         )
+        return _as_requested(answer, kwargs)

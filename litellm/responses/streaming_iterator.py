@@ -67,6 +67,7 @@ from litellm.litellm_core_utils.core_helpers import (
     stamp_litellm_bill_on_usage,
 )
 from litellm.litellm_core_utils.exception_mapping_utils import mapped_stream_exception, with_deployment_debug_info
+from litellm.litellm_core_utils.hidden_params import PricedAtStreamEnd, served_from_cache
 from litellm.litellm_core_utils.internal_call_metadata import (
     is_background_response,
     requests_background,
@@ -793,17 +794,18 @@ class BaseResponsesAPIStreamingIterator:
             use_default_image_token_count=failed,
         )
 
+    def _deferred_price(self, response: ResponsesAPIResponse) -> UncachedPrice:
+        if self._completed_response_cache_hit:
+            return UncachedPrice(0.0, None)
+        return self.logging_obj.uncached_price(response)
+
     def _deferred_logging_dispatch(
         self, logging_coroutine: Coroutine[object, object, None], logging_response: object
     ) -> BilledRoundsDispatch | Coroutine[object, object, None]:
         response: Final[object] = getattr(logging_response, "response", None)
         if not isinstance(response, ResponsesAPIResponse):
             return logging_coroutine
-        price: Final = (
-            UncachedPrice(0.0, None)
-            if self._completed_response_cache_hit
-            else self.logging_obj.uncached_price(response)
-        )
+        price: Final = self._deferred_price(response)
         usage: Final = ResponseAPILoggingUtils.transform_response_api_usage_to_chat_usage(response.usage)
         spend: Final = BilledRoundsSpend(
             usage_with_service_tier(usage, served_service_tier(response, usage)),
@@ -1839,7 +1841,7 @@ class MockResponsesAPIStreamingIterator(BaseResponsesAPIStreamingIterator):
         request_data: dict[str, object] | None = None,
         call_type: str | None = None,
     ):
-        self.sync_stream_cleanup: Final = SyncStreamCleanup()
+        self.sync_stream_cleanup = SyncStreamCleanup()
         transformed: Final = responses_api_provider_config.transform_response_api_response(
             model=model,
             raw_response=response,
@@ -1867,7 +1869,7 @@ class MockResponsesAPIStreamingIterator(BaseResponsesAPIStreamingIterator):
     def _set_events_from_response(
         self,
         transformed: ResponsesAPIResponse,
-        logging_obj: LiteLLMLoggingObj,
+        logging_obj: LiteLLMLoggingObj | None,
     ) -> None:
         self._events: Sequence[ResponsesAPIStreamingResponse] = build_synthetic_response_events(
             transformed=transformed,
@@ -1948,6 +1950,68 @@ class MockResponsesAPIStreamingIterator(BaseResponsesAPIStreamingIterator):
             self.completed_response = evt
             self._log_completed_response(is_async=False)
         return evt
+
+
+class AssembledResponsesAPIStreamingIterator(PricedAtStreamEnd, MockResponsesAPIStreamingIterator):
+    """Fake a stream from a response litellm assembled from several upstream rounds, such as the emulated
+    file_search answer, so a caller that asked to stream gets events instead of one finished object. The replay
+    bills what the rounds already billed, since repricing their summed usage misses what the usage does not show,
+    such as a round the cache served for free or a built-in tool no provider ran, and a client that leaves before
+    reading to the end still owes it, since every round ran before the first event."""
+
+    _rounds_bill: float | None = None
+
+    def __init__(
+        self,
+        response: ResponsesAPIResponse,
+        logging_obj: LiteLLMLoggingObj,
+        litellm_metadata: Mapping[str, object] | None = None,
+        custom_llm_provider: str | None = None,
+    ) -> None:
+        BaseResponsesAPIStreamingIterator.__init__(
+            self,
+            response=httpx.Response(200),
+            model=response.model or "",
+            responses_api_provider_config=None,
+            logging_obj=logging_obj,
+            litellm_metadata=None if litellm_metadata is None else {**litellm_metadata},
+            custom_llm_provider=custom_llm_provider,
+            call_type=CallTypes.responses.value,
+        )
+        self.sync_stream_cleanup = SyncStreamCleanup()
+        assembled: Final = ResponsesAPIRequestUtils.update_responses_api_response_id_with_model_id(
+            responses_api_response=response,
+            custom_llm_provider=custom_llm_provider,
+            litellm_metadata=litellm_metadata,
+        )
+        bill: Final = assembled.hidden_params.get("response_cost")
+        usage: Final = assembled.usage
+        if isinstance(bill, bool) or not isinstance(bill, (int, float)) or not isinstance(usage, ResponseAPIUsage):
+            self._set_events_from_response(transformed=assembled, logging_obj=logging_obj)
+            return
+        stamp_litellm_bill_on_usage(assembled, usage, float(bill), custom_llm_provider)
+        self._rounds_bill = float(bill)
+        self._completed_response_cache_hit = True if bill == 0 and served_from_cache(assembled) else None
+        chat_usage: Final = ResponseAPILoggingUtils.transform_response_api_usage_to_chat_usage(usage)
+        logging_obj.record_billed_rounds_for_failure(
+            BilledRoundsSpend(chat_usage, self._rounds_bill, logging_obj.cost_breakdown),
+            served_service_tier(assembled, chat_usage),
+        )
+        self._set_events_from_response(transformed=assembled, logging_obj=None)
+
+    def _deferred_price(self, response: ResponsesAPIResponse) -> UncachedPrice:
+        if self._rounds_bill is None:
+            return super()._deferred_price(response)
+        return UncachedPrice(self._rounds_bill, self.logging_obj.cost_breakdown)
+
+    def partial_response_on_disconnect(self) -> ResponseIncompleteEvent | None:
+        assembled: Final = getattr(self.completed_response, "response", None)
+        if self._completed_response_logged or not isinstance(assembled, ResponsesAPIResponse):
+            return None
+        return ResponseIncompleteEvent(
+            type=ResponsesAPIStreamEvents.RESPONSE_INCOMPLETE,
+            response=assembled.model_copy(update={"status": "incomplete"}),
+        )
 
 
 class CachedResponsesAPIStreamingIterator(BaseResponsesAPIStreamingIterator):
@@ -2517,6 +2581,8 @@ def opening_item_payload(payload: Mapping[str, object]) -> Mapping[str, object]:
             return {**payload, "input": ""}
         case "reasoning":
             return {**payload, "summary": []}
+        case "file_search_call":
+            return {**payload, "status": "in_progress", "queries": [], "results": None, "search_results": None}
         case _:
             return payload
 
@@ -2629,6 +2695,26 @@ def build_synthetic_response_events(
                         "output_index": output_index,
                         "input": tool_input,
                     }
+                )
+            )
+        elif item_type == "file_search_call":
+            events.extend(
+                (
+                    openai_types.FileSearchCallInProgressEvent(
+                        type=openai_types.ResponsesAPIStreamEvents.FILE_SEARCH_CALL_IN_PROGRESS,
+                        item_id=item_id,
+                        output_index=output_index,
+                    ),
+                    openai_types.FileSearchCallSearchingEvent(
+                        type=openai_types.ResponsesAPIStreamEvents.FILE_SEARCH_CALL_SEARCHING,
+                        item_id=item_id,
+                        output_index=output_index,
+                    ),
+                    openai_types.FileSearchCallCompletedEvent(
+                        type=openai_types.ResponsesAPIStreamEvents.FILE_SEARCH_CALL_COMPLETED,
+                        item_id=item_id,
+                        output_index=output_index,
+                    ),
                 )
             )
         elif item_type == "reasoning":

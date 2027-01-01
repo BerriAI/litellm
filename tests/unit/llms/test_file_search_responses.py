@@ -15,25 +15,24 @@ Coverage:
 import asyncio
 import base64
 import logging
+from collections.abc import Callable, Coroutine, Mapping, Sequence
 from datetime import datetime
 from importlib import import_module
 from types import MappingProxyType
-from collections.abc import Callable, Coroutine, Mapping
 from typing import Any, Dict, Final, List, Optional, cast
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import httpx
 import pytest
 import respx
+from httpx import Response
+from pydantic import BaseModel, ConfigDict
 
 import litellm
+from litellm.caching.caching import Cache, LiteLLMCacheType
+from litellm.integrations.custom_logger import CustomLogger
 from litellm.litellm_core_utils.litellm_logging import Logging
 from litellm.litellm_core_utils.logging_worker import GLOBAL_LOGGING_WORKER
-from litellm.proxy.utils import _failure_fields_to_lift
-from litellm.integrations.custom_logger import CustomLogger
-from litellm.types.llms.openai import ResponsesAPIResponse
-from litellm.types.utils import ModelResponse, StandardLoggingPayload, Usage
-
 from litellm.litellm_core_utils.prompt_templates.file_id_utils import (
     _decode_vector_store_ids_in_tools,
     update_responses_tools_with_model_file_ids,
@@ -41,6 +40,11 @@ from litellm.litellm_core_utils.prompt_templates.file_id_utils import (
 from litellm.llms.base_llm.responses.transformation import BaseResponsesAPIConfig
 from litellm.llms.openai.responses.transformation import OpenAIResponsesAPIConfig
 from litellm.proxy._types import UserAPIKeyAuth
+from litellm.proxy.utils import _failure_fields_to_lift
+from litellm.responses.streaming_iterator import partial_responses_incomplete_event_on_disconnect
+from litellm.types.llms.openai import OutputTextDeltaEvent, ResponsesAPIResponse
+from litellm.types.utils import ModelResponse, StandardLoggingPayload, Usage
+from litellm.vector_stores.vector_store_registry import VectorStoreRegistry
 
 # ---------------------------------------------------------------------------
 # Helpers
@@ -1138,6 +1142,462 @@ class TestEmulatedFileSearchHandler:
         )
 
 
+_FS_MODEL: Final = "anthropic/claude-haiku-5-5"
+_FS_STORE: Final = "vs_zephyr_docs"
+_FS_QUESTION: Final = "What is the Zephyr warehouse code?"
+_FS_ANSWER: Final = "The Zephyr warehouse code is ZX-4471."
+_FS_SEARCH_ROUND: Final = {
+    "id": "msg_fs_search_round",
+    "type": "message",
+    "role": "assistant",
+    "model": "claude-haiku-5-5",
+    "content": [
+        {
+            "type": "tool_use",
+            "id": "toolu_fs_search",
+            "name": "litellm_file_search",
+            "input": {"queries": ["Zephyr warehouse code"]},
+        }
+    ],
+    "stop_reason": "tool_use",
+    "stop_sequence": None,
+    "usage": {"input_tokens": 412, "output_tokens": 38},
+}
+_FS_ANSWER_ROUND: Final = {
+    "id": "msg_fs_answer_round",
+    "type": "message",
+    "role": "assistant",
+    "model": "claude-haiku-5-5",
+    "content": [{"type": "text", "text": _FS_ANSWER}],
+    "stop_reason": "end_turn",
+    "stop_sequence": None,
+    "usage": {"input_tokens": 530, "output_tokens": 17},
+}
+_FS_SEARCH_PAGE: Final = {
+    "object": "vector_store.search_results.page",
+    "search_query": ["Zephyr warehouse code"],
+    "data": [
+        {
+            "file_id": "file-zephyr",
+            "filename": "zephyr.txt",
+            "score": 0.82,
+            "attributes": {},
+            "content": [{"type": "text", "text": "The Zephyr warehouse code is ZX-4471."}],
+        }
+    ],
+    "has_more": False,
+    "next_page": None,
+}
+
+
+class _RowRecorder(CustomLogger):
+    def __init__(self) -> None:
+        super().__init__()
+        self.logged: tuple[StandardLoggingPayload, ...] = ()
+        self.responses: tuple[object, ...] = ()
+        self.client_usage_cost: float | None = None
+        self.failed: tuple[StandardLoggingPayload, ...] = ()
+        self.first_row: Final = asyncio.Event()
+
+    async def async_log_success_event(
+        self, kwargs: Mapping[str, object], response_obj: object, start_time: datetime, end_time: datetime
+    ) -> None:
+        self.logged = (*self.logged, kwargs["standard_logging_object"])
+        self.responses = (*self.responses, response_obj)
+        self.first_row.set()
+
+    async def async_log_failure_event(
+        self, kwargs: Mapping[str, object], response_obj: object, start_time: datetime, end_time: datetime
+    ) -> None:
+        self.failed = (*self.failed, kwargs["standard_logging_object"])
+
+    async def rows(self) -> tuple[StandardLoggingPayload, ...]:
+        await asyncio.wait_for(self.first_row.wait(), timeout=10)
+        await asyncio.wait_for(GLOBAL_LOGGING_WORKER.flush(), timeout=10)
+        return self.logged
+
+
+class _RoundUsage(BaseModel):
+    model_config = ConfigDict(frozen=True)
+
+    input_tokens: int
+    output_tokens: int
+
+
+_RoundBody = Mapping[str, object]
+_ServeRounds = Callable[[Sequence[_RoundBody]], None]
+
+
+def _round_cost(round_body: _RoundBody) -> float:
+    usage: Final = _RoundUsage.model_validate(round_body["usage"])
+    prompt_cost, completion_cost = litellm.cost_per_token(
+        model="claude-haiku-5-5",
+        custom_llm_provider="anthropic",
+        prompt_tokens=usage.input_tokens,
+        completion_tokens=usage.output_tokens,
+    )
+    return prompt_cost + completion_cost
+
+
+@pytest.fixture
+def anthropic_rounds(respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch) -> _ServeRounds:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    monkeypatch.setenv("DISABLE_AIOHTTP_TRANSPORT", "True")
+    litellm.in_memory_llm_clients_cache.flush_cache()
+    registry: Final = VectorStoreRegistry()
+    registry.load_vector_stores_from_config(
+        [
+            {
+                "vector_store_name": "zephyr-docs",
+                "litellm_params": {
+                    "vector_store_id": _FS_STORE,
+                    "custom_llm_provider": "openai",
+                    "api_key": "fs-stream-test-key",
+                },
+            }
+        ]
+    )
+    monkeypatch.setattr(litellm, "vector_store_registry", registry)
+    respx_mock.post(f"https://api.openai.com/v1/vector_stores/{_FS_STORE}/search").mock(
+        return_value=Response(200, json=_FS_SEARCH_PAGE)
+    )
+
+    def serve(rounds: Sequence[_RoundBody]) -> None:
+        respx_mock.post("https://api.anthropic.com/v1/messages").mock(
+            side_effect=[Response(200, json=round_body) for round_body in rounds]
+        )
+
+    return serve
+
+
+def _streamed_text(events: Sequence[object]) -> str:
+    return "".join(event.delta for event in events if isinstance(event, OutputTextDeltaEvent))
+
+
+async def _emulated_file_search_row(stream: bool, call_id: str, **kwargs: object) -> StandardLoggingPayload:
+    return (await _logged_emulated_file_search(stream, call_id, **kwargs)).logged[0]
+
+
+async def _logged_emulated_file_search(stream: bool, call_id: str, **kwargs: object) -> _RowRecorder:
+    recorder: Final = _RowRecorder()
+    response = await litellm.aresponses(
+        model=_FS_MODEL,
+        input=_FS_QUESTION,
+        tools=[{"type": "file_search", "vector_store_ids": [_FS_STORE]}],
+        stream=stream,
+        api_key="fs-stream-test-key",
+        litellm_logging_obj=Logging(
+            model=_FS_MODEL,
+            messages=[{"role": "user", "content": _FS_QUESTION}],
+            stream=stream,
+            call_type="aresponses",
+            start_time=datetime(2026, 1, 1),
+            litellm_call_id=call_id,
+            function_id=call_id,
+            dynamic_async_success_callbacks=[recorder],
+        ),
+        **kwargs,
+    )
+    events: Final = [event async for event in response] if stream else []
+    final: Final = events[-1].response if stream else response
+    client_text: Final = _streamed_text(events) if stream else final.model_dump()["output"][1]["content"][0]["text"]
+    assert client_text == _FS_ANSWER
+    recorder.client_usage_cost = final.usage.cost
+    assert len(await recorder.rows()) == 1
+    return recorder
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "rounds",
+    [(_FS_SEARCH_ROUND, _FS_ANSWER_ROUND), (_FS_ANSWER_ROUND,)],
+    ids=["model_searched", "model_answered_without_searching"],
+)
+async def test_streamed_emulated_file_search_streams_the_answer_and_completes(
+    anthropic_rounds: _ServeRounds, rounds: tuple[_RoundBody, ...]
+) -> None:
+    anthropic_rounds(rounds)
+
+    stream = await litellm.aresponses(
+        model=_FS_MODEL,
+        input=_FS_QUESTION,
+        tools=[{"type": "file_search", "vector_store_ids": [_FS_STORE]}],
+        stream=True,
+        api_key="fs-stream-test-key",
+    )
+    events: Final = [event async for event in stream]
+
+    assert events[0].type == "response.created"
+    assert events[-1].type == "response.completed"
+    assert _streamed_text(events) == _FS_ANSWER
+    output: Final = events[-1].response.model_dump()["output"]
+    assert [item["type"] for item in output] == ["file_search_call", "message"]
+    assert output[1]["content"][0]["text"] == _FS_ANSWER
+
+
+def test_sync_streamed_emulated_file_search_streams_the_answer_and_completes(anthropic_rounds: _ServeRounds) -> None:
+    anthropic_rounds((_FS_SEARCH_ROUND, _FS_ANSWER_ROUND))
+
+    stream = litellm.responses(
+        model=_FS_MODEL,
+        input=_FS_QUESTION,
+        tools=[{"type": "file_search", "vector_store_ids": [_FS_STORE]}],
+        stream=True,
+        api_key="fs-stream-test-key",
+    )
+    events: Final = list(stream)
+
+    assert events[-1].type == "response.completed"
+    assert _streamed_text(events) == _FS_ANSWER
+    citations: Final = events[-1].response.model_dump()["output"][1]["content"][0]["annotations"]
+    assert [citation["file_id"] for citation in citations] == ["file-zephyr"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stream", [True, False], ids=["streamed", "not_streamed"])
+async def test_emulated_file_search_logs_one_row_billing_both_rounds(anthropic_rounds: _ServeRounds, stream: bool) -> None:
+    anthropic_rounds((_FS_SEARCH_ROUND, _FS_ANSWER_ROUND))
+    row: Final = await _emulated_file_search_row(stream, f"fs-rounds-{stream}")
+
+    both_rounds: Final = _round_cost(_FS_SEARCH_ROUND) + _round_cost(_FS_ANSWER_ROUND)
+    assert (row["prompt_tokens"], row["completion_tokens"]) == (412 + 530, 38 + 17)
+    assert row["response_cost"] == pytest.approx(both_rounds)
+    assert row["cost_breakdown"]["total_cost"] == pytest.approx(both_rounds)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stream", [True, False], ids=["streamed", "not_streamed"])
+async def test_emulated_file_search_charges_a_fixed_margin_once_per_request(
+    anthropic_rounds: _ServeRounds, monkeypatch: pytest.MonkeyPatch, stream: bool
+) -> None:
+    monkeypatch.setattr(litellm, "cost_margin_config", {"anthropic": {"fixed_amount": 0.01}})
+    anthropic_rounds((_FS_SEARCH_ROUND, _FS_ANSWER_ROUND))
+
+    recorder: Final = await _logged_emulated_file_search(stream, f"fs-margin-{stream}")
+
+    billed_once: Final = _round_cost(_FS_SEARCH_ROUND) + _round_cost(_FS_ANSWER_ROUND) + 0.01
+    assert recorder.logged[0]["response_cost"] == pytest.approx(billed_once)
+    assert recorder.client_usage_cost == pytest.approx(billed_once)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stream", [True, False], ids=["streamed", "not_streamed"])
+async def test_emulated_file_search_served_from_the_cache_bills_nothing(
+    anthropic_rounds: _ServeRounds, monkeypatch: pytest.MonkeyPatch, stream: bool
+) -> None:
+    monkeypatch.setattr(litellm, "cache", Cache(type=LiteLLMCacheType.LOCAL))
+    anthropic_rounds((_FS_SEARCH_ROUND, _FS_ANSWER_ROUND))
+    await _emulated_file_search_row(False, f"fs-cache-warm-{stream}", caching=True)
+
+    row: Final = await _emulated_file_search_row(stream, f"fs-cache-hit-{stream}", caching=True)
+
+    assert (row["response_cost"], row["cache_hit"]) == (0.0, True)
+
+
+@pytest.mark.asyncio
+async def test_streamed_emulated_file_search_text_deltas_point_at_the_message_item(anthropic_rounds: _ServeRounds) -> None:
+    anthropic_rounds((_FS_SEARCH_ROUND, _FS_ANSWER_ROUND))
+
+    stream = await litellm.aresponses(
+        model=_FS_MODEL,
+        input=_FS_QUESTION,
+        tools=[{"type": "file_search", "vector_store_ids": [_FS_STORE]}],
+        stream=True,
+        api_key="fs-stream-test-key",
+    )
+    events: Final = [event async for event in stream]
+
+    message: Final = events[-1].response.model_dump()["output"][1]
+    delta_item_ids: Final = {event.item_id for event in events if event.type == "response.output_text.delta"}
+    assert message["id"]
+    assert delta_item_ids == {message["id"]}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stream", [True, False], ids=["streamed", "not_streamed"])
+async def test_emulated_file_search_answer_stays_out_of_callbacks_with_message_logging_off(
+    anthropic_rounds: _ServeRounds, monkeypatch: pytest.MonkeyPatch, stream: bool
+) -> None:
+    monkeypatch.setattr(litellm, "turn_off_message_logging", True)
+    anthropic_rounds((_FS_SEARCH_ROUND, _FS_ANSWER_ROUND))
+
+    recorder: Final = await _logged_emulated_file_search(stream, f"fs-redacted-{stream}")
+
+    logged_response: Final = recorder.responses[0]
+    assert isinstance(logged_response, litellm.ResponsesAPIResponse)
+    assert _FS_ANSWER not in logged_response.model_dump_json()
+    assert recorder.logged[0]["response_cost"] == pytest.approx(
+        _round_cost(_FS_SEARCH_ROUND) + _round_cost(_FS_ANSWER_ROUND)
+    )
+
+
+@pytest.mark.asyncio
+async def test_streamed_emulated_file_search_bills_every_round_when_the_client_leaves_before_reading(
+    anthropic_rounds: _ServeRounds,
+) -> None:
+    anthropic_rounds((_FS_SEARCH_ROUND, _FS_ANSWER_ROUND))
+
+    stream = await litellm.aresponses(
+        model=_FS_MODEL,
+        input=_FS_QUESTION,
+        tools=[{"type": "file_search", "vector_store_ids": [_FS_STORE]}],
+        stream=True,
+        api_key="fs-stream-test-key",
+    )
+    cut_off: Final = partial_responses_incomplete_event_on_disconnect(stream)
+
+    assert cut_off is not None
+    usage: Final = cut_off.response.usage
+    assert (usage.input_tokens, usage.output_tokens) == (412 + 530, 38 + 17)
+    assert usage.cost == pytest.approx(_round_cost(_FS_SEARCH_ROUND) + _round_cost(_FS_ANSWER_ROUND))
+
+
+@pytest.mark.asyncio
+async def test_streamed_emulated_file_search_read_to_the_end_leaves_nothing_to_bill_on_disconnect(
+    anthropic_rounds: _ServeRounds,
+) -> None:
+    anthropic_rounds((_FS_SEARCH_ROUND, _FS_ANSWER_ROUND))
+
+    stream = await litellm.aresponses(
+        model=_FS_MODEL,
+        input=_FS_QUESTION,
+        tools=[{"type": "file_search", "vector_store_ids": [_FS_STORE]}],
+        stream=True,
+        api_key="fs-stream-test-key",
+    )
+    _ = [event async for event in stream]
+
+    assert partial_responses_incomplete_event_on_disconnect(stream) is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stream", ["true", 1], ids=["string_true", "int_one"])
+async def test_emulated_file_search_with_a_non_boolean_stream_answers_in_one_response(
+    anthropic_rounds: _ServeRounds, stream: str | int
+) -> None:
+    anthropic_rounds((_FS_SEARCH_ROUND, _FS_ANSWER_ROUND))
+
+    response = await litellm.aresponses(
+        model=_FS_MODEL,
+        input=_FS_QUESTION,
+        tools=[{"type": "file_search", "vector_store_ids": [_FS_STORE]}],
+        stream=stream,
+        api_key="fs-stream-test-key",
+    )
+
+    assert isinstance(response, litellm.ResponsesAPIResponse)
+    assert response.model_dump()["output"][1]["content"][0]["text"] == _FS_ANSWER
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stream", [True, False], ids=["streamed", "not_streamed"])
+async def test_emulated_file_search_answer_cut_off_by_max_output_tokens_reports_incomplete(
+    anthropic_rounds: _ServeRounds, stream: bool
+) -> None:
+    anthropic_rounds((_FS_SEARCH_ROUND, {**_FS_ANSWER_ROUND, "stop_reason": "max_tokens"}))
+
+    response = await litellm.aresponses(
+        model=_FS_MODEL,
+        input=_FS_QUESTION,
+        tools=[{"type": "file_search", "vector_store_ids": [_FS_STORE]}],
+        stream=stream,
+        api_key="fs-stream-test-key",
+        max_output_tokens=17,
+    )
+    events: Final = [event async for event in response] if stream else []
+    final: Final = events[-1].response if stream else response
+
+    if stream:
+        assert events[-1].type == "response.incomplete"
+    dumped: Final = final.model_dump()
+    assert (dumped["status"], dumped["incomplete_details"]["reason"]) == ("incomplete", "max_output_tokens")
+    assert dumped["output"][1]["status"] == "incomplete"
+
+
+@pytest.mark.asyncio
+async def test_streamed_emulated_file_search_reports_the_search_progress_like_native_file_search(
+    anthropic_rounds: _ServeRounds,
+) -> None:
+    anthropic_rounds((_FS_SEARCH_ROUND, _FS_ANSWER_ROUND))
+
+    stream = await litellm.aresponses(
+        model=_FS_MODEL,
+        input=_FS_QUESTION,
+        tools=[{"type": "file_search", "vector_store_ids": [_FS_STORE]}],
+        stream=True,
+        api_key="fs-stream-test-key",
+    )
+    events: Final = [event async for event in stream]
+
+    search_call_id: Final = events[-1].response.model_dump()["output"][0]["id"]
+    search_events: Final = [
+        (event.type, event.item.id if hasattr(event, "item") else event.item_id)
+        for event in events
+        if getattr(event, "output_index", None) == 0
+    ]
+    opened: Final = next(event for event in events if event.type == "response.output_item.added").item.model_dump()
+    assert (opened["status"], opened["queries"]) == ("in_progress", [])
+    assert search_events == [
+        ("response.output_item.added", search_call_id),
+        ("response.file_search_call.in_progress", search_call_id),
+        ("response.file_search_call.searching", search_call_id),
+        ("response.file_search_call.completed", search_call_id),
+        ("response.output_item.done", search_call_id),
+    ]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("events_read", [None, 3], ids=["refused_after_the_end", "refused_mid_stream"])
+async def test_a_streamed_emulated_file_search_a_post_call_guardrail_blocks_bills_only_its_rounds(
+    anthropic_rounds: _ServeRounds, events_read: int | None
+) -> None:
+    from litellm.exceptions import GuardrailRaisedException
+    from litellm.proxy.common_request_processing import ProxyBaseLLMRequestProcessing
+    from litellm.proxy.utils import ProxyLogging
+
+    anthropic_rounds((_FS_SEARCH_ROUND, _FS_ANSWER_ROUND))
+    recorder: Final = _RowRecorder()
+    logging_obj: Final = Logging(
+        model=_FS_MODEL,
+        messages=[{"role": "user", "content": _FS_QUESTION}],
+        stream=True,
+        call_type="aresponses",
+        start_time=datetime(2026, 1, 1),
+        litellm_call_id="fs-stream-guardrail-blocked",
+        function_id="fs-stream-guardrail-blocked",
+        dynamic_async_success_callbacks=[recorder],
+        dynamic_async_failure_callbacks=[recorder],
+        kwargs={"tools": [{"type": "file_search", "vector_store_ids": [_FS_STORE]}]},
+    )
+    blocked: Final = GuardrailRaisedException(guardrail_name="output-policy", message="blocked")
+
+    stream: Final = await litellm.aresponses(
+        model=_FS_MODEL,
+        input=_FS_QUESTION,
+        tools=[{"type": "file_search", "vector_store_ids": [_FS_STORE]}],
+        stream=True,
+        api_key="fs-stream-test-key",
+        litellm_logging_obj=logging_obj,
+    )
+    ProxyBaseLLMRequestProcessing(data={})._arm_deferred_stream_dispatch(
+        response=stream, route_type="aresponses", user_api_key_dict=MagicMock(), logging_obj=logging_obj
+    )
+    if events_read is None:
+        assert _streamed_text([event async for event in stream]) == _FS_ANSWER
+    else:
+        assert len([await anext(stream) for _ in range(events_read)]) == events_read
+    ProxyLogging._discard_deferred_stream_logging_for_failure({"litellm_logging_obj": logging_obj}, blocked)
+    ProxyLogging.fire_deferred_stream_logging({"litellm_logging_obj": logging_obj})
+    await logging_obj.async_failure_handler(blocked, "blocked by output-policy")
+    await asyncio.wait_for(GLOBAL_LOGGING_WORKER.flush(), timeout=10)
+
+    both_rounds: Final = _round_cost(_FS_SEARCH_ROUND) + _round_cost(_FS_ANSWER_ROUND)
+    assert recorder.logged == ()
+    assert len(recorder.failed) == 1
+    assert recorder.failed[0]["response_cost"] == pytest.approx(both_rounds)
+    assert recorder.failed[0]["cost_breakdown"]["total_cost"] == pytest.approx(both_rounds)
+
+
 # ---------------------------------------------------------------------------
 # I-series: emulated file_search bills the paid rounds of a request that ends early
 # ---------------------------------------------------------------------------
@@ -1190,7 +1650,7 @@ def _overloaded() -> httpx.Response:
     return httpx.Response(529, json={"type": "error", "error": {"type": "overloaded_error", "message": "Overloaded"}})
 
 
-def _round_cost(usage: tuple[int, int]) -> float:
+def _early_end_round_cost(usage: tuple[int, int]) -> float:
     return litellm.completion_cost(
         completion_response=ModelResponse(
             model="claude-haiku-5-5", usage=Usage(prompt_tokens=usage[0], completion_tokens=usage[1], total_tokens=sum(usage))
@@ -1307,7 +1767,7 @@ async def test_emulated_file_search_bills_the_paid_first_round_when_the_follow_u
     assert anthropic.call_count == 2
     billed_tokens, billed_cost = _billed_on_failure(logging_obj)
     assert billed_tokens == (610, 71)
-    assert billed_cost == pytest.approx(_round_cost((610, 71)))
+    assert billed_cost == pytest.approx(_early_end_round_cost((610, 71)))
     assert billed_cost > 0
 
 
@@ -1340,7 +1800,7 @@ async def test_emulated_file_search_bills_the_paid_first_round_when_the_request_
 
     billed_tokens, billed_cost = _billed_on_failure(logging_obj)
     assert billed_tokens == (610, 71)
-    assert billed_cost == pytest.approx(_round_cost((610, 71)))
+    assert billed_cost == pytest.approx(_early_end_round_cost((610, 71)))
 
 
 @pytest.mark.asyncio
@@ -1365,13 +1825,14 @@ async def test_emulated_file_search_failing_every_router_retry_bills_each_paid_f
     assert anthropic.call_count == 4
     billed_tokens, billed_cost = _billed_on_failure(logging_obj)
     assert billed_tokens == (610 + 640, 71 + 80)
-    assert billed_cost == pytest.approx(_round_cost((610, 71)) + _round_cost((640, 80)))
+    assert billed_cost == pytest.approx(_early_end_round_cost((610, 71)) + _early_end_round_cost((640, 80)))
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("stream", [False, True], ids=["not_streamed", "streamed"])
 async def test_emulated_file_search_retry_that_succeeds_also_bills_the_failed_attempts_paid_first_round(
-    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch
-):
+    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch, stream: bool
+) -> None:
     anthropic: Final = _serve_early_end(
         respx_mock,
         monkeypatch,
@@ -1379,12 +1840,14 @@ async def test_emulated_file_search_retry_that_succeeds_also_bills_the_failed_at
     )
     success_rows: Final = _SuccessRows()
 
-    response: Final = await _router_retrying_once().aresponses(
+    returned: Final = await _router_retrying_once().aresponses(
         model="claude-fs",
         input="What is Zephyr's warehouse code?",
         tools=[{"type": "file_search", "vector_store_ids": [_EARLY_END_STORE]}],
         litellm_logging_obj=_early_end_logging_obj("fs-early-end-retry-recovers", success_rows),
+        stream=stream,
     )
+    response: Final = [event async for event in returned][-1].response if stream else returned
     for _ in range(200):
         if success_rows.rows:
             break
@@ -1395,7 +1858,7 @@ async def test_emulated_file_search_retry_that_succeeds_also_bills_the_failed_at
     assert response.usage is not None
     assert len(success_rows.rows) == 1
     row: Final = success_rows.rows[0]
-    assert row["response_cost"] == pytest.approx(_round_cost((610, 71)) + _round_cost((640, 80)) + _round_cost((900, 40)))
+    assert row["response_cost"] == pytest.approx(_early_end_round_cost((610, 71)) + _early_end_round_cost((640, 80)) + _early_end_round_cost((900, 40)))
     assert (row["prompt_tokens"] - response.usage.input_tokens, row["completion_tokens"] - response.usage.output_tokens) == (
         610,
         71,
@@ -1474,7 +1937,7 @@ async def test_emulated_file_search_fallback_counts_only_its_own_rounds_toward_t
             _answer_round((900, 40)),
         ]
     )
-    router: Final = _router_falling_back_to_a_backup_with_tpm(1500, backup_counts_cache_reads)
+    router: Final = _router_falling_back_to_a_backup_with_tpm(2000, backup_counts_cache_reads)
 
     await _file_search_through(router, "claude-fs", _early_end_logging_obj("fs-early-end-fallback-tpm"))
     await _file_search_through(router, "claude-fs-backup")
