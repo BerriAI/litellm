@@ -1613,8 +1613,18 @@ _IMAGE_PART: Final = {"inlineData": {"mimeType": "image/png", "data": "bWVkaWE="
         ({"parts": {"text": _ZEBRAFRUIT_RULE}}, _ZEBRAFRUIT_RULE),
         ({"text": _ZEBRAFRUIT_RULE}, _ZEBRAFRUIT_RULE),
         (_ZEBRAFRUIT_RULE, _ZEBRAFRUIT_RULE),
+        ({"parts": [{"text": _ZEBRAFRUIT_RULE}], "text": "Answer in French"}, _ZEBRAFRUIT_RULE),
     ],
-    ids=["multi_part", "list_of_string_and_part", "string_part", "image_first", "one_part_object", "part", "string"],
+    ids=[
+        "multi_part",
+        "list_of_string_and_part",
+        "string_part",
+        "image_first",
+        "one_part_object",
+        "part",
+        "string",
+        "content_with_a_stray_text_key",
+    ],
 )
 def test_every_text_part_of_a_system_instruction_reaches_the_system_message(
     sent_in: str, instruction: object, system_content: object
@@ -1631,6 +1641,17 @@ def test_every_text_part_of_a_system_instruction_reaches_the_system_message(
         {"role": "system", "content": system_content},
         {"role": "user", "content": "What time is it?"},
     ]
+
+
+def test_an_empty_camel_case_system_instruction_wins_over_its_snake_case_twin_as_on_gemini() -> None:
+    completion_request: Final = GoogleGenAIAdapter().translate_generate_content_to_completion(
+        model="claude-opus-5-6",
+        contents={"role": "user", "parts": [{"text": "What time is it?"}]},
+        systemInstruction={},
+        system_instruction="Answer in French",
+    )
+
+    assert completion_request["messages"] == [{"role": "user", "content": "What time is it?"}]
 
 
 @pytest.mark.parametrize("sent_in", ["top_level", "config"])
