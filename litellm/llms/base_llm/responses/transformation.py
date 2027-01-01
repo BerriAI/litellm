@@ -147,6 +147,9 @@ class BaseResponsesAPIConfig(ABC):
     def starts_background_runs(self, model: str, api_base: str | None) -> bool:
         return False
 
+    def keeps_responses(self) -> bool:
+        return True
+
     def unresolved_model_reasoning_field_values(self, model: str) -> ReasoningFieldValues | None:
         return None
 
