@@ -687,6 +687,89 @@ def _is_responses_body_with_input(data: Mapping[str, object], route_type: str) -
     return route_type == "aresponses" and bool(data.get("input"))
 
 
+_MISSING_AGENT_ID: Final = object()
+
+
+@dataclass(frozen=True, slots=True)
+class _PreCallHookAgentIdSnapshot:
+    had_metadata_key: bool
+    metadata_agent_id: object
+    top_level_agent_id: object
+    litellm_metadata_agent_id: object
+
+
+def _pre_call_hook_agent_id_snapshot(request_data: Mapping[str, object]) -> _PreCallHookAgentIdSnapshot:
+    metadata: Final = request_data.get("metadata")
+    litellm_metadata: Final = request_data.get("litellm_metadata")
+    return _PreCallHookAgentIdSnapshot(
+        had_metadata_key="metadata" in request_data,
+        metadata_agent_id=(
+            metadata.get("agent_id", _MISSING_AGENT_ID) if isinstance(metadata, Mapping) else _MISSING_AGENT_ID
+        ),
+        top_level_agent_id=request_data.get("agent_id", _MISSING_AGENT_ID),
+        litellm_metadata_agent_id=(
+            litellm_metadata.get("agent_id", _MISSING_AGENT_ID)
+            if isinstance(litellm_metadata, Mapping)
+            else _MISSING_AGENT_ID
+        ),
+    )
+
+
+def _sync_pre_call_hook_agent_id(
+    request_data: dict[str, object],  # mutable-ok: request_data is mutated in place after pre_call_hook
+    before: _PreCallHookAgentIdSnapshot,
+    logging_obj: LiteLLMLoggingObj | None,
+) -> None:
+    """Propagate ``agent_id`` mutated by a pre_call_hook on ``/v1/messages``.
+
+    ``/v1/messages`` stores proxy spend/attribution metadata in ``litellm_metadata``
+    while reserving ``metadata`` for Anthropic's provider-facing fields. Hooks written
+    for ``/v1/chat/completions`` mutate ``data["metadata"]["agent_id"]`` and/or
+    ``data["agent_id"]``; promote those hook-written values into
+    ``litellm_metadata["agent_id"]``, keep ``logging_obj`` synchronized even if the
+    hook replaced ``litellm_metadata``, and strip hook-written aliases before dispatch.
+    """
+    litellm_metadata: Final = request_data.get("litellm_metadata")
+    if not isinstance(litellm_metadata, dict):
+        return
+
+    lm_after: Final = litellm_metadata.get("agent_id", _MISSING_AGENT_ID)
+    direct_lm_agent: Final[str | None] = (
+        lm_after if lm_after != before.litellm_metadata_agent_id and isinstance(lm_after, str) and lm_after else None
+    )
+    top_after: Final = request_data.get("agent_id", _MISSING_AGENT_ID)
+    hook_top_agent: Final[str | None] = (
+        top_after if top_after != before.top_level_agent_id and isinstance(top_after, str) and top_after else None
+    )
+    metadata: Final = request_data.get("metadata")
+    meta_after: Final = metadata.get("agent_id", _MISSING_AGENT_ID) if isinstance(metadata, dict) else _MISSING_AGENT_ID
+    hook_meta_agent: Final[str | None] = (
+        meta_after if meta_after != before.metadata_agent_id and isinstance(meta_after, str) and meta_after else None
+    )
+    effective: Final[str | None] = (
+        direct_lm_agent
+        if direct_lm_agent is not None
+        else (hook_top_agent if hook_top_agent is not None else hook_meta_agent)
+    )
+    if effective is None:
+        return
+
+    if direct_lm_agent is None:
+        litellm_metadata["agent_id"] = effective
+    if logging_obj is not None:
+        logged_params: Final = logging_obj.litellm_params
+        logged_meta: Final = logged_params.get("litellm_metadata") if isinstance(logged_params, dict) else None
+        if isinstance(logged_meta, dict) and logged_meta is not litellm_metadata:
+            logged_meta["agent_id"] = effective
+
+    if hook_top_agent is not None:
+        request_data.pop("agent_id", None)
+    if hook_meta_agent is not None and isinstance(metadata, dict):
+        metadata.pop("agent_id", None)
+        if not metadata and not before.had_metadata_key:
+            request_data.pop("metadata", None)
+
+
 def _messages_beside_responses_input(data: Mapping[str, object], route_type: str) -> object:
     return copy.deepcopy(data.get("messages")) if _is_responses_body_with_input(data, route_type) else None
 
@@ -4239,6 +4322,13 @@ class ProxyBaseLLMRequestProcessing:
             cast("Mapping[str, object]", self.data),  # cast-ok: the request body is an untyped JSON dict
             route_type,
         )
+        agent_id_before_hooks: Final = (
+            _pre_call_hook_agent_id_snapshot(
+                cast("Mapping[str, object]", self.data)  # cast-ok: the request body is an untyped JSON dict
+            )
+            if route_type == "anthropic_messages"
+            else None
+        )
         self.data = await proxy_logging_obj.pre_call_hook(
             user_api_key_dict=user_api_key_dict,
             data=self.data,
@@ -4246,6 +4336,8 @@ class ProxyBaseLLMRequestProcessing:
             guardrails_only=guardrails_only,
             skip_guardrails=skip_guardrails,
         )
+        if agent_id_before_hooks is not None:
+            _sync_pre_call_hook_agent_id(self.data, agent_id_before_hooks, logging_obj)
         await _enforce_guardrail_added_tag_budgets(
             data=self.data,
             tags_before_guardrails=self._tags_before_guardrails,
