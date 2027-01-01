@@ -129,6 +129,7 @@ const GENERATE_KEY_EXCLUDED_FIELDS = [
   "tags",
   "guardrails",
   "allowed_ips",
+  "allowed_routes",
   "max_budget",
   "model_max_budget",
   "budget_duration",
@@ -138,6 +139,18 @@ const GENERATE_KEY_EXCLUDED_FIELDS = [
   "send_invite_email",
 ];
 const GENERATE_KEY_EXCLUDED_FIELDS_WITH_KEY = [...GENERATE_KEY_EXCLUDED_FIELDS, "key"];
+
+const ALLOWED_ROUTE_OPTIONS = [
+  "/mcp",
+  "/mcp/artifacts",
+  "/v1/chat/completions",
+  "/v1/embeddings",
+  "/v1/messages",
+  "/v1/responses",
+  "llm_api_routes",
+  "management_routes",
+  "info_routes",
+].map((route) => ({ label: route, value: route }));
 
 const KEY_TYPE_OPTIONS: { value: string; label: ParseKeys; hint: ParseKeys }[] = [
   { value: "llm_api", label: "createKey.keyTypes.llmApi.label", hint: "createKey.keyTypes.llmApi.hint" },
@@ -363,6 +376,9 @@ const CreateKey: React.FC<CreateKeyProps> = ({ team, teams, data, addKey, autoOp
   const latestUserSearchRef = useRef(0);
   const [disabledCallbacks, setDisabledCallbacks] = useState<string[]>([]);
   const [keyType, setKeyType] = useState<string>("llm_api");
+  const [allowedRouteSearch, setAllowedRouteSearch] = useState("");
+  const selectedKeyType = useWatch({ control: form.control, name: "key_type" });
+  const canPickAllowedRoutes = isProxyAdminRole(userRole ?? "") && selectedKeyType === "default";
   const [modelAliases, setModelAliases] = useState<{ [key: string]: string }>({});
   const [autoRotationEnabled, setAutoRotationEnabled] = useState<boolean>(false);
   const [rotationInterval, setRotationInterval] = useState<string>("30d");
@@ -412,6 +428,7 @@ const CreateKey: React.FC<CreateKeyProps> = ({ team, teams, data, addKey, autoOp
     setLoggingSettings([]);
     setDisabledCallbacks([]);
     setKeyType("llm_api");
+    setAllowedRouteSearch("");
     setModelAliases({});
     setAutoRotationEnabled(false);
     setRotationInterval("30d");
@@ -610,6 +627,10 @@ const CreateKey: React.FC<CreateKeyProps> = ({ team, teams, data, addKey, autoOp
 
   const handleSubmit = (event: React.FormEvent<HTMLFormElement>) =>
     void form.handleSubmit(() => {
+      if (canPickAllowedRoutes && allowedRouteSearch.trim()) {
+        form.setError("allowed_routes", { type: "manual", message: t("createKey.allowedRoutes.pending") });
+        return;
+      }
       const values = projectMountedValues(registry, form.getValues);
       const alertRows = budgetAlertRowsSchema((issue) =>
         issue === "thresholdRange"
@@ -805,6 +826,10 @@ const CreateKey: React.FC<CreateKeyProps> = ({ team, teams, data, addKey, autoOp
   const changeKeyType = (write: FieldWrite) => (value: string) => {
     write(value);
     setKeyType(value);
+    if (value !== "default") {
+      setAllowedRouteSearch("");
+      form.clearErrors("allowed_routes");
+    }
     // Clear models field and disable if management or read_only
     if (value === "management" || value === "read_only") {
       form.setValue("models", []);
@@ -1168,6 +1193,43 @@ const CreateKey: React.FC<CreateKeyProps> = ({ team, teams, data, addKey, autoOp
                       </Select>
                     )}
                   </MountedFormField>
+                  {canPickAllowedRoutes && (
+                    <MountedFormField
+                      name="allowed_routes"
+                      label={t("createKey.allowedRoutes.label")}
+                      help={
+                        formErrors.allowed_routes?.message ? (
+                          <span role="alert" className="text-destructive">
+                            {formErrors.allowed_routes.message}
+                          </span>
+                        ) : (
+                          t("createKey.allowedRoutes.help")
+                        )
+                      }
+                      className="mt-4"
+                    >
+                      {(control) => (
+                        <MultiSelect
+                          id={control.id}
+                          aria-describedby={control["aria-describedby"]}
+                          aria-label={t("createKey.allowedRoutes.label")}
+                          options={ALLOWED_ROUTE_OPTIONS}
+                          search={{
+                            value: allowedRouteSearch,
+                            onChange: (value) => {
+                              setAllowedRouteSearch(value);
+                              form.clearErrors("allowed_routes");
+                            },
+                          }}
+                          value={Array.isArray(control.value) ? control.value : []}
+                          onValueChange={control.onChange}
+                          placeholder={t("createKey.allowedRoutes.placeholder")}
+                          allowCustomValues
+                          className="w-full"
+                        />
+                      )}
+                    </MountedFormField>
+                  )}
                 </div>
               )}
 

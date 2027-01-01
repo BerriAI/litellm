@@ -1,6 +1,14 @@
 import userEvent from "@testing-library/user-event";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { act, fireEvent, renderWithProviders, screen, testQueryClient, waitFor } from "../../../tests/test-utils";
+import {
+  act,
+  fireEvent,
+  renderWithProviders,
+  screen,
+  testQueryClient,
+  waitFor,
+  within,
+} from "../../../tests/test-utils";
 import type { Team } from "../key_team_helpers/key_list";
 import { keyCreateCall, keyCreateServiceAccountCall, modelAvailableCall, userFilterUICall } from "../networking";
 import { toast } from "@/lib/toast";
@@ -142,6 +150,7 @@ const OPENAPI_SCHEMA = {
             title: "Model Max Budget",
           },
           max_budget: { type: "number", title: "Max Budget" },
+          allowed_routes: { anyOf: [{ type: "array", items: {} }, { type: "null" }], title: "Allowed Routes" },
           send_invite_email: { anyOf: [{ type: "boolean" }, { type: "null" }], title: "Send Invite Email" },
         },
       },
@@ -528,6 +537,112 @@ describe("CreateKey", () => {
       await submit();
 
       expect(await createdPayload()).toMatchObject({ allowed_ips: ["192.0.2.0/24", "2001:db8::7"] });
+    });
+
+    it("submits selected and custom allowed routes even if Optional Settings is closed", async () => {
+      await openModal();
+      await nameTheKey();
+      await userEvent.click(screen.getByRole("combobox", { name: /Key Type/i }));
+      await userEvent.click(await screen.findByRole("option", { name: /Full Access/ }));
+      await openSection(/Optional Settings/i);
+      await openSection(SECTIONS.advanced);
+      const routes = await screen.findByRole("combobox", { name: "Allowed Routes" });
+      await userEvent.click(routes);
+      await userEvent.click(await screen.findByRole("option", { name: "/mcp", exact: true }));
+      await userEvent.type(routes, "/custom/*");
+      await userEvent.click(await screen.findByRole("option", { name: /\/custom\/\*/ }));
+      await userEvent.tab();
+      await userEvent.click(screen.getByRole("button", { name: "Optional Settings" }));
+      await submit();
+
+      expect(await createdPayload()).toMatchObject({ key_type: "default", allowed_routes: ["/mcp", "/custom/*"] });
+    });
+
+    it("blocks creation until typed route text is selected or cleared", async () => {
+      await openModal();
+      await nameTheKey();
+      await userEvent.click(screen.getByRole("combobox", { name: /Key Type/i }));
+      await userEvent.click(await screen.findByRole("option", { name: /Full Access/ }));
+      const routes = await screen.findByRole("combobox", { name: "Allowed Routes" });
+      await userEvent.type(routes, "/custom/*");
+      await userEvent.tab();
+      await submit();
+
+      expect(await screen.findByText("Select a route or clear the search text.")).toBeVisible();
+      expect(keyCreateCall).not.toHaveBeenCalled();
+
+      await userEvent.clear(routes);
+      await submit();
+      expect(JSON.parse(JSON.stringify(await createdPayload()))).not.toHaveProperty("allowed_routes");
+    });
+
+    it("keeps unselected text pending when the admin removes the last route", async () => {
+      await openModal();
+      await nameTheKey();
+      await userEvent.click(screen.getByRole("combobox", { name: /Key Type/i }));
+      await userEvent.click(await screen.findByRole("option", { name: /Full Access/ }));
+      const routes = await screen.findByRole("combobox", { name: "Allowed Routes" });
+      await userEvent.click(routes);
+      await userEvent.click(await screen.findByRole("option", { name: "/mcp", exact: true }));
+      await userEvent.type(routes, "/custom/*");
+      await userEvent.tab();
+      await userEvent.click(within(screen.getByLabelText("/mcp")).getByRole("button"));
+      await submit();
+
+      expect(await screen.findByText("Select a route or clear the search text.")).toBeVisible();
+      expect(keyCreateCall).not.toHaveBeenCalled();
+    });
+
+    it("shows an already selected custom route instead of offering to create it again", async () => {
+      await openModal();
+      await nameTheKey();
+      await userEvent.click(screen.getByRole("combobox", { name: /Key Type/i }));
+      await userEvent.click(await screen.findByRole("option", { name: /Full Access/ }));
+      const routes = await screen.findByRole("combobox", { name: "Allowed Routes" });
+      await userEvent.type(routes, "/custom/*");
+      await userEvent.click(await screen.findByRole("option", { name: 'Create "/custom/*"' }));
+      await userEvent.type(routes, "/custom/*");
+
+      expect(await screen.findByRole("option", { name: "/custom/*", exact: true })).toHaveAttribute(
+        "aria-selected",
+        "true",
+      );
+      expect(screen.queryByRole("option", { name: 'Create "/custom/*"' })).not.toBeInTheDocument();
+    });
+
+    it.each([
+      [/^AI APIs/, "llm_api"],
+      [/^Management/, "management"],
+    ])("omits custom routes when switching to %s", async (option, keyType) => {
+      await openModal();
+      await nameTheKey();
+      await userEvent.click(screen.getByRole("combobox", { name: /Key Type/i }));
+      await userEvent.click(await screen.findByRole("option", { name: /Full Access/ }));
+      await userEvent.click(await screen.findByRole("combobox", { name: "Allowed Routes" }));
+      await userEvent.click(await screen.findByRole("option", { name: "/mcp", exact: true }));
+      await userEvent.tab();
+      await userEvent.click(screen.getByRole("combobox", { name: /Key Type/i }));
+      await userEvent.click(await screen.findByRole("option", { name: option }));
+      await submit();
+
+      const payload = await createdPayload();
+      expect(payload.key_type).toBe(keyType);
+      expect(payload).not.toHaveProperty("allowed_routes");
+    });
+
+    it("does not offer route restrictions to a non-admin creating a Full Access key", async () => {
+      state.authorized = { ...state.authorized, userRole: "Internal User" };
+      await openModal();
+      await nameTheKey();
+      await userEvent.click(screen.getByRole("combobox", { name: /Key Type/i }));
+      await userEvent.click(await screen.findByRole("option", { name: /Full Access/ }));
+      await openSection(/Optional Settings/i);
+      await openSection(SECTIONS.advanced);
+      await screen.findByLabelText("Soft Budget");
+      expect(screen.queryByLabelText("Allowed Routes")).not.toBeInTheDocument();
+      await submit();
+
+      expect(await createdPayload()).not.toHaveProperty("allowed_routes");
     });
 
     it("moves a picked private skill under object_permission.skills and off the top level", async () => {

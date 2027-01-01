@@ -3944,6 +3944,12 @@
         "hint": "Can call all routes (AI APIs, Management, and read-only)"
       }
     },
+    "allowedRoutes": {
+      "label": "Allowed Routes",
+      "placeholder": "Select or add routes",
+      "pending": "Select a route or clear the search text.",
+      "help": "Select routes or add a custom path or pattern. Leave empty to use the key type's default access."
+    },
     "createButton": "+ Create New Key",
     "dialogTitle": "Create New Key",
     "submit": "Create Key",
