@@ -1,5 +1,7 @@
 from typing import Final
 
+import requests
+
 from litellm.litellm_core_utils.core_helpers import decoded_json_object
 
 from .http_client import HTTPClient
@@ -32,14 +34,24 @@ class HealthManagementClient:
             requests.exceptions.RequestException: If the request fails
             ValueError: If the response is not valid JSON
         """
-        return self._http.request("GET", "/health/readiness")
+        return self._get("/health/readiness")
 
     def get_server_version(self) -> object:
         """
-        Get the LiteLLM server version from the readiness endpoint.
+        Get the LiteLLM server version from the readiness endpoint, or from the authenticated
+        readiness details when the public probe leaves the version out.
 
         Returns:
             Optional[str]: The server version if available, otherwise None.
         """
-        readiness: Final = self.get_readiness()
-        return decoded_json_object(readiness).get("litellm_version")
+        public_version: Final = decoded_json_object(self.get_readiness()).get("litellm_version")
+        if public_version is not None:
+            return public_version
+        try:
+            details: Final = self._get("/health/readiness/details")
+        except requests.exceptions.HTTPError:
+            return None
+        return decoded_json_object(details).get("litellm_version")
+
+    def _get(self, path: str) -> object:
+        return self._http.request("GET", path)
