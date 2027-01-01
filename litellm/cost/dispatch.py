@@ -42,6 +42,7 @@ from litellm.cost.shared.duration import (
 )
 from litellm.cost.shared.model_resolution import bedrock_pricing_info as _bedrock_pricing_info
 from litellm.cost.shared.token_cost import generic_cost_per_token
+from litellm.cost.shared.unpriced_registration import raise_if_registered_without_a_price
 from litellm.cost.speech.calculator import speech_cost
 from litellm.cost.transcription.calculator import calculate_transcription_cost, deployment_row_transcription_cost
 from litellm.cost.vector_store_search.calculator import vector_store_search_cost
@@ -97,6 +98,7 @@ def cost_per_token(
     *,
     anthropic_auth_type: str | None = None,
     completion_window: str | None = None,  # for OpenAI background completion window discounts ("2h", "8h")
+    served_by_deployment: bool = False,
 ) -> tuple[float, float]:
     """
     Calculates the cost per token for a given model, prompt tokens, and completion tokens.
@@ -116,6 +118,8 @@ def cost_per_token(
             provider. That provider's pricing rules then apply to it. Read only together with
             requested_model_info_override.
         call_type: Optional[str]: the call type
+        served_by_deployment: bool: a Router deployment served the call. A deployment without a price bills 0, and its
+            log carries a zero cost diagnostic. Any other model registered without a price raises ModelNotMappedError.
 
     Returns:
         tuple: A tuple containing the cost in USD dollars for prompt tokens and completion tokens, respectively.
@@ -218,6 +222,8 @@ def cost_per_token(
 
     call_type_priced: Final = _call_type_cost(call)
     if call_type_priced is not None:
+        if call.call_type in _TRANSCRIPTION_CALL_TYPES:
+            _raise_if_unpriced(call, call_type_priced, served_by_deployment)
         return call_type_priced
 
     per_second: Final = _per_second_pricing_cost(
@@ -231,7 +237,14 @@ def cost_per_token(
     if per_second is not None:
         return per_second
 
-    return _provider_cost(call)
+    priced: Final = _provider_cost(call)
+    _raise_if_unpriced(call, priced, served_by_deployment)
+    return priced
+
+
+def _raise_if_unpriced(call: "_PricedCall", priced: tuple[float, float], served_by_deployment: bool) -> None:
+    if priced == (0.0, 0.0) and not served_by_deployment:
+        raise_if_registered_without_a_price(call.model, call.custom_llm_provider)
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)

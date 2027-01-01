@@ -10158,8 +10158,7 @@ def test_ocr_cost_bills_add_on_pages_for_unmapped_model_priced_only_for_add_ons(
     )
     assert cost == pytest.approx(expected)
     assert any(
-        "no ocr_cost_per_page is configured" in record.getMessage()
-        and "for add-on pages only" in record.getMessage()
+        "no ocr_cost_per_page is configured" in record.getMessage() and "for add-on pages only" in record.getMessage()
         for record in caplog.records
     )
 
@@ -10178,9 +10177,7 @@ def test_ocr_cost_unpriced_call_without_add_ons_warns_without_mentioning_add_on_
         model_info={},
     )
     warnings: Final = tuple(
-        record.getMessage()
-        for record in caplog.records
-        if "no ocr_cost_per_page is configured" in record.getMessage()
+        record.getMessage() for record in caplog.records if "no ocr_cost_per_page is configured" in record.getMessage()
     )
     assert cost == 0.0
     assert warnings
@@ -10214,9 +10211,7 @@ def test_completion_cost_ocr_deployment_add_on_override_keeps_mapped_query_field
         custom_pricing=True,
         litellm_logging_obj=logging_obj,
     )
-    assert cost == pytest.approx(
-        rates["ocr_cost_per_page"] * 2 + 0.5 * 6 + rates["ocr_query_fields_cost_per_page"] * 2
-    )
+    assert cost == pytest.approx(rates["ocr_cost_per_page"] * 2 + 0.5 * 6 + rates["ocr_query_fields_cost_per_page"] * 2)
 
 
 def test_completion_cost_prices_responses_websocket_turns_per_service_tier():
@@ -18392,3 +18387,111 @@ def test_anthropic_google_cloud_claude_opus_5_6_fast_mode_is_priced_like_opus_5_
     assert fast_premium == pytest.approx(
         _cost("claude-opus-5-5", fast_usage) / _cost("claude-opus-5-5", standard_usage)
     )
+
+
+def _text_cost(model: str, **arguments: object) -> float:
+    return completion_cost(model=model, prompt="hi", completion="there", **arguments)
+
+
+@pytest.mark.parametrize(
+    "provider", ("openai", "anthropic", "bedrock", "vertex_ai", "gemini", "azure", "deepinfra", "hosted_vllm")
+)
+@pytest.mark.parametrize("metadata", ({"mode": "chat"}, {"max_tokens": 100, "supports_vision": True}))
+def test_a_model_registered_without_a_price_stays_unmapped(
+    _local_model_cost_map: None, provider: str, metadata: Mapping[str, object]
+) -> None:
+    model: Final = f"{provider}/acme-unpriced"
+    litellm.register_model({model: dict(metadata)})
+
+    with pytest.raises(litellm.ModelNotMappedError):
+        _text_cost(model)
+    with pytest.raises(litellm.ModelNotMappedError):
+        cost_per_token(model=model, prompt_tokens=10, completion_tokens=5)
+
+
+def test_a_transcription_model_registered_without_a_price_stays_unmapped(_local_model_cost_map: None) -> None:
+    litellm.register_model({"openai/acme-unpriced-audio": {"mode": "audio_transcription"}})
+
+    with pytest.raises(litellm.ModelNotMappedError):
+        completion_cost(
+            completion_response=TranscriptionResponse(text="hi"),
+            model="openai/acme-unpriced-audio",
+            call_type="transcription",
+        )
+
+
+def test_a_router_deployment_without_a_price_leaves_its_model_unmapped(_local_model_cost_map: None) -> None:
+    litellm.Router(
+        model_list=[
+            {
+                "model_name": "group",
+                "litellm_params": {"model": "deepinfra/acme-unpriced", "api_key": "<API_KEY>"},
+                "model_info": {"mode": "chat"},
+            }
+        ]
+    )
+
+    with pytest.raises(litellm.ModelNotMappedError):
+        _text_cost("deepinfra/acme-unpriced")
+
+
+async def test_a_call_a_deployment_without_a_price_served_still_costs_nothing(_local_model_cost_map: None) -> None:
+    router: Final = litellm.Router(
+        model_list=[
+            {
+                "model_name": "group",
+                "litellm_params": {"model": "deepinfra/acme-unpriced", "api_key": "<API_KEY>", "mock_response": "ok"},
+                "model_info": {"mode": "chat"},
+            }
+        ]
+    )
+
+    response: Final = await router.acompletion(model="group", messages=[{"role": "user", "content": "hi"}])
+
+    assert response._hidden_params["response_cost"] == 0.0
+
+
+@pytest.mark.parametrize(
+    "price",
+    (
+        {"input_cost_per_token": 0.0, "output_cost_per_token": 0.0},
+        {"input_cost_per_token": 0.0},
+        {"output_cost_per_image": 0.5},
+    ),
+)
+def test_a_model_registered_with_any_price_is_mapped_even_when_the_call_is_free(
+    _local_model_cost_map: None, price: Mapping[str, float]
+) -> None:
+    litellm.register_model({"deepinfra/acme-priced": {"mode": "chat", **price}})
+
+    assert _text_cost("deepinfra/acme-priced") == 0.0
+
+
+def test_a_price_registered_after_the_metadata_is_billed(_local_model_cost_map: None) -> None:
+    litellm.register_model({"deepinfra/acme-late": {"mode": "chat"}})
+    litellm.register_model({"deepinfra/acme-late": {"input_cost_per_token": 1.0, "output_cost_per_token": 0.0}})
+
+    assert cost_per_token(model="deepinfra/acme-late", prompt_tokens=3, completion_tokens=5) == (3.0, 0.0)
+
+
+def test_metadata_registered_over_a_catalog_model_keeps_the_catalog_price(_local_model_cost_map: None) -> None:
+    before: Final = _text_cost("openai/gpt-4o")
+    litellm.register_model({"openai/gpt-4o": {"supports_vision": True}})
+
+    assert before > 0
+    assert _text_cost("openai/gpt-4o") == before
+
+
+@pytest.mark.parametrize("provider", ("ollama", "huggingface"))
+def test_metadata_registered_for_a_self_hosted_model_keeps_it_free(_local_model_cost_map: None, provider: str) -> None:
+    litellm.register_model({f"{provider}/acme-local": {"mode": "chat"}})
+
+    assert _text_cost(f"{provider}/acme-local") == 0.0
+
+
+def test_metadata_registered_for_a_fireworks_model_keeps_its_size_category_price(_local_model_cost_map: None) -> None:
+    unregistered: Final = _text_cost("fireworks_ai/acme/first-7b")
+    litellm.register_model({"fireworks_ai/acme/other-7b": {"mode": "chat"}})
+
+    assert unregistered > 0
+    assert _text_cost("fireworks_ai/acme/other-7b") == unregistered
