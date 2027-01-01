@@ -1,5 +1,6 @@
 import pytest
 
+from litellm.litellm_core_utils.prompt_templates.factory import resolve_structured_messages
 from litellm.litellm_core_utils.harness_context import (
     CODEX_MARKERS,
     OPENCODE_MARKERS,
@@ -105,6 +106,30 @@ def test_iter_human_asks_newest_first_walks_past_tool_results_and_reminders() ->
     assert list(iter_human_asks_newest_first(messages)) == ["second ask", "first ask"]
     assert message_text([{"type": "input_text", "text": "hi"}, {"type": "image_url", "image_url": {}}]) == "hi"
     assert human_text(f"{_REMINDER} live ask") == "live ask"
+
+
+def test_a_resent_reasoning_summary_is_never_the_newest_human_ask_on_responses() -> None:
+    messages = resolve_structured_messages(
+        None,
+        {
+            "litellm_metadata": {"user_api_key_request_route": "/v1/responses"},
+            "input": [
+                {"role": "user", "content": "Plan the trip, then check the weather in Paris"},
+                {
+                    "type": "reasoning",
+                    "id": "rs_1",
+                    "summary": [{"type": "summary_text", "text": "Drafting the weather note"}],
+                    "content": [],
+                    "encrypted_content": "gAAAA",
+                },
+                {"type": "function_call", "call_id": "call_1", "name": "get_weather", "arguments": "{}"},
+                {"type": "function_call_output", "call_id": "call_1", "output": "Sunny"},
+            ],
+        },
+    )
+
+    assert messages is not None
+    assert next(iter_human_asks_newest_first(messages)) == "Plan the trip, then check the weather in Paris"
 
 
 @pytest.mark.parametrize(

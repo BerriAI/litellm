@@ -2674,6 +2674,7 @@ class LiteLLMCompletionResponsesConfig:
             | ChatCompletionResponseMessage
         ] = []
 
+        inspected_reasoning_rows: Final[dict[int, object]] = {}  # mutable-ok: holds rows so ids stay unique
         if isinstance(input, str):
             messages.append(ChatCompletionUserMessage(role="user", content=input))
         elif isinstance(input, list):
@@ -2717,6 +2718,8 @@ class LiteLLMCompletionResponsesConfig:
                         use_tool_call_cache=use_tool_call_cache,
                     )
                 )
+                if not replay_reasoning and _input.get("type") == "reasoning":
+                    inspected_reasoning_rows.update((id(row), row) for row in chat_completion_messages)
 
                 sits_in_a_turn_with_an_unreplayed_tool_step = turn in turns_with_an_unreplayed_tool_step and (
                     _input.get("type") == "reasoning" or _is_unreplayed_tool_step(_input)
@@ -2838,7 +2841,12 @@ class LiteLLMCompletionResponsesConfig:
 
                 messages.extend(chat_completion_messages)
         if not replay_reasoning:
-            return messages
+            return [
+                cast(GenericChatCompletionMessage, {**message, "role": "assistant"})  # cast-ok: reasoning rows
+                if isinstance(message, dict) and inspected_reasoning_rows.get(id(message)) is message
+                else message
+                for message in messages
+            ]
         return LiteLLMCompletionResponsesConfig._merge_reasoning_only_assistant_messages(messages)
 
     @staticmethod
@@ -3612,14 +3620,8 @@ class LiteLLMCompletionResponsesConfig:
             # message `content`, summary-only items included: whatever the
             # provider-bound branch below replays must stay scannable.
             if not replay_reasoning:
-                # `content` wins only when it is what the provider-bound branch
-                # would replay; an empty or block-only `content` falls back to
-                # the summary text, which is what that branch replays instead.
-                inspectable: Final[object] = (
-                    input_item.get("content")
-                    if LiteLLMCompletionResponsesConfig._reasoning_text_from_content(input_item) is not None
-                    else LiteLLMCompletionResponsesConfig._reasoning_text_from_summary(input_item)
-                    or input_item.get("content")
+                inspectable: Final[object] = input_item.get(
+                    LiteLLMCompletionResponsesConfig.inspected_reasoning_field(input_item)
                 )
                 if inspectable is None:
                     return []
@@ -3729,6 +3731,19 @@ class LiteLLMCompletionResponsesConfig:
             if isinstance(block, Mapping) and isinstance(text := block.get("text"), str) and text.strip()
         )
         return "\n".join(text_parts) if text_parts else None
+
+    @staticmethod
+    def inspected_reasoning_field(input_item: Mapping[str, object]) -> Literal["content", "summary"]:
+        """
+        The field of a reasoning item that inspect-only callers read: the one the
+        provider-bound branch replays, so ``summary`` only when ``content`` has no text.
+        """
+        if (
+            LiteLLMCompletionResponsesConfig._reasoning_text_from_content(input_item) is None
+            and LiteLLMCompletionResponsesConfig._reasoning_text_from_summary(input_item) is not None
+        ):
+            return "summary"
+        return "content"
 
     @staticmethod
     def _extract_reasoning_text_from_input_item(input_item: Mapping[str, object]) -> str | None:

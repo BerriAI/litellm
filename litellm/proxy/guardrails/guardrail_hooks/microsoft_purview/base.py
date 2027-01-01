@@ -22,6 +22,7 @@ from litellm.litellm_core_utils.core_helpers import (
 )
 from litellm.litellm_core_utils.prompt_templates.common_utils import (
     convert_content_list_to_str,
+    extract_search_results_text,
 )
 from litellm.litellm_core_utils.url_utils import encode_url_path_segment
 from litellm.llms.anthropic.common_utils import tool_calls_with_server_tool_calls
@@ -482,6 +483,17 @@ class PurviewGuardrailBase:
             return _OBJECT_TUPLE.validate_python(value)
         return ()
 
+    @staticmethod
+    def _content_texts_for_dlp(message: "AllMessageValues") -> tuple[str, ...]:
+        fields: Final = as_str_mapping(message)
+        parts: Final = None if fields is None else as_object_list(fields.get("content"))
+        if fields is None or parts is None:
+            whole: Final = convert_content_list_to_str(message=message).strip()
+            return (whole,) if whole else ()
+        part_texts: Final = tuple(block.get("text") for part in parts if (block := as_str_mapping(part)) is not None)
+        search_text: Final = extract_search_results_text(fields.get("search_results"))
+        return tuple(text.strip() for text in (*part_texts, search_text) if isinstance(text, str) and text.strip())
+
     @classmethod
     def _extract_reasoning_text_from_message(cls, message: object) -> tuple[str, ...]:
         msg_map: Final = as_str_mapping(message)
@@ -524,9 +536,7 @@ class PurviewGuardrailBase:
         parts: Final[list[str]] = []
         for msg in messages:
             segments: list[str] = []
-            content = convert_content_list_to_str(message=msg).strip()
-            if content:
-                segments.append(content)
+            segments.extend(self._content_texts_for_dlp(msg))
             segments.extend(self._extract_reasoning_text_from_message(msg))
             segments.extend(self._extract_tool_call_args_from_message(msg))
             combined = "\n".join(segments)

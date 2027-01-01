@@ -3981,7 +3981,7 @@ class BedrockGuardrail(CustomGuardrail, BaseAWSLLM):
                 # If the guardrail returned modified content, use that
                 for output_item in output_list:
                     text_content = output_item.get("text")
-                    if text_content:
+                    if text_content is not None:
                         masked_text = str(text_content)
                         masked_texts.append(masked_text)
             else:
@@ -3990,7 +3990,7 @@ class BedrockGuardrail(CustomGuardrail, BaseAWSLLM):
                     # Fallback to outputs field if output is not available
                     for output_item in outputs_list:
                         text_content = output_item.get("text")
-                        if text_content:
+                        if text_content is not None:
                             masked_text = str(text_content)
                             masked_texts.append(masked_text)
 
