@@ -92,6 +92,18 @@ def uses_fallbacks(request_kwargs: Mapping[str, object]) -> bool:
     return bool(_configured_fallbacks(request_kwargs))
 
 
+_ENDED_FALLBACK_CHAIN_ATTRIBUTE: Final = "_litellm_ended_fallback_chain"
+
+
+def _ending_fallback_chain(error: Exception) -> Exception:
+    setattr(error, _ENDED_FALLBACK_CHAIN_ATTRIBUTE, True)
+    return error
+
+
+def ended_fallback_chain(error: BaseException) -> bool:
+    return getattr(error, _ENDED_FALLBACK_CHAIN_ATTRIBUTE, False) is True
+
+
 def resolve_fallbacks(request_kwargs: Mapping[str, object]) -> FallbackChain | None:
     configured: Final = _configured_fallbacks(request_kwargs)
     return _FALLBACK_CHAIN.validate_python(configured) if configured else None
@@ -205,12 +217,6 @@ def _fallback_plan(runner_kwargs: Mapping[str, object]) -> _FallbackPlan:
     )
 
 
-def _all_attempts_failed(last_error: Exception) -> Exception:
-    return Exception(
-        f"{last_error}. All fallback attempts failed. Enable verbose logging with `litellm.set_verbose=True` for details."
-    )
-
-
 def _top_level_fallbacks(plan: _FallbackPlan) -> FallbackChain:
     try:
         return _FALLBACK_CHAIN.validate_python(plan.top_level_fallbacks or ())
@@ -252,15 +258,15 @@ async def async_completion_with_fallbacks(**kwargs: object) -> object:
     except Exception as primary_error:  # noqa: BLE001  # every failed attempt moves on to the next fallback
         verbose_logger.exception("Fallback attempt failed for model %s: %s", primary.model, primary_error)
         last_error: Exception = primary_error  # rebind-ok: the newest failure names the final error
-        for attempted_fallbacks, attempt in enumerate(_fallback_attempts(plan), start=1):
-            try:
-                return add_fallback_headers_to_response(
-                    response=await _fallback_response(plan, attempt), attempted_fallbacks=attempted_fallbacks
-                )
-            except Exception as fallback_error:  # noqa: BLE001  # any failed attempt moves on to the next fallback
-                verbose_logger.exception("Fallback attempt failed for model %s: %s", attempt.model, fallback_error)
-                last_error = fallback_error
-        raise _all_attempts_failed(last_error) from last_error
+    for attempted_fallbacks, attempt in enumerate(_fallback_attempts(plan), start=1):
+        try:
+            return add_fallback_headers_to_response(
+                response=await _fallback_response(plan, attempt), attempted_fallbacks=attempted_fallbacks
+            )
+        except Exception as fallback_error:  # noqa: BLE001  # any failed attempt moves on to the next fallback
+            verbose_logger.exception("Fallback attempt failed for model %s: %s", attempt.model, fallback_error)
+            last_error = fallback_error
+    raise _ending_fallback_chain(last_error)
 
 
 def _is_fallback_attempt(request_kwargs: Mapping[str, object], call_type: str) -> bool:
@@ -318,12 +324,12 @@ def completion_with_fallbacks(**kwargs: object) -> object:
     except Exception as primary_error:  # noqa: BLE001  # every failed attempt moves on to the next fallback
         verbose_logger.exception("Fallback attempt failed for model %s: %s", primary.model, primary_error)
         last_error: Exception = primary_error  # rebind-ok: the newest failure names the final error
-        for attempted_fallbacks, attempt in enumerate(_fallback_attempts(plan), start=1):
-            try:
-                return add_fallback_headers_to_response(
-                    response=_completion_with_pre_call_hooks(attempt.kwargs), attempted_fallbacks=attempted_fallbacks
-                )
-            except Exception as fallback_error:  # noqa: BLE001  # any failed attempt moves on to the next fallback
-                verbose_logger.exception("Fallback attempt failed for model %s: %s", attempt.model, fallback_error)
-                last_error = fallback_error
-        raise _all_attempts_failed(last_error) from last_error
+    for attempted_fallbacks, attempt in enumerate(_fallback_attempts(plan), start=1):
+        try:
+            return add_fallback_headers_to_response(
+                response=_completion_with_pre_call_hooks(attempt.kwargs), attempted_fallbacks=attempted_fallbacks
+            )
+        except Exception as fallback_error:  # noqa: BLE001  # any failed attempt moves on to the next fallback
+            verbose_logger.exception("Fallback attempt failed for model %s: %s", attempt.model, fallback_error)
+            last_error = fallback_error
+    raise _ending_fallback_chain(last_error)

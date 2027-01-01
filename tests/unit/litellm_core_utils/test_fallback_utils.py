@@ -5,7 +5,7 @@ import contextlib
 import json
 import pathlib
 import threading
-from collections.abc import Mapping
+from collections.abc import Callable, Iterator, Mapping
 from concurrent.futures import ThreadPoolExecutor
 from typing import Final, NoReturn
 
@@ -19,6 +19,7 @@ from litellm.caching.caching import Cache, DualCache
 from litellm.integrations.custom_guardrail import CustomGuardrail
 from litellm.integrations.custom_logger import CustomLogger
 from litellm.integrations.dotprompt.dotprompt_manager import DotpromptManager
+from litellm.integrations.langfuse.langfuse_prompt_management import langfuse_client_init
 from litellm.litellm_core_utils import litellm_logging, streaming_handler
 from litellm.litellm_core_utils.core_helpers import process_response_headers
 from litellm.litellm_core_utils.fallback_utils import (
@@ -236,24 +237,20 @@ def test_completion_with_fallbacks_ignores_a_malformed_top_level_fallbacks_value
 
 @pytest.mark.asyncio
 async def test_async_completion_with_fallbacks_raises_the_primary_error_when_the_top_level_fallbacks_value_is_malformed():
-    with pytest.raises(Exception, match=r"forced failure\. All fallback attempts failed") as raised:
+    with pytest.raises(litellm.InternalServerError, match="forced failure"):
         await async_completion_with_fallbacks(**_failing_primary_request(), fallbacks="openai/backup-llm")
-
-    assert isinstance(raised.value.__cause__, litellm.InternalServerError)
 
 
 def test_completion_with_fallbacks_raises_the_primary_error_when_the_top_level_fallbacks_value_is_malformed():
-    with pytest.raises(Exception, match=r"forced failure\. All fallback attempts failed") as raised:
+    with pytest.raises(litellm.InternalServerError, match="forced failure"):
         completion_with_fallbacks(**_failing_primary_request(), fallbacks="openai/backup-llm")
-
-    assert isinstance(raised.value.__cause__, litellm.InternalServerError)
 
 
 def test_completion_with_fallbacks_keeps_a_malformed_top_level_fallbacks_value_out_of_the_logs(
     caplog: pytest.LogCaptureFixture,
 ):
     provider_key: Final = "-".join(("malformed", "fallbacks", "provider", "key"))
-    with caplog.at_level("WARNING", logger="LiteLLM"), pytest.raises(Exception, match="All fallback attempts failed"):
+    with caplog.at_level("WARNING", logger="LiteLLM"), pytest.raises(litellm.InternalServerError):
         completion_with_fallbacks(
             **_failing_primary_request(), fallbacks={"model": "openai/backup-llm", "api_key": provider_key}
         )
@@ -350,7 +347,7 @@ async def test_acompletion_fallbacks_bad_models(respx_mock: respx.MockRouter, mo
         )
     )
 
-    with pytest.raises(Exception, match=r"fallback unavailable\. All fallback attempts failed"):
+    with pytest.raises(litellm.NotFoundError, match="fallback unavailable"):
         await python_acompletion(
             model="openai/first",
             messages=[{"role": "user", "content": "hello"}],
@@ -538,7 +535,7 @@ async def test_acompletion_fallbacks_with_dict_config(
 
 
 def _route_failing_the_first_model(
-    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch, fallback_status: int
+    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch, fallback_status: int, first_status: int = 500
 ) -> respx.Route:
     monkeypatch.setattr(litellm, "num_retries", 2)
     monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
@@ -555,13 +552,13 @@ def _route_failing_the_first_model(
 
     def respond(request: httpx.Request) -> httpx.Response:
         if json.loads(request.content)["model"] == "first":
-            return httpx.Response(500, json=failure)
+            return httpx.Response(first_status, json=failure)
         return httpx.Response(fallback_status, json=answer if fallback_status == 200 else failure)
 
     return respx_mock.post("https://fallbacks.test/v1/chat/completions").mock(side_effect=respond)
 
 
-def _completion_falling_back_to_second(*, sync: bool) -> object:
+def _completion_falling_back_to_second(*, sync: bool, **settings: object) -> object:
     request: Final = {
         "model": "openai/first",
         "messages": [{"role": "user", "content": "hi"}],
@@ -569,6 +566,7 @@ def _completion_falling_back_to_second(*, sync: bool) -> object:
         "api_base": "https://fallbacks.test/v1",
         "api_key": "unused",
         "max_retries": 0,
+        **settings,
     }
     return litellm.completion(**request) if sync else asyncio.run(litellm.acompletion(**request))
 
@@ -594,8 +592,123 @@ def test_litellm_num_retries_is_spent_once_on_each_model_when_every_model_fails(
 ) -> None:
     route: Final = _route_failing_the_first_model(respx_mock, monkeypatch, fallback_status=500)
 
-    with pytest.raises(Exception, match="All fallback attempts failed"):
+    with pytest.raises(litellm.InternalServerError):
         _completion_falling_back_to_second(sync=sync)
+
+    assert _models_requested(route) == ("first", "first", "first", "second", "second", "second")
+
+
+@pytest.mark.parametrize("sync", [True, False])
+def test_completion_with_fallbacks_raises_the_last_models_own_error_when_every_model_fails(
+    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch, sync: bool
+) -> None:
+    _ = _route_failing_the_first_model(respx_mock, monkeypatch, fallback_status=400)
+
+    with pytest.raises(litellm.BadRequestError) as raised:
+        _completion_falling_back_to_second(sync=sync)
+
+    assert (raised.value.status_code, raised.value.llm_provider) == (400, "openai")
+
+
+def _timing_out_route(respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch, timeouts: Mapping[str, type]) -> None:
+    monkeypatch.setattr(litellm, "num_retries", None)
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    litellm.in_memory_llm_clients_cache.flush_cache()
+
+    def respond(request: httpx.Request) -> NoReturn:
+        raise timeouts[json.loads(request.content)["model"]]("timed out", request=request)
+
+    _ = respx_mock.post("https://fallbacks.test/v1/chat/completions").mock(side_effect=respond)
+
+
+def _timeout_raised_by(call: Callable[[], object], *, sync: bool) -> litellm.Timeout:
+    with pytest.raises(litellm.Timeout) as raised:
+        _ = call() if sync else asyncio.run(call())
+    return raised.value
+
+
+@pytest.mark.parametrize("sync", [True, False])
+@pytest.mark.parametrize(
+    ("first_timeout", "last_timeout"),
+    [(httpx.ReadTimeout, httpx.ConnectTimeout), (httpx.ConnectTimeout, httpx.ReadTimeout)],
+    ids=["read_then_connect", "connect_then_read"],
+)
+def test_every_model_failing_is_billed_like_the_last_models_own_failure(
+    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch, sync: bool, first_timeout: type, last_timeout: type
+) -> None:
+    from litellm.proxy.utils import _provider_billed_the_failure  # pyright: ignore[reportPrivateUsage]  # the proxy's failure billing check is the behavior under test
+
+    _timing_out_route(respx_mock, monkeypatch, {"first": first_timeout, "second": last_timeout})
+    request: Final = {
+        "messages": [{"role": "user", "content": "hi"}],
+        "api_base": "https://fallbacks.test/v1",
+        "api_key": "unused",
+        "max_retries": 0,
+    }
+
+    endpoint: Final = litellm.completion if sync else litellm.acompletion
+    chain_error: Final = _timeout_raised_by(
+        lambda: endpoint(**request, model="openai/first", fallbacks=["openai/second"]), sync=sync
+    )
+    direct_error: Final = _timeout_raised_by(lambda: endpoint(**request, model="openai/second"), sync=sync)
+
+    assert _provider_billed_the_failure(chain_error) is _provider_billed_the_failure(direct_error)
+
+
+@pytest.fixture
+def langfuse_prompt_store_down(respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch) -> Iterator[respx.Route]:
+    monkeypatch.setenv("LANGFUSE_PUBLIC_KEY", "pk-prompt-store-down")
+    monkeypatch.setenv("LANGFUSE_SECRET_KEY", "sk-prompt-store-down")
+    monkeypatch.setenv("LANGFUSE_HOST", "https://langfuse-prompts.test")
+    monkeypatch.setattr(litellm_logging, "_in_memory_loggers", [])
+    monkeypatch.setattr(litellm, "num_retries", None)
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    langfuse_client_init.cache_clear()
+    _ = respx_mock.route(host="langfuse-prompts.test", method="POST").respond(json={})
+    yield respx_mock.get(host="langfuse-prompts.test", path__startswith="/api/public/v2/prompts/").respond(
+        503, json={"message": "unavailable"}
+    )
+    langfuse_client_init.cache_clear()
+
+
+@pytest.mark.asyncio
+async def test_a_failed_prompt_fetch_is_retried_the_same_with_or_without_fallbacks(
+    langfuse_prompt_store_down: respx.Route,
+) -> None:
+    prompt_fetches: Final = langfuse_prompt_store_down
+    request: Final = {
+        "model": "langfuse/openai/first",
+        "messages": [{"role": "user", "content": "hi"}],
+        "prompt_id": "pinned",
+        "num_retries": 1,
+        "api_base": "https://fallbacks.test/v1",
+        "api_key": "unused",
+        "max_retries": 0,
+    }
+
+    with pytest.raises(Exception, match="unavailable"):
+        _ = await litellm.acompletion(**request)
+    fetches_without_fallbacks: Final = prompt_fetches.call_count
+    with pytest.raises(Exception, match="unavailable"):
+        _ = await litellm.acompletion(**request, fallbacks=["openai/second"])
+
+    assert prompt_fetches.call_count - fetches_without_fallbacks == fetches_without_fallbacks
+
+
+@pytest.mark.parametrize("sync", [True, False])
+@pytest.mark.parametrize(
+    "retry_setting",
+    [{"num_retries": 2}, {"retry_policy": {"BadRequestErrorRetries": 2}}],
+    ids=["num_retries", "retry_policy"],
+)
+def test_per_call_retries_are_spent_once_on_each_model_when_every_model_fails(
+    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch, sync: bool, retry_setting: dict[str, object]
+) -> None:
+    route: Final = _route_failing_the_first_model(respx_mock, monkeypatch, fallback_status=400, first_status=400)
+    monkeypatch.setattr(litellm, "num_retries", None)
+
+    with pytest.raises(litellm.BadRequestError):
+        _completion_falling_back_to_second(sync=sync, **retry_setting)
 
     assert _models_requested(route) == ("first", "first", "first", "second", "second", "second")
 
@@ -615,7 +728,7 @@ def test_litellm_num_retries_is_spent_once_when_a_responses_call_sent_as_chat_fa
         "max_retries": 0,
     }
 
-    with pytest.raises(litellm.APIConnectionError, match="All fallback attempts failed"):
+    with pytest.raises(litellm.InternalServerError):
         _ = litellm.responses(**request) if sync else asyncio.run(litellm.aresponses(**request))
 
     assert _models_requested(route) == ("first", "second") * 3, (
@@ -681,7 +794,7 @@ def test_completion_fallbacks_name_the_last_error_when_every_model_fails(
         side_effect=(_model_unavailable(), httpx.Response(404, json=fallback_unavailable))
     )
 
-    with pytest.raises(Exception, match=r"fallback unavailable\. All fallback attempts failed"):
+    with pytest.raises(litellm.NotFoundError, match="fallback unavailable"):
         python_completion(
             model="openai/first",
             messages=[{"role": "user", "content": "hello"}],

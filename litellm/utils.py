@@ -129,6 +129,7 @@ from litellm.litellm_core_utils.fallback_generalizations import (
 from litellm.litellm_core_utils.fallback_utils import (
     aopen_fallback_attempt_stream,
     checked_fallback_attempt,
+    ended_fallback_chain,
     open_fallback_attempt_stream,
     report_failed_sync_fallback_attempt,
     uses_fallbacks,
@@ -2169,9 +2170,13 @@ class _RetryOwnership(NamedTuple):
     retries_itself: bool
 
 
-def _retry_ownership(call_type: str, kwargs: Mapping[str, object]) -> _RetryOwnership:
-    leaves_retries_to_fallback_attempts: Final = call_type in _CALL_TYPES_WITH_FALLBACK_ATTEMPTS and uses_fallbacks(
-        kwargs
+def _retry_ownership(
+    call_type: str, kwargs: Mapping[str, object], failure: BaseException | None = None
+) -> _RetryOwnership:
+    leaves_retries_to_fallback_attempts: Final = (
+        call_type in _CALL_TYPES_WITH_FALLBACK_ATTEMPTS
+        and uses_fallbacks(kwargs)
+        and (failure is None or ended_fallback_chain(failure))
     )
     return _RetryOwnership(
         reads_global=not inside_retrying_call.get() and not leaves_retries_to_fallback_attempts,
@@ -2958,8 +2963,13 @@ def client(original_function):
             return checked_result
         except Exception as e:
             _close_unread_speech_sync(result, call_type, "stream" in kwargs and kwargs["stream"] is True)
-            if call_type == CallTypes.completion.value:
-                num_retries, _ = _get_wrapper_num_retries(kwargs=kwargs, exception=e, reads_global=reads_global)  # pyright: ignore[reportUnknownArgumentType]  # kwargs is the untyped request dict
+            after_failure: Final = _retry_ownership(call_type, kwargs, e)  # pyright: ignore[reportUnknownArgumentType]  # kwargs is the untyped request dict
+            if call_type == CallTypes.completion.value and after_failure.retries_itself:
+                num_retries, _ = _get_wrapper_num_retries(
+                    kwargs=kwargs,  # pyright: ignore[reportUnknownArgumentType]  # kwargs is the untyped request dict
+                    exception=e,
+                    reads_global=after_failure.reads_global,
+                )
                 context_window_fallback_dict: Final = kwargs.get("context_window_fallback_dict", {})
 
                 is_completion_litellm_router_call: Final = _is_litellm_router_call(kwargs)
@@ -3022,7 +3032,7 @@ def client(original_function):
         start_time: Final = datetime.datetime.now()
         apply_best_effort_alias(cast("dict[str, object]", kwargs))  # cast-ok: Python keyword names are strings
         call_type: Final = _get_call_type_from_public_name(original_function.__name__)
-        reads_global, retries_itself = _retry_ownership(call_type, kwargs)  # pyright: ignore[reportUnknownArgumentType]  # kwargs is the untyped request dict
+        retries_itself: Final = _retry_ownership(call_type, kwargs).retries_itself  # pyright: ignore[reportUnknownArgumentType]  # kwargs is the untyped request dict
         result = None
         _update_response_metadata: Final[_ResponseMetadataUpdater] = litellm_utils.update_response_metadata
         logging_obj: LiteLLMLoggingObject | None = kwargs.get("litellm_logging_obj", None)
@@ -3331,8 +3341,11 @@ def client(original_function):
                         await aopen_fallback_attempt_stream(retry_kwargs, retried)  # pyright: ignore[reportUnknownArgumentType]  # original_function is the untyped wrapped callable
                         return retried  # pyright: ignore[reportUnknownVariableType]  # original_function is the untyped wrapped callable
 
-            num_retries, kwargs = _get_wrapper_num_retries(kwargs=kwargs, exception=e, reads_global=reads_global)
-            if retry_call_type == CallTypes.acompletion.value:
+            after_failure: Final = _retry_ownership(call_type, kwargs, e)  # pyright: ignore[reportUnknownArgumentType]  # kwargs is the untyped request dict
+            num_retries, kwargs = _get_wrapper_num_retries(
+                kwargs=kwargs, exception=e, reads_global=after_failure.reads_global
+            )
+            if retry_call_type == CallTypes.acompletion.value and after_failure.retries_itself:
                 context_window_fallback_dict: Final = kwargs.get("context_window_fallback_dict")
 
                 is_acompletion_litellm_router_call: Final = _is_litellm_router_call(kwargs)
