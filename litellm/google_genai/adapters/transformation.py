@@ -268,9 +268,10 @@ def config_without_top_level_twins(
 
 
 def config_request_fields(config: Mapping[str, object], fields: frozenset[str]) -> Mapping[str, object]:
+    camel_case_spellings_last: Final = sorted(config.items(), key=lambda item: item[0] == camel_case(item[0]))
     lifted: Final = {
         camel_key: value
-        for key, value in config.items()
+        for key, value in camel_case_spellings_last
         if (camel_key := camel_case(key)) in fields and value is not None
     }
     sent_system_instruction: Final = lifted.get("systemInstruction")

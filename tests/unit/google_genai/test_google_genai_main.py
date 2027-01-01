@@ -2610,6 +2610,12 @@ _CONFIG_REQUEST_FIELDS: Final = (
     ({"cached_content": "cachedContents/abc123"}, "cachedContent", "cachedContents/abc123"),
     ({"continuationToken": "dG9rLTE="}, "continuationToken", "dG9rLTE="),
     ({"system_instruction": {}}, "systemInstruction", {}),
+    ({"systemInstruction": {}, "system_instruction": _SYSTEM_TEXT}, "systemInstruction", {}),
+    (
+        {"toolConfig": {"functionCallingConfig": {"mode": "NONE"}}, "tool_config": {"function_calling_config": {"mode": "ANY"}}},
+        "toolConfig",
+        {"functionCallingConfig": {"mode": "NONE"}},
+    ),
 )
 _ENTRYPOINTS: Final = ("generate_content", "agenerate_content", "generate_content_stream", "agenerate_content_stream")
 _OBJECT_LIST: Final = TypeAdapter(Sequence[object])
