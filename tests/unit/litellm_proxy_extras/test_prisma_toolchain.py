@@ -1,5 +1,7 @@
+import json
 import os
 import shlex
+import subprocess
 import sys
 from collections.abc import Callable
 from pathlib import Path
@@ -258,3 +260,53 @@ def test_prisma_cli_is_available_through_the_console_script_alone(
     monkeypatch.setattr(sys, "path", [])
 
     assert prisma_cli_available() is True
+
+
+LOCATE_TOOLCHAIN = """import json
+import sys
+
+from litellm_proxy_extras.prisma_toolchain import nodeenv_cache_dir, prisma_cli_entrypoint, toolchain_installed
+
+located = {"nodeenv": str(nodeenv_cache_dir()), "cli": str(prisma_cli_entrypoint()), "installed": toolchain_installed()}
+generated_client_loaded = "prisma" in sys.modules
+
+from prisma import config
+
+print(
+    json.dumps(
+        {
+            "located": located,
+            "generated_client_loaded": generated_client_loaded,
+            "prisma_nodeenv": str(config.nodeenv_cache_dir.absolute()),
+            "prisma_binaries": str(config.binary_cache_dir),
+        }
+    )
+)
+"""
+
+
+@pytest.mark.parametrize("configured_in", ["defaults", "pyproject"])
+def test_toolchain_is_located_where_prisma_puts_it_without_loading_the_generated_client(
+    configured_in: str, tmp_path: Path
+) -> None:
+    """The generated client takes over a minute to import on Python 3.14, and locating the toolchain needs none of it."""
+    if configured_in == "pyproject":
+        (tmp_path / "pyproject.toml").write_text(
+            "[tool.prisma]\nbinary_cache_dir = 'custom-binaries'\nnodeenv_cache_dir = 'custom-nodeenv'\n"
+        )
+    env = {
+        key: value
+        for key, value in os.environ.items()
+        if key not in {"PRISMA_BINARY_CACHE_DIR", "PRISMA_NODEENV_CACHE_DIR"}
+    }
+
+    completed = subprocess.run(
+        [sys.executable, "-c", LOCATE_TOOLCHAIN], cwd=tmp_path, env=env, capture_output=True, text=True, check=True
+    )
+    result = json.loads(completed.stdout)
+
+    assert result["generated_client_loaded"] is False
+    assert result["located"]["nodeenv"] == result["prisma_nodeenv"]
+    assert Path(result["located"]["cli"]).is_relative_to(result["prisma_binaries"])
+    if configured_in == "pyproject":
+        assert Path(result["prisma_binaries"]) == Path("custom-binaries")
