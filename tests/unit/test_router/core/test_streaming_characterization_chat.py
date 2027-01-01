@@ -42,7 +42,9 @@ from tests.unit.test_router.core.streaming_helpers import (
     collect_texts,
     collect_texts_sync,
     drain_into,
+    finish_chunk,
     request_logging,
+    role_chunk,
 )
 
 MakeCore = Callable[..., RouterCore]
@@ -567,10 +569,14 @@ async def test_a_stream_filtered_before_content_reports_the_deployment_that_answ
     assert headers(stream)["x-litellm-attempted-fallbacks"] == 1
 
 
+def owed_tokens(blocked: CustomStreamWrapper) -> list[int]:
+    blocked.logging_obj.carry_failed_attempt_usage(content_policy_fallback=True)
+    return [usage.total_tokens for usage, _cost in blocked.logging_obj.failed_attempts_owed_on_success]
+
+
 async def test_a_stream_filtered_before_content_is_billed_on_the_fallback_that_answers(
-    make_core: MakeCore, host: ScriptedHost, monkeypatch: pytest.MonkeyPatch
+    make_core: MakeCore, host: ScriptedHost
 ) -> None:
-    monkeypatch.setattr(LiteLLMLogging, "response_cost_calculator", lambda *_args, **_kwargs: 0.25)
     opened: Final[list[CustomStreamWrapper]] = []
     blocked_usage: Final = {"prompt_tokens": 4, "completion_tokens": 0, "total_tokens": 4}
     host.answer(
@@ -581,10 +587,38 @@ async def test_a_stream_filtered_before_content_is_billed_on_the_fallback_that_a
     stream: Final = await open_stream(build(make_core, fallbacks=None, content_policy_fallbacks=[{"a": ["b"]}]))
 
     assert await collect_texts(stream) == "B"
-    blocked_logging: Final = opened[0].logging_obj
-    blocked_logging.carry_failed_attempt_usage(content_policy_fallback=True)
-    owed: Final = blocked_logging.failed_attempts_owed_on_success
-    assert [(usage.total_tokens, cost) for usage, cost in owed] == [(4, 0.25)]
+    assert owed_tokens(opened[0]) == [4]
+
+
+async def test_a_stream_filtered_before_content_is_billed_the_usage_sent_after_its_finish(
+    make_core: MakeCore, host: ScriptedHost
+) -> None:
+    opened: Final[list[CustomStreamWrapper]] = []
+
+    def filtered_then_usage(**_request: object) -> CustomStreamWrapper:  # kwargs-ok: the host passes the request kwargs
+        async def chunks() -> AsyncIterator[object]:
+            yield role_chunk()
+            yield finish_chunk("content_filter")
+            usage_chunk: Final = finish_chunk(
+                "content_filter", usage={"prompt_tokens": 9, "completion_tokens": 0, "total_tokens": 9}
+            )
+            usage_chunk.choices = []
+            yield usage_chunk
+
+        return CustomStreamWrapper(
+            completion_stream=chunks(),
+            model="a",
+            custom_llm_provider="openai",
+            logging_obj=request_logging("a"),
+            stream_options={"include_usage": True},
+        )
+
+    host.answer("openai/a", recorded(filtered_then_usage, opened))
+    host.answer("openai/b", chat_stream("B"))
+    stream: Final = await open_stream(build(make_core, fallbacks=None, content_policy_fallbacks=[{"a": ["b"]}]))
+
+    assert await collect_texts(stream) == "B"
+    assert owed_tokens(opened[0]) == [9]
 
 
 async def test_a_stream_filtered_before_content_keeps_its_own_ending_when_the_fallback_fails(

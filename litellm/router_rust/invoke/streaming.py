@@ -1215,6 +1215,24 @@ def _is_filtered_before_output(chunk: object) -> bool:
     return _chat_chunk_is_content_filtered(chunk) and not _chat_chunk_is_output(chunk)
 
 
+def _owes_a_usage_chunk(model_response: CustomStreamWrapper) -> bool:
+    """Whether the next read is the usage chunk a stream sends after its finish, which comes before the read
+    that ends the stream and logs it."""
+    return model_response.send_stream_usage and not model_response.sent_stream_usage
+
+
+async def _aread_trailing_usage(model_response: CustomStreamWrapper, rest: AsyncIterator[object]) -> None:
+    if _owes_a_usage_chunk(model_response):
+        with contextlib.suppress(Exception):
+            await anext(rest, None)
+
+
+def _read_trailing_usage(model_response: CustomStreamWrapper, rest: Iterator[object]) -> None:
+    if _owes_a_usage_chunk(model_response):
+        with contextlib.suppress(Exception):
+            next(rest, None)
+
+
 def _owe_blocked_attempt(model_response: CustomStreamWrapper) -> None:
     """What the provider billed for a stream it blocked is owed by the attempt that answers instead, the way a
     blocked whole response is."""
@@ -1235,6 +1253,7 @@ async def _achat_chunks(
         return
     taken: Final = await _aread_until(chunks, _chat_chunk_ends_preamble)
     if _is_filtered_before_output(taken.chunk):
+        await _aread_trailing_usage(model_response, taken.rest)
         _owe_blocked_attempt(model_response)
         raise _content_filter_stream_error(attempt, model_response.custom_llm_provider or "", taken)
     async for item in _achunks_with_first(model_response, taken):
@@ -1250,6 +1269,7 @@ def _chat_chunks(
         return
     taken: Final = _read_until(chunks, _chat_chunk_ends_preamble)
     if _is_filtered_before_output(taken.chunk):
+        _read_trailing_usage(model_response, taken.rest)
         _owe_blocked_attempt(model_response)
         raise _content_filter_stream_error(attempt, model_response.custom_llm_provider or "", taken)
     yield from _chunks_with_first(model_response, taken)
