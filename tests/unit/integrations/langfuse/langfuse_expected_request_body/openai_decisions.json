@@ -1,0 +1,36 @@
+{
+    "attributes": {
+        "langfuse.observation.input": {
+            "messages": [
+                {
+                    "content": "{\"input\": \"The package arrived broken.\", \"questions\": [{\"type\": \"predicate\", \"name\": \"is_defect\", \"instructions\": \"Is this a defect?\"}]}",
+                    "role": "user"
+                }
+            ]
+        },
+        "langfuse.observation.level": "DEFAULT",
+        "langfuse.observation.metadata.api_base": "https://api.openai.com/v1/decisions",
+        "langfuse.observation.model.name": "gpt-6-luna",
+        "langfuse.observation.model.parameters": {},
+        "langfuse.observation.output": {
+            "answers": [
+                {
+                    "name": "is_defect",
+                    "probability": 0.9,
+                    "type": "predicate"
+                }
+            ]
+        },
+        "langfuse.observation.type": "generation",
+        "langfuse.observation.usage_details": {
+            "cache_creation_input_tokens": 30,
+            "cache_read_input_tokens": 20,
+            "input": 100,
+            "output": 4,
+            "total": 124
+        },
+        "langfuse.trace.name": "litellm-adecisions"
+    },
+    "name": "litellm-adecisions",
+    "parent_span_id": null
+}
