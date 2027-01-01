@@ -3484,6 +3484,62 @@ _NEVER_STREAMING_CALL_TYPES: Final = _SPEECH_CALL_TYPES | frozenset(
         CallTypes.aextraction,
         CallTypes.extraction.value,
         CallTypes.aextraction.value,
+        CallTypes.decisions,
+        CallTypes.adecisions,
+        CallTypes.decisions.value,
+        CallTypes.adecisions.value,
+        CallTypes.systemone,
+        CallTypes.asystemone,
+        CallTypes.systemone.value,
+        CallTypes.asystemone.value,
+        CallTypes.embedding,
+        CallTypes.aembedding,
+        CallTypes.moderation,
+        CallTypes.amoderation,
+        CallTypes.rerank,
+        CallTypes.arerank,
+        CallTypes.create_container,
+        CallTypes.acreate_container,
+        CallTypes.list_containers,
+        CallTypes.alist_containers,
+        CallTypes.retrieve_container,
+        CallTypes.aretrieve_container,
+        CallTypes.delete_container,
+        CallTypes.adelete_container,
+        CallTypes.list_container_files,
+        CallTypes.alist_container_files,
+        CallTypes.upload_container_file,
+        CallTypes.aupload_container_file,
+        CallTypes.ocr,
+        CallTypes.aocr,
+        CallTypes.search,
+        CallTypes.asearch,
+        CallTypes.vector_store_search,
+        CallTypes.avector_store_search,
+        CallTypes.create_video,
+        CallTypes.acreate_video,
+        CallTypes.video_generation,
+        CallTypes.avideo_generation,
+        CallTypes.video_retrieve,
+        CallTypes.avideo_retrieve,
+        CallTypes.video_content,
+        CallTypes.avideo_content,
+        CallTypes.video_remix,
+        CallTypes.avideo_remix,
+        CallTypes.video_list,
+        CallTypes.avideo_list,
+        CallTypes.video_retrieve_job,
+        CallTypes.avideo_retrieve_job,
+        CallTypes.video_delete,
+        CallTypes.avideo_delete,
+        CallTypes.video_create_character,
+        CallTypes.avideo_create_character,
+        CallTypes.video_get_character,
+        CallTypes.avideo_get_character,
+        CallTypes.video_edit,
+        CallTypes.avideo_edit,
+        CallTypes.video_extension,
+        CallTypes.avideo_extension,
     }
 )
 
@@ -3511,15 +3567,20 @@ def _is_streaming_request(
         - if "stream=True" in kwargs  (litellm chat completion, litellm text completion, litellm messages)
         - if call_type is generate_content_stream or agenerate_content_stream (litellm google genai)
 
-    Speech and extraction are excluded. Extraction never streams, and "stream=True" on speech asks
-    for the audio bytes to be forwarded as they arrive while the return value is still a single
-    response object, so both are logged like any other non-streaming call.
+    Speech, extraction, decisions, embeddings, moderation, rerank, OCR, search, vector store search,
+    containers, and videos are excluded. All but speech never stream, and "stream=True" on speech asks for
+    the audio bytes to be forwarded as they arrive while the return value is still a single response object,
+    so all of them are logged like any other non-streaming call.
     """
-    if call_type in _NEVER_STREAMING_CALL_TYPES or call_type in _RESULT_DECIDES_STREAMING_CALL_TYPES:
+    if call_type_returns_one_response(call_type) or call_type in _RESULT_DECIDES_STREAMING_CALL_TYPES:
         return False
     if "stream" in kwargs and kwargs["stream"] is True:
         return True
     return call_type in _STREAMING_CALL_TYPES
+
+
+def call_type_returns_one_response(call_type: CallTypes | str) -> bool:
+    return call_type in _NEVER_STREAMING_CALL_TYPES
 
 
 _SchemaT = TypeVar("_SchemaT", bound=JsonValue)

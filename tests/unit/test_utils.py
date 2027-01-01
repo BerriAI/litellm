@@ -14697,3 +14697,165 @@ def test_remove_strict_from_schema_keeps_a_schema_named_strict_and_drops_the_key
         name_map: {"strict": {"type": "object"}, "query": {"type": "string"}},
         "required": ["strict", "query"],
     }
+
+
+class _SuccessCallTypeRecorder(CustomLogger):
+    def __init__(self) -> None:
+        super().__init__()
+        self.call_types: Final[list[object]] = []  # mutable-ok: collects the call type of each success event
+
+    async def async_log_success_event(
+        self, kwargs: Mapping[str, object], response_obj: object, start_time: object, end_time: object
+    ) -> None:
+        payload: Final = kwargs.get("standard_logging_object")
+        self.call_types.append(payload.get("call_type") if isinstance(payload, dict) else None)
+
+
+_CALLS_THAT_NEVER_STREAM: Final = (
+    pytest.param(
+        "https://api.openai.com/v1/embeddings",
+        {
+            "object": "list",
+            "data": [{"object": "embedding", "index": 0, "embedding": [0.1, 0.2]}],
+            "model": "text-embedding-3-small",
+            "usage": {"prompt_tokens": 1, "total_tokens": 1},
+        },
+        partial(litellm.aembedding, model="openai/text-embedding-3-small", input="hello", api_key="<API_KEY>"),
+        "aembedding",
+        id="embedding",
+    ),
+    pytest.param(
+        "https://api.exa.ai/search",
+        {"results": [{"title": "t", "url": "https://example.com"}]},
+        partial(litellm.asearch, query="litellm release notes", search_provider="exa_ai", api_key="<API_KEY>"),
+        "asearch",
+        id="search",
+    ),
+    pytest.param(
+        "https://api.openai.com/v1/vector_stores/vs_test/search",
+        {"object": "vector_store.search_results.page", "search_query": "q", "data": [], "has_more": False},
+        partial(
+            litellm.vector_stores.asearch,
+            vector_store_id="vs_test",
+            query="q",
+            custom_llm_provider="openai",
+            api_key="<API_KEY>",
+        ),
+        "asearch",
+        id="vector-store-search",
+    ),
+    pytest.param(
+        "https://api.openai.com/v1/videos",
+        {
+            "id": "video_test",
+            "object": "video",
+            "status": "queued",
+            "created_at": 1712697600,
+            "model": "sora-2",
+            "size": "720x1280",
+            "seconds": "8",
+        },
+        partial(litellm.avideo_generation, prompt="A cat in a garden", model="openai/sora-2", api_key="<API_KEY>"),
+        "avideo_generation",
+        id="video-generation",
+    ),
+    pytest.param(
+        "https://api.openai.com/v1/videos/video_test/remix",
+        {
+            "id": "video_test",
+            "object": "video",
+            "status": "queued",
+            "created_at": 1712697600,
+            "model": "sora-2",
+            "size": "720x1280",
+            "seconds": "8",
+        },
+        partial(
+            litellm.avideo_remix,
+            video_id="video_test",
+            prompt="Make it rain",
+            custom_llm_provider="openai",
+            api_key="<API_KEY>",
+        ),
+        "avideo_remix",
+        id="video-remix",
+    ),
+    pytest.param(
+        "https://api.openai.com/v1/videos/edits",
+        {
+            "id": "video_test",
+            "object": "video",
+            "status": "queued",
+            "created_at": 1712697600,
+            "model": "sora-2",
+            "size": "720x1280",
+            "seconds": "8",
+        },
+        partial(
+            litellm.avideo_edit,
+            video_id="video_test",
+            prompt="Make it rain",
+            custom_llm_provider="openai",
+            api_key="<API_KEY>",
+        ),
+        "avideo_edit",
+        id="video-edit",
+    ),
+    pytest.param(
+        "https://api.cohere.com/v2/rerank",
+        {"id": "rerank_test", "results": [{"index": 0, "relevance_score": 0.9}], "meta": {"billed_units": {"search_units": 1}}},
+        partial(litellm.arerank, model="cohere/rerank-v3.5", query="q", documents=["a", "b"], api_key="<API_KEY>"),
+        "arerank",
+        id="rerank",
+    ),
+    pytest.param(
+        "https://api.openai.com/v1/moderations",
+        {
+            "id": "modr_test",
+            "model": "omni-moderation-latest",
+            "results": [{"flagged": False, "categories": {"hate": False}, "category_scores": {"hate": 0.001}}],
+        },
+        partial(litellm.amoderation, input="Hello", model="omni-moderation-latest", api_key="<API_KEY>"),
+        "amoderation",
+        id="moderation",
+    ),
+    pytest.param(
+        "https://api.openai.com/v1/containers",
+        {
+            "id": "cntr_test",
+            "object": "container",
+            "created_at": 1712697600,
+            "status": "running",
+            "name": "qa",
+            "expires_after": {"anchor": "last_active_at", "minutes": 20},
+        },
+        partial(litellm.acreate_container, name="qa", custom_llm_provider="openai", api_key="<API_KEY>"),
+        "acreate_container",
+        id="container-create",
+    ),
+)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("upstream_url", "upstream_answer", "call", "call_type"), _CALLS_THAT_NEVER_STREAM)
+async def test_a_call_that_never_streams_is_logged_when_it_asks_to_stream(
+    respx_mock: respx.MockRouter,
+    monkeypatch: pytest.MonkeyPatch,
+    upstream_url: str,
+    upstream_answer: Mapping[str, object],
+    call: Callable[..., Awaitable[object]],
+    call_type: str,
+) -> None:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    litellm.in_memory_llm_clients_cache.flush_cache()
+    recorder: Final = _SuccessCallTypeRecorder()
+    monkeypatch.setattr(litellm, "callbacks", [recorder])
+    respx_mock.post(upstream_url).respond(json=upstream_answer)
+
+    await call()
+    await call(stream=True)
+    await asyncio.sleep(0)
+    GLOBAL_LOGGING_WORKER.start()
+    await asyncio.wait_for(GLOBAL_LOGGING_WORKER.flush(), timeout=30.0)
+
+    assert recorder.call_types == [call_type, call_type]

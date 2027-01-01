@@ -2160,7 +2160,10 @@ def test_decisions_response_hidden_params_getter_preserves_mutable_identity() ->
 
 
 @pytest.mark.asyncio
-async def test_decisions_cost_is_in_standard_logging_object(respx_mock: respx.MockRouter) -> None:
+@pytest.mark.parametrize("stream_kwargs", ({}, {"stream": True}), ids=("no-stream", "stream-requested"))
+async def test_decisions_cost_is_in_standard_logging_object(
+    respx_mock: respx.MockRouter, stream_kwargs: Mapping[str, object]
+) -> None:
     respx_mock.post("https://api.perplexity.ai/v1/decisions").respond(json=_RESPONSE)
     recording_logger: Final = _RecordingLogger()
     original_callbacks: Final = litellm.callbacks
@@ -2172,6 +2175,7 @@ async def test_decisions_cost_is_in_standard_logging_object(respx_mock: respx.Mo
             state="review",
             questions={"is_defect": {"type": "noul", "instructions": "Is this a defect?"}},
             api_key="caller-key",
+            **stream_kwargs,
         )
         await _drain_logging_worker()
     finally:
