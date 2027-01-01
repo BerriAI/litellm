@@ -9,6 +9,7 @@ from types import MappingProxyType
 from typing import TYPE_CHECKING, Final, Literal, Protocol, TypeAlias, runtime_checkable
 
 import httpx
+from fastapi import HTTPException
 from openai.types.batch import Errors
 from openai.types.batch_error import BatchError
 from openai.types.batch_request_counts import BatchRequestCounts
@@ -26,6 +27,7 @@ from litellm.constants import (
     LOGGING_INTEGRATION_ID_METADATA_KEYS,
     ROUTING_REQUEST_TAGS_METADATA_KEY,
 )
+from litellm.cost.shared.response_usage import get_usage_object
 from litellm.integrations.prometheus import PrometheusLogger
 from litellm.litellm_core_utils.core_helpers import as_object_list, as_str_mapping
 from litellm.llms.base_llm.files.litellm_db_storage_backend import LITELLM_DB_STORAGE_BACKEND_NAME
@@ -36,6 +38,8 @@ from litellm.models.managed_files import LiteLLM_ManagedFileTable
 from litellm.proxy._types import ProxyErrorTypes, ProxyException, UserAPIKeyAuth
 from litellm.proxy.auth.auth_utils import is_request_body_safe
 from litellm.proxy.common_utils.ai_tool_identity import is_system_tag
+from litellm.proxy.common_utils.http_parsing_utils import get_tags_from_request_body
+from litellm.proxy.common_utils.openai_error_payload import openai_shaped_proxy_exception
 from litellm.proxy.litellm_pre_call_utils import (
     ROUTER_RESERVED_METADATA_FIELDS,
     LiteLLMProxyRequestSetup,
@@ -52,7 +56,7 @@ from litellm.proxy.utils import PrismaClient, ProxyLogging
 from litellm.repositories.managed_batch_repository import ManagedBatchRepository
 from litellm.types.llms.base import LiteLLMBaseModel
 from litellm.types.llms.openai import LiteLLMBatchCreateRequest, OpenAIFileObject, OpenAIFilesPurpose
-from litellm.types.utils import LITELLM_EXECUTED_BATCH_PROVIDERS, ExtractedFileData, LiteLLMBatch, LlmProviders
+from litellm.types.utils import LITELLM_EXECUTED_BATCH_PROVIDERS, ExtractedFileData, LiteLLMBatch, LlmProviders, Usage
 from litellm.utils import aresolve_api_key_secret_reference
 
 if TYPE_CHECKING:
@@ -173,8 +177,8 @@ def _with_object_provider_metadata(body: Mapping[str, object], endpoint: BatchEn
     return {**body, "metadata": normalized_metadata_object("metadata", metadata)}
 
 
-def _caller_tags(fields: Mapping[str, object]) -> tuple[str, ...]:
-    tags: Final = as_object_list(fields.get("tags")) or ()
+def _caller_tags(fields: Mapping[str, object], key: str = "tags") -> tuple[str, ...]:
+    tags: Final = as_object_list(fields.get(key)) or ()
     return tuple(tag for tag in tags if isinstance(tag, str) and not is_system_tag(tag))
 
 
@@ -196,6 +200,23 @@ def _row_caller_fields(caller: Mapping[str, object], own: Mapping[str, object]) 
         key: value for key, value in own.items() if key in LITELLM_TRACE_CONTROL_METADATA_FIELDS and key not in kept
     }
     return {**promoted, **kept}
+
+
+def _sent_tags(slot: Literal["metadata", "litellm_metadata"], value: object) -> tuple[str, ...]:
+    return tuple(tag for tag in get_tags_from_request_body({slot: value}) if not is_system_tag(tag))
+
+
+def _row_request_tags(
+    batch_tags: Sequence[str], body: Mapping[str, object], params: Mapping[str, object]
+) -> tuple[str, ...]:
+    litellm_metadata: Final = params.get("litellm_metadata")
+    sent: Final = (
+        *_caller_tags(params),
+        *_sent_tags("metadata", body.get("metadata")),
+        *_sent_tags("litellm_metadata", litellm_metadata),
+        *_caller_tags(as_str_mapping(litellm_metadata) or _NO_FIELDS, ROUTING_REQUEST_TAGS_METADATA_KEY),
+    )
+    return tuple(dict.fromkeys((*batch_tags, *sent)))
 
 
 def _session_of(trace_fields: Mapping[str, object], body: Mapping[str, object]) -> Mapping[str, object]:
@@ -277,6 +298,31 @@ class _ResultFileUploader(Protocol):
         user_api_key_dict: UserAPIKeyAuth,
         prisma_client: PrismaClient | None = None,
     ) -> Awaitable[OpenAIFileObject]: ...
+
+
+class TagTokenSettlement(Protocol):
+    def __call__(self, usage: Usage | None, /) -> Awaitable[None]: ...
+
+
+class TagReservationRelease(Protocol):
+    def __call__(self) -> Awaitable[None]: ...
+
+
+class TagAdmission(Protocol):
+    @property
+    def request(self) -> Mapping[str, object]: ...
+
+    @property
+    def settle(self) -> TagTokenSettlement: ...
+
+    @property
+    def release(self) -> TagReservationRelease: ...
+
+
+class TagRateLimitCharge(Protocol):
+    def __call__(
+        self, tags: Sequence[str], user_api_key_dict: UserAPIKeyAuth, request: Mapping[str, object], call_type: str, /
+    ) -> Awaitable[TagAdmission]: ...
 
 
 @runtime_checkable
@@ -438,9 +484,14 @@ def _status_code_of(error: Exception) -> int:
 
 
 def _error_body(error: Exception) -> _ErrorBody:
-    if isinstance(error, ProxyException):
+    shaped: Final = (
+        openai_shaped_proxy_exception(error, str(error.detail), error.status_code)
+        if isinstance(error, HTTPException)
+        else error
+    )
+    if isinstance(shaped, ProxyException):
         proxy_body: Final[_ErrorBody] = {
-            "error": {"message": error.message, "type": error.type, "param": error.param, "code": error.code}
+            "error": {"message": shaped.message, "type": shaped.type, "param": shaped.param, "code": shaped.code}
         }
         return proxy_body
     body: Final[_ErrorBody] = {
@@ -522,6 +573,7 @@ class LiteLLMExecutedBatchRunner:
         batches: ManagedBatchRepository,
         proxy_logging_obj: ProxyLogging,
         general_settings: Mapping[str, object],
+        charge_tag_rate_limits: TagRateLimitCharge,
         concurrency: int = LITELLM_EXECUTED_BATCH_CONCURRENCY,
         heartbeat_seconds: float = _HEARTBEAT_SECONDS,
         completion_window_seconds: float = _COMPLETION_WINDOW_SECONDS,
@@ -534,6 +586,7 @@ class LiteLLMExecutedBatchRunner:
         self.batches = batches
         self.proxy_logging_obj = proxy_logging_obj
         self.general_settings = general_settings
+        self.charge_tag_rate_limits = charge_tag_rate_limits
         self.concurrency = concurrency
         self.heartbeat_seconds = heartbeat_seconds
         self.completion_window_seconds = completion_window_seconds
@@ -757,7 +810,19 @@ class LiteLLMExecutedBatchRunner:
                 "disable_fallbacks": True,
             }
         )
-        return _dump(await self._router_call(run.endpoint)(**params))
+        admission: Final = await self.charge_tag_rate_limits(
+            _row_request_tags(run.request_tags, body, params),
+            run.user_api_key_dict,
+            params,
+            _ROUTER_METHODS[run.endpoint],
+        )
+        try:
+            response: Final = await self._router_call(run.endpoint)(**admission.request)
+        except BaseException:
+            await admission.release()
+            raise
+        await admission.settle(get_usage_object(response))
+        return _dump(response)
 
     def _proxy_metadata(self, run: _BatchRun, body: Mapping[str, object]) -> Mapping[str, object]:
         if metadata_variable_name_for_route(run.endpoint) == "metadata":

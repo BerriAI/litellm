@@ -6,7 +6,7 @@
 ######################################################################
 import asyncio
 import os
-from collections.abc import Mapping, MutableMapping
+from collections.abc import Mapping, MutableMapping, Sequence
 from datetime import datetime
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Final, Literal, Protocol, cast
@@ -31,6 +31,8 @@ from litellm.proxy.batches_endpoints.litellm_executed_batches import (
     LITELLM_EXECUTED_BATCH_UPLOAD_GUIDANCE,
     LiteLLMExecutedBatchRunner,
     ManagedBatchStore,
+    TagAdmission,
+    TagRateLimitCharge,
     batch_error,
     executed_batch_runner_lost,
     litellm_executed_provider_for,
@@ -51,6 +53,11 @@ from litellm.proxy.common_utils.openai_endpoint_utils import (
     get_custom_llm_provider_from_request_query,
 )
 from litellm.proxy.common_utils.openai_error_payload import with_notice_when_the_file_or_batch_create_may_exist
+from litellm.proxy.hooks.parallel_request_limiter_v3 import (
+    ParallelRequestLimiterHook,
+    charge_tag_object_limits,
+    untagged_admission,
+)
 from litellm.proxy.litellm_pre_call_utils import LiteLLMProxyRequestSetup
 from litellm.proxy.openai_files_endpoints.common_utils import (  # noqa: F401  # legacy module exports
     BATCH_CREATE_HIDDEN_PARAM,
@@ -120,6 +127,19 @@ def _require_batch_response(response: LLMResponseTypes) -> LiteLLMBatch:
     return response
 
 
+def _tag_rate_limit(proxy_logging_obj: ProxyLogging) -> TagRateLimitCharge:
+    limiter: Final = proxy_logging_obj.get_proxy_hook("parallel_request_limiter")
+
+    async def charge(
+        tags: Sequence[str], user_api_key_dict: UserAPIKeyAuth, request: Mapping[str, object], call_type: str
+    ) -> TagAdmission:
+        if not tags or not isinstance(limiter, ParallelRequestLimiterHook):
+            return untagged_admission(request)
+        return await charge_tag_object_limits(limiter, user_api_key_dict, tags, request, call_type)
+
+    return charge
+
+
 def _litellm_executed_batch_runner(llm_router: Router, proxy_logging_obj: ProxyLogging) -> LiteLLMExecutedBatchRunner:
     from litellm.proxy.proxy_server import general_settings, prisma_client
 
@@ -136,6 +156,7 @@ def _litellm_executed_batch_runner(llm_router: Router, proxy_logging_obj: ProxyL
         batches=ManagedBatchRepository(prisma_client),
         proxy_logging_obj=proxy_logging_obj,
         general_settings=general_settings,
+        charge_tag_rate_limits=_tag_rate_limit(proxy_logging_obj),
     )
 
 

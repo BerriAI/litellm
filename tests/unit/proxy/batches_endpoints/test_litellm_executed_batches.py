@@ -10,6 +10,7 @@ from typing import Final, Literal, cast
 from unittest.mock import AsyncMock, MagicMock
 
 import httpx
+from fastapi import HTTPException
 import pytest
 import respx
 from litellm_enterprise.proxy.hooks.managed_files import PROXY_LiteLLMManagedFiles
@@ -30,6 +31,8 @@ from litellm.proxy.batches_endpoints.litellm_executed_batches import (
     BatchStatus,
     InvalidBatchInput,
     LiteLLMExecutedBatchRunner,
+    TagAdmission,
+    TagRateLimitCharge,
     _resolve_transition,
     executed_batch_runner_lost,
     litellm_executed_provider_for,
@@ -38,18 +41,28 @@ from litellm.proxy.batches_endpoints.litellm_executed_batches import (
     resolve_litellm_executed_provider,
     upstream_lacks_files_api,
 )
+from litellm.caching.caching import DualCache
+from litellm.proxy.hooks.parallel_request_limiter_v3 import (
+    ParallelRequestLimiterHook,
+    TagRateLimit,
+    _request_stash,  # pyright: ignore[reportPrivateUsage]  # rows run in tasks that copy the test's context
+    charge_tag_object_limits,
+    untagged_admission,
+)
 from litellm.proxy.litellm_pre_call_utils import LiteLLMProxyRequestSetup, normalized_metadata_object
 from litellm.proxy.openai_files_endpoints.common_utils import (
     get_batch_id_from_unified_batch_id,
     is_base64_encoded_unified_file_id,
     is_litellm_executed_batch,
 )
-from litellm.proxy.utils import PrismaClient, ProxyLogging
+from litellm.proxy.utils import InternalUsageCache, PrismaClient, ProxyLogging
+from litellm.redis.stores.rate_limits import RateLimitScope
 from litellm.repositories.managed_batch_repository import ManagedBatchRepository
 from litellm.router import Router
 from litellm.types.caching import ExactCacheScope, LiteLLMCacheType
 from litellm.types.llms.openai import LiteLLMBatchCreateRequest, OpenAIFileObject, OpenAIFilesPurpose
-from litellm.types.utils import CallTypes, EmbeddingResponse, LiteLLMBatch, ModelResponse, SpecialEnums
+from litellm.types.utils import CallTypes, EmbeddingResponse, LiteLLMBatch, ModelResponse, SpecialEnums, Usage
+from tests._support.rust_parallel_request_limiter import PROXY_MaxParallelRequestsHandler_v3
 
 BATCH_MODEL: Final = "batch-model"
 DEPLOYMENT_ID: Final = "deployment-id-1"
@@ -412,6 +425,12 @@ class Harness:
         return [write.status for write in self.table.writes]
 
 
+async def no_tag_rate_limits(
+    _tags: Sequence[str], _user: UserAPIKeyAuth, _request: Mapping[str, object], _call_type: str
+) -> TagAdmission:
+    return untagged_admission(_request)
+
+
 def make_runner(
     content: bytes = TWO_CHAT_ROWS,
     concurrency: int = 4,
@@ -424,6 +443,7 @@ def make_runner(
     completion_window_seconds: float = 24 * 60 * 60,
     user: UserAPIKeyAuth | None = None,
     cache_partition: str | None = None,
+    charge_tag_rate_limits: TagRateLimitCharge | None = None,
 ) -> Harness:
     store = store_factory({INPUT_FILE_ID: managed_input_file()} if files is None else files)
     router = FakeRouter()
@@ -441,6 +461,7 @@ def make_runner(
         batches=ManagedBatchRepository(prisma),
         proxy_logging_obj=MagicMock(spec=ProxyLogging),
         general_settings=general_settings,
+        charge_tag_rate_limits=charge_tag_rate_limits or no_tag_rate_limits,
         concurrency=concurrency,
         heartbeat_seconds=heartbeat_seconds,
         completion_window_seconds=completion_window_seconds,
@@ -862,6 +883,237 @@ async def test_create_splits_failed_rows_into_the_error_file() -> None:
     assert response["body"] == {
         "error": {"message": str(failure), "type": "ProviderRateLimited", "param": None, "code": None}
     }
+
+
+def tag_limited_limiter(
+    monkeypatch: pytest.MonkeyPatch, limits: Mapping[str, TagRateLimit], reservation: bool = False
+) -> ParallelRequestLimiterHook:
+    monkeypatch.setenv("LITELLM_RATE_LIMIT_WINDOW_SIZE", "60")
+    monkeypatch.setenv("LITELLM_TPM_TOKEN_RESERVATION_ENABLED", "true" if reservation else "false")
+    _request_stash.set(None)
+
+    async def resolve(tag_names: Sequence[str]) -> Mapping[str, TagRateLimit]:
+        return {name: limits[name] for name in tag_names if name in limits}
+
+    return PROXY_MaxParallelRequestsHandler_v3(
+        internal_usage_cache=InternalUsageCache(DualCache()), tag_rate_limit_resolver=resolve
+    )
+
+
+def charging(limiter: ParallelRequestLimiterHook) -> TagRateLimitCharge:
+    async def charge(
+        tags: Sequence[str], user: UserAPIKeyAuth, request: Mapping[str, object], call_type: str
+    ) -> TagAdmission:
+        return await charge_tag_object_limits(limiter, user, tags, request, call_type)
+
+    return charge
+
+
+def rows(count: int, endpoint: str = CHAT_ENDPOINT, **body_extra: object) -> bytes:
+    return jsonl(
+        *(
+            {**chat_row(f"row-{index}", f"hi {index}", **body_extra), "url": endpoint}
+            for index in range(1, count + 1)
+        )
+    )
+
+
+async def test_rows_past_the_batch_tags_rpm_limit_fail_with_the_429_a_direct_call_gets(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    limiter: Final = tag_limited_limiter(monkeypatch, {"tag-a": TagRateLimit(rpm_limit=2, tpm_limit=None)})
+    harness: Final = make_runner(content=rows(5), concurrency=1, charge_tag_rate_limits=charging(limiter))
+
+    _, finished = await harness.create_and_finish()
+
+    assert finished.request_counts == BatchRequestCounts(completed=2, failed=3, total=5)
+    assert harness.router.acompletion.await_count == 2
+    refused: Final = [line["response"] for line in harness.uploads.calls[1].lines().values()]
+    assert [response["status_code"] for response in refused] == [429, 429, 429]
+    assert all("Rate limit exceeded for tag: tag-a" in json.dumps(response["body"]) for response in refused)
+    assert {(response["body"]["error"]["type"], response["body"]["error"]["code"]) for response in refused} == {
+        ("throttling_error", "429")
+    }
+
+
+@pytest.mark.parametrize(
+    ("endpoint", "field", "value"),
+    [
+        (CHAT_ENDPOINT, "litellm_metadata", {"tags": ["row-tag"]}),
+        ("/v1/responses", "litellm_metadata", {"tags": ["row-tag"]}),
+        (CHAT_ENDPOINT, "metadata", {"tags": ["row-tag"]}),
+        (CHAT_ENDPOINT, "metadata", json.dumps({"tags": ["row-tag"]})),
+    ],
+)
+async def test_rows_count_against_the_rpm_limit_of_the_tags_they_set_themselves(
+    monkeypatch: pytest.MonkeyPatch, endpoint: str, field: str, value: object
+) -> None:
+    limiter: Final = tag_limited_limiter(monkeypatch, {"row-tag": TagRateLimit(rpm_limit=1, tpm_limit=None)})
+    harness: Final = make_runner(
+        content=rows(3, endpoint, **{field: value}),
+        concurrency=1,
+        charge_tag_rate_limits=charging(limiter),
+    )
+
+    _, finished = await harness.create_and_finish(endpoint)
+
+    assert finished.request_counts == BatchRequestCounts(completed=1, failed=2, total=3)
+    refused: Final = [line["response"] for line in harness.uploads.calls[1].lines().values()]
+    assert all("Rate limit exceeded for tag: row-tag" in json.dumps(response["body"]) for response in refused)
+
+
+def tag_tokens(limiter: ParallelRequestLimiterHook, tag: str) -> int:
+    return int(limiter.rate_limits.local((RateLimitScope("tag", tag).counter("tokens"),))[0] or 0)
+
+
+async def test_rows_count_their_tokens_against_the_tag_exactly_as_the_same_direct_calls_do(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    usage: Final = Usage(prompt_tokens=40, completion_tokens=20, total_tokens=60)
+    limits: Final = {"tag-a": TagRateLimit(rpm_limit=None, tpm_limit=1000)}
+    batch_limiter: Final = tag_limited_limiter(monkeypatch, limits)
+    harness: Final = make_runner(content=rows(2), concurrency=1, charge_tag_rate_limits=charging(batch_limiter))
+    harness.router.acompletion.return_value = ModelResponse(model=BATCH_MODEL, usage=usage)
+
+    _, finished = await harness.create_and_finish()
+
+    direct_limiter: Final = tag_limited_limiter(monkeypatch, limits)
+    for _ in range(2):
+        await direct_limiter.async_pre_call_hook(
+            user_api_key_dict=harness.user,
+            cache=DualCache(),
+            data={"model": BATCH_MODEL, "metadata": {"tags": ["tag-a"]}},
+            call_type="",
+        )
+        await direct_limiter.async_log_success_event(
+            kwargs={"standard_logging_object": {"metadata": {"user_api_key_hash": harness.user.api_key}}},
+            response_obj=ModelResponse(usage=usage),
+            start_time=datetime.now(),
+            end_time=datetime.now(),
+        )
+        _request_stash.set(None)
+    assert finished.request_counts == BatchRequestCounts(completed=2, failed=0, total=2)
+    assert tag_tokens(batch_limiter, "tag-a") == tag_tokens(direct_limiter, "tag-a") >= 120
+
+
+async def test_rows_past_the_tag_tpm_limit_fail_with_429_once_earlier_rows_used_it(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    limiter: Final = tag_limited_limiter(monkeypatch, {"tag-a": TagRateLimit(rpm_limit=None, tpm_limit=100)})
+    harness: Final = make_runner(content=rows(4), concurrency=1, charge_tag_rate_limits=charging(limiter))
+    harness.router.acompletion.return_value = ModelResponse(
+        model=BATCH_MODEL, usage=Usage(prompt_tokens=40, completion_tokens=20, total_tokens=60)
+    )
+
+    _, finished = await harness.create_and_finish()
+
+    assert finished.request_counts == BatchRequestCounts(completed=2, failed=2, total=4)
+    refused: Final = [line["response"] for line in harness.uploads.calls[1].lines().values()]
+    assert all("Limit type: tokens" in json.dumps(response["body"]) for response in refused)
+
+
+async def test_concurrent_rows_reserve_their_tokens_like_the_same_concurrent_direct_calls(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    limits: Final = {"tag-a": TagRateLimit(rpm_limit=None, tpm_limit=100)}
+    batch_limiter: Final = tag_limited_limiter(monkeypatch, limits, reservation=True)
+    charge: Final = charging(batch_limiter)
+    every_row_charged: Final = asyncio.Event()
+    charged_rows: Final[list[str]] = []
+
+    async def charge_and_count(
+        tags: Sequence[str], user: UserAPIKeyAuth, request: Mapping[str, object], call_type: str
+    ) -> TagAdmission:
+        try:
+            return await charge(tags, user, request, call_type)
+        finally:
+            charged_rows.append(call_type)
+            if len(charged_rows) == 4:
+                every_row_charged.set()
+
+    harness: Final = make_runner(
+        content=rows(4, max_tokens=40), concurrency=4, charge_tag_rate_limits=charge_and_count
+    )
+
+    async def reply_once_every_row_is_charged(**_: object) -> ModelResponse:
+        await every_row_charged.wait()
+        return ModelResponse(model=BATCH_MODEL, usage=Usage(prompt_tokens=40, completion_tokens=20, total_tokens=60))
+
+    harness.router.acompletion.side_effect = reply_once_every_row_is_charged
+    _, finished = await harness.create_and_finish()
+
+    direct_limiter: Final = tag_limited_limiter(monkeypatch, limits, reservation=True)
+
+    async def direct_call(index: int) -> bool:
+        try:
+            await direct_limiter.async_pre_call_hook(
+                user_api_key_dict=harness.user,
+                cache=DualCache(),
+                data={
+                    "model": BATCH_MODEL,
+                    "messages": [{"role": "user", "content": f"hi {index}"}],
+                    "max_tokens": 40,
+                    "metadata": {"tags": ["tag-a"]},
+                },
+                call_type=CallTypes.acompletion.value,
+            )
+        except HTTPException:
+            return False
+        return True
+
+    admitted: Final = sum(await asyncio.gather(*(direct_call(index) for index in range(1, 5))))
+    assert 0 < finished.request_counts.completed == admitted < 4
+
+
+async def test_a_row_the_provider_fails_gives_back_the_tokens_it_reserved(monkeypatch: pytest.MonkeyPatch) -> None:
+    limiter: Final = tag_limited_limiter(
+        monkeypatch, {"tag-a": TagRateLimit(rpm_limit=None, tpm_limit=100)}, reservation=True
+    )
+    harness: Final = make_runner(content=rows(1, max_tokens=40), charge_tag_rate_limits=charging(limiter))
+    harness.router.acompletion.side_effect = ProviderRateLimited("slow down")
+
+    _, finished = await harness.create_and_finish()
+
+    assert finished.request_counts == BatchRequestCounts(completed=0, failed=1, total=1)
+    assert tag_tokens(limiter, "tag-a") == 0
+
+
+async def test_rows_on_a_tag_with_both_limits_run_as_many_as_its_rpm_limit_under_token_reservation(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    limiter: Final = tag_limited_limiter(
+        monkeypatch, {"tag-a": TagRateLimit(rpm_limit=2, tpm_limit=100_000)}, reservation=True
+    )
+    harness: Final = make_runner(content=rows(5), concurrency=1, charge_tag_rate_limits=charging(limiter))
+
+    _, finished = await harness.create_and_finish()
+
+    assert finished.request_counts == BatchRequestCounts(completed=2, failed=3, total=5)
+
+
+@pytest.mark.parametrize(
+    ("reservation", "key_metadata"),
+    [(True, {}), (False, {}), (True, {"default_estimated_output_tokens": 300})],
+)
+async def test_a_row_with_no_output_cap_gets_exactly_the_cap_a_direct_call_gets_under_a_small_tag_tpm_limit(
+    monkeypatch: pytest.MonkeyPatch, reservation: bool, key_metadata: dict[str, object]
+) -> None:
+    limits: Final = {"tag-a": TagRateLimit(rpm_limit=None, tpm_limit=400)}
+    limiter: Final = tag_limited_limiter(monkeypatch, limits, reservation=reservation)
+    harness: Final = make_runner(
+        content=rows(1),
+        charge_tag_rate_limits=charging(limiter),
+        user=UserAPIKeyAuth(api_key="sk-batch-key", metadata=key_metadata),
+    )
+
+    await harness.create_and_finish()
+
+    direct: Final = {"model": BATCH_MODEL, "messages": [{"role": "user", "content": "hi 1"}], "metadata": {"tags": ["tag-a"]}}
+    await tag_limited_limiter(monkeypatch, limits, reservation=reservation).async_pre_call_hook(
+        user_api_key_dict=harness.user, cache=DualCache(), data=direct, call_type=CallTypes.acompletion.value
+    )
+    assert harness.router.acompletion.await_args.kwargs.get("max_tokens") == direct.get("max_tokens")
+    assert (direct.get("max_tokens") is not None) == reservation
 
 
 async def test_create_rejects_an_unsupported_endpoint() -> None:

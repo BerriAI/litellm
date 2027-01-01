@@ -336,6 +336,34 @@ def executed_runner():
         yield runner, factory
 
 
+@pytest.mark.parametrize("registered", [True, False])
+async def test_executed_batch_rows_are_limited_by_their_tags_only_through_the_proxys_v3_rate_limiter(registered):
+    from litellm.proxy.common_utils.proxy_rate_limit_error import ProxyRateLimitError
+    from litellm.proxy.hooks.parallel_request_limiter_v3 import ParallelRequestLimiterHook, TagRateLimit
+    from litellm.proxy.utils import InternalUsageCache
+
+    async def resolve(tag_names):
+        return {name: TagRateLimit(rpm_limit=1, tpm_limit=None) for name in tag_names if name == "limited"}
+
+    limiter: Final = ParallelRequestLimiterHook(
+        internal_usage_cache=InternalUsageCache(DualCache()), tag_rate_limit_resolver=resolve
+    )
+    proxy_logging: Final = MagicMock(spec=ProxyLogging)
+    proxy_logging.get_proxy_hook.side_effect = lambda name: (
+        limiter if registered and name == "parallel_request_limiter" else None
+    )
+    charge: Final = endpoints._tag_rate_limit(proxy_logging)
+    user: Final = UserAPIKeyAuth(api_key="sk-executed-batch-rows")
+
+    await charge(("limited",), user, {"model": "batch-model"}, "acompletion")
+    if not registered:
+        await charge(("limited",), user, {"model": "batch-model"}, "acompletion")
+        return
+    with pytest.raises(ProxyRateLimitError) as refused:
+        await charge(("limited",), user, {"model": "batch-model"}, "acompletion")
+    assert "Rate limit exceeded for tag: limited" in str(refused.value.detail)
+
+
 def _managed_input_file_id(model: str) -> str:
     unified = SpecialEnums.LITELLM_MANAGED_FILE_COMPLETE_STR.value.format(
         "application/jsonl", "managed-id", model, "file-id", "file-model-id"

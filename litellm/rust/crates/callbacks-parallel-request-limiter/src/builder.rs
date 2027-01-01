@@ -949,6 +949,11 @@ pub enum Selection {
     Mcp(Box<McpScope>),
     /// One caller's Skills Hub publishing budget.
     SkillHubPublish { value: String },
+    /// The limits set on the Tag objects of the request's tags.
+    TagObjects,
+    /// The token windows alone of the Tag objects' limits, which a request that already took its
+    /// requests reserves its estimated tokens on.
+    TagObjectTokens,
 }
 
 fn member(limits: &Value, name: &str) -> Result<Value, BuildError> {
@@ -1209,6 +1214,12 @@ impl Request<'_> {
             Selection::Batch { tpd_limits } => Ok(batch_descriptors(self.base()?.0, tpd_limits)),
             Selection::Mcp(scope) => self.mcp(scope),
             Selection::SkillHubPublish { value } => Ok(vec![skill_hub_publish_descriptor(value)]),
+            Selection::TagObjects => Ok(self.tags_from_database()),
+            Selection::TagObjectTokens => Ok(socket_turn_tpm_windows(
+                self.tags_from_database(),
+                &[],
+                false,
+            )),
         }
     }
 }

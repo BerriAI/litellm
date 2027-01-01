@@ -18,14 +18,16 @@ use crate::{
         ParallelRequestLimiter, PolicyFacts, agent_policy, auth_members, customer_scopes,
         min_tpm_limit, python_int_error, request_facts,
     },
+    logged::{UsageObject, settled_tokens},
     refusal,
+    settings::TokenRateLimitType,
     socket_turn::{ReservedTurn, TurnTokens, reserved_turn, turn_amounts},
     state::LimiterState,
     status::Response,
 };
 
 /// What an entry point does with the descriptors it built.
-#[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum Action {
     /// Only build them.
@@ -57,6 +59,16 @@ pub enum Action {
     SettleIo {
         input_tokens: i64,
         output_tokens: i64,
+    },
+    /// Charge the tokens a request used, counted as a logged success counts them, to every token
+    /// window, opening one where none is open.
+    SettleUsage {
+        #[serde(default)]
+        usage: Option<UsageObject>,
+        #[serde(default)]
+        rate_limit_type: Value,
+        #[serde(default)]
+        embedding: bool,
     },
     /// Reserve a router fallback target's per-model limits, recording the model on the request.
     FallbackTarget { model: String },
@@ -290,6 +302,28 @@ impl ParallelRequestLimiter {
                     .await;
                 Outcome::Checked(Ok(Response::ok(Vec::new())))
             }
+            Action::SettleUsage {
+                usage,
+                rate_limit_type,
+                embedding,
+            } => {
+                let tokens = settled_tokens(
+                    usage.as_ref(),
+                    TokenRateLimitType::from_setting(&rate_limit_type),
+                    embedding,
+                );
+                let increments: Vec<_> = descriptors
+                    .iter()
+                    .filter(|descriptor| {
+                        tokens > 0 && descriptor.limits().tokens_per_unit.is_some()
+                    })
+                    .map(|descriptor| self.engine().tokens_increment(&descriptor.scope(), tokens))
+                    .collect();
+                self.engine()
+                    .increment_with_ttl_preservation(&increments, ctx)
+                    .await;
+                Outcome::Checked(Ok(Response::ok(Vec::new())))
+            }
         };
         Ok(Ok(Scoped {
             descriptors,
@@ -448,6 +482,75 @@ mod tests {
                 rpm("mcp_per_team", "t:s", 4),
                 rpm("mcp_per_team", "u:s", 5),
                 rpm("mcp_server", "sid", 9),
+            ]
+        );
+    }
+
+    #[rstest]
+    fn tag_objects_select_only_the_limits_set_on_the_requests_tags() {
+        let Value::Object(auth) =
+            json!({"api_key": "k", "team_id": "t", "rpm_limit": 5, "tpm_limit": 50})
+        else {
+            unreachable!("the auth facts are an object")
+        };
+        let metadata = AuthMetadata {
+            key_tag_rpm_limit: json!({"a": 3}),
+            ..AuthMetadata::default()
+        };
+        let lookups = Lookups {
+            candidates: vec!["m".to_owned()],
+            tag_limits: vec![
+                (json!("a"), json!(2), json!(null)),
+                (json!("b"), json!(null), json!(20)),
+                (json!("unsent"), json!(1), json!(1)),
+            ],
+            ..Lookups::default()
+        };
+        let built = Request {
+            auth: &auth,
+            rpm_limit_type: None,
+            tpm_limit_type: None,
+            metadata: &metadata,
+            lookups: &lookups,
+            request: &crate::builder::RequestFacts {
+                tags: vec![json!("a"), json!("b"), json!("no-limit"), json!("a")],
+                ..crate::builder::RequestFacts::default()
+            },
+            requested_model: Some("m"),
+            window_size: 60,
+        }
+        .select(&Selection::TagObjects)
+        .unwrap();
+        let tag = |value: &str, requests: Value, tokens: Value| {
+            json!({"key": "tag", "value": value, "rate_limit": {
+                "requests_per_unit": requests, "tokens_per_unit": tokens, "window_size": 60}})
+        };
+        assert_eq!(
+            built,
+            vec![
+                tag("a", json!(2), json!(null)),
+                tag("b", json!(null), json!(20))
+            ]
+        );
+        let tokens = Request {
+            auth: &auth,
+            rpm_limit_type: None,
+            tpm_limit_type: None,
+            metadata: &metadata,
+            lookups: &lookups,
+            request: &crate::builder::RequestFacts {
+                tags: vec![json!("a"), json!("b"), json!("no-limit"), json!("a")],
+                ..crate::builder::RequestFacts::default()
+            },
+            requested_model: Some("m"),
+            window_size: 60,
+        }
+        .select(&Selection::TagObjectTokens)
+        .unwrap();
+        assert_eq!(
+            tokens,
+            vec![
+                json!({"key": "tag", "value": "b", "rate_limit": {"tokens_per_unit": 20, "window_size": 60}})
             ]
         );
     }

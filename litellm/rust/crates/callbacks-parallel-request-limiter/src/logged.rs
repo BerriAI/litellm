@@ -210,6 +210,21 @@ fn counted_and_cached(usage: Option<&UsageObject>, kind: TokenRateLimitType) -> 
     }
 }
 
+/// The tokens a successful call charges its token windows under the rate limit type, an
+/// embedding that reports no total charging its input.
+pub fn settled_tokens(
+    usage: Option<&UsageObject>,
+    kind: TokenRateLimitType,
+    embedding: bool,
+) -> i64 {
+    match reported_tokens(usage, kind) {
+        0 if embedding && kind == TokenRateLimitType::Total => {
+            reported_tokens(usage, TokenRateLimitType::Input)
+        }
+        tokens => tokens,
+    }
+}
+
 fn reported_tokens(usage: Option<&UsageObject>, kind: TokenRateLimitType) -> i64 {
     match charged_tokens(usage, kind) {
         0 => aggregate_only(usage),
@@ -484,12 +499,7 @@ impl LoggedCall {
         keep_slot: bool,
     ) -> SuccessFacts {
         let usage = self.success_usage();
-        let total_tokens = match reported_tokens(usage, kind) {
-            0 if self.embedding() && kind == TokenRateLimitType::Total => {
-                reported_tokens(usage, TokenRateLimitType::Input)
-            }
-            tokens => tokens,
-        };
+        let total_tokens = settled_tokens(usage, kind, self.embedding());
         let embedding_reported_no_tokens = self.embedding()
             && reported_tokens(usage, TokenRateLimitType::Total) == 0
             && reported_tokens(usage, TokenRateLimitType::Input) == 0;

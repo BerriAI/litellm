@@ -2669,6 +2669,163 @@ async def charge_skill_hub_publish(limiter: ParallelRequestLimiterHook, identity
     return _native_reply(scoped.reply)
 
 
+def _settled_usage(usage: Usage | None) -> Mapping[str, object] | None:
+    if usage is None:
+        return None
+    cached: Final = 0 if usage.prompt_tokens_details is None else usage.prompt_tokens_details.cached_tokens or 0
+    return {
+        "kind": "chat",
+        "members": {
+            "prompt_tokens": usage.prompt_tokens,
+            "completion_tokens": usage.completion_tokens,
+            "total_tokens": usage.total_tokens,
+            "cached_tokens": cached,
+        },
+    }
+
+
+async def _reserve_tag_object_tokens(
+    limiter: ParallelRequestLimiterHook,
+    user_api_key_dict: UserAPIKeyAuth,
+    tagged: Mapping[str, object],
+    request: Mapping[str, object],
+    call_type: str,
+    min_tpm_limit: int,
+    configured_output_tokens: int | None,
+) -> tuple[ReservationOperation, ...]:
+    model: Final = request.get("model")
+    estimate: Final = await offload_token_count(estimate_tokens_and_unpriced_media)(
+        data=dict(request),
+        min_configured_tpm_limit=min_tpm_limit,
+        call_type=call_type,
+        configured_output_tokens=configured_output_tokens,
+        team_id=user_api_key_dict.team_id,
+        media_model_resolver=limiter.media_model_resolver,
+    )
+    reserved: Final = await run_scoped(
+        limiter,
+        user_api_key_dict,
+        tagged,
+        {"kind": "tag_object_tokens"},
+        {"kind": "reserve_socket_turn", "input_tokens": estimate.input_tokens, "output_tokens": estimate.output_tokens},
+        batched=False,
+    )
+    response: Final = _native_reply(reserved.reply)
+    if response["overall_code"] == "OVER_LIMIT":
+        handle_rate_limit_error(limiter, response, reserved.descriptors, model if isinstance(model, str) else None)
+    return tuple(map(reservation_operation, _NATIVE_OPS.validate_python(reserved.reply["refunds"])))
+
+
+@dataclass(frozen=True, slots=True)
+class TagObjectAdmission:
+    request: Mapping[str, object]
+    settle: Callable[[Usage | None], Awaitable[None]]
+    release: Callable[[], Awaitable[None]]
+
+
+async def _settle_nothing(_usage: Usage | None) -> None:
+    return None
+
+
+async def _release_nothing() -> None:
+    return None
+
+
+def untagged_admission(request: Mapping[str, object]) -> TagObjectAdmission:
+    return TagObjectAdmission(request=request, settle=_settle_nothing, release=_release_nothing)
+
+
+def _settles_at_reservation(usage: Usage | None, call_type: str, rate_limit_type: str) -> bool:
+    reports_no_tokens: Final = usage is None or (usage.total_tokens == 0 and usage.prompt_tokens == 0)
+    return call_type == CallTypes.aembedding.value and rate_limit_type != "output" and reports_no_tokens
+
+
+def _output_capped(
+    request: Mapping[str, object], call_type: str, min_tpm_limit: int, configured_output_tokens: int | None
+) -> Mapping[str, object]:
+    capped: Final = dict(request)
+    _apply_implicit_output_cap(
+        data=capped,
+        min_configured_limit=min_tpm_limit,
+        call_type=call_type,
+        configured_output_tokens=configured_output_tokens,
+    )
+    return MappingProxyType(capped)
+
+
+async def charge_tag_object_limits(
+    limiter: ParallelRequestLimiterHook,
+    user_api_key_dict: UserAPIKeyAuth,
+    tags: Sequence[str],
+    request: Mapping[str, object],
+    call_type: str,
+) -> TagObjectAdmission:
+    """Check and count a request the proxy runs outside its pre-call against the rpm and tpm limits set on its
+    tags' Tag objects, as a direct call's pre-call does: when token reservation is on, the output cap a small tpm
+    limit puts on a request with none and a reservation of its estimated tokens, and the 429 once a limit is used up.
+    Once the request succeeds, the admission's settlement charges the tokens it used to each tpm-limited tag and
+    gives back the reservation, keeping it for an embedding that reports no tokens, and once it fails, its release
+    gives the reservation back, as a direct call's success and failure do."""
+    model: Final = request.get("model")
+    tagged: Final = MappingProxyType({"model": model, "metadata": {"tags": list(tags)}})
+    checked: Final = await run_scoped(
+        limiter,
+        user_api_key_dict,
+        tagged,
+        {"kind": "tag_objects"},
+        {"kind": "check", "skip_tpm_check": limiter.tpm_reservation_enabled},
+        batched=False,
+    )
+    response: Final = _native_reply(checked.reply)
+    if response["overall_code"] == "OVER_LIMIT":
+        handle_rate_limit_error(limiter, response, checked.descriptors, model if isinstance(model, str) else None)
+    tpm_limits: Final = tuple(
+        limit
+        for descriptor in checked.descriptors
+        if (limit := (descriptor["rate_limit"] or {}).get("tokens_per_unit")) is not None
+    )
+    if not tpm_limits:
+        return untagged_admission(request)
+    configured_output_tokens: Final = get_estimated_output_tokens(
+        user_api_key_dict=user_api_key_dict, model_name=model if isinstance(model, str) else None
+    )
+    reserves: Final = limiter.tpm_reservation_enabled
+    sent: Final = _output_capped(request, call_type, min(tpm_limits), configured_output_tokens) if reserves else request
+    refunds: Final = (
+        await _reserve_tag_object_tokens(
+            limiter, user_api_key_dict, tagged, sent, call_type, min(tpm_limits), configured_output_tokens
+        )
+        if reserves
+        else ()
+    )
+
+    async def release() -> None:
+        with anyio.CancelScope(shield=True):
+            await increment_reservation_aware_tokens(limiter, refunds, user_api_key_dict.parent_otel_span)
+
+    async def settle(usage: Usage | None) -> None:
+        rate_limit_type: Final = token_rate_limit_type()
+        if refunds and _settles_at_reservation(usage, call_type, rate_limit_type):
+            return
+        with anyio.CancelScope(shield=True):
+            _ = await run_scoped(
+                limiter,
+                user_api_key_dict,
+                tagged,
+                {"kind": "tag_objects"},
+                {
+                    "kind": "settle_usage",
+                    "usage": _settled_usage(usage),
+                    "rate_limit_type": rate_limit_type,
+                    "embedding": call_type == CallTypes.aembedding.value,
+                },
+                batched=False,
+            )
+        await release()
+
+    return TagObjectAdmission(request=sent, settle=settle, release=release)
+
+
 async def _release_request_capacity_when_admitted(
     limiter: ParallelRequestLimiterHook,
     admission: "asyncio.Task[_ScopedReply]",
