@@ -1,6 +1,7 @@
 package litellm
 
 import (
+	"encoding/json"
 	"net/http"
 	"net/http/httptest"
 	"reflect"
@@ -50,6 +51,30 @@ func TestDataSourceLiteLLMProjectRead(t *testing.T) {
 	}
 	if !reflect.DeepEqual(d.Get("models"), []interface{}{"gpt-4"}) {
 		t.Errorf("expected models ['gpt-4'], got %v", d.Get("models"))
+	}
+}
+
+func TestDataSourceLiteLLMProjectRead_ReservedCharactersInID(t *testing.T) {
+	const projectID = "custom/project?env=dev+qa&progress=50%#fragment"
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodGet || r.URL.Path != "/project/info" || r.URL.Query().Get("project_id") != projectID {
+			w.WriteHeader(http.StatusNotFound)
+			return
+		}
+		if err := json.NewEncoder(w).Encode(map[string]string{"project_id": projectID}); err != nil {
+			t.Errorf("writing project response: %v", err)
+		}
+	}))
+	defer srv.Close()
+
+	d := schema.TestResourceDataRaw(t, dataSourceLiteLLMProject().Schema, map[string]interface{}{
+		"project_id": projectID,
+	})
+	if err := dataSourceLiteLLMProjectRead(d, NewClient(srv.URL, "test-key", true)); err != nil {
+		t.Fatalf("lookup for project %q failed: %v", projectID, err)
+	}
+	if d.Id() != projectID {
+		t.Fatalf("expected project ID %q, got %q", projectID, d.Id())
 	}
 }
 

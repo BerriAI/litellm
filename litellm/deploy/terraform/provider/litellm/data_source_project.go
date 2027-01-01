@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/http"
+	"net/url"
 
 	"github.com/hashicorp/terraform-plugin-sdk/v2/helper/schema"
 )
@@ -114,7 +115,7 @@ func dataSourceLiteLLMProjectRead(d *schema.ResourceData, m interface{}) error {
 	client := m.(*Client)
 	projectID := d.Get("project_id").(string)
 
-	resp, err := MakeRequest(client, "GET", fmt.Sprintf("%s?project_id=%s", endpointProjectInfo, projectID), nil)
+	resp, err := MakeRequest(client, "GET", fmt.Sprintf("%s?project_id=%s", endpointProjectInfo, url.QueryEscape(projectID)), nil)
 	if err != nil {
 		return fmt.Errorf("failed to read project: %w", err)
 	}
