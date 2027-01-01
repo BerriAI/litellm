@@ -15,7 +15,9 @@ from typing import Final
 import httpx
 import pytest
 import respx
-from fastapi import HTTPException
+from fastapi import HTTPException, Request, Response
+from fastapi.responses import StreamingResponse
+from starlette.types import Message
 
 import litellm
 from litellm import Router
@@ -28,21 +30,28 @@ from litellm.constants import (
     REALTIME_SESSION_SLOT_RELEASED_KEY,
     USAGE_ONLY_SETTLEMENT_KEY,
 )
+from litellm.exceptions import RateLimitType
+from litellm.integrations.custom_guardrail import CustomGuardrail, ModifyResponseException
 from litellm.integrations.custom_logger import CustomLogger
 from litellm.interactions.background_cost_polling import rebuild_logging_obj
 from litellm.litellm_core_utils.litellm_logging import Logging
 from litellm.litellm_core_utils.logging_worker import GLOBAL_LOGGING_WORKER
 from litellm.llms.anthropic.messages.native.handler import anthropic_messages as python_anthropic_messages
 from litellm.proxy import proxy_server
-from litellm.proxy._types import UserAPIKeyAuth
+from litellm.proxy._types import ProxyException, UserAPIKeyAuth
+from litellm.proxy.anthropic_endpoints.endpoints import anthropic_response
+from litellm.proxy.common_request_processing import release_pre_call_hold
 from litellm.proxy.common_utils.proxy_rate_limit_error import ProxyRateLimitError
 from litellm.proxy.hooks.parallel_request_limiter import (
     SLOT_RELEASED_BEFORE_LOGGING,
     PROXY_MaxParallelRequestsHandler,
 )
 from litellm.proxy.litellm_pre_call_utils import LiteLLMProxyRequestSetup
+from litellm.proxy.proxy_server import chat_completion
+from litellm.proxy.response_api_endpoints.endpoints import responses_api
 from litellm.proxy.utils import InternalUsageCache, ProxyLogging, hash_token
 from litellm.responses.streaming_iterator import drain_logging_tasks
+from litellm.types.guardrails import GuardrailEventHooks
 from litellm.types.llms.openai import ResponseAPIUsage, ResponsesAPIResponse
 from litellm.types.utils import (
     BACKGROUND_RESPONSE_COST_POLL_CALL_ORIGIN,
@@ -1150,9 +1159,7 @@ _PROVIDER_ANSWERS: Final = MappingProxyType(
             "object": "chat.completion",
             "created": 1,
             "model": "gpt-6.3-astra",
-            "choices": [
-                {"index": 0, "message": {"role": "assistant", "content": "ok"}, "finish_reason": "stop"}
-            ],
+            "choices": [{"index": 0, "message": {"role": "assistant", "content": "ok"}, "finish_reason": "stop"}],
             "usage": {"prompt_tokens": 3, "completion_tokens": 1, "total_tokens": 4},
         },
     }
@@ -1195,7 +1202,10 @@ _PROVIDER_STREAMS: Final = MappingProxyType(
                     },
                 },
             ),
-            ("content_block_start", {"type": "content_block_start", "index": 0, "content_block": {"type": "text", "text": ""}}),
+            (
+                "content_block_start",
+                {"type": "content_block_start", "index": 0, "content_block": {"type": "text", "text": ""}},
+            ),
             (
                 "content_block_delta",
                 {"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": "ok"}},
@@ -1220,7 +1230,10 @@ _PROVIDER_STREAMS: Final = MappingProxyType(
                     "response": {**_RESPONSES_ANSWER, "status": "in_progress", "output": [], "usage": None},
                 },
             ),
-            ("response.completed", {"type": "response.completed", "sequence_number": 1, "response": dict(_RESPONSES_ANSWER)}),
+            (
+                "response.completed",
+                {"type": "response.completed", "sequence_number": 1, "response": dict(_RESPONSES_ANSWER)},
+            ),
         ),
         CallTypes.acompletion.value: _sse(
             (
@@ -1344,11 +1357,7 @@ async def _admits(
 async def _chat_calls_admitted_and_answered(handler: PROXY_MaxParallelRequestsHandler) -> int:
     calls: Final = tuple(_proxy_request(CallTypes.acompletion.value) for _ in range(GLOBAL_PARALLEL_REQUEST_CAP + 1))
     admitted: Final = tuple(
-        [
-            call
-            for call in calls
-            if await _admits(handler, GLOBALLY_CAPPED_CALLER, CallTypes.acompletion.value, call)
-        ]
+        [call for call in calls if await _admits(handler, GLOBALLY_CAPPED_CALLER, CallTypes.acompletion.value, call)]
     )
     for call in admitted:
         await handler.async_log_success_event(
@@ -1699,3 +1708,258 @@ async def test_a_call_the_provider_rejects_gives_back_its_global_slot_when_the_c
 
     assert while_rejected_in_flight == (True, False)
     assert await _admits(logging_limiter, caller, call_type, _proxy_request(call_type, caller=caller, global_cap=1))
+
+
+BLOCK_MESSAGE: Final = "blocked by the guardrail"
+CAPPED_GROUP: Final = "capped-group"
+PAUSED_GROUP: Final = "paused-group"
+_ROUTE_HANDLERS: Final = MappingProxyType(
+    {
+        CallTypes.anthropic_messages.value: anthropic_response,
+        CallTypes.aresponses.value: responses_api,
+        CallTypes.acompletion.value: chat_completion,
+    }
+)
+
+
+class _ParallelPassthroughGuardrail(CustomGuardrail):
+    def __init__(self, *, logs_the_block: bool, answers_once: asyncio.Event | None = None) -> None:
+        super().__init__(
+            guardrail_name="parallel-passthrough",
+            event_hook=GuardrailEventHooks.pre_call,
+            default_on=True,
+            run_in_parallel=True,
+        )
+        self.logs_the_block: Final = logs_the_block
+        self.answers_once: Final = answers_once
+
+    async def async_pre_call_hook(
+        self, user_api_key_dict: UserAPIKeyAuth, cache: DualCache, data: dict[str, object], call_type: str
+    ) -> None:
+        if self.answers_once is not None:
+            await self.answers_once.wait()
+            self.answers_once.clear()
+        if not self.logs_the_block:
+            self.raise_passthrough_exception(violation_message=BLOCK_MESSAGE, request_data=data)
+        raise ModifyResponseException(
+            message=BLOCK_MESSAGE,
+            model=CAPPED_GROUP,
+            request_data=data,
+            guardrail_name=self.guardrail_name,
+            log_as_failure=True,
+        )
+
+
+def _client_body(call_type: str, model: str, *, stream: bool) -> dict[str, object]:
+    call: Final = {"model": model, **({"stream": True} if stream else {})}
+    match call_type:
+        case CallTypes.anthropic_messages.value:
+            return {**call, "max_tokens": 16, "messages": [{"role": "user", "content": "hold a global slot"}]}
+        case CallTypes.aresponses.value:
+            return {**call, "input": "hold a global slot"}
+        case _:
+            return {**call, "messages": [{"role": "user", "content": "hold a global slot"}]}
+
+
+def _client_request(path: str, body: Mapping[str, object]) -> Request:
+    async def receive() -> Message:
+        return {"type": "http.request", "body": json.dumps(body).encode(), "more_body": False}
+
+    return Request(
+        {
+            "type": "http",
+            "method": "POST",
+            "path": path,
+            "query_string": b"",
+            "headers": [(b"content-type", b"application/json")],
+        },
+        receive,
+    )
+
+
+async def _read_to_the_end(response: StreamingResponse, reading: asyncio.Event) -> None:
+    async for _ in response.body_iterator:
+        reading.set()
+
+
+async def _status_the_client_gets(call_type: str, body: Mapping[str, object], reading: asyncio.Event) -> int:
+    path: Final = _PROXY_ROUTES[call_type]
+    try:
+        response: Final = await _ROUTE_HANDLERS[call_type](
+            request=_client_request(path, body),
+            fastapi_response=Response(),
+            user_api_key_dict=GLOBALLY_CAPPED_CALLER.model_copy(update={"request_route": path}),
+        )
+    except ProxyException as refusal:
+        return int(refusal.code)
+    if isinstance(response, StreamingResponse):
+        await _read_to_the_end(response, reading)
+    return response.status_code if isinstance(response, Response) else 200
+
+
+async def _sent_as_its_own_request(
+    call_type: str, body: Mapping[str, object], reading: asyncio.Event | None = None
+) -> int:
+    status: Final = await _as_its_own_request(
+        _status_the_client_gets(call_type, body, asyncio.Event() if reading is None else reading)
+    )
+    await _logged()
+    return status
+
+
+@pytest.fixture
+def capped_proxy(
+    logging_limiter: PROXY_MaxParallelRequestsHandler, monkeypatch: pytest.MonkeyPatch
+) -> PROXY_MaxParallelRequestsHandler:
+    proxy_logging_obj: Final = ProxyLogging(user_api_key_cache=DualCache())
+    proxy_logging_obj.proxy_hook_mapping["parallel_request_limiter"] = logging_limiter
+    monkeypatch.setattr(proxy_server, "proxy_logging_obj", proxy_logging_obj)
+    monkeypatch.setattr(proxy_server, "general_settings", {"global_max_parallel_requests": GLOBAL_PARALLEL_REQUEST_CAP})
+    monkeypatch.setattr(
+        proxy_server,
+        "llm_router",
+        Router(
+            model_list=[
+                *(
+                    {"model_name": CAPPED_GROUP, "litellm_params": {"model": model, "api_key": "test-key"}}
+                    for model in (MESSAGES_MODEL, OPENAI_MODEL)
+                ),
+                *(
+                    {
+                        "model_name": PAUSED_GROUP,
+                        "litellm_params": {"model": model, "api_key": "test-key"},
+                        "model_info": {"blocked": True},
+                    }
+                    for model in (MESSAGES_MODEL, OPENAI_MODEL)
+                ),
+            ]
+        ),
+    )
+    return logging_limiter
+
+
+@pytest.mark.parametrize("stream", [False, True], ids=["whole", "streamed"])
+@pytest.mark.parametrize("call_type", GLOBALLY_CAPPED_CALL_TYPES)
+@pytest.mark.asyncio
+async def test_calls_a_parallel_guardrail_answers_give_back_their_global_slots_so_the_next_call_is_admitted(
+    capped_proxy: PROXY_MaxParallelRequestsHandler, monkeypatch: pytest.MonkeyPatch, call_type: str, stream: bool
+) -> None:
+    monkeypatch.setattr(litellm, "callbacks", [capped_proxy, _ParallelPassthroughGuardrail(logs_the_block=False)])
+
+    answered_by_the_guardrail: Final = [
+        await _sent_as_its_own_request(call_type, _client_body(call_type, CAPPED_GROUP, stream=stream))
+        for _ in range(GLOBAL_PARALLEL_REQUEST_CAP)
+    ]
+
+    assert answered_by_the_guardrail == [200] * GLOBAL_PARALLEL_REQUEST_CAP
+    assert await _room_under_the_global_cap(capped_proxy) == GLOBAL_PARALLEL_REQUEST_CAP
+
+
+@pytest.mark.parametrize("stream", [False, True], ids=["whole", "streamed"])
+@pytest.mark.parametrize("call_type", GLOBALLY_CAPPED_CALL_TYPES)
+@pytest.mark.asyncio
+async def test_calls_naming_a_paused_model_give_back_their_global_slots_so_the_next_call_is_admitted(
+    capped_proxy: PROXY_MaxParallelRequestsHandler, call_type: str, stream: bool
+) -> None:
+    refused_as_paused: Final = [
+        await _sent_as_its_own_request(call_type, _client_body(call_type, PAUSED_GROUP, stream=stream))
+        for _ in range(GLOBAL_PARALLEL_REQUEST_CAP)
+    ]
+
+    assert refused_as_paused == [403] * GLOBAL_PARALLEL_REQUEST_CAP
+    assert await _room_under_the_global_cap(capped_proxy) == GLOBAL_PARALLEL_REQUEST_CAP
+
+
+@pytest.mark.parametrize("stream", [False, True], ids=["whole", "streamed"])
+@pytest.mark.parametrize("call_type", GLOBALLY_CAPPED_CALL_TYPES)
+@pytest.mark.asyncio
+async def test_a_guardrail_answer_that_is_also_logged_gives_back_exactly_one_global_slot(
+    capped_proxy: PROXY_MaxParallelRequestsHandler, monkeypatch: pytest.MonkeyPatch, call_type: str, stream: bool
+) -> None:
+    monkeypatch.setattr(litellm, "callbacks", [capped_proxy, _ParallelPassthroughGuardrail(logs_the_block=True)])
+
+    answered_by_the_guardrail: Final = await _sent_as_its_own_request(
+        call_type, _client_body(call_type, CAPPED_GROUP, stream=stream)
+    )
+
+    assert answered_by_the_guardrail == 200
+    assert await _room_under_the_global_cap(capped_proxy) == GLOBAL_PARALLEL_REQUEST_CAP
+
+
+@pytest.mark.parametrize("answered", ["before-the-first-ping", "after-a-ping"])
+@pytest.mark.parametrize("call_type", GLOBALLY_CAPPED_CALL_TYPES)
+@pytest.mark.asyncio
+async def test_streamed_calls_a_parallel_guardrail_answers_behind_an_sse_keepalive_give_back_their_global_slots(
+    capped_proxy: PROXY_MaxParallelRequestsHandler, monkeypatch: pytest.MonkeyPatch, call_type: str, answered: str
+) -> None:
+    pinged: Final = asyncio.Event()
+    after_a_ping: Final = answered == "after-a-ping"
+    monkeypatch.setattr(litellm, "sse_keepalive_ping_interval_seconds", 0.01 if after_a_ping else 60.0)
+    monkeypatch.setattr(
+        litellm,
+        "callbacks",
+        [
+            capped_proxy,
+            _ParallelPassthroughGuardrail(logs_the_block=False, answers_once=pinged if after_a_ping else None),
+        ],
+    )
+
+    answered_by_the_guardrail: Final = [
+        await _sent_as_its_own_request(call_type, _client_body(call_type, CAPPED_GROUP, stream=True), pinged)
+        for _ in range(GLOBAL_PARALLEL_REQUEST_CAP)
+    ]
+
+    assert answered_by_the_guardrail == [200] * GLOBAL_PARALLEL_REQUEST_CAP
+    assert await _room_under_the_global_cap(capped_proxy) == GLOBAL_PARALLEL_REQUEST_CAP
+
+
+@pytest.mark.parametrize("call_type", GLOBALLY_CAPPED_CALL_TYPES)
+@pytest.mark.asyncio
+async def test_a_streamed_call_gives_back_its_global_slot_when_the_proxy_cleans_up_its_stream_and_its_later_log_frees_nothing(
+    capped_proxy: PROXY_MaxParallelRequestsHandler, call_type: str
+) -> None:
+    async def cleaned_up_before_its_log() -> int:
+        request: Final = _proxy_request(call_type, stream=True)
+        await capped_proxy.async_pre_call_hook(
+            user_api_key_dict=GLOBALLY_CAPPED_CALLER, cache=DualCache(), data=request, call_type=call_type
+        )
+        await proxy_server.proxy_logging_obj.arelease_max_parallel_requests(GLOBALLY_CAPPED_CALLER)
+        room_after_the_cleanup: Final = await _room_under_the_global_cap(capped_proxy)
+        await capped_proxy.async_log_success_event(
+            kwargs=_logging_of(request).model_call_details,
+            response_obj=ModelResponse(),
+            start_time=FROZEN_INSTANT,
+            end_time=FROZEN_INSTANT,
+        )
+        return room_after_the_cleanup
+
+    assert await _as_its_own_request(cleaned_up_before_its_log()) == GLOBAL_PARALLEL_REQUEST_CAP
+    assert await _room_under_the_global_cap(capped_proxy) == GLOBAL_PARALLEL_REQUEST_CAP
+
+
+class _LaterRateLimiter(CustomLogger):
+    async def async_pre_call_hook(
+        self, user_api_key_dict: UserAPIKeyAuth, cache: DualCache, data: dict[str, object], call_type: str
+    ) -> None:
+        raise ProxyRateLimitError(
+            detail="rate limited by a later limiter", rate_limit_type=RateLimitType.REQUESTS, descriptor_key="team"
+        )
+
+
+@pytest.mark.parametrize("call_type", GLOBALLY_CAPPED_CALL_TYPES)
+@pytest.mark.asyncio
+async def test_a_model_the_fallback_walk_leaves_after_a_later_limiter_refused_it_gives_back_its_global_slot(
+    capped_proxy: PROXY_MaxParallelRequestsHandler, monkeypatch: pytest.MonkeyPatch, call_type: str
+) -> None:
+    monkeypatch.setattr(litellm, "callbacks", [capped_proxy, _LaterRateLimiter()])
+
+    async def left_for_a_fallback() -> int:
+        refused: Final = _proxy_request(call_type)
+        with pytest.raises(ProxyRateLimitError) as refusal:
+            await proxy_server.proxy_logging_obj.pre_call_hook(
+                user_api_key_dict=GLOBALLY_CAPPED_CALLER, data=refused, call_type=call_type
+            )
+        await release_pre_call_hold(proxy_server.proxy_logging_obj, refused, refusal.value, GLOBALLY_CAPPED_CALLER)
+        return await _room_under_the_global_cap(capped_proxy)
+
+    assert await _as_its_own_request(left_for_a_fallback()) == GLOBAL_PARALLEL_REQUEST_CAP

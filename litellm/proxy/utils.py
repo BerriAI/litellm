@@ -7314,7 +7314,7 @@ class ProxyLogging:
         user_api_key_dict: UserAPIKeyAuth,
     ) -> None:
         """
-        Release an ended request's v3 concurrency acquisition independently of logging.
+        Release an ended request's concurrency acquisition independently of logging.
         The request stash serializes release with callbacks and clears the acquisition,
         so repeated cleanup cannot release another request's slot.
         """
@@ -7322,9 +7322,13 @@ class ProxyLogging:
 
     async def arelease_request_parallel_slot(self) -> None:
         limiter: Final = self.get_proxy_hook("parallel_request_limiter")
-        if not isinstance(limiter, ParallelRequestLimiterHook):
-            return
-        await limiter.async_release_request_parallel_slot()
+        match limiter:
+            case ParallelRequestLimiterHook():
+                await limiter.async_release_request_parallel_slot()
+            case _PROXY_MaxParallelRequestsHandler():
+                await limiter.async_release_request_global_slot()
+            case _:
+                return
 
     async def arelease_slot_before_logging(self, logging_obj: "LiteLLMLoggingObj") -> None:
         limiter: Final = self.get_proxy_hook("parallel_request_limiter")

@@ -62,7 +62,7 @@ GLOBAL_PARALLEL_SLOT_KEY: Final = "legacy_global_parallel_request_slot"
 _GLOBAL_PARALLEL_REQUESTS_COUNTER: Final = "global_max_parallel_requests"
 
 
-class _GlobalSlot:
+class GlobalParallelSlot:
     """The `global_max_parallel_requests` slot one request's pre-call took, given back at most once."""
 
     __slots__ = ("_held", "call_id")
@@ -77,27 +77,44 @@ class _GlobalSlot:
         return held
 
 
-_taken_global_slot: Final[ContextVar[_GlobalSlot | None]] = ContextVar(
+_taken_global_slot: Final[ContextVar[GlobalParallelSlot | None]] = ContextVar(
     "legacy_global_parallel_request_slot", default=None
 )
 
 
-def _global_slot_logged_by(kwargs: Mapping[str, object]) -> _GlobalSlot | None:
-    """The slot a log of a request gives back. The request's logging object carries it. A request the proxy set up
-    without one, and a connection closing, find it in the context its pre-call ran in, for the same call only."""
-    logged: Final = kwargs.get(GLOBAL_PARALLEL_SLOT_KEY)
-    if isinstance(logged, _GlobalSlot):
+def _global_slots_held_here() -> tuple[GlobalParallelSlot | None, GlobalParallelSlot | None]:
+    """The slot the pre-call left in this context, then the one it left on the request stash, which a context the
+    proxy forked from the request before the pre-call ran, such as an SSE keepalive's relay, shares with it."""
+    from litellm.proxy.hooks.parallel_request_limiter_v3 import get_request_stash
+
+    stash: Final = get_request_stash()
+    return _taken_global_slot.get(), None if stash is None else stash.legacy_global_slot
+
+
+def _global_slot_held_here() -> GlobalParallelSlot | None:
+    return next((slot for slot in _global_slots_held_here() if slot is not None), None)
+
+
+def _global_slot_of(request: Mapping[str, object]) -> GlobalParallelSlot | None:
+    """The slot a log or the end of a request gives back. The request's logging object carries it. Otherwise the
+    context its pre-call ran in holds it, for the same call only."""
+    logged: Final = request.get(GLOBAL_PARALLEL_SLOT_KEY)
+    if isinstance(logged, GlobalParallelSlot):
         return logged
-    taken: Final = _taken_global_slot.get()
-    if taken is None or taken.call_id is None or taken.call_id != kwargs.get("litellm_call_id"):
+    call_id: Final = request.get("litellm_call_id")
+    if call_id is None:
         return None
-    return taken
+    return next((slot for slot in _global_slots_held_here() if slot is not None and slot.call_id == call_id), None)
 
 
-def _hold_global_slot(slot: _GlobalSlot, data: Mapping[str, object]) -> None:
+def _hold_global_slot(slot: GlobalParallelSlot, data: Mapping[str, object]) -> None:
     from litellm.litellm_core_utils.litellm_logging import Logging
+    from litellm.proxy.hooks.parallel_request_limiter_v3 import get_request_stash
 
     _ = _taken_global_slot.set(slot)
+    stash: Final = get_request_stash()
+    if stash is not None:
+        stash.legacy_global_slot = slot
     logging_obj: Final = data.get("litellm_logging_obj")
     if isinstance(logging_obj, Logging):
         logging_obj.model_call_details |= {GLOBAL_PARALLEL_SLOT_KEY: slot}
@@ -583,7 +600,7 @@ class _PROXY_MaxParallelRequestsHandler(CustomLogger):
 
     async def _take_global_slot(
         self, global_limit: int | None, data: Mapping[str, object], parent_otel_span: Span | None
-    ) -> _GlobalSlot | None:
+    ) -> GlobalParallelSlot | None:
         if global_limit is None:
             return None
         current_global_requests: Final = (
@@ -608,9 +625,9 @@ class _PROXY_MaxParallelRequestsHandler(CustomLogger):
             local_only=True,
             litellm_parent_otel_span=parent_otel_span,
         )
-        return _GlobalSlot(call_id=data.get("litellm_call_id"))
+        return GlobalParallelSlot(call_id=data.get("litellm_call_id"))
 
-    async def _give_back_global_slot(self, slot: _GlobalSlot | None, parent_otel_span: Span | None) -> None:
+    async def _give_back_global_slot(self, slot: GlobalParallelSlot | None, parent_otel_span: Span | None) -> None:
         if slot is None or not slot.give_back():
             return
         await self.internal_usage_cache.async_increment_cache(
@@ -710,7 +727,7 @@ class _PROXY_MaxParallelRequestsHandler(CustomLogger):
             released: Final = _slots_released(kwargs)  # pyright: ignore[reportUnknownArgumentType]  # legacy callback kwargs are untyped
             if released:
                 await self._give_back_global_slot(
-                    _global_slot_logged_by(kwargs),  # pyright: ignore[reportUnknownArgumentType]  # legacy callback kwargs are untyped
+                    _global_slot_of(kwargs),  # pyright: ignore[reportUnknownArgumentType]  # legacy callback kwargs are untyped
                     litellm_parent_otel_span,
                 )
             uncounted_minute_requests: Final = _request_count_for_an_uncounted_minute(
@@ -901,7 +918,7 @@ class _PROXY_MaxParallelRequestsHandler(CustomLogger):
             released: Final = _slots_released(kwargs)  # pyright: ignore[reportUnknownArgumentType]  # legacy callback kwargs are untyped
             if released:
                 await self._give_back_global_slot(
-                    _global_slot_logged_by(kwargs),  # pyright: ignore[reportUnknownArgumentType]  # legacy callback kwargs are untyped
+                    _global_slot_of(kwargs),  # pyright: ignore[reportUnknownArgumentType]  # legacy callback kwargs are untyped
                     litellm_parent_otel_span,
                 )
             key_metadata: Final = get_litellm_metadata_from_kwargs(
@@ -957,7 +974,7 @@ class _PROXY_MaxParallelRequestsHandler(CustomLogger):
         now: Final = self._clock()
         await self.async_log_success_event(  # pyright: ignore[reportUnknownMemberType]  # legacy callback signature is untyped
             kwargs={
-                GLOBAL_PARALLEL_SLOT_KEY: _taken_global_slot.get(),
+                GLOBAL_PARALLEL_SLOT_KEY: _global_slot_held_here(),
                 "litellm_params": {
                     "metadata": {
                         "user_api_key": LiteLLMProxyRequestSetup.get_logged_api_key(user_api_key_dict),
@@ -975,6 +992,23 @@ class _PROXY_MaxParallelRequestsHandler(CustomLogger):
 
     async def release_realtime_session_slot(self, user_api_key_dict: UserAPIKeyAuth) -> None:
         await self.async_release_max_parallel_requests_on_disconnect(user_api_key_dict)
+
+    @with_service_target(RATE_LIMITS_TARGET)
+    async def async_release_request_global_slot(self) -> None:
+        """Give back the global slot of a request that ended without a log, such as a stream its client left."""
+        await self._give_back_global_slot(_global_slot_held_here(), None)
+
+    @with_service_target(RATE_LIMITS_TARGET)
+    async def async_post_call_failure_hook(
+        self,
+        request_data: dict[str, object],  # mutable-ok: the base hook declares this parameter as a dict
+        original_exception: Exception,
+        user_api_key_dict: UserAPIKeyAuth,
+        traceback_str: str | None = None,
+    ) -> None:
+        """Give back the global slot of a request that ended in an error or a guardrail's answer, which not every
+        way of ending logs."""
+        await self._give_back_global_slot(_global_slot_of(request_data), user_api_key_dict.parent_otel_span)
 
     @with_service_target(RATE_LIMITS_TARGET)
     async def async_release_slot_before_logging(self, logging_obj: "LiteLLMLoggingObj") -> None:

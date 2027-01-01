@@ -263,6 +263,7 @@ from litellm.proxy.dd_span_tagger import DDSpanTagger
 from litellm.proxy.guardrails.auto_router_compression import arm_pre_call as _arm_auto_router_compression
 from litellm.proxy.guardrails.latency_added import CallBeside
 from litellm.proxy.hooks.model_capacity_native import NativeDynamicRateLimiter
+from litellm.proxy.hooks.parallel_request_limiter import PROXY_MaxParallelRequestsHandler
 from litellm.proxy.hooks.parallel_request_limiter_v3 import (
     ParallelRequestLimiterHook,
     get_or_create_request_stash,
@@ -3513,7 +3514,9 @@ async def release_pre_call_hold(
         callback for callback in litellm.callbacks if isinstance(callback, NativeDynamicRateLimiter)
     )
     for holder in (limiter, *natives):
-        if not isinstance(holder, ParallelRequestLimiterHook | NativeDynamicRateLimiter):
+        if not isinstance(
+            holder, ParallelRequestLimiterHook | NativeDynamicRateLimiter | PROXY_MaxParallelRequestsHandler
+        ):
             continue
         await holder.async_post_call_failure_hook(  # pyright: ignore[reportUnknownMemberType]  # the limiter hooks take the proxy's bare request dict
             request_data=dict(request_data), original_exception=refusal, user_api_key_dict=user_api_key_dict
