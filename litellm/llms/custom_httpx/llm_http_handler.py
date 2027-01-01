@@ -2495,7 +2495,6 @@ class BaseLLMHTTPHandler:
             api_key=api_key,
             litellm_params=litellm_params,
         )
-        signed_headers, signed_body = sign(url=url, body=data)
         sync_httpx_client: Final = client if client is not None else get_httpx_client()
 
         def post(
@@ -2510,9 +2509,13 @@ class BaseLLMHTTPHandler:
                 logging_obj=logging_obj,
             )
 
+        def send() -> httpx.Response:
+            signed_headers, signed_body = sign(url=url, body=data)
+            return post(url, signed_headers, signed_body, data)
+
         try:
             response: Final = self._send_decisions(
-                send=partial(post, url, signed_headers, signed_body, data),
+                send=send,
                 stop_session=partial(self._stop_decisions_session, post=post, sign=partial(sign, body={})),
                 provider_config=provider_config,
                 api_base=api_base,
@@ -2558,9 +2561,6 @@ class BaseLLMHTTPHandler:
             litellm_params=litellm_params,
         )
         signs_with_aws: Final = provider_config.signs_with_aws(api_base)
-        signed_headers, signed_body = (
-            await run_aws_signing(sign, url=url, body=data) if signs_with_aws else sign(url=url, body=data)
-        )
         async_httpx_client: Final = (
             client
             if client is not None
@@ -2584,9 +2584,15 @@ class BaseLLMHTTPHandler:
                 logging_obj=logging_obj,
             )
 
+        async def send() -> httpx.Response:
+            signed_headers, signed_body = (
+                await run_aws_signing(sign, url=url, body=data) if signs_with_aws else sign(url=url, body=data)
+            )
+            return await post(url, signed_headers, signed_body, data)
+
         try:
             response: Final = await self._asend_decisions(
-                send=partial(post, url, signed_headers, signed_body, data),
+                send=send,
                 stop_session=partial(
                     self._astop_decisions_session,
                     post=post,
