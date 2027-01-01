@@ -1,0 +1,145 @@
+name: risk-gate
+
+on:
+  pull_request:
+    types: [opened, synchronize, reopened, ready_for_review, edited]
+    branches:
+      - main
+
+permissions: {}
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number }}-${{ (github.event.action == 'edited' && !github.event.changes.base) && github.run_id || 'score' }}
+  cancel-in-progress: true
+
+jobs:
+  floor:
+    name: risk-gate floor (shadow)
+    if: >-
+      github.event.pull_request.head.repo.full_name == github.repository
+      && (github.event.action != 'edited' || github.event.changes.base)
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    outputs:
+      tier: ${{ steps.floor.outputs.tier }}
+      summary: ${{ steps.floor.outputs.summary }}
+    steps:
+      - uses: actions/checkout@08eba0b27e820071cde6df949e0beb9ba4906955 # v4.3.0
+        with:
+          ref: ${{ github.event.pull_request.base.sha }}
+          persist-credentials: false
+
+      - name: Check out the base branch tip and fetch the pull request head and its merge base
+        id: revisions
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          EVENT_BASE_REF: ${{ github.event.pull_request.base.ref }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          base_ref="$(gh api "repos/${GITHUB_REPOSITORY}/branches/${EVENT_BASE_REF}" --jq .name)" || base_ref="$(gh api "repos/${GITHUB_REPOSITORY}/pulls/${PR_NUMBER}" --jq .base.ref)"
+          target="$(gh api "repos/${GITHUB_REPOSITORY}/branches/${base_ref}" --jq '.commit.sha')"
+          merge_base="$(gh api "repos/${GITHUB_REPOSITORY}/compare/${target}...${HEAD_SHA}" --jq '.merge_base_commit.sha')"
+          git fetch --no-tags --depth=1 origin "$merge_base" "$HEAD_SHA" "$target"
+          git checkout -q --detach "$target"
+          echo "merge_base=$merge_base" >> "$GITHUB_OUTPUT"
+
+      - name: Take the scorer from the base branch, or from the pull request that adds it
+        id: scorer
+        shell: bash
+        env:
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          scorer_dir="${RUNNER_TEMP}/risk-scorer"
+          mkdir -p "$scorer_dir"
+          if [ -f .github/scripts/ci/risk_tier.py ]; then
+            cp .github/scripts/ci/risk_tier.py .github/risk-tiers.yml "$scorer_dir/"
+          else
+            git show "${HEAD_SHA}:.github/scripts/ci/risk_tier.py" > "$scorer_dir/risk_tier.py"
+            git show "${HEAD_SHA}:.github/risk-tiers.yml" > "$scorer_dir/risk-tiers.yml"
+          fi
+          echo "dir=$scorer_dir" >> "$GITHUB_OUTPUT"
+
+      - name: Set up uv
+        uses: ./.github/actions/setup-uv-with-retries
+        with:
+          version: "0.10.9"
+          rust-toolchain: "false"
+
+      - name: Compute the floor tier
+        id: floor
+        shell: bash
+        env:
+          SCORER_DIR: ${{ steps.scorer.outputs.dir }}
+          MERGE_BASE: ${{ steps.revisions.outputs.merge_base }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          PR_AUTHOR: ${{ github.event.pull_request.user.login }}
+        run: |
+          uv run --no-project --python 3.12 \
+            --with pyyaml==6.0.3 --with pydantic==2.14.1 --with typing-extensions==4.16.0 \
+            python "${SCORER_DIR}/risk_tier.py" \
+            --config "${SCORER_DIR}/risk-tiers.yml" \
+            --base "$MERGE_BASE" \
+            --head "$HEAD_SHA" \
+            --author "$PR_AUTHOR" \
+            --json-out "${RUNNER_TEMP}/risk.json" \
+            | tee -a "$GITHUB_STEP_SUMMARY"
+          delimiter="RISK_SUMMARY_$(openssl rand -hex 16)"
+          {
+            echo "summary<<${delimiter}"
+            jq -r '.summary' "${RUNNER_TEMP}/risk.json"
+            echo "${delimiter}"
+            echo "tier=$(jq -r '.tier' "${RUNNER_TEMP}/risk.json")"
+          } >> "$GITHUB_OUTPUT"
+
+  report:
+    name: risk-gate report (shadow)
+    needs: floor
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      pull-requests: write
+      checks: write
+    steps:
+      - name: Publish the risk-gate check run and the risk label
+        uses: actions/github-script@f28e40c7f34bde8b3046d885e986cb6290c5673b # v7.1.0
+        env:
+          TIER: ${{ needs.floor.outputs.tier }}
+          SUMMARY: ${{ needs.floor.outputs.summary }}
+        with:
+          script: |
+            const tier = process.env.TIER;
+            if (!['low', 'medium', 'high'].includes(tier)) {
+              core.setFailed(`unexpected tier ${JSON.stringify(tier)} from the floor job`);
+              return;
+            }
+            const pr = context.payload.pull_request;
+            const repo = { owner: context.repo.owner, repo: context.repo.repo };
+            const { data: live } = await github.rest.pulls.get({ ...repo, pull_number: pr.number });
+            await github.rest.checks.create({
+              ...repo,
+              name: 'risk-gate',
+              head_sha: pr.head.sha,
+              status: 'completed',
+              conclusion: 'neutral',
+              output: { title: `risk: ${tier} (shadow)`, summary: process.env.SUMMARY },
+            });
+            if (live.head.sha !== pr.head.sha) {
+              core.info(`the pull request moved to ${live.head.sha} after this run started, so its label is left to that commit's run`);
+              return;
+            }
+            const wanted = `risk:${tier}`;
+            const { data: labels } = await github.rest.issues.listLabelsOnIssue({
+              ...repo,
+              issue_number: pr.number,
+              per_page: 100,
+            });
+            const current = labels.map((label) => label.name).filter((name) => name.startsWith('risk:'));
+            for (const name of current.filter((name) => name !== wanted)) {
+              await github.rest.issues.removeLabel({ ...repo, issue_number: pr.number, name });
+            }
+            if (!current.includes(wanted)) {
+              await github.rest.issues.addLabels({ ...repo, issue_number: pr.number, labels: [wanted] });
+            }

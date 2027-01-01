@@ -362,6 +362,10 @@ def _guard_base_argument_and_checkout(run: StepRun) -> tuple[str, str]:
     return argv[argv.index("--base") + 1], _sha(run.runner.checkout, "HEAD")
 
 
+def _merge_base_output_and_checkout(run: StepRun) -> tuple[str, str]:
+    return _key_values(run.runner.github_output)["merge_base"], _sha(run.runner.checkout, "HEAD")
+
+
 def _schema_base_commit_and_its_type_in_the_checkout(run: StepRun) -> tuple[str, str]:
     argv: Final = _argv_recorded(run.runner, "uv")
     base_commit: Final = argv[argv.index("--base-commit") + 1]
@@ -397,6 +401,7 @@ CONSUMERS: Final = MappingProxyType(
             _schema_base_commit_and_its_type_in_the_checkout, _merge_base_as_a_commit
         ),
         "cost-map-guard.yml:cost-map-guard": Consumer(_guard_base_argument_and_checkout, _merge_base_and_tip),
+        "risk-gate.yml:floor": Consumer(_merge_base_output_and_checkout, _merge_base_and_tip),
     }
 )
 
