@@ -4,8 +4,9 @@ Check if prompt caching is valid for a given deployment
 Route to previously cached model id, if valid
 """
 
+import json
 import secrets
-from collections.abc import Awaitable, Callable, Iterator, Mapping, Sequence
+from collections.abc import Awaitable, Callable, Iterable, Iterator, Mapping, Sequence
 from itertools import chain
 from types import MappingProxyType
 from typing import Final, NamedTuple, Protocol, TypedDict, cast
@@ -21,6 +22,7 @@ from litellm.cost.shared.ptu import deployment_model_info
 from litellm.integrations.anthropic_cache_control_hook import (
     AllToolParamValues,
     AnthropicCacheControlHook,
+    configured_injection_points,
 )
 from litellm.integrations.custom_logger import CustomLogger, Span
 from litellm.litellm_core_utils.core_helpers import as_str_mapping
@@ -35,8 +37,9 @@ from litellm.responses.litellm_completion_transformation.transformation import (
     ResponseTools,
 )
 from litellm.responses.utils import ResponsesAPIRequestUtils
+from litellm.types.integrations.anthropic_cache_control_hook import CacheControlInjectionPoint
 from litellm.types.llms.openai import AllMessageValues, ChatCompletionToolParam, ResponseInputParam
-from litellm.types.utils import CallTypes, StandardLoggingPayload
+from litellm.types.utils import CallTypes, StandardCallbackDynamicParams, StandardLoggingPayload
 from litellm.utils import (
     get_base_model_from_metadata,
     get_prompt_cache_min_tokens,
@@ -214,6 +217,98 @@ def _deployment_models(
     )
 
 
+def _deployment_ids(deployments: Iterable[Mapping[str, Mapping[str, object]]]) -> frozenset[object]:
+    return frozenset(deployment["model_info"]["id"] for deployment in deployments)
+
+
+class _InjectionTarget(NamedTuple):
+    points: Sequence[CacheControlInjectionPoint]
+    model: str
+    custom_llm_provider: str | None
+    openai_dialect: bool
+    model_info: Mapping[str, object] | None
+
+    def group_key(self) -> str:
+        return json.dumps(
+            (self.points, self.model, self.custom_llm_provider, self.openai_dialect), sort_keys=True, default=str
+        )
+
+
+def _injection_target(
+    deployment: Mapping[str, Mapping[str, object]], request_data: Mapping[str, object]
+) -> _InjectionTarget | None:
+    params: Final = {**deployment.get("litellm_params", {}), **request_data}
+    points: Final = configured_injection_points(params.get("cache_control_injection_points"))
+    model: Final = deployment.get("litellm_params", {}).get("model")
+    if not points or not isinstance(model, str):
+        return None
+    provider: Final = params.get("custom_llm_provider")
+    custom_llm_provider: Final = provider if isinstance(provider, str) else None
+    model_info: Final = deployment.get("model_info")
+    return _InjectionTarget(
+        points=points,
+        model=model,
+        custom_llm_provider=custom_llm_provider,
+        openai_dialect=AnthropicCacheControlHook.targets_openai_prompt_cache_breakpoint(
+            model,
+            custom_llm_provider,
+            params.get("api_base") or params.get("base_url"),
+            params.get("prompt_cache_options"),
+            model_info,
+        ),
+        model_info=model_info,
+    )
+
+
+def _messages_with_configured_injections(
+    messages: list[AllMessageValues],  # mutable-ok: the injection helpers take the request's messages list
+    tools: list[AllToolParamValues] | None,  # mutable-ok: the injection helpers take the request's tools list
+    request_data: Mapping[str, object],
+    target: _InjectionTarget,
+) -> list[AllMessageValues]:  # mutable-ok: the prefix helpers take a list
+    """The messages ``target``'s deployment will send, marked at its configured injection points."""
+    system: Final = request_data.get("system")
+    if isinstance(system, str | list) and system:
+        injected: Final = AnthropicCacheControlHook.apply_to_anthropic_messages_request(  # pyright: ignore[reportUnknownMemberType, reportUnknownVariableType]  # its system type is a bare list
+            messages=cast(list[dict[str, object]], messages),  # cast-ok: Anthropic messages are plain JSON dicts
+            system=system,
+            injection_points=target.points,
+            openai_dialect=target.openai_dialect,
+            external_breakpoints=AnthropicCacheControlHook.count_external_cache_breakpoints_on_messages_route(
+                tools, request_data.get("cache_control"), request_data
+            ),
+        )
+        return PromptCachingCache.prepend_system_prompt(
+            cast(list[AllMessageValues], injected[0]),  # cast-ok: the same messages, marked
+            cast(object, injected[1]),  # cast-ok: read as plain JSON
+        )
+    params: Final[dict[str, object]] = {  # mutable-ok: the hook reads and rewrites the params it is handed
+        **{
+            name: request_data[name]
+            for name in ("cache_control", "extra_body", "prompt_cache_options")
+            if name in request_data
+        },
+        "cache_control_injection_points": target.points,
+    }
+    AnthropicCacheControlHook.maybe_seed_default_injection_points(
+        non_default_params=params,
+        messages=messages,
+        model=target.model,
+        custom_llm_provider=target.custom_llm_provider,
+        tools=tools,
+        model_info=target.model_info,
+    )
+    _, marked_messages, _ = AnthropicCacheControlHook().get_chat_completion_prompt(
+        model=target.model,
+        messages=messages,
+        non_default_params=params,
+        prompt_id=None,
+        prompt_variables=None,
+        dynamic_callback_params=StandardCallbackDynamicParams(),
+    )
+    return marked_messages
+
+
 def _get_min_token_count_for_deployments(healthy_deployments: Sequence[Mapping[str, object]]) -> int:
     """
     Returns the lowest minimum cacheable prefix across a model group.
@@ -360,7 +455,16 @@ class PromptCachingDeploymentCheck(CustomLogger):
             ## AUTO PROMPT CACHING - the breakpoints this request will carry are injected inside
             ## `litellm.acompletion`, after a deployment has been picked, so the affinity key has to
             ## be derived from the messages as they will be sent, not as they arrive here.
-            candidate_models: Final = _deployment_models(healthy_deployments)
+            ## Each deployment's configured injection points place breakpoints of their own, so a pin counts
+            ## only for a deployment whose points put a breakpoint on the prefix it was found under.
+            injection_targets: Final = tuple(
+                (deployment, _injection_target(deployment, request_data or {}) if messages is not None else None)
+                for deployment in healthy_deployments
+            )
+            deployments_without_points: Final = tuple(
+                deployment for deployment, target in injection_targets if target is None
+            )
+            candidate_models: Final = _deployment_models(deployments_without_points)
             affinity_messages: Final = AnthropicCacheControlHook.messages_with_default_injections(
                 messages=prompt_messages,
                 models=[model for model, _ in candidate_models],
@@ -401,12 +505,48 @@ class PromptCachingDeploymentCheck(CustomLogger):
             if single_healthy:
                 return None
 
-            model_id_dict: Final = await prompt_cache.async_get_model_id_at(positions)
-            tried: Final = _deployment_ids_tried_in_request(request_data or {}) if model_id_dict is not None else None
-            if model_id_dict is not None and tried is not None and model_id_dict["model_id"] not in tried:
-                return model_id_dict["model_id"]
+            targets: Final = MappingProxyType(
+                {target.group_key(): target for _, target in injection_targets if target is not None}
+            )
+            pinned: Final = await prompt_cache.async_get_model_id_at(positions)
+            candidates: Final = (
+                pinned["model_id"]
+                if pinned is not None
+                and (not targets or pinned["model_id"] in _deployment_ids(deployments_without_points))
+                else None,
+                *[
+                    await self._pin_under_configured_points(
+                        prompt_cache,
+                        _messages_with_configured_injections(
+                            request_messages or [], request_tools, request_data or {}, target
+                        ),
+                        prefix_tools,
+                        _deployment_ids(
+                            deployment
+                            for deployment, other in injection_targets
+                            if other is not None and other.group_key() == key
+                        ),
+                    )
+                    for key, target in targets.items()
+                ],
+            )
+            pinned_id: Final = next((model_id for model_id in candidates if model_id is not None), None)
+            tried: Final = _deployment_ids_tried_in_request(request_data or {}) if pinned_id is not None else None
+            if tried is not None and pinned_id not in tried:
+                return pinned_id
 
         return None
+
+    @staticmethod
+    async def _pin_under_configured_points(
+        prompt_cache: PromptCachingCache,
+        messages: list[AllMessageValues],  # mutable-ok: the prefix helpers take a list
+        tools: Sequence[ChatCompletionToolParam] | None,
+        deployment_ids: frozenset[object],
+    ) -> str | None:
+        positions: Final = await PromptCachingCache.async_prefix_positions(messages, tools)
+        pinned: Final = await prompt_cache.async_get_model_id_at(positions)
+        return pinned["model_id"] if pinned is not None and pinned["model_id"] in deployment_ids else None
 
     def exempt_from_message_redaction(self) -> bool:
         return True
