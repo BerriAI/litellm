@@ -24,6 +24,7 @@ from h2.events import ConnectionTerminated
 from pydantic import TypeAdapter
 
 import litellm
+from litellm.proxy.utils import _failure_fields_to_lift, _provider_billed_the_failure
 from litellm._logging import verbose_logger
 from litellm.constants import MAX_IMAGE_FAN_OUT_REQUESTS
 from litellm.images.fan_out import merge_image_responses
@@ -107,8 +108,10 @@ from litellm.types.utils import (
     ModelResponse,
     ProviderSpecificHeader,
     TranscriptionResponse,
+    Usage,
 )
 from tests.unit.llms.bedrock.event_loop_probe import host_in_loop_probing_vault
+from tests.unit.llms.reject_then_hold_host import StartRejectThenHoldHost
 
 _ACTIVE_KEY = "_code_interpreter_interception_active"
 _SANDBOX_KEY = "_code_interpreter_interception_sandbox_key"
@@ -10105,3 +10108,112 @@ async def test_a_binding_mismatch_retry_after_a_strip_is_recorded_as_a_thinking_
         "thinking_strip",
         "thinking_strip",
     ]
+
+
+@pytest.mark.parametrize("stream", [False, True], ids=["non_stream", "stream"])
+async def test_a_timed_out_resend_without_rejected_reasoning_is_billed_like_a_first_call_timeout(
+    reject_then_hold_host: StartRejectThenHoldHost, stream: bool
+) -> None:
+    host: Final = await reject_then_hold_host(_ENCRYPTED_CONTENT_REJECTION)
+
+    with pytest.raises(litellm.Timeout) as raised:
+        await litellm.aresponses(
+            model="openai/gpt-5.6",
+            api_base=host.url,
+            api_key="unused",
+            input=_switched_thread(),
+            timeout=0.5,
+            stream=stream,
+        )
+
+    assert [_carries_foreign_reasoning(_SENT_INPUT.validate_python(body["input"])) for body in host.bodies] == [
+        True,
+        False,
+    ]
+    assert _provider_billed_the_failure(raised.value)
+
+
+def _switched_thread_with_foreign_reasoning(blob: str) -> ResponseInputParam:
+    return [
+        {"role": "user", "content": "read the file"},
+        {"type": "reasoning", "id": "rs_azure", "encrypted_content": blob, "summary": []},
+        {"role": "assistant", "content": "The value is 42"},
+        {"role": "user", "content": "what was the value?"},
+    ]
+
+
+def _responses_logging_obj(request_input: ResponseInputParam, stream: bool) -> LiteLLMLoggingObj:
+    return LiteLLMLoggingObj(
+        model="gpt-5.6",
+        messages=request_input,
+        stream=stream,
+        call_type="aresponses",
+        start_time=datetime(2026, 1, 1),
+        litellm_call_id="resend-estimate",
+        function_id="resend-estimate",
+    )
+
+
+async def _timed_out_attempt(
+    logging_obj: LiteLLMLoggingObj, host_url: str, request_input: ResponseInputParam, stream: bool
+) -> None:
+    with pytest.raises(litellm.Timeout):
+        await litellm.aresponses(
+            model="openai/gpt-5.6",
+            api_base=host_url,
+            api_key="unused",
+            input=request_input,
+            timeout=0.5,
+            stream=stream,
+            litellm_logging_obj=logging_obj,
+        )
+
+
+def _failure_prompt_tokens(logging_obj: LiteLLMLoggingObj) -> int:
+    lifted: Final = _failure_fields_to_lift(
+        {"litellm_logging_obj": logging_obj}, provider_billed=True, dispatched_call_type="aresponses"
+    )
+    usage: Final = lifted["combined_usage_object"]
+    assert isinstance(usage, Usage)
+    return usage.prompt_tokens
+
+
+async def _timed_out_resend_prompt_tokens(host_url: str, request_input: ResponseInputParam, stream: bool) -> int:
+    logging_obj: Final = _responses_logging_obj(request_input, stream)
+    await _timed_out_attempt(logging_obj, host_url, request_input, stream)
+    return _failure_prompt_tokens(logging_obj)
+
+
+@pytest.mark.parametrize("stream", [False, True], ids=["non_stream", "stream"])
+async def test_a_timed_out_resend_is_priced_from_the_input_it_sent_not_the_reasoning_it_stripped(
+    reject_then_hold_host: StartRejectThenHoldHost, stream: bool
+) -> None:
+    short_blob_host: Final = await reject_then_hold_host(_ENCRYPTED_CONTENT_REJECTION)
+    long_blob_host: Final = await reject_then_hold_host(_ENCRYPTED_CONTENT_REJECTION)
+
+    short_blob_tokens: Final = await _timed_out_resend_prompt_tokens(
+        short_blob_host.url, _switched_thread_with_foreign_reasoning("gAAAA"), stream
+    )
+    long_blob_tokens: Final = await _timed_out_resend_prompt_tokens(
+        long_blob_host.url, _switched_thread_with_foreign_reasoning("gAAAA" * 4000), stream
+    )
+
+    assert short_blob_host.bodies[1] == long_blob_host.bodies[1]
+    assert short_blob_tokens == long_blob_tokens > 0
+
+
+@pytest.mark.parametrize("stream", [False, True], ids=["non_stream", "stream"])
+async def test_a_retry_that_times_out_on_its_first_call_is_priced_from_its_own_input_after_an_earlier_resend(
+    reject_then_hold_host: StartRejectThenHoldHost, stream: bool
+) -> None:
+    long_blob_input: Final = _switched_thread_with_foreign_reasoning("gAAAA" * 4000)
+    resending_host: Final = await reject_then_hold_host(_ENCRYPTED_CONTENT_REJECTION)
+    first_call_host: Final = await reject_then_hold_host()
+    retried: Final = _responses_logging_obj(long_blob_input, stream)
+    first_call_only: Final = _responses_logging_obj(long_blob_input, stream)
+
+    await _timed_out_attempt(retried, resending_host.url, long_blob_input, stream)
+    await _timed_out_attempt(retried, first_call_host.url, long_blob_input, stream)
+    await _timed_out_attempt(first_call_only, first_call_host.url, long_blob_input, stream)
+
+    assert _failure_prompt_tokens(retried) == _failure_prompt_tokens(first_call_only)

@@ -130,7 +130,7 @@ from litellm.responses.streaming_iterator import (
     partial_responses_incomplete_event_on_disconnect,
     spawn_logging_task,
 )
-from litellm.responses.utils import ResponseAPILoggingUtils
+from litellm.responses.utils import ResponseAPILoggingUtils, ResponsesAPIRequestUtils
 from litellm.types.guardrails import GuardrailEventHooks
 from litellm.types.proxy.model_listing import ModelInfoResponse
 from litellm.types.utils import (
@@ -237,6 +237,7 @@ from litellm.litellm_core_utils import model_cost_table
 from litellm.litellm_core_utils.api_route_to_call_types import get_call_types_for_route
 from litellm.litellm_core_utils.core_helpers import (
     UPSTREAM_USAGE_COST,
+    as_object_list,
     attribute_or_none,
     coerce_token_limit,
     get_or_create_metadata_bucket,
@@ -1556,6 +1557,7 @@ def _current_failure_usage_to_lift(
     deployment_id: str | None = None,
     base_model: str | None = None,
     dispatched_call_type: str | None = None,
+    without_encrypted_reasoning: bool = False,
 ) -> tuple[object, object] | None:
     """A stream that broke mid-flight still billed the provider for the chunks
     already delivered; the streaming handler stashes that recovered usage and
@@ -1579,7 +1581,9 @@ def _current_failure_usage_to_lift(
         # The proxy-only error handler stamps this flag on a client disconnect too, even though the
         # request had already reached the provider, so a billed failure keeps its estimate.
         return None
-    estimated_usage: Final = _estimated_prompt_usage(model_call_details, request_body, dispatched_call_type)
+    estimated_usage: Final = _estimated_prompt_usage(
+        model_call_details, request_body, dispatched_call_type, without_encrypted_reasoning
+    )
     if estimated_usage is None:
         return None
     if not provider_billed:
@@ -1594,14 +1598,21 @@ def _current_failure_usage_to_lift(
 
 
 def _estimated_prompt_usage(
-    model_call_details: Mapping[str, object], request_body: Mapping[str, object], dispatched_call_type: str | None
+    model_call_details: Mapping[str, object],
+    request_body: Mapping[str, object],
+    dispatched_call_type: str | None,
+    without_encrypted_reasoning: bool = False,
 ) -> Usage | None:
     """The input-only Usage estimate for the prompt this request sent, or None when the call type has no
     estimable input. The raw request body backfills the system prompt when the SDK bridges an endpoint
     (e.g. /v1/messages on a chat-completions provider) without filling optional_params."""
     if str(model_call_details.get("call_type")) not in _INPUT_ESTIMABLE_CALL_TYPES:
         return None
-    dispatched_input: Final = _unredacted_request_input(model_call_details, request_body)
+    caller_input: Final = _unredacted_request_input(model_call_details, request_body)
+    listed_input: Final = as_object_list(caller_input) if without_encrypted_reasoning else None
+    dispatched_input: Final = (
+        caller_input if listed_input is None else ResponsesAPIRequestUtils.without_encrypted_reasoning(listed_input)
+    )
     optional_params: Final = model_call_details.get("optional_params")
     dispatched_params: Final = object_mapping(optional_params) or {}
     dispatched_system: Final = dispatched_params.get("system") or dispatched_params.get("instructions")
@@ -1621,6 +1632,30 @@ def _estimated_prompt_usage(
         system_input=system_input,
         tools=_dispatched_tool_param("tools", model_call_details, dispatched_call_type),
         tool_choice=_dispatched_tool_param("tool_choice", model_call_details, dispatched_call_type),
+    )
+
+
+def _attempt_left_out_encrypted_reasoning(
+    request_body: Mapping[str, object], dispatched_call_type: str | None, attempt: tuple[str | None, int | None]
+) -> bool:
+    logging_obj: Final = request_body.get("litellm_logging_obj")
+    if dispatched_call_type not in _RESPONSES_CALL_TYPES or not isinstance(logging_obj, Logging):
+        return False
+    return logging_obj.attempt_sent_encrypted_reasoning(attempt) is False
+
+
+def _attempt_usage_without_left_out_reasoning(
+    model_call_details: Mapping[str, object],
+    request_body: Mapping[str, object],
+    dispatched_call_type: str | None,
+    attempt: tuple[str | None, int | None],
+) -> Usage | None:
+    return (
+        _estimated_prompt_usage(
+            model_call_details, request_body, dispatched_call_type, without_encrypted_reasoning=True
+        )
+        if _attempt_left_out_encrypted_reasoning(request_body, dispatched_call_type, attempt)
+        else None
     )
 
 
@@ -1839,6 +1874,7 @@ def _billed_earlier_attempts(
     estimated_usage: Usage,
     base_model: str | None,
     deployment_id: str | None,
+    attempt_sent_usage: Callable[[tuple[str | None, int | None]], Usage | None] = lambda _attempt: None,
 ) -> tuple[BilledFailedAttempt, ...]:
     """Every other attempt the provider also billed. The router records one ``RetryAttemptRecord``
     per failed attempt in ``metadata.previous_models``, including the attempt the failure row itself
@@ -1852,7 +1888,13 @@ def _billed_earlier_attempts(
     connect timeout is billed too; any other failure class is not."""
     final_identity: Final = _final_attempt_identity(litellm_params, deployment_id)
     return tuple(
-        _billed_earlier_attempt(model_call_details, record, index, estimated_usage, base_model)
+        _billed_earlier_attempt(
+            model_call_details,
+            record,
+            index,
+            attempt_sent_usage(_attempt_identity(record)) or estimated_usage,
+            base_model,
+        )
         for index, record in enumerate(_timed_out_earlier_records(litellm_params, final_identity))
     )
 
@@ -2113,6 +2155,7 @@ def _failure_usage_to_lift(
     deployment_id: str | None = None,
     base_model: str | None = None,
     dispatched_call_type: str | None = None,
+    without_encrypted_reasoning: bool = False,
 ) -> tuple[object, object] | None:
     failed_attempts: Final = _FAILED_ATTEMPTS_USAGE.validate_python(model_call_details.get("failed_attempts_usage", ()))
     unbilled_after_billed_image: Final = (
@@ -2126,6 +2169,7 @@ def _failure_usage_to_lift(
         deployment_id,
         base_model,
         dispatched_call_type=dispatched_call_type,
+        without_encrypted_reasoning=without_encrypted_reasoning,
     )
     if not failed_attempts:
         return current_attempt
@@ -2559,6 +2603,7 @@ def _failure_fields_to_lift(
     _deployment_id: Final = _logging_obj.get_router_model_id() if isinstance(_logging_obj, Logging) else None
     _success_already_logged: Final = isinstance(_logging_obj, Logging) and _logging_obj.async_success_log_enqueued
     _billed: Final = provider_billed and not _success_already_logged
+    _final_identity: Final = _final_attempt_identity(_litellm_params, _deployment_id)
     _client_seen: Final = _client_seen_record(_litellm_params)
     _row_pricing_details, _row_base_model = (
         (_model_call_details, _base_model)
@@ -2576,6 +2621,9 @@ def _failure_fields_to_lift(
             deployment_id=_deployment_id if _client_seen is None else _record_deployment_id(_client_seen),
             base_model=_row_base_model,
             dispatched_call_type=_estimate_call_type,
+            without_encrypted_reasoning=_attempt_left_out_encrypted_reasoning(
+                request_data, _estimate_call_type, _final_identity
+            ),
         )
     )
     _prompt_estimate: Final = (
@@ -2584,7 +2632,14 @@ def _failure_fields_to_lift(
         else None
     )
     _earlier_attempts: Final = (
-        _billed_earlier_attempts(_model_call_details, _litellm_params, _prompt_estimate, _base_model, _deployment_id)
+        _billed_earlier_attempts(
+            _model_call_details,
+            _litellm_params,
+            _prompt_estimate,
+            _base_model,
+            _deployment_id,
+            partial(_attempt_usage_without_left_out_reasoning, _model_call_details, request_data, _estimate_call_type),
+        )
         if _prompt_estimate is not None
         else ()
     )

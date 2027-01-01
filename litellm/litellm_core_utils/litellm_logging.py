@@ -1498,6 +1498,11 @@ def router_pricing_provider(litellm_params: object) -> str | None:
     return next((provider for provider in providers if isinstance(provider, str) and provider), None)
 
 
+def _is_encrypted_reasoning_item(item: object) -> bool:
+    mapping: Final = as_str_mapping(item)
+    return mapping is not None and mapping.get("type") == "reasoning" and bool(mapping.get("encrypted_content"))
+
+
 class _PreservingOriginalRequestForReplay:
     __slots__ = ("_logging_obj", "_previous")
 
@@ -1675,6 +1680,7 @@ class Logging(LiteLLMLoggingBaseClass):
         self.passthrough_model_parameters: Mapping[str, object] | None = None
         self.recovered_provider_errors: Sequence[StandardLoggingRecoveredProviderError] | None = None
         self.replaying_recovered_request: bool = False
+        self.attempts_sending_encrypted_reasoning: tuple[tuple[tuple[str | None, int | None], bool], ...] = ()
         self._in_retry_request: bool = False
         self._retry_original_complete_input_dict: object = None
         self._has_retry_original_complete_input_dict: bool = False
@@ -2164,6 +2170,38 @@ class Logging(LiteLLMLoggingBaseClass):
             self.model_call_details["current_attempt_api_call_start_time"] = api_call_start_time
             if self.model_call_details.get("first_api_call_start_time") is None:
                 self.model_call_details["first_api_call_start_time"] = api_call_start_time
+
+    def _current_attempt_identity(self) -> tuple[str | None, int | None]:
+        litellm_params: Final = as_str_mapping(getattr(self, "litellm_params", None)) or EMPTY_MAPPING
+        metadata: Final = next(
+            (
+                bucket
+                for bucket in map(
+                    as_str_mapping, (litellm_params.get("litellm_metadata"), litellm_params.get("metadata"))
+                )
+                if bucket is not None
+            ),
+            EMPTY_MAPPING,
+        )
+        deployment_id: Final = (as_str_mapping(metadata.get("model_info")) or EMPTY_MAPPING).get("id")
+        attempted_retries: Final = metadata.get("attempted_retries")
+        return (
+            deployment_id if isinstance(deployment_id, str) else None,
+            attempted_retries if isinstance(attempted_retries, int) else None,
+        )
+
+    def _record_attempt_encrypted_reasoning(self, provider_request: object) -> None:
+        sent_input: Final = as_object_list((as_str_mapping(provider_request) or EMPTY_MAPPING).get("input"))
+        if sent_input is None:
+            return
+        attempt: Final = self._current_attempt_identity()
+        self.attempts_sending_encrypted_reasoning = (
+            *(recorded for recorded in self.attempts_sending_encrypted_reasoning if recorded[0] != attempt),
+            (attempt, any(map(_is_encrypted_reasoning_item, sent_input))),
+        )
+
+    def attempt_sent_encrypted_reasoning(self, attempt: tuple[str | None, int | None]) -> bool | None:
+        return next((sent for recorded, sent in self.attempts_sending_encrypted_reasoning if recorded == attempt), None)
 
     def _record_retry_pre_call(self, additional_args: Mapping[str, object], api_key: object = None) -> None:
         parsed_body: Final = _parse_retry_request_body(additional_args.get("complete_input_dict"))
@@ -2723,9 +2761,11 @@ class Logging(LiteLLMLoggingBaseClass):
             )
             if complete_input_dict is not None:
                 self.model_call_details["retried_request_body"] = _copy_mapping_for_retry(complete_input_dict)
+                self._record_attempt_encrypted_reasoning(complete_input_dict)
             if "input" in self.model_call_details and "additional_args" in self.model_call_details:
                 return
 
+        self._record_attempt_encrypted_reasoning((as_str_mapping(additional_args) or {}).get("complete_input_dict"))
         self._has_retry_original_complete_input_dict = False
         self._retry_original_complete_input_dict = None
         self._pending_retried_request_body = None

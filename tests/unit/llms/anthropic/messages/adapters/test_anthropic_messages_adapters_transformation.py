@@ -13,6 +13,7 @@ import pytest
 import respx
 
 import litellm
+from litellm.proxy.utils import _provider_billed_the_failure
 from litellm.constants import (
     DEFAULT_REASONING_EFFORT_HIGH_THINKING_BUDGET,
     DEFAULT_REASONING_EFFORT_LOW_THINKING_BUDGET,
@@ -60,6 +61,7 @@ from litellm.types.utils import (
     Usage,
 )
 from litellm.utils import remove_additional_properties, remove_strict_from_schema
+from tests.unit.llms.reject_then_hold_host import StartRejectThenHoldHost
 
 
 def test_translate_openai_response_to_anthropic_empty_choices() -> None:
@@ -7990,3 +7992,38 @@ def test_response_puts_thinking_back_where_text_offset_says():
         {"type": "redacted_thinking", "data": "cmVkYWN0ZWQ="},
         {"type": "tool_use"},
     ]
+
+
+_BAD_TOOL_ID_REJECTION: Final = {
+    "error": {
+        "type": "invalid_request_error",
+        "message": "messages.1.content.0.tool_use.id: String should match pattern '^[a-zA-Z0-9_-]+$'",
+    }
+}
+_BAD_TOOL_ID_MESSAGES: Final = (
+    {"role": "user", "content": "Run the check."},
+    {"role": "assistant", "content": [{"type": "tool_use", "id": "call.bad:1", "name": "check", "input": {}}]},
+    {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "call.bad:1", "content": "ok"}]},
+)
+
+
+@pytest.mark.parametrize("stream", [False, True], ids=["non_stream", "stream"])
+async def test_chat_adapter_bills_a_timed_out_resend_with_renamed_tool_use_ids(
+    reject_then_hold_host: StartRejectThenHoldHost, stream: bool
+) -> None:
+    host: Final = await reject_then_hold_host(_BAD_TOOL_ID_REJECTION)
+
+    with pytest.raises(litellm.Timeout) as raised:
+        await litellm.anthropic.messages.acreate(
+            model="hosted_vllm/m",
+            api_base=host.url,
+            api_key="unused",
+            max_tokens=64,
+            messages=[dict(message) for message in _BAD_TOOL_ID_MESSAGES],
+            tools=[{"name": "check", "description": "run the check", "input_schema": {"type": "object"}}],
+            timeout=0.5,
+            stream=stream,
+        )
+
+    assert ["call.bad:1" in json.dumps(body["messages"]) for body in host.bodies] == [True, False]
+    assert _provider_billed_the_failure(raised.value)

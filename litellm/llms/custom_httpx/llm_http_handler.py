@@ -4205,8 +4205,8 @@ class BaseLLMHTTPHandler:
             if retry_input is None:
                 raise
             _record_rejected_reasoning_recovery(logging_obj, error, model=model)
-            with logging_obj.preserving_original_request_for_replay():
-                return await send(input=retry_input)
+        with logging_obj.preserving_original_request_for_replay():
+            return await send(input=retry_input)
 
     async def _async_response_api_request(
         self,

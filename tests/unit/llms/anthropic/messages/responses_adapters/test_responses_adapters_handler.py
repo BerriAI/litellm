@@ -17,6 +17,7 @@ import time_machine
 sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "../../../../../..")))
 
 import litellm
+from litellm.proxy.utils import _provider_billed_the_failure
 from litellm.constants import (
     DEFAULT_REASONING_EFFORT_HIGH_THINKING_BUDGET,
     DEFAULT_REASONING_EFFORT_LOW_THINKING_BUDGET,
@@ -45,6 +46,7 @@ from litellm.litellm_core_utils.reasoning_effort_capability import resolve_suppo
 from litellm.litellm_core_utils.reasoning_effort_utils import PERSISTENT_REASONING_ITEM_TYPES
 from litellm.types.integrations.custom_logger import CONVERTED_STREAM_KEYS, converted_stream_requested
 from litellm.types.llms.anthropic import AllAnthropicToolsValues, AnthropicOutputConfig
+from tests.unit.llms.reject_then_hold_host import StartRejectThenHoldHost
 
 MESSAGES = [{"role": "user", "content": "hello"}]
 CLAUDE_CODE_USER_ID = json.dumps({"device_id": "d" * 64, "account_uuid": "", "session_id": "session-abc"})
@@ -4733,3 +4735,49 @@ def test_recovered_replay_snapshot_and_logging_tolerate_uncopyable_pydantic_mess
     assert model_call_details["additional_args"]["complete_input_dict"] == original_body
     assert "headers" not in model_call_details["additional_args"]
     assert model_call_details["api_key"] is None
+
+
+@pytest.mark.parametrize("stream", [False, True], ids=["non_stream", "stream"])
+async def test_responses_adapter_bills_a_timed_out_resend_without_replayed_thinking_blocks(
+    reject_then_hold_host: StartRejectThenHoldHost, stream: bool
+) -> None:
+    host: Final = await reject_then_hold_host(REJECTED_REPLAYED_REASONING, REJECTED_REPLAYED_REASONING)
+
+    with pytest.raises(litellm.Timeout) as raised:
+        await litellm.anthropic.messages.acreate(
+            max_tokens=64,
+            messages=_history(replayed_reasoning=True),
+            model="openai/gpt-5.6-luna",
+            api_base=host.url,
+            api_key="unused",
+            tools=[dict(BASH_TOOL)],
+            timeout=0.5,
+            stream=stream,
+        )
+
+    assert ["encrypted_content" in json.dumps(body["input"]) for body in host.bodies] == [True, False, False]
+    assert _provider_billed_the_failure(raised.value)
+
+
+@pytest.mark.parametrize("stream", [False, True], ids=["non_stream", "stream"])
+async def test_responses_adapter_bills_a_timed_out_resend_without_a_refused_field(
+    reject_then_hold_host: StartRejectThenHoldHost, stream: bool
+) -> None:
+    host: Final = await reject_then_hold_host(SUMMARY_REFUSAL)
+
+    with pytest.raises(litellm.Timeout) as raised:
+        await litellm.anthropic.messages.acreate(
+            max_tokens=1024,
+            messages=MESSAGES,
+            model="openai/gpt-5.6-luna",
+            api_base=host.url,
+            api_key="unused",
+            thinking={"type": "adaptive", "display": "summarized"},
+            output_config={"effort": "high"},
+            drop_params=True,
+            timeout=0.5,
+            stream=stream,
+        )
+
+    assert ["summary" in json.dumps(body["reasoning"]) for body in host.bodies] == [True, False]
+    assert _provider_billed_the_failure(raised.value)

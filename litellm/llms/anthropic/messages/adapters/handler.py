@@ -288,8 +288,8 @@ async def _acompletion_without_rejected_reasoning(
             model=_completion_text(completion_kwargs, "model"),
             retried_request_kwargs=replay_kwargs,
         )
-        with preserving_original_request_for_replay(logging_obj):
-            return replay_kwargs, await litellm.acompletion(**replay_kwargs)
+    with preserving_original_request_for_replay(logging_obj):
+        return replay_kwargs, await litellm.acompletion(**replay_kwargs)
 
 
 def _completion_without_rejected_reasoning(

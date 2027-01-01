@@ -5839,6 +5839,93 @@ def test_an_earlier_timed_out_responses_attempt_counts_its_input_from_the_newest
     assert sent == earlier_attempt_prompt_tokens([COMPACTION_INSTRUCTIONS, COMPACTION_ITEM, TURN_AFTER_COMPACTION])
 
 
+def test_a_timed_out_responses_request_keeps_its_callers_prompt_when_the_provider_body_reshapes_it():
+    from litellm.litellm_core_utils.get_litellm_params import get_litellm_params
+    from litellm.proxy.utils import _failure_fields_to_lift
+
+    caller_thread = [
+        {"role": "developer", "content": "Answer in the voice of a ship's captain. " * 200},
+        {"role": "user", "content": "what was the value?"},
+    ]
+
+    def prompt_tokens(provider_request):
+        logging_obj = _dispatched_failure_logging_obj(FAILURE_USAGE_MODEL, get_litellm_params(metadata={}))
+        logging_obj.model_call_details["call_type"] = "aresponses"
+        if provider_request is not None:
+            logging_obj.pre_call(
+                input=caller_thread, api_key="", additional_args={"complete_input_dict": provider_request}
+            )
+        logging_obj.model_call_details["messages"] = caller_thread
+        lifted = _failure_fields_to_lift(
+            {"litellm_logging_obj": logging_obj}, provider_billed=True, dispatched_call_type="aresponses"
+        )
+        return lifted["combined_usage_object"].prompt_tokens
+
+    developer_folded_into_instructions = {
+        "model": FAILURE_USAGE_MODEL,
+        "instructions": caller_thread[0]["content"],
+        "input": [caller_thread[1]],
+    }
+
+    assert prompt_tokens(developer_folded_into_instructions) == prompt_tokens(None)
+
+
+def test_each_timed_out_responses_attempt_is_priced_from_the_input_that_attempt_sent():
+    from litellm.litellm_core_utils.get_litellm_params import get_litellm_params
+    from litellm.proxy.utils import _failure_fields_to_lift
+
+    stripped_thread = [
+        {"role": "user", "content": "read the file"},
+        {"role": "assistant", "content": "The value is 42"},
+        {"role": "user", "content": "what was the value?"},
+    ]
+    full_thread = [
+        stripped_thread[0],
+        {"type": "reasoning", "id": "rs_first_hop", "encrypted_content": "gAAAA" * 4000, "summary": []},
+        *stripped_thread[1:],
+    ]
+    first_hop = {"deployment_id": "dep-hop-first", "exception_type": "Timeout", "attempted_retries": 0}
+    final_hop = {"deployment_id": "dep-hop-final", "exception_type": "Timeout", "attempted_retries": 0}
+
+    def hop_params(deployment_id, previous_models):
+        return get_litellm_params(
+            metadata={"attempted_retries": 0, "model_info": {"id": deployment_id}, "previous_models": previous_models}
+        )
+
+    def earlier_and_final_prompt_tokens(first_hop_input, final_hop_input):
+        logging_obj = _dispatched_failure_logging_obj(FAILURE_USAGE_MODEL, hop_params("dep-hop-first", ()))
+        logging_obj.model_call_details["call_type"] = "aresponses"
+        logging_obj.model_call_details["messages"] = full_thread
+        logging_obj.pre_call(
+            input=full_thread,
+            api_key="",
+            additional_args={"complete_input_dict": {"model": FAILURE_USAGE_MODEL, "input": first_hop_input}},
+        )
+        logging_obj.update_environment_variables(
+            model=FAILURE_USAGE_MODEL,
+            user="",
+            optional_params={},
+            litellm_params=hop_params("dep-hop-final", (first_hop, final_hop)),
+        )
+        logging_obj.model_call_details["messages"] = full_thread
+        logging_obj.pre_call(
+            input=full_thread,
+            api_key="",
+            additional_args={"complete_input_dict": {"model": FAILURE_USAGE_MODEL, "input": final_hop_input}},
+        )
+        lifted = _failure_fields_to_lift(
+            {"litellm_logging_obj": logging_obj}, provider_billed=True, dispatched_call_type="aresponses"
+        )
+        (earlier_attempt,) = lifted["billed_failed_attempts"]
+        return earlier_attempt.usage.prompt_tokens, lifted["combined_usage_object"].prompt_tokens
+
+    earlier_full, final_stripped = earlier_and_final_prompt_tokens(full_thread, stripped_thread)
+
+    assert earlier_full == earlier_and_final_prompt_tokens(full_thread, full_thread)[0]
+    assert earlier_and_final_prompt_tokens(stripped_thread, stripped_thread) == (final_stripped, final_stripped)
+    assert earlier_full > final_stripped
+
+
 @pytest.mark.parametrize(
     "current_attempt_api_call_start_time",
     [None, 1700000001.0],
