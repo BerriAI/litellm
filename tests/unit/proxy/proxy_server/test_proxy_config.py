@@ -2992,6 +2992,31 @@ async def test_bucket_config_reload_warns_once_about_settings_that_need_a_restar
 
 
 @pytest.mark.asyncio
+async def test_bucket_config_reload_creates_the_row_that_a_new_max_budget_needs(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from litellm.proxy import proxy_server
+
+    monkeypatch.setattr(litellm, "max_budget", 0.0)
+    monkeypatch.setattr(litellm, "budget_duration", None)
+    bucket: Final = _FakeBucket(_LUNA_V1)
+    proxy_config, _ = await _boot_from_bucket(monkeypatch, bucket)
+    prisma: Final = MagicMock()
+    prisma.db.litellm_usertable.update_many = AsyncMock(return_value=1)
+    monkeypatch.setattr(proxy_server, "prisma_client", prisma)
+    upsert: Final = AsyncMock(return_value={})
+    monkeypatch.setattr(proxy_server, "generate_key_helper_fn", upsert)
+    bucket.config = {**_LUNA_V1, "litellm_settings": {"max_budget": 5, "budget_duration": "30d"}}
+
+    await proxy_config.reload_bucket_config_models()
+
+    assert (litellm.max_budget, litellm.budget_duration) == (5.0, "30d")
+    upsert.assert_awaited_once()
+    assert upsert.await_args.kwargs["user_id"] == proxy_server.LITELLM_PROXY_BUDGET_NAME
+    assert upsert.await_args.kwargs["max_budget"] == 5.0
+
+
+@pytest.mark.asyncio
 async def test_bucket_config_reload_applies_a_db_safe_litellm_setting_and_only_warns_about_the_rest(
     monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
 ) -> None:
