@@ -1,12 +1,17 @@
+import os
 import uuid
+from collections.abc import Iterator
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
 from hashlib import sha256
-from typing import Final
+from typing import Final, LiteralString
 
 import httpx
+import psycopg
 import pytest
 from integration._support.client import Gateway, eventually, object_value, string_value
 from integration._support.database import read_rows, write_rows
+from psycopg import sql
 from pydantic import JsonValue
 
 CONCURRENT_CREATES: Final = 8
@@ -182,6 +187,194 @@ def test_concurrent_adds_of_one_user_create_one_membership_and_refuse_the_rest(g
         for response in refused:
             _assert_already_member(response)
         assert _membership_rows(organization_id) == [{"user_id": user_id, "user_role": "internal_user"}]
+
+
+def _unique_budget() -> float:
+    return float(uuid.uuid4().int % 10**12 + 1)
+
+
+def _budget_ids(max_budget: float) -> list[JsonValue]:
+    rows: Final = read_rows(
+        'SELECT budget_id FROM "LiteLLM_BudgetTable" WHERE max_budget = %s::double precision', (str(max_budget),)
+    )
+    return [row["budget_id"] for row in rows]
+
+
+def test_concurrent_adds_of_one_user_with_a_budget_keep_only_the_winners_budget(gateway: Gateway) -> None:
+    max_budget: Final = _unique_budget()
+    with gateway.scenario() as scenario:
+        organization_id: Final = scenario.organization()
+        user_id: Final = scenario.user(user_role="internal_user")
+        member: Final[JsonValue] = {"user_id": user_id, "role": "internal_user"}
+
+        with ThreadPoolExecutor(max_workers=CONCURRENT_CREATES) as pool:
+            responses: Final = tuple(
+                pool.map(
+                    lambda _: _add_members(gateway, organization_id, member, max_budget),
+                    range(CONCURRENT_CREATES),
+                )
+            )
+        budget_ids: Final = _budget_ids(max_budget)
+        for budget_id in budget_ids:
+            scenario.cleanups.callback(scenario.delete_budget, string_value(budget_id))
+
+        refused: Final = tuple(response for response in responses if response.status_code != 200)
+        assert len(refused) == CONCURRENT_CREATES - 1, [response.text for response in responses]
+        for response in refused:
+            _assert_already_member(response)
+        linked: Final = read_rows(
+            'SELECT user_id, budget_id FROM "LiteLLM_OrganizationMembership" WHERE organization_id = %s',
+            (organization_id,),
+        )
+        assert [row["user_id"] for row in linked] == [user_id]
+        assert budget_ids == [linked[0]["budget_id"]]
+
+
+@pytest.mark.parametrize(
+    "conflict",
+    (
+        """INSERT INTO "LiteLLM_OrganizationMembership" (user_id, organization_id, user_role)
+        VALUES (%(user_id)s, %(organization_id)s, 'org_admin')""",
+        'DELETE FROM "LiteLLM_OrganizationTable" WHERE organization_id = %(organization_id)s',
+    ),
+    ids=("the user was added by someone else", "the organization was deleted"),
+)
+def test_an_add_whose_membership_is_refused_midway_leaves_no_budget(gateway: Gateway, conflict: LiteralString) -> None:
+    max_budget: Final = _unique_budget()
+    with gateway.scenario() as scenario, ThreadPoolExecutor(max_workers=1) as pool:
+        user_id: Final = scenario.user(user_role="internal_user")
+        organization: Final = gateway.post(
+            "/organization/new", {"organization_alias": f"integration-{uuid.uuid4().hex}"}
+        )
+        organization_id: Final = string_value(organization["organization_id"])
+        scenario.cleanups.callback(scenario.delete_budget, string_value(organization["budget_id"]))
+        scenario.cleanups.callback(
+            write_rows, 'DELETE FROM "LiteLLM_OrganizationTable" WHERE organization_id = %s', (organization_id,)
+        )
+        scenario.cleanups.callback(
+            write_rows, 'DELETE FROM "LiteLLM_OrganizationMembership" WHERE organization_id = %s', (organization_id,)
+        )
+
+        with psycopg.connect(os.environ["DATABASE_URL"]) as holder:
+            holder.execute(conflict, {"user_id": user_id, "organization_id": organization_id})
+            added: Final = pool.submit(
+                _add_members, gateway, organization_id, {"user_id": user_id, "role": "internal_user"}, max_budget
+            )
+            eventually(
+                lambda: read_rows(
+                    "SELECT pid FROM pg_stat_activity WHERE %s::int = ANY(pg_blocking_pids(pid))",
+                    (str(holder.info.backend_pid),),
+                ),
+                bool,
+            )
+        response: Final = added.result()
+        leftover: Final = _budget_ids(max_budget)
+        for budget_id in leftover:
+            scenario.cleanups.callback(scenario.delete_budget, string_value(budget_id))
+
+        assert response.status_code >= 400, response.text
+        assert leftover == []
+
+
+@pytest.mark.parametrize("already_member", (False, True), ids=("only the user", "the user and the membership"))
+def test_a_new_user_another_request_creates_first_gets_one_membership_and_at_most_one_budget(
+    gateway: Gateway, already_member: bool
+) -> None:
+    max_budget: Final = _unique_budget()
+    user_id: Final = f"integration-{uuid.uuid4().hex}"
+    with gateway.scenario() as scenario, ThreadPoolExecutor(max_workers=1) as pool:
+        organization_id: Final = scenario.organization()
+        scenario.cleanups.callback(scenario.delete_user, user_id)
+
+        with psycopg.connect(os.environ["DATABASE_URL"]) as first:
+            first.execute(
+                """INSERT INTO "LiteLLM_UserTable" (user_id, user_role, user_alias)
+                   VALUES (%s, 'internal_user', 'the first request')""",
+                (user_id,),
+            )
+            if already_member:
+                first.execute(
+                    """INSERT INTO "LiteLLM_OrganizationMembership" (user_id, organization_id, user_role)
+                       VALUES (%s, %s, 'org_admin')""",
+                    (user_id, organization_id),
+                )
+            added: Final = pool.submit(
+                _add_members, gateway, organization_id, {"user_id": user_id, "role": "internal_user"}, max_budget
+            )
+            eventually(
+                lambda: read_rows(
+                    "SELECT pid FROM pg_stat_activity WHERE %s::int = ANY(pg_blocking_pids(pid))",
+                    (str(first.info.backend_pid),),
+                ),
+                bool,
+            )
+        response: Final = added.result()
+        budget_ids: Final = _budget_ids(max_budget)
+        for budget_id in budget_ids:
+            scenario.cleanups.callback(scenario.delete_budget, string_value(budget_id))
+        saved: Final = read_rows(
+            """SELECT u.user_alias, m.user_role, m.budget_id FROM "LiteLLM_OrganizationMembership" m
+               JOIN "LiteLLM_UserTable" u USING (user_id) WHERE m.organization_id = %s""",
+            (organization_id,),
+        )
+
+        if already_member:
+            _assert_already_member(response)
+            assert budget_ids == []
+            assert saved == [{"user_alias": "the first request", "user_role": "org_admin", "budget_id": None}]
+        else:
+            assert response.status_code == 200, response.text
+            assert len(budget_ids) == 1
+            assert saved == [
+                {"user_alias": "the first request", "user_role": "internal_user", "budget_id": budget_ids[0]}
+            ]
+
+
+@contextmanager
+def _refusing(table: str, column: str, value: str | float) -> Iterator[None]:
+    """Postgres refuses to save the one row of this table that holds the value"""
+    constraint: Final = sql.Identifier(f"refuse_{uuid.uuid4().hex}")
+    with psycopg.connect(os.environ["DATABASE_URL"], autocommit=True) as admin:
+        admin.execute(
+            sql.SQL("ALTER TABLE {} ADD CONSTRAINT {} CHECK ({} <> {}) NOT VALID").format(
+                sql.Identifier(table), constraint, sql.Identifier(column), sql.Literal(value)
+            )
+        )
+        try:
+            yield
+        finally:
+            admin.execute(sql.SQL("ALTER TABLE {} DROP CONSTRAINT {}").format(sql.Identifier(table), constraint))
+
+
+@pytest.mark.parametrize("refused", ("budget", "user", "membership"))
+def test_a_new_member_who_cannot_be_saved_leaves_nothing_behind_and_can_be_added_again(
+    gateway: Gateway, refused: str
+) -> None:
+    max_budget: Final = _unique_budget()
+    user_id: Final = f"integration-{uuid.uuid4().hex}"
+    refusal: Final = {
+        "budget": ("LiteLLM_BudgetTable", "max_budget", max_budget),
+        "user": ("LiteLLM_UserTable", "user_id", user_id),
+        "membership": ("LiteLLM_OrganizationMembership", "user_id", user_id),
+    }[refused]
+    with gateway.scenario() as scenario:
+        organization_id: Final = scenario.organization()
+        with _refusing(*refusal):
+            response: Final = _add_members(
+                gateway, organization_id, {"user_id": user_id, "role": "internal_user"}, max_budget
+            )
+        leftover: Final = _budget_ids(max_budget)
+        users: Final = read_rows('SELECT user_id FROM "LiteLLM_UserTable" WHERE user_id = %s', (user_id,))
+        retried: Final = _add_members(
+            gateway, organization_id, {"user_id": user_id, "role": "internal_user"}, max_budget
+        )
+        for budget_id in _budget_ids(max_budget):
+            scenario.cleanups.callback(scenario.delete_budget, string_value(budget_id))
+        scenario.cleanups.callback(scenario.delete_user, user_id)
+
+        assert response.status_code >= 500, response.text
+        assert (leftover, users) == ([], [])
+        assert retried.status_code == 200, retried.text
 
 
 def _observed(upstream: httpx.Client) -> list[dict[str, JsonValue]]:

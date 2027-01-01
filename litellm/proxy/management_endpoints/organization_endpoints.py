@@ -13,8 +13,7 @@ Endpoints for /organization operations
 
 #### ORGANIZATION MANAGEMENT ####
 
-from collections.abc import Awaitable, Callable, Mapping, Sequence
-from functools import partial
+from collections.abc import Mapping, Sequence
 from types import MappingProxyType
 from typing import (
     TYPE_CHECKING,
@@ -26,7 +25,9 @@ from typing import (
     overload,
 )
 
+import anyio
 import fastapi
+import httpx
 from fastapi import APIRouter, Depends, HTTPException, Request, status
 from fastapi.exceptions import RequestValidationError
 from pydantic import ConfigDict, TypeAdapter, ValidationError
@@ -50,9 +51,11 @@ from litellm.proxy.common_utils.cache_invalidation_pubsub import evict_and_broad
 from litellm.proxy.common_utils.openai_error_payload import proxy_exception_for
 from litellm.proxy.common_utils.timezone_utils import get_budget_reset_time
 from litellm.proxy.common_utils.user_api_key_cache import UserApiKeyCache
+from litellm.proxy.db.exception_handler import PrismaDBExceptionHandler
 from litellm.proxy.management_endpoints.budget_management_endpoints import (
     new_budget,
     update_budget,
+    validate_budget_amounts,
 )
 from litellm.proxy.management_endpoints.common_daily_activity import get_daily_activity, unless_database_fails
 from litellm.proxy.management_endpoints.common_utils import (  # noqa: F401  # legacy module exports
@@ -175,7 +178,9 @@ class _OrganizationTableClient(Protocol):
 
 
 class _OrganizationMembershipTableClient(Protocol):
-    async def create(self, data: Mapping[str, object]) -> "PrismaOrganizationMembership": ...
+    async def create(
+        self, data: Mapping[str, object], include: Mapping[str, object] | None = None
+    ) -> "PrismaOrganizationMembership": ...
 
     async def find_unique(
         self, where: Mapping[str, object], include: Mapping[str, object] | None = None
@@ -1456,7 +1461,7 @@ async def organization_member_add(
     3. Add Internal User to the `LiteLLM_OrganizationMembership` table
     """
     try:
-        from litellm.proxy.proxy_server import prisma_client
+        from litellm.proxy.proxy_server import litellm_proxy_admin_name, prisma_client
 
         if prisma_client is None:
             raise HTTPException(status_code=500, detail={"error": "No db connected"})
@@ -1497,8 +1502,8 @@ async def organization_member_add(
         updated_users: Final[list[LiteLLM_UserTable]] = []
         updated_organization_memberships: Final[list[LiteLLM_OrganizationMembershipTable]] = []
 
-        create_budget: Final = (
-            partial(_create_member_budget, data.max_budget_in_organization, user_api_key_dict)
+        member_budget: Final = (
+            _MemberBudget(data.max_budget_in_organization, user_api_key_dict.user_id or litellm_proxy_admin_name)
             if data.max_budget_in_organization is not None
             else None
         )
@@ -1508,7 +1513,7 @@ async def organization_member_add(
                 member=member,
                 organization_id=data.organization_id,
                 prisma_client=prisma_client,
-                create_budget=create_budget,
+                member_budget=member_budget,
                 may_match_email=user_api_key_dict.user_role == LitellmUserRoles.PROXY_ADMIN,
             )
             if added is None:
@@ -1536,12 +1541,138 @@ async def organization_member_add(
         raise proxy_exception_for(e, default_status_code=status.HTTP_500_INTERNAL_SERVER_ERROR) from e
 
 
-async def _create_member_budget(max_budget: float, user_api_key_dict: UserAPIKeyAuth) -> str:
-    budget_id: Final = str(uuid.uuid4())
-    await new_budget(
-        budget_obj=BudgetNewRequest(budget_id=budget_id, max_budget=max_budget), user_api_key_dict=user_api_key_dict
+class _MemberBudget(NamedTuple):
+    max_budget: float
+    created_by: str
+
+
+def _user_id_is_taken(error: Exception) -> bool:
+    match attribute_or_none(error, "meta"):
+        case {"target": ["user_id"]}:
+            return is_unique_violation(error)
+        case _:
+            return False
+
+
+def _member_write_disconnected(error: Exception) -> bool:
+    return (
+        isinstance(error, (TimeoutError, httpx.RemoteProtocolError, httpx.WriteError, httpx.WriteTimeout))
+        or PrismaDBExceptionHandler.is_database_transport_error(error)
+        or (isinstance(error, AttributeError) and PrismaDBExceptionHandler.is_prisma_engine_internal_error(error))
     )
-    return budget_id
+
+
+async def _recover_member_write(
+    prisma_client: PrismaClient,
+    user_id: str,
+    organization_id: str,
+    budget_id: str,
+    data: Mapping[str, object],
+    new_user_email: str | None,
+    original_error: Exception,
+) -> "PrismaOrganizationMembership | None":
+    memberships: Final = OrganizationMembershipRepository(prisma_client, use_writer=True)
+    where: Final = {"user_id_organization_id": {"user_id": user_id, "organization_id": organization_id}}
+    with anyio.fail_after(0.5):
+        existing: Final = await _table(memberships).find_unique(where=where, include={"user": True})
+        if existing is None and new_user_email and new_user_email.strip():
+            other: Final = await prisma_client.writer_db.query_raw(
+                'SELECT 1 FROM "LiteLLM_UserTable" WHERE lower(user_email) = lower($1) AND user_id <> $2 LIMIT 1',
+                new_user_email.strip(),
+                user_id,
+            )
+            if other:
+                raise PrismaDBExceptionHandler.service_unavailable_proxy_exception(original_error) from original_error
+    if existing is not None:
+        return existing if existing.budget_id == budget_id else None
+
+    try:
+        with anyio.fail_after(1):
+            return await _table(memberships).create(data=data, include={"user": True})
+    except Exception as error:
+        if not (is_unique_violation(error) or _member_write_disconnected(error)):
+            raise
+        # The first write can commit after the lookup, or the retry can lose its own response.
+        with anyio.fail_after(0.5):
+            committed: Final = await _table(memberships).find_unique(where=where, include={"user": True})
+        if committed is None:
+            raise PrismaDBExceptionHandler.service_unavailable_proxy_exception(error) from error
+        return committed if committed.budget_id == budget_id else None
+
+
+async def _save_member_with_budget(
+    member: OrgMember,
+    organization_id: str,
+    existing_user: "PrismaUserTable | None",
+    budget: _MemberBudget,
+    prisma_client: PrismaClient,
+) -> tuple[LiteLLM_UserTable, LiteLLM_OrganizationMembershipTable] | None:
+    """Save the membership, its budget and a new user in one database call, or return None for an existing member"""
+    user_id: Final = existing_user.user_id if existing_user else member.user_id or str(uuid.uuid4())
+    this_user: Final = {"user_id": user_id}
+    new_user: Final = (
+        None if existing_user else get_new_internal_user_defaults(user_id, (member.user_email or "").strip() or None)
+    )
+    budget_id: Final = str(uuid.uuid4())
+    data: Final = {
+        "user_role": member.role,
+        "organization": {"connect": {"organization_id": organization_id}},
+        "user": {"connect": this_user}
+        if new_user is None
+        else {"connectOrCreate": {"where": this_user, "create": new_user}},
+        "litellm_budget_table": {
+            "create": {
+                "budget_id": budget_id,
+                "max_budget": budget.max_budget,
+                "created_by": budget.created_by,
+                "updated_by": budget.created_by,
+            }
+        },
+    }
+    try:
+        saved: Final = await _table(OrganizationMembershipRepository(prisma_client)).create(
+            data=data, include=None if existing_user else {"user": True}
+        )
+    except Exception as e:
+        taken: Final = new_user is not None and _user_id_is_taken(e)
+        if not taken and is_unique_violation(e):
+            return None
+        if not taken and not _member_write_disconnected(e):
+            raise
+        retry_data: Final = {**data, "user": {"connect": this_user}} if taken else data
+        if not taken:
+            await anyio.sleep(0.05)
+        try:
+            recovered: Final = await _recover_member_write(
+                prisma_client,
+                user_id,
+                organization_id,
+                budget_id,
+                retry_data,
+                member.user_email if new_user is not None and not taken else None,
+                e,
+            )
+        except ProxyException:
+            raise
+        except Exception as unavailable:
+            if not _member_write_disconnected(unavailable):
+                raise
+            raise PrismaDBExceptionHandler.service_unavailable_proxy_exception(unavailable) from unavailable
+        if recovered is None:
+            return None
+        return _member_write_result(recovered)
+    return _member_write_result(saved, existing_user)
+
+
+def _member_write_result(
+    saved: "PrismaOrganizationMembership",
+    existing_user: "PrismaUserTable | None" = None,
+) -> tuple[LiteLLM_UserTable, LiteLLM_OrganizationMembershipTable]:
+    row: Final = saved.model_dump()
+    return (
+        LiteLLM_UserTable.model_validate(existing_user.model_dump() if existing_user else row["user"]),
+        LiteLLM_OrganizationMembershipTable.model_validate({**row, "user": None}),
+    )
 
 
 async def _find_users_by_email(user_email: str, prisma_client: PrismaClient) -> "Sequence[PrismaUserTable]":
@@ -1844,7 +1975,7 @@ async def add_member_to_organization(
     member: OrgMember,
     organization_id: str,
     prisma_client: PrismaClient,
-    create_budget: Callable[[], Awaitable[str]] | None = None,
+    member_budget: _MemberBudget | None = None,
     may_match_email: bool = False,
 ) -> tuple[LiteLLM_UserTable, LiteLLM_OrganizationMembershipTable] | None:
     """
@@ -1854,8 +1985,7 @@ async def add_member_to_organization(
     - If not found, create a new user in LiteLLM_UserTable
     - Add user to organization in LiteLLM_OrganizationMembership
 
-    create_budget makes the member's budget. It runs only once the member is known to be addable,
-    so a refused member leaves no budget behind
+    member_budget is saved together with the member, so an add that fails leaves neither a budget nor a new user behind
 
     may_match_email lets the caller add an existing user by email, which is kept to proxy admins
     """
@@ -1893,7 +2023,7 @@ async def add_member_to_organization(
             )
 
         existing_user: Final = existing_user_id_row or next(iter(users_with_email), None)
-        if existing_user is not None and create_budget is not None:
+        if existing_user is not None and member_budget is not None:
             memberships: Final = _table(OrganizationMembershipRepository(prisma_client, use_writer=True))
             existing_membership: Final = await memberships.find_unique(
                 where={
@@ -1902,7 +2032,9 @@ async def add_member_to_organization(
             )
             if existing_membership is not None:
                 return None
-        budget_id: Final = await create_budget() if create_budget is not None else None
+        if member_budget is not None:
+            validate_budget_amounts(BudgetNewRequest(max_budget=member_budget.max_budget))
+            return await _save_member_with_budget(member, organization_id, existing_user, member_budget, prisma_client)
 
         ## If user does not exist, create a new user
         if existing_user is None:
@@ -1931,7 +2063,6 @@ async def add_member_to_organization(
                     "organization_id": organization_id,
                     "user_id": user_object.user_id,
                     "user_role": member.role,
-                    **({"budget_id": budget_id} if budget_id is not None else {}),
                 }
             )
         except Exception as e:
@@ -1943,7 +2074,7 @@ async def add_member_to_organization(
         )
         return user_object, organization_membership
 
-    except HTTPException:
+    except (HTTPException, ProxyException):
         raise
     except Exception as e:
         raise ValueError(f"Error adding member={member} to organization={organization_id}: {e}")

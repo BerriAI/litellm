@@ -217,6 +217,19 @@ def _field_default(field: _FieldWithDefault) -> object:
     return field.default
 
 
+def validate_budget_amounts(budget_obj: BudgetNewRequest) -> None:
+    if budget_obj.max_budget is not None and (not math.isfinite(budget_obj.max_budget) or budget_obj.max_budget < 0):
+        raise HTTPException(
+            status_code=400,
+            detail={"error": f"max_budget must be a non-negative finite number. Received: {budget_obj.max_budget}"},
+        )
+    if budget_obj.soft_budget is not None and (not math.isfinite(budget_obj.soft_budget) or budget_obj.soft_budget < 0):
+        raise HTTPException(
+            status_code=400,
+            detail={"error": f"soft_budget must be a non-negative finite number. Received: {budget_obj.soft_budget}"},
+        )
+
+
 async def new_budget(
     budget_obj: BudgetNewRequest,
     user_api_key_dict: UserAPIKeyAuth = Depends(user_api_key_auth),
@@ -251,17 +264,7 @@ async def new_budget(
             detail={"error": CommonProxyErrors.db_not_connected_error.value},
         )
 
-    # Validate budget values are not negative
-    if budget_obj.max_budget is not None and (not math.isfinite(budget_obj.max_budget) or budget_obj.max_budget < 0):
-        raise HTTPException(
-            status_code=400,
-            detail={"error": f"max_budget must be a non-negative finite number. Received: {budget_obj.max_budget}"},
-        )
-    if budget_obj.soft_budget is not None and (not math.isfinite(budget_obj.soft_budget) or budget_obj.soft_budget < 0):
-        raise HTTPException(
-            status_code=400,
-            detail={"error": f"soft_budget must be a non-negative finite number. Received: {budget_obj.soft_budget}"},
-        )
+    validate_budget_amounts(budget_obj)
 
     validate_budget_duration(budget_obj.budget_duration)
     if isinstance(budget_obj, TeamMemberBudgetWrite):

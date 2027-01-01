@@ -2,11 +2,13 @@ import json
 import re
 from collections.abc import AsyncIterator, Mapping, Sequence
 from contextlib import asynccontextmanager
+from copy import copy
 from datetime import datetime, timezone
 from types import MappingProxyType, SimpleNamespace
 from typing import TYPE_CHECKING, Final, cast
 from unittest.mock import AsyncMock, MagicMock, patch
 
+import httpx
 import pytest
 from fastapi import HTTPException
 from fastapi.testclient import TestClient
@@ -14,7 +16,6 @@ from fastapi.testclient import TestClient
 from prisma.errors import ClientNotConnectedError, UniqueViolationError
 
 from litellm.proxy._types import (
-    BudgetNewRequest,
     LiteLLM_OrganizationMembershipTable,
     LiteLLM_UserTable,
     LitellmUserRoles,
@@ -2543,6 +2544,7 @@ class _OrgMemberTables:
     def __init__(self, users: tuple[LiteLLM_UserTable, ...]) -> None:
         self.users = users
         self.budgets: tuple[tuple[str | None, float | None], ...] = ()
+        self.budget_authors: tuple[tuple[object, object], ...] = ()
         self.memberships: tuple[LiteLLM_OrganizationMembershipTable, ...] = ()
         self.db = SimpleNamespace(
             litellm_organizationtable=SimpleNamespace(find_unique=self._organization),
@@ -2554,6 +2556,7 @@ class _OrgMemberTables:
             ),
         )
         self.writer_db = SimpleNamespace(
+            query_raw=self._another_user_with_email,
             litellm_usertable=SimpleNamespace(find_unique=self._user_by_id, find_many=self._users_by_email),
             litellm_organizationmembership=SimpleNamespace(
                 create=self._create_membership, find_unique=self._membership, find_many=self._memberships
@@ -2562,6 +2565,12 @@ class _OrgMemberTables:
 
     async def _organization(self, where: dict[str, str]) -> SimpleNamespace:
         return SimpleNamespace(**where)
+
+    async def _another_user_with_email(self, query: str, email: str, user_id: str) -> tuple[dict[str, str], ...]:
+        for user in self.users:
+            if user.user_id != user_id and (user.user_email or "").lower() == email.lower():
+                return ({"user_id": user.user_id},)
+        return ()
 
     async def _user_by_id(self, where: dict[str, str]) -> LiteLLM_UserTable | None:
         user_id: Final = where["user_id"]
@@ -2576,7 +2585,11 @@ class _OrgMemberTables:
         )
         return [user for user in self.users if re.fullmatch(pattern, user.user_email or "", re.IGNORECASE)]
 
-    async def _create_membership(self, data: dict[str, str]) -> LiteLLM_OrganizationMembershipTable:
+    async def _create_membership(
+        self, data: dict[str, object], include: dict[str, bool] | None = None
+    ) -> LiteLLM_OrganizationMembershipTable:
+        if "litellm_budget_table" in data:
+            return await self._create_membership_with_budget(cast(dict[str, dict[str, dict[str, object]]], data))
         key: Final = (data["user_id"], data["organization_id"])
         if key in {(row.user_id, row.organization_id) for row in self.memberships}:
             raise UniqueViolationError({}, message="Unique constraint failed")
@@ -2584,6 +2597,28 @@ class _OrgMemberTables:
         membership: Final = LiteLLM_OrganizationMembershipTable(**data, created_at=now, updated_at=now)
         self.memberships = (*self.memberships, membership)
         return membership
+
+    async def _create_membership_with_budget(
+        self, data: dict[str, dict[str, dict[str, object]]]
+    ) -> LiteLLM_OrganizationMembershipTable:
+        """Every row or none, like the one transaction Prisma runs a nested write in"""
+        staged: Final = copy(self)
+        budget_id: Final = await staged._create_budget(data["litellm_budget_table"]["create"])
+        new_user: Final = cast(dict[str, dict[str, object]], data["user"].get("connectOrCreate", {}))
+        if new_user and await staged._user_by_id(cast(dict[str, str], new_user["where"])) is None:
+            await staged.insert_data(new_user["create"], "user")
+        user_id: Final = cast(str, (new_user.get("where") or data["user"]["connect"])["user_id"])
+        saved: Final = await staged._create_membership(
+            {
+                "user_id": user_id,
+                "organization_id": data["organization"]["connect"]["organization_id"],
+                "user_role": cast(object, data["user_role"]),
+                "budget_id": budget_id,
+            }
+        )
+        self.users, self.budgets, self.memberships = staged.users, staged.budgets, staged.memberships
+        self.budget_authors = staged.budget_authors
+        return saved.model_copy(update={"user": await self._user_by_id({"user_id": user_id})})
 
     async def _memberships(self, where: dict[str, object]) -> list[LiteLLM_OrganizationMembershipTable]:
         wanted: Final = cast(dict[str, list[str]], where["user_id"])["in"]
@@ -2597,17 +2632,27 @@ class _OrgMemberTables:
                 {"user_id": user_id, "organization_id": "org-1", "user_role": "internal_user"}
             )
 
-    async def _membership(self, where: dict[str, dict[str, str]]) -> LiteLLM_OrganizationMembershipTable | None:
-        user_id: Final = where["user_id_organization_id"]["user_id"]
-        return next((membership for membership in self.memberships if membership.user_id == user_id), None)
+    async def _membership(
+        self, where: dict[str, dict[str, str]], include: dict[str, bool] | None = None
+    ) -> LiteLLM_OrganizationMembershipTable | None:
+        key: Final = where["user_id_organization_id"]
+        for row in self.memberships:
+            if row.user_id == key["user_id"] and row.organization_id == key["organization_id"]:
+                if include and include.get("user"):
+                    return row.model_copy(update={"user": await self._user_by_id({"user_id": row.user_id})})
+                return row
+        return None
 
     async def insert_data(self, data: dict[str, object], table_name: str) -> LiteLLM_UserTable:
         user: Final = LiteLLM_UserTable.model_validate(data)
         self.users = (*self.users, user)
         return user
 
-    async def new_budget(self, *, budget_obj: BudgetNewRequest, user_api_key_dict: UserAPIKeyAuth) -> None:
-        self.budgets = (*self.budgets, (budget_obj.budget_id, budget_obj.max_budget))
+    async def _create_budget(self, data: dict[str, object]) -> str:
+        budget_id: Final = str(data.get("budget_id", f"budget-{len(self.budgets) + 1}"))
+        self.budgets = (*self.budgets, (budget_id, cast(float, data["max_budget"])))
+        self.budget_authors = (*self.budget_authors, (data["created_by"], data["updated_by"]))
+        return budget_id
 
 
 async def _add_org_members(
@@ -2619,7 +2664,6 @@ async def _add_org_members(
     from litellm.proxy.management_endpoints import organization_endpoints
 
     monkeypatch.setattr("litellm.proxy.proxy_server.prisma_client", tables)
-    monkeypatch.setattr(organization_endpoints, "new_budget", tables.new_budget)
     monkeypatch.setattr(organization_endpoints, "verify_org_access", AsyncMock())
     return await organization_endpoints.organization_member_add(
         data=OrganizationMemberAddRequest(organization_id="org-1", **request),
@@ -2783,6 +2827,80 @@ async def test_a_refused_member_leaves_no_budget_or_membership(
     assert [(row.user_id, row.user_role) for row in tables.memberships] == [("u1", "internal_user")]
 
 
+@pytest.mark.asyncio
+async def test_a_negative_member_budget_is_refused_before_the_user_is_created(monkeypatch: pytest.MonkeyPatch) -> None:
+    tables: Final = _OrgMemberTables(users=())
+
+    with pytest.raises(ProxyException) as exc_info:
+        await _add_org_members(
+            monkeypatch,
+            tables,
+            member={"role": "internal_user", "user_id": "newcomer"},
+            max_budget_in_organization=-5.0,
+        )
+
+    assert str(exc_info.value.code) == "400"
+    assert "max_budget must be a non-negative finite number. Received: -5.0" in exc_info.value.message
+    assert (tables.users, tables.budgets, tables.memberships) == ((), (), ())
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "failure", ("outage", "user", "membership outage"), ids=("the budget", "the user", "the membership")
+)
+async def test_a_new_member_who_cannot_be_saved_leaves_nothing_behind(
+    monkeypatch: pytest.MonkeyPatch, failure: str
+) -> None:
+    tables: Final = _FailingOrgMemberTables(users=(), failure=failure)
+
+    with pytest.raises(ProxyException):
+        await _add_org_members(
+            monkeypatch,
+            tables,
+            member={"role": "internal_user", "user_id": "newcomer"},
+            max_budget_in_organization=7.0,
+        )
+
+    assert (tables.users, tables.budgets, tables.memberships) == ((), (), ())
+
+
+@pytest.mark.asyncio
+async def test_a_new_user_is_saved_with_their_budget_and_membership(monkeypatch: pytest.MonkeyPatch) -> None:
+    tables: Final = _OrgMemberTables(users=())
+
+    response: Final = await _add_org_members(
+        monkeypatch,
+        tables,
+        member={"role": "internal_user", "user_email": " new@example.com "},
+        max_budget_in_organization=7.0,
+    )
+
+    [user], [(budget_id, max_budget)], [membership] = tables.users, tables.budgets, tables.memberships
+    assert (user.user_email, max_budget) == ("new@example.com", 7.0)
+    assert tables.budget_authors == (("admin", "admin"),)
+    assert (membership.user_id, membership.budget_id) == (user.user_id, budget_id)
+    assert [each.user_id for each in response.updated_users] == [user.user_id]
+    assert [each.user for each in response.updated_organization_memberships] == [None]
+
+
+@pytest.mark.asyncio
+async def test_a_user_created_by_another_request_first_still_joins_with_one_budget(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    tables: Final = _FailingOrgMemberTables(users=(), failure="taken user id")
+
+    await _add_org_members(
+        monkeypatch,
+        tables,
+        member={"role": "internal_user", "user_id": "newcomer"},
+        max_budget_in_organization=7.0,
+    )
+
+    assert [user.user_email for user in tables.users] == ["first@example.com"]
+    assert [row.budget_id for row in tables.memberships] == [budget_id for budget_id, _ in tables.budgets]
+    assert len(tables.budgets) == 1
+
+
 def _assert_already_in_organization(error: ProxyException) -> None:
     assert (error.type, error.param, error.code) == (
         ProxyErrorTypes.organization_member_already_in_organization,
@@ -2857,22 +2975,31 @@ class _FailingOrgMemberTables(_OrgMemberTables):
         self.failure = failure
         super().__init__(users)
 
-    async def _create_membership(self, data: dict[str, str]) -> LiteLLM_OrganizationMembershipTable:
+    async def _create_membership(
+        self, data: dict[str, object], include: dict[str, bool] | None = None
+    ) -> LiteLLM_OrganizationMembershipTable:
+        if self.failure == "taken user id" and "connectOrCreate" in cast(dict[str, object], data.get("user", {})):
+            self.users = (*self.users, LiteLLM_UserTable(user_id="newcomer", user_email="first@example.com"))
+            error: Final = UniqueViolationError({}, message="Unique constraint failed")
+            error.meta = {"modelName": "LiteLLM_OrganizationMembership", "target": ["user_id"]}
+            raise error
+        if "litellm_budget_table" in data:
+            return await super()._create_membership(data, include)
         if self.failure == "membership":
             raise UniqueViolationError({}, message="Unique constraint failed")
         if self.failure == "membership outage":
             raise ClientNotConnectedError()
-        return await super()._create_membership(data)
+        return await super()._create_membership(data, include)
 
     async def insert_data(self, data: dict[str, object], table_name: str) -> LiteLLM_UserTable:
         if self.failure == "user":
             raise UniqueViolationError({}, message="Unique constraint failed")
         return await super().insert_data(data, table_name)
 
-    async def new_budget(self, *, budget_obj: BudgetNewRequest, user_api_key_dict: UserAPIKeyAuth) -> None:
+    async def _create_budget(self, data: dict[str, object]) -> str:
         if self.failure == "outage":
             raise ClientNotConnectedError()
-        await super().new_budget(budget_obj=budget_obj, user_api_key_dict=user_api_key_dict)
+        return await super()._create_budget(data)
 
 
 @pytest.mark.asyncio
@@ -2888,6 +3015,161 @@ async def test_a_database_outage_is_a_503_and_not_an_existing_member(
         )
 
     assert (exc_info.value.type, exc_info.value.code) == (ProxyErrorTypes.no_db_connection, "503")
+
+
+class _InterruptedMemberAdd(_OrgMemberTables):
+    def __init__(self, *outcomes: str) -> None:
+        super().__init__(users=())
+        self.outcomes = iter(outcomes)
+        self.attempts = 0
+        self.late_commit = "late commit" in outcomes
+
+    async def _membership(
+        self, where: dict[str, dict[str, str]], include: dict[str, bool] | None = None
+    ) -> LiteLLM_OrganizationMembershipTable | None:
+        if self.late_commit and self.attempts == 1:
+            return None
+        return await super()._membership(where, include)
+
+    async def _create_membership_with_budget(
+        self, data: dict[str, dict[str, dict[str, object]]]
+    ) -> LiteLLM_OrganizationMembershipTable:
+        self.attempts += 1
+        outcome: Final = next(self.outcomes)
+        if outcome == "rollback":
+            raise ClientNotConnectedError()
+        if outcome in {"user before retry", "user during retry"}:
+            await self.insert_data({"user_id": "u1", "user_email": "other@example.org"}, "user")
+            if outcome == "user before retry":
+                raise ClientNotConnectedError()
+            error: Final = UniqueViolationError({}, message="Unique constraint failed")
+            error.meta = {"target": ["user_id"]}
+            raise error
+        if outcome == "missing response":
+            raise httpx.RemoteProtocolError("Connection closed before the response")
+        if outcome == "write error":
+            raise httpx.WriteError("Connection closed during the write")
+        if outcome == "write timeout":
+            raise httpx.WriteTimeout("Write timed out")
+        if outcome == "same email":
+            await self.insert_data({"user_id": "other", "user_email": "New@example.com"}, "user")
+            raise ClientNotConnectedError()
+        if outcome == "another member add":
+            other: Final = {**data["litellm_budget_table"]["create"], "budget_id": "other", "max_budget": 11}
+            await super()._create_membership_with_budget({**data, "litellm_budget_table": {"create": other}})
+            raise ClientNotConnectedError()
+        saved: Final = await super()._create_membership_with_budget(data)
+        if outcome in {"lost reply", "late commit"}:
+            raise httpx.RemoteProtocolError("Connection closed before the response")
+        if outcome == "timeout":
+            raise TimeoutError()
+        return saved
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "outcomes",
+    [
+        ("rollback", "success"),
+        ("write error", "success"),
+        ("write timeout", "success"),
+        ("lost reply",),
+        ("timeout",),
+        ("rollback", "lost reply"),
+        ("rollback", "timeout"),
+        ("late commit", "success"),
+    ],
+)
+async def test_an_interrupted_budgeted_add_returns_the_single_saved_member(
+    monkeypatch: pytest.MonkeyPatch, outcomes: tuple[str, ...]
+) -> None:
+    tables: Final = _InterruptedMemberAdd(*outcomes)
+    response: Final = await _add_org_members(
+        monkeypatch,
+        tables,
+        member={"role": "internal_user", "user_email": "new@example.com"},
+        max_budget_in_organization=0,
+    )
+
+    [user], [membership], [budget] = tables.users, tables.memberships, tables.budgets
+    assert tables.attempts == len(outcomes)
+    assert response.updated_users == [user]
+    assert response.updated_organization_memberships == [membership]
+    assert membership.user_id == user.user_id
+    assert budget == (membership.budget_id, 0)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("outcomes", [("another member add",), ("rollback", "another member add")])
+async def test_a_competing_add_after_disconnect_is_still_a_duplicate(
+    monkeypatch: pytest.MonkeyPatch, outcomes: tuple[str, ...]
+) -> None:
+    tables: Final = _InterruptedMemberAdd(*outcomes)
+    with pytest.raises(ProxyException) as error:
+        await _add_org_members(
+            monkeypatch, tables, member={"role": "internal_user", "user_id": "u1"}, max_budget_in_organization=7
+        )
+
+    _assert_already_in_organization(error.value)
+    assert tables.budgets == (("other", 11),)
+    assert [row.budget_id for row in tables.memberships] == ["other"]
+
+
+@pytest.mark.asyncio
+async def test_retry_does_not_create_a_second_account_when_the_email_has_been_taken(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    tables: Final = _InterruptedMemberAdd("same email", "success")
+    with pytest.raises(ProxyException) as error:
+        await _add_org_members(
+            monkeypatch,
+            tables,
+            member={"role": "internal_user", "user_email": "new@example.com"},
+            max_budget_in_organization=7,
+        )
+    assert error.value.code == "503"
+    assert [user.user_id for user in tables.users] == ["other"]
+    assert (tables.memberships, tables.budgets) == ((), ())
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("when", ["user before retry", "user during retry"])
+async def test_user_id_collision_does_not_allow_a_third_write(monkeypatch: pytest.MonkeyPatch, when: str) -> None:
+    outcomes: Final = (when, "success") if when == "user before retry" else ("rollback", when, "success")
+    tables: Final = _InterruptedMemberAdd(*outcomes)
+
+    async def send() -> OrganizationAddMemberResponse:
+        return await _add_org_members(
+            monkeypatch, tables, member={"role": "internal_user", "user_id": "u1"}, max_budget_in_organization=12
+        )
+
+    if when == "user during retry":
+        with pytest.raises(ProxyException) as error:
+            await send()
+        assert error.value.code == "503"
+        assert tables.attempts == 2
+        assert (tables.memberships, tables.budgets) == ((), ())
+
+    response: Final = await send()
+    [user], [membership], [budget] = tables.users, tables.memberships, tables.budgets
+    assert user.user_email == "other@example.org"
+    assert response.updated_users == [user]
+    assert membership.user_id == user.user_id
+    assert budget == (membership.budget_id, 12)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("failure", ["rollback", "missing response"])
+async def test_repeated_disconnects_stop_after_one_retry(monkeypatch: pytest.MonkeyPatch, failure: str) -> None:
+    tables: Final = _InterruptedMemberAdd(failure, failure, "success")
+    with pytest.raises(ProxyException) as error:
+        await _add_org_members(
+            monkeypatch, tables, member={"role": "internal_user", "user_id": "u1"}, max_budget_in_organization=7
+        )
+
+    assert error.value.code == "503"
+    assert tables.attempts == 2
+    assert (tables.users, tables.memberships, tables.budgets) == ((), (), ())
 
 
 @pytest.mark.asyncio
