@@ -1034,6 +1034,44 @@ async def enforce_user_model_budget(
         )
 
 
+_WATSONX_PICK_AFTER_ADMISSION_BUDGETS: Final = "litellm.watsonx_pass_through_pick_after_admission_budgets"
+_MODEL_MAX_BUDGET_OF_USER: Final[TypeAdapter[Mapping[str, object] | None]] = TypeAdapter(Mapping[str, object] | None)
+
+
+class _KeyAndUserModelBudgetLimiter(_UserModelBudgetLimiter, Protocol):
+    async def is_key_within_model_budget(self, user_api_key_dict: UserAPIKeyAuth, model: str) -> bool: ...
+
+
+async def _check_model_budgets_of_late_watsonx_pick(
+    request: Request,
+    valid_token: UserAPIKeyAuth,
+    user_object: LiteLLM_UserTable | None,
+    model_max_budget_limiter: _KeyAndUserModelBudgetLimiter,
+    models: Sequence[str],
+) -> None:
+    """The key's and its user's per-model budgets on the watsonx pass-through deployment chosen after
+    admission. Admission checks them on the request's model, and the JWT and custom auth paths only choose
+    the deployment afterwards, so a request they moved to a later deployment is checked again on it. Custom
+    auth checks these budgets only with `enable_post_custom_auth_checks`, and the same holds here."""
+    if request.scope.get(_WATSONX_PICK_AFTER_ADMISSION_BUDGETS) is not True:
+        return
+    if valid_token.authenticated_by_custom_auth and not getattr(litellm, "enable_post_custom_auth_checks", False):
+        return
+    if valid_token.token is not None and _token_model_budget_fields(valid_token).model_max_budget:
+        for model_name in models:
+            await model_max_budget_limiter.is_key_within_model_budget(user_api_key_dict=valid_token, model=model_name)
+    if valid_token.user_id is None:
+        return
+    await enforce_user_model_budget(
+        user_id=valid_token.user_id,
+        user_model_max_budget=valid_token.user_model_max_budget
+        or _MODEL_MAX_BUDGET_OF_USER.validate_python(attribute_or_none(user_object, "model_max_budget")),
+        team_id=valid_token.team_id,
+        model_max_budget_limiter=model_max_budget_limiter,
+        models=models,
+    )
+
+
 async def _check_team_model_budget(
     valid_token: UserAPIKeyAuth,
     model_max_budget_limiter: _TeamModelBudgetLimiter,
@@ -3585,6 +3623,9 @@ async def run_centralized_common_checks(
                 model_max_budget_limiter=model_max_budget_limiter,
                 models=models,
             )
+            await _check_model_budgets_of_late_watsonx_pick(
+                request, user_api_key_auth_obj, user_object, model_max_budget_limiter, models
+            )
             typed_project_object: Final[LiteLLM_ProjectTableCachedObj | None] = (
                 project_object if isinstance(project_object, LiteLLM_ProjectTableCachedObj) else None
             )
@@ -3960,9 +4001,10 @@ async def _authorize_authenticated_request_checks(
         has_customer: Final = customer_identity is not None and not RustAuth.is_public_route(
             route, core.proxy_settings()
         )
-        await settle_watsonx_pass_through_pick(
+        moved_pick: Final = await settle_watsonx_pass_through_pick(
             user_api_key_auth_obj, request_data, route, request, llm_router, prisma_client, user_api_key_cache
         )
+        request.scope[_WATSONX_PICK_AFTER_ADMISSION_BUDGETS] = moved_pick  # rebind-ok: request state
         if has_customer or RouteChecks.runs_inference_checks(route):
             key_metadata: Final = _KEY_METADATA_ADAPTER.validate_python(
                 getattr(user_api_key_auth_obj, "metadata", None) or {}
@@ -4607,18 +4649,18 @@ async def settle_watsonx_pass_through_pick(
     llm_router: litellm.Router | None,
     prisma_client: PrismaClient | None,
     user_api_key_cache: UserApiKeyCache,
-) -> None:
+) -> bool:
     """When several flagged watsonx deployments match a `/watsonx` request equally, choose the first of them
     the key and its team are both allowed and keep it on the request. It runs before every model check, so
     the customer, key, team and budget checks and the handler all use that one deployment. When none is
-    allowed the first stays chosen and the checks refuse it.
+    allowed the first stays chosen and the checks refuse it. Returns whether this call moved the choice.
     """
     others: Final = watsonx_pass_through_other_equal_model_groups(request_data, route, request, llm_router)
     if not others:
-        return
+        return False
     first: Final = get_model_from_request_context(request_data, route, request, llm_router, team_id=valid_token.team_id)
     if not isinstance(first, str):
-        return
+        return False
     team_object: Final = await _watsonx_pick_team_object(valid_token, prisma_client, user_api_key_cache)
     granted_token: Final = valid_token.model_copy()
     granted_token.apply_access_group_rule_grants(await access_group_ids_for_identity(valid_token))
@@ -4626,7 +4668,8 @@ async def settle_watsonx_pass_through_pick(
         if await team_and_key_allow_model(group, team_object, granted_token, llm_router, request):
             if group != first:
                 request.scope[WATSONX_PASS_THROUGH_KEY_ALLOWED_MODEL_GROUP] = group  # rebind-ok: request state
-            return
+            return group != first
+    return False
 
 
 async def enforce_key_and_fallback_model_access(

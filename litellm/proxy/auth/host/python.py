@@ -98,6 +98,7 @@ from litellm.proxy.auth.user_api_key_auth import (
     identity_cache_keys,
     normalize_model_for_auth,
     prefetch_referenced_auth_objects,
+    settle_watsonx_pass_through_pick,
     update_key_budget_with_temp_budget_increase,
 )
 from litellm.proxy.common_utils.user_api_key_cache import (
@@ -457,16 +458,31 @@ class PythonAuthHost:
                 proxy_logging_obj=self.proxy_logging_obj,
             )
 
+    async def _key_budgets(self, key: UserAPIKeyAuth) -> BudgetChecks:
+        """The budget checks for a key, on the watsonx pass-through deployment the key will be served by. The
+        budget checks read the request's model, so the deployment is chosen before the first of them runs."""
+        http: Final = self.call()
+        await settle_watsonx_pass_through_pick(
+            key,
+            http.request_data,
+            self.route,
+            http.request,
+            self.llm_router,
+            self.prisma_client,
+            self.user_api_key_cache,
+        )
+        return self._budgets()
+
     async def key_skips_budget_checks(self, token: UserAPIKeyAuth) -> bool:
-        return await self._budgets().key_skips_budget_checks(token)
+        return await (await self._key_budgets(token)).key_skips_budget_checks(token)
 
     async def team_member_budget(self, key: UserAPIKeyAuth, owner: LiteLLM_UserTable | None) -> None:
-        await self._budgets().team_member_budget(key, owner)
+        await (await self._key_budgets(key)).team_member_budget(key, owner)
 
     async def key_budgets(
         self, key: UserAPIKeyAuth, owner: LiteLLM_UserTable | None, runs_inference_checks: bool
     ) -> None:
-        await self._budgets().key_budgets(key, owner, runs_inference_checks)
+        await (await self._key_budgets(key)).key_budgets(key, owner, runs_inference_checks)
 
     async def key_team(self, team_id: str) -> LiteLLM_TeamTableCachedObj | None:
         try:
