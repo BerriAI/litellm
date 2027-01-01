@@ -17029,9 +17029,6 @@
     "tagFilteringEnabled": "Tag Filtering: Enabled",
     "fallbacks": "Fallbacks:"
   },
-  "labeledField": {
-    "copy": "Copy {{label}}"
-  },
   "guardrailSelector": {
     "premiumOnly": "Setting guardrails is a premium feature.",
     "placeholder": "Select guardrails"
