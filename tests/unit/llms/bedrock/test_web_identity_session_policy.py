@@ -43,6 +43,7 @@ import pytest
 from botocore.session import get_session
 from pydantic import TypeAdapter
 
+from litellm.a2a_protocol.providers.claude_managed_agents.client import managed_agent_signer
 from litellm.caching.in_memory_cache import InMemoryCache
 from litellm.integrations.sqs import SQSLogger
 from litellm.llms.aws_polly.text_to_speech.transformation import AWSPollyTextToSpeechConfig
@@ -523,6 +524,17 @@ _CALLER_ROUTE_ACTIONS: Final[MappingProxyType[str, _CallerAndActions]] = Mapping
             ),
         ),
         "bedrock realtime": (BedrockRealtime, ("bedrock:InvokeModel", "bedrock:ApplyGuardrail")),
+        "bedrock claude managed agents": (
+            managed_agent_signer,
+            (
+                "bedrock:CreateAnthropicSession",
+                "bedrock:GetAnthropicSession",
+                "bedrock:SendAnthropicSessionEvents",
+                "bedrock:GetAnthropicSessionEvents",
+                "bedrock:GetAnthropicSessionEventsWithResponseStream",
+                "kms:Decrypt",
+            ),
+        ),
         "bedrock agent runtime passthrough": (
             BedrockAgentRuntimeAWS,
             (
@@ -644,6 +656,7 @@ _KMS_VIA_SERVICE_BY_ROUTE: Final = MappingProxyType(
     {
         "bedrock files": "s3.*",
         "bedrock file download": "s3.*",
+        "bedrock claude managed agents": "bedrock.*",
         "bedrock embeddings": "s3.*",
         "s3 logging": "s3.*",
         "sqs logging": "sqs.*",
@@ -853,6 +866,11 @@ class TestEachCallerGetsItsOwnCeiling:
     def test_file_download_ceiling_cannot_write_list_or_delete(self):
         (policy,) = _policies_sent_to_sts((BedrockFilesHandler(),), session_name="file-download-only")
         assert _granted_actions(policy) == frozenset({"s3:GetObject", "kms:Decrypt"})
+
+    def test_claude_managed_agents_ceiling_grants_only_the_actions_its_sessions_call(self):
+        _signer, actions = _CALLER_ROUTE_ACTIONS["bedrock claude managed agents"]
+        (policy,) = _policies_sent_to_sts((managed_agent_signer(),), session_name="managed-agents-only")
+        assert _granted_actions(policy) == frozenset(actions)
 
     @pytest.mark.parametrize(("route", "via_service"), sorted(_KMS_VIA_SERVICE_BY_ROUTE.items()))
     def test_kms_is_only_granted_through_the_routes_storage_service(self, route: str, via_service: str):

@@ -44,6 +44,11 @@ class A2AProviderConfigManager:
 
             return PydanticAIProviderConfig()
 
+        if custom_llm_provider == "bedrock_claude_managed_agents":
+            from litellm.a2a_protocol.providers.claude_managed_agents.config import ClaudeManagedAgentConfig
+
+            return ClaudeManagedAgentConfig()
+
         if is_bedrock_agentcore(custom_llm_provider, model):
             from litellm.a2a_protocol.providers.bedrock_agentcore.config import (
                 BedrockAgentCoreA2AConfig,

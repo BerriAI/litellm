@@ -92,6 +92,67 @@
     }
   },
   {
+    "agent_type": "bedrock_claude_managed_agents",
+    "agent_type_display_name": "Bedrock Claude Managed Agents",
+    "description": "Connect to an existing Claude Managed Agent on Amazon Bedrock",
+    "logo_url": "/ui/assets/logos/bedrock.svg",
+    "credential_fields": [
+      {
+        "key": "agent_id",
+        "label": "Claude agent ID",
+        "placeholder": "agent_...",
+        "tooltip": "The ID of the existing managed agent in Amazon Bedrock.",
+        "required": true,
+        "field_type": "text",
+        "default_value": null,
+        "include_in_litellm_params": true
+      },
+      {
+        "key": "environment_id",
+        "label": "Environment ID",
+        "placeholder": "arn:aws:bedrock-agentcore:us-east-1:123456789012:runtime/...",
+        "tooltip": "Enter an AgentCore runtime ARN, its endpoint ARN or the project’s self-hosted ID.",
+        "required": true,
+        "field_type": "text",
+        "default_value": null,
+        "include_in_litellm_params": true
+      },
+      {
+        "key": "aws_region_name",
+        "label": "AWS region",
+        "placeholder": "us-east-1",
+        "tooltip": "The AWS region where the agent runs.",
+        "required": true,
+        "field_type": "text",
+        "default_value": null,
+        "include_in_litellm_params": true
+      },
+      {
+        "key": "litellm_credential_name",
+        "label": "LiteLLM credential name",
+        "placeholder": "research-bedrock",
+        "tooltip": "Name of an AWS credential configured on the gateway.",
+        "required": true,
+        "field_type": "text",
+        "default_value": null,
+        "include_in_litellm_params": true
+      },
+      {
+        "key": "aws_project_id",
+        "label": "Bedrock project",
+        "placeholder": "default",
+        "tooltip": "Project ID or ARN. Leave blank to use the default project.",
+        "required": false,
+        "field_type": "text",
+        "default_value": null,
+        "include_in_litellm_params": true
+      }
+    ],
+    "litellm_params_template": {
+      "custom_llm_provider": "bedrock_claude_managed_agents"
+    }
+  },
+  {
     "agent_type": "bedrock_agentcore",
     "agent_type_display_name": "Bedrock AgentCore",
     "description": "Connect to Amazon Bedrock AgentCore hosted agent runtimes",

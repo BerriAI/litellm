@@ -23,7 +23,7 @@ _ServiceLinkedRoleEquals: Final = TypedDict(
     "_ServiceLinkedRoleEquals", {"iam:AWSServiceName": ReadOnly[Literal["observability.aoss.amazonaws.com"]]}
 )
 
-_KmsViaService: TypeAlias = Literal["s3.*", "sqs.*", "secretsmanager.*"]
+_KmsViaService: TypeAlias = Literal["s3.*", "sqs.*", "secretsmanager.*", "bedrock.*"]
 
 _ViaServiceLike: Final = TypedDict("_ViaServiceLike", {"kms:ViaService": ReadOnly[_KmsViaService]})
 
@@ -136,6 +136,20 @@ BEDROCK_SESSION_POLICY: Final = _policy(
         ),
     ),
     _allow("BedrockMantleLiteLLM", ("bedrock-mantle:CreateInference", "bedrock-mantle:CountTokens")),
+)
+
+BEDROCK_CLAUDE_MANAGED_AGENTS_SESSION_POLICY: Final = _policy(
+    _allow(
+        "BedrockClaudeManagedAgentsLiteLLM",
+        (
+            "bedrock:CreateAnthropicSession",
+            "bedrock:GetAnthropicSession",
+            "bedrock:SendAnthropicSessionEvents",
+            "bedrock:GetAnthropicSessionEvents",
+            "bedrock:GetAnthropicSessionEventsWithResponseStream",
+        ),
+    ),
+    _encryption_through("bedrock.*", ("kms:Decrypt",)),
 )
 
 BEDROCK_REALTIME_SESSION_POLICY: Final = _policy(
