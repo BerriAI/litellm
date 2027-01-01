@@ -180,6 +180,7 @@ from ..common_utils import (
     bedrock_cache_point_ttl_supported,
     bedrock_capability_model,
     bedrock_converse_supports_parallel_tool_use_config,
+    bedrock_converse_supports_seed,
     bedrock_converse_takes_reasoning_effort_block,
     bedrock_model_accepts_cache_points,
     bedrock_model_accepts_tool_cache_points,
@@ -1487,6 +1488,9 @@ class AmazonConverseConfig(BaseConfig):
             "parallel_tool_calls",
         ]
 
+        if bedrock_converse_supports_seed(model):
+            supported_params.append("seed")
+
         if "arn" in model or bedrock_model_is_unknown(model):
             supported_params.append("tools")
             supported_params.append("tool_choice")
@@ -1542,9 +1546,6 @@ class AmazonConverseConfig(BaseConfig):
             supported_params.append("reasoning_effort")
             supported_params.append("output_config")
 
-        if base_model.startswith("moonshot"):
-            # Bedrock takes Moonshot's ``seed`` in ``additionalModelRequestFields``, as the Invoke route sends it.
-            supported_params.append("seed")
         if bedrock_converse_takes_reasoning_effort_block(model):
             supported_params.extend(("thinking", "output_config"))
         if base_model.startswith("anthropic"):
@@ -2063,7 +2064,7 @@ class AmazonConverseConfig(BaseConfig):
                     )
                     optional_params["tool_choice"] = ToolChoiceValuesBlock(auto={})
 
-        if "seed" in request_params and base_model.startswith("moonshot"):
+        if "seed" in request_params and bedrock_converse_supports_seed(model):
             return {**optional_params, "seed": request_params["seed"]}
         return optional_params
 
