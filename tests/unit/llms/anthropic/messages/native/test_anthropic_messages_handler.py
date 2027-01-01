@@ -138,6 +138,39 @@ async def test_openai_messages_on_the_chat_route_drops_background_under_drop_par
     assert {"background", "background_options"}.isdisjoint(json.loads(chat.calls.last.request.content))
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("chat_route", ["stop-sequences", "chat-completions-url-flag"])
+async def test_a_deployment_extra_body_model_still_answers_after_its_background_is_dropped(
+    monkeypatch: pytest.MonkeyPatch, chat_route: str
+) -> None:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    monkeypatch.setattr(
+        litellm, "use_chat_completions_url_for_anthropic_messages", chat_route == "chat-completions-url-flag"
+    )
+    route_fields: Final = {"stop_sequences": ["STOPPROBE"]} if chat_route == "stop-sequences" else {}
+    router: Final = Router(
+        model_list=[
+            {
+                "model_name": "served",
+                "litellm_params": {
+                    "model": "openai/gpt-4o-mini",
+                    "api_key": "test-api-key",
+                    "extra_body": {"model": "gpt-4o-mini", "background": True},
+                    "additional_drop_params": ["background"],
+                },
+            }
+        ]
+    )
+    with respx.mock as upstream:
+        chat: Final = upstream.post("https://api.openai.com/v1/chat/completions").respond(200, json=CHAT_COMPLETION)
+        result: Final = await router.aanthropic_messages(
+            model="served", max_tokens=80, messages=[{"role": "user", "content": "hi"}], **route_fields
+        )
+
+    assert result["content"] == [{"type": "text", "text": "done"}]
+    assert "background" not in json.loads(chat.calls.last.request.content)
+
+
 WEATHER_TOOL: Final = {
     "name": "get_weather",
     "description": "weather",

@@ -22,7 +22,7 @@ from litellm.litellm_core_utils.core_helpers import (
     without,
 )
 from litellm.litellm_core_utils.streaming_handler import CustomStreamWrapper
-from litellm.types.utils import ModelResponse
+from litellm.types.utils import ModelResponse, with_deployment_extra_body
 from litellm.utils import get_optional_params
 
 from ..llms.vllm.completion import handler as vllm_handler
@@ -156,7 +156,7 @@ def batch_completion(
 
 def _deployments_named(entries: Sequence[KeywordArguments], model: str) -> tuple[Mapping[str, object], ...]:
     return tuple(
-        MappingProxyType({**unpackable_mapping(entry["litellm_params"])})
+        MappingProxyType(with_deployment_extra_body({**unpackable_mapping(entry["litellm_params"])}))
         for entry in entries
         if entry["model_name"] == model
     )

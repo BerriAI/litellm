@@ -1134,7 +1134,7 @@ def _proxy_router_with_two_model_groups() -> litellm.Router:
                             "model_name": "gpt-3.5-turbo",
                             "litellm_params": {
                                 "model": "openai/gpt-3.5-turbo",
-                                "api_key": "sk-user-config",
+                                "api_key": "<API_KEY>",
                                 "api_base": "https://user-config.example/v1",
                             },
                         }
@@ -1294,7 +1294,7 @@ async def test_route_request_user_config_router_settings_beat_key_settings(
                     "model_name": "gpt-3.5-turbo",
                     "litellm_params": {
                         "model": "openai/gpt-3.5-turbo",
-                        "api_key": "sk-user-config",
+                        "api_key": "<API_KEY>",
                         "api_base": user_config_base,
                     },
                 }
@@ -1313,6 +1313,287 @@ async def test_route_request_user_config_router_settings_beat_key_settings(
             await (await route_request(data, _proxy_router_with_two_model_groups(), None, "acompletion"))
 
     assert upstream.call_count == expected_upstream_calls
+
+
+_USER_CONFIG_BASE: Final = "https://user-config.example/v1"
+_PINEAPPLE_BODY: Final = {"messages": [{"role": "user", "content": "Say pineapple"}]}
+
+
+def _user_config_deployment(**litellm_params: object) -> dict[str, object]:
+    return {
+        "model_name": "gpt-3.5-turbo",
+        "litellm_params": {
+            "model": "openai/gpt-3.5-turbo",
+            "api_key": "<API_KEY>",
+            "api_base": _USER_CONFIG_BASE,
+            **litellm_params,
+        },
+    }
+
+
+_CUSTOM_API_DEPLOYMENT: Final = {
+    "model_name": "custom-api",
+    "litellm_params": {"model": "custom/echo-model", "api_base": f"{_USER_CONFIG_BASE}/custom"},
+}
+
+
+@pytest.mark.parametrize(
+    "user_config, refused_field",
+    [
+        pytest.param(
+            {"model_list": [_user_config_deployment(extra_body=_PINEAPPLE_BODY)]}, "messages", id="deployment"
+        ),
+        pytest.param(
+            {"model_list": [_user_config_deployment()], "default_litellm_params": {"extra_body": _PINEAPPLE_BODY}},
+            "messages",
+            id="default-litellm-params",
+        ),
+        pytest.param(
+            {
+                "model_list": [_user_config_deployment()],
+                "fallbacks": [{"gpt-3.5-turbo": [{"model": "gpt-3.5-turbo", "extra_body": _PINEAPPLE_BODY}]}],
+            },
+            "messages",
+            id="fallback-target",
+        ),
+        pytest.param(
+            {
+                "model_list": [_user_config_deployment(), _CUSTOM_API_DEPLOYMENT],
+                "fallbacks": [
+                    {"gpt-3.5-turbo": [{"model": "custom-api", "extra_body": {"params": {"prompt": ["pineapple"]}}}]}
+                ],
+            },
+            "params",
+            id="fallback-target-naming-a-custom-api-group",
+        ),
+        pytest.param(
+            {
+                "model_list": [_user_config_deployment(), {**_user_config_deployment(), "model_name": "messages"}],
+                "fallbacks": [{"messages": [{"model": "gpt-3.5-turbo", "extra_body": _PINEAPPLE_BODY}]}],
+            },
+            "messages",
+            id="fallback-target-under-a-group-named-like-a-request-field",
+        ),
+    ],
+)
+@pytest.mark.asyncio
+async def test_route_request_refuses_user_config_extra_body_messages(
+    monkeypatch: pytest.MonkeyPatch, user_config: dict[str, object], refused_field: str
+) -> None:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    data: Final = {"model": "gpt-3.5-turbo", "messages": list(_HELLO_MESSAGES), "user_config": user_config}
+
+    with respx.mock(assert_all_called=False) as respx_mock:
+        upstream: Final = respx_mock.post(f"{_USER_CONFIG_BASE}/chat/completions").mock(
+            return_value=_chat_completion_response("gpt-3.5-turbo")
+        )
+        with pytest.raises(litellm.UnsupportedParamsError) as refused:
+            await (await route_request(data, _proxy_router_with_two_model_groups(), None, "acompletion"))
+
+    assert refused.value.status_code == 400
+    assert f"extra_body can't set {refused_field}" in refused.value.message
+    assert upstream.call_count == 0
+
+
+@pytest.mark.parametrize(
+    "deployment_drops, default_drops, request_drops",
+    [
+        pytest.param(None, ["extra_body.messages"], None, id="default-list"),
+        pytest.param(None, ["extra_body"], None, id="default-list-dropping-all-of-extra-body"),
+        pytest.param(["stream_options"], ["extra_body.messages"], None, id="default-list-beside-a-deployment-list"),
+        pytest.param(["extra_body.messages"], None, ["extra_body.n"], id="deployment-list-beside-a-request-list"),
+    ],
+)
+@pytest.mark.asyncio
+async def test_route_request_sends_the_requests_messages_when_a_drop_list_names_user_config_extra_body_messages(
+    monkeypatch: pytest.MonkeyPatch,
+    deployment_drops: list[str] | None,
+    default_drops: list[str] | None,
+    request_drops: list[str] | None,
+) -> None:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    deployment_params: Final = {} if deployment_drops is None else {"additional_drop_params": deployment_drops}
+    defaults: Final = {} if default_drops is None else {"default_litellm_params": {"additional_drop_params": default_drops}}
+    data: Final = {
+        "model": "gpt-3.5-turbo",
+        "messages": list(_HELLO_MESSAGES),
+        **({} if request_drops is None else {"additional_drop_params": request_drops}),
+        "user_config": {
+            "model_list": [_user_config_deployment(extra_body=_PINEAPPLE_BODY, **deployment_params)],
+            **defaults,
+        },
+    }
+
+    with respx.mock(assert_all_called=False) as respx_mock:
+        upstream: Final = respx_mock.post(f"{_USER_CONFIG_BASE}/chat/completions").mock(
+            return_value=_chat_completion_response("gpt-3.5-turbo")
+        )
+        await (await route_request(data, _proxy_router_with_two_model_groups(), None, "acompletion"))
+
+    assert json.loads(upstream.calls.last.request.content)["messages"] == list(_HELLO_MESSAGES)
+
+
+@pytest.mark.asyncio
+async def test_route_request_leaves_an_extra_body_inside_a_user_config_tool_schema_alone(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    example: Final = {"extra_body": {"model": "example"}}
+    tool: Final = {
+        "type": "function",
+        "function": {"name": "configure", "parameters": {"type": "object", "examples": [example]}},
+    }
+    data: Final = {
+        "model": "gpt-3.5-turbo",
+        "messages": list(_HELLO_MESSAGES),
+        "tools": [tool],
+        "user_config": {"model_list": [_user_config_deployment(tools=[tool])]},
+    }
+
+    with respx.mock(assert_all_called=False) as respx_mock:
+        upstream: Final = respx_mock.post(f"{_USER_CONFIG_BASE}/chat/completions").mock(
+            return_value=_chat_completion_response("gpt-3.5-turbo")
+        )
+        await (await route_request(data, _proxy_router_with_two_model_groups(), None, "acompletion"))
+
+    assert json.loads(upstream.calls.last.request.content)["tools"][0]["function"]["parameters"]["examples"] == [
+        example
+    ]
+
+
+@pytest.mark.asyncio
+async def test_route_request_forwards_user_config_default_extra_body_params_to_a_non_custom_api(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    data: Final = {
+        "model": "gpt-3.5-turbo",
+        "messages": list(_HELLO_MESSAGES),
+        "user_config": {
+            "model_list": [_user_config_deployment()],
+            "default_litellm_params": {"extra_body": {"params": {"tenant": "qa"}}},
+        },
+    }
+
+    with respx.mock(assert_all_called=False) as respx_mock:
+        upstream: Final = respx_mock.post(f"{_USER_CONFIG_BASE}/chat/completions").mock(
+            return_value=_chat_completion_response("gpt-3.5-turbo")
+        )
+        await (await route_request(data, _proxy_router_with_two_model_groups(), None, "acompletion"))
+
+    assert json.loads(upstream.calls.last.request.content)["params"] == {"tenant": "qa"}
+
+
+@pytest.mark.asyncio
+async def test_route_request_leaves_user_config_extra_body_model_alone_on_embeddings(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    data: Final = {
+        "model": "embedder",
+        "input": "hello",
+        "user_config": {
+            "model_list": [
+                {
+                    "model_name": "embedder",
+                    "litellm_params": {
+                        "model": "openai/text-embedding-3-small",
+                        "api_key": "<API_KEY>",
+                        "api_base": _USER_CONFIG_BASE,
+                        "extra_body": {"model": "text-embedding-3-large"},
+                    },
+                }
+            ]
+        },
+    }
+
+    with respx.mock(assert_all_called=False) as respx_mock:
+        upstream: Final = respx_mock.post(f"{_USER_CONFIG_BASE}/embeddings").mock(
+            return_value=httpx.Response(
+                200,
+                json={
+                    "object": "list",
+                    "data": [{"object": "embedding", "index": 0, "embedding": [0.1, 0.2]}],
+                    "model": "text-embedding-3-small",
+                    "usage": {"prompt_tokens": 1, "total_tokens": 1},
+                },
+            )
+        )
+        await (await route_request(data, _proxy_router_with_two_model_groups(), None, "aembedding"))
+
+    assert upstream.call_count == 1
+
+
+@pytest.mark.asyncio
+async def test_route_request_leaves_user_config_extra_body_alone_on_generate_content(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    data: Final = {
+        "model": "gpt-3.5-turbo",
+        "contents": [{"role": "user", "parts": [{"text": "hello"}]}],
+        "user_config": {"model_list": [_user_config_deployment(extra_body=_PINEAPPLE_BODY)]},
+    }
+
+    with respx.mock(assert_all_called=False) as respx_mock:
+        upstream: Final = respx_mock.post(f"{_USER_CONFIG_BASE}/chat/completions").mock(
+            return_value=_chat_completion_response("gpt-3.5-turbo")
+        )
+        await (await route_request(data, _proxy_router_with_two_model_groups(), None, "agenerate_content"))
+
+    assert upstream.call_count == 1
+
+
+@pytest.mark.parametrize("where", ["request", "default-litellm-params", "deployment"])
+@pytest.mark.asyncio
+async def test_route_request_drops_user_config_extra_body_messages_under_best_effort(
+    monkeypatch: pytest.MonkeyPatch, where: str
+) -> None:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    deployment_params: Final = {"best_effort": True} if where == "deployment" else {}
+    defaults: Final = {"default_litellm_params": {"best_effort": True}} if where == "default-litellm-params" else {}
+    data: Final = {
+        "model": "gpt-3.5-turbo",
+        "messages": list(_HELLO_MESSAGES),
+        **({"best_effort": True} if where == "request" else {}),
+        "user_config": {
+            "model_list": [_user_config_deployment(extra_body=_PINEAPPLE_BODY, **deployment_params)],
+            **defaults,
+        },
+    }
+
+    with respx.mock(assert_all_called=False) as respx_mock:
+        upstream: Final = respx_mock.post(f"{_USER_CONFIG_BASE}/chat/completions").mock(
+            return_value=_chat_completion_response("gpt-3.5-turbo")
+        )
+        await (await route_request(data, _proxy_router_with_two_model_groups(), None, "acompletion"))
+
+    assert json.loads(upstream.calls.last.request.content)["messages"] == list(_HELLO_MESSAGES)
+
+
+@pytest.mark.asyncio
+async def test_route_request_drops_user_config_extra_body_messages_under_drop_params(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    data: Final = {
+        "model": "gpt-3.5-turbo",
+        "messages": list(_HELLO_MESSAGES),
+        "drop_params": True,
+        "user_config": {
+            "model_list": [_user_config_deployment(extra_body={**_PINEAPPLE_BODY, "service_tier": "flex"})]
+        },
+    }
+
+    with respx.mock(assert_all_called=False) as respx_mock:
+        upstream: Final = respx_mock.post(f"{_USER_CONFIG_BASE}/chat/completions").mock(
+            return_value=_chat_completion_response("gpt-3.5-turbo")
+        )
+        await (await route_request(data, _proxy_router_with_two_model_groups(), None, "acompletion"))
+
+    sent: Final = json.loads(upstream.calls.last.request.content)
+    assert sent["messages"] == list(_HELLO_MESSAGES)
+    assert sent["service_tier"] == "flex"
 
 
 @pytest.mark.parametrize(
