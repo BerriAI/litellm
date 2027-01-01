@@ -98,6 +98,20 @@ def test_settings_drain_a_detached_stream_only_on_an_async_call(asynchronous: bo
     )
 
 
+@pytest.mark.parametrize(
+    ("kwargs", "expected"),
+    [
+        pytest.param({"fit_thinking_budget_to_max_tokens": True}, True, id="on"),
+        pytest.param({"fit_thinking_budget_to_max_tokens": "true"}, True, id="flag-text"),
+        pytest.param({"fit_thinking_budget_to_max_tokens": False}, False, id="off"),
+        pytest.param({"fit_thinking_budget_to_max_tokens": "nonsense"}, False, id="not-a-flag"),
+        pytest.param({}, False, id="unset"),
+    ],
+)
+def test_settings_carry_the_deployment_thinking_budget_fit(kwargs: Mapping[str, object], expected: bool) -> None:
+    assert messages_host.settings(kwargs)["fit_thinking_budget_to_max_tokens"] is expected
+
+
 @pytest.mark.parametrize("asynchronous", [True, False])
 def test_settings_retry_a_failed_connect_only_on_an_async_call(asynchronous: bool) -> None:
     assert messages_host.settings({}, asynchronous=asynchronous)["connect_retry"] is asynchronous
@@ -111,7 +125,13 @@ def test_settings_project_caller_configuration_without_resolving_a_model(monkeyp
     monkeypatch.setattr(litellm, "disable_aiohttp_transport", False)
     monkeypatch.delenv("DISABLE_AIOHTTP_TRANSPORT", raising=False)
 
-    projected: Final = messages_host.settings({"drop_params": "true", "additional_drop_params": ["metadata.user_id"]})
+    projected: Final = messages_host.settings(
+        {
+            "drop_params": "true",
+            "additional_drop_params": ["metadata.user_id"],
+            "fit_thinking_budget_to_max_tokens": True,
+        }
+    )
 
     assert projected == {
         "drop_params": True,
@@ -119,6 +139,7 @@ def test_settings_project_caller_configuration_without_resolving_a_model(monkeyp
         "additional_drop_params": ("metadata.user_id",),
         "request_timeout": 1800.0,
         "drops_unsupported_params": True,
+        "fit_thinking_budget_to_max_tokens": True,
         "model": None,
         "mock_response": None,
         "stream_cost_model": None,

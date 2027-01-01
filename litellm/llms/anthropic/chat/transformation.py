@@ -6,7 +6,18 @@ from dataclasses import dataclass
 from functools import partial
 from itertools import accumulate, chain
 from types import MappingProxyType
-from typing import TYPE_CHECKING, Annotated, Any, ClassVar, Final, NoReturn, Protocol, cast, runtime_checkable
+from typing import (
+    TYPE_CHECKING,
+    Annotated,
+    Any,
+    ClassVar,
+    Final,
+    NoReturn,
+    Protocol,
+    TypeAlias,
+    cast,
+    runtime_checkable,
+)
 
 import httpx
 from openai.types.responses.response_function_web_search import ResponseFunctionWebSearch
@@ -41,6 +52,7 @@ from litellm.litellm_core_utils.core_helpers import (
     drops_unsupported_params,
     iter_items,
     json_contains,
+    lax_bool,
     map_finish_reason,
     require_attributes,
     require_get,
@@ -102,6 +114,7 @@ from litellm.types.llms.anthropic import (
     ANTHROPIC_TOOL_SEARCH_TOOL_TYPES,
     CONTAINER_UPLOAD_CODE_EXECUTION_TYPE,
     FIRST_PARTY_ANTHROPIC_API_PROVIDERS,
+    FIT_THINKING_BUDGET_TO_MAX_TOKENS,
     AllAnthropicPassThroughMessageValues,
     AllAnthropicToolsValues,
     AnthropicCodeExecutionTool,
@@ -954,6 +967,59 @@ DROP_UNSUPPORTED_EFFORT_WARNING: Final = "Dropping `output_config.effort` for mo
 DROP_UNSUPPORTED_ADAPTIVE_THINKING_WARNING: Final = (
     "Dropping adaptive `thinking` for model=%s: max_tokens is too small to fit the minimum thinking budget."
 )
+
+FIT_CLIENT_THINKING_BUDGET_MESSAGE: Final = (
+    "Fitting thinking.budget_tokens from %s to %s for model=%s (fit_thinking_budget_to_max_tokens=True): "
+    "the upstream requires %s <= budget_tokens < max_tokens=%s."
+)
+
+DROP_UNFITTING_CLIENT_THINKING_MESSAGE: Final = (
+    "Dropping `thinking` for model=%s (fit_thinking_budget_to_max_tokens=True): max_tokens=%s leaves no room for "
+    "the minimum thinking budget of %s."
+)
+
+
+@dataclass(frozen=True, slots=True)
+class ClientThinkingKept:
+    def log(self) -> None:
+        return None
+
+
+@dataclass(frozen=True, slots=True)
+class ClientThinkingFitted:
+    thinking: Mapping[str, object]
+    requested_budget: int
+    model: str
+    max_tokens: int
+
+    def log(self) -> None:
+        litellm.verbose_logger.info(
+            FIT_CLIENT_THINKING_BUDGET_MESSAGE,
+            self.requested_budget,
+            self.thinking.get("budget_tokens"),
+            self.model,
+            ANTHROPIC_MIN_THINKING_BUDGET_TOKENS,
+            self.max_tokens,
+        )
+
+
+@dataclass(frozen=True, slots=True)
+class ClientThinkingDropped:
+    model: str
+    max_tokens: int
+
+    def log(self) -> None:
+        litellm.verbose_logger.info(
+            DROP_UNFITTING_CLIENT_THINKING_MESSAGE, self.model, self.max_tokens, ANTHROPIC_MIN_THINKING_BUDGET_TOKENS
+        )
+
+
+ClientThinkingFit: TypeAlias = ClientThinkingKept | ClientThinkingFitted | ClientThinkingDropped
+
+
+def _token_count(value: object) -> int | None:
+    return value if type(value) is int and value >= 0 else None
+
 
 DROP_UNSUPPORTED_SPEED_WARNING: Final = (
     "Dropping unsupported `speed` for model=%s (drop_params=True). Fast mode is only supported on select Opus models."
@@ -2310,12 +2376,12 @@ class AnthropicConfig(AnthropicModelInfo, BaseConfig):
 
     @staticmethod
     def cap_thinking_budget_to_max_tokens(
-        thinking: AnthropicThinkingParam, max_tokens: int | None
-    ) -> AnthropicThinkingParam | None:
+        thinking: Mapping[str, object], max_tokens: int | None
+    ) -> Mapping[str, object] | None:
         """Cap a legacy ``thinking.budget_tokens`` below ``max_tokens`` (Anthropic
         requires ``max_tokens > budget_tokens``). Returns the (possibly capped)
-        thinking dict, or ``None`` when ``max_tokens`` is too small to fit even the
-        minimum thinking budget and thinking should be dropped."""
+        thinking dict with its other keys kept, or ``None`` when ``max_tokens`` is too
+        small to fit even the minimum thinking budget and thinking should be dropped."""
         budget: Final = thinking.get("budget_tokens")
         if max_tokens is None or not isinstance(budget, int):
             return thinking
@@ -2323,7 +2389,45 @@ class AnthropicConfig(AnthropicModelInfo, BaseConfig):
             return None
         if budget < max_tokens:
             return thinking
-        return AnthropicThinkingParam(type=thinking.get("type", "enabled"), budget_tokens=max_tokens - 1)
+        return {**thinking, "budget_tokens": max_tokens - 1}
+
+    @staticmethod
+    def fit_client_thinking_to_max_tokens(thinking: object, max_tokens: object, model: str) -> ClientThinkingFit:
+        requested: Final = as_str_mapping(thinking)
+        if requested is None or requested.get("type") != "enabled":
+            return ClientThinkingKept()
+        budget: Final = _token_count(requested.get("budget_tokens"))
+        limit: Final = _token_count(max_tokens)
+        if budget is None or limit is None:
+            return ClientThinkingKept()
+        fitted: Final = AnthropicConfig.cap_thinking_budget_to_max_tokens(
+            {**requested, "budget_tokens": max(budget, ANTHROPIC_MIN_THINKING_BUDGET_TOKENS)}, limit
+        )
+        if fitted is None:
+            return ClientThinkingDropped(model=model, max_tokens=limit)
+        if fitted.get("budget_tokens") == budget:
+            return ClientThinkingKept()
+        return ClientThinkingFitted(thinking=fitted, requested_budget=budget, model=model, max_tokens=limit)
+
+    @staticmethod
+    def fit_client_thinking_param_to_max_tokens(
+        optional_params: MutableMapping[str, object],  # mutable-ok: transform_request edits its params in place
+        max_tokens: object,
+        model: str,
+        custom_llm_provider: str,
+    ) -> None:
+        fit: Final = AnthropicConfig.fit_client_thinking_to_max_tokens(
+            optional_params.get("thinking"), max_tokens, model
+        )
+        fit.log()
+        match fit:
+            case ClientThinkingFitted(thinking=fitted):
+                optional_params["thinking"] = dict(fitted)  # rebind-ok: transform_request edits its params in place
+            case ClientThinkingDropped():
+                optional_params.pop("thinking", None)
+                drop_clear_thinking_edits_for_model(optional_params, model, custom_llm_provider)
+            case ClientThinkingKept():
+                pass
 
     def _extract_json_schema_from_response_format(self, value: dict | None) -> dict[str, object] | None:
         if value is None:
@@ -3274,6 +3378,10 @@ class AnthropicConfig(AnthropicModelInfo, BaseConfig):
                 k not in optional_params
             ):  # completion(top_k=3) > anthropic_config(top_k=3) <- allows for dynamic variables to be passed in
                 optional_params[k] = v
+        if lax_bool(litellm_params.get(FIT_THINKING_BUDGET_TO_MAX_TOKENS)) is True:
+            AnthropicConfig.fit_client_thinking_param_to_max_tokens(
+                request_params, request_params.get("max_tokens"), model, self._resolved_provider
+            )
 
         ## Handle user_id in metadata
         _litellm_metadata: Final = litellm_params.get("metadata", None)

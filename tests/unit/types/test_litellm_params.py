@@ -154,6 +154,7 @@ OPTION_NAMES: Final = (
     "kubernetes_pod_discovery",
     "check_provider_endpoint",
     "allowed_openai_params",
+    "fit_thinking_budget_to_max_tokens",
     "fallbacks",
     "context_window_fallback_dict",
     "num_retries",

@@ -6034,6 +6034,7 @@ def completion(
                         "thought_signature_in_tool_call_id",
                         "responses_api_version",
                         "allowed_openai_params",
+                        "fit_thinking_budget_to_max_tokens",
                         *_CUSTOM_PRICING_KWARGS_KEYS,
                     )
                     if key in kwargs

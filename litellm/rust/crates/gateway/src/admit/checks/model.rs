@@ -564,6 +564,10 @@ mod tests {
         "      request_timeout: \"30\"\n",
         "model_list.litellm_params.request_timeout"
     )]
+    #[case::a_thinking_budget_fit_the_rust_route_does_not_apply(
+        "      fit_thinking_budget_to_max_tokens: true\n",
+        "model_list.litellm_params.fit_thinking_budget_to_max_tokens"
+    )]
     #[case::model_info_beyond_the_id(
         "    model_info:\n      id: claude-a\n      ptu_count: 1\n",
         "model_list.model_info.ptu_count"

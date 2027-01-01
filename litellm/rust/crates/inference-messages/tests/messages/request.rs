@@ -727,6 +727,91 @@ async fn additional_drop_params_thinking_leaves_the_edit_to_the_effort_translati
 }
 
 #[rstest]
+#[case::lowers_the_budget("anthropic", true, 1500, 8000, json!({"type": "enabled", "budget_tokens": 1499}))]
+#[case::drops_thinking_below_the_min_budget("anthropic", true, 1000, 8000, Value::Null)]
+#[case::raises_a_budget_below_the_minimum(
+    "anthropic",
+    true,
+    4000,
+    512,
+    json!({"type": "enabled", "budget_tokens": 1024})
+)]
+#[case::is_honored_on_any_provider(
+    "minimax",
+    true,
+    1500,
+    8000,
+    json!({"type": "enabled", "budget_tokens": 1499})
+)]
+#[case::left_off_forwards_the_budget(
+    "anthropic",
+    false,
+    1500,
+    8000,
+    json!({"type": "enabled", "budget_tokens": 8000})
+)]
+#[case::left_off_forwards_thinking_below_the_min_budget(
+    "anthropic",
+    false,
+    1000,
+    8000,
+    json!({"type": "enabled", "budget_tokens": 8000})
+)]
+#[case::left_off_forwards_a_budget_below_the_minimum(
+    "anthropic",
+    false,
+    4000,
+    512,
+    json!({"type": "enabled", "budget_tokens": 512})
+)]
+#[case::left_off_forwards_a_non_claude_budget(
+    "minimax",
+    false,
+    1500,
+    8000,
+    json!({"type": "enabled", "budget_tokens": 8000})
+)]
+#[tokio::test]
+async fn the_fit_setting_fits_the_client_thinking_budget_under_max_tokens(
+    call: MessagesCall,
+    #[case] provider: &str,
+    #[case] fit_thinking_budget_to_max_tokens: bool,
+    #[case] max_tokens: u64,
+    #[case] budget_tokens: u64,
+    #[case] expected_thinking: Value,
+) {
+    let upstream = upstream([message_response()]).await;
+
+    run_message(MessagesCall {
+        custom_llm_provider: Some(provider.into()),
+        api_key: Some("sk".into()),
+        api_base: Some(upstream.uri()),
+        shaping: MessagesShaping {
+            settings: MessagesSettings {
+                fit_thinking_budget_to_max_tokens,
+                ..MessagesSettings::default()
+            },
+            ..MessagesShaping::default()
+        },
+        ..with_fields(
+            call,
+            json!({"max_tokens": max_tokens, "thinking": {"type": "enabled", "budget_tokens": budget_tokens}}),
+        )
+    })
+    .await;
+
+    assert_eq!(
+        only_request(&upstream)
+            .await
+            .json()
+            .get("thinking")
+            .cloned()
+            .unwrap_or(Value::Null),
+        expected_thinking
+    );
+}
+
+#[rstest]
 #[case::claude_base_model(Some("anthropic/claude-sonnet-4-5"), json!([]))]
 #[case::open_base_model(Some("deepseek/deepseek-v4-pro"), json!([{"type": "thinking", "thinking": "plan", "signature": ""}]))]
 #[case::no_base_model(None, json!([{"type": "thinking", "thinking": "plan", "signature": ""}]))]

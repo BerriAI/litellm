@@ -21,6 +21,7 @@ from litellm.litellm_core_utils.core_helpers import (
     as_object_list,
     as_str_mapping,
     drops_unsupported_params,
+    lax_bool,
 )
 from litellm.litellm_core_utils.hidden_params import set_hidden_param
 from litellm.litellm_core_utils.llm_response_utils.convert_dict_to_response import (
@@ -44,7 +45,7 @@ from litellm.llms.base_llm.base_utils import (
     type_to_response_format_param,  # pyright: ignore[reportUnknownVariableType]  # base_utils helper returns an untyped dict
 )
 from litellm.llms.base_llm.chat.transformation import REQUEST_PARAMS, ChatCallTarget
-from litellm.types.llms.anthropic import AllAnthropicToolsValues
+from litellm.types.llms.anthropic import FIT_THINKING_BUDGET_TO_MAX_TOKENS, AllAnthropicToolsValues
 from litellm.types.llms.databricks import (
     AllDatabricksContentValues,
     DatabricksChoice,
@@ -901,6 +902,10 @@ class DatabricksConfig(DatabricksBase, OpenAILikeChatConfig, AnthropicConfig):
                 )
             case None:
                 pass
+        if lax_bool(litellm_params.get(FIT_THINKING_BUDGET_TO_MAX_TOKENS)) is True:
+            AnthropicConfig.fit_client_thinking_param_to_max_tokens(
+                optional_params, optional_params.get("max_tokens"), model, "databricks"
+            )
         return super().transform_request(
             model=model,
             messages=_json_object_ready_messages(

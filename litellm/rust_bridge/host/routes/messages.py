@@ -45,6 +45,7 @@ from litellm.litellm_core_utils import exception_mapping_utils
 from litellm.litellm_core_utils.core_helpers import (
     as_str_mapping,
     drops_unsupported_params,
+    lax_bool,
     normalize_drop_params,
     only,
     proxy_request_headers,
@@ -150,6 +151,7 @@ from litellm.rust_bridge.public_call import NativeCall, known_params, optional_s
 from litellm.rust_bridge.runtime import without_signing_details
 from litellm.secret_managers.main import get_secret_str
 from litellm.types.integrations.custom_logger import WEBSEARCH_CONVERTED_STREAM_KEY
+from litellm.types.llms.anthropic import FIT_THINKING_BUDGET_TO_MAX_TOKENS
 from litellm.types.llms.anthropic_messages.anthropic_response import AnthropicMessagesResponse
 from litellm.types.router import GenericLiteLLMParams
 from litellm.types.utils import (
@@ -175,6 +177,7 @@ class MessagesSettings:
     additional_drop_params: Sequence[str]
     request_timeout: float | None
     drops_unsupported_params: bool
+    fit_thinking_budget_to_max_tokens: bool
     model: str | None = None
     mock_response: Mapping[str, object] | None = None
     stream_cost_model: str | None = None
@@ -1580,6 +1583,7 @@ def settings(
         additional_drop_params=handler.additional_drop_paths(kwargs),
         request_timeout=get_configured_request_timeout(),
         drops_unsupported_params=drops_unsupported_params(kwargs.get("drop_params")),
+        fit_thinking_budget_to_max_tokens=lax_bool(kwargs.get(FIT_THINKING_BUDGET_TO_MAX_TOKENS)) is True,
         ascii_response_headers=aiohttp,
         joined_reads=aiohttp,
         detached_drain_timeout=ANTHROPIC_MESSAGES_DETACHED_STREAM_DRAIN_TIMEOUT_SECONDS if asynchronous else None,

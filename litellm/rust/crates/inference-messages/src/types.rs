@@ -107,6 +107,8 @@ pub struct MessagesSettings {
     #[serde(default)]
     pub global_drop_params: bool,
     #[serde(default)]
+    pub fit_thinking_budget_to_max_tokens: bool,
+    #[serde(default)]
     pub intercepted: bool,
     #[serde(default)]
     pub mcp_gateway: bool,

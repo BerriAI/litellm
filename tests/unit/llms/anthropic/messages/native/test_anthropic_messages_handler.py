@@ -86,6 +86,53 @@ async def test_openai_messages_forwards_stop_sequences_to_chat_completions(
         assert "stop_sequences" not in body
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("fit_setting", "expected_budget"),
+    [
+        pytest.param("nonsense", 8000, id="text"),
+        pytest.param(5, 8000, id="number"),
+        pytest.param([], 8000, id="list"),
+        pytest.param("", 8000, id="empty"),
+        pytest.param("x" * 5000, 8000, id="long-text"),
+        pytest.param("true", 1499, id="flag-text"),
+    ],
+)
+async def test_a_malformed_fit_setting_reads_as_off_on_messages(
+    monkeypatch: pytest.MonkeyPatch, fit_setting: object, expected_budget: int
+) -> None:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    with respx.mock as upstream:
+        route: Final = upstream.post(host="minimax.example").mock(
+            return_value=httpx.Response(
+                200,
+                json={
+                    "id": "msg_fit",
+                    "type": "message",
+                    "role": "assistant",
+                    "model": "MiniMax-M3",
+                    "content": [{"type": "text", "text": "ok"}],
+                    "stop_reason": "end_turn",
+                    "stop_sequence": None,
+                    "usage": {"input_tokens": 1, "output_tokens": 1},
+                },
+            )
+        )
+        await litellm.anthropic.messages.acreate(
+            model="minimax/MiniMax-M3",
+            api_base="https://minimax.example/anthropic",
+            api_key="test-api-key",
+            max_tokens=1500,
+            messages=[{"role": "user", "content": "hi"}],
+            thinking={"type": "enabled", "budget_tokens": 8000},
+            fit_thinking_budget_to_max_tokens=fit_setting,
+        )
+        body: Final = json.loads(route.calls.last.request.content)
+
+    assert body["thinking"] == {"type": "enabled", "budget_tokens": expected_budget}
+    assert "fit_thinking_budget_to_max_tokens" not in body
+
+
 CHAT_COMPLETION: Final = {
     "id": "chatcmpl-background",
     "object": "chat.completion",

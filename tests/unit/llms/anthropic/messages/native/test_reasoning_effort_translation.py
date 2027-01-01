@@ -15,9 +15,11 @@ from litellm.llms.anthropic.common_utils import AnthropicError
 from litellm.llms.anthropic.messages.native.transformation import (
     AnthropicMessagesConfig,
 )
+from litellm.llms.azure_ai.anthropic.messages_transformation import AzureAnthropicMessagesConfig
 from litellm.llms.bedrock.messages.invoke_transformations.anthropic_claude_transformation import (
     AmazonAnthropicClaudeMessagesConfig,
 )
+from litellm.llms.minimax.messages.transformation import MinimaxMessagesConfig
 from litellm.types.router import GenericLiteLLMParams
 
 
@@ -560,3 +562,214 @@ def test_disabled_thinking_becomes_between_tools_or_is_omitted_messages(
     )
 
     assert result.get("thinking") == expected
+
+
+def _transform_with_fit(
+    fit_thinking_budget_to_max_tokens: bool | None,
+    model: str,
+    params: dict[str, object],
+    config: AnthropicMessagesConfig | None = None,
+) -> dict[str, object]:
+    return (config or AnthropicMessagesConfig()).transform_anthropic_messages_request(
+        model=model,
+        messages=[{"role": "user", "content": "Hello"}],
+        anthropic_messages_optional_request_params=params,
+        litellm_params=GenericLiteLLMParams(fit_thinking_budget_to_max_tokens=fit_thinking_budget_to_max_tokens),
+        headers={},
+    )
+
+
+@pytest.mark.parametrize(
+    ("model", "params", "expected"),
+    [
+        pytest.param(
+            "claude-sonnet-4-6",
+            {"max_tokens": 1500, "thinking": {"type": "enabled", "budget_tokens": 8000}},
+            {"max_tokens": 1500, "thinking": {"type": "enabled", "budget_tokens": 1499}},
+            id="budget-above-max-tokens-is-lowered",
+        ),
+        pytest.param(
+            "claude-sonnet-4-5",
+            {"max_tokens": 1500, "thinking": {"type": "enabled", "budget_tokens": 1500}},
+            {"max_tokens": 1500, "thinking": {"type": "enabled", "budget_tokens": 1499}},
+            id="budget-equal-to-max-tokens-is-lowered",
+        ),
+        pytest.param(
+            "claude-sonnet-4-6",
+            {"max_tokens": 4096, "thinking": {"type": "enabled", "budget_tokens": 8000, "display": "summarized"}},
+            {"max_tokens": 4096, "thinking": {"type": "enabled", "budget_tokens": 4095, "display": "summarized"}},
+            id="other-thinking-keys-survive",
+        ),
+        pytest.param(
+            "claude-sonnet-4-5",
+            {"max_tokens": 1024, "thinking": {"type": "enabled", "budget_tokens": 8000}},
+            {"max_tokens": 1024},
+            id="max-tokens-at-min-budget-drops-thinking",
+        ),
+        pytest.param(
+            "claude-sonnet-4-5",
+            {"max_tokens": 1000, "temperature": 0.5, "thinking": {"type": "enabled", "budget_tokens": 8000}},
+            {"max_tokens": 1000, "temperature": 0.5},
+            id="dropped-thinking-keeps-the-temperature",
+        ),
+        pytest.param(
+            "claude-sonnet-4-5",
+            {
+                "max_tokens": 1000,
+                "thinking": {"type": "enabled", "budget_tokens": 8000},
+                "context_management": {
+                    "edits": [{"type": "clear_thinking_20251015"}, {"type": "clear_tool_uses_20250919"}]
+                },
+            },
+            {"max_tokens": 1000, "context_management": {"edits": [{"type": "clear_tool_uses_20250919"}]}},
+            id="dropped-thinking-takes-its-clear-thinking-edit",
+        ),
+        pytest.param(
+            "claude-sonnet-4-5",
+            {"max_tokens": 1500, "thinking": {"type": "enabled", "budget_tokens": 1499}},
+            {"max_tokens": 1500, "thinking": {"type": "enabled", "budget_tokens": 1499}},
+            id="budget-below-max-tokens-is-kept",
+        ),
+        pytest.param(
+            "claude-sonnet-4-5",
+            {"max_tokens": 4000, "thinking": {"type": "enabled", "budget_tokens": 512, "display": "summarized"}},
+            {"max_tokens": 4000, "thinking": {"type": "enabled", "budget_tokens": 1024, "display": "summarized"}},
+            id="budget-below-the-minimum-is-raised",
+        ),
+        pytest.param(
+            "claude-sonnet-4-5",
+            {"max_tokens": 1500, "thinking": {"type": "enabled", "budget_tokens": 512}},
+            {"max_tokens": 1500, "thinking": {"type": "enabled", "budget_tokens": 1024}},
+            id="budget-below-the-minimum-is-raised-under-a-small-max-tokens",
+        ),
+        pytest.param(
+            "claude-sonnet-4-5",
+            {"max_tokens": 1025, "thinking": {"type": "enabled", "budget_tokens": 1023}},
+            {"max_tokens": 1025, "thinking": {"type": "enabled", "budget_tokens": 1024}},
+            id="budget-just-below-the-minimum-is-raised-below-max-tokens",
+        ),
+        pytest.param(
+            "claude-sonnet-4-5",
+            {"max_tokens": 1000, "thinking": {"type": "enabled", "budget_tokens": 512}},
+            {"max_tokens": 1000},
+            id="budget-below-the-minimum-is-dropped-with-no-room",
+        ),
+        pytest.param(
+            "claude-sonnet-4-5",
+            {"max_tokens": 1500, "thinking": {"type": "enabled", "budget_tokens": "8000"}},
+            {"max_tokens": 1500, "thinking": {"type": "enabled", "budget_tokens": "8000"}},
+            id="non-integer-budget-is-kept",
+        ),
+        pytest.param(
+            "claude-opus-4-7",
+            {"max_tokens": 1500, "thinking": {"type": "enabled", "budget_tokens": 8000}},
+            {"max_tokens": 1500, "thinking": {"type": "adaptive"}, "output_config": {"effort": "high"}},
+            id="legacy-budget-translated-to-adaptive-is-untouched",
+        ),
+    ],
+)
+def test_the_fit_setting_fits_the_client_thinking_budget_under_max_tokens(
+    local_model_cost_map: None, model: str, params: dict[str, object], expected: dict[str, object]
+) -> None:
+    result: Final = _transform_with_fit(True, model, params)
+
+    assert {key: result[key] for key in expected} == expected
+    assert result.keys() - {"model", "messages"} == expected.keys()
+
+
+@pytest.mark.parametrize("fit_thinking_budget_to_max_tokens", [None, False])
+@pytest.mark.parametrize(("max_tokens", "budget_tokens"), [(1500, 8000), (1000, 8000), (4000, 512)])
+def test_without_the_fit_setting_the_client_thinking_budget_is_forwarded_even_under_modify_params(
+    local_model_cost_map: None,
+    monkeypatch: pytest.MonkeyPatch,
+    fit_thinking_budget_to_max_tokens: bool | None,
+    max_tokens: int,
+    budget_tokens: int,
+) -> None:
+    monkeypatch.setattr(litellm, "modify_params", True)
+
+    result: Final = _transform_with_fit(
+        fit_thinking_budget_to_max_tokens,
+        "claude-sonnet-4-5",
+        {"max_tokens": max_tokens, "thinking": {"type": "enabled", "budget_tokens": budget_tokens}},
+    )
+
+    assert result["thinking"] == {"type": "enabled", "budget_tokens": budget_tokens}
+
+
+@pytest.mark.parametrize(
+    ("fit_thinking_budget_to_max_tokens", "expected_thinking"),
+    [
+        pytest.param(True, {"type": "enabled", "budget_tokens": 1499}, id="on"),
+        pytest.param(None, {"type": "enabled", "budget_tokens": 8000}, id="off"),
+    ],
+)
+@pytest.mark.parametrize(
+    ("config", "model"),
+    [
+        pytest.param(MinimaxMessagesConfig, "MiniMax-M3", id="minimax"),
+        pytest.param(AzureAnthropicMessagesConfig, "claude-sonnet-4-5", id="azure-ai"),
+    ],
+)
+def test_the_fit_setting_is_honored_on_any_messages_provider(
+    local_model_cost_map: None,
+    config: type[AnthropicMessagesConfig],
+    model: str,
+    fit_thinking_budget_to_max_tokens: bool | None,
+    expected_thinking: dict[str, object],
+) -> None:
+    result: Final = _transform_with_fit(
+        fit_thinking_budget_to_max_tokens,
+        model,
+        {"max_tokens": 1500, "thinking": {"type": "enabled", "budget_tokens": 8000}},
+        config(),
+    )
+
+    assert result["thinking"] == expected_thinking
+
+
+@pytest.mark.parametrize(
+    ("max_tokens", "budget_tokens", "expected_message"),
+    [
+        pytest.param(
+            1500,
+            8000,
+            "Fitting thinking.budget_tokens from 8000 to 1499 for model=claude-sonnet-4-6 "
+            "(fit_thinking_budget_to_max_tokens=True): the upstream requires 1024 <= budget_tokens < max_tokens=1500.",
+            id="lowered",
+        ),
+        pytest.param(
+            4000,
+            512,
+            "Fitting thinking.budget_tokens from 512 to 1024 for model=claude-sonnet-4-6 "
+            "(fit_thinking_budget_to_max_tokens=True): the upstream requires 1024 <= budget_tokens < max_tokens=4000.",
+            id="raised",
+        ),
+        pytest.param(
+            1000,
+            8000,
+            "Dropping `thinking` for model=claude-sonnet-4-6 (fit_thinking_budget_to_max_tokens=True): max_tokens=1000 "
+            "leaves no room for the minimum thinking budget of 1024.",
+            id="dropped",
+        ),
+    ],
+)
+def test_the_fit_setting_names_itself_in_one_info_message(
+    local_model_cost_map: None,
+    caplog: pytest.LogCaptureFixture,
+    max_tokens: int,
+    budget_tokens: int,
+    expected_message: str,
+) -> None:
+    with caplog.at_level(logging.INFO, logger="LiteLLM"):
+        _transform_with_fit(
+            True,
+            "claude-sonnet-4-6",
+            {"max_tokens": max_tokens, "thinking": {"type": "enabled", "budget_tokens": budget_tokens}},
+        )
+
+    assert tuple(
+        (record.levelno, record.getMessage())
+        for record in caplog.records
+        if "fit_thinking_budget_to_max_tokens" in record.getMessage()
+    ) == ((logging.INFO, expected_message),)

@@ -214,6 +214,7 @@ class DispatchOptions:
     use_chat_completions_api: bool | None = None
     use_in_pass_through: bool | None = None
     allowed_openai_params: Sequence[str] | None = None
+    fit_thinking_budget_to_max_tokens: bool | None = None
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)

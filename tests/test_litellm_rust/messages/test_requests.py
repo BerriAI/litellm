@@ -197,6 +197,73 @@ async def test_modify_params_clamps_a_positional_max_tokens_like_its_keyword_twi
     assert [body["max_tokens"] for body in bodies if isinstance(body, dict)] == [1_000, 1_000]
 
 
+@pytest.mark.parametrize(
+    ("fit_setting", "expected_max_tokens", "expected_thinking"),
+    [
+        pytest.param(
+            {"fit_thinking_budget_to_max_tokens": True}, 4_096, {"type": "enabled", "budget_tokens": 4_095}, id="on"
+        ),
+        pytest.param({}, 4_096, {"type": "enabled", "budget_tokens": 8_000}, id="off-even-under-modify-params"),
+    ],
+)
+@pytest.mark.asyncio
+async def test_the_fit_setting_fits_a_client_thinking_budget_under_the_clamped_max_tokens(
+    server: RecordingServer,
+    monkeypatch: pytest.MonkeyPatch,
+    fit_setting: dict[str, object],
+    expected_max_tokens: int,
+    expected_thinking: dict[str, object],
+) -> None:
+    monkeypatch.setattr(litellm, "modify_params", True)
+    monkeypatch.setitem(
+        litellm.model_cost,
+        CLAMP_MODEL,
+        {"litellm_provider": "anthropic", "mode": "chat", "max_input_tokens": 200_000, "max_output_tokens": 4_096},
+    )
+
+    await litellm.anthropic_messages(
+        max_tokens=32_000,
+        messages=list(MESSAGES),
+        model=f"anthropic/{CLAMP_MODEL}",
+        thinking={"type": "enabled", "budget_tokens": 8_000},
+        api_key="test-key",
+        api_base=server.base_url,
+        **fit_setting,
+    )
+
+    body, _ = sent(server)
+    assert body["max_tokens"] == expected_max_tokens
+    assert body["thinking"] == expected_thinking
+    assert "fit_thinking_budget_to_max_tokens" not in body
+
+
+@pytest.mark.parametrize(
+    "fit_setting",
+    [
+        pytest.param("nonsense", id="text"),
+        pytest.param(5, id="number"),
+        pytest.param([], id="list"),
+        pytest.param("", id="empty"),
+        pytest.param("x" * 5_000, id="long-text"),
+    ],
+)
+@pytest.mark.asyncio
+async def test_a_malformed_fit_setting_reads_as_off(server: RecordingServer, fit_setting: object) -> None:
+    await litellm.anthropic_messages(
+        max_tokens=1_500,
+        messages=list(MESSAGES),
+        model="anthropic/claude-test",
+        thinking={"type": "enabled", "budget_tokens": 8_000},
+        api_key="test-key",
+        api_base=server.base_url,
+        fit_thinking_budget_to_max_tokens=fit_setting,
+    )
+
+    body, _ = sent(server)
+    assert body["thinking"] == {"type": "enabled", "budget_tokens": 8_000}
+    assert "fit_thinking_budget_to_max_tokens" not in body
+
+
 @pytest.mark.asyncio
 async def test_the_secret_behind_an_admin_oidc_env_api_key_reaches_the_provider(
     server: RecordingServer, monkeypatch: pytest.MonkeyPatch

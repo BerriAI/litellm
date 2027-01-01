@@ -42025,6 +42025,11 @@ export interface components {
              * @description Send the LiteLLM user id of the calling key as the `user` field on Fireworks AI chat, responses and messages requests.
              */
             fireworks_forward_user_id?: boolean | null;
+            /**
+             * Fit Thinking Budget To Max Tokens
+             * @description Set on a deployment or a request whose upstream enforces Anthropic's 1024 <= thinking.budget_tokens < max_tokens rule, even with the interleaved-thinking beta. LiteLLM raises a client budget below 1024 to 1024, lowers one at or above max_tokens to max_tokens - 1, and drops thinking when max_tokens is 1024 or less.
+             */
+            fit_thinking_budget_to_max_tokens?: boolean | null;
             /** Gcs Bucket Name */
             gcs_bucket_name?: string | null;
             /** Github Copilot App Id */
@@ -60720,6 +60725,11 @@ export interface components {
              * @description Send the LiteLLM user id of the calling key as the `user` field on Fireworks AI chat, responses and messages requests.
              */
             fireworks_forward_user_id?: boolean | null;
+            /**
+             * Fit Thinking Budget To Max Tokens
+             * @description Set on a deployment or a request whose upstream enforces Anthropic's 1024 <= thinking.budget_tokens < max_tokens rule, even with the interleaved-thinking beta. LiteLLM raises a client budget below 1024 to 1024, lowers one at or above max_tokens to max_tokens - 1, and drops thinking when max_tokens is 1024 or less.
+             */
+            fit_thinking_budget_to_max_tokens?: boolean | null;
             /** Gcs Bucket Name */
             gcs_bucket_name?: string | null;
             /** Github Copilot App Id */

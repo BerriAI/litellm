@@ -12739,6 +12739,67 @@ def test_adaptive_thinking_dropped_when_max_tokens_too_small_converse():
     assert "thinking" not in optional_params
 
 
+def _converse_request_with_litellm_params(
+    model: str, non_default_params: dict[str, object], litellm_params: dict[str, object]
+) -> Mapping[str, object]:
+    config: Final = AmazonConverseConfig()
+    optional_params: Final = config.map_openai_params(
+        non_default_params=non_default_params, optional_params={}, model=model, drop_params=False
+    )
+    return config._transform_request(
+        model=model,
+        messages=[{"role": "user", "content": "hi"}],
+        optional_params=optional_params,
+        litellm_params=litellm_params,
+        headers={},
+    )
+
+
+_CLAUDE_ON_CONVERSE: Final = "us.anthropic.claude-sonnet-4-5-20250929-v1:0"
+
+
+@pytest.mark.parametrize(
+    ("max_tokens", "budget_tokens", "expected_thinking"),
+    [
+        pytest.param(1500, 8000, {"type": "enabled", "budget_tokens": 1499}, id="lowered"),
+        pytest.param(1024, 8000, None, id="dropped-at-the-min-budget"),
+        pytest.param(1000, 8000, None, id="dropped-below-the-min-budget"),
+        pytest.param(9000, 8000, {"type": "enabled", "budget_tokens": 8000}, id="kept-below-max-tokens"),
+        pytest.param(4000, 512, {"type": "enabled", "budget_tokens": 1024}, id="raised"),
+        pytest.param(1500, 512, {"type": "enabled", "budget_tokens": 1024}, id="raised-under-a-small-max-tokens"),
+        pytest.param(1025, 1023, {"type": "enabled", "budget_tokens": 1024}, id="raised-just-below-max-tokens"),
+        pytest.param(1000, 512, None, id="raised-budget-dropped-with-no-room"),
+    ],
+)
+def test_the_fit_setting_fits_the_client_thinking_budget_on_converse(
+    max_tokens: int, budget_tokens: int, expected_thinking: dict[str, object] | None
+) -> None:
+    request: Final = _converse_request_with_litellm_params(
+        _CLAUDE_ON_CONVERSE,
+        {"thinking": {"type": "enabled", "budget_tokens": budget_tokens}, "max_tokens": max_tokens},
+        {"fit_thinking_budget_to_max_tokens": True},
+    )
+
+    assert request.get("additionalModelRequestFields", {}).get("thinking") == expected_thinking
+    assert request["inferenceConfig"] == {"maxTokens": max_tokens}
+
+
+@pytest.mark.parametrize("litellm_params", [{}, {"fit_thinking_budget_to_max_tokens": False}])
+@pytest.mark.parametrize(("max_tokens", "budget_tokens"), [(1500, 8000), (1000, 8000)])
+def test_without_the_fit_setting_converse_forwards_the_client_thinking_budget(
+    monkeypatch: pytest.MonkeyPatch, litellm_params: dict[str, object], max_tokens: int, budget_tokens: int
+) -> None:
+    monkeypatch.setattr(litellm, "modify_params", True)
+
+    request: Final = _converse_request_with_litellm_params(
+        _CLAUDE_ON_CONVERSE,
+        {"thinking": {"type": "enabled", "budget_tokens": budget_tokens}, "max_tokens": max_tokens},
+        litellm_params,
+    )
+
+    assert request["additionalModelRequestFields"]["thinking"] == {"type": "enabled", "budget_tokens": budget_tokens}
+
+
 def test_converse_usage_reports_unknown_split_for_signature_only_thinking():
     config = AmazonConverseConfig()
 

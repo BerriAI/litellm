@@ -40,6 +40,7 @@ from litellm.litellm_core_utils.core_helpers import (
     drops_unsupported_params,
     filter_exceptions_from_params,
     filter_internal_params,
+    lax_bool,
     map_finish_reason,
     safe_deep_copy,
 )
@@ -127,7 +128,10 @@ from litellm.llms.bedrock.request_metadata import (
     resolve_bedrock_request_metadata,
 )
 from litellm.llms.custom_httpx.http_handler import AsyncHTTPHandler, HTTPHandler
-from litellm.types.llms.anthropic import ANTHROPIC_FINE_GRAINED_TOOL_STREAMING_BETA_HEADER
+from litellm.types.llms.anthropic import (
+    ANTHROPIC_FINE_GRAINED_TOOL_STREAMING_BETA_HEADER,
+    FIT_THINKING_BUDGET_TO_MAX_TOKENS,
+)
 from litellm.types.llms.bedrock import *
 from litellm.types.llms.openai import (
     AllMessageValues,
@@ -3090,6 +3094,10 @@ class AmazonConverseConfig(BaseConfig):
             optional_params=optional_params,
             custom_llm_provider="bedrock",
         )
+        if lax_bool((litellm_params or {}).get(FIT_THINKING_BUDGET_TO_MAX_TOKENS)) is True:
+            AnthropicConfig.fit_client_thinking_param_to_max_tokens(
+                optional_params, optional_params.get("maxTokens"), model, "bedrock"
+            )
 
         # Prepare and separate parameters
         (

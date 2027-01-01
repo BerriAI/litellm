@@ -198,6 +198,9 @@ pub struct ThinkingContext {
     /// a model that always thinks.
     pub warns_dropped_disabled_thinking: bool,
     pub keeps_clear_thinking_edits: bool,
+    /// The deployment's `fit_thinking_budget_to_max_tokens`: its upstream refuses a thinking budget
+    /// outside `1024 <= budget_tokens < max_tokens`.
+    pub fits_client_thinking_budget: bool,
 }
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct MessagesTransformContext {
@@ -230,6 +233,7 @@ impl MessagesTransformContext {
                 keeps_display_updates: false,
                 warns_dropped_disabled_thinking: false,
                 keeps_clear_thinking_edits: false,
+                fits_client_thinking_budget: false,
             },
             drop_params,
             drops_unsupported_params: false,

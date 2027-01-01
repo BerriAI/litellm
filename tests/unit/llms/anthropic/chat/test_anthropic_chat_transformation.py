@@ -4165,6 +4165,200 @@ def test_raw_adaptive_thinking_untouched_for_46_plus_model():
     assert result["thinking"] == {"type": "adaptive"}
 
 
+def _chat_body(
+    config: AnthropicConfig,
+    model: str,
+    non_default_params: dict[str, object],
+    litellm_params: dict[str, object],
+) -> dict[str, object]:
+    optional_params: Final = config.map_openai_params(
+        non_default_params=non_default_params, optional_params={}, model=model, drop_params=False
+    )
+    return config.transform_request(
+        model=model,
+        messages=[{"role": "user", "content": "Hi"}],
+        optional_params=optional_params,
+        litellm_params=litellm_params,
+        headers={},
+    )
+
+
+@pytest.mark.parametrize(
+    ("config", "model"),
+    [
+        pytest.param(AnthropicConfig(), "claude-sonnet-4-6", id="anthropic"),
+        pytest.param(AzureAnthropicConfig(), "claude-sonnet-4-6", id="azure-ai"),
+        pytest.param(VertexAIAnthropicConfig(), "claude-sonnet-4-6", id="vertex-ai"),
+        pytest.param(AmazonAnthropicClaudeConfig(), "us.anthropic.claude-sonnet-4-6", id="bedrock-invoke"),
+    ],
+)
+@pytest.mark.parametrize(
+    ("max_tokens", "expected_thinking"),
+    [
+        pytest.param(1500, {"type": "enabled", "budget_tokens": 1499, "display": "summarized"}, id="lowered"),
+        pytest.param(1000, None, id="dropped"),
+    ],
+)
+def test_the_fit_setting_fits_the_client_thinking_budget_on_chat_completions(
+    config: AnthropicConfig, model: str, max_tokens: int, expected_thinking: dict[str, object] | None
+) -> None:
+    body: Final = _chat_body(
+        config,
+        model,
+        {"thinking": {"type": "enabled", "budget_tokens": 8000, "display": "summarized"}, "max_tokens": max_tokens},
+        {"fit_thinking_budget_to_max_tokens": True},
+    )
+
+    assert body.get("thinking") == expected_thinking
+    assert body["max_tokens"] == max_tokens
+    assert "fit_thinking_budget_to_max_tokens" not in body
+
+
+@pytest.mark.parametrize(
+    ("max_tokens", "budget_tokens", "expected_thinking"),
+    [
+        pytest.param(4000, 512, {"type": "enabled", "budget_tokens": 1024}, id="raised"),
+        pytest.param(1500, 512, {"type": "enabled", "budget_tokens": 1024}, id="raised-under-a-small-max-tokens"),
+        pytest.param(1025, 1023, {"type": "enabled", "budget_tokens": 1024}, id="raised-just-below-max-tokens"),
+        pytest.param(1000, 512, None, id="dropped-with-no-room"),
+    ],
+)
+def test_the_fit_setting_raises_a_budget_below_the_minimum_on_chat_completions(
+    max_tokens: int, budget_tokens: int, expected_thinking: dict[str, object] | None
+) -> None:
+    body: Final = _chat_body(
+        AnthropicConfig(),
+        "claude-sonnet-4-6",
+        {"thinking": {"type": "enabled", "budget_tokens": budget_tokens}, "max_tokens": max_tokens},
+        {"fit_thinking_budget_to_max_tokens": True},
+    )
+
+    assert body.get("thinking") == expected_thinking
+
+
+_MALFORMED_FIT_SETTINGS: Final = (
+    pytest.param("nonsense", id="text"),
+    pytest.param(5, id="number"),
+    pytest.param([], id="list"),
+    pytest.param("", id="empty"),
+    pytest.param("x" * 5000, id="long-text"),
+)
+
+
+def _complete_with_fit_setting(respx_mock: respx.MockRouter, **params: object) -> respx.Route:
+    route: Final = respx_mock.post("https://api.anthropic.com/v1/messages").mock(
+        return_value=httpx.Response(
+            200,
+            json={
+                "id": "msg_fit",
+                "type": "message",
+                "role": "assistant",
+                "model": "claude-sonnet-4-6",
+                "content": [{"type": "text", "text": "ok"}],
+                "stop_reason": "end_turn",
+                "stop_sequence": None,
+                "usage": {"input_tokens": 1, "output_tokens": 1},
+            },
+        )
+    )
+    litellm.completion(
+        model="anthropic/claude-sonnet-4-6",
+        api_key="mock_api_key",
+        messages=[{"role": "user", "content": "hi"}],
+        max_tokens=1500,
+        thinking={"type": "enabled", "budget_tokens": 8000},
+        **params,
+    )
+    return route
+
+
+@pytest.mark.parametrize("fit_setting", _MALFORMED_FIT_SETTINGS)
+def test_a_malformed_fit_setting_answers_400_on_chat_completions(
+    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch, fit_setting: object
+) -> None:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+
+    with pytest.raises(litellm.BadRequestError, match="fit_thinking_budget_to_max_tokens") as raised:
+        _complete_with_fit_setting(respx_mock, fit_thinking_budget_to_max_tokens=fit_setting)
+
+    assert raised.value.status_code == 400
+
+
+@pytest.mark.parametrize("fit_setting", _MALFORMED_FIT_SETTINGS)
+def test_a_malformed_fit_setting_is_dropped_under_drop_params_on_chat_completions(
+    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch, fit_setting: object
+) -> None:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+
+    route: Final = _complete_with_fit_setting(
+        respx_mock, fit_thinking_budget_to_max_tokens=fit_setting, drop_params=True
+    )
+
+    sent: Final = json.loads(route.calls.last.request.content)
+    assert sent["thinking"] == {"type": "enabled", "budget_tokens": 8000}
+    assert "fit_thinking_budget_to_max_tokens" not in sent
+
+
+def test_a_fit_setting_given_as_flag_text_fits_the_budget_on_chat_completions(
+    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+
+    route: Final = _complete_with_fit_setting(respx_mock, fit_thinking_budget_to_max_tokens="true")
+
+    assert json.loads(route.calls.last.request.content)["thinking"] == {"type": "enabled", "budget_tokens": 1499}
+
+
+def test_the_fit_setting_removes_the_clear_thinking_edit_with_the_dropped_thinking() -> None:
+    body: Final = _chat_body(
+        AnthropicConfig(),
+        "claude-sonnet-4-6",
+        {
+            "thinking": {"type": "enabled", "budget_tokens": 8000},
+            "max_tokens": 1024,
+            "context_management": {
+                "edits": [{"type": "clear_thinking_20251015"}, {"type": "clear_tool_uses_20250919"}]
+            },
+        },
+        {"fit_thinking_budget_to_max_tokens": True},
+    )
+
+    assert "thinking" not in body
+    assert body["context_management"] == {"edits": [{"type": "clear_tool_uses_20250919"}]}
+
+
+def test_the_fit_setting_reads_the_default_max_tokens_the_deployment_fills_in() -> None:
+    config: Final = AnthropicConfig()
+
+    body: Final = config.transform_request(
+        model="claude-sonnet-4-6",
+        messages=[{"role": "user", "content": "Hi"}],
+        optional_params={"thinking": {"type": "enabled", "budget_tokens": 8000}},
+        litellm_params={"fit_thinking_budget_to_max_tokens": True, "model_info": {"max_output_tokens": 4096}},
+        headers={},
+    )
+
+    assert body["max_tokens"] == 4096
+    assert body["thinking"] == {"type": "enabled", "budget_tokens": 4095}
+
+
+@pytest.mark.parametrize("litellm_params", [{}, {"fit_thinking_budget_to_max_tokens": False}])
+@pytest.mark.parametrize(("max_tokens", "budget_tokens"), [(1500, 8000), (1000, 8000), (4000, 512)])
+def test_without_the_fit_setting_chat_completions_forward_the_client_thinking_budget(
+    monkeypatch: pytest.MonkeyPatch, litellm_params: dict[str, object], max_tokens: int, budget_tokens: int
+) -> None:
+    monkeypatch.setattr(litellm, "modify_params", True)
+
+    body: Final = _chat_body(
+        AnthropicConfig(),
+        "claude-sonnet-4-6",
+        {"thinking": {"type": "enabled", "budget_tokens": budget_tokens}, "max_tokens": max_tokens},
+        litellm_params,
+    )
+
+    assert body["thinking"] == {"type": "enabled", "budget_tokens": budget_tokens}
+
+
 @pytest.mark.parametrize(
     "model, expected",
     [
