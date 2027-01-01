@@ -62,11 +62,14 @@ import { filterBySearchTerm, rankBySearchRelevance } from "@/utils/searchUtils";
 import { ModelCustomMetadata } from "@/components/AIHub/ModelCustomMetadata";
 import { DeploymentPricingBreakdown } from "@/components/molecules/models/DeploymentPricingBreakdown";
 import ModelHubProviders, { formatModelModeLabel } from "@/components/AIHub/ModelHubProviders";
+import { Button } from "@/components/ui/button";
+import { uiHref } from "@/utils/uiHref";
 
 interface PublicModelHubProps {
   accessToken?: string | null;
   isEmbedded?: boolean; // When true, hides navbar and adjusts layout for embedding in dashboard
   variant?: "dashboard" | "chat";
+  canOpenPlayground?: boolean;
 }
 
 const usageExample = (model: ModelGroupInfo): string =>
@@ -88,19 +91,25 @@ const usageExample = (model: ModelGroupInfo): string =>
         selectedSdk: "openai",
       });
 
-function PublicHubEmptyState({ title, body }: { title: string; body: string }) {
+function PublicHubEmptyState({ title, body, actions }: { title: string; body: string; actions?: React.ReactNode }) {
   return (
-    <div className="flex flex-col items-center gap-1 py-6">
+    <div className="flex flex-col items-center gap-1.5 py-6 text-center">
       <div className="mb-1 flex size-10 items-center justify-center rounded-lg bg-muted">
         <Inbox className="size-5 text-muted-foreground" />
       </div>
       <div className="text-sm font-medium text-foreground">{title}</div>
-      <div className="text-sm text-muted-foreground">{body}</div>
+      <div className="max-w-lg text-sm text-muted-foreground">{body}</div>
+      {actions && <div className="mt-3 flex flex-wrap items-center justify-center gap-2">{actions}</div>}
     </div>
   );
 }
 
-const PublicModelHub: React.FC<PublicModelHubProps> = ({ accessToken, isEmbedded = false, variant = "dashboard" }) => {
+const PublicModelHub: React.FC<PublicModelHubProps> = ({
+  accessToken,
+  isEmbedded = false,
+  variant = "dashboard",
+  canOpenPlayground = true,
+}) => {
   const { t } = useTranslation();
   const isChat = variant === "chat";
   const portalClassName = isChat ? "chat-theme" : undefined;
@@ -339,6 +348,17 @@ const PublicModelHub: React.FC<PublicModelHubProps> = ({ accessToken, isEmbedded
         : [],
     [mcpHubData],
   );
+
+  const showEmbeddedEmptyActions = !models.hasActiveQuery && isEmbedded && !isChat;
+  let modelsEmptyTitle = t("aiHub.publicModelHub.models.emptyTitle");
+  let modelsEmptyBody = t("aiHub.publicModelHub.models.emptyBody");
+  if (models.hasActiveQuery) {
+    modelsEmptyTitle = t("aiHub.publicModelHub.models.noMatchTitle");
+    modelsEmptyBody = t("aiHub.publicModelHub.models.noMatchBody");
+  } else if (isEmbedded && !isChat) {
+    modelsEmptyTitle = t("aiHub.publicModelHub.models.embeddedEmptyTitle");
+    modelsEmptyBody = t("aiHub.publicModelHub.models.embeddedEmptyBody");
+  }
 
   return (
     <ThemeProvider accessToken={accessToken}>
@@ -638,15 +658,47 @@ const PublicModelHub: React.FC<PublicModelHubProps> = ({ accessToken, isEmbedded
                         loadingMessage={t("aiHub.publicModelHub.models.loading")}
                         noDataMessage={
                           <PublicHubEmptyState
-                            title={
-                              models.hasActiveQuery
-                                ? t("aiHub.publicModelHub.models.noMatchTitle")
-                                : t("aiHub.publicModelHub.models.emptyTitle")
-                            }
-                            body={
-                              models.hasActiveQuery
-                                ? t("aiHub.publicModelHub.models.noMatchBody")
-                                : t("aiHub.publicModelHub.models.emptyBody")
+                            title={modelsEmptyTitle}
+                            body={modelsEmptyBody}
+                            actions={
+                              showEmbeddedEmptyActions ? (
+                                <>
+                                  <Button
+                                    variant="default"
+                                    size="sm"
+                                    nativeButton={false}
+                                    render={<a href={uiHref("home")} />}
+                                  >
+                                    {t("aiHub.publicModelHub.models.emptyActions.goHome")}
+                                  </Button>
+                                  <Button
+                                    variant="outline"
+                                    size="sm"
+                                    nativeButton={false}
+                                    render={<a href={uiHref("api-keys")} />}
+                                  >
+                                    {t("aiHub.publicModelHub.models.emptyActions.viewKeys")}
+                                  </Button>
+                                  <Button
+                                    variant="outline"
+                                    size="sm"
+                                    nativeButton={false}
+                                    render={<a href={uiHref("teams")} />}
+                                  >
+                                    {t("aiHub.publicModelHub.models.emptyActions.viewTeams")}
+                                  </Button>
+                                  {canOpenPlayground && (
+                                    <Button
+                                      variant="outline"
+                                      size="sm"
+                                      nativeButton={false}
+                                      render={<a href={uiHref("llm-playground")} />}
+                                    >
+                                      {t("aiHub.publicModelHub.models.emptyActions.openPlayground")}
+                                    </Button>
+                                  )}
+                                </>
+                              ) : undefined
                             }
                           />
                         }

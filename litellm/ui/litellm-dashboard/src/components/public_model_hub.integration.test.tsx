@@ -628,6 +628,34 @@ describe("PublicModelHub", () => {
       expect(screen.getByText("No models available")).toBeInTheDocument();
     });
   });
+
+  it("guides embedded non-admin users to Home, Virtual Keys, Teams, and Playground when no public models exist", async () => {
+    respondWith([], 0);
+
+    renderHub({ isEmbedded: true, canOpenPlayground: true });
+
+    await waitFor(() => {
+      expect(modelCalls().length).toBeGreaterThan(0);
+    });
+    expect(await screen.findByText("No public models published yet")).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Go to Home" })).toHaveAttribute("href", "/ui/home");
+    expect(screen.getByRole("button", { name: "View Virtual Keys" })).toHaveAttribute("href", "/ui/api-keys");
+    expect(screen.getByRole("button", { name: "View Teams" })).toHaveAttribute("href", "/ui/teams");
+    expect(screen.getByRole("button", { name: "Try Playground" })).toHaveAttribute("href", "/ui/llm-playground");
+  });
+
+  it("hides the Playground link in the embedded empty state when playground access is disabled", async () => {
+    respondWith([], 0);
+
+    renderHub({ isEmbedded: true, canOpenPlayground: false });
+
+    await waitFor(() => {
+      expect(modelCalls().length).toBeGreaterThan(0);
+    });
+    expect(await screen.findByText("No public models published yet")).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Go to Home" })).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "Try Playground" })).not.toBeInTheDocument();
+  });
 });
 
 describe("PublicModelHub chat variant", () => {
