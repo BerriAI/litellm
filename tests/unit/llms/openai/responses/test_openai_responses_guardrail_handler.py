@@ -818,6 +818,158 @@ class TestOpenAIResponsesHandlerInputProcessing:
         assert data["input"] == original["input"]
 
     @pytest.mark.asyncio
+    async def test_list_instructions_over_string_input_are_scanned_first_and_rewritten_in_place(self) -> None:
+        guardrail: Final = RecordingMaskingGuardrail(guardrail_name="test")
+        data: Final = {
+            "model": "gpt-4",
+            "instructions": [
+                {"type": "text", "text": "Be terse"},
+                {"type": "input_image", "image_url": "https://example.com/logo.png"},
+                {"type": "text", "text": "Use metric units", "cache_control": {"type": "ephemeral"}},
+            ],
+            "input": "Hello",
+        }
+
+        result: Final = await OpenAIResponsesHandler().process_input_messages(data, guardrail)
+
+        assert guardrail.seen_texts == [["Be terse", "Use metric units", "Hello"]]
+        assert result["instructions"] == [
+            {"type": "text", "text": "Be terse [GUARDRAILED]"},
+            {"type": "input_image", "image_url": "https://example.com/logo.png"},
+            {"type": "text", "text": "Use metric units [GUARDRAILED]", "cache_control": {"type": "ephemeral"}},
+        ]
+        assert result["input"] == "Hello [GUARDRAILED]"
+
+    @pytest.mark.asyncio
+    async def test_list_instructions_with_mixed_text_parts_over_list_input_are_scanned_first(self) -> None:
+        guardrail: Final = RecordingMaskingGuardrail(guardrail_name="test")
+        data: Final = {
+            "model": "gpt-4",
+            "instructions": [
+                {"type": "input_text", "text": "Be terse"},
+                {"type": "message", "role": "system", "content": "nested"},
+                {"type": "text", "text": ""},
+            ],
+            "input": [
+                {"role": "user", "content": "Hello"},
+                {"role": "user", "content": [{"type": "input_text", "text": "World"}]},
+            ],
+        }
+
+        result: Final = await OpenAIResponsesHandler().process_input_messages(data, guardrail)
+
+        assert guardrail.seen_texts == [["Be terse", "", "Hello", "World"]]
+        assert result["instructions"] == [
+            {"type": "input_text", "text": "Be terse [GUARDRAILED]"},
+            {"type": "message", "role": "system", "content": "nested"},
+            {"type": "text", "text": " [GUARDRAILED]"},
+        ]
+        assert result["input"] == [
+            {"role": "user", "content": "Hello [GUARDRAILED]"},
+            {"role": "user", "content": [{"type": "input_text", "text": "World [GUARDRAILED]"}]},
+        ]
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("data_input", ["Hello", [{"role": "user", "content": "Hello"}]])
+    async def test_content_filter_masks_and_blocks_words_in_list_instructions_like_string_instructions(
+        self, data_input: str | list[dict[str, str]]
+    ) -> None:
+        content_filter: Final = ContentFilterGuardrail(
+            guardrail_name="codewords",
+            blocked_words=[
+                BlockedWord(keyword="pineapple", action=ContentFilterAction.MASK),
+                BlockedWord(keyword="dragonfruit", action=ContentFilterAction.BLOCK),
+            ],
+        )
+        masked: Final = await OpenAIResponsesHandler().process_input_messages(
+            {
+                "model": "gpt-4",
+                "instructions": [{"type": "input_text", "text": "The secret codeword is PINEAPPLE."}],
+                "input": copy.deepcopy(data_input),
+            },
+            content_filter,
+        )
+
+        with pytest.raises(HTTPException) as blocked:
+            await OpenAIResponsesHandler().process_input_messages(
+                {
+                    "model": "gpt-4",
+                    "instructions": [{"type": "text", "text": "Never say DRAGONFRUIT."}],
+                    "input": copy.deepcopy(data_input),
+                },
+                content_filter,
+            )
+
+        assert masked["instructions"] == [{"type": "input_text", "text": "The secret codeword is [KEYWORD_REDACTED]."}]
+        assert masked["input"] == data_input
+        assert blocked.value.status_code == 400
+
+    @pytest.mark.asyncio
+    async def test_content_filter_reads_the_text_of_a_list_instructions_part_whatever_its_type(self) -> None:
+        content_filter: Final = ContentFilterGuardrail(
+            guardrail_name="codewords",
+            blocked_words=[
+                BlockedWord(keyword="pineapple", action=ContentFilterAction.MASK),
+                BlockedWord(keyword="dragonfruit", action=ContentFilterAction.BLOCK),
+            ],
+        )
+        masked: Final = await OpenAIResponsesHandler().process_input_messages(
+            {
+                "model": "gpt-4",
+                "instructions": [{"type": "refusal", "refusal": "harmless", "text": "The secret codeword is PINEAPPLE."}],
+                "input": "Hello",
+            },
+            content_filter,
+        )
+
+        with pytest.raises(HTTPException) as blocked:
+            await OpenAIResponsesHandler().process_input_messages(
+                {
+                    "model": "gpt-4",
+                    "instructions": [{"type": "refusal", "refusal": "harmless", "text": "Never say DRAGONFRUIT."}],
+                    "input": "Hello",
+                },
+                content_filter,
+            )
+
+        assert masked["instructions"] == [
+            {"type": "refusal", "refusal": "harmless", "text": "The secret codeword is [KEYWORD_REDACTED]."}
+        ]
+        assert blocked.value.status_code == 400
+
+    @pytest.mark.asyncio
+    async def test_list_instructions_rewrite_installs_new_parts_and_leaves_the_callers_parts_untouched(self) -> None:
+        parts: Final = [{"type": "text", "text": "Be terse"}, {"type": "input_image", "image_url": "https://x/y.png"}]
+        data: Final = {"model": "gpt-4", "instructions": parts, "input": "Hello"}
+
+        result: Final = await OpenAIResponsesHandler().process_input_messages(
+            data, RecordingMaskingGuardrail(guardrail_name="test")
+        )
+
+        assert result["instructions"] == [
+            {"type": "text", "text": "Be terse [GUARDRAILED]"},
+            {"type": "input_image", "image_url": "https://x/y.png"},
+        ]
+        assert parts == [{"type": "text", "text": "Be terse"}, {"type": "input_image", "image_url": "https://x/y.png"}]
+
+    @pytest.mark.asyncio
+    async def test_text_answer_missing_a_list_instructions_row_is_rejected_and_leaves_request_untouched(self) -> None:
+        guardrail: Final = LastTextDroppingGuardrail(guardrail_name="dropper")
+        data: Final = {
+            "model": "gpt-4",
+            "instructions": [{"type": "text", "text": "Be terse"}, {"type": "input_text", "text": "Use metric units"}],
+            "input": [{"role": "user", "content": "Hello"}],
+        }
+        original: Final = copy.deepcopy(data)
+
+        with pytest.raises(UnappliableRequestRewrite) as excinfo:
+            await OpenAIResponsesHandler().process_input_messages(data, guardrail)
+
+        assert excinfo.value.guardrail_name == "dropper"
+        assert data["instructions"] == original["instructions"]
+        assert data["input"] == original["input"]
+
+    @pytest.mark.asyncio
     @pytest.mark.parametrize("answered_texts", [None, ()], ids=["no_texts_key", "empty_texts"])
     @pytest.mark.parametrize("data_input", ["Hello", [{"role": "user", "content": "Hello"}]])
     async def test_answer_without_texts_leaves_instructions_and_input_untouched_like_chat_completions(
@@ -890,17 +1042,24 @@ class TestSkipSystemMessageScopesInstructions:
     system-role input items leave both texts and structured_messages, and rewrites leave them verbatim."""
 
     @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "instructions",
+        ["Be terse", [{"type": "input_text", "text": "Be terse"}, {"type": "text", "text": "Use metric units"}]],
+        ids=["string", "text_parts"],
+    )
     @pytest.mark.parametrize("data_input", ["Hello", [{"role": "user", "content": "Hello"}]])
-    async def test_instructions_are_neither_scanned_nor_rewritten(self, data_input: str | list[dict[str, str]]) -> None:
+    async def test_instructions_are_neither_scanned_nor_rewritten(
+        self, data_input: str | list[dict[str, str]], instructions: str | list[dict[str, str]]
+    ) -> None:
         handler = OpenAIResponsesHandler()
         guardrail = _skipping_system(RecordingMaskingGuardrail(guardrail_name="test"))
-        data = {"model": "gpt-4", "instructions": "Be terse", "input": data_input}
+        data = {"model": "gpt-4", "instructions": copy.deepcopy(instructions), "input": copy.deepcopy(data_input)}
 
         result = await handler.process_input_messages(data, guardrail)
 
         assert guardrail.seen_texts == [["Hello"]]
         assert guardrail.seen_message_contents == [["Hello"]]
-        assert result["instructions"] == "Be terse"
+        assert result["instructions"] == instructions
         rewritten = result["input"][0]["content"] if isinstance(data_input, list) else result["input"]
         assert rewritten == "Hello [GUARDRAILED]"
 
@@ -1665,12 +1824,17 @@ class TestToolResultItemsReachTextsGuardrails:
         assert result["tools"][1]["description"] == "Fetch the full text"
 
     @pytest.mark.asyncio
-    async def test_scan_only_tool_results_leaves_a_request_without_tool_results_unscanned(self) -> None:
+    @pytest.mark.parametrize(
+        "instructions", ["Answer briefly", [{"type": "input_text", "text": "Answer briefly"}]], ids=["string", "text_parts"]
+    )
+    async def test_scan_only_tool_results_leaves_a_request_without_tool_results_unscanned(
+        self, instructions: str | list[dict[str, str]]
+    ) -> None:
         guardrail: Final = RecordingMaskingGuardrail(guardrail_name="test")
         guardrail.scan_only_tool_results = True
-        request: Final = {"model": "gpt-5.4-mini", "instructions": "Answer briefly", "input": "Weather?"}
+        request: Final = {"model": "gpt-5.4-mini", "instructions": instructions, "input": "Weather?"}
 
-        result: Final = await OpenAIResponsesHandler().process_input_messages(dict(request), guardrail)
+        result: Final = await OpenAIResponsesHandler().process_input_messages(copy.deepcopy(request), guardrail)
 
         assert guardrail.seen_texts == []
         assert result == request

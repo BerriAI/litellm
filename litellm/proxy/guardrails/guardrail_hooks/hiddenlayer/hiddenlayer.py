@@ -627,11 +627,9 @@ class HiddenlayerGuardrailV2(CustomGuardrail):
             for message in modified_messages:
                 content = message.get("content", "")
                 if isinstance(content, list):
-                    text_parts = [
-                        item["text"] for item in content if isinstance(item, dict) and item.get("type") == "text"
-                    ]
-                    if text_parts:
-                        new_texts.append(" ".join(text_parts))
+                    new_texts.extend(
+                        item["text"] for item in content if isinstance(item, dict) and isinstance(item.get("text"), str)
+                    )
                 elif content:
                     new_texts.append(content)
 

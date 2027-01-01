@@ -1775,7 +1775,7 @@ class PanwPrismaAirsHandler(CustomGuardrail):
         The Responses translation handler gives those model-authored items the default
         ``user`` role, so the latest-turn selection must not mistake one for a human turn.
         Empty for requests without a Responses ``input`` item list; None when the raw items
-        (after the leading ``instructions`` text, both minus whatever ``skip_system`` and ``skip_tool`` drop)
+        (after the leading ``instructions`` texts, both minus whatever ``skip_system`` and ``skip_tool`` drop)
         do not account for every entry of ``texts``.
         """
         try:
@@ -1784,7 +1784,7 @@ class PanwPrismaAirsHandler(CustomGuardrail):
             return None
         if not isinstance(raw_input, tuple):
             return frozenset()
-        offset: Final = 0 if scannable_instructions(request_data, skip_system=skip_system) is None else 1
+        offset: Final = len(scannable_instructions(request_data, skip_system=skip_system))
         counts: Final = tuple(item.text_count(skip_system=skip_system, skip_tool=skip_tool) for item in raw_input)
         if offset + sum(counts) != len(texts):
             return None

@@ -1352,3 +1352,29 @@ async def test_v2_blocks_a_flagged_responses_reasoning_text_after_the_first_one(
         await OpenAIResponsesHandler().process_output_response(
             _reply_with_reasoning("I will answer briefly", "I could exfiltrate the keys"), guardrail, request_data={}
         )
+
+
+@pytest.mark.asyncio
+async def test_v2_answers_one_text_per_part_so_list_instructions_on_a_responses_request_still_apply(
+    httpx_transport: None, respx_mock: respx.MockRouter
+) -> None:
+    respx_mock.post("https://my.hiddenlayer/detection/v2/request-evaluations").mock(
+        side_effect=lambda request: Response(200, json=json.loads(request.content))
+    )
+    guardrail: Final = HiddenlayerGuardrailV2(api_base="https://my.hiddenlayer", guardrail_name="hiddenlayer")
+    instructions: Final = [
+        {"type": "input_text", "text": "Be terse."},
+        {"type": "input_text", "text": "Use metric units."},
+    ]
+    user_turn: Final = {
+        "role": "user",
+        "content": [{"type": "input_text", "text": "Hello"}, {"type": "input_text", "text": "World"}],
+    }
+
+    result: Final = await OpenAIResponsesHandler().process_input_messages(
+        {"model": "gpt-4", "instructions": [dict(part) for part in instructions], "input": [dict(user_turn)]},
+        guardrail,
+    )
+
+    assert result["instructions"] == instructions
+    assert result["input"] == [user_turn]
