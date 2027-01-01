@@ -405,7 +405,7 @@ describe("AddPassThroughEndpoint submit payload", () => {
     expect(lastPayload()).toStrictEqual(reopenedPayload);
   });
 
-  it("ignores stale server errors from an in-flight submit after the modal is cancelled and reopened", async () => {
+  it("disables Cancel and blocks dialog dismiss while a submit request is in flight", async () => {
     let rejectPost!: (error: unknown) => void;
     apiPost.mockImplementationOnce(
       () =>
@@ -422,18 +422,17 @@ describe("AddPassThroughEndpoint submit payload", () => {
     await submit(user);
     await waitFor(() => expect(apiPost).toHaveBeenCalledTimes(1));
 
-    await user.click(screen.getByRole("button", { name: "Cancel" }));
-    await openModal(user);
-    fireEvent.change(screen.getByPlaceholderText("bria"), { target: { value: "fresh" } });
+    const cancelButton = screen.getByRole("button", { name: "Cancel" });
+    expect(cancelButton).toBeDisabled();
+    expect(screen.queryByRole("button", { name: "Close" })).not.toBeInTheDocument();
 
-    rejectPost(
-      new ApiError("Validation error", 422, {
-        detail: [{ loc: ["body", "target"], msg: "Stale target error" }],
-      }),
-    );
+    await user.keyboard("{Escape}");
+    expect(screen.getByRole("dialog")).toBeInTheDocument();
 
-    await waitFor(() => expect(screen.getByRole("button", { name: "Add Pass-Through Endpoint" })).toBeEnabled());
-    expect(screen.queryByText("Stale target error")).not.toBeInTheDocument();
-    expect(screen.getByPlaceholderText("bria")).toHaveValue("/fresh");
+    rejectPost(new ApiError("Validation error", 422, { detail: [{ loc: ["body", "target"], msg: "Bad target" }] }));
+
+    expect(await screen.findByText("Bad target")).toBeVisible();
+    expect(cancelButton).toBeEnabled();
+    expect(screen.getByRole("button", { name: "Close" })).toBeInTheDocument();
   });
 });

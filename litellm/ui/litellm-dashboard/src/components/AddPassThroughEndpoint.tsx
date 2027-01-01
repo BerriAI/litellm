@@ -1,6 +1,6 @@
 "use client";
 
-import React, { useCallback, useRef, useState } from "react";
+import React, { useCallback, useState } from "react";
 import { CircleHelp, Info, Plug } from "lucide-react";
 import { Alert, AlertDescription, AlertTitle } from "@/components/shared/Alert";
 import { type FieldPath, useWatch } from "react-hook-form";
@@ -146,7 +146,6 @@ const AddPassThroughEndpoint: React.FC<AddFallbacksProps> = ({
   const { t } = useTranslation();
   const [isModalVisible, setIsModalVisible] = useState(false);
   const [guardrails, setGuardrails] = useState<GuardrailSettings>({});
-  const submitSessionRef = useRef(0);
   const form = useZodForm(passThroughFormSchema, {
     defaultValues: emptyFormValues,
     mode: "onTouched",
@@ -158,16 +157,8 @@ const AddPassThroughEndpoint: React.FC<AddFallbacksProps> = ({
   const includeSubpath = useWatch({ control: form.control, name: "include_subpath" });
   const selectedMethods = useWatch({ control: form.control, name: "methods" }) ?? [];
 
-  const handleCancel = () => {
-    submitSessionRef.current += 1;
-    form.reset(emptyFormValues);
-    setGuardrails({});
-    setIsModalVisible(false);
-  };
-
   const addPassThrough = useCallback(
     async (values: PassThroughFormValues) => {
-      const sessionId = submitSessionRef.current;
       form.clearErrors("root.serverError");
       try {
         const formValues: CreatePassThroughEndpointRequest = {
@@ -191,15 +182,10 @@ const AddPassThroughEndpoint: React.FC<AddFallbacksProps> = ({
         setPassThroughItems((prev) => [...prev, createdEndpoint]);
 
         toast.success(t("addPassThrough.toasts.created"));
-        if (submitSessionRef.current === sessionId) {
-          form.reset(emptyFormValues);
-          setGuardrails({});
-          setIsModalVisible(false);
-        }
+        form.reset(emptyFormValues);
+        setGuardrails({});
+        setIsModalVisible(false);
       } catch (error) {
-        if (submitSessionRef.current !== sessionId) {
-          return;
-        }
         applyServerErrors(error, form, {
           fieldMap: PASS_THROUGH_SERVER_FIELD_MAP,
           fallbackMessage: t("addPassThrough.toasts.createFailed", { error: "" }).replace(/[:：]\s*$/, ""),
@@ -211,14 +197,30 @@ const AddPassThroughEndpoint: React.FC<AddFallbacksProps> = ({
 
   const { isSubmitting, onSubmit } = useFormSubmitLock(form, addPassThrough);
 
+  const handleCancel = () => {
+    if (isSubmitting) return;
+    form.reset(emptyFormValues);
+    setGuardrails({});
+    setIsModalVisible(false);
+  };
+
   return (
     <TooltipProvider>
       <div>
         <Button className="mx-auto mb-4 mt-4" onClick={() => setIsModalVisible(true)}>
           {t("addPassThrough.openButton")}
         </Button>
-        <Dialog open={isModalVisible} onOpenChange={(open) => !open && handleCancel()}>
-          <DialogContent className="top-8 max-h-[calc(100dvh-4rem)] translate-y-0 overflow-y-auto sm:max-w-[1000px]">
+        <Dialog
+          open={isModalVisible}
+          disablePointerDismissal={isSubmitting}
+          onOpenChange={(open) => {
+            if (!open) handleCancel();
+          }}
+        >
+          <DialogContent
+            showCloseButton={!isSubmitting}
+            className="top-8 max-h-[calc(100dvh-4rem)] translate-y-0 overflow-y-auto sm:max-w-[1000px]"
+          >
             <DialogHeader>
               <div className="flex items-center space-x-3 border-b border-border pb-4">
                 <Plug className="size-5 text-info" />
@@ -468,7 +470,7 @@ const AddPassThroughEndpoint: React.FC<AddFallbacksProps> = ({
                 <FormErrorAlert message={form.formState.errors.root?.serverError?.message} />
 
                 <div className="flex items-center justify-end space-x-3 border-t border-border pt-6">
-                  <Button type="button" variant="outline" onClick={handleCancel}>
+                  <Button type="button" variant="outline" disabled={isSubmitting} onClick={handleCancel}>
                     {t("addPassThrough.cancel")}
                   </Button>
                   <FormSubmitButton isSubmitting={isSubmitting} submittingLabel={t("addPassThrough.creating")}>
