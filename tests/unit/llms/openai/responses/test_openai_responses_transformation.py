@@ -5450,10 +5450,23 @@ def test_a_system_first_openai_compatible_deployment_sends_a_continued_turns_ins
     )
 
 
-def test_a_system_first_openai_compatible_deployment_keeps_a_first_turns_leading_system_item_in_input() -> None:
-    request: Final = _responses_request_sent(_FIREWORKS_API_BASE, _SYSTEM_FIRST_DEPLOYMENT, _CONTINUED_TURN_INPUT)
+@pytest.mark.parametrize(
+    ("role", "leading_item_sent"),
+    [
+        ("system", _CONTINUED_TURN_INPUT[0]),
+        ("developer", {"type": "message", "role": "system", "content": "Reply in French."}),
+    ],
+)
+def test_a_system_first_openai_compatible_deployment_sends_a_first_turns_lone_leading_instruction_as_a_system_item(
+    role: str, leading_item_sent: Mapping[str, str]
+) -> None:
+    request: Final = _responses_request_sent(
+        _FIREWORKS_API_BASE,
+        _SYSTEM_FIRST_DEPLOYMENT,
+        ({"role": role, "content": "Reply in French."}, _CONTINUED_TURN_INPUT[1]),
+    )
 
-    assert ("instructions" in request, request["input"]) == (False, list(_CONTINUED_TURN_INPUT))
+    assert ("instructions" in request, request["input"]) == (False, [leading_item_sent, _CONTINUED_TURN_INPUT[1]])
 
 
 _LATER_SYSTEM_ITEM_AS_USER: Final = {

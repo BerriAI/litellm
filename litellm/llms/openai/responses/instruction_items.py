@@ -178,6 +178,10 @@ def has_instruction_items(input: str | ResponseInputParam, from_index: int) -> b
     return isinstance(input, list) and any(_role(item) in _INSTRUCTION_ROLES for item in input[from_index:])
 
 
+def leads_with_a_developer_item(input: str | ResponseInputParam) -> bool:
+    return isinstance(input, list) and bool(input) and _role(input[0]) == "developer"
+
+
 def _items_as_user_turns(items: Sequence[ResponseInputItemParam]) -> ResponseInputParam:
     return [*_conversation_with_system_items_as_user(tuple(_developer_item_as(item, "system") for item in items))]
 

@@ -25,7 +25,6 @@ GPT_5_4_TEST_CASE: Final = TranslationTestCase(
             "instructions": "You are a terse assistant.",
             "max_output_tokens": 64,
         },
-        role="developer",
     ),
     mock_provider_response={
         "id": "resp_0d51005efcef0683006ac3f00d0a3087d098c079bde6c6ee3c",
@@ -124,7 +123,6 @@ GPT_5_6_SOL_TEST_CASE: Final = TranslationTestCase(
             "instructions": "You are a terse assistant.",
             "max_output_tokens": 64,
         },
-        role="developer",
     ),
     mock_provider_response={
         "id": "resp_006b1d3db27ce558006ac3f0119c5887d0b0fda575ab760d9d",
@@ -223,7 +221,6 @@ GPT_5_6_LUNA_TEST_CASE: Final = TranslationTestCase(
             "instructions": "You are a terse assistant.",
             "max_output_tokens": 64,
         },
-        role="developer",
     ),
     mock_provider_response={
         "id": "resp_0fc0133ee7ba1828006ac3f015182c87d0bbc9b785a3a5a335",

@@ -343,7 +343,7 @@ def system_item(*, marked: bool, endpoint: Endpoint) -> dict[str, JsonValue]:
     content: Final[list[JsonValue]] = [{**part, "prompt_cache_breakpoint": EXPLICIT} if marked else part]
     if endpoint == "responses":
         return {"role": "system", "content": content}
-    return {"type": "message", "role": "system", "content": content}
+    return {"type": "message", "role": "developer", "content": content}
 
 
 def user_item(text: str, endpoint: Endpoint) -> dict[str, JsonValue]:

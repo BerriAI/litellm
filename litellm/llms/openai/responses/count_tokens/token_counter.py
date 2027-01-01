@@ -270,7 +270,7 @@ def _chat_bridge_request_parts(
         )
     system_item: Final = {
         "type": "message",
-        "role": "system",
+        "role": "developer",
         "content": [{"type": "input_text", "text": system_instructions}],
     }
     return OpenAICountTokensConfig.count_request_parts([system_item, *input_items], caller, tools, text)
@@ -338,6 +338,7 @@ def _bridged_chat_request_parts(
                 drop_params=True,
                 target_trims_breakpoints=drops_unsupported_params(request_params.get("drop_params")),
                 preserve_system_instructions=_chat_bridge_keeps_system_in_instructions(request_params),
+                system_as_developer=True,
                 include_namespace=True,
                 replay_openai_history=replays_responses_history(LlmProviders.OPENAI.value),
             )

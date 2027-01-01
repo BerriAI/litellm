@@ -25,7 +25,6 @@ GPT_5_6_SOL_TEST_CASE: Final = TranslationTestCase(
             "instructions": "You are a terse assistant.",
             "max_output_tokens": 64,
         },
-        role="developer",
     ),
     mock_provider_response={
         "id": "resp_0879800c1455ba3d006ac3f0427c4c87d0a632b130c8c464ea",

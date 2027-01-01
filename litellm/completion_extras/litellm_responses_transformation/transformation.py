@@ -1609,6 +1609,7 @@ class LiteLLMResponsesTransformationHandler(CompletionTransformationBridge):
         keep_prompt_cache_breakpoints: bool = False,
         keep_system_order: bool = False,
         preserve_system_instructions: bool = True,
+        system_as_developer: bool = False,
         replay_tool_search: bool = False,
         include_namespace: bool = False,
         replay_to: ReasoningReplayTarget | None = None,
@@ -1620,6 +1621,7 @@ class LiteLLMResponsesTransformationHandler(CompletionTransformationBridge):
             target_trims_breakpoints=target_trims_breakpoints,
             keep_system_order=keep_system_order,
             preserve_system_instructions=preserve_system_instructions,
+            system_as_developer=system_as_developer,
             replay_tool_search=replay_tool_search,
             include_namespace=include_namespace,
             replay_to=replay_to,
@@ -1640,6 +1642,7 @@ class LiteLLMResponsesTransformationHandler(CompletionTransformationBridge):
         target_trims_breakpoints: bool = True,
         keep_system_order: bool = False,
         preserve_system_instructions: bool = True,
+        system_as_developer: bool = False,
         replay_tool_search: bool = False,
         include_namespace: bool = False,
         replay_to: ReasoningReplayTarget | None = None,
@@ -1689,7 +1692,7 @@ class LiteLLMResponsesTransformationHandler(CompletionTransformationBridge):
                     input_items.append(
                         {
                             "type": "message",
-                            "role": role,
+                            "role": "developer" if system_as_developer else role,
                             "content": self._convert_content_to_responses_format(
                                 content,
                                 role,
@@ -1952,9 +1955,8 @@ class LiteLLMResponsesTransformationHandler(CompletionTransformationBridge):
             on_bedrock_responses
             and litellm.BedrockOpenAIResponsesConfig.system_prompt_changed_since_last_turn(messages)
         )
-        supports_system_input: Final = provider in _SYSTEM_INPUT_PROVIDERS or (
-            on_bedrock_responses and not system_prompt_changed
-        )
+        sends_developer_items: Final = provider in _SYSTEM_INPUT_PROVIDERS or on_bedrock_responses
+        supports_system_input: Final = sends_developer_items and not system_prompt_changed
         source_messages: Final = list(_leading_system_text_as_strings(messages)) if system_prompt_changed else messages
         supports_prompt_cache_breakpoint: Final = any(
             supports_openai_prompt_cache_breakpoint(name, provider, model_info) for name in named_models
@@ -1985,6 +1987,7 @@ class LiteLLMResponsesTransformationHandler(CompletionTransformationBridge):
             keep_prompt_cache_breakpoints=supports_prompt_cache_breakpoint,
             keep_system_order=marked_a_system_string,
             preserve_system_instructions=preserve_system_instructions or not supports_system_input,
+            system_as_developer=sends_developer_items,
             replay_tool_search=_requests_tool_search(cast(object, optional_params)),  # cast-ok: upcast
             include_namespace=True,
             replay_to=ReasoningReplayTarget(origin=reasoning_origin_for(provider, model)),
@@ -2010,7 +2013,7 @@ class LiteLLMResponsesTransformationHandler(CompletionTransformationBridge):
             [
                 {
                     "type": "message",
-                    "role": "system",
+                    "role": "developer" if sends_developer_items else "system",
                     "content": [{"type": "input_text", "text": converted_instructions}],
                 },
                 *target_input_items,

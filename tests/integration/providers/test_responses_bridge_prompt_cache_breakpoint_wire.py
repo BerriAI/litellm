@@ -155,7 +155,7 @@ def test_openai_sdk_stream_carries_the_system_list_marker(bridge: _Bridge) -> No
     assert streamed == rv.answer(marker), chunks
     request: Final = pcb.posted(bridge.wire, marker)
     _wire_body(request, stream=True)
-    (system_block,) = pcb.content_of(pcb.input_items(request), "system")
+    (system_block,) = pcb.content_of(pcb.input_items(request), "developer")
     assert system_block["type"] == "input_text" and system_block["text"] == "sys", system_block
     pcb.assert_marker(system_block, pcb.EXPLICIT)
     bridge.spend.landed(bridge.on, raw.headers["x-litellm-call-id"], marker)
@@ -316,7 +316,7 @@ def test_injected_system_marker_survives_a_trailing_audio_block(bridge: _Bridge)
     request: Final = pcb.posted(bridge.wire, marker)
     body: Final = _wire_body(request)
     assert body["prompt_cache_options"] == {"mode": "explicit"}, body
-    (system_block,) = pcb.content_of(pcb.input_items(request), "system")
+    (system_block,) = pcb.content_of(pcb.input_items(request), "developer")
     assert system_block == {"type": "input_text", "text": "sys", "prompt_cache_breakpoint": pcb.EXPLICIT}, system_block
     bridge.spend.landed(bridge.injecting_on, call_id, marker)
 
@@ -331,7 +331,7 @@ def test_injected_marker_on_a_string_system_message(bridge: _Bridge) -> None:
     request: Final = pcb.posted(bridge.wire, marker)
     body: Final = _wire_body(request)
     assert body["prompt_cache_options"] == {"mode": "explicit"}, body
-    system_block: Final = pcb.single_block(pcb.input_items(request), "system")
+    system_block: Final = pcb.single_block(pcb.input_items(request), "developer")
     assert system_block == {"type": "input_text", "text": "Answer briefly", "prompt_cache_breakpoint": pcb.EXPLICIT}
     bridge.spend.landed(bridge.injecting_off, call_id, marker)
 
@@ -603,7 +603,7 @@ def test_openai_sdk_chat_cache_control_with_a_tool_and_reasoning_reaches_the_res
     request: Final = pcb.posted(bridge.wire, marker)
     body: Final = _wire_body(request)
     assert [tool["name"] for tool in rv.ITEMS.validate_python(body["tools"])] == ["lookup"], body
-    assert pcb.content_of(pcb.input_items(request), "system") == [expected_system], body
+    assert pcb.content_of(pcb.input_items(request), "developer") == [expected_system], body
     assert b"cache_control" not in request.body, request.body
 
 

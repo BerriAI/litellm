@@ -54,6 +54,7 @@ from litellm.llms.openai.chat.gpt_reasoning_transformation import (
 from litellm.llms.openai.responses.instruction_items import (
     SystemItemPlacement,
     has_instruction_items,
+    leads_with_a_developer_item,
     system_first_input_and_params,
 )
 from litellm.llms.vertex_ai.gemini.web_search_calls import is_gemini_web_search_call
@@ -739,11 +740,12 @@ class OpenAIResponsesAPIConfig(BaseResponsesAPIConfig):
     ) -> SystemItemPlacement | None:
         continues_conversation: Final = request_params.get("previous_response_id") is not None
         sets_instructions: Final = bool(request_params.get("instructions"))
+        items: Final = self._validate_input_param(input)
         places_system_items_first: Final = (
             self.custom_llm_provider is LlmProviders.OPENAI
             and not self._targets_openai_api(litellm_params)
             and has_instruction_items(
-                self._validate_input_param(input), 0 if continues_conversation or sets_instructions else 1
+                items, 0 if continues_conversation or sets_instructions or leads_with_a_developer_item(items) else 1
             )
             and declares_system_first(model, LlmProviders.OPENAI.value, deployment_model_info(litellm_params))
         )

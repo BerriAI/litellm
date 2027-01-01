@@ -31,7 +31,7 @@ GPT_6_1_SOL_PARAMS_BASE: Final = replace(
         "input": [
             {
                 "type": "message",
-                "role": "system",
+                "role": "developer",
                 "content": [{"type": "input_text", "text": "You are a terse assistant."}],
             },
             {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "Say hello."}]},

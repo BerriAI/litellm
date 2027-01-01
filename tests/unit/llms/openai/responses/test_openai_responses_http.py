@@ -452,7 +452,7 @@ def test_codex_chat_completion_stream_strips_cache_control_and_transforms_tools(
     assert request_body["input"] == [
         {
             "type": "message",
-            "role": "system",
+            "role": "developer",
             "content": [{"type": "input_text", "text": "Use tools carefully."}],
         },
         {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "Find the value."}]}

@@ -786,7 +786,7 @@ async def _openai_format_count_body(
 def _system_turns(body: Mapping[str, JsonValue]) -> list[JsonValue]:
     sent_input: Final = body["input"]
     assert isinstance(sent_input, list)
-    return [item for item in sent_input if isinstance(item, dict) and item.get("role") == "system"]
+    return [item for item in sent_input if isinstance(item, dict) and item.get("role") in ("system", "developer")]
 
 
 @pytest.mark.asyncio

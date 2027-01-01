@@ -241,7 +241,7 @@ def test_injected_system_marker_lands_on_a_trailing_audio_part_without_drop_para
     call_id: Final = _completion(_chat(bridge, bridge.injecting_off, [system, _user(marker)]), marker)
     request: Final = _wire_request(bridge, marker)
     assert pcb.body_of(request)["prompt_cache_options"] == {"mode": "explicit"}, request.body
-    system_content: Final = pcb.content_of(pcb.input_items(request), "system")
+    system_content: Final = pcb.content_of(pcb.input_items(request), "developer")
     assert system_content == [
         {"type": "input_text", "text": "sys"},
         pcb.marked(_audio_on_wire(dict(pcb.AUDIO_PAYLOAD)), pcb.EXPLICIT),

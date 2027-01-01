@@ -214,7 +214,7 @@ def _expected_multimodal_input(marker: str) -> list[JsonValue]:
     return [
         {
             "type": "message",
-            "role": "system",
+            "role": "developer",
             "content": [
                 {"type": "input_text", "text": _prompt(marker, "system"), "prompt_cache_breakpoint": _BREAKPOINT}
             ],

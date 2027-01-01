@@ -1,12 +1,10 @@
 from collections.abc import Mapping
-from typing import Final, Literal
+from typing import Final
 
 from pydantic import JsonValue
 
 
-def with_leading_system_message(
-    request: Mapping[str, JsonValue], *, role: Literal["system", "developer"] = "system"
-) -> dict[str, JsonValue]:
+def with_leading_system_message(request: Mapping[str, JsonValue]) -> dict[str, JsonValue]:
     instructions: Final = request["instructions"]
     items: Final = request["input"]
     assert isinstance(instructions, str), request
@@ -14,7 +12,7 @@ def with_leading_system_message(
     return {
         **{key: value for key, value in request.items() if key != "instructions"},
         "input": [
-            {"type": "message", "role": role, "content": [{"type": "input_text", "text": instructions}]},
+            {"type": "message", "role": "developer", "content": [{"type": "input_text", "text": instructions}]},
             *items,
         ],
     }
