@@ -1,19 +1,17 @@
-import { LoaderCircle } from "lucide-react";
 import React from "react";
 import { useTranslation } from "react-i18next";
 
+import type { RetryPolicy } from "@/app/(dashboard)/hooks/routerSettings/useUpdateRetryPolicy";
+import { FormErrorAlert } from "@/components/shared/form/FormErrorAlert";
+import { FormFooter } from "@/components/shared/form/FormFooter";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 
-interface GlobalRetryPolicyObject {
-  [retryPolicyKey: string]: number;
-}
-
-interface RetryPolicyObject {
-  [key: string]: { [retryPolicyKey: string]: number } | undefined;
-}
+type RetryPolicyKey = keyof RetryPolicy;
+type GlobalRetryPolicyObject = RetryPolicy;
+type RetryPolicyObject = Record<string, RetryPolicy>;
 
 interface ModelRetrySettingsTabProps {
   selectedModelGroup: string | null;
@@ -25,10 +23,13 @@ interface ModelRetrySettingsTabProps {
   modelGroupRetryPolicy: RetryPolicyObject | null;
   setModelGroupRetryPolicy: React.Dispatch<React.SetStateAction<RetryPolicyObject | null>>;
   handleSaveRetrySettings: () => void;
+  onSubmit?: React.FormEventHandler<HTMLFormElement>;
   isSaving?: boolean;
+  serverError?: string;
+  savedMessage?: string;
 }
 
-const retryPolicyMap: Record<string, string> = {
+const retryPolicyMap: Record<string, RetryPolicyKey> = {
   "BadRequestError (400)": "BadRequestErrorRetries",
   "AuthenticationError  (401)": "AuthenticationErrorRetries",
   "TimeoutError (408)": "TimeoutErrorRetries",
@@ -52,7 +53,10 @@ const ModelRetrySettingsTab = ({
   modelGroupRetryPolicy,
   setModelGroupRetryPolicy,
   handleSaveRetrySettings,
+  onSubmit,
   isSaving = false,
+  serverError,
+  savedMessage,
 }: ModelRetrySettingsTabProps) => {
   const { t } = useTranslation();
   const isGlobalScope = selectedModelGroup === "global";
@@ -61,12 +65,12 @@ const ModelRetrySettingsTab = ({
     ...availableModelGroups.map((group) => ({ value: group, label: group })),
   ];
 
-  const setGlobalValue = (retryPolicyKey: string, value: number | null) => {
+  const setGlobalValue = (retryPolicyKey: RetryPolicyKey, value: number | null) => {
     if (value == null) return;
     setGlobalRetryPolicy((prev) => ({ ...(prev ?? {}), [retryPolicyKey]: value }));
   };
 
-  const setModelOverride = (retryPolicyKey: string, value: number | null) => {
+  const setModelOverride = (retryPolicyKey: RetryPolicyKey, value: number | null) => {
     setModelGroupRetryPolicy((prev) => {
       const groupPolicy = { ...(prev?.[selectedModelGroup!] ?? {}) };
       if (value == null) {
@@ -78,15 +82,24 @@ const ModelRetrySettingsTab = ({
     });
   };
 
-  const handleRetryCountChange = (retryPolicyKey: string, rawValue: string) => {
+  const handleRetryCountChange = (retryPolicyKey: RetryPolicyKey, rawValue: string) => {
     const value = rawValue === "" ? null : Number(rawValue);
     if (value !== null && !isValidRetryCount(value)) return;
     if (isGlobalScope) setGlobalValue(retryPolicyKey, value);
     else setModelOverride(retryPolicyKey, value);
   };
 
+  const handleFormSubmit: React.FormEventHandler<HTMLFormElement> = (event) => {
+    if (onSubmit) {
+      onSubmit(event);
+      return;
+    }
+    event.preventDefault();
+    handleSaveRetrySettings();
+  };
+
   return (
-    <div className="space-y-6">
+    <form onSubmit={handleFormSubmit} noValidate className="space-y-6">
       <div className="flex items-center gap-3">
         <Label htmlFor="retry-policy-scope">{t("modelsAndEndpoints.modelRetrySettingsTab.scopeLabel")}</Label>
         <div className="w-48">
@@ -155,7 +168,12 @@ const ModelRetrySettingsTab = ({
                     onChange={(event) => handleRetryCountChange(retryPolicyKey, event.currentTarget.value)}
                   />
                   {!isGlobalScope && hasOverride && (
-                    <Button variant="ghost" size="xs" onClick={() => setModelOverride(retryPolicyKey, null)}>
+                    <Button
+                      type="button"
+                      variant="ghost"
+                      size="xs"
+                      onClick={() => setModelOverride(retryPolicyKey, null)}
+                    >
                       {t("modelsAndEndpoints.modelRetrySettingsTab.reset")}
                     </Button>
                   )}
@@ -165,11 +183,16 @@ const ModelRetrySettingsTab = ({
           })}
         </tbody>
       </table>
-      <Button onClick={handleSaveRetrySettings} disabled={isSaving}>
-        {isSaving && <LoaderCircle className="animate-spin" />}
-        {t("modelsAndEndpoints.modelRetrySettingsTab.save")}
-      </Button>
-    </div>
+
+      <FormErrorAlert message={serverError} />
+
+      <FormFooter
+        isSubmitting={isSaving}
+        submitLabel={t("modelsAndEndpoints.modelRetrySettingsTab.save")}
+        savedMessage={savedMessage}
+        bordered
+      />
+    </form>
   );
 };
 

@@ -4065,9 +4065,15 @@
     },
     "page": {
       "updated": "路由设置已更新",
-      "updateFailed": "更新路由器设置失败：",
+      "updateFailed": "更新路由器设置失败",
       "reset": "重置",
-      "save": "保存更改"
+      "save": "保存更改",
+      "saving": "保存中...",
+      "saved": "已保存"
+    },
+    "validation": {
+      "invalidNumber": "请输入有效的数字。",
+      "invalidJson": "请输入有效的 JSON。"
     },
     "form": {
       "title": "路由设置",
@@ -8214,6 +8220,10 @@
         "notSet": "未设置"
       },
       "update": "更新",
+      "saved": "已保存",
+      "updateFailed": "更新设置失败",
+      "resetFailed": "重置设置失败",
+      "resetField": "重置 {{field}}",
       "listPlaceholder": "用英文逗号分隔多个值",
       "selectDefault": "默认"
     },
@@ -21178,9 +21188,11 @@
       "inheritedValue": "（全局：{{value}}）",
       "retryCountAriaLabel": "{{exceptionType}} 重试次数",
       "reset": "重置",
-      "save": "保存"
+      "save": "保存",
+      "saving": "保存中..."
     },
     "modelRetrySettingsPanel": {
+      "saved": "已保存",
       "toasts": {
         "saved": "重试设置已保存",
         "saveFailed": "重试设置保存失败。"

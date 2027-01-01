@@ -1,20 +1,18 @@
 import { describe, it, expect, vi, beforeEach } from "vitest";
-import { fireEvent, renderWithProviders, screen, waitFor } from "../../../tests/test-utils";
+import { fireEvent, renderWithProviders, screen, testQueryClient, waitFor } from "../../../tests/test-utils";
 import userEvent from "@testing-library/user-event";
 import RouterSettings from "./index";
 
-// The strategy select only renders once getRouterSettingsCall resolves, so awaiting it is how a
-// test knows the loaded settings are on screen.
 const findStrategySelect = () => screen.findByRole("combobox");
 
 vi.mock("@/components/networking", () => ({
-  getCallbacksCall: vi.fn(),
-  getRouterSettingsCall: vi.fn(),
-  setCallbacksCall: vi.fn(),
+  apiClient: {
+    get: vi.fn(),
+    post: vi.fn(),
+  },
 }));
 
-import { getCallbacksCall, getRouterSettingsCall, setCallbacksCall } from "@/components/networking";
-import { toast } from "@/lib/toast";
+import { apiClient } from "@/components/networking";
 
 const mockCallbacksResponse = {
   router_settings: {
@@ -51,15 +49,33 @@ const defaultProps = {
   accessToken: "test-token",
   userRole: "Admin",
   userID: "user-1",
-  modelData: null,
 };
+
+function setupDefaultApiMocks(overrides?: {
+  callbacks?: unknown;
+  routerSettings?: unknown;
+  routerSettingsError?: Error;
+}) {
+  vi.mocked(apiClient.get).mockImplementation(async (path: string) => {
+    if (path === "/get/config/callbacks") {
+      return overrides?.callbacks ?? mockCallbacksResponse;
+    }
+    if (path === "/router/settings") {
+      if (overrides?.routerSettingsError) {
+        throw overrides.routerSettingsError;
+      }
+      return overrides?.routerSettings ?? mockRouterSettingsResponse;
+    }
+    throw new Error(`Unexpected GET ${path}`);
+  });
+  vi.mocked(apiClient.post).mockResolvedValue({});
+}
 
 describe("RouterSettings", () => {
   beforeEach(() => {
+    testQueryClient.clear();
     vi.clearAllMocks();
-    vi.mocked(getCallbacksCall).mockResolvedValue(mockCallbacksResponse);
-    vi.mocked(getRouterSettingsCall).mockResolvedValue(mockRouterSettingsResponse);
-    vi.mocked(setCallbacksCall).mockResolvedValue({});
+    setupDefaultApiMocks();
   });
 
   it("should render nothing when accessToken is null", () => {
@@ -77,14 +93,14 @@ describe("RouterSettings", () => {
     renderWithProviders(<RouterSettings {...defaultProps} />);
 
     await waitFor(() => {
-      expect(getCallbacksCall).toHaveBeenCalledWith("test-token", "user-1", "Admin");
+      expect(apiClient.get).toHaveBeenCalledWith("/get/config/callbacks", { accessToken: "test-token" });
     });
-    expect(getRouterSettingsCall).toHaveBeenCalledWith("test-token");
+    expect(apiClient.get).toHaveBeenCalledWith("/router/settings", { accessToken: "test-token" });
   });
 
   it("should not fetch data when any required prop is missing", () => {
     renderWithProviders(<RouterSettings {...defaultProps} userRole={null} />);
-    expect(getCallbacksCall).not.toHaveBeenCalled();
+    expect(apiClient.get).not.toHaveBeenCalled();
   });
 
   it("should render routing strategies loaded from the API", async () => {
@@ -97,7 +113,7 @@ describe("RouterSettings", () => {
     expect(screen.getByRole("option", { name: /latency-based-routing/ })).toBeInTheDocument();
   });
 
-  it("should call setCallbacksCall with updated settings on Save Changes", async () => {
+  it("should post updated settings on Save Changes and show inline Saved confirmation", async () => {
     const user = userEvent.setup();
     renderWithProviders(<RouterSettings {...defaultProps} />);
 
@@ -105,14 +121,43 @@ describe("RouterSettings", () => {
 
     await user.click(screen.getByRole("button", { name: /save changes/i }));
 
-    expect(setCallbacksCall).toHaveBeenCalledWith(
-      "test-token",
-      expect.objectContaining({
-        router_settings: expect.objectContaining({
-          routing_strategy: "simple-shuffle",
+    await waitFor(() => {
+      expect(apiClient.post).toHaveBeenCalledWith("/config/update", {
+        accessToken: "test-token",
+        body: expect.objectContaining({
+          router_settings: expect.objectContaining({
+            routing_strategy: "simple-shuffle",
+          }),
         }),
-      }),
+      });
+    });
+
+    expect(await screen.findByRole("status")).toHaveTextContent(/saved/i);
+  });
+
+  it("should lock submit while saving so rapid double-clicks only send one request", async () => {
+    const user = userEvent.setup();
+    let resolvePost!: (value: unknown) => void;
+    vi.mocked(apiClient.post).mockImplementation(
+      () =>
+        new Promise((resolve) => {
+          resolvePost = resolve;
+        }),
     );
+
+    renderWithProviders(<RouterSettings {...defaultProps} />);
+    await findStrategySelect();
+
+    const saveButton = screen.getByRole("button", { name: /save changes/i });
+    await user.click(saveButton);
+    await user.click(saveButton);
+
+    expect(apiClient.post).toHaveBeenCalledTimes(1);
+    expect(saveButton).toBeDisabled();
+    expect(saveButton).toHaveAttribute("aria-busy", "true");
+
+    resolvePost({});
+    expect(await screen.findByRole("status")).toHaveTextContent(/saved/i);
   });
 
   it("should send the edited input value, not the loaded one, on Save Changes", async () => {
@@ -122,38 +167,58 @@ describe("RouterSettings", () => {
     await findStrategySelect();
 
     const numRetries = await screen.findByRole("textbox", { name: /num_retries/i });
-    await user.clear(numRetries);
     fireEvent.change(numRetries, { target: { value: "42" } });
 
     await user.click(screen.getByRole("button", { name: /save changes/i }));
 
     await waitFor(() =>
-      expect(setCallbacksCall).toHaveBeenCalledWith(
-        "test-token",
-        expect.objectContaining({
+      expect(apiClient.post).toHaveBeenCalledWith("/config/update", {
+        accessToken: "test-token",
+        body: expect.objectContaining({
           router_settings: expect.objectContaining({ num_retries: 42 }),
         }),
-      ),
+      }),
     );
+  });
+
+  it("should show inline client validation error on invalid number, focus first invalid field, and block submit", async () => {
+    const user = userEvent.setup();
+    renderWithProviders(<RouterSettings {...defaultProps} />);
+
+    await findStrategySelect();
+
+    const numRetries = await screen.findByRole("textbox", { name: /num_retries/i });
+    fireEvent.change(numRetries, { target: { value: "not-a-number" } });
+    fireEvent.blur(numRetries);
+
+    expect(await screen.findByRole("alert")).toBeInTheDocument();
+    expect(numRetries).toHaveAttribute("aria-invalid", "true");
+
+    await user.click(screen.getByRole("button", { name: /save changes/i }));
+
+    expect(apiClient.post).not.toHaveBeenCalled();
+    expect(numRetries).toHaveFocus();
   });
 
   it("keeps Save Changes disabled when the router settings source cannot be loaded", async () => {
     const user = userEvent.setup();
-    vi.mocked(getRouterSettingsCall).mockRejectedValue(new Error("500 Internal Server Error"));
+    setupDefaultApiMocks({ routerSettingsError: new Error("500 Internal Server Error") });
     renderWithProviders(<RouterSettings {...defaultProps} />);
 
     const save = await screen.findByRole("button", { name: /save changes/i });
     expect(save).toBeDisabled();
     expect(save).toHaveAttribute("title", expect.stringContaining("config.yaml"));
     await user.click(save);
-    expect(setCallbacksCall).not.toHaveBeenCalled();
+    expect(apiClient.post).not.toHaveBeenCalled();
   });
 
   it("should leave config.yaml owned keys out of the save payload and still send edited ones", async () => {
     const user = userEvent.setup();
-    vi.mocked(getRouterSettingsCall).mockResolvedValue({
-      ...mockRouterSettingsResponse,
-      source: { num_retries: "config", timeout: "db" },
+    setupDefaultApiMocks({
+      routerSettings: {
+        ...mockRouterSettingsResponse,
+        source: { num_retries: "config", timeout: "db" },
+      },
     });
     renderWithProviders(<RouterSettings {...defaultProps} />);
 
@@ -161,34 +226,26 @@ describe("RouterSettings", () => {
 
     expect(await screen.findByRole("textbox", { name: /num_retries/i })).toBeDisabled();
     const timeout = screen.getByRole("textbox", { name: /timeout/i });
-    await user.clear(timeout);
     fireEvent.change(timeout, { target: { value: "42" } });
 
     await user.click(screen.getByRole("button", { name: /save changes/i }));
 
-    await waitFor(() => expect(setCallbacksCall).toHaveBeenCalledTimes(1));
-    const [, payload] = vi.mocked(setCallbacksCall).mock.calls[0];
-    expect(payload.router_settings).toEqual(expect.objectContaining({ timeout: 42 }));
-    expect(payload.router_settings).not.toHaveProperty("num_retries");
-  });
-
-  it("should show a success notification after saving", async () => {
-    const user = userEvent.setup();
-    renderWithProviders(<RouterSettings {...defaultProps} />);
-
-    await findStrategySelect();
-    await user.click(screen.getByRole("button", { name: /save changes/i }));
-
-    expect(toast.success).toHaveBeenCalledWith("router settings updated successfully");
+    await waitFor(() => expect(apiClient.post).toHaveBeenCalledTimes(1));
+    const [, options] = vi.mocked(apiClient.post).mock.calls[0];
+    const body = (options as { body: { router_settings: Record<string, unknown> } }).body;
+    expect(body.router_settings).toEqual(expect.objectContaining({ timeout: 42 }));
+    expect(body.router_settings).not.toHaveProperty("num_retries");
   });
 
   it("should not render or save routing_groups (owned by the Routing Groups tab)", async () => {
     const user = userEvent.setup();
-    vi.mocked(getCallbacksCall).mockResolvedValue({
-      router_settings: {
-        routing_strategy: "simple-shuffle",
-        num_retries: 3,
-        routing_groups: [{ group_name: "g1", models: ["gpt-4"], routing_strategy: "simple-shuffle" }],
+    setupDefaultApiMocks({
+      callbacks: {
+        router_settings: {
+          routing_strategy: "simple-shuffle",
+          num_retries: 3,
+          routing_groups: [{ group_name: "g1", models: ["gpt-4"], routing_strategy: "simple-shuffle" }],
+        },
       },
     });
     renderWithProviders(<RouterSettings {...defaultProps} />);
@@ -199,23 +256,28 @@ describe("RouterSettings", () => {
     await user.click(screen.getByRole("button", { name: /save changes/i }));
 
     await waitFor(() =>
-      expect(setCallbacksCall).toHaveBeenCalledWith("test-token", {
-        router_settings: expect.not.objectContaining({ routing_groups: expect.anything() }),
+      expect(apiClient.post).toHaveBeenCalledWith("/config/update", {
+        accessToken: "test-token",
+        body: {
+          router_settings: expect.not.objectContaining({ routing_groups: expect.anything() }),
+        },
       }),
     );
   });
 
-  it("should surface an error and not claim success when saving fails", async () => {
+  it("should show a FormErrorAlert and preserve input values when saving fails", async () => {
     const user = userEvent.setup();
-    vi.mocked(setCallbacksCall).mockRejectedValue(new Error("422 Unprocessable Entity"));
+    vi.mocked(apiClient.post).mockRejectedValue(new Error("Invalid router configuration"));
     renderWithProviders(<RouterSettings {...defaultProps} />);
 
     await findStrategySelect();
+    const timeout = await screen.findByRole("textbox", { name: /timeout/i });
+    fireEvent.change(timeout, { target: { value: "99" } });
+
     await user.click(screen.getByRole("button", { name: /save changes/i }));
 
-    await waitFor(() => {
-      expect(toast.fromError).toHaveBeenCalled();
-    });
-    expect(toast.success).not.toHaveBeenCalled();
+    expect(await screen.findByRole("alert")).toHaveTextContent(/invalid router configuration/i);
+    expect(screen.queryByRole("status")).not.toBeInTheDocument();
+    expect(timeout).toHaveValue("99");
   });
 });

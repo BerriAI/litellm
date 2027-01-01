@@ -19,6 +19,9 @@ interface RouterSettingsFormProps {
   availableRoutingStrategies: string[];
   routingStrategyDescriptions: { [key: string]: string };
   routerSettingsSource?: RouterSettingsSource;
+  fieldErrors?: Record<string, string | undefined>;
+  onFieldBlur?: (name: string, value: string) => void;
+  onFieldChange?: (name: string, value: string) => void;
 }
 
 const RouterSettingsForm: React.FC<RouterSettingsFormProps> = ({
@@ -28,6 +31,9 @@ const RouterSettingsForm: React.FC<RouterSettingsFormProps> = ({
   availableRoutingStrategies,
   routingStrategyDescriptions,
   routerSettingsSource = {},
+  fieldErrors,
+  onFieldBlur,
+  onFieldChange,
 }) => {
   const { t } = useTranslation();
   const handleStrategyChange = (strategy: string) => {
@@ -82,6 +88,9 @@ const RouterSettingsForm: React.FC<RouterSettingsFormProps> = ({
         <LatencyBasedConfiguration
           routingStrategyArgs={value.routerSettings["routing_strategy_args"]}
           ownedByConfig={isOwnedByConfig(routerSettingsSource, "routing_strategy_args")}
+          fieldErrors={fieldErrors}
+          onFieldBlur={onFieldBlur}
+          onFieldChange={onFieldChange}
         />
       )}
 
@@ -90,6 +99,9 @@ const RouterSettingsForm: React.FC<RouterSettingsFormProps> = ({
         routerSettings={value.routerSettings}
         routerFieldsMetadata={routerFieldsMetadata}
         routerSettingsSource={routerSettingsSource}
+        fieldErrors={fieldErrors}
+        onFieldBlur={onFieldBlur}
+        onFieldChange={onFieldChange}
       />
     </div>
   );

@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import type { generalSettingsItem } from "./general_settings";
+import type { generalSettingsItem } from "./GeneralSettings";
 import { resetGeneralSetting, toGeneralSettingUpdate } from "./mapper";
 
 const row = (field_name: string, field_type: string, field_value: unknown): generalSettingsItem => ({

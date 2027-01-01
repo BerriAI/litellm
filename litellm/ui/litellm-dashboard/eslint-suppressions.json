@@ -182,7 +182,7 @@
   },
   "src/app/(dashboard)/guardrails-monitor/_components/GuardrailsOverview.tsx": {
     "no-nested-ternary": {
-      "count": 5
+      "count": 2
     }
   },
   "src/app/(dashboard)/guardrails/_components/GuardrailTestPlayground.tsx": {
@@ -684,9 +684,6 @@
     },
     "no-nested-ternary": {
       "count": 8
-    },
-    "react-hooks/preserve-manual-memoization": {
-      "count": 3
     }
   },
   "src/app/(dashboard)/playground/llm_calls/a2a_send_message.tsx": {
@@ -975,14 +972,6 @@
   },
   "src/app/(dashboard)/prompts/_components/variable_textarea.tsx": {
     "local/filename-pascal-case": {
-      "count": 1
-    }
-  },
-  "src/app/(dashboard)/router-settings/_components/general_settings.tsx": {
-    "local/filename-pascal-case": {
-      "count": 1
-    },
-    "no-nested-ternary": {
       "count": 1
     }
   },
@@ -1666,7 +1655,7 @@
       "count": 5
     },
     "no-restricted-syntax": {
-      "count": 130
+      "count": 129
     },
     "prefer-const": {
       "count": 26
@@ -1761,9 +1750,6 @@
   },
   "src/components/router_settings/index.tsx": {
     "local/filename-pascal-case": {
-      "count": 1
-    },
-    "prefer-const": {
       "count": 1
     }
   },

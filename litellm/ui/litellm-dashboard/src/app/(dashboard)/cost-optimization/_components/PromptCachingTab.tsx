@@ -6,10 +6,7 @@ import { useTranslation } from "react-i18next";
 import { getGeneralSettingsCall } from "@/components/networking";
 import AdvancedDatePicker from "@/components/shared/advanced_date_picker";
 import { toast } from "@/lib/toast";
-import {
-  PromptCachingPanel,
-  generalSettingsItem,
-} from "@/app/(dashboard)/router-settings/_components/general_settings";
+import { PromptCachingPanel, generalSettingsItem } from "@/app/(dashboard)/router-settings/_components/GeneralSettings";
 import CacheLeakageCard from "./CacheLeakageCard";
 import PromptCachingRequestsTable from "./PromptCachingRequestsTable";
 import { DailyActivityRange } from "./useDailyActivityRange";

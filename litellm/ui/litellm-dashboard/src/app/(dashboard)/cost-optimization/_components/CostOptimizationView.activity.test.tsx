@@ -37,7 +37,7 @@ vi.mock("@/components/shared/charts", () => ({
   SEQUENTIAL_COLOR_RAMP: ["indigo"],
 }));
 
-vi.mock("@/app/(dashboard)/router-settings/_components/general_settings", () => ({
+vi.mock("@/app/(dashboard)/router-settings/_components/GeneralSettings", () => ({
   PromptCachingPanel: () => <div data-testid="caching-settings" />,
 }));
 

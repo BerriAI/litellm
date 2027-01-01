@@ -4360,9 +4360,15 @@
     },
     "page": {
       "updated": "router settings updated successfully",
-      "updateFailed": "Failed to update router settings: ",
+      "updateFailed": "Failed to update router settings",
       "reset": "Reset",
-      "save": "Save Changes"
+      "save": "Save Changes",
+      "saving": "Saving...",
+      "saved": "Saved"
+    },
+    "validation": {
+      "invalidNumber": "Enter a valid number.",
+      "invalidJson": "Enter valid JSON."
     },
     "form": {
       "title": "Routing Settings",
@@ -8512,6 +8518,10 @@
         "notSet": "Not Set"
       },
       "update": "Update",
+      "saved": "Saved",
+      "updateFailed": "Failed to update setting",
+      "resetFailed": "Failed to reset setting",
+      "resetField": "Reset {{field}}",
       "listPlaceholder": "Comma-separated values",
       "selectDefault": "Default"
     },
@@ -21594,9 +21604,11 @@
       "inheritedValue": "(Global: {{value}})",
       "retryCountAriaLabel": "{{exceptionType}} retry count",
       "reset": "Reset",
-      "save": "Save"
+      "save": "Save",
+      "saving": "Saving..."
     },
     "modelRetrySettingsPanel": {
+      "saved": "Saved",
       "toasts": {
         "saved": "Retry settings saved successfully",
         "saveFailed": "Failed to save retry settings"

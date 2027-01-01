@@ -1,4 +1,4 @@
-import type { generalSettingsItem } from "./general_settings";
+import type { generalSettingsItem } from "./GeneralSettings";
 import { GeneralSettingsRows } from "./schema";
 
 export function mapGeneralSetting(
