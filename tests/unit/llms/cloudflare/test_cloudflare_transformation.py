@@ -205,6 +205,118 @@ def test_validate_environment_sets_bearer_and_content_type():
     assert headers["Content-Type"] == "application/json"
 
 
+def test_transform_request_flattens_content_part_arrays_to_string():
+    config = CloudflareChatConfig()
+    messages = [
+        {
+            "role": "user",
+            "content": [
+                {"type": "text", "text": "Hello"},
+                {"type": "text", "text": "More text"},
+            ],
+        }
+    ]
+
+    body = config.transform_request(
+        model="@cf/meta/llama-2-7b-chat-int8",
+        messages=messages,
+        optional_params={},
+        litellm_params={},
+        headers={},
+    )
+
+    assert body["messages"][0]["content"] == "Hello\nMore text"
+
+
+def test_transform_request_leaves_string_content_untouched():
+    config = CloudflareChatConfig()
+    messages = [
+        {"role": "system", "content": "you are terse"},
+        {"role": "user", "content": "weather in nyc?"},
+    ]
+
+    body = config.transform_request(
+        model="@cf/meta/llama-2-7b-chat-int8",
+        messages=messages,
+        optional_params={},
+        litellm_params={},
+        headers={},
+    )
+
+    assert [m["content"] for m in body["messages"]] == ["you are terse", "weather in nyc?"]
+
+
+@pytest.mark.parametrize(
+    "part",
+    [
+        {"type": "image_url", "image_url": {"url": "https://example.com/cat.png"}},
+        {"type": "video_url", "video_url": {"url": "https://example.com/cat.mp4"}},
+        {"type": "file", "file": {"file_data": "data:application/pdf;base64,JVBERi0=", "filename": "a.pdf"}},
+    ],
+    ids=lambda part: part["type"],
+)
+def test_transform_request_does_not_flatten_when_a_part_is_not_text(part: dict[str, object]):
+    config = CloudflareChatConfig()
+    parts = [{"type": "text", "text": "What is in this?"}, part]
+
+    body = config.transform_request(
+        model="@cf/meta/llama-3.2-11b-vision-instruct",
+        messages=[{"role": "user", "content": parts}],
+        optional_params={},
+        litellm_params={},
+        headers={},
+    )
+
+    assert body["messages"][0]["content"] == parts
+
+
+def test_async_transform_request_flattens_content_part_arrays_to_string():
+    config = CloudflareChatConfig()
+    messages = [
+        {
+            "role": "user",
+            "content": [
+                {"type": "text", "text": "Hello"},
+                {"type": "text", "text": "More text"},
+            ],
+        }
+    ]
+
+    body = asyncio.run(
+        config.async_transform_request(
+            model="@cf/meta/llama-2-7b-chat-int8",
+            messages=messages,
+            optional_params={},
+            litellm_params={},
+            headers={},
+        )
+    )
+
+    assert body["messages"][0]["content"] == "Hello\nMore text"
+
+
+@pytest.mark.parametrize(
+    "part",
+    [
+        {"type": "tool_reference", "tool_name": "get_weather"},
+        {"type": "image_url", "image_url": {"url": "https://example.com/cat.png"}},
+    ],
+    ids=lambda part: part["type"],
+)
+def test_transform_request_flattens_a_tool_message_left_with_only_text(part: dict[str, object]):
+    config = CloudflareChatConfig()
+    request = {
+        "model": "@cf/meta/llama-3.2-11b-vision-instruct",
+        "messages": [{"role": "tool", "tool_call_id": "call_1", "content": [{"type": "text", "text": "72F"}, part]}],
+        "optional_params": {},
+        "litellm_params": {},
+        "headers": {},
+    }
+
+    assert config.transform_request(**request)["messages"][0]["content"] == "72F"
+    assert asyncio.run(config.async_transform_request(**request))["messages"][0]["content"] == "72F"
+
+
 def _chat_response() -> dict[str, object]:
     return {
         "id": "chatcmpl-cf",
