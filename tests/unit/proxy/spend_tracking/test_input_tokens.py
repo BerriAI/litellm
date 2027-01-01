@@ -7,6 +7,7 @@ import base64
 import io
 import json
 import wave
+from collections.abc import Mapping
 from types import MappingProxyType
 from typing import Final
 
@@ -719,3 +720,126 @@ def test_input_audio_requests_reserve_at_least_the_serialised_fallback() -> None
     )
     assert text_count is not None
     assert text_count < fallback, "a text-only request must not be floored"
+
+
+_ADVISOR_TURN: Final = {
+    "role": "assistant",
+    "content": [
+        {"type": "server_tool_use", "id": "srvtoolu_1", "name": "advisor", "input": {}},
+        {
+            "type": "advisor_tool_result",
+            "tool_use_id": "srvtoolu_1",
+            "content": {"type": "advisor_redacted_result", "encrypted_content": "opaque" * 400},
+        },
+        {"type": "text", "text": "Use a hash map."},
+    ],
+}
+_BROWSER_TURNS: Final = (
+    {
+        "role": "assistant",
+        "content": [{"type": "tool_use", "id": "toolu_1", "name": "browser_click", "input": {"tab_id": "t1"}}],
+    },
+    {
+        "role": "user",
+        "content": [
+            {
+                "type": "tool_result",
+                "tool_use_id": "toolu_1",
+                "content": [
+                    {"type": "text", "text": "Clicked."},
+                    {
+                        "type": "browser_state",
+                        "tabs": [{"tab_id": "t1", "title": "Docs", "url": "https://example.invalid/docs"}],
+                    },
+                ],
+            }
+        ],
+    },
+)
+
+
+_TOOL_SEARCH_TURN: Final = {
+    "role": "assistant",
+    "content": [
+        {"type": "server_tool_use", "id": "srvtoolu_2", "name": "tool_search_tool_regex", "input": {"pattern": "map"}},
+        {
+            "type": "tool_search_tool_result",
+            "tool_use_id": "srvtoolu_2",
+            "content": {
+                "type": "tool_search_tool_search_result",
+                "tool_references": [{"type": "tool_reference", "tool_name": "hash_map_benchmark"}],
+            },
+        },
+    ],
+}
+_MCP_LISTING_TURN: Final = {
+    "role": "assistant",
+    "content": [
+        {
+            "type": "mcp_tool_listing",
+            "mcp_server_name": "benchmarks",
+            "tools": [
+                {
+                    "name": "hash_map_benchmark",
+                    "description": "Time lookups in a hash map.",
+                    "input_schema": {"type": "object", "properties": {"size": {"type": "integer"}}},
+                }
+            ],
+        },
+        {"type": "text", "text": "Listed."},
+    ],
+}
+_CONTAINER_UPLOAD_TURN: Final = {
+    "role": "user",
+    "content": [{"type": "container_upload", "file_id": "file_" + "0" * 40}, {"type": "text", "text": "Benchmark it."}],
+}
+_CONNECTOR_TEXT_TURN: Final = {
+    "role": "assistant",
+    "content": [
+        {"type": "connector_text", "connector_text": "Checking the benchmarks.", "signature": "opaque" * 400},
+        {"type": "tool_use", "id": "toolu_2", "name": "hash_map_benchmark", "input": {"size": 1000}},
+    ],
+}
+_MID_CONVERSATION_SYSTEM_TURN: Final = {
+    "role": "user",
+    "content": [
+        {"type": "text", "text": "Go on."},
+        {"type": "mid_conv_system", "content": [{"type": "text", "text": "Answer in one sentence."}]},
+    ],
+}
+
+
+@pytest.mark.parametrize(
+    "turns",
+    [
+        (_ADVISOR_TURN,),
+        _BROWSER_TURNS,
+        (_TOOL_SEARCH_TURN,),
+        (_MCP_LISTING_TURN,),
+        (_CONTAINER_UPLOAD_TURN,),
+        (_CONNECTOR_TEXT_TURN,),
+        (_MID_CONVERSATION_SYSTEM_TURN,),
+    ],
+    ids=[
+        "redacted-advisor-result",
+        "browser-state",
+        "tool-search-result",
+        "mcp-tool-listing",
+        "container-upload",
+        "connector-text",
+        "mid-conversation-system",
+    ],
+)
+def test_anthropic_blocks_counted_below_their_bill_reserve_at_least_the_serialised_fallback(
+    turns: tuple[Mapping[str, object], ...],
+) -> None:
+    """Anthropic bills advice it decrypts and the prompt it renders around a browser state, which the local count
+    cannot see, so these requests keep the serialised-messages reservation they held before the counter read them."""
+    model: Final = "claude-sonnet-5-6"
+    messages: Final = [{"role": "user", "content": "Help me pick a data structure."}, *turns]
+
+    counted: Final = count_input_tokens_for_model(request_body={"messages": messages}, model=model)
+    fallback: Final = _count_text_tokens(model=model, text=messages)
+
+    assert counted is not None
+    assert counted >= fallback, f"reserved {counted} tokens, below the serialised fallback of {fallback}"
