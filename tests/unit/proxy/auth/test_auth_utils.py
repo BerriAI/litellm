@@ -6921,7 +6921,7 @@ def test_a_provider_model_name_does_not_carry_its_deployments_opt_in_for_a_conne
     param: str, opt_in: str, other_deployment_id: str | None
 ) -> None:
     opted_in: Final = {
-        "model_name": "caller-configurable",
+        "model_name": "opted-in-group",
         "litellm_params": {
             "model": "hosted_vllm/shared-name",
             "api_base": "http://127.0.0.1:1/v1",
@@ -6935,10 +6935,10 @@ def test_a_provider_model_name_does_not_carry_its_deployments_opt_in_for_a_conne
     }
     router: Final = Router(model_list=[opted_in, *([never_opted_in] if other_deployment_id else [])])
     assert is_request_body_safe(
-        request_body={"model": "caller-configurable", param: "caller-chosen"},
+        request_body={"model": "opted-in-group", param: "caller-chosen"},
         general_settings={},
         llm_router=router,
-        model="caller-configurable",
+        model="opted-in-group",
     )
     with pytest.raises(ValueError, match=f"Rejected Request: {param} is not allowed in request body"):
         is_request_body_safe(
@@ -6946,6 +6946,17 @@ def test_a_provider_model_name_does_not_carry_its_deployments_opt_in_for_a_conne
             general_settings={},
             llm_router=router,
             model="hosted_vllm/shared-name",
+        )
+    with pytest.raises(ValueError, match=f"Rejected Request: {param} is not allowed in request body"):
+        is_request_body_safe(
+            request_body={
+                "model": "opted-in-group",
+                "fallbacks": ["hosted_vllm/shared-name"],
+                param: "caller-chosen",
+            },
+            general_settings={},
+            llm_router=router,
+            model="opted-in-group",
         )
 
 
