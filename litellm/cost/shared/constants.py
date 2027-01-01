@@ -21,6 +21,8 @@ VIDEO_CALL_TYPES: Final = frozenset(
         CallTypes.acreate_video.value,
         CallTypes.video_edit.value,
         CallTypes.avideo_edit.value,
+        CallTypes.video_extension.value,
+        CallTypes.avideo_extension.value,
         CallTypes.video_remix.value,
         CallTypes.avideo_remix.value,
     }

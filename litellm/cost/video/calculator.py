@@ -39,6 +39,7 @@ class ProviderVideoGenerationCostCalculator:
         )
         resolution_value: Final = _video_usage_value(request.usage, "video_resolution")
         video_resolution: Final = str(resolution_value).strip().lower() if resolution_value is not None else None
+        has_video_input: Final = _video_usage_value(request.usage, "has_video_input") is True
 
         if request.model_info is None and provider_reported_cost is not None:
             return float(provider_reported_cost)
@@ -49,6 +50,7 @@ class ProviderVideoGenerationCostCalculator:
                 custom_llm_provider=request.custom_llm_provider,
                 model_info=request.model_info,
                 video_resolution=video_resolution,
+                has_video_input=has_video_input,
             ) * _video_count(request.usage) + _video_input_image_cost(
                 request.requested_model or request.model, request.custom_llm_provider, request.model_info, request.usage
             )
@@ -58,6 +60,7 @@ class ProviderVideoGenerationCostCalculator:
             custom_llm_provider=request.custom_llm_provider,
             model_info=request.model_info,
             video_resolution=video_resolution,
+            has_video_input=has_video_input,
         ) * _video_count(request.usage)
 
 
@@ -98,6 +101,7 @@ def default_video_cost_calculator(
     custom_llm_provider: str | None = None,
     model_info: ModelInfo | None = None,
     video_resolution: str | None = None,
+    has_video_input: bool = False,
 ) -> float:
     from litellm.cost.video.pricing import video_clip_cost, video_output_cost_per_second
 
@@ -120,7 +124,9 @@ def default_video_cost_calculator(
     )
     if video_cost_per_second is not None:
         return video_cost_per_second * duration_seconds
-    output_cost_per_second: Final = video_output_cost_per_second(cost_info, video_resolution)
+    output_cost_per_second: Final = video_output_cost_per_second(
+        cost_info, video_resolution, has_video_input=has_video_input
+    )
     if output_cost_per_second is not None:
         return output_cost_per_second * duration_seconds
     verbose_logger.info(
