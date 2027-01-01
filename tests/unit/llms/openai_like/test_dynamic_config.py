@@ -330,6 +330,24 @@ class TestToolParamsFollowTheModelMap:
         self._assert_tools_forwarded(config, "v1-model", "tools_map", False)
         self._assert_tools_forwarded(config, "v2-model", "tools_map", True)
 
+    def test_a_wildcard_that_starts_like_the_provider_name_leaves_other_models_their_tools(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setattr(litellm, "model_cost", dict(litellm.model_cost))
+        config: Final = self._registered_config("tools_map", monkeypatch)
+        _ = Router(
+            model_list=[
+                {
+                    "model_name": "starts-like-the-provider",
+                    "litellm_params": {"model": "tools_map/too*", "api_key": "fake"},
+                    "model_info": {"supports_function_calling": False},
+                }
+            ]
+        )
+
+        self._assert_tools_forwarded(config, "other-model", "tools_map", True)
+        self._assert_tools_forwarded(config, "too-model", "tools_map", False)
+
     def test_a_row_the_map_cannot_read_drops_tools(self, monkeypatch: pytest.MonkeyPatch) -> None:
         monkeypatch.setitem(litellm.model_cost, "tools_map/unreadable-model", "not a model row")
         config: Final = self._registered_config("tools_map", monkeypatch)

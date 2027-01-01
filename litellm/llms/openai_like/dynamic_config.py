@@ -95,28 +95,25 @@ def _row_tool_flag(row: object) -> bool | None:
 def _deployment_row_tool_support(model: str, provider_slug: str) -> bool | None:
     """What a deployment's ``model_info`` says about tools for an unlisted model whose own name has no row: the
     row of a deployment that names the provider twice (``model: <provider>/<model>`` with ``custom_llm_provider``),
-    else the longest wildcard row (``<provider>/*``, or ``<provider>/<provider>/*`` when the wildcard deployment names the
-    provider twice) that covers the model and sets the flag."""
-    name: Final = f"{provider_slug}/{model.removeprefix(f'{provider_slug}/')}"
+    else the wildcard row with the longest pattern after its provider prefix (``<provider>/`` or, when the wildcard
+    deployment names the provider twice, ``<provider>/<provider>/``) that covers the model and sets the flag."""
+    bare: Final = model.removeprefix(f"{provider_slug}/")
     rows: Final = published()
-    doubled: Final = _row_tool_flag(rows.get(f"{provider_slug}/{name}"))
+    doubled_prefix: Final = f"{provider_slug}/{provider_slug}/"
+    doubled: Final = _row_tool_flag(rows.get(f"{doubled_prefix}{bare}"))
     if doubled is not None:
         return doubled
     flags: Final = {
-        key: flag
+        (pattern, key): flag
         for key in tuple(rows)
         if key.startswith(f"{provider_slug}/")
-        and (_wildcard_covers(key, name) or _wildcard_covers(key, f"{provider_slug}/{name}"))
+        and _wildcard_covers(
+            pattern := key.removeprefix(doubled_prefix if key.startswith(doubled_prefix) else f"{provider_slug}/"),
+            bare,
+        )
         and (flag := _row_tool_flag(rows.get(key))) is not None
     }
-    doubled_prefix: Final = f"{provider_slug}/{provider_slug}/"
-    return (
-        flags[
-            max(flags, key=lambda key: (len(key.removeprefix(doubled_prefix).removeprefix(f"{provider_slug}/")), key))
-        ]
-        if flags
-        else None
-    )
+    return flags[max(flags, key=lambda entry: (len(entry[0]), entry[1]))] if flags else None
 
 
 def _unlisted_chat_model_takes_tools(model: str, provider_slug: str) -> bool:
