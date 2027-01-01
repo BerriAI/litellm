@@ -1,12 +1,19 @@
 import json
 import logging
+import uuid
 from collections.abc import Mapping
 from typing import Final
 
 import pytest
+import respx
 
 import litellm
 from litellm._logging import JsonFormatter, verbose_logger
+from litellm.litellm_core_utils.get_model_cost_map import (
+    GetModelCostMap,
+    ModelCostMapReloaded,
+    install_model_cost_map,
+)
 from litellm.litellm_core_utils.reasoning_effort_capability import (
     RequestedReasoningEffort,
     deployment_is_catalog_mapped,
@@ -812,3 +819,50 @@ class TestThinkingBudgetEffort:
         assert thinking_budget_effort(thinking, model=model, custom_llm_provider=custom_llm_provider, drop_params=False) == (
             expected
         )
+
+
+@pytest.mark.parametrize(
+    ("has_ollama_price_row", "advertised"),
+    [(True, ("none", "high", "max")), (False, None)],
+    ids=["own-ollama-row-reads-the-twin", "no-ollama-row-skips-the-twin"],
+)
+def test_an_ollama_model_advertises_another_providers_effort_levels_only_with_an_ollama_price_row_of_its_own(
+    monkeypatch: pytest.MonkeyPatch,
+    respx_mock: respx.MockRouter,
+    has_ollama_price_row: bool,
+    advertised: tuple[str, ...] | None,
+) -> None:
+    name: Final = f"named-like-{uuid.uuid4().hex}"
+    monkeypatch.setenv("LITELLM_LOCAL_MODEL_COST_MAP", "True")
+    monkeypatch.setattr(litellm, "model_cost", litellm.model_cost)
+    own_row: Final = (
+        {f"ollama_chat/{name}": {"litellm_provider": "ollama_chat", "mode": "chat", "supports_reasoning": True}}
+        if has_ollama_price_row
+        else {}
+    )
+    catalog: Final = {
+        **GetModelCostMap.load_local_model_cost_map(),
+        name: {
+            "litellm_provider": "openai",
+            "mode": "chat",
+            "supports_reasoning": True,
+            "supports_xhigh_reasoning_effort": True,
+            "reasoning_effort_levels": ["none", "high", "max"],
+        },
+        **own_row,
+    }
+    assert isinstance(install_model_cost_map(json.dumps(catalog).encode()), ModelCostMapReloaded)
+    respx_mock.post("http://ollama.test:11434/api/show").respond(json={"capabilities": ["completion", "thinking"]})
+    router: Final = litellm.Router(
+        model_list=[
+            {
+                "model_name": "local",
+                "litellm_params": {"model": f"ollama_chat/{name}", "api_base": "http://ollama.test:11434"},
+            }
+        ]
+    )
+
+    group: Final = router.registry().group("local")
+
+    assert group is not None
+    assert group.supported_reasoning_efforts == advertised

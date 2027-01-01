@@ -5,6 +5,8 @@ import logging
 import os
 import sys
 import traceback
+import uuid
+from collections.abc import Iterator
 from datetime import datetime, timezone
 from typing import Final, cast
 
@@ -30,6 +32,10 @@ from unittest.mock import ANY, MagicMock, patch
 
 import litellm
 from litellm._logging import verbose_logger
+from litellm.litellm_core_utils.fallback_generalizations import (
+    get_fallback_generalization_rules,
+    set_fallback_generalizations,
+)
 from litellm.litellm_core_utils.litellm_logging import Logging
 from litellm.types.utils import (
     ChatCompletionDeltaToolCall,
@@ -1848,3 +1854,117 @@ def test_ollama_chat_never_reports_more_cached_prompt_tokens_than_prompt_tokens(
 
     assert completed.usage.prompt_tokens == prompt_eval_count
     assert (details.cached_tokens if details is not None else None) == expected
+
+
+@pytest.fixture
+def ollama_model_named_like_another_providers_xhigh_model(monkeypatch: pytest.MonkeyPatch) -> Iterator[str]:
+    name: Final = f"named-like-{uuid.uuid4().hex}"
+    monkeypatch.setitem(
+        litellm.model_cost,
+        name,
+        {
+            "litellm_provider": "openai",
+            "mode": "chat",
+            "supports_reasoning": True,
+            "supports_xhigh_reasoning_effort": True,
+        },
+    )
+    previous_rules: Final = get_fallback_generalization_rules()
+    set_fallback_generalizations([*previous_rules, {"pattern": f"{name}$", "model_info": {"supports_reasoning": True}}])
+    litellm.get_model_info.cache_clear()
+    yield name
+    set_fallback_generalizations(previous_rules)
+    litellm.get_model_info.cache_clear()
+
+
+def _ollama_route_answering_with_thinking(respx_mock: respx.MockRouter) -> respx.Route:
+    respx_mock.post("http://ollama.test:11434/api/show").respond(
+        json={"capabilities": ["completion", "thinking"], "model_info": {"qwen3.context_length": 40960}}
+    )
+    return respx_mock.post("http://ollama.test:11434/api/chat").respond(
+        json={
+            "model": "qwen3:0.6b",
+            "message": {"role": "assistant", "content": "Hi", "thinking": "A greeting."},
+            "done": True,
+            "prompt_eval_count": 5,
+            "eval_count": 3,
+        }
+    )
+
+
+_MAX_EFFORT_ADAPTIVE_THINKING: Final = {
+    "messages": [{"role": "user", "content": "hi"}],
+    "max_tokens": 256,
+    "thinking": {"type": "adaptive"},
+    "output_config": {"effort": "max"},
+}
+
+
+def test_sdk_max_effort_keeps_ollama_thinking_on_for_a_model_named_like_another_providers_model(
+    respx_mock: respx.MockRouter, ollama_model_named_like_another_providers_xhigh_model: str
+) -> None:
+    route: Final = _ollama_route_answering_with_thinking(respx_mock)
+
+    litellm.anthropic_interface.messages.create(
+        model=f"ollama_chat/{ollama_model_named_like_another_providers_xhigh_model}",
+        api_base="http://ollama.test:11434",
+        **_MAX_EFFORT_ADAPTIVE_THINKING,
+    )
+
+    assert json.loads(route.calls.last.request.content)["think"] is True
+
+
+async def test_router_max_effort_keeps_ollama_thinking_on_for_a_model_named_like_another_providers_model(
+    respx_mock: respx.MockRouter,
+    monkeypatch: pytest.MonkeyPatch,
+    ollama_model_named_like_another_providers_xhigh_model: str,
+) -> None:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    route: Final = _ollama_route_answering_with_thinking(respx_mock)
+    router: Final = litellm.Router(
+        model_list=[
+            {
+                "model_name": "local",
+                "litellm_params": {
+                    "model": f"ollama_chat/{ollama_model_named_like_another_providers_xhigh_model}",
+                    "api_base": "http://ollama.test:11434",
+                },
+            }
+        ]
+    )
+
+    await router.aanthropic_messages(model="local", **_MAX_EFFORT_ADAPTIVE_THINKING)
+
+    assert json.loads(route.calls.last.request.content)["think"] is True
+
+
+def test_sdk_reads_the_twins_effort_levels_for_an_ollama_row_written_straight_into_the_price_map(
+    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    name: Final = f"own-row-{uuid.uuid4().hex}"
+    monkeypatch.setitem(
+        litellm.model_cost,
+        name,
+        {
+            "litellm_provider": "openai",
+            "mode": "chat",
+            "supports_reasoning": True,
+            "reasoning_effort_levels": ["none", "high", "max"],
+        },
+    )
+    monkeypatch.setitem(
+        litellm.model_cost,
+        f"ollama_chat/{name}",
+        {"litellm_provider": "ollama_chat", "mode": "chat", "supports_reasoning": True},
+    )
+    litellm.get_model_info.cache_clear()
+    route: Final = _ollama_route_answering_with_thinking(respx_mock)
+
+    try:
+        litellm.anthropic_interface.messages.create(
+            model=f"ollama_chat/{name}", api_base="http://ollama.test:11434", **_MAX_EFFORT_ADAPTIVE_THINKING
+        )
+    finally:
+        litellm.get_model_info.cache_clear()
+
+    assert json.loads(route.calls.last.request.content)["think"] is False

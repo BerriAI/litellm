@@ -18,6 +18,7 @@ from litellm.constants import (
     RUNTIME_MODEL_INFO_LOOKUP_TIMEOUT_SECONDS,
 )
 from litellm.litellm_core_utils.core_helpers import as_object_list, as_str_mapping, require_attributes
+from litellm.litellm_core_utils.get_model_cost_map import GetModelCostMap
 from litellm.litellm_core_utils.model_cost_table import (
     AliasedCostEntry,
     AnsweredLate,
@@ -95,6 +96,12 @@ def _holds_a_loaded_value(row: object) -> bool:
     written: Final = row.registered_fields if isinstance(row, AliasedCostEntry) else frozenset()
     return fields is not None and any(
         value is not None for name, value in fields.items() if name not in _ROW_IDENTITY_FIELDS | written
+    )
+
+
+def _is_own_row(key: str, row: object) -> bool:
+    return _holds_a_loaded_value(row) and (
+        not isinstance(row, AliasedCostEntry) or GetModelCostMap.loaded_model_cost_map_key(key) is not None
     )
 
 
@@ -342,6 +349,14 @@ class OllamaModelInfo(BaseLLMModelInfo):
     @staticmethod
     def _is_static_ollama_model(model: str) -> bool:
         return len(OllamaModelInfo._static_rows(model)) > 0
+
+    @staticmethod
+    def has_own_price_row(model: str) -> bool:
+        """Whether an Ollama row for the model came from the price map or was written into it directly. A row a router
+        or ``register_model`` registration built counts only for the price map values it sits on."""
+        table: Final = published()
+        rows: Final = ((key, table.get(key)) for key in _KEYS_NAMING(model))
+        return any(_is_row_of(row) and _is_own_row(key, row) for key, row in rows)
 
     @staticmethod
     def is_in_loaded_cost_map(model: str) -> bool:
