@@ -878,3 +878,55 @@ async def test_azure_router_speech_with_num_retries_zero_retries_only_when_the_c
         await router.aspeech(model="narrator", input="hi", voice="alloy", **call_params)
 
     assert route.call_count == expected_requests
+
+
+class _RecordingRawCompletions:
+    def __init__(self) -> None:
+        self.sent: dict[str, object] = {}
+
+    def create(self, **kwargs: object) -> _FakeRawResponse:
+        self.sent = kwargs
+        return _FakeRawResponse()
+
+
+def test_cloudflare_ai_gateway_moves_a_strict_described_ref_under_any_of() -> None:
+    raw_completions: Final = _RecordingRawCompletions()
+    client: Final = AzureOpenAI(
+        api_key="fake", api_version="2024-10-21", base_url="https://gateway.ai.cloudflare.com/v1/a/g/azure-openai/r/d"
+    )
+    client.chat.completions.with_raw_response = raw_completions
+
+    completion(
+        model="azure/gpt-4o",
+        messages=[{"role": "user", "content": "hi"}],
+        api_base="https://gateway.ai.cloudflare.com/v1/a/g/azure-openai/r",
+        api_key="fake",
+        api_version="2024-10-21",
+        client=client,
+        stream=True,
+        response_format={
+            "type": "json_schema",
+            "json_schema": {
+                "name": "company",
+                "strict": True,
+                "schema": {
+                    "type": "object",
+                    "properties": {"address": {"$ref": "#/$defs/Address", "description": "Head office"}},
+                    "$defs": {"Address": {"type": "object", "properties": {"city": {"type": "string"}}}},
+                },
+            },
+        },
+    )
+
+    assert raw_completions.sent["response_format"] == {
+        "type": "json_schema",
+        "json_schema": {
+            "name": "company",
+            "strict": True,
+            "schema": {
+                "type": "object",
+                "properties": {"address": {"anyOf": [{"$ref": "#/$defs/Address"}], "description": "Head office"}},
+                "$defs": {"Address": {"type": "object", "properties": {"city": {"type": "string"}}}},
+            },
+        },
+    }

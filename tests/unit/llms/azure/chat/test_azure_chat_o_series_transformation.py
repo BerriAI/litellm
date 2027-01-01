@@ -1,5 +1,6 @@
 import json
 import traceback
+from collections.abc import Mapping
 from typing import Callable, Final, Optional
 from unittest.mock import MagicMock, patch
 
@@ -282,5 +283,8 @@ def test_azure_o_series_moves_a_strict_described_ref_under_any_of() -> None:
         headers={},
     )
 
-    sent: Final = request["response_format"]["json_schema"]["schema"]["properties"]["address"]  # type: ignore[index]
+    sent: object = request
+    for key in ("response_format", "json_schema", "schema", "properties", "address"):
+        assert isinstance(sent, Mapping)
+        sent = sent[key]
     assert sent == {"anyOf": [{"$ref": "#/$defs/Address"}], "description": "Head office"}

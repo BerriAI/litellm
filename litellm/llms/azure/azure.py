@@ -25,6 +25,7 @@ from litellm.litellm_core_utils.logging_utils import (
     speech_request_body,
     track_llm_api_timing,
 )
+from litellm.litellm_core_utils.prompt_templates.json_schema_utils import strict_response_format_update
 from litellm.llms.azure_ai.image_generation import AzureFoundryFluxImageGenerationConfig
 from litellm.llms.custom_httpx.http_handler import (
     AsyncHTTPHandler,
@@ -218,6 +219,7 @@ class AzureChatCompletion(BaseAzureLLM, BaseLLM):
                 )
 
                 data: dict[str, object] = {"model": None, "messages": messages, **optional_params}
+                data.update(strict_response_format_update(data))
             elif litellm.AzureOpenAIGPT5Config.is_model_gpt_5_model(model=litellm_params.get("base_model") or model):
                 data = litellm.AzureOpenAIGPT5Config().transform_request(
                     model=model,

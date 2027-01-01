@@ -3782,7 +3782,11 @@ def _strict_described_ref_params() -> dict[str, object]:
 
 
 def _sent_address_schema(request: Mapping[str, object]) -> object:
-    return request["response_format"]["json_schema"]["schema"]["properties"]["address"]  # type: ignore[index]
+    node: object = request
+    for key in ("response_format", "json_schema", "schema", "properties", "address"):
+        assert isinstance(node, Mapping)
+        node = node[key]
+    return node
 
 
 _ADDRESS_UNDER_ANY_OF: Final = {"anyOf": [{"$ref": "#/$defs/Address"}], "description": "Head office"}
