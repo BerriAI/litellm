@@ -8,12 +8,14 @@ import os
 import copy
 import uuid
 import json
+from collections.abc import Mapping
 from typing import Any, Dict, Final, List
 
 from unittest.mock import AsyncMock, patch, Mock, MagicMock
 
 import httpx
 import pytest
+import respx
 
 import litellm
 from litellm import completion, acompletion
@@ -22,7 +24,7 @@ from litellm.llms.anthropic.messages.adapters.transformation import LiteLLMAnthr
 from litellm.llms.snowflake.chat.transformation import SnowflakeConfig, SnowflakeStreamingHandler
 from litellm.litellm_core_utils.core_helpers import loads_json_object
 from litellm.litellm_core_utils.streaming_handler import CustomStreamWrapper
-from litellm.types.utils import ModelResponse, ModelResponseStream, Usage
+from litellm.types.utils import Message, ModelResponse, ModelResponseStream, Usage
 from tests.thinking_after_text import FIRST, FORWARDED_TURN, SECOND, TURN, WRITTEN, assistant_turn_sent_upstream
 
 
@@ -1138,3 +1140,246 @@ def test_snowflake_claude_gets_thinking_and_text_in_the_order_written(turn: dict
     sent: Final = assistant_turn_sent_upstream("snowflake/claude-sonnet-5", turn, api_key="pat/x")
 
     assert sent == {"role": "assistant", "content": WRITTEN}
+
+
+_SHARED_OPENAI_PARAMS: Final = {
+    "response_format": {"type": "json_schema", "json_schema": {"name": "r", "schema": {"type": "object"}}},
+    "parallel_tool_calls": False,
+}
+_NON_REASONING_OPENAI_PARAMS: Final = {
+    "stop": ["END"],
+    "frequency_penalty": 0.5,
+    "presence_penalty": 0.5,
+    "logit_bias": {"50256": -100},
+}
+
+
+def _cortex_completion(model: str, params: Mapping[str, object]) -> None:
+    completion(
+        model=f"snowflake/{model}",
+        messages=[{"role": "user", "content": "hi"}],
+        api_key="pat/fake-token",
+        api_base="https://acct.snowflakecomputing.com/api/v2",
+        **params,
+    )
+
+
+@pytest.mark.respx(assert_all_called=True)
+@pytest.mark.parametrize(
+    ("model", "params"),
+    [
+        ("openai-gpt-4.1", {**_SHARED_OPENAI_PARAMS, **_NON_REASONING_OPENAI_PARAMS}),
+        ("openai-gpt-5", {**_SHARED_OPENAI_PARAMS, "reasoning_effort": "low"}),
+        ("openai-gpt-5-mini", {**_SHARED_OPENAI_PARAMS, "reasoning_effort": "low"}),
+    ],
+)
+def test_openai_models_send_the_params_cortex_supports_for_them(
+    respx_mock: respx.MockRouter, model: str, params: Mapping[str, object]
+) -> None:
+    route: Final = respx_mock.post("https://acct.snowflakecomputing.com/api/v2/cortex/v1/chat/completions").mock(
+        return_value=httpx.Response(
+            200,
+            json={
+                "id": "chatcmpl-1",
+                "object": "chat.completion",
+                "created": 1,
+                "model": model,
+                "choices": [{"index": 0, "message": {"role": "assistant", "content": "{}"}, "finish_reason": "stop"}],
+                "usage": {"prompt_tokens": 1, "completion_tokens": 1, "total_tokens": 2},
+            },
+        )
+    )
+
+    _cortex_completion(model, params)
+
+    sent: Final = json.loads(route.calls.last.request.content)
+    assert {key: sent.get(key) for key in params} == params
+
+
+@pytest.mark.parametrize(
+    ("model", "params"),
+    [
+        ("openai-gpt-5", {"stop": ["END"]}),
+        ("openai-gpt-4.1", {"n": 2}),
+        ("openai-gpt-4.1", {"logprobs": True, "top_logprobs": 2}),
+        ("openai-gpt-4.1", {"reasoning_effort": "low"}),
+        ("llama3.1-70b", {"stop": ["END"]}),
+        ("llama3.1-70b", {"response_format": {"type": "json_object"}}),
+    ],
+)
+def test_params_a_snowflake_model_cannot_fully_serve_are_still_rejected(model: str, params: Mapping[str, object]) -> None:
+    with pytest.raises(litellm.UnsupportedParamsError):
+        _cortex_completion(model, params)
+
+
+@pytest.mark.usefixtures("local_model_cost_map")
+@pytest.mark.parametrize(
+    ("row", "accepted", "refused"),
+    [
+        (None, "reasoning_effort", "stop"),
+        ({}, "reasoning_effort", "stop"),
+        ({"supports_reasoning": True}, "reasoning_effort", "stop"),
+        ({"supports_reasoning": False}, "stop", "reasoning_effort"),
+    ],
+    ids=["unlisted", "priced_only", "flag_true", "flag_false"],
+)
+def test_cost_map_decides_whether_an_openai_model_takes_reasoning_params(
+    row: Mapping[str, object] | None, accepted: str, refused: str
+) -> None:
+    if row is not None:
+        litellm.register_model(
+            {
+                "snowflake/openai-next": {
+                    "litellm_provider": "snowflake",
+                    "mode": "chat",
+                    "input_cost_per_token": 1e-06,
+                    "output_cost_per_token": 1e-06,
+                    **row,
+                }
+            }
+        )
+
+    supported: Final = litellm.get_supported_openai_params(model="openai-next", custom_llm_provider="snowflake")
+
+    assert supported is not None
+    assert accepted in supported
+    assert refused not in supported
+
+
+@pytest.mark.usefixtures("local_model_cost_map")
+def test_a_cost_map_without_the_reasoning_flag_keeps_gpt_4_1_a_non_reasoning_model(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    row: Final = litellm.model_cost["snowflake/openai-gpt-4.1"]
+    monkeypatch.setitem(
+        litellm.model_cost,
+        "snowflake/openai-gpt-4.1",
+        {field: value for field, value in row.items() if field != "supports_reasoning"},
+    )
+
+    supported: Final = litellm.get_supported_openai_params(model="openai-gpt-4.1", custom_llm_provider="snowflake")
+
+    assert supported is not None
+    assert "stop" in supported
+    assert "reasoning_effort" not in supported
+
+
+@pytest.mark.usefixtures("local_model_cost_map")
+def test_reasoning_effort_the_cost_map_does_not_list_is_rejected_or_dropped() -> None:
+    litellm.register_model(
+        {
+            "snowflake/openai-next": {
+                "litellm_provider": "snowflake",
+                "mode": "chat",
+                "input_cost_per_token": 1e-06,
+                "output_cost_per_token": 1e-06,
+                "supports_reasoning": True,
+                "reasoning_effort_levels": ["low", "high"],
+            }
+        }
+    )
+
+    with pytest.raises(litellm.UnsupportedParamsError):
+        _mapped_reasoning_effort("openai-next", "medium", drop_params=False)
+    assert _mapped_reasoning_effort("openai-next", "medium", drop_params=True) is None
+    assert _mapped_reasoning_effort("openai-next", "high", drop_params=False) == "high"
+
+
+@pytest.mark.usefixtures("local_model_cost_map")
+@pytest.mark.parametrize("effort", ["xhigh", "max", "disable"])
+@pytest.mark.parametrize("model", ["openai-gpt-5", "openai-gpt-5-mini", "openai-gpt-5-nano"])
+def test_reasoning_effort_outside_the_documented_cortex_values_is_rejected(model: str, effort: str) -> None:
+    # Cortex REST API docs, 2026-12-28: none, minimal, low, medium, and high
+    with pytest.raises(litellm.UnsupportedParamsError):
+        _mapped_reasoning_effort(model, effort, drop_params=False)
+
+
+@pytest.mark.usefixtures("local_model_cost_map")
+def test_reasoning_effort_object_is_sent_as_its_effort_string() -> None:
+    assert (
+        _mapped_reasoning_effort("openai-gpt-5", {"effort": "high", "summary": "auto"}, drop_params=False) == "high"
+    )
+
+
+def _mapped_reasoning_effort(model: str, effort: str | Mapping[str, str], drop_params: bool) -> object:
+    mapped: Final = litellm.get_optional_params(
+        model=model, custom_llm_provider="snowflake", reasoning_effort=effort, drop_params=drop_params
+    )
+    return mapped.get("reasoning_effort")
+
+
+@pytest.mark.usefixtures("local_model_cost_map")
+def test_gpt_5_chat_without_a_cost_map_row_is_a_non_reasoning_model_like_on_openai(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.delitem(litellm.model_cost, "snowflake/openai-gpt-5-chat", raising=False)
+
+    with pytest.raises(litellm.UnsupportedParamsError):
+        _mapped_reasoning_effort("openai-gpt-5-chat", "low", drop_params=False)
+    assert _mapped_reasoning_effort("openai-gpt-5-chat", "low", drop_params=True) is None
+    assert "stop" in SnowflakeConfig().get_supported_openai_params("openai-gpt-5-chat")
+
+
+def _tool_call_delta(index: int, name: str, arguments: str) -> dict[str, object]:
+    return {
+        "index": index,
+        "id": f"call_{name}",
+        "type": "function",
+        "function": {"name": name, "arguments": arguments},
+    }
+
+
+def _streamed_answer(respx_mock: respx.MockRouter, deltas: tuple[Mapping[str, object], ...], finish: str) -> Message:
+    choices: Final = (
+        *({"index": 0, "delta": delta, "finish_reason": None} for delta in deltas),
+        {"index": 0, "delta": {}, "finish_reason": finish},
+    )
+    chunk: Final = {"id": "chatcmpl-1", "object": "chat.completion.chunk", "created": 1, "model": "openai-gpt-4.1"}
+    body: Final = "".join(f"data: {json.dumps({**chunk, 'choices': [choice]})}\n\n" for choice in choices)
+    respx_mock.post("https://acct.snowflakecomputing.com/api/v2/cortex/v1/chat/completions").mock(
+        return_value=httpx.Response(
+            200, headers={"content-type": "text/event-stream"}, content=f"{body}data: [DONE]\n\n"
+        )
+    )
+    stream: Final = completion(
+        model="snowflake/openai-gpt-4.1",
+        messages=[{"role": "user", "content": "hi"}],
+        api_key="pat/fake-token",
+        api_base="https://acct.snowflakecomputing.com/api/v2",
+        stream=True,
+        **_SHARED_OPENAI_PARAMS,
+    )
+    answer: Final = litellm.stream_chunk_builder(list(stream))
+    assert isinstance(answer, ModelResponse)
+    assert answer.choices[0].finish_reason == finish
+    return answer.choices[0].message
+
+
+def test_streamed_refusal_reaches_the_caller(respx_mock: respx.MockRouter) -> None:
+    message: Final = _streamed_answer(
+        respx_mock,
+        ({"role": "assistant", "content": None, "refusal": ""}, {"refusal": "I can't "}, {"refusal": "help."}),
+        "stop",
+    )
+
+    assert message.refusal == "I can't help."
+
+
+def test_every_tool_call_in_one_streamed_chunk_reaches_the_caller(respx_mock: respx.MockRouter) -> None:
+    message: Final = _streamed_answer(
+        respx_mock,
+        (
+            {"role": "assistant", "content": "Checking."},
+            {"tool_calls": [_tool_call_delta(0, "weather", '{"city":'), _tool_call_delta(1, "time", '{"zone":')]},
+            {"tool_calls": [{"index": 0, "function": {"arguments": '"Seoul"}'}}]},
+            {"tool_calls": [{"index": 1, "function": {"arguments": '"KST"}'}}]},
+        ),
+        "tool_calls",
+    )
+
+    assert message.content == "Checking."
+    assert message.tool_calls is not None
+    assert [(call.id, call.function.name, call.function.arguments) for call in message.tool_calls] == [
+        ("call_weather", "weather", '{"city":"Seoul"}'),
+        ("call_time", "time", '{"zone":"KST"}'),
+    ]

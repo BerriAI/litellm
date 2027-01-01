@@ -18,9 +18,12 @@ from urllib.parse import urlsplit, urlunsplit
 import httpx
 from typing_extensions import ReadOnly
 
+import litellm
 from litellm.constants import LITELLM_MODEL_PREFIX_HIDDEN_PARAM
-from litellm.litellm_core_utils.core_helpers import as_str_mapping, iter_items
+from litellm.exceptions import UnsupportedParamsError
+from litellm.litellm_core_utils.core_helpers import as_object_list, as_str_mapping, iter_items
 from litellm.litellm_core_utils.hidden_params import set_hidden_param
+from litellm.litellm_core_utils.model_cost_table import published
 from litellm.litellm_core_utils.prompt_templates.common_utils import with_forwarded_text_offsets, without_text_offsets
 from litellm.litellm_core_utils.prompt_templates.factory import (
     anthropic_process_openai_file_message,
@@ -34,6 +37,12 @@ from litellm.litellm_core_utils.url_utils import join_api_base
 from litellm.llms.anthropic.chat.handler import ModelResponseIterator as AnthropicStreamParser
 from litellm.llms.anthropic.chat.transformation import AnthropicConfig
 from litellm.llms.anthropic.common_utils import normalize_cache_control_in_anthropic_payload
+from litellm.llms.openai.chat.gpt_reasoning_transformation import (
+    OpenAIGPT5Config,
+    get_effort_level,
+    unsupported_reasoning_effort_message,
+)
+from litellm.llms.openai.chat.gpt_transformation import OpenAIChatCompletionStreamingHandler
 from litellm.types.llms.openai import (
     AllMessageValues,
     ChatCompletionToolCallChunk,
@@ -72,6 +81,11 @@ _CORTEX_ENDPOINT_SUFFIXES: Final = (
     f"/{_CORTEX_MESSAGES_ROUTE}",
     f"/{_CORTEX_CHAT_COMPLETIONS_ROUTE}",
 )
+
+# Ref: "Detailed compatibility chart" in the Cortex REST API docs. Cortex ignores these for every other family.
+_OPENAI_MODEL_PARAMS: Final = ("response_format", "parallel_tool_calls")
+# OpenAI rejects these on its reasoning models, so they are only offered for the others.
+_OPENAI_NON_REASONING_MODEL_PARAMS: Final = ("stop", "frequency_penalty", "presence_penalty", "logit_bias")
 
 
 class _AnthropicContentBlock(TypedDict, total=False):
@@ -119,6 +133,34 @@ def is_snowflake_claude_model(model: str) -> bool:
     """Return True if model name (after stripping snowflake/ prefix) is a Claude model."""
     name: Final = model.lower().removeprefix("snowflake/")
     return any(name.startswith(p) for p in _CLAUDE_MODEL_PREFIXES)
+
+
+def _is_openai_reasoning_model(name: str) -> bool:
+    """Without a cost map flag only GPT-4 and gpt-5-chat are non-reasoning, so an unlisted model gets OpenAI's current behavior."""
+    row: Final = as_str_mapping(published().get(f"snowflake/{name}")) or {}
+    flag: Final = row.get("supports_reasoning")
+    return flag if isinstance(flag, bool) else not name.startswith(("openai-gpt-4", "openai-gpt-5-chat"))
+
+
+def _with_accepted_reasoning_effort(
+    params: Mapping[str, object], model: str, drop_params: bool
+) -> Mapping[str, object]:
+    effort: Final = get_effort_level(params.get("reasoning_effort"))
+    if effort is None:
+        return params
+    others: Final = {param: value for param, value in params.items() if param != "reasoning_effort"}
+    if not OpenAIGPT5Config.refuses_reasoning_effort_level(
+        f"snowflake/{model.lower().removeprefix('snowflake/')}", effort
+    ):
+        return {**others, "reasoning_effort": effort}
+    if drop_params:
+        return others
+    raise UnsupportedParamsError(
+        message=unsupported_reasoning_effort_message("reasoning_effort", effort, model),
+        llm_provider="snowflake",
+        model=model,
+        status_code=400,
+    )
 
 
 def _rewrite_full_cortex_endpoint_url(api_base: str, route: str) -> str | None:
@@ -296,7 +338,33 @@ class SnowflakeConfig(SnowflakeBaseConfig, OpenAIGPTConfig):
             params.append("thinking")
         else:
             params.append("stream_options")
+        name: Final = model.lower().removeprefix("snowflake/")
+        if name.startswith("openai-"):
+            params.extend(_OPENAI_MODEL_PARAMS)
+            if _is_openai_reasoning_model(name):
+                params.append("reasoning_effort")
+            else:
+                params.extend(_OPENAI_NON_REASONING_MODEL_PARAMS)
         return params
+
+    def map_openai_params(
+        self,
+        non_default_params: Mapping[str, object],
+        optional_params: dict[str, object],  # mutable-ok: SnowflakeBaseConfig.map_openai_params signature
+        model: str,
+        drop_params: bool,
+    ) -> dict[str, object]:  # mutable-ok: SnowflakeBaseConfig.map_openai_params signature
+        takes_effort: Final = "reasoning_effort" in self.get_supported_openai_params(model)
+        return super().map_openai_params(
+            non_default_params=(
+                _with_accepted_reasoning_effort(non_default_params, model, drop_params or litellm.drop_params is True)
+                if takes_effort
+                else non_default_params
+            ),
+            optional_params=optional_params,
+            model=model,
+            drop_params=drop_params,
+        )
 
     def get_complete_url(
         self,
@@ -748,6 +816,14 @@ def _openai_chunk_usage(chunk: Mapping[str, object]) -> ChatCompletionUsageBlock
     )
 
 
+def _exceeds_generic_chunk(chunk: Mapping[str, object]) -> bool:
+    """GenericStreamingChunk has no refusal field and holds one tool call."""
+    choices: Final = as_object_list(chunk.get("choices"))
+    choice: Final = (as_str_mapping(choices[0]) if choices else None) or {}
+    delta: Final = as_str_mapping(choice.get("delta")) or {}
+    return bool(delta.get("refusal")) or len(as_object_list(delta.get("tool_calls")) or ()) > 1
+
+
 class SnowflakeStreamingHandler(BaseModelResponseIterator):
     """
     Parse streaming events from both Snowflake endpoints.
@@ -771,8 +847,13 @@ class SnowflakeStreamingHandler(BaseModelResponseIterator):
             sync_stream=sync_stream,
             json_mode=json_mode,
         )
+        self._openai_parser: Final = OpenAIChatCompletionStreamingHandler(
+            streaming_response=None, sync_stream=sync_stream
+        )
 
     def chunk_parser(self, chunk: dict[str, object]) -> GenericStreamingChunk | ModelResponseStream:
+        if _exceeds_generic_chunk(chunk):
+            return self._openai_parser.chunk_parser(chunk)  # pyright: ignore[reportUnknownMemberType]  # takes a bare dict
         if "choices" in chunk:
             return self._parse_openai_chunk(chunk, _openai_chunk_usage(chunk))
         return self._anthropic_parser.chunk_parser(chunk)
