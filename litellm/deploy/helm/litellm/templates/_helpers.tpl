@@ -178,16 +178,16 @@ Secret the chart generates when `masterKey.generate` is true.
 {{- end -}}
 
 {{/*
-Quotes only text that YAML would read as a boolean or a number, which Kubernetes
-rejects. Everything else stays as written, so values that install today render
-the same on upgrade.
+Quotes only text that YAML would read as a boolean or a number, or cannot load
+(.inf). All of those fail to install unquoted. Everything else stays as written,
+so values that install today render the same on upgrade.
 */}}
 {{- define "litellm.stringScalar" -}}
-{{- $parsed := "" -}}
+{{- $doc := dict -}}
 {{- if kindIs "string" . -}}
-{{- $parsed = get (fromYaml (printf "value: %s" .)) "value" -}}
+{{- $doc = fromYaml (printf "value: %s" .) -}}
 {{- end -}}
-{{- if or (kindIs "bool" $parsed) (kindIs "float64" $parsed) -}}
+{{- if or (hasKey $doc "Error") (has (kindOf $doc.value) (list "bool" "float64")) -}}
 {{- quote . -}}
 {{- else -}}
 {{- . -}}

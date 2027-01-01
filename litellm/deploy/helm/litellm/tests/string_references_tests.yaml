@@ -167,3 +167,15 @@ tests:
       - contains:
           path: spec.template.spec.containers[0].envFrom
           content: {secretRef: {name: existing-secret}}
+
+  - it: stores the generated master key under a key YAML would read as infinity
+    set:
+      masterKey: {generate: true, secretName: "", secretKey: ".inf"}
+    asserts:
+      - exists:
+          path: data[".inf"]
+        template: secret-masterkey.yaml
+      - equal:
+          path: spec.template.spec.containers[0].env[?(@.name == "LITELLM_MASTER_KEY")].valueFrom.secretKeyRef.key
+          value: ".inf"
+        template: gateway/deployment.yaml
