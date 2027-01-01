@@ -101,9 +101,7 @@ export default function CreateCustomerDialog({ open, onOpenChange, onCreated }: 
         <fieldset disabled={isSubmitting} className="min-w-0 space-y-5">
           <div className="grid gap-4 sm:grid-cols-2">
             <FormField control={form.control} name="name" label={t("customerPortal.createDialog.name")} required>
-              {(field) => (
-                <Input {...field} placeholder={t("customerPortal.createDialog.namePlaceholder")} autoFocus />
-              )}
+              {(field) => <Input {...field} placeholder={t("customerPortal.createDialog.namePlaceholder")} autoFocus />}
             </FormField>
             <FormField
               control={form.control}

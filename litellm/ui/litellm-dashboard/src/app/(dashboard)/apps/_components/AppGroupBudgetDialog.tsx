@@ -279,7 +279,10 @@ function GroupBudgetForm({
               onChange: changeSource,
               title: t("apps.source"),
               disabled: isSubmitting,
-              inheritedOption: { label: t("customerPortal.createDialog.noLimit"), summary: t("apps.noAdditionalLimits") },
+              inheritedOption: {
+                label: t("customerPortal.createDialog.noLimit"),
+                summary: t("apps.noAdditionalLimits"),
+              },
             }}
           />
           <FieldError errors={[form.formState.errors.budget]} />

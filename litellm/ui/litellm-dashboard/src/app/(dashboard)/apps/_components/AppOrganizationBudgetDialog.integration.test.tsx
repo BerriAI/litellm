@@ -82,12 +82,7 @@ describe("AppOrganizationBudgetDialog", () => {
   it("renders server errors inline without closing the dialog", async () => {
     rejectSave = true;
     renderWithProviders(
-      <AppOrganizationBudgetDialog
-        app={sampleApp}
-        organizationId="org-1"
-        organizationAlias="Acme"
-        onClose={onClose}
-      />,
+      <AppOrganizationBudgetDialog app={sampleApp} organizationId="org-1" organizationAlias="Acme" onClose={onClose} />,
     );
 
     const saveButton = await screen.findByRole("button", { name: "Save app budget" });
@@ -102,12 +97,7 @@ describe("AppOrganizationBudgetDialog", () => {
       holdSave = resolve;
     });
     renderWithProviders(
-      <AppOrganizationBudgetDialog
-        app={sampleApp}
-        organizationId="org-1"
-        organizationAlias="Acme"
-        onClose={onClose}
-      />,
+      <AppOrganizationBudgetDialog app={sampleApp} organizationId="org-1" organizationAlias="Acme" onClose={onClose} />,
     );
 
     const saveButton = await screen.findByRole("button", { name: "Save app budget" });
