@@ -18,6 +18,7 @@ from litellm.litellm_core_utils.prompt_templates.image_handling import (
     inline_remote_media,
 )
 from litellm.litellm_core_utils.prompt_templates.mid_conversation_system import split_leading_system_run
+from litellm.litellm_core_utils.secret_redaction import redact_string
 from litellm.llms.custom_httpx.http_handler import (
     AsyncHTTPHandler,
     HTTPHandler,
@@ -34,6 +35,7 @@ from ..common_utils import (
     get_supports_system_message,
     get_vertex_base_url,
 )
+from ..gemini.rejected_thought_signature_retry import names_rejected_thought_signature
 from ..gemini.transformation import (
     openai_messages_may_need_sync_media_fetch,
     reject_system_message_videos,
@@ -108,6 +110,96 @@ def _sync_cache_client(timeout: float | httpx.Timeout | None) -> HTTPHandler:
 
 class _CachedContentsNotServedError(VertexAIError):
     pass
+
+
+def _rejected_thought_signature_error(err: Exception) -> VertexAIError | None:
+    """Return a ``VertexAIError`` when ``err`` is a 400 thought-signature rejection that the caller's
+    inline placeholder retry (``build_with_accepted_thought_signatures_*``) should handle."""
+    if isinstance(err, httpx.HTTPStatusError):
+        status_code: Final = err.response.status_code
+        message: Final = err.response.text
+        if names_rejected_thought_signature(status_code, message):
+            return VertexAIError(status_code=status_code, message=message)
+    elif isinstance(err, VertexAIError) and names_rejected_thought_signature(err.status_code, err.message):
+        return err
+    return None
+
+
+def _describe_cache_error(err: Exception) -> str:
+    if isinstance(err, httpx.HTTPStatusError):
+        return f"HTTP {err.response.status_code}: {redact_string(err.response.text)}"
+    if isinstance(err, httpx.TimeoutException):
+        return f"timeout ({redact_string(str(err))})"
+    if isinstance(err, VertexAIError):
+        return f"HTTP {err.status_code}: {redact_string(err.message)}"
+    return f"{type(err).__name__}: {redact_string(str(err))}"
+
+
+def _log_cache_fallback(stage: Literal["lookup", "creation"], url: str, err: Exception) -> None:
+    verbose_logger.warning(
+        "Vertex/Gemini context caching: cache %s at %s failed (%s). Falling back to uncached request.",
+        stage,
+        redact_string(url),
+        _describe_cache_error(err),
+    )
+
+
+def _post_cached_content(
+    client: HTTPHandler,
+    url: str,
+    headers: Mapping[str, str],
+    body: Mapping[str, object],
+) -> _CreatedCachedContent | None:
+    try:
+        response: Final = client.post(
+            url=url,
+            headers=dict(headers),
+            json=dict(body),
+        )
+        response.raise_for_status()
+        return _CreatedCachedContentRoot.model_validate(response.json()).root
+    except Exception as err:  # noqa: BLE001  # context caching is best-effort; fall back uncached
+        rejected_signature: Final = _rejected_thought_signature_error(err)
+        if rejected_signature is not None:
+            raise rejected_signature from err
+        _log_cache_fallback("creation", url, err)
+        return None
+
+
+async def _async_post_cached_content(
+    client: AsyncHTTPHandler,
+    url: str,
+    headers: Mapping[str, str],
+    body: Mapping[str, object],
+) -> _CreatedCachedContent | None:
+    try:
+        response: Final = await client.post(
+            url=url,
+            headers=dict(headers),
+            json=dict(body),
+        )
+        response.raise_for_status()
+        return _CreatedCachedContentRoot.model_validate(response.json()).root
+    except Exception as err:  # noqa: BLE001  # context caching is best-effort; fall back uncached
+        rejected_signature: Final = _rejected_thought_signature_error(err)
+        if rejected_signature is not None:
+            raise rejected_signature from err
+        _log_cache_fallback("creation", url, err)
+        return None
+
+
+def _created_cache_name(created: _CreatedCachedContent | None, url: str) -> str | None:
+    if created is None:
+        return None
+    name: Final = created.get("name")
+    if not name:
+        verbose_logger.warning(
+            "Vertex/Gemini context caching: cache creation at %s returned no cache name. "
+            "Falling back to uncached request.",
+            redact_string(url),
+        )
+        return None
+    return name
 
 
 def _record_cache_creation_tokens(logging_obj: Logging, created: _CreatedCachedContent) -> None:
@@ -629,11 +721,16 @@ class ContextCachingEndpoints(VertexBase):
                 model=target.model,
             )
         except _CachedContentsNotServedError:
-            verbose_logger.debug("Gemini context caching: %s answers 404. Skipping context caching.", url)
+            verbose_logger.debug(
+                "Gemini context caching: %s answers 404. Skipping context caching.", redact_string(url)
+            )
             return messages, optional_params, None
-        for tool_param in _TOOL_PARAMS:
-            optional_params.pop(tool_param, None)
+        except Exception as err:  # noqa: BLE001  # context caching is best-effort; fall back uncached
+            _log_cache_fallback("lookup", url, err)
+            return messages, optional_params, None
         if google_cache_name:
+            for tool_param in _TOOL_PARAMS:
+                optional_params.pop(tool_param, None)
             return non_cached_messages, optional_params, google_cache_name
 
         ## TRANSFORM REQUEST
@@ -664,33 +761,25 @@ class ContextCachingEndpoints(VertexBase):
             },
         )
 
-        try:
-            response: Final = http_client.post(
-                url=url,
-                headers=headers,
-                json=cached_content_request_body,
-            )
-            response.raise_for_status()
-        except httpx.HTTPStatusError as err:
-            error_code: Final = err.response.status_code
-            raise VertexAIError(status_code=error_code, message=err.response.text)
-        except httpx.TimeoutException:
-            raise VertexAIError(status_code=408, message="Timeout error occurred.")
-
-        raw_response_cached: Final = _CreatedCachedContentRoot.model_validate(response.json()).root
+        raw_response_cached: Final = _post_cached_content(http_client, url, headers, cached_content_request_body)
+        created_name: Final = _created_cache_name(raw_response_cached, url)
+        if raw_response_cached is None or created_name is None:
+            return messages, optional_params, None
         _record_cache_creation_tokens(logging_obj, raw_response_cached)
         self._known_caches.remember(
             KnownCachedContents.scope(
                 url, custom_llm_provider, headers, vertex_project=target.project, vertex_location=target.location
             ),
             generated_cache_key,
-            raw_response_cached.get("name"),
+            created_name,
             raw_response_cached.get("expireTime"),
         )
+        for tool_param in _TOOL_PARAMS:
+            optional_params.pop(tool_param, None)
         return (
             non_cached_messages,
             optional_params,
-            raw_response_cached.get("name"),
+            created_name,
         )
 
     async def async_check_and_create_cache(
@@ -775,10 +864,11 @@ class ContextCachingEndpoints(VertexBase):
         if extra_headers is not None:
             headers.update(extra_headers)
 
-        if client is None or not isinstance(client, AsyncHTTPHandler):
-            client = get_async_httpx_client(params={"timeout": timeout}, llm_provider=litellm.LlmProviders.VERTEX_AI)
-        else:
-            client = client
+        http_client: Final = (
+            client
+            if isinstance(client, AsyncHTTPHandler)
+            else get_async_httpx_client(params={"timeout": timeout}, llm_provider=litellm.LlmProviders.VERTEX_AI)
+        )
 
         ## CHECK IF CACHED ALREADY
         ttl: Final = cached_block_ttl(messages)
@@ -788,19 +878,28 @@ class ContextCachingEndpoints(VertexBase):
         )
 
         async def lookup_or_create() -> str | None:
-            google_cache_name: Final = await self.async_check_cache(
-                cache_key=generated_cache_key,
-                client=client,
-                headers=headers,
-                api_key=api_key,
-                api_base=api_base,
-                logging_obj=logging_obj,
-                custom_llm_provider=custom_llm_provider,
-                vertex_project=target.project,
-                vertex_location=target.location,
-                vertex_auth_header=vertex_auth_header,
-                model=target.model,
-            )
+            try:
+                google_cache_name: Final = await self.async_check_cache(
+                    cache_key=generated_cache_key,
+                    client=http_client,
+                    headers=headers,
+                    api_key=api_key,
+                    api_base=api_base,
+                    logging_obj=logging_obj,
+                    custom_llm_provider=custom_llm_provider,
+                    vertex_project=target.project,
+                    vertex_location=target.location,
+                    vertex_auth_header=vertex_auth_header,
+                    model=target.model,
+                )
+            except _CachedContentsNotServedError:
+                verbose_logger.debug(
+                    "Gemini context caching: %s answers 404. Skipping context caching.", redact_string(url)
+                )
+                return None
+            except Exception as err:  # noqa: BLE001  # context caching is best-effort; fall back uncached
+                _log_cache_fallback("lookup", url, err)
+                return None
 
             if google_cache_name:
                 return google_cache_name
@@ -842,32 +941,20 @@ class ContextCachingEndpoints(VertexBase):
                 },
             )
 
-            try:
-                response: Final = await client.post(
-                    url=url,
-                    headers=headers,
-                    json=cached_content_request_body,
-                )
-                response.raise_for_status()
-            except httpx.HTTPStatusError as err:
-                error_code: Final = err.response.status_code
-                raise VertexAIError(status_code=error_code, message=err.response.text)
-            except httpx.TimeoutException:
-                raise VertexAIError(status_code=408, message="Timeout error occurred.")
-
-            raw_response_cached: Final = _CreatedCachedContentRoot.model_validate(response.json()).root
+            raw_response_cached: Final = await _async_post_cached_content(
+                http_client, url, headers, cached_content_request_body
+            )
+            created_name: Final = _created_cache_name(raw_response_cached, url)
+            if raw_response_cached is None or created_name is None:
+                return None
             _record_cache_creation_tokens(logging_obj, raw_response_cached)
-            self._known_caches.remember(
-                scope, generated_cache_key, raw_response_cached.get("name"), raw_response_cached.get("expireTime")
-            )
-            return raw_response_cached.get("name")
+            self._known_caches.remember(scope, generated_cache_key, created_name, raw_response_cached.get("expireTime"))
+            return created_name
 
-        try:
-            cache_name: Final = await self._known_caches.single_flight(
-                scope, generated_cache_key, lookup_or_create, _wait_seconds(timeout)
-            )
-        except _CachedContentsNotServedError:
-            verbose_logger.debug("Gemini context caching: %s answers 404. Skipping context caching.", url)
+        cache_name: Final = await self._known_caches.single_flight(
+            scope, generated_cache_key, lookup_or_create, _wait_seconds(timeout)
+        )
+        if not cache_name:
             return messages, optional_params, None
         for tool_param in _TOOL_PARAMS:
             optional_params.pop(tool_param, None)

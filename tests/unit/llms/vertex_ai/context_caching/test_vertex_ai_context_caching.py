@@ -1,6 +1,7 @@
 import asyncio
 import base64
 import json
+import logging
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from itertools import chain
 from typing import Final, Literal, cast
@@ -476,8 +477,9 @@ class TestContextCachingEndpoints:
         mock_cache_obj,
         mock_separate,
         custom_llm_provider,
+        caplog: pytest.LogCaptureFixture,
     ):
-        """Test check_and_create_cache handles HTTP errors properly"""
+        """Test check_and_create_cache falls back cleanly to uncached on non-signature HTTP errors."""
         # Setup
         cached_messages = [self.sample_messages[0]]
         non_cached_messages = [self.sample_messages[1]]
@@ -499,8 +501,8 @@ class TestContextCachingEndpoints:
         test_location = "us-central1"
 
         # Execute and Assert
-        with pytest.raises(VertexAIError) as exc_info:
-            self.context_caching.check_and_create_cache(
+        with caplog.at_level(logging.WARNING, logger="LiteLLM"):
+            messages, returned_params, returned_cache = self.context_caching.check_and_create_cache(
                 messages=self.sample_messages,
                 optional_params=optional_params,
                 api_key="test_key",
@@ -515,8 +517,11 @@ class TestContextCachingEndpoints:
                 vertex_auth_header="vertext_test_token",
             )
 
-        assert exc_info.value.status_code == 400
-        assert "Bad Request" in str(exc_info.value.message)
+        assert messages == self.sample_messages
+        assert returned_params == {"tools": self.sample_tools}
+        assert returned_cache is None
+        warnings: Final = [r.getMessage() for r in caplog.records if r.levelno == logging.WARNING]
+        assert any("400" in msg and "Bad Request" in msg for msg in warnings), warnings
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize("custom_llm_provider", ["gemini", "vertex_ai", "vertex_ai_beta"])
@@ -726,8 +731,9 @@ class TestContextCachingEndpoints:
         mock_cache_obj,
         mock_separate,
         custom_llm_provider,
+        caplog: pytest.LogCaptureFixture,
     ):
-        """Test async_check_and_create_cache handles timeout errors properly"""
+        """Test async_check_and_create_cache falls back cleanly to uncached on timeout errors."""
         # Setup
         cached_messages = [self.sample_messages[0]]
         non_cached_messages = [self.sample_messages[1]]
@@ -745,8 +751,8 @@ class TestContextCachingEndpoints:
         test_location = "us-central1"
 
         # Execute and Assert
-        with pytest.raises(VertexAIError) as exc_info:
-            await self.context_caching.async_check_and_create_cache(
+        with caplog.at_level(logging.WARNING, logger="LiteLLM"):
+            messages, returned_params, returned_cache = await self.context_caching.async_check_and_create_cache(
                 messages=self.sample_messages,
                 optional_params=optional_params,
                 api_key="test_key",
@@ -761,8 +767,11 @@ class TestContextCachingEndpoints:
                 vertex_auth_header="vertext_test_token",
             )
 
-        assert exc_info.value.status_code == 408
-        assert "Timeout error occurred" in str(exc_info.value.message)
+        assert messages == self.sample_messages
+        assert returned_params == {"tools": self.sample_tools}
+        assert returned_cache is None
+        warnings: Final = [r.getMessage() for r in caplog.records if r.levelno == logging.WARNING]
+        assert any("timeout" in msg.lower() for msg in warnings), warnings
 
     @pytest.mark.parametrize("custom_llm_provider", ["gemini", "vertex_ai", "vertex_ai_beta"])
     def test_check_and_create_cache_tools_popped_from_optional_params(self, custom_llm_provider):
@@ -3830,3 +3839,510 @@ async def test_a_model_the_catalog_marks_as_implicit_caching_only_never_asks_goo
         assert ("Background notes. " * 3000 in json.dumps(_last_generated_contents(calls))) is not creates_cache
 
     assert any(call.url.path.endswith("/cachedContents") for call in calls) is creates_cache
+
+
+_FALLBACK_FREE_TIER_429_BODY: Final = json.dumps(
+    {
+        "error": {
+            "code": 429,
+            "message": (
+                "Quota exceeded for metric: generativelanguage.googleapis.com/"
+                "TotalCachedContentStorageTokensPerModelFreeTier, limit: 0"
+            ),
+            "status": "RESOURCE_EXHAUSTED",
+        }
+    }
+)
+
+
+def _fallback_messages() -> list[AllMessageValues]:
+    return [
+        {
+            "role": "system",
+            "content": [
+                {
+                    "type": "text",
+                    "text": "You are a strict compliance reviewer. " * 1500,
+                    "cache_control": {"type": "ephemeral"},
+                }
+            ],
+        },
+        {
+            "role": "user",
+            "content": [
+                {
+                    "type": "text",
+                    "text": "Review the attached contract clause carefully.",
+                    "cache_control": {"type": "ephemeral"},
+                }
+            ],
+        },
+        {"role": "assistant", "content": "Ready to review."},
+        {"role": "user", "content": "Summarize section 4."},
+    ]
+
+
+def _fallback_optional_params() -> dict[str, object]:
+    return {
+        "tools": [
+            {
+                "function_declarations": [
+                    {
+                        "name": "get_clause",
+                        "description": "Fetch a contract clause",
+                        "parameters": {"type": "object", "properties": {"id": {"type": "string"}}},
+                    }
+                ]
+            }
+        ],
+        "tool_choice": {"functionCallingConfig": {"mode": "AUTO"}},
+    }
+
+
+def _make_cache_failure(kind: str, url: str) -> httpx.Response | Exception:
+    request: Final = httpx.Request("POST", url)
+    match kind:
+        case "http_429":
+            return httpx.Response(429, request=request, text=_FALLBACK_FREE_TIER_429_BODY)
+        case "http_400":
+            return httpx.Response(
+                400,
+                request=request,
+                text="Cached content is too small. total_token_count=512, min_total_token_count=1024",
+            )
+        case "http_401":
+            return httpx.Response(401, request=request, text="API key not valid.")
+        case "http_403":
+            return httpx.Response(403, request=request, text="Permission denied on cachedContents.")
+        case "http_500":
+            return httpx.Response(500, request=request, text="Internal error encountered.")
+        case "http_503":
+            return httpx.Response(503, request=request, text="Service unavailable.")
+        case "timeout":
+            return httpx.TimeoutException("Read timed out", request=request)
+        case "network":
+            return httpx.ConnectError("Connection reset by peer", request=request)
+        case "invalid_json":
+            return httpx.Response(200, request=request, text="<html>bad gateway</html>")
+        case "missing_name":
+            return httpx.Response(200, request=request, json={"usageMetadata": {"totalTokenCount": 2048}})
+        case _:
+            raise ValueError(f"Unknown failure kind: {kind}")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("use_async", [False, True], ids=["sync", "async"])
+@pytest.mark.parametrize("provider", ["gemini", "vertex_ai", "vertex_ai_beta"])
+@pytest.mark.parametrize(
+    "failure_kind",
+    [
+        "http_429",
+        "http_400",
+        "http_401",
+        "http_403",
+        "http_500",
+        "http_503",
+        "timeout",
+        "network",
+        "invalid_json",
+        "missing_name",
+    ],
+)
+async def test_cached_contents_creation_failure_falls_back_to_uncached_request(
+    local_model_cost_map: None,
+    caplog: pytest.LogCaptureFixture,
+    use_async: bool,
+    provider: Literal["gemini", "vertex_ai", "vertex_ai_beta"],
+    failure_kind: str,
+) -> None:
+    """When POST /cachedContents fails for any non-thought-signature reason,
+    context caching must log a warning and return original messages + tools uncached."""
+    messages: Final = _fallback_messages()
+    optional_params: Final = _fallback_optional_params()
+    expected_params: Final = dict(optional_params)
+    logging_obj: Final = MagicMock(spec=Logging)
+    logging_obj.model_call_details = {}
+    logging_obj.vertex_ai_cache_creation_input_tokens = 0
+    endpoints: Final = ContextCachingEndpoints(known_caches=KnownCachedContents())
+
+    def route(request: httpx.Request) -> httpx.Response:
+        if request.method == "GET":
+            return httpx.Response(200, json={"cachedContents": []})
+        outcome: Final = _make_cache_failure(failure_kind, str(request.url))
+        if isinstance(outcome, Exception):
+            raise outcome
+        return outcome
+
+    transport: Final = httpx.MockTransport(route)
+    call_kwargs: Final = {
+        "messages": messages,
+        "optional_params": optional_params,
+        "api_key": "test-key",
+        "api_base": None,
+        "model": "gemini-2.5-flash",
+        "timeout": 30.0,
+        "logging_obj": logging_obj,
+        "custom_llm_provider": provider,
+        "vertex_project": "test-project" if provider != "gemini" else None,
+        "vertex_location": "us-central1" if provider != "gemini" else None,
+        "vertex_auth_header": "test-token" if provider != "gemini" else None,
+    }
+
+    with caplog.at_level(logging.WARNING, logger="LiteLLM"):
+        returned_messages, returned_params, returned_cache = (
+            await endpoints.async_check_and_create_cache(client=AsyncHTTPHandler(transport=transport), **call_kwargs)
+            if use_async
+            else endpoints.check_and_create_cache(
+                client=HTTPHandler(client=httpx.Client(transport=transport)), **call_kwargs
+            )
+        )
+
+    assert returned_cache is None
+    assert returned_messages == messages
+    assert returned_params == expected_params
+    assert logging_obj.vertex_ai_cache_creation_input_tokens == 0
+    warnings: Final = [r.getMessage() for r in caplog.records if r.levelno == logging.WARNING]
+    assert any("Falling back to uncached request" in msg for msg in warnings), warnings
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("use_async", [False, True], ids=["sync", "async"])
+@pytest.mark.parametrize("provider", ["gemini", "vertex_ai"])
+@pytest.mark.parametrize("failure_kind", ["http_429", "http_400", "http_500", "http_503", "timeout", "network"])
+async def test_cached_contents_lookup_failure_falls_back_uncached_without_calling_post(
+    local_model_cost_map: None,
+    caplog: pytest.LogCaptureFixture,
+    use_async: bool,
+    provider: Literal["gemini", "vertex_ai"],
+    failure_kind: str,
+) -> None:
+    """When GET /cachedContents fails, fall back cleanly to uncached without firing POST."""
+    messages: Final = _fallback_messages()
+    optional_params: Final = _fallback_optional_params()
+    expected_params: Final = dict(optional_params)
+    logging_obj: Final = MagicMock(spec=Logging)
+    logging_obj.model_call_details = {}
+    endpoints: Final = ContextCachingEndpoints(known_caches=KnownCachedContents())
+    methods_seen: Final[list[str]] = []
+
+    def route(request: httpx.Request) -> httpx.Response:
+        methods_seen.append(request.method)
+        outcome: Final = _make_cache_failure(failure_kind, str(request.url))
+        if isinstance(outcome, Exception):
+            raise outcome
+        return outcome
+
+    transport: Final = httpx.MockTransport(route)
+    call_kwargs: Final = {
+        "messages": messages,
+        "optional_params": optional_params,
+        "api_key": "test-key",
+        "api_base": None,
+        "model": "gemini-2.5-flash",
+        "timeout": 30.0,
+        "logging_obj": logging_obj,
+        "custom_llm_provider": provider,
+        "vertex_project": "test-project" if provider != "gemini" else None,
+        "vertex_location": "us-central1" if provider != "gemini" else None,
+        "vertex_auth_header": "test-token" if provider != "gemini" else None,
+    }
+
+    with caplog.at_level(logging.WARNING, logger="LiteLLM"):
+        returned_messages, returned_params, returned_cache = (
+            await endpoints.async_check_and_create_cache(client=AsyncHTTPHandler(transport=transport), **call_kwargs)
+            if use_async
+            else endpoints.check_and_create_cache(
+                client=HTTPHandler(client=httpx.Client(transport=transport)), **call_kwargs
+            )
+        )
+
+    assert returned_cache is None
+    assert returned_messages == messages
+    assert returned_params == expected_params
+    assert methods_seen == ["GET"]
+    warnings: Final = [r.getMessage() for r in caplog.records if r.levelno == logging.WARNING]
+    assert any("Falling back to uncached request" in msg for msg in warnings), warnings
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("use_async", [False, True], ids=["sync", "async"])
+@pytest.mark.parametrize("post_status", [403, 200], ids=["both-403-falls-back", "create-only-iam-succeeds"])
+async def test_cached_contents_get_403_preserves_create_permission_and_falls_back_if_post_also_403(
+    local_model_cost_map: None,
+    caplog: pytest.LogCaptureFixture,
+    use_async: bool,
+    post_status: int,
+) -> None:
+    messages: Final = _fallback_messages()
+    optional_params: Final = _fallback_optional_params()
+    expected_params: Final = dict(optional_params)
+    logging_obj: Final = MagicMock(spec=Logging)
+    logging_obj.model_call_details = {}
+    endpoints: Final = ContextCachingEndpoints(known_caches=KnownCachedContents())
+
+    def route(request: httpx.Request) -> httpx.Response:
+        if request.method == "GET":
+            return httpx.Response(403, text="list denied")
+        if post_status == 403:
+            return httpx.Response(403, text="create denied")
+        return httpx.Response(200, json=_created_cache_body(2048))
+
+    transport: Final = httpx.MockTransport(route)
+    call_kwargs: Final = {
+        "messages": messages,
+        "optional_params": optional_params,
+        "api_key": "test-key",
+        "api_base": None,
+        "model": "gemini-2.5-flash",
+        "timeout": 30.0,
+        "logging_obj": logging_obj,
+        "custom_llm_provider": "vertex_ai",
+        "vertex_project": "test-project",
+        "vertex_location": "us-central1",
+        "vertex_auth_header": "test-token",
+    }
+
+    with caplog.at_level(logging.WARNING, logger="LiteLLM"):
+        returned_messages, returned_params, returned_cache = (
+            await endpoints.async_check_and_create_cache(client=AsyncHTTPHandler(transport=transport), **call_kwargs)
+            if use_async
+            else endpoints.check_and_create_cache(
+                client=HTTPHandler(client=httpx.Client(transport=transport)), **call_kwargs
+            )
+        )
+
+    if post_status == 403:
+        assert returned_cache is None
+        assert returned_messages == messages
+        assert returned_params == expected_params
+        assert any("Falling back to uncached request" in r.getMessage() for r in caplog.records)
+    else:
+        assert returned_cache == "cachedContents/created"
+        assert "tools" not in returned_params
+        assert "tool_choice" not in returned_params
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("use_async", [False, True], ids=["sync", "async"])
+@pytest.mark.parametrize("stream", [False, True], ids=["non-stream", "stream"])
+@pytest.mark.parametrize("fail_on", ["POST", "GET"])
+async def test_completion_sends_uncached_generate_content_when_cached_contents_returns_429(
+    local_model_cost_map: None,
+    caplog: pytest.LogCaptureFixture,
+    use_async: bool,
+    stream: bool,
+    fail_on: Literal["POST", "GET"],
+) -> None:
+    """End-to-end regression test for #59452: a 429 on cachedContents must fall back cleanly
+    to sending generateContent/streamGenerateContent with the full prompt and tools intact."""
+    calls: Final[list[httpx.Request]] = []
+    generate_body_payload: Final = {
+        "candidates": [
+            {"content": {"role": "model", "parts": [{"text": "Section 4 summary."}]}, "finishReason": "STOP"}
+        ],
+        "usageMetadata": {"promptTokenCount": 3000, "candidatesTokenCount": 4, "totalTokenCount": 3004},
+    }
+
+    def route(request: httpx.Request) -> httpx.Response:
+        calls.append(request)
+        if request.url.path.endswith("/cachedContents"):
+            if request.method == fail_on:
+                return httpx.Response(429, text=_FALLBACK_FREE_TIER_429_BODY)
+            return httpx.Response(200, json={"cachedContents": []})
+        if stream:
+            return httpx.Response(
+                200,
+                text=f"data: {json.dumps(generate_body_payload)}\n\n",
+                headers={"content-type": "text/event-stream"},
+            )
+        return httpx.Response(200, json=generate_body_payload)
+
+    transport: Final = httpx.MockTransport(route)
+    messages: Final = _fallback_messages()
+    request_kwargs: Final[dict[str, object]] = {
+        "model": "gemini/gemini-2.5-flash",
+        "messages": messages,
+        "tools": [_GET_WEATHER_TOOL],
+        "tool_choice": "auto",
+        "stream": stream,
+        "api_key": "test-key",
+    }
+
+    with caplog.at_level(logging.WARNING, logger="LiteLLM"):
+        if use_async:
+            resp = await litellm.acompletion(**request_kwargs, client=AsyncHTTPHandler(transport=transport))
+            if stream:
+                text = "".join([chunk.choices[0].delta.content or "" async for chunk in resp])
+            else:
+                text = resp.choices[0].message.content
+        else:
+            resp = litellm.completion(**request_kwargs, client=HTTPHandler(client=httpx.Client(transport=transport)))
+            if stream:
+                text = "".join(chunk.choices[0].delta.content or "" for chunk in resp)
+            else:
+                text = resp.choices[0].message.content
+
+    assert text == "Section 4 summary."
+    generate_calls: Final = [c for c in calls if "generateContent" in c.url.path or "GenerateContent" in c.url.path]
+    assert len(generate_calls) == 1
+    if fail_on == "GET":
+        assert not any(c.method == "POST" and c.url.path.endswith("/cachedContents") for c in calls)
+    generated: Final = json.loads(generate_calls[0].content)
+    assert "cachedContent" not in generated
+    assert "strict compliance reviewer" in json.dumps(generated["system_instruction"])
+    assert "Review the attached contract clause carefully." in json.dumps(generated["contents"])
+    assert "Summarize section 4." in json.dumps(generated["contents"])
+    assert "cache_control" not in json.dumps(generated)
+    assert generated["tools"]
+    assert generated["toolConfig"] == {"functionCallingConfig": {"mode": "AUTO"}}
+    assert any("Falling back to uncached request" in r.getMessage() for r in caplog.records)
+
+
+@pytest.mark.asyncio
+async def test_cached_contents_fallback_redacts_secrets_in_warning_and_does_not_swallow_cancelled_error(
+    local_model_cost_map: None,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Warning logs must redact API keys, and asyncio.CancelledError must never be swallowed."""
+    endpoints: Final = ContextCachingEndpoints(known_caches=KnownCachedContents())
+    secret_key: Final = "AIza" + "a" * 35
+    logging_obj: Final = MagicMock(spec=Logging)
+    logging_obj.model_call_details = {}
+
+    def route_secret_error(request: httpx.Request) -> httpx.Response:
+        if request.method == "GET":
+            return httpx.Response(200, json={"cachedContents": []})
+        return httpx.Response(429, text=f"Quota exceeded for key={secret_key}")
+
+    with caplog.at_level(logging.WARNING, logger="LiteLLM"):
+        _, _, cache_name = await endpoints.async_check_and_create_cache(
+            messages=_fallback_messages(),
+            optional_params={},
+            api_key=secret_key,
+            api_base=f"https://proxy.example.com/v1beta?key={secret_key}",
+            model="gemini-2.5-flash",
+            client=AsyncHTTPHandler(transport=httpx.MockTransport(route_secret_error)),
+            timeout=30.0,
+            logging_obj=logging_obj,
+            custom_llm_provider="gemini",
+            vertex_project=None,
+            vertex_location=None,
+            vertex_auth_header=None,
+        )
+
+    assert cache_name is None
+    warnings: Final = [r.getMessage() for r in caplog.records if r.levelno == logging.WARNING]
+    assert warnings
+    assert all(secret_key not in msg for msg in warnings), warnings
+
+    mock_async_client: Final = MagicMock(spec=AsyncHTTPHandler)
+    mock_async_client.get = AsyncMock(side_effect=asyncio.CancelledError())
+    with pytest.raises(asyncio.CancelledError):
+        await endpoints.async_check_and_create_cache(
+            messages=_fallback_messages(),
+            optional_params={},
+            api_key="test-key",
+            api_base=None,
+            model="gemini-2.5-flash",
+            client=mock_async_client,
+            timeout=30.0,
+            logging_obj=logging_obj,
+            custom_llm_provider="gemini",
+            vertex_project=None,
+            vertex_location=None,
+            vertex_auth_header=None,
+        )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("use_async", [False, True], ids=["sync", "async"])
+async def test_vertex_ai_completion_sends_uncached_generate_content_when_cached_contents_fails(
+    local_model_cost_map: None,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    use_async: bool,
+) -> None:
+    """End-to-end Vertex AI regression test: a 429 on Vertex cachedContents falls back cleanly
+    to sending Vertex generateContent with the full prompt and tools intact."""
+    calls: Final[list[httpx.Request]] = []
+    generate_body_payload: Final = {
+        "candidates": [
+            {"content": {"role": "model", "parts": [{"text": "Vertex uncached ok"}]}, "finishReason": "STOP"}
+        ],
+        "usageMetadata": {"promptTokenCount": 3000, "candidatesTokenCount": 4, "totalTokenCount": 3004},
+    }
+
+    def route(request: httpx.Request) -> httpx.Response:
+        calls.append(request)
+        if request.url.path.endswith("/cachedContents"):
+            if request.method == "GET":
+                return httpx.Response(200, json={"cachedContents": []})
+            return httpx.Response(429, text=_FALLBACK_FREE_TIER_429_BODY)
+        return httpx.Response(200, json=generate_body_payload)
+
+    transport: Final = httpx.MockTransport(route)
+    from litellm.llms.vertex_ai.vertex_llm_base import VertexBase
+
+    monkeypatch.setattr(VertexBase, "_ensure_access_token", lambda self, **kwargs: ("test-token", "test-project"))
+
+    async def _fake_async_token(self, **kwargs):
+        return ("test-token", "test-project")
+
+    monkeypatch.setattr(VertexBase, "_ensure_access_token_async", _fake_async_token)
+
+    request_kwargs: Final[dict[str, object]] = {
+        "model": "vertex_ai/gemini-2.5-flash",
+        "messages": _fallback_messages(),
+        "tools": [_GET_WEATHER_TOOL],
+        "tool_choice": "auto",
+        "vertex_project": "test-project",
+        "vertex_location": "us-central1",
+    }
+
+    with caplog.at_level(logging.WARNING, logger="LiteLLM"):
+        if use_async:
+            resp = await litellm.acompletion(**request_kwargs, client=AsyncHTTPHandler(transport=transport))
+        else:
+            resp = litellm.completion(**request_kwargs, client=HTTPHandler(client=httpx.Client(transport=transport)))
+
+    assert resp.choices[0].message.content == "Vertex uncached ok"
+    generate_calls: Final = [c for c in calls if c.url.path.endswith(":generateContent")]
+    assert len(generate_calls) == 1
+    generated: Final = json.loads(generate_calls[0].content)
+    assert "cachedContent" not in generated
+    assert "strict compliance reviewer" in json.dumps(generated["system_instruction"])
+    assert "Review the attached contract clause carefully." in json.dumps(generated["contents"])
+    assert generated["tools"]
+    assert generated["toolConfig"] == {"functionCallingConfig": {"mode": "AUTO"}}
+    assert any("Falling back to uncached request" in r.getMessage() for r in caplog.records)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("use_async", [False, True], ids=["sync", "async"])
+async def test_check_cache_direct_call_still_raises_vertex_ai_error_on_http_failure(use_async: bool) -> None:
+    """Direct check_cache / async_check_cache callers still receive VertexAIError on 429/500."""
+    endpoints: Final = ContextCachingEndpoints(known_caches=KnownCachedContents())
+    logging_obj: Final = MagicMock(spec=Logging)
+    logging_obj.model_call_details = {}
+    transport: Final = httpx.MockTransport(lambda req: httpx.Response(429, text="RESOURCE_EXHAUSTED"))
+    kwargs: Final = {
+        "cache_key": "k1",
+        "headers": {"x-goog-api-key": "test-key"},
+        "api_key": "test-key",
+        "api_base": None,
+        "logging_obj": logging_obj,
+        "custom_llm_provider": "gemini",
+        "vertex_project": None,
+        "vertex_location": None,
+        "vertex_auth_header": None,
+    }
+
+    async def _invoke() -> str | None:
+        if use_async:
+            return await endpoints.async_check_cache(client=AsyncHTTPHandler(transport=transport), **kwargs)
+        return endpoints.check_cache(client=HTTPHandler(client=httpx.Client(transport=transport)), **kwargs)
+
+    with pytest.raises(VertexAIError) as exc_info:
+        await _invoke()
+
+    assert exc_info.value.status_code == 429
