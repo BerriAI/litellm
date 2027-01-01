@@ -5517,6 +5517,21 @@ class TestConfigBaseForHealthCheck:
         assert base["vertex_credentials"] == "configured-creds"
         assert base["api_key"] == "sk-configured"
 
+    @pytest.mark.parametrize(
+        "param", ["oci_region", "oci_compartment_id", "oci_serving_mode", "oci_endpoint_id"]
+    )
+    def test_request_naming_an_oci_deployment_field_still_inherits_config_credentials(self, param: str) -> None:
+        config: Final = {
+            "model": "oci/meta.llama-3.3-70b-instruct",
+            "oci_user": "configured-user",
+            "oci_tenancy": "configured-tenancy",
+            "oci_fingerprint": "configured-fingerprint",
+            "oci_key": "configured-key",
+        }
+        base: Final = self._base(config, {"model": config["model"], param: "caller-value"}, selected_by_id=True)
+        assert base["oci_user"] == "configured-user"
+        assert base["oci_key"] == "configured-key"
+
     def test_add_model_flow_keeps_its_own_credentials(self):
         """Adding a second deployment for an already-configured name sends a
         complete connection; it is tested as sent, not as configured."""

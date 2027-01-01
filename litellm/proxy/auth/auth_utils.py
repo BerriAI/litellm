@@ -558,6 +558,9 @@ _AWS_CREDENTIAL_READING_PROVIDERS: Final[frozenset[str]] = frozenset(
 _AWS_CREDENTIAL_READING_OR_FORWARDING_PROVIDERS: Final = _AWS_CREDENTIAL_READING_PROVIDERS | frozenset(
     (LlmProviders.AUTO_ROUTER.value,)
 )
+_OCI_READING_OR_FORWARDING_PROVIDERS: Final[frozenset[str]] = frozenset(
+    (LlmProviders.OCI.value, LlmProviders.AUTO_ROUTER.value)
+)
 
 
 def _is_prompt_management_prefix(prefix: str) -> bool:
@@ -603,30 +606,43 @@ def _never_reads_aws_fields(litellm_params: Mapping[str, object]) -> bool:
     return provider is not None and provider not in _AWS_CREDENTIAL_READING_OR_FORWARDING_PROVIDERS
 
 
+def _never_reads_oci_fields(litellm_params: Mapping[str, object]) -> bool:
+    provider: Final = _deployment_provider(litellm_params)
+    return provider is not None and provider not in _OCI_READING_OR_FORWARDING_PROVIDERS
+
+
 def _deployment_allows(param: str, request_body_value: object, litellm_params: LiteLLMParamsTypedDict) -> bool:
     return (
-        param == "aws_region_name"
-        and (_leaves_aws_region_to_caller(litellm_params) or _never_reads_aws_fields(litellm_params))
-    ) or _is_param_allowed(
-        param=param,
-        request_body_value=request_body_value,
-        configurable_clientside_auth_params=deployment_clientside_auth_params(litellm_params),
+        (
+            param == "aws_region_name"
+            and (_leaves_aws_region_to_caller(litellm_params) or _never_reads_aws_fields(litellm_params))
+        )
+        or (param in _OCI_FIELDS and _never_reads_oci_fields(litellm_params))
+        or _is_param_allowed(
+            param=param,
+            request_body_value=request_body_value,
+            configurable_clientside_auth_params=deployment_clientside_auth_params(litellm_params),
+        )
     )
 
 
 UnresolvedModel: TypeAlias = Literal["reads", "deferred"]
 
 
-def _model_group_reads_aws(
-    model: str, llm_router: Router | None, team_id: str | None, unresolved: UnresolvedModel
+def _served_group_reads(
+    reading_providers: frozenset[str],
+    model: str,
+    llm_router: Router | None,
+    team_id: str | None,
+    unresolved: UnresolvedModel,
 ) -> bool:
     deployments: Final = _model_group_deployments(model, llm_router, team_id) if llm_router is not None else ()
     if deployments:
         providers: Final = frozenset(_deployment_provider(deployment["litellm_params"]) for deployment in deployments)
-        return None in providers or bool(providers & _AWS_CREDENTIAL_READING_OR_FORWARDING_PROVIDERS)
+        return None in providers or bool(providers & reading_providers)
     provider: Final = inferred_provider(model)
     if provider is not None:
-        return provider in _AWS_CREDENTIAL_READING_OR_FORWARDING_PROVIDERS
+        return provider in reading_providers
     return llm_router is None or not model or unresolved == "reads"
 
 
@@ -731,6 +747,16 @@ AWS_CREDENTIAL_AND_REGION_PARAMS: Final[tuple[str, ...]] = (
     "aws_session_token",
     "aws_region_name",
 )
+OCI_DEPLOYMENT_PARAMS: Final[tuple[str, ...]] = (
+    "oci_region",
+    "oci_compartment_id",
+    "oci_serving_mode",
+    "oci_endpoint_id",
+)
+_OCI_WIRE_TARGET_KEYS: Final[tuple[str, ...]] = ("compartmentId", "servingMode")
+_OCI_FIELDS: Final[frozenset[str]] = frozenset((*OCI_DEPLOYMENT_PARAMS, *_OCI_WIRE_TARGET_KEYS))
+
+
 _ROUTES_THAT_NAME_THEIR_VERTEX_TARGET: Final[frozenset[str]] = frozenset(
     ("/vertex_ai/live", "/rag/ingest", "/v1/rag/ingest")
 )
@@ -765,7 +791,12 @@ _AWS_CREDENTIAL_AND_REGION_FIELDS: Final = frozenset(AWS_CREDENTIAL_AND_REGION_P
 _RAG_INGEST_VECTOR_STORE_FIELDS: Final[frozenset[str]] = frozenset(("aws_region_name",))
 STORED_CREDENTIAL_PARAM: Final = "litellm_credential_name"
 _BANNED_PARAMS_ALLOWED_IN_METADATA: Final[frozenset[str]] = VERTEX_TARGET_PARAMS | frozenset(
-    (*_AZURE_ENTRA_CREDENTIAL_PARAMS, *AWS_CREDENTIAL_AND_REGION_PARAMS, STORED_CREDENTIAL_PARAM)
+    (
+        *_AZURE_ENTRA_CREDENTIAL_PARAMS,
+        *AWS_CREDENTIAL_AND_REGION_PARAMS,
+        *OCI_DEPLOYMENT_PARAMS,
+        STORED_CREDENTIAL_PARAM,
+    )
 )
 _VECTOR_STORE_REGISTRATION_ROUTES: Final[frozenset[str]] = frozenset(("/vector_store/new", "/vector_store/update"))
 
@@ -879,6 +910,7 @@ _BANNED_REQUEST_BODY_PARAMS: Final[tuple[str, ...]] = (
     "vertex_project",
     "vertex_ai_location",
     "vertex_ai_project",
+    *OCI_DEPLOYMENT_PARAMS,
     # Azure managed-identity / federated-auth token. The Azure provider
     # transformer reads ``azure_ad_token`` (top-level or via
     # ``extra_body``) and resolves it through ``get_secret`` before
@@ -984,7 +1016,12 @@ def _reject_secret_reference_in(params: Mapping[str, object]) -> None:
         )
 
 
-_BANNED_EXTRA_BODY_PARAMS: Final[tuple[str, ...]] = (*_BANNED_REQUEST_BODY_PARAMS, "fallbacks")
+_BANNED_EXTRA_BODY_PARAMS: Final[tuple[str, ...]] = (*_BANNED_REQUEST_BODY_PARAMS, *_OCI_WIRE_TARGET_KEYS, "fallbacks")
+_BANNED_FALLBACK_EXTRA_BODY_PARAMS: Final[tuple[str, ...]] = (
+    *OCI_DEPLOYMENT_PARAMS,
+    *_OCI_WIRE_TARGET_KEYS,
+    "fallbacks",
+)
 _BANNED_METADATA_PARAMS: Final[tuple[str, ...]] = tuple(
     param for param in _BANNED_REQUEST_BODY_PARAMS if param not in _BANNED_PARAMS_ALLOWED_IN_METADATA
 )
@@ -1065,6 +1102,7 @@ class _OptInGroups:
     every: tuple[str, ...]
     vertex_target: tuple[str, ...]
     aws: tuple[str, ...]
+    oci: tuple[str, ...]
     team_id: str | None = None
 
     def checked_for(self, param: str) -> tuple[str, ...]:
@@ -1072,6 +1110,8 @@ class _OptInGroups:
             return self.vertex_target
         if param in AWS_CREDENTIAL_AND_REGION_PARAMS:
             return self.aws
+        if param in _OCI_FIELDS:
+            return self.oci
         return self.every
 
 
@@ -1144,9 +1184,20 @@ def _resolve_opt_in_groups(
         vertex_target=tuple(
             group for group in every if _model_group_reads(_VERTEX_TARGET_READING_PROVIDERS, group, llm_router, team_id)
         ),
-        aws=tuple(group for group in served if _model_group_reads_aws(group, llm_router, team_id, unresolved))
+        aws=tuple(
+            group
+            for group in served
+            if _served_group_reads(
+                _AWS_CREDENTIAL_READING_OR_FORWARDING_PROVIDERS, group, llm_router, team_id, unresolved
+            )
+        )
         if aws_fields_reach_provider
         else (),
+        oci=tuple(
+            group
+            for group in served
+            if _served_group_reads(_OCI_READING_OR_FORWARDING_PROVIDERS, group, llm_router, team_id, unresolved)
+        ),
         team_id=team_id,
     )
 
@@ -1679,14 +1730,15 @@ def is_request_body_safe(
                 admits_stored_credential_name=admits_stored_credential_name,
             )
             _check_banned_params(
-                _fallbacks_only(_coerce_metadata_to_dict(target.get("extra_body")) or {}),
+                _coerce_metadata_to_dict(target.get("extra_body")) or {},
                 general_settings,
                 llm_router,
                 manages_deployments=manages_deployments,
-                banned_params=("fallbacks",),
+                banned_params=_BANNED_FALLBACK_EXTRA_BODY_PARAMS,
                 opt_in_groups=opt_in_groups,
                 defer_model_checks=defer_model_checks,
                 defer_s3_buckets=defer_s3_buckets,
+                admits_stored_credential_name=admits_stored_credential_name,
             )
             target_model = target.get("model")
             if isinstance(target_model, str):
@@ -1760,10 +1812,6 @@ def _mappings_within(value: object, depth: int) -> Iterator[Mapping[str, object]
     elif isinstance(value, list):
         for item in _LIST_ENTRIES.validate_python(value):
             yield from _mappings_within(item, depth + 1)
-
-
-def _fallbacks_only(extra_body: Mapping[str, object]) -> Mapping[str, object]:
-    return MappingProxyType({key: value for key, value in extra_body.items() if key == "fallbacks"})
 
 
 _USER_CONFIG_REDIS_SETTINGS: Final = ("redis_url", "redis_host", "redis_port", "redis_password", "redis_db")
@@ -1862,26 +1910,44 @@ def _mappings_in(value: object) -> tuple[Mapping[str, object], ...]:
     return tuple(mapping for entry in entries if (mapping := _coerce_metadata_to_dict(entry)) is not None)
 
 
-def carries_aws_credential_or_region(request_body: Mapping[str, object]) -> bool:
+def _bodies_with_fallback_targets(request_body: Mapping[str, object]) -> tuple[Mapping[str, object], ...]:
     fallback_targets: Final = tuple(
         target for target in iter_request_fallback_targets(request_body) if isinstance(target, Mapping)
     )
-    bodies: Final = (request_body, *_nested_configs(request_body), *fallback_targets)
-    return any(not _AWS_CREDENTIAL_AND_REGION_FIELDS.isdisjoint(body) for body in bodies)
+    return (
+        request_body,
+        *_nested_configs(request_body),
+        *fallback_targets,
+        *chain.from_iterable(_nested_configs(target) for target in fallback_targets),
+    )
 
 
-def _iter_carried_aws_fields(request_body: Mapping[str, object]) -> Iterator[tuple[str, object]]:
+def carries_aws_credential_or_region(request_body: Mapping[str, object]) -> bool:
+    return any(
+        not _AWS_CREDENTIAL_AND_REGION_FIELDS.isdisjoint(body) for body in _bodies_with_fallback_targets(request_body)
+    )
+
+
+def carries_oci_target_field(request_body: Mapping[str, object]) -> bool:
+    return any(not _OCI_FIELDS.isdisjoint(body) for body in _bodies_with_fallback_targets(request_body))
+
+
+def _iter_carried_deployment_routed_fields(request_body: Mapping[str, object]) -> Iterator[tuple[str, object]]:
+    extra_body: Final = _coerce_metadata_to_dict(request_body.get("extra_body")) or {}
     for body in (request_body, *_nested_configs(request_body)):
-        for param in AWS_CREDENTIAL_AND_REGION_PARAMS:
+        for param in (*AWS_CREDENTIAL_AND_REGION_PARAMS, *OCI_DEPLOYMENT_PARAMS):
             if param in body:
                 yield param, body[param]
+    for key in _OCI_WIRE_TARGET_KEYS:
+        if key in extra_body:
+            yield key, extra_body[key]
 
 
-def carried_aws_fields(request_body: Mapping[str, object]) -> tuple[tuple[str, object], ...]:
-    return tuple(_iter_carried_aws_fields(request_body))
+def carried_deployment_routed_fields(request_body: Mapping[str, object]) -> tuple[tuple[str, object], ...]:
+    return tuple(_iter_carried_deployment_routed_fields(request_body))
 
 
-def unopted_aws_field_error(
+def unopted_deployment_routed_field_error(
     fields: tuple[tuple[str, object], ...],
     served_model: str,
     general_settings: Mapping[str, object],
@@ -1892,16 +1958,14 @@ def unopted_aws_field_error(
 ) -> ValueError | None:
     if not fields or general_settings.get("allow_client_side_credentials") is True:
         return None
-    aws_groups: Final = _resolve_opt_in_groups(
-        (served_model,), (), llm_router, team_id, runs_as_batch=runs_as_batch
-    ).aws
+    groups: Final = _resolve_opt_in_groups((served_model,), (), llm_router, team_id, runs_as_batch=runs_as_batch)
     unopted: Final = next(
         (
             param
             for param, value in fields
             if not all(
                 _allow_model_level_clientside_configurable_parameters(group, param, value, llm_router, team_id)
-                for group in aws_groups
+                for group in groups.checked_for(param)
             )
         ),
         None,
@@ -1920,36 +1984,45 @@ def _deployment_opt_ins(deployment_params: Mapping[str, object]) -> _ClientsideA
         return None
 
 
-def _unopted_aws_fields(body: Mapping[str, object], opt_ins: CONFIGURABLE_CLIENTSIDE_AUTH_PARAMS) -> frozenset[str]:
-    return frozenset(
-        param
-        for param in AWS_CREDENTIAL_AND_REGION_PARAMS
-        if param in body and not _is_param_allowed(param, body[param], opt_ins)
-    )
+def _unopted_fields(
+    body: Mapping[str, object], fields: tuple[str, ...], opt_ins: CONFIGURABLE_CLIENTSIDE_AUTH_PARAMS
+) -> frozenset[str]:
+    return frozenset(param for param in fields if param in body and not _is_param_allowed(param, body[param], opt_ins))
 
 
-def _iter_aws_field_paths(request_body: Mapping[str, object]) -> Iterator[str]:
-    yield from (param for param in AWS_CREDENTIAL_AND_REGION_PARAMS if param in request_body)
+def _routed_fields_in(key: str | None) -> tuple[str, ...]:
+    wire_keys: Final = _OCI_WIRE_TARGET_KEYS if key == "extra_body" else ()
+    return (*AWS_CREDENTIAL_AND_REGION_PARAMS, *OCI_DEPLOYMENT_PARAMS, *wire_keys)
+
+
+def _iter_routed_field_paths(request_body: Mapping[str, object]) -> Iterator[str]:
+    yield from (param for param in _routed_fields_in(None) if param in request_body)
     for key in _NESTED_CONFIG_KEYS:
         nested = _coerce_metadata_to_dict(request_body.get(key))
         if nested is not None:
-            yield from (f"{key}.{param}" for param in AWS_CREDENTIAL_AND_REGION_PARAMS if param in nested)
+            yield from (f"{key}.{param}" for param in _routed_fields_in(key) if param in nested)
 
 
 def caller_aws_field_paths(request_body: Mapping[str, object]) -> tuple[str, ...]:
-    return tuple(_iter_aws_field_paths(request_body))
+    return tuple(_iter_routed_field_paths(request_body))
 
 
 def _caller_sent(path: str, caller_paths: frozenset[str] | None) -> bool:
     return caller_paths is None or path in caller_paths
 
 
-def _nested_without_unopted_aws_fields(
-    key: str, value: object, opt_ins: CONFIGURABLE_CLIENTSIDE_AUTH_PARAMS, caller_paths: frozenset[str] | None
+def _nested_without_unopted_fields(
+    key: str,
+    value: object,
+    fields: tuple[str, ...],
+    opt_ins: CONFIGURABLE_CLIENTSIDE_AUTH_PARAMS,
+    caller_paths: frozenset[str] | None,
 ) -> Mapping[str, object] | None:
     body: Final = _coerce_metadata_to_dict(value)
     unopted: Final = (
-        frozenset(param for param in _unopted_aws_fields(body, opt_ins) if _caller_sent(f"{key}.{param}", caller_paths))
+        frozenset(
+            param for param in _unopted_fields(body, fields, opt_ins) if _caller_sent(f"{key}.{param}", caller_paths)
+        )
         if body is not None
         else frozenset[str]()
     )
@@ -1958,28 +2031,49 @@ def _nested_without_unopted_aws_fields(
     return MappingProxyType({name: item for name, item in body.items() if name not in unopted})
 
 
+def _routed_fields_the_deployment_reads(deployment_params: Mapping[str, object], key: str | None) -> tuple[str, ...]:
+    provider: Final = _deployment_provider(deployment_params)
+    reads_aws: Final = provider is None or provider in _AWS_CREDENTIAL_READING_OR_FORWARDING_PROVIDERS
+    reads_oci: Final = provider is None or provider in _OCI_READING_OR_FORWARDING_PROVIDERS
+    return tuple(
+        param
+        for param in _routed_fields_in(key)
+        if (param in _AWS_CREDENTIAL_AND_REGION_FIELDS and reads_aws) or (param in _OCI_FIELDS and reads_oci)
+    )
+
+
+def _deployment_strip_opt_ins(deployment_params: Mapping[str, object]) -> CONFIGURABLE_CLIENTSIDE_AUTH_PARAMS:
+    declared: Final = _deployment_opt_ins(deployment_params)
+    return [*(declared or ()), "aws_region_name"] if _leaves_aws_region_to_caller(deployment_params) else declared
+
+
 def without_unopted_aws_fields(
     request: Mapping[str, object],
     deployment_params: Mapping[str, object],
     general_settings: Mapping[str, object],
     caller_paths: frozenset[str] | None,
 ) -> Mapping[str, object]:
-    provider: Final = _deployment_provider(deployment_params)
-    if general_settings.get("allow_client_side_credentials") is True or (
-        provider is not None and provider not in _AWS_CREDENTIAL_READING_OR_FORWARDING_PROVIDERS
-    ):
+    if general_settings.get("allow_client_side_credentials") is True:
         return request
-    declared: Final = _deployment_opt_ins(deployment_params)
-    opt_ins: Final = (
-        [*(declared or ()), "aws_region_name"] if _leaves_aws_region_to_caller(deployment_params) else declared
-    )
+    opt_ins: Final = _deployment_strip_opt_ins(deployment_params)
     unopted: Final = frozenset(
-        param for param in _unopted_aws_fields(request, opt_ins) if _caller_sent(param, caller_paths)
+        param
+        for param in _unopted_fields(request, _routed_fields_the_deployment_reads(deployment_params, None), opt_ins)
+        if _caller_sent(param, caller_paths)
     )
     nested: Final = {
         key: stripped
         for key in _NESTED_CONFIG_KEYS
-        if (stripped := _nested_without_unopted_aws_fields(key, request.get(key), opt_ins, caller_paths)) is not None
+        if (
+            stripped := _nested_without_unopted_fields(
+                key,
+                request.get(key),
+                _routed_fields_the_deployment_reads(deployment_params, key),
+                opt_ins,
+                caller_paths,
+            )
+        )
+        is not None
     }
     if not unopted and not nested:
         return request

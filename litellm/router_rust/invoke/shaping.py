@@ -804,8 +804,8 @@ def attempt_inherited_request(
 def without_caller_aws_fields_the_target_does_not_opt_in(
     request: Mapping[str, object], target_params: Mapping[str, object]
 ) -> Mapping[str, object]:
-    """The request without the AWS fields a proxy caller sent that ``target_params`` (a deployment's or a search
-    tool's litellm params) does not opt in to. SDK calls, which carry no proxy key, keep every field."""
+    """The request without the AWS and OCI target fields a proxy caller sent that ``target_params`` (a deployment's
+    or a search tool's litellm params) does not opt in to. SDK calls, which carry no proxy key, keep every field."""
     if request_user_api_key_auth(request) is None:
         return request
     from litellm.proxy.auth.auth_utils import without_unopted_aws_fields

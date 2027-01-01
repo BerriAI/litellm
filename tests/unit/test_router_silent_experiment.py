@@ -2059,3 +2059,91 @@ async def test_generic_silent_copy_keeps_the_logged_request_tags_and_anthropic_h
         "User-Agent: test-client/1.0",
         "team-a",
     ]
+
+
+def _runtime_oci_signing_key() -> str:
+    from cryptography.hazmat.primitives import serialization
+    from cryptography.hazmat.primitives.asymmetric import rsa
+
+    return (
+        rsa.generate_private_key(public_exponent=65537, key_size=2048)
+        .private_bytes(
+            serialization.Encoding.PEM, serialization.PrivateFormat.PKCS8, serialization.NoEncryption()
+        )
+        .decode()
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("proxy_caller", "expected_host", "expected_compartment"),
+    [
+        (True, "inference.generativeai.us-chicago-1.oci.oraclecloud.com", "ocid1.compartment.oc1..adminpinned"),
+        (False, "inference.generativeai.us-sanjose-1.oci.oraclecloud.com", "ocid1.compartment.oc1..callerchosen"),
+    ],
+    ids=["proxy-caller", "sdk-caller"],
+)
+async def test_a_proxy_callers_oci_target_never_reaches_a_mirrored_oci_deployment(
+    respx_mock: respx.MockRouter,
+    monkeypatch: pytest.MonkeyPatch,
+    proxy_caller: bool,
+    expected_host: str,
+    expected_compartment: str,
+) -> None:
+    from litellm.proxy._types import UserAPIKeyAuth
+
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    monkeypatch.setattr("litellm.proxy.proxy_server.general_settings", {})
+    for name in ("OCI_REGION", "OCI_COMPARTMENT_ID", "OCI_REGION_METADATA"):
+        monkeypatch.delenv(name, raising=False)
+    oci: Final = respx_mock.post(host__regex=r"inference\.generativeai\..*\.oci\.oraclecloud\.com").mock(
+        return_value=httpx.Response(404, json={"code": "NotAuthorizedOrNotFound", "message": "not found"})
+    )
+    router: Final = Router(
+        model_list=[
+            {
+                "model_name": "primary-model",
+                "litellm_params": {
+                    "model": "openai/gpt-5.4-mini",
+                    "api_key": "fake-key",
+                    "mock_response": "pong",
+                    "silent_model": "oci-shadow",
+                },
+            },
+            {
+                "model_name": "oci-shadow",
+                "litellm_params": {
+                    "model": "oci/meta.llama-3.3-70b-instruct",
+                    "oci_region": "us-chicago-1",
+                    "oci_compartment_id": "ocid1.compartment.oc1..adminpinned",
+                    "oci_user": "ocid1.user.oc1..admin",
+                    "oci_tenancy": "ocid1.tenancy.oc1..admin",
+                    "oci_fingerprint": "admin-fingerprint",
+                    "oci_key": _runtime_oci_signing_key(),
+                },
+            },
+        ],
+        num_retries=0,
+    )
+
+    await router.acompletion(
+        model="primary-model",
+        messages=[{"role": "user", "content": "hi"}],
+        oci_region="us-sanjose-1",
+        oci_compartment_id="ocid1.compartment.oc1..callerchosen",
+        metadata={"user_api_key_auth": UserAPIKeyAuth(api_key="<API_KEY>")} if proxy_caller else {},
+        **(
+            {"proxy_server_request": {"caller_aws_fields": ("oci_region", "oci_compartment_id")}}
+            if proxy_caller
+            else {}
+        ),
+    )
+    for _ in range(200):
+        if oci.calls:
+            break
+        await asyncio.sleep(0.05)
+
+    assert oci.calls, "the mirrored OCI call never went out"
+    sent: Final = oci.calls[0].request
+    assert sent.url.host == expected_host
+    assert json.loads(sent.content)["compartmentId"] == expected_compartment
