@@ -1,6 +1,7 @@
 import asyncio
 import re
-from collections.abc import Awaitable, Callable, Iterator, Mapping
+from collections.abc import AsyncGenerator, Awaitable, Callable, Iterator, Mapping
+from contextlib import AbstractAsyncContextManager, asynccontextmanager
 from http import HTTPStatus
 from typing import Final, Protocol, TypeVar
 
@@ -165,6 +166,13 @@ def _is_transaction_start_timeout(e: Exception) -> bool:
     """The query engine could not get a connection to start a transaction in time, which a database
     that is down or out of connections causes and which clears once it is back."""
     return _prisma_error_code(e) == "P2028" and _TRANSACTION_START_TIMEOUT in str(e)
+
+
+_COMMIT_REFUSED: Final = re.compile(
+    r"Error querying the database: ERROR: (?:"
+    r"canceling statement due to (?:lock timeout|statement timeout|user request)"
+    r"|could not .*(?:No space left on device|: wrote only \d+ of \d+ bytes))"
+)
 
 
 class PrismaDBExceptionHandler:
@@ -864,8 +872,54 @@ async def call_with_db_reconnect_retry(
         return await coro_factory()
 
 
+class CommitOutcomeUnknownError(Exception):
+    """COMMIT failed without proof of a rollback, so the transaction may have applied."""
+
+
+_TransactionT = TypeVar("_TransactionT")
+
+
+def _commit_was_rolled_back(e: Exception) -> bool:
+    """Whether the failed COMMIT provably applied nothing: it never reached Postgres, Postgres answered with a write
+    conflict or a deadlock, or prisma had already closed the expired transaction, which it answers with a bare 422.
+
+    A full disk (53100), a lock timeout (55P03) and a cancelled statement (57014) also prove a rollback, since Postgres
+    raises them as ERROR only before it writes the commit record. Prisma drops the SQLSTATE of a failed COMMIT, so they
+    are told by Postgres' own wording. ERROR alone is no proof, because some poolers use it for a lost server."""
+    import prisma.engine.errors
+
+    return (
+        db_write_never_sent(e)
+        or PrismaDBExceptionHandler.is_deadlock_error(e)
+        or _COMMIT_REFUSED.search(str(e)) is not None
+        or isinstance(e, _exception_types(prisma.engine.errors.UnprocessableEntityError))
+    )
+
+
+@asynccontextmanager
+async def transaction_reporting_lost_commits(
+    transaction_manager: AbstractAsyncContextManager[_TransactionT],
+) -> AsyncGenerator[_TransactionT]:
+    """``transaction_manager``, raising ``CommitOutcomeUnknownError`` when COMMIT fails without proof of a rollback.
+
+    Prisma reports a session lost mid-statement and one lost mid-COMMIT with the same P1017, yet only the first
+    proves a rollback, so the phase has to be recorded here. A pooler adds its own wordings for a lost server, so any
+    failure not known to be a rollback counts as unknown."""
+    committing = False  # rebind-ok: flips once the caller's statements have all been answered
+    try:
+        async with transaction_manager as transaction:
+            yield transaction
+            committing = True  # rebind-ok: the body ended without raising, so only COMMIT is left
+    except Exception as e:
+        if committing and not _commit_was_rolled_back(e):
+            raise CommitOutcomeUnknownError(f"COMMIT may have applied: {e}") from e
+        raise
+
+
 def db_write_failure_is_requeue_safe(e: Exception) -> bool:
     """Whether a failed write provably never applied, so its rows can be sent again without double counting."""
+    if isinstance(e, CommitOutcomeUnknownError):
+        return False
     if isinstance(e, RustDatabaseFailure):
         return e.requeue_safe
     if isinstance(e, DB_CONNECTION_ERROR_TYPES):

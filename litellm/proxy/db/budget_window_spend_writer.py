@@ -34,6 +34,7 @@ from litellm.proxy.db.db_transaction_queue.window_spend_update_queue import (
     to_naive_utc,
     window_spend_group_key,
 )
+from litellm.proxy.db.exception_handler import transaction_reporting_lost_commits
 
 if TYPE_CHECKING:
     from litellm.proxy.utils import PrismaClient
@@ -248,7 +249,7 @@ def _existing_keys_query(prisma_client: "PrismaClient") -> _ExistingKeysQuery:
 
 
 def _upsert_transaction(prisma_client: "PrismaClient") -> _UpsertTransactionManager:
-    return prisma_client.db.tx(timeout=_UPSERT_TRANSACTION_TIMEOUT)
+    return transaction_reporting_lost_commits(prisma_client.db.tx(timeout=_UPSERT_TRANSACTION_TIMEOUT))
 
 
 @dataclass(frozen=True, slots=True)
