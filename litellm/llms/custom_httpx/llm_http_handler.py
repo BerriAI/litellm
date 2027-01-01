@@ -4156,7 +4156,9 @@ class BaseLLMHTTPHandler:
             )
             result: Final = final_response if final_response is not None else initial_response
             if converted_stream_requested(agentic_kwargs) and not agentic_kwargs.get("_agentic_loop_depth"):
-                return replay_as_stream(response=self._completed_result_as_raw_response(result))
+                return replay_billed_for_every_round(
+                    replay_as_stream(response=self._completed_result_as_raw_response(result)), result, logging_obj
+                )
             return result
 
         return initial_response
@@ -7200,9 +7202,9 @@ class BaseLLMHTTPHandler:
                         str(e),
                     )
                 else:
-                    return billed_responses_follow_up(first_round, hooked, logging_obj, plan)
+                    return billed_responses_follow_up(first_round, hooked, logging_obj)
 
-            return billed_responses_follow_up(first_round, response, logging_obj, plan)
+            return billed_responses_follow_up(first_round, response, logging_obj)
         finally:
             if callback is not None:
                 await self._run_agentic_loop_cleanup(

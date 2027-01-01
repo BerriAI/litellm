@@ -6,8 +6,13 @@ tool calls returned by /v1/responses, executes the search server-side, and
 builds a Responses-format follow-up request.
 """
 
+import asyncio
 import datetime
+import importlib
 import json
+import math
+from collections.abc import AsyncIterable, Callable, Iterable
+from concurrent.futures import Future
 from types import SimpleNamespace
 from typing import Final
 from unittest.mock import AsyncMock, MagicMock, patch
@@ -15,24 +20,32 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import httpx
 import pytest
 import respx
+from pydantic import BaseModel
 
 import litellm
 
 from litellm.integrations.websearch_interception.handler import (
     WebSearchInterceptionLogger,
 )
-from litellm.integrations.websearch_interception.tools import get_litellm_web_search_tool_responses
+from litellm.integrations.custom_logger import CustomLogger
+from litellm.integrations.websearch_interception.tools import (
+    get_litellm_web_search_tool_openai,
+    get_litellm_web_search_tool_responses,
+)
 from litellm.types.integrations.custom_logger import (
     RESPONSES_AGENTIC_SURFACE,
 )
 from litellm.litellm_core_utils.allowed_tools_tool_choice import tool_calls_the_choice_excludes
 from litellm.litellm_core_utils.litellm_logging import Logging
+from litellm.litellm_core_utils.logging_worker import GLOBAL_LOGGING_WORKER
+from litellm.responses.streaming_iterator import drain_logging_tasks
 from litellm.types.utils import CallTypes, LlmProviders
 
 from .conftest import (
     FINAL_ANSWER,
     OPENAI_RESPONSES_URL,
     _openai_responses_reply,
+    _searching_model,
     offered_tool_names,
     request_bodies,
 )
@@ -756,4 +769,165 @@ async def test_streamed_responses_turn_echoes_the_allowed_tools_choice_the_provi
     last_request: Final = request_bodies(openai_responses_model)[-1]
     assert [json.loads(event.model_dump_json())["response"]["tool_choice"] for event in completed] == [
         last_request["tool_choice"]
+    ]
+
+
+_HANDLED_ON: Final = {"completion": "sync", "responses": "sync", "aresponses": "async"}
+
+
+class _LoggedSpend(CustomLogger):
+    def __init__(self) -> None:
+        super().__init__()
+        self.logged: list[tuple[str, str, int, int, float]] = []  # mutable-ok: test recorder of success-callback events
+
+    def _record(self, handler: str, kwargs: dict[str, object]) -> None:
+        payload: Final = kwargs.get("standard_logging_object")
+        if isinstance(payload, dict) and payload.get("call_type") in _HANDLED_ON:
+            self.logged.append(
+                (
+                    handler,
+                    payload["call_type"],
+                    payload["prompt_tokens"],
+                    payload["completion_tokens"],
+                    payload["response_cost"],
+                )
+            )
+
+    def log_success_event(
+        self, kwargs: dict[str, object], response_obj: object, start_time: object, end_time: object
+    ) -> None:
+        self._record("sync", kwargs)
+
+    async def async_log_success_event(
+        self, kwargs: dict[str, object], response_obj: object, start_time: object, end_time: object
+    ) -> None:
+        self._record("async", kwargs)
+
+    def rows_for(self, call_type: str) -> list[tuple[int, int, float]]:
+        return [row[2:] for row in self.logged if row[:2] == (_HANDLED_ON[call_type], call_type)]
+
+
+_PROMPT: Final = "What's the latest AI news?"
+_ROUND_INPUT_TOKENS: Final = 200_000
+_ROUND_OUTPUT_TOKENS: Final = 1_000
+
+
+def _large_round_reply(body: dict[str, object], call_number: int, searches: bool, answer: str) -> dict[str, object]:
+    return {
+        **_openai_responses_reply(body, call_number, searches, answer),
+        "usage": {
+            "input_tokens": _ROUND_INPUT_TOKENS,
+            "output_tokens": _ROUND_OUTPUT_TOKENS,
+            "total_tokens": _ROUND_INPUT_TOKENS + _ROUND_OUTPUT_TOKENS,
+        },
+    }
+
+
+@pytest.fixture
+def large_round_model(
+    monkeypatch: pytest.MonkeyPatch, respx_mock: respx.MockRouter, fresh_http_clients: None
+) -> respx.Route:
+    monkeypatch.delenv("OPENAI_API_BASE", raising=False)
+    monkeypatch.delenv("OPENAI_BASE_URL", raising=False)
+    return respx_mock.post(OPENAI_RESPONSES_URL).mock(side_effect=_searching_model(_large_round_reply))
+
+
+def _drained(response: object) -> object:
+    return list(response) if isinstance(response, Iterable) and not isinstance(response, BaseModel) else response
+
+
+def _sync_bridged_completion(stream: bool) -> object:
+    return _drained(
+        litellm.completion(
+            model="openai/gpt-5.6",
+            messages=[{"role": "user", "content": _PROMPT}],
+            tools=[get_litellm_web_search_tool_openai()],
+            api_key="test-openai-key-sync-bridged-billing",
+            stream=stream,
+        )
+    )
+
+
+def _sync_responses(stream: bool) -> object:
+    return _drained(
+        litellm.responses(
+            model="openai/gpt-5.6",
+            input=_PROMPT,
+            tools=[get_litellm_web_search_tool_responses()],
+            api_key="test-openai-key-sync-responses-billing",
+            stream=stream,
+        )
+    )
+
+
+async def _async_responses_drained(stream: bool) -> object:
+    response: Final = await litellm.aresponses(
+        model="openai/gpt-5.6",
+        input=_PROMPT,
+        tools=[get_litellm_web_search_tool_responses()],
+        api_key="test-openai-key-async-responses-billing",
+        stream=stream,
+    )
+    drained: Final = [event async for event in response] if isinstance(response, AsyncIterable) else response
+    await drain_logging_tasks(timeout=math.inf)
+    await GLOBAL_LOGGING_WORKER.flush()
+    return drained
+
+
+def _async_responses(stream: bool) -> object:
+    return asyncio.run(_async_responses_drained(stream))
+
+
+class _InlineExecutor:
+    def submit(self, fn: Callable[..., object], /, *args: object, **kwargs: object) -> Future[object]:
+        future: Final = Future[object]()
+        future.set_result(fn(*args, **kwargs))
+        return future
+
+
+@pytest.fixture
+def inline_logging(monkeypatch: pytest.MonkeyPatch) -> None:
+    for module in ("litellm.utils", "litellm.litellm_core_utils.streaming_handler", "litellm.responses.streaming_iterator"):
+        monkeypatch.setattr(importlib.import_module(module), "executor", _InlineExecutor())
+
+
+@pytest.mark.parametrize("stream", [False, True], ids=["non-streaming", "streaming"])
+@pytest.mark.parametrize(
+    ("call", "call_type"),
+    [(_sync_bridged_completion, "completion"), (_sync_responses, "responses"), (_async_responses, "aresponses")],
+    ids=["sync completion bridged to responses", "sync responses", "async responses"],
+)
+def test_intercepted_search_turn_bills_every_model_round_it_served(
+    call: Callable[[bool], object],
+    call_type: str,
+    stream: bool,
+    monkeypatch: pytest.MonkeyPatch,
+    large_round_model: respx.Route,
+    perplexity_search: respx.Route,
+    inline_logging: None,
+) -> None:
+    spend: Final = _LoggedSpend()
+    monkeypatch.setattr(litellm, "callbacks", [WebSearchInterceptionLogger(enabled_providers=["openai"]), spend])
+
+    call(stream)
+
+    served: Final = [route_call.response.json()["usage"] for route_call in large_round_model.calls]
+    priced_rounds: Final = [
+        sum(
+            litellm.cost_per_token(
+                model="gpt-5.6",
+                custom_llm_provider="openai",
+                prompt_tokens=usage["input_tokens"],
+                completion_tokens=usage["output_tokens"],
+            )
+        )
+        for usage in served
+    ]
+    assert len(served) > 1
+    assert spend.rows_for(call_type) == [
+        (
+            sum(usage["input_tokens"] for usage in served),
+            sum(usage["output_tokens"] for usage in served),
+            pytest.approx(sum(priced_rounds)),
+        )
     ]
