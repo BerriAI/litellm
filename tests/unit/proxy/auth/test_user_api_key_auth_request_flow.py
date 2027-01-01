@@ -14174,3 +14174,85 @@ async def test_only_a_proxy_admin_may_name_a_stored_credential_in_a_request_body
         await user_api_key_auth(request=request, api_key="Bearer external-token")
     assert int(rejection.value.code) == 401
     assert "litellm_credential_name is not allowed in request body" in str(rejection.value)
+
+
+@pytest.mark.asyncio
+async def test_a_request_fallback_is_judged_by_the_model_the_router_serves_it_as(monkeypatch):
+    from starlette.requests import Request
+    from litellm.proxy.auth.user_api_key_auth import enforce_key_and_fallback_model_access
+
+    monkeypatch.setattr(litellm, "model_alias_map", {"gpt-4o-mini": "claude-outside"})
+    router = litellm.Router(
+        model_list=[
+            {"model_name": "gpt-4.1", "litellm_params": {"model": "openai/gpt-4.1", "api_key": "sk-fake"}},
+            {"model_name": "gpt-4o-mini", "litellm_params": {"model": "openai/gpt-4o-mini", "api_key": "sk-fake"}},
+            {
+                "model_name": "claude-outside",
+                "litellm_params": {"model": "anthropic/claude-haiku-5-5", "api_key": "sk-fake"},
+            },
+        ]
+    )
+    monkeypatch.setattr(litellm.proxy.proxy_server, "llm_router", router)
+
+    async def check(key_models: list[str], fallbacks: list[str]) -> None:
+        request = Request(
+            {"type": "http", "method": "POST", "path": "/v1/chat/completions", "headers": [], "query_string": b""}
+        )
+        await enforce_key_and_fallback_model_access(
+            valid_token=UserAPIKeyAuth(models=key_models),
+            request_data={"model": "gpt-4.1", "messages": [{"role": "user", "content": "hi"}], "fallbacks": fallbacks},
+            route="/v1/chat/completions",
+            request=request,
+            llm_model_list=router.model_list,
+            llm_router=router,
+        )
+
+    await check(["openai/*"], ["gpt-4o-mini"])
+    with pytest.raises(ProxyException):
+        await check(["openai/*"], ["claude-outside"])
+    with pytest.raises(ProxyException):
+        await check(["gpt-4.1", "claude-outside"], ["gpt-4o-mini"])
+
+
+@pytest.mark.parametrize("in_query", [False, True], ids=["body", "query"])
+@pytest.mark.asyncio
+async def test_a_managed_upload_target_is_judged_by_the_name_the_router_serves(monkeypatch, in_query: bool):
+    from starlette.requests import Request
+    from litellm.proxy.auth.user_api_key_auth import enforce_key_and_fallback_model_access
+
+    monkeypatch.setattr(litellm, "model_alias_map", {"gpt-4o-mini": "claude-outside"})
+    router = litellm.Router(
+        model_list=[
+            {"model_name": "gpt-4o-mini", "litellm_params": {"model": "openai/gpt-4o-mini", "api_key": "sk-fake"}},
+            {
+                "model_name": "claude-outside",
+                "litellm_params": {"model": "anthropic/claude-haiku-5-5", "api_key": "sk-fake"},
+            },
+        ]
+    )
+    monkeypatch.setattr(litellm.proxy.proxy_server, "llm_router", router)
+
+    async def upload(key_models: list[str], target: str) -> None:
+        request = Request(
+            {
+                "type": "http",
+                "method": "POST",
+                "path": "/v1/files",
+                "headers": [],
+                "query_string": f"target_model_names={target}".encode() if in_query else b"",
+            }
+        )
+        await enforce_key_and_fallback_model_access(
+            valid_token=UserAPIKeyAuth(models=key_models),
+            request_data={"purpose": "batch"} if in_query else {"purpose": "batch", "target_model_names": target},
+            route="/v1/files",
+            request=request,
+            llm_model_list=router.model_list,
+            llm_router=router,
+        )
+
+    await upload(["openai/*"], "gpt-4o-mini")
+    with pytest.raises(ProxyException):
+        await upload(["openai/*"], "claude-outside")
+    with pytest.raises(ProxyException):
+        await upload(["claude-outside"], "gpt-4o-mini")

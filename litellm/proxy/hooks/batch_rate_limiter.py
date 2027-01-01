@@ -1343,6 +1343,7 @@ class _PROXY_BatchRateLimiter(CustomLogger):
             get_team_object,
             key_access_group_grants_model,
         )
+        from litellm.proxy.common_utils.http_parsing_utils import AsWrittenModel, ProviderModelName
         from litellm.proxy.proxy_server import llm_router, prisma_client, proxy_logging_obj, user_api_key_cache
 
         if target_model_names:
@@ -1376,8 +1377,9 @@ class _PROXY_BatchRateLimiter(CustomLogger):
                 ) from e
 
         llm_model_list: Final = llm_router.registry().all() if llm_router is not None else None
+        name_as_sent: Final = AsWrittenModel if target_model_names else ProviderModelName
         for model in models:
-            model_to_check = model
+            model_to_check = name_as_sent(model)
             try:
                 if team_object is not None:
                     try:

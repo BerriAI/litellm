@@ -47,7 +47,7 @@ from litellm.constants import (
 from litellm.cost.shared.decisions_pricing import decisions_pricing_fields, decisions_request_price
 from litellm.cost.shared.pricing_bridge import rate_card
 from litellm.litellm_core_utils.access_windows import filter_reserved_deployments
-from litellm.litellm_core_utils.core_helpers import as_str_mapping
+from litellm.litellm_core_utils.core_helpers import as_str_mapping, names_a_provider
 from litellm.litellm_core_utils.dd_tracing import tracer
 from litellm.litellm_core_utils.get_llm_provider_logic import get_llm_provider
 from litellm.litellm_core_utils.prompt_templates.file_id_utils import configuration_update_tool_definitions
@@ -5339,9 +5339,13 @@ def check_model_access_helper(
     team_model_aliases: dict[str, str] | None = None,
     team_id: str | None = None,
     teamless_caller: UserAPIKeyAuth | None = None,
+    *,
+    served_by: str | None = None,
 ) -> bool:
     access_groups: Final[Mapping[str, Sequence[str]]] = (
-        _model_access_groups(model, llm_router, models, team_id, teamless_caller)
+        _model_access_groups(
+            served_by if served_by is not None else model, llm_router, models, team_id, teamless_caller
+        )
         if llm_router
         else MappingProxyType({})
     )
@@ -5363,7 +5367,7 @@ def check_model_access_helper(
     if _model_in_team_aliases(model=model, team_model_aliases=team_model_aliases):
         return True
 
-    if model_matches_any_wildcard_pattern_in_list(model=model, allowed_model_list=filtered_models):
+    if _wildcard_grants(model, filtered_models, served_by=served_by, llm_router=llm_router, team_id=team_id):
         return True
 
     all_model_access: bool = False
@@ -5406,6 +5410,18 @@ def _global_or_router_alias_target(
     if llm_router is not None and model in llm_router.registry().aliases():
         return llm_router.registry().resolve(model, kind="alias")
     return None
+
+
+def _alias_hops(
+    model: str, llm_router: RegistryReader | None, *, include_global_aliases: bool = True
+) -> tuple[str, ...]:
+    global_target: Final = litellm.model_alias_map.get(model) if include_global_aliases else None
+    after_global: Final = global_target if isinstance(global_target, str) and global_target != model else model
+    router_target: Final = _global_or_router_alias_target(after_global, llm_router, include_global_aliases=False)
+    return (
+        *((after_global,) if after_global != model else ()),
+        *((router_target,) if router_target is not None and router_target != after_global else ()),
+    )
 
 
 def _can_object_call_model(
@@ -5454,10 +5470,12 @@ def _can_object_call_model(
             )
         return True
 
-    from litellm.proxy.common_utils.http_parsing_utils import ResolvedModelTarget
+    from litellm.proxy.common_utils.http_parsing_utils import AsWrittenModel, ProviderModelName, ResolvedModelTarget
     from litellm.router_strategy.complexity_router.context_compaction import native_compaction_parent
 
-    resolved_target: Final = isinstance(model, ResolvedModelTarget)
+    unaliased: Final = isinstance(model, ProviderModelName)
+    resolved_target: Final = unaliased or isinstance(model, ResolvedModelTarget)
+    global_aliases_apply: Final = not resolved_target and not isinstance(model, AsWrittenModel)
     compaction_parent: Final = None if resolved_target else native_compaction_parent(model)
     after_team_alias: Final = (
         model if resolved_target or not team_model_aliases else team_model_aliases.get(model, model)
@@ -5467,9 +5485,14 @@ def _can_object_call_model(
         _live_team_alias_target(model, team_aliases_in_scope, team_id, llm_router) if team_aliases_in_scope else model
     )
     global_or_router_alias_target: Final = (
-        _global_or_router_alias_target(model, llm_router, include_global_aliases=not resolved_target)
-        if live_team_alias_target == model
+        _global_or_router_alias_target(model, llm_router, include_global_aliases=global_aliases_apply)
+        if live_team_alias_target == model and not unaliased
         else None
+    )
+    model_chain: Final = (
+        (model, *(() if unaliased else _alias_hops(model, llm_router, include_global_aliases=global_aliases_apply)))
+        if live_team_alias_target == model
+        else (model, live_team_alias_target, *_alias_hops(live_team_alias_target, llm_router))
     )
     team_alias_target: Final = model if team_aliases_grant_access else live_team_alias_target
     team_alias_target_names: Final = (
@@ -5485,7 +5508,7 @@ def _can_object_call_model(
         else key_model_aliases.get(after_team_alias, after_team_alias)
     )
     after_global_alias: Final = (
-        after_key_alias if resolved_target else litellm.model_alias_map.get(after_key_alias, after_key_alias)
+        litellm.model_alias_map.get(after_key_alias, after_key_alias) if global_aliases_apply else after_key_alias
     )
     dispatched_model: Final = (
         after_global_alias
@@ -5502,6 +5525,12 @@ def _can_object_call_model(
             *team_alias_target_names,
         )
     )
+    alias_chain: Final = (
+        (dispatched_model, *_alias_hops(dispatched_model, llm_router, include_global_aliases=False))
+        if key_alias_applied
+        else model_chain
+    )
+    served_by: Final = MappingProxyType({name: alias_chain[-1] for name in alias_chain[:-1]})
     owning_team_names: Final = (
         ()
         if key_alias_applied
@@ -5522,6 +5551,7 @@ def _can_object_call_model(
             team_model_aliases=team_aliases_in_scope if team_aliases_grant_access else None,
             team_id=team_id,
             teamless_caller=teamless_caller,
+            served_by=served_by.get(m),
         ):
             return True
     if any(
@@ -8938,6 +8968,59 @@ def model_matches_any_wildcard_pattern_in_list(model: str, allowed_model_list: S
         return True
 
     return False
+
+
+def _wildcard_grants(
+    model: str,
+    allowed_model_list: Sequence[str],
+    *,
+    served_by: str | None,
+    llm_router: RegistryReader | None,
+    team_id: str | None,
+) -> bool:
+    if served_by is None:
+        return model_matches_any_wildcard_pattern_in_list(model=model, allowed_model_list=allowed_model_list)
+    patterns: Final = tuple(pattern for pattern in allowed_model_list if _is_wildcard_pattern(pattern))
+    return any(
+        not _names_a_provider(pattern) and is_model_allowed_by_pattern(model=model, allowed_model_pattern=pattern)
+        for pattern in patterns
+    ) or (
+        model_matches_any_wildcard_pattern_in_list(model=model, allowed_model_list=patterns)
+        and _served_only_within(served_by, patterns, llm_router, team_id)
+    )
+
+
+def _served_only_within(
+    model_group: str, patterns: Sequence[str], llm_router: RegistryReader | None, team_id: str | None
+) -> bool:
+    deployments: Final = (
+        llm_router.registry().deployments(model_group, source="routed_group", team_id=team_id)
+        if llm_router is not None
+        else None
+    )
+    return bool(deployments) and all(
+        _deployment_model_within(deployment["litellm_params"], patterns) for deployment in deployments or ()
+    )
+
+
+def _deployment_model_within(litellm_params: Mapping[str, object], patterns: Sequence[str]) -> bool:
+    deployment_model: Final = litellm_params.get("model")
+    custom_llm_provider: Final = litellm_params.get("custom_llm_provider")
+    if not isinstance(deployment_model, str):
+        return False
+    routed_model: Final = (
+        f"{custom_llm_provider}/{deployment_model}"
+        if isinstance(custom_llm_provider, str)
+        and custom_llm_provider
+        and not deployment_model.startswith(f"{custom_llm_provider}/")
+        else deployment_model
+    )
+    return model_matches_any_wildcard_pattern_in_list(model=routed_model, allowed_model_list=patterns)
+
+
+def _names_a_provider(pattern: str) -> bool:
+    prefix, separator, _ = pattern.partition("/")
+    return bool(separator) and names_a_provider(prefix)
 
 
 def _model_custom_llm_provider_matches_wildcard_pattern(model: str, allowed_model_pattern: str) -> bool:

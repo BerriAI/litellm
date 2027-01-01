@@ -70,6 +70,7 @@ from litellm.llms.watsonx.passthrough.transformation import (
 from litellm.proxy._types import *
 from litellm.proxy.auth.route_checks import GEMINI_V1_ACTION_ROUTE, RouteChecks
 from litellm.proxy.common_utils.http_parsing_utils import (
+    AsWrittenModel,
     ResolvedModelTarget,
     dispatched_url_model,
     extract_nested_form_metadata,
@@ -3468,7 +3469,7 @@ def _model_candidates(value: str | Sequence[str] | None) -> tuple[str, ...]:
     return tuple(chain.from_iterable(_split_model_value(item) for item in values))
 
 
-def _append_model_candidates(candidates: list[str], value: object) -> None:
+def _append_model_candidates(candidates: list[str], value: object, as_name: Callable[[str], str] = str) -> None:
     if value is None:
         return
 
@@ -3480,7 +3481,7 @@ def _append_model_candidates(candidates: list[str], value: object) -> None:
             model_names = [model.strip() for model in item.split(",")]
         else:
             model_names = [str(item).strip()]
-        candidates.extend(model for model in model_names if model)
+        candidates.extend(as_name(model) for model in model_names if model)
 
 
 def _dedupe_model_candidates(candidates: Collection[str]) -> list[str]:
@@ -3540,6 +3541,7 @@ def _extract_models_from_managed_resource_id(
             _append_model_candidates(
                 candidates=candidates,
                 value=get_models_from_unified_file_id(unified_file_id),
+                as_name=AsWrittenModel,
             )
             _append_model_candidates(
                 candidates=candidates,
@@ -3557,7 +3559,9 @@ def _extract_models_from_managed_resource_id(
                 candidates=candidates,
                 value=_resolve_model_id_with_router(parsed_id.get("model_id"), llm_router),
             )
-            _append_model_candidates(candidates=candidates, value=parsed_id.get("target_model_names"))
+            _append_model_candidates(
+                candidates=candidates, value=parsed_id.get("target_model_names"), as_name=AsWrittenModel
+            )
     except Exception as e:
         verbose_proxy_logger.debug("Unable to extract model from unified managed resource ID: %s", str(e))
 
@@ -3710,7 +3714,7 @@ def _extract_model_candidates_from_request(
         else body_model,
     )
     if uses_body_target_model_sources or not body_model:
-        _append_model_candidates(candidates, request_data.get("target_model_names"))
+        _append_model_candidates(candidates, request_data.get("target_model_names"), as_name=AsWrittenModel)
     if _route_matches_any_marker(route=route, markers=_MODEL_ROUTING_SESSION_MODEL_ROUTE_MARKERS):
         session: Final = request_data.get("session")
         if isinstance(session, Mapping):
@@ -3733,6 +3737,7 @@ def _extract_model_candidates_from_request(
             _append_model_candidates(
                 candidates,
                 _get_case_insensitive_mapping_value(request_query_params, "target_model_names"),
+                as_name=AsWrittenModel,
             )
 
         for field in _MODEL_ROUTING_ID_FIELDS:

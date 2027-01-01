@@ -171,6 +171,18 @@ class ResolvedModelTarget(str):
     __slots__ = ()
 
 
+class AsWrittenModel(str):
+    """Model name the router serves without ``litellm.model_alias_map``: a fallback or a managed batch's target."""
+
+    __slots__ = ()
+
+
+class ProviderModelName(str):
+    """Model name the provider receives exactly as written, past every alias: a line of a batch input file."""
+
+    __slots__ = ()
+
+
 @dataclass(frozen=True, slots=True)
 class DispatchedUrlModel:
     name: str

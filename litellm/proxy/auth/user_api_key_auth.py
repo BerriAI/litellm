@@ -188,6 +188,7 @@ from litellm.proxy.auth.route_checks import RouteChecks
 from litellm.proxy.auth.trusted_proxy_utils import get_trusted_proxy_cidrs
 from litellm.proxy.common_utils.cache_coordinator import EventDrivenCacheCoordinator
 from litellm.proxy.common_utils.http_parsing_utils import (  # noqa: F401  # legacy module exports
+    AsWrittenModel,
     HandlerDispatch,
     InferenceModelKind,
     _read_request_body,  # pyright: ignore[reportPrivateUsage,reportUnusedImport]  # backwards-compatible package export
@@ -4718,7 +4719,7 @@ async def enforce_key_and_fallback_model_access(
 
         for _name in dict.fromkeys(fallback_names):  # dedupe, preserve order
             await can_key_call_model(
-                model=_name,
+                model=AsWrittenModel(_name),
                 llm_model_list=llm_model_list,
                 valid_token=valid_token,
                 llm_router=llm_router,

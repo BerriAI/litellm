@@ -1799,6 +1799,337 @@ async def test_can_key_call_model_access_group_fallback_bounds_a_team_alias(grou
         await delete_cache_access_object(access_group_id=group_id, user_api_key_cache=user_api_key_cache)
 
 
+_OUTSIDE_TARGET: Final = "claude-outside"
+_INSIDE_TARGET: Final = "openai/gpt-inside"
+
+
+def _openai_latest_name() -> str:
+    from litellm.litellm_core_utils.model_latest_aliases import get_model_latest_aliases
+
+    return min(get_model_latest_aliases()["openai"])
+
+
+def _rerouting_router(model_group_alias: Mapping[str, str]) -> litellm.Router:
+    return litellm.Router(
+        model_list=[
+            {
+                "model_name": _OUTSIDE_TARGET,
+                "litellm_params": {"model": "anthropic/claude-haiku-5-5", "api_key": "test-api-key"},
+            },
+            _deployment(_INSIDE_TARGET),
+            _deployment("prod-gpt"),
+            _deployment("gpt-4o"),
+            {
+                "model_name": "prod-claude",
+                "litellm_params": {"model": "anthropic/claude-haiku-5-5", "api_key": "test-api-key"},
+            },
+            {"model_name": "azure-gpt", "litellm_params": {"model": "azure/gpt-4o", "api_key": "test-api-key"}},
+            {
+                "model_name": "provider-set-gpt",
+                "litellm_params": {"model": "gpt-4o", "custom_llm_provider": "azure", "api_key": "test-api-key"},
+            },
+            {
+                "model_name": "azure-ai-claude",
+                "litellm_params": {"model": "azure_ai/claude-haiku-4-5", "api_key": "test-api-key"},
+            },
+            {
+                "model_name": "vertex-claude",
+                "litellm_params": {"model": "vertex_ai/claude-haiku-4-5@20251001", "vertex_project": "test-project"},
+            },
+            _deployment("mixed-group"),
+            {
+                "model_name": "mixed-group",
+                "litellm_params": {"model": "anthropic/claude-haiku-5-5", "api_key": "test-api-key"},
+            },
+        ],
+        model_group_alias=dict(model_group_alias),
+    )
+
+
+async def _can_call(requested: str, key: UserAPIKeyAuth, router: litellm.Router) -> bool:
+    from litellm.proxy.auth.auth_checks import can_key_call_model
+
+    try:
+        return await can_key_call_model(model=requested, llm_model_list=None, valid_token=key, llm_router=router)
+    except ProxyException:
+        return False
+
+
+async def _key_may_call(
+    monkeypatch: pytest.MonkeyPatch, alias_kind: str, requested: str, target: str, key: UserAPIKeyAuth
+) -> bool:
+    monkeypatch.setattr(litellm, "model_alias_map", {requested: target} if alias_kind == "global" else {})
+    router: Final = _rerouting_router({requested: target} if alias_kind == "router" else {})
+    return await _can_call(requested, key, router)
+
+
+@pytest.mark.parametrize("alias_kind", ["global", "router"])
+@pytest.mark.parametrize(
+    ("requested", "key_models"),
+    [
+        ("gpt-4", ["openai/*"]),
+        ("openai/gpt-fast", ["openai/gpt-*"]),
+        ("openai/gpt-fast", ["openai/*"]),
+        (None, ["openai/*"]),
+    ],
+    ids=["bare-name", "prefixed-name-partial-wildcard", "prefixed-name-provider-wildcard", "latest-name"],
+)
+@pytest.mark.asyncio
+async def test_a_provider_wildcard_does_not_grant_a_name_an_alias_sends_outside_it(
+    monkeypatch: pytest.MonkeyPatch, alias_kind: str, requested: str | None, key_models: list[str]
+):
+    name: Final = requested or _openai_latest_name()
+    key: Final = UserAPIKeyAuth(token="test-token", models=key_models)
+
+    assert await _key_may_call(monkeypatch, alias_kind, name, _OUTSIDE_TARGET, key) is False
+    assert await _key_may_call(monkeypatch, alias_kind, name, _INSIDE_TARGET, key) is True
+
+
+@pytest.mark.parametrize("alias_kind", ["global", "router"])
+@pytest.mark.parametrize(
+    "key_models", [["gpt-4"], [_OUTSIDE_TARGET], ["openai/*", "gpt-4"], ["gpt-*"], ["openai/*", "gpt-*"], [], ["*"]]
+)
+@pytest.mark.asyncio
+async def test_a_name_an_alias_sends_elsewhere_is_granted_by_its_own_entry_or_its_target(
+    monkeypatch: pytest.MonkeyPatch, alias_kind: str, key_models: list[str]
+):
+    key: Final = UserAPIKeyAuth(token="test-token", models=key_models)
+
+    assert await _key_may_call(monkeypatch, alias_kind, "gpt-4", _OUTSIDE_TARGET, key) is True
+
+
+@pytest.mark.parametrize("alias_kind", ["global", "router"])
+@pytest.mark.parametrize(
+    ("target", "allowed"),
+    [
+        ("prod-gpt", True),
+        ("azure-gpt", False),
+        ("provider-set-gpt", False),
+        ("mixed-group", False),
+        (_OUTSIDE_TARGET, False),
+    ],
+)
+@pytest.mark.asyncio
+async def test_a_provider_wildcard_grants_an_alias_to_a_custom_named_group_only_when_that_provider_serves_all_of_it(
+    monkeypatch: pytest.MonkeyPatch, alias_kind: str, target: str, allowed: bool
+):
+    key: Final = UserAPIKeyAuth(token="test-token", models=["openai/*"])
+
+    assert await _key_may_call(monkeypatch, alias_kind, "gpt-4", target, key) is allowed
+
+
+@pytest.mark.parametrize("alias_kind", ["global", "router"])
+@pytest.mark.parametrize(
+    ("target", "allowed"), [(_OUTSIDE_TARGET, True), ("azure-ai-claude", False), ("vertex-claude", False)]
+)
+@pytest.mark.asyncio
+async def test_a_provider_wildcard_treats_the_same_model_on_another_host_as_outside_it(
+    monkeypatch: pytest.MonkeyPatch, alias_kind: str, target: str, allowed: bool
+):
+    key: Final = UserAPIKeyAuth(token="test-token", models=["anthropic/*"])
+
+    assert await _key_may_call(monkeypatch, alias_kind, "claude-haiku-4-5", target, key) is allowed
+
+
+@pytest.mark.parametrize("alias_kind", ["global", "router"])
+@pytest.mark.asyncio
+async def test_provider_wildcards_together_grant_an_alias_to_a_group_they_cover_between_them(
+    monkeypatch: pytest.MonkeyPatch, alias_kind: str
+):
+    key: Final = UserAPIKeyAuth(token="test-token", models=["openai/*", "anthropic/*"])
+
+    assert await _key_may_call(monkeypatch, alias_kind, "gpt-4", "mixed-group", key) is True
+
+
+@pytest.mark.parametrize(
+    ("router_aliases", "allowed"),
+    [
+        ({"gpt-4": "gpt-4o", "gpt-4o": _OUTSIDE_TARGET}, True),
+        ({"gpt-4": "prod-gpt", "prod-gpt": _OUTSIDE_TARGET}, True),
+        ({"gpt-4": "prod-claude", "prod-claude": _INSIDE_TARGET}, False),
+    ],
+    ids=[
+        "second-alias-not-followed-to-claude",
+        "second-alias-of-a-custom-group-not-followed-to-claude",
+        "second-alias-not-followed-from-claude",
+    ],
+)
+@pytest.mark.asyncio
+async def test_a_provider_wildcard_is_judged_on_the_group_one_router_alias_reaches(
+    monkeypatch: pytest.MonkeyPatch, router_aliases: dict[str, str], allowed: bool
+):
+    monkeypatch.setattr(litellm, "model_alias_map", {})
+    key: Final = UserAPIKeyAuth(token="test-token", models=["openai/*"])
+
+    assert await _can_call("gpt-4", key, _rerouting_router(router_aliases)) is allowed
+
+
+@pytest.mark.parametrize("alias_kind", ["global", "router"])
+@pytest.mark.parametrize("key_models", [["*/gpt-4*"], ["openai*"]])
+@pytest.mark.asyncio
+async def test_a_wildcard_that_matches_an_alias_only_through_its_provider_is_judged_on_the_target(
+    monkeypatch: pytest.MonkeyPatch, alias_kind: str, key_models: list[str]
+):
+    key: Final = UserAPIKeyAuth(token="test-token", models=key_models)
+
+    assert await _key_may_call(monkeypatch, alias_kind, "gpt-4o-mini", _OUTSIDE_TARGET, key) is False
+
+
+@pytest.mark.parametrize(("target", "allowed"), [(_OUTSIDE_TARGET, False), ("gpt-5.5", True)])
+@pytest.mark.asyncio
+async def test_an_access_group_on_a_provider_wildcard_is_judged_on_the_group_an_alias_reaches(
+    monkeypatch: pytest.MonkeyPatch, target: str, allowed: bool
+):
+    monkeypatch.setattr(litellm, "model_alias_map", {"gpt-5.4-nano": target})
+    router: Final = litellm.Router(
+        model_list=[
+            {
+                "model_name": "openai/*",
+                "litellm_params": {"model": "openai/*", "api_key": "test-api-key"},
+                "model_info": {"access_groups": ["openai-only"]},
+            },
+            {
+                "model_name": _OUTSIDE_TARGET,
+                "litellm_params": {"model": "anthropic/claude-haiku-5-5", "api_key": "test-api-key"},
+            },
+        ]
+    )
+    key: Final = UserAPIKeyAuth(token="test-token", models=["openai-only"])
+
+    assert await _can_call("gpt-5.4-nano", key, router) is allowed
+
+
+@pytest.mark.parametrize(
+    ("key_models", "router_aliases", "allowed"),
+    [
+        (["openai/*"], {"gpt-4o-mini": _OUTSIDE_TARGET}, True),
+        ([_OUTSIDE_TARGET], {"gpt-4o-mini": _OUTSIDE_TARGET}, False),
+        (["openai/*"], {}, True),
+    ],
+    ids=["wildcard-covers-the-name-past-a-router-alias", "router-alias-target-does-not-grant-the-name", "no-alias"],
+)
+@pytest.mark.asyncio
+async def test_a_name_the_provider_receives_as_written_is_judged_without_any_alias(
+    monkeypatch: pytest.MonkeyPatch, key_models: list[str], router_aliases: dict[str, str], allowed: bool
+):
+    from litellm.proxy.common_utils.http_parsing_utils import ProviderModelName
+
+    monkeypatch.setattr(litellm, "model_alias_map", {"gpt-4o-mini": _OUTSIDE_TARGET})
+    key: Final = UserAPIKeyAuth(token="test-token", models=key_models)
+
+    assert await _can_call(ProviderModelName("gpt-4o-mini"), key, _rerouting_router(router_aliases)) is allowed
+
+
+@pytest.mark.parametrize(
+    ("key_models", "global_aliases", "router_aliases", "allowed"),
+    [
+        (["openai/*"], {"gpt-4o-mini": _OUTSIDE_TARGET}, {}, True),
+        ([_OUTSIDE_TARGET], {"gpt-4o-mini": _OUTSIDE_TARGET}, {}, False),
+        (["openai/*"], {}, {"gpt-4o-mini": _OUTSIDE_TARGET}, False),
+        ([_OUTSIDE_TARGET], {}, {"gpt-4o-mini": _OUTSIDE_TARGET}, True),
+    ],
+    ids=[
+        "wildcard-covers-the-name-as-written",
+        "global-alias-target-does-not-grant-the-name",
+        "wildcard-judged-on-the-router-alias-target",
+        "router-alias-target-still-grants-the-name",
+    ],
+)
+@pytest.mark.asyncio
+async def test_a_name_served_as_written_is_judged_without_the_global_alias_map(
+    monkeypatch: pytest.MonkeyPatch,
+    key_models: list[str],
+    global_aliases: dict[str, str],
+    router_aliases: dict[str, str],
+    allowed: bool,
+):
+    from litellm.proxy.common_utils.http_parsing_utils import AsWrittenModel
+
+    monkeypatch.setattr(litellm, "model_alias_map", global_aliases)
+    key: Final = UserAPIKeyAuth(token="test-token", models=key_models)
+
+    assert await _can_call(AsWrittenModel("gpt-4o-mini"), key, _rerouting_router(router_aliases)) is allowed
+
+
+def _json_only_provider() -> str:
+    from litellm.llms.openai_like.json_loader import JSONProviderRegistry
+
+    enum_providers: Final = frozenset(getattr(provider, "value", provider) for provider in litellm.provider_list)
+    return min(name for name in JSONProviderRegistry.list_providers() if name not in enum_providers)
+
+
+@pytest.mark.parametrize("alias_kind", ["global", "router"])
+@pytest.mark.asyncio
+async def test_a_json_registry_provider_wildcard_does_not_grant_a_name_an_alias_sends_outside_it(
+    monkeypatch: pytest.MonkeyPatch, alias_kind: str
+):
+    provider: Final = _json_only_provider()
+    key: Final = UserAPIKeyAuth(token="test-token", models=[f"{provider}/*"])
+
+    assert await _key_may_call(monkeypatch, alias_kind, f"{provider}/fast", _OUTSIDE_TARGET, key) is False
+    assert await _key_may_call(monkeypatch, alias_kind, f"{provider}/fast", f"{provider}/inside", key) is True
+
+
+def _chained_alias_key(shape: str) -> UserAPIKeyAuth:
+    match shape:
+        case "team-then-global":
+            return UserAPIKeyAuth(
+                token="test-token",
+                models=["openai/*"],
+                team_id="team-1",
+                team_models=[_OUTSIDE_TARGET, _INSIDE_TARGET],
+                team_model_aliases={"fast": "gpt-4o"},
+            )
+        case "key-then-router":
+            return UserAPIKeyAuth(token="test-token", models=["openai/*"], aliases={"fast": "gpt-4o"})
+        case _:
+            return UserAPIKeyAuth(token="test-token", models=["openai/*"])
+
+
+@pytest.mark.parametrize("shape", ["team-then-global", "global-then-router", "key-then-router"])
+@pytest.mark.parametrize(("onward_target", "allowed"), [(_OUTSIDE_TARGET, False), (_INSIDE_TARGET, True)])
+@pytest.mark.asyncio
+async def test_a_provider_wildcard_is_judged_on_the_model_at_the_end_of_an_alias_chain(
+    monkeypatch: pytest.MonkeyPatch, shape: str, onward_target: str, allowed: bool
+):
+    global_aliases: Final = {
+        "team-then-global": {"gpt-4o": onward_target},
+        "global-then-router": {"fast": "gpt-4o"},
+        "key-then-router": {},
+    }[shape]
+    monkeypatch.setattr(litellm, "model_alias_map", global_aliases)
+    router: Final = _rerouting_router({} if shape == "team-then-global" else {"gpt-4o": onward_target})
+
+    assert await _can_call("fast", _chained_alias_key(shape), router) is allowed
+
+
+@pytest.mark.asyncio
+async def test_a_provider_wildcard_does_not_grant_a_team_alias_the_key_models_hold_in_force():
+    from litellm.proxy.auth.auth_checks import can_key_call_model
+
+    router: Final = _rerouting_router({})
+
+    def team_key(target: str) -> UserAPIKeyAuth:
+        return UserAPIKeyAuth(
+            token="test-token",
+            team_id="team-1",
+            models=["openai/*"],
+            team_models=[_OUTSIDE_TARGET, _INSIDE_TARGET],
+            team_model_aliases={"gpt-4": target},
+        )
+
+    with pytest.raises(ProxyException):
+        await can_key_call_model(
+            model="gpt-4", llm_model_list=None, valid_token=team_key(_OUTSIDE_TARGET), llm_router=router
+        )
+    assert (
+        await can_key_call_model(
+            model="gpt-4", llm_model_list=None, valid_token=team_key(_INSIDE_TARGET), llm_router=router
+        )
+        is True
+    )
+
+
 @pytest.mark.asyncio
 async def test_can_team_access_model_still_allows_its_own_team_alias():
     assert (

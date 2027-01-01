@@ -21128,6 +21128,123 @@ async def test_check_org_team_limits_expands_org_access_groups(
         assert team_models[0] in str(exc_info.value.detail)
 
 
+@pytest.mark.parametrize(("alias_target", "should_allow"), [("model-B", True), ("claude-outside", False)])
+@pytest.mark.asyncio
+async def test_check_org_team_limits_judges_an_aliased_team_model_by_the_model_it_is_sent_to(
+    monkeypatch: pytest.MonkeyPatch, alias_target: str, should_allow: bool
+) -> None:
+    from litellm.proxy.management_endpoints.team_endpoints import _check_org_team_limits
+    from litellm.router import Router
+
+    monkeypatch.setattr(litellm, "model_alias_map", {"gpt-4": alias_target})
+    router: Final = Router(
+        model_list=[
+            {"model_name": "model-B", "litellm_params": {"model": "openai/gpt-4o-mini", "api_key": "<API_KEY>"}},
+            {
+                "model_name": "claude-outside",
+                "litellm_params": {"model": "anthropic/claude-haiku-5-5", "api_key": "<API_KEY>"},
+            },
+        ]
+    )
+    org_table: Final = LiteLLM_OrganizationTable(
+        organization_id="org-alias-test",
+        budget_id="budget-alias-test",
+        models=["openai/*"],
+        created_by="admin",
+        updated_by="admin",
+    )
+    request_data: Final = NewTeamRequest(team_alias="team-1", organization_id="org-alias-test", models=["gpt-4"])
+
+    if should_allow:
+        await _check_org_team_limits(
+            org_table=org_table, data=request_data, prisma_client=MagicMock(), llm_router=router
+        )
+        return
+    with pytest.raises(HTTPException) as exc_info:
+        await _check_org_team_limits(
+            org_table=org_table, data=request_data, prisma_client=MagicMock(), llm_router=router
+        )
+    assert exc_info.value.status_code == 400
+
+
+@pytest.mark.asyncio
+async def test_check_org_team_limits_still_refuses_an_alias_name_the_org_list_does_not_cover(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from litellm.proxy.management_endpoints.team_endpoints import _check_org_team_limits
+    from litellm.router import Router
+
+    monkeypatch.setattr(litellm, "model_alias_map", {"my-claude": "claude-outside"})
+    router: Final = Router(
+        model_list=[
+            {
+                "model_name": "claude-outside",
+                "litellm_params": {"model": "anthropic/claude-haiku-5-5", "api_key": "<API_KEY>"},
+            }
+        ]
+    )
+    org_table: Final = LiteLLM_OrganizationTable(
+        organization_id="org-alias-test",
+        budget_id="budget-alias-test",
+        models=["claude-outside"],
+        created_by="admin",
+        updated_by="admin",
+    )
+
+    with pytest.raises(HTTPException) as exc_info:
+        await _check_org_team_limits(
+            org_table=org_table,
+            data=NewTeamRequest(team_alias="team-1", organization_id="org-alias-test", models=["my-claude"]),
+            prisma_client=MagicMock(),
+            llm_router=router,
+        )
+    assert exc_info.value.status_code == 400
+
+
+@pytest.mark.asyncio
+async def test_check_org_team_limits_lets_a_team_keep_an_aliased_model_it_already_has(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from litellm.proxy.management_endpoints.team_endpoints import _check_org_team_limits
+    from litellm.router import Router
+
+    monkeypatch.setattr(litellm, "model_alias_map", {"gpt-4": "claude-outside", "gpt-4.1": "claude-outside"})
+    router: Final = Router(
+        model_list=[
+            {
+                "model_name": "claude-outside",
+                "litellm_params": {"model": "anthropic/claude-haiku-5-5", "api_key": "<API_KEY>"},
+            }
+        ]
+    )
+    org_table: Final = LiteLLM_OrganizationTable(
+        organization_id="org-alias-test",
+        budget_id="budget-alias-test",
+        models=["openai/*"],
+        created_by="admin",
+        updated_by="admin",
+    )
+
+    await _check_org_team_limits(
+        org_table=org_table,
+        data=UpdateTeamRequest(team_id="team-1", team_alias="renamed", models=["gpt-4"]),
+        prisma_client=MagicMock(),
+        llm_router=router,
+        kept_models=["gpt-4"],
+    )
+    with pytest.raises(HTTPException) as exc_info:
+        await _check_org_team_limits(
+            org_table=org_table,
+            data=UpdateTeamRequest(team_id="team-1", models=["gpt-4", "gpt-4.1"]),
+            prisma_client=MagicMock(),
+            llm_router=router,
+            kept_models=["gpt-4"],
+        )
+    assert exc_info.value.status_code == 400
+    assert "gpt-4.1" in str(exc_info.value.detail)
+
+
+
 @pytest.mark.asyncio
 async def test_team_update_is_refused_when_another_team_took_the_org_throughput_first() -> None:
     """The org guarantees 1000 TPM. team-1 asks for 690 while team-2 stood at 300, which fits, but team-2's
