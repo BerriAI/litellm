@@ -8,10 +8,16 @@ from pathlib import Path
 from typing import Final, get_args
 from unittest.mock import MagicMock, patch
 
+import httpx
 import pytest
 import respx
 
 import litellm
+from litellm.exceptions import (
+    AuthenticationError,
+    BadRequestError,
+    RateLimitError,
+)
 from litellm.llms.minimax.chat.transformation import MinimaxChatConfig
 from litellm.types.llms.openai import REASONING_EFFORT
 
@@ -214,3 +220,156 @@ def test_minimax_drops_reasoning_effort_for_a_known_non_reasoning_model(
     with pytest.raises(litellm.UnsupportedParamsError, match="reasoning_effort"):
         _sent_body("MiniMax-M3", minimax_request_mock, "low", drop_params=False)
     assert minimax_request_mock.call_count == 1
+
+
+class _StubLogging:
+    """Stands in for litellm's Logging so the response transform can run."""
+
+    def post_call(self, *args: object, **kwargs: object) -> None:
+        return None
+
+
+def _chat_response(body: dict) -> httpx.Response:
+    return httpx.Response(
+        status_code=200,
+        json=body,
+        request=httpx.Request("POST", "https://api.minimax.io/v1/chat/completions"),
+    )
+
+
+@pytest.mark.parametrize(
+    ("status_code", "expected_exception", "expected_http_status"),
+    [
+        pytest.param(1004, AuthenticationError, 401, id="auth-failure"),
+        pytest.param(1002, RateLimitError, 429, id="rate-limit"),
+        pytest.param(2013, BadRequestError, 400, id="invalid-params"),
+    ],
+)
+def test_minimax_error_envelope_in_a_200_response_raises_a_classified_exception(
+    status_code: int, expected_exception: type, expected_http_status: int
+) -> None:
+    """MiniMax reports failures as a 200 whose body carries base_resp.status_code."""
+    config = MinimaxChatConfig()
+    response = _chat_response({"base_resp": {"status_code": status_code, "status_msg": "upstream said no"}})
+
+    with pytest.raises(expected_exception) as exc_info:
+        config.transform_response(
+            model="MiniMax-M3",
+            raw_response=response,
+            model_response=litellm.ModelResponse(),
+            logging_obj=_StubLogging(),  # pyright: ignore[reportArgumentType]  # duck-typed to litellm's Logging
+            request_data={},
+            messages=[{"role": "user", "content": "hi"}],
+            optional_params={},
+            litellm_params={},
+            encoding=None,
+            api_key="sk-test",
+            json_mode=False,
+        )
+
+    assert exc_info.value.status_code == expected_http_status
+
+
+def test_minimax_successful_response_with_zero_base_resp_is_parsed() -> None:
+    """A 200 carrying base_resp.status_code == 0 is a success, not an error envelope."""
+    config = MinimaxChatConfig()
+    response = _chat_response(
+        {
+            "id": "chatcmpl-123",
+            "object": "chat.completion",
+            "created": 1677652288,
+            "model": "MiniMax-M3",
+            "choices": [{"index": 0, "message": {"role": "assistant", "content": "hi"}, "finish_reason": "stop"}],
+            "usage": {"prompt_tokens": 1, "completion_tokens": 1, "total_tokens": 2},
+            "base_resp": {"status_code": 0, "status_msg": ""},
+        }
+    )
+
+    result = config.transform_response(
+        model="MiniMax-M3",
+        raw_response=response,
+        model_response=litellm.ModelResponse(),
+        logging_obj=_StubLogging(),  # pyright: ignore[reportArgumentType]  # duck-typed to litellm's Logging
+        request_data={},
+        messages=[{"role": "user", "content": "hi"}],
+        optional_params={},
+        litellm_params={},
+        encoding=None,
+        api_key="sk-test",
+        json_mode=False,
+    )
+
+    assert result.choices[0].message.content == "hi"
+
+
+@pytest.mark.parametrize("model", ["MiniMax-M4"])
+def test_minimax_think_strength_is_exposed_for_the_new_reasoning_models(model: str, local_model_cost_map: None) -> None:
+    info: Final = litellm.get_model_info(model, custom_llm_provider="minimax")
+    assert info["supports_reasoning"] is True
+    params: Final = MinimaxChatConfig().get_supported_openai_params(model=model)
+    assert "reasoning_effort" in params
+    assert "thinking" in params
+
+
+def test_minimax_error_message_drops_control_characters_and_is_bounded() -> None:
+    """The upstream status text reaches the client, so it must not forge log lines."""
+    config = MinimaxChatConfig()
+    response = _chat_response(
+        {
+            "base_resp": {
+                "status_code": 2013,
+                "status_msg": "bad\r\nInjected: line\n" + "x" * 1000,
+            }
+        }
+    )
+
+    with pytest.raises(BadRequestError) as exc_info:
+        config.transform_response(
+            model="MiniMax-M3",
+            raw_response=response,
+            model_response=litellm.ModelResponse(),
+            logging_obj=_StubLogging(),  # pyright: ignore[reportArgumentType]  # duck-typed to litellm's Logging
+            request_data={},
+            messages=[{"role": "user", "content": "hi"}],
+            optional_params={},
+            litellm_params={},
+            encoding=None,
+            api_key="sk-test",
+            json_mode=False,
+        )
+
+    message = exc_info.value.message
+    assert "\n" not in message
+    assert "\r" not in message
+    assert len(message) < 600
+
+
+def test_minimax_error_response_does_not_keep_the_upstream_credentials() -> None:
+    """The upstream request still carries the caller's key, so it is dropped."""
+    config = MinimaxChatConfig()
+    request = httpx.Request("POST", "https://api.minimax.cn/v1/chat/completions")
+    request.headers["Authorization"] = "Bearer sk-secret"
+    response = httpx.Response(
+        status_code=200,
+        json={"base_resp": {"status_code": 1004, "status_msg": "auth failed"}},
+        request=request,
+    )
+
+    with pytest.raises(AuthenticationError) as exc_info:
+        config.transform_response(
+            model="MiniMax-M3",
+            raw_response=response,
+            model_response=litellm.ModelResponse(),
+            logging_obj=_StubLogging(),  # pyright: ignore[reportArgumentType]  # duck-typed to litellm's Logging
+            request_data={},
+            messages=[{"role": "user", "content": "hi"}],
+            optional_params={},
+            litellm_params={},
+            encoding=None,
+            api_key="sk-test",
+            json_mode=False,
+        )
+
+    carried = exc_info.value.response
+    assert carried is not None
+    assert carried.request.headers.get("authorization") is None
