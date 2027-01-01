@@ -135,7 +135,6 @@ describe("ModelSettingsModal", () => {
     expect(screen.getByRole("button", { name: "Cancel" })).toBeDisabled();
     expect(screen.queryByRole("button", { name: /close/i })).not.toBeInTheDocument();
 
-    // Second click while in-flight must not fire another request
     await user.click(screen.getByRole("button", { name: /Saving/i }));
     expect(mockMutateAsync).toHaveBeenCalledTimes(1);
 
