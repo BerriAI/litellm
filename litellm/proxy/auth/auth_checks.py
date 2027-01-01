@@ -1255,6 +1255,18 @@ def is_video_retrieval_request(route: str, http_method: str | None) -> bool:
     return http_method == "GET" and RouteChecks.check_route_access(route=route, allowed_routes=VIDEO_RETRIEVAL_ROUTES)
 
 
+_AGENTS_AUTOMATION_STOP_ROUTE: Final = re.compile(
+    r"/(?:openai|openai_passthrough)/(?:v1/)?agents/automations/[A-Za-z0-9_-]+(?P<pause>/pause)?"
+)
+
+
+def is_agents_automation_stop_request(route: str, http_method: str | None) -> bool:
+    stop: Final = _AGENTS_AUTOMATION_STOP_ROUTE.fullmatch(route)
+    if stop is None:
+        return False
+    return http_method == ("POST" if stop["pause"] else "DELETE")
+
+
 class ModelMaxBudgetHolder(Protocol):
     @property
     def model_max_budget(self) -> Mapping[str, object] | None: ...
@@ -1286,7 +1298,11 @@ def request_skips_budget_checks(
     request_body: Mapping[str, object] | None = None,
     http_method: str | None = None,
 ) -> bool:
-    if route_skips_budget_checks(route=route) or is_video_retrieval_request(route=route, http_method=http_method):
+    if (
+        route_skips_budget_checks(route=route)
+        or is_video_retrieval_request(route=route, http_method=http_method)
+        or is_agents_automation_stop_request(route=route, http_method=http_method)
+    ):
         return True
     if request_body is not None and (
         is_mcp_discovery_request(route=route, request_body=request_body)

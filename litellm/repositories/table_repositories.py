@@ -356,6 +356,18 @@ class BackgroundResponseCreatorRepository(PrismaTableRepository["prisma_models.L
     table_name = "litellm_backgroundresponsecreator"
 
 
+class AgentsAutomationCreatorRepository(PrismaTableRepository["prisma_models.LiteLLM_AgentsAutomationCreator"]):
+    table_name = "litellm_agentsautomationcreator"
+
+
+class AgentsAutomationRunRepository(PrismaTableRepository["prisma_models.LiteLLM_AgentsAutomationRun"]):
+    table_name = "litellm_agentsautomationrun"
+
+
+class AgentsAutomationWatchRepository(PrismaTableRepository["prisma_models.LiteLLM_AgentsAutomationWatch"]):
+    table_name = "litellm_agentsautomationwatch"
+
+
 class RetiredAgentRepository(PrismaTableRepository["prisma_models.LiteLLM_RetiredAgent"]):
     table_name = "litellm_retiredagent"
 

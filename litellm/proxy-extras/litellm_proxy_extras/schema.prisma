@@ -2548,6 +2548,48 @@ model LiteLLM_BackgroundResponseCreator {
   @@index([created_at], map: "idx_background_response_creator_created_at")
 }
 
+model LiteLLM_AgentsAutomationCreator {
+  automation_id          String    @id
+  upstream_url           String
+  upstream_origin        String
+  create_context         Json
+  last_invocation_id     String?
+  scheduled_runs_done    Boolean   @default(false)
+  earlier_payers         Json      @default("[]")
+  payer_version          Int       @default(0)
+  missing_since          DateTime?
+  creator_unknown_before BigInt?
+  created_at             DateTime  @default(now())
+  poll_lease_expires_at  DateTime  @default(now())
+
+  @@index([upstream_origin, poll_lease_expires_at], map: "idx_agents_automation_creator_due")
+}
+
+model LiteLLM_AgentsAutomationRun {
+  invocation_id String    @id
+  automation_id String
+  invoked_by    Json?
+  claimed_at    DateTime?
+  created_at    DateTime  @default(now())
+
+  @@index([automation_id], map: "idx_agents_automation_run_automation")
+  @@index([created_at], map: "idx_agents_automation_run_created_at")
+}
+
+model LiteLLM_AgentsAutomationWatch {
+  watch_id               String   @id
+  session_id             String
+  upstream_url           String
+  upstream_origin        String
+  create_context         Json
+  created_from           BigInt
+  created_before         BigInt
+  sweep_lease_expires_at DateTime
+  created_at             DateTime @default(now())
+
+  @@index([upstream_origin, sweep_lease_expires_at], map: "idx_agents_automation_watch_due")
+}
+
 model LiteLLM_Lens {
   reviews LiteLLM_LensReview[]
   id      String @id
