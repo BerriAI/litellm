@@ -2,24 +2,20 @@
 
 import { useMutation, useQueryClient } from "@tanstack/react-query";
 import { Ban, CalendarClock, ChevronDown, CircleCheck, DollarSign, Gauge, ListChecks, Trash2 } from "lucide-react";
-import { useId, useState, type FormEvent } from "react";
-import { useController } from "react-hook-form";
+import { useMemo, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 
+import { useDeleteKeys } from "@/app/(dashboard)/hooks/keys/useDeleteKeys";
 import { invalidateKeyQueries } from "@/app/(dashboard)/hooks/keys/useKeys";
 import { setKeyBlockedState } from "@/app/(dashboard)/hooks/keys/useSetKeyBlockedState";
+import { useBulkUpdateTeamKeys } from "@/app/(dashboard)/hooks/teams/useBulkUpdateTeamKeys";
 import DeleteResourceModal from "@/components/common_components/DeleteResourceModal";
-import { apiClient, keyDeleteCall, type BulkKeyUpdateResponse } from "@/components/networking";
 import { parseErrorMessage } from "@/components/shared/errorUtils";
+import { FormDialog } from "@/components/shared/form/FormDialog";
+import { FormErrorAlert } from "@/components/shared/form/FormErrorAlert";
+import { FormField } from "@/components/shared/form/FormField";
+import { FormFooter } from "@/components/shared/form/FormFooter";
 import { Button } from "@/components/ui/button";
-import {
-  Dialog,
-  DialogContent,
-  DialogDescription,
-  DialogFooter,
-  DialogHeader,
-  DialogTitle,
-} from "@/components/ui/dialog";
 import {
   DropdownMenu,
   DropdownMenuContent,
@@ -27,13 +23,15 @@ import {
   DropdownMenuSeparator,
   DropdownMenuTrigger,
 } from "@/components/ui/dropdown-menu";
-import { Field, FieldDescription, FieldError, FieldLabel, FieldSet } from "@/components/ui/field";
+import { FieldSet } from "@/components/ui/field";
 import { Input } from "@/components/ui/input";
+import { applyServerErrors } from "@/lib/forms/applyServerErrors";
+import { useFormSubmitLock } from "@/lib/forms/useFormSubmitLock";
 import { useZodForm } from "@/lib/forms/useZodForm";
-import { toast } from "@/lib/toast";
 import { captureProxySession } from "@/lib/http/controlPlaneProxy";
+import { toast } from "@/lib/toast";
 import { mapTeamKeyBulkEdit } from "./team-keys-bulk-edit-form/mapper";
-import { emptyTeamKeysBulkInputs, teamKeysBulkEditSchema } from "./team-keys-bulk-edit-form/schema";
+import { buildTeamKeysBulkEditSchema, emptyTeamKeysBulkInputs } from "./team-keys-bulk-edit-form/schema";
 import {
   TEAM_KEY_BULK_LIMIT,
   applyToEachKey,
@@ -50,11 +48,17 @@ type BulkDialog = Readonly<{
   targets: readonly TeamKeyTarget[];
   failures: readonly TeamKeyOutcome[];
 }>;
-type BulkRequest = Readonly<{
-  action: TeamKeyBulkAction;
-  targets: readonly TeamKeyTarget[];
-  fields: TeamKeyUpdateFields | null;
-}>;
+
+const TEAM_KEYS_SERVER_FIELD_MAP: Record<string, keyof TeamKeyBulkInputs> = {
+  max_budget: "budget",
+  "update_fields.max_budget": "budget",
+  tpm_limit: "tpm",
+  "update_fields.tpm_limit": "tpm",
+  rpm_limit: "rpm",
+  "update_fields.rpm_limit": "rpm",
+  duration: "duration",
+  "update_fields.duration": "duration",
+};
 
 interface TeamKeysBulkActionsProps {
   teamId: string;
@@ -78,73 +82,106 @@ export function TeamKeysBulkActions({
   const { t } = useTranslation();
   const queryClient = useQueryClient();
   const [dialog, setDialog] = useState<BulkDialog | null>(null);
-
-  const bulkActionOptions = {
-    mutationFn: async ({ action, targets, fields }: BulkRequest): Promise<TeamKeyOutcome[]> => {
-      const tokens = targets.map((target) => target.token);
-      if (action === "delete") {
-        await keyDeleteCall(accessToken, tokens);
-        return tokens.map((key) => ({ key, error: null }));
-      }
-      if (action === "block" || action === "unblock") {
-        const isSameSession = captureProxySession();
-        return applyToEachKey(
-          targets,
-          async (keyToken) => {
-            if (!isSameSession()) throw new Error(t("controlPlane.dataplaneChanged"));
-            return setKeyBlockedState(accessToken, { keyToken, blocked: action === "block" });
-          },
-          parseErrorMessage,
-        );
-      }
-      const response = await apiClient.post<BulkKeyUpdateResponse>("/team/key/bulk_update", {
-        accessToken,
-        body: { team_id: teamId, key_ids: tokens, update_fields: fields },
-      });
-      return bulkUpdateOutcomes(targets, response, t("teams.virtualKeysTable.bulkActions.noResult"));
-    },
-    retry: false,
-    onSuccess: (outcomes: TeamKeyOutcome[], { action, targets }: BulkRequest) => {
-      const failures = outcomes.filter((outcome) => outcome.error !== null);
-      const failedTokens = new Set(failures.map((failure) => failure.key));
-      const succeeded = outcomes.filter((outcome) => outcome.error === null).map((outcome) => outcome.key);
-      if (succeeded.length > 0) {
-        toast.success(t(`teams.virtualKeysTable.bulkActions.success.${action}`, { count: succeeded.length }));
-        onKeysChanged(succeeded);
-      }
-      setDialog(
-        failures.length > 0
-          ? { action, targets: targets.filter((target) => failedTokens.has(target.token)), failures }
-          : null,
+  const submitLockRef = useRef(false);
+  const deleteKeys = useDeleteKeys();
+  const bulkUpdateTeamKeys = useBulkUpdateTeamKeys();
+  const blockKeys = useMutation<TeamKeyOutcome[], Error, { blocked: boolean; targets: readonly TeamKeyTarget[] }>({
+    mutationFn: async ({ blocked, targets }) => {
+      const isSameSession = captureProxySession();
+      return applyToEachKey(
+        targets,
+        async (keyToken) => {
+          if (!isSameSession()) throw new Error(t("controlPlane.dataplaneChanged"));
+          return setKeyBlockedState(accessToken, { keyToken, blocked });
+        },
+        parseErrorMessage,
       );
     },
+    retry: false,
     onSettled: () => invalidateKeyQueries(queryClient),
-  };
-  const bulkAction = useMutation(bulkActionOptions);
-  const isPending = bulkAction.isPending;
+  });
+
+  const isPending = deleteKeys.isPending || bulkUpdateTeamKeys.isPending || blockKeys.isPending;
 
   const overLimit = selected.length > TEAM_KEY_BULK_LIMIT;
   const idle = !disabled && !isPending;
   const canOpen = idle && selected.length > 0 && !overLimit;
 
+  const resetMutations = () => {
+    deleteKeys.reset();
+    bulkUpdateTeamKeys.reset();
+    blockKeys.reset();
+  };
+
   const openDialog = (action: TeamKeyBulkAction) => {
     if (!canOpen) return;
-    bulkAction.reset();
+    resetMutations();
     setDialog({ action, targets: selected, failures: [] });
   };
 
   const closeDialog = () => {
     if (isPending) return;
     setDialog(null);
-    bulkAction.reset();
+    resetMutations();
   };
 
-  const confirm = (fields: TeamKeyUpdateFields | null) => {
-    if (!dialog || isPending || dialog.targets.length === 0) return;
-    bulkAction.mutate({ action: dialog.action, targets: dialog.targets, fields });
+  const applyOutcomes = (
+    action: TeamKeyBulkAction,
+    targets: readonly TeamKeyTarget[],
+    outcomes: readonly TeamKeyOutcome[],
+  ) => {
+    const failures = outcomes.filter((outcome) => outcome.error !== null);
+    const failedTokens = new Set(failures.map((failure) => failure.key));
+    const succeeded = outcomes.filter((outcome) => outcome.error === null).map((outcome) => outcome.key);
+    if (succeeded.length > 0) {
+      toast.success(t(`teams.virtualKeysTable.bulkActions.success.${action}`, { count: succeeded.length }));
+      onKeysChanged(succeeded);
+    }
+    setDialog(
+      failures.length > 0
+        ? { action, targets: targets.filter((target) => failedTokens.has(target.token)), failures }
+        : null,
+    );
   };
 
-  const errorMessage = bulkAction.error ? parseErrorMessage(bulkAction.error) : null;
+  const confirm = async (fields: TeamKeyUpdateFields | null): Promise<void> => {
+    if (!dialog || dialog.targets.length === 0) return;
+    if (isPending || submitLockRef.current) return;
+    submitLockRef.current = true;
+    const { action, targets } = dialog;
+    const tokens = targets.map((target) => target.token);
+
+    try {
+      if (action === "delete") {
+        await deleteKeys.mutateAsync({ keys: tokens });
+        applyOutcomes(
+          action,
+          targets,
+          tokens.map((key) => ({ key, error: null })),
+        );
+        return;
+      }
+
+      if (action === "block" || action === "unblock") {
+        const outcomes = await blockKeys.mutateAsync({ blocked: action === "block", targets });
+        applyOutcomes(action, targets, outcomes);
+        return;
+      }
+
+      if (!fields) return;
+      const response = await bulkUpdateTeamKeys.mutateAsync({
+        team_id: teamId,
+        key_ids: tokens,
+        update_fields: fields,
+      });
+      const outcomes = bulkUpdateOutcomes(targets, response, t("teams.virtualKeysTable.bulkActions.noResult"));
+      applyOutcomes(action, targets, outcomes);
+    } finally {
+      submitLockRef.current = false;
+    }
+  };
+
+  const deleteErrorMessage = deleteKeys.error ? parseErrorMessage(deleteKeys.error) : null;
 
   if (!selectionMode) {
     return (
@@ -218,10 +255,12 @@ export function TeamKeysBulkActions({
           code: !target.key_alias,
         }))}
         onCancel={closeDialog}
-        onOk={() => confirm(null)}
+        onOk={() => {
+          void confirm(null).catch(() => undefined);
+        }}
         confirmLoading={isPending}
         requiredConfirmation={t("apiKeys.virtualKeysTable.bulkDelete.requiredConfirmation")}
-        errorMessage={errorMessage}
+        errorMessage={deleteErrorMessage}
       />
       {dialog && dialog.action !== "delete" && (
         <TeamKeysBulkDialog
@@ -230,7 +269,6 @@ export function TeamKeysBulkActions({
           targets={dialog.targets}
           failures={dialog.failures}
           pending={isPending}
-          errorMessage={errorMessage}
           onCancel={closeDialog}
           onConfirm={confirm}
         />
@@ -244,158 +282,169 @@ interface TeamKeysBulkDialogProps {
   targets: readonly TeamKeyTarget[];
   failures: readonly TeamKeyOutcome[];
   pending: boolean;
-  errorMessage: string | null;
   onCancel: () => void;
-  onConfirm: (fields: TeamKeyUpdateFields | null) => void;
+  onConfirm: (fields: TeamKeyUpdateFields | null) => Promise<void>;
 }
 
-function TeamKeysBulkDialog({
-  action,
-  targets,
-  failures,
-  pending,
-  errorMessage,
-  onCancel,
-  onConfirm,
-}: TeamKeysBulkDialogProps) {
+function TeamKeysBulkDialog({ action, targets, failures, pending, onCancel, onConfirm }: TeamKeysBulkDialogProps) {
   const { t } = useTranslation();
-  const fieldId = useId();
-  const { control } = useZodForm(teamKeysBulkEditSchema, { defaultValues: emptyTeamKeysBulkInputs });
-  const { field: budgetField } = useController({ control, name: "budget" });
-  const { field: tpmField } = useController({ control, name: "tpm" });
-  const { field: rpmField } = useController({ control, name: "rpm" });
-  const { field: durationField } = useController({ control, name: "duration" });
-  const inputs: TeamKeyBulkInputs = {
-    budget: budgetField.value,
-    tpm: tpmField.value,
-    rpm: rpmField.value,
-    duration: durationField.value,
-  };
+  const schema = useMemo(() => buildTeamKeysBulkEditSchema(action, t), [action, t]);
+  const form = useZodForm(schema, {
+    defaultValues: emptyTeamKeysBulkInputs,
+    mode: "onTouched",
+  });
   const isEdit = action !== "block" && action !== "unblock";
-  const fields = isEdit ? mapTeamKeyBulkEdit(action, inputs) : null;
-  const touched = Object.values(inputs).some((value) => value !== "");
-  const invalid = isEdit && touched && fields === null;
-  const complete = !isEdit || fields !== null;
-  const canApply = !pending && targets.length > 0 && complete;
 
-  const submit = (event: FormEvent<HTMLFormElement>) => {
-    event.preventDefault();
-    if (canApply) onConfirm(fields);
-  };
+  const { isSubmitting, onSubmit } = useFormSubmitLock(form, async (values) => {
+    if (targets.length === 0) return;
+    form.clearErrors("root.serverError");
+    const fields = isEdit ? mapTeamKeyBulkEdit(action, values) : null;
+    try {
+      await onConfirm(fields);
+    } catch (error) {
+      applyServerErrors(error, form, {
+        fieldMap: TEAM_KEYS_SERVER_FIELD_MAP,
+        fallbackMessage: parseErrorMessage(error),
+      });
+    }
+  });
+
+  const submitting = isSubmitting || pending;
 
   return (
-    <Dialog open onOpenChange={(open) => !open && !pending && onCancel()}>
-      <DialogContent className="max-h-[calc(100dvh-2rem)] overflow-y-auto" showCloseButton={!pending}>
-        <DialogHeader>
-          <DialogTitle>
-            {t(`teams.virtualKeysTable.bulkActions.titles.${action}`, { count: targets.length })}
-          </DialogTitle>
-          <DialogDescription>{t(`teams.virtualKeysTable.bulkActions.descriptions.${action}`)}</DialogDescription>
-        </DialogHeader>
-        <ul className="max-h-28 space-y-1 overflow-y-auto rounded-lg border border-border bg-muted/30 p-3 text-sm text-muted-foreground">
-          {targets.map((target) => (
-            <li key={target.token} className="break-all">
-              {target.key_alias || target.token}
-            </li>
-          ))}
-        </ul>
-        <form onSubmit={submit} className="space-y-6" aria-busy={pending}>
-          {isEdit && (
-            <FieldSet disabled={pending}>
-              {action === "budget" && (
-                <Field data-invalid={invalid}>
-                  <FieldLabel htmlFor={`${fieldId}-budget`}>
-                    {t("teams.virtualKeysTable.bulkActions.fields.budget")}
-                  </FieldLabel>
+    <FormDialog
+      open
+      onOpenChange={(open) => {
+        if (!open) onCancel();
+      }}
+      onReset={() => form.reset(emptyTeamKeysBulkInputs)}
+      isSubmitting={submitting}
+      title={t(`teams.virtualKeysTable.bulkActions.titles.${action}`, { count: targets.length })}
+      description={t(`teams.virtualKeysTable.bulkActions.descriptions.${action}`)}
+      contentClassName="max-h-[calc(100dvh-2rem)] overflow-y-auto"
+    >
+      <ul className="max-h-28 space-y-1 overflow-y-auto rounded-lg border border-border bg-muted/30 p-3 text-sm text-muted-foreground">
+        {targets.map((target) => (
+          <li key={target.token} className="break-all">
+            {target.key_alias || target.token}
+          </li>
+        ))}
+      </ul>
+      <form onSubmit={onSubmit} noValidate className="space-y-6" aria-busy={submitting}>
+        {isEdit && (
+          <FieldSet disabled={submitting}>
+            {action === "budget" && (
+              <FormField
+                control={form.control}
+                name="budget"
+                label={t("teams.virtualKeysTable.bulkActions.fields.budget")}
+                required
+              >
+                {({ ref, value, onChange, onBlur, id, ...rest }) => (
                   <Input
-                    id={`${fieldId}-budget`}
+                    ref={ref}
+                    id={id}
+                    {...rest}
                     type="number"
                     min={0}
                     step="any"
-                    value={budgetField.value}
-                    onChange={(event) => budgetField.onChange(event.target.value)}
-                    aria-invalid={invalid}
+                    value={value}
+                    onChange={(event) => onChange(event.target.value)}
+                    onBlur={onBlur}
+                    disabled={submitting}
                   />
-                </Field>
-              )}
-              {action === "rateLimits" && (
-                <>
-                  <Field data-invalid={invalid}>
-                    <FieldLabel htmlFor={`${fieldId}-tpm`}>
-                      {t("teams.virtualKeysTable.bulkActions.fields.tpm")}
-                    </FieldLabel>
+                )}
+              </FormField>
+            )}
+            {action === "rateLimits" && (
+              <>
+                <FormField control={form.control} name="tpm" label={t("teams.virtualKeysTable.bulkActions.fields.tpm")}>
+                  {({ ref, value, onChange, onBlur, id, ...rest }) => (
                     <Input
-                      id={`${fieldId}-tpm`}
+                      ref={ref}
+                      id={id}
+                      {...rest}
                       type="number"
                       min={0}
                       step={1}
-                      value={tpmField.value}
-                      onChange={(event) => tpmField.onChange(event.target.value)}
-                      aria-invalid={invalid}
+                      value={value}
+                      onChange={(event) => onChange(event.target.value)}
+                      onBlur={onBlur}
+                      disabled={submitting}
                     />
-                  </Field>
-                  <Field data-invalid={invalid}>
-                    <FieldLabel htmlFor={`${fieldId}-rpm`}>
-                      {t("teams.virtualKeysTable.bulkActions.fields.rpm")}
-                    </FieldLabel>
+                  )}
+                </FormField>
+                <FormField
+                  control={form.control}
+                  name="rpm"
+                  label={t("teams.virtualKeysTable.bulkActions.fields.rpm")}
+                  description={t("teams.virtualKeysTable.bulkActions.fields.rateLimitsHint")}
+                >
+                  {({ ref, value, onChange, onBlur, id, ...rest }) => (
                     <Input
-                      id={`${fieldId}-rpm`}
+                      ref={ref}
+                      id={id}
+                      {...rest}
                       type="number"
                       min={0}
                       step={1}
-                      value={rpmField.value}
-                      onChange={(event) => rpmField.onChange(event.target.value)}
-                      aria-invalid={invalid}
+                      value={value}
+                      onChange={(event) => onChange(event.target.value)}
+                      onBlur={onBlur}
+                      disabled={submitting}
                     />
-                    <FieldDescription>{t("teams.virtualKeysTable.bulkActions.fields.rateLimitsHint")}</FieldDescription>
-                  </Field>
-                </>
-              )}
-              {action === "expiry" && (
-                <Field data-invalid={invalid}>
-                  <FieldLabel htmlFor={`${fieldId}-duration`}>
-                    {t("teams.virtualKeysTable.bulkActions.fields.duration")}
-                  </FieldLabel>
+                  )}
+                </FormField>
+              </>
+            )}
+            {action === "expiry" && (
+              <FormField
+                control={form.control}
+                name="duration"
+                label={t("teams.virtualKeysTable.bulkActions.fields.duration")}
+                description={t("teams.virtualKeysTable.bulkActions.fields.durationHint")}
+                required
+              >
+                {({ ref, value, onChange, onBlur, id, ...rest }) => (
                   <Input
-                    id={`${fieldId}-duration`}
-                    value={durationField.value}
-                    onChange={(event) => durationField.onChange(event.target.value)}
-                    aria-invalid={invalid}
+                    ref={ref}
+                    id={id}
+                    {...rest}
+                    value={value}
+                    onChange={(event) => onChange(event.target.value)}
+                    onBlur={onBlur}
+                    disabled={submitting}
                   />
-                  <FieldDescription>{t("teams.virtualKeysTable.bulkActions.fields.durationHint")}</FieldDescription>
-                </Field>
-              )}
-              {invalid && <FieldError>{t(`teams.virtualKeysTable.bulkActions.invalid.${action}`)}</FieldError>}
-            </FieldSet>
-          )}
-          {errorMessage && <FieldError>{errorMessage}</FieldError>}
-          {failures.length > 0 && (
-            <div role="alert" className="space-y-2 text-sm text-destructive">
-              <p>{t("teams.virtualKeysTable.bulkActions.partialFailure", { count: failures.length })}</p>
-              <ul className="max-h-40 space-y-3 overflow-y-auto">
-                {failures.map((failure) => (
-                  <li key={failure.key} className="space-y-1 break-words">
-                    <p className="font-medium">
-                      {targets.find((target) => target.token === failure.key)?.key_alias || failure.key}
-                    </p>
-                    <p className="whitespace-pre-wrap">{failure.error}</p>
-                  </li>
-                ))}
-              </ul>
-            </div>
-          )}
-          <DialogFooter>
-            <Button type="button" variant="outline" onClick={onCancel} disabled={pending}>
-              {t("apiKeys.virtualKeysTable.bulkEdit.cancel")}
-            </Button>
-            <Button type="submit" disabled={!canApply}>
-              {pending
-                ? t("apiKeys.virtualKeysTable.bulkEdit.pending")
-                : t("apiKeys.virtualKeysTable.bulkEdit.apply", { count: targets.length })}
-            </Button>
-          </DialogFooter>
-        </form>
-      </DialogContent>
-    </Dialog>
+                )}
+              </FormField>
+            )}
+          </FieldSet>
+        )}
+        <FormErrorAlert message={form.formState.errors.root?.serverError?.message} />
+        {failures.length > 0 && (
+          <div role="alert" className="space-y-2 text-sm text-destructive">
+            <p>{t("teams.virtualKeysTable.bulkActions.partialFailure", { count: failures.length })}</p>
+            <ul className="max-h-40 space-y-3 overflow-y-auto">
+              {failures.map((failure) => (
+                <li key={failure.key} className="space-y-1 break-words">
+                  <p className="font-medium">
+                    {targets.find((target) => target.token === failure.key)?.key_alias || failure.key}
+                  </p>
+                  <p className="whitespace-pre-wrap">{failure.error}</p>
+                </li>
+              ))}
+            </ul>
+          </div>
+        )}
+        <FormFooter
+          isSubmitting={submitting}
+          submitDisabled={targets.length === 0}
+          cancelLabel={t("apiKeys.virtualKeysTable.bulkEdit.cancel")}
+          onCancel={onCancel}
+          submitLabel={t("apiKeys.virtualKeysTable.bulkEdit.apply", { count: targets.length })}
+          submittingLabel={t("apiKeys.virtualKeysTable.bulkEdit.pending")}
+        />
+      </form>
+    </FormDialog>
   );
 }

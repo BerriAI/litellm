@@ -3575,7 +3575,9 @@
         },
         "invalidBudget": "请输入大于或等于 0 的有限金额。",
         "resetPeriodPlaceholder": "选择重置周期",
-        "resetPeriodRequired": "请选择重置周期。"
+        "resetPeriodRequired": "请选择重置周期。",
+        "teamRequired": "请选择团队。",
+        "userRequired": "请选择用户。"
       },
       "filters": {
         "title": "筛选条件",
@@ -18495,7 +18497,11 @@
       "editTitle": "编辑成员",
       "errors": {
         "invalidEmail": "请输入有效的邮箱地址",
-        "roleRequired": "请选择角色"
+        "roleRequired": "请选择角色",
+        "submitFailed": "保存成员失败。",
+        "minValue": "请输入大于或等于 {{min}} 的数字。",
+        "wholeNumber": "请输入整数。",
+        "decimalStep": "请输入最多 {{decimals}} 位小数的数字。"
       },
       "numericalPlaceholder": "请输入数值",
       "multiSelectPlaceholder": "选择选项",
@@ -18662,6 +18668,7 @@
       "add_one": "添加 {{count}} 名成员",
       "add_other": "添加 {{count}} 名成员",
       "adding": "正在添加成员，已完成 {{processed}} / {{total}}",
+      "failed": "添加成员失败。",
       "preview_one": "将添加 {{count}} 名成员",
       "preview_other": "将添加 {{count}} 名成员",
       "overLimit": "一次最多添加 {{limit}} 名成员。请拆分列表后分批添加。",
@@ -18679,7 +18686,8 @@
       "fields": {
         "emails": {
           "label": "邮箱地址",
-          "description": "每行一个，或用逗号分隔。也可以粘贴带有 email 列的 CSV。"
+          "description": "每行一个，或用逗号分隔。也可以粘贴带有 email 列的 CSV。",
+          "required": "请至少输入一个有效的新邮箱地址。"
         },
         "file": {
           "label": "或上传 CSV 文件"
@@ -18716,6 +18724,7 @@
       "cancel": "取消",
       "create": "创建密钥",
       "creating": "正在创建密钥...",
+      "failed": "创建密钥失败。",
       "fields": {
         "alias": {
           "label": "密钥别名模式",

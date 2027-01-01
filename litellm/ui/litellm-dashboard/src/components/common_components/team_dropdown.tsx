@@ -14,6 +14,11 @@ interface TeamDropdownProps {
   organizationId?: string | null;
   pageSize?: number;
   id?: string;
+  ref?: React.Ref<HTMLInputElement>;
+  onBlur?: () => void;
+  "aria-required"?: true | undefined;
+  "aria-invalid"?: true | undefined;
+  "aria-describedby"?: string;
   filterTeam?: (team: Team) => boolean;
 }
 
@@ -25,6 +30,11 @@ const TeamDropdown: React.FC<TeamDropdownProps> = ({
   organizationId,
   pageSize = 20,
   id,
+  ref,
+  onBlur,
+  "aria-required": ariaRequired,
+  "aria-invalid": ariaInvalid,
+  "aria-describedby": ariaDescribedBy,
   filterTeam,
 }) => {
   const { t } = useTranslation();
@@ -102,6 +112,11 @@ const TeamDropdown: React.FC<TeamDropdownProps> = ({
         loadingText={t("teamDropdown.loading")}
         disabled={disabled}
         inputId={id}
+        inputRef={ref}
+        onBlur={onBlur}
+        aria-required={ariaRequired}
+        aria-invalid={ariaInvalid}
+        aria-describedby={ariaDescribedBy}
       />
     </div>
   );

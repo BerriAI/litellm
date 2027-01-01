@@ -1666,7 +1666,7 @@
       "count": 5
     },
     "no-restricted-syntax": {
-      "count": 130
+      "count": 129
     },
     "prefer-const": {
       "count": 26
@@ -1888,11 +1888,6 @@
   },
   "src/components/tag_management/types.tsx": {
     "local/filename-pascal-case": {
-      "count": 1
-    }
-  },
-  "src/components/team/EditMembership.tsx": {
-    "no-nested-ternary": {
       "count": 1
     }
   },

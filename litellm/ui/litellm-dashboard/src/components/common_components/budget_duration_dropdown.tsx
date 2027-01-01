@@ -17,30 +17,51 @@ const DURATION_LABELS: Record<string, ParseKeys> = {
 
 interface BudgetDurationDropdownProps {
   id?: string;
+  ref?: React.Ref<HTMLButtonElement>;
   value?: string | null;
   onChange?: (value: string | null) => void;
+  onBlur?: () => void;
+  disabled?: boolean;
   className?: string;
   style?: React.CSSProperties;
   placeholder?: string;
   showNeverResets?: boolean;
+  "aria-required"?: true | undefined;
+  "aria-invalid"?: true | undefined;
+  "aria-describedby"?: string;
 }
 
 const BudgetDurationDropdown: React.FC<BudgetDurationDropdownProps> = ({
   id,
+  ref,
   value,
   onChange,
+  onBlur,
+  disabled,
   className = "",
   style = {},
   placeholder = i18n.t("budgetDurationDropdown.neverResets"),
   showNeverResets = false,
+  "aria-required": ariaRequired,
+  "aria-invalid": ariaInvalid,
+  "aria-describedby": ariaDescribedBy,
 }) => {
   const { t } = useTranslation();
   const durationItems = Object.fromEntries(
     Object.entries(DURATION_LABELS).map(([duration, key]) => [duration, t(key)]),
   );
   return (
-    <Select items={durationItems} value={value || null} onValueChange={onChange}>
-      <SelectTrigger id={id} className={`w-full ${className}`} style={style}>
+    <Select items={durationItems} value={value || null} onValueChange={onChange} disabled={disabled}>
+      <SelectTrigger
+        ref={ref}
+        id={id}
+        onBlur={onBlur}
+        aria-required={ariaRequired}
+        aria-invalid={ariaInvalid}
+        aria-describedby={ariaDescribedBy}
+        className={`w-full ${className}`}
+        style={style}
+      >
         <SelectValue placeholder={placeholder} />
       </SelectTrigger>
       <SelectContent>

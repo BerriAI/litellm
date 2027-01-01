@@ -1,3 +1,4 @@
+import type { TFunction } from "i18next";
 import { z } from "zod";
 import {
   EMPTY_BULK_GENERATE_KEYS_FORM,
@@ -21,5 +22,25 @@ const fields = {
 };
 
 export const bulkGenerateKeysSchema = z.object(fields);
+
+export const buildBulkGenerateKeysSchema = (t: TFunction) => {
+  const translatedFields = {
+    keyAliasTemplate: z.string().refine((value) => isBlank(value) || value.includes(USER_ID_PLACEHOLDER), {
+      message: t("teams.bulkGenerateKeys.fields.alias.needsUserId"),
+    }),
+    duration: z.string(),
+    maxBudget: z.string().refine((value) => isBlank(value) || isNonNegativeNumber(value), {
+      message: t("teams.bulkGenerateKeys.fields.maxBudget.invalid"),
+    }),
+    tpmLimit: z.string().refine((value) => isBlank(value) || isNonNegativeInteger(value), {
+      message: t("teams.bulkGenerateKeys.fields.wholeNumber"),
+    }),
+    rpmLimit: z.string().refine((value) => isBlank(value) || isNonNegativeInteger(value), {
+      message: t("teams.bulkGenerateKeys.fields.wholeNumber"),
+    }),
+    sendInviteEmail: z.boolean(),
+  };
+  return z.object(translatedFields);
+};
 
 export const emptyBulkGenerateKeysForm: BulkGenerateKeysFormValues = EMPTY_BULK_GENERATE_KEYS_FORM;

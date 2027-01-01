@@ -384,7 +384,7 @@ describe("EditMembership submit payload", () => {
       fireEvent.change(screen.getByLabelText("Email"), { target: { value: user_email } });
       fireEvent.click(screen.getByRole("button", { name: "Add Member" }));
 
-      expect(await screen.findByText("Please enter a valid email!")).toBeInTheDocument();
+      expect(await screen.findByText("Enter a valid email address")).toBeInTheDocument();
       expect(onSubmit).not.toHaveBeenCalled();
     },
   );
@@ -394,7 +394,7 @@ describe("EditMembership submit payload", () => {
 
     save();
 
-    expect(await screen.findByText("Please select a role!")).toBeInTheDocument();
+    expect(await screen.findByText("Select a role")).toBeInTheDocument();
     expect(onSubmit).not.toHaveBeenCalled();
   });
 
@@ -413,6 +413,44 @@ describe("EditMembership submit payload", () => {
     save();
 
     await waitFor(() => expect(onSubmit).not.toHaveBeenCalled());
+  });
+
+  it("locks duplicate submissions, blocks Cancel while submitting, and surfaces server errors without losing input", async () => {
+    let rejectSubmit!: (error: Error) => void;
+    const onCancel = vi.fn();
+    onSubmit.mockImplementationOnce(
+      () =>
+        new Promise<void>((_, reject) => {
+          rejectSubmit = reject;
+        }),
+    );
+
+    renderWithProviders(
+      <EditMembership
+        visible
+        onCancel={onCancel}
+        onSubmit={onSubmit}
+        initialData={{ user_id: "u1", user_email: "a@b.com", role: "user", max_budget_in_team: 10 }}
+        mode="edit"
+        config={teamMemberConfig}
+      />,
+    );
+
+    fireEvent.change(screen.getByLabelText("Team Member Budget (USD)"), { target: { value: "75" } });
+    const submitButton = screen.getByRole("button", { name: "Save Changes" });
+    fireEvent.click(submitButton);
+    fireEvent.click(submitButton);
+
+    await waitFor(() => expect(onSubmit).toHaveBeenCalledTimes(1));
+    expect(screen.getByRole("button", { name: "Cancel" })).toBeDisabled();
+    fireEvent.keyDown(document, { key: "Escape" });
+    expect(onCancel).not.toHaveBeenCalled();
+
+    rejectSubmit(new Error("Budget exceeds team limit"));
+
+    expect(await screen.findByRole("alert")).toHaveTextContent("Budget exceeds team limit");
+    expect(screen.getByLabelText("Team Member Budget (USD)")).toHaveValue(75);
+    expect(screen.getByRole("button", { name: "Save Changes" })).toBeEnabled();
   });
 
   it("submits a typed temporary increase with its expiry as a UTC ISO timestamp", async () => {
@@ -467,6 +505,34 @@ describe("EditMembership submit payload", () => {
     await waitFor(() => expect(onSubmit).toHaveBeenCalledOnce());
     await waitFor(() => expect(screen.getByLabelText("User ID")).toHaveValue(""));
     expect(screen.getByLabelText("Email")).toHaveValue("");
+  });
+
+  it("blocks submission when a per-model budget cap is negative", async () => {
+    const modelBudgetConfig = {
+      ...teamMemberConfig,
+      additionalFields: [
+        ...additionalFields,
+        {
+          name: "model_max_budget",
+          label: "Per-Model Budgets",
+          type: "model-max-budget" as const,
+          availableModels: ["gpt-4o"],
+          premiumUser: true,
+        },
+      ],
+    };
+    const memberWithNegativeCap = {
+      user_id: "u1",
+      user_email: "a@b.com",
+      role: "user",
+      model_max_budget: { "gpt-4o": { budget_limit: -5 } },
+    };
+    renderEdit(modelBudgetConfig, memberWithNegativeCap);
+
+    save();
+
+    expect(await screen.findByText("Enter a number that is 0 or more.")).toBeInTheDocument();
+    expect(onSubmit).not.toHaveBeenCalled();
   });
 });
 

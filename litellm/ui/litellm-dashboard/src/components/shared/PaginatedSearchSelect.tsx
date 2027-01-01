@@ -1,7 +1,7 @@
 "use client";
 
 import { Loader2 } from "lucide-react";
-import { useMemo, useRef, useState, type SyntheticEvent } from "react";
+import { useMemo, useRef, useState, type Ref, type SyntheticEvent } from "react";
 
 import i18n from "@/i18n/i18n";
 
@@ -34,6 +34,8 @@ interface PaginatedSearchSelectProps {
   disabled?: boolean;
   className?: string;
   inputId?: string;
+  inputRef?: Ref<HTMLInputElement>;
+  onBlur?: () => void;
   "aria-required"?: true | undefined;
   "aria-invalid"?: true | undefined;
   "aria-describedby"?: string;
@@ -74,6 +76,8 @@ export function PaginatedSearchSelect({
   disabled = false,
   className,
   inputId,
+  inputRef,
+  onBlur,
   "aria-required": ariaRequired,
   "aria-invalid": ariaInvalid,
   "aria-describedby": ariaDescribedBy,
@@ -133,11 +137,13 @@ export function PaginatedSearchSelect({
       disabled={disabled}
     >
       <ComboboxInput
+        ref={inputRef}
         id={inputId}
         aria-required={ariaRequired}
         aria-invalid={ariaInvalid}
         aria-describedby={ariaDescribedBy}
         onFocus={(event) => event.currentTarget.select()}
+        onBlur={onBlur}
         onKeyDown={snapshotWholeSelection}
         onPaste={snapshotWholeSelection}
         placeholder={placeholder}
