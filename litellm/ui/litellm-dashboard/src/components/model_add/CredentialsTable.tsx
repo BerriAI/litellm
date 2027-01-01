@@ -7,7 +7,7 @@ import React, { useMemo, useState } from "react";
 import { useTranslation } from "react-i18next";
 
 import { CredentialItem } from "@/components/networking";
-import { getProviderLogoAndName } from "@/components/provider_info_helpers";
+import { getCredentialProviderInfo } from "@/components/provider_info_helpers";
 import { DataTable, DataTableToolbar } from "@/components/shared/DataTable";
 import { MultiSelect } from "@/components/shared/MultiSelect";
 
@@ -24,7 +24,7 @@ interface CredentialsTableProps {
 
 const DEFAULT_SORTING: SortingState = [{ id: "credential_name", desc: false }];
 
-const providerLabel: ProviderLabel = (provider) => getProviderLogoAndName(provider).displayName || provider;
+const providerLabel: ProviderLabel = (provider) => getCredentialProviderInfo(provider).displayName || provider;
 
 function EmptyState({ hasFilters }: { hasFilters: boolean }) {
   const { t } = useTranslation();

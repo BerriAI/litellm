@@ -87,6 +87,18 @@ vi.mock("@/app/(dashboard)/hooks/providers/useProviderFields", () => ({
         default_model_placeholder: "streamlake/<model-or-endpoint>",
         credential_fields: [{ key: "api_key", label: "API Key", field_type: "password", required: false }],
       },
+      {
+        provider: "WANDB",
+        provider_display_name: "CoreWeave (wandb)",
+        litellm_provider: "wandb",
+        credential_fields: [],
+      },
+      {
+        provider: "COREWEAVE",
+        provider_display_name: "CoreWeave",
+        litellm_provider: "coreweave",
+        credential_fields: [],
+      },
     ],
     isLoading: false,
     error: null,
@@ -647,6 +659,8 @@ describe("AddModelPanel decision models", () => {
 
 describe("AddModelPanel prefill from the URL", () => {
   const COST_MAP = {
+    "wandb/test": { litellm_provider: "wandb", mode: "chat" },
+    "coreweave/test": { litellm_provider: "coreweave", mode: "chat" },
     "typesafe/jev-latest": { litellm_provider: "typesafe", mode: "decisions" },
     "gpt-4o-2024-08-06": { litellm_provider: "openai", mode: "chat" },
   };
@@ -673,6 +687,24 @@ describe("AddModelPanel prefill from the URL", () => {
       litellm_params: { api_key: undefined, custom_llm_provider: "typesafe", model: "typesafe/jev-latest" },
       model_info: { ...baseModelInfo },
     });
+  });
+
+  it("uses the native CoreWeave route after adding a prefilled wandb model", async () => {
+    const { user, submit } = await setup("?provider=wandb&litellm_model=wandb%2Ftest");
+    const provider = screen.getByRole("combobox", { name: /provider/i });
+    await waitFor(() => expect(provider).toHaveValue("CoreWeave"));
+    await submit();
+    expect(lastCreatedModel().litellm_params.custom_llm_provider).toBe("wandb");
+
+    await waitFor(() => expect(provider).toHaveValue(""));
+    await user.click(provider);
+    await user.click(await screen.findByRole("option", { name: /CoreWeave/ }));
+    await user.click(await screen.findByPlaceholderText("Select models"));
+    await user.click(await screen.findByRole("option", { name: /\/test$/ }));
+    await user.keyboard("{Escape}");
+    await user.click(screen.getByTestId("add-model-btn"));
+    await waitFor(() => expect(modelCreateCall).toHaveBeenCalledTimes(2));
+    expect(lastCreatedModel().litellm_params.custom_llm_provider).toBe("coreweave");
   });
 
   it("drops the prefill params from the URL once the prefilled model is added", async () => {

@@ -17,6 +17,7 @@ export interface SearchSelectOption {
   value: string;
   /** Optional muted second line (e.g. an id); also matched when searching. */
   sublabel?: string;
+  keywords?: readonly string[];
   /** Optional leading glyph (e.g. a provider logo); not matched when searching. */
   icon?: React.ReactNode;
 }
@@ -47,7 +48,11 @@ interface SearchSelectProps {
 const matchesQuery = (option: SearchSelectOption, query: string): boolean => {
   const q = query.trim().toLowerCase();
   if (!q) return true;
-  return option.label.toLowerCase().includes(q) || (option.sublabel?.toLowerCase().includes(q) ?? false);
+  return (
+    option.label.toLowerCase().includes(q) ||
+    (option.sublabel?.toLowerCase().includes(q) ?? false) ||
+    (option.keywords?.some((keyword) => keyword.toLowerCase().includes(q)) ?? false)
+  );
 };
 
 const SelectedOptionIcon = ({ option }: { option: SearchSelectOption | null }) => {
