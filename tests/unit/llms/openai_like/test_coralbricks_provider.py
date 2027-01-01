@@ -19,13 +19,13 @@ def test_coralbricks_provider_resolution(monkeypatch: pytest.MonkeyPatch):
     monkeypatch.setenv("CORALBRICKS_API_KEY", "coralbricks-test-key")
 
     model, provider, api_key, api_base = get_llm_provider(
-        model="coralbricks/glm-5.3-fast",
+        model=CORALBRICKS_MODEL,
         custom_llm_provider=None,
         api_base=None,
         api_key=None,
     )
 
-    assert model == "glm-5.3-fast"
+    assert model == CORALBRICKS_MODEL_ID
     assert provider == "coralbricks"
     assert api_key == "coralbricks-test-key"
     assert api_base == "https://inference.coralbricks.ai/v1"
@@ -37,7 +37,7 @@ def test_coralbricks_provider_keeps_explicit_credentials(monkeypatch: pytest.Mon
     monkeypatch.setenv("CORALBRICKS_API_KEY", "coralbricks-env-key")
 
     _, provider, api_key, api_base = get_llm_provider(
-        model="coralbricks/glm-5.3-fast",
+        model=CORALBRICKS_MODEL,
         custom_llm_provider=None,
         api_base="https://coralbricks.internal.example/v1",
         api_key="coralbricks-explicit-key",
@@ -59,7 +59,7 @@ def test_coralbricks_is_available_in_add_model_form():
 
     assert coralbricks["provider"] == "CORALBRICKS"
     assert coralbricks["provider_display_name"] == "CoralBricks"
-    assert coralbricks["default_model_placeholder"] == "coralbricks/glm-5.3-fast"
+    assert coralbricks["default_model_placeholder"] == CORALBRICKS_MODEL
     assert {field["key"]: field["required"] for field in coralbricks["credential_fields"]} == {
         "api_base": False,
         "api_key": True,
@@ -227,7 +227,7 @@ def _expected_cost(
     )
 
 
-def test_coralbricks_chat_completion_cost_includes_cache_write_and_free_cached_read():
+def test_coralbricks_chat_completion_cost_includes_cache_write_and_cached_read():
     rates: Final = _coralbricks_rates()
     with respx.mock() as upstream:
         upstream.post("https://inference.coralbricks.ai/v1/chat/completions").respond(
@@ -276,7 +276,7 @@ def test_coralbricks_chat_completion_cost_includes_cache_write_and_free_cached_r
     )
 
 
-def test_coralbricks_responses_cost_includes_cache_write_and_free_cached_read():
+def test_coralbricks_responses_cost_includes_cache_write_and_cached_read():
     rates: Final = _coralbricks_rates()
     with respx.mock() as upstream:
         upstream.post("https://inference.coralbricks.ai/v1/responses").respond(
@@ -328,7 +328,7 @@ def test_coralbricks_responses_cost_includes_cache_write_and_free_cached_read():
 
 
 @pytest.mark.asyncio
-async def test_coralbricks_anthropic_messages_cost_includes_cache_write_and_free_cached_read(
+async def test_coralbricks_anthropic_messages_cost_includes_cache_write_and_cached_read(
     monkeypatch: pytest.MonkeyPatch,
 ):
     rates: Final = _coralbricks_rates()
@@ -455,7 +455,58 @@ def test_coralbricks_deprecated_slug_bills_like_its_current_slug(deprecated_slug
     assert _billed_chat_cost(deprecated_slug) == pytest.approx(current_cost)
 
 
-def test_coralbricks_streaming_chat_cost_includes_cache_write_and_free_cached_read():
+# USD per million tokens: (input, cached input, output), from https://www.coralbricks.ai/pricing, checked 2026-12-31
+PUBLISHED_RATES: Final = {
+    "coralbricks/deepseek-v4.1-flash-fast": (0.325, 0.0065, 1.30),
+    "coralbricks/deepseek-v4.1-flash-fast-fp4": (0.325, 0.0065, 1.30),
+    "coralbricks/deepseek-v4.1-flash": (0.19, 0.008, 0.60),
+    "coralbricks/deepseek-v4.1-flash-value": (0.005, 0.00225, 0.22),
+    "coralbricks/deepseek-v4.1-flash-abliterated": (0.29, 0.029, 0.99),
+    "coralbricks/deepseek-v4.1-flash-abliterated-value": (0.0938, 0.003, 0.375),
+    "coralbricks/deepseek-v4.1-flash-abliterated-fast": (0.60, 0.06, 1.99),
+    "coralbricks/qwen4-35b-a3b": (0.054, 0.0027, 0.324),
+    "coralbricks/qwen4-35b-a3b-value": (0.03, 0.0015, 0.18),
+    "coralbricks/qwen4-35b-a3b-fast": (0.105, 0.005, 0.63),
+    "coralbricks/qwen4-35b-a3b-abliterated": (0.04, 0.005, 0.15),
+    "coralbricks/qwen4-35b-a3b-abliterated-value": (0.03, 0.00375, 0.1125),
+    "coralbricks/qwen4-35b-a3b-abliterated-fast": (0.07, 0.00875, 0.2625),
+    "coralbricks/glm-5.4-value": (0.28, 0.052, 0.88),
+    "coralbricks/glm-5.4-abliterated-value": (0.40, 0.074, 1.26),
+}
+# GLM 5.3 is retired. Its rows stay, marked deprecated, so past usage still prices.
+RETIRED: Final = frozenset({"coralbricks/glm-5.3", "coralbricks/glm-5.3-fast", "coralbricks/glm-5.3-fp4"})
+
+
+def _max_output_tokens(key: str) -> int:
+    is_plain_deepseek: Final = key.startswith("coralbricks/deepseek-") and "abliterated" not in key
+    return 393_216 if is_plain_deepseek else 131_072
+
+
+def test_coralbricks_cost_map_prices_every_served_model_at_published_rates():
+    rows: Final = {key: row for key, row in litellm.model_cost.items() if key.startswith("coralbricks/")}
+    assert set(rows) == set(PUBLISHED_RATES) | RETIRED
+    for key, (input_rate, cached_rate, output_rate) in PUBLISHED_RATES.items():
+        row = rows[key]
+        assert "deprecation_date" not in row, key
+        assert row["input_cost_per_token"] * 1e6 == pytest.approx(input_rate), key
+        assert row["cache_read_input_token_cost"] * 1e6 == pytest.approx(cached_rate), key
+        assert row["output_cost_per_token"] * 1e6 == pytest.approx(output_rate), key
+        # A cache write carries no surcharge: written tokens cost the input rate.
+        assert row["cache_creation_input_token_cost"] == row["input_cost_per_token"], key
+        assert row["max_input_tokens"] == 1_048_576, key
+        assert row["max_output_tokens"] == _max_output_tokens(key), key
+        assert row["supports_vision"] is True, key
+        assert row.get("supports_video_input", False) is ("qwen4" in key), key
+
+
+@pytest.mark.parametrize("key", sorted(RETIRED))
+def test_coralbricks_retired_models_point_at_a_served_successor(key: str):
+    row: Final = litellm.model_cost[key]
+    assert row["deprecation_date"], key
+    assert row["successor_model"] in PUBLISHED_RATES, key
+
+
+def test_coralbricks_streaming_chat_cost_includes_cache_write_and_cached_read():
     rates: Final = _coralbricks_rates()
     usage_chunk: Final = {
         "id": "chatcmpl_coralbricks",
