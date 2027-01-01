@@ -200,12 +200,12 @@ helm.sh/chart: {{ printf "%s-%s" .Chart.Name .Chart.Version | replace "+" "_" }}
 - name: LITELLM_BILLING_METRICS_CLIENT_ID
   valueFrom:
     secretKeyRef:
-      name: {{ required "billingMetrics.secretName is required when billingMetrics.enabled is true" .Values.billingMetrics.secretName }}
+      name: {{ required "billingMetrics.secretName is required when billingMetrics.enabled is true" .Values.billingMetrics.secretName | toYaml }}
       key: client-id
 - name: LITELLM_BILLING_METRICS_CLIENT_SECRET
   valueFrom:
     secretKeyRef:
-      name: {{ required "billingMetrics.secretName is required when billingMetrics.enabled is true" .Values.billingMetrics.secretName }}
+      name: {{ required "billingMetrics.secretName is required when billingMetrics.enabled is true" .Values.billingMetrics.secretName | toYaml }}
       key: client-secret
 {{- with .Values.billingMetrics.exportIntervalMs }}
 - name: LITELLM_BILLING_METRICS_EXPORT_INTERVAL_MS
@@ -347,8 +347,8 @@ litellm/runtime/migrations/run.py never reads the key, so the Job must not refer
 - name: {{ . }}
   valueFrom:
     secretKeyRef:
-      name: {{ include "litellm.masterKey.secretName" $ }}
-      key: {{ $.Values.masterKey.secretKey | default "master-key" }}
+      name: {{ include "litellm.masterKey.secretName" $ | toYaml }}
+      key: {{ $.Values.masterKey.secretKey | default "master-key" | toYaml }}
 {{- end }}
 {{- end -}}
 
@@ -435,13 +435,13 @@ IAM_TOKEN_DB_AUTH / AZURE_POSTGRESQL_AUTH toggle that only the writer sets.
 - name: DATABASE_USER
   valueFrom:
     secretKeyRef:
-      name: {{ required "database.writer.passwordSecret.name is required" .passwordSecret.name }}
-      key: {{ .passwordSecret.usernameKey | default "username" }}
+      name: {{ required "database.writer.passwordSecret.name is required" .passwordSecret.name | toYaml }}
+      key: {{ .passwordSecret.usernameKey | default "username" | toYaml }}
 - name: DATABASE_USERNAME
   valueFrom:
     secretKeyRef:
-      name: {{ .passwordSecret.name }}
-      key: {{ .passwordSecret.usernameKey | default "username" }}
+      name: {{ toYaml .passwordSecret.name }}
+      key: {{ .passwordSecret.usernameKey | default "username" | toYaml }}
 - name: DATABASE_NAME
   value: {{ required "database.writer.dbname is required" .dbname | quote }}
 {{- if .schema }}
@@ -469,8 +469,8 @@ IAM_TOKEN_DB_AUTH / AZURE_POSTGRESQL_AUTH toggle that only the writer sets.
 - name: DATABASE_PASSWORD
   valueFrom:
     secretKeyRef:
-      name: {{ .passwordSecret.name }}
-      key: {{ .passwordSecret.passwordKey | default "password" }}
+      name: {{ toYaml .passwordSecret.name }}
+      key: {{ .passwordSecret.passwordKey | default "password" | toYaml }}
 {{- end }}
 {{- end }}
 {{- end }}
@@ -524,8 +524,8 @@ IAM_TOKEN_DB_AUTH / AZURE_POSTGRESQL_AUTH toggle that only the writer sets.
 - name: DATABASE_USER_READ_REPLICA
   valueFrom:
     secretKeyRef:
-      name: {{ .passwordSecret.name }}
-      key: {{ .passwordSecret.usernameKey | default "username" }}
+      name: {{ toYaml .passwordSecret.name }}
+      key: {{ .passwordSecret.usernameKey | default "username" | toYaml }}
 {{- end }}
 {{- else }}
 {{- if not .passwordSecret.name }}
@@ -534,13 +534,13 @@ IAM_TOKEN_DB_AUTH / AZURE_POSTGRESQL_AUTH toggle that only the writer sets.
 - name: DATABASE_USER_READ_REPLICA
   valueFrom:
     secretKeyRef:
-      name: {{ .passwordSecret.name }}
-      key: {{ .passwordSecret.usernameKey | default "username" }}
+      name: {{ toYaml .passwordSecret.name }}
+      key: {{ .passwordSecret.usernameKey | default "username" | toYaml }}
 - name: DATABASE_PASSWORD_READ_REPLICA
   valueFrom:
     secretKeyRef:
-      name: {{ .passwordSecret.name }}
-      key: {{ .passwordSecret.passwordKey | default "password" }}
+      name: {{ toYaml .passwordSecret.name }}
+      key: {{ .passwordSecret.passwordKey | default "password" | toYaml }}
 {{- end }}
 {{- end }}
 {{- end }}
@@ -595,8 +595,8 @@ harmless no-op for the Job and authoritative for the app pods.
 - name: REDIS_PASSWORD
   valueFrom:
     secretKeyRef:
-      name: {{ $root.Values.redis.passwordSecret.name }}
-      key: {{ $root.Values.redis.passwordSecret.passwordKey | default "password" }}
+      name: {{ toYaml $root.Values.redis.passwordSecret.name }}
+      key: {{ $root.Values.redis.passwordSecret.passwordKey | default "password" | toYaml }}
 {{- end }}
 {{- if $root.Values.redis.cluster }}
 {{/* The proxy falls back to REDIS_CLUSTER_NODES (JSON) to build a cluster-mode
@@ -790,11 +790,11 @@ when both lists are empty so the container spec stays clean.
 envFrom:
 {{- range $component.envConfigMaps }}
   - configMapRef:
-      name: {{ . }}
+      name: {{ toYaml . }}
 {{- end }}
 {{- range $component.envSecrets }}
   - secretRef:
-      name: {{ . }}
+      name: {{ toYaml . }}
 {{- end }}
 {{- end }}
 {{- end -}}
@@ -889,7 +889,7 @@ shutdown drain window.
 - name: ADMIN_AGENT_SERVICE_TOKEN
   valueFrom:
     secretKeyRef:
-      name: {{ required "liteadmin.existingSecret is required" .existingSecret }}
+      name: {{ required "liteadmin.existingSecret is required" .existingSecret | toYaml }}
       key: ADMIN_AGENT_SERVICE_TOKEN
 {{- $envMap := $.component.extraEnvMap | default dict }}
 {{- $hasProxyBaseUrl := ne (index $envMap "PROXY_BASE_URL") nil }}

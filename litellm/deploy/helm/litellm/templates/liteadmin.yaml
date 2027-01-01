@@ -42,7 +42,7 @@ spec:
               drop: [ALL]
           envFrom:
             - secretRef:
-                name: {{ $secret }}
+                name: {{ toYaml $secret }}
           env:
             - name: CONNECTION_AUTH_MODE
               value: native

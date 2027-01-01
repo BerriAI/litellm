@@ -55,7 +55,7 @@ spec:
         {{- include "litellm.podLabels" (dict "podLabels" . "componentName" "gateway") | nindent 8 }}
         {{- end }}
     spec:
-      serviceAccountName: {{ include "litellm.gateway.serviceAccountName" . }}
+      serviceAccountName: {{ include "litellm.gateway.serviceAccountName" . | toYaml }}
       automountServiceAccountToken: {{ .Values.serviceAccounts.gateway.automount }}
       {{- with .Values.gateway.podSecurityContext }}
       securityContext:

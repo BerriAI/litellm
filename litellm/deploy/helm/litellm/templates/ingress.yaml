@@ -230,7 +230,7 @@ spec:
             pathType: Prefix
             backend:
               service:
-                name: {{ .Values.lens.service.name }}
+                name: {{ toYaml .Values.lens.service.name }}
                 port:
                   number: {{ .Values.lens.service.port }}
           {{- end }}
@@ -342,7 +342,7 @@ spec:
             pathType: Prefix
             backend:
               service:
-                name: {{ .Values.lens.service.name }}
+                name: {{ toYaml .Values.lens.service.name }}
                 port:
                   number: {{ .Values.lens.service.port }}
           {{- end }}
