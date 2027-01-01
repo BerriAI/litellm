@@ -4918,7 +4918,11 @@ def test_a_config_token_limit_fills_in_when_the_calls_own_limit_is_dropped(
     litellm.OpenAIConfig(**config_limit)
 
     litellm.completion(
-        model=model, messages=[{"role": "user", "content": "hello"}], api_key="fake-key", api_base=api_base, **call_params
+        model=model,
+        messages=[{"role": "user", "content": "hello"}],
+        api_key="fake-key",
+        api_base=api_base,
+        **call_params,
     )
 
     assert _sent_token_limits(route) == sent
@@ -4942,6 +4946,44 @@ def test_a_config_token_limit_a_provider_does_not_list_is_still_sent_under_drop_
     )
 
     assert _REQUEST_BODY.validate_json(nscale_route.calls.last.request.content)["max_completion_tokens"] == 40
+
+
+@pytest.mark.usefixtures("provider_config_defaults")
+@pytest.mark.parametrize(
+    "model, config_limit, sent_limit",
+    [
+        ("custom_openai/gpt-5-mini", {"max_completion_tokens": 400}, {"max_completion_tokens": 400}),
+        ("custom_openai/gpt-6", {"max_completion_tokens": 400}, {"max_completion_tokens": 400}),
+        ("custom_openai/gpt-5-mini", {"max_tokens": 400}, {"max_tokens": 400}),
+        ("custom_openai/gpt-4o-mini", {"max_completion_tokens": 400}, {"max_tokens": 400}),
+        ("custom_openai/llama-3.1-8b", {"max_completion_tokens": 400}, {"max_tokens": 400}),
+        ("github/gpt-5-mini", {"max_completion_tokens": 400}, {"max_tokens": 400}),
+        ("aihubmix/gpt-5-mini", {"max_completion_tokens": 400}, {"max_tokens": 400}),
+        ("aiml/openai/gpt-6-luna", {"max_completion_tokens": 400}, {"max_tokens": 400}),
+        ("poe/gpt-5-mini", {"max_completion_tokens": 400}, {"max_tokens": 400}),
+    ],
+)
+def test_a_config_completion_limit_keeps_its_name_for_models_whose_openai_api_refuses_max_tokens(
+    model: str,
+    config_limit: Mapping[str, int],
+    sent_limit: Mapping[str, int],
+    respx_mock: respx.MockRouter,
+    monkeypatch: pytest.MonkeyPatch,
+):
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    route: Final = respx_mock.post("https://compatible.example.com/v1/chat/completions").respond(
+        json=_OPENAI_CHAT_ANSWER
+    )
+    litellm.OpenAIConfig(**config_limit)
+
+    litellm.completion(
+        model=model,
+        messages=[{"role": "user", "content": "hello"}],
+        api_key="fake-key",
+        api_base="https://compatible.example.com/v1",
+    )
+
+    assert _sent_token_limits(route) == sent_limit
 
 
 @pytest.mark.usefixtures("provider_config_defaults")
@@ -16709,7 +16751,9 @@ def test_pdf_to_ollama_is_rejected_without_drop_params() -> None:
 
 def _model_without_pdf_input() -> str:
     return next(
-        name for name, entry in litellm.model_cost.items() if "/" not in name and entry.get("supports_pdf_input") is False
+        name
+        for name, entry in litellm.model_cost.items()
+        if "/" not in name and entry.get("supports_pdf_input") is False
     )
 
 
@@ -19244,7 +19288,14 @@ def test_moderation_timeout_only_applies_to_its_own_request(
         (None, 0.5, {"timeout": 9.0}, 9.0),
         (9.0, None, {"timeout": 0.5}, 0.5),
     ),
-    ids=("router", "deployment", "deployment-wins", "request-wins-shorter", "request-wins-longer", "request-over-router"),
+    ids=(
+        "router",
+        "deployment",
+        "deployment-wins",
+        "request-wins-shorter",
+        "request-wins-longer",
+        "request-over-router",
+    ),
 )
 def test_router_moderation_request_is_sent_with_the_configured_timeout(
     only_the_openai_key_is_set: str,

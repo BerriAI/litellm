@@ -204,6 +204,8 @@ class StreamAttempt:
     caller_key_origin: str | None = None
     # The sync call's total_timeout, which still decides whether a fallback starts after the call has returned.
     total_deadline: TotalDeadline | None = None
+    # Made for an attempt on a ``litellm_agent/`` deployment, whose own stream recovers in its place.
+    behind_an_agent: bool = False
     outcome_reported: bool = False
     # A text-completion stream's provider error before its first chunk counts nothing, as it does when
     # the client reads that chunk, so only the router's own first-output expiry is held against it.
@@ -1771,6 +1773,8 @@ def wrap_chat_stream(  # noqa: C901  # one function per Python wrapper it ports
             with anyio.CancelScope(shield=True):
                 await close_model_response()
                 slot.close()
+            if attempt.behind_an_agent:
+                raise e
             committed: Final = bool(
                 not e.is_pre_first_chunk
                 and (e.generated_content or _stream_chunks_have_generated_content(model_response.chunks))
@@ -1870,6 +1874,8 @@ def wrap_chat_stream_sync(
                 if _is_context_window(stream_error)
                 else cast("MidStreamFallbackError", stream_error)  # cast-ok: not a context window error
             )
+            if attempt.behind_an_agent:
+                raise e
             if attempt.request.get("disable_fallbacks") is True or (
                 not e.is_pre_first_chunk
                 and (e.generated_content or _stream_chunks_have_generated_content(model_response.chunks))
