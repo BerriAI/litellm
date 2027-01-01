@@ -98,6 +98,16 @@ SMALL: Final[tuple[AgentCases, ...]] = (
 
 MID: Final[tuple[AgentCases, ...]] = (
     (
+        azure_ai.CLAUDE_SONNET_5_6_AGENT_TEST_CASE,
+        azure_ai.CLAUDE_SONNET_5_6_AGENT_FOLLOWUP_TEST_CASE,
+        azure_ai.CLAUDE_SONNET_5_6_AGENT_STREAMING_TEST_CASE,
+    ),
+    (
+        azure_ai.CLAUDE_OPUS_5_6_AGENT_TEST_CASE,
+        azure_ai.CLAUDE_OPUS_5_6_AGENT_FOLLOWUP_TEST_CASE,
+        azure_ai.CLAUDE_OPUS_5_6_AGENT_STREAMING_TEST_CASE,
+    ),
+    (
         anthropic.CLAUDE_OPUS_5_5_AGENT_TEST_CASE,
         anthropic.CLAUDE_OPUS_5_5_AGENT_FOLLOWUP_TEST_CASE,
         anthropic.CLAUDE_OPUS_5_5_AGENT_STREAMING_TEST_CASE,
@@ -255,6 +265,11 @@ HIGH: Final[tuple[AgentCases, ...]] = (
         bedrock_converse.GPT_6_ASTRA_TEST_CASE,
         bedrock_converse.GPT_6_ASTRA_AGENT_FOLLOWUP_TEST_CASE,
         bedrock_converse.GPT_6_ASTRA_AGENT_STREAMING_TEST_CASE,
+    ),
+    (
+        vertex_ai.CLAUDE_FABLE_5_2_AGENT_TEST_CASE,
+        vertex_ai.CLAUDE_FABLE_5_2_AGENT_FOLLOWUP_TEST_CASE,
+        vertex_ai.CLAUDE_FABLE_5_2_AGENT_STREAMING_TEST_CASE,
     ),
     (
         vertex_ai.CLAUDE_FABLE_5_1_AGENT_TEST_CASE,

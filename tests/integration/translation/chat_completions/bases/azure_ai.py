@@ -857,3 +857,397 @@ CLAUDE_FABLE_5_1_TEST_CASE: Final = TranslationTestCase(
         },
     },
 )
+
+CLAUDE_SONNET_5_6_THINKING_SIGNATURE_0: Final = (
+    "CAQS/gUKEAgkGAI4AUIIdGhpbmtpbmcSDBguZbDlB+c0IXImWhoM9HFrhd/YqjKjRtVlIjBAIL3HLLTXepmbN5k2RtEvIUjv75f2"
+    "aaNI2KkhKfzMXXevk6wqnD0mozb4jU8s/OQqmwUfABjPrjDu5f+LrZSkmGfCLS6y5d6719o6ItpGimibeWNWzgxnqgMIiCIiQRyW"
+    "AsNfAw+DdirfVzKKbqRhSqK4vLcEY/Mjd1p3wVbnFpKKxyyloTq34FFUxUx3yGumuYw66PH6tuP0AUYOc1HtOT0OZoPvVJoBuT74"
+    "Dxm6SbgGtvwBjVWgPpyVt1RF/dZ2nbzOvILke+ltLEMoW6er/USvpwRKz2ozTHe8P13uHIr/nHDwooFYKawfEyn7D1O9HhipdGT4"
+    "vLQk2x6ZxyEPywcI5Bov5q5/mWKzLeLMOkPAIPSUgY3zLmk5nsik7YQLILjbhrWoYIN2KlxPypsVZIhBEiTnWWUR4Z1U/rKJhe8n"
+    "asx1pSsNlFwNYFVteYlq0Cg5e3f+sjbZzbXWOlnTGCSO5UfDNVshMlkWaDDLJleW6RnNcpuDP+AqxCSWvA8Gj3EHG7RR1G/b5JSM"
+    "SzYF1m1t/2NqunHJLbGMnJHK1kAMoI+tO1ggIGzgpNGf6HNbrDPw7AwRTB1j6aNJNElB62aiCFDROT4coeWNUEmztesOySzgf23B"
+    "LGoIH2f2TDl+FKi5g0qJyXzDzVkd1uU1DI738YH9HcZl+hUhwppqD/9UVWxzYEpE4EnDtpXVk3D/qpagw7H49R6BlWny3JQ4C/Vx"
+    "MsHa4WC6V3uOH7SQv8dSK5RtaXzkOBVH8wQT+N63LhYqC3t0CwrIvs9T03XAUsD+n+Z7BWBeZ7QNvhcxrNbJK66ALTAo8gTofi0y"
+    "w7R4DAR+7N0l34huIVWQ9MbRvg58UgfxPujUHT9yKbMspHH3C5GRo3EEfoKU/wG9FlW4d6175RLeL3gZN55nF/CEWGB47Dz+s/h1"
+    "tl7E6LE+BYXbf5aY6M57+x9uhUyrGAE="
+)
+
+CLAUDE_SONNET_5_6_TEST_CASE: Final = TranslationTestCase(
+    scenario="basic",
+    litellm_endpoint="/v1/chat/completions",
+    litellm_request={**CHAT_COMPLETIONS_REQUEST, "model": "azure_ai/claude-sonnet-5-6"},
+    expected_provider_endpoint="/anthropic/v1/messages",
+    expected_provider_headers={
+        "anthropic-version": "2023-06-01",
+        "content-type": "application/json",
+        "x-api-key": "synthetic-azure-ai-key",
+        "api-key": "synthetic-azure-ai-key",
+    },
+    expected_provider_request={**ANTHROPIC_MESSAGES_REQUEST, "model": "claude-sonnet-5-6"},
+    mock_provider_response={
+        **ANTHROPIC_MESSAGES_RESPONSE,
+        **{
+            "model": "claude-sonnet-5-6",
+            "id": "msg_011CiJr5oLDf8aBVrV9zWTvM",
+            "content": [
+                {
+                    "type": "thinking",
+                    "thinking": "I'm going to read shop/validation.py, lines 1 to 60, first. Then I'll "
+                    "decide whether the test file needs a look too, since the user asked for "
+                    "the validation file specifically.\n"
+                    "\n",
+                    "signature": CLAUDE_SONNET_5_6_THINKING_SIGNATURE_0,
+                },
+                {
+                    "type": "text",
+                    "text": "I'll read `shop/validation.py` to see how `validate_quantity` handles zero, "
+                    "negative and non-integer values.",
+                },
+                {
+                    "type": "tool_use",
+                    "id": "toolu_01212UibjegXL9UwWMZWrg63",
+                    "name": "read_file",
+                    "input": {"path": "shop/validation.py", "start_line": 1, "end_line": 60},
+                    "caller": {"type": "direct"},
+                },
+            ],
+            "stop_reason": "tool_use",
+            "usage": {
+                "input_tokens": 4,
+                "cache_creation_input_tokens": 0,
+                "cache_read_input_tokens": 875,
+                "cache_creation": {"ephemeral_5m_input_tokens": 0, "ephemeral_1h_input_tokens": 0},
+                "output_tokens": 184,
+                "output_tokens_details": {"thinking_tokens": 46},
+                "service_tier": "standard",
+                "inference_geo": "global",
+                "speed": "standard",
+            },
+        },
+    },
+    expected_litellm_response={
+        **CHAT_COMPLETIONS_RESPONSE,
+        **{
+            "model": "azure_ai/claude-sonnet-5-6",
+            "choices": [
+                {
+                    "finish_reason": "tool_calls",
+                    "index": 0,
+                    "message": {
+                        "content": "I'll read `shop/validation.py` to see how "
+                        "`validate_quantity` handles zero, negative and non-integer "
+                        "values.",
+                        "role": "assistant",
+                        "tool_calls": [
+                            {
+                                "index": 2,
+                                "caller": {"type": "direct"},
+                                "function": {
+                                    "arguments": '{"path": "shop/validation.py", "start_line": 1, "end_line": 60}',
+                                    "name": "read_file",
+                                },
+                                "id": "toolu_01212UibjegXL9UwWMZWrg63",
+                                "type": "function",
+                            }
+                        ],
+                        "reasoning_content": "I'm going to read shop/validation.py, lines 1 to "
+                        "60, first. Then I'll decide whether the test file "
+                        "needs a look too, since the user asked for the "
+                        "validation file specifically.\n"
+                        "\n",
+                        "thinking_blocks": [
+                            {
+                                "type": "thinking",
+                                "thinking": "I'm going to read shop/validation.py, "
+                                "lines 1 to 60, first. Then I'll decide "
+                                "whether the test file needs a look "
+                                "too, since the user asked for the "
+                                "validation file specifically.\n"
+                                "\n",
+                                "signature": CLAUDE_SONNET_5_6_THINKING_SIGNATURE_0,
+                            }
+                        ],
+                        "provider_specific_fields": {
+                            "citations": None,
+                            "thinking_blocks": [
+                                {
+                                    "type": "thinking",
+                                    "thinking": "I'm going "
+                                    "to read "
+                                    "shop/validation.py, "
+                                    "lines 1 "
+                                    "to 60, "
+                                    "first. "
+                                    "Then I'll "
+                                    "decide "
+                                    "whether "
+                                    "the test "
+                                    "file "
+                                    "needs a "
+                                    "look too, "
+                                    "since the "
+                                    "user "
+                                    "asked for "
+                                    "the "
+                                    "validation "
+                                    "file "
+                                    "specifically.\n"
+                                    "\n",
+                                    "signature": CLAUDE_SONNET_5_6_THINKING_SIGNATURE_0,
+                                }
+                            ],
+                        },
+                    },
+                }
+            ],
+            "usage": {
+                "completion_tokens": 184,
+                "prompt_tokens": 879,
+                "total_tokens": 1063,
+                "completion_tokens_details": {"reasoning_tokens": 46, "text_tokens": 138},
+                "prompt_tokens_details": {
+                    "cached_tokens": 875,
+                    "text_tokens": 4,
+                    "cache_write_tokens": 0,
+                    "cache_creation_tokens": 0,
+                    "cache_creation_token_details": {"ephemeral_5m_input_tokens": 0, "ephemeral_1h_input_tokens": 0},
+                },
+                "cache_creation_input_tokens": 0,
+                "cache_read_input_tokens": 875,
+                "inference_geo": "global",
+                "speed": "standard",
+                "service_tier": "standard",
+            },
+        },
+    },
+)
+
+CLAUDE_OPUS_5_6_THINKING_SIGNATURE_0: Final = (
+    "CAQSzgYKEAgkGAI4AUIIdGhpbmtpbmcSDM7j5rlg/dFUcoNdghoM8bGH8sjarVwHjQR8IjBXaMBzRg/J5DweECeUVyGSPJKZmgWw"
+    "tqOUiq7oBh3rhRFGG8pvrG5ImDybnkcq+igq6wVvfnFgxO/dtZ1VFhg3wE6izyNMEwIAR7tMGFVAnUE7X+qAG1PwVI9RowiX3QUm"
+    "GyiC+VfC4+rHV3bl0UKODk1B9YcF3m23/NO4vLsz5Ku6MdDzwD5ts7SQ2sIh0bb0T3eLvO6We4tTPenBx6c4vvcI7jhzF8emVCQy"
+    "6/P235JD3Sk57QLHIr4iCpDecEy3DhllVyUb24BCWyoIzx1lqIhfAHaerD8x6Xzehw2iMAMMyjX5P1SgJWK59Qd/9PIM4u0t/qct"
+    "yRIHcUvP/jYueVEcdl700IBBwy9/Tf+Pi69l4MvXaZ+CVeBXKz4/5PmetmX7XjWgYuA6T4cT3+q4EmIFvwXZf3tAgA3Up4wN8h35"
+    "gcFbQfGuaSO5hQWLD7O407sX7xh08KDwA4NMFYW8PpCQV3ab7iERXDZBYgUbOFpQqyrAsTyc+eqMQ41sD1IBt0RovKzm4XOGgmR+"
+    "2KVB1w/14vGAAMv4XY+CGOHEp3JpvJ8cr7ZTukhAjBWq+vx3ZZ6S30loF1oivf14guIsfqQghbfH1XIwqXVKlXzvLe0MCTUx5izz"
+    "+fZ2fhoVB9ze/T9NEYe8xFoCn5x8gmbShA1AYIZDPLaEtbMsB1emgHf+w7wzPuOt0f3QqA2IeOhYlk+U0YGq4GWP2ipZC8dGDguA"
+    "gyIXWdBCBkfHiZQabdK2Ned5O/njctpcANezrhb/k399nR2pje+qNY+aA6cC3Gf9dcyjJSpEJWiQRETpPfD4sZxz1Z2QMYKqacnp"
+    "NoYANnXFRgquVEEPAhLzInMmzPy8ZGWGALwIdLM55pWhs66bIVWFs9E7omrRIzqLRVHoMAfqrFhX3aWtpvwzCdH2YCRu9NvJpqcg"
+    "RpI6bn8xra3DSdIBS+DT9PqPx8jVmGCfq3UsIrYppoT88WcONikJjgXU7c0EePSF64XYTptX2eDcJOZFKzgsSU07Ul5UAamjBTtX"
+    "lKTCBuqYsZF1RLbY3Rtt7NL5Zfltvsnq08UYAQ=="
+)
+
+CLAUDE_OPUS_5_6_THINKING_SIGNATURE_1: Final = (
+    "CAQS7QkKEQgkGAI4AUIJbmFycmF0aW9uEgy+9iOc6Tuh8dqEdDcaDJjT1abtrYUnN5HZHCIwOVfiMlSPhGRMizQKjj9qYRQ2mkHK"
+    "Mob5ORpYAnIF0wC1B/RcAWFPNTbQNBPQSGoxKokJ7W138Pjnm4w5JCkeIy/9tmUtATBqFmzNMZ1EzNDVbtRqUSnvoM3dBIfl+SCD"
+    "mvdRO4aBet6GtGYBJ46Zc15/RiUjkejc1i6aldpnEttk3+Hdc+jpSVZiaCmm2QueKadhWRqqJNTbVGEE+OQPFX9IyUPXnWKqPlQS"
+    "qnJr2a1LA8IqnnHIiM4UvAmxAFImv+Ee+T4pD58nrt2hpbiVljxXE9b+H0oVS9y3sFx71zPUYLf/e9OYFbl7fYZ+yHU8tEMr9fmP"
+    "TEdEv2VFDECloR2vNL7pu1SN7iOiDUda2Q7kEwqkNR71hU9SFV0z4tCIHOczf0ATjoNAJHJ5JSPcMC4u1JiBtO/jkwY89srxIN7L"
+    "hHymL0oeBKWt2GyPZV6ltiFZPch/smoUG+PTE09Pfb1qP64Nfork9EvV50uppynP10b9ZTZhVWL2QscOFr3dHq04pyNJ1uRKps4P"
+    "YpO06oI/PwOOIe9oosakp+oV2WBxOT2V/0AeKjXisCdxqSDNbT1Y0US0BlkaZuFB+RCpgeMtvEfip0gM84CwcexkChLGX+y9fF2I"
+    "qHcYpFSGTkkcKHhLTpXDWoOKs5mffdiJyml0cMqMBWyTWVeSv1PuiQs0XAkz01gdMIhfbbzOUNCU4/UCxTMiA5ihoytGBvjTC5uL"
+    "7ch3g4jgKvYPMeTfPFbTQBEa8DwhDjMNA4aTNJrRSr7NXG2CTirfBy84PQPCcvghxTTIRdri+xnDrI2H4X9TpQND5Fr6Levl3WV8"
+    "pFQJQaUuvRWAmVPdN8WR+b+n2G5JAQ/++LhE8HRda9JkuIMhWph5rqr5TMCnYyLaI8k4ELkl2a+XY9lIPveppWqgHoHpgJKoXnOy"
+    "KVIOQ1vjp4qMIjM2v5K7LrneyuuKH5fDCS5qF/ip4/36kG7q+suemQly+eGiiZWoiahdZyHj9TKH/lqKxdQvcIfytwXbx84wrTVw"
+    "OeHpxXg3+xfD1d96G7s6cYjrcMDHfWz0afy3/yZyWmx/HwrRuQn/AzTv0hqb3DdVrCGO2dEetVesUF/nsS56cb91ViCKLMBKlus7"
+    "jLVosrzrbP2mVe4+LNAvoD7+EXTjpRooLvxnw7yoRc01U2nRZ/Fg8DITllHHa4JN53uMfnypluR3GJT/iPRXaCjjEGuyi1e0pcNJ"
+    "C+NuwZJu5S1Tvxp9hFBE2HdtUykkjTZPvQPkjcvrStPd12mj6Bv1E2wS5LZ18fiGf1I6B2rHCi2FSxMDLQSnJXOxEpDKLHmgqcuJ"
+    "MTFOIbK7LAh/gGtAXIX01N+vE4lMWKt2EljHxpx7RKpK1jOgdjWnZJ8ZC2hYwEh3kFr26iletJiAe/09ysoC7o3AL+Af3DhUJrWZ"
+    "GaaXw3zFam4A4RQcvNV4bw6IWpEX7qaKmQrUO81E7wrmNJg1b+BuP0gIh7Vfc/nvGO09TyYCUY3+ctr2B5ssdJNndrAMEFta5me5"
+    "QWlOHs8Yb9gNFm458QcIlSrCebftOQYFEWDejqqlt9jpapZL2Pgu1VUy8uYXEaNoBGD0vkdU+aIIHbxE4XIM758vGAE="
+)
+
+CLAUDE_OPUS_5_6_TEST_CASE: Final = TranslationTestCase(
+    scenario="basic",
+    litellm_endpoint="/v1/chat/completions",
+    litellm_request={**CHAT_COMPLETIONS_REQUEST, "model": "azure_ai/claude-opus-5-6"},
+    expected_provider_endpoint="/anthropic/v1/messages",
+    expected_provider_headers={
+        "anthropic-version": "2023-06-01",
+        "content-type": "application/json",
+        "x-api-key": "synthetic-azure-ai-key",
+        "api-key": "synthetic-azure-ai-key",
+    },
+    expected_provider_request={**ANTHROPIC_MESSAGES_REQUEST, "model": "claude-opus-5-6"},
+    mock_provider_response={
+        **ANTHROPIC_MESSAGES_RESPONSE,
+        **{
+            "model": "claude-opus-5-6",
+            "id": "msg_011CiJr77zfBwbmynToMKfiB",
+            "content": [
+                {
+                    "type": "thinking",
+                    "thinking": "I'll read the validation file first, then think about zero, negative, "
+                    "and non-integer quantities before picking the next file. Once that's "
+                    "settled I'll say which file comes next and make the call.\n"
+                    "\n",
+                    "signature": CLAUDE_OPUS_5_6_THINKING_SIGNATURE_0,
+                },
+                {
+                    "type": "thinking",
+                    "thinking": "I'll check how `validate_quantity` in `shop/validation.py` handles "
+                    "zero, negative, and non-integer inputs, so I know what "
+                    "`test_zero_quantity` should expect.\n"
+                    "\n",
+                    "signature": CLAUDE_OPUS_5_6_THINKING_SIGNATURE_1,
+                },
+                {
+                    "type": "tool_use",
+                    "id": "toolu_01JJo2nMxkHYyykFcXB6SZdB",
+                    "name": "read_file",
+                    "input": {"path": "shop/validation.py", "start_line": 1, "end_line": 60},
+                    "caller": {"type": "direct"},
+                },
+            ],
+            "stop_reason": "tool_use",
+            "usage": {
+                "input_tokens": 4,
+                "cache_creation_input_tokens": 875,
+                "cache_read_input_tokens": 0,
+                "cache_creation": {"ephemeral_5m_input_tokens": 875, "ephemeral_1h_input_tokens": 0},
+                "output_tokens": 367,
+                "output_tokens_details": {"thinking_tokens": 60},
+                "service_tier": "standard",
+                "inference_geo": "global",
+                "speed": "standard",
+            },
+        },
+    },
+    expected_litellm_response={
+        **CHAT_COMPLETIONS_RESPONSE,
+        **{
+            "model": "azure_ai/claude-opus-5-6",
+            "choices": [
+                {
+                    "finish_reason": "tool_calls",
+                    "index": 0,
+                    "message": {
+                        "role": "assistant",
+                        "tool_calls": [
+                            {
+                                "index": 2,
+                                "caller": {"type": "direct"},
+                                "function": {
+                                    "arguments": '{"path": "shop/validation.py", "start_line": 1, "end_line": 60}',
+                                    "name": "read_file",
+                                },
+                                "id": "toolu_01JJo2nMxkHYyykFcXB6SZdB",
+                                "type": "function",
+                            }
+                        ],
+                        "reasoning_content": "I'll read the validation file first, then think "
+                        "about zero, negative, and non-integer quantities "
+                        "before picking the next file. Once that's settled "
+                        "I'll say which file comes next and make the call.\n"
+                        "\n"
+                        "I'll check how `validate_quantity` in "
+                        "`shop/validation.py` handles zero, negative, and "
+                        "non-integer inputs, so I know what "
+                        "`test_zero_quantity` should expect.\n"
+                        "\n",
+                        "thinking_blocks": [
+                            {
+                                "type": "thinking",
+                                "thinking": "I'll read the validation file first, "
+                                "then think about zero, negative, and "
+                                "non-integer quantities before picking "
+                                "the next file. Once that's settled "
+                                "I'll say which file comes next and "
+                                "make the call.\n"
+                                "\n",
+                                "signature": CLAUDE_OPUS_5_6_THINKING_SIGNATURE_0,
+                            },
+                            {
+                                "type": "thinking",
+                                "thinking": "I'll check how `validate_quantity` in "
+                                "`shop/validation.py` handles zero, "
+                                "negative, and non-integer inputs, so I "
+                                "know what `test_zero_quantity` should "
+                                "expect.\n"
+                                "\n",
+                                "signature": CLAUDE_OPUS_5_6_THINKING_SIGNATURE_1,
+                            },
+                        ],
+                        "provider_specific_fields": {
+                            "citations": None,
+                            "thinking_blocks": [
+                                {
+                                    "type": "thinking",
+                                    "thinking": "I'll read "
+                                    "the "
+                                    "validation "
+                                    "file "
+                                    "first, "
+                                    "then "
+                                    "think "
+                                    "about "
+                                    "zero, "
+                                    "negative, "
+                                    "and "
+                                    "non-integer "
+                                    "quantities "
+                                    "before "
+                                    "picking "
+                                    "the next "
+                                    "file. "
+                                    "Once "
+                                    "that's "
+                                    "settled "
+                                    "I'll say "
+                                    "which "
+                                    "file "
+                                    "comes "
+                                    "next and "
+                                    "make the "
+                                    "call.\n"
+                                    "\n",
+                                    "signature": CLAUDE_OPUS_5_6_THINKING_SIGNATURE_0,
+                                },
+                                {
+                                    "type": "thinking",
+                                    "thinking": "I'll "
+                                    "check how "
+                                    "`validate_quantity` "
+                                    "in "
+                                    "`shop/validation.py` "
+                                    "handles "
+                                    "zero, "
+                                    "negative, "
+                                    "and "
+                                    "non-integer "
+                                    "inputs, "
+                                    "so I know "
+                                    "what "
+                                    "`test_zero_quantity` "
+                                    "should "
+                                    "expect.\n"
+                                    "\n",
+                                    "signature": CLAUDE_OPUS_5_6_THINKING_SIGNATURE_1,
+                                },
+                            ],
+                        },
+                        "content": None,
+                    },
+                }
+            ],
+            "usage": {
+                "completion_tokens": 367,
+                "prompt_tokens": 879,
+                "total_tokens": 1246,
+                "completion_tokens_details": {"reasoning_tokens": 60, "text_tokens": 307},
+                "prompt_tokens_details": {
+                    "cached_tokens": 0,
+                    "text_tokens": 4,
+                    "cache_write_tokens": 875,
+                    "cache_creation_tokens": 875,
+                    "cache_creation_token_details": {"ephemeral_5m_input_tokens": 875, "ephemeral_1h_input_tokens": 0},
+                },
+                "cache_creation_input_tokens": 875,
+                "cache_read_input_tokens": 0,
+                "inference_geo": "global",
+                "speed": "standard",
+                "service_tier": "standard",
+            },
+        },
+    },
+)

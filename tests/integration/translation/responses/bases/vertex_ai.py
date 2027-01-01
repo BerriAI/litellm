@@ -1858,3 +1858,184 @@ GEMINI_4_ARGON_TEST_CASE: Final = TranslationTestCase(
         "provider_specific_fields": {"traffic_type": "ON_DEMAND"},
     },
 )
+
+CLAUDE_FABLE_5_2_THINKING_SIGNATURE_0: Final = (
+    "CAQSjAYKEggkEAIYAjgBQgh0aGlua2luZxIM5f/QKmCmBPH4zNN+GgwvjwoT+aKn3ZVgo5oiMEDtdfvn3ffN2ydYSfrrU1Tconjx"
+    "bunZ1Ge7My4A8l5CQc1ro4GFGCybWYnS0zB6niqnBdILAe7vuBhVqo2Tb/cIcNt13zClta1eZuAHi9MkvYKV6ot9z8qrzWYDWzE7"
+    "JukwPm6KgtJ9J7z7YSMU2kA29noZ3d/gGKAeoSRBTgp0hLYqmVEfyY2NN4hpL8d3zrNC5W1g2bl8+8WZtG9wGDhu+e1l4SiC8wSi"
+    "kGCAKFMuGGT1RkLvh8KFwjy0TrQbtemX6zZG5Mj1or1g35NYX8vwnOsZbl+d+aD0guKw4cZPhdcYTsXa1kzoBMCUSY664o6+gtst"
+    "QVRVCWEcLRbXr1tRxjjyD7TrGqHD7FQt3m6BWIbNjpI6MhwwrE8Q5GU083o7RCqrkt9ubiBtu7LIayEMaLYNqwPCp40HChptOHKl"
+    "6ecpBffny+Bii5EK880U6uKysEskyh2JpLIcZdgu1UW0DVslOnHIc0FQ8cUqKPudNUuhzZcOjz1UdfAaPQGdn4YQ+nyCIyNN+1M3"
+    "BJUEbIY8VngrdqCPCzx/k+gNMU3jsPKiczSi+YbpZCR1yMuKebUspwQJ+7JARXqH3W3rgnsU7SARgKzC4cGI9atbKrKH3/75DwJ3"
+    "LIX8Cb8XMW76KOj3Q2/tamsz1o3kB62GDsCLUiK9ZqnhNV0VZizxRdUgvR2Y8hFuCqry2BYiVM0iDhFort+d3F5XPLuqsCRoBC+3"
+    "e1pnPXqioeU6Kkhs9AlBNxc2K5Ttb+MCCTtik5QgKCS5suQWlhVr7uBXGiTzGf+OmXHz3htjhCzrjYOmqa2dD/i5EOpaNwzR4j44"
+    "uagZky08VCNF533rG96oQTyorYAz/7W0hI9QDLWCTLZEzpr8qmzTb3MDQUI/SkdyeaLeQuTLiv9AJZqpN/qU7K0zdDDrr4ih6pI2"
+    "SN5pzZDdLxURS21W3DuY+ZGAbCpCm0P1aeUmRqIupxYFNjoYAQ=="
+)
+
+CLAUDE_FABLE_5_2_THINKING_SIGNATURE_1: Final = (
+    "CAQSqAYKEwgkEAIYAjgBQgluYXJyYXRpb24SDOwiDrWgBiKNGxzyQhoMT22cX28cSXzpYSDyIjDkWtl5upW9e34rzEFc91POXsId"
+    "I8sYLLccGVdHpGtTpa6isFu3AwR0pRCqQlNW+PkqwgXuz4BqBA7HuigngBE8I0KdHMwwHI5eeRRC1NoOOX6/4Y9O438Dks7cnh63"
+    "E9tGphf/xQQVTLVWGFWvEjZroxFTTcuj26/mmWRNz6HY4KkLteb7EH6ijLk6ymndsMwYra//BE6szNeagcRE86l9LApdRHZ2qDAa"
+    "qXzI4cpaPUWSzqw96qkPzJcTgePPLSpxrWTPfCwnoChbQucL9uxgDsBsmVKuu47YYVEiW5ZAdKOlqriMec3pzcANP3fghwVkvoOD"
+    "t/h0xptuI6ILh86D/RUm3cgwtS8fna9TW7op0G9DECn13U9uyWfuuHc1qRmsGSsfsarZ4AQ3fiUC2zNL9+6g3KeRAWd8m+52BYu3"
+    "fgfqoUkVHklOsF9YyQRj7z/PCU4JX9T/Z1ludAbnE4jb0AlQ2LtLTTcnWPOrEG1zIhavcU6/PJCWnqty+ifAsuBCioUwkpATY/ys"
+    "mT/dt/H/ZX7dhWRVnxWamk0KEzV5SkIIkDOigTaUscXFNhYgI9qNeGaLRrej1jOj4s5NL0D0O6LWOrNU1dq3Y8CcVUUFXfgP1jgM"
+    "nalx+YdVJ960Km2tutyx+8VRCQwiIwPmDyIVf2A+LFKqZw2At2ZrccmbqvIhw8ulaFZxTyX7SnnDmVhbv/8nGVsKL+/QwLmWZgnC"
+    "mlsY9AUFavqqS9FEXdP3cK8A8gvO10x+KmlSttwpbiz7frmcG6x/nJA+J9AUfRrJxF34BUYezLaAfPai99wKbpylmoudt36viuMP"
+    "12gy7ueVI7yKF3rQpr/bFZQ8VEGYLjHxj+RAxu87CX1sPrKuwjYRqZJwp7PFLKZd4rbPibCO8Yj9+8N1mUcmBDeSrYh7KuPiVW3/"
+    "8BG1aQxtWT7tfhSQN0m2Ewrsyv2xvgVwoDzXqjfbGWRPeSW4LYUXl2yhVTkPUqxvHsZzU0r0Rfvjq0JO8IMIGAE="
+)
+
+CLAUDE_FABLE_5_2_TEST_CASE: Final = TranslationTestCase(
+    scenario="basic",
+    litellm_endpoint="/v1/responses",
+    litellm_request={**RESPONSES_REQUEST, "model": "vertex_ai/claude-fable-5-2@default"},
+    expected_provider_endpoint="/v1/projects/synthetic-vertex-project/locations/global/publishers/anthropic/models/claude-fable-5-2@default:rawPredict",
+    expected_provider_headers={
+        "authorization": "Bearer scripted-token",
+        "anthropic-version": "2023-06-01",
+        "content-type": "application/json",
+        "x-api-key": "scripted-token",
+    },
+    expected_provider_request={
+        **VERTEX_AI_ANTHROPIC_MESSAGES_REQUEST,
+        "system": [
+            {
+                "type": "text",
+                "text": "You help maintain a synthetic Python project. Read the relevant files before suggesting "
+                "a fix. Explain which file you need next, then call a read-only tool. Never change "
+                "files. Use the responses client for this project review. Consider zero, negative and "
+                "non-integer quantities before choosing the next file to inspect.",
+            }
+        ],
+    },
+    mock_provider_response={
+        **VERTEX_AI_ANTHROPIC_MESSAGES_RESPONSE,
+        **{
+            "model": "claude-fable-5-2",
+            "id": "msg_vrtx_011CiJr9XqfdKoLpFDYvmuHj",
+            "content": [
+                {
+                    "type": "thinking",
+                    "thinking": "I'm going to read the validation file first, since the user asked for "
+                    "that, and the function I need is around line 18. I'll pull lines 1 "
+                    "through 60 with the read-only tool.\n"
+                    "\n",
+                    "signature": CLAUDE_FABLE_5_2_THINKING_SIGNATURE_0,
+                },
+                {
+                    "type": "thinking",
+                    "thinking": "I'm reading shop/validation.py next to check how validate_quantity "
+                    "handles zero, negative and non-integer values.\n"
+                    "\n",
+                    "signature": CLAUDE_FABLE_5_2_THINKING_SIGNATURE_1,
+                },
+                {
+                    "type": "tool_use",
+                    "id": "toolu_vrtx_01DuyVUGtcCUbKo3ptxZd7yk",
+                    "name": "read_file",
+                    "input": {"path": "shop/validation.py", "start_line": 1, "end_line": 60},
+                },
+            ],
+            "stop_reason": "tool_use",
+            "usage": {
+                "input_tokens": 4,
+                "cache_creation_input_tokens": 873,
+                "cache_read_input_tokens": 0,
+                "cache_creation": {"ephemeral_5m_input_tokens": 873, "ephemeral_1h_input_tokens": 0},
+                "output_tokens": 260,
+                "output_tokens_details": {"thinking_tokens": 81},
+                "speed": "standard",
+            },
+        },
+    },
+    expected_litellm_response={
+        **RESPONSES_RESPONSE,
+        **{
+            "model": "vertex_ai/claude-fable-5-2@default",
+            "output": [
+                {
+                    "type": "reasoning",
+                    "id": ANY,
+                    "status": "completed",
+                    "role": "assistant",
+                    "content": [
+                        {
+                            "type": "output_text",
+                            "text": "I'm going to read the validation file first, since the user "
+                            "asked for that, and the function I need is around line 18. I'll "
+                            "pull lines 1 through 60 with the read-only tool.\n"
+                            "\n"
+                            "I'm reading shop/validation.py next to check how "
+                            "validate_quantity handles zero, negative and non-integer "
+                            "values.\n"
+                            "\n",
+                            "annotations": [],
+                        }
+                    ],
+                    "phase": None,
+                    "encrypted_content": '[{"type":"thinking","thinking":"I\'m going to read the '
+                    "validation file first, since the user asked for that, and the "
+                    "function I need is around line 18. I'll pull lines 1 through 60 "
+                    "with the read-only "
+                    'tool.\\n\\n","signature":"CAQSjAYKEggkEAIYAjgBQgh0aGlua2luZxIM5f/QKmCmBPH4zNN+GgwvjwoT+aKn3ZVgo5oiMEDtdfvn3ffN2ydYSfrrU1TconjxbunZ1Ge7My4A8l5CQc1ro4GFGCybWYnS0zB6niqnBdILAe7vuBhVqo2Tb/cIcNt13zClta1eZuAHi9MkvYKV6ot9z8qrzWYDWzE7JukwPm6KgtJ9J7z7YSMU2kA29noZ3d/gGKAeoSRBTgp0hLYqmVEfyY2NN4hpL8d3zrNC5W1g2bl8+8WZtG9wGDhu+e1l4SiC8wSikGCAKFMuGGT1RkLvh8KFwjy0TrQbtemX6zZG5Mj1or1g35NYX8vwnOsZbl+d+aD0guKw4cZPhdcYTsXa1kzoBMCUSY664o6+gtstQVRVCWEcLRbXr1tRxjjyD7TrGqHD7FQt3m6BWIbNjpI6MhwwrE8Q5GU083o7RCqrkt9ubiBtu7LIayEMaLYNqwPCp40HChptOHKl6ecpBffny+Bii5EK880U6uKysEskyh2JpLIcZdgu1UW0DVslOnHIc0FQ8cUqKPudNUuhzZcOjz1UdfAaPQGdn4YQ+nyCIyNN+1M3BJUEbIY8VngrdqCPCzx/k+gNMU3jsPKiczSi+YbpZCR1yMuKebUspwQJ+7JARXqH3W3rgnsU7SARgKzC4cGI9atbKrKH3/75DwJ3LIX8Cb8XMW76KOj3Q2/tamsz1o3kB62GDsCLUiK9ZqnhNV0VZizxRdUgvR2Y8hFuCqry2BYiVM0iDhFort+d3F5XPLuqsCRoBC+3e1pnPXqioeU6Kkhs9AlBNxc2K5Ttb+MCCTtik5QgKCS5suQWlhVr7uBXGiTzGf+OmXHz3htjhCzrjYOmqa2dD/i5EOpaNwzR4j44uagZky08VCNF533rG96oQTyorYAz/7W0hI9QDLWCTLZEzpr8qmzTb3MDQUI/SkdyeaLeQuTLiv9AJZqpN/qU7K0zdDDrr4ih6pI2SN5pzZDdLxURS21W3DuY+ZGAbCpCm0P1aeUmRqIupxYFNjoYAQ=="},{"type":"thinking","thinking":"I\'m '
+                    "reading shop/validation.py next to check how validate_quantity "
+                    "handles zero, negative and non-integer "
+                    'values.\\n\\n","signature":"CAQSqAYKEwgkEAIYAjgBQgluYXJyYXRpb24SDOwiDrWgBiKNGxzyQhoMT22cX28cSXzpYSDyIjDkWtl5upW9e34rzEFc91POXsIdI8sYLLccGVdHpGtTpa6isFu3AwR0pRCqQlNW+PkqwgXuz4BqBA7HuigngBE8I0KdHMwwHI5eeRRC1NoOOX6/4Y9O438Dks7cnh63E9tGphf/xQQVTLVWGFWvEjZroxFTTcuj26/mmWRNz6HY4KkLteb7EH6ijLk6ymndsMwYra//BE6szNeagcRE86l9LApdRHZ2qDAaqXzI4cpaPUWSzqw96qkPzJcTgePPLSpxrWTPfCwnoChbQucL9uxgDsBsmVKuu47YYVEiW5ZAdKOlqriMec3pzcANP3fghwVkvoODt/h0xptuI6ILh86D/RUm3cgwtS8fna9TW7op0G9DECn13U9uyWfuuHc1qRmsGSsfsarZ4AQ3fiUC2zNL9+6g3KeRAWd8m+52BYu3fgfqoUkVHklOsF9YyQRj7z/PCU4JX9T/Z1ludAbnE4jb0AlQ2LtLTTcnWPOrEG1zIhavcU6/PJCWnqty+ifAsuBCioUwkpATY/ysmT/dt/H/ZX7dhWRVnxWamk0KEzV5SkIIkDOigTaUscXFNhYgI9qNeGaLRrej1jOj4s5NL0D0O6LWOrNU1dq3Y8CcVUUFXfgP1jgMnalx+YdVJ960Km2tutyx+8VRCQwiIwPmDyIVf2A+LFKqZw2At2ZrccmbqvIhw8ulaFZxTyX7SnnDmVhbv/8nGVsKL+/QwLmWZgnCmlsY9AUFavqqS9FEXdP3cK8A8gvO10x+KmlSttwpbiz7frmcG6x/nJA+J9AUfRrJxF34BUYezLaAfPai99wKbpylmoudt36viuMP12gy7ueVI7yKF3rQpr/bFZQ8VEGYLjHxj+RAxu87CX1sPrKuwjYRqZJwp7PFLKZd4rbPibCO8Yj9+8N1mUcmBDeSrYh7KuPiVW3/8BG1aQxtWT7tfhSQN0m2Ewrsyv2xvgVwoDzXqjfbGWRPeSW4LYUXl2yhVTkPUqxvHsZzU0r0Rfvjq0JO8IMIGAE="}]',
+                },
+                {
+                    "arguments": '{"path": "shop/validation.py", "start_line": 1, "end_line": 60}',
+                    "call_id": "toolu_vrtx_01DuyVUGtcCUbKo3ptxZd7yk",
+                    "name": "read_file",
+                    "type": "function_call",
+                    "id": "fc_toolu_vrtx_01DuyVUGtcCUbKo3ptxZd7yk",
+                    "namespace": None,
+                    "status": "completed",
+                },
+            ],
+            "usage": {
+                "input_tokens": 877,
+                "input_tokens_details": {
+                    "audio_tokens": None,
+                    "cached_tokens": 0,
+                    "cached_tokens_details": None,
+                    "cache_write_tokens": 873,
+                    "image_tokens": None,
+                    "text_tokens": 4,
+                    "video_tokens": None,
+                },
+                "output_tokens": 260,
+                "output_tokens_details": {"audio_tokens": None, "reasoning_tokens": 81, "text_tokens": 179},
+                "total_tokens": 1137,
+                "cost": 0.019162000000000002,
+                "speed": "standard",
+            },
+            "provider_specific_fields": {
+                "citations": None,
+                "thinking_blocks": [
+                    {
+                        "type": "thinking",
+                        "thinking": "I'm going to read the validation "
+                        "file first, since the user asked "
+                        "for that, and the function I need "
+                        "is around line 18. I'll pull lines "
+                        "1 through 60 with the read-only "
+                        "tool.\n"
+                        "\n",
+                        "signature": CLAUDE_FABLE_5_2_THINKING_SIGNATURE_0,
+                    },
+                    {
+                        "type": "thinking",
+                        "thinking": "I'm reading shop/validation.py "
+                        "next to check how "
+                        "validate_quantity handles zero, "
+                        "negative and non-integer values.\n"
+                        "\n",
+                        "signature": CLAUDE_FABLE_5_2_THINKING_SIGNATURE_1,
+                    },
+                ],
+            },
+        },
+    },
+)
