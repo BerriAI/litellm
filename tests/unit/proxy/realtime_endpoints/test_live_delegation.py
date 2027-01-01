@@ -18,6 +18,7 @@ from litellm.proxy.realtime_endpoints.live_delegation import (
     live_delegation,
 )
 from litellm.proxy.realtime_endpoints.live_endpoints import _LiveSession
+from litellm.vector_stores.vector_store_registry import VectorStoreRegistry
 
 _FILE_SEARCH: Final = {"type": "file_search", "vector_store_ids": ["vs_granted", "vs_other"]}
 
@@ -138,6 +139,69 @@ def test_create_refuses_a_session_that_delegates_to_what_the_key_cannot_use(
     assert response.status_code in (401, 403), response.text
     assert upstream.call_count == 0, "the provider session must not exist when the key may not use what it delegates to"
     assert started_sidebands == []
+
+
+_OTHER_TEAMS_FILE_SEARCH: Final = {"type": "file_search", "vector_store_ids": ["vs_other_team"]}
+
+
+@pytest.fixture
+def another_teams_registered_store(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(
+        litellm,
+        "vector_store_registry",
+        VectorStoreRegistry(
+            vector_stores=[{"vector_store_id": "vs_other_team", "custom_llm_provider": "openai", "team_id": "team-b"}]
+        ),
+    )
+
+
+def _team_a_key() -> UserAPIKeyAuth:
+    return UserAPIKeyAuth(token="owner-key-hash", team_id="team-a", models=["live-group", "text-group"])
+
+
+@pytest.mark.usefixtures("proxy_with_live_and_text_groups", "another_teams_registered_store")
+def test_create_refuses_a_session_that_delegates_a_search_of_another_teams_vector_store(
+    started_sidebands: list[_LiveSession], respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    upstream: Final = respx_mock.post("https://api.openai.com/v1/live/sessions").mock(
+        return_value=httpx.Response(201, json={"session": {"id": "live_upstream"}})
+    )
+
+    response: Final = _create(
+        _team_a_key(), _session({"model": "text-group", "tools": [_OTHER_TEAMS_FILE_SEARCH]}), monkeypatch
+    )
+
+    assert response.status_code == 403, response.text
+    assert upstream.call_count == 0, "the provider session must not exist when it would search another team's store"
+    assert started_sidebands == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("proxy_with_live_and_text_groups", "another_teams_registered_store")
+async def test_a_client_frame_delegating_a_search_of_another_teams_vector_store_is_denied() -> None:
+    client_frame: Final = {
+        "type": "session.update",
+        "session": _session({"model": "text-group", "tools": [_OTHER_TEAMS_FILE_SEARCH]}),
+    }
+
+    relayed: Final = await live_client_frame(json.dumps(client_frame), "openai", _team_a_key())
+
+    assert relayed.denial is not None
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("proxy_with_live_and_text_groups")
+async def test_a_client_frame_delegating_a_search_of_a_store_id_with_a_nul_byte_says_why_it_is_denied() -> None:
+    client_frame: Final = {
+        "type": "session.update",
+        "session": _session(
+            {"model": "text-group", "tools": [{"type": "file_search", "vector_store_ids": ["vs_\x00abc"]}]}
+        ),
+    }
+
+    relayed: Final = await live_client_frame(json.dumps(client_frame), "openai", _team_a_key())
+
+    assert relayed.denial == "a vector store id must not contain a NUL character"
 
 
 @pytest.mark.usefixtures("proxy_with_live_and_text_groups")

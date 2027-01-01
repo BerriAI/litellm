@@ -19,6 +19,7 @@ from litellm.proxy.auth.auth_checks import (
     check_tools_allowlist,  # pyright: ignore[reportUnknownVariableType]  # its request_body is declared as a bare dict
     vector_store_access_check_for_caller,
 )
+from litellm.proxy.vector_store_endpoints.utils import assert_user_can_access_vector_stores
 
 if TYPE_CHECKING:
     from litellm.router import Router
@@ -165,6 +166,7 @@ async def authorize_live_delegation(session: object, caller: UserAPIKeyAuth) -> 
         await _refuse_a_model_over_its_budget(model, caller)
     if delegation.vector_store_ids:
         await vector_store_access_check_for_caller(delegation.vector_store_ids, caller)
+        await assert_user_can_access_vector_stores(delegation.vector_store_ids, caller)
     for tool_request in _delegated_tool_requests(session):
         await check_tools_allowlist(
             request_body=dict(tool_request), valid_token=caller, team_object=None, route=_DELEGATED_TOOLS_ROUTE

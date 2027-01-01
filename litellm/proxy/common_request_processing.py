@@ -24,7 +24,7 @@ from dataclasses import dataclass
 from datetime import datetime, timezone
 from functools import lru_cache, partial, reduce
 from http import HTTPStatus
-from itertools import chain
+from itertools import accumulate, chain, takewhile
 from types import MappingProxyType
 from typing import (
     TYPE_CHECKING,
@@ -122,6 +122,8 @@ from litellm.litellm_core_utils.cloud_storage_security import (
 )
 from litellm.litellm_core_utils.core_helpers import (
     FinishEvidence,
+    as_object_list,
+    as_str_mapping,
     attribute_or_none,
     finish_evidence_of,
     finite_cost,
@@ -309,6 +311,7 @@ from litellm.types.llms.openai import ResponseIncompleteEvent
 from litellm.types.router import RouterRateLimitError
 from litellm.types.router_weights import RouterWeights, validate_router_weights
 from litellm.types.semantic_cache import semantic_cache_policy
+from litellm.vector_stores.vector_store_registry import listed_vector_store_ids, vector_store_ids_in_tool
 
 _LateResponseT = TypeVar("_LateResponseT")
 _LlmCallT = TypeVar("_LlmCallT")
@@ -320,6 +323,7 @@ KNOWN_PROXY_ROUTES: Final = frozenset(
     route for member in LiteLLMRoutes for route in member.value if route.startswith("/")
 )
 _OPENAI_OVERLOAD_ROUTE_TYPES: Final = frozenset({"acompletion", "atext_completion", "aresponses"})
+_FALLBACK_FIELDS: Final = ("fallbacks", "context_window_fallbacks", "content_policy_fallbacks")
 
 ProxyRouteType: TypeAlias = Literal[
     "acompletion",
@@ -1488,52 +1492,55 @@ def proxy_exception_from_route_error(exc: Exception) -> ProxyException:
     )
 
 
-def _collect_response_file_search_vector_store_ids(data: Mapping[str, object]) -> set[str]:
-    vector_store_ids: Final[set[str]] = set()
-    top_level_tools: Final = data.get("tools")
+def _vector_store_ids_named_by(request: Mapping[str, object]) -> Iterator[str]:
     tools: Final = (
-        *(top_level_tools if isinstance(top_level_tools, list) else ()),
-        *configuration_update_tool_definitions(data.get("input")),
+        *(as_object_list(request.get("tools")) or ()),
+        *configuration_update_tool_definitions(request.get("input")),
+    )
+    return chain(
+        listed_vector_store_ids(request.get("vector_store_ids")),
+        chain.from_iterable(map(vector_store_ids_in_tool, tools)),
     )
 
-    for tool in tools:
-        if not isinstance(tool, Mapping) or tool.get("type") != "file_search":
-            continue
-        ids = tool.get("vector_store_ids") or []
-        if not isinstance(ids, list):
-            raise HTTPException(
-                status_code=400,
-                detail={"error": "file_search.vector_store_ids must be a list of strings"},
-            )
-        for vector_store_id in ids:
-            if not isinstance(vector_store_id, str) or not vector_store_id or "\x00" in vector_store_id:
-                raise HTTPException(
-                    status_code=400,
-                    detail={"error": "file_search.vector_store_ids must be a list of strings"},
-                )
-            vector_store_ids.add(vector_store_id)
 
-    return vector_store_ids
+def _fallback_mappings_in(values: Iterable[object]) -> tuple[Mapping[str, object], ...]:
+    lists: Final = (as_object_list(value) or () for value in values)
+    return tuple(filter(None, map(as_str_mapping, chain.from_iterable(lists))))
 
 
-async def _authorize_response_file_search_vector_stores(
+def _next_fallback_level(level: tuple[Mapping[str, object], ...], _depth: int) -> tuple[Mapping[str, object], ...]:
+    return _fallback_mappings_in(chain.from_iterable(fields.values() for fields in level))
+
+
+def _fallback_requests(data: Mapping[str, object]) -> Iterator[Mapping[str, object]]:
+    """Every dict in a request's fallback lists and in every list inside them, since the router merges a target's
+    params into its attempt whether the dict also carries `model`, maps model groups to targets, or both. Nesting
+    deeper than auth admits is not read."""
+    override: Final = as_str_mapping(data.get("router_settings_override")) or {}
+    roots: Final = _fallback_mappings_in(
+        chain((data.get(field) for field in _FALLBACK_FIELDS), (override.get(field) for field in _FALLBACK_FIELDS))
+    )
+    levels: Final = accumulate(range(2 * litellm.ROUTER_MAX_FALLBACKS), _next_fallback_level, initial=roots)
+    return chain.from_iterable(takewhile(bool, levels))
+
+
+async def _authorize_requested_vector_stores(
     data: Mapping[str, object],
     user_api_key_dict: UserAPIKeyAuth,
 ) -> None:
-    vector_store_ids: Final = _collect_response_file_search_vector_store_ids(data)
-    if not vector_store_ids:
-        return
+    from litellm.proxy.vector_store_endpoints.utils import assert_user_can_access_vector_stores
 
-    from litellm.proxy.vector_store_endpoints.utils import (
-        assert_user_can_access_vector_store,
-        get_litellm_managed_vector_stores,
+    await assert_user_can_access_vector_stores(
+        frozenset(chain.from_iterable(map(_vector_store_ids_named_by, (data, *_fallback_requests(data))))),
+        user_api_key_dict,
     )
 
-    for vector_store in await get_litellm_managed_vector_stores(sorted(vector_store_ids)):
-        await assert_user_can_access_vector_store(
-            vector_store=vector_store,
-            user_api_key_dict=user_api_key_dict,
-        )
+
+async def _authorize_fallback_target_stores(
+    target: Mapping[str, object], saved_by_key_or_team: bool, user_api_key_dict: UserAPIKeyAuth
+) -> None:
+    if saved_by_key_or_team:
+        await _authorize_requested_vector_stores(data=target, user_api_key_dict=user_api_key_dict)
 
 
 @runtime_checkable
@@ -1548,7 +1555,7 @@ async def refuse_response_vector_stores_the_key_may_not_use(
 ) -> None:
     if names_vector_stores(data):
         await vector_store_access_check_for_request(data, user_api_key_dict)
-    await _authorize_response_file_search_vector_stores(data, user_api_key_dict)
+    await _authorize_requested_vector_stores(data, user_api_key_dict)
     if isinstance(managed_files, _ResponsesVectorStoreAccessChecker):
         await managed_files.check_responses_vector_store_access(data, user_api_key_dict)
 
@@ -4091,11 +4098,8 @@ class ProxyBaseLLMRequestProcessing:
                 }
         if not general_settings.get("expose_fallback_errors_to_caller"):
             self.data.pop("include_fallback_errors", None)
-        if route_type in {"aresponses", "_aresponses_websocket"}:
-            await _authorize_response_file_search_vector_stores(
-                data=self.data,
-                user_api_key_dict=user_api_key_dict,
-            )
+        if rate_limited_model is None:
+            await _authorize_requested_vector_stores(data=self.data, user_api_key_dict=user_api_key_dict)
         # Calculate request queue time after add_litellm_data_to_request
         # which sets arrival_time in proxy_server_request. Ends at start_time
         # (not a freshly captured time.time() here) so this window is exactly
@@ -4340,6 +4344,9 @@ class ProxyBaseLLMRequestProcessing:
             if llm_router is not None
             else None
         )
+        fallbacks_the_key_or_team_saved: Final = (
+            router_settings is not None and router_settings.get("fallbacks") is not None
+        )
         scrubbed: Final[dict] = self.data  # mutable-ok: caller-defined request-payload shape
         payload: Final = cast(MutableMapping[str, object], scrubbed)  # cast-ok: untyped caller payload
         drop_client_saturation_opt_in(payload)
@@ -4435,6 +4442,9 @@ class ProxyBaseLLMRequestProcessing:
                     self.data = independent_snapshot({**fallback_data, "model": fallback_model})
                     self.dashboard_fallback_model = fallback_model
                     try:
+                        await _authorize_fallback_target_stores(
+                            entry, fallbacks_the_key_or_team_saved, user_api_key_dict
+                        )
                         if endpoint_unsupported_by_model(
                             route_type,
                             {**fallback_data, "model": served_model},
