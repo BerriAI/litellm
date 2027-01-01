@@ -3235,6 +3235,7 @@ async def test_responses_fallback_sharing_the_proxy_logging_object_logs_the_fall
         ],
         fallbacks=[{"primary": ["backup"]}],
         num_retries=0,
+        enable_mid_stream_fallback_continuation=True,
     )
     shared_logging, _ = litellm.utils.function_setup(
         original_function="aresponses",
