@@ -277,10 +277,8 @@ export function ComparisonPanel({
           </button>
         )}
       </div>
-      <div className="relative flex-1 flex flex-col min-h-0">
-        <div className="flex-1 max-h-[calc(100vh-385px)] overflow-auto rounded-b-2xl">
-          <MessageDisplay messages={comparison.messages} isLoading={comparison.isLoading} />
-        </div>
+      <div className="min-h-0 flex-1 overflow-auto">
+        <MessageDisplay messages={comparison.messages} isLoading={comparison.isLoading} />
       </div>
     </div>
   );

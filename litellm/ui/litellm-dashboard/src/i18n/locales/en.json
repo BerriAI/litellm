@@ -11747,10 +11747,7 @@
         "addAnother": "Add another comparison"
       },
       "attachment": {
-        "ready": "Attachment ready to send",
-        "preview": "Upload preview",
-        "image": "Image",
-        "remove": "Remove attachment"
+        "ready": "Attachment ready to send"
       }
     },
     "chatUi": {

@@ -3,7 +3,7 @@
 import { modelPrompts } from "@/i18n/untranslated/modelText";
 import { toast } from "@/lib/toast";
 import { DEBOUNCE_WAIT_MS } from "@/utils/debounceConstants";
-import { Eraser, FileText, Plus, Trash2 } from "lucide-react";
+import { Eraser, Plus } from "lucide-react";
 import { useDebouncedValue } from "@tanstack/react-pacer/debouncer";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
@@ -12,6 +12,7 @@ import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip
 import { useEffect, useMemo, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { v4 as uuidv4 } from "uuid";
+import { DraftAttachments } from "../chat/ComposerControls";
 import ChatImageUpload from "../chat_ui/ChatImageUpload";
 import { createChatDisplayMessage, createChatMultimodalMessage } from "../chat_ui/ChatImageUtils";
 import type { TokenUsage } from "@/components/chat_ui/ResponseMetrics";
@@ -684,8 +685,8 @@ export default function CompareUI({ accessToken, disabledPersonalKeyCreation }: 
   const isUploadedFilePdf = Boolean(uploadedFile?.name.toLowerCase().endsWith(".pdf"));
   const showSuggestedPrompts = !hasMessages && !isAnyComparisonLoading && !hasAttachment;
   return (
-    <div className="w-full h-full p-4 bg-card">
-      <div className="rounded-2xl border border-border bg-card shadow-xs min-h-[calc(100vh-160px)] flex flex-col">
+    <div className="flex min-h-0 w-full flex-1 flex-col p-4 bg-card">
+      <div className="flex min-h-88 flex-1 flex-col rounded-2xl border border-border bg-card shadow-xs">
         <div className="border-b px-4 py-2">
           <div className="flex flex-wrap items-center justify-between gap-3">
             <div className="flex items-center gap-2">
@@ -780,96 +781,74 @@ export default function CompareUI({ accessToken, disabledPersonalKeyCreation }: 
             />
           ))}
         </div>
-        <div className="flex justify-center pb-4">
-          <div className="w-full max-w-3xl px-4">
-            <div className="border border-border shadow-lg rounded-xl bg-card p-4">
-              <div className="flex items-center justify-between gap-4 mb-3 min-h-8">
-                {hasAttachment ? (
-                  <span className="text-sm text-muted-foreground">{t("playground.compare.attachment.ready")}</span>
-                ) : showSuggestedPrompts ? (
-                  <div className="flex items-center gap-2 overflow-x-auto">
-                    {modelPrompts.chat.map((prompt) => (
-                      <button
-                        key={prompt}
-                        type="button"
-                        onClick={() => handleFollowUpSelect(prompt)}
-                        className="shrink-0 rounded-full border border-border px-3 py-1 text-xs font-medium text-muted-foreground transition-colors hover:bg-accent cursor-pointer"
-                      >
-                        {prompt}
-                      </button>
-                    ))}
-                  </div>
-                ) : haveAllResponses && !hasAttachment ? (
-                  <div className="flex items-center gap-2 overflow-x-auto">
-                    {modelPrompts.compareFollowUps.map((question) => (
-                      <button
-                        key={question}
-                        type="button"
-                        onClick={() => handleFollowUpSelect(question)}
-                        className="shrink-0 rounded-full border border-border px-3 py-1 text-xs font-medium text-muted-foreground transition-colors hover:bg-accent cursor-pointer"
-                      >
-                        {question}
-                      </button>
-                    ))}
-                  </div>
-                ) : isAnyComparisonLoading ? (
-                  <span className="flex items-center gap-2 text-sm text-muted-foreground">
-                    <span className="h-2 w-2 rounded-full bg-info animate-pulse" aria-hidden />
-                    {t(endpointConfig.loadingMessage)}
-                  </span>
-                ) : (
-                  <span className="text-sm text-muted-foreground">{t(endpointConfig.inputPlaceholder)}</span>
-                )}
+        <div className="mx-auto w-full max-w-3xl px-6 pb-6">
+          <div className="flex items-center justify-between gap-4 py-2 min-h-12">
+            {hasAttachment ? (
+              <span className="text-sm text-muted-foreground">{t("playground.compare.attachment.ready")}</span>
+            ) : showSuggestedPrompts ? (
+              <div className="flex items-center gap-2 overflow-x-auto">
+                {modelPrompts.chat.map((prompt) => (
+                  <button
+                    key={prompt}
+                    type="button"
+                    onClick={() => handleFollowUpSelect(prompt)}
+                    className="shrink-0 rounded-full border border-border px-3 py-1 text-xs font-medium text-muted-foreground transition-colors hover:bg-accent cursor-pointer"
+                  >
+                    {prompt}
+                  </button>
+                ))}
               </div>
-              {uploadedFile && (
-                <div className="mb-3">
-                  <div className="flex items-center gap-3 p-3 bg-muted rounded-lg border border-border">
-                    <div className="relative inline-block">
-                      {isUploadedFilePdf ? (
-                        <div className="w-10 h-10 rounded-md bg-destructive flex items-center justify-center text-destructive-foreground">
-                          <FileText className="size-4" aria-label="file-pdf" />
-                        </div>
-                      ) : (
-                        <img
-                          src={uploadedFilePreviewUrl || ""}
-                          alt={t("playground.compare.attachment.preview")}
-                          className="w-10 h-10 rounded-md border border-border object-cover"
-                        />
-                      )}
-                    </div>
-                    <div className="flex-1 min-w-0">
-                      <div className="text-sm font-medium text-foreground truncate">{uploadedFile.name}</div>
-                      <div className="text-xs text-muted-foreground">
-                        {isUploadedFilePdf ? "PDF" : t("playground.compare.attachment.image")}
-                      </div>
-                    </div>
-                    <button
-                      className="flex items-center justify-center w-6 h-6 text-muted-foreground hover:text-foreground hover:bg-accent rounded-full transition-colors"
-                      onClick={handleRemoveFile}
-                      aria-label={t("playground.compare.attachment.remove")}
-                    >
-                      <Trash2 className="size-3" />
-                    </button>
-                  </div>
-                </div>
-              )}
-              <MessageInput
-                value={inputValue}
-                onChange={handleInputChange}
-                onSend={handleSubmit}
-                disabled={comparisons.length === 0 || comparisons.every((comparison) => comparison.isLoading)}
-                hasAttachment={hasAttachment}
-                uploadComponent={
-                  <ChatImageUpload
-                    chatUploadedImage={uploadedFile}
-                    chatImagePreviewUrl={uploadedFilePreviewUrl}
-                    onImageUpload={handleFileUpload}
-                    onRemoveImage={handleRemoveFile}
-                  />
-                }
-              />
-            </div>
+            ) : haveAllResponses && !hasAttachment ? (
+              <div className="flex items-center gap-2 overflow-x-auto">
+                {modelPrompts.compareFollowUps.map((question) => (
+                  <button
+                    key={question}
+                    type="button"
+                    onClick={() => handleFollowUpSelect(question)}
+                    className="shrink-0 rounded-full border border-border px-3 py-1 text-xs font-medium text-muted-foreground transition-colors hover:bg-accent cursor-pointer"
+                  >
+                    {question}
+                  </button>
+                ))}
+              </div>
+            ) : isAnyComparisonLoading ? (
+              <span className="flex items-center gap-2 text-sm text-muted-foreground">
+                <span className="h-2 w-2 rounded-full bg-info animate-pulse" aria-hidden />
+                {t(endpointConfig.loadingMessage)}
+              </span>
+            ) : (
+              <span className="text-sm text-muted-foreground">{t(endpointConfig.inputPlaceholder)}</span>
+            )}
           </div>
+          <MessageInput
+            value={inputValue}
+            onChange={handleInputChange}
+            onSend={handleSubmit}
+            disabled={comparisons.length === 0 || comparisons.every((comparison) => comparison.isLoading)}
+            hasAttachment={hasAttachment}
+            attachments={
+              uploadedFile && (
+                <DraftAttachments
+                  files={[
+                    {
+                      file: uploadedFile,
+                      previewUrl: isUploadedFilePdf ? undefined : uploadedFilePreviewUrl ?? undefined,
+                    },
+                  ]}
+                  onRemove={handleRemoveFile}
+                />
+              )
+            }
+            uploadComponent={
+              <ChatImageUpload
+                chatUploadedImage={uploadedFile}
+                chatImagePreviewUrl={uploadedFilePreviewUrl}
+                onImageUpload={handleFileUpload}
+                onRemoveImage={handleRemoveFile}
+                size="icon-xs"
+              />
+            }
+          />
         </div>
       </div>
     </div>

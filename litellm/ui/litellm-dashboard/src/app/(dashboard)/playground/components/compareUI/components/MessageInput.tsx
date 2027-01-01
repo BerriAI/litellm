@@ -1,8 +1,7 @@
-import React from "react";
+import { useRef, type KeyboardEvent, type MouseEvent, type ReactNode } from "react";
 import { ArrowUp } from "lucide-react";
 import { useTranslation } from "react-i18next";
-import { Button } from "@/components/ui/button";
-import { Textarea } from "@/components/ui/textarea";
+import { InputGroup, InputGroupAddon, InputGroupButton, InputGroupTextarea } from "@/components/ui/input-group";
 
 interface MessageInputProps {
   value: string;
@@ -10,46 +9,66 @@ interface MessageInputProps {
   onSend: () => void;
   disabled?: boolean;
   hasAttachment?: boolean;
-  uploadComponent?: React.ReactNode;
+  attachments?: ReactNode;
+  uploadComponent?: ReactNode;
 }
 
-export function MessageInput({ value, onChange, onSend, disabled, hasAttachment, uploadComponent }: MessageInputProps) {
+export function MessageInput({
+  value,
+  onChange,
+  onSend,
+  disabled,
+  hasAttachment,
+  attachments,
+  uploadComponent,
+}: MessageInputProps) {
   const { t } = useTranslation();
+  const message = useRef<HTMLTextAreaElement>(null);
   const canSend = !disabled && (value.trim().length > 0 || Boolean(hasAttachment));
 
-  const handleKeyDown = (e: React.KeyboardEvent<HTMLTextAreaElement>) => {
-    if (e.key === "Enter" && !e.shiftKey) {
-      e.preventDefault();
-      if (canSend) {
-        onSend();
-      }
-    }
+  const focusMessage = (event: MouseEvent<HTMLDivElement>) => {
+    if ((event.target as HTMLElement).closest("button, input")) return;
+    message.current?.focus();
+  };
+
+  const handleKeyDown = (event: KeyboardEvent<HTMLTextAreaElement>) => {
+    if (event.key !== "Enter" || event.shiftKey) return;
+    event.preventDefault();
+    if (canSend) onSend();
   };
 
   return (
-    <div className="flex items-center gap-2">
-      <div className="flex items-center flex-1 bg-card border border-border rounded-xl px-3 py-1 min-h-[44px]">
-        {uploadComponent && <div className="shrink-0 mr-2">{uploadComponent}</div>}
-        <Textarea
-          value={value}
-          onChange={(e) => onChange(e.target.value)}
-          onKeyDown={handleKeyDown}
-          placeholder={t("playground.compare.input.placeholder")}
-          disabled={disabled}
-          rows={1}
-          className="max-h-20 min-h-0 flex-1 resize-none overflow-y-auto border-0 bg-transparent px-0 py-1 text-sm leading-5 shadow-none focus-visible:ring-0"
-        />
-        <Button
-          onClick={onSend}
-          disabled={!canSend}
-          size="icon-sm"
-          variant="outline"
-          className="rounded-full"
-          aria-label={t("playground.compare.input.send")}
-        >
-          <ArrowUp />
-        </Button>
-      </div>
-    </div>
+    <InputGroup>
+      {attachments && (
+        <InputGroupAddon align="block-start" onClick={focusMessage}>
+          {attachments}
+        </InputGroupAddon>
+      )}
+      <InputGroupTextarea
+        ref={message}
+        value={value}
+        onChange={(event) => onChange(event.target.value)}
+        onKeyDown={handleKeyDown}
+        placeholder={t("playground.compare.input.placeholder")}
+        aria-label={t("playground.chat.composer.message")}
+        disabled={disabled}
+        rows={2}
+        className="max-h-24"
+      />
+      <InputGroupAddon align="block-end" onClick={focusMessage}>
+        <span className="ml-auto flex items-center gap-1">
+          {uploadComponent}
+          <InputGroupButton
+            size="icon-xs"
+            variant="default"
+            aria-label={t("playground.compare.input.send")}
+            disabled={!canSend}
+            onClick={onSend}
+          >
+            <ArrowUp />
+          </InputGroupButton>
+        </span>
+      </InputGroupAddon>
+    </InputGroup>
   );
 }
