@@ -751,6 +751,14 @@ def prepare_native_baseline_body(request: Mapping[str, object], model: str) -> M
         return None
 
 
+def baseline_model_accepts_thinking(body: Mapping[str, JsonValue]) -> bool:
+    match body.get("thinking"), body.get("model"):
+        case {"type": "between_tools"}, str() as model:
+            return AnthropicModelInfo.supports_model_capability(model, "supports_between_tools_thinking", "anthropic")
+        case _:
+            return True
+
+
 def _resolve_prediction_target(
     params: LiteLLM_Params,
     *,

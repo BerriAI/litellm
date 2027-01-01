@@ -941,6 +941,39 @@ async def test_native_baseline_projection_matches_direct_baseline_request(
     }
 
 
+@pytest.mark.parametrize("summary", (False, True))
+@pytest.mark.parametrize("supported", (False, True))
+async def test_native_baseline_counts_between_tools_thinking_only_when_the_baseline_model_accepts_it(
+    monkeypatch: pytest.MonkeyPatch, supported: bool, summary: bool
+) -> None:
+    counted: Final[asyncio.Queue[Mapping[str, JsonValue]]] = asyncio.Queue()
+
+    async def count(model: str, api_key: str, body: Mapping[str, JsonValue]) -> int:
+        counted.put_nowait(body)
+        return await _count(model, api_key, body)
+
+    monkeypatch.setitem(litellm.model_cost["claude-opus-5"], "supports_between_tools_thinking", supported)
+    monkeypatch.setattr(litellm, "reasoning_auto_summary", summary)
+    monkeypatch.delenv("LITELLM_REASONING_AUTO_SUMMARY", raising=False)
+    rig: Final = _Rig(monkeypatch, count=count)
+    with _transport(_upstream):
+        await rig.router.anthropic_messages(
+            model="test-router",
+            litellm_logging_obj=rig.logging(),
+            litellm_call_id=rig.call_id,
+            litellm_metadata={"user_api_key_hash": "test-caller-hash"},
+            litellm_session_id="between-tools-baseline",
+            max_tokens=16,
+            thinking={"type": "between_tools"},
+            messages=_MESSAGES.validate_json(_MESSAGES_JSON),
+        )
+        captured: Final = _observation(await rig.capture.payload())
+    assert (captured.observation.plan is not None) == supported, captured.observation.reason
+    assert counted.empty() != supported
+    if not supported:
+        assert captured.observation.reason == "unsupported_baseline_settings"
+
+
 @pytest.mark.parametrize(
     "selected,baseline,usage_field,observed_value,multiplier",
     (
