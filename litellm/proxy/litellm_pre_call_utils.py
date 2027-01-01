@@ -1653,7 +1653,7 @@ def _get_bedrock_session_id_from_request_metadata(
 
 def _is_llm_inference_route(request: Request) -> bool:
     route: Final = get_request_route(request)
-    return RouteChecks.is_llm_api_route(route=route) and not RouteChecks.check_route_access(
+    return RouteChecks.runs_inference_checks(route) and not RouteChecks.check_route_access(
         route=route, allowed_routes=LiteLLMRoutes.mcp_routes.value
     )
 

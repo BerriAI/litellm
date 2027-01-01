@@ -13554,11 +13554,14 @@ async def test_missing_session_id_reject_accepts_bedrock_request_metadata_sessio
 
 
 @pytest.mark.asyncio
-async def test_missing_session_id_reject_returns_400_without_session_id():
+@pytest.mark.parametrize(
+    "path", ["/v1/chat/completions", "/v1/live/sessions/live_abc/accept", "/live/sessions/live_abc/accept"]
+)
+async def test_missing_session_id_reject_returns_400_without_session_id(path: str):
     with pytest.raises(ProxyException) as exc_info:
         await add_litellm_data_to_request(
             data={"model": "gpt-4o", "messages": []},
-            request=_request_for("/v1/chat/completions"),
+            request=_request_for(path),
             user_api_key_dict=UserAPIKeyAuth(api_key="hashed-key"),
             proxy_config=MagicMock(),
             general_settings={"missing_session_id": "reject"},

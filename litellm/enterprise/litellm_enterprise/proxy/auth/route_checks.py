@@ -54,16 +54,13 @@ class EnterpriseRouteChecks:
         """
         from litellm.proxy.auth.route_checks import RouteChecks
 
-        if (
-            RouteChecks.is_management_route(route=route)
-            and EnterpriseRouteChecks.is_management_routes_disabled()
-        ):
+        if RouteChecks.is_management_route(route=route) and EnterpriseRouteChecks.is_management_routes_disabled():
             raise HTTPException(
                 status_code=status.HTTP_403_FORBIDDEN,
                 detail="Management routes are disabled for this instance.",
             )
         elif (
-            RouteChecks.runs_inference_checks(route=route)
+            (RouteChecks.runs_inference_checks(route=route) or RouteChecks.is_live_session_inbound_route(route))
             and route not in EnterpriseRouteChecks.LLM_API_EXEMPT_ROUTES
             and EnterpriseRouteChecks.is_llm_api_route_disabled()
         ):

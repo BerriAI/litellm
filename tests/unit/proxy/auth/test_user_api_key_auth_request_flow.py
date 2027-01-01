@@ -13268,6 +13268,73 @@ async def test_exhausted_cached_key_is_only_refused_before_the_body_where_a_mete
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("action", ["hangup", "reject", "refer"])
+@pytest.mark.parametrize(
+    ("served_by_pass_through", "refusal_code"), [(True, "429"), (False, None)], ids=["configured-pass-through", "built-in"]
+)
+async def test_an_exhausted_key_is_refused_before_the_body_on_a_live_control_only_a_configured_pass_through_serves(
+    action: str, served_by_pass_through: bool, refusal_code: str | None
+) -> None:
+    from litellm.proxy.auth.user_api_key_auth import run_pre_body_auth_checks
+    from litellm.proxy.utils import hash_token
+    from litellm.types.passthrough_endpoints.pass_through_endpoints import LITELLM_PASS_THROUGH_ENDPOINT_MARKER
+
+    def handler() -> None: ...
+
+    setattr(handler, LITELLM_PASS_THROUGH_ENDPOINT_MARKER, served_by_pass_through)
+    api_key: Final = "sk-exhausted-live-key"
+    path: Final = f"/v1/live/sessions/live_abc/{action}"
+    limiter: Final = RustParallelRequestLimiter(internal_usage_cache=InternalUsageCache(DualCache()))
+    await limiter.async_pre_call_hook(
+        UserAPIKeyAuth(api_key=hash_token(api_key), rpm_limit=1),
+        DualCache(),
+        {"model": "gpt-5.6", "messages": []},
+        "acompletion",
+    )
+    user_api_key_cache: Final = DualCache()
+    await cache_key_object(
+        hashed_token=hash_token(api_key),
+        user_api_key_obj=UserAPIKeyAuth(token=hash_token(api_key), rpm_limit=1),
+        user_api_key_cache=user_api_key_cache,
+        proxy_logging_obj=None,
+    )
+    proxy_logging_obj: Final = MagicMock()
+    proxy_logging_obj.get_proxy_hook.return_value = limiter
+    proxy_logging_obj.post_call_failure_hook = AsyncMock(return_value=None)
+
+    async def receive() -> dict[str, object]:
+        raise AssertionError("the body was read before the request was refused")
+
+    request: Final = Request(
+        {
+            "type": "http",
+            "method": "POST",
+            "path": path,
+            "endpoint": handler,
+            "headers": [(b"authorization", f"Bearer {api_key}".encode()), (b"content-length", b"64")],
+        },
+        receive=receive,
+    )
+    auth_enforced_pass_through: Final = "/v1/live/sessions/*"
+    LiteLLMRoutes.openai_routes.value.append(auth_enforced_pass_through)
+    try:
+        with (
+            patch("litellm.proxy.proxy_server.general_settings", {}),
+            patch("litellm.proxy.proxy_server.prisma_client", prisma_with_empty_config()),
+            patch("litellm.proxy.proxy_server.user_api_key_cache", user_api_key_cache),
+            patch("litellm.proxy.proxy_server.proxy_logging_obj", proxy_logging_obj),
+        ):
+            outcome: Final = await asyncio.gather(
+                run_pre_body_auth_checks(request=request, api_key=f"Bearer {api_key}", custom_litellm_key_header=None),
+                return_exceptions=True,
+            )
+    finally:
+        LiteLLMRoutes.openai_routes.value.remove(auth_enforced_pass_through)
+
+    assert getattr(outcome[0], "code", None) == refusal_code
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize(
     "team_id, key_rpm_limit, key_team_rpm_limit, team_rpm_limit, cache_order, limited_by",
     [

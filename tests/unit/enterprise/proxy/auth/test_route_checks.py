@@ -1,4 +1,5 @@
 import os
+from typing import Final
 from unittest.mock import MagicMock, patch
 
 
@@ -462,3 +463,45 @@ class TestEnterpriseRouteChecksAgentManagement:
             assert "LLM API routes are disabled for this instance." in str(
                 exc_info.value.detail
             )
+
+
+@pytest.mark.parametrize("action", ["accept", "reject"])
+def test_inbound_live_call_controls_are_refused_when_llm_api_routes_are_disabled(
+    monkeypatch: pytest.MonkeyPatch, action: str
+) -> None:
+    from litellm.proxy import proxy_server
+
+    monkeypatch.setattr(proxy_server, "premium_user", True)
+    monkeypatch.setenv("DISABLE_LLM_API_ENDPOINTS", "true")
+
+    with pytest.raises(HTTPException) as refused:
+        EnterpriseRouteChecks.should_call_route(f"/v1/live/sessions/live_abc/{action}")
+
+    assert refused.value.status_code == 403
+
+
+@pytest.mark.parametrize("action", ["accept", "reject", "hangup", "refer", "fork", "content"])
+def test_live_controls_a_configured_pass_through_serves_stay_reachable_when_llm_api_routes_are_disabled(
+    monkeypatch: pytest.MonkeyPatch, action: str
+) -> None:
+    from litellm.proxy import proxy_server
+
+    monkeypatch.setattr(proxy_server, "premium_user", True)
+    monkeypatch.setenv("DISABLE_LLM_API_ENDPOINTS", "true")
+    from fastapi import Request
+
+    from litellm.proxy.auth.route_checks import request_handler_scope
+    from litellm.types.passthrough_endpoints.pass_through_endpoints import LITELLM_PASS_THROUGH_ENDPOINT_MARKER
+
+    route: Final = f"/v1/live/sessions/live_abc/{action}"
+
+    def operator_pass_through() -> None: ...
+
+    setattr(operator_pass_through, LITELLM_PASS_THROUGH_ENDPOINT_MARKER, True)
+    served: Final = Request({"type": "http", "method": "POST", "path": route, "endpoint": operator_pass_through})
+
+    with pytest.raises(HTTPException):
+        EnterpriseRouteChecks.should_call_route(route)
+    with request_handler_scope(served):
+        assert EnterpriseRouteChecks.should_call_route(route) is None
+

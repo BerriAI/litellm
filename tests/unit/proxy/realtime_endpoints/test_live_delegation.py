@@ -331,3 +331,4 @@ async def test_a_delegation_to_a_model_over_its_budget_is_refused(delegated: str
         await proxy_server.model_max_budget_limiter.dual_cache.async_delete_cache(spend_key)
 
     assert (relayed.denial is not None) is denied, relayed.denial
+    assert not denied or f"so this session cannot delegate to {delegated}" in str(relayed.denial)

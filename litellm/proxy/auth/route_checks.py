@@ -1,6 +1,8 @@
 import posixpath
 import re
-from collections.abc import Collection, Iterable, Mapping
+from collections.abc import Collection, Generator, Iterable, Mapping
+from contextlib import contextmanager
+from contextvars import ContextVar
 from itertools import accumulate, chain
 from typing import Final, cast
 
@@ -141,6 +143,11 @@ _UNBILLED_ROUTES: Final[frozenset[str]] = frozenset(
         "/openai/v1/responses/input_tokens",
     }
 )
+_LIVE_SESSION_ROUTE_PREFIXES: Final = ("/live/sessions/", "/v1/live/sessions/")
+_UNBILLED_LIVE_SESSION_ACTIONS: Final = frozenset({"hangup", "reject", "refer", "content"})
+_INBOUND_LIVE_SESSION_ACTIONS: Final = frozenset({"accept", "reject"})
+_OWNER_BOUND_LIVE_SESSION_ACTIONS: Final = frozenset({"hangup", "refer", "fork", "content"})
+_LIVE_SESSION_CONTROL_ACTIONS: Final = _INBOUND_LIVE_SESSION_ACTIONS | _OWNER_BOUND_LIVE_SESSION_ACTIONS
 _TOKEN_COUNTING_SEGMENTS: Final[frozenset[str]] = frozenset({"count_tokens", "count-tokens"})
 _TOKEN_COUNTING_ACTION: Final = "countTokens"
 GEMINI_V1_ACTION_ROUTE: Final = re.compile(r"^/v1/models/(.*):(?:countTokens|generateContent|streamGenerateContent)$")
@@ -169,6 +176,41 @@ def _url_path(path: str) -> str:
 
 def is_proxy_credential_pass_through_route(route: str) -> bool:
     return any(route == prefix or route.startswith(prefix + "/") for prefix in _PROXY_CREDENTIAL_PASS_THROUGH_ROUTES)
+
+
+def _live_session_route_action(route: str) -> str | None:
+    tail: Final = next(
+        (route.removeprefix(prefix) for prefix in _LIVE_SESSION_ROUTE_PREFIXES if route.startswith(prefix)), None
+    )
+    session_id, _, action = ("", "", "") if tail is None else tail.partition("/")
+    return action if session_id and action and "/" not in action else None
+
+
+_REQUEST_SERVED_BY_PASS_THROUGH: Final[ContextVar[bool]] = ContextVar(
+    "litellm_request_served_by_pass_through", default=False
+)
+
+
+@contextmanager
+def request_handler_scope(request: Request | None) -> Generator[None]:
+    """Record, for the checks this request's auth runs, whether a configured pass-through serves it."""
+    from .auth_utils import request_dispatched_to_pass_through_endpoint  # noqa: PLC0415  # import cycle
+
+    token: Final = _REQUEST_SERVED_BY_PASS_THROUGH.set(request_dispatched_to_pass_through_endpoint(request))
+    try:
+        yield
+    finally:
+        _REQUEST_SERVED_BY_PASS_THROUGH.reset(token)
+
+
+def _live_session_action(route: str) -> str | None:
+    return None if _live_control_outranked_by_pass_through(route) else _live_session_route_action(route)
+
+
+def _live_control_outranked_by_pass_through(route: str) -> bool:
+    """A configured pass-through serves this request on a Live control path, so every check treats the path as it
+    was before the built-in control route existed."""
+    return _REQUEST_SERVED_BY_PASS_THROUGH.get() and _live_session_route_action(route) in _LIVE_SESSION_CONTROL_ACTIONS
 
 
 def _allowed_passthrough_routes(metadata: Mapping[str, object] | None) -> object:
@@ -414,6 +456,16 @@ class RouteChecks:
             user_role = user_obj.user_role or "unknown"
             user_id = user_obj.user_id or "unknown"
 
+        if _live_session_action(route) in _INBOUND_LIVE_SESSION_ACTIONS:
+            raise ProxyException(
+                message=(
+                    "Authentication Error, only a proxy admin or a key whose allowed_routes include "
+                    f"/v1/live/sessions/* can accept or reject an inbound GPT-Live call. Route={route}"
+                ),
+                type=ProxyErrorTypes.auth_error,
+                param=None,
+                code=status.HTTP_401_UNAUTHORIZED,
+            )
         masked_user_id: Final = RouteChecks._mask_user_id(user_id)
         raise ProxyException(
             message=(
@@ -571,17 +623,34 @@ class RouteChecks:
         return route in general_settings["allowed_routes"]
 
     @staticmethod
+    def is_live_session_accept_route(route: str) -> bool:
+        return _live_session_action(route) == "accept"
+
+    @staticmethod
+    def is_live_session_inbound_route(route: str) -> bool:
+        return _live_session_action(route) in _INBOUND_LIVE_SESSION_ACTIONS
+
+    @staticmethod
+    def is_unbilled_live_session_control(route: str) -> bool:
+        return _live_session_action(route) in _UNBILLED_LIVE_SESSION_ACTIONS
+
+    @staticmethod
     def is_unbilled_route(route: str) -> bool:
         segment: Final = route.rsplit("/", 1)[-1]
         return (
             route in _UNBILLED_ROUTES
+            or RouteChecks.is_unbilled_live_session_control(route)
             or segment.partition(":")[0] in _TOKEN_COUNTING_SEGMENTS
             or segment.endswith(f":{_TOKEN_COUNTING_ACTION}")
         )
 
     @staticmethod
     def runs_inference_checks(route: str) -> bool:
-        return route in _QUEUED_INFERENCE_ROUTES or RouteChecks.is_llm_api_route(route=route)
+        return (
+            route in _QUEUED_INFERENCE_ROUTES
+            or RouteChecks.is_live_session_accept_route(route)
+            or RouteChecks.is_llm_api_route(route=route)
+        )
 
     @staticmethod
     def is_llm_api_route(route: str) -> bool:
@@ -625,6 +694,8 @@ class RouteChecks:
         if RouteChecks.is_raw_provider_fine_tuning_job_route(route=route):
             return False
 
+        outranked_live_control: Final = _live_control_outranked_by_pass_through(route)
+
         if route in openai_routes:
             return True
 
@@ -646,6 +717,8 @@ class RouteChecks:
         # fuzzy match routes like "/v1/threads/thread_49EIN5QF32s4mH20M7GFKdlZ"
         # Check for routes with placeholders or wildcard patterns
         for openai_route in openai_routes:
+            if outranked_live_control and _live_session_route_action(openai_route) in _LIVE_SESSION_CONTROL_ACTIONS:
+                continue
             # Replace placeholders with regex pattern
             # placeholders are written as "/threads/{thread_id}"
             if "{" in openai_route:
