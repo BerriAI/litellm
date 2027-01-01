@@ -3,6 +3,7 @@ import re
 import threading
 import uuid
 from collections.abc import Callable, Iterator, Mapping, Sequence
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack
 from dataclasses import dataclass, replace
 from functools import reduce
@@ -11,8 +12,12 @@ from pathlib import Path
 from types import MappingProxyType
 from typing import Final
 
+import httpx
 import pytest
 import yaml
+from anthropic import Anthropic
+from anthropic.types import Message, MessageParam, ToolParam
+from integration._support.anthropic_thinking import message_events, redacted_events, sse_chunks, thinking_events
 from integration._support.client import Gateway, eventually, gateway_from_environment, list_value, object_value
 from integration._support.process import owned_proxy_process
 from integration._support.wire import Reply, Request, Wire, wire_server
@@ -25,6 +30,7 @@ NAME_FRAGMENT: Final = "Acting"
 EMAIL_PLACEHOLDER: Final = "<EMAIL_1>"
 TOKEN_MAP: Final = "token-map"
 TOKEN_MAP_NAMES: Final = "token-map-names"
+TOKEN_MAP_NUMBER: Final = "token-map-number"
 TOKEN_MAP_PARTLY_MASKED: Final = "token-map-partly-masked"
 TOKEN_MAP_DOMAINS: Final = "token-map-domains"
 TOKEN_MAP_BRACKETED: Final = "token-map-bracketed"
@@ -34,6 +40,7 @@ TOKEN_MAP_QUOTED_TRUE: Final = "token-map-quoted-true"
 TOKEN_MAP_CHECKS_REPLY: Final = "token-map-checks-reply"
 TOKEN_MAP_BLOCKS_REPLY: Final = "token-map-blocks-reply"
 TOKEN_MAP_TURNED_OFF: Final = "token-map-turned-off"
+TOKEN_MAP_IGNORED: Final = "token-map-ignored"
 NO_TOKEN_MAP: Final = "no-token-map"
 TOKEN_MAP_EMPTY: Final = "token-map-empty"
 TOKEN_MAP_MALFORMED: Final = "token-map-malformed"
@@ -48,6 +55,9 @@ REPLY_BLOCKER_IN_CODE: Final = "reply-blocker-in-code"
 BLOCKED_REPLY: Final = "the reply names a recipient"
 HIDDEN_WORD: Final = "[HIDDEN]"
 MODEL: Final = "token-map-model"
+MESSAGES_MODEL: Final = "token-map-messages"
+MESSAGES_SCHEMA_MODEL: Final = "token-map-messages-schema"
+MESSAGES_MCP_MODEL: Final = "token-map-messages-with-mcp"
 DOWN_MODEL: Final = "token-map-down"
 CUT_MODEL: Final = "token-map-cut"
 GUARDED_MODEL: Final = "token-map-guarded"
@@ -73,6 +83,7 @@ REWRITES_STREAMS: Final[Mapping[str, JsonValue]] = MappingProxyType({"streaming_
 RESTORES_AND_REWRITES_STREAMS: Final[Mapping[str, JsonValue]] = MappingProxyType(
     {**REWRITES_STREAMS, "supports_token_map": True}
 )
+MESSAGES_MCP: Final[list[JsonValue]] = [{"type": "url", "name": "contacts", "url": "https://contacts.example.invalid"}]
 MCP_TOOL_THE_PROXY_RUNS: Final[dict[str, JsonValue]] = {
     "type": "mcp",
     "server_label": "crm",
@@ -130,6 +141,8 @@ def _unfinished(text: str, placeholder: str) -> int:
 
 def _found_by(kind: object, text: str) -> dict[str, str]:
     match kind:
+        case "numeric_alias":
+            return {"42": NAME} if NAME in text else {}
         case "names":
             return _numbered([NAME] if NAME in text else [], "NAME")
         case "partly_masked":
@@ -266,6 +279,70 @@ def _complete(identity: str, text: str, call: ToolCall | None, choices: int) -> 
     )
 
 
+def _native_messages(
+    identity: str, text: str, block_input: dict[str, JsonValue], stream: bool, *, partial_input: str | None = None
+) -> Reply:
+    tool: Final[dict[str, JsonValue]] = {
+        "type": "tool_use",
+        "id": "tool_1",
+        "name": "lookup_profile",
+        "input": block_input,
+    }
+    thinking: Final = {"type": "thinking", "thinking": EMAIL_PLACEHOLDER, "signature": EMAIL_PLACEHOLDER}
+    redacted: Final = {"type": "redacted_thinking", "data": EMAIL_PLACEHOLDER}
+    if not stream:
+        return Reply(
+            body=json.dumps(
+                {
+                    "id": identity,
+                    "type": "message",
+                    "role": "assistant",
+                    "model": MESSAGES_MODEL,
+                    "content": [thinking, redacted, {"type": "text", "text": text}, tool],
+                    "stop_reason": "tool_use",
+                    "stop_sequence": None,
+                    "usage": {"input_tokens": 12, "output_tokens": 9},
+                }
+            ).encode()
+        )
+
+    def deltas(
+        index: int, start: dict[str, JsonValue], kind: str, field: str, value: str
+    ) -> tuple[dict[str, JsonValue], ...]:
+        return (
+            {"type": "content_block_start", "index": index, "content_block": start},
+            *(
+                {"type": "content_block_delta", "index": index, "delta": {"type": kind, field: piece}}
+                for piece in _pieces(value, 4)
+            ),
+            {"type": "content_block_stop", "index": index},
+        )
+
+    raw_input: Final = partial_input or json.dumps(block_input)
+    events: Final = message_events(
+        identity,
+        (
+            thinking_events(0, [EMAIL_PLACEHOLDER], [EMAIL_PLACEHOLDER]),
+            redacted_events(1, EMAIL_PLACEHOLDER),
+            deltas(2, {"type": "text", "text": ""}, "text_delta", "text", text),
+            deltas(3, {**tool, "input": {}}, "input_json_delta", "partial_json", raw_input),
+        ),
+    )
+    return Reply(content_type="text/event-stream", chunks=sse_chunks(events))
+
+
+def _schema_reply(sent: str, placeholders: Sequence[str]) -> str:
+    if "bracket-prose" in sent:
+        return "[DOMAIN_1] is missing"
+    if "numeric-prose" in sent:
+        return "[42] is missing"
+    if "numbered-json" in sent:
+        return json.dumps(
+            {"name": "42", "count": 42, "nested": json.dumps({"42": "first", NAME: "second", "value": "42"})}
+        )
+    return json.dumps({"recipients": placeholders})
+
+
 def _provider(fails_once: threading.Event) -> Callable[[Request], Reply]:
     def respond(request: Request) -> Reply:
         if request.method == "GET":
@@ -281,12 +358,18 @@ def _provider(fails_once: threading.Event) -> Callable[[Request], Reply]:
         placeholders: Final = list(dict.fromkeys(_PLACEHOLDERS.findall(sent)))
         identity: Final = "chatcmpl-" + next(iter(_MARKERS.findall(sent)), "unmarked")
         text: Final = (
-            json.dumps({"recipients": placeholders})
-            if "response_format" in body
+            _schema_reply(sent, placeholders)
+            if "response_format" in body or "format" in object_value(body.get("output_config") or {})
             else ""
             if body.get("tools") == TOOLS_CALLED_WITHOUT_A_WORD
             else "Writing to " + " and ".join(placeholders) + "."
         )
+        if request.target.partition("?")[0].endswith("/messages"):
+            block_input: Final[dict[str, JsonValue]] = (
+                {"body": text} if "numbered-json" in sent else {"who": [*placeholders]}
+            )
+            partial: Final = '{"42":"42","count":42,"next":' if "partial-input" in sent else None
+            return _native_messages(identity, text, block_input, bool(body.get("stream")), partial_input=partial)
         split_name: Final = ToolCall("send_", json.dumps({"who": placeholders}), rest_of_name="email")
         logs_next: Final = ToolCall("log_", json.dumps({"to": placeholders}), "call_2", rest_of_name="email")
         call: Final = (
@@ -408,6 +491,29 @@ def rig(tmp_path_factory: pytest.TempPathFactory) -> Iterator[Rig]:
                     **config,
                     "model_list": [
                         _model(MODEL, provider.url),
+                        _model(MESSAGES_MODEL, provider.url, model="anthropic/claude-opus-5-6"),
+                        _model(
+                            MESSAGES_SCHEMA_MODEL,
+                            provider.url,
+                            model="anthropic/claude-opus-5-6",
+                            output_config={
+                                "format": {
+                                    "type": "json_schema",
+                                    "schema": {
+                                        "type": "object",
+                                        "properties": {"recipients": {"type": "array", "items": {"type": "string"}}},
+                                        "required": ["recipients"],
+                                        "additionalProperties": False,
+                                    },
+                                }
+                            },
+                        ),
+                        _model(
+                            MESSAGES_MCP_MODEL,
+                            provider.url,
+                            model="anthropic/claude-opus-5-6",
+                            mcp_servers=MESSAGES_MCP,
+                        ),
                         _model(DOWN_MODEL, provider.url, model=f"openai/{DOWN_MODEL}"),
                         _model(CUT_MODEL, provider.url, model=f"openai/{CUT_MODEL}"),
                         _model(GUARDED_MODEL, provider.url, guardrails=[TOKEN_MAP]),
@@ -428,7 +534,11 @@ def rig(tmp_path_factory: pytest.TempPathFactory) -> Iterator[Rig]:
                         }
                     },
                     "policy_attachments": [{"policy": "permissive", "models": [PERMISSIVE_POLICY_MODEL]}],
-                    "general_settings": {**config["general_settings"], "store_prompts_in_spend_logs": True},
+                    "general_settings": {
+                        **config["general_settings"],
+                        "store_prompts_in_spend_logs": True,
+                        "enable_claude_code_gateway": True,
+                    },
                     "litellm_settings": {
                         **config["litellm_settings"],
                         "callbacks": ["integration._support.redaction_probe.probe"],
@@ -437,8 +547,10 @@ def rig(tmp_path_factory: pytest.TempPathFactory) -> Iterator[Rig]:
                         _moderation(REPLY_MODERATION, moderation.url),
                         _reply_masker(REPLY_MASKER, pii.url),
                         _guardrail(TOKEN_MAP, pii.url),
+                        _guardrail(TOKEN_MAP_IGNORED, pii.url, settings={"supports_token_map": False}),
                         _guardrail(TOKEN_MAP_QUOTED_TRUE, pii.url, settings={"supports_token_map": "true"}),
                         _guardrail(TOKEN_MAP_NAMES, pii.url, kind="names"),
+                        _guardrail(TOKEN_MAP_NUMBER, pii.url, kind="numeric_alias"),
                         _guardrail(TOKEN_MAP_PARTLY_MASKED, pii.url, kind="partly_masked"),
                         _guardrail(TOKEN_MAP_DOMAINS, pii.url, kind="domains"),
                         _guardrail(TOKEN_MAP_BRACKETED, pii.url, kind="bracketed"),
@@ -627,6 +739,204 @@ def test_a_guardrail_balanced_over_two_services_restores_the_reply_and_keeps_the
     assert served.text == f"Writing to {EMAIL}."
     assert "response" not in _guardrail_calls(rig)
     _assert_the_logs_keep_the_placeholders(rig, marker, EMAIL)
+
+
+def _messages(
+    rig: Rig,
+    model: str,
+    marker: str,
+    email: str,
+    *,
+    stream: bool,
+    call_id: str,
+    guardrails: tuple[str, ...] = (TOKEN_MAP, TOKEN_MAP_NAMES),
+    schema: Mapping[str, JsonValue] | None = None,
+) -> Message:
+    messages: Final[tuple[MessageParam, ...]] = ({"role": "user", "content": f"Look up {email} for {NAME} ({marker})"},)
+    tools: Final[tuple[ToolParam, ...]] = (
+        {
+            "type": "custom",
+            "name": "lookup_profile",
+            "input_schema": {"type": "object", "properties": {"who": {"type": "array"}}},
+        },
+    )
+    extra: Final = {
+        "guardrails": list(guardrails),
+        **({"output_config": {"format": {"type": "json_schema", "schema": schema}}} if schema is not None else {}),
+    }
+    with Anthropic(
+        api_key=rig.gateway.key,
+        base_url=str(rig.gateway.client.base_url),
+        max_retries=0,
+        default_headers={"x-litellm-call-id": call_id},
+        http_client=httpx.Client(trust_env=False, timeout=60),
+    ) as client:
+        if stream:
+            with client.messages.stream(
+                model=model, max_tokens=256, messages=messages, tools=tools, extra_body=extra
+            ) as events:
+                return events.get_final_message()
+        return client.messages.create(model=model, max_tokens=256, messages=messages, tools=tools, extra_body=extra)
+
+
+@pytest.mark.parametrize("stream", [False, True], ids=["complete", "streamed"])
+def test_messages_restores_text_and_tool_inputs_and_keeps_provider_and_logs_masked(rig: Rig, stream: bool) -> None:
+    marker: Final = _marker()
+    _ = rig.provider.drain()
+    _ = rig.pii.drain()
+    answer: Final = _messages(rig, MESSAGES_MODEL, marker, EMAIL, stream=stream, call_id=str(uuid.uuid4()))
+    assert [(part.thinking, part.signature) for part in answer.content if part.type == "thinking"] == [
+        (EMAIL_PLACEHOLDER, EMAIL_PLACEHOLDER)
+    ]
+    assert [part.data for part in answer.content if part.type == "redacted_thinking"] == [EMAIL_PLACEHOLDER]
+    assert [part.text for part in answer.content if part.type == "text"] == [f"Writing to {EMAIL} and {NAME}."]
+    assert [(part.name, part.input) for part in answer.content if part.type == "tool_use"] == [
+        ("lookup_profile", {"who": [EMAIL, NAME]})
+    ]
+    sent: Final = _provider_bodies(rig)
+    assert len(sent) == 1 and EMAIL_PLACEHOLDER in sent[0] and EMAIL not in sent[0], sent
+    assert _guardrail_calls(rig) == ["request", "request"]
+    _assert_the_logs_keep_the_placeholders(rig, marker, EMAIL, NAME_FRAGMENT)
+
+
+@pytest.mark.parametrize("stream", [False, True], ids=["complete", "streamed"])
+def test_messages_without_restoration_opt_in_return_the_masked_tool_input(rig: Rig, stream: bool) -> None:
+    _ = rig.pii.drain()
+    answer: Final = _messages(
+        rig, MESSAGES_MODEL, _marker(), EMAIL, stream=stream, call_id=str(uuid.uuid4()), guardrails=(TOKEN_MAP_IGNORED,)
+    )
+    assert [part.input for part in answer.content if part.type == "tool_use"] == [{"who": [EMAIL_PLACEHOLDER]}]
+    assert _guardrail_calls(rig) == ["request"]
+
+
+@pytest.mark.parametrize("stream", [False, True], ids=["complete", "streamed"])
+def test_messages_restore_json_strings_in_the_format_supplied_by_the_deployment(rig: Rig, stream: bool) -> None:
+    marker: Final = _marker()
+
+    def recipients(email: str) -> list[str]:
+        reply: Final = _messages(rig, MESSAGES_SCHEMA_MODEL, marker, email, stream=stream, call_id=str(uuid.uuid4()))
+        text: Final = "".join(part.text for part in reply.content if part.type == "text")
+        return TypeAdapter(dict[str, list[str]]).validate_json(text)["recipients"]
+
+    _ = rig.provider.drain()
+    assert recipients(EMAIL) == [EMAIL, NAME]
+    sent: Final = _provider_bodies(rig)
+    assert len(sent) == 1 and "json_schema" in sent[0]
+    _ = eventually(lambda: recipients(EMAIL), lambda _: not _provider_bodies(rig))
+    assert recipients(OTHER_EMAIL) == [OTHER_EMAIL, NAME]
+    assert not _provider_bodies(rig)
+
+
+@pytest.mark.parametrize("stream", [False, True], ids=["complete", "streamed"])
+def test_messages_restores_a_numeric_alias_only_in_strings(rig: Rig, stream: bool) -> None:
+    reply: Final = _messages(
+        rig,
+        MESSAGES_MODEL,
+        f"numbered-json-{_marker()}",
+        EMAIL,
+        stream=stream,
+        call_id=str(uuid.uuid4()),
+        guardrails=(TOKEN_MAP_NUMBER,),
+        schema={
+            "type": "object",
+            "properties": {"name": {"type": "string"}, "count": {"type": "integer"}, "nested": {"type": "string"}},
+            "required": ["name", "count", "nested"],
+            "additionalProperties": False,
+        },
+    )
+    text: Final = "".join(part.text for part in reply.content if part.type == "text")
+    fields: Final = _JSON.validate_json(text)
+    assert fields["name"] == NAME and fields["count"] == 42
+    (tool,) = (part for part in reply.content if part.type == "tool_use")
+    body: Final = _JSON.validate_json(str(object_value(tool.input)["body"]))
+    expected: Final = {"42": "first", NAME: "second", "value": NAME}
+    assert _JSON.validate_json(str(body["nested"])) == expected
+    assert _JSON.validate_json(str(fields["nested"])) == expected
+
+
+def test_messages_preserves_the_complete_fields_of_truncated_tool_input(rig: Rig) -> None:
+    reply: Final = _messages(
+        rig,
+        MESSAGES_MODEL,
+        f"partial-input-{_marker()}",
+        EMAIL,
+        stream=True,
+        call_id=str(uuid.uuid4()),
+        guardrails=(TOKEN_MAP_NUMBER,),
+    )
+    assert [part.input for part in reply.content if part.type == "tool_use"] == [{"42": NAME, "count": 42}]
+
+
+@pytest.mark.parametrize("stream", [False, True], ids=["complete", "streamed"])
+@pytest.mark.parametrize(
+    ("marker", "guard", "expected"),
+    [
+        ("bracket-prose", TOKEN_MAP_DOMAINS, EMAIL.partition("@")[2] + " is missing"),
+        ("numeric-prose", TOKEN_MAP_NUMBER, "[" + json.dumps(NAME, ensure_ascii=False)[1:-1] + "] is missing"),
+    ],
+)
+def test_messages_restores_prose_starting_with_an_array_after_requesting_json(
+    rig: Rig, stream: bool, marker: str, guard: str, expected: str
+) -> None:
+    message: Final = _messages(
+        rig,
+        MESSAGES_SCHEMA_MODEL,
+        f"{marker}-{_marker()}",
+        EMAIL,
+        stream=stream,
+        call_id=str(uuid.uuid4()),
+        guardrails=(guard,),
+    )
+    assert "".join(block.text for block in message.content if block.type == "text") == expected
+
+
+@pytest.mark.parametrize("stream", [False, True], ids=["complete", "streamed"])
+def test_messages_checks_the_masked_reply_before_the_client_receives_the_value(rig: Rig, stream: bool) -> None:
+    _ = rig.moderation.drain()
+    _ = rig.pii.drain()
+    answer: Final = _messages(
+        rig,
+        MESSAGES_MODEL,
+        _marker(),
+        EMAIL,
+        stream=stream,
+        call_id=str(uuid.uuid4()),
+        guardrails=(TOKEN_MAP, REPLY_MODERATION),
+    )
+    assert [part.input for part in answer.content if part.type == "tool_use"] == [{"who": [EMAIL]}]
+    assert _guardrail_calls(rig) == ["request"]
+    checks: Final = [item.body.decode() for item in rig.moderation.drain()]
+    assert checks and any(EMAIL_PLACEHOLDER in checked for checked in checks)
+    assert all(EMAIL not in checked for checked in checks)
+
+
+@pytest.mark.parametrize("stream", [False, True], ids=["complete", "streamed"])
+def test_cached_messages_use_the_readers_token_map(rig: Rig, stream: bool) -> None:
+    marker: Final = _marker()
+
+    def lookup(email: str) -> list[object]:
+        result: Final = _messages(rig, MESSAGES_MODEL, marker, email, stream=stream, call_id=str(uuid.uuid4()))
+        return [part.input for part in result.content if part.type == "tool_use"]
+
+    _ = rig.provider.drain()
+    assert lookup(EMAIL) == [{"who": [EMAIL, NAME]}]
+    assert _provider_bodies(rig)
+    _ = eventually(lambda: lookup(EMAIL), lambda _: not _provider_bodies(rig))
+    assert lookup(OTHER_EMAIL) == [{"who": [OTHER_EMAIL, NAME]}]
+    assert not _provider_bodies(rig)
+
+
+@pytest.mark.parametrize("stream", [False, True], ids=["complete", "streamed"])
+def test_messages_sharing_a_call_id_and_alias_restore_each_requests_own_value(rig: Rig, stream: bool) -> None:
+    call_id: Final = str(uuid.uuid4())
+
+    def restored(email: str) -> list[object]:
+        answer: Final = _messages(rig, MESSAGES_MODEL, _marker(), email, stream=stream, call_id=call_id)
+        return [part.input for part in answer.content if part.type == "tool_use"]
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        answers: Final = tuple(pool.map(restored, (EMAIL, OTHER_EMAIL)))
+    assert answers == ([{"who": [EMAIL, NAME]}], [{"who": [OTHER_EMAIL, NAME]}])
 
 
 @pytest.mark.parametrize("stream", [False, True], ids=["complete", "streamed"])
@@ -850,6 +1160,20 @@ def test_a_cached_reply_is_restored_with_the_values_of_the_request_that_reads_it
     ("path", "body", "guardrail"),
     [
         (
+            "/v1/messages",
+            {
+                "model": MESSAGES_MCP_MODEL,
+                "messages": [{"role": "user", "content": f"Email {EMAIL}"}],
+                "max_tokens": 64,
+            },
+            TOKEN_MAP,
+        ),
+        (
+            "/claude_code_gateway/v1/messages",
+            {"model": MESSAGES_MODEL, "messages": [{"role": "user", "content": f"Email {EMAIL}"}], "max_tokens": 64},
+            TOKEN_MAP,
+        ),
+        (
             "/v1/chat/completions",
             {
                 "messages": [{"role": "user", "content": f"Email {EMAIL}"}],
@@ -898,10 +1222,20 @@ def test_a_cached_reply_is_restored_with_the_values_of_the_request_that_reads_it
             {"model": PERMISSIVE_POLICY_MODEL, "messages": [{"role": "user", "content": f"Email {EMAIL}"}]},
             TOKEN_MAP,
         ),
-        ("/v1/responses", {"input": f"Email {EMAIL}"}, TOKEN_MAP),
-        ("/v1/messages", {"messages": [{"role": "user", "content": f"Email {EMAIL}"}], "max_tokens": 64}, TOKEN_MAP),
+        ("/v1/responses", {"input": f"Email {EMAIL}", "background": True}, TOKEN_MAP),
+        (
+            "/v1/messages",
+            {
+                "messages": [{"role": "user", "content": f"Email {EMAIL}"}],
+                "max_tokens": 64,
+                "mcp_servers": MESSAGES_MCP,
+            },
+            TOKEN_MAP,
+        ),
     ],
     ids=[
+        "messages_mcp_on_model",
+        "claude_code_gateway",
         "legacy_functions",
         "custom_tool",
         "mcp_tool_the_proxy_runs_itself",
@@ -910,8 +1244,8 @@ def test_a_cached_reply_is_restored_with_the_values_of_the_request_that_reads_it
         "legacy_functions_set_on_the_model",
         "one_reply_from_each_of_two_models",
         "policy_that_lets_a_failed_guardrail_through",
-        "responses_api",
-        "messages_api",
+        "responses_background",
+        "messages_mcp",
     ],
 )
 def test_a_token_map_the_reply_cannot_use_refuses_the_request_before_the_model_is_called(

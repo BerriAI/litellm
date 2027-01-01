@@ -428,6 +428,7 @@ if TYPE_CHECKING:
     ProxyConfig = _ProxyConfig
 else:
     ProxyConfig = Any
+from litellm.litellm_core_utils.guardrail_token_map import NativeTokenMapRoute
 from litellm.litellm_core_utils.total_deadline import (
     TOTAL_TIMEOUT_FIELD,
     TOTAL_TIMEOUT_HEADER,
@@ -444,6 +445,7 @@ from litellm.proxy.anthropic_endpoints.answered_status import with_answered_stat
 from litellm.proxy.anthropic_endpoints.streaming_model_restamp import (
     AnthropicStreamModelRestamper,
 )
+from litellm.proxy.anthropic_endpoints.token_map import client_messages_stream
 from litellm.proxy.litellm_pre_call_utils import (
     ROUTER_SCHEDULED_ROUTE_TYPES,
     SCHEDULER_PRIORITY_HEADER,
@@ -3769,7 +3771,15 @@ def _stream_chunk_text(proxy_logging_obj: ProxyLogging, chunk: object) -> str:
 
 
 class ProxyBaseLLMRequestProcessing:
-    def __init__(self, data: dict, served_model: str | None = None, route_type: str | None = None):
+    def __init__(
+        self,
+        data: dict,
+        served_model: str | None = None,
+        route_type: str | None = None,
+        *,
+        native_token_map_route: NativeTokenMapRoute | None = None,
+    ):
+        self._native_token_map_route: Final = native_token_map_route
         self.data = data
         self.served_model = served_model
         self.dashboard_fallback_model: str | None = None
@@ -4199,6 +4209,8 @@ class ProxyBaseLLMRequestProcessing:
         )
 
         self.data["litellm_logging_obj"] = logging_obj
+        if self._native_token_map_route is not None:
+            logging_obj.guardrail_token_maps.native_route = self._native_token_map_route
         raise_if_body_param_mistyped(route_type, _REQUEST_FIELDS.validate_python(self.data))
 
         # Merge model-level guardrails before pre_call_hook so DB/UI-configured
@@ -6800,7 +6812,7 @@ class ProxyBaseLLMRequestProcessing:
             block_reply.record(frame)
             return frame
 
-        return wrap_sse_stream_with_keepalive_pings(
+        masked: Final = wrap_sse_stream_with_keepalive_pings(
             stream=ProxyBaseLLMRequestProcessing.async_streaming_data_generator(
                 response=response,
                 user_api_key_dict=user_api_key_dict,
@@ -6819,6 +6831,8 @@ class ProxyBaseLLMRequestProcessing:
             error_frame_after_start=_anthropic_refusal_sse_frame,
             holds_first_ping=lambda: getattr(response, "awaits_fallback", False) is True,
         )
+
+        return client_messages_stream(masked, request_data)
 
     process_chunk_with_cost_injection = staticmethod(process_chunk_with_cost_injection)
     _process_chunk_with_cost_injection = process_chunk_with_cost_injection
