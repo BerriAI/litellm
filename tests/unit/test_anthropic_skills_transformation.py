@@ -11,6 +11,7 @@ from unittest.mock import MagicMock, patch
 import httpx
 import pytest
 
+import litellm
 from litellm.constants import ANTHROPIC_SKILLS_API_BETA_VERSION
 from litellm.llms.anthropic.skills.transformation import AnthropicSkillsConfig
 from litellm.types.llms.anthropic_skills import (
@@ -171,13 +172,12 @@ class TestAnthropicSkillsConfigHeaderValidation:
             )
         assert headers["anthropic-beta"] == ANTHROPIC_SKILLS_API_BETA_VERSION
 
-    def test_raises_without_api_key(self):
-        with patch(
-            "litellm.llms.anthropic.common_utils.AnthropicModelInfo.get_api_key",
-            return_value=None,
-        ):
-            with pytest.raises(ValueError, match="ANTHROPIC_API_KEY"):
-                self.config.validate_environment(headers={}, litellm_params=self._make_litellm_params(api_key=None))
+    def test_missing_credentials_are_a_401_naming_the_env_vars(self, monkeypatch: pytest.MonkeyPatch):
+        monkeypatch.delenv("ANTHROPIC_API_KEY", raising=False)
+        monkeypatch.delenv("ANTHROPIC_AUTH_TOKEN", raising=False)
+        with pytest.raises(litellm.AuthenticationError, match="ANTHROPIC_API_KEY or ANTHROPIC_AUTH_TOKEN") as exc:
+            litellm.list_skills(custom_llm_provider="anthropic")
+        assert exc.value.status_code == 401
 
 
 class TestAnthropicSkillsConfigCreateRequestTransformation:
