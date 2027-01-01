@@ -1591,6 +1591,30 @@ async def test_dual_cache_caching_batch_get_cache():
         assert mock_async_get_cache.call_count == 1
 
 
+@pytest.mark.parametrize(
+    "value",
+    [
+        pytest.param([11, 22], id="token-ids"),
+        pytest.param([{"type": "text", "text": "hi"}, "x"], id="content-block-first"),
+        pytest.param({"type": "text", "text": "hi"}, id="individual-content-block"),
+    ],
+)
+def test_embedding_cache_retires_both_sides_of_an_ambiguous_input_key(value: object) -> None:
+    cache: Final = Cache(type="local")
+    text: Final = str(value)
+    legacy_key: Final = hashlib.sha256(f"model: minput: {text}".encode()).hexdigest()
+    cache.add_cache({"source": "ambiguous"}, cache_key=legacy_key)
+
+    assert cache.get_cache(cache_key=legacy_key) == {"source": "ambiguous"}
+    assert cache.get_cache(model="m", input=value) is None
+    assert cache.get_cache(model="m", input=text) is None
+
+    cache.add_cache({"source": "structured"}, model="m", input=value)
+    cache.add_cache({"source": "literal"}, model="m", input=text)
+    assert cache.get_cache(model="m", input=value) == {"source": "structured"}
+    assert cache.get_cache(model="m", input=text) == {"source": "literal"}
+
+
 def test_get_cache_key():
     from litellm.caching.caching import Cache
 
@@ -1644,13 +1668,11 @@ def test_get_cache_key():
 
         print(embedding_cache_key)
 
-        embedding_cache_key_str = "model: azure/text-embedding-ada-002input: ['hi who is ishaan']"
+        embedding_cache_key_str = "model: azure/text-embedding-ada-002input_list: ['hi who is ishaan']"
         hash_object = hashlib.sha256(embedding_cache_key_str.encode())
         # Hexadecimal representation of the hash
         hash_hex = hash_object.hexdigest()
-        assert embedding_cache_key == hash_hex, (
-            f"{embedding_cache_key} != 'model: azure/text-embedding-ada-002input: ['hi who is ishaan']'. The same kwargs should have the same cache key across runs"
-        )
+        assert embedding_cache_key == hash_hex, f"{embedding_cache_key} != {hash_hex} for {embedding_cache_key_str}"
 
         # Proxy - embedding cache, test if embedding key, gets model_group and not model
         embedding_cache_key_2 = cache_instance.get_cache_key(
@@ -1703,7 +1725,7 @@ def test_get_cache_key():
         )
 
         print(embedding_cache_key_2)
-        embedding_cache_key_str_2 = "model: EMBEDDING_MODEL_GROUPinput: ['hi who is ishaan']"
+        embedding_cache_key_str_2 = "model: EMBEDDING_MODEL_GROUPinput_list: ['hi who is ishaan']"
         hash_object = hashlib.sha256(embedding_cache_key_str_2.encode())
         # Hexadecimal representation of the hash
         hash_hex = hash_object.hexdigest()

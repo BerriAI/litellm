@@ -66,7 +66,13 @@ from litellm.caching.caching_handler import _PENDING_CACHE_WRITES
 from litellm import CustomLLM
 from litellm.integrations.custom_logger import CustomLogger
 from litellm.types.caching import EMBEDDING_CACHE_FORMAT_VERSION
-from litellm.types.utils import ChatCompletionTokenLogprob, Choices, Message, PromptTokensDetailsWrapper, RebuiltStreamLogprobs
+from litellm.types.utils import (
+    ChatCompletionTokenLogprob,
+    Choices,
+    Message,
+    PromptTokensDetailsWrapper,
+    RebuiltStreamLogprobs,
+)
 from litellm.utils import token_counter
 from types import MappingProxyType
 from litellm.litellm_core_utils.hidden_params import served_from_cache
@@ -3332,6 +3338,44 @@ async def test_sync_embedding_does_not_serve_one_per_input_vector_for_several_in
 
     assert len(length_embedder.provider_calls) == 2, length_embedder.provider_calls
     assert [item["embedding"] for item in fetched.data] == [[2.0], [2.0]]
+
+
+@pytest.mark.parametrize(
+    "batch",
+    [
+        pytest.param(["red", "blue"], id="texts"),
+        pytest.param(["red"], id="single-text-batch"),
+        pytest.param([[11, 22], [33]], id="token-arrays"),
+    ],
+)
+@pytest.mark.parametrize("text_first", [True, False], ids=["text-first", "batch-first"])
+def test_sync_embedding_cache_distinguishes_a_batch_from_text_that_looks_like_it(
+    length_embedder: _LengthEmbedder, batch: list[str] | list[list[int]], text_first: bool
+) -> None:
+    text: Final = str(batch)
+    sequence: Final = (text, batch) if text_first else (batch, text)
+    for value in sequence * 2:
+        response = litellm.embedding(model=_EMBEDDER_MODEL, input=value)
+        documents = [value] if isinstance(value, str) else value
+        assert [row["embedding"] for row in response.data] == [[float(len(doc))] for doc in documents]
+
+    assert length_embedder.provider_calls == sequence
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("text_first", [True, False], ids=["text-first", "tokens-first"])
+async def test_async_embedding_cache_distinguishes_a_token_batch_from_its_literal_text(
+    length_embedder: _LengthEmbedder, text_first: bool
+) -> None:
+    text: Final = ["[11, 22]"]
+    tokens: Final = [[11, 22]]
+    sequence: Final = (text, tokens) if text_first else (tokens, text)
+    for value in sequence * 2:
+        response = await litellm.aembedding(model=_EMBEDDER_MODEL, input=value)
+        await asyncio.gather(*_PENDING_CACHE_WRITES)
+        assert [row["embedding"] for row in response.data] == [[float(len(value[0]))]]
+
+    assert length_embedder.provider_calls == sequence
 
 
 @pytest.mark.parametrize("request_input", [pytest.param("x", id="string"), pytest.param(["a", "bb"], id="list")])

@@ -301,6 +301,17 @@ def _level_holds_large_str(level: tuple[object, ...], visited: frozenset[int], d
     return _level_holds_large_str(children, visited.union(fresh), depth + 1)
 
 
+def _input_key_field(value: object) -> str:
+    """Retire both sides of a legacy key shared by a structured input and its literal text."""
+    if isinstance(value, list):
+        return "input_list"
+    if isinstance(value, dict):
+        return "input_dict"
+    if isinstance(value, str) and len(value) >= 2 and value[0] + value[-1] in ("[]", "{}"):
+        return "input_text"
+    return "input"
+
+
 def _format_fragments(value: object) -> Iterator[str]:
     if type(value) not in _WALKED_TYPES:
         yield f"{value}"
@@ -1001,7 +1012,7 @@ class Cache:
     def _cache_key_fragments(self, kwargs: dict[str, object]) -> Iterator[str]:
         is_semantic_cache: Final = self._is_semantic_cache()
         for param, param_value in self._keyed_param_values(kwargs, is_semantic_cache):
-            yield f"{param}: "
+            yield f"{_input_key_field(param_value) if param == 'input' else param}: "
             yield from _format_fragments(param_value)
         if is_semantic_cache:
             yield self._get_semantic_cache_tenant_scope(kwargs)
