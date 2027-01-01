@@ -13309,6 +13309,7 @@ class ProviderConfigManager:
             ParallelAISearchConfig,
         )
         from litellm.llms.perplexity.search.transformation import PerplexitySearchConfig
+        from litellm.llms.querit.search.transformation import QueritSearchConfig
         from litellm.llms.searchapi.search.transformation import SearchAPIConfig
         from litellm.llms.searxng.search.transformation import SearXNGSearchConfig
         from litellm.llms.seltz.search.transformation import SeltzSearchConfig
@@ -13342,6 +13343,7 @@ class ProviderConfigManager:
             SearchProviders.NIMBLE: NimbleSearchConfig,
             SearchProviders.BING_GROUNDING: BingGroundingSearchConfig,
             SearchProviders.WEBIQ: WebIQSearchConfig,
+            SearchProviders.QUERIT: QueritSearchConfig,
             SearchProviders.DEEPSEEK: DeepSeekSearchConfig,
             SearchProviders.XAI: XAISearchConfig,
             SearchProviders.LITELLM_PROXY: LiteLLMProxySearchConfig,
