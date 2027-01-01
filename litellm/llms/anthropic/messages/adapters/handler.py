@@ -21,6 +21,7 @@ from litellm.constants import OPENAI_CHAT_COMPLETION_PARAMS
 from litellm.litellm_core_utils.asyncify import run_async_function
 from litellm.litellm_core_utils.core_helpers import as_object_list, as_str_mapping, drops_unsupported_params
 from litellm.litellm_core_utils.dot_notation_indexing import delete_nested_value
+from litellm.litellm_core_utils.fallback_utils import MESSAGES_FIELDS_LEFT_OUT_OF_RESPONSES_KWARG, uses_fallbacks
 from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLoggingObject
 from litellm.litellm_core_utils.model_param_helper import peek_reasoning_summary_aliases
 from litellm.litellm_core_utils.prompt_templates.reasoning_utils import (
@@ -1194,9 +1195,14 @@ class LiteLLMMessagesToCompletionTransformationHandler:
         if chat_reasoning is not None and chat_reasoning.summary is not None:
             completion_kwargs["reasoning_summary"] = chat_reasoning.summary
 
-        for unsendable_field in _fields_the_responses_bridge_cannot_send(completion_kwargs):
+        left_out: Final = {
+            field: completion_kwargs[field] for field in _fields_the_responses_bridge_cannot_send(completion_kwargs)
+        }
+        for unsendable_field in left_out:
             verbose_logger.debug("Dropping /v1/messages field %s, the Responses API has none", unsendable_field)
             del completion_kwargs[unsendable_field]
+        if left_out and uses_fallbacks(completion_kwargs):
+            completion_kwargs[MESSAGES_FIELDS_LEFT_OUT_OF_RESPONSES_KWARG] = left_out
 
         return completion_kwargs, tool_name_mapping
 
