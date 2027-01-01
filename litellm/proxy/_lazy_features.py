@@ -553,7 +553,15 @@ def _serves_every_path(feat: LazyFeature, path: str) -> bool:
 
 
 def limit_lazy_paths(app: "FastAPI", serves: LazyPathFilter) -> None:
+    """Applies to features that loaded during startup as well as to those that load later."""
+    by_module: Final = MappingProxyType({feat.module_path: feat for feat in _attached_features(app)})
     app.state.serves_lazy_path = serves  # rebind-ok: the app owns which lazy paths it serves
+    app.state.lazy_routes = MappingProxyType(  # rebind-ok: the app owns the record of which routes each feature added
+        {
+            module_path: tuple(r for r in routes if serves(by_module[module_path], str(getattr(r, "path", ""))))
+            for module_path, routes in _lazy_routes(app).items()
+        }
+    )
 
 
 def lazy_path_filter(app: "FastAPI") -> LazyPathFilter:
@@ -726,10 +734,10 @@ def register_all_features(app: "FastAPI", features: tuple[LazyFeature, ...] = LA
 
 
 def attach_lazy_features(app: "FastAPI", features: tuple[LazyFeature, ...] = LAZY_FEATURES) -> None:
+    app.state.lazy_features = features  # rebind-ok: the app owns its configured lazy router registry
     if lazy_routes_disabled():
         app.router.lifespan_context = _register_all_on_startup(app.router.lifespan_context, features)
         return
-    app.state.lazy_features = features  # rebind-ok: the app owns its configured lazy router registry
     include_router(app, _make_warmup_router(app, features), RouteCategory.DATAPLANE_LOCAL)
     app.add_middleware(LazyFeatureMiddleware, fastapi_app=app, features=features)
 
@@ -739,13 +747,16 @@ class _LazyFeaturesState(Protocol):
     def lazy_features(self) -> tuple[LazyFeature, ...]: ...
 
 
-async def load_lazy_features(app: "FastAPI", names: frozenset[str]) -> None:
+def _attached_features(app: "FastAPI") -> tuple[LazyFeature, ...]:
     state: Final = app.state
-    if not has_attributes(state, _LazyFeaturesState, "lazy_features"):
-        return
-    for feat in state.lazy_features:
+    return state.lazy_features if has_attributes(state, _LazyFeaturesState, "lazy_features") else ()
+
+
+async def load_lazy_features(app: "FastAPI", names: frozenset[str]) -> None:
+    features: Final = _attached_features(app)
+    for feat in features:
         if feat.name in names and feat.module_path not in _lazy_loaded(app):
-            await _force_load(app, feat, state.lazy_features)
+            await _force_load(app, feat, features)
 
 
 def _register_all_on_startup(inner: "Lifespan[FastAPI]", features: tuple[LazyFeature, ...]) -> "Lifespan[FastAPI]":

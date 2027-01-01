@@ -62,6 +62,7 @@ from litellm.proxy._lazy_features import (
     attach_lazy_features,
     inject_lazy_stubs,
     lazy_path_filter,
+    load_lazy_features,
     loaded_lazy_modules,
 )
 from litellm.proxy._types import UserAPIKeyAuth
@@ -192,6 +193,26 @@ def test_backend_leaves_lazy_inference_routes_to_the_gateway(
             for path in ("/guardrails/list", "/search_tools/list", "/mcp-rest/tools/list")
         }
         assert kept == dict.fromkeys(kept, 405)
+
+
+@pytest.mark.parametrize("eager", (False, True), ids=("lazy", "eager"))
+def test_backend_serves_admin_features_that_loaded_during_startup(monkeypatch: pytest.MonkeyPatch, eager: bool) -> None:
+    monkeypatch.setenv("LITELLM_DISABLE_LAZY_ROUTES", str(eager).lower())
+
+    @asynccontextmanager
+    async def preloading_lifespan(application: FastAPI) -> AsyncGenerator[None, None]:
+        await load_lazy_features(application, frozenset({"skill_hub", "guardrails", "anthropic_passthrough"}))
+        yield
+
+    application: Final = FastAPI(lifespan=preloading_lifespan)
+    attach_lazy_features(application)
+    application.router.lifespan_context = partial(_backend_lifespan, lifespan=application.router.lifespan_context)
+    expected: Final = {"/skill-hub/skills": 405, "/guardrails/list": 405, "/v1/messages": 404}
+    with TestClient(application) as client:
+        assert {path: client.options(path).status_code for path in expected} == expected
+        assert client.options("/search_tools/list").status_code == 405
+        after_another_load: Final = {path: client.options(path).status_code for path in expected}
+        assert after_another_load == expected
 
 
 @_SERVES_LAZY_INFERENCE
