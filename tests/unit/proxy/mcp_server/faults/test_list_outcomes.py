@@ -428,8 +428,8 @@ def _rate_limited_error(retry_after: str | None = None) -> httpx.HTTPStatusError
 
 
 @pytest.mark.asyncio
-async def test_retry_upstream_rate_limit_backs_off_then_reraises() -> None:
-    from litellm.proxy.mcp_server.faults.list_outcomes import retry_upstream_rate_limit
+async def test_retry_transient_list_failure_backs_off_then_reraises() -> None:
+    from litellm.proxy.mcp_server.faults.list_outcomes import retry_transient_list_failure
 
     sleeps: Final[list[float]] = []
     calls: Final[list[httpx.HTTPStatusError]] = []
@@ -444,7 +444,7 @@ async def test_retry_upstream_rate_limit_backs_off_then_reraises() -> None:
 
     expected_error: Final = pytest.raises(httpx.HTTPStatusError)
     with expected_error as exc_info:
-        await retry_upstream_rate_limit(
+        await retry_transient_list_failure(
             always_limited,
             "srv",
             max_retries=3,
@@ -460,8 +460,8 @@ async def test_retry_upstream_rate_limit_backs_off_then_reraises() -> None:
 
 
 @pytest.mark.asyncio
-async def test_retry_upstream_rate_limit_honors_retry_after_up_to_cap() -> None:
-    from litellm.proxy.mcp_server.faults.list_outcomes import retry_upstream_rate_limit
+async def test_retry_transient_list_failure_honors_retry_after_up_to_cap() -> None:
+    from litellm.proxy.mcp_server.faults.list_outcomes import retry_transient_list_failure
 
     sleeps: Final[list[float]] = []
 
@@ -472,7 +472,7 @@ async def test_retry_upstream_rate_limit_honors_retry_after_up_to_cap() -> None:
         raise _rate_limited_error("120")
 
     with pytest.raises(httpx.HTTPStatusError):
-        await retry_upstream_rate_limit(
+        await retry_transient_list_failure(
             always_limited,
             "srv",
             max_retries=3,
@@ -486,11 +486,11 @@ async def test_retry_upstream_rate_limit_honors_retry_after_up_to_cap() -> None:
 
 
 @pytest.mark.asyncio
-async def test_retry_upstream_rate_limit_parses_http_date_retry_after() -> None:
+async def test_retry_transient_list_failure_parses_http_date_retry_after() -> None:
     import email.utils
     import time
 
-    from litellm.proxy.mcp_server.faults.list_outcomes import retry_upstream_rate_limit
+    from litellm.proxy.mcp_server.faults.list_outcomes import retry_transient_list_failure
 
     sleeps: Final[list[float]] = []
     attempts: Final[list[None]] = []
@@ -505,7 +505,7 @@ async def test_retry_upstream_rate_limit_parses_http_date_retry_after() -> None:
         raise _rate_limited_error("abc")
 
     with pytest.raises(httpx.HTTPStatusError):
-        await retry_upstream_rate_limit(
+        await retry_transient_list_failure(
             limited,
             "srv",
             max_retries=3,
@@ -520,8 +520,8 @@ async def test_retry_upstream_rate_limit_parses_http_date_retry_after() -> None:
 
 
 @pytest.mark.asyncio
-async def test_retry_upstream_rate_limit_passes_through_non_429() -> None:
-    from litellm.proxy.mcp_server.faults.list_outcomes import retry_upstream_rate_limit
+async def test_retry_transient_list_failure_passes_through_non_429() -> None:
+    from litellm.proxy.mcp_server.faults.list_outcomes import retry_transient_list_failure
 
     sleeps: Final[list[float]] = []
     calls = 0
@@ -537,7 +537,7 @@ async def test_retry_upstream_rate_limit_passes_through_non_429() -> None:
 
     expected_error: Final = pytest.raises(ValueError, match="broken")
     with expected_error as exc_info:
-        await retry_upstream_rate_limit(
+        await retry_transient_list_failure(
             broken, "srv", max_retries=3, base_delay=0.5, max_delay=5.0, sleep=record, jitter=lambda: 0.0
         )
 
@@ -547,8 +547,8 @@ async def test_retry_upstream_rate_limit_passes_through_non_429() -> None:
 
 
 @pytest.mark.asyncio
-async def test_retry_upstream_rate_limit_negative_max_retries_is_a_single_attempt() -> None:
-    from litellm.proxy.mcp_server.faults.list_outcomes import retry_upstream_rate_limit
+async def test_retry_transient_list_failure_negative_max_retries_is_a_single_attempt() -> None:
+    from litellm.proxy.mcp_server.faults.list_outcomes import retry_transient_list_failure
 
     sleeps: Final[list[float]] = []
     calls = 0
@@ -564,7 +564,7 @@ async def test_retry_upstream_rate_limit_negative_max_retries_is_a_single_attemp
 
     expected_error: Final = pytest.raises(httpx.HTTPStatusError)
     with expected_error as exc_info:
-        await retry_upstream_rate_limit(
+        await retry_transient_list_failure(
             always_limited,
             "srv",
             max_retries=-1,
@@ -581,7 +581,7 @@ async def test_retry_upstream_rate_limit_negative_max_retries_is_a_single_attemp
 
 @pytest.mark.asyncio
 async def test_retry_deadline_skips_sleep_that_would_pass_deadline() -> None:
-    from litellm.proxy.mcp_server.faults.list_outcomes import retry_upstream_rate_limit
+    from litellm.proxy.mcp_server.faults.list_outcomes import retry_transient_list_failure
 
     now: Final[list[float]] = [100.0]
     sleeps: Final[list[float]] = []
@@ -598,7 +598,7 @@ async def test_retry_deadline_skips_sleep_that_would_pass_deadline() -> None:
 
     expected_error: Final = pytest.raises(httpx.HTTPStatusError)
     with expected_error as exc_info:
-        await retry_upstream_rate_limit(
+        await retry_transient_list_failure(
             always_limited,
             "srv",
             max_retries=3,
@@ -619,7 +619,7 @@ async def test_retry_deadline_skips_sleep_that_would_pass_deadline() -> None:
 async def test_retry_attempt_is_interrupted_at_deadline() -> None:
     import anyio
 
-    from litellm.proxy.mcp_server.faults.list_outcomes import retry_upstream_rate_limit
+    from litellm.proxy.mcp_server.faults.list_outcomes import retry_transient_list_failure
 
     calls = 0
     failure: Final = _rate_limited_error("0")
@@ -634,7 +634,7 @@ async def test_retry_attempt_is_interrupted_at_deadline() -> None:
     expected_error: Final = pytest.raises(httpx.HTTPStatusError)
     with anyio.fail_after(5):
         with expected_error as exc_info:
-            await retry_upstream_rate_limit(
+            await retry_transient_list_failure(
                 fetch, "srv", max_retries=3, base_delay=0.0, max_delay=5.0, deadline_seconds=0.2
             )
 
@@ -645,13 +645,13 @@ async def test_retry_attempt_is_interrupted_at_deadline() -> None:
 async def test_retry_deadline_does_not_bound_first_attempt() -> None:
     import anyio
 
-    from litellm.proxy.mcp_server.faults.list_outcomes import retry_upstream_rate_limit
+    from litellm.proxy.mcp_server.faults.list_outcomes import retry_transient_list_failure
 
     async def slow() -> str:
         await anyio.sleep(0.15)
         return "tools"
 
-    result: Final = await retry_upstream_rate_limit(
+    result: Final = await retry_transient_list_failure(
         slow, "srv", max_retries=3, base_delay=0.5, max_delay=5.0, deadline_seconds=0.05
     )
 
@@ -659,10 +659,10 @@ async def test_retry_deadline_does_not_bound_first_attempt() -> None:
 
 
 @pytest.mark.asyncio
-async def test_retry_upstream_rate_limit_never_retries_cancellation() -> None:
+async def test_retry_transient_list_failure_never_retries_cancellation() -> None:
     import asyncio
 
-    from litellm.proxy.mcp_server.faults.list_outcomes import retry_upstream_rate_limit
+    from litellm.proxy.mcp_server.faults.list_outcomes import retry_transient_list_failure
 
     sleeps: Final[list[float]] = []
     calls = 0
@@ -676,12 +676,84 @@ async def test_retry_upstream_rate_limit_never_retries_cancellation() -> None:
         raise asyncio.CancelledError()
 
     with pytest.raises(asyncio.CancelledError):
-        await retry_upstream_rate_limit(
+        await retry_transient_list_failure(
             cancelled, "srv", max_retries=3, base_delay=0.5, max_delay=5.0, sleep=record, jitter=lambda: 0.0
         )
 
     assert calls == 1
     assert sleeps == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "failure",
+    (
+        MCPError(code=CONNECTION_CLOSED, message="Connection closed"),
+        httpx2.RemoteProtocolError("peer closed connection without sending complete message body"),
+        RuntimeError("MCP response stream failed"),
+    ),
+)
+async def test_connection_closed_listing_retries_once_and_recovers(failure: Exception) -> None:
+    from litellm.proxy.mcp_server.faults.list_outcomes import retry_transient_list_failure
+
+    calls = 0
+
+    async def flaky() -> str:
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            raise failure
+        return "tools"
+
+    result: Final = await retry_transient_list_failure(flaky, "srv")
+
+    assert result == "tools"
+    assert calls == 2
+
+
+@pytest.mark.asyncio
+async def test_connection_closed_listing_raises_after_the_one_retry() -> None:
+    from litellm.proxy.mcp_server.faults.list_outcomes import retry_transient_list_failure
+
+    failures: Final = (
+        MCPError(code=CONNECTION_CLOSED, message="Connection closed"),
+        MCPError(code=CONNECTION_CLOSED, message="Connection closed"),
+    )
+    calls = 0
+
+    async def down() -> str:
+        nonlocal calls
+        calls += 1
+        raise failures[calls - 1]
+
+    with pytest.raises(MCPError) as exc_info:
+        await retry_transient_list_failure(down, "srv")
+
+    assert exc_info.value is failures[1]
+    assert calls == 2
+    assert classify_list_exception(exc_info.value).tag == "unreachable"
+
+
+@pytest.mark.asyncio
+async def test_oversized_sse_event_is_not_retried_as_connection_closed() -> None:
+    from litellm.proxy.mcp_server.faults.list_outcomes import retry_transient_list_failure
+
+    failure: Final = MCPError(
+        code=CONNECTION_CLOSED,
+        message="SSE stream failed: Server-sent event exceeded the 1024 byte limit.",
+    )
+    calls = 0
+
+    async def oversized() -> str:
+        nonlocal calls
+        calls += 1
+        raise failure
+
+    with pytest.raises(MCPError) as exc_info:
+        await retry_transient_list_failure(oversized, "srv")
+
+    assert exc_info.value is failure
+    assert calls == 1
 
 
 def test_listing_failed_outright_only_when_every_server_faulted_non_auth() -> None:

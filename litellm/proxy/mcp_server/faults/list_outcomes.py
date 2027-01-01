@@ -198,6 +198,24 @@ def _sse_event_limit(exc: BaseException) -> int | None:
     return int(matched[1]) if matched is not None else None
 
 
+def _connection_closed_list_failure(exc: BaseException) -> bool:
+    """True when the listing died because the connection closed under it, as happens when a
+    sibling session's teardown ends a shared response stream, rather than because the upstream
+    answered or refused. An upstream response anywhere in the tree, or an SSE event that broke
+    the per-event size limit, is a deterministic answer a retry would only repeat, so neither
+    counts here."""
+    if _find_upstream_response(exc) is not None:
+        return False
+    for error in iter_exception_tree(exc):
+        if isinstance(error, (httpx.RemoteProtocolError, httpx2.RemoteProtocolError)):
+            return True
+        if isinstance(error, MCPError) and error.error.code == CONNECTION_CLOSED and _sse_event_limit(error) is None:
+            return True
+        if isinstance(error, RuntimeError) and str(error) == "MCP response stream failed":
+            return True
+    return False
+
+
 def classify_list_exception(exc: BaseException) -> ServerListFault:
     """Classify a per-server listing failure into exactly one outcome. Total: an exception this
     function cannot recognize is the gateway's own fault (``internal``), never a re-raise."""
@@ -232,6 +250,8 @@ def classify_list_exception(exc: BaseException) -> ServerListFault:
     if isinstance(exc, (httpx.TimeoutException, httpx2.TimeoutException)):
         return ServerListFault(tag="timeout")
     if isinstance(exc, (httpx.TransportError, httpx2.TransportError)):
+        return ServerListFault(tag="unreachable")
+    if _connection_closed_list_failure(exc):
         return ServerListFault(tag="unreachable")
     return ServerListFault(tag="internal")
 
@@ -282,7 +302,7 @@ def rate_limit_retry_delay(
 T = TypeVar("T")
 
 
-async def retry_upstream_rate_limit(
+async def retry_transient_list_failure(
     fetch: Callable[[], Awaitable[T]],
     server_name: str,
     *,
@@ -294,44 +314,59 @@ async def retry_upstream_rate_limit(
     deadline_seconds: float | None = None,
     clock: Callable[[], float] = anyio.current_time,
 ) -> T:
+    """Retry a tools/list fetch through the two transient failures a fresh attempt can clear.
+
+    An upstream 429 backs off up to ``max_retries`` times, honoring Retry-After. A connection
+    that closed under the listing, which a sibling session's teardown can cause on a healthy
+    upstream, retries exactly once on a fresh session. A second failure of either kind raises
+    as before, so a genuinely down upstream still surfaces, and every retry stays inside the
+    caller's deadline when one is set."""
     attempts: Final = max(0, max_retries)
     deadline: Final = None if deadline_seconds is None else clock() + deadline_seconds
-    last_rate_limit: BaseException | None = None  # rebind-ok: each 429 replaces the cause a retry deadline re-raises
-    for attempt in range(attempts + 1):
+    rate_limit_retries = 0  # rebind-ok: counts the 429 retries spent so far
+    connection_closed_retried = False  # rebind-ok: the one connection-closed retry, once spent
+    last_transient: BaseException | None = None  # rebind-ok: cause a retry deadline re-raises
+    while True:
         try:
-            if attempt > 0 and deadline is not None:
+            if last_transient is not None and deadline is not None:
                 try:
                     with anyio.fail_after(max(0.0, deadline - clock())):
                         return await fetch()
                 except TimeoutError as timeout:
-                    if last_rate_limit is None:
-                        raise
-                    raise last_rate_limit from timeout
+                    raise last_transient from timeout
             return await fetch()
         except Exception as exc:
             limit = upstream_rate_limit(exc)
-            if limit is not None:
-                last_rate_limit = exc
-            if limit is None or attempt == attempts:
-                raise
-            delay = rate_limit_retry_delay(
-                attempt,
-                limit.retry_after_seconds,
-                base_delay=base_delay,
-                max_delay=max_delay,
-                jitter=jitter(),
-            )
-            if deadline is not None and clock() + delay >= deadline:
-                raise
-            verbose_logger.warning(
-                "MCP server %s answered 429 to tools/list; retry %d/%d in %.2fs",
-                server_name,
-                attempt + 1,
-                max_retries,
-                delay,
-            )
-            await sleep(delay)
-    raise AssertionError("unreachable")
+            if limit is not None and rate_limit_retries < attempts:
+                delay = rate_limit_retry_delay(
+                    rate_limit_retries,
+                    limit.retry_after_seconds,
+                    base_delay=base_delay,
+                    max_delay=max_delay,
+                    jitter=jitter(),
+                )
+                if deadline is not None and clock() + delay >= deadline:
+                    raise
+                verbose_logger.warning(
+                    "MCP server %s answered 429 to tools/list; retry %d/%d in %.2fs",
+                    server_name,
+                    rate_limit_retries + 1,
+                    max_retries,
+                    delay,
+                )
+                last_transient = exc
+                rate_limit_retries += 1
+                await sleep(delay)
+                continue
+            if limit is None and not connection_closed_retried and _connection_closed_list_failure(exc):
+                verbose_logger.warning(
+                    "MCP server %s connection closed during tools/list, retrying once",
+                    server_name,
+                )
+                last_transient = exc
+                connection_closed_retried = True
+                continue
+            raise
 
 
 def listing_failed_outright(outcomes: Mapping[str, ServerOutcome]) -> bool:
