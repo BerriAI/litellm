@@ -505,6 +505,7 @@ async fn caller_headers_and_provider_scoped_headers_are_forwarded(call: Messages
     let scoped = |provider: &str, value: &str| ProviderSpecificHeader {
         custom_llm_provider: provider.into(),
         extra_headers: object(json!({"x-scoped": value})),
+        ..Default::default()
     };
 
     run_message(MessagesCall {
@@ -1846,6 +1847,50 @@ async fn the_provider_prefix_is_stripped_exactly_once(
     .await;
 
     assert_eq!(only_request(&upstream).await.json()["model"], sent_model);
+}
+
+#[rstest]
+#[case::bedrock_invoke_model_that_takes_it("bedrock", true, Some("uprof_caller"))]
+#[case::bedrock_invoke_model_that_rejects_it("bedrock", false, None)]
+#[case::bedrock_mantle("bedrock_mantle", true, Some("uprof_caller"))]
+#[tokio::test]
+async fn a_user_profile_header_reaches_bedrock_as_the_body_field(
+    call: MessagesCall,
+    #[case] provider: &str,
+    #[case] takes_profile_id: bool,
+    #[case] sent: Option<&str>,
+) {
+    let upstream = upstream([message_response()]).await;
+
+    run_message(MessagesCall {
+        custom_llm_provider: Some(provider.into()),
+        api_key: Some("sk".into()),
+        api_base: Some(upstream.uri()),
+        extra_headers: headers([("Anthropic-User-Profile-Id", "uprof_caller")]),
+        shaping: MessagesShaping {
+            capabilities: MessagesModelCapabilities {
+                supports_anthropic_user_profile_id: takes_profile_id,
+                ..call.shaping.capabilities
+            },
+            ..call.shaping
+        },
+        ..call
+    })
+    .await;
+
+    let request = only_request(&upstream).await;
+    assert_eq!(
+        request
+            .json()
+            .get("user_profile_id")
+            .and_then(Value::as_str),
+        sent
+    );
+    assert!(
+        request
+            .header_values("anthropic-user-profile-id")
+            .is_empty()
+    );
 }
 
 #[rstest]

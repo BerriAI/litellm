@@ -21,6 +21,7 @@ from litellm.llms.anthropic.count_tokens.transformation import (
     anthropic_count_fields,
     malformed_message_error,
     messages_count_options,
+    user_profile_id_headers,
 )
 from litellm.llms.base_llm.base_utils import (
     BaseTokenCounter,
@@ -34,13 +35,20 @@ from litellm.types.utils import CountContextManagement, LlmProviders, TokenCount
 anthropic_count_tokens_handler: Final = AnthropicCountTokensHandler()
 
 
+@dataclass(frozen=True, slots=True)
+class CountUpstreamAuth:
+    header: Mapping[str, str] | None
+    api_base: str | None
+    sends_client_oauth_token: bool = False
+
+
 class AnthropicCountUpstream(Protocol):
     @property
     def provider(self) -> str: ...
 
     async def auth_header_and_api_base(
         self, litellm_params: Mapping[str, object], model: str, client_oauth_token: str | None
-    ) -> tuple[Mapping[str, str] | None, str | None]: ...
+    ) -> CountUpstreamAuth: ...
 
 
 @dataclass(frozen=True, slots=True)
@@ -51,7 +59,7 @@ class AnthropicApiCountUpstream:
 
     async def auth_header_and_api_base(
         self, litellm_params: Mapping[str, object], model: str, client_oauth_token: str | None
-    ) -> tuple[Mapping[str, str] | None, str | None]:
+    ) -> CountUpstreamAuth:
         from litellm.llms.anthropic.common_utils import AnthropicModelInfo
 
         api_base: Final = optional_str(litellm_params.get("api_base"))
@@ -62,8 +70,12 @@ class AnthropicApiCountUpstream:
             allow_workload_identity=True,
         )
         if configured_auth_header is not None or client_oauth_token is None:
-            return configured_auth_header, api_base
-        return AnthropicModelInfo.get_auth_header(api_key=client_oauth_token, api_base=api_base), api_base
+            return CountUpstreamAuth(configured_auth_header, api_base)
+        return CountUpstreamAuth(
+            AnthropicModelInfo.get_auth_header(api_key=client_oauth_token, api_base=api_base),
+            api_base,
+            sends_client_oauth_token=True,
+        )
 
 
 ANTHROPIC_API_COUNT_UPSTREAM: Final = AnthropicApiCountUpstream()
@@ -76,12 +88,23 @@ class AnthropicTokenCounter(BaseTokenCounter):
         self,
         client_oauth_token: str | None = None,
         upstream: AnthropicCountUpstream = ANTHROPIC_API_COUNT_UPSTREAM,
+        user_profile_id: str | None = None,
+        client_user_profile_id: str | None = None,
     ) -> None:
         self.client_oauth_token: Final = client_oauth_token
         self._upstream: Final = upstream
+        self.user_profile_headers: Final = user_profile_id_headers(user_profile_id)
+        self.client_user_profile_headers: Final = user_profile_id_headers(client_user_profile_id)
 
-    def with_client_oauth_token(self, client_oauth_token: str) -> "AnthropicTokenCounter":
-        return AnthropicTokenCounter(client_oauth_token=client_oauth_token, upstream=self._upstream)
+    def with_client_identity(
+        self, client_oauth_token: str | None, user_profile_id: str | None, client_user_profile_id: str | None
+    ) -> "AnthropicTokenCounter":
+        return AnthropicTokenCounter(
+            client_oauth_token=client_oauth_token,
+            upstream=self._upstream,
+            user_profile_id=user_profile_id,
+            client_user_profile_id=client_user_profile_id,
+        )
 
     def should_use_token_counting_api(
         self,
@@ -181,10 +204,10 @@ class AnthropicTokenCounter(BaseTokenCounter):
         from litellm.llms.anthropic.common_utils import AnthropicError
 
         try:
-            auth_header, api_base = await self._upstream.auth_header_and_api_base(
+            upstream_auth: Final = await self._upstream.auth_header_and_api_base(
                 litellm_params, model_to_use, self.client_oauth_token
             )
-            if auth_header is None:
+            if upstream_auth.header is None:
                 return TokenCountResponse(
                     total_tokens=0,
                     request_model=request_model,
@@ -201,8 +224,15 @@ class AnthropicTokenCounter(BaseTokenCounter):
             result: Final = await anthropic_count_tokens_handler.handle_count_tokens_request(
                 model=model_to_use,
                 messages=[dict(message) for message in messages],
-                auth_header=auth_header,
-                api_base=api_base,
+                auth_header={
+                    **upstream_auth.header,
+                    **(
+                        self.client_user_profile_headers
+                        if upstream_auth.sends_client_oauth_token
+                        else self.user_profile_headers
+                    ),
+                },
+                api_base=upstream_auth.api_base,
                 tools=None if tools is None else [dict(tool) for tool in tools],
                 system=system,
                 optional_params=count_options,

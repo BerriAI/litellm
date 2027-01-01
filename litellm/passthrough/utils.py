@@ -7,6 +7,13 @@ import httpx
 from litellm._logging import verbose_logger
 from litellm.constants import PASS_THROUGH_HEADER_PREFIX
 from litellm.litellm_core_utils.aws_partition import contains_aws_arn
+from litellm.litellm_core_utils.core_helpers import as_str_mapping
+from litellm.litellm_core_utils.get_provider_specific_headers import (
+    ANTHROPIC_USER_PROFILE_ID_PROVIDERS,
+    takes_anthropic_user_profile_id,
+)
+from litellm.types.llms.anthropic import ANTHROPIC_USER_PROFILE_ID_HEADER
+from litellm.types.utils import LlmProviders
 
 # Headers that must not be overwritten via the x-pass- forwarding mechanism.
 # Includes standard credential/auth headers and protocol-level headers that
@@ -35,6 +42,59 @@ def _is_forwarded_pass_through_header(header_name: str) -> bool:
     return forwarded_name not in _PASS_THROUGH_PROTECTED_HEADERS and not any(
         forwarded_name.startswith(prefix) for prefix in _PASS_THROUGH_PROTECTED_HEADER_PREFIXES
     )
+
+
+_PASS_THROUGH_PROFILE_HEADER: Final = PASS_THROUGH_HEADER_PREFIX + ANTHROPIC_USER_PROFILE_ID_HEADER
+
+
+def with_pinned_pass_through_profile_id(
+    request_headers: Mapping[str, str],
+    custom_llm_provider: str,
+    model: str,
+    base_model: str | None,
+    pinned_profile_id: str | None,
+) -> Mapping[str, str]:
+    if (
+        pinned_profile_id is None
+        or custom_llm_provider not in ANTHROPIC_USER_PROFILE_ID_PROVIDERS
+        or not takes_anthropic_user_profile_id(model, custom_llm_provider, base_model)
+    ):
+        return request_headers
+    return {
+        **{name: value for name, value in request_headers.items() if name.lower() != _PASS_THROUGH_PROFILE_HEADER},
+        _PASS_THROUGH_PROFILE_HEADER: pinned_profile_id,
+    }
+
+
+def _without_user_profile_id(request_body: Mapping[str, object]) -> Mapping[str, object]:
+    model_fields: Final = as_str_mapping(request_body.get("additionalModelRequestFields"))
+    return {
+        **{name: value for name, value in request_body.items() if name != "user_profile_id"},
+        **(
+            {}
+            if model_fields is None
+            else {
+                "additionalModelRequestFields": {
+                    name: value for name, value in model_fields.items() if name != "user_profile_id"
+                }
+            }
+        ),
+    }
+
+
+def with_pinned_bedrock_runtime_profile_id(
+    request_body: Mapping[str, object], endpoint: str, model: str, base_model: str | None, pinned_profile_id: str
+) -> Mapping[str, object]:
+    without_caller_profile: Final = _without_user_profile_id(request_body)
+    if not takes_anthropic_user_profile_id(model, LlmProviders.BEDROCK.value, base_model):
+        return without_caller_profile
+    if endpoint.rsplit("/", 1)[-1] not in ("converse", "converse-stream"):
+        return {**without_caller_profile, "user_profile_id": pinned_profile_id}
+    model_fields: Final = as_str_mapping(without_caller_profile.get("additionalModelRequestFields")) or {}
+    return {
+        **without_caller_profile,
+        "additionalModelRequestFields": {**model_fields, "user_profile_id": pinned_profile_id},
+    }
 
 
 def _client_header_text(value: str) -> str:

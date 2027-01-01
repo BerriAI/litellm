@@ -383,12 +383,30 @@ impl MessagesDialect for BedrockInvokeMessagesConfig {
         headers: Headers,
         context: &MessagesTransformContext,
     ) -> Result<(MessagesRequest, Headers), Error> {
-        request::transform_anthropic_messages_request(
+        let (request, headers) = request::transform_anthropic_messages_request(
             request,
             context,
             headers,
             &request::BEDROCK_INVOKE_REQUEST_SETTINGS,
-        )
+        )?;
+        let (profile_id, headers) = request::take_user_profile_id(headers);
+        let profile_id = profile_id.filter(|_| {
+            context
+                .thinking
+                .capabilities
+                .supports_anthropic_user_profile_id
+        });
+        let extra = request::with_user_profile_id_field(request.params.extra, profile_id);
+        Ok((
+            MessagesRequest {
+                params: MessagesOptionalParams {
+                    extra,
+                    ..request.params
+                },
+                ..request
+            },
+            headers,
+        ))
     }
 
     fn wire_body(&self, body: Value) -> Value {
@@ -903,6 +921,47 @@ mod tests {
                 ("X-Amzn-Bedrock-Trace".to_string(), "ENABLED".to_string()),
             ]
         );
+    }
+
+    #[rstest]
+    #[case::lowercase(&[("anthropic-user-profile-id", "uprof_caller")], Some("uprof_caller"))]
+    #[case::mixed_case(&[("Anthropic-User-Profile-Id", "uprof_caller")], Some("uprof_caller"))]
+    #[case::empty(&[("anthropic-user-profile-id", "")], None)]
+    #[case::absent(&[], None)]
+    fn the_user_profile_header_becomes_the_invoke_body_field_on_models_that_take_it(
+        #[case] profile: &[(&str, &str)],
+        #[case] expected: Option<&str>,
+        #[values(true, false)] takes_profile_id: bool,
+    ) {
+        let forwarded = profile
+            .iter()
+            .chain(&[("x-other", "keep")])
+            .map(|(name, value)| (name.to_string(), value.to_string()))
+            .collect();
+        let request: MessagesRequest = serde_json::from_value(serde_json::json!({
+            "model": "anthropic.claude-sonnet-5",
+            "max_tokens": 10,
+            "messages": [{"role": "user", "content": "hi"}],
+        }))
+        .unwrap();
+        let context = MessagesTransformContext::new(
+            MessagesModelCapabilities {
+                supports_anthropic_user_profile_id: takes_profile_id,
+                ..MessagesModelCapabilities::default()
+            },
+            false,
+        );
+
+        let (request, headers) = BedrockInvokeMessagesConfig
+            .finalize_request(request, forwarded, &context)
+            .unwrap();
+        let body = BedrockInvokeMessagesConfig.wire_body(serde_json::to_value(&request).unwrap());
+
+        assert_eq!(
+            body.get("user_profile_id").and_then(Value::as_str),
+            expected.filter(|_| takes_profile_id)
+        );
+        assert_eq!(headers, vec![("x-other".to_string(), "keep".to_string())]);
     }
 
     fn native_context(native_output: NativeOutputSupport) -> MessagesTransformContext {

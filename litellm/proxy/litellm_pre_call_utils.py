@@ -8,7 +8,7 @@ import re
 import secrets
 import time
 from collections import OrderedDict
-from collections.abc import Iterable, Mapping, MutableMapping, Sequence
+from collections.abc import Iterable, Iterator, Mapping, MutableMapping, Sequence
 from dataclasses import dataclass
 from datetime import datetime
 from types import MappingProxyType
@@ -98,6 +98,7 @@ from litellm.litellm_core_utils.core_helpers import (
     require_attributes,
 )
 from litellm.litellm_core_utils.credential_accessor import CredentialAccessor
+from litellm.litellm_core_utils.get_provider_specific_headers import ANTHROPIC_USER_PROFILE_ID_PROVIDERS
 from litellm.litellm_core_utils.initialize_dynamic_callback_params import (
     REQUEST_READABLE_CALLBACK_PARAMS,
     TRUSTED_CALLBACK_VARS_FIELD,
@@ -114,7 +115,7 @@ from litellm.litellm_core_utils.url_utils import (
     is_url_destination_allowed_by_host,
     provider_url_destination_candidates,
 )
-from litellm.llms.anthropic.common_utils import ANTHROPIC_OAUTH_FORWARD_PROVIDERS
+from litellm.llms.anthropic.common_utils import ANTHROPIC_OAUTH_FORWARD_PROVIDERS, anthropic_oauth_token_from_header
 from litellm.llms.anthropic.messages.utils import (
     MessagesKeyHashStamp,
     prompt_cache_key_from_user_id,
@@ -138,6 +139,7 @@ from litellm.proxy.auth.auth_utils import (
     coerce_user_id_to_str,
     get_request_route,
     get_request_route_template,
+    is_valid_anthropic_user_profile_id,
     reject_unopted_credential_document,
 )
 from litellm.proxy.auth.route_checks import RouteChecks
@@ -559,7 +561,14 @@ from litellm.types.litellm_params import (
     PROMPT_MANAGEMENT_APPLIED_FIELD,
     STREAM_USAGE_INJECTED_FIELD,
 )
-from litellm.types.llms.anthropic import ANTHROPIC_ADVISOR_TOOL_TYPE, ANTHROPIC_API_HEADERS
+from litellm.types.llms.anthropic import (
+    ANTHROPIC_ADVISOR_TOOL_TYPE,
+    ANTHROPIC_API_HEADERS,
+    ANTHROPIC_OAUTH_TOKEN_PREFIX,
+    ANTHROPIC_USER_PROFILE_ID_HEADER,
+    ANTHROPIC_USER_PROFILE_ID_METADATA_KEY,
+    FORWARD_ANTHROPIC_USER_PROFILE_ID_SETTING,
+)
 from litellm.types.router import (
     BaggageMappedTagsStamp,
     ForwardedClientHeaders,
@@ -586,7 +595,11 @@ _CALLBACK_CREDENTIAL_KEYS: Final = frozenset(StandardCallbackDynamicParams.__ann
     {TRUSTED_CALLBACK_VARS_FIELD}
 )
 _HEADERS_THAT_CANNOT_CHANGE_PROVIDER_AUTH: Final = frozenset(
-    {*(f"x-litellm-{key}" for key in StandardLoggingUserAPIKeyMetadata.__annotations__), *ANTHROPIC_API_HEADERS}
+    {
+        *(f"x-litellm-{key}" for key in StandardLoggingUserAPIKeyMetadata.__annotations__),
+        *ANTHROPIC_API_HEADERS,
+        ANTHROPIC_USER_PROFILE_ID_HEADER,
+    }
 )
 service_logger_obj: Final = ServiceLogging()  # used for tracking latency on OTEL
 # Bounded dedup for stale-alias warnings (FIFO eviction when over cap).
@@ -1057,14 +1070,79 @@ def _is_false_like(value: object) -> bool:
     return False
 
 
+def _key_then_team_metadata_values(user_api_key_dict: UserAPIKeyAuth, metadata_key: str) -> Iterator[object]:
+    return (
+        (as_str_mapping(source) or {}).get(metadata_key)  # pyright: ignore[reportUnknownArgumentType]  # bare dict field
+        for source in (user_api_key_dict.metadata, user_api_key_dict.team_metadata)  # pyright: ignore[reportUnknownVariableType]  # bare dict field
+    )
+
+
 def _key_or_team_metadata_flag_is_true(
     user_api_key_dict: UserAPIKeyAuth,
     metadata_key: str,
 ) -> bool:
-    for admin_metadata in (user_api_key_dict.metadata, user_api_key_dict.team_metadata):
-        if isinstance(admin_metadata, dict) and admin_metadata.get(metadata_key) is True:
-            return True
-    return False
+    return any(value is True for value in _key_then_team_metadata_values(user_api_key_dict, metadata_key))
+
+
+def pinned_anthropic_user_profile_id(user_api_key_dict: UserAPIKeyAuth) -> str | None:
+    admin_mapped: Final = _key_then_team_metadata_values(user_api_key_dict, ANTHROPIC_USER_PROFILE_ID_METADATA_KEY)
+    return next((value for value in admin_mapped if isinstance(value, str) and _usable_profile_pin(value)), None)
+
+
+def _usable_profile_pin(value: object) -> bool:
+    return isinstance(value, str) and bool(value) and is_valid_anthropic_user_profile_id(value)
+
+
+def _warn_on_unusable_profile_pins(user_api_key_dict: UserAPIKeyAuth) -> None:
+    unusable: Final = sum(
+        1
+        for value in _key_then_team_metadata_values(user_api_key_dict, ANTHROPIC_USER_PROFILE_ID_METADATA_KEY)
+        if value not in (None, "") and not _usable_profile_pin(value)
+    )
+    if unusable:
+        verbose_proxy_logger.warning(
+            "Skipping %d stored %s value(s) on key alias %s / team %s that are not valid Anthropic user profile ids",
+            unusable,
+            ANTHROPIC_USER_PROFILE_ID_METADATA_KEY,
+            user_api_key_dict.key_alias,
+            user_api_key_dict.team_id,
+        )
+
+
+def forwards_client_anthropic_user_profile_id(general_settings: Mapping[str, object] | None) -> bool:
+    return general_settings is not None and general_settings.get(FORWARD_ANTHROPIC_USER_PROFILE_ID_SETTING) is True
+
+
+def anthropic_user_profile_id(
+    user_api_key_dict: UserAPIKeyAuth, headers: Mapping[str, str], caller_credential: bool = False
+) -> str | None:
+    client_profile_id: Final = headers.get(ANTHROPIC_USER_PROFILE_ID_HEADER)
+    if caller_credential:
+        return client_profile_id
+    return pinned_anthropic_user_profile_id(user_api_key_dict) or client_profile_id
+
+
+def _without_caller_profile_body_fields(fields: Mapping[str, object]) -> Mapping[str, object]:
+    return MappingProxyType(
+        {
+            **{
+                name: value
+                for name, value in fields.items()
+                if name not in ("user_profile_id", "additionalModelRequestFields")
+            },
+            **(
+                {
+                    "additionalModelRequestFields": {
+                        name: value
+                        for name, value in _request_fields(fields["additionalModelRequestFields"]).items()
+                        if name != "user_profile_id"
+                    }
+                }
+                if "additionalModelRequestFields" in fields
+                else {}
+            ),
+        }
+    )
 
 
 def _key_or_team_allows_client_mock_response(
@@ -2382,8 +2460,6 @@ def litellm_auth_header_name(headers: Headers, configured: object = None) -> str
 def forwarded_anthropic_oauth_token(
     headers: Headers, litellm_key_header_name: object = None, *, iap_authenticated: bool = False
 ) -> str | None:
-    from litellm.llms.anthropic.common_utils import anthropic_oauth_token_from_header
-
     forwarded: Final = clean_headers(
         headers,
         litellm_key_header_name=litellm_key_header_name,
@@ -4336,8 +4412,35 @@ async def add_litellm_data_to_request(
     if dynamic_api_version is not None:  # only pass, if set
         data["api_version"] = dynamic_api_version
 
+    _warn_on_unusable_profile_pins(user_api_key_dict)
+    caller_body_profile: Final = _caller_anthropic_user_profile_id(_REQUEST_FIELDS.validate_python(data))
+    if anthropic_user_profile_id(user_api_key_dict, {}) is not None:
+        for field in ("extra_headers", "headers"):
+            if field in data:
+                data[field] = {  # rebind-ok: data is an out-param
+                    name: value
+                    for name, value in _request_fields(data[field]).items()  # pyright: ignore[reportUnknownArgumentType]  # legacy request data is a bare dict
+                    if name.lower() != ANTHROPIC_USER_PROFILE_ID_HEADER
+                }
+        caller_body: Final = _without_caller_profile_body_fields(_REQUEST_FIELDS.validate_python(data))
+        data.pop("user_profile_id", None)
+        if "additionalModelRequestFields" in data:
+            data["additionalModelRequestFields"] = (  # rebind-ok: data is an out-param
+                caller_body["additionalModelRequestFields"]
+            )
+        if "extra_body" in data:
+            data["extra_body"] = dict(  # rebind-ok: data is an out-param
+                _without_caller_profile_body_fields(_request_fields(caller_body.get("extra_body")))
+            )
+
     ## Forward any LLM API Provider specific headers in extra_headers
-    used_client_oauth_token: Final = add_provider_specific_headers_to_request(data=data, headers=_headers)
+    used_client_oauth_token: Final = add_provider_specific_headers_to_request(
+        data=data,
+        headers=_headers,
+        user_profile_id=pinned_anthropic_user_profile_id(user_api_key_dict),
+        caller_user_profile_id=caller_body_profile,
+        forwards_client_user_profile_id=forwards_client_anthropic_user_profile_id(general_settings),
+    )
     caller_fields: Final = caller_credential_fields(_REQUEST_FIELDS.validate_python(data))
     data["proxy_server_request"]["caller_credential_fields"] = caller_fields  # rebind-ok: data is an out-param
     data["proxy_server_request"]["caller_aws_fields"] = caller_aws_field_paths(  # rebind-ok: data is an out-param
@@ -6264,6 +6367,179 @@ _NATIVE_MESSAGES_ANTHROPIC_API_HEADER_PROVIDERS: Final = ",".join(
 )
 _ANTHROPIC_OAUTH_CREDENTIAL_PROVIDERS: Final = ",".join(sorted(ANTHROPIC_OAUTH_FORWARD_PROVIDERS))
 _CHATGPT_OAUTH_CREDENTIAL_PROVIDERS: Final = LlmProviders.CHATGPT.value
+_PROVIDERS_A_CALLER_API_KEY_AUTHENTICATES: Final = frozenset(
+    (
+        LlmProviders.ANTHROPIC.value,
+        LlmProviders.AZURE_AI.value,
+        LlmProviders.BEDROCK.value,
+        LlmProviders.BEDROCK_MANTLE.value,
+    )
+)
+
+
+def _is_filled_string(value: object) -> bool:
+    return isinstance(value, str) and bool(value.strip())
+
+
+def _providers_on_caller_credentials(data: Mapping[str, object]) -> frozenset[str]:
+    return _PROVIDERS_A_CALLER_API_KEY_AUTHENTICATES if _is_filled_string(data.get("api_key")) else frozenset()
+
+
+def _anthropic_bearer_oauth_credentials(headers: object) -> tuple[str, ...]:
+    return tuple(
+        value
+        for name, value in _request_fields(headers).items()
+        if name.lower() == "authorization" and isinstance(value, str) and anthropic_oauth_token_from_header(value)
+    )
+
+
+def anthropic_user_profile_id_in_headers(params: Mapping[str, object]) -> str | None:
+    for field in ("extra_headers", "headers"):
+        for name, value in reversed(tuple(_request_fields(params.get(field)).items())):
+            if name.lower() == ANTHROPIC_USER_PROFILE_ID_HEADER and isinstance(value, str):
+                return value
+    return None
+
+
+def _user_profile_id_body_field(fields: Mapping[str, object]) -> str | None:
+    values: Final = (
+        fields.get("user_profile_id"),
+        _request_fields(fields.get("additionalModelRequestFields")).get("user_profile_id"),
+    )
+    return next((value for value in values if isinstance(value, str) and value), None)
+
+
+def _caller_anthropic_user_profile_id(params: Mapping[str, object]) -> str | None:
+    return (
+        anthropic_user_profile_id_in_headers(params)
+        or _user_profile_id_body_field(params)
+        or _user_profile_id_body_field(_request_fields(params.get("extra_body")))
+    )
+
+
+def _user_profile_id_header(
+    providers: frozenset[str], user_profile_id: str | None, yields_to_configured: bool = False
+) -> ProviderSpecificHeader:
+    return ProviderSpecificHeader(
+        custom_llm_provider=",".join(sorted(providers)),
+        extra_headers={ANTHROPIC_USER_PROFILE_ID_HEADER: user_profile_id} if user_profile_id and providers else {},
+        user_profile_id_models_only=True,
+        yields_to_configured=yields_to_configured,
+    )
+
+
+_CREDENTIAL_HEADERS_MESSAGES_SENDS_OVER_A_CALLER_KEY: Final[Mapping[str, tuple[str, ...]]] = MappingProxyType(
+    {
+        LlmProviders.ANTHROPIC.value: ("authorization", "x-api-key"),
+        LlmProviders.AZURE_AI.value: ("authorization", "x-api-key", "api-key"),
+        LlmProviders.BEDROCK.value: ("authorization", "x-api-key", "api-key"),
+        LlmProviders.BEDROCK_MANTLE.value: ("authorization", "x-api-key", "api-key"),
+    }
+)
+_CREDENTIAL_HEADERS_CHAT_SENDS_BESIDE_OR_OVER_A_CALLER_KEY: Final[Mapping[str, tuple[str, ...]]] = MappingProxyType(
+    {
+        LlmProviders.ANTHROPIC.value: ("authorization",),
+        LlmProviders.AZURE_AI.value: ("authorization", "x-api-key"),
+    }
+)
+
+
+def _pin_where_a_configured_credential_authenticates(
+    providers: frozenset[str],
+    user_profile_id: str | None,
+    credential_headers: tuple[str, ...],
+    native_anthropic_messages_only: bool,
+) -> ProviderSpecificHeader:
+    return ProviderSpecificHeader(
+        custom_llm_provider=",".join(sorted(providers)),
+        extra_headers={ANTHROPIC_USER_PROFILE_ID_HEADER: user_profile_id} if user_profile_id and providers else {},
+        user_profile_id_models_only=True,
+        native_anthropic_messages_only=native_anthropic_messages_only,
+        configured_credential_headers=credential_headers,
+    )
+
+
+_CALLER_PROVIDER_SPECIFIC_HEADERS: Final[
+    TypeAdapter[ProviderSpecificHeader | Sequence[ProviderSpecificHeader] | None]
+] = TypeAdapter(ProviderSpecificHeader | Sequence[ProviderSpecificHeader] | None)
+_CALLER_PROVIDER_SPECIFIC_HEADER: Final = TypeAdapter(ProviderSpecificHeader)
+
+
+_CALLER_CREDENTIAL_HEADERS_A_PIN_REPLACES: Final = frozenset(("authorization", "x-api-key", "api-key"))
+
+
+def _caller_entries_beside_the_proxys(
+    providers: frozenset[str], entry: ProviderSpecificHeader, pinned: bool
+) -> tuple[ProviderSpecificHeader, ...]:
+    replaced: Final = frozenset(
+        (ANTHROPIC_USER_PROFILE_ID_HEADER, *(_CALLER_CREDENTIAL_HEADERS_A_PIN_REPLACES if pinned else ()))
+    )
+    scoped: Final = tuple(provider.strip() for provider in entry["custom_llm_provider"].split(",") if provider.strip())
+    groups: Final = (
+        (tuple(provider for provider in scoped if provider not in providers), entry["extra_headers"]),
+        (
+            tuple(provider for provider in scoped if provider in providers),
+            {name: value for name, value in entry["extra_headers"].items() if name.lower() not in replaced},
+        ),
+    )
+    return tuple(
+        _CALLER_PROVIDER_SPECIFIC_HEADER.validate_python(
+            {**entry, "custom_llm_provider": ",".join(group), "extra_headers": headers}
+        )
+        for group, headers in groups
+        if group and headers
+    )
+
+
+def _caller_entries_beside_the_proxys_entries(
+    providers: frozenset[str], provider_specific_header: object, pinned: bool
+) -> tuple[ProviderSpecificHeader, ...]:
+    try:
+        validated: Final = _CALLER_PROVIDER_SPECIFIC_HEADERS.validate_python(provider_specific_header)
+    except PydanticValidationError:
+        return ()
+    entries: Final = (validated,) if isinstance(validated, dict) else tuple(validated or ())
+    return tuple(
+        itertools.chain.from_iterable(_caller_entries_beside_the_proxys(providers, entry, pinned) for entry in entries)
+    )
+
+
+def _caller_profile_unless_a_configured_credential_authenticates(
+    providers: frozenset[str],
+    caller_profile: str | None,
+    credential_headers: tuple[str, ...],
+    native_anthropic_messages: bool,
+) -> ProviderSpecificHeader:
+    return ProviderSpecificHeader(
+        custom_llm_provider=",".join(sorted(providers)),
+        extra_headers={ANTHROPIC_USER_PROFILE_ID_HEADER: caller_profile} if caller_profile and providers else {},
+        user_profile_id_models_only=True,
+        native_anthropic_messages_only=native_anthropic_messages,
+        non_native_anthropic_messages_only=not native_anthropic_messages,
+        configured_credential_headers=credential_headers,
+        without_configured_credential=True,
+    )
+
+
+def _profile_by_which_oauth_token_is_sent(
+    providers: frozenset[str],
+    user_profile_id: str | None,
+    caller_credentials: tuple[str, ...],
+    sends_the_callers_token: bool,
+    yields_to_configured: bool = False,
+) -> ProviderSpecificHeader:
+    return ProviderSpecificHeader(
+        custom_llm_provider=",".join(sorted(providers)),
+        extra_headers={ANTHROPIC_USER_PROFILE_ID_HEADER: user_profile_id} if user_profile_id and providers else {},
+        user_profile_id_models_only=True,
+        yields_to_configured=yields_to_configured,
+        configured_credential_headers=("authorization",),
+        configured_credential_prefix=f"Bearer {ANTHROPIC_OAUTH_TOKEN_PREFIX}",
+        caller_credentials=caller_credentials,
+        without_configured_credential=sends_the_callers_token,
+    )
+
+
 _OPENCODE_PROVIDERS: Final = ",".join((LlmProviders.OPENCODE.value, LlmProviders.OPENCODE_GO.value))
 
 
@@ -6281,8 +6557,11 @@ def forwarded_client_headers_stamp(
 def add_provider_specific_headers_to_request(
     data: dict[str, object],
     headers: Mapping[str, str],
+    user_profile_id: str | None = None,
+    caller_user_profile_id: str | None = None,
+    forwards_client_user_profile_id: bool = False,
 ) -> bool:
-    from litellm.llms.anthropic.common_utils import anthropic_oauth_token_from_header, is_anthropic_oauth_key
+    from litellm.llms.anthropic.common_utils import is_anthropic_oauth_key
     from litellm.llms.chatgpt.common_utils import select_chatgpt_client_credential_headers
     from litellm.llms.github_copilot.common_utils import copilot_supported_anthropic_betas
 
@@ -6299,6 +6578,25 @@ def add_provider_specific_headers_to_request(
         if header.lower() == "authorization" and is_anthropic_oauth_key(value)
     }
     chatgpt_oauth_credential_headers: Final = dict(select_chatgpt_client_credential_headers(headers))
+    request_fields: Final = _REQUEST_FIELDS.validate_python(data)
+    caller_bearer_oauth_credentials: Final = tuple(
+        itertools.chain.from_iterable(
+            map(
+                _anthropic_bearer_oauth_credentials,
+                (headers, request_fields.get("extra_headers"), request_fields.get("headers")),
+            )
+        )
+    )
+    caller_api_key: Final = request_fields.get("api_key")
+    sends_anthropic_oauth: Final = bool(caller_bearer_oauth_credentials) or (
+        isinstance(caller_api_key, str) and caller_api_key.startswith(ANTHROPIC_OAUTH_TOKEN_PREFIX)
+    )
+    caller_oauth_providers: Final = ANTHROPIC_OAUTH_FORWARD_PROVIDERS if sends_anthropic_oauth else frozenset[str]()
+    caller_api_key_providers: Final = _providers_on_caller_credentials(request_fields)
+    caller_key_only_providers: Final = caller_api_key_providers - caller_oauth_providers
+    caller_credential_providers: Final = caller_oauth_providers | caller_api_key_providers
+    caller_profile: Final = headers.get(ANTHROPIC_USER_PROFILE_ID_HEADER, caller_user_profile_id)
+    client_profile: Final = headers.get(ANTHROPIC_USER_PROFILE_ID_HEADER) if forwards_client_user_profile_id else None
 
     typesafe_danger_zone_headers: Final = {
         header: value
@@ -6319,6 +6617,57 @@ def add_provider_specific_headers_to_request(
                 custom_llm_provider=_NATIVE_MESSAGES_ANTHROPIC_API_HEADER_PROVIDERS,
                 extra_headers=anthropic_api_headers,
                 native_anthropic_messages_only=True,
+            ),
+            _user_profile_id_header(
+                ANTHROPIC_USER_PROFILE_ID_PROVIDERS - caller_credential_providers,
+                user_profile_id or client_profile,
+                yields_to_configured=user_profile_id is None,
+            ),
+            *(
+                _caller_profile_unless_a_configured_credential_authenticates(
+                    frozenset((provider,)) & caller_key_only_providers,
+                    caller_profile,
+                    credential_headers,
+                    native_anthropic_messages=True,
+                )
+                for provider, credential_headers in _CREDENTIAL_HEADERS_MESSAGES_SENDS_OVER_A_CALLER_KEY.items()
+            ),
+            *(
+                _caller_profile_unless_a_configured_credential_authenticates(
+                    frozenset((provider,)) & caller_key_only_providers,
+                    caller_profile,
+                    _CREDENTIAL_HEADERS_CHAT_SENDS_BESIDE_OR_OVER_A_CALLER_KEY.get(provider, ()),
+                    native_anthropic_messages=False,
+                )
+                for provider in sorted(_PROVIDERS_A_CALLER_API_KEY_AUTHENTICATES)
+            ),
+            _profile_by_which_oauth_token_is_sent(
+                caller_oauth_providers, caller_profile, caller_bearer_oauth_credentials, sends_the_callers_token=True
+            ),
+            *(
+                _pin_where_a_configured_credential_authenticates(
+                    frozenset((provider,)) & caller_key_only_providers,
+                    user_profile_id or client_profile,
+                    credential_headers,
+                    native_anthropic_messages_only=True,
+                )
+                for provider, credential_headers in _CREDENTIAL_HEADERS_MESSAGES_SENDS_OVER_A_CALLER_KEY.items()
+            ),
+            *(
+                _pin_where_a_configured_credential_authenticates(
+                    frozenset((provider,)) & caller_key_only_providers,
+                    user_profile_id or client_profile,
+                    credential_headers,
+                    native_anthropic_messages_only=False,
+                )
+                for provider, credential_headers in _CREDENTIAL_HEADERS_CHAT_SENDS_BESIDE_OR_OVER_A_CALLER_KEY.items()
+            ),
+            _profile_by_which_oauth_token_is_sent(
+                caller_oauth_providers,
+                user_profile_id or client_profile,
+                caller_bearer_oauth_credentials,
+                sends_the_callers_token=False,
+                yields_to_configured=user_profile_id is None,
             ),
             ProviderSpecificHeader(
                 custom_llm_provider=LlmProviders.GITHUB_COPILOT.value,
@@ -6341,8 +6690,20 @@ def add_provider_specific_headers_to_request(
         if scoped_header["extra_headers"]
     ]
 
+    kept_headers: Final = [
+        *(
+            _caller_entries_beside_the_proxys_entries(
+                ANTHROPIC_USER_PROFILE_ID_PROVIDERS,
+                request_fields.get("provider_specific_header"),
+                pinned=user_profile_id is not None,
+            )
+            if all(scoped_header.get("user_profile_id_models_only") for scoped_header in scoped_headers)
+            else ()
+        ),
+        *scoped_headers,
+    ]
     if scoped_headers:
-        data["provider_specific_header"] = scoped_headers[0] if len(scoped_headers) == 1 else scoped_headers
+        data["provider_specific_header"] = kept_headers[0] if len(kept_headers) == 1 else kept_headers
     return any(
         anthropic_oauth_token_from_header(value) is not None for value in anthropic_oauth_credential_headers.values()
     )

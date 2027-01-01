@@ -115,6 +115,10 @@ from litellm.litellm_core_utils.bug_report import (
     should_report_bug,
 )
 from litellm.litellm_core_utils.get_llm_provider_logic import declared_authenticating_provider
+from litellm.litellm_core_utils.get_provider_specific_headers import (
+    deployment_base_model,
+    takes_anthropic_user_profile_id,
+)
 from litellm.litellm_core_utils.guardrail_token_map import token_maps_of
 from litellm.litellm_core_utils.litellm_logging import (
     _init_custom_logger_compatible_class,
@@ -894,9 +898,13 @@ from litellm.proxy.litellm_pre_call_utils import (
     SCHEDULER_PRIORITY_HEADER,
     LiteLLMProxyRequestSetup,
     add_litellm_data_to_request,
+    anthropic_user_profile_id,
+    anthropic_user_profile_id_in_headers,
     caller_credential_fields,
     drop_client_set_user_api_key_fields,
+    forwards_client_anthropic_user_profile_id,
     parse_litellm_settings_drop_params,
+    pinned_anthropic_user_profile_id,
     request_routing_metadata,
     request_served_model,
     sanitize_for_log,
@@ -16567,9 +16575,12 @@ from litellm.litellm_core_utils.tool_fields import DropPolicy, drop_policy
 from litellm.llms.anthropic.count_tokens.token_counter import AnthropicTokenCounter
 from litellm.llms.anthropic.count_tokens.transformation import COUNT_TOKEN_OPTION_NAMES, without_dropped_paths
 from litellm.llms.anthropic_google_cloud.count_tokens import anthropic_google_cloud_token_counter
+from litellm.llms.azure_ai.anthropic.count_tokens.token_counter import AzureAIAnthropicTokenCounter
 from litellm.llms.base_llm.base_utils import BaseTokenCounter
+from litellm.llms.bedrock.count_tokens.bedrock_token_counter import BedrockTokenCounter
 from litellm.llms.mistral.count_tokens.token_counter import MistralTokenCounter
 from litellm.llms.openai.responses.count_tokens.token_counter import OpenAITokenCounter, chat_ends_in_responses
+from litellm.llms.vertex_ai.common_utils import VertexAITokenCounter
 from litellm.proxy.db.routing_prisma_wrapper import WriterPinnedClient
 from litellm.repositories.access_group_repository import AccessGroupRepository
 from litellm.repositories.chunked_in import find_many_in
@@ -16597,12 +16608,56 @@ from litellm.responses.litellm_completion_transformation.missing_role import mis
 _PROVIDERS_WITH_LISTING_ONLY_MODEL_INFO: Final = frozenset({LlmProviders.OPENROUTER})
 
 
-def _with_client_oauth_token(
-    counter: BaseTokenCounter | None, client_oauth_token: str | None
+def _counts_with_user_profile_id(deployment_litellm_params: Mapping[str, object], base_model: str | None) -> bool:
+    model: Final = deployment_litellm_params.get("model")
+    provider: Final = deployment_litellm_params.get("custom_llm_provider")
+    return takes_anthropic_user_profile_id(
+        model if isinstance(model, str) else None, provider if isinstance(provider, str) else None, base_model
+    )
+
+
+def _count_user_profile_id(
+    pinned_user_profile_id: str | None,
+    client_user_profile_id: str | None,
+    deployment_litellm_params: Mapping[str, object],
+    base_model: str | None,
+) -> str | None:
+    if not _counts_with_user_profile_id(deployment_litellm_params, base_model):
+        return None
+    return (
+        pinned_user_profile_id
+        or anthropic_user_profile_id_in_headers(deployment_litellm_params)
+        or (client_user_profile_id if forwards_client_anthropic_user_profile_id(general_settings) else None)
+    )
+
+
+def _with_client_identity(
+    counter: BaseTokenCounter | None,
+    client_oauth_token: str | None,
+    pinned_user_profile_id: str | None,
+    client_user_profile_id: str | None,
+    deployment_litellm_params: Mapping[str, object],
+    base_model: str | None,
 ) -> BaseTokenCounter | None:
-    if client_oauth_token is None or not isinstance(counter, AnthropicTokenCounter):
-        return counter
-    return counter.with_client_oauth_token(client_oauth_token)
+    counted_client_user_profile_id: Final = (
+        client_user_profile_id if _counts_with_user_profile_id(deployment_litellm_params, base_model) else None
+    )
+    user_profile_id: Final = _count_user_profile_id(
+        pinned_user_profile_id, client_user_profile_id, deployment_litellm_params, base_model
+    )
+    match counter:
+        case AnthropicTokenCounter() if client_oauth_token is not None:
+            return counter.with_client_identity(client_oauth_token, user_profile_id, counted_client_user_profile_id)
+        case AnthropicTokenCounter() if user_profile_id:
+            return counter.with_client_identity(None, user_profile_id, None)
+        case AzureAIAnthropicTokenCounter() if user_profile_id:
+            return AzureAIAnthropicTokenCounter(user_profile_id=user_profile_id)
+        case BedrockTokenCounter() if user_profile_id:
+            return BedrockTokenCounter(user_profile_id=user_profile_id)
+        case VertexAITokenCounter() if user_profile_id:
+            return VertexAITokenCounter(user_profile_id=user_profile_id)
+        case _:
+            return counter
 
 
 def _count_model_counter(settings: TokenCountSettings) -> BaseTokenCounter | None:
@@ -16654,7 +16709,7 @@ def _get_provider_token_counter(
 
     try:
         # Use existing LiteLLM logic to determine provider
-        model, custom_llm_provider, dynamic_api_key, api_base = get_llm_provider(
+        model, custom_llm_provider, _, _ = get_llm_provider(
             model=full_model,
             custom_llm_provider=deployment.get("litellm_params", {}).get("custom_llm_provider"),
             api_base=deployment.get("litellm_params", {}).get("api_base"),
@@ -16918,6 +16973,7 @@ async def _provider_token_count(
     forwards_request_fields: bool = False,
     estimates_on_any_failure: bool = False,
     falls_back_to_estimate: bool = False,
+    sends_user_profile_id: bool = False,
 ) -> Union["TokenCountResponse", ProviderCountFailure, None]:
     """Count with the provider, using the token_count_model in its region when one is set.
 
@@ -16956,8 +17012,10 @@ async def _provider_token_count(
         or (estimates_on_any_failure and not failure.rejected_before_provider_call)
         or (pinned_count_model is not None and failure.denied_in_region)
     )
-    estimate_stands_in: Final = local_estimate_allowed and (
-        (framing_can_stand_in and settings.frames_counts) or falls_back_to_estimate
+    estimate_stands_in: Final = (
+        local_estimate_allowed
+        and not (sends_user_profile_id and failure.status_code == 400)
+        and ((framing_can_stand_in and settings.frames_counts) or falls_back_to_estimate)
     )
     if not estimate_stands_in:
         raise failure.to_proxy_exception()
@@ -17947,7 +18005,8 @@ async def token_counter(
         \f
         http_request: carries the call id to the error handler when the count fails
         fastapi_response: answers the x-litellm-call-id header the count's log line names
-        user_api_key_dict: the caller, whose team picks the deployment the count runs on
+        user_api_key_dict: the caller, whose team picks the deployment the count runs on and whose pinned
+            Anthropic user profile id the count sends
     """
     call_id: Final = resolve_litellm_call_id(litellm_call_id)
     caller_set_drop_params: Final = "drop_params" in request.model_fields_set
@@ -17986,6 +18045,10 @@ async def token_counter(
                         }
                     ),
                     litellm_call_id=call_id,
+                    pinned_user_profile_id=pinned_anthropic_user_profile_id(user_api_key_dict),
+                    client_user_profile_id=anthropic_user_profile_id(
+                        user_api_key_dict, http_request.headers, caller_credential=True
+                    ),
                     caller=user_api_key_dict,
                     request_routing=request_routing_metadata(http_request, {}, user_api_key_dict),
                 ),
@@ -18006,6 +18069,8 @@ async def count_request_tokens(
     litellm_call_id: str | None = None,
     client_oauth_token: str | None = None,
     count_options: Mapping[str, JsonValue] = MappingProxyType({}),
+    pinned_user_profile_id: str | None = None,
+    client_user_profile_id: str | None = None,
     caller: UserAPIKeyAuth | None = None,
     request_routing: Mapping[str, object] = MappingProxyType({}),
 ) -> TokenCountResponse:
@@ -18028,6 +18093,8 @@ async def count_request_tokens(
         responses_request=responses_request,
         client_oauth_token=client_oauth_token,
         count_options=count_options,
+        pinned_user_profile_id=pinned_user_profile_id,
+        client_user_profile_id=client_user_profile_id,
     )
     return await logged_token_count(
         _with_content_errors(count, request, responses_request),
@@ -18348,6 +18415,8 @@ async def _count_request_tokens(
     responses_request: Mapping[str, object] | None,
     client_oauth_token: str | None,
     count_options: Mapping[str, JsonValue],
+    pinned_user_profile_id: str | None,
+    client_user_profile_id: str | None,
 ) -> TokenCountResponse:
     prompt: Final = request.prompt
     messages: Final = request.messages
@@ -18395,8 +18464,16 @@ async def _count_request_tokens(
     if call_endpoint is True and deployment is not None:
         # Auto-route to the correct provider based on model
         routed_counter, _model, custom_llm_provider = _get_provider_token_counter(deployment, model_to_use)
+        counted_litellm_params: Final = _LITELLM_PARAMS_COPY.validate_python(deployment.get("litellm_params", {}))
         provider_counter = _counter_with_known_framing(
-            _with_client_oauth_token(_count_model_counter(settings) or routed_counter, client_oauth_token),
+            _with_client_identity(
+                _count_model_counter(settings) or routed_counter,
+                client_oauth_token,
+                pinned_user_profile_id,
+                client_user_profile_id,
+                counted_litellm_params,
+                deployment_base_model(counted_litellm_params, model_info),
+            ),
             settings,
             request.model,
         )
@@ -18622,6 +18699,12 @@ async def _count_request_tokens(
         settings,
     )
     counted_thinking: Final = partial(_thinks_when_counted, settings, counted_request, counted_deployment)
+    counted_user_profile_id: Final = _count_user_profile_id(
+        pinned_user_profile_id,
+        client_user_profile_id,
+        count_litellm_params,
+        deployment_base_model(count_litellm_params, model_info),
+    )
 
     ladder: Final = (
         None
@@ -18678,10 +18761,16 @@ async def _count_request_tokens(
                 + settings.turn_framing.tokens(provider_messages)
             ),
             forwards_request_fields=(context_edits is not None and edited_request is None)
-            or bool(forwarded_count_options),
+            or bool(forwarded_count_options)
+            or bool(counted_user_profile_id),
             estimates_on_any_failure=provider_counter.estimates_on_any_failure,
             falls_back_to_estimate=_count_model_counter(settings) is None
             and is_bedrock_mantle_deployment(count_litellm_params),
+            sends_user_profile_id=bool(counted_user_profile_id)
+            and (
+                not isinstance(provider_counter, BedrockTokenCounter)
+                or is_bedrock_mantle_deployment(count_litellm_params)
+            ),
         )
     )
     if isinstance(ladder, TokenCountResponse):
@@ -23637,6 +23726,7 @@ _GENERAL_SETTINGS_CONFIG_LIST_FIELD_TYPES: Final[Mapping[str, str]] = MappingPro
         "always_include_stream_usage": "Boolean",
         "return_raw_model_name": "Boolean",
         "forward_client_headers_to_llm_api": "Boolean",
+        "forward_anthropic_user_profile_id": "Boolean",
         "customer_budget_response_headers": "Boolean",
         "mcp_required_fields": "List",
         "mcp_disabled_capabilities": "List",

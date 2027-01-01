@@ -17,7 +17,9 @@ from litellm.llms.bedrock.chat.invoke_transformations.anthropic_claude_transform
 )
 from litellm.llms.bedrock.common_utils import (
     BEDROCK_NATIVE_OUTPUT_MAX_PROPERTIES,
+    REQUEST_HEADERS,
     bedrock_takes_native_output,
+    bedrock_user_profile_fields,
     build_mantle_messages_url,
     schema_property_count,
 )
@@ -130,6 +132,7 @@ class AmazonMantleConfig(AmazonAnthropicClaudeConfig):
             request=request,
             model_id=model_id,
             optional_params=optional_params,
+            headers=REQUEST_HEADERS.validate_python(headers),
         )
 
     async def async_transform_request(
@@ -155,19 +158,26 @@ class AmazonMantleConfig(AmazonAnthropicClaudeConfig):
         model: str,
         litellm_params: Mapping[str, object],
     ) -> Mapping[str, object]:
-        return self._with_cache_ttl_opt_out(
-            AnthropicConfig.transform_extra_body(
-                self, extra_body=extra_body, request=request, model=model, litellm_params=litellm_params
+        profile_fields: Final = {"user_profile_id": request["user_profile_id"]} if "user_profile_id" in request else {}
+        return {
+            **self._with_cache_ttl_opt_out(
+                AnthropicConfig.transform_extra_body(
+                    self, extra_body=extra_body, request=request, model=model, litellm_params=litellm_params
+                ),
+                litellm_params,
             ),
-            litellm_params,
-        )
+            **profile_fields,
+        }
 
     @staticmethod
     def _restore_mantle_body_fields(
-        request: Mapping[str, object], model_id: str, optional_params: Mapping[str, object]
+        request: Mapping[str, object],
+        model_id: str,
+        optional_params: Mapping[str, object],
+        headers: Mapping[str, object],
     ) -> dict[str, object]:
         stream_fields: Final[dict[str, bool]] = {"stream": True} if optional_params.get("stream") is True else {}
-        return {**request, "model": model_id, **stream_fields}
+        return {**request, "model": model_id, **stream_fields, **bedrock_user_profile_fields(headers)}
 
     @property
     def has_custom_stream_wrapper(self) -> bool:

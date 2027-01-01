@@ -78,6 +78,11 @@ from litellm.litellm_core_utils.core_helpers import (
     require_get,
 )
 from litellm.litellm_core_utils.get_llm_provider_logic import resolve_model_and_provider_for_metadata
+from litellm.litellm_core_utils.get_provider_specific_headers import (
+    deployment_base_model,
+    override_headers,
+    takes_anthropic_user_profile_id,
+)
 from litellm.llms.anthropic.common_utils import (
     AnthropicModelInfo,
     anthropic_pass_through_api_base,
@@ -193,6 +198,11 @@ from litellm.proxy.common_utils.token_count_log import (
     logged_provider_token_count,
     rejected_token_count,
 )
+from litellm.proxy.litellm_pre_call_utils import (
+    anthropic_user_profile_id,
+    forwards_client_anthropic_user_profile_id,
+    pinned_anthropic_user_profile_id,
+)
 from litellm.proxy.middleware.billable_request_metrics_middleware import mark_model_group_relay
 from litellm.proxy.pass_through_endpoints.injected_stream_usage import (
     stream_usage_relay,
@@ -235,6 +245,7 @@ from litellm.proxy.vector_store_endpoints.utils import (
     normalize_litellm_params,
 )
 from litellm.secret_managers.main import get_secret_str, normalize_nonempty_secret_str, str_to_bool
+from litellm.types.llms.anthropic import ANTHROPIC_USER_PROFILE_ID_HEADER
 from litellm.types.passthrough_endpoints.eu_jev import EuJevDecisionRequest, EuJevDecisionResponse
 from litellm.types.passthrough_endpoints.pass_through_endpoints import (
     LITELLM_PASS_THROUGH_CUSTOM_BODY_STATE_KEY,
@@ -1011,6 +1022,7 @@ async def vllm_proxy_route(
                     headers=None,
                     cookies=None,
                     litellm_metadata=get_passthrough_router_request_metadata(user_api_key_dict, request),
+                    anthropic_user_profile_id_pin=pinned_anthropic_user_profile_id(user_api_key_dict),
                 ),
             )
         except httpx.HTTPStatusError as upstream_error:
@@ -1659,6 +1671,9 @@ async def anthropic_proxy_route(
         target=str(updated_url),
         custom_headers=await _upstream_headers_for_anthropic_route(request, user_api_key_dict, auth_header),
         is_streaming_request=is_streaming_request,
+        upstream_headers_filter=partial(
+            override_headers, overrides={} if auth_header is None else _pinned_profile_header(user_api_key_dict)
+        ),
     )  # dynamically construct pass-through endpoint based on incoming path
     received_value: Final = await endpoint_func(
         request,
@@ -1923,6 +1938,7 @@ async def handle_bedrock_passthrough_router_model(
         "data": request_body,
         "custom_llm_provider": "bedrock",
         "request_headers": await _bedrock_pass_through_headers(request),
+        "anthropic_user_profile_id_pin": pinned_anthropic_user_profile_id(user_api_key_dict),
     }
     data: Final[dict[str, object]] = guardrail_request_data_with_streaming(
         MappingProxyType(bedrock_payload),
@@ -1981,6 +1997,25 @@ async def handle_bedrock_count_tokens(
         request,
         fastapi_response,
     )
+
+
+def _mantle_count_request(
+    request_body: Mapping[str, object],
+    user_api_key_dict: UserAPIKeyAuth,
+    counted_model: str,
+    deployment: Mapping[str, object] | None,
+) -> Mapping[str, object]:
+    pinned: Final = pinned_anthropic_user_profile_id(user_api_key_dict)
+    if pinned is None:
+        return request_body
+    litellm_params: Final = as_str_mapping(None if deployment is None else deployment.get("litellm_params")) or {}
+    takes_profile_id: Final = takes_anthropic_user_profile_id(
+        counted_model,
+        LlmProviders.BEDROCK_MANTLE.value,
+        deployment_base_model(litellm_params, None if deployment is None else deployment.get("model_info")),
+    )
+    without_caller_profile: Final = {name: value for name, value in request_body.items() if name != "user_profile_id"}
+    return {**without_caller_profile, "user_profile_id": pinned} if takes_profile_id else without_caller_profile
 
 
 async def _bedrock_count_tokens(
@@ -2057,7 +2092,11 @@ async def _bedrock_count_tokens(
         )
         counted: Final = (
             BedrockMantleCountTokensHandler().handle_count_tokens_request(
-                request_data=request_body,
+                request_data=dict(
+                    _mantle_count_request(
+                        request_body, user_api_key_dict, get_bedrock_base_model(counted_model), deployment
+                    )
+                ),
                 litellm_params=mantle_params,
                 resolved_model=get_bedrock_base_model(counted_model),
             )
@@ -2138,7 +2177,7 @@ async def bedrock_llm_proxy_route(
         version,
     )
 
-    request_body: Final = await read_request_body(request=request)
+    request_body: Final[dict[str, object]] = await read_request_body(request=request)
 
     if is_bedrock_count_tokens_endpoint(endpoint):
         return await handle_bedrock_count_tokens(
@@ -2160,7 +2199,6 @@ async def bedrock_llm_proxy_route(
 
     # Check if this is a router model (from config.yaml)
     is_router_model = is_passthrough_request_using_router_model(request_body={"model": model}, llm_router=llm_router)
-
     # If router model, use dedicated router passthrough handler
     # This uses the same common processing path as non-router models
     if is_router_model and llm_router:
@@ -2195,6 +2233,7 @@ async def bedrock_llm_proxy_route(
         "data": request_body,
         "custom_llm_provider": "bedrock",
         "request_headers": await _bedrock_pass_through_headers(request),
+        "anthropic_user_profile_id_pin": pinned_anthropic_user_profile_id(user_api_key_dict),
     }
     data: Final[dict[str, object]] = guardrail_request_data_with_streaming(
         MappingProxyType(passthrough_payload),
@@ -3096,6 +3135,7 @@ async def _relay_router_model(
                 headers=None,
                 cookies=None,
                 litellm_metadata=get_passthrough_router_request_metadata(user_api_key_dict, request),
+                anthropic_user_profile_id_pin=pinned_anthropic_user_profile_id(user_api_key_dict),
             )
         )
     except httpx.HTTPStatusError as upstream_error:
@@ -3747,7 +3787,7 @@ def _operator_configured_caller_key_header_names() -> tuple[str, ...]:
     return override + pass_through
 
 
-def _is_authenticated_caller_secret(value: str, user_api_key_dict: UserAPIKeyAuth) -> bool:
+def is_authenticated_caller_secret(value: str, user_api_key_dict: UserAPIKeyAuth) -> bool:
     """Whether a header value is the master key, the JWT that authenticated, or the key stored as ``api_key``.
 
     A proxy in no-auth dev mode without custom auth authenticated nothing, so none of the caller's values is one.
@@ -3781,7 +3821,7 @@ def redact_caller_secrets(headers: Mapping[str, str], user_api_key_dict: UserAPI
         name: REDACTED_HEADER_VALUE
         if name.lower() in key_headers
         or name.lower().startswith(PASS_THROUGH_HEADER_PREFIX)
-        or _is_authenticated_caller_secret(value, user_api_key_dict)
+        or is_authenticated_caller_secret(value, user_api_key_dict)
         else value
         for name, value in headers.items()
     }
@@ -3798,7 +3838,7 @@ async def caller_headers_without_litellm_secrets(
     caller_headers: Final = {
         name: value
         for name, value in incoming.items()
-        if name not in dropped_by_name and not _is_authenticated_caller_secret(value, user_api_key_dict)
+        if name not in dropped_by_name and not is_authenticated_caller_secret(value, user_api_key_dict)
     }
     return MappingProxyType(await filter_iap_provider_headers(request, caller_headers, general_settings_view()))
 
@@ -3835,6 +3875,10 @@ async def _upstream_headers_for_anthropic_route(
     caller_headers: Final = await caller_headers_without_litellm_secrets(
         request, user_api_key_dict, _HEADERS_NEVER_FORWARDED_TO_ANTHROPIC
     )
+    profile_id: Final = anthropic_user_profile_id(
+        user_api_key_dict, caller_headers, caller_credential=proxy_auth_header is None
+    )
+    profile_header: Final = {ANTHROPIC_USER_PROFILE_ID_HEADER: profile_id} if profile_id else {}
     if proxy_auth_header is None:
         if _ANTHROPIC_UPSTREAM_CREDENTIAL_HEADERS.isdisjoint(caller_headers):
             raise HTTPException(status_code=401, detail=_CREDENTIALLESS_ANTHROPIC_MISSING_CREDENTIAL_DETAIL)
@@ -3844,7 +3888,7 @@ async def _upstream_headers_for_anthropic_route(
             is_anthropic_oauth_key(caller_headers.get("authorization"))
             or is_anthropic_oauth_key(caller_headers.get("x-api-key")),
         )
-        return caller_headers
+        return MappingProxyType({**caller_headers, **profile_header})
     forwarded: Final = MappingProxyType(
         {name: value for name, value in caller_headers.items() if name not in _ANTHROPIC_UPSTREAM_CREDENTIAL_HEADERS}
     )
@@ -3854,7 +3898,33 @@ async def _upstream_headers_for_anthropic_route(
         if caller_beta and credential_beta
         else {}
     )
-    return MappingProxyType({**forwarded, **proxy_auth_header, **merged_beta})
+    return MappingProxyType({**forwarded, **proxy_auth_header, **merged_beta, **profile_header})
+
+
+def _pinned_profile_header(user_api_key_dict: UserAPIKeyAuth) -> Mapping[str, str]:
+    from litellm.proxy.litellm_pre_call_utils import pinned_anthropic_user_profile_id
+
+    pinned: Final = pinned_anthropic_user_profile_id(user_api_key_dict)
+    return {ANTHROPIC_USER_PROFILE_ID_HEADER: pinned} if pinned else {}
+
+
+def _vertex_upstream_headers(
+    dropped_anthropic_betas: frozenset[str],
+    pinned_profile: Mapping[str, str],
+    keeps_client_profile_header: bool,
+    headers: Mapping[str, str],
+) -> Mapping[str, str]:
+    without_betas: Final = _without_dropped_anthropic_betas(dropped_anthropic_betas, headers)
+    client_headers: Final = (
+        without_betas
+        if keeps_client_profile_header
+        else {name: value for name, value in without_betas.items() if name.lower() != ANTHROPIC_USER_PROFILE_ID_HEADER}
+    )
+    return override_headers(client_headers, pinned_profile)
+
+
+def _targets_vertex_claude(path: str) -> bool:
+    return _vertex_publisher(tuple(path.strip("/").split("/"))) == "anthropic"
 
 
 async def _upstream_headers_for_bedrock_agent_runtime_route(
@@ -4115,7 +4185,15 @@ async def _relay_vertex_call(
         custom_headers=_upstream_headers_for_vertex_route(endpoint, headers),
         is_streaming_request=is_streaming_request,
         upstream_headers_filter=partial(
-            _without_dropped_anthropic_betas, _vertex_dropped_anthropic_betas(general_settings, request.headers)
+            _vertex_upstream_headers,
+            _vertex_dropped_anthropic_betas(general_settings, request.headers),
+            {}
+            if headers_passed_through or not _targets_vertex_claude(updated_url.path)
+            else _pinned_profile_header(user_api_key_dict),
+            headers_passed_through
+            or (
+                _targets_vertex_claude(updated_url.path) and forwards_client_anthropic_user_profile_id(general_settings)
+            ),
         ),
         upstream_request_filter=partial(
             _with_vertex_request_labels, _vertex_label_placement(request.method, updated_url.path)

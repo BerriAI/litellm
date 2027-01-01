@@ -113,6 +113,8 @@ from tests.unit.proxy._prisma import prisma_with_empty_config
 from tests.unit.llms.bedrock.event_loop_probe import EventLoopProbe, host_in_loop_probing_vault
 from tests.unit.proxy.router_entry_point_stubs import route_entry_points_to_stubs
 
+SK_ANT: Final = "sk-" + "ant-"
+
 
 def _assert_bedrock_processing_data_classification(data: dict[str, object], is_streaming: bool) -> None:
     streaming_guardrail: Final = CustomGuardrail(
@@ -358,7 +360,7 @@ class TestVertexAIPassThroughHandler:
                     endpoint=endpoint,
                     request=mock_request,
                     fastapi_response=mock_response,
-                    user_api_key_dict={"api_key": "test-key"},
+                    user_api_key_dict=UserAPIKeyAuth(api_key="test-key"),
                 )
             except Exception as e:
                 print(f"Error: {e}")
@@ -452,7 +454,7 @@ class TestVertexAIPassThroughHandler:
                     endpoint=endpoint,
                     request=mock_request,
                     fastapi_response=mock_response,
-                    user_api_key_dict={"api_key": "test-key"},
+                    user_api_key_dict=UserAPIKeyAuth(api_key="test-key"),
                 )
             except Exception as e:
                 print(f"Error: {e}")
@@ -1588,6 +1590,94 @@ class TestBedrockLLMProxyRoute:
         ] == []
 
     @BEDROCK_PROXY_ROUTES
+    @pytest.mark.parametrize(
+        ("model", "action", "metadata", "sent_profile"),
+        [
+            pytest.param(
+                BEDROCK_PROXY_MODEL, "invoke", {"anthropic_user_profile_id": "uprof_pin"}, "uprof_pin", id="pinned_invoke"
+            ),
+            pytest.param(
+                BEDROCK_PROXY_MODEL,
+                "converse",
+                {"anthropic_user_profile_id": "uprof_pin"},
+                "uprof_pin",
+                id="pinned_converse",
+            ),
+            pytest.param(
+                "anthropic.claude-opus-4-1-20250805-v1:0",
+                "invoke",
+                {"anthropic_user_profile_id": "uprof_pin"},
+                None,
+                id="pinned_model_that_rejects_profile_ids",
+            ),
+            pytest.param(BEDROCK_PROXY_MODEL, "invoke", {}, "uprof_caller", id="unpinned_key"),
+        ],
+    )
+    def test_a_pinned_key_sends_its_profile_id_in_the_bedrock_body_over_the_callers(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        httpx_transport: None,
+        path_model: str,
+        uses_router: bool,
+        model: str,
+        action: str,
+        metadata: dict[str, str],
+        sent_profile: str | None,
+    ) -> None:
+        caller_fields: Final = (
+            {"user_profile_id": "uprof_caller"}
+            if action == "invoke"
+            else {"additionalModelRequestFields": {"user_profile_id": "uprof_caller"}}
+        )
+
+        sent, _ = _bedrock_invoke_through_proxy(
+            monkeypatch,
+            path_model if uses_router else model,
+            uses_router,
+            {},
+            key=UserAPIKeyAuth(api_key=BEDROCK_PROXY_CALLER_BEARER, metadata=metadata),
+            model=model,
+            action=action,
+            body=caller_fields,
+        )
+
+        body: Final = json.loads(sent.content)
+        fields: Final = body if action == "invoke" else body.get("additionalModelRequestFields", {})
+        other_place: Final = body.get("additionalModelRequestFields", {}) if action == "invoke" else body
+        assert fields.get("user_profile_id") == sent_profile
+        assert "user_profile_id" not in other_place
+
+    @pytest.mark.parametrize(
+        ("group_models", "sent_profile"),
+        [
+            pytest.param(
+                (BEDROCK_PROXY_MODEL, "anthropic.claude-opus-4-1-20250805-v1:0"), "uprof_pin", id="routed_to_a_taker"
+            ),
+            pytest.param(
+                ("anthropic.claude-opus-4-1-20250805-v1:0", BEDROCK_PROXY_MODEL), None, id="routed_to_a_rejecter"
+            ),
+        ],
+    )
+    def test_a_pinned_bedrock_router_group_sends_the_pin_only_to_the_deployment_it_routes_to(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        httpx_transport: None,
+        group_models: tuple[str, str],
+        sent_profile: str | None,
+    ) -> None:
+        sent, _ = _bedrock_invoke_through_proxy(
+            monkeypatch,
+            "bedrock-sonnet",
+            True,
+            {},
+            key=UserAPIKeyAuth(api_key=BEDROCK_PROXY_CALLER_BEARER, metadata={"anthropic_user_profile_id": "uprof_pin"}),
+            model=group_models[0],
+            group_models=group_models,
+        )
+
+        assert json.loads(sent.content).get("user_profile_id") == sent_profile
+
+    @BEDROCK_PROXY_ROUTES
     def test_invoke_sends_a_utf8_x_pass_header_upstream_byte_for_byte(
         self, monkeypatch: pytest.MonkeyPatch, httpx_transport: None, path_model: str, uses_router: bool
     ) -> None:
@@ -2025,8 +2115,46 @@ class _RequestDataCaptureGuardrail(CustomGuardrail):
         return data
 
 
+_BEDROCK_PROXY_REPLIES: Final[Mapping[str, Mapping[str, object]]] = MappingProxyType(
+    {
+        "invoke": {
+            "id": "msg_bedrock",
+            "type": "message",
+            "role": "assistant",
+            "model": BEDROCK_PROXY_MODEL,
+            "content": [{"type": "text", "text": "ok"}],
+            "stop_reason": "end_turn",
+            "usage": {"input_tokens": 5, "output_tokens": 1},
+        },
+        "converse": {
+            "output": {"message": {"role": "assistant", "content": [{"text": "ok"}]}},
+            "stopReason": "end_turn",
+            "usage": {"inputTokens": 5, "outputTokens": 1, "totalTokens": 6},
+        },
+    }
+)
+_BEDROCK_PROXY_BODIES: Final[Mapping[str, Mapping[str, object]]] = MappingProxyType(
+    {
+        "invoke": {
+            "anthropic_version": "bedrock-2023-05-31",
+            "max_tokens": 16,
+            "messages": [{"role": "user", "content": "hi"}],
+        },
+        "converse": {"messages": [{"role": "user", "content": [{"text": "hi"}]}], "inferenceConfig": {"maxTokens": 16}},
+    }
+)
+
+
 def _bedrock_invoke_through_proxy(
-    monkeypatch: pytest.MonkeyPatch, path_model: str, uses_router: bool, headers: Mapping[str, str | bytes]
+    monkeypatch: pytest.MonkeyPatch,
+    path_model: str,
+    uses_router: bool,
+    headers: Mapping[str, str | bytes],
+    key: UserAPIKeyAuth | None = None,
+    model: str = BEDROCK_PROXY_MODEL,
+    action: str = "invoke",
+    body: Mapping[str, object] | None = None,
+    group_models: tuple[str, ...] = (),
 ) -> tuple[httpx.Request, dict[str, object]]:
     from litellm.proxy import proxy_server
 
@@ -2040,8 +2168,9 @@ def _bedrock_invoke_through_proxy(
             model_list=[
                 {
                     "model_name": "bedrock-sonnet",
-                    "litellm_params": {"model": f"bedrock/{BEDROCK_PROXY_MODEL}", "aws_region_name": "us-east-1"},
+                    "litellm_params": {"model": f"bedrock/{grouped}", "aws_region_name": "us-east-1", "order": order},
                 }
+                for order, grouped in enumerate(group_models or (model,), start=1)
             ]
         )
         if uses_router
@@ -2053,33 +2182,16 @@ def _bedrock_invoke_through_proxy(
     monkeypatch.setitem(
         proxy_server.app.dependency_overrides,
         user_api_key_auth,
-        lambda: UserAPIKeyAuth(api_key=BEDROCK_PROXY_CALLER_BEARER),
+        lambda: key or UserAPIKeyAuth(api_key=BEDROCK_PROXY_CALLER_BEARER),
     )
 
     with respx.mock(assert_all_called=True) as upstream:
         invoke: Final = upstream.post(
-            f"https://bedrock-runtime.us-east-1.amazonaws.com/model/{BEDROCK_PROXY_MODEL}/invoke"
-        ).mock(
-            return_value=httpx.Response(
-                200,
-                json={
-                    "id": "msg_bedrock",
-                    "type": "message",
-                    "role": "assistant",
-                    "model": BEDROCK_PROXY_MODEL,
-                    "content": [{"type": "text", "text": "ok"}],
-                    "stop_reason": "end_turn",
-                    "usage": {"input_tokens": 5, "output_tokens": 1},
-                },
-            )
-        )
+            f"https://bedrock-runtime.us-east-1.amazonaws.com/model/{model}/{action}"
+        ).mock(return_value=httpx.Response(200, json=dict(_BEDROCK_PROXY_REPLIES[action])))
         response: Final = TestClient(proxy_server.app).post(
-            f"/bedrock/model/{path_model}/invoke",
-            json={
-                "anthropic_version": "bedrock-2023-05-31",
-                "max_tokens": 16,
-                "messages": [{"role": "user", "content": "hi"}],
-            },
+            f"/bedrock/model/{path_model}/{action}",
+            json={**_BEDROCK_PROXY_BODIES[action], **(body or {})},
             headers=dict(headers),
         )
 
@@ -5975,7 +6087,8 @@ class TestAnthropicPassthroughVirtualKeyLeak:
             headers=dict(captured["custom_headers"] or {}),
             forward_headers=captured.get("_forward_headers", False),
         )
-        return raised, upstream
+        filtered: Final = captured.get("upstream_headers_filter", lambda headers: headers)(upstream)
+        return raised, filtered
 
     @staticmethod
     def _blob(forwarded: dict) -> str:
@@ -6233,6 +6346,44 @@ class TestAnthropicPassthroughVirtualKeyLeak:
         assert "content-length" not in forwarded
         assert "host" not in forwarded
         assert "accept-encoding" not in forwarded
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "metadata,team_metadata,pinned",
+        [
+            ({"anthropic_user_profile_id": "uprof_key"}, {"anthropic_user_profile_id": "uprof_team"}, "uprof_key"),
+            ({}, {"anthropic_user_profile_id": "uprof_team"}, "uprof_team"),
+            ({}, {}, None),
+        ],
+    )
+    @pytest.mark.parametrize("override", [b"uprof_other", b""])
+    @pytest.mark.parametrize("proxy_api_key", [None, f"{SK_ANT}api03-proxy-key"])
+    async def test_expanded_profile_headers_cannot_replace_an_admin_pin(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        metadata: dict[str, str],
+        team_metadata: dict[str, str],
+        pinned: str | None,
+        override: bytes,
+        proxy_api_key: str | None,
+    ) -> None:
+        raised, forwarded = await self._run(
+            monkeypatch,
+            [
+                (b"x-api-key", f"{SK_ANT}api03-caller-own-key".encode()),
+                (b"anthropic-user-profile-id", b"uprof_client"),
+                (b"x-pass-anthropic-user-profile-id", override),
+                (b"x-pass-anthropic-beta", b"interleaved-thinking-2025-05-14"),
+            ],
+            proxy_api_key=proxy_api_key,
+            authenticated=UserAPIKeyAuth(api_key=self.VKEY, metadata=metadata, team_metadata=team_metadata),
+        )
+        assert raised is None
+        assert forwarded is not None
+        assert [value for name, value in forwarded.items() if name.lower() == "anthropic-user-profile-id"] == [
+            pinned if pinned is not None and proxy_api_key is not None else override.decode()
+        ]
+        assert forwarded["anthropic-beta"] == "interleaved-thinking-2025-05-14"
 
 
 class TestVertexPassthroughDefaultLocationOnShortRoutes:
@@ -8367,6 +8518,34 @@ class TestAnthropicProxyRoute:
 _HAIKU_PRICING: Final = MappingProxyType({"input_cost_per_token": 1e-07, "output_cost_per_token": 5e-07})
 
 
+@pytest.mark.parametrize(
+    "metadata,team_metadata,expected",
+    [
+        ({"anthropic_user_profile_id": "uprof_key"}, {"anthropic_user_profile_id": "uprof_team"}, "uprof_key"),
+        ({}, {"anthropic_user_profile_id": "uprof_team"}, "uprof_team"),
+        ({}, {}, "uprof_client"),
+    ],
+)
+@pytest.mark.parametrize("proxy_auth", [None, {"x-api-key": "sk-upstream"}])
+@pytest.mark.asyncio
+async def test_anthropic_passthrough_honors_profile_mapping(
+    metadata: dict[str, str], team_metadata: dict[str, str], expected: str, proxy_auth: dict[str, str] | None
+) -> None:
+    from litellm.proxy._types import UserAPIKeyAuth
+    from litellm.proxy.pass_through_endpoints.llm_passthrough_endpoints import _upstream_headers_for_anthropic_route
+
+    request: Final = Request(
+        {
+            "type": "http",
+            "headers": [(b"anthropic-user-profile-id", b"uprof_client"), (b"x-api-key", b"sk-caller-upstream")],
+        }
+    )
+    headers: Final = await _upstream_headers_for_anthropic_route(
+        request, UserAPIKeyAuth(api_key="hashed-key", metadata=metadata, team_metadata=team_metadata), proxy_auth
+    )
+    assert headers["anthropic-user-profile-id"] == (expected if proxy_auth is not None else "uprof_client")
+
+
 def _anthropic_deployment(
     deployment_id: str,
     model_name: str = "claude-haiku-5-5",
@@ -8689,7 +8868,7 @@ class TestAnthropicProxyRouteCallerAuthHeaders:
 
         return Request(scope, receive)
 
-    async def _upstream_headers(self, request: Request) -> dict:
+    async def _upstream_headers(self, request: Request, caller: UserAPIKeyAuth | None = None) -> dict:
         from litellm.proxy.pass_through_endpoints.llm_passthrough_endpoints import (
             anthropic_proxy_route,
         )
@@ -8724,7 +8903,7 @@ class TestAnthropicProxyRouteCallerAuthHeaders:
                 endpoint="v1/messages",
                 request=request,
                 fastapi_response=MagicMock(spec=Response),
-                user_api_key_dict=UserAPIKeyAuth(api_key="sk-caller-virtual-key"),
+                user_api_key_dict=caller or UserAPIKeyAuth(api_key="sk-caller-virtual-key"),
             )
 
         assert httpx_client.send.called
@@ -8847,6 +9026,165 @@ class TestAnthropicProxyRouteCallerAuthHeaders:
         assert sent["x-api-key"] == "sk-ant-caller-owned"
         assert sent["anthropic-version"] == "2023-06-01"
         assert "authorization" not in sent
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "metadata,team_metadata,sent_profile_id",
+        [
+            ({"anthropic_user_profile_id": "uprof_key"}, {"anthropic_user_profile_id": "uprof_team"}, "uprof_key"),
+            ({}, {"anthropic_user_profile_id": "uprof_team"}, "uprof_team"),
+            ({"anthropic_user_profile_id": ""}, {"anthropic_user_profile_id": "uprof_team"}, "uprof_team"),
+            ({}, {}, "uprof_caller"),
+        ],
+        ids=["key_pin", "team_pin", "empty_key_pin", "no_pin"],
+    )
+    async def test_server_credential_sends_the_pinned_user_profile_id_over_the_callers(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        metadata: Mapping[str, str],
+        team_metadata: Mapping[str, str],
+        sent_profile_id: str,
+    ) -> None:
+        self._clear_anthropic_env(monkeypatch)
+        monkeypatch.setenv("ANTHROPIC_API_KEY", f"{SK_ANT}server-owned")
+
+        sent: Final = await self._upstream_headers(
+            self._request({"content-type": "application/json", "Anthropic-User-Profile-Id": "uprof_caller"}),
+            UserAPIKeyAuth(api_key="sk-caller-virtual-key", metadata=dict(metadata), team_metadata=dict(team_metadata)),
+        )
+
+        assert sent["anthropic-user-profile-id"] == sent_profile_id
+
+    @pytest.mark.asyncio
+    async def test_byok_caller_keeps_its_own_user_profile_id_over_a_key_pin(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        self._clear_anthropic_env(monkeypatch)
+
+        sent: Final = await self._upstream_headers(
+            self._request({"x-api-key": f"{SK_ANT}caller-owned", "anthropic-user-profile-id": "uprof_caller"}),
+            UserAPIKeyAuth(api_key="sk-caller-virtual-key", metadata={"anthropic_user_profile_id": "uprof_key"}),
+        )
+
+        assert sent["anthropic-user-profile-id"] == "uprof_caller"
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "metadata,sent_profile_id",
+        [({"anthropic_user_profile_id": "uprof_key"}, "uprof_key"), ({}, "uprof_forwarded")],
+        ids=["key_pin", "no_pin"],
+    )
+    async def test_server_credential_pin_wins_over_an_x_pass_user_profile_id(
+        self, monkeypatch: pytest.MonkeyPatch, metadata: Mapping[str, str], sent_profile_id: str
+    ) -> None:
+        self._clear_anthropic_env(monkeypatch)
+        monkeypatch.setenv("ANTHROPIC_API_KEY", f"{SK_ANT}server-owned")
+
+        sent: Final = await self._upstream_headers(
+            self._request({"content-type": "application/json", "x-pass-anthropic-user-profile-id": "uprof_forwarded"}),
+            UserAPIKeyAuth(api_key="sk-caller-virtual-key", metadata=dict(metadata)),
+        )
+
+        assert sent["anthropic-user-profile-id"] == sent_profile_id
+
+
+class TestRouterModelRelayUnderAUserProfilePin:
+    def _request(self, model_group: str) -> Request:
+        async def receive() -> dict:
+            return {"type": "http.request", "body": json.dumps({"model": model_group}).encode(), "more_body": False}
+
+        return Request(
+            {
+                "type": "http",
+                "method": "POST",
+                "path": f"/azure_ai/openai/deployments/{model_group}/chat/completions",
+                "query_string": b"",
+                "headers": [
+                    (b"content-type", b"application/json"),
+                    (b"x-pass-anthropic-user-profile-id", b"uprof_forwarded"),
+                ],
+            },
+            receive,
+        )
+
+    def _route_foundry_models(self, monkeypatch: pytest.MonkeyPatch, respx_mock: respx.MockRouter) -> respx.Route:
+        import litellm.proxy.proxy_server as proxy_server
+
+        monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+        litellm.in_memory_llm_clients_cache.flush_cache()
+        upstream: Final = respx_mock.route(host="example.services.ai.azure.com").respond(json={"ok": True})
+        monkeypatch.setattr(
+            proxy_server,
+            "llm_router",
+            litellm.Router(
+                model_list=[
+                    {
+                        "model_name": "foundry-claude",
+                        "litellm_params": {
+                            "model": "azure_ai/claude-sonnet-5-5",
+                            "api_base": "https://example.services.ai.azure.com/anthropic",
+                            "api_key": "sk-foundry",
+                        },
+                    },
+                    {
+                        "model_name": "foundry-gpt",
+                        "litellm_params": {
+                            "model": "azure_ai/gpt-5",
+                            "api_base": "https://example.services.ai.azure.com/models",
+                            "api_key": "sk-foundry",
+                        },
+                    },
+                ]
+            ),
+        )
+        return upstream
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "model_group,metadata,forwarded_profile_id",
+        [
+            ("foundry-claude", {"anthropic_user_profile_id": "uprof_key"}, "uprof_key"),
+            ("foundry-gpt", {"anthropic_user_profile_id": "uprof_key"}, "uprof_forwarded"),
+            ("foundry-claude", {}, "uprof_forwarded"),
+            ("foundry-gpt", {}, "uprof_forwarded"),
+        ],
+        ids=["claude_key_pin", "non_claude_key_pin", "claude_no_pin", "non_claude_no_pin"],
+    )
+    async def test_a_pinned_key_sends_its_pin_to_a_claude_router_model_only(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        respx_mock: respx.MockRouter,
+        model_group: str,
+        metadata: Mapping[str, str],
+        forwarded_profile_id: str,
+    ) -> None:
+        upstream: Final = self._route_foundry_models(monkeypatch, respx_mock)
+
+        await azure_proxy_route(
+            endpoint=f"openai/deployments/{model_group}/chat/completions",
+            request=self._request(model_group),
+            fastapi_response=MagicMock(spec=Response),
+            user_api_key_dict=UserAPIKeyAuth(api_key="sk-caller-virtual-key", metadata=dict(metadata)),
+        )
+
+        assert upstream.call_count == 1
+        assert upstream.calls[0].request.headers.get_list("anthropic-user-profile-id") == [forwarded_profile_id]
+
+    @pytest.mark.asyncio
+    async def test_a_pinned_key_sends_its_pin_through_the_vllm_route_to_a_claude_router_model(
+        self, monkeypatch: pytest.MonkeyPatch, respx_mock: respx.MockRouter
+    ) -> None:
+        upstream: Final = self._route_foundry_models(monkeypatch, respx_mock)
+
+        await vllm_proxy_route(
+            endpoint="chat/completions",
+            request=self._request("foundry-claude"),
+            fastapi_response=MagicMock(spec=Response),
+            user_api_key_dict=UserAPIKeyAuth(
+                api_key="sk-caller-virtual-key", metadata={"anthropic_user_profile_id": "uprof_key"}
+            ),
+        )
+
+        assert upstream.call_count == 1
+        assert upstream.calls[0].request.headers.get_list("anthropic-user-profile-id") == ["uprof_key"]
 
 
 class TestPassthroughRouterModelBudgetReservation:
@@ -10482,6 +10820,46 @@ async def test_bedrock_native_count_tokens_counts_a_mantle_deployment_once_on_th
         "https://bedrock-mantle.us-east-1.api.aws/anthropic/v1/messages/count_tokens"
     ]
     assert token_count_log_lines()[-1]["model_used"] == "anthropic.claude-opus-5-5"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("key_metadata", "sent_profile_id"),
+    (
+        ({"anthropic_user_profile_id": "uprof_pinned"}, "uprof_pinned"),
+        ({}, "uprof_caller"),
+    ),
+    ids=("pinned-key-sends-its-pin", "unpinned-key-sends-the-callers-id"),
+)
+async def test_bedrock_native_mantle_count_sends_the_keys_pin_over_the_callers_profile_id(
+    monkeypatch: pytest.MonkeyPatch,
+    httpx_transport: None,
+    respx_mock: respx.MockRouter,
+    token_count_log_lines: Callable[[], tuple[dict[str, object], ...]],
+    key_metadata: Mapping[str, str],
+    sent_profile_id: str,
+) -> None:
+    monkeypatch.delenv("BEDROCK_MANTLE_API_BASE", raising=False)
+    mantle: Final = respx_mock.post(
+        host="bedrock-mantle.us-east-1.api.aws", path="/anthropic/v1/messages/count_tokens"
+    ).mock(return_value=httpx.Response(200, json={"input_tokens": 20}))
+
+    result: Final = await _bedrock_native_count(
+        monkeypatch,
+        respx_mock,
+        httpx.Response(400, json={"message": "The provided model identifier is invalid."}),
+        Response(),
+        request_body={**_BEDROCK_COUNT_BODY, "user_profile_id": "uprof_caller"},
+        model_list=(
+            _bedrock_count_deployment(
+                _BEDROCK_COUNT_ALIAS, "bedrock_mantle/anthropic.claude-opus-5-5", {"id": "mantle-deployment"}
+            ),
+        ),
+        caller=UserAPIKeyAuth(api_key="hashed-key", metadata=dict(key_metadata)),
+    )
+
+    assert result == {"input_tokens": 20}
+    assert json.loads(mantle.calls.last.request.content)["user_profile_id"] == sent_profile_id
 
 
 @pytest.mark.asyncio

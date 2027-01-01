@@ -106,6 +106,7 @@ pub fn anthropic_model_capabilities(
         supports_speed: provider == "anthropic"
             && flag(exact(catalog, name), "supports_speed") == Some(true),
         supports_mid_conversation_system: probe.supports("supports_mid_conversation_system"),
+        supports_anthropic_user_profile_id: probe.supports("supports_anthropic_user_profile_id"),
         supports_per_turn_effort: probe.supports(PER_TURN_EFFORT),
         effort_tiers: SupportedEffortTiers {
             minimal: probe.supports("supports_minimal_reasoning_effort"),
@@ -154,6 +155,8 @@ fn mantle_capabilities(
     MessagesModelCapabilities {
         supports_sampling_params: requested.supports_sampling_params,
         supports_speed: requested.supports_speed,
+        supports_anthropic_user_profile_id: requested.supports_anthropic_user_profile_id
+            || route.supports_anthropic_user_profile_id,
         bedrock: with_invoke_flags(bedrock, invoke),
         ..route
     }
@@ -189,6 +192,24 @@ pub fn messages_route_capabilities(
         &invoke,
         invoke.bedrock,
     )
+}
+
+pub fn with_base_model_user_profile_id(
+    capabilities: MessagesModelCapabilities,
+    catalog: &Catalog,
+    base_model: Option<&str>,
+    custom_llm_provider: Option<&str>,
+    declared: &dyn Fn(&str) -> Option<bool>,
+) -> MessagesModelCapabilities {
+    let supports_anthropic_user_profile_id = capabilities.supports_anthropic_user_profile_id
+        || base_model.is_some_and(|base_model| {
+            messages_route_capabilities(catalog, base_model, custom_llm_provider, None, declared)
+                .supports_anthropic_user_profile_id
+        });
+    MessagesModelCapabilities {
+        supports_anthropic_user_profile_id,
+        ..capabilities
+    }
 }
 
 /// The cost map row a messages call to `model` reads, found as its capabilities are.
@@ -670,6 +691,35 @@ mod tests {
                 capabilities.bedrock.supports_adaptive_thinking,
                 capabilities.bedrock.supports_effort_param,
             ),
+            expected
+        );
+    }
+
+    #[rstest]
+    #[case::own_row_flagged("bedrock/mantle/anthropic.claude-profile-own-5", true)]
+    #[case::lookup_row_flagged("bedrock/mantle/anthropic.claude-profile-route-5", true)]
+    #[case::neither_row_flagged("bedrock/mantle/anthropic.claude-profile-none-5", false)]
+    fn a_mantle_route_takes_the_profile_id_when_its_own_row_or_the_lookup_row_flags_it(
+        #[case] model: &str,
+        #[case] expected: bool,
+    ) {
+        let catalog = Catalog::parse(
+            br#"{
+                "bedrock/mantle/anthropic.claude-profile-own-5": {
+                    "litellm_provider": "bedrock", "mode": "chat", "supports_anthropic_user_profile_id": true
+                },
+                "anthropic.claude-profile-route-5": {
+                    "litellm_provider": "bedrock", "mode": "chat", "supports_anthropic_user_profile_id": true
+                },
+                "bedrock/mantle/anthropic.claude-profile-none-5": {"litellm_provider": "bedrock", "mode": "chat"}
+            }"#,
+        )
+        .unwrap()
+        .value;
+
+        assert_eq!(
+            messages_route_capabilities(&catalog, model, None, None, &|_| None)
+                .supports_anthropic_user_profile_id,
             expected
         );
     }
@@ -1306,6 +1356,10 @@ mod tests {
                     (
                         "supports_mid_conversation_system",
                         capabilities.supports_mid_conversation_system,
+                    ),
+                    (
+                        "supports_anthropic_user_profile_id",
+                        capabilities.supports_anthropic_user_profile_id,
                     ),
                     (
                         "supports_xhigh_reasoning_effort",

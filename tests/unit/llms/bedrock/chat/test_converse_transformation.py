@@ -4821,6 +4821,64 @@ async def _acompletion_captured_request_body(tools: list, messages: list) -> dic
     return json.loads(mock_post.call_args.kwargs["data"])
 
 
+@pytest.mark.parametrize("pinned_profile_id", ["uprof_pinned", None], ids=["pinned", "unpinned"])
+def test_bedrock_converse_claude_sends_the_proxys_profile_id_in_additional_model_request_fields(
+    pinned_profile_id: str | None,
+) -> None:
+    from litellm.llms.custom_httpx.http_handler import HTTPHandler
+    from litellm.proxy.litellm_pre_call_utils import add_provider_specific_headers_to_request
+
+    proxy_request_data: Final[dict[str, object]] = {}  # mutable-ok: the function under test writes into it
+    add_provider_specific_headers_to_request(data=proxy_request_data, headers={}, user_profile_id=pinned_profile_id)
+    client: Final = HTTPHandler()
+    with patch.object(client, "post", return_value=_mock_converse_response()) as mock_post:
+        litellm.completion(
+            model="bedrock/us.anthropic.claude-haiku-4-5-20251001-v1:0",
+            messages=[{"role": "user", "content": "Hello"}],
+            aws_access_key_id="fake-access-key",
+            aws_secret_access_key="fake-secret-key",
+            aws_region_name="us-west-2",
+            client=client,
+            **proxy_request_data,
+        )
+
+    mock_post.assert_called_once()
+    assert mock_post.call_args.kwargs["url"].endswith("/converse")
+    sent_fields: Final = json.loads(mock_post.call_args.kwargs["data"]).get("additionalModelRequestFields", {})
+    assert sent_fields.get("user_profile_id") == pinned_profile_id
+    assert "anthropic-user-profile-id" not in {name.lower() for name in mock_post.call_args.kwargs["headers"]}
+
+
+@pytest.mark.parametrize(
+    ("model", "sent_profile_id"),
+    [
+        ("bedrock/us.anthropic.claude-haiku-4-5-20251001-v1:0", "uprof_deployment"),
+        ("bedrock/us.anthropic.claude-opus-4-1-20250805-v1:0", None),
+        ("bedrock/us.amazon.nova-pro-v1:0", None),
+    ],
+    ids=["flagged_claude", "opus_4_1", "nova"],
+)
+def test_bedrock_converse_sends_a_deployment_profile_id_only_to_models_that_take_one(
+    model: str, sent_profile_id: str | None
+) -> None:
+    from litellm.llms.custom_httpx.http_handler import HTTPHandler
+
+    client: Final = HTTPHandler()
+    with patch.object(client, "post", return_value=_mock_converse_response()) as mock_post:
+        litellm.completion(
+            model=model,
+            messages=[{"role": "user", "content": "Hello"}],
+            aws_access_key_id="fake-access-key",
+            aws_secret_access_key="fake-secret-key",
+            aws_region_name="us-west-2",
+            client=client,
+            extra_headers={"anthropic-user-profile-id": "uprof_deployment"},
+        )
+
+    sent_fields: Final = json.loads(mock_post.call_args.kwargs["data"]).get("additionalModelRequestFields", {})
+    assert sent_fields.get("user_profile_id") == sent_profile_id
+
+
 @pytest.mark.asyncio
 async def test_bedrock_bash_tool_acompletion():
     """Bash tool rides acompletion into the converse request body without any network call."""

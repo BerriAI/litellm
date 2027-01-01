@@ -118,10 +118,12 @@ from litellm.proxy.litellm_pre_call_utils import (
     _UNTRUSTED_ROOT_CONTROL_FIELDS,  # pyright: ignore[reportPrivateUsage]  # the HTTP path's own strip list
     ROUTER_RESERVED_METADATA_FIELDS,
     add_guardrails_from_policy_engine,
+    anthropic_user_profile_id,
     caller_alias_target,
     client_pricing_fields_stripped_for,
     directly_enabled_guardrails,
     is_chat_completions_body,
+    pinned_anthropic_user_profile_id,
     request_routing_metadata,
     request_served_model,
     should_auto_drop_params_for_agentic_cli,
@@ -1703,6 +1705,8 @@ class _TokenCounter(Protocol):
         call_endpoint: bool,
         responses_request: Mapping[str, object] | None,
         litellm_call_id: str | None,
+        pinned_user_profile_id: str | None,
+        client_user_profile_id: str | None,
         caller: UserAPIKeyAuth | None,
         request_routing: Mapping[str, object],
     ) -> Awaitable[TokenCountResponse]: ...
@@ -2117,6 +2121,10 @@ async def _responses_input_tokens(
             call_endpoint=True,
             responses_request=responses_request,
             litellm_call_id=litellm_call_id,
+            pinned_user_profile_id=pinned_anthropic_user_profile_id(user_api_key_dict),
+            client_user_profile_id=anthropic_user_profile_id(
+                user_api_key_dict, request.headers, caller_credential=True
+            ),
             caller=user_api_key_dict,
             request_routing=request_routing_metadata(request, request_fields, user_api_key_dict),
         )

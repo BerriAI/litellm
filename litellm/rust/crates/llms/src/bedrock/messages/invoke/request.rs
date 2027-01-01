@@ -34,6 +34,8 @@ use super::betas::{
 };
 
 const BEDROCK_INVOKE_LOG_PROVIDER: &str = "bedrock_invoke";
+const USER_PROFILE_ID_HEADER: &str = "anthropic-user-profile-id";
+const USER_PROFILE_ID_FIELD: &str = "user_profile_id";
 
 pub(super) type Body = Map<String, Value>;
 
@@ -599,6 +601,31 @@ fn strip_unsupported_bedrock_invoke_fields(body: Body, settings: &InvokeRequestS
 
 /// Port of Python's `AmazonAnthropicClaudeMessagesConfig.transform_anthropic_messages_request`,
 /// shared by Bedrock Invoke and both Mantle routes (`bedrock/mantle/`, `bedrock_mantle/`).
+/// Python's `bedrock_user_profile_fields` with the signing strip: Bedrock takes the profile id as a body
+/// field, so every casing of the header leaves the headers and a non-empty first value is returned.
+pub(crate) fn take_user_profile_id(headers: Headers) -> (Option<String>, Headers) {
+    let (profile, headers): (Headers, Headers) = headers
+        .into_iter()
+        .partition(|(name, _)| name.eq_ignore_ascii_case(USER_PROFILE_ID_HEADER));
+    let profile_id = profile
+        .into_iter()
+        .next()
+        .map(|(_, value)| value)
+        .filter(|value| !value.is_empty());
+    (profile_id, headers)
+}
+
+/// The extra body fields with the profile id `take_user_profile_id` found added as a top-level field.
+pub(crate) fn with_user_profile_id_field(
+    extra: Map<String, Value>,
+    profile_id: Option<String>,
+) -> Map<String, Value> {
+    extra
+        .into_iter()
+        .chain(profile_id.map(|id| (USER_PROFILE_ID_FIELD.to_string(), Value::String(id))))
+        .collect()
+}
+
 pub(crate) fn transform_anthropic_messages_request(
     request: MessagesRequest,
     context: &MessagesTransformContext,

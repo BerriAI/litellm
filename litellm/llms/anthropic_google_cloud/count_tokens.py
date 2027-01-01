@@ -2,7 +2,7 @@ from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import Final
 
-from litellm.llms.anthropic.count_tokens.token_counter import AnthropicTokenCounter
+from litellm.llms.anthropic.count_tokens.token_counter import AnthropicTokenCounter, CountUpstreamAuth
 from litellm.llms.base_llm.base_utils import optional_str
 
 from .common_utils import (
@@ -24,14 +24,14 @@ class AnthropicGoogleCloudCountUpstream:
 
     async def auth_header_and_api_base(
         self, litellm_params: Mapping[str, object], model: str, client_oauth_token: str | None
-    ) -> tuple[Mapping[str, str] | None, str | None]:
+    ) -> CountUpstreamAuth:
         deployment: Final = GoogleCloudDeployment.from_params(litellm_params)
         api_base: Final = optional_str(litellm_params.get("api_base"))
         invoke_base: Final = await self.auth.aapi_base(api_base, deployment, model)
         token: Final = await self.auth.aaccess_token(
             optional_str(litellm_params.get("api_key")), api_base, deployment, model
         )
-        return {"authorization": f"Bearer {token}"}, invoke_base
+        return CountUpstreamAuth({"authorization": f"Bearer {token}"}, invoke_base)
 
 
 def anthropic_google_cloud_token_counter(

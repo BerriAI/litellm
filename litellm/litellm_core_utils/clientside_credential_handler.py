@@ -292,7 +292,7 @@ def uses_claude_subscription(params: Mapping[str, object]) -> bool:
     return stored is not None and stored.credential_values.get("anthropic_auth_type") == "claude_subscription"
 
 
-def _uses_provider_oauth(params: Mapping[str, object]) -> bool:
+def uses_provider_oauth(params: Mapping[str, object]) -> bool:
     if "oauth_client_credentials" in params:
         return params["oauth_client_credentials"] is True
     name: Final = params.get("litellm_credential_name")
@@ -360,7 +360,7 @@ def get_dynamic_litellm_params(litellm_params: dict, request_kwargs: Mapping[str
             llm_provider="anthropic",
             model=None,
         )
-    if is_clientside_credential(request_kwargs) and _uses_provider_oauth(app_params):
+    if is_clientside_credential(request_kwargs) and uses_provider_oauth(app_params):
         raise BadRequestError(
             message="OAuth client credentials deployments do not accept client-side credential or endpoint overrides.",
             llm_provider=None,

@@ -2498,6 +2498,49 @@ def _bedrock_invoke_claude_with_extra_body(
     return tuple(captured_requests)
 
 
+@pytest.mark.parametrize("pinned_profile_id", ["uprof_pinned", None], ids=["pinned", "unpinned"])
+def test_bedrock_invoke_claude_sends_the_proxys_profile_id_as_the_body_field(pinned_profile_id: str | None) -> None:
+    from litellm.proxy.litellm_pre_call_utils import add_provider_specific_headers_to_request
+
+    proxy_request_data: Final[dict[str, object]] = {}  # mutable-ok: the function under test writes into it
+    add_provider_specific_headers_to_request(data=proxy_request_data, headers={}, user_profile_id=pinned_profile_id)
+    captured_requests: Final[list[httpx.Request]] = []
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        captured_requests.append(request)
+        return httpx.Response(
+            200,
+            json={
+                "id": "msg_1",
+                "type": "message",
+                "role": "assistant",
+                "model": "us.anthropic.claude-haiku-4-5-20251001-v1:0",
+                "content": [{"type": "text", "text": "Hello"}],
+                "stop_reason": "end_turn",
+                "usage": {"input_tokens": 1, "output_tokens": 1},
+            },
+        )
+
+    client: Final = HTTPHandler(client=httpx.Client(transport=httpx.MockTransport(respond)))
+    try:
+        litellm.completion(
+            model="bedrock/invoke/us.anthropic.claude-haiku-4-5-20251001-v1:0",
+            messages=[{"role": "user", "content": "Hello"}],
+            aws_access_key_id="AKIAEXAMPLE",
+            aws_secret_access_key="fake-secret",
+            aws_region_name="us-east-1",
+            client=client,
+            max_tokens=16,
+            **proxy_request_data,
+        )
+    finally:
+        client.close()
+
+    assert len(captured_requests) == 1
+    assert json.loads(captured_requests[0].content).get("user_profile_id") == pinned_profile_id
+    assert "anthropic-user-profile-id" not in captured_requests[0].headers
+
+
 _GUARDED_EXTRA_BODY: Final = MappingProxyType(
     {
         "model": "claude-opus-5-5",
