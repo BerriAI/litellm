@@ -5397,12 +5397,12 @@ def test_gemini_anyof_merges_count_every_tool_since_a_late_or_named_force_cannot
 
 
 @pytest.mark.parametrize(
-    "call_params",
-    [{}, {"tool_choice": {"type": "function", "function": {"name": "assign_owner"}}}],
+    ("call_params", "keeps_tier_codes"),
+    [({}, False), ({"tool_choice": {"type": "function", "function": {"name": "assign_owner"}}}, True)],
     ids=["no-tool-choice", "named-merged-tool"],
 )
 def test_gemini_integer_codes_never_push_out_an_anyof_merge_the_whole_request_count_keeps(
-    call_params: dict[str, object],
+    call_params: dict[str, object], keeps_tier_codes: bool
 ) -> None:
     handles: Final = [f"u{n:04d}x" for n in range(150)]
     tools: Final = [
@@ -5425,7 +5425,7 @@ def test_gemini_integer_codes_never_push_out_an_anyof_merge_the_whole_request_co
 
     declarations: Final = request_params["tools"][0]["function_declarations"]
     assert handles[-1] in json.dumps(declarations[2]["parameters"]["properties"]["owner"])
-    assert declarations[0]["parameters"]["properties"]["tier"] == {"type": "integer"}
+    assert ("enum" in declarations[0]["parameters"]["properties"]["tier"]) is keeps_tier_codes
 
 
 def test_gemini_forced_tool_keeps_its_pins_beside_integer_codes_on_a_tool_the_call_cannot_pick() -> None:
@@ -5466,6 +5466,29 @@ def test_gemini_forced_tool_keeps_its_pins_beside_integer_codes_on_a_tool_the_ca
     record_entry: Final = request_params["tools"][0]["function_declarations"][1]["parameters"]["properties"]
     assert record_entry["mode"] == {"type": "string", "enum": ["fast"]}
     assert "c000029" in json.dumps(record_entry["entry"])
+
+
+@pytest.mark.parametrize("region_count", [100, 101], ids=["names-at-the-budget", "names-past-the-budget"])
+def test_gemini_keeps_a_small_integer_enum_that_alone_pushes_a_normal_call_past_the_enum_budget(
+    region_count: int,
+) -> None:
+    request_params: Final = VertexGeminiConfig().map_openai_params(
+        non_default_params={
+            "tools": [
+                _tool(
+                    "pick_region",
+                    {"region": {"type": "string", "enum": [f"region-{n:03d}-zone-abcd" for n in range(region_count)]}},
+                ),
+                _LEVEL_TOOL,
+            ]
+        },
+        optional_params={},
+        model="gemini-3.8-flash",
+        drop_params=False,
+    )
+
+    declarations: Final = request_params["tools"][0]["function_declarations"]
+    assert declarations[1]["parameters"]["properties"]["level"] == {"type": "integer", "enum": ["1", "2"]}
 
 
 def test_vertex_ai_transform_parts():

@@ -1207,13 +1207,18 @@ def with_enums_and_merges_that_fit(
 ) -> _GeminiRequestPart:
     built_once: Final = lru_cache(maxsize=None)(build)
     whole_request: Final = _whole_request_rewrites(built_once, send_integer_enums, pin_consts)
-    whole_request_fits: Final = enums_fit(
-        whole_part(built_once(whole_request.integer_enums, whole_request.pins, whole_request.copies_enums)[0])
+    whole_request_tools: Final = whole_part(
+        built_once(whole_request.integer_enums, whole_request.pins, whole_request.copies_enums)[0]
+    )
+    keeps_the_whole_request_under_budget: Final = enums_fit(whole_request_tools) and any(
+        map(_is_integer_enum, _json_nodes(whole_request_tools))
     )
 
     def adds_fit(integer_enums: bool, pins: bool, part_fits: Callable[[JsonValue], bool]) -> bool:
         built: Final = built_once(integer_enums, pins, whole_request.copies_enums)[0]
-        return all(map(part_fits, budget_parts(built))) and (not whole_request_fits or enums_fit(whole_part(built)))
+        return all(map(part_fits, budget_parts(built))) and (
+            not keeps_the_whole_request_under_budget or enums_fit(whole_part(built))
+        )
 
     integer_enums: Final = whole_request.integer_enums or (
         send_integer_enums and adds_fit(True, whole_request.pins, _integer_enums_fit)
