@@ -81,6 +81,7 @@ from litellm.types.integrations.custom_logger import (
     RESPONSES_AGENTIC_SURFACE,
     WEBSEARCH_CONVERTED_STREAM_KEY,
     WEBSEARCH_INTERCEPTION_PREFIX,
+    WEBSEARCH_PROVIDER_STREAM_OPTIONS_KEY,
     WEBSEARCH_STREAM_OPTIONS_KEY,
     AgenticLoopPlan,
     AgenticLoopRequestPatch,
@@ -598,6 +599,17 @@ def _streams_or_drops_unsupported_params(kwargs: Mapping[str, object]) -> bool:
     return bool(kwargs.get("stream")) or drops_unsupported_params(kwargs.get("drop_params"))
 
 
+def _read_the_streamed_provider_answer(
+    kwargs: Mapping[str, object], custom_llm_provider: str
+) -> Mapping[str, Mapping[str, object]]:
+    if not kwargs.get("stream"):
+        return {}
+    reports_usage: Final = _model_accepts_param(
+        "stream_options", kwargs, _optional_str(kwargs.get("model")) or "", custom_llm_provider
+    )
+    return {WEBSEARCH_PROVIDER_STREAM_OPTIONS_KEY: {"include_usage": True} if reports_usage else {}}
+
+
 def _model_can_call_the_search_tool(kwargs: Mapping[str, object], model: str, custom_llm_provider: str) -> bool:
     model_info: Final = str_keyed_mapping(kwargs.get("model_info"))
     deployment_base_model: Final = model_info.get("base_model") if model_info is not None else None
@@ -613,6 +625,14 @@ def _proxy_llm_router() -> "Router | None":
     from litellm.proxy.proxy_server import llm_router
 
     return llm_router
+
+
+def _groq_answers_in_json(kwargs: Mapping[str, object], custom_llm_provider: str) -> bool:
+    """Groq refuses a request that asks for JSON output and offers a tool, so a search tool would fail the request"""
+    if custom_llm_provider != LlmProviders.GROQ.value or kwargs.get("response_format") is None:
+        return False
+    response_format: Final = str_keyed_mapping(kwargs["response_format"])
+    return response_format is None or response_format.get("type") != "text"
 
 
 def _needs_interception_to_search_through_web_search_options(
@@ -631,8 +651,9 @@ def _needs_interception_to_search_through_web_search_options(
         or custom_llm_provider in _PROVIDERS_VERIFIED_TO_SEARCH_THROUGH_WEB_SEARCH_OPTIONS
     ):
         return False
-    if _streams_or_drops_unsupported_params(kwargs) and not _model_can_call_the_search_tool(
-        kwargs, model, custom_llm_provider
+    if _streams_or_drops_unsupported_params(kwargs) and (
+        _groq_answers_in_json(kwargs, custom_llm_provider)
+        or not _model_can_call_the_search_tool(kwargs, model, custom_llm_provider)
     ):
         return False
     return _is_bedrock_invoke_claude(model, custom_llm_provider) or not _model_accepts_param(
@@ -1002,13 +1023,19 @@ class WebSearchInterceptionLogger(CustomLogger):
             return None
 
         tools: Final[Sequence[dict[str, object]] | None] = kwargs.get("tools")
-        if call_type == CallTypes.acompletion and (
-            _searches_through_web_search_options_on_the_responses_api(kwargs, tools or (), custom_llm_provider)
-            or await self._adds_a_search_for_web_search_options(kwargs, custom_llm_provider)
-        ):
-            return await self.async_pre_call_deployment_hook(
-                dict(_with_web_search_options_as_a_web_search_tool(kwargs, tools or ())), call_type
-            )
+        if call_type == CallTypes.acompletion:
+            if _searches_through_web_search_options_on_the_responses_api(kwargs, tools or (), custom_llm_provider):
+                return await self.async_pre_call_deployment_hook(
+                    dict(_with_web_search_options_as_a_web_search_tool(kwargs, tools or ())), call_type
+                )
+            if await self._adds_a_search_for_web_search_options(kwargs, custom_llm_provider):
+                return await self.async_pre_call_deployment_hook(
+                    {
+                        **_with_web_search_options_as_a_web_search_tool(kwargs, tools or ()),
+                        **_read_the_streamed_provider_answer(kwargs, custom_llm_provider),
+                    },
+                    call_type,
+                )
 
         # Check if request has tools with native web_search
         if not tools:
@@ -1090,6 +1117,13 @@ class WebSearchInterceptionLogger(CustomLogger):
             if not registered_search_provider:
                 self._authorize_unregistered_search_fallback(kwargs=kwargs)
         except ProxyException:
+            return False
+        except Exception as error:  # noqa: BLE001  # a team or permission lookup that fails must not fail the chat
+            verbose_logger.warning(
+                "WebSearchInterception: could not read the caller's search tool permission, answering without a "
+                "search: %s",
+                error,
+            )
             return False
         return True
 
@@ -1798,6 +1832,7 @@ class WebSearchInterceptionLogger(CustomLogger):
             run_agentic_loop=True,
             request_patch=request_patch,
             metadata={"tool_type": "websearch", "response_format": response_format},
+            bills_every_round=True,
         )
 
     async def async_build_responses_agentic_loop_plan(
