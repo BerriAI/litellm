@@ -1110,6 +1110,11 @@ def _reasoning_efforts(model_id: str, groups: Mapping[str, ModelLimits]) -> tupl
     return group.supported_reasoning_efforts if group is not None else None
 
 
+def _configured_limits(model_id: str, groups: Mapping[str, ModelLimits]) -> tuple[int | None, ...]:
+    group: Final = groups.get(model_id)
+    return group.configured_max_input_tokens if group is not None else ()
+
+
 def _opencode_model_entry(model: ListedModel, groups: Mapping[str, ModelLimits]) -> _OpenCodeModel:
     """One OpenCode model entry, with the model group's reasoning efforts as its variants when known.
 
@@ -1555,6 +1560,7 @@ def _codex_row(
         service_tiers=configured.service_tiers,
         codex_priority=configured.codex_priority,
         supported_reasoning_efforts=_reasoning_efforts(model.id, groups),
+        configured_max_input_tokens=_configured_limits(model.id, groups),
     )
 
 

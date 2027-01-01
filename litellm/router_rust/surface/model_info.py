@@ -17,8 +17,8 @@ and takes what router-core's merge assigned.
 
 Still the Python router core's rules here: the model group alias a group-info query resolves
 first (the alias map is the registry's live Python objects), the cache of discovered limits, the
-configured ``max_input_tokens`` read (a value echoed from the loaded cost map is skipped), and the
-response headers.
+configured ``max_input_tokens`` read (a value a saved ``/model/info`` response copied from the cost map
+is skipped), and the response headers.
 """
 
 import builtins
@@ -288,17 +288,31 @@ def _endpoint_list(endpoints: object) -> tuple[str, ...] | None:
     )
 
 
+def _saved_cost_map_entry(model_info: Mapping[str, object]) -> Mapping[str, object] | None:
+    catalog_key: Final = model_info.get(COST_MAP_LOOKUP_KEY)
+    return GetModelCostMap.loaded_model_cost_map().get(catalog_key) if isinstance(catalog_key, str) else None
+
+
 def _operator_max_input_tokens(deployment: Mapping[str, object]) -> int | None:
     """``_operator_max_input_tokens``: the deployment's own limit, skipping one a saved
     ``/model/info`` response copied from the cost map."""
     model_info: Final = _configured_model_info(deployment)
-    catalog_key: Final = model_info.get(COST_MAP_LOOKUP_KEY)
-    catalog_entry: Final = (
-        GetModelCostMap.loaded_model_cost_map().get(catalog_key) if isinstance(catalog_key, str) else None
-    )
+    catalog_entry: Final = _saved_cost_map_entry(model_info)
     if catalog_entry is not None and "max_input_tokens" in echoed_cost_map_fields(model_info, catalog_entry):
         return None
     return coerce_token_limit(model_info.get("max_input_tokens"))
+
+
+def _uncopied_max_input_tokens(deployment: Mapping[str, object]) -> int | None:
+    """``_operator_max_input_tokens``, also skipping any limit at or above the cost map's on a row a
+    saved ``/model/info`` response wrote, since a copy saved before the cost map lowered that limit
+    looks like one an admin typed."""
+    limit: Final = _operator_max_input_tokens(deployment)
+    catalog_entry: Final = _saved_cost_map_entry(_configured_model_info(deployment))
+    catalog_limit: Final = coerce_token_limit(catalog_entry.get("max_input_tokens")) if catalog_entry else None
+    if limit is not None and catalog_limit is not None and limit >= catalog_limit:
+        return None
+    return limit
 
 
 def _operator_codex_priority(deployment: Mapping[str, object]) -> int | None:
@@ -1085,6 +1099,19 @@ class HostModelInfo:
         """
         return tuple(
             _operator_max_input_tokens(deployment) for deployment in self._routable_deployments(model_name, team_id)
+        )
+
+    def _core_get_uncopied_max_input_tokens(
+        self, model_name: str, team_id: str | None = None
+    ) -> tuple[int | None, ...]:
+        """
+        _core_get_configured_max_input_tokens, except a deployment whose model_info
+        a saved /model/info response wrote also gives None for any limit at or
+        above the cost map's, since a copy saved before the cost map lowered it
+        cannot be told apart from a typed one.
+        """
+        return tuple(
+            _uncopied_max_input_tokens(deployment) for deployment in self._routable_deployments(model_name, team_id)
         )
 
     def _core_get_configured_codex_priorities(

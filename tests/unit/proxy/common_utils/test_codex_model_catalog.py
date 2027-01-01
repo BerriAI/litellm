@@ -398,6 +398,9 @@ def test_model_list_body_skips_a_limit_a_saved_model_info_response_copied_from_t
 
     assert window({"key": "gpt-6-astra", "max_input_tokens": catalog_limit}) == stock.context_window
     assert window({"key": "gpt-6-astra", "max_input_tokens": 600000}) == 600000
+    assert window({"key": "gpt-6-astra", "max_input_tokens": catalog_limit + 1}) == min(
+        catalog_limit + 1, stock.max_context_window
+    )
     assert window({"max_input_tokens": catalog_limit}) == min(catalog_limit, stock.max_context_window)
 
 
