@@ -789,52 +789,6 @@ async def test_openai_realtime_bills_the_region_of_the_host_it_connects_to(
     assert (captured.values["api_base"], logged.litellm_params["data_residency"]) == (connected_to, billed_residency)
 
 
-@pytest.mark.asyncio
-@pytest.mark.parametrize(
-    "query_params, connected_to, billed_residency",
-    [
-        pytest.param(
-            {"call_id": "rtc_1"}, "https://us.api.openai.com/v1", "us", id="a WebRTC call's metering session"
-        ),
-        pytest.param({"model": "gpt-realtime"}, "https://api.openai.com/", None, id="a WebSocket session"),
-    ],
-)
-async def test_openai_webrtc_metering_follows_the_call_to_the_host_in_openai_api_base(
-    monkeypatch: pytest.MonkeyPatch,
-    query_params: RealtimeQueryParams,
-    connected_to: str,
-    billed_residency: str | None,
-) -> None:
-    monkeypatch.delenv("OPENAI_BASE_URL", raising=False)
-    monkeypatch.setenv("OPENAI_API_BASE", "https://us.api.openai.com/v1")
-    monkeypatch.setattr(litellm, "api_base", None)
-    captured: Final = _CallCapture()
-    logged: Final = _LoggedParams()
-
-    def mock_get_llm_provider(
-        model: str,
-        api_base: str | None,
-        api_key: str | None,
-        custom_llm_provider: str | None = None,
-    ) -> tuple[str, str, str | None, str | None]:
-        return "gpt-realtime", "openai", "resolved-key", api_base
-
-    class FakeRealtimeHandler:
-        async def async_realtime(self, **kwargs: object) -> None:
-            captured.values = kwargs
-
-    monkeypatch.setattr(realtime_main, "get_llm_provider", mock_get_llm_provider)
-    monkeypatch.setattr(realtime_main, "openai_realtime", FakeRealtimeHandler())
-
-    await realtime_main._arealtime.__wrapped__(
-        model="gpt-realtime", websocket=MagicMock(), query_params=query_params, litellm_logging_obj=logged
-    )
-
-    assert captured.values is not None
-    assert logged.litellm_params is not None
-    assert (captured.values["api_base"], logged.litellm_params["data_residency"]) == (connected_to, billed_residency)
-
-
 class _ServerEvents(Protocol):
     async def recv(self) -> str: ...
 
@@ -1665,6 +1619,49 @@ def test_azure_realtime_protocol_configured_by_the_operator_wins(
     )
 
     assert protocol.name == "beta"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "query_params, connected_to, billed_residency",
+    [
+        pytest.param(
+            {"call_id": "rtc_1"},
+            "wss://us.api.openai.com/v1/realtime?call_id=rtc_1",
+            "us",
+            id="a WebRTC call's metering session",
+        ),
+        pytest.param(
+            {"model": "gpt-realtime"},
+            "wss://api.openai.com/v1/realtime?model=gpt-realtime",
+            None,
+            id="a WebSocket session",
+        ),
+    ],
+)
+async def test_openai_webrtc_metering_follows_the_call_to_the_host_in_openai_api_base(
+    monkeypatch: pytest.MonkeyPatch,
+    query_params: RealtimeQueryParams,
+    connected_to: str,
+    billed_residency: str | None,
+) -> None:
+    monkeypatch.delenv("OPENAI_BASE_URL", raising=False)
+    monkeypatch.setenv("OPENAI_API_BASE", "https://us.api.openai.com/v1")
+    monkeypatch.setattr(litellm, "api_base", None)
+    logged: Final = _LoggedParams()
+    connect: Final = _ConnectThatStopsAfterCapturingTheUrl()
+
+    with patch("websockets.connect", connect):
+        await realtime_main._arealtime.__wrapped__(
+            model="openai/gpt-realtime",
+            websocket=MagicMock(close=AsyncMock()),
+            api_key="fake-key",
+            query_params=query_params,
+            litellm_logging_obj=logged,
+        )
+
+    assert logged.litellm_params is not None
+    assert (connect.url, logged.litellm_params["data_residency"]) == (connected_to, billed_residency)
 
 
 def test_a_sideband_joining_a_webrtc_call_uses_ga_on_a_deployment_configured_for_beta(local_model_cost_map) -> None:
