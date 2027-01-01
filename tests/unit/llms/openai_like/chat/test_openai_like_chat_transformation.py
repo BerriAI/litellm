@@ -82,3 +82,51 @@ def test_transform_response_surfaces_provider_headers_as_llm_provider_headers():
     )
 
     assert response._hidden_params["additional_headers"]["llm_provider-x-amzn-requestid"] == "req_abc123"
+
+
+@pytest.mark.parametrize(
+    ("message_fields", "expected_reasoning"),
+    [
+        ({"reasoning": "6 * 7 = 42"}, "6 * 7 = 42"),
+        ({"reasoning_content": None, "reasoning": "6 * 7 = 42"}, "6 * 7 = 42"),
+        ({"reasoning_content": "", "reasoning": "6 * 7 = 42"}, "6 * 7 = 42"),
+        ({"reasoning_content": "primary", "reasoning": "fallback"}, "primary"),
+    ],
+)
+def test_transform_response_maps_reasoning_to_reasoning_content(
+    message_fields: dict[str, object], expected_reasoning: str
+) -> None:
+    raw_response: Final = httpx.Response(
+        status_code=200,
+        json={
+            "id": "chatcmpl-vllm",
+            "object": "chat.completion",
+            "created": 1,
+            "model": "qwen3-32b",
+            "choices": [
+                {
+                    "index": 0,
+                    "finish_reason": "stop",
+                    "message": {"role": "assistant", "content": "42", **message_fields},
+                }
+            ],
+            "usage": {"prompt_tokens": 5, "completion_tokens": 10, "total_tokens": 15},
+        },
+    )
+
+    response: Final = OpenAILikeChatConfig().transform_response(
+        model="qwen3-32b",
+        raw_response=raw_response,
+        model_response=ModelResponse(),
+        logging_obj=MagicMock(),
+        request_data={},
+        messages=[{"role": "user", "content": "What is 6 * 7?"}],
+        optional_params={},
+        litellm_params={},
+        encoding=None,
+    )
+
+    message: Final = response.choices[0].message
+    assert message.content == "42"
+    assert message.reasoning_content == expected_reasoning
+    assert not hasattr(message, "reasoning")
