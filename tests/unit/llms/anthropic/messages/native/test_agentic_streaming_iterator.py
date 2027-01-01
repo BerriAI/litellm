@@ -1739,3 +1739,92 @@ class TestAgenticStreamingIteratorHoldBack:
         await iterator.aclose()
 
         assert hooks_cancelled.is_set()
+
+
+def _thinking_event(event_type: str, data: dict) -> bytes:
+    return _sse_event(event_type, {"type": event_type, **data})
+
+
+_THINKING_START = [
+    _thinking_event(
+        "message_start",
+        {
+            "message": {
+                "id": "msg_live",
+                "type": "message",
+                "role": "assistant",
+                "model": "m",
+                "content": [],
+                "stop_reason": None,
+                "usage": {"input_tokens": 10, "output_tokens": 0},
+            }
+        },
+    ),
+    _thinking_event("content_block_start", {"index": 0, "content_block": {"type": "thinking", "thinking": ""}}),
+    _thinking_event("content_block_delta", {"index": 0, "delta": {"type": "thinking_delta", "thinking": "a "}}),
+]
+_USAGE_ONLY_MESSAGE_DELTA = _thinking_event(
+    "message_delta",
+    {"delta": {"stop_reason": None, "stop_sequence": None}, "usage": {"input_tokens": 10, "output_tokens": 1}},
+)
+_THINKING_MIDDLE = [
+    _thinking_event("content_block_delta", {"index": 0, "delta": {"type": "thinking_delta", "thinking": "b "}}),
+]
+_THINKING_END = [
+    _thinking_event("content_block_delta", {"index": 0, "delta": {"type": "signature_delta", "signature": "SIG"}}),
+    _thinking_event("content_block_stop", {"index": 0}),
+]
+_TOOL_USE_END = [
+    _thinking_event("message_delta", {"delta": {"stop_reason": "tool_use"}, "usage": {"output_tokens": 3}}),
+    _thinking_event("message_stop", {}),
+]
+
+
+@pytest.mark.asyncio
+async def test_a_message_delta_without_a_stop_reason_does_not_hold_back_the_rest_of_the_stream():
+    upstream = GatedStream([*_THINKING_START, _USAGE_ONLY_MESSAGE_DELTA, *_THINKING_MIDDLE], [*_THINKING_END, *_TOOL_USE_END])
+    iterator = _build_hold_back_iterator(upstream, _hooks_returning(None))
+
+    live = await _read_until_ping(iterator)
+    assert [event for event, _ in _wire_events(live)] == [
+        "message_start",
+        "content_block_start",
+        "content_block_delta",
+        "message_delta",
+        "content_block_delta",
+    ]
+
+    upstream.gate.set()
+    rest = await _drain_without_pings(iterator)
+    assert live + rest == [*_THINKING_START, _USAGE_ONLY_MESSAGE_DELTA, *_THINKING_MIDDLE, *_THINKING_END, *_TOOL_USE_END]
+
+
+@pytest.mark.asyncio
+async def test_a_follow_up_after_an_intermediate_message_delta_still_closes_the_live_block():
+    stream = [
+        *_THINKING_START,
+        _USAGE_ONLY_MESSAGE_DELTA,
+        *_THINKING_MIDDLE,
+        *_THINKING_END,
+        _thinking_event(
+            "content_block_start",
+            {
+                "index": 1,
+                "content_block": {"type": "tool_use", "id": "toolu_1", "name": "litellm_content_retrieve", "input": {}},
+            },
+        ),
+        _thinking_event("content_block_stop", {"index": 1}),
+        *_TOOL_USE_END,
+    ]
+    iterator = _build_hold_back_iterator(
+        MockAsyncStream(stream), _hooks_returning(MockAsyncStream(_follow_up_stream()))
+    )
+
+    events = _wire_events(await _drain_without_pings(iterator))
+
+    started = {data["index"] for event, data in events if event == "content_block_start"}
+    stopped = {data["index"] for event, data in events if event == "content_block_stop"}
+    assert started == stopped == {0, 1}
+    assert [
+        data["delta"]["type"] for event, data in events if event == "content_block_delta" and data["index"] == 0
+    ] == ["thinking_delta", "thinking_delta", "signature_delta"]
