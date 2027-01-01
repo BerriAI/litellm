@@ -1201,6 +1201,63 @@ def test_dated_ga_api_version_sends_responses_to_the_unset_api_version_url(
     assert route.calls[0].request.url == _unset_api_version_responses_url()
 
 
+def test_azure_responses_keeps_entra_settings_in_extra_body_out_of_the_request_body(
+    respx_mock: respx.MockRouter,
+) -> None:
+    entra_settings: Final = {
+        "azure_ad_token": "test-entra-token",
+        "client_secret": "test-entra-secret",
+        "azure_password": "test-entra-password",
+        "tenant_id": "test-tenant",
+        "client_id": "test-client",
+        "azure_username": "test-user",
+        "azure_scope": "https://cognitiveservices.azure.com/.default",
+    }
+    route: Final = respx_mock.post(host="example-resource.openai.azure.com").mock(
+        return_value=httpx.Response(200, json=_COMPLETED_RESPONSE)
+    )
+
+    response: Final = litellm.responses(
+        model="azure/gpt-5.4-nano",
+        input="hi",
+        api_base=_AZURE_RESOURCE,
+        api_key="azure-test-key",
+        api_version="2025-04-01-preview",
+        extra_body={**entra_settings, "user_tier": "gold"},
+    )
+
+    sent: Final = json.loads(route.calls.last.request.content)
+    assert sent.keys().isdisjoint(entra_settings)
+    assert sent["user_tier"] == "gold"
+    assert response.output[0].content[0].text == "Done."
+
+
+def test_azure_ai_responses_keeps_entra_credentials_in_extra_body_out_of_the_request_body(
+    respx_mock: respx.MockRouter,
+) -> None:
+    entra_credentials: Final = {
+        "azure_ad_token": "test-entra-token",
+        "client_secret": "test-entra-secret",
+        "azure_password": "test-entra-password",
+    }
+    route: Final = respx_mock.post(host="example-resource.services.ai.azure.com").mock(
+        return_value=httpx.Response(200, json=_COMPLETED_RESPONSE)
+    )
+
+    response: Final = litellm.responses(
+        model="azure_ai/gpt-chat-latest",
+        input="hi",
+        api_base="https://example-resource.services.ai.azure.com/openai/v1",
+        api_key="foundry-test-key",
+        extra_body={**entra_credentials, "user_tier": "gold"},
+    )
+
+    sent: Final = json.loads(route.calls.last.request.content)
+    assert sent.keys().isdisjoint(entra_credentials)
+    assert sent["user_tier"] == "gold"
+    assert response.output[0].content[0].text == "Done."
+
+
 _COMPLETED_RESPONSE_SSE: Final = "".join(
     f"data: {json.dumps(event)}\n\n"
     for event in (

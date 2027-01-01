@@ -128,7 +128,6 @@ def test_azure_embedding_forwards_optional_args_in_the_request_body():
         "model": "text-embedding-ada-002",
         "input": ["hello"],
         "encoding_format": "float",
-        "azure_ad_token": "test-token",
     }
     assert request.headers["authorization"] == "Bearer test-token"
     assert response.data[0]["embedding"] == [0.1, 0.2, 0.3]

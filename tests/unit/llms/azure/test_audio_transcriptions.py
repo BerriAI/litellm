@@ -1,5 +1,6 @@
 import asyncio
 import json
+import re
 from collections.abc import Mapping
 from pathlib import Path
 from typing import Final
@@ -236,6 +237,30 @@ def test_azure_sync_transcription_uses_the_deployments_route(
     sent_url: Final = route.calls.last.request.url
     assert sent_url.path == "/openai/deployments/gpt-transcribe/audio/transcriptions"
     assert sent_url.params.get("api-version") == expected_api_version
+    assert response.text == "hello"
+
+
+def test_azure_transcription_sends_the_entra_token_only_as_the_bearer_header(
+    respx_mock: respx.MockRouter, no_ambient_azure_credentials: None
+) -> None:
+    """regression for #62079: Azure answers 400 Unknown parameter when azure_ad_token is a form field."""
+    route: Final = respx_mock.route(host="transcribe-route.openai.azure.com").mock(
+        return_value=httpx.Response(200, json={"text": "hello"})
+    )
+
+    response: Final = litellm.transcription(
+        model="azure/gpt-transcribe",
+        file=_audio_file(),
+        api_base="https://transcribe-route.openai.azure.com",
+        api_version="2024-06-01",
+        azure_ad_token="test-entra-token",
+    )
+
+    request: Final = route.calls.last.request
+    sent_fields: Final = re.findall(rb'Content-Disposition: form-data; name="([^"]+)"', request.content)
+    assert request.headers["Authorization"] == "Bearer test-entra-token"
+    assert b"azure_ad_token" not in sent_fields
+    assert b"file" in sent_fields
     assert response.text == "hello"
 
 
