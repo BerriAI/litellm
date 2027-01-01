@@ -4,6 +4,7 @@ Tests for ResponsesIDSecurity hook.
 Tests the security hook that prevents user B from seeing response from user A.
 """
 
+import asyncio
 import datetime
 from collections.abc import Callable, Mapping
 from typing import Final
@@ -13,8 +14,12 @@ import pytest
 from fastapi import HTTPException
 from pydantic import TypeAdapter
 
+import litellm
+from litellm.caching.caching import Cache
+from litellm.caching.caching_handler import _PENDING_CACHE_WRITES
 from litellm.caching.dual_cache import DualCache
 from litellm.integrations.custom_logger import CustomLogger
+from litellm.litellm_core_utils.hidden_params import get_hidden_params
 from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLoggingObj
 from litellm.proxy._types import LitellmUserRoles, UserAPIKeyAuth
 from litellm.proxy.hooks.responses_id_security import (
@@ -784,6 +789,41 @@ def _auth(
     user_id: str = "owner-user", team_id: str = "owner-team", user_role: LitellmUserRoles | None = None
 ) -> UserAPIKeyAuth:
     return UserAPIKeyAuth(user_id=user_id, team_id=team_id, user_role=user_role)
+
+
+@pytest.mark.asyncio
+async def test_cached_response_has_distinct_ids_that_only_the_owner_can_use(
+    monkeypatch: pytest.MonkeyPatch, salt_key_env: str
+) -> None:
+    monkeypatch.setattr(litellm, "cache", Cache(type="local"))
+    hook: Final = _hook(signing_key=salt_key_env)
+    owner: Final = _auth()
+
+    async def create_response() -> ResponsesAPIResponse:
+        return ResponsesAPIResponse.model_validate(
+            await litellm.aresponses(
+                model="openai/gpt-4.1", input="Cache replay", mock_response="Cached output", api_key="<API_KEY>"
+            )
+        )
+
+    pending: Final = frozenset(_PENDING_CACHE_WRITES)
+    original: Final = await create_response()
+    provider_id: Final = original.id
+    await asyncio.gather(*(_PENDING_CACHE_WRITES - pending))
+    first: Final = ResponsesAPIResponse.model_validate(await hook.async_post_call_success_hook({}, owner, original))
+    replay: Final = await create_response()
+    assert (get_hidden_params(replay) or {}).get("cache_hit") is True
+    second: Final = ResponsesAPIResponse.model_validate(await hook.async_post_call_success_hook({}, owner, replay))
+
+    assert first.id != second.id
+    assert first.output == second.output
+    assert first.created_at == second.created_at
+    for alias in (first.id, second.id):
+        assert hook.authorize_response_id(alias, owner) == provider_id
+        for stranger in (_auth(user_id="other-user"), _auth(team_id="other-team")):
+            with pytest.raises(HTTPException) as denied:
+                hook.authorize_response_id(alias, stranger)
+            assert denied.value.status_code == 403
 
 
 def _issue_managed_id(
