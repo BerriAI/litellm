@@ -4943,9 +4943,21 @@ def _with_config_defaults(
             )
         )
     )
+    # OpenAI refuses `max_tokens` on GPT-5 and later, and the OpenAI-compatible mapping renames
+    # `max_completion_tokens` to it, so that config default skips the mapping and is sent as it was set
+    keeps_completion_limit_name: Final = (
+        custom_llm_provider == "custom_openai" and litellm.OpenAIGPT5Config.is_openai_gpt_5_model(model=model)
+    )
     return _CallParams(
         mapping_args=MappingProxyType(
-            {**requested_args, **{name: value for name, value in unset.items() if name in mapped}}
+            {
+                **requested_args,
+                **{
+                    name: value
+                    for name, value in unset.items()
+                    if name in mapped and not (keeps_completion_limit_name and name == "max_completion_tokens")
+                },
+            }
         ),
         raw_config_defaults=MappingProxyType(dict(config)),
     )
