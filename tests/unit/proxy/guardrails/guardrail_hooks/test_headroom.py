@@ -2968,6 +2968,138 @@ async def test_pre_call_deployment_hook_converts_stream_only_for_ccr_chat_comple
     assert kwargs["stream"] is True
 
 
+_SIGNED_THINKING: Final = {"type": "thinking", "thinking": "count the primes first", "signature": "c2lnbmVk"}
+_REPLAYED_TOOL_TURN: Final = (
+    {"role": "user", "content": "Count the primes, then read the log."},
+    {
+        "role": "assistant",
+        "content": [_SIGNED_THINKING, {"type": "tool_use", "id": "toolu_1", "name": "read_log", "input": {}}],
+    },
+    {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "toolu_1", "content": "tag=NEEDLE-1"}]},
+)
+_REPLAYED_CHAT_TOOL_TURN: Final = (
+    {"role": "user", "content": "Count the primes, then read the log."},
+    {
+        "role": "assistant",
+        "content": "",
+        "thinking_blocks": [_SIGNED_THINKING],
+        "tool_calls": [{"id": "call_1", "type": "function", "function": {"name": "read_log", "arguments": "{}"}}],
+    },
+    {"role": "tool", "tool_call_id": "call_1", "content": "tag=NEEDLE-1"},
+)
+_READ_LOG_TOOL: Final = {"name": "read_log", "description": "Return the log.", "input_schema": {"type": "object"}}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("model", "thinking", "sent_binding"),
+    [
+        pytest.param(
+            "anthropic/claude-opus-5-6",
+            {"type": "adaptive"},
+            {"prefix_mismatch_behavior": "drop_block"},
+            id="binding_model_drops_mismatched_blocks",
+        ),
+        pytest.param(
+            "anthropic/claude-opus-5-6",
+            {"type": "adaptive", "block_binding": {"prefix_mismatch_behavior": "error"}},
+            {"prefix_mismatch_behavior": "error"},
+            id="caller_binding_kept",
+        ),
+        pytest.param("anthropic/claude-haiku-4-5", {"type": "adaptive"}, None, id="model_that_does_not_bind"),
+    ],
+)
+async def test_pre_call_deployment_hook_keeps_replayed_thinking_valid_when_the_retrieve_tool_changes_tools(
+    guardrail: HeadroomGuardrail, model: str, thinking: dict[str, object], sent_binding: dict[str, str] | None
+) -> None:
+    kwargs: Final[dict[str, object]] = {
+        "model": model,
+        "messages": [dict(message) for message in _REPLAYED_TOOL_TURN],
+        "tools": [_READ_LOG_TOOL, _retrieve_tool_definition()],
+        "thinking": thinking,
+    }
+
+    result: Final = await guardrail.async_pre_call_deployment_hook(kwargs=kwargs, call_type=CallTypes.anthropic_messages)
+
+    sent: Final = kwargs if result is None else result
+    assert dict(sent["thinking"]).get("block_binding") == sent_binding
+    assert sent["messages"] == list(_REPLAYED_TOOL_TURN)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("model", "tools", "keeps_thinking"),
+    [
+        pytest.param(
+            "anthropic/claude-sonnet-5-6",
+            [_READ_LOG_TOOL, _retrieve_tool_definition()],
+            False,
+            id="retrieve_tool_added_to_a_binding_model",
+        ),
+        pytest.param("anthropic/claude-sonnet-5-6", [_READ_LOG_TOOL], True, id="tools_as_the_client_sent_them"),
+        pytest.param(
+            "anthropic/claude-haiku-4-5",
+            [_READ_LOG_TOOL, _retrieve_tool_definition()],
+            True,
+            id="model_that_does_not_bind",
+        ),
+    ],
+)
+async def test_pre_call_deployment_hook_leaves_out_replayed_thinking_a_chat_request_cannot_mark_droppable(
+    guardrail: HeadroomGuardrail, model: str, tools: list[dict[str, object]], keeps_thinking: bool
+) -> None:
+    kwargs: Final[dict[str, object]] = {
+        "model": model,
+        "messages": [dict(message) for message in _REPLAYED_CHAT_TOOL_TURN],
+        "tools": tools,
+        "reasoning_effort": "high",
+    }
+
+    result: Final = await guardrail.async_pre_call_deployment_hook(kwargs=kwargs, call_type=CallTypes.acompletion)
+
+    sent: Final = kwargs if result is None else result
+    assistant: Final = sent["messages"][1]
+    assert ("thinking_blocks" in assistant) is keeps_thinking
+    assert assistant["tool_calls"] == _REPLAYED_CHAT_TOOL_TURN[1]["tool_calls"]
+    assert "thinking" not in sent
+
+
+@pytest.mark.asyncio
+async def test_pre_call_deployment_hook_leaves_out_replayed_thinking_where_the_provider_cannot_mark_it_droppable(
+    guardrail: HeadroomGuardrail,
+) -> None:
+    kwargs: Final[dict[str, object]] = {
+        "model": "claude-opus-5-6",
+        "custom_llm_provider": "github_copilot",
+        "model_info": {"supports_thinking_block_binding": True},
+        "messages": [dict(message) for message in _REPLAYED_TOOL_TURN],
+        "tools": [_READ_LOG_TOOL, _retrieve_tool_definition()],
+        "thinking": {"type": "adaptive"},
+    }
+
+    result: Final = await guardrail.async_pre_call_deployment_hook(kwargs=kwargs, call_type=CallTypes.anthropic_messages)
+
+    assert result is not None
+    assert result["thinking"] == {"type": "adaptive"}
+    assert result["messages"][1]["content"] == [_REPLAYED_TOOL_TURN[1]["content"][1]]
+
+
+@pytest.mark.asyncio
+async def test_pre_call_deployment_hook_leaves_thinking_alone_without_retrieval() -> None:
+    guardrail: Final = _make_guardrail(ccr_retrieval=False)
+    kwargs: Final[dict[str, object]] = {
+        "model": "anthropic/claude-opus-5-6",
+        "messages": [dict(message) for message in _REPLAYED_TOOL_TURN],
+        "tools": [_READ_LOG_TOOL],
+        "thinking": {"type": "adaptive"},
+    }
+
+    result: Final = await guardrail.async_pre_call_deployment_hook(kwargs=kwargs, call_type=CallTypes.anthropic_messages)
+
+    sent: Final = kwargs if result is None else result
+    assert sent["thinking"] == {"type": "adaptive"}
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize("call_type", (CallTypes.acompletion, CallTypes.aresponses))
 async def test_pre_call_deployment_hook_moves_stream_options_off_the_forced_non_stream_call(
