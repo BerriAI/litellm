@@ -5,6 +5,7 @@ from contextlib import suppress
 from typing import Final, TypeVar
 
 from litellm.constants import CONTROL_PLANE_FLEET_CONCURRENCY, CONTROL_PLANE_FLEET_RECONCILE_SECONDS
+from litellm.proxy.control_plane.common.exceptions import ControlPlaneException
 from litellm.proxy.control_plane.store.runtime import RuntimeConfig
 
 _LOGGER: Final = logging.getLogger("litellm.control_plane.fleet")
@@ -18,6 +19,8 @@ async def run_reconciliation(runtime: RuntimeConfig, *jobs: Callable[[asyncio.Se
     async def sweep(job: Callable[[asyncio.Semaphore], Awaitable[None]]) -> None:
         try:
             await job(gate)
+        except ControlPlaneException as error:
+            _LOGGER.warning("Fleet reconciliation sweep failed: %s", error.body.detail)
         except Exception:
             _LOGGER.warning("Fleet reconciliation sweep failed.", exc_info=True)
 
@@ -36,6 +39,8 @@ async def reconcile_targets(
         try:
             async with gate:
                 await reconcile(key)
+        except ControlPlaneException as error:
+            _LOGGER.warning("Fleet target reconciliation failed (%s): %s", type(key).__name__, error.body.detail)
         except Exception:
             _LOGGER.warning("Fleet target reconciliation failed (%s).", type(key).__name__, exc_info=True)
 

@@ -1,7 +1,7 @@
 import { useTranslation } from "react-i18next";
 import { useMemo, type ReactNode } from "react";
 import type { ColumnDef } from "@tanstack/react-table";
-import { ChartNoAxesCombined, ClipboardList, Layers, Server, Shield, Users } from "lucide-react";
+import { ChartNoAxesCombined, ClipboardList, KeyRound, Layers, Server, Shield, Users } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
 import { Alert, AlertDescription } from "@/components/ui/alert";
@@ -11,6 +11,7 @@ import { controlPlanePages } from "@/lib/controlPlaneNavigation";
 
 const sectionIcons = {
   "fleet-models": Layers,
+  "fleet-keys": KeyRound,
   "fleet-teams": Users,
   "fleet-usage": ChartNoAxesCombined,
   dataplanes: Server,
@@ -100,15 +101,20 @@ export function ResultsTable({
   rowKeys,
   onRefresh,
   isFetching,
+  stateKey = "cp",
 }: {
   columns: readonly string[];
   rows: readonly (readonly ReactNode[])[];
   rowKeys?: readonly (string | undefined)[];
   onRefresh?: () => void;
   isFetching?: boolean;
+  stateKey?: string;
 }) {
   const { t } = useTranslation("translation", { keyPrefix: "controlPlane" });
-  const { search, setSearch, pagination, onPaginationChange } = useUrlTableState(tableStateOptions);
+  const { search, setSearch, pagination, onPaginationChange } = useUrlTableState({
+    ...tableStateOptions,
+    keyPrefix: stateKey,
+  });
   const query = search.trim().toLocaleLowerCase();
   const data = useMemo(
     () =>

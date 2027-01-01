@@ -54,6 +54,7 @@ from litellm.types.proxy.control_plane.fleet_models import (
     ManagedFleetModel,
     ModelAdoptionProblem,
 )
+from litellm.types.proxy.management_endpoints.management_v1 import ProblemDetail
 
 T = TypeVar("T")
 
@@ -186,16 +187,19 @@ async def adopt_model(data: FleetModelAdoption, principal: FleetWrite, fleet: Ma
 
 
 @router.put(
-    "/models/{fleet_model_id}", response_model=ManagedFleetModel, responses={409: {"model": ModelAdoptionProblem}}
+    "/models/{fleet_model_id}",
+    response_model=ManagedFleetModel,
+    responses={409: {"model": ModelAdoptionProblem | ProblemDetail}},
 )
 async def put_model(
     fleet_model_id: FleetModelId,
     data: FleetModelPut,
     principal: FleetWrite,
     fleet: Managed,
+    create_only: Annotated[bool, Query(description="Reject an existing fleet model ID without updating it.")] = False,
 ) -> ManagedFleetModel:
     """Set managed configuration and targets. Reconciliation deletes the deployment on a removed target."""
-    return await fleet.models.put(fleet_model_id, data, principal)
+    return await fleet.models.put(fleet_model_id, data, principal, create_only=create_only)
 
 
 @router.get("/models/{fleet_model_id}/status", response_model=FleetModelStatus)
@@ -234,7 +238,11 @@ async def adopt_key(data: FleetKeyAdoption, principal: FleetWrite, fleet: Manage
     return await fleet.keys.adopt(data, principal)
 
 
-@router.put("/keys/{fleet_key_id}", response_model=ManagedFleetKey, responses={409: {"model": KeyAdoptionProblem}})
+@router.put(
+    "/keys/{fleet_key_id}",
+    response_model=ManagedFleetKey,
+    responses={409: {"model": KeyAdoptionProblem | ProblemDetail}},
+)
 async def put_key(
     fleet_key_id: FleetKeyId,
     data: FleetKeyPut,
