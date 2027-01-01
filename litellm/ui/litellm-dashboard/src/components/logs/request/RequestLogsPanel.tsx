@@ -26,6 +26,7 @@ import {
   useLogFilterLogic,
 } from "./useLogFilterLogic";
 import { isMultiRequestSession, useLogDetailRouting } from "./logDetailRouting";
+import { useLogFilterUrlState } from "./logFilterRouting";
 import { RequestLogTimeZone } from "./RequestLogTimeZone";
 import type { DateCellTimeZone } from "@/components/shared/table_cells/date_cell";
 import { LogDetailsDrawer } from "../detail";
@@ -53,17 +54,126 @@ interface RequestLogsPanelProps {
   isActive: boolean;
 }
 
+function mergeUrlFilters(
+  previous: ColumnFiltersState,
+  urlUserId: string | null,
+  urlStatus: string | null,
+): ColumnFiltersState {
+  const others = previous.filter(
+    (filter) => filter.id !== LOG_FILTER_IDS.USER_ID && filter.id !== LOG_FILTER_IDS.STATUS,
+  );
+  if (urlUserId) others.push({ id: LOG_FILTER_IDS.USER_ID, value: urlUserId });
+  if (urlStatus) others.push({ id: LOG_FILTER_IDS.STATUS, value: urlStatus });
+  return others;
+}
+
+function readSavedLiveTail(): boolean {
+  try {
+    const storedValue = sessionStorage.getItem("isLiveTail");
+    return storedValue !== null ? Boolean(JSON.parse(storedValue)) : true;
+  } catch {
+    return true;
+  }
+}
+
+function useSyncedLogsUrlState(onExternalUrlChange: () => void) {
+  const {
+    initialFilters,
+    initialTimeRange,
+    hasCustomUrlWindow,
+    urlUserId,
+    urlStatus,
+    filterUrlKey,
+    windowUrlKey,
+    syncUrlFilters,
+    syncUrlTimeRange,
+    clearUrlFilters,
+  } = useLogFilterUrlState();
+
+  const [columnFilters, setColumnFilters] = useState<ColumnFiltersState>(() => initialFilters);
+  const [timeZone, setTimeZone] = useState<DateCellTimeZone>(() => (hasCustomUrlWindow ? "UTC" : "local"));
+  const [timeRange, setTimeRange] = useState<LogsTimeRange>(() => initialTimeRange ?? defaultLogsTimeRange());
+  const [isLiveTail, setIsLiveTail] = useState<boolean>(() => (hasCustomUrlWindow ? false : readSavedLiveTail()));
+
+  const [prevFilterUrlKey, setPrevFilterUrlKey] = useState(filterUrlKey);
+  if (prevFilterUrlKey !== filterUrlKey) {
+    setPrevFilterUrlKey(filterUrlKey);
+    setColumnFilters((previous) => mergeUrlFilters(previous, urlUserId, urlStatus));
+    onExternalUrlChange();
+  }
+
+  const [prevWindowUrlKey, setPrevWindowUrlKey] = useState(windowUrlKey);
+  if (prevWindowUrlKey !== windowUrlKey) {
+    setPrevWindowUrlKey(windowUrlKey);
+    if (initialTimeRange) {
+      setTimeRange(initialTimeRange);
+      setTimeZone("UTC");
+      setIsLiveTail(false);
+    } else {
+      setTimeRange(defaultLogsTimeRange());
+      setIsLiveTail(readSavedLiveTail());
+    }
+    onExternalUrlChange();
+  }
+
+  const syncFilters = useCallback(
+    (next: ColumnFiltersState) => setPrevFilterUrlKey(syncUrlFilters(next)),
+    [syncUrlFilters],
+  );
+  const syncTimeRange = useCallback(
+    (next: LogsTimeRange) => setPrevWindowUrlKey(syncUrlTimeRange(next)),
+    [syncUrlTimeRange],
+  );
+  const resetUrlState = useCallback(() => {
+    setColumnFilters([]);
+    setTimeRange(defaultLogsTimeRange());
+    setIsLiveTail(readSavedLiveTail());
+    setPrevFilterUrlKey("|");
+    setPrevWindowUrlKey("|");
+    clearUrlFilters();
+  }, [clearUrlFilters]);
+
+  return {
+    columnFilters,
+    setColumnFilters,
+    timeZone,
+    setTimeZone,
+    timeRange,
+    setTimeRange,
+    isLiveTail,
+    setIsLiveTail,
+    syncFilters,
+    syncTimeRange,
+    resetUrlState,
+  };
+}
+
 export default function RequestLogsPanel({ accessToken, token, userRole, userID, isActive }: RequestLogsPanelProps) {
   const { t } = useTranslation();
   const [isExporting, setIsExporting] = useState(false);
   const resetDetailState = useResetDetailState();
   const [pagination, setPagination] = useState<PaginationState>({ pageIndex: 0, pageSize: PAGE_SIZE });
   const [sorting, setSorting] = useState<SortingState>(DEFAULT_LOGS_SORTING);
-  const [columnFilters, setColumnFilters] = useState<ColumnFiltersState>([]);
   const [sessionCursors, setSessionCursors] = useState<Record<number, string>>({});
 
-  const [timeZone, setTimeZone] = useState<DateCellTimeZone>("local");
-  const [timeRange, setTimeRange] = useState<LogsTimeRange>(defaultLogsTimeRange);
+  const resetToFirstPage = useCallback(() => {
+    setSessionCursors({});
+    setPagination((previous) => ({ ...previous, pageIndex: 0 }));
+  }, []);
+
+  const {
+    columnFilters,
+    setColumnFilters,
+    timeZone,
+    setTimeZone,
+    timeRange,
+    setTimeRange,
+    isLiveTail,
+    setIsLiveTail,
+    syncFilters,
+    syncTimeRange,
+    resetUrlState,
+  } = useSyncedLogsUrlState(resetToFirstPage);
   const { startTime, endTime, isCustomDate } = timeRange;
 
   const [selectedKeyIdInfoView, setSelectedKeyIdInfoView] = useState<string | null>(null);
@@ -78,14 +188,13 @@ export default function RequestLogsPanel({ accessToken, token, userRole, userID,
     close: closeUrlLog,
   } = useLogDetailRouting();
 
-  const [isLiveTail, setIsLiveTail] = useState<boolean>(() => {
-    const storedValue = sessionStorage.getItem("isLiveTail");
-    return storedValue !== null ? JSON.parse(storedValue) : true;
-  });
-
-  useEffect(() => {
-    sessionStorage.setItem("isLiveTail", JSON.stringify(isLiveTail));
-  }, [isLiveTail]);
+  const handleLiveTailChange = useCallback(
+    (checked: boolean) => {
+      setIsLiveTail(checked);
+      sessionStorage.setItem("isLiveTail", JSON.stringify(checked));
+    },
+    [setIsLiveTail],
+  );
 
   const [excludeInternalHealthChecks, setExcludeInternalHealthChecks] = useState<boolean>(
     () => sessionStorage.getItem("excludeInternalHealthChecks") === "true",
@@ -189,14 +298,16 @@ export default function RequestLogsPanel({ accessToken, token, userRole, userID,
     filteredLogs.has_more === false || (filteredLogs.has_more === undefined && rows.length < pagination.pageSize);
   const rowCount = isLastPage ? rowsThroughThisPage : Math.max(filteredLogs.total, rowsThroughThisPage);
 
-  const handleSearchChange = useCallback((value: string) => {
-    setColumnFilters((previous) => {
-      const others = previous.filter((filter) => filter.id !== LOG_FILTER_IDS.SEARCH);
-      return value === "" ? others : [...others, { id: LOG_FILTER_IDS.SEARCH, value }];
-    });
-    setSessionCursors({});
-    setPagination((previous) => ({ ...previous, pageIndex: 0 }));
-  }, []);
+  const handleSearchChange = useCallback(
+    (value: string) => {
+      setColumnFilters((previous) => {
+        const others = previous.filter((filter) => filter.id !== LOG_FILTER_IDS.SEARCH);
+        return value === "" ? others : [...others, { id: LOG_FILTER_IDS.SEARCH, value }];
+      });
+      resetToFirstPage();
+    },
+    [resetToFirstPage, setColumnFilters],
+  );
 
   const handleSortingChange = useCallback<OnChangeFn<SortingState>>((updaterOrValue) => {
     setSorting(updaterOrValue);
@@ -204,16 +315,15 @@ export default function RequestLogsPanel({ accessToken, token, userRole, userID,
     setPagination((previous) => ({ ...previous, pageIndex: 0 }));
   }, []);
 
-  const handleColumnFiltersChange = useCallback<OnChangeFn<ColumnFiltersState>>((updaterOrValue) => {
-    setColumnFilters(updaterOrValue);
-    setSessionCursors({});
-    setPagination((previous) => ({ ...previous, pageIndex: 0 }));
-  }, []);
-
-  const resetToFirstPage = useCallback(() => {
-    setSessionCursors({});
-    setPagination((previous) => ({ ...previous, pageIndex: 0 }));
-  }, []);
+  const handleColumnFiltersChange = useCallback<OnChangeFn<ColumnFiltersState>>(
+    (updaterOrValue) => {
+      const next = typeof updaterOrValue === "function" ? updaterOrValue(columnFilters) : updaterOrValue;
+      setColumnFilters(next);
+      syncFilters(next);
+      resetToFirstPage();
+    },
+    [columnFilters, resetToFirstPage, setColumnFilters, syncFilters],
+  );
 
   const handlePaginationChange = useCallback<OnChangeFn<PaginationState>>(
     (updaterOrValue) => {
@@ -250,16 +360,16 @@ export default function RequestLogsPanel({ accessToken, token, userRole, userID,
   const handleTimeRangeChange = useCallback(
     (value: LogsTimeRange) => {
       setTimeRange(value);
+      syncTimeRange(value);
       resetToFirstPage();
     },
-    [resetToFirstPage],
+    [resetToFirstPage, setTimeRange, syncTimeRange],
   );
 
   const handleResetFilters = useCallback(() => {
-    setColumnFilters([]);
-    setTimeRange(defaultLogsTimeRange());
+    resetUrlState();
     resetToFirstPage();
-  }, [resetToFirstPage]);
+  }, [resetToFirstPage, resetUrlState]);
 
   const handleRowClick = useCallback(
     (log: LogEntry) => {
@@ -367,7 +477,7 @@ export default function RequestLogsPanel({ accessToken, token, userRole, userID,
               <LogsToolbarSwitch
                 label={t("logs.request.panel.liveTail")}
                 checked={isLiveTail}
-                onCheckedChange={setIsLiveTail}
+                onCheckedChange={handleLiveTailChange}
               />
               {isLiveTail && pagination.pageIndex === 0 && (
                 <span role="status" className="whitespace-nowrap text-xs text-muted-foreground">

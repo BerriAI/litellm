@@ -63,16 +63,19 @@ export interface LogsWindow {
   end_date: string;
 }
 
+const formatUtcCustomBound = (value: string): string => {
+  const parsed = moment(value).utc();
+  return parsed.millisecond() > 0 ? parsed.format("YYYY-MM-DD HH:mm:ss.SSS") : parsed.format("YYYY-MM-DD HH:mm:ss");
+};
+
 export const formatLogsWindow = (
   startTime: string,
   endTime: string,
   isCustomDate: boolean,
   presetEndMs: number = Date.now(),
 ): LogsWindow => ({
-  start_date: moment(startTime).utc().format("YYYY-MM-DD HH:mm:ss"),
-  end_date: isCustomDate
-    ? moment(endTime).utc().format("YYYY-MM-DD HH:mm:ss")
-    : moment(presetEndMs).utc().format("YYYY-MM-DD HH:mm:ss"),
+  start_date: formatUtcCustomBound(startTime),
+  end_date: isCustomDate ? formatUtcCustomBound(endTime) : moment(presetEndMs).utc().format("YYYY-MM-DD HH:mm:ss"),
 });
 
 export const LOGS_WINDOW_TICK_MS = 60000;
