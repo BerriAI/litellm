@@ -95,7 +95,7 @@ _TEAMS_LISTING_SQL: Final = (
 
 _LOCK_ORGS_LISTING_SQL: Final = (
     'SELECT 1 AS locked FROM "LiteLLM_OrganizationTable" WHERE $1 = ANY("models") '
-    'ORDER BY organization_id COLLATE "C" FOR UPDATE'
+    'ORDER BY organization_id COLLATE "C" FOR NO KEY UPDATE'
 )
 _LOCK_TEAMS_LISTING_SQL: Final = (
     'SELECT team_id FROM "LiteLLM_TeamTable" WHERE $1 = ANY("models") ORDER BY team_id COLLATE "C" FOR UPDATE'

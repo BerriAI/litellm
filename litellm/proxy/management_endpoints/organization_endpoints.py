@@ -58,7 +58,9 @@ from litellm.proxy.management_endpoints.common_daily_activity import get_daily_a
 from litellm.proxy.management_endpoints.common_utils import (  # noqa: F401  # legacy module exports
     _set_object_metadata_field,  # pyright: ignore[reportPrivateUsage,reportUnusedImport]  # backwards-compatible package export
     _user_has_admin_view,  # pyright: ignore[reportPrivateUsage,reportUnusedImport]  # backwards-compatible package export
+    caller_org_admin_scope,
     set_object_metadata_field,
+    strict_org_membership_enabled,
     user_api_key_has_admin_view,
     validate_budget_duration,
 )
@@ -136,7 +138,7 @@ class _ObjectPermissionRow(Protocol):
 class _UserTableClient(Protocol):
     async def find_unique(self, where: Mapping[str, object]) -> "PrismaUserTable | None": ...
 
-    async def find_many(self, where: Mapping[str, object]) -> "Sequence[PrismaUserTable]": ...
+    async def find_many(self, *, where: Mapping[str, object]) -> "Sequence[PrismaUserTable]": ...
 
 
 class _BudgetTableClient(Protocol):
@@ -1471,6 +1473,10 @@ async def organization_member_add(
             prisma_client=prisma_client,
         )
 
+        cross_org_scope: Final = (
+            await caller_org_admin_scope(user_api_key_dict, prisma_client) if strict_org_membership_enabled() else None
+        )
+
         # Check if organization exists
         existing_organization_row: Final = await _table(OrganizationRepository(prisma_client)).find_unique(
             where={"organization_id": data.organization_id}
@@ -1503,6 +1509,14 @@ async def organization_member_add(
             else None
         )
 
+        if cross_org_scope is not None:
+            await refuse_members_of_unadministered_organizations(
+                user_ids=tuple(member.user_id for member in members if member.user_id is not None),
+                organization_id=data.organization_id,
+                caller_org_admin_scope=cross_org_scope,
+                prisma_client=prisma_client,
+            )
+
         for member in members:
             added = await add_member_to_organization(
                 member=member,
@@ -1510,6 +1524,7 @@ async def organization_member_add(
                 prisma_client=prisma_client,
                 create_budget=create_budget,
                 may_match_email=user_api_key_dict.user_role == LitellmUserRoles.PROXY_ADMIN,
+                caller_org_admin_scope=cross_org_scope,
             )
             if added is None:
                 user: str = f"User {member.user_id or member.user_email}" if isinstance(data.member, list) else "User"
@@ -1544,7 +1559,9 @@ async def _create_member_budget(max_budget: float, user_api_key_dict: UserAPIKey
     return budget_id
 
 
-async def _find_users_by_email(user_email: str, prisma_client: PrismaClient) -> "Sequence[PrismaUserTable]":
+async def _find_users_by_email(
+    user_email: str, prisma_client: PrismaClient, *, table: _UserTableClient | None = None
+) -> "Sequence[PrismaUserTable]":
     """Users whose email matches in any letter case, or only the exact matches when there are some
 
     Several users can have a blank email, so a blank one never identifies anybody. A lagging read replica
@@ -1552,10 +1569,24 @@ async def _find_users_by_email(user_email: str, prisma_client: PrismaClient) -> 
     email: Final = user_email.strip()
     if not email:
         return ()
-    users: Final = await _table(UserRepository(prisma_client, use_writer=True)).find_many(
+    users_table: Final = table if table is not None else _table(UserRepository(prisma_client, use_writer=True))
+    users: Final = await users_table.find_many(
         where={"user_email": {"equals": escape_ilike(email), "mode": "insensitive"}}
     )
     return [user for user in users if user.user_email == email] or users
+
+
+async def existing_user_id_for_email(
+    user_email: str, prisma_client: PrismaClient, *, table: _UserTableClient | None = None
+) -> str | None:
+    """The id of the one user an organization add would match by this email, or None when it would create one"""
+    users: Final = await _find_users_by_email(user_email, prisma_client, table=table)
+    if len(users) > 1:
+        raise HTTPException(
+            status_code=400,
+            detail={"error": "Multiple users with this email found in db. Please use 'user_id' instead."},
+        )
+    return users[0].user_id if users else None
 
 
 async def find_member_if_email(user_email: str, organization_id: str, prisma_client: PrismaClient) -> LiteLLM_UserTable:
@@ -1840,12 +1871,45 @@ async def _remove_user_from_team_unless_already_gone(
         return
 
 
+def cross_organization_add_refusal(user_id: str, organization_id: str) -> HTTPException:
+    """The 403 for an org admin adding a user who belongs to an organization the admin does not administer."""
+    return HTTPException(
+        status_code=403,
+        detail={
+            "error": (
+                f"Cannot add user_id {user_id} to organization {organization_id}. "
+                "User already belongs to an organization you do not administer."
+            )
+        },
+    )
+
+
+async def refuse_members_of_unadministered_organizations(
+    user_ids: Sequence[str],
+    organization_id: str,
+    caller_org_admin_scope: frozenset[str],
+    prisma_client: PrismaClient,
+) -> None:
+    """Refuse before any write to pull a listed user in from organizations the caller does not administer.
+
+    A user who is already in ``organization_id`` is not pulled in from anywhere, so they are never refused here.
+    """
+    memberships: Final = await find_many_in(
+        _table(OrganizationMembershipRepository(prisma_client, use_writer=True)), "user_id", user_ids
+    )
+    for user_id in user_ids:
+        user_org_ids = frozenset(row.organization_id for row in memberships if row.user_id == user_id)
+        if user_org_ids and not (user_org_ids & {organization_id, *caller_org_admin_scope}):
+            raise cross_organization_add_refusal(user_id, organization_id)
+
+
 async def add_member_to_organization(
     member: OrgMember,
     organization_id: str,
     prisma_client: PrismaClient,
     create_budget: Callable[[], Awaitable[str]] | None = None,
     may_match_email: bool = False,
+    caller_org_admin_scope: frozenset[str] | None = None,
 ) -> tuple[LiteLLM_UserTable, LiteLLM_OrganizationMembershipTable] | None:
     """
     Add a member to an organization, or return None when they are already in it
@@ -1858,6 +1922,10 @@ async def add_member_to_organization(
     so a refused member leaves no budget behind
 
     may_match_email lets the caller add an existing user by email, which is kept to proxy admins
+
+    caller_org_admin_scope, when set, holds the organization ids the caller administers and refuses an
+    existing user who already belongs to an organization outside that set. None applies no such restriction
+    (a proxy admin, or the strict-organization-membership flag off)
     """
 
     try:
@@ -1893,6 +1961,13 @@ async def add_member_to_organization(
             )
 
         existing_user: Final = existing_user_id_row or next(iter(users_with_email), None)
+        if caller_org_admin_scope is not None and existing_user is not None:
+            await refuse_members_of_unadministered_organizations(
+                user_ids=(existing_user.user_id,),
+                organization_id=organization_id,
+                caller_org_admin_scope=caller_org_admin_scope,
+                prisma_client=prisma_client,
+            )
         if existing_user is not None and create_budget is not None:
             memberships: Final = _table(OrganizationMembershipRepository(prisma_client, use_writer=True))
             existing_membership: Final = await memberships.find_unique(

@@ -241,3 +241,30 @@ async def test_a_model_rename_waits_for_a_roster_change_instead_of_deadlocking(d
         assert connection.execute(
             'SELECT (SELECT models FROM "LiteLLM_TeamTable"), (SELECT models FROM "LiteLLM_UserTable")'
         ).fetchone() == (["new-model"], ["new-model"])
+
+
+@pytest.mark.asyncio(loop_scope="function")
+async def test_a_model_rename_allows_an_organization_membership_insert_while_waiting_for_the_user(
+    database: str, ledger: Prisma
+) -> None:
+    with psycopg.connect(database, autocommit=True) as seed:
+        seed.execute('DELETE FROM "LiteLLM_OrganizationMembership"')
+        seed.execute("UPDATE \"LiteLLM_OrganizationTable\" SET models = ARRAY['old-model']")
+        seed.execute("UPDATE \"LiteLLM_UserTable\" SET models = ARRAY['old-model']")
+    with psycopg.connect(database) as writer:
+        writer.execute("SET lock_timeout = '10s'")
+        writer.execute("SELECT 1 FROM \"LiteLLM_UserTable\" WHERE user_id = 'user' FOR NO KEY UPDATE")
+        rename: Final = asyncio.create_task(_rename(ledger))
+        await _ledger_waits_for_a_lock(database, writer.info.backend_pid)
+        await asyncio.to_thread(
+            writer.execute,
+            "INSERT INTO \"LiteLLM_OrganizationMembership\" (organization_id, user_id) VALUES ('org', 'user')",
+        )
+        writer.commit()
+    await asyncio.wait_for(rename, timeout=20)
+
+    with psycopg.connect(database) as connection:
+        assert connection.execute(
+            'SELECT o.models, u.models FROM "LiteLLM_OrganizationMembership" m '
+            'JOIN "LiteLLM_OrganizationTable" o USING (organization_id) JOIN "LiteLLM_UserTable" u USING (user_id)'
+        ).fetchall() == [(["new-model"], ["new-model"])]

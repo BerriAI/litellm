@@ -1256,6 +1256,61 @@ async def test_new_user_does_not_count_users_when_the_license_sets_no_user_limit
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "team_fields",
+    [
+        pytest.param(MappingProxyType({"team_id": "org-team"}), id="team_id"),
+        pytest.param(MappingProxyType({"teams": ["org-team"]}), id="teams"),
+    ],
+)
+@pytest.mark.parametrize(
+    ("strict", "expected_adds"),
+    [
+        pytest.param(True, ["organization org-a", "team org-team"], id="strict-membership-on"),
+        pytest.param(False, ["team org-team", "organization org-a"], id="strict-membership-off"),
+    ],
+)
+async def test_new_user_joins_its_organizations_before_its_teams_only_under_strict_organization_membership(
+    mocker: MockerFixture,
+    monkeypatch: pytest.MonkeyPatch,
+    team_fields: Mapping[str, str | list[str]],
+    strict: bool,
+    expected_adds: list[str],
+) -> None:
+    """Under strict membership the team add joins the user to the team's organization, so an organization add
+    that comes after it fails and logs an error for a user who was created correctly."""
+    adds: Final[list[str]] = []
+
+    async def _record_team(*, team_id: str, **_kwargs: object) -> None:
+        adds.append(f"team {team_id}")
+
+    async def _record_organizations(*, organizations: list[str], **_kwargs: object) -> None:
+        adds.extend(f"organization {organization_id}" for organization_id in organizations)
+
+    endpoints: Final = "litellm.proxy.management_endpoints.internal_user_endpoints"
+    for duplicate_check in ("_check_duplicate_user_email", "_check_duplicate_user_id"):
+        mocker.patch(f"{endpoints}.{duplicate_check}", new=AsyncMock(return_value=None))
+    mocker.patch(f"{endpoints}._fetch_user_team_ids", new=AsyncMock(return_value=["org-team"]))
+    mocker.patch(f"{endpoints}._add_user_to_team", new=_record_team)
+    mocker.patch(f"{endpoints}._add_user_to_organizations", new=_record_organizations)
+    mocker.patch(
+        f"{endpoints}.generate_key_helper_fn",
+        new=AsyncMock(return_value={"user_id": "new-user", "token": "", "expires": None}),
+    )
+    mocker.patch(f"{endpoints}.UserManagementEventHooks.async_user_created_hook", new=AsyncMock())
+    monkeypatch.setattr("litellm.proxy.proxy_server.prisma_client", MagicMock())
+    monkeypatch.setitem(proxy_server.general_settings, "strict_organization_membership", strict)
+
+    response: Final = await new_user(
+        data=NewUserRequest(user_id="new-user", auto_create_key=False, organizations=["org-a"], **team_fields),
+        user_api_key_dict=UserAPIKeyAuth(user_id="admin", user_role=LitellmUserRoles.PROXY_ADMIN),
+    )
+
+    assert response.user_id == "new-user"
+    assert adds == expected_adds
+
+
+@pytest.mark.asyncio
 async def test_new_user_non_admin_cannot_create_admin(mocker):
     """
     Test that non-admin users cannot create administrative users (PROXY_ADMIN or PROXY_ADMIN_VIEW_ONLY).

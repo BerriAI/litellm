@@ -2,10 +2,11 @@ import json
 import math
 from collections.abc import Mapping, Sequence
 from types import MappingProxyType
-from typing import TYPE_CHECKING, Final, Optional, Union
+from typing import TYPE_CHECKING, Final, Optional, Protocol, Union
 
 from fastapi import HTTPException, status
 from pydantic import BaseModel, TypeAdapter, ValidationError
+from typing_extensions import LiteralString
 
 
 # Defined above the `litellm.proxy.*` imports so the name is bound even when
@@ -76,6 +77,8 @@ from litellm.types.semantic_cache import SemanticCacheParams
 from litellm.types.utils import BudgetConfig
 
 if TYPE_CHECKING:
+    from prisma import Prisma
+
     from litellm.proxy._types import NewProjectRequest, UpdateProjectRequest
     from litellm.proxy.utils import PrismaClient, ProxyLogging
 
@@ -534,6 +537,92 @@ def _org_admin_can_invite_user(
         return False
     target_org_ids: Final = {m.organization_id for m in target_user_obj.organization_memberships}
     return bool(admin_org_ids & target_org_ids)
+
+
+def strict_org_membership_enabled() -> bool:
+    """Whether ``general_settings.strict_organization_membership`` is turned on.
+
+    Off by default, so every caller keeps today's behavior unless an operator opts in.
+    """
+    from litellm.proxy.proxy_server import general_settings_view
+
+    return general_settings_view().get("strict_organization_membership") is True
+
+
+# ON CONFLICT alone waits for whoever last updated a member's row. The spend ledger updates memberships before user
+# rows, which callers lock first, so waiting here deadlocks with it. Rows already there are left out instead.
+_ADD_MISSING_ORGANIZATION_MEMBERSHIPS_SQL: Final = """
+INSERT INTO "LiteLLM_OrganizationMembership" (user_id, organization_id, user_role, created_at, updated_at)
+SELECT u.user_id, t.organization_id, $3, NOW() AT TIME ZONE 'UTC', NOW() AT TIME ZONE 'UTC'
+FROM "LiteLLM_TeamTable" t
+JOIN "LiteLLM_UserTable" u ON u.user_id = ANY($2::text[])
+WHERE t.team_id = $1 AND t.organization_id IS NOT NULL
+  AND NOT EXISTS (
+    SELECT 1 FROM "LiteLLM_OrganizationMembership" m
+    WHERE m.user_id = u.user_id AND m.organization_id = t.organization_id
+  )
+ON CONFLICT (user_id, organization_id) DO NOTHING
+"""
+
+
+class _RawStatements(Protocol):
+    async def execute_raw(self, query: LiteralString, *args: object) -> int: ...
+
+
+async def add_missing_organization_memberships(db: _RawStatements, team_id: str, user_ids: Sequence[str]) -> None:
+    """Make users of a team members of the organization the team is in, when strict membership is on.
+
+    A user already in the organization keeps their role and budget. Call it in the transaction that holds the
+    team's lock, so the organization it reads is the one the team is in when that transaction commits.
+    """
+    if user_ids and strict_org_membership_enabled():
+        _ = await db.execute_raw(
+            _ADD_MISSING_ORGANIZATION_MEMBERSHIPS_SQL, team_id, list(user_ids), LitellmUserRoles.INTERNAL_USER.value
+        )
+
+
+async def refuse_add_to_a_moved_team(
+    tx: "Prisma",
+    prisma_client: "PrismaClient",
+    team_id: str,
+    checked_organization_id: str | None,
+) -> None:
+    """Refuse a roster write when the team joined another organization after its members were checked.
+
+    The caller holds the team's advisory lock on ``tx``. A move under strict membership takes the same lock, so
+    none can land between this read and the caller's commit.
+    """
+    if not strict_org_membership_enabled():
+        return
+    organization_id: Final = await TeamRepository(prisma_client).get_organization_id_locked(tx, team_id)
+    if organization_id is not None and organization_id != checked_organization_id:
+        raise HTTPException(
+            status_code=409,
+            detail={
+                "error": f"Team={team_id} moved to another organization while this member add was running. Try again."
+            },
+        )
+
+
+async def caller_org_admin_scope(
+    user_api_key_dict: UserAPIKeyAuth,
+    prisma_client: "PrismaClient",
+) -> frozenset[str] | None:
+    """Organization ids where the caller is an org admin, read from the writer so a just-granted role counts.
+
+    Returns ``None`` for a proxy admin, who is unrestricted. A caller the writer does not know, or one that
+    administers no organization, gets an empty set.
+    """
+    from litellm.repositories.table_repositories import OrganizationMembershipRepository
+
+    if user_api_key_dict.user_role in (LitellmUserRoles.PROXY_ADMIN, LitellmUserRoles.PROXY_ADMIN.value):
+        return None
+    if not user_api_key_dict.user_id:
+        return frozenset()
+    memberships: Final = await OrganizationMembershipRepository(prisma_client, use_writer=True).table.find_many(
+        where={"user_id": user_api_key_dict.user_id, "user_role": LitellmUserRoles.ORG_ADMIN.value}
+    )
+    return frozenset(membership.organization_id for membership in memberships)
 
 
 async def _team_admin_can_invite_user(

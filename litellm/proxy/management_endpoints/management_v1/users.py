@@ -48,6 +48,9 @@ async def bulk_create_users_route(
     Rows fail independently: a bad row is reported in `data` with `success: false` and an `error`, and the
     other rows still get created. A user that was created but could not be added to one of its teams is
     reported with `success: true`, `teams` listing where they did land, and `error` naming the failed team.
+    With `strict_organization_membership` on, a row is also bad when one of its organizations does not exist or
+    is not one the caller may add members to, and each user is saved together with their organization
+    memberships or not at all.
     The whole request is refused with a 403 problem document only if creating the valid rows would exceed
     the license seat limit.
 

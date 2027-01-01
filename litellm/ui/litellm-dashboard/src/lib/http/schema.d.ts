@@ -11295,6 +11295,9 @@ export interface paths {
          *     Rows fail independently: a bad row is reported in `data` with `success: false` and an `error`, and the
          *     other rows still get created. A user that was created but could not be added to one of its teams is
          *     reported with `success: true`, `teams` listing where they did land, and `error` naming the failed team.
+         *     With `strict_organization_membership` on, a row is also bad when one of its organizations does not exist or
+         *     is not one the caller may add members to, and each user is saved together with their organization
+         *     memberships or not at all.
          *     The whole request is refused with a 403 problem document only if creating the valid rows would exceed
          *     the license seat limit.
          *
@@ -35643,6 +35646,11 @@ export interface components {
              * @description If True, stores request messages and responses in spend logs. Default is False.
              */
             store_prompts_in_spend_logs?: boolean | null;
+            /**
+             * Strict Organization Membership
+             * @description If True, a user added to a team that belongs to an organization must also be a member of that organization. A proxy admin, or an org admin of that organization, has the missing membership created for them as internal_user, and a team admin or a self-join is refused. An org admin may only pull in a user who already belongs to another organization when they are also an org admin of one of that user's organizations. Default is False, which keeps today's behavior where team membership and organization membership are independent.
+             */
+            strict_organization_membership?: boolean | null;
             /**
              * Supported Db Objects
              * @description Fine-grained control over which object types to load from the database when store_model_in_db is True. Available types: 'models', 'mcp', 'guardrails', 'policies', 'vector_stores', 'vector_store_indexes', 'agents', 'pass_through_endpoints', 'prompts', 'model_cost_map', 'search_tools', 'tools', 'anthropic_beta_headers', 'sso_settings', 'cache_settings', 'semantic_filter_settings', 'config_overrides', 'websearch_interception_settings'. If not set, all objects are loaded (default behavior).

@@ -11,6 +11,7 @@ All /team management endpoints
 
 import asyncio
 import copy
+import functools
 import itertools
 import json
 import math
@@ -117,6 +118,7 @@ from litellm.proxy.auth.auth_checks import (  # noqa: F401  # legacy module expo
     check_model_access_helper,
     delete_cache_key_objects,
     delete_cache_team_object,
+    escape_ilike,
     evict_budget_windows_absent_marker,
     get_jwt_key_mapping_cache_keys_for_tokens,
     get_org_object,
@@ -185,12 +187,16 @@ from litellm.proxy.management_endpoints.common_utils import (  # noqa: F401  # l
     _update_metadata_fields,  # pyright: ignore[reportPrivateUsage,reportUnusedImport]  # backwards-compatible package export
     _upsert_budget_and_membership,  # pyright: ignore[reportPrivateUsage,reportUnusedImport]  # backwards-compatible package export
     _user_has_admin_view,  # pyright: ignore[reportPrivateUsage,reportUnusedImport]  # backwards-compatible package export
+    add_missing_organization_memberships,
+    caller_org_admin_scope,
     check_disable_global_guardrails_caller_permission,
     check_passthrough_routes_caller_permission,
     check_require_trace_id_caller_permission,
     member_budget_patch,
+    refuse_add_to_a_moved_team,
     semantic_cache_metadata_changed,
     set_object_metadata_field,
+    strict_org_membership_enabled,
     team_member_has_permission,
     update_metadata_fields,
     upsert_budget_and_membership,
@@ -202,6 +208,8 @@ from litellm.proxy.management_endpoints.common_utils import (  # noqa: F401  # l
 )
 from litellm.proxy.management_endpoints.organization_endpoints import (
     add_member_to_organization,
+    existing_user_id_for_email,
+    refuse_members_of_unadministered_organizations,
 )
 from litellm.proxy.management_endpoints.ptu_consumption import single_team_id, with_ptu_consumption
 from litellm.proxy.management_endpoints.router_weights import validate_router_settings_weights
@@ -223,6 +231,7 @@ from litellm.proxy.management_endpoints.team_admin_field_permissions import (
 from litellm.proxy.management_helpers.access_group_team_sync import (
     TEAM_ADVISORY_LOCK_SQL,
     USER_IDS_ADVISORY_LOCK_SQL,
+    USER_ROWS_LOCK_ALLOWING_REFERENCES_SQL,
     USER_ROWS_LOCK_SQL,
     AccessGroupSyncTx,
     invalidate_access_group_caches,
@@ -257,6 +266,7 @@ from litellm.proxy.management_helpers.utils import (
     MemberWriteTx,
     add_new_member,
     budget_windows_json,
+    get_new_internal_user_defaults,
     management_endpoint_wrapper,
 )
 from litellm.proxy.spend_tracking.committed_spend import drop_committed_spend
@@ -1700,13 +1710,77 @@ class _OrgAllocation:
     data: UpdateTeamRequest
 
 
-_ORG_ALLOCATION_TX_TIMEOUT: Final = timedelta(seconds=30)
+_TEAM_UPDATE_LOCK_TX_TIMEOUT: Final = timedelta(seconds=30)
 
 
-def _team_update_tx(prisma_client: PrismaClient, org_allocation: "_OrgAllocation | None") -> "TransactionManager":
-    """Saves of one organization's teams queue on its allocation lock inside the transaction, so that wait must
-    fit in the transaction's timeout or the save fails with a 500."""
-    return prisma_client.tx(timeout=_ORG_ALLOCATION_TX_TIMEOUT) if org_allocation is not None else prisma_client.tx()
+def _team_update_tx(prisma_client: PrismaClient, waits_for_a_lock: bool) -> "TransactionManager":
+    """Saves of one organization's teams queue on its allocation lock inside the transaction, and a strict save
+    that names an organization queues on the team's lock, so that wait must fit in the transaction's timeout or
+    the save fails with a 500."""
+    return prisma_client.tx(timeout=_TEAM_UPDATE_LOCK_TX_TIMEOUT) if waits_for_a_lock else prisma_client.tx()
+
+
+@dataclass(frozen=True, slots=True)
+class _StrictOrganizationUpdate:
+    """An update that names an organization under strict membership.
+
+    ``checked_organization_id`` is the organization the team was in when the update was checked. A proxy admin's
+    update adds whoever is missing to the organization. Anybody else's move needs the whole roster in it already,
+    so ``checked_user_ids`` holds the users that was checked for.
+    """
+
+    checked_organization_id: str | None
+    adds_missing_members: bool
+    checked_user_ids: frozenset[str] | None
+
+
+def _organization_member_ids(roster: Iterable[Member]) -> frozenset[str]:
+    return frozenset(
+        member.user_id
+        for member in roster
+        if member.user_id and member.user_id != SpecialProxyStrings.default_user_id.value
+    )
+
+
+def _strict_organization_update(
+    data: UpdateTeamRequest, existing_team: LiteLLM_TeamTable, user_api_key_dict: UserAPIKeyAuth
+) -> _StrictOrganizationUpdate | None:
+    if data.organization_id is None or not strict_org_membership_enabled():
+        return None
+    is_proxy_admin: Final = user_api_key_dict.user_role == LitellmUserRoles.PROXY_ADMIN
+    moves: Final = data.organization_id != existing_team.organization_id
+    return _StrictOrganizationUpdate(
+        checked_organization_id=existing_team.organization_id,
+        adds_missing_members=is_proxy_admin,
+        checked_user_ids=_organization_member_ids(existing_team.members_with_roles)
+        if moves and not is_proxy_admin
+        else None,
+    )
+
+
+async def _roster_locked_for_its_organization(
+    tx: "Prisma", prisma_client: PrismaClient, team_id: str, update: _StrictOrganizationUpdate
+) -> frozenset[str]:
+    """The team's users, read under its advisory lock, which is held until ``tx`` ends so a member add waits for
+    the update and then sees it. Refuses when the team changed organization, or when somebody the caller may not
+    add to the new one joined, after the update was checked. The rows of users about to join an organization are
+    locked in the order every other writer takes them, so none can wait on another in a cycle."""
+    await tx.query_raw(TEAM_ADVISORY_LOCK_SQL, team_id)
+    teams: Final = TeamRepository(prisma_client)
+    if await teams.get_organization_id_locked(tx, team_id) != update.checked_organization_id:
+        moved: Final[_ErrorDetail] = {
+            "error": "The team's organization changed during this update. Reload the team and try again."
+        }
+        raise HTTPException(status_code=409, detail=moved)
+    user_ids: Final = _organization_member_ids(await teams.get_members_with_roles_locked(tx, team_id) or ())
+    if update.checked_user_ids is not None and not user_ids <= update.checked_user_ids:
+        joined: Final[_ErrorDetail] = {
+            "error": f"Somebody joined team={team_id} while it was moving to another organization. Try again."
+        }
+        raise HTTPException(status_code=409, detail=joined)
+    if update.adds_missing_members and user_ids:
+        await tx.query_raw(USER_ROWS_LOCK_ALLOWING_REFERENCES_SQL, sorted(user_ids))
+    return user_ids
 
 
 async def _write_team_update(
@@ -1716,11 +1790,19 @@ async def _write_team_update(
     max_budget_guard: _MaxBudgetGuard | None,
     original_windows: Sequence[BudgetLimitEntry] | None,
     org_allocation: "_OrgAllocation | None" = None,
+    strict_update: _StrictOrganizationUpdate | None = None,
 ) -> "prisma_models.LiteLLM_TeamTable | None":
     rebases_windows: Final = "budget_limits" in team_update_data or "budget_duration" in team_update_data
-    if (rebases_windows or org_allocation is not None) and prisma_client is not None:
-        async with _team_update_tx(prisma_client, org_allocation) as tx_ctx:
+    waits_for_a_lock: Final = org_allocation is not None or strict_update is not None
+    if (rebases_windows or waits_for_a_lock) and prisma_client is not None:
+        async with _team_update_tx(prisma_client, waits_for_a_lock) as tx_ctx:
             tx: Final = cast("_TeamUpdateTx", tx_ctx)  # cast-ok: transaction exposes the same table actions
+            # Before the organization's allocation lock, so a wait for one team never holds up the others
+            roster: Final[frozenset[str]] = (
+                await _roster_locked_for_its_organization(tx_ctx, prisma_client, team_id, strict_update)
+                if strict_update is not None
+                else frozenset()
+            )
             if org_allocation is not None:
                 await _recheck_org_guaranteed_throughput_locked(
                     cast("_OrgAllocationTx", tx_ctx),  # cast-ok: transaction exposes the same table actions
@@ -1732,7 +1814,10 @@ async def _write_team_update(
                 if rebases_windows
                 else team_update_data
             )
-            return await _write_team_update_on_table(tx.litellm_teamtable, team_id, rebased, max_budget_guard)
+            written: Final = await _write_team_update_on_table(tx.litellm_teamtable, team_id, rebased, max_budget_guard)
+            if strict_update is not None and strict_update.adds_missing_members:
+                await add_missing_organization_memberships(tx_ctx, team_id, sorted(roster))
+            return written
     return await _write_team_update_on_table(_team_db(prisma_client), team_id, team_update_data, max_budget_guard)
 
 
@@ -2287,6 +2372,12 @@ async def new_team(
             prisma_client=prisma_client,
         )
 
+        team_request: Final = (
+            await _strict_new_team_request(data, user_api_key_dict, prisma_client)
+            if data.organization_id is not None and strict_org_membership_enabled()
+            else data
+        )
+
         async with prisma_client.db.tx() as tx:
             edit: Final = TransactionDatabase(tx)
 
@@ -2302,7 +2393,7 @@ async def new_team(
 
                 _model_id = model_dict.id
 
-            data_json = data.json()
+            data_json = team_request.json()
 
             ## Handle Object Permission - MCP, Vector Stores etc.
             data_json = await set_object_permission(  # rebind-ok: pre-existing rebinding on a rename-only line
@@ -2595,6 +2686,213 @@ async def _auto_add_team_members_to_organization(
             )
 
 
+class _OrganizationMemberIdentity(NamedTuple):
+    user_id: str | None
+    created_user: LiteLLM_UserTable | None = None
+
+
+async def _ensure_organization_membership(
+    member: Member,
+    organization_id: str,
+    scope: frozenset[str] | None,
+    prisma_client: PrismaClient,
+    attempts_left: int = 2,
+) -> _OrganizationMemberIdentity:
+    if member.user_id is None and member.user_email is not None:
+        email: Final = member.user_email.strip()
+        async with prisma_client.tx() as tx:
+            await tx.query_raw(
+                "SELECT 1 FROM pg_advisory_xact_lock(hashtext('org_team_email'), hashtext(lower($1)))", email
+            )
+            existing_id: Final = await existing_user_id_for_email(email, prisma_client, table=_user_tx_db(tx))
+            if existing_id is None:
+                defaults: Final = get_new_internal_user_defaults(user_id=str(uuid.uuid4()), user_email=email)
+                user: Final = await _user_tx_db(tx).create(
+                    data={
+                        **prisma_client.jsonify_object(defaults),
+                        "organization_memberships": {
+                            "create": [
+                                {
+                                    "organization": {"connect": {"organization_id": organization_id}},
+                                    "user_role": LitellmUserRoles.INTERNAL_USER.value,
+                                }
+                            ]
+                        },
+                    }
+                )
+                return _OrganizationMemberIdentity(user.user_id, LiteLLM_UserTable.model_validate(user.model_dump()))
+        return await _ensure_organization_membership(
+            member.model_copy(update={"user_id": existing_id}), organization_id, scope, prisma_client
+        )
+
+    try:
+        await add_member_to_organization(
+            member=OrgMember(user_id=member.user_id, role=LitellmUserRoles.INTERNAL_USER),
+            organization_id=organization_id,
+            prisma_client=prisma_client,
+            caller_org_admin_scope=scope,
+        )
+    except ValueError:
+        if member.user_id is None or attempts_left <= 1:
+            raise
+        return await _ensure_organization_membership(member, organization_id, scope, prisma_client, attempts_left - 1)
+    return _OrganizationMemberIdentity(member.user_id)
+
+
+def _names_nobody(member: Member) -> bool:
+    identity: Final = member.user_email if member.user_id is None else member.user_id
+    return not (identity or "").strip()
+
+
+def _refuse_members_naming_nobody(members: Sequence[Member]) -> None:
+    """Refuse a member with a blank user id, or with no user id and a blank email, before any lookup or write.
+
+    Neither names a user, and the team write would still add one.
+    """
+    if any(_names_nobody(member) for member in members):
+        raise HTTPException(
+            status_code=400,
+            detail={
+                "error": (
+                    "A member's user_id cannot be blank, and a member with no user_id needs a user_email "
+                    "that is not blank."
+                )
+            },
+        )
+
+
+async def _member_resolved_by_email(member: Member, prisma_client: PrismaClient) -> Member:
+    if member.user_id is not None or member.user_email is None:
+        return member.model_copy()
+    email: Final = member.user_email.strip()
+    return member.model_copy(
+        update={"user_email": email, "user_id": await existing_user_id_for_email(email, prisma_client)}
+    )
+
+
+async def _members_resolved_by_email(members: Sequence[Member], prisma_client: PrismaClient) -> tuple[Member, ...]:
+    """Copies of the members, where a member still named only by email gets that email trimmed and the user id the
+    organization step matches.
+
+    The earlier lookup matches the email as sent, so it misses a padded email of an existing user that the
+    organization step would match, and that user would skip the checks made by user id. A member sent with a user
+    id keeps its email as sent, since the trimmed one could belong to another user.
+    """
+    return tuple([await _member_resolved_by_email(member, prisma_client) for member in members])
+
+
+async def _strict_new_team_request(
+    data: NewTeamRequest, user_api_key_dict: UserAPIKeyAuth, prisma_client: PrismaClient
+) -> NewTeamRequest:
+    """The request with its listed members made members of the team's organization and resolved to user ids"""
+    deprecated_list_members: Final = (
+        *(Member(user_id=user_id, role="admin") for user_id in data.admins),
+        *(Member(user_id=user_id, role="user") for user_id in data.members),
+    )
+    _refuse_members_naming_nobody((*data.members_with_roles, *deprecated_list_members))
+    listed_members: Final = tuple(member.model_copy() for member in data.members_with_roles)
+    for member in listed_members:
+        await _validate_and_populate_member_user_info(member=member, prisma_client=prisma_client, literal_email=True)
+    members: Final = await _members_resolved_by_email(listed_members, prisma_client)
+    resolved, _ = await _enforce_strict_org_membership_for_team_add(
+        organization_id=data.organization_id,
+        members=(*members, *deprecated_list_members),
+        user_api_key_dict=user_api_key_dict,
+        prisma_client=prisma_client,
+    )
+    return data.model_copy(update={"members_with_roles": list(resolved[: len(members)])})
+
+
+async def _enforce_strict_org_membership_for_team_add(
+    organization_id: str | None,
+    members: Sequence[Member],
+    user_api_key_dict: UserAPIKeyAuth,
+    prisma_client: PrismaClient,
+    current_member_ids: frozenset[str] = frozenset(),
+) -> tuple[tuple[Member, ...], tuple[LiteLLM_UserTable, ...]]:
+    """Create each member's missing organization membership before the team write, when strict membership is on.
+
+    The organization membership goes first, so a later failure leaves an organization member with no team and
+    never a team member outside the organization.
+    """
+    if organization_id is None or not strict_org_membership_enabled():
+        return tuple(members), ()
+
+    addable: Final = tuple(
+        {
+            (member.user_id, member.user_email): member
+            for member in members
+            if member.user_id != SpecialProxyStrings.default_user_id.value and member.user_id not in current_member_ids
+        }.values()
+    )
+    if not addable:
+        return tuple(members), ()
+
+    scope: Final = await caller_org_admin_scope(user_api_key_dict, prisma_client)
+    may_create: Final = scope is None or organization_id in scope
+
+    member_user_ids: Final = frozenset(member.user_id for member in addable if member.user_id is not None)
+    already_members: Final = frozenset(
+        row.user_id
+        for row in await find_many_in(
+            OrganizationMembershipRepository(prisma_client, use_writer=True).table,
+            "user_id",
+            sorted(member_user_ids),
+            where={"organization_id": organization_id},
+        )
+    )
+    missing: Final = tuple(
+        member for member in addable if member.user_id is None or member.user_id not in already_members
+    )
+    if not missing:
+        return tuple(members), ()
+    if not may_create:
+        raise HTTPException(
+            status_code=403,
+            detail={
+                "error": (
+                    f"Cannot add user_id {missing[0].user_id or missing[0].user_email} to a team in organization "
+                    f"{organization_id}. User is not a member of the organization."
+                )
+            },
+        )
+    if scope is not None:
+        await refuse_members_of_unadministered_organizations(
+            user_ids=tuple(member.user_id for member in missing if member.user_id is not None),
+            organization_id=organization_id,
+            caller_org_admin_scope=scope,
+            prisma_client=prisma_client,
+        )
+
+    listed_emails: Final = tuple((member.user_email or "").strip().lower() for member in missing if member.user_email)
+    if any(
+        listed_emails.count((member.user_email or "").strip().lower()) > 1
+        for member in missing
+        if member.user_id is None
+    ):
+        raise HTTPException(
+            status_code=400,
+            detail={"error": "A new member is listed more than once by email. List each member once."},
+        )
+
+    identities: Final = {
+        (member.user_id, member.user_email): await _ensure_organization_membership(
+            member, organization_id, scope, prisma_client
+        )
+        for member in missing
+    }
+    resolved: Final = tuple(
+        member.model_copy(update={"user_id": identities[(None, member.user_email)].user_id})
+        if member.user_id is None and (None, member.user_email) in identities
+        else member
+        for member in members
+    )
+    created: Final = tuple(
+        identity.created_user for identity in identities.values() if identity.created_user is not None
+    )
+    return resolved, created
+
+
 async def fetch_and_validate_organization(
     organization_id: str,
     existing_team_row: _ModelDumpRow,
@@ -2640,7 +2938,8 @@ async def fetch_and_validate_organization(
         is_proxy_admin=is_proxy_admin,
     )
 
-    if is_proxy_admin:
+    # Under strict membership the team write adds them in its own transaction
+    if is_proxy_admin and not strict_org_membership_enabled():
         await _auto_add_team_members_to_organization(
             team=LiteLLM_TeamTable.model_validate(existing_team_row.model_dump()),
             organization=organization,
@@ -2927,9 +3226,9 @@ async def update_team(
             premium_user=premium_user,
         )
 
-        existing_team_row = await _raw_team_db(TeamRepository(prisma_client)).find_unique(
-            where={"team_id": data.team_id}
-        )
+        existing_team_row = await _raw_team_db(
+            TeamRepository(prisma_client, use_writer=strict_org_membership_enabled())
+        ).find_unique(where={"team_id": data.team_id})
 
         if existing_team_row is None:
             # Non-proxy-admins get the same 403 as an access denial so /team/update
@@ -3379,6 +3678,7 @@ async def update_team(
             max_budget_guard,
             existing_team.budget_limits,
             org_allocation,
+            _strict_organization_update(data, existing_team, user_api_key_dict),
         )
 
         if team_row is None or team_row.team_id is None:
@@ -3869,6 +4169,7 @@ async def _add_team_members_to_team(
         locked_members: Final = await TeamRepository(prisma_client).get_members_with_roles_locked(tx, data.team_id)
         if locked_members is None:
             raise HTTPException(status_code=404, detail=gone_detail)
+        await refuse_add_to_a_moved_team(tx, prisma_client, data.team_id, complete_team_data.organization_id)
         complete_team_data.members_with_roles = locked_members
         await _lock_requested_member_rows(tx, (data.member,) if isinstance(data.member, Member) else data.member)
 
@@ -4121,6 +4422,8 @@ _schedule_team_member_add_audit_logs: Final = schedule_team_member_add_audit_log
 async def _validate_and_populate_member_user_info(
     member: Member,
     prisma_client: PrismaClient,
+    *,
+    literal_email: bool = False,
 ) -> Member:
     """
     Validate and populate user_email/user_id for a member.
@@ -4179,8 +4482,9 @@ async def _validate_and_populate_member_user_info(
 
     # Case 2: Only user_email provided - populate user_id from DB
     if member.user_email is not None and member.user_id is None:
+        email: Final = escape_ilike(member.user_email) if literal_email else member.user_email
         user_by_email = await _user_db(prisma_client).find_first(
-            where={"user_email": {"equals": member.user_email, "mode": "insensitive"}}
+            where={"user_email": {"equals": email, "mode": "insensitive"}}
         )
 
         if user_by_email is None:
@@ -4300,6 +4604,9 @@ async def team_member_add(
     )
 
     requested_members: Final = tuple(data.member) if isinstance(data.member, list) else (data.member,)
+    strict_org_membership: Final = complete_team_data.organization_id is not None and strict_org_membership_enabled()
+    if strict_org_membership:
+        _refuse_members_naming_nobody(requested_members)
     caller_supplied_user_ids = frozenset(member.user_id for member in requested_members if member.user_id is not None)
     existing_user_ids: Final = await _resolve_existing_member_user_ids(
         members=requested_members,
@@ -4312,23 +4619,33 @@ async def team_member_add(
     )
     members_before_add: Final = tuple(complete_team_data.members_with_roles)
 
-    # Validate and populate user_email/user_id for members before processing
-    if isinstance(data.member, Member):
+    for member in requested_members:
         await _validate_and_populate_member_user_info(
-            member=data.member,
-            prisma_client=prisma_client,
+            member=member, prisma_client=prisma_client, literal_email=strict_org_membership
         )
-    elif isinstance(data.member, list):
-        for m in data.member:
-            await _validate_and_populate_member_user_info(
-                member=m,
-                prisma_client=prisma_client,
-            )
 
+    members_to_add: Final = (
+        await _members_resolved_by_email(requested_members, prisma_client)
+        if strict_org_membership
+        else requested_members
+    )
+    current_member_ids: Final = frozenset(member.user_id for member in members_before_add if member.user_id is not None)
+    resolved, created_by_email = await _enforce_strict_org_membership_for_team_add(
+        organization_id=complete_team_data.organization_id,
+        members=members_to_add,
+        user_api_key_dict=user_api_key_dict,
+        prisma_client=prisma_client,
+        current_member_ids=current_member_ids,
+    )
     pre_existing_user_ids: Final = _pre_existing_user_ids(
-        members=requested_members,
+        members=resolved,
         caller_supplied_user_ids=caller_supplied_user_ids,
         existing_user_ids=existing_user_ids,
+    )
+    add_request: Final = (
+        data.model_copy(update={"member": list(resolved) if isinstance(data.member, list) else resolved[0]})
+        if strict_org_membership
+        else data
     )
 
     (
@@ -4336,7 +4653,7 @@ async def team_member_add(
         updated_users,
         updated_team_memberships,
     ) = await _add_team_members_to_team(
-        data=data,
+        data=add_request,
         complete_team_data=complete_team_data,
         prisma_client=prisma_client,
         user_api_key_dict=user_api_key_dict,
@@ -4361,11 +4678,16 @@ async def team_member_add(
 
     _emit_team_members_metric(complete_team_data)
 
+    audit_users: Final = (
+        tuple({user.user_id: user for user in (*created_by_email, *updated_users)}.values())
+        if created_by_email
+        else updated_users
+    )
     _schedule_team_member_add_audit_logs(
         team_id=data.team_id,
         team_alias=complete_team_data.team_alias,
-        updated_users=updated_users,
-        existing_user_ids=pre_existing_user_ids,
+        updated_users=audit_users,
+        existing_user_ids=pre_existing_user_ids.difference(user.user_id for user in created_by_email),
         before_members=members_before_add,
         after_members=tuple(complete_team_data.members_with_roles),
         user_api_key_dict=user_api_key_dict,
@@ -5067,31 +5389,101 @@ async def reset_team_member_budget_fn(
     )
 
 
+def _updated_user_named_by(
+    member: Member, updated_users: Sequence[LiteLLM_UserTable], match_trimmed_email: bool
+) -> LiteLLM_UserTable | None:
+    """The updated user this member names.
+
+    On an organization's team, strict organization membership matches a member named by an email sent with spaces
+    around it to the user stored under the trimmed email, so there that email is tried when nothing matches the
+    member as sent.
+    """
+    as_sent: Final = next(
+        (
+            user
+            for user in updated_users
+            if (member.user_id and user.user_id == member.user_id)
+            or (member.user_email and user.user_email == member.user_email)
+        ),
+        None,
+    )
+    if as_sent is not None or not match_trimmed_email or member.user_id is not None or member.user_email is None:
+        return as_sent
+    trimmed_email: Final = member.user_email.strip()
+    return next((user for user in updated_users if user.user_email == trimmed_email), None)
+
+
+async def _updated_user_matched_in_another_letter_case(
+    member: Member,
+    updated_users: Sequence[LiteLLM_UserTable],
+    user_id_for_email: Callable[[str], Awaitable[str | None]],
+) -> LiteLLM_UserTable | None:
+    """The updated user the add matched a member named by email alone to, when it is stored in another letter case.
+
+    The add matches the trimmed email to the user stored in the letter case sent, and only without one to a user
+    stored in another. The user stored in the letter case sent can be on the team already and so missing from the
+    updated users, so the add's own lookup decides which user the member names.
+    """
+    if member.user_id is not None or member.user_email is None:
+        return None
+    email: Final = member.user_email.strip()
+    stored_in_another_letter_case: Final = tuple(
+        user for user in updated_users if user.user_email is not None and user.user_email.lower() == email.lower()
+    )
+    if not stored_in_another_letter_case:
+        return None
+    try:
+        matched_user_id: Final = await user_id_for_email(email)
+    except Exception:  # noqa: BLE001  # The add is committed: a failed lookup must not report it as failed.
+        verbose_proxy_logger.exception("Could not look up the user named by a bulk member add row")
+        return None
+    return next((user for user in stored_in_another_letter_case if user.user_id == matched_user_id), None)
+
+
+async def _updated_users_named_by(
+    members: Sequence[Member],
+    updated_users: Sequence[LiteLLM_UserTable],
+    match_trimmed_emails: bool,
+    user_id_for_email: Callable[[str], Awaitable[str | None]],
+) -> tuple[LiteLLM_UserTable | None, ...]:
+    """The updated user each member names, in the order of the members"""
+    named_users: Final = tuple(
+        _updated_user_named_by(member, updated_users, match_trimmed_emails) for member in members
+    )
+    if not match_trimmed_emails:
+        return named_users
+    return tuple(
+        [
+            named_user
+            if named_user is not None
+            else await _updated_user_matched_in_another_letter_case(member, updated_users, user_id_for_email)
+            for member, named_user in zip(members, named_users, strict=True)
+        ]
+    )
+
+
 def _create_results_from_response(
     members: Sequence[Member],
     response: TeamAddMemberResponse,
+    named_users: Sequence[LiteLLM_UserTable | None],
 ) -> list[TeamMemberAddResult]:
     """
     Convert TeamAddMemberResponse into individual TeamMemberAddResult objects
     """
     results: Final[list[TeamMemberAddResult]] = []
 
-    for member in members:
-        # Find corresponding updated user
-        updated_user = None
-        for user in response.updated_users:
-            if (member.user_id and user.user_id == member.user_id) or (
-                member.user_email and user.user_email == member.user_email
-            ):
-                updated_user = user.model_dump()
-                break
+    resolve_memberships: Final = response.organization_id is not None and strict_org_membership_enabled()
+    for member, named_user in zip(members, named_users, strict=True):
+        updated_user = named_user.model_dump() if named_user is not None else None
 
-        # Find corresponding updated team membership
-        updated_team_membership = None
-        for tm in response.updated_team_memberships:
-            if member.user_id and tm.user_id == member.user_id:
-                updated_team_membership = tm.model_dump()
-                break
+        membership_user_id = (
+            named_user.user_id
+            if resolve_memberships and member.user_id is None and named_user is not None
+            else member.user_id
+        )
+        updated_team_membership = next(
+            (tm.model_dump() for tm in response.updated_team_memberships if tm.user_id == membership_user_id), None
+        )
 
         results.append(
             TeamMemberAddResult(
@@ -5217,7 +5609,16 @@ async def bulk_team_member_add(
         )
 
         # Convert to bulk response format
-        results = _create_results_from_response(data.members, response)
+        results = _create_results_from_response(
+            data.members,
+            response,
+            await _updated_users_named_by(
+                data.members,
+                response.updated_users,
+                match_trimmed_emails=response.organization_id is not None and strict_org_membership_enabled(),
+                user_id_for_email=functools.partial(existing_user_id_for_email, prisma_client=prisma_client),
+            ),
+        )
 
         return BulkTeamMemberAddResponse(
             team_id=data.team_id,

@@ -9485,6 +9485,19 @@ async def test_update_general_settings_disable_auto_add_proxy_admin_to_teams(db_
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(("db_value", "expected"), [(True, True), (False, False), ("true", True), ("false", False)])
+async def test_update_general_settings_applies_strict_organization_membership_from_the_database(
+    db_value: bool | str, expected: bool
+) -> None:
+    with patch("litellm.proxy.proxy_server.general_settings", {}):
+        await proxy_server_module.ProxyConfig()._update_general_settings(
+            db_general_settings={"strict_organization_membership": db_value}
+        )
+
+        assert proxy_server_module.general_settings["strict_organization_membership"] is expected
+
+
+@pytest.mark.asyncio
 async def test_update_general_settings_store_model_in_db_string_normalization():
     """
     Verify _update_general_settings normalizes string values for store_model_in_db.
@@ -12542,6 +12555,24 @@ def test_get_config_list_includes_apply_user_budget_to_team_keys(monkeypatch):
         assert fields["apply_user_budget_to_team_keys"]["field_type"] == "Boolean"
     finally:
         app.dependency_overrides.clear()
+
+
+def test_get_config_list_includes_strict_organization_membership_as_a_boolean(monkeypatch: pytest.MonkeyPatch) -> None:
+    database: Final = types.SimpleNamespace(
+        litellm_config=types.SimpleNamespace(find_first=AsyncMock(return_value=None))
+    )
+    monkeypatch.setattr(proxy_server_module, "prisma_client", types.SimpleNamespace(db=database))
+    monkeypatch.setitem(
+        app.dependency_overrides,
+        user_api_key_auth,
+        lambda: UserAPIKeyAuth(user_id="admin", user_role=LitellmUserRoles.PROXY_ADMIN),
+    )
+
+    response: Final = TestClient(app).get("/config/list", params={"config_type": "general_settings"})
+
+    assert response.status_code == 200, response.text
+    field_types: Final = {item["field_name"]: item["field_type"] for item in response.json()}
+    assert field_types.get("strict_organization_membership") == "Boolean", sorted(field_types)
 
 
 def test_get_config_list_includes_user_api_key_cache_max_size(monkeypatch):

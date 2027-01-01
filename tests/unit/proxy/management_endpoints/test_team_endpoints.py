@@ -3,7 +3,7 @@ import json
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from contextlib import AbstractContextManager, ExitStack, asynccontextmanager, contextmanager, nullcontext
 from dataclasses import dataclass
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from types import MappingProxyType, SimpleNamespace
 from typing import Final, cast
 from unittest.mock import AsyncMock, MagicMock, PropertyMock, _Call, call, patch
@@ -37,6 +37,7 @@ from litellm.proxy._types import (
     ProxyErrorTypes,
     ProxyException,
     ResetSpendRequest,
+    TeamAddMemberResponse,
     TeamMemberAddRequest,
     TeamMemberUpdateRequest,
     UpdateTeamRequest,
@@ -55,6 +56,8 @@ from litellm.proxy.management_endpoints.team_endpoints import (
     DeletedTeams,
     UpdateTeamMemberPermissionsRequest,
     _build_team_list_where_conditions,
+    _create_results_from_response,
+    _updated_users_named_by,
     _enrich_team_list_with_caller_membership,
     _get_org_admin_org_ids,
     _persist_deleted_team_records,
@@ -86,6 +89,7 @@ from litellm.proxy.management_endpoints.team_endpoints import (
 )
 from litellm.proxy.management_helpers.access_group_team_sync import (
     TEAM_ADVISORY_LOCK_SQL,
+    USER_ROWS_LOCK_ALLOWING_REFERENCES_SQL,
 )
 from litellm.proxy.management_helpers.team_member_permission_checks import (
     TeamMemberPermissionChecks,
@@ -2211,6 +2215,214 @@ async def test_add_team_members_locks_every_named_user_row_in_id_order_before_th
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("strict", "checked", "current", "refused"),
+    [
+        pytest.param(True, "org-a", "org-b", True, id="moved-to-another-organization"),
+        pytest.param(True, None, "org-b", True, id="moved-into-an-organization"),
+        pytest.param(True, "org-a", None, False, id="taken-out-of-its-organization"),
+        pytest.param(True, "org-a", "org-a", False, id="stayed"),
+        pytest.param(False, "org-a", "org-b", False, id="moved-with-strict-membership-off"),
+    ],
+)
+async def test_strict_add_team_members_refuses_a_team_that_moved_after_its_members_were_checked(
+    monkeypatch: pytest.MonkeyPatch, strict: bool, checked: str | None, current: str | None, refused: bool
+) -> None:
+    from litellm.proxy import proxy_server
+    from litellm.proxy.management_endpoints import team_endpoints
+
+    async def query_raw(sql: str, *_args: object) -> list[dict[str, object]]:
+        return [{"organization_id": current}] if "organization_id" in sql else [{"members_with_roles": []}]
+
+    monkeypatch.setitem(proxy_server.general_settings, "strict_organization_membership", strict)
+    write_members: Final = AsyncMock(return_value=([], []))
+    monkeypatch.setattr(team_endpoints, "_process_team_members", write_members)
+    tx: Final = MagicMock()
+    tx.query_raw = AsyncMock(side_effect=query_raw)
+    tx.litellm_teamtable.update = AsyncMock(return_value=LiteLLM_TeamTable(team_id="team-1", members_with_roles=[]))
+    prisma_client: Final = MagicMock()
+    prisma_client.tx.return_value.__aenter__ = AsyncMock(return_value=tx)
+    prisma_client.tx.return_value.__aexit__ = AsyncMock(return_value=None)
+
+    with pytest.raises(HTTPException, match="moved to another organization") if refused else nullcontext() as error:
+        await team_endpoints._add_team_members_to_team(
+            data=TeamMemberAddRequest(team_id="team-1", member=Member(user_id="u1", role="user")),
+            complete_team_data=LiteLLM_TeamTable(team_id="team-1", organization_id=checked, members_with_roles=[]),
+            prisma_client=prisma_client,
+            user_api_key_dict=UserAPIKeyAuth(user_role=LitellmUserRoles.PROXY_ADMIN),
+            litellm_proxy_admin_name="admin",
+        )
+
+    assert (error is not None and error.value.status_code == 409) is refused
+    assert write_members.await_count == tx.litellm_teamtable.update.await_count == (0 if refused else 1)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("checked_users", "stored_organization", "roster", "refusal"),
+    [
+        pytest.param(None, "org-a", ["u1", "u2"], None, id="proxy-admin-somebody-joined"),
+        pytest.param(None, "org-c", ["u1"], "The team's organization changed", id="proxy-admin-team-already-moved"),
+        pytest.param({"u1"}, "org-a", ["u1"], None, id="org-admin-same-roster"),
+        pytest.param({"u1"}, "org-a", [], None, id="org-admin-somebody-left"),
+        pytest.param({"u1"}, "org-a", ["u1", "u2"], "Somebody joined team=team-1", id="org-admin-somebody-joined"),
+        pytest.param({"u1"}, "org-c", ["u1"], "The team's organization changed", id="org-admin-team-already-moved"),
+    ],
+)
+async def test_strict_team_update_that_names_an_organization_brings_the_roster_or_changes_nothing(
+    monkeypatch: pytest.MonkeyPatch,
+    checked_users: set[str] | None,
+    stored_organization: str,
+    roster: list[str],
+    refusal: str | None,
+) -> None:
+    from litellm.proxy import proxy_server
+    from litellm.proxy.management_endpoints.team_endpoints import _StrictOrganizationUpdate, _write_team_update
+
+    async def query_raw(sql: str, *_args: object) -> list[dict[str, object]]:
+        if "organization_id" in sql:
+            return [{"organization_id": stored_organization}]
+        members: Final = [{"user_id": user_id, "role": "user"} for user_id in ("default_user_id", *roster)]
+        return [{"members_with_roles": [*members, {"user_id": None, "user_email": "new@example.com", "role": "user"}]}]
+
+    monkeypatch.setitem(proxy_server.general_settings, "strict_organization_membership", True)
+    tx: Final = MagicMock()
+    tx.query_raw = AsyncMock(side_effect=query_raw)
+    tx.execute_raw = AsyncMock(return_value=0)
+    tx.litellm_teamtable.update = AsyncMock()
+    prisma_client: Final = MagicMock()
+    prisma_client.tx.return_value.__aenter__ = AsyncMock(return_value=tx)
+    prisma_client.tx.return_value.__aexit__ = AsyncMock(return_value=None)
+    update: Final = _StrictOrganizationUpdate(
+        checked_organization_id="org-a",
+        adds_missing_members=checked_users is None,
+        checked_user_ids=None if checked_users is None else frozenset(checked_users),
+    )
+
+    with nullcontext() if refusal is None else pytest.raises(HTTPException, match=refusal) as error:
+        await _write_team_update(prisma_client, "team-1", {"organization_id": "org-b"}, None, None, strict_update=update)
+
+    assert error is None or error.value.status_code == 409
+    assert tx.query_raw.await_args_list[0].args == (TEAM_ADVISORY_LOCK_SQL, "team-1")
+    assert tx.litellm_teamtable.update.await_count == (1 if refusal is None else 0)
+    joined: Final = [call.args[1:] for call in tx.execute_raw.await_args_list]
+    assert joined == ([("team-1", roster, "internal_user")] if refusal is None and checked_users is None else [])
+    locked_users: Final = [
+        call.args[1] for call in tx.query_raw.await_args_list if call.args[0] == USER_ROWS_LOCK_ALLOWING_REFERENCES_SQL
+    ]
+    assert locked_users == [args[1] for args in joined]
+    assert prisma_client.tx.call_args.kwargs == {"timeout": timedelta(seconds=30)}
+
+
+@pytest.mark.asyncio
+async def test_strict_team_update_waits_for_the_team_before_it_holds_up_the_whole_organization() -> None:
+    from litellm.proxy.management_endpoints.team_endpoints import (
+        _ORG_TEAM_ALLOCATION_LOCK_SQL,
+        _OrgAllocation,
+        _StrictOrganizationUpdate,
+        _write_team_update,
+    )
+
+    async def query_raw(sql: str, *_args: object) -> list[dict[str, object]]:
+        if "members_with_roles" in sql:
+            return [{"members_with_roles": []}]
+        return [{"organization_id": "org-a"}] if "SELECT organization_id" in sql else []
+
+    tx: Final = MagicMock()
+    tx.query_raw = AsyncMock(side_effect=query_raw)
+    tx.litellm_teamtable.update = AsyncMock()
+    prisma_client: Final = MagicMock()
+    prisma_client.tx.return_value.__aenter__ = AsyncMock(return_value=tx)
+    prisma_client.tx.return_value.__aexit__ = AsyncMock(return_value=None)
+    org_table: Final = LiteLLM_OrganizationTable(
+        organization_id="org-b", budget_id="budget-1", models=[], created_by="admin", updated_by="admin"
+    )
+
+    await _write_team_update(
+        prisma_client,
+        "team-1",
+        {"organization_id": "org-b"},
+        None,
+        None,
+        _OrgAllocation(org_table=org_table, data=UpdateTeamRequest(team_id="team-1", organization_id="org-b")),
+        _StrictOrganizationUpdate("org-a", adds_missing_members=False, checked_user_ids=None),
+    )
+
+    locks: Final = [call.args for call in tx.query_raw.await_args_list if "pg_advisory_xact_lock" in call.args[0]]
+    assert locks == [(TEAM_ADVISORY_LOCK_SQL, "team-1"), (_ORG_TEAM_ALLOCATION_LOCK_SQL, "org-b")]
+
+
+@pytest.mark.parametrize(
+    ("strict", "role", "requested", "expected"),
+    [
+        pytest.param(True, LitellmUserRoles.PROXY_ADMIN, "org-b", ("org-a", True, None), id="proxy-admin-move"),
+        pytest.param(True, LitellmUserRoles.PROXY_ADMIN, "org-a", ("org-a", True, None), id="proxy-admin-re-save"),
+        pytest.param(
+            True, LitellmUserRoles.INTERNAL_USER, "org-b", ("org-a", False, frozenset({"u1"})), id="org-admin-move"
+        ),
+        pytest.param(True, LitellmUserRoles.INTERNAL_USER, "org-a", ("org-a", False, None), id="org-admin-re-save"),
+        pytest.param(True, LitellmUserRoles.PROXY_ADMIN, None, None, id="no-organization-named"),
+        pytest.param(False, LitellmUserRoles.PROXY_ADMIN, "org-b", None, id="strict-membership-off"),
+    ],
+)
+def test_only_a_strict_update_that_names_an_organization_settles_its_members(
+    monkeypatch: pytest.MonkeyPatch,
+    strict: bool,
+    role: LitellmUserRoles,
+    requested: str | None,
+    expected: tuple[str, bool, frozenset[str] | None] | None,
+) -> None:
+    from litellm.proxy import proxy_server
+    from litellm.proxy.management_endpoints.team_endpoints import (
+        _strict_organization_update,
+        _StrictOrganizationUpdate,
+    )
+
+    monkeypatch.setitem(proxy_server.general_settings, "strict_organization_membership", strict)
+    team: Final = LiteLLM_TeamTable(
+        team_id="team-1",
+        organization_id="org-a",
+        members_with_roles=[Member(user_id="u1", role="user"), Member(user_email="new@example.com", role="user")],
+    )
+
+    assert _strict_organization_update(
+        UpdateTeamRequest(team_id="team-1", organization_id=requested), team, UserAPIKeyAuth(user_role=role)
+    ) == (None if expected is None else _StrictOrganizationUpdate(*expected))
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("strict", "found"), [(True, "writer"), (False, "replica")])
+async def test_strict_team_update_reads_the_team_from_the_writer(
+    monkeypatch: pytest.MonkeyPatch, strict: bool, found: str
+) -> None:
+    from litellm.proxy import proxy_server
+    from litellm.proxy.management_endpoints.team_endpoints import update_team
+
+    reads: Final[list[str]] = []
+
+    def _database(name: str) -> SimpleNamespace:
+        async def find_unique(**_kwargs: object) -> None:
+            reads.append(name)
+
+        return SimpleNamespace(litellm_teamtable=SimpleNamespace(find_unique=find_unique))
+
+    monkeypatch.setitem(proxy_server.general_settings, "strict_organization_membership", strict)
+    monkeypatch.setattr(
+        proxy_server, "prisma_client", SimpleNamespace(db=_database("replica"), writer_db=_database("writer"))
+    )
+
+    with pytest.raises(ProxyException) as error:
+        await update_team(
+            data=UpdateTeamRequest(team_id="team-1", organization_id="org-b"),
+            http_request=MagicMock(),
+            user_api_key_dict=UserAPIKeyAuth(user_id="admin", user_role=LitellmUserRoles.PROXY_ADMIN),
+            litellm_changed_by=None,
+        )
+
+    assert (error.value.code, reads) == ("404", [found])
+
+
+@pytest.mark.asyncio
 async def test_add_team_members_skips_budget_and_membership_writes_for_members_already_on_the_roster():
     """
     Regression pin for orphaned budgets on a mixed /team/member_add list.
@@ -3721,6 +3933,179 @@ async def test_backfill_team_member_budget_entries_empty_members():
 
     mock_prisma.db.litellm_teammembership.find_many.assert_not_awaited()
     mock_prisma.db.litellm_teammembership.create_many.assert_not_awaited()
+
+
+def _lookup_in(user_ids_by_email: Mapping[str, str]) -> Callable[[str], Awaitable[str | None]]:
+    async def user_id_for_email(email: str) -> str | None:
+        return user_ids_by_email.get(email)
+
+    return user_id_for_email
+
+
+async def _lookup_that_must_not_run(email: str) -> str | None:
+    pytest.fail(f"the row builder looked up {email!r}")
+
+
+async def _lookup_finding_several_users(_email: str) -> str | None:
+    raise HTTPException(status_code=400, detail={"error": "Multiple users with this email found in db."})
+
+
+async def _lookup_that_fails(_email: str) -> str | None:
+    raise ConnectionError("the database is unreachable")
+
+
+async def _lookup_that_is_cancelled(_email: str) -> str | None:
+    raise asyncio.CancelledError
+
+
+async def _bulk_member_add_rows(
+    members: list[Member],
+    updated_users: list[LiteLLM_UserTable],
+    strict_organization_membership: bool,
+    user_id_for_email: Callable[[str], Awaitable[str | None]],
+) -> list[TeamMemberAddResult]:
+    response: Final = TeamAddMemberResponse(team_id="team-1", updated_users=updated_users, updated_team_memberships=[])
+    return _create_results_from_response(
+        members,
+        response,
+        await _updated_users_named_by(
+            members, response.updated_users, strict_organization_membership, user_id_for_email
+        ),
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("strict_organization_membership", [True, False])
+@pytest.mark.parametrize("sent_email", [" User1@example.com ", " user1@example.com ", " USER1@example.com "])
+async def test_bulk_member_add_row_reports_the_user_added_by_a_spaced_email_only_under_strict_organization_membership(
+    strict_organization_membership: bool, sent_email: str
+) -> None:
+    added_user: Final = LiteLLM_UserTable(user_id="user-1", user_email="User1@example.com")
+    rows: Final = await _bulk_member_add_rows(
+        [Member(role="user", user_email=sent_email)],
+        [LiteLLM_UserTable(user_id="user-3"), added_user],
+        strict_organization_membership,
+        _lookup_in({sent_email.strip(): "user-1"}) if strict_organization_membership else _lookup_that_must_not_run,
+    )
+    assert [row.updated_user for row in rows] == [added_user.model_dump() if strict_organization_membership else None]
+
+
+@pytest.mark.asyncio
+async def test_bulk_member_add_row_for_a_spaced_email_prefers_the_user_stored_in_the_letter_case_sent() -> None:
+    user_without_email: Final = LiteLLM_UserTable(user_id="user-3")
+    other_case_user: Final = LiteLLM_UserTable(user_id="user-2", user_email="USER1@example.com")
+    same_case_user: Final = LiteLLM_UserTable(user_id="user-1", user_email="user1@example.com")
+    rows: Final = await _bulk_member_add_rows(
+        [Member(role="user", user_email=" user1@example.com ")],
+        [user_without_email, other_case_user, same_case_user],
+        True,
+        _lookup_that_must_not_run,
+    )
+    assert [row.updated_user for row in rows] == [same_case_user.model_dump()]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("other_members", "written_user_ids"),
+    [
+        ([{"user_email": " USER1@example.com "}], ["user-2"]),
+        ([{"user_id": "user-2"}], ["user-2"]),
+        ([{"user_id": "user-3"}, {"user_id": "user-2", "user_email": "USER1@example.com"}], ["user-3", "user-2"]),
+    ],
+    ids=["named_by_its_spaced_email", "named_by_its_user_id", "named_by_its_user_id_beside_a_user_with_the_same_email"],
+)
+async def test_bulk_member_add_row_for_a_skipped_spaced_email_names_no_user_that_another_member_names(
+    other_members: list[dict[str, str]], written_user_ids: list[str]
+) -> None:
+    rows: Final = await _bulk_member_add_rows(
+        [Member(role="user", user_email=" user1@example.com ")]
+        + [Member(role="user", **other_member) for other_member in other_members],
+        [LiteLLM_UserTable(user_id=user_id, user_email="USER1@example.com") for user_id in written_user_ids],
+        True,
+        _lookup_in({"user1@example.com": "user-1"}),
+    )
+    assert rows[0].updated_user is None
+
+
+@pytest.mark.asyncio
+async def test_bulk_member_add_row_for_a_user_id_sent_with_a_spaced_email_names_no_user_by_that_email() -> None:
+    rows: Final = await _bulk_member_add_rows(
+        [Member(role="user", user_id="user-9", user_email=" user1@example.com ")],
+        [LiteLLM_UserTable(user_id="user-1", user_email="user1@example.com")],
+        True,
+        _lookup_in({"user1@example.com": "user-1"}),
+    )
+    assert [row.updated_user for row in rows] == [None]
+
+
+@pytest.mark.asyncio
+async def test_bulk_member_add_row_for_a_spaced_email_no_written_user_has_is_empty_without_a_lookup() -> None:
+    rows: Final = await _bulk_member_add_rows(
+        [Member(role="user", user_email=" user2@example.com ")],
+        [LiteLLM_UserTable(user_id="user-1", user_email="user1@example.com"), LiteLLM_UserTable(user_id="user-3")],
+        True,
+        _lookup_that_must_not_run,
+    )
+    assert [row.updated_user for row in rows] == [None]
+
+
+@pytest.mark.asyncio
+async def test_bulk_member_add_row_names_a_user_listed_by_id_and_by_a_spaced_email_in_another_letter_case_twice() -> (
+    None
+):
+    added_user: Final = LiteLLM_UserTable(user_id="user-1", user_email="user1@example.com")
+    rows: Final = await _bulk_member_add_rows(
+        [Member(role="user", user_id="user-1"), Member(role="user", user_email=" USER1@example.com ")],
+        [added_user],
+        True,
+        _lookup_in({"USER1@example.com": "user-1"}),
+    )
+    assert [row.updated_user for row in rows] == [added_user.model_dump(), added_user.model_dump()]
+
+
+@pytest.mark.asyncio
+async def test_bulk_member_add_row_for_a_spaced_email_names_the_written_user_the_lookup_matches_among_several() -> None:
+    written_users: Final = [
+        LiteLLM_UserTable(user_id="user-1", user_email="USER1@example.com"),
+        LiteLLM_UserTable(user_id="user-2", user_email="User1@example.com"),
+        LiteLLM_UserTable(user_id="user-3", user_email="uSER1@example.com"),
+    ]
+    rows: Final = await _bulk_member_add_rows(
+        [Member(role="user", user_email=" user1@example.com ")],
+        written_users,
+        True,
+        _lookup_in({"user1@example.com": "user-2"}),
+    )
+    assert [row.updated_user for row in rows] == [written_users[1].model_dump()]
+
+
+@pytest.mark.asyncio
+async def test_bulk_member_add_row_lookup_that_is_cancelled_stays_cancelled() -> None:
+    with pytest.raises(asyncio.CancelledError):
+        await _bulk_member_add_rows(
+            [Member(role="user", user_email=" USER1@example.com ")],
+            [LiteLLM_UserTable(user_id="user-1", user_email="user1@example.com")],
+            True,
+            _lookup_that_is_cancelled,
+        )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "user_id_for_email",
+    [_lookup_in({}), _lookup_in({"\u00c4MY@example.com": "user-2"}), _lookup_finding_several_users, _lookup_that_fails],
+    ids=["matching_no_user", "matching_a_user_that_was_not_written", "finding_several_users", "failing"],
+)
+async def test_bulk_member_add_row_for_a_spaced_email_names_no_user_the_lookup_does_not_match(
+    user_id_for_email: Callable[[str], Awaitable[str | None]],
+) -> None:
+    rows: Final = await _bulk_member_add_rows(
+        [Member(role="user", user_email=" \u00c4MY@example.com ")],
+        [LiteLLM_UserTable(user_id="user-1", user_email="\u00e4my@example.com")],
+        True,
+        user_id_for_email,
+    )
+    assert [row.updated_user for row in rows] == [None]
 
 
 @pytest.mark.asyncio
