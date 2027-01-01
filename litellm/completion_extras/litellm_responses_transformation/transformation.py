@@ -412,6 +412,15 @@ def _is_system(message: Mapping[str, object]) -> bool:
     return message.get("role") == "system"
 
 
+def _system_items_as_developer(items: Sequence[object]) -> list[object]:
+    return [
+        {**mapping, "role": "developer"}
+        if (mapping := as_str_mapping(item)) is not None and _is_system(mapping)
+        else item
+        for item in items
+    ]
+
+
 def _text_only(content: object) -> str | None:
     blocks: Final = as_object_list(content)
     if blocks is None:
@@ -2006,7 +2015,7 @@ class LiteLLMResponsesTransformationHandler(CompletionTransformationBridge):
             if _drops_audio_input(model, litellm_params)
             else converted_input_items
         )
-        input_items: Final = (
+        bridged_input_items: Final = (
             [
                 {
                     "type": "message",
@@ -2017,6 +2026,9 @@ class LiteLLMResponsesTransformationHandler(CompletionTransformationBridge):
             ]
             if system_goes_in_input
             else target_input_items
+        )
+        input_items: Final = (
+            _system_items_as_developer(bridged_input_items) if supports_system_input else bridged_input_items
         )
         instructions: Final = None if system_goes_in_input else converted_instructions
 
@@ -2085,13 +2097,24 @@ class LiteLLMResponsesTransformationHandler(CompletionTransformationBridge):
         if headers:
             request_data["extra_headers"] = headers
 
-        return dict(
-            with_long_instructions_in_input(
-                without_persistent_reasoning_items(request_data)
-                if ignores_persistent_reasoning(model, provider)
-                else with_persistent_reasoning_requirements(request_data)
-            )
+        bridged_request: Final = with_long_instructions_in_input(
+            without_persistent_reasoning_items(request_data)
+            if ignores_persistent_reasoning(model, provider)
+            else with_persistent_reasoning_requirements(request_data)
         )
+        if not supports_system_input:
+            return dict(bridged_request)
+        extra_body: Final = as_str_mapping(bridged_request.get("extra_body"))
+        extra_input: Final = as_object_list(extra_body.get("input")) if extra_body is not None else None
+        return {
+            **bridged_request,
+            "input": _system_items_as_developer(as_object_list(bridged_request.get("input")) or []),
+            **(
+                {"extra_body": {**extra_body, "input": _system_items_as_developer(extra_input)}}
+                if extra_body is not None and extra_input is not None
+                else {}
+            ),
+        }
 
     @staticmethod
     def _convert_response_output_to_choices(
