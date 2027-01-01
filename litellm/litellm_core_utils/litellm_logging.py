@@ -216,7 +216,7 @@ from litellm.litellm_core_utils.logging_utils import (
     truncate_base64_in_messages_async,
 )
 from litellm.litellm_core_utils.model_param_helper import ModelParamHelper
-from litellm.litellm_core_utils.per_call_pricing import without_request_price_mark
+from litellm.litellm_core_utils.per_call_pricing import registered_deployment_id, without_request_price_mark
 from litellm.litellm_core_utils.provider_error_fields import relayed_provider_specific_fields
 from litellm.litellm_core_utils.ptu_pricing import is_spilled_over_ptu_request
 from litellm.litellm_core_utils.redact_messages import (
@@ -1483,13 +1483,14 @@ def router_model_id(litellm_params: object) -> str | None:
 
 def priced_router_model_id(litellm_params: object) -> str | None:
     info: Final = next((info for info in _router_model_infos(litellm_params) if info.get("id") is not None), None)
-    if info is None:
+    return registered_deployment_id(info) if info is not None else None
+
+
+def _registered_router_model_id(model_id: str | None, litellm_params: object) -> str | None:
+    if model_id is None:
         return None
-    model_id: Final = str(info["id"])
-    original_model_id: Final = info.get("original_model_id")
-    if model_id in litellm.model_cost or not isinstance(original_model_id, str):
-        return model_id
-    return original_model_id if original_model_id in litellm.model_cost else model_id
+    stamped: Final = (info for info in _router_model_infos(litellm_params) if info.get("id") == model_id)
+    return next((registered_deployment_id(info) for info in stamped), model_id)
 
 
 def router_pricing_provider(litellm_params: object) -> str | None:
@@ -3632,8 +3633,8 @@ class Logging(LiteLLMLoggingBaseClass):
                     router_model_id=router_model_id or hidden_params.get("model_id"),
                 )
                 return self._recorded_response_cost(hidden_params["response_cost"])
-            elif router_model_id is None and "model_id" in hidden_params:  # use model_id if not already set
-                router_model_id = hidden_params["model_id"]
+            elif router_model_id is None and isinstance(hidden_model_id := hidden_params.get("model_id"), str):
+                router_model_id = hidden_model_id
 
         if isinstance(priced_result, LiteLLMBatch) and not self._batch_is_priced_by_this_call(priced_result):
             return 0.0
@@ -3677,7 +3678,9 @@ class Logging(LiteLLMLoggingBaseClass):
                 "requested_model_info_override": self.custom_model_info if custom_pricing else None,
                 "prompt": prompt,
                 "standard_built_in_tools_params": self.standard_built_in_tools_params,
-                "router_model_id": router_model_id,
+                "router_model_id": _registered_router_model_id(
+                    router_model_id, self._litellm_params_view if hasattr(self, "litellm_params") else None
+                ),
                 "pricing_provider": self.get_router_pricing_provider(),
                 "litellm_logging_obj": self,
                 "data_residency": (

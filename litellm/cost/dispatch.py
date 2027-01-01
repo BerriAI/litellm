@@ -30,7 +30,7 @@ from litellm.cost.shared.constants import TRANSCRIPTION_CALL_TYPES as _TRANSCRIP
 from litellm.cost.shared.custom_pricing import (
     cost_per_token_custom_pricing_helper as _cost_per_token_custom_pricing_helper,
 )
-from litellm.cost.shared.decisions_pricing import is_decisions_call_type
+from litellm.cost.shared.decisions_pricing import decisions_request_price, is_decisions_call_type
 from litellm.cost.shared.duration import (
     has_token_or_tiered_pricing as _has_token_or_tiered_pricing,
 )
@@ -355,6 +355,9 @@ def _override_row_cost(
     character_price: Final = row.get("input_cost_per_character")
     if call_type in _SPEECH_CALL_TYPES and character_price is not None:
         return (prompt_characters or 0) * character_price, 0.0
+    request_price: Final = decisions_request_price(row, {}) if is_decisions_call_type(call_type) else None
+    if request_price is not None:
+        return request_price, 0.0
     transcription_priced: Final = (
         deployment_row_transcription_cost(
             deployment_row,

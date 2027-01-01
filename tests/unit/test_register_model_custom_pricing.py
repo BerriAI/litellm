@@ -2819,7 +2819,7 @@ def test_router_bills_the_provider_total_when_the_deployment_itself_stores_the_r
                     "input_cost_per_token": 0.001,
                     "output_cost_per_token": 0.002,
                 },
-                "model_info": {"_request_set_prices": True},
+                "model_info": {"_request_set_prices": ("input_cost_per_token", "output_cost_per_token")},
             }
         ]
     )
@@ -2837,9 +2837,9 @@ def test_router_bills_the_provider_total_when_the_deployment_itself_stores_the_r
 @pytest.mark.parametrize(
     ("model_info", "metadata"),
     [
-        ({"_request_set_prices": True}, None),
-        ({"id": "abc123", "_request_set_prices": True}, None),
-        ({"_request_set_prices": True}, {"tags": ["team-a"]}),
+        ({"_request_set_prices": ("input_cost_per_token", "output_cost_per_token")}, None),
+        ({"id": "abc123", "_request_set_prices": ("input_cost_per_token", "output_cost_per_token")}, None),
+        ({"_request_set_prices": ("input_cost_per_token", "output_cost_per_token")}, {"tags": ["team-a"]}),
     ],
 )
 def test_call_no_router_served_bills_the_provider_total_whatever_model_info_it_passes(

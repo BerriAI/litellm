@@ -2489,7 +2489,7 @@ async def test_responses_call_no_router_served_bills_the_providers_total_when_it
         model="openrouter/meta-llama/llama-3.1-8b-instruct",
         input="hi",
         api_key="fake-api-key",
-        model_info={"id": "abc123", "_request_set_prices": True},
+        model_info={"id": "abc123", "_request_set_prices": ("input_cost_per_token", "output_cost_per_token")},
     )
 
     assert math.isclose(_response_cost(response), provider_total)

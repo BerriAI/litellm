@@ -712,6 +712,30 @@ async def test_ahealth_check_probes_decisions_models_through_the_decisions_api(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "own_price", ({"input_cost_per_token": -0.000001}, {"input_cost_per_query": -0.001}), ids=("token", "query")
+)
+async def test_ahealth_check_keeps_a_decisions_deployment_with_its_own_negative_price_healthy(
+    own_price: dict[str, float], monkeypatch: pytest.MonkeyPatch, respx_mock: respx.MockRouter
+) -> None:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    litellm.in_memory_llm_clients_cache.flush_cache()
+    upstream: Final = respx_mock.post("https://api.perplexity.ai/v1/decisions").respond(
+        json={
+            "model": "perplexity/pplx-decider-v1-27b",
+            "answers": {"reachable": {"type": "noul", "noul": 1.0}},
+            "usage": {"input_tokens": 12, "output_tokens": 1},
+        }
+    )
+
+    result: Final = await ahealth_check(
+        {"model": "perplexity/pplx-decider-v1-27b", "api_key": "sk-test", **own_price}, mode=None
+    )
+
+    assert "error" not in result, result
+    assert upstream.called
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("mode", ("decisions", "evaluation"), ids=("decisions", "legacy-evaluation"))
 async def test_ahealth_check_decisions_uses_configured_probe_state_and_questions(
     mode: str,

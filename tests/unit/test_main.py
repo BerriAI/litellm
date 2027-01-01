@@ -17131,6 +17131,239 @@ async def _openai_completion(use_async: bool, **request_params: object) -> litel
     return await litellm.acompletion(**request) if use_async else litellm.completion(**request)
 
 
+def _cached_luna_chat_answer() -> httpx.Response:
+    return httpx.Response(
+        200,
+        json={
+            "id": "chatcmpl-1",
+            "object": "chat.completion",
+            "created": 1,
+            "model": "gpt-6-luna",
+            "choices": [{"index": 0, "message": {"role": "assistant", "content": "ok"}, "finish_reason": "stop"}],
+            "usage": {
+                "prompt_tokens": 2709,
+                "completion_tokens": 3,
+                "total_tokens": 2712,
+                "prompt_tokens_details": {"cached_tokens": 2554},
+            },
+        },
+    )
+
+
+def test_a_litellm_proxy_chat_call_bills_cached_tokens_like_the_same_direct_call_with_per_call_prices(
+    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.delitem(litellm.model_cost, "litellm_proxy/openai/gpt-6-luna", raising=False)
+    respx_mock.post("https://proxy.example/v1/chat/completions").mock(return_value=_cached_luna_chat_answer())
+    respx_mock.post("https://openai.example/v1/chat/completions").mock(return_value=_cached_luna_chat_answer())
+    prices: Final = {"input_cost_per_token": 0.0001, "output_cost_per_token": 0.0004}
+    messages: Final = [{"role": "user", "content": "hi"}]
+
+    proxied: Final = litellm.completion(
+        model="litellm_proxy/openai/gpt-6-luna",
+        messages=messages,
+        api_base="https://proxy.example/v1",
+        api_key="proxy-key",
+        **prices,
+    )
+    direct: Final = litellm.completion(
+        model="openai/gpt-6-luna",
+        messages=messages,
+        api_base="https://openai.example/v1",
+        api_key="caller-key",
+        **prices,
+    )
+
+    assert direct._hidden_params["response_cost"] < 2709 * 0.0001
+    assert proxied._hidden_params["response_cost"] == pytest.approx(direct._hidden_params["response_cost"])
+
+
+_LONG_PROMPT_TOKENS: Final = 250_000
+
+
+def _long_prompt_answer() -> litellm.ModelResponse:
+    return litellm.ModelResponse(
+        model="acme-long-context",
+        usage=Usage(prompt_tokens=_LONG_PROMPT_TOKENS, completion_tokens=10, total_tokens=_LONG_PROMPT_TOKENS + 10),
+    )
+
+
+@pytest.mark.parametrize("through_router", [False, True], ids=["direct", "router"])
+def test_a_flat_per_call_price_bills_a_long_prompt_at_that_price(
+    monkeypatch: pytest.MonkeyPatch, through_router: bool
+) -> None:
+    monkeypatch.setitem(
+        litellm.model_cost,
+        "acme-long-context",
+        {
+            "litellm_provider": "openai",
+            "mode": "chat",
+            "input_cost_per_token": 1e-06,
+            "output_cost_per_token": 2e-06,
+            "input_cost_per_token_above_200k_tokens": 3e-06,
+            "output_cost_per_token_above_200k_tokens": 4e-06,
+        },
+    )
+    prices: Final = {"input_cost_per_token": 0.001, "output_cost_per_token": 0.002}
+    messages: Final = [{"role": "user", "content": "hi"}]
+
+    response: Final = (
+        litellm.Router(
+            model_list=[
+                {
+                    "model_name": "long",
+                    "litellm_params": {
+                        "model": "openai/acme-long-context",
+                        "api_key": "fake-key",
+                        "input_cost_per_token": 0.0005,
+                        "output_cost_per_token": 0.0006,
+                    },
+                }
+            ]
+        ).completion(model="long", messages=messages, mock_response=_long_prompt_answer(), **prices)
+        if through_router
+        else litellm.completion(
+            model="openai/acme-long-context",
+            messages=messages,
+            api_key="fake-key",
+            mock_response=_long_prompt_answer(),
+            **prices,
+        )
+    )
+
+    assert response._hidden_params["response_cost"] == pytest.approx(_LONG_PROMPT_TOKENS * 0.001 + 10 * 0.002)
+
+
+def test_a_router_litellm_proxy_chat_whose_malformed_price_drop_params_dropped_bills_the_proxy_cost(
+    respx_mock: respx.MockRouter,
+) -> None:
+    respx_mock.post("https://proxy.example/v1/chat/completions").mock(
+        return_value=httpx.Response(
+            200, json=_cached_luna_chat_answer().json(), headers={"x-litellm-response-cost": "0.00058"}
+        )
+    )
+    router: Final = litellm.Router(
+        model_list=[
+            {
+                "model_name": "chained",
+                "litellm_params": {
+                    "model": "litellm_proxy/openai/gpt-6-luna",
+                    "api_base": "https://proxy.example/v1",
+                    "api_key": "proxy-key",
+                },
+            }
+        ]
+    )
+
+    response: Final = router.completion(
+        model="chained", messages=[{"role": "user", "content": "hi"}], input_cost_per_token="abc", drop_params=True
+    )
+
+    assert response._hidden_params["response_cost"] == pytest.approx(0.00058)
+
+
+@pytest.mark.parametrize(
+    ("model", "api_base", "deployment_prices"),
+    [
+        (
+            "litellm_proxy/openai/gpt-6-luna",
+            "https://proxy.example/v1",
+            {"input_cost_per_token": 0, "output_cost_per_token": 0},
+        ),
+        ("litellm_proxy/openai/gpt-6-luna", "https://proxy.example/v1", {"output_cost_per_token": 0.002}),
+        (
+            "openai/gpt-6-luna",
+            "https://openai.example/v1",
+            {"input_cost_per_token": 0.001, "output_cost_per_token": 0.002},
+        ),
+    ],
+    ids=["zero-priced-proxy", "output-priced-proxy", "priced-direct"],
+)
+def test_a_router_chat_call_bills_the_same_when_the_caller_sends_its_own_key(
+    respx_mock: respx.MockRouter, model: str, api_base: str, deployment_prices: Mapping[str, float]
+) -> None:
+    respx_mock.post("https://proxy.example/v1/chat/completions").mock(
+        return_value=httpx.Response(
+            200, json=_cached_luna_chat_answer().json(), headers={"x-litellm-response-cost": "0.00058"}
+        )
+    )
+    respx_mock.post("https://openai.example/v1/chat/completions").mock(return_value=_cached_luna_chat_answer())
+    router: Final = litellm.Router(
+        model_list=[
+            {
+                "model_name": "priced",
+                "litellm_params": {
+                    "model": model,
+                    "api_base": api_base,
+                    "api_key": "configured-key",
+                    **deployment_prices,
+                },
+            }
+        ]
+    )
+
+    configured_key: Final = router.completion(model="priced", messages=[{"role": "user", "content": "hi"}])
+    callers_key: Final = router.completion(
+        model="priced", messages=[{"role": "user", "content": "hi"}], api_key="callers-own-key"
+    )
+
+    assert configured_key._hidden_params["response_cost"] > 0
+    assert callers_key._hidden_params["response_cost"] == pytest.approx(configured_key._hidden_params["response_cost"])
+
+
+def test_a_priced_chat_call_whose_metadata_has_a_key_that_is_not_text_is_answered(respx_mock: respx.MockRouter) -> None:
+    respx_mock.post("https://openai.example/v1/chat/completions").mock(return_value=_cached_luna_chat_answer())
+
+    response: Final = litellm.completion(
+        model="openai/gpt-6-luna",
+        messages=[{"role": "user", "content": "hi"}],
+        api_base="https://openai.example/v1",
+        api_key="caller-key",
+        metadata={1: "x"},
+        input_cost_per_token=0.0001,
+    )
+
+    assert response.choices[0].message.content == "ok"
+
+
+def test_a_deployment_input_price_bills_a_long_chat_prompt_when_the_request_prices_only_output(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setitem(
+        litellm.model_cost,
+        "acme-long-context",
+        {
+            "litellm_provider": "openai",
+            "mode": "chat",
+            "input_cost_per_token": 1e-06,
+            "output_cost_per_token": 2e-06,
+            "input_cost_per_token_above_200k_tokens": 3e-06,
+            "output_cost_per_token_above_200k_tokens": 4e-06,
+        },
+    )
+    router: Final = litellm.Router(
+        model_list=[
+            {
+                "model_name": "long",
+                "litellm_params": {
+                    "model": "openai/acme-long-context",
+                    "api_key": "fake-key",
+                    "input_cost_per_token": 0.0005,
+                },
+            }
+        ]
+    )
+
+    response: Final = router.completion(
+        model="long",
+        messages=[{"role": "user", "content": "hi"}],
+        mock_response=_long_prompt_answer(),
+        output_cost_per_token=0.002,
+    )
+
+    assert response._hidden_params["response_cost"] == pytest.approx(_LONG_PROMPT_TOKENS * 0.0005 + 10 * 0.002)
+
+
 class _PreCallParamsRecorder(CustomLogger):
     def __init__(self) -> None:
         super().__init__()

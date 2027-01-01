@@ -28,15 +28,21 @@ def decisions_pricing_fields(row: Mapping[str, object]) -> Mapping[str, object]:
     }
 
 
+def takes_query_price(litellm_provider: object) -> bool:
+    """A ``litellm_proxy`` row is a model behind another LiteLLM that the cost map cannot resolve, so it may bill per
+    query too, and a query price set for it is the only price it has."""
+    return litellm_provider in QUERY_PRICED_DECISIONS_PROVIDERS or litellm_provider == "litellm_proxy"
+
+
 def decisions_request_price(model_info: Mapping[str, object], overrides: Mapping[str, object]) -> float | None:
-    if model_info.get("litellm_provider") not in QUERY_PRICED_DECISIONS_PROVIDERS:
+    if not takes_query_price(model_info.get("litellm_provider")):
         return None
     rates: Final = {**model_info, **overrides}
     request_price: Final = rates.get("input_cost_per_query")
     if not isinstance(request_price, (int, float)):
         return None
-    bills_tokens: Final = any(rates.get(field) for field in ("input_cost_per_token", "output_cost_per_token"))
-    return None if bills_tokens and "input_cost_per_query" not in overrides else float(request_price)
+    bills_input_tokens: Final = bool(rates.get("input_cost_per_token"))
+    return None if bills_input_tokens and "input_cost_per_query" not in overrides else float(request_price)
 
 
 def apply_decisions_pricing(row: Mapping[str, object]) -> Mapping[str, object]:

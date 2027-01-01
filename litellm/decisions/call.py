@@ -14,12 +14,20 @@ from pydantic_core import ErrorDetails, InitErrorDetails, to_jsonable_python
 from typing_extensions import assert_never
 
 import litellm
-from litellm.cost.shared.decisions_pricing import QUERY_PRICED_DECISIONS_PROVIDERS
+from litellm.cost.shared.decisions_pricing import QUERY_PRICED_DECISIONS_PROVIDERS, takes_query_price
 from litellm.cost.shared.model_resolution import cost_map_key_prices_anything
 from litellm.decisions.google_format import GOOGLE_REQUEST_KEY, GoogleDecisionsCarry, google_carry
 from litellm.litellm_core_utils.core_helpers import RESPONSE_COST_HEADER, normalize_drop_params
 from litellm.litellm_core_utils.get_provider_specific_headers import ProviderSpecificHeaderUtils
 from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLoggingObj
+from litellm.litellm_core_utils.per_call_pricing import (
+    is_billable_price,
+    per_call_model_info,
+    request_price_fields,
+    request_sends_rates,
+    request_set_prices,
+    without_request_prices,
+)
 from litellm.litellm_core_utils.prompt_templates.image_handling import (
     async_convert_url_to_base64,
     async_convert_urls_to_base64,
@@ -88,9 +96,10 @@ from litellm.types.decisions import (
     UnsupportedDecisionsRequest,
 )
 from litellm.types.llms.openai import ChatCompletionUserMessage
-from litellm.types.router import GenericLiteLLMParams
+from litellm.types.router import GenericLiteLLMParams, validate_litellm_params_strictly
 from litellm.types.utils import (
     LlmProviders,
+    ModelInfo,
     ProviderSpecificHeader,
     is_decisions_model_mode,
     normalize_legacy_decisions_mode,
@@ -1152,21 +1161,28 @@ def prepare_call(
             model=model,
             llm_provider=provider,
         )
+    priced_kwargs: Final = _with_valid_prices(kwargs, model, provider)
     logging_obj: Final = kwargs.get("litellm_logging_obj")
     served_location: Final = provider_config.served_location(canonical_model, kwargs)
     if isinstance(logging_obj, LiteLLMLoggingObj):
+        per_call_pricing: Final = per_call_model_info(canonical_model, provider, priced_kwargs, "decisions")
         logging_obj.update_from_kwargs(
-            kwargs=dict(kwargs),
+            kwargs=dict(priced_kwargs),
             model=canonical_model,
             litellm_params={
+                **dict.fromkeys(kwargs.keys() - priced_kwargs.keys()),
                 "litellm_call_id": kwargs.get("litellm_call_id"),
                 "api_base": provider_config.get_complete_url(resolved_api_base, canonical_model),
                 "input_cost_per_query": (
-                    kwargs.get("input_cost_per_query") if provider in QUERY_PRICED_DECISIONS_PROVIDERS else None
+                    priced_kwargs.get("input_cost_per_query") if _bills_per_query(provider, per_call_pricing) else None
                 ),
                 **({"vertex_location": served_location} if served_location is not None else {}),
             },
             custom_llm_provider=provider,
+        )
+        logging_obj.set_per_call_pricing(
+            per_call_pricing if request_sends_rates(priced_kwargs) else None,
+            request_set_prices(priced_kwargs),
         )
     return DecisionsCall(
         model=canonical_model,
@@ -1180,8 +1196,45 @@ def prepare_call(
         logging_obj=logging_obj if isinstance(logging_obj, LiteLLMLoggingObj) else None,
         headers=headers,
         timeout=timeout,
-        litellm_params=kwargs,
+        litellm_params=priced_kwargs,
         caller_questions=caller_ir_request.questions,
+    )
+
+
+def _with_valid_prices(kwargs: Mapping[str, object], model: str, provider: str) -> Mapping[str, object]:
+    invalid: Final = _price_problems(request_price_fields(kwargs))
+    if not invalid:
+        return kwargs
+    if _drops_params(kwargs):
+        return without_request_prices(kwargs, frozenset(invalid))
+    raise litellm.BadRequestError(
+        message="; ".join(f"{field}: {problem}" for field, problem in invalid.items()),
+        model=model,
+        llm_provider=provider,
+        body={"param": ", ".join(sorted(invalid))},
+    )
+
+
+def _price_problems(prices: Mapping[str, object]) -> Mapping[str, str]:
+    unbillable: Final = {
+        field: "Input should be a finite number of 0 or more"
+        for field, price in prices.items()
+        if not is_billable_price(price)
+    }
+    return {**unbillable, **_schema_problems(prices)}
+
+
+def _schema_problems(prices: Mapping[str, object]) -> Mapping[str, str]:
+    try:
+        validate_litellm_params_strictly(GenericLiteLLMParams, prices)
+    except ValidationError as error:
+        return {str(detail["loc"][0]): detail["msg"] for detail in error.errors() if detail["loc"]}
+    return {}
+
+
+def _bills_per_query(provider: str, per_call_pricing: ModelInfo | None) -> bool:
+    return provider in QUERY_PRICED_DECISIONS_PROVIDERS or (
+        per_call_pricing is not None and takes_query_price(per_call_pricing.get("litellm_provider"))
     )
 
 

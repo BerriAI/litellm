@@ -266,6 +266,116 @@ async def test_deployment_query_price_replaces_the_catalog_price(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("use_async", [True, False])
+async def test_a_per_call_query_price_replaces_the_catalog_price(
+    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch, use_async: bool
+) -> None:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    litellm.in_memory_llm_clients_cache.flush_cache()
+    respx_mock.post("https://api.parallel.ai/v1/decisions").respond(json=PAYLOAD)
+    price: Final = 25 * litellm.model_cost["parallel_ai/decision"]["input_cost_per_query"]
+    request: Final = {
+        "model": "parallel_ai/decision",
+        "input": "Example",
+        "questions": [{"type": "predicate", "name": "available", "instructions": "Available?"}],
+        "api_key": "test-key",
+        "input_cost_per_query": price,
+    }
+
+    response: Final = await litellm.adecisions(**request) if use_async else litellm.decisions(**request)
+
+    assert response._hidden_params["response_cost"] == pytest.approx(price)
+    await GLOBAL_LOGGING_WORKER.clear_queue()
+
+
+@pytest.mark.asyncio
+async def test_a_per_call_output_price_alone_keeps_the_query_price(
+    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    litellm.in_memory_llm_clients_cache.flush_cache()
+    respx_mock.post("https://api.parallel.ai/v1/decisions").respond(json=PAYLOAD)
+
+    response: Final = await litellm.adecisions(
+        model="parallel_ai/decision",
+        input="Example",
+        questions=[{"type": "predicate", "name": "available", "instructions": "Available?"}],
+        api_key="test-key",
+        output_cost_per_token=0.0004,
+    )
+
+    assert response._hidden_params["response_cost"] == pytest.approx(
+        litellm.model_cost["parallel_ai/decision"]["input_cost_per_query"]
+    )
+    await GLOBAL_LOGGING_WORKER.clear_queue()
+
+
+@pytest.mark.asyncio
+async def test_a_per_call_input_token_price_beside_a_query_price_bills_the_tokens(
+    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    litellm.in_memory_llm_clients_cache.flush_cache()
+    respx_mock.post("https://api.parallel.ai/v1/decisions").respond(json=PAYLOAD)
+
+    response: Final = await litellm.adecisions(
+        model="parallel_ai/decision",
+        input="Example",
+        questions=[{"type": "predicate", "name": "available", "instructions": "Available?"}],
+        api_key="test-key",
+        input_cost_per_query=0.025,
+        input_cost_per_token=0.00001,
+    )
+
+    assert response._hidden_params["response_cost"] == pytest.approx(4212 * 0.00001)
+    await GLOBAL_LOGGING_WORKER.clear_queue()
+
+
+_PROXIED_PAYLOAD: Final = {
+    "model": "decision",
+    "answers": [{"type": "predicate", "name": "available", "probability": 0.9}],
+    "usage": {"input_tokens": 4212, "output_tokens": 0, "total_tokens": 4212},
+}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("through_router", [False, True])
+async def test_a_per_call_query_price_beats_the_cost_a_litellm_proxy_reports(
+    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch, through_router: bool
+) -> None:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    litellm.in_memory_llm_clients_cache.flush_cache()
+    catalog_price: Final = litellm.model_cost["parallel_ai/decision"]["input_cost_per_query"]
+    respx_mock.post("https://proxy.example/v1/decisions").respond(
+        json=_PROXIED_PAYLOAD, headers={"x-litellm-response-cost": str(catalog_price)}
+    )
+    price: Final = 25 * catalog_price
+    connection: Final = {"api_base": "https://proxy.example/v1", "api_key": "proxy-key"}
+    request: Final = {
+        "input": "Example",
+        "questions": [{"type": "predicate", "name": "available", "instructions": "Available?"}],
+        "input_cost_per_query": price,
+    }
+    router: Final = litellm.Router(
+        model_list=[
+            {
+                "model_name": "proxied-webjev",
+                "litellm_params": {"model": "litellm_proxy/parallel_ai/decision", **connection},
+            }
+        ]
+    )
+
+    response: Final = (
+        await router.adecisions(model="proxied-webjev", **request)
+        if through_router
+        else await litellm.adecisions(model="litellm_proxy/parallel_ai/decision", **connection, **request)
+    )
+
+    assert response._hidden_params["response_cost"] == pytest.approx(price)
+    await GLOBAL_LOGGING_WORKER.clear_queue()
+
+
+@pytest.mark.asyncio
 async def test_query_price_on_another_provider_leaves_its_token_billing_alone(
     respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch
 ) -> None:

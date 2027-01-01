@@ -37,7 +37,11 @@ from litellm.types.router import Deployment, LiteLLM_Params, ModelInfo
 
 @pytest.mark.parametrize(
     ("model", "expected_free"),
-    [("parallel_ai/decision", False), ("fireworks_ai/accounts/fireworks/routers/rune", True)],
+    [
+        ("parallel_ai/decision", False),
+        ("litellm_proxy/a-model-the-cost-map-lacks", False),
+        ("fireworks_ai/accounts/fireworks/routers/rune", True),
+    ],
 )
 def test_query_price_keeps_budgets_only_where_it_is_billed(model: str, expected_free: bool) -> None:
     router = Router(
