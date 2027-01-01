@@ -25,7 +25,7 @@ def test_supertoken_param_mapping():
     provider = JSONProviderRegistry.get("supertoken")
     config = create_config_class(provider)()
     result = config.map_openai_params(
-        {"max_completion_tokens": 100, "temperature": 0.7}, {}, "st/GLM-5.3-Flash", False
+        {"max_completion_tokens": 100, "temperature": 0.7}, {}, "supertoken/glm-5.3-flash", False
     )
     assert result["max_tokens"] == 100
     assert "max_completion_tokens" not in result

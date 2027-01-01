@@ -163106,7 +163106,7 @@
         ],
         "source": "https://opencode.ai/inference/v1/models"
     },
-    "supertoken/st/GLM-5.3-Flash": {
+    "supertoken/supertoken/glm-5.3-flash": {
         "litellm_provider": "supertoken",
         "mode": "chat",
         "max_input_tokens": 1000000,
@@ -163115,7 +163115,7 @@
         "supports_function_calling": true,
         "supports_reasoning": true
     },
-    "supertoken/st/deepseek-v4.1-flash": {
+    "supertoken/supertoken/deepseek-v4.1-flash-1017": {
         "litellm_provider": "supertoken",
         "mode": "chat",
         "max_input_tokens": 1000000,
@@ -163124,25 +163124,16 @@
         "supports_function_calling": true,
         "supports_reasoning": true
     },
-    "supertoken/st/MiniMaxAI/MiniMax-M2.7": {
-        "litellm_provider": "supertoken",
-        "mode": "chat",
-        "max_input_tokens": 204800,
-        "max_output_tokens": 131072,
-        "source": "https://supertoken.id/models",
-        "supports_function_calling": true,
-        "supports_reasoning": true
-    },
-    "supertoken/st/qwen/qwen-3.8-27b": {
+    "supertoken/supertoken/deepseek-v4.1-flash-1214": {
         "litellm_provider": "supertoken",
         "mode": "chat",
         "max_input_tokens": 1000000,
-        "max_output_tokens": 131072,
+        "max_output_tokens": 384000,
         "source": "https://supertoken.id/models",
         "supports_function_calling": true,
         "supports_reasoning": true
     },
-    "supertoken/st/gpt-6-luna": {
+    "supertoken/supertoken/gpt-6-luna": {
         "litellm_provider": "supertoken",
         "mode": "chat",
         "max_input_tokens": 1050000,
