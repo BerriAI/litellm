@@ -32,7 +32,7 @@ export const scrollToReveal = ({ strip, tab, previous, next, startMargin, endMar
 
   const travelsToNext = forward ? next !== undefined : previous === undefined;
   if (toward === "travel") return travelsToNext ? showNext : keepPrevious;
-  return smallestMove([...(next ? [Math.max(0, showNext)] : []), ...(previous ? [Math.min(0, keepPrevious)] : [])]);
+  return smallestMove([...(next ? [showNext] : []), ...(previous ? [keepPrevious] : [])]);
 };
 
 const spanAt = (tabs: readonly HTMLElement[], index: number): Span | undefined =>

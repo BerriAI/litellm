@@ -45,16 +45,19 @@ export function PageTabsList({ className, ...props }: PageTabsListProps) {
 type PageTabsBarProps = PageTabsListProps & { actions?: ReactNode };
 
 export function PageTabsBar({ actions, className, ...props }: PageTabsBarProps) {
-  if (!actions) return <PageTabsList className={className} {...props} />;
   return (
     <div data-slot="page-tabs-bar" className="@container w-full min-w-0">
       <div className="flex flex-col gap-3 @3xl:flex-row @3xl:gap-0">
-        <div className="flex flex-wrap items-center gap-2 @3xl:h-9 @3xl:shrink-0 @3xl:flex-nowrap @3xl:border-b @3xl:border-border @3xl:pr-6">
-          {actions}
-        </div>
-        <div className="hidden h-9 shrink-0 items-center border-b border-border pr-6 @3xl:flex">
-          <ToolbarSeparator className="mx-0 h-6" />
-        </div>
+        {actions ? (
+          <>
+            <div className="flex flex-wrap items-center gap-2 @3xl:h-9 @3xl:shrink-0 @3xl:flex-nowrap @3xl:border-b @3xl:border-border @3xl:pr-6">
+              {actions}
+            </div>
+            <div className="hidden h-9 shrink-0 items-center border-b border-border pr-6 @3xl:flex">
+              <ToolbarSeparator className="mx-0 h-6" />
+            </div>
+          </>
+        ) : null}
         <PageTabsList className={cn("min-w-0 flex-1", className)} {...props} />
       </div>
     </div>

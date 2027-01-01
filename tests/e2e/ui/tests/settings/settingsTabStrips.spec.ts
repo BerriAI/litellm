@@ -77,6 +77,8 @@ const strips = [
   { page: Page.LoggingAndAlerts, title: "Logging & Alerts", oneTab: "Logging Callbacks" },
 ];
 
+const narrowWalkStrips = [...strips, { page: Page.Guardrails, title: "Guardrails", oneTab: "Guardrail Garden" }];
+
 test.describe("Settings tab strips", () => {
   test.use({ storageState: ADMIN_STORAGE_PATH, viewport: { width: 800, height: 900 } });
 
@@ -115,35 +117,6 @@ test.describe("Settings tab strips", () => {
       });
     }
 
-    test(`a mouse alone steps to every ${title} tab and back in a ${NARROWEST_STRIP_WIDTH_PX}px strip`, async ({
-      page,
-    }) => {
-      await navigateToPage(page, settingsPage);
-      const strip = page.getByRole("tablist").filter({ has: page.getByRole("tab", { name: oneTab, exact: true }) });
-      const tabs = strip.getByRole("tab");
-      await expect(tabs.first()).toBeVisible();
-      await strip.evaluate((list, width) => {
-        list.style.maxWidth = `${width}px`;
-      }, NARROWEST_STRIP_WIDTH_PX);
-
-      const tabCount = await tabs.count();
-      const openIndex = await tabs.evaluateAll((all) =>
-        all.findIndex((tab) => tab.getAttribute("aria-selected") === "true"),
-      );
-      const stepTo = async (index: number) => {
-        await expect
-          .poll(async () => (await visiblePartOfTab(strip, index)).width, {
-            message: `tab ${index} of ${title} should peek into the strip before the click`,
-          })
-          .toBeGreaterThanOrEqual(NEIGHBOR_VISIBLE_PX);
-        const target = await visiblePartOfTab(strip, index);
-        await page.mouse.click(target.x, target.y);
-        await expect(tabs.nth(index)).toHaveAttribute("aria-selected", "true");
-      };
-      for (let index = openIndex + 1; index < tabCount; index++) await stepTo(index);
-      for (let index = tabCount - 2; index >= 0; index--) await stepTo(index);
-    });
-
     test(`a double-click on a ${title} tab under the end fade opens that tab`, async ({ page }) => {
       await navigateToPage(page, settingsPage);
       const strip = page.getByRole("tablist").filter({ has: page.getByRole("tab", { name: oneTab, exact: true }) });
@@ -161,6 +134,37 @@ test.describe("Settings tab strips", () => {
         "aria-selected",
         "true",
       );
+    });
+  }
+
+  for (const { page: settingsPage, title, oneTab } of narrowWalkStrips) {
+    test(`a mouse alone steps to every ${title} tab and back in a ${NARROWEST_STRIP_WIDTH_PX}px strip`, async ({
+      page,
+    }) => {
+      await navigateToPage(page, settingsPage);
+      const strip = page.getByRole("tablist").filter({ has: page.getByRole("tab", { name: oneTab, exact: true }) });
+      const tabs = strip.getByRole("tab");
+      await expect(tabs.first()).toBeVisible();
+      await page.addStyleTag({
+        content: `[role="tablist"]:has([role="tab"]) { max-width: ${NARROWEST_STRIP_WIDTH_PX}px; }`,
+      });
+
+      const tabCount = await tabs.count();
+      const openIndex = await tabs.evaluateAll((all) =>
+        all.findIndex((tab) => tab.getAttribute("aria-selected") === "true"),
+      );
+      const stepTo = async (index: number) => {
+        await expect
+          .poll(async () => (await visiblePartOfTab(strip, index)).width, {
+            message: `tab ${index} of ${title} should peek into the strip before the click`,
+          })
+          .toBeGreaterThanOrEqual(NEIGHBOR_VISIBLE_PX);
+        const target = await visiblePartOfTab(strip, index);
+        await page.mouse.click(target.x, target.y);
+        await expect(tabs.nth(index)).toHaveAttribute("aria-selected", "true");
+      };
+      for (let index = openIndex + 1; index < tabCount; index++) await stepTo(index);
+      for (let index = tabCount - 2; index >= 0; index--) await stepTo(index);
     });
   }
 });

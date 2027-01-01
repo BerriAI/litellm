@@ -4,15 +4,17 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 
 import { PageTabs, PageTabsBar, PageTabsList, PageTabsTrigger } from "./Page";
 
+const budgetTabs = (actions: ReactNode) => (
+  <PageTabs defaultValue="budgets">
+    <PageTabsBar actions={actions} aria-label="Budget views">
+      <PageTabsTrigger value="budgets">Budgets</PageTabsTrigger>
+      <PageTabsTrigger value="examples">Examples</PageTabsTrigger>
+    </PageTabsBar>
+  </PageTabs>
+);
+
 function renderBar(actions: ReactNode) {
-  return renderWithProviders(
-    <PageTabs defaultValue="budgets">
-      <PageTabsBar actions={actions} aria-label="Budget views">
-        <PageTabsTrigger value="budgets">Budgets</PageTabsTrigger>
-        <PageTabsTrigger value="examples">Examples</PageTabsTrigger>
-      </PageTabsBar>
-    </PageTabs>,
-  );
+  return renderWithProviders(budgetTabs(actions));
 }
 
 describe("PageTabsBar", () => {
@@ -41,6 +43,17 @@ describe("PageTabsBar", () => {
     expect(screen.getByRole("tablist", { name: "Budget views" })).toBeInTheDocument();
     expect(screen.queryByRole("button")).not.toBeInTheDocument();
     expect(screen.queryByRole("separator")).not.toBeInTheDocument();
+  });
+
+  it("should keep the tab strip's scroll position when the call to action comes and goes", () => {
+    const { rerender } = renderBar(false);
+    screen.getByRole("tablist", { name: "Budget views" }).scrollLeft = 120;
+
+    rerender(budgetTabs(<button>Create Budget</button>));
+    expect(screen.getByRole("tablist", { name: "Budget views" }).scrollLeft).toBe(120);
+
+    rerender(budgetTabs(false));
+    expect(screen.getByRole("tablist", { name: "Budget views" }).scrollLeft).toBe(120);
   });
 });
 
