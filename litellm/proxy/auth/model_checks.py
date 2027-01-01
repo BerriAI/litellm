@@ -1501,19 +1501,22 @@ def _granted_names_of_listed_models(
 ) -> tuple[str, ...]:
     if not granted_names or litellm_params is None or not _routes_by_model_name(litellm_params):
         return ()
-    name_prefix: Final = name_pattern.removesuffix("*")
+    name_prefix, _, name_suffix = name_pattern.partition("*")
     provider_id_prefix: Final = f"{name_pattern.partition('/')[0]}/"
     routes_through: Final = _routes_through_alias(name_pattern, rival_patterns(name_pattern), routes_to_model)
 
+    def model_requested_by(name: str) -> str:
+        return name.removeprefix(name_prefix).removesuffix(name_suffix)
+
     def other_spelling(listed_name: str) -> str:
-        model: Final = listed_name.removeprefix(name_prefix)
+        model: Final = model_requested_by(listed_name)
         if model.startswith(provider_id_prefix):
-            return f"{name_prefix}{model.removeprefix(provider_id_prefix)}"
-        return f"{name_prefix}{provider_id_prefix}{model}"
+            return f"{name_prefix}{model.removeprefix(provider_id_prefix)}{name_suffix}"
+        return f"{name_prefix}{provider_id_prefix}{model}{name_suffix}"
 
     def reaches_the_model_of(listed_name: str, granted_name: str) -> bool:
-        listed_route: Final = _inferred_route(listed_name.removeprefix(name_prefix))
-        return listed_route == _inferred_route(granted_name.removeprefix(name_prefix)) and routes_through(granted_name)
+        listed_route: Final = _inferred_route(model_requested_by(listed_name))
+        return listed_route == _inferred_route(model_requested_by(granted_name)) and routes_through(granted_name)
 
     spellings: Final = ((listed_name, other_spelling(listed_name)) for listed_name in listed_names)
     return tuple(

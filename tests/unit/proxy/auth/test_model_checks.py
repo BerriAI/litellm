@@ -3408,10 +3408,11 @@ def test_bare_catch_all_under_a_team_scoped_ai21_name_lists_ids_the_cost_map_des
 
 
 @pytest.mark.usefixtures("fresh_available_models_cache")
+@pytest.mark.parametrize("name_suffix", ["", "-prod"], ids=["whole-model", "text-after-the-star"])
 @pytest.mark.parametrize("repeats_the_provider", [False, True], ids=["bare", "with-provider"])
 @pytest.mark.parametrize(("provider", "chat_provider"), [("cohere", "cohere_chat"), ("ai21", "ai21_chat")])
 def test_model_info_keeps_one_row_for_a_key_granted_either_working_spelling_of_a_listed_model(
-    provider: str, chat_provider: str, repeats_the_provider: bool
+    provider: str, chat_provider: str, repeats_the_provider: bool, name_suffix: str
 ) -> None:
     model: Final = next(
         model
@@ -3421,7 +3422,7 @@ def test_model_info_keeps_one_row_for_a_key_granted_either_working_spelling_of_a
     spelling: Final = f"{provider}/{model}" if repeats_the_provider else model
 
     rows: Final = _granted_model_info_models(
-        [_own_key_catch_all(f"{provider}/team-a/*")], f"{provider}/team-a/{spelling}"
+        [_own_key_catch_all(f"{provider}/team-a/*{name_suffix}")], f"{provider}/team-a/{spelling}{name_suffix}"
     )
 
     assert rows == [(spelling, _DEPLOYMENT_KEY)]
