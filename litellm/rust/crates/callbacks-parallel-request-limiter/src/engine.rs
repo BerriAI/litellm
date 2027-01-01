@@ -449,6 +449,7 @@ impl Engine {
             gauges,
         } = self.collect(descriptors, skip_tpm_check);
         let mut windowed = Response::ok(Vec::new());
+        let mut counted: Vec<State> = Vec::new();
         if !counters.is_empty() {
             let local =
                 Self::over_limit_list(&counters, &self.local_states(&counters), &metas, read_only);
@@ -485,6 +486,9 @@ impl Engine {
             if windowed.is_over() {
                 return Ok(windowed);
             }
+            if !read_only {
+                counted = states;
+            }
         }
         if gauges.is_empty() || skip_parallel_check {
             return Ok(windowed);
@@ -492,6 +496,9 @@ impl Engine {
         let slot_id = parallel_slot_id
             .map_or_else(|| uuid::Uuid::new_v4().simple().to_string(), str::to_owned);
         let gauge = self.check_gauges(&gauges, &slot_id, read_only, ctx).await?;
+        if gauge.is_over() {
+            self.uncount(&counters, &counted).await;
+        }
         let mut statuses = windowed.statuses;
         statuses.extend(gauge.statuses);
         Ok(Response {
@@ -724,6 +731,33 @@ impl Engine {
                 })
             })
             .collect()
+    }
+
+    async fn uncount(&self, counters: &[Counter], states: &[State]) {
+        let window = seconds(self.settings.window_size);
+        {
+            let _guard = self.store.memory_guard();
+            for (counter, state) in counters.iter().zip(states) {
+                let opened = self
+                    .local(Entry::Window(counter.scope.clone()))
+                    .as_ref()
+                    .and_then(scalar_text);
+                if state.window.is_none() || opened != state.window {
+                    continue;
+                }
+                let count = self
+                    .local(Entry::Counter(counter.clone()))
+                    .as_ref()
+                    .and_then(scalar_int)
+                    .unwrap_or(0);
+                self.set_local(
+                    Entry::Counter(counter.clone()),
+                    Local::Number(Number::Int((count - 1).max(0))),
+                    window,
+                );
+            }
+        }
+        self.refund(Self::batch_refunds(counters, states)).await;
     }
 
     async fn refund(&self, refunds: Vec<Refund>) {

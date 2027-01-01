@@ -189,6 +189,73 @@ async fn a_parallel_slot_is_held_until_post_call_success_releases_it() {
 }
 
 #[rstest]
+#[case::in_memory(false)]
+#[case::on_redis(true)]
+#[tokio::test]
+async fn a_call_a_full_team_refuses_leaves_the_key_rpm_unused(#[case] on_redis: bool) {
+    let server = if on_redis {
+        Some(RedisServer::start().await.unwrap())
+    } else {
+        None
+    };
+    let (limiter, _, _) = limiter_over(false, |_| {
+        RateLimits::new(
+            server.as_ref().map(|server| Remote {
+                client: client_of(server.url()),
+                default_ttl: Duration::from_secs(60),
+            }),
+            None,
+        )
+    });
+    let team = json!({"key": "team", "value": "t", "rate_limit": {"max_parallel_requests": 1}});
+    let holder = LimiterState::default();
+    assert_eq!(
+        limiter
+            .pre_call(
+                &holder,
+                facts(descriptors(json!([team.clone()])), None),
+                None
+            )
+            .await,
+        None
+    );
+    let key_with_rpm = descriptors(json!([
+        {"key": "api_key", "value": "k", "rate_limit": {"requests_per_unit": 2}},
+        team,
+    ]));
+    for _ in 0..3 {
+        let refused = limiter
+            .pre_call(
+                &LimiterState::default(),
+                facts(key_with_rpm.clone(), None),
+                None,
+            )
+            .await
+            .unwrap();
+        assert_eq!(refused.headers["rate_limit_type"], "max_parallel_requests");
+    }
+    limiter.post_call_success(&holder, Default::default()).await;
+
+    for _ in 0..2 {
+        let admitted = LimiterState::default();
+        assert_eq!(
+            limiter
+                .pre_call(&admitted, facts(key_with_rpm.clone(), None), None)
+                .await,
+            None
+        );
+        limiter
+            .post_call_success(&admitted, Default::default())
+            .await;
+    }
+    let refused = limiter
+        .pre_call(&LimiterState::default(), facts(key_with_rpm, None), None)
+        .await
+        .unwrap();
+    assert_eq!(refused.headers["rate_limit_type"], "requests");
+}
+
+#[rstest]
 #[tokio::test]
 async fn a_reservation_is_settled_to_actual_usage_and_refunded_on_failure() {
     let (limiter, store, _) = limiter(true);
