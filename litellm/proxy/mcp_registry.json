@@ -313,6 +313,18 @@
       "auth_type": "oauth2"
     },
     {
+      "name": "tinyfish",
+      "title": "TinyFish",
+      "description": "Live web search, page fetching, and browser automation for agents",
+      "icon_url": "/ui/assets/logos/mcp/tinyfish.svg",
+      "category": "Search",
+      "registry_url": "https://registry.modelcontextprotocol.io/v0/servers/ai.tinyfish.agent%2Fweb-agent/versions/latest",
+      "transport": "http",
+      "url": "https://agent.tinyfish.ai/mcp",
+      "env_vars": [],
+      "auth_type": "oauth2"
+    },
+    {
       "name": "puppeteer",
       "title": "Puppeteer",
       "description": "Browser automation, web scraping, and screenshot capture",

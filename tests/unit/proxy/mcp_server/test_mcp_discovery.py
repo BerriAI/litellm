@@ -143,6 +143,18 @@ class TestMCPRegistryFile:
         assert parallel_search["transport"] == "http"
         assert parallel_search["auth_type"] == "none"
 
+    def test_tinyfish_uses_hosted_streamable_http_with_oauth(self, registry_path: str) -> None:
+        with open(registry_path, "r") as f:
+            data: Final = json.load(f)
+
+        tinyfish: Final = next(server for server in data["servers"] if server["name"] == "tinyfish")
+        # TinyFish's hosted MCP server supports browser OAuth and the X-API-Key header, checked 2026-12-29.
+        # https://docs.tinyfish.ai/mcp-integration
+        assert tinyfish["url"] == "https://agent.tinyfish.ai/mcp"
+        assert tinyfish["transport"] == "http"
+        assert tinyfish["auth_type"] == "oauth2"
+        assert tinyfish["category"] == "Search"
+
     def test_well_known_servers_present(self, registry_path):
         """Ensure key well-known MCPs are in the registry."""
         with open(registry_path, "r") as f:
