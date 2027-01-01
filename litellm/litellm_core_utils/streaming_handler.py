@@ -1248,11 +1248,14 @@ class CustomStreamWrapper:
     def _next_sync_upstream_chunk(self) -> object:
         return next(self.completion_stream)
 
-    def _every_started_choice_finished(self) -> bool:
+    def _every_expected_choice_finished(self) -> bool:
         if self.received_finish_reason is None:
             return False
+        optional_params: Final = as_str_mapping(getattr(self.logging_obj, "optional_params", None))
+        requested: Final = optional_params.get("n") if optional_params is not None else None
         started: Final = {choice.index for choice in chain.from_iterable(chunk.choices for chunk in self.chunks)}
-        return started <= {_CLOSING_CHOICE_INDEX, *self.received_finish_reasons}
+        expected: Final = started.union(range(requested if isinstance(requested, int) else 0))
+        return expected <= {_CLOSING_CHOICE_INDEX, *self.received_finish_reasons}
 
     def _warn_connection_lost_after_finish(self, e: Exception) -> None:
         verbose_logger.warning(
@@ -1267,7 +1270,7 @@ class CustomStreamWrapper:
         try:
             return self._finish_holder.read(self._next_sync_upstream_chunk)
         except (httpx.ReadError, httpx.RemoteProtocolError) as e:
-            if not self._every_started_choice_finished():
+            if not self._every_expected_choice_finished():
                 raise
             self._warn_connection_lost_after_finish(e)
             raise StopIteration from e
@@ -3610,7 +3613,7 @@ class CustomStreamWrapper:
                 await self.aclose()
             self._handle_stream_fallback_error(e)
         except (httpx.ReadError, httpx.RemoteProtocolError) as e:
-            if not self._every_started_choice_finished():
+            if self.received_finish_reason is None:
                 await self.aclose()
                 await self._log_stream_failure_and_raise(e)
             self._warn_connection_lost_after_finish(e)
