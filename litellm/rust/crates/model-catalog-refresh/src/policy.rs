@@ -12,8 +12,13 @@ pub struct RetryPolicy {
 
 pub const RETRYABLE_STATUSES: [u16; 5] = [429, 500, 502, 503, 504];
 
-/// Python's default `LITELLM_MODEL_COST_MAP_URL`
+/// Default `LITELLM_MODEL_COST_MAP_URL` served from LiteLLM's CDN
 pub const DEFAULT_REGISTRY_URL: &str =
+    "https://catalog.litellm.ai/model_prices_and_context_window.json";
+
+/// Fallback registry URL used when the default CDN URL is unreachable (for example,
+/// clusters whose egress allowlist still only permits `raw.githubusercontent.com`)
+pub const FALLBACK_REGISTRY_URL: &str =
     "https://raw.githubusercontent.com/BerriAI/litellm/main/model_prices_and_context_window.json";
 
 impl RetryPolicy {

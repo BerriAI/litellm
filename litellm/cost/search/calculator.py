@@ -13,7 +13,7 @@ from typing_extensions import ReadOnly, TypedDict
 
 import litellm
 from litellm import verbose_logger
-from litellm.constants import DEFAULT_MODEL_COST_MAP_URL
+from litellm.constants import DEFAULT_MODEL_COST_MAP_URL, FALLBACK_MODEL_COST_MAP_URL
 from litellm.cost.search.providers.exa_ai import (
     EXA_AI_PRICING_CONTEXT,
     exa_ai_list_price,
@@ -85,7 +85,9 @@ def _operator_price_fields(model: str, fields: frozenset[str] = _PRICE_FIELDS) -
     source: Final = get_model_cost_map_source_info()
     baseline: Final = (
         get_bundled_model_cost_map()
-        if model.startswith("exa_ai/") and source["source"] == "remote" and source["url"] != DEFAULT_MODEL_COST_MAP_URL
+        if model.startswith("exa_ai/")
+        and source["source"] == "remote"
+        and source["url"] not in {DEFAULT_MODEL_COST_MAP_URL, FALLBACK_MODEL_COST_MAP_URL}
         else GetModelCostMap.loaded_model_cost_map()
     )
     reference: Final = baseline.get(model, {})

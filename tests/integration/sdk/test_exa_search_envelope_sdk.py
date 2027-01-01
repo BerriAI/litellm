@@ -184,6 +184,7 @@ async def test_exa_search_request_response_and_logged_cost_cross_real_http(
     "source, price, expected",
     [
         ("official", 0.321, _REPORTED_COST),
+        ("official_fallback", 0.321, _REPORTED_COST),
         ("operator", 0.321, 0.321),
         ("mirror", None, _REPORTED_COST),
     ],
@@ -209,6 +210,8 @@ def test_remote_catalog_prices_cover_unmodified_exa_search_modes(
         patch.delenv("LITELLM_LOCAL_MODEL_COST_MAP", raising=False)
         if source == "official":
             patch.setattr(calculator, "DEFAULT_MODEL_COST_MAP_URL", url)
+        elif source == "official_fallback":
+            patch.setattr(calculator, "FALLBACK_MODEL_COST_MAP_URL", url)
         try:
             patch.setattr(litellm, "model_cost", litellm.get_model_cost_map(url=url, max_attempts=1))
             assert get_model_cost_map_source_info()["source"] == "remote"
