@@ -3,7 +3,9 @@ import inspect
 import json
 import logging
 import sys
+from collections import UserDict
 from datetime import datetime
+from itertools import count
 from typing import Any, Dict, Final, Optional
 from unittest.mock import AsyncMock, MagicMock
 
@@ -29,6 +31,7 @@ from litellm.proxy._types import (
     UserAPIKeyAuth,
 )
 from litellm.proxy.auth.user_api_key_auth import user_api_key_auth
+from litellm.proxy.common_utils.user_api_key_cache import UserApiKeyCache
 from litellm.proxy.mcp_server import rest_endpoints
 from litellm.proxy.mcp_server.mcp_server_manager import MCPServerManager
 from litellm.proxy.mcp_server.auth import (
@@ -51,6 +54,7 @@ from tests._support.mcp_auth_profiles import (
     stored_caller_granted,
     tickets_server,
 )
+from tests.unit.proxy.rust_auth_stores import RustAuthStores, RustStoreRows, install_rust_auth_stores
 
 _OK_TOOL_RESULT: Final = CallToolResult(content=[TextContent(type="text", text='{"result": "ok"}')], is_error=False)
 
@@ -5569,3 +5573,136 @@ async def test_a_failed_tool_listing_for_management_keeps_the_upstream_address_o
     )
     assert "zqmarker" not in caplog.text
     assert "Could not list tools of MCP server failing for management: upstream_error" in caplog.text
+
+
+def _github_server() -> MCPServer:
+    return plain_server().model_copy(
+        update={"server_id": "github", "name": "github", "alias": "github", "url": "https://github.example.com/mcp"}
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("grants_database")
+@pytest.mark.parametrize(
+    ("upstream", "tool_name", "expected_status", "expected_detail"),
+    [
+        pytest.param(
+            ProfileUpstream(),
+            "no-such-tool",
+            404,
+            {"error": "tool_not_found", "message": "Tool no-such-tool not found"},
+            id="the-upstream-does-not-list-it",
+        ),
+        pytest.param(
+            ProfileUpstream(fails_with=503),
+            "no-such-tool",
+            500,
+            {
+                "error": "internal_server_error",
+                "message": "An unexpected error occurred: Tool no-such-tool not found",
+            },
+            id="the-upstream-cannot-list",
+        ),
+        pytest.param(
+            ProfileUpstream(),
+            "github-sync",
+            500,
+            {
+                "error": "internal_server_error",
+                "message": "An unexpected error occurred: Tool github-sync not found",
+            },
+            id="only-the-server-its-name-starts-with-was-listed",
+        ),
+    ],
+)
+async def test_an_unknown_tool_is_the_callers_error_only_when_the_upstream_listed_its_tools(
+    monkeypatch: pytest.MonkeyPatch,
+    upstream: ProfileUpstream,
+    tool_name: str,
+    expected_status: int,
+    expected_detail: dict[str, str],
+) -> None:
+    manager: Final = profile_manager(plain_server(), upstream, warm=False)
+    manager.config_mcp_servers = {**manager.config_mcp_servers, "github": _github_server()}
+    install_profile_manager(monkeypatch, manager)
+    monkeypatch.setattr(proxy_server, "prisma_client", MagicMock())
+    route: Final = ("POST", "/mcp-rest/tools/call", None, {"server_id": "plain", "name": tool_name})
+
+    response: Final = await _rest(stored_caller_granted(None), route)
+
+    assert (response.status_code, response.json()) == (expected_status, {"detail": expected_detail})
+    assert upstream.authorizations("tools/call") == ()
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("grants_database")
+@pytest.mark.parametrize(
+    ("server_fields", "expected"),
+    [
+        pytest.param(
+            {"spec_path": "https://plain.example.com/openapi.json"},
+            (500, "internal_server_error"),
+            id="its-openapi-spec-did-not-load",
+        ),
+        pytest.param(
+            {"guardrails": ["not-loaded"]}, (500, "internal_server_error"), id="a-guardrail-withheld-every-tool"
+        ),
+        pytest.param({"allowed_tools": ["another-tool"]}, (404, "tool_not_found"), id="its-tools-are-hidden"),
+        pytest.param(
+            {"allowed_tools": ["another-tool"], "alias": "Plain Tools"},
+            (404, "tool_not_found"),
+            id="its-tools-are-hidden-and-its-alias-has-a-space",
+        ),
+    ],
+)
+async def test_an_empty_listing_reports_a_missing_tool_only_when_the_server_published_some(
+    monkeypatch: pytest.MonkeyPatch, server_fields: dict[str, object], expected: tuple[int, str]
+) -> None:
+    server: Final = plain_server().model_copy(update=server_fields)
+    manager: Final = profile_manager(server, ProfileUpstream(), warm=False)
+    manager.config_mcp_servers = {**manager.config_mcp_servers, "github": _github_server()}
+    manager.tool_name_to_mcp_server_name_mapping = {"search": "github", "github-search": "github"}
+    install_profile_manager(monkeypatch, manager)
+    monkeypatch.setattr(proxy_server, "prisma_client", MagicMock())
+
+    response: Final = await _rest(
+        stored_caller_granted(None), ("POST", "/mcp-rest/tools/call", None, {"server_id": "plain", "name": "getpet"})
+    )
+
+    assert (response.status_code, response.json()["detail"]["error"]) == expected
+
+
+class _GrantsReadableOnce(UserDict[str, LiteLLM_ObjectPermissionTable]):
+    def __init__(self, rows: dict[str, LiteLLM_ObjectPermissionTable]) -> None:
+        super().__init__(rows)
+        self._reads: Final = count(1)
+
+    def get(self, key: str, default: object = None) -> object:
+        if next(self._reads) > 1:
+            raise ConnectionError("the grants database went away")
+        return super().get(key, default)
+
+
+@pytest.mark.asyncio
+async def test_an_unknown_tool_stays_a_server_error_when_the_grants_cannot_be_read_again_to_list(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    grants: Final = _GrantsReadableOnce(
+        {"perm-1": LiteLLM_ObjectPermissionTable(object_permission_id="perm-1", mcp_servers=["plain"])}
+    )
+    install_rust_auth_stores(monkeypatch, RustAuthStores(object_permission=RustStoreRows(reader=grants, writer=grants)))
+    monkeypatch.setattr(proxy_server, "user_api_key_cache", UserApiKeyCache(default_in_memory_ttl=0))
+    monkeypatch.setattr(proxy_server, "should_load_db_object", lambda _: False)
+    server: Final = plain_server().model_copy(update={"allow_all_keys": False})
+    install_profile_manager(monkeypatch, profile_manager(server, ProfileUpstream(), warm=False))
+    monkeypatch.setattr(proxy_server, "prisma_client", MagicMock())
+    caller: Final = UserAPIKeyAuth(api_key="hashed-key", object_permission_id="perm-1")
+
+    response: Final = await _rest(
+        caller, ("POST", "/mcp-rest/tools/call", None, {"server_id": "plain", "name": "getpet"})
+    )
+
+    assert (response.status_code, response.json()["detail"]) == (
+        500,
+        {"error": "internal_server_error", "message": "An unexpected error occurred: Tool getpet not found"},
+    )
