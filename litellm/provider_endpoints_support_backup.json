@@ -5929,6 +5929,32 @@
         "a2a": true,
         "generateContent": true
       }
+    },
+    "orvado": {
+      "display_name": "Orvado (`orvado`)",
+      "url": "https://orvado.dev/v1/pricing",
+      "endpoints": {
+        "chat_completions": true,
+        "responses": true,
+        "text_completion": false,
+        "embeddings": false,
+        "image_generations": true,
+        "image_edits": true,
+        "audio_transcriptions": false,
+        "audio_speech": false,
+        "rerank": false,
+        "ocr": false,
+        "search": false,
+        "moderations": false,
+        "realtime": false,
+        "video_generations": true,
+        "batches": false,
+        "messages": true,
+        "interactions": false,
+        "systemone": false,
+        "a2a": false,
+        "generateContent": false
+      }
     }
   },
   "endpoints": {
