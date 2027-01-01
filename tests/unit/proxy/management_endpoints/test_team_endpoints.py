@@ -18,6 +18,7 @@ from pydantic import ValidationError
 import litellm
 from litellm.integrations.custom_logger import CustomLogger
 from litellm.llms.azure.ptu_capacity import AZURE_PTU_CAPACITY
+from litellm.constants import TEAM_MOVE_MAX_BROADCAST_KEYS
 from litellm.proxy._types import (
     LiteLLM_BudgetTable,
     LiteLLM_BudgetTableFull,
@@ -115,6 +116,7 @@ from tests.unit.proxy.rust_auth_stores import (
     RustAuthStores,
     install_rust_auth_stores,
 )
+from tests.unit.redis.stores.auth_cache_double import FakeAuthCache, shared_cache
 from tests.unit.redis.stores.cache_invalidation_double import Worker, channel
 
 # Setup TestClient
@@ -9321,6 +9323,10 @@ async def test_update_team_guardrails_with_org_id(
         }
         mock_prisma.db.litellm_teamtable.find_unique = AsyncMock(
             return_value=mock_existing_team
+        )
+        mock_prisma.tx.return_value.__aenter__.return_value = SimpleNamespace(
+            litellm_teamtable=mock_prisma.db.litellm_teamtable,
+            query_raw=AsyncMock(side_effect=[[], [{"organization_id": None}], [], []]),
         )
         mock_prisma.writer_db.litellm_guardrailstable.find_many = AsyncMock(
             return_value=[
@@ -21593,3 +21599,168 @@ async def test_team_routes_hide_secret_manager_credentials(call_route: Callable[
     serialized: Final = json.dumps(jsonable_encoder(response))
     assert "stored-secret" not in serialized
     assert '"aws_region_name": "us-gov-west-1"' in serialized
+
+
+class _TeamMoveTx:
+    """The transaction update_team moves a team in: it answers the locked read from the stored row and reports
+    `moved_tokens` as the keys whose organization changes, or fails that write with `key_write_error`."""
+
+    def __init__(
+        self, store: _TeamRowStore, table: MagicMock, moved_tokens: Sequence[str], key_write_error: Exception | None
+    ) -> None:
+        self.litellm_teamtable: Final = table
+        self._store: Final = store
+        self._moved_tokens: Final = moved_tokens
+        self._key_write_error: Final = key_write_error
+
+    async def query_raw(self, query: str, *args: object) -> list[dict[str, object]]:
+        if "SET organization_id" not in query:
+            return [{"organization_id": self._store.row["organization_id"]}]
+        if self._key_write_error is not None:
+            raise self._key_write_error
+        return [{"token": token} for token in self._moved_tokens]
+
+
+def _wire_team_move(
+    stack: ExitStack,
+    *,
+    moved_tokens: Sequence[str] = (),
+    late_tokens: Sequence[str] = (),
+    key_write_error: Exception | None = None,
+    committed_after_read: Mapping[str, object] = MappingProxyType({}),
+) -> _TeamRowStore:
+    prisma = _wire_update_team(stack, {})
+    store = _TeamRowStore(
+        prisma.db.litellm_teamtable,
+        {
+            "team_id": "test_team_id",
+            "team_alias": "test_team",
+            "organization_id": "org-1",
+            "max_budget": None,
+            "members_with_roles": [],
+        },
+        committed_after_read=committed_after_read,
+    )
+    prisma.tx.return_value.__aenter__.return_value = _TeamMoveTx(
+        store, prisma.db.litellm_teamtable, moved_tokens, key_write_error
+    )
+    prisma.tx.return_value.__aexit__.return_value = None
+    prisma.writer_db.query_raw = AsyncMock(return_value=[{"token": token} for token in late_tokens])
+    stack.enter_context(
+        patch(  # test-quality-ok: update_team reads orgs through this module-level import; no seam to inject
+            "litellm.proxy.management_endpoints.team_endpoints.get_org_object", AsyncMock(return_value=None)
+        )
+    )
+    return store
+
+
+@pytest.mark.asyncio
+async def test_taking_a_team_out_of_its_organization_evicts_its_cached_keys_on_every_worker(
+    disable_audit_logging_for_mocked_team: None, monkeypatch: pytest.MonkeyPatch
+):
+    """Auth serves a cached key without rereading its row, so a worker that keeps the entry keeps charging the
+    organization the team left."""
+    from litellm.proxy import proxy_server
+    from litellm.proxy.common_utils.user_api_key_cache import UserApiKeyCache
+
+    moved = ("moved-key", "key-storing-no-organization")
+    late = ("key-created-during-the-move",)
+    handling, peer = UserApiKeyCache(), UserApiKeyCache()
+    for cache in (handling, peer):
+        for token in (*moved, *late, "key-of-another-team"):
+            await cache.async_set_cache(
+                key=AuthObject.virtual_key(token), value=UserAPIKeyAuth(token=token, org_id="org-1"), ttl=60
+            )
+    invalidation, _ = channel(Worker(peer))
+    monkeypatch.setattr(proxy_server.proxy_config, "cache_invalidation", invalidation)
+
+    with ExitStack() as stack:
+        store = _wire_team_move(stack, moved_tokens=moved, late_tokens=late)
+        stack.enter_context(patch.object(proxy_server, "user_api_key_cache", handling))
+        await update_team(
+            data=UpdateTeamRequest(team_id="test_team_id", organization_id=None),
+            http_request=_update_request_stub(),
+            user_api_key_dict=UserAPIKeyAuth(user_role=LitellmUserRoles.PROXY_ADMIN, user_id="admin"),
+        )
+
+    assert store.row["organization_id"] is None
+    for cache in (handling, peer):
+        for token in (*moved, *late):
+            assert await cache.async_get_cache(key=AuthObject.virtual_key(token)) is None
+        assert await cache.async_get_cache(key=AuthObject.virtual_key("key-of-another-team")) is not None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("batch", ("moved_tokens", "late_tokens"))
+@pytest.mark.parametrize(
+    ("size", "peer_keeps_its_copy"),
+    (
+        pytest.param(TEAM_MOVE_MAX_BROADCAST_KEYS, False, id="at-the-cap"),
+        pytest.param(TEAM_MOVE_MAX_BROADCAST_KEYS + 1, True, id="above-the-cap"),
+    ),
+)
+async def test_a_large_move_leaves_only_the_other_workers_copies_to_expire(
+    disable_audit_logging_for_mocked_team: None,
+    monkeypatch: pytest.MonkeyPatch,
+    batch: str,
+    size: int,
+    peer_keeps_its_copy: bool,
+):
+    from litellm.proxy import proxy_server
+    from litellm.proxy.common_utils.user_api_key_cache import UserApiKeyCache
+
+    cached = AuthObject.virtual_key("cached-key")
+    handling, redis = shared_cache(FakeAuthCache(redis={"cached-key": {"token": "cached-key"}}))
+    peer = UserApiKeyCache()
+    for cache in (handling, peer):
+        cache.set_local(cached, {"token": "cached-key"}, None)
+    invalidation, _ = channel(Worker(peer))
+    monkeypatch.setattr(proxy_server.proxy_config, "cache_invalidation", invalidation)
+
+    with ExitStack() as stack:
+        _wire_team_move(stack, **{batch: ("cached-key", *(f"key-{index}" for index in range(size - 1)))})
+        stack.enter_context(patch.object(proxy_server, "user_api_key_cache", handling))
+        await update_team(
+            data=UpdateTeamRequest(team_id="test_team_id", organization_id=None),
+            http_request=_update_request_stub(),
+            user_api_key_dict=UserAPIKeyAuth(user_role=LitellmUserRoles.PROXY_ADMIN, user_id="admin"),
+        )
+
+    assert handling.get_local(cached) is None
+    assert redis.redis == {}
+    assert (peer.get_local(cached) is not None) is peer_keeps_its_copy
+
+
+@pytest.mark.asyncio
+async def test_a_team_stays_in_its_organization_when_its_keys_cannot_move(
+    disable_audit_logging_for_mocked_team: None,
+):
+    with ExitStack() as stack:
+        store = _wire_team_move(stack, key_write_error=RuntimeError("key write failed"))
+        with pytest.raises(ProxyException, match="key write failed"):
+            await update_team(
+                data=UpdateTeamRequest(team_id="test_team_id", organization_id=None),
+                http_request=_update_request_stub(),
+                user_api_key_dict=UserAPIKeyAuth(user_role=LitellmUserRoles.PROXY_ADMIN, user_id="admin"),
+            )
+
+    assert store.row["organization_id"] == "org-1"
+
+
+@pytest.mark.asyncio
+async def test_an_org_admin_must_reload_when_the_team_changed_organization_during_the_update(
+    disable_audit_logging_for_mocked_team: None,
+):
+    """The caller's access was checked against org-1, which says nothing about the organization the team is in now."""
+    with ExitStack() as stack:
+        store = _wire_team_move(stack, committed_after_read={"organization_id": "org-2"})
+        stack.enter_context(_org_admins(("org-1-admin", "org-1")))
+        with pytest.raises(ProxyException) as raised:
+            await update_team(
+                data=UpdateTeamRequest(team_id="test_team_id", organization_id=None),
+                http_request=_update_request_stub(),
+                user_api_key_dict=UserAPIKeyAuth(user_role=LitellmUserRoles.INTERNAL_USER, user_id="org-1-admin"),
+            )
+
+    assert str(raised.value.code) == "409"
+    assert store.row["organization_id"] == "org-2"

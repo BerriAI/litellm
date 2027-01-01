@@ -44,7 +44,7 @@ from litellm._internal_context import with_service_target
 from litellm._logging import verbose_proxy_logger
 from litellm._uuid import uuid
 from litellm.caching.redis_batch import active_request_redis_batches
-from litellm.constants import TEAM_DELETE_TRANSACTION_TIMEOUT_SECONDS
+from litellm.constants import TEAM_DELETE_TRANSACTION_TIMEOUT_SECONDS, TEAM_MOVE_MAX_BROADCAST_KEYS
 from litellm.integrations.lens.policy import keeping_lens_switch
 from litellm.integrations.prometheus import PrometheusLogger
 from litellm.litellm_core_utils.core_helpers import as_str_mapping, attribute_or_none, subscript
@@ -156,7 +156,7 @@ from litellm.proxy.common_utils.timezone_utils import (
     get_budget_window_reset_fields,
     keeps_budget_reset,
 )
-from litellm.proxy.common_utils.user_api_key_cache import UserApiKeyCache
+from litellm.proxy.common_utils.user_api_key_cache import UserApiKeyCache, get_management_object_ttl
 from litellm.proxy.db.db_span import db_span
 from litellm.proxy.guardrails.guardrail_helpers import validate_guardrail_names
 from litellm.proxy.hooks.key_management_event_hooks import KeyManagementEventHooks
@@ -246,6 +246,14 @@ from litellm.proxy.management_helpers.team_member_permission_checks import (
 from litellm.proxy.management_helpers.team_metadata_validation import (
     TEAM_METADATA_SCHEMA_REGISTRY,
     validate_team_metadata_if_configured,
+)
+from litellm.proxy.management_helpers.team_organization_move import (
+    AuthorizedOrganization,
+    TeamKeysMoved,
+    TeamOrganizationChange,
+    TeamOrganizationMoved,
+    move_late_team_keys,
+    move_team_keys,
 )
 from litellm.proxy.management_helpers.team_secret_manager_settings import (
     MASKED_SECRET_WITHOUT_STORED_VALUE,
@@ -1703,10 +1711,45 @@ class _OrgAllocation:
 _ORG_ALLOCATION_TX_TIMEOUT: Final = timedelta(seconds=30)
 
 
-def _team_update_tx(prisma_client: PrismaClient, org_allocation: "_OrgAllocation | None") -> "TransactionManager":
+def _team_update_tx(
+    prisma_client: PrismaClient,
+    org_allocation: "_OrgAllocation | None",
+    organization_change: TeamOrganizationChange | None,
+) -> "TransactionManager":
     """Saves of one organization's teams queue on its allocation lock inside the transaction, so that wait must
-    fit in the transaction's timeout or the save fails with a 500."""
-    return prisma_client.tx(timeout=_ORG_ALLOCATION_TX_TIMEOUT) if org_allocation is not None else prisma_client.tx()
+    fit in the transaction's timeout or the save fails with a 500. Moving a team rewrites all of its keys there."""
+    return (
+        prisma_client.tx()
+        if org_allocation is None and organization_change is None
+        else prisma_client.tx(timeout=_ORG_ALLOCATION_TX_TIMEOUT)
+    )
+
+
+@dataclass(frozen=True, slots=True)
+class _WrittenTeam:
+    row: "prisma_models.LiteLLM_TeamTable | None"
+    moved_keys: TeamKeysMoved | None = None
+
+
+async def _drop_moved_keys_from_auth_cache(
+    hashed_tokens: tuple[str, ...], user_api_key_cache: UserApiKeyCache, proxy_logging_obj: ProxyLogging
+) -> None:
+    """Every key broadcast here delays the other cache updates on the channel, so the other workers' copies of a large
+    move's keys are left to expire instead."""
+    if hashed_tokens:
+        await delete_cache_key_objects(
+            hashed_tokens=hashed_tokens,
+            user_api_key_cache=user_api_key_cache,
+            proxy_logging_obj=proxy_logging_obj,
+            broadcast=len(hashed_tokens) <= TEAM_MOVE_MAX_BROADCAST_KEYS,
+        )
+
+
+def _raise_team_changed_during_update() -> NoReturn:
+    conflict: Final[_ErrorDetail] = {
+        "error": "The team's organization or max_budget changed during this update. Reload the team and try again."
+    }
+    raise HTTPException(status_code=409, detail=conflict)
 
 
 async def _write_team_update(
@@ -1716,24 +1759,37 @@ async def _write_team_update(
     max_budget_guard: _MaxBudgetGuard | None,
     original_windows: Sequence[BudgetLimitEntry] | None,
     org_allocation: "_OrgAllocation | None" = None,
-) -> "prisma_models.LiteLLM_TeamTable | None":
+    organization_change: TeamOrganizationChange | None = None,
+) -> _WrittenTeam:
     rebases_windows: Final = "budget_limits" in team_update_data or "budget_duration" in team_update_data
-    if (rebases_windows or org_allocation is not None) and prisma_client is not None:
-        async with _team_update_tx(prisma_client, org_allocation) as tx_ctx:
+    needs_transaction: Final = rebases_windows or org_allocation is not None or organization_change is not None
+    if needs_transaction and prisma_client is not None:
+        async with _team_update_tx(prisma_client, org_allocation, organization_change) as tx_ctx:
             tx: Final = cast("_TeamUpdateTx", tx_ctx)  # cast-ok: transaction exposes the same table actions
+            locking_tx: Final = cast("_OrgAllocationTx", tx_ctx)  # cast-ok: transaction exposes the same table actions
             if org_allocation is not None:
                 await _recheck_org_guaranteed_throughput_locked(
-                    cast("_OrgAllocationTx", tx_ctx),  # cast-ok: transaction exposes the same table actions
-                    org_allocation.org_table,
-                    org_allocation.data,
+                    locking_tx, org_allocation.org_table, org_allocation.data
                 )
+            moved: Final = (
+                await move_team_keys(locking_tx, team_id, organization_change)
+                if organization_change is not None
+                else None
+            )
+            if isinstance(moved, TeamOrganizationMoved):
+                _raise_team_changed_during_update()
             rebased: Final = (
                 await rebase_budget_limits_update(tx, "LiteLLM_TeamTable", team_id, original_windows, team_update_data)
                 if rebases_windows
                 else team_update_data
             )
-            return await _write_team_update_on_table(tx.litellm_teamtable, team_id, rebased, max_budget_guard)
-    return await _write_team_update_on_table(_team_db(prisma_client), team_id, team_update_data, max_budget_guard)
+            return _WrittenTeam(
+                row=await _write_team_update_on_table(tx.litellm_teamtable, team_id, rebased, max_budget_guard),
+                moved_keys=moved,
+            )
+    return _WrittenTeam(
+        row=await _write_team_update_on_table(_team_db(prisma_client), team_id, team_update_data, max_budget_guard)
+    )
 
 
 async def _write_team_update_on_table(
@@ -1752,10 +1808,7 @@ async def _write_team_update_on_table(
     }
     written: Final = await table.update_many(where=as_checked, data=team_update_data)
     if written == 0:
-        conflict: Final[_ErrorDetail] = {
-            "error": "The team's organization or max_budget changed during this update. Reload the team and try again."
-        }
-        raise HTTPException(status_code=409, detail=conflict)
+        _raise_team_changed_during_update()
     return await table.find_unique(where=by_id, include=_TEAM_UPDATE_INCLUDE)
 
 
@@ -2820,7 +2873,7 @@ async def update_team(
     - prompts: Optional[List[str]] - List of prompts that the team is allowed to use.
     - blocked: bool - Flag indicating if the team is blocked or not - will stop all calls from keys with this team_id.
     - tags: Optional[List[str]] - Tags for [tracking spend](https://litellm.vercel.app/docs/proxy/enterprise#tracking-spend-for-custom-tags) and/or doing [tag-based routing](https://litellm.vercel.app/docs/proxy/tag_routing).
-    - organization_id: Optional[str] - The organization id of the team. Default is None. Create via `/organization/new`.
+    - organization_id: Optional[str] - The organization id of the team. Set to null to take the team out of its organization. Keys on the team that store its previous organization change with it, and spend already recorded stays with the previous organization. Create via `/organization/new`.
     - model_aliases: Optional[dict] - Model aliases for the team. [Docs](https://docs.litellm.ai/docs/proxy/team_based_routing#create-team-with-model-alias)
     - model_max_budget: Optional[dict] - Per-model max budget every key on the team inherits unless the key sets its own for that model, keyed by model name, `*` pattern, or model access group. Example: {"gpt-4o": {"max_budget": 10, "budget_duration": "1d"}}
     - guardrails: Optional[List[str]] - Guardrails for the team. [Docs](https://docs.litellm.ai/docs/proxy/guardrails)
@@ -3372,14 +3425,27 @@ async def update_team(
 
         updated_kv = prisma_client.jsonify_team_object(db_data=updated_kv)
         team_update_data: Final[Mapping[str, object]] = updated_kv
-        team_row: Final = await _write_team_update(
+        written_team: Final = await _write_team_update(
             prisma_client,
             data.team_id,
             team_update_data,
             max_budget_guard,
             existing_team.budget_limits,
             org_allocation,
+            TeamOrganizationChange(
+                organization_id=data.organization_id,
+                authorized_from=None
+                if user_api_key_dict.user_role == LitellmUserRoles.PROXY_ADMIN
+                else AuthorizedOrganization(existing_team.organization_id),
+                auth_cache_ttl_seconds=get_management_object_ttl(user_api_key_cache),
+            )
+            if "organization_id" in team_update_data
+            else None,
         )
+        team_row: Final = written_team.row
+        moved_keys: Final = written_team.moved_keys
+        if moved_keys is not None:
+            await _drop_moved_keys_from_auth_cache(moved_keys.stale_tokens, user_api_key_cache, proxy_logging_obj)
 
         if team_row is None or team_row.team_id is None:
             raise HTTPException(
@@ -3398,6 +3464,9 @@ async def update_team(
             user_api_key_cache=user_api_key_cache,
             proxy_logging_obj=proxy_logging_obj,
         )
+        if moved_keys is not None:
+            late_key_tokens: Final = await move_late_team_keys(prisma_client.writer_db, data.team_id, moved_keys)
+            await _drop_moved_keys_from_auth_cache(late_key_tokens, user_api_key_cache, proxy_logging_obj)
         if existing_team.team_alias and existing_team.team_alias != team_row.team_alias:
             await evict_and_broadcast(
                 cache_keys=(AuthObject.team_alias(existing_team.team_alias).key,),
