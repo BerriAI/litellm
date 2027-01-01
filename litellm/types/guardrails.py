@@ -764,6 +764,45 @@ class LakeraV2GuardrailConfigModel(LiteLLMBaseModel):
         description="Custom advisory message template used when on_flagged='inject_system_message'. "
         "Must contain a {reason} placeholder. Defaults to a generic advisory message if unset.",
     )
+    scan_tool_results_matching: tuple[str, ...] | None = Field(
+        default=None,
+        json_schema_extra={"ui_type": "array"},
+        description="Optional tool-name glob patterns whose tool results should be scanned by Lakera. "
+        "When non-empty, matching tools are always scanned (even when a path allowlist is also set); "
+        "resolved non-matching tools are skipped unless required by path rules, and unresolved or "
+        "ambiguous tool results fail closed and are always scanned. An empty list is treated as unset.",
+    )
+    skip_tool_result_paths_matching: tuple[str, ...] | None = Field(
+        default=None,
+        json_schema_extra={"ui_type": "array"},
+        description="Optional normalized POSIX path glob patterns (allowlist) whose tool results may be "
+        "skipped unless matched by scan_tool_result_paths_matching. Tool results with missing, "
+        "unparseable, or non-matching paths fail closed and are scanned.",
+    )
+    scan_tool_result_paths_matching: tuple[str, ...] | None = Field(
+        default=None,
+        json_schema_extra={"ui_type": "array"},
+        description="Optional normalized POSIX path glob patterns (denylist) whose tool results are "
+        "always scanned, taking precedence over skip_tool_result_paths_matching and "
+        "scan_tool_results_matching.",
+    )
+    fallback_on_error: Literal["block", "allow"] | None = Field(
+        default=None,
+        description="Behavior when Lakera Guard errors or times out: 'block' (default, fail closed) "
+        "or 'allow' (fail open and allow the request/response through without scanning).",
+    )
+    skip_call_types: tuple[str, ...] | None = Field(
+        default=None,
+        json_schema_extra={"ui_type": "array"},
+        description="Optional LiteLLM call types (e.g. 'embedding', 'aembedding', 'rerank') for which "
+        "the Lakera v2 guardrail is skipped.",
+    )
+    metadata_pass_through: bool | tuple[str, ...] | None = Field(
+        default=None,
+        description="Forward per-request identifiers (e.g. user_id, team_id, session_id, trace_id, "
+        "request_id, model) as Lakera request metadata. Set to True for the standard identifier set "
+        "or provide an explicit list of metadata keys to forward.",
+    )
 
 
 class LassoGuardrailConfigModel(LiteLLMBaseModel):
