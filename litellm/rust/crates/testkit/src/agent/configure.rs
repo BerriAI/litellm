@@ -50,8 +50,8 @@ pub trait Configure {
     ) -> Result<LaunchSpec, Error>;
 }
 
-pub(crate) fn env(
-    pairs: impl IntoIterator<Item = (&'static str, String)>,
+pub(crate) fn env<'a>(
+    pairs: impl IntoIterator<Item = (&'a str, String)>,
 ) -> BTreeMap<String, String> {
     pairs
         .into_iter()
