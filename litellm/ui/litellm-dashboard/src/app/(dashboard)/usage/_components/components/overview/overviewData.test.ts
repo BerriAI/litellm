@@ -1,4 +1,5 @@
 import { describe, expect, it } from "vitest";
+import { EMPTY_DAILY_ACTIVITY_METADATA } from "@/components/UsagePage/dailyActivityApi";
 import type { DailyData } from "@/components/UsagePage/types";
 import {
   bucketSeries,
@@ -7,6 +8,7 @@ import {
   labelForDate,
   modelColorMap,
   OTHER_COLOR,
+  overviewTotals,
   providerSpendRows,
   rollUpBreakdown,
   seriesBy,
@@ -232,5 +234,44 @@ describe("daily key stacks", () => {
       [80, 70],
     ]);
     expect([...bucketTotals(result).values()]).toEqual([100, 150]);
+  });
+});
+
+describe("overviewTotals", () => {
+  const spendMetadata = {
+    ...EMPTY_DAILY_ACTIVITY_METADATA,
+    total_spend: 180.4,
+    total_tokens: 2_700_000,
+    total_api_requests: 722,
+    total_successful_requests: 652,
+    total_failed_requests: 70,
+  };
+
+  it("falls back to spend metadata when gateway activity has zero recorded requests", () => {
+    const emptyGateway = {
+      total_successful_requests: 0,
+      total_failed_requests: 0,
+      by_date: [],
+      by_route: [],
+    };
+    const totals = overviewTotals(spendMetadata, emptyGateway);
+    expect(totals.requests).toBe(722);
+    expect(totals.successful).toBe(652);
+    expect(totals.failed).toBe(70);
+    expect(totals.successRate).toBeCloseTo((652 / 722) * 100);
+  });
+
+  it("prefers gateway counts when gateway activity has recorded requests", () => {
+    const activeGateway = {
+      total_successful_requests: 900,
+      total_failed_requests: 100,
+      by_date: [],
+      by_route: [],
+    };
+    const totals = overviewTotals(spendMetadata, activeGateway);
+    expect(totals.requests).toBe(1000);
+    expect(totals.successful).toBe(900);
+    expect(totals.failed).toBe(100);
+    expect(totals.successRate).toBeCloseTo(90);
   });
 });

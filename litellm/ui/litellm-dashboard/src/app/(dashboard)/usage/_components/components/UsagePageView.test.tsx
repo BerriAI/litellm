@@ -813,6 +813,28 @@ describe("UsagePage", () => {
     expect(screen.queryByTestId("gateway-requests-by-endpoint")).not.toBeInTheDocument();
   });
 
+  it("should fall back to the spend-derived count when the gateway endpoint returns zero requests", async () => {
+    const emptyGatewayActivity = {
+      total_successful_requests: 0,
+      total_failed_requests: 0,
+      by_date: [],
+      by_route: [],
+    };
+    mockGatewayDailyActivityCall.mockResolvedValue(emptyGatewayActivity);
+
+    renderWithProviders(<UsagePage {...defaultProps} />);
+
+    await waitFor(() => {
+      expect(mockGatewayDailyActivityCall).toHaveBeenCalled();
+    });
+    await waitFor(() => {
+      expect(totalRequestsCell()).toHaveTextContent("1,500");
+    });
+    expect(totalRequestsCell()).toHaveTextContent("1,450 ok");
+    expect(totalRequestsCell()).toHaveTextContent("50 failed");
+    expect(screen.queryByTestId("gateway-requests-by-endpoint")).not.toBeInTheDocument();
+  });
+
   it("should not request deployment-wide gateway counts for a non-admin", async () => {
     mockUseAuthorized.mockReturnValue(nonAdminSession);
 

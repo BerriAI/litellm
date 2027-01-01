@@ -3,7 +3,7 @@ import type { DailyData, SpendMetrics } from "@/components/UsagePage/types";
 import i18n from "@/i18n/i18n";
 import { stackedUsageColor } from "@/components/shared/charts/stackedUsagePalette";
 import { EMPTY_DAILY_ACTIVITY_METADATA, type DailyActivityMetadata } from "@/components/UsagePage/dailyActivityApi";
-import type { GatewayActivity } from "../gatewayActivity";
+import { hasGatewayRequests, type GatewayActivity } from "../gatewayActivity";
 import { subscriptionCoveredProviders } from "../SubscriptionCost/types";
 
 export type BreakdownDimension = "models" | "model_groups" | "providers";
@@ -278,12 +278,13 @@ export interface OverviewTotals {
 export const overviewTotals = (raw: DailyActivityMetadata, gateway: GatewayActivity | null): OverviewTotals => {
   // The schema marks every total optional; filling the defaults once keeps the arithmetic below plain.
   const metadata = { ...EMPTY_DAILY_ACTIVITY_METADATA, ...raw };
-  const successful = gateway?.total_successful_requests ?? metadata.total_successful_requests;
-  const failed = gateway?.total_failed_requests ?? metadata.total_failed_requests;
+  const activeGateway = hasGatewayRequests(gateway) ? gateway : null;
+  const successful = activeGateway ? activeGateway.total_successful_requests : metadata.total_successful_requests;
+  const failed = activeGateway ? activeGateway.total_failed_requests : metadata.total_failed_requests;
   const timed = metadata.total_timed_requests;
   return {
     spend: metadata.total_spend,
-    requests: gateway ? successful + failed : metadata.total_api_requests,
+    requests: activeGateway ? successful + failed : metadata.total_api_requests,
     successful,
     failed,
     tokens: metadata.total_tokens,
