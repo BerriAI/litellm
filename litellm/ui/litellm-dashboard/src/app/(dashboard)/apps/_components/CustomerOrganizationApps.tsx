@@ -2,14 +2,13 @@
 
 import { useState } from "react";
 import { Button } from "@/components/ui/button";
-import { CustomerBudgetDialog } from "../../customers/_components/CustomerBudgetDialog";
+import { FormDialog } from "@/components/shared/form/FormDialog";
 import { SearchSelect } from "@/components/shared/SearchSelect";
 import { DataTablePagination, useUrlTableState } from "@/components/shared/DataTable";
 import { ErrorState } from "@/components/shared/ErrorState";
 import { useQueries, useQuery } from "@tanstack/react-query";
 import { useTranslation } from "react-i18next";
 import { extractProxyErrorMessage } from "@/lib/http/client";
-import { cn } from "@/lib/cva.config";
 import { uiHref } from "@/utils/uiHref";
 import {
   appDefinitionKey,
@@ -108,15 +107,18 @@ export default function CustomerOrganizationApps({
           }}
         />
       )}
-      <CustomerBudgetDialog
+      <FormDialog
         open={adding}
-        onClose={closeDialog}
-        pending={pending}
+        onOpenChange={(next) => {
+          if (!next) closeDialog();
+        }}
+        isSubmitting={pending}
         title={t("apps.customerAppBudget", { customer: organizationAlias || organizationId })}
         description={t("apps.customerAppBudgetDescription")}
-        className="sm:max-w-2xl"
+        titleClassName="text-xl"
+        contentClassName="max-h-[85vh] overflow-y-auto sm:max-w-2xl"
       >
-        <div className={cn("shrink-0 px-6 pt-6", !selected && "pb-6")}>
+        <div>
           {resourceType && (
             <OrganizationAppPicker resources={resources} selected={selected} pending={pending} onChange={setSelected} />
           )}
@@ -132,7 +134,7 @@ export default function CustomerOrganizationApps({
             onClose={closeDialog}
           />
         )}
-      </CustomerBudgetDialog>
+      </FormDialog>
       {editing && (
         <AppOrganizationBudgetDialog
           app={editing}
