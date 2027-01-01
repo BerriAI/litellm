@@ -356,10 +356,15 @@ def _is_a_bedrock_turn_of_reasoning_alone(
 
 _HISTORY_REPLAY_PROVIDERS: Final = frozenset({"openai", "azure"})
 _SYSTEM_INPUT_PROVIDERS: Final = frozenset({"openai", "azure", "azure_ai", "bedrock_mantle"})
+_DEVELOPER_INPUT_PROVIDERS: Final = frozenset({LlmProviders.OPENAI.value})
 _PREVIOUS_RESPONSE_ID_UNSUPPORTED: Final = (
     "`previous_response_id` is only supported on the Responses API (`/v1/responses`). Continue the stored "
     "response there, or send the earlier turns in `messages`."
 )
+
+
+def system_input_role_for(provider: str | None) -> Literal["system", "developer"]:
+    return "developer" if provider in _DEVELOPER_INPUT_PROVIDERS else "system"
 
 
 def replays_responses_history(provider: str | None) -> bool:
@@ -1609,6 +1614,7 @@ class LiteLLMResponsesTransformationHandler(CompletionTransformationBridge):
         keep_prompt_cache_breakpoints: bool = False,
         keep_system_order: bool = False,
         preserve_system_instructions: bool = True,
+        system_input_role: Literal["system", "developer"] = "system",
         replay_tool_search: bool = False,
         include_namespace: bool = False,
         replay_to: ReasoningReplayTarget | None = None,
@@ -1620,6 +1626,7 @@ class LiteLLMResponsesTransformationHandler(CompletionTransformationBridge):
             target_trims_breakpoints=target_trims_breakpoints,
             keep_system_order=keep_system_order,
             preserve_system_instructions=preserve_system_instructions,
+            system_input_role=system_input_role,
             replay_tool_search=replay_tool_search,
             include_namespace=include_namespace,
             replay_to=replay_to,
@@ -1640,6 +1647,7 @@ class LiteLLMResponsesTransformationHandler(CompletionTransformationBridge):
         target_trims_breakpoints: bool = True,
         keep_system_order: bool = False,
         preserve_system_instructions: bool = True,
+        system_input_role: Literal["system", "developer"] = "system",
         replay_tool_search: bool = False,
         include_namespace: bool = False,
         replay_to: ReasoningReplayTarget | None = None,
@@ -1689,7 +1697,7 @@ class LiteLLMResponsesTransformationHandler(CompletionTransformationBridge):
                     input_items.append(
                         {
                             "type": "message",
-                            "role": role,
+                            "role": system_input_role,
                             "content": self._convert_content_to_responses_format(
                                 content,
                                 role,
@@ -1978,6 +1986,7 @@ class LiteLLMResponsesTransformationHandler(CompletionTransformationBridge):
             _is_system_string(message) and not _is_system_string(bridged)
             for message, bridged in zip(source_messages, bridged_messages, strict=True)
         )
+        system_input_role: Final = system_input_role_for(provider)
         converted_input_items, converted_instructions = self.convert_chat_completion_messages_to_responses_api(
             _tool_references_as_text(bridged_messages) if provider == "bedrock" else bridged_messages,
             drop_params=bool(litellm_params.get("drop_params") or litellm.drop_params),
@@ -1985,6 +1994,7 @@ class LiteLLMResponsesTransformationHandler(CompletionTransformationBridge):
             keep_prompt_cache_breakpoints=supports_prompt_cache_breakpoint,
             keep_system_order=marked_a_system_string,
             preserve_system_instructions=preserve_system_instructions or not supports_system_input,
+            system_input_role=system_input_role,
             replay_tool_search=_requests_tool_search(cast(object, optional_params)),  # cast-ok: upcast
             include_namespace=True,
             replay_to=ReasoningReplayTarget(origin=reasoning_origin_for(provider, model)),
@@ -2010,7 +2020,7 @@ class LiteLLMResponsesTransformationHandler(CompletionTransformationBridge):
             [
                 {
                     "type": "message",
-                    "role": "system",
+                    "role": system_input_role,
                     "content": [{"type": "input_text", "text": converted_instructions}],
                 },
                 *target_input_items,

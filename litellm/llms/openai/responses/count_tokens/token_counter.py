@@ -256,6 +256,7 @@ def _chat_bridge_keeps_system_in_instructions(request_params: Mapping[str, objec
 def _chat_bridge_request_parts(
     parts: ResponsesCountRequestParts, request_params: Mapping[str, object], ends_in_responses: bool
 ) -> ResponsesCountRequestParts:
+    from litellm.completion_extras.litellm_responses_transformation.transformation import system_input_role_for
     from litellm.responses.bridge_check import chat_bridge_instructions
 
     input_items, system_instructions, tools, text = parts
@@ -270,7 +271,7 @@ def _chat_bridge_request_parts(
         )
     system_item: Final = {
         "type": "message",
-        "role": "system",
+        "role": system_input_role_for(LlmProviders.OPENAI.value),
         "content": [{"type": "input_text", "text": system_instructions}],
     }
     return OpenAICountTokensConfig.count_request_parts([system_item, *input_items], caller, tools, text)
@@ -323,6 +324,7 @@ def _bridged_chat_request_parts(
     from litellm.completion_extras.litellm_responses_transformation.transformation import (
         LiteLLMResponsesTransformationHandler,
         replays_responses_history,
+        system_input_role_for,
     )
     from litellm.utils import cleanup_none_field_in_message
 
@@ -338,6 +340,7 @@ def _bridged_chat_request_parts(
                 drop_params=True,
                 target_trims_breakpoints=drops_unsupported_params(request_params.get("drop_params")),
                 preserve_system_instructions=_chat_bridge_keeps_system_in_instructions(request_params),
+                system_input_role=system_input_role_for(LlmProviders.OPENAI.value),
                 include_namespace=True,
                 replay_openai_history=replays_responses_history(LlmProviders.OPENAI.value),
             )
