@@ -12,12 +12,13 @@ import (
 const endpointOrganizationList = "/organization/list"
 
 type organizationBudget struct {
-	MaxBudget           *float64 `json:"max_budget"`
-	SoftBudget          *float64 `json:"soft_budget"`
-	TPMLimit            *int     `json:"tpm_limit"`
-	RPMLimit            *int     `json:"rpm_limit"`
-	MaxParallelRequests *int     `json:"max_parallel_requests"`
-	BudgetDuration      string   `json:"budget_duration"`
+	ModelMaxBudget      map[string]interface{} `json:"model_max_budget"`
+	MaxBudget           *float64               `json:"max_budget"`
+	SoftBudget          *float64               `json:"soft_budget"`
+	TPMLimit            *int                   `json:"tpm_limit"`
+	RPMLimit            *int                   `json:"rpm_limit"`
+	MaxParallelRequests *int                   `json:"max_parallel_requests"`
+	BudgetDuration      string                 `json:"budget_duration"`
 }
 
 type organizationDetail struct {
@@ -63,6 +64,11 @@ func dataSourceLiteLLMOrganization() *schema.Resource {
 				Type:     schema.TypeMap,
 				Computed: true,
 				Elem:     &schema.Schema{Type: schema.TypeString},
+			},
+			"max_budget_alert_emails": {
+				Type:        schema.TypeString,
+				Computed:    true,
+				Description: "JSON object mapping whole-number budget percentages (1 to 100) to recipient email lists for organization spend threshold alerts.",
 			},
 			"max_budget": {
 				Type:     schema.TypeFloat,
@@ -133,13 +139,10 @@ func organizationSetDetail(d *schema.ResourceData, org organizationDetail) {
 	d.Set("models", org.Models)
 	d.Set("spend", org.Spend)
 
-	metadata := map[string]string{}
-	for k, v := range org.Metadata {
-		if s, ok := v.(string); ok {
-			metadata[k] = s
-		}
+	d.Set("metadata", organizationStringMetadata(org.Metadata))
+	if alertEmails, err := encodeOrganizationMaxBudgetAlertEmails(org.Metadata[organizationMaxBudgetAlertEmailsKey]); err == nil {
+		d.Set(organizationMaxBudgetAlertEmailsKey, alertEmails)
 	}
-	d.Set("metadata", metadata)
 
 	if org.Budget != nil {
 		if org.Budget.MaxBudget != nil {

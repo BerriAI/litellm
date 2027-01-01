@@ -198,6 +198,167 @@ func TestTeamBudgetLimitsLifecycle(t *testing.T) {
 	update(drifted, clearedConfig, []interface{}{})
 }
 
+func TestTeamBatchAllocationsAndMCPRankingRoundTrip(t *testing.T) {
+	var captured map[string]interface{}
+	srv := newTeamTestServer(t, &captured, `{
+		"team_id":"example",
+		"team_info":{
+			"team_id":"example",
+			"metadata":{"model_batch_enqueued_token_limit":{"example-model":1000}},
+			"object_permission":{"mcp_tool_search_ranking":"embedding","mcp_tool_search_embedding_model":"example-embedding"}
+		}
+	}`)
+	defer srv.Close()
+	d := schema.TestResourceDataRaw(t, ResourceLiteLLMTeam().Schema, map[string]interface{}{
+		"team_id": "example", "team_alias": "example",
+		"model_batch_enqueued_token_limit": map[string]interface{}{"example-model": 2000},
+		"mcp_tool_search_ranking":          "embedding", "mcp_tool_search_embedding_model": "example-embedding",
+	})
+	if err := resourceLiteLLMTeamCreate(d, NewClient(srv.URL, "<API_KEY>", true)); err != nil {
+		t.Fatal(err)
+	}
+	metadata, _ := captured["metadata"].(map[string]interface{})
+	allocations, _ := metadata["model_batch_enqueued_token_limit"].(map[string]interface{})
+	if allocations["example-model"] != float64(2000) {
+		t.Fatalf("batch allocations payload = %#v", metadata)
+	}
+	permission, _ := captured["object_permission"].(map[string]interface{})
+	if permission["mcp_tool_search_ranking"] != "embedding" || permission["mcp_tool_search_embedding_model"] != "example-embedding" {
+		t.Fatalf("MCP tool search payload = %#v", permission)
+	}
+	if got := d.Get("model_batch_enqueued_token_limit").(map[string]interface{})["example-model"]; got != 1000 {
+		t.Fatalf("batch allocation in state = %v", got)
+	}
+	if got := d.Get("mcp_tool_search_embedding_model"); got != "example-embedding" {
+		t.Fatalf("MCP embedding model in state = %v", got)
+	}
+}
+
+func TestTeamAndProjectPlansPreserveOrExplicitlyClearBatchAllocations(t *testing.T) {
+	for _, tc := range []struct {
+		name           string
+		res            *schema.Resource
+		config         map[string]interface{}
+		patchSupported bool
+	}{
+		{"team", ResourceLiteLLMTeam(), map[string]interface{}{"team_alias": "example", "metadata": map[string]interface{}{"owner": "example"}}, true},
+		{"team_legacy_fallback", ResourceLiteLLMTeam(), map[string]interface{}{"team_alias": "example", "metadata": map[string]interface{}{"owner": "example"}}, false},
+		{"project", resourceLiteLLMProject(), map[string]interface{}{"team_id": "example", "metadata": map[string]interface{}{"owner": "example"}}, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			d := schema.TestResourceDataRaw(t, tc.res.Schema, tc.config)
+			d.SetId("example")
+			if err := d.Set(batchTokenAllocations, map[string]int{"example-model": 1000}); err != nil {
+				t.Fatal(err)
+			}
+			state := d.State()
+			for _, clear := range []bool{false, true} {
+				if clear {
+					tc.config[batchTokenAllocations] = map[string]interface{}{}
+				}
+				diff, err := tc.res.Diff(context.Background(), state, terraform.NewResourceConfigRaw(tc.config), nil)
+				if err != nil {
+					t.Fatal(err)
+				}
+				planned, err := schema.InternalMap(tc.res.Schema).Data(state, diff)
+				if err != nil {
+					t.Fatal(err)
+				}
+				var captured map[string]interface{}
+				srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					switch {
+					case r.Method == http.MethodPatch && r.URL.Path == "/team/example":
+						if !tc.patchSupported {
+							w.WriteHeader(http.StatusNotFound)
+							return
+						}
+						if err := json.NewDecoder(r.Body).Decode(&captured); err != nil {
+							t.Errorf("decode patch payload: %v", err)
+						}
+						w.Write([]byte(`{}`))
+					case r.URL.Path == endpointTeamInfo:
+						w.Write([]byte(`{"team_info":{"team_id":"example","metadata":{"model_batch_enqueued_token_limit":{"example-model":1000}}}}`))
+					case r.URL.Path == endpointProjectInfo:
+						w.Write([]byte(`{"project_id":"example","metadata":{"model_batch_enqueued_token_limit":{"example-model":1000}}}`))
+					case r.URL.Path == endpointTeamUpdate || r.URL.Path == endpointProjectUpdate:
+						if err := json.NewDecoder(r.Body).Decode(&captured); err != nil {
+							t.Errorf("decode update payload: %v", err)
+						}
+						w.Write([]byte(`{}`))
+					case r.URL.Path == endpointTeamPermissionsList:
+						w.Write([]byte(`{}`))
+					default:
+						t.Errorf("unexpected request: %s %s", r.Method, r.URL.Path)
+						w.WriteHeader(http.StatusNotFound)
+					}
+				}))
+				err = tc.res.Update(planned, NewClient(srv.URL, "<API_KEY>", true))
+				srv.Close()
+				if err != nil {
+					t.Fatal(err)
+				}
+				metadata, _ := captured["metadata"].(map[string]interface{})
+				if tc.patchSupported && !clear {
+					if got, present := metadata[batchTokenAllocations]; present {
+						t.Errorf("PATCH without change sent allocation payload = %#v, want omitted", got)
+					}
+					continue
+				}
+				if tc.patchSupported && clear {
+					got, present := metadata[batchTokenAllocations]
+					if !present || got != nil {
+						t.Errorf("PATCH explicit clear sent allocation payload present=%v val=%#v, want nil", present, got)
+					}
+					continue
+				}
+				want := map[string]interface{}{"example-model": float64(1000)}
+				if clear {
+					want = map[string]interface{}{}
+				}
+				if got := metadata[batchTokenAllocations]; !reflect.DeepEqual(got, want) {
+					t.Errorf("explicit clear = %v, allocation payload = %#v, want %#v", clear, got, want)
+				}
+			}
+		})
+	}
+
+	t.Run("team_patch_removes_deleted_model_key_with_null", func(t *testing.T) {
+		res := ResourceLiteLLMTeam()
+		d := schema.TestResourceDataRaw(t, res.Schema, map[string]interface{}{
+			"team_alias": "example",
+			"metadata":   map[string]interface{}{"owner": "example"},
+		})
+		d.SetId("example")
+		if err := d.Set(batchTokenAllocations, map[string]int{"model-a": 1000, "model-b": 2000}); err != nil {
+			t.Fatal(err)
+		}
+		state := d.State()
+		diff, err := res.Diff(context.Background(), state, terraform.NewResourceConfigRaw(map[string]interface{}{
+			"team_alias":          "example",
+			"metadata":            map[string]interface{}{"owner": "example"},
+			batchTokenAllocations: map[string]interface{}{"model-a": 500},
+		}), nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		planned, err := schema.InternalMap(res.Schema).Data(state, diff)
+		if err != nil {
+			t.Fatal(err)
+		}
+		patch := buildTeamMetadataPatch(planned)
+		got, ok := patch[batchTokenAllocations].(map[string]interface{})
+		if !ok {
+			t.Fatalf("expected nested patch map, got %#v", patch[batchTokenAllocations])
+		}
+		if got["model-a"] != 500 {
+			t.Errorf("model-a = %#v, want 500", got["model-a"])
+		}
+		if val, present := got["model-b"]; !present || val != nil {
+			t.Errorf("model-b present=%v val=%#v, want explicit nil to delete via merge patch", present, val)
+		}
+	})
+}
+
 func TestTeamCreateSendsConfiguredTeamID(t *testing.T) {
 	var captured map[string]interface{}
 	srv := newTeamTestServer(t, &captured, `{"team_id":"platform-team","team_info":{"team_id":"platform-team","team_alias":"platform"},"keys":[],"team_memberships":[]}`)

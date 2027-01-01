@@ -37,7 +37,18 @@ func TestDataSourceMCPServerRead(t *testing.T) {
 			"created_at": "2026-01-01T00:00:00Z",
 			"created_by": "admin",
 			"updated_at": "2026-02-01T00:00:00Z",
-			"updated_by": "admin"
+			"updated_by": "admin",
+			"auth_profiles": [
+				{"id": "bot-static", "auth_type": "bearer_token"},
+				{
+					"id": "bot-oauth",
+					"auth_type": "oauth2",
+					"oauth2_flow": "client_credentials",
+					"token_url": "https://idp.example.com/token",
+					"scopes": ["read", "write"],
+					"token_endpoint_auth_method": "client_secret_basic"
+				}
+			]
 		}`))
 	}))
 	defer srv.Close()
@@ -84,6 +95,22 @@ func TestDataSourceMCPServerRead(t *testing.T) {
 	if len(headers) != 1 || headers[0] != "x-request-id" {
 		t.Errorf("unexpected extra headers: %v", headers)
 	}
+	profiles := d.Get("auth_profiles").([]interface{})
+	if len(profiles) != 2 {
+		t.Fatalf("expected 2 auth_profiles, got %v", profiles)
+	}
+	p0 := profiles[0].(map[string]interface{})
+	if p0["id"] != "bot-static" || p0["auth_type"] != "bearer_token" {
+		t.Errorf("unexpected first auth_profile: %v", p0)
+	}
+	p1 := profiles[1].(map[string]interface{})
+	if p1["id"] != "bot-oauth" || p1["oauth2_flow"] != "client_credentials" || p1["token_url"] != "https://idp.example.com/token" || p1["token_endpoint_auth_method"] != "client_secret_basic" {
+		t.Errorf("unexpected second auth_profile: %v", p1)
+	}
+	scopes := p1["scopes"].([]interface{})
+	if len(scopes) != 2 || scopes[0] != "read" || scopes[1] != "write" {
+		t.Errorf("unexpected auth_profile scopes: %v", scopes)
+	}
 }
 
 func TestDataSourceMCPServerReadNotFound(t *testing.T) {
@@ -113,8 +140,8 @@ func TestDataSourceMCPServersRead(t *testing.T) {
 		}
 		w.Header().Set("Content-Type", "application/json")
 		w.Write([]byte(`[
-			{"server_id": "srv-1", "server_name": "one", "url": "https://one.example.com", "transport": "http", "status": "healthy", "allow_all_keys": false},
-			{"server_id": "srv-2", "server_name": "two", "url": "https://two.example.com", "transport": "sse", "status": "unknown", "allow_all_keys": true}
+			{"server_id": "srv-1", "server_name": "one", "url": "https://one.example.com", "transport": "http", "status": "healthy", "allow_all_keys": false, "auth_profiles": [{"id": "acct-1", "auth_type": "bearer_token"}]},
+			{"server_id": "srv-2", "server_name": "two", "url": "https://two.example.com", "transport": "sse", "status": "unknown", "allow_all_keys": true, "auth_profiles": "unreadable"}
 		]`))
 	}))
 	defer srv.Close()
@@ -143,8 +170,16 @@ func TestDataSourceMCPServersRead(t *testing.T) {
 	if first["server_name"] != "one" || first["transport"] != "http" || first["allow_all_keys"] != false {
 		t.Errorf("unexpected first server: %v", first)
 	}
+	firstProfiles := first["auth_profiles"].([]interface{})
+	if len(firstProfiles) != 1 || firstProfiles[0].(map[string]interface{})["id"] != "acct-1" {
+		t.Errorf("unexpected first server auth_profiles: %v", firstProfiles)
+	}
 	second := servers[1].(map[string]interface{})
 	if second["status"] != "unknown" || second["allow_all_keys"] != true {
 		t.Errorf("unexpected second server: %v", second)
+	}
+	secondProfiles := second["auth_profiles"].([]interface{})
+	if len(secondProfiles) != 0 {
+		t.Errorf("expected unreadable auth_profiles to decode as empty list, got %v", secondProfiles)
 	}
 }

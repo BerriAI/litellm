@@ -4,9 +4,11 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"reflect"
 	"testing"
 
 	"github.com/hashicorp/terraform-plugin-sdk/v2/helper/schema"
+	"github.com/hashicorp/terraform-plugin-sdk/v2/terraform"
 )
 
 func budgetInfoBody(budgetID string) []byte {
@@ -19,6 +21,8 @@ func budgetInfoBody(budgetID string) []byte {
 		"rpm_limit":             60,
 		"budget_duration":       "30d",
 		"model_max_budget":      map[string]interface{}{"gpt-4o": map[string]interface{}{"max_budget": 5.0}},
+		"model_tpm_limit":       map[string]interface{}{"gpt-4o": 400000},
+		"model_rpm_limit":       map[string]interface{}{"gpt-4o": 200},
 		"budget_reset_at":       "2026-09-01T00:00:00Z",
 	}})
 	return body
@@ -58,6 +62,8 @@ func TestResourceBudgetCreate_ServerGeneratedID(t *testing.T) {
 		"soft_budget":      80.0,
 		"tpm_limit":        1000,
 		"model_max_budget": `{"gpt-4o": {"max_budget": 5.0}}`,
+		"model_tpm_limit":  map[string]interface{}{"gpt-4o": 400000},
+		"model_rpm_limit":  map[string]interface{}{"gpt-4o": 200},
 	})
 
 	if err := resourceLiteLLMBudgetCreate(d, NewClient(srv.URL, "test-key", true)); err != nil {
@@ -82,6 +88,12 @@ func TestResourceBudgetCreate_ServerGeneratedID(t *testing.T) {
 	}
 	if _, ok := mmb["gpt-4o"]; !ok {
 		t.Errorf("expected gpt-4o key in model_max_budget, got %v", mmb)
+	}
+	if got := createPayload["model_tpm_limit"]; !reflect.DeepEqual(got, map[string]interface{}{"gpt-4o": float64(400000)}) {
+		t.Errorf("expected model_tpm_limit in payload, got %#v", got)
+	}
+	if got := createPayload["model_rpm_limit"]; !reflect.DeepEqual(got, map[string]interface{}{"gpt-4o": float64(200)}) {
+		t.Errorf("expected model_rpm_limit in payload, got %#v", got)
 	}
 	if got := d.Get("budget_reset_at").(string); got != "2026-09-01T00:00:00Z" {
 		t.Errorf("expected budget_reset_at from read, got %q", got)
@@ -161,6 +173,12 @@ func TestResourceBudgetRead_MapsFields(t *testing.T) {
 	if _, ok := mmb["gpt-4o"]; !ok {
 		t.Errorf("expected gpt-4o key in model_max_budget state, got %v", mmb)
 	}
+	if got := d.Get("model_tpm_limit"); !reflect.DeepEqual(got, map[string]interface{}{"gpt-4o": 400000}) {
+		t.Errorf("expected model_tpm_limit {gpt-4o: 400000}, got %#v", got)
+	}
+	if got := d.Get("model_rpm_limit"); !reflect.DeepEqual(got, map[string]interface{}{"gpt-4o": 200}) {
+		t.Errorf("expected model_rpm_limit {gpt-4o: 200}, got %#v", got)
+	}
 }
 
 func TestResourceBudgetRead_EmptyListClearsID(t *testing.T) {
@@ -236,6 +254,104 @@ func TestResourceBudgetUpdate_SendsPayload(t *testing.T) {
 	}
 	if got := updatePayload["rpm_limit"]; got != 120.0 {
 		t.Errorf("expected rpm_limit 120 in payload, got %v", got)
+	}
+	for _, field := range []string{"model_max_budget", "model_tpm_limit", "model_rpm_limit"} {
+		if _, present := updatePayload[field]; present {
+			t.Errorf("expected unchanged %s to be omitted from update payload, got %#v", field, updatePayload[field])
+		}
+	}
+}
+
+func TestResourceBudgetUpdate_ClearsPerModelLimitsWithNull(t *testing.T) {
+	var updatePayload map[string]interface{}
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/budget/update":
+			if err := json.NewDecoder(r.Body).Decode(&updatePayload); err != nil {
+				t.Fatalf("failed to decode update payload: %v", err)
+			}
+			w.Write([]byte(`{"budget_id": "bud-clear"}`))
+		case "/budget/info":
+			body, _ := json.Marshal([]map[string]interface{}{{
+				"budget_id":        "bud-clear",
+				"max_budget":       100.0,
+				"model_max_budget": map[string]interface{}{},
+				"model_tpm_limit":  nil,
+				"model_rpm_limit":  nil,
+			}})
+			w.Write(body)
+		default:
+			t.Errorf("unexpected request to %s", r.URL.Path)
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+
+	state := &terraform.InstanceState{
+		ID: "bud-clear",
+		Attributes: map[string]string{
+			"max_budget":             "100",
+			"model_max_budget":       `{"gpt-4o":{"max_budget":5}}`,
+			"model_tpm_limit.%":      "1",
+			"model_tpm_limit.gpt-4o": "400000",
+			"model_rpm_limit.%":      "1",
+			"model_rpm_limit.gpt-4o": "200",
+		},
+	}
+	diff := &terraform.InstanceDiff{
+		Attributes: map[string]*terraform.ResourceAttrDiff{
+			"model_max_budget":       {Old: `{"gpt-4o":{"max_budget":5}}`, New: "", NewRemoved: true},
+			"model_tpm_limit.%":      {Old: "1", New: "0"},
+			"model_tpm_limit.gpt-4o": {Old: "400000", New: "", NewRemoved: true},
+			"model_rpm_limit.%":      {Old: "1", New: "0"},
+			"model_rpm_limit.gpt-4o": {Old: "200", New: "", NewRemoved: true},
+		},
+	}
+	d, err := schema.InternalMap(resourceLiteLLMBudget().Schema).Data(state, diff)
+	if err != nil {
+		t.Fatalf("failed to build resource data: %v", err)
+	}
+	if err := resourceLiteLLMBudgetUpdate(d, NewClient(srv.URL, "test-key", true)); err != nil {
+		t.Fatalf("update failed: %v", err)
+	}
+
+	for _, field := range []string{"model_max_budget", "model_tpm_limit", "model_rpm_limit"} {
+		val, present := updatePayload[field]
+		if !present || val != nil {
+			t.Errorf("expected %s=null in update payload, got present=%v val=%#v", field, present, val)
+		}
+	}
+	if got := d.Get("model_max_budget").(string); got != "" {
+		t.Errorf("expected model_max_budget to be cleared in state, got %q", got)
+	}
+	if got := d.Get("model_tpm_limit").(map[string]interface{}); len(got) != 0 {
+		t.Errorf("expected model_tpm_limit to be cleared in state, got %#v", got)
+	}
+	if got := d.Get("model_rpm_limit").(map[string]interface{}); len(got) != 0 {
+		t.Errorf("expected model_rpm_limit to be cleared in state, got %#v", got)
+	}
+}
+
+func TestResourceBudgetModelMaxBudgetValidationAndEmptyConvergence(t *testing.T) {
+	if !budgetModelMaxBudgetSuppressEquivalentJSON("model_max_budget", "", "{}", nil) {
+		t.Fatal("expected empty string and {} to be equivalent")
+	}
+	if !budgetModelMaxBudgetSuppressEquivalentJSON("model_max_budget", "{}", "", nil) {
+		t.Fatal("expected {} and empty string to be equivalent")
+	}
+	if budgetModelMaxBudgetSuppressEquivalentJSON("model_max_budget", `{"gpt-4o":{"max_budget":5}}`, "{}", nil) {
+		t.Fatal("expected non-empty object and {} not to be equivalent")
+	}
+	if _, errs := validateBudgetModelMaxBudget(`{"gpt-4o":{"max_budget":5}}`, "model_max_budget"); len(errs) != 0 {
+		t.Fatalf("expected valid object to pass validation, got %v", errs)
+	}
+	if _, errs := validateBudgetModelMaxBudget(`{}`, "model_max_budget"); len(errs) != 0 {
+		t.Fatalf("expected empty object to pass validation, got %v", errs)
+	}
+	for _, invalid := range []string{`[]`, `123`, `"text"`, `true`, `null`, `not-json`} {
+		if _, errs := validateBudgetModelMaxBudget(invalid, "model_max_budget"); len(errs) == 0 {
+			t.Errorf("expected validation error for non-object JSON %s", invalid)
+		}
 	}
 }
 

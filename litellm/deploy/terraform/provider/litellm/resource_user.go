@@ -276,6 +276,8 @@ func setUserStateFromInfo(d *schema.ResourceData, info map[string]interface{}) {
 	for _, key := range []string{"tpm_limit", "rpm_limit", "max_parallel_requests"} {
 		if v, ok := info[key].(float64); ok {
 			d.Set(key, int(v))
+		} else if key == "max_parallel_requests" {
+			d.Set(key, 0)
 		}
 	}
 	for _, key := range []string{"teams", "models"} {
@@ -298,6 +300,11 @@ func resourceLiteLLMUserUpdate(d *schema.ResourceData, m interface{}) error {
 
 	userData := buildUserData(d)
 	userData["user_id"] = d.Id()
+	if d.HasChange("max_parallel_requests") {
+		if _, set := userData["max_parallel_requests"]; !set {
+			userData["max_parallel_requests"] = nil
+		}
+	}
 
 	log.Printf("[DEBUG] Update user request payload: %+v", userData)
 
@@ -342,12 +349,20 @@ func buildUserData(d *schema.ResourceData) map[string]interface{} {
 
 	for _, key := range []string{
 		"user_email", "user_alias", "user_role", "teams", "models", "max_budget",
-		"budget_duration", "tpm_limit", "rpm_limit", "max_parallel_requests",
+		"budget_duration", "tpm_limit", "rpm_limit",
 		"metadata", "key_alias", "aliases", "config", "permissions", "guardrails",
 	} {
 		if v, ok := d.GetOk(key); ok {
 			userData[key] = v
 		}
+	}
+
+	if configured, hasRaw := attrConfigured(d, "max_parallel_requests"); hasRaw {
+		if configured {
+			userData["max_parallel_requests"] = d.Get("max_parallel_requests").(int)
+		}
+	} else if v, ok := d.GetOk("max_parallel_requests"); ok {
+		userData["max_parallel_requests"] = v
 	}
 
 	if v, ok := d.GetOk("model_max_budget"); ok {

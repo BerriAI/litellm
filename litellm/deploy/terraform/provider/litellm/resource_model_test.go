@@ -850,6 +850,34 @@ func TestResourceLiteLLMModelUpdateSkipsPatchWhenDisplayNameUnchanged(t *testing
 	}
 }
 
+func TestModelBatchTokenLimitRoundTrip(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodPost {
+			var request map[string]interface{}
+			if err := json.NewDecoder(r.Body).Decode(&request); err != nil {
+				t.Errorf("decode model request: %v", err)
+			}
+			info, ok := request["model_info"].(map[string]interface{})
+			if !ok || info["batch_enqueued_token_limit"] != float64(1000) {
+				t.Errorf("request model_info = %#v", request["model_info"])
+			}
+		}
+		w.Write([]byte(`{"data":[{"model_name":"example","litellm_params":{"model":"openai/example"},"model_info":{"batch_enqueued_token_limit":2000}}]}`))
+	}))
+	defer srv.Close()
+	res := resourceLiteLLMModel()
+	d := schema.TestResourceDataRaw(t, res.Schema, map[string]interface{}{
+		"model_name": "example", "custom_llm_provider": "openai", "base_model": "example",
+		"batch_enqueued_token_limit": 1000,
+	})
+	if err := resourceLiteLLMModelCreate(d, NewClient(srv.URL, "<API_KEY>", true)); err != nil {
+		t.Fatal(err)
+	}
+	if got := d.Get("batch_enqueued_token_limit"); got != 2000 {
+		t.Fatalf("batch_enqueued_token_limit in state = %v", got)
+	}
+}
+
 func TestResourceLiteLLMModel_ModeValidation(t *testing.T) {
 	validateMode := resourceLiteLLMModel().Schema["mode"].ValidateFunc
 
@@ -1787,5 +1815,215 @@ func TestResourceLiteLLMModelRecreateSendsOnlyConfiguredAccessGroups(t *testing.
 				t.Errorf("recreate sent access_groups %v, want %v", got, tc.want)
 			}
 		})
+	}
+}
+
+func TestResourceLiteLLMModelCodexPriority(t *testing.T) {
+	cases := []struct {
+		name     string
+		config   cty.Value
+		wantSent bool
+		wantVal  float64
+	}{
+		{name: "explicit zero", config: cty.NumberIntVal(0), wantSent: true, wantVal: 0},
+		{name: "positive", config: cty.NumberIntVal(10), wantSent: true, wantVal: 10},
+		{name: "negative", config: cty.NumberIntVal(-5), wantSent: true, wantVal: -5},
+		{name: "omitted", config: cty.NullVal(cty.Number), wantSent: false},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			var createPayload map[string]interface{}
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				modelInfo := map[string]interface{}{
+					"id":         "model-123",
+					"db_model":   true,
+					"base_model": "gpt-5",
+					"tier":       "free",
+					"mode":       "chat",
+				}
+				if tc.wantSent {
+					modelInfo["codex_priority"] = int(tc.wantVal)
+				}
+				respBody, _ := json.Marshal(map[string]interface{}{
+					"model_name":     "codex-model",
+					"litellm_params": map[string]interface{}{"model": "openai/gpt-5", "custom_llm_provider": "openai"},
+					"model_info":     modelInfo,
+				})
+				switch r.URL.Path {
+				case "/model/new":
+					if err := json.NewDecoder(r.Body).Decode(&createPayload); err != nil {
+						t.Errorf("failed to decode create payload: %v", err)
+					}
+					w.Write(respBody)
+				case "/model/info":
+					w.Write([]byte(`{"data":[` + string(respBody) + `]}`))
+				default:
+					t.Errorf("unexpected request: %s %s", r.Method, r.URL.Path)
+					w.WriteHeader(http.StatusNotFound)
+				}
+			}))
+			defer srv.Close()
+
+			res := resourceLiteLLMModel()
+			attrs := map[string]string{
+				"model_name":          "codex-model",
+				"custom_llm_provider": "openai",
+				"base_model":          "gpt-5",
+				"mode":                "chat",
+			}
+			diffAttrs := map[string]*terraform.ResourceAttrDiff{}
+			if tc.wantSent {
+				valStr := strconv.Itoa(int(tc.wantVal))
+				attrs["codex_priority"] = valStr
+				diffAttrs["codex_priority"] = &terraform.ResourceAttrDiff{New: valStr}
+			}
+			diff := &terraform.InstanceDiff{
+				Attributes: diffAttrs,
+				RawConfig:  cty.ObjectVal(map[string]cty.Value{"codex_priority": tc.config}),
+			}
+			d, err := schema.InternalMap(res.Schema).Data(&terraform.InstanceState{Attributes: attrs}, diff)
+			if err != nil {
+				t.Fatalf("data failed: %v", err)
+			}
+
+			if err := resourceLiteLLMModelCreate(d, NewClient(srv.URL, "test-key", true)); err != nil {
+				t.Fatalf("create failed: %v", err)
+			}
+
+			info := createPayload["model_info"].(map[string]interface{})
+			gotVal, sent := info["codex_priority"]
+			if sent != tc.wantSent {
+				t.Fatalf("codex_priority sent = %v (val=%v), want %v", sent, gotVal, tc.wantSent)
+			}
+			if tc.wantSent && gotVal != tc.wantVal {
+				t.Errorf("codex_priority = %v, want %v", gotVal, tc.wantVal)
+			}
+			if tc.wantSent && d.Get("codex_priority").(int) != int(tc.wantVal) {
+				t.Errorf("state codex_priority = %v, want %v", d.Get("codex_priority"), int(tc.wantVal))
+			}
+		})
+	}
+}
+
+func TestResourceLiteLLMModelCodexPriorityUpdateAndOmissionConvergence(t *testing.T) {
+	var updatePayloads []map[string]interface{}
+	storedPriority := 10
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/model/update":
+			var payload map[string]interface{}
+			if err := json.NewDecoder(r.Body).Decode(&payload); err != nil {
+				t.Errorf("failed to decode update payload: %v", err)
+			}
+			updatePayloads = append(updatePayloads, payload)
+			if info, ok := payload["model_info"].(map[string]interface{}); ok {
+				if v, ok := info["codex_priority"].(float64); ok {
+					storedPriority = int(v)
+				}
+			}
+		case "/model/info":
+		default:
+			t.Errorf("unexpected request: %s %s", r.Method, r.URL.Path)
+			w.WriteHeader(http.StatusNotFound)
+			return
+		}
+		respBody, _ := json.Marshal(map[string]interface{}{
+			"model_name":     "codex-model",
+			"litellm_params": map[string]interface{}{"model": "openai/gpt-5", "custom_llm_provider": "openai"},
+			"model_info": map[string]interface{}{
+				"id":             "model-123",
+				"db_model":       true,
+				"base_model":     "gpt-5",
+				"tier":           "free",
+				"mode":           "chat",
+				"codex_priority": storedPriority,
+			},
+		})
+		if r.URL.Path == "/model/info" {
+			w.Write([]byte(`{"data":[` + string(respBody) + `]}`))
+			return
+		}
+		w.Write(respBody)
+	}))
+	defer srv.Close()
+
+	client := NewClient(srv.URL, "<API_KEY>", true)
+	res := resourceLiteLLMModel()
+	state := &terraform.InstanceState{
+		ID: "model-123",
+		Attributes: map[string]string{
+			"model_name":          "codex-model",
+			"custom_llm_provider": "openai",
+			"base_model":          "gpt-5",
+			"tier":                "free",
+			"mode":                "chat",
+			"codex_priority":      "10",
+		},
+	}
+
+	omittedCfg := terraform.NewResourceConfigRaw(map[string]interface{}{
+		"model_name":          "codex-model",
+		"custom_llm_provider": "openai",
+		"base_model":          "gpt-5",
+		"tier":                "free",
+		"mode":                "chat",
+	})
+	omittedDiff, err := res.Diff(context.Background(), state, omittedCfg, client)
+	if err != nil {
+		t.Fatalf("diff with omitted codex_priority failed: %v", err)
+	}
+	if omittedDiff != nil && !omittedDiff.Empty() {
+		if _, hasPriorityDiff := omittedDiff.Attributes["codex_priority"]; hasPriorityDiff {
+			t.Fatalf("omitting codex_priority should not plan a diff, got %+v", omittedDiff.Attributes["codex_priority"])
+		}
+	}
+
+	zeroCfg := terraform.NewResourceConfigRaw(map[string]interface{}{
+		"model_name":          "codex-model",
+		"custom_llm_provider": "openai",
+		"base_model":          "gpt-5",
+		"tier":                "free",
+		"mode":                "chat",
+		"codex_priority":      0,
+	})
+	zeroDiff, err := res.Diff(context.Background(), state, zeroCfg, client)
+	if err != nil {
+		t.Fatalf("diff with explicit zero codex_priority failed: %v", err)
+	}
+	if zeroDiff == nil || zeroDiff.Attributes["codex_priority"] == nil {
+		t.Fatalf("explicit codex_priority = 0 should plan a diff from 10 to 0, got %+v", zeroDiff)
+	}
+	zeroDiff.RawConfig = cty.ObjectVal(map[string]cty.Value{
+		"codex_priority": cty.NumberIntVal(0),
+	})
+	dZero, err := schema.InternalMap(res.Schema).Data(state, zeroDiff)
+	if err != nil {
+		t.Fatalf("data for explicit zero update failed: %v", err)
+	}
+	if err := resourceLiteLLMModelUpdate(dZero, client); err != nil {
+		t.Fatalf("update with explicit zero codex_priority failed: %v", err)
+	}
+	if len(updatePayloads) != 1 {
+		t.Fatalf("expected 1 /model/update call, got %d", len(updatePayloads))
+	}
+	info := updatePayloads[0]["model_info"].(map[string]interface{})
+	if got, ok := info["codex_priority"]; !ok || got != float64(0) {
+		t.Fatalf("expected codex_priority=0 in /model/update payload, got present=%v val=%v", ok, got)
+	}
+	if dZero.Get("codex_priority").(int) != 0 {
+		t.Fatalf("expected state codex_priority=0, got %v", dZero.Get("codex_priority"))
+	}
+}
+
+func TestResourceLiteLLMModelReasoningEffortValidation(t *testing.T) {
+	validate := resourceLiteLLMModel().Schema["reasoning_effort"].ValidateFunc
+	for _, valid := range []string{"none", "minimal", "low", "medium", "high", "xhigh", "max", "default"} {
+		if _, errs := validate(valid, "reasoning_effort"); len(errs) != 0 {
+			t.Errorf("expected reasoning_effort %q to be valid, got %v", valid, errs)
+		}
+	}
+	if _, errs := validate("ultra", "reasoning_effort"); len(errs) == 0 {
+		t.Error("expected invalid reasoning_effort to fail validation")
 	}
 }

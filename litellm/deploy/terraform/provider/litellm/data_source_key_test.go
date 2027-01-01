@@ -34,6 +34,10 @@ func TestDataSourceKeyRead(t *testing.T) {
 				"max_parallel_requests": 5,
 				"budget_duration": "30d",
 				"metadata": {"env": "prod", "tags": ["alpha", "beta"]},
+				"object_permission": {
+					"mcp_servers": ["srv-1", "srv-2"],
+					"mcp_auth_profiles": {"srv-1": "acct-prod"}
+				},
 				"blocked": true,
 				"expires": "2027-01-01T00:00:00Z",
 				"created_at": "2026-01-01T00:00:00Z",
@@ -91,6 +95,14 @@ func TestDataSourceKeyRead(t *testing.T) {
 	if _, hasTags := metadata["tags"]; hasTags {
 		t.Errorf("non-string metadata value should not be in the metadata map: %v", metadata)
 	}
+	mcpServers := d.Get("mcp_servers").([]interface{})
+	if len(mcpServers) != 2 || mcpServers[0] != "srv-1" || mcpServers[1] != "srv-2" {
+		t.Errorf("unexpected mcp_servers: %v", mcpServers)
+	}
+	mcpProfiles := d.Get("mcp_auth_profiles").(map[string]interface{})
+	if len(mcpProfiles) != 1 || mcpProfiles["srv-1"] != "acct-prod" {
+		t.Errorf("unexpected mcp_auth_profiles: %v", mcpProfiles)
+	}
 }
 
 func TestDataSourceKeyReadNotFound(t *testing.T) {
@@ -131,8 +143,8 @@ func TestDataSourceKeysRead(t *testing.T) {
 		w.Header().Set("Content-Type", "application/json")
 		w.Write([]byte(`{
 			"keys": [
-				{"token": "tok-1", "key_alias": "a", "team_id": "team-1", "spend": 1.5, "max_budget": 10, "models": ["m1"], "blocked": false},
-				{"token": "tok-2", "key_alias": "b", "team_id": "team-1", "spend": 0, "blocked": true}
+				{"token": "tok-1", "key_alias": "a", "team_id": "team-1", "spend": 1.5, "max_budget": 10, "models": ["m1"], "object_permission": {"mcp_servers": ["srv-1"], "mcp_auth_profiles": {"srv-1": "acct-1"}}, "blocked": false},
+				{"token": "tok-2", "key_alias": "b", "team_id": "team-1", "spend": 0, "object_permission": {"mcp_servers": ["srv-2"], "mcp_auth_profiles": "unavailable"}, "blocked": true}
 			],
 			"total_count": 2,
 			"current_page": 2,
@@ -171,9 +183,17 @@ func TestDataSourceKeysRead(t *testing.T) {
 	if first["token_id"] != "tok-1" || first["key_alias"] != "a" || first["max_budget"] != 10.0 {
 		t.Errorf("unexpected first key: %v", first)
 	}
+	firstProfiles := first["mcp_auth_profiles"].(map[string]interface{})
+	if len(firstProfiles) != 1 || firstProfiles["srv-1"] != "acct-1" {
+		t.Errorf("unexpected first key mcp_auth_profiles: %v", firstProfiles)
+	}
 	second := keys[1].(map[string]interface{})
 	if second["blocked"] != true || second["max_budget"] != 0.0 {
 		t.Errorf("unexpected second key: %v", second)
+	}
+	secondProfiles := second["mcp_auth_profiles"].(map[string]interface{})
+	if len(secondProfiles) != 0 {
+		t.Errorf("expected unavailable mcp_auth_profiles to decode as empty map, got %v", secondProfiles)
 	}
 }
 

@@ -8,7 +8,6 @@ import (
 	"reflect"
 
 	"github.com/hashicorp/terraform-plugin-sdk/v2/helper/schema"
-	"github.com/hashicorp/terraform-plugin-sdk/v2/helper/validation"
 )
 
 const (
@@ -18,7 +17,40 @@ const (
 	endpointBudgetDelete = "/budget/delete"
 )
 
+func isEmptyJSONObject(s string) bool {
+	if s == "" {
+		return true
+	}
+	var parsed map[string]interface{}
+	return json.Unmarshal([]byte(s), &parsed) == nil && parsed != nil && len(parsed) == 0
+}
+
+func validateBudgetModelMaxBudget(v interface{}, k string) ([]string, []error) {
+	raw, ok := v.(string)
+	if !ok {
+		return nil, []error{fmt.Errorf("expected type of %s to be string", k)}
+	}
+	if raw == "" {
+		return nil, nil
+	}
+	var parsed map[string]interface{}
+	if err := json.Unmarshal([]byte(raw), &parsed); err != nil || parsed == nil {
+		return nil, []error{fmt.Errorf("%q must be a JSON object mapping model names to budget configs", k)}
+	}
+	return nil, nil
+}
+
+func budgetModelMaxBudgetSuppressEquivalentJSON(k, oldValue, newValue string, d *schema.ResourceData) bool {
+	if isEmptyJSONObject(oldValue) && isEmptyJSONObject(newValue) {
+		return true
+	}
+	return budgetSuppressEquivalentJSON(k, oldValue, newValue, d)
+}
+
 func budgetSuppressEquivalentJSON(k, oldValue, newValue string, d *schema.ResourceData) bool {
+	if oldValue == "" && newValue == "" {
+		return true
+	}
 	var oldParsed, newParsed interface{}
 	if err := json.Unmarshal([]byte(oldValue), &oldParsed); err != nil {
 		return false
@@ -81,9 +113,21 @@ func resourceLiteLLMBudget() *schema.Resource {
 			"model_max_budget": {
 				Type:             schema.TypeString,
 				Optional:         true,
-				ValidateFunc:     validation.StringIsJSON,
-				DiffSuppressFunc: budgetSuppressEquivalentJSON,
+				ValidateFunc:     validateBudgetModelMaxBudget,
+				DiffSuppressFunc: budgetModelMaxBudgetSuppressEquivalentJSON,
 				Description:      "JSON string of per-model budget config (e.g. '{\"gpt-4o\": {\"max_budget\": 10.0}}')",
+			},
+			"model_tpm_limit": {
+				Type:        schema.TypeMap,
+				Optional:    true,
+				Elem:        &schema.Schema{Type: schema.TypeInt},
+				Description: "Maximum tokens per minute per model for this budget",
+			},
+			"model_rpm_limit": {
+				Type:        schema.TypeMap,
+				Optional:    true,
+				Elem:        &schema.Schema{Type: schema.TypeInt},
+				Description: "Maximum requests per minute per model for this budget",
 			},
 			"budget_reset_at": {
 				Type:        schema.TypeString,
@@ -95,15 +139,17 @@ func resourceLiteLLMBudget() *schema.Resource {
 }
 
 type budgetResponse struct {
-	BudgetID            string      `json:"budget_id"`
-	MaxBudget           *float64    `json:"max_budget"`
-	SoftBudget          *float64    `json:"soft_budget"`
-	MaxParallelRequests *int        `json:"max_parallel_requests"`
-	TPMLimit            *int        `json:"tpm_limit"`
-	RPMLimit            *int        `json:"rpm_limit"`
-	BudgetDuration      *string     `json:"budget_duration"`
-	ModelMaxBudget      interface{} `json:"model_max_budget"`
-	BudgetResetAt       *string     `json:"budget_reset_at"`
+	BudgetID            string         `json:"budget_id"`
+	MaxBudget           *float64       `json:"max_budget"`
+	SoftBudget          *float64       `json:"soft_budget"`
+	MaxParallelRequests *int           `json:"max_parallel_requests"`
+	TPMLimit            *int           `json:"tpm_limit"`
+	RPMLimit            *int           `json:"rpm_limit"`
+	BudgetDuration      *string        `json:"budget_duration"`
+	ModelMaxBudget      interface{}    `json:"model_max_budget"`
+	ModelTPMLimit       map[string]int `json:"model_tpm_limit"`
+	ModelRPMLimit       map[string]int `json:"model_rpm_limit"`
+	BudgetResetAt       *string        `json:"budget_reset_at"`
 }
 
 func budgetModelMaxBudgetString(v interface{}) (string, bool) {
@@ -141,6 +187,18 @@ func setBudgetState(d *schema.ResourceData, budgetResp budgetResponse) {
 	}
 	if encoded, ok := budgetModelMaxBudgetString(budgetResp.ModelMaxBudget); ok {
 		d.Set("model_max_budget", encoded)
+	} else {
+		d.Set("model_max_budget", "")
+	}
+	if len(budgetResp.ModelTPMLimit) > 0 {
+		d.Set("model_tpm_limit", budgetResp.ModelTPMLimit)
+	} else {
+		d.Set("model_tpm_limit", map[string]interface{}{})
+	}
+	if len(budgetResp.ModelRPMLimit) > 0 {
+		d.Set("model_rpm_limit", budgetResp.ModelRPMLimit)
+	} else {
+		d.Set("model_rpm_limit", map[string]interface{}{})
 	}
 	if budgetResp.BudgetResetAt != nil {
 		d.Set("budget_reset_at", *budgetResp.BudgetResetAt)
@@ -226,6 +284,21 @@ func resourceLiteLLMBudgetUpdate(d *schema.ResourceData, m interface{}) error {
 
 	budgetData := buildBudgetData(d)
 	budgetData["budget_id"] = d.Id()
+	if d.HasChange("model_max_budget") {
+		if _, ok := budgetData["model_max_budget"]; !ok {
+			if raw := d.Get("model_max_budget").(string); raw != "" {
+				return fmt.Errorf("invalid model_max_budget: must be a JSON object")
+			}
+			budgetData["model_max_budget"] = nil
+		}
+	}
+	for _, key := range []string{"model_tpm_limit", "model_rpm_limit"} {
+		if d.HasChange(key) {
+			if _, ok := budgetData[key]; !ok {
+				budgetData[key] = nil
+			}
+		}
+	}
 
 	log.Printf("[DEBUG] Update budget request payload: %+v", budgetData)
 
@@ -280,6 +353,14 @@ func buildBudgetData(d *schema.ResourceData) map[string]interface{} {
 		var parsed map[string]interface{}
 		if err := json.Unmarshal([]byte(v.(string)), &parsed); err == nil {
 			budgetData["model_max_budget"] = parsed
+		}
+	}
+
+	for _, key := range []string{"model_tpm_limit", "model_rpm_limit"} {
+		if v, ok := d.GetOk(key); ok {
+			if raw, ok := v.(map[string]interface{}); ok && len(raw) > 0 {
+				budgetData[key] = raw
+			}
 		}
 	}
 

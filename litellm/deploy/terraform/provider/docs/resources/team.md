@@ -229,10 +229,13 @@ The following arguments are supported:
 
 * `tpm_limit_type` - (Optional) How the TPM limit is enforced: `guaranteed_throughput` or `best_effort_throughput`. Changing this forces a new team to be created.
 
+* `mcp_tool_search_ranking` - (Optional) MCP tool-search ranking method, `keyword` or `embedding`.
+* `mcp_tool_search_embedding_model` - (Optional) Embedding model used for MCP tool-search ranking.
+* `model_batch_enqueued_token_limit` - (Optional) Map of model names to positive integer batch enqueued-token allocations. Omit to preserve the current allocations, or set `{}` to clear them.
+
 * `router_settings_fallbacks` - (Optional, repeatable) Team-scoped model fallback rules stored under `router_settings.fallbacks`. Updating or removing this block merges against the team's current `router_settings` from `/team/info` so other keys in `router_settings` are preserved. Each block supports:
   * `model` - (Required) Primary model name to configure fallbacks for.
   * `fallback_models` - (Required) Ordered list of at least one fallback model name.
-
 ## Logging callbacks
 
 ```hcl

@@ -38,6 +38,8 @@ In addition to all arguments above, the following attributes are exported:
 * `created_by` - User who created the agent.
 * `updated_by` - User who last updated the agent.
 
+* `identity` - Managed identity configuration as JSON, when active. Runtime status is omitted.
+
 ## Security Note
 
 `litellm_params` and `static_headers` are not exposed through this data source because they may hold API keys or tokens.

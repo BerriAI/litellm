@@ -38,6 +38,7 @@ In addition to all arguments above, the following attributes are exported:
 * `models` - Models the organization can access.
 * `spend` - Amount spent by the organization.
 * `metadata` - Map of string metadata values for the organization.
+* `max_budget_alert_emails` - JSON object mapping whole-number budget percentages (1 to 100) to recipient email lists for spend threshold alerts.
 * `max_budget` - Maximum budget from the attached budget.
 * `soft_budget` - Soft budget alert threshold from the attached budget.
 * `tpm_limit` - Tokens per minute limit from the attached budget.
