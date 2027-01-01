@@ -1,4 +1,10 @@
 {
+  "editForm": {
+    "changedElsewhere": "Someone else changed this while you were editing. Check it, then save again.",
+    "notStored": "The server did not store this change.",
+    "failed": "The changes could not be saved.",
+    "invalidJson": "Enter a valid JSON object, or leave empty"
+  },
   "conversationChat": {
     "backToDashboard": "Back to dashboard",
     "messages": "Conversation messages",
