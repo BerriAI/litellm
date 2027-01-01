@@ -889,6 +889,28 @@ async def test_update_daily_spend_sorting():
 
 
 @pytest.mark.asyncio
+async def test_update_daily_spend_writes_rows_that_differ_only_by_a_provider_queued_as_a_number():
+    prisma_client = _RecordingPrisma()
+    daily_spend_transactions = {
+        "text-provider": _daily_txn(),
+        "number-provider": {**_daily_txn(), "custom_llm_provider": 123},
+    }
+
+    await DBSpendUpdateWriter._update_daily_spend(
+        n_retry_times=0,
+        prisma_client=prisma_client,
+        proxy_logging_obj=MagicMock(),
+        daily_spend_transactions=daily_spend_transactions,
+        entity_type="user",
+        entity_id_field="user_id",
+    )
+
+    assert len(prisma_client.db.statements) == 1
+    assert sorted(map(str, _row_values(prisma_client.db.statements[0], "custom_llm_provider"))) == ["123", "openai"]
+    assert daily_spend_transactions == {}
+
+
+@pytest.mark.asyncio
 async def test_update_daily_spend_drains_all_batches_over_batch_size():
     """
     Regression for #30281: >BATCH_SIZE (100) unique entities in one flush must all
@@ -2329,7 +2351,7 @@ async def test_update_daily_spend_logs_detailed_error_on_batch_upsert_failure():
     Test that when batch upsert fails, detailed error information is logged.
     This ensures proper debugging information is available for issues like unique constraint violations.
     """
-    from litellm._logging import verbose_proxy_logger
+    from litellm._logging import verbose_db_logger
 
     def raise_constraint_violation():
         raise Exception("Unique constraint violation")
@@ -2360,7 +2382,7 @@ async def test_update_daily_spend_logs_detailed_error_on_batch_upsert_failure():
     # Capture the ERROR-level log emitted by the spend_log_error helper.
     # We assert against the formatted message instead of patching a specific
     # logger method so the test stays valid as the helper evolves.
-    with patch.object(verbose_proxy_logger, "error") as mock_error_logger:
+    with patch.object(verbose_db_logger, "error") as mock_error_logger:
         # Call the method and expect it to raise the exception
         with pytest.raises(Exception, match="Unique constraint violation"):
             await DBSpendUpdateWriter._update_daily_spend(

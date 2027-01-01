@@ -412,3 +412,27 @@ def test_only_a_second_thinking_retry_clears_every_block_and_only_the_final_one_
         _thinking_then_tool_turn(False, kept_second),
         thinking_after,
     )
+
+
+@pytest.mark.parametrize(
+    ("earlier_errors", "retried"),
+    [
+        pytest.param((_signature_rejection(1),), True, id="after-an-earlier-strip-every-block-goes"),
+        pytest.param((), False, id="the-first-rejection-stands"),
+    ],
+)
+def test_a_rejection_naming_a_block_without_thinking_is_retried_only_after_an_earlier_strip(
+    earlier_errors: tuple[httpx.HTTPStatusError, ...], retried: bool
+) -> None:
+    body: Final = {"thinking": _THINKING_ENABLED, "messages": _thinking_then_tool_turn(False, True)}
+
+    assert (
+        AnthropicMessagesConfig().should_retry_anthropic_messages_on_http_error(
+            e=_signature_rejection(2),
+            litellm_params={},
+            request_body=body,
+            caller_messages=_thinking_then_tool_turn(True, True),
+            earlier_errors=earlier_errors,
+        )
+        is retried
+    )

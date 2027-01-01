@@ -324,7 +324,7 @@ async def test_a_rejection_raised_before_routing_keeps_its_own_status(monkeypatc
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("cancel_on_disconnect", [True, "true"])
+@pytest.mark.parametrize("cancel_on_disconnect", [True, "true", "1"])
 async def test_hang_up_with_cancel_on_disconnect_cancels_the_rerank_call_and_answers_499(
     monkeypatch: pytest.MonkeyPatch, cancel_on_disconnect: object
 ) -> None:
@@ -375,6 +375,58 @@ async def test_hang_up_with_cancel_on_disconnect_cancels_the_rerank_call_and_ans
 
     assert raised.value.code == "499"
     assert upstream_cancelled.is_set()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("cancel_on_disconnect", ["false", "0", "no", "off"])
+async def test_hang_up_with_cancel_on_disconnect_written_as_off_lets_the_rerank_call_finish(
+    monkeypatch: pytest.MonkeyPatch, cancel_on_disconnect: str
+) -> None:
+    body: Final = json.dumps({"model": "rerank-model", "query": "q", "documents": ["a", "b"]}).encode()
+    messages: Final = iter(({"type": "http.request", "body": body, "more_body": False}, {"type": "http.disconnect"}))
+    upstream_cancelled: Final = asyncio.Event()
+    reranked: Final = RerankResponse(id="rerank-1", results=[{"index": 0, "relevance_score": 0.9}])
+    reranked._hidden_params = dict(HIDDEN_PARAMS)
+
+    async def receive() -> dict[str, object]:
+        return next(messages)
+
+    async def finishing_upstream() -> RerankResponse:
+        try:
+            await asyncio.sleep(0.05)
+        except asyncio.CancelledError:
+            upstream_cancelled.set()
+            raise
+        return reranked
+
+    async def finishing_route_request(**kwargs: object) -> object:
+        return finishing_upstream()
+
+    async def fake_add_litellm_data_to_request(**kwargs: object) -> object:
+        return kwargs["data"]
+
+    proxy_logging_obj: Final = MagicMock()
+    proxy_logging_obj.pre_call_hook = AsyncMock(side_effect=lambda **kwargs: kwargs["data"])
+    proxy_logging_obj.update_request_status = AsyncMock()
+    monkeypatch.setattr(proxy_server_mod, "general_settings", {"cancel_on_disconnect": cancel_on_disconnect})
+    monkeypatch.setattr(proxy_server_mod, "add_litellm_data_to_request", fake_add_litellm_data_to_request)
+    monkeypatch.setattr(proxy_server_mod, "route_request", finishing_route_request)
+    monkeypatch.setattr(proxy_server_mod, "proxy_logging_obj", proxy_logging_obj)
+    monkeypatch.setattr(proxy_server_mod, "llm_router", MagicMock())
+    monkeypatch.setattr(proxy_server_mod, "version", "1.2.3")
+    fastapi_response: Final = Response()
+    request: Final = Request(
+        scope={"type": "http", "method": "POST", "path": "/rerank", "headers": [], "query_string": b""},
+        receive=receive,
+    )
+
+    await asyncio.wait_for(
+        rerank(request=request, fastapi_response=fastapi_response, user_api_key_dict=UserAPIKeyAuth(api_key="sk-test")),
+        timeout=5,
+    )
+
+    assert not upstream_cancelled.is_set()
+    assert fastapi_response.headers["x-litellm-response-cost"] == "0.002"
 
 
 def test_failed_rerank_spend_row_records_arerank(

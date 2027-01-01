@@ -17,6 +17,7 @@ _HEADERS: Final = TypeAdapter(dict[str, object])
 _EVENTS: Final = TypeAdapter(list[str])
 _HITS: Final[weakref.WeakKeyDictionary[Logging, Mapping[str, object]]] = weakref.WeakKeyDictionary()
 _UNCLAMPED: Final[weakref.WeakKeyDictionary[Logging, object]] = weakref.WeakKeyDictionary()
+_STORED_AS_DELIVERED: Final[weakref.WeakSet[Logging]] = weakref.WeakSet()
 
 
 def configured_cache() -> Cache | None:
@@ -86,6 +87,8 @@ async def store_stream(
     from litellm.caching.caching_handler import LLMCachingHandler, create_cache_write_task
     from litellm.types.caching import CACHED_STREAM_EVENTS_KEY
 
+    if kwargs.get("litellm_logging_obj") in _STORED_AS_DELIVERED:
+        return
     events: Final = entry.get(CACHED_STREAM_EVENTS_KEY)
     handler: Final = getattr(kwargs.get("litellm_logging_obj"), "llm_caching_handler", None)
     preset_cache_key: Final = handler.preset_cache_key if isinstance(handler, LLMCachingHandler) else None
@@ -238,8 +241,11 @@ def stream_hit(logger: Logging) -> object | None:
 
 
 def stream_writer(logger: Logging, stream: object) -> object:
-    """The stream as Python's caching handler hands a cache miss back. Rust stores the stream itself, so the
-    writer never persists it again."""
+    """The stream as Python's caching handler hands a cache miss back. Rust stores the provider's stream itself,
+    so the writer never persists it again. A stream that holds back a server-fulfilled tool call sends the caller
+    the follow-up answer instead, so the writer stores what was sent and Rust's write of the provider's stream,
+    which still carries the internal tool call, is dropped. A fallback reuses the logger, so the last stream
+    wrapped decides which of the two writes is kept."""
     from litellm.caching.caching_handler import LLMCachingHandler
     from litellm.llms.anthropic.messages.native.response_cache import AnthropicMessagesStreamCacheWriter
 
@@ -250,7 +256,12 @@ def stream_writer(logger: Logging, stream: object) -> object:
         result=cast("AsyncIterator[bytes]", stream),  # cast-ok: the public native stream yields SSE bytes
         call_type=handler.original_function.__name__,
     )
-    if isinstance(wrapped, AnthropicMessagesStreamCacheWriter):
+    if not isinstance(wrapped, AnthropicMessagesStreamCacheWriter):
+        return wrapped
+    if getattr(getattr(stream, "completion_stream", None), "holds_back_server_fulfilled_tools", False) is True:
+        _STORED_AS_DELIVERED.add(logger)
+    else:
+        _STORED_AS_DELIVERED.discard(logger)
         wrapped.persisted = True
     return wrapped
 

@@ -254,6 +254,11 @@ def _validate_api_key_limit(api_key_limit: int) -> None:
         raise ValueError(f"api_key_limit must be between 1 and {constants.USAGE_TOP_API_KEYS_MAX}")
 
 
+def _validate_entity_limit(entity_limit: int | None) -> None:
+    if entity_limit is not None and not 1 <= entity_limit <= constants.USAGE_TOP_ENTITIES_MAX:
+        raise ValueError(f"entity_limit must be between 1 and {constants.USAGE_TOP_ENTITIES_MAX}")
+
+
 def _top_api_keys_sql(pg_table: str, where_clause: str, *, sentinel_param: int, limit_param: int) -> str:
     return f"""
             SELECT api_key, COUNT(*) OVER () AS distinct_api_keys
@@ -363,51 +368,85 @@ def build_aggregated_sql(
 
 
 def build_entity_rollup_sql(
-    scope: DailyActivityScope, *, api_key_limit: int, page_dates: tuple[str, str] | None = None
+    scope: DailyActivityScope,
+    *,
+    api_key_limit: int,
+    entity_limit: int | None = None,
+    page_dates: tuple[str, str] | None = None,
 ) -> SqlQuery:
     pg_table: Final = PRISMA_TO_PG_TABLE[scope.table]
     where_clause, where_params = build_where_clause(scope)
     _validate_api_key_limit(api_key_limit)
+    _validate_entity_limit(entity_limit)
     sentinel_param: Final = len(where_params) + 1
     top_keys_limit_param: Final = len(where_params) + 2
+    capped: Final = entity_limit is not None
+    top_entities_limit_param: Final = top_keys_limit_param + 1
     top_api_keys: Final = _top_api_keys_sql(
         pg_table, where_clause, sentinel_param=sentinel_param, limit_param=top_keys_limit_param
     )
     metric_select: Final = _rollup_metric_select(scope.table)
-    page_filter: Final = _aggregate_page_filter(page_dates, next_param=top_keys_limit_param + 1)
+    page_filter: Final = _aggregate_page_filter(
+        page_dates, next_param=top_entities_limit_param + 1 if capped else top_entities_limit_param
+    )
+    entity_id: Final = f"COALESCE(\"{scope.entity_id_field}\", '')"
+    top_entities: Final = (
+        f"""
+        top_entities AS (
+            SELECT {entity_id} AS entity_id
+            FROM "{pg_table}"
+            WHERE {where_clause}
+            GROUP BY {entity_id}
+            ORDER BY SUM((GREATEST(LEAST(spend, 9e9), -9e9) * 1e9)::bigint) DESC, SUM(api_requests) DESC, {entity_id}
+            LIMIT ${top_entities_limit_param}
+        ),"""
+        if capped
+        else ""
+    )
+    in_top_entities: Final = f" JOIN top_entities ON top_entities.entity_id = {entity_id}" if capped else ""
     sql: Final = f"""
         WITH top_api_keys AS (
             {top_api_keys}
-        ),
+        ),{top_entities}
         entity_api_keys AS (
-            SELECT COALESCE("{scope.entity_id_field}", '') AS entity_id,
+            SELECT {entity_id} AS entity_id,
                    COUNT(DISTINCT api_key)::bigint AS distinct_api_keys
-            FROM "{pg_table}"
+            FROM "{pg_table}"{in_top_entities}
             WHERE {where_clause} AND api_key <> ${sentinel_param}
-            GROUP BY COALESCE("{scope.entity_id_field}", '')
+            GROUP BY {entity_id}
         )
         (SELECT e.*, COALESCE(k.distinct_api_keys, 0)::bigint AS distinct_api_keys
          FROM (
-             SELECT COALESCE("{scope.entity_id_field}", '') AS entity_id,
+             SELECT {entity_id} AS entity_id,
                     date,
                     NULL::text AS api_key,
                     1 AS api_key_rolled,{metric_select}
-             FROM "{pg_table}"
+             FROM "{pg_table}"{in_top_entities}
              WHERE {where_clause}{page_filter}
-             GROUP BY date, COALESCE("{scope.entity_id_field}", '')
+             GROUP BY date, {entity_id}
          ) e
          LEFT JOIN entity_api_keys k ON k.entity_id = e.entity_id)
         UNION ALL
-        (SELECT COALESCE("{scope.entity_id_field}", '') AS entity_id,
+        (SELECT {entity_id} AS entity_id,
                 date,
                 api_key,
                 0 AS api_key_rolled,{metric_select},
                 NULL::bigint AS distinct_api_keys
-         FROM "{pg_table}" JOIN top_api_keys USING (api_key)
+         FROM "{pg_table}"{in_top_entities}
+         JOIN top_api_keys USING (api_key)
          WHERE {where_clause}{page_filter}
-         GROUP BY date, COALESCE("{scope.entity_id_field}", ''), api_key)
+         GROUP BY date, {entity_id}, api_key)
     """
-    return SqlQuery(sql=sql, params=(*where_params, PTU_SENTINEL_API_KEY, api_key_limit, *(page_dates or ())))
+    return SqlQuery(
+        sql=sql,
+        params=(
+            *where_params,
+            PTU_SENTINEL_API_KEY,
+            api_key_limit,
+            *((entity_limit,) if entity_limit is not None else ()),
+            *(page_dates or ()),
+        ),
+    )
 
 
 def build_guardrail_spend_sql(scope: DailyActivityScope) -> SqlQuery:

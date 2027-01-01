@@ -1,5 +1,7 @@
 """Typed configuration for the OpenTelemetry instrumentation."""
 
+import os
+import re
 from collections.abc import Mapping
 from enum import Enum
 from functools import cache, lru_cache
@@ -16,6 +18,7 @@ from litellm.integrations.otel.model.baggage import (
     DEFAULT_BAGGAGE_METADATA_KEYS,
     DEFAULT_BAGGAGE_TEAM_METADATA_KEYS,
     usable_metric_metadata_keys,
+    usable_server_span_metadata_keys,
 )
 from litellm.integrations.otel.model.semconv import GEN_AI_LATEST_EXPERIMENTAL
 from litellm.integrations.otel.model.spans import POSTGRESQL, db_system
@@ -34,6 +37,7 @@ DEFAULT_EMIT_BACKGROUND_SERVICE_SPANS: Final = True
 ExcludedServicesScope: TypeAlias = Literal["tenant", "operator", "all"]
 _BOOLEAN_SETTING: Final = TypeAdapter(bool)
 _YAML_MAPPING: Final = TypeAdapter(Mapping[object, object])
+_SERVER_SPAN_METADATA_KEYS_NAMES: Final = ("server_span_metadata_keys", "LITELLM_OTEL_SERVER_SPAN_METADATA_KEYS")
 
 
 def otel_v2_yaml_settings(settings: object) -> Mapping[str, object]:
@@ -65,6 +69,22 @@ def background_service_spans_from_yaml(settings: object) -> bool | None:
     return parse_background_service_spans_setting(
         otel_settings.get("emit_background_service_spans", otel_settings.get(EMIT_BACKGROUND_SERVICE_SPANS_ENV))
     )
+
+
+def provider_model_as_request_model_from_yaml(settings: object) -> bool | None:
+    otel_settings: Final = otel_v2_yaml_settings(settings)
+    return parse_background_service_spans_setting(
+        otel_settings.get(
+            "provider_model_as_request_model", otel_settings.get("LITELLM_OTEL_PROVIDER_MODEL_AS_REQUEST_MODEL")
+        )
+    )
+
+
+def server_span_metadata_keys_from_yaml(settings: object) -> tuple[str, ...] | None:
+    """The YAML ``server_span_metadata_keys``, or ``None`` when the YAML does not set it."""
+    otel_settings: Final = otel_v2_yaml_settings(settings)
+    listed: Final = next((name for name in _SERVER_SPAN_METADATA_KEYS_NAMES if name in otel_settings), None)
+    return None if listed is None else usable_server_span_metadata_keys(otel_settings[listed])
 
 
 class ExporterOwner(str, Enum):
@@ -100,6 +120,28 @@ def is_otel_v2_enabled() -> bool:
     # (auth, logging-callback setup) compounded into a measurable throughput
     # regression. Tests that toggle the env must call ``is_otel_v2_enabled.cache_clear()``.
     return _OTelV2Flag().enabled
+
+
+def ignores_context_propagation() -> bool:
+    """Whether OTel V2 is on and ``OTEL_IGNORE_CONTEXT_PROPAGATION`` is ``true``, so each request starts a new trace
+    whatever trace context its caller sends."""
+    return is_otel_v2_enabled() and (os.getenv("OTEL_IGNORE_CONTEXT_PROPAGATION") or "").strip().lower() == "true"
+
+
+#: The ``tracestate`` member a proxy ignoring context propagation sends upstream beside its own ``traceparent``: the
+#: trace id of the caller it did not continue, so a call an agent or tool makes back to the proxy keeps that
+#: caller's LiteLLM trace id and spend-log session.
+CALLER_TRACE_STATE_KEY: Final = "litellm-caller"
+_CALLER_TRACE_ID: Final = re.compile(r"(?!0{32})[0-9a-f]{32}")
+
+
+def caller_trace_id_in_tracestate(tracestate: str) -> str | None:
+    """The caller trace id ``CALLER_TRACE_STATE_KEY`` carries in a ``tracestate`` header value, if it holds one."""
+    for member in tracestate.split(","):
+        key, _, value = member.strip().partition("=")
+        if key == CALLER_TRACE_STATE_KEY:
+            return value if _CALLER_TRACE_ID.fullmatch(value) else None
+    return None
 
 
 class ExporterSpec(LiteLLMBaseModel):
@@ -272,6 +314,16 @@ class OpenTelemetryV2Config(BaseSettings):
             "Export service spans that start their own trace, such as background jobs and post-response cache writes"
         ),
     )
+    provider_model_as_request_model: bool = Field(
+        default=False,
+        validation_alias=AliasChoices(
+            "provider_model_as_request_model", "LITELLM_OTEL_PROVIDER_MODEL_AS_REQUEST_MODEL"
+        ),
+        description=(
+            "Set ``gen_ai.request.model`` on LLM call spans to the model sent to the provider, without the "
+            "provider prefix, and add the model group as ``litellm.model_group``"
+        ),
+    )
     langfuse_span_scope: OtelSpanScope = Field(
         default="full",
         validation_alias=AliasChoices("langfuse_span_scope", "LITELLM_OTEL_LANGFUSE_SPAN_SCOPE"),
@@ -370,6 +422,22 @@ class OpenTelemetryV2Config(BaseSettings):
             "``callback_settings.otel.metric_metadata_keys`` in config.yaml."
         ),
     )
+    server_span_metadata_keys: Annotated[tuple[str, ...], NoDecode] = Field(
+        default=(),
+        validation_alias=AliasChoices(*_SERVER_SPAN_METADATA_KEYS_NAMES),
+        description=(
+            "Keys of the request's ``spend_logs_metadata``, written ``spend_logs_metadata.<key>``, "
+            "stamped as ``litellm.spend_logs_metadata.<key>`` on the server span of a request whose route runs "
+            "the proxy's post-call step, such as ``/v1/chat/completions``, with each value a guardrail wrote "
+            "before the response was sent. A dotted key reads a nested value, and an escaped "
+            "dot (``a\\.b``) reads a key that holds the dot. Numbers and booleans are stamped as text. A request "
+            "refused at auth, or one that turned logging off with ``no-log``, gets none of them. An entry in "
+            "another form is logged and ignored. Empty by default. "
+            "Configure via the "
+            "``LITELLM_OTEL_SERVER_SPAN_METADATA_KEYS`` env var (comma-separated) or "
+            "``callback_settings.otel.server_span_metadata_keys`` in config.yaml."
+        ),
+    )
     baggage_team_metadata_keys: Annotated[list[str], NoDecode] = Field(
         default_factory=lambda: list(DEFAULT_BAGGAGE_TEAM_METADATA_KEYS),
         validation_alias=AliasChoices("baggage_team_metadata_keys", "LITELLM_OTEL_BAGGAGE_TEAM_METADATA_KEYS"),
@@ -425,6 +493,11 @@ class OpenTelemetryV2Config(BaseSettings):
     @classmethod
     def _read_metric_metadata_keys(cls, value: object) -> tuple[str, ...]:
         return usable_metric_metadata_keys(value)
+
+    @field_validator("server_span_metadata_keys", mode="before")
+    @classmethod
+    def _read_server_span_metadata_keys(cls, value: object) -> tuple[str, ...]:
+        return usable_server_span_metadata_keys(value)
 
     @field_validator("excluded_services", mode="before")
     @classmethod

@@ -36,7 +36,10 @@ const {
 }));
 
 vi.mock("../networking", () => ({
-  apiClient: { post: vi.fn().mockResolvedValue({ allowances: [], error: null }) },
+  apiClient: {
+    post: vi.fn().mockResolvedValue({ allowances: [], error: null }),
+    patch: vi.fn().mockResolvedValue({}),
+  },
   modelPatchUpdateCall,
   modelAvailableCall,
   modelInfoCall: vi.fn().mockResolvedValue({

@@ -310,7 +310,15 @@ async def test_judge_calls_carry_the_callers_tags_and_origin_where_their_endpoin
         seen.append(request)
         return decision_answer(0.0)
 
-    caller: Final = {parent_bucket: {"tags": ["eu-only"], "inherited_tags": ["team-eu"]}}
+    caller: Final = {
+        parent_bucket: {
+            "tags": ["eu-only"],
+            "inherited_tags": ["team-eu"],
+            "trace_id": "trace-1",
+            "generation_id": "gen-1",
+            "dotted_order": "20261223T000000000000Zrun-1",
+        }
+    }
     await route(
         config(classifier=classifier, threshold=1.0), HELLO, completion=judge, decide=decide, request_kwargs=caller
     )
@@ -321,6 +329,9 @@ async def test_judge_calls_carry_the_callers_tags_and_origin_where_their_endpoin
     assert metadata["tags"] == ["eu-only"]  # pyright: ignore[reportIndexIssue]  # the judge request's metadata dict
     assert metadata["inherited_tags"] == ["team-eu"]  # pyright: ignore[reportIndexIssue]  # same
     assert metadata["internal_call_origin"] == "autorouter_classifier"  # pyright: ignore[reportIndexIssue]  # same
+    assert metadata["trace_id"] == "trace-1"  # pyright: ignore[reportIndexIssue]  # same
+    assert "generation_id" not in metadata  # pyright: ignore[reportOperatorIssue]  # same
+    assert "dotted_order" not in metadata  # pyright: ignore[reportOperatorIssue]  # same
 
 
 @pytest.mark.asyncio
@@ -590,6 +601,19 @@ async def test_the_baseline_follows_an_edited_capable_deployment(monkeypatch: py
     _ = proxy.apply(ChangeSet(upsert=[Deployment(**repointed)]))
     _, after = await routed_decision(monkeypatch, proxy, HELLO)
     assert (before["savings_baseline_model"], after["savings_baseline_model"]) == ("openai/strong", "openai/stronger")
+
+
+@pytest.mark.asyncio
+async def test_the_baseline_follows_a_repointed_capable_alias(monkeypatch: pytest.MonkeyPatch) -> None:
+    proxy: Final = priced_router({"models": {"capable": "big", "efficient": "fast"}}, judge_reply="judge")
+    _ = proxy.apply(ChangeSet(settings={"model_group_alias": {"big": "strong"}}))
+    _, before = await routed_decision(monkeypatch, proxy, HELLO)
+    _ = proxy.apply(ChangeSet(settings={"model_group_alias": {"big": "judge"}}))
+    _, after = await routed_decision(monkeypatch, proxy, HELLO)
+    assert (before["savings_baseline_deployment_id"], after["savings_baseline_deployment_id"]) == (
+        "strong-id",
+        "judge-id",
+    )
 
 
 @pytest.mark.asyncio

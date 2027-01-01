@@ -26,6 +26,7 @@ from litellm.litellm_core_utils.prompt_templates.common_utils import (
     convert_content_list_to_str,
     drop_tool_reference_parts_from_tool_messages,
     filter_value_from_dict,
+    hoist_images_from_tool_messages,
     is_pdf_file_part,
 )
 from litellm.litellm_core_utils.prompt_templates.prompt_cache_breakpoint_utils import (
@@ -223,6 +224,7 @@ azureAIGPT5Config: Final = AzureAIGPT5Config()
 
 _REASONING_EFFORT: Final = "reasoning_effort"
 _LEVELS_LEFT_TO_THE_MODEL: Final = frozenset(("default", "auto"))
+_SAMPLING_PARAMS: Final = ("logprobs", "top_logprobs", "top_p")
 
 
 def _catalog_row(key: str) -> Mapping[str, object] | None:
@@ -400,6 +402,38 @@ class AzureAIStudioConfig(OpenAIConfig):
         return name if azureAIGPT5Config.is_model_gpt_5_model(name) else None
 
     @staticmethod
+    def sampling_base_model(model: str, base_model: str | None) -> str | None:
+        """The gpt-5-family base_model of a deployment with a gpt-5 name LiteLLM has no entry for, such as
+        gpt-5.4-prod. Such a deployment accepts the logprobs, top_logprobs, and top_p its base_model offers."""
+        if (
+            base_model is None
+            or not azureAIGPT5Config.is_model_gpt_5_model(model)
+            or has_catalog_entry(model, "azure_ai")
+        ):
+            return None
+        name: Final = base_model.rsplit("/", 1)[-1]
+        return name if azureAIGPT5Config.is_model_gpt_5_model(name) else None
+
+    def params_from_base_model(self, model: str, base_model: str) -> tuple[str, ...]:
+        """The params a base_model adds to a deployment's own: only those the deployment's request carries,
+        since the request keeps the deployment name's shape."""
+        base_model_params: Final = tuple(self.get_supported_openai_params(base_model))
+        carried: Final = frozenset(
+            (
+                *azureAIGPT5Config.supported_openai_params(model, refuses_tool_choice=lambda _: False),
+                *(_SAMPLING_PARAMS if self.sampling_base_model(model, base_model) else ()),
+            )
+            if azureAIGPT5Config.is_model_gpt_5_model(model)
+            else (
+                *cast(  # cast-ok: OpenAIConfig returns parameter names but leaves the list elements untyped
+                    Sequence[str], super().get_supported_openai_params(model)
+                ),
+                *((_REASONING_EFFORT,) if _catalog_levels(base_model) else ()),
+            )
+        )
+        return tuple(param for param in base_model_params if param in carried)
+
+    @staticmethod
     def raise_if_base_model_bridge_would_drop_a_param(
         optional_params: Mapping[str, object], *, model: str, base_model: str | None, drop_params: bool
     ) -> None:
@@ -462,6 +496,19 @@ class AzureAIStudioConfig(OpenAIConfig):
     ) -> dict[str, object]:  # mutable-ok: OpenAIConfig.map_openai_params signature
         detection_model: Final = self.gpt_5_base_model(model, base_model) or model
         if azureAIGPT5Config.is_model_gpt_5_model(detection_model):
+            unsent: Final = (
+                [param for param in _SAMPLING_PARAMS if param in non_default_params]
+                if self.sampling_base_model(model, base_model)
+                else []
+            )
+            if unsent:
+                verbose_logger.warning(
+                    "azure_ai/%s takes %s from its base_model %s but its request does not carry them, "
+                    "so they are not sent. Name the deployment after its model to send them.",
+                    model,
+                    unsent,
+                    base_model,
+                )
             return azureAIGPT5Config.map_openai_params(
                 non_default_params=non_default_params,
                 optional_params=optional_params,
@@ -674,6 +721,8 @@ class AzureAIStudioConfig(OpenAIConfig):
                last text part. Under drop_params each breakpoint goes out as `{"mode": "explicit"}`, the only
                shape Foundry takes, and a malformed one is dropped.
             3. If message contains an image, audio, or PDF file part, send as is (user-intended)
+            4. Moves PDF file parts out of tool messages into a following user message, since Foundry
+               tool messages only take text, refusal, image_url and input_audio parts.
 
         Operates on a deep copy so the caller's messages keep their thinking blocks
         and provider metadata, which a fallback to another provider still needs.
@@ -683,7 +732,9 @@ class AzureAIStudioConfig(OpenAIConfig):
             if reads_breakpoints is None
             else reads_breakpoints
         )
-        copied_messages: Final = copy.deepcopy(drop_tool_reference_parts_from_tool_messages(messages))
+        copied_messages: Final = copy.deepcopy(
+            hoist_images_from_tool_messages(drop_tool_reference_parts_from_tool_messages(messages), is_pdf_file_part)
+        )
         stripped_messages: Final = (
             [_with_breakpoints_for_foundry(message, drop_params) for message in copied_messages]
             if deployment_reads_breakpoints
@@ -733,10 +784,7 @@ class AzureAIStudioConfig(OpenAIConfig):
         chat_has_explicit_entra: bool = False,
     ) -> tuple[str | None, str | None, str]:
         api_base = api_base or get_secret_str("AZURE_AI_API_BASE")
-        skip_ambient_key: Final = (
-            chat_has_explicit_entra and AzureFoundryModelInfo.get_azure_ai_route(model) != "agents"
-        )
-        dynamic_api_key: Final = api_key or (None if skip_ambient_key else get_secret_str("AZURE_AI_API_KEY"))
+        dynamic_api_key: Final = api_key or (None if chat_has_explicit_entra else get_secret_str("AZURE_AI_API_KEY"))
 
         if self._is_azure_openai_model(model=model, api_base=api_base):
             verbose_logger.debug("Model=%s is Azure OpenAI model. Setting custom_llm_provider='azure'.", model)

@@ -189,7 +189,7 @@ async def test_get_token_returns_onboarding_token_without_minting_ui_key():
             new_callable=AsyncMock,
         ) as mock_generate_key,
         patch(
-            "litellm.proxy.proxy_server.get_custom_url",
+            "litellm.proxy.proxy_server.get_browser_redirect_url",
             return_value="http://localhost:4000/",
         ),
         patch(
@@ -440,7 +440,7 @@ async def test_claim_token_sets_accepted_at_after_password_written():
             return_value=mock_token_response,
         ),
         patch(
-            "litellm.proxy.proxy_server.get_custom_url",
+            "litellm.proxy.proxy_server.get_browser_redirect_url",
             return_value="http://localhost:4000/",
         ),
         patch(
@@ -454,7 +454,7 @@ async def test_claim_token_sets_accepted_at_after_password_written():
     # Password was written
     prisma.db.litellm_invitationlink.update_many.assert_called_once()
     reserve_kwargs = prisma.db.litellm_invitationlink.update_many.call_args.kwargs
-    assert reserve_kwargs["where"] == {"id": "invite-abc", "is_accepted": False}
+    assert reserve_kwargs["where"] == {"id": "invite-abc", "is_accepted": False, "expires_at": invite.expires_at}
     assert reserve_kwargs["data"]["is_accepted"] is True
     prisma.db.litellm_usertable.update.assert_called_once()
     call_kwargs = prisma.db.litellm_usertable.update.call_args
@@ -530,7 +530,7 @@ async def test_claim_token_revokes_existing_ui_sessions():
             revoke_mock,
         ),
         patch(
-            "litellm.proxy.proxy_server.get_custom_url",
+            "litellm.proxy.proxy_server.get_browser_redirect_url",
             return_value="http://localhost:4000/",
         ),
         patch(
@@ -700,7 +700,7 @@ async def test_claim_token_fails_open_when_hibp_unreachable(httpx_transport):
             return_value={"token": "sk-generated-key", "user_id": "user-123"},
         ),
         patch(  # test-quality-ok: same as above
-            "litellm.proxy.proxy_server.get_custom_url",
+            "litellm.proxy.proxy_server.get_browser_redirect_url",
             return_value="http://localhost:4000/",
         ),
         patch(  # test-quality-ok: same as above

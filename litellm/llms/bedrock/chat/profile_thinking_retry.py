@@ -1,21 +1,22 @@
 from collections.abc import Callable, Coroutine, Mapping
 from dataclasses import replace
-from types import MappingProxyType
 from typing import Final, TypeAlias
 
 from litellm._logging import verbose_logger
 from litellm.litellm_core_utils.core_helpers import as_str_mapping, drops_unsupported_params
-from litellm.litellm_core_utils.get_litellm_params import AWS_CREDENTIAL_KWARGS_KEYS
+from litellm.litellm_core_utils.dot_notation_indexing import delete_nested_values
 from litellm.llms.anthropic.chat.transformation import REASONING_EFFORT_TO_OUTPUT_CONFIG_EFFORT
 from litellm.llms.anthropic.common_utils import (
     AnthropicModelInfo,
     adaptive_thinking_from_legacy,
+    validated_object_list,
     validated_object_mapping,
 )
 from litellm.llms.base_llm.chat.transformation import BaseLLMException
 from litellm.llms.bedrock.application_inference_profile import (
     aclaude_model_behind_profile,
     claude_model_behind_profile,
+    profile_lookup_params,
     rejects_budget_thinking,
     remember_budget_thinking_rejection,
 )
@@ -31,7 +32,6 @@ from litellm.types.completion import CompletionDispatchContext
 
 BedrockAttempt: TypeAlias = Callable[[CompletionDispatchContext], NativeOutputAttemptResult]
 
-_REQUEST_IDENTITY_KEYS: Final = frozenset({"metadata", "litellm_metadata"})
 _NATIVE_OUTPUT_FLAGS: Final = frozenset(
     {"supports_native_structured_output", "supports_bedrock_native_structured_output"}
 )
@@ -71,19 +71,7 @@ def _converse_profile_without_base_model(ctx: CompletionDispatchContext) -> str 
 
 
 def _lookup_params(ctx: CompletionDispatchContext) -> Mapping[str, object]:
-    return MappingProxyType(
-        {
-            **_aws_params(ctx.litellm_params),
-            **_aws_params(ctx.optional_params),
-            **{key: value for key, value in ctx.litellm_params.items() if key in _REQUEST_IDENTITY_KEYS},
-            "api_key": ctx.api_key,
-            "api_base": ctx.api_base,
-        }
-    )
-
-
-def _aws_params(params: Mapping[str, object]) -> Mapping[str, object]:
-    return {key: value for key, value in params.items() if key in AWS_CREDENTIAL_KWARGS_KEYS and value is not None}
+    return profile_lookup_params(ctx.litellm_params, ctx.optional_params, api_key=ctx.api_key, api_base=ctx.api_base)
 
 
 def _sends_budget_thinking(params: Mapping[str, object]) -> bool:
@@ -171,16 +159,37 @@ def _with_adaptive_thinking(params: Mapping[str, object], ctx: CompletionDispatc
     effort_display: Final = (
         {"display": "summarized"} if effort is not None and ctx.request_params.get("thinking") is None else {}
     )
-    caller_thinking: Final = validated_object_mapping(ctx.request_params.get("thinking"))
-    caller_adaptive: Final = (
-        caller_thinking if caller_thinking is not None and caller_thinking.get("type") == "adaptive" else None
-    )
+    legacy: Final = {**thinking, **_caller_adaptive_fields(ctx)}
     return {
         **params,
-        "thinking": caller_adaptive
-        or {**effort_display, **adaptive_thinking_from_legacy(thinking, ctx.custom_llm_provider, drop_params)},
+        "thinking": {**effort_display, **adaptive_thinking_from_legacy(legacy, ctx.custom_llm_provider, drop_params)},
         **({"output_config": {"effort": effort, **output_config}} if effort is not None else {}),
     }
+
+
+def _caller_adaptive_fields(ctx: CompletionDispatchContext) -> Mapping[str, object]:
+    thinking: Final = as_str_mapping(ctx.request_params.get("thinking"))
+    if thinking is None or thinking.get("type") != "adaptive":
+        return {}
+    request_kwargs: Final = validated_object_mapping(
+        ctx.kwargs  # pyright: ignore[reportUnknownMemberType, reportUnknownArgumentType]  # kwargs is a bare dict
+    )
+    dropped: Final = validated_object_list((request_kwargs or {}).get("additional_drop_params")) or ()
+    carried: Final = {
+        **({"display": thinking["display"]} if "display" in thinking else {}),
+        **({"block_binding": thinking["block_binding"]} if _is_block_binding(thinking.get("block_binding")) else {}),
+    }
+    kept: Final = delete_nested_values({"thinking": carried}, (path for path in dropped if isinstance(path, str)))
+    return as_str_mapping(kept.get("thinking")) or {}
+
+
+def _is_block_binding(value: object) -> bool:
+    binding: Final = as_str_mapping(value)
+    return (
+        binding is not None
+        and set(binding) == {"prefix_mismatch_behavior"}
+        and binding["prefix_mismatch_behavior"] in ("error", "drop_block")
+    )
 
 
 def _caller_budget_effort(ctx: CompletionDispatchContext, drop_params: bool) -> str | None:

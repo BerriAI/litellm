@@ -18,7 +18,7 @@ from litellm.proxy.client.cli.commands.models import (
     format_iso_datetime_str,
     format_timestamp,
 )
-from litellm.types.router import updateDeployment
+from litellm.types.router import Deployment, updateDeployment
 
 
 @pytest.fixture
@@ -510,6 +510,8 @@ def test_models_update_sends_params_the_proxy_stores_with_their_json_type(mock_c
             "api_version=2024",
             "-p",
             "rpm=9",
+            "-p",
+            'tags=["prod"]',
         ],
     )
 
@@ -535,7 +537,117 @@ def test_models_update_sends_params_the_proxy_stores_with_their_json_type(mock_c
         "region": "us-east-1",
         "api_version": "2024",
         "rpm": 9,
+        "tags": ["prod"],
     }
+
+
+def test_models_add_sends_params_the_proxy_stores_with_their_json_type(mock_client, cli_runner):
+    mock_client.return_value.models.new.return_value = {}
+
+    result = cli_runner.invoke(
+        cli,
+        [
+            "models",
+            "add",
+            "gpt-5.6",
+            "-p",
+            "model=openai/gpt-5.6",
+            "-p",
+            "api_key=12345",
+            "-p",
+            "max_tokens=2048",
+            "-p",
+            "temperature=0.7",
+            "-p",
+            "stream=false",
+            "-p",
+            "stop=123",
+            "-p",
+            "top_k=40",
+            "-p",
+            "rpm=9",
+            "-p",
+            'tags=["prod"]',
+            "-p",
+            'vertex_credentials={"type": "service_account"}',
+            "-p",
+            'logit_bias={"50256": -100}',
+            "-p",
+            "custom_list=[1, 2]",
+            "-p",
+            "custom_text=[not json",
+        ],
+    )
+
+    assert result.exit_code == 0, result.output
+    sent = mock_client.return_value.models.new.call_args.kwargs["model_params"]
+    stored = Deployment(model_name="gpt-5.6", litellm_params=sent).litellm_params
+    assert stored.model_dump(exclude_unset=True) == {
+        "model": "openai/gpt-5.6",
+        "api_key": "12345",
+        "max_tokens": 2048,
+        "temperature": 0.7,
+        "stream": False,
+        "stop": "123",
+        "top_k": 40,
+        "rpm": 9,
+        "tags": ["prod"],
+        "vertex_credentials": '{"type": "service_account"}',
+        "logit_bias": {"50256": -100},
+        "custom_list": [1, 2],
+        "custom_text": "[not json",
+    }
+
+
+@pytest.mark.parametrize("upstream", [(), ("-p", "model="), ("-p", 'model=""'), ("-p", "model= ")])
+def test_models_add_refuses_a_model_without_its_upstream_model(mock_client, cli_runner, upstream):
+    result = cli_runner.invoke(
+        cli, ["models", "add", "gpt-6.1-sol", *upstream, "-p", "api_key=test-key", "-p", "max_tokens=2048"]
+    )
+
+    assert result.exit_code == 2, result.output
+    assert "--param model=<provider>/<model> is required" in result.output
+    assert "-p model=<provider>/gpt-6.1-sol" in result.output
+    mock_client.return_value.models.new.assert_not_called()
+
+
+@pytest.mark.parametrize(("command", "sender", "target"), [("add", "new", "gpt-6.1-sol"), ("update", "update", "model-123")])
+def test_models_commands_send_an_environment_reference_for_a_true_false_chat_param_as_text(
+    mock_client, cli_runner, command, sender, target
+):
+    getattr(mock_client.return_value.models, sender).return_value = {}
+
+    result = cli_runner.invoke(
+        cli, ["models", command, target, "-p", "model=openai/gpt-6.1-sol", "-p", "store=os.environ/MY_STORE"]
+    )
+
+    assert result.exit_code == 0, result.output
+    sent = getattr(mock_client.return_value.models, sender).call_args.kwargs["model_params"]
+    assert sent == {"model": "openai/gpt-6.1-sol", "store": "os.environ/MY_STORE"}
+
+
+@pytest.mark.parametrize("value", ["os.environ/MY_MAX_TOKENS", "lots"])
+def test_models_add_refuses_a_number_chat_param_that_is_not_a_number(mock_client, cli_runner, value):
+    result = cli_runner.invoke(
+        cli, ["models", "add", "gpt-6.1-sol", "-p", "model=openai/gpt-6.1-sol", "-p", f"max_tokens={value}"]
+    )
+
+    assert result.exit_code == 2, result.output
+    assert f"--param max_tokens={value} is not a valid value for max_tokens" in result.output
+    mock_client.return_value.models.new.assert_not_called()
+
+
+@pytest.mark.parametrize("value", ["maybe", "environ/MY_STORE"])
+def test_models_add_refuses_a_true_false_chat_param_that_is_neither_nor_an_environment_reference(
+    mock_client, cli_runner, value
+):
+    result = cli_runner.invoke(
+        cli, ["models", "add", "gpt-6.1-sol", "-p", "model=openai/gpt-6.1-sol", "-p", f"store={value}"]
+    )
+
+    assert result.exit_code == 2, result.output
+    assert f"--param store={value} is not a valid value for store" in result.output
+    mock_client.return_value.models.new.assert_not_called()
 
 
 @pytest.mark.parametrize("value", ["warm", "nan"])
@@ -545,3 +657,205 @@ def test_models_update_refuses_a_chat_param_value_of_the_wrong_type(mock_client,
     assert result.exit_code == 2, result.output
     assert f"--param temperature={value} is not a valid value for temperature" in result.output
     mock_client.return_value.models.update.assert_not_called()
+
+
+_TOOL_CHOICE: Final = {"type": "function", "function": {"name": "get_weather"}}
+
+
+@pytest.mark.parametrize(
+    ("command", "sender"),
+    [
+        (["add", "gpt-6.1-sol", "-p", "model=openai/gpt-6.1-sol"], "new"),
+        (["update", "model-123"], "update"),
+    ],
+)
+def test_models_json_params_go_out_parsed_unless_the_param_takes_only_text_or_is_an_encrypted_credential(
+    mock_client, cli_runner, command, sender
+):
+    getattr(mock_client.return_value.models, sender).return_value = {}
+
+    result = cli_runner.invoke(
+        cli,
+        [
+            "models",
+            *command,
+            "-p",
+            f"tool_choice={json.dumps(_TOOL_CHOICE)}",
+            "-p",
+            'stop=["END"]',
+            "-p",
+            'user={"id": 1}',
+            "-p",
+            'vertex_credentials={"type": "service_account"}',
+            "-p",
+            'api_key={"secret_name": "openai"}',
+            "-p",
+            "thinking=true",
+            "-p",
+            "custom_number=1e5",
+        ],
+    )
+
+    assert result.exit_code == 0, result.output
+    sent = getattr(mock_client.return_value.models, sender).call_args.kwargs["model_params"]
+    assert {name: value for name, value in sent.items() if name != "model"} == {
+        "tool_choice": _TOOL_CHOICE,
+        "stop": ["END"],
+        "user": '{"id": 1}',
+        "vertex_credentials": '{"type": "service_account"}',
+        "api_key": '{"secret_name": "openai"}',
+        "thinking": True,
+        "custom_number": 100000.0,
+    }
+
+
+@pytest.mark.parametrize("value", ['{"a": NaN}', "[Infinity]", "[1e400]", "1e400", "NaN"])
+def test_models_add_sends_a_json_value_holding_a_non_finite_number_as_text(mock_client, cli_runner, value):
+    mock_client.return_value.models.new.return_value = {}
+
+    result = cli_runner.invoke(
+        cli, ["models", "add", "gpt-6.1-sol", "-p", "model=openai/gpt-6.1-sol", "-p", f"custom={value}"]
+    )
+
+    assert result.exit_code == 0, result.output
+    sent = mock_client.return_value.models.new.call_args.kwargs["model_params"]
+    assert json.loads(json.dumps(sent, allow_nan=False)) == {"model": "openai/gpt-6.1-sol", "custom": value}
+
+
+def test_models_add_help_says_the_upstream_model_param_is_required(cli_runner):
+    result = cli_runner.invoke(cli, ["models", "add", "--help"])
+
+    assert result.exit_code == 0, result.output
+    assert "-p model=<provider>/<model>" in " ".join(result.output.split())
+
+
+@pytest.mark.parametrize(
+    ("command", "sender"),
+    [
+        (["add", "gpt-6.1-sol", "-p", "model=openai/gpt-6.1-sol"], "new"),
+        (["update", "model-123"], "update"),
+    ],
+)
+@pytest.mark.parametrize("name", ["custom_meta", "extra_headers", "tools", "tags", "user"])
+def test_models_commands_refuse_a_bare_null(mock_client, cli_runner, command, sender, name):
+    result = cli_runner.invoke(cli, ["models", *command, "-p", f"{name}=null"])
+
+    assert result.exit_code == 2, result.output
+    assert f"--param {name}=null is not supported" in result.output
+    getattr(mock_client.return_value.models, sender).assert_not_called()
+
+
+@pytest.mark.parametrize(
+    ("name", "offers_text"),
+    [
+        ("max_tokens", False),
+        ("input_cost_per_token", False),
+        ("tags", False),
+        ("model", False),
+        ("user", True),
+        ("custom_meta", True),
+    ],
+)
+def test_models_update_suggests_the_text_null_only_for_params_that_take_text(mock_client, cli_runner, name, offers_text):
+    result = cli_runner.invoke(cli, ["models", "update", "model-123", "-p", f"{name}=null"])
+
+    assert result.exit_code == 2, result.output
+    assert (f"-p {name}='\"null\"'" in result.output) is offers_text
+    mock_client.return_value.models.update.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    ("command", "sender"),
+    [
+        (["add", "gpt-6.1-sol", "-p", "model=openai/gpt-6.1-sol"], "new"),
+        (["update", "model-123"], "update"),
+    ],
+)
+@pytest.mark.parametrize(("option", "raw"), [("--param", "max_tokens"), ("--info", "mode")])
+def test_models_commands_refuse_an_option_without_key_value(mock_client, cli_runner, command, sender, option, raw):
+    result = cli_runner.invoke(cli, ["models", *command, option, raw])
+
+    assert result.exit_code == 2, result.output
+    assert f"{option} {raw} needs key=value" in result.output
+    getattr(mock_client.return_value.models, sender).assert_not_called()
+
+
+def test_models_add_sends_a_quoted_null_as_text(mock_client, cli_runner):
+    mock_client.return_value.models.new.return_value = {}
+
+    result = cli_runner.invoke(
+        cli, ["models", "add", "gpt-6.1-sol", "-p", "model=openai/gpt-6.1-sol", "-p", 'custom_meta="null"']
+    )
+
+    assert result.exit_code == 0, result.output
+    assert mock_client.return_value.models.new.call_args.kwargs["model_params"]["custom_meta"] == "null"
+
+
+def test_models_add_keeps_a_secret_named_param_as_text_so_the_proxy_encrypts_and_masks_it(mock_client, cli_runner):
+    mock_client.return_value.models.new.return_value = {}
+
+    result = cli_runner.invoke(
+        cli,
+        [
+            "models",
+            "add",
+            "gpt-6.1-sol",
+            "-p",
+            "model=openai/gpt-6.1-sol",
+            "-p",
+            "token=123456",
+            "-p",
+            "client_secret=true",
+            "-p",
+            'watsonx_credentials={"url": "https://watsonx.example"}',
+            "-p",
+            "seconds=8",
+        ],
+    )
+
+    assert result.exit_code == 0, result.output
+    sent = mock_client.return_value.models.new.call_args.kwargs["model_params"]
+    assert {name: value for name, value in sent.items() if name != "model"} == {
+        "token": "123456",
+        "client_secret": "true",
+        "watsonx_credentials": '{"url": "https://watsonx.example"}',
+        "seconds": 8,
+    }
+
+
+@pytest.mark.parametrize(("value", "sent"), [("false", False), ("true", True), ("654321", "654321")])
+def test_models_update_sends_a_secret_named_flag_as_a_boolean_and_other_values_as_text(
+    mock_client, cli_runner, value, sent
+):
+    mock_client.return_value.models.update.return_value = {}
+
+    result = cli_runner.invoke(cli, ["models", "update", "model-123", "-p", f"use_clientside_credentials={value}"])
+
+    assert result.exit_code == 0, result.output
+    assert mock_client.return_value.models.update.call_args.kwargs["model_params"] == {
+        "use_clientside_credentials": sent
+    }
+
+
+@pytest.mark.parametrize("name", ["customPassword", "clientSecret", "apiToken"])
+def test_models_add_keeps_a_camel_case_secret_named_param_as_text_so_the_proxy_encrypts_it(mock_client, cli_runner, name):
+    mock_client.return_value.models.new.return_value = {}
+
+    result = cli_runner.invoke(
+        cli, ["models", "add", "gpt-6.1-sol", "-p", "model=openai/gpt-6.1-sol", "-p", f"{name}=123456"]
+    )
+
+    assert result.exit_code == 0, result.output
+    assert mock_client.return_value.models.new.call_args.kwargs["model_params"][name] == "123456"
+
+
+def test_models_add_keeps_a_double_quoted_value_as_typed_without_its_quotes(mock_client, cli_runner):
+    mock_client.return_value.models.new.return_value = {}
+
+    result = cli_runner.invoke(
+        cli,
+        ["models", "add", "gpt-6.1-sol", "-p", "model=openai/gpt-6.1-sol", "-p", 'path="C:\\temp\\new"'],
+    )
+
+    assert result.exit_code == 0, result.output
+    assert mock_client.return_value.models.new.call_args.kwargs["model_params"]["path"] == "C:\\temp\\new"

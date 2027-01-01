@@ -3,6 +3,7 @@ import copy
 import inspect
 import json
 import ssl
+import time
 from collections.abc import (
     AsyncIterator,
     Awaitable,
@@ -50,7 +51,7 @@ import litellm.litellm_core_utils
 import litellm.types
 import litellm.types.utils
 from litellm._internal_context import internal_sub_call
-from litellm._logging import redact_string, verbose_logger
+from litellm._logging import redact_aws_sigv4_echoes, redact_string, verbose_logger
 from litellm.anthropic_beta_headers_manager import (
     aload_beta_headers_config,
     update_headers_with_filtered_beta,
@@ -119,6 +120,7 @@ from litellm.litellm_core_utils.core_helpers import (
 from litellm.litellm_core_utils.dot_notation_indexing import delete_nested_value
 from litellm.litellm_core_utils.get_litellm_params import AWS_CREDENTIAL_KWARGS_KEYS
 from litellm.litellm_core_utils.get_llm_provider_logic import get_provider_affinity_header
+from litellm.litellm_core_utils.internal_call_metadata import without_logging_record_ids_in_call_kwargs
 from litellm.litellm_core_utils.llm_request_utils import serialize_multipart_form_fields
 from litellm.litellm_core_utils.prompt_templates.reasoning_utils import (
     rejects_encrypted_reasoning,
@@ -433,6 +435,7 @@ if TYPE_CHECKING:
     from litellm.llms.base_llm.passthrough.transformation import BasePassthroughConfig
     from litellm.responses.streaming_iterator import (
         ResponsesWsFrameGuard,
+        ResponsesWsModelCheck,
         ResponsesWsTurnAdmission,
         ResponsesWsTurnUsageRecorder,
     )
@@ -802,6 +805,124 @@ def _vector_store_search_timeout(provider_config: BaseVectorStoreConfig) -> Base
     return provider_config.get_error_class(
         error_message="Vector store search exceeded the caller timeout.", status_code=408, headers=httpx.Headers()
     )
+
+
+_Sent = TypeVar("_Sent")
+_FOLLOW_UP_SEARCH_ERRORS: Final = (httpx.HTTPStatusError, BaseLLMException, openai.APIError)
+
+
+def _less(seconds: float | None, elapsed: float) -> float | None:
+    return None if seconds is None else seconds - elapsed
+
+
+def _seconds(timeout: object) -> float | None:
+    if isinstance(timeout, (int, float)):
+        return float(timeout)
+    if not isinstance(timeout, str):
+        return None
+    try:
+        return float(timeout)
+    except ValueError:
+        return None
+
+
+def _time_left(timeout: float | httpx.Timeout | None, elapsed: float) -> float | httpx.Timeout | None:
+    seconds: Final = _seconds(timeout)
+    if seconds is not None:
+        return seconds - elapsed
+    if isinstance(timeout, httpx.Timeout):
+        return httpx.Timeout(
+            connect=timeout.connect,
+            read=_less(timeout.read, elapsed),
+            write=_less(timeout.write, elapsed),
+            pool=timeout.pool,
+        )
+    return timeout
+
+
+def _time_spent(left: float | httpx.Timeout | None) -> bool:
+    phases: Final = (left.read, left.write) if isinstance(left, httpx.Timeout) else (left,)
+    return any(isinstance(seconds, (int, float)) and seconds <= 0 for seconds in phases)
+
+
+def _follow_up_send(
+    send: Callable[[VectorStoreSearchOptionalRequestParams, float | httpx.Timeout | None], _Sent],
+    timeout: float | httpx.Timeout | None,
+    started: float,
+) -> Callable[[VectorStoreSearchOptionalRequestParams], _Sent] | None:
+    left: Final = _time_left(timeout, time.monotonic() - started)
+    if _time_spent(left):
+        return None
+    return lambda params: send(params, left)
+
+
+def _search_page(
+    provider_config: BaseVectorStoreConfig, response: httpx.Response, logging_obj: LiteLLMLoggingObj
+) -> VectorStoreSearchResponse:
+    return provider_config.transform_search_vector_store_response(response=response, litellm_logging_obj=logging_obj)
+
+
+def _fewer_hits(follow_up: VectorStoreSearchResponse, page: VectorStoreSearchResponse) -> bool:
+    return len(follow_up.get("data") or []) < len(page.get("data") or [])
+
+
+def _at_most(page: VectorStoreSearchResponse, keep: int) -> VectorStoreSearchResponse:
+    hits: Final = page.get("data") or []
+    return {**page, "data": hits[:keep]}
+
+
+def _search_with_follow_up(
+    provider_config: BaseVectorStoreConfig,
+    send: Callable[[VectorStoreSearchOptionalRequestParams], httpx.Response] | None,
+    sent: VectorStoreSearchOptionalRequestParams,
+    response: httpx.Response,
+    logging_obj: LiteLLMLoggingObj,
+) -> VectorStoreSearchResponse:
+    page: Final = _search_page(provider_config, response, logging_obj)
+    if send is None:
+        return page
+    again: Final = provider_config.search_again(response, page, sent)
+    if again is None:
+        return page
+    try:
+        with logging_obj.preserving_original_request_for_retry():
+            follow_up_response: Final = send(again.params)
+            follow_up: Final = _search_page(provider_config, follow_up_response, logging_obj)
+    except _FOLLOW_UP_SEARCH_ERRORS as error:
+        verbose_logger.warning("Vector store search kept its first page after its follow-up search failed: %s", error)
+        return page
+    logging_obj.record_recovered_provider_errors(())
+    if _fewer_hits(follow_up, page):
+        return page
+    again.answered()
+    return _at_most(follow_up, again.keep)
+
+
+async def _asearch_with_follow_up(
+    provider_config: BaseVectorStoreConfig,
+    send: Callable[[VectorStoreSearchOptionalRequestParams], Awaitable[httpx.Response]] | None,
+    sent: VectorStoreSearchOptionalRequestParams,
+    response: httpx.Response,
+    logging_obj: LiteLLMLoggingObj,
+) -> VectorStoreSearchResponse:
+    page: Final = _search_page(provider_config, response, logging_obj)
+    if send is None:
+        return page
+    again: Final = provider_config.search_again(response, page, sent)
+    if again is None:
+        return page
+    try:
+        with logging_obj.preserving_original_request_for_retry():
+            follow_up_response: Final = await send(again.params)
+            follow_up: Final = _search_page(provider_config, follow_up_response, logging_obj)
+    except _FOLLOW_UP_SEARCH_ERRORS as error:
+        verbose_logger.warning("Vector store search kept its first page after its follow-up search failed: %s", error)
+        return page
+    logging_obj.record_recovered_provider_errors(())
+    if _fewer_hits(follow_up, page):
+        return page
+    again.answered()
+    return _at_most(follow_up, again.keep)
 
 
 def _is_sized_json_body(response: httpx.Response) -> bool:
@@ -1444,12 +1565,9 @@ class BaseLLMHTTPHandler:
             transformed: dict[str, object],  # mutable-ok: async_completion takes dict
         ) -> tuple[dict[str, object], dict[str, object], bytes | None]:  # mutable-ok: async_completion takes dict
             data: Final = (
-                {
-                    **transformed,
-                    **provider_config.transform_extra_body(
-                        extra_body=extra_body, request=transformed, model=model, litellm_params=litellm_params
-                    ),
-                }
+                provider_config.merge_extra_body(
+                    extra_body=extra_body, request=transformed, model=model, litellm_params=litellm_params
+                )
                 if extra_body is not None
                 else transformed
             )
@@ -1480,6 +1598,8 @@ class BaseLLMHTTPHandler:
             )
             if litellm_params.get("_websearch_interception_converted_stream", False):
                 logging_obj.model_call_details["websearch_interception_converted_stream"] = True
+            else:
+                logging_obj.model_call_details.pop("websearch_interception_converted_stream", None)
             return data, signed[0], signed[1]
 
         def dispatch_async(
@@ -1926,11 +2046,13 @@ class BaseLLMHTTPHandler:
             litellm_params=litellm_params,
         )
 
-        data: Final = provider_config.transform_embedding_request(
+        data: Final = provider_config.transform_embedding_request_for_call(
             model=model,
             input=input,
             optional_params=optional_params,
             headers=headers,
+            api_base=api_base,
+            extra_body=embedding_extra_body,
         )
         if embedding_extra_body:
             data.update(embedding_extra_body)
@@ -2369,7 +2491,12 @@ class BaseLLMHTTPHandler:
         async_httpx_client: Final = (
             client
             if client is not None
-            else get_async_httpx_client(llm_provider=litellm.LlmProviders(custom_llm_provider))
+            else get_async_httpx_client(
+                llm_provider=next(
+                    (member for member in litellm.LlmProviders if member.value == custom_llm_provider),
+                    custom_llm_provider,
+                )
+            )
         )
         try:
             response: Final = await async_httpx_client.post(
@@ -3310,7 +3437,8 @@ class BaseLLMHTTPHandler:
             headers = update_headers_with_filtered_beta(
                 headers=headers,
                 provider=custom_llm_provider,
-                keep=anthropic_messages_provider_config.model_specific_anthropic_betas(model, litellm_params),
+                keep=anthropic_messages_provider_config.model_specific_anthropic_betas(model, litellm_params)
+                | anthropic_messages_provider_config.request_specific_anthropic_betas(request_params),
             )
 
         from litellm.llms.vertex_ai.vertex_llm_base import VertexBase
@@ -6915,13 +7043,13 @@ class BaseLLMHTTPHandler:
         internal_keys: Final = {"litellm_logging_obj"}
         kwargs_for_followup: Final = {
             k: v
-            for k, v in kwargs.items()
+            for k, v in without_logging_record_ids_in_call_kwargs(kwargs).items()
             if not k.startswith("_websearch_interception")
             and not k.startswith("_compression_interception")
             and k not in internal_keys
             and k not in optional_params
         }
-        kwargs_for_followup.update(patch.kwargs)
+        kwargs_for_followup.update(without_logging_record_ids_in_call_kwargs(patch.kwargs))
         kwargs_for_followup["_agentic_loop_depth"] = depth + 1
         kwargs_for_followup["max_agentic_loops"] = max_loops
         kwargs_for_followup["_agentic_loop_fingerprints"] = [*fingerprints, fingerprint]
@@ -7272,7 +7400,7 @@ class BaseLLMHTTPHandler:
                         await callback.async_post_agentic_loop_response_hook(
                             response=self._finalize_refused_agentic_response(response=response, tool_calls=tool_calls),
                             plan=plan,
-                            kwargs=kwargs_with_provider,
+                            kwargs={**kwargs_with_provider, "stream": stream},
                         )
                     ),
                     logging_obj,
@@ -7430,7 +7558,7 @@ class BaseLLMHTTPHandler:
             return
         try:
             provider_error: Final = provider_config.get_error_class(
-                error_message=response.text,
+                error_message=redact_aws_sigv4_echoes(response.text),
                 status_code=response.status_code,
                 headers=response.headers,
             )
@@ -7485,12 +7613,13 @@ class BaseLLMHTTPHandler:
             error_headers = dict(error_headers)
         else:
             error_headers = {}
+        error_message: Final = redact_aws_sigv4_echoes(error_text)
 
         if provider_config is None:
             raise with_provider_reply(
                 BaseLLMException(
                     status_code=status_code,
-                    message=error_text,
+                    message=error_message,
                     headers=error_headers,
                     status_code_is_synthesized=not isinstance(received_status_code, int),
                 ),
@@ -7499,7 +7628,7 @@ class BaseLLMHTTPHandler:
 
         try:
             provider_error: Final = provider_config.get_error_class(
-                error_message=error_text,
+                error_message=error_message,
                 status_code=status_code,
                 headers=error_headers,
             )
@@ -7992,6 +8121,7 @@ class BaseLLMHTTPHandler:
         turn_usage_recorder: "ResponsesWsTurnUsageRecorder | None" = None,
         frame_guard: "ResponsesWsFrameGuard | None" = None,
         on_unfinished_turn: Callable[[], None] | None = None,
+        socket_model_check: "ResponsesWsModelCheck | None" = None,
         **kwargs: object,
     ) -> Exception | None:
         """
@@ -8061,6 +8191,7 @@ class BaseLLMHTTPHandler:
                 guardrail_callbacks=_ws_guardrail_callbacks,  # pyright: ignore[reportUnknownArgumentType]  # duck-typed callbacks from litellm.callbacks
                 frame_guard=frame_guard,
                 on_unfinished_turn=on_unfinished_turn,
+                socket_model_check=socket_model_check,
                 **kwargs,
             )
             return await handler.run()
@@ -10147,83 +10278,6 @@ class BaseLLMHTTPHandler:
                 provider_config=video_list_provider_config,
             )
 
-    async def async_video_delete_handler(
-        self,
-        video_id: str,
-        video_delete_provider_config: BaseVideoConfig,
-        custom_llm_provider: str,
-        litellm_params: GenericLiteLLMParams,
-        logging_obj: LiteLLMLoggingObj,
-        extra_headers: dict[str, object] | None = None,
-        timeout: float | None = None,
-        client: object | None = None,
-        api_key: str | None = None,
-    ):
-        """
-        Async version of the video delete handler.
-        """
-        if client is None or not isinstance(client, AsyncHTTPHandler):
-            async_httpx_client = get_async_httpx_client(
-                llm_provider=custom_llm_provider,
-                params=_build_async_client_params(litellm_params),
-            )
-        else:
-            async_httpx_client = client
-
-        headers: Final = await asyncio.to_thread(
-            video_delete_provider_config.validate_environment,
-            api_key=api_key,
-            headers=extra_headers or {},
-            model="",
-            litellm_params=litellm_params,
-        )
-
-        if extra_headers:
-            headers.update(extra_headers)
-
-        api_base: Final = video_delete_provider_config.get_complete_url(
-            model="",
-            api_base=str_param(litellm_params, "api_base"),
-            litellm_params=dict(litellm_params),
-        )
-
-        # Transform the request using the provider config
-        url, data = video_delete_provider_config.transform_video_delete_request(
-            video_id=video_id,
-            api_base=api_base,
-            litellm_params=litellm_params,
-            headers=headers,
-        )
-
-        ## LOGGING
-        logging_obj.pre_call(
-            input="",
-            api_key="",
-            additional_args={
-                "api_base": url,
-                "headers": headers,
-                "video_id": video_id,
-            },
-        )
-
-        try:
-            response: Final = await async_httpx_client.delete(
-                url=url,
-                headers=headers,
-                timeout=timeout,
-            )
-
-            return video_delete_provider_config.transform_video_delete_response(
-                raw_response=response,
-                logging_obj=logging_obj,
-            )
-
-        except Exception as e:
-            raise self._handle_error(
-                e=e,
-                provider_config=video_delete_provider_config,
-            )
-
     def video_status_handler(
         self,
         video_id: str,
@@ -11300,175 +11354,6 @@ class BaseLLMHTTPHandler:
             logging_obj=logging_obj,
         )
 
-    def container_file_content_handler(
-        self,
-        container_id: str,
-        file_id: str,
-        container_provider_config: "BaseContainerConfig",
-        litellm_params: GenericLiteLLMParams,
-        logging_obj: "LiteLLMLoggingObj",
-        extra_headers: dict[str, object] | None = None,
-        timeout: float | httpx.Timeout = 600,
-        _is_async: bool = False,
-        client: HTTPHandler | AsyncHTTPHandler | None = None,
-    ) -> bytes | Coroutine[object, object, bytes]:
-        if _is_async:
-            return self.async_container_file_content_handler(
-                container_id=container_id,
-                file_id=file_id,
-                container_provider_config=container_provider_config,
-                litellm_params=litellm_params,
-                logging_obj=logging_obj,
-                extra_headers=extra_headers,
-                timeout=timeout,
-                client=client,
-            )
-
-        # For sync calls, use sync HTTP client
-        if client is None or not isinstance(client, HTTPHandler):
-            sync_httpx_client = get_httpx_client(params={"ssl_verify": litellm_params.get("ssl_verify", None)})
-        else:
-            sync_httpx_client = client
-
-        # Validate environment and get headers
-        headers: Final = container_provider_config.validate_environment(
-            headers=extra_headers or {},
-            api_key=str_param(litellm_params, "api_key"),
-            litellm_params=litellm_params,
-        )
-
-        if extra_headers:
-            headers.update(extra_headers)
-
-        # Get the complete URL for container files
-        api_base: Final = container_provider_config.get_complete_url(
-            api_base=str_param(litellm_params, "api_base"),
-            litellm_params=dict(litellm_params),
-        )
-
-        # Transform the request using the provider config
-        (
-            url,
-            params,
-        ) = container_provider_config.transform_container_file_content_request(
-            container_id=container_id,
-            file_id=file_id,
-            api_base=api_base,
-            litellm_params=litellm_params,
-            headers=headers,
-        )
-
-        ## LOGGING
-        logging_obj.pre_call(
-            input="",
-            api_key="",
-            additional_args={
-                "api_base": url,
-                "headers": headers,
-                "params": params,
-            },
-        )
-
-        try:
-            response: Final = sync_httpx_client.get(
-                url=url,
-                headers=headers,
-                params=params or None,
-            )
-        except Exception as e:
-            raise self._handle_error(
-                e=e,
-                provider_config=container_provider_config,
-            )
-        raise_for_error_status(
-            response=response,
-            container_provider_config=container_provider_config,
-        )
-        return container_provider_config.transform_container_file_content_response(
-            raw_response=response,
-            logging_obj=logging_obj,
-        )
-
-    async def async_container_file_content_handler(
-        self,
-        container_id: str,
-        file_id: str,
-        container_provider_config: "BaseContainerConfig",
-        litellm_params: GenericLiteLLMParams,
-        logging_obj: "LiteLLMLoggingObj",
-        extra_headers: dict[str, object] | None = None,
-        timeout: float | httpx.Timeout = 600,
-        client: HTTPHandler | AsyncHTTPHandler | None = None,
-    ) -> bytes:
-        # For async calls, use async HTTP client
-        if client is None or not isinstance(client, AsyncHTTPHandler):
-            async_httpx_client = get_async_httpx_client(
-                llm_provider=litellm.LlmProviders.OPENAI,
-                params=_build_async_client_params(litellm_params),
-            )
-        else:
-            async_httpx_client = client
-
-        # Validate environment and get headers
-        headers: Final = await asyncio.to_thread(
-            container_provider_config.validate_environment,
-            headers=extra_headers or {},
-            api_key=str_param(litellm_params, "api_key"),
-            litellm_params=litellm_params,
-        )
-
-        if extra_headers:
-            headers.update(extra_headers)
-
-        # Get the complete URL for container files
-        api_base: Final = container_provider_config.get_complete_url(
-            api_base=str_param(litellm_params, "api_base"),
-            litellm_params=dict(litellm_params),
-        )
-
-        # Transform the request using the provider config
-        (
-            url,
-            params,
-        ) = container_provider_config.transform_container_file_content_request(
-            container_id=container_id,
-            file_id=file_id,
-            api_base=api_base,
-            litellm_params=litellm_params,
-            headers=headers,
-        )
-
-        ## LOGGING
-        logging_obj.pre_call(
-            input="",
-            api_key="",
-            additional_args={
-                "api_base": url,
-                "headers": headers,
-                "params": params,
-            },
-        )
-
-        try:
-            response: Final = await async_httpx_client.get(
-                url=url,
-                headers=headers,
-                params=params or None,
-            )
-        except Exception as e:
-            raise self._handle_error(
-                e=e,
-                provider_config=container_provider_config,
-            )
-        raise_for_error_status(
-            response=response,
-            container_provider_config=container_provider_config,
-        )
-        return container_provider_config.transform_container_file_content_response(
-            raw_response=response,
-            logging_obj=logging_obj,
-        )
-
     ###### VECTOR STORE HANDLER ######
     @staticmethod
     def _pre_call_direct_vector_store_search(
@@ -11578,7 +11463,9 @@ class BaseLLMHTTPHandler:
             BaseQueryEmbeddingVectorStoreConfig.query_embedding_executor(embedding_executor, None)
         )
 
-        async def send(params: VectorStoreSearchOptionalRequestParams) -> httpx.Response:
+        async def send(
+            params: VectorStoreSearchOptionalRequestParams, request_timeout: float | httpx.Timeout | None = timeout
+        ) -> httpx.Response:
             if isinstance(vector_store_provider_config, BaseQueryEmbeddingVectorStoreConfig):
                 (
                     url,
@@ -11630,7 +11517,11 @@ class BaseLLMHTTPHandler:
             try:
                 return await _asend_with_goaway_retry(
                     partial(
-                        async_httpx_client.post, url=url, headers=signed_headers, data=request_data, timeout=timeout
+                        async_httpx_client.post,
+                        url=url,
+                        headers=signed_headers,
+                        data=request_data,
+                        timeout=request_timeout,
                     )
                 )
             except httpx.TimeoutException:
@@ -11640,6 +11531,7 @@ class BaseLLMHTTPHandler:
             except Exception as e:
                 raise self._handle_error(e=e, provider_config=vector_store_provider_config)
 
+        search_started: Final = time.monotonic()
         try:
             response: Final = await send(search_params)
         except httpx.HTTPStatusError as rejection:
@@ -11655,9 +11547,12 @@ class BaseLLMHTTPHandler:
                 litellm_logging_obj=logging_obj,
             )
 
-        return vector_store_provider_config.transform_search_vector_store_response(
-            response=response,
-            litellm_logging_obj=logging_obj,
+        return await _asearch_with_follow_up(
+            vector_store_provider_config,
+            _follow_up_send(send, timeout, search_started),
+            search_params,
+            response,
+            logging_obj,
         )
 
     def _vector_store_search_retry_params(
@@ -11769,7 +11664,9 @@ class BaseLLMHTTPHandler:
             BaseQueryEmbeddingVectorStoreConfig.query_embedding_executor(embedding_executor, None)
         )
 
-        def send(params: VectorStoreSearchOptionalRequestParams) -> httpx.Response:
+        def send(
+            params: VectorStoreSearchOptionalRequestParams, request_timeout: float | httpx.Timeout | None = timeout
+        ) -> httpx.Response:
             if isinstance(vector_store_provider_config, BaseQueryEmbeddingVectorStoreConfig):
                 (
                     url,
@@ -11819,7 +11716,13 @@ class BaseLLMHTTPHandler:
 
             try:
                 return _send_with_goaway_retry(
-                    partial(sync_httpx_client.post, url=url, headers=signed_headers, data=request_data, timeout=timeout)
+                    partial(
+                        sync_httpx_client.post,
+                        url=url,
+                        headers=signed_headers,
+                        data=request_data,
+                        timeout=request_timeout,
+                    )
                 )
             except httpx.TimeoutException:
                 raise _vector_store_search_timeout(vector_store_provider_config) from None
@@ -11828,6 +11731,7 @@ class BaseLLMHTTPHandler:
             except Exception as e:
                 raise self._handle_error(e=e, provider_config=vector_store_provider_config)
 
+        search_started: Final = time.monotonic()
         try:
             response: Final = send(search_params)
         except httpx.HTTPStatusError as rejection:
@@ -11843,9 +11747,12 @@ class BaseLLMHTTPHandler:
                 litellm_logging_obj=logging_obj,
             )
 
-        return vector_store_provider_config.transform_search_vector_store_response(
-            response=response,
-            litellm_logging_obj=logging_obj,
+        return _search_with_follow_up(
+            vector_store_provider_config,
+            _follow_up_send(send, timeout, search_started),
+            search_params,
+            response,
+            logging_obj,
         )
 
     async def async_vector_store_create_handler(

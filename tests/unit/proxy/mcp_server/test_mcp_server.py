@@ -460,7 +460,10 @@ async def test_sse_mcp_handler_mock():
     """Test the SSE MCP handler functionality"""
     from litellm.proxy._types import UserAPIKeyAuth
 
+    read_error, written = RuntimeError("read"), MagicMock()
     read_stream, write_stream = MagicMock(), MagicMock()
+    read_stream.receive = AsyncMock(return_value=read_error)
+    write_stream.send = AsyncMock()
 
     @asynccontextmanager
     async def connect_sse(scope, receive, send):
@@ -523,7 +526,10 @@ async def test_sse_mcp_handler_mock():
         # Call the handler
         await handle_sse_mcp(mock_scope, mock_receive, mock_send)
 
-        assert serve.await_args.args[1:3] == (read_stream, write_stream)
+        served_read_stream, served_write_stream = serve.await_args.args[1:3]
+        assert await served_read_stream.receive() is read_error
+        await served_write_stream.send(written)
+        write_stream.send.assert_awaited_once_with(written)
         assert mock_sse.connect_sse.call_args.args[0]["path"] == "/mcp/sse"
 
 
@@ -3428,6 +3434,21 @@ async def test_gateway_initialize_leaves_an_upstream_that_answered_500_alone_for
 
     assert sent_for_the_first_caller > 0
     assert (to_the_next_caller, len(upstream.requests)) == (None, sent_for_the_first_caller)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("refusal", [400, 422])
+async def test_gateway_initialize_serves_instructions_after_the_upstream_refused_another_callers_credential(
+    monkeypatch: pytest.MonkeyPatch, refusal: int
+) -> None:
+    accepted: Final = _bearer("caller-credential")
+    upstream: Final = ProfileUpstream(only_accepts=accepted, refuses_with=refusal)
+    _install_a_server_forwarding_the_callers_authorization(monkeypatch, upstream)
+
+    to_a_refused_caller: Final = await _gateway_initialize_instructions_forwarding(_bearer("stranger"))
+    to_the_next_caller: Final = await _gateway_initialize_instructions_forwarding(accepted)
+
+    assert (to_a_refused_caller, to_the_next_caller) == (None, "instructions for caller_credential")
 
 
 @pytest.mark.asyncio

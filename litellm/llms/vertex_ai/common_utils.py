@@ -9,7 +9,7 @@ from enum import Enum
 from functools import lru_cache, partial
 from itertools import accumulate, chain, starmap, takewhile
 from types import MappingProxyType
-from typing import TYPE_CHECKING, Final, Literal, NoReturn, TypeAlias, TypeVar, cast, get_type_hints
+from typing import TYPE_CHECKING, Final, Literal, NoReturn, TypeAlias, TypeVar, cast, get_args, get_type_hints
 from urllib.parse import urlsplit, urlunsplit
 
 import httpx
@@ -32,6 +32,10 @@ from litellm.llms.gemini.common_utils import (
     GEMINI_IMAGE_ASPECT_RATIOS,
     GEMINI_IMAGE_SIZE_TO_ASPECT_RATIO,
     map_openai_size_to_gemini_image_config,
+)
+from litellm.llms.vertex_ai.json_schema_branch_copies import (
+    declare_branch_required_names,
+    has_branch_only_required_names,
 )
 from litellm.llms.vertex_ai.request_labels import (
     VERTEX_REQUEST_LABELS_MAX,
@@ -74,7 +78,7 @@ GEMINI_FILES_API_URI_PREFIXES: Final = (
 
 def _is_served_under_an_alias(row: Mapping[str, object], name: str, key: str) -> bool:
     return (
-        key.startswith("gemini_")
+        key in get_args(GeminiRowFlag)
         and isinstance(row, AliasedCostEntry)
         and bool(row.names)
         and name != row.names[0]
@@ -82,25 +86,34 @@ def _is_served_under_an_alias(row: Mapping[str, object], name: str, key: str) ->
     )
 
 
-def _gemini_catalog_flag(model: str, key: str, custom_llm_provider: str | None) -> bool | None:
+def _gemini_catalog_rows(model: str, custom_llm_provider: str | None) -> tuple[tuple[str, Mapping[str, object]], ...]:
     name: Final = model.rsplit("/", 1)[-1]
-    qualified_name: Final = f"gemini/{name}"
     catalog: Final = cast(  # cast-ok: the published catalog contains model rows
         Mapping[str, Mapping[str, object]], model_cost_table.published()
     )
     candidates: Final = (
-        (model, qualified_name, f"vertex_ai/{name}", name)
+        (model, f"gemini/{name}", f"vertex_ai/{name}", name)
         if custom_llm_provider is None
         else (f"{custom_llm_provider}/{name}", name)
     )
-    for candidate in candidates:
-        row = catalog.get(candidate)
-        if row is None or _is_served_under_an_alias(row, candidate, key):
-            continue
-        flag = row.get(key)
-        if isinstance(flag, bool):
-            return flag
-    defaults: Final = match_fill_missing_generalizations(qualified_name, custom_llm_provider or "gemini")
+    return tuple((candidate, catalog[candidate]) for candidate in candidates if candidate in catalog)
+
+
+def _gemini_catalog_flag(model: str, key: str, custom_llm_provider: str | None) -> bool | None:
+    flags: Final = tuple(
+        flag
+        for flag in (
+            row.get(key)
+            for candidate, row in _gemini_catalog_rows(model, custom_llm_provider)
+            if not _is_served_under_an_alias(row, candidate, key)
+        )
+        if isinstance(flag, bool)
+    )
+    if flags:
+        return flags[0]
+    defaults: Final = match_fill_missing_generalizations(
+        f"gemini/{model.rsplit('/', 1)[-1]}", custom_llm_provider or "gemini"
+    )
     default_flag: Final = defaults.get(key) if defaults is not None else None
     return default_flag if isinstance(default_flag, bool) else None
 
@@ -119,6 +132,39 @@ def gemini_media_capability(
 
     # Older cost maps lack these flags, including for models no longer listed in the catalog.
     return VertexGeminiConfig.is_gemini_3_or_newer(model)
+
+
+def gemini_takes_media_resolution(model: str, custom_llm_provider: str | None) -> bool:
+    return _gemini_catalog_flag(model, "gemini_supports_media_resolution", custom_llm_provider) is not False
+
+
+def gemini_sizes_original_images(model: str, custom_llm_provider: str | None) -> bool:
+    flag: Final = _gemini_catalog_flag(model, "gemini_supports_media_resolution", custom_llm_provider)
+    if flag is not None:
+        return flag
+    rows: Final = _gemini_catalog_rows(model, custom_llm_provider)
+    return not rows or rows[0][1].get("mode") != "image_generation"
+
+
+def gemini_supports_global_media_resolution(model: str, custom_llm_provider: str | None) -> bool:
+    if not gemini_takes_media_resolution(model, custom_llm_provider):
+        return False
+    flag: Final = _gemini_catalog_flag(model, "gemini_supports_global_media_resolution", custom_llm_provider)
+    return "gemini-2" in model if flag is None else flag
+
+
+def gemini_supports_part_media_resolution(model: str, custom_llm_provider: str | None) -> bool:
+    return gemini_takes_media_resolution(model, custom_llm_provider) and gemini_media_capability(
+        model, "supports_part_media_resolution", custom_llm_provider=custom_llm_provider
+    )
+
+
+def gemini_rejects_part_media_resolution(model: str, custom_llm_provider: str | None) -> bool:
+    if not gemini_takes_media_resolution(model, custom_llm_provider):
+        return True
+    return _gemini_catalog_flag(
+        model, "supports_part_media_resolution", custom_llm_provider
+    ) is False and not gemini_supports_global_media_resolution(model, custom_llm_provider)
 
 
 GeminiRowFlag: TypeAlias = Literal[
@@ -215,8 +261,11 @@ def normalize_youtube_url(url: str) -> str:
     return urlunsplit(parts._replace(scheme=parts.scheme.lower(), netloc=parts.hostname or parts.netloc))
 
 
-def map_vertex_image_size(size: object, model: str) -> Mapping[str, str] | None:
-    if not isinstance(size, str) or (image_config := map_openai_size_to_gemini_image_config(size, model)) is None:
+def map_vertex_image_size(size: object, model: str, drop_params: bool) -> Mapping[str, str] | None:
+    if (
+        not isinstance(size, str)
+        or (image_config := map_openai_size_to_gemini_image_config(size, model, drop_params)) is None
+    ):
         return None
 
     width, height = map(int, size.lower().split("x"))
@@ -317,8 +366,9 @@ class VertexAIError(BaseLLMException):
         message: str,
         headers: dict | httpx.Headers | None = None,
         body: dict[str, object] | None = None,  # mutable-ok: BaseLLMException stores body as a dict
+        response: httpx.Response | None = None,
     ):
-        super().__init__(message=message, status_code=status_code, headers=headers, body=body)
+        super().__init__(message=message, status_code=status_code, headers=headers, body=body, response=response)
 
 
 def redact_vertex_ai_metadata_from_logged_object(obj: object) -> None:
@@ -1497,7 +1547,23 @@ def parameters_json_schema_for(
     return pinned
 
 
-def build_json_schema(parameters: Mapping[str, object], pin_consts: bool = True) -> dict[str, object]:
+def _with_pinned_consts(parameters: Mapping[str, JsonValue]) -> dict[str, JsonValue]:
+    pinned: Final = deepcopy(dict(parameters))
+    _pin_scalar_consts(pinned, pins_empty_string=True)
+    return pinned
+
+
+def _pinned_copy(definition: JsonValue) -> JsonValue:
+    if not has_const(definition):
+        return definition
+    pinned: Final = deepcopy(definition)
+    _pin_scalar_consts(pinned, pins_empty_string=True)
+    return pinned
+
+
+def build_json_schema(
+    parameters: Mapping[str, JsonValue], pin_consts: bool = True, copy_branch_names: bool = True
+) -> JsonValue:
     """
     Build a JSON Schema for use with Gemini's responseJsonSchema parameter.
 
@@ -1507,23 +1573,35 @@ def build_json_schema(parameters: Mapping[str, object], pin_consts: bool = True)
     - Does NOT filter fields (allows additionalProperties)
     - Preserves $defs/$ref (Gemini 2.0+ supports JSON Schema references natively)
 
+    Required names defined only in branches are declared on their node, as declare_branch_required_names says.
+
     Parameters:
-        parameters: Mapping - the JSON schema to process, left unchanged
+        parameters: the JSON schema to process, left unchanged
+        pin_consts: whether to send each scalar `const` as a one-value `enum` everywhere in the schema
+        copy_branch_names: whether to declare required names defined only in branches, dropped when their enum
+            values push this schema past Gemini's budget
 
     Returns:
-        dict - the processed schema in standard JSON Schema format
+        a new schema in standard JSON Schema format
     """
     # The OpenAPI-specific fixes (unpack_defs, add_object_type, convert_anyof, etc.)
     # are only required for responseSchema (Gemini 1.5) and can break valid
     # JSON Schema by adding conflicting fields to $ref nodes.
     # See: https://blog.google/technology/developers/gemini-api-structured-outputs/
-    schema: Final = deepcopy(dict(parameters))
-    if pin_consts:
-        _pin_scalar_consts(
-            cast(JsonValue, schema),  # cast-ok: response schemas are JSON request data
-            pins_empty_string=True,
-        )
-    return schema
+    schema: Final = _with_pinned_consts(parameters) if pin_consts else deepcopy(dict(parameters))
+    return with_branch_required_names_declared(schema) if copy_branch_names else schema
+
+
+def with_branch_required_names_declared(parameters: Mapping[str, JsonValue]) -> JsonValue:
+    schema: Final = dict(parameters)
+    if not has_branch_only_required_names(schema):
+        return schema
+    declared: Final = declare_branch_required_names(schema, _pinned_copy)
+    return declared if enums_fit(declared) or not _adds_enum_values(schema, declared) else schema
+
+
+def _adds_enum_values(schema: JsonValue, declared: JsonValue) -> bool:
+    return sum(map(_enum_bytes, _json_nodes(declared))) > sum(map(_enum_bytes, _json_nodes(schema)))
 
 
 _build_json_schema = build_json_schema

@@ -8,7 +8,7 @@ from datetime import datetime
 from itertools import chain
 from traceback import walk_tb
 from types import MappingProxyType
-from typing import TYPE_CHECKING, Any, Final, Literal, TypedDict
+from typing import TYPE_CHECKING, Any, Final, TypedDict
 from uuid import uuid4
 
 import anyio
@@ -37,6 +37,8 @@ from litellm.proxy._types import (
 from litellm.proxy.auth.ip_address_utils import IPAddressUtils
 from litellm.proxy.auth.user_api_key_auth import user_api_key_auth
 from litellm.proxy.common_utils.proxy_rate_limit_error import ProxyRateLimitError
+from litellm.proxy.management.roles.authorize import may, role_route
+from litellm.proxy.management.roles.permissions import Permission
 from litellm.proxy.mcp_server.auth_profile_selection import (
     ProfileUnavailable,
     resolve_effective_servers,
@@ -65,6 +67,7 @@ from litellm.proxy.mcp_server.oauth_utils import (  # noqa: F401  # legacy modul
 )
 from litellm.proxy.mcp_server.result_conversion import WireCompat, complete_call_tool_result
 from litellm.proxy.mcp_server.role_view import info_for_role, name_for_role, upstream_reason
+from litellm.proxy.mcp_server.role_writes import check_role_tests
 from litellm.proxy.mcp_server.ui_session_utils import (
     acting_user_auth,
     build_effective_auth_contexts,
@@ -86,9 +89,11 @@ if TYPE_CHECKING:
     from litellm.proxy.utils import ProxyLogging
 from litellm.proxy.common_utils.http_parsing_utils import (  # noqa: F401  # legacy module exports
     _safe_get_request_headers,  # pyright: ignore[reportPrivateUsage,reportUnusedImport]  # backwards-compatible package export
+    read_json_route_body,
     safe_get_request_headers,
 )
 from litellm.types.mcp import MCPAuth
+from litellm.types.mcp_server.mcp_server_manager import resolve_test_oauth2_flow
 from litellm.types.utils import CallTypes, StandardLoggingMCPToolCall
 
 
@@ -254,7 +259,11 @@ if MCP_AVAILABLE:
         DEFAULT_SKILL_SEARCH_TOP_K,
     )
     from litellm.mcp_client.client import MCPClient, as_mcp_read_timeout
-    from litellm.proxy.mcp_server.auth.user_api_key_auth_mcp import MCPRequestHandler
+    from litellm.proxy.mcp_server.auth.user_api_key_auth_mcp import (
+        MCPRequestHandler,
+        shares_additive_entitlement_reads,
+    )
+    from litellm.proxy.mcp_server.auth_profile_store import refuse_accounts
     from litellm.proxy.mcp_server.mcp_server_manager import (  # noqa: F401  # legacy module exports
         _UPSTREAM_OAUTH_DISCOVERY_AUTH_TYPES,  # pyright: ignore[reportPrivateUsage,reportUnusedImport]  # backwards-compatible package export
         UPSTREAM_OAUTH_DISCOVERY_AUTH_TYPES,
@@ -374,6 +383,7 @@ if MCP_AVAILABLE:
             handle_mcp_tool_call,
             handle_mcp_tool_search,
             handle_skill_search,
+            non_object_tool_arguments_error,
         )
         from litellm.proxy.proxy_server import general_settings, proxy_config, proxy_logging_obj
 
@@ -382,6 +392,9 @@ if MCP_AVAILABLE:
                 status_code=403,
                 detail={"error": "forbidden", "message": f"{tool_name} requires mcp_tool_search_enabled on the key"},
             )
+        arguments_error: Final = non_object_tool_arguments_error(data.get("arguments"))
+        if arguments_error is not None:
+            raise arguments_error
         tool_arguments: Final = data.get("arguments") or _NO_TOOL_ARGUMENTS
         if tool_name == AGENT_SEARCH_TOOL_NAME:
             return await handle_agent_search(
@@ -886,13 +899,14 @@ if MCP_AVAILABLE:
                     raw_headers=raw_headers,
                 ),
                 listed_generation,
+                proxy_logging_obj=proxy_logging_obj,
             )
 
         return _create_tool_response_objects(served_tools, server)
 
     async def list_server_tools_for_management(
         registered: MCPServer, request: Request, user_api_key_dict: UserAPIKeyAuth, include_disabled_tools: bool
-    ) -> Sequence[object]:
+    ) -> Sequence[ListMCPToolsRestAPIResponseObject]:
         """The tools a server serves, whatever the caller's own grants, for someone who manages servers.
 
         Built-in servers narrow their definitions to a caller's grants, so they are asked for no caller. Looking at a
@@ -925,10 +939,13 @@ if MCP_AVAILABLE:
                 status_code=e.status_code, detail={"error": "The MCP server did not authorize the tool listing."}
             ) from e
         except Exception as e:
-            verbose_logger.exception("Could not list tools of MCP server %s for management", server.server_id)
+            fault: Final = classify_list_exception(e)
+            verbose_logger.warning(
+                "Could not list tools of MCP server %s for management: %s", server.server_id, fault.tag
+            )
             said: Final = ("The MCP server did not list its tools.", upstream_reason(str(e)))
             raise HTTPException(
-                status_code=list_fault_http_status(classify_list_exception(e)),
+                status_code=list_fault_http_status(fault),
                 detail={"error": " ".join(filter(None, said))},
             ) from e
         shown: Final = tools if include_disabled_tools else filter_tools_by_allowed_tools(tools, server)
@@ -1132,6 +1149,7 @@ if MCP_AVAILABLE:
 
     @router.get("/tools/list", dependencies=[Depends(user_api_key_auth)])
     @catalog_operation(global_manager)
+    @shares_additive_entitlement_reads
     async def list_tool_rest_api(
         request: Request,
         server_id: str | None = Query(None, description="The server id to list tools for"),
@@ -1290,10 +1308,12 @@ if MCP_AVAILABLE:
                         return (), classify_list_exception(e)
                     return tools_result, ServerListOk(tool_count=len(tools_result))
 
+                from litellm.proxy.mcp_server.artifact_tools import is_hidden_builtin_artifacts
+
                 registered_servers: Final = tuple(
                     server
                     for server in map(global_mcp_server_manager.get_mcp_server_by_id, allowed_server_ids)
-                    if server is not None
+                    if server is not None and not is_hidden_builtin_artifacts(server)
                 )
                 resolutions: Final = await resolve_effective_servers(
                     registered_servers, user_api_key_dict, preflight_token=False
@@ -1366,6 +1386,8 @@ if MCP_AVAILABLE:
         logging_obj: "LiteLLMLoggingObj | None",
         guardrail_auth: UserAPIKeyAuth,
     ) -> "tuple[CallToolResult | InputRequiredResult, datetime]":
+        from litellm.proxy.mcp_server.tool_search import non_object_tool_arguments_error
+
         (
             mcp_auth_header,
             mcp_server_auth_headers,
@@ -1395,6 +1417,9 @@ if MCP_AVAILABLE:
             if target_server is not None and target_server.auth_type in _CLIENT_FORWARDED_TOKEN_AUTH_TYPES
             else None
         )
+        arguments_error: Final = non_object_tool_arguments_error(tool_arguments)
+        if arguments_error is not None:
+            raise arguments_error
         tool_start_time: Final = datetime.now()
         executed: Final = await execute_mcp_tool(
             name=tool_name,
@@ -1473,9 +1498,10 @@ if MCP_AVAILABLE:
         )
 
         reject_disallowed_mcp_client(request.headers, user_api_key_dict)
+        raw_body: Final = await read_json_route_body(request)
         try:
             user_api_key_dict = await acting_user_auth(user_api_key_dict)
-            body: Final = await request.json()
+            body: Final = json.loads(raw_body)
 
             tool_name: Final[str | None] = body.get("name")
             decoded_body: Final = _DECODED_JSON.validate_python(body)
@@ -1744,6 +1770,9 @@ if MCP_AVAILABLE:
             MCPRequestHandler,
         )
 
+        # A test on the default credential would look like it tried the accounts.
+        refuse_accounts(new_mcp_server_request.auth_profiles)
+
         saved_server: Final = (
             global_mcp_server_manager.get_mcp_server_by_id(new_mcp_server_request.server_id)
             if new_mcp_server_request.server_id
@@ -1820,13 +1849,12 @@ if MCP_AVAILABLE:
         try:
             client_id, client_secret, scopes = _extract_credentials(request)
 
-            _oauth2_flow: Literal["client_credentials", "authorization_code"] | None = request.oauth2_flow or (
-                "client_credentials" if client_id and client_secret and request.token_url else None
+            _oauth2_flow: Final = resolve_test_oauth2_flow(
+                oauth2_flow=request.oauth2_flow,
+                token_url=request.token_url,
+                client_id=client_id,
+                client_secret=client_secret,
             )
-            # client_credentials requires token_url to fetch a token; without it the
-            # incoming auth header would be dropped with nothing to replace it.
-            if _oauth2_flow == "client_credentials" and not request.token_url:
-                _oauth2_flow = None
 
             # Static previews inherit credentials before this step, but must not resolve back to
             # the saved record during client creation and discard the edited connection settings.
@@ -2001,7 +2029,15 @@ if MCP_AVAILABLE:
                 "message": f"Failed to load OpenAPI spec: {e}",
             }
 
+    def _test_answer(result: Mapping[str, object], caller: UserAPIKeyAuth) -> Mapping[str, object]:
+        """A role tests any address the gateway can reach, so only a proxy admin reads what answered it with an error."""
+        said: Final = result.get("message")
+        if caller.user_role == LitellmUserRoles.PROXY_ADMIN or not result.get("error") or not isinstance(said, str):
+            return result
+        return {**result, "message": upstream_reason(said)}
+
     @router.post("/test/connection", dependencies=[Depends(user_api_key_auth)])
+    @role_route(Permission.MCP_SERVER_CREATE)
     async def test_connection(
         request: Request,
         new_mcp_server_request: NewMCPServerRequest,
@@ -2010,13 +2046,15 @@ if MCP_AVAILABLE:
         """
         Test if we can connect to the provided MCP server before adding it
         """
-        if LitellmUserRoles.PROXY_ADMIN != user_api_key_dict.user_role:
+        if not may(user_api_key_dict, Permission.MCP_SERVER_CREATE):
             raise HTTPException(
                 status_code=status.HTTP_403_FORBIDDEN,
                 detail={
                     "error": "User does not have permission to test MCP server connections. Only PROXY_ADMIN users can perform this action."
                 },
             )
+
+        check_role_tests(new_mcp_server_request, user_api_key_dict)
 
         staged: Final = _stage_server_test(new_mcp_server_request, request.headers)
 
@@ -2027,15 +2065,17 @@ if MCP_AVAILABLE:
             await client.run_with_session(_noop)
             return {"status": "ok"}
 
-        return await _execute_with_mcp_client(
+        result: Final = await _execute_with_mcp_client(
             staged.request,
             _test_connection_operation,
             mcp_auth_header=staged.mcp_auth_header,
             oauth2_headers=staged.oauth2_headers,
             raw_headers=safe_get_request_headers(request),
         )
+        return _test_answer(result, user_api_key_dict)
 
     @router.post("/test/tools/list", dependencies=[Depends(user_api_key_auth)])
+    @role_route(Permission.MCP_SERVER_CREATE)
     async def test_tools_list(
         request: Request,
         new_mcp_server_request: NewMCPServerRequest,
@@ -2044,13 +2084,15 @@ if MCP_AVAILABLE:
         """
         Preview tools available from MCP server before adding it
         """
-        if LitellmUserRoles.PROXY_ADMIN != user_api_key_dict.user_role:
+        if not may(user_api_key_dict, Permission.MCP_SERVER_CREATE):
             raise HTTPException(
                 status_code=status.HTTP_403_FORBIDDEN,
                 detail={
                     "error": "User does not have permission to test MCP server tools. Only PROXY_ADMIN users can perform this action."
                 },
             )
+
+        check_role_tests(new_mcp_server_request, user_api_key_dict)
 
         staged: Final = _stage_server_test(new_mcp_server_request, request.headers)
 
@@ -2088,10 +2130,11 @@ if MCP_AVAILABLE:
                 "message": "Successfully retrieved tools",
             }
 
-        return await _execute_with_mcp_client(
+        result: Final = await _execute_with_mcp_client(
             staged.request,
             _list_tools_operation,
             mcp_auth_header=staged.mcp_auth_header,
             oauth2_headers=staged.oauth2_headers,
             raw_headers=safe_get_request_headers(request),
         )
+        return _test_answer(result, user_api_key_dict)

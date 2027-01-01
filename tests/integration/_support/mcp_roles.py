@@ -6,16 +6,18 @@ from typing import Final
 
 import pytest
 
+from litellm.proxy.management.roles.permissions import ROLE_TEMPLATES
+
 from .client import Gateway, Scenario, object_value
 from .database import read_rows, write_rows
 from .process import OwnedState, owned_proxy
+from .roles import roles_on
 from .sign_in import signed_in
 
 ASSIGN: Final = 'INSERT INTO "LiteLLM_RoleAssignment" (user_id, role_id, assigned_by) VALUES (%s, %s, %s)'
 CREATE_ROLE: Final = (
     'INSERT INTO "LiteLLM_Role" (role_id, name, permissions, created_by, updated_by) VALUES (%s, %s, %s, %s, %s)'
 )
-ROLES_ON: Final = {"LITELLM_ENABLE_ROLES": "true"}
 ADMIN_ONLY: Final = {"detail": {"error": "Only a proxy admin can do this. No role includes it."}}
 STORED: Final = 'SELECT to_jsonb(s) AS stored FROM "LiteLLM_MCPServerTable" s WHERE server_id = %s'
 
@@ -26,13 +28,32 @@ def two_role_proxies(
     """Two proxies with roles on, so that a change made through one is judged by the other."""
     with (
         owned_proxy(
-            session_gateway, tmp_path_factory.mktemp("first"), ROLES_ON, state=OwnedState.SHARED_WITH_WORKER
+            session_gateway,
+            tmp_path_factory.mktemp("first"),
+            {},
+            config=roles_on(tmp_path_factory.mktemp("config")),
+            state=OwnedState.SHARED_WITH_WORKER,
         ) as first,
         owned_proxy(
-            session_gateway, tmp_path_factory.mktemp("second"), ROLES_ON, state=OwnedState.SHARED_WITH_WORKER
+            session_gateway,
+            tmp_path_factory.mktemp("second"),
+            {},
+            config=roles_on(tmp_path_factory.mktemp("config")),
+            state=OwnedState.SHARED_WITH_WORKER,
         ) as second,
     ):
         yield first, second
+
+
+def template_role(scenario: Scenario, template: str, *, database_url: str | None = None) -> str:
+    """The id of a stored role that holds what this template fills in."""
+    role_id: Final = f"from-template-{uuid.uuid4().hex}"
+    held: Final = next(each.permissions for each in ROLE_TEMPLATES if each.name == template)
+    values: Final = (role_id, role_id, sorted(each.value for each in held), "admin", "admin")
+    write_rows(CREATE_ROLE, values, database_url=database_url)
+    remove: Final = 'DELETE FROM "LiteLLM_Role" WHERE role_id = %s'
+    scenario.cleanups.callback(write_rows, remove, (role_id,), database_url=database_url)
+    return role_id
 
 
 def person(scenario: Scenario, *permissions: str, **fields: str) -> str:

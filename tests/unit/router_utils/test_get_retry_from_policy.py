@@ -7,6 +7,7 @@ import httpx
 import pytest
 
 import litellm
+from litellm.litellm_core_utils.error_normalization import is_proxy_model_access_denial, proxy_denial_readable_text
 from litellm.litellm_core_utils.get_retry_from_policy import get_num_retries_from_retry_policy
 from litellm.types.router import RetryPolicy
 
@@ -258,6 +259,48 @@ def test_a_proxy_model_denial_404_the_litellm_proxy_provider_quotes_as_a_python_
     )
 
     assert get_num_retries_from_retry_policy(exception=denial, retry_policy=policy) == 1
+
+
+@pytest.mark.parametrize(
+    "exception_type",
+    (litellm.AuthenticationError, litellm.RateLimitError, litellm.InternalServerError),
+    ids=("401", "429", "500"),
+)
+def test_a_failure_other_than_a_404_quoting_a_relayed_denial_is_recorded_as_its_own_exception_text(
+    exception_type: type[Exception],
+) -> None:
+    upstream_message: Final = _relayed_on_the_chat_route(_denial_body("key_model_access_denied"))
+    failure: Final = exception_type(message=f"OpenAIException - {upstream_message}", llm_provider="openai", model="claude-opus-5-5")
+    failure.body = {"message": upstream_message, "type": "invalid_request_error", "param": None, "code": None}  # pyright: ignore[reportAttributeAccessIssue]  # the body the OpenAI client leaves on its errors
+
+    assert proxy_denial_readable_text(failure) == str(failure)
+
+
+def test_a_relayed_denial_404_with_a_lone_surrogate_is_read_as_the_exception_text_the_router_can_encode() -> None:
+    upstream_message: Final = _relayed_on_the_chat_route(_denial_body("key_model_access_denied")).replace(
+        "Team not allowed", "Team \ud800 not allowed"
+    )
+    body: Final = {"message": upstream_message, "type": "invalid_request_error", "param": None, "code": "404"}
+    denial: Final = litellm.NotFoundError(
+        message=f"Error code: 404 - {dict(error=body)}", llm_provider="litellm_proxy", model="claude-opus-5-5", body=body
+    )
+
+    readable: Final = proxy_denial_readable_text(denial)
+
+    assert readable == str(denial)
+    assert readable.encode().decode() == readable
+
+
+@pytest.mark.parametrize(
+    "class_name",
+    ("\u00d3penAI", "Opena\u0301I", "Open\u200dAI"),
+    ids=("accented_letter", "combining_mark", "zero_width_joiner"),
+)
+def test_a_relayed_prefix_whose_class_name_is_not_ascii_is_not_read_as_a_denial(class_name: str) -> None:
+    relayed: Final = f"litellm.NotFoundError: {class_name}Exception - {_denial_body('key_model_access_denied')}"
+
+    assert not is_proxy_model_access_denial(relayed)
+    assert is_proxy_model_access_denial(f"litellm.NotFoundError: OpenAIException - {_denial_body('key_model_access_denied')}")
 
 
 @pytest.mark.parametrize(

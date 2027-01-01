@@ -13,8 +13,10 @@ from litellm.proxy.management.roles.permissions import Permission
 from litellm.proxy.management_helpers.audit_logs import (
     create_object_audit_log,
     is_audit_logging_enabled,
+    role_author,
     track_audit_task,
 )
+from litellm.proxy.mcp_server.auth_profile_store import AccountsWrite
 from litellm.proxy.mcp_server.db import ServerChange, decrypt_credentials
 from litellm.proxy.mcp_server.role_view import NEVER, server_shown
 from litellm.types.mcp_server.mcp_toolset import MCPToolset
@@ -46,7 +48,7 @@ def _named_author(caller: UserAPIKeyAuth, changed_by: str | None) -> str | None:
 
 def _author_without_user(caller: UserAPIKeyAuth) -> str:
     """A team's key may belong to no user, and it still must not be recorded as the proxy admin."""
-    return caller.team_id or LITELLM_PROXY_ADMIN_NAME
+    return role_author(caller) or caller.team_id or LITELLM_PROXY_ADMIN_NAME
 
 
 def _row(values: Mapping[str, object] | None, changed: tuple[str, ...] | None = None) -> str | None:
@@ -119,16 +121,22 @@ def _compared_values(server: LiteLLM_MCPServerTable) -> Mapping[str, object]:
 
 
 def audit_mcp_server(
-    action: AUDIT_ACTIONS, caller: UserAPIKeyAuth, changed_by: str | None = None
+    action: AUDIT_ACTIONS,
+    caller: UserAPIKeyAuth,
+    changed_by: str | None = None,
+    accounts: AccountsWrite | None = None,
 ) -> ServerChange | None:
     """Hand this to the database write. None while nothing is recorded, so the write reads nothing extra."""
     if not (roles_enabled() and is_audit_logging_enabled()):
         return None
 
     def record(server_id: str, before: LiteLLM_MCPServerTable | None, after: LiteLLM_MCPServerTable | None) -> None:
-        changed: Final = (
+        compared: Final = (
             _changed_fields(_compared_values(before), _compared_values(after)) if before and after else None
         )
+        # The rows never carry the accounts column, so the write says whether it changed.
+        named: Final = ("auth_profiles",) if accounts is not None and accounts.changed else ()
+        changed: Final = tuple(sorted((*compared, *named))) if compared is not None else named or None
         _write(
             LitellmTableNames.MCP_SERVER_TABLE_NAME,
             server_id,

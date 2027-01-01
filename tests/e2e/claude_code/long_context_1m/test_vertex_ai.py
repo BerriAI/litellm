@@ -72,6 +72,7 @@ from claude_code.cli_driver import (
 VERTEX_AI_MODELS: Sequence[str] = (
     "claude-sonnet-5-6-vertex",
     "claude-opus-5-6-vertex",
+    "claude-fable-5-2-vertex",
 )
 
 # Beta header that opts an Anthropic-shape model into the 1M context

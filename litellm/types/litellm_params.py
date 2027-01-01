@@ -157,6 +157,7 @@ class BedrockBatchConnection:
     # Bedrock rejects these names in request bodies, so register them as LiteLLM-owned
     aws_batch_role_arn: str | None = None
     aws_bedrock_control_plane_endpoint: str | None = None
+    aws_bedrock_control_plane_regional_fallback: bool | None = None
     s3_bucket_name: str | None = None
     s3_region_name: str | None = None
     s3_endpoint_url: str | None = None
@@ -439,6 +440,9 @@ class AgenticLoopState:
     code_interpreter_session_scoped: bool | None = field(
         default=None, metadata=wire("_code_interpreter_interception_session_scoped")
     )
+    code_interpreter_session_identity: str | None = field(
+        default=None, metadata=wire("_code_interpreter_interception_session_identity")
+    )
     code_interpreter_converted_stream: bool | None = field(
         default=None, metadata=wire("_code_interpreter_interception_converted_stream")
     )
@@ -450,6 +454,9 @@ class AgenticLoopState:
     )
     websearch_converted_stream: bool | None = field(
         default=None, metadata=wire("_websearch_interception_converted_stream")
+    )
+    websearch_provider_stream_options: Mapping[str, object] | None = field(
+        default=None, metadata=wire("_websearch_interception_provider_stream_options")
     )
     websearch_stream_options: Mapping[str, object] | None = field(
         default=None, metadata=wire("_websearch_interception_stream_options")

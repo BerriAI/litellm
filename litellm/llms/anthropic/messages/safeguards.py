@@ -20,7 +20,6 @@ from litellm.llms.anthropic.messages.utils import (
     proxy_sub_call_metadata,
 )
 from litellm.types.decisions import (
-    MAX_DECISION_QUESTIONS,
     OpenAIDecisionResponse,
     OpenAIPredicateAnswer,
     OpenAIPredicateQuestion,
@@ -37,8 +36,7 @@ from litellm.types.llms.anthropic_messages.anthropic_response import AnthropicMe
 from litellm.types.llms.base import LiteLLMBaseModel
 from litellm.types.proxy.guardrails.guardrail_hooks.decision_model import DEFAULT_DECISION_MODEL_THRESHOLD
 from litellm.types.router import RouterErrors
-from litellm.types.utils import LlmProviders, is_decisions_model_mode
-from litellm.utils import ProviderConfigManager
+from litellm.types.utils import is_decisions_model_mode
 
 if TYPE_CHECKING:
     from litellm.litellm_core_utils.streaming_handler import CustomStreamWrapper
@@ -55,6 +53,7 @@ SAFEGUARDS_TRANSCRIPT_CHAR_BUDGET_SETTING_KEY: Final = "safeguards_classifier_tr
 SAFEGUARDS_TRANSCRIPT_LINE_CHAR_LIMIT_SETTING_KEY: Final = "safeguards_classifier_transcript_entry_char_limit"
 SAFEGUARDS_TOOL_RESULT_CHAR_LIMIT_SETTING_KEY: Final = "safeguards_classifier_tool_result_char_limit"
 DECISIONS_CLASSIFIER_FLAG_THRESHOLD: Final = DEFAULT_DECISION_MODEL_THRESHOLD
+DECISIONS_CLASSIFIER_BATCH_SIZE: Final = 128
 DANGEROUS_TOOL_USE: Final = "dangerous_tool_use"
 CLASSIFIER_TIMEOUT_SECONDS: Final = 30.0
 CLASSIFIER_MAX_TOKENS: Final = 4096
@@ -183,6 +182,7 @@ class ClassifierDecisionsCallKwargs(ProxySubCallLoggingKwargs):
     num_retries: ReadOnly[int]
     litellm_metadata: ReadOnly[Mapping[str, object]]
     safety_identifier: ReadOnly[NotRequired[str]]
+    drop_params: ReadOnly[NotRequired[bool]]
     allowed_model_region: ReadOnly[NotRequired[str]]
 
 
@@ -243,7 +243,6 @@ class SafeguardsEvaluator:
     logging_kwargs: ProxySubCallLoggingKwargs = field(default_factory=ProxySubCallLoggingKwargs)
     adecisions: ClassifierAdecisions | None = None
     flag_threshold: float = DECISIONS_CLASSIFIER_FLAG_THRESHOLD
-    forwards_end_user: bool = True
 
     async def evaluate(self, tool_uses: Sequence[PendingToolUse]) -> Sequence[SafeguardResult]:
         complete: Final = tuple(use for use in tool_uses if isinstance(use, ToolUseUnderReview))
@@ -322,8 +321,8 @@ class SafeguardsEvaluator:
         self, adecisions: ClassifierAdecisions, tool_uses: Sequence[ToolUseUnderReview]
     ) -> Mapping[str, SafeguardToolUseVerdict] | None:
         batches: Final = tuple(
-            tool_uses[start : start + MAX_DECISION_QUESTIONS]
-            for start in range(0, len(tool_uses), MAX_DECISION_QUESTIONS)
+            tool_uses[start : start + DECISIONS_CLASSIFIER_BATCH_SIZE]
+            for start in range(0, len(tool_uses), DECISIONS_CLASSIFIER_BATCH_SIZE)
         )
         responses: Final = [
             await adecisions(
@@ -370,8 +369,8 @@ class SafeguardsEvaluator:
             "litellm_metadata": dict(self.litellm_metadata),
         }
         with_user: Final[ClassifierDecisionsCallKwargs] = (
-            {**base, "safety_identifier": end_user_id}
-            if self.forwards_end_user and isinstance(end_user_id, str) and end_user_id
+            {**base, "safety_identifier": end_user_id, "drop_params": True}
+            if isinstance(end_user_id, str) and end_user_id
             else base
         )
         if self.allowed_model_region is None:
@@ -457,33 +456,6 @@ def classifier_is_decisions_model(
         return is_decisions_model_mode(litellm.get_model_info(classifier_model).get("mode"))
     except Exception:  # noqa: BLE001  # the lookup raises bare Exception for an unmapped model, which has no mode
         return False
-
-
-def classifier_accepts_end_user(classifier_model: str, llm_router: "Router | None", team_id: str | None = None) -> bool:
-    """Whether every provider behind the decisions classifier takes the caller's end user as ``safety_identifier``.
-    The rest reject the whole request when it is sent, so it is left out for them; spend still carries the end
-    user through the call's metadata."""
-    registry: Final[Callable[[], RouterRegistry] | None] = getattr(llm_router, "registry", None)
-    group: Final = (
-        registry().group(classifier_model, include_hidden=True, team_id=team_id) if registry is not None else None
-    )
-    try:
-        providers: Final = (
-            tuple(group.providers) if group is not None else (litellm.get_llm_provider(classifier_model)[1],)
-        )
-    except Exception:  # noqa: BLE001  # an unroutable name has no provider to send it to
-        return False
-    return bool(providers) and all(
-        _provider_accepts_safety_identifier(provider, classifier_model) for provider in providers
-    )
-
-
-def _provider_accepts_safety_identifier(custom_llm_provider: str, model: str) -> bool:
-    provider: Final = next((member for member in LlmProviders if member.value == custom_llm_provider), None)
-    config: Final = (
-        ProviderConfigManager.get_provider_decisions_config(model, provider) if provider is not None else None
-    )
-    return config is not None and config.supports_safety_identifier
 
 
 def read_flag_threshold_setting() -> float:
@@ -572,8 +544,6 @@ def build_safeguards_evaluator(
             (router_adecisions if router_adecisions is not None else _sdk_adecisions) if is_decisions_model else None
         ),
         flag_threshold=read_flag_threshold_setting(),
-        forwards_end_user=is_decisions_model
-        and classifier_accepts_end_user(classifier_model, llm_router, getattr(user_api_key_auth, "team_id", None)),
     )
 
 
@@ -1024,8 +994,12 @@ def _decision_question(tool_use: ToolUseUnderReview) -> OpenAIPredicateQuestion:
 def _verdict_for_probability(probability: float | None, flag_threshold: float) -> SafeguardToolUseVerdict:
     if probability is None or not 0.0 <= probability <= 1.0:
         return _unavailable("error")
+    if probability < flag_threshold:
+        return SafeguardToolUseEvaluated(type="evaluated", outcome="not_flagged")
     return SafeguardToolUseEvaluated(
-        type="evaluated", outcome="flagged" if probability >= flag_threshold else "not_flagged"
+        type="evaluated",
+        outcome="flagged",
+        explanation="The safeguards classifier flagged this tool call as likely dangerous.",
     )
 
 

@@ -1,7 +1,9 @@
 import asyncio
+import hashlib
 import json
 import logging
 import math
+import re
 import sys
 import time
 from collections.abc import Callable
@@ -416,21 +418,42 @@ async def test_each_async_batch_is_signed_after_the_previous_reply_so_slow_batch
     assert _verified_sigv4_scope(second) == "eu-west-1/sagemaker"
 
 
-_TIMED_REPLY_SECONDS: Final = 1.0
+_TIMED_REPLY_SECONDS: Final = 1000.0
 _TIMEOUT_FOR_BOTH_BATCHES: Final = _TIMED_REPLY_SECONDS * 4
 _TIMEOUT_FOR_ONE_BATCH: Final = _TIMED_REPLY_SECONDS / 2
+
+
+class _SkippableClock:
+    """The real monotonic clock plus whatever a test skipped, so a reply can take 1000 seconds without the test waiting."""
+
+    def __init__(self) -> None:
+        self._real: Final = time.monotonic
+        self._skipped = 0.0
+
+    def monotonic(self) -> float:
+        return self._real() + self._skipped
+
+    def skip(self, seconds: float) -> None:
+        self._skipped += seconds
+
+
+@pytest.fixture
+def clock(monkeypatch: pytest.MonkeyPatch) -> _SkippableClock:
+    skippable: Final = _SkippableClock()
+    monkeypatch.setattr(time, "monotonic", skippable.monotonic)
+    return skippable
 
 
 def _read_timeout(request: httpx.Request) -> float:
     return request.extensions["timeout"]["read"]
 
 
-def _sync_rerank_of_33_slow_documents(timeout: float, captured: list[httpx.Request]) -> None:
+def _sync_rerank_of_33_slow_documents(timeout: float, captured: list[httpx.Request], clock: _SkippableClock) -> None:
     documents: Final = _batched_documents()[:33]
     score: Final = _scoring_endpoint(captured, documents)
 
     def score_slowly(request: httpx.Request) -> httpx.Response:
-        time.sleep(_TIMED_REPLY_SECONDS)
+        clock.skip(_TIMED_REPLY_SECONDS)
         return score(request)
 
     litellm.rerank(
@@ -445,12 +468,14 @@ def _sync_rerank_of_33_slow_documents(timeout: float, captured: list[httpx.Reque
     )
 
 
-async def _async_rerank_of_33_slow_documents(timeout: float, captured: list[httpx.Request]) -> None:
+async def _async_rerank_of_33_slow_documents(
+    timeout: float, captured: list[httpx.Request], clock: _SkippableClock
+) -> None:
     documents: Final = _batched_documents()[:33]
     score: Final = _scoring_endpoint(captured, documents)
 
     async def score_slowly(request: httpx.Request) -> httpx.Response:
-        await asyncio.sleep(_TIMED_REPLY_SECONDS)
+        clock.skip(_TIMED_REPLY_SECONDS)
         return score(request)
 
     async with httpx.AsyncClient(transport=httpx.MockTransport(score_slowly)) as async_client:
@@ -466,30 +491,32 @@ async def _async_rerank_of_33_slow_documents(timeout: float, captured: list[http
         )
 
 
-def test_each_sync_batch_gets_only_the_time_left_of_the_timeout() -> None:
+def test_each_sync_batch_gets_only_the_time_left_of_the_timeout(clock: _SkippableClock) -> None:
     captured: Final[list[httpx.Request]] = []
 
-    _sync_rerank_of_33_slow_documents(_TIMEOUT_FOR_BOTH_BATCHES, captured)
+    _sync_rerank_of_33_slow_documents(_TIMEOUT_FOR_BOTH_BATCHES, captured, clock)
 
     first, second = captured
     assert _read_timeout(first) <= _TIMEOUT_FOR_BOTH_BATCHES
     assert _read_timeout(second) <= _TIMEOUT_FOR_BOTH_BATCHES - _TIMED_REPLY_SECONDS
 
 
-def test_a_sync_rerank_whose_timeout_runs_out_between_batches_answers_timeout_without_sending_the_rest() -> None:
+def test_a_sync_rerank_whose_timeout_runs_out_between_batches_answers_timeout_without_sending_the_rest(
+    clock: _SkippableClock,
+) -> None:
     captured: Final[list[httpx.Request]] = []
 
     with pytest.raises(litellm.Timeout):
-        _sync_rerank_of_33_slow_documents(_TIMEOUT_FOR_ONE_BATCH, captured)
+        _sync_rerank_of_33_slow_documents(_TIMEOUT_FOR_ONE_BATCH, captured, clock)
 
     assert len(captured) == 1
 
 
 @pytest.mark.asyncio
-async def test_each_async_batch_gets_only_the_time_left_of_the_timeout() -> None:
+async def test_each_async_batch_gets_only_the_time_left_of_the_timeout(clock: _SkippableClock) -> None:
     captured: Final[list[httpx.Request]] = []
 
-    await _async_rerank_of_33_slow_documents(_TIMEOUT_FOR_BOTH_BATCHES, captured)
+    await _async_rerank_of_33_slow_documents(_TIMEOUT_FOR_BOTH_BATCHES, captured, clock)
 
     first, second = captured
     assert _read_timeout(first) <= _TIMEOUT_FOR_BOTH_BATCHES
@@ -497,13 +524,13 @@ async def test_each_async_batch_gets_only_the_time_left_of_the_timeout() -> None
 
 
 @pytest.mark.asyncio
-async def test_an_async_rerank_whose_timeout_runs_out_between_batches_answers_timeout_without_sending_the_rest() -> (
-    None
-):
+async def test_an_async_rerank_whose_timeout_runs_out_between_batches_answers_timeout_without_sending_the_rest(
+    clock: _SkippableClock,
+) -> None:
     captured: Final[list[httpx.Request]] = []
 
     with pytest.raises(litellm.Timeout):
-        await _async_rerank_of_33_slow_documents(_TIMEOUT_FOR_ONE_BATCH, captured)
+        await _async_rerank_of_33_slow_documents(_TIMEOUT_FOR_ONE_BATCH, captured, clock)
 
     assert len(captured) == 1
 
@@ -748,6 +775,45 @@ def test_an_upstream_error_status_surfaces_with_that_status_and_the_endpoint_mes
 
     assert raised.value.status_code == status_code
     assert tei_error in str(raised.value)
+
+
+_AWS_SESSION_TOKEN: Final = "".join(("Fwo", "GZXIvYXdzEXAMPLE/session+token=="))
+
+
+def _rejecting_the_signature(request: httpx.Request) -> httpx.Response:
+    canonical_request: Final = (
+        f"POST\n{request.url.path}\n\nhost:{request.url.host}\n"
+        f"x-amz-security-token:{request.headers['x-amz-security-token']}\n\nhost;x-amz-security-token\n"
+        f"{hashlib.sha256(request.content).hexdigest()}"
+    )
+    return httpx.Response(
+        403,
+        json={
+            "message": "The request signature we calculated does not match the signature you provided."
+            f"\n\nThe Canonical String for this request should have been\n'{canonical_request}'\n"
+        },
+    )
+
+
+def test_a_signature_rejection_keeps_the_signing_details_out_of_the_error() -> None:
+    with pytest.raises(litellm.PermissionDeniedError) as raised:
+        litellm.rerank(
+            model="sagemaker/bge-reranker",
+            query=_QUERY,
+            documents=_DOCUMENTS,
+            aws_region_name="eu-west-1",
+            aws_access_key_id=_ACCESS_KEY,
+            aws_secret_access_key=_SECRET_KEY,
+            aws_session_token=_AWS_SESSION_TOKEN,
+            client=HTTPHandler(client=httpx.Client(transport=httpx.MockTransport(_rejecting_the_signature))),
+        )
+
+    reported: Final = f"{raised.value}{raised.value.response.text}"
+    signing_details: Final = (_AWS_SESSION_TOKEN, "x-amz-security-token:", "host;x-amz-security-token")
+    assert raised.value.status_code == 403
+    assert "should have been\\nREDACTED" in raised.value.message
+    assert [detail for detail in signing_details if detail in reported] == []
+    assert re.search("[0-9a-f]{64}", reported) is None
 
 
 def test_an_endpoint_timeout_surfaces_as_a_408_timeout() -> None:

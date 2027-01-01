@@ -122,13 +122,19 @@ async def test_a_first_chunk_bad_request_is_raised_from_the_call_without_retry(
     assert host.deployments_called() == ["a"]
 
 
-def _gemini_stream_that_fails_to_open(sync: bool) -> Callable[..., CustomStreamWrapper]:
+GEMINI_REJECTION: Final = b'{"error": {"code": 400, "message": "gemini said no", "status": "INVALID_ARGUMENT"}}'
+GEMINI_CONTEXT_WINDOW_REJECTION: Final = (
+    b'{"error": {"code": 400, "message": "The input token count (1200000) exceeds the maximum number of tokens'
+    b' allowed (1048576).", "status": "INVALID_ARGUMENT"}}'
+)
+
+
+def _gemini_stream_that_fails_to_open(sync: bool, body: bytes = GEMINI_REJECTION) -> Callable[..., CustomStreamWrapper]:
     request: Final = httpx.Request("POST", "https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash")
-    body: Final = b'{"error": {"code": 400, "message": "gemini said no", "status": "INVALID_ARGUMENT"}}'
     sync_error: Final = MaskedHTTPStatusError(
         httpx.HTTPStatusError("gemini said no", request=request, response=httpx.Response(400, request=request)),
-        message=body,  # pyright: ignore[reportArgumentType]  # the sync stream handler passes the raw body bytes
-        text=body,  # pyright: ignore[reportArgumentType]  # the sync stream handler passes the raw body bytes
+        message=body.decode(),
+        text=body.decode(),
     )
 
     def make_sync_call(client: object) -> NoReturn:
@@ -165,6 +171,16 @@ def test_a_sync_gemini_stream_that_fails_to_open_raises_the_mapped_bad_request(
     core: Final = make_core(model_list=[deployment("a", "a")], num_retries=0)
     with pytest.raises(litellm.BadRequestError, match="gemini said no"):
         core.completion(model="a", messages=MESSAGES, stream=True)  # pyright: ignore[reportAttributeAccessIssue]  # endpoint method
+
+
+async def test_a_gemini_stream_that_fails_to_open_on_its_context_window_uses_the_context_window_chain(
+    make_core: MakeCore, host: ScriptedHost
+) -> None:
+    host.answer("openai/a", _gemini_stream_that_fails_to_open(sync=False, body=GEMINI_CONTEXT_WINDOW_REJECTION))
+    host.answer("openai/b", chat_stream("B"))
+    core: Final = build(make_core, fallbacks=None, context_window_fallbacks=[{"a": ["b"]}])
+    assert await collect_texts(await open_stream(core)) == "B"
+    assert host.deployments_called() == ["a", "b"]
 
 
 async def test_the_first_chunk_already_read_is_still_delivered_to_the_caller(
@@ -958,3 +974,35 @@ async def test_a_non_streaming_request_sends_no_stream_timeout(make_core: MakeCo
     core = make_core(model_list=[deployment("a", "a")], stream_timeout=4)
     await core.acompletion(model="a", messages=MESSAGES)  # pyright: ignore[reportAttributeAccessIssue]  # endpoint method
     assert "stream_timeout" not in host.calls[0].kwargs
+
+
+AGENTS_AND_THEIR_GROUP: Final = [
+    deployment("agent", "a1", model="litellm_agent/g"),
+    deployment("agent", "a2", model="litellm_agent/g"),
+    deployment("g", "g"),
+    deployment("agent-backup", "agent-backup"),
+    deployment("g-backup", "g-backup"),
+]
+AGENT_AND_GROUP_FALLBACKS: Final = [{"agent": ["agent-backup"]}, {"g": ["g-backup"]}]
+
+
+async def test_an_agents_stream_that_fails_before_content_falls_back_by_the_agents_list(
+    make_core: MakeCore, host: ScriptedHost
+) -> None:
+    host.answer("openai/g", chat_stream(error=server_error("g"), leading_role_chunk=True))
+    host.answer("openai/agent-backup", chat_stream("B"))
+    core = build(make_core, model_list=AGENTS_AND_THEIR_GROUP, fallbacks=AGENT_AND_GROUP_FALLBACKS)
+    stream = await core.acompletion(model="agent", messages=MESSAGES, stream=True)  # pyright: ignore[reportAttributeAccessIssue]  # endpoint method
+    assert await collect_texts(stream) == "B"
+    assert [call.model for call in host.calls] == ["openai/g", "openai/agent-backup"]
+
+
+def test_an_agents_sync_stream_that_fails_before_content_falls_back_by_the_agents_list(
+    make_core: MakeCore, host: ScriptedHost
+) -> None:
+    host.answer("openai/g", chat_stream(error=server_error("g"), leading_role_chunk=True, sync=True))
+    host.answer("openai/agent-backup", chat_stream("B", sync=True))
+    core = build(make_core, model_list=AGENTS_AND_THEIR_GROUP, fallbacks=AGENT_AND_GROUP_FALLBACKS)
+    stream = core.completion(model="agent", messages=MESSAGES, stream=True)  # pyright: ignore[reportAttributeAccessIssue]  # endpoint method
+    assert collect_texts_sync(stream) == "B"
+    assert [call.model for call in host.calls] == ["openai/g", "openai/agent-backup"]

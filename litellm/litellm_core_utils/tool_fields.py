@@ -1,7 +1,7 @@
 import hashlib
 from collections.abc import Callable, Container, Mapping, Sequence
 from dataclasses import dataclass
-from functools import reduce
+from functools import lru_cache, reduce
 from itertools import chain
 from types import MappingProxyType
 from typing import Annotated, Final, Protocol, TypeAlias, TypeVar
@@ -80,6 +80,19 @@ class _ToolEntry(TypedDict, total=False):
 
 _TOOL_ENTRY: Final = TypeAdapter(_ToolEntry)
 _WEB_SEARCH_OPTIONS: Final = TypeAdapter(dict[str, object] | None, config=ConfigDict(strict=True))
+_DROP_PARAM_NAMES: Final[TypeAdapter[Sequence[str] | None]] = TypeAdapter(
+    Sequence[str] | None, config=ConfigDict(strict=True)
+)
+_DROP_PARAM_ENTRIES: Final[TypeAdapter[Sequence[object]]] = TypeAdapter(
+    Sequence[object], config=ConfigDict(strict=True)
+)
+_MALFORMED_DROP_PARAM_NAMES_MESSAGE: Final = (
+    'additional_drop_params must be a list of parameter names, such as ["temperature"].'
+)
+_SHOWN_DROP_PARAMS_LIMIT: Final = 200
+_IGNORED_DROP_PARAMS_WARNING: Final = (
+    "Ignoring %s in the additional_drop_params for model=%s, which takes a list of parameter names."
+)
 
 
 def declared_function_name(tool: object) -> str | None:
@@ -339,10 +352,29 @@ def _malformed_web_search_options(data: Mapping[str, object]) -> MalformedField 
     return None
 
 
-def resolve_tool_fields(
-    data: Mapping[str, object], candidates: Callable[[], tuple[DropPolicy, ...]]
+def _without_additional_drop_params(data: Mapping[str, object]) -> Mapping[str, object]:
+    return {name: value for name, value in data.items() if name != "additional_drop_params"}
+
+
+def _malformed_additional_drop_params(data: Mapping[str, object]) -> MalformedField | None:
+    try:
+        _DROP_PARAM_NAMES.validate_python(data.get("additional_drop_params"))
+    except ValidationError:
+        return MalformedField(
+            "additional_drop_params", _MALFORMED_DROP_PARAM_NAMES_MESSAGE, _with_only_the_named_drop_params
+        )
+    return None
+
+
+def _malformed_tool_fields(data: Mapping[str, object]) -> tuple[MalformedField | None, ...]:
+    return (_malformed_tools(data), _malformed_web_search_options(data))
+
+
+def _resolve_malformed_fields(
+    data: Mapping[str, object],
+    checked: tuple[MalformedField | None, ...],
+    candidates: Callable[[], tuple[DropPolicy, ...]],
 ) -> Mapping[str, object] | MalformedField:
-    checked: Final = (_malformed_tools(data), _malformed_web_search_options(data))
     malformed: Final = tuple(field for field in checked if field is not None)
     if not malformed:
         return data
@@ -359,12 +391,77 @@ def resolve_tool_fields(
     )
 
 
-def resolve_deployment_tool_fields(
+def resolve_tool_fields(
+    data: Mapping[str, object], candidates: Callable[[], tuple[DropPolicy, ...]]
+) -> Mapping[str, object] | MalformedField:
+    return _resolve_malformed_fields(data, _malformed_tool_fields(data), candidates)
+
+
+def _the_call_holds_the_client_drop_list(kwargs: Mapping[str, object]) -> bool:
+    proxy_request: Final = as_str_mapping(kwargs.get("proxy_server_request")) or {}
+    body: Final = as_str_mapping(proxy_request.get("body")) or {}
+    return "additional_drop_params" in body and body["additional_drop_params"] == kwargs.get("additional_drop_params")
+
+
+def _drop_param_entries(value: object) -> tuple[object, ...] | None:
+    try:
+        return tuple(_DROP_PARAM_ENTRIES.validate_python(value))
+    except ValidationError:
+        return None
+
+
+def _with_only_the_named_drop_params(data: Mapping[str, object]) -> Mapping[str, object]:
+    entries: Final = _drop_param_entries(data.get("additional_drop_params"))
+    if entries is None:
+        return _without_additional_drop_params(data)
+    return {**data, "additional_drop_params": [entry for entry in entries if isinstance(entry, str)]}
+
+
+@lru_cache(maxsize=1024)
+def _warn_once_about_ignored_drop_params(shown: str, model: str) -> None:
+    verbose_logger.warning(_IGNORED_DROP_PARAMS_WARNING, shown, model)
+
+
+def _warn_about_ignored_drop_params(ignored: tuple[object, ...], model: object) -> None:
+    _warn_once_about_ignored_drop_params(
+        _one_log_line(", ".join(map(repr, ignored)))[:_SHOWN_DROP_PARAMS_LIMIT],
+        _one_log_line(str(model))[:_SHOWN_DROP_PARAMS_LIMIT],
+    )
+
+
+def _with_a_configured_drop_list_the_call_can_read(kwargs: Mapping[str, object]) -> Mapping[str, object]:
+    configured: Final = kwargs.get("additional_drop_params")
+    entries: Final = _drop_param_entries(configured)
+    if entries is not None:
+        ignored: Final = tuple(entry for entry in entries if not isinstance(entry, str))
+        if not ignored:
+            return kwargs
+        _warn_about_ignored_drop_params(ignored, kwargs.get("model"))
+        return _with_only_the_named_drop_params(kwargs)
+    if not isinstance(configured, (int, float)):
+        return kwargs
+    _warn_about_ignored_drop_params((configured,), kwargs.get("model"))
+    return _without_additional_drop_params(kwargs)
+
+
+def resolve_deployment_request_fields(
     kwargs: Mapping[str, object], route: object
 ) -> Mapping[str, object] | MalformedField:
-    if "proxy_server_request" not in kwargs or route not in ROUTES_WITH_TOOLS:
+    if "proxy_server_request" not in kwargs:
         return kwargs
-    return resolve_tool_fields(kwargs, lambda: (drop_policy(kwargs),))
+    from_the_client: Final = _the_call_holds_the_client_drop_list(kwargs)
+    request: Final = kwargs if from_the_client else _with_a_configured_drop_list_the_call_can_read(kwargs)
+    drop_list: Final = (_malformed_additional_drop_params(request),) if from_the_client else ()
+    tool_fields: Final = _malformed_tool_fields(request) if route in ROUTES_WITH_TOOLS else ()
+    return _resolve_malformed_fields(request, (*drop_list, *tool_fields), lambda: (_request_drop_policy(request),))
+
+
+def _request_drop_policy(request: Mapping[str, object]) -> DropPolicy:
+    policy: Final = drop_policy(request)
+    return DropPolicy(
+        drop_params=policy.drop_params,
+        additional_drop_params=policy.additional_drop_params - {"additional_drop_params"},
+    )
 
 
 _ToolT = TypeVar("_ToolT")
