@@ -755,6 +755,12 @@ def _chat_chunk_ends_preamble(chunk: object) -> bool:
     return _chat_chunk_is_output(chunk) or _chat_chunk_is_content_filtered(chunk)
 
 
+def _first_output_ends(attempt: StreamAttempt) -> Callable[[object], bool]:
+    """What ends a chat attempt's wait for its first output: model output, or the ``content_filter`` finish a
+    fallback would answer. Without that fallback the wait reads on, so the stream is handed over read to its end."""
+    return _chat_chunk_ends_preamble if attempt.content_filter_fallback_available() else _chat_chunk_is_output
+
+
 def _is_visible_or_signed_reasoning_detail(detail: object) -> bool:
     fields: Final = as_str_mapping(detail)
     return fields is not None and bool(fields.get("text") or fields.get("summary") or fields.get("signature"))
@@ -778,6 +784,7 @@ async def _aread_first_chunk(
     stream: AsyncIterable[object],
     deadline: float | None = None,
     expired: Callable[[], MidStreamFallbackError] | None = None,
+    is_first_output: Callable[[object], bool] = _chat_chunk_is_output,
 ) -> _FirstChunk[AsyncIterator[object]]:
     """Read the first chunk while the attempt still holds the request, so a stream that fails before
     any token fails the attempt. Under a first-output deadline, the chunks without model output before it
@@ -786,12 +793,12 @@ async def _aread_first_chunk(
     returned."""
     timed: Final = deadline is not None and expired is not None
     rest: Final = (
-        _until_first_output(stream.__aiter__(), deadline, _chat_chunk_ends_preamble, expired)
+        _until_first_output(stream.__aiter__(), deadline, is_first_output, expired)
         if deadline is not None and expired is not None
         else stream.__aiter__()
     )
     try:
-        return await _aread_until(rest, _chat_chunk_ends_preamble if timed else lambda _chunk: True)
+        return await _aread_until(rest, is_first_output if timed else lambda _chunk: True)
     except MidStreamFallbackError as e:
         raise _mid_stream_retry_trigger(e) from e
 
@@ -937,7 +944,9 @@ class _FirstOutputGate:
         close_if_supported(self.source)
 
 
-def _read_through_gate(stream: CustomStreamWrapper, due: FirstOutputDue) -> _FirstChunk[Iterator[object]]:
+def _read_through_gate(
+    stream: CustomStreamWrapper, due: FirstOutputDue, is_first_output: Callable[[object], bool]
+) -> _FirstChunk[Iterator[object]]:
     def fetch() -> None:
         call_due_by(due, stream.fetch_sync_stream)
 
@@ -945,14 +954,14 @@ def _read_through_gate(stream: CustomStreamWrapper, due: FirstOutputDue) -> _Fir
         _call_before(fetch, due, lambda _late: stream.close())
     source: Final = cast("object", stream.completion_stream)  # cast-ok: an untyped attribute
     if not isinstance(source, Iterator):
-        return _read_until(iter(stream), _chat_chunk_ends_preamble)
+        return _read_until(iter(stream), is_first_output)
     chunks: Final = cast("Iterator[object]", source)  # cast-ok: a provider's chunks
     response: Final = _source_response(chunks)
     if response is not None:
         due.record(response)
     gate: Final = _FirstOutputGate(chunks, due, stream)
     stream.completion_stream = gate  # rebind-ok: the stream reads its provider through the deadline
-    taken: Final = _read_until(iter(stream), _chat_chunk_ends_preamble)
+    taken: Final = _read_until(iter(stream), is_first_output)
     if stream.completion_stream is gate:
         stream.completion_stream = source  # rebind-ok: output arrived, so the provider is read directly again
     return taken
@@ -962,7 +971,7 @@ def _read_first_output_sync(
     attempt: StreamAttempt, stream: CustomStreamWrapper, first_output: "SyncFirstOutputDeadline"
 ) -> _FirstChunk[Iterator[object]]:
     try:
-        return _read_through_gate(stream, first_output.due)
+        return _read_through_gate(stream, first_output.due, _first_output_ends(attempt))
     except _FirstOutputReadAbandoned:
         raise _mid_stream_retry_trigger(
             _first_output_expiry_logged(
@@ -983,7 +992,7 @@ def _generator_read_from_first_output_sync(
     due: Final = first_output.due
     try:
         taken: Final = _call_before(
-            lambda: _call_logging_its_miss_once(attempt, due, lambda: _read_until(chunks, _chat_chunk_ends_preamble)),
+            lambda: _call_logging_its_miss_once(attempt, due, lambda: _read_until(chunks, _chat_chunk_is_output)),
             due,
             lambda _late: chunks.close(),
         )
@@ -4018,7 +4027,7 @@ async def _open_attempt_stream(
                         await stream.fetch_stream()
                     if fetch_scope.cancelled_caught:
                         raise _mid_stream_retry_trigger(expired())
-                return await _aread_first_chunk(stream, chat_deadline, expired)
+                return await _aread_first_chunk(stream, chat_deadline, expired, _first_output_ends(attempt))
             except BaseException:
                 with anyio.CancelScope(shield=True), contextlib.suppress(BaseException):
                     await stream.aclose()

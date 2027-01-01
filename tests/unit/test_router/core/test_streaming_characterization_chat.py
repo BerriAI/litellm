@@ -835,6 +835,32 @@ def test_sync_fallback_answer_is_sent_before_the_blocked_stream_it_replaces_is_r
     assert (reads_before_the_answer, reads) == ([[]], ["a"])
 
 
+async def test_without_a_fallback_a_first_output_deadline_still_reads_a_filtered_stream_to_its_end(
+    make_core: MakeCore, host: ScriptedHost
+) -> None:
+    reads: Final[list[str]] = []
+    host.answer("openai/a", filtered_noting_later_reads(reads))
+
+    stream: Final = await open_stream(build(make_core, fallbacks=None), stream_ttft_timeout=30)
+
+    assert reads == ["a"], "the cost headers are written from a stream that was read to its end"
+    assert [reason for reason in await finish_reasons(stream) if reason] == ["content_filter"]
+
+
+def test_sync_without_a_fallback_a_first_output_deadline_still_reads_a_filtered_stream_to_its_end(
+    make_core: MakeCore, host: ScriptedHost
+) -> None:
+    reads: Final[list[str]] = []
+    host.answer("openai/a", filtered_noting_later_reads(reads, sync=True))
+    core: Final = build(make_core, fallbacks=None)
+
+    stream: Final = core.completion(model="a", messages=MESSAGES, stream=True, stream_ttft_timeout=30)  # pyright: ignore[reportAttributeAccessIssue]  # endpoint method
+
+    assert reads == ["a"], "the cost headers are written from a stream that was read to its end"
+    reasons: Final = [chunk.choices[0].finish_reason for chunk in stream if chunk.choices]
+    assert [reason for reason in reasons if reason] == ["content_filter"]
+
+
 async def test_a_stream_filtered_before_content_under_a_first_output_deadline_is_logged_by_its_fallback_alone(
     make_core: MakeCore, host: ScriptedHost, success_logs: SuccessLogs
 ) -> None:
