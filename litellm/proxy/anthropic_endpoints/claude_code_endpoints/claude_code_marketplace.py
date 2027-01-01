@@ -59,6 +59,7 @@ from litellm.proxy.common_utils.claude_code_marketplace_auth import (
     marketplace_auth_required,
     marketplace_key_header_present,
 )
+from litellm.proxy.common_utils.claude_code_marketplace_name import marketplace_name
 from litellm.proxy.common_utils.resource_ownership import is_proxy_admin
 from litellm.proxy.deps.repositories import PluginUploadRepositoryDep
 from litellm.proxy.discovery_endpoints.skill_import import read_import_source
@@ -371,6 +372,9 @@ async def get_marketplace(request: Request, key: str | None = None):
     the key is authenticated and the catalog also holds the disabled plugins granted
     to it through `object_permission.skills` or an access group on the key or its team.
 
+    The catalog is named `general_settings.claude_code_marketplace_name`, `litellm` by
+    default, and that name is the `<marketplace>` in install ids.
+
     With `general_settings.claude_code_marketplace_auth_required: true` the key must come
     in the `Authorization` or `x-litellm-api-key` header (Claude Code sends them from the
     marketplace source's `headers`), `?key=` is ignored, and a caller with no valid key
@@ -438,7 +442,7 @@ async def get_marketplace(request: Request, key: str | None = None):
             plugin_list.append(entry)
 
         marketplace: Final = {
-            "name": "litellm",
+            "name": marketplace_name(),
             "owner": {"name": "LiteLLM", "email": "support@litellm.ai"},
             "plugins": plugin_list,
         }

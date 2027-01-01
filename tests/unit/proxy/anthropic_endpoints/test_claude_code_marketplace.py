@@ -22,7 +22,13 @@ from prisma.errors import UniqueViolationError
 from pydantic import ValidationError
 
 import litellm
-from litellm.proxy._types import CommonProxyErrors, LiteLLM_ObjectPermissionTable, ProxyException, UserAPIKeyAuth
+from litellm.proxy._types import (
+    CommonProxyErrors,
+    ConfigGeneralSettings,
+    LiteLLM_ObjectPermissionTable,
+    ProxyException,
+    UserAPIKeyAuth,
+)
 from litellm.proxy.anthropic_endpoints.claude_code_endpoints import claude_code_marketplace
 from litellm.proxy.anthropic_endpoints.claude_code_endpoints.claude_code_marketplace import (
     delete_plugin,
@@ -1183,6 +1189,62 @@ async def test_marketplace_auth_required_off_values_keep_the_public_catalog(
 
     assert response.status_code == 200
     assert [plugin["name"] for plugin in response.json()["plugins"]] == ["public-skill"]
+
+
+_VALID_MARKETPLACE_NAMES: Final = ("acme-internal", "Acme_Tools.v2", "7tools", "tools.")
+_INVALID_MARKETPLACE_NAMES: Final = ("", "acme internal", "-acme", ".acme", "acme..tools", "acme/tools", "acmé", 7)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("name", _VALID_MARKETPLACE_NAMES)
+async def test_marketplace_serves_the_configured_marketplace_name(monkeypatch: pytest.MonkeyPatch, name: str) -> None:
+    monkeypatch.setattr(litellm.proxy.proxy_server, "general_settings", {"claude_code_marketplace_name": name})
+    await _register_public_and_private_plugins()
+
+    response: Final = await _get_marketplace_over_http()
+
+    assert response.status_code == 200
+    assert response.json()["name"] == name
+    assert [plugin["name"] for plugin in response.json()["plugins"]] == ["public-skill"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("settings", [{}, {"claude_code_marketplace_name": None}])
+async def test_marketplace_name_defaults_to_litellm_when_unset(
+    monkeypatch: pytest.MonkeyPatch, settings: Mapping[str, object]
+) -> None:
+    monkeypatch.setattr(litellm.proxy.proxy_server, "general_settings", dict(settings))
+
+    response: Final = await _get_marketplace_over_http()
+
+    assert response.status_code == 200
+    assert response.json()["name"] == "litellm"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("name", _INVALID_MARKETPLACE_NAMES)
+async def test_marketplace_serves_the_default_name_instead_of_an_invalid_one(
+    monkeypatch: pytest.MonkeyPatch, name: object
+) -> None:
+    monkeypatch.setattr(litellm.proxy.proxy_server, "general_settings", {"claude_code_marketplace_name": name})
+    await _register_public_and_private_plugins()
+
+    response: Final = await _get_marketplace_over_http()
+
+    assert response.status_code == 200
+    assert response.json()["name"] == "litellm"
+    assert [plugin["name"] for plugin in response.json()["plugins"]] == ["public-skill"]
+
+
+@pytest.mark.parametrize("name", _VALID_MARKETPLACE_NAMES)
+def test_config_accepts_a_valid_marketplace_name(name: str) -> None:
+    assert ConfigGeneralSettings.model_validate({"claude_code_marketplace_name": name}).claude_code_marketplace_name == name
+
+
+@pytest.mark.parametrize("name", _INVALID_MARKETPLACE_NAMES)
+def test_config_rejects_an_invalid_marketplace_name(name: object) -> None:
+    with pytest.raises(ValidationError):
+        ConfigGeneralSettings.model_validate({"claude_code_marketplace_name": name})
 
 
 @pytest.mark.asyncio
