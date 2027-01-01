@@ -8173,11 +8173,12 @@ def _dropped_stream(
     chunks: Sequence[ModelResponseStream],
     error: Exception,
     stream_options: Optional[dict[str, bool]] = None,
+    custom_llm_provider: str = "hosted_vllm",
 ) -> CustomStreamWrapper:
     return CustomStreamWrapper(
         completion_stream=TransportErrorAfterChunksIterator(model_responses=list(chunks), exception=error),
-        model="hosted_vllm/stub-model",
-        custom_llm_provider="hosted_vllm",
+        model=f"{custom_llm_provider}/stub-model",
+        custom_llm_provider=custom_llm_provider,
         logging_obj=logging_obj,
         stream_options=stream_options,
     )
@@ -8262,6 +8263,48 @@ def test_sync_connection_drop_after_finish_reason_still_sends_the_usage_chunk(lo
     assert _finish_reason_by_choice(received) == {0: "stop"}
     assert len(usages) == 1, received
     assert usages[0].completion_tokens > 0
+
+
+_CUSTOM_PROVIDER_ONLY_CHOICE_AT_INDEX_ONE: Final = (
+    _reset_test_chunk(content="Hello", index=1),
+    _reset_test_chunk(finish_reason="stop", index=1),
+)
+
+
+def test_sync_connection_drop_after_custom_provider_finished_a_nonzero_choice_ends_stream_normally(
+    logging_obj: Logging, monkeypatch: pytest.MonkeyPatch
+):
+    monkeypatch.setattr(litellm, "_custom_providers", ["my-custom-llm"])
+
+    received: Final = list(
+        _dropped_stream(
+            logging_obj,
+            _CUSTOM_PROVIDER_ONLY_CHOICE_AT_INDEX_ONE,
+            httpx.ReadError("connection dropped"),
+            custom_llm_provider="my-custom-llm",
+        )
+    )
+
+    assert "Hello" in _content_by_choice(received).values()
+    assert "stop" in _finish_reason_by_choice(received).values()
+
+
+@pytest.mark.asyncio
+async def test_async_connection_drop_after_custom_provider_finished_a_nonzero_choice_ends_stream_normally(
+    logging_obj: Logging, monkeypatch: pytest.MonkeyPatch
+):
+    monkeypatch.setattr(litellm, "_custom_providers", ["my-custom-llm"])
+    stream: Final = _dropped_stream(
+        logging_obj,
+        _CUSTOM_PROVIDER_ONLY_CHOICE_AT_INDEX_ONE,
+        httpx.ReadError("connection dropped"),
+        custom_llm_provider="my-custom-llm",
+    )
+
+    received: Final = [chunk async for chunk in stream]
+
+    assert "Hello" in _content_by_choice(received).values()
+    assert "stop" in _finish_reason_by_choice(received).values()
 
 
 @pytest.mark.parametrize(

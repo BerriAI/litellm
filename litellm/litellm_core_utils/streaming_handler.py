@@ -1251,6 +1251,8 @@ class CustomStreamWrapper:
     def _every_started_choice_finished(self) -> bool:
         if self.received_finish_reason is None:
             return False
+        if not self.received_finish_reasons:
+            return True
         started: Final = {choice.index for choice in chain.from_iterable(chunk.choices for chunk in self.chunks)}
         return started <= {_CLOSING_CHOICE_INDEX, *self.received_finish_reasons}
 
