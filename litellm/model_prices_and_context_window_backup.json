@@ -59778,11 +59778,11 @@
         "supports_vision": true
     },
     "sidehop/deepseek-v4.1-flash-1214": {
-        "input_cost_per_token": 1.5e-07,
+        "input_cost_per_token": 7.5e-08,
         "litellm_provider": "sidehop",
         "max_input_tokens": 1048576,
         "mode": "chat",
-        "output_cost_per_token": 6e-07,
+        "output_cost_per_token": 3e-07,
         "source": "https://sidehop.com/models/deepseek-v4.1-flash-1214/",
         "supports_function_calling": true,
         "supports_reasoning": true,
@@ -59801,13 +59801,37 @@
         "supports_response_schema": true,
         "supports_tool_choice": true
     },
-    "sidehop/deepseek-v4.1-flash": {
-        "input_cost_per_token": 1.2e-07,
+    "sidehop/kimi-k3.2-flash": {
+        "input_cost_per_token": 2.9e-07,
         "litellm_provider": "sidehop",
         "max_input_tokens": 1048576,
         "mode": "chat",
-        "output_cost_per_token": 5.1e-07,
+        "output_cost_per_token": 1.16e-06,
+        "source": "https://sidehop.com/models/kimi-k3.2-flash/",
+        "supports_function_calling": true,
+        "supports_reasoning": true,
+        "supports_response_schema": true,
+        "supports_tool_choice": true
+    },
+    "sidehop/deepseek-v4.1-flash": {
+        "input_cost_per_token": 7.5e-08,
+        "litellm_provider": "sidehop",
+        "max_input_tokens": 1048576,
+        "mode": "chat",
+        "output_cost_per_token": 2.6e-07,
         "source": "https://sidehop.com/models/deepseek-v4.1-flash/",
+        "supports_function_calling": true,
+        "supports_reasoning": true,
+        "supports_response_schema": true,
+        "supports_tool_choice": true
+    },
+    "sidehop/deepseek-v4-pro-0813": {
+        "input_cost_per_token": 7.5e-07,
+        "litellm_provider": "sidehop",
+        "max_input_tokens": 1048576,
+        "mode": "chat",
+        "output_cost_per_token": 2.27e-06,
+        "source": "https://sidehop.com/models/deepseek-v4-pro-0813/",
         "supports_function_calling": true,
         "supports_reasoning": true,
         "supports_response_schema": true,
@@ -59832,6 +59856,30 @@
         "mode": "chat",
         "output_cost_per_token": 3e-07,
         "source": "https://sidehop.com/models/deepseek-v3.2/",
+        "supports_function_calling": true,
+        "supports_reasoning": true,
+        "supports_response_schema": true,
+        "supports_tool_choice": true
+    },
+    "sidehop/deepseek-v4-flash-0731": {
+        "input_cost_per_token": 1e-07,
+        "litellm_provider": "sidehop",
+        "max_input_tokens": 1048576,
+        "mode": "chat",
+        "output_cost_per_token": 1.9e-07,
+        "source": "https://sidehop.com/models/deepseek-v4-flash-0731/",
+        "supports_function_calling": true,
+        "supports_reasoning": true,
+        "supports_response_schema": true,
+        "supports_tool_choice": true
+    },
+    "sidehop/deepseek-v4-flash": {
+        "input_cost_per_token": 8e-08,
+        "litellm_provider": "sidehop",
+        "max_input_tokens": 1048576,
+        "mode": "chat",
+        "output_cost_per_token": 1.7e-07,
+        "source": "https://sidehop.com/models/deepseek-v4-flash/",
         "supports_function_calling": true,
         "supports_reasoning": true,
         "supports_response_schema": true,
@@ -59896,6 +59944,30 @@
         "supports_response_schema": true,
         "supports_tool_choice": true
     },
+    "sidehop/glm-5.2": {
+        "input_cost_per_token": 4.9e-07,
+        "litellm_provider": "sidehop",
+        "max_input_tokens": 1048576,
+        "mode": "chat",
+        "output_cost_per_token": 2.21e-06,
+        "source": "https://sidehop.com/models/glm-5.2/",
+        "supports_function_calling": true,
+        "supports_reasoning": true,
+        "supports_response_schema": true,
+        "supports_tool_choice": true
+    },
+    "sidehop/minimax-m4": {
+        "input_cost_per_token": 2.9e-07,
+        "litellm_provider": "sidehop",
+        "max_input_tokens": 1000000,
+        "mode": "chat",
+        "output_cost_per_token": 1.12e-06,
+        "source": "https://sidehop.com/models/minimax-m4/",
+        "supports_function_calling": true,
+        "supports_reasoning": true,
+        "supports_response_schema": true,
+        "supports_tool_choice": true
+    },
     "sidehop/minimax-m3.1-flash": {
         "input_cost_per_token": 1.5e-07,
         "litellm_provider": "sidehop",
@@ -59915,6 +59987,18 @@
         "mode": "chat",
         "output_cost_per_token": 3.5e-07,
         "source": "https://sidehop.com/models/muse-ember-1.1/",
+        "supports_function_calling": true,
+        "supports_reasoning": true,
+        "supports_response_schema": true,
+        "supports_tool_choice": true
+    },
+    "sidehop/ergo-1.0": {
+        "input_cost_per_token": 6e-07,
+        "litellm_provider": "sidehop",
+        "max_input_tokens": 1048576,
+        "mode": "chat",
+        "output_cost_per_token": 1.8e-06,
+        "source": "https://sidehop.com/models/ergo-1.0/",
         "supports_function_calling": true,
         "supports_reasoning": true,
         "supports_response_schema": true,
@@ -60003,12 +60087,35 @@
         "supports_response_schema": true,
         "supports_tool_choice": true
     },
-    "sidehop/gemma-4-31b": {
-        "input_cost_per_token": 7e-08,
+    "sidehop/qwen3.8-27b": {
+        "input_cost_per_token": 1.2e-07,
         "litellm_provider": "sidehop",
         "max_input_tokens": 262144,
         "mode": "chat",
-        "output_cost_per_token": 2.1e-07,
+        "output_cost_per_token": 1.12e-06,
+        "source": "https://sidehop.com/models/qwen3.8-27b/",
+        "supports_function_calling": true,
+        "supports_reasoning": true,
+        "supports_response_schema": true,
+        "supports_tool_choice": true
+    },
+    "sidehop/qwen3.8-flash": {
+        "input_cost_per_token": 1e-07,
+        "litellm_provider": "sidehop",
+        "max_input_tokens": 1000000,
+        "mode": "chat",
+        "output_cost_per_token": 3.4e-07,
+        "source": "https://sidehop.com/models/qwen3.8-flash/",
+        "supports_function_calling": true,
+        "supports_reasoning": true,
+        "supports_response_schema": true
+    },
+    "sidehop/gemma-4-31b": {
+        "input_cost_per_token": 1e-07,
+        "litellm_provider": "sidehop",
+        "max_input_tokens": 262144,
+        "mode": "chat",
+        "output_cost_per_token": 3e-07,
         "source": "https://sidehop.com/models/gemma-4-31b/",
         "supports_function_calling": true,
         "supports_reasoning": true,
@@ -60027,13 +60134,13 @@
         "supports_response_schema": true,
         "supports_tool_choice": true
     },
-    "sidehop/deepseek-v4.1-flash-uncensored": {
+    "sidehop/deepseek-v4.1-flash-1214-uncensored": {
         "input_cost_per_token": 1.2e-07,
         "litellm_provider": "sidehop",
-        "max_input_tokens": 1048576,
+        "max_input_tokens": 1000000,
         "mode": "chat",
         "output_cost_per_token": 5.1e-07,
-        "source": "https://sidehop.com/models/deepseek-v4.1-flash-uncensored/",
+        "source": "https://sidehop.com/models/deepseek-v4.1-flash-1214-uncensored/",
         "supports_function_calling": true,
         "supports_reasoning": true,
         "supports_response_schema": true,
@@ -60046,6 +60153,29 @@
         "mode": "chat",
         "output_cost_per_token": 4e-07,
         "source": "https://sidehop.com/models/glm-5.3-flash-uncensored/",
+        "supports_function_calling": true,
+        "supports_reasoning": true,
+        "supports_response_schema": true,
+        "supports_tool_choice": true
+    },
+    "sidehop/glm-5.3-uncensored": {
+        "input_cost_per_token": 8.2e-07,
+        "litellm_provider": "sidehop",
+        "max_input_tokens": 500000,
+        "mode": "chat",
+        "output_cost_per_token": 2.1e-06,
+        "source": "https://sidehop.com/models/glm-5.3-uncensored/",
+        "supports_function_calling": true,
+        "supports_reasoning": true,
+        "supports_tool_choice": true
+    },
+    "sidehop/glm-5.4-uncensored": {
+        "input_cost_per_token": 1.08e-06,
+        "litellm_provider": "sidehop",
+        "max_input_tokens": 1000000,
+        "mode": "chat",
+        "output_cost_per_token": 3.58e-06,
+        "source": "https://sidehop.com/models/glm-5.4-uncensored/",
         "supports_function_calling": true,
         "supports_reasoning": true,
         "supports_response_schema": true,
@@ -60109,6 +60239,18 @@
         "supports_function_calling": true,
         "supports_reasoning": true
     },
+    "sidehop/qwen4-35b-a3b-uncensored": {
+        "input_cost_per_token": 6e-08,
+        "litellm_provider": "sidehop",
+        "max_input_tokens": 1048576,
+        "mode": "chat",
+        "output_cost_per_token": 2.2e-07,
+        "source": "https://sidehop.com/models/qwen4-35b-a3b-uncensored/",
+        "supports_function_calling": true,
+        "supports_reasoning": true,
+        "supports_response_schema": true,
+        "supports_tool_choice": true
+    },
     "sidehop/gemma-4-26b-a4b-uncensored": {
         "input_cost_per_token": 1.2e-07,
         "litellm_provider": "sidehop",
@@ -60116,7 +60258,6 @@
         "mode": "chat",
         "output_cost_per_token": 5.5e-07,
         "source": "https://sidehop.com/models/gemma-4-26b-a4b-uncensored/",
-        "supports_reasoning": true,
         "supports_response_schema": true
     },
     "sidehop/glm-4.7-flash-heretic": {
@@ -60155,6 +60296,18 @@
         "mode": "chat",
         "output_cost_per_token": 7.44e-06,
         "source": "https://sidehop.com/models/kimi-k3.1-pro-abliterated/",
+        "supports_function_calling": true,
+        "supports_reasoning": true,
+        "supports_response_schema": true,
+        "supports_tool_choice": true
+    },
+    "sidehop/arlen-1": {
+        "input_cost_per_token": 2.75e-06,
+        "litellm_provider": "sidehop",
+        "max_input_tokens": 1000000,
+        "mode": "chat",
+        "output_cost_per_token": 9.15e-06,
+        "source": "https://sidehop.com/models/arlen-1/",
         "supports_function_calling": true,
         "supports_reasoning": true,
         "supports_response_schema": true,
