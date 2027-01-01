@@ -374,11 +374,47 @@ def filter_and_transform_beta_headers(
     return sorted(list(filtered_headers))
 
 
+def is_beta_header_supported(
+    beta_header: str,
+    provider: str,
+) -> bool:
+    """
+    Check if a specific beta header is supported by a provider.
+
+    Args:
+        beta_header: The Anthropic beta header value
+        provider: Provider name
+
+    Returns:
+        True if the provider's header-only column, else its main column, maps the header to a non-null value
+    """
+    return _served_by(_load_beta_headers_config(), beta_header, get_provider_name(provider))  # pyright: ignore[reportUnknownArgumentType]  # the loaded config is the manager's bare dict
+
+
+def _str_keyed(value: object) -> Mapping[str, object] | None:
+    return value if isinstance(value, Mapping) else None
+
+
+def _served_by(config: Mapping[str, object], beta_header: str, canonical_provider: str) -> bool:
+    columns: Final = (
+        _str_keyed(config.get(name))
+        for name in (f"{canonical_provider}{_HEADER_ONLY_COLUMN_SUFFIX}", canonical_provider)
+    )
+    listing: Final = next((column for column in columns if column is not None and beta_header in column), None)
+    return listing is not None and listing.get(beta_header) is not None
+
+
 def is_beta_header_supported_by_bundled_config(beta_header: str, provider: str) -> bool:
     config: Final = _bundled_beta_headers_config()
-    canonical_provider: Final = _beta_provider_name(provider, config.get("provider_aliases"))
-    provider_mapping: Final = config.get(canonical_provider, {})
-    return isinstance(provider_mapping, Mapping) and provider_mapping.get(beta_header) is not None
+    return _served_by(config, beta_header, _beta_provider_name(provider, config.get("provider_aliases")))
+
+
+def is_beta_header_forwarded(beta_header: str, provider: str) -> bool:
+    """Whether a beta this build adds reaches the provider: the bundled map serves it and, on any host but
+    Anthropic's own, the loaded map that filters the outgoing betas still forwards it."""
+    return is_beta_header_supported_by_bundled_config(beta_header, provider) and (
+        provider == "anthropic" or is_beta_header_supported(beta_header, provider)
+    )
 
 
 FOUNDRY_API_BASE_HOST_SUFFIXES: Final[tuple[str, ...]] = (

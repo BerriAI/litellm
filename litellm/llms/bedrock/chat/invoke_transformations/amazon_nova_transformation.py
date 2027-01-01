@@ -15,6 +15,7 @@ from pydantic import TypeAdapter, ValidationError
 
 import litellm
 from litellm.litellm_core_utils.litellm_logging import Logging
+from litellm.llms.anthropic.common_utils import RESUMPTION_FIELDS
 from litellm.types.llms.bedrock import (
     BedrockInvokeNovaRequest,
     CachePointBlock,
@@ -81,6 +82,12 @@ def _inline_block_cache_points(
     return list(reduce(attach, blocks, ()))
 
 
+def _without_resumption_fields(
+    optional_params: Mapping[str, object],
+) -> dict[str, object]:  # mutable-ok: the Converse transform takes a dict
+    return {key: value for key, value in optional_params.items() if key not in RESUMPTION_FIELDS}
+
+
 class AmazonInvokeNovaConfig(AmazonInvokeConfig, AmazonConverseConfig):
     """
     Config for sending `nova` requests to `/bedrock/invoke/`
@@ -122,7 +129,11 @@ class AmazonInvokeNovaConfig(AmazonInvokeConfig, AmazonConverseConfig):
             model=model,
             messages=messages,
             optional_params=_without_tool_config_injection_points(
-                {key: value for key, value in optional_params.items() if key != "requestMetadata"}
+                {
+                    key: value
+                    for key, value in _without_resumption_fields(optional_params).items()
+                    if key != "requestMetadata"
+                }
             ),
             litellm_params=litellm_params,
             headers=headers,

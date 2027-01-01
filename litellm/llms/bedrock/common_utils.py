@@ -2602,6 +2602,24 @@ def bedrock_supports_thinking_token_count(model: str, model_info: Mapping[str, o
     return _bedrock_supports_beta_capability(model, model_info, "supports_thinking_token_count")
 
 
+def bedrock_supports_resumption(model: str, model_info: Mapping[str, object] | None) -> bool:
+    from litellm.llms.anthropic.common_utils import AnthropicModelInfo
+
+    deployment_flag: Final = (model_info or {}).get("bedrock_supports_resumption")
+    if isinstance(deployment_flag, bool):
+        return deployment_flag
+    return AnthropicModelInfo.supports_model_capability(model, "bedrock_supports_resumption", "bedrock")
+
+
+def targets_govcloud(model: str, model_id: object, request_region: str) -> bool:
+    """AWS GovCloud serves no resumption beta, whatever the model: true when the call is sent to a
+    GovCloud region, or the model or the deployment's ``model_id`` names a GovCloud profile or ARN."""
+    named_ids: Final = (split_bedrock_region_path(model)[1], model_id if isinstance(model_id, str) else "")
+    return request_region.startswith("us-gov") or any(
+        named_id.startswith(("us-gov.", "arn:aws-us-gov:")) for named_id in named_ids
+    )
+
+
 def bedrock_supports_per_turn_effort(model: str, litellm_params: object) -> bool:
     from litellm.llms.anthropic.common_utils import supports_per_turn_effort
     from litellm.utils import deployment_base_model

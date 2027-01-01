@@ -20,7 +20,7 @@ import uuid
 from collections.abc import Iterable, Iterator, Mapping, Sequence
 from itertools import chain
 from types import MappingProxyType
-from typing import TYPE_CHECKING, Any, Final, Union, cast
+from typing import TYPE_CHECKING, Any, Final, TypeAlias, Union, cast
 
 from pydantic import TypeAdapter, ValidationError
 from typing_extensions import NotRequired, ReadOnly, TypedDict
@@ -47,6 +47,7 @@ from litellm.llms.base_llm.guardrail_translation.base_translation import (
     StreamTransformSink,
 )
 from litellm.llms.base_llm.guardrail_translation.utils import (
+    IncompleteTextPosition,
     MessageTextSlot,
     blocked_chat_stream_usage,
     choice_payload,
@@ -55,6 +56,7 @@ from litellm.llms.base_llm.guardrail_translation.utils import (
     effective_scan_tool_calls_as_text_for_guardrail,
     effective_skip_system_message_for_guardrail,
     effective_skip_tool_message_for_guardrail,
+    incomplete_texts,
     list_field,
     merge_guardrailed_scoped_messages,
     merge_returned_tools_into_request_tools,
@@ -68,6 +70,7 @@ from litellm.llms.base_llm.guardrail_translation.utils import (
     tool_calls_in_guardrail_scope,
     unappliable_request_rewrite,
     with_speech_style,
+    write_incomplete_text,
 )
 from litellm.types.llms.openai import (
     AllMessageValues,
@@ -104,6 +107,7 @@ if TYPE_CHECKING:
 _REFUSAL_CONTENT_POSITION: Final = -1
 _JSON_MODE_PREAMBLE_TEXT_POSITION: Final = -2
 _REFUSAL_FIELD: Final = "refusal"
+_OutputTextPosition: TypeAlias = int | IncompleteTextPosition | None
 
 
 class OpenAIChatCompletionsHandler(BaseTranslation):
@@ -528,7 +532,7 @@ class OpenAIChatCompletionsHandler(BaseTranslation):
         texts_to_check: Final[list[str]] = []
         images_to_check: Final[list[str]] = []
         tool_calls_to_check: Final[list[dict[str, object]]] = []
-        text_task_mappings: Final[list[tuple[int, int | None]]] = []
+        text_task_mappings: Final[list[tuple[int, _OutputTextPosition]]] = []
         tool_call_task_mappings: Final[list[tuple[int, int]]] = []
         # text_task_mappings: Track (choice_index, content_index) for each text
         # content_index is None for string content, int for list content
@@ -1070,7 +1074,7 @@ class OpenAIChatCompletionsHandler(BaseTranslation):
         texts_to_check: list[str],
         images_to_check: list[str],
         tool_calls_to_check: list[dict[str, object]],
-        text_task_mappings: list[tuple[int, int | None]],
+        text_task_mappings: list[tuple[int, _OutputTextPosition]],
         tool_call_task_mappings: list[tuple[int, int]],
     ) -> None:
         """
@@ -1126,6 +1130,10 @@ class OpenAIChatCompletionsHandler(BaseTranslation):
             texts_to_check.append(preamble)
             text_task_mappings.append((choice_idx, _JSON_MODE_PREAMBLE_TEXT_POSITION))
 
+        cut_off_texts: Final = incomplete_texts(_choice_provider_fields(choice))
+        texts_to_check.extend(text for _, text in cut_off_texts)
+        text_task_mappings.extend((choice_idx, position) for position, _ in cut_off_texts)
+
         # Process tool calls if they exist
         if tool_calls is not None and isinstance(tool_calls, list):
             for tool_call_idx, tool_call in enumerate(tool_calls):
@@ -1161,7 +1169,7 @@ class OpenAIChatCompletionsHandler(BaseTranslation):
         self,
         response: "ModelResponse",
         responses: list[str],
-        task_mappings: list[tuple[int, int | None]],
+        task_mappings: list[tuple[int, _OutputTextPosition]],
     ) -> None:
         """
         Apply guardrail text responses back to output response.
@@ -1171,9 +1179,13 @@ class OpenAIChatCompletionsHandler(BaseTranslation):
         for task_idx, guardrail_response in enumerate(responses):
             mapping = task_mappings[task_idx]
             choice_idx = cast(int, mapping[0])
-            content_idx_optional = cast(int | None, mapping[1])
+            content_idx_optional = mapping[1]
 
             choice = cast(Choices, response.choices[choice_idx])
+
+            if isinstance(content_idx_optional, IncompleteTextPosition):
+                write_incomplete_text(_choice_provider_fields(choice), content_idx_optional, guardrail_response)
+                continue
 
             if (
                 attribute_or_none(choice, "logprobs") is not None
@@ -1583,6 +1595,7 @@ def _choice_has_content_to_scan(choice: Choices | StreamingChoices) -> bool:
     return (
         choice_refusal(choice) is not None
         or _choice_json_mode_preamble_text(choice) is not None
+        or bool(incomplete_texts(_choice_provider_fields(choice)))
         or (isinstance(body.content, str) and bool(body.content))
         or (isinstance(body.tool_calls, list) and len(body.tool_calls) > 0)
         or bool(anthropic_server_tool_call_params(body))
@@ -1622,6 +1635,10 @@ def _selected_tokens_only(
 
 def _write_choice_refusal(choice: Choices | StreamingChoices, refusal: str) -> None:
     setattr(choice_payload(choice), _REFUSAL_FIELD, refusal)
+
+
+def _choice_provider_fields(choice: object) -> object | None:
+    return stream_item_field(choice_payload(choice), "provider_specific_fields")
 
 
 def _choice_json_mode_preamble_text(choice: object) -> str | None:

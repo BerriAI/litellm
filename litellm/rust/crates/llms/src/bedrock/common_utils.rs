@@ -4,6 +4,17 @@ use crate::{Error, ErrorDetail};
 
 pub mod structured_output;
 
+/// AWS GovCloud serves no `resumption-2026-10-08` beta, whatever the model: true when the call is
+/// sent to a GovCloud region, or the model or the deployment's `model_id` names a GovCloud profile
+/// or ARN.
+pub fn targets_govcloud(model_ids: &[&str], request_region: &str) -> bool {
+    request_region.starts_with("us-gov")
+        || model_ids.iter().any(|model_id| {
+            let (named, _) = litellm_auth_aws::bedrock_model_id_and_region(model_id);
+            named.starts_with("us-gov.") || named.starts_with("arn:aws-us-gov:")
+        })
+}
+
 pub fn is_bedrock_application_inference_profile_arn(model: &str) -> bool {
     model.contains(":application-inference-profile/")
 }
@@ -218,6 +229,23 @@ mod tests {
     use serde_json::{Value, json};
 
     use super::*;
+
+    #[rstest::rstest]
+    #[case::gov_profile(&["bedrock/us-gov.anthropic.claude-sonnet-4-5-20250929-v1:0"], "us-east-1", true)]
+    #[case::gov_arn_model_id(
+        &["anthropic.claude-sonnet-4-5-20250929-v1:0", "arn:aws-us-gov:bedrock:us-gov-west-1:1:application-inference-profile/x"],
+        "us-east-1",
+        true
+    )]
+    #[case::gov_region(&["anthropic.claude-sonnet-4-5-20250929-v1:0"], "us-gov-east-1", true)]
+    #[case::commercial(&["us.anthropic.claude-sonnet-4-5-20250929-v1:0"], "us-east-1", false)]
+    fn govcloud_is_read_from_the_request_region_or_a_named_model(
+        #[case] model_ids: &[&str],
+        #[case] request_region: &str,
+        #[case] expected: bool,
+    ) {
+        assert_eq!(targets_govcloud(model_ids, request_region), expected);
+    }
     use crate::{
         anthropic::common_utils::supports_effort_param,
         base_llm::messages::context::{

@@ -83,6 +83,11 @@ pub struct BedrockCapabilities {
     #[serde(default)]
     pub supports_per_turn_control: bool,
     #[serde(default)]
+    pub supports_resumption: bool,
+    /// The call goes to AWS GovCloud, which serves no `resumption-2026-10-08` beta on any model.
+    #[serde(default)]
+    pub targets_govcloud: bool,
+    #[serde(default)]
     pub supports_thinking_token_count: bool,
     #[serde(default)]
     pub supports_per_turn_effort: bool,

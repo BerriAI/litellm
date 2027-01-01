@@ -31,6 +31,7 @@ const BEDROCK_PROVIDER_CONFIG: &str = "bedrock_provider_config";
 const CONFIG_NATIVE_OUTPUT_BY_DEFAULT: &str = "supports_native_structured_output_by_default";
 const OUTPUT_CONFIG: &str = "supports_output_config";
 const PER_TURN_CONTROL: &str = "supports_per_turn_control";
+const BEDROCK_RESUMPTION: &str = "bedrock_supports_resumption";
 const THINKING_TOKEN_COUNT: &str = "supports_thinking_token_count";
 const PER_TURN_EFFORT: &str = "supports_per_turn_effort";
 const SERVER_SIDE_FALLBACK: &str = "supports_server_side_fallback";
@@ -255,6 +256,8 @@ pub fn bedrock_model_capabilities(
         supports_tool_search: probe.supports("supports_tool_search"),
         supports_per_turn_control: declared(PER_TURN_CONTROL)
             .unwrap_or_else(|| probe.supports(PER_TURN_CONTROL)),
+        supports_resumption: declared(BEDROCK_RESUMPTION)
+            .unwrap_or_else(|| probe.supports(BEDROCK_RESUMPTION)),
         supports_thinking_token_count: declared(THINKING_TOKEN_COUNT)
             .unwrap_or_else(|| probe.supports(THINKING_TOKEN_COUNT)),
         supports_per_turn_effort: declared(PER_TURN_EFFORT)
@@ -779,6 +782,35 @@ mod tests {
             .effort_tiers;
 
         assert_eq!((tiers.xhigh, tiers.low), (true, false));
+    }
+
+    #[rstest]
+    #[case::flagged_row("bedrock/us.anthropic.claude-flagged-5", None, true)]
+    #[case::unflagged_row("bedrock/us.anthropic.claude-plain-5", None, false)]
+    #[case::deployment_turns_it_off("bedrock/us.anthropic.claude-flagged-5", Some(false), false)]
+    #[case::deployment_turns_it_on("bedrock/us.anthropic.claude-plain-5", Some(true), true)]
+    fn bedrock_resumption_reads_the_row_unless_the_deployment_declares_it(
+        #[case] model: &str,
+        #[case] declared: Option<bool>,
+        #[case] expected: bool,
+    ) {
+        let catalog = Catalog::parse(
+            br#"{
+                "us.anthropic.claude-flagged-5": {"litellm_provider": "bedrock", "mode": "chat", "bedrock_supports_resumption": true},
+                "us.anthropic.claude-plain-5": {"litellm_provider": "bedrock", "mode": "chat"}
+            }"#,
+        )
+        .unwrap()
+        .value;
+        let lookup = |capability: &str| {
+            (capability == "bedrock_supports_resumption")
+                .then_some(declared)
+                .flatten()
+        };
+        assert_eq!(
+            bedrock_model_capabilities(&catalog, model, None, &lookup).supports_resumption,
+            expected
+        );
     }
 
     #[rstest]

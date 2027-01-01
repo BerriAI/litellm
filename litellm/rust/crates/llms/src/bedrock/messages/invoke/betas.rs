@@ -21,6 +21,7 @@ const SERVER_SIDE_FALLBACK: &str = "server-side-fallback-2026-06-01";
 const FALLBACK_CREDIT_2026_06_01: &str = "fallback-credit-2026-06-01";
 const FALLBACK_CREDIT_2026_07_01: &str = "fallback-credit-2026-07-01";
 const DANGEROUS_TOOL_USE: &str = "dangerous-tool-use-2026-09-03";
+const RESUMPTION: &str = "resumption-2026-10-08";
 const TASK_BUDGETS: &str = "task-budgets-2026-03-13";
 const TOOL_SEARCH_TOOL: &str = "tool-search-tool-2025-10-19";
 const ADVANCED_TOOL_USE: &str = "advanced-tool-use-2025-11-20";
@@ -59,6 +60,7 @@ fn on_provider(beta: &str, provider: BetaProvider) -> Option<String> {
 /// Port of Python's `model_specific_anthropic_betas`.
 fn model_specific_anthropic_betas(
     capabilities: &MessagesModelCapabilities,
+    provider: BetaProvider,
 ) -> BTreeSet<&'static str> {
     let bedrock = &capabilities.bedrock;
     [
@@ -72,10 +74,19 @@ fn model_specific_anthropic_betas(
             FALLBACK_CREDIT_2026_07_01,
             bedrock.supports_server_side_fallback,
         ),
+        (RESUMPTION, serves_resumption(capabilities, provider)),
     ]
     .into_iter()
     .filter_map(|(beta, supported)| supported.then_some(beta))
     .collect()
+}
+
+/// Bedrock InvokeModel serves the resumption beta per model and Mantle on every model, so neither
+/// reads a beta map cell for it. GovCloud serves it on neither.
+fn serves_resumption(capabilities: &MessagesModelCapabilities, provider: BetaProvider) -> bool {
+    !capabilities.bedrock.targets_govcloud
+        && (provider == BetaProvider::BedrockMantle
+            || (provider == BetaProvider::Bedrock && capabilities.bedrock.supports_resumption))
 }
 
 fn header_value<'a>(headers: &'a Headers, name: &str) -> Option<&'a str> {
@@ -313,6 +324,12 @@ fn get_anthropic_beta_list(
     if params.get("mcp_servers").is_some_and(json_truthy) {
         betas.insert("mcp-client-2025-04-04".into());
     }
+    if ["resumption", "server_timeout_minutes"]
+        .iter()
+        .any(|field| params.get(*field).is_some_and(|value| !value.is_null()))
+    {
+        betas.insert(AnthropicBeta::Resumption20261008.to_string());
+    }
     if messages.iter().any(|message| {
         message
             .as_object()
@@ -375,7 +392,7 @@ pub(super) fn get_bedrock_invoke_anthropic_beta_headers(
     settings: &InvokeRequestSettings,
 ) -> Result<(Vec<String>, Headers), Error> {
     let capabilities = &context.thinking.capabilities;
-    let mut keep = model_specific_anthropic_betas(capabilities);
+    let mut keep = model_specific_anthropic_betas(capabilities, settings.beta_headers_provider);
     if settings.keeps_task_budgets_beta_with_a_task_budget && carries_task_budget(body) {
         keep.insert(TASK_BUDGETS);
     }
@@ -430,16 +447,22 @@ pub(super) fn get_bedrock_invoke_anthropic_beta_headers(
         betas.insert(TOOL_EXAMPLES.into());
     }
     let model_supported = user.iter().filter(|beta| keep.contains(beta.as_str()));
+    let served_resumption = (serves_resumption(capabilities, settings.beta_headers_provider)
+        && betas.contains(RESUMPTION))
+    .then(|| RESUMPTION.to_string());
     let filtered: BTreeSet<String> = betas
         .iter()
         .filter_map(|beta| on_provider(beta, settings.beta_headers_provider))
         .chain(model_supported.cloned())
+        .chain(served_resumption)
+        .filter(|beta| !(capabilities.bedrock.targets_govcloud && beta == RESUMPTION))
         .collect();
     let dropped: Vec<&String> = user
         .iter()
         .filter(|beta| {
             !keep.contains(beta.as_str())
                 && on_provider(beta, settings.beta_headers_provider).is_none()
+                && !filtered.contains(beta.as_str())
         })
         .collect();
     if !dropped.is_empty() {

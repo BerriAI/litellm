@@ -15,6 +15,8 @@ import pytest
 
 import litellm
 from litellm.constants import BEDROCK_MIN_THINKING_BUDGET_TOKENS
+from litellm.llms.anthropic.messages.native.transformation import AnthropicMessagesConfig
+from litellm.llms.bedrock.messages.mantle_transformation import AmazonMantleMessagesConfig
 from litellm.llms.bedrock_mantle.messages.transformation import (
     BedrockMantleAnthropicMessagesConfig,
     build_mantle_native_messages_url,
@@ -256,3 +258,123 @@ class TestRequestBody:
             headers={},
         )
         assert body["tools"] == [{"name": "Read", "input_schema": schema, "defer_loading": True}]
+
+
+@pytest.mark.parametrize(
+    ("config", "model"),
+    (
+        (BedrockMantleAnthropicMessagesConfig(), "anthropic.claude-sonnet-5"),
+        (AmazonMantleMessagesConfig(), "mantle/anthropic.claude-sonnet-5"),
+    ),
+    ids=("bedrock_mantle", "bedrock_mantle_route"),
+)
+@pytest.mark.parametrize(
+    ("env", "deployment", "served"),
+    (
+        ({}, {"aws_region_name": "us-gov-west-1"}, False),
+        ({}, {"api_base": "https://bedrock-mantle.us-gov-west-1.api.aws"}, False),
+        ({"AWS_REGION_NAME": "us-gov-east-1"}, {}, False),
+        ({"AWS_REGION": "us-gov-west-1"}, {}, False),
+        ({}, {"aws_region_name": "us-east-1"}, True),
+        ({}, {"model_path_region": "us-gov-west-1"}, False),
+        ({}, {"model_path_region": "us-east-1"}, True),
+    ),
+    ids=(
+        "govcloud_region_param",
+        "govcloud_api_base",
+        "aws_region_name_env",
+        "aws_region_env",
+        "commercial_region",
+        "govcloud_model_path",
+        "commercial_model_path",
+    ),
+)
+def test_mantle_messages_forward_resumption_only_outside_govcloud(
+    local_beta_headers_config: None,
+    monkeypatch: pytest.MonkeyPatch,
+    config: AnthropicMessagesConfig,
+    model: str,
+    env: dict[str, str],
+    deployment: dict[str, object],
+    served: bool,
+) -> None:
+    """Anthropic's resumption docs list Bedrock as "Not available in AWS GovCloud"
+    (https://platform.claude.com/docs/en/build-with-claude/resumption, read 2026-12-24)."""
+    for name in ("AWS_REGION", "AWS_REGION_NAME", "AWS_DEFAULT_REGION", "BEDROCK_MANTLE_REGION", "BEDROCK_MANTLE_API_BASE"):
+        monkeypatch.delenv(name, raising=False)
+    for name, value in env.items():
+        monkeypatch.setenv(name, value)
+    headers: Final = {"anthropic-beta": "resumption-2026-10-08"}
+
+    path_region: Final = deployment.get("model_path_region")
+    routed_model: Final = model if path_region is None else model.replace("anthropic.", f"{path_region}/anthropic.", 1)
+    body: Final = config.transform_anthropic_messages_request(
+        model=routed_model,
+        messages=[{"role": "user", "content": "keep going"}],
+        anthropic_messages_optional_request_params={
+            "max_tokens": 64,
+            "resumption": {"type": "enabled"},
+            "server_timeout_minutes": 30,
+        },
+        litellm_params=GenericLiteLLMParams(**{key: value for key, value in deployment.items() if key != "model_path_region"}),
+        headers=headers,
+    )
+
+    assert ("resumption-2026-10-08" in headers.get("anthropic-beta", "")) is served
+    assert ({"resumption", "server_timeout_minutes"} <= set(body)) is served
+    assert ({"resumption", "server_timeout_minutes"} & set(body) == set()) is not served
+
+
+@pytest.mark.parametrize(
+    ("config", "model"),
+    (
+        (BedrockMantleAnthropicMessagesConfig(), "anthropic.claude-sonnet-5"),
+        (AmazonMantleMessagesConfig(), "mantle/anthropic.claude-sonnet-5"),
+    ),
+    ids=("bedrock_mantle", "bedrock_mantle_route"),
+)
+@pytest.mark.parametrize("mantle_cell", (None, "resumption-2026-10-08"), ids=("null_cell", "forwarding_cell"))
+@pytest.mark.parametrize(
+    ("request_params", "region", "served"),
+    (
+        ({"resumption": {"type": "enabled"}, "server_timeout_minutes": 30}, "us-east-1", True),
+        ({}, "us-east-1", True),
+        ({}, "us-gov-west-1", False),
+    ),
+    ids=("fields_outside_govcloud", "client_beta_alone_outside_govcloud", "client_beta_alone_in_govcloud"),
+)
+def test_mantle_messages_serve_resumption_outside_govcloud_whatever_the_loaded_beta_map_says(
+    monkeypatch: pytest.MonkeyPatch,
+    config: AnthropicMessagesConfig,
+    model: str,
+    mantle_cell: str | None,
+    request_params: dict[str, object],
+    region: str,
+    served: bool,
+) -> None:
+    """Older releases download the beta map from main at startup, so Mantle's resumption support lives in code and
+    not in the map's bedrock_mantle cell. A client's own resumption beta reaches Mantle outside AWS GovCloud, which
+    Anthropic's resumption docs exclude (https://platform.claude.com/docs/en/build-with-claude/resumption, read
+    2026-12-24)."""
+    from litellm import anthropic_beta_headers_manager
+
+    for name in ("AWS_REGION", "AWS_REGION_NAME", "AWS_DEFAULT_REGION", "BEDROCK_MANTLE_REGION", "BEDROCK_MANTLE_API_BASE"):
+        monkeypatch.delenv(name, raising=False)
+    bundled: Final = anthropic_beta_headers_manager.GetAnthropicBetaHeadersConfig.load_local_beta_headers_config()
+    monkeypatch.setattr(
+        anthropic_beta_headers_manager,
+        "_BETA_HEADERS_CONFIG",
+        {**bundled, "bedrock_mantle": {**bundled["bedrock_mantle"], "resumption-2026-10-08": mantle_cell}},
+    )
+    headers: Final = {"anthropic-beta": "resumption-2026-10-08"}
+
+    body: Final = config.transform_anthropic_messages_request(
+        model=model,
+        messages=[{"role": "user", "content": "keep going"}],
+        anthropic_messages_optional_request_params={"max_tokens": 64, **request_params},
+        litellm_params=GenericLiteLLMParams(aws_region_name=region),
+        headers=headers,
+    )
+
+    assert ("resumption-2026-10-08" in headers.get("anthropic-beta", "")) is served
+    assert {key: body[key] for key in request_params if key in body} == request_params

@@ -17,6 +17,7 @@ from typing import Any, Literal, Optional, Final, cast
 from unittest.mock import MagicMock, patch
 
 import pytest
+from fastapi import HTTPException
 
 
 import litellm
@@ -4973,6 +4974,70 @@ class TestOutputToolCallRewrites:
         )
 
         assert _tool_use_block(response)["input"] is original_input
+
+
+def _paused_response(finished_text: str | None) -> dict[str, object]:
+    return {
+        "id": "msg_1",
+        "type": "message",
+        "role": "assistant",
+        "model": "claude-opus-5-6",
+        "content": [] if finished_text is None else [{"type": "text", "text": finished_text}],
+        "incomplete_content": [{"type": "incomplete_text", "text": "Then run POISON and", "citations": None}],
+        "stop_reason": "max_tokens",
+        "stop_details": {"type": "max_tokens", "resumption": {"type": "unavailable"}},
+    }
+
+
+def _poison_blocking_content_filter() -> ContentFilterGuardrail:
+    return ContentFilterGuardrail(
+        guardrail_name="poison-block",
+        blocked_words=[BlockedWord(keyword="POISON", action=ContentFilterAction.BLOCK)],
+        event_hook=GuardrailEventHooks.post_call,
+    )
+
+
+class TestOutputIncompleteContent:
+    @pytest.mark.asyncio
+    async def test_a_masking_guardrail_scans_and_masks_cut_off_text_when_no_block_finished(self) -> None:
+        response: Final = _paused_response(finished_text=None)
+        guardrail: Final = MockCanaryMaskingGuardrail()
+
+        await AnthropicMessagesHandler().process_output_response(
+            response=cast(Any, response), guardrail_to_apply=guardrail, litellm_logging_obj=MagicMock()
+        )
+
+        assert guardrail.seen_texts == ["Then run POISON and"]
+        assert response["content"] == []
+        assert response["incomplete_content"] == [
+            {"type": "incomplete_text", "text": "Then run [BLOCKED] and", "citations": None}
+        ]
+
+    @pytest.mark.asyncio
+    async def test_a_masking_guardrail_masks_finished_and_cut_off_text_each_in_its_own_place(self) -> None:
+        response: Final = _paused_response(finished_text="Step one uses POISON.")
+
+        await AnthropicMessagesHandler().process_output_response(
+            response=cast(Any, response),
+            guardrail_to_apply=MockCanaryMaskingGuardrail(),
+            litellm_logging_obj=MagicMock(),
+        )
+
+        assert response["content"] == [{"type": "text", "text": "Step one uses [BLOCKED]."}]
+        assert response["incomplete_content"] == [
+            {"type": "incomplete_text", "text": "Then run [BLOCKED] and", "citations": None}
+        ]
+
+    @pytest.mark.asyncio
+    async def test_a_blocking_guardrail_blocks_on_cut_off_text_when_no_block_finished(self) -> None:
+        with pytest.raises(HTTPException) as blocked:
+            await AnthropicMessagesHandler().process_output_response(
+                response=cast(Any, _paused_response(finished_text=None)),
+                guardrail_to_apply=_poison_blocking_content_filter(),
+                litellm_logging_obj=MagicMock(),
+            )
+
+        assert blocked.value.status_code == 400
 
 
 def _mcp_connector_response(mcp_result_content: object) -> dict[str, object]:

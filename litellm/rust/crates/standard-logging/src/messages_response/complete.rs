@@ -31,6 +31,8 @@ struct Body {
     stop_reason: Option<Value>,
     #[serde(default)]
     stop_details: Option<Value>,
+    #[serde(default)]
+    incomplete_content: Option<Value>,
     usage: Map<String, Value>,
     #[serde(default)]
     context_management: Option<Value>,
@@ -339,6 +341,7 @@ pub fn complete_response(
     .chain(stop_reason_fields(
         body.stop_reason.as_ref(),
         body.stop_details.as_ref(),
+        body.incomplete_content.as_ref(),
     ))
     .collect();
     let tool_calls: Vec<CompleteToolCall> = tool_calls
@@ -396,6 +399,7 @@ mod tests {
     #[case::empty("empty")]
     #[case::refusal("refusal")]
     #[case::pause_turn("pause_turn")]
+    #[case::server_timeout("server_timeout")]
     #[case::citations("citations")]
     #[case::speed("speed")]
     #[case::thinking_estimate("thinking_estimate")]

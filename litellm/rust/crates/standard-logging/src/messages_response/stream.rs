@@ -493,7 +493,7 @@ impl StreamedMessage {
             self.count(usage);
         }
         let stop_details = delta.get(STOP_DETAILS);
-        for (key, value) in stop_reason_fields(stop_reason, stop_details) {
+        for (key, value) in stop_reason_fields(stop_reason, stop_details, None) {
             self.provider_fields.insert(key, value);
         }
         if let Some(container) = delta
@@ -723,6 +723,7 @@ mod tests {
     #[case::empty("empty")]
     #[case::refusal("refusal")]
     #[case::pause_turn("pause_turn")]
+    #[case::server_timeout("server_timeout")]
     #[case::citations("citations")]
     #[case::speed("speed")]
     #[case::thinking_estimate("thinking_estimate")]

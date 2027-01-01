@@ -12,7 +12,7 @@ use litellm_auth::CredentialPlacement;
 use litellm_secret_value::SecretValue;
 
 use litellm_auth_aws::{
-    AwsCredentialSource, CallerSigningHeaders, bedrock_runtime_endpoint,
+    AwsCredentialSource, CallerSigningHeaders, bedrock_host_region, bedrock_runtime_endpoint,
     constants::{
         AWS_BEARER_TOKEN_BEDROCK, AWS_BEDROCK_RUNTIME_ENDPOINT, AWS_DEFAULT_REGION, AWS_REGION,
         AWS_REGION_NAME, BEDROCK_SERVICE,
@@ -49,7 +49,7 @@ use crate::bedrock::{
             is_bedrock_native_output_rejection, is_native_output_unsupported,
             requested_output_format, sent_output_config_format,
         },
-        validated_region,
+        targets_govcloud, validated_region,
     },
     request_metadata::{bedrock_request_metadata_headers, merge_bedrock_invoke_headers},
 };
@@ -187,16 +187,7 @@ fn invoke_url(
     } else {
         INVOKE_PATH
     };
-    let configured = |value: Option<&str>| {
-        value
-            .map(str::trim)
-            .filter(|value| !value.is_empty())
-            .map(str::to_string)
-    };
-    let endpoint = match configured(api_base)
-        .or_else(|| configured(aws.aws_bedrock_runtime_endpoint.as_deref()))
-        .or_else(|| env_lookup(AWS_BEDROCK_RUNTIME_ENDPOINT))
-    {
+    let endpoint = match configured_endpoint(api_base, litellm_params, env_lookup) {
         Some(endpoint) => endpoint,
         None => bedrock_runtime_endpoint(&validated_region(region)?),
     };
@@ -204,6 +195,48 @@ fn invoke_url(
         "{}/model/{model_id}/{path}",
         endpoint.trim_end_matches('/')
     ))
+}
+
+/// The endpoint a caller configured in place of the regional runtime host: `api_base`, then
+/// `aws_bedrock_runtime_endpoint`, then `AWS_BEDROCK_RUNTIME_ENDPOINT`. A blank one counts as unset.
+fn configured_endpoint(
+    api_base: Option<&str>,
+    litellm_params: &LitellmParams,
+    env_lookup: &dyn Fn(&str) -> Option<String>,
+) -> Option<String> {
+    let configured = |value: Option<&str>| {
+        value
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .map(str::to_string)
+    };
+    configured(api_base)
+        .or_else(|| configured(litellm_params.aws.aws_bedrock_runtime_endpoint.as_deref()))
+        .or_else(|| env_lookup(AWS_BEDROCK_RUNTIME_ENDPOINT))
+}
+
+/// Whether a Bedrock InvokeModel call goes to AWS GovCloud, which serves no resumption beta: the
+/// host region of its configured endpoint, else the region [`invoke_url`] builds the runtime host
+/// for, or a GovCloud profile or ARN in the model or `model_id`.
+pub fn invoke_targets_govcloud(
+    api_base: Option<&str>,
+    model: &str,
+    litellm_params: &LitellmParams,
+    env_lookup: &dyn Fn(&str) -> Option<String>,
+) -> bool {
+    let request_region = configured_endpoint(api_base, litellm_params, env_lookup)
+        .and_then(|endpoint| bedrock_host_region(&endpoint))
+        .unwrap_or_else(|| {
+            resolve_bedrock_region(
+                invoke_region(model, litellm_params).as_deref(),
+                &litellm_params.aws,
+                env_lookup,
+            )
+        });
+    let model_ids: Vec<&str> = std::iter::once(model)
+        .chain(model_id_param(litellm_params))
+        .collect();
+    targets_govcloud(&model_ids, &request_region)
 }
 
 /// The header half of Python's `validate_anthropic_messages_environment`.
@@ -530,6 +563,68 @@ mod tests {
                     &env
                 )
                 .unwrap(),
+            expected
+        );
+    }
+
+    fn deployment(params: serde_json::Value) -> LitellmParams {
+        let mut fields =
+            serde_json::json!({"model": "bedrock/anthropic.claude-sonnet-4-5-20250929-v1:0"});
+        fields
+            .as_object_mut()
+            .unwrap()
+            .extend(params.as_object().unwrap().clone());
+        serde_json::from_value(fields).unwrap()
+    }
+
+    #[rstest]
+    #[case::govcloud_model_id(
+        None,
+        serde_json::json!({"model_id": "arn:aws-us-gov:bedrock:us-gov-west-1:123456789012:application-inference-profile/abc"}),
+        &[],
+        true
+    )]
+    #[case::govcloud_runtime_endpoint(
+        None,
+        serde_json::json!({"aws_bedrock_runtime_endpoint": "https://bedrock-runtime.us-gov-west-1.amazonaws.com"}),
+        &[],
+        true
+    )]
+    #[case::govcloud_api_base(
+        Some("https://bedrock-runtime.us-gov-east-1.amazonaws.com"),
+        serde_json::json!({"aws_region_name": "us-east-1"}),
+        &[],
+        true
+    )]
+    #[case::govcloud_aws_region_name_env(None, serde_json::json!({}), &[(AWS_REGION_NAME, "us-gov-west-1")], true)]
+    #[case::govcloud_aws_region_env(None, serde_json::json!({}), &[(AWS_REGION, "us-gov-east-1")], true)]
+    #[case::govcloud_region_param(None, serde_json::json!({"aws_region_name": "us-gov-west-1"}), &[], true)]
+    #[case::commercial_region_param(None, serde_json::json!({"aws_region_name": "us-east-1"}), &[], false)]
+    #[case::commercial_env_region(None, serde_json::json!({}), &[(AWS_REGION_NAME, "us-east-1")], false)]
+    #[case::custom_endpoint_reads_the_region(
+        Some("https://proxy.test"),
+        serde_json::json!({"aws_region_name": "us-gov-west-1"}),
+        &[],
+        true
+    )]
+    fn govcloud_follows_the_region_the_invoke_call_is_sent_to(
+        #[case] api_base: Option<&str>,
+        #[case] params: serde_json::Value,
+        #[case] env: &[(&str, &str)],
+        #[case] expected: bool,
+    ) {
+        let env_lookup = |name: &str| {
+            env.iter()
+                .find(|(key, _)| *key == name)
+                .map(|(_, value)| value.to_string())
+        };
+        assert_eq!(
+            invoke_targets_govcloud(
+                api_base,
+                "anthropic.claude-sonnet-4-5-20250929-v1:0",
+                &deployment(params),
+                &env_lookup,
+            ),
             expected
         );
     }

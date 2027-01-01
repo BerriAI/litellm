@@ -40,7 +40,7 @@ pub(super) type Body = Map<String, Value>;
 pub const DEFAULT_BEDROCK_ANTHROPIC_API_VERSION: &str = "bedrock-2023-05-31";
 
 /// Port of Python's `BEDROCK_INVOKE_ALLOWED_TOP_LEVEL_FIELDS`.
-const BEDROCK_INVOKE_ALLOWED_TOP_LEVEL_FIELDS: [&str; 17] = [
+const BEDROCK_INVOKE_ALLOWED_TOP_LEVEL_FIELDS: [&str; 19] = [
     "anthropic_version",
     "max_tokens",
     "messages",
@@ -58,6 +58,8 @@ const BEDROCK_INVOKE_ALLOWED_TOP_LEVEL_FIELDS: [&str; 17] = [
     "safeguards",
     "context_management",
     "compaction",
+    "resumption",
+    "server_timeout_minutes",
 ];
 
 /// What Python's Mantle subclasses override on `AmazonAnthropicClaudeMessagesConfig`.
@@ -554,6 +556,17 @@ pub(crate) fn with_logged_tools(
     })
 }
 
+fn drop_resumption_without_beta(body: &mut Body, betas: &[String]) {
+    if betas
+        .iter()
+        .any(|beta| beta == AnthropicBeta::Resumption20261008.as_str())
+    {
+        return;
+    }
+    body.shift_remove("resumption");
+    body.shift_remove("server_timeout_minutes");
+}
+
 fn drop_compaction_without_beta(body: &mut Body, betas: &[String]) {
     if body.contains_key("compaction")
         && !(body.get("compaction").is_some_and(Value::is_object)
@@ -676,6 +689,7 @@ pub(crate) fn transform_anthropic_messages_request(
         );
     }
     drop_compaction_without_beta(&mut body, &betas);
+    drop_resumption_without_beta(&mut body, &betas);
     if context.drops_unsupported_params {
         strip_beta_gated_body(
             &mut body,
@@ -1176,6 +1190,113 @@ mod tests {
             MessagesModelCapabilities::default(),
         );
         assert_eq!(wire.get("compaction").cloned(), expected);
+    }
+
+    fn resumable(supports_resumption: bool) -> MessagesModelCapabilities {
+        MessagesModelCapabilities {
+            bedrock: BedrockCapabilities {
+                supports_resumption,
+                ..BedrockCapabilities::default()
+            },
+            ..MessagesModelCapabilities::default()
+        }
+    }
+
+    fn sent_betas(wire: &Value) -> Vec<Value> {
+        wire.get("anthropic_beta")
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default()
+    }
+
+    #[rstest]
+    #[case::resumption(json!({"resumption": {"type": "enabled"}}))]
+    #[case::server_timeout_minutes(json!({"server_timeout_minutes": 30}))]
+    #[case::both(json!({"resumption": {"type": "enabled"}, "server_timeout_minutes": 30}))]
+    fn resumption_fields_reach_a_bedrock_model_that_serves_the_beta(#[case] fields: Value) {
+        let wire = transformed(hello("anthropic.claude-3", fields.clone()), resumable(true));
+        assert!(
+            fields
+                .as_object()
+                .unwrap()
+                .iter()
+                .all(|(key, value)| wire.get(key) == Some(value)),
+            "{wire}"
+        );
+        assert!(
+            sent_betas(&wire).contains(&json!("resumption-2026-10-08")),
+            "{wire}"
+        );
+    }
+
+    #[rstest]
+    fn resumption_fields_drop_on_a_bedrock_model_that_does_not_serve_the_beta() {
+        let wire = transformed(
+            hello(
+                "anthropic.claude-3",
+                json!({"resumption": {"type": "enabled"}, "server_timeout_minutes": 30}),
+            ),
+            resumable(false),
+        );
+        assert_eq!(wire.get("resumption"), None, "{wire}");
+        assert_eq!(wire.get("server_timeout_minutes"), None, "{wire}");
+        assert!(
+            !sent_betas(&wire).contains(&json!("resumption-2026-10-08")),
+            "{wire}"
+        );
+    }
+
+    #[rstest]
+    fn a_govcloud_call_sends_no_resumption_beta_or_fields_even_on_a_model_that_serves_them() {
+        let capabilities = MessagesModelCapabilities {
+            bedrock: BedrockCapabilities {
+                supports_resumption: true,
+                targets_govcloud: true,
+                ..BedrockCapabilities::default()
+            },
+            ..MessagesModelCapabilities::default()
+        };
+        let (wire, _) = transformed_with(
+            hello(
+                "anthropic.claude-3",
+                json!({"resumption": {"type": "enabled"}, "server_timeout_minutes": 30}),
+            ),
+            &context(capabilities, false),
+            vec![(
+                "anthropic-beta".to_string(),
+                "resumption-2026-10-08".to_string(),
+            )],
+        )
+        .unwrap();
+        assert_eq!(wire.get("resumption"), None, "{wire}");
+        assert_eq!(wire.get("server_timeout_minutes"), None, "{wire}");
+        assert!(
+            !sent_betas(&wire).contains(&json!("resumption-2026-10-08")),
+            "{wire}"
+        );
+    }
+
+    #[rstest]
+    #[case::served(true, true)]
+    #[case::not_served(false, false)]
+    fn a_client_resumption_beta_reaches_bedrock_only_on_a_model_that_serves_it(
+        #[case] supports_resumption: bool,
+        #[case] forwarded: bool,
+    ) {
+        let (wire, _) = transformed_with(
+            hello("anthropic.claude-3", json!({})),
+            &context(resumable(supports_resumption), false),
+            vec![(
+                "anthropic-beta".to_string(),
+                "resumption-2026-10-08".to_string(),
+            )],
+        )
+        .unwrap();
+        assert_eq!(
+            sent_betas(&wire).contains(&json!("resumption-2026-10-08")),
+            forwarded,
+            "{wire}"
+        );
     }
 
     #[rstest]

@@ -25,7 +25,8 @@ use super::{
     thinking::{drop_unsupported_effort, translate_thinking, without_dropped_thinking},
 };
 use crate::anthropic::{
-    beta_gated_fields::strip_beta_gated_request, beta_headers::accepted_or_unlisted,
+    beta_gated_fields::strip_beta_gated_request,
+    beta_headers::{accepted_or_unlisted, on_loaded_config},
 };
 use crate::base_llm::messages::{
     context::{MessagesShapeOptions, MessagesTransformContext},
@@ -563,12 +564,16 @@ fn on_provider(betas: BetaSet, provider: BetaProvider) -> BetaSet {
 }
 
 /// Python's `supports_resumption` drop: `resumption` and `server_timeout_minutes` need the
-/// resumption beta, so a host whose beta map has no cell for it would reject them as extra inputs.
+/// resumption beta, so they stay only when this build adds it and the loaded beta map, which filters
+/// the outgoing betas, still forwards it.
 pub(crate) fn without_unserved_resumption(
     request: MessagesRequest,
     provider: BetaProvider,
 ) -> MessagesRequest {
-    if AnthropicBeta::Resumption20261008.on(provider).is_some() {
+    let resumption = AnthropicBeta::Resumption20261008;
+    if !carries_resumption(&request.params)
+        || (resumption.on(provider).is_some() && on_loaded_config(&resumption, provider).is_some())
+    {
         return request;
     }
     MessagesRequest {
@@ -2422,8 +2427,12 @@ mod tests {
     #[case::resumption(BetaProvider::Anthropic, json!({"resumption": {"type": "enabled"}}), &["resumption-2026-10-08"])]
     #[case::server_timeout_minutes(BetaProvider::Anthropic, json!({"server_timeout_minutes": 30}), &["resumption-2026-10-08"])]
     #[case::null_fields(BetaProvider::Anthropic, json!({"resumption": null, "server_timeout_minutes": null}), &[])]
-    #[case::vertex_ai_has_a_null_cell(BetaProvider::VertexAi, json!({"server_timeout_minutes": 30}), &[])]
+    #[case::vertex_ai(BetaProvider::VertexAi, json!({"server_timeout_minutes": 30}), &["resumption-2026-10-08"])]
     #[case::bedrock_has_a_null_cell(BetaProvider::Bedrock, json!({"resumption": {"type": "enabled"}}), &[])]
+    #[case::bedrock_mantle_has_a_null_cell(BetaProvider::BedrockMantle, json!({"resumption": {"type": "enabled"}}), &[])]
+    #[case::azure_ai(BetaProvider::AzureAi, json!({"resumption": {"type": "enabled"}}), &["resumption-2026-10-08"])]
+    #[case::bedrock_converse_has_a_null_cell(BetaProvider::BedrockConverse, json!({"resumption": {"type": "enabled"}}), &[])]
+    #[case::databricks_has_a_null_cell(BetaProvider::Databricks, json!({"server_timeout_minutes": 30}), &[])]
     fn resumption_fields_add_the_resumption_beta_where_the_beta_map_has_a_cell(
         #[case] provider: BetaProvider,
         #[case] fields: Value,
@@ -2440,8 +2449,16 @@ mod tests {
         BetaProvider::Anthropic,
         json!({"resumption": {"type": "enabled"}, "server_timeout_minutes": 30})
     )]
-    #[case::vertex_ai(BetaProvider::VertexAi, json!({"resumption": null, "server_timeout_minutes": null}))]
-    #[case::azure_ai(BetaProvider::AzureAi, json!({"resumption": null, "server_timeout_minutes": null}))]
+    #[case::vertex_ai(
+        BetaProvider::VertexAi,
+        json!({"resumption": {"type": "enabled"}, "server_timeout_minutes": 30})
+    )]
+    #[case::azure_ai(
+        BetaProvider::AzureAi,
+        json!({"resumption": {"type": "enabled"}, "server_timeout_minutes": 30})
+    )]
+    #[case::bedrock_converse(BetaProvider::BedrockConverse, json!({"resumption": null, "server_timeout_minutes": null}))]
+    #[case::databricks(BetaProvider::Databricks, json!({"resumption": null, "server_timeout_minutes": null}))]
     fn resumption_fields_stay_only_where_the_beta_map_has_a_cell(
         #[case] provider: BetaProvider,
         #[case] expected: Value,

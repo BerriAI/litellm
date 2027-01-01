@@ -247,3 +247,23 @@ def test_invoke_reports_and_bills_the_tier_bedrock_served_over_the_tier_requeste
         == openai_requested._hidden_params["response_cost"]
         == openai_served._hidden_params["response_cost"]
     )
+
+
+@pytest.mark.parametrize(
+    "resumption_fields",
+    (
+        {"server_timeout_minutes": 15},
+        {"resumption": {"type": "enabled"}},
+    ),
+    ids=("server_timeout_minutes", "resumption"),
+)
+def test_nova_on_invoke_model_leaves_out_claude_resumption_fields(
+    local_model_cost_map, resumption_fields: dict[str, object]
+) -> None:
+    request = _transform_request(
+        [{"role": "user", "content": "hi"}], {"maxTokens": 8, **resumption_fields}, {"drop_params": False}
+    )
+
+    sent: Final = json.dumps(request)
+    assert "resumption" not in sent
+    assert "server_timeout_minutes" not in sent

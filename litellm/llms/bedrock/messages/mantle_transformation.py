@@ -11,15 +11,17 @@ from typing import Final
 
 from pydantic import TypeAdapter
 
-from litellm.llms.bedrock.common_utils import build_mantle_messages_url
+from litellm.llms.bedrock.common_utils import build_mantle_messages_url, split_bedrock_region_path
 from litellm.llms.bedrock.messages.invoke_transformations.anthropic_claude_transformation import (
     AmazonAnthropicClaudeMessagesConfig,
 )
+from litellm.llms.bedrock_mantle.common_utils import mantle_targets_govcloud
 from litellm.types.router import GenericLiteLLMParams
 
 _BODY_FIELDS_MANTLE_READS_FROM_HEADERS: Final = frozenset({"anthropic_version", "anthropic_beta"})
 _ANTHROPIC_BETAS: Final = TypeAdapter(tuple[str, ...])
 _MANTLE_REQUEST: Final = TypeAdapter(dict[str, object])
+_MANTLE_REGION_PARAMS: Final = ("api_base", "aws_bedrock_runtime_endpoint", "aws_region_name")
 
 
 def _move_betas_into_header(request: Mapping[str, object], headers: dict[str, str]) -> None:
@@ -56,6 +58,24 @@ class AmazonMantleMessagesConfig(AmazonAnthropicClaudeMessagesConfig):
 
     def drops_dangerous_tool_use_beta_without_safeguards(self) -> bool:
         return False
+
+    def supports_resumption(self, model: str, litellm_params: GenericLiteLLMParams) -> bool:
+        return not self._targets_govcloud(model, litellm_params)
+
+    def _targets_govcloud(self, model: str, litellm_params: GenericLiteLLMParams) -> bool:
+        params: Final = {key: getattr(litellm_params, key, None) for key in _MANTLE_REGION_PARAMS}
+        api_base: Final = params["api_base"]
+        path_region: Final = split_bedrock_region_path(model.removeprefix("mantle/"))[0]
+        return (path_region or "").startswith("us-gov") or mantle_targets_govcloud(
+            self.get_complete_url(  # pyright: ignore[reportUnknownMemberType]  # declared with a bare dict
+                api_base=api_base if isinstance(api_base, str) else None,
+                api_key=None,
+                model=model,
+                optional_params=dict(params),
+                litellm_params=dict(params),
+            ),
+            params,
+        )
 
     def adds_interleaved_beta_for_injected_thinking(self) -> bool:
         return True

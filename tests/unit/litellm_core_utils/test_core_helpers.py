@@ -388,6 +388,7 @@ class TestMapFinishReasonAnthropic:
             ("compaction", "length"),
             ("pause_turn", "length"),
             ("schema_enforcement_failed", "length"),
+            ("server_timeout", "length"),
             ("model_context_window_exceeded", "length"),
             ("content_filtered", "content_filter"),
         ],

@@ -17,6 +17,7 @@ from litellm.anthropic_beta_gated_fields import (
 from litellm.anthropic_beta_headers_manager import (
     get_unsupported_headers,
     has_beta_headers_config,
+    is_beta_header_forwarded,
     is_beta_header_supported_by_bundled_config,
 )
 from litellm.exceptions import AuthenticationError, UnsupportedParamsError
@@ -61,6 +62,7 @@ from ...common_utils import (
     is_malformed_billing_header,
     merge_anthropic_beta_headers,
     optionally_handle_anthropic_oauth,
+    requests_resumption,
     requests_thinking,
     requires_native_compaction_beta,
     strip_advisor_blocks_from_messages,
@@ -224,17 +226,25 @@ class AnthropicMessagesConfig(BaseAnthropicMessagesConfig):
             ANTHROPIC_BETA_HEADER_VALUES.MESSAGE_THREADS_2026_08_12.value, self._beta_headers_provider
         )
 
-    def supports_resumption(self) -> bool:
+    def supports_resumption(self, model: str, litellm_params: GenericLiteLLMParams) -> bool:
         """
         Whether the upstream platform takes ``resumption`` and ``server_timeout_minutes``. Both need
-        the resumption beta, so a platform whose beta map has no cell for it rejects them as extra inputs.
+        the resumption beta, so they are kept only when this build adds that beta and, on any host but
+        Anthropic's own, the loaded beta map that filters the outgoing betas still forwards it.
         """
-        return is_beta_header_supported_by_bundled_config(
+        return is_beta_header_forwarded(
             ANTHROPIC_BETA_HEADER_VALUES.RESUMPTION_2026_10_08.value, self._beta_headers_provider
         )
 
-    def drop_unserved_resumption(self, params: dict[str, object]) -> None:  # mutable-ok: pops the request's own dict
-        if not self.supports_resumption():
+    def drop_unserved_resumption(
+        self,
+        params: dict[str, object],  # mutable-ok: pops the request's own dict
+        model: str,
+        litellm_params: GenericLiteLLMParams,
+    ) -> None:
+        if ("resumption" in params or "server_timeout_minutes" in params) and not self.supports_resumption(
+            model, litellm_params
+        ):
             params.pop("resumption", None)
             params.pop("server_timeout_minutes", None)
 
@@ -876,7 +886,7 @@ class AnthropicMessagesConfig(BaseAnthropicMessagesConfig):
         ):
             anthropic_messages_optional_request_params.pop("safeguards")  # pyright: ignore[reportUnknownMemberType]  # the request params arrive as a bare dict
 
-        self.drop_unserved_resumption(anthropic_messages_optional_request_params)  # pyright: ignore[reportUnknownArgumentType]  # the request params arrive as a bare dict
+        self.drop_unserved_resumption(anthropic_messages_optional_request_params, model, litellm_params)  # pyright: ignore[reportUnknownArgumentType]  # the request params arrive as a bare dict
 
         output_format: Final[object] = anthropic_messages_optional_request_params.get("output_format")  # pyright: ignore[reportUnknownMemberType, reportUnknownVariableType]  # the request params arrive as a bare dict
         if (
@@ -1153,9 +1163,7 @@ class AnthropicMessagesConfig(BaseAnthropicMessagesConfig):
         ):
             beta_values.add(ANTHROPIC_BETA_HEADER_VALUES.DANGEROUS_TOOL_USE_2026_09_03.value)
 
-        resumable: Final = optional_params.get("resumption") is not None  # pyright: ignore[reportUnknownMemberType]  # the optional params arrive as a bare dict
-        server_timed: Final = optional_params.get("server_timeout_minutes") is not None  # pyright: ignore[reportUnknownMemberType]  # the optional params arrive as a bare dict
-        if (resumable or server_timed) and is_beta_header_supported_by_bundled_config(
+        if requests_resumption(optional_params) and is_beta_header_supported_by_bundled_config(  # pyright: ignore[reportUnknownArgumentType]  # the optional params arrive as a bare dict
             ANTHROPIC_BETA_HEADER_VALUES.RESUMPTION_2026_10_08.value,
             beta_map_provider or custom_llm_provider,
         ):

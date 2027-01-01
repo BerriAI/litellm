@@ -13,7 +13,6 @@ import litellm
 from litellm.llms.custom_httpx.http_handler import AsyncHTTPHandler, HTTPHandler
 from litellm.utils import bedrock_native_output_default
 
-
 ONE_PIXEL_PNG = base64.b64decode(
     "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg=="
 )
@@ -538,3 +537,195 @@ def test_mantle_claude_drop_params_drops_extra_body_messages_and_keeps_its_think
     sent: Final = json.loads(respond.call_args.args[0].content)
     assert sent["thinking"] == thinking
     assert "from extra_body" not in json.dumps(sent["messages"])
+
+
+@pytest.mark.parametrize("model", MANTLE_CLAUDE_ROUTES)
+@pytest.mark.parametrize(
+    ("resumption_fields", "sends_the_beta"),
+    (
+        ({}, False),
+        ({"resumption": {"type": "enabled"}}, True),
+        ({"extra_body": {"resumption": {"type": "enabled"}}}, True),
+        ({"extra_body": {"server_timeout_minutes": 15}}, True),
+    ),
+    ids=("no_fields", "top_level", "extra_body_resumption", "extra_body_server_timeout"),
+)
+def test_mantle_claude_completion_sends_the_resumption_beta_whenever_the_body_asks_for_resumption(
+    model: str, resumption_fields: dict[str, object], sends_the_beta: bool
+) -> None:
+    """Mantle answers 400 "resumption: Extra inputs are not permitted" to resumption fields sent without the
+    resumption-2026-10-08 beta header, including fields passed through the SDK's `extra_body` (live, 2026-12-24)."""
+    respond: Final = MagicMock(wraps=_text_message)
+
+    litellm.completion(
+        model=model,
+        messages=[{"role": "user", "content": "hi"}],
+        max_tokens=2048,
+        aws_access_key_id="AKIAEXAMPLE",
+        aws_secret_access_key="fake-secret",
+        aws_region_name="us-east-1",
+        client=HTTPHandler(client=httpx.Client(transport=httpx.MockTransport(respond))),
+        **resumption_fields,
+    )
+
+    sent: Final = respond.call_args.args[0]
+    sent_betas: Final = [beta.strip() for beta in sent.headers.get("anthropic-beta", "").split(",")]
+    assert ("resumption-2026-10-08" in sent_betas) is sends_the_beta
+    assert ("resumption" in json.loads(sent.content) or "server_timeout_minutes" in json.loads(sent.content)) is (
+        sends_the_beta
+    )
+
+
+def _mantle_resumption_request(
+    model: str, monkeypatch: pytest.MonkeyPatch, env: dict[str, str], **kwargs: object
+) -> httpx.Request:
+    for name in ("AWS_REGION", "AWS_REGION_NAME", "AWS_DEFAULT_REGION", "BEDROCK_MANTLE_REGION", "BEDROCK_MANTLE_API_BASE"):
+        monkeypatch.delenv(name, raising=False)
+    for name, value in env.items():
+        monkeypatch.setenv(name, value)
+    respond: Final = MagicMock(wraps=_text_message)
+    litellm.completion(
+        model=model,
+        messages=[{"role": "user", "content": "hi"}],
+        max_tokens=2048,
+        aws_access_key_id="AKIAEXAMPLE",
+        aws_secret_access_key="fake-secret",
+        client=HTTPHandler(client=httpx.Client(transport=httpx.MockTransport(respond))),
+        **kwargs,
+    )
+    return respond.call_args.args[0]
+
+
+def _sent_betas(sent: httpx.Request) -> list[str]:
+    return [beta.strip() for beta in sent.headers.get("anthropic-beta", "").split(",")]
+
+
+@pytest.mark.parametrize(
+    ("model", "env", "deployment"),
+    (
+        ("bedrock_mantle/us-gov-west-1/anthropic.claude-scripted-9", {}, {}),
+        ("bedrock_mantle/anthropic.claude-scripted-9", {}, {"aws_region_name": "us-gov-west-1"}),
+        ("bedrock/mantle/anthropic.claude-scripted-9", {}, {"aws_region_name": "us-gov-west-1"}),
+        ("bedrock_mantle/anthropic.claude-scripted-9", {"AWS_REGION_NAME": "us-gov-west-1"}, {}),
+        ("bedrock/mantle/anthropic.claude-scripted-9", {"AWS_REGION": "us-gov-east-1"}, {}),
+        ("bedrock_mantle/anthropic.claude-scripted-9", {}, {"api_base": "https://bedrock-mantle.us-gov-west-1.api.aws"}),
+    ),
+    ids=(
+        "region_in_the_model_path",
+        "region_param",
+        "route_region_param",
+        "aws_region_name_env",
+        "route_aws_region_env",
+        "govcloud_api_base",
+    ),
+)
+@pytest.mark.parametrize(
+    "resumption_fields",
+    ({"resumption": {"type": "enabled"}}, {"extra_body": {"server_timeout_minutes": 15}}),
+    ids=("top_level", "extra_body"),
+)
+def test_mantle_claude_completion_on_govcloud_adds_no_resumption_beta_and_drops_the_fields_only_under_drop_params(
+    local_beta_headers_config: None,
+    monkeypatch: pytest.MonkeyPatch,
+    model: str,
+    env: dict[str, str],
+    deployment: dict[str, object],
+    resumption_fields: dict[str, object],
+) -> None:
+    """AWS GovCloud serves no resumption beta (https://platform.claude.com/docs/en/build-with-claude/resumption, read
+    2026-12-24), so a GovCloud Mantle call never asks for it and drops the fields only when the caller allows it."""
+    kept: Final = _mantle_resumption_request(model, monkeypatch, env, **deployment, **resumption_fields)
+    dropped: Final = _mantle_resumption_request(model, monkeypatch, env, **deployment, **resumption_fields, drop_params=True)
+
+    assert "resumption-2026-10-08" not in _sent_betas(kept) + _sent_betas(dropped)
+    assert {"resumption", "server_timeout_minutes"} & set(json.loads(kept.content))
+    assert not {"resumption", "server_timeout_minutes"} & set(json.loads(dropped.content))
+
+
+@pytest.mark.parametrize("model", MANTLE_CLAUDE_ROUTES)
+def test_mantle_claude_completion_outside_govcloud_keeps_the_resumption_beta_and_fields_under_drop_params(
+    local_beta_headers_config: None, monkeypatch: pytest.MonkeyPatch, model: str
+) -> None:
+    sent: Final = _mantle_resumption_request(
+        model, monkeypatch, {}, aws_region_name="us-east-1", resumption={"type": "enabled"}, drop_params=True
+    )
+
+    assert "resumption-2026-10-08" in _sent_betas(sent)
+    assert json.loads(sent.content)["resumption"] == {"type": "enabled"}
+
+
+@pytest.mark.parametrize("model", MANTLE_CLAUDE_ROUTES)
+@pytest.mark.parametrize("mantle_cell", (None, "resumption-2026-10-08"), ids=("null_cell", "forwarding_cell"))
+def test_mantle_claude_completion_sends_resumption_outside_govcloud_whatever_the_loaded_beta_map_says(
+    monkeypatch: pytest.MonkeyPatch, model: str, mantle_cell: str | None
+) -> None:
+    """Older releases download the beta map from main at startup, so Mantle's resumption support lives in code and
+    not in the map's bedrock_mantle cell."""
+    from litellm import anthropic_beta_headers_manager
+
+    bundled: Final = anthropic_beta_headers_manager.GetAnthropicBetaHeadersConfig.load_local_beta_headers_config()
+    monkeypatch.setattr(
+        anthropic_beta_headers_manager,
+        "_BETA_HEADERS_CONFIG",
+        {**bundled, "bedrock_mantle": {**bundled["bedrock_mantle"], "resumption-2026-10-08": mantle_cell}},
+    )
+
+    sent: Final = _mantle_resumption_request(
+        model, monkeypatch, {}, aws_region_name="us-east-1", resumption={"type": "enabled"}
+    )
+
+    assert "resumption-2026-10-08" in _sent_betas(sent)
+    assert json.loads(sent.content)["resumption"] == {"type": "enabled"}
+
+
+_PAUSED_TOOL_CALL_TURNS: Final = (
+    {"role": "user", "content": "What is the weather in Paris?"},
+    {
+        "role": "assistant",
+        "content": None,
+        "tool_calls": [
+            {"id": "toolu_01", "type": "function", "function": {"name": "get_weather", "arguments": '{"city": "Paris"}'}}
+        ],
+    },
+)
+_WEATHER_TOOL: Final = {
+    "type": "function",
+    "function": {"name": "get_weather", "parameters": {"type": "object", "properties": {"city": {"type": "string"}}}},
+}
+
+
+@pytest.mark.parametrize("model", MANTLE_CLAUDE_ROUTES)
+@pytest.mark.parametrize(
+    ("resumption_fields", "keeps_the_tool_call_unanswered"),
+    (
+        ({}, False),
+        ({"resumption": {"type": "enabled", "token": "paused-answer"}}, True),
+        ({"extra_body": {"resumption": {"type": "enabled", "token": "paused-answer"}}}, True),
+    ),
+    ids=("no_token", "top_level_token", "extra_body_token"),
+)
+def test_mantle_claude_resume_under_modify_params_keeps_the_paused_tool_call_unanswered(
+    model: str,
+    resumption_fields: dict[str, object],
+    keeps_the_tool_call_unanswered: bool,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(litellm, "modify_params", True)
+    respond: Final = MagicMock(wraps=_text_message)
+
+    litellm.completion(
+        model=model,
+        messages=list(_PAUSED_TOOL_CALL_TURNS),
+        tools=[_WEATHER_TOOL],
+        max_tokens=2048,
+        aws_access_key_id="test-access-key-id",
+        aws_secret_access_key="test-secret",
+        aws_region_name="us-east-1",
+        client=HTTPHandler(client=httpx.Client(transport=httpx.MockTransport(respond))),
+        **resumption_fields,
+    )
+
+    last_turn: Final = json.loads(respond.call_args.args[0].content)["messages"][-1]
+    assert (last_turn["role"], last_turn["content"][-1]["type"]) == (
+        ("assistant", "tool_use") if keeps_the_tool_call_unanswered else ("user", "tool_result")
+    )

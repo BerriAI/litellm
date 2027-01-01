@@ -25,7 +25,7 @@ const REDACTED_BY_LITELLM: &str = "redacted-by-litellm";
 const DISABLE_HEADER: &str = "litellm-disable-message-redaction";
 const SERVED_OUTPUT_TEXTS_KEY: &str = "served_output_texts";
 const REDACTED_REASONING_FIELDS: [&str; 3] = ["reasoning_content", "reasoning", "reasoning_text"];
-const DROPPED_PROVIDER_FIELDS: [&str; 21] = [
+const DROPPED_PROVIDER_FIELDS: [&str; 22] = [
     "thinking_blocks",
     "reasoningContentBlocks",
     "reasoningContent",
@@ -36,6 +36,7 @@ const DROPPED_PROVIDER_FIELDS: [&str; 21] = [
     "compaction_blocks",
     "compaction_start",
     "compaction_delta",
+    "incomplete_content",
     "reasoning_details",
     "web_search_calls",
     "web_search_results",
@@ -195,6 +196,25 @@ fn redacted_provider_specific_fields(fields: &Value) -> Value {
         if let Some(calls) = get(source, "web_search_calls") {
             copy.set("web_search_calls", redacted_web_search_calls(calls));
         }
+        if let Some(details) = get(source, "stop_details").and_then(without_resumption_token) {
+            copy.set("stop_details", details);
+        }
+    })
+}
+
+/// `_stop_details_without_resumption_token(stop_details)`: a paused answer's stop details with its
+/// resumption token, the encrypted answer state, redacted.
+fn without_resumption_token(details: &Value) -> Option<Value> {
+    let resumption = get_or_none(details, "resumption");
+    (is_mapping(resumption) && is_set(resumption, "token")).then(|| {
+        edit_dict(details, |_, copy| {
+            copy.set(
+                "resumption",
+                edit_dict(resumption, |_, resumption| {
+                    resumption.set("token", redaction_marker())
+                }),
+            );
+        })
     })
 }
 
@@ -376,6 +396,14 @@ fn request_field_redactions(params: &Value, call_type: &Value) -> Vec<(&'static 
         .filter(|field| is_set(params, field))
         .map(|field| (field, redaction_marker()))
         .collect();
+    if let resumption @ Value::Dict(_) = get_or_none(params, "resumption")
+        && is_set(resumption, "token")
+    {
+        redactions.push((
+            "resumption",
+            edit_dict(resumption, |_, copy| copy.set("token", redaction_marker())),
+        ));
+    }
     for field in NESTED_REQUEST_FIELDS {
         if let nested @ Value::Dict(_) = get_or_none(params, field) {
             redactions.push((field, with_redacted_request_fields(nested, call_type)));
@@ -745,6 +773,29 @@ mod tests {
     }
 
     #[rstest]
+    #[case::message(
+        r#"{"choices":[{"message":{"content":"Once","provider_specific_fields":{"stop_reason":"server_timeout","stop_details":{"type":"server_timeout","resumption":{"type":"available","token":"encrypted-answer"}}}}}]}"#,
+        r#"{"choices":[{"message":{"content":"redacted-by-litellm","provider_specific_fields":{"stop_reason":"server_timeout","stop_details":{"type":"server_timeout","resumption":{"type":"available","token":"redacted-by-litellm"}}}}}]}"#
+    )]
+    #[case::delta(
+        r#"{"choices":[{"delta":{"content":"Once","provider_specific_fields":{"stop_details":{"type":"max_tokens","resumption":{"type":"available","token":"encrypted-answer"}}}}}]}"#,
+        r#"{"choices":[{"delta":{"content":"redacted-by-litellm","provider_specific_fields":{"stop_details":{"type":"max_tokens","resumption":{"type":"available","token":"redacted-by-litellm"}}}}}]}"#
+    )]
+    #[case::refusal_without_token(
+        r#"{"choices":[{"message":{"content":"No","provider_specific_fields":{"stop_details":{"type":"refusal","explanation":"unsafe"}}}}]}"#,
+        r#"{"choices":[{"message":{"content":"redacted-by-litellm","provider_specific_fields":{"stop_details":{"type":"refusal","explanation":"unsafe"}}}}]}"#
+    )]
+    fn a_paused_answer_keeps_its_stop_details_without_its_resumption_token(
+        #[case] response: &str,
+        #[case] expected: &str,
+    ) {
+        assert_eq!(
+            json::dumps_compact(&redacted_response(&parsed(response))).unwrap(),
+            expected
+        );
+    }
+
+    #[rstest]
     #[case::chat_choice(
         r#"{"choices":[{"message":{"content":"hi"},"logprobs":{"content":[{"token":"hi","bytes":[104,105],"logprob":-0.1}]}}]}"#,
         r#"{"choices":[{"message":{"content":"redacted-by-litellm"},"logprobs":null}]}"#
@@ -806,6 +857,19 @@ mod tests {
         assert_eq!(
             json::dumps_compact(&redacted_request_body(&body, &Value::None)).unwrap(),
             r#"{"model":"m","images":"redacted-by-litellm","standard_logging_object":{"messages":[{"role":"user","content":"redacted-by-litellm"}],"guardrail_information":[{"guardrail_name":"g","guardrail_request":"redacted-by-litellm","guardrail_response":{"tokens_before":10,"tokens_after":4},"match_details":null,"classification":"redacted-by-litellm"},{"guardrail_response":"redacted-by-litellm"},"raw"],"model_parameters":{"images":"redacted-by-litellm","temperature":1}},"messages":[{"role":"user","content":"redacted-by-litellm"}],"prompt":"","input":""}"#
+        );
+    }
+
+    #[test]
+    fn a_resume_request_keeps_its_resumption_type_and_loses_its_token() {
+        let body = parsed(
+            r#"{"model":"m","resumption":{"type":"enabled","token":"opaque-state"},"standard_logging_object":{"messages":[],"model_parameters":{"resumption":{"type":"enabled","token":"opaque-state"},"extra_body":{"resumption":{"type":"enabled","token":"opaque-state"}},"max_tokens":8}}}"#,
+        );
+        let redacted = json::dumps_compact(&redacted_request_body(&body, &Value::None)).unwrap();
+        assert!(!redacted.contains("opaque-state"), "{redacted}");
+        assert!(
+            redacted.contains(r#""model_parameters":{"resumption":{"type":"enabled","token":"redacted-by-litellm"}"#),
+            "{redacted}"
         );
     }
 

@@ -505,6 +505,26 @@ def requires_native_compaction_beta(
     )
 
 
+RESUMPTION_FIELDS: Final = frozenset({"resumption", "server_timeout_minutes"})
+
+
+def _resumption_sources(optional_params: Mapping[str, object]) -> tuple[Mapping[str, object], ...]:
+    extra_body: Final = as_str_mapping(optional_params.get("extra_body"))
+    return (optional_params,) if extra_body is None else (optional_params, extra_body)
+
+
+def requests_resumption(optional_params: Mapping[str, object]) -> bool:
+    return any(
+        source.get("resumption") is not None or source.get("server_timeout_minutes") is not None
+        for source in _resumption_sources(optional_params)
+    )
+
+
+def resumes_a_paused_answer(optional_params: Mapping[str, object]) -> bool:
+    resumptions: Final = (as_str_mapping(source.get("resumption")) for source in _resumption_sources(optional_params))
+    return any(resumption is not None and resumption.get("token") is not None for resumption in resumptions)
+
+
 def anthropic_context_management(context_management: JsonValue) -> JsonValue:
     if not isinstance(context_management, list):
         return context_management
@@ -1875,6 +1895,9 @@ class AnthropicModelInfo(BaseLLMModelInfo):
 
         if is_mid_conversation_output_config_used:
             betas.append(ANTHROPIC_MID_CONVERSATION_OUTPUT_CONFIG_BETA_HEADER)
+
+        if optional_params is not None and requests_resumption(optional_params):
+            betas.append(ANTHROPIC_BETA_HEADER_VALUES.RESUMPTION_2026_10_08.value)
 
         tool_change_betas: Final = (
             (ANTHROPIC_MID_CONVERSATION_TOOL_CHANGES_BETA_HEADER,) if is_mid_conversation_tool_change_used else ()
@@ -4068,6 +4091,7 @@ def create_anthropic_model_list_response(
 class StopReasonFields(TypedDict, total=False):
     stop_reason: ReadOnly[object]
     stop_details: ReadOnly[object]
+    incomplete_content: ReadOnly[object]
 
 
 def _is_dict(value: object) -> bool:
@@ -4086,17 +4110,19 @@ STOP_REASON_FIELDS: Final[TypeAdapter[StopReasonFields]] = TypeAdapter(
     Annotated[StopReasonFields, BeforeValidator(_dict_or_empty)]
 )
 
-_STOP_REASONS_KEPT_RAW: Final = frozenset({"refusal", "pause_turn", "schema_enforcement_failed"})
+_STOP_REASONS_KEPT_RAW: Final = frozenset({"refusal", "pause_turn", "schema_enforcement_failed", "server_timeout"})
 
 
 def stop_reason_provider_specific_fields(message: Mapping[str, object]) -> Mapping[str, object]:
     stop_reason: Final = message.get("stop_reason")
     stop_details: Final = message.get("stop_details")
+    incomplete_content: Final = message.get("incomplete_content")
+    unfinished: Final = {"incomplete_content": incomplete_content} if incomplete_content else {}
     if stop_details is not None:
-        return {"stop_reason": stop_reason, "stop_details": stop_details}
+        return {"stop_reason": stop_reason, "stop_details": stop_details, **unfinished}
     if stop_reason in _STOP_REASONS_KEPT_RAW:
-        return {"stop_reason": stop_reason}
-    return {}
+        return {"stop_reason": stop_reason, **unfinished}
+    return unfinished
 
 
 class _RefusalStopDetails(TypedDict, total=False):

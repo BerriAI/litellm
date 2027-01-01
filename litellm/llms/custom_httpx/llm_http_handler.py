@@ -1522,6 +1522,8 @@ class BaseLLMHTTPHandler:
         )
         if provider_config is None:
             raise ValueError(f"Provider config not found for model: {model} and provider: {custom_llm_provider}")
+        if extra_body is not None:
+            optional_params.update(provider_config.fields_read_from_extra_body(extra_body))  # pyright: ignore[reportUnknownMemberType]  # optional_params is the handler's bare dict
 
         fake_stream = (
             fake_stream

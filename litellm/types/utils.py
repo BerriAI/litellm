@@ -264,6 +264,7 @@ class ProviderSpecificModelInfo(TypedDict, total=False):
     thinking_on_by_default: ReadOnly[bool | None]
     supports_tool_search: bool | None
     supports_per_turn_control: ReadOnly[bool | None]
+    bedrock_supports_resumption: ReadOnly[bool | None]
     supports_thinking_token_count: ReadOnly[bool | None]
     supports_per_turn_effort: ReadOnly[bool | None]
     supports_logprobs: ReadOnly[bool | None]
@@ -4569,6 +4570,7 @@ DEPLOYMENT_SCOPED_CAPABILITY_FIELDS: Final[frozenset[str]] = frozenset(
         "supports_bedrock_native_structured_output_by_default",
         "bedrock_supports_native_structured_output_by_default_v2",
         "supports_per_turn_control",
+        "bedrock_supports_resumption",
         "supports_thinking_token_count",
         "supports_per_turn_effort",
         "bedrock_supports_prompt_cache_ttl",

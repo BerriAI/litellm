@@ -14,7 +14,7 @@ from pydantic import BaseModel, BeforeValidator, ConfigDict, TypeAdapter, Valida
 from typing_extensions import ReadOnly, TypedDict
 
 import litellm
-from litellm.anthropic_beta_headers_manager import get_unsupported_headers
+from litellm.anthropic_beta_headers_manager import get_unsupported_headers, is_beta_header_forwarded
 from litellm.constants import (
     ANTHROPIC_BILLING_METADATA_PREFIX,
     ANTHROPIC_MIN_THINKING_BUDGET_TOKENS,
@@ -163,6 +163,7 @@ from litellm.utils import (
 
 from ..common_utils import (
     EFFORT_CAPABILITY_KEYS,
+    RESUMPTION_FIELDS,
     STOP_REASON_FIELDS,
     AnthropicError,
     AnthropicModelInfo,
@@ -174,8 +175,10 @@ from ..common_utils import (
     is_malformed_billing_header,
     process_anthropic_headers,
     refusal_params,
+    requests_resumption,
     requests_thinking,
     requires_native_compaction_beta,
+    resumes_a_paused_answer,
     stop_reason_provider_specific_fields,
     strip_advisor_blocks_from_messages,
     tool_search_result_renamed,
@@ -2981,6 +2984,9 @@ class AnthropicConfig(AnthropicModelInfo, BaseConfig):
             self._ensure_beta_header(headers, ANTHROPIC_BETA_HEADER_VALUES.STRUCTURED_OUTPUT_2025_09_25.value)
         if optional_params.get("speed") == "fast":
             self._ensure_beta_header(headers, ANTHROPIC_BETA_HEADER_VALUES.FAST_MODE_2026_02_01.value)
+        resumption: Final = ANTHROPIC_BETA_HEADER_VALUES.RESUMPTION_2026_10_08.value
+        if requests_resumption(optional_params) and is_beta_header_forwarded(resumption, self._resolved_provider):
+            self._ensure_beta_header(headers, resumption)
         for raw_tool in iter_items(_tools):
             if require_get(raw_tool).get("type") == ANTHROPIC_ADVISOR_TOOL_TYPE:
                 self._ensure_beta_header(headers, ANTHROPIC_BETA_HEADER_VALUES.ADVISOR_TOOL_2026_03_01.value)
@@ -3195,6 +3201,7 @@ class AnthropicConfig(AnthropicModelInfo, BaseConfig):
                     drop_params=drop_params,
                     rewrites_tool_use_ids=rewrites_tool_use_ids,
                     keeps_unsigned_thinking=keeps_unsigned_thinking,
+                    resumes_a_paused_answer=resumes_a_paused_answer(optional_params),  # pyright: ignore[reportUnknownArgumentType]  # optional_params is the base config's bare dict
                 ),
                 conversation,
                 messages,
@@ -3361,6 +3368,10 @@ class AnthropicConfig(AnthropicModelInfo, BaseConfig):
             raise admitted
         request: Final = {**request_body, **admitted}
         return dict(without_params_thinking_rejects(request, model)) if drop_params else request
+
+    def fields_read_from_extra_body(self, extra_body: Mapping[str, object]) -> Mapping[str, object]:
+        fields: Final = as_str_mapping(extra_body) or {}
+        return {key: value for key, value in fields.items() if key in RESUMPTION_FIELDS}
 
     def transform_extra_body(
         self,

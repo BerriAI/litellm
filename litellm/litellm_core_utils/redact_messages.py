@@ -721,6 +721,7 @@ def _redacted_provider_specific_fields(fields: Mapping[str, object]) -> Mapping[
                 "compaction_blocks",
                 "compaction_start",
                 "compaction_delta",
+                "incomplete_content",
                 "reasoning_details",
                 "web_search_calls",
                 "web_search_results",
@@ -745,7 +746,21 @@ def _redacted_provider_specific_fields(fields: Mapping[str, object]) -> Mapping[
             if "web_search_calls" in fields
             else {}
         ),
+        **(
+            {"stop_details": stop_details}
+            if (stop_details := _stop_details_without_resumption_token(fields.get("stop_details"))) is not None
+            else {}
+        ),
     }
+
+
+def _stop_details_without_resumption_token(stop_details: object) -> Mapping[str, object] | None:
+    """A paused answer's stop details with its resumption token, the encrypted answer state, redacted."""
+    details: Final = _as_mapping(stop_details)
+    resumption: Final = None if details is None else _as_mapping(details.get("resumption"))
+    if details is None or resumption is None or resumption.get("token") is None:
+        return None
+    return {**details, "resumption": {**resumption, "token": REDACTED_BY_LITELLM}}
 
 
 def _redacted_tool_call_dict(call: object) -> object:
@@ -1199,10 +1214,18 @@ def _call_type_request_fields(call_type: object) -> tuple[str, ...]:
     return ()
 
 
+def _resumption_token_redaction(params: Mapping[str, object]) -> Mapping[str, object]:
+    resumption: Final = _as_mapping(params.get("resumption"))
+    if resumption is None or resumption.get("token") is None:
+        return {}
+    return {"resumption": {**resumption, "token": REDACTED_BY_LITELLM}}
+
+
 def _request_field_redactions(params: Mapping[str, object], call_type: object = None) -> Mapping[str, object]:
     fields: Final = (*_REDACTED_REQUEST_FIELDS, *_call_type_request_fields(call_type))
     return {
         **{field: REDACTED_BY_LITELLM for field in fields if params.get(field) is not None},
+        **_resumption_token_redaction(params),
         **{
             field: _with_redacted_request_fields(nested, call_type)
             for field in _NESTED_REQUEST_FIELDS

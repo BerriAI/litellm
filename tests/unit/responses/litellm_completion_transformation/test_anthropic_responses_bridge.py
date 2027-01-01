@@ -2570,6 +2570,127 @@ async def test_codex_tool_search_follow_up_text_verbosity_follows_provider_param
     assert allowed == {**without_text, "verbosity": "low"}
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "fields",
+    ({"resumption": {"type": "enabled"}}, {"server_timeout_minutes": 15}),
+    ids=("resumption", "server_timeout_minutes"),
+)
+async def test_bridged_responses_refuse_resumption_fields_whose_token_the_reply_cannot_carry(
+    monkeypatch: pytest.MonkeyPatch, fields: Mapping[str, object]
+) -> None:
+    monkeypatch.setattr(litellm, "drop_params", False)
+    anthropic: Final = _RecordingRawAnthropicMessages()
+
+    with pytest.raises(litellm.UnsupportedParamsError, match=next(iter(fields))):
+        await litellm.aresponses(
+            model=_MODEL,
+            input="Write a long story.",
+            api_key="<API_KEY>",
+            num_retries=0,
+            client=AsyncHTTPHandler(transport=httpx.MockTransport(anthropic)),
+            **fields,
+        )
+
+    assert anthropic.body == ""
+
+
+@pytest.mark.asyncio
+async def test_bridged_responses_pass_resumption_fields_on_to_a_route_that_does_not_speak_claude_messages(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(litellm, "drop_params", False)
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    reply: Final = {
+        "id": "chatcmpl-1",
+        "object": "chat.completion",
+        "created": 1,
+        "model": "deepseek-chat",
+        "choices": [{"index": 0, "message": {"role": "assistant", "content": "ok"}, "finish_reason": "stop"}],
+        "usage": {"prompt_tokens": 3, "completion_tokens": 1, "total_tokens": 4},
+    }
+
+    with respx.mock(assert_all_called=True) as router:
+        deepseek: Final = router.post("https://deepseek.test/v1/chat/completions").mock(
+            return_value=httpx.Response(200, json=reply)
+        )
+        response: Final = await litellm.aresponses(
+            model="deepseek/deepseek-chat",
+            input="Reply with ok",
+            api_key="test-key",
+            api_base="https://deepseek.test/v1",
+            num_retries=0,
+            resumption={"type": "enabled"},
+        )
+
+    assert response.status == "completed"
+    assert json.loads(deepseek.calls.last.request.content)["resumption"] == {"type": "enabled"}
+
+
+@pytest.mark.asyncio
+async def test_bridged_responses_drop_resumption_fields_under_drop_params(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(litellm, "drop_params", False)
+    anthropic: Final = _RecordingRawAnthropicMessages()
+
+    await litellm.aresponses(
+        model=_MODEL,
+        input="Write a long story.",
+        api_key="<API_KEY>",
+        drop_params=True,
+        client=AsyncHTTPHandler(transport=httpx.MockTransport(anthropic)),
+        resumption={"type": "enabled"},
+        server_timeout_minutes=15,
+    )
+
+    assert {"resumption", "server_timeout_minutes"}.isdisjoint(json.loads(anthropic.body))
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "fields",
+    ({"resumption": {"type": "enabled"}}, {"server_timeout_minutes": 15}),
+    ids=("resumption", "server_timeout_minutes"),
+)
+async def test_bridged_responses_refuse_resumption_fields_sent_in_extra_body(
+    monkeypatch: pytest.MonkeyPatch, fields: Mapping[str, object]
+) -> None:
+    monkeypatch.setattr(litellm, "drop_params", False)
+    anthropic: Final = _RecordingRawAnthropicMessages()
+
+    with pytest.raises(litellm.UnsupportedParamsError, match=next(iter(fields))):
+        await litellm.aresponses(
+            model=_MODEL,
+            input="Write a long story.",
+            api_key="<API_KEY>",
+            num_retries=0,
+            client=AsyncHTTPHandler(transport=httpx.MockTransport(anthropic)),
+            extra_body=dict(fields),
+        )
+
+    assert anthropic.body == ""
+
+
+@pytest.mark.asyncio
+async def test_bridged_responses_drop_resumption_fields_sent_in_extra_body_under_drop_params(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(litellm, "drop_params", False)
+    anthropic: Final = _RecordingRawAnthropicMessages()
+
+    await litellm.aresponses(
+        model=_MODEL,
+        input="Write a long story.",
+        api_key="<API_KEY>",
+        drop_params=True,
+        client=AsyncHTTPHandler(transport=httpx.MockTransport(anthropic)),
+        extra_body={"resumption": {"type": "enabled"}, "server_timeout_minutes": 15, "metadata": {"user_id": "u-1"}},
+    )
+
+    sent: Final = json.loads(anthropic.body)
+    assert {"resumption", "server_timeout_minutes"}.isdisjoint(sent)
+    assert sent["metadata"] == {"user_id": "u-1"}
+
+
 _FLAT_ALLOWED_WEATHER: Final = {
     "type": "allowed_tools",
     "mode": "required",
@@ -3043,3 +3164,31 @@ async def test_previous_response_id_finishes_a_stored_search_with_the_query_it_w
     assert [(item.id, *_search_calls([item])) for item in output if item.type == "web_search_call"] == [
         ("ws_srvtoolu_deferred", ("web_search_call", "completed", "usd to php"))
     ], "the stored turn holds the query of the search this result-only response finishes"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "client_beta",
+    (
+        {"anthropic_beta": ["resumption-2026-10-08"]},
+        {"extra_headers": {"anthropic-beta": "resumption-2026-10-08"}},
+    ),
+    ids=("body_beta", "header_beta"),
+)
+async def test_bridged_responses_send_resumption_fields_when_the_client_sends_the_beta(
+    monkeypatch: pytest.MonkeyPatch, client_beta: Mapping[str, object]
+) -> None:
+    monkeypatch.setattr(litellm, "drop_params", False)
+    anthropic: Final = _RecordingRawAnthropicMessages()
+
+    await litellm.aresponses(
+        model=_MODEL,
+        input="Write a long story.",
+        api_key="<API_KEY>",
+        num_retries=0,
+        client=AsyncHTTPHandler(transport=httpx.MockTransport(anthropic)),
+        server_timeout_minutes=15,
+        **client_beta,
+    )
+
+    assert json.loads(anthropic.body)["server_timeout_minutes"] == 15

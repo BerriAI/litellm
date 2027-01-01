@@ -12284,6 +12284,162 @@ def test_schema_enforcement_failure_is_not_reported_as_a_clean_stop():
     assert result.choices[0].message.provider_specific_fields["stop_reason"] == "schema_enforcement_failed"
 
 
+def test_server_timeout_is_an_unfinished_answer_that_keeps_its_resumption_token():
+    stop_details: Final = {"type": "server_timeout", "resumption": {"type": "available", "token": "resume-here"}}
+    result: Final = _transform_message_body(_refusal_message_body("server_timeout", stop_details))
+
+    assert result.choices[0].finish_reason == "length"
+    provider_fields: Final = result.choices[0].message.provider_specific_fields
+    assert provider_fields["stop_reason"] == "server_timeout"
+    assert provider_fields["stop_details"] == stop_details
+
+
+def test_a_paused_answer_keeps_its_cut_off_blocks_next_to_the_resumption_token():
+    stop_details: Final = {"type": "max_tokens", "resumption": {"type": "available", "token": "resume-here"}}
+    cut_off: Final = [{"type": "incomplete_text", "text": "Once upon a"}]
+    body: Final = {
+        **_refusal_message_body("max_tokens", stop_details),
+        "content": [],
+        "incomplete_content": cut_off,
+    }
+
+    result: Final = _transform_message_body(body)
+
+    assert result.choices[0].finish_reason == "length"
+    provider_fields: Final = result.choices[0].message.provider_specific_fields
+    assert provider_fields["incomplete_content"] == cut_off
+    assert provider_fields["stop_details"] == stop_details
+
+
+def test_an_answer_with_no_cut_off_blocks_carries_no_incomplete_content():
+    result: Final = _transform_message_body({**_refusal_message_body("end_turn", None), "incomplete_content": []})
+
+    assert "incomplete_content" not in result.choices[0].message.provider_specific_fields
+
+
+@pytest.mark.parametrize(
+    ("resumption", "roles"),
+    (
+        ({"type": "enabled", "token": "resume-here"}, ["user", "assistant"]),
+        ({"type": "enabled"}, ["user", "assistant", "user"]),
+    ),
+    ids=("resuming", "first_request"),
+)
+def test_modify_params_leaves_a_resumed_trailing_tool_call_unanswered(
+    monkeypatch: pytest.MonkeyPatch, resumption: dict[str, str], roles: list[str]
+):
+    monkeypatch.setattr(litellm, "modify_params", True)
+    tool_call: Final = {"id": "toolu_01", "type": "function", "function": {"name": "get_weather", "arguments": "{}"}}
+
+    request: Final = AnthropicConfig().transform_request(
+        model="claude-sonnet-5-5",
+        messages=[
+            {"role": "user", "content": "What is the weather?"},
+            {"role": "assistant", "content": None, "tool_calls": [tool_call]},
+        ],
+        optional_params={"max_tokens": 64, "resumption": resumption},
+        litellm_params={},
+        headers={},
+    )
+
+    assert [message["role"] for message in request["messages"]] == roles
+
+
+def test_server_timeout_without_stop_details_keeps_the_native_stop_reason():
+    result: Final = _transform_message_body(_refusal_message_body("server_timeout", None))
+
+    assert result.choices[0].finish_reason == "length"
+    assert result.choices[0].message.provider_specific_fields["stop_reason"] == "server_timeout"
+
+
+@pytest.mark.parametrize(
+    "fields",
+    ({"resumption": {"type": "enabled"}}, {"server_timeout_minutes": 30}),
+    ids=("resumption", "server_timeout_minutes"),
+)
+def test_resumption_fields_add_the_resumption_beta_header(fields: dict[str, object]):
+    result_headers: Final = AnthropicConfig().update_headers_with_optional_anthropic_beta(
+        headers={"anthropic-beta": "context-1m-2025-08-07"}, optional_params=dict(fields)
+    )
+
+    assert [beta.strip() for beta in result_headers["anthropic-beta"].split(",")] == [
+        "context-1m-2025-08-07",
+        "resumption-2026-10-08",
+    ]
+
+
+def test_null_resumption_fields_add_no_resumption_beta_header():
+    result_headers: Final = AnthropicConfig().update_headers_with_optional_anthropic_beta(
+        headers={}, optional_params={"resumption": None, "server_timeout_minutes": None}
+    )
+
+    assert "resumption-2026-10-08" not in result_headers.get("anthropic-beta", "")
+
+
+@pytest.mark.parametrize(
+    ("model", "api_base", "url", "provider"),
+    (
+        pytest.param(
+            "anthropic/claude-haiku-5-5",
+            "https://api.anthropic.com",
+            "https://api.anthropic.com/v1/messages",
+            "anthropic",
+            id="anthropic",
+        ),
+        pytest.param(
+            "azure_ai/claude-haiku-5-5",
+            "https://example.services.ai.azure.com/anthropic",
+            "https://example.services.ai.azure.com/anthropic/v1/messages",
+            "azure_ai",
+            id="azure_ai",
+        ),
+    ),
+)
+@pytest.mark.parametrize("forwarded", (True, False), ids=("loaded_map_forwards", "loaded_map_stops_forwarding"))
+def test_completion_sends_the_resumption_beta_only_while_the_loaded_beta_map_forwards_it(
+    respx_mock: respx.MockRouter,
+    monkeypatch: pytest.MonkeyPatch,
+    model: str,
+    api_base: str,
+    url: str,
+    provider: str,
+    forwarded: bool,
+) -> None:
+    from litellm import anthropic_beta_headers_manager
+
+    bundled: Final = anthropic_beta_headers_manager.GetAnthropicBetaHeadersConfig.load_local_beta_headers_config()
+    loaded: Final = (
+        bundled if forwarded else {**bundled, provider: {**bundled[provider], "resumption-2026-10-08": None}}
+    )
+    monkeypatch.setattr(anthropic_beta_headers_manager, "_BETA_HEADERS_CONFIG", loaded)
+    route: Final = respx_mock.post(url).mock(
+        return_value=httpx.Response(
+            200,
+            json={
+                "id": "msg_resumable",
+                "type": "message",
+                "role": "assistant",
+                "content": [{"type": "text", "text": "OK"}],
+                "model": "claude-haiku-5-5",
+                "stop_reason": "end_turn",
+                "stop_sequence": None,
+                "usage": {"input_tokens": 3, "output_tokens": 1},
+            },
+        )
+    )
+
+    litellm.completion(
+        model=model,
+        api_base=api_base,
+        api_key="mock_api_key",
+        messages=[{"role": "user", "content": "Reply with OK"}],
+        resumption={"type": "enabled"},
+    )
+
+    sent_betas: Final = route.calls.last.request.headers.get("anthropic-beta", "").split(",")
+    assert ("resumption-2026-10-08" in [beta.strip() for beta in sent_betas]) is forwarded
+
+
 _RAN_SEARCH: Final = {
     "type": "server_tool_use",
     "id": "srvtoolu_ran",

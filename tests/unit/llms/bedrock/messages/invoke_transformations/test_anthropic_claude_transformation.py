@@ -4127,3 +4127,105 @@ async def test_bedrock_chat_fallback_to_anthropic_sends_the_tool_bedrock_cleaned
 
     (body,) = upstream.anthropic_bodies
     assert body["tools"] == [{"name": "get_weather", "input_schema": schema, **sent_extras}]
+
+
+@pytest.mark.parametrize(
+    ("env", "deployment"),
+    (
+        ({}, {"model_id": "arn:aws-us-gov:bedrock:us-gov-west-1:123456789012:application-inference-profile/abc"}),
+        ({}, {"aws_bedrock_runtime_endpoint": "https://bedrock-runtime.us-gov-west-1.amazonaws.com"}),
+        ({}, {"api_base": "https://bedrock-runtime.us-gov-east-1.amazonaws.com"}),
+        ({"AWS_REGION_NAME": "us-gov-west-1"}, {}),
+        ({"AWS_REGION": "us-gov-east-1"}, {}),
+        ({"AWS_REGION_NAME": "us-east-1"}, {}),
+    ),
+    ids=(
+        "govcloud_model_id",
+        "govcloud_runtime_endpoint",
+        "govcloud_api_base",
+        "aws_region_name_env",
+        "aws_region_env",
+        "commercial_region_env",
+    ),
+)
+def test_bedrock_invoke_messages_forward_resumption_only_outside_govcloud(
+    local_model_cost_map: None,
+    local_beta_headers_config: None,
+    monkeypatch: pytest.MonkeyPatch,
+    env: Mapping[str, str],
+    deployment: Mapping[str, object],
+) -> None:
+    """Anthropic's resumption docs list Bedrock as "Not available in AWS GovCloud"
+    (https://platform.claude.com/docs/en/build-with-claude/resumption, read 2026-12-24)."""
+    from litellm.types.router import GenericLiteLLMParams
+
+    for name in ("AWS_REGION", "AWS_REGION_NAME", "AWS_DEFAULT_REGION", "AWS_BEDROCK_RUNTIME_ENDPOINT", "AWS_PROFILE"):
+        monkeypatch.delenv(name, raising=False)
+    for name, value in env.items():
+        monkeypatch.setenv(name, value)
+    served: Final = not any("us-gov" in str(value) for value in (*env.values(), *deployment.values()))
+
+    request: Final = AmazonAnthropicClaudeMessagesConfig().transform_anthropic_messages_request(
+        model="anthropic.claude-sonnet-4-5-20250929-v1:0",
+        messages=[{"role": "user", "content": "keep going"}],
+        anthropic_messages_optional_request_params={"max_tokens": 64, "resumption": {"type": "enabled"}},
+        litellm_params=GenericLiteLLMParams(**deployment),
+        headers={"anthropic-beta": "resumption-2026-10-08"},
+    )
+
+    assert ("resumption-2026-10-08" in (request.get("anthropic_beta") or ())) is served
+    assert ("resumption" in request) is served
+
+
+_REGION_ENV: Final = ("AWS_REGION", "AWS_REGION_NAME", "AWS_DEFAULT_REGION", "AWS_BEDROCK_RUNTIME_ENDPOINT", "AWS_PROFILE")
+
+
+def test_bedrock_invoke_messages_look_up_no_region_secret_for_a_request_that_does_not_ask_for_resumption(
+    local_model_cost_map: None, local_beta_headers_config: None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A region secret read is a blocking secret manager call on the proxy's event loop, so only a request that asks
+    for resumption pays for the GovCloud check."""
+    from litellm.types.router import GenericLiteLLMParams
+    from tests.unit.llms.bedrock.event_loop_probe import host_in_loop_probing_vault
+
+    for name in _REGION_ENV:
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setenv("AWS_REGION_NAME", "us-west-2")
+    vault: Final = host_in_loop_probing_vault(monkeypatch, "AWS_REGION_NAME", "AWS_BEDROCK_RUNTIME_ENDPOINT")
+    config: Final = AmazonAnthropicClaudeMessagesConfig()
+
+    kept_betas: Final = config.model_specific_anthropic_betas("us.anthropic.claude-sonnet-5-5", GenericLiteLLMParams())
+    request: Final = config.transform_anthropic_messages_request(
+        model="us.anthropic.claude-sonnet-5-5",
+        messages=[{"role": "user", "content": "hi"}],
+        anthropic_messages_optional_request_params={"max_tokens": 64},
+        litellm_params=GenericLiteLLMParams(),
+        headers={"anthropic-beta": "context-management-2025-06-27"},
+    )
+
+    assert "resumption-2026-10-08" in kept_betas
+    assert "resumption" not in request
+    assert not vault.read.is_set()
+
+
+@pytest.mark.parametrize(("region", "served"), (("us-east-1", True), ("us-gov-west-1", False)))
+def test_bedrock_invoke_messages_forward_a_client_resumption_beta_alone_only_outside_govcloud(
+    local_model_cost_map: None, local_beta_headers_config: None, monkeypatch: pytest.MonkeyPatch, region: str, served: bool
+) -> None:
+    """Anthropic's resumption docs list Bedrock as "Not available in AWS GovCloud"
+    (https://platform.claude.com/docs/en/build-with-claude/resumption, read 2026-12-24)."""
+    from litellm.types.router import GenericLiteLLMParams
+
+    for name in _REGION_ENV:
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setenv("AWS_REGION_NAME", region)
+
+    request: Final = AmazonAnthropicClaudeMessagesConfig().transform_anthropic_messages_request(
+        model="us.anthropic.claude-sonnet-5-5",
+        messages=[{"role": "user", "content": "keep going"}],
+        anthropic_messages_optional_request_params={"max_tokens": 64},
+        litellm_params=GenericLiteLLMParams(),
+        headers={"anthropic-beta": "resumption-2026-10-08"},
+    )
+
+    assert ("resumption-2026-10-08" in (request.get("anthropic_beta") or ())) is served

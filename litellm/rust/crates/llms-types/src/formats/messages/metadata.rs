@@ -260,6 +260,8 @@ pub enum StopReason {
     Compaction,
     #[strum(serialize = "pause_turn")]
     PauseTurn,
+    #[strum(serialize = "server_timeout")]
+    ServerTimeout,
     #[strum(serialize = "model_context_window_exceeded")]
     ModelContextWindowExceeded,
     #[strum(default, transparent)]

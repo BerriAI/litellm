@@ -1299,6 +1299,85 @@ def test_bedrock_chat_invoke_adds_thinking_display_updates_beta(
     assert ANTHROPIC_THINKING_DISPLAY_UPDATES_BETA_HEADER in result.get("anthropic_beta", [])
 
 
+@pytest.mark.parametrize(
+    "fields",
+    (
+        {"resumption": {"type": "enabled"}},
+        {"server_timeout_minutes": 30},
+        {"resumption": {"type": "enabled"}, "server_timeout_minutes": 30},
+    ),
+    ids=("resumption", "server_timeout_minutes", "both"),
+)
+@pytest.mark.parametrize(
+    ("model", "served"),
+    (("us.anthropic.claude-haiku-5-5", True), ("us.anthropic.claude-sonnet-5-6", False)),
+    ids=("flagged_model", "unflagged_model"),
+)
+def test_bedrock_chat_invoke_sends_the_resumption_beta_only_where_the_model_serves_it(
+    local_model_cost_map, local_beta_headers_config, fields: dict[str, object], model: str, served: bool
+) -> None:
+    result: Final = AmazonAnthropicClaudeConfig().transform_request(
+        model=model,
+        messages=[{"role": "user", "content": "Reply with OK"}],
+        optional_params={"max_tokens": 64, **fields},
+        litellm_params={},
+        headers={},
+    )
+
+    assert {key: result.get(key) for key in fields} == fields
+    assert ("resumption-2026-10-08" in result.get("anthropic_beta", [])) is served
+
+
+def test_bedrock_chat_invoke_sends_the_resumption_beta_for_fields_passed_in_extra_body(
+    local_model_cost_map, local_beta_headers_config
+) -> None:
+    config: Final = AmazonAnthropicClaudeConfig()
+    request: Final = config.transform_request(
+        model="us.anthropic.claude-haiku-5-5",
+        messages=[{"role": "user", "content": "Reply with OK"}],
+        optional_params={"max_tokens": 64},
+        litellm_params={},
+        headers={},
+    )
+
+    sent: Final = {
+        **request,
+        **config.transform_extra_body(
+            extra_body={"resumption": {"type": "enabled"}},
+            request=request,
+            model="us.anthropic.claude-haiku-5-5",
+            litellm_params={},
+        ),
+    }
+
+    assert sent["resumption"] == {"type": "enabled"}
+    assert "resumption-2026-10-08" in sent["anthropic_beta"]
+
+
+@pytest.mark.parametrize(
+    ("model", "litellm_params", "kept"),
+    (
+        ("us.anthropic.claude-sonnet-5-6", {"drop_params": True}, False),
+        ("us.anthropic.claude-sonnet-5-6", {}, True),
+        ("us-gov.anthropic.claude-sonnet-4-5-20250929-v1:0", {"drop_params": True}, False),
+        ("us.anthropic.claude-haiku-5-5", {"drop_params": True}, True),
+    ),
+    ids=("unserved_drop_params", "unserved_sent_as_is", "govcloud_drop_params", "served"),
+)
+def test_bedrock_chat_invoke_drops_unserved_resumption_fields_only_under_drop_params(
+    local_model_cost_map, local_beta_headers_config, model: str, litellm_params: dict[str, object], kept: bool
+) -> None:
+    result: Final = AmazonAnthropicClaudeConfig().transform_request(
+        model=model,
+        messages=[{"role": "user", "content": "Reply with OK"}],
+        optional_params={"max_tokens": 64, "resumption": {"type": "enabled"}},
+        litellm_params=litellm_params,
+        headers={},
+    )
+
+    assert ("resumption" in result) is kept
+
+
 def test_bedrock_chat_invoke_preserves_display_when_translating_legacy_thinking(
     local_model_cost_map, local_beta_headers_config
 ) -> None:
@@ -2563,6 +2642,287 @@ def test_bedrock_invoke_claude_extra_body_answers_400_for_guarded_keys_without_d
 
     with pytest.raises(litellm.BadRequestError, match="extra_body can't set messages, model, system, tools"):
         _bedrock_invoke_claude_with_extra_body(_GUARDED_EXTRA_BODY, drop_params=False)
+
+
+_GOVCLOUD_PROFILE_ARN: Final = "arn:aws-us-gov:bedrock:us-gov-west-1:123456789012:application-inference-profile/abc"
+
+
+def _invoke_message(request: httpx.Request) -> httpx.Response:
+    return httpx.Response(
+        200,
+        json={
+            "id": "msg_1",
+            "type": "message",
+            "role": "assistant",
+            "model": "claude",
+            "content": [{"type": "text", "text": "OK"}],
+            "stop_reason": "end_turn",
+            "usage": {"input_tokens": 1, "output_tokens": 1},
+        },
+    )
+
+
+def _sent_invoke_body(monkeypatch: pytest.MonkeyPatch, env: Mapping[str, str], **kwargs: object) -> dict[str, object]:
+    for name in ("AWS_REGION", "AWS_REGION_NAME", "AWS_DEFAULT_REGION", "AWS_BEDROCK_RUNTIME_ENDPOINT", "AWS_PROFILE"):
+        monkeypatch.delenv(name, raising=False)
+    for name, value in env.items():
+        monkeypatch.setenv(name, value)
+    respond: Final = MagicMock(wraps=_invoke_message)
+    litellm.completion(
+        model="bedrock/invoke/anthropic.claude-sonnet-4-5-20250929-v1:0",
+        messages=[{"role": "user", "content": "Reply with OK"}],
+        max_tokens=16,
+        aws_access_key_id="AKIAEXAMPLE",
+        aws_secret_access_key="fake-secret",
+        client=HTTPHandler(client=httpx.Client(transport=httpx.MockTransport(respond))),
+        **kwargs,
+    )
+    return json.loads(respond.call_args.args[0].content)
+
+
+@pytest.mark.parametrize(
+    ("env", "deployment"),
+    (
+        ({}, {"model_id": _GOVCLOUD_PROFILE_ARN}),
+        ({}, {"aws_bedrock_runtime_endpoint": "https://bedrock-runtime.us-gov-west-1.amazonaws.com"}),
+        ({"AWS_REGION_NAME": "us-gov-west-1"}, {}),
+        ({"AWS_REGION": "us-gov-east-1"}, {}),
+    ),
+    ids=("govcloud_model_id", "govcloud_runtime_endpoint", "aws_region_name_env", "aws_region_env"),
+)
+@pytest.mark.parametrize(
+    "resumption_fields",
+    ({"resumption": {"type": "enabled"}}, {"extra_body": {"resumption": {"type": "enabled"}}}),
+    ids=("top_level", "extra_body"),
+)
+def test_bedrock_chat_invoke_on_govcloud_sends_no_resumption_beta_and_drops_the_fields_only_under_drop_params(
+    local_model_cost_map,
+    local_beta_headers_config,
+    monkeypatch: pytest.MonkeyPatch,
+    env: Mapping[str, str],
+    deployment: Mapping[str, object],
+    resumption_fields: Mapping[str, object],
+) -> None:
+    """Anthropic's resumption docs list Bedrock as "Not available in AWS GovCloud"
+    (https://platform.claude.com/docs/en/build-with-claude/resumption, read 2026-12-24)."""
+    kept: Final = _sent_invoke_body(monkeypatch, env, **deployment, **resumption_fields)
+    dropped: Final = _sent_invoke_body(monkeypatch, env, **deployment, **resumption_fields, drop_params=True)
+
+    assert "resumption-2026-10-08" not in (kept.get("anthropic_beta") or []) + (dropped.get("anthropic_beta") or [])
+    assert kept["resumption"] == {"type": "enabled"}
+    assert "resumption" not in dropped
+
+
+def test_bedrock_chat_invoke_outside_govcloud_sends_the_resumption_beta(
+    local_model_cost_map, local_beta_headers_config, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    sent: Final = _sent_invoke_body(
+        monkeypatch, {"AWS_REGION_NAME": "us-east-1"}, resumption={"type": "enabled"}, drop_params=True
+    )
+
+    assert "resumption-2026-10-08" in sent["anthropic_beta"]
+    assert sent["resumption"] == {"type": "enabled"}
+
+
+_PAUSED_TOOL_CALL_TURNS: Final = (
+    {"role": "user", "content": "What is the weather in Paris?"},
+    {
+        "role": "assistant",
+        "content": None,
+        "tool_calls": [
+            {"id": "toolu_01", "type": "function", "function": {"name": "get_weather", "arguments": '{"city": "Paris"}'}}
+        ],
+    },
+)
+_WEATHER_TOOL: Final = {
+    "type": "function",
+    "function": {"name": "get_weather", "parameters": {"type": "object", "properties": {"city": {"type": "string"}}}},
+}
+
+
+def _claude_text_answer(request: httpx.Request) -> httpx.Response:
+    return httpx.Response(
+        200,
+        json={
+            "id": "msg_1",
+            "type": "message",
+            "role": "assistant",
+            "model": "us.anthropic.claude-sonnet-5",
+            "content": [{"type": "text", "text": "ok"}],
+            "stop_reason": "end_turn",
+            "usage": {"input_tokens": 1, "output_tokens": 1},
+        },
+    )
+
+
+@pytest.mark.parametrize(
+    ("resumption_fields", "keeps_the_tool_call_unanswered"),
+    (
+        ({}, False),
+        ({"resumption": {"type": "enabled", "token": "paused-answer"}}, True),
+        ({"extra_body": {"resumption": {"type": "enabled", "token": "paused-answer"}}}, True),
+    ),
+    ids=("no_token", "top_level_token", "extra_body_token"),
+)
+def test_bedrock_chat_invoke_resume_under_modify_params_keeps_the_paused_tool_call_unanswered(
+    resumption_fields: dict[str, object], keeps_the_tool_call_unanswered: bool, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(litellm, "modify_params", True)
+    respond: Final = MagicMock(wraps=_claude_text_answer)
+    client: Final = HTTPHandler(client=httpx.Client(transport=httpx.MockTransport(respond)))
+    try:
+        litellm.completion(
+            model="bedrock/invoke/us.anthropic.claude-sonnet-5",
+            messages=list(_PAUSED_TOOL_CALL_TURNS),
+            tools=[_WEATHER_TOOL],
+            max_tokens=16,
+            aws_access_key_id="test-access-key-id",
+            aws_secret_access_key="test-secret",
+            aws_region_name="us-east-1",
+            client=client,
+            **resumption_fields,
+        )
+    finally:
+        client.close()
+
+    last_turn: Final = json.loads(respond.call_args.args[0].content)["messages"][-1]
+    assert (last_turn["role"], last_turn["content"][-1]["type"]) == (
+        ("assistant", "tool_use") if keeps_the_tool_call_unanswered else ("user", "tool_result")
+    )
+
+
+@pytest.mark.parametrize(
+    "placement",
+    (
+        {"anthropic_beta": ["context-1m-2025-08-07"], "resumption": {"type": "enabled"}},
+        {"extra_body": {"anthropic_beta": ["context-1m-2025-08-07"], "resumption": {"type": "enabled"}}},
+        {"extra_body": {"anthropic_beta": ["context-1m-2025-08-07"]}, "resumption": {"type": "enabled"}},
+        {"anthropic_beta": ["context-1m-2025-08-07"], "extra_body": {"resumption": {"type": "enabled"}}},
+    ),
+    ids=("both_top_level", "both_in_extra_body", "betas_in_extra_body", "resumption_in_extra_body"),
+)
+def test_bedrock_chat_invoke_keeps_the_client_betas_beside_the_resumption_beta(
+    local_model_cost_map, local_beta_headers_config, placement: dict[str, object]
+) -> None:
+    respond: Final = MagicMock(wraps=_claude_text_answer)
+    client: Final = HTTPHandler(client=httpx.Client(transport=httpx.MockTransport(respond)))
+    try:
+        litellm.completion(
+            model="bedrock/invoke/us.anthropic.claude-sonnet-5-5",
+            messages=[{"role": "user", "content": "hi"}],
+            max_tokens=16,
+            aws_access_key_id="test-access-key-id",
+            aws_secret_access_key="test-secret",
+            aws_region_name="us-east-1",
+            client=client,
+            **placement,
+        )
+    finally:
+        client.close()
+
+    sent: Final = json.loads(respond.call_args.args[0].content)
+    assert set(sent["anthropic_beta"]) == {"context-1m-2025-08-07", "resumption-2026-10-08"}
+    assert sent["resumption"] == {"type": "enabled"}
+
+
+@pytest.mark.parametrize(
+    ("request_fields", "sent_betas"),
+    (
+        (
+            {"extra_body": {"anthropic_beta": ("context-1m-2025-08-07",)}, "resumption": {"type": "enabled"}},
+            ["context-1m-2025-08-07", "resumption-2026-10-08"],
+        ),
+        (
+            {"anthropic_beta": "", "extra_headers": {"anthropic-beta": "context-1m-2025-08-07"}},
+            ["context-1m-2025-08-07"],
+        ),
+        (
+            {"anthropic_beta": ["", "context-1m-2025-08-07"], "resumption": {"type": "enabled"}},
+            ["context-1m-2025-08-07", "resumption-2026-10-08"],
+        ),
+        ({"extra_body": {"anthropic_beta": 5}, "resumption": {"type": "enabled"}}, 5),
+        (
+            {"anthropic_beta": ["context-1m-2025-08-07", 5], "resumption": {"type": "enabled"}},
+            ["context-1m-2025-08-07", 5],
+        ),
+        (
+            {"anthropic_beta": ["context-1m-2025-08-07", 5], "extra_body": {"resumption": {"type": "enabled"}}},
+            ["context-1m-2025-08-07", 5],
+        ),
+        (
+            {
+                "anthropic_beta": "context-1m-2025-08-07",
+                "extra_headers": {"anthropic-beta": "resumption-2026-10-08"},
+                "resumption": {"type": "enabled"},
+            },
+            ["resumption-2026-10-08"],
+        ),
+        (
+            {
+                "anthropic_beta": ["dangerous-tool-use-2026-09-03", "context-1m-2025-08-07"],
+                "resumption": {"type": "enabled"},
+            },
+            ["context-1m-2025-08-07", "resumption-2026-10-08"],
+        ),
+    ),
+    ids=(
+        "tuple_in_extra_body",
+        "blank_string_beside_a_header_beta",
+        "blank_entry_in_a_list",
+        "malformed_value_left_for_bedrock",
+        "malformed_list_left_for_bedrock",
+        "malformed_list_left_for_bedrock_beside_extra_body_resumption",
+        "malformed_value_replaced_by_header_betas",
+        "dangerous_tool_use_without_safeguards",
+    ),
+)
+def test_bedrock_chat_invoke_reads_client_beta_lists_the_way_bedrock_would(
+    local_model_cost_map, local_beta_headers_config, request_fields: dict[str, object], sent_betas: object
+) -> None:
+    respond: Final = MagicMock(wraps=_claude_text_answer)
+    client: Final = HTTPHandler(client=httpx.Client(transport=httpx.MockTransport(respond)))
+    try:
+        litellm.completion(
+            model="bedrock/invoke/us.anthropic.claude-sonnet-5-5",
+            messages=[{"role": "user", "content": "hi"}],
+            max_tokens=16,
+            aws_access_key_id="test-access-key-id",
+            aws_secret_access_key="test-secret",
+            aws_region_name="us-east-1",
+            client=client,
+            **request_fields,
+        )
+    finally:
+        client.close()
+
+    assert json.loads(respond.call_args.args[0].content)["anthropic_beta"] == sent_betas
+
+
+def test_bedrock_chat_invoke_replaces_a_malformed_client_beta_when_litellm_adds_betas_of_its_own(
+    local_model_cost_map, local_beta_headers_config
+) -> None:
+    respond: Final = MagicMock(wraps=_claude_text_answer)
+    client: Final = HTTPHandler(client=httpx.Client(transport=httpx.MockTransport(respond)))
+    try:
+        litellm.completion(
+            model="bedrock/invoke/us.anthropic.claude-sonnet-5-5",
+            messages=[{"role": "user", "content": "hi"}],
+            max_tokens=2048,
+            aws_access_key_id="test-access-key-id",
+            aws_secret_access_key="test-secret",
+            aws_region_name="us-east-1",
+            client=client,
+            anthropic_beta="context-1m-2025-08-07",
+            resumption={"type": "enabled"},
+            thinking={"type": "enabled", "budget_tokens": 1024, "display": "updates"},
+        )
+    finally:
+        client.close()
+
+    assert json.loads(respond.call_args.args[0].content)["anthropic_beta"] == [
+        "resumption-2026-10-08",
+        "thinking-display-updates-2026-08-18",
+    ]
 
 
 _HOUR_CACHE: Final = MappingProxyType({"type": "ephemeral", "ttl": "1h"})

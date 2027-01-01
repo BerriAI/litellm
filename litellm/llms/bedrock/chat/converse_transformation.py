@@ -117,6 +117,7 @@ from litellm.llms.bedrock.common_utils import (
     bedrock_supports_tool_search,
     deployment_model_info,
     resolve_bedrock_service_tier,
+    without_bedrock_route_prefix,
 )
 from litellm.llms.bedrock.request_metadata import (
     bedrock_request_metadata_headers,
@@ -349,6 +350,37 @@ def _effort_outranks_output_config(request_params: object, *, drop_params: bool)
         return True
     thinking: Final = params.get("thinking")
     return thinking is not None and _effort_block_thinking_effort(thinking, drop_params=drop_params) is not None
+
+
+_RESUMPTION_FIELDS_NOT_SENT_ON_CONVERSE: Final = frozenset({"resumption", "server_timeout_minutes"})
+
+
+def _resumption_fields_on_converse_message(fields: Sequence[str], model: str) -> str:
+    return (
+        f"LiteLLM supports {', '.join(fields)} on Bedrock through InvokeModel, which adds their beta and returns the "
+        f"resumption token, not through Converse. For a Claude model, send resumption requests to "
+        f"bedrock/invoke/{without_bedrock_route_prefix(model)}."
+    )
+
+
+def _without_resumption_fields_on_converse(
+    params: Mapping[str, object], model: str, drop_params: bool
+) -> Mapping[str, object]:
+    requested: Final = sorted(
+        field for field in _RESUMPTION_FIELDS_NOT_SENT_ON_CONVERSE if params.get(field) is not None
+    )
+    if requested and not drop_params:
+        raise litellm.utils.UnsupportedParamsError(
+            message=f"{_resumption_fields_on_converse_message(requested, model)} {DROP_UNSUPPORTED_PARAMS_HINT}",
+            status_code=400,
+            model=model,
+            llm_provider="bedrock",
+        )
+    if requested:
+        verbose_logger.warning(
+            "%s Dropping them because drop_params is set.", _resumption_fields_on_converse_message(requested, model)
+        )
+    return {key: value for key, value in params.items() if key not in _RESUMPTION_FIELDS_NOT_SENT_ON_CONVERSE}
 
 
 def _with_extra_body_fields(params: Mapping[str, object], drop_params: bool) -> Mapping[str, object]:
@@ -3228,7 +3260,7 @@ class AmazonConverseConfig(BaseConfig):
         base_model: Final = litellm_params.get("base_model")
         capability_model: Final = bedrock_capability_model(model, base_model)
         model_info: Final = routed_model_info(litellm_params.get("model_info"))
-        request_params: Final = self._request_params(optional_params, litellm_params)
+        request_params: Final = self._request_params(model, optional_params, litellm_params, headers)
         json_optional_params: Final = _JSON_OBJECT.validate_python(request_params)
         requested_messages: Final = (
             _without_numeric_thinking_blocks(messages)
@@ -3343,11 +3375,22 @@ class AmazonConverseConfig(BaseConfig):
 
     @staticmethod
     def _request_params(
+        model: str,
         optional_params: dict[str, object],  # mutable-ok: the internal marker is popped off the caller's params
         litellm_params: Mapping[str, object],
+        headers: Mapping[str, object] | None,
     ) -> dict[str, object]:  # mutable-ok: the tool block and thinking checks edit the params they are given
+        from litellm.types.llms.anthropic import ANTHROPIC_BETA_HEADER_VALUES
+
+        drop_params: Final = drops_unsupported_params(litellm_params.get("drop_params"))
+        with_extra_body: Final = _with_extra_body_fields(optional_params, drop_params)
+        client_sends_resumption_beta: Final = ANTHROPIC_BETA_HEADER_VALUES.RESUMPTION_2026_10_08.value in (
+            active_beta_values(headers or {}, with_extra_body.get("anthropic_beta"))
+        )
         request_params: Final = dict(
-            _with_extra_body_fields(optional_params, drops_unsupported_params(litellm_params.get("drop_params")))
+            with_extra_body
+            if client_sends_resumption_beta
+            else _without_resumption_fields_on_converse(with_extra_body, model, drop_params)
         )
         optional_params.pop(_OUTPUT_CONFIG_NORMALIZED, None)
         optional_params.pop(_OUTPUT_CONFIG_EFFORT_OUTRANKED, None)
@@ -3402,7 +3445,7 @@ class AmazonConverseConfig(BaseConfig):
         base_model: Final = litellm_params.get("base_model")
         capability_model: Final = bedrock_capability_model(model, base_model)
         model_info: Final = routed_model_info(litellm_params.get("model_info"))
-        request_params: Final = self._request_params(optional_params, litellm_params)
+        request_params: Final = self._request_params(model, optional_params, litellm_params, headers)
         json_optional_params: Final = _JSON_OBJECT.validate_python(request_params)
         requested_messages: Final = (
             _without_numeric_thinking_blocks(messages)

@@ -44,6 +44,7 @@ from litellm.llms.bedrock.common_utils import (
     bedrock_capability_model,
     bedrock_supports_per_turn_control,
     bedrock_supports_per_turn_effort,
+    bedrock_supports_resumption,
     bedrock_supports_thinking_token_count,
     bedrock_supports_tool_search,
     ensure_bedrock_anthropic_messages_tool_names,
@@ -53,6 +54,7 @@ from litellm.llms.bedrock.common_utils import (
     normalize_tool_input_schema_types_for_bedrock_invoke,
     strip_unsupported_bedrock_invoke_output_config_keys,
     supports_bedrock_prompt_cache_ttl,
+    targets_govcloud,
     task_budget_betas,
     tools_without_eager_input_streaming,
     with_bedrock_cache_controls,
@@ -76,6 +78,7 @@ else:
 
 _MODEL_INFO: Final[TypeAdapter[Mapping[str, object] | None]] = TypeAdapter(Mapping[str, object] | None)
 _MESSAGE_LIST: Final[TypeAdapter[tuple[object, ...]]] = TypeAdapter(tuple[object, ...])
+_REQUEST_REGION_PARAMS: Final = ("api_base", "aws_bedrock_runtime_endpoint", "aws_region_name", "model_id")
 _SCOPE: Final = frozenset({"scope"})
 _SCOPE_AND_TTL: Final = frozenset({"scope", "ttl"})
 
@@ -140,27 +143,43 @@ class AmazonAnthropicClaudeMessagesConfig(
     def supports_diagnostics(self) -> bool:
         return False
 
+    def supports_resumption(self, model: str, litellm_params: GenericLiteLLMParams) -> bool:
+        return AnthropicMessagesConfig.supports_resumption(self, model, litellm_params) or self._serves_resumption(
+            model, litellm_params
+        )
+
+    def _flags_resumption(self, model: str, litellm_params: GenericLiteLLMParams) -> bool:
+        return self.beta_headers_provider == "bedrock" and bedrock_supports_resumption(
+            bedrock_capability_model(model, getattr(litellm_params, "base_model", None)),
+            _MODEL_INFO.validate_python(getattr(litellm_params, "model_info", None)),
+        )
+
+    def _serves_resumption(self, model: str, litellm_params: GenericLiteLLMParams) -> bool:
+        return self._flags_resumption(model, litellm_params) and not self._targets_govcloud(model, litellm_params)
+
+    def _targets_govcloud(self, model: str, litellm_params: GenericLiteLLMParams) -> bool:
+        params: Final = {key: getattr(litellm_params, key, None) for key in _REQUEST_REGION_PARAMS}
+        return targets_govcloud(model, params["model_id"], self.bedrock_runtime_region(model, params))
+
     def model_specific_anthropic_betas(self, model: str, litellm_params: GenericLiteLLMParams) -> frozenset[str]:
         model_info: Final = _MODEL_INFO.validate_python(getattr(litellm_params, "model_info", None))
         supports_fallback_betas: Final = supports_server_side_fallback(
             bedrock_capability_model(model, getattr(litellm_params, "base_model", None)), "bedrock", model_info
         )
-        return frozenset(
-            beta.value
-            for beta, supported in (
-                (
-                    ANTHROPIC_BETA_HEADER_VALUES.PER_TURN_CONTROL_2026_07_01,
-                    bedrock_supports_per_turn_control(model, model_info),
-                ),
-                (
-                    ANTHROPIC_BETA_HEADER_VALUES.THINKING_TOKEN_COUNT_2026_05_13,
-                    bedrock_supports_thinking_token_count(model, model_info),
-                ),
-                (ANTHROPIC_BETA_HEADER_VALUES.FALLBACK_CREDIT_2026_06_01, supports_fallback_betas),
-                (ANTHROPIC_BETA_HEADER_VALUES.FALLBACK_CREDIT_2026_07_01, supports_fallback_betas),
-            )
-            if supported
+        served: Final = (
+            (
+                ANTHROPIC_BETA_HEADER_VALUES.PER_TURN_CONTROL_2026_07_01,
+                bedrock_supports_per_turn_control(model, model_info),
+            ),
+            (
+                ANTHROPIC_BETA_HEADER_VALUES.THINKING_TOKEN_COUNT_2026_05_13,
+                bedrock_supports_thinking_token_count(model, model_info),
+            ),
+            (ANTHROPIC_BETA_HEADER_VALUES.FALLBACK_CREDIT_2026_06_01, supports_fallback_betas),
+            (ANTHROPIC_BETA_HEADER_VALUES.FALLBACK_CREDIT_2026_07_01, supports_fallback_betas),
+            (ANTHROPIC_BETA_HEADER_VALUES.RESUMPTION_2026_10_08, self._flags_resumption(model, litellm_params)),
         )
+        return frozenset(beta.value for beta, supported in served if supported)
 
     def request_specific_anthropic_betas(self, optional_params: Mapping[str, object]) -> frozenset[str]:
         return task_budget_betas(optional_params.get("output_config"))
@@ -625,6 +644,13 @@ class AmazonAnthropicClaudeMessagesConfig(
             self.model_specific_anthropic_betas(model, litellm_params)
             | self.request_specific_anthropic_betas(anthropic_messages_request)  # pyright: ignore[reportUnknownArgumentType]  # built from the base signature's bare dict
         ) & user_beta_set
+        resumption: Final = ANTHROPIC_BETA_HEADER_VALUES.RESUMPTION_2026_10_08.value
+        resumption_requested: Final = resumption in beta_set
+        resumption_served: Final = resumption_requested and self.supports_resumption(model, litellm_params)
+        served_resumption: Final = frozenset({resumption}) if resumption_served else frozenset[str]()
+        unserved_resumption: Final = (
+            frozenset({resumption}) if resumption_requested and not resumption_served else frozenset[str]()
+        )
         beta_provider: Final = self.beta_headers_provider
         filtered_betas: Final = sorted(
             {
@@ -633,13 +659,18 @@ class AmazonAnthropicClaudeMessagesConfig(
                     provider=beta_provider,
                 ),
                 *model_supported_betas,
+                *served_resumption,
             }
+            - unserved_resumption
         )
 
         dropped_user_betas: Final = sorted(
-            b
-            for b in user_beta_set - model_supported_betas
-            if not filter_and_transform_beta_headers([b], provider=beta_provider)
+            {
+                b
+                for b in user_beta_set - model_supported_betas - served_resumption
+                if not filter_and_transform_beta_headers([b], provider=beta_provider)
+            }
+            | (user_beta_set & unserved_resumption)
         )
         if dropped_user_betas:
             verbose_logger.warning(

@@ -78,6 +78,20 @@ class VertexAIError(Exception):
         super().__init__(self.message)  # Call the base class constructor with the parameters it needs
 
 
+_FIELDS_VERTEX_CACHES_AFTER_THE_PREFIX: Final = ("messages", "resumption")
+
+
+def _with_messages_last(
+    data: Mapping[str, object],
+) -> dict[str, object]:  # mutable-ok: the base transform returns a dict
+    """Google-managed Vertex misses the prompt cache unless ``messages`` follows the other fields and ``resumption``
+    follows ``messages``."""
+    return {
+        **{key: value for key, value in data.items() if key not in _FIELDS_VERTEX_CACHES_AFTER_THE_PREFIX},
+        **{key: data[key] for key in _FIELDS_VERTEX_CACHES_AFTER_THE_PREFIX if key in data},
+    }
+
+
 class VertexAIAnthropicConfig(AnthropicConfig):
     """
     Reference:https://docs.anthropic.com/claude/reference/messages_post
@@ -254,7 +268,7 @@ class VertexAIAnthropicConfig(AnthropicConfig):
         if header_betas:
             headers["anthropic-beta"] = ",".join(sorted(header_betas))
 
-        return data
+        return _with_messages_last(data)  # pyright: ignore[reportUnknownArgumentType]  # data is the base transform's bare dict
 
     def uses_native_structured_output(self, model: str) -> bool:
         from litellm.llms.anthropic.common_utils import AnthropicModelInfo

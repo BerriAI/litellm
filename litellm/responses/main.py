@@ -792,6 +792,7 @@ def previous_response_client_ids(previous_response_id: str | None, kwargs: Mappi
 
 
 _RESPONSES_REQUEST_FIELDS: Final = frozenset(get_type_hints(ResponsesAPIOptionalRequestParams))
+_RESUMPTION_FIELDS_THE_BRIDGED_REPLY_LOSES: Final = frozenset({"resumption", "server_timeout_minutes"})
 _CHAT_SETTINGS_A_TEMPLATE_PASSES_TO_THE_BRIDGED_CALL: Final = frozenset(OPENAI_CHAT_COMPLETION_PARAMS).difference(
     OPENAI_CHAT_COMPLETION_TRANSPORT_PARAMS, _RESPONSES_REQUEST_FIELDS
 )
@@ -828,19 +829,31 @@ def _bridge_kwargs(
     kwargs: Mapping[str, object],
     responses_api_provider_config: BaseResponsesAPIConfig | None,
     allowed_openai_params: Sequence[str] | None,
+    lost_fields: frozenset[str] = frozenset(),
 ) -> Mapping[str, object] | _UntranslatableResponsesFields:
     forwarded_keys: Final = _chat_completion_request_fields(allowed_openai_params)
     if responses_api_provider_config is not None:
         return MappingProxyType({key: value for key, value in kwargs.items() if key in forwarded_keys})
     background_fields: Final = _BACKGROUND_FIELDS_THE_BRIDGE_DROPS.difference(forwarded_keys)
-    candidate_keys: Final = _RESPONSES_REQUEST_FIELDS.difference(
+    candidate_keys: Final = _RESPONSES_REQUEST_FIELDS.union(lost_fields).difference(
         forwarded_keys, _explicitly_dropped_fields(kwargs), background_fields
     )
     untranslatable: Final = tuple(sorted(key for key in candidate_keys if kwargs.get(key) is not None))
-    if untranslatable and not drops_unsupported_params(kwargs.get("drop_params")):
-        return _UntranslatableResponsesFields(untranslatable)
+    extra_body: Final = as_str_mapping(kwargs.get("extra_body")) or {}
+    lost_in_extra_body: Final = frozenset(
+        key for key in candidate_keys.intersection(lost_fields) if extra_body.get(key) is not None
+    )
+    if (untranslatable or lost_in_extra_body) and not drops_unsupported_params(kwargs.get("drop_params")):
+        return _UntranslatableResponsesFields(tuple(sorted(lost_in_extra_body.union(untranslatable))))
     dropped_keys: Final = _RESPONSES_ONLY_REQUEST_FIELDS_NEVER_BRIDGED.union(untranslatable, background_fields)
-    return MappingProxyType({key: value for key, value in kwargs.items() if key not in dropped_keys})
+    kept_extra_body: Final = (
+        {"extra_body": {key: value for key, value in extra_body.items() if key not in lost_in_extra_body}}
+        if lost_in_extra_body
+        else {}
+    )
+    return MappingProxyType(
+        {**{key: value for key, value in kwargs.items() if key not in dropped_keys}, **kept_extra_body}
+    )
 
 
 def _without_top_logprobs_the_bridged_reply_loses(
@@ -875,6 +888,29 @@ def _raise_untranslatable_responses_fields(
     )
 
 
+def _bridges_to_claude_messages(model: str, custom_llm_provider: str | None) -> bool:
+    """A bridged call whose chat route speaks Anthropic Messages acts on ``resumption`` but cannot
+    return its token in a Responses reply. Other routes keep passing unknown fields on as before."""
+    from litellm.llms.anthropic.chat.transformation import AnthropicConfig
+
+    provider: Final = next((member for member in litellm.LlmProviders if member.value == custom_llm_provider), None)
+    if provider is None:
+        return False
+    return isinstance(ProviderConfigManager.get_provider_chat_config(model=model, provider=provider), AnthropicConfig)
+
+
+def _client_sends_resumption_beta(kwargs: Mapping[str, object], extra_headers: Mapping[str, object] | None) -> bool:
+    from litellm.anthropic_beta_gated_fields import active_beta_values
+    from litellm.types.llms.anthropic import ANTHROPIC_BETA_HEADER_VALUES
+
+    extra_body: Final = as_str_mapping(kwargs.get("extra_body")) or {}
+    headers: Final = {**(as_str_mapping(kwargs.get("headers")) or {}), **(extra_headers or {})}
+    sent_betas: Final = active_beta_values(headers, kwargs.get("anthropic_beta")) | active_beta_values(
+        {}, extra_body.get("anthropic_beta")
+    )
+    return ANTHROPIC_BETA_HEADER_VALUES.RESUMPTION_2026_10_08.value in sent_betas
+
+
 def _chat_completions_bridge_kwargs(
     kwargs: Mapping[str, object],
     responses_api_provider_config: BaseResponsesAPIConfig | None,
@@ -882,8 +918,17 @@ def _chat_completions_bridge_kwargs(
     model: str,
     custom_llm_provider: str | None,
     prompt_kwargs: Mapping[str, object],
+    extra_headers: Mapping[str, object] | None = None,
 ) -> Mapping[str, object]:
-    translatable_kwargs: Final = _bridge_kwargs(kwargs, responses_api_provider_config, allowed_openai_params)
+    translatable_kwargs: Final = _bridge_kwargs(
+        kwargs,
+        responses_api_provider_config,
+        allowed_openai_params,
+        _RESUMPTION_FIELDS_THE_BRIDGED_REPLY_LOSES
+        if _bridges_to_claude_messages(model, custom_llm_provider)
+        and not _client_sends_resumption_beta(kwargs, extra_headers)
+        else frozenset(),
+    )
     bridge_kwargs: Final = (
         translatable_kwargs
         if isinstance(translatable_kwargs, _UntranslatableResponsesFields)
@@ -2321,12 +2366,13 @@ def responses(
 
         if _bridges_to_chat_completions(responses_api_provider_config, use_chat_completions_api):
             chat_kwargs: Final = _chat_completions_bridge_kwargs(
-                kwargs,
+                {**kwargs, "extra_body": extra_body},
                 responses_api_provider_config,
                 allowed_openai_params,
                 model,
                 custom_llm_provider,
                 chat_bridge_prompt_kwargs,
+                effective_extra_headers,
             )
             return litellm_completion_transformation_handler.response_api_handler(
                 previous_response_client_ids(previous_response_id, kwargs),
@@ -2339,7 +2385,7 @@ def responses(
                 extra_headers=effective_extra_headers,
                 request_kwargs={
                     **chat_kwargs,
-                    "extra_body": extra_body,
+                    "extra_body": chat_kwargs.get("extra_body", extra_body),
                     "timeout": timeout if timeout is not None else request_timeout,
                     "allowed_openai_params": allowed_openai_params,
                 },

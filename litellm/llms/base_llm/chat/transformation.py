@@ -386,6 +386,9 @@ class BaseConfig(ABC):
     ) -> None:
         return None
 
+    def fields_read_from_extra_body(self, extra_body: Mapping[str, object]) -> Mapping[str, object]:
+        return {}
+
     def transform_extra_body(
         self,
         extra_body: Mapping[str, object],

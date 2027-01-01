@@ -25,12 +25,12 @@ from litellm.llms.azure_ai.anthropic.messages_transformation import AzureAnthrop
 from litellm.llms.bedrock.messages.invoke_transformations.anthropic_claude_transformation import (
     AmazonAnthropicClaudeMessagesConfig,
 )
-from litellm.types.llms.anthropic_tool_search import get_tool_search_beta_header
 from litellm.llms.deepseek.messages.transformation import DeepSeekAnthropicMessagesConfig
 from litellm.llms.minimax.messages.transformation import MinimaxMessagesConfig
 from litellm.llms.openai_like.messages.transformation import OpenAILikeAnthropicMessagesConfig
 from litellm.llms.tencent.messages.transformation import TencentAnthropicMessagesConfig
 from litellm.types.llms.anthropic import ANTHROPIC_BETA_HEADER_VALUES, AnthropicFinishReason
+from litellm.types.llms.anthropic_tool_search import get_tool_search_beta_header
 from litellm.types.router import GenericLiteLLMParams
 from tests.unit.llms.anthropic.test_anthropic_wif import write_token_file
 
@@ -739,10 +739,16 @@ def test_messages_request_forwards_the_resumption_fields_to_anthropic(fields: di
     assert {key: request[key] for key in fields} == fields  # pyright: ignore[reportUnknownVariableType]  # bare-dict result
 
 
+def _databricks_messages_config() -> AnthropicMessagesConfig:
+    from litellm.llms.databricks.messages.transformation import DatabricksAnthropicMessagesConfig
+
+    return DatabricksAnthropicMessagesConfig()
+
+
 @pytest.mark.parametrize(
     "config",
-    (VertexAIPartnerModelsAnthropicMessagesConfig(), AzureAnthropicMessagesConfig(), DeepSeekAnthropicMessagesConfig()),  # pyright: ignore[reportUnknownArgumentType]  # the Vertex config module is untyped
-    ids=("vertex_ai", "azure_ai", "deepseek"),
+    (_databricks_messages_config(), DeepSeekAnthropicMessagesConfig()),
+    ids=("databricks", "deepseek"),
 )
 def test_messages_request_drops_the_resumption_fields_where_the_beta_map_has_no_cell(
     config: AnthropicMessagesConfig,
@@ -759,6 +765,141 @@ def test_messages_request_drops_the_resumption_fields_where_the_beta_map_has_no_
         headers={},
     )
     assert {"resumption", "server_timeout_minutes"}.isdisjoint(request)
+
+
+@pytest.mark.parametrize(
+    ("config", "provider", "model"),
+    (
+        (VertexAIPartnerModelsAnthropicMessagesConfig(), "vertex_ai", "claude-haiku-5-5"),  # pyright: ignore[reportUnknownArgumentType]  # the Vertex config module is untyped
+        (AzureAnthropicMessagesConfig(), "azure_ai", "claude-sonnet-5-5"),
+    ),
+    ids=("vertex_ai", "azure_ai"),
+)
+@pytest.mark.parametrize("fields", RESUMPTION_FIELDS, ids=("resumption", "server_timeout_minutes", "both"))
+def test_messages_request_keeps_the_resumption_fields_and_header_beta_on_hosts_that_serve_it(
+    local_beta_headers_config: None,
+    config: AnthropicMessagesConfig,
+    provider: str,
+    model: str,
+    fields: dict[str, object],
+) -> None:
+    headers: Final = config._update_headers_with_anthropic_beta(  # pyright: ignore[reportUnknownMemberType]  # bare-dict signature
+        headers={}, optional_params=dict(fields), custom_llm_provider=provider, messages=[]
+    )
+    request: Final = config.transform_anthropic_messages_request(  # pyright: ignore[reportUnknownMemberType]  # bare-dict signature
+        model=model,
+        messages=[{"role": "user", "content": "keep going"}],
+        anthropic_messages_optional_request_params={"max_tokens": 64, **fields},
+        litellm_params=GenericLiteLLMParams(),
+        headers=dict(headers),  # pyright: ignore[reportUnknownArgumentType]  # bare-dict result
+    )
+
+    assert RESUMPTION_BETA in headers["anthropic-beta"].split(",")  # pyright: ignore[reportUnknownMemberType]  # bare-dict result
+    assert {key: request.get(key) for key in fields} == fields  # pyright: ignore[reportUnknownMemberType]  # bare-dict result
+
+
+@pytest.mark.parametrize("fields", RESUMPTION_FIELDS, ids=("resumption", "server_timeout_minutes", "both"))
+def test_bedrock_invoke_messages_request_keeps_the_resumption_fields_with_the_body_beta(
+    local_model_cost_map: None, local_beta_headers_config: None, fields: dict[str, object]
+) -> None:
+    request: Final = AmazonAnthropicClaudeMessagesConfig().transform_anthropic_messages_request(  # pyright: ignore[reportUnknownMemberType]  # bare-dict signature
+        model="us.anthropic.claude-haiku-5-5",
+        messages=[{"role": "user", "content": "keep going"}],
+        anthropic_messages_optional_request_params={"max_tokens": 64, **fields},
+        litellm_params=GenericLiteLLMParams(),
+        headers={},
+    )
+
+    assert RESUMPTION_BETA in request["anthropic_beta"]  # pyright: ignore[reportOperatorIssue]  # bare-dict result
+    assert {key: request.get(key) for key in fields} == fields
+
+
+@pytest.mark.parametrize(
+    ("config", "provider", "model"),
+    ((AzureAnthropicMessagesConfig(), "azure_ai", "claude-sonnet-5-5"),),
+    ids=("azure_ai",),
+)
+def test_messages_request_drops_the_resumption_fields_when_the_loaded_beta_map_stops_forwarding_the_beta(
+    monkeypatch: pytest.MonkeyPatch, config: AnthropicMessagesConfig, provider: str, model: str
+) -> None:
+    bundled: Final = anthropic_beta_headers_manager.GetAnthropicBetaHeadersConfig.load_local_beta_headers_config()
+    older_map: Final = {**bundled, provider: {**bundled[provider], RESUMPTION_BETA: None}}
+    monkeypatch.setattr(anthropic_beta_headers_manager, "_BETA_HEADERS_CONFIG", older_map)
+
+    request: Final = config.transform_anthropic_messages_request(  # pyright: ignore[reportUnknownMemberType]  # bare-dict signature
+        model=model,
+        messages=[{"role": "user", "content": "keep going"}],
+        anthropic_messages_optional_request_params={
+            "max_tokens": 64,
+            "resumption": {"type": "enabled"},
+            "server_timeout_minutes": 30,
+        },
+        litellm_params=GenericLiteLLMParams(),
+        headers={"anthropic-beta": RESUMPTION_BETA},
+    )
+
+    assert {"resumption", "server_timeout_minutes"}.isdisjoint(request)
+    assert RESUMPTION_BETA not in (request.get("anthropic_beta") or ())  # pyright: ignore[reportUnknownMemberType, reportUnknownArgumentType]  # bare-dict result
+
+
+@pytest.mark.parametrize(
+    ("model", "model_info", "served"),
+    (
+        ("us.anthropic.claude-haiku-5-5", None, True),
+        ("us.anthropic.claude-sonnet-5-6", None, False),
+        ("us.anthropic.claude-haiku-5-5", {"bedrock_supports_resumption": False}, False),
+        ("us.anthropic.claude-sonnet-5-6", {"bedrock_supports_resumption": True}, True),
+    ),
+    ids=("flagged_model", "unflagged_model", "deployment_turns_it_off", "deployment_turns_it_on"),
+)
+@pytest.mark.parametrize(
+    ("fields", "client_betas"),
+    (({"resumption": {"type": "enabled"}, "server_timeout_minutes": 30}, ""), ({}, RESUMPTION_BETA)),
+    ids=("fields", "client_header_only"),
+)
+def test_bedrock_invoke_forwards_resumption_only_on_models_that_serve_it(
+    local_model_cost_map: None,
+    local_beta_headers_config: None,
+    model: str,
+    model_info: dict[str, object] | None,
+    served: bool,
+    fields: dict[str, object],
+    client_betas: str,
+) -> None:
+    request: Final = AmazonAnthropicClaudeMessagesConfig().transform_anthropic_messages_request(  # pyright: ignore[reportUnknownMemberType]  # bare-dict signature
+        model=model,
+        messages=[{"role": "user", "content": "keep going"}],
+        anthropic_messages_optional_request_params={"max_tokens": 64, **fields},
+        litellm_params=GenericLiteLLMParams(model_info=model_info),
+        headers={"anthropic-beta": client_betas} if client_betas else {},
+    )
+
+    assert (RESUMPTION_BETA in (request.get("anthropic_beta") or ())) is served  # pyright: ignore[reportUnknownMemberType, reportUnknownArgumentType]  # bare-dict result
+    assert {key: request.get(key) for key in fields} == (fields if served else dict.fromkeys(fields))  # pyright: ignore[reportUnknownMemberType]  # bare-dict result
+
+
+@pytest.mark.parametrize(
+    ("model", "aws_region_name"),
+    (
+        ("us-gov.anthropic.claude-sonnet-4-5-20250929-v1:0", None),
+        ("us-gov-west-1/anthropic.claude-sonnet-4-5-20250929-v1:0", None),
+        ("anthropic.claude-sonnet-4-5-20250929-v1:0", "us-gov-west-1"),
+    ),
+    ids=("gov_profile", "gov_region_path", "gov_region_param"),
+)
+def test_bedrock_invoke_never_forwards_resumption_to_govcloud(
+    local_model_cost_map: None, local_beta_headers_config: None, model: str, aws_region_name: str | None
+) -> None:
+    request: Final = AmazonAnthropicClaudeMessagesConfig().transform_anthropic_messages_request(  # pyright: ignore[reportUnknownMemberType]  # bare-dict signature
+        model=model,
+        messages=[{"role": "user", "content": "keep going"}],
+        anthropic_messages_optional_request_params={"max_tokens": 64, "resumption": {"type": "enabled"}},
+        litellm_params=GenericLiteLLMParams(aws_region_name=aws_region_name),
+        headers={"anthropic-beta": RESUMPTION_BETA},
+    )
+
+    assert RESUMPTION_BETA not in (request.get("anthropic_beta") or ())  # pyright: ignore[reportUnknownMemberType, reportUnknownArgumentType]  # bare-dict result
+    assert "resumption" not in request
 
 
 def test_messages_request_params_keep_the_resumption_fields_from_the_body() -> None:
@@ -785,7 +926,7 @@ def test_messages_headers_add_no_resumption_beta_without_the_resumption_fields()
     assert RESUMPTION_BETA not in headers.get("anthropic-beta", "")  # pyright: ignore[reportUnknownMemberType]  # bare-dict result
 
 
-@pytest.mark.parametrize("provider", ("bedrock", "vertex_ai", "azure_ai", "databricks"))
+@pytest.mark.parametrize("provider", ("bedrock_converse", "databricks"))
 def test_messages_headers_add_no_resumption_beta_where_the_beta_map_has_no_cell(provider: str) -> None:
     headers: Final = AnthropicMessagesConfig()._update_headers_with_anthropic_beta(  # pyright: ignore[reportUnknownMemberType]  # bare-dict signature
         headers={},

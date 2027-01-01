@@ -22,7 +22,18 @@ from dataclasses import dataclass
 from functools import partial, reduce
 from itertools import chain, filterfalse, groupby, repeat
 from types import MappingProxyType
-from typing import TYPE_CHECKING, Any, Final, Literal, Protocol, TypeVar, cast, overload, runtime_checkable
+from typing import (
+    TYPE_CHECKING,
+    Any,
+    Final,
+    Literal,
+    Protocol,
+    TypeAlias,
+    TypeVar,
+    cast,
+    overload,
+    runtime_checkable,
+)
 
 from pydantic import ConfigDict, TypeAdapter, ValidationError, with_config
 from typing_extensions import ReadOnly, TypedDict, assert_never
@@ -76,6 +87,7 @@ from litellm.llms.base_llm.guardrail_translation.base_translation import (
     StreamTransformSink,
 )
 from litellm.llms.base_llm.guardrail_translation.utils import (
+    IncompleteTextPosition,
     anthropic_inline_tool_definitions,
     anthropic_mcp_server_name,
     anthropic_tool_name,
@@ -83,6 +95,7 @@ from litellm.llms.base_llm.guardrail_translation.utils import (
     effective_scan_only_tool_results_for_guardrail,
     effective_skip_system_message_for_guardrail,
     effective_skip_tool_message_for_guardrail,
+    incomplete_texts,
     list_field,
     merge_guardrailed_scoped_messages,
     merge_returned_tools_into_request_tools,
@@ -91,6 +104,7 @@ from litellm.llms.base_llm.guardrail_translation.utils import (
     stream_item_fingerprint,
     tool_calls_in_guardrail_scope,
     unappliable_request_rewrite,
+    write_incomplete_text,
 )
 from litellm.types.llms.anthropic import (
     ANTHROPIC_SERVER_TOOL_USE_ID_PREFIX,
@@ -167,6 +181,7 @@ class ToolUseInputTarget:
 
 MessageTextTarget = MessageContentTarget | ContentBlockTextTarget | ToolResultStringTarget | ToolResultBlockTextTarget
 InputWriteBackTarget = SystemStringTarget | SystemBlockTextTarget | MessageTextTarget
+OutputTextTarget: TypeAlias = tuple[int, int | None] | IncompleteTextPosition
 
 
 class DeploymentLookup(Protocol):
@@ -2090,10 +2105,11 @@ class AnthropicMessagesHandler(BaseTranslation):
         texts_to_check: Final[list[str]] = []
         images_to_check: Final[list[str]] = []
         tool_calls_to_check: Final[list[ChatCompletionToolCallChunk]] = []
-        task_mappings: Final[list[tuple[int, int | None]]] = []
+        task_mappings: Final[list[OutputTextTarget]] = []
 
         response_content: Final = self._get_response_content(response)
-        if not response_content:
+        cut_off_texts: Final = incomplete_texts(response)
+        if not response_content and not cut_off_texts:
             return response
 
         # Step 1: Extract all text content and tool calls from response
@@ -2104,6 +2120,8 @@ class AnthropicMessagesHandler(BaseTranslation):
             task_mappings,
             tool_calls_to_check,
         )
+        texts_to_check.extend(text for _, text in cut_off_texts)
+        task_mappings.extend(position for position, _ in cut_off_texts)
         block_fields: Final = tuple(map(self._output_block_fields, response_content))
         web_search_strings: Final = tuple(
             chain.from_iterable(
@@ -2114,8 +2132,8 @@ class AnthropicMessagesHandler(BaseTranslation):
         )
         surfaced_order: Final = tuple(
             idx
-            for idx, (content_idx, _) in enumerate(task_mappings)
-            if _is_surfaced_mcp_result(block_fields[content_idx])
+            for idx, target in enumerate(task_mappings)
+            if not isinstance(target, IncompleteTextPosition) and _is_surfaced_mcp_result(block_fields[target[0]])
         )
         alone_order: Final = () if guardrail_to_apply.scans_each_text_separately() else surfaced_order
         batched_surfaced_count: Final = len(surfaced_order) - len(alone_order)
@@ -2462,7 +2480,7 @@ class AnthropicMessagesHandler(BaseTranslation):
         response_content: Sequence[object],
         texts_to_check: list[str],
         images_to_check: list[str],
-        task_mappings: list[tuple[int, int | None]],
+        task_mappings: list[OutputTextTarget],
         tool_calls_to_check: list["ChatCompletionToolCallChunk"],
     ) -> None:
         """Extract text, images, and tool calls from content blocks."""
@@ -3079,7 +3097,7 @@ class AnthropicMessagesHandler(BaseTranslation):
         content_idx: int,
         texts_to_check: list[str],
         images_to_check: list[str],
-        task_mappings: list[tuple[int, int | None]],
+        task_mappings: list[OutputTextTarget],
         tool_calls_to_check: list[ChatCompletionToolCallChunk] | None = None,
     ) -> None:
         """
@@ -3116,7 +3134,7 @@ class AnthropicMessagesHandler(BaseTranslation):
         self,
         response: "AnthropicMessagesResponse",
         responses: list[str],
-        task_mappings: list[tuple[int, int | None]],
+        task_mappings: list[OutputTextTarget],
     ) -> None:
         """
         Apply guardrail responses back to output response.
@@ -3125,6 +3143,9 @@ class AnthropicMessagesHandler(BaseTranslation):
         """
         for task_idx, guardrail_response in enumerate(responses):
             mapping = task_mappings[task_idx]
+            if isinstance(mapping, IncompleteTextPosition):
+                write_incomplete_text(response, mapping, guardrail_response)
+                continue
             content_idx = mapping[0]
 
             # Handle both dict and object responses
