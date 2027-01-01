@@ -2463,8 +2463,15 @@ def _paused_server_tool_use_ids(blocks: Sequence[Mapping[str, object]]) -> froze
     return _unrun_server_tool_use_ids(blocks)
 
 
-def _last_block_id_among(blocks: Sequence[Mapping[str, object]], ids: frozenset[object]) -> object:
-    return next(block_id for block in reversed(blocks) if (block_id := _block_id(block)) in ids)
+def _unrun_ids_ending_the_turn(
+    blocks: Sequence[Mapping[str, object]], unrun_ids: frozenset[object], recorded_ids: frozenset[str]
+) -> frozenset[object]:
+    """
+    The unrun calls a paused reply ends on. Without the reply's record of its server calls, a client that
+    dropped it also dropped the results of the calls that ran, so only the last call is taken as unrun.
+    """
+    ending: Final = tuple(itertools.takewhile(unrun_ids.__contains__, map(_block_id, reversed(blocks))))
+    return frozenset(ending if all(_is_one_of(call_id, recorded_ids) for call_id in ending) else ending[:1])
 
 
 def _paused_turn_replay(
@@ -2472,6 +2479,8 @@ def _paused_turn_replay(
     thinking_blocks: Sequence[ChatCompletionThinkingBlock | ChatCompletionRedactedThinkingBlock],
     *,
     is_final_message: bool,
+    recorded_ids: frozenset[str],
+    continued_ids: frozenset[str],
 ) -> tuple[
     tuple[_AnthropicToolInvokeItem, ...],
     tuple[ChatCompletionThinkingBlock | ChatCompletionRedactedThinkingBlock, ...],
@@ -2479,10 +2488,27 @@ def _paused_turn_replay(
     unrun_ids: Final = _paused_server_tool_use_ids(tool_invokes)
     if not unrun_ids:
         return tuple(tool_invokes), tuple(thinking_blocks)
-    dropped_ids: Final = (
-        unrun_ids - frozenset((_last_block_id_among(tool_invokes, unrun_ids),)) if is_final_message else unrun_ids
+    kept_ids: Final = (
+        _unrun_ids_ending_the_turn(tool_invokes, unrun_ids, recorded_ids)
+        if is_final_message
+        else unrun_ids & continued_ids
     )
-    return tuple(block for block in tool_invokes if _block_id(block) not in dropped_ids), ()
+    return tuple(block for block in tool_invokes if _block_id(block) not in unrun_ids - kept_ids), ()
+
+
+def _server_tool_calls_answered_by_the_continuation(
+    messages: Sequence[Mapping[str, object]], index: int, rename_tool_use_id: Callable[[str], str]
+) -> frozenset[str]:
+    """The calls of a paused reply whose results the assistant message right after it, its continuation, starts with."""
+    following: Final = messages[index + 1] if index + 1 < len(messages) else None
+    if following is None or following.get("role") != "assistant":
+        return frozenset()
+    provider_specific_fields: Final = as_str_mapping(following.get("provider_specific_fields")) or {}
+    results: Final = (
+        *_str_mappings_in(provider_specific_fields.get("web_search_results")),
+        *_str_mappings_in(provider_specific_fields.get("tool_results")),
+    )
+    return frozenset(map(rename_tool_use_id, _server_tool_result_ids(results)))
 
 
 class _PlacedToolCall(NamedTuple):
@@ -2588,13 +2614,15 @@ def _is_one_of(value: object, ids: Container[str]) -> bool:
     return isinstance(value, str) and value in ids
 
 
-def _results_answer_only_own_calls(message: Mapping[str, object], provider_fields: Mapping[str, object]) -> bool:
+def _results_answer_own_or_carried_calls(
+    message: Mapping[str, object], provider_fields: Mapping[str, object], carried_ids: frozenset[str]
+) -> bool:
     own_call_ids: Final = _str_ids(
         message_field(call, "id")
         for call in (*parts_of(provider_fields.get("server_tool_calls")), *parts_of(message.get("tool_calls")))
     )
     return all(
-        _is_one_of(message_field(result, "tool_use_id"), own_call_ids)
+        _is_one_of(message_field(result, "tool_use_id"), own_call_ids | carried_ids)
         for result in (
             *parts_of(provider_fields.get("web_search_results")),
             *parts_of(provider_fields.get("tool_results")),
@@ -2603,7 +2631,10 @@ def _results_answer_only_own_calls(message: Mapping[str, object], provider_field
 
 
 def _text_of_a_placeable_turn(
-    message: Mapping[str, object], raw_thinking: Sequence[object], thinking_blocks: Sequence[object]
+    message: Mapping[str, object],
+    raw_thinking: Sequence[object],
+    thinking_blocks: Sequence[object],
+    carried_ids: frozenset[str],
 ) -> str | None:
     content: Final = message.get("content")
     provider_fields: Final = as_str_mapping(message.get("provider_specific_fields")) or {}
@@ -2611,7 +2642,7 @@ def _text_of_a_placeable_turn(
         return None
     if provider_fields.get("compaction_blocks") or len(raw_thinking) != len(thinking_blocks):
         return None
-    return (content or "") if _results_answer_only_own_calls(message, provider_fields) else None
+    return (content or "") if _results_answer_own_or_carried_calls(message, provider_fields, carried_ids) else None
 
 
 def _placed_tool_groups(
@@ -2688,18 +2719,24 @@ def _server_tool_turn_in_written_order(
     replayed_tool_invokes: Sequence[_AnthropicToolInvokeItem],
     thinking_blocks: Sequence[ChatCompletionThinkingBlock | ChatCompletionRedactedThinkingBlock],
     rename_tool_use_id: Callable[[str], str],
+    carried_results: Sequence[AnthropicMessagesAssistantMessageValues],
 ) -> tuple[AnthropicMessagesAssistantMessageValues, ...] | None:
     """
     An unstreamed reply gives each tool call its block ``index``, and each server call and thinking block
     the length of the text written before it, so a turn goes back exactly as Claude wrote it, which a
-    resumed answer needs. ``None`` when those leave any block's place open, as after a stream.
+    resumed answer needs. ``None`` when those leave any block's place open, as after a stream. The results
+    of an earlier reply's calls, which a resumed reply starts with, sit ahead of the blocks placed here.
     """
     raw_thinking: Final = as_object_list(with_forwarded_text_offsets(message, message.get("thinking_blocks"))) or []
-    text: Final = _text_of_a_placeable_turn(message, raw_thinking, thinking_blocks)
+    carried_ids: Final = _server_tool_result_ids(carried_results)
+    text: Final = _text_of_a_placeable_turn(message, raw_thinking, thinking_blocks, carried_ids)
     placed_groups: Final = _placed_tool_groups(message, tool_invokes, rename_tool_use_id)
     if text is None or placed_groups is None:
         return None
-    tool_entries: Final = _placed_tool_entries(placed_groups, _str_ids(map(_block_id, replayed_tool_invokes)))
+    tool_entries: Final = (
+        *((_PlacedEntry(0, len(carried_results), _WrittenEntry(None, None, ())),) if carried_results else ()),
+        *_placed_tool_entries(placed_groups, _str_ids(map(_block_id, replayed_tool_invokes))),
+    )
     thinking_offsets: Final = tuple(_text_offset(as_str_mapping(block)) for block in raw_thinking)
     free_entries: Final = sorted(
         (
@@ -2979,7 +3016,9 @@ def _carried_server_tool_results(
     results: Final = tuple(
         dict(result)
         for result in map(as_str_mapping, parts_of(tool_results))
-        if result is not None and result.get("tool_use_id") not in own_tool_call_ids
+        if result is not None
+        and isinstance(result.get("tool_use_id"), str)
+        and result.get("tool_use_id") not in own_tool_call_ids
     )
     if not results:
         return ()
@@ -3528,6 +3567,8 @@ def _tool_call_survives_conversion(tool_call: object) -> bool:
 
 def _carries_non_text_content(message: AllMessageValues) -> bool:
     if any(_tool_call_survives_conversion(tool_call) for tool_call in parts_of(message_field(message, "tool_calls"))):
+        return True
+    if _server_tool_call_ids(message):
         return True
     content: Final = message_field(message, "content")
     blocks: Final = parts_of(content)
@@ -4517,15 +4558,28 @@ def anthropic_messages_pt(
             )
             turn_paused = bool(_paused_server_tool_use_ids(tool_invoke_results))
             replayed_tool_invokes, replayed_thinking_blocks = _paused_turn_replay(
-                tool_invoke_results, thinking_blocks or (), is_final_message=msg_i == len(messages) - 1
+                tool_invoke_results,
+                thinking_blocks or (),
+                is_final_message=msg_i == len(messages) - 1,
+                recorded_ids=frozenset(map(rename_tool_use_id, _server_tool_call_ids(assistant_content_block))),
+                continued_ids=_server_tool_calls_answered_by_the_continuation(messages, msg_i, rename_tool_use_id),
             )
             assistant_content.extend(
-                _carried_server_tool_results(
-                    _provider_specific_fields.get("tool_results"),
-                    assistant_tool_calls,
-                    unanswered_server_tool_use_ids,
-                    assistant_content,
-                    parts_of(assistant_content_block.get("content")),
+                carried_results := (
+                    *_carried_server_tool_results(
+                        _provider_specific_fields.get("tool_results"),
+                        assistant_tool_calls,
+                        unanswered_server_tool_use_ids,
+                        assistant_content,
+                        parts_of(assistant_content_block.get("content")),
+                    ),
+                    *_carried_server_tool_results(
+                        _provider_specific_fields.get("web_search_results"),
+                        assistant_tool_calls,
+                        frozenset(),
+                        assistant_content,
+                        parts_of(assistant_content_block.get("content")),
+                    ),
                 )
             )
 
@@ -4536,6 +4590,7 @@ def anthropic_messages_pt(
                     replayed_tool_invokes,
                     thinking_blocks or (),
                     rename_tool_use_id,
+                    carried_results,
                 )
             ) is not None:
                 assistant_content.extend(

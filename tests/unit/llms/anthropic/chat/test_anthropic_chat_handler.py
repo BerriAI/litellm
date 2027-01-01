@@ -6706,25 +6706,71 @@ _PAUSED_SEARCHES_RUN_AT_ONCE: Final = (
 )
 
 
-@pytest.mark.parametrize(
-    "written",
-    [_PAUSED_SEARCH_WITH_THINKING, _PAUSED_SEARCHES_RUN_AT_ONCE],
-    ids=["one_search_at_a_time", "searches_run_at_once"],
+_PAUSED_WHILE_SEARCHING_TWO_AT_ONCE: Final = (
+    {"type": "thinking", "thinking": "Search two.", "signature": "sig-plan"},
+    _finished_search("srvtoolu_a")[0],
+    _finished_search("srvtoolu_b")[0],
+    _finished_search("srvtoolu_a")[1],
+    _finished_search("srvtoolu_b")[1],
+    {"type": "thinking", "thinking": "Two more.", "signature": "sig-more"},
+    {"type": "server_tool_use", "id": "srvtoolu_pending", "name": "web_search", "input": {"query": "next"}},
+    {"type": "server_tool_use", "id": "srvtoolu_second_pending", "name": "web_search", "input": {"query": "after"}},
 )
+_PAUSED_STREAMS: Final = pytest.mark.parametrize(
+    "written",
+    [_PAUSED_SEARCH_WITH_THINKING, _PAUSED_SEARCHES_RUN_AT_ONCE, _PAUSED_WHILE_SEARCHING_TWO_AT_ONCE],
+    ids=["one_search_at_a_time", "searches_run_at_once", "paused_while_searching_two_at_once"],
+)
+
+
+def _streamed_reply_as_assembled(
+    written: tuple[dict[str, object], ...], stop_reason: str, messages: list[dict[str, object]]
+) -> dict[str, object]:
+    iterator: Final = ModelResponseIterator(streaming_response=MagicMock(), sync_stream=True, json_mode=False)
+    chunks: Final = [
+        iterator.chunk_parser(event) for event in _anthropic_stream_events(written, stop_reason=stop_reason)
+    ]
+    assistant: Final = litellm.stream_chunk_builder(chunks=chunks, messages=messages).choices[0].message
+    return json.loads(assistant.model_dump_json(exclude_none=True))
+
+
+@_PAUSED_STREAMS
 def test_streamed_paused_search_turn_sent_back_as_assembled_replays_its_blocks_unchanged(
     written: tuple[dict[str, object], ...],
 ):
-    iterator: Final = ModelResponseIterator(streaming_response=MagicMock(), sync_stream=True, json_mode=False)
-    chunks: Final = [
-        iterator.chunk_parser(event) for event in _anthropic_stream_events(written, stop_reason="pause_turn")
-    ]
     user_message: Final = {"role": "user", "content": "Find sister cities"}
 
-    assistant: Final = litellm.stream_chunk_builder(chunks=chunks, messages=[user_message]).choices[0].message
-    history: Final = [user_message, json.loads(assistant.model_dump_json(exclude_none=True))]
+    history: Final = [user_message, _streamed_reply_as_assembled(written, "pause_turn", [user_message])]
     replayed: Final = anthropic_messages_pt(messages=history, model="claude-opus-5-6", llm_provider="anthropic")
 
     assert replayed[1]["content"] == list(written)
+
+
+@_PAUSED_STREAMS
+def test_streamed_question_after_a_resumed_search_turn_sends_back_both_replies_as_claude_wrote_them(
+    written: tuple[dict[str, object], ...],
+):
+    pending_ids: Final = tuple(
+        block["id"] for block in written if block["type"] == "server_tool_use" and block["id"].endswith("pending")
+    )
+    resumed: Final = (
+        *(_finished_search(search_id)[1] for search_id in pending_ids),
+        *_finished_search("srvtoolu_after_resume"),
+        {"type": "thinking", "thinking": "Answer now.", "signature": "sig-answer"},
+        {"type": "text", "text": "Tokyo and Paris."},
+    )
+    user_message: Final = {"role": "user", "content": "Find sister cities"}
+    paused_reply: Final = _streamed_reply_as_assembled(written, "pause_turn", [user_message])
+
+    history: Final = [
+        user_message,
+        paused_reply,
+        _streamed_reply_as_assembled(resumed, "end_turn", [user_message, paused_reply]),
+        {"role": "user", "content": "Which is bigger?"},
+    ]
+    replayed: Final = anthropic_messages_pt(messages=history, model="claude-opus-5-6", llm_provider="anthropic")
+
+    assert replayed[1]["content"] == [*written, *resumed]
 
 
 def test_streamed_thinking_written_after_text_goes_back_where_claude_wrote_it():

@@ -12331,6 +12331,12 @@ def _searches_run_at_once(*search_ids: str) -> tuple[dict, ...]:
     return (*(call for call, _ in searches), *(result for _, result in searches))
 
 
+_SECOND_PENDING_SEARCH: Final = {
+    "type": "server_tool_use",
+    "id": "srvtoolu_second_pending",
+    "name": "web_search",
+    "input": {"query": "city after that"},
+}
 _SEARCHING_NOW: Final = {"type": "text", "text": "Searching now."}
 _FOUND_TOKYO: Final = {"type": "text", "text": "Found Tokyo."}
 _PAUSED_SEARCH_TURNS: Final = pytest.mark.parametrize(
@@ -12373,6 +12379,17 @@ _PAUSED_SEARCH_TURNS: Final = pytest.mark.parametrize(
                 _PENDING_SEARCH,
             ),
             id="searches_run_at_once",
+        ),
+        pytest.param(
+            (
+                _signed_thinking("plan"),
+                _SEARCHING_NOW,
+                *_searches_run_at_once("srvtoolu_a", "srvtoolu_b"),
+                _signed_thinking("more"),
+                _PENDING_SEARCH,
+                _SECOND_PENDING_SEARCH,
+            ),
+            id="paused_while_searching_two_at_once",
         ),
     ],
 )
@@ -12445,7 +12462,41 @@ def test_a_new_message_after_a_paused_search_turn_keeps_its_blocks_in_order_with
         ],
     )
 
-    assert request["messages"][1] == {"role": "assistant", "content": list(paused_blocks[:-1])}
+    assert request["messages"][1] == {
+        "role": "assistant",
+        "content": [block for block in paused_blocks if block not in (_PENDING_SEARCH, _SECOND_PENDING_SEARCH)],
+    }
+
+
+@_PAUSED_SEARCH_TURNS
+def test_a_question_after_a_resumed_search_turn_sends_back_both_replies_as_claude_wrote_them(
+    local_model_cost_map, paused_blocks: tuple[dict, ...]
+):
+    pending_results: Final = tuple(
+        _finished_search(block["id"])[1] for block in paused_blocks if block in (_PENDING_SEARCH, _SECOND_PENDING_SEARCH)
+    )
+    resumed_blocks: Final = (
+        *pending_results,
+        *_finished_search("srvtoolu_after_resume"),
+        _signed_thinking("answer"),
+        {"type": "text", "text": "Tokyo and Paris."},
+    )
+    resumed: Final = _transform_message_body(
+        {**_refusal_message_body("end_turn", None), "content": list(resumed_blocks)}
+    )
+
+    request: Final = _chat_request(
+        AnthropicConfig(),
+        UNFLAGGED_CLAUDE,
+        [
+            {"role": "user", "content": "Find sister cities."},
+            _paused_search_message_as_returned(paused_blocks),
+            json.loads(resumed.choices[0].message.model_dump_json(exclude_none=True)),
+            {"role": "user", "content": "Which is bigger?"},
+        ],
+    )
+
+    assert request["messages"][1] == {"role": "assistant", "content": [*paused_blocks, *resumed_blocks]}
 
 
 def _json_mode_message_body(stop_reason: str, stop_details: dict | None) -> dict:
