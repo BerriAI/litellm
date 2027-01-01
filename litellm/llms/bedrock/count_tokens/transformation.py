@@ -35,6 +35,7 @@ from litellm.llms.bedrock.common_utils import (
     strip_bedrock_routing_prefix,
     tools_without_eager_input_streaming,
 )
+from litellm.types.llms.anthropic import ANTHROPIC_EFFORT_BETA_HEADER
 from litellm.types.router import GenericLiteLLMParams
 
 # Placeholder satisfying the Anthropic InvokeModel schema's required
@@ -131,7 +132,11 @@ def _shaped_for_bedrock_invoke(body: Mapping[str, JsonValue], model: str) -> Map
 
 def _without_output_config_effort(body: Mapping[str, JsonValue]) -> Mapping[str, JsonValue]:
     output_config: Final = body.get("output_config")
-    if not isinstance(output_config, dict) or "effort" not in output_config:
+    if (
+        not isinstance(output_config, dict)
+        or "effort" not in output_config
+        or ANTHROPIC_EFFORT_BETA_HEADER in _json_list(body.get("anthropic_beta"))
+    ):
         return body
     remaining: Final = {key: value for key, value in output_config.items() if key != "effort"}
     without_output_config: Final = {key: value for key, value in body.items() if key != "output_config"}

@@ -705,6 +705,23 @@ def test_count_tokens_drops_only_the_output_config_effort_bedrock_count_tokens_r
     assert counted.get("output_config") == expected
 
 
+def test_count_tokens_keeps_the_output_config_effort_sent_with_its_beta():
+    model: Final = "us.anthropic.claude-opus-4-5-20251101-v1:0"
+    transformed: Final = BedrockCountTokensConfig().transform_anthropic_to_bedrock_count_tokens(
+        {
+            "model": model,
+            "messages": [{"role": "user", "content": [{"type": "text", "text": "Hi"}]}],
+            "output_config": {"effort": "low"},
+            "anthropic_beta": ["effort-2025-11-24"],
+        },
+        model,
+    )
+    counted: Final = json.loads(base64.b64decode(transformed["input"]["invokeModel"]["body"]))
+
+    assert counted["output_config"] == {"effort": "low"}
+    assert "effort-2025-11-24" in counted["anthropic_beta"]
+
+
 def test_count_tokens_judges_the_deployment_model_and_not_the_alias_the_caller_named():
     counted: Final = _counted_invoke_body(
         "team-sonnet", _GEMINI_THOUGHT_HISTORY, "bedrock/us.anthropic.claude-sonnet-4-5-20250929-v1:0"
