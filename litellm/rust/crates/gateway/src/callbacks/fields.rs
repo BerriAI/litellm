@@ -277,18 +277,32 @@ fn served_deployment(entries: &CallState) -> Option<Deployment> {
     })
 }
 
+/// Ends only the Python proxy's own background response settlement row ids.
+const BACKGROUND_RESPONSE_COST_REQUEST_ID_SUFFIX: &str = "_background_cost";
+const RESERVED_SUFFIX_ESCAPE: &str = "_request";
+
 /// The id the call's spend log row is written under, as `get_spend_logs_id` picks it: the
-/// provider's id for the answer, else the call id.
+/// provider's id for the answer, else the call id, skipping an id that ends like a settlement
+/// row's, else the first id with `_request` appended.
 fn spend_log_id(entries: &CallState) -> SpendLogId {
     let response_id = entries
         .served_call()
         .and_then(|served| served.response_id.as_deref());
-    SpendLogId {
-        id: response_id
+    let named = || {
+        response_id
             .into_iter()
             .chain(entries.call_id.as_deref())
-            .find(|id| !id.is_empty())
-            .map(str::to_owned),
+            .filter(|id| !id.is_empty())
+    };
+    SpendLogId {
+        id: named()
+            .find(|id| !id.ends_with(BACKGROUND_RESPONSE_COST_REQUEST_ID_SUFFIX))
+            .map(str::to_owned)
+            .or_else(|| {
+                named()
+                    .next()
+                    .map(|id| format!("{id}{RESERVED_SUFFIX_ESCAPE}"))
+            }),
         ..SpendLogId::default()
     }
 }
@@ -729,6 +743,10 @@ mod tests {
     #[case::the_call_id_for_an_answer_that_names_none(Some(served(None)), Some("call-1"))]
     #[case::the_call_id_for_an_answer_whose_id_is_empty(Some(served(Some(""))), Some("call-1"))]
     #[case::the_call_id_for_a_failure(None, Some("call-1"))]
+    #[case::the_call_id_for_an_answer_whose_id_ends_like_a_settlement_row(
+        Some(served(Some("resp_1_background_cost"))),
+        Some("call-1")
+    )]
     fn a_spend_log_row_is_written_under_the_answers_id_or_else_the_call_id(
         #[case] served: Option<ServedCall>,
         #[case] id: Option<&str>,
@@ -742,6 +760,28 @@ mod tests {
             spend_log_id(entries).id
         });
         assert_eq!(logged.as_deref(), id);
+    }
+
+    #[rstest]
+    #[case::the_answers_id(Some(served(Some("msg_1"))), "msg_1")]
+    #[case::the_call_id_marked_as_no_settlement_row(
+        Some(served(None)),
+        "resp_1_background_cost_request"
+    )]
+    #[case::the_call_id_marked_for_a_failure(None, "resp_1_background_cost_request")]
+    fn a_client_call_id_ending_like_a_settlement_row_never_names_one(
+        #[case] served: Option<ServedCall>,
+        #[case] id: &str,
+    ) {
+        let logged = on_a_call(|entries| {
+            entries.call_id = Some("resp_1_background_cost".to_owned());
+            match served {
+                Some(served) => entries.serve(served),
+                None => entries.fail(CallFailure::ClientDisconnected, None),
+            }
+            spend_log_id(entries).id
+        });
+        assert_eq!(logged.as_deref(), Some(id));
     }
 
     #[rstest]

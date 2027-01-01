@@ -8,6 +8,7 @@ use serde_json::{Value, value::RawValue};
 use sqlx::{PgExecutor, types::Json};
 
 use litellm_db::Error;
+use litellm_spend_log_row::is_settle_once_cost_row;
 
 use super::SpendLogOwner;
 
@@ -68,17 +69,23 @@ pub(super) async fn insert_spend_log_deliveries(
     .await?)
 }
 
-/// Which of the settle-once `request_ids` a pre-ledger cost row already charged.
+/// Which of the settle-once `request_ids` a pre-ledger cost row already charged. A charged row of
+/// another call type under the same id is not the job's cost row, so it charged nothing for it.
 pub(super) async fn spend_log_jobs_charged_by_legacy(
     executor: impl PgExecutor<'_>,
     request_ids: &[String],
 ) -> Result<Vec<String>, Error> {
-    Ok(sqlx::query_file_scalar!(
+    let charged = sqlx::query_file!(
         "src/spend_log/queries/select_spend_log_jobs_charged_by_legacy.sql",
         request_ids
     )
     .fetch_all(executor)
-    .await?)
+    .await?;
+    Ok(charged
+        .into_iter()
+        .filter(|row| is_settle_once_cost_row(&row.call_type, &row.request_id))
+        .map(|row| row.request_id)
+        .collect())
 }
 
 /// Removes the deliveries in `delivery_ids`.
