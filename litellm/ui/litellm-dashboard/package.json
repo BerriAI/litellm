@@ -61,7 +61,7 @@
     "react": "19.2.8",
     "react-copy-to-clipboard": "5.1.1",
     "react-dom": "19.2.8",
-    "react-hook-form": "7.82.0",
+    "react-hook-form": "7.94.0",
     "react-hotkeys-hook": "5.3.3",
     "react-i18next": "17.1.9",
     "react-json-view-lite": "2.5.0",

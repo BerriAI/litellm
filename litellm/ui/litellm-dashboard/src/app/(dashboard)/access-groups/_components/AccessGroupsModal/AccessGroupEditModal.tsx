@@ -45,6 +45,7 @@ const toFormValues = (accessGroup: AccessGroupResponse): AccessGroupFormValues =
 function AccessGroupEditForm({ accessGroup, onCancel, onSuccess }: Omit<AccessGroupEditModalProps, "visible">) {
   const { t } = useTranslation();
   const form = useZodForm(accessGroupFormSchema, { defaultValues: toFormValues(accessGroup) });
+  form.register("mcpToolPermissions");
   const { dirtyFields } = useFormState({ control: form.control });
   const editMutation = useEditAccessGroup();
   const [activeTab, setActiveTab] = useState(GENERAL_TAB);
