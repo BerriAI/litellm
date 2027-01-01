@@ -756,6 +756,195 @@ CLAUDE_HAIKU_5_5_TEST_CASE: Final = TranslationTestCase(
     },
 )
 
+CLAUDE_FABLE_5_2_THINKING_SIGNATURE_0: Final = (
+    "CAQS0gcKEAgUGAI4AUIIdGhpbmtpbmcSDJKBc/QCpfGsYyZ1FRoMFWc2jcAtKJYWhtBuIjCyhlCrL1EQ7tiTc"
+    "aeEDWs/EU/uCTWftNgQvKjzcvBU6Qt2Al7IPB7P0JQnDbuezQsq7wZAuMHD+2+jxkdtjA79WKWkL+unUme8iR"
+    "rRQ59tcV0Eko3zJLEmHtim9ERyvgaykpST4DAogAx45BHMXkfELRg9jE5yXNVv20J6kus1oLkq3a+P5mdjPz0"
+    "a14TpGrfQYLViLlv/g30yb86pODpd9Oe5Xsrsik46W202LR122WWyVwOw+COJXDuap+U4tqIVQT95z298YxRD"
+    "NA+tceYxrA54VvjKK3kstIZMDlz7qTR3RlfeophTVV88E81v88yiGWYNLaJj1VE5OgPcKIdBZhzvwdupzm2ir"
+    "UvEllfQBoNRKjSKOChRwp/OP8bVMbFdFBEffJyHPqLhgtzoDDGyNUgtJZuvRQVJQmASKI6To/qv3EMLrXiuUs"
+    "8u9fPJWgXcbFBskGKRns2sLoJV2IhxOvljB4EMjigNk56hYnNaLdYWwHj5xLG+u6vSoa5nnC6S9YScKkdZ/n/"
+    "QbqBPFiRlcDwXOzpuY+soaM9gzxAcd9ltiEl4VeOAx+QOPyc/RUYRP70K9Bf4JwvPkmSkn8WM5ixYUv86Ueim"
+    "3UW7FKnA81Asvpcg4wrCjsZxO6USJw/BrN3H4apqfX4b//g6g55kNo/DNgUPJnvijWI9j90BjfNcmHmIQKQhs"
+    "0wrvoKG3DBpImOdjmZ75XTJvc7sB3gJEzvrFlbmWYKkR6BeHDQ2TwBCBQ1xYKj5ly0lUpri2tvuCtOT1GYkk1"
+    "2xg/uKrX8DQlR6Nj3bMlCMcRK6MAJGBLGKOYzxKMJRctpXvpyRJBMqfkjd/MY7gpTKMQcrLwiCwCDebmcT4Ot"
+    "RSB7i+BJdz+5nROGQlQIXLLcD8Su7GV878EV8/KHskWRct/+ca8/TM4LA0EDDXrGxuoa5KITojk3Chpgp8Cwf"
+    "9UFXKolTlg/zKNZCJQsDF6C/PTJQNcJ5PPf+RbW3hwdGR3iurZPI8kwYykSdCECqdr0MHSLax92qC+hhp0P46"
+    "56puhhlVEgJ1HH/IgeR77k/DGyEhcwHoz32yxfEr2QscVuHpvfIU4u0cZHF/PoTNRcUVV/pQtCxhuPAwC73tC"
+    "e94dBULh0R70XJfEo8V38u1QtMyZQpXj2rm5YGJAzRNOF7eLeHazt+9xZQFYSUachXS6hh5DwRNpaJjylL+Ax"
+    "LiQnAj6ome1ajlV/Aii3pPPMV0QvOKqBmDYcYAQ=="
+)
+
+CLAUDE_FABLE_5_2_THINKING_SIGNATURE_1: Final = (
+    "CAQSjQcKEQgUGAI4AUIJbmFycmF0aW9uEgznVwVw1z0Aa5BJAEYaDFpxaC30h865fgPE+CIwMgJvySZXjUgHH"
+    "gq3u4+XMq/dUOEc8RbsUeF6P+BPUI2yhjsH1K8dfdSFvv0JDFxlKqkGPGAdyJsgVDsORmZawO+f4FN1ekzr54"
+    "Y/OQbWZpDHo0TCG+S/XajlDC6o9Y7fkaBFagsJyALEDtgkXtc/WBmLxumvtyMXdvCWAReoOOxn7tEqkUH+ykj"
+    "QxDQGYidBQRhllUKPRS/LQX6bjbVz77xL8RFNi3wvPl4qesZ1liiTn12x9o4tPDcieZSYmF2IHGzcyWd9kYTg"
+    "eVngGIbuuf3PPV6D2s07p0xUHMY7pMXDwGd8gNvhzJtkDL+2YXLzbb9vo12FpYFgf0RUHpPCa1omRgShoIeoA"
+    "RfWLWBxoeXOR7KIKf9818k4TNPRmbwGP4eeIQDaX+nuJ2te/9cpCXzETV/KDa9XFvrNEFjiQTEjzOlntN3/HV"
+    "blO+inlSf11sLoiA3tSDLyHgLxbGrJIGGXwLjoZRDC3247OSmo282or7HGUGBQIJJ8oNJlGjlvaMr2QQ0XFNH"
+    "DbPB/ZYrf1zRGwnsZRPr+uTZEITHTfAwzjwrf3FoNwe0yLUrLuXJIMPVBS/FyxykI/mlL0THYJwUfq2yOjQb4"
+    "siyEZYu/1/3rf3sDoJNEn320/IaZYt3ox7MN/9ZXXmmz8exk3O9GPy0tQZtY/87Ie+c8MqHr2yQC8tk4tZTLS"
+    "oZRT/69qvNSMiKZoYKn+F1qV9SK9O6lchdjhdQHFKZ+5cCZPu+kYz2JyskwVsfqy2oKtv3TTJklQ6UDlx7ak2"
+    "fDqFD1CQpke3ia0r41IOs98yaJ4Uyx1iGJ1TQK08vkOIbvQZDkkVxfXzexAcxi80kbSNanHwTnJbab+2lFlia"
+    "QcUZAlH0eulAL8wU/0m9oYFlVqsUz0ceJ+NupT8nFueXeECl50XeZJwd0mGLHrAytt6YSbNK/VYzXMt7dWtlc"
+    "kfdLT0/StVewG5itVZONtjsmGG+kP6Lg8sMTZQ4pdKliSPBbGNmOnIZuB3NsJ5+kMsGkvyKc3tNLWz47j5YFi"
+    "e1CinS7Mqdo/e676UqMvASEIawkaPHfHezyOUr2PcpyK2Ig2DRIp+g5B/DIVARXeWxyr824c64YRL8SumLvTe"
+    "j4musFDbP7/5s5LdgeWkAYtgfvpcAYAQ=="
+)
+
+CLAUDE_FABLE_5_2_TEST_CASE: Final = TranslationTestCase(
+    scenario="basic",
+    litellm_endpoint="/v1/chat/completions",
+    litellm_request={**CHAT_COMPLETIONS_REQUEST, "model": "azure_ai/claude-fable-5-2"},
+    expected_provider_endpoint="/anthropic/v1/messages",
+    expected_provider_headers={
+        "x-api-key": "synthetic-azure-ai-key",
+        "api-key": "synthetic-azure-ai-key",
+        "anthropic-version": "2023-06-01",
+        "content-type": "application/json",
+    },
+    expected_provider_request={**ANTHROPIC_MESSAGES_REQUEST, "model": "claude-fable-5-2"},
+    mock_provider_response={
+        **ANTHROPIC_MESSAGES_RESPONSE,
+        "model": "claude-fable-5-2",
+        "id": "msg_011ChrLw2dwC2SLXDey5pvYV",
+        "content": [
+            {
+                "type": "thinking",
+                "thinking": (
+                    "I need to read the validation file first, so I'll open shop/validation.py and look at"
+                    " the function around line 18. I'll keep the read to the first 60 lines, since the use"
+                    "r only asked for that one file and I'll leave the tests alone for now.\n\n"
+                ),
+                "signature": CLAUDE_FABLE_5_2_THINKING_SIGNATURE_0,
+            },
+            {
+                "type": "thinking",
+                "thinking": (
+                    "I'm opening shop/validation.py to check the imports, constants and helpers that gover"
+                    "n how validate_quantity handles zero, negative and non-integer values, since it's def"
+                    "ined at line 18.\n\n"
+                ),
+                "signature": CLAUDE_FABLE_5_2_THINKING_SIGNATURE_1,
+            },
+            {
+                "type": "tool_use",
+                "id": "toolu_01YVVa3fhbBsCmaEfjU2V62a",
+                "name": "read_file",
+                "input": {"path": "shop/validation.py", "start_line": 1, "end_line": 60},
+                "caller": {"type": "direct"},
+            },
+        ],
+        "usage": {
+            "input_tokens": 4,
+            "cache_creation_input_tokens": 876,
+            "cache_read_input_tokens": 0,
+            "cache_creation": {"ephemeral_5m_input_tokens": 876, "ephemeral_1h_input_tokens": 0},
+            "output_tokens": 288,
+            "output_tokens_details": {"thinking_tokens": 112},
+            "service_tier": "standard",
+            "inference_geo": "global",
+            "speed": "standard",
+        },
+    },
+    expected_litellm_response={
+        **CHAT_COMPLETIONS_RESPONSE,
+        "model": "azure_ai/claude-fable-5-2",
+        "choices": [
+            {
+                "finish_reason": "tool_calls",
+                "index": 0,
+                "message": {
+                    "role": "assistant",
+                    "tool_calls": [
+                        {
+                            "index": 2,
+                            "caller": {"type": "direct"},
+                            "function": {
+                                "arguments": '{"path": "shop/validation.py", "start_line": 1, "end_line": 60}',
+                                "name": "read_file",
+                            },
+                            "id": "toolu_01YVVa3fhbBsCmaEfjU2V62a",
+                            "type": "function",
+                        }
+                    ],
+                    "reasoning_content": (
+                        "I need to read the validation file first, so I'll open shop/validation.py and look at"
+                        " the function around line 18. I'll keep the read to the first 60 lines, since the use"
+                        "r only asked for that one file and I'll leave the tests alone for now.\n\nI'm opening s"
+                        "hop/validation.py to check the imports, constants and helpers that govern how validat"
+                        "e_quantity handles zero, negative and non-integer values, since it's defined at line "
+                        "18.\n\n"
+                    ),
+                    "thinking_blocks": [
+                        {
+                            "type": "thinking",
+                            "thinking": (
+                                "I need to read the validation file first, so I'll open shop/validation.py and look at"
+                                " the function around line 18. I'll keep the read to the first 60 lines, since the use"
+                                "r only asked for that one file and I'll leave the tests alone for now.\n\n"
+                            ),
+                            "signature": CLAUDE_FABLE_5_2_THINKING_SIGNATURE_0,
+                        },
+                        {
+                            "type": "thinking",
+                            "thinking": (
+                                "I'm opening shop/validation.py to check the imports, constants and helpers that gover"
+                                "n how validate_quantity handles zero, negative and non-integer values, since it's def"
+                                "ined at line 18.\n\n"
+                            ),
+                            "signature": CLAUDE_FABLE_5_2_THINKING_SIGNATURE_1,
+                        },
+                    ],
+                    "provider_specific_fields": {
+                        "citations": None,
+                        "thinking_blocks": [
+                            {
+                                "type": "thinking",
+                                "thinking": (
+                                    "I need to read the validation file first, so I'll open shop/validation.py and look at"
+                                    " the function around line 18. I'll keep the read to the first 60 lines, since the use"
+                                    "r only asked for that one file and I'll leave the tests alone for now.\n\n"
+                                ),
+                                "signature": CLAUDE_FABLE_5_2_THINKING_SIGNATURE_0,
+                            },
+                            {
+                                "type": "thinking",
+                                "thinking": (
+                                    "I'm opening shop/validation.py to check the imports, constants and helpers that gover"
+                                    "n how validate_quantity handles zero, negative and non-integer values, since it's def"
+                                    "ined at line 18.\n\n"
+                                ),
+                                "signature": CLAUDE_FABLE_5_2_THINKING_SIGNATURE_1,
+                            },
+                        ],
+                    },
+                    "content": None,
+                },
+            }
+        ],
+        "usage": {
+            "completion_tokens": 288,
+            "prompt_tokens": 880,
+            "total_tokens": 1168,
+            "completion_tokens_details": {"reasoning_tokens": 112, "text_tokens": 176},
+            "prompt_tokens_details": {
+                "cached_tokens": 0,
+                "text_tokens": 4,
+                "cache_write_tokens": 876,
+                "cache_creation_tokens": 876,
+                "cache_creation_token_details": {"ephemeral_5m_input_tokens": 876, "ephemeral_1h_input_tokens": 0},
+            },
+            "cache_creation_input_tokens": 876,
+            "cache_read_input_tokens": 0,
+            "inference_geo": "global",
+            "speed": "standard",
+            "service_tier": "standard",
+        },
+    },
+)
+
 CLAUDE_FABLE_5_1_TEST_CASE: Final = TranslationTestCase(
     scenario="basic",
     litellm_endpoint="/v1/chat/completions",
