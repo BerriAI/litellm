@@ -126,6 +126,7 @@ from litellm.proxy.auth.auth_object_prefetch import (
 from litellm.proxy.auth.auth_utils import (
     GOOGLE_NATIVE_MODEL_PATH_PARAM,
     WATSONX_PASS_THROUGH_KEY_ALLOWED_MODEL_GROUP,
+    WATSONX_PASS_THROUGH_MODEL_BUDGETS_PENDING,
     StoredCredentialNameRejected,
     abbreviate_api_key,
     bearer_credential,
@@ -1034,7 +1035,6 @@ async def enforce_user_model_budget(
         )
 
 
-_WATSONX_PICK_AFTER_ADMISSION_BUDGETS: Final = "litellm.watsonx_pass_through_pick_after_admission_budgets"
 _MODEL_MAX_BUDGET_OF_USER: Final[TypeAdapter[Mapping[str, object] | None]] = TypeAdapter(Mapping[str, object] | None)
 
 
@@ -1050,10 +1050,9 @@ async def _check_model_budgets_of_late_watsonx_pick(
     models: Sequence[str],
 ) -> None:
     """The key's and its user's per-model budgets on the watsonx pass-through deployment chosen after
-    admission. Admission checks them on the request's model, and the JWT and custom auth paths only choose
-    the deployment afterwards, so a request they moved to a later deployment is checked again on it. Custom
-    auth checks these budgets only with `enable_post_custom_auth_checks`, and the same holds here."""
-    if request.scope.get(_WATSONX_PICK_AFTER_ADMISSION_BUDGETS) is not True:
+    admission. A JWT's deployment is chosen after admission, so admission leaves its user's budget to this
+    check. Custom auth without `enable_post_custom_auth_checks` checks no per-model budget, here included."""
+    if request.scope.get(WATSONX_PASS_THROUGH_MODEL_BUDGETS_PENDING) is not True:
         return
     if valid_token.authenticated_by_custom_auth and not getattr(litellm, "enable_post_custom_auth_checks", False):
         return
@@ -4004,7 +4003,9 @@ async def _authorize_authenticated_request_checks(
         moved_pick: Final = await settle_watsonx_pass_through_pick(
             user_api_key_auth_obj, request_data, route, request, llm_router, prisma_client, user_api_key_cache
         )
-        request.scope[_WATSONX_PICK_AFTER_ADMISSION_BUDGETS] = moved_pick  # rebind-ok: request state
+        request.scope[WATSONX_PASS_THROUGH_MODEL_BUDGETS_PENDING] = (  # rebind-ok: request state
+            moved_pick or request.scope.get(WATSONX_PASS_THROUGH_MODEL_BUDGETS_PENDING) is True
+        )
         if has_customer or RouteChecks.runs_inference_checks(route):
             key_metadata: Final = _KEY_METADATA_ADAPTER.validate_python(
                 getattr(user_api_key_auth_obj, "metadata", None) or {}
@@ -4794,6 +4795,9 @@ async def _run_post_custom_auth_checks(
     else:
         await _resolve_latest_alias_model(request_data, valid_token, request, route)
 
+    await settle_watsonx_pass_through_pick(
+        valid_token, request_data, route, request, llm_router, prisma_client, user_api_key_cache
+    )
     current_model = get_model_from_request_context(
         request_data=request_data,
         route=route,

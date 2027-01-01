@@ -3881,6 +3881,7 @@ def get_model_from_request(
 
 
 WATSONX_PASS_THROUGH_KEY_ALLOWED_MODEL_GROUP: Final = "litellm.watsonx_pass_through_key_allowed_model_group"
+WATSONX_PASS_THROUGH_MODEL_BUDGETS_PENDING: Final = "litellm.watsonx_pass_through_model_budgets_pending"
 
 
 def watsonx_pass_through_key_allowed_model_group(request: Request | None) -> str | None:
