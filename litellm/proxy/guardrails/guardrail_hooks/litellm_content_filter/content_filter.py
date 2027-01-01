@@ -1338,7 +1338,7 @@ class ContentFilterGuardrail(CustomGuardrail):
 
     def _check_category_keywords(
         self, text: str, exceptions: list[str], absent: frozenset[str] = frozenset()
-    ) -> tuple[str, str, str, ContentFilterAction] | None:
+    ) -> Iterator[tuple[str, str, str, ContentFilterAction]]:
         """
         Check text for category keywords.
 
@@ -1347,8 +1347,8 @@ class ContentFilterGuardrail(CustomGuardrail):
             exceptions: List of exception phrases to ignore
             absent: Keywords already known not to match the text
 
-        Returns:
-            Tuple of (keyword, category, severity, action) if match found, None otherwise
+        Yields:
+            Tuple of (keyword, category, severity, action) for every keyword found
         """
         text_lower: Final = text.lower()
 
@@ -1356,7 +1356,7 @@ class ContentFilterGuardrail(CustomGuardrail):
         for exception in exceptions:
             if exception in text_lower:
                 verbose_proxy_logger.debug("Exception phrase '%s' found, skipping category keyword check", exception)
-                return None
+                return
 
         # Always-block keywords are checked after exceptions.
         for keyword, (
@@ -1374,7 +1374,7 @@ class ContentFilterGuardrail(CustomGuardrail):
                 keyword_found = bool(re.search(keyword_pattern, text_lower))
             if keyword_found:
                 verbose_proxy_logger.debug("Always-block keyword '%s' found in category '%s'", keyword, category)
-                return (keyword, category, severity, action)
+                yield (keyword, category, severity, action)
 
         # Check category keywords
         for keyword, (category, severity, action) in self.category_keywords.items():
@@ -1416,8 +1416,7 @@ class ContentFilterGuardrail(CustomGuardrail):
                 verbose_proxy_logger.debug(
                     "Category keyword '%s' found in category '%s' with severity %s", keyword, category, severity
                 )
-                return (keyword, category, severity, action)
-        return None
+                yield (keyword, category, severity, action)
 
     def _category_keywords_absent_from(self, unescaped: str) -> frozenset[str]:
         """
@@ -1757,14 +1756,12 @@ class ContentFilterGuardrail(CustomGuardrail):
         absent_keywords: Final[frozenset[str]] = (
             self._category_keywords_absent_from(views[-1]) if len(keyword_views) > 1 else frozenset()
         )
-        category_keyword_match: Final = next(
-            filter(
-                None, (self._check_category_keywords(view, all_exceptions, absent_keywords) for view in keyword_views)
-            ),
-            None,
+        category_keyword_matches: Final = dict.fromkeys(
+            itertools.chain.from_iterable(
+                self._check_category_keywords(view, all_exceptions, absent_keywords) for view in keyword_views
+            )
         )
-        if category_keyword_match:
-            keyword, category_name, severity, action = category_keyword_match
+        for keyword, category_name, severity, action in category_keyword_matches:
             text = self._handle_category_keyword_match(keyword, category_name, severity, action, text, detections)
 
         scan: Final = reduce(

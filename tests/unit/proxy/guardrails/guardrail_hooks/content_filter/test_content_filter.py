@@ -2121,7 +2121,7 @@ class TestContentFilterGuardrail:
         )
 
         # Test direct method call
-        result = guardrail._check_category_keywords("fuck you", exceptions=[])
+        result = next(guardrail._check_category_keywords("fuck you", exceptions=[]), None)
 
         assert result is not None, "Should detect profanity with asterisk pattern"
         keyword, category, severity, action = result
