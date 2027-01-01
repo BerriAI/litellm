@@ -9,6 +9,7 @@ import ipaddress
 import os
 from collections.abc import Mapping
 from dataclasses import dataclass
+from functools import cache
 from typing import Any, Final
 from urllib.parse import urlparse
 
@@ -52,6 +53,15 @@ class _HopCount:
 
 
 _HopCountSetting = _HopCountUnset | _HopCountInvalid | _HopCount
+
+
+@cache
+def _warn_trusted_hops_unset() -> None:
+    verbose_proxy_logger.warning(
+        "mcp_xff_num_trusted_hops is not set, so MCP access control uses the first X-Forwarded-For address. "
+        "If your proxy appends to that header instead of replacing it, callers can fake an internal address. "
+        "Set it to the number of proxies in front of LiteLLM that add an address to the header."
+    )
 
 
 class IPAddressUtils:
@@ -370,5 +380,6 @@ class IPAddressUtils:
                         return ""
                     return client_ip
                 case _HopCountUnset():
-                    pass
+                    if use_xff is True:
+                        _warn_trusted_hops_unset()
         return get_request_ip_address(request, use_x_forwarded_for=use_xff is True)

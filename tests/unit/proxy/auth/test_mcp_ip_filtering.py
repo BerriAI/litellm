@@ -407,6 +407,47 @@ class TestXffTrustedHopsAccessControl:
         assert IPAddressUtils.is_internal_ip(result) is False
 
 
+class TestXffHopsUnsetWarning:
+    @pytest.mark.parametrize(
+        ("client_host", "settings", "expected_ip", "warnings"),
+        [
+            pytest.param("10.0.0.5", {}, "10.0.0.99, 203.0.113.9", 1, id="hops-unset"),
+            pytest.param("10.0.0.5", {"mcp_xff_num_trusted_hops": 1}, "203.0.113.9", 0, id="hops-set"),
+            pytest.param("203.0.113.5", {}, "203.0.113.5", 0, id="untrusted-peer"),
+            pytest.param("10.0.0.5", {"use_x_forwarded_for": "false"}, "10.0.0.5", 0, id="header-not-used"),
+        ],
+    )
+    def test_warns_once_only_when_the_first_address_decides_access(
+        self,
+        caplog: pytest.LogCaptureFixture,
+        client_host: str,
+        settings: dict[str, object],
+        expected_ip: str,
+        warnings: int,
+    ) -> None:
+        ip_mod._warn_trusted_hops_unset.cache_clear()
+        general_settings: Final = {
+            "use_x_forwarded_for": True,
+            "mcp_trusted_proxy_ranges": ["10.0.0.0/8"],
+            **settings,
+        }
+
+        with caplog.at_level(logging.DEBUG, logger=verbose_proxy_logger.name):
+            resolved: Final = [
+                IPAddressUtils.get_mcp_client_ip(
+                    _make_request(client_host, "10.0.0.99, 203.0.113.9"), general_settings=general_settings
+                )
+                for _ in range(2)
+            ]
+
+        assert resolved == [expected_ip, expected_ip]
+        assert [
+            record.levelno
+            for record in caplog.records
+            if "mcp_xff_num_trusted_hops is not set" in record.getMessage()
+        ] == [logging.WARNING] * warnings
+
+
 class TestXffPresentButDisabledWarning:
     """When an XFF header arrives but use_x_forwarded_for is off, the proxy must
     warn (the internal-only check is silently trusting the load balancer's IP)
