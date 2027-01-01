@@ -1,6 +1,5 @@
 """Native tools backed by the same memory operations as /v1/memory."""
 
-import json
 from collections.abc import Mapping, Sequence
 from typing import Final
 
@@ -11,6 +10,7 @@ from pydantic import BaseModel, ValidationError
 import litellm
 from litellm._uuid import uuid
 from litellm.proxy._types import UserAPIKeyAuth
+from litellm.proxy.mcp_server.result_conversion import tool_result_json
 from litellm.proxy.memory import scoped
 from litellm.types.mcp import MCPAuth, MCPTransport
 from litellm.types.mcp_server.mcp_server_manager import BuiltinToolServer
@@ -114,7 +114,7 @@ async def memory_definitions(key: UserAPIKeyAuth | None, scoped_to: Sequence[str
 
 
 def _result(value: object, *, error: bool = False) -> CallToolResult:
-    return CallToolResult(content=[TextContent(type="text", text=json.dumps(value))], is_error=error)
+    return CallToolResult(content=[TextContent(type="text", text=tool_result_json(value))], is_error=error)
 
 
 async def dispatch_memory_tool(
