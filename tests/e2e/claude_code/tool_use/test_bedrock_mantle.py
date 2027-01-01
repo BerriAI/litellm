@@ -46,7 +46,7 @@ BEDROCK_MANTLE_MODELS = [
     "gpt-6-2-sol-bedrock-mantle",
     "gpt-6-1-terra-bedrock-mantle",
     "gpt-6-luna-bedrock-mantle",
-    "gpt-6-2-astra-bedrock-mantle",
+    "gpt-6-3-astra-bedrock-mantle",
 ]
 
 TOOL_USE_PROMPT = (
