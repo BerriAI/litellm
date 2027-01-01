@@ -23,6 +23,17 @@ OpenAI keys from its secrets, Azure Foundry and Vertex from the QA
 vault, and Bedrock from an AWS profile on the machine. The
 GPT columns need `COMPAT_OPENAI_GPT_CELLS=1` and `COMPAT_MANTLE_CELLS=1`.
 
+The daily run reserves the proxy's `/azure` fallback for Foundry. It
+uses `AZURE_AI_API_BASE` and `AZURE_AI_API_KEY` for that route and keeps
+`AZURE_API_BASE` and `AZURE_API_KEY` on the Azure OpenAI deployments in
+the disposable config. When running pytest against your own proxy, set
+`COMPAT_FOUNDRY_PASSTHROUGH=1` if its Azure fallback targets the Foundry
+`/anthropic` endpoint. Shared stage proxies can keep the Azure OpenAI fallback.
+
+Full runs require a result for every Claude cell before publishing. A
+product failure is a result, as is an explicit `not_applicable`. Use
+`SKIP_PUBLISH=1` with `PYTEST_K` for a partial diagnostic run.
+
 ## Layout
 
 | File | Purpose |
