@@ -22,6 +22,7 @@ import warnings
 from collections.abc import AsyncGenerator, AsyncIterator, Callable, Coroutine, Mapping
 from dataclasses import dataclass
 from datetime import datetime
+from pathlib import Path
 from threading import Event
 from types import MappingProxyType
 from typing import Any, Final, Literal, cast
@@ -44,12 +45,17 @@ from litellm.litellm_core_utils.litellm_logging import Logging
 from litellm.litellm_core_utils.logging_worker import GLOBAL_LOGGING_WORKER
 from litellm.litellm_core_utils.streaming_handler import CustomStreamWrapper
 from litellm.proxy._types import UserAPIKeyAuth
-from litellm.proxy.common_request_processing import ProxyBaseLLMRequestProcessing
+from litellm.proxy.common_request_processing import (
+    ProxyBaseLLMRequestProcessing,
+    _hold_stream_success_until_armed,
+    _release_stream_success_held_by,
+)
 from litellm.proxy.common_utils.user_api_key_cache import UserApiKeyCache
 from litellm.proxy.db.db_spend_update_writer import DBSpendUpdateWriter
 from litellm.proxy.guardrails.guardrail_hooks.custom_code.custom_code_guardrail import CustomCodeGuardrail
 from litellm.proxy.hooks.proxy_track_cost_callback import ProxyDBLogger
 from litellm.proxy.utils import ProxyLogging
+from litellm.responses.mcp.parked_stream_dispatch import PARKED_DISPATCH, DeferredStreamRelease
 from litellm.responses.streaming_iterator import drain_logging_tasks
 from litellm.types.caching import DEFAULT_CACHING_SUPPORTED_CALL_TYPES, CachingSupportedCallTypes, LiteLLMCacheType
 from litellm.types.guardrails import GuardrailEventHooks
@@ -1351,6 +1357,238 @@ async def test_a_native_responses_stream_a_guardrail_blocks_mid_stream_with_an_i
     assert len(failure_rows) == 1
 
 
+def _chatgpt_reply_stream(identity: str, *, with_deltas: bool = True) -> str:
+    message: Final = {
+        "type": "message",
+        "id": f"msg_{identity}",
+        "status": "completed",
+        "role": "assistant",
+        "content": [{"type": "output_text", "text": "Hello there", "annotations": []}],
+    }
+    response: Final = {"id": identity, "object": "response", "created_at": 1, "model": "gpt-6-luna", "output": []}
+    events: Final = (
+        {"type": "response.created", "sequence_number": 0, "response": {**response, "status": "in_progress"}},
+        {
+            "type": "response.output_text.delta",
+            "sequence_number": 1,
+            "item_id": f"msg_{identity}",
+            "output_index": 0,
+            "content_index": 0,
+            "delta": "Hello there",
+        },
+        {
+            "type": "response.completed",
+            "sequence_number": 2,
+            "response": {
+                **response,
+                "status": "completed",
+                "output": [message],
+                "usage": {"input_tokens": 11, "output_tokens": 4, "total_tokens": 15},
+            },
+        },
+    )
+    sent: Final = events if with_deltas else tuple(event for event in events if event["type"] != "response.output_text.delta")
+    return "".join(f"event: {event['type']}\ndata: {json.dumps(event)}\n\n" for event in sent)
+
+
+def _serve_chatgpt_reply(
+    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch, tmp_path: Path, reply: str
+) -> None:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    monkeypatch.setenv("DISABLE_AIOHTTP_TRANSPORT", "True")
+    monkeypatch.setenv("CHATGPT_TOKEN_DIR", str(tmp_path))
+    monkeypatch.setenv("CHATGPT_API_BASE", "https://chatgpt-deferred.test")
+    (tmp_path / "auth.json").write_text(
+        json.dumps({"access_token": "chatgpt-deferred-token", "account_id": "acct-deferred", "expires_at": 4102444800})
+    )
+    litellm.in_memory_llm_clients_cache.flush_cache()
+    respx_mock.post("https://chatgpt-deferred.test/responses").mock(
+        return_value=httpx.Response(200, headers={"content-type": "text/event-stream"}, text=reply)
+    )
+
+
+async def _chatgpt_stream_with_deferred_dispatch(
+    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch, tmp_path: Path, logging_obj: Logging
+) -> object:
+    _serve_chatgpt_reply(respx_mock, monkeypatch, tmp_path, _chatgpt_reply_stream("resp_chatgpt_deferred"))
+    stream: Final = await litellm.acompletion(
+        model="chatgpt/gpt-6-luna",
+        messages=[{"role": "user", "content": "hi"}],
+        stream=True,
+        litellm_logging_obj=logging_obj,
+    )
+    ProxyBaseLLMRequestProcessing(data={"model": "chatgpt/gpt-6-luna", "metadata": {}})._arm_deferred_stream_dispatch(
+        response=stream,
+        route_type="acompletion",
+        user_api_key_dict=UserAPIKeyAuth(api_key="test"),
+        logging_obj=logging_obj,
+    )
+    return stream
+
+
+def _chatgpt_logging_obj(*callbacks: CustomLogger) -> Logging:
+    return Logging(
+        model="chatgpt/gpt-6-luna",
+        messages=[{"role": "user", "content": "hi"}],
+        stream=True,
+        call_type="acompletion",
+        start_time=datetime.now(),
+        litellm_call_id="chatgpt-deferred-stream",
+        function_id="chatgpt-deferred-stream",
+        dynamic_async_success_callbacks=list(callbacks),
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("guardrail_blocks_the_finish_frame", "success_logs"),
+    ((True, 0), (False, 1)),
+    ids=("blocked_at_the_finish_frame", "finished"),
+)
+async def test_chatgpt_chat_stream_logs_success_only_after_the_post_call_guardrails_pass(
+    respx_mock: respx.MockRouter,
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    guardrail_blocks_the_finish_frame: bool,
+    success_logs: int,
+):
+    """A post_call guardrail that blocks a chatgpt/ chat stream at its finish frame bills the call on the failure
+    row, so the stream must not log a success of its own as well or the key pays twice"""
+    recorder: Final = _RecordingLogger()
+    logging_obj: Final = _chatgpt_logging_obj(recorder)
+
+    with patch("litellm.callbacks", []):
+        stream: Final = await _chatgpt_stream_with_deferred_dispatch(respx_mock, monkeypatch, tmp_path, logging_obj)
+        async for chunk in stream:
+            if guardrail_blocks_the_finish_frame and chunk.choices and chunk.choices[0].finish_reason is not None:
+                break
+        if not guardrail_blocks_the_finish_frame:
+            ProxyLogging.fire_deferred_stream_logging({"litellm_logging_obj": logging_obj})
+        await drain_logging_tasks()
+        await _wait_until(lambda: recorder.success_calls > success_logs)
+
+    assert recorder.success_calls == success_logs
+
+
+class _ReplyRecordingGuardrail(CustomGuardrail):
+    def __init__(self) -> None:
+        super().__init__(guardrail_name="reply-recorder", default_on=True, event_hook=GuardrailEventHooks.post_call)
+        self.replies: tuple[str | None, ...] = ()
+
+    async def async_post_call_success_hook(
+        self, data: dict, user_api_key_dict: UserAPIKeyAuth, response: litellm.ModelResponse
+    ) -> litellm.ModelResponse:
+        self.replies = (*self.replies, response.choices[0].message.content)
+        return response
+
+
+@pytest.mark.asyncio
+async def test_post_call_guardrail_checks_a_finished_chatgpt_chat_stream(
+    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+):
+    guardrail: Final = _ReplyRecordingGuardrail()
+    recorder: Final = _RecordingLogger()
+    logging_obj: Final = _chatgpt_logging_obj(recorder)
+
+    with patch("litellm.callbacks", [guardrail]):
+        stream: Final = await _chatgpt_stream_with_deferred_dispatch(respx_mock, monkeypatch, tmp_path, logging_obj)
+        async for _ in stream:
+            pass
+        ProxyLogging.fire_deferred_stream_logging({"litellm_logging_obj": logging_obj})
+        await drain_logging_tasks()
+        await _wait_until(lambda: recorder.success_calls > 0)
+
+    assert guardrail.replies == ("Hello there",)
+    assert recorder.success_calls == 1
+
+
+async def _router_stream_of_a_chatgpt_reply_without_deltas(
+    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch, tmp_path: Path, logging_obj: Logging
+) -> tuple[object, DeferredStreamRelease]:
+    _serve_chatgpt_reply(
+        respx_mock, monkeypatch, tmp_path, _chatgpt_reply_stream("resp_chatgpt_held", with_deltas=False)
+    )
+    router: Final = litellm.Router(
+        model_list=[{"model_name": "chatgpt-luna", "litellm_params": {"model": "chatgpt/gpt-6-luna"}}]
+    )
+    hold: Final = _hold_stream_success_until_armed(logging_obj)
+    stream: Final = await router.acompletion(
+        model="chatgpt-luna",
+        messages=[{"role": "user", "content": "hi"}],
+        stream=True,
+        litellm_logging_obj=logging_obj,
+    )
+    return stream, hold
+
+
+@pytest.mark.asyncio
+async def test_a_success_logged_while_the_router_reads_the_first_chunk_waits_for_the_post_call_guardrails(
+    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+):
+    """A reply with no delta events finishes the inner Responses stream while the router reads the first chunk,
+    so its success must wait for the guardrails, or a guardrail that blocks the stream bills the key twice"""
+    recorder: Final = _RecordingLogger()
+    logging_obj: Final = _chatgpt_logging_obj(recorder)
+
+    with patch("litellm.callbacks", []):
+        stream, hold = await _router_stream_of_a_chatgpt_reply_without_deltas(
+            respx_mock, monkeypatch, tmp_path, logging_obj
+        )
+        ProxyBaseLLMRequestProcessing(data={"model": "chatgpt-luna", "metadata": {}})._arm_deferred_stream_dispatch(
+            response=stream,
+            route_type="acompletion",
+            user_api_key_dict=UserAPIKeyAuth(api_key="test"),
+            logging_obj=logging_obj,
+        )
+        _release_stream_success_held_by(logging_obj, hold)
+        async for chunk in stream:
+            if chunk.choices and chunk.choices[0].finish_reason is not None:
+                break
+        await drain_logging_tasks()
+        await _wait_until(lambda: recorder.success_calls > 0)
+
+    assert recorder.success_calls == 0
+
+
+@pytest.mark.asyncio
+async def test_a_success_held_while_the_router_reads_the_first_chunk_is_logged_when_nothing_defers_it(
+    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+):
+    recorder: Final = _RecordingLogger()
+    logging_obj: Final = _chatgpt_logging_obj(recorder)
+    GLOBAL_LOGGING_WORKER.start()
+
+    with patch("litellm.callbacks", []):
+        _, hold = await _router_stream_of_a_chatgpt_reply_without_deltas(respx_mock, monkeypatch, tmp_path, logging_obj)
+        _release_stream_success_held_by(logging_obj, hold)
+        await drain_logging_tasks()
+        await GLOBAL_LOGGING_WORKER.flush()
+        await _wait_until(lambda: recorder.success_calls > 0)
+
+    assert recorder.success_calls == 1
+
+
+@pytest.mark.asyncio
+async def test_a_held_chat_stream_success_is_logged_on_its_request_when_nothing_defers_it():
+    recorder: Final = _RecordingLogger()
+    logging_obj: Final = _chatgpt_logging_obj(recorder)
+    assembled: Final = litellm.ModelResponse(
+        id="chatcmpl-held",
+        model="chatgpt/gpt-6-luna",
+        choices=[{"index": 0, "message": {"role": "assistant", "content": "Hello there"}, "finish_reason": "stop"}],
+        usage={"prompt_tokens": 11, "completion_tokens": 4, "total_tokens": 15},
+    )
+
+    with patch("litellm.callbacks", []):
+        hold: Final = _hold_stream_success_until_armed(logging_obj)
+        setattr(logging_obj, PARKED_DISPATCH, (assembled, False))
+        _release_stream_success_held_by(logging_obj, hold)
+        await drain_logging_tasks()
+        await _wait_until(lambda: recorder.success_calls > 0)
+
+    assert recorder.success_calls == 1
+
+
 # ---------------------------------------------------------------------------
 # 4. Non-streaming: deferred success log is suppressed when guardrail raises
 # ---------------------------------------------------------------------------
@@ -2630,3 +2868,50 @@ class TestArmDeferredStreamDispatch:
         )
 
         assert logging_obj._on_deferred_stream_complete is None
+
+
+@pytest.mark.asyncio
+async def test_a_chatgpt_stream_priced_by_its_deployment_logs_its_input_and_output_costs_apart_after_the_guardrails(
+    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+):
+    """litellm's own bill on the terminal usage must not read back as a charge ChatGPT reported, or the deferred
+    success row books the whole cost as output for a model the cost map does not price"""
+    recorder: Final = _RecordingLogger()
+    logging_obj: Final = _chatgpt_logging_obj(recorder)
+    _serve_chatgpt_reply(respx_mock, monkeypatch, tmp_path, _chatgpt_reply_stream("resp_chatgpt_priced"))
+    monkeypatch.setattr(proxy_server, "proxy_logging_obj", ProxyLogging(user_api_key_cache=UserApiKeyCache()))
+    request_data: Final[dict[str, object]] = {"model": "chatgpt-luna", "litellm_logging_obj": logging_obj}
+    user_api_key_dict: Final = UserAPIKeyAuth(request_route="/v1/chat/completions")
+    router: Final = litellm.Router(
+        model_list=[
+            {
+                "model_name": "chatgpt-luna",
+                "litellm_params": {
+                    "model": "chatgpt/gpt-6-luna",
+                    "input_cost_per_token": 1e-7,
+                    "output_cost_per_token": 5e-7,
+                },
+            }
+        ]
+    )
+    GLOBAL_LOGGING_WORKER.start()
+
+    with patch("litellm.callbacks", []):
+        stream: Final = await router.acompletion(
+            model="chatgpt-luna", messages=[{"role": "user", "content": "hi"}], stream=True, litellm_logging_obj=logging_obj
+        )
+        ProxyBaseLLMRequestProcessing(data=request_data)._arm_deferred_stream_dispatch(
+            stream, "acompletion", user_api_key_dict, logging_obj
+        )
+        running_before: Final = frozenset(asyncio.all_tasks())
+        frames: Final = proxy_server.async_data_generator(stream, user_api_key_dict, request_data)
+        async for _ in frames:
+            pass
+        await frames.aclose()
+        await _settle_stream_logging(running_before)
+        await _wait_until(lambda: recorder.success_calls > 0)
+
+    assert recorder.standard_logging_object is not None
+    breakdown: Final = recorder.standard_logging_object["cost_breakdown"]
+    assert breakdown is not None
+    assert (breakdown["input_cost"], breakdown["output_cost"]) == pytest.approx((11 * 1e-7, 4 * 5e-7))

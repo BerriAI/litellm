@@ -17,7 +17,6 @@ from ..common_utils import (
     get_chatgpt_request_credential,
     strip_chatgpt_client_credential_headers,
 )
-from .streaming_utils import ChatGPTToolCallNormalizer
 
 
 class ChatGPTConfig(OpenAIConfig):
@@ -113,9 +112,6 @@ class ChatGPTConfig(OpenAIConfig):
         session_id: Final = ensure_chatgpt_session_id(litellm_params)
         default_headers: Final = get_chatgpt_default_headers(resolved_api_key or "", account_id, session_id)
         return {**default_headers, **validated_headers}
-
-    def post_stream_processing(self, stream: object) -> ChatGPTToolCallNormalizer:
-        return ChatGPTToolCallNormalizer(stream)
 
     def map_openai_params(
         self,
