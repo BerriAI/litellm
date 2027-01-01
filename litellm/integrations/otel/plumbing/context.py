@@ -578,6 +578,30 @@ def reset_request_destinations(token: "Token[tuple[OtelDestination, ...]]") -> N
     _request_destinations.reset(token)
 
 
+GENERIC_OTEL_NAMES: Final = frozenset(("otel", "opentelemetry"))
+
+_request_disabled_backends: Final[ContextVar[frozenset[str]]] = ContextVar(
+    "litellm_otel_request_disabled_backends", default=frozenset()
+)
+
+
+def set_request_disabled_backends(names: frozenset[str]) -> Token[frozenset[str]]:
+    return _request_disabled_backends.set(names)
+
+
+def reset_request_disabled_backends(token: Token[frozenset[str]]) -> None:
+    _request_disabled_backends.reset(token)
+
+
+def request_disabled_backends() -> frozenset[str]:
+    return _request_disabled_backends.get()
+
+
+def request_disables(names: frozenset[str]) -> bool:
+    """Whether this request turned off a backend that answers to any of ``names``."""
+    return not names.isdisjoint(_request_disabled_backends.get())
+
+
 _request_user_id: Final[ContextVar[str | None]] = ContextVar("litellm_otel_request_user_id", default=None)
 
 

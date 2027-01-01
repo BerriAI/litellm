@@ -1,3 +1,4 @@
+from collections.abc import Iterable
 from types import MappingProxyType
 from typing import Final, List, Optional
 
@@ -11,11 +12,49 @@ from litellm.litellm_core_utils.llm_request_utils import (
 )
 from litellm.types.utils import StandardCallbackDynamicParams
 
-_DISABLE_ALIASES: Final = MappingProxyType({"s3_v2": frozenset({"s3"}), "aws_sqs": frozenset({"sqs"})})
+_DISABLE_ALIASES: Final = MappingProxyType(
+    {
+        "s3_v2": frozenset({"s3"}),
+        "aws_sqs": frozenset({"sqs"}),
+        "generic_api": frozenset({"custom_callback_api"}),
+    }
+)
 
 
 def _is_listed(callback_name: str, disabled_callbacks: List[str]) -> bool:
     return any(name in disabled_callbacks for name in {callback_name, *_DISABLE_ALIASES.get(callback_name, ())})
+
+
+def _lowercase_names(listed: Iterable[object]) -> List[str]:
+    return [name.strip().lower() for name in listed if isinstance(name, str)]
+
+
+def _is_another_callback_on_the_generic_api_class(callback: CustomLogger | CustomLoggerV2) -> bool:
+    """Whether ``callback`` is a ``GenericAPILogger`` built for sumologic, rubrik or a ``callback_settings`` entry
+    rather than for the ``generic_api`` callback, which the UI calls ``custom_callback_api``."""
+    from litellm.integrations.generic_api.generic_api_callback import GenericAPILogger
+    from litellm.litellm_core_utils.logging_callback_manager import generic_api_logger_name
+
+    return isinstance(callback, GenericAPILogger) and generic_api_logger_name(callback) not in (
+        None,
+        "generic_api",
+        "custom_callback_api",
+    )
+
+
+def _names_answered_to(callback: CustomLogger | CustomLoggerV2) -> frozenset[str]:
+    from litellm.integrations.opentelemetry import OpenTelemetry
+    from litellm.litellm_core_utils.custom_logger_registry import CustomLoggerRegistry
+
+    registered: Final = CustomLoggerRegistry.get_callback_str_from_class_type(type(callback))
+    unnamed: Final = "otel" if type(callback) is OpenTelemetry else None
+    configured: Final = (callback.callback_name or unnamed) if isinstance(callback, OpenTelemetry) else None
+    aliases: Final = (
+        frozenset[str]()
+        if _is_another_callback_on_the_generic_api_class(callback)
+        else _DISABLE_ALIASES.get(registered or "", frozenset[str]())
+    )
+    return frozenset(name.lower() for name in (registered, configured, *aliases) if name)
 
 
 class EnterpriseCallbackControls:
@@ -35,10 +74,6 @@ class EnterpriseCallbackControls:
             Returns:
                 bool: True if the callback should be disabled, False otherwise
             """
-            from litellm.litellm_core_utils.custom_logger_registry import (
-                CustomLoggerRegistry,
-            )
-
             try:
                 disabled_callbacks = EnterpriseCallbackControls.get_disabled_callbacks(litellm_params, standard_callback_dynamic_params)
                 if disabled_callbacks is not None:
@@ -54,10 +89,9 @@ class EnterpriseCallbackControls:
                             verbose_logger.debug(f"Not logging to {callback} because it is disabled via {X_LITELLM_DISABLE_CALLBACKS}")
                             return True
                     elif isinstance(callback, CustomLogger | CustomLoggerV2):
-                        # get the string name of the callback
-                        callback_str = CustomLoggerRegistry.get_callback_str_from_class_type(callback.__class__)
-                        if callback_str is not None and _is_listed(callback_str.lower(), disabled_callbacks):
-                            verbose_logger.debug(f"Not logging to {callback_str} because it is disabled via {X_LITELLM_DISABLE_CALLBACKS}")
+                        names: Final = _names_answered_to(callback)
+                        if not names.isdisjoint(disabled_callbacks):
+                            verbose_logger.debug(f"Not logging to {sorted(names)} because it is disabled via {X_LITELLM_DISABLE_CALLBACKS}")
                             return True
                 return False
             except Exception as e:
@@ -76,7 +110,7 @@ class EnterpriseCallbackControls:
         if header is None and stored is None:
             return None
         from_header: Final = [cb.strip().lower() for cb in header.split(",")] if header is not None else []
-        return list(dict.fromkeys([*from_header, *(stored or [])]))
+        return list(dict.fromkeys([*from_header, *_lowercase_names(stored or ())]))
 
     @staticmethod
     def _should_allow_dynamic_callback_disabling():

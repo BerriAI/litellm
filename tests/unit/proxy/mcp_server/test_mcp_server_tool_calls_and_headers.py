@@ -9760,14 +9760,17 @@ async def test_stateful_mcp_tool_call_uses_current_requests_otel_destinations(_m
     from litellm.integrations.otel.model.destination import OtelDestination
     from litellm.integrations.otel.plumbing.context import (
         request_destinations,
+        request_disabled_backends,
         reset_request_destinations,
+        reset_request_disabled_backends,
         set_request_destinations,
+        set_request_disabled_backends,
     )
     from litellm.proxy.mcp_server.mcp_server_manager import (
         global_mcp_server_manager,
     )
     from litellm.proxy.mcp_server.server import (
-        _MCP_DESTINATIONS_SCOPE_KEY,
+        _otel_publish_request_destinations_on_scope,
         mcp_server_tool_call,
         set_auth_context,
     )
@@ -9787,6 +9790,7 @@ async def test_stateful_mcp_tool_call_uses_current_requests_otel_destinations(_m
 
     async def observe_destinations() -> str:
         assert request_destinations() == (current_destination,)
+        assert request_disabled_backends() == {"langfuse_otel"}
         return "ok"
 
     global_mcp_server_manager.registry[server.server_id] = server
@@ -9798,17 +9802,27 @@ async def test_stateful_mcp_tool_call_uses_current_requests_otel_destinations(_m
         handler=observe_destinations,
     )
     set_auth_context(None, raw_headers={})
+    scope = {}
+
+    def publish_current_request() -> None:
+        set_request_destinations((current_destination,))
+        set_request_disabled_backends(frozenset({"langfuse_otel"}))
+        _otel_publish_request_destinations_on_scope(scope)
+
+    contextvars.copy_context().run(publish_current_request)
     destinations_token = set_request_destinations((initialized_destination,))
-    scope = {_MCP_DESTINATIONS_SCOPE_KEY: (current_destination,)}
+    disabled_token = set_request_disabled_backends(frozenset({"arize"}))
     current_request_context = _mcp_request_ctx(request=SimpleNamespace(scope=scope))
     request_token = active_mcp_request_ctx_var.set(current_request_context)
     try:
         result = await mcp_server_tool_call(current_request_context, _call_tool_params("otelcontext-observe", {}))
         assert result.is_error is False
         assert request_destinations() == (initialized_destination,)
+        assert request_disabled_backends() == {"arize"}
     finally:
         active_mcp_request_ctx_var.reset(request_token)
         reset_request_destinations(destinations_token)
+        reset_request_disabled_backends(disabled_token)
         global_mcp_tool_registry.tools.pop("otelcontext-observe", None)
         global_mcp_server_manager.registry.pop(server.server_id, None)
         global_mcp_server_manager.tool_name_to_mcp_server_name_mapping.pop("otelcontext-observe", None)

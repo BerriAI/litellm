@@ -21,6 +21,14 @@ _generic_api_logger_cache: Final[dict[str, GenericAPILogger]] = {}
 _callback_lists_lock: Final = threading.RLock()
 
 
+def generic_api_logger_name(logger: GenericAPILogger) -> str | None:
+    """The callback ``logger`` was built for, such as sumologic or a ``callback_settings`` entry, or ``None`` when it
+    was built without one."""
+    return logger.callback_name or next(
+        (name for name, cached in tuple(_generic_api_logger_cache.items()) if cached is logger), None
+    )
+
+
 def _v2_companion(callback: object) -> CustomLoggerV2 | None:
     companion: Final[object] = getattr(callback, "v2_companion", None)
     return companion if isinstance(companion, CustomLoggerV2) else None

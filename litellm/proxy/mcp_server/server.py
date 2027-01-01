@@ -14,7 +14,17 @@ import re
 import time
 import types
 from collections import Counter
-from collections.abc import AsyncGenerator, AsyncIterator, Callable, Coroutine, Iterable, Mapping, Sequence, Set
+from collections.abc import (
+    AsyncGenerator,
+    AsyncIterator,
+    Callable,
+    Coroutine,
+    Generator,
+    Iterable,
+    Mapping,
+    Sequence,
+    Set,
+)
 from copy import copy
 from dataclasses import dataclass
 from datetime import datetime
@@ -147,6 +157,7 @@ _MCP_ROUTING_PEEK_MAX_BYTES: Final = 4096
 # ASGI scope keys carrying OTel request state into a stateful MCP message handler.
 _MCP_TRANSPORT_SPAN_SCOPE_KEY: Final = "litellm_otel_transport_span"
 _MCP_DESTINATIONS_SCOPE_KEY: Final = "litellm_otel_request_destinations"
+_MCP_DISABLED_BACKENDS_SCOPE_KEY: Final = "litellm_otel_request_disabled_backends"
 _MCP_REQUEST_AUTH_SNAPSHOT: Final = "litellm_mcp_request_auth_snapshot"
 _MCP_SSE_MESSAGE_TEAM_ID: Final = "litellm_mcp_sse_message_team_id"
 _USE_SSE_CONNECTION_TEAM: Final = object()
@@ -159,6 +170,7 @@ class _UnscopedSseTeamHeader:
 
 _MCP_PROTOCOL_VERSION_HEADER: Final = b"mcp-protocol-version"
 _DECODED_JSON: Final = TypeAdapter(object)
+_CALLBACK_NAMES: Final = TypeAdapter(frozenset[str])
 
 
 def reject_disallowed_mcp_origin(request: StarletteRequest) -> None:
@@ -456,9 +468,14 @@ def _otel_reset_mcp_transport_span(token: object) -> None:
 
 def _otel_publish_request_destinations_on_scope(scope: Scope) -> None:
     try:
-        from litellm.integrations.otel.plumbing.context import request_destinations
+        from litellm.integrations.otel.plumbing.context import request_destinations, request_disabled_backends
 
-        scope[_MCP_DESTINATIONS_SCOPE_KEY] = request_destinations()
+        scope.update(
+            {
+                _MCP_DESTINATIONS_SCOPE_KEY: request_destinations(),
+                _MCP_DISABLED_BACKENDS_SCOPE_KEY: request_disabled_backends(),
+            }
+        )
     except ImportError:
         return
 
@@ -490,6 +507,25 @@ def _otel_reset_mcp_request_destinations(token: object) -> None:
         reset_request_destinations(token)
     except ImportError:
         return
+
+
+@contextlib.contextmanager
+def _otel_mcp_request_disabled_backends(req_ctx: object) -> Generator[None]:
+    """Hold this message's spans to the callbacks its own request disabled, not the ones the session opened with."""
+    disabled: Final = _otel_value_from_message_scope(req_ctx, _MCP_DISABLED_BACKENDS_SCOPE_KEY)
+    if disabled is None:
+        yield
+        return
+    from litellm.integrations.otel.plumbing.context import (
+        reset_request_disabled_backends,
+        set_request_disabled_backends,
+    )
+
+    token: Final = set_request_disabled_backends(_CALLBACK_NAMES.validate_python(disabled))
+    try:
+        yield
+    finally:
+        reset_request_disabled_backends(token)
 
 
 def _proxy_exception_to_http_exception(exc: ProxyException) -> HTTPException:
@@ -980,6 +1016,7 @@ if MCP_AVAILABLE:
                     _otel_reset_mcp_transport_span, _otel_set_mcp_transport_span(_otel_transport_span_from_message(ctx))
                 )
                 cleanup.callback(_otel_reset_mcp_request_destinations, _otel_set_mcp_request_destinations(ctx))
+                cleanup.enter_context(_otel_mcp_request_disabled_backends(ctx))
             request: Final[object] = getattr(ctx, "request", None)
             (
                 auth,

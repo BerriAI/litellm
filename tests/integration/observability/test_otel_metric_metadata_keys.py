@@ -5,6 +5,7 @@ number of label sets carrying those values and records the rest without the list
 from __future__ import annotations
 
 import functools
+import os
 import threading
 import uuid
 from concurrent.futures import ThreadPoolExecutor
@@ -17,9 +18,10 @@ from typing import Final
 
 import pytest
 import yaml
-from integration._support.client import Gateway, eventually, gateway_from_environment
+from integration._support.client import Gateway, eventually, gateway_from_environment, held
 from integration._support.process import owned_proxy_process
 from integration._support.wire import Reply, Request, Wire, wire_server
+from opentelemetry.proto.collector.logs.v1.logs_service_pb2 import ExportLogsServiceRequest
 from opentelemetry.proto.collector.metrics.v1.metrics_service_pb2 import ExportMetricsServiceRequest
 from opentelemetry.proto.metrics.v1.metrics_pb2 import Metric, ResourceMetrics
 from pydantic import JsonValue, TypeAdapter
@@ -46,6 +48,7 @@ class Datapoint:
 class _Recorded:
     lock: threading.Lock = field(default_factory=threading.Lock)
     datapoints: list[Datapoint] = field(default_factory=list)
+    event_traces: list[str] = field(default_factory=list)
 
 
 def _metric_datapoints(metric: Metric) -> Iterator[Datapoint]:
@@ -64,6 +67,12 @@ def _export_datapoints(export: ExportMetricsServiceRequest) -> Iterator[Datapoin
         yield from _resource_datapoints(resource)
 
 
+def _event_traces(export: ExportLogsServiceRequest) -> Iterator[str]:
+    for resource in export.resource_logs:
+        for scope in resource.scope_logs:
+            yield from (record.trace_id.hex() for record in scope.log_records)
+
+
 class _MetricsHandler(BaseHTTPRequestHandler):
     def __init__(self, *args: object, recorded: _Recorded, **kwargs: object) -> None:
         self._recorded: Final = recorded
@@ -76,6 +85,10 @@ class _MetricsHandler(BaseHTTPRequestHandler):
             points: Final = tuple(_export_datapoints(export))
             with self._recorded.lock:
                 self._recorded.datapoints.extend(points)
+        if self.path.endswith("/v1/logs"):
+            traces: Final = tuple(_event_traces(ExportLogsServiceRequest.FromString(body)))
+            with self._recorded.lock:
+                self._recorded.event_traces.extend(traces)
         self.send_response(200)
         self.send_header("content-length", "0")
         self.end_headers()
@@ -92,6 +105,10 @@ class MetricsSink:
     def datapoints(self) -> tuple[Datapoint, ...]:
         with self.recorded.lock:
             return tuple(self.recorded.datapoints)
+
+    def event_traces(self) -> frozenset[str]:
+        with self.recorded.lock:
+            return frozenset(self.recorded.event_traces)
 
 
 @contextmanager
@@ -172,6 +189,8 @@ def _owned_rig(directory: Path, keys: tuple[str, ...]) -> Iterator[Rig]:
             {
                 "LITELLM_OTEL_V2": "1",
                 "LITELLM_OTEL_INTEGRATION_ENABLE_METRICS": "true",
+                "LITELLM_OTEL_INTEGRATION_ENABLE_EVENTS": "true",
+                "OTEL_BLRP_SCHEDULE_DELAY": "200",
                 "OTEL_METRIC_EXPORT_INTERVAL": "1000",
                 "NO_PROXY": "127.0.0.1,localhost",
             },
@@ -270,6 +289,46 @@ def test_request_without_the_key_records_no_label(rig: Rig) -> None:
         )
 
     assert [point.attributes.get(COMPONENT) for point in unlabelled] == [None] * len(unlabelled), unlabelled
+
+
+@pytest.mark.parametrize("name", ["otel", "opentelemetry"])
+def test_a_key_that_disabled_the_generic_exporter_records_no_metric_and_no_exception_event(rig: Rig, name: str) -> None:
+    assert os.environ.get("LITELLM_LICENSE"), (
+        "LITELLM_LICENSE must be set: disabling callbacks is an enterprise feature"
+    )
+    disabled: Final = f"disabled-{uuid.uuid4().hex}"
+    control: Final = f"control-{uuid.uuid4().hex}"
+    with rig.proxy.scenario() as scenario:
+        model: Final = scenario.model(api_base=rig.upstream.url + "/v1")
+
+        def failed_trace(key: str) -> str:
+            assert rig.send(key, model, "hi", {}) == 200
+            trace_id: Final = uuid.uuid4().hex
+            response: Final = rig.proxy.request(
+                "POST",
+                "/v1/chat/completions",
+                {"model": model, "messages": [{"role": "user", "content": FAIL_PROMPT}], "num_retries": 0},
+                key=key,
+                headers={"traceparent": f"00-{trace_id}-{uuid.uuid4().hex[:16]}-01"},
+            )
+            assert response.status_code >= 500, response.text
+            return trace_id
+
+        silent: Final = failed_trace(
+            scenario.key(key_alias=disabled, metadata={"litellm_disabled_callbacks": ["s3", name]})
+        )
+        reported: Final = failed_trace(scenario.key(key_alias=control))
+        held(
+            lambda: _carrying(rig.sink.datapoints(), control),
+            lambda found: {TOKEN_USAGE, DURATION} <= _metrics_named(found)
+            and any(ERROR_TYPE in point.attributes for point in found),
+            holding=4,
+            seconds=60,
+        )
+        eventually(rig.sink.event_traces, lambda traces: reported in traces, seconds=40)
+
+    assert _carrying(rig.sink.datapoints(), disabled) == ()
+    assert silent not in rig.sink.event_traces()
 
 
 def test_values_past_the_per_worker_limit_are_recorded_without_the_key(flood_rig: Rig) -> None:

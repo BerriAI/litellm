@@ -4175,7 +4175,9 @@ def _seed_request_destinations(user_api_key_dict: UserAPIKeyAuth, request: Reque
     tasks that close the LLM span. Best-effort: trace routing must never fail auth.
 
     ``request`` carries the headers, so a backend this request disabled with
-    ``x-litellm-disable-callbacks`` resolves to no destination.
+    ``x-litellm-disable-callbacks`` resolves to no destination. The names the key or the
+    headers disabled are anchored too, so no operator exporter for one of those backends
+    receives the rest of the request.
 
     Only destinations the published fan-out can build are anchored. Anchoring one is
     what tells the operator's exporter to hold that backend's spans back under
@@ -4188,14 +4190,21 @@ def _seed_request_destinations(user_api_key_dict: UserAPIKeyAuth, request: Reque
     """
     try:
         from litellm.integrations.otel.logger import fan_out_provider
-        from litellm.integrations.otel.plumbing.context import set_request_destinations, set_request_sampled_out
+        from litellm.integrations.otel.plumbing.context import (
+            set_request_destinations,
+            set_request_disabled_backends,
+            set_request_sampled_out,
+        )
         from litellm.integrations.otel.plumbing.providers import deliverable_destinations, sampled_out_destinations
         from litellm.proxy.litellm_pre_call_utils import (
+            _dynamically_disabled_backends,  # pyright: ignore[reportPrivateUsage]  # spans follow dispatch's opt-outs
             resolve_tenant_otel_destinations,
         )
 
+        headers: Final = safe_get_request_headers(request)
+        set_request_disabled_backends(_dynamically_disabled_backends(user_api_key_dict, headers))
         destinations: Final = deliverable_destinations(
-            resolve_tenant_otel_destinations(user_api_key_dict, safe_get_request_headers(request)),
+            resolve_tenant_otel_destinations(user_api_key_dict, headers),
             fan_out_provider(),
         )
         set_request_destinations(destinations)

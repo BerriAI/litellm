@@ -6,14 +6,17 @@ import threading
 import time
 import uuid
 from base64 import b64encode
+from collections import Counter
 from collections.abc import Mapping
 from dataclasses import replace
 from datetime import datetime, timezone
 from functools import reduce
+from itertools import chain
 from types import MappingProxyType
 from typing import Final
 
 import pytest
+from fastapi import Request
 from opentelemetry import baggage
 from opentelemetry import trace as trace_api
 from opentelemetry.context import Context, attach
@@ -73,6 +76,7 @@ from litellm.integrations.otel.plumbing.context import (
     request_user_id,
     reset_request_destinations,
     set_request_destinations,
+    set_request_disabled_backends,
     set_request_metadata,
     set_request_sampled_out,
     set_request_user_id,
@@ -2120,18 +2124,24 @@ class TestTenantSampling:
 
 
 class TestProviderWiring:
-    def test_build_tracer_provider_only_filters_when_asked(self):
-        config = OpenTelemetryV2Config(exporters=[ExporterSpec(kind="in_memory", owner=ExporterOwner.LANGFUSE_OTEL)])
-        operator = build_tracer_provider(config, tenant_overrides=True)
-        tenant = build_tracer_provider(config)
+    @pytest.mark.parametrize(("tenant_overrides", "exported"), [(True, ()), (False, ("chat gpt-4",))])
+    def test_only_an_operator_provider_stands_down_for_an_overridden_backend(
+        self, monkeypatch: pytest.MonkeyPatch, tenant_overrides: bool, exported: tuple[str, ...]
+    ) -> None:
+        exporter: Final = InMemorySpanExporter()
+        monkeypatch.setitem(otel_providers._EXPORTER_FACTORIES, "in_memory", lambda _spec: exporter)
+        config: Final = OpenTelemetryV2Config(
+            exporters=[ExporterSpec(kind="in_memory", owner=ExporterOwner.LANGFUSE_OTEL)]
+        )
+        provider: Final = build_tracer_provider(config, tenant_overrides=tenant_overrides)
 
-        def kinds(provider):
-            return [type(p).__name__ for p in provider._active_span_processor._span_processors]
+        def run() -> None:
+            set_request_destinations((LANGFUSE_DEST,))
+            emit(provider)
 
-        assert "_OverriddenBackendFilter" in kinds(operator)
-        assert "_OverriddenBackendFilter" not in kinds(tenant), "a per-tenant provider must not filter itself out"
-        assert "TenantFanOutSpanProcessor" not in kinds(operator), "delivery belongs to the published global alone"
-        assert "TenantFanOutSpanProcessor" not in kinds(tenant)
+        in_fresh_context(run)
+
+        assert tuple(span.name for span in exporter.get_finished_spans()) == exported
 
     def test_only_the_published_global_provider_delivers_to_tenants(self):
         """A second v2 logger's provider never sees the server, auth or database spans,
@@ -3919,6 +3929,319 @@ def test_same_sink_tenant_exclusions_still_require_datastore_attributes(
     finally:
         reset_request_destinations(token)
         provider.shutdown()
+
+
+class TestRequestDisabledBackends:
+    """A callback name in the request's disabled list withholds the whole request from the backend it configures,
+    and from nothing else."""
+
+    TREE: Final = ("auth", "chat gpt-4", "POST /v1/chat/completions")
+
+    @staticmethod
+    def _capture(monkeypatch: pytest.MonkeyPatch) -> _ExporterCapture:
+        capture: Final = _ExporterCapture()
+        for kind in ("in_memory", "otlp_http"):
+            monkeypatch.setitem(otel_providers._EXPORTER_FACTORIES, kind, capture.build)
+        return capture
+
+    @classmethod
+    def _emit_tree(cls, provider: TracerProvider) -> None:
+        tracer: Final = get_tracer(provider, "litellm")
+        with tracer.start_as_current_span("POST /v1/chat/completions"):
+            with tracer.start_as_current_span("auth"):
+                pass
+            with tracer.start_as_current_span("chat gpt-4"):
+                pass
+
+    @pytest.mark.parametrize("mode", ["override", "additive"])
+    @pytest.mark.parametrize(
+        ("disabled", "silent"),
+        [
+            *(pytest.param(("s3", owner.value), owner.value, id=owner.value) for owner in ExporterOwner),
+            pytest.param(("s3", "otel"), "generic", id="otel"),
+            pytest.param(("s3", "opentelemetry"), "generic", id="opentelemetry"),
+            pytest.param(("s3", "s3_v2", "langfuse"), None, id="langfuse-is-another-callback"),
+            pytest.param((), None, id="nothing-disabled"),
+        ],
+    )
+    def test_a_disabled_name_silences_only_the_exporter_it_configures(
+        self, monkeypatch: pytest.MonkeyPatch, mode: str, disabled: tuple[str, ...], silent: str | None
+    ) -> None:
+        monkeypatch.setattr(litellm, "otel_tenant_destination_mode", mode, raising=False)
+        capture: Final = self._capture(monkeypatch)
+        config: Final = OpenTelemetryV2Config(
+            exporters=(
+                ExporterSpec(kind="in_memory", headers="to=generic"),
+                *(ExporterSpec(kind="in_memory", headers=f"to={o.value}", owner=o) for o in ExporterOwner),
+            )
+        )
+        provider: Final = build_tracer_provider(config, use_simple_processor=True, tenant_overrides=True)
+
+        def run() -> None:
+            set_request_disabled_backends(frozenset(disabled))
+            self._emit_tree(provider)
+
+        in_fresh_context(run)
+
+        everyone: Final = ("generic", *(owner.value for owner in ExporterOwner))
+        assert capture.received() == {f"to={name}": self.TREE for name in everyone if name != silent}
+
+    @pytest.mark.parametrize(
+        ("callback_name", "disabled", "exported"),
+        [
+            ("langtrace", "langtrace", False),
+            ("langtrace", "otel", False),
+            ("langtrace", "signoz", True),
+            (None, "langtrace", True),
+        ],
+    )
+    def test_langtrace_answers_to_its_name_on_the_operator_exporter_it_borrows(
+        self, monkeypatch: pytest.MonkeyPatch, callback_name: str | None, disabled: str, exported: bool
+    ) -> None:
+        capture: Final = self._capture(monkeypatch)
+        logger: Final = OpenTelemetryV2(
+            OpenTelemetryV2Config(exporter="in_memory", headers="to=generic"), callback_name=callback_name
+        )
+
+        def run() -> None:
+            set_request_disabled_backends(frozenset({disabled}))
+            self._emit_tree(logger.tracer_provider)
+
+        in_fresh_context(run)
+        logger.tracer_provider.force_flush()
+
+        assert capture.received() == ({"to=generic": self.TREE} if exported else {})
+
+    @pytest.mark.parametrize(("disabled", "exported"), [("langtrace", False), ("signoz", True)])
+    def test_langtrace_answers_to_its_name_on_a_service_name_route_too(
+        self, monkeypatch: pytest.MonkeyPatch, disabled: str, exported: bool
+    ) -> None:
+        capture: Final = self._capture(monkeypatch)
+        config: Final = OpenTelemetryV2Config(exporter="in_memory", headers="to=generic")
+        cache: Final = TenantTracerCache(config, "langtrace", "litellm")
+
+        def run() -> None:
+            set_request_disabled_backends(frozenset({disabled}))
+            route: Final = cache.route_for(
+                get_tracer(TracerProvider(), "litellm"), None, {"otel_service_name": "team-checkout"}
+            )
+            route.tracer.start_span("chat gpt-4").end()
+            cache.release(route.provider)
+
+        in_fresh_context(run)
+
+        assert capture.received() == ({"to=generic": ("chat gpt-4",)} if exported else {})
+
+    @pytest.mark.parametrize(
+        ("disabled", "tenant", "generic"),
+        [
+            pytest.param("langfuse_otel", (), ("server", "chat gpt-4"), id="langfuse_otel"),
+            pytest.param("otel", ("chat gpt-4",), (), id="otel"),
+        ],
+    )
+    def test_a_key_with_its_own_credentials_reaches_neither_account_of_a_disabled_backend(
+        self, monkeypatch: pytest.MonkeyPatch, disabled: str, tenant: tuple[str, ...], generic: tuple[str, ...]
+    ) -> None:
+        capture: Final = self._capture(monkeypatch)
+        config: Final = OpenTelemetryV2Config(
+            exporters=(
+                ExporterSpec(kind="otlp_http", headers="to=generic"),
+                ExporterSpec(kind="otlp_http", headers="to=operator", owner=ExporterOwner.LANGFUSE_OTEL),
+            )
+        )
+        logger: Final = OpenTelemetryV2(config, callback_name="langfuse_otel")
+        params: Final = {"langfuse_public_key": "pk", "langfuse_secret_key": "sk"}
+
+        def run() -> None:
+            set_request_disabled_backends(frozenset({disabled}))
+            route: Final = logger._tenant_tracers.route_for(logger.tracer, params)
+            server: Final = logger.tracer.start_span("server")
+            parent: Final = trace_api.set_span_in_context(server)
+            route.tracer.start_span("chat gpt-4", context=None if route.detached else parent).end()
+            server.end()
+            for provider in filter(None, (route.provider, logger.tracer_provider)):
+                provider.force_flush()
+
+        in_fresh_context(run)
+
+        received: Final = {
+            (headers or "").split("=")[1].split(" ")[0]: sorted(names, reverse=True)
+            for headers, names in capture.received().items()
+        }
+        assert "chat gpt-4" not in received.get("operator", [])
+        assert tuple(received.get("Basic", [])) == tenant
+        assert tuple(received.get("generic", [])) == generic
+
+    def test_a_project_route_of_a_disabled_backend_leaves_the_model_call_in_the_request_trace(self) -> None:
+        config: Final = OpenTelemetryV2Config(
+            exporters=(ExporterSpec(kind="otlp_http", endpoint="http://op.local", owner=ExporterOwner.ARIZE_PHOENIX),)
+        )
+        cache: Final = TenantTracerCache(config, "arize_phoenix", "litellm")
+        default: Final = get_tracer(TracerProvider(), "litellm")
+        team: Final = {"phoenix_project_name": "team-project"}
+
+        def detached(*disabled: str) -> bool:
+            set_request_disabled_backends(frozenset(disabled))
+            route: Final = cache.route_for(default, None, team)
+            cache.release(route.provider)
+            return route.detached
+
+        assert (in_fresh_context(detached), in_fresh_context(detached, "arize_phoenix")) == (True, False)
+
+    @staticmethod
+    def _shared_account_copies(
+        monkeypatch: pytest.MonkeyPatch,
+        capture: _ExporterCapture,
+        logger: OpenTelemetryV2,
+        disabled: tuple[str, ...],
+    ) -> Mapping[str, int]:
+        """How many copies of each span reach the one account the operator and the tenant share."""
+        monkeypatch.setattr(litellm, "otel_tenant_destination_mode", "additive", raising=False)
+        provider: Final = logger.tracer_provider
+        attach_tenant_fan_out(provider, logger.config)
+        destination: Final = OtelDestination(
+            endpoint=TestRoutingMode.SAME_ACCOUNT_ENDPOINT,
+            headers=MappingProxyType({"Authorization": "Basic op"}),
+            callback_name="arize",
+        )
+
+        def run() -> None:
+            set_request_disabled_backends(frozenset(disabled))
+            set_request_destinations((destination,))
+            tracer: Final = get_tracer(provider, "litellm")
+            with tracer.start_as_current_span("server"):
+                logger._emitter.emit(SpanRole.DB_CALL, ServiceSpanData("redis", call_type="get"))
+                tracer.start_span("chat", attributes={"gen_ai.operation.name": "chat"}).end()
+
+        in_fresh_context(run)
+        provider.force_flush()
+        received: Final = chain.from_iterable(exporter.get_finished_spans() for _, exporter in capture.built)
+        return Counter(span.name for span in received)
+
+    @pytest.mark.parametrize(
+        ("owners", "langfuse_scope", "disabled", "copies"),
+        [
+            pytest.param((None,), "full", (), (1, 1, 1), id="generic-alone-nothing-disabled"),
+            pytest.param((None,), "full", ("otel",), (1, 1, 1), id="generic-alone-otel-disabled"),
+            pytest.param((None, "langfuse_otel"), "full", (), (2, 2, 2), id="both-full-nothing-disabled"),
+            pytest.param((None, "langfuse_otel"), "full", ("otel",), (1, 1, 1), id="both-full-otel-disabled"),
+            pytest.param((None, "langfuse_otel"), "llm_only", (), (1, 1, 2), id="langfuse-narrow-nothing-disabled"),
+            pytest.param((None, "langfuse_otel"), "llm_only", ("otel",), (1, 1, 1), id="langfuse-narrow-otel-disabled"),
+            pytest.param(
+                (None, "langfuse_otel"), "llm_only", ("langfuse_otel",), (1, 1, 1), id="langfuse-narrow-and-disabled"
+            ),
+            pytest.param(
+                (None, "langfuse_otel"), "full", ("otel", "langfuse_otel"), (1, 1, 1), id="both-full-and-disabled"
+            ),
+        ],
+    )
+    def test_an_account_the_tenant_shares_with_the_operator_gets_every_span_whatever_is_disabled(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        owners: tuple[str | None, ...],
+        langfuse_scope: str,
+        disabled: tuple[str, ...],
+        copies: tuple[int, int, int],
+    ) -> None:
+        capture: Final = self._capture(monkeypatch)
+        logger: Final = OpenTelemetryV2(
+            OpenTelemetryV2Config(
+                exporters=tuple(self._shared_account_exporter(owner) for owner in owners),
+                langfuse_span_scope=langfuse_scope,
+            ),
+            callback_name="langfuse_otel",
+        )
+
+        received: Final = self._shared_account_copies(monkeypatch, capture, logger, disabled)
+
+        assert (received["server"], received["redis get"], received["chat"]) == copies
+
+    @staticmethod
+    def _shared_account_exporter(owner: str | None) -> ExporterSpec:
+        return ExporterSpec(
+            kind="otlp_http",
+            endpoint=TestRoutingMode.SAME_ACCOUNT_ENDPOINT,
+            headers="Authorization=Basic op",
+            owner=owner,
+        )
+
+    def test_an_operator_exporter_writing_elsewhere_does_not_stand_in_for_the_tenants_account(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        capture: Final = self._capture(monkeypatch)
+        elsewhere: Final = ExporterSpec(kind="otlp_http", endpoint="http://elsewhere.local")
+        logger: Final = OpenTelemetryV2(OpenTelemetryV2Config(exporters=(elsewhere,)))
+
+        received: Final = self._shared_account_copies(monkeypatch, capture, logger, ("signoz",))
+
+        assert received == {"server": 2, "redis get": 2, "chat": 2}
+
+    def test_a_shared_account_gets_the_datastore_spans_its_remaining_exporter_drops(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setenv("LITELLM_OTEL_EXCLUDED_SERVICES", "redis")
+        monkeypatch.setenv("LITELLM_OTEL_EXCLUDED_SERVICES_SCOPE", "operator")
+        capture: Final = self._capture(monkeypatch)
+        logger: Final = OpenTelemetryV2(
+            OpenTelemetryV2Config(
+                exporters=(self._shared_account_exporter(None), self._shared_account_exporter("langfuse_otel"))
+            ),
+            callback_name="langfuse_otel",
+        )
+
+        received: Final = self._shared_account_copies(monkeypatch, capture, logger, ("otel",))
+
+        assert received == {"server": 1, "redis get": 1, "chat": 1}
+
+    def test_a_shared_account_gets_the_trace_when_langtrace_is_disabled(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        capture: Final = self._capture(monkeypatch)
+        logger: Final = OpenTelemetryV2(
+            OpenTelemetryV2Config(exporters=(self._shared_account_exporter(None),)), callback_name="langtrace"
+        )
+
+        received: Final = self._shared_account_copies(monkeypatch, capture, logger, ("langtrace",))
+
+        assert received == {"server": 1, "redis get": 1, "chat": 1}
+
+    @pytest.mark.parametrize(
+        ("stored", "header", "premium", "silent"),
+        [
+            pytest.param(["s3", "Langfuse_OTEL"], None, True, True, id="key-list"),
+            pytest.param(None, "s3, Langfuse_OTEL", True, True, id="header"),
+            pytest.param(["langfuse_otel"], "none", True, True, id="header-cannot-re-enable-the-key-list"),
+            pytest.param(["langfuse_otel"], "langfuse_otel", False, False, id="not-premium"),
+            pytest.param(["langfuse"], "arize", True, False, id="other-names"),
+        ],
+    )
+    def test_auth_withholds_the_rest_of_the_request_from_a_backend_the_caller_disabled(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        stored: list[str] | None,
+        header: str | None,
+        premium: bool,
+        silent: bool,
+    ) -> None:
+        from litellm.proxy import proxy_server
+        from litellm.proxy.auth.user_api_key_auth import _seed_request_destinations
+
+        monkeypatch.setattr(proxy_server, "premium_user", premium)
+        monkeypatch.setattr(litellm, "allow_dynamic_callback_disabling", True)
+        capture: Final = self._capture(monkeypatch)
+        config: Final = OpenTelemetryV2Config(
+            exporters=(ExporterSpec(kind="in_memory", headers="to=langfuse", owner=ExporterOwner.LANGFUSE_OTEL),)
+        )
+        provider: Final = build_tracer_provider(config, use_simple_processor=True, tenant_overrides=True)
+        headers: Final = [(b"x-litellm-disable-callbacks", header.encode())] if header else []
+        request: Final = Request({"type": "http", "headers": headers})
+        auth: Final = UserAPIKeyAuth(metadata={"litellm_disabled_callbacks": stored} if stored else {})
+
+        def run() -> None:
+            _seed_request_destinations(auth, request)
+            self._emit_tree(provider)
+
+        in_fresh_context(run)
+
+        assert capture.received() == ({} if silent else {"to=langfuse": self.TREE})
 
 
 class TestArizeTenantOnly:
