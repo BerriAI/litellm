@@ -6050,7 +6050,6 @@ def completion(
             litellm_params=litellm_params,
             custom_llm_provider=custom_llm_provider,
             model_id=optional_params.get("model_id"),
-            stream_options=stream_options,
         )
         if mock_response is not None or mock_tool_calls or mock_timeout:
             kwargs.pop("mock_timeout", None)  # remove for any fallbacks triggered

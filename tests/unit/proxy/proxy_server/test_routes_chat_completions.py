@@ -474,6 +474,54 @@ def test_a_dropped_non_object_stream_options_is_sent_and_answered_like_an_absent
     assert sent_when_dropped == _sent_stream_options(provider)
 
 
+_USAGE_STREAM_BODY: Final = (
+    'data: {"id":"c1","object":"chat.completion.chunk","created":0,"model":"m",'
+    '"choices":[{"index":0,"delta":{"role":"assistant","content":"Hi"},"finish_reason":"stop"}]}\n\n'
+    'data: {"id":"c1","object":"chat.completion.chunk","created":0,"model":"m","choices":[],'
+    '"usage":{"prompt_tokens":5,"completion_tokens":1,"total_tokens":6}}\n\n'
+    "data: [DONE]\n\n"
+)
+
+
+@pytest.mark.parametrize(("model", "provider_body"), [(_MISTRAL, _STREAM_BODY), (_OPENAI, _USAGE_STREAM_BODY)])
+@pytest.mark.parametrize("general_settings", [{}, {"always_include_stream_usage": False}], ids=["default", "never"])
+def test_a_deployment_that_asks_for_stream_usage_keeps_a_choice_on_every_chunk_its_caller_gets(
+    client, auth_as, respx_mock, monkeypatch, model, provider_body, general_settings
+):
+    respx_mock.post("https://usage.test/v1/chat/completions").mock(
+        return_value=httpx.Response(200, headers={"content-type": "text/event-stream"}, content=provider_body)
+    )
+    router: Final = litellm.Router(
+        model_list=[
+            {
+                "model_name": "usage-configured",
+                "litellm_params": {
+                    "model": model,
+                    "api_key": "fake-provider-key",
+                    "api_base": "https://usage.test/v1",
+                    "stream_options": {"include_usage": True},
+                },
+            }
+        ]
+    )
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    for name, value in (
+        ("llm_router", router),
+        ("llm_model_list", router.registry().all()),
+        ("prisma_client", None),
+        ("general_settings", general_settings),
+        ("user_model", None),
+    ):
+        monkeypatch.setattr(proxy_server, name, value)
+
+    response: Final = _stream(client, auth_as, "usage-configured")
+
+    assert response.status_code == 200
+    frames: Final = [frame for frame in _frames_without_timestamps(response.text) if frame != "[DONE]"]
+    assert frames
+    assert all(frame["choices"] for frame in frames)
+
+
 @pytest.mark.parametrize("model", list(_PROVIDER_URLS))
 @pytest.mark.parametrize("stream_options", [{"include_usage": True}, None])
 def test_a_stream_with_an_object_or_null_stream_options_reaches_the_provider_once(
