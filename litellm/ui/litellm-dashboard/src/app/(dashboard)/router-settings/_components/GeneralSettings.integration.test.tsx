@@ -232,6 +232,44 @@ describe("GeneralSettings General tab", () => {
     expect(within(row).queryByRole("status")).not.toBeInTheDocument();
     expect(numericValueIn(row)).toBe(12.5);
   });
+
+  it("preserves unsaved edits in another row when an Update or Reset completes", async () => {
+    const user = userEvent.setup();
+    let resolvePost!: (value: unknown) => void;
+    vi.mocked(apiClient.post).mockImplementation(
+      () =>
+        new Promise((resolve) => {
+          resolvePost = resolve;
+        }),
+    );
+
+    renderWithProviders(<GeneralSettings accessToken="token" userRole="Admin" userID="user" />);
+    await user.click(screen.getByRole("tab", { name: "General" }));
+
+    const budgetRow = await settingsRow("max_ui_session_budget");
+    const throttleRow = await settingsRow("budget_exceeded_throttle_percentage");
+
+    await user.click(within(budgetRow).getByRole("button", { name: /update/i }));
+    fireEvent.change(within(throttleRow).getByRole("spinbutton"), { target: { value: "0.75" } });
+    expect(numericValueIn(throttleRow)).toBe(0.75);
+
+    resolvePost({});
+    expect(await within(budgetRow).findByRole("status")).toHaveTextContent(/saved/i);
+    expect(numericValueIn(throttleRow)).toBe(0.75);
+
+    vi.mocked(apiClient.post).mockImplementation(
+      () =>
+        new Promise((resolve) => {
+          resolvePost = resolve;
+        }),
+    );
+    await user.click(within(budgetRow).getByRole("button", { name: /reset max_ui_session_budget/i }));
+    fireEvent.change(within(throttleRow).getByRole("spinbutton"), { target: { value: "0.5" } });
+
+    resolvePost({});
+    expect(await within(budgetRow).findByRole("status")).toHaveTextContent(/saved/i);
+    expect(numericValueIn(throttleRow)).toBe(0.5);
+  });
 });
 
 describe("GeneralSettings Prompt Caching tab", () => {

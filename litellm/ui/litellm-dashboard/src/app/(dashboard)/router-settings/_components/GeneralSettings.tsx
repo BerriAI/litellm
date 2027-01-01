@@ -350,9 +350,9 @@ const GeneralSettings: React.FC<GeneralSettingsPageProps> = ({ accessToken, user
     clearErrors("root.serverError");
 
     try {
-      const snapshot = generalSettingsSchema.parse(getValues()).rows.items;
       await deleteSetting.mutateAsync({ field_name: fieldName });
-      setValue("rows", resetGeneralSetting(snapshot, fieldName));
+      const latest = generalSettingsSchema.parse(getValues()).rows.items;
+      setValue("rows", resetGeneralSetting(latest, fieldName));
       setSavedFields((prev) => ({ ...prev, [fieldName]: true }));
     } catch (error) {
       applyServerErrors(error, form, {
@@ -386,9 +386,10 @@ const GeneralSettings: React.FC<GeneralSettingsPageProps> = ({ accessToken, user
 
     try {
       await updateSetting.mutateAsync({ field_name: fieldName, field_value: action.value });
+      const latest = generalSettingsSchema.parse(getValues()).rows.items;
       setValue(
         "rows",
-        mapGeneralSetting(snapshot, fieldName, (setting) => ({ ...setting, stored_in_db: true })),
+        mapGeneralSetting(latest, fieldName, (setting) => ({ ...setting, stored_in_db: true })),
       );
       setSavedFields((prev) => ({ ...prev, [fieldName]: true }));
     } catch (error) {
