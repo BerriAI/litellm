@@ -893,6 +893,144 @@ async def test_openai_format_count_leaves_out_deployment_instructions_when_chat_
     assert with_rules == await _openai_format_count_body(monkeypatch, _chat_deployment({"model": model}, {}), tools)
 
 
+WEATHER_SCHEMA: Final[dict[str, JsonValue]] = {
+    "type": "object",
+    "properties": {"city": {"type": "string"}},
+    "required": ["city"],
+    "additionalProperties": False,
+}
+CHAT_RESPONSE_FORMATS: Final[tuple[dict[str, JsonValue], ...]] = (
+    {"type": "json_schema", "json_schema": {"name": "weather", "schema": WEATHER_SCHEMA, "strict": True}},
+    {"type": "json_schema", "json_schema": {"name": "weather", "schema": WEATHER_SCHEMA}},
+    {
+        "type": "json_schema",
+        "json_schema": {
+            "name": "weather",
+            "description": "The weather in one city.",
+            "schema": WEATHER_SCHEMA,
+            "strict": True,
+        },
+    },
+    {"type": "json_schema", "json_schema": {"schema": WEATHER_SCHEMA, "strict": True}},
+    {"type": "json_schema"},
+)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("response_format", CHAT_RESPONSE_FORMATS)
+async def test_openai_format_count_sends_the_text_format_the_chat_to_responses_bridge_sends(
+    monkeypatch: pytest.MonkeyPatch, response_format: dict[str, JsonValue]
+) -> None:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    deployment: Final = _chat_deployment({}, {"mode": "responses"})
+    with respx.mock:
+        generation: Final = respx.post("https://api.openai.com/v1/responses").mock(
+            return_value=httpx.Response(200, json=GENERATED_RESPONSE)
+        )
+        await litellm.Router(model_list=[deployment], num_retries=0).acompletion(
+            model="qa-chat", messages=[dict(message) for message in CHAT_MESSAGES], response_format=response_format
+        )
+    generated: Final = json.loads(generation.calls.last.request.content)
+    counted: Final = await _openai_format_count_body(
+        monkeypatch, deployment, chat_params={"response_format": response_format}
+    )
+
+    assert "text" in generated
+    assert counted.get("text") == generated["text"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("response_format", CHAT_RESPONSE_FORMATS)
+async def test_openai_format_count_sends_every_response_format_field_chat_completions_sends(
+    monkeypatch: pytest.MonkeyPatch, response_format: dict[str, JsonValue]
+) -> None:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    deployment: Final = _chat_deployment({}, {})
+    with respx.mock:
+        chat: Final = respx.post("https://api.openai.com/v1/chat/completions").mock(
+            return_value=httpx.Response(200, json=CHAT_GENERATED_RESPONSE)
+        )
+        await litellm.Router(model_list=[deployment], num_retries=0).acompletion(
+            model="qa-chat", messages=[dict(message) for message in CHAT_MESSAGES], response_format=response_format
+        )
+    sent_format: Final = json.loads(chat.calls.last.request.content)["response_format"]
+    counted: Final = await _openai_format_count_body(
+        monkeypatch, deployment, chat_params={"response_format": response_format}
+    )
+    counted_text: Final = counted.get("text")
+    assert isinstance(counted_text, dict)
+    counted_format: Final = counted_text["format"]
+    assert isinstance(counted_format, dict)
+
+    assert counted_format == {"type": sent_format["type"], **sent_format.get("json_schema", {})}
+
+
+@pytest.mark.asyncio
+async def test_openai_format_count_sends_the_schema_for_a_bridged_chat_with_a_legacy_function_message(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    response_format: Final[dict[str, JsonValue]] = {
+        "type": "json_schema",
+        "json_schema": {"name": "weather", "schema": WEATHER_SCHEMA, "strict": True},
+    }
+    with respx.mock:
+        route: Final = respx.post(COUNT_URL).mock(return_value=httpx.Response(200, json={"input_tokens": 10}))
+        await OpenAITokenCounter().count_tokens(
+            model_to_use="gpt-6.2-sol",
+            messages=[
+                {"role": "user", "content": "Weather in Paris?"},
+                {"role": "function", "name": "get_weather", "content": "cloudy"},
+            ],
+            contents=None,
+            deployment=_chat_deployment({}, {"mode": "responses"}),
+            request_model="openai/gpt-6.2-sol",
+            messages_format="openai",
+            chat_params={"response_format": response_format},
+        )
+
+    assert json.loads(route.calls.last.request.content).get("text") == {
+        "format": {"type": "json_schema", "name": "weather", "schema": WEATHER_SCHEMA, "strict": True}
+    }
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("model_info", [{}, {"mode": "responses"}])
+@pytest.mark.parametrize("response_format", [{"type": "json_object"}, {"type": "text"}])
+async def test_openai_format_count_sends_no_text_format_for_a_format_that_adds_no_input_tokens(
+    monkeypatch: pytest.MonkeyPatch, model_info: Mapping[str, object], response_format: dict[str, JsonValue]
+) -> None:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    with respx.mock:
+        route: Final = respx.post(COUNT_URL).mock(return_value=httpx.Response(200, json={"input_tokens": 10}))
+        await OpenAITokenCounter().count_tokens(
+            model_to_use="gpt-6.2-sol",
+            messages=[{"role": "system", "content": "Answer in JSON."}, {"role": "user", "content": "Weather in Paris?"}],
+            contents=None,
+            deployment=_chat_deployment({}, model_info),
+            request_model="openai/gpt-6.2-sol",
+            messages_format="openai",
+            chat_params={"response_format": response_format},
+        )
+
+    assert "text" not in json.loads(route.calls.last.request.content)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("model_info", [{}, {"mode": "responses"}])
+@pytest.mark.parametrize("json_schema", ["weather", None])
+async def test_openai_format_count_leaves_out_a_json_schema_that_is_not_an_object(
+    monkeypatch: pytest.MonkeyPatch, model_info: Mapping[str, object], json_schema: JsonValue
+) -> None:
+    counted: Final = await _openai_format_count_body(
+        monkeypatch,
+        _chat_deployment({}, model_info),
+        chat_params={"response_format": {"type": "json_schema", "json_schema": json_schema}},
+    )
+
+    assert "text" not in counted
+
+
 @pytest.mark.asyncio
 async def test_openai_format_count_answers_an_error_for_a_responses_deployment_with_a_malformed_api_base() -> None:
     deployment: Final = _chat_deployment(

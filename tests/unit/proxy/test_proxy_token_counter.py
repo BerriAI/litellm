@@ -14163,3 +14163,129 @@ async def test_chat_count_sends_the_persistent_setup_only_when_chat_inference_se
 
     assert counted.get("reasoning") == (sent_reasoning if requests_persistent_reasoning(sent_reasoning) else None)
     assert _sends_clock(counted) is _sends_clock(inference_sent)
+
+
+_STRICT_WEATHER_FORMAT: Final[dict[str, JsonValue]] = {
+    "type": "json_schema",
+    "json_schema": {
+        "name": "weather",
+        "schema": {
+            "type": "object",
+            "properties": {"city": {"type": "string"}},
+            "required": ["city"],
+            "additionalProperties": False,
+        },
+        "strict": True,
+    },
+}
+_CHAT_REPLY: Final = {
+    "id": "chatcmpl_schema",
+    "object": "chat.completion",
+    "created": 1,
+    "model": "schema-model",
+    "choices": [{"index": 0, "message": {"role": "assistant", "content": '{"city":"Paris"}'}, "finish_reason": "stop"}],
+    "usage": {"prompt_tokens": 10, "completion_tokens": 1, "total_tokens": 11},
+}
+_RESPONSES_REPLY: Final = {
+    "id": "resp_schema",
+    "object": "response",
+    "created_at": 1,
+    "status": "completed",
+    "model": "schema-model",
+    "output": [
+        {
+            "id": "msg_schema",
+            "type": "message",
+            "role": "assistant",
+            "content": [{"type": "output_text", "text": '{"city":"Paris"}', "annotations": []}],
+        }
+    ],
+    "usage": {"input_tokens": 10, "output_tokens": 1, "total_tokens": 11},
+}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("format_source", ["request", "deployment", "router_default"])
+@pytest.mark.parametrize("model", ["openai/o3-deep-research", "openai/gpt-4", "openai/gpt-4.1"])
+async def test_utils_count_sends_a_json_schema_only_when_drop_params_inference_sends_it(
+    monkeypatch: pytest.MonkeyPatch, model: str, format_source: str
+) -> None:
+    schema_format: Final = {"response_format": _STRICT_WEATHER_FORMAT}
+    deployment_format: Final = schema_format if format_source == "deployment" else {}
+    request_format: Final = schema_format if format_source == "request" else {}
+    router: Final = Router(
+        model_list=[
+            {
+                "model_name": "schema-model",
+                "litellm_params": {"model": model, "api_key": "<API_KEY>", "drop_params": True, **deployment_format},
+            }
+        ],
+        default_litellm_params=schema_format if format_source == "router_default" else None,
+        num_retries=0,
+    )
+    monkeypatch.setattr(litellm.proxy.proxy_server, "llm_router", router)
+    monkeypatch.setattr(litellm.proxy.proxy_server, "proxy_config", litellm.proxy.proxy_server.ProxyConfig())
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    messages: Final = [{"role": "user", "content": "Weather in Paris? Answer in JSON."}]
+
+    with respx.mock:
+        chat: Final = respx.post("https://api.openai.com/v1/chat/completions").mock(
+            return_value=httpx.Response(200, json=_CHAT_REPLY)
+        )
+        generation: Final = respx.post("https://api.openai.com/v1/responses").mock(
+            return_value=httpx.Response(200, json=_RESPONSES_REPLY)
+        )
+        count: Final = respx.post("https://api.openai.com/v1/responses/input_tokens").mock(
+            return_value=httpx.Response(200, json={"input_tokens": 9})
+        )
+        await router.acompletion(model="schema-model", messages=messages, **request_format)
+        await count_request_tokens(
+            request=TokenCountRequest(model="schema-model", messages=messages, **request_format),
+            call_endpoint=True,
+        )
+
+    inference_body: Final = json.loads((chat if chat.called else generation).calls.last.request.content)
+    inference_sends_schema: Final = "response_format" in inference_body or "text" in inference_body
+    assert ("text" in json.loads(count.calls.last.request.content)) is inference_sends_schema
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("default_source", ["deployment", "router_default"])
+async def test_utils_count_leaves_out_a_default_json_schema_the_request_sets_to_null(
+    monkeypatch: pytest.MonkeyPatch, default_source: str
+) -> None:
+    schema_format: Final = {"response_format": _STRICT_WEATHER_FORMAT}
+    router: Final = Router(
+        model_list=[
+            {
+                "model_name": "schema-model",
+                "litellm_params": {
+                    "model": "openai/gpt-4.1",
+                    "api_key": "<API_KEY>",
+                    **(schema_format if default_source == "deployment" else {}),
+                },
+            }
+        ],
+        default_litellm_params=schema_format if default_source == "router_default" else None,
+        num_retries=0,
+    )
+    monkeypatch.setattr(litellm.proxy.proxy_server, "llm_router", router)
+    monkeypatch.setattr(litellm.proxy.proxy_server, "proxy_config", litellm.proxy.proxy_server.ProxyConfig())
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    messages: Final = [{"role": "user", "content": "Weather in Paris?"}]
+
+    with respx.mock:
+        chat: Final = respx.post("https://api.openai.com/v1/chat/completions").mock(
+            return_value=httpx.Response(200, json=_CHAT_REPLY)
+        )
+        count: Final = respx.post("https://api.openai.com/v1/responses/input_tokens").mock(
+            return_value=httpx.Response(200, json={"input_tokens": 9})
+        )
+        await router.acompletion(model="schema-model", messages=messages, response_format=None)
+        await count_request_tokens(
+            request=TokenCountRequest(model="schema-model", messages=messages, response_format=None),
+            call_endpoint=True,
+        )
+
+    assert "response_format" not in json.loads(chat.calls.last.request.content)
+    assert "text" not in json.loads(count.calls.last.request.content)

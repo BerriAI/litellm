@@ -202,7 +202,7 @@ from litellm.proxy.common_utils.token_count_capability_drops import (
     CHAT_ROUTE_PARAMS,
     DroppingCompletionTarget,
     PdfOnlyRequest,
-    dropped_tool_params,
+    dropped_capability_params,
     inference_chat_params,
     pdf_free_messages,
 )
@@ -18287,6 +18287,7 @@ def _dropping_completion_target(
     messages_format: TokenCountMessagesFormat,
     count_deployment: Mapping[str, object] | None,
     request_params: Mapping[str, object],
+    deployment_defaults: Mapping[str, object],
 ) -> DroppingCompletionTarget | None:
     if not deployment_drops_params(count_deployment) or not _reaches_completion(
         deployment, request_model, responses_request, messages_format, request_params
@@ -18301,7 +18302,7 @@ def _dropping_completion_target(
         custom_llm_provider=custom_llm_provider,
         model_info=deployment.get("model_info"),
         base_model=_inference_base_model(deployment, responses_request or {}),
-        litellm_params=_DEPLOYMENT_LITELLM_PARAMS.validate_python((count_deployment or {}).get("litellm_params") or {}),
+        litellm_params=deployment_defaults,
         api_base=_deployment_api_base(deployment, responses_request),
     )
 
@@ -18325,14 +18326,14 @@ def _refusing_pdf_only_requests(
 def _chat_count_without_drops(
     chat_count: ChatCountRequest,
     readable_messages: tuple[Mapping[str, object], ...] | None,
-    dropped_tools: frozenset[str],
+    dropped_params: frozenset[str],
 ) -> ChatCountRequest:
     return replace(
         chat_count,
         messages=chat_count.messages if readable_messages is None else readable_messages,
-        tools=None if "tools" in dropped_tools else chat_count.tools,
+        tools=None if "tools" in dropped_params else chat_count.tools,
         params=MappingProxyType(
-            {name: value for name, value in chat_count.params.items() if name not in dropped_tools}
+            {name: value for name, value in chat_count.params.items() if name not in dropped_params}
         ),
     )
 
@@ -18432,7 +18433,13 @@ async def _count_request_tokens(
         prompt_only and custom_llm_provider in _PROVIDERS_COUNTING_WITHOUT_MESSAGES
     )
     completion_target: Final = _dropping_completion_target(
-        deployment_view, request.model, responses_request, messages_format, count_deployment, count_litellm_params
+        deployment_view,
+        request.model,
+        responses_request,
+        messages_format,
+        count_deployment,
+        count_litellm_params,
+        deployment_defaults,
     )
     sent_messages: Final = _counted_request_messages(messages, messages_format, count_deployment)
     continues_conversation: Final = bool(_responses_routing_kwargs(responses_request).get("previous_response_id"))
@@ -18448,7 +18455,7 @@ async def _count_request_tokens(
     )
     request_messages: Final = sent_messages if readable_messages is None else list(readable_messages)
     count_policy: Final = _count_drop_policy(deployment_view, {**request_litellm_params, **(responses_request or {})})
-    dropped_tools: Final = dropped_tool_params(
+    dropped_params: Final = dropped_capability_params(
         completion_target,
         inference_chat_params(
             request.model_dump(include=set(CHAT_ROUTE_PARAMS), exclude_none=True),
@@ -18461,11 +18468,11 @@ async def _count_request_tokens(
         # that inference route drops it too
         frozenset() if contents is not None else count_policy.additional_drop_params,
     )
-    count_tools: Final = None if "tools" in dropped_tools else _COUNT_TOOLS.validate_python(tools)
+    count_tools: Final = None if "tools" in dropped_params else _COUNT_TOOLS.validate_python(tools)
     capability_request: Final = request.model_copy(
         update={
             **({} if readable_messages is None else {"messages": request_messages}),
-            **({"tools": None} if "tools" in dropped_tools else {}),
+            **({"tools": None} if "tools" in dropped_params else {}),
         }
     )
     request_system: Final = _counted_request_system(system, messages_format, count_deployment)
@@ -18545,7 +18552,7 @@ async def _count_request_tokens(
                 await pdf_free_messages(chat_count.messages, "openai", completion_target, continues_conversation=False),
                 responses_request,
             ),
-            dropped_tools,
+            dropped_params,
         )
     )
     native_responses: Final = responses_request is not None and _serves_native_responses(
@@ -18566,7 +18573,7 @@ async def _count_request_tokens(
         if count_tools is None
         else list(_with_strict_by_default(count_tools) if strict_by_default else count_tools)
     )
-    host_tool_choice: Final = None if "tool_choice" in dropped_tools else request.tool_choice
+    host_tool_choice: Final = None if "tool_choice" in dropped_params else request.tool_choice
     sent_tool_choice: Final = (
         host_tool_choice
         if isinstance(host_tool_choice, (str, Mapping))
@@ -18580,9 +18587,9 @@ async def _count_request_tokens(
         if counted_chat is not None
         else counted_chat_params(
             request.model_dump(
-                include={name for name in COUNTED_CHAT_PARAMS if name not in dropped_tools}, exclude_none=True
+                include={name for name in COUNTED_CHAT_PARAMS if name not in dropped_params}, exclude_unset=True
             ),
-            deployment_defaults,
+            {name: value for name, value in deployment_defaults.items() if name not in dropped_params},
             (),
             drop_policy(count_litellm_params),
         )

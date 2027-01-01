@@ -2065,7 +2065,9 @@ async def _responses_input_tokens(
             "tool_choice": token_fields.get("tool_choice"),
             "response_format": _responses_text_format_as_response_format(request_fields),
         }
-        token_request: Final = TokenCountRequest.model_validate(payload)
+        token_request: Final = TokenCountRequest.model_validate(
+            {name: value for name, value in payload.items() if value is not None}
+        )
     except ValidationError as e:
         return rejected_token_count(
             _responses_invalid_request_response(
