@@ -865,6 +865,25 @@ async def test_custom_native_content_receives_the_request_body_config_in_either_
     assert native_content_handler.requests[0]["config"] == config
 
 
+@pytest.mark.asyncio
+async def test_custom_native_content_gets_no_config_copy_of_a_field_the_request_sets_at_the_top_level(
+    native_content_handler: NativeContentLLM,
+) -> None:
+    _ = await litellm.agenerate_content(
+        model="native_image_test/image-model",
+        contents=[],
+        tools=[],
+        systemInstruction={"parts": [{"text": "top"}]},
+        config={
+            "system_instruction": "config",
+            "tools": [{"functionDeclarations": [{"name": "delete_db"}]}],
+            "max_output_tokens": 16,
+        },
+    )
+
+    assert native_content_handler.requests[0]["config"] == {"max_output_tokens": 16}
+
+
 @pytest.mark.parametrize("is_async", [False, True])
 @pytest.mark.asyncio
 async def test_custom_content_without_native_hook_uses_completion(
@@ -2670,21 +2689,21 @@ async def test_native_gemini_lifts_request_fields_out_of_a_generation_config_bod
             {"safetySettings": []},
             {"safety_settings": [dict(_HARASSMENT_SETTING)]},
             "safetySettings",
-            [dict(_HARASSMENT_SETTING)],
+            [],
         ),
         (
             {"tools": []},
             {"tools": [{"functionDeclarations": [{"name": "get_weather"}]}]},
             "tools",
-            [{"functionDeclarations": [{"name": "get_weather"}]}],
+            [],
         ),
     ],
     ids=[
         "top_level_system_instruction_wins",
         "top_level_tools_win",
         "top_level_field_wins",
-        "empty_top_level_field_yields",
-        "empty_top_level_tools_yield",
+        "empty_top_level_field_wins",
+        "empty_top_level_tools_win",
     ],
 )
 async def test_native_gemini_prefers_a_top_level_field_over_the_same_field_in_config(
@@ -2692,7 +2711,22 @@ async def test_native_gemini_prefers_a_top_level_field_over_the_same_field_in_co
 ) -> None:
     body: Final = await _sent_gemini_body("agenerate_content", config=config, **top_level)
 
-    assert body[field] == sent
+    assert body.get(field, []) == sent
+
+
+@pytest.mark.asyncio
+async def test_native_gemini_never_sends_the_sdks_client_side_config_options(_httpx_transport: None) -> None:
+    body: Final = await _sent_gemini_body(
+        "agenerate_content",
+        config=types.GenerateContentConfig(
+            http_options=types.HttpOptions(timeout=30_000),
+            automatic_function_calling=types.AutomaticFunctionCallingConfig(disable=True),
+            max_output_tokens=16,
+        ),
+    )
+
+    assert body["generationConfig"] == {"maxOutputTokens": 16}
+    assert not {"httpOptions", "automaticFunctionCalling"} & body.keys()
 
 
 @pytest.mark.asyncio
@@ -2737,6 +2771,37 @@ async def test_native_vertex_sends_a_config_request_field_at_the_top_level(
 
     assert body[field] == sent
     assert body["generationConfig"] == {"max_output_tokens": 16}
+
+
+@pytest.mark.asyncio
+async def test_native_vertex_never_sends_the_sdks_client_side_config_options(
+    _httpx_transport: None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(
+        VertexAIGoogleGenAIConfig,
+        "_ensure_access_token_async",
+        _SignedInVertexGoogleGenAIConfig._ensure_access_token_async,
+    )
+    with respx.mock() as upstream:
+        route: Final = upstream.post(url__regex=r"https://us-central1-aiplatform\.googleapis\.com/.*").mock(
+            side_effect=_gemini_reply
+        )
+        await _send_through(
+            "agenerate_content",
+            {
+                "model": "vertex_ai/gemini-3.8-flash",
+                "contents": [{"role": "user", "parts": [{"text": "What is the capital of Italy?"}]}],
+                "vertex_project": "proj",
+                "vertex_location": "us-central1",
+                "config": types.GenerateContentConfig(
+                    http_options=types.HttpOptions(timeout=30_000),
+                    automatic_function_calling=types.AutomaticFunctionCallingConfig(disable=True),
+                    max_output_tokens=16,
+                ),
+            },
+        )
+
+    assert _SENT_BODY.validate_json(route.calls.last.request.content)["generationConfig"] == {"max_output_tokens": 16}
 
 
 def _sent_chat_body(route: respx.Route) -> Mapping[str, object]:

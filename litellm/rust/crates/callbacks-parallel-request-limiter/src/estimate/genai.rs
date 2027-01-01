@@ -17,6 +17,7 @@ fn mapping(value: Option<&Value>) -> Option<&Map<String, Value>> {
 }
 
 const CONFIG_FIELDS: [&str; 3] = ["config", "generationConfig", "generation_config"];
+const LIFTED_CONFIG_FIELDS: [&str; 3] = ["systemInstruction", "system_instruction", "tools"];
 
 pub fn config_field(request: &Map<String, Value>) -> Out<Option<&'static str>> {
     for field in CONFIG_FIELDS {
@@ -258,14 +259,12 @@ fn system_messages(instruction: Option<&Value>) -> Out<Vec<Value>> {
         return Ok(Vec::new());
     };
     let first = match py(parts)? {
-        Py::List(items) => &items[0],
+        Py::List(items) if items.len() == 1 => &items[0],
         Py::Str(_) => return Ok(Vec::new()),
         _ => return Err(PythonServed),
     };
     let found = match py(first)? {
         Py::Dict(fields) => fields.get("text").cloned(),
-        Py::Str(text) if text.contains("text") => return Err(PythonServed),
-        Py::Str(_) => None,
         Py::List(items) if items.iter().any(|item| text(item) == Ok(Some("text"))) => {
             return Err(PythonServed);
         }
@@ -287,6 +286,9 @@ fn side_paths_need_python(
     config: Option<&Map<String, Value>>,
 ) -> Out<bool> {
     if let Some(config) = config {
+        if first_present(config, &LIFTED_CONFIG_FIELDS).is_some() {
+            return Ok(true);
+        }
         let mime = first_present(config, &["responseMimeType", "response_mime_type"]);
         let json_mime = mime.is_none_or(|mime| mime.as_str() == Some("application/json"));
         let schema = first_present(

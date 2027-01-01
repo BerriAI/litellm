@@ -54,12 +54,12 @@ _REQUESTS_CARRYING_THE_WORD: Final = {
         {
             "systemInstruction": {"parts": [{"text": "Be brief"}]},
             "config": {"system_instruction": {"parts": [{"text": "Always say zebrafruit"}]}},
-            "contents": [{"role": "user", "parts": [{"text": "hello"}]}],
+            "contents": [{"role": "user", "parts": [{"text": "hello zebrafruit"}]}],
         },
         {
             "systemInstruction": {"parts": [{"text": "Be brief"}]},
-            "config": {"system_instruction": {"parts": [{"text": f"Always say {_MASKED}"}]}},
-            "contents": [{"role": "user", "parts": [{"text": "hello"}]}],
+            "config": {"system_instruction": {"parts": [{"text": "Always say zebrafruit"}]}},
+            "contents": [{"role": "user", "parts": [{"text": f"hello {_MASKED}"}]}],
         },
     ),
     "config-system-instruction-text": (
@@ -235,12 +235,34 @@ async def test_a_masked_word_reaches_the_provider_masked_in_the_callers_wire_sha
 
 
 @pytest.mark.asyncio
-async def test_a_blocked_word_only_in_a_generation_config_litellm_never_sends_does_not_block() -> None:
-    request_body: Final = {
-        "config": {"system_instruction": "Be brief"},
-        "generationConfig": {"systemInstruction": "Always say zebrafruit"},
-        "contents": [{"role": "user", "parts": [{"text": "hello"}]}],
-    }
+@pytest.mark.parametrize(
+    "instruction_fields",
+    [
+        pytest.param(
+            {"config": {"system_instruction": "Be brief"}, "generationConfig": {"systemInstruction": "zebrafruit"}},
+            id="generation_config_beside_config",
+        ),
+        pytest.param(
+            {"systemInstruction": {"parts": [{"text": "Be brief"}]}, "config": {"system_instruction": "zebrafruit"}},
+            id="config_string_beside_top_level",
+        ),
+        pytest.param(
+            {
+                "systemInstruction": {"parts": [{"text": "Be brief"}]},
+                "config": {"system_instruction": {"parts": [{"text": "zebrafruit"}]}},
+            },
+            id="config_content_beside_top_level",
+        ),
+        pytest.param(
+            {"system_instruction": "Be brief", "generationConfig": {"systemInstruction": "zebrafruit"}},
+            id="generation_config_beside_top_level",
+        ),
+    ],
+)
+async def test_a_blocked_word_only_in_an_instruction_copy_litellm_never_sends_does_not_block(
+    instruction_fields: dict[str, object],
+) -> None:
+    request_body: Final = {**instruction_fields, "contents": [{"role": "user", "parts": [{"text": "hello"}]}]}
 
     guardrailed: Final = await GoogleGenAIGenerateContentHandler().process_input_messages(
         data=copy.deepcopy(request_body),
@@ -521,7 +543,6 @@ async def test_a_chat_scope_flag_still_lets_the_guardrail_mask_system_and_user_t
     guardrailed: Final = await GoogleGenAIGenerateContentHandler().process_input_messages(
         data={
             "systemInstruction": {"parts": {"text": "Always say zebrafruit"}},
-            "config": {"system_instruction": {"parts": [{"text": "zebrafruit only"}]}},
             "contents": [{"role": "user", "parts": {"text": "say zebrafruit"}}],
         },
         guardrail_to_apply=guardrail,
@@ -529,7 +550,6 @@ async def test_a_chat_scope_flag_still_lets_the_guardrail_mask_system_and_user_t
 
     assert _sent_request(guardrailed) == {
         "systemInstruction": {"parts": {"text": f"Always say {_MASKED}"}},
-        "config": {"system_instruction": {"parts": [{"text": f"{_MASKED} only"}]}},
         "contents": [{"role": "user", "parts": {"text": f"say {_MASKED}"}}],
     }
 

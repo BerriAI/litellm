@@ -545,7 +545,6 @@ async def test_generate_content_forbidden_declaration_sent_inside_a_nested_field
     with pytest.raises(ProxyException) as exc_info:
         await check_tools_allowlist(
             request_body={
-                "tools": [],
                 field: {"tools": [{"function_declarations": [{"name": "get_weather"}, {"name": "delete_db"}]}]},
             },
             valid_token=_token(metadata={"allowed_tools": ["get_weather"]}),
@@ -570,8 +569,9 @@ async def test_generate_content_forbidden_declaration_sent_inside_a_nested_field
             "config": {"tools": [{"functionDeclarations": [{"name": "get_weather"}]}]},
             "generationConfig": {"tools": [{"function_declarations": [{"name": "delete_db"}]}]},
         },
+        {"tools": [], "config": {"tools": [{"function_declarations": [{"name": "delete_db"}]}]}},
     ),
-    ids=("config_beside_top_level_tools", "generation_config_beside_config"),
+    ids=("config_beside_top_level_tools", "generation_config_beside_config", "config_beside_empty_top_level_tools"),
 )
 async def test_generate_content_declaration_litellm_never_sends_passes_the_allowlist(
     request_body: dict[str, object],

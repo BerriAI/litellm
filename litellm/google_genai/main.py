@@ -19,7 +19,8 @@ from litellm.constants import DEFAULT_MAX_RECURSE_DEPTH, request_timeout
 from litellm.google_genai.adapters.handler import CUSTOM_PRICING_PARAMS, GenerateContentToCompletionHandler
 from litellm.google_genai.adapters.transformation import (
     adapter_untranslated_generation_config,
-    config_system_instruction,
+    config_request_fields,
+    config_without_top_level_twins,
     generate_content_body_to_completion,
 )
 from litellm.litellm_core_utils.call_kwargs import http_client_of, logging_obj_of, optional_str
@@ -73,6 +74,8 @@ _CUSTOM_NATIVE_REQUEST_FIELDS: Final = (
     "system_instruction",
 )
 _CONFIG_REQUEST_FIELDS: Final = ("systemInstruction", "tools")
+_SYSTEM_INSTRUCTION_FIELDS: Final = ("systemInstruction", "system_instruction")
+_SDK_CLIENT_CONFIG_FIELDS: Final = frozenset({"httpOptions", "automaticFunctionCalling"})
 _GUARDRAIL_CHECKED_FIELDS: Final = frozenset({"contents", "config", "systemInstruction", "system_instruction", "tools"})
 _BUILT_IN_PROVIDERS: Final = frozenset(provider.value for provider in LlmProviders)
 _CALLER_DATA_FIELDS: Final = frozenset({"args", "response"})
@@ -260,7 +263,15 @@ class GenerateContentHelper:
                 custom_llm_provider=custom_llm_provider,
                 request_body={},  # Will be handled by adapter
                 generate_content_provider_config=None,
-                generate_content_config_dict=dict(request_config or {}),
+                generate_content_config_dict=dict(
+                    config_without_top_level_twins(
+                        _STR_KEYED_MAPPING.validate_python(request_config or {}),
+                        {
+                            **{field: kwargs[field] for field in _CUSTOM_NATIVE_REQUEST_FIELDS if field in kwargs},
+                            "tools": tools,
+                        },
+                    )
+                ),
                 native_request_fields={},
                 litellm_params=litellm_params,
                 litellm_logging_obj=litellm_logging_obj,
@@ -273,25 +284,26 @@ class GenerateContentHelper:
         top_level_fields: Final = generate_content_provider_config.get_generate_content_request_top_level_fields()
         config_fields: Final = _STR_KEYED_MAPPING.validate_python(request_config or {})
         request_field_names: Final = frozenset((*_CONFIG_REQUEST_FIELDS, *top_level_fields))
-        config_request_fields: Final = _config_request_fields(config_fields, request_field_names)
+        loose_request_fields: Final = {field: kwargs[field] for field in top_level_fields if field in kwargs}
+        sent_top_level_fields: Final = {
+            **loose_request_fields,
+            **{field: kwargs[field] for field in _SYSTEM_INSTRUCTION_FIELDS if field in kwargs},
+            "tools": tools,
+        }
+        lifted_request_fields: Final = config_request_fields(
+            config_without_top_level_twins(config_fields, sent_top_level_fields), request_field_names
+        )
         generate_content_config_dict: Final = generate_content_provider_config.map_generate_content_optional_params(
             generate_content_config_dict={
-                key: value for key, value in config_fields.items() if snake_to_camel(key) not in request_field_names
+                key: value
+                for key, value in config_fields.items()
+                if snake_to_camel(key) not in request_field_names | _SDK_CLIENT_CONFIG_FIELDS
             },
             model=model,
         )
         system_instruction: Final = kwargs.get("systemInstruction") or kwargs.get("system_instruction")
         # Native top-level REST fields arrive as loose kwargs and are otherwise dropped.
-        loose_request_fields: Final = {field: kwargs[field] for field in top_level_fields if field in kwargs}
-        empty_at_top_level: Final = {
-            **{field: not value for field, value in loose_request_fields.items()},
-            "systemInstruction": not system_instruction,
-            "tools": not tools,
-        }
-        native_request_fields: Final[dict[str, object]] = {
-            **loose_request_fields,
-            **{field: value for field, value in config_request_fields.items() if empty_at_top_level.get(field, True)},
-        }
+        native_request_fields: Final[dict[str, object]] = {**loose_request_fields, **lifted_request_fields}
         request_body: Final = generate_content_provider_config.transform_generate_content_request(
             model=model,
             contents=contents,
@@ -327,18 +339,6 @@ class GenerateContentHelper:
             litellm_logging_obj=litellm_logging_obj,
             litellm_call_id=litellm_call_id,
         )
-
-
-def _config_request_fields(config: Mapping[str, object], fields: frozenset[str]) -> Mapping[str, object]:
-    lifted: Final = {
-        camel_case: value
-        for key, value in config.items()
-        if (camel_case := snake_to_camel(key)) in fields and value is not None
-    }
-    sent_system_instruction: Final = lifted.get("systemInstruction")
-    if sent_system_instruction is None:
-        return lifted
-    return {**lifted, "systemInstruction": config_system_instruction(sent_system_instruction)}
 
 
 def _merge_native_request_fields(

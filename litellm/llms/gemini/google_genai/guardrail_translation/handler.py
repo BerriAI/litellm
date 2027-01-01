@@ -330,10 +330,9 @@ def _container_system_instruction_slots(container: object, scope: _PartScope) ->
 
 
 def _system_instruction_containers(data: Mapping[str, object]) -> tuple[object, ...]:
-    sent_config_field: Final = google_genai_config_field(data)
-    if sent_config_field is None or sent_config_field == "config":
-        return (data, data.get("config"))
-    return (data, data.get("config"), data.get(sent_config_field))
+    set_at_top_level: Final = any(data.get(key) is not None for key in _SYSTEM_INSTRUCTION_KEYS)
+    sent_config_field: Final = None if set_at_top_level else google_genai_config_field(data)
+    return (data,) if sent_config_field is None else (data, data.get(sent_config_field))
 
 
 def _request_part_scope(guardrail: "CustomGuardrail") -> _PartScope:

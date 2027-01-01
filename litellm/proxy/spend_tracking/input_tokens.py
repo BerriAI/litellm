@@ -26,8 +26,11 @@ from litellm._logging import verbose_proxy_logger
 from litellm.constants import OPENAI_CHAT_PDF_FILE_TOKENS, PDF_DATA_URL_PREFIX
 from litellm.google_genai.adapters.transformation import (
     GOOGLE_GENAI_CONFIG_FIELDS,
+    GOOGLE_GENAI_CONFIG_REQUEST_FIELDS,
+    config_request_fields,
     genai_media_part,
     generate_content_body_to_completion,
+    google_genai_sent_config,
 )
 from litellm.litellm_core_utils.audio_utils.utils import audio_duration_tokens
 from litellm.litellm_core_utils.core_helpers import as_object_list, as_str_mapping
@@ -320,7 +323,7 @@ def _count_contents_tokens(request_body: Mapping[str, object], model: str, serve
     if adapter_served == frozenset({True}):
         return _count_adapted_gemini_tokens(request_body=request_body, model=model)
     gemini_tokens: Final = _count_gemini_tokens(
-        request_body=request_body,
+        request_body=_sent_gemini_body(request_body),
         counter=_GeminiCounter(model=model, audio_models=tuple(served_models) or (model,)),
     )
     if True not in adapter_served:
@@ -405,6 +408,13 @@ _GEMINI_RESPONSE_SCHEMA_FIELDS: Final = (
 class _GeminiCounter:
     model: str
     audio_models: tuple[str, ...]
+
+
+def _sent_gemini_body(request_body: Mapping[str, object]) -> Mapping[str, object]:
+    sent_config: Final = google_genai_sent_config(request_body)
+    if sent_config is None:
+        return request_body
+    return {**request_body, **config_request_fields(sent_config[1], GOOGLE_GENAI_CONFIG_REQUEST_FIELDS)}
 
 
 def _count_gemini_tokens(request_body: Mapping[str, object], counter: _GeminiCounter) -> int | None:

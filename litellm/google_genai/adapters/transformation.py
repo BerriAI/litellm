@@ -27,6 +27,7 @@ from litellm.litellm_core_utils.get_supported_openai_params import get_supported
 from litellm.litellm_core_utils.hidden_params import PricedAtStreamEnd
 from litellm.litellm_core_utils.json_validation_rule import normalize_json_schema_types, normalize_tool_schema
 from litellm.litellm_core_utils.prompt_templates.common_utils import filter_value_from_dict
+from litellm.llms.base_llm.google_genai.transformation import GENERATE_CONTENT_REQUEST_TOP_LEVEL_FIELDS
 from litellm.llms.custom_httpx.stream_close import aclose_if_supported, close_if_supported
 from litellm.types.llms.openai import (
     AllMessageValues,
@@ -190,15 +191,7 @@ def _system_instruction_texts(value: object) -> tuple[str, ...]:
 
 def _system_messages(system_instruction: object) -> tuple[ChatCompletionSystemMessage, ...]:
     texts: Final = _system_instruction_texts(system_instruction)
-    if not texts:
-        return ()
-    if len(texts) == 1:
-        return (ChatCompletionSystemMessage(role="system", content=texts[0]),)
-    return (
-        ChatCompletionSystemMessage(
-            role="system", content=[ChatCompletionTextObject(type="text", text=text) for text in texts]
-        ),
-    )
+    return (ChatCompletionSystemMessage(role="system", content="\n".join(texts)),) if texts else ()
 
 
 def _function_declarations(tool: object) -> tuple[Mapping[str, object], ...]:
@@ -230,23 +223,20 @@ def _allowed_function_names(tool_config: object) -> frozenset[str]:
     return frozenset(name for name in names or () if isinstance(name, str))
 
 
-def _tool_choice(tool_config: object) -> ChatCompletionToolChoiceValues:
+def _tool_choice(tool_config: object, declared_names: frozenset[str]) -> ChatCompletionToolChoiceValues:
     mode: Final = _function_calling_mode(tool_config)
     allowed_names: Final = _allowed_function_names(tool_config)
-    if mode == "ANY" and len(allowed_names) == 1:
+    if mode == "ANY" and len(allowed_names) == 1 and allowed_names <= declared_names:
         return ChatCompletionToolChoiceObjectParam(
             type="function", function=ChatCompletionToolChoiceFunctionParam(name=next(iter(allowed_names)))
         )
     return _TOOL_CHOICE_BY_MODE.get(mode, "auto") if mode is not None else "auto"
 
 
-def _allowed_tools(
-    tools: Sequence[ChatCompletionToolParam], allowed_names: frozenset[str]
-) -> tuple[ChatCompletionToolParam, ...]:
-    return tuple(tool for tool in tools if not allowed_names or tool["function"]["name"] in allowed_names)
-
-
 GOOGLE_GENAI_CONFIG_FIELDS: Final = ("config", "generationConfig", "generation_config")
+GOOGLE_GENAI_CONFIG_REQUEST_FIELDS: Final = frozenset(
+    {"systemInstruction", "tools", *GENERATE_CONTENT_REQUEST_TOP_LEVEL_FIELDS}
+)
 
 
 def google_genai_config_field(data: object) -> str | None:
@@ -263,16 +253,32 @@ def _config_fields_of(config: object) -> Mapping[str, object]:
     return _validated(_CONFIG_FIELDS, attribute_or_none(config, "__dict__")) or _EMPTY_STR_MAPPING
 
 
+def config_without_top_level_twins(
+    config: Mapping[str, object], top_level: Mapping[str, object]
+) -> Mapping[str, object]:
+    set_at_top_level: Final = frozenset(camel_case(key) for key, value in top_level.items() if value is not None)
+    shadowed: Final = GOOGLE_GENAI_CONFIG_REQUEST_FIELDS & set_at_top_level
+    return MappingProxyType({key: value for key, value in config.items() if camel_case(key) not in shadowed})
+
+
+def config_request_fields(config: Mapping[str, object], fields: frozenset[str]) -> Mapping[str, object]:
+    lifted: Final = {
+        camel_key: value
+        for key, value in config.items()
+        if (camel_key := camel_case(key)) in fields and value is not None
+    }
+    sent_system_instruction: Final = lifted.get("systemInstruction")
+    if sent_system_instruction is None:
+        return lifted
+    return {**lifted, "systemInstruction": config_system_instruction(sent_system_instruction)}
+
+
 def google_genai_sent_config(data: object) -> tuple[str, Mapping[str, object]] | None:
     fields: Final = as_str_mapping(data)
     config_field: Final = google_genai_config_field(fields)
     if fields is None or config_field is None:
         return None
-    set_at_top_level: Final = frozenset(camel_case(key) for key, value in fields.items() if value)
-    config: Final = _config_fields_of(fields[config_field])
-    return config_field, MappingProxyType(
-        {key: value for key, value in config.items() if camel_case(key) not in set_at_top_level}
-    )
+    return config_field, config_without_top_level_twins(_config_fields_of(fields[config_field]), fields)
 
 
 def google_genai_request_config(data: object) -> object:
@@ -736,7 +742,7 @@ class GoogleGenAIAdapter:
             Dict in OpenAI format
         """
 
-        config_fields: Final = _validated(_CONFIG_FIELDS, config) or {}
+        config_fields: Final = config_without_top_level_twins(_validated(_CONFIG_FIELDS, config) or {}, kwargs)
         system_instruction: Final = (
             kwargs.get("systemInstruction")
             or kwargs.get("system_instruction")
@@ -746,7 +752,6 @@ class GoogleGenAIAdapter:
         tool_config: Final = (
             kwargs.get("toolConfig") or kwargs.get("tool_config") or _first_present(config_fields, _TOOL_CONFIG_KEYS)
         )
-        allowed_function_names: Final = _allowed_function_names(tool_config)
 
         # Normalize contents to list format
         contents_list: Final = [contents] if _is_single_content(contents) else contents
@@ -779,21 +784,17 @@ class GoogleGenAIAdapter:
         ):
             completion_request["response_format"] = response_format
 
-        # Handle tools transformation
-        if tools:
-            # Check if tools are already in OpenAI format or Google GenAI format
-            if isinstance(tools, list) and len(tools) > 0:
-                # Tools are in Google GenAI format, transform them
-                openai_tools: Final = _allowed_tools(
-                    self._transform_google_genai_tools_to_openai(tools), allowed_function_names
-                )
-
-                if openai_tools:
-                    completion_request["tools"] = list(openai_tools)
+        openai_tools: Final = (
+            self._transform_google_genai_tools_to_openai(tools) if isinstance(tools, list) and tools else []
+        )
+        if openai_tools:
+            completion_request["tools"] = openai_tools
 
         # Handle tool_config (tool choice)
         if tool_config:
-            completion_request["tool_choice"] = self._transform_google_genai_tool_config_to_openai(tool_config)
+            completion_request["tool_choice"] = self._transform_google_genai_tool_config_to_openai(
+                tool_config, frozenset(tool["function"]["name"] for tool in openai_tools)
+            )
 
         #########################################################
         # forward any litellm specific params
@@ -866,9 +867,10 @@ class GoogleGenAIAdapter:
     def _transform_google_genai_tool_config_to_openai(
         self,
         tool_config: object,
+        declared_names: frozenset[str] = frozenset(),
     ) -> ChatCompletionToolChoiceValues:
         """Transform Google GenAI tool_config to OpenAI tool_choice"""
-        return _tool_choice(tool_config)
+        return _tool_choice(tool_config, declared_names)
 
     def _transform_contents_to_messages(
         self,

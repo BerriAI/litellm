@@ -1601,12 +1601,9 @@ _IMAGE_PART: Final = {"inlineData": {"mimeType": "image/png", "data": "bWVkaWE="
     [
         (
             {"parts": [{"text": "Answer in French"}, {"text": _ZEBRAFRUIT_RULE}]},
-            [{"type": "text", "text": "Answer in French"}, {"type": "text", "text": _ZEBRAFRUIT_RULE}],
+            f"Answer in French\n{_ZEBRAFRUIT_RULE}",
         ),
-        (
-            ["Answer in French", {"text": _ZEBRAFRUIT_RULE}],
-            [{"type": "text", "text": "Answer in French"}, {"type": "text", "text": _ZEBRAFRUIT_RULE}],
-        ),
+        (["Answer in French", {"text": _ZEBRAFRUIT_RULE}], f"Answer in French\n{_ZEBRAFRUIT_RULE}"),
         ({"parts": [_ZEBRAFRUIT_RULE]}, _ZEBRAFRUIT_RULE),
         ({"parts": [_IMAGE_PART, {"text": _ZEBRAFRUIT_RULE}]}, _ZEBRAFRUIT_RULE),
         ({"parts": {"text": _ZEBRAFRUIT_RULE}}, _ZEBRAFRUIT_RULE),
@@ -1635,22 +1632,22 @@ def test_every_text_part_of_a_system_instruction_reaches_the_system_message(
 @pytest.mark.parametrize("sent_in", ["top_level", "config"])
 @pytest.mark.parametrize("names_key", ["allowedFunctionNames", "allowed_function_names"])
 @pytest.mark.parametrize(
-    ("mode", "allowed_names", "sent_names", "tool_choice"),
+    ("mode", "allowed_names", "tool_choice"),
     [
-        ("ANY", ["get_time"], ["get_time"], {"type": "function", "function": {"name": "get_time"}}),
-        ("ANY", ["get_time", "get_news"], ["get_time", "get_news"], "required"),
-        ("VALIDATED", ["get_time"], ["get_time"], "auto"),
-        ("AUTO", ["get_time"], ["get_weather", "get_time", "get_news"], "auto"),
-        ("ANY", [], ["get_weather", "get_time", "get_news"], "required"),
+        ("ANY", ["get_time"], {"type": "function", "function": {"name": "get_time"}}),
+        ("ANY", ["get_clock"], "required"),
+        ("ANY", ["get_time", "get_news"], "required"),
+        ("VALIDATED", ["get_time"], "auto"),
+        ("AUTO", ["get_time"], "auto"),
+        ("ANY", [], "required"),
     ],
-    ids=["any_one_name", "any_two_names", "validated_one_name", "auto_ignores_names", "any_empty_names"],
+    ids=["any_one_name", "any_undeclared_name", "any_two_names", "validated_one_name", "auto_ignores_names", "any_empty_names"],
 )
-def test_allowed_function_names_limit_the_tools_sent_and_name_a_lone_forced_tool(
+def test_a_lone_declared_allowed_function_name_is_forced_and_every_declared_tool_is_still_sent(
     sent_in: str,
     names_key: str,
     mode: str,
     allowed_names: list[str],
-    sent_names: list[str],
     tool_choice: object,
 ) -> None:
     tool_fields: Final = {
@@ -1663,7 +1660,7 @@ def test_allowed_function_names_limit_the_tools_sent_and_name_a_lone_forced_tool
         model="claude-opus-5-6", contents={"role": "user", "parts": [{"text": "What time is it?"}]}, **request
     )
 
-    assert [tool["function"]["name"] for tool in completion_request["tools"]] == sent_names
+    assert [tool["function"]["name"] for tool in completion_request["tools"]] == ["get_weather", "get_time", "get_news"]
     assert completion_request["tool_choice"] == tool_choice
 
 
