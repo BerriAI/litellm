@@ -750,9 +750,12 @@ async def test_a_text_completion_on_a_lone_agent_calls_the_deployment_of_the_gro
         ("openai/gpt-4o", "hi", ("hi", "be kind")),
         ("openai/my-llama", "hi", ("be kind\n\nhi", None)),
         ("hosted_vllm/my-llama", ["hi", "yo"], (["be kind\n\nhi", "be kind\n\nyo"], None)),
+        ("fireworks_ai/my-llama", "hi", ("be kind\n\nhi", None)),
+        ("moonshot/kimi-k3", "hi", ("hi", "be kind")),
+        ("text-completion-inception/mercury", "hi", ("hi", "be kind")),
         ("text-completion-openai/gpt-3.5-turbo-instruct", [1, 2], ([1, 2], "be kind")),
     ],
-    ids=["chat-model", "openai-compatible", "prompt-list", "token-ids"],
+    ids=["chat-model", "openai-compatible", "prompt-list", "vendor", "unchecked-vendor", "unchecked-fim", "token-ids"],
 )
 async def test_a_text_completion_through_an_agent_leads_a_raw_prompt_with_the_agents_system_prompt(
     make_core: MakeCore, host: EndpointHost, served_model: str, prompt: object, sent: tuple[object, str | None]

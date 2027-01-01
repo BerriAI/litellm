@@ -13,7 +13,23 @@ from litellm.litellm_core_utils.core_helpers import as_object_list, without
 from litellm.router_rust.invoke.endpoints import EndpointCore, Plan
 from litellm.router_rust.invoke.shaping import as_dict
 
-_RAW_PROMPT_PROVIDERS: Final = frozenset({"text-completion-openai", "text-completion-inception"})
+# Routes checked live to answer a system prompt sent beside a raw prompt as a prompt of its own. Any other route is sent
+# what it always was.
+_RAW_PROMPT_PROVIDERS: Final = frozenset(
+    {
+        "apertis",
+        "chutes",
+        "featherless_ai",
+        "fireworks_ai",
+        "hosted_vllm",
+        "nebius",
+        "publicai",
+        "synthetic",
+        "tensormesh",
+        "text-completion-openai",
+        "together_ai",
+    }
+)
 _ATTEMPT_ONLY_KEYS: Final = ("client", "caching", "timeout", "stream_timeout")
 
 
@@ -60,7 +76,7 @@ def _takes_a_raw_prompt(model: object, custom_llm_provider: object) -> bool:
         return False
     if provider == "openai":
         return name not in litellm.open_ai_chat_completion_models
-    return provider in _RAW_PROMPT_PROVIDERS or provider in litellm.openai_text_completion_compatible_providers
+    return provider in _RAW_PROMPT_PROVIDERS
 
 
 def with_system_prompt_in_the_raw_prompt(kwargs: Mapping[str, object]) -> Mapping[str, object]:
