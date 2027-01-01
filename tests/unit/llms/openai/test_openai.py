@@ -1,12 +1,18 @@
 import asyncio
 import contextlib
+import datetime
 import gzip
 import importlib
 import inspect
+import ipaddress
 import json
 import os
+import pathlib
 import queue
-from collections.abc import Awaitable, Callable, Mapping, Sequence
+import ssl
+import threading
+from collections.abc import Awaitable, Callable, Iterator, Mapping, Sequence
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from types import ModuleType
 from typing import Final, Literal, Protocol
 from unittest.mock import MagicMock, Mock, patch
@@ -14,6 +20,10 @@ from unittest.mock import MagicMock, Mock, patch
 import httpx
 import pytest
 import respx
+from cryptography import x509
+from cryptography.hazmat.primitives import hashes, serialization
+from cryptography.hazmat.primitives.asymmetric import rsa
+from cryptography.x509.oid import NameOID
 from openai import AsyncOpenAI, AzureOpenAI, Omit, OpenAI, OpenAIError as OpenAISDKError, omit
 from openai._legacy_response import LegacyAPIResponse
 from openai._types import Response as SDKResponse
@@ -21,6 +31,7 @@ from pydantic import BaseModel, ConfigDict, JsonValue
 
 import litellm
 from litellm.caching.caching import Cache, LiteLLMCacheType
+from litellm.caching.llm_caching_handler import LLMClientCache
 from litellm.integrations.custom_logger import CustomLogger
 from litellm.types.integrations.custom_logger import AgenticLoopPlan, AgenticLoopRequestPatch
 from litellm.llms.openai.openai import (
@@ -3258,3 +3269,102 @@ def test_openai_sync_completion_retries_when_messages_contain_uncopyable_model(
     assert response.choices[0].message.content == "ok"
     assert len(logging_obj.model_call_details["recovered_provider_errors"]) == 1
     assert "seed" not in logging_obj.model_call_details["retried_request_body"]
+
+
+@pytest.fixture
+def private_ca_chat_completions_upstream(tmp_path: pathlib.Path) -> Iterator[tuple[str, str]]:
+    """HTTPS chat completions server on localhost whose certificate only a test-generated CA file vouches for."""
+    key: Final = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+    name: Final = x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, "private upstream")])
+    now: Final = datetime.datetime.now(datetime.timezone.utc)
+    cert: Final = (
+        x509.CertificateBuilder()
+        .subject_name(name)
+        .issuer_name(name)
+        .public_key(key.public_key())
+        .serial_number(x509.random_serial_number())
+        .not_valid_before(now - datetime.timedelta(minutes=1))
+        .not_valid_after(now + datetime.timedelta(hours=1))
+        .add_extension(x509.SubjectAlternativeName([x509.IPAddress(ipaddress.ip_address("127.0.0.1"))]), critical=False)
+        .add_extension(x509.BasicConstraints(ca=True, path_length=None), critical=True)
+        .sign(key, hashes.SHA256())
+    )
+    ca_pem: Final = tmp_path / "ca.pem"
+    ca_pem.write_bytes(cert.public_bytes(serialization.Encoding.PEM))
+    key_pem: Final = tmp_path / "key.pem"
+    key_pem.write_bytes(
+        key.private_bytes(serialization.Encoding.PEM, serialization.PrivateFormat.PKCS8, serialization.NoEncryption())
+    )
+    reply: Final = json.dumps(
+        {
+            "id": "chatcmpl-private",
+            "object": "chat.completion",
+            "created": 1,
+            "model": "private-model",
+            "choices": [{"index": 0, "message": {"role": "assistant", "content": "pong"}, "finish_reason": "stop"}],
+            "usage": {"prompt_tokens": 1, "completion_tokens": 1, "total_tokens": 2},
+        }
+    ).encode()
+
+    class ChatCompletionsHandler(BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
+
+        def do_POST(self) -> None:
+            self.rfile.read(int(self.headers["Content-Length"]))
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(reply)))
+            self.end_headers()
+            self.wfile.write(reply)
+
+        def log_message(self, format: str, *args: object) -> None:
+            pass
+
+    server: Final = ThreadingHTTPServer(("127.0.0.1", 0), ChatCompletionsHandler)
+    server_context: Final = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    server_context.load_cert_chain(str(ca_pem), str(key_pem))
+    server.socket = server_context.wrap_socket(server.socket, server_side=True)
+    thread: Final = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        yield f"https://127.0.0.1:{server.server_port}/v1", str(ca_pem)
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join()
+
+
+@pytest.mark.parametrize("use_aiohttp_transport", [True, False])
+@pytest.mark.parametrize("is_async", [True, False])
+@pytest.mark.parametrize("model", ["openai/private-model", "custom_openai/private-model"])
+async def test_per_call_ssl_verify_ca_file_is_trusted_only_by_the_calls_that_pass_it(
+    model: str,
+    is_async: bool,
+    use_aiohttp_transport: bool,
+    private_ca_chat_completions_upstream: tuple[str, str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    api_base, ca_file = private_ca_chat_completions_upstream
+    monkeypatch.setattr(litellm, "in_memory_llm_clients_cache", LLMClientCache())
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", not use_aiohttp_transport)
+    monkeypatch.delenv("SSL_CERT_FILE", raising=False)
+    monkeypatch.delenv("SSL_VERIFY", raising=False)
+
+    async def complete(**tls: str) -> ModelResponse:
+        request: Final = {
+            "model": model,
+            "messages": [{"role": "user", "content": "ping"}],
+            "api_base": api_base,
+            "api_key": "unused",
+            "max_retries": 0,
+            **tls,
+        }
+        if is_async:
+            return await litellm.acompletion(**request)
+        return await asyncio.to_thread(litellm.completion, **request)
+
+    trusted: Final = await complete(ssl_verify=ca_file)
+    assert trusted.choices[0].message.content == "pong"
+
+    with pytest.raises(litellm.InternalServerError, match="Connection error"):
+        await complete()
