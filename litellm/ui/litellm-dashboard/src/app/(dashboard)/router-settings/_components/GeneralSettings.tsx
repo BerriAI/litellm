@@ -83,6 +83,40 @@ const SettingStatusBadge: React.FC<{ storedInDb: boolean | null }> = ({ storedIn
   return <StatusBadge tone="neutral" label={t("routerSettings.generalSettings.status.notSet")} />;
 };
 
+const ListSettingInput: React.FC<{
+  fieldName: string;
+  fieldValue: GeneralSettingsItem["field_value"];
+  storedInDb: boolean | null;
+  disabled: boolean;
+  onChange: (fieldName: string, newValue: GeneralSettingsItem["field_value"]) => void;
+}> = ({ fieldName, fieldValue, storedInDb, disabled, onChange }) => {
+  const { t } = useTranslation();
+  const formatted = fromListValue(fieldValue);
+  const [text, setText] = useState(formatted);
+  const prevStoredInDbRef = useRef(storedInDb);
+
+  useEffect(() => {
+    const storageChanged = prevStoredInDbRef.current !== storedInDb;
+    prevStoredInDbRef.current = storedInDb;
+    setText((prev) =>
+      storageChanged || fromListValue(toListValue(prev)) !== formatted ? formatted : prev,
+    );
+  }, [formatted, storedInDb]);
+
+  return (
+    <Input
+      aria-label={fieldName}
+      disabled={disabled}
+      placeholder={t("routerSettings.generalSettings.listPlaceholder")}
+      value={text}
+      onChange={(event) => {
+        setText(event.target.value);
+        onChange(fieldName, toListValue(event.target.value));
+      }}
+    />
+  );
+};
+
 const SettingValueEditor: React.FC<{
   setting: generalSettingsItem;
   disabled?: boolean;
@@ -160,13 +194,12 @@ const SettingValueEditor: React.FC<{
   }
   if (setting.field_type === "List") {
     return (
-      <Input
-        key={String(setting.stored_in_db)}
-        aria-label={setting.field_name}
+      <ListSettingInput
+        fieldName={setting.field_name}
+        fieldValue={setting.field_value}
+        storedInDb={setting.stored_in_db}
         disabled={disabled}
-        placeholder={t("routerSettings.generalSettings.listPlaceholder")}
-        defaultValue={fromListValue(setting.field_value)}
-        onChange={(event) => onChange(setting.field_name, toListValue(event.target.value))}
+        onChange={onChange}
       />
     );
   }

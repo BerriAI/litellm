@@ -307,6 +307,36 @@ describe("GeneralSettings General tab", () => {
     });
     expect(numericValueIn(throttleRow)).toBe(0.85);
   });
+
+  it("synchronizes displayed List input text when a refetched value updates an untouched stored List", async () => {
+    const user = userEvent.setup();
+    const initialListRow = {
+      field_name: "allowed_ips",
+      field_type: "List",
+      field_value: ["10.0.0.1", "10.0.0.2"],
+      field_description: "Allowed IP list",
+      stored_in_db: true,
+      field_default_value: null,
+    };
+    vi.mocked(apiClient.get)
+      .mockResolvedValueOnce([...SETTINGS_FIXTURE, initialListRow])
+      .mockResolvedValueOnce([
+        ...SETTINGS_FIXTURE,
+        { ...initialListRow, field_value: ["10.0.0.9", "192.168.1.5"] },
+      ]);
+
+    renderWithProviders(<GeneralSettings accessToken="token" userRole="Admin" userID="user" />);
+    await user.click(screen.getByRole("tab", { name: "General" }));
+
+    const listInput = await screen.findByLabelText("allowed_ips");
+    expect(listInput).toHaveValue("10.0.0.1, 10.0.0.2");
+
+    await testQueryClient.invalidateQueries();
+
+    await waitFor(() => {
+      expect(listInput).toHaveValue("10.0.0.9, 192.168.1.5");
+    });
+  });
 });
 
 describe("GeneralSettings Prompt Caching tab", () => {
