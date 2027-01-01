@@ -12528,6 +12528,26 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/models/{model_name}:batchEmbedContents": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Google Batch Embed Contents
+         * @description Return one embedding per Gemini content in request order.
+         */
+        post: operations["google_batch_embed_contents_models__model_name__batchEmbedContents_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/models/{model_name}:countTokens": {
         parameters: {
             query?: never;
@@ -12553,6 +12573,26 @@ export interface paths {
          *     ```
          */
         post: operations["google_count_tokens_models__model_name__countTokens_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/models/{model_name}:embedContent": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Google Embed Content
+         * @description Embed all parts of a Gemini content together as one vector.
+         */
+        post: operations["google_embed_content_models__model_name__embedContent_post"];
         delete?: never;
         options?: never;
         head?: never;
@@ -24737,6 +24777,26 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/v1/models/{model_name}:batchEmbedContents": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Google Batch Embed Contents
+         * @description Return one embedding per Gemini content in request order.
+         */
+        post: operations["google_batch_embed_contents_v1_models__model_name__batchEmbedContents_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/v1/models/{model_name}:countTokens": {
         parameters: {
             query?: never;
@@ -24762,6 +24822,26 @@ export interface paths {
          *     ```
          */
         post: operations["google_count_tokens_v1_models__model_name__countTokens_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/models/{model_name}:embedContent": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Google Embed Content
+         * @description Embed all parts of a Gemini content together as one vector.
+         */
+        post: operations["google_embed_content_v1_models__model_name__embedContent_post"];
         delete?: never;
         options?: never;
         head?: never;
@@ -26892,6 +26972,26 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/v1beta/models/{model_name}:batchEmbedContents": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Google Batch Embed Contents
+         * @description Return one embedding per Gemini content in request order.
+         */
+        post: operations["google_batch_embed_contents_v1beta_models__model_name__batchEmbedContents_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/v1beta/models/{model_name}:countTokens": {
         parameters: {
             query?: never;
@@ -26917,6 +27017,26 @@ export interface paths {
          *     ```
          */
         post: operations["google_count_tokens_v1beta_models__model_name__countTokens_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1beta/models/{model_name}:embedContent": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Google Embed Content
+         * @description Embed all parts of a Gemini content together as one vector.
+         */
+        post: operations["google_embed_content_v1beta_models__model_name__embedContent_post"];
         delete?: never;
         options?: never;
         head?: never;
@@ -31818,6 +31938,15 @@ export interface components {
         };
         /** BaseModel */
         BaseModel: Record<string, never>;
+        /** BatchEmbedContentsResponse */
+        BatchEmbedContentsResponse: {
+            /** Embeddings */
+            embeddings: components["schemas"]["ContentEmbedding"][];
+            /** Usagemetadata */
+            usageMetadata?: {
+                [key: string]: number;
+            } | null;
+        };
         /**
          * BedrockChecksConfigModel
          * @description Inline `checks` config for the resource-less Bedrock InvokeGuardrailChecks API.
@@ -35984,6 +36113,11 @@ export interface components {
             /** Enabled */
             enabled: boolean;
         };
+        /** ContentEmbedding */
+        ContentEmbedding: {
+            /** Values */
+            values: number[];
+        };
         /**
          * ContentFilterAction
          * @description Action to take when content filter detects a match
@@ -37950,6 +38084,14 @@ export interface components {
         EmailEventSettingsUpdateRequest: {
             /** Settings */
             settings: components["schemas"]["EmailEventSettings"][];
+        };
+        /** EmbedContentResponse */
+        EmbedContentResponse: {
+            embedding: components["schemas"]["ContentEmbedding"];
+            /** Usagemetadata */
+            usageMetadata?: {
+                [key: string]: number;
+            } | null;
         };
         /** EmbeddingRequest */
         EmbeddingRequest: {
@@ -80274,6 +80416,109 @@ export interface operations {
             };
         };
     };
+    google_batch_embed_contents_models__model_name__batchEmbedContents_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                model_name: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                /**
+                 * @example {
+                 *       "requests": [
+                 *         {
+                 *           "content": {
+                 *             "parts": [
+                 *               {
+                 *                 "text": "The sky looks blue."
+                 *               }
+                 *             ]
+                 *           }
+                 *         },
+                 *         {
+                 *           "content": {
+                 *             "parts": [
+                 *               {
+                 *                 "text": "Rain falls from clouds."
+                 *               }
+                 *             ]
+                 *           }
+                 *         }
+                 *       ]
+                 *     }
+                 */
+                "application/json": {
+                    /** Model */
+                    model?: string | null;
+                    /** Requests */
+                    requests: {
+                        /** _Content */
+                        content: {
+                            /** Parts */
+                            parts: ({
+                                /** Text */
+                                text: string;
+                            } | {
+                                /** _InlineData */
+                                inlineData: {
+                                    /** Data */
+                                    data: string;
+                                    /** Mimetype */
+                                    mimeType: string;
+                                };
+                            } | {
+                                /** _FileData */
+                                fileData: {
+                                    /** Fileuri */
+                                    fileUri: string;
+                                    /** Mimetype */
+                                    mimeType?: string | null;
+                                };
+                            })[];
+                            /** Role */
+                            role?: string | null;
+                        };
+                        /** Embedcontentconfig */
+                        embedContentConfig?: {
+                            [key: string]: unknown;
+                        } | null;
+                        /** Model */
+                        model?: string | null;
+                        /** Outputdimensionality */
+                        outputDimensionality?: number | null;
+                        /** Tasktype */
+                        taskType?: string | null;
+                        /** Title */
+                        title?: string | null;
+                    }[];
+                };
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["BatchEmbedContentsResponse"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
     google_count_tokens_models__model_name__countTokens_post: {
         parameters: {
             query?: never;
@@ -80346,6 +80591,91 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["TokenCountDetailsResponse"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    google_embed_content_models__model_name__embedContent_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                model_name: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                /**
+                 * @example {
+                 *       "content": {
+                 *         "parts": [
+                 *           {
+                 *             "text": "The sky looks blue."
+                 *           }
+                 *         ]
+                 *       }
+                 *     }
+                 */
+                "application/json": {
+                    /** _Content */
+                    content: {
+                        /** Parts */
+                        parts: ({
+                            /** Text */
+                            text: string;
+                        } | {
+                            /** _InlineData */
+                            inlineData: {
+                                /** Data */
+                                data: string;
+                                /** Mimetype */
+                                mimeType: string;
+                            };
+                        } | {
+                            /** _FileData */
+                            fileData: {
+                                /** Fileuri */
+                                fileUri: string;
+                                /** Mimetype */
+                                mimeType?: string | null;
+                            };
+                        })[];
+                        /** Role */
+                        role?: string | null;
+                    };
+                    /** Embedcontentconfig */
+                    embedContentConfig?: {
+                        [key: string]: unknown;
+                    } | null;
+                    /** Model */
+                    model?: string | null;
+                    /** Outputdimensionality */
+                    outputDimensionality?: number | null;
+                    /** Tasktype */
+                    taskType?: string | null;
+                    /** Title */
+                    title?: string | null;
+                };
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["EmbedContentResponse"];
                 };
             };
             /** @description Validation Error */
@@ -98521,6 +98851,109 @@ export interface operations {
             };
         };
     };
+    google_batch_embed_contents_v1_models__model_name__batchEmbedContents_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                model_name: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                /**
+                 * @example {
+                 *       "requests": [
+                 *         {
+                 *           "content": {
+                 *             "parts": [
+                 *               {
+                 *                 "text": "The sky looks blue."
+                 *               }
+                 *             ]
+                 *           }
+                 *         },
+                 *         {
+                 *           "content": {
+                 *             "parts": [
+                 *               {
+                 *                 "text": "Rain falls from clouds."
+                 *               }
+                 *             ]
+                 *           }
+                 *         }
+                 *       ]
+                 *     }
+                 */
+                "application/json": {
+                    /** Model */
+                    model?: string | null;
+                    /** Requests */
+                    requests: {
+                        /** _Content */
+                        content: {
+                            /** Parts */
+                            parts: ({
+                                /** Text */
+                                text: string;
+                            } | {
+                                /** _InlineData */
+                                inlineData: {
+                                    /** Data */
+                                    data: string;
+                                    /** Mimetype */
+                                    mimeType: string;
+                                };
+                            } | {
+                                /** _FileData */
+                                fileData: {
+                                    /** Fileuri */
+                                    fileUri: string;
+                                    /** Mimetype */
+                                    mimeType?: string | null;
+                                };
+                            })[];
+                            /** Role */
+                            role?: string | null;
+                        };
+                        /** Embedcontentconfig */
+                        embedContentConfig?: {
+                            [key: string]: unknown;
+                        } | null;
+                        /** Model */
+                        model?: string | null;
+                        /** Outputdimensionality */
+                        outputDimensionality?: number | null;
+                        /** Tasktype */
+                        taskType?: string | null;
+                        /** Title */
+                        title?: string | null;
+                    }[];
+                };
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["BatchEmbedContentsResponse"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
     google_count_tokens_v1_models__model_name__countTokens_post: {
         parameters: {
             query?: never;
@@ -98593,6 +99026,91 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["TokenCountDetailsResponse"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    google_embed_content_v1_models__model_name__embedContent_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                model_name: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                /**
+                 * @example {
+                 *       "content": {
+                 *         "parts": [
+                 *           {
+                 *             "text": "The sky looks blue."
+                 *           }
+                 *         ]
+                 *       }
+                 *     }
+                 */
+                "application/json": {
+                    /** _Content */
+                    content: {
+                        /** Parts */
+                        parts: ({
+                            /** Text */
+                            text: string;
+                        } | {
+                            /** _InlineData */
+                            inlineData: {
+                                /** Data */
+                                data: string;
+                                /** Mimetype */
+                                mimeType: string;
+                            };
+                        } | {
+                            /** _FileData */
+                            fileData: {
+                                /** Fileuri */
+                                fileUri: string;
+                                /** Mimetype */
+                                mimeType?: string | null;
+                            };
+                        })[];
+                        /** Role */
+                        role?: string | null;
+                    };
+                    /** Embedcontentconfig */
+                    embedContentConfig?: {
+                        [key: string]: unknown;
+                    } | null;
+                    /** Model */
+                    model?: string | null;
+                    /** Outputdimensionality */
+                    outputDimensionality?: number | null;
+                    /** Tasktype */
+                    taskType?: string | null;
+                    /** Title */
+                    title?: string | null;
+                };
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["EmbedContentResponse"];
                 };
             };
             /** @description Validation Error */
@@ -102256,6 +102774,109 @@ export interface operations {
             };
         };
     };
+    google_batch_embed_contents_v1beta_models__model_name__batchEmbedContents_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                model_name: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                /**
+                 * @example {
+                 *       "requests": [
+                 *         {
+                 *           "content": {
+                 *             "parts": [
+                 *               {
+                 *                 "text": "The sky looks blue."
+                 *               }
+                 *             ]
+                 *           }
+                 *         },
+                 *         {
+                 *           "content": {
+                 *             "parts": [
+                 *               {
+                 *                 "text": "Rain falls from clouds."
+                 *               }
+                 *             ]
+                 *           }
+                 *         }
+                 *       ]
+                 *     }
+                 */
+                "application/json": {
+                    /** Model */
+                    model?: string | null;
+                    /** Requests */
+                    requests: {
+                        /** _Content */
+                        content: {
+                            /** Parts */
+                            parts: ({
+                                /** Text */
+                                text: string;
+                            } | {
+                                /** _InlineData */
+                                inlineData: {
+                                    /** Data */
+                                    data: string;
+                                    /** Mimetype */
+                                    mimeType: string;
+                                };
+                            } | {
+                                /** _FileData */
+                                fileData: {
+                                    /** Fileuri */
+                                    fileUri: string;
+                                    /** Mimetype */
+                                    mimeType?: string | null;
+                                };
+                            })[];
+                            /** Role */
+                            role?: string | null;
+                        };
+                        /** Embedcontentconfig */
+                        embedContentConfig?: {
+                            [key: string]: unknown;
+                        } | null;
+                        /** Model */
+                        model?: string | null;
+                        /** Outputdimensionality */
+                        outputDimensionality?: number | null;
+                        /** Tasktype */
+                        taskType?: string | null;
+                        /** Title */
+                        title?: string | null;
+                    }[];
+                };
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["BatchEmbedContentsResponse"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
     google_count_tokens_v1beta_models__model_name__countTokens_post: {
         parameters: {
             query?: never;
@@ -102328,6 +102949,91 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["TokenCountDetailsResponse"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    google_embed_content_v1beta_models__model_name__embedContent_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                model_name: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                /**
+                 * @example {
+                 *       "content": {
+                 *         "parts": [
+                 *           {
+                 *             "text": "The sky looks blue."
+                 *           }
+                 *         ]
+                 *       }
+                 *     }
+                 */
+                "application/json": {
+                    /** _Content */
+                    content: {
+                        /** Parts */
+                        parts: ({
+                            /** Text */
+                            text: string;
+                        } | {
+                            /** _InlineData */
+                            inlineData: {
+                                /** Data */
+                                data: string;
+                                /** Mimetype */
+                                mimeType: string;
+                            };
+                        } | {
+                            /** _FileData */
+                            fileData: {
+                                /** Fileuri */
+                                fileUri: string;
+                                /** Mimetype */
+                                mimeType?: string | null;
+                            };
+                        })[];
+                        /** Role */
+                        role?: string | null;
+                    };
+                    /** Embedcontentconfig */
+                    embedContentConfig?: {
+                        [key: string]: unknown;
+                    } | null;
+                    /** Model */
+                    model?: string | null;
+                    /** Outputdimensionality */
+                    outputDimensionality?: number | null;
+                    /** Tasktype */
+                    taskType?: string | null;
+                    /** Title */
+                    title?: string | null;
+                };
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["EmbedContentResponse"];
                 };
             };
             /** @description Validation Error */

@@ -30,6 +30,14 @@ from litellm.proxy.common_utils.meteorjson_response import MeteorJSONResponse
 from litellm.proxy.common_utils.openai_error_payload import LITELLM_CALL_ID_HEADER
 from litellm.proxy.common_utils.token_count_log import answered_with_litellm_call_id, rejected_token_count
 from litellm.proxy.common_utils.token_count_settings import count_source_fields
+from litellm.proxy.google_endpoints.embeddings import (
+    BATCH_EMBED_BODY,
+    EMBED_BODY,
+    BatchEmbedContentsResponse,
+    EmbedContentResponse,
+    embedding_request,
+    embedding_response,
+)
 from litellm.types.interactions import CancelInteractionResult, DeleteInteractionResult, InteractionsAPIResponse
 from litellm.types.llms.vertex_ai import GenerateContentResponseBody, TokenCountDetailsResponse
 
@@ -483,6 +491,120 @@ async def google_stream_generate_content(
             proxy_logging_obj=proxy_logging_obj,
             version=version,
         )
+
+
+@router.post(
+    "/v1beta/models/{model_name:path}:embedContent",
+    tags=["embeddings"],
+    response_model=EmbedContentResponse,
+    openapi_extra={"requestBody": EMBED_BODY},
+)
+@router.post(
+    "/v1/models/{model_name:path}:embedContent",
+    tags=["embeddings"],
+    response_model=EmbedContentResponse,
+    openapi_extra={"requestBody": EMBED_BODY},
+)
+@router.post(
+    "/models/{model_name:path}:embedContent",
+    tags=["embeddings"],
+    response_model=EmbedContentResponse,
+    openapi_extra={"requestBody": EMBED_BODY},
+)
+@dispatches_url_model("model_name", "completion", group_alias="applied")
+async def google_embed_content(
+    request: Request,
+    model_name: str,
+    fastapi_response: Response,
+    user_api_key_dict: Annotated[UserAPIKeyAuth, Depends(user_api_key_auth)],
+) -> Response:
+    """Embed all parts of a Gemini content together as one vector."""
+    return await _google_embeddings(request, model_name, fastapi_response, user_api_key_dict, batch=False)
+
+
+@router.post(
+    "/v1beta/models/{model_name:path}:batchEmbedContents",
+    tags=["embeddings"],
+    response_model=BatchEmbedContentsResponse,
+    openapi_extra={"requestBody": BATCH_EMBED_BODY},
+)
+@router.post(
+    "/v1/models/{model_name:path}:batchEmbedContents",
+    tags=["embeddings"],
+    response_model=BatchEmbedContentsResponse,
+    openapi_extra={"requestBody": BATCH_EMBED_BODY},
+)
+@router.post(
+    "/models/{model_name:path}:batchEmbedContents",
+    tags=["embeddings"],
+    response_model=BatchEmbedContentsResponse,
+    openapi_extra={"requestBody": BATCH_EMBED_BODY},
+)
+@dispatches_url_model("model_name", "completion", group_alias="applied")
+async def google_batch_embed_contents(
+    request: Request,
+    model_name: str,
+    fastapi_response: Response,
+    user_api_key_dict: Annotated[UserAPIKeyAuth, Depends(user_api_key_auth)],
+) -> Response:
+    """Return one embedding per Gemini content in request order."""
+    return await _google_embeddings(request, model_name, fastapi_response, user_api_key_dict, batch=True)
+
+
+async def _dispatch_embedding(
+    processor: ProxyBaseLLMRequestProcessing,
+    request: Request,
+    model: str,
+    fastapi_response: Response,
+    caller: UserAPIKeyAuth,
+) -> object:
+    from litellm.proxy import proxy_server
+
+    try:
+        return await processor.base_process_llm_request(
+            request=request,
+            fastapi_response=fastapi_response,
+            user_api_key_dict=caller,
+            route_type="aembedding",
+            proxy_logging_obj=proxy_server.proxy_logging_obj,
+            llm_router=proxy_server.llm_router,
+            general_settings=dict(proxy_server.general_settings_view()),
+            proxy_config=proxy_server.proxy_config,
+            select_data_generator=proxy_server.select_data_generator,
+            model=model,
+            user_model=proxy_server.user_model_view(),
+            user_request_timeout=proxy_server.user_request_timeout,
+            user_api_base=proxy_server.user_api_base,
+            version=proxy_server.version,
+        )
+    except Exception as error:
+        raise await processor.handle_llm_api_exception(
+            e=error,
+            user_api_key_dict=caller,
+            proxy_logging_obj=proxy_server.proxy_logging_obj,
+            version=proxy_server.version,
+        ) from error
+
+
+async def _google_embeddings(
+    request: Request, model: str, fastapi_response: Response, caller: UserAPIKeyAuth, *, batch: bool
+) -> Response:
+    body: Final = _DECODED_JSON.validate_python(await read_request_body(request=request))
+    parsed: Final = embedding_request(model, body, batch=batch)
+    if isinstance(parsed, ValidationError):
+        return _google_error_response(request, _google_body_error(parsed))
+    if isinstance(parsed, str):
+        return JSONResponse(status_code=400, content=google_error_body(400, parsed))
+    data, count = parsed
+    processor: Final = ProxyBaseLLMRequestProcessing(data=dict(data), route_type="aembedding")
+    try:
+        result: Final = await _dispatch_embedding(processor, request, model, fastapi_response, caller)
+    except ProxyException as exc:
+        return _google_error_response(request, exc)
+    translated: Final = embedding_response(result, count, batch=batch)
+    if translated is None:
+        return JSONResponse(status_code=502, content=google_error_body(502, "Expected one embedding per content."))
+    return MeteorJSONResponse(content=translated, headers=fastapi_response.headers)
 
 
 @router.post(
