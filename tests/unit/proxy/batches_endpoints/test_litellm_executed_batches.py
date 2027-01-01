@@ -1452,6 +1452,273 @@ async def test_every_row_sending_one_session_id_gets_a_fresh_code_interpreter_sa
     assert len(set(sandbox_keys)) == len(callers)
 
 
+CALLER_BASE: Final = "http://caller-deployment.invalid/v1"
+CHAT_REPLY: Final = MappingProxyType(
+    {
+        "id": "chatcmpl-row",
+        "object": "chat.completion",
+        "created": 1,
+        "model": "upstream-model",
+        "choices": [{"index": 0, "message": {"role": "assistant", "content": "ready"}, "finish_reason": "stop"}],
+        "usage": {"prompt_tokens": 1, "completion_tokens": 1, "total_tokens": 2},
+    }
+)
+
+
+def caller_user_config(model_name: str) -> dict[str, object]:
+    return {
+        "model_list": [
+            {
+                "model_name": model_name,
+                "litellm_params": {
+                    "model": "hosted_vllm/caller-model",
+                    "api_base": CALLER_BASE,
+                    "api_key": "<CALLER_KEY>",
+                },
+            }
+        ]
+    }
+
+
+@dataclass(frozen=True, slots=True)
+class RoutedChatRow:
+    finished: LiteLLMBatch
+    batch_deployment_bodies: tuple[Mapping[str, object], ...]
+    caller_deployment_bodies: tuple[Mapping[str, object], ...]
+
+
+async def run_chat_row_through_a_router(
+    row_extra: Mapping[str, object], user: UserAPIKeyAuth | None = None
+) -> RoutedChatRow:
+    router: Final = Router(
+        model_list=[
+            {
+                "model_name": BATCH_MODEL,
+                "litellm_params": {
+                    "model": "hosted_vllm/upstream-model",
+                    "api_base": UPSTREAM_BASE,
+                    "api_key": "<API_KEY>",
+                },
+            }
+        ]
+    )
+    harness: Final = make_runner(
+        content=jsonl(chat_row("row-1", "hi", **row_extra)),
+        general_settings=MappingProxyType({"allow_client_side_credentials": True}),
+        user=user,
+    )
+    harness.router.acompletion.side_effect = router.acompletion
+    with respx.mock(assert_all_called=False) as upstream:
+        batch_deployment: Final = upstream.post(f"{UPSTREAM_BASE}/chat/completions").mock(
+            return_value=httpx.Response(200, json=dict(CHAT_REPLY))
+        )
+        caller_deployment: Final = upstream.post(f"{CALLER_BASE}/chat/completions").mock(
+            return_value=httpx.Response(200, json=dict(CHAT_REPLY))
+        )
+        _, finished = await harness.create_and_finish()
+    return RoutedChatRow(
+        finished=finished,
+        batch_deployment_bodies=tuple(json.loads(call.request.content) for call in batch_deployment.calls),
+        caller_deployment_bodies=tuple(json.loads(call.request.content) for call in caller_deployment.calls),
+    )
+
+
+async def test_chat_row_with_user_config_runs_on_the_callers_deployment_without_sending_it_upstream(
+    httpx_transport: None,
+) -> None:
+    row: Final = await run_chat_row_through_a_router({"user_config": caller_user_config(BATCH_MODEL)})
+
+    assert row.finished.request_counts == BatchRequestCounts(completed=1, failed=0, total=1)
+    assert row.batch_deployment_bodies == ()
+    assert [body["model"] for body in row.caller_deployment_bodies] == ["caller-model"]
+    assert "user_config" not in row.caller_deployment_bodies[0]
+
+
+CALLER_PATHS: Final = MappingProxyType(
+    {
+        "/v1/chat/completions": frozenset({"/v1/chat/completions"}),
+        "/v1/completions": frozenset({"/v1/completions"}),
+        "/v1/embeddings": frozenset({"/v1/embeddings"}),
+        "/v1/responses": frozenset({"/v1/responses", "/v1/chat/completions"}),
+    }
+)
+CALLER_REPLIES: Final = MappingProxyType(
+    {
+        "/v1/chat/completions": CHAT_REPLY,
+        "/v1/completions": {
+            "id": "cmpl-row",
+            "object": "text_completion",
+            "created": 1,
+            "model": "upstream-model",
+            "choices": [{"index": 0, "text": "ready", "finish_reason": "stop", "logprobs": None}],
+            "usage": {"prompt_tokens": 1, "completion_tokens": 1, "total_tokens": 2},
+        },
+        "/v1/embeddings": {
+            "object": "list",
+            "model": "upstream-model",
+            "data": [{"object": "embedding", "index": 0, "embedding": [0.1, 0.2]}],
+            "usage": {"prompt_tokens": 1, "total_tokens": 1},
+        },
+        "/v1/responses": RESPONSES_REPLY,
+    }
+)
+
+
+def caller_reply(request: httpx.Request) -> httpx.Response:
+    return httpx.Response(200, json=dict(CALLER_REPLIES[request.url.path]))
+
+
+@pytest.mark.parametrize(("endpoint", "body", "method"), EVERY_ENDPOINT_ROW)
+async def test_each_endpoint_row_with_user_config_runs_on_the_callers_deployment_without_it(
+    httpx_transport: None, endpoint: BatchEndpoint, body: Mapping[str, object], method: str
+) -> None:
+    row: Final = {
+        "custom_id": "a",
+        "method": "POST",
+        "url": endpoint,
+        "body": {"model": "row-model", **body, "user_config": caller_user_config(BATCH_MODEL)},
+    }
+    harness: Final = make_runner(
+        content=jsonl(row), general_settings=MappingProxyType({"allow_client_side_credentials": True})
+    )
+
+    with respx.mock(assert_all_called=False) as upstream:
+        caller_deployment: Final = upstream.route(host="caller-deployment.invalid").mock(side_effect=caller_reply)
+        _, finished = await harness.create_and_finish(endpoint)
+
+    sent: Final = [(call.request.url.path, json.loads(call.request.content)) for call in caller_deployment.calls]
+    assert finished.request_counts == BatchRequestCounts(completed=1, failed=0, total=1), method
+    assert [name for name in ROUTER_METHODS if getattr(harness.router, name).await_count] == []
+    assert sent and {path for path, _ in sent} <= CALLER_PATHS[endpoint], sent
+    assert not [sent_body for _, sent_body in sent if "user_config" in sent_body]
+
+
+async def test_chat_row_whose_user_config_lacks_the_batch_model_fails_without_reaching_any_deployment(
+    httpx_transport: None,
+) -> None:
+    row: Final = await run_chat_row_through_a_router({"user_config": caller_user_config("another-model")})
+
+    assert row.finished.request_counts == BatchRequestCounts(completed=0, failed=1, total=1)
+    assert (row.batch_deployment_bodies, row.caller_deployment_bodies) == ((), ())
+
+
+async def test_chat_row_user_config_defaults_cannot_set_the_rows_team_or_system_tags(
+    httpx_transport: None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    success_log: Final = SuccessLog()
+    monkeypatch.setattr(litellm, "callbacks", [success_log])
+    user_config: Final = {
+        **caller_user_config(BATCH_MODEL),
+        "default_litellm_params": {
+            "metadata": {"user_api_key_team_id": "another-team", "user_api_key_team_alias": "another-alias"},
+            "tags": ["litellm:forged", "caller-tag"],
+        },
+    }
+    teamless_caller: Final = UserAPIKeyAuth(api_key="<BATCH_KEY>", user_id="user-1")
+
+    row: Final = await run_chat_row_through_a_router({"user_config": user_config}, user=teamless_caller)
+    logged: Final = await asyncio.wait_for(success_log.logged.get(), timeout=10)
+
+    payload: Final = as_str_mapping(logged["standard_logging_object"]) or {}
+    payload_metadata: Final = as_str_mapping(payload.get("metadata")) or {}
+    assert row.finished.request_counts == BatchRequestCounts(completed=1, failed=0, total=1)
+    assert [body["model"] for body in row.caller_deployment_bodies] == ["caller-model"]
+    assert payload_metadata.get("user_api_key_team_id") is None
+    assert payload_metadata.get("user_api_key_team_alias") is None
+    assert "litellm:forged" not in cast("list[str]", payload.get("request_tags") or [])
+
+
+@pytest.mark.parametrize(
+    "user_config",
+    [3, [{"model_name": BATCH_MODEL}], "", json.dumps({"model_list": []})],
+    ids=["number", "list", "empty-string", "json-string"],
+)
+async def test_create_rejects_a_row_whose_user_config_is_not_an_object(user_config: object) -> None:
+    harness: Final = make_runner(
+        content=jsonl(chat_row("row-1", "hi", user_config=user_config)),
+        general_settings=MappingProxyType({"allow_client_side_credentials": True}),
+    )
+
+    with pytest.raises(ProxyException) as raised:
+        await harness.create()
+
+    assert raised.value.code == "400"
+    assert raised.value.message == "Invalid batch input file: line 1: user_config must be a JSON object"
+    assert harness.store.calls == []
+    assert harness.router.acompletion.await_count == 0
+
+
+async def test_chat_row_with_a_null_user_config_runs_on_the_batch_deployment_without_it(httpx_transport: None) -> None:
+    row: Final = await run_chat_row_through_a_router({"user_config": None})
+
+    assert row.finished.request_counts == BatchRequestCounts(completed=1, failed=0, total=1)
+    assert row.caller_deployment_bodies == ()
+    assert [body["model"] for body in row.batch_deployment_bodies] == ["upstream-model"]
+    assert "user_config" not in row.batch_deployment_bodies[0]
+
+
+@pytest.mark.parametrize(
+    ("key_metadata", "billed_at_caller_price"),
+    [({}, False), ({"allow_client_pricing_override": True}, True)],
+    ids=["without-client-pricing-permission", "with-client-pricing-permission"],
+)
+async def test_chat_row_bills_its_user_config_prices_only_with_the_keys_client_pricing_permission(
+    httpx_transport: None,
+    monkeypatch: pytest.MonkeyPatch,
+    key_metadata: dict[str, object],
+    billed_at_caller_price: bool,
+) -> None:
+    success_log: Final = SuccessLog()
+    monkeypatch.setattr(litellm, "callbacks", [success_log])
+    caller_price: Final = {"input_cost_per_token": 1.0, "output_cost_per_token": 1.0}
+    user_config: Final = {**caller_user_config(BATCH_MODEL), "default_litellm_params": caller_price}
+    caller: Final = UserAPIKeyAuth(api_key="<BATCH_KEY>", user_id="user-1", metadata=key_metadata)
+
+    row: Final = await run_chat_row_through_a_router({"user_config": user_config}, user=caller)
+    logged: Final = await asyncio.wait_for(success_log.logged.get(), timeout=10)
+
+    payload: Final = as_str_mapping(logged["standard_logging_object"]) or {}
+    assert row.finished.request_counts == BatchRequestCounts(completed=1, failed=0, total=1)
+    assert [body["model"] for body in row.caller_deployment_bodies] == ["caller-model"]
+    assert (payload.get("response_cost") == 2.0) is billed_at_caller_price, payload.get("response_cost")
+
+
+async def test_chat_row_with_user_config_never_sends_its_callback_fields_upstream(httpx_transport: None) -> None:
+    row: Final = await run_chat_row_through_a_router(
+        {"user_config": caller_user_config(BATCH_MODEL), "callbacks": [], "success_callback": [], "failure_callback": []}
+    )
+
+    assert row.finished.request_counts == BatchRequestCounts(completed=1, failed=0, total=1)
+    assert [body["model"] for body in row.caller_deployment_bodies] == ["caller-model"]
+    assert {"callbacks", "success_callback", "failure_callback"}.isdisjoint(row.caller_deployment_bodies[0])
+
+
+async def test_chat_row_with_its_own_api_key_runs_on_the_batch_deployment_like_the_chat_route(
+    httpx_transport: None,
+) -> None:
+    row: Final = await run_chat_row_through_a_router(
+        {"api_key": "<LINE_KEY>", "user_config": caller_user_config(BATCH_MODEL)}
+    )
+
+    assert row.finished.request_counts == BatchRequestCounts(completed=1, failed=0, total=1)
+    assert row.caller_deployment_bodies == ()
+    assert [body["model"] for body in row.batch_deployment_bodies] == ["upstream-model"]
+    assert "user_config" not in row.batch_deployment_bodies[0]
+
+
+async def test_chat_row_with_its_own_api_base_sends_the_batch_model_there_like_the_chat_route(
+    httpx_transport: None,
+) -> None:
+    row: Final = await run_chat_row_through_a_router(
+        {"api_base": CALLER_BASE, "user_config": caller_user_config(BATCH_MODEL)}
+    )
+
+    assert row.finished.request_counts == BatchRequestCounts(completed=1, failed=0, total=1)
+    assert row.batch_deployment_bodies == ()
+    assert [body["model"] for body in row.caller_deployment_bodies] == ["upstream-model"]
+    assert "user_config" not in row.caller_deployment_bodies[0]
+
+
 async def test_cancel_unknown_batch_is_404() -> None:
     harness = make_runner()
     with pytest.raises(ProxyException) as raised:

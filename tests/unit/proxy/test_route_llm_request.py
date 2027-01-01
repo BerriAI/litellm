@@ -1178,6 +1178,60 @@ async def test_route_request_never_forwards_router_settings_override(
     )
 
 
+@pytest.mark.parametrize(
+    "routing_fields, upstream_base, least_upstream_calls",
+    [
+        pytest.param({"api_key": "<REQUEST_KEY>"}, _PROXY_DEPLOYMENT_BASE, 1, id="request-api-key"),
+        pytest.param(
+            {"api_base": "https://clientside.example/v1"}, "https://clientside.example/v1", 1, id="request-api-base"
+        ),
+        pytest.param({"model": "gpt-3.5-turbo,gpt-4"}, _PROXY_DEPLOYMENT_BASE, 2, id="comma-separated-models"),
+        pytest.param(
+            {"model": "gpt-3.5-turbo,gpt-4", "fastest_response": True},
+            _PROXY_DEPLOYMENT_BASE,
+            1,
+            id="comma-separated-models-fastest-response",
+        ),
+    ],
+)
+@pytest.mark.asyncio
+async def test_a_request_the_main_router_serves_never_sends_its_user_config_upstream(
+    monkeypatch: pytest.MonkeyPatch,
+    routing_fields: dict[str, object],
+    upstream_base: str,
+    least_upstream_calls: int,
+) -> None:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    user_config: Final = {
+        "model_list": [
+            {
+                "model_name": "gpt-3.5-turbo",
+                "litellm_params": {
+                    "model": "openai/gpt-3.5-turbo",
+                    "api_key": "<USER_CONFIG_KEY>",
+                    "api_base": "https://user-config.example/v1",
+                },
+            }
+        ],
+    }
+    data: Final = {
+        "model": "gpt-3.5-turbo",
+        "messages": list(_HELLO_MESSAGES),
+        "user_config": user_config,
+        **routing_fields,
+    }
+
+    with respx.mock(assert_all_called=False) as respx_mock:
+        upstream: Final = respx_mock.post(f"{upstream_base}/chat/completions").mock(
+            return_value=_chat_completion_response("gpt-3.5-turbo")
+        )
+        await (await route_request(data, _proxy_router_with_two_model_groups(), None, "acompletion"))
+
+    sent_bodies: Final = [json.loads(call.request.content) for call in upstream.calls]
+    assert len(sent_bodies) >= least_upstream_calls, [str(call.request.url) for call in respx_mock.calls]
+    assert not [body for body in sent_bodies if "user_config" in body], sent_bodies
+
+
 @pytest.mark.parametrize("extra_body", [{}, {"api_key": "sk-from-pre-call-hook"}], ids=["router", "clientside-api-key"])
 @pytest.mark.asyncio
 async def test_route_request_treats_null_router_settings_override_as_absent(

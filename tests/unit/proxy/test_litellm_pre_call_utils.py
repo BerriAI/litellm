@@ -16716,6 +16716,226 @@ async def test_a_user_config_fallback_target_cannot_change_who_the_fallback_call
     assert metadata.get("user_api_key_customer_usage") is None
 
 
+class _SpendRowRecorder(CustomLogger):
+    def __init__(self) -> None:
+        super().__init__()
+        self.logged: Final = asyncio.Event()
+        self.spend: Final[list[object]] = []
+
+    async def async_log_success_event(
+        self, kwargs: dict[str, object], response_obj: object, start_time: datetime, end_time: datetime
+    ) -> None:
+        row: Final = get_logging_payload(kwargs=kwargs, response_obj=response_obj, start_time=start_time, end_time=end_time)
+        self.spend.append(row["spend"])
+        self.logged.set()
+
+
+_USER_CONFIG_FAILING_API_BASE: Final = "https://user-config-failing.example/v1"
+_CALLER_PRICE: Final = MappingProxyType({"input_cost_per_token": 1.0, "output_cost_per_token": 1.0})
+_PRICED_CALL_TOKENS: Final = 1000
+
+
+def _user_config_deployment(model_name: str, api_base: str, **fields: object) -> dict[str, object]:
+    litellm_params: Final = {"model": "openai/gpt-5.4-mini", "api_key": "<API_KEY>", "api_base": api_base}
+    extra_params: Final = as_str_mapping(fields.get("litellm_params")) or {}
+    return {
+        "model_name": model_name,
+        **{key: value for key, value in fields.items() if key != "litellm_params"},
+        "litellm_params": {**litellm_params, **extra_params},
+    }
+
+
+def _with_fallback_target(target: Mapping[str, object]) -> dict[str, object]:
+    return {
+        "model_list": [
+            _user_config_deployment("user-config-chat", _USER_CONFIG_FAILING_API_BASE),
+            _user_config_deployment("user-config-fallback", _USER_CONFIG_FALLBACK_API_BASE),
+        ],
+        "num_retries": 0,
+        "fallbacks": [{"user-config-chat": [{"model": "user-config-fallback", **target}]}],
+    }
+
+
+def _spend_row_recorder(monkeypatch: pytest.MonkeyPatch) -> _SpendRowRecorder:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    recorder: Final = _SpendRowRecorder()
+    monkeypatch.setattr(litellm, "callbacks", [recorder])
+    return recorder
+
+
+async def _user_config_call_spend(
+    recorder: _SpendRowRecorder, caller: UserAPIKeyAuth, user_config: Mapping[str, object]
+) -> object:
+    updated: Final = await add_litellm_data_to_request(
+        data={
+            "model": "user-config-chat",
+            "messages": [{"role": "user", "content": "hi"}],
+            "user_config": copy.deepcopy(dict(user_config)),
+        },
+        request=_make_request_mock("/v1/chat/completions", {"content-type": "application/json"}),
+        user_api_key_dict=caller,
+        proxy_config=MagicMock(),
+        general_settings={},
+        version="test-version",
+    )
+    ok: Final = httpx.Response(
+        200,
+        json={
+            "id": "chatcmpl-1",
+            "object": "chat.completion",
+            "created": 1,
+            "model": "gpt-5.4-mini",
+            "choices": [{"index": 0, "message": {"role": "assistant", "content": "ok"}, "finish_reason": "stop"}],
+            "usage": {
+                "prompt_tokens": _PRICED_CALL_TOKENS,
+                "completion_tokens": _PRICED_CALL_TOKENS,
+                "total_tokens": 2 * _PRICED_CALL_TOKENS,
+            },
+        },
+    )
+    logged_before: Final = len(recorder.spend)
+    recorder.logged.clear()
+    try:
+        with respx.mock(assert_all_called=False) as respx_mock:
+            respx_mock.post(f"{_USER_CONFIG_API_BASE}/chat/completions").mock(return_value=ok)
+            respx_mock.post(f"{_USER_CONFIG_FALLBACK_API_BASE}/chat/completions").mock(return_value=ok)
+            respx_mock.post(f"{_USER_CONFIG_FAILING_API_BASE}/chat/completions").mock(
+                return_value=httpx.Response(500, json={"error": {"message": "primary down"}})
+            )
+            await (await route_request(updated, None, None, "acompletion"))
+            await asyncio.wait_for(recorder.logged.wait(), timeout=10)
+    finally:
+        user_config_routers.clear()
+    assert len(recorder.spend) == logged_before + 1
+    return recorder.spend[-1]
+
+
+_UNPRICED_USER_CONFIG: Final = MappingProxyType(
+    {"model_list": [_user_config_deployment("user-config-chat", _USER_CONFIG_API_BASE)]}
+)
+_CALLER_PRICED_USER_CONFIGS: Final = (
+    pytest.param(
+        {"model_list": [_user_config_deployment("user-config-chat", _USER_CONFIG_API_BASE, litellm_params=_CALLER_PRICE)]},
+        _UNPRICED_USER_CONFIG,
+        id="deployment-price",
+    ),
+    pytest.param(
+        {"model_list": [_user_config_deployment("user-config-chat", _USER_CONFIG_API_BASE, model_info=dict(_CALLER_PRICE))]},
+        _UNPRICED_USER_CONFIG,
+        id="deployment-model-info-price",
+    ),
+    pytest.param(
+        {**_UNPRICED_USER_CONFIG, "default_litellm_params": dict(_CALLER_PRICE)},
+        _UNPRICED_USER_CONFIG,
+        id="default-price",
+    ),
+    pytest.param(_with_fallback_target(_CALLER_PRICE), _with_fallback_target({}), id="fallback-target-price"),
+)
+
+
+@pytest.mark.parametrize(("priced_user_config", "unpriced_user_config"), _CALLER_PRICED_USER_CONFIGS)
+@pytest.mark.asyncio
+async def test_a_user_config_price_is_not_billed_without_the_keys_client_pricing_permission(
+    monkeypatch: pytest.MonkeyPatch,
+    priced_user_config: Mapping[str, object],
+    unpriced_user_config: Mapping[str, object],
+) -> None:
+    recorder: Final = _spend_row_recorder(monkeypatch)
+    caller: Final = UserAPIKeyAuth(api_key="hashed-caller-key")
+
+    priced_spend: Final = await _user_config_call_spend(recorder, caller, priced_user_config)
+    real_spend: Final = await _user_config_call_spend(recorder, caller, unpriced_user_config)
+
+    assert isinstance(real_spend, float)
+    assert 0 < real_spend < 2.0 * _PRICED_CALL_TOKENS
+    assert priced_spend == real_spend
+
+
+@pytest.mark.parametrize(
+    "caller",
+    [
+        pytest.param(
+            UserAPIKeyAuth(api_key="hashed-caller-key", metadata={"allow_client_pricing_override": True}),
+            id="key-allows",
+        ),
+        pytest.param(
+            UserAPIKeyAuth(
+                api_key="hashed-caller-key", team_id="team-a", team_metadata={"allow_client_pricing_override": True}
+            ),
+            id="team-allows",
+        ),
+    ],
+)
+@pytest.mark.parametrize(
+    "priced_user_config", [pytest.param(case.values[0], id=case.id) for case in _CALLER_PRICED_USER_CONFIGS]
+)
+@pytest.mark.asyncio
+async def test_a_user_config_price_is_billed_when_the_key_or_team_allows_client_pricing(
+    monkeypatch: pytest.MonkeyPatch, caller: UserAPIKeyAuth, priced_user_config: Mapping[str, object]
+) -> None:
+    recorder: Final = _spend_row_recorder(monkeypatch)
+
+    assert await _user_config_call_spend(recorder, caller, priced_user_config) == 2.0 * _PRICED_CALL_TOKENS
+
+
+async def _user_config_search_spend(
+    recorder: _SpendRowRecorder, caller: UserAPIKeyAuth, search_tool_params: Mapping[str, object]
+) -> object:
+    user_config: Final = {
+        "search_tools": [
+            {
+                "search_tool_name": "user-config-search",
+                "litellm_params": {"search_provider": "tavily", "api_key": "<API_KEY>", **search_tool_params},
+            }
+        ]
+    }
+    updated: Final = await add_litellm_data_to_request(
+        data={
+            "model": "user-config-search",
+            "search_tool_name": "user-config-search",
+            "query": "litellm release notes",
+            "user_config": user_config,
+        },
+        request=_make_request_mock("/v1/search", {"content-type": "application/json"}),
+        user_api_key_dict=caller,
+        proxy_config=MagicMock(),
+        general_settings={},
+        version="test-version",
+    )
+    logged_before: Final = len(recorder.spend)
+    recorder.logged.clear()
+    try:
+        with respx.mock(assert_all_called=True) as respx_mock:
+            respx_mock.post("https://api.tavily.com/search").mock(
+                return_value=httpx.Response(200, json={"query": "litellm release notes", "results": []})
+            )
+            await (await route_request(updated, None, None, "asearch"))
+            await asyncio.wait_for(recorder.logged.wait(), timeout=10)
+    finally:
+        user_config_routers.clear()
+    assert len(recorder.spend) == logged_before + 1
+    return recorder.spend[-1]
+
+
+@pytest.mark.asyncio
+async def test_a_user_config_search_tool_price_is_billed_only_with_the_keys_client_pricing_permission(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    recorder: Final = _spend_row_recorder(monkeypatch)
+    denied: Final = UserAPIKeyAuth(api_key="hashed-caller-key")
+    allowed: Final = UserAPIKeyAuth(api_key="hashed-caller-key", metadata={"allow_client_pricing_override": True})
+    caller_price: Final = {"input_cost_per_query": 1.0}
+
+    denied_priced: Final = await _user_config_search_spend(recorder, denied, caller_price)
+    unpriced: Final = await _user_config_search_spend(recorder, denied, {})
+    allowed_priced: Final = await _user_config_search_spend(recorder, allowed, caller_price)
+
+    assert isinstance(unpriced, float)
+    assert 0 < unpriced < 1.0
+    assert denied_priced == unpriced
+    assert allowed_priced == 1.0
+
+
 def test_clean_headers_never_forwards_the_claude_code_connection_token():
     headers = Headers({"x-litellm-claude-connection-token": "grant", "content-type": "application/json"})
     result = clean_headers(

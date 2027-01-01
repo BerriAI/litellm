@@ -39,6 +39,7 @@ from litellm.proxy.common_utils.ai_tool_identity import is_system_tag
 from litellm.proxy.litellm_pre_call_utils import (
     ROUTER_RESERVED_METADATA_FIELDS,
     LiteLLMProxyRequestSetup,
+    caller_settable_user_config,
     client_pricing_fields_stripped_for,
     client_pricing_metadata_fields_stripped_for,
     metadata_variable_name_for_route,
@@ -47,6 +48,7 @@ from litellm.proxy.litellm_pre_call_utils import (
 )
 from litellm.proxy.openai_files_endpoints.common_utils import LITELLM_EXECUTED_BATCH_ID_PREFIX
 from litellm.proxy.openai_files_endpoints.storage_backend_service import StorageBackendFileService
+from litellm.proxy.route_llm_request import route_user_config_request, sets_own_credentials
 from litellm.proxy.utils import PrismaClient, ProxyLogging
 from litellm.repositories.managed_batch_repository import ManagedBatchRepository
 from litellm.types.llms.base import LiteLLMBaseModel
@@ -95,6 +97,7 @@ LITELLM_EXECUTED_BATCH_UPLOAD_GUIDANCE: Final = (
 )
 _RUNNING_BATCHES: Final[set[asyncio.Task[None]]] = set()  # mutable-ok: strong references keep running batch tasks alive
 _NO_FIELDS: Final[Mapping[str, object]] = MappingProxyType({})
+_USER_CONFIG_FIELD: Final = frozenset({"user_config"})
 _NO_HEADERS: Final[Mapping[str, str]] = MappingProxyType({})
 
 
@@ -645,6 +648,9 @@ class LiteLLMExecutedBatchRunner:
                 )
             except ValueError as e:
                 return str(e)
+            user_config: Final = body.get("user_config")
+            if user_config is not None and as_str_mapping(user_config) is None:
+                return "user_config must be a JSON object"
             return None
 
         return reject
@@ -750,13 +756,20 @@ class LiteLLMExecutedBatchRunner:
         )
         params: Final = MappingProxyType(
             {
-                **_without_proxy_owned_metadata(body),
+                **_without_proxy_owned_metadata(_without_fields(body, _USER_CONFIG_FIELD)),
                 "model": run.model,
                 **self._proxy_metadata(run, body),
                 "disable_fallbacks": True,
             }
         )
-        return _dump(await self._router_call(run.endpoint)(**params))
+        user_config: Final = caller_settable_user_config(body.get("user_config"), run.user_api_key_dict)
+        if user_config is None or sets_own_credentials(body):
+            return _dump(await self._router_call(run.endpoint)(**params))
+        return _dump(
+            await route_user_config_request(
+                MappingProxyType({**params, "user_config": user_config}), _ROUTER_METHODS[run.endpoint]
+            )
+        )
 
     def _proxy_metadata(self, run: _BatchRun, body: Mapping[str, object]) -> Mapping[str, object]:
         if metadata_variable_name_for_route(run.endpoint) == "metadata":
