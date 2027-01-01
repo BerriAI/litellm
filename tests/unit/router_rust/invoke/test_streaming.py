@@ -2740,3 +2740,99 @@ async def test_a_guardrail_block_on_a_messages_stream_retry_reaches_the_caller_i
     litellm.in_memory_llm_clients_cache.flush_cache()
     assert raised.value is block
     assert (guardrail.primary_attempts, primary.call_count, backup.call_count) == (2, 1, 0)
+
+
+_GEMINI_API_BASE: Final = "https://gemini.example.test/v1beta"
+_GEMINI_QUOTA_SPENT: Final = {
+    "error": {"code": 429, "message": "You exceeded your current quota.", "status": "RESOURCE_EXHAUSTED"}
+}
+_FIRST_OUTPUT_DEADLINES: Final = pytest.mark.parametrize(
+    "stream_ttft_timeout", (None, 3600.0), ids=("without-first-output-deadline", "with-first-output-deadline")
+)
+
+
+class _DeploymentFailureLog(CustomLogger):
+    def __init__(self) -> None:
+        super().__init__()
+        self.failures: tuple[tuple[type, object], ...] = ()  # rebind-ok: the failures logged so far, in order
+        self.logged: Final = threading.Event()
+
+    def _record(self, kwargs: object) -> None:
+        details: Final = cast(dict[str, object], kwargs)  # cast-ok: litellm's model_call_details
+        payload: Final = cast(dict[str, object], details.get("standard_logging_object") or {})  # cast-ok: see above
+        self.failures = (*self.failures, (type(details.get("exception")), payload.get("model_id")))
+        self.logged.set()
+
+    def log_failure_event(self, kwargs: object, response_obj: object, start_time: object, end_time: object) -> None:
+        self._record(kwargs)
+
+    async def async_log_failure_event(
+        self, kwargs: object, response_obj: object, start_time: object, end_time: object
+    ) -> None:
+        self._record(kwargs)
+
+
+def _router_with_a_spent_gemini_deployment(
+    monkeypatch: pytest.MonkeyPatch,
+    respx_mock: respx.MockRouter,
+    failure_log: CustomLogger,
+    stream_ttft_timeout: float | None,
+) -> litellm.Router:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    monkeypatch.setattr(litellm, "callbacks", [failure_log])
+    litellm.in_memory_llm_clients_cache.flush_cache()
+    _ = respx_mock.post(url__startswith=_GEMINI_API_BASE).mock(
+        return_value=httpx.Response(429, json=_GEMINI_QUOTA_SPENT)
+    )
+    deadline: Final = {} if stream_ttft_timeout is None else {"stream_ttft_timeout": stream_ttft_timeout}
+    return litellm.Router(
+        model_list=[
+            {
+                "model_name": "gemini",
+                "litellm_params": {
+                    "model": "gemini/gemini-test",
+                    "api_base": _GEMINI_API_BASE,
+                    "api_key": "test",
+                    **deadline,
+                },
+                "model_info": {"id": "spent-gemini"},
+            }
+        ],
+        num_retries=0,
+    )
+
+
+@pytest.mark.asyncio
+@_FIRST_OUTPUT_DEADLINES
+async def test_an_async_router_logs_a_gemini_stream_that_fails_to_open_once_under_its_deployment(
+    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch, stream_ttft_timeout: float | None
+) -> None:
+    failure_log: Final = _DeploymentFailureLog()
+    router: Final = _router_with_a_spent_gemini_deployment(monkeypatch, respx_mock, failure_log, stream_ttft_timeout)
+
+    with pytest.raises(litellm.RateLimitError):
+        stream: Final = await router.acompletion(
+            model="gemini", messages=[{"role": "user", "content": "hi"}], stream=True
+        )
+        _ = [chunk async for chunk in stream]
+
+    logged: Final = await anyio.to_thread.run_sync(failure_log.logged.wait, _WAIT_AT_MOST)
+    litellm.in_memory_llm_clients_cache.flush_cache()
+    assert logged
+    assert failure_log.failures == ((litellm.RateLimitError, "spent-gemini"),)
+
+
+@_FIRST_OUTPUT_DEADLINES
+def test_a_sync_router_logs_a_gemini_stream_that_fails_to_open_once_under_its_deployment(
+    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch, stream_ttft_timeout: float | None
+) -> None:
+    failure_log: Final = _DeploymentFailureLog()
+    router: Final = _router_with_a_spent_gemini_deployment(monkeypatch, respx_mock, failure_log, stream_ttft_timeout)
+
+    with pytest.raises(litellm.RateLimitError):
+        _ = list(router.completion(model="gemini", messages=[{"role": "user", "content": "hi"}], stream=True))
+
+    logged: Final = failure_log.logged.wait(_WAIT_AT_MOST)
+    litellm.in_memory_llm_clients_cache.flush_cache()
+    assert logged
+    assert failure_log.failures == ((litellm.RateLimitError, "spent-gemini"),)

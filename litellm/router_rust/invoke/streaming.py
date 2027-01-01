@@ -927,7 +927,11 @@ def _read_through_gate(stream: CustomStreamWrapper, due: FirstOutputDue) -> _Fir
         call_due_by(due, stream.fetch_sync_stream)
 
     if stream.completion_stream is None and stream.make_call is not None:  # pyright: ignore[reportUnknownMemberType]  # untyped attributes
-        _call_before(fetch, due, lambda _late: stream.close())
+        try:
+            _call_before(fetch, due, lambda _late: stream.close())
+        except Exception as error:
+            stream.log_failure_to_open_sync(error)
+            raise
     source: Final = cast("object", stream.completion_stream)  # cast-ok: an untyped attribute
     if not isinstance(source, Iterator):
         return _read_until(iter(stream), _chat_chunk_is_output)
@@ -3795,6 +3799,22 @@ def close_unclaimed_attempt_stream_sync(response: object, attempt: StreamAttempt
         attempt.close_pod_lease()
 
 
+async def _fetch_chat_stream(stream: CustomStreamWrapper) -> None:
+    try:
+        await stream.fetch_stream()
+    except Exception as error:
+        await stream.log_failure_to_open(error)
+        raise
+
+
+def _fetch_chat_stream_sync(stream: CustomStreamWrapper) -> None:
+    try:
+        stream.fetch_sync_stream()
+    except Exception as error:
+        stream.log_failure_to_open_sync(error)
+        raise
+
+
 async def _open_attempt_stream(
     attempt: StreamAttempt, response: object, first_output: FirstOutputDeadline | None
 ) -> object:
@@ -3811,7 +3831,7 @@ async def _open_attempt_stream(
     if attempt.op == "acompletion" and isinstance(response, CustomStreamWrapper):
         needs_fetch: Final = response.completion_stream is None and response.make_call is not None  # pyright: ignore[reportUnknownMemberType]  # untyped attributes
         if deadline is None and needs_fetch:
-            await response.fetch_stream()
+            await _fetch_chat_stream(response)
 
         async def read_with_cleanup(
             stream: CustomStreamWrapper, chat_deadline: float
@@ -3820,7 +3840,7 @@ async def _open_attempt_stream(
                 if needs_fetch:
                     fetch_scope: Final = anyio.CancelScope(deadline=chat_deadline)
                     with fetch_scope:
-                        await stream.fetch_stream()
+                        await _fetch_chat_stream(stream)
                     if fetch_scope.cancelled_caught:
                         raise _mid_stream_retry_trigger(expired())
                 return await _aread_first_chunk(stream, chat_deadline, expired)
@@ -4048,7 +4068,7 @@ def _open_attempt_stream_sync(
         if first_output is not None:
             return wrap_chat_stream_sync(attempt, response, _read_first_output_sync(attempt, response, first_output))
         if response.completion_stream is None and response.make_call is not None:  # pyright: ignore[reportUnknownMemberType]  # untyped attributes
-            response.fetch_sync_stream()
+            _fetch_chat_stream_sync(response)
         return wrap_chat_stream_sync(attempt, response, _read_first_chunk(response))
     if attempt.op == "completion" and first_output is not None and isinstance(response, Generator):
         chunks: Final = cast("Generator[object, None, None]", response)  # cast-ok: a provider's chunks
