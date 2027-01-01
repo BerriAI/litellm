@@ -190,12 +190,3 @@ export function SearchInput({
     </InputGroup>
   );
 }
-
-export function Joined({ parts }: { parts: (string | null | undefined)[] }) {
-  return parts.filter(Boolean).map((part, index) => (
-    <React.Fragment key={part}>
-      {index > 0 && " · "}
-      <span className="whitespace-nowrap">{part}</span>
-    </React.Fragment>
-  ));
-}

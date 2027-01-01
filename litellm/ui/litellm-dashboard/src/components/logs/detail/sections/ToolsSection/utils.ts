@@ -215,11 +215,3 @@ export function parseToolsFromLog(log: LogEntry): ParsedTool[] {
     };
   });
 }
-
-/**
- * Check if a log entry has any tools
- */
-export function hasTools(log: LogEntry): boolean {
-  const requestTools = extractToolsFromRequest(log);
-  return requestTools.length > 0;
-}

@@ -3,7 +3,7 @@
  */
 
 import { describe, it, expect } from "vitest";
-import { parseToolsFromLog, hasTools } from "./utils";
+import { parseToolsFromLog } from "./utils";
 import { LogEntry } from "../../../types";
 
 describe("ToolsSection utils", () => {
@@ -578,37 +578,6 @@ describe("ToolsSection utils", () => {
         ["get_time", false],
       ]);
       expect(result[0].callData).toEqual({ id: "call_abc", name: "get_weather", arguments: { location: "Paris" } });
-    });
-  });
-
-  describe("hasTools", () => {
-    it("should return false when no tools in request", () => {
-      const log: Partial<LogEntry> = {
-        request_id: "test-9",
-        messages: [],
-        response: {},
-      };
-
-      expect(hasTools(log as LogEntry)).toBe(false);
-    });
-
-    it("should return true when tools present in request", () => {
-      const log: Partial<LogEntry> = {
-        request_id: "test-10",
-        proxy_server_request: {
-          tools: [
-            {
-              type: "function",
-              function: {
-                name: "test_tool",
-              },
-            },
-          ],
-        },
-        response: {},
-      } as any;
-
-      expect(hasTools(log as LogEntry)).toBe(true);
     });
   });
 });
