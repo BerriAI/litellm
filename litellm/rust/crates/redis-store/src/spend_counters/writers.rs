@@ -19,14 +19,15 @@ use crate::{Error, memory::Clock};
 
 const WRITERS: &str = "spend_counter_writers";
 
-const BEAT_EVERY: Duration = Duration::from_secs(5);
+const BEAT_EVERY: Duration = Duration::from_secs(1);
 
 /// How long a counter seeded from a twin lives while its reader cannot yet judge the twin's
 /// writers: the two heartbeats that make the reader [`Writers::ready`].
 pub(super) const UNSURE_FOR: Duration = BEAT_EVERY.saturating_mul(2);
 
-/// How long a worker counts as running after its last heartbeat.
-const LIVE_FOR: Duration = Duration::from_secs(20);
+/// How long a worker counts as running after its last heartbeat. A running worker judged stopped
+/// costs only what main costs, a cold counter seeded from its row alone.
+const LIVE_FOR: Duration = BEAT_EVERY.saturating_mul(5);
 
 const FORGET_AFTER: Duration = Duration::from_secs(600);
 

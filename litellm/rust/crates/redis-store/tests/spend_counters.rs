@@ -1197,7 +1197,7 @@ async fn a_twin_holds_a_cold_counter_up_unless_every_writer_is_known_to_have_sto
     else {
         panic!("the seeded counter should expire");
     };
-    assert_eq!(lives_for > Duration::from_secs(10), writer_still_runs);
+    assert_eq!(lives_for > Duration::from_secs(2), writer_still_runs);
 }
 
 /// A worker that charges a twin keeps its own heartbeat in Redis, so a reader can tell it still runs.
@@ -1283,11 +1283,11 @@ async fn a_counter_seeded_before_the_reader_can_judge_the_twins_writers_lives_tw
 
     assert_eq!(unsure.as_f64(), 20.0);
     assert!(
-        unsure_lives_for <= Duration::from_secs(10),
+        unsure_lives_for <= Duration::from_secs(2),
         "{unsure_lives_for:?}"
     );
     assert_eq!(judged.as_f64(), 5.0);
-    assert!(lives_for().await > Duration::from_secs(10));
+    assert!(lives_for().await > Duration::from_secs(2));
 }
 
 /// A seed Redis refused still starts the worker's heartbeat, so a worker restarted while Redis

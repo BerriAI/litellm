@@ -607,8 +607,8 @@ impl SpendCounters {
             .committed())
     }
 
-    /// One writer heartbeat now, standing in for the ones this store sends on its own every few
-    /// seconds once it charges committed twins.
+    /// One writer heartbeat now, standing in for the ones this store sends on its own every
+    /// second once it charges committed twins.
     pub async fn beat_writers(&self) -> Result<(), Error> {
         let Some(remote) = self.cache.redis().get() else {
             return Ok(());
