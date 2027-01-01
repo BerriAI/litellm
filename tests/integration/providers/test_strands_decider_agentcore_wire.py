@@ -140,12 +140,18 @@ _BROKEN_SESSIONS: Final = {
     "stopped_elsewhere": "audit_broken_stopped_elsewhere",
     "stays_broken": "audit_broken_stays_broken",
     "bearer": "audit_broken_bearer",
+    "stop_hangs": "audit_broken_stop_hangs",
+    "stop_dropped": "audit_broken_stop_dropped",
 }
+_STOP_HANG_SECONDS: Final = 4.0
+_BROKEN_EXTRAS: Final[Mapping[str, Mapping[str, JsonValue]]] = {"stop_hangs": {"timeout": 1}}
 _STOP_REPLIES: Final = {
     "audit_broken_denied": (403, "AccessDeniedException", "not authorized to perform: bedrock-agentcore:StopRuntimeSession"),
     "audit_broken_stopped_elsewhere": (404, "ResourceNotFoundException", "Session not found or has been terminated"),
 }
-_STAYS_BROKEN: Final = frozenset({"audit_broken_denied", "audit_broken_stays_broken"})
+_STAYS_BROKEN: Final = frozenset(
+    {"audit_broken_denied", "audit_broken_stays_broken", "audit_broken_stop_hangs", "audit_broken_stop_dropped"}
+)
 _ERROR_STATUS: Final = {"bad_request": 400, "invalid_request": 400, "loading": 503, "inference_error": 500}
 _HTTP_ERRORS: Final = {
     403: "AccessDeniedException",
@@ -221,6 +227,10 @@ def _operation_of(request: Request) -> tuple[str, str] | None:
 
 
 def _stop_reply(runtime: str) -> Reply:
+    if runtime == _BROKEN_SESSIONS["stop_hangs"]:
+        return Reply(chunks=(b"{", b"}"), pause_between_chunks=_STOP_HANG_SECONDS)
+    if runtime == _BROKEN_SESSIONS["stop_dropped"]:
+        return Reply(drop_connection=True)
     if runtime not in _STOP_REPLIES:
         return _json_reply({})
     status, error_type, message = _STOP_REPLIES[runtime]
@@ -310,7 +320,7 @@ def _deployments() -> list[dict[str, JsonValue]]:
         *(
             _deployment(f"agentcore-audit-broken-{label}", api_base=_arn(runtime), api_key=_JWT)
             if label == "bearer"
-            else _signed_deployment(f"agentcore-audit-broken-{label}", runtime)
+            else _signed_deployment(f"agentcore-audit-broken-{label}", runtime, **_BROKEN_EXTRAS.get(label, {}))
             for label, runtime in _BROKEN_SESSIONS.items()
         ),
         _deployment(_UNSIGNED, api_base=_arn("audit_unsigned")),
@@ -691,6 +701,17 @@ def test_a_denied_stop_keeps_the_runtime_failure_and_sends_no_retry(agentcore: G
     assert "StopRuntimeSession" not in response.text, response.text
     assert _operations(runtime.calls(), _BROKEN_SESSIONS["denied"]) == ["invocations", _STOP_SESSION]
     assert _spend_row(response.headers["x-litellm-call-id"])["status"] == "failure"
+
+
+@pytest.mark.parametrize("label", ["stop_hangs", "stop_dropped"])
+def test_a_stop_that_times_out_or_drops_keeps_the_runtime_failure_and_sends_no_retry(
+    agentcore: Gateway, runtime: _Runtime, label: str
+) -> None:
+    runtime.reset()
+    response: Final = _decide(agentcore, f"agentcore-audit-broken-{label}")
+    assert response.status_code == 424, response.text
+    assert "Received error (500) from runtime" in response.text, response.text
+    assert _operations(runtime.calls(), _BROKEN_SESSIONS[label]) == ["invocations", _STOP_SESSION]
 
 
 def test_a_session_still_broken_after_the_stop_fails_after_one_retry(agentcore: Gateway, runtime: _Runtime) -> None:

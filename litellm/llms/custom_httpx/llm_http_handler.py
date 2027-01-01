@@ -2411,6 +2411,8 @@ class BaseLLMHTTPHandler:
             post(stop_url, stop_headers, stop_body, {})
         except httpx.HTTPError as stop_error:
             return self._session_already_stopped(stop_error)
+        except litellm.Timeout:
+            return False
         return True
 
     async def _astop_decisions_session(
@@ -2425,6 +2427,8 @@ class BaseLLMHTTPHandler:
             await post(stop_url, stop_headers, stop_body, {})
         except httpx.HTTPError as stop_error:
             return self._session_already_stopped(stop_error)
+        except litellm.Timeout:
+            return False
         return True
 
     @staticmethod
