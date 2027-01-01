@@ -1237,6 +1237,12 @@ def _blocked_ending(
         yield from blocked.blocked_stream
 
 
+def _close_unless_it_may_end_the_stream(error: MidStreamFallbackError, close: Callable[[], None]) -> None:
+    """A blocked stream stays open while its fallback runs, since it ends the response when that fallback fails."""
+    if not isinstance(error, _FilteredBeforeOutputError):
+        close()
+
+
 def _is_filtered_before_output(chunk: object) -> bool:
     return _chat_chunk_is_content_filtered(chunk) and not _chat_chunk_is_output(chunk)
 
@@ -2025,8 +2031,7 @@ def wrap_chat_stream_sync(
             trigger: Final = _fallback_trigger(e, _ERRORS_WITH_THEIR_OWN_FALLBACK_LIST)
             skipped_for_total_timeout: Final = attempt.total_timeout_spent()
             try:
-                if not isinstance(e, _FilteredBeforeOutputError):
-                    close_model_response()
+                _close_unless_it_may_end_the_stream(e, close_model_response)
                 fallback_response = attempt.fallback_sync(trigger)  # rebind-ok: rebound as the stream advances
                 if hasattr(fallback_response, "__iter__"):
                     prepared = _adopt_fallback_response_headers(wrapper_ref, fallback_response)  # rebind-ok: re-adopted
