@@ -18,7 +18,7 @@ from litellm.litellm_core_utils.tool_fields import tool_params_without_hosted_mc
 from litellm.litellm_core_utils.url_utils import ensure_api_route
 from litellm.secret_managers.main import get_secret_str
 from litellm.types.llms.openai import AllMessageValues
-from litellm.utils import supports_reasoning, supports_vision
+from litellm.utils import is_known_non_reasoning_model, supports_reasoning, supports_vision
 
 from ...openai.chat.gpt_transformation import OpenAIGPTConfig
 
@@ -261,10 +261,11 @@ class DeepSeekChatConfig(OpenAIGPTConfig):
 
     def _thinking_mode_active(self, model: str, optional_params: Mapping[str, object]) -> bool:
         """
-        Returns True only when thinking mode is actually active for this request:
-          - model supports reasoning (capability check)
-          - user explicitly passed thinking={"type": "enabled"} (opt-in check)
+        Returns True when DeepSeek will think on this request. With no thinking param DeepSeek
+        thinks by default, so only a model the cost map lists without reasoning is left out.
         """
+        if optional_params.get("thinking") is None:
+            return not is_known_non_reasoning_model(model, "deepseek")
         thinking: Final = _getter_of(optional_params.get("thinking"), dict)
         return (
             supports_reasoning(model=model, custom_llm_provider="deepseek")
@@ -357,10 +358,7 @@ class DeepSeekChatConfig(OpenAIGPTConfig):
         Ensures `reasoning_content` is forwarded on assistant messages for
         multi-turn thinking-mode conversations (issue #28045).
 
-        Only runs when thinking mode is actually active - guarded by both
-        supports_reasoning() (model capability) and optional_params["thinking"]
-        (user explicitly enabled it), preventing spurious injection on models
-        like deepseek-v3.2 that support thinking as opt-in but not always-on.
+        Only runs when thinking mode is active, see _thinking_mode_active.
         """
         optional_params = self.drop_unsupported_tools(optional_params)
         if self._thinking_mode_active(model=model, optional_params=optional_params):

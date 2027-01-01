@@ -1,6 +1,6 @@
 import json
 import logging
-from collections.abc import Iterator
+from collections.abc import Iterator, Mapping
 from typing import Final
 
 import httpx
@@ -883,13 +883,8 @@ def test_deepseek_fill_reasoning_content_multiturn():
 
 def test_deepseek_fill_reasoning_content_guard_in_transform_request():
     """
-    _fill_reasoning_content must only run when BOTH conditions are true:
-      1. supports_reasoning() is True for the model
-      2. thinking mode is explicitly enabled in optional_params ({"type": "enabled"})
-
-    This prevents spurious injection on models like deepseek-v3.2 that support
-    thinking as opt-in but not always-on. Addresses oss-pr-review-agent feedback
-    on PR #28057.
+    _fill_reasoning_content must not run when thinking is disabled or the model
+    does not support reasoning.
     """
     from litellm.llms.deepseek.chat.transformation import DeepSeekChatConfig
 
@@ -913,16 +908,16 @@ def test_deepseek_fill_reasoning_content_guard_in_transform_request():
         "reasoning_content should be injected when thinking is enabled"
     )
 
-    # Case 2: reasoning model + thinking NOT in optional_params -> no injection
+    # Case 2: reasoning model + thinking disabled -> no injection
     result = config.transform_request(
         model="deepseek-reasoner",
         messages=messages,
-        optional_params={},
+        optional_params={"thinking": {"type": "disabled"}},
         litellm_params={},
         headers={},
     )
     assert "reasoning_content" not in result["messages"][1], (
-        "reasoning_content should not be injected when thinking is not enabled"
+        "reasoning_content should not be injected when thinking is disabled"
     )
 
     # Case 3: non-reasoning model + thinking enabled -> no injection
@@ -936,6 +931,43 @@ def test_deepseek_fill_reasoning_content_guard_in_transform_request():
     assert "reasoning_content" not in result["messages"][1], (
         "reasoning_content should not be injected for non-reasoning models"
     )
+
+
+@pytest.mark.usefixtures("_deepseek_httpx_transport")
+@pytest.mark.parametrize(
+    ("model", "params", "expected_reasoning"),
+    (
+        pytest.param("deepseek-v4-pro", {}, " ", id="v4_pro_thinks_by_default"),
+        pytest.param("deepseek-flash", {}, " ", id="flash_thinks_by_default"),
+        pytest.param("deepseek-not-in-cost-map", {}, " ", id="unlisted_model_counts_as_thinking"),
+        pytest.param("deepseek-v4-pro", {"thinking": {"type": "disabled"}}, None, id="thinking_disabled"),
+        pytest.param("deepseek-v4-pro", {"reasoning_effort": "none"}, None, id="effort_none"),
+        pytest.param("deepseek-chat", {}, None, id="model_without_reasoning"),
+    ),
+)
+def test_tool_loop_sends_reasoning_content_back_when_deepseek_will_think(
+    respx_mock: respx.MockRouter, model: str, params: Mapping[str, object], expected_reasoning: str | None
+) -> None:
+    route: Final = respx_mock.post(DEEPSEEK_CHAT_COMPLETIONS_URL).mock(return_value=_deepseek_response(stream=False))
+    litellm.completion(
+        model=f"deepseek/{model}",
+        messages=[
+            {"role": "user", "content": "What time is it? Use the tool."},
+            {
+                "role": "assistant",
+                "content": "",
+                "tool_calls": [
+                    {"id": "call_1", "type": "function", "function": {"name": "get_time", "arguments": "{}"}}
+                ],
+            },
+            {"role": "tool", "tool_call_id": "call_1", "content": "14:32 UTC"},
+        ],
+        tools=[_function_tool("get_time")],
+        api_key=DEEPSEEK_API_KEY,
+        **params,
+    )
+    sent_messages: Final = json.loads(route.calls[0].request.content)["messages"]
+    assert sent_messages[1].get("reasoning_content") == expected_reasoning
 
 
 @pytest.mark.parametrize(
