@@ -17,10 +17,12 @@ from collections.abc import Callable, Mapping
 from contextvars import ContextVar
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Final, Protocol, runtime_checkable
+from urllib.parse import unquote
 
 from litellm._logging import verbose_logger
 from litellm.constants import BODY_READ_AHEAD_NS
 from litellm.integrations.otel.model.config import is_otel_v2_enabled
+from litellm.litellm_core_utils.url_utils import redact_key_params_anywhere, redact_key_query
 
 if TYPE_CHECKING:
     from fastapi import FastAPI
@@ -150,7 +152,7 @@ def _passthrough_span_name_hook(span: "_RenameableSpan | None", scope: Mapping[s
     try:
         if span is None or not span.is_recording():
             return
-        path: Final = str(scope.get("path") or "")
+        path: Final = redact_key_params_anywhere(str(scope.get("path") or ""))
         method: Final = str(scope.get("method") or "")
         first_segment: Final = path.lstrip("/").split("/", 1)[0]
         if first_segment in PASSTHROUGH_PREFIXES:
@@ -158,6 +160,49 @@ def _passthrough_span_name_hook(span: "_RenameableSpan | None", scope: Mapping[s
             span.set_attribute("http.route", path)
     except Exception:
         pass
+
+
+_URL_ATTRIBUTES: Final = frozenset({"http.url", "http.target", "url.full", "url.path"})
+_URL_QUERY_ATTRIBUTE: Final = "url.query"
+
+
+@runtime_checkable
+class _AttributedSpan(Protocol):
+    @property
+    def attributes(self) -> "Mapping[str, object] | None": ...
+
+    def set_attribute(self, key: str, value: str) -> None: ...
+
+
+def _masked_url_attribute(key: str, value: str, queries: tuple[tuple[str, str], ...]) -> str:
+    if key == _URL_QUERY_ATTRIBUTE:
+        return redact_key_query(value)
+    sent: Final = next(((query, masked) for query, masked in queries if query and value.endswith(f"?{query}")), None)
+    if sent is None:
+        return redact_key_params_anywhere(value)
+    query, masked = sent
+    return f"{redact_key_params_anywhere(value.removesuffix(query))}{masked}"
+
+
+def _key_masked_url_attributes(attributes: Mapping[str, object], raw_query: str) -> Mapping[str, str]:
+    masked_raw_query: Final = redact_key_query(raw_query)
+    queries: Final = ((raw_query, masked_raw_query), (unquote(raw_query), unquote(masked_raw_query)))
+    urls: Final = {
+        key: value
+        for key, value in attributes.items()
+        if (key in _URL_ATTRIBUTES or key == _URL_QUERY_ATTRIBUTE) and isinstance(value, str)
+    }
+    masked: Final = {key: _masked_url_attribute(key, value, queries) for key, value in urls.items()}
+    return {key: value for key, value in masked.items() if value != urls[key]}
+
+
+def _mask_key_query_attributes(span: object, scope: Mapping[str, object]) -> None:
+    if not isinstance(span, _AttributedSpan):
+        return
+    raw_query: Final = scope.get("query_string")
+    query: Final = raw_query.decode("utf-8", "replace") if isinstance(raw_query, bytes) else ""
+    for key, value in _key_masked_url_attributes(span.attributes or {}, query).items():
+        span.set_attribute(key, value)
 
 
 _unrouted_server_span: Final[ContextVar["tuple[Span, Scope, int] | None"]] = ContextVar(
@@ -268,6 +313,7 @@ def instrument_fastapi_app(
             forget_named_trace()
             if span is not None:
                 claim_server_span(span)
+            _mask_key_query_attributes(span, scope)
             _passthrough_span_name_hook(span, scope)
             if span is not None:
                 _remember_unrouted(span, scope, len(app.routes))

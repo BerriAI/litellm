@@ -11,6 +11,7 @@ import pytest
 
 import litellm
 from litellm.litellm_core_utils import url_utils
+from litellm.constants import REDACTED_HEADER_VALUE
 from litellm.litellm_core_utils.url_utils import (
     OutboundDNSResolutionError,
     SSRFError,
@@ -23,6 +24,9 @@ from litellm.litellm_core_utils.url_utils import (
     is_local_host,
     is_loopback_host,
     join_api_base,
+    redact_key_params_anywhere,
+    redact_key_query,
+    redact_key_query_suffix,
     validate_url,
 )
 
@@ -1343,3 +1347,155 @@ def test_validate_url_pins_an_ipv4_address_under_force_ipv4(
     )
 
     assert url_utils.validate_url("http://dual.example/x") == (pinned, "dual.example")
+
+
+_QUERY_KEY: Final = "query-key-of-the-caller"
+
+
+@pytest.mark.parametrize(
+    "url, logged",
+    [
+        (
+            f"http://localhost:4000/v1beta/models/gemini-3.8-flash:streamGenerateContent?alt=sse&key={_QUERY_KEY}",
+            f"http://localhost:4000/v1beta/models/gemini-3.8-flash:streamGenerateContent?alt=sse&key={REDACTED_HEADER_VALUE}",
+        ),
+        (
+            f"http://localhost:4000/gemini/v1beta/models?key={_QUERY_KEY}&key={_QUERY_KEY}-2",
+            f"http://localhost:4000/gemini/v1beta/models?key={REDACTED_HEADER_VALUE}&key={REDACTED_HEADER_VALUE}",
+        ),
+        (
+            f"http://localhost:4000/v1beta/models/m:generateContent?k%65y={_QUERY_KEY}",
+            f"http://localhost:4000/v1beta/models/m:generateContent?k%65y={REDACTED_HEADER_VALUE}",
+        ),
+        (
+            f"http://localhost:4000/v1beta/models/m:generateContent?q=a%20b&path=a%3Ab&key={_QUERY_KEY}&flag",
+            f"http://localhost:4000/v1beta/models/m:generateContent?q=a%20b&path=a%3Ab&key={REDACTED_HEADER_VALUE}&flag",
+        ),
+        (
+            "http://localhost:4000/v1beta/models/m:generateContent?alt=sse&apikey=kept&q=a%20b",
+            "http://localhost:4000/v1beta/models/m:generateContent?alt=sse&apikey=kept&q=a%20b",
+        ),
+        (
+            f"http://[x/v1beta/models/m:generateContent?key={_QUERY_KEY}",
+            f"http://[x/v1beta/models/m:generateContent?key={REDACTED_HEADER_VALUE}",
+        ),
+        (
+            f"http://localhost:4000/v1beta/models?key={_QUERY_KEY}#frag",
+            f"http://localhost:4000/v1beta/models?key={REDACTED_HEADER_VALUE}#frag",
+        ),
+        (
+            f"http://localhost:4000/v1beta/models#key={_QUERY_KEY}",
+            f"http://localhost:4000/v1beta/models#key={REDACTED_HEADER_VALUE}",
+        ),
+        (
+            f"https://upstream.test/v1beta/models/m&key={_QUERY_KEY}:generateContent",
+            f"https://upstream.test/v1beta/models/m&key={REDACTED_HEADER_VALUE}",
+        ),
+    ],
+)
+def test_redact_key_params_anywhere_masks_every_key_value_and_leaves_urls_without_one_untouched(
+    url: str, logged: str
+) -> None:
+    assert redact_key_params_anywhere(url) == logged
+
+
+@pytest.mark.parametrize(
+    "query, logged",
+    [
+        (f"alt=sse&key={_QUERY_KEY}", f"alt=sse&key={REDACTED_HEADER_VALUE}"),
+        ("alt=sse&apikey=kept", "alt=sse&apikey=kept"),
+        (f"start_date=2026-12-01&api_key={_QUERY_KEY}", f"start_date=2026-12-01&api_key={REDACTED_HEADER_VALUE}"),
+        (f"alt=sse?key={_QUERY_KEY}", f"alt={REDACTED_HEADER_VALUE}"),
+        (f"alt=sse%3Fkey%3D{_QUERY_KEY}&key={_QUERY_KEY}-2", f"alt={REDACTED_HEADER_VALUE}&key={REDACTED_HEADER_VALUE}"),
+        (f"ref%3Fkey={_QUERY_KEY}", f"ref%3Fkey={REDACTED_HEADER_VALUE}"),
+        (f"alt=sse?key%3D{_QUERY_KEY}&key={_QUERY_KEY}-2", f"alt={REDACTED_HEADER_VALUE}&key={REDACTED_HEADER_VALUE}"),
+        (f"ref?key%3D{_QUERY_KEY}", REDACTED_HEADER_VALUE),
+        (f"ref%3Fkey%3D{_QUERY_KEY}=1", REDACTED_HEADER_VALUE),
+        ("q=a%3Fmonkey%3Dkept", "q=a%3Fmonkey%3Dkept"),
+        (f"ref?key={_QUERY_KEY}&alt=sse", f"ref?key={REDACTED_HEADER_VALUE}&alt=sse"),
+        (f"key={_QUERY_KEY}?tail", f"key={REDACTED_HEADER_VALUE}"),
+        ("alt=sse?monkey=kept", "alt=sse?monkey=kept"),
+    ],
+)
+def test_redact_key_query_masks_a_bare_query_string(query: str, logged: str) -> None:
+    assert redact_key_query(query) == logged
+
+
+@pytest.mark.parametrize(
+    "url, query, logged",
+    [
+        (
+            f"http://localhost:4000/v1beta/models/gemini?x:generateContent?key={_QUERY_KEY}",
+            f"key={_QUERY_KEY}",
+            f"http://localhost:4000/v1beta/models/gemini?x:generateContent?key={REDACTED_HEADER_VALUE}",
+        ),
+        (
+            f"http://localhost:4000/v1beta/models/gemini#x:generateContent?alt=sse&key={_QUERY_KEY}",
+            f"alt=sse&key={_QUERY_KEY}",
+            f"http://localhost:4000/v1beta/models/gemini#x:generateContent?alt=sse&key={REDACTED_HEADER_VALUE}",
+        ),
+        (
+            f"http://localhost:4000/v1beta/models?key={_QUERY_KEY}",
+            "pageSize=5",
+            f"http://localhost:4000/v1beta/models?key={REDACTED_HEADER_VALUE}",
+        ),
+        ("http://localhost:4000/v1beta/models", "", "http://localhost:4000/v1beta/models"),
+        (
+            f"http://localhost:4000/v1beta/models/m:generateContent#key={_QUERY_KEY}",
+            "",
+            f"http://localhost:4000/v1beta/models/m:generateContent#key={REDACTED_HEADER_VALUE}",
+        ),
+        (
+            f"http://localhost:4000/v1beta/models/m:generateContent?key={_QUERY_KEY}?alt=sse",
+            "alt=sse",
+            f"http://localhost:4000/v1beta/models/m:generateContent?key={REDACTED_HEADER_VALUE}?alt=sse",
+        ),
+    ],
+)
+def test_redact_key_query_suffix_masks_the_sent_query_whatever_the_path_holds(
+    url: str, query: str, logged: str
+) -> None:
+    assert redact_key_query_suffix(url, query) == logged
+
+
+@pytest.mark.parametrize(
+    "url, logged",
+    [
+        (
+            f"http://proxy.test/v1beta/models/m:generateContent#ref?key={_QUERY_KEY}",
+            f"http://proxy.test/v1beta/models/m:generateContent#ref?key={REDACTED_HEADER_VALUE}",
+        ),
+        (
+            f"http://proxy.test/v1beta/models/m:generateContent?ref?alt=sse&k%65y={_QUERY_KEY}",
+            f"http://proxy.test/v1beta/models/m:generateContent?ref?alt=sse&k%65y={REDACTED_HEADER_VALUE}",
+        ),
+        (
+            f"http://proxy.test/spend/logs?start=1&api_key={_QUERY_KEY}#x",
+            f"http://proxy.test/spend/logs?start=1&api_key={REDACTED_HEADER_VALUE}#x",
+        ),
+        ("http://proxy.test/key=kept/v1?apikey=kept&monkey=kept", "http://proxy.test/key=kept/v1?apikey=kept&monkey=kept"),
+        (
+            f"http://proxy.test/v1beta/models/m:generateContent?ref=1?key={_QUERY_KEY}",
+            f"http://proxy.test/v1beta/models/m:generateContent?ref=1?key={REDACTED_HEADER_VALUE}",
+        ),
+        (
+            f"http://proxy.test/v1beta/models/m:generateContent#ref=1?key={_QUERY_KEY}",
+            f"http://proxy.test/v1beta/models/m:generateContent#ref=1?key={REDACTED_HEADER_VALUE}",
+        ),
+        (
+            f"http://proxy.test/v1beta/models/m:generateContent&ref=1?key={_QUERY_KEY}",
+            f"http://proxy.test/v1beta/models/m:generateContent&ref=1?key={REDACTED_HEADER_VALUE}",
+        ),
+        (
+            f"https://upstream.test/v1beta/models/m:streamGenerateContent?alt=sse%3Fkey%3D{_QUERY_KEY}&key={_QUERY_KEY}-2",
+            f"https://upstream.test/v1beta/models/m:streamGenerateContent?alt={REDACTED_HEADER_VALUE}&key={REDACTED_HEADER_VALUE}",
+        ),
+        (
+            f"https://upstream.test/v1beta/models/m:streamGenerateContent?alt=sse?key%3D{_QUERY_KEY}&key={_QUERY_KEY}-2",
+            f"https://upstream.test/v1beta/models/m:streamGenerateContent?alt=sse?{REDACTED_HEADER_VALUE}&key={REDACTED_HEADER_VALUE}",
+        ),
+    ],
+)
+def test_redact_key_params_anywhere_masks_key_params_after_any_delimiter(url: str, logged: str) -> None:
+    assert redact_key_params_anywhere(url) == logged
+

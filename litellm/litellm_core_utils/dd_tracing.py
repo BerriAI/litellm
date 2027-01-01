@@ -4,8 +4,13 @@ Handles Tracing on DataDog Traces.
 If the ddtrace package is not installed, the tracer will be a no-op.
 """
 
+import importlib
+from collections.abc import Sequence
 from contextlib import contextmanager
+from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Final, Protocol, TypeVar
+
+from pydantic import TypeAdapter
 
 from litellm.litellm_core_utils.core_helpers import has_attributes
 from litellm.secret_managers.main import get_secret_bool
@@ -135,3 +140,69 @@ def set_active_span_tag(tag_key: str, tag_value: str) -> bool:
     except Exception:
         return False
     return False
+
+
+class _UrlTaggedSpan(Protocol):
+    def get_tag(self, key: str, /) -> object: ...
+
+    def set_tag(self, key: str, value: str, /) -> object: ...
+
+
+class _TraceProcessorConfigurable(Protocol):
+    enabled: bool
+
+    def configure(self, *, trace_processors: Sequence[object]) -> object: ...
+
+
+def _mask_span_url(span: object) -> None:
+    from litellm.litellm_core_utils.url_utils import redact_key_params_anywhere, redact_key_query
+
+    if not has_attributes(span, _UrlTaggedSpan, "get_tag", "set_tag"):
+        return
+    url: Final = span.get_tag("http.url")
+    if isinstance(url, str):
+        span.set_tag("http.url", redact_key_params_anywhere(url))
+    query: Final = span.get_tag("http.query.string")
+    if isinstance(query, str):
+        span.set_tag("http.query.string", redact_key_query(query))
+
+
+@dataclass(frozen=True, slots=True)
+class KeyQueryMaskTraceFilter:
+    def process_trace(self, trace: Sequence[object]) -> Sequence[object]:
+        for span in trace:
+            _mask_span_url(span)
+        return trace
+
+
+_PROCESSORS: Final = TypeAdapter(tuple[object, ...])
+
+
+def _registered_trace_processors(dd_global_tracer: object) -> tuple[object, ...] | None:
+    registered: Final[object] = getattr(getattr(dd_global_tracer, "_span_aggregator", None), "user_processors", None)
+    if not isinstance(registered, (list, tuple)):
+        return None
+    return tuple(
+        processor
+        for processor in _PROCESSORS.validate_python(registered)
+        if not isinstance(processor, KeyQueryMaskTraceFilter)
+    )
+
+
+def _dd_global_tracer() -> object:
+    try:
+        return getattr(importlib.import_module("ddtrace.trace"), "tracer", None)
+    except ImportError:
+        return None
+
+
+def mask_key_queries_in_dd_traces() -> None:
+    dd_global_tracer: Final = _dd_global_tracer()
+    if not (
+        has_attributes(dd_global_tracer, _TraceProcessorConfigurable, "configure", "enabled")
+        and dd_global_tracer.enabled
+    ):
+        return
+    registered: Final = _registered_trace_processors(dd_global_tracer)
+    if registered is not None:
+        dd_global_tracer.configure(trace_processors=[KeyQueryMaskTraceFilter(), *registered])

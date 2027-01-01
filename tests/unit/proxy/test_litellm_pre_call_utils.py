@@ -36,6 +36,7 @@ from litellm.constants import (
     CALLER_SESSION_ID_METADATA_KEY,
     COMPLEXITY_ROUTER_CHILD_SESSION_ID_METADATA_KEY,
     EXACT_CACHE_PARTITION_METADATA_KEY,
+    REDACTED_HEADER_VALUE,
     ROUTER_USAGE_COUNTED_TOKENS_METADATA_KEY,
     SERVER_STREAMING_CLASSIFICATION_KEY,
     SERVER_STREAMING_CLASSIFICATION_MARKER,
@@ -86,6 +87,8 @@ from litellm.proxy.litellm_pre_call_utils import (
     forwarded_anthropic_oauth_token,
     get_dynamic_logging_metadata,
     get_metadata_variable_name,
+    guardrail_request_context,
+    logged_request_url,
     move_guardrails_to_metadata,
     normalized_metadata_slot,
     resolve_tenant_otel_destinations,
@@ -16253,6 +16256,133 @@ async def test_add_litellm_data_to_request_keeps_a_team_credential_holding_a_ser
     )
 
     assert updated["api_key"] == _SERVICE_KEY_TEXT
+
+
+_QUERY_KEY: Final = "query-key-of-the-caller"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "path",
+    [
+        "/v1beta/models/gemini-3.8-flash:streamGenerateContent",
+        "/v1beta/models/gemini?x:streamGenerateContent",
+        "/v1beta/models/gemini#x:streamGenerateContent",
+    ],
+)
+async def test_native_generate_content_logs_its_url_with_the_query_key_masked(path: str) -> None:
+    from litellm.proxy.proxy_server import ProxyConfig
+
+    request: Final = Request(
+        {
+            "type": "http",
+            "method": "POST",
+            "path": path,
+            "scheme": "http",
+            "server": ("localhost", 4000),
+            "query_string": f"alt=sse&key={_QUERY_KEY}".encode(),
+            "headers": [(b"content-type", b"application/json")],
+        }
+    )
+    enriched: Final = await add_litellm_data_to_request(
+        data={"model": "gemini-3.8-flash"},
+        request=request,
+        user_api_key_dict=UserAPIKeyAuth(api_key="qa-key"),
+        proxy_config=ProxyConfig(),
+        general_settings={},
+    )
+    metadata: Final = enriched[get_metadata_variable_name(request, enriched)]
+    expected: Final = f"http://localhost:4000{path}?alt=sse&key={REDACTED_HEADER_VALUE}"
+
+    assert (enriched["proxy_server_request"]["url"], metadata["endpoint"]) == (expected, expected)
+
+
+@pytest.mark.parametrize(
+    "path, logged_path",
+    [
+        ("/gemini/v1beta/models/gemini-3.8-flash:generateContent", "/gemini/v1beta/models/gemini-3.8-flash:generateContent"),
+        ("/gemini/v1beta/models/gemini#x:generateContent", "/gemini/v1beta/models/gemini#x:generateContent"),
+        (
+            f"/gemini/v1beta/models/gemini-3.8-flash:generateContent?key={_QUERY_KEY}",
+            f"/gemini/v1beta/models/gemini-3.8-flash:generateContent?key={REDACTED_HEADER_VALUE}",
+        ),
+        (
+            "/vertex_ai/v1/projects/p/files/report?name=quarterly-numbers",
+            f"/vertex_ai/v1/projects/p/files/report?name={REDACTED_HEADER_VALUE}",
+        ),
+    ],
+)
+def test_guardrail_request_context_hides_every_query_value_whatever_the_path_holds(path: str, logged_path: str) -> None:
+    request: Final = Request(
+        {
+            "type": "http",
+            "method": "POST",
+            "path": path,
+            "scheme": "http",
+            "server": ("localhost", 4000),
+            "query_string": f"alt=sse&key={_QUERY_KEY}".encode(),
+            "headers": [],
+        }
+    )
+
+    context: Final = guardrail_request_context(request, {}, UserAPIKeyAuth())
+
+    assert context["url"] == f"http://localhost:4000{logged_path}?alt={REDACTED_HEADER_VALUE}&key={REDACTED_HEADER_VALUE}"
+
+
+@pytest.mark.parametrize("query", [f"key%3D{_QUERY_KEY}", f"ref%26key%3D{_QUERY_KEY}=1"])
+def test_guardrail_request_context_hides_a_key_sent_inside_a_param_name(query: str) -> None:
+    request: Final = Request(
+        {
+            "type": "http",
+            "method": "POST",
+            "path": "/gemini/v1beta/models/gemini-3.8-flash:generateContent",
+            "scheme": "http",
+            "server": ("localhost", 4000),
+            "query_string": query.encode(),
+            "headers": [],
+        }
+    )
+
+    context: Final = guardrail_request_context(request, {}, UserAPIKeyAuth())
+
+    assert _QUERY_KEY not in context["url"]
+    assert context["url"].endswith(f"?{REDACTED_HEADER_VALUE}={REDACTED_HEADER_VALUE}")
+
+
+def test_a_key_the_path_carries_is_masked_when_the_request_has_no_query() -> None:
+    request: Final = Request(
+        {
+            "type": "http",
+            "method": "POST",
+            "path": f"/gemini/v1beta/models/gemini-3.8-flash:generateContent#key={_QUERY_KEY}",
+            "scheme": "http",
+            "server": ("localhost", 4000),
+            "query_string": b"",
+            "headers": [],
+        }
+    )
+    masked: Final = (
+        f"http://localhost:4000/gemini/v1beta/models/gemini-3.8-flash:generateContent#key={REDACTED_HEADER_VALUE}"
+    )
+
+    assert (logged_request_url(request), guardrail_request_context(request, {}, UserAPIKeyAuth())["url"]) == (
+        masked,
+        masked,
+    )
+
+
+def test_the_realtime_request_logs_its_url_with_the_query_key_masked() -> None:
+    from starlette.datastructures import URL
+
+    from litellm.proxy.proxy_server import REALTIME_REQUEST_SCOPE_TEMPLATE
+
+    request: Final = Request(scope=REALTIME_REQUEST_SCOPE_TEMPLATE.copy())
+    request._url = URL(f"ws://localhost:4000/v1/realtime?model=gpt-realtime-2.1&key={_QUERY_KEY}")  # pyright: ignore[reportPrivateUsage]  # the realtime route stores the WebSocket URL here
+
+    assert logged_request_url(request) == (
+        f"ws://localhost:4000/v1/realtime?model=gpt-realtime-2.1&key={REDACTED_HEADER_VALUE}"
+    )
 
 
 class _CallbackMetadataRecorder(CustomLogger):

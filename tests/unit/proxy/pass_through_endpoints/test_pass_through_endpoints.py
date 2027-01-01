@@ -4681,18 +4681,17 @@ async def _run_pass_through_and_capture_wire_url(
     mock_request.state.iap_authenticated = iap_authenticated
     mock_request.body = AsyncMock(return_value=b"")
 
-    mock_proxy_logging = MagicMock()
-    mock_proxy_logging.pre_call_hook = AsyncMock(
-        side_effect=lambda user_api_key_dict, data, call_type, endpoint_type=None: data
-    )
-    mock_proxy_logging.post_call_failure_hook = AsyncMock()
-    mock_proxy_logging.post_call_response_headers_hook = AsyncMock(return_value={})
-    mock_proxy_logging.get_proxy_hook = MagicMock(return_value=managed_files_hook)
-
     try:
         with ExitStack() as stack:
-            stack.enter_context(patch("litellm.proxy.proxy_server.proxy_logging_obj", mock_proxy_logging))
             if managed_files_hook is not None:
+                mock_proxy_logging = MagicMock()
+                mock_proxy_logging.pre_call_hook = AsyncMock(
+                    side_effect=lambda user_api_key_dict, data, call_type, endpoint_type=None: data
+                )
+                mock_proxy_logging.post_call_failure_hook = AsyncMock()
+                mock_proxy_logging.post_call_response_headers_hook = AsyncMock(return_value={})
+                mock_proxy_logging.get_proxy_hook = MagicMock(return_value=managed_files_hook)
+                stack.enter_context(patch("litellm.proxy.proxy_server.proxy_logging_obj", mock_proxy_logging))
                 stack.enter_context(
                     patch(
                         "litellm.proxy.proxy_server.general_settings",
@@ -17391,6 +17390,138 @@ def test_init_kwargs_for_pass_through_endpoint_reads_spend_logs_metadata_header(
     )
 
     assert kwargs["litellm_params"]["metadata"].get("spend_logs_metadata") == expected
+
+
+def test_pass_through_logging_kwargs_carry_the_request_url_with_the_query_key_masked() -> None:
+    query_key: Final = "query-key-of-the-caller"
+    request: Final = Request(
+        {
+            "type": "http",
+            "method": "POST",
+            "path": "/gemini/v1beta/models/gemini-3.8-flash:streamGenerateContent",
+            "scheme": "http",
+            "server": ("localhost", 4000),
+            "headers": [],
+            "query_string": f"alt=sse&key={query_key}".encode(),
+        }
+    )
+    kwargs: Final = HttpPassThroughEndpointHelpers.init_kwargs_for_pass_through_endpoint(
+        request=request,
+        user_api_key_dict=UserAPIKeyAuth(token="hash", user_id="u-1"),
+        passthrough_logging_payload=MagicMock(),
+        logging_obj=MagicMock(),
+        _parsed_body={"contents": []},
+    )
+
+    assert kwargs["litellm_params"]["proxy_server_request"]["url"] == (
+        "http://localhost:4000/gemini/v1beta/models/gemini-3.8-flash:streamGenerateContent"
+        f"?alt=sse&key={REDACTED_HEADER_VALUE}"
+    )
+
+
+_UPSTREAM: Final = "https://upstream.example.test/v1beta/models"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "target, incoming_query, logged_api_base, logged_payload_url",
+    [
+        (
+            _UPSTREAM,
+            "key=query-key-of-the-caller&pageSize=5",
+            f"{_UPSTREAM}?key={REDACTED_HEADER_VALUE}&pageSize=5",
+            _UPSTREAM,
+        ),
+        (_UPSTREAM, "x=%23&key=query-key-of-the-caller", f"{_UPSTREAM}?x=%23&key={REDACTED_HEADER_VALUE}", _UPSTREAM),
+        (_UPSTREAM, "alt=sse?key=query-key-of-the-caller", f"{_UPSTREAM}?alt={REDACTED_HEADER_VALUE}", _UPSTREAM),
+        (
+            f"{_UPSTREAM}?key=provider-key-of-the-proxy&pageSize=5",
+            "alt=sse",
+            f"{_UPSTREAM}?alt=sse",
+            f"{_UPSTREAM}?key={REDACTED_HEADER_VALUE}&pageSize=5",
+        ),
+        (
+            f"{_UPSTREAM}?key=provider-key-of-the-proxy",
+            "",
+            f"{_UPSTREAM}?key={REDACTED_HEADER_VALUE}",
+            f"{_UPSTREAM}?key={REDACTED_HEADER_VALUE}",
+        ),
+        (
+            f"{_UPSTREAM}/m&key=query-key-of-the-caller:generateContent",
+            "",
+            f"{_UPSTREAM}/m&key={REDACTED_HEADER_VALUE}",
+            f"{_UPSTREAM}/m&key={REDACTED_HEADER_VALUE}",
+        ),
+    ],
+)
+async def test_pass_through_logs_the_upstream_url_with_its_key_query_masked(
+    monkeypatch: pytest.MonkeyPatch, target: str, incoming_query: str, logged_api_base: str, logged_payload_url: str
+) -> None:
+    import litellm
+    from litellm.integrations.custom_logger import CustomLogger
+
+    class _LoggedUrls(CustomLogger):
+        def __init__(self) -> None:
+            super().__init__()
+            self.urls: list[tuple[object, object]] = []
+
+        def log_pre_api_call(self, model, messages, kwargs):
+            self.urls.append((kwargs["additional_args"]["api_base"], kwargs["passthrough_logging_payload"]["url"]))
+
+    logged: Final = _LoggedUrls()
+    monkeypatch.setattr(litellm, "input_callback", [logged])
+
+    await _run_pass_through_and_capture_wire_url(target=target, incoming_query=incoming_query)
+
+    assert logged.urls == [(logged_api_base, logged_payload_url)]
+
+
+@pytest.mark.asyncio
+async def test_websocket_passthrough_logs_its_target_with_the_query_key_masked(monkeypatch: pytest.MonkeyPatch) -> None:
+    import litellm
+    from starlette.websockets import WebSocketState
+
+    from litellm.integrations.custom_logger import CustomLogger
+
+    class _LoggedUrls(CustomLogger):
+        def __init__(self) -> None:
+            super().__init__()
+            self.urls: list[tuple[object, object]] = []
+
+        def log_pre_api_call(self, model, messages, kwargs):
+            self.urls.append((kwargs["additional_args"]["api_base"], kwargs["passthrough_logging_payload"]["url"]))
+
+    logged: Final = _LoggedUrls()
+    monkeypatch.setattr(litellm, "input_callback", [logged])
+    upstream_ws: Final = FakeUpstreamWebSocket("{}")
+    websocket: Final = MagicMock()
+    websocket.state.iap_authenticated = False
+    websocket.accept = AsyncMock()
+    websocket.send_text = AsyncMock()
+    websocket.send_bytes = AsyncMock()
+    websocket.receive = AsyncMock(return_value={"type": "websocket.disconnect"})
+    websocket.close = AsyncMock()
+    websocket.headers = {}
+    websocket.client_state = WebSocketState.CONNECTED
+    websocket.application_state = WebSocketState.CONNECTED
+    monkeypatch.setattr(
+        "litellm.proxy.pass_through_endpoints.pass_through_endpoints.connect",
+        lambda target, additional_headers: FakeUpstreamConnect(upstream_ws),
+    )
+
+    await websocket_passthrough_request(
+        websocket=websocket,
+        target="wss://upstream.example.test/v1/realtime?model=gpt-realtime&key=query-key-of-the-caller",
+        custom_headers={},
+        user_api_key_dict=UserAPIKeyAuth(),
+        forward_headers=False,
+        endpoint="/realtime",
+        accept_websocket=True,
+    )
+    await GLOBAL_LOGGING_WORKER.flush()
+
+    masked: Final = f"wss://upstream.example.test/v1/realtime?model=gpt-realtime&key={REDACTED_HEADER_VALUE}"
+    assert logged.urls == [(masked, masked)]
 
 
 def _served_by_a_configured_pass_through(route: str) -> Request:

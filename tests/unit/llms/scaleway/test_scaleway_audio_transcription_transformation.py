@@ -248,3 +248,36 @@ def test_scaleway_validate_environment_raises_when_no_key(monkeypatch):
         )
 
     assert "SCW_SECRET_KEY" in str(excinfo.value)
+
+
+def test_scaleway_transcription_logs_an_api_base_query_key_masked(monkeypatch: pytest.MonkeyPatch) -> None:
+    import respx
+
+    import litellm
+    from litellm.constants import REDACTED_HEADER_VALUE
+    from litellm.integrations.custom_logger import CustomLogger
+
+    class _LoggedApiBases(CustomLogger):
+        def __init__(self) -> None:
+            super().__init__()
+            self.api_bases: list[object] = []
+
+        def log_pre_api_call(self, model, messages, kwargs):
+            self.api_bases.append(kwargs["additional_args"]["api_base"])
+
+    logged = _LoggedApiBases()
+    monkeypatch.setattr(litellm, "input_callback", [logged])
+    with respx.mock(assert_all_called=True) as router:
+        router.post(url__startswith="https://upstream.test/v1").mock(
+            return_value=httpx.Response(200, json={"text": "hello"})
+        )
+        litellm.transcription(
+            model="scaleway/whisper-large-v3",
+            file=("audio.wav", b"RIFF0000WAVE", "audio/wav"),
+            api_base="https://upstream.test/v1?key=transcription-key-of-the-proxy",
+            api_key="scaleway-key",
+        )
+
+    assert len(logged.api_bases) == 1
+    assert "transcription-key-of-the-proxy" not in str(logged.api_bases[0])
+    assert f"key={REDACTED_HEADER_VALUE}" in str(logged.api_bases[0])

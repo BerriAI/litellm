@@ -106,7 +106,12 @@ from litellm.litellm_core_utils.realtime_errors import realtime_error_event
 from litellm.litellm_core_utils.redact_messages import should_redact_message_logging
 from litellm.litellm_core_utils.safe_json_dumps import safe_dumps
 from litellm.litellm_core_utils.socket_logging import SocketLogging
-from litellm.litellm_core_utils.url_utils import SSRFError, async_safe_send
+from litellm.litellm_core_utils.url_utils import (
+    SSRFError,
+    async_safe_send,
+    redact_key_params_anywhere,
+    redact_key_query_suffix,
+)
 from litellm.llms.anthropic.common_utils import (
     anthropic_accepts_user_id,
     anthropic_upstream_user_id_limit,
@@ -196,6 +201,7 @@ from litellm.proxy.litellm_pre_call_utils import (  # noqa: F401  # legacy modul
     get_dynamic_logging_metadata,  # pyright: ignore[reportPrivateUsage]  # shared proxy helper, same import style as _read_request_body above
     guardrail_request_context,
     key_disabled_callbacks_fields,
+    logged_request_url,
     matches_proxy_key_header,
     passthrough_request_headers,
     prepare_custom_guardrail_billing,
@@ -988,7 +994,7 @@ class HttpPassThroughEndpointHelpers(BasePassthroughUtils):
                 LENS_LOGGING_POLICY_PARAM: lens_policy_for_auth(user_api_key_dict),
                 COMMITTED_BUDGET_SPEND_PARAM: user_api_key_dict.committed_budget_spend or CommittedBudgetSpend(),
                 "proxy_server_request": {
-                    "url": str(request.url),
+                    "url": logged_request_url(request),
                     "method": request.method,
                     "body": copy.copy(_parsed_body),  # use copy instead of deepcopy
                     "headers": redact_credential_headers(request.headers),
@@ -2162,7 +2168,7 @@ async def pass_through_request(
         )
         async_client: Final = async_client_obj.client
         passthrough_logging_payload: Final = PassthroughStandardLoggingPayload(
-            url=str(url),
+            url=redact_key_params_anywhere(str(url)),
             request_body=_parsed_body,
             request_method=getattr(request, "method", None),
             cost_per_request=cost_per_request,
@@ -2328,16 +2334,10 @@ async def pass_through_request(
                         media_type="application/json",
                     )
 
-        requested_query_params_str = None
-        if requested_query_params:
-            requested_query_params_str = "&".join(f"{k}={v}" for k, v in requested_query_params.items())
-
-        logging_url = str(url)
-        if requested_query_params_str:
-            if "?" in str(url):
-                logging_url = str(url) + "&" + requested_query_params_str
-            else:
-                logging_url = str(url) + "?" + requested_query_params_str
+        sent_url: Final = (
+            url if requested_query_params is None else httpx.URL(url, params=requested_query_params)  # pyright: ignore[reportUnknownArgumentType]  # requested_query_params keeps its legacy untyped dict annotation
+        )
+        logging_url: Final = redact_key_query_suffix(str(sent_url), sent_url.query.decode())
 
         outgoing_body: Final = cast("Mapping[str, object] | None", _parsed_body)  # cast-ok: json
         outbound_headers, upstream_body = _filtered_upstream_request(
@@ -2356,7 +2356,7 @@ async def pass_through_request(
             api_key="",
             additional_args={
                 "complete_input_dict": upstream_body,
-                "api_base": str(logging_url),
+                "api_base": logging_url,
                 "headers": redact_credential_headers(outbound_headers),
             },
         )
@@ -3983,7 +3983,7 @@ async def websocket_passthrough_request(
 
     def new_call_payload() -> PassthroughStandardLoggingPayload:
         return PassthroughStandardLoggingPayload(
-            url=target,
+            url=redact_key_params_anywhere(target),
             request_body={},
             request_method="WEBSOCKET",
             cost_per_request=cost_per_request,
@@ -4042,7 +4042,7 @@ async def websocket_passthrough_request(
             api_key="",
             additional_args={
                 "complete_input_dict": {},
-                "api_base": target,
+                "api_base": redact_key_params_anywhere(target),
                 "headers": upstream_headers,
             },
         )

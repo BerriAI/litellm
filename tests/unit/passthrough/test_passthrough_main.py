@@ -5,6 +5,7 @@ import httpx
 import pytest
 
 import litellm
+from litellm.constants import REDACTED_HEADER_VALUE
 from litellm.llms.custom_httpx.http_handler import AsyncHTTPHandler, HTTPHandler
 from litellm.passthrough.main import allm_passthrough_route, llm_passthrough_route
 
@@ -954,3 +955,49 @@ async def test_router_relays_an_openai_model_on_a_foundry_base_as_azure_ai(monke
     assert str(sent.url) == f"{FOUNDRY_BASE}/models/chat/completions?api-version=2024-05-01-preview"
     assert sent.headers["api-key"] == "deployment-key"
     assert json.loads(sent.content)["model"] == "gpt-5.4-mini"
+
+
+@pytest.mark.parametrize(
+    "endpoint, query, logged_api_base",
+    [
+        (
+            "v1/chat/completions",
+            {"key": "query-key-of-the-caller", "ref": "1"},
+            f"https://upstream.test/v1/chat/completions?key={REDACTED_HEADER_VALUE}&ref=1",
+        ),
+        (
+            "v1/chat/completions&key=query-key-of-the-caller",
+            {"ref": "1"},
+            f"https://upstream.test/v1/chat/completions&key={REDACTED_HEADER_VALUE}?ref=1",
+        ),
+    ],
+)
+def test_llm_passthrough_route_logs_a_client_query_key_masked(
+    monkeypatch: pytest.MonkeyPatch, endpoint: str, query: dict[str, str], logged_api_base: str
+) -> None:
+    from litellm.integrations.custom_logger import CustomLogger
+
+    class _LoggedApiBases(CustomLogger):
+        def __init__(self) -> None:
+            super().__init__()
+            self.api_bases: list[object] = []
+
+        def log_pre_api_call(self, model, messages, kwargs):
+            self.api_bases.append(kwargs["additional_args"]["api_base"])
+
+    logged = _LoggedApiBases()
+    monkeypatch.setattr(litellm, "input_callback", [logged])
+    client = HTTPHandler(client=httpx.Client(transport=httpx.MockTransport(lambda _: httpx.Response(200, json={}))))
+
+    llm_passthrough_route(
+        model="vllm/my-custom-model",
+        endpoint=endpoint,
+        method="POST",
+        request_url=f"http://localhost:4000/vllm/{endpoint}",
+        api_base="https://upstream.test",
+        request_query_params=query,
+        json={"model": "my-custom-model", "messages": [{"role": "user", "content": "hi"}]},
+        client=client,
+    )
+
+    assert logged.api_bases == [logged_api_base]

@@ -21,18 +21,20 @@ Admins can opt out via two ``litellm`` globals (wired from proxy config):
 
 import asyncio
 import os
+import re
 import socket
 from collections.abc import Collection, Mapping, Sequence
 from ipaddress import IPv4Address, IPv6Address, ip_address, ip_network
 from types import MappingProxyType
 from typing import Final, Protocol, TypeAlias
-from urllib.parse import quote, urlparse, urlsplit, urlunparse
+from urllib.parse import quote, unquote_plus, urlparse, urlsplit, urlunparse
 
 import httpx
 from typing_extensions import ReadOnly, TypedDict, Unpack
 
 import litellm
 from litellm._logging import verbose_logger
+from litellm.constants import REDACTED_HEADER_VALUE
 
 _SockAddr = tuple[str, int] | tuple[str, int, int, int] | tuple[int, bytes]
 
@@ -114,6 +116,57 @@ class SSRFError(ValueError):
 
 class OutboundDNSResolutionError(SSRFError):
     """Raised when a DNS lookup fails to produce a usable address."""
+
+
+_KEY_QUERY_NAMES: Final = frozenset({"key", "api_key"})
+
+
+_URL_DELIMITERS: Final = re.compile(r"[?&#]")
+_PIECE_AFTER_DELIMITER: Final = re.compile(r"(?<=[?&#])[^?&#]*")
+
+
+def _is_key_pair(text: str) -> bool:
+    name, equals, _ = text.partition("=")
+    return bool(equals) and name in _KEY_QUERY_NAMES
+
+
+def holds_a_key(text: str) -> bool:
+    return any(_is_key_pair(piece) for piece in _URL_DELIMITERS.split(unquote_plus(text)))
+
+
+def _redacted_piece(piece: str) -> str:
+    if not holds_a_key(piece):
+        return piece
+    name, equals, _ = piece.partition("=")
+    if equals and not holds_a_key(name):
+        return f"{name}={REDACTED_HEADER_VALUE}"
+    return REDACTED_HEADER_VALUE
+
+
+def redact_key_params_anywhere(url: str) -> str:
+    return _PIECE_AFTER_DELIMITER.sub(lambda found: _redacted_piece(found.group(0)), url)
+
+
+def _redacted_value_piece(piece: str) -> str:
+    name, equals, _ = piece.partition("=")
+    if holds_a_key(name) or (not equals and holds_a_key(piece)):
+        return REDACTED_HEADER_VALUE
+    return f"{name}={REDACTED_HEADER_VALUE}" if equals else piece
+
+
+def redact_param_values_anywhere(url: str) -> str:
+    return _PIECE_AFTER_DELIMITER.sub(lambda found: _redacted_value_piece(found.group(0)), url)
+
+
+def redact_key_query(query: str) -> str:
+    return "&".join(_redacted_piece(segment) for segment in query.split("&"))
+
+
+def redact_key_query_suffix(url: str, query: str) -> str:
+    suffix: Final = f"?{query}"
+    if query and url.endswith(suffix):
+        return f"{redact_key_params_anywhere(url.removesuffix(suffix))}?{redact_key_query(query)}"
+    return redact_key_params_anywhere(url)
 
 
 def is_https_url_with_host(url: str) -> bool:

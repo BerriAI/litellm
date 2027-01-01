@@ -21991,3 +21991,28 @@ def test_error_information_tolerates_non_string_keys_and_non_dict_mapping_body()
         original_exception=_MappingProxyBodyError()
     )
     assert fallback_info.get("provider_specific_fields") == {"innererror": {"code": "ContentFiltered"}}
+
+
+@pytest.mark.parametrize(
+    "api_base, logged",
+    [
+        ("https://upstream.test/v1beta/models?key=provider-key-wxyz", "https://upstream.test/v1beta/models?key=*****wxyz"),
+        (
+            "https://upstream.test/v1beta/models?key=***REDACTED***",
+            "https://upstream.test/v1beta/models?key=***REDACTED***",
+        ),
+        (
+            "https://gateway.test/gemini?subscription-key=gateway-secret-1234&key=***REDACTED***",
+            "https://gateway.test/gemini?subscription-key=***REDACTED***",
+        ),
+        (
+            "https://upstream.test/v1beta/models?key=***REDACTED***&api-key=client-secret-9999",
+            "https://upstream.test/v1beta/models?key=*****9999",
+        ),
+    ],
+)
+def test_mask_api_base_credentials_hides_everything_after_the_first_key(api_base: str, logged: str) -> None:
+    from litellm.litellm_core_utils.litellm_logging import mask_api_base_credentials
+
+    assert mask_api_base_credentials(api_base) == logged
+
