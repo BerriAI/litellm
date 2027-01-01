@@ -48,20 +48,21 @@ const ModelSettingsModal: React.FC<ModelSettingsModalProps> = ({ isVisible, onCa
     values: initialValues,
     resetOptions: {
       keepDirtyValues: true,
+      keepErrors: true,
     },
     mode: "onTouched" as const,
   };
   const form = useZodForm(modelSettingsSchema, formOptions);
 
   const resetForm = () => {
-    form.reset(initialValues, { keepDirtyValues: false });
+    form.reset(initialValues, { keepDirtyValues: false, keepErrors: false });
   };
 
   const { isSubmitting, onSubmit } = useFormSubmitLock(form, async (formValues: ModelSettingsFields) => {
     form.clearErrors("root.serverError");
     try {
       await mutateAsync(formValues);
-      form.reset(formValues, { keepDirtyValues: false });
+      form.reset(formValues, { keepDirtyValues: false, keepErrors: false });
       toast.success(t("modelDashboard.modelSettingsModal.toasts.saveSuccess"));
       onSuccess?.();
     } catch (error) {
