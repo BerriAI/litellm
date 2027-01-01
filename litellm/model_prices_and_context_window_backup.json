@@ -102275,12 +102275,8 @@
             "thinking_always_on": false,
             "thinking_on_by_default": true
         },
-        "bedrock_provider_config": {
-            "converse_supports_strict_tools": false,
-            "output_config_effort_ceiling": "xhigh",
-            "supports_parallel_tool_use_config": true,
-            "supports_tool_schema_defs": true
-        }
+        "bedrock_provider_config": {"converse_supports_strict_tools":false,"output_config_effort_ceiling":"xhigh","supports_parallel_tool_use_config":true,"supports_tool_schema_defs":true,"token_count_model":{"litellm_provider":"bedrock","model":"anthropic.claude-haiku-4-5-20251001-v1:0"}},
+        "token_count_model": {"litellm_provider":"bedrock","model":"anthropic.claude-haiku-4-5-20251001-v1:0"}
     },
     "bedrock/us-gov-west-1/anthropic.claude-haiku-5-5": {
         "input_cost_per_token_above_100k_tokens": 6e-07,
@@ -155513,13 +155509,7 @@
         },
         "bedrock_converse_supports_strict_tools": false,
         "bedrock_output_config_effort_ceiling": "xhigh",
-        "bedrock_provider_config": {
-            "converse_supports_strict_tools": false,
-            "output_config_effort_ceiling": "xhigh",
-            "supports_native_structured_output_by_default": true,
-            "supports_parallel_tool_use_config": true,
-            "supports_tool_schema_defs": true
-        },
+        "bedrock_provider_config": {"converse_supports_strict_tools":false,"output_config_effort_ceiling":"xhigh","supports_native_structured_output_by_default":true,"supports_parallel_tool_use_config":true,"supports_tool_schema_defs":true,"token_count_model":{"litellm_provider":"bedrock","model":"anthropic.claude-haiku-4-5-20251001-v1:0"}},
         "cache_creation_input_token_cost": 1.375e-07,
         "cache_creation_input_token_cost_above_100k_tokens": 6.875e-07,
         "cache_creation_input_token_cost_above_1hr": 2.2e-07,
@@ -155561,7 +155551,8 @@
         "supports_vision": true,
         "supports_xhigh_reasoning_effort": true,
         "thinking_always_on": false,
-        "thinking_on_by_default": true
+        "thinking_on_by_default": true,
+        "token_count_model": {"litellm_provider":"bedrock","model":"anthropic.claude-haiku-4-5-20251001-v1:0"}
     },
     "vertex_ai/gemini-decision-2": {
         "input_cost_per_token": 1e-07,
