@@ -107,8 +107,10 @@ def _rewrite_advertised_id(
 
     nested: Final = getattr(event, "response", None)
     if isinstance(nested, ResponsesAPIResponse):
-        setattr(nested, "id", rewrite(nested.id))
-        setattr(event, "response", nested)
+        nested_id: Final = getattr(nested, "id", None)
+        if isinstance(nested_id, str) and nested_id:
+            setattr(nested, "id", rewrite(nested_id))
+            setattr(event, "response", nested)
         return event
 
     payload: Final = _response_payload(nested)
@@ -116,7 +118,7 @@ def _rewrite_advertised_id(
         return event
 
     payload_id: Final = payload.get("id")
-    if not isinstance(payload_id, str):
+    if not isinstance(payload_id, str) or not payload_id:
         return event
 
     rewritten: Final = {**payload, "id": rewrite(payload_id)}
@@ -159,10 +161,13 @@ def _held_id_naming(response_id: str | None, held_ids: Mapping[str, str]) -> str
 
 
 def _id_sent_back(response: ResponsesAPIResponse | DeleteResponseResult, held_ids: Mapping[str, str]) -> str | None:
-    held_id: Final = _held_id_naming(response.id, held_ids)
+    response_id: Final = getattr(response, "id", None)
+    if not isinstance(response_id, str) or not response_id:
+        return None
+    held_id: Final = _held_id_naming(response_id, held_ids)
     if held_id is not None:
         return held_id
-    return response.id if isinstance(response, DeleteResponseResult) else None
+    return response_id if isinstance(response, DeleteResponseResult) else None
 
 
 class ResponsesIDSecurity(CustomLogger):
