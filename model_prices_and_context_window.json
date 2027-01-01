@@ -83817,6 +83817,27 @@
                 }
             },
             {
+                "name": "claude-no-between-tools-thinking",
+                "pattern": "claude-(?!sonnet-5[-._]5(?!\\d))[a-z]+-\\d(?!\\d)(?:[-._]\\d{1,2}(?!\\d))?",
+                "fill_missing_for_providers": [
+                    "anthropic",
+                    "anthropic_google_cloud",
+                    "azure_ai",
+                    "bedrock",
+                    "bedrock_converse",
+                    "bedrock_mantle",
+                    "databricks",
+                    "github_copilot",
+                    "opencode",
+                    "opencode_go",
+                    "vertex_ai-anthropic_models"
+                ],
+                "description": "Every Claude id except Sonnet 5.5, with a one-digit major and an optional minor of up to two digits like the other Claude rules, so a custom name such as claude-sonnet-55 stays out, on the hosts that serve Claude through Anthropic's own thinking param, GitHub Copilot's Claude rows included so they keep their Anthropic counterparts' thinking flags. These reject thinking.type=between_tools with a 400: on 2026-12-30 and 2026-12-31 the Anthropic API did on Sonnet 5.6, Opus 5.6, Haiku 5.5 and Fable 5.2, Bedrock on Sonnet 5.6 and Haiku 5.5, Vertex AI on Sonnet 5.6, Opus 5.6 and Haiku 5.5, Databricks on Opus 5.5 and Haiku 5.5, and Azure AI Foundry on Opus 5.5, while Sonnet 5.5 answered 200 on each. Under drop_params a model with the flag false loses between_tools, and one with no answer keeps it, so a host this rule does not list, or a row naming another model, keeps what the caller sent. The lookahead leaves Sonnet 5.5 ids, dated ones included, to claude-between-tools-thinking. A deployment overrides the flag with model_info supports_between_tools_thinking.",
+                "model_info": {
+                    "supports_between_tools_thinking": false
+                }
+            },
+            {
                 "name": "claude-thinking-on-by-default",
                 "pattern": "claude-[a-z]+-[5-9](?!\\d)",
                 "description": "Claude at major 5 or higher, in any id shape that contains claude-<family>-<major>. Anthropic's thinking docs list every Claude 5+ model as thinking by default (on or always on) when the request sends no thinking param, and every 4.x as off. Two-digit majors are deliberately not matched so ids like claude-opus-41 (4.1) are not read as major 41. The response_format json tool is then left unforced, since a forced tool call skips the model's thinking.",

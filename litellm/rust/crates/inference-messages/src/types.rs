@@ -250,6 +250,7 @@ mod tests {
                 supports_adaptive_thinking: true,
                 thinking_always_on: false,
                 supports_between_tools_thinking: false,
+                known_without_between_tools_thinking: false,
                 thinking_on_by_default: true,
                 supports_legacy_thinking: false,
                 supports_output_config: true,

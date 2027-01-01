@@ -8541,6 +8541,79 @@ def test_disabled_thinking_becomes_between_tools_or_is_omitted_on_always_thinkin
 
 
 @pytest.mark.parametrize(
+    "model, drop_params, expected",
+    [
+        ("claude-sonnet-5-6", True, None),
+        ("claude-opus-5-5", True, None),
+        ("claude-haiku-5-5", True, {"type": "disabled"}),
+        ("claude-haiku-4-5", True, None),
+        ("claude-sonnet-5-5", True, {"type": "between_tools"}),
+        ("my-claude-gateway-alias", True, {"type": "between_tools"}),
+        ("claude-sonnet-5-99", True, None),
+        ("claude-sonnet-5-6", False, {"type": "between_tools"}),
+    ],
+)
+def test_between_tools_thinking_the_model_rejects_follows_drop_params(
+    local_model_cost_map, model, drop_params, expected, monkeypatch
+):
+    monkeypatch.setattr(litellm, "drop_params", False)
+    request = AnthropicConfig().transform_request(
+        model=model,
+        messages=[{"role": "user", "content": "hi"}],
+        optional_params={"max_tokens": 64, "thinking": {"type": "between_tools"}},
+        litellm_params={"drop_params": drop_params},
+        headers={},
+    )
+
+    assert request.get("thinking") == expected
+
+
+
+def test_between_tools_thinking_survives_drop_params_on_a_name_only_its_deployment_describes(
+    local_model_cost_map, monkeypatch
+):
+    monkeypatch.setattr(litellm, "drop_params", False)
+    litellm.register_model(
+        {"anthropic/team-sonnet-gateway": {"litellm_provider": "anthropic", "mode": "chat", "supports_reasoning": True}}
+    )
+    request = AnthropicConfig().transform_request(
+        model="team-sonnet-gateway",
+        messages=[{"role": "user", "content": "hi"}],
+        optional_params={"max_tokens": 64, "thinking": {"type": "between_tools"}},
+        litellm_params={"drop_params": True},
+        headers={},
+    )
+
+    assert request.get("thinking") == {"type": "between_tools"}
+
+@pytest.mark.parametrize(
+    ("model", "keeps_edit"),
+    [
+        pytest.param("claude-sonnet-5-6", True, id="dropped-on-always-on-model-still-thinks"),
+        pytest.param("claude-haiku-5-5", False, id="sent-as-disabled"),
+        pytest.param("claude-haiku-4-5", False, id="dropped-on-model-that-does-not-think-by-default"),
+    ],
+)
+def test_clear_thinking_edit_follows_whether_a_dropped_between_tools_leaves_thinking_on(
+    local_model_cost_map, model: str, keeps_edit: bool, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(litellm, "drop_params", False)
+    result: Final = AnthropicConfig().transform_request(
+        model=model,
+        messages=[{"role": "user", "content": "Hi"}],
+        optional_params={
+            "max_tokens": 8192,
+            "thinking": {"type": "between_tools"},
+            "context_management": {"edits": [CLEAR_THINKING_EDIT, CLEAR_TOOL_USES_EDIT]},
+        },
+        litellm_params={"drop_params": True},
+        headers={},
+    )
+
+    assert result["context_management"] == {"edits": _edits_for(keeps_edit)}
+
+
+@pytest.mark.parametrize(
     "tool_choice",
     ["required", {"type": "required"}, {"type": "function", "function": {"name": "get_weather"}}],
 )
