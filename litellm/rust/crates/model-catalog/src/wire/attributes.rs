@@ -82,6 +82,8 @@ attributes! {
     /// Whether Bedrock takes a ttl on prompt cache_control for this model. Without it, a 1h cache write price means it does.
     bedrock_supports_prompt_cache_ttl: bool,
     bedrock_supports_tool_call_streaming: bool,
+    /// When an unforced Converse JSON tool tells the model to call it: `always`, `beside_caller_tools` or `never`.
+    bedrock_uses_unforced_json_tool_ask: String,
     comment: String,
     /// Reasoning effort the provider applies when the request omits reasoning_effort. Gates whether a non-default temperature or the top_p/logprobs sampling params are accepted, which hold only when the effort resolves to 'none'.
     default_reasoning_effort: EffortLevel,
