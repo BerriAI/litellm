@@ -16,6 +16,7 @@ import pytest
 
 import litellm.proxy.proxy_server as ps
 from litellm.proxy._types import (
+    LiteLLM_TeamTable,
     LiteLLM_UserTable,
     LitellmUserRoles,
     UserAPIKeyAuth,
@@ -1841,3 +1842,106 @@ async def test_populate_team_access_grants_all_proxy_models_user_direct_access(
 
     assert [m["model_info"]["id"] for m in visible] == ["global-id-1"]
     assert visible[0]["model_info"]["direct_access"] is True
+
+
+def _team_service_account_rows() -> list[dict]:
+    return [
+        {
+            "model_name": name,
+            "litellm_params": {"model": f"openai/{name}"},
+            "model_info": {"id": f"{name}-id", "db_model": False},
+        }
+        for name in ("gpt-4o", "sonnet", "o3")
+    ]
+
+
+_TEAM_ROWS = (
+    LiteLLM_TeamTable(team_id="team-sa", models=["gpt-4o", "sonnet"]),
+    LiteLLM_TeamTable(team_id="team-other", models=["o3"]),
+)
+
+
+async def _find_teams(where=None):
+    return [team for team in _TEAM_ROWS if where is None or team.team_id in where["team_id"]["in"]]
+
+
+async def _model_info_v1_team_access(
+    monkeypatch, caller: UserAPIKeyAuth, include_team_models: bool
+) -> dict[str, list[str]]:
+    rows = _team_service_account_rows()
+    router = route_entry_points_to_stubs(MagicMock())
+    router.model_list = rows
+    router.get_model_names.return_value = [row["model_name"] for row in rows]
+    router.get_model_access_groups.return_value = {}
+    router.get_model_ids.return_value = [row["model_info"]["id"] for row in rows]
+    router.get_model_list.side_effect = lambda model_name=None, team_id=None: [
+        row for row in rows if row["model_name"] == model_name
+    ]
+
+    prisma_client = MagicMock()
+    prisma_client.db.litellm_teamtable.find_many = _find_teams
+    prisma_client.db.litellm_usertable.find_unique = AsyncMock(return_value=None)
+
+    monkeypatch.setattr(ps, "user_model", None)
+    monkeypatch.setattr(ps, "llm_model_list", rows)
+    monkeypatch.setattr(ps, "llm_router", router)
+    monkeypatch.setattr(ps, "prisma_client", prisma_client)
+    monkeypatch.setattr(ps, "_enrich_model_info_with_litellm_data", lambda model, **kw: model)
+
+    resp = await ps.model_info_v1(
+        user_api_key_dict=caller, litellm_model_id=None, include_team_models=include_team_models
+    )
+    return {
+        m["model_info"]["id"]: m["model_info"].get("access_via_team_ids", []) for m in json.loads(resp.body)["data"]
+    }
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("key_models", "expected_ids"),
+    [([], ["gpt-4o-id", "sonnet-id"]), (["gpt-4o"], ["gpt-4o-id"])],
+    ids=["inherits-team-models", "key-restricted-to-subset"],
+)
+async def test_model_info_v1_include_team_models_lists_team_service_account_models(
+    monkeypatch, key_models, expected_ids
+):
+    """A team service-account key has no user_id, so its team access must come from the key's
+    own team_id. Before the fix include_team_models=true returned [] while the unfiltered call
+    listed the models the key can call (#46418)."""
+    service_account = UserAPIKeyAuth(
+        user_id=None,
+        user_role=LitellmUserRoles.INTERNAL_USER,
+        team_id="team-sa",
+        models=key_models,
+        team_models=["gpt-4o", "sonnet"],
+    )
+
+    unfiltered = list(await _model_info_v1_team_access(monkeypatch, service_account, include_team_models=False))
+    filtered = list(await _model_info_v1_team_access(monkeypatch, service_account, include_team_models=True))
+
+    assert unfiltered == expected_ids
+    assert filtered == expected_ids, f"include_team_models=true returned {filtered}, unfiltered {unfiltered}"
+
+
+@pytest.mark.asyncio
+async def test_model_info_v1_admin_key_with_team_and_no_user_keeps_all_teams_view(monkeypatch):
+    """An admin key bound to one team still resolves every team, not only the key's own team."""
+    admin = UserAPIKeyAuth(user_id=None, user_role=LitellmUserRoles.PROXY_ADMIN, team_id="team-sa", team_models=[])
+
+    access = await _model_info_v1_team_access(monkeypatch, admin, include_team_models=True)
+
+    assert access == {"gpt-4o-id": ["team-sa"], "sonnet-id": ["team-sa"], "o3-id": ["team-other"]}
+
+
+@pytest.mark.asyncio
+async def test_model_info_v1_include_team_models_user_key_with_missing_user_row_lists_nothing(monkeypatch):
+    """A key bound to a user whose row is gone does not fall back to the key's team_id."""
+    orphan = UserAPIKeyAuth(
+        user_id="deleted-user",
+        user_role=LitellmUserRoles.INTERNAL_USER,
+        team_id="team-sa",
+        models=[],
+        team_models=["gpt-4o", "sonnet"],
+    )
+
+    assert await _model_info_v1_team_access(monkeypatch, orphan, include_team_models=True) == {}
