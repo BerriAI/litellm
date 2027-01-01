@@ -320,6 +320,22 @@ def test_native_catalog_lists_the_keys_other_chat_models_after_chatgpts(
     assert added[0]["priority"] > max(model["priority"] for model in _UPSTREAM_CATALOG["models"])
 
 
+def test_native_catalog_keeps_the_keys_models_when_one_has_a_numeric_description(
+    client: TestClient, respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    numeric_description: Final = {**_open_weights("numeric-description"), "model_info": {"description": 12345}}
+    monkeypatch.setattr(
+        proxy_server, "llm_router", Router(model_list=[numeric_description, _open_weights("open-weights")])
+    )
+    respx_mock.get(f"{_BASE}/models").respond(json=_UPSTREAM_CATALOG)
+
+    response: Final = client.get("/backend-api/codex/models?client_version=1.0.0", headers=_HEADERS)
+
+    assert response.status_code == 200
+    added: Final = response.json()["models"][len(_UPSTREAM_CATALOG["models"]) :]
+    assert sorted(model["slug"] for model in added) == ["numeric-description", "open-weights"]
+
+
 @pytest.mark.parametrize(
     ("client_version", "expected_efforts"),
     [
