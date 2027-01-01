@@ -4131,9 +4131,7 @@ def test_session_update_without_context_window_compression_leaves_it_out_of_the_
 def test_session_update_with_a_malformed_context_window_compression_is_rejected(
     session: Mapping[str, object], param: str
 ) -> None:
-    rejection: Final = GeminiRealtimeConfig().setup_session_update_rejection(
-        _NATIVE_AUDIO_MODEL, session, setup_sent=False
-    )
+    rejection: Final = GeminiRealtimeConfig().held_session_update_rejection(_NATIVE_AUDIO_MODEL, session)
 
     assert rejection is not None
     assert (rejection.code, rejection.param) == ("invalid_value", param)
@@ -4162,7 +4160,7 @@ def test_session_update_with_a_well_formed_context_window_compression_is_not_rej
 ) -> None:
     session: Final = {"context_window_compression": compression}
 
-    assert GeminiRealtimeConfig().setup_session_update_rejection(_NATIVE_AUDIO_MODEL, session, setup_sent=False) is None
+    assert GeminiRealtimeConfig().held_session_update_rejection(_NATIVE_AUDIO_MODEL, session) is None
 
 
 def test_a_null_compression_spelling_written_last_turns_off_the_other_without_a_rejection() -> None:
@@ -4171,14 +4169,14 @@ def test_a_null_compression_spelling_written_last_turns_off_the_other_without_a_
         "context_window_compression": None,
     }
 
-    assert GeminiRealtimeConfig().setup_session_update_rejection(_NATIVE_AUDIO_MODEL, session, setup_sent=False) is None
+    assert GeminiRealtimeConfig().held_session_update_rejection(_NATIVE_AUDIO_MODEL, session) is None
     assert "contextWindowCompression" not in _setup_for(session)
 
 
 def test_session_update_with_a_null_context_window_compression_is_not_rejected() -> None:
     session: Final = {"context_window_compression": None}
 
-    assert GeminiRealtimeConfig().setup_session_update_rejection(_NATIVE_AUDIO_MODEL, session, setup_sent=False) is None
+    assert GeminiRealtimeConfig().held_session_update_rejection(_NATIVE_AUDIO_MODEL, session) is None
 
 
 _PADDED_TRIGGER: Final = "0" * 5000 + "6000"
@@ -4202,15 +4200,13 @@ def test_a_token_count_padded_with_thousands_of_zeros_is_accepted_and_sent_as_wr
     session: Final = {"context_window_compression": compression}
     config: Final = GeminiRealtimeConfig(drop_params=drop_params)
 
-    assert config.setup_session_update_rejection(_NATIVE_AUDIO_MODEL, session, setup_sent=False) is None
+    assert config.held_session_update_rejection(_NATIVE_AUDIO_MODEL, session) is None
     assert _setup_for(session, config)["contextWindowCompression"] == expected
 
 
 def test_a_negative_target_padded_with_thousands_of_zeros_is_refused_without_crashing() -> None:
     session: Final = {"context_window_compression": {"sliding_window": {"target_tokens": "-" + "0" * 5000 + "1"}}}
-    rejection: Final = GeminiRealtimeConfig().setup_session_update_rejection(
-        _NATIVE_AUDIO_MODEL, session, setup_sent=False
-    )
+    rejection: Final = GeminiRealtimeConfig().held_session_update_rejection(_NATIVE_AUDIO_MODEL, session)
 
     assert rejection is not None
     assert rejection.param == "session.context_window_compression.sliding_window.target_tokens"
@@ -4221,9 +4217,7 @@ def test_a_negative_target_padded_with_thousands_of_zeros_is_refused_without_cra
 
 def test_a_token_count_with_thousands_of_digits_is_rejected_without_crashing() -> None:
     session: Final = {"context_window_compression": {"trigger_tokens": "1" * 5000}}
-    rejection: Final = GeminiRealtimeConfig().setup_session_update_rejection(
-        _NATIVE_AUDIO_MODEL, session, setup_sent=False
-    )
+    rejection: Final = GeminiRealtimeConfig().held_session_update_rejection(_NATIVE_AUDIO_MODEL, session)
 
     assert rejection is not None
     assert (rejection.code, rejection.param) == ("invalid_value", "session.context_window_compression.trigger_tokens")
@@ -4307,7 +4301,7 @@ def test_a_model_with_no_compression_limits_in_the_cost_map_forwards_counts_a_na
     session: Final = {"context_window_compression": compression}
     forwarded: Final = _setup_for(session)["contextWindowCompression"]
 
-    assert GeminiRealtimeConfig().setup_session_update_rejection(_NATIVE_AUDIO_MODEL, session, setup_sent=False) is None
+    assert GeminiRealtimeConfig().held_session_update_rejection(_NATIVE_AUDIO_MODEL, session) is None
     assert forwarded == _setup_for(session, GeminiRealtimeConfig(drop_params=True))["contextWindowCompression"]
     assert forwarded != {"slidingWindow": {}}
 
@@ -4349,8 +4343,8 @@ def limited_compression_model(monkeypatch: pytest.MonkeyPatch) -> str:
 def test_a_model_whose_cost_map_row_limits_compression_refuses_counts_outside_the_limits(
     limited_compression_model: str, compression: Mapping[str, object], param: str
 ) -> None:
-    rejection: Final = GeminiRealtimeConfig().setup_session_update_rejection(
-        limited_compression_model, {"context_window_compression": compression}, setup_sent=False
+    rejection: Final = GeminiRealtimeConfig().held_session_update_rejection(
+        limited_compression_model, {"context_window_compression": compression}
     )
 
     assert rejection is not None
@@ -4379,8 +4373,8 @@ def test_compression_limits_written_in_a_rows_realtime_config_object_are_applied
     monkeypatch: pytest.MonkeyPatch, row: dict[str, object]
 ) -> None:
     monkeypatch.setitem(litellm.model_cost, _LIMITED_COMPRESSION_MODEL, row)
-    rejection: Final = GeminiRealtimeConfig().setup_session_update_rejection(
-        _LIMITED_COMPRESSION_MODEL, {"context_window_compression": {"trigger_tokens": 4999}}, setup_sent=False
+    rejection: Final = GeminiRealtimeConfig().held_session_update_rejection(
+        _LIMITED_COMPRESSION_MODEL, {"context_window_compression": {"trigger_tokens": 4999}}
     )
 
     assert rejection is not None
@@ -4400,9 +4394,7 @@ def test_a_model_whose_cost_map_row_limits_compression_accepts_counts_inside_the
 ) -> None:
     session: Final = {"context_window_compression": compression}
 
-    rejection: Final = GeminiRealtimeConfig().setup_session_update_rejection(
-        limited_compression_model, session, setup_sent=False
-    )
+    rejection: Final = GeminiRealtimeConfig().held_session_update_rejection(limited_compression_model, session)
 
     assert rejection is None
 

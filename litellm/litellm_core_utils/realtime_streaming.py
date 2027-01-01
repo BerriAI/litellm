@@ -1380,11 +1380,11 @@ class RealTimeStreaming:
         if provider_config is None or not provider_config.builds_setup_from_session_update():
             return None
         setup_sent: Final = self.session_configuration_request is not None
-        held_session: Final = (
-            None if setup_sent else _merge_session_fields(self._held_session_update or _NO_SESSION_FIELDS, update)
-        )
-        return provider_config.setup_session_update_rejection(
-            self.model, update, setup_sent=setup_sent, held_session=held_session
+        rejection: Final = provider_config.setup_session_update_rejection(self.model, update, setup_sent=setup_sent)
+        if rejection is not None or setup_sent:
+            return rejection
+        return provider_config.held_session_update_rejection(
+            self.model, _merge_session_fields(self._held_session_update or _NO_SESSION_FIELDS, update)
         )
 
     async def _rejected_setup_session_update(self, message: str) -> bool:

@@ -1111,8 +1111,8 @@ def shipped_native_audio_row(monkeypatch: pytest.MonkeyPatch) -> str:
 def test_vertex_native_audio_refuses_the_compression_counts_vertex_closes_its_session_for(
     shipped_native_audio_row: str, compression: dict[str, object], param: str
 ) -> None:
-    rejection: Final = _vertex_config().setup_session_update_rejection(
-        shipped_native_audio_row, {"context_window_compression": compression}, setup_sent=False
+    rejection: Final = _vertex_config().held_session_update_rejection(
+        shipped_native_audio_row, {"context_window_compression": compression}
     )
 
     assert rejection is not None
@@ -1145,17 +1145,14 @@ def test_a_vertex_live_model_without_compression_limits_forwards_the_counts_vert
         json.dumps({"type": "session.update", "session": session}), model, session_configuration_request=None
     )
 
-    assert _vertex_config().setup_session_update_rejection(model, session, setup_sent=False) is None
+    assert _vertex_config().held_session_update_rejection(model, session) is None
     assert json.loads(messages[0])["setup"]["contextWindowCompression"] == expected
 
 
 @pytest.mark.parametrize("trigger", [6000.5, 2**63, "many", True])
 def test_vertex_refuses_a_compression_trigger_that_is_not_a_64_bit_whole_count(trigger: object) -> None:
-    rejection: Final = _vertex_config().setup_session_update_rejection(
-        "gemini-live-model-with-no-cost-map-row",
-        {"context_window_compression": {"trigger_tokens": trigger}},
-        setup_sent=False,
-    )
+    rejection: Final = _vertex_config().held_session_update_rejection("gemini-live-model-with-no-cost-map-row",
+        {"context_window_compression": {"trigger_tokens": trigger}})
 
     assert rejection is not None
     assert (rejection.code, rejection.param) == ("invalid_value", "session.context_window_compression.trigger_tokens")

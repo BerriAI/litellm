@@ -122,13 +122,14 @@ class BaseRealtimeConfig(ABC):
         return False
 
     def setup_session_update_rejection(
-        self,
-        model: str,
-        session: Mapping[str, object],
-        *,
-        setup_sent: bool,
-        held_session: Mapping[str, object] | None = None,
+        self, model: str, session: Mapping[str, object], *, setup_sent: bool
     ) -> RealtimeSessionUpdateRejection | None:
+        return None
+
+    def held_session_update_rejection(
+        self, model: str, held_session: Mapping[str, object]
+    ) -> RealtimeSessionUpdateRejection | None:
+        """Checks the merged session.updates held before the setup is sent, once the latest passed its own check."""
         return None
 
     def session_update_rejection_after_setup(

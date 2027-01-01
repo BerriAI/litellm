@@ -46,7 +46,11 @@ from litellm.litellm_core_utils.realtime_guardrails import guardrail_voice_promp
 from litellm.litellm_core_utils.realtime_turn_limits import TURN_LIMIT_CHECK_FAILED_MESSAGE
 from litellm.proxy.common_utils.proxy_rate_limit_error import ProxyRateLimitError
 from litellm.llms.base_llm.realtime.transcription_protocol import RealtimeTranscriptionProtocolError
-from litellm.llms.base_llm.realtime.transformation import BaseRealtimeConfig, RealtimeBackend
+from litellm.llms.base_llm.realtime.transformation import (
+    BaseRealtimeConfig,
+    RealtimeBackend,
+    RealtimeSessionUpdateRejection,
+)
 from litellm.llms.elevenlabs.common_utils import ElevenLabsException
 from litellm.llms.elevenlabs.realtime.dialogue import ElevenLabsDialogueConfig
 from litellm.llms.elevenlabs.realtime.transformation import ElevenLabsRealtimeConfig
@@ -1807,6 +1811,7 @@ async def test_client_ack_caches_setup_to_prevent_duplicate_session_update_setup
 
     provider_config = MagicMock()
     provider_config.setup_session_update_rejection = MagicMock(return_value=None)
+    provider_config.held_session_update_rejection = MagicMock(return_value=None)
 
     def _transform(message: str, model: str, session_configuration_request=None):
         if session_configuration_request is None:
@@ -3428,6 +3433,7 @@ async def test_subsequent_session_update_cannot_reenable_vad_when_guardrails_act
 
     provider_config = MagicMock()
     provider_config.setup_session_update_rejection = MagicMock(return_value=None)
+    provider_config.held_session_update_rejection = MagicMock(return_value=None)
     transformed_messages = []
 
     def mock_transform(msg, model, session_config):
@@ -3481,6 +3487,7 @@ async def test_follow_up_setup_updates_cached_session_configuration_request():
 
     provider_config = MagicMock()
     provider_config.setup_session_update_rejection = MagicMock(return_value=None)
+    provider_config.held_session_update_rejection = MagicMock(return_value=None)
     follow_up_setup = json.dumps(
         {
             "setup": {
@@ -3520,6 +3527,7 @@ def _gemini_default_mode_streaming(
     model: str = "gemini-live-2.5-flash-native-audio",
     drop_params: bool = False,
     defer_setup: bool = False,
+    provider_config: BaseRealtimeConfig | None = None,
 ) -> tuple[RealTimeStreaming, MagicMock]:
     monkeypatch.setattr(litellm, "gemini_live_defer_setup", defer_setup, raising=False)
     from litellm.llms.gemini.realtime.transformation import GeminiRealtimeConfig
@@ -3533,7 +3541,7 @@ def _gemini_default_mode_streaming(
         client_ws,
         backend_ws,
         MagicMock(),
-        provider_config=GeminiRealtimeConfig(drop_params=drop_params),
+        provider_config=provider_config or GeminiRealtimeConfig(drop_params=drop_params),
         model=model,
     )
     return streaming, backend_ws
@@ -3669,6 +3677,36 @@ async def test_default_mode_refuses_a_compression_target_above_a_trigger_from_an
     ]
     setup: Final = json.loads(backend_ws.send.await_args_list[0].args[0])["setup"]
     assert setup["contextWindowCompression"] == {"triggerTokens": 6000, "slidingWindow": {}}
+
+
+@pytest.mark.asyncio
+async def test_a_config_that_overrides_the_setup_check_with_its_original_signature_still_refuses_held_compression(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from litellm.llms.gemini.realtime.transformation import GeminiRealtimeConfig
+
+    class _OriginalSignatureConfig(GeminiRealtimeConfig):
+        def setup_session_update_rejection(
+            self, model: str, session: Mapping[str, object], *, setup_sent: bool
+        ) -> RealtimeSessionUpdateRejection | None:
+            return super().setup_session_update_rejection(model, session, setup_sent=setup_sent)
+
+    streaming, _ = _gemini_default_mode_streaming(
+        monkeypatch,
+        [
+            _session_update({"context_window_compression": {"trigger_tokens": 6000}}),
+            _session_update({"context_window_compression": {"sliding_window": {"target_tokens": 9000}}}, "evt_target"),
+        ],
+        model="gemini-live-2.5-flash",
+        provider_config=_OriginalSignatureConfig(),
+    )
+
+    await streaming.client_ack_messages()
+
+    errors: Final = [event["error"] for event in _events_sent_to_client(streaming) if event["type"] == "error"]
+    assert [(error["param"], error["event_id"]) for error in errors] == [
+        ("session.context_window_compression.sliding_window.target_tokens", "evt_target")
+    ]
 
 
 @pytest.mark.asyncio
