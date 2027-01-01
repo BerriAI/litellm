@@ -447,6 +447,10 @@ fn is_bad_request_without_fallback(failure: &AttemptError) -> bool {
     matches!(failure.status, Some(400 | 413 | 422)) && failure.names_provider
 }
 
+fn refuses_fallback(snapshot: &RouterStateSnapshot, failure: &AttemptError) -> bool {
+    !snapshot.settings.fallback_on_unsupported_params && is_bad_request_without_fallback(failure)
+}
+
 type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 
 /// `KeyError`'s classes, most specific first.
@@ -573,6 +577,12 @@ fn ends_call(error: &Error) -> bool {
         || retried_failure(error).is_some_and(|failure| {
             failure.queue_rejected() || failure.invalid_on_every_deployment()
         })
+}
+
+fn ends_the_walk(snapshot: &RouterStateSnapshot, chain: &FallbackChain, error: &Error) -> bool {
+    ends_call(error)
+        || chain.guardrail_blocked_a_retry
+        || retried_failure(error).is_some_and(|failure| refuses_fallback(snapshot, &failure))
 }
 
 fn may_have_created(error: &Error) -> bool {
@@ -722,9 +732,7 @@ impl<H: RouterHost> Call<'_, H> {
             level.target.failover_excluded = excluded;
             match self.run_fallbacks(&mut level, vec![failover]).await {
                 Ok(response) => return Ok(response),
-                Err(Some(raised))
-                    if ends_call(&raised) || level.chain.guardrail_blocked_a_retry =>
-                {
+                Err(Some(raised)) if ends_the_walk(snapshot, level.chain, &raised) => {
                     return Err(raised);
                 }
                 Err(raised)
@@ -750,7 +758,7 @@ impl<H: RouterHost> Call<'_, H> {
         };
         let last_hop_error = match self.run_fallbacks(&mut level, targets).await {
             Ok(response) => return Ok(response),
-            Err(Some(raised)) if ends_call(&raised) || level.chain.guardrail_blocked_a_retry => {
+            Err(Some(raised)) if ends_the_walk(snapshot, level.chain, &raised) => {
                 return Err(raised);
             }
             Err(raised) => raised,
@@ -1057,9 +1065,7 @@ impl<H: RouterHost> Call<'_, H> {
                         return Ok(response);
                     }
                     Err(raised)
-                        if ends_call(&raised)
-                            || may_have_created(&raised)
-                            || chain.guardrail_blocked_a_retry =>
+                        if ends_the_walk(snapshot, chain, &raised) || may_have_created(&raised) =>
                     {
                         return Err(Some(raised));
                     }
@@ -1213,8 +1219,7 @@ impl<H: RouterHost> Call<'_, H> {
                 || failure.create_may_exist
                 || failure.queue_rejected()
                 || failure.invalid_as_sent()
-                || (!snapshot.settings.fallback_on_unsupported_params
-                    && is_bad_request_without_fallback(&failure))
+                || refuses_fallback(snapshot, &failure)
         })
     }
 

@@ -3307,6 +3307,91 @@ async fn a_provider_held_follow_up_falls_back_without_fallback_on_unsupported_pa
     assert_eq!(response.deployment_id, "b1");
 }
 
+fn unavailable() -> AttemptError {
+    failure(FailureKind::ServiceUnavailable, 503)
+}
+
+fn three_tiers() -> RouterConfig {
+    serde_json::from_value(json!({
+        "model_list": [
+            {"model_name": "primary", "litellm_params": {"model": "openai/p1", "order": 1}, "model_info": {"id": "p1"}},
+            {"model_name": "primary", "litellm_params": {"model": "openai/p2", "order": 2}, "model_info": {"id": "p2"}},
+            {"model_name": "primary", "litellm_params": {"model": "openai/p3", "order": 3}, "model_info": {"id": "p3"}},
+        ]
+    }))
+    .unwrap()
+}
+
+fn weighted_failover_with_a_backup() -> RouterConfig {
+    serde_json::from_value(json!({
+        "model_list": [
+            {"model_name": "primary", "litellm_params": {"model": "openai/a"}, "model_info": {"id": "a1"}},
+            {"model_name": "primary", "litellm_params": {"model": "openai/b"}, "model_info": {"id": "a2"}},
+            {"model_name": "backup", "litellm_params": {"model": "anthropic/c"}, "model_info": {"id": "b1"}},
+        ],
+        "enable_weighted_failover": true,
+    }))
+    .unwrap()
+}
+
+#[rstest]
+#[case::fallback_list(
+    tiers(false),
+    json!([{"primary": ["backup", "context"]}]),
+    vec![("primary", vec![unavailable()]), ("backup", vec![provider_bad_request()])],
+    2
+)]
+#[case::fallback_of_a_fallback(
+    tiers(false),
+    json!([{"primary": ["backup", "context"]}, {"backup": ["unused"]}]),
+    vec![
+        ("primary", vec![unavailable()]),
+        ("backup", vec![unavailable()]),
+        ("unused", vec![provider_bad_request()]),
+    ],
+    3
+)]
+#[case::order_tiers(
+    three_tiers(),
+    json!([]),
+    vec![("primary", vec![unavailable(), provider_bad_request()])],
+    2
+)]
+#[case::weighted_failover(
+    weighted_failover_with_a_backup(),
+    json!([{"primary": ["backup"]}]),
+    vec![("primary", vec![unavailable(), provider_bad_request()])],
+    2
+)]
+#[tokio::test]
+async fn a_provider_bad_request_on_a_hop_ends_the_call_without_fallback_on_unsupported_params(
+    #[case] config: RouterConfig,
+    #[case] fallbacks: serde_json::Value,
+    #[case] script: Vec<(&str, Vec<AttemptError>)>,
+    #[case] tried_up_to_the_refusal: usize,
+    #[values(true, false)] fallback_on_unsupported_params: bool,
+) {
+    let host = Arc::new(ScriptedHost::scripted(script));
+    let router = router(
+        RouterConfig {
+            fallback_on_unsupported_params: Some(fallback_on_unsupported_params),
+            ..config
+        },
+        json!({"num_retries": 0, "fallbacks": fallbacks}),
+        host.clone(),
+    );
+    let outcome = router.call(Op::from("acompletion"), request()).await;
+    if fallback_on_unsupported_params {
+        assert!(outcome.is_ok());
+        assert_eq!(host.selected().len(), tried_up_to_the_refusal + 1);
+    } else {
+        assert!(
+            matches!(outcome, Err(Error::Attempt { failure, .. }) if failure.kind == FailureKind::BadRequest)
+        );
+        assert_eq!(host.selected().len(), tried_up_to_the_refusal);
+    }
+}
+
 #[rstest]
 #[case::agentic_followup(agentic_followup())]
 #[case::over_every_tpm_limit(over_every_tpm_limit())]
