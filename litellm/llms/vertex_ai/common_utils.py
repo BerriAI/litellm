@@ -1862,13 +1862,15 @@ def _fields_for_anyof_branches(node: Mapping[str, object]) -> Mapping[str, objec
     return {
         key: value
         for key, value in node.items()
-        if key not in _OBJECT_AND_ARRAY_FIELDS and key not in ("type", "anyOf")
+        if key not in _OBJECT_AND_ARRAY_FIELDS and key not in ("type", "anyOf", "oneOf")
     }
 
 
 _ANNOTATION_FIELDS: Final = frozenset(
     {"description", "title", "examples", "default", "$comment", "deprecated", "readOnly", "writeOnly"}
 )
+
+_VERTEX_SCHEMA_FIELDS: Final = frozenset(get_type_hints(Schema))
 
 
 def _is_vacuous(branch: object) -> bool:
@@ -1956,6 +1958,13 @@ def _branch_types(branch: Mapping[str, object]) -> tuple[str, ...]:
     if isinstance(branch_type, str):
         return (branch_type,)
     return tuple(item for item in _list_field(branch, "type") if isinstance(item, str))
+
+
+def _takes_only_objects(branch: object) -> bool:
+    return isinstance(branch, dict) and all(
+        branch_type == "object"
+        for branch_type in _branch_types(cast("Mapping[str, object]", branch))  # cast-ok: a JSON Schema object
+    )
 
 
 def _merged_type(branch_types: Sequence[str], listed_type: str) -> str | None:
@@ -2093,14 +2102,16 @@ def _converted_children(
     return tuple(converted for converted, _ in steps[1:]), steps[-1][1]
 
 
-def _converted_node(
-    node: Mapping[str, object], depth: int, budget: AnyOfMergeBudget
-) -> tuple[Mapping[str, object], AnyOfMergeBudget]:
+def _reshaped_union(
+    node: Mapping[str, object], budget: AnyOfMergeBudget
+) -> tuple[Mapping[str, object], AnyOfMergeBudget, bool]:
     type_val: Final = node.get("type")
-    type_names: Final = (type_val,) if isinstance(type_val, str) else _list_field(node, "type")
+    listed_types: Final = (type_val,) if isinstance(type_val, str) else _list_field(node, "type")
     existing_branches: Final = _list_field(node, "anyOf")
+    infers_object: Final = bool(_dict_field(node, "properties")) and all(map(_takes_only_objects, existing_branches))
+    type_names: Final = listed_types or (("object",) if infers_object else ())
     if len(type_names) <= 1 and not any((existing_branches, "items" in node, _dict_field(node, "properties"))):
-        return ({**node, "type": type_names[0]} if type_names else {**node}), budget
+        return ({**node, "type": type_names[0]} if type_names else {**node}), budget, False
     tries_merge: Final = bool(type_names and existing_branches)
     type_branches: Final = (
         tuple(_type_branch(node, t) for t in type_names if isinstance(t, str))
@@ -2143,6 +2154,26 @@ def _converted_node(
             else budget
         )
     )
+    return reshaped, budget_after, merges
+
+
+def _reshaped_node(
+    node: Mapping[str, object], depth: int, budget: AnyOfMergeBudget
+) -> tuple[Mapping[str, object], AnyOfMergeBudget]:
+    oneof_branches: Final = () if depth == 0 or "anyOf" in node else _list_field(node, "oneOf")
+    if not oneof_branches:
+        return _reshaped_union(node, budget)[:2]
+    as_anyof: Final = {("anyOf" if key == "oneOf" else key): value for key, value in node.items()}
+    reshaped, budget_after, merges = _reshaped_union(as_anyof, budget)
+    if merges or _ANNOTATION_FIELDS.issuperset(_VERTEX_SCHEMA_FIELDS.intersection(node)):
+        return reshaped, budget_after
+    return _reshaped_union(node, budget)[:2]
+
+
+def _converted_node(
+    node: Mapping[str, object], depth: int, budget: AnyOfMergeBudget
+) -> tuple[Mapping[str, object], AnyOfMergeBudget]:
+    reshaped, budget_after = _reshaped_node(node, depth, budget)
     properties: Final = _dict_field(reshaped, "properties")
     converted_properties, after_properties = _converted_children(properties.values(), depth, budget_after)
     converted_items, after_items = _converted_children(
