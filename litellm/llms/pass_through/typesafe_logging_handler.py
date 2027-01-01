@@ -24,12 +24,15 @@ if TYPE_CHECKING:
 class _TypeSafeUsage(LiteLLMBaseModel):
     input_tokens: int = 0
     output_tokens: int = 0
+    billable_tokens: int | None = None
     cost: float | None = None
 
 
 class _TypeSafeResponse(LiteLLMBaseModel):
     model: str | None = None
     usage: _TypeSafeUsage | None = None
+    input_tokens: int | None = None
+    billable_tokens: int | None = None
 
 
 class _RegistryPricing(LiteLLMBaseModel):
@@ -87,14 +90,33 @@ class TypeSafePassthroughLoggingHandler:
         registry_request_model: Final = (
             eu_jev_registry_model(request_model) if custom_llm_provider == "eu_jev" else request_model
         )
-        logged_model: Final = response_model or registry_request_model or "unknown"
+        logged_model: Final = response_model or registry_request_model or (
+            "dec-1" if custom_llm_provider == "bivia" else "unknown"
+        )
         model_name: Final = f"{custom_llm_provider}/{logged_model}"
         usage: Final = response.usage or _TypeSafeUsage()
-        input_tokens: Final = usage.input_tokens
+        input_tokens: Final = (
+            (usage.input_tokens or response.input_tokens or 0)
+            if custom_llm_provider == "bivia"
+            else usage.input_tokens
+        )
+        billed_input_tokens: Final = (
+            (
+                usage.billable_tokens
+                if usage.billable_tokens is not None
+                else response.billable_tokens
+                if response.billable_tokens is not None
+                else input_tokens
+            )
+            if custom_llm_provider == "bivia"
+            else input_tokens
+        )
         output_tokens: Final = usage.output_tokens
         candidate_models: Final = (
             (response_model, registry_request_model, EU_JEV_LATEST_MODEL)
             if custom_llm_provider == "eu_jev"
+            else (response_model, registry_request_model, "dec-1")
+            if custom_llm_provider == "bivia"
             else (response_model, registry_request_model)
         )
         candidate_model_keys: Final = tuple(
@@ -105,7 +127,7 @@ class TypeSafePassthroughLoggingHandler:
         response_cost: Final = (
             reported_cost
             if reported_cost is not None
-            else input_tokens * pricing.input_cost_per_token + output_tokens * pricing.output_cost_per_token
+            else billed_input_tokens * pricing.input_cost_per_token + output_tokens * pricing.output_cost_per_token
         )
         usage_object: Final = Usage(
             prompt_tokens=input_tokens,
