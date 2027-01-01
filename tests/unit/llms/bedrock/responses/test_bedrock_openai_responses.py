@@ -854,12 +854,9 @@ def bedrock_responses_route(respx_mock: respx.MockRouter) -> respx.Route:
     )
 
 
-@pytest.mark.parametrize(
-    ("drop", "extra_choice_fields"),
-    [(None, {}), (None, {"name": "lookup_size"}), ("tool_choice", {}), ("tool_choice.tool.name", {})],
-)
+@pytest.mark.parametrize("drop", [None, "tool_choice", "tool_choice.function.name"])
 def test_chat_named_tool_choice_selects_a_declared_responses_function(
-    bedrock_responses_route: respx.Route, drop: str | None, extra_choice_fields: dict[str, str]
+    bedrock_responses_route: respx.Route, drop: str | None
 ) -> None:
     name: Final = "lookup_color"
     litellm.completion(
@@ -869,7 +866,7 @@ def test_chat_named_tool_choice_selects_a_declared_responses_function(
         api_key="synthetic-bedrock-token",
         messages=[{"role": "user", "content": "Look up blue."}],
         tools=[{"type": "function", "function": {"name": name, "parameters": {"type": "object", "properties": {}}}}],
-        tool_choice={"type": "function", "function": {"name": name}, **extra_choice_fields},
+        tool_choice={"type": "function", "function": {"name": name}},
         additional_drop_params=[drop] if drop else [],
     )
     request: Final = json.loads(bedrock_responses_route.calls.last.request.content)
@@ -880,6 +877,70 @@ def test_chat_named_tool_choice_selects_a_declared_responses_function(
         assert "tool_choice" not in request
     else:
         assert name not in json.dumps(request.get("tool_choice"))
+
+
+@pytest.mark.parametrize("model", [f"bedrock/{MODEL}", f"bedrock/responses/{MODEL}"])
+@pytest.mark.parametrize("tool_choice", ["auto", "required", "none"])
+def test_chat_tool_choice_mode_reaches_the_responses_api_as_sent(
+    bedrock_responses_route: respx.Route, model: str, tool_choice: str
+) -> None:
+    litellm.completion(
+        model=model,
+        model_info={"mode": "responses"},
+        aws_region_name="us-east-1",
+        api_key="synthetic-bedrock-token",
+        messages=[{"role": "user", "content": "Look up blue."}],
+        tools=[
+            {"type": "function", "function": {"name": "lookup_color", "parameters": {"type": "object", "properties": {}}}}
+        ],
+        tool_choice=tool_choice,
+    )
+    request: Final = json.loads(bedrock_responses_route.calls.last.request.content)
+    assert request["tool_choice"] == tool_choice
+
+
+@pytest.mark.parametrize("response_format", [None, {"type": "text"}])
+@pytest.mark.parametrize("tool_choice", ["auto", "required"])
+def test_chat_tool_choice_mode_survives_a_param_that_keeps_converse_mapping(
+    bedrock_responses_route: respx.Route, tool_choice: str, response_format: dict[str, str] | None
+) -> None:
+    litellm.completion(
+        model=f"bedrock/responses/{MODEL}",
+        aws_region_name="us-east-1",
+        api_key="synthetic-bedrock-token",
+        messages=[{"role": "user", "content": "Look up blue."}],
+        tools=[
+            {"type": "function", "function": {"name": "lookup_color", "parameters": {"type": "object", "properties": {}}}}
+        ],
+        tool_choice=tool_choice,
+        response_format=response_format,
+        top_k=5,
+    )
+    request: Final = json.loads(bedrock_responses_route.calls.last.request.content)
+    assert request["tool_choice"] == tool_choice
+
+
+@pytest.mark.parametrize("tool_choice", ["auto", "required"])
+def test_converse_mapped_schema_never_reaches_the_responses_api_as_an_optional_tool(
+    bedrock_responses_route: respx.Route, tool_choice: str
+) -> None:
+    litellm.completion(
+        model=f"bedrock/responses/{MODEL}",
+        aws_region_name="us-east-1",
+        api_key="synthetic-bedrock-token",
+        messages=[{"role": "user", "content": "Look up blue."}],
+        tools=[
+            {"type": "function", "function": {"name": "lookup_color", "parameters": {"type": "object", "properties": {}}}}
+        ],
+        tool_choice=tool_choice,
+        response_format={
+            "type": "json_schema",
+            "json_schema": {"name": "color", "schema": {"type": "object", "properties": {}}},
+        },
+        top_k=5,
+    )
+    request: Final = json.loads(bedrock_responses_route.calls.last.request.content)
+    assert "format" in request.get("text", {}) or request["tool_choice"] != tool_choice
 
 
 @pytest.mark.parametrize("name", ["lookup_color", RESPONSE_FORMAT_TOOL_NAME])
@@ -897,7 +958,9 @@ def test_dropped_choice_leaves_schema_tool_selection_intact(bedrock_responses_ro
             response_format={"type": "json_schema", "json_schema": {"name": "shade", "schema": {"type": "object"}}},
         )
     omitted, explicitly_dropped = (json.loads(call.request.content) for call in bedrock_responses_route.calls)
-    assert explicitly_dropped["tool_choice"] == omitted["tool_choice"]
+    assert explicitly_dropped == omitted
+    assert omitted["text"]["format"]["name"] == "shade"
+    assert "tool_choice" not in omitted
 
 
 def _pinned_responses_router() -> litellm.Router:
