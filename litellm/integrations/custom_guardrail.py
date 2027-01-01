@@ -39,7 +39,10 @@ from litellm.litellm_core_utils.core_helpers import (
     redact_nested_match_and_regex_keys,
     require_attributes,
 )
-from litellm.llms.base_llm.guardrail_translation.utils import UnappliableRequestRewrite
+from litellm.llms.base_llm.guardrail_translation.utils import (
+    UnappliableRequestRewrite,
+    answer_without_pause_state,
+)
 from litellm.secret_managers.main import str_to_bool
 from litellm.types.guardrails import (
     DEFAULT_GUARDRAIL_STREAM_SCOPE,
@@ -1537,7 +1540,7 @@ class CustomGuardrail(CustomLogger):
         return returned
 
     def _post_call_check_marker(self, response: object) -> str | None:
-        fingerprint: Final = _response_fingerprint(response)
+        fingerprint: Final = _response_fingerprint(answer_without_pause_state(response))
         return self._marker(f"{_POST_CALL_CHECKED_TOKEN}:{fingerprint}") if fingerprint is not None else None
 
     def post_call_already_checked(self, data: Mapping[str, object], response: object) -> bool:

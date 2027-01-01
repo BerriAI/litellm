@@ -314,3 +314,81 @@ def test_an_embedding_response_serves_no_output_text() -> None:
     response: Final = EmbeddingResponse(model="text-embedding-3-small", data=[{"index": 0, "embedding": [0.5]}])
 
     assert served_output_texts(response) is None
+
+
+_AVAILABLE: Final = {"type": "max_tokens", "resumption": {"type": "available", "token": "state"}}
+_UNAVAILABLE: Final = {"type": "max_tokens", "resumption": {"type": "unavailable"}}
+
+
+def _paused_chat_response(content: str | None, fields: dict[str, object]) -> ModelResponse:
+    return ModelResponse(
+        choices=[
+            Choices(
+                index=0,
+                finish_reason="length",
+                message=Message(content=content, role="assistant", provider_specific_fields=fields),
+            )
+        ]
+    )
+
+
+def _logged_paused_answer() -> dict[str, object]:
+    return _paused_chat_response(
+        "Step one.", {"stop_details": _AVAILABLE, "incomplete_content": [{"type": "incomplete_text", "text": RAW}]}
+    ).model_dump()
+
+
+def _logged_message(overlaid: object) -> dict[str, object]:
+    assert isinstance(overlaid, dict)
+    return overlaid["choices"][0]["message"]
+
+
+@pytest.mark.parametrize(
+    ("served", "served_content", "served_fields"),
+    [
+        pytest.param(
+            _paused_chat_response(
+                "Step one.",
+                {"stop_details": _AVAILABLE, "incomplete_content": [{"type": "incomplete_text", "text": MASKED}]},
+            ),
+            "Step one.",
+            {"stop_details": _AVAILABLE, "incomplete_content": [{"type": "incomplete_text", "text": MASKED}]},
+            id="cut_off_text_masked_in_place",
+        ),
+        pytest.param(
+            _paused_chat_response(f"Step one.{MASKED}", {"stop_details": _UNAVAILABLE}),
+            f"Step one.{MASKED}",
+            {"stop_details": _AVAILABLE},
+            id="masked_as_an_ordinary_cut_off_answer",
+        ),
+        pytest.param(
+            {
+                "type": "message",
+                "role": "assistant",
+                "content": [],
+                "stop_details": _UNAVAILABLE,
+                "incomplete_content": [{"type": "incomplete_text", "text": MASKED}],
+            },
+            "Step one.",
+            {"stop_details": _AVAILABLE, "incomplete_content": [{"type": "incomplete_text", "text": MASKED}]},
+            id="messages_answer_masked",
+        ),
+    ],
+)
+def test_the_logged_paused_answer_keeps_only_the_cut_off_text_the_client_got(
+    served: object, served_content: str, served_fields: dict[str, object]
+) -> None:
+    message: Final = _logged_message(overlay_served_output_texts(_logged_paused_answer(), served_output_texts(served)))
+
+    assert message["content"] == served_content
+    assert message["provider_specific_fields"] == served_fields
+
+
+def test_an_answer_with_no_resumption_fields_leaves_the_logged_cut_off_content_alone() -> None:
+    logged: Final = _logged_paused_answer()
+
+    overlaid: Final = overlay_served_output_texts(logged, served_output_texts(_chat_response("Step one.")))
+
+    assert _logged_message(overlaid)["provider_specific_fields"] == logged["choices"][0]["message"][
+        "provider_specific_fields"
+    ]

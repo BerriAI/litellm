@@ -606,6 +606,21 @@ def _as_unresumable(response: _T) -> _T:
     return _with_writes(response, partial(_holder_writes, writes=_unresumable_fields))
 
 
+def _without_empty_cut_off_content(holder: object, shape: _AnswerShape) -> Mapping[str, object]:
+    fields: Final = _paused_fields_of(holder, shape)
+    if fields is None or fields.get("incomplete_content") != []:
+        return {}
+    remaining: Final = {key: value for key, value in fields.items() if key != "incomplete_content"}
+    return _paused_field_values(shape, fields, remaining)
+
+
+def answer_without_pause_state(response: _T) -> _T:
+    folded: Final = _as_ordinary_cut_off_answer(response) if _is_paused_answer(response) else response
+    if not any(_without_empty_cut_off_content(holder, shape) for holder, shape in _answer_holders(folded)):
+        return folded
+    return _with_writes(folded, partial(_holder_writes, writes=_without_empty_cut_off_content))
+
+
 def _json_default(value: object) -> object:
     return value.model_dump() if isinstance(value, BaseModel) else str(value)
 

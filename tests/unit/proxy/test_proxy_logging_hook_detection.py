@@ -2300,6 +2300,85 @@ async def test_a_hook_that_rewrites_an_answer_that_cannot_be_resumed_gets_it_as_
     }
 
 
+class _CountsItsMasks(_MasksThroughApplyGuardrail):
+    def __init__(self, **kwargs):
+        super().__init__(**kwargs)
+        self.runs = 0
+
+    async def apply_guardrail(self, inputs, request_data, input_type, logging_obj=None):
+        self.runs += 1
+        return await super().apply_guardrail(inputs, request_data, input_type, logging_obj)
+
+
+class _ReadsTheReplyAtTheDeployment(CustomLogger):
+    async def async_post_call_success_deployment_hook(self, request_data, response, call_type):
+        return None
+
+
+def _paused_messages_answer_with_text(text):
+    return {**_paused_messages_answer(), "content": [{"type": "text", "text": text}]}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("reader_at_the_deployment", [False, True], ids=["no_reader", "user_deployment_hook"])
+@pytest.mark.parametrize(
+    ("paused_answer", "route"),
+    [
+        pytest.param(
+            lambda: _paused_chat_answer(content="Mail alice@example.com."),
+            "/v1/chat/completions",
+            id="chat_finished_text_masked",
+        ),
+        pytest.param(
+            lambda: _paused_answer_that_stopped_between_blocks("Mail alice@example.com.", {"incomplete_content": []}),
+            "/v1/chat/completions",
+            id="chat_finished_text_masked_between_blocks",
+        ),
+        pytest.param(
+            lambda: _paused_chat_answer(cut_off_blocks=[{"type": "incomplete_text", "text": " Then step two"}]),
+            "/v1/chat/completions",
+            id="chat_unchanged",
+        ),
+        pytest.param(
+            lambda: _paused_answer_that_stopped_between_blocks("Step one.", {"incomplete_content": []}),
+            "/v1/chat/completions",
+            id="chat_unchanged_between_blocks",
+        ),
+        pytest.param(
+            lambda: _paused_messages_answer_with_text("Mail alice@example.com."),
+            "/v1/messages",
+            id="messages_finished_text_masked",
+        ),
+    ],
+)
+async def test_the_proxy_skips_a_guardrail_that_already_checked_a_paused_answer_at_the_deployment(
+    monkeypatch, reader_at_the_deployment, paused_answer, route
+):
+    from litellm.litellm_core_utils.api_route_to_call_types import get_call_types_for_route
+    from litellm.utils import async_post_call_success_deployment_hook
+
+    guardrail = _CountsItsMasks(event_hook=GuardrailEventHooks.post_call)
+    readers = [_ReadsTheReplyAtTheDeployment()] if reader_at_the_deployment else []
+    monkeypatch.setattr(litellm, "callbacks", [guardrail, *readers])
+    data = {
+        "messages": [{"role": "user", "content": "hi"}],
+        "guardrails": ["masks_through_apply_guardrail"],
+        "metadata": {"user_api_key_request_route": route},
+    }
+
+    checked_at_the_deployment = await async_post_call_success_deployment_hook(
+        request_data=data, response=paused_answer(), call_type=get_call_types_for_route(route)[0]
+    )
+    served = await ProxyLogging(user_api_key_cache=DualCache()).post_call_success_hook(
+        data=data,
+        response=copy.deepcopy(checked_at_the_deployment),
+        user_api_key_dict=UserAPIKeyAuth(api_key="sk-9876", request_route=route),
+    )
+
+    assert guardrail.runs == 1
+    assert served == checked_at_the_deployment
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize("cut_off_fields", _BETWEEN_BLOCKS_CUT_OFF_FIELDS)
 async def test_a_paused_answer_that_stopped_between_blocks_comes_back_unchanged_when_no_hook_changes_it(

@@ -2596,6 +2596,28 @@ async def test_bridged_responses_refuse_resumption_fields_whose_token_the_reply_
 
 
 @pytest.mark.asyncio
+async def test_bridged_responses_refuse_resumption_listed_in_allowed_openai_params(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(litellm, "drop_params", False)
+    anthropic: Final = _RecordingRawAnthropicMessages()
+
+    with pytest.raises(litellm.UnsupportedParamsError, match="resumption") as refused:
+        await litellm.aresponses(
+            model=_MODEL,
+            input="Write a long story.",
+            api_key="<API_KEY>",
+            num_retries=0,
+            client=AsyncHTTPHandler(transport=httpx.MockTransport(anthropic)),
+            resumption={"type": "enabled"},
+            allowed_openai_params=["resumption"],
+        )
+
+    assert anthropic.body == ""
+    assert "allowed_openai_params" not in str(refused.value)
+
+
+@pytest.mark.asyncio
 async def test_bridged_responses_pass_resumption_fields_on_to_a_route_that_does_not_speak_claude_messages(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

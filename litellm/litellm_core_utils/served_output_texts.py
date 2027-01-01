@@ -22,6 +22,7 @@ _JSON_LIST: Final = TypeAdapter(list[object])
 class ServedChoiceText(NamedTuple):
     content: str | None
     refusal: str | None = None
+    cut_off_content: tuple[object, ...] | None = None
 
 
 ServedTexts = tuple[ServedChoiceText, ...]
@@ -83,7 +84,7 @@ def _text_or_none(value: object) -> str | None:
 
 
 def _carries_text(served: ServedChoiceText) -> bool:
-    return served.content is not None or served.refusal is not None
+    return served.content is not None or served.refusal is not None or bool(served.cut_off_content)
 
 
 def _payload_texts(payload: object) -> ServedChoiceText:
@@ -92,12 +93,29 @@ def _payload_texts(payload: object) -> ServedChoiceText:
     )
 
 
+def _cut_off_content(fields: object) -> tuple[object, ...] | None:
+    mapping: Final = _as_json_object(fields)
+    if mapping is None:
+        return None
+    blocks: Final = mapping.get("incomplete_content")
+    if isinstance(blocks, list):
+        return tuple(_JSON_LIST.validate_python(blocks))
+    stop_details: Final = _as_json_object(mapping.get("stop_details"))
+    return () if stop_details is not None and "resumption" in stop_details else None
+
+
+def _message_texts(message: object) -> ServedChoiceText:
+    return _payload_texts(message)._replace(
+        cut_off_content=_cut_off_content(attribute_or_none(message, "provider_specific_fields"))
+    )
+
+
 def _served_or_none(texts: ServedTexts) -> ServedTexts | None:
     return texts if any(_carries_text(text) for text in texts) else None
 
 
 def _chat_texts(response: ModelResponse) -> ServedTexts | None:
-    return _served_or_none(tuple(_payload_texts(choice.message) for choice in response.choices))
+    return _served_or_none(tuple(_message_texts(choice.message) for choice in response.choices))
 
 
 def _anthropic_message_text(response: dict[str, object]) -> str | None:
@@ -142,7 +160,8 @@ def served_output_texts(response: object) -> ServedTexts | None:
         return chat_texts
     anthropic_text: Final = _anthropic_message_text(mapping)
     text: Final = anthropic_text if anthropic_text is not None else _responses_api_text(mapping)
-    return (ServedChoiceText(text),) if text is not None else None
+    cut_off_holder: Final = mapping if mapping.get("type") == "message" else mapping.get("provider_specific_fields")
+    return _served_or_none((ServedChoiceText(text, None, _cut_off_content(cut_off_holder)),))
 
 
 def served_stream_output_texts(chunks: Sequence[object]) -> ServedTexts | None:
@@ -254,13 +273,25 @@ def _changed_message_texts(message: Mapping[str, object], served: ServedChoiceTe
     }
 
 
+def _served_cut_off_fields(message: Mapping[str, object], served: ServedChoiceText) -> Mapping[str, object]:
+    if served.cut_off_content is None:
+        return {}
+    fields: Final = _as_json_object(message.get("provider_specific_fields")) or {}
+    if (_cut_off_content(fields) or ()) == served.cut_off_content:
+        return {}
+    others: Final = {key: value for key, value in fields.items() if key != "incomplete_content"}
+    served_blocks: Final = {"incomplete_content": list(served.cut_off_content)} if served.cut_off_content else {}
+    return {"provider_specific_fields": {**others, **served_blocks}}
+
+
 def _choice_with_message_texts(
     choice: object, choice_obj: Mapping[str, object], message: Mapping[str, object], served: ServedChoiceText
 ) -> object:
     changed: Final = _changed_message_texts(message, served)
-    if not changed:
+    cut_off_fields: Final = _served_cut_off_fields(message, served)
+    if not changed and not cut_off_fields:
         return choice
-    served_message: Final = {**message, **changed}
+    served_message: Final = {**message, **changed, **cut_off_fields}
     if all(keeps_original_output(message.get(field), text) for field, text in changed.items()):
         return {**choice_obj, "message": served_message}
     return _without_token_data({**choice_obj, "message": _without_token_data(served_message)})

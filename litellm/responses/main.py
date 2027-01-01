@@ -835,8 +835,10 @@ def _bridge_kwargs(
     if responses_api_provider_config is not None:
         return MappingProxyType({key: value for key, value in kwargs.items() if key in forwarded_keys})
     background_fields: Final = _BACKGROUND_FIELDS_THE_BRIDGE_DROPS.difference(forwarded_keys)
-    candidate_keys: Final = _RESPONSES_REQUEST_FIELDS.union(lost_fields).difference(
-        forwarded_keys, _explicitly_dropped_fields(kwargs), background_fields
+    candidate_keys: Final = (
+        _RESPONSES_REQUEST_FIELDS.difference(forwarded_keys)
+        .union(lost_fields)
+        .difference(_explicitly_dropped_fields(kwargs), background_fields)
     )
     untranslatable: Final = tuple(sorted(key for key in candidate_keys if kwargs.get(key) is not None))
     extra_body: Final = as_str_mapping(kwargs.get("extra_body")) or {}
@@ -875,6 +877,12 @@ def _raise_untranslatable_responses_fields(
     failure: _UntranslatableResponsesFields, model: str, custom_llm_provider: str | None
 ) -> NoReturn:
     fields: Final = list(failure.fields)
+    allowable: Final = [field for field in fields if field not in _RESUMPTION_FIELDS_THE_BRIDGED_REPLY_LOSES]
+    hint: Final = (
+        f"If you want to use these params dynamically send allowed_openai_params={allowable} in your request."
+        if allowable
+        else "To resume a Claude answer, send the request to /v1/messages or /v1/chat/completions."
+    )
     raise UnsupportedParamsError(
         status_code=400,
         model=model,
@@ -883,7 +891,7 @@ def _raise_untranslatable_responses_fields(
             f"{custom_llm_provider} does not support parameters: {fields}, for model={model}. "
             "The Responses API to chat completions bridge cannot translate them. "
             "To drop these, set `litellm.drop_params=True` or for proxy:\n\n`litellm_settings:\n drop_params: true`\n. \n "
-            f"If you want to use these params dynamically send allowed_openai_params={fields} in your request."
+            f"{hint}"
         ),
     )
 
