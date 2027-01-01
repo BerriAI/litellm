@@ -1,11 +1,12 @@
-"""Assistant text the caller received, per choice, so the logging payload stores the response a
-post-call guardrail rewrote rather than the provider response the proxy assembled before it ran."""
+"""Assistant text the logs keep for a reply, per choice: the text the caller received, with an
+after-delivery post-call guardrail's rewrite of it, rather than the provider response the proxy assembled
+before the guardrails ran."""
 
 from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
 from itertools import chain
-from typing import Final, Literal, NamedTuple
+from typing import Final, Literal, NamedTuple, TypeVar
 
 from pydantic import BaseModel, ConfigDict, Field, TypeAdapter, ValidationError
 
@@ -17,6 +18,7 @@ SERVED_OUTPUT_TEXTS_KEY: Final = "served_output_texts"
 
 _JSON_OBJECT: Final = TypeAdapter(dict[str, object])
 _JSON_LIST: Final = TypeAdapter(list[object])
+_Response = TypeVar("_Response")
 
 
 class ServedChoiceText(NamedTuple):
@@ -190,6 +192,13 @@ def _indexed_texts_by_choice(indexed_texts: Sequence[tuple[int, ServedChoiceText
     return _served_or_none(tuple(_joined_choice_text(indexed_texts, index) for index in range(choice_count)))
 
 
+def recorded_served_output_texts(model_call_details: Mapping[str, object]) -> ServedTexts | None:
+    try:
+        return _TEXTS.validate_python(model_call_details.get(SERVED_OUTPUT_TEXTS_KEY))
+    except ValidationError:
+        return None
+
+
 def record_served_output_texts(model_call_details: dict[str, object], texts: ServedTexts | None) -> None:
     if texts is None:
         return
@@ -218,11 +227,28 @@ def overlay_served_output_texts(
     }
 
 
-def with_served_output_texts(response: object, served_texts: object) -> object:
+def _keeps_every_message_text(response: ModelResponse, texts: ServedTexts) -> bool:
+    return all(
+        (message := attribute_or_none(choice, "message")) is not None
+        and not _changed_message_texts(
+            {"content": attribute_or_none(message, "content"), "refusal": attribute_or_none(message, "refusal")},
+            served,
+        )
+        for choice, served in zip(response.choices, texts)
+    )
+
+
+def with_served_output_texts(response: _Response, served_texts: object) -> _Response:
     if served_texts is None or not isinstance(response, ModelResponse):
         return response
+    try:
+        texts: Final = _TEXTS.validate_python(served_texts)
+    except ValidationError:
+        return response
+    if _keeps_every_message_text(response, texts):
+        return response
     logged: Final = _as_json_object(response)
-    served: Final = overlay_served_output_texts(logged, served_texts)
+    served: Final = overlay_served_output_texts(logged, texts)
     if not isinstance(served, dict) or served == logged:
         return response
     return response.model_copy(
