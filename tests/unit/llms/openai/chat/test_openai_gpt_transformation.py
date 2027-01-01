@@ -3763,3 +3763,43 @@ def test_gateway_tool_result_pdf_part_follows_the_cost_map_provider_before_the_m
     )
 
     assert sent["messages"][-1]["content"][-1]["type"] == expected_part_type
+
+
+@pytest.mark.parametrize(
+    "provider_finish_reason, expected_finish_reason",
+    [
+        ("tool_calls", "stop"),
+        ("function_call", "stop"),
+        ("length", "length"),
+        ("stop", "stop"),
+    ],
+)
+def test_transform_choices_json_mode_reports_stop_only_for_tool_call_reasons(
+    provider_finish_reason: str, expected_finish_reason: str
+) -> None:
+    """json_mode folds a tool call into JSON content. Only tool-call reasons become
+    'stop'; a truncated ('length') or already-final reason must survive untouched."""
+    choice = [
+        {
+            "finish_reason": provider_finish_reason,
+            "index": 0,
+            "logprobs": None,
+            "message": {
+                "content": None,
+                "role": "assistant",
+                "tool_calls": [
+                    {
+                        "id": "call_1",
+                        "type": "function",
+                        "function": {"name": "json_tool_call", "arguments": '{"a": 1}'},
+                    }
+                ],
+            },
+        }
+    ]
+
+    out = OpenAIGPTConfig()._transform_choices(choices=choice, json_mode=True)
+
+    assert out[0].message.content == '{"a": 1}'
+    assert out[0].message.tool_calls is None
+    assert out[0].finish_reason == expected_finish_reason
