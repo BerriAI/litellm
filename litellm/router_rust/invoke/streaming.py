@@ -1202,11 +1202,13 @@ def _content_filter_stream_error(
     return error
 
 
-def _unanswered_block(error: MidStreamFallbackError, fallback_response: object) -> tuple[object, ...]:
-    """The blocked stream's own ending, when no fallback opened a stream to answer it."""
+def _blocked_ending_or_raise(
+    error: MidStreamFallbackError, fallback_response: object, fallback_error: Exception
+) -> tuple[object, ...]:
+    """The blocked stream's own ending when no fallback opened a stream to answer it, else the fallback's failure."""
     if isinstance(error, _FilteredBeforeOutputError) and fallback_response is None:
         return error.blocked_chunks
-    return ()
+    _raise_fallback_failure(fallback_error)
 
 
 def _is_filtered_before_output(chunk: object) -> bool:
@@ -1300,6 +1302,11 @@ def _apply_fallback_hidden_params_to_item(
             "additional_headers": {**cast("dict[str, object]", item_headers), **fallback_headers},  # cast-ok: checked
         },
     )
+
+
+def _combine_fallback_item_usage(fallback_item: object, complete_response_object_usage: Usage | None) -> None:
+    if fallback_item and isinstance(fallback_item, ModelResponseStream) and hasattr(fallback_item, "usage"):
+        _combine_fallback_usage(fallback_item, complete_response_object_usage)
 
 
 def _combine_fallback_usage(fallback_item: ModelResponseStream, complete_response_object_usage: Usage | None) -> None:
@@ -1898,15 +1905,10 @@ def wrap_chat_stream(  # noqa: C901  # one function per Python wrapper it ports
                             # a fallback that failed over again only repoints itself once it yields
                             prepared = _adopt_fallback_response_headers(wrapper_ref, fallback_response)
                         _apply_fallback_hidden_params_to_item(fallback_item, prepared)
-                        if (
-                            fallback_item
-                            and isinstance(fallback_item, ModelResponseStream)
-                            and hasattr(fallback_item, "usage")
-                        ):
-                            _combine_fallback_usage(
-                                fallback_item,
-                                continuation.usage if continuation is not None else None,  # pyright: ignore[reportUnknownMemberType, reportUnknownArgumentType]  # a Usage
-                            )
+                        _combine_fallback_item_usage(
+                            fallback_item,
+                            continuation.usage if continuation is not None else None,  # pyright: ignore[reportUnknownMemberType, reportUnknownArgumentType]  # a Usage
+                        )
                         yield fallback_item
                     _adopt_final_response_cost(wrapper_ref, fallback_response)
                 else:
@@ -1914,10 +1916,7 @@ def wrap_chat_stream(  # noqa: C901  # one function per Python wrapper it ports
                     yield None
             except Exception as fallback_error:  # noqa: BLE001  # as the Python wrapper: logged, then the stream's error raises
                 verbose_router_logger.error("Fallback also failed: %s", fallback_error)
-                unanswered_block: Final = _unanswered_block(e, fallback_response)
-                if not unanswered_block:
-                    _raise_fallback_failure(fallback_error)
-                for blocked_chunk in unanswered_block:
+                for blocked_chunk in _blocked_ending_or_raise(e, fallback_response, fallback_error):
                     yield blocked_chunk
         finally:
             # An attempt the proxy can still drain after a client disconnect stays open.
@@ -2006,10 +2005,7 @@ def wrap_chat_stream_sync(
             except Exception as fallback_error:  # noqa: BLE001  # as the Python wrapper: logged, then the stream's error raises
                 if not skipped_for_total_timeout:
                     verbose_router_logger.error("Fallback also failed: %s", fallback_error)
-                unanswered_block: Final = _unanswered_block(e, fallback_response)
-                if not unanswered_block:
-                    _raise_fallback_failure(fallback_error)
-                yield from unanswered_block
+                yield from _blocked_ending_or_raise(e, fallback_response, fallback_error)
         finally:
             close_model_response()
             close: Final = getattr(fallback_response, "close", None)
