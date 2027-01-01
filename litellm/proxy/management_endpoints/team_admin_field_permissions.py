@@ -19,7 +19,11 @@ from pydantic import JsonValue, TypeAdapter, ValidationError
 from typing_extensions import assert_never
 
 from litellm._logging import verbose_proxy_logger
-from litellm.constants import ADMIN_ONLY_BATCH_LIMIT_METADATA_KEYS, OTEL_SERVICE_NAME_METADATA_KEYS
+from litellm.constants import (
+    ADMIN_ONLY_BATCH_LIMIT_METADATA_KEYS,
+    OTEL_SERVICE_NAME_METADATA_KEYS,
+    TEAM_MODEL_WILDCARDS_METADATA_KEY,
+)
 from litellm.integrations.lens.policy import LENS_ENABLED_METADATA_KEY
 from litellm.models.budget import LiteLLM_BudgetTable
 from litellm.models.team import LiteLLM_TeamTable
@@ -85,7 +89,9 @@ _EMPTY: Final[Mapping[str, object]] = MappingProxyType({})
 _METADATA_FOLDED_FIELDS: Final[frozenset[str]] = frozenset(
     (*LiteLLM_ManagementEndpoint_MetadataFields, *LiteLLM_ManagementEndpoint_MetadataFields_Premium)
 )
-_SYSTEM_MANAGED_METADATA_KEYS: Final[frozenset[str]] = frozenset({"team_member_budget_id"})
+_SYSTEM_MANAGED_METADATA_KEYS: Final[frozenset[str]] = frozenset(
+    {"team_member_budget_id", TEAM_MODEL_WILDCARDS_METADATA_KEY}
+)
 PROXY_CONTROLLED_TEAM_METADATA_KEYS: Final[frozenset[str]] = frozenset(
     (
         *_METADATA_FOLDED_FIELDS,

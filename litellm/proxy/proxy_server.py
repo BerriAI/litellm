@@ -547,11 +547,13 @@ from litellm.proxy.artifacts.endpoints import router as artifacts_router
 from litellm.proxy.auth.auth_checks import (
     ROLE_BASED_PERMISSIONS_ADAPTER,
     ExperimentalUIJWTToken,
+    TeamModelWildcardsByTeam,
     can_agent_call_model,
     can_key_call_resolved_model,
     get_team_object,
     log_db_metrics,
     personal_key_team_model_access_applies,
+    team_model_wildcards_by_team,
 )
 from litellm.proxy.auth.auth_object_prefetch import AUTH_OBJECTS_TARGET
 from litellm.proxy.auth.auth_utils import (
@@ -6679,6 +6681,7 @@ class ProxyConfig:
         self.config: Mapping[str, object] = MappingProxyType({})
         self.exact_cache_scope: ExactCacheScope = ExactCacheScope.KEY
         self.auto_router_db_catalog: tuple[AutoRouterCatalogEntry, ...] | None = None
+        self.team_model_wildcards_in_db: TeamModelWildcardsByTeam = MappingProxyType({})
         self._last_semantic_filter_config: object = None
         self._last_websearch_interception_config: dict[str, object] | None = None
         self._last_hashicorp_vault_config: dict[str, object] | None = None
@@ -9738,6 +9741,7 @@ class ProxyConfig:
                 WriterPinnedClient(prisma_client.db)
             ).table.find_many()
             self.auto_router_db_catalog = build_auto_router_catalog(new_models)
+            self.team_model_wildcards_in_db = team_model_wildcards_by_team(new_models)
             return new_models
         except Exception as e:
             verbose_proxy_logger.exception(

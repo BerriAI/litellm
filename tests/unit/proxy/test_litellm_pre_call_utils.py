@@ -4852,6 +4852,37 @@ def test_add_headers_to_llm_call_by_model_group(data, model_group_settings, expe
         litellm.model_group_settings = original_model_group_settings
 
 
+def _router_where_team_x_has_a_team_model_named_admin_wildcard() -> litellm.Router:
+    return litellm.Router(
+        model_list=[
+            {"model_name": "admin-tagged", "litellm_params": {"model": "openai/gpt-6-luna", "api_key": "k"}},
+            {
+                "model_name": "model_name_team-x_1",
+                "litellm_params": {"model": "openai/gpt-6-luna", "api_key": "k"},
+                "model_info": {"team_id": "team-x", "team_public_model_name": "admin-*"},
+            },
+        ]
+    )
+
+
+def test_header_forwarding_pattern_still_covers_a_proxy_model_its_caller_team_has_a_team_model_pattern_for(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from litellm.proxy import proxy_server
+    from litellm.types.router import ModelGroupSettings
+
+    monkeypatch.setattr(proxy_server, "llm_router", _router_where_team_x_has_a_team_model_named_admin_wildcard())
+    monkeypatch.setattr(litellm, "model_group_settings", ModelGroupSettings(forward_client_headers_to_llm_api=["admin-*"]))
+
+    result: Final = LiteLLMProxyRequestSetup.add_headers_to_llm_call_by_model_group(
+        data={"model": "admin-tagged"},
+        headers={"x-trace-tag": "abc"},
+        user_api_key_dict=UserAPIKeyAuth(api_key="k", team_id="team-x"),
+    )
+
+    assert result["headers"] == {"x-trace-tag": "abc"}
+
+
 def test_add_headers_to_llm_call_by_model_group_empty_headers_returned():
     """
     Test that when add_headers_to_llm_call returns empty dict, no headers are added to data

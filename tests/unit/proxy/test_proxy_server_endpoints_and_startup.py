@@ -12410,6 +12410,37 @@ class TestDeleteDeploymentSync:
         assert result is None, f"Expected None on DB failure to signal fetch error, got {result!r}"
 
     @pytest.mark.asyncio
+    async def test_each_model_reload_keeps_the_team_model_wildcards_its_rows_name(self):
+        from types import SimpleNamespace
+        from unittest.mock import AsyncMock, MagicMock
+
+        from litellm.proxy.proxy_server import ProxyConfig
+
+        proxy_config = ProxyConfig()
+        mock_prisma = MagicMock()
+        mock_prisma.db.litellm_proxymodeltable.find_many = AsyncMock(
+            return_value=[
+                SimpleNamespace(
+                    model_id="team-x-1",
+                    model_name="model_name_team-x_1",
+                    litellm_params={"model": "notaprovider/*"},
+                    model_info={"team_id": "team-x", "team_public_model_name": "admin-*"},
+                ),
+                SimpleNamespace(
+                    model_id="admin-1", model_name="admin-tagged", litellm_params={"model": "openai/x"}, model_info={}
+                ),
+            ]
+        )
+
+        await proxy_config.get_models_from_db(prisma_client=mock_prisma)
+        after_first_reload = dict(proxy_config.team_model_wildcards_in_db)
+        mock_prisma.db.litellm_proxymodeltable.find_many = AsyncMock(side_effect=Exception("DB connection lost"))
+        await proxy_config.get_models_from_db(prisma_client=mock_prisma)
+
+        assert after_first_reload == {"team-x": frozenset({"admin-*"})}
+        assert dict(proxy_config.team_model_wildcards_in_db) == after_first_reload
+
+    @pytest.mark.asyncio
     async def test_get_models_from_db_reads_from_writer_not_replica(self):
         """
         Regression for #38556: with DATABASE_URL_READ_REPLICA configured, the model

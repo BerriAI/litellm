@@ -2829,7 +2829,7 @@ class TestTeamModelUpdate:
                 True,
             ),
             patch(
-                "litellm.proxy.management_endpoints.model_management_endpoints.team_model_add"
+                "litellm.proxy.management_endpoints.model_management_endpoints.append_team_models"
             ) as mock_team_model_add,
             patch(  # test-quality-ok: the proxy wiring under test is what this patches
                 "litellm.proxy.management_endpoints.model_management_endpoints.update_team"
@@ -2892,7 +2892,7 @@ class TestTeamModelUpdate:
                 "litellm.proxy.management_endpoints.model_management_endpoints.team_model_delete"
             ) as mock_delete,  # test-quality-ok: the proxy wiring under test is what this patches
             patch(
-                "litellm.proxy.management_endpoints.model_management_endpoints.team_model_add"
+                "litellm.proxy.management_endpoints.model_management_endpoints.append_team_models"
             ) as mock_add,  # test-quality-ok: the proxy wiring under test is what this patches
         ):
             await _update_existing_team_model_assignment(
@@ -2937,7 +2937,7 @@ class TestTeamModelUpdate:
                 "litellm.proxy.management_endpoints.model_management_endpoints.team_model_delete"
             ) as mock_delete,  # test-quality-ok: the proxy wiring under test is what this patches
             patch(
-                "litellm.proxy.management_endpoints.model_management_endpoints.team_model_add"
+                "litellm.proxy.management_endpoints.model_management_endpoints.append_team_models"
             ) as mock_add,  # test-quality-ok: the proxy wiring under test is what this patches
         ):
             await _update_existing_team_model_assignment(
@@ -2945,7 +2945,7 @@ class TestTeamModelUpdate:
                 public_model_name="new-public-name",
                 db_model=db_model,
                 user_api_key_dict=user_api_key_dict,
-                prisma_client=None,
+                prisma_client=MockPrismaClient(team_exists=True),
             )
 
             mock_add.assert_called_once()
@@ -2993,7 +2993,7 @@ class TestTeamModelUpdate:
             ),
             patch("litellm.proxy.proxy_server.premium_user", True),  # test-quality-ok: team models are premium-gated through a proxy global with no injection seam
             patch(  # test-quality-ok: the team list write is the collaborator whose ordering is asserted
-                "litellm.proxy.management_endpoints.model_management_endpoints.team_model_add",
+                "litellm.proxy.management_endpoints.model_management_endpoints.append_team_models",
                 side_effect=team_add,
             ),
         ):
@@ -3055,7 +3055,7 @@ class TestTeamModelUpdate:
                 "litellm.proxy.management_endpoints.model_management_endpoints.team_model_delete"
             ) as mock_delete,  # test-quality-ok: the proxy wiring under test is what this patches
             patch(
-                "litellm.proxy.management_endpoints.model_management_endpoints.team_model_add"
+                "litellm.proxy.management_endpoints.model_management_endpoints.append_team_models"
             ) as mock_add,  # test-quality-ok: the proxy wiring under test is what this patches
         ):
             await _update_existing_team_model_assignment(
@@ -3352,7 +3352,7 @@ class TestTeamModelUpdate:
                 True,
             ),
             patch(
-                "litellm.proxy.management_endpoints.model_management_endpoints.team_model_add"
+                "litellm.proxy.management_endpoints.model_management_endpoints.append_team_models"
             ) as mock_team_model_add,
             patch(
                 "litellm.proxy.management_endpoints.model_management_endpoints.team_model_delete"
@@ -6265,7 +6265,7 @@ class TestModelInfoCostMapEchoFilter:
 
         with (
             patch("litellm.proxy.proxy_server.premium_user", True),
-            patch("litellm.proxy.management_endpoints.model_management_endpoints.team_model_add"),
+            patch("litellm.proxy.management_endpoints.model_management_endpoints.append_team_models"),
             patch("litellm.proxy.management_endpoints.model_management_endpoints.team_model_delete"),
         ):
             result: Final = await _update_team_model_in_db(

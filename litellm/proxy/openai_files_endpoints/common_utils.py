@@ -1000,17 +1000,56 @@ def _team_provider_deployments(
     )
 
 
+def _without_own_team_model_wildcards(
+    models: Sequence[str], own_team_model_wildcards: frozenset[str]
+) -> tuple[str, ...]:
+    from litellm.proxy._types import SpecialModelNames
+
+    kept: Final = tuple(model for model in models if model not in own_team_model_wildcards)
+    return kept if kept or len(kept) == len(models) else (SpecialModelNames.no_default_models.value,)
+
+
+def _team_models_beside_key_allowlist(
+    team_models: Sequence[str],
+    key_allowlist: Sequence[str],
+    own_team_model_wildcards: frozenset[str],
+    registry: "RouterRegistry",
+    proxy_model_list: Sequence[str],
+) -> Sequence[str]:
+    from litellm.proxy._types import SpecialModelNames
+    from litellm.proxy.auth.model_checks import get_team_models
+
+    if SpecialModelNames.all_proxy_models.value in team_models or (key_allowlist and not own_team_model_wildcards):
+        return ()
+    if not key_allowlist:
+        return team_models
+    return tuple(
+        get_team_models(
+            team_models=list(team_models),
+            proxy_model_list=list(proxy_model_list),
+            model_access_groups=registry.access_groups(),
+        )
+    )
+
+
 def _accessible_provider_credentials(
     llm_router: "Router",
     user_api_key_dict: "UserAPIKeyAuth",
     custom_llm_provider: str,
 ) -> Mapping[str, object] | None:
-    from litellm.proxy._types import SpecialModelNames
-    from litellm.proxy.auth.auth_checks import is_model_allowed_by_pattern
+    from litellm.proxy.auth.auth_checks import is_model_allowed_by_pattern, team_model_wildcards
     from litellm.proxy.auth.model_checks import get_complete_model_list
 
     team_id: Final = user_api_key_dict.team_id
-    team_models: Final = user_api_key_dict.team_models or []
+    listed_team_models: Final = user_api_key_dict.team_models or []
+    own_team_model_wildcards: Final = team_model_wildcards(
+        team_id,
+        user_api_key_dict.team_metadata,
+        listed_team_models,
+        llm_router,
+        user_api_key_dict.team_model_aliases,
+    )
+    team_models: Final = _without_own_team_model_wildcards(listed_team_models, own_team_model_wildcards)
     registry: Final = llm_router.registry()
     proxy_model_list: Final = registry.names(team_id=team_id)
 
@@ -1021,10 +1060,13 @@ def _accessible_provider_credentials(
     # get_complete_model_list, so normalize it to an empty allowlist, which
     # defers to the team-scoped proxy model list. A team or key with a
     # restricted allowlist (e.g. anthropic only) therefore never resolves
-    # another provider's key.
-    grants_all_models: Final = SpecialModelNames.all_proxy_models.value in team_models
-    key_allowlist: Final = list(_key_model_allowlist(llm_router, user_api_key_dict))
-    effective_team_models: Final = [] if grants_all_models or key_allowlist else team_models
+    # another provider's key. A team's own team model wildcards reach only the
+    # team's own deployments, so with those on the team list the key's
+    # allowlist is intersected with the rest of the team's list instead.
+    key_allowlist: Final = _key_model_allowlist(llm_router, user_api_key_dict)
+    effective_team_models: Final = _team_models_beside_key_allowlist(
+        team_models, key_allowlist, own_team_model_wildcards, registry, proxy_model_list
+    )
 
     granted_models: Final = get_complete_model_list(
         key_models=key_allowlist,

@@ -60,6 +60,12 @@ _TEAMS: Final[Mapping[str, LiteLLM_TeamTableCachedObj]] = {
         team_id="team-billing-a", models=["shared", "gpt-b"], max_budget=10, spend=2
     ),
     "team-billing-b": LiteLLM_TeamTableCachedObj(team_id="team-billing-b", models=["shared"], max_budget=10, spend=3),
+    "team-prefix-model": LiteLLM_TeamTableCachedObj(
+        team_id="team-prefix-model", models=["gpt-a", "admin-*"], members_with_roles=[Member(user_id="u1", role="user")]
+    ),
+    "team-star-model": LiteLLM_TeamTableCachedObj(
+        team_id="team-star-model", models=["gpt-a", "*"], members_with_roles=[Member(user_id="u1", role="user")]
+    ),
 }
 
 _ROUTER: Final = litellm.Router(
@@ -98,6 +104,7 @@ async def _common_checks(
     user: LiteLLM_UserTable | None,
     token: UserAPIKeyAuth,
     fallbacks: tuple[str, ...] = (),
+    llm_router: litellm.Router = _ROUTER,
 ) -> bool:
     request_body: Final = {"model": model} | ({"fallbacks": list(fallbacks)} if fallbacks else {})
     return await common_checks(
@@ -108,11 +115,40 @@ async def _common_checks(
         global_proxy_spend=None,
         general_settings={},
         route="/chat/completions",
-        llm_router=_ROUTER,
+        llm_router=llm_router,
         proxy_logging_obj=MagicMock(),
         valid_token=token,
         request=MagicMock(spec=Request),
     )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("team_id", "pattern", "model"),
+    [("team-prefix-model", "admin-*", "admin-foo"), ("team-star-model", "*", "unlisted-name")],
+)
+async def test_personal_key_gets_no_proxy_wildcard_model_through_a_team_models_wildcard_name(
+    monkeypatch: pytest.MonkeyPatch, teams: None, team_id: str, pattern: str, model: str
+) -> None:
+    _enable(monkeypatch)
+    router: Final = litellm.Router(
+        model_list=[
+            {
+                "model_name": pattern,
+                "litellm_params": {"model": "openai/*", "api_key": "sk-fake"},
+                "model_info": {"id": "proxy-wildcard"},
+            },
+            {
+                "model_name": f"model_name_{team_id}_1",
+                "litellm_params": {"model": "openai/*", "api_key": "sk-fake"},
+                "model_info": {"id": "team-wildcard", "team_id": team_id, "team_public_model_name": pattern},
+            },
+        ]
+    )
+    user: Final = LiteLLM_UserTable(user_id="u1", teams=[team_id])
+
+    with pytest.raises(ModelAccessDeniedProxyException):
+        await _common_checks(model, user, UserAPIKeyAuth(token="k1", user_id="u1"), llm_router=router)
 
 
 @pytest.mark.asyncio
