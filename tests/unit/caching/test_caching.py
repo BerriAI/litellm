@@ -2604,7 +2604,7 @@ async def test_scoped_ttl_rejects_old_exact_cache_entries(monkeypatch: pytest.Mo
     assert cache.get_cache(cache_key="existing-entry", cache=scoped) is None
     assert await cache.async_get_cache(cache_key="existing-entry", cache=scoped) is None
     assert cache.get_cache(cache_key="existing-entry") == result
-    assert cache.get_cache(cache_key="existing-entry", cache={"s-maxage": 0}) == result
+    assert cache.get_cache(cache_key="existing-entry", cache={"s-maxage": 0}) is None
     large_age: Final = {"s-maxage": 10**400}
     assert cache.get_cache(cache_key="existing-entry", cache=large_age) == result
     assert await cache.async_get_cache(cache_key="existing-entry", cache=large_age) == result
@@ -2612,6 +2612,29 @@ async def test_scoped_ttl_rejects_old_exact_cache_entries(monkeypatch: pytest.Mo
     relaxed: Final = {SEMANTIC_CACHE_POLICY_KEY: SemanticCachePolicy(scope="team", params=SemanticCacheParams(ttl=20))}
     assert cache.get_cache(cache_key="existing-entry", cache=relaxed) == result
     assert cache.get_cache(cache_key="existing-entry", cache={**relaxed, "s-maxage": 0}) is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("use_async", [False, True])
+@pytest.mark.parametrize("max_age_key", ["s-maxage", "s-max-age"])
+async def test_zero_request_max_age_rejects_an_entry_a_positive_max_age_accepts(
+    monkeypatch: pytest.MonkeyPatch, use_async: bool, max_age_key: str
+) -> None:
+    monkeypatch.setattr(time, "time", lambda: 110.0)
+    cache: Final = Cache(type=LiteLLMCacheType.LOCAL)
+    result: Final = {"id": "stored-response"}
+    cache.cache.set_cache("existing-entry", {"timestamp": 100.0, "response": result})
+
+    async def lookup(max_age: float) -> object:
+        controls: Final = {max_age_key: max_age}
+        if use_async:
+            return await cache.async_get_cache(cache_key="existing-entry", cache=controls)
+        return cache.get_cache(cache_key="existing-entry", cache=controls)
+
+    assert await lookup(0) is None
+    assert await lookup(0.0) is None
+    assert await lookup(9) is None
+    assert await lookup(60) == result
 
 
 @pytest.mark.asyncio
