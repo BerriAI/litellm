@@ -7,6 +7,7 @@ from typing_extensions import NotRequired, ReadOnly, TypedDict
 
 import litellm
 from litellm.constants import DEFAULT_MAX_RECURSE_DEPTH
+from litellm.litellm_core_utils.core_helpers import as_str_mapping
 from litellm.litellm_core_utils.get_llm_provider_logic import inferred_provider
 from litellm.litellm_core_utils.model_retirement import is_past_deprecation_date
 
@@ -143,6 +144,13 @@ def ensure_extra_body_is_safe(extra_body: dict[str, object] | None) -> dict[str,
 
 
 _ensure_extra_body_is_safe = ensure_extra_body_is_safe
+
+
+def extra_body_asking_for_stream_usage(extra_body: object) -> object:
+    body: Final = as_str_mapping(extra_body)
+    if body is None or "stream_options" not in body:
+        return extra_body
+    return {**body, "stream_options": {**(as_str_mapping(body["stream_options"]) or {}), "include_usage": True}}
 
 
 def pick_cheapest_chat_models_from_llm_provider(custom_llm_provider: str, n: int = 1):

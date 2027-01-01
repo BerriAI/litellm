@@ -23,6 +23,7 @@ from litellm.litellm_core_utils.core_helpers import as_object_list, as_str_mappi
 from litellm.litellm_core_utils.dot_notation_indexing import delete_nested_value
 from litellm.litellm_core_utils.fallback_utils import MESSAGES_FIELDS_LEFT_OUT_OF_RESPONSES_KWARG, uses_fallbacks
 from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLoggingObject
+from litellm.litellm_core_utils.llm_request_utils import extra_body_asking_for_stream_usage
 from litellm.litellm_core_utils.model_param_helper import peek_reasoning_summary_aliases
 from litellm.litellm_core_utils.prompt_templates.reasoning_utils import (
     is_encrypted_reasoning_block,
@@ -1100,6 +1101,8 @@ class LiteLLMMessagesToCompletionTransformationHandler:
                 setattr(value, "stream_options", completion_kwargs.get("stream_options"))
             if key not in excluded_keys and key not in completion_kwargs and value is not None:
                 completion_kwargs[key] = value
+        if stream and "extra_body" in completion_kwargs:
+            completion_kwargs["extra_body"] = extra_body_asking_for_stream_usage(completion_kwargs["extra_body"])
 
         stamp: Final = current_messages_key_hash_stamp()
         is_bedrock_converse: Final = target_provider == "bedrock" and model.removeprefix("bedrock/").startswith(

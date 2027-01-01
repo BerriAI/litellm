@@ -73,6 +73,7 @@ from litellm.litellm_core_utils.hidden_params import (
     set_hidden_params,
 )
 from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLoggingObj
+from litellm.litellm_core_utils.llm_request_utils import extra_body_asking_for_stream_usage
 from litellm.litellm_core_utils.model_param_helper import embeds_thought_signature_in_tool_call_id
 from litellm.litellm_core_utils.prompt_templates.common_utils import (
     GEMINI_ONLY_MEDIA_KEYS,
@@ -2264,6 +2265,10 @@ class LiteLLMCompletionResponsesConfig:
                 "include_usage": True,
             }
             litellm_completion_request["stream_options"] = stream_options
+            if "extra_body" in request_kwargs:
+                litellm_completion_request["extra_body"] = extra_body_asking_for_stream_usage(
+                    request_kwargs["extra_body"]
+                )
             litellm_logging_obj: Final[LiteLLMLoggingObj | None] = kwargs.get("litellm_logging_obj")
             if litellm_logging_obj:
                 litellm_logging_obj.stream_options = stream_options
