@@ -55,18 +55,12 @@ export default function AccessGroupBudgetsPanel() {
     [canWrite],
   );
 
-  const handleSubmit = (params: SetModelAccessGroupBudgetParams) => {
+  const handleSubmit = async (params: SetModelAccessGroupBudgetParams) => {
     if (!editing) return;
     const accessGroup = editing.access_group;
-    setBudget.mutate(
-      { accessGroup, params },
-      {
-        onSuccess: () => {
-          toast.success(t("modelsAndEndpoints.accessGroupBudgetsPanel.toasts.saved", { accessGroup }));
-          setEditing(null);
-        },
-      },
-    );
+    await setBudget.mutateAsync({ accessGroup, params });
+    toast.success(t("modelsAndEndpoints.accessGroupBudgetsPanel.toasts.saved", { accessGroup }));
+    setEditing(null);
   };
 
   const handleConfirmClear = () => {

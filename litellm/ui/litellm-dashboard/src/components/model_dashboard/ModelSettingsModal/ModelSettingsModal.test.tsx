@@ -1,7 +1,7 @@
 import { useProxyConfig } from "@/app/(dashboard)/hooks/proxyConfig/useProxyConfig";
 import { useStoreModelInDB } from "@/app/(dashboard)/hooks/storeModelInDB/useStoreModelInDB";
+import { ApiError } from "@/lib/http/client";
 import { toast } from "@/lib/toast";
-import { parseErrorMessage } from "@/components/shared/errorUtils";
 import { screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { beforeEach, describe, expect, it, vi } from "vitest";
@@ -10,14 +10,10 @@ import ModelSettingsModal from "./ModelSettingsModal";
 
 vi.mock("@/app/(dashboard)/hooks/storeModelInDB/useStoreModelInDB");
 vi.mock("@/app/(dashboard)/hooks/proxyConfig/useProxyConfig");
-vi.mock("@/components/shared/errorUtils", () => ({
-  parseErrorMessage: vi.fn(),
-}));
 
 const mockUseStoreModelInDB = vi.mocked(useStoreModelInDB);
 const mockUseProxyConfig = vi.mocked(useProxyConfig);
 const mockToast = vi.mocked(toast);
-const mockParseErrorMessage = vi.mocked(parseErrorMessage);
 
 describe("ModelSettingsModal", () => {
   const mockOnCancel = vi.fn();
@@ -36,210 +32,140 @@ describe("ModelSettingsModal", () => {
     mockUseStoreModelInDB.mockReturnValue({
       mutateAsync: mockMutateAsync,
       isPending: false,
-    } as any);
+    } as never);
     mockUseProxyConfig.mockReturnValue({
       data: [],
       isLoading: false,
       refetch: mockRefetch,
-    } as any);
-    mockParseErrorMessage.mockImplementation((error: any) => error?.message || String(error));
+    } as never);
   });
 
-  it("should render the modal", () => {
+  it("renders the modal with initial values and actions", () => {
     renderWithProviders(<ModelSettingsModal {...defaultProps} />);
     expect(screen.getByRole("dialog")).toBeInTheDocument();
     expect(screen.getByText("Model Settings")).toBeInTheDocument();
-  });
-
-  it("should render form field with initial values", () => {
-    renderWithProviders(<ModelSettingsModal {...defaultProps} />);
     expect(screen.getByText("Store Model in DB")).toBeInTheDocument();
-  });
-
-  it("should render cancel and save buttons", () => {
-    renderWithProviders(<ModelSettingsModal {...defaultProps} />);
     expect(screen.getByRole("button", { name: "Cancel" })).toBeInTheDocument();
     expect(screen.getByRole("button", { name: "Save Settings" })).toBeInTheDocument();
   });
 
-  it("should call onCancel when cancel button is clicked", async () => {
+  it("calls onCancel when cancel button or close button is clicked", async () => {
     const user = userEvent.setup();
     renderWithProviders(<ModelSettingsModal {...defaultProps} />);
 
-    const cancelButton = screen.getByRole("button", { name: "Cancel" });
-    await user.click(cancelButton);
-
+    await user.click(screen.getByRole("button", { name: "Cancel" }));
     expect(mockOnCancel).toHaveBeenCalledTimes(1);
+
+    await user.click(screen.getByRole("button", { name: /close/i }));
+    expect(mockOnCancel).toHaveBeenCalledTimes(2);
   });
 
-  it("should call onCancel when modal close button is clicked", async () => {
+  it("submits store_model_in_db enabled and disabled", async () => {
     const user = userEvent.setup();
-    renderWithProviders(<ModelSettingsModal {...defaultProps} />);
+    mockMutateAsync.mockResolvedValue({ message: "Success" });
 
-    const closeButton = screen.getByRole("button", { name: /close/i });
-    await user.click(closeButton);
-
-    expect(mockOnCancel).toHaveBeenCalledTimes(1);
-  });
-
-  it("should toggle store model switch", async () => {
-    const user = userEvent.setup();
     renderWithProviders(<ModelSettingsModal {...defaultProps} />);
 
     const switchElement = screen.getByRole("switch");
     expect(switchElement).not.toBeChecked();
-
     await user.click(switchElement);
+    expect(switchElement).toBeChecked();
+
+    await user.click(screen.getByRole("button", { name: "Save Settings" }));
 
     await waitFor(() => {
-      expect(switchElement).toBeChecked();
+      expect(mockMutateAsync).toHaveBeenCalledWith({ store_model_in_db: true });
     });
+    expect(mockToast.success).toHaveBeenCalledWith("Model storage settings updated successfully");
+    expect(mockOnSuccess).toHaveBeenCalledTimes(1);
   });
 
-  it("should submit form with store_model_in_db enabled", async () => {
+  it("renders inline FormErrorAlert and keeps the modal open when submission fails", async () => {
     const user = userEvent.setup();
-    mockMutateAsync.mockImplementation(async (params, options) => {
-      await Promise.resolve();
-      options?.onSuccess?.();
-      return { message: "Success" };
-    });
+    mockMutateAsync.mockRejectedValueOnce(
+      new ApiError("DB not connected", 400, { detail: { error: "DB not connected" } }),
+    );
 
     renderWithProviders(<ModelSettingsModal {...defaultProps} />);
 
-    const switchElement = screen.getByRole("switch");
-    await user.click(switchElement);
+    await user.click(screen.getByRole("switch"));
+    await user.click(screen.getByRole("button", { name: "Save Settings" }));
+
+    expect(await screen.findByText("DB not connected")).toBeInTheDocument();
+    expect(mockOnSuccess).not.toHaveBeenCalled();
+    expect(mockOnCancel).not.toHaveBeenCalled();
+    expect(screen.getByRole("switch")).toBeChecked();
+  });
+
+  it("maps 422 field_value errors onto the switch field", async () => {
+    const user = userEvent.setup();
+    mockMutateAsync.mockRejectedValueOnce(
+      new ApiError("Validation error", 422, {
+        detail: [{ loc: ["body", "field_value"], msg: "Input should be a valid boolean" }],
+      }),
+    );
+
+    renderWithProviders(<ModelSettingsModal {...defaultProps} />);
+
+    await user.click(screen.getByRole("button", { name: "Save Settings" }));
+
+    expect(await screen.findByText("Input should be a valid boolean")).toBeInTheDocument();
+    expect(screen.getByRole("switch")).toHaveAttribute("aria-invalid", "true");
+  });
+
+  it("locks submit, hides close button, and disables cancel while request is in flight", async () => {
+    const user = userEvent.setup();
+    let resolveMutation!: (value: { message: string }) => void;
+    mockMutateAsync.mockImplementation(
+      () =>
+        new Promise<{ message: string }>((resolve) => {
+          resolveMutation = resolve;
+        }),
+    );
+
+    renderWithProviders(<ModelSettingsModal {...defaultProps} />);
 
     const saveButton = screen.getByRole("button", { name: "Save Settings" });
     await user.click(saveButton);
 
     await waitFor(() => {
-      expect(mockMutateAsync).toHaveBeenCalledWith({ store_model_in_db: true }, expect.any(Object));
+      expect(screen.getByRole("button", { name: /Saving/i })).toBeDisabled();
     });
-  });
+    expect(screen.getByRole("button", { name: /Saving/i })).toHaveAttribute("aria-busy", "true");
+    expect(screen.getByRole("button", { name: "Cancel" })).toBeDisabled();
+    expect(screen.queryByRole("button", { name: /close/i })).not.toBeInTheDocument();
 
-  it("should submit form with store_model_in_db disabled", async () => {
-    const user = userEvent.setup();
-    mockMutateAsync.mockImplementation(async (params, options) => {
-      await Promise.resolve();
-      options?.onSuccess?.();
-      return { message: "Success" };
-    });
+    // Second click while in-flight must not fire another request
+    await user.click(screen.getByRole("button", { name: /Saving/i }));
+    expect(mockMutateAsync).toHaveBeenCalledTimes(1);
 
-    renderWithProviders(<ModelSettingsModal {...defaultProps} />);
-
-    const saveButton = screen.getByRole("button", { name: "Save Settings" });
-    await user.click(saveButton);
-
+    resolveMutation({ message: "Success" });
     await waitFor(() => {
-      expect(mockMutateAsync).toHaveBeenCalledWith({ store_model_in_db: false }, expect.any(Object));
-    });
-  });
-
-  it("should show success notification and call onSuccess on successful submission", async () => {
-    const user = userEvent.setup();
-    mockMutateAsync.mockImplementation(async (params, options) => {
-      await Promise.resolve();
-      options?.onSuccess?.();
-      return { message: "Success" };
-    });
-
-    renderWithProviders(<ModelSettingsModal {...defaultProps} />);
-
-    const saveButton = screen.getByRole("button", { name: "Save Settings" });
-    await user.click(saveButton);
-
-    await waitFor(() => {
-      expect(mockToast.success).toHaveBeenCalledWith("Model storage settings updated successfully");
-      expect(mockRefetch).toHaveBeenCalled();
       expect(mockOnSuccess).toHaveBeenCalledTimes(1);
     });
   });
 
-  it("should show error notification when submission fails", async () => {
-    const user = userEvent.setup();
-    const error = new Error("Network error");
-    mockMutateAsync.mockRejectedValue(error);
-    mockParseErrorMessage.mockReturnValue("Network error");
-
-    renderWithProviders(<ModelSettingsModal {...defaultProps} />);
-
-    const saveButton = screen.getByRole("button", { name: "Save Settings" });
-    await user.click(saveButton);
-
-    await waitFor(() => {
-      expect(mockToast.fromError).toHaveBeenCalledWith("Failed to save model storage settings: Network error");
-    });
-  });
-
-  it("should show error notification from onError callback", async () => {
-    const user = userEvent.setup();
-    const error = new Error("Backend error");
-    mockMutateAsync.mockImplementation((params, options) => {
-      options?.onError?.(error);
-      return Promise.reject(error);
-    });
-    mockParseErrorMessage.mockReturnValue("Backend error");
-
-    renderWithProviders(<ModelSettingsModal {...defaultProps} />);
-
-    const saveButton = screen.getByRole("button", { name: "Save Settings" });
-    await user.click(saveButton);
-
-    await waitFor(() => {
-      expect(mockToast.fromError).toHaveBeenCalledWith("Failed to save model storage settings: Backend error");
-    });
-  });
-
-  it("should disable cancel button when pending", () => {
-    mockUseStoreModelInDB.mockReturnValue({
-      mutateAsync: mockMutateAsync,
-      isPending: true,
-    } as any);
-
-    renderWithProviders(<ModelSettingsModal {...defaultProps} />);
-
-    const cancelButton = screen.getByRole("button", { name: "Cancel" });
-    expect(cancelButton).toBeDisabled();
-  });
-
-  it("should disable cancel button when loading config", () => {
+  it("disables save button and shows skeleton while loading config", () => {
     mockUseProxyConfig.mockReturnValue({
       data: undefined,
       isLoading: true,
       refetch: mockRefetch,
-    } as any);
+    } as never);
 
     renderWithProviders(<ModelSettingsModal {...defaultProps} />);
 
-    const cancelButton = screen.getByRole("button", { name: "Cancel" });
-    expect(cancelButton).toBeDisabled();
+    expect(screen.queryByRole("switch")).not.toBeInTheDocument();
+    expect(screen.getByRole("status", { name: "Loading model settings" })).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Save Settings" })).toBeDisabled();
+    expect(screen.getByRole("button", { name: "Cancel" })).toBeEnabled();
   });
 
-  it("should show loading state on save button when pending", () => {
-    mockUseStoreModelInDB.mockReturnValue({
-      mutateAsync: mockMutateAsync,
-      isPending: true,
-    } as any);
-
-    renderWithProviders(<ModelSettingsModal {...defaultProps} />);
-
-    const saveButton = screen.getByRole("button", { name: /Saving/i });
-    expect(saveButton).toBeInTheDocument();
-    expect(saveButton).toHaveAttribute("aria-busy", "true");
-    expect(saveButton).toBeDisabled();
-  });
-
-  it("should not render modal when isVisible is false", () => {
+  it("does not render modal when isVisible is false", () => {
     renderWithProviders(<ModelSettingsModal {...defaultProps} isVisible={false} />);
     expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
   });
 
-  it("should call refetch when modal opens", () => {
-    renderWithProviders(<ModelSettingsModal {...defaultProps} />);
-    expect(mockRefetch).toHaveBeenCalledTimes(1);
-  });
-
-  it("should render form with initial values from config data", () => {
+  it("calls refetch when modal opens and hydrates initial value from config data", () => {
     mockUseProxyConfig.mockReturnValue({
       data: [
         {
@@ -253,39 +179,20 @@ describe("ModelSettingsModal", () => {
       ],
       isLoading: false,
       refetch: mockRefetch,
-    } as any);
+    } as never);
 
     renderWithProviders(<ModelSettingsModal {...defaultProps} />);
 
-    const switchElement = screen.getByRole("switch");
-    expect(switchElement).toBeChecked();
+    expect(mockRefetch).toHaveBeenCalledTimes(1);
+    expect(screen.getByRole("switch")).toBeChecked();
   });
 
-  it("should show skeleton loader when config is loading", () => {
-    mockUseProxyConfig.mockReturnValue({
-      data: undefined,
-      isLoading: true,
-      refetch: mockRefetch,
-    } as any);
-
-    renderWithProviders(<ModelSettingsModal {...defaultProps} />);
-
-    expect(screen.queryByRole("switch")).not.toBeInTheDocument();
-    expect(screen.getByRole("status", { name: "Loading model settings" })).toBeInTheDocument();
-  });
-
-  it("should not call onSuccess when it is not provided", async () => {
+  it("works when onSuccess is not provided", async () => {
     const user = userEvent.setup();
-    mockMutateAsync.mockImplementation(async (params, options) => {
-      await Promise.resolve();
-      options?.onSuccess?.();
-      return { message: "Success" };
-    });
+    mockMutateAsync.mockResolvedValue({ message: "Success" });
 
     renderWithProviders(<ModelSettingsModal isVisible={true} onCancel={mockOnCancel} />);
-
-    const saveButton = screen.getByRole("button", { name: "Save Settings" });
-    await user.click(saveButton);
+    await user.click(screen.getByRole("button", { name: "Save Settings" }));
 
     await waitFor(() => {
       expect(mockToast.success).toHaveBeenCalled();

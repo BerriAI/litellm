@@ -5,9 +5,13 @@ import { modelKeys } from "./useModels";
 
 type SchemaPatchModelRequest = components["schemas"]["PatchModelRequest"];
 
-export type PatchModelRequest = Omit<SchemaPatchModelRequest, "litellm_params" | "litellm_params_to_remove"> & {
+export type PatchModelRequest = Omit<
+  SchemaPatchModelRequest,
+  "litellm_params" | "litellm_params_to_remove" | "model_info"
+> & {
   litellm_params?: Partial<NonNullable<SchemaPatchModelRequest["litellm_params"]>> | null;
   litellm_params_to_remove?: SchemaPatchModelRequest["litellm_params_to_remove"];
+  model_info?: Partial<NonNullable<SchemaPatchModelRequest["model_info"]>> | null;
 };
 
 export type PatchModelResponse =

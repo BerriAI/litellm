@@ -17,8 +17,13 @@ const DURATION_LABELS: Record<string, ParseKeys> = {
 
 interface BudgetDurationDropdownProps {
   id?: string;
+  ref?: React.Ref<HTMLButtonElement>;
   value?: string | null;
   onChange?: (value: string | null) => void;
+  onBlur?: React.FocusEventHandler<HTMLButtonElement>;
+  "aria-invalid"?: boolean | "true" | "false";
+  "aria-describedby"?: string;
+  "aria-required"?: boolean | "true" | "false";
   className?: string;
   style?: React.CSSProperties;
   placeholder?: string;
@@ -27,8 +32,13 @@ interface BudgetDurationDropdownProps {
 
 const BudgetDurationDropdown: React.FC<BudgetDurationDropdownProps> = ({
   id,
+  ref,
   value,
   onChange,
+  onBlur,
+  "aria-invalid": ariaInvalid,
+  "aria-describedby": ariaDescribedBy,
+  "aria-required": ariaRequired,
   className = "",
   style = {},
   placeholder = i18n.t("budgetDurationDropdown.neverResets"),
@@ -40,7 +50,16 @@ const BudgetDurationDropdown: React.FC<BudgetDurationDropdownProps> = ({
   );
   return (
     <Select items={durationItems} value={value || null} onValueChange={onChange}>
-      <SelectTrigger id={id} className={`w-full ${className}`} style={style}>
+      <SelectTrigger
+        id={id}
+        ref={ref}
+        onBlur={onBlur}
+        aria-invalid={ariaInvalid}
+        aria-describedby={ariaDescribedBy}
+        aria-required={ariaRequired}
+        className={`w-full ${className}`}
+        style={style}
+      >
         <SelectValue placeholder={placeholder} />
       </SelectTrigger>
       <SelectContent>

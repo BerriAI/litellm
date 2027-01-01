@@ -211,4 +211,20 @@ describe("AccessGroupBudgetsPanel", () => {
       }),
     );
   });
+
+  it("keeps the modal open and shows the server error inline when saving a budget fails", async () => {
+    PUT.mockRejectedValueOnce(new Error("Budget write rejected"));
+    renderPanel();
+
+    await openActions("shared");
+    await userEvent.click(await screen.findByText("Set budget"));
+
+    const maxBudget = await screen.findByLabelText(/Max Budget/);
+    fireEvent.change(maxBudget, { target: { value: "12.5" } });
+    await userEvent.click(screen.getByRole("button", { name: "Save Budget" }));
+
+    expect(await screen.findByText("Budget write rejected")).toBeInTheDocument();
+    expect(screen.getByRole("dialog")).toBeInTheDocument();
+    expect(maxBudget).toHaveValue(12.5);
+  });
 });

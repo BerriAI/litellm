@@ -41,12 +41,11 @@ import { isProxyAdminTierRole, teamsUserCanAssign } from "@/utils/roles";
 import { useTeams } from "@/app/(dashboard)/hooks/teams/useTeams";
 import DeleteResourceModal from "./common_components/DeleteResourceModal";
 import EditAutoRouterModal from "./edit_auto_router/edit_auto_router_modal";
-import ReuseCredentialsModal from "./model_add/reuse_credentials";
+import ReuseCredentialsModal, { type ReuseCredentialsSubmitValues } from "./model_add/ReuseCredentials";
 import { ExistingCredentialDialog } from "./model_info/ExistingCredentialDialog";
 import { toast } from "@/lib/toast";
 import {
   CredentialItem,
-  credentialCreateCall,
   credentialGetCall,
   credentialListCall,
   modelDeleteCall,
@@ -56,7 +55,7 @@ import {
 } from "./networking";
 import { ProviderLogo } from "@/components/molecules/models/ProviderLogo";
 import { ModelPricingCard, ModelRuntimePricingSection } from "@/components/molecules/models/ModelRuntimePricing";
-import UpdateModelCredentialsModal from "./update_model_credentials_modal";
+import UpdateModelCredentialsModal from "./UpdateModelCredentialsModal";
 import ModelInfoEditForm from "./ModelInfoEditForm";
 import type { ModelEditSubmitValues, TouchedPricingField } from "./model-edit/schema";
 import { Tag } from "./tag_management/types";
@@ -64,6 +63,7 @@ import { getDisplayModelName } from "./view_model/model_name_display";
 import { Dialog, DialogContent, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog";
 import KubernetesPodsCard from "./model_info/KubernetesPodsCard";
 import { modelKeys } from "@/app/(dashboard)/hooks/models/useModels";
+import { useCreateCredential } from "@/app/(dashboard)/hooks/credentials/useCreateCredential";
 import { useGuardrailList } from "@/app/(dashboard)/hooks/guardrails/useGuardrailList";
 
 interface ModelInfoViewProps {
@@ -244,17 +244,17 @@ export default function ModelInfoView({
     fetchCredentials();
   }, [accessToken, modelId]);
 
-  const handleReuseCredential = async (values: any) => {
+  const createCredential = useCreateCredential();
+
+  const handleReuseCredential = async (values: ReuseCredentialsSubmitValues) => {
     if (!accessToken) return;
-    let credentialItem = {
+    await createCredential.mutateAsync({
       credential_name: values.credential_name,
       model_id: modelId,
       credential_info: {
         custom_llm_provider: localModelData.litellm_params?.custom_llm_provider,
       },
-    };
-    toast.info(t("modelInfoView.toasts.storingCredential"));
-    await credentialCreateCall(accessToken, credentialItem);
+    });
     toast.success(t("modelInfoView.toasts.credentialStored"));
   };
 
