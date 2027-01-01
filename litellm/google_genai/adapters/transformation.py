@@ -173,14 +173,14 @@ def _first_present(config: Mapping[str, object], keys: Sequence[str]) -> object 
 
 def config_system_instruction(value: object) -> object:
     if isinstance(value, str):
-        return {"parts": [{"text": value}]}
+        return {"role": "user", "parts": [{"text": value}]}
     fields: Final = as_str_mapping(value)
     if fields is not None:
-        return value if _CONTENT_KEYS & fields.keys() else {"parts": [fields]}
+        return value if _CONTENT_KEYS & fields.keys() else {"role": "user", "parts": [fields]}
     parts: Final = _validated(_GENAI_CONTENT_PARTS, value)
     if parts is None:
         return value
-    return {"parts": [{"text": part} if isinstance(part, str) else part for part in parts]}
+    return {"role": "user", "parts": [{"text": part} if isinstance(part, str) else part for part in parts]}
 
 
 def _system_instruction_texts(value: object) -> tuple[str, ...]:
@@ -237,6 +237,9 @@ GOOGLE_GENAI_CONFIG_FIELDS: Final = ("config", "generationConfig", "generation_c
 GOOGLE_GENAI_CONFIG_REQUEST_FIELDS: Final = frozenset(
     {"systemInstruction", "tools", *GENERATE_CONTENT_REQUEST_TOP_LEVEL_FIELDS}
 )
+_SENT_TOP_LEVEL_SPELLINGS: Final = MappingProxyType(
+    {**{field: field for field in GOOGLE_GENAI_CONFIG_REQUEST_FIELDS}, "system_instruction": "systemInstruction"}
+)
 
 
 def google_genai_config_field(data: object) -> str | None:
@@ -256,8 +259,11 @@ def _config_fields_of(config: object) -> Mapping[str, object]:
 def config_without_top_level_twins(
     config: Mapping[str, object], top_level: Mapping[str, object]
 ) -> Mapping[str, object]:
-    set_at_top_level: Final = frozenset(camel_case(key) for key, value in top_level.items() if value is not None)
-    shadowed: Final = GOOGLE_GENAI_CONFIG_REQUEST_FIELDS & set_at_top_level
+    shadowed: Final = frozenset(
+        _SENT_TOP_LEVEL_SPELLINGS[key]
+        for key, value in top_level.items()
+        if key in _SENT_TOP_LEVEL_SPELLINGS and value is not None
+    )
     return MappingProxyType({key: value for key, value in config.items() if camel_case(key) not in shadowed})
 
 
@@ -791,7 +797,7 @@ class GoogleGenAIAdapter:
             completion_request["tools"] = openai_tools
 
         # Handle tool_config (tool choice)
-        if tool_config:
+        if tool_config and openai_tools:
             completion_request["tool_choice"] = self._transform_google_genai_tool_config_to_openai(
                 tool_config, frozenset(tool["function"]["name"] for tool in openai_tools)
             )

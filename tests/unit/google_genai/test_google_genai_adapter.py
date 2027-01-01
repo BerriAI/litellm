@@ -381,7 +381,10 @@ def test_tool_config_transformation():
 
     for tool_config, expected_choice in test_cases:
         completion_request = adapter.translate_generate_content_to_completion(
-            model=model, contents=contents, tool_config=tool_config
+            model=model,
+            contents=contents,
+            tools=[{"functionDeclarations": [{"name": "get_weather"}]}],
+            tool_config=tool_config,
         )
 
         assert "tool_choice" in completion_request
@@ -1585,6 +1588,7 @@ def test_tool_config_reads_function_calling_config_in_either_case(
     completion_request: Final = GoogleGenAIAdapter().translate_generate_content_to_completion(
         model="gpt-4.1",
         contents={"role": "user", "parts": [{"text": "Weather in Paris?"}]},
+        tools=[{"functionDeclarations": [{"name": "get_weather"}]}],
         tool_config={config_key: calling_config},
     )
 
@@ -1662,6 +1666,30 @@ def test_a_lone_declared_allowed_function_name_is_forced_and_every_declared_tool
 
     assert [tool["function"]["name"] for tool in completion_request["tools"]] == ["get_weather", "get_time", "get_news"]
     assert completion_request["tool_choice"] == tool_choice
+
+
+@pytest.mark.parametrize(
+    "request_fields",
+    [
+        {
+            "tools": [],
+            "config": {
+                "tools": [{"functionDeclarations": [{"name": "get_time"}]}],
+                "tool_config": {"function_calling_config": {"mode": "ANY"}},
+            },
+        },
+        {"tools": [], "toolConfig": {"functionCallingConfig": {"mode": "ANY"}}},
+        {"toolConfig": {"functionCallingConfig": {"mode": "ANY", "allowedFunctionNames": ["get_time"]}}},
+    ],
+    ids=["config_tools_beside_empty_top_level_tools", "empty_top_level_tools", "no_tools"],
+)
+def test_a_tool_mode_sent_without_any_tools_asks_for_no_tool_choice(request_fields: Mapping[str, object]) -> None:
+    completion_request: Final = GoogleGenAIAdapter().translate_generate_content_to_completion(
+        model="claude-opus-5-6", contents={"role": "user", "parts": [{"text": "What time is it?"}]}, **request_fields
+    )
+
+    assert "tools" not in completion_request
+    assert "tool_choice" not in completion_request
 
 
 def test_tools_transformation_reads_the_camel_case_spelling_when_a_caller_sends_both():

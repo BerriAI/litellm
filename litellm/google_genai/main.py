@@ -76,6 +76,7 @@ _CUSTOM_NATIVE_REQUEST_FIELDS: Final = (
 _CONFIG_REQUEST_FIELDS: Final = ("systemInstruction", "tools")
 _SYSTEM_INSTRUCTION_FIELDS: Final = ("systemInstruction", "system_instruction")
 _SDK_CLIENT_CONFIG_FIELDS: Final = frozenset({"httpOptions", "automaticFunctionCalling"})
+_HTTP_OPTIONS_FIELDS: Final = ("httpOptions", "http_options")
 _GUARDRAIL_CHECKED_FIELDS: Final = frozenset({"contents", "config", "systemInstruction", "system_instruction", "tools"})
 _BUILT_IN_PROVIDERS: Final = frozenset(provider.value for provider in LlmProviders)
 _CALLER_DATA_FIELDS: Final = frozenset({"args", "response"})
@@ -283,6 +284,7 @@ class GenerateContentHelper:
         #########################################################################################
         top_level_fields: Final = generate_content_provider_config.get_generate_content_request_top_level_fields()
         config_fields: Final = _STR_KEYED_MAPPING.validate_python(request_config or {})
+        _require_droppable_http_options(config_fields, litellm_params, model, custom_llm_provider)
         request_field_names: Final = frozenset((*_CONFIG_REQUEST_FIELDS, *top_level_fields))
         loose_request_fields: Final = {field: kwargs[field] for field in top_level_fields if field in kwargs}
         sent_top_level_fields: Final = {
@@ -339,6 +341,23 @@ class GenerateContentHelper:
             litellm_logging_obj=litellm_logging_obj,
             litellm_call_id=litellm_call_id,
         )
+
+
+def _require_droppable_http_options(
+    config_fields: Mapping[str, object], litellm_params: GenericLiteLLMParams, model: str, custom_llm_provider: str
+) -> None:
+    if not any(config_fields.get(field) for field in _HTTP_OPTIONS_FIELDS):
+        return
+    if litellm_params.drop_params or litellm.drop_params:
+        return
+    raise litellm.UnsupportedParamsError(
+        message=(
+            "http_options configures the google-genai client's own HTTP call, which LiteLLM does not make. Pass "
+            "timeout, extra_headers, or extra_body to LiteLLM instead, or set drop_params=True to drop it."
+        ),
+        llm_provider=custom_llm_provider,
+        model=model,
+    )
 
 
 def _merge_native_request_fields(
@@ -537,11 +556,14 @@ class _CustomNativeCall:
     def count_prompt_tokens(self) -> int:
         model: Final = self.setup_result.model
         contents: Final = _request_json(self.contents)
+        config: Final = self.config or {}
+        config_instruction: Final = {key: value for key, value in config.items() if key in _SYSTEM_INSTRUCTION_FIELDS}
         request: Final = generate_content_body_to_completion(
-            {**self.optional_params, "contents": _user_turn_if_text(contents)}, model
+            {**self.optional_params, "config": config_instruction, "contents": _user_turn_if_text(contents)}, model
         )
+        sent_tools: Final = self.tools if self.tools is not None else config.get("tools")
         tools_tokens: Final = (
-            0 if self.tools is None else token_counter(model=model, text=_prompt_text(_request_json(self.tools)))
+            0 if sent_tools is None else token_counter(model=model, text=_prompt_text(_request_json(sent_tools)))
         )
         if request is None or not request["messages"]:
             return token_counter(model=model, text=_prompt_text(contents)) + tools_tokens

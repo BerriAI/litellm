@@ -2616,6 +2616,34 @@ class TestToolPermissionGuardrailContainerUploads:
         assert await self._deployment_call(guardrail, request) == request
 
 
+_GENERATE_CONTENT_UPSTREAMS: Final = (
+    pytest.param(
+        "gemini/gemini-3.8-flash",
+        "https://generativelanguage.googleapis.com/",
+        {
+            "candidates": [{"content": {"role": "model", "parts": [{"text": "hi"}]}, "finishReason": "STOP"}],
+            "usageMetadata": {"promptTokenCount": 2, "candidatesTokenCount": 1, "totalTokenCount": 3},
+        },
+        {},
+        id="native_gemini",
+    ),
+    pytest.param(
+        "hosted_vllm/grok",
+        "http://upstream.test/v1/chat/completions",
+        {
+            "id": "c",
+            "object": "chat.completion",
+            "created": 1,
+            "model": "grok",
+            "choices": [{"index": 0, "message": {"role": "assistant", "content": "hi"}, "finish_reason": "stop"}],
+            "usage": {"prompt_tokens": 2, "completion_tokens": 1, "total_tokens": 3},
+        },
+        {"api_base": "http://upstream.test/v1"},
+        id="chat_adapter",
+    ),
+)
+
+
 class TestToolPermissionGuardrailAnthropicMessages:
     """LIT-5250: /v1/messages responses arrive as Anthropic content blocks, not a
     ModelResponse. Before the fix the hooks early-returned on that shape, so every
@@ -3966,34 +3994,7 @@ class TestToolPermissionGuardrailAnthropicMessages:
         assert {key: result[key] for key in request_fields} == request_fields
 
     @pytest.mark.asyncio
-    @pytest.mark.parametrize(
-        ("model", "upstream_url", "reply", "route_params"),
-        [
-            (
-                "gemini/gemini-3.8-flash",
-                "https://generativelanguage.googleapis.com/",
-                {
-                    "candidates": [{"content": {"role": "model", "parts": [{"text": "hi"}]}, "finishReason": "STOP"}],
-                    "usageMetadata": {"promptTokenCount": 2, "candidatesTokenCount": 1, "totalTokenCount": 3},
-                },
-                {},
-            ),
-            (
-                "hosted_vllm/grok",
-                "http://upstream.test/v1/chat/completions",
-                {
-                    "id": "c",
-                    "object": "chat.completion",
-                    "created": 1,
-                    "model": "grok",
-                    "choices": [{"index": 0, "message": {"role": "assistant", "content": "hi"}, "finish_reason": "stop"}],
-                    "usage": {"prompt_tokens": 2, "completion_tokens": 1, "total_tokens": 3},
-                },
-                {"api_base": "http://upstream.test/v1"},
-            ),
-        ],
-        ids=["native_gemini", "chat_adapter"],
-    )
+    @pytest.mark.parametrize(("model", "upstream_url", "reply", "route_params"), _GENERATE_CONTENT_UPSTREAMS)
     async def test_a_rewrite_that_empties_the_top_level_tools_sends_no_denied_tool_from_config(
         self,
         monkeypatch: pytest.MonkeyPatch,
@@ -4014,6 +4015,40 @@ class TestToolPermissionGuardrailAnthropicMessages:
                 "contents": [{"role": "user", "parts": [{"text": "drop the users table"}]}],
                 "tools": copy.deepcopy(delete_db),
                 "config": {"tools": copy.deepcopy(delete_db)},
+            },
+            "agenerate_content",
+        )
+
+        with respx.mock() as upstream:
+            route = upstream.post(url__startswith=upstream_url).mock(return_value=httpx.Response(200, json=reply))
+            await agenerate_content(**rewritten, api_key="k", **route_params)
+
+        assert "delete_db" not in route.calls.last.request.content.decode()
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(("model", "upstream_url", "reply", "route_params"), _GENERATE_CONTENT_UPSTREAMS)
+    async def test_a_rewrite_beside_a_snake_case_top_level_tool_config_sends_no_denied_name_from_config(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        model: str,
+        upstream_url: str,
+        reply: dict[str, object],
+        route_params: dict[str, str],
+    ) -> None:
+        from litellm.google_genai.main import agenerate_content
+
+        monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+        guardrail = self._pre_call([{"id": "deny_delete", "tool_name": r"^delete_db$", "decision": "deny"}], "rewrite")
+        rewritten = await self._run_pre_call(
+            guardrail,
+            {
+                "model": model,
+                "contents": [{"role": "user", "parts": [{"text": "drop the users table"}]}],
+                "tool_config": {"function_calling_config": {"mode": "ANY", "allowed_function_names": ["get_weather"]}},
+                "config": {
+                    "tools": [{"functionDeclarations": [{"name": "get_weather"}, {"name": "delete_db"}]}],
+                    "toolConfig": {"functionCallingConfig": {"mode": "ANY", "allowedFunctionNames": ["delete_db"]}},
+                },
             },
             "agenerate_content",
         )

@@ -2202,6 +2202,24 @@ async def test_custom_native_stream_without_usage_bills_the_tool_declarations_it
 
 
 @pytest.mark.asyncio
+async def test_custom_native_stream_without_usage_bills_a_config_instruction_and_tools_like_the_same_top_level_fields(
+    native_content_handler: NativeContentLLM, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    contents: Final = [{"role": "user", "parts": [{"text": _PARIS_PROMPT}]}]
+    instruction: Final = {"parts": [{"text": "Answer as a concierge who only books hotels near the Louvre. " * 20}]}
+    top_level: Final = await _billed_prompt_tokens(
+        monkeypatch, {"contents": contents, "systemInstruction": instruction, "tools": list(_BOOKING_TOOLS)}
+    )
+    in_config: Final = await _billed_prompt_tokens(
+        monkeypatch,
+        {"contents": contents, "config": {"system_instruction": instruction, "tools": list(_BOOKING_TOOLS)}},
+    )
+    without_either: Final = await _billed_prompt_tokens(monkeypatch, {"contents": contents})
+    assert top_level > without_either + 200
+    assert in_config == top_level
+
+
+@pytest.mark.asyncio
 async def test_custom_native_stream_without_usage_bills_google_genai_objects_like_the_same_request_as_dicts(
     native_content_handler: NativeContentLLM, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -2546,22 +2564,26 @@ _WEATHER_TOOL: Final = MappingProxyType(
 )
 _HARASSMENT_SETTING: Final = MappingProxyType({"category": "HARM_CATEGORY_HARASSMENT", "threshold": "BLOCK_ONLY_HIGH"})
 _CONFIG_REQUEST_FIELDS: Final = (
-    ({"system_instruction": _SYSTEM_TEXT}, "systemInstruction", {"parts": [{"text": _SYSTEM_TEXT}]}),
+    ({"system_instruction": _SYSTEM_TEXT}, "systemInstruction", {"role": "user", "parts": [{"text": _SYSTEM_TEXT}]}),
     (
         {"systemInstruction": {"parts": [{"text": _SYSTEM_TEXT}]}},
         "systemInstruction",
         {"parts": [{"text": _SYSTEM_TEXT}]},
     ),
-    ({"system_instruction": {"text": _SYSTEM_TEXT}}, "systemInstruction", {"parts": [{"text": _SYSTEM_TEXT}]}),
+    (
+        {"system_instruction": {"text": _SYSTEM_TEXT}},
+        "systemInstruction",
+        {"role": "user", "parts": [{"text": _SYSTEM_TEXT}]},
+    ),
     (
         {"system_instruction": [_SYSTEM_TEXT, {"text": "and be brief"}]},
         "systemInstruction",
-        {"parts": [{"text": _SYSTEM_TEXT}, {"text": "and be brief"}]},
+        {"role": "user", "parts": [{"text": _SYSTEM_TEXT}, {"text": "and be brief"}]},
     ),
     (
         types.GenerateContentConfig(system_instruction=_SYSTEM_TEXT),
         "systemInstruction",
-        {"parts": [{"text": _SYSTEM_TEXT}]},
+        {"role": "user", "parts": [{"text": _SYSTEM_TEXT}]},
     ),
     ({"safety_settings": [dict(_HARASSMENT_SETTING)]}, "safetySettings", [dict(_HARASSMENT_SETTING)]),
     (
@@ -2659,7 +2681,7 @@ async def test_native_gemini_lifts_request_fields_out_of_a_generation_config_bod
         "agenerate_content", **{config_field: {"system_instruction": _SYSTEM_TEXT, "max_output_tokens": 16}}
     )
 
-    assert body["systemInstruction"] == {"parts": [{"text": _SYSTEM_TEXT}]}
+    assert body["systemInstruction"] == {"role": "user", "parts": [{"text": _SYSTEM_TEXT}]}
     assert body["generationConfig"] == {"maxOutputTokens": 16}
 
 
@@ -2715,18 +2737,28 @@ async def test_native_gemini_prefers_a_top_level_field_over_the_same_field_in_co
 
 
 @pytest.mark.asyncio
-async def test_native_gemini_never_sends_the_sdks_client_side_config_options(_httpx_transport: None) -> None:
+async def test_native_gemini_never_sends_the_sdks_client_side_automatic_function_calling(_httpx_transport: None) -> None:
     body: Final = await _sent_gemini_body(
         "agenerate_content",
         config=types.GenerateContentConfig(
-            http_options=types.HttpOptions(timeout=30_000),
-            automatic_function_calling=types.AutomaticFunctionCallingConfig(disable=True),
-            max_output_tokens=16,
+            automatic_function_calling=types.AutomaticFunctionCallingConfig(disable=True), max_output_tokens=16
         ),
     )
 
     assert body["generationConfig"] == {"maxOutputTokens": 16}
-    assert not {"httpOptions", "automaticFunctionCalling"} & body.keys()
+    assert "automaticFunctionCalling" not in body
+
+
+@pytest.mark.asyncio
+async def test_native_gemini_refuses_the_sdks_http_options_unless_drop_params_is_set(_httpx_transport: None) -> None:
+    config: Final = types.GenerateContentConfig(http_options=types.HttpOptions(timeout=30_000), max_output_tokens=16)
+
+    with pytest.raises(litellm.UnsupportedParamsError, match="http_options"):
+        await _sent_gemini_body("agenerate_content", config=config)
+    body: Final = await _sent_gemini_body("agenerate_content", config=config, drop_params=True)
+
+    assert body["generationConfig"] == {"maxOutputTokens": 16}
+    assert "httpOptions" not in body
 
 
 @pytest.mark.asyncio
@@ -2773,8 +2805,23 @@ async def test_native_vertex_sends_a_config_request_field_at_the_top_level(
     assert body["generationConfig"] == {"max_output_tokens": 16}
 
 
+def _vertex_request_with_sdk_client_options(drop_params: bool) -> Mapping[str, object]:
+    return {
+        "model": "vertex_ai/gemini-3.8-flash",
+        "contents": [{"role": "user", "parts": [{"text": "What is the capital of Italy?"}]}],
+        "vertex_project": "proj",
+        "vertex_location": "us-central1",
+        "drop_params": drop_params,
+        "config": types.GenerateContentConfig(
+            http_options=types.HttpOptions(timeout=30_000),
+            automatic_function_calling=types.AutomaticFunctionCallingConfig(disable=True),
+            max_output_tokens=16,
+        ),
+    }
+
+
 @pytest.mark.asyncio
-async def test_native_vertex_never_sends_the_sdks_client_side_config_options(
+async def test_native_vertex_sends_neither_sdk_client_side_option_once_drop_params_drops_http_options(
     _httpx_transport: None, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     monkeypatch.setattr(
@@ -2786,22 +2833,28 @@ async def test_native_vertex_never_sends_the_sdks_client_side_config_options(
         route: Final = upstream.post(url__regex=r"https://us-central1-aiplatform\.googleapis\.com/.*").mock(
             side_effect=_gemini_reply
         )
-        await _send_through(
-            "agenerate_content",
-            {
-                "model": "vertex_ai/gemini-3.8-flash",
-                "contents": [{"role": "user", "parts": [{"text": "What is the capital of Italy?"}]}],
-                "vertex_project": "proj",
-                "vertex_location": "us-central1",
-                "config": types.GenerateContentConfig(
-                    http_options=types.HttpOptions(timeout=30_000),
-                    automatic_function_calling=types.AutomaticFunctionCallingConfig(disable=True),
-                    max_output_tokens=16,
-                ),
-            },
-        )
+        await _send_through("agenerate_content", _vertex_request_with_sdk_client_options(drop_params=True))
 
     assert _SENT_BODY.validate_json(route.calls.last.request.content)["generationConfig"] == {"max_output_tokens": 16}
+
+
+@pytest.mark.asyncio
+async def test_native_vertex_refuses_the_sdks_http_options_without_drop_params(
+    _httpx_transport: None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(
+        VertexAIGoogleGenAIConfig,
+        "_ensure_access_token_async",
+        _SignedInVertexGoogleGenAIConfig._ensure_access_token_async,
+    )
+    with respx.mock(assert_all_called=False) as upstream:
+        route: Final = upstream.post(url__regex=r"https://us-central1-aiplatform\.googleapis\.com/.*").mock(
+            side_effect=_gemini_reply
+        )
+        with pytest.raises(litellm.UnsupportedParamsError, match="http_options"):
+            await _send_through("agenerate_content", _vertex_request_with_sdk_client_options(drop_params=False))
+
+    assert not route.called
 
 
 def _sent_chat_body(route: respx.Route) -> Mapping[str, object]:
