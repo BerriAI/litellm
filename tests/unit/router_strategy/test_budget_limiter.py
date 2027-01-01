@@ -1229,3 +1229,232 @@ async def test_billed_call_type_without_standard_logging_payload_raises_value_er
 
     with pytest.raises(ValueError, match="standard_logging_payload is required"):
         await _log_success(limiter, kwargs)
+
+
+def test_a_router_with_provider_budgets_built_outside_an_event_loop_enforces_them_on_async_calls(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(litellm, "callbacks", [])
+    router: Final = Router(
+        model_list=[
+            {
+                "model_name": "shared",
+                "litellm_params": {
+                    "model": f"{provider}/budget-fixture",
+                    "api_key": "unused",
+                    "api_base": "http://127.0.0.1:9",
+                    "mock_response": f"from {provider}",
+                },
+            }
+            for provider in ("openai", "anthropic")
+        ],
+        num_retries=0,
+        provider_budget_config={"openai": {"budget_limit": 1.0, "time_period": "1d"}},
+    )
+
+    async def answers() -> tuple[str, ...]:
+        await router.health().store.async_set_cache(key="provider_spend:openai:1d", value=2.0)
+        responses: Final = [
+            await router.acompletion(model="shared", messages=[{"role": "user", "content": "budget check"}])
+            for _ in range(6)
+        ]
+        return tuple(response.choices[0].message.content for response in responses)
+
+    assert asyncio.run(answers()) == ("from anthropic",) * 6
+
+
+def _fake_redis_cache(host: str):
+    from fakeredis import FakeRedis as FakeSyncRedis
+    from fakeredis import FakeServer
+    from fakeredis.aioredis import FakeRedis
+
+    from litellm.caching.redis_cache import RedisCache
+
+    server: Final = FakeServer()
+    redis_cache: Final = RedisCache(host=host, connection_pool=FakeSyncRedis(server=server).connection_pool)
+
+    def connect() -> FakeRedis:
+        client: Final = FakeRedis(server=server)
+        litellm.in_memory_llm_clients_cache.set_cache(key=redis_cache._get_async_client_cache_key(), value=client)
+        return client
+
+    return redis_cache, connect
+
+
+async def _wait_until_cached(cache: InMemoryCache, key: str) -> object:
+    for _ in range(200):
+        value = await cache.async_get_cache(key)
+        if value is not None:
+            return value
+        await asyncio.sleep(0)
+    return None
+
+
+def _budgeted_limiter(cache: DualCache) -> RouterBudgetLimiting:
+    return RouterBudgetLimiting(
+        dual_cache=cache,
+        provider_budget_config={"openai": {"budget_limit": 100, "time_period": "1d"}},
+        model_list=[
+            {
+                "model_name": "shared",
+                "litellm_params": {"model": "openai/gpt-4o-mini", "max_budget": 100, "budget_duration": "1d"},
+                "model_info": {"id": "budgeted"},
+            }
+        ],
+        clock=lambda: 5000.0,
+    )
+
+
+async def _build_in_a_loop_that_then_closes(cache: DualCache) -> RouterBudgetLimiting:
+    return _budgeted_limiter(cache)
+
+
+def _loopless_limiter_with_redis(host: str):
+    redis_cache, connect = _fake_redis_cache(host)
+    cache: Final = DualCache(redis_cache=redis_cache)
+    return _budgeted_limiter(cache), cache, connect
+
+
+async def _filter_nothing(limiter: RouterBudgetLimiting) -> None:
+    await limiter.async_filter_deployments(model="shared", healthy_deployments=[], messages=None)
+
+
+async def _log_unbudgeted_success(limiter: RouterBudgetLimiting) -> None:
+    await _log_success(
+        limiter,
+        _success_kwargs(provider_in_litellm_params=None, provider_in_payload="anthropic", model_id="unbudgeted"),
+    )
+
+
+@pytest.mark.parametrize("first_async_call", [_filter_nothing, _log_unbudgeted_success])
+def test_a_limiter_built_outside_an_event_loop_starts_its_redis_sync_once_on_the_first_async_call(
+    monkeypatch: pytest.MonkeyPatch, first_async_call
+) -> None:
+    monkeypatch.setattr(litellm, "callbacks", [])
+    limiter, cache, connect = _loopless_limiter_with_redis("router-budget-loopless-sync-fixture")
+
+    async def first_async_calls() -> tuple[object, object, int, int]:
+        client: Final = connect()
+        await client.set("deployment_spend:budgeted:1d", "40.0")
+        await first_async_call(limiter)
+        synced_spend: Final = await _wait_until_cached(cache.in_memory_cache, "deployment_spend:budgeted:1d")
+        for _ in range(20):
+            await asyncio.sleep(0)
+        tasks_after_first_call: Final = len(asyncio.all_tasks())
+        for _ in range(5):
+            await first_async_call(limiter)
+        for _ in range(20):
+            await asyncio.sleep(0)
+        seeded_start: Final = await client.get("provider_budget_start_time:openai")
+        return synced_spend, seeded_start, tasks_after_first_call, len(asyncio.all_tasks())
+
+    synced_spend, seeded_start, tasks_after_first_call, tasks_after_more_calls = asyncio.run(first_async_calls())
+    assert synced_spend == 40.0
+    assert seeded_start is not None and float(seeded_start) == 5000.0
+    assert tasks_after_more_calls == tasks_after_first_call
+
+
+def test_a_limiter_built_in_a_closed_event_loop_resumes_its_redis_sync_in_the_next_one(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(litellm, "callbacks", [])
+    redis_cache, connect = _fake_redis_cache("router-budget-closed-loop-sync-fixture")
+    cache: Final = DualCache(redis_cache=redis_cache)
+    limiter: Final = asyncio.run(_build_in_a_loop_that_then_closes(cache))
+
+    async def next_loop() -> object:
+        client: Final = connect()
+        await client.set("deployment_spend:budgeted:1d", "40.0")
+        await _filter_nothing(limiter)
+        return await _wait_until_cached(cache.in_memory_cache, "deployment_spend:budgeted:1d")
+
+    assert asyncio.run(next_loop()) == 40.0
+
+
+def test_a_module_level_router_resumes_its_redis_sync_after_a_loop_closes_with_requests_in_flight(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(litellm, "callbacks", [])
+    redis_cache, connect = _fake_redis_cache("router-budget-in-flight-fixture")
+    router: Final = Router(
+        model_list=[
+            *(
+                {
+                    "model_name": "shared",
+                    "litellm_params": {
+                        "model": f"{provider}/budget-fixture",
+                        "api_key": "unused",
+                        "api_base": "http://127.0.0.1:9",
+                        "mock_response": f"from {provider}",
+                    },
+                }
+                for provider in ("openai", "anthropic")
+            ),
+            {
+                "model_name": "unused",
+                "litellm_params": {
+                    "model": "openai/budget-fixture",
+                    "api_key": "unused",
+                    "api_base": "http://127.0.0.1:9",
+                    "max_budget": 100,
+                    "budget_duration": "1d",
+                },
+                "model_info": {"id": "budgeted"},
+            },
+        ],
+        num_retries=0,
+        provider_budget_config={"openai": {"budget_limit": 0.000000001, "time_period": "1d"}},
+    )
+    store: Final = router.health().store
+    store.attach_redis_cache(redis_cache)
+    messages: Final = [{"role": "user", "content": "budget check"}]
+
+    async def requests_in_flight_when_the_loop_closes() -> None:
+        connect()
+        await asyncio.gather(*(router.acompletion(model="shared", messages=messages) for _ in range(10)))
+        for _ in range(8):
+            await router.acompletion(model="shared", messages=messages)
+
+    async def next_loop() -> object:
+        client: Final = connect()
+        await client.set("deployment_spend:budgeted:1d", "40.0")
+        await router.acompletion(model="shared", messages=messages)
+        return await _wait_until_cached(store.in_memory_cache, "deployment_spend:budgeted:1d")
+
+    asyncio.run(requests_in_flight_when_the_loop_closes())
+    assert asyncio.run(next_loop()) == 40.0
+
+
+def test_a_retired_limiter_built_outside_an_event_loop_never_starts_its_redis_sync(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(litellm, "callbacks", [])
+    limiter, cache, connect = _loopless_limiter_with_redis("router-budget-retired-sync-fixture")
+    limiter.retire()
+
+    async def later_async_call() -> object:
+        client: Final = connect()
+        await client.set("deployment_spend:budgeted:1d", "40.0")
+        await _filter_nothing(limiter)
+        return await _wait_until_cached(cache.in_memory_cache, "deployment_spend:budgeted:1d")
+
+    assert asyncio.run(later_async_call()) is None
+
+
+@pytest.mark.asyncio
+async def test_a_limiter_built_inside_an_event_loop_opens_provider_windows_without_waiting_for_a_request(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(litellm, "callbacks", [])
+    redis_cache, connect = _fake_redis_cache("router-budget-in-loop-fixture")
+    client: Final = connect()
+    RouterBudgetLimiting(
+        dual_cache=DualCache(redis_cache=redis_cache),
+        provider_budget_config={"openai": {"budget_limit": 100, "time_period": "1d"}},
+        clock=lambda: 5000.0,
+    )
+    for _ in range(50):
+        await asyncio.sleep(0)
+
+    seeded_start: Final = await client.get("provider_budget_start_time:openai")
+    assert seeded_start is not None and float(seeded_start) == 5000.0

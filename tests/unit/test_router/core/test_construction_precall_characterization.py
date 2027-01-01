@@ -820,11 +820,15 @@ def test_an_empty_optional_pre_call_check_list_registers_nothing(make_core: Make
     assert host.lists["callbacks"] == []
 
 
-def test_router_budget_limiting_cannot_be_built_outside_an_event_loop(make_core: MakeCore) -> None:
-    """Oddity: the budget limiter starts a background task in its constructor, so a router that needs
-    one cannot be built from synchronous code with no running loop."""
-    with pytest.raises(RuntimeError, match="no running event loop"):
-        _one(make_core, optional_pre_call_checks=["router_budget_limiting"])
+def test_router_budget_limiting_registers_the_budget_limiter_outside_an_event_loop(
+    make_core: MakeCore, host: ScriptedHost
+) -> None:
+    core: Final = _one(make_core, optional_pre_call_checks=["router_budget_limiting"])
+    limiter: Final = core.router_budget_logger  # pyright: ignore[reportAttributeAccessIssue]
+    assert isinstance(limiter, RouterBudgetLimiting)
+    assert core.registry().plugins("budget_limiter") is limiter
+    assert host.lists["callbacks"] == [limiter]
+    core.retire()
 
 
 @pytest.mark.asyncio
