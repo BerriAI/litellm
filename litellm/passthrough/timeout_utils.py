@@ -35,6 +35,11 @@ def resolve_pass_through_request_timeout(
     if endpoint_timeout is not None:
         return float(endpoint_timeout)
 
+    configured: Final = _configured_pass_through_request_timeout()
+    return DEFAULT_PASS_THROUGH_REQUEST_TIMEOUT_SECONDS if configured is None else configured
+
+
+def _configured_pass_through_request_timeout() -> float | None:
     try:
         proxy_server: Final = sys.modules.get("litellm.proxy.proxy_server")
         if proxy_server is not None:
@@ -44,7 +49,7 @@ def resolve_pass_through_request_timeout(
     except Exception:
         pass
 
-    return DEFAULT_PASS_THROUGH_REQUEST_TIMEOUT_SECONDS
+    return None
 
 
 def resolve_llm_passthrough_timeout(
@@ -53,13 +58,26 @@ def resolve_llm_passthrough_timeout(
     router_timeout: float | str | None = None,
     router_stream_timeout: float | str | None = None,
 ) -> float:
+    """Resolve the LLM passthrough timeout, including the generic default."""
+    configured: Final = configured_llm_passthrough_timeout(
+        kwargs, litellm_params, router_timeout, router_stream_timeout
+    )
+    return DEFAULT_PASS_THROUGH_REQUEST_TIMEOUT_SECONDS if configured is None else configured
+
+
+def configured_llm_passthrough_timeout(
+    kwargs: Mapping[str, object] | None = None,
+    litellm_params: Mapping[str, object] | None = None,
+    router_timeout: float | str | None = None,
+    router_stream_timeout: float | str | None = None,
+) -> float | None:
     """
-    Resolve upstream httpx timeout for SDK native passthrough (e.g. Bedrock /converse,
+    Resolve an explicitly configured upstream timeout for LLM passthrough (e.g. Bedrock /converse,
     Anthropic /v1/messages).
 
     Non-streaming precedence: kwargs timeout/request_timeout -> litellm_params
     timeout_by_service_tier[kwargs service_tier] -> litellm_params timeout/request_timeout -> router_timeout -> litellm.request_timeout (litellm_settings.request_timeout,
-    when explicitly set) -> general_settings.pass_through_request_timeout -> 600s default.
+    when explicitly set) -> general_settings.pass_through_request_timeout.
 
     Streaming (``kwargs["stream"]`` truthy) resolves ``stream_timeout`` at every level before
     any generic timeout, matching ``Router._get_stream_timeout`` on the completion route:
@@ -93,4 +111,4 @@ def resolve_llm_passthrough_timeout(
         get_configured_request_timeout(),
     )
     winner: Final = next((val for val in candidates if val is not None and not _is_blank(val)), None)
-    return resolve_pass_through_request_timeout() if winner is None else _SECONDS.validate_python(winner)
+    return _configured_pass_through_request_timeout() if winner is None else _SECONDS.validate_python(winner)
