@@ -76,7 +76,9 @@ from litellm.proxy.mcp_server.mcp_context import (  # noqa: F401  # legacy modul
 )
 from litellm.proxy.mcp_server.mcp_debug import (
     MCP_AUTH_DIAGNOSTICS_SCOPE_KEY,
+    MCP_CALLBACK_RESPONSE_HEADERS_SCOPE_KEY,
     MCPAuthDiagnostics,
+    MCPCallbackResponseHeaders,
     MCPDebug,
 )
 from litellm.proxy.mcp_server.oauth_utils import (
@@ -2784,6 +2786,25 @@ if MCP_AVAILABLE:
         waits: Final = not is_read and checks_forwarded_token(server) and not server.spec_path
         return mcp_servers[0], None if waits else FORWARDED_TOKEN_HOLD_SECONDS
 
+    def _hold_callback_response_headers(scope: Scope, send: Send, body: bytes) -> Send:
+        import litellm
+        from litellm.integrations.custom_logger_v2.enums import Hook
+        from litellm.integrations.custom_logger_v2.legacy import Admit, hook_subscribers
+        from litellm.proxy.utils import ProxyLogging
+
+        callback_capabilities: Final = ProxyLogging.callback_capabilities()
+        may_be_tool_call: Final = is_tool_call_request(body) or len(body) >= _MCP_ROUTING_PEEK_MAX_BYTES
+        if not may_be_tool_call or not (
+            callback_capabilities.has_post_call_response_headers
+            or hook_subscribers(Hook.response_headers, litellm.callbacks, admit=Admit.every_entry).has_v2
+        ):
+            return send
+        callback_headers: Final = MCPCallbackResponseHeaders()
+        scope[MCP_CALLBACK_RESPONSE_HEADERS_SCOPE_KEY] = callback_headers  # rebind-ok: the tool call reads it
+        return MCPDebug.wrap_send_with_debug_headers(
+            send, {}, callback_headers.headers, request_method=scope.get("method")
+        )
+
     async def handle_streamable_http_mcp(scope: Scope, receive: Receive, send: Send) -> None:
         """Handle MCP requests through StreamableHTTP."""
         hold_last_grant_read()
@@ -2900,6 +2921,9 @@ if MCP_AVAILABLE:
                 send = MCPDebug.wrap_send_with_debug_headers(
                     send, _debug_headers, diagnostics.headers, request_method=scope.get("method")
                 )
+            send = _hold_callback_response_headers(  # rebind-ok: the SDK transport must send through it
+                scope, send, body
+            )
 
             # Ensure session managers are initialized
             if not _SESSION_MANAGERS_INITIALIZED:
