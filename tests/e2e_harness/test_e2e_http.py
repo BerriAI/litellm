@@ -20,15 +20,19 @@ from typing import Final
 
 import pytest
 from e2e_http import (
+    AZURE_FOUNDRY_RATE_LIMIT_MARKER,
     RETRY_ATTEMPTS,
     TRANSIENT_STATUSES,
     NoBody,
     PartialBody,
+    RateLimitedError,
+    Result,
     Success,
     ValidationError,
     classify,
     request_with_retry,
     streaming_outcome,
+    tolerate_provider_rate_limit,
     wire_body,
     without_retries,
 )
@@ -271,3 +275,75 @@ class TestSpendLogDecoding:
 
         assert isinstance(result, ValidationError)
         assert "guardrail_mode" in result.message
+
+
+class _Counted(BaseModel):
+    input_tokens: int
+
+
+_AZURE_FOUNDRY_429: Final = RateLimitedError(
+    body=json.dumps(
+        {
+            "type": "error",
+            "error": {
+                "type": "rate_limit_error",
+                "message": json.dumps(
+                    {
+                        "error": {
+                            "type": "rate_limit_error",
+                            "code": "RateLimitReached",
+                            "message": "Rate limit of 40000 per 60s exceeded for "
+                            "UserByModelByMinuteUncachedInputTokens. Please wait 51 seconds before retrying.",
+                        }
+                    }
+                ),
+            },
+        }
+    )
+)
+_COUNTED: Final[Success[_Counted]] = Success(status_code=200, data=_Counted(input_tokens=9))
+
+
+def _outcomes(outcomes: Sequence[Result[_Counted]]) -> Callable[[], Result[_Counted]]:
+    it = iter(outcomes)
+    return lambda: next(it)
+
+
+class TestProviderRateLimitTolerance:
+    def test_azure_foundry_quota_429_is_retried_after_the_wait_azure_states(self) -> None:
+        sleep: Final = SleepRecorder()
+        result: Final = tolerate_provider_rate_limit(
+            _outcomes((_AZURE_FOUNDRY_429, _COUNTED)), marker=AZURE_FOUNDRY_RATE_LIMIT_MARKER, sleep=sleep
+        )
+        assert result is _COUNTED
+        assert sleep.delays == (52.0,)
+
+    def test_azure_foundry_quota_429_comes_back_at_once_without_its_marker(self) -> None:
+        sleep: Final = SleepRecorder()
+        result: Final = tolerate_provider_rate_limit(_outcomes((_AZURE_FOUNDRY_429, _COUNTED)), sleep=sleep)
+        assert result is _AZURE_FOUNDRY_429
+        assert sleep.delays == ()
+
+    def test_the_proxys_own_429_comes_back_at_once(self) -> None:
+        own: Final = RateLimitedError(body='{"error": {"message": "Rate limit exceeded for key", "code": "429"}}')
+        sleep: Final = SleepRecorder()
+        result: Final = tolerate_provider_rate_limit(
+            _outcomes((own, _COUNTED)), marker=AZURE_FOUNDRY_RATE_LIMIT_MARKER, sleep=sleep
+        )
+        assert result is own
+        assert sleep.delays == ()
+
+    def test_a_quota_429_that_never_clears_is_returned_after_the_last_attempt(self) -> None:
+        sleep: Final = SleepRecorder()
+        result: Final = tolerate_provider_rate_limit(
+            _outcomes((_AZURE_FOUNDRY_429,) * 4), marker=AZURE_FOUNDRY_RATE_LIMIT_MARKER, sleep=sleep
+        )
+        assert result is _AZURE_FOUNDRY_429
+        assert sleep.delays == (52.0, 52.0, 52.0)
+
+    def test_a_relayed_429_with_no_stated_wait_backs_off_from_five_seconds(self) -> None:
+        relayed: Final = RateLimitedError(body='{"error": {"message": "litellm.RateLimitError: slow down"}}')
+        sleep: Final = SleepRecorder()
+        result: Final = tolerate_provider_rate_limit(_outcomes((relayed, relayed, _COUNTED)), sleep=sleep)
+        assert result is _COUNTED
+        assert sleep.delays == (5.0, 10.0)
