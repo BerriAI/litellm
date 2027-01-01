@@ -3,6 +3,9 @@
 Keys, teams, organizations, projects and users store public model names, and access groups store them as
 ``access_model_names``. A caller restricted through any one of them must reach the renamed model under its
 new name, lose the old one, and see only the new name in ``/v1/models``.
+
+Per-model limits and saved fallbacks store public model names too. The new name gets a copy of them, and the
+old name keeps its own, because another deployment, a wildcard or the next rename can still serve it.
 """
 
 import json
@@ -324,3 +327,129 @@ def test_renamed_model_is_reachable_by_its_new_name_through_every_allowlist_that
                 )
                 for request in provider_requests
             ) == expected_requests
+
+
+def _settings_reply(request: Request) -> Reply:
+    if request.target.startswith("/down/"):
+        return Reply(status=500, body=b'{"error": {"message": "provider down", "type": "server_error"}}')
+    if _is_model_discovery(request):
+        return Reply(body=json.dumps({"object": "list", "data": []}).encode())
+    return Reply(
+        body=json.dumps(
+            {
+                "id": "chatcmpl-settings",
+                "object": "chat.completion",
+                "created": 1,
+                "model": _PROVIDER_MODEL,
+                "choices": [
+                    {"index": 0, "message": {"role": "assistant", "content": "served"}, "finish_reason": "stop"}
+                ],
+                "usage": {"prompt_tokens": 1, "completion_tokens": 1, "total_tokens": 2},
+            }
+        ).encode()
+    )
+
+
+def _chat_status(gateway: Gateway, model: str, key: str) -> int:
+    return gateway.request(
+        "POST",
+        "/v1/chat/completions",
+        {"model": model, "messages": [{"role": "user", "content": "settings follow the rename"}]},
+        key=key,
+    ).status_code
+
+
+def _is_limited(gateway: Gateway, model: str, key: str) -> None:
+    eventually(lambda: _chat_status(gateway, model, key), lambda status: status == 429, seconds=30)
+
+
+def _reaches_200(gateway: Gateway, model: str, key: str) -> None:
+    eventually(lambda: _chat_status(gateway, model, key), lambda status: status == 200, seconds=30)
+
+
+def _rename(gateway: Gateway, name: str, to: str | None = None) -> str:
+    new: Final = to or f"integration-renamed-{uuid.uuid4().hex}"
+    renamed: Final = gateway.request("PATCH", f"/model/{_model_id(gateway, name)}/update", {"model_name": new})
+    assert renamed.status_code == 200, renamed.text
+    return new
+
+
+def _key_settings(key: str) -> dict[str, object]:
+    (row,) = read_rows(
+        "SELECT metadata->'model_rpm_limit' AS rpm, metadata->'model_tpm_limit' AS tpm "
+        "FROM \"LiteLLM_VerificationToken\" WHERE token = encode(sha256(%s::bytea), 'hex')",
+        (key,),
+    )
+    return row
+
+
+def _forget_fallbacks(gateway: Gateway, *models: str) -> None:
+    for model in models:
+        gateway.request("DELETE", f"/fallback/{model}", params={"fallback_type": "general"})
+
+
+def test_limits_and_saved_fallbacks_reach_a_renamed_model(gateway: Gateway) -> None:
+    with wire_server(_settings_reply) as wire, gateway.scenario() as scenario:
+        old: Final = scenario.model(api_base=f"{wire.url}/v1", api_key=_PROVIDER_API_KEY)
+        failing: Final = scenario.model(api_base=f"{wire.url}/down", api_key=_PROVIDER_API_KEY, max_retries=0)
+        limited: Final = scenario.key(
+            models=[old], model_rpm_limit={old: 2, "untouched": 9}, model_tpm_limit={old: 100000}
+        )
+        unrestricted: Final = scenario.key()
+        scenario.cleanups.callback(_forget_fallbacks, gateway, failing)
+        eventually(
+            lambda: gateway.request(
+                "POST", "/fallback", {"model": failing, "fallback_models": [old], "fallback_type": "general"}
+            ),
+            lambda response: response.status_code == 200,
+            seconds=30,
+        )
+        _reaches_200(gateway, failing, unrestricted)
+
+        new: Final = _rename(gateway, old)
+        failing_new: Final = _rename(gateway, failing)
+        scenario.cleanups.callback(_forget_fallbacks, gateway, failing_new)
+
+        assert _key_settings(limited) == {
+            "rpm": {old: 2, new: 2, "untouched": 9},
+            "tpm": {old: 100000, new: 100000},
+        }
+        _reaches_200(gateway, failing_new, unrestricted)
+        saved: Final = eventually(
+            lambda: gateway.request("GET", f"/fallback/{failing_new}", params={"fallback_type": "general"}),
+            lambda response: response.status_code == 200,
+            seconds=30,
+        )
+        assert saved.json()["fallback_models"] == [old, new], saved.text
+        _is_limited(gateway, new, limited)
+
+
+def test_swapping_two_models_keeps_the_limit_on_the_name_that_is_reused(gateway: Gateway) -> None:
+    with wire_server(_settings_reply) as wire, gateway.scenario() as scenario:
+        prod: Final = scenario.model(api_base=f"{wire.url}/v1", api_key=_PROVIDER_API_KEY)
+        upcoming: Final = scenario.model(api_base=f"{wire.url}/v1", api_key=_PROVIDER_API_KEY)
+        limited: Final = scenario.key(model_rpm_limit={prod: 2}, aliases={"mine": prod})
+
+        retired: Final = _rename(gateway, prod)
+        _rename(gateway, upcoming, to=prod)
+
+        assert _key_settings(limited) == {"rpm": {prod: 2, retired: 2}, "tpm": None}
+        _reaches_200(gateway, prod, limited)
+        _is_limited(gateway, prod, limited)
+        _is_limited(gateway, "mine", limited)
+
+
+def test_a_name_that_a_wildcard_still_serves_keeps_its_limit(gateway: Gateway) -> None:
+    with wire_server(_settings_reply) as wire, gateway.scenario() as scenario:
+        prefix: Final = f"integration-{uuid.uuid4().hex}"
+        scenario.model(name=f"{prefix}/*", model="openai/*", api_base=f"{wire.url}/v1", api_key=_PROVIDER_API_KEY)
+        exact: Final = scenario.model(
+            name=f"{prefix}/exact", api_base=f"{wire.url}/v1", api_key=_PROVIDER_API_KEY
+        )
+        limited: Final = scenario.key(model_rpm_limit={exact: 2})
+
+        new: Final = _rename(gateway, exact)
+
+        assert _key_settings(limited) == {"rpm": {exact: 2, new: 2}, "tpm": None}
+        _reaches_200(gateway, exact, limited)
+        _is_limited(gateway, exact, limited)

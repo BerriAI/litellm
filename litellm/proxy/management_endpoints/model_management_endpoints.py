@@ -151,6 +151,7 @@ from litellm.proxy.management_helpers.model_quota_policy import (
     team_write_serves,
     unmet_limits,
 )
+from litellm.proxy.management_helpers.model_settings_rename_sync import sync_model_settings_for_renamed_model
 from litellm.proxy.spend_tracking.ptu_feature_flag import (
     PTU_COST_ATTRIBUTION_ENV_VAR,
     is_ptu_cost_attribution_enabled,
@@ -2271,6 +2272,12 @@ async def _patch_model_once(
                 old_name=db_model.model_name,
                 new_name=stored_model_name,
                 llm_router=llm_router,
+                user_api_key_cache=user_api_key_cache,
+            )
+            await sync_model_settings_for_renamed_model(
+                prisma_client,
+                old_name=db_model.model_name,
+                new_name=stored_model_name,
                 user_api_key_cache=user_api_key_cache,
             )
 
