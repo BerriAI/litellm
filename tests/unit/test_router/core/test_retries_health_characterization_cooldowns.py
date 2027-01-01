@@ -60,10 +60,13 @@ def failure_kwargs(
 # --- which failures cool a deployment down -------------------------------------------------------
 
 
-@pytest.mark.parametrize("builder", [auth_error, not_found])
+@pytest.mark.parametrize(
+    ("builder", "expected_second_error"),
+    [(auth_error, litellm.AuthenticationError), (not_found, litellm.RouterRateLimitError)],
+)
 @pytest.mark.asyncio
 async def test_a_lone_deployment_cools_down_on_a_401_or_404(
-    make_core: MakeCore, host: ScriptedHost, builder: ErrorBuilder
+    make_core: MakeCore, host: ScriptedHost, builder: ErrorBuilder, expected_second_error: type[Exception]
 ) -> None:
     core: Final = make_core(model_list=group("a"), num_retries=0)
     host.answer("openai/a", fresh(builder))
@@ -73,7 +76,7 @@ async def test_a_lone_deployment_cools_down_on_a_401_or_404(
 
     assert type(first) is type(builder())
     assert set(cooled_down(core, ["a"])) == {"a"}
-    assert isinstance(second, litellm.RouterRateLimitError)
+    assert isinstance(second, expected_second_error), repr(second)
     assert host.deployments_called("acompletion") == ["a"]
 
 

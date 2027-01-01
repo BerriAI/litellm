@@ -398,25 +398,40 @@ async def test_retry_policy_field_chosen_for_each_error(
 
 
 @pytest.mark.parametrize(
-    ("policy", "builder"),
+    ("policy", "builder", "expected_error", "expected_text"),
     [
-        (RetryPolicy(AuthenticationErrorRetries=2), auth_error),
-        (RetryPolicy(NotFoundErrorRetries=2), not_found),
-        (RetryPolicy(DefaultRetries=1), not_found),
+        (RetryPolicy(AuthenticationErrorRetries=2), auth_error, litellm.AuthenticationError, "bad key"),
+        (
+            RetryPolicy(NotFoundErrorRetries=2),
+            not_found,
+            litellm.RouterRateLimitError,
+            "All deployments for selected model are in cooldown",
+        ),
+        (
+            RetryPolicy(DefaultRetries=1),
+            not_found,
+            litellm.RouterRateLimitError,
+            "All deployments for selected model are in cooldown",
+        ),
     ],
     ids=["auth", "not-found", "default-for-404"],
 )
 @pytest.mark.asyncio
 async def test_retry_policy_retries_a_401_or_404_into_the_cooled_lone_deployment(
-    make_core: MakeCore, host: ScriptedHost, policy: RetryPolicy, builder: ErrorBuilder
+    make_core: MakeCore,
+    host: ScriptedHost,
+    policy: RetryPolicy,
+    builder: ErrorBuilder,
+    expected_error: type[Exception],
+    expected_text: str,
 ) -> None:
     core: Final = make_core(model_list=group("a"), retry_policy=policy)
     host.answer("openai/a", fresh(builder))
 
     error: Final = await attempt(core)
 
-    assert isinstance(error, litellm.RouterRateLimitError)
-    assert "All deployments for selected model are in cooldown" in str(error)
+    assert isinstance(error, expected_error), repr(error)
+    assert expected_text in str(error)
     assert len(host.calls_to("acompletion")) == 1
 
 

@@ -954,6 +954,59 @@ async def test_a_group_with_every_deployment_cooling_down_raises_without_calling
 
 
 @pytest.mark.asyncio
+async def test_a_group_with_every_deployment_cooling_down_on_a_401_raises_the_authentication_error(
+    make_core: MakeCore, host: ScriptedHost
+) -> None:
+    """A 401 cooldown keeps the recorded authentication failure instead of a 429 about cooldowns."""
+    core: Final = make_core(model_list=two_deployments(), num_retries=0, allowed_fails=0)
+    host.answer("*", fresh(auth_error))
+    await attempt(core)
+    await attempt(core)
+
+    error: Final = await attempt(core)
+
+    assert isinstance(error, litellm.AuthenticationError), repr(error)
+    assert not isinstance(error, litellm.RouterRateLimitError), repr(error)
+    assert "bad key" in str(error)
+    assert len(host.calls_to("acompletion")) == 2
+
+
+@pytest.mark.asyncio
+async def test_a_group_with_every_deployment_cooling_down_on_a_429_raises_the_cooldown_error(
+    make_core: MakeCore, host: ScriptedHost
+) -> None:
+    """A 429 cooldown still answers with the router's all-deployments-in-cooldown rate limit error."""
+    core: Final = make_core(model_list=two_deployments(), num_retries=0, allowed_fails=0)
+    host.answer("*", fresh(rate_limit))
+    await attempt(core)
+    await attempt(core)
+
+    error: Final = await attempt(core)
+
+    assert isinstance(error, litellm.RouterRateLimitError), repr(error)
+    assert error.all_deployments_in_cooldown is True
+    assert len(host.calls_to("acompletion")) == 2
+
+
+@pytest.mark.asyncio
+async def test_a_group_cooling_down_on_a_401_and_a_429_raises_the_cooldown_error(
+    make_core: MakeCore, host: ScriptedHost
+) -> None:
+    """Only a group cooled down by 401s alone reports the authentication failure."""
+    core: Final = make_core(model_list=two_deployments(), num_retries=0, allowed_fails=0)
+    host.answer("openai/a", fresh(auth_error))
+    host.answer("openai/b", fresh(rate_limit))
+    await attempt(core)
+    await attempt(core)
+
+    error: Final = await attempt(core)
+
+    assert isinstance(error, litellm.RouterRateLimitError), repr(error)
+    assert error.all_deployments_in_cooldown is True
+    assert set(host.deployments_called("acompletion")) == {"a", "b"}
+
+
+@pytest.mark.asyncio
 async def test_rate_limit_cools_down_a_deployment_with_siblings_at_once(
     make_core: MakeCore, host: ScriptedHost
 ) -> None:
