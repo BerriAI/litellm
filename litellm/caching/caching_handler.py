@@ -15,6 +15,7 @@ In each method it will call the appropriate method from caching.py
 """
 
 import asyncio
+import copy
 import datetime
 import inspect
 import time
@@ -30,6 +31,7 @@ from litellm._internal_context import is_internal_call, post_response_phase
 from litellm._logging import print_verbose, verbose_logger
 from litellm.caching import InMemoryCache
 from litellm.caching.caching import (
+    Cache,
     S3Cache,
     SerializedResponse,
     has_per_input_extra_body,
@@ -76,6 +78,7 @@ from litellm.types.utils import (
 )
 
 if TYPE_CHECKING:
+    from litellm.caching.dual_cache import DualCache
     from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLoggingObj
     from litellm.llms.anthropic.messages.native.response_cache import (
         AnthropicMessagesStreamCacheWriter,
@@ -428,6 +431,42 @@ def _request_cache_key(request_kwargs: Mapping[str, object]) -> object:
     return litellm.cache.scoped_cache_key(str(caller_key), request_kwargs)
 
 
+def lookup_key(cache: Cache, call_kwargs: Mapping[str, object]) -> object:
+    if cache.should_use_cache(**call_kwargs) is not True:
+        return None
+    try:
+        return _request_cache_key(call_kwargs) or cache.get_cache_key(
+            **{key: value for key, value in call_kwargs.items() if key != "cache_key"}
+        )
+    except Exception as key_error:  # noqa: BLE001  # like Cache.get_cache, an unkeyable request is just not cached
+        verbose_logger.debug("LiteLLM Cache: could not compute the cache key: %s", key_error)
+        return None
+
+
+def response_cache_tiers(cache: Cache | None) -> "DualCache | None":
+    from litellm.caching import DualCache, RedisCache
+
+    if cache is None or not isinstance(cache.cache, RedisCache):
+        return None
+    return DualCache(redis_cache=cache.cache, in_memory_cache=in_memory_cache_obj)
+
+
+async def write_mutable_response(
+    cache: Cache,
+    entry: object,
+    tiers: "DualCache | None",
+    /,
+    **write_kwargs: object,  # kwargs-ok: the cache call's own keyword arguments
+) -> None:
+    """Store a response its caller may still edit. A no-cache refresh also puts a copy in this worker's memory, so a
+    plain read that overlaps it, or a batched write waiting for its flush, cannot bring the old answer back. A plain
+    write goes to Redis alone, so a refresh another instance stores later still reaches reads here."""
+    through: Final = tiers if _cache_reads_disabled(write_kwargs) else None
+    await cache.async_add_cache(  # pyright: ignore[reportUnknownMemberType]  # Cache.async_add_cache leaves its result untyped
+        entry if through is None else copy.deepcopy(entry), dynamic_cache_object=through, **write_kwargs
+    )
+
+
 def _is_cache_miss(cached_result: object) -> bool:
     return cached_result is None or isinstance(cached_result, list)
 
@@ -564,22 +603,15 @@ class LLMCachingHandler:
         original_function: Callable[..., object],
         request_kwargs: dict[str, object],
         start_time: datetime.datetime,
+        preset_cache_key: object = None,
     ):
-        from litellm.caching import DualCache, RedisCache
-
         self.async_streaming_chunks: list[object] = []
         self.sync_streaming_chunks: list[object] = []
         self.request_kwargs = _drop_logging_obj_from_kwargs(request_kwargs)
-        self.preset_cache_key: object = None
+        self.preset_cache_key: object = preset_cache_key
         self.original_function = original_function
         self.start_time = start_time
-        if litellm.cache is not None and isinstance(litellm.cache.cache, RedisCache):
-            self.dual_cache: DualCache | None = DualCache(
-                redis_cache=litellm.cache.cache,
-                in_memory_cache=in_memory_cache_obj,
-            )
-        else:
-            self.dual_cache = None
+        self.dual_cache: DualCache | None = response_cache_tiers(litellm.cache)
 
     async def async_get_cache(
         self,
@@ -885,14 +917,9 @@ class LLMCachingHandler:
 
     def _remember_lookup_cache_key(self, call_kwargs: Mapping[str, object]) -> None:
         cache: Final = litellm.cache
-        if cache is None or self.preset_cache_key is not None or cache.should_use_cache(**call_kwargs) is not True:
+        if cache is None or self.preset_cache_key is not None:
             return
-        try:
-            self.preset_cache_key = _request_cache_key(call_kwargs) or cache.get_cache_key(
-                **{key: value for key, value in call_kwargs.items() if key != "cache_key"}
-            )
-        except Exception as key_error:  # noqa: BLE001  # like Cache.get_cache, an unkeyable request is just not cached
-            verbose_logger.debug("LiteLLM Cache: could not compute the cache key: %s", key_error)
+        self.preset_cache_key = lookup_key(cache, call_kwargs)
 
     def _remember_skipped_read_cache_key(
         self, original_function: Callable[..., object], kwargs: Mapping[str, object], args: tuple[object, ...]
@@ -1340,7 +1367,7 @@ class LLMCachingHandler:
 
     def _forget_worker_copy(self) -> None:
         """Drop this worker's memory copy of a stored response without output, so the next read reaches Redis,
-        where the refill lands: the text completion and messages writers skip the memory tier."""
+        where the refill lands."""
         if self.dual_cache is None or self.preset_cache_key is None:
             return
         self.dual_cache.in_memory_cache.delete_cache(self.preset_cache_key)
@@ -1618,8 +1645,10 @@ class LLMCachingHandler:
                     )
             else:
                 create_cache_write_task(
-                    lambda: cache.async_add_cache(
+                    lambda: write_mutable_response(
+                        cache,
                         _with_bridged_model_prefix(result, new_kwargs.get("litellm_logging_obj")),
+                        self.dual_cache,
                         **_CacheCallKwargs(**new_kwargs, **lookup_cache_key),
                     )
                 )

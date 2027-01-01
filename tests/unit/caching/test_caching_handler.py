@@ -30,6 +30,7 @@ from litellm.caching.caching_handler import (
     _should_defer_streaming_cache_hit_callbacks,
 )
 from litellm.caching import DualCache, InMemoryCache
+from litellm.caching.redis_cache import RedisCache
 from litellm.caching.in_memory_cache import content_size_kb
 from litellm.caching.caching import LiteLLMCacheType
 from litellm.types.caching import CACHED_STREAM_EVENTS_KEY
@@ -3512,6 +3513,118 @@ def _unique_messages() -> list[dict[str, str]]:
 
 async def aanthropic_messages(**kwargs: object) -> None:
     return None
+
+
+async def _served_message(
+    request: Mapping[str, object], controls: Mapping[str, object], provider_reply: dict[str, object]
+) -> object:
+    kwargs: Final = {**request, **controls}
+    handler: Final = LLMCachingHandler(
+        original_function=aanthropic_messages, request_kwargs=dict(kwargs), start_time=datetime.now()
+    )
+    logging_obj: Final = _build_logging_obj(CallTypes.aanthropic_messages.value, stream=False)
+    logging_obj.async_success_handler = AsyncMock()
+    logging_obj.handle_sync_success_callbacks_for_async_calls = MagicMock()
+    read: Final = await handler.async_get_cache(
+        model=str(request["model"]),
+        original_function=aanthropic_messages,
+        logging_obj=logging_obj,
+        start_time=datetime.now(),
+        call_type=CallTypes.aanthropic_messages.value,
+        kwargs=dict(kwargs),
+        args=(),
+    )
+    if read is not None and read.cached_result is not None:
+        return read.cached_result
+    await handler.async_set_cache(result=provider_reply, original_function=aanthropic_messages, kwargs=kwargs)
+    await asyncio.gather(*_PENDING_CACHE_WRITES)
+    return provider_reply
+
+
+@pytest.mark.asyncio
+async def test_a_no_cache_message_replaces_the_copy_a_plain_read_left_in_worker_memory(
+    monkeypatch: pytest.MonkeyPatch, router_redis: tuple[RedisCache, object]
+) -> None:
+    redis_cache, _ = router_redis
+    monkeypatch.setattr(
+        litellm,
+        "cache",
+        Cache(
+            type=LiteLLMCacheType.REDIS,
+            url=redis_cache.redis_kwargs["url"],
+            supported_call_types=["aanthropic_messages"],
+        ),
+    )
+    request: Final = {"model": "claude-sonnet-5", "messages": _unique_messages(), "max_tokens": 16}
+    first: Final = {
+        "id": "msg_first",
+        "type": "message",
+        "role": "assistant",
+        "content": [{"type": "text", "text": "1"}],
+    }
+    refreshed: Final = {**first, "id": "msg_refreshed"}
+
+    await _served_message(request, {}, first)
+    hit: Final = await _served_message(request, {}, refreshed)
+    await _served_message(request, {"cache": {"no-cache": True}}, refreshed)
+    after: Final = await _served_message(request, {}, first)
+
+    assert isinstance(hit, Mapping) and hit["id"] == "msg_first"
+    assert isinstance(after, Mapping) and after["id"] == "msg_refreshed"
+
+
+@pytest.mark.asyncio
+async def test_editing_a_refreshed_message_after_it_is_stored_leaves_the_message_the_next_read_gets_unchanged(
+    monkeypatch: pytest.MonkeyPatch, router_redis: tuple[RedisCache, object]
+) -> None:
+    redis_cache, _ = router_redis
+    monkeypatch.setattr(
+        litellm,
+        "cache",
+        Cache(
+            type=LiteLLMCacheType.REDIS,
+            url=redis_cache.redis_kwargs["url"],
+            supported_call_types=["aanthropic_messages"],
+        ),
+    )
+    request: Final = {"model": "claude-sonnet-5", "messages": _unique_messages(), "max_tokens": 16}
+    served: Final[dict[str, object]] = {
+        "id": "msg_served",
+        "type": "message",
+        "role": "assistant",
+        "content": [{"type": "text", "text": "1"}],
+    }
+
+    await _served_message(request, {"cache": {"no-cache": True}}, served)
+    served["content"] = [{"type": "text", "text": "edited after serving"}]
+    hit: Final = await _served_message(request, {}, {**served, "id": "msg_unused"})
+
+    assert isinstance(hit, Mapping) and hit["content"] == [{"type": "text", "text": "1"}]
+
+
+class _UnkeyableCache(Cache):
+    def get_cache_key(self, **kwargs: object) -> str:
+        raise ValueError("this request cannot be keyed")
+
+
+@pytest.mark.asyncio
+async def test_a_no_cache_message_whose_request_cannot_be_keyed_is_answered_and_not_stored(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    cache: Final = _UnkeyableCache(type=LiteLLMCacheType.LOCAL, supported_call_types=["aanthropic_messages"])
+    monkeypatch.setattr(litellm, "cache", cache)
+    request: Final = {"model": "claude-sonnet-5", "messages": _unique_messages(), "max_tokens": 16}
+    reply: Final = {
+        "id": "msg_fresh",
+        "type": "message",
+        "role": "assistant",
+        "content": [{"type": "text", "text": "1"}],
+    }
+
+    served: Final = await _served_message(request, {"cache": {"no-cache": True}}, reply)
+
+    assert served == reply
+    assert isinstance(cache.cache, InMemoryCache) and cache.cache.cache_dict == {}
 
 
 def _responses_api_response_without_output() -> ResponsesAPIResponse:

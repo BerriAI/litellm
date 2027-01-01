@@ -2816,6 +2816,24 @@ async def test_redis_response_cache_keeps_worker_write_during_shared_read(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("redis_flush_size", [1, 100])
+async def test_a_batched_write_replaces_the_copy_this_worker_serves(
+    router_redis: tuple[RedisCache, object], redis_flush_size: int
+) -> None:
+    cache: Final = Cache(
+        type=LiteLLMCacheType.REDIS, url=router_redis[0].redis_kwargs["url"], redis_flush_size=redis_flush_size
+    )
+    assert isinstance(cache.cache, RedisCache)
+    worker: Final = InMemoryCache()
+    dual: Final = DualCache(redis_cache=cache.cache, in_memory_cache=worker)
+    worker.set_cache("shared-entry", {"timestamp": time.time(), "response": {"id": "old-response"}})
+
+    await cache.async_add_cache({"id": "fresh-response"}, dynamic_cache_object=dual, cache_key="shared-entry")
+
+    assert await cache.async_get_cache(dynamic_cache_object=dual, cache_key="shared-entry") == {"id": "fresh-response"}
+
+
+@pytest.mark.asyncio
 async def test_scoped_ttl_reaches_redis_when_batching_is_configured(
     monkeypatch: pytest.MonkeyPatch, redis_response_cache_clients: tuple[MagicMock, MagicMock]
 ) -> None:
