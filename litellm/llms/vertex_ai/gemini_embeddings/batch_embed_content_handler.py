@@ -5,7 +5,7 @@ Google AI Studio /batchEmbedContents Embeddings Endpoint
 import functools
 import json
 from asyncio import CancelledError
-from collections.abc import Awaitable, Callable, Generator, Iterable, Mapping, Sequence
+from collections.abc import Awaitable, Callable, Coroutine, Generator, Iterable, Mapping, Sequence
 from contextlib import contextmanager
 from typing import TYPE_CHECKING, Final, Literal, Protocol
 
@@ -265,7 +265,7 @@ class GoogleBatchEmbeddings(VertexLLM):
         client: HTTPHandler | None = None,
         extra_headers: dict | None = None,
         drop_params: bool = False,
-    ) -> EmbeddingResponse:
+    ) -> EmbeddingResponse | Coroutine[object, object, EmbeddingResponse]:
         _auth_header, vertex_project = self._ensure_access_token(
             credentials=vertex_credentials,
             project_id=vertex_project,

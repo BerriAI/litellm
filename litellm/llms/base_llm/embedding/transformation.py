@@ -2,7 +2,7 @@ import base64
 import itertools
 import struct
 from abc import ABC, abstractmethod
-from collections.abc import Mapping, Sequence
+from collections.abc import Coroutine, Mapping, Sequence
 from typing import TYPE_CHECKING, Any, Final
 
 import httpx
@@ -150,6 +150,20 @@ def with_base64_embeddings(response: EmbeddingResponse) -> EmbeddingResponse:
             ]
         }
     )
+
+
+async def _with_base64_embeddings_once_resolved(
+    pending: Coroutine[object, object, EmbeddingResponse],
+) -> EmbeddingResponse:
+    return with_base64_embeddings(await pending)
+
+
+def with_base64_embedding_result(
+    response: EmbeddingResponse | Coroutine[object, object, EmbeddingResponse],
+) -> EmbeddingResponse | Coroutine[object, object, EmbeddingResponse]:
+    if isinstance(response, EmbeddingResponse):
+        return with_base64_embeddings(response)
+    return _with_base64_embeddings_once_resolved(response)
 
 
 class BaseEmbeddingConfig(BaseConfig, ABC):

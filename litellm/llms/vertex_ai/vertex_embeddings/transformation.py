@@ -1,6 +1,6 @@
 import types
 from collections.abc import Mapping
-from typing import Final, Literal, cast  # noqa: TID251  # extra_body carries raw fields the TypedDict lacks
+from typing import ClassVar, Final, Literal, cast  # noqa: TID251  # extra_body carries raw fields the TypedDict lacks
 
 from pydantic import TypeAdapter
 from typing_extensions import ReadOnly, TypedDict
@@ -46,6 +46,8 @@ class VertexAITextEmbeddingConfig(LiteLLMBaseModel):
         title: Optional(str) The title of the document to be embedded. (only valid with task_type=RETRIEVAL_DOCUMENT).
     """
 
+    servable_encoding_formats: ClassVar[tuple[str, ...]] = ("float", "base64")
+
     auto_truncate: bool | None = None
     task_type: (
         Literal[
@@ -88,6 +90,7 @@ class VertexAITextEmbeddingConfig(LiteLLMBaseModel):
             k: v
             for k, v in class_attributes.items()
             if not k.startswith("__")
+            and k != "servable_encoding_formats"
             and not isinstance(
                 v,
                 (
@@ -100,8 +103,8 @@ class VertexAITextEmbeddingConfig(LiteLLMBaseModel):
             and v is not None
         }
 
-    def get_supported_openai_params(self):
-        return ["dimensions"]
+    def get_supported_openai_params(self) -> list[str]:  # mutable-ok: the provider configuration API returns a list
+        return ["dimensions", "encoding_format"]
 
     def map_openai_params(
         self, non_default_params: Mapping[str, object], optional_params: dict[str, object], kwargs: dict[str, object]

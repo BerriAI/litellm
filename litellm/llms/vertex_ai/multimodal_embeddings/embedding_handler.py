@@ -1,5 +1,5 @@
 import json
-from collections.abc import Mapping
+from collections.abc import Coroutine, Mapping
 from typing import Final, Literal
 
 import httpx
@@ -53,7 +53,7 @@ class VertexMultimodalEmbedding(VertexLLM):
         aembedding: bool | None = False,
         timeout: float | httpx.Timeout | None = 300,
         client=None,
-    ) -> EmbeddingResponse:
+    ) -> EmbeddingResponse | Coroutine[object, object, EmbeddingResponse]:
         _auth_header, vertex_project = self._ensure_access_token(
             credentials=vertex_credentials,
             project_id=vertex_project,
