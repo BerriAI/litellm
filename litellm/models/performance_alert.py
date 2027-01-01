@@ -68,23 +68,27 @@ class PerformanceAlertThresholds(BaseModel):
 DEFAULT_THRESHOLDS: Final = PerformanceAlertThresholds()
 
 
-class ResourceWindow(BaseModel):
-    """One resource's totals for the evaluated day, and summed over the seven days before it."""
-
+class RequestCounts(BaseModel):
     model_config = ConfigDict(frozen=True, extra="forbid")
 
-    resource_id: str = Field(min_length=1, max_length=1024)
-    spend: float = Field(allow_inf_nan=False)
-    base_spend: float = Field(allow_inf_nan=False)
     requests: int = Field(ge=0, le=MAX_ALERT_ID)
     base_requests: int = Field(ge=0, le=MAX_ALERT_ID)
     failed: int = Field(ge=0, le=MAX_ALERT_ID)
     base_failed: int = Field(ge=0, le=MAX_ALERT_ID)
+    active_days: int = Field(ge=0, le=BASELINE_DAYS)
+
+
+class ResourceWindow(RequestCounts):
+    """One resource's totals for the evaluated day, and summed over the seven days before it."""
+
+    gateway_http: RequestCounts | None = None
+    resource_id: str = Field(min_length=1, max_length=1024)
+    spend: float = Field(allow_inf_nan=False)
+    base_spend: float = Field(allow_inf_nan=False)
     response_ms: int = Field(ge=0, le=MAX_ALERT_ID)
     timed: int = Field(ge=0, le=MAX_ALERT_ID)
     base_response_ms: int = Field(ge=0, le=MAX_ALERT_ID)
     base_timed: int = Field(ge=0, le=MAX_ALERT_ID)
-    active_days: int = Field(ge=0, le=BASELINE_DAYS)
     timed_days: int = Field(ge=0, le=BASELINE_DAYS)
 
 
@@ -282,7 +286,7 @@ def _slower_responses(window: ResourceWindow, threshold: AlertThreshold) -> tupl
     return (current, baseline) if triggered else None
 
 
-def _more_failures(window: ResourceWindow, threshold: AlertThreshold) -> tuple[float, float] | None:
+def _more_failures(window: RequestCounts, threshold: AlertThreshold) -> tuple[float, float] | None:
     current: Final = min(1.0, _ratio(window.failed, window.requests))
     baseline: Final = min(1.0, _ratio(window.base_failed, window.base_requests))
     triggered: Final = (
@@ -301,11 +305,16 @@ def detect(
     day: date,
     thresholds: PerformanceAlertThresholds = DEFAULT_THRESHOLDS,
 ) -> tuple[AlertDetection, ...]:
+    reliability: Final = window.gateway_http if scope == "gateway" else window
     checks: Final[tuple[tuple[AlertType, tuple[float, float] | None, int], ...]] = (
         ("spend", _spend_spike(window, thresholds.spend), window.requests),
         ("traffic", _traffic_spike(window, thresholds.traffic), window.requests),
         ("latency", _slower_responses(window, thresholds.latency), window.timed),
-        ("reliability", _more_failures(window, thresholds.reliability), window.requests),
+        (
+            "reliability",
+            _more_failures(reliability, thresholds.reliability) if reliability is not None else None,
+            reliability.requests if reliability is not None else 0,
+        ),
     )
     return tuple(
         _alert(scope, window, day, kind, found[0], found[1], sample_size)

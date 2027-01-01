@@ -290,6 +290,12 @@ async def test_daily_history_matches_scope_and_weighted_metrics(
     )
     try:
         for day in ("2025-12-24", "2025-12-25", "2026-01-01", "2026-01-02"):
+            if scope == "gateway":
+                write_rows(
+                    'INSERT INTO "LiteLLM_DailyGatewayRequests" (date, category, route, successful_requests,'
+                    " failed_requests, updated_at) VALUES (%s, 'mcp', %s, 9, 1, now())",
+                    (day, marker),
+                )
             for deployment, count in (("a", 2), ("b", 8)):
                 write_rows(
                     insert,
@@ -306,7 +312,8 @@ async def test_daily_history_matches_scope_and_weighted_metrics(
                         count,
                     ),
                 )
-        for kind, expected in (("spend", 10), ("traffic", 10), ("latency", 680), ("reliability", 0.2)):
+        reliability: Final = 0.1 if scope == "gateway" else 0.2
+        for kind, expected in (("spend", 10), ("traffic", 10), ("latency", 680), ("reliability", reliability)):
             detection: Final = AlertDetection.model_validate(
                 {
                     **alerts.detection(kind).model_dump(),
@@ -329,6 +336,8 @@ async def test_daily_history_matches_scope_and_weighted_metrics(
             assert listed.status_code == 200, listed.text
             assert AlertViewPage.model_validate_json(listed.content).data[0] == view
     finally:
+        if scope == "gateway":
+            write_rows('DELETE FROM "LiteLLM_DailyGatewayRequests" WHERE route=%s', (marker,))
         write_rows(
             sql.SQL("DELETE FROM {} WHERE model IN (%s, %s)").format(sql.Identifier(table)),
             (marker + "a", marker + "b"),
