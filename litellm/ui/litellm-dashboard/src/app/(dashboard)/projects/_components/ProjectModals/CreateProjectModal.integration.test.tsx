@@ -323,4 +323,26 @@ describe("CreateProjectModal submit payload", () => {
     expect(await screen.findByRole("alert")).toHaveTextContent("Database unavailable");
     expect(nameInput).toHaveValue("My Project");
   });
+
+  it("shows server errors for unrendered container fields in the inline alert instead of hiding them", async () => {
+    const user = userEvent.setup();
+    mutateAsync.mockRejectedValueOnce(
+      new ApiError("Validation failed", 422, {
+        detail: [
+          { loc: ["body", "model_rpm_limit"], msg: "RPM limit must be positive" },
+          { loc: ["body", "metadata"], msg: "Metadata key is invalid" },
+        ],
+      }),
+    );
+
+    renderWithProviders(<CreateProjectModal isOpen onClose={vi.fn()} />);
+
+    const nameInput = screen.getByLabelText("Project Name");
+    fireEvent.change(nameInput, { target: { value: "My Project" } });
+    await pickTeam(user);
+    await submit(user);
+
+    expect(await screen.findByRole("alert")).toHaveTextContent("RPM limit must be positive");
+    expect(nameInput).toHaveValue("My Project");
+  });
 });

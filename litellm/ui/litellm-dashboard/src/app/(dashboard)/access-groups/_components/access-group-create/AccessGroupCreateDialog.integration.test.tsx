@@ -285,4 +285,22 @@ describe("AccessGroupCreateDialog", () => {
     expect(await screen.findByRole("alert")).toHaveTextContent("Backend unavailable");
     expect(cancelButton).toBeEnabled();
   });
+
+  it("shows server errors for mcp_tool_permissions in the inline alert instead of hiding them", async () => {
+    const user = userEvent.setup();
+    renderDialog({
+      createAccessGroup: vi.fn().mockRejectedValueOnce(
+        new ApiError("Validation failed", 422, {
+          detail: [{ loc: ["body", "mcp_tool_permissions"], msg: "Invalid tool permission entry" }],
+        }),
+      ),
+    });
+
+    const nameInput = screen.getByLabelText("Group Name");
+    fireEvent.change(nameInput, { target: { value: "prod-models" } });
+    await user.click(screen.getByRole("button", { name: "Create Group" }));
+
+    expect(await screen.findByRole("alert")).toHaveTextContent("Invalid tool permission entry");
+    expect(nameInput).toHaveValue("prod-models");
+  });
 });

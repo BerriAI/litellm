@@ -29,11 +29,6 @@ const PROJECT_SERVER_FIELD_MAP: Record<string, keyof ProjectFormValues> = {
   max_budget: "max_budget",
   blocked: "isBlocked",
   guardrails: "guardrails",
-  model_rpm_limit: "modelLimits",
-  model_tpm_limit: "modelLimits",
-  model_itpm_limit: "modelLimits",
-  model_otpm_limit: "modelLimits",
-  metadata: "metadata",
 };
 
 const ADVANCED_PROJECT_FIELDS: readonly (keyof ProjectFormValues)[] = [

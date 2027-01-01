@@ -43,7 +43,6 @@ const ACCESS_GROUP_SERVER_FIELD_MAP: Record<string, keyof AccessGroupCreateFormV
   description: "description",
   access_model_names: "modelIds",
   access_mcp_server_ids: "mcpServerIds",
-  mcp_tool_permissions: "mcpToolPermissions",
   access_agent_ids: "agentIds",
   access_skill_names: "skillNames",
   access_vector_store_ids: "vectorStoreIds",
