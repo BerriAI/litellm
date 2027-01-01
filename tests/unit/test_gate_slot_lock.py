@@ -245,7 +245,7 @@ def test_non_integer_slot_count_warns_and_falls_back_to_default(tmp_path: Path) 
     assert b"LITELLM_GATE_SLOTS" in proc.stderr
 
 
-def test_killed_holder_releases_its_slot_for_the_next_contender(tmp_path: Path) -> None:
+def test_slot_stays_locked_until_the_command_dies_after_wrapper_is_killed(tmp_path: Path) -> None:
     lock_dir = tmp_path / "locks"
     holder_started = tmp_path / "holder.started"
     never = tmp_path / "never"
@@ -257,9 +257,14 @@ def test_killed_holder_releases_its_slot_for_the_next_contender(tmp_path: Path) 
     )
     try:
         assert _wait_until(holder_started.exists, 10)
+        holder.kill()
+        assert holder.wait(timeout=10) == -signal.SIGKILL
+        with (lock_dir / "slot-0.lock").open("rb") as probe:
+            with pytest.raises(BlockingIOError):
+                fcntl.flock(probe, fcntl.LOCK_EX | fcntl.LOCK_NB)
     finally:
         _terminate_group(holder)
-    holder.wait(timeout=10)
+        holder.wait(timeout=10)
     after = subprocess.run(
         [sys.executable, str(HELPER), sys.executable, "-c", "print('freed')"],
         env=env,
