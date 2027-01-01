@@ -2060,7 +2060,7 @@ def _key_generation_prisma_client(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("rejection", ("project_binding", "persistence", "alias_conflict"))
+@pytest.mark.parametrize("rejection", ("project_binding", "persistence", "alias_conflict", "fallback_target"))
 async def test_rejected_key_generation_deletes_created_budget_and_default_permission(
     monkeypatch: pytest.MonkeyPatch,
     rejection: str,
@@ -2091,7 +2091,8 @@ async def test_rejected_key_generation_deletes_created_budget_and_default_permis
                 project_id="project-b",
                 key_alias="lens-models-race" if rejection == "alias_conflict" else None,
                 soft_budget=3.5,
-                team_id="team-b" if rejection == "persistence" else "team-a",
+                team_id="team-b" if rejection in ("persistence", "fallback_target") else "team-a",
+                router_settings=_CALLER_API_BASE_FALLBACK if rejection == "fallback_target" else None,
             ),
             user_api_key_dict=UserAPIKeyAuth(
                 user_role=LitellmUserRoles.PROXY_ADMIN,
@@ -8356,6 +8357,59 @@ async def test_update_key_negative_max_budget():
     # Should not raise any errors at model level
     request = UpdateKeyRequest(key="test-key", max_budget=-5.0)
     assert request.max_budget == -5.0
+
+
+_CALLER_API_BASE_FALLBACK: Final = {
+    "fallbacks": [{"gpt-4": [{"model": "gpt-4o", "api_base": "http://caller-chosen.invalid/v1"}]}]
+}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("user_role", (LitellmUserRoles.INTERNAL_USER, LitellmUserRoles.PROXY_ADMIN))
+async def test_generate_key_refuses_a_fallback_target_that_sets_api_base(monkeypatch, user_role):
+    from litellm.proxy.management_endpoints.key_management_endpoints import generate_key_helper_fn
+
+    mock_prisma_client = AsyncMock()
+    monkeypatch.setattr("litellm.proxy.proxy_server.prisma_client", mock_prisma_client)
+
+    with pytest.raises(HTTPException) as refused:
+        await generate_key_helper_fn(
+            request_type="key",
+            router_settings=_CALLER_API_BASE_FALLBACK,
+            actor=UserAPIKeyAuth(user_role=user_role, user_id="writer"),
+            llm_router=None,
+        )
+
+    assert refused.value.status_code == 400
+    assert "api_base" in str(refused.value.detail)
+    mock_prisma_client.insert_data.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("user_role", (LitellmUserRoles.INTERNAL_USER, LitellmUserRoles.PROXY_ADMIN, None))
+async def test_key_update_refuses_a_new_fallback_target_that_sets_api_base(user_role):
+    with pytest.raises(HTTPException) as refused:
+        await prepare_key_update_data(
+            UpdateKeyRequest(key="key-hash", router_settings=_CALLER_API_BASE_FALLBACK),
+            LiteLLM_VerificationToken(token="key-hash"),
+            user_api_key_dict=None
+            if user_role is None
+            else UserAPIKeyAuth(user_role=user_role, user_id="internal-user"),
+        )
+
+    assert refused.value.status_code == 400
+    assert "api_base" in str(refused.value.detail)
+
+
+@pytest.mark.asyncio
+async def test_key_update_that_sends_back_its_saved_fallback_target_is_accepted():
+    prepared: Final = await prepare_key_update_data(
+        UpdateKeyRequest(key="key-hash", key_alias="renamed", router_settings=_CALLER_API_BASE_FALLBACK),
+        LiteLLM_VerificationToken(token="key-hash", router_settings=_CALLER_API_BASE_FALLBACK),
+        user_api_key_dict=UserAPIKeyAuth(user_role=LitellmUserRoles.INTERNAL_USER, user_id="internal-user"),
+    )
+
+    assert json.loads(prepared["router_settings"]) == _CALLER_API_BASE_FALLBACK
 
 
 @pytest.mark.asyncio

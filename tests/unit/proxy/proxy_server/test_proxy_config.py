@@ -7372,6 +7372,35 @@ async def test_ProxyConfig__get_hierarchical_router_settings_key_shadows_team_en
     team_lookup.assert_not_called()
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("source", ("key", "team"))
+@pytest.mark.parametrize("user_role", ("internal_user", None, "proxy_admin"))
+async def test_ProxyConfig__get_hierarchical_router_settings_drops_api_base_from_a_saved_fallback_target(
+    monkeypatch, source, user_role
+):
+    """A key or team fallback target that sets api_base would send the fallback deployment's own key to a URL
+    whoever saved it picked, so the settings lookup the router reads keeps the target's model and drops the field."""
+    unsafe = {"model": "fallback-group", "api_base": "http://caller-chosen.invalid/v1"}
+    settings = {"fallbacks": [{"primary-group": [unsafe, "fallback-group"]}]}
+    monkeypatch.setattr("litellm.proxy.proxy_server.general_settings", {})
+    monkeypatch.setattr("litellm.proxy.proxy_server.llm_router", None)
+    monkeypatch.setattr(
+        "litellm.proxy.proxy_server.get_team_object",
+        AsyncMock(return_value=SimpleNamespace(router_settings=settings)),
+    )
+    fake_key = SimpleNamespace(
+        router_settings=settings if source == "key" else None, team_id="team-1", user_role=user_role
+    )
+
+    out = await ProxyConfig()._get_hierarchical_router_settings(
+        user_api_key_dict=fake_key,
+        prisma_client=None,
+        proxy_logging_obj=None,
+    )
+
+    assert out == {"fallbacks": [{"primary-group": [{"model": "fallback-group"}, "fallback-group"]}]}
+
+
 # ---------------------------------------------------------------------------
 # ProxyConfig._add_router_settings_from_db_config
 # ---------------------------------------------------------------------------

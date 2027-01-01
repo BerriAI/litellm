@@ -11470,6 +11470,140 @@ async def test_new_team_positive_budgets_accepted():
 
 
 @pytest.mark.asyncio
+async def test_new_team_refuses_a_fallback_target_that_sets_api_base():
+    from litellm.proxy._types import LiteLLM_UserTable, NewTeamRequest
+    from litellm.proxy.management_endpoints.team_endpoints import new_team
+
+    team_request = NewTeamRequest(
+        team_alias="fallback-target-team",
+        router_settings={
+            "fallbacks": [{"gpt-4": [{"model": "gpt-4o", "api_base": "http://caller-chosen.invalid/v1"}]}]
+        },
+    )
+
+    with (
+        patch("litellm.proxy.proxy_server.prisma_client") as mock_prisma,
+        patch("litellm.proxy.proxy_server.user_api_key_cache") as mock_cache,
+        patch("litellm.proxy.proxy_server._license_check") as mock_license,
+        patch("litellm.proxy.proxy_server.llm_router", None),
+    ):
+        mock_prisma.db.litellm_teamtable.count = AsyncMock(return_value=0)
+        mock_license.is_team_count_over_limit.return_value = False
+        mock_prisma.get_data = AsyncMock(return_value=None)
+        mock_cache.async_get_cache = AsyncMock(return_value=LiteLLM_UserTable(user_id="internal-user"))
+        mock_prisma.db.litellm_teamtable.create = AsyncMock()
+        _wire_team_create_tx(mock_prisma)
+
+        with pytest.raises(ProxyException) as refused:
+            await new_team(
+                data=team_request,
+                http_request=MagicMock(spec=Request),
+                user_api_key_dict=UserAPIKeyAuth(
+                    user_role=LitellmUserRoles.INTERNAL_USER, user_id="internal-user", models=[]
+                ),
+            )
+
+    assert str(refused.value.code) == "400"
+    assert "api_base" in str(refused.value.message)
+    mock_prisma.db.litellm_teamtable.create.assert_not_awaited()
+
+
+
+@pytest.mark.asyncio
+async def test_new_team_from_default_team_params_keeps_the_admin_configured_fallback_target(monkeypatch):
+    from litellm.proxy._types import LiteLLM_UserTable, NewTeamRequest
+    from litellm.proxy.management_endpoints.team_endpoints import new_team
+
+    configured: Final = {"fallbacks": [{"gpt-4": [{"model": "gpt-4o", "api_base": "http://admin-configured.invalid/v1"}]}]}
+    monkeypatch.setattr(litellm, "default_team_params", {"router_settings": configured})
+
+    with (
+        patch("litellm.proxy.proxy_server.prisma_client") as mock_prisma,
+        patch("litellm.proxy.proxy_server.user_api_key_cache") as mock_cache,
+        patch("litellm.proxy.proxy_server._license_check") as mock_license,
+        patch("litellm.proxy.proxy_server.llm_router", None),
+        patch(
+            "litellm.proxy.management_endpoints.team_endpoints.enforce_all_proxy_mcp_servers_grant_is_admin_only",
+            AsyncMock(side_effect=RuntimeError("reached the step after the fallback check")),
+        ),
+    ):
+        mock_prisma.db.litellm_teamtable.count = AsyncMock(return_value=0)
+        mock_license.is_team_count_over_limit.return_value = False
+        mock_prisma.get_data = AsyncMock(return_value=None)
+        mock_cache.async_get_cache = AsyncMock(return_value=LiteLLM_UserTable(user_id="scim"))
+
+        with pytest.raises(ProxyException) as stopped:
+            await new_team(
+                data=NewTeamRequest(team_alias="scim-group", router_settings=configured),
+                http_request=MagicMock(spec=Request),
+                user_api_key_dict=UserAPIKeyAuth(token="", key_alias="litellm.scim"),
+            )
+
+    assert "reached the step after the fallback check" in str(stopped.value.message)
+
+_SAVED_TEAM_FALLBACK_TARGET: Final = {"model": "gpt-4o", "api_base": "http://caller-chosen.invalid/v1"}
+
+
+async def _update_team_with_saved_fallback_target(router_settings: dict[str, object]) -> AsyncMock:
+    from litellm.proxy._types import UpdateTeamRequest
+    from litellm.proxy.management_endpoints.team_endpoints import update_team
+
+    with (
+        patch("litellm.proxy.proxy_server.prisma_client") as mock_prisma_client,
+        patch("litellm.proxy.proxy_server.llm_router", None),
+        patch("litellm.proxy.proxy_server.user_api_key_cache"),
+        patch("litellm.proxy.proxy_server.proxy_logging_obj"),
+        patch("litellm.proxy.proxy_server.litellm_proxy_admin_name", "admin"),
+        patch("litellm.proxy.management_endpoints.team_endpoints.cache_team_object", new_callable=AsyncMock),
+    ):
+        existing_team = MagicMock()
+        existing_team.model_dump.return_value = {
+            "team_id": "fallback-team",
+            "team_alias": "fallback-team",
+            "router_settings": {"fallbacks": [{"gpt-4": [_SAVED_TEAM_FALLBACK_TARGET]}]},
+        }
+        mock_prisma_client.db.litellm_teamtable.find_unique = AsyncMock(return_value=existing_team)
+        updated_team = MagicMock()
+        updated_team.team_id = "fallback-team"
+        updated_team.model_dump.return_value = {"team_id": "fallback-team"}
+        mock_prisma_client.db.litellm_teamtable.update = AsyncMock(return_value=updated_team)
+        mock_prisma_client.jsonify_team_object = MagicMock(side_effect=lambda db_data: db_data)
+
+        await update_team(
+            data=UpdateTeamRequest(team_id="fallback-team", team_alias="renamed", router_settings=router_settings),
+            http_request=MagicMock(spec=Request),
+            user_api_key_dict=UserAPIKeyAuth(user_role=LitellmUserRoles.PROXY_ADMIN, user_id="admin"),
+        )
+    return mock_prisma_client.db.litellm_teamtable.update
+
+
+@pytest.mark.asyncio
+async def test_update_team_that_sends_back_its_saved_fallback_target_is_accepted(
+    disable_audit_logging_for_mocked_team,
+):
+    update: Final = await _update_team_with_saved_fallback_target(
+        {"fallbacks": [{"gpt-4": [_SAVED_TEAM_FALLBACK_TARGET]}]}
+    )
+
+    update.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_update_team_refuses_a_new_fallback_target_that_sets_an_aws_role_even_for_a_proxy_admin(
+    disable_audit_logging_for_mocked_team,
+):
+    added: Final = {"model": "bedrock-claude", "aws_role_name": "caller-chosen-role"}
+
+    with pytest.raises(ProxyException) as refused:
+        await _update_team_with_saved_fallback_target(
+            {"fallbacks": [{"gpt-4": [_SAVED_TEAM_FALLBACK_TARGET, added]}]}
+        )
+
+    assert str(refused.value.code) == "400"
+    assert "aws_role_name" in str(refused.value.message)
+
+
+@pytest.mark.asyncio
 async def test_new_team_with_router_settings(mock_db_client, mock_admin_auth):
     """
     Test that /team/new correctly handles router_settings by:

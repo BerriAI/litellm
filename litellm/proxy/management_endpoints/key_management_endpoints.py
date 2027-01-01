@@ -103,6 +103,10 @@ from litellm.proxy.auth.auth_utils import (
 )
 from litellm.proxy.auth.customer_hierarchy_auth import validate_required_customer_headers_metadata
 from litellm.proxy.auth.master_key_boot_check import SALT_KEY_ENV_VAR
+from litellm.proxy.auth.router_settings_fallbacks import (
+    RouterSettingsFallbackRefused,
+    reject_unsafe_router_settings_fallbacks,
+)
 from litellm.proxy.auth.user_api_key_auth import user_api_key_auth
 from litellm.proxy.chat_store import PrismaChatStore
 from litellm.proxy.common_utils.cache_invalidation_pubsub import (
@@ -2238,7 +2242,7 @@ async def _common_key_generation_helper(
             actor=user_api_key_dict,
             key_writer=grants_writer or key_writer,
         )
-    except (KeyProjectBindingError, KeyPersistenceError, KeyAliasConflictError):
+    except (KeyProjectBindingError, KeyPersistenceError, KeyAliasConflictError, RouterSettingsFallbackRefused):
         if prisma_client is not None:
             if created_object_permission_id is not None:
                 await ObjectPermissionRepository(prisma_client).table.delete(
@@ -3690,6 +3694,16 @@ async def prepare_key_update_data(
             effective_settings,
             team_id=data.team_id if "team_id" in data.model_fields_set else existing_key_row.team_id,
             prisma_client=prisma_client,
+            llm_router=llm_router,
+        )
+    if data.router_settings is not None:
+        reject_unsafe_router_settings_fallbacks(
+            data.router_settings,
+            stored_row=existing_key_row,
+            team_id=data.team_id if "team_id" in data.model_fields_set else existing_key_row.team_id,
+            admits_stored_credential_name=user_api_key_dict is not None
+            and user_api_key_dict.user_role == LitellmUserRoles.PROXY_ADMIN,
+            general_settings=_general_settings(),
             llm_router=llm_router,
         )
     excluded_fields: Final = (
@@ -6347,6 +6361,13 @@ async def generate_key_helper_fn(
         router_settings,
         team_id=team_id,
         prisma_client=prisma_client,
+        llm_router=llm_router,
+    )
+    reject_unsafe_router_settings_fallbacks(
+        router_settings,
+        team_id=team_id,
+        admits_stored_credential_name=actor is not None and actor.user_role == LitellmUserRoles.PROXY_ADMIN,
+        general_settings=_general_settings(),
         llm_router=llm_router,
     )
 

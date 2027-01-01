@@ -1479,7 +1479,7 @@ def request_fallback_model_names(request_body: Mapping[str, object]) -> tuple[st
     )
 
 
-def _reject_url_valued_fallback_target(value: str) -> None:
+def reject_url_valued_fallback_target(value: str) -> None:
     allowed_hosts: Final = getattr(litellm, "provider_url_destination_allowed_hosts", []) or []
     for candidate in provider_url_destination_candidates(value):
         if not candidate.lower().startswith(("http://", "https://")):
@@ -1700,9 +1700,9 @@ def is_request_body_safe(
             )
             target_model = target.get("model")
             if isinstance(target_model, str):
-                _reject_url_valued_fallback_target(target_model)
+                reject_url_valued_fallback_target(target_model)
         elif isinstance(target, str):
-            _reject_url_valued_fallback_target(target)
+            reject_url_valued_fallback_target(target)
     for user_config_params in _iter_user_config_litellm_params(request_body.get("user_config")):
         _reject_client_chosen_federation(user_config_params, manages_deployments=manages_deployments)
     _reject_user_config_credential_names(

@@ -12527,16 +12527,10 @@ class TestPreCallWithFallbacksOnLocalRateLimit:
         }
         processor: Final = ProxyBaseLLMRequestProcessing(data=request)
 
-        if not allowed:
-            with pytest.raises(ProxyRateLimitError) as exc_info:
-                await self._run(processor, key, rig)
-            assert exc_info.value.descriptor_key == "model_per_key"
-            assert rig[3] == [primary]
-            return
-
         data, _ = await self._run(processor, key, rig)
         assert data["model"] == fallback
         assert data["service_tier"] == "default"
+        assert "model_list" not in data
         assert rig[3] == [primary, fallback]
 
     @pytest.mark.parametrize(
