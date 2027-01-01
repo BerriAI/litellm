@@ -623,6 +623,7 @@ def _apply_client_disconnect_metadata(
     if not is_str_keyed_dict(target_metadata):
         return
     target_metadata["client_disconnected"] = True
+    target_metadata["status"] = "failure"
     target_metadata["error_information"] = dict(error_information)
 
 

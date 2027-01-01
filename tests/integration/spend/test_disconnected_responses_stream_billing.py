@@ -106,7 +106,7 @@ def test_a_responses_stream_cut_mid_answer_bills_the_input_and_cache_tokens_anth
             seconds=70,
         )
         row: Final = rows[0]
-        assert row["status"] == "success", row
+        assert row["status"] == "failure", row
         assert row["prompt_tokens"] == UNCACHED_INPUT_TOKENS + CACHE_READ_TOKENS + CACHE_WRITE_TOKENS, row
         assert float(str(row["spend"])) == pytest.approx(
             UNCACHED_INPUT_TOKENS * INPUT_RATE
@@ -224,7 +224,7 @@ def test_a_native_responses_stream_cut_before_any_output_bills_the_usage_openai_
         )
         row: Final = rows[0]
         assert (row["status"], row["prompt_tokens"], row["completion_tokens"]) == (
-            "success",
+            "failure",
             OPENAI_INPUT_TOKENS,
             OPENAI_OUTPUT_TOKENS,
         ), row
