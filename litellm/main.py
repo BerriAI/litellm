@@ -8871,7 +8871,7 @@ def speech(
             optional_params=optional_params,
             voice=voice,
             drop_params=False,
-            kwargs=kwargs,
+            kwargs={**kwargs, "stream": stream_audio} if custom_llm_provider == "gnani" else kwargs,
         )
 
     logging_obj: Final[LiteLLMLoggingObj] = cast(LiteLLMLoggingObj, kwargs.get("litellm_logging_obj"))
@@ -9151,6 +9151,13 @@ def speech(
         custom_llm_provider in ("gnani", "gradium", "openrouter", "opencode")
         and text_to_speech_provider_config is not None
     ):
+        from litellm.llms.gnani.text_to_speech.streaming import GnaniStreamingTextToSpeechConfig
+
+        speech_config: Final = (
+            GnaniStreamingTextToSpeechConfig(_REQUEST_KWARGS_ADAPTER.validate_python(optional_params))
+            if custom_llm_provider == "gnani" and stream_audio
+            else text_to_speech_provider_config
+        )
         if api_base is not None:
             litellm_params_dict["api_base"] = api_base
         if api_key is not None:
@@ -9161,7 +9168,7 @@ def speech(
                 model=model,
                 input=input,
                 voice=voice if isinstance(voice, str) else None,
-                text_to_speech_provider_config=text_to_speech_provider_config,
+                text_to_speech_provider_config=speech_config,
                 text_to_speech_optional_params=optional_params,
                 custom_llm_provider=custom_llm_provider,
                 litellm_params=litellm_params_dict,

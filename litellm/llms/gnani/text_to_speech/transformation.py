@@ -1,6 +1,6 @@
 from collections.abc import Mapping
 from types import MappingProxyType
-from typing import TYPE_CHECKING, Final, TypeAlias
+from typing import TYPE_CHECKING, ClassVar, Final, TypeAlias
 
 import httpx
 
@@ -77,8 +77,13 @@ def _caller_fields(kwargs: Mapping[str, object]) -> Mapping[str, object]:
     return {key: value for key in _CALLER_FIELDS if (value := extra_body.get(key, kwargs.get(key))) is not None}
 
 
-def _audio_config(model: str, response_format: str, caller_config: object) -> Mapping[str, object]:
-    mapped: Final = _AUDIO_CONFIGS[response_format]
+def _audio_config(model: str, response_format: str | None, caller_config: object) -> Mapping[str, object]:
+    if response_format is None and caller_config is not None:
+        native_config: Final = as_str_mapping(caller_config)
+        if native_config is None:
+            raise BadRequestError(message="Gnani audio_config must be an object", model=model, llm_provider="gnani")
+        return native_config
+    mapped: Final = _AUDIO_CONFIGS[response_format or _DEFAULT_RESPONSE_FORMAT]
     if caller_config is None:
         return {**mapped}
     native: Final = as_str_mapping(caller_config)
@@ -116,6 +121,8 @@ def _media_type(raw_response: httpx.Response) -> str:
 
 
 class GnaniTextToSpeechConfig(BaseTextToSpeechConfig):
+    endpoint: ClassVar[str] = "inference"
+
     def get_supported_openai_params(self, model: str) -> list[str]:  # mutable-ok: BaseTextToSpeechConfig declares list
         return ["voice", "response_format", "speed"]
 
@@ -166,7 +173,11 @@ class GnaniTextToSpeechConfig(BaseTextToSpeechConfig):
             **({"language": fields["language"]} if "language" in fields else {}),
             "audio_config": _audio_config(
                 model,
-                response_format if isinstance(response_format, str) and supported_format else _DEFAULT_RESPONSE_FORMAT,
+                response_format
+                if isinstance(response_format, str) and supported_format
+                else None
+                if caller_kwargs.get("stream") is True and response_format is None
+                else _DEFAULT_RESPONSE_FORMAT,
                 fields.get("audio_config"),
             ),
             **({"speed": speed} if sends_speed else {}),
@@ -192,9 +203,9 @@ class GnaniTextToSpeechConfig(BaseTextToSpeechConfig):
         api_base: str | None,
         litellm_params: dict[str, object],  # mutable-ok: signature fixed by BaseTextToSpeechConfig
     ) -> str:
-        return join_api_base(
-            api_base or get_secret_str("GNANI_API_BASE") or "https://api.vachana.ai", "api/v1/tts/inference"
-        )
+        base: Final = (api_base or get_secret_str("GNANI_API_BASE") or "https://api.vachana.ai").rstrip("/")
+        root: Final = base.removesuffix("/api/v1/tts/inference").removesuffix("/api/v1/tts/sse")
+        return join_api_base(root, f"api/v1/tts/{self.endpoint}")
 
     def transform_text_to_speech_request(
         self,
