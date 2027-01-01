@@ -1,12 +1,13 @@
 import json
 import os
-from collections.abc import Mapping, Sequence
+from collections.abc import Collection, Mapping, Sequence
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Final, cast  # noqa: TID251  # spread dict loses the role literal without a cast
 
 import httpx
 from pydantic import TypeAdapter
 
+from litellm._logging import WarningLogger, verbose_logger
 from litellm.exceptions import AuthenticationError
 from litellm.litellm_core_utils.core_helpers import as_object_list, as_str_mapping
 from litellm.litellm_core_utils.prompt_templates.common_utils import (
@@ -20,7 +21,7 @@ from litellm.litellm_core_utils.prompt_templates.json_schema_utils import (
 )
 from litellm.llms.anthropic.chat.transformation import AnthropicConfig
 from litellm.llms.openai.common_utils import decoded_json_object
-from litellm.llms.openai.openai import OpenAIConfig
+from litellm.llms.openai.openai import OpenAIConfig, openaiOSeriesConfig
 from litellm.types.llms.openai import AllMessageValues, ChatCompletionToolCallChunk
 from litellm.types.utils import ModelResponse
 
@@ -215,25 +216,59 @@ class GithubCopilotConfig(OpenAIConfig):
         """
         Get supported OpenAI parameters for GitHub Copilot.
 
-        For Claude models that support extended thinking (Claude 4 family and Claude 3-7), includes thinking and reasoning_effort parameters.
-        For other models, returns standard OpenAI parameters (which may include reasoning_effort for o-series models).
+        For reasoning-capable Copilot models (Claude, Gemini, Mai, etc.), includes reasoning_effort.
+        For Claude models that support extended thinking (Claude 4 family and Claude 3-7), also includes thinking.
+        For other models, returns standard OpenAI parameters (which may include reasoning_effort for o-series and GPT-5 models).
         """
         from litellm.utils import supports_reasoning
 
         # Get base OpenAI parameters
         base_params: Final = super().get_supported_openai_params(model)
 
-        # Add Claude-specific parameters for models that support extended thinking
-        if "claude" in model.lower() and supports_reasoning(
+        model_supports_reasoning: Final = supports_reasoning(
+            model=model,
+            custom_llm_provider="github_copilot",
+        ) or supports_reasoning(
             model=model.lower(),
-        ):
-            if "thinking" not in base_params:
+        )
+        if model_supports_reasoning:
+            if "claude" in model.lower() and "thinking" not in base_params:
                 base_params.append("thinking")
-            # reasoning_effort is not included by parent for Claude models, so add it
             if "reasoning_effort" not in base_params:
                 base_params.append("reasoning_effort")
 
         return base_params
+
+    def map_openai_params(
+        self,
+        non_default_params: dict[str, object],
+        optional_params: dict[str, object],
+        model: str,
+        drop_params: bool,
+        *,
+        reasoning_drop_logger: WarningLogger = verbose_logger,
+        declared_reasoning_efforts: Collection[str] | None = None,
+        allowed_openai_params: Collection[str] = (),
+    ) -> dict:
+        mapped: Final = super().map_openai_params(
+            non_default_params=non_default_params,
+            optional_params=optional_params,
+            model=model,
+            drop_params=drop_params,
+            reasoning_drop_logger=reasoning_drop_logger,
+            declared_reasoning_efforts=declared_reasoning_efforts,
+            allowed_openai_params=allowed_openai_params,
+        )
+        reasoning_effort: Final = non_default_params.get("reasoning_effort")
+        if (
+            reasoning_effort is not None
+            and "reasoning_effort" not in mapped
+            and not openaiOSeriesConfig.is_model_o_series_model(model=model)
+            and not self._routes_to_gpt_5_config(model)
+            and "reasoning_effort" in self.get_supported_openai_params(model)
+        ):
+            mapped["reasoning_effort"] = reasoning_effort
+        return mapped
 
     def _determine_initiator(self, messages: list[AllMessageValues]) -> str:
         """
