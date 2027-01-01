@@ -115,6 +115,14 @@ class BaseLLMModelInfo(ABC):
         """
         return None
 
+    def get_model_without_api_route(self, model: str) -> str:
+        """
+        Drops the part of `model` that only picks which of the provider's APIs serves the call, as `responses/` does
+        for OpenAI. The routed name shares the plain model's prices and limits unless it has a cost map row of its
+        own. The default returns `model` unchanged, for a provider whose model names carry no API route.
+        """
+        return model
+
     def lists_served_model_ids(self) -> bool:
         return False
 

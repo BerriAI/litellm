@@ -352,6 +352,9 @@ def _http_get_with_ssl_verify(url: str, headers: Mapping[str, str], ssl_verify: 
     return client.client.get(url=url, headers=headers, timeout=litellm.request_timeout)
 
 
+_RESPONSES_API_ROUTE: Final = "responses/"
+
+
 class OpenAIGPTConfig(BaseLLMModelInfo, BaseConfig):
     """
     Reference: https://platform.openai.com/docs/api-reference/chat/create
@@ -1239,6 +1242,11 @@ class OpenAIGPTConfig(BaseLLMModelInfo, BaseConfig):
             type(self).get_models is OpenAIGPTConfig.get_models
             and type(self).discover_models is OpenAIGPTConfig.discover_models
         )
+
+    def get_model_without_api_route(self, model: str) -> str:
+        if type(self) is not OpenAIGPTConfig:
+            return super().get_model_without_api_route(model)
+        return model.removeprefix(_RESPONSES_API_ROUTE)
 
     def discover_models(
         self, litellm_params: Mapping[str, object] | None = None
