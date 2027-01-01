@@ -1,4 +1,5 @@
 import time
+from typing import Final
 
 import httpx
 import pytest
@@ -294,3 +295,95 @@ def test_real_budget_wordings_still_cluster_as_budget_exceeded(message: str) -> 
 @pytest.mark.parametrize("message", ["budget then exceeded", "exceeded the limit\nbudget unaffected", "exceededbudge"])
 def test_exceeded_without_a_following_budget_on_the_same_line_is_not_budget(message: str) -> None:
     assert normalize_error(Exception(message), "400", message) == "400_INVALID_REQUEST"
+
+
+@pytest.mark.parametrize(
+    ("exc", "expected"),
+    [
+        (
+            litellm.BadRequestError(
+                "AnthropicException - tools.0.name: 'Overloaded' is not a valid tool name",
+                llm_provider="anthropic",
+                model="claude",
+            ),
+            "400_INVALID_REQUEST",
+        ),
+        (
+            litellm.NotFoundError("AnthropicException - model: claude-Overloaded", llm_provider="anthropic", model="c"),
+            "404_RESOURCE_NOT_FOUND",
+        ),
+        (
+            litellm.BadRequestError(
+                "tools.0.name: 'connection reset' is not a valid tool name", llm_provider="anthropic", model="c"
+            ),
+            "400_INVALID_REQUEST",
+        ),
+        (
+            litellm.BadRequestError(
+                "Unexpected value `Request timed out` for the `anthropic-beta` header",
+                llm_provider="anthropic",
+                model="c",
+            ),
+            "400_INVALID_REQUEST",
+        ),
+        (
+            litellm.BadRequestError(
+                "AnthropicException - model: claude-Overloaded",
+                llm_provider="anthropic",
+                model="c",
+                response=httpx.Response(status_code=499, request=httpx.Request("POST", "https://example.invalid")),
+            ),
+            "400_INVALID_REQUEST",
+        ),
+        (
+            litellm.BadRequestError(
+                "OpenAIException - tools[0].function.name: 'Overloaded' is not a valid name",
+                llm_provider="openai",
+                model="gpt",
+                body={"code": "invalid_value"},
+            ),
+            "400_INVALID_REQUEST",
+        ),
+        (
+            litellm.BadRequestError(
+                "OpenAIException - Unsupported parameter: 'request_timeout'",
+                llm_provider="openai",
+                model="gpt",
+                body={"code": "unsupported_parameter"},
+            ),
+            "400_INVALID_REQUEST",
+        ),
+    ],
+    ids=[
+        "400-overloaded",
+        "404-overloaded",
+        "400-connection-reset",
+        "400-timed-out",
+        "499-overloaded",
+        "400-text-code-overloaded",
+        "400-text-code-timeout",
+    ],
+)
+def test_a_4xx_whose_text_names_a_provider_failure_keeps_the_code_of_its_class(exc: Exception, expected: str) -> None:
+    assert StandardLoggingPayloadSetup.get_error_information(exc)["normalized_error"] == expected
+
+
+def test_a_4xx_known_only_by_its_response_status_is_not_an_overload() -> None:
+    overloaded_499: Final = httpx.HTTPStatusError(
+        "Overloaded", request=_RESPONSE.request, response=httpx.Response(499, request=_RESPONSE.request)
+    )
+    info: Final = StandardLoggingPayloadSetup.get_error_information(overloaded_499)
+    assert (info["error_code"], info["normalized_error"]) == ("499", "UNCLASSIFIED")
+
+
+@pytest.mark.parametrize(
+    "exc",
+    [
+        litellm.APIError(408, "Overloaded", llm_provider="anthropic", model="c"),
+        litellm.RateLimitError("Overloaded", llm_provider="anthropic", model="c"),
+        litellm.InternalServerError("Overloaded", llm_provider="anthropic", model="c"),
+    ],
+    ids=["408", "429", "500"],
+)
+def test_a_408_429_or_5xx_whose_text_says_overloaded_is_still_an_overload(exc: Exception) -> None:
+    assert StandardLoggingPayloadSetup.get_error_information(exc)["normalized_error"] == "503_PROVIDER_OVERLOADED"

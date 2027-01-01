@@ -10,8 +10,14 @@
 //! - The debug text is always attached; Python passes it on some branches only.
 //! - No family rule turns a status into a class; the shared status table owns that. So a
 //!   Vertex 502 is a `BadGatewayError` and an OpenAI-family 403 is a `PermissionDeniedError`.
-//!   Three rules read the status only to gate a text match, as Python does: the standalone
-//!   `429`, Vertex's wrapped 429 behind a 5xx, and Cohere's rules for failures with no status.
+//!   Some rules read the status only to gate a text match, as Python does: the standalone
+//!   `429`, Vertex's wrapped 429 behind a 5xx, Cohere's rules for failures with no status,
+//!   Anthropic's rules, which leave a 4xx to its status, and the timeout markers, which skip
+//!   a 4xx other than 408.
+//! - The status table answers a 4xx it does not name with a 400 `BadRequestError`. Python's
+//!   table raises a 402 as `PaymentRequiredError`, and its `BadRequestError` for another
+//!   unnamed 4xx (a 409, a 422) carries the provider's status, while its Anthropic 400 and 413
+//!   branch reports 400. Rust has no public kind for a payment failure.
 //! - A timeout text marker on an HTTP failure keeps the upstream response. Python's `Timeout`
 //!   carries none.
 //! - Every family matches and reports the redacted text. Python's OpenAI mapper builds the
@@ -56,7 +62,7 @@ pub use original::{ExceptionFamily, OriginalException, TimeoutPhase};
 pub use public::{MappedFailure, PublicError, UpstreamResponse};
 pub use status::classify as classify_status;
 
-use rules::{Rule, contains_any, first_match};
+use rules::{Rule, contains_any, first_match, is_client_error};
 
 const TIMEOUT_MARKERS: &[&str] = &[
     "Request Timeout Error",
@@ -143,7 +149,8 @@ fn classify(
 ) -> (PublicError, &'static str) {
     const TIMEOUT: PublicError = PublicError::Timeout { status: 408 };
     if matches!(original, OriginalException::Timeout { .. })
-        || contains_any(&mapping.error_str, TIMEOUT_MARKERS)
+        || ((!is_client_error(mapping.status) || mapping.status == Some(408))
+            && contains_any(&mapping.error_str, TIMEOUT_MARKERS))
     {
         return (TIMEOUT, "");
     }
@@ -238,13 +245,27 @@ fn extra_information(context: &ExceptionContext, api_base: Option<&str>) -> Stri
 
 #[cfg(test)]
 mod testing {
-    use super::Mapping;
+    use super::{ExceptionContext, Mapping, OriginalException, PublicError, exception_type};
 
     pub(super) fn mapping(status: Option<u16>, text: &str) -> Mapping {
         Mapping {
             status,
             error_str: text.into(),
         }
+    }
+
+    /// The class the whole mapper gives `provider`'s HTTP answer.
+    pub(super) fn mapped_answer(provider: &str, status: u16, body: &str) -> PublicError {
+        let context = ExceptionContext {
+            custom_llm_provider: provider.into(),
+            ..ExceptionContext::default()
+        };
+        let original = OriginalException::Http {
+            status,
+            body: body.into(),
+            headers: Vec::new(),
+        };
+        exception_type(&context, None, &original).error
     }
 }
 
@@ -342,13 +363,26 @@ mod tests {
     #[case::read_operation("The read operation timed out")]
     fn timeout_markers_win_over_every_family(
         #[case] marker: &str,
-        #[values("mistral", "vertex_ai", "cohere", "reducto")] provider: &str,
+        #[values("mistral", "vertex_ai", "cohere", "anthropic", "reducto")] provider: &str,
+        #[values(408, 500, 503)] status: u16,
     ) {
-        let body = format!("rate limit invalid api token {marker}");
+        let body = format!("rate limit invalid api token Overloaded {marker}");
         assert_eq!(
-            mapped(provider, &http(429, &body)).error,
+            mapped(provider, &http(status, &body)).error,
             PublicError::Timeout { status: 408 }
         );
+    }
+
+    #[rstest::rstest]
+    #[case::bad_request(400, PublicError::BadRequest)]
+    #[case::not_found(404, PublicError::NotFound)]
+    fn a_client_error_quoting_a_timeout_marker_keeps_its_status_class(
+        #[case] status: u16,
+        #[case] expected: PublicError,
+        #[values("anthropic", "reducto")] provider: &str,
+    ) {
+        let body = "Unexpected value(s) `Request timed out` for the `anthropic-beta` header.";
+        assert_eq!(mapped(provider, &http(status, body)).error, expected);
     }
 
     #[test]
@@ -383,9 +417,9 @@ mod tests {
 
     #[test]
     fn a_timeout_marker_on_a_response_keeps_the_response() {
-        let failure = mapped("reducto", &http(429, "Request timed out"));
+        let failure = mapped("reducto", &http(500, "Request timed out"));
         assert_eq!(failure.error, PublicError::Timeout { status: 408 });
-        assert_eq!(failure.upstream, upstream(429, "Request timed out"));
+        assert_eq!(failure.upstream, upstream(500, "Request timed out"));
     }
 
     #[test]

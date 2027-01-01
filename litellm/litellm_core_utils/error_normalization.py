@@ -197,6 +197,11 @@ _STATUS_CODE_MAP: Final[Mapping[str, str]] = MappingProxyType(
 
 _OVERLOADED_STATUS_CODE: Final = "529"
 
+# A 4xx other than 408 and 429 can repeat what the request carried (a tool or model name), so its text must not
+# file it under a bucket that blames the provider.
+_REJECTED_REQUEST_STATUSES: Final = frozenset(str(status) for status in range(400, 500) if status not in (408, 429))
+_PROVIDER_FAILURES: Final = frozenset((PROVIDER_OVERLOADED, PROVIDER_CONNECTION_ERROR, UPSTREAM_TIMEOUT))
+
 _INTERNAL_STATE_EXCEPTIONS: Final[tuple[type[BaseException], ...]] = (
     TypeError,
     KeyError,
@@ -250,6 +255,13 @@ def _classify_by_class(exc: Exception) -> str | None:
     return None
 
 
+def _http_status(exc: Exception, status_code: str) -> str:
+    """The exception's own HTTP status. ``status_code`` holds its ``code`` first, which an OpenAI-style body sets to
+    a text code such as ``invalid_value``."""
+    own_status: Final = getattr(exc, "status_code", None)
+    return str(own_status) if isinstance(own_status, int) else status_code
+
+
 def normalize_error(exc: Exception | None, status_code: str, message: str) -> str | None:
     """
     Return a stable cluster key for ``exc``. ``status_code`` and ``message`` are the values
@@ -264,7 +276,10 @@ def normalize_error(exc: Exception | None, status_code: str, message: str) -> st
     by_message: Final = (
         BUDGET_EXCEEDED if _exceeded_before_budget(message) else _classify_by_message(message, _MESSAGE_PATTERNS)
     )
-    if by_message is not None:
+    blames_the_provider_for_a_rejected_request: Final = (
+        by_message in _PROVIDER_FAILURES and _http_status(exc, status_code) in _REJECTED_REQUEST_STATUSES
+    )
+    if by_message is not None and not blames_the_provider_for_a_rejected_request:
         return by_message
     if status_code == _OVERLOADED_STATUS_CODE:
         return PROVIDER_OVERLOADED

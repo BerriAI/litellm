@@ -531,6 +531,20 @@ fn first_pattern(patterns: &[(Regex, NormalizedError)], message: &str) -> Option
         .map(|(_, code)| *code)
 }
 
+/// The message buckets that blame the provider, which a 4xx's text must not pick.
+const PROVIDER_FAILURES: &[NormalizedError] = &[
+    NormalizedError::ProviderOverloaded,
+    NormalizedError::ProviderConnectionError,
+    NormalizedError::UpstreamTimeout,
+];
+
+/// `_REJECTED_REQUEST_STATUSES` on `_http_status`: a 4xx other than 408 and 429, whose message can
+/// repeat what the request carried (a tool or model name). For a Rust gateway provider failure,
+/// `code` is the numeric status of its mapped class, which can differ from the provider's status.
+fn is_rejected_request(code: &str) -> bool {
+    matches!(code.as_bytes(), [b'4', b'0'..=b'9', b'0'..=b'9']) && !matches!(code, "408" | "429")
+}
+
 /// `PROVIDER_REQUEST_ID_HEADERS` in `litellm/constants.py`, in the order they are preferred.
 const PROVIDER_REQUEST_ID_HEADERS: &[&str] = &[
     "x-amzn-requestid",
@@ -586,7 +600,9 @@ impl LoggedException {
             true => Some(NormalizedError::BudgetExceeded),
             false => first_pattern(&MESSAGE_PATTERNS, &self.message),
         };
-        if let Some(code) = by_message {
+        if let Some(code) = by_message
+            .filter(|code| !(PROVIDER_FAILURES.contains(code) && is_rejected_request(&self.code)))
+        {
             return code;
         }
         if self.code == "529" {
@@ -871,6 +887,88 @@ mod tests {
         #[case] expected: bool,
     ) {
         assert_eq!(is_thinking_binding_mismatch(&text), expected);
+    }
+
+    #[rstest]
+    #[case::bad_request_naming_overloaded(
+        provider(
+            ExceptionClass::BadRequest,
+            "400",
+            "litellm.BadRequestError: AnthropicException - tools.0.name: 'Overloaded' is not a valid tool name"
+        ),
+        NormalizedError::InvalidRequest
+    )]
+    #[case::not_found_naming_overloaded(
+        provider(
+            ExceptionClass::NotFound,
+            "404",
+            "litellm.NotFoundError: AnthropicException - model: claude-Overloaded"
+        ),
+        NormalizedError::ResourceNotFound
+    )]
+    #[case::bad_request_naming_a_connection_error(
+        provider(
+            ExceptionClass::BadRequest,
+            "400",
+            "litellm.BadRequestError: tools.0.name: 'connection reset' is not a valid tool name"
+        ),
+        NormalizedError::InvalidRequest
+    )]
+    #[case::bad_request_naming_a_timeout(
+        provider(
+            ExceptionClass::BadRequest,
+            "400",
+            "litellm.BadRequestError: Unexpected value `Request timed out` for the `anthropic-beta` header"
+        ),
+        NormalizedError::InvalidRequest
+    )]
+    #[case::client_closed_naming_overloaded(
+        provider(
+            ExceptionClass::BadRequest,
+            "499",
+            "litellm.BadRequestError: AnthropicException - model: claude-Overloaded"
+        ),
+        NormalizedError::InvalidRequest
+    )]
+    fn a_4xx_whose_text_names_a_provider_failure_keeps_the_code_of_its_class(
+        #[case] exception: LoggedException,
+        #[case] expected: NormalizedError,
+    ) {
+        assert_eq!(exception.normalized_error(), expected);
+    }
+
+    #[rstest]
+    fn a_4xx_whose_text_names_a_request_bucket_keeps_that_bucket() {
+        let exception = provider(
+            ExceptionClass::BadRequest,
+            "400",
+            "litellm.BadRequestError: missing required parameter: messages",
+        );
+        assert_eq!(
+            exception.normalized_error(),
+            NormalizedError::MissingRequiredParameter
+        );
+    }
+
+    #[rstest]
+    #[case::request_timeout(provider(ExceptionClass::Api, "408", "litellm.APIError: Overloaded"))]
+    #[case::rate_limit(provider(
+        ExceptionClass::RateLimit,
+        "429",
+        "litellm.RateLimitError: Overloaded"
+    ))]
+    #[case::internal_server(provider(
+        ExceptionClass::InternalServer,
+        "500",
+        "litellm.InternalServerError: Overloaded"
+    ))]
+    fn a_408_429_or_5xx_whose_text_says_overloaded_is_still_an_overload(
+        #[case] exception: LoggedException,
+    ) {
+        assert_eq!(
+            exception.normalized_error(),
+            NormalizedError::ProviderOverloaded
+        );
     }
 
     #[rstest]
