@@ -5,6 +5,7 @@ CustomLogger that compresses inbound Anthropic Messages requests and fulfills
 litellm_content_retrieve tool calls server-side via the typed agentic loop plan.
 """
 
+import functools
 import itertools
 import time
 import uuid
@@ -39,11 +40,7 @@ from litellm.types.integrations.custom_logger import (
     AgenticLoopRequestPatch,
 )
 from litellm.types.utils import CallTypes
-from litellm.utils import (
-    ModelInfoLookupMiss,
-    catalog_with_runtime_registrations,
-    lookup_model_info_for_registration,
-)
+from litellm.utils import own_token_limit_applies
 
 LITELLM_CONTENT_RETRIEVE_TOOL_NAME: Final = "litellm_content_retrieve"
 _CACHE_TTL_SECONDS: Final = 15 * 60
@@ -110,15 +107,10 @@ def _context_window(model: str, model_info: Mapping[str, object]) -> int:
     return _ASSUMED_CONTEXT_WINDOW if limit is None else limit
 
 
-def _window_is_known(model: str, model_info: Mapping[str, object]) -> bool:
-    if isinstance(model_info.get("max_input_tokens"), int):
-        return True
-    mapped: Final = lookup_model_info_for_registration(model, None)
-    if isinstance(mapped, ModelInfoLookupMiss):
-        return False
-    row: Final = catalog_with_runtime_registrations().get(mapped["key"])
-    limit: Final = None if row is None else row.get("max_input_tokens")
-    return isinstance(limit, int) and limit > 0
+def _window_is_known(model: str, custom_llm_provider: str | None, model_info: Mapping[str, object]) -> bool:
+    return isinstance(model_info.get("max_input_tokens"), int) or not own_token_limit_applies(
+        model, custom_llm_provider, "max_input_tokens"
+    )
 
 
 def _compression_savings_from_counts(
@@ -255,7 +247,9 @@ class CompressionInterceptionLogger(CustomLogger):
         # from the character cut on a request that would overflow a known window and the tool call input every
         # pass that drops tool exchanges now counts.
         context_window: Final = _context_window(catalog_model, model_info)
-        window_is_known: Final = _window_is_known(catalog_model, model_info)
+        window_is_known: Final = functools.cache(
+            functools.partial(_window_is_known, catalog_model, optional_str(custom_llm_provider), model_info)
+        )
         reads_back: Final = not _is_github_copilot(model, kwargs)
         left_whole_until_overflow: Final = reads_back and (
             not self._route_answers_retrieval(model, kwargs)
@@ -297,18 +291,18 @@ class CompressionInterceptionLogger(CustomLogger):
             trigger=max(self.compression_trigger, context_window)
             if left_whole_until_overflow
             else self.compression_trigger,
-            cuts_by_characters=reads_back and (window_is_known or not left_whole_until_overflow),
+            cuts_by_characters=reads_back and (not left_whole_until_overflow or window_is_known()),
         )
         still_overflows: Final = (
             not left_whole_until_overflow
-            and (reads_back or window_is_known)
             and _counts_past(first_pass.get("compressed_tokens"), context_window)
+            and (reads_back or window_is_known())
         )
         compressed: Final = (
             await compress_request(
                 drops_left_out_tool_exchanges=True,
                 trigger=self.compression_trigger,
-                cuts_by_characters=window_is_known,
+                cuts_by_characters=window_is_known(),
             )
             if still_overflows
             else first_pass

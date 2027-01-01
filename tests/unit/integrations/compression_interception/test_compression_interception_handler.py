@@ -1027,6 +1027,7 @@ _ONE_LINE_EXPORT_PAST_THE_ASSUMED_WINDOW: Final = "".join(f"record {i} shipped; 
     [
         ({"model": "openai/my-company-finetune"}, False),
         ({"model": "openrouter/anthropic/claude-sonnet-99"}, False),
+        ({"model": "openai/ft:gpt-4o-mini-2024-07-18:my-company::abc123"}, True),
         ({"model": "openai/my-company-finetune", "model_info": {"max_input_tokens": 128_000}}, True),
         (
             {
@@ -1040,13 +1041,15 @@ _ONE_LINE_EXPORT_PAST_THE_ASSUMED_WINDOW: Final = "".join(f"record {i} shipped; 
     ids=[
         "unmapped_model",
         "unmapped_model_with_a_family_default_window",
+        "fine_tune_of_a_mapped_model",
         "declared_window",
         "unmapped_github_copilot_model",
     ],
 )
 async def test_a_route_that_cannot_read_a_cut_back_cuts_a_long_line_only_past_a_known_window(
-    deployment: dict[str, object], cut_by_characters: bool
+    deployment: dict[str, object], cut_by_characters: bool, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    write_cost_map_field(monkeypatch, "ft:gpt-4o-mini-2024-07-18", "max_input_tokens", 128_000)
     Router(
         model_list=[
             {
