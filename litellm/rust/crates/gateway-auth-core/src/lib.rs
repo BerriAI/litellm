@@ -44,7 +44,7 @@ pub use public::{ErrorType, PublicDenial};
 pub use request::{Model, Request};
 pub use routes::{
     ExposedRoutes, ManagedRoute, MissingRouteGroup, RouteAllowlist, RouteGroup, RouteGroups,
-    RouteNotExposed, matches_wildcard,
+    RouteNotExposed, grants_public_route, matches_wildcard,
 };
 pub use settings::{Allowlists, HostFacts, Settings};
 pub use token::{KeyHash, MasterKey, Token};
