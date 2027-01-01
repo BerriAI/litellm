@@ -307,6 +307,29 @@ class TestToolParamsFollowTheModelMap:
 
         self._assert_tools_forwarded(config, model, "tools_map", tools_forwarded)
 
+    def test_the_narrower_wildcard_decides_when_a_broader_one_names_the_provider_twice(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setattr(litellm, "model_cost", dict(litellm.model_cost))
+        config: Final = self._registered_config("tools_map", monkeypatch)
+        _ = Router(
+            model_list=[
+                {
+                    "model_name": "broad",
+                    "litellm_params": {"model": "tools_map/*", "custom_llm_provider": "tools_map", "api_key": "fake"},
+                    "model_info": {"supports_function_calling": True},
+                },
+                {
+                    "model_name": "narrow",
+                    "litellm_params": {"model": "tools_map/v1-*", "api_key": "fake"},
+                    "model_info": {"supports_function_calling": False},
+                },
+            ]
+        )
+
+        self._assert_tools_forwarded(config, "v1-model", "tools_map", False)
+        self._assert_tools_forwarded(config, "v2-model", "tools_map", True)
+
     def test_a_row_the_map_cannot_read_drops_tools(self, monkeypatch: pytest.MonkeyPatch) -> None:
         monkeypatch.setitem(litellm.model_cost, "tools_map/unreadable-model", "not a model row")
         config: Final = self._registered_config("tools_map", monkeypatch)

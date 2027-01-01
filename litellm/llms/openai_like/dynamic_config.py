@@ -109,7 +109,14 @@ def _deployment_row_tool_support(model: str, provider_slug: str) -> bool | None:
         and (_wildcard_covers(key, name) or _wildcard_covers(key, f"{provider_slug}/{name}"))
         and (flag := _row_tool_flag(rows.get(key))) is not None
     }
-    return flags[max(flags, key=len)] if flags else None
+    doubled_prefix: Final = f"{provider_slug}/{provider_slug}/"
+    return (
+        flags[
+            max(flags, key=lambda key: (len(key.removeprefix(doubled_prefix).removeprefix(f"{provider_slug}/")), key))
+        ]
+        if flags
+        else None
+    )
 
 
 def _unlisted_chat_model_takes_tools(model: str, provider_slug: str) -> bool:
