@@ -1879,6 +1879,21 @@ class _AddsResponseHeader(CustomLogger):
         return response
 
 
+class _MasksThroughApplyGuardrail(CustomGuardrail):
+    def __init__(self, **kwargs):
+        super().__init__(guardrail_name="masks_through_apply_guardrail", **kwargs)
+
+    async def apply_guardrail(self, inputs, request_data, input_type, logging_obj=None):
+        return {**inputs, "texts": [text.replace("alice@example.com", "[MASKED]") for text in inputs.get("texts", [])]}
+
+
+class _MasksResponsesOutput(CustomLogger):
+    async def async_post_call_success_hook(self, data, user_api_key_dict, response):
+        for part in (part for item in response.output for part in getattr(item, "content", None) or ()):
+            part.text = part.text.replace("alice@example.com", "[MASKED]")
+        return response
+
+
 _PAUSED_STOP_DETAILS: Final = {"type": "max_tokens", "resumption": {"type": "available", "token": "state"}}
 
 
@@ -2004,7 +2019,30 @@ async def test_a_paused_answer_keeps_its_cut_off_text_and_token_when_no_content_
 
 
 @pytest.mark.asyncio
-async def test_a_paused_responses_api_answer_drops_its_cut_off_text_when_a_post_call_hook_runs(monkeypatch):
+async def test_a_masking_apply_guardrail_beside_a_logger_hook_masks_the_cut_off_text_in_place_and_keeps_the_token(
+    monkeypatch,
+):
+    answer = await _checked_paused_answer(
+        monkeypatch,
+        [_MasksThroughApplyGuardrail(event_hook=GuardrailEventHooks.post_call, default_on=True), _AddsResponseHeader()],
+    )
+
+    message = answer.choices[0].message
+    assert message.content == "Step one."
+    assert message.provider_specific_fields["incomplete_content"] == [
+        {"type": "incomplete_text", "text": " Then mail [MASKED]"}
+    ]
+    assert message.provider_specific_fields["stop_details"] == _PAUSED_STOP_DETAILS
+    assert answer._hidden_params["additional_headers"] == {"x-checked": "yes"}
+
+
+_PAUSED_RESPONSES_CUT_OFF_BLOCKS: Final = [
+    {"type": "incomplete_text", "text": " Then mail alice@example.com"},
+    {"type": "incomplete_tool_use", "tool_use_id": "toolu_1", "name": "send_mail", "partial_json": '{"to": "bo'},
+]
+
+
+def _paused_responses_api_answer():
     from litellm.types.llms.openai import ResponsesAPIResponse
 
     response = ResponsesAPIResponse(
@@ -2012,11 +2050,44 @@ async def test_a_paused_responses_api_answer_drops_its_cut_off_text_when_a_post_
     )
     response.provider_specific_fields = {
         "stop_details": copy.deepcopy(_PAUSED_STOP_DETAILS),
-        "incomplete_content": [{"type": "incomplete_text", "text": " Then mail alice@example.com"}],
+        "incomplete_content": copy.deepcopy(_PAUSED_RESPONSES_CUT_OFF_BLOCKS),
     }
+    return response
 
-    answer = await _checked_paused_answer(monkeypatch, [_AddsResponseHeader()], response)
 
+@pytest.mark.asyncio
+async def test_a_paused_responses_api_answer_keeps_its_cut_off_blocks_and_token_when_no_hook_changes_its_output(
+    monkeypatch,
+):
+    answer = await _checked_paused_answer(monkeypatch, [_AddsResponseHeader()], _paused_responses_api_answer())
+
+    assert answer.output == []
+    assert answer.provider_specific_fields == {
+        "stop_details": _PAUSED_STOP_DETAILS,
+        "incomplete_content": _PAUSED_RESPONSES_CUT_OFF_BLOCKS,
+    }
+    assert answer._hidden_params["additional_headers"] == {"x-checked": "yes"}
+
+
+@pytest.mark.asyncio
+async def test_a_hook_that_rewrites_a_paused_responses_api_answer_sees_and_returns_its_cut_off_blocks_as_output(
+    monkeypatch,
+):
+    answer = await _checked_paused_answer(monkeypatch, [_MasksResponsesOutput()], _paused_responses_api_answer())
+
+    message, call = answer.output
+    assert (message.type, message.status, [part.text for part in message.content]) == (
+        "message",
+        "incomplete",
+        [" Then mail [MASKED]"],
+    )
+    assert (call.type, call.status, call.call_id, call.name, call.arguments) == (
+        "function_call",
+        "incomplete",
+        "toolu_1",
+        "send_mail",
+        '{"to": "bo',
+    )
     assert answer.provider_specific_fields == {
         "stop_details": {"type": "max_tokens", "resumption": {"type": "unavailable"}}
     }

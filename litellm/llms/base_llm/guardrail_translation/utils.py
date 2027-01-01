@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import copy
 import json
+import uuid
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from itertools import chain
@@ -14,7 +15,7 @@ from typing import (
     cast,  # noqa: TID251  # a rebuilt chat row has no typed constructor across roles
 )
 
-from openai.types.responses import ResponseFunctionWebSearch
+from openai.types.responses import ResponseFunctionToolCall, ResponseFunctionWebSearch
 from pydantic import BaseModel, ConfigDict, TypeAdapter, ValidationError
 
 from litellm.llms.custom_httpx.sse_lines import split_sse_lines
@@ -22,7 +23,13 @@ from litellm.types.llms.anthropic import ANTHROPIC_SERVER_TOOL_USE_ID_PREFIX
 from litellm.types.llms.anthropic_messages.anthropic_response import AnthropicUsage
 from litellm.types.llms.gemini import GEMINI_SEARCH_TOOL_ID_PREFIX
 from litellm.types.llms.openai import AllMessageValues, ResponseAPIUsage
-from litellm.types.responses.main import hosted_web_tool_call, web_search_call_tool_id, with_hosted_web_tool_arguments
+from litellm.types.responses.main import (
+    GenericResponseOutputItem,
+    OutputText,
+    hosted_web_tool_call,
+    web_search_call_tool_id,
+    with_hosted_web_tool_arguments,
+)
 from litellm.types.utils import ChatCompletionMessageToolCall, Function
 
 _DECODED_JSON: Final = TypeAdapter(object)
@@ -383,14 +390,62 @@ def _message_with_cut_off_blocks(holder: object, fields: Mapping[object, object]
     }
 
 
-def _ordinary_cut_off_fields(holder: object, folds_blocks: bool) -> Mapping[str, object]:
+def _cut_off_output_text_item(item_type: str, item_id: str, text: str) -> GenericResponseOutputItem:
+    return GenericResponseOutputItem(
+        type=item_type,
+        id=item_id,
+        status="incomplete",
+        role="assistant",
+        content=[OutputText(type="output_text", text=text, annotations=[])],
+    )
+
+
+def _cut_off_function_call(block: Mapping[object, object]) -> ResponseFunctionToolCall:
+    from litellm.responses.litellm_completion_transformation.custom_tools import openai_shaped_tool_call_item_id
+
+    call_id: Final = _str_or_empty(block.get("tool_use_id"))
+    return ResponseFunctionToolCall(
+        type="function_call",
+        name=_str_or_empty(block.get("name")),
+        arguments=_str_or_empty(block.get("partial_json")),
+        call_id=call_id,
+        id=openai_shaped_tool_call_item_id("function_call", call_id),
+        status="incomplete",
+    )
+
+
+def _cut_off_output_items(fields: Mapping[object, object]) -> Iterator[BaseModel]:
+    from litellm.responses.litellm_completion_transformation.reasoning_items import mint_reasoning_item_id
+
+    thinking: Final = _joined(_cut_off_blocks(fields, "incomplete_thinking"), "thinking")
+    if thinking:
+        yield _cut_off_output_text_item("reasoning", mint_reasoning_item_id(), thinking)
+    text: Final = _joined(_cut_off_blocks(fields, "incomplete_text"), "text")
+    if text:
+        yield _cut_off_output_text_item("message", f"msg_{uuid.uuid4()}", text)
+    yield from map(_cut_off_function_call, _cut_off_blocks(fields, "incomplete_tool_use"))
+
+
+def _response_with_cut_off_blocks(holder: object, fields: Mapping[object, object]) -> Mapping[str, object]:
+    if not _has_field(holder, "output"):
+        return {}
+    added: Final = tuple(_cut_off_output_items(fields))
+    return {"output": list(chain(stream_item_items(holder, "output"), added))} if added else {}
+
+
+_Fold: TypeAlias = Callable[[object, Mapping[object, object]], Mapping[str, object]]
+
+
+def _ordinary_cut_off_fields(holder: object, fold: _Fold) -> Mapping[str, object]:
     fields: Final = _cut_off_fields(holder)
     if fields is None:
         return {}
-    return {
-        **(_message_with_cut_off_blocks(holder, fields) if folds_blocks else {}),
-        "provider_specific_fields": dict(_fields_without_cut_off_content(fields)),
-    }
+    return {**fold(holder, fields), "provider_specific_fields": dict(_fields_without_cut_off_content(fields))}
+
+
+def _answer_holders(response: object) -> tuple[tuple[object, _Fold], ...]:
+    messages: Final = tuple((message, _message_with_cut_off_blocks) for message in _chat_messages(response))
+    return (*messages, (response, _response_with_cut_off_blocks))
 
 
 _T = TypeVar("_T")
@@ -398,9 +453,8 @@ _T = TypeVar("_T")
 
 def as_ordinary_cut_off_answer(response: _T) -> _T:
     converted: Final = copy.deepcopy(response)
-    holders: Final = (*((message, True) for message in _chat_messages(converted)), (converted, False))
-    for holder, folds_blocks in holders:
-        for field, value in _ordinary_cut_off_fields(holder, folds_blocks).items():
+    for holder, fold in _answer_holders(converted):
+        for field, value in _ordinary_cut_off_fields(holder, fold).items():
             if isinstance(holder, dict):
                 holder[field] = value
             else:
@@ -419,8 +473,9 @@ def _message_answer(message: object) -> tuple[object, ...]:
     return tuple(stream_item_field(message, field) for field in _CHAT_ANSWER_FIELDS)
 
 
-def chat_answer(response: object) -> str:
-    return json.dumps(tuple(map(_message_answer, _chat_messages(response))), sort_keys=True, default=_json_default)
+def answer_fingerprint(response: object) -> str:
+    answer: Final = (tuple(map(_message_answer, _chat_messages(response))), stream_item_field(response, "output"))
+    return json.dumps(answer, sort_keys=True, default=_json_default)
 
 
 @dataclass(frozen=True, slots=True)
@@ -434,32 +489,32 @@ def _has_field(holder: object, field: str) -> bool:
     return field in holder if isinstance(holder, dict) else hasattr(holder, field)
 
 
-def _paused_fields(paused: object) -> tuple[_PausedField, ...]:
+def _paused_fields(paused: object, fold: _Fold) -> tuple[_PausedField, ...]:
     return tuple(
         _PausedField(field, copy.deepcopy(stream_item_field(paused, field)), _has_field(paused, field))
-        for field in _ordinary_cut_off_fields(paused, folds_blocks=True)
+        for field in _ordinary_cut_off_fields(paused, fold)
     )
 
 
 def _paused_field_writes(restored: object, paused: object) -> Iterator[tuple[object, _PausedField]]:
-    for message, paused_message in zip(_chat_messages(restored), _chat_messages(paused), strict=False):
-        for field in _paused_fields(paused_message):
-            yield message, field
+    for (holder, fold), (paused_holder, _) in zip(_answer_holders(restored), _answer_holders(paused), strict=False):
+        for field in _paused_fields(paused_holder, fold):
+            yield holder, field
 
 
 def with_paused_answer_restored(checked: _T, paused: object, checked_answer: str) -> _T:
-    if chat_answer(checked) != checked_answer:
+    if answer_fingerprint(checked) != checked_answer:
         return checked
     restored: Final = copy.deepcopy(checked)
-    for message, field in _paused_field_writes(restored, paused):
-        if isinstance(message, dict) and field.present:
-            message[field.name] = field.value
-        elif isinstance(message, dict) and field.name in message:
-            del message[field.name]
-        elif field.present and not isinstance(message, dict):
-            setattr(message, field.name, field.value)
-        elif not isinstance(message, dict) and hasattr(message, field.name):
-            delattr(message, field.name)
+    for holder, field in _paused_field_writes(restored, paused):
+        if isinstance(holder, dict) and field.present:
+            holder[field.name] = field.value
+        elif isinstance(holder, dict) and field.name in holder:
+            del holder[field.name]
+        elif field.present and not isinstance(holder, dict):
+            setattr(holder, field.name, field.value)
+        elif not isinstance(holder, dict) and hasattr(holder, field.name):
+            delattr(holder, field.name)
     return restored
 
 

@@ -282,8 +282,8 @@ from litellm.litellm_core_utils.token_counter import offload_token_count, usage_
 from litellm.litellm_core_utils.total_deadline import TotalTimeoutExpired
 from litellm.llms import load_guardrail_translation_mappings
 from litellm.llms.base_llm.guardrail_translation.utils import (
+    answer_fingerprint,
     as_ordinary_cut_off_answer,
-    chat_answer,
     has_cut_off_content,
     stream_item_field,
     stream_item_items,
@@ -2723,13 +2723,16 @@ def routes_through_apply_guardrail(callback: CustomGuardrail) -> bool:
 _GUARDRAIL_DATA: Final = TypeAdapter(dict[str, object])
 
 
-def _runs_a_post_call_hook_outside_apply_guardrail(data: Mapping[str, object], llm_router: Router | None) -> bool:
-    guardrail_callbacks, other_callbacks = _partition_post_call_callbacks()
-    if any(
+def _runs_a_post_call_logger_hook(other_callbacks: tuple[CustomLogger, ...]) -> bool:
+    return any(
         _overrides_hook(callback, "async_post_call_success_hook") or isinstance(callback, CustomLoggerV2)
         for callback in other_callbacks
-    ):
-        return True
+    )
+
+
+def _runs_a_post_call_guardrail_outside_apply_guardrail(
+    data: Mapping[str, object], llm_router: Router | None, guardrail_callbacks: tuple[CustomGuardrail, ...]
+) -> bool:
     pipeline_managed: Final = pipeline_managed_guardrail_names(data, "post_call")
     guardrail_data: Final = _GUARDRAIL_DATA.validate_python(
         check_and_merge_model_level_guardrails(data=dict(data), llm_router=llm_router)
@@ -2906,6 +2909,25 @@ class _PostCallGuardrails:
         if self.parallel_view is None:
             self.parallel_view = _REQUEST_FIELDS.validate_python(self.data)
         return self.parallel_view
+
+
+@dataclass(frozen=True, slots=True)
+class _PostCallV2Run:
+    fields: Mapping[Field, object]
+    facts: Callable[[], CallFacts]
+
+
+async def _with_cut_off_blocks_folded(
+    run: HookRun[_T], hooks_read_outside_apply_guardrail: Callable[[], bool], hooks: Callable[[], Awaitable[None]]
+) -> None:
+    if not (has_cut_off_content(run.response) and hooks_read_outside_apply_guardrail()):
+        await hooks()
+        return
+    paused: Final = run.response
+    run.hold(as_ordinary_cut_off_answer(paused))
+    checked_answer: Final = answer_fingerprint(run.response)
+    await hooks()
+    run.hold(with_paused_answer_restored(run.response, paused, checked_answer))
 
 
 def _merge_as_latest(
@@ -6003,68 +6025,87 @@ class ProxyLogging:
     ) -> LLMResponseTypes:
         from litellm.proxy.proxy_server import llm_router
 
-        if not (has_cut_off_content(response) and _runs_a_post_call_hook_outside_apply_guardrail(data, llm_router)):
-            return await self._post_call_success_hooks(data, response, user_api_key_dict, llm_router)
-        checked: Final = as_ordinary_cut_off_answer(response)
-        checked_answer: Final = chat_answer(checked)
-        hooked: Final = await self._post_call_success_hooks(data, checked, user_api_key_dict, llm_router)
-        return with_paused_answer_restored(hooked, response, checked_answer)
-
-    async def _post_call_success_hooks(
-        self,
-        data: dict[str, object],  # mutable-ok: guardrail_to_apply is written into the live request
-        response: LLMResponseTypes,
-        user_api_key_dict: UserAPIKeyAuth,
-        llm_router: Router | None,
-    ) -> LLMResponseTypes:
         run: Final[HookRun[LLMResponseTypes]] = HookRun(response=response)
-        pipeline_response: Final = await self._run_post_call_pipelines(
-            data=data,
-            user_api_key_dict=user_api_key_dict,
-            response=response,
-        )
-        run.adopt(pipeline_response)
-
-        pipeline_managed: Final = pipeline_managed_guardrail_names(data, "post_call")
-        request_view: Final = _REQUEST_FIELDS.validate_python(data)
         guardrail_callbacks, other_callbacks = _partition_post_call_callbacks()
-        guardrails: Final = _PostCallGuardrails(
-            data=data,
-            guardrail_data=check_and_merge_model_level_guardrails(data=data, llm_router=llm_router),
-            request_view=request_view,
-            pipeline_managed=pipeline_managed,
-            user_api_key_dict=user_api_key_dict,
+        v2: Final = (
+            _PostCallV2Run(
+                fields=with_sources(
+                    TokenDataCheckedFields(hook_fields(data, run, Field.response)),
+                    DERIVED_POST_CALL_SUCCESS_FIELDS,
+                    HookArgs(auth=user_api_key_dict, request=data),  # pyright: ignore[reportUnknownArgumentType]  # untyped legacy request dict
+                ),
+                facts=partial(post_call_facts, data, user_api_key_dict),
+            )
+            if any(isinstance(callback, CustomLoggerV2) for callback in other_callbacks)
+            else None
         )
-        if not any(isinstance(callback, CustomLoggerV2) for callback in other_callbacks):
-            await self._post_call_without_v2(run, guardrails, guardrail_callbacks, other_callbacks)
-            return run.response
-        fields: Final = with_sources(
-            TokenDataCheckedFields(hook_fields(data, run, Field.response)),
-            DERIVED_POST_CALL_SUCCESS_FIELDS,
-            HookArgs(auth=user_api_key_dict, request=data),  # pyright: ignore[reportUnknownArgumentType]  # untyped legacy request dict
+        await _with_cut_off_blocks_folded(
+            run,
+            partial(_runs_a_post_call_guardrail_outside_apply_guardrail, data, llm_router, guardrail_callbacks),
+            partial(self._post_call_guardrail_hooks, run, data, user_api_key_dict, llm_router, guardrail_callbacks, v2),
         )
-        facts: Final = partial(post_call_facts, data, user_api_key_dict)
-        await run_hook_subscribers(
-            hook_subscribers(Hook.post_call_success, guardrail_callbacks),
-            fields,
-            partial(self._post_call_guardrail_start, run, guardrails),
-            call=facts,
-        )
-        run.raise_flow_change()
-        await run_hook_subscribers(
-            hook_subscribers(Hook.post_call_success, other_callbacks),
-            fields,
-            partial(self._post_call_logger, run, data, user_api_key_dict),
-            call=facts,
+        await _with_cut_off_blocks_folded(
+            run,
+            partial(_runs_a_post_call_logger_hook, other_callbacks),
+            partial(self._post_call_logger_hooks, run, data, user_api_key_dict, other_callbacks, v2),
         )
         return run.response
 
-    async def _post_call_without_v2(
+    async def _post_call_guardrail_hooks(
+        self,
+        run: HookRun[LLMResponseTypes],
+        data: dict[str, object],  # mutable-ok: guardrail_to_apply is written into the live request
+        user_api_key_dict: UserAPIKeyAuth,
+        llm_router: Router | None,
+        guardrail_callbacks: tuple[CustomGuardrail, ...],
+        v2: "_PostCallV2Run | None",
+    ) -> None:
+        run.adopt(
+            await self._run_post_call_pipelines(data=data, user_api_key_dict=user_api_key_dict, response=run.response)
+        )
+        guardrails: Final = _PostCallGuardrails(
+            data=data,
+            guardrail_data=check_and_merge_model_level_guardrails(data=data, llm_router=llm_router),
+            request_view=_REQUEST_FIELDS.validate_python(data),
+            pipeline_managed=pipeline_managed_guardrail_names(data, "post_call"),
+            user_api_key_dict=user_api_key_dict,
+        )
+        if v2 is None:
+            await self._post_call_guardrails_without_v2(run, guardrails, guardrail_callbacks)
+            return
+        await run_hook_subscribers(
+            hook_subscribers(Hook.post_call_success, guardrail_callbacks),
+            v2.fields,
+            partial(self._post_call_guardrail_start, run, guardrails),
+            call=v2.facts,
+        )
+        run.raise_flow_change()
+
+    async def _post_call_logger_hooks(
+        self,
+        run: HookRun[LLMResponseTypes],
+        data: dict[str, object],  # mutable-ok: forwarded to each logger's hook
+        user_api_key_dict: UserAPIKeyAuth,
+        other_callbacks: tuple[CustomLogger, ...],
+        v2: "_PostCallV2Run | None",
+    ) -> None:
+        if v2 is not None:
+            await run_hook_subscribers(
+                hook_subscribers(Hook.post_call_success, other_callbacks),
+                v2.fields,
+                partial(self._post_call_logger, run, data, user_api_key_dict),
+                call=v2.facts,
+            )
+            return
+        for callback in other_callbacks:
+            if _overrides_hook(callback, "async_post_call_success_hook"):
+                await self._post_call_logger(run, data, user_api_key_dict, callback, None)
+
+    async def _post_call_guardrails_without_v2(
         self,
         run: HookRun[LLMResponseTypes],
         guardrails: "_PostCallGuardrails",
         guardrail_callbacks: tuple[CustomGuardrail, ...],
-        other_callbacks: tuple[CustomLogger, ...],
     ) -> None:
         flagged: Final = tuple((callback, adapter_for(callback).parallel) for callback in guardrail_callbacks)
         for callback, is_parallel in flagged:
@@ -6080,9 +6121,6 @@ class ProxyLogging:
             if raised is not None:
                 raise raised
         run.raise_flow_change()
-        for callback in other_callbacks:
-            if _overrides_hook(callback, "async_post_call_success_hook"):
-                await self._post_call_logger(run, guardrails.data, guardrails.user_api_key_dict, callback, None)
 
     def _post_call_guardrail_start(
         self, run: HookRun[LLMResponseTypes], guardrails: "_PostCallGuardrails", callback: object, request: object
