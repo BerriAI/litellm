@@ -366,6 +366,19 @@ def _ignored_caller_trace_id(span: "OtelSpan | None") -> str | None:
     return None if trace_id is None else format(trace_id, "032x")
 
 
+def _caller_trace_id_in_tracestate(headers: Mapping[str, object]) -> str | None:
+    """The trace id of the original caller that a proxy ignoring context propagation wrote into the ``tracestate``
+    of a call it sent upstream, when that upstream calls the proxy back with it."""
+    tracestate: Final = headers.get("tracestate")
+    if not isinstance(tracestate, str) or str_to_bool(os.getenv("OTEL_IGNORE_CONTEXT_PROPAGATION")) is not True:
+        return None
+    try:
+        from litellm.integrations.otel.model.config import caller_trace_id_in_tracestate, ignores_context_propagation
+    except ImportError:
+        return None
+    return caller_trace_id_in_tracestate(tracestate) if ignores_context_propagation() else None
+
+
 def add_otel_trace_id_to_request(
     data: dict[str, object], _metadata_variable_name: str, parent_otel_span: "OtelSpan | None"
 ) -> None:
@@ -3065,7 +3078,9 @@ class LiteLLMProxyRequestSetup:
         if "litellm_trace_id" not in data:
             traceparent: Final = normalized_headers.get("traceparent")
             if isinstance(traceparent, str):
-                trace_id_from_traceparent: Final = _trace_id_from_traceparent(traceparent)
+                trace_id_from_traceparent: Final = _caller_trace_id_in_tracestate(
+                    normalized_headers
+                ) or _trace_id_from_traceparent(traceparent)
                 # The caller's metadata wins over the header fallback unless
                 # both carry the same id: stamping the root field then claims
                 # nothing the caller did not already ask for, and keeps the
