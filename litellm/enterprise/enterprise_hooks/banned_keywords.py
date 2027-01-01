@@ -74,7 +74,7 @@ class ENTERPRISE_BannedKeywords(CustomLogger):
         for word in self.banned_keywords_list:
             if word in ("", None):
                 continue
-            if word in test_str.lower():
+            if word.lower() in test_str.lower():
                 raise HTTPException(
                     status_code=400,
                     detail={"error": f"Keyword banned. Keyword={word}"},
