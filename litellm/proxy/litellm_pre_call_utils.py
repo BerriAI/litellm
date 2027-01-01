@@ -1,5 +1,6 @@
 import asyncio
 import copy
+import functools
 import hashlib
 import itertools
 import json
@@ -99,9 +100,11 @@ from litellm.litellm_core_utils.core_helpers import (
 )
 from litellm.litellm_core_utils.credential_accessor import CredentialAccessor
 from litellm.litellm_core_utils.initialize_dynamic_callback_params import (
+    CLIENT_CALLBACK_METADATA_PATHS,
     REQUEST_READABLE_CALLBACK_PARAMS,
     TRUSTED_CALLBACK_VARS_FIELD,
     _request_blocked_callback_params,
+    dict_at_path,
     is_callback_env_reference,
     iter_client_callback_metadata_dicts,
 )
@@ -1141,6 +1144,60 @@ def _strip_client_message_redaction_opt_out(data: dict[str, object]) -> None:
             "to keep these values.",
             ", ".join(stripped),
         )
+
+
+def _without_header_controls(headers: Mapping[str, object]) -> Mapping[str, object]:
+    return {
+        name: value for name, value in headers.items() if name.lower() not in UNTRUSTED_REQUEST_HEADER_CONTROL_FIELDS
+    }
+
+
+def _without_redaction_opt_out_field(fields: Mapping[str, object]) -> Mapping[str, object]:
+    if not _opts_out_of_message_redaction(fields):
+        return fields
+    return {key: value for key, value in fields.items() if key != "turn_off_message_logging"}
+
+
+def _with_value_at(
+    fields: Mapping[str, object], path: tuple[str, ...], value: Mapping[str, object]
+) -> Mapping[str, object]:
+    def wrapped(inner: Mapping[str, object], depth: int) -> Mapping[str, object]:
+        container: Final = fields if depth == 0 else dict_at_path(fields, path[:depth]) or {}
+        return {**container, path[depth]: inner}
+
+    return functools.reduce(wrapped, reversed(range(len(path))), value)
+
+
+def _without_redaction_opt_out_at(fields: Mapping[str, object], path: tuple[str, ...]) -> Mapping[str, object]:
+    metadata: Final = dict_at_path(fields, path)
+    if metadata is None or not _opts_out_of_message_redaction(metadata):
+        return fields
+    return _with_value_at(fields, path, _without_redaction_opt_out_field(metadata))
+
+
+def _without_header_controls_of(metadata: Mapping[str, object]) -> Mapping[str, object]:
+    headers: Final = as_str_mapping(metadata.get("headers"))
+    return metadata if headers is None else {**metadata, "headers": _without_header_controls(headers)}
+
+
+def _without_header_controls_in(fields: Mapping[str, object], slot: str) -> Mapping[str, object]:
+    metadata: Final = as_str_mapping(fields.get(slot))
+    return fields if metadata is None else {**fields, slot: _without_header_controls_of(metadata)}
+
+
+def without_client_message_redaction_opt_outs(
+    body: Mapping[str, object], user_api_key_dict: UserAPIKeyAuth
+) -> Mapping[str, object]:
+    if not redacts_no_log_request(body) and _key_or_team_allows_client_message_redaction_opt_out(user_api_key_dict):
+        return body
+    fields_stripped: Final = (
+        functools.reduce(
+            _without_redaction_opt_out_at, CLIENT_CALLBACK_METADATA_PATHS, _without_redaction_opt_out_field(body)
+        )
+        if litellm.turn_off_message_logging is True
+        else body
+    )
+    return functools.reduce(_without_header_controls_in, ("metadata", "litellm_metadata"), fields_stripped)
 
 
 def _strip_client_callback_credentials(

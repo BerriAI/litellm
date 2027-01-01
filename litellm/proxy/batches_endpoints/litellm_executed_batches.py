@@ -1,4 +1,5 @@
 import asyncio
+import copy
 import json
 import time
 from collections.abc import Awaitable, Callable, Mapping, Sequence
@@ -43,7 +44,9 @@ from litellm.proxy.litellm_pre_call_utils import (
     client_pricing_metadata_fields_stripped_for,
     metadata_variable_name_for_route,
     normalized_metadata_object,
+    refused_request_logging_fields,
     without_client_callback_credentials,
+    without_client_message_redaction_opt_outs,
 )
 from litellm.proxy.openai_files_endpoints.common_utils import LITELLM_EXECUTED_BATCH_ID_PREFIX
 from litellm.proxy.openai_files_endpoints.storage_backend_service import StorageBackendFileService
@@ -57,6 +60,7 @@ from litellm.utils import aresolve_api_key_secret_reference
 if TYPE_CHECKING:
     from prisma import types as prisma_types
 
+    from litellm.proxy.proxy_server import ProxyConfig
     from litellm.router import Router
 
 BatchEndpoint: TypeAlias = Literal["/v1/chat/completions", "/v1/embeddings", "/v1/completions", "/v1/responses"]
@@ -236,6 +240,7 @@ class _BatchRun:
     user_api_key_dict: UserAPIKeyAuth
     request_tags: tuple[str, ...]
     deadline: float
+    logging_fields: Mapping[str, object]
     cache_partition: str | None = None
 
 
@@ -521,6 +526,7 @@ class LiteLLMExecutedBatchRunner:
         batches: ManagedBatchRepository,
         proxy_logging_obj: ProxyLogging,
         general_settings: Mapping[str, object],
+        proxy_config: "ProxyConfig",
         concurrency: int = LITELLM_EXECUTED_BATCH_CONCURRENCY,
         heartbeat_seconds: float = _HEARTBEAT_SECONDS,
         completion_window_seconds: float = _COMPLETION_WINDOW_SECONDS,
@@ -533,6 +539,7 @@ class LiteLLMExecutedBatchRunner:
         self.batches = batches
         self.proxy_logging_obj = proxy_logging_obj
         self.general_settings = general_settings
+        self.proxy_config = proxy_config
         self.concurrency = concurrency
         self.heartbeat_seconds = heartbeat_seconds
         self.completion_window_seconds = completion_window_seconds
@@ -593,6 +600,10 @@ class LiteLLMExecutedBatchRunner:
             user_api_key_dict=user_api_key_dict,
             request_tags=tuple(request_tags or ()),
             deadline=now + self.completion_window_seconds,
+            logging_fields=without_client_message_redaction_opt_outs(
+                refused_request_logging_fields(user_api_key_dict=user_api_key_dict, proxy_config=self.proxy_config),
+                user_api_key_dict,
+            ),
             cache_partition=cache_partition,
         )
         task: Final = asyncio.create_task(self._run(run))
@@ -746,13 +757,17 @@ class LiteLLMExecutedBatchRunner:
 
     async def _dispatch(self, run: _BatchRun, line: BatchInputLine) -> Mapping[str, object]:
         body: Final = without_client_callback_credentials(
-            _with_object_provider_metadata(_without_client_pricing(line.body, run.user_api_key_dict), run.endpoint)
+            without_client_message_redaction_opt_outs(
+                _with_object_provider_metadata(_without_client_pricing(line.body, run.user_api_key_dict), run.endpoint),
+                run.user_api_key_dict,
+            )
         )
         params: Final = MappingProxyType(
             {
                 **_without_proxy_owned_metadata(body),
                 "model": run.model,
                 **self._proxy_metadata(run, body),
+                **{key: copy.deepcopy(value) for key, value in run.logging_fields.items()},
                 "disable_fallbacks": True,
             }
         )

@@ -121,7 +121,7 @@ def _require_batch_response(response: LLMResponseTypes) -> LiteLLMBatch:
 
 
 def _litellm_executed_batch_runner(llm_router: Router, proxy_logging_obj: ProxyLogging) -> LiteLLMExecutedBatchRunner:
-    from litellm.proxy.proxy_server import general_settings, prisma_client
+    from litellm.proxy.proxy_server import general_settings, prisma_client, proxy_config
 
     managed_files: Final = proxy_logging_obj.get_proxy_hook("managed_files")
     if prisma_client is None or not isinstance(managed_files, ManagedBatchStore):
@@ -136,6 +136,7 @@ def _litellm_executed_batch_runner(llm_router: Router, proxy_logging_obj: ProxyL
         batches=ManagedBatchRepository(prisma_client),
         proxy_logging_obj=proxy_logging_obj,
         general_settings=general_settings,
+        proxy_config=proxy_config,
     )
 
 
