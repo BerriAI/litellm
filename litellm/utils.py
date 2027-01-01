@@ -1925,7 +1925,7 @@ def function_setup(
             user="",
             optional_params={},
             litellm_params=litellm_params,
-            stream_options=None
+            stream_options=dropped_stream_options(kwargs)
             if isinstance(recorded_stream_options, RefusedStreamOptions)
             else recorded_stream_options,
         )
@@ -11475,7 +11475,11 @@ def resolve_stream_options(
     except ValidationError as e:
         if not drop_policy(call_kwargs).drops("stream_options"):
             return RefusedStreamOptions(first_validation_error(e, prefix=("stream_options",)))
-        return {"include_usage": True} if call_kwargs.get(STREAM_USAGE_INJECTED_FIELD) is True else None
+        return dropped_stream_options(call_kwargs)
+
+
+def dropped_stream_options(call_kwargs: Mapping[str, object]) -> Mapping[str, object] | None:
+    return {"include_usage": True} if call_kwargs.get(STREAM_USAGE_INJECTED_FIELD) is True else None
 
 
 def resolved_stream_options_fields(call_type: str, request: Mapping[str, object]) -> Mapping[str, object]:
