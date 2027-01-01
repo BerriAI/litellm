@@ -12,6 +12,7 @@ from collections.abc import Awaitable, Callable, Iterator, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor, wait
 from datetime import datetime
 from functools import partial
+from itertools import chain
 from types import MappingProxyType
 from typing import Final, TypeAlias
 
@@ -1414,14 +1415,13 @@ def _sent_drop_params(route: respx.Route) -> list[object]:
     return [json.loads(call.request.content).get("drop_params") for call in route.calls]
 
 
+def _json_evidence(message: Mapping[str, object]) -> list[object]:
+    return [part["data"] for part in message["content"] if part["type"] == "input_json"]
+
+
 def _sent_json_evidence(route: respx.Route) -> list[list[object]]:
     return [
-        [
-            part["data"]
-            for message in json.loads(call.request.content)["input"]
-            for part in message["content"]
-            if part["type"] == "input_json"
-        ]
+        list(chain.from_iterable(map(_json_evidence, json.loads(call.request.content)["input"])))
         for call in route.calls
     ]
 
