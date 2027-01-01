@@ -1163,6 +1163,41 @@ def test_a_character_cut_keeps_the_same_bytes_as_the_conversation_grows() -> Non
     assert cuts[0] == cuts[1], "a provider's prompt cache only matches a cut that stays byte-identical"
 
 
+def test_a_continued_conversation_sends_every_message_up_to_its_cut_byte_identical() -> None:
+    chatter: Final = [
+        {
+            "role": "user" if day % 2 == 0 else "assistant",
+            "content": f"chit chat about the weather on day {day}. " * 300,
+        }
+        for day in range(6)
+    ]
+    first_turn: Final = [
+        *chatter,
+        {"role": "user", "content": _ONE_LINE_RECORDS},
+        {"role": "assistant", "content": "ok"},
+        {"role": "user", "content": "which record shipped on day 0"},
+    ]
+    later_turn: Final = [
+        *first_turn,
+        {"role": "assistant", "content": "Record 0 shipped."},
+        {"role": "user", "content": "and which record shipped on day 1"},
+    ]
+
+    sent: Final = [
+        compress(
+            turn,
+            model="gpt-4o",
+            call_type=CallTypes.completion,
+            compression_trigger=5_000,
+            compression_target=_CUT_TARGET,
+        )["messages"][: len(chatter) + 1]
+        for turn in (first_turn, later_turn)
+    ]
+
+    assert _CUT_MARKER.search(str(sent[0][-1]["content"]))
+    assert sent[0] == sent[1], "a provider's prompt cache misses from the first message that differs"
+
+
 @pytest.mark.parametrize("cuts_by_characters", [True, False])
 def test_a_one_line_message_is_cut_by_characters_only_where_the_caller_allows_it(cuts_by_characters: bool) -> None:
     result: Final = compress(

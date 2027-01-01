@@ -4,9 +4,12 @@ Replace messages with compact stubs and extract human-readable keys.
 
 import math
 import re
+from collections.abc import Mapping
+from dataclasses import dataclass
 from typing import Final
 
 from litellm.compression.content_detection import detect_content_type
+from litellm.litellm_core_utils.core_helpers import as_object_list, as_str_mapping
 
 # Patterns for extracting file paths from content
 _FILE_PATH_PATTERNS: Final = [
@@ -153,7 +156,15 @@ def _shortened_by_chars(content: str, target_chars: int) -> str:
     return head + marker + tail
 
 
-def _shortened_text(content: str, max_tokens: int, text_tokens: int | None, cuts_by_characters: bool) -> str:
+@dataclass(frozen=True, slots=True)
+class MessageCut:
+    message: Mapping[str, object]
+    by_characters: bool
+
+
+def _shortened_text(
+    content: str, max_tokens: int, text_tokens: int | None, cuts_by_characters: bool
+) -> tuple[str, bool]:
     """
     Keep whole lines when that lands near the target. When lines are too long
     or too few for it, as with minified JSON, a one-line log, or a code fence
@@ -164,7 +175,7 @@ def _shortened_text(content: str, max_tokens: int, text_tokens: int | None, cuts
     target_chars: Final = max(100, max_tokens * 3)
 
     if len(content) <= target_chars:
-        return content
+        return content, False
 
     by_lines: Final = _shortened_by_lines(content, target_chars)
     lands_near_target: Final = (
@@ -172,9 +183,43 @@ def _shortened_text(content: str, max_tokens: int, text_tokens: int | None, cuts
         and target_chars // _LINE_CUT_TOLERANCE <= len(by_lines) <= target_chars * _LINE_CUT_TOLERANCE
     )
     if not cuts_by_characters or lands_near_target:
-        return by_lines
+        return by_lines, False
     sized_chars: Final = max(100, len(content) * max_tokens // text_tokens) if text_tokens else target_chars
-    return _shortened_by_chars(content, _stable_cut_size(sized_chars))
+    return _shortened_by_chars(content, _stable_cut_size(sized_chars)), True
+
+
+def _part_text(part: object) -> str:
+    fields: Final = as_str_mapping(part)
+    return str(part) if fields is None else str(fields.get("text", ""))
+
+
+def cut_message(
+    message: Mapping[str, object],
+    max_tokens: int,
+    notes_removed_parts: bool = True,
+    text_tokens: int | None = None,
+    cuts_by_characters: bool = True,
+) -> MessageCut:
+    """
+    The message truncate_message returns, and whether it was cut by characters.
+    """
+    content: Final = message.get("content", "")
+    parts: Final = as_object_list(content)
+    if parts is None:
+        shortened_content, content_by_characters = _shortened_text(
+            str(content), max_tokens, text_tokens, cuts_by_characters
+        )
+        return MessageCut({**message, "content": shortened_content}, content_by_characters)
+
+    text: Final = " ".join(map(_part_text, parts))
+    shortened, by_characters = _shortened_text(text, max_tokens, text_tokens, cuts_by_characters)
+    drops_non_text: Final = notes_removed_parts and any(
+        fields is not None and fields.get("type") != "text" for fields in map(as_str_mapping, parts)
+    )
+    return MessageCut(
+        {**message, "content": f"{shortened}\n{NON_TEXT_REMOVED_NOTE}" if drops_non_text else shortened},
+        by_characters,
+    )
 
 
 def truncate_message(
@@ -197,13 +242,4 @@ def truncate_message(
     Used when a message is too large to fit entirely in the budget but
     too relevant to fully stub out.
     """
-    content: Final = message.get("content", "")
-    if not isinstance(content, list):
-        return {**message, "content": _shortened_text(content, max_tokens, text_tokens, cuts_by_characters)}
-
-    text: Final = " ".join(p.get("text", "") if isinstance(p, dict) else str(p) for p in content)
-    shortened: Final = _shortened_text(text, max_tokens, text_tokens, cuts_by_characters)
-    drops_non_text: Final = notes_removed_parts and any(
-        isinstance(p, dict) and p.get("type") != "text" for p in content
-    )
-    return {**message, "content": f"{shortened}\n{NON_TEXT_REMOVED_NOTE}" if drops_non_text else shortened}
+    return dict(cut_message(message, max_tokens, notes_removed_parts, text_tokens, cuts_by_characters).message)

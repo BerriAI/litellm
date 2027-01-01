@@ -4,6 +4,7 @@ Unit tests for Compression Interception Handler.
 
 import copy
 from collections.abc import Iterator, Mapping
+from itertools import chain
 from typing import Final
 from unittest.mock import MagicMock
 
@@ -1037,6 +1038,9 @@ _ONE_LINE_EXPORT_PAST_THE_ASSUMED_WINDOW: Final = "".join(f"record {i} shipped; 
             },
             False,
         ),
+        ({"model": "openai/claude-haiku-5-5"}, False),
+        ({"model": "hosted_vllm/claude-haiku-5-5"}, False),
+        ({"model": "hosted_vllm/my-company-model", "model_info": {"base_model": "gpt-4o"}}, True),
     ],
     ids=[
         "unmapped_model",
@@ -1044,12 +1048,17 @@ _ONE_LINE_EXPORT_PAST_THE_ASSUMED_WINDOW: Final = "".join(f"record {i} shipped; 
         "fine_tune_of_a_mapped_model",
         "declared_window",
         "unmapped_github_copilot_model",
+        "openai_compatible_model_named_like_another_providers_model",
+        "self_hosted_model_named_like_another_providers_model",
+        "base_model_with_a_mapped_window",
     ],
 )
 async def test_a_route_that_cannot_read_a_cut_back_cuts_a_long_line_only_past_a_known_window(
     deployment: dict[str, object], cut_by_characters: bool, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     write_cost_map_field(monkeypatch, "ft:gpt-4o-mini-2024-07-18", "max_input_tokens", 128_000)
+    write_cost_map_field(monkeypatch, "gpt-4o", "max_input_tokens", 128_000)
+    write_cost_map_field(monkeypatch, "claude-haiku-5-5", "max_input_tokens", 1_000_000)
     Router(
         model_list=[
             {
@@ -1111,19 +1120,20 @@ async def test_a_github_copilot_request_past_an_assumed_window_is_sent_as_before
     assert sent["messages"] == messages
 
 
-def _write_file_exchange(index: int) -> tuple[dict[str, object], ...]:
-    source: Final = "\n".join(f"def function_{index}_{line}():\n    return {line}" for line in range(1_250))
+def _write_file_exchange(index: int, functions: int = 1_250, narrated: bool = False) -> tuple[dict[str, object], ...]:
+    source: Final = "\n".join(f"def function_{index}_{line}():\n    return {line}" for line in range(functions))
     tool_use_id: Final = f"toolu_write_{index}"
     return (
         {
             "role": "assistant",
             "content": [
+                *([{"type": "text", "text": f"Writing module {index}."}] if narrated else []),
                 {
                     "type": "tool_use",
                     "id": tool_use_id,
                     "name": "write_file",
                     "input": {"path": f"module_{index}.py", "content": source},
-                }
+                },
             ],
         },
         {"role": "user", "content": [{"type": "tool_result", "tool_use_id": tool_use_id, "content": "written"}]},
@@ -1152,6 +1162,41 @@ async def test_a_request_whose_old_tool_calls_alone_overflow_the_window_is_sent_
 
     assert sent is not None
     assert token_counter(model="anthropic/claude-haiku-5-5", messages=sent["messages"]) <= window
+
+
+@pytest.mark.asyncio
+async def test_a_github_copilot_session_below_its_window_keeps_its_old_tool_calls() -> None:
+    chatter: Final = chain.from_iterable(
+        (
+            {"role": "user", "content": f"chit chat about the weather on day {day}\n" * 200},
+            {"role": "assistant", "content": "ok"},
+        )
+        for day in range(6)
+    )
+    messages: Final = [
+        *chatter,
+        {"role": "user", "content": "write the project modules"},
+        *chain.from_iterable(_write_file_exchange(index, functions=120, narrated=True) for index in range(30)),
+        {"role": "user", "content": "which module defines function_3_7"},
+    ]
+    logger: Final = CompressionInterceptionLogger(compression_trigger=20_000, compression_target=14_000)
+
+    sent: Final = await logger.async_pre_call_deployment_hook(
+        kwargs={
+            "model": "github_copilot/my-company-model",
+            "model_info": {"max_input_tokens": 900_000},
+            "messages": copy.deepcopy(messages),
+        },
+        call_type=CallTypes.anthropic_messages,
+    )
+
+    blocks: Final = chain.from_iterable(
+        _MESSAGES.validate_python(message["content"])
+        for message in _MESSAGES.validate_python(sent["messages"] if sent else messages)
+        if isinstance(message.get("content"), list)
+    )
+    tool_call_ids: Final = [block.get("id") for block in blocks if block.get("type") == "tool_use"]
+    assert tool_call_ids == [f"toolu_write_{index}" for index in range(30)]
 
 
 @pytest.mark.asyncio

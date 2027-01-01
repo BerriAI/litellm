@@ -4704,6 +4704,22 @@ def own_token_limit_applies(model: str, custom_llm_provider: str | None, field: 
     return not any((catalog.get(name) or {}).get(field) is not None for name in names)
 
 
+def catalog_token_limit(model: str, custom_llm_provider: str | None, field: str) -> int | None:
+    """``field`` from the first catalog row, without what routers register, that the catalog lookup tries for a
+    deployment's backend and whose provider matches the declared one, or the model name's known provider prefix."""
+    catalog: Final = catalog_with_runtime_registrations()
+    named_provider: Final = (
+        None if custom_llm_provider is not None and model.startswith(f"{custom_llm_provider}/") else custom_llm_provider
+    )
+    model_prefix: Final = model.partition("/")[0]
+    match_provider: Final = custom_llm_provider or (model_prefix if model_prefix in LlmProvidersSet else None)
+    rows: Final = (catalog.get(name) for name in catalog_backend_names(model, named_provider))
+    limits: Final = (
+        row.get(field) for row in rows if row is not None and _check_provider_match(dict(row), match_provider)
+    )
+    return next((limit for limit in limits if isinstance(limit, int) and limit > 0), None)
+
+
 def shows_own_output_limit_as_max_tokens(
     own_model_info: Mapping[str, object], model: object, custom_llm_provider: object
 ) -> bool:

@@ -17,10 +17,10 @@ from litellm.caching.dual_cache import DualCache
 from litellm.compression.message_stubbing import (
     TRUNCATION_MARKER,
     UNREADABLE_TOOL_RESULT_STUB,
+    cut_message,
     extract_key,
     stub_message,
     stub_tool_result_text,
-    truncate_message,
     with_retrieval_hint,
 )
 from litellm.compression.retrieval_tool import build_retrieval_tool
@@ -651,7 +651,7 @@ def _select_kept_indices_for_budget(
         elif can_truncate and len(indices) == 1 and remaining >= 100:
             # Too large to fit whole single message, but we have budget — truncate it.
             idx = indices[0]
-            truncated = truncate_message(
+            cut = cut_message(
                 original_messages[idx],
                 remaining,
                 notes_removed_parts=notes_removed_parts,
@@ -660,11 +660,15 @@ def _select_kept_indices_for_budget(
             )
             truncated_tokens = token_counter(
                 model=model,
-                text=truncated.get("content", "") or "",
+                text=str(cut.message.get("content", "") or ""),
             )
-            truncated_overrides[idx] = truncated
+            truncated_overrides[idx] = dict(cut.message)
             kept_indices.add(idx)
             current_tokens += truncated_tokens
+            if cut.by_characters:
+                # The cut is sized to the whole budget left, and its rounding leaves room that would only cut a sliver
+                # of whichever message best matches the latest question, which moves the prompt cache's first miss.
+                break
 
     return kept_indices, truncated_overrides
 
@@ -859,14 +863,21 @@ def _left_out_tool_results(
 
 def _left_out_exchange_costs(
     messages: Sequence[Mapping[str, object]],
+    normalized_messages: Sequence[Mapping[str, object]],
     span: AbstractSet[int],
     model: str,
     stubbed_tool_results: Mapping[int, _SentMessage],
+    counts_tool_call_input: bool,
 ) -> tuple[int, int]:
     stubbed: Final = stubbed_tool_results.get(max(span))
     if stubbed is not None:
         return _tool_exchange_costs(messages, span, model, stubbed[0])
-    dropped: Final = sum(_exchange_message_tokens(model, messages[index]) for index in span)
+    dropped: Final = sum(
+        _exchange_message_tokens(model, messages[index])
+        if counts_tool_call_input
+        else token_counter(model=model, text=str(normalized_messages[index].get("content", "") or ""))
+        for index in span
+    )
     return dropped, 0
 
 
@@ -1026,7 +1037,9 @@ def compress(
             taken for the request. ``<environment_details>`` blocks and ``<task-notification>``
             turns are never taken for it either.
         cuts_by_characters: Cut a relevant message by characters when its lines are too
-            long for the line cut, as with minified JSON. A route that cannot read a cut
+            long for the line cut, as with minified JSON, and count each left-out tool
+            exchange's tool call input, since the room that cut frees would otherwise
+            keep old tool calls counted at almost nothing. A route that cannot read a cut
             back passes False until the request would otherwise overflow, since the cut
             middle is lost for good there.
 
@@ -1169,7 +1182,9 @@ def compress(
     tool_exchange_costs: Final = tuple(
         (0, 0)
         if span & kept_indices
-        else _left_out_exchange_costs(original_messages, span, model, stubbed_tool_results)
+        else _left_out_exchange_costs(
+            original_messages, normalized_messages, span, model, stubbed_tool_results, cuts_by_characters
+        )
         for span in tool_exchange_spans
     )
     ranking_target: Final = compression_target + _whole_search_result_tokens(
