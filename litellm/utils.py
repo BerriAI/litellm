@@ -13233,6 +13233,10 @@ class ProviderConfigManager:
             from litellm.llms.openai.image_edit import OpenAIImageEditConfig
 
             return OpenAIImageEditConfig()
+        elif LlmProviders.HIPS == provider:
+            from litellm.llms.hips.image_edit import HipsImageEditConfig
+
+            return HipsImageEditConfig()
         elif LlmProviders.HOSTED_VLLM == provider:
             from litellm.llms.hosted_vllm.image_edit import get_hosted_vllm_image_edit_config
 

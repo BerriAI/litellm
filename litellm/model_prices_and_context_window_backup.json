@@ -51238,6 +51238,1145 @@
             "/v1/images/generations"
         ]
     },
+    "hips/deepseek-v4.1-flash": {
+        "cache_read_input_token_cost": 4.445e-09,
+        "input_cost_per_token": 1.48149e-07,
+        "litellm_provider": "hips",
+        "max_input_tokens": 1048576,
+        "max_output_tokens": 393216,
+        "mode": "chat",
+        "output_cost_per_token": 5.6e-07,
+        "source": "https://hips.com/api/models",
+        "supports_function_calling": true,
+        "supports_prompt_caching": true,
+        "supports_reasoning": true,
+        "supports_tool_choice": true,
+        "supports_vision": true,
+        "reasoning_effort_levels": [
+            "none",
+            "low",
+            "high",
+            "max"
+        ]
+    },
+    "hips/deepseek-v4.1-flash-1214": {
+        "cache_read_input_token_cost": 4.116e-09,
+        "input_cost_per_token": 1.372e-07,
+        "litellm_provider": "hips",
+        "max_input_tokens": 1048576,
+        "max_output_tokens": 393216,
+        "mode": "chat",
+        "output_cost_per_token": 4.23281e-07,
+        "source": "https://hips.com/api/models",
+        "supports_function_calling": true,
+        "supports_prompt_caching": true,
+        "supports_reasoning": true,
+        "supports_tool_choice": true,
+        "supports_vision": true,
+        "reasoning_effort_levels": [
+            "none",
+            "low",
+            "high",
+            "max"
+        ]
+    },
+    "hips/deepseek-v4.1-flash-1017": {
+        "cache_read_input_token_cost": 4.116e-09,
+        "input_cost_per_token": 1.372e-07,
+        "litellm_provider": "hips",
+        "max_input_tokens": 1048576,
+        "max_output_tokens": 393216,
+        "mode": "chat",
+        "output_cost_per_token": 4.23281e-07,
+        "source": "https://hips.com/api/models",
+        "supports_function_calling": true,
+        "supports_prompt_caching": true,
+        "supports_reasoning": true,
+        "supports_tool_choice": true,
+        "supports_vision": true,
+        "reasoning_effort_levels": [
+            "none",
+            "low",
+            "high",
+            "max"
+        ]
+    },
+    "hips/deepseek-v4-pro-0813": {
+        "cache_read_input_token_cost": 1.40002e-07,
+        "input_cost_per_token": 1.82e-06,
+        "litellm_provider": "hips",
+        "max_input_tokens": 1048576,
+        "max_output_tokens": 393216,
+        "mode": "chat",
+        "output_cost_per_token": 3.64e-06,
+        "source": "https://hips.com/api/models",
+        "supports_function_calling": true,
+        "supports_prompt_caching": true,
+        "supports_reasoning": true,
+        "supports_tool_choice": true,
+        "supports_vision": false,
+        "reasoning_effort_levels": [
+            "none",
+            "low",
+            "high",
+            "max"
+        ]
+    },
+    "hips/deepseek-v4-pro": {
+        "cache_read_input_token_cost": 1.40002e-07,
+        "input_cost_per_token": 1.82e-06,
+        "litellm_provider": "hips",
+        "max_input_tokens": 1048576,
+        "max_output_tokens": 393216,
+        "mode": "chat",
+        "output_cost_per_token": 3.64e-06,
+        "source": "https://hips.com/api/models",
+        "supports_function_calling": true,
+        "supports_prompt_caching": true,
+        "supports_reasoning": true,
+        "supports_tool_choice": true,
+        "supports_vision": false,
+        "reasoning_effort_levels": [
+            "none",
+            "low",
+            "high",
+            "max"
+        ]
+    },
+    "hips/kimi-k3.1-pro": {
+        "cache_read_input_token_cost": 2.11641e-07,
+        "input_cost_per_token": 2.116403e-06,
+        "litellm_provider": "hips",
+        "max_input_tokens": 1048576,
+        "max_output_tokens": 1048576,
+        "mode": "chat",
+        "output_cost_per_token": 1.0582011e-05,
+        "source": "https://hips.com/api/models",
+        "supports_function_calling": true,
+        "supports_prompt_caching": true,
+        "supports_reasoning": true,
+        "supports_tool_choice": true,
+        "supports_vision": true,
+        "reasoning_effort_levels": [
+            "low",
+            "high",
+            "max"
+        ]
+    },
+    "hips/glm-5.4": {
+        "cache_read_input_token_cost": 3.09402e-07,
+        "input_cost_per_token": 1.666e-06,
+        "litellm_provider": "hips",
+        "max_input_tokens": 1000000,
+        "max_output_tokens": 131072,
+        "mode": "chat",
+        "output_cost_per_token": 5.236e-06,
+        "source": "https://hips.com/api/models",
+        "supports_function_calling": true,
+        "supports_prompt_caching": true,
+        "supports_reasoning": true,
+        "supports_tool_choice": true,
+        "supports_vision": true,
+        "reasoning_effort_levels": [
+            "low",
+            "high",
+            "max"
+        ]
+    },
+    "hips/glm-5.3": {
+        "cache_read_input_token_cost": 1.32276e-07,
+        "input_cost_per_token": 1.05e-06,
+        "litellm_provider": "hips",
+        "max_input_tokens": 1048576,
+        "max_output_tokens": 131072,
+        "mode": "chat",
+        "output_cost_per_token": 3.36e-06,
+        "source": "https://hips.com/api/models",
+        "supports_function_calling": true,
+        "supports_prompt_caching": true,
+        "supports_reasoning": true,
+        "supports_tool_choice": true,
+        "supports_vision": false,
+        "reasoning_effort_levels": [
+            "low",
+            "high",
+            "max"
+        ]
+    },
+    "hips/mimo-v2.6-pro": {
+        "cache_read_input_token_cost": 4.536e-09,
+        "input_cost_per_token": 5.418e-07,
+        "litellm_provider": "hips",
+        "max_input_tokens": 1048576,
+        "max_output_tokens": 131072,
+        "mode": "chat",
+        "output_cost_per_token": 1.0962e-06,
+        "source": "https://hips.com/api/models",
+        "supports_function_calling": true,
+        "supports_prompt_caching": true,
+        "supports_reasoning": true,
+        "supports_tool_choice": true,
+        "supports_vision": true
+    },
+    "hips/qwen3.8-27b": {
+        "cache_read_input_token_cost": 3.822e-09,
+        "input_cost_per_token": 3.822e-08,
+        "litellm_provider": "hips",
+        "max_input_tokens": 262144,
+        "max_output_tokens": 32768,
+        "mode": "chat",
+        "output_cost_per_token": 1.225e-06,
+        "source": "https://hips.com/api/models",
+        "supports_function_calling": true,
+        "supports_prompt_caching": true,
+        "supports_reasoning": true,
+        "supports_tool_choice": true,
+        "supports_vision": true,
+        "reasoning_effort_levels": [
+            "none",
+            "low",
+            "medium",
+            "xhigh"
+        ]
+    },
+    "hips/qwen3.6-35b-a3b": {
+        "cache_read_input_token_cost": 4.9e-09,
+        "input_cost_per_token": 4.9e-08,
+        "litellm_provider": "hips",
+        "max_input_tokens": 262144,
+        "max_output_tokens": 32768,
+        "mode": "chat",
+        "output_cost_per_token": 6.86e-07,
+        "source": "https://hips.com/api/models",
+        "supports_function_calling": true,
+        "supports_prompt_caching": true,
+        "supports_reasoning": true,
+        "supports_tool_choice": true,
+        "supports_vision": true
+    },
+    "hips/qwen3.5-9b": {
+        "cache_read_input_token_cost": 7.84e-09,
+        "input_cost_per_token": 7.84e-08,
+        "litellm_provider": "hips",
+        "max_input_tokens": 262144,
+        "max_output_tokens": 32768,
+        "mode": "chat",
+        "output_cost_per_token": 1.274e-07,
+        "source": "https://hips.com/api/models",
+        "supports_function_calling": true,
+        "supports_prompt_caching": true,
+        "supports_reasoning": true,
+        "supports_tool_choice": true,
+        "supports_vision": true
+    },
+    "hips/qwen3-30b-a3b-instruct-2507": {
+        "cache_read_input_token_cost": 8.82e-09,
+        "input_cost_per_token": 8.82e-08,
+        "litellm_provider": "hips",
+        "max_input_tokens": 262144,
+        "max_output_tokens": 32768,
+        "mode": "chat",
+        "output_cost_per_token": 2.94e-07,
+        "source": "https://hips.com/api/models",
+        "supports_function_calling": true,
+        "supports_prompt_caching": true,
+        "supports_reasoning": false,
+        "supports_tool_choice": true,
+        "supports_vision": false
+    },
+    "hips/gpt-oss-120b": {
+        "cache_read_input_token_cost": 2.94e-09,
+        "input_cost_per_token": 2.94e-08,
+        "litellm_provider": "hips",
+        "max_input_tokens": 131072,
+        "max_output_tokens": 32768,
+        "mode": "chat",
+        "output_cost_per_token": 1.47e-07,
+        "source": "https://hips.com/api/models",
+        "supports_function_calling": true,
+        "supports_prompt_caching": true,
+        "supports_reasoning": true,
+        "supports_tool_choice": true,
+        "supports_vision": false,
+        "reasoning_effort_levels": [
+            "low",
+            "medium",
+            "high"
+        ]
+    },
+    "hips/gpt-oss-20b": {
+        "cache_read_input_token_cost": 1.764e-09,
+        "input_cost_per_token": 1.764e-08,
+        "litellm_provider": "hips",
+        "max_input_tokens": 131072,
+        "max_output_tokens": 32768,
+        "mode": "chat",
+        "output_cost_per_token": 8.82e-08,
+        "source": "https://hips.com/api/models",
+        "supports_function_calling": true,
+        "supports_prompt_caching": true,
+        "supports_reasoning": true,
+        "supports_tool_choice": true,
+        "supports_vision": false,
+        "reasoning_effort_levels": [
+            "low",
+            "medium",
+            "high"
+        ]
+    },
+    "hips/devstral-small-2-24b-instruct-2512": {
+        "cache_read_input_token_cost": 9.8e-09,
+        "input_cost_per_token": 9.8e-08,
+        "litellm_provider": "hips",
+        "max_input_tokens": 393216,
+        "max_output_tokens": 32768,
+        "mode": "chat",
+        "output_cost_per_token": 2.94e-07,
+        "source": "https://hips.com/api/models",
+        "supports_function_calling": true,
+        "supports_prompt_caching": true,
+        "supports_reasoning": false,
+        "supports_tool_choice": true,
+        "supports_vision": true
+    },
+    "hips/ministral-3-14b-instruct-2512": {
+        "cache_read_input_token_cost": 1.96e-08,
+        "input_cost_per_token": 1.96e-07,
+        "litellm_provider": "hips",
+        "max_input_tokens": 262144,
+        "max_output_tokens": 32768,
+        "mode": "chat",
+        "output_cost_per_token": 1.96e-07,
+        "source": "https://hips.com/api/models",
+        "supports_function_calling": true,
+        "supports_prompt_caching": true,
+        "supports_reasoning": false,
+        "supports_tool_choice": true,
+        "supports_vision": true
+    },
+    "hips/ministral-3-8b-instruct-2512": {
+        "cache_read_input_token_cost": 1.47e-08,
+        "input_cost_per_token": 1.47e-07,
+        "litellm_provider": "hips",
+        "max_input_tokens": 262144,
+        "max_output_tokens": 32768,
+        "mode": "chat",
+        "output_cost_per_token": 1.47e-07,
+        "source": "https://hips.com/api/models",
+        "supports_function_calling": true,
+        "supports_prompt_caching": true,
+        "supports_reasoning": false,
+        "supports_tool_choice": true,
+        "supports_vision": true
+    },
+    "hips/gemma-4-31b-it": {
+        "cache_read_input_token_cost": 1.372e-08,
+        "input_cost_per_token": 1.372e-07,
+        "litellm_provider": "hips",
+        "max_input_tokens": 262144,
+        "max_output_tokens": 32768,
+        "mode": "chat",
+        "output_cost_per_token": 3.92e-07,
+        "source": "https://hips.com/api/models",
+        "supports_function_calling": true,
+        "supports_prompt_caching": true,
+        "supports_reasoning": true,
+        "supports_tool_choice": true,
+        "supports_vision": true
+    },
+    "hips/gemma-4-e4b-it-8b": {
+        "cache_read_input_token_cost": 3.234e-09,
+        "input_cost_per_token": 3.234e-08,
+        "litellm_provider": "hips",
+        "max_input_tokens": 131072,
+        "max_output_tokens": 32768,
+        "mode": "chat",
+        "output_cost_per_token": 9.604e-08,
+        "source": "https://hips.com/api/models",
+        "supports_function_calling": true,
+        "supports_prompt_caching": true,
+        "supports_reasoning": false,
+        "supports_tool_choice": true,
+        "supports_vision": true
+    },
+    "hips/muse-glimmer-30b": {
+        "cache_read_input_token_cost": 2.94e-08,
+        "input_cost_per_token": 2.94e-07,
+        "litellm_provider": "hips",
+        "max_input_tokens": 131072,
+        "max_output_tokens": 32768,
+        "mode": "chat",
+        "output_cost_per_token": 1.176e-06,
+        "source": "https://hips.com/api/models",
+        "supports_function_calling": true,
+        "supports_prompt_caching": true,
+        "supports_reasoning": false,
+        "supports_tool_choice": true,
+        "supports_vision": true
+    },
+    "hips/north-mini-code-1.0-30b": {
+        "cache_read_input_token_cost": 1.47e-08,
+        "input_cost_per_token": 1.47e-07,
+        "litellm_provider": "hips",
+        "max_input_tokens": 500000,
+        "max_output_tokens": 32768,
+        "mode": "chat",
+        "output_cost_per_token": 5.88e-07,
+        "source": "https://hips.com/api/models",
+        "supports_function_calling": true,
+        "supports_prompt_caching": true,
+        "supports_reasoning": true,
+        "supports_tool_choice": true,
+        "supports_vision": false
+    },
+    "hips/nvidia-nemotron-3.5-lightning-30b-a3b": {
+        "cache_read_input_token_cost": 1.96e-09,
+        "input_cost_per_token": 1.96e-08,
+        "litellm_provider": "hips",
+        "max_input_tokens": 262144,
+        "max_output_tokens": 32768,
+        "mode": "chat",
+        "output_cost_per_token": 9.408e-08,
+        "source": "https://hips.com/api/models",
+        "supports_function_calling": true,
+        "supports_prompt_caching": true,
+        "supports_reasoning": true,
+        "supports_tool_choice": true,
+        "supports_vision": false
+    },
+    "hips/nvidia-nemotron-3-nano-30b-a3b": {
+        "cache_read_input_token_cost": 5.88e-09,
+        "input_cost_per_token": 5.88e-08,
+        "litellm_provider": "hips",
+        "max_input_tokens": 262144,
+        "max_output_tokens": 32768,
+        "mode": "chat",
+        "output_cost_per_token": 2.352e-07,
+        "source": "https://hips.com/api/models",
+        "supports_function_calling": true,
+        "supports_prompt_caching": true,
+        "supports_reasoning": true,
+        "supports_tool_choice": true,
+        "supports_vision": false
+    },
+    "hips/granite-4.2-8b": {
+        "cache_read_input_token_cost": 5.88e-09,
+        "input_cost_per_token": 5.88e-08,
+        "litellm_provider": "hips",
+        "max_input_tokens": 131072,
+        "max_output_tokens": 32768,
+        "mode": "chat",
+        "output_cost_per_token": 1.47e-07,
+        "source": "https://hips.com/api/models",
+        "supports_function_calling": true,
+        "supports_prompt_caching": true,
+        "supports_reasoning": true,
+        "supports_tool_choice": true,
+        "supports_vision": false,
+        "reasoning_effort_levels": [
+            "none",
+            "low"
+        ]
+    },
+    "hips/claude-opus-5-5": {
+        "cache_creation_input_token_cost": 7e-06,
+        "cache_read_input_token_cost": 2.8e-07,
+        "input_cost_per_token": 5.6e-06,
+        "litellm_provider": "hips",
+        "max_input_tokens": 1000000,
+        "max_output_tokens": 128000,
+        "mode": "chat",
+        "output_cost_per_token": 2.8e-05,
+        "source": "https://hips.com/api/models",
+        "supports_function_calling": true,
+        "supports_prompt_caching": true,
+        "supports_reasoning": true,
+        "supports_tool_choice": true,
+        "supports_vision": true,
+        "reasoning_effort_levels": [
+            "low",
+            "medium",
+            "high",
+            "xhigh",
+            "max"
+        ]
+    },
+    "hips/claude-sonnet-5-5": {
+        "cache_read_input_token_cost": 2.8e-06,
+        "input_cost_per_token": 2.8e-06,
+        "litellm_provider": "hips",
+        "max_input_tokens": 1000000,
+        "max_output_tokens": 128000,
+        "mode": "chat",
+        "output_cost_per_token": 1.4e-05,
+        "source": "https://hips.com/api/models",
+        "supports_function_calling": true,
+        "supports_reasoning": true,
+        "supports_tool_choice": true,
+        "supports_vision": true,
+        "reasoning_effort_levels": [
+            "low",
+            "medium",
+            "high",
+            "xhigh",
+            "max"
+        ]
+    },
+    "hips/deepseek-v4.1-flash-1214-uncensored": {
+        "cache_creation_input_token_cost": 3.15e-07,
+        "cache_read_input_token_cost": 3.15e-08,
+        "input_cost_per_token": 3.15e-07,
+        "litellm_provider": "hips",
+        "max_input_tokens": 1048576,
+        "max_output_tokens": 393216,
+        "mode": "chat",
+        "output_cost_per_token": 1.26e-06,
+        "source": "https://hips.com/api/models",
+        "supports_function_calling": true,
+        "supports_prompt_caching": true,
+        "supports_reasoning": true,
+        "supports_tool_choice": true,
+        "supports_vision": false,
+        "reasoning_effort_levels": [
+            "none",
+            "low",
+            "high",
+            "max"
+        ]
+    },
+    "hips/gemini-carbon-latest": {
+        "cache_read_input_token_cost": 2.8e-07,
+        "input_cost_per_token": 5.6e-06,
+        "litellm_provider": "hips",
+        "max_input_tokens": 1048576,
+        "max_output_tokens": 65536,
+        "mode": "chat",
+        "output_cost_per_token": 2.8e-05,
+        "source": "https://hips.com/api/models",
+        "supports_function_calling": true,
+        "supports_prompt_caching": true,
+        "supports_reasoning": true,
+        "supports_tool_choice": true,
+        "supports_vision": true,
+        "reasoning_effort_levels": [
+            "low",
+            "medium",
+            "high"
+        ]
+    },
+    "hips/gemini-helium": {
+        "cache_read_input_token_cost": 1.05e-07,
+        "input_cost_per_token": 2.1e-06,
+        "litellm_provider": "hips",
+        "max_input_tokens": 1048576,
+        "max_output_tokens": 65536,
+        "mode": "chat",
+        "output_cost_per_token": 1.05e-05,
+        "source": "https://hips.com/api/models",
+        "supports_function_calling": true,
+        "supports_prompt_caching": true,
+        "supports_reasoning": true,
+        "supports_tool_choice": true,
+        "supports_vision": true,
+        "reasoning_effort_levels": [
+            "low",
+            "medium",
+            "high"
+        ]
+    },
+    "hips/gemini-nano-banana-3": {
+        "cache_read_input_token_cost": 2.1e-06,
+        "input_cost_per_token": 2.1e-06,
+        "litellm_provider": "hips",
+        "max_input_tokens": 131072,
+        "max_output_tokens": 65536,
+        "mode": "chat",
+        "output_cost_per_image_token": 4.2e-05,
+        "output_cost_per_token": 1.05e-05,
+        "source": "https://hips.com/api/models",
+        "supports_function_calling": true,
+        "supports_reasoning": true,
+        "supports_tool_choice": true,
+        "supports_vision": true,
+        "supported_output_modalities": [
+            "text",
+            "image"
+        ],
+        "reasoning_effort_levels": [
+            "minimal",
+            "medium",
+            "high"
+        ]
+    },
+    "hips/gemini-neon-latest": {
+        "cache_read_input_token_cost": 2.1e-07,
+        "input_cost_per_token": 4.2e-06,
+        "litellm_provider": "hips",
+        "max_input_tokens": 1048576,
+        "max_output_tokens": 65536,
+        "mode": "chat",
+        "output_cost_per_token": 2.1e-05,
+        "source": "https://hips.com/api/models",
+        "supports_function_calling": true,
+        "supports_prompt_caching": true,
+        "supports_reasoning": true,
+        "supports_tool_choice": true,
+        "supports_vision": true,
+        "reasoning_effort_levels": [
+            "low",
+            "medium",
+            "high",
+            "xhigh"
+        ]
+    },
+    "hips/huihui-qwen3.8-27b-abliterated": {
+        "cache_read_input_token_cost": 9.114e-09,
+        "input_cost_per_token": 9.114e-08,
+        "litellm_provider": "hips",
+        "max_input_tokens": 262144,
+        "max_output_tokens": 32768,
+        "mode": "chat",
+        "output_cost_per_token": 6.4974e-07,
+        "source": "https://hips.com/api/models",
+        "supports_function_calling": true,
+        "supports_prompt_caching": true,
+        "supports_reasoning": true,
+        "supports_tool_choice": true,
+        "supports_vision": true,
+        "reasoning_effort_levels": [
+            "none",
+            "low",
+            "medium",
+            "xhigh"
+        ]
+    },
+    "hips/agent-venus-35ba3b-57b": {
+        "cache_read_input_token_cost": 2.352e-09,
+        "input_cost_per_token": 2.352e-08,
+        "litellm_provider": "hips",
+        "max_input_tokens": 1048576,
+        "max_output_tokens": 32768,
+        "mode": "chat",
+        "output_cost_per_token": 1.4112e-07,
+        "source": "https://hips.com/api/models",
+        "supports_function_calling": true,
+        "supports_prompt_caching": true,
+        "supports_reasoning": true,
+        "supports_tool_choice": true,
+        "supports_vision": true,
+        "reasoning_effort_levels": [
+            "none",
+            "low",
+            "high",
+            "xhigh"
+        ]
+    },
+    "hips/qwen4-35b-a3b": {
+        "cache_read_input_token_cost": 2.352e-09,
+        "input_cost_per_token": 2.352e-08,
+        "litellm_provider": "hips",
+        "max_input_tokens": 1048576,
+        "max_output_tokens": 32768,
+        "mode": "chat",
+        "output_cost_per_token": 1.4112e-07,
+        "source": "https://hips.com/api/models",
+        "supports_function_calling": false,
+        "supports_prompt_caching": true,
+        "supports_reasoning": true,
+        "supports_tool_choice": false,
+        "supports_vision": true,
+        "reasoning_effort_levels": [
+            "none",
+            "low",
+            "high",
+            "xhigh"
+        ]
+    },
+    "hips/qwen3.6-40b-uncensor": {
+        "cache_read_input_token_cost": 1.96e-08,
+        "input_cost_per_token": 1.96e-07,
+        "litellm_provider": "hips",
+        "max_input_tokens": 262144,
+        "max_output_tokens": 32768,
+        "mode": "chat",
+        "output_cost_per_token": 2.94e-06,
+        "source": "https://hips.com/api/models",
+        "supports_function_calling": true,
+        "supports_prompt_caching": true,
+        "supports_reasoning": true,
+        "supports_tool_choice": true,
+        "supports_vision": true
+    },
+    "hips/qwen3-embedding-8b": {
+        "input_cost_per_token": 1.4e-08,
+        "litellm_provider": "hips",
+        "max_input_tokens": 32768,
+        "mode": "embedding",
+        "output_vector_size": 4096,
+        "source": "https://hips.com/api/models"
+    },
+    "hips/qwen3-embedding-0.6b": {
+        "input_cost_per_token": 2e-08,
+        "litellm_provider": "hips",
+        "max_input_tokens": 32767,
+        "mode": "embedding",
+        "output_vector_size": 1024,
+        "source": "https://hips.com/api/models"
+    },
+    "hips/chatterbox-multilingual": {
+        "input_cost_per_character": 1.4e-06,
+        "litellm_provider": "hips",
+        "mode": "audio_speech",
+        "source": "https://hips.com/api/models",
+        "supported_endpoints": [
+            "/v1/audio/speech"
+        ]
+    },
+    "hips/chatterbox-turbo": {
+        "input_cost_per_character": 1.4e-06,
+        "litellm_provider": "hips",
+        "mode": "audio_speech",
+        "source": "https://hips.com/api/models",
+        "supported_endpoints": [
+            "/v1/audio/speech"
+        ]
+    },
+    "hips/kokoro-82m": {
+        "input_cost_per_character": 1.386e-06,
+        "litellm_provider": "hips",
+        "mode": "audio_speech",
+        "source": "https://hips.com/api/models",
+        "supported_endpoints": [
+            "/v1/audio/speech"
+        ]
+    },
+    "hips/qwen3-tts": {
+        "input_cost_per_character": 2.8e-05,
+        "litellm_provider": "hips",
+        "mode": "audio_speech",
+        "source": "https://hips.com/api/models",
+        "supported_endpoints": [
+            "/v1/audio/speech"
+        ]
+    },
+    "hips/realtime-tts-2": {
+        "input_cost_per_character": 4.9e-05,
+        "litellm_provider": "hips",
+        "mode": "audio_speech",
+        "source": "https://hips.com/api/models",
+        "supported_endpoints": [
+            "/v1/audio/speech"
+        ]
+    },
+    "hips/nemotron-3.5-asr-streaming-0.6b": {
+        "input_cost_per_second": 4.66666666667e-06,
+        "litellm_provider": "hips",
+        "mode": "audio_transcription",
+        "source": "https://hips.com/api/models",
+        "supported_endpoints": [
+            "/v1/audio/transcriptions"
+        ]
+    },
+    "hips/nvidia-nemotron-3.5-transcribe-30b-a4b": {
+        "input_cost_per_second": 4.66666666667e-05,
+        "litellm_provider": "hips",
+        "mode": "audio_transcription",
+        "source": "https://hips.com/api/models",
+        "supported_endpoints": [
+            "/v1/audio/transcriptions"
+        ]
+    },
+    "hips/qwen3-asr-0.6b": {
+        "input_cost_per_second": 4.66666666667e-06,
+        "litellm_provider": "hips",
+        "mode": "audio_transcription",
+        "source": "https://hips.com/api/models",
+        "supported_endpoints": [
+            "/v1/audio/transcriptions"
+        ]
+    },
+    "hips/qwen3-asr-1.7b": {
+        "input_cost_per_second": 1.05e-05,
+        "litellm_provider": "hips",
+        "mode": "audio_transcription",
+        "source": "https://hips.com/api/models",
+        "supported_endpoints": [
+            "/v1/audio/transcriptions"
+        ]
+    },
+    "hips/voxtral-mini-3b-2507": {
+        "input_cost_per_second": 2.33666666667e-05,
+        "litellm_provider": "hips",
+        "mode": "audio_transcription",
+        "source": "https://hips.com/api/models",
+        "supported_endpoints": [
+            "/v1/audio/transcriptions"
+        ]
+    },
+    "hips/voxtral-small-24b-2507": {
+        "input_cost_per_second": 7e-05,
+        "litellm_provider": "hips",
+        "mode": "audio_transcription",
+        "source": "https://hips.com/api/models",
+        "supported_endpoints": [
+            "/v1/audio/transcriptions"
+        ]
+    },
+    "hips/whisper-large-v3": {
+        "input_cost_per_second": 1.05e-05,
+        "litellm_provider": "hips",
+        "mode": "audio_transcription",
+        "source": "https://hips.com/api/models",
+        "supported_endpoints": [
+            "/v1/audio/transcriptions"
+        ]
+    },
+    "hips/whisper-large-v3-turbo": {
+        "input_cost_per_second": 4.66666666667e-06,
+        "litellm_provider": "hips",
+        "mode": "audio_transcription",
+        "source": "https://hips.com/api/models",
+        "supported_endpoints": [
+            "/v1/audio/transcriptions"
+        ]
+    },
+    "hips/bria-3.2": {
+        "litellm_provider": "hips",
+        "mode": "image_generation",
+        "output_cost_per_image": 0.056,
+        "source": "https://hips.com/api/models",
+        "supported_endpoints": [
+            "/v1/images/generations"
+        ]
+    },
+    "hips/bria-blur-background": {
+        "litellm_provider": "hips",
+        "mode": "image_edit",
+        "output_cost_per_image": 0.056,
+        "source": "https://hips.com/api/models",
+        "supported_endpoints": [
+            "/v1/images/edits"
+        ]
+    },
+    "hips/bria-enhance": {
+        "litellm_provider": "hips",
+        "mode": "image_edit",
+        "output_cost_per_image": 0.056,
+        "source": "https://hips.com/api/models",
+        "supported_endpoints": [
+            "/v1/images/edits"
+        ]
+    },
+    "hips/bria-erase": {
+        "litellm_provider": "hips",
+        "mode": "image_edit",
+        "output_cost_per_image": 0.056,
+        "source": "https://hips.com/api/models",
+        "supported_endpoints": [
+            "/v1/images/edits"
+        ]
+    },
+    "hips/bria-erase-foreground": {
+        "litellm_provider": "hips",
+        "mode": "image_edit",
+        "output_cost_per_image": 0.056,
+        "source": "https://hips.com/api/models",
+        "supported_endpoints": [
+            "/v1/images/edits"
+        ]
+    },
+    "hips/bria-expand": {
+        "litellm_provider": "hips",
+        "mode": "image_edit",
+        "output_cost_per_image": 0.056,
+        "source": "https://hips.com/api/models",
+        "supported_endpoints": [
+            "/v1/images/edits"
+        ]
+    },
+    "hips/bria-gen-fill": {
+        "litellm_provider": "hips",
+        "mode": "image_edit",
+        "output_cost_per_image": 0.056,
+        "source": "https://hips.com/api/models",
+        "supported_endpoints": [
+            "/v1/images/edits"
+        ]
+    },
+    "hips/bria-remove-background": {
+        "litellm_provider": "hips",
+        "mode": "image_edit",
+        "output_cost_per_image": 0.0252,
+        "source": "https://hips.com/api/models",
+        "supported_endpoints": [
+            "/v1/images/edits"
+        ]
+    },
+    "hips/bria-remove-background-guided": {
+        "litellm_provider": "hips",
+        "mode": "image_edit",
+        "output_cost_per_image": 0.042,
+        "source": "https://hips.com/api/models",
+        "supported_endpoints": [
+            "/v1/images/edits"
+        ]
+    },
+    "hips/bria-replace-background": {
+        "litellm_provider": "hips",
+        "mode": "image_edit",
+        "output_cost_per_image": 0.056,
+        "source": "https://hips.com/api/models",
+        "supported_endpoints": [
+            "/v1/images/edits"
+        ]
+    },
+    "hips/clarity-creative": {
+        "litellm_provider": "hips",
+        "mode": "image_edit",
+        "output_cost_per_image": 0.07,
+        "source": "https://hips.com/api/models",
+        "supported_endpoints": [
+            "/v1/images/edits"
+        ]
+    },
+    "hips/clarity-crystal": {
+        "litellm_provider": "hips",
+        "mode": "image_edit",
+        "output_cost_per_image": 0.07,
+        "source": "https://hips.com/api/models",
+        "supported_endpoints": [
+            "/v1/images/edits"
+        ]
+    },
+    "hips/clarity-flux": {
+        "litellm_provider": "hips",
+        "mode": "image_edit",
+        "output_cost_per_image": 0.28,
+        "source": "https://hips.com/api/models",
+        "supported_endpoints": [
+            "/v1/images/edits"
+        ]
+    },
+    "hips/fibo-2.0": {
+        "litellm_provider": "hips",
+        "mode": "image_generation",
+        "output_cost_per_image": 0.056,
+        "source": "https://hips.com/api/models",
+        "supported_endpoints": [
+            "/v1/images/generations",
+            "/v1/images/edits"
+        ]
+    },
+    "hips/fibo-edit": {
+        "litellm_provider": "hips",
+        "mode": "image_edit",
+        "output_cost_per_image": 0.056,
+        "source": "https://hips.com/api/models",
+        "supported_endpoints": [
+            "/v1/images/edits"
+        ]
+    },
+    "hips/fibo-edit-1.5": {
+        "litellm_provider": "hips",
+        "mode": "image_edit",
+        "output_cost_per_image": 0.056,
+        "source": "https://hips.com/api/models",
+        "supported_endpoints": [
+            "/v1/images/edits"
+        ]
+    },
+    "hips/flux-1.1-pro": {
+        "litellm_provider": "hips",
+        "mode": "image_generation",
+        "output_cost_per_image": 0.056,
+        "source": "https://hips.com/api/models",
+        "supported_endpoints": [
+            "/v1/images/generations"
+        ]
+    },
+    "hips/flux-2-max": {
+        "litellm_provider": "hips",
+        "mode": "image_generation",
+        "output_cost_per_image": 0.14,
+        "source": "https://hips.com/api/models",
+        "supported_endpoints": [
+            "/v1/images/generations"
+        ]
+    },
+    "hips/flux-2-pro": {
+        "litellm_provider": "hips",
+        "mode": "image_generation",
+        "output_cost_per_image": 0.042,
+        "source": "https://hips.com/api/models",
+        "supported_endpoints": [
+            "/v1/images/generations"
+        ]
+    },
+    "hips/ming-image-0.2-design": {
+        "litellm_provider": "hips",
+        "mode": "image_generation",
+        "output_cost_per_image": 0.014,
+        "source": "https://hips.com/api/models",
+        "supported_endpoints": [
+            "/v1/images/generations",
+            "/v1/images/edits"
+        ]
+    },
+    "hips/nano-banana-2": {
+        "litellm_provider": "hips",
+        "mode": "image_generation",
+        "output_cost_per_image": 0.09408,
+        "source": "https://hips.com/api/models",
+        "supported_endpoints": [
+            "/v1/images/generations",
+            "/v1/images/edits"
+        ]
+    },
+    "hips/nano-banana-2-lite": {
+        "litellm_provider": "hips",
+        "mode": "image_generation",
+        "output_cost_per_image": 0.0476,
+        "source": "https://hips.com/api/models",
+        "supported_endpoints": [
+            "/v1/images/generations"
+        ]
+    },
+    "hips/nano-banana-pro": {
+        "litellm_provider": "hips",
+        "mode": "image_generation",
+        "output_cost_per_image": 0.18816,
+        "source": "https://hips.com/api/models",
+        "supported_endpoints": [
+            "/v1/images/generations",
+            "/v1/images/edits"
+        ]
+    },
+    "hips/p-image": {
+        "litellm_provider": "hips",
+        "mode": "image_generation",
+        "output_cost_per_image": 0.007,
+        "source": "https://hips.com/api/models",
+        "supported_endpoints": [
+            "/v1/images/generations"
+        ]
+    },
+    "hips/p-image-2": {
+        "litellm_provider": "hips",
+        "mode": "image_generation",
+        "output_cost_per_image": 0.0112,
+        "source": "https://hips.com/api/models",
+        "supported_endpoints": [
+            "/v1/images/generations",
+            "/v1/images/edits"
+        ]
+    },
+    "hips/p-image-edit": {
+        "litellm_provider": "hips",
+        "mode": "image_edit",
+        "output_cost_per_image": 0.014,
+        "source": "https://hips.com/api/models",
+        "supported_endpoints": [
+            "/v1/images/edits"
+        ]
+    },
+    "hips/qwen-image-edit-2511-20b": {
+        "litellm_provider": "hips",
+        "mode": "image_edit",
+        "output_cost_per_image": 0.0196,
+        "source": "https://hips.com/api/models",
+        "supported_endpoints": [
+            "/v1/images/edits"
+        ]
+    },
+    "hips/qwen-image-3.0-pro": {
+        "litellm_provider": "hips",
+        "mode": "image_generation",
+        "output_cost_per_image": 0.04816,
+        "source": "https://hips.com/api/models",
+        "supported_endpoints": [
+            "/v1/images/generations",
+            "/v1/images/edits"
+        ]
+    },
+    "hips/seedream-4": {
+        "litellm_provider": "hips",
+        "mode": "image_generation",
+        "output_cost_per_image": 0.056,
+        "source": "https://hips.com/api/models",
+        "supported_endpoints": [
+            "/v1/images/generations",
+            "/v1/images/edits"
+        ]
+    },
+    "hips/seedream-4.5": {
+        "litellm_provider": "hips",
+        "mode": "image_generation",
+        "output_cost_per_image": 0.056,
+        "source": "https://hips.com/api/models",
+        "supported_endpoints": [
+            "/v1/images/generations",
+            "/v1/images/edits"
+        ]
+    },
+    "hips/seedream-5.0-pro": {
+        "litellm_provider": "hips",
+        "mode": "image_generation",
+        "output_cost_per_image": 0.0693,
+        "source": "https://hips.com/api/models",
+        "supported_endpoints": [
+            "/v1/images/generations",
+            "/v1/images/edits"
+        ]
+    },
+    "hips/seedream-5.5": {
+        "litellm_provider": "hips",
+        "mode": "image_generation",
+        "output_cost_per_image": 0.0322,
+        "source": "https://hips.com/api/models",
+        "supported_endpoints": [
+            "/v1/images/generations",
+            "/v1/images/edits"
+        ]
+    },
+    "hips/wan2.7-image-edit": {
+        "litellm_provider": "hips",
+        "mode": "image_generation",
+        "output_cost_per_image": 0.042,
+        "source": "https://hips.com/api/models",
+        "supported_endpoints": [
+            "/v1/images/generations",
+            "/v1/images/edits"
+        ]
+    },
+    "hips/flux.2-klein-4b": {
+        "litellm_provider": "hips",
+        "mode": "image_generation",
+        "output_cost_per_image": 0.001125,
+        "source": "https://hips.com/api/models",
+        "supported_endpoints": [
+            "/v1/images/generations",
+            "/v1/images/edits"
+        ]
+    },
+    "hips/flux.2-klein-9b": {
+        "litellm_provider": "hips",
+        "mode": "image_generation",
+        "output_cost_per_image": 0.006165,
+        "source": "https://hips.com/api/models",
+        "supported_endpoints": [
+            "/v1/images/generations",
+            "/v1/images/edits"
+        ]
+    },
+    "hips/z-image-turbo-6.2b": {
+        "litellm_provider": "hips",
+        "mode": "image_generation",
+        "output_cost_per_image": 0.0049,
+        "source": "https://hips.com/api/models",
+        "supported_endpoints": [
+            "/v1/images/generations"
+        ]
+    },
     "hostinger_router/gpt-5.2": {
         "cache_read_input_token_cost": 0.00000021,
         "input_cost_per_token": 0.0000021,
