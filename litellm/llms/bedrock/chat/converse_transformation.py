@@ -188,6 +188,7 @@ from ..common_utils import (
     bedrock_reasoning_effort_disabled,
     bedrock_rejects_stop_sequences,
     bedrock_row_rejects_stop_sequences,
+    bedrock_unforced_json_tool_ask,
     bedrock_unknown_reasoning_effort_message,
     get_anthropic_beta_from_headers,
     get_bedrock_tool_name,
@@ -2191,12 +2192,13 @@ class AmazonConverseConfig(BaseConfig):
             has_caller_tools: Final = bool(non_default_params.get("tools"))
             # Meta Llama answers the ask with the call written out as text: mistyped fields or no JSON at all.
             # Nemotron needs it only beside the caller's tools; alone, more of its follow-up turns come back empty.
+            ask_policy: Final = bedrock_unforced_json_tool_ask(model)
             asks_to_be_called: Final = not tool_is_forced and (
                 fronts_claude
                 or (
                     "." in base_model_id
-                    and not base_model_id.startswith("meta.")
-                    and (has_caller_tools or not base_model_id.startswith("nvidia."))
+                    and ask_policy != "never"
+                    and (has_caller_tools or ask_policy != "beside_caller_tools")
                 )
             )
             # Told only to call this tool, a non-Claude model stops calling the caller's own tools.

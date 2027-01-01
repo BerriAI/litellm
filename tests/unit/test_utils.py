@@ -1818,6 +1818,7 @@ _COST_MAP_ROW_SCHEMA: Final = {
             },
             "bedrock_converse_supports_sampling_params": {"type": "boolean"},
             "bedrock_converse_supports_strict_tools": {"type": "boolean"},
+            "bedrock_uses_unforced_json_tool_ask": {"type": "string", "enum": ["always", "beside_caller_tools", "never"]},
             "bedrock_invoke_takes_openai_chat_body": {"type": "boolean"},
             "bedrock_converse_min_max_tokens": {"type": "integer", "minimum": 0},
             "bedrock_supports_tool_call_streaming": {"type": "boolean"},

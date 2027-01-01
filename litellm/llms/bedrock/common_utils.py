@@ -2500,6 +2500,31 @@ def bedrock_model_accepts_tool_cache_points(
     return tools_cacheable and bedrock_model_accepts_cache_points(model, deployment_model, model_info)
 
 
+_UNFORCED_JSON_TOOL_ASK_FLAG: Final = "bedrock_uses_unforced_json_tool_ask"
+BedrockUnforcedJsonToolAsk: TypeAlias = Literal["always", "beside_caller_tools", "never"]
+
+
+def bedrock_unforced_json_tool_ask(model: str) -> BedrockUnforcedJsonToolAsk:
+    """
+    When an unforced Converse JSON tool for ``response_format`` tells ``model`` to call it.
+
+    Read from ``bedrock_uses_unforced_json_tool_ask`` in the model's cost map row. A model whose row does not
+    set it is told every time, and a model the cost map does not list gets its family's value.
+    """
+    entries: Final = _cache_point_flag_entries(model, None)
+    declared: Final = next(
+        (flag for entry in entries if (flag := entry.get(_UNFORCED_JSON_TOOL_ASK_FLAG)) is not None), None
+    )
+    if declared == "beside_caller_tools":
+        return "beside_caller_tools"
+    if declared == "never":
+        return "never"
+    if entries:
+        return "always"
+    base: Final = get_bedrock_base_model(model)
+    return "never" if base.startswith("meta.") else "beside_caller_tools" if base.startswith("nvidia.") else "always"
+
+
 _CACHE_POINT_FLAG: Final = "supports_bedrock_converse_cache_point"
 _LEGACY_BREAKPOINT_FLAG: Final = "supports_prompt_cache_breakpoint"
 

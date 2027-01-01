@@ -8034,6 +8034,61 @@ def test_non_claude_json_tool_asks_to_be_called_only_when_it_is_unforced_and_the
     ]
 
 
+@pytest.mark.parametrize(
+    ("model", "ask", "asks_to_be_called"),
+    [
+        ("us.meta.llama3-3-70b-instruct-v1:0", "always", True),
+        ("us.mistral.pixtral-large-2502-v1:0", "never", False),
+        ("us.mistral.pixtral-large-2502-v1:0", "beside_caller_tools", False),
+    ],
+    ids=["llama-row-says-always", "pixtral-row-says-never", "pixtral-row-says-beside-caller-tools"],
+)
+def test_the_cost_map_row_decides_whether_an_unforced_json_tool_asks_to_be_called(
+    monkeypatch, set_native_structured_output, model, ask, asks_to_be_called
+):
+    set_native_structured_output(model, None)
+    monkeypatch.setitem(
+        litellm.model_cost, model, {**litellm.model_cost[model], "bedrock_uses_unforced_json_tool_ask": ask}
+    )
+
+    optional_params: Final = AmazonConverseConfig().map_openai_params(
+        non_default_params={"response_format": {"type": "json_schema", "json_schema": CAPITAL_JSON_SCHEMA}},
+        optional_params={},
+        model=model,
+        drop_params=False,
+    )
+
+    assert optional_params["tools"][0]["function"].get("description") == (
+        RESPONSE_FORMAT_UNFORCED_TOOL_DESCRIPTION if asks_to_be_called else None
+    )
+
+
+@pytest.mark.parametrize(
+    ("model", "asks_to_be_called"),
+    [
+        ("us.meta.llama9-ultra-900b-instruct-v1:0", False),
+        ("nvidia.nemotron-mega-9-900b", False),
+        ("mistral.pixtral-huge-2909-v1:0", True),
+    ],
+    ids=["llama", "nemotron", "pixtral"],
+)
+def test_a_model_missing_from_the_cost_map_gets_its_familys_unforced_json_tool_ask(
+    local_model_cost_map, model, asks_to_be_called
+):
+    assert model not in litellm.model_cost
+
+    optional_params: Final = AmazonConverseConfig().map_openai_params(
+        non_default_params={"response_format": {"type": "json_schema", "json_schema": CAPITAL_JSON_SCHEMA}},
+        optional_params={},
+        model=model,
+        drop_params=False,
+    )
+
+    assert optional_params["tools"][0]["function"].get("description") == (
+        RESPONSE_FORMAT_UNFORCED_TOOL_DESCRIPTION if asks_to_be_called else None
+    )
+
+
 _SEARCH_TOOL: Final = {
     "type": "function",
     "function": {
