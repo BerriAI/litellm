@@ -322,11 +322,15 @@ class _CallerFilterOnlyParams(VectorStoreSearchOptionalRequestParams, total=Fals
     caller_filter_only: ReadOnly[bool]
 
 
+def _is_modality_exclusion(condition: object) -> bool:
+    excluded: Final = as_str_mapping((as_str_mapping(condition) or {}).get("notIn")) or {}
+    return excluded.get("key") == _MODALITY_KEY
+
+
 def _excludes_a_modality(aws_filter: object) -> bool:
-    excluded: Final = as_str_mapping((as_str_mapping(aws_filter) or {}).get("notIn")) or {}
-    return excluded.get("key") == _MODALITY_KEY or any(
-        _excludes_a_modality(member) for member in _logical_members(aws_filter) or ()
-    )
+    members: Final = tuple(_logical_members(aws_filter) or ())
+    nested: Final = chain.from_iterable(_logical_members(member) or () for member in members)
+    return any(_is_modality_exclusion(condition) for condition in (aws_filter, *members, *nested))
 
 
 def _sent_remembered_exclusion(rejection: httpx.Response) -> bool:
