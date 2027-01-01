@@ -15,7 +15,12 @@ from typing_extensions import TypedDict as ExtraItemsTypedDict
 
 import litellm
 from litellm._logging import verbose_logger
-from litellm.constants import STREAM_USAGE_METRICS_FIELD, VLLM_CHOICE_FIELDS, VLLM_STREAM_PROMPT_FIELDS
+from litellm.constants import (
+    RESPONSE_LEVEL_FIELDS_HIDDEN_PARAM,
+    STREAM_USAGE_METRICS_FIELD,
+    VLLM_CHOICE_FIELDS,
+    VLLM_STREAM_PROMPT_FIELDS,
+)
 from litellm.cost.shared.guardrail_cost import BEDROCK_TRACE_FIELDS, object_items, object_mapping
 from litellm.cost.shared.response_costs import provider_stated_cost_is_overridden
 from litellm.integrations.custom_guardrail import CustomGuardrail
@@ -33,6 +38,7 @@ from litellm.litellm_core_utils.core_helpers import (
 from litellm.litellm_core_utils.hidden_params import (
     HIDDEN_PARAMS_ATTR,
     get_hidden_params,
+    hidden_field_names,
     set_hidden_param,
     set_hidden_params,
 )
@@ -791,6 +797,7 @@ class ChunkProcessor:
                 response,
                 dict(response_hidden_params, **provider_hidden_params),
             )
+        _carry_response_level_provider_fields(chunks, response)
         return response
 
     @staticmethod
@@ -2041,6 +2048,36 @@ def _simple_text_part(choices: Sequence[object]) -> str | None:
 
 
 _NO_TRACE_FIELDS: Final[Mapping[str, object]] = MappingProxyType({})
+_NO_PROVIDER_FIELDS: Final[Mapping[str, object]] = MappingProxyType({})
+
+
+def _chunk_level_provider_fields(chunk: object) -> Iterator[tuple[str, object]]:
+    names: Final = hidden_field_names(chunk, RESPONSE_LEVEL_FIELDS_HIDDEN_PARAM)
+    fields: Final = object_mapping(_field_of(chunk, "provider_specific_fields")) or _NO_PROVIDER_FIELDS
+    return ((key, value) for key, value in fields.items() if value is not None and key in names)
+
+
+def _delta_provider_field_names(choice: object) -> Iterable[str]:
+    fields: Final = object_mapping(_field_of(_field_of(choice, "delta"), "provider_specific_fields"))
+    return (fields or _NO_PROVIDER_FIELDS).keys()
+
+
+def _message_level_provider_field_names(chunks: Sequence[object]) -> frozenset[str]:
+    choices: Final = chain.from_iterable(object_items(_field_of(chunk, "choices")) for chunk in chunks)
+    return frozenset(chain.from_iterable(map(_delta_provider_field_names, choices)))
+
+
+def _carry_response_level_provider_fields(chunks: Sequence[object], response: ModelResponse) -> None:
+    held: Final = (
+        _message_level_provider_field_names(chunks)
+        | frozenset(ModelResponse.model_fields)
+        | frozenset(response.model_extra or ())
+        | frozenset(object_mapping(getattr(response, "provider_specific_fields", None)) or ())
+    )
+    carried: Final = dict(chain.from_iterable(map(_chunk_level_provider_fields, chunks)))
+    for key, value in carried.items():
+        if key not in held:
+            setattr(response, key, value)
 
 
 def _carry_bedrock_guardrail_trace(chunks: Sequence[object], response: ModelResponse) -> None:

@@ -128,6 +128,14 @@ def get_hidden_params(obj: object) -> MutableMapping[str, object] | None:
     return _as_hidden_params_mapping(hidden_params)
 
 
+_HIDDEN_FIELD_NAMES: Final = TypeAdapter(tuple[str, ...])
+
+
+def hidden_field_names(obj: object, param: str) -> frozenset[str]:
+    names: Final = (get_hidden_params(obj) or {}).get(param)
+    return frozenset(_HIDDEN_FIELD_NAMES.validate_python(names)) if names is not None else frozenset()
+
+
 _PROVIDER_HEADERS: Final = TypeAdapter(Mapping[str, object])
 _FIREWORKS_ROUTER_HEADER_PREFIX: Final = "llm_provider-x-firerouter-"
 

@@ -18,13 +18,22 @@ import litellm
 from litellm._logging import verbose_logger
 from litellm.constants import (
     LITELLM_MODEL_PREFIX_HIDDEN_PARAM,
+    NESTED_PROVIDER_FIELDS_HIDDEN_PARAM,
     RESPONSE_FORMAT_TOOL_NAME,
+    RESPONSE_LEVEL_FIELDS_HIDDEN_PARAM,
     STREAM_CHUNK_CHOICE_FIELDS,
     STREAM_FINISH_CHOICE_FIELDS,
+    STREAM_USAGE_METRICS_FIELD,
     VLLM_CHOICE_FIELDS,
+    VLLM_STREAM_PROMPT_FIELDS,
 )
 from litellm.litellm_core_utils.core_helpers import iter_items, json_contains, require_attributes, subscript
-from litellm.litellm_core_utils.hidden_params import get_hidden_params, set_extra_attribute, set_hidden_param
+from litellm.litellm_core_utils.hidden_params import (
+    get_hidden_params,
+    set_extra_attribute,
+    set_hidden_param,
+    set_hidden_params,
+)
 from litellm.litellm_core_utils.prompt_templates.reasoning_utils import (
     extract_reasoning_content,
 )
@@ -71,6 +80,11 @@ from .get_headers import get_response_headers
 _MESSAGE_FIELDS: Final[frozenset[str]] = frozenset(Message.model_fields.keys())
 _CHOICES_FIELDS: Final[frozenset[str]] = frozenset(Choices.model_fields.keys())
 _MODEL_RESPONSE_FIELDS: Final[frozenset[str]] = frozenset(ModelResponse.model_fields.keys()) | {"usage"}
+_NOT_REPLAYED_AS_RESPONSE_FIELDS: Final[frozenset[str]] = _MODEL_RESPONSE_FIELDS | {
+    *VLLM_STREAM_PROMPT_FIELDS,
+    "provider_specific_fields",
+    STREAM_USAGE_METRICS_FIELD,
+}
 
 
 _ANNOTATION_ENTRIES: Final = TypeAdapter(tuple[object, ...])
@@ -351,6 +365,37 @@ def _replay_frame(
     return frame
 
 
+@dataclass(frozen=True, slots=True)
+class _CachedResponseFields:
+    own_provider_fields: Mapping[str, object]
+    top_level: Mapping[str, object]
+
+
+def _cached_response_fields(cached: Mapping[str, object]) -> _CachedResponseFields:
+    own: Final = _cached_provider_specific_fields(_CACHED_MESSAGE_PROVIDER_FIELDS.validate_python(cached)) or {}
+    return _CachedResponseFields(
+        own_provider_fields=MappingProxyType({key: value for key, value in own.items() if value is not None}),
+        top_level=MappingProxyType(
+            {
+                key: value
+                for key, value in cached.items()
+                if key not in _NOT_REPLAYED_AS_RESPONSE_FIELDS and value is not None
+            }
+        ),
+    )
+
+
+def _with_own_provider_fields(fields: Mapping[str, object], cached: _CachedResponseFields) -> Mapping[str, object]:
+    own: Final = cached.own_provider_fields
+    return {**fields, "provider_specific_fields": dict(own)} if own else fields
+
+
+def _naming_fields(frame: ModelResponseStream, param: str, names: tuple[str, ...]) -> ModelResponseStream:
+    if names:
+        set_hidden_params(frame, {**(get_hidden_params(frame) or {}), param: names})
+    return frame
+
+
 def _logprobs_by_chunk(logprobs: object, texts: Sequence[str]) -> tuple[object, ...]:
     """Each token's logprobs ride the chunk that completes its text, as on a live stream, so a guardrail that
     stops the stream part way also stops the tokens. Logprobs that cannot be placed wait for the last text chunk."""
@@ -372,9 +417,28 @@ def _logprobs_by_chunk(logprobs: object, texts: Sequence[str]) -> tuple[object, 
     return tuple(placed.get(index) for index in range(len(texts)))
 
 
-def _replay_frames(response: ModelResponseStream, prompt_fields: Mapping[str, object]) -> Iterator[ModelResponseStream]:
+def _replay_frames(
+    response: ModelResponseStream, prompt_fields: Mapping[str, object], response_fields: _CachedResponseFields
+) -> Iterator[ModelResponseStream]:
+    top_level: Final = response_fields.top_level
+    response_level: Final = tuple(top_level)
+    nested: Final = tuple(key for key in response_fields.own_provider_fields if key not in top_level)
     if len(response.choices) != 1:
-        yield response.model_copy(update=dict(prompt_fields))
+        provider_fields: Final = {**response_fields.own_provider_fields, **top_level}
+        yield _naming_fields(
+            _naming_fields(
+                response.model_copy(
+                    update={
+                        **prompt_fields,
+                        **({"provider_specific_fields": provider_fields} if provider_fields else {}),
+                    }
+                ),
+                RESPONSE_LEVEL_FIELDS_HIDDEN_PARAM,
+                response_level,
+            ),
+            NESTED_PROVIDER_FIELDS_HIDDEN_PARAM,
+            nested,
+        )
         return
     usage: Final = getattr(response, "usage", None)
     if usage is not None:
@@ -388,20 +452,27 @@ def _replay_frames(response: ModelResponseStream, prompt_fields: Mapping[str, ob
     # Each frame copies the response and gets its own logprobs, so the copies leave the whole list behind.
     without_logprobs: Final = response.model_copy(update={"choices": [choice.model_copy(update={"logprobs": None})]})
     for index, chunk in enumerate(chunks):
-        yield _replay_frame(
-            without_logprobs,
-            chunk,
-            finish_reason=None,
-            keeps_choice_metadata=index == first_text,
-            prompt_fields=prompt_fields if index == 0 else _NO_FIELDS,
-            logprobs=logprobs[index],
+        yield _naming_fields(
+            _replay_frame(
+                without_logprobs,
+                chunk,
+                finish_reason=None,
+                keeps_choice_metadata=index == first_text,
+                prompt_fields=_with_own_provider_fields(prompt_fields, response_fields) if index == 0 else _NO_FIELDS,
+                logprobs=logprobs[index],
+            ),
+            NESTED_PROVIDER_FIELDS_HIDDEN_PARAM,
+            nested if index == 0 else (),
         )
     finish_frame: Final = _replay_frame(
-        without_logprobs, _ReplayChunk(Delta()), finish_reason=choice.finish_reason, keeps_choice_metadata=False
+        without_logprobs,
+        _ReplayChunk(Delta(), top_level),
+        finish_reason=choice.finish_reason,
+        keeps_choice_metadata=False,
     )
     if usage is not None:
         setattr(finish_frame, "usage", usage)
-    yield finish_frame
+    yield _naming_fields(finish_frame, RESPONSE_LEVEL_FIELDS_HIDDEN_PARAM, response_level)
 
 
 def _first_replay_delta(message: Mapping[str, object]) -> Delta:
@@ -510,8 +581,11 @@ async def convert_to_streaming_response_async(
     if "model" in response_object:
         model_response_object.model = response_object["model"]
 
+    cached: Final = _FIELD_MAP.validate_python(response_object)
     for frame in _replay_frames(
-        model_response_object, _cached_prompt_fields(_CACHED_PROMPT_FIELDS.validate_python(response_object))
+        model_response_object,
+        _cached_prompt_fields(_CACHED_PROMPT_FIELDS.validate_python(cached)),
+        _cached_response_fields(cached),
     ):
         yield frame
         await asyncio.sleep(0)
@@ -579,8 +653,11 @@ def convert_to_streaming_response(
     if "model" in response_object:
         model_response_object.model = response_object["model"]
 
+    cached: Final = _FIELD_MAP.validate_python(response_object)
     yield from _replay_frames(
-        model_response_object, _cached_prompt_fields(_CACHED_PROMPT_FIELDS.validate_python(response_object))
+        model_response_object,
+        _cached_prompt_fields(_CACHED_PROMPT_FIELDS.validate_python(cached)),
+        _cached_response_fields(cached),
     )
 
 

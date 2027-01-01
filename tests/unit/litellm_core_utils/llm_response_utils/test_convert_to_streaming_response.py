@@ -23,8 +23,11 @@ from litellm.litellm_core_utils.llm_response_utils.convert_dict_to_response impo
     convert_to_streaming_response,
     convert_to_streaming_response_async,
 )
+from litellm.completion_extras.litellm_responses_transformation.transformation import (
+    OpenAiResponsesToChatCompletionStreamIterator,
+)
 from litellm.litellm_core_utils.streaming_handler import CustomStreamWrapper
-from litellm.types.utils import ModelResponseStream, TopLogprob
+from litellm.types.utils import CachingDetails, Delta, ModelResponseStream, StreamingChoices, TopLogprob
 
 
 def _async_payload(content="Hello world! How are you?"):
@@ -703,3 +706,202 @@ async def test_a_cached_tool_turn_keeps_its_whitespace_only_text_between_the_rea
     assert reasoning and text and called and max(reasoning) < min(text) and max(text) < min(called)
     assert [deltas[i]["tool_calls"] for i in called] == [[tool_call]]
     assert [delta["finish"] for delta in deltas if delta["finish"]] == ["tool_calls"]
+
+
+_CACHED_PROVIDER_FIELDS: Final = {"access_programs": {"cyber": "standard"}, "service_tier": "default"}
+
+
+async def _replay(payload: dict[str, JsonValue], replay: Literal["async", "sync"]) -> list[ModelResponseStream]:
+    return await _collect_async(payload) if replay == "async" else list(convert_to_streaming_response(payload))
+
+
+def _streaming_logging_obj(model: str) -> litellm.Logging:
+    return litellm.Logging(
+        model=model,
+        messages=[{"role": "user", "content": "hi"}],
+        stream=True,
+        call_type="acompletion",
+        start_time=datetime.now(),
+        litellm_call_id="cached-provider-fields",
+        function_id="cached-provider-fields",
+    )
+
+
+async def _wrapped_replay(
+    payload: dict[str, JsonValue], replay: Literal["async", "sync"], logging_obj: litellm.Logging
+) -> list[ModelResponseStream]:
+    source: Final = (
+        convert_to_streaming_response_async(response_object=payload)
+        if replay == "async"
+        else convert_to_streaming_response(response_object=payload)
+    )
+    wrapper: Final = CustomStreamWrapper(
+        completion_stream=source,
+        model=logging_obj.model,
+        custom_llm_provider="cached_response",
+        logging_obj=logging_obj,
+    )
+    return [chunk async for chunk in wrapper] if replay == "async" else list(wrapper)
+
+
+async def _client_chunks(
+    payload: dict[str, JsonValue], replay: Literal["async", "sync"]
+) -> list[ModelResponseStream]:
+    return await _wrapped_replay(payload, replay, _streaming_logging_obj("gpt-6.2-sol"))
+
+
+_BEDROCK_GUARDRAIL_TRACE: Final = {
+    "guardrail": {"inputAssessment": {"gid": {"invocationMetrics": {"usage": {"contentPolicyUnits": 2}}}}}
+}
+
+
+def _bedrock_guardrail_logging_obj(caching_details: CachingDetails | None) -> litellm.Logging:
+    logging_obj: Final = _streaming_logging_obj("bedrock/converse/us.anthropic.claude-haiku-5-5")
+    logging_obj.model_call_details["litellm_params"] = {"metadata": {}}
+    logging_obj.caching_details = caching_details
+    return logging_obj
+
+
+def _recorded_guardrails(logging_obj: litellm.Logging) -> object:
+    return logging_obj.model_call_details["litellm_params"]["metadata"].get("standard_logging_guardrail_information")
+
+
+@pytest.mark.parametrize("replay", ["async", "sync"])
+@pytest.mark.asyncio
+async def test_a_streamed_cache_hit_replays_the_bedrock_guardrail_trace_without_billing_the_guardrail(
+    replay: Literal["async", "sync"],
+) -> None:
+    cached: Final = {**_async_payload(), "trace": _BEDROCK_GUARDRAIL_TRACE}
+    cache_hit: Final = _bedrock_guardrail_logging_obj(CachingDetails(cache_hit=True, cache_duration_ms=1.0))
+    not_a_cache_hit: Final = _bedrock_guardrail_logging_obj(None)
+
+    hit_chunks: Final = await _wrapped_replay(cached, replay, cache_hit)
+    not_a_cache_hit.record_native_bedrock_guardrail(hit_chunks[-1].provider_specific_fields)
+
+    assert hit_chunks[-1].model_dump()["trace"] == _BEDROCK_GUARDRAIL_TRACE
+    assert _recorded_guardrails(cache_hit) is None
+    assert _recorded_guardrails(not_a_cache_hit)
+
+
+@pytest.mark.parametrize("content", ["", "Hello world! How are you?"], ids=["single_frame", "sliced"])
+@pytest.mark.parametrize("replay", ["async", "sync"])
+@pytest.mark.asyncio
+async def test_a_replayed_stream_carries_the_cached_top_level_provider_fields_on_its_finish_chunk_only(
+    replay: Literal["async", "sync"], content: str
+) -> None:
+    cached: Final = {
+        **_async_payload(content=content),
+        **_CACHED_PROVIDER_FIELDS,
+        "prompt_token_ids": [151644, 872],
+        "unset_field": None,
+    }
+
+    chunks: Final = await _replay(cached, replay)
+
+    assert chunks[-1].choices[0].finish_reason == "stop"
+    assert chunks[-1].provider_specific_fields == _CACHED_PROVIDER_FIELDS
+    assert all(chunk.provider_specific_fields is None for chunk in chunks[:-1])
+
+
+@pytest.mark.parametrize("replay", ["async", "sync"])
+@pytest.mark.asyncio
+async def test_a_streamed_ollama_cache_hit_keeps_its_original_response_id_inside_provider_specific_fields(
+    replay: Literal["async", "sync"],
+) -> None:
+    cached: Final = {
+        **_async_payload(),
+        "system_fingerprint": "fp_ollama",
+        "provider_specific_fields": {"original_response_id": "chatcmpl-ollama"},
+    }
+
+    hit_chunks: Final = await _client_chunks(cached, replay)
+    logged_hit: Final = litellm.stream_chunk_builder(chunks=hit_chunks).model_dump()
+
+    assert hit_chunks[0].model_dump()["provider_specific_fields"] == {"original_response_id": "chatcmpl-ollama"}
+    assert all("original_response_id" not in chunk.model_dump() for chunk in hit_chunks)
+    assert logged_hit["provider_specific_fields"] == {"original_response_id": "chatcmpl-ollama"}
+    assert "original_response_id" not in logged_hit
+
+
+@pytest.mark.parametrize("replay", ["async", "sync"])
+@pytest.mark.asyncio
+async def test_a_streamed_cache_hit_leaves_out_the_timing_metrics_of_the_call_that_filled_the_cache(
+    replay: Literal["async", "sync"],
+) -> None:
+    cached: Final = {
+        **_async_payload(),
+        **_CACHED_PROVIDER_FIELDS,
+        "metrics": {"tokens_per_second": 188.2, "time_to_first_token_ms": 40.1},
+    }
+
+    hit_chunks: Final = await _client_chunks(cached, replay)
+    logged_hit: Final = litellm.stream_chunk_builder(chunks=hit_chunks).model_dump()
+
+    assert all("metrics" not in chunk.model_dump() for chunk in hit_chunks)
+    assert "metrics" not in logged_hit
+    assert hit_chunks[-1].model_dump()["access_programs"] == {"cyber": "standard"}
+
+
+@pytest.mark.parametrize("replay", ["async", "sync"])
+@pytest.mark.asyncio
+async def test_a_replayed_multi_choice_stream_carries_the_cached_top_level_provider_fields(
+    replay: Literal["async", "sync"],
+) -> None:
+    payload: Final = _async_payload()
+    cached: Final = {
+        **payload,
+        **_CACHED_PROVIDER_FIELDS,
+        "choices": [
+            payload["choices"][0],
+            {"index": 1, "message": {"role": "assistant", "content": "Hi there"}, "finish_reason": "stop"},
+        ],
+    }
+
+    (frame,) = await _replay(cached, replay)
+
+    assert frame.provider_specific_fields == _CACHED_PROVIDER_FIELDS
+
+
+_BRIDGE_EVENTS: Final = (
+    {"type": "response.created", "response": {"id": "resp_1", "output": []}},
+    {"type": "response.output_text.delta", "delta": "Mars"},
+    {
+        "type": "response.completed",
+        "response": {
+            "id": "resp_1",
+            "output": [{"type": "message"}],
+            "usage": {"input_tokens": 3, "output_tokens": 1, "total_tokens": 4},
+            **_CACHED_PROVIDER_FIELDS,
+            "tool_usage": {"web_search": {"num_requests": 0}},
+        },
+    },
+)
+
+
+def _bridge_miss_chunks() -> list[ModelResponseStream]:
+    iterator: Final = OpenAiResponsesToChatCompletionStreamIterator(streaming_response=None, sync_stream=True)
+    wrapper: Final = CustomStreamWrapper(
+        completion_stream=iter([iterator.chunk_parser(event) for event in _BRIDGE_EVENTS]),
+        model="gpt-6.2-sol",
+        custom_llm_provider="openai",
+        logging_obj=_streaming_logging_obj("gpt-6.2-sol"),
+    )
+    return list(wrapper)
+
+
+@pytest.mark.parametrize("replay", ["async", "sync"])
+@pytest.mark.asyncio
+async def test_a_streamed_cache_hit_sends_the_provider_fields_its_miss_stored_on_the_final_chunk(
+    replay: Literal["async", "sync"],
+) -> None:
+    cache_entry: Final = litellm.stream_chunk_builder(chunks=_bridge_miss_chunks()).model_dump()
+
+    hit_chunks: Final = await _client_chunks(cache_entry, replay)
+    logged_hit: Final = litellm.stream_chunk_builder(chunks=hit_chunks).model_dump()
+
+    final_chunk: Final = hit_chunks[-1].model_dump()
+    assert final_chunk["access_programs"] == {"cyber": "standard"}
+    assert final_chunk["service_tier"] == "default"
+    assert final_chunk["tool_usage"] == {"web_search": {"num_requests": 0}}
+    assert logged_hit["access_programs"] == {"cyber": "standard"}
+    assert logged_hit["tool_usage"] == {"web_search": {"num_requests": 0}}

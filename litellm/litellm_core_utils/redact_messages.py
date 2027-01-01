@@ -339,18 +339,22 @@ def _redacted_streaming_response_copy(streaming_response: object) -> object:
 
 
 BEDROCK_GUARDRAIL_TRACE_FIELDS: Final = ("trace", "amazon-bedrock-trace")
-_MATCHED_TEXT_KEYS: Final = frozenset({"match", "regex"})
+_TRACE_TEXT_KEYS: Final = frozenset({"match", "regex", "modelOutput", "naturalLanguage", "text", "logic"})
 _JSON_OBJECT: Final = TypeAdapter(dict[str, JsonValue])
 
 
-def _without_matched_text(trace: Mapping[str, JsonValue]) -> Mapping[str, JsonValue]:
+def _redacted_trace_text(value: JsonValue) -> JsonValue:
+    return ["[REDACTED]" for _ in value] if isinstance(value, list) else "[REDACTED]"
+
+
+def _without_trace_text(trace: Mapping[str, JsonValue]) -> Mapping[str, JsonValue]:
     redacted: Final = dict(copy.deepcopy(trace))
     stack: Final[list[JsonValue]] = [redacted]  # mutable-ok: iterative walk, recursive_detector bans recursion here
     while stack:
         node = stack.pop()
         if isinstance(node, dict):
-            for key in _MATCHED_TEXT_KEYS & node.keys():
-                node[key] = "[REDACTED]"
+            for key in _TRACE_TEXT_KEYS & node.keys():
+                node[key] = _redacted_trace_text(node[key])
             stack.extend(node.values())
         elif isinstance(node, list):
             stack.extend(node)
@@ -359,13 +363,13 @@ def _without_matched_text(trace: Mapping[str, JsonValue]) -> Mapping[str, JsonVa
 
 def _redacted_bedrock_trace(trace: object) -> object:
     try:
-        return _without_matched_text(_JSON_OBJECT.validate_python(trace))
+        return _without_trace_text(_JSON_OBJECT.validate_python(trace))
     except ValidationError:
         return trace
 
 
 def _redact_bedrock_guardrail_trace(response: object) -> None:
-    """A Bedrock guardrail trace echoes the matched text of its sensitive-information and word findings back."""
+    """A Bedrock guardrail trace echoes the text it assessed: the model output, matches, and reasoning statements."""
     mapping: Final = _as_mapping(response)
     if isinstance(response, dict):
         traces: Final = {

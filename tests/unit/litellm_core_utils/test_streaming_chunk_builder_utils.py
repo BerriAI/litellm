@@ -10,14 +10,17 @@ import respx
 
 import litellm
 from litellm import ChatCompletionUsageBlock, stream_chunk_builder
+from litellm.constants import RESPONSE_LEVEL_FIELDS_HIDDEN_PARAM
 from litellm.integrations.custom_guardrail import CustomGuardrail
 from litellm.integrations.custom_logger import CustomLogger
+from litellm.litellm_core_utils.hidden_params import set_hidden_param
 from litellm.litellm_core_utils.litellm_logging import Logging
 from litellm.litellm_core_utils.streaming_chunk_builder_utils import (
     ChunkProcessor,
     stream_chunk_builder_text_completion,
 )
 from litellm.llms.anthropic.chat.handler import ModelResponseIterator
+from litellm.llms.fireworks_ai.chat.transformation import FireworksAIChatCompletionStreamingHandler
 from litellm.proxy.hooks.responses_id_security import ResponsesIDSecurity
 from litellm.types.utils import (
     ChatCompletionDeltaToolCall,
@@ -3619,6 +3622,121 @@ def test_rebuilt_gemini_stream_keeps_every_signature_and_the_whole_server_side_t
             }
         ],
     }
+
+
+def _bridge_chunk(delta: Delta, finish_reason: str | None = None, **chunk_fields: object) -> ModelResponseStream:
+    chunk: Final = ModelResponseStream(
+        id="resp_fields",
+        created=1,
+        model="gpt-6.2-sol",
+        object="chat.completion.chunk",
+        choices=[StreamingChoices(index=0, delta=delta, finish_reason=finish_reason)],
+        **chunk_fields,
+    )
+    response_level: Final = chunk.provider_specific_fields or {}
+    if response_level:
+        set_hidden_param(chunk, RESPONSE_LEVEL_FIELDS_HIDDEN_PARAM, tuple(response_level))
+    return chunk
+
+
+_TOOL_CALL_DELTA: Final = Delta(
+    tool_calls=[
+        ChatCompletionDeltaToolCall(
+            id="call_1", index=0, type="function", function=Function(name="get_weather", arguments="{}")
+        )
+    ]
+)
+
+
+@pytest.mark.parametrize(
+    "answer", [Delta(content="Mars", role="assistant"), _TOOL_CALL_DELTA], ids=["text", "tool_call"]
+)
+def test_stream_chunk_builder_carries_the_chunk_level_provider_fields_at_the_top_level(answer: Delta) -> None:
+    built: Final = stream_chunk_builder(
+        chunks=[
+            _bridge_chunk(answer, provider_specific_fields={"phase": "commentary", "access_programs": {"cyber": "a"}}),
+            _bridge_chunk(
+                Delta(provider_specific_fields={"phase": "final_answer"}),
+                provider_specific_fields={"access_programs": {"cyber": "b"}, "image": {"x": 1}, "unset_field": None},
+            ),
+            _bridge_chunk(Delta(), "stop", provider_specific_fields={"image": {"x": 2}}),
+        ]
+    )
+
+    assert built is not None
+    dumped: Final = built.model_dump()
+    assert dumped["access_programs"] == {"cyber": "b"}
+    assert dumped["image"] == {"x": 2}
+    assert "unset_field" not in dumped
+    assert "phase" not in dumped
+    assert "provider_specific_fields" not in dumped
+
+
+def test_stream_chunk_builder_leaves_fireworks_stream_fields_off_the_top_level_like_its_non_streamed_response() -> None:
+    parser: Final = FireworksAIChatCompletionStreamingHandler(streaming_response=None, sync_stream=True)
+    raw_chunks: Final = (
+        {
+            "id": "fw_1",
+            "object": "chat.completion.chunk",
+            "created": 1,
+            "model": "accounts/fireworks/models/glm-5",
+            "choices": [
+                {
+                    "index": 0,
+                    "delta": {"role": "assistant", "content": "Mars"},
+                    "raw_output": {"prompt_fragments": ["<|user|>Name one planet"], "completion": "Mars"},
+                    "token_ids": [11, 12],
+                }
+            ],
+            "prompt_token_ids": [1, 2, 3],
+        },
+        {
+            "id": "fw_1",
+            "object": "chat.completion.chunk",
+            "created": 1,
+            "model": "accounts/fireworks/models/glm-5",
+            "choices": [{"index": 0, "delta": {}, "finish_reason": "stop", "raw_output": {"completion": ""}}],
+            "perf_metrics": {"server-time-to-first-token": "0.1"},
+        },
+    )
+
+    built: Final = stream_chunk_builder(chunks=[parser.chunk_parser(chunk) for chunk in raw_chunks])
+
+    assert built is not None
+    assert built.choices[0].message.content == "Mars"
+    assert not {key for key in built.model_dump() if key.startswith("fireworks_")}
+
+
+def test_stream_chunk_builder_keeps_the_served_service_tier_over_a_chunk_level_provider_field() -> None:
+    built: Final = stream_chunk_builder(
+        chunks=[
+            _bridge_chunk(Delta(content="Mars", role="assistant"), provider_specific_fields={"service_tier": "flex"}),
+            _bridge_chunk(Delta(), "stop", service_tier="default"),
+        ]
+    )
+
+    assert built is not None
+    assert built.model_dump()["service_tier"] == "default"
+
+
+def test_stream_chunk_builder_keeps_ollamas_original_response_id_inside_provider_specific_fields() -> None:
+    chunks: Final = [
+        ModelResponseStream(
+            id="chatcmpl-ollama",
+            model="llama3",
+            system_fingerprint="fp_ollama",
+            choices=[StreamingChoices(index=0, delta=Delta(content="Hi", role="assistant"), finish_reason=finish)],
+            provider_specific_fields={"original_response_id": "ollama-1"},
+        )
+        for finish in (None, "stop")
+    ]
+
+    built: Final = stream_chunk_builder(chunks=chunks)
+
+    assert built is not None
+    dumped: Final = built.model_dump()
+    assert dumped["provider_specific_fields"] == {"original_response_id": "ollama-1"}
+    assert "original_response_id" not in dumped
 
 
 def _logprob_entry(token: str, logprob: float) -> dict[str, object]:

@@ -292,7 +292,7 @@ def _constants() -> dict[str, list[str]]:
         "_NUMERIC_COMPRESSION_STAT_KEYS": redact_messages._NUMERIC_COMPRESSION_STAT_KEYS,
         "_SCRUBBED_ERROR_TEXT_FIELDS": spend_tracking_utils._SCRUBBED_ERROR_TEXT_FIELDS,
         "_CLIENT_IP_HEADERS": legacy_spend_log_rows._CLIENT_IP_HEADERS,
-        "_MATCHED_TEXT_KEYS": redact_messages._MATCHED_TEXT_KEYS,
+        "_TRACE_TEXT_KEYS": redact_messages._TRACE_TEXT_KEYS,
         "accounting._METADATA_FIELDS": snapshot._METADATA_FIELDS,
         "accounting._GUARDRAIL_METADATA_FIELDS": snapshot._GUARDRAIL_METADATA_FIELDS,
         "accounting._ACCOUNTING_FIELDS": snapshot._ACCOUNTING_FIELDS,
