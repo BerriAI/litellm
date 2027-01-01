@@ -127,6 +127,7 @@ from litellm.proxy.management_endpoints.internal_user_endpoints import (
     add_new_user_to_default_team,
     check_if_default_team_set,
     new_user,
+    write_user_keeping_stored_tool_block,
 )
 from litellm.proxy.management_endpoints.sso import CustomMicrosoftSSO, LiteLLMGoogleSSO, create_generic_sso_provider
 from litellm.proxy.management_endpoints.sso.id_jag_assertion_capture import (
@@ -694,10 +695,7 @@ async def _persist_cli_sso_user_metadata(
             existing_metadata=existing_metadata,
             attribution_metadata=attribution_metadata,
         )
-        await _user_meta_db(UserRepository(prisma_client)).update_many(
-            where={"user_id": user_id},
-            data={"metadata": json.dumps(merged_metadata)},
-        )
+        await write_user_keeping_stored_tool_block(prisma_client, user_id, {"metadata": json.dumps(merged_metadata)})
         verbose_proxy_logger.info(
             "Persisted CLI SSO attribution metadata for user %s: %s",
             user_id,

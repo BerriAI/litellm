@@ -54,6 +54,7 @@ from litellm.proxy.auth.password_policy import (
     validate_passwords_bulk,
 )
 from litellm.proxy.auth.user_api_key_auth import user_api_key_auth
+from litellm.proxy.common_utils.ai_tool_identity import BLOCKED_AI_TOOLS_METADATA_KEY, blocked_ai_tools
 from litellm.proxy.common_utils.cache_invalidation_pubsub import evict_and_broadcast
 from litellm.proxy.common_utils.callback_utils import strip_callback_config
 from litellm.proxy.common_utils.openai_error_payload import openai_shaped_proxy_exception, proxy_exception_for
@@ -72,8 +73,21 @@ from litellm.proxy.management_endpoints.common_daily_activity import (
 )
 from litellm.proxy.management_endpoints.common_utils import (  # noqa: F401  # legacy module exports
     ROLLOVER_BUDGET_FIELDS,
+    SET_METADATA_KEEPING_STORED_TOOL_BLOCK_SQL,
+    BlockedAiToolsWrite,
+    InvalidBlockedAiTools,
     _user_has_admin_view,  # pyright: ignore[reportPrivateUsage,reportUnusedImport]  # backwards-compatible package export
+    blocked_ai_tools_or_default,
     check_opted_out_global_guardrails_caller_permission,
+    configured_default_internal_user_params,
+    fields_besides_metadata,
+    invalid_blocked_ai_tools,
+    metadata_keeping_stored_tool_block_args,
+    metadata_numbers_fit_a_row,
+    metadata_sends_blocked_ai_tools,
+    new_blocked_ai_tools_admin_only,
+    raise_blocked_ai_tools_failure,
+    refuse_blocked_ai_tools_failure,
     require_caller_user_id_for_non_admin,
     semantic_cache_metadata_changed,
     user_api_key_has_admin_view,
@@ -81,6 +95,7 @@ from litellm.proxy.management_endpoints.common_utils import (  # noqa: F401  # l
     validate_finite_spend,
     validate_rollover_budget_patch,
     validate_semantic_cache_metadata,
+    with_blocked_ai_tools,
 )
 from litellm.proxy.management_endpoints.key_management_endpoints import (  # noqa: F401  # legacy module exports
     _check_permissions_caller_permission,  # pyright: ignore[reportPrivateUsage,reportUnusedImport]  # backwards-compatible package export
@@ -167,7 +182,17 @@ _JSON_VALUE_ADAPTER: Final[TypeAdapter[JsonValue]] = TypeAdapter(JsonValue)
 _LOCK_ALL_USERS_SQL: Final = (
     'SELECT 1 AS locked FROM "LiteLLM_UserTable" WHERE TRUE ORDER BY user_id COLLATE "C" FOR UPDATE'
 )
+_WRITE_ALL_USERS_METADATA_KEEPING_TOOL_BLOCKS_SQL: Final = (
+    f'UPDATE "LiteLLM_UserTable" AS stored SET {SET_METADATA_KEEPING_STORED_TOOL_BLOCK_SQL}'
+)
 _LOCK_USER_ROLLOVER_SQL: Final = 'SELECT max_budget, rollover_max_budget, budget_duration FROM "LiteLLM_UserTable" WHERE user_id = $1::text FOR UPDATE'
+_WRITE_USER_METADATA_KEEPING_TOOL_BLOCK_SQL: Final = (
+    f'UPDATE "LiteLLM_UserTable" AS stored SET {SET_METADATA_KEEPING_STORED_TOOL_BLOCK_SQL}'
+    " WHERE stored.user_id = $3::text"
+)
+_WRITE_UNCAPPED_USER_METADATA_KEEPING_TOOL_BLOCK_SQL: Final = (
+    f"{_WRITE_USER_METADATA_KEEPING_TOOL_BLOCK_SQL} AND stored.rollover_max_budget IS NULL"
+)
 
 
 @with_config(ConfigDict(extra="allow", strict=True))
@@ -283,11 +308,13 @@ def _update_internal_new_user_params(data_json: dict, data: NewUserRequest) -> d
     if auto_create_key is False:
         data_json["table_name"] = "user"  # only create a user, don't create key if 'auto_create_key' set to False
 
-    if litellm.default_internal_user_params and (
+    default_params: Final = configured_default_internal_user_params()
+    applies_defaults: Final = bool(default_params) and (
         data.user_role != LitellmUserRoles.PROXY_ADMIN.value and data.user_role != LitellmUserRoles.PROXY_ADMIN
-    ):
-        for key, value in litellm.default_internal_user_params.items():
-            if key == "available_teams":
+    )
+    if applies_defaults:
+        for key, value in default_params.items():
+            if key in ("available_teams", "blocked_ai_tools"):
                 continue
             elif (
                 key not in data_json
@@ -307,7 +334,14 @@ def _update_internal_new_user_params(data_json: dict, data: NewUserRequest) -> d
             data_json["budget_duration"] = litellm.internal_user_budget_duration
 
     data_json.pop("teams", None)  # handled separately
-    return data_json
+    if not applies_defaults:
+        return data_json
+    block: Final = blocked_ai_tools_or_default(
+        data.blocked_ai_tools, attribute_or_none(data, "metadata"), default_params
+    )
+    if isinstance(block, InvalidBlockedAiTools):
+        raise_blocked_ai_tools_failure(block)
+    return {**data_json, "blocked_ai_tools": list(block)}
 
 
 async def _check_duplicate_user_field(
@@ -625,6 +659,7 @@ async def new_user(
     - sso_user_id: Optional[str] - The id of the user in the SSO provider.
     - object_permission: Optional[LiteLLM_ObjectPermissionBase] - internal user-specific object permission. Example - {"vector_stores": ["vector_store_1"], "mcp_servers": ["github"], "mcp_tool_permissions": {"github": ["list_issues"]}}. The MCP grants act as a ceiling on every key this user holds, or only add access when `mcp_user_permissions_mode` is `additive`. IF null or {} then no object permission.
     - prompts: Optional[List[str]] - List of allowed prompts for the user. If specified, the user will only be able to use these specific prompts.
+    - blocked_ai_tools: Optional[List[str]] - AI tool ids this user's requests may not come from, read from the User-Agent, like ["copilot", "user-agent:curl"]. A blocked tool gets a 403.
     - organizations: List[str] - List of organization id's the user is a member of
     - budget_limits: Optional[list] - Budget windows the user carries at the same time. Each window has a budget_duration and a max_budget, and whichever window runs out first blocks the user. Example - [{"budget_duration": "1h", "max_budget": 1.0}, {"budget_duration": "1mo", "max_budget": 100.0}].
     - password: Optional[str] - Not supported; any value is rejected with a 422. Users set their own password through an invitation link (POST /invitation/new).
@@ -651,6 +686,12 @@ async def new_user(
         validated_customer_key_metadata(data.metadata, None, actor)
     try:
         enforce_user_semantic_cache_admin(user_api_key_dict, attribute_or_none(data, "metadata"), None)
+        refuse_blocked_ai_tools_failure(
+            new_blocked_ai_tools_admin_only(
+                user_api_key_dict, "user", data.blocked_ai_tools, attribute_or_none(data, "metadata")
+            )
+            or invalid_blocked_ai_tools(data.blocked_ai_tools, attribute_or_none(data, "metadata"))
+        )
         from litellm.proxy.proxy_server import _license_check, prisma_client
 
         if prisma_client is None:
@@ -727,7 +768,9 @@ async def new_user(
             teams = check_if_default_team_set()
         organization_ids: Final = cast(list[str] | None, data_json.pop("organizations", None))
 
-        key_params: Final = {name: value for name, value in data_json.items() if name != "allowed_ips"}
+        key_params: Final = {
+            name: value for name, value in data_json.items() if name not in ("allowed_ips", "blocked_ai_tools")
+        }
         response: Final = await generate_key_helper_fn(
             request_type="user",
             **key_params,
@@ -735,6 +778,7 @@ async def new_user(
             llm_router=None,
             actor=actor,
             key_writer=None,
+            blocked_ai_tools=data_json.get("blocked_ai_tools") or (),
         )
         created_user_id: Final = cast(str | None, response.get("user_id", None))
         if created_user_id is not None:
@@ -1632,6 +1676,11 @@ def _windows_by_user(
     )
 
 
+def _tool_blocks_by_user(users: Sequence["prisma_models.LiteLLM_UserTable"]) -> MappingProxyType[str, tuple[str, ...]]:
+    blocks: Final = ((user.user_id, blocked_ai_tools(user.metadata)) for user in users)
+    return MappingProxyType({user_id: block for user_id, block in blocks if block})
+
+
 def _validate_new_user_rollover(data_json: object, cap: float | None) -> None:
     if cap is not None:
         validate_rollover_budget_patch({**(as_str_mapping(data_json) or {}), "rollover_max_budget": cap})
@@ -1835,21 +1884,80 @@ async def _invalidate_cached_user_entitlement(user_id: str | None, object_permis
     await evict_and_broadcast(cache_keys=keys, user_api_key_cache=user_api_key_cache)
 
 
+async def _batch_user_update_keeping_stored_block(
+    prisma_client: "PrismaClient", user_id: str, data: Mapping[str, object]
+) -> Mapping[str, object]:
+    fields: Final = prisma_client.jsonify_object(data)
+    async with prisma_client.db.batch_() as batch:
+        batch.litellm_usertable.upsert(
+            where={"user_id": user_id}, data={"create": fields, "update": fields_besides_metadata(fields)}
+        )
+        batch.execute_raw(
+            _WRITE_USER_METADATA_KEEPING_TOOL_BLOCK_SQL,
+            *metadata_keeping_stored_tool_block_args(data["metadata"]),
+            user_id,
+        )
+    return {
+        "user_id": user_id,
+        "data": await UserRepository(prisma_client, use_writer=True).table.find_unique(where={"user_id": user_id}),
+    }
+
+
+async def write_user_keeping_stored_tool_block(
+    prisma_client: "PrismaClient", user_id: str, data: Mapping[str, object]
+) -> None:
+    other_fields: Final = fields_besides_metadata(data)
+    async with prisma_client.db.batch_() as batch:
+        if other_fields:
+            batch.litellm_usertable.update(where={"user_id": user_id}, data=other_fields)
+        batch.execute_raw(
+            _WRITE_USER_METADATA_KEEPING_TOOL_BLOCK_SQL,
+            *metadata_keeping_stored_tool_block_args(data["metadata"]),
+            user_id,
+        )
+
+
+async def _batch_uncapped_user_update_keeping_stored_block(
+    prisma_client: "PrismaClient", user_id: str, data: Mapping[str, object], read_uncapped: bool
+) -> "prisma_models.LiteLLM_UserTable | None":
+    async with prisma_client.db.batch_() as batch:
+        batch.litellm_usertable.update_many(
+            where={"user_id": user_id, "rollover_max_budget": None},
+            data=fields_besides_metadata(prisma_client.jsonify_object(data)),
+        )
+        batch.execute_raw(
+            _WRITE_UNCAPPED_USER_METADATA_KEEPING_TOOL_BLOCK_SQL,
+            *metadata_keeping_stored_tool_block_args(data["metadata"]),
+            user_id,
+        )
+    row: Final = await UserRepository(prisma_client, use_writer=True).table.find_unique(where={"user_id": user_id})
+    return row if read_uncapped and row is not None and row.rollover_max_budget is None else None
+
+
 async def _write_user_update(
     prisma_client: "PrismaClient",
     user_id: str,
     data: Mapping[str, object],
     original: LiteLLM_UserTable | None,
+    block_write: BlockedAiToolsWrite | None = None,
 ) -> Mapping[str, object] | None:
     changes_rollover: Final = bool(data.keys() & ROLLOVER_BUDGET_FIELDS)
+    keeps_stored_block: Final = block_write is not None and block_write.keeps_stored_block and "metadata" in data
     if "budget_limits" not in data and not changes_rollover:
+        if keeps_stored_block:
+            return await _batch_user_update_keeping_stored_block(prisma_client, user_id, data)
         return cast(  # cast-ok: the user branch returns a user_id/data dictionary
             "Mapping[str, object] | None",
             await prisma_client.update_data(user_id=user_id, data=data, table_name="user"),
         )
+    read_uncapped: Final = original is None or original.rollover_max_budget is None
     if data.keys() & ROLLOVER_BUDGET_FIELDS == {"max_budget"} and "budget_limits" not in data:
-        uncapped: Final = await _user_table(prisma_client).update(
-            where={"user_id": user_id, "rollover_max_budget": None}, data=prisma_client.jsonify_object(data)
+        uncapped: Final = (
+            await _batch_uncapped_user_update_keeping_stored_block(prisma_client, user_id, data, read_uncapped)
+            if keeps_stored_block
+            else await _user_table(prisma_client).update(
+                where={"user_id": user_id, "rollover_max_budget": None}, data=prisma_client.jsonify_object(data)
+            )
         )
         if uncapped is not None:
             return {"user_id": user_id, "data": uncapped}
@@ -1865,8 +1973,15 @@ async def _write_user_update(
             original.budget_limits if original is not None else None,
             prisma_client.jsonify_object(data),
         )
+        if keeps_stored_block:
+            _ = await lock_tx.execute_raw(
+                _WRITE_USER_METADATA_KEEPING_TOOL_BLOCK_SQL,
+                *metadata_keeping_stored_tool_block_args(data["metadata"]),
+                user_id,
+            )
         row: Final = await user_tx_db(transaction).upsert(
-            where={"user_id": user_id}, data={"create": rebased, "update": rebased}
+            where={"user_id": user_id},
+            data={"create": rebased, "update": fields_besides_metadata(rebased) if keeps_stored_block else rebased},
         )
     return {"user_id": user_id, "data": row}
 
@@ -1896,8 +2011,7 @@ async def _update_single_user_helper(
         data=user_request,
         user_api_key_dict=user_api_key_dict,
     )
-
-    data_json: Final[dict[str, object]] = user_request.model_dump(exclude_unset=True)
+    data_json: Final[dict[str, object]] = user_request.model_dump(exclude_unset=True, exclude={"blocked_ai_tools"})
     requested_values: Final = _update_internal_user_params(data_json=data_json, data=user_request)
     await _hash_password_in_dict(
         requested_values,
@@ -1911,6 +2025,13 @@ async def _update_single_user_helper(
         existing_user_row = await _user_table(prisma_client).find_first(where={"user_id": user_request.user_id})
     elif user_request.user_email:
         existing_user_row = await _user_table(prisma_client).find_first(where={"user_email": user_request.user_email})
+    refuse_blocked_ai_tools_failure(
+        invalid_blocked_ai_tools(
+            user_request.blocked_ai_tools,
+            attribute_or_none(user_request, "metadata"),
+            attribute_or_none(existing_user_row, "metadata"),
+        )
+    )
 
     non_default_values = {
         **requested_values,
@@ -1993,6 +2114,16 @@ async def _update_single_user_helper(
         non_default_values=non_default_values,
         existing_metadata=existing_metadata or {},
     )
+    block_write: Final = BlockedAiToolsWrite(
+        user_api_key_dict,
+        "user",
+        user_request.blocked_ai_tools,
+        metadata_sends_blocked_ai_tools(attribute_or_none(user_request, "metadata")),
+    )
+    non_default_values["metadata"] = block_write.metadata_over(
+        _ADMIN_USER_ROW_ADAPTER.validate_python(non_default_values).get("metadata"),
+        attribute_or_none(existing_user_row, "metadata"),
+    )
 
     # Reject NaN/±inf spend before it can reach the DB / spend counter.
     validate_finite_spend(non_default_values.get("spend"))
@@ -2029,6 +2160,7 @@ async def _update_single_user_helper(
             user_request.user_id,
             _ADMIN_USER_ROW_ADAPTER.validate_python(non_default_values),
             existing_user_row,
+            block_write,
         )
     elif user_request.user_email:
         # Handle email-based updates
@@ -2046,6 +2178,7 @@ async def _update_single_user_helper(
                     TypeAdapter(str).validate_python(existing_user.user_id),
                     _ADMIN_USER_ROW_ADAPTER.validate_python(non_default_values),
                     existing_user_row,
+                    block_write,
                 )
                 break  # Update first matching user
         else:
@@ -2192,6 +2325,7 @@ async def user_update(
         - key_alias: Optional[str] - [NOT IMPLEMENTED].
         - object_permission: Optional[LiteLLM_ObjectPermissionBase] - internal user-specific object permission. Example - {"vector_stores": ["vector_store_1"], "mcp_servers": ["github"], "mcp_tool_permissions": {"github": ["list_issues"]}}. The MCP grants act as a ceiling on every key this user holds, or only add access when `mcp_user_permissions_mode` is `additive`. IF null or {} then no object permission.
         - prompts: Optional[List[str]] - List of allowed prompts for the user. If specified, the user will only be able to use these specific prompts.
+        - blocked_ai_tools: Optional[List[str]] - AI tool ids this user's requests may not come from, read from the User-Agent, like ["copilot", "user-agent:curl"]. A blocked tool gets a 403. [] clears the block. Only proxy admins can change it.
         - budget_limits: Optional[list] - Budget windows the user carries at the same time. Each window has a budget_duration and a max_budget, and whichever window runs out first blocks the user. Example - [{"budget_duration": "1h", "max_budget": 1.0}, {"budget_duration": "1mo", "max_budget": 100.0}].
 
     """
@@ -2450,6 +2584,13 @@ async def bulk_user_update(
                 status_code=403,
                 detail="Only proxy admins can update all users at once.",
             )
+        if data.user_updates.blocked_ai_tools is not None or metadata_sends_blocked_ai_tools(
+            data.user_updates.metadata
+        ):
+            raise HTTPException(
+                status_code=400,
+                detail={"error": "blocked_ai_tools cannot be set for all users at once. Use the 'users' list instead."},
+            )
         if data.user_updates.password is not None:
             bulk_password_error: Final[HTTPExceptionErrorDetail] = {
                 "error": (
@@ -2488,6 +2629,11 @@ async def bulk_user_update(
         non_default_values.pop("user_email", None)
         shared_values: Final = MappingProxyType({k: v for k, v in non_default_values.items() if k != "budget_limits"})
         bulk_update_data: Final = _prepare_bulk_all_users_update_data(shared_values)
+        if not metadata_numbers_fit_a_row(bulk_update_data.get("metadata")):
+            raise HTTPException(
+                status_code=400,
+                detail={"error": "metadata holds a number outside the range a user row can store"},
+            )
         role_defaults: Final = _internal_user_role_defaults(data.user_updates, non_default_values, stored_role=None)
 
         successful_updates = 0
@@ -2519,10 +2665,19 @@ async def bulk_user_update(
                     if "budget_limits" in non_default_values
                     else MappingProxyType({})
                 )
-                if shared_values:
+                tool_blocks_by_user: Final[Mapping[str, tuple[str, ...]]] = (
+                    _tool_blocks_by_user(locked_users) if "metadata" in shared_values else MappingProxyType({})
+                )
+                if shared_values.keys() - {"metadata"}:
                     _ = await user_tx_db(transaction).update_many(
                         where={},
-                        data={key: bulk_update_data[key] for key in shared_values},
+                        data={key: bulk_update_data[key] for key in shared_values if key != "metadata"},
+                    )
+                if "metadata" in shared_values:
+                    _ = await transaction.execute_raw(
+                        _WRITE_ALL_USERS_METADATA_KEEPING_TOOL_BLOCKS_SQL,
+                        bulk_update_data["metadata"],
+                        BLOCKED_AI_TOOLS_METADATA_KEY,
                     )
                 if role_defaults:
                     _ = await update_many_in(
@@ -2575,6 +2730,15 @@ async def bulk_user_update(
                             **(
                                 {"budget_limits": _JSON_VALUE_ADAPTER.validate_json(windows_by_user[user.user_id])}
                                 if user.user_id in windows_by_user
+                                else {}
+                            ),
+                            **(
+                                {
+                                    "metadata": with_blocked_ai_tools(
+                                        shared_values["metadata"], tool_blocks_by_user[user.user_id]
+                                    )
+                                }
+                                if user.user_id in tool_blocks_by_user
                                 else {}
                             ),
                         },

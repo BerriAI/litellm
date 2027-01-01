@@ -46,6 +46,7 @@ from litellm.proxy.management_endpoints.ui_sso import (
     _complete_cli_sso_from_browser_session,
     _complete_cli_sso_callback_session,
     _insert_sso_user_or_find_concurrent_insert,
+    _persist_cli_sso_user_metadata,
     _setup_team_mappings,
     _sync_admitted_cli_sso_user,
     _sync_user_role_from_jwt_role_map,
@@ -65,6 +66,7 @@ from litellm.types.proxy.management_endpoints.ui_sso import (
     TeamMappings,
 )
 from tests._master_key import MASTER_KEY
+from tests.unit.proxy._prisma import keeping_stored_tool_block
 from tests.unit.proxy.auth._user_table import UserTable, prisma_over, user_row, user_store_over
 from tests.unit.proxy.rust_auth_stores import FakeUserStore, RustAuthStores
 
@@ -98,7 +100,7 @@ async def test_sso_auto_creation_enforces_free_user_cap_through_new_user(
         lambda **kwargs: SimpleNamespace(litellm_usertable=table, tx=MagicMock(return_value=transaction)),
     )
     database: Final = PrismaClient(
-        database_url="postgresql://unused:unused@localhost/unused",
+        database_url="postgresql://localhost/unused",
         proxy_logging_obj=proxy_server.proxy_logging_obj,
     )
     monkeypatch.setattr(proxy_server, "prisma_client", database)
@@ -123,6 +125,50 @@ async def test_sso_auto_creation_enforces_free_user_cap_through_new_user(
         assert "SSO for more than 5 users" in error.value.message
         table.create.assert_not_awaited()
         table.upsert.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_sso_sign_in_creates_the_user_with_the_default_blocked_ai_tools(monkeypatch: pytest.MonkeyPatch) -> None:
+    from litellm.proxy import proxy_server
+    from litellm.proxy.utils import PrismaClient
+
+    monkeypatch.setattr(litellm, "default_internal_user_params", {"blocked_ai_tools": ["copilot"]})
+    row: Final = LiteLLM_UserTable(user_id="new-sso-user", user_email="new-sso-user@example.test")
+    table: Final = SimpleNamespace(
+        find_first=AsyncMock(return_value=None),
+        find_unique=AsyncMock(return_value=None),
+        count=AsyncMock(return_value=0),
+        create=AsyncMock(return_value=row),
+        upsert=AsyncMock(return_value=row),
+    )
+    monkeypatch.setattr("prisma.Prisma", lambda **kwargs: SimpleNamespace(litellm_usertable=table))
+    monkeypatch.setattr(
+        proxy_server,
+        "prisma_client",
+        PrismaClient(
+            database_url="postgresql://localhost/unused",
+            proxy_logging_obj=proxy_server.proxy_logging_obj,
+        ),
+    )
+    monkeypatch.setattr(proxy_server, "premium_user", True)
+    values: Final[SSOUserDefinedValues] = {
+        "models": [],
+        "user_id": row.user_id,
+        "user_email": row.user_email,
+        "user_role": "internal_user_viewer",
+        "max_budget": None,
+        "budget_duration": None,
+    }
+
+    await insert_sso_user(CustomOpenID(id=row.user_id, team_ids=[], provider="okta"), values)
+
+    written: Final = (
+        *(call.kwargs["data"] for call in table.create.await_args_list),
+        *(call.kwargs["data"]["create"] for call in table.upsert.await_args_list),
+    )
+    assert [json.loads(str(data["metadata"])) for data in written] == [
+        {"auth_provider": "okta", "blocked_ai_tools": ["copilot"]}
+    ]
 
 
 def _sso_http_handler(route: Callable[[httpx.Request], httpx.Response] | None = None) -> AsyncHTTPHandler:
@@ -8155,7 +8201,8 @@ class TestCliSsoAttributionMetadata:
         mock_prisma = MagicMock()
         saved_metadata: Final = json.loads('{"level":' * 110 + '"recorded"' + "}" * 110)
         mock_prisma.db.litellm_usertable.find_unique = AsyncMock(return_value=MagicMock(metadata=saved_metadata))
-        mock_prisma.db.litellm_usertable.update_many = AsyncMock()
+        mock_prisma.db.litellm_usertable.update = AsyncMock()
+        keeping_stored_tool_block(mock_prisma)
         mock_prisma.db.litellm_teamtable.find_many = AsyncMock(
             return_value=[
                 MagicMock(
@@ -8197,11 +8244,25 @@ class TestCliSsoAttributionMetadata:
 
         flow_data = mock_cache.set_cache.call_args.kwargs["value"]
         assert flow_data["session_data"]["attribution_metadata"] == {"acme_employment_type": "contractor"}
-        mock_prisma.db.litellm_usertable.update_many.assert_awaited_once()
-        update_data = mock_prisma.db.litellm_usertable.update_many.call_args.kwargs["data"]
+        mock_prisma.db.litellm_usertable.update.assert_awaited_once()
+        update_data = mock_prisma.db.litellm_usertable.update.call_args.kwargs["data"]
         metadata: Final = json.loads(update_data["metadata"])
         assert metadata["acme_employment_type"] == "contractor"
         assert metadata == {**saved_metadata, "acme_employment_type": "contractor"}
+
+    @pytest.mark.asyncio
+    async def test_cli_sso_attribution_write_keeps_a_blocked_ai_tools_stored_after_its_read(self) -> None:
+        prisma: Final = MagicMock()
+        prisma.db.litellm_usertable.find_unique = AsyncMock(return_value=MagicMock(metadata={"region": "us"}))
+        prisma.db.litellm_usertable.update = AsyncMock()
+        keeping_stored_tool_block(prisma, {"region": "us", "blocked_ai_tools": ["copilot"]})
+
+        await _persist_cli_sso_user_metadata(
+            prisma_client=prisma, user_id="cli-user", attribution_metadata={"acme_employment_type": "contractor"}
+        )
+
+        written: Final = json.loads(prisma.db.litellm_usertable.update.await_args.kwargs["data"]["metadata"])
+        assert written == {"region": "us", "acme_employment_type": "contractor", "blocked_ai_tools": ["copilot"]}
 
     @pytest.mark.asyncio
     async def test_cli_poll_key_returns_attribution_metadata(self, monkeypatch):

@@ -1,10 +1,12 @@
 """`user_api_key_auth` for a deployment whose teams come from a JWT `roles` claim: users are created on first sight,
 model access is per team, pass-through endpoints require auth, and requests are let through a database outage. A
-second JWT configuration maps a client claim to a virtual key and names the end user by a claim. The auth core is
-the real one, so every case crosses from the Python host into the core and back."""
+second JWT configuration maps a client claim to a virtual key and names the end user by a claim. A JWT or a virtual
+key is refused for an AI tool its user or team blocks. The auth core is the real one, so every case crosses from the
+Python host into the core and back."""
 
 import hashlib
 import json
+import secrets
 from collections.abc import Mapping
 from dataclasses import dataclass
 from types import MappingProxyType, SimpleNamespace
@@ -18,12 +20,15 @@ from cryptography.hazmat.primitives.asymmetric import rsa
 from fastapi import Request
 from pydantic import JsonValue
 
+from litellm.constants import LITELLM_PROXY_ADMIN_NAME
 from litellm.proxy import proxy_server
 from litellm.proxy._types import (
     LiteLLM_BudgetTable,
     LiteLLM_EndUserTable,
     LiteLLM_JWTAuth,
     LiteLLM_TeamTable,
+    LiteLLM_UserTable,
+    LitellmUserRoles,
     ProxyException,
     UserAPIKeyAuth,
 )
@@ -45,8 +50,13 @@ JWKS_URL: Final = "https://idp.invalid/keys"
 SIGNING_KEY: Final = rsa.generate_private_key(public_exponent=65537, key_size=2048)
 YEAR_2100: Final = 4102444800
 MAPPED_KEY: Final = "sk-team-a-key-0123456789abcdef"
+ADMIN_KEY: Final = "sk-" + secrets.token_hex(16)
+MASTER_KEY: Final = "sk-" + secrets.token_hex(16)
 MAPPED_CLIENT: Final = "client-team-a"
 SOLVER: Final = "/v1/solver/solution"
+COPILOT: Final[Mapping[str, str]] = MappingProxyType({"user-agent": "GitHubCopilotChat/0.30"})
+CURSOR: Final[Mapping[str, str]] = MappingProxyType({"user-agent": "Cursor/1.0"})
+CURSOR_2: Final[Mapping[str, str]] = MappingProxyType({"user-agent": "Cursor/2.0"})
 
 EMPTY: Final[Mapping[str, object]] = MappingProxyType({})
 JWT_AUTH: Final[Mapping[str, object]] = MappingProxyType(
@@ -71,6 +81,15 @@ TEAMS: Final = (
     LiteLLM_TeamTable(team_id="team-all", team_alias="Team All", models=[]),
     LiteLLM_TeamTable(team_id="team-pt", models=["model-a"], metadata={"allowed_passthrough_routes": [SOLVER]}),
     LiteLLM_TeamTable(team_id="team-blocked", models=["model-a"], blocked=True),
+    LiteLLM_TeamTable(team_id="team-no-copilot", models=["model-a"], metadata={"blocked_ai_tools": ["copilot"]}),
+)
+NO_COPILOT_KEY_OWNER: Final = LiteLLM_UserTable(user_id="key-owner", metadata={"blocked_ai_tools": ["copilot"]})
+NO_COPILOT_MEMBER: Final = LiteLLM_UserTable(user_id="new-oid", metadata={"blocked_ai_tools": ["copilot"]})
+NO_COPILOT_ADMIN: Final = LiteLLM_UserTable(
+    user_id="admin-owner", user_role=LitellmUserRoles.PROXY_ADMIN, metadata={"blocked_ai_tools": ["copilot"]}
+)
+NO_COPILOT_BUILT_IN_ADMIN: Final = LiteLLM_UserTable(
+    user_id=LITELLM_PROXY_ADMIN_NAME, user_role=LitellmUserRoles.PROXY_ADMIN, metadata={"blocked_ai_tools": ["copilot"]}
 )
 BUDGET: Final = LiteLLM_BudgetTable(max_budget=1.0)
 CUSTOMERS: Final = (
@@ -81,7 +100,7 @@ CUSTOMERS: Final = (
 
 @dataclass(frozen=True, slots=True)
 class Call:
-    """One request carrying a JWT signed over `claims`."""
+    """One request carrying the virtual key `api_key`, or else a JWT signed over `claims`."""
 
     claims: Mapping[str, JsonValue]
     path: str = "/v1/chat/completions"
@@ -91,6 +110,8 @@ class Call:
     jwt_auth: Mapping[str, object] = EMPTY
     settings: Mapping[str, object] = EMPTY
     database_up: bool = True
+    users: tuple[LiteLLM_UserTable, ...] = ()
+    api_key: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -143,6 +164,13 @@ def _cache(database_up: bool) -> UserApiKeyCache:
         AuthObject.virtual_key(_hash(MAPPED_KEY)),
         UserAPIKeyAuth(
             token=_hash(MAPPED_KEY), team_id="team-a", user_id="key-owner", models=[], team_models=["model-a"]
+        ),
+        model_type=UserAPIKeyAuth,
+    )
+    cache.set_cache(
+        AuthObject.virtual_key(_hash(ADMIN_KEY)),
+        UserAPIKeyAuth(
+            token=_hash(ADMIN_KEY), user_id="admin-owner", user_role=LitellmUserRoles.PROXY_ADMIN, models=[]
         ),
         model_type=UserAPIKeyAuth,
     )
@@ -223,7 +251,9 @@ def _bearer(claims: Mapping[str, JsonValue]) -> str:
 
 async def _reply(call: Call, failure_hook: AsyncMock) -> Served | Refused:
     try:
-        auth: Final = await user_api_key_auth(request=_request(call), api_key=_bearer(call.claims))
+        auth: Final = await user_api_key_auth(
+            request=_request(call), api_key=f"Bearer {call.api_key}" if call.api_key else _bearer(call.claims)
+        )
     except ProxyException as error:
         return Refused(
             code=str(error.code),
@@ -246,7 +276,7 @@ def _deploy(monkeypatch: pytest.MonkeyPatch, call: Call, users: UserTable) -> tu
         "prisma_client": _prisma(users, call.database_up),
         "user_api_key_cache": _cache(call.database_up),
         "premium_user": True,
-        "master_key": "sk-profile-master-key-0123456789",
+        "master_key": MASTER_KEY,
         "user_custom_auth": None,
         "llm_router": None,
         "general_settings": {"enable_jwt_auth": True, "allow_requests_on_db_unavailable": True, **call.settings},
@@ -259,8 +289,10 @@ def _deploy(monkeypatch: pytest.MonkeyPatch, call: Call, users: UserTable) -> tu
 
 
 async def _outcome(monkeypatch: pytest.MonkeyPatch, call: Call) -> Outcome:
-    users: Final = UserTable() if call.database_up else _UnreachableUsers()
+    users: Final = UserTable(*call.users) if call.database_up else _UnreachableUsers()
     stores, failure_hook = _deploy(monkeypatch, call, users)
+    for user in call.users:
+        forget_missing_user(user.user_id)
     await pass_through.initialize_pass_through_endpoints(
         [{"path": SOLVER, "target": "https://host-005.invalid/solver/solution", "auth": True, "include_subpath": True}]
     )
@@ -269,7 +301,8 @@ async def _outcome(monkeypatch: pytest.MonkeyPatch, call: Call) -> Outcome:
     finally:
         await pass_through.initialize_pass_through_endpoints([])
     added: Final = tuple((team_id, user_id) for user_id, team_id, _ in stores.team_membership.adds)
-    return Outcome(reply, created=tuple(row.user_id for row in users.rows), added=added)
+    seeded: Final = frozenset(user.user_id for user in call.users)
+    return Outcome(reply, created=tuple(row.user_id for row in users.rows if row.user_id not in seeded), added=added)
 
 
 def _joined(team_id: str) -> Outcome:
@@ -388,6 +421,80 @@ CASES: Final = (
             )
         ),
         id="a_team_read_during_an_outage_is_a_503_when_outages_are_not_let_through",
+    ),
+    pytest.param(
+        Call(claims={}, api_key=MAPPED_KEY, headers=COPILOT, users=(NO_COPILOT_KEY_OWNER,)),
+        Outcome(Refused("403", "auth_error", "ProxyException", "AI tool 'copilot' is blocked for user key-owner")),
+        id="a_tool_the_key_owner_blocks_is_refused",
+    ),
+    pytest.param(
+        Call(claims={}, api_key=MAPPED_KEY, headers=CURSOR, users=(NO_COPILOT_KEY_OWNER,)),
+        Outcome(Served("key-owner", "team-a")),
+        id="a_tool_the_key_owner_does_not_block_is_served",
+    ),
+    pytest.param(
+        Call(claims={}, api_key=MAPPED_KEY, users=(NO_COPILOT_KEY_OWNER,)),
+        Outcome(Served("key-owner", "team-a")),
+        id="a_key_whose_owner_blocks_a_tool_is_served_without_a_user_agent",
+    ),
+    pytest.param(
+        Call(claims={**MEMBER, "roles": ["team-a"]}, headers=COPILOT, users=(NO_COPILOT_MEMBER,)),
+        Outcome(
+            Refused("403", "auth_error", "ProxyException", "AI tool 'copilot' is blocked for user new-oid"),
+            added=(("team-a", "new-oid"),),
+        ),
+        id="a_tool_the_jwt_user_blocks_is_refused",
+    ),
+    pytest.param(
+        Call(claims={**MEMBER, "roles": ["team-no-copilot"]}, headers=COPILOT),
+        Outcome(
+            Refused("403", "auth_error", "ProxyException", "AI tool 'copilot' is blocked for team team-no-copilot"),
+            created=("new-oid",),
+            added=(("team-no-copilot", "new-oid"),),
+        ),
+        id="a_tool_the_team_blocks_is_refused",
+    ),
+    pytest.param(
+        Call(claims={**MEMBER, "roles": ["team-no-copilot"]}, headers=CURSOR),
+        _joined("team-no-copilot"),
+        id="a_tool_the_team_does_not_block_is_served",
+    ),
+    pytest.param(
+        Call(claims={**MEMBER, "roles": ["team-no-copilot"]}),
+        _joined("team-no-copilot"),
+        id="a_team_that_blocks_a_tool_is_served_without_a_user_agent",
+    ),
+    pytest.param(
+        Call(
+            claims={},
+            api_key=MAPPED_KEY,
+            headers=CURSOR_2,
+            users=(LiteLLM_UserTable(user_id="key-owner", metadata={"blocked_ai_tools": ["user-agent:cursor"]}),),
+        ),
+        Outcome(
+            Refused("403", "auth_error", "ProxyException", "AI tool 'user-agent:cursor' is blocked for user key-owner")
+        ),
+        id="a_product_id_block_still_refuses_a_tool_a_release_names",
+    ),
+    pytest.param(
+        Call(
+            claims={},
+            api_key=MAPPED_KEY,
+            headers=CURSOR_2,
+            users=(LiteLLM_UserTable(user_id="key-owner", metadata={"blocked_ai_tools": ["cursor"]}),),
+        ),
+        Outcome(Refused("403", "auth_error", "ProxyException", "AI tool 'cursor' is blocked for user key-owner")),
+        id="a_known_id_block_refuses_the_same_tool",
+    ),
+    pytest.param(
+        Call(claims={}, api_key=ADMIN_KEY, headers=COPILOT, users=(NO_COPILOT_ADMIN,)),
+        Outcome(Refused("403", "auth_error", "ProxyException", "AI tool 'copilot' is blocked for user admin-owner")),
+        id="a_tool_a_proxy_admin_user_blocks_is_refused_on_their_key",
+    ),
+    pytest.param(
+        Call(claims={}, api_key=MASTER_KEY, headers=COPILOT, users=(NO_COPILOT_BUILT_IN_ADMIN,)),
+        Outcome(Served(LITELLM_PROXY_ADMIN_NAME, None)),
+        id="the_master_key_is_served_for_any_tool",
     ),
 )
 

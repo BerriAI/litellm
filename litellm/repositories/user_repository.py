@@ -126,7 +126,7 @@ def _json_text(value: Mapping[str, JsonValue] | None) -> str | None:
     return None if value is None else json.dumps(dict(value))
 
 
-_DEFAULTS_HANDLED_ELSEWHERE: Final = frozenset({"teams", "available_teams", "budget_limits"})
+_DEFAULTS_HANDLED_ELSEWHERE: Final = frozenset({"teams", "available_teams", "budget_limits", "blocked_ai_tools"})
 
 
 def unstored_default_keys(default_params: Mapping[str, object]) -> tuple[str, ...]:

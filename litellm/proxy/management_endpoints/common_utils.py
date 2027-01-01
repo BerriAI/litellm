@@ -1,11 +1,13 @@
 import json
 import math
 from collections.abc import Mapping, Sequence
+from dataclasses import dataclass
 from types import MappingProxyType
-from typing import TYPE_CHECKING, Final, Optional, Union
+from typing import TYPE_CHECKING, Final, Literal, NoReturn, Optional, TypeAlias, Union
 
 from fastapi import HTTPException, status
-from pydantic import BaseModel, TypeAdapter, ValidationError
+from pydantic import BaseModel, JsonValue, TypeAdapter, ValidationError
+from typing_extensions import assert_never
 
 
 # Defined above the `litellm.proxy.*` imports so the name is bound even when
@@ -63,6 +65,13 @@ from litellm.proxy._types import (  # re-exported
     user_api_key_has_admin_view,
 )
 from litellm.proxy.auth.route_checks import is_proxy_credential_pass_through_route
+from litellm.proxy.common_utils.ai_tool_identity import (
+    BLOCKED_AI_TOOLS_METADATA_KEY,
+    KNOWN_AI_TOOL_IDS,
+    USER_AGENT_TOOL_PREFIX,
+    blocked_ai_tools,
+    is_ai_tool_id,
+)
 from litellm.proxy.common_utils.timezone_utils import get_budget_reset_time
 from litellm.proxy.common_utils.user_api_key_cache import UserApiKeyCache
 from litellm.proxy.management.teams.authz import is_team_admin
@@ -87,6 +96,19 @@ _is_user_team_admin: Final = is_team_admin
 ROLLOVER_BUDGET_FIELDS: Final = frozenset({"max_budget", "budget_duration", "rollover_max_budget"})
 _ROLLOVER_AMOUNT: Final[TypeAdapter[float | None]] = TypeAdapter(float | None)
 _ROLLOVER_DURATION: Final[TypeAdapter[str | None]] = TypeAdapter(str | None)
+_AI_TOOL_IDS: Final = TypeAdapter(list[str])
+_DEFAULT_INTERNAL_USER_PARAMS: Final = TypeAdapter(dict[str, object])
+_JSON_VALUE: Final[TypeAdapter[JsonValue]] = TypeAdapter(JsonValue)
+_NO_FIELDS: Final[Mapping[str, object]] = MappingProxyType({})
+SET_METADATA_KEEPING_STORED_TOOL_BLOCK_SQL: Final = (
+    "updated_at = (NOW() AT TIME ZONE 'UTC'), metadata = ("
+    " SELECT CASE WHEN kept.block IS NULL THEN $1::text::jsonb"
+    " ELSE COALESCE($1::text::jsonb, '{}'::jsonb) || jsonb_build_object($2::text, kept.block) END"
+    " FROM (SELECT jsonb_agg(listed.entry ORDER BY listed.position) AS block"
+    " FROM jsonb_array_elements(CASE WHEN jsonb_typeof(stored.metadata -> $2::text) = 'array'"
+    " THEN stored.metadata -> $2::text ELSE '[]'::jsonb END) WITH ORDINALITY AS listed(entry, position)"
+    " WHERE jsonb_typeof(listed.entry) = 'string') AS kept)"
+)
 
 
 def semantic_cache_metadata_changed(requested: object, stored: object) -> bool:
@@ -122,6 +144,209 @@ def validate_semantic_cache_metadata(metadata: object, stored: object = None) ->
         raise HTTPException(
             status_code=400, detail={"error": "Qdrant semantic cache does not support metadata.cache_params.ttl."}
         )
+
+
+@dataclass(frozen=True, slots=True)
+class InvalidBlockedAiTools:
+    message: str
+
+
+@dataclass(frozen=True, slots=True)
+class BlockedAiToolsAdminOnly:
+    verb: Literal["set", "change"]
+    owner: Literal["user", "team"]
+
+
+BlockedAiToolsFailure: TypeAlias = InvalidBlockedAiTools | BlockedAiToolsAdminOnly
+
+
+def raise_blocked_ai_tools_failure(failure: BlockedAiToolsFailure) -> NoReturn:
+    match failure:
+        case InvalidBlockedAiTools(message=message):
+            raise HTTPException(status_code=400, detail={"error": message})
+        case BlockedAiToolsAdminOnly(verb=verb, owner=owner):
+            raise HTTPException(
+                status_code=403,
+                detail={"error": f"Only proxy admins can {verb} blocked_ai_tools on a {owner}."},
+            )
+        case _:
+            assert_never(failure)
+
+
+def refuse_blocked_ai_tools_failure(failure: BlockedAiToolsFailure | None) -> None:
+    if failure is not None:
+        raise_blocked_ai_tools_failure(failure)
+
+
+def _blocked_ai_tools_error(value: object) -> str | None:
+    if value is None:
+        return None
+    try:
+        tools: Final = _AI_TOOL_IDS.validate_python(value)
+    except ValidationError:
+        return "blocked_ai_tools must be a list of AI tool ids"
+    unknown: Final = tuple(repr(tool) for tool in tools if not is_ai_tool_id(tool))
+    if not unknown:
+        return None
+    return (
+        f"blocked_ai_tools has unknown AI tool ids {', '.join(unknown)}. "
+        f"Use a known id ({', '.join(KNOWN_AI_TOOL_IDS)}) or {USER_AGENT_TOOL_PREFIX}<product> in lowercase"
+    )
+
+
+def invalid_blocked_ai_tools(
+    requested: Sequence[str] | None, metadata: object, stored_metadata: object = None
+) -> InvalidBlockedAiTools | None:
+    sent: Final = _metadata_block(metadata)
+    errors: Final = (
+        _blocked_ai_tools_error(requested),
+        None if sent == _metadata_block(stored_metadata) else _blocked_ai_tools_error(sent),
+    )
+    error: Final = next((message for message in errors if message is not None), None)
+    return None if error is None else InvalidBlockedAiTools(error)
+
+
+def _metadata_block(metadata: object) -> object:
+    fields: Final = as_str_mapping(metadata)
+    return fields.get(BLOCKED_AI_TOOLS_METADATA_KEY) if fields is not None else None
+
+
+def metadata_sends_blocked_ai_tools(metadata: object) -> bool:
+    fields: Final = as_str_mapping(metadata)
+    return fields is not None and BLOCKED_AI_TOOLS_METADATA_KEY in fields
+
+
+def configured_default_internal_user_params() -> Mapping[str, object]:
+    return _DEFAULT_INTERNAL_USER_PARAMS.validate_python(litellm.default_internal_user_params or {})
+
+
+def default_blocked_ai_tools(default_params: Mapping[str, object]) -> tuple[str, ...] | InvalidBlockedAiTools:
+    configured: Final = default_params.get(BLOCKED_AI_TOOLS_METADATA_KEY)
+    error: Final = _blocked_ai_tools_error(configured)
+    if error is not None:
+        return InvalidBlockedAiTools(f"default_internal_user_params.{error}")
+    return tuple(_AI_TOOL_IDS.validate_python(configured)) if configured is not None else ()
+
+
+def blocked_ai_tools_or_default(
+    requested: Sequence[str] | None, metadata: object, default_params: Mapping[str, object]
+) -> tuple[str, ...] | InvalidBlockedAiTools:
+    return tuple(requested or ()) or blocked_ai_tools(metadata) or default_blocked_ai_tools(default_params)
+
+
+def with_blocked_ai_tools(metadata: object, tools: Sequence[str]) -> Mapping[str, object]:
+    fields: Final = as_str_mapping(metadata) or _NO_FIELDS
+    kept: Final = {key: value for key, value in fields.items() if key != BLOCKED_AI_TOOLS_METADATA_KEY}
+    return {**kept, BLOCKED_AI_TOOLS_METADATA_KEY: list(tools)} if tools else kept
+
+
+def metadata_keeping_blocked_ai_tools(
+    sent_metadata: object, requested: Sequence[str] | None, stored_metadata: object
+) -> object:
+    if requested is not None:
+        return with_blocked_ai_tools(sent_metadata, requested)
+    sent_fields: Final = as_str_mapping(sent_metadata)
+    stored_block: Final = blocked_ai_tools(stored_metadata)
+    if not stored_block or (sent_fields is not None and BLOCKED_AI_TOOLS_METADATA_KEY in sent_fields):
+        return sent_metadata
+    return with_blocked_ai_tools(sent_metadata, stored_block)
+
+
+def metadata_without_blocked_ai_tools(metadata: object) -> object:
+    fields: Final = as_str_mapping(metadata)
+    if fields is None or BLOCKED_AI_TOOLS_METADATA_KEY not in fields:
+        return metadata
+    return {key: value for key, value in fields.items() if key != BLOCKED_AI_TOOLS_METADATA_KEY}
+
+
+def stored_json_value(raw: object) -> object:
+    return json.loads(raw) if isinstance(raw, str) else raw
+
+
+def fields_besides_metadata(fields: Mapping[str, object]) -> Mapping[str, object]:
+    return {key: value for key, value in fields.items() if key != "metadata"}
+
+
+def _finite_number(text: str) -> float:
+    number: Final = float(text)
+    if not math.isfinite(number):
+        raise ValueError(f"{text} is outside the range a row can store")
+    return number
+
+
+def _refused_constant(text: str) -> float:
+    raise ValueError(f"{text} is outside the range a row can store")
+
+
+def metadata_numbers_fit_a_row(metadata_text: object) -> bool:
+    if not isinstance(metadata_text, str):
+        return True
+    try:
+        _ = _JSON_VALUE.validate_python(
+            json.loads(
+                metadata_text, parse_int=_finite_number, parse_float=_finite_number, parse_constant=_refused_constant
+            )
+        )
+    except (OverflowError, ValueError):
+        return False
+    return True
+
+
+def metadata_keeping_stored_tool_block_args(metadata: object) -> tuple[str | None, str]:
+    sent: Final = metadata_without_blocked_ai_tools(stored_json_value(metadata))
+    text: Final = None if sent is None else json.dumps(sent)
+    if not metadata_numbers_fit_a_row(text):
+        raise HTTPException(
+            status_code=400, detail={"error": "metadata holds a number outside the range the database can store"}
+        )
+    return (text, BLOCKED_AI_TOOLS_METADATA_KEY)
+
+
+@dataclass(frozen=True, slots=True)
+class BlockedAiToolsWrite:
+    caller: UserAPIKeyAuth
+    owner: Literal["user", "team"]
+    requested: Sequence[str] | None
+    sends_block: bool
+
+    @property
+    def leaves_block_out(self) -> bool:
+        return self.requested is None and not self.sends_block
+
+    @property
+    def keeps_stored_block(self) -> bool:
+        return self.leaves_block_out or self.caller.user_role != LitellmUserRoles.PROXY_ADMIN
+
+    def metadata_over(self, written_metadata: object, stored_metadata: object) -> object:
+        sent: Final = metadata_without_blocked_ai_tools(written_metadata) if self.leaves_block_out else written_metadata
+        refuse_blocked_ai_tools_failure(
+            blocked_ai_tools_change_admin_only(self.caller, self.owner, sent, self.requested, stored_metadata)
+            or invalid_blocked_ai_tools(self.requested, sent, stored_metadata)
+        )
+        return metadata_keeping_blocked_ai_tools(sent, self.requested, stored_metadata)
+
+
+def new_blocked_ai_tools_admin_only(
+    caller: UserAPIKeyAuth, owner: Literal["user", "team"], requested: Sequence[str] | None, metadata: object
+) -> BlockedAiToolsAdminOnly | None:
+    if caller.user_role == LitellmUserRoles.PROXY_ADMIN or not (requested or blocked_ai_tools(metadata)):
+        return None
+    return BlockedAiToolsAdminOnly("set", owner)
+
+
+def blocked_ai_tools_change_admin_only(
+    caller: UserAPIKeyAuth,
+    owner: Literal["user", "team"],
+    sent_metadata: object,
+    requested: Sequence[str] | None,
+    stored_metadata: object,
+) -> BlockedAiToolsAdminOnly | None:
+    written: Final = blocked_ai_tools(metadata_keeping_blocked_ai_tools(sent_metadata, requested, stored_metadata))
+    if caller.user_role == LitellmUserRoles.PROXY_ADMIN or frozenset(written) == frozenset(
+        blocked_ai_tools(stored_metadata)
+    ):
+        return None
+    return BlockedAiToolsAdminOnly("change", owner)
 
 
 def validate_rollover_budget_patch(

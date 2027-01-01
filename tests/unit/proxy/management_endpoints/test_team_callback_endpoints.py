@@ -7,7 +7,7 @@ redacted audit rows for callback mutations.
 """
 
 import json
-from collections.abc import Iterator
+from collections.abc import Awaitable, Callable, Iterator
 from typing import Final, cast
 from unittest.mock import AsyncMock, MagicMock, Mock, patch
 
@@ -34,6 +34,7 @@ from litellm.proxy.management_endpoints.team_callback_endpoints import (
     get_team_callbacks,
     router,
 )
+from tests.unit.proxy._prisma import keeping_stored_tool_block
 
 
 class _NoOrgAdmins:
@@ -73,7 +74,7 @@ def _patch_prisma(existing_team: MagicMock):
     updated_row = MagicMock()
     updated_row.team_id = existing_team.team_id
     mock_prisma.db.litellm_teamtable.update = AsyncMock(return_value=updated_row)
-    return mock_prisma
+    return keeping_stored_tool_block(mock_prisma)
 
 
 def _admin_auth() -> UserAPIKeyAuth:
@@ -121,7 +122,7 @@ def patched_prisma():
     ):
         mock_client.get_data = AsyncMock(return_value=_team_row())
         mock_client.db.litellm_teamtable.update = AsyncMock()
-        yield mock_client
+        yield keeping_stored_tool_block(mock_client)
 
 
 @pytest.mark.asyncio
@@ -856,8 +857,8 @@ async def test_disable_team_logging_refreshes_cached_team(stub_team_cache_refres
     # The row fed to the cache has to carry object_permission, or the refresh
     # publishes a team whose tool allowlists look empty, which reads as
     # unrestricted on the search-tool and MCP-tool checks.
-    update_kwargs = mock_prisma.db.litellm_teamtable.update.await_args.kwargs
-    assert update_kwargs["include"]["object_permission"] is True
+    read_kwargs = mock_prisma.writer_db.litellm_teamtable.find_unique.await_args.kwargs
+    assert read_kwargs["include"]["object_permission"] is True
 
 
 @pytest.mark.asyncio
@@ -884,8 +885,8 @@ async def test_add_team_callbacks_refreshes_cached_team(stub_team_cache_refresh)
     stub_team_cache_refresh.assert_awaited_once()
     refreshed = stub_team_cache_refresh.await_args.kwargs["team_row"]
     assert refreshed is mock_prisma.db.litellm_teamtable.update.return_value
-    update_kwargs = mock_prisma.db.litellm_teamtable.update.await_args.kwargs
-    assert update_kwargs["include"]["object_permission"] is True
+    read_kwargs = mock_prisma.writer_db.litellm_teamtable.find_unique.await_args.kwargs
+    assert read_kwargs["include"]["object_permission"] is True
 
 
 @pytest.mark.asyncio
@@ -999,6 +1000,63 @@ def _two_callback_metadata() -> dict:
             },
         ]
     }
+
+
+def _langfuse_only_metadata() -> dict[str, object]:
+    return {"region": "us", "logging": [_two_callback_metadata()["logging"][1]]}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "write_callbacks",
+    [
+        lambda: add_team_callbacks(
+            data=AddTeamCallback(
+                callback_name="langsmith",
+                callback_type="success",
+                callback_vars={"langsmith_project": "tenant-project"},
+            ),
+            http_request=MagicMock(spec=Request),
+            team_id="team-1",
+            user_api_key_dict=_admin_auth(),
+            litellm_changed_by=None,
+        ),
+        lambda: delete_team_callback(
+            http_request=MagicMock(spec=Request),
+            team_id="team-1",
+            callback_name="langfuse",
+            user_api_key_dict=_admin_auth(),
+            litellm_changed_by=None,
+        ),
+        lambda: disable_team_logging(
+            http_request=MagicMock(spec=Request),
+            team_id="team-1",
+            user_api_key_dict=_admin_auth(),
+            litellm_changed_by=None,
+        ),
+    ],
+    ids=["add", "delete", "disable_logging"],
+)
+async def test_callback_write_keeps_a_blocked_ai_tools_stored_after_its_read(
+    write_callbacks: Callable[[], Awaitable[object]],
+) -> None:
+    mock_prisma: Final = keeping_stored_tool_block(
+        _patch_prisma(_team_row(team_id="team-1", metadata=_langfuse_only_metadata())),
+        {**_langfuse_only_metadata(), "blocked_ai_tools": ["copilot"]},
+    )
+
+    with (
+        patch(
+            "litellm.proxy.proxy_server.prisma_client", mock_prisma
+        ),  # test-quality-ok: proxy_server module global is the endpoint's only injection point
+        patch(
+            "litellm.proxy.proxy_server.master_key", None
+        ),  # test-quality-ok: proxy_server module global is the endpoint's only injection point
+    ):
+        await write_callbacks()
+
+    written: Final = json.loads(mock_prisma.db.litellm_teamtable.update.await_args.kwargs["data"]["metadata"])
+    assert written["blocked_ai_tools"] == ["copilot"]
 
 
 @pytest.mark.asyncio
@@ -1320,8 +1378,8 @@ async def test_delete_team_callback_refreshes_cached_team(stub_team_cache_refres
     # The row fed to the cache has to carry object_permission, or the refresh
     # publishes a team whose tool allowlists look empty, which reads as
     # unrestricted on the search-tool and MCP-tool checks.
-    update_kwargs = mock_prisma.db.litellm_teamtable.update.await_args.kwargs
-    assert update_kwargs["include"]["object_permission"] is True
+    read_kwargs = mock_prisma.writer_db.litellm_teamtable.find_unique.await_args.kwargs
+    assert read_kwargs["include"]["object_permission"] is True
 
 
 @pytest.mark.asyncio

@@ -135,6 +135,7 @@ from litellm.proxy.auth.auth_utils import (
 from litellm.proxy.auth.customer_hierarchy_auth import validate_required_customer_headers_metadata
 from litellm.proxy.auth.litellm_license import LicenseCheck
 from litellm.proxy.auth.user_api_key_auth import user_api_key_auth
+from litellm.proxy.common_utils.ai_tool_identity import BLOCKED_AI_TOOLS_METADATA_KEY
 from litellm.proxy.common_utils.cache_invalidation_pubsub import (
     broadcast_evictions,
     evict_and_broadcast,
@@ -178,6 +179,8 @@ from litellm.proxy.management_endpoints.common_daily_activity import (
     unless_database_fails,
 )
 from litellm.proxy.management_endpoints.common_utils import (  # noqa: F401  # legacy module exports
+    SET_METADATA_KEEPING_STORED_TOOL_BLOCK_SQL,
+    BlockedAiToolsWrite,
     _check_disable_global_guardrails_caller_permission,  # pyright: ignore[reportPrivateUsage,reportUnusedImport]  # backwards-compatible package export
     _check_passthrough_routes_caller_permission,  # pyright: ignore[reportPrivateUsage,reportUnusedImport]  # backwards-compatible package export
     _set_object_metadata_field,  # pyright: ignore[reportPrivateUsage,reportUnusedImport]  # backwards-compatible package export
@@ -185,10 +188,18 @@ from litellm.proxy.management_endpoints.common_utils import (  # noqa: F401  # l
     _update_metadata_fields,  # pyright: ignore[reportPrivateUsage,reportUnusedImport]  # backwards-compatible package export
     _upsert_budget_and_membership,  # pyright: ignore[reportPrivateUsage,reportUnusedImport]  # backwards-compatible package export
     _user_has_admin_view,  # pyright: ignore[reportPrivateUsage,reportUnusedImport]  # backwards-compatible package export
+    blocked_ai_tools,
+    blocked_ai_tools_change_admin_only,
     check_disable_global_guardrails_caller_permission,
     check_passthrough_routes_caller_permission,
     check_require_trace_id_caller_permission,
+    fields_besides_metadata,
+    invalid_blocked_ai_tools,
     member_budget_patch,
+    metadata_keeping_stored_tool_block_args,
+    metadata_sends_blocked_ai_tools,
+    new_blocked_ai_tools_admin_only,
+    refuse_blocked_ai_tools_failure,
     semantic_cache_metadata_changed,
     set_object_metadata_field,
     team_member_has_permission,
@@ -345,6 +356,7 @@ def _as_object(value: object) -> object:
 
 
 _TEAM_METADATA_ADAPTER: Final[TypeAdapter[Mapping[str, object]]] = TypeAdapter(Mapping[str, object])
+_TEAM_UPDATE_FIELDS: Final = TypeAdapter(Mapping[str, object])
 
 
 def _team_metadata_value(metadata: object, key: str) -> object:
@@ -1709,6 +1721,12 @@ def _team_update_tx(prisma_client: PrismaClient, org_allocation: "_OrgAllocation
     return prisma_client.tx(timeout=_ORG_ALLOCATION_TX_TIMEOUT) if org_allocation is not None else prisma_client.tx()
 
 
+_WRITE_TEAM_METADATA_KEEPING_TOOL_BLOCK_SQL: Final = (
+    f'UPDATE "LiteLLM_TeamTable" AS stored SET {SET_METADATA_KEEPING_STORED_TOOL_BLOCK_SQL}'
+    " WHERE stored.team_id = $3::text"
+)
+
+
 async def _write_team_update(
     prisma_client: PrismaClient | None,
     team_id: str,
@@ -1716,9 +1734,16 @@ async def _write_team_update(
     max_budget_guard: _MaxBudgetGuard | None,
     original_windows: Sequence[BudgetLimitEntry] | None,
     org_allocation: "_OrgAllocation | None" = None,
+    keeps_stored_block: bool = False,
 ) -> "prisma_models.LiteLLM_TeamTable | None":
     rebases_windows: Final = "budget_limits" in team_update_data or "budget_duration" in team_update_data
-    if (rebases_windows or org_allocation is not None) and prisma_client is not None:
+    writes_metadata_keeping_block: Final = keeps_stored_block and "metadata" in team_update_data
+    needs_transaction: Final = (
+        rebases_windows
+        or org_allocation is not None
+        or (writes_metadata_keeping_block and max_budget_guard is not None)
+    )
+    if needs_transaction and prisma_client is not None:
         async with _team_update_tx(prisma_client, org_allocation) as tx_ctx:
             tx: Final = cast("_TeamUpdateTx", tx_ctx)  # cast-ok: transaction exposes the same table actions
             if org_allocation is not None:
@@ -1732,8 +1757,55 @@ async def _write_team_update(
                 if rebases_windows
                 else team_update_data
             )
+            if writes_metadata_keeping_block:
+                return await _write_team_update_keeping_stored_block(tx, team_id, rebased, max_budget_guard)
             return await _write_team_update_on_table(tx.litellm_teamtable, team_id, rebased, max_budget_guard)
+    if writes_metadata_keeping_block and prisma_client is not None:
+        return await update_team_keeping_stored_tool_block(prisma_client, team_id, team_update_data)
     return await _write_team_update_on_table(_team_db(prisma_client), team_id, team_update_data, max_budget_guard)
+
+
+async def _write_team_update_keeping_stored_block(
+    tx: _TeamUpdateTx,
+    team_id: str,
+    team_update_data: Mapping[str, object],
+    max_budget_guard: _MaxBudgetGuard | None,
+) -> "prisma_models.LiteLLM_TeamTable | None":
+    _ = await _write_team_update_on_table(
+        tx.litellm_teamtable, team_id, fields_besides_metadata(team_update_data), max_budget_guard
+    )
+    _ = await tx.execute_raw(
+        _WRITE_TEAM_METADATA_KEEPING_TOOL_BLOCK_SQL,
+        *metadata_keeping_stored_tool_block_args(team_update_data["metadata"]),
+        team_id,
+    )
+    by_id: Final[_TeamIdWhere] = {"team_id": team_id}
+    return await tx.litellm_teamtable.find_unique(where=by_id, include=_TEAM_UPDATE_INCLUDE)
+
+
+async def write_team_keeping_stored_tool_block(
+    prisma_client: PrismaClient, team_id: str, team_update_data: Mapping[str, object]
+) -> None:
+    by_id: Final[_TeamIdWhere] = {"team_id": team_id}
+    other_fields: Final = fields_besides_metadata(team_update_data)
+    async with prisma_client.db.batch_() as batch:
+        if other_fields:
+            batch.litellm_teamtable.update(where=by_id, data=other_fields)
+        batch.execute_raw(
+            _WRITE_TEAM_METADATA_KEEPING_TOOL_BLOCK_SQL,
+            *metadata_keeping_stored_tool_block_args(team_update_data["metadata"]),
+            team_id,
+        )
+
+
+async def update_team_keeping_stored_tool_block(
+    prisma_client: PrismaClient, team_id: str, team_update_data: Mapping[str, object]
+) -> "prisma_models.LiteLLM_TeamTable | None":
+    await write_team_keeping_stored_tool_block(prisma_client, team_id, team_update_data)
+    by_id: Final[_TeamIdWhere] = {"team_id": team_id}
+    return await TeamRepository(prisma_client, use_writer=True).table.find_unique(
+        where=by_id, include=_TEAM_UPDATE_INCLUDE
+    )
 
 
 async def _write_team_update_on_table(
@@ -1970,6 +2042,7 @@ async def new_team(
     - members: Optional[List] - Control team members via `/team/member/add` and `/team/member/delete`.
     - tags: Optional[List[str]] - Tags for [tracking spend](https://litellm.vercel.app/docs/proxy/enterprise#tracking-spend-for-custom-tags) and/or doing [tag-based routing](https://litellm.vercel.app/docs/proxy/tag_routing).
     - prompts: Optional[List[str]] - List of prompts that the team is allowed to use.
+    - blocked_ai_tools: Optional[List[str]] - AI tool ids the team's requests may not come from, read from the User-Agent, like ["copilot", "user-agent:curl"]. A blocked tool gets a 403.
     - organization_id: Optional[str] - The organization id of the team. Default is None. Create via `/organization/new`.
     - model_aliases: Optional[dict] - Model aliases for the team. [Docs](https://docs.litellm.ai/docs/proxy/team_based_routing#create-team-with-model-alias)
     - model_max_budget: Optional[dict] - Per-model max budget every key on the team inherits unless the key sets its own for that model, keyed by model name, `*` pattern, or model access group. Example: {"gpt-4o": {"max_budget": 10, "budget_duration": "1d"}}
@@ -2052,6 +2125,12 @@ async def new_team(
             raise HTTPException(status_code=500, detail={"error": "No db connected"})
 
         validate_semantic_cache_metadata(attribute_or_none(data, "metadata"))
+        refuse_blocked_ai_tools_failure(
+            new_blocked_ai_tools_admin_only(
+                user_api_key_dict, "team", data.blocked_ai_tools, attribute_or_none(data, "metadata")
+            )
+            or invalid_blocked_ai_tools(data.blocked_ai_tools, attribute_or_none(data, "metadata"))
+        )
         validate_required_customer_headers_metadata(
             _TEAM_METADATA_ADAPTER.validate_python(getattr(data, "metadata", None) or {})
         )
@@ -2357,6 +2436,13 @@ async def new_team(
                         field_name=field,
                         value=attribute_or_none(data, field),
                     )
+
+            if data.blocked_ai_tools:
+                set_object_metadata_field(
+                    object_data=complete_team_data,
+                    field_name=BLOCKED_AI_TOOLS_METADATA_KEY,
+                    value=data.blocked_ai_tools,
+                )
 
             # If budget_duration is set, set `budget_reset_at`
             if complete_team_data.budget_duration is not None:
@@ -2818,6 +2904,7 @@ async def update_team(
     - budget_duration: Optional[str] - The duration of the budget for the team. Doc [here](https://docs.litellm.ai/docs/proxy/team_budgets)
     - models: Optional[list] - A list of models associated with the team - all keys for this team_id will have at most, these models. If empty, assumes all models are allowed.
     - prompts: Optional[List[str]] - List of prompts that the team is allowed to use.
+    - blocked_ai_tools: Optional[List[str]] - AI tool ids the team's requests may not come from, read from the User-Agent, like ["copilot", "user-agent:curl"]. A blocked tool gets a 403. [] clears the block.
     - blocked: bool - Flag indicating if the team is blocked or not - will stop all calls from keys with this team_id.
     - tags: Optional[List[str]] - Tags for [tracking spend](https://litellm.vercel.app/docs/proxy/enterprise#tracking-spend-for-custom-tags) and/or doing [tag-based routing](https://litellm.vercel.app/docs/proxy/tag_routing).
     - organization_id: Optional[str] - The organization id of the team. Default is None. Create via `/organization/new`.
@@ -2875,6 +2962,7 @@ async def update_team(
     ```
     """
     try:
+        leaves_block_out: Final = isinstance(data, _TeamMergePatchLeavingBlockOut)
         _raise_on_unsendable_mixpanel_callback(
             data.metadata  # pyright: ignore[reportUnknownMemberType, reportUnknownArgumentType]  # request models declare `metadata` as bare dict
         )
@@ -2990,6 +3078,12 @@ async def update_team(
             requested_metadata, _existing_team_metadata
         ):
             validate_semantic_cache_metadata(requested_metadata, _existing_team_metadata)
+        refuse_blocked_ai_tools_failure(
+            blocked_ai_tools_change_admin_only(
+                user_api_key_dict, "team", requested_metadata, data.blocked_ai_tools, _existing_team_metadata
+            )
+            or invalid_blocked_ai_tools(data.blocked_ai_tools, requested_metadata, _existing_team_metadata)
+        )
         validate_required_customer_headers_metadata(
             _TEAM_METADATA_ADAPTER.validate_python(getattr(data, "metadata", None) or {})
         )
@@ -3180,7 +3274,7 @@ async def update_team(
             existing_model_max_budget=existing_team_row.model_max_budget,
         )
 
-        updated_kv = data.json(exclude_unset=True)
+        updated_kv = data.json(exclude_unset=True, exclude={"blocked_ai_tools"})
         if updated_kv.get("require_trace_id") is None:
             updated_kv.pop("require_trace_id", None)
         if "model_max_budget" in updated_kv and updated_kv["model_max_budget"] is None:
@@ -3230,7 +3324,7 @@ async def update_team(
             if field in updated_kv
         }
 
-        _writes_metadata_backed_field: Final = any(
+        _writes_metadata_backed_field: Final = data.blocked_ai_tools is not None or any(
             field in updated_kv
             for field in (
                 *LiteLLM_ManagementEndpoint_MetadataFields,
@@ -3350,6 +3444,16 @@ async def update_team(
 
         # update team metadata fields
         update_metadata_fields(updated_kv=updated_kv)
+        team_block_write: Final = BlockedAiToolsWrite(
+            user_api_key_dict,
+            "team",
+            data.blocked_ai_tools,
+            metadata_sends_blocked_ai_tools(requested_metadata) and not leaves_block_out,
+        )
+        if data.blocked_ai_tools is not None or "metadata" in updated_kv:
+            updated_kv["metadata"] = team_block_write.metadata_over(
+                _TEAM_UPDATE_FIELDS.validate_python(updated_kv).get("metadata"), existing_team_row.metadata
+            )
 
         if updated_kv.get("metadata") is not None:
             updated_kv["metadata"] = encrypt_callback_vars(updated_kv["metadata"])
@@ -3379,6 +3483,7 @@ async def update_team(
             max_budget_guard,
             existing_team.budget_limits,
             org_allocation,
+            team_block_write.keeps_stored_block,
         )
 
         if team_row is None or team_row.team_id is None:
@@ -3472,18 +3577,29 @@ async def patch_team(
             )
 
         patch_fields: Final = data.model_dump(exclude_unset=True, exclude={"team_id"})
+        stored_metadata: Final = (
+            await _stored_team_metadata(prisma_client, team_id) if "metadata" in patch_fields else None
+        )
+        merged_metadata: Final[Mapping[str, object]] = (
+            MappingProxyType({"metadata": _merged_team_metadata(stored_metadata, subscript(patch_fields, "metadata"))})
+            if stored_metadata is not None
+            else MappingProxyType({})
+        )
+        cleared_block: Final[Mapping[str, tuple[str, ...]]] = MappingProxyType(
+            {"blocked_ai_tools": ()}
+            if stored_metadata is not None
+            and _merge_cleared_blocked_ai_tools(stored_metadata, merged_metadata.get("metadata"))
+            else {}
+        )
 
-        if "metadata" in patch_fields:
-            existing_team_row: Final = await _team_db(prisma_client).find_unique(where={"team_id": team_id})
-            if existing_team_row is None:
-                raise HTTPException(
-                    status_code=404,
-                    detail={"error": f"Team not found, passed team_id={team_id}"},
-                )
-            existing_metadata = existing_team_row.metadata if isinstance(existing_team_row.metadata, dict) else {}
-            patch_fields["metadata"] = apply_json_merge_patch(existing_metadata, subscript(patch_fields, "metadata"))
-
-        update_request: Final = UpdateTeamRequest.model_validate({"team_id": team_id, **patch_fields})
+        request_model: Final = (
+            UpdateTeamRequest
+            if metadata_sends_blocked_ai_tools(patch_fields.get("metadata"))
+            else _TeamMergePatchLeavingBlockOut
+        )
+        update_request: Final = request_model.model_validate(
+            {"team_id": team_id, **cleared_block, **patch_fields, **merged_metadata}
+        )
 
         result: Final = await update_team(
             data=update_request,
@@ -3494,6 +3610,29 @@ async def patch_team(
         return result["data"]
     except Exception as e:  # noqa: BLE001  # normalize every failure to the proxy exception contract
         raise handle_exception_on_proxy(e)
+
+
+async def _stored_team_metadata(prisma_client: PrismaClient, team_id: str) -> Mapping[str, object]:
+    existing_team_row: Final = await _team_db(prisma_client).find_unique(where={"team_id": team_id})
+    if existing_team_row is None:
+        raise HTTPException(
+            status_code=404,
+            detail={"error": f"Team not found, passed team_id={team_id}"},
+        )
+    return as_str_mapping(existing_team_row.metadata) or MappingProxyType({})
+
+
+def _merged_team_metadata(stored_metadata: Mapping[str, object], patch_metadata: object) -> object:
+    return {} if patch_metadata is None else apply_json_merge_patch(stored_metadata, patch_metadata)
+
+
+class _TeamMergePatchLeavingBlockOut(UpdateTeamRequest):
+    pass
+
+
+def _merge_cleared_blocked_ai_tools(stored_metadata: Mapping[str, object], merged_metadata: object) -> bool:
+    merged_fields: Final = as_str_mapping(merged_metadata) or MappingProxyType({})
+    return bool(blocked_ai_tools(stored_metadata)) and BLOCKED_AI_TOOLS_METADATA_KEY not in merged_fields
 
 
 def _set_budget_reset_at(

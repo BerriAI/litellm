@@ -2,7 +2,13 @@ from typing import Final
 
 import pytest
 
-from litellm.proxy.common_utils.ai_tool_identity import ai_tool_budget_tags, ai_tool_id, is_system_tag
+from litellm.proxy.common_utils.ai_tool_identity import (
+    ai_tool_budget_tags,
+    ai_tool_id,
+    ai_tool_ids,
+    is_ai_tool_id,
+    is_system_tag,
+)
 
 
 @pytest.mark.parametrize(
@@ -29,6 +35,67 @@ from litellm.proxy.common_utils.ai_tool_identity import ai_tool_budget_tags, ai_
 )
 def test_a_user_agent_names_its_ai_tool(user_agent: str | None, tool: str | None) -> None:
     assert ai_tool_id(user_agent) == tool
+
+
+@pytest.mark.parametrize(
+    "user_agent",
+    [
+        "claude-cli/2.1.0 (external, claude-desktop)",
+        "claude-cli/2.1.0",
+        "codex_cli_rs/1.0",
+        "Cursor/1.0",
+        "GitHubCopilotChat/0.30",
+        "opencode/0.3",
+        "google-antigravity/1",
+        "GeminiCLI/0.1",
+        "codexium/1.0",
+        "  MyAgent/2.0 (linux)",
+        "curl/8.7.1",
+    ],
+)
+def test_every_tool_a_user_agent_names_is_an_ai_tool_id(user_agent: str) -> None:
+    tools: Final = ai_tool_ids(user_agent)
+    assert tools
+    assert all(is_ai_tool_id(tool) for tool in tools)
+
+
+@pytest.mark.parametrize(
+    ("user_agent", "tools"),
+    [
+        ("Cursor/2.0", ("cursor", "user-agent:cursor")),
+        ("claude-cli/2.1.0 (external, claude-desktop)", ("claude-desktop", "user-agent:claude-cli")),
+        ("copilot!", ("copilot",)),
+        ("curl/8.7.1", ("user-agent:curl",)),
+        ("(compatible)", ()),
+        (None, ()),
+    ],
+)
+def test_a_user_agent_answers_to_its_known_id_and_its_product_id(
+    user_agent: str | None, tools: tuple[str, ...]
+) -> None:
+    assert ai_tool_ids(user_agent) == tools
+
+
+@pytest.mark.parametrize("value", ["user-agent:cursor", "user-agent:windsurf", "user-agent:my_agent.v2-beta"])
+def test_a_product_id_stays_valid_whether_or_not_a_release_names_its_tool(value: str) -> None:
+    assert is_ai_tool_id(value)
+
+
+@pytest.mark.parametrize(
+    "value",
+    [
+        "Copilot",
+        "github-copilot",
+        "user-agent:Curl",
+        "user-agent:curl/8.7.1",
+        "user-agent:-curl",
+        "user-agent:",
+        "curl",
+        "",
+    ],
+)
+def test_a_value_no_user_agent_can_name_is_not_an_ai_tool_id(value: str) -> None:
+    assert not is_ai_tool_id(value)
 
 
 @pytest.mark.parametrize(
