@@ -142,3 +142,20 @@ async def record_upstream_tool_authorization(response: httpx2.Response, *, pendi
         return
     if method in FORWARDED_TOKEN_METHODS:
         pending.allow()
+
+
+MCP_UI_EXTENSION: Final = "io.modelcontextprotocol/ui"
+MCP_APP_MIME_TYPE: Final = "text/html;profile=mcp-app"
+
+
+def downstream_ui_extension() -> dict[str, dict[str, object]] | None:
+    from litellm.proxy.mcp_server.server import get_active_mcp_session
+
+    downstream_session: Final = get_active_mcp_session()
+    client_params: Final = downstream_session.client_params if downstream_session is not None else None
+    extensions: Final = client_params.capabilities.extensions if client_params is not None else None
+    ui_extension: Final = (extensions or {}).get(MCP_UI_EXTENSION)
+    mime_types: Final = ui_extension.get("mimeTypes") if isinstance(ui_extension, Mapping) else None
+    if not isinstance(mime_types, (list, tuple)) or MCP_APP_MIME_TYPE not in mime_types:
+        return None
+    return {MCP_UI_EXTENSION: dict(ui_extension)}
