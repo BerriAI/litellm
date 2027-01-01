@@ -163,6 +163,8 @@ class ChatGPTResponsesAPIConfig(OpenAIResponsesAPIConfig):
             "truncation",
             "text",
             "max_output_tokens",
+            "prompt_cache_key",
+            "prompt_cache_retention",
         }
 
         service_tier: Final = _CHATGPT_SERVICE_TIERS.get(request.get("service_tier"))
