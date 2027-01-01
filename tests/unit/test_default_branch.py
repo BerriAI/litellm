@@ -130,6 +130,29 @@ def test_format_check_reads_staged_renames(remote_and_clone: tuple[Path, Path]) 
     assert "before_move.py" not in checked.stdout
 
 
+def test_format_changed_formats_only_the_changed_lines(remote_and_clone: tuple[Path, Path]) -> None:
+    _, repo = remote_and_clone
+    module: Final = repo / "litellm" / "example.py"
+    module.write_text("untouched = 'kept'\nother = 1\n")
+    _commit(repo, "add an unformatted line")
+    base: Final = _git(repo, "rev-parse", "HEAD")
+    module.write_text("untouched = 'kept'\nother = 1\nadded   =   2\n")
+    formatted: Final = _make(
+        repo, "lint-format-changed", "-o", "install-dev", f"BASE_REF={base}", f"UV_RUN={sys.executable} -m"
+    )
+    assert formatted.returncode == 0, formatted.stdout + formatted.stderr
+    assert module.read_text() == "untouched = 'kept'\nother = 1\nadded = 2\n"
+
+
+def test_format_changed_fails_when_the_formatter_fails(remote_and_clone: tuple[Path, Path]) -> None:
+    _, repo = remote_and_clone
+    (repo / "litellm" / "example.py").write_text("value = (\n")
+    failed: Final = _make(
+        repo, "lint-format-changed", "-o", "install-dev", "BASE_REF=HEAD", f"UV_RUN={sys.executable} -m"
+    )
+    assert failed.returncode != 0
+
+
 def _freshness(repo: Path, *args: str) -> subprocess.CompletedProcess[str]:
     return subprocess.run(
         [
