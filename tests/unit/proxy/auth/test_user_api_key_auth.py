@@ -4004,27 +4004,45 @@ async def test_master_key_impersonates_on_uncached_and_cached_requests(monkeypat
     assert (second.user_id, second.impersonated_by) == (subject_id, "litellm_proxy_master_key")
 
 
+def _request_matched_to(template: str, path: str) -> StarletteRequest:
+    from starlette.routing import Route
+
+    return StarletteRequest(
+        {
+            "type": "http",
+            "method": "POST",
+            "path": path,
+            "headers": (),
+            "route": Route(template, endpoint=lambda request: None),
+        }
+    )
+
+
+_ROUTES_A_TEAMLESS_GROUP_GRANT_IS_CHECKED_ON: Final = [
+    ("/openai/{endpoint:path}", "/openai/v1/chat/completions", True),
+    ("/openai_passthrough/{endpoint:path}", "/openai_passthrough/v1/responses", True),
+    ("/anthropic/{endpoint:path}", "/anthropic/v1/messages", True),
+    ("/v1/containers", "/v1/containers", True),
+    ("/openai/v1/responses", "/openai/v1/responses", False),
+    ("/openai/deployments/{model:path}/chat/completions", "/openai/deployments/x/chat/completions", False),
+    ("/v1/chat/completions", "/v1/chat/completions", False),
+    ("/v1/messages", "/v1/messages", False),
+]
+
+
 @pytest.mark.asyncio
-@pytest.mark.parametrize(
-    ("route", "allowed"),
-    [
-        ("/openai/v1/chat/completions", True),
-        ("/openai_passthrough/v1/responses", True),
-        ("/anthropic/v1/messages", True),
-        ("/v1/containers", True),
-        ("/v1/chat/completions", False),
-        ("/v1/messages", False),
-    ],
-)
-async def test_a_teamless_group_key_keeps_routes_that_select_no_deployment(route: str, allowed: bool) -> None:
+@pytest.mark.parametrize(("template", "path", "allowed"), _ROUTES_A_TEAMLESS_GROUP_GRANT_IS_CHECKED_ON)
+async def test_a_teamless_group_key_keeps_routes_that_select_no_deployment(
+    template: str, path: str, allowed: bool
+) -> None:
     from litellm.proxy.auth.user_api_key_auth import enforce_key_and_fallback_model_access
 
     async def run_key_check() -> None:
         await enforce_key_and_fallback_model_access(
             valid_token=UserAPIKeyAuth(api_key="hashed-key", models=["nova-group"]),
             request_data={"model": _TEAM_B_INTERNAL_NAME},
-            route=route,
-            request=None,
+            route=path,
+            request=_request_matched_to(template, path),
             llm_model_list=None,
             llm_router=_router_where_team_b_shares_access_groups(),
         )
@@ -4034,4 +4052,28 @@ async def test_a_teamless_group_key_keeps_routes_that_select_no_deployment(route
         return
     with pytest.raises(ProxyException) as refused:
         await run_key_check()
+    assert refused.value.code == "403"
+
+
+@pytest.mark.parametrize(("template", "path", "allowed"), _ROUTES_A_TEAMLESS_GROUP_GRANT_IS_CHECKED_ON)
+def test_a_teamless_keys_end_user_group_keeps_routes_that_select_no_deployment(
+    template: str, path: str, allowed: bool
+) -> None:
+    from litellm.proxy._types import LiteLLM_EndUserTable
+    from litellm.proxy.auth.auth_checks import can_customer_access_model
+
+    def run_end_user_check() -> bool:
+        return can_customer_access_model(
+            model=_TEAM_B_INTERNAL_NAME,
+            end_user_object=LiteLLM_EndUserTable(user_id="end-user", blocked=False, models=["nova-group"]),
+            llm_router=_router_where_team_b_shares_access_groups(),
+            valid_token=UserAPIKeyAuth(api_key="hashed-key"),
+            request=_request_matched_to(template, path),
+        )
+
+    if allowed:
+        assert run_end_user_check() is True
+        return
+    with pytest.raises(ProxyException) as refused:
+        run_end_user_check()
     assert refused.value.code == "403"
