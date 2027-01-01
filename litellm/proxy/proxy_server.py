@@ -6635,9 +6635,14 @@ def _restore_displaced_callback(list_name: str, entry: object) -> None:
 
 def _unregister_db_callback(registration: _DbCallbackRegistration) -> None:
     for list_name, entry in _current_entries(registration.added):
-        litellm.logging_callback_manager.remove_callback_from_list_by_object(
-            _UNTYPED_VALUE.validate_python(getattr(litellm, list_name)), entry, require_self=False
-        )
+        if list_name == "callbacks" and not isinstance(entry, str):
+            # Each call copies litellm.callbacks into the event lists: drop those copies too. Only a
+            # logger object is told apart from the config file's entries; a name equal to one is not.
+            litellm.logging_callback_manager.remove_callback_from_all_lists(entry)
+        else:
+            litellm.logging_callback_manager.remove_callback_from_list_by_object(
+                _UNTYPED_VALUE.validate_python(getattr(litellm, list_name)), entry, require_self=False
+            )
     for list_name, entry in registration.displaced:
         _restore_displaced_callback(list_name, entry)
 

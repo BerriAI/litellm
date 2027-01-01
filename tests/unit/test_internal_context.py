@@ -51,6 +51,7 @@ _IN_MEMORY_ONLY_CALLERS: Final = frozenset(
         "litellm/integrations/humanloop.py",
         "litellm/integrations/langfuse/langfuse_handler.py",
         "litellm/integrations/langfuse/langfuse_prompt_management.py",
+        "litellm/integrations/meteroid/logger.py",
         "litellm/integrations/newrelic/newrelic_team_handler.py",
         "litellm/integrations/shadow_eval_logger.py",
         "litellm/litellm_core_utils/litellm_logging.py",

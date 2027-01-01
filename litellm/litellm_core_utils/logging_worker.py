@@ -96,8 +96,9 @@ class LoggingWorker:
         self._timeout_last_callback: str | None = None
         self._timeout_summary_task: asyncio.Task[None] | None = None
 
+        self._after_exit_flush: list[Callable[[], None]] = []  # mutable-ok: loggers register as they start
         # Register cleanup handler to flush remaining events on exit
-        atexit.register(self._flush_on_exit)
+        atexit.register(self._exit)
 
     def _track_dequeued(self, task: LoggingTask) -> None:
         self._dequeued_tasks[id(task)] = task
@@ -672,6 +673,27 @@ class LoggingWorker:
             # Logging handlers may be closed during shutdown
             # Silently ignore logging errors to prevent breaking shutdown
             pass
+
+    def run_after_exit_flush(self, flush: Callable[[], None]) -> None:
+        """Runs ``flush`` at exit once the queued callbacks have run, so a logger batching what they hand
+        it sends the last of it. Exit hooks run newest first, so one a logger registers itself runs
+        before this worker's."""
+        self._after_exit_flush.append(flush)
+
+    def forget_exit_flush(self, flush: Callable[[], None]) -> None:
+        """Undoes :meth:`run_after_exit_flush`, for a logger that is replaced or closed."""
+        if flush in self._after_exit_flush:
+            self._after_exit_flush.remove(flush)
+
+    def _exit(self) -> None:
+        try:
+            self._flush_on_exit()
+        finally:
+            for flush in self._after_exit_flush:
+                try:
+                    flush()
+                except Exception as error:  # noqa: BLE001  # one logger's failure must not stop the others' flush
+                    self._safe_log("warning", f"[LoggingWorker] atexit: a logger's flush failed: {error!r}")
 
     def _flush_on_exit(self):
         """
