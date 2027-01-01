@@ -98,9 +98,7 @@ const ListSettingInput: React.FC<{
   useEffect(() => {
     const storageChanged = prevStoredInDbRef.current !== storedInDb;
     prevStoredInDbRef.current = storedInDb;
-    setText((prev) =>
-      storageChanged || fromListValue(toListValue(prev)) !== formatted ? formatted : prev,
-    );
+    setText((prev) => (storageChanged || fromListValue(toListValue(prev)) !== formatted ? formatted : prev));
   }, [formatted, storedInDb]);
 
   return (

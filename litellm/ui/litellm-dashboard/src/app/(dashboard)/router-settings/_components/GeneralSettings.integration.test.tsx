@@ -320,10 +320,7 @@ describe("GeneralSettings General tab", () => {
     };
     vi.mocked(apiClient.get)
       .mockResolvedValueOnce([...SETTINGS_FIXTURE, initialListRow])
-      .mockResolvedValueOnce([
-        ...SETTINGS_FIXTURE,
-        { ...initialListRow, field_value: ["10.0.0.9", "192.168.1.5"] },
-      ]);
+      .mockResolvedValueOnce([...SETTINGS_FIXTURE, { ...initialListRow, field_value: ["10.0.0.9", "192.168.1.5"] }]);
 
     renderWithProviders(<GeneralSettings accessToken="token" userRole="Admin" userID="user" />);
     await user.click(screen.getByRole("tab", { name: "General" }));
