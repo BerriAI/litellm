@@ -37,7 +37,7 @@ PULL_REQUEST_EVENT: Final = MappingProxyType(
     {"number": "1", "base.ref": "main", "base.sha": "basesha", "head.sha": "headsha"}
 )
 
-FULL_SUITE_ARGV = ["run", "test", "--", "--run", "--pool", "forks", "--maxWorkers=4"]
+FULL_SUITE_ARGV = ["run", "test", "--", "--run", "--pool", "forks", "--maxWorkers=4", "--project=!types"]
 
 NON_SRC_FILES = [
     "package.json",
@@ -165,6 +165,7 @@ def _related_argv(changed: list[str]) -> list[str]:
         "--pool",
         "forks",
         "--maxWorkers=4",
+        "--project=!types",
     ]
 
 
