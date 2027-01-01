@@ -2,13 +2,17 @@ import asyncio
 import gc
 import weakref
 from collections.abc import AsyncGenerator
+from contextlib import aclosing
 from typing import Final, cast
 
 import pytest
 from fastapi.responses import StreamingResponse
 
-from litellm.proxy.common_request_processing import create_response
-from litellm.types.utils import ModelResponse
+from litellm.proxy.common_request_processing import (
+    GOOGLE_LATE_SSE_FRAMING,
+    create_response,
+    open_sse_before_first_byte,
+)
 from litellm.proxy.common_utils.sse_keepalive import (
     ANTHROPIC_PING_SSE_CHUNK,
     SSE_COMMENT_PING_BYTES,
@@ -20,6 +24,7 @@ from litellm.proxy.common_utils.sse_keepalive import (
     wrap_passthrough_sse_bytes_with_keepalive_pings,
     wrap_sse_stream_with_keepalive_pings,
 )
+from litellm.types.utils import ModelResponse
 
 MESSAGE_START_CHUNK: Final = 'data: {"type": "message_start"}\n\n'
 TEXT_DELTA_CHUNK: Final = 'data: {"type": "content_block_delta"}\n\n'
@@ -503,7 +508,48 @@ def _deployment(keepalive_seconds=..., model="openai/gpt-4o"):
         ([_deployment()], None, None, "nothing anywhere leaves it off"),
     ],
 )
-def test_ttft_interval_resolves_through_the_deployments_it_could_land_on(
-    deployments, global_interval, expected, why
-):
+def test_ttft_interval_resolves_through_the_deployments_it_could_land_on(deployments, global_interval, expected, why):
     assert resolve_ttft_keepalive_interval(deployments, global_interval) == expected, why
+
+
+@pytest.mark.asyncio
+async def test_google_sse_keepalives_do_not_emit_data_events():
+    allow_headers: Final = asyncio.Event()
+    allow_second_frame: Final = asyncio.Event()
+    first: Final = b'data: {"candidates":[]}\n\n'
+    second: Final = b'data: {"usageMetadata":{"totalTokenCount":1}}\n\n'
+
+    async def upstream_bytes() -> AsyncGenerator[bytes, None]:
+        yield first
+        await allow_second_frame.wait()
+        yield second
+
+    async def upstream_response() -> StreamingResponse:
+        await allow_headers.wait()
+        return StreamingResponse(
+            wrap_passthrough_sse_bytes_with_keepalive_pings(
+                upstream_bytes(),
+                ping_interval_seconds=0.02,
+                upstream_headers={"content-type": "text/event-stream"},
+                ping_chunk=GOOGLE_LATE_SSE_FRAMING.keepalive_ping,
+            ),
+            media_type="text/event-stream",
+        )
+
+    async def next_payload(chunks: AsyncGenerator[bytes, None]) -> bytes:
+        async for chunk in chunks:
+            if chunk != b"\n\n":
+                return chunk
+        raise AssertionError("stream ended without another model event")
+
+    response: Final = await open_sse_before_first_byte(
+        upstream_response(), ping_interval_seconds=0.02, late_framing=GOOGLE_LATE_SSE_FRAMING
+    )
+    async with aclosing(cast(AsyncGenerator[bytes, None], response.body_iterator)) as chunks:
+        assert await anext(chunks) == b"\n\n"
+        allow_headers.set()
+        # The outer wrapper can emit another blank ping while the response opens.
+        assert await asyncio.wait_for(next_payload(chunks), timeout=2) == first
+        assert await anext(chunks) == b"\n\n"
+        allow_second_frame.set()
+        assert await asyncio.wait_for(next_payload(chunks), timeout=2) == second
