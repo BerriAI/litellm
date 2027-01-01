@@ -21,7 +21,10 @@ import litellm
 import litellm.llms.bedrock.common_utils as bedrock_common_utils
 from litellm import ModelResponse, Router, completion
 from litellm._logging import verbose_logger
-from litellm.constants import RESPONSE_FORMAT_UNFORCED_TOOL_DESCRIPTION
+from litellm.constants import (
+    RESPONSE_FORMAT_UNFORCED_TOOL_AFTER_OTHER_TOOLS_DESCRIPTION,
+    RESPONSE_FORMAT_UNFORCED_TOOL_DESCRIPTION,
+)
 from litellm.exceptions import BadRequestError
 from litellm.litellm_core_utils.get_model_cost_map import (
     GetModelCostMap,
@@ -1103,7 +1106,10 @@ _NAMED_PALETTE_SCHEMA: Final = {
 _NAMED_PALETTE_ANSWER: Final = {"name": "warm", "properties": {"color": "red"}}
 _USER_TOOL_NAMED_JSON_TOOL_CALL: Final = {
     "type": "function",
-    "function": {"name": "json_tool_call", "parameters": {"type": "object", "properties": {"city": {"type": "string"}}}},
+    "function": {
+        "name": "json_tool_call",
+        "parameters": {"type": "object", "properties": {"city": {"type": "string"}}},
+    },
 }
 
 
@@ -1417,7 +1423,10 @@ def test_bedrock_converse_json_schema_unwraps_properties_when_the_schema_require
 
 @pytest.mark.parametrize(
     "envelope",
-    [{"type": "function", "name": "json_tool_call"}, {"type": "function", "name": "json_tool_call", "parameters": "120"}],
+    [
+        {"type": "function", "name": "json_tool_call"},
+        {"type": "function", "name": "json_tool_call", "parameters": "120"},
+    ],
     ids=["no_parameters", "parameters_not_an_object"],
 )
 def test_bedrock_converse_json_schema_keeps_the_model_text_when_json_tool_call_text_holds_no_answer_object(
@@ -1441,7 +1450,11 @@ def test_bedrock_converse_json_schema_keeps_the_model_text_when_json_tool_call_t
         (_USER_TOOL_NAMED_JSON_TOOL_CALL, "json_tool_call", None),
         (_USER_TOOL_NAMED_JSON_TOOL_CALL, "json_tool_call", {"type": "json_object"}),
     ],
-    ids=["beside_a_json_schema", "named_json_tool_call_without_a_json_schema", "named_json_tool_call_beside_json_object"],
+    ids=[
+        "beside_a_json_schema",
+        "named_json_tool_call_without_a_json_schema",
+        "named_json_tool_call_beside_json_object",
+    ],
 )
 def test_bedrock_converse_keeps_a_user_tool_as_a_tool_call(
     stream: bool,
@@ -3351,7 +3364,12 @@ _CLAUDE_REDACTED_CONTENT: Final = base64.b64encode(
         ("us.amazon.ergo-1.0", {}, _ERGO_REDACTED_CONTENT, True),
         ("converse/global.amazon.ergo-1.0", {}, _ERGO_REDACTED_CONTENT, True),
         (_APPLICATION_PROFILE_ARN, {"base_model": "us.amazon.ergo-1.0"}, _ERGO_REDACTED_CONTENT, True),
-        ("arn:aws:bedrock:us-east-1:123456789012:inference-profile/us.openai.gpt-6-luna", {}, _GPT_REDACTED_CONTENT, True),
+        (
+            "arn:aws:bedrock:us-east-1:123456789012:inference-profile/us.openai.gpt-6-luna",
+            {},
+            _GPT_REDACTED_CONTENT,
+            True,
+        ),
         (
             "converse/arn:aws:bedrock:us-east-1:123456789012:inference-profile/global.amazon.ergo-1.0",
             {"base_model": "us.amazon.ergo-1.0"},
@@ -3379,8 +3397,18 @@ _CLAUDE_REDACTED_CONTENT: Final = base64.b64encode(
         ("converse/apac.xai.grok-4.7", {}, _GROK_REDACTED_CONTENT, True),
         ("jp.amazon.ergo-1.0", {}, _ERGO_REDACTED_CONTENT, True),
         ("eu.openai.gpt-5.5", {}, _ERGO_REDACTED_CONTENT, False),
-        (_APPLICATION_PROFILE_ARN, {"model_info": {"bedrock_converse_reasoning_signer": "oai"}}, _GPT_REDACTED_CONTENT, True),
-        ("us.openai.gpt-7-nova", {"model_info": {"bedrock_converse_reasoning_signer": "oai"}}, _GPT_REDACTED_CONTENT, True),
+        (
+            _APPLICATION_PROFILE_ARN,
+            {"model_info": {"bedrock_converse_reasoning_signer": "oai"}},
+            _GPT_REDACTED_CONTENT,
+            True,
+        ),
+        (
+            "us.openai.gpt-7-nova",
+            {"model_info": {"bedrock_converse_reasoning_signer": "oai"}},
+            _GPT_REDACTED_CONTENT,
+            True,
+        ),
         (
             _APPLICATION_PROFILE_ARN,
             {"base_model": "openai.gpt-6-luna", "model_info": {"bedrock_converse_reasoning_signer": "xai"}},
@@ -7951,17 +7979,23 @@ def test_json_tool_is_forced_only_when_the_model_will_not_think(
 
 
 @pytest.mark.parametrize(
-    ("model", "request_params", "schema_description", "forced"),
+    ("model", "request_params", "schema_description", "forced", "asks_to_be_called"),
     [
-        ("us.meta.llama3-3-70b-instruct-v1:0", {}, "The capital of a country", False),
-        ("openai.gpt-oss-120b-1:0", {"reasoning_effort": "low"}, "The capital of a country", False),
-        ("openai.gpt-oss-120b-1:0", {"reasoning_effort": "low"}, None, False),
-        ("qwen.qwen3-32b-v1:0", {"reasoning_effort": "high"}, "The capital of a country", False),
-        ("openai.gpt-oss-120b-1:0", {}, "The capital of a country", True),
-        ("amazon.nova-pro-v1:0", {}, "The capital of a country", True),
+        ("us.meta.llama3-3-70b-instruct-v1:0", {}, "The capital of a country", False, False),
+        ("us.meta.llama4-maverick-17b-instruct-v1:0", {}, "The capital of a country", False, False),
+        ("nvidia.nemotron-nano-12b-v2", {}, "The capital of a country", False, False),
+        ("us.mistral.pixtral-large-2502-v1:0", {}, "The capital of a country", False, True),
+        ("openai.gpt-oss-120b-1:0", {"reasoning_effort": "low"}, "The capital of a country", False, True),
+        ("openai.gpt-oss-120b-1:0", {"reasoning_effort": "low"}, None, False, True),
+        ("qwen.qwen3-32b-v1:0", {"reasoning_effort": "high"}, "The capital of a country", False, True),
+        ("openai.gpt-oss-120b-1:0", {}, "The capital of a country", True, False),
+        ("amazon.nova-pro-v1:0", {}, "The capital of a country", True, False),
     ],
     ids=[
-        "llama-cannot-force",
+        "llama-writes-the-call-as-text",
+        "maverick-writes-the-call-as-text",
+        "nemotron-without-caller-tools",
+        "pixtral-cannot-force",
         "gpt-oss-reasoning",
         "gpt-oss-reasoning-no-schema-description",
         "qwen-reasoning",
@@ -7969,8 +8003,8 @@ def test_json_tool_is_forced_only_when_the_model_will_not_think(
         "nova-forced",
     ],
 )
-def test_non_claude_json_tool_asks_to_be_called_only_when_it_is_unforced(
-    set_native_structured_output, model, request_params, schema_description, forced
+def test_non_claude_json_tool_asks_to_be_called_only_when_it_is_unforced_and_the_model_answers_the_ask(
+    set_native_structured_output, model, request_params, schema_description, forced, asks_to_be_called
 ):
     set_native_structured_output(model, None)
     config: Final = AmazonConverseConfig()
@@ -7994,10 +8028,130 @@ def test_non_claude_json_tool_asks_to_be_called_only_when_it_is_unforced(
 
     assert (request["toolConfig"].get("toolChoice") == _JSON_TOOL_CHOICE) is forced
     assert [tool["toolSpec"].get("description") for tool in request["toolConfig"]["tools"]] == [
-        schema_description
-        if forced
-        else " ".join(filter(None, (RESPONSE_FORMAT_UNFORCED_TOOL_DESCRIPTION, schema_description)))
+        " ".join(filter(None, (RESPONSE_FORMAT_UNFORCED_TOOL_DESCRIPTION, schema_description)))
+        if asks_to_be_called
+        else schema_description
     ]
+
+
+@pytest.mark.parametrize(
+    ("model", "ask", "asks_to_be_called"),
+    [
+        ("us.meta.llama3-3-70b-instruct-v1:0", "always", True),
+        ("us.mistral.pixtral-large-2502-v1:0", "never", False),
+        ("us.mistral.pixtral-large-2502-v1:0", "beside_caller_tools", False),
+    ],
+    ids=["llama-row-says-always", "pixtral-row-says-never", "pixtral-row-says-beside-caller-tools"],
+)
+def test_the_cost_map_row_decides_whether_an_unforced_json_tool_asks_to_be_called(
+    monkeypatch, set_native_structured_output, model, ask, asks_to_be_called
+):
+    set_native_structured_output(model, None)
+    monkeypatch.setitem(
+        litellm.model_cost, model, {**litellm.model_cost[model], "bedrock_uses_unforced_json_tool_ask": ask}
+    )
+
+    optional_params: Final = AmazonConverseConfig().map_openai_params(
+        non_default_params={"response_format": {"type": "json_schema", "json_schema": CAPITAL_JSON_SCHEMA}},
+        optional_params={},
+        model=model,
+        drop_params=False,
+    )
+
+    assert optional_params["tools"][0]["function"].get("description") == (
+        RESPONSE_FORMAT_UNFORCED_TOOL_DESCRIPTION if asks_to_be_called else None
+    )
+
+
+@pytest.mark.parametrize(
+    ("model", "asks_to_be_called"),
+    [
+        ("us.meta.llama9-ultra-900b-instruct-v1:0", False),
+        ("nvidia.nemotron-mega-9-900b", False),
+        ("mistral.pixtral-huge-2909-v1:0", True),
+    ],
+    ids=["llama", "nemotron", "pixtral"],
+)
+def test_a_model_missing_from_the_cost_map_gets_its_familys_unforced_json_tool_ask(
+    local_model_cost_map, model, asks_to_be_called
+):
+    assert model not in litellm.model_cost
+
+    optional_params: Final = AmazonConverseConfig().map_openai_params(
+        non_default_params={"response_format": {"type": "json_schema", "json_schema": CAPITAL_JSON_SCHEMA}},
+        optional_params={},
+        model=model,
+        drop_params=False,
+    )
+
+    assert optional_params["tools"][0]["function"].get("description") == (
+        RESPONSE_FORMAT_UNFORCED_TOOL_DESCRIPTION if asks_to_be_called else None
+    )
+
+
+_SEARCH_TOOL: Final = {
+    "type": "function",
+    "function": {
+        "name": "web_search",
+        "description": "Search the web",
+        "parameters": {"type": "object", "properties": {"query": {"type": "string"}}, "required": ["query"]},
+    },
+}
+
+
+@pytest.mark.parametrize(
+    ("model", "request_params", "json_tool_description"),
+    [
+        (
+            "openai.gpt-oss-120b-1:0",
+            {"reasoning_effort": "low"},
+            RESPONSE_FORMAT_UNFORCED_TOOL_AFTER_OTHER_TOOLS_DESCRIPTION,
+        ),
+        ("us.mistral.pixtral-large-2502-v1:0", {}, RESPONSE_FORMAT_UNFORCED_TOOL_AFTER_OTHER_TOOLS_DESCRIPTION),
+        ("nvidia.nemotron-nano-12b-v2", {}, RESPONSE_FORMAT_UNFORCED_TOOL_AFTER_OTHER_TOOLS_DESCRIPTION),
+        ("us.meta.llama4-maverick-17b-instruct-v1:0", {}, None),
+        (
+            "anthropic.claude-sonnet-4-5-20250929-v1:0",
+            {"thinking": {"type": "enabled", "budget_tokens": 1024}},
+            RESPONSE_FORMAT_UNFORCED_TOOL_DESCRIPTION,
+        ),
+    ],
+    ids=["gpt-oss-reasoning", "pixtral-cannot-force", "nemotron", "maverick-not-asked", "claude-thinking-unchanged"],
+)
+def test_unforced_non_claude_json_tool_next_to_caller_tools_says_to_use_them_first(
+    set_native_structured_output, model, request_params, json_tool_description
+):
+    set_native_structured_output(model, None)
+    config: Final = AmazonConverseConfig()
+
+    optional_params: Final = config.map_openai_params(
+        non_default_params={
+            "response_format": {
+                "type": "json_schema",
+                "json_schema": {**CAPITAL_JSON_SCHEMA, "description": "The capital of a country"},
+            },
+            "tools": [_SEARCH_TOOL],
+            **request_params,
+        },
+        optional_params={},
+        model=model,
+        drop_params=False,
+    )
+    request: Final = config._transform_request(
+        model=model,
+        messages=[{"role": "user", "content": "Name the capital of France."}],
+        optional_params=optional_params,
+        litellm_params={},
+        headers={},
+    )
+
+    assert "toolChoice" not in request["toolConfig"]
+    assert {
+        tool["toolSpec"]["name"]: tool["toolSpec"].get("description") for tool in request["toolConfig"]["tools"]
+    } == {
+        "web_search": "Search the web",
+        "json_tool_call": " ".join(filter(None, (json_tool_description, "The capital of a country"))),
+    }
 
 
 @pytest.mark.parametrize(
@@ -10172,7 +10326,9 @@ def test_converse_cache_points_keep_ttls_where_the_deployment_or_the_map_support
             {
                 "role": "assistant",
                 "content": None,
-                "tool_calls": [{"id": "tooluse_1", "type": "function", "function": {"name": "lookup", "arguments": "{}"}}],
+                "tool_calls": [
+                    {"id": "tooluse_1", "type": "function", "function": {"name": "lookup", "arguments": "{}"}}
+                ],
             },
             {
                 "role": "tool",
@@ -15390,8 +15546,6 @@ def test_bedrock_openai_route_detection():
         route = BedrockModelInfo.get_bedrock_route(model)
         assert route == expected_route, f"Failed for model: {model}, got route: {route}"
         print(f"✓ Route detection works for: {model} -> {route}")
-
-
 
 
 def test_bedrock_openai_config_initialization():

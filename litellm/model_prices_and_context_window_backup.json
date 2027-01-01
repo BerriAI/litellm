@@ -17596,6 +17596,7 @@
         "supports_response_schema": true
     },
     "bedrock/ap-south-1/meta.llama3-70b-instruct-v1:0": {
+        "bedrock_uses_unforced_json_tool_ask": "never",
         "deprecation_date": "2027-03-30",
         "deprecation_source": "https://docs.aws.amazon.com/bedrock/latest/userguide/model-card-meta-llama-3-70b-instruct.md",
         "input_cost_per_token": 3.18e-06,
@@ -17610,6 +17611,7 @@
         "source": "https://docs.aws.amazon.com/bedrock/latest/userguide/model-card-meta-llama-3-70b-instruct.md"
     },
     "bedrock/ap-south-1/meta.llama3-8b-instruct-v1:0": {
+        "bedrock_uses_unforced_json_tool_ask": "never",
         "deprecation_date": "2027-03-30",
         "deprecation_source": "https://docs.aws.amazon.com/bedrock/latest/userguide/model-card-meta-llama-3-8b-instruct.md",
         "input_cost_per_token": 3.6e-07,
@@ -17903,6 +17905,7 @@
         "supports_vision": false
     },
     "bedrock/ca-central-1/meta.llama3-70b-instruct-v1:0": {
+        "bedrock_uses_unforced_json_tool_ask": "never",
         "deprecation_date": "2027-03-30",
         "deprecation_source": "https://docs.aws.amazon.com/bedrock/latest/userguide/model-card-meta-llama-3-70b-instruct.md",
         "input_cost_per_token": 3.05e-06,
@@ -17917,6 +17920,7 @@
         "source": "https://docs.aws.amazon.com/bedrock/latest/userguide/model-card-meta-llama-3-70b-instruct.md"
     },
     "bedrock/ca-central-1/meta.llama3-8b-instruct-v1:0": {
+        "bedrock_uses_unforced_json_tool_ask": "never",
         "deprecation_date": "2027-03-30",
         "deprecation_source": "https://docs.aws.amazon.com/bedrock/latest/userguide/model-card-meta-llama-3-8b-instruct.md",
         "input_cost_per_token": 3.5e-07,
@@ -18273,6 +18277,7 @@
         "supports_vision": false
     },
     "bedrock/eu-west-1/meta.llama3-70b-instruct-v1:0": {
+        "bedrock_uses_unforced_json_tool_ask": "never",
         "deprecation_date": "2027-03-30",
         "deprecation_source": "https://docs.aws.amazon.com/bedrock/latest/userguide/model-card-meta-llama-3-70b-instruct.md",
         "input_cost_per_token": 2.86e-06,
@@ -18287,6 +18292,7 @@
         "source": "https://docs.aws.amazon.com/bedrock/latest/userguide/model-card-meta-llama-3-70b-instruct.md"
     },
     "bedrock/eu-west-1/meta.llama3-8b-instruct-v1:0": {
+        "bedrock_uses_unforced_json_tool_ask": "never",
         "deprecation_date": "2027-03-30",
         "deprecation_source": "https://docs.aws.amazon.com/bedrock/latest/userguide/model-card-meta-llama-3-8b-instruct.md",
         "input_cost_per_token": 3.2e-07,
@@ -18369,6 +18375,7 @@
         "supports_vision": false
     },
     "bedrock/eu-west-2/meta.llama3-70b-instruct-v1:0": {
+        "bedrock_uses_unforced_json_tool_ask": "never",
         "deprecation_date": "2027-03-30",
         "deprecation_source": "https://docs.aws.amazon.com/bedrock/latest/userguide/model-card-meta-llama-3-70b-instruct.md",
         "input_cost_per_token": 3.45e-06,
@@ -18383,6 +18390,7 @@
         "source": "https://docs.aws.amazon.com/bedrock/latest/userguide/model-card-meta-llama-3-70b-instruct.md"
     },
     "bedrock/eu-west-2/meta.llama3-8b-instruct-v1:0": {
+        "bedrock_uses_unforced_json_tool_ask": "never",
         "deprecation_date": "2027-03-30",
         "deprecation_source": "https://docs.aws.amazon.com/bedrock/latest/userguide/model-card-meta-llama-3-8b-instruct.md",
         "input_cost_per_token": 3.9e-07,
@@ -18443,6 +18451,7 @@
         "output_cost_per_token_priority": 3.255e-06
     },
     "bedrock/eu-west-2/nvidia.nemotron-super-3-120b": {
+        "bedrock_uses_unforced_json_tool_ask": "beside_caller_tools",
         "input_cost_per_token": 2.3e-07,
         "input_cost_per_token_batches": 1.15e-07,
         "input_cost_per_token_flex": 1.15e-07,
@@ -18652,6 +18661,7 @@
         }
     },
     "bedrock/sa-east-1/meta.llama3-70b-instruct-v1:0": {
+        "bedrock_uses_unforced_json_tool_ask": "never",
         "deprecation_date": "2027-03-30",
         "deprecation_source": "https://docs.aws.amazon.com/bedrock/latest/userguide/model-card-meta-llama-3-70b-instruct.md",
         "input_cost_per_token": 4.45e-06,
@@ -18666,6 +18676,7 @@
         "source": "https://docs.aws.amazon.com/bedrock/latest/userguide/model-card-meta-llama-3-70b-instruct.md"
     },
     "bedrock/sa-east-1/meta.llama3-8b-instruct-v1:0": {
+        "bedrock_uses_unforced_json_tool_ask": "never",
         "deprecation_date": "2027-03-30",
         "deprecation_source": "https://docs.aws.amazon.com/bedrock/latest/userguide/model-card-meta-llama-3-8b-instruct.md",
         "input_cost_per_token": 5e-07,
@@ -18998,6 +19009,7 @@
         "supports_tool_schema_defs": true
     },
     "bedrock/us-east-1/meta.llama3-70b-instruct-v1:0": {
+        "bedrock_uses_unforced_json_tool_ask": "never",
         "deprecation_date": "2027-03-30",
         "deprecation_source": "https://docs.aws.amazon.com/bedrock/latest/userguide/model-card-meta-llama-3-70b-instruct.md",
         "input_cost_per_token": 2.65e-06,
@@ -19012,6 +19024,7 @@
         "source": "https://docs.aws.amazon.com/bedrock/latest/userguide/model-card-meta-llama-3-70b-instruct.md"
     },
     "bedrock/us-east-1/meta.llama3-8b-instruct-v1:0": {
+        "bedrock_uses_unforced_json_tool_ask": "never",
         "deprecation_date": "2027-03-30",
         "deprecation_source": "https://docs.aws.amazon.com/bedrock/latest/userguide/model-card-meta-llama-3-8b-instruct.md",
         "input_cost_per_token": 3e-07,
@@ -19490,6 +19503,7 @@
         }
     },
     "bedrock/us-gov-east-1/meta.llama3-70b-instruct-v1:0": {
+        "bedrock_uses_unforced_json_tool_ask": "never",
         "input_cost_per_token": 2.65e-06,
         "cache_read_input_token_cost_batches": 0.0,
         "input_cost_per_token_batches": 1.325e-06,
@@ -19502,6 +19516,7 @@
         "supports_pdf_input": true
     },
     "bedrock/us-gov-east-1/meta.llama3-8b-instruct-v1:0": {
+        "bedrock_uses_unforced_json_tool_ask": "never",
         "input_cost_per_token": 3e-07,
         "cache_read_input_token_cost_batches": 0.0,
         "input_cost_per_token_batches": 1.5e-07,
@@ -19711,6 +19726,7 @@
         }
     },
     "bedrock/us-gov-west-1/meta.llama3-70b-instruct-v1:0": {
+        "bedrock_uses_unforced_json_tool_ask": "never",
         "deprecation_date": "2027-05-09",
         "deprecation_source": "https://docs.aws.amazon.com/bedrock/latest/userguide/model-lifecycle-legacy.html",
         "input_cost_per_token": 2.65e-06,
@@ -19726,6 +19742,7 @@
         "supports_pdf_input": true
     },
     "bedrock/us-gov-west-1/meta.llama3-8b-instruct-v1:0": {
+        "bedrock_uses_unforced_json_tool_ask": "never",
         "deprecation_date": "2027-05-09",
         "deprecation_source": "https://docs.aws.amazon.com/bedrock/latest/userguide/model-lifecycle-legacy.html",
         "input_cost_per_token": 3e-07,
@@ -19741,6 +19758,7 @@
         "supports_pdf_input": true
     },
     "bedrock/us-west-1/meta.llama3-70b-instruct-v1:0": {
+        "bedrock_uses_unforced_json_tool_ask": "never",
         "deprecation_date": "2027-03-30",
         "deprecation_source": "https://docs.aws.amazon.com/bedrock/latest/userguide/model-card-meta-llama-3-70b-instruct.md",
         "input_cost_per_token": 2.65e-06,
@@ -19755,6 +19773,7 @@
         "source": "https://docs.aws.amazon.com/bedrock/latest/userguide/model-card-meta-llama-3-70b-instruct.md"
     },
     "bedrock/us-west-1/meta.llama3-8b-instruct-v1:0": {
+        "bedrock_uses_unforced_json_tool_ask": "never",
         "deprecation_date": "2027-03-30",
         "deprecation_source": "https://docs.aws.amazon.com/bedrock/latest/userguide/model-card-meta-llama-3-8b-instruct.md",
         "input_cost_per_token": 3e-07,
@@ -33319,6 +33338,7 @@
         }
     },
     "eu.meta.llama3-2-1b-instruct-v1:0": {
+        "bedrock_uses_unforced_json_tool_ask": "never",
         "successor_model": "bedrock/eu-west-1/meta.llama3-8b-instruct-v1:0",
         "deprecation_date": "2026-07-07",
         "deprecation_source": "https://docs.aws.amazon.com/bedrock/latest/userguide/model-card-meta-llama-3-2-1b-instruct.md",
@@ -33336,6 +33356,7 @@
         "supports_tool_choice": false
     },
     "eu.meta.llama3-2-3b-instruct-v1:0": {
+        "bedrock_uses_unforced_json_tool_ask": "never",
         "successor_model": "bedrock/eu-west-1/meta.llama3-8b-instruct-v1:0",
         "deprecation_date": "2026-07-07",
         "deprecation_source": "https://docs.aws.amazon.com/bedrock/latest/userguide/model-card-meta-llama-3-2-3b-instruct.md",
@@ -53791,6 +53812,7 @@
         "supports_tool_choice": true
     },
     "meta.llama2-13b-chat-v1": {
+        "bedrock_uses_unforced_json_tool_ask": "never",
         "input_cost_per_token": 7.5e-07,
         "cache_read_input_token_cost_batches": 0.0,
         "input_cost_per_token_batches": 3.75e-07,
@@ -53803,6 +53825,7 @@
         "source": "https://aws.amazon.com/bedrock/pricing/"
     },
     "meta.llama2-70b-chat-v1": {
+        "bedrock_uses_unforced_json_tool_ask": "never",
         "input_cost_per_token": 1.95e-06,
         "cache_read_input_token_cost_batches": 0.0,
         "input_cost_per_token_batches": 9.75e-07,
@@ -53815,6 +53838,7 @@
         "source": "https://aws.amazon.com/bedrock/pricing/"
     },
     "meta.llama3-1-405b-instruct-v1:0": {
+        "bedrock_uses_unforced_json_tool_ask": "never",
         "successor_model": "meta.llama4-maverick-17b-instruct-v1:0",
         "deprecation_date": "2026-07-07",
         "deprecation_source": "https://docs.aws.amazon.com/bedrock/latest/userguide/model-lifecycle-legacy.html",
@@ -53832,6 +53856,7 @@
         "supports_tool_choice": false
     },
     "meta.llama3-1-70b-instruct-v1:0": {
+        "bedrock_uses_unforced_json_tool_ask": "never",
         "deprecation_date": "2027-03-30",
         "deprecation_source": "https://docs.aws.amazon.com/bedrock/latest/userguide/model-lifecycle-legacy.html",
         "input_cost_per_token": 7.2e-07,
@@ -53847,6 +53872,7 @@
         "supports_tool_choice": false
     },
     "meta.llama3-1-8b-instruct-v1:0": {
+        "bedrock_uses_unforced_json_tool_ask": "never",
         "deprecation_date": "2027-03-30",
         "deprecation_source": "https://docs.aws.amazon.com/bedrock/latest/userguide/model-lifecycle-legacy.html",
         "input_cost_per_token": 2.2e-07,
@@ -53862,6 +53888,7 @@
         "supports_tool_choice": false
     },
     "meta.llama3-2-11b-instruct-v1:0": {
+        "bedrock_uses_unforced_json_tool_ask": "never",
         "successor_model": "meta.llama4-scout-17b-instruct-v1:0",
         "deprecation_date": "2026-07-07",
         "deprecation_source": "https://docs.aws.amazon.com/bedrock/latest/userguide/model-lifecycle-legacy.html",
@@ -53880,6 +53907,7 @@
         "supports_vision": true
     },
     "meta.llama3-2-1b-instruct-v1:0": {
+        "bedrock_uses_unforced_json_tool_ask": "never",
         "successor_model": "meta.llama3-1-8b-instruct-v1:0",
         "deprecation_date": "2026-07-07",
         "deprecation_source": "https://docs.aws.amazon.com/bedrock/latest/userguide/model-card-meta-llama-3-2-1b-instruct.md",
@@ -53897,6 +53925,7 @@
         "supports_tool_choice": false
     },
     "meta.llama3-2-3b-instruct-v1:0": {
+        "bedrock_uses_unforced_json_tool_ask": "never",
         "successor_model": "meta.llama3-1-8b-instruct-v1:0",
         "deprecation_date": "2026-07-07",
         "deprecation_source": "https://docs.aws.amazon.com/bedrock/latest/userguide/model-card-meta-llama-3-2-3b-instruct.md",
@@ -53914,6 +53943,7 @@
         "supports_tool_choice": false
     },
     "meta.llama3-2-90b-instruct-v1:0": {
+        "bedrock_uses_unforced_json_tool_ask": "never",
         "successor_model": "meta.llama4-maverick-17b-instruct-v1:0",
         "deprecation_date": "2026-07-07",
         "deprecation_source": "https://docs.aws.amazon.com/bedrock/latest/userguide/model-lifecycle-legacy.html",
@@ -53932,6 +53962,7 @@
         "supports_vision": true
     },
     "meta.llama3-3-70b-instruct-v1:0": {
+        "bedrock_uses_unforced_json_tool_ask": "never",
         "deprecation_date": "2027-03-30",
         "deprecation_source": "https://docs.aws.amazon.com/bedrock/latest/userguide/model-lifecycle-legacy.html",
         "input_cost_per_token": 7.2e-07,
@@ -53947,6 +53978,7 @@
         "supports_tool_choice": false
     },
     "meta.llama3-70b-instruct-v1:0": {
+        "bedrock_uses_unforced_json_tool_ask": "never",
         "deprecation_date": "2027-03-30",
         "deprecation_source": "https://docs.aws.amazon.com/bedrock/latest/userguide/model-card-meta-llama-3-70b-instruct.md",
         "input_cost_per_token": 2.65e-06,
@@ -53961,6 +53993,7 @@
         "source": "https://docs.aws.amazon.com/bedrock/latest/userguide/model-card-meta-llama-3-70b-instruct.md"
     },
     "meta.llama3-8b-instruct-v1:0": {
+        "bedrock_uses_unforced_json_tool_ask": "never",
         "deprecation_date": "2027-03-30",
         "deprecation_source": "https://docs.aws.amazon.com/bedrock/latest/userguide/model-card-meta-llama-3-8b-instruct.md",
         "input_cost_per_token": 3e-07,
@@ -53975,6 +54008,7 @@
         "source": "https://docs.aws.amazon.com/bedrock/latest/userguide/model-card-meta-llama-3-8b-instruct.md"
     },
     "meta.llama4-maverick-17b-instruct-v1:0": {
+        "bedrock_uses_unforced_json_tool_ask": "never",
         "deprecation_date": "2027-03-30",
         "deprecation_source": "https://docs.aws.amazon.com/bedrock/latest/userguide/model-card-meta-llama-4-maverick-17b-instruct.md",
         "input_cost_per_token": 2.4e-07,
@@ -53999,6 +54033,7 @@
         "supports_vision": true
     },
     "meta.llama4-scout-17b-instruct-v1:0": {
+        "bedrock_uses_unforced_json_tool_ask": "never",
         "deprecation_date": "2027-03-30",
         "deprecation_source": "https://docs.aws.amazon.com/bedrock/latest/userguide/model-card-meta-llama-4-scout-17b-instruct.md",
         "input_cost_per_token": 1.7e-07,
@@ -57893,6 +57928,7 @@
         "source": "https://tokenfactory.nebius.com/models/catalog/embedding/Qwen%2FQwen3-Embedding-8B"
     },
     "nvidia.nemotron-nano-12b-v2": {
+        "bedrock_uses_unforced_json_tool_ask": "beside_caller_tools",
         "deprecation_date": "2027-03-30",
         "deprecation_source": "https://docs.aws.amazon.com/bedrock/latest/userguide/model-lifecycle-legacy.html",
         "input_cost_per_token": 2e-07,
@@ -57915,6 +57951,7 @@
         "supports_vision": true
     },
     "nvidia.nemotron-nano-9b-v2": {
+        "bedrock_uses_unforced_json_tool_ask": "beside_caller_tools",
         "successor_model": "nvidia.nemotron-nano-3-30b",
         "deprecation_date": "2027-03-30",
         "deprecation_source": "https://docs.aws.amazon.com/bedrock/latest/userguide/model-lifecycle-legacy.html",
@@ -57938,6 +57975,7 @@
         "supports_vision": false
     },
     "nvidia.nemotron-nano-3-30b": {
+        "bedrock_uses_unforced_json_tool_ask": "beside_caller_tools",
         "input_cost_per_token": 6e-08,
         "input_cost_per_token_batches": 3e-08,
         "input_cost_per_token_flex": 3e-08,
@@ -57960,6 +57998,7 @@
         "supports_vision": false
     },
     "nvidia.nemotron-super-3-120b": {
+        "bedrock_uses_unforced_json_tool_ask": "beside_caller_tools",
         "input_cost_per_token": 1.5e-07,
         "input_cost_per_token_batches": 7.5e-08,
         "input_cost_per_token_flex": 7.5e-08,
@@ -65349,6 +65388,7 @@
         }
     },
     "us-gov.nvidia.nemotron-nano-3-30b": {
+        "bedrock_uses_unforced_json_tool_ask": "beside_caller_tools",
         "input_cost_per_token": 7.2e-08,
         "cache_read_input_token_cost_batches": 0.0,
         "input_cost_per_token_batches": 3.6e-08,
@@ -65372,6 +65412,7 @@
         "supports_vision": false
     },
     "us-gov.nvidia.nemotron-nano-12b-v2": {
+        "bedrock_uses_unforced_json_tool_ask": "beside_caller_tools",
         "deprecation_date": "2027-03-30",
         "deprecation_source": "https://docs.aws.amazon.com/bedrock/latest/userguide/model-card-nvidia-nvidia-nemotron-nano-12b-v2-vl-bf16.html",
         "input_cost_per_token": 2.4e-07,
@@ -65395,6 +65436,7 @@
         "supports_response_schema": true
     },
     "us-gov.nvidia.nemotron-nano-9b-v2": {
+        "bedrock_uses_unforced_json_tool_ask": "beside_caller_tools",
         "successor_model": "us-gov.nvidia.nemotron-nano-3-30b",
         "deprecation_date": "2027-03-30",
         "deprecation_source": "https://docs.aws.amazon.com/bedrock/latest/userguide/model-card-nvidia-nvidia-nemotron-nano-9b-v2.html",
@@ -65419,6 +65461,7 @@
         "supports_vision": false
     },
     "us-gov.nvidia.nemotron-super-3-120b": {
+        "bedrock_uses_unforced_json_tool_ask": "beside_caller_tools",
         "input_cost_per_token": 1.8e-07,
         "cache_read_input_token_cost_batches": 0.0,
         "input_cost_per_token_batches": 9e-08,
@@ -65923,6 +65966,7 @@
         "supports_vision": false
     },
     "us.meta.llama3-1-405b-instruct-v1:0": {
+        "bedrock_uses_unforced_json_tool_ask": "never",
         "successor_model": "us.meta.llama4-maverick-17b-instruct-v1:0",
         "deprecation_date": "2026-07-07",
         "deprecation_source": "https://docs.aws.amazon.com/bedrock/latest/userguide/model-lifecycle-legacy.html",
@@ -65940,6 +65984,7 @@
         "supports_tool_choice": false
     },
     "us.meta.llama3-1-70b-instruct-v1:0": {
+        "bedrock_uses_unforced_json_tool_ask": "never",
         "deprecation_date": "2027-03-30",
         "deprecation_source": "https://docs.aws.amazon.com/bedrock/latest/userguide/model-lifecycle-legacy.html",
         "input_cost_per_token": 7.2e-07,
@@ -65955,6 +66000,7 @@
         "supports_tool_choice": false
     },
     "us.meta.llama3-1-8b-instruct-v1:0": {
+        "bedrock_uses_unforced_json_tool_ask": "never",
         "deprecation_date": "2027-03-30",
         "deprecation_source": "https://docs.aws.amazon.com/bedrock/latest/userguide/model-lifecycle-legacy.html",
         "input_cost_per_token": 2.2e-07,
@@ -65970,6 +66016,7 @@
         "supports_tool_choice": false
     },
     "us.meta.llama3-2-11b-instruct-v1:0": {
+        "bedrock_uses_unforced_json_tool_ask": "never",
         "successor_model": "us.meta.llama4-scout-17b-instruct-v1:0",
         "deprecation_date": "2026-07-07",
         "deprecation_source": "https://docs.aws.amazon.com/bedrock/latest/userguide/model-lifecycle-legacy.html",
@@ -65988,6 +66035,7 @@
         "supports_vision": true
     },
     "us.meta.llama3-2-1b-instruct-v1:0": {
+        "bedrock_uses_unforced_json_tool_ask": "never",
         "successor_model": "us.meta.llama3-1-8b-instruct-v1:0",
         "deprecation_date": "2026-07-07",
         "deprecation_source": "https://docs.aws.amazon.com/bedrock/latest/userguide/model-card-meta-llama-3-2-1b-instruct.md",
@@ -66005,6 +66053,7 @@
         "supports_tool_choice": false
     },
     "us.meta.llama3-2-3b-instruct-v1:0": {
+        "bedrock_uses_unforced_json_tool_ask": "never",
         "successor_model": "us.meta.llama3-1-8b-instruct-v1:0",
         "deprecation_date": "2026-07-07",
         "deprecation_source": "https://docs.aws.amazon.com/bedrock/latest/userguide/model-card-meta-llama-3-2-3b-instruct.md",
@@ -66022,6 +66071,7 @@
         "supports_tool_choice": false
     },
     "us.meta.llama3-2-90b-instruct-v1:0": {
+        "bedrock_uses_unforced_json_tool_ask": "never",
         "successor_model": "us.meta.llama4-maverick-17b-instruct-v1:0",
         "deprecation_date": "2026-07-07",
         "deprecation_source": "https://docs.aws.amazon.com/bedrock/latest/userguide/model-lifecycle-legacy.html",
@@ -66040,6 +66090,7 @@
         "supports_vision": true
     },
     "us.meta.llama3-3-70b-instruct-v1:0": {
+        "bedrock_uses_unforced_json_tool_ask": "never",
         "deprecation_date": "2027-03-30",
         "deprecation_source": "https://docs.aws.amazon.com/bedrock/latest/userguide/model-lifecycle-legacy.html",
         "input_cost_per_token": 7.2e-07,
@@ -66055,6 +66106,7 @@
         "supports_tool_choice": false
     },
     "us.meta.llama4-maverick-17b-instruct-v1:0": {
+        "bedrock_uses_unforced_json_tool_ask": "never",
         "deprecation_date": "2027-03-30",
         "deprecation_source": "https://docs.aws.amazon.com/bedrock/latest/userguide/model-card-meta-llama-4-maverick-17b-instruct.md",
         "input_cost_per_token": 2.4e-07,
@@ -66079,6 +66131,7 @@
         "supports_vision": true
     },
     "us.meta.llama4-scout-17b-instruct-v1:0": {
+        "bedrock_uses_unforced_json_tool_ask": "never",
         "deprecation_date": "2027-03-30",
         "deprecation_source": "https://docs.aws.amazon.com/bedrock/latest/userguide/model-card-meta-llama-4-scout-17b-instruct.md",
         "input_cost_per_token": 1.7e-07,
@@ -88878,6 +88931,7 @@
         "supports_pdf_input": false
     },
     "bedrock/us-gov-west-1/nvidia.nemotron-nano-3-30b": {
+        "bedrock_uses_unforced_json_tool_ask": "beside_caller_tools",
         "input_cost_per_token": 7.2e-08,
         "input_cost_per_token_batches": 3.6e-08,
         "input_cost_per_token_flex": 3.6e-08,
@@ -88900,6 +88954,7 @@
         "supports_vision": false
     },
     "bedrock/us-gov-west-1/nvidia.nemotron-nano-12b-v2": {
+        "bedrock_uses_unforced_json_tool_ask": "beside_caller_tools",
         "deprecation_date": "2027-03-30",
         "deprecation_source": "https://docs.aws.amazon.com/bedrock/latest/userguide/model-card-nvidia-nvidia-nemotron-nano-12b-v2-vl-bf16.html",
         "input_cost_per_token": 2.4e-07,
@@ -88922,6 +88977,7 @@
         "supports_response_schema": true
     },
     "bedrock/us-gov-west-1/nvidia.nemotron-nano-9b-v2": {
+        "bedrock_uses_unforced_json_tool_ask": "beside_caller_tools",
         "successor_model": "bedrock/us-gov-west-1/nvidia.nemotron-nano-3-30b",
         "deprecation_date": "2027-03-30",
         "deprecation_source": "https://docs.aws.amazon.com/bedrock/latest/userguide/model-card-nvidia-nvidia-nemotron-nano-9b-v2.html",
@@ -88945,6 +89001,7 @@
         "supports_vision": false
     },
     "bedrock/us-gov-west-1/nvidia.nemotron-super-3-120b": {
+        "bedrock_uses_unforced_json_tool_ask": "beside_caller_tools",
         "input_cost_per_token": 1.8e-07,
         "input_cost_per_token_batches": 9e-08,
         "input_cost_per_token_flex": 9e-08,
@@ -89403,6 +89460,7 @@
         }
     },
     "bedrock/us-gov-east-1/nvidia.nemotron-nano-3-30b": {
+        "bedrock_uses_unforced_json_tool_ask": "beside_caller_tools",
         "input_cost_per_token": 7.2e-08,
         "input_cost_per_token_batches": 3.6e-08,
         "input_cost_per_token_flex": 3.6e-08,
@@ -89425,6 +89483,7 @@
         "supports_vision": false
     },
     "bedrock/us-gov-east-1/nvidia.nemotron-nano-12b-v2": {
+        "bedrock_uses_unforced_json_tool_ask": "beside_caller_tools",
         "deprecation_date": "2027-03-30",
         "deprecation_source": "https://docs.aws.amazon.com/bedrock/latest/userguide/model-card-nvidia-nvidia-nemotron-nano-12b-v2-vl-bf16.html",
         "input_cost_per_token": 2.4e-07,
@@ -89447,6 +89506,7 @@
         "supports_response_schema": true
     },
     "bedrock/us-gov-east-1/nvidia.nemotron-nano-9b-v2": {
+        "bedrock_uses_unforced_json_tool_ask": "beside_caller_tools",
         "successor_model": "bedrock/us-gov-east-1/nvidia.nemotron-nano-3-30b",
         "deprecation_date": "2027-03-30",
         "deprecation_source": "https://docs.aws.amazon.com/bedrock/latest/userguide/model-card-nvidia-nvidia-nemotron-nano-9b-v2.html",
@@ -89470,6 +89530,7 @@
         "supports_vision": false
     },
     "bedrock/us-gov-east-1/nvidia.nemotron-super-3-120b": {
+        "bedrock_uses_unforced_json_tool_ask": "beside_caller_tools",
         "input_cost_per_token": 1.8e-07,
         "input_cost_per_token_batches": 9e-08,
         "input_cost_per_token_flex": 9e-08,
@@ -131474,6 +131535,7 @@
         "supports_vision": false
     },
     "bedrock/ap-northeast-1/nvidia.nemotron-nano-12b-v2": {
+        "bedrock_uses_unforced_json_tool_ask": "beside_caller_tools",
         "deprecation_date": "2027-03-30",
         "deprecation_source": "https://docs.aws.amazon.com/bedrock/latest/userguide/model-lifecycle-legacy.html",
         "input_cost_per_token": 2.4e-07,
@@ -131497,6 +131559,7 @@
         "supports_vision": true
     },
     "bedrock/ap-northeast-1/nvidia.nemotron-nano-3-30b": {
+        "bedrock_uses_unforced_json_tool_ask": "beside_caller_tools",
         "input_cost_per_token": 7e-08,
         "cache_read_input_token_cost_batches": 0.0,
         "input_cost_per_token_batches": 3e-08,
@@ -131520,6 +131583,7 @@
         "supports_vision": false
     },
     "bedrock/ap-northeast-1/nvidia.nemotron-nano-9b-v2": {
+        "bedrock_uses_unforced_json_tool_ask": "beside_caller_tools",
         "successor_model": "bedrock/ap-northeast-1/nvidia.nemotron-nano-3-30b",
         "deprecation_date": "2027-03-30",
         "deprecation_source": "https://docs.aws.amazon.com/bedrock/latest/userguide/model-lifecycle-legacy.html",
@@ -131544,6 +131608,7 @@
         "supports_vision": false
     },
     "bedrock/ap-northeast-1/nvidia.nemotron-super-3-120b": {
+        "bedrock_uses_unforced_json_tool_ask": "beside_caller_tools",
         "input_cost_per_token": 1.8e-07,
         "cache_read_input_token_cost_batches": 0.0,
         "input_cost_per_token_batches": 9e-08,
@@ -132600,6 +132665,7 @@
         "supports_vision": false
     },
     "bedrock/ap-south-1/nvidia.nemotron-nano-12b-v2": {
+        "bedrock_uses_unforced_json_tool_ask": "beside_caller_tools",
         "deprecation_date": "2027-03-30",
         "deprecation_source": "https://docs.aws.amazon.com/bedrock/latest/userguide/model-lifecycle-legacy.html",
         "input_cost_per_token": 2.4e-07,
@@ -132623,6 +132689,7 @@
         "supports_vision": true
     },
     "bedrock/ap-south-1/nvidia.nemotron-nano-3-30b": {
+        "bedrock_uses_unforced_json_tool_ask": "beside_caller_tools",
         "input_cost_per_token": 7e-08,
         "cache_read_input_token_cost_batches": 0.0,
         "input_cost_per_token_batches": 3e-08,
@@ -132646,6 +132713,7 @@
         "supports_vision": false
     },
     "bedrock/ap-south-1/nvidia.nemotron-nano-9b-v2": {
+        "bedrock_uses_unforced_json_tool_ask": "beside_caller_tools",
         "successor_model": "bedrock/ap-south-1/nvidia.nemotron-nano-3-30b",
         "deprecation_date": "2027-03-30",
         "deprecation_source": "https://docs.aws.amazon.com/bedrock/latest/userguide/model-lifecycle-legacy.html",
@@ -132670,6 +132738,7 @@
         "supports_vision": false
     },
     "bedrock/ap-south-1/nvidia.nemotron-super-3-120b": {
+        "bedrock_uses_unforced_json_tool_ask": "beside_caller_tools",
         "input_cost_per_token": 1.8e-07,
         "cache_read_input_token_cost_batches": 0.0,
         "input_cost_per_token_batches": 9e-08,
@@ -133437,6 +133506,7 @@
         "supports_vision": true
     },
     "bedrock/ap-southeast-2/nvidia.nemotron-super-3-120b": {
+        "bedrock_uses_unforced_json_tool_ask": "beside_caller_tools",
         "input_cost_per_token": 1.5e-07,
         "cache_read_input_token_cost_batches": 0.0,
         "input_cost_per_token_batches": 7.5e-08,
@@ -133659,6 +133729,7 @@
         "supports_vision": false
     },
     "bedrock/ap-southeast-3/nvidia.nemotron-super-3-120b": {
+        "bedrock_uses_unforced_json_tool_ask": "beside_caller_tools",
         "input_cost_per_token": 1.8e-07,
         "cache_read_input_token_cost_batches": 0.0,
         "input_cost_per_token_batches": 9e-08,
@@ -134593,6 +134664,7 @@
         "supports_vision": true
     },
     "bedrock/eu-central-1/meta.llama3-2-1b-instruct-v1:0": {
+        "bedrock_uses_unforced_json_tool_ask": "never",
         "successor_model": "bedrock/eu-west-1/meta.llama3-8b-instruct-v1:0",
         "deprecation_date": "2026-07-07",
         "deprecation_source": "https://docs.aws.amazon.com/bedrock/latest/userguide/model-card-meta-llama-3-2-1b-instruct.md",
@@ -134610,6 +134682,7 @@
         "supports_tool_choice": false
     },
     "bedrock/eu-central-1/meta.llama3-2-3b-instruct-v1:0": {
+        "bedrock_uses_unforced_json_tool_ask": "never",
         "successor_model": "bedrock/eu-west-1/meta.llama3-8b-instruct-v1:0",
         "deprecation_date": "2026-07-07",
         "deprecation_source": "https://docs.aws.amazon.com/bedrock/latest/userguide/model-card-meta-llama-3-2-3b-instruct.md",
@@ -134681,6 +134754,7 @@
         "supports_vision": true
     },
     "bedrock/eu-central-1/nvidia.nemotron-super-3-120b": {
+        "bedrock_uses_unforced_json_tool_ask": "beside_caller_tools",
         "input_cost_per_token": 1.8e-07,
         "cache_read_input_token_cost_batches": 0.0,
         "input_cost_per_token_batches": 9e-08,
@@ -135231,6 +135305,7 @@
         "supports_vision": false
     },
     "bedrock/eu-north-1/nvidia.nemotron-super-3-120b": {
+        "bedrock_uses_unforced_json_tool_ask": "beside_caller_tools",
         "input_cost_per_token": 1.8e-07,
         "cache_read_input_token_cost_batches": 0.0,
         "input_cost_per_token_batches": 9e-08,
@@ -135956,6 +136031,7 @@
         "supports_vision": true
     },
     "bedrock/eu-south-1/nvidia.nemotron-nano-12b-v2": {
+        "bedrock_uses_unforced_json_tool_ask": "beside_caller_tools",
         "deprecation_date": "2027-03-30",
         "deprecation_source": "https://docs.aws.amazon.com/bedrock/latest/userguide/model-lifecycle-legacy.html",
         "input_cost_per_token": 2.3e-07,
@@ -135979,6 +136055,7 @@
         "supports_vision": true
     },
     "bedrock/eu-south-1/nvidia.nemotron-nano-3-30b": {
+        "bedrock_uses_unforced_json_tool_ask": "beside_caller_tools",
         "input_cost_per_token": 7e-08,
         "cache_read_input_token_cost_batches": 0.0,
         "input_cost_per_token_batches": 3e-08,
@@ -136002,6 +136079,7 @@
         "supports_vision": false
     },
     "bedrock/eu-south-1/nvidia.nemotron-nano-9b-v2": {
+        "bedrock_uses_unforced_json_tool_ask": "beside_caller_tools",
         "successor_model": "bedrock/eu-south-1/nvidia.nemotron-nano-3-30b",
         "deprecation_date": "2027-03-30",
         "deprecation_source": "https://docs.aws.amazon.com/bedrock/latest/userguide/model-lifecycle-legacy.html",
@@ -136026,6 +136104,7 @@
         "supports_vision": false
     },
     "bedrock/eu-south-1/nvidia.nemotron-super-3-120b": {
+        "bedrock_uses_unforced_json_tool_ask": "beside_caller_tools",
         "input_cost_per_token": 1.8e-07,
         "cache_read_input_token_cost_batches": 0.0,
         "input_cost_per_token_batches": 9e-08,
@@ -136849,6 +136928,7 @@
         "supports_video_input": true
     },
     "bedrock/eu-west-1/eu.meta.llama3-2-1b-instruct-v1:0": {
+        "bedrock_uses_unforced_json_tool_ask": "never",
         "successor_model": "bedrock/eu-west-1/meta.llama3-8b-instruct-v1:0",
         "deprecation_date": "2026-07-07",
         "deprecation_source": "https://docs.aws.amazon.com/bedrock/latest/userguide/model-card-meta-llama-3-2-1b-instruct.md",
@@ -136866,6 +136946,7 @@
         "supports_tool_choice": false
     },
     "bedrock/eu-west-1/eu.meta.llama3-2-3b-instruct-v1:0": {
+        "bedrock_uses_unforced_json_tool_ask": "never",
         "successor_model": "bedrock/eu-west-1/meta.llama3-8b-instruct-v1:0",
         "deprecation_date": "2026-07-07",
         "deprecation_source": "https://docs.aws.amazon.com/bedrock/latest/userguide/model-card-meta-llama-3-2-3b-instruct.md",
@@ -136989,6 +137070,7 @@
         "supports_vision": true
     },
     "bedrock/eu-west-1/meta.llama3-2-1b-instruct-v1:0": {
+        "bedrock_uses_unforced_json_tool_ask": "never",
         "successor_model": "bedrock/eu-west-1/meta.llama3-8b-instruct-v1:0",
         "deprecation_date": "2026-07-07",
         "deprecation_source": "https://docs.aws.amazon.com/bedrock/latest/userguide/model-card-meta-llama-3-2-1b-instruct.md",
@@ -137006,6 +137088,7 @@
         "supports_tool_choice": false
     },
     "bedrock/eu-west-1/meta.llama3-2-3b-instruct-v1:0": {
+        "bedrock_uses_unforced_json_tool_ask": "never",
         "successor_model": "bedrock/eu-west-1/meta.llama3-8b-instruct-v1:0",
         "deprecation_date": "2026-07-07",
         "deprecation_source": "https://docs.aws.amazon.com/bedrock/latest/userguide/model-card-meta-llama-3-2-3b-instruct.md",
@@ -137305,6 +137388,7 @@
         "supports_vision": true
     },
     "bedrock/eu-west-1/nvidia.nemotron-nano-12b-v2": {
+        "bedrock_uses_unforced_json_tool_ask": "beside_caller_tools",
         "deprecation_date": "2027-03-30",
         "deprecation_source": "https://docs.aws.amazon.com/bedrock/latest/userguide/model-lifecycle-legacy.html",
         "input_cost_per_token": 2.3e-07,
@@ -137328,6 +137412,7 @@
         "supports_vision": true
     },
     "bedrock/eu-west-1/nvidia.nemotron-nano-3-30b": {
+        "bedrock_uses_unforced_json_tool_ask": "beside_caller_tools",
         "input_cost_per_token": 7e-08,
         "cache_read_input_token_cost_batches": 0.0,
         "input_cost_per_token_batches": 3e-08,
@@ -137351,6 +137436,7 @@
         "supports_vision": false
     },
     "bedrock/eu-west-1/nvidia.nemotron-nano-9b-v2": {
+        "bedrock_uses_unforced_json_tool_ask": "beside_caller_tools",
         "successor_model": "bedrock/eu-west-1/nvidia.nemotron-nano-3-30b",
         "deprecation_date": "2027-03-30",
         "deprecation_source": "https://docs.aws.amazon.com/bedrock/latest/userguide/model-lifecycle-legacy.html",
@@ -137375,6 +137461,7 @@
         "supports_vision": false
     },
     "bedrock/eu-west-1/nvidia.nemotron-super-3-120b": {
+        "bedrock_uses_unforced_json_tool_ask": "beside_caller_tools",
         "input_cost_per_token": 1.8e-07,
         "cache_read_input_token_cost_batches": 0.0,
         "input_cost_per_token_batches": 9e-08,
@@ -138111,6 +138198,7 @@
         "supports_vision": true
     },
     "bedrock/eu-west-2/nvidia.nemotron-nano-12b-v2": {
+        "bedrock_uses_unforced_json_tool_ask": "beside_caller_tools",
         "deprecation_date": "2027-03-30",
         "deprecation_source": "https://docs.aws.amazon.com/bedrock/latest/userguide/model-lifecycle-legacy.html",
         "input_cost_per_token": 3.1e-07,
@@ -138134,6 +138222,7 @@
         "supports_vision": true
     },
     "bedrock/eu-west-2/nvidia.nemotron-nano-3-30b": {
+        "bedrock_uses_unforced_json_tool_ask": "beside_caller_tools",
         "input_cost_per_token": 9e-08,
         "cache_read_input_token_cost_batches": 0.0,
         "input_cost_per_token_batches": 5e-08,
@@ -138157,6 +138246,7 @@
         "supports_vision": false
     },
     "bedrock/eu-west-2/nvidia.nemotron-nano-9b-v2": {
+        "bedrock_uses_unforced_json_tool_ask": "beside_caller_tools",
         "successor_model": "bedrock/eu-west-2/nvidia.nemotron-nano-3-30b",
         "deprecation_date": "2027-03-30",
         "deprecation_source": "https://docs.aws.amazon.com/bedrock/latest/userguide/model-lifecycle-legacy.html",
@@ -138708,6 +138798,7 @@
         "supports_video_input": true
     },
     "bedrock/eu-west-3/eu.meta.llama3-2-3b-instruct-v1:0": {
+        "bedrock_uses_unforced_json_tool_ask": "never",
         "successor_model": "bedrock/eu-west-1/meta.llama3-8b-instruct-v1:0",
         "deprecation_date": "2026-07-07",
         "deprecation_source": "https://docs.aws.amazon.com/bedrock/latest/userguide/model-card-meta-llama-3-2-3b-instruct.md",
@@ -138760,6 +138851,7 @@
         "supports_vision": true
     },
     "bedrock/eu-west-3/meta.llama3-2-1b-instruct-v1:0": {
+        "bedrock_uses_unforced_json_tool_ask": "never",
         "successor_model": "bedrock/eu-west-1/meta.llama3-8b-instruct-v1:0",
         "deprecation_date": "2026-07-07",
         "deprecation_source": "https://docs.aws.amazon.com/bedrock/latest/userguide/model-card-meta-llama-3-2-1b-instruct.md",
@@ -138777,6 +138869,7 @@
         "supports_tool_choice": false
     },
     "bedrock/eu-west-3/meta.llama3-2-3b-instruct-v1:0": {
+        "bedrock_uses_unforced_json_tool_ask": "never",
         "successor_model": "bedrock/eu-west-1/meta.llama3-8b-instruct-v1:0",
         "deprecation_date": "2026-07-07",
         "deprecation_source": "https://docs.aws.amazon.com/bedrock/latest/userguide/model-card-meta-llama-3-2-3b-instruct.md",
@@ -139454,6 +139547,7 @@
         "supports_vision": false
     },
     "bedrock/sa-east-1/nvidia.nemotron-nano-12b-v2": {
+        "bedrock_uses_unforced_json_tool_ask": "beside_caller_tools",
         "deprecation_date": "2027-03-30",
         "deprecation_source": "https://docs.aws.amazon.com/bedrock/latest/userguide/model-lifecycle-legacy.html",
         "input_cost_per_token": 2.4e-07,
@@ -139477,6 +139571,7 @@
         "supports_vision": true
     },
     "bedrock/sa-east-1/nvidia.nemotron-nano-3-30b": {
+        "bedrock_uses_unforced_json_tool_ask": "beside_caller_tools",
         "input_cost_per_token": 7e-08,
         "cache_read_input_token_cost_batches": 0.0,
         "input_cost_per_token_batches": 3e-08,
@@ -139500,6 +139595,7 @@
         "supports_vision": false
     },
     "bedrock/sa-east-1/nvidia.nemotron-nano-9b-v2": {
+        "bedrock_uses_unforced_json_tool_ask": "beside_caller_tools",
         "successor_model": "bedrock/sa-east-1/nvidia.nemotron-nano-3-30b",
         "deprecation_date": "2027-03-30",
         "deprecation_source": "https://docs.aws.amazon.com/bedrock/latest/userguide/model-lifecycle-legacy.html",
@@ -139524,6 +139620,7 @@
         "supports_vision": false
     },
     "bedrock/sa-east-1/nvidia.nemotron-super-3-120b": {
+        "bedrock_uses_unforced_json_tool_ask": "beside_caller_tools",
         "input_cost_per_token": 1.8e-07,
         "cache_read_input_token_cost_batches": 0.0,
         "input_cost_per_token_batches": 9e-08,

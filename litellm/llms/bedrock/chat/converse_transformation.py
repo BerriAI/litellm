@@ -25,6 +25,7 @@ from litellm.constants import (
     DROP_UNSUPPORTED_PARAMS_HINT,
     JSON_MODE_PREAMBLE_TEXT_KEY,
     RESPONSE_FORMAT_TOOL_NAME,
+    RESPONSE_FORMAT_UNFORCED_TOOL_AFTER_OTHER_TOOLS_DESCRIPTION,
     RESPONSE_FORMAT_UNFORCED_TOOL_DESCRIPTION,
 )
 from litellm.exceptions import BadRequestError
@@ -187,6 +188,7 @@ from ..common_utils import (
     bedrock_reasoning_effort_disabled,
     bedrock_rejects_stop_sequences,
     bedrock_row_rejects_stop_sequences,
+    bedrock_unforced_json_tool_ask,
     bedrock_unknown_reasoning_effort_message,
     get_anthropic_beta_from_headers,
     get_bedrock_tool_name,
@@ -2187,13 +2189,28 @@ class AmazonConverseConfig(BaseConfig):
             schema_description: Final = description if isinstance(description, str) else None
             base_model_id: Final = BedrockModelInfo.get_base_model(model)
             fronts_claude: Final = base_model_id.startswith("anthropic") or rejects_budget_thinking(model)
-            asks_to_be_called: Final = not tool_is_forced and (fronts_claude or "." in base_model_id)
+            has_caller_tools: Final = bool(non_default_params.get("tools"))
+            # Meta Llama answers the ask with the call written out as text: mistyped fields or no JSON at all.
+            # Nemotron needs it only beside the caller's tools; alone, more of its follow-up turns come back empty.
+            ask_policy: Final = bedrock_unforced_json_tool_ask(model)
+            asks_to_be_called: Final = not tool_is_forced and (
+                fronts_claude
+                or (
+                    "." in base_model_id
+                    and ask_policy != "never"
+                    and (has_caller_tools or ask_policy != "beside_caller_tools")
+                )
+            )
+            # Told only to call this tool, a non-Claude model stops calling the caller's own tools.
+            ask: Final = (
+                RESPONSE_FORMAT_UNFORCED_TOOL_AFTER_OTHER_TOOLS_DESCRIPTION
+                if has_caller_tools and not fronts_claude
+                else RESPONSE_FORMAT_UNFORCED_TOOL_DESCRIPTION
+            )
             _tool: Final = self._create_json_tool_call_for_response_format(
                 json_schema=json_schema,
                 description=(
-                    " ".join(filter(None, (RESPONSE_FORMAT_UNFORCED_TOOL_DESCRIPTION, schema_description)))
-                    if asks_to_be_called
-                    else schema_description
+                    " ".join(filter(None, (ask, schema_description))) if asks_to_be_called else schema_description
                 ),
             )
             optional_params = self._add_tools_to_optional_params(optional_params=optional_params, tools=[_tool])
