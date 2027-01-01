@@ -11,10 +11,10 @@ from litellm.types.router import DeploymentPricing, PriceTier
 _RAW_PRICE_TIERS: Final = TypeAdapter(tuple[Mapping[str, object], ...])
 
 
-def _numeric_text(value: str) -> float | None:
+def _finite_float(value: float | str) -> float | None:
     try:
         parsed: Final = float(value)
-    except ValueError:
+    except (ValueError, OverflowError):
         return None
     return parsed if math.isfinite(parsed) else None
 
@@ -23,20 +23,24 @@ def _cost_value(value: object) -> float | None:
     match value:
         case bool():
             return None
-        case int() | float():
-            return float(value)
-        case str():
-            return _numeric_text(value)
+        case int() | float() | str():
+            return _finite_float(value)
         case _:
             return None
 
 
 def _cost_fields(fields: Mapping[str, object], token_uplift: float) -> Mapping[str, float]:
-    return {
-        name: cost * token_uplift if "token" in name else cost
-        for name, value in fields.items()
-        if "cost" in name and (cost := _cost_value(value)) is not None
-    }
+    result: dict[str, float] = {}
+    for name, value in fields.items():
+        if "cost" not in name:
+            continue
+        cost = _cost_value(value)
+        if cost is None:
+            continue
+        adjusted = cost * token_uplift if "token" in name else cost
+        if math.isfinite(adjusted):
+            result[name] = adjusted
+    return result
 
 
 def _price_tiers(tiered_pricing: object, token_uplift: float) -> tuple[PriceTier, ...]:
