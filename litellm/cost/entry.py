@@ -203,7 +203,8 @@ def _fireworks_responses_call_ignores_the_requested_tier(
     and its response names no tier, so only a tier the response reports is billed there."""
     return (
         is_responses_call(call_type, completion_response)
-        and get_provider_for_cost_calc(model, custom_llm_provider) == "fireworks_ai"
+        and (get_provider_for_cost_calc(model, custom_llm_provider) or serving_provider(completion_response, model))
+        == "fireworks_ai"
     )
 
 

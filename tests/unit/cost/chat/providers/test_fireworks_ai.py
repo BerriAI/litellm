@@ -159,6 +159,28 @@ def test_a_responses_call_that_only_requested_priority_is_billed_at_the_standard
     assert math.isclose(cost, expected_cost, rel_tol=1e-10), f"{call_type} requested={requested_tier} served={served_tier}"
 
 
+@pytest.mark.parametrize("hidden_provider", ["fireworks_ai", None])
+def test_a_responses_call_priced_from_the_response_alone_is_billed_at_the_standard_rates(hidden_provider: str | None):
+    """`completion_cost` given only the response and the request's priority tier finds Fireworks from the
+    response, so it must not bill the requested tier either."""
+    litellm.model_cost = {  # test-quality-ok: the restore_model_cost fixture returns litellm.model_cost to the original object after each test
+        **litellm.model_cost,
+        f"fireworks_ai/{PRIORITY_MODEL}": PRIORITY_TIER_ROW,
+    }
+    response: Final = ResponsesAPIResponse(
+        id="resp_test",
+        created_at=1700000000,
+        output=[],
+        model=f"fireworks_ai/{PRIORITY_MODEL}",
+        usage=ResponseAPIUsage(input_tokens=1000, output_tokens=200, total_tokens=1200),
+    )
+    response._hidden_params = {} if hidden_provider is None else {"custom_llm_provider": hidden_provider}
+
+    cost: Final = litellm.completion_cost(completion_response=response, optional_params={"service_tier": "priority"})
+
+    assert math.isclose(cost, STANDARD_COST, rel_tol=1e-10), f"hidden provider {hidden_provider}"
+
+
 OFF_PEAK_MODEL = "accounts/fireworks/models/off-peak-test"
 OFF_PEAK_WINDOW = "14:00-00:00"
 INSIDE_WINDOW = datetime(2026, 9, 3, 17, 25, tzinfo=timezone.utc)
