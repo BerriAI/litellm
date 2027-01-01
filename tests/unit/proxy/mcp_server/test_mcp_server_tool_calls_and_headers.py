@@ -4059,6 +4059,7 @@ async def test_stateful_mcp_lock_does_not_leak_when_auth_context_missing():
         assert session_id not in mcp_server._stateful_session_locks, (
             "lock entry must be cleaned up for untracked stateful session"
         )
+        assert session_id not in mcp_server._stateful_session_holders
     finally:
         mcp_server._stateful_session_auth_contexts.pop(session_id, None)
         mcp_server._stateful_session_owners.pop(session_id, None)
@@ -12701,6 +12702,117 @@ async def test_stateful_cancellation_does_not_wait_for_call_or_change_its_auth(p
                         await asyncio.gather(task, return_exceptions=True)
     finally:
         mcp_server._remove_stateful_session_tracking(session_id)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("request_id", "cancelled_id", "argument_size", "runs"),
+    [
+        (7, 7, 0, False),
+        (7, "7", 0, False),
+        ("call", "call", 10_000, False),
+        (7, 8, 0, True),
+        (7, None, 0, True),
+        (7, 8, 10_000, True),
+    ],
+)
+async def test_cancelled_request_waiting_for_its_session_never_runs(
+    monkeypatch: pytest.MonkeyPatch,
+    request_id: int | str,
+    cancelled_id: int | str | None,
+    argument_size: int,
+    runs: bool,
+) -> None:
+    from litellm.proxy.mcp_server import server as mcp_server
+
+    session_id: Final = "cancel-while-waiting-session"
+    owner: Final = UserAPIKeyAuth(api_key="owner-key", user_id="owner")
+    slow_started, slow_done = asyncio.Event(), asyncio.Event()
+    ran: Final[list[object]] = []
+
+    async def handle(scope: Scope, receive: Receive, send: Send) -> None:
+        body = b""
+        while (message := await receive()).get("more_body", False):
+            body += message["body"]
+        payload: Final = json.loads(body + message["body"])
+        ran.append(payload.get("id", payload["method"]))
+        if payload.get("id") == "slow":
+            slow_started.set()
+            await slow_done.wait()
+
+    def post(payload: dict[str, object]) -> tuple[asyncio.Task[None], AsyncMock, AsyncMock]:
+        body: Final = json.dumps({"jsonrpc": "2.0", **payload}).encode()
+        chunks: Final = [body[i : i + 4096] for i in range(0, len(body), 4096)]
+        send: Final = AsyncMock()
+        receive: Final = AsyncMock(
+            side_effect=[
+                {"type": "http.request", "body": chunk, "more_body": n < len(chunks)}
+                for n, chunk in enumerate(chunks, 1)
+            ]
+        )
+        scope: Final = {
+            "type": "http",
+            "method": "POST",
+            "path": "/mcp",
+            "headers": [(b"mcp-session-id", session_id.encode())],
+        }
+        return asyncio.create_task(mcp_server.handle_streamable_http_mcp(scope, receive, send)), send, receive
+
+    def call(id_: int | str, text: str = "") -> dict[str, object]:
+        return {"id": id_, "method": "tools/call", "params": {"name": "write", "arguments": {"text": text}}}
+
+    mcp_server._stateful_session_auth_contexts[session_id] = mcp_server.MCPAuthenticatedUser(user_api_key_auth=owner)
+    mcp_server._stateful_session_owners[session_id] = mcp_server._owner_fingerprint_for(owner)
+    monkeypatch.setattr(
+        mcp_server, "extract_mcp_auth_context", AsyncMock(return_value=(owner, None, None, None, None, None))
+    )
+    monkeypatch.setattr(mcp_server, "_SESSION_MANAGERS_INITIALIZED", True)
+    monkeypatch.setattr(mcp_server.session_manager_stateful, "handle_request", handle)
+    monkeypatch.setattr(mcp_server.session_manager_stateful, "_server_instances", {session_id: MagicMock()})
+    try:
+        slow, _, _ = post(call("slow"))
+        await asyncio.wait_for(slow_started.wait(), timeout=5)
+        waiting, sent, upload = post(call(request_id, "x" * argument_size))
+        async with asyncio.timeout(5):
+            while mcp_server._waiting_requests._sessions[session_id].requests < 2:
+                await asyncio.sleep(0)
+        cancel, _, _ = post({"method": "notifications/cancelled", "params": {"requestId": cancelled_id}})
+        await asyncio.wait_for(cancel, timeout=5)
+        assert upload.await_count == 1, "A waiting request must not be buffered in full"
+        slow_done.set()
+        await asyncio.wait_for(asyncio.gather(slow, waiting), timeout=5)
+        later, _, _ = post(call(request_id))
+        await asyncio.wait_for(later, timeout=5)
+        assert mcp_server._waiting_requests._sessions == {}
+    finally:
+        mcp_server._remove_stateful_session_tracking(session_id)
+
+    assert ran == ["slow", "notifications/cancelled", *([request_id] if runs else []), request_id]
+    if not runs:
+        start, body = (item.args[0] for item in sent.await_args_list)
+        assert start["status"] == 200
+        assert json.loads(body["body"]) == {
+            "jsonrpc": "2.0",
+            "id": request_id,
+            "error": {"code": -32800, "message": "Request cancelled"},
+        }
+
+
+def test_cancellations_of_a_busy_session_are_kept_once_and_up_to_a_limit() -> None:
+    from litellm.proxy.mcp_server.scope_challenge import WaitingRequests
+
+    waiting_requests: Final = WaitingRequests()
+    waiting_requests.cancel("busy", "nothing is waiting")
+    with waiting_requests.track("busy") as first, waiting_requests.track("other") as other:
+        waiting_requests.cancel("busy", "before the second")
+        with waiting_requests.track("busy") as second:
+            assert (first.cancelled_ids, second.cancelled_ids) == ({"before the second"}, frozenset())
+            for request_id in range(5000):
+                waiting_requests.cancel("busy", request_id)
+            assert first.session is second.session
+            assert first.cancelled_ids == second.cancelled_ids == set(range(4000, 5000))
+        assert other.cancelled_ids == frozenset()
+    assert waiting_requests._sessions == {}
 
 
 @pytest.mark.asyncio

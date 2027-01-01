@@ -92,11 +92,15 @@ from litellm.proxy.mcp_server.scope_challenge import (
     HELD_READ_METHODS,
     LISTING_METHODS,
     SCOPE_RESPONSE_KEY,
+    MCPHeaderDeadline,
     OAuthScopeResponse,
+    WaitingRequests,
     finish_scope_response,
+    header_deadline,
     is_listing_request,
     is_tool_call_request,
     request_method,
+    session_turn,
 )
 from litellm.proxy.mcp_server.single_server_names import HiddenPrefix, hidden_prefix, hide_server_prefix
 from litellm.proxy.mcp_server.ui_session_utils import (
@@ -583,6 +587,8 @@ if MCP_AVAILABLE:
     from mcp.server.lowlevel.server import NotificationOptions
     from mcp.server.lowlevel.server import Server as MCPProtocolServer
     from mcp.server.models import InitializationOptions
+    from mcp.server.streamable_http import REQUEST_CANCELLED
+    from mcp.shared.dispatcher import as_request_id, coerce_request_id
     from mcp.shared.exceptions import MCPError
     from mcp.shared.inbound import InboundLadderRejection, classify_inbound_request, find_duplicated_routing_header
     from mcp.types import (
@@ -781,6 +787,8 @@ if MCP_AVAILABLE:
     # auth headers / mcp_servers / oauth state while in-flight callbacks are
     # still reading the shared object.
     _stateful_session_locks: Final[dict[str, asyncio.Lock]] = {}
+    _stateful_session_holders: Final[dict[str, MCPHeaderDeadline]] = {}  # mutable-ok: dropped with the lock
+    _waiting_requests: Final = WaitingRequests()
     _stateful_session_active_request_counts: Final[dict[str, int]] = {}
     _stateful_session_client_info: Final[dict[str, Implementation]] = {}  # mutable-ok: cleared on session teardown
     _admin_terminated_session_ids: Final[dict[str, float]] = {}  # mutable-ok: admin-closed id -> last replay
@@ -801,6 +809,7 @@ if MCP_AVAILABLE:
         _stateful_session_auth_context_last_seen.pop(session_id, None)
         _stateful_session_owners.pop(session_id, None)
         _stateful_session_locks.pop(session_id, None)
+        _stateful_session_holders.pop(session_id, None)
         _stateful_session_active_request_counts.pop(session_id, None)
         _stateful_session_client_info.pop(session_id, None)
         operations.global_mcp_server_manager.release_upstream_sessions(session_id)
@@ -3155,10 +3164,25 @@ if MCP_AVAILABLE:
                         _remove_stateful_session_tracking(session_id)
 
             try:
-                if session_lock is not None:
-                    async with session_lock:
-                        await _dispatch()
+                if session_lock is not None and session_id is not None:
+                    with _waiting_requests.track(session_id) as waiting:
+                        async with session_turn(
+                            session_lock, _stateful_session_holders, session_id, header_deadline(scope)
+                        ):
+                            # Read in full only now: the routing peek can cut off a large request before its id.
+                            request_id: Final = (
+                                _request_id(await peek.full_body())
+                                if peek is not None and waiting.cancelled_ids
+                                else None
+                            )
+                            if request_id is not None and coerce_request_id(request_id) in waiting.cancelled_ids:
+                                await _cancelled_response(request_id)(scope, receive, send)
+                            else:
+                                await _dispatch()
                 else:
+                    cancelled_id: Final = _cancelled_request_id(body) if is_cancellation else None
+                    if session_id and cancelled_id is not None:
+                        _waiting_requests.cancel(session_id, coerce_request_id(cancelled_id))
                     await _dispatch()
             finally:
                 for active_request_session_id in active_request_session_ids:
@@ -3175,6 +3199,7 @@ if MCP_AVAILABLE:
                     # so locks for untracked sessions must be dropped here.
                     if active_request_count <= 0 and active_request_session_id not in _stateful_session_auth_contexts:
                         _stateful_session_locks.pop(active_request_session_id, None)
+                        _stateful_session_holders.pop(active_request_session_id, None)
         except MCPUpstreamAuthError as e:
             # Upstream delegated auth returned 401; surface it to the client so
             # standards-compliant MCP clients trigger the upstream OAuth flow.
@@ -3484,6 +3509,23 @@ if MCP_AVAILABLE:
         if not use_stateful or not session_id or method not in ("POST", "DELETE") or is_response or is_cancellation:
             return None
         return _stateful_session_locks.setdefault(session_id, asyncio.Lock())
+
+    def _request_id(body: bytes) -> str | int | None:
+        try:
+            return as_request_id(TypeAdapter(dict[str, object]).validate_json(body).get("id"))
+        except ValueError:
+            return None
+
+    def _cancelled_request_id(body: bytes) -> str | int | None:
+        from mcp.types import CancelledNotification
+
+        return CancelledNotification.model_validate_json(body).params.request_id
+
+    def _cancelled_response(request_id: str | int) -> Response:
+        error: Final = JSONRPCError(
+            jsonrpc="2.0", id=request_id, error=ErrorData(code=REQUEST_CANCELLED, message="Request cancelled")
+        )
+        return Response(error.model_dump_json(by_alias=True, exclude_unset=True), media_type="application/json")
 
     def _is_cancellation_notification(body: bytes) -> bool:
         try:

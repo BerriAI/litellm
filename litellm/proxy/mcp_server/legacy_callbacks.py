@@ -1,5 +1,5 @@
 from collections.abc import Mapping
-from typing import TYPE_CHECKING, Final, Protocol
+from typing import TYPE_CHECKING, Final, Literal, Protocol
 
 import httpx2
 from mcp.client.session import ClientRequestContext
@@ -12,6 +12,7 @@ from mcp.types import (
     ErrorData,
     RequestParamsMeta,
 )
+from starlette.requests import Request
 
 from litellm.constants import MCP_CLIENT_TIMEOUT
 from litellm.proxy._types import UserAPIKeyAuth
@@ -22,6 +23,7 @@ from litellm.proxy.mcp_server.scope_challenge import (
     FORWARDED_TOKEN_METHODS,
     LISTING_METHODS,
     OAuthScopeResponse,
+    header_deadline,
     request_method,
     scope_response_from_request,
 )
@@ -125,6 +127,18 @@ def get_scope_response() -> OAuthScopeResponse | None:
 
 def get_client_meta_for_upstream(server: MCPServer) -> RequestParamsMeta | None:
     return client_meta_for_upstream(server, get_active_mcp_request_ctx())
+
+
+def extend_header_deadline(method: Literal["tools/call", "tools/list"], timeout: float) -> None:
+    context: Final = get_active_mcp_request_ctx()
+    if context is None or context.method != method:
+        return
+    request: Final = context.request
+    if not isinstance(request, Request):
+        return
+    deadline: Final = header_deadline(request.scope)
+    if deadline is not None:
+        deadline.extend(timeout, listing=method == "tools/list")
 
 
 def get_listing_scope_response() -> OAuthScopeResponse | None:
