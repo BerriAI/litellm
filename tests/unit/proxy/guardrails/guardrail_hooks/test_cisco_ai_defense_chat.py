@@ -1,5 +1,6 @@
 import asyncio
 import itertools
+import json
 from typing import Final, Literal
 
 import httpx
@@ -3572,6 +3573,129 @@ class TestCiscoAIDefenseRedactAction:
             )
 
         assert data[system_field] == "Policy includes SSN [REDACTED]."
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("action", ("block", "monitor"))
+    async def test_anthropic_redacts_each_system_block_and_preserves_metadata(self, action):
+        g = _make_guardrail(event_hook="pre_call", on_flagged_action=action)
+        email = "user@example.com"
+        phone = "+1 (202) 555-0147"
+        system = [
+            {"type": "text", "text": "Café policy."},
+            {"type": "text", "text": f"Contact {email}.", "cache_control": {"type": "ephemeral"}},
+            {"type": "text", "text": ""},
+            {"type": "text", "text": f"Callback {phone}."},
+        ]
+        history = [{"role": "user", "content": "Please acknowledge."}]
+        data = {"system": system, "messages": history}
+        inspected = " ".join(block["text"] for block in system if block["text"])
+        verdict = _mock_inspect_response(
+            {
+                "action": "Redact",
+                "redacted_content": json.dumps(
+                    [
+                        {
+                            "role": "assistant",
+                            "content": inspected.replace(email, "[EMAIL]").replace(phone, "[PHONE_NUMBER]"),
+                        },
+                        *history,
+                    ]
+                ),
+                "detected_spans": [
+                    {
+                        "message_index": "0",
+                        "start_index": str(inspected.index(value)),
+                        "end_index": str(inspected.index(value) + len(value)),
+                        "content_part_index": None,
+                    }
+                    for value in (phone, email)
+                ],
+            }
+        )
+        post = AsyncMock(return_value=verdict)
+        with _patch_inspection_post(g, post):
+            result = await g.async_pre_call_hook(
+                user_api_key_dict=UserAPIKeyAuth(),
+                cache=DualCache(),
+                data=data,
+                call_type="anthropic_messages",
+            )
+        assert post.call_args.kwargs["json"]["messages"] == [{"role": "system", "content": inspected}, *history]
+        assert result["system"] == [
+            system[0],
+            {**system[1], "text": "Contact [EMAIL]."},
+            system[2],
+            {**system[3], "text": "Callback [PHONE_NUMBER]."},
+        ]
+        assert result["messages"] == history
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("skip_system", (False, True))
+    async def test_anthropic_user_redaction_preserves_multiblock_system_prompt(self, monkeypatch, skip_system):
+        monkeypatch.setattr(litellm, "skip_system_message_in_guardrail", skip_system)
+        g = _make_guardrail(event_hook="pre_call")
+        system = [{"type": "text", "text": "Be brief."}, {"type": "text", "text": "Use plain language."}]
+        system_messages = [] if skip_system else [{"role": "system", "content": "Be brief. Use plain language."}]
+        user = {"role": "user", "content": "Email user@example.com."}
+        masked = {**user, "content": "Email [EMAIL]."}
+        data = {"system": system, "messages": [user]}
+        verdict = _mock_inspect_response(
+            {
+                "action": "Redact",
+                "redacted_content": json.dumps([*system_messages, masked]),
+                "detected_spans": [
+                    {
+                        "message_index": str(len(system_messages)),
+                        "start_index": "6",
+                        "end_index": str(6 + len("user@example.com")),
+                    }
+                ],
+            }
+        )
+        post = AsyncMock(return_value=verdict)
+        with _patch_inspection_post(g, post):
+            result = await g.async_pre_call_hook(
+                user_api_key_dict=UserAPIKeyAuth(), cache=DualCache(), data=data, call_type="anthropic_messages"
+            )
+        assert post.call_args.kwargs["json"]["messages"] == [*system_messages, user]
+        assert result["system"] == system
+        assert result["messages"] == [masked]
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("case", ("missing", "crosses_blocks", "outside_span", "missing_user_turn"))
+    async def test_anthropic_multiblock_redaction_blocks_unmappable_verdicts(self, case):
+        g = _make_guardrail(event_hook="pre_call", on_flagged_action="monitor")
+        email = "user@example.com"
+        system = [{"type": "text", "text": "Keep this."}, {"type": "text", "text": f"Contact {email}."}]
+        user = {"role": "user", "content": "Please acknowledge."}
+        data = {"system": system, "messages": [user]}
+        original = " ".join(block["text"] for block in system)
+        start = original.index(email)
+        spans = (
+            []
+            if case == "missing"
+            else [
+                {
+                    "message_index": "0",
+                    "start_index": str(5 if case == "crosses_blocks" else start),
+                    "end_index": str(start + len(email)),
+                }
+            ]
+        )
+        masked = "Keep [EMAIL]." if case == "crosses_blocks" else original.replace(email, "[EMAIL]")
+        if case == "outside_span":
+            masked = masked.replace("Keep", "Drop")
+        messages = [{"role": "system", "content": masked}, *([] if case == "missing_user_turn" else [user])]
+        verdict = _mock_inspect_response(
+            {"action": "Redact", "redacted_content": json.dumps(messages), "detected_spans": spans}
+        )
+        with _patch_inspection_post(g, AsyncMock(return_value=verdict)):
+            with pytest.raises(HTTPException) as error:
+                await g.async_pre_call_hook(
+                    user_api_key_dict=UserAPIKeyAuth(), cache=DualCache(), data=data, call_type="anthropic_messages"
+                )
+        assert error.value.status_code == 400
+        assert [block["text"] for block in data["system"]] == ["Keep this.", f"Contact {email}."]
 
     @pytest.mark.asyncio
     async def test_during_call_redaction_blocks_instead_of_rewriting_sent_request(self):

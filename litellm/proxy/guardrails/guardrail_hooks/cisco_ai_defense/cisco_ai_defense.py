@@ -21,10 +21,11 @@ import asyncio
 import json
 import os
 import re
+from bisect import bisect_right
 from collections.abc import AsyncIterator, Mapping, Sequence
 from dataclasses import dataclass, replace
 from datetime import datetime, timezone
-from itertools import chain, pairwise
+from itertools import accumulate, chain, pairwise
 from typing import TYPE_CHECKING, Final, Literal
 
 import httpx
@@ -82,6 +83,7 @@ if TYPE_CHECKING:
 
 CISCO_DEFAULT_API_BASE: Final = "https://us.api.inspect.aidefense.security.cisco.com"
 _DECODED_JSON: Final = TypeAdapter(object)
+_REDACTION_MASK: Final = re.compile(r"\[[A-Z][A-Z0-9_ ]{0,63}\]")
 CISCO_CHAT_INSPECT_PATH: Final = "/api/v1/inspect/chat"
 CISCO_MCP_INSPECT_PATH: Final = "/api/v1/inspect/mcp"
 CISCO_API_KEY_HEADER: Final = "X-Cisco-AI-Defense-API-Key"
@@ -144,6 +146,7 @@ class _CiscoVerdict:
     sanitized_messages: list[dict[str, object]] | None = None
     sanitized_mcp_arguments: dict[str, object] | None = None
     sanitized_mcp_payload: Mapping[str, object] | None = None
+    detected_spans: Sequence[object] = ()
 
 
 class CiscoAIDefenseGuardrailMissingSecrets(Exception):
@@ -1183,6 +1186,7 @@ class CiscoAIDefenseGuardrail(CiscoAIDefenseMcpMixin, CustomGuardrail):
             ),
             sanitized_mcp_arguments=self._extract_sanitized_mcp_arguments(verdict_dict),
             sanitized_mcp_payload=self._extract_sanitized_mcp_payload(verdict_dict),
+            detected_spans=as_object_list(verdict_dict.get("detected_spans")) or (),
         )
 
         action_raw: Final = verdict_dict.get("action")
@@ -1604,6 +1608,7 @@ class CiscoAIDefenseGuardrail(CiscoAIDefenseMcpMixin, CustomGuardrail):
                     for position in self._reply_positions(context.message_order, len(sanitized_messages))
                 ],
                 call_type=context.call_type,
+                detected_spans=verdict.detected_spans,
             )
         if context.surface == "chat" and context.direction == "output":
             return self._redact_chat_output(
@@ -1801,6 +1806,7 @@ class CiscoAIDefenseGuardrail(CiscoAIDefenseMcpMixin, CustomGuardrail):
         sanitized_messages: Sequence[Mapping[str, object]] | None,
         *,
         call_type: str | None = None,
+        detected_spans: Sequence[object] = (),
     ) -> bool:
         """Rewrite chat request input (``messages`` or ``input``)."""
         uses_input: Final = "input" in request_data and "messages" not in request_data
@@ -1808,6 +1814,17 @@ class CiscoAIDefenseGuardrail(CiscoAIDefenseMcpMixin, CustomGuardrail):
         is_anthropic_messages: Final = self._is_anthropic_messages_request(call_type)
         system_field: Final = "system" if is_anthropic_messages else "instructions"
         skip_system_message: Final = effective_skip_system_message_for_guardrail(self)
+        if is_anthropic_messages and not skip_system_message:
+            system_parts: Final = as_object_list(request_data.get("system")) or ()
+            block_text: Final = tuple(
+                (index, block, text)
+                for index, block in enumerate(system_parts)
+                if is_str_keyed_dict(block) and block.get("type") == "text" and (text := str_param(block, "text"))
+            )
+            if len(block_text) > 1:
+                return self._redact_anthropic_system_blocks(
+                    request_data, system_parts, block_text, sanitized_messages, detected_spans
+                )
         has_system_content: Final = (
             bool(self._normalize_message_content(request_data.get(system_field))) and not skip_system_message
         )
@@ -1864,6 +1881,87 @@ class CiscoAIDefenseGuardrail(CiscoAIDefenseMcpMixin, CustomGuardrail):
                 return False
             return self._rewrite_single_chat_user_message(request_data, sanitized_text)
         return False
+
+    @classmethod
+    def _redact_anthropic_system_blocks(
+        cls,
+        request_data: dict[str, object],  # mutable-ok: the pre-call hook forwards this request object
+        system_parts: Sequence[object],
+        blocks: Sequence[tuple[int, Mapping[str, object], str]],
+        sanitized_messages: Sequence[Mapping[str, object]] | None,
+        detected_spans: Sequence[object],
+    ) -> bool:
+        if not sanitized_messages or not cls._matches_instruction_message(sanitized_messages[0], allow_assistant=True):
+            return False
+        masked_text: Final = str_param(sanitized_messages[0], "content")
+        text_blocks: Final = tuple(text for _, _, text in blocks)
+        original_text: Final = " ".join(text_blocks)
+        if masked_text is None or original_text != cls._normalize_message_content(request_data.get("system")):
+            return False
+
+        # The combined system prompt is the first inspection message, including after role sorting.
+        boundaries: Final = tuple(accumulate((len(text) + 1 for text in text_blocks), initial=0))
+        spans: Final = cls._flat_system_spans(detected_spans)
+        if spans is None or any(
+            end > len(original_text) or end >= boundaries[bisect_right(boundaries, start)] for start, end in spans
+        ):
+            return False
+        shifts: Final = cls._verified_system_mask_shifts(original_text, masked_text, spans)
+        if shifts is None:
+            return False
+        end_offsets: Final = tuple(end for _, end in spans)
+        projected: Final = (
+            (start + shifts[bisect_right(end_offsets, start)], end + shifts[bisect_right(end_offsets, end)])
+            for start, end in zip(boundaries, (boundary - 1 for boundary in boundaries[1:]))
+        )
+        replacements: Final = {
+            index: {**block, "text": masked_text[start:end]}
+            for (index, block, _), (start, end) in zip(blocks, projected)
+        }
+        messages: Final = cls._merge_redacted_messages(request_data.get("messages"), sanitized_messages[1:])
+        if messages is None:
+            return False
+        request_data.update(
+            system=[replacements.get(index, part) for index, part in enumerate(system_parts)],
+            messages=messages,
+        )
+        return True
+
+    @classmethod
+    def _flat_system_spans(cls, detected_spans: Sequence[object]) -> tuple[tuple[int, int], ...] | None:
+        system_spans: Final = tuple(
+            finding
+            for finding in detected_spans
+            if is_str_keyed_dict(finding) and cls._message_position(finding.get("message_index")) == 0
+        )
+        if any(finding.get("content_part_index") is not None for finding in system_spans):
+            return None
+        offsets: Final = tuple(
+            (cls._message_position(finding.get("start_index")), cls._message_position(finding.get("end_index")))
+            for finding in system_spans
+        )
+        valid_spans: Final = tuple(
+            (start, end) for start, end in offsets if start is not None and end is not None and start < end
+        )
+        return tuple(sorted(set(valid_spans))) if len(valid_spans) == len(offsets) else None
+
+    @staticmethod
+    def _verified_system_mask_shifts(
+        original: str, masked: str, spans: Sequence[tuple[int, int]]
+    ) -> tuple[int, ...] | None:
+        """Verify the exact verdict text and track the offset shift after each mask."""
+        shifts: Final = [0]
+        original_offset = 0  # rebind-ok: each validated span advances the original text cursor
+        for start, end in spans:
+            if start < original_offset or not masked.startswith(
+                original[original_offset:start], original_offset + shifts[-1]
+            ):
+                return None
+            if not (mask := _REDACTION_MASK.match(masked, start + shifts[-1])) or original[start:end] == mask.group():
+                return None
+            shifts.append(mask.end() - end)
+            original_offset = end
+        return tuple(shifts) if masked[original_offset + shifts[-1] :] == original[original_offset:] else None
 
     @classmethod
     def _merge_redacted_messages(
