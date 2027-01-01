@@ -4,6 +4,7 @@
 - Authenticate with a bearer token, never treat `x-api-key` as an OpenRouter credential
 - Keep cache TTLs, routing fields, metadata, and provider usage extensions
 - Strip first-party billing system blocks using the Anthropic helper
+- A Claude model gets no thinking block it cannot verify, through the Anthropic strip, as Python's chat adapter drops them for an OpenRouter Claude deployment. Every other model gets each block and signature as it came
 
 # references
 

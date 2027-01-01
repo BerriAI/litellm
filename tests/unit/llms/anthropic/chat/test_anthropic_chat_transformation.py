@@ -1,8 +1,10 @@
+import base64
 import copy
 import itertools
 import json
 import logging
 import sys
+import uuid
 from collections import deque
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass
@@ -35,9 +37,10 @@ from litellm.litellm_core_utils.get_model_cost_map import (
     ModelCostMapReloaded,
     install_model_cost_map,
 )
-from litellm.litellm_core_utils.prompt_templates.factory import anthropic_messages_pt
+from litellm.litellm_core_utils.prompt_templates.factory import EMPTY_TEXT_PLACEHOLDER, anthropic_messages_pt
 from litellm.litellm_core_utils.prompt_templates.mid_conversation_system import message_field, parts_of
 from litellm.litellm_core_utils.prompt_templates.reasoning_utils import (
+    MISTRAL_THINKING_SIGNATURE,
     encrypted_reasoning_signature,
 )
 from litellm.llms.anthropic.chat import ModelResponseIterator
@@ -58,6 +61,7 @@ from litellm.llms.bedrock.chat.invoke_transformations.anthropic_claude_transform
     AmazonAnthropicClaudeConfig,
 )
 from litellm.llms.bedrock.claude_platform.transformation import BedrockClaudePlatformConfig
+from litellm.llms.opencode.chat.transformation import OpenCodeGoMessagesChatConfig, OpenCodeMessagesChatConfig
 from litellm.llms.vertex_ai.vertex_ai_partner_models.anthropic.transformation import (
     VertexAIAnthropicConfig,
 )
@@ -14696,7 +14700,7 @@ def test_non_claude_anthropic_protocol_host_gets_the_earlier_turns_reasoning_wit
     ]
 
 
-@pytest.mark.parametrize(
+_CLAUDE_SIGNATURE_CHECKING_TARGETS: Final = pytest.mark.parametrize(
     ("config", "model", "litellm_params"),
     [
         pytest.param(AnthropicConfig(), "claude-sonnet-5-5", {}, id="anthropic_api"),
@@ -14724,6 +14728,9 @@ def test_non_claude_anthropic_protocol_host_gets_the_earlier_turns_reasoning_wit
         pytest.param(VertexAIAnthropicConfig(), "claude-sonnet-5-5", {}, id="vertex_ai"),
     ],
 )
+
+
+@_CLAUDE_SIGNATURE_CHECKING_TARGETS
 @pytest.mark.parametrize(
     "reasoning",
     [_REASONING_CONTENT_ONLY, _UNSIGNED_THINKING_BLOCKS],
@@ -14735,6 +14742,166 @@ def test_claude_signature_checking_target_never_gets_unsigned_reasoning(
     content: Final = _replayed_assistant_content(config, model, reasoning, litellm_params)
 
     assert [block["type"] for block in content] == ["tool_use"]
+
+
+_OTHER_PROVIDER_SIGNATURES: Final = (
+    pytest.param("c5" * 32, id="minimax_hex_digest"),
+    pytest.param(str(uuid.uuid5(uuid.NAMESPACE_DNS, "deepseek.com")), id="deepseek_uuid"),
+    pytest.param(MISTRAL_THINKING_SIGNATURE, id="mistral_placeholder"),
+)
+_CLAUDE_SIGNED_THINKING: Final = MappingProxyType(
+    {
+        "type": "thinking",
+        "thinking": "Claude's own plan.",
+        "signature": base64.b64encode(bytes(range(256)) * 3).decode(),
+    }
+)
+_PARIS_TOOL_USE: Final = MappingProxyType(
+    {"type": "tool_use", "id": "call_1", "name": "get_weather", "input": {"city": "Paris"}}
+)
+
+
+def _thinking_signed_with(signature: str) -> dict[str, object]:
+    return {"type": "thinking", "thinking": _EARLIER_REASONING, "signature": signature}
+
+
+@pytest.mark.parametrize(
+    ("config", "model", "litellm_params"),
+    [
+        pytest.param(AnthropicConfig(), "claude-sonnet-5-5", {}, id="anthropic_api"),
+        pytest.param(AnthropicConfig(), "sonnet-alias", {"base_model": "claude-sonnet-5-5"}, id="claude_base_model"),
+        pytest.param(
+            AmazonAnthropicClaudeConfig(),
+            "arn:aws:bedrock:us-east-1:123456789012:application-inference-profile/abc123",
+            {},
+            id="bedrock_inference_profile_arn",
+        ),
+        pytest.param(
+            AzureAnthropicConfig(),
+            "prod-sonnet",
+            {"api_base": "https://example.services.ai.azure.com/anthropic"},
+            id="azure_deployment_name",
+        ),
+        pytest.param(VertexAIAnthropicConfig(), "claude-sonnet-5-5", {}, id="vertex_ai"),
+        pytest.param(OpenCodeMessagesChatConfig(), "claude-haiku-5-5", {}, id="opencode_zen"),
+        pytest.param(OpenCodeGoMessagesChatConfig(), "claude-haiku-5-5", {}, id="opencode_go"),
+    ],
+)
+@pytest.mark.parametrize("signature", _OTHER_PROVIDER_SIGNATURES)
+def test_claude_signature_checking_target_never_gets_thinking_another_provider_signed(
+    config: AnthropicConfig, model: str, litellm_params: Mapping[str, object], signature: str
+) -> None:
+    reasoning: Final = {"thinking_blocks": [_thinking_signed_with(signature), dict(_CLAUDE_SIGNED_THINKING)]}
+
+    content: Final = _replayed_assistant_content(config, model, reasoning, litellm_params)
+
+    assert content == [dict(_CLAUDE_SIGNED_THINKING), dict(_PARIS_TOOL_USE)]
+
+
+@pytest.mark.parametrize(
+    ("model", "api_base"),
+    [
+        pytest.param("MiniMax-M3", "https://api.minimax.io/anthropic", id="minimax"),
+        pytest.param("deepseek-v4-pro", _DEEPSEEK_ANTHROPIC_API_BASE, id="deepseek"),
+        pytest.param("claude-sonnet-5-6", "https://api.minimax.io/anthropic", id="claude_name_on_minimax"),
+        pytest.param("claude-sonnet-5-6", "https://litellm.gateway.example.com", id="claude_name_behind_a_gateway"),
+    ],
+)
+@pytest.mark.parametrize("signature", _OTHER_PROVIDER_SIGNATURES)
+def test_anthropic_compatible_host_gets_its_signed_thinking_back_with_the_signature(
+    model: str, api_base: str, signature: str
+) -> None:
+    thinking: Final = _thinking_signed_with(signature)
+
+    content: Final = _replayed_assistant_content(
+        AnthropicConfig(), model, {"thinking_blocks": [thinking]}, {"api_base": api_base}
+    )
+
+    assert content == [thinking, dict(_PARIS_TOOL_USE)]
+
+
+def _answer_left_empty_after_thinking_signed_with(signature: str) -> list[AllMessageValues]:
+    return [
+        {"role": "user", "content": "Plan the trip."},
+        {
+            "role": "assistant",
+            "content": [_thinking_signed_with(signature), {"type": "text", "text": ""}],
+        },
+        {"role": "user", "content": "Go on."},
+    ]
+
+
+@pytest.mark.parametrize("signature", _OTHER_PROVIDER_SIGNATURES)
+def test_claude_gets_the_placeholder_for_an_answer_left_empty_once_another_providers_thinking_is_dropped(
+    signature: str,
+) -> None:
+    request: Final = AnthropicConfig().transform_request(
+        model="claude-sonnet-5-6",
+        messages=_answer_left_empty_after_thinking_signed_with(signature),
+        optional_params={"max_tokens": 1024},
+        litellm_params={},
+        headers={},
+    )
+
+    assert request["messages"][1] == {
+        "role": "assistant",
+        "content": [{"type": "text", "text": EMPTY_TEXT_PLACEHOLDER}],
+    }
+
+
+@pytest.mark.parametrize("model", ["claude-sonnet-5-5", "claude-sonnet-5-6"])
+@pytest.mark.parametrize("signature", _OTHER_PROVIDER_SIGNATURES)
+def test_a_system_message_before_a_reply_left_empty_by_the_drop_never_lands_before_a_user_turn(
+    model: str, signature: str
+) -> None:
+    request: Final = AnthropicConfig().transform_request(
+        model=model,
+        messages=[
+            {"role": "user", "content": "Plan the trip."},
+            {"role": "system", "content": "Answer in French."},
+            {"role": "assistant", "content": None, "thinking_blocks": [_thinking_signed_with(signature)]},
+            {"role": "user", "content": "Go on."},
+        ],
+        optional_params={"max_tokens": 1024},
+        litellm_params={},
+        headers={},
+    )
+
+    sent: Final = request["messages"]
+    assert [message["role"] for message in sent] == ["user", "user"]
+    assert {"type": "text", "text": "Answer in French."} in sent[0]["content"]
+
+
+@pytest.mark.parametrize("signature", _OTHER_PROVIDER_SIGNATURES)
+def test_minimax_gets_its_signed_thinking_without_the_empty_answer_after_it(signature: str) -> None:
+    request: Final = AnthropicConfig().transform_request(
+        model="MiniMax-M3",
+        messages=_answer_left_empty_after_thinking_signed_with(signature),
+        optional_params={"max_tokens": 1024},
+        litellm_params={"api_base": "https://api.minimax.io/anthropic"},
+        headers={},
+    )
+
+    assert request["messages"][1] == {"role": "assistant", "content": [_thinking_signed_with(signature)]}
+
+
+@pytest.mark.parametrize("signature", _OTHER_PROVIDER_SIGNATURES)
+def test_claude_tool_turn_whose_only_thinking_another_provider_signed_goes_out_with_thinking_off(
+    signature: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(litellm, "modify_params", True)
+    question, tool_turn, tool_result = _tool_loop_replaying({"content": [_thinking_signed_with(signature)]})
+
+    request: Final = AnthropicConfig().transform_request(
+        model="claude-sonnet-5-6",
+        messages=[question, tool_turn, tool_result],
+        optional_params={"max_tokens": 4096, "thinking": {"type": "enabled", "budget_tokens": 1024}},
+        litellm_params={},
+        headers={},
+    )
+
+    assert "thinking" not in request
+    assert request["messages"][1]["content"] == [dict(_PARIS_TOOL_USE)]
 
 
 @pytest.mark.parametrize(

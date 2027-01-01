@@ -1,5 +1,6 @@
 use crate::anthropic::messages::transformation::{
     ANTHROPIC_MESSAGES_CONFIG, retry_anthropic_messages_after_http_error,
+    strip_unverifiable_thinking_for_claude,
 };
 use litellm_auth::CredentialPlacement;
 use litellm_host::interceptors::RetriedRequest;
@@ -111,8 +112,9 @@ impl MessagesDialect for OpenRouterMessagesConfig {
     fn transform_anthropic_messages_request(
         &self,
         request: MessagesRequest,
-        _context: &MessagesTransformContext,
+        context: &MessagesTransformContext,
     ) -> Result<MessagesRequest, Error> {
+        let request = strip_unverifiable_thinking_for_claude(request, context);
         Ok(MessagesRequest {
             params: MessagesOptionalParams {
                 system: request

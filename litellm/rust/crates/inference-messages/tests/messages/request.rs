@@ -1,4 +1,7 @@
 use litellm_auth::VertexParams;
+use litellm_llms::anthropic::common_utils::{
+    ENCRYPTED_REASONING_SIGNATURE_PREFIX, MISTRAL_THINKING_SIGNATURE,
+};
 use litellm_llms::base_llm::messages::context::{MessagesModelCapabilities, SupportedEffortTiers};
 use litellm_llms_types::{
     headers::{ProviderSpecificHeader, ProviderSpecificHeaders},
@@ -1551,13 +1554,20 @@ async fn an_env_anthropic_base_gets_the_callers_tool_use_ids_for_a_model_that_is
 #[case::minimax("minimax")]
 #[case::tencent("tencent")]
 #[tokio::test]
-async fn unsigned_thinking_is_replayed_to_an_anthropic_compatible_provider(
+async fn an_anthropic_compatible_provider_gets_its_own_thinking_back_as_it_came(
     call: MessagesCall,
     #[case] provider: &str,
+    #[values(
+        String::new(),
+        "c5".repeat(32),
+        ["74784af0", "baa0", "4a5e", "9d0c", "3f1e2d3c4b5a"].join("-"),
+        MISTRAL_THINKING_SIGNATURE.to_owned()
+    )]
+    signature: String,
 ) {
     let upstream = upstream([message_response()]).await;
     let history = json!([{"role": "assistant", "content": [
-        {"type": "thinking", "thinking": "Read it first.", "signature": ""},
+        {"type": "thinking", "thinking": "Read it first.", "signature": signature},
         {"type": "text", "text": "kept"}
     ]}]);
 
@@ -1573,6 +1583,143 @@ async fn unsigned_thinking_is_replayed_to_an_anthropic_compatible_provider(
     .await;
 
     assert_eq!(only_request(&upstream).await.json()["messages"], history);
+}
+
+fn claude_signed_thinking() -> Value {
+    use base64::Engine;
+    let signature = base64::engine::general_purpose::STANDARD
+        .encode((0..=u8::MAX).cycle().take(768).collect::<Vec<u8>>());
+    json!({"type": "thinking", "thinking": "Claude's own plan.", "signature": signature})
+}
+
+fn open_model_thinking(signature: &str) -> Value {
+    json!({"type": "thinking", "thinking": "Read it first.", "signature": signature})
+}
+
+fn turns_replaying(thinking: &[Value]) -> Value {
+    let answer = json!({"type": "text", "text": "kept"});
+    json!([
+        {"role": "user", "content": "plan it"},
+        {"role": "assistant", "content": thinking.iter().cloned().chain([answer]).collect::<Vec<_>>()},
+        {"role": "user", "content": "go on"}
+    ])
+}
+
+fn untranslated_route(
+    call: MessagesCall,
+    provider: &str,
+    api_base: String,
+    model: &str,
+    base_model: Option<&str>,
+    messages: &Value,
+) -> MessagesCall {
+    MessagesCall {
+        custom_llm_provider: Some(provider.into()),
+        api_key: Some("sk".into()),
+        api_base: Some(api_base),
+        shaping: MessagesShaping {
+            settings: MessagesSettings {
+                base_model: base_model.map(str::to_owned),
+                ..MessagesSettings::default()
+            },
+            ..MessagesShaping::default()
+        },
+        ..with_fields(call, json!({"model": model, "messages": messages}))
+    }
+}
+
+#[rstest]
+#[case::claude_name("anthropic/claude-sonnet-4-5", None)]
+#[case::alias_whose_base_model_names_claude("prod-sonnet", Some("anthropic/claude-sonnet-4-5"))]
+#[tokio::test]
+async fn openrouter_and_eden_ai_send_claude_only_the_thinking_it_can_verify(
+    call: MessagesCall,
+    #[values("openrouter", "edenai")] provider: &str,
+    #[case] model: &str,
+    #[case] base_model: Option<&str>,
+    #[values(
+        String::new(),
+        "c5".repeat(32),
+        ["74784af0", "baa0", "4a5e", "9d0c", "3f1e2d3c4b5a"].join("-"),
+        MISTRAL_THINKING_SIGNATURE.to_owned(),
+        format!("{ENCRYPTED_REASONING_SIGNATURE_PREFIX}gAAAAB-openai-encrypted")
+    )]
+    signature: String,
+) {
+    let upstream = upstream([message_response()]).await;
+    let replayed = turns_replaying(&[open_model_thinking(&signature), claude_signed_thinking()]);
+
+    run_message(untranslated_route(
+        call,
+        provider,
+        upstream.uri(),
+        model,
+        base_model,
+        &replayed,
+    ))
+    .await;
+
+    assert_eq!(
+        only_request(&upstream).await.json()["messages"],
+        turns_replaying(&[claude_signed_thinking()])
+    );
+}
+
+#[rstest]
+#[tokio::test]
+async fn openrouter_and_eden_ai_send_claude_its_own_redacted_thinking_data(
+    call: MessagesCall,
+    #[values("openrouter", "edenai")] provider: &str,
+) {
+    use base64::Engine;
+    let claude_data = base64::engine::general_purpose::STANDARD
+        .encode((0..=u8::MAX).cycle().take(512).collect::<Vec<u8>>());
+    let converse_wrapped = base64::engine::general_purpose::STANDARD.encode(&claude_data);
+    let upstream = upstream([message_response()]).await;
+
+    run_message(untranslated_route(
+        call,
+        provider,
+        upstream.uri(),
+        "anthropic/claude-sonnet-4-5",
+        None,
+        &turns_replaying(&[json!({"type": "redacted_thinking", "data": converse_wrapped})]),
+    ))
+    .await;
+
+    assert_eq!(
+        only_request(&upstream).await.json()["messages"],
+        turns_replaying(&[json!({"type": "redacted_thinking", "data": claude_data})])
+    );
+}
+
+#[rstest]
+#[tokio::test]
+async fn openrouter_and_eden_ai_send_any_other_model_its_thinking_as_it_came(
+    call: MessagesCall,
+    #[values("openrouter", "edenai")] provider: &str,
+    #[values(
+        String::new(),
+        "c5".repeat(32),
+        ["74784af0", "baa0", "4a5e", "9d0c", "3f1e2d3c4b5a"].join("-"),
+        MISTRAL_THINKING_SIGNATURE.to_owned()
+    )]
+    signature: String,
+) {
+    let upstream = upstream([message_response()]).await;
+    let replayed = turns_replaying(&[open_model_thinking(&signature)]);
+
+    run_message(untranslated_route(
+        call,
+        provider,
+        upstream.uri(),
+        "minimax/minimax-m2",
+        None,
+        &replayed,
+    ))
+    .await;
+
+    assert_eq!(only_request(&upstream).await.json()["messages"], replayed);
 }
 
 #[rstest]

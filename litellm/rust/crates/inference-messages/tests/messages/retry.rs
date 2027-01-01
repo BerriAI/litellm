@@ -5,6 +5,7 @@ use litellm_host::{
 };
 use litellm_inference_messages::MessagesCallResponse;
 use litellm_inference_testing::RecordingSecrets;
+use litellm_llms::anthropic::common_utils::MISTRAL_THINKING_SIGNATURE;
 use litellm_llms::base_llm::messages::context::MessagesModelCapabilities;
 use rstest::rstest;
 
@@ -305,6 +306,20 @@ fn on_bedrock_invoke(call: MessagesCall) -> MessagesCall {
     }
 }
 
+fn on_openrouter(call: MessagesCall) -> MessagesCall {
+    MessagesCall {
+        custom_llm_provider: Some("openrouter".into()),
+        ..call
+    }
+}
+
+fn on_edenai(call: MessagesCall) -> MessagesCall {
+    MessagesCall {
+        custom_llm_provider: Some("edenai".into()),
+        ..call
+    }
+}
+
 fn ends_on_the_tool_result(round: Value) -> Value {
     round
 }
@@ -318,17 +333,49 @@ fn prefilled(round: Value) -> Value {
 #[case::empty_signature(json!({"type": "thinking", "thinking": "Look up Paris.", "signature": ""}))]
 #[case::no_signature(json!({"type": "thinking", "thinking": "Look up Paris."}))]
 #[tokio::test]
-async fn a_tool_turn_left_without_thinking_by_the_unsigned_strip_is_sent_once_more_without_thinking(
+async fn a_tool_turn_left_without_thinking_by_the_claude_target_strip_is_sent_once_more_without_thinking(
     call: MessagesCall,
     #[case] unsigned: Value,
     #[values(ends_on_the_tool_result, prefilled)] ending: fn(Value) -> Value,
-    #[values(on_anthropic, on_bedrock_invoke)] route: fn(MessagesCall) -> MessagesCall,
+    #[values(on_anthropic, on_bedrock_invoke, on_openrouter, on_edenai)] route: fn(
+        MessagesCall,
+    )
+        -> MessagesCall,
+) {
+    a_stripped_tool_turn_is_sent_once_more_without_thinking(call, unsigned, ending, route).await;
+}
+
+#[rstest]
+#[case::minimax_hex_digest(json!({"type": "thinking", "thinking": "Look up Paris.", "signature": "c5".repeat(32)}))]
+#[case::deepseek_uuid(json!({
+    "type": "thinking",
+    "thinking": "Look up Paris.",
+    "signature": (["74784af0", "baa0", "4a5e", "9d0c", "3f1e2d3c4b5a"].join("-"))
+}))]
+#[case::mistral_placeholder(
+    json!({"type": "thinking", "thinking": "Look up Paris.", "signature": MISTRAL_THINKING_SIGNATURE})
+)]
+#[tokio::test]
+async fn a_tool_turn_left_without_another_provider_s_signed_thinking_is_sent_once_more_without_thinking(
+    call: MessagesCall,
+    #[case] foreign: Value,
+    #[values(ends_on_the_tool_result, prefilled)] ending: fn(Value) -> Value,
+    #[values(on_bedrock_invoke, on_openrouter, on_edenai)] route: fn(MessagesCall) -> MessagesCall,
+) {
+    a_stripped_tool_turn_is_sent_once_more_without_thinking(call, foreign, ending, route).await;
+}
+
+async fn a_stripped_tool_turn_is_sent_once_more_without_thinking(
+    call: MessagesCall,
+    stripped: Value,
+    ending: fn(Value) -> Value,
+    route: fn(MessagesCall) -> MessagesCall,
 ) {
     let upstream = upstream([rejection(400, MUST_START_WITH_THINKING), message_response()]).await;
     let host = RecordingCall::<Messages>::new(route(thinking_on(
         call,
         upstream.uri(),
-        ending(weather_round(Some(unsigned))),
+        ending(weather_round(Some(stripped))),
     )));
 
     execute(&host).await.expect("the retry succeeds");
@@ -361,7 +408,7 @@ async fn a_rejected_signed_block_that_opened_the_tool_turn_falls_back_to_thinkin
     call: MessagesCall,
     #[values(on_anthropic, on_bedrock_invoke)] route: fn(MessagesCall) -> MessagesCall,
 ) {
-    let signed = json!({"type": "thinking", "thinking": "Look up Paris.", "signature": "bad"});
+    let signed = json!({"type": "thinking", "thinking": "Look up Paris.", "signature": "forged"});
     let upstream = upstream([
         rejection(
             400,
@@ -633,7 +680,7 @@ async fn strict_tools_stay_dropped_while_every_thinking_block_is_stripped(call: 
 fn signed_turns(signed: &[bool]) -> impl Iterator<Item = Value> + '_ {
     signed.iter().enumerate().flat_map(|(turn, &signed)| {
         let thinking = signed.then(|| {
-            json!({"type": "thinking", "thinking": format!("plan {turn}"), "signature": "bad"})
+            json!({"type": "thinking", "thinking": format!("plan {turn}"), "signature": "forged"})
         });
         let answer = json!({"type": "text", "text": format!("answer {turn}")});
         [

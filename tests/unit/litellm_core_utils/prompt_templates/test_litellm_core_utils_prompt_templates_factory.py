@@ -1517,6 +1517,71 @@ async def test_bedrock_converse_keeps_signed_thinking_for_a_target_that_may_be_c
     ]
 
 
+_OTHER_PROVIDER_SIGNATURES: Final = (
+    pytest.param("c5" * 32, id="minimax_hex_digest"),
+    pytest.param(str(uuid.uuid5(uuid.NAMESPACE_DNS, "deepseek.com")), id="deepseek_uuid"),
+    pytest.param("mistral", id="litellm_mistral_placeholder"),
+)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("use_async", [False, True])
+@pytest.mark.parametrize("placement", ["thinking_blocks", "content"])
+@pytest.mark.parametrize("signature", _OTHER_PROVIDER_SIGNATURES)
+@pytest.mark.parametrize(
+    ("model", "base_model"),
+    [
+        ("us.anthropic.claude-sonnet-5-6", None),
+        (_HIDDEN_MODEL_ARN, "anthropic.claude-sonnet-5-6"),
+    ],
+)
+async def test_bedrock_converse_drops_another_providers_signed_thinking_for_claude(
+    use_async: bool, placement: str, signature: str, model: str, base_model: str | None
+):
+    foreign: Final = {
+        "type": "thinking",
+        "thinking": "their plan",
+        "signature": signature,
+        "cache_control": {"type": "ephemeral"},
+    }
+    messages: Final = [
+        {"role": "user", "content": "hi"},
+        _assistant_with_thinking(placement, foreign),
+        {"role": "user", "content": "again"},
+    ]
+
+    result: Final = await _converse_messages(messages, model, base_model, use_async)
+
+    assert next(m["content"] for m in result if m["role"] == "assistant") == [{"text": "hello"}]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("use_async", [False, True])
+@pytest.mark.parametrize("signature", _OTHER_PROVIDER_SIGNATURES)
+async def test_bedrock_converse_keeps_claudes_own_thinking_beside_a_dropped_foreign_block(
+    use_async: bool, signature: str
+):
+    messages: Final = [
+        {"role": "user", "content": "hi"},
+        {
+            "role": "assistant",
+            "content": "hello",
+            "thinking_blocks": [
+                {"type": "thinking", "thinking": "their plan", "signature": signature},
+                {"type": "thinking", "thinking": "my plan", "signature": "EqQBCkYIBxgCKkBclaude"},
+            ],
+        },
+        {"role": "user", "content": "again"},
+    ]
+
+    result: Final = await _converse_messages(messages, "us.anthropic.claude-sonnet-5-6", None, use_async)
+
+    assert next(m["content"] for m in result if m["role"] == "assistant") == [
+        {"reasoningContent": {"reasoningText": {"text": "my plan", "signature": "EqQBCkYIBxgCKkBclaude"}}},
+        {"text": "hello"},
+    ]
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize("use_async", [False, True])
 async def test_bedrock_converse_keeps_the_tool_call_when_dropping_signed_thinking(use_async: bool):

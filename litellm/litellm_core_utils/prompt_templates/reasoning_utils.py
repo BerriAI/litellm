@@ -68,6 +68,7 @@ def reasoning_content_from_thinking_blocks(
 
 
 ENCRYPTED_REASONING_SIGNATURE_PREFIX: Final = "litellm_encrypted_reasoning:"
+MISTRAL_THINKING_SIGNATURE: Final = "mistral"
 REASONING_ORIGIN_PREFIX: Final = "litellm_reasoning_origin:"
 TURN_SETTINGS_MARKER: Final = "litellm_turn_settings:"
 TURN_SETTINGS_END: Final = ";"
@@ -313,6 +314,26 @@ def is_unsignable_thinking_block(block: object) -> bool:
         return False
     signature: Final = mapping.get("signature")
     return not (isinstance(signature, str) and len(signature) > 0)
+
+
+_OTHER_PROVIDER_SIGNATURE: Final = re.compile(r"[0-9a-fA-F-]+")
+
+
+def is_other_provider_signature(signature: str) -> bool:
+    """
+    A thinking signature another provider minted: MiniMax signs with a hex digest, DeepSeek with a UUID, and
+    LiteLLM's Mistral route with a placeholder. Claude's base64 signatures are never hex digits and dashes alone,
+    so Claude's own blocks never match.
+    """
+    return signature == MISTRAL_THINKING_SIGNATURE or _OTHER_PROVIDER_SIGNATURE.fullmatch(signature) is not None
+
+
+def has_other_provider_signature(block: object) -> bool:
+    match block:
+        case {"type": "thinking", "signature": str() as signature}:
+            return is_other_provider_signature(signature)
+        case _:
+            return False
 
 
 def has_blank_redacted_data(block: object) -> bool:

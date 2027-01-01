@@ -57,6 +57,14 @@ pub trait MessagesEndpoint {
     ) -> bool {
         true
     }
+
+    fn reaches_claude_directly(
+        &self,
+        _api_base: Option<&str>,
+        _env_lookup: &dyn Fn(&str) -> Option<String>,
+    ) -> bool {
+        true
+    }
 }
 
 /// How a Messages provider authenticates: the secrets it reads and the credential it validates

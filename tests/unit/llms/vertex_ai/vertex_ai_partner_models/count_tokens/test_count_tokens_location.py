@@ -4,10 +4,13 @@ Tests for Vertex AI partner models count_tokens location resolution.
 Ref: https://github.com/BerriAI/litellm/issues/23872
 """
 
+import uuid
 from typing import Final, Literal
 
 import pytest
+from pydantic import JsonValue
 
+from litellm.litellm_core_utils.prompt_templates.reasoning_utils import MISTRAL_THINKING_SIGNATURE
 from litellm.llms.vertex_ai.vertex_ai_partner_models.anthropic.messages.transformation import (
     VertexAIPartnerModelsAnthropicMessagesConfig,
 )
@@ -322,41 +325,55 @@ def test_count_tokens_counts_tools_the_way_vertex_messages_sends_them(drop_param
     ]
 
 
-GEMINI_THOUGHT_HISTORY: Final = [
-    {"role": "user", "content": "Pick a number."},
-    {
-        "role": "assistant",
-        "content": [
-            {"type": "thinking", "thinking": "plan", "signature": "EqQBCkYIAxgCIkA_anthropic_signed"},
-            {"type": "text", "text": "Seven."},
-        ],
-    },
-    {"role": "user", "content": "Double it."},
-    {
-        "role": "assistant",
-        "content": [
-            {"type": "thinking", "thinking": "Gemini reasoning", "signature": ""},
-            {"type": "text", "text": "Fourteen."},
-        ],
-    },
-    {"role": "user", "content": "Halve it."},
-]
+def _thought_history(signature: str) -> list[dict[str, JsonValue]]:
+    return [
+        {"role": "user", "content": "Pick a number."},
+        {
+            "role": "assistant",
+            "content": [
+                {"type": "thinking", "thinking": "plan", "signature": "EqQBCkYIAxgCIkA_anthropic_signed"},
+                {"type": "text", "text": "Seven."},
+            ],
+        },
+        {"role": "user", "content": "Double it."},
+        {
+            "role": "assistant",
+            "content": [
+                {"type": "thinking", "thinking": "Gemini reasoning", "signature": signature},
+                {"type": "text", "text": "Fourteen."},
+            ],
+        },
+        {"role": "user", "content": "Halve it."},
+    ]
 
 
-def test_count_tokens_counts_the_thinking_history_vertex_messages_sends():
+_THOUGHT_SIGNATURES: Final = (
+    pytest.param("", id="unsigned"),
+    pytest.param("c5" * 32, id="minimax-hex-digest"),
+    pytest.param(str(uuid.uuid5(uuid.NAMESPACE_DNS, "deepseek.com")), id="deepseek-uuid"),
+    pytest.param(MISTRAL_THINKING_SIGNATURE, id="mistral-placeholder"),
+)
+
+
+GEMINI_THOUGHT_HISTORY: Final = _thought_history("")
+
+
+@pytest.mark.parametrize("signature", _THOUGHT_SIGNATURES)
+def test_count_tokens_counts_the_thinking_history_vertex_messages_sends(signature: str):
     model: Final = "claude-sonnet-5-5"
+    history: Final = _thought_history(signature)
     sent: Final = VertexAIPartnerModelsAnthropicMessagesConfig().transform_anthropic_messages_request(
         model=model,
-        messages=GEMINI_THOUGHT_HISTORY,
+        messages=history,
         anthropic_messages_optional_request_params={"max_tokens": 1024},
         litellm_params=GenericLiteLLMParams(),
         headers={},
     )
 
-    body: Final = count_tokens_request_body({"model": model, "messages": GEMINI_THOUGHT_HISTORY}, model, False)
+    body: Final = count_tokens_request_body({"model": model, "messages": history}, model, False)
 
     assert body["messages"] == sent["messages"]
-    assert body["messages"] != GEMINI_THOUGHT_HISTORY
+    assert body["messages"][3]["content"] == [{"type": "text", "text": "Fourteen."}]
 
 
 class _OfflineTokenCounter(VertexAIPartnerModelsTokenCounter):
@@ -405,12 +422,14 @@ async def test_count_tokens_posts_the_thinking_history_vertex_messages_sends(mon
     assert [body["messages"] for body in posted if isinstance(body, dict)] == [sent["messages"]]
 
 
-def test_count_tokens_keeps_unsigned_thinking_for_a_model_that_is_not_claude():
+@pytest.mark.parametrize("signature", _THOUGHT_SIGNATURES)
+def test_count_tokens_keeps_every_thought_as_it_came_for_a_model_that_is_not_claude(signature: str):
     model: Final = "meta/llama-4-maverick-17b-128e-instruct-maas"
+    history: Final = _thought_history(signature)
 
-    body: Final = count_tokens_request_body({"model": model, "messages": GEMINI_THOUGHT_HISTORY}, model, False)
+    body: Final = count_tokens_request_body({"model": model, "messages": history}, model, False)
 
-    assert body["messages"] == GEMINI_THOUGHT_HISTORY
+    assert body["messages"] == history
 
 
 def test_count_tokens_sends_a_message_that_is_not_an_object_as_it_came():

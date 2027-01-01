@@ -46,8 +46,9 @@ use crate::{
         strip_advisor_blocks, strip_encrypted_reasoning_blocks_restoring_redacted_data,
         strip_invalid_thinking_blocks_from_anthropic_messages_request, strip_raw_advisor_blocks,
         strip_raw_encrypted_reasoning_blocks, strip_raw_unsigned_thinking_blocks,
+        strip_raw_unverifiable_thinking_blocks,
         strip_thinking_blocks_from_anthropic_messages_request, strip_unsigned_thinking_blocks,
-        tools_without_strict, without_clear_thinking_edits,
+        strip_unverifiable_thinking_blocks, tools_without_strict, without_clear_thinking_edits,
     },
     base_llm::{
         auth::AuthScheme,
@@ -83,6 +84,14 @@ impl MessagesEndpoint for AnthropicMessagesConfig {
     ) -> bool {
         !url_host(&complete_anthropic_url(api_base, env_lookup))
             .is_some_and(|host| replays_unsigned_thinking(&host))
+    }
+
+    fn reaches_claude_directly(
+        &self,
+        api_base: Option<&str>,
+        env_lookup: &dyn Fn(&str) -> Option<String>,
+    ) -> bool {
+        serves_anthropic_api_versions(&complete_anthropic_url(api_base, env_lookup))
     }
 
     fn headers_for_url(&self, headers: Headers, url: &str) -> Headers {
@@ -284,6 +293,57 @@ pub fn is_claude_model(model: &str) -> bool {
     model.to_lowercase().contains("claude")
 }
 
+/// Python's `verifies_claude_thinking_signatures` for the request's model or its `base_model`, on a
+/// host the route says checks Claude signatures.
+pub(crate) fn verifies_claude_thinking_signatures(
+    model: &str,
+    context: &MessagesTransformContext,
+) -> bool {
+    (context.claude_base_model || is_claude_model(model)) && !context.keeps_unverifiable_thinking
+}
+
+/// Python's `strip_unsignable_thinking_blocks_for_claude` for a route that forwards the caller's
+/// Messages payload untranslated: a Claude model gets no thinking block it cannot verify, another
+/// provider's encrypted reasoning included, and a redacted block's Converse-wrapped `data` back as
+/// Claude's own, as [`transform_messages_request`] sends it. Any other model gets every block as it
+/// came.
+pub(crate) fn strip_unverifiable_thinking_for_claude(
+    request: MessagesRequest,
+    context: &MessagesTransformContext,
+) -> MessagesRequest {
+    if !verifies_claude_thinking_signatures(&request.model, context) {
+        return request;
+    }
+    let messages = map_messages(
+        request.messages,
+        strip_encrypted_reasoning_blocks_restoring_redacted_data,
+        strip_raw_encrypted_reasoning_blocks,
+    );
+    MessagesRequest {
+        messages: without_thinking_claude_rejects(messages, context),
+        ..request
+    }
+}
+
+fn without_thinking_claude_rejects(
+    messages: Vec<Recognized<Message>>,
+    context: &MessagesTransformContext,
+) -> Vec<Recognized<Message>> {
+    if context.keeps_other_provider_signatures {
+        map_messages(
+            messages,
+            strip_unsigned_thinking_blocks,
+            strip_raw_unsigned_thinking_blocks,
+        )
+    } else {
+        map_messages(
+            messages,
+            strip_unverifiable_thinking_blocks,
+            strip_raw_unverifiable_thinking_blocks,
+        )
+    }
+}
+
 pub fn should_retry_anthropic_messages_on_http_error(
     status: u16,
     error_text: &str,
@@ -307,7 +367,7 @@ pub fn should_retry_anthropic_messages_on_http_error(
     let lost_leading_thinking_to_the_strip =
         is_anthropic_missing_leading_thinking_error(error_text)
             && request_body.get("thinking").is_some()
-            && (context.caller_final_turn_opens_with_unsigned_thinking
+            && (context.caller_final_turn_opens_with_unverifiable_thinking
                 || (context.thinking_stripped_by_an_earlier_retry
                     && context.caller_final_turn_opens_with_thinking))
             && !raw_final_turn_opens_with_claude_thinking(request_body.get("messages"));
@@ -370,7 +430,7 @@ pub fn transform_anthropic_messages_request_on_http_error(
         });
         fields.insert("tools".to_owned(), Value::Array(without_strict.tools));
     }
-    let litellm_removed_the_opener = context.caller_final_turn_opens_with_unsigned_thinking
+    let litellm_removed_the_opener = context.caller_final_turn_opens_with_unverifiable_thinking
         || ((thinking_stripped_by_an_earlier_retry || rejected_thinking)
             && context.caller_final_turn_opens_with_thinking);
     let last_budgeted_retry = context.final_http_error_retry
@@ -488,14 +548,8 @@ pub(crate) fn transform_messages_request(
         strip_encrypted_reasoning_blocks_restoring_redacted_data,
         strip_raw_encrypted_reasoning_blocks,
     );
-    let messages = if (context.claude_base_model || is_claude_model(&request.model))
-        && !context.keeps_unsigned_thinking
-    {
-        map_messages(
-            messages,
-            strip_unsigned_thinking_blocks,
-            strip_raw_unsigned_thinking_blocks,
-        )
+    let messages = if verifies_claude_thinking_signatures(&request.model, context) {
+        without_thinking_claude_rejects(messages, context)
     } else {
         messages
     };
@@ -957,11 +1011,12 @@ mod tests {
     use rstest::{fixture, rstest};
 
     use super::*;
-    use crate::anthropic::common_utils::ENCRYPTED_REASONING_SIGNATURE_PREFIX;
-    use crate::base_llm::messages::context::SupportedEffortTiers;
-    use crate::base_llm::messages::final_turn::{
-        final_turn_opens_with_thinking, final_turn_opens_with_unsigned_thinking,
+    use crate::anthropic::common_utils::{
+        ENCRYPTED_REASONING_SIGNATURE_PREFIX, MISTRAL_THINKING_SIGNATURE,
+        final_turn_opens_with_unverifiable_thinking,
     };
+    use crate::base_llm::messages::context::SupportedEffortTiers;
+    use crate::base_llm::messages::final_turn::final_turn_opens_with_thinking;
     use litellm_http::request::header_values;
 
     type Env = &'static [(&'static str, &'static str)];
@@ -1866,7 +1921,18 @@ mod tests {
     #[case::empty(json!({"type": "thinking", "thinking": "open model plan", "signature": ""}))]
     #[case::null(json!({"type": "thinking", "thinking": "open model plan", "signature": null}))]
     #[case::missing(json!({"type": "thinking", "thinking": "open model plan"}))]
-    fn unsigned_thinking_never_reaches_claude_even_on_the_pending_tool_turn(
+    #[case::minimax_hex_digest(
+        json!({"type": "thinking", "thinking": "open model plan", "signature": "c5".repeat(32)})
+    )]
+    #[case::deepseek_uuid(json!({
+        "type": "thinking",
+        "thinking": "open model plan",
+        "signature": (["74784af0", "baa0", "4a5e", "9d0c", "3f1e2d3c4b5a"].join("-"))
+    }))]
+    #[case::mistral_placeholder(
+        json!({"type": "thinking", "thinking": "open model plan", "signature": MISTRAL_THINKING_SIGNATURE})
+    )]
+    fn thinking_claude_cannot_verify_never_reaches_claude_even_on_the_pending_tool_turn(
         #[case] unsigned: Value,
         unmapped: MessagesModelCapabilities,
     ) {
@@ -1897,9 +1963,32 @@ mod tests {
     }
 
     #[rstest]
-    fn unsigned_thinking_is_still_replayed_to_an_open_model(unmapped: MessagesModelCapabilities) {
+    #[case::default_host(None, true)]
+    #[case::anthropic(Some("https://api.anthropic.com"), true)]
+    #[case::foundry(Some("https://example.services.ai.azure.com/anthropic"), true)]
+    #[case::gateway(Some("https://llm-gateway.example.com/anthropic"), false)]
+    #[case::another_litellm_proxy(Some("https://litellm.gateway.example.com"), false)]
+    fn only_anthropic_or_foundry_itself_counts_as_reaching_claude_directly(
+        #[case] api_base: Option<&str>,
+        #[case] direct: bool,
+    ) {
+        assert_eq!(
+            ANTHROPIC_MESSAGES_CONFIG.reaches_claude_directly(api_base, &|_| None),
+            direct
+        );
+    }
+
+    #[rstest]
+    #[case::unsigned("")]
+    #[case::minimax_hex_digest(&"c5".repeat(32))]
+    #[case::deepseek_uuid(&["74784af0", "baa0", "4a5e", "9d0c", "3f1e2d3c4b5a"].join("-"))]
+    #[case::mistral_placeholder(MISTRAL_THINKING_SIGNATURE)]
+    fn an_open_model_gets_its_own_thinking_back_as_it_came(
+        #[case] signature: &str,
+        unmapped: MessagesModelCapabilities,
+    ) {
         let messages = tool_turn(Some(
-            json!({"type": "thinking", "thinking": "open model plan", "signature": ""}),
+            json!({"type": "thinking", "thinking": "open model plan", "signature": signature}),
         ));
         assert_eq!(
             transform(
@@ -1959,9 +2048,10 @@ mod tests {
                     drops_unsupported_params: false,
                     global_drop_params: false,
                     claude_base_model: false,
-                    keeps_unsigned_thinking: false,
+                    keeps_unverifiable_thinking: false,
+                    keeps_other_provider_signatures: false,
                     caller_final_turn_opens_with_thinking: false,
-                    caller_final_turn_opens_with_unsigned_thinking: false,
+                    caller_final_turn_opens_with_unverifiable_thinking: false,
                     final_http_error_retry: false,
                     thinking_stripped_by_an_earlier_retry: false,
                 }
@@ -2771,8 +2861,8 @@ mod tests {
                     caller_final_turn_opens_with_thinking: final_turn_opens_with_thinking(
                         &caller_messages,
                     ),
-                    caller_final_turn_opens_with_unsigned_thinking:
-                        final_turn_opens_with_unsigned_thinking(&caller_messages),
+                    caller_final_turn_opens_with_unverifiable_thinking:
+                        final_turn_opens_with_unverifiable_thinking(&caller_messages),
                     ..MessagesTransformContext::default()
                 };
                 retry_anthropic_messages_after_http_error(

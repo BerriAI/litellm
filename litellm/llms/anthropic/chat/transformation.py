@@ -173,6 +173,7 @@ from ..common_utils import (
     is_claude_code_attribution_block,
     is_malformed_billing_header,
     process_anthropic_headers,
+    reaches_claude_directly,
     refusal_params,
     requests_thinking,
     requires_native_compaction_beta,
@@ -568,6 +569,7 @@ def _thinking_param_lacks_replayed_blocks(
     *,
     drop_params: bool = False,
     keeps_unsigned_thinking: bool = False,
+    verifies_claude_signatures: bool = False,
 ) -> bool:
     if not _may_drop_thinking_param(thinking):
         return False
@@ -577,7 +579,10 @@ def _thinking_param_lacks_replayed_blocks(
     if any(
         turn["role"] == "assistant"
         and has_replayable_thinking_block(
-            turn, drop_params=drop_params, keeps_unsigned_thinking=keeps_unsigned_thinking
+            turn,
+            drop_params=drop_params,
+            keeps_unsigned_thinking=keeps_unsigned_thinking,
+            verifies_claude_signatures=verifies_claude_signatures,
         )
         for turn in turns
     ):
@@ -3057,6 +3062,9 @@ class AnthropicConfig(AnthropicModelInfo, BaseConfig):
             optional_str(deployment_params.get("base_model")),
             api_base,
         )
+        verifies_claude_signatures: Final = not keeps_unsigned_thinking and reaches_claude_directly(
+            self._resolved_provider, api_base
+        )
         rewrites_tool_use_ids: Final = renames_tool_use_ids_up_front(model, self._resolved_provider, api_base)
         translated_messages: Final = (
             list(
@@ -3102,6 +3110,7 @@ class AnthropicConfig(AnthropicModelInfo, BaseConfig):
                 turns,
                 drop_params=drop_params,
                 keeps_unsigned_thinking=keeps_unsigned_thinking,
+                verifies_claude_signatures=verifies_claude_signatures,
             ):
                 mapped_params: Final = cast(  # cast-ok: optional_params is the untyped dict of the shared signature
                     MutableMapping[str, object], optional_params
@@ -3179,6 +3188,7 @@ class AnthropicConfig(AnthropicModelInfo, BaseConfig):
                 supports_mid_conversation_system=supports_mid_conversation_system(
                     model=model, custom_llm_provider=self.custom_llm_provider
                 ),
+                drops_other_provider_signatures=verifies_claude_signatures,
             )
         except TypeError as error:
             field_error: Final = non_string_message_field_error(messages, error)
@@ -3195,6 +3205,7 @@ class AnthropicConfig(AnthropicModelInfo, BaseConfig):
                     drop_params=drop_params,
                     rewrites_tool_use_ids=rewrites_tool_use_ids,
                     keeps_unsigned_thinking=keeps_unsigned_thinking,
+                    verifies_claude_signatures=verifies_claude_signatures,
                 ),
                 conversation,
                 messages,

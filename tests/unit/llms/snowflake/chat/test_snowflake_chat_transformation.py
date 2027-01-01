@@ -628,6 +628,34 @@ class TestSnowflakeCortexClaudeFixes:
         assert blocks[0] == {"type": "thinking", "thinking": "391", "signature": "Eto"}
         assert [b["type"] for b in blocks] == ["thinking", "tool_use"]
 
+    @pytest.mark.parametrize(
+        "signature",
+        [
+            pytest.param("c5" * 32, id="minimax_hex_digest"),
+            pytest.param(str(uuid.uuid5(uuid.NAMESPACE_DNS, "deepseek.com")), id="deepseek_uuid"),
+            pytest.param("mistral", id="litellm_mistral_placeholder"),
+        ],
+    )
+    def test_another_providers_signed_thinking_is_not_replayed_to_claude(self, signature):
+        body: Final = self._transform(
+            [
+                {"role": "user", "content": "hi"},
+                {
+                    "role": "assistant",
+                    "content": "391",
+                    "thinking_blocks": [
+                        {"type": "thinking", "thinking": "their plan", "signature": signature},
+                        {"type": "thinking", "thinking": "my plan", "signature": "Eto"},
+                    ],
+                },
+                {"role": "user", "content": "again"},
+            ]
+        )
+        assert body["messages"][1]["content"] == [
+            {"type": "thinking", "thinking": "my plan", "signature": "Eto"},
+            {"type": "text", "text": "391"},
+        ]
+
     def test_signed_thinking_blocks_replay_without_their_stream_index(self):
         body: Final = self._transform(
             [

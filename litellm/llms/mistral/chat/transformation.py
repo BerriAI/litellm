@@ -34,6 +34,7 @@ from litellm.litellm_core_utils.prompt_templates.common_utils import (
     strip_litellm_internal_message_fields,
     strip_none_values_from_message,
 )
+from litellm.litellm_core_utils.prompt_templates.reasoning_utils import MISTRAL_THINKING_SIGNATURE
 from litellm.litellm_core_utils.reasoning_effort_capability import (
     REASONING_EFFORT_ADVERTISEMENT_ORDER,
     declared_reasoning_efforts_for_model,
@@ -1194,7 +1195,7 @@ class MistralChatResponseIterator(OpenAIChatCompletionStreamingHandler):
                         {
                             "type": "thinking",
                             "thinking": thinking_text,
-                            "signature": "mistral",
+                            "signature": MISTRAL_THINKING_SIGNATURE,
                         }
                     )
             elif block_type == "text":
