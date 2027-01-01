@@ -45,4 +45,5 @@ pub(crate) struct Principal<R: Rows> {
     /// The user is outside the team and the route does not let them join it, so nothing that
     /// outlives the request may tie them to the team.
     pub(crate) join_withheld: bool,
+    pub(crate) db_team_fallback: bool,
 }

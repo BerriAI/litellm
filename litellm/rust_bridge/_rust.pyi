@@ -1144,6 +1144,7 @@ class RustIdentity:
             Literal["membership"],
             Literal["org"],
             Literal["end_user"],
+            Literal["db_team_fallback"],
         ] = (
             "claims",
             "is_proxy_admin",
@@ -1159,6 +1160,7 @@ class RustIdentity:
             "membership",
             "org",
             "end_user",
+            "db_team_fallback",
         )
         def __new__(
             cls,
@@ -1176,6 +1178,7 @@ class RustIdentity:
             membership: LiteLLM_TeamMembership | None,
             org: LiteLLM_OrganizationTable | None,
             end_user: EndUserRow | None,
+            db_team_fallback: bool = False,
         ) -> RustIdentity.Jwt: ...
         @property
         def claims(self) -> dict[str, object]: ...
@@ -1205,6 +1208,8 @@ class RustIdentity:
         def org(self) -> LiteLLM_OrganizationTable | None: ...
         @property
         def end_user(self) -> EndUserRow | None: ...
+        @property
+        def db_team_fallback(self) -> bool: ...
 
 _AuthenticatedIdentity = (
     RustIdentity.NoMasterKey

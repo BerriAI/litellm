@@ -349,6 +349,7 @@ mod tests {
                 project: None,
             },
             end_user: Some("end-user".to_owned()),
+            db_team_fallback: false,
         }))
     }
 
