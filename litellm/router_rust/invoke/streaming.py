@@ -1193,6 +1193,20 @@ def _is_filtered_before_output(chunk: object) -> bool:
     return _chat_chunk_is_content_filtered(chunk) and not _chat_chunk_is_output(chunk)
 
 
+async def _aread_to_the_end(chunks: AsyncIterator[object]) -> None:
+    """Reads a blocked stream out so its usage is logged. The block is already known, so a failure
+    while reading the rest, which the stream logs itself, does not replace it."""
+    with contextlib.suppress(Exception):
+        async for _ in chunks:
+            pass
+
+
+def _read_to_the_end(chunks: Iterator[object]) -> None:
+    with contextlib.suppress(Exception):
+        for _ in chunks:
+            pass
+
+
 async def _achat_chunks(
     attempt: StreamAttempt, model_response: CustomStreamWrapper, first_chunk: _FirstChunk[AsyncIterator[object]]
 ) -> AsyncIterator[object]:
@@ -1206,8 +1220,7 @@ async def _achat_chunks(
         return
     taken: Final = await _aread_until(chunks, _chat_chunk_ends_preamble)
     if _is_filtered_before_output(taken.chunk):
-        async for _ in taken.rest:
-            pass
+        await _aread_to_the_end(taken.rest)
         raise _content_filter_stream_error(attempt, model_response.custom_llm_provider or "")
     async for item in _achunks_with_first(model_response, taken):
         yield item
@@ -1222,8 +1235,7 @@ def _chat_chunks(
         return
     taken: Final = _read_until(chunks, _chat_chunk_ends_preamble)
     if _is_filtered_before_output(taken.chunk):
-        for _ in taken.rest:
-            pass
+        _read_to_the_end(taken.rest)
         raise _content_filter_stream_error(attempt, model_response.custom_llm_provider or "")
     yield from _chunks_with_first(model_response, taken)
 

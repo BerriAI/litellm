@@ -569,17 +569,20 @@ async def test_a_stream_filtered_before_content_reports_the_deployment_that_answ
     assert headers(stream)["x-litellm-attempted-fallbacks"] == 1
 
 
+@pytest.mark.parametrize("trailing_error", [None, server_error()], ids=["trailing-usage", "trailing-failure"])
 async def test_a_stream_filtered_before_content_is_read_to_its_end_before_the_fallback_answers(
-    make_core: MakeCore, host: ScriptedHost
+    make_core: MakeCore, host: ScriptedHost, trailing_error: Exception | None
 ) -> None:
-    read_to_the_end: list[bool] = []
+    read_past_the_finish: list[bool] = []
 
-    def filtered_with_trailing_usage(**_request: object) -> CustomStreamWrapper:  # kwargs-ok: the host's request
+    def filtered_with_a_trailing_chunk(**_request: object) -> CustomStreamWrapper:  # kwargs-ok: the host's request
         async def chunks() -> AsyncIterator[object]:
             yield role_chunk()
             yield finish_chunk("content_filter")
+            read_past_the_finish.append(True)
+            if trailing_error is not None:
+                raise trailing_error
             yield finish_chunk("content_filter", usage={"prompt_tokens": 4, "completion_tokens": 0, "total_tokens": 4})
-            read_to_the_end.append(True)
 
         return CustomStreamWrapper(
             completion_stream=chunks(),
@@ -588,12 +591,12 @@ async def test_a_stream_filtered_before_content_is_read_to_its_end_before_the_fa
             logging_obj=request_logging("a"),
         )
 
-    host.answer("openai/a", filtered_with_trailing_usage)
+    host.answer("openai/a", filtered_with_a_trailing_chunk)
     host.answer("openai/b", chat_stream("B"))
     stream: Final = await open_stream(build(make_core, fallbacks=None, content_policy_fallbacks=[{"a": ["b"]}]))
 
     assert await collect_texts(stream) == "B"
-    assert read_to_the_end == [True]
+    assert read_past_the_finish == [True]
 
 
 async def test_a_stream_filtered_after_content_keeps_its_text_and_does_not_fall_back(
