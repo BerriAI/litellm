@@ -202,8 +202,7 @@ def test_b8_a_deployment_flag_false_opts_a_flagged_mantle_row_out(gateway: Gatew
         success_row(name, marker)
 
 
-@pytest.mark.parametrize("endpoint", ["chat", "responses"])
-def test_b13_azure_openai_stays_ineligible_for_the_breakpoint_dialect(gateway: Gateway, endpoint: Endpoint) -> None:
+def test_b13_azure_openai_responses_stay_ineligible_for_the_breakpoint_dialect(gateway: Gateway) -> None:
     marker: Final = fresh_marker()
     with wire_server(openai_shaped_peer()) as wire, gateway.scenario() as scenario:
         name: Final = scenario.model(
@@ -214,12 +213,42 @@ def test_b13_azure_openai_stays_ineligible_for_the_breakpoint_dialect(gateway: G
             cache_control_injection_points=SYSTEM_POINT,
         )
         settled(gateway, name, wire)
-        outcome, received = observe(gateway, wire, endpoint, request_body(endpoint, name, prompt_text(marker)))
+        outcome, received = observe(gateway, wire, "responses", request_body("responses", name, prompt_text(marker)))
         assert_answered(outcome, marker)
         assert urlsplit(received.target).path.startswith("/openai/"), received.target
         assert "prompt_cache_breakpoint" not in received.body.decode(), received.body
         assert "prompt_cache_options" not in body_of(received), received.body
         assert SYSTEM in received.body.decode(), received.body
+        success_row(name, marker)
+
+
+def test_b13_azure_openai_chat_sends_the_configured_system_point_as_a_breakpoint(gateway: Gateway) -> None:
+    marker: Final = fresh_marker()
+    with wire_server(openai_shaped_peer()) as wire, gateway.scenario() as scenario:
+        name: Final = scenario.model(
+            model=AZURE,
+            api_base=wire.url,
+            api_key="synthetic-azure-key",
+            api_version="2025-04-01-preview",
+            cache_control_injection_points=SYSTEM_POINT,
+        )
+        settled(gateway, name, wire)
+        outcome, received = observe(gateway, wire, "chat", request_body("chat", name, prompt_text(marker)))
+        assert_answered(outcome, marker)
+        assert urlsplit(received.target).path.startswith("/openai/"), received.target
+        assert body_of(received) == {
+            "messages": [
+                {
+                    "role": "system",
+                    "content": [{"type": "text", "text": SYSTEM, "prompt_cache_breakpoint": EXPLICIT}],
+                    "cache_control": EPHEMERAL,
+                },
+                {"role": "user", "content": prompt_text(marker)},
+            ],
+            "model": AZURE.rsplit("/", 1)[-1],
+            "max_completion_tokens": MAX_TOKENS,
+            "stream": False,
+        }, received.body
         success_row(name, marker)
 
 

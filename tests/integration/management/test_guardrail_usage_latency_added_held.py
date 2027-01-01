@@ -33,7 +33,8 @@ _MODEL: Final = "guardrail-held-latency-model"
 _CALL_SECONDS: Final = 1.0
 _HELD: Final = "held"
 _WARM: Final = "warm"
-_VENDOR_SECONDS: Final[Mapping[str, float]] = {_HELD: 1.6, _WARM: 0.0}
+_VENDOR_SECONDS: Final[Mapping[str, float]] = {_HELD: 0.6, _WARM: 0.0}
+_ANSWER_WAIT_SECONDS: Final = 60.0
 _MESSAGES: Final = 30_000
 _PRESIDIO: Final = "presidio"
 _ANALYZE_SECONDS: Final = 0.1
@@ -50,7 +51,7 @@ _MARK_LENGTH: Final = len(_MARK) + 32
 class _Seen:
     """When the provider and the vendor first read each marked request, and when the provider answered it."""
 
-    lock: threading.Lock
+    lock: threading.Condition
     at: dict[str, float]  # mutable-ok: the scripted upstreams note each marked request as it arrives
 
     def note(self, kind: str, body: bytes) -> None:
@@ -59,6 +60,15 @@ class _Seen:
         if found >= 0:
             with self.lock:
                 _ = self.at.setdefault(f"{kind}:{body[found : found + _MARK_LENGTH].decode()}", now)
+                self.lock.notify_all()
+
+    def wait_for(self, kind: str, body: bytes) -> None:
+        """Block until the marked request in ``body`` has been noted as ``kind``; an unmarked body does not wait."""
+        found: Final = body.find(_MARK)
+        if found >= 0:
+            key: Final = f"{kind}:{body[found : found + _MARK_LENGTH].decode()}"
+            with self.lock:
+                _ = self.lock.wait_for(lambda: key in self.at, timeout=_ANSWER_WAIT_SECONDS)
 
     def get(self, kind: str, mark: str) -> float:
         with self.lock:
@@ -155,7 +165,7 @@ def rig(tmp_path_factory: pytest.TempPathFactory) -> Iterator[_Rig]:
     directory: Final = tmp_path_factory.mktemp("guardrail-held-latency")
     tag: Final = uuid.uuid4().hex[:12]
     names: Final = {cell: f"{cell}-{tag}" for cell in (*_VENDOR_SECONDS, _PRESIDIO)}
-    seen: Final = _Seen(threading.Lock(), {})
+    seen: Final = _Seen(threading.Condition(), {})
 
     def provider(request: Request) -> Reply:
         seen.note("provider", request.body)
@@ -167,6 +177,8 @@ def rig(tmp_path_factory: pytest.TempPathFactory) -> Iterator[_Rig]:
         cell: Final = request.target.strip("/").split("/", 1)[0]
         if cell in _VENDOR_SECONDS:
             seen.note("vendor", request.body)
+            if _VENDOR_SECONDS[cell]:
+                seen.wait_for("answered", request.body)
             time.sleep(_VENDOR_SECONDS[cell])
             return Reply(body=json.dumps({"action": "NONE"}).encode())
         body: Final = _JSON_OBJECT.validate_json(request.body) if request.body else {}
