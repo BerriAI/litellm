@@ -8343,6 +8343,16 @@ def build_custom_logger_compatible_class(
         _zerobus_logger: Final = ZerobusLogger()
         _in_memory_loggers.append(_zerobus_logger)
         return _zerobus_logger
+    elif logging_integration == "ocsf":
+        from litellm.integrations.ocsf_logger import OCSFSecurityEventLogger
+
+        for callback in _in_memory_loggers:
+            if isinstance(callback, OCSFSecurityEventLogger):
+                return callback
+
+        _ocsf_logger: Final = OCSFSecurityEventLogger()
+        _in_memory_loggers.append(_ocsf_logger)
+        return _ocsf_logger
     elif logging_integration == "aws_sqs":
         for callback in _in_memory_loggers:
             if isinstance(callback, SQSLogger):
@@ -9196,6 +9206,12 @@ def get_custom_logger_compatible_class(
         elif logging_integration == "zerobus":
             for callback in _in_memory_loggers:
                 if isinstance(callback, ZerobusLogger):
+                    return callback
+        elif logging_integration == "ocsf":
+            from litellm.integrations.ocsf_logger import OCSFSecurityEventLogger
+
+            for callback in _in_memory_loggers:
+                if isinstance(callback, OCSFSecurityEventLogger):
                     return callback
         elif logging_integration == "aws_sqs":
             for callback in _in_memory_loggers:
