@@ -722,6 +722,35 @@ async def test_capped_tag_rollup_ranks_tags_by_exact_spend_when_float_sums_diffe
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("stored_spend", ["NaN", "Infinity", "1e300"])
+async def test_capped_tag_rollup_ranks_a_tag_with_unbounded_stored_spend_first(stored_spend: str) -> None:
+    async with _daily_activity_database(include_tag_float_tie_activity=True) as database:
+        await database.execute_raw(
+            """UPDATE "LiteLLM_DailyTagSpend" SET spend = $1::text::float8 WHERE tag = 'tag-tie-b' AND date = $2""",
+            stored_spend,
+            "2026-06-02",
+        )
+        scope: Final = DailyActivityScope(
+            table=DailyActivityTable.TAG,
+            entity_id_field="tag",
+            entity_ids=None,
+            exclude_entity_ids=(),
+            api_keys=None,
+            start_date="2026-06-02",
+            end_date="2026-06-02",
+            model=None,
+            timezone_offset_minutes=None,
+        )
+        aggregate: Final = await _repository(database).aggregated(
+            scope, include_entity_breakdown=True, api_key_limit=1, entity_limit=1
+        )
+
+        assert frozenset(row.entity_id for row in aggregate.entity_rows or ()) == frozenset(("tag-tie-b",)), (
+            f"a tag storing {stored_spend} spend ranks above finite spend, as a float sum ranks it"
+        )
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize(
     ("table", "entity_field", "entity_id", "fixture_name"),
     (
