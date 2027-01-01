@@ -31,6 +31,9 @@ class _SkillRecord(Protocol):
     @property
     def enabled(self) -> bool: ...
 
+    @property
+    def created_by(self) -> str | None: ...
+
 
 def _skills_of(permission: LiteLLM_ObjectPermissionTable | None) -> frozenset[str]:
     return frozenset(permission.skills or ()) if permission is not None else frozenset()
@@ -71,16 +74,28 @@ def granted_skills(
 class SkillVisibility:
     granted: frozenset[str]
     sees_private: bool
+    owner_user_id: str | None = None
 
     def allows(self, skill: _SkillRecord) -> bool:
-        return skill.enabled or self.sees_private or skill.name in self.granted
+        return (
+            skill.enabled
+            or self.sees_private
+            or skill.name in self.granted
+            or (self.owner_user_id is not None and skill.created_by == self.owner_user_id)
+        )
 
     def where(self) -> "LiteLLM_ClaudeCodePluginTableWhereInput":
         if self.sees_private:
             return {}
-        if not self.granted:
+        if not self.granted and self.owner_user_id is None:
             return {"enabled": True}
-        return {"OR": [{"enabled": True}, {"name": {"in": sorted(self.granted)}}]}
+        return {
+            "OR": [
+                {"enabled": True},
+                *([{"name": {"in": sorted(self.granted)}}] if self.granted else []),
+                *([{"created_by": self.owner_user_id}] if self.owner_user_id is not None else []),
+            ]
+        }
 
 
 PUBLIC_ONLY: Final = SkillVisibility(granted=frozenset(), sees_private=False)
@@ -95,7 +110,11 @@ def skill_visibility(
         return SkillVisibility(granted=frozenset(), sees_private=True)
     if inherited.unresolved:
         return PUBLIC_ONLY
-    return SkillVisibility(granted=granted_skills(user_api_key_dict, inherited), sees_private=False)
+    return SkillVisibility(
+        granted=granted_skills(user_api_key_dict, inherited),
+        sees_private=False,
+        owner_user_id=user_api_key_dict.user_id,
+    )
 
 
 async def _team_object(user_api_key_dict: UserAPIKeyAuth, check_db_only: bool) -> "LiteLLM_TeamTable | None":
@@ -199,15 +218,15 @@ async def _ui_skill_visibility(caller: UserAPIKeyAuth) -> SkillVisibility:
         return PUBLIC_ONLY
     own: Final = await _ui_user_skills(user, caller)
     teams: Final = [await _ui_team_skills(caller, team_id) for team_id in frozenset(user.teams) if team_id]
-    return SkillVisibility(granted=own.union(*teams), sees_private=False)
+    return SkillVisibility(granted=own.union(*teams), sees_private=False, owner_user_id=caller.user_id)
 
 
-async def _login_user_skills(caller: UserAPIKeyAuth) -> frozenset[str]:
+async def _login_user_skills(caller: UserAPIKeyAuth) -> tuple[frozenset[str], bool]:
     """Skills granted directly to the user behind a ``lite login`` token, which has no key row to carry them."""
     if not caller.is_session_token or not caller.user_id:
-        return frozenset()
+        return frozenset(), not caller.is_session_token
     user: Final = await _active_user(caller)
-    return await _ui_user_skills(user, caller) if user is not None else frozenset()
+    return (await _ui_user_skills(user, caller), True) if user is not None else (frozenset(), False)
 
 
 async def access_group_skills(user_api_key_dict: UserAPIKeyAuth) -> AccessGroupSkills:
@@ -255,6 +274,9 @@ async def resolve_skill_visibility(
     if is_ui_session_credential(user_api_key_dict):
         return await _ui_skill_visibility(user_api_key_dict)
     visibility: Final = skill_visibility(user_api_key_dict, await load_access_group_skills(user_api_key_dict))
+    login_access: Final = await _login_user_skills(user_api_key_dict)
     return SkillVisibility(
-        granted=visibility.granted | await _login_user_skills(user_api_key_dict), sees_private=visibility.sees_private
+        granted=visibility.granted | login_access[0],
+        sees_private=visibility.sees_private,
+        owner_user_id=visibility.owner_user_id if login_access[1] else None,
     )

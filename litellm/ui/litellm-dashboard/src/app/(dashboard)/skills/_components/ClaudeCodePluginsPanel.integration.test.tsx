@@ -121,11 +121,25 @@ const respondToWrite = (path: string, body: RequestInit["body"]) => {
     submissions = submissions.map((item) => ({ ...item, status: "withdrawn", can_edit: false }));
     return Response.json(submissions[0]);
   }
+  if (
+    path === `/skill-hub/skills/${published.name}/unpublish` ||
+    path === `/skill-hub/skills/${published.name}/publish`
+  ) {
+    catalog = catalog.map((skill) => ({
+      ...skill,
+      visibility: path.endsWith("/unpublish") ? "private" : "public",
+    }));
+    return Response.json(catalog[0]);
+  }
   if (directPublication) {
     catalog = [{ ...catalog[0], version: "3.0.0", description: "Admin-published instructions" }];
     return Response.json(catalog[0]);
   }
-  submissions = [pending];
+  submissions = [
+    path === `/skill-hub/skills/${published.name}`
+      ? { ...pending, can_edit: true, proposal: { ...pending.proposal, visibility: "public" } }
+      : pending,
+  ];
   const result = {
     status: "pending_review",
     action: "submitted",
@@ -139,8 +153,11 @@ const respondToSubmissionsPage = (url: URL) => {
   const limit = Number(url.searchParams.get("limit") ?? "20");
   const offset = Number(url.searchParams.get("offset") ?? "0");
   pageRequests.push({ limit, offset });
-  const page = submissions.slice(offset, offset + limit);
-  return Response.json({ submissions: page, count: page.length, has_more: offset + limit < submissions.length });
+  const matching = submissions.filter(
+    (submission) => !url.searchParams.has("status") || submission.status === url.searchParams.get("status"),
+  );
+  const page = matching.slice(offset, offset + limit);
+  return Response.json({ submissions: page, count: page.length, has_more: offset + limit < matching.length });
 };
 
 const makeSubmissions = (count: number): SkillSubmission[] =>
@@ -460,6 +477,7 @@ it("allows a member submission, explains approval and refreshes their pending li
     target: { value: "https://github.com/example/new-skill" },
   });
   fireEvent.click(screen.getByRole("radio", { name: "Store a copy in LiteLLM" }));
+  fireEvent.click(screen.getByRole("radio", { name: "Private" }));
   fireEvent.change(screen.getByLabelText("Registry name (optional)"), { target: { value: "review-alias" } });
   fireEvent.click(screen.getByText("Advanced metadata (optional)"));
   for (const [label, value] of [
@@ -480,13 +498,55 @@ it("allows a member submission, explains approval and refreshes their pending li
     path: "/skill-hub/skills/import",
     method: "POST",
   });
-  expect(JSON.parse(String(writes[0].body)).metadata).toEqual({ name: "review-alias", ...authoredMetadata });
+  expect(JSON.parse(String(writes[0].body))).toMatchObject({
+    visibility: "private",
+    metadata: { name: "review-alias", visibility: "private", ...authoredMetadata },
+  });
   fireEvent.click(screen.getByRole("tab", { name: "My submissions" }));
   expect(await screen.findByText("Pending review")).toBeInTheDocument();
   fireEvent.click(screen.getByRole("button", { name: "View details" }));
   expect(await screen.findByText("Awaiting admin approval. The published skill remains unchanged")).toBeInTheDocument();
   expect(screen.queryByRole("button", { name: "Approve and publish" })).not.toBeInTheDocument();
   expect(screen.queryByRole("button", { name: "Reject" })).not.toBeInTheDocument();
+});
+
+it("sends private visibility for a ZIP upload without registry metadata", async () => {
+  submissions = [];
+  renderWithProviders(<ClaudeCodePluginsPanel accessToken="member-token" userRole="Internal User" />);
+  fireEvent.click(await screen.findByRole("button", { name: "+ Register your skill" }));
+  fireEvent.click(screen.getByRole("radio", { name: "Private" }));
+  fireEvent.change(screen.getByLabelText("Skill ZIP file"), {
+    target: { files: [new File(["skill"], "new-skill.zip", { type: "application/zip" })] },
+  });
+  fireEvent.click(screen.getByRole("button", { name: "Submit for approval" }));
+  await waitFor(() => expect(writes).toHaveLength(1));
+  expect(writes[0].path).toBe("/skill-hub/skills/upload");
+  const body = writes[0].body as FormData;
+  expect(body.get("visibility")).toBe("private");
+  expect(body.get("metadata")).toBeNull();
+});
+
+it("lets a creator make their published skill private", async () => {
+  catalog = [{ ...published, created_by: "creator-id" }];
+  renderWithProviders(
+    <ClaudeCodePluginsPanel accessToken="member-token" userId="creator-id" userRole="Internal User" />,
+  );
+  fireEvent.click(await screen.findByText(published.name));
+  fireEvent.click(await screen.findByRole("button", { name: "Make private" }));
+  expect(writes[0].path).toBe(`/skill-hub/skills/${published.name}/unpublish`);
+  expect(await screen.findByRole("button", { name: "Request public approval" })).toBeInTheDocument();
+  fireEvent.click(screen.getByRole("button", { name: "Request public approval" }));
+  await waitFor(() => expect(writes).toHaveLength(2));
+  expect(writes[1].path).toBe(`/skill-hub/skills/${published.name}`);
+  expect(writes[1].method).toBe("PUT");
+  expect(JSON.parse(String(writes[1].body))).toMatchObject({
+    visibility: "public",
+    expected_updated_at: published.updated_at,
+  });
+  expect(await screen.findByRole("button", { name: "Public approval requested" })).toBeDisabled();
+  fireEvent.click(screen.getByRole("button", { name: "Public approval requested" }));
+  expect(writes).toHaveLength(2);
+  expect(toast.success).toHaveBeenCalledWith("Submitted for admin approval. The published skill is unchanged");
 });
 
 it("retries failed detail loading before enabling edits", async () => {
@@ -599,7 +659,13 @@ it.each(["metadata", "upload"])(
 
 it("lets an admin inspect full proposed values, download the private ZIP, approve and see refreshed published details", async () => {
   identities = [creator];
-  submissions = [{ ...pending, submitted_by: creator.user_id, proposal: { ...pending.proposal, ...authoredMetadata } }];
+  submissions = [
+    {
+      ...pending,
+      submitted_by: creator.user_id,
+      proposal: { ...pending.proposal, ...authoredMetadata, visibility: "private" },
+    },
+  ];
   const click = vi.spyOn(HTMLAnchorElement.prototype, "click").mockImplementation(() => {});
   vi.stubGlobal(
     "URL",
@@ -621,6 +687,10 @@ it("lets an admin inspect full proposed values, download the private ZIP, approv
   expect(dialog.getByText(/proposed-ref/)).toBeInTheDocument();
   expect(dialog.getByText(/sha256:reviewed/)).toBeInTheDocument();
   expect(dialog.getAllByText(published.namespace!)).toHaveLength(2);
+  expect(dialog.getByRole("combobox", { name: "Visibility after approval" })).toHaveValue("private");
+  fireEvent.change(dialog.getByRole("combobox", { name: "Visibility after approval" }), {
+    target: { value: "public" },
+  });
   fireEvent.click(dialog.getByRole("button", { name: "Download submitted ZIP" }));
   await waitFor(() => expect(click).toHaveBeenCalledOnce());
   expect(fetchMock).toHaveBeenCalledWith(
@@ -632,6 +702,7 @@ it("lets an admin inspect full proposed values, download the private ZIP, approv
   );
   fireEvent.click(dialog.getByRole("button", { name: "Approve and publish" }));
   expect(await screen.findByText("Approved")).toBeInTheDocument();
+  expect(JSON.parse(String(writes.at(-1)?.body))).toMatchObject({ visibility: "public" });
   expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
   fireEvent.click(screen.getByRole("tab", { name: "Published skills" }));
   await waitFor(() =>
@@ -968,7 +1039,7 @@ it("keeps admin review separate from ownership and sends the displayed revision"
   expect(screen.queryByRole("button", { name: "Withdraw submission" })).not.toBeInTheDocument();
   fireEvent.click(await screen.findByRole("button", { name: "Approve and publish" }));
   expect(await screen.findByText("Approved")).toBeInTheDocument();
-  expect(JSON.parse(String(writes[0].body))).toEqual({ expected_revision: 7 });
+  expect(JSON.parse(String(writes[0].body))).toEqual({ expected_revision: 7, visibility: "public" });
 });
 
 it.each(["metadata", "upload"])(

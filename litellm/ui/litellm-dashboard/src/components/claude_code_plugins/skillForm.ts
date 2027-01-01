@@ -43,6 +43,7 @@ export interface SkillFormValues {
   category: string;
   homepage: string;
   sha256: string;
+  visibility: "public" | "private";
 }
 
 const EMPTY_SKILL_FORM: SkillFormValues = {
@@ -65,6 +66,7 @@ const EMPTY_SKILL_FORM: SkillFormValues = {
   category: "",
   homepage: "",
   sha256: "",
+  visibility: "public",
 };
 
 export const skillFormValues = (skill?: SkillHubSkill): SkillFormValues => {
@@ -81,6 +83,7 @@ export const skillFormValues = (skill?: SkillHubSkill): SkillFormValues => {
     authorEmail: skill.author?.email ?? "",
     category: skill.category ?? "",
     homepage: skill.homepage ?? "",
+    visibility: skill.visibility,
   };
 };
 
@@ -109,6 +112,7 @@ export const buildSkillUploadMetadata = (values: SkillFormValues): SkillUploadMe
   if (!values.name.trim()) return undefined;
   return {
     name: values.name.trim(),
+    visibility: values.visibility,
     ...(values.version.trim() ? { version: values.version.trim() } : {}),
     ...(values.description.trim() ? { description: values.description.trim() } : {}),
     ...(values.domain.trim() ? { domain: values.domain.trim() } : {}),
@@ -136,6 +140,7 @@ export const buildSkillImport = (values: SkillFormValues): SkillImport | null =>
   const metadata = buildSkillUploadMetadata(values);
   return {
     ...source.selection,
+    visibility: values.visibility,
     ...(values.accessToken.trim() ? { access_token: values.accessToken.trim() } : {}),
     ...(values.version.trim() ? { version: values.version.trim() } : {}),
     ...(metadata ? { metadata } : {}),
@@ -238,6 +243,7 @@ const skillFormShape = {
   category: z.string(),
   homepage: z.string(),
   sha256: z.string(),
+  visibility: z.enum(["public", "private"]),
 };
 
 export const skillFormSchema = (skill?: SkillHubSkill) =>

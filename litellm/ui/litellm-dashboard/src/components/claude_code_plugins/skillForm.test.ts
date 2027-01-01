@@ -27,6 +27,7 @@ const skill: SkillHubSkill = {
 
 const metadata = {
   name: "registry-alias",
+  visibility: "public" as const,
   description: "Registry description.".repeat(80),
   domain: "Engineering",
   namespace: "tools",
@@ -103,7 +104,7 @@ describe("skill form payloads", () => {
     expect(buildSkillUploadMetadata(skillFormSchema().parse({ ...values, mode: "upload" }))).toEqual(metadata);
     const imported = { ...values, mode: "import" as const, url: "https://github.com/example/repo" };
     const { url, skill, ref, path, version } = imported;
-    const expectedImport = { url, skill, ref, path, version, metadata };
+    const expectedImport = { url, skill, ref, path, version, metadata, visibility: "public" };
     expect(buildSkillImport(skillFormSchema().parse(imported))).toEqual(expectedImport);
     const source = {
       source: "git-subdir",
@@ -158,7 +159,13 @@ describe("skill form validation", () => {
     "normalizes %s through validation and request serialization",
     (host) => {
       const url = `https://${host}/example/repo${host === "skills.sh" ? "/review" : ""}`;
-      const expected = { url, ref: "main", path: "skills/review", ...(host !== "skills.sh" ? { skill: "draft" } : {}) };
+      const expected = {
+        url,
+        ref: "main",
+        path: "skills/review",
+        visibility: "public",
+        ...(host !== "skills.sh" ? { skill: "draft" } : {}),
+      };
       for (const inputUrl of [
         url,
         ` ${url.replace(host, host.toUpperCase())} `,
@@ -190,6 +197,7 @@ describe("skill form validation", () => {
     expect(availableSkillUrlModes(localGitLab.url)).toEqual(["register", "import"]);
     expect(buildSkillImport(skillFormSchema().parse(localGitLab))).toEqual({
       url: "https://gitlab.local:8443/team/sub/skills",
+      visibility: "public",
     });
 
     const testToken = "unit-test-" + "ui-token";
@@ -204,6 +212,7 @@ describe("skill form validation", () => {
       url: "https://ghe.internal/author/repo",
       git_host: "github",
       access_token: testToken,
+      visibility: "public",
     });
   });
 
@@ -216,6 +225,7 @@ describe("skill form validation", () => {
     };
     expect(buildSkillImport(skillFormSchema().parse(githubWithStaleGitLab))).toEqual({
       url: "https://github.com/example/repo",
+      visibility: "public",
     });
 
     const gitlabWithStaleGitHub = {
@@ -226,6 +236,7 @@ describe("skill form validation", () => {
     };
     expect(buildSkillImport(skillFormSchema().parse(gitlabWithStaleGitHub))).toEqual({
       url: "https://gitlab.com/team/skills",
+      visibility: "public",
     });
 
     const skillsShWithStaleGitLab = {
@@ -236,6 +247,7 @@ describe("skill form validation", () => {
     };
     expect(buildSkillImport(skillFormSchema().parse(skillsShWithStaleGitLab))).toEqual({
       url: "https://skills.sh/example/repo/review",
+      visibility: "public",
     });
   });
 

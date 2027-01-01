@@ -19,7 +19,14 @@ import {
   AlertDialogHeader,
   AlertDialogTitle,
 } from "@/components/ui/alert-dialog";
-import { listSkillHubSkills, getSkillHubSkill, deleteSkillHubSkill } from "@/components/networking";
+import {
+  listSkillHubSkills,
+  getSkillHubSkill,
+  deleteSkillHubSkill,
+  setSkillHubVisibility,
+  updateSkillHubSkill,
+  listSkillSubmissions,
+} from "@/components/networking";
 import AddPluginForm from "./add_plugin_form";
 import PluginTable from "./PluginTable";
 import SkillDetail, { skillHubDetail } from "@/components/claude_code_plugins/skill_detail";
@@ -32,6 +39,7 @@ import { useUserIdentityLookup } from "@/app/(dashboard)/hooks/users/useUsers";
 
 interface ClaudeCodePluginsPanelProps {
   accessToken: string | null;
+  userId?: string | null;
   userRole?: string;
   isViewOnly?: boolean;
 }
@@ -54,6 +62,7 @@ function skillPermissions(accessToken: string | null, userRole: string, isViewOn
 
 interface CatalogSkillDetailProps {
   userRole: string;
+  userId?: string | null;
   isViewOnly: boolean;
   skill: SkillHubSkill;
   accessToken: string | null;
@@ -67,6 +76,7 @@ interface CatalogSkillDetailProps {
 
 function CatalogSkillDetail({
   userRole,
+  userId,
   isViewOnly,
   skill,
   accessToken,
@@ -79,6 +89,7 @@ function CatalogSkillDetail({
 }: CatalogSkillDetailProps) {
   const { t } = useTranslation();
   const queryClient = useQueryClient();
+  const [changingVisibility, setChangingVisibility] = useState(false);
   const detailKey = [...queryScope, "detail", skill.id, skill.name];
   const detail = useQuery({
     queryKey: detailKey,
@@ -86,6 +97,52 @@ function CatalogSkillDetail({
     enabled: Boolean(accessToken),
   });
   const displayedSkill = detail.data ?? skill;
+  const canChangeVisibility = canWrite && (isAdmin || Boolean(userId && displayedSkill.created_by === userId));
+  const checksPublicRequest = !isAdmin && canChangeVisibility && displayedSkill.visibility === "private";
+  const pendingPublicQuery = useQuery({
+    queryKey: [...queryScope, "pending-public", displayedSkill.name],
+    queryFn: () => listSkillSubmissions(accessToken!, { limit: 100, offset: 0, status: "pending_review" }),
+    enabled: Boolean(accessToken && checksPublicRequest),
+  });
+  const pendingPublicRequest = pendingPublicQuery.data?.submissions.find(
+    (submission) => submission.skill_name === displayedSkill.name && submission.proposal.visibility === "public",
+  );
+  const canShowVisibilityAction = canChangeVisibility && detail.isSuccess;
+  const publicRequestLoaded = !checksPublicRequest || (pendingPublicQuery.isSuccess && !pendingPublicQuery.isFetching);
+  const visibilityActionReady =
+    canShowVisibilityAction && !detail.isFetching && !changingVisibility && publicRequestLoaded;
+  const publicRequestLabel = checksPublicRequest ? t("skills.panel.requestPublicApproval") : undefined;
+  const visibilityActionLabel = pendingPublicRequest ? t("skills.panel.publicApprovalRequested") : publicRequestLabel;
+  const changeVisibility = async () => {
+    if (!accessToken || !canChangeVisibility || changingVisibility) return;
+    setChangingVisibility(true);
+    try {
+      const needsApproval = !isAdmin && displayedSkill.visibility === "private";
+      const updated = needsApproval
+        ? await updateSkillHubSkill(accessToken, displayedSkill.name, {
+            visibility: "public",
+            expected_updated_at: displayedSkill.updated_at,
+          })
+        : await setSkillHubVisibility(
+            accessToken,
+            displayedSkill.name,
+            displayedSkill.visibility === "public" ? "private" : "public",
+          );
+      if (isPendingSkill(updated)) {
+        onRefreshed(updated);
+        await queryClient.invalidateQueries({ queryKey: [...queryScope, "pending-public", displayedSkill.name] });
+        toast.success(t("skills.addForm.toasts.submitted"));
+        return;
+      }
+      queryClient.setQueryData(detailKey, updated);
+      onRefreshed(updated);
+      toast.success(t("skills.panel.visibilityUpdated"));
+    } catch (error) {
+      toast.error(t("skills.panel.visibilityFailed"));
+    } finally {
+      setChangingVisibility(false);
+    }
+  };
   const users = useUserIdentityLookup([displayedSkill.created_by, displayedSkill.approved_by], {
     accessToken,
     userRole,
@@ -109,6 +166,8 @@ function CatalogSkillDetail({
         isAdmin={isAdmin}
         onRestored={(restored) => queryClient.setQueryData(detailKey, restored)}
         onEditClick={canWrite && detail.isSuccess && !detail.isFetching ? () => onEdit(detail.data) : undefined}
+        onVisibilityClick={visibilityActionReady && !pendingPublicRequest ? () => void changeVisibility() : undefined}
+        visibilityActionLabel={visibilityActionLabel}
         canRefresh={canWrite && detail.isSuccess}
         onRefreshed={(response) => {
           if (!isPendingSkill(response)) {
@@ -123,6 +182,7 @@ function CatalogSkillDetail({
 
 const SkillsPanelContent: React.FC<ClaudeCodePluginsPanelProps> = ({
   accessToken,
+  userId,
   userRole = "",
   isViewOnly = false,
 }) => {
@@ -202,6 +262,7 @@ const SkillsPanelContent: React.FC<ClaudeCodePluginsPanelProps> = ({
       {selectedSkill ? (
         <CatalogSkillDetail
           userRole={userRole}
+          userId={userId}
           isViewOnly={readOnly}
           skill={selectedSkill}
           isAdmin={isAdmin}
