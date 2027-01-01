@@ -3810,6 +3810,80 @@ async def test_stream_ends_without_waiting_for_served_output_and_logging_still_s
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("rewrites_stream", [False, True])
+@pytest.mark.parametrize(
+    ("old", "new", "logging_reads_it_alike"),
+    [
+        (b"", b"", True),
+        (b"\n", b"\r\n", False),
+        (b"data: {", b"data: {\ndata: ", False),
+        (b"\n\n", b"\n: note\n\n", False),
+    ],
+    ids=["plain", "carriage-returns", "json-over-two-data-lines", "comment-after-data"],
+)
+async def test_served_output_is_rebuilt_only_for_a_stream_that_could_differ_from_the_one_read(
+    monkeypatch, rewrites_stream: bool, old: bytes, new: bytes, logging_reads_it_alike: bool
+):
+    from litellm.caching.caching import DualCache
+    from litellm.integrations.custom_logger import CustomLogger
+    from litellm.litellm_core_utils.litellm_logging import Logging
+    from litellm.litellm_core_utils.served_output_texts import SERVED_OUTPUT_TEXTS_KEY, ServedChoiceText
+    from litellm.proxy.utils import ProxyLogging
+
+    class Shout(CustomLogger):
+        streams_seen = 0
+
+        def leaves_stream_unchanged(self, user_api_key_dict, request_data) -> bool:
+            return not rewrites_stream
+
+        async def async_post_call_streaming_iterator_hook(self, user_api_key_dict, response, request_data):
+            Shout.streams_seen += 1
+            async for chunk in response:
+                yield chunk.replace(b"final answer", b"FINAL ANSWER")
+
+    monkeypatch.setattr(litellm, "callbacks", [Shout()])
+    logging_obj: Final = Logging(
+        model="claude-sonnet-4-5",
+        messages=[],
+        stream=True,
+        call_type="anthropic_messages",
+        start_time=datetime.now(),
+        litellm_call_id="served-output-relayed",
+        function_id="served-output-relayed",
+    )
+    logged: Final = asyncio.get_running_loop().create_future()
+
+    async def deferred_logging() -> None:
+        logged.set_result(logging_obj.model_call_details.get(SERVED_OUTPUT_TEXTS_KEY))
+
+    logging_obj._on_deferred_stream_complete = deferred_logging
+    logging_obj._deferred_stream_complete_args = ()
+    events: Final = [event.replace(old, new) if old else event for event in _anthropic_thinking_sse(3)]
+
+    async def upstream():
+        for event in events:
+            yield event
+
+    served: Final = [
+        chunk
+        async for chunk in ProxyLogging(user_api_key_cache=DualCache()).async_post_call_streaming_iterator_hook(
+            response=upstream(),
+            user_api_key_dict=UserAPIKeyAuth(api_key="hashed", request_route="/v1/messages"),
+            request_data={"model": "claude-sonnet-4-5", "litellm_logging_obj": logging_obj},
+        )
+    ]
+    texts: Final = await asyncio.wait_for(logged, timeout=5)
+
+    assert Shout.streams_seen == int(rewrites_stream)
+    if rewrites_stream:
+        assert b"FINAL ANSWER" in b"".join(served)
+        assert texts == (ServedChoiceText("FINAL ANSWER"),)
+    else:
+        assert served == events
+        assert texts == (None if logging_reads_it_alike else (ServedChoiceText("final answer"),))
+
+
+@pytest.mark.asyncio
 async def test_streams_wait_for_their_served_output_once_background_rebuilds_hit_the_cap(monkeypatch):
     from litellm.caching.caching import DualCache
     from litellm.integrations.custom_logger import CustomLogger

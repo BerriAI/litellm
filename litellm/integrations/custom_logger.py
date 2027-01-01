@@ -597,6 +597,11 @@ class CustomLogger:  # https://docs.litellm.ai/docs/observability/custom_callbac
         async for item in response:
             yield item
 
+    def leaves_stream_unchanged(self, user_api_key_dict: UserAPIKeyAuth, request_data: Mapping[str, object]) -> bool:
+        """Whether ``async_post_call_streaming_iterator_hook`` would do nothing on this request but relay its chunks,
+        so the proxy can leave it out of the stream."""
+        return False
+
     #### SINGLE-USE #### - https://docs.litellm.ai/docs/observability/custom_callback#using-your-custom-callback-function
 
     def log_input_event(

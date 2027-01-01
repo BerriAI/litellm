@@ -3756,3 +3756,26 @@ def test_a_refused_stream_that_fails_before_it_ends_is_charged_by_the_same_rule_
     assert logging_obj.model_call_details["response_cost"] == pytest.approx(
         _price_of(usage, _DEPLOYMENT_PRICING) if charged else 0.0
     )
+
+
+@pytest.mark.parametrize("as_type", [str, bytes])
+@pytest.mark.parametrize(
+    "spell", [lambda name: name, lambda name: "\\u%04x" % ord(name[0]) + name[1:]], ids=["plain", "escaped"]
+)
+def test_end_of_stream_scans_find_their_events_however_the_name_is_spelled(as_type, spell):
+    from litellm.proxy.pass_through_endpoints.llm_provider_handlers.anthropic_passthrough_logging_handler import (
+        _bedrock_trace_payload,
+        _message_delta_usages,
+    )
+
+    frames = [
+        'data: {"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": "hi"}}\n\n',
+        'data: {"type": "%s", "delta": {}, "usage": {"output_tokens": 7}}\n\n' % spell("message_delta"),
+        'data: {"type": "message_stop", "%s": {"guardrail": 1}}\n\n' % spell("amazon-bedrock-trace"),
+    ]
+    chunks = [frame.encode() if as_type is bytes else frame for frame in frames]
+
+    assert list(_message_delta_usages(chunks)) == [{"output_tokens": 7}]
+    trace = _bedrock_trace_payload(chunks)
+    assert trace is not None and trace["amazon-bedrock-trace"] == {"guardrail": 1}
+    assert _bedrock_trace_payload(chunks[:2]) is None

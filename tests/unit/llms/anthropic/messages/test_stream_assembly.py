@@ -882,3 +882,86 @@ def test_copies_of_a_delta_only_httpx_dispatches_do_not_read_alike(line_break: b
     assert not anthropic_sse_reads_alike(
         _message(_block_start(0, _TEXT_BLOCK), _text(0, "4111 "), repeated, hidden, hidden, _stop(0))
     )
+
+
+def _text_delta(index: int, text: object, **extra: object) -> dict[str, object]:
+    return {"type": "content_block_delta", "index": index, "delta": {"type": "text_delta", "text": text, **extra}}
+
+
+def test_text_runs_are_joined_only_within_one_block_and_only_when_they_carry_nothing_else():
+    from litellm.llms.anthropic.messages.stream_assembly import _with_text_runs_joined
+
+    ping: Final = {"type": "ping"}
+    with_extra: Final = _text_delta(1, "f", citations=[])
+    not_text: Final = _text_delta(1, None)
+    events: Final = (
+        _text_delta(0, "a"),
+        _text_delta(0, "b"),
+        _text_delta(1, "c"),
+        ping,
+        _text_delta(1, "d"),
+        _text_delta(1, "e"),
+        with_extra,
+        not_text,
+    )
+
+    assert _with_text_runs_joined(events) == (
+        _text_delta(0, "ab"),
+        _text_delta(1, "c"),
+        ping,
+        _text_delta(1, "de"),
+        with_extra,
+        not_text,
+    )
+
+
+def test_a_stream_of_many_deltas_assembles_like_one_that_sent_each_text_whole():
+    def stream(texts: tuple[tuple[str, ...], tuple[str, ...]]) -> tuple[bytes, ...]:
+        return (
+            _frame(
+                "message_start",
+                {
+                    "type": "message_start",
+                    "message": {
+                        "id": "msg_1",
+                        "type": "message",
+                        "role": "assistant",
+                        "model": "claude-sonnet-4-5",
+                        "content": [],
+                        "usage": {"input_tokens": 3, "output_tokens": 1},
+                    },
+                },
+            ),
+            _block_start(0, {"type": "text", "text": ""}),
+            *(_frame("content_block_delta", _text_delta(0, text)) for text in texts[0]),
+            _frame("content_block_stop", {"type": "content_block_stop", "index": 0}),
+            _tool_start(1),
+            *(
+                _frame(
+                    "content_block_delta",
+                    {
+                        "type": "content_block_delta",
+                        "index": 1,
+                        "delta": {"type": "input_json_delta", "partial_json": part},
+                    },
+                )
+                for part in ('{"city": ', '"Oslo"}')
+            ),
+            _frame("content_block_stop", {"type": "content_block_stop", "index": 1}),
+            _block_start(2, {"type": "text", "text": ""}),
+            *(_frame("content_block_delta", _text_delta(2, text)) for text in texts[1]),
+            _frame("content_block_stop", {"type": "content_block_stop", "index": 2}),
+            _frame(
+                "message_delta",
+                {"type": "message_delta", "delta": {"stop_reason": "tool_use"}, "usage": {"output_tokens": 9}},
+            ),
+            _frame("message_stop", {"type": "message_stop"}),
+        )
+
+    many: Final = assemble_anthropic_sse_stream(stream((("Hel", "lo ", "\u2028"), ("wor", "", "ld"))))
+    whole: Final = assemble_anthropic_sse_stream(stream((("Hello \u2028",), ("world",))))
+
+    assert many is not None and whole is not None
+    assert many.choices[0].message.content == "Hello \u2028world"
+    ignored: Final = {"id", "created"}
+    assert many.model_dump(exclude=ignored) == whole.model_dump(exclude=ignored)

@@ -507,3 +507,33 @@ def test_ttft_interval_resolves_through_the_deployments_it_could_land_on(
     deployments, global_interval, expected, why
 ):
     assert resolve_ttft_keepalive_interval(deployments, global_interval) == expected, why
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("settles", [True, False])
+async def test_waiting_for_a_read_leaves_it_running_and_drops_its_callback(settles: bool):
+    from litellm.proxy.common_utils.sse_keepalive import _wait_for_read
+
+    read: asyncio.Future[str] = asyncio.get_running_loop().create_future()
+    if settles:
+        asyncio.get_running_loop().call_soon(read.set_result, "chunk")
+    await asyncio.wait_for(_wait_for_read(read, 5 if settles else 0.01), timeout=2)
+
+    assert read.done() is settles
+    assert not read.cancelled()
+    assert not read._callbacks
+
+
+@pytest.mark.asyncio
+async def test_cancelling_the_wait_for_a_read_leaves_the_read_running():
+    from litellm.proxy.common_utils.sse_keepalive import _wait_for_read
+
+    read: asyncio.Future[str] = asyncio.get_running_loop().create_future()
+    waiting = asyncio.ensure_future(_wait_for_read(read, 5))
+    await asyncio.sleep(0)
+    waiting.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await waiting
+
+    assert not read.done()
+    assert not read._callbacks

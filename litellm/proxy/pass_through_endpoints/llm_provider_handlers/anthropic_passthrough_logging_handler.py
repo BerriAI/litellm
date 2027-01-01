@@ -86,10 +86,18 @@ def _event_payload(event: str) -> Mapping[str, object] | None:
         return None
 
 
+def _may_name(chunk: str | bytes, name: str) -> bool:
+    """Whether a payload in the chunk can hold ``name``, spelled out or with a JSON unicode escape."""
+    if isinstance(chunk, bytes):
+        return name.encode() in chunk or b"\\u" in chunk
+    return name in chunk or "\\u" in chunk
+
+
 def _bedrock_trace_payload(all_chunks: Sequence[str | bytes]) -> Mapping[str, object] | None:
     payloads: Final = (
         _event_payload(event)
         for chunk in reversed(all_chunks)
+        if _may_name(chunk, BEDROCK_INVOKE_TRACE_FIELD)
         for event in reversed(split_sse_chunk_into_events(chunk))
     )  # comprehension-ok: chunk then event, read newest first
     return next(
@@ -99,6 +107,8 @@ def _bedrock_trace_payload(all_chunks: Sequence[str | bytes]) -> Mapping[str, ob
 
 def _message_delta_usages(all_chunks: Sequence[str | bytes]) -> Iterator[object]:
     for chunk in reversed(all_chunks):
+        if not _may_name(chunk, "message_delta"):
+            continue
         yield from (
             payload.get("usage")
             for payload in map(_event_payload, reversed(split_sse_chunk_into_events(chunk)))
