@@ -116,12 +116,13 @@ from litellm.types.llms.anthropic import ANTHROPIC_BETA_HEADER_VALUES, Anthropic
 from litellm.types.secret_managers.main import KeyManagementSettings, KeyManagementSystem
 from litellm.types.utils import (
     ADDRESSED_RESPONSE_ID_FIELD,
+    LlmProviders,
     SelectTokenizerResponse,
     SpecialEnums,
     TokenCountMessagesFormat,
     TokenCountResponse,
 )
-from litellm.utils import _HUGGINGFACE_TOKENIZER_LOAD_OUTCOMES
+from litellm.utils import _HUGGINGFACE_TOKENIZER_LOAD_OUTCOMES, ProviderConfigManager
 
 from tests.unit.proxy.router_entry_point_stubs import route_entry_points_to_stubs
 
@@ -3168,6 +3169,60 @@ async def test_token_count_model_provider_selects_the_endpoint_and_preserves_the
         model,
         "token_count_model",
     )
+
+
+@pytest.mark.asyncio
+async def test_a_claude_platform_deployments_bedrock_token_count_model_counts_on_bedrock(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.delenv("AWS_BEARER_TOKEN_BEDROCK", raising=False)
+    model: Final = "anthropic.claude-opus-5-5"
+    bedrock: Final = _CountTokensPeer({"inputTokens": 193})
+    counter: Final = ProviderConfigManager.get_route_token_counter(
+        model="bedrock/claude_platform/claude-sonnet-5-6", provider=LlmProviders.BEDROCK
+    )
+    assert counter is not None
+    settings: Final = resolve_token_count_settings(
+        configured={"token_count_model": {"model": model, "litellm_provider": "bedrock", "region": "us-east-1"}},
+        default={},
+        deployment_region=lambda: "us-west-2",
+    )
+
+    with patch.object(
+        bedrock_count_tokens_http,
+        "get_async_httpx_client",
+        return_value=AsyncHTTPHandler(transport=httpx.MockTransport(bedrock)),
+    ):
+        result: Final = await _provider_token_count(
+            count_with=partial(
+                _try_provider_token_count,
+                counter,
+                "bedrock",
+                messages=_COUNT_REQUEST.messages,
+                contents=_COUNT_REQUEST.contents,
+                request_model=_COUNT_REQUEST.model,
+                deployment={
+                    "litellm_params": {
+                        "model": "bedrock/claude_platform/claude-sonnet-5-6",
+                        "workspace_id": "wrkspc_01TEST",
+                        "aws_access_key_id": "<AWS_ACCESS_KEY_ID>",
+                        "aws_secret_access_key": "<AWS_SECRET_ACCESS_KEY>",
+                        "aws_region_name": "us-west-2",
+                    }
+                },
+                tools=_COUNT_REQUEST.tools,
+                system=_COUNT_REQUEST.system,
+            ),
+            model_to_use="claude_platform/claude-sonnet-5-6",
+            request_model=_COUNT_REQUEST.model,
+            settings=settings,
+            local_estimate_allowed=False,
+        )
+
+    assert isinstance(result, TokenCountResponse)
+    assert (result.total_tokens, result.count_source) == (193, "token_count_model")
+    (sent,) = bedrock.requests
+    assert (sent.url.host, sent.url.path) == ("bedrock-runtime.us-east-1.amazonaws.com", f"/model/{model}/count-tokens")
 
 
 @pytest.mark.parametrize(
@@ -8121,6 +8176,56 @@ async def test_a_claude_on_google_cloud_count_is_googles_count_for_the_deploymen
     )
     assert sent.headers["authorization"] == "Bearer <GOOGLE_ACCESS_TOKEN>"
     assert "x-api-key" not in sent.headers
+
+
+@pytest.mark.asyncio
+async def test_a_claude_platform_on_aws_count_is_claude_platforms_count_for_the_deployments_workspace(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import litellm.proxy.anthropic_endpoints.endpoints as anthropic_endpoints
+    import litellm.proxy.proxy_server as proxy_server
+
+    for name in ("ANTHROPIC_AWS_API_KEY", "ANTHROPIC_AWS_BASE_URL", "ANTHROPIC_AWS_API_BASE", "AWS_BEARER_TOKEN_BEDROCK"):
+        monkeypatch.delenv(name, raising=False)
+    claude_platform: Final = _CountTokensPeer({"input_tokens": 10})
+    router: Final = Router(
+        model_list=[
+            {
+                "model_name": "claude-aws",
+                "litellm_params": {
+                    "model": "bedrock/claude_platform/claude-sonnet-5-6",
+                    "aws_access_key_id": "<AWS_ACCESS_KEY_ID>",
+                    "aws_secret_access_key": "<AWS_SECRET_ACCESS_KEY>",
+                    "aws_region_name": "us-east-1",
+                    "workspace_id": "wrkspc_01TEST",
+                },
+            }
+        ]
+    )
+    mock_request: Final = MagicMock(spec=Request)
+    mock_request.headers = {}
+
+    with (
+        patch.object(proxy_server, "llm_router", router),
+        patch.object(
+            anthropic_endpoints,
+            "read_request_body",
+            AsyncMock(return_value={"model": "claude-aws", "messages": [{"role": "user", "content": "hi"}]}),
+        ),
+        patch.object(
+            anthropic_count_tokens_handler,
+            "get_async_httpx_client",
+            return_value=AsyncHTTPHandler(transport=httpx.MockTransport(claude_platform)),
+        ),
+    ):
+        response: Final = await anthropic_count_tokens(mock_request, Response(), MagicMock())
+
+    assert response == {"input_tokens": 10, "litellm_count_source": "provider"}
+    (sent,) = claude_platform.requests
+    assert str(sent.url) == "https://aws-external-anthropic.us-east-1.api.aws/v1/messages/count_tokens"
+    assert json.loads(sent.content)["model"] == "claude-sonnet-5-6"
+    assert sent.headers["anthropic-workspace-id"] == "wrkspc_01TEST"
+    assert "/us-east-1/aws-external-anthropic/aws4_request" in sent.headers["authorization"]
 
 
 class _BedrockInvokeModel(BaseModel):

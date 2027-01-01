@@ -4,11 +4,12 @@ Anthropic CountTokens API handler.
 Uses httpx for HTTP requests instead of the Anthropic SDK.
 """
 
-from collections.abc import Mapping
+from collections.abc import Awaitable, Callable, Mapping
 from typing import Final
 
 import httpx
 from pydantic import JsonValue, TypeAdapter
+from typing_extensions import TypeAliasType
 
 import litellm
 from litellm._logging import verbose_logger
@@ -20,6 +21,14 @@ from litellm.llms.anthropic.count_tokens.transformation import (
 from litellm.llms.custom_httpx.http_handler import get_async_httpx_client
 
 _COUNT_RESPONSE: Final = TypeAdapter(dict[str, JsonValue])
+
+CountRequestPreparer = TypeAliasType(
+    "CountRequestPreparer",
+    Callable[
+        [str, Mapping[str, str], Mapping[str, JsonValue]],
+        Awaitable[tuple[Mapping[str, str], Mapping[str, JsonValue] | bytes]],
+    ],
+)
 
 
 class AnthropicCountTokensHandler(AnthropicCountTokensConfig):
@@ -41,6 +50,7 @@ class AnthropicCountTokensHandler(AnthropicCountTokensConfig):
         optional_params: Mapping[str, JsonValue] | None = None,
         context_management: JsonValue = None,
         drop_params: bool = False,
+        prepare_request: CountRequestPreparer | None = None,
     ) -> dict[str, JsonValue]:
         """
         Handle a CountTokens request using httpx.
@@ -87,6 +97,11 @@ class AnthropicCountTokensHandler(AnthropicCountTokensConfig):
             headers: Final = self.get_count_tokens_headers(
                 auth_header, messages, context_management, request_body.get("thinking")
             )
+            sent_headers, sent_body = (
+                (headers, request_body)
+                if prepare_request is None
+                else await prepare_request(endpoint_url, headers, request_body)
+            )
 
             # Use LiteLLM's async httpx client
             async_client: Final = get_async_httpx_client(llm_provider=litellm.LlmProviders.ANTHROPIC)
@@ -94,11 +109,14 @@ class AnthropicCountTokensHandler(AnthropicCountTokensConfig):
             # Use provided timeout or fall back to litellm.request_timeout
             request_timeout: Final = timeout if timeout is not None else litellm.request_timeout
 
-            response: Final = await async_client.post(
-                endpoint_url,
-                headers=headers,
-                json=request_body,
-                timeout=request_timeout,
+            response: Final = (
+                await async_client.post(
+                    endpoint_url, headers=dict(sent_headers), content=sent_body, timeout=request_timeout
+                )
+                if isinstance(sent_body, bytes)
+                else await async_client.post(
+                    endpoint_url, headers=dict(sent_headers), json=sent_body, timeout=request_timeout
+                )
             )
 
             verbose_logger.debug("Response status: %s", response.status_code)

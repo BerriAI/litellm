@@ -4,8 +4,9 @@ Anthropic Token Counter implementation using the CountTokens API.
 
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
+from functools import partial
 from types import MappingProxyType
-from typing import Final, Protocol
+from typing import TYPE_CHECKING, Final, Protocol
 
 from pydantic import JsonValue
 
@@ -30,6 +31,10 @@ from litellm.llms.base_llm.base_utils import (
 )
 from litellm.types.utils import CountContextManagement, LlmProviders, TokenCountMessagesFormat, TokenCountResponse
 
+if TYPE_CHECKING:
+    from litellm.llms.anthropic.chat.transformation import AnthropicConfig
+    from litellm.llms.anthropic.messages.native.transformation import AnthropicMessagesConfig
+
 # Global handler instance - reuse across all token counting requests
 anthropic_count_tokens_handler: Final = AnthropicCountTokensHandler()
 
@@ -41,6 +46,10 @@ class AnthropicCountUpstream(Protocol):
     async def auth_header_and_api_base(
         self, litellm_params: Mapping[str, object], model: str, client_oauth_token: str | None
     ) -> tuple[Mapping[str, str] | None, str | None]: ...
+
+    async def prepare_count_request(
+        self, litellm_params: Mapping[str, object], url: str, headers: Mapping[str, str], body: Mapping[str, JsonValue]
+    ) -> tuple[Mapping[str, str], Mapping[str, JsonValue] | bytes]: ...
 
 
 @dataclass(frozen=True, slots=True)
@@ -65,6 +74,11 @@ class AnthropicApiCountUpstream:
             return configured_auth_header, api_base
         return AnthropicModelInfo.get_auth_header(api_key=client_oauth_token, api_base=api_base), api_base
 
+    async def prepare_count_request(
+        self, litellm_params: Mapping[str, object], url: str, headers: Mapping[str, str], body: Mapping[str, JsonValue]
+    ) -> tuple[Mapping[str, str], Mapping[str, JsonValue] | bytes]:
+        return headers, body
+
 
 ANTHROPIC_API_COUNT_UPSTREAM: Final = AnthropicApiCountUpstream()
 
@@ -76,12 +90,21 @@ class AnthropicTokenCounter(BaseTokenCounter):
         self,
         client_oauth_token: str | None = None,
         upstream: AnthropicCountUpstream = ANTHROPIC_API_COUNT_UPSTREAM,
+        chat_translator: "AnthropicConfig | None" = None,
+        messages_translator: "AnthropicMessagesConfig | None" = None,
     ) -> None:
         self.client_oauth_token: Final = client_oauth_token
         self._upstream: Final = upstream
+        self._chat_translator: Final = chat_translator
+        self._messages_translator: Final = messages_translator
 
     def with_client_oauth_token(self, client_oauth_token: str) -> "AnthropicTokenCounter":
-        return AnthropicTokenCounter(client_oauth_token=client_oauth_token, upstream=self._upstream)
+        return AnthropicTokenCounter(
+            client_oauth_token=client_oauth_token,
+            upstream=self._upstream,
+            chat_translator=self._chat_translator,
+            messages_translator=self._messages_translator,
+        )
 
     def should_use_token_counting_api(
         self,
@@ -92,11 +115,11 @@ class AnthropicTokenCounter(BaseTokenCounter):
     async def count_tokens(
         self,
         model_to_use: str,
-        messages: list[dict[str, JsonValue]] | None,
-        contents: list[dict[str, object]] | None,
-        deployment: dict[str, object] | None = None,
+        messages: Sequence[Mapping[str, JsonValue]] | None,
+        contents: Sequence[Mapping[str, object]] | None,
+        deployment: Mapping[str, object] | None = None,
         request_model: str = "",
-        tools: list[dict[str, JsonValue]] | None = None,
+        tools: Sequence[Mapping[str, JsonValue]] | None = None,
         system: JsonValue = None,
         messages_format: TokenCountMessagesFormat = "anthropic",
         output_format: JsonValue = None,
@@ -124,8 +147,17 @@ class AnthropicTokenCounter(BaseTokenCounter):
         from litellm.llms.anthropic.messages.native.transformation import AnthropicMessagesConfig
 
         litellm_params: Final = deployment_litellm_params(deployment)
+        counts_on_own_chat_path: Final = self._chat_translator is not None
         match translated := await anthropic_count_fields(
-            model_to_use, messages, system, tools, messages_format, AnthropicConfig(), chat_params
+            model_to_use,
+            messages,
+            system,
+            tools,
+            messages_format,
+            self._chat_translator or AnthropicConfig(),
+            chat_params,
+            translate_every_chat_request=counts_on_own_chat_path,
+            chat_litellm_params=litellm_params if counts_on_own_chat_path else MappingProxyType({}),
         ):
             case ChatCountTranslationError():
                 return translated.response(request_model, model_to_use, "anthropic_api")
@@ -147,7 +179,7 @@ class AnthropicTokenCounter(BaseTokenCounter):
             return malformed.response(request_model, model_to_use, "anthropic_api")
 
         match options := await asyncify(messages_count_options)(
-            AnthropicMessagesConfig(),
+            self._messages_translator or AnthropicMessagesConfig(),
             model_to_use,
             messages,
             count_options,
@@ -209,6 +241,7 @@ class AnthropicTokenCounter(BaseTokenCounter):
                 context_management=context_management.spec if context_management is not None else None,
                 drop_params=drops_unsupported_params(litellm_params.get("drop_params")),
                 timeout=deployment_timeout(litellm_params),
+                prepare_request=partial(self._upstream.prepare_count_request, litellm_params),
             )
 
             if result is not None:

@@ -1,4 +1,5 @@
 import json
+import os
 from collections.abc import Callable, Mapping
 from typing import Final
 from unittest.mock import MagicMock, patch
@@ -1024,3 +1025,477 @@ async def test_anthropic_messages_bedrock_claude_platform_forwards_a_message_thr
     assert len(requests) == 1
     assert requests[0]["body"]["thread"] == thread
     assert requests[0]["headers"]["anthropic-beta"] == "message-threads-2026-08-12"
+
+
+CLAUDE_PLATFORM_COUNT_ENV: Final = (
+    "ANTHROPIC_AWS_API_KEY",
+    "ANTHROPIC_AWS_BASE_URL",
+    "ANTHROPIC_AWS_API_BASE",
+    "ANTHROPIC_AWS_WORKSPACE_ID",
+    "ANTHROPIC_WORKSPACE_ID",
+    "AWS_BEARER_TOKEN_BEDROCK",
+)
+
+
+class ClaudePlatformCountBody(BaseModel):
+    """count_tokens fields per https://docs.anthropic.com/en/api/messages-count-tokens (2026-12) minus
+    context_management, which inference drops for this provider unless the deployment allows it"""
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    model: str
+    messages: list[dict]
+    system: str | list[dict] | None = None
+    tools: list[dict] | None = None
+    tool_choice: dict | None = None
+    thinking: dict | None = None
+
+
+BEDROCK_BEARER_TOKEN: Final = "fake-bedrock-bearer-token"
+
+
+def _sigv4_signature_holds(url: str, headers: Mapping[str, str], data: bytes) -> bool:
+    from botocore.auth import SigV4Auth
+    from botocore.awsrequest import AWSRequest
+
+    fields: Final = dict(
+        part.strip().split("=", 1) for part in headers["Authorization"].removeprefix("AWS4-HMAC-SHA256 ").split(",")
+    )
+    _, _, region, service, _ = fields["Credential"].split("/")
+    signed: Final = AWSRequest(
+        method="POST", url=url, data=data, headers={name: headers[name] for name in fields["SignedHeaders"].split(";")}
+    )
+    signed.context["timestamp"] = headers["X-Amz-Date"]
+    signer: Final = SigV4Auth(
+        Credentials(
+            SIGV4_KWARGS["aws_access_key_id"], SIGV4_KWARGS["aws_secret_access_key"], SIGV4_KWARGS["aws_session_token"]
+        ),
+        service,
+        region,
+    )
+    return fields["Signature"] == signer.signature(signer.string_to_sign(signed, signer.canonical_request(signed)), signed)
+
+
+def _authenticated(url: str, headers: Mapping[str, str], data: bytes) -> bool:
+    authorization: Final = headers.get("Authorization", "")
+    if "x-api-key" in headers or authorization == f"Bearer {BEDROCK_BEARER_TOKEN}":
+        return True
+    return authorization.startswith("AWS4-HMAC-SHA256 ") and _sigv4_signature_holds(url, headers, data)
+
+
+def _fake_claude_platform_count_gateway(url: str, headers: Mapping[str, str], data: bytes) -> httpx.Response:
+    if httpx.URL(url).path != "/v1/messages/count_tokens":
+        return _gateway_reject(url, f"no count route at {url}")
+    if "anthropic-workspace-id" not in headers:
+        return _gateway_reject(url, "missing anthropic-workspace-id header")
+    if not _authenticated(url, headers, data):
+        return _gateway_reject(url, "missing x-api-key, the Bedrock bearer token, or a valid SigV4 signature")
+    try:
+        ClaudePlatformCountBody.model_validate_json(data or "{}")
+    except ValidationError as exc:
+        return _gateway_reject(url, "; ".join(f"{'.'.join(map(str, e['loc']))}: {e['msg']}" for e in exc.errors()))
+    return httpx.Response(status_code=200, json={"input_tokens": 12}, request=httpx.Request("POST", url))
+
+
+@pytest.fixture
+def claude_platform_count_env(monkeypatch: pytest.MonkeyPatch) -> None:
+    for name in CLAUDE_PLATFORM_COUNT_ENV:
+        monkeypatch.delenv(name, raising=False)
+
+
+async def _count_on_claude_platform(
+    params: Mapping[str, object],
+    respond: GatewayResponder = _fake_claude_platform_count_gateway,
+    context_management: object = None,
+    model_to_use: str = "claude_platform/claude-sonnet-4-6",
+    messages: list[dict] | None = None,
+    tools: list[dict] | None = None,
+    messages_format: str = "anthropic",
+):
+    from litellm.llms.anthropic.count_tokens import handler as anthropic_count_tokens_handler
+    from litellm.types.utils import CountContextManagement, LlmProviders
+    from litellm.utils import ProviderConfigManager
+
+    requests: list[dict] = []
+    counter: Final = ProviderConfigManager.get_provider_token_counter(
+        model="bedrock/claude_platform/claude-sonnet-4-6", provider=LlmProviders.BEDROCK
+    )
+    assert counter is not None
+    with patch.object(
+        anthropic_count_tokens_handler, "get_async_httpx_client", return_value=_async_gateway_client(requests, respond)
+    ):
+        result: Final = await counter.count_tokens(
+            model_to_use=model_to_use,
+            messages=messages or [{"role": "user", "content": "hello"}],
+            contents=None,
+            deployment={"litellm_params": {"model": "bedrock/claude_platform/claude-sonnet-4-6", **params}},
+            request_model="claude-platform",
+            tools=tools,
+            messages_format=messages_format,
+            context_management=(
+                None
+                if context_management is None
+                else CountContextManagement(spec=context_management, drop_invalid_edits=False)
+            ),
+        )
+    assert result is not None
+    return result, requests
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("claude_platform_count_env")
+@pytest.mark.parametrize("auth_kwargs", [API_KEY_KWARGS, SIGV4_KWARGS], ids=["api_key", "sigv4"])
+@pytest.mark.parametrize("workspace_alias", WORKSPACE_ALIASES)
+async def test_claude_platform_counts_tokens_where_inference_sends_the_request(auth_kwargs, workspace_alias):
+    result, requests = await _count_on_claude_platform({workspace_alias: "wrkspc_test", **auth_kwargs})
+
+    assert (result.error, result.total_tokens) == (False, 12)
+    assert len(requests) == 1, requests
+    assert requests[0]["body"] == {"model": "claude-sonnet-4-6", "messages": [{"role": "user", "content": "hello"}]}
+    assert requests[0]["headers"]["anthropic-workspace-id"] == "wrkspc_test"
+    if "api_key" in auth_kwargs:
+        assert requests[0]["headers"]["x-api-key"] == auth_kwargs["api_key"]
+        assert "Authorization" not in requests[0]["headers"]
+    else:
+        assert requests[0]["headers"]["Authorization"].startswith("AWS4-HMAC-SHA256 Credential=AKIATEST/")
+        assert "/us-west-2/aws-external-anthropic/aws4_request" in requests[0]["headers"]["Authorization"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("claude_platform_count_env")
+@pytest.mark.parametrize(
+    ("params", "env"),
+    [
+        ({"api_base": "https://claude-platform.example.test"}, {}),
+        ({}, {"ANTHROPIC_AWS_BASE_URL": "https://claude-platform.example.test"}),
+        ({}, {"ANTHROPIC_AWS_API_BASE": "https://claude-platform.example.test/v1"}),
+    ],
+    ids=["api_base", "ANTHROPIC_AWS_BASE_URL", "ANTHROPIC_AWS_API_BASE"],
+)
+async def test_claude_platform_count_goes_to_the_base_url_inference_uses(monkeypatch, params, env):
+    for name, value in env.items():
+        monkeypatch.setenv(name, value)
+    hosts: list[str] = []
+
+    def record_host(url: str, headers: Mapping[str, str], data: bytes) -> httpx.Response:
+        hosts.append(httpx.URL(url).host)
+        return _fake_claude_platform_count_gateway(url, headers, data)
+
+    result, _ = await _count_on_claude_platform({"workspace_id": "wrkspc_test", **SIGV4_KWARGS, **params}, record_host)
+
+    assert (result.error, result.total_tokens) == (False, 12)
+    assert hosts == ["claude-platform.example.test"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("claude_platform_count_env")
+async def test_claude_platform_count_signs_in_the_region_its_host_names():
+    result, requests = await _count_on_claude_platform(
+        {"workspace_id": "wrkspc_test", **SIGV4_KWARGS, "api_base": "https://aws-external-anthropic.eu-central-1.api.aws"}
+    )
+
+    assert (result.error, result.total_tokens) == (False, 12)
+    assert "/eu-central-1/aws-external-anthropic/aws4_request" in requests[0]["headers"]["Authorization"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("claude_platform_count_env")
+async def test_claude_platform_count_without_a_key_sends_the_bedrock_bearer_token(monkeypatch):
+    monkeypatch.setenv("AWS_BEARER_TOKEN_BEDROCK", BEDROCK_BEARER_TOKEN)
+
+    result, requests = await _count_on_claude_platform({"workspace_id": "wrkspc_test", "aws_region_name": "us-west-2"})
+
+    assert (result.error, result.total_tokens) == (False, 12)
+    assert requests[0]["headers"]["Authorization"] == f"Bearer {BEDROCK_BEARER_TOKEN}"
+    assert "x-api-key" not in requests[0]["headers"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("claude_platform_count_env")
+async def test_claude_platform_count_sends_the_anthropic_aws_api_key_unsigned(monkeypatch):
+    monkeypatch.setenv("ANTHROPIC_AWS_API_KEY", "fake-platform-env-key")
+
+    result, requests = await _count_on_claude_platform({"workspace_id": "wrkspc_test", **SIGV4_KWARGS})
+
+    assert (result.error, result.total_tokens) == (False, 12)
+    assert requests[0]["headers"]["x-api-key"] == "fake-platform-env-key"
+    assert "Authorization" not in requests[0]["headers"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("claude_platform_count_env")
+@pytest.mark.parametrize(
+    ("params", "sends_context_management"),
+    [({}, False), ({"claude_platform_unsupported_params": []}, True)],
+    ids=["dropped_by_default", "kept_when_the_deployment_allows_it"],
+)
+async def test_claude_platform_count_sends_context_management_only_when_inference_does(
+    params, sends_context_management
+):
+    result, requests = await _count_on_claude_platform(
+        {"workspace_id": "wrkspc_test", **SIGV4_KWARGS, **params},
+        lambda url, headers, data: httpx.Response(200, json={"input_tokens": 12}, request=httpx.Request("POST", url)),
+        context_management={"edits": [{"type": "clear_tool_uses_20250919"}]},
+    )
+
+    assert result.error is False
+    assert ("context_management" in requests[0]["body"]) is sends_context_management
+    assert ("context-management" in requests[0]["headers"]["anthropic-beta"]) is sends_context_management
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("claude_platform_count_env")
+async def test_claude_platform_count_without_a_workspace_is_a_401_before_any_request():
+    result, requests = await _count_on_claude_platform(dict(SIGV4_KWARGS))
+
+    assert (result.error, result.status_code, requests) == (True, 401, [])
+    assert result.error_message is not None and "ANTHROPIC_AWS_WORKSPACE_ID" in result.error_message
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("claude_platform_count_env")
+@pytest.mark.parametrize(
+    "model_to_use",
+    ["claude_platform/claude-opus-5-6", "bedrock/claude_platform/claude-opus-5-6"],
+    ids=["route_prefix", "provider_and_route_prefix"],
+)
+async def test_claude_platform_count_sends_the_bare_model_id_however_the_count_model_is_spelled(model_to_use):
+    result, requests = await _count_on_claude_platform(
+        {"workspace_id": "wrkspc_test", **SIGV4_KWARGS}, model_to_use=model_to_use
+    )
+
+    assert (result.error, result.total_tokens) == (False, 12)
+    assert requests[0]["body"]["model"] == "claude-opus-5-6"
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("claude_platform_count_env")
+async def test_claude_platform_count_without_aws_credentials_is_a_401_before_any_request(monkeypatch, tmp_path):
+    credentials_file: Final = tmp_path / "aws-credentials"
+    credentials_file.write_text("")
+    for name in tuple(name for name in os.environ if name.startswith("AWS_")):
+        monkeypatch.delenv(name)
+    monkeypatch.setenv("AWS_CONFIG_FILE", str(tmp_path / "aws-config"))
+    monkeypatch.setenv("AWS_SHARED_CREDENTIALS_FILE", str(credentials_file))
+    monkeypatch.setenv("AWS_EC2_METADATA_DISABLED", "true")
+
+    result, requests = await _count_on_claude_platform({"workspace_id": "wrkspc_test", "aws_region_name": "us-west-2"})
+
+    assert (result.error, result.status_code, requests) == (True, 401, [])
+    assert result.error_message is not None and "No usable AWS credentials" in result.error_message
+
+
+def test_chat_completion_claude_platform_signs_in_the_region_its_host_names():
+    import litellm
+
+    requests: list[dict] = []
+
+    litellm.completion(
+        model="bedrock/claude_platform/claude-sonnet-4-6",
+        messages=[{"role": "user", "content": "hello"}],
+        max_tokens=10,
+        client=_sync_gateway_client(requests),
+        api_base="https://aws-external-anthropic.eu-central-1.api.aws",
+        workspace_id="wrkspc_test",
+        **SIGV4_KWARGS,
+    )
+
+    assert len(requests) == 1, requests
+    assert "/eu-central-1/aws-external-anthropic/aws4_request" in requests[0]["headers"]["Authorization"]
+
+
+_STRICT_WEATHER_TOOL: Final = {
+    "type": "function",
+    "function": {
+        "name": "get_weather",
+        "description": "Get the weather for a city",
+        "strict": True,
+        "parameters": {"type": "object", "properties": {"city": {"type": "string"}}, "required": ["city"]},
+    },
+}
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("claude_platform_count_env")
+@pytest.mark.parametrize(
+    ("chat_messages", "tools"),
+    [
+        pytest.param(
+            [
+                {"role": "user", "content": "What is the weather in Lyon?"},
+                {"role": "assistant", "content": "Let me check."},
+                {"role": "system", "content": "Answer in one sentence."},
+                {"role": "user", "content": "Go ahead."},
+            ],
+            [_STRICT_WEATHER_TOOL],
+            id="system-between-turns-with-strict-tool",
+        ),
+        pytest.param(
+            [
+                {"role": "user", "content": "What is the weather in Lyon?"},
+                {"role": "assistant", "content": "Let me check."},
+                {"role": "system", "content": "Answer in one sentence."},
+                {"role": "user", "content": "Go ahead."},
+            ],
+            None,
+            id="system-between-turns-without-tools",
+        ),
+        pytest.param(
+            [
+                {"role": "user", "content": "What is the weather in Lyon?"},
+                {"role": "assistant", "content": "Let me check."},
+                {"role": "user", "content": "Go ahead."},
+                {"role": "system", "content": "Answer in one sentence."},
+            ],
+            None,
+            id="system-last-without-tools",
+        ),
+        pytest.param(
+            [
+                {"role": "developer", "content": "Answer in one sentence."},
+                {"role": "user", "content": "What is the weather in Lyon?"},
+            ],
+            None,
+            id="developer-message-without-tools",
+        ),
+        pytest.param(
+            [
+                {"role": "developer", "content": "Answer in one sentence."},
+                {"role": "user", "content": "What is the weather in Lyon?"},
+            ],
+            [_STRICT_WEATHER_TOOL],
+            id="developer-message-with-strict-tool",
+        ),
+        pytest.param(
+            [
+                {"role": "user", "content": "What is the weather in Lyon?"},
+                {"role": "user", "content": "Answer in one sentence."},
+            ],
+            None,
+            id="two-user-messages-in-a-row",
+        ),
+    ],
+)
+async def test_claude_platform_chat_format_count_sends_the_messages_and_tools_chat_sends(
+    chat_messages: list[dict], tools: list[dict] | None
+):
+    import litellm
+
+    chat_requests: list[dict] = []
+    litellm.completion(
+        model="bedrock/claude_platform/claude-sonnet-4-6",
+        messages=chat_messages,
+        **({"tools": tools} if tools else {}),
+        max_tokens=10,
+        client=_sync_gateway_client(chat_requests, lambda url, headers, data: _anthropic_response(url)),
+        workspace_id="wrkspc_test",
+        **SIGV4_KWARGS,
+    )
+
+    result, count_requests = await _count_on_claude_platform(
+        {"workspace_id": "wrkspc_test", **SIGV4_KWARGS},
+        lambda url, headers, data: httpx.Response(200, json={"input_tokens": 12}, request=httpx.Request("POST", url)),
+        messages=chat_messages,
+        tools=tools,
+        messages_format="openai",
+    )
+
+    assert result.error is False
+    chat_body: Final = chat_requests[0]["body"]
+    count_body: Final = count_requests[0]["body"]
+    assert count_body["messages"] == chat_body["messages"]
+    assert count_body.get("system") == chat_body.get("system")
+    assert count_body.get("tools") == chat_body.get("tools")
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("claude_platform_count_env")
+async def test_claude_platform_chat_format_count_drops_what_chat_drops_under_the_deployments_drop_params():
+    import litellm
+
+    cached_turns: Final = [
+        {"role": role, "content": [{"type": "text", "text": f"Turn {index}", "cache_control": {"type": "ephemeral"}}]}
+        for index, role in enumerate(("user", "assistant", "user", "assistant", "user"))
+    ]
+    deployment: Final = {"workspace_id": "wrkspc_test", "drop_params": True, **SIGV4_KWARGS}
+    chat_requests: list[dict] = []
+    litellm.completion(
+        model="bedrock/claude_platform/claude-sonnet-4-6",
+        messages=cached_turns,
+        max_tokens=10,
+        client=_sync_gateway_client(chat_requests, lambda url, headers, data: _anthropic_response(url)),
+        **deployment,
+    )
+
+    result, count_requests = await _count_on_claude_platform(
+        deployment,
+        lambda url, headers, data: httpx.Response(200, json={"input_tokens": 12}, request=httpx.Request("POST", url)),
+        messages=cached_turns,
+        messages_format="openai",
+    )
+
+    assert result.error is False
+    assert count_requests[0]["body"]["messages"] == chat_requests[0]["body"]["messages"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("claude_platform_count_env")
+async def test_claude_platform_chat_format_count_of_a_developer_message_without_content_is_a_400():
+    result, count_requests = await _count_on_claude_platform(
+        {"workspace_id": "wrkspc_test", **SIGV4_KWARGS},
+        messages=[{"role": "developer"}, {"role": "user", "content": "What is the weather in Lyon?"}],
+        messages_format="openai",
+    )
+
+    assert (result.error, result.status_code, count_requests) == (True, 400, [])
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("claude_platform_count_env")
+async def test_claude_platform_count_keeps_a_region_written_in_the_model_id_as_inference_does():
+    result, requests = await _count_on_claude_platform(
+        {"workspace_id": "wrkspc_test", **SIGV4_KWARGS},
+        lambda url, headers, data: httpx.Response(200, json={"input_tokens": 12}, request=httpx.Request("POST", url)),
+        model_to_use="us-west-2/claude_platform/claude-sonnet-4-6",
+    )
+
+    assert result.error is False
+    assert requests[0]["body"]["model"] == "us-west-2/claude-sonnet-4-6"
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("claude_platform_count_env")
+async def test_claude_platform_count_rejection_keeps_its_status_and_message():
+    result, requests = await _count_on_claude_platform(
+        {"workspace_id": "wrkspc_test", **SIGV4_KWARGS},
+        lambda url, headers, data: _gateway_reject(url, "messages.0.content: Field required"),
+    )
+
+    assert (result.error, result.status_code, len(requests)) == (True, 400, 1)
+    assert result.error_message is not None and "messages.0.content: Field required" in result.error_message
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("claude_platform_count_env")
+async def test_sdk_acount_tokens_counts_a_claude_platform_model_on_claude_platform(monkeypatch):
+    import litellm
+    from litellm.llms.anthropic.count_tokens import handler as anthropic_count_tokens_handler
+
+    monkeypatch.setenv("AWS_ACCESS_KEY_ID", SIGV4_KWARGS["aws_access_key_id"])
+    monkeypatch.setenv("AWS_SECRET_ACCESS_KEY", SIGV4_KWARGS["aws_secret_access_key"])
+    monkeypatch.setenv("AWS_SESSION_TOKEN", SIGV4_KWARGS["aws_session_token"])
+    monkeypatch.setenv("AWS_REGION_NAME", SIGV4_KWARGS["aws_region_name"])
+    monkeypatch.setenv("ANTHROPIC_AWS_WORKSPACE_ID", "wrkspc_test")
+    requests: list[dict] = []
+
+    with patch.object(
+        anthropic_count_tokens_handler,
+        "get_async_httpx_client",
+        return_value=_async_gateway_client(requests, _fake_claude_platform_count_gateway),
+    ):
+        result: Final = await litellm.acount_tokens(
+            model="bedrock/claude_platform/claude-sonnet-4-6", messages=[{"role": "user", "content": "hello"}]
+        )
+
+    assert (result.total_tokens, result.tokenizer_type, len(requests)) == (12, "anthropic_api", 1)
+    assert requests[0]["body"]["model"] == "claude-sonnet-4-6"

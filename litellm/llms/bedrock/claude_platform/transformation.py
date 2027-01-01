@@ -1,7 +1,6 @@
 from collections.abc import AsyncIterator, Iterator, Mapping
 from typing import TYPE_CHECKING, Final
 
-import litellm
 from litellm.litellm_core_utils.core_helpers import drops_unsupported_params
 from litellm.llms.anthropic.chat.transformation import (
     AnthropicConfig,
@@ -73,17 +72,7 @@ class BedrockClaudePlatformConfig(BedrockClaudePlatformMixin, AnthropicConfig):
         api_key: str | None = None,
         api_base: str | None = None,
     ) -> dict[str, str]:
-        workspace_id: Final = self._get_workspace_id(optional_params, litellm_params)
-        if workspace_id is None:
-            raise litellm.AuthenticationError(
-                message=(
-                    "Missing workspace ID for Claude Platform on AWS. Pass "
-                    "`workspace_id` or configure the provider workspace setting."
-                ),
-                llm_provider="bedrock",
-                model=model,
-            )
-
+        workspace_id: Final = self.required_workspace_id(optional_params, litellm_params, model)
         api_key = api_key or get_secret_str("ANTHROPIC_AWS_API_KEY")
         anthropic_headers: Final = self.get_anthropic_headers(
             api_key=api_key,

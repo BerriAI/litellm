@@ -2,6 +2,8 @@ from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import Final
 
+from pydantic import JsonValue
+
 from litellm.llms.anthropic.count_tokens.token_counter import AnthropicTokenCounter
 from litellm.llms.base_llm.base_utils import optional_str
 
@@ -32,6 +34,11 @@ class AnthropicGoogleCloudCountUpstream:
             optional_str(litellm_params.get("api_key")), api_base, deployment, model
         )
         return {"authorization": f"Bearer {token}"}, invoke_base
+
+    async def prepare_count_request(
+        self, litellm_params: Mapping[str, object], url: str, headers: Mapping[str, str], body: Mapping[str, JsonValue]
+    ) -> tuple[Mapping[str, str], Mapping[str, JsonValue] | bytes]:
+        return headers, body
 
 
 def anthropic_google_cloud_token_counter(
