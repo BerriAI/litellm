@@ -1084,7 +1084,7 @@ _CUT_MARKER: Final = re.compile(r"\n\.\.\.\[truncated for context window[^\]]*\]
 _CUT_TARGET: Final = 2_000
 
 
-def _cut_single_relevant_message(history: str) -> tuple[str, str, int]:
+def _cut_single_relevant_message(history: str, compression_target: int = _CUT_TARGET) -> tuple[str, str, int]:
     result: Final = compress(
         [
             {"role": "user", "content": history},
@@ -1094,7 +1094,7 @@ def _cut_single_relevant_message(history: str) -> tuple[str, str, int]:
         model="gpt-4o",
         call_type=CallTypes.completion,
         compression_trigger=5_000,
-        compression_target=_CUT_TARGET,
+        compression_target=compression_target,
     )
     assert list(result["cache"].values()) == [history]
     head, tail = _CUT_MARKER.split(str(result["messages"][0]["content"]))
@@ -1115,6 +1115,12 @@ def _cut_single_relevant_message(history: str) -> tuple[str, str, int]:
             id="giant_line_between_a_header_and_a_footer",
         ),
         pytest.param("这批记录已经发货。" * 6_000, id="one_line_of_chinese_text"),
+        pytest.param(
+            "\n".join(_ONE_LINE_RECORDS[start : start + 1_000] for start in range(0, 5_000, 1_000))
+            + "\n"
+            + _MANY_SHORT_LINES,
+            id="long_lines_ahead_of_many_short_ones",
+        ),
     ],
 )
 def test_a_relevant_message_with_lines_too_long_to_keep_whole_is_cut_to_the_target(history: str) -> None:
@@ -1125,13 +1131,23 @@ def test_a_relevant_message_with_lines_too_long_to_keep_whole_is_cut_to_the_targ
     assert _CUT_TARGET * 4 // 5 < compressed_tokens <= _CUT_TARGET * 11 // 10
 
 
-def test_a_long_line_mixing_dense_and_sparse_text_is_still_cut() -> None:
+def test_a_long_line_mixing_dense_and_sparse_text_is_cut_to_the_target() -> None:
     history: Final = "这批记录已经发货。" * 1_000 + _ONE_LINE_RECORDS + "这批记录已经发货。" * 1_000
 
     head, tail, compressed_tokens = _cut_single_relevant_message(history)
 
     assert history.startswith(head) and history.endswith(tail)
-    assert compressed_tokens < _CUT_TARGET * 3, "sized from the whole line's density, so dense ends land over"
+    assert compressed_tokens <= _CUT_TARGET * 11 // 10
+
+
+def test_dense_text_with_fewer_characters_than_three_per_token_of_the_target_is_still_cut() -> None:
+    target: Final = 4_000
+    history: Final = "这批记录已经发货。" * 1_200
+
+    head, tail, compressed_tokens = _cut_single_relevant_message(history, compression_target=target)
+
+    assert history.startswith(head) and history.endswith(tail)
+    assert compressed_tokens <= target * 11 // 10
 
 
 def test_a_character_cut_keeps_the_same_bytes_as_the_conversation_grows() -> None:

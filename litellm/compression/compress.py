@@ -17,6 +17,7 @@ from litellm.caching.dual_cache import DualCache
 from litellm.compression.message_stubbing import (
     TRUNCATION_MARKER,
     UNREADABLE_TOOL_RESULT_STUB,
+    MessageCut,
     cut_message,
     extract_key,
     stub_message,
@@ -563,6 +564,40 @@ def _combine_scores(
     return [bm25_weight * b + emb_weight * e for b, e in zip(norm_bm25, norm_emb)]
 
 
+def _cut_to_fit(
+    message: Mapping[str, object],
+    remaining: int,
+    model: str,
+    notes_removed_parts: bool,
+    text_tokens: int,
+    cuts_by_characters: bool,
+) -> tuple[MessageCut, int]:
+    """
+    The message cut to the budget left and its token count. A cut sized from the
+    text's average characters per token can land past the budget when the part
+    it keeps is denser, so a pass that cuts by characters cuts once more, scaled
+    by how far the first cut landed past it.
+    """
+    cut: Final = cut_message(
+        message,
+        remaining,
+        notes_removed_parts=notes_removed_parts,
+        text_tokens=text_tokens,
+        cuts_by_characters=cuts_by_characters,
+    )
+    cut_tokens: Final = token_counter(model=model, text=str(cut.message.get("content", "") or ""))
+    if not cuts_by_characters or cut_tokens <= remaining:
+        return cut, cut_tokens
+    refit: Final = cut_message(
+        message,
+        remaining * remaining // cut_tokens,
+        notes_removed_parts=notes_removed_parts,
+        text_tokens=text_tokens,
+        cuts_by_characters=True,
+    )
+    return refit, token_counter(model=model, text=str(refit.message.get("content", "") or ""))
+
+
 def _select_kept_indices_for_budget(
     normalized_messages: Sequence[Mapping[str, object]],
     original_messages: Sequence[dict[str, object]],
@@ -651,16 +686,8 @@ def _select_kept_indices_for_budget(
         elif can_truncate and len(indices) == 1 and remaining >= 100:
             # Too large to fit whole single message, but we have budget — truncate it.
             idx = indices[0]
-            cut = cut_message(
-                original_messages[idx],
-                remaining,
-                notes_removed_parts=notes_removed_parts,
-                text_tokens=msg_tokens,
-                cuts_by_characters=cuts_by_characters,
-            )
-            truncated_tokens = token_counter(
-                model=model,
-                text=str(cut.message.get("content", "") or ""),
+            cut, truncated_tokens = _cut_to_fit(
+                original_messages[idx], remaining, model, notes_removed_parts, msg_tokens, cuts_by_characters
             )
             truncated_overrides[idx] = dict(cut.message)
             kept_indices.add(idx)

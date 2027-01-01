@@ -169,23 +169,21 @@ def _shortened_text(
     Keep whole lines when that lands near the target. When lines are too long
     or too few for it, as with minified JSON, a one-line log, or a code fence
     around one, cut by characters near a line break instead, sized from the
-    text's own characters per token when its token count is known.
+    text's own characters per token when its token count is known. Whole
+    lines are kept only when they fit that size and fill at least half of it.
     """
     # Rough conversion: 1 token ≈ 3 characters
     target_chars: Final = max(100, max_tokens * 3)
+    budget_chars: Final = max(100, len(content) * max_tokens // text_tokens) if text_tokens else target_chars
 
-    if len(content) <= target_chars:
+    if len(content) <= (budget_chars if cuts_by_characters else target_chars):
         return content, False
 
     by_lines: Final = _shortened_by_lines(content, target_chars)
-    lands_near_target: Final = (
-        by_lines != content
-        and target_chars // _LINE_CUT_TOLERANCE <= len(by_lines) <= target_chars * _LINE_CUT_TOLERANCE
-    )
-    if not cuts_by_characters or lands_near_target:
+    fits_budget: Final = by_lines != content and budget_chars // _LINE_CUT_TOLERANCE <= len(by_lines) <= budget_chars
+    if not cuts_by_characters or fits_budget:
         return by_lines, False
-    sized_chars: Final = max(100, len(content) * max_tokens // text_tokens) if text_tokens else target_chars
-    return _shortened_by_chars(content, _stable_cut_size(sized_chars)), True
+    return _shortened_by_chars(content, _stable_cut_size(budget_chars)), True
 
 
 def _part_text(part: object) -> str:
