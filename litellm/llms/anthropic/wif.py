@@ -133,6 +133,15 @@ class AnthropicWifParams(LiteLLMBaseModel):
     assertion_source: Callable[[], str | None] | None = None
 
 
+def anthropic_federation_account(litellm_params: Mapping[str, object] | None) -> tuple[str | None, ...]:
+    return (
+        _config_value(litellm_params, "anthropic_organization_id", "ANTHROPIC_ORGANIZATION_ID"),
+        _config_value(litellm_params, "anthropic_federation_workspace_id", "ANTHROPIC_FEDERATION_WORKSPACE_ID"),
+        _config_value(litellm_params, "anthropic_service_account_id", "ANTHROPIC_SERVICE_ACCOUNT_ID"),
+        _config_value(litellm_params, "anthropic_federation_rule_id", "ANTHROPIC_FEDERATION_RULE_ID"),
+    )
+
+
 def resolve_anthropic_wif_params(litellm_params: Mapping[str, object] | None) -> AnthropicWifParams | None:
     if litellm_params is not None and litellm_params.get(_DISABLE_WIF_PARAM) is True:
         return None

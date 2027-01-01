@@ -28,6 +28,7 @@ from litellm.llms.vertex_ai.gemini.web_search_calls import gemini_web_search_cal
 from litellm.responses.litellm_completion_transformation.streaming_iterator import (
     LiteLLMCompletionStreamingIterator,
 )
+from litellm.responses.litellm_completion_transformation.tool_search import search_result_origin
 from litellm.responses.utils import ResponsesAPIRequestUtils
 from litellm.types.llms.openai import (
     BaseLiteLLMOpenAIResponseObject,
@@ -734,6 +735,149 @@ async def test_streamed_paused_anthropic_web_search_lists_only_the_unrun_search(
         ("web_search_call", "in_progress", "next city")
     ]
     assert not any(_is_message_item(event) for event in events)
+
+
+_TOKYO_SEARCH_RESULT: Final[dict[str, object]] = {
+    "type": "web_search_tool_result",
+    "tool_use_id": "srvtoolu_01Tokyo",
+    "content": [
+        {
+            "type": "web_search_result",
+            "url": "https://example.com/tokyo",
+            "title": "Tokyo sister cities",
+            "encrypted_content": "EqoBCioIBhgCIiQ3",
+            "page_age": "3 days ago",
+        }
+    ],
+}
+_STREAMED_PAUSED_SEARCH_CHAIN: Final[tuple[dict[str, object], ...]] = (
+    _STREAMED_WEB_FETCH_CALL[0],
+    {
+        "type": "content_block_start",
+        "index": 0,
+        "content_block": {"type": "server_tool_use", "id": "srvtoolu_01Tokyo", "name": "web_search"},
+    },
+    {
+        "type": "content_block_delta",
+        "index": 0,
+        "delta": {"type": "input_json_delta", "partial_json": '{"query": "Tokyo sister cities"}'},
+    },
+    {"type": "content_block_stop", "index": 0},
+    {"type": "content_block_start", "index": 1, "content_block": _TOKYO_SEARCH_RESULT},
+    {"type": "content_block_stop", "index": 1},
+    {"type": "content_block_start", "index": 2, "content_block": {"type": "text", "text": ""}},
+    {
+        "type": "content_block_delta",
+        "index": 2,
+        "delta": {"type": "text_delta", "text": "Step 1: Tokyo leads to Beijing."},
+    },
+    {"type": "content_block_stop", "index": 2},
+    {
+        "type": "content_block_start",
+        "index": 3,
+        "content_block": {"type": "server_tool_use", "id": "srvtoolu_02Beijing", "name": "web_search"},
+    },
+    {
+        "type": "content_block_delta",
+        "index": 3,
+        "delta": {"type": "input_json_delta", "partial_json": '{"query": "Beijing sister cities"}'},
+    },
+    {"type": "content_block_stop", "index": 3},
+    {
+        "type": "message_delta",
+        "delta": {"stop_reason": "pause_turn", "stop_sequence": None},
+        "usage": {"output_tokens": 30},
+    },
+)
+
+
+@pytest.mark.parametrize("sync_mode", [True, False])
+@pytest.mark.asyncio
+async def test_a_streamed_paused_claude_turn_resends_its_finished_search_with_the_result(sync_mode: bool) -> None:
+    from litellm.litellm_core_utils.prompt_templates.factory import anthropic_messages_pt
+    from litellm.llms.anthropic.chat.handler import ModelResponseIterator
+    from litellm.responses.litellm_completion_transformation.transformation import LiteLLMCompletionResponsesConfig
+
+    parser: Final = ModelResponseIterator(streaming_response=MagicMock(), sync_stream=sync_mode, json_mode=False)
+    iterator: Final = LiteLLMCompletionStreamingIterator(
+        model="claude-sonnet-5-5",
+        litellm_custom_stream_wrapper=_FakeStreamWrapper(
+            [parser.chunk_parser(event) for event in _STREAMED_PAUSED_SEARCH_CHAIN]
+        ),
+        request_input="Play the sister city chain.",
+        responses_api_request={"tools": [{"type": "web_search"}]},
+        custom_llm_provider="anthropic",
+        hosted_tool_results_origin=search_result_origin("claude-sonnet-5-5", "anthropic", {}),
+    )
+
+    events: Final = await _collect_events(iterator, sync_mode)
+
+    streamed_items: Final = [
+        event.model_dump(mode="json", exclude_none=True)["item"]
+        for event in sorted(
+            (event for event in events if getattr(event, "type", None) == ResponsesAPIStreamEvents.OUTPUT_ITEM_DONE),
+            key=lambda event: event.output_index,
+        )
+    ]
+    completed: Final = next(
+        event for event in events if getattr(event, "type", None) == ResponsesAPIStreamEvents.RESPONSE_COMPLETED
+    )
+    assert [(item.type, item.id) for item in completed.response.output] == [
+        (item.get("type"), item.get("id")) for item in streamed_items
+    ]
+    assert (streamed_items[-1]["type"], streamed_items[-1]["status"]) == ("web_search_call", "in_progress")
+    resent: Final = [{"role": "user", "content": "Play the sister city chain."}, *streamed_items]
+    bridged: Final = LiteLLMCompletionResponsesConfig.transform_responses_api_request_to_chat_completion_request(
+        model="anthropic/claude-sonnet-5-5", input=resent, responses_api_request={"tools": [{"type": "web_search"}]}
+    )
+    anthropic_turns: Final = anthropic_messages_pt(
+        messages=bridged["messages"], model="claude-sonnet-5-5", llm_provider="anthropic"
+    )
+    assistant_blocks: Final = anthropic_turns[1]["content"]
+    assert [block for block in assistant_blocks if block["type"] != "text"] == [
+        {
+            "type": "server_tool_use",
+            "id": "srvtoolu_01Tokyo",
+            "name": "web_search",
+            "input": {"query": "Tokyo sister cities"},
+        },
+        _TOKYO_SEARCH_RESULT,
+        {
+            "type": "server_tool_use",
+            "id": "srvtoolu_02Beijing",
+            "name": "web_search",
+            "input": {"query": "Beijing sister cities"},
+        },
+    ]
+    assert not any("Tokyo sister cities" in str(block.get("text", "")) for block in assistant_blocks)
+
+
+@pytest.mark.asyncio
+async def test_a_streamed_claude_search_from_an_unknown_provider_carries_no_result() -> None:
+    from litellm.llms.anthropic.chat.handler import ModelResponseIterator
+
+    parser: Final = ModelResponseIterator(streaming_response=MagicMock(), sync_stream=False, json_mode=False)
+    iterator: Final = LiteLLMCompletionStreamingIterator(
+        model="in-house-search-model",
+        litellm_custom_stream_wrapper=_FakeStreamWrapper(
+            [parser.chunk_parser(event) for event in _STREAMED_PAUSED_SEARCH_CHAIN]
+        ),
+        request_input="Play the sister city chain.",
+        responses_api_request={"tools": [{"type": "web_search"}]},
+        custom_llm_provider=None,
+        hosted_tool_results_origin=search_result_origin("in-house-search-model", None, {}),
+    )
+
+    events: Final = await _collect_events(iterator, sync_mode=False)
+
+    completed: Final = next(
+        event for event in events if getattr(event, "type", None) == ResponsesAPIStreamEvents.RESPONSE_COMPLETED
+    )
+    streamed_types: Final = [
+        event.item.type for event in events if getattr(event, "type", None) == ResponsesAPIStreamEvents.OUTPUT_ITEM_DONE
+    ]
+    assert "reasoning" not in streamed_types
+    assert [item.type for item in completed.response.output if item.type == "reasoning"] == []
 
 
 def test_tool_calls_present_only_in_final_response_are_emitted_before_completed():
@@ -2867,6 +3011,7 @@ async def test_a_web_search_that_finishes_before_the_answer_is_announced_before_
         request_input="search",
         responses_api_request={"tools": [{"type": "web_search"}]},
         custom_llm_provider="anthropic",
+        hosted_tool_results_origin=search_result_origin("claude-fable-5-1", "anthropic", {}),
     )
 
     events: Final = (
@@ -2879,7 +3024,11 @@ async def test_a_web_search_that_finishes_before_the_answer_is_announced_before_
         (event["output_index"], event["item"]["type"])
         for event in events
         if event["type"] == "response.output_item.added"
-    ] == [(0, "web_search_call"), (1, "message")], "an SDK stream helper indexes items in the order they are added"
+    ] == [
+        (0, "web_search_call"),
+        (1, "reasoning"),
+        (2, "message"),
+    ], "an SDK stream helper indexes items in the order they are added"
 
 
 _STREAMED_TEXT_THEN_WEB_SEARCH_THEN_TEXT: Final[tuple[dict[str, object], ...]] = (
@@ -2953,6 +3102,7 @@ async def test_a_web_search_that_finishes_after_text_started_never_interrupts_th
         request_input="How many people live in Linz?",
         responses_api_request={"tools": [{"type": "web_search"}]},
         custom_llm_provider="anthropic",
+        hosted_tool_results_origin=search_result_origin("claude-haiku-4-5", "anthropic", {}),
     )
 
     events: Final = [event.model_dump(exclude_none=True) for event in await _collect_events(iterator, sync_mode)]
@@ -2967,6 +3117,8 @@ async def test_a_web_search_that_finishes_after_text_started_never_interrupts_th
         ("response.output_text.delta", "Linz has about 210,000 people."),
         ("response.output_item.added", "web_search_call"),
         ("response.output_item.done", "web_search_call"),
+        ("response.output_item.added", "reasoning"),
+        ("response.output_item.done", "reasoning"),
         ("response.output_item.done", "message"),
     ], "a client that shows one item at a time drops the text streamed after another item starts"
 

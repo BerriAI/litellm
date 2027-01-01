@@ -17,6 +17,7 @@ from litellm.integrations.anthropic_cache_control_hook import (
     targets_openai_api,
 )
 from litellm.litellm_core_utils.core_helpers import (
+    as_object_list,
     as_str_mapping,
     length_of,
     normalize_drop_params,
@@ -168,6 +169,19 @@ class _DropParamsSetting(BaseModel):
 def drops_params(litellm_params: GenericLiteLLMParams) -> bool:
     setting: Final = _DropParamsSetting.model_validate(litellm_params)
     return litellm.drop_params is True or normalize_drop_params(setting.drop_params) is True
+
+
+def without_bridge_minted_items(input: object, custom_llm_provider: str | None) -> object:
+    items: Final = as_object_list(input)
+    if items is None:
+        return input
+    drops_minted_reasoning: Final = custom_llm_provider in _PROVIDERS_REPLAYING_ONLY_THEIR_OWN_REASONING
+    return [
+        item
+        for item in items
+        if not is_gemini_web_search_call(item)
+        and not (drops_minted_reasoning and is_litellm_minted_reasoning_item(item))
+    ]
 
 
 class _ToolDeferral(BaseModel):
@@ -986,16 +1000,8 @@ class OpenAIResponsesAPIConfig(BaseResponsesAPIConfig):
         return new_input, new_tools
 
     def _drop_bridge_minted_items(self, input: str | ResponseInputParam) -> str | ResponseInputParam:
-        if not isinstance(input, list):
-            return input
-        drops_minted_reasoning: Final = self.custom_llm_provider in _PROVIDERS_REPLAYING_ONLY_THEIR_OWN_REASONING
-        replayable_items: Final = [
-            item
-            for item in input
-            if not is_gemini_web_search_call(item)
-            and not (drops_minted_reasoning and is_litellm_minted_reasoning_item(item))
-        ]
-        return cast("ResponseInputParam", replayable_items)  # cast-ok: the surviving items keep their shape
+        replayable: Final = without_bridge_minted_items(input, self.custom_llm_provider)
+        return cast("str | ResponseInputParam", replayable)  # cast-ok: the surviving items keep their shape
 
     def _drop_foreign_tool_call_item_ids(self, input: str | ResponseInputParam) -> str | ResponseInputParam:
         if self.custom_llm_provider not in _PROVIDERS_VALIDATING_TOOL_CALL_ITEM_IDS or not isinstance(input, list):

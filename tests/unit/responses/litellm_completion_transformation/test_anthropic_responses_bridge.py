@@ -17,8 +17,12 @@ from litellm.llms.custom_httpx.http_handler import AsyncHTTPHandler
 from litellm.responses.litellm_completion_transformation.handler import (
     LiteLLMCompletionTransformationHandler,
 )
+from litellm.responses.litellm_completion_transformation.reasoning_items import decode_hosted_tool_results_from
 from litellm.responses.litellm_completion_transformation.session_handler import StoredTurns
-from litellm.responses.litellm_completion_transformation.tool_search import anthropic_tool_search_chat_tool
+from litellm.responses.litellm_completion_transformation.tool_search import (
+    anthropic_tool_search_chat_tool,
+    search_result_origin,
+)
 from litellm.responses.litellm_completion_transformation.transformation import (
     LiteLLMCompletionResponsesConfig,
 )
@@ -2359,9 +2363,28 @@ def _search_calls(output: Sequence[BaseModel]) -> list[tuple[str, str, str]]:
     return [(item.type, item.status, item.action.query) for item in output if item.type == "web_search_call"]
 
 
+def _results_a_resend_to_the_same_deployment_replays(item: BaseModel) -> tuple[Mapping[str, object], ...]:
+    return decode_hosted_tool_results_from(
+        getattr(item, "encrypted_content", None),
+        search_result_origin(_MODEL, None, {"api_key": "mock_api_key"}) or "",
+    )
+
+
+def _carried_search_results(output: Sequence[BaseModel]) -> list[Mapping[str, object]]:
+    return list(
+        chain.from_iterable(
+            _results_a_resend_to_the_same_deployment_replays(item) for item in output if item.type == "reasoning"
+        )
+    )
+
+
 def _reasoning_and_message_statuses(output: Sequence[BaseModel]) -> tuple[list[str], list[str]]:
     return (
-        [item.status for item in output if item.type == "reasoning"],
+        [
+            item.status
+            for item in output
+            if item.type == "reasoning" and not _results_a_resend_to_the_same_deployment_replays(item)
+        ],
         [item.status for item in output if item.type == "message"],
     )
 
@@ -2417,6 +2440,7 @@ def test_responses_over_anthropic_report_a_paused_turn_as_completed_with_its_pen
     assert _status_and_incomplete_details(response) == (expected_status, expected_incomplete_details)
     assert _search_calls(response.output) == _EXPECTED_PAUSED_OUTPUT
     assert _reasoning_and_message_statuses(response.output) == ([expected_status], [expected_status])
+    assert _carried_search_results(response.output) == [_RAN_SEARCH_RESULT]
     assert _last_item(response.output) == ("web_search_call", "in_progress")
 
 
@@ -2508,12 +2532,208 @@ def test_streamed_responses_over_anthropic_complete_a_paused_turn_with_its_pendi
     assert _status_and_incomplete_details(finished.response) == (expected_status, expected_incomplete_details)
     assert _search_calls(finished.response.output) == _EXPECTED_PAUSED_OUTPUT
     assert _reasoning_and_message_statuses(finished.response.output) == ([expected_status], [expected_status])
+    assert _carried_search_results(finished.response.output) == [_RAN_SEARCH_RESULT]
     assert _last_item(finished.response.output) == ("web_search_call", "in_progress")
     assert [
         getattr(event.item, "status", None)
         for event in events
         if isinstance(event, OutputItemDoneEvent) and getattr(event.item, "type", None) == "message"
     ] == [expected_status]
+
+
+_CITIES_SEARCHED_BESIDE_A_TOOL_CALL: Final = ("Chengdu", "Dodoma")
+_SEARCHES_BESIDE_A_TOOL_CALL: Final = tuple(
+    {
+        "type": "server_tool_use",
+        "id": f"srvtoolu_beside_weather_{city}",
+        "name": "web_search",
+        "input": {"query": f"{city} population"},
+    }
+    for city in _CITIES_SEARCHED_BESIDE_A_TOOL_CALL
+)
+_THEIR_LATE_RESULTS: Final = tuple(
+    {
+        "type": "web_search_tool_result",
+        "tool_use_id": f"srvtoolu_beside_weather_{city}",
+        "content": [
+            {"type": "web_search_result", "url": f"https://{city}.example", "title": city, "encrypted_content": "e"}
+        ],
+    }
+    for city in _CITIES_SEARCHED_BESIDE_A_TOOL_CALL
+)
+_WEATHER_TOOL_USE_BESIDE_THE_SEARCHES: Final = {
+    "type": "tool_use",
+    "id": "toolu_weather_chengdu",
+    "name": "get_weather",
+    "input": {"city": "Chengdu"},
+}
+_WEATHER_FUNCTION_TOOL: Final = {
+    "type": "function",
+    "name": "get_weather",
+    "parameters": {"type": "object", "properties": {"city": {"type": "string"}}},
+}
+
+
+def _assistant_turns(request: httpx.Request) -> list[list[Mapping[str, object]]]:
+    sent: Final = json.loads(request.content)
+    return [message["content"] for message in sent["messages"] if message["role"] == "assistant"]
+
+
+_TOOLS_BESIDE_A_SEARCH: Final = [{"type": "web_search"}, _WEATHER_FUNCTION_TOOL]
+_FOLLOW_UP_QUESTION: Final = {"role": "user", "content": "Which page gave the population?"}
+
+
+def _turns_after_searches_that_ran_beside_a_tool_call(respx_mock: respx.MockRouter) -> tuple[respx.Route, list[object]]:
+    route: Final = respx_mock.post(_ANTHROPIC_MESSAGES_URL).mock(
+        side_effect=[
+            httpx.Response(
+                200,
+                json={
+                    **ANTHROPIC_DOCS_REFUSAL_MESSAGE,
+                    "content": [
+                        _THINKING_BEFORE_SEARCHES,
+                        *_SEARCHES_BESIDE_A_TOOL_CALL,
+                        _WEATHER_TOOL_USE_BESIDE_THE_SEARCHES,
+                    ],
+                    "stop_reason": "tool_use",
+                    "stop_details": None,
+                },
+            ),
+            httpx.Response(
+                200,
+                headers={"content-type": "text/event-stream"},
+                content=_anthropic_sse(
+                    {
+                        "type": "message_start",
+                        "message": {**ANTHROPIC_DOCS_REFUSAL_MESSAGE, "content": [], "stop_reason": None},
+                    },
+                    {"type": "content_block_start", "index": 0, "content_block": _THEIR_LATE_RESULTS[0]},
+                    {"type": "content_block_stop", "index": 0},
+                    {"type": "content_block_start", "index": 1, "content_block": _THEIR_LATE_RESULTS[1]},
+                    {"type": "content_block_stop", "index": 1},
+                    {"type": "content_block_start", "index": 2, "content_block": {"type": "thinking", "thinking": ""}},
+                    {
+                        "type": "content_block_delta",
+                        "index": 2,
+                        "delta": {"type": "thinking_delta", "thinking": "Chengdu is far bigger."},
+                    },
+                    {
+                        "type": "content_block_delta",
+                        "index": 2,
+                        "delta": {"type": "signature_delta", "signature": "s2"},
+                    },
+                    {"type": "content_block_stop", "index": 2},
+                    {"type": "content_block_start", "index": 3, "content_block": {"type": "text", "text": ""}},
+                    {
+                        "type": "content_block_delta",
+                        "index": 3,
+                        "delta": {"type": "text_delta", "text": "Go to Chengdu, it is 12C."},
+                    },
+                    {"type": "content_block_stop", "index": 3},
+                    {
+                        "type": "message_delta",
+                        "delta": {"stop_reason": "end_turn", "stop_sequence": None},
+                        "usage": {"output_tokens": 5},
+                    },
+                    {"type": "message_stop"},
+                ),
+            ),
+            _anthropic_message({"type": "text", "text": "From chengdu.example."}),
+        ]
+    )
+    ask: Final = {"role": "user", "content": "Find Linz's biggest sister city and check its weather."}
+
+    first: Final = litellm.responses(model=_MODEL, input=[ask], tools=_TOOLS_BESIDE_A_SEARCH, api_key="mock_api_key")
+    tool_turn: Final = [
+        ask,
+        *(item.model_dump(exclude_none=True) for item in first.output),
+        {"type": "function_call_output", "call_id": _WEATHER_TOOL_USE_BESIDE_THE_SEARCHES["id"], "output": "12C"},
+    ]
+    events: Final = tuple(
+        litellm.responses(
+            model=_MODEL, input=tool_turn, tools=_TOOLS_BESIDE_A_SEARCH, stream=True, api_key="mock_api_key"
+        )
+    )
+    streamed_items: Final = [
+        event.model_dump(mode="json", exclude_none=True)["item"]
+        for event in sorted(
+            (event for event in events if isinstance(event, OutputItemDoneEvent)),
+            key=lambda event: event.output_index,
+        )
+    ]
+    return route, [*tool_turn, *streamed_items, _FOLLOW_UP_QUESTION]
+
+
+def test_a_follow_up_after_searches_that_ran_beside_a_tool_call_resends_what_claude_saw_before_its_thinking(
+    respx_mock: respx.MockRouter,
+) -> None:
+    route, history = _turns_after_searches_that_ran_beside_a_tool_call(respx_mock)
+
+    litellm.responses(model=_MODEL, input=history, tools=_TOOLS_BESIDE_A_SEARCH, api_key="mock_api_key")
+    tool_turn_as_claude_saw_it, *_ = _assistant_turns(route.calls[1].request)
+    tool_turn, answer_turn = _assistant_turns(route.calls.last.request)
+
+    assert tool_turn == tool_turn_as_claude_saw_it
+    assert [block["type"] for block in answer_turn] == [
+        "web_search_tool_result",
+        "web_search_tool_result",
+        "thinking",
+        "text",
+    ], "Claude rejects a resent thinking block when its turn holds content Claude did not write before it"
+
+
+def test_searches_that_ran_beside_a_tool_call_reach_a_non_claude_model_as_text(respx_mock: respx.MockRouter) -> None:
+    _, history = _turns_after_searches_that_ran_beside_a_tool_call(respx_mock)
+
+    bridged: Final = LiteLLMCompletionResponsesConfig.transform_responses_api_request_to_chat_completion_request(
+        model="gemini/gemini-3.8-flash", input=history, responses_api_request={"tools": _TOOLS_BESIDE_A_SEARCH}
+    )
+
+    replayed_text: Final = json.dumps([message.get("content") for message in bridged["messages"]])
+    assert [f"{city} population" in replayed_text for city in _CITIES_SEARCHED_BESIDE_A_TOOL_CALL] == [True, True]
+
+
+@pytest.mark.parametrize(
+    ("next_api_base", "replays_the_result"),
+    [("https://claude-a.example", True), ("https://claude-b.example", False)],
+    ids=["same-endpoint", "other-endpoint"],
+)
+def test_a_resent_claude_search_result_goes_back_as_its_block_only_to_the_endpoint_that_returned_it(
+    respx_mock: respx.MockRouter, next_api_base: str, replays_the_result: bool
+) -> None:
+    endpoint_a: Final = respx_mock.post("https://claude-a.example/v1/messages").mock(
+        side_effect=[
+            _anthropic_message(_RAN_SEARCH, _RAN_SEARCH_RESULT, _TEXT_BEFORE_PENDING_SEARCH),
+            _anthropic_message({"type": "text", "text": "From tokyo.example."}),
+        ]
+    )
+    endpoint_b: Final = respx_mock.post("https://claude-b.example/v1/messages").mock(
+        return_value=_anthropic_message({"type": "text", "text": "From tokyo.example."})
+    )
+    ask: Final = {"role": "user", "content": "Chain sister cities."}
+
+    first: Final = litellm.responses(
+        model=_MODEL,
+        input=[ask],
+        tools=[{"type": "web_search"}],
+        api_key="mock_api_key",
+        api_base="https://claude-a.example",
+    )
+    litellm.responses(
+        model=_MODEL,
+        input=[
+            ask,
+            *(item.model_dump(exclude_none=True) for item in first.output),
+            {"role": "user", "content": "Which page did you use?"},
+        ],
+        tools=[{"type": "web_search"}],
+        api_key="mock_api_key",
+        api_base=next_api_base,
+    )
+    resent_to: Final = endpoint_a if replays_the_result else endpoint_b
+    sent_blocks: Final = list(chain.from_iterable(_assistant_turns(resent_to.calls.last.request)))
+
+    assert (_RAN_SEARCH_RESULT in sent_blocks) == replays_the_result
 
 
 async def _codex_follow_up_body(**kwargs: object) -> Mapping[str, object]:

@@ -95,6 +95,10 @@ class BedrockClaudePlatformMixin(BaseAWSLLM):
         return BedrockError(status_code=status_code, message=error_message, headers=headers)
 
     @staticmethod
+    def workspace_id(litellm_params: Mapping[str, object]) -> str | None:
+        return BedrockClaudePlatformMixin._get_workspace_id({}, litellm_params)
+
+    @staticmethod
     def _get_workspace_id(optional_params: Mapping[str, object], litellm_params: Mapping[str, object]) -> str | None:
         workspace_id = (
             optional_params.get("workspace_id")
@@ -110,13 +114,27 @@ class BedrockClaudePlatformMixin(BaseAWSLLM):
             return str(workspace_id)
         return get_secret_str("ANTHROPIC_AWS_WORKSPACE_ID") or get_secret_str("ANTHROPIC_WORKSPACE_ID")
 
-    def _get_required_aws_region_name(self, optional_params: Mapping[str, object]) -> str:
+    @staticmethod
+    def configured_aws_region_name(optional_params: Mapping[str, object]) -> str | None:
         aws_region_name: Final = (
             optional_params.get("aws_region_name")
             or get_secret_str("AWS_REGION_NAME")
             or get_secret_str("AWS_REGION")
             or get_secret_str("AWS_DEFAULT_REGION")
         )
+        return None if aws_region_name is None else str(aws_region_name)
+
+    @staticmethod
+    def configured_api_base(api_base: str | None) -> str | None:
+        return (
+            api_base
+            or litellm.api_base
+            or get_secret_str("ANTHROPIC_AWS_BASE_URL")
+            or get_secret_str("ANTHROPIC_AWS_API_BASE")
+        )
+
+    def _get_required_aws_region_name(self, optional_params: Mapping[str, object]) -> str:
+        aws_region_name: Final = self.configured_aws_region_name(optional_params)
         if aws_region_name is None:
             raise litellm.AuthenticationError(
                 message=(
@@ -126,8 +144,8 @@ class BedrockClaudePlatformMixin(BaseAWSLLM):
                 llm_provider="bedrock",
                 model="",
             )
-        self._validate_aws_region_name(str(aws_region_name))
-        return str(aws_region_name)
+        self._validate_aws_region_name(aws_region_name)
+        return aws_region_name
 
     def get_complete_url(
         self,
@@ -138,16 +156,11 @@ class BedrockClaudePlatformMixin(BaseAWSLLM):
         litellm_params: Mapping[str, object],
         stream: bool | None = None,
     ) -> str:
-        api_base = (
-            api_base
-            or litellm.api_base
-            or get_secret_str("ANTHROPIC_AWS_BASE_URL")
-            or get_secret_str("ANTHROPIC_AWS_API_BASE")
-        )
-        if api_base is None:
-            aws_region_name: Final = self._get_required_aws_region_name(optional_params)
-            api_base = f"https://{CLAUDE_PLATFORM_SERVICE_NAME}.{aws_region_name}.api.aws"
-        return ensure_api_route(api_base, "v1/messages")
+        configured_api_base: Final = self.configured_api_base(api_base)
+        if configured_api_base is not None:
+            return ensure_api_route(configured_api_base, "v1/messages")
+        aws_region_name: Final = self._get_required_aws_region_name(optional_params)
+        return ensure_api_route(f"https://{CLAUDE_PLATFORM_SERVICE_NAME}.{aws_region_name}.api.aws", "v1/messages")
 
     def sign_request(
         self,

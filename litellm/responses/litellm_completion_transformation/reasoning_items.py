@@ -1,3 +1,4 @@
+import hashlib
 import json
 import uuid
 from collections.abc import Mapping, Sequence
@@ -13,10 +14,16 @@ WRAPPED_ENCRYPTED_CONTENT_PREFIX: Final = "litellm_enc:"
 _JSON_LIST: Final = TypeAdapter(list[object])
 _JSON_OBJECT: Final = TypeAdapter(dict[str, object])
 _HOSTED_TOOL_RESULT_TYPES: Final = frozenset(("web_search_tool_result", "web_fetch_tool_result"))
+_HOSTED_TOOL_RESULT_ORIGIN_TYPE: Final = "litellm_hosted_tool_result_origin"
 
 
 def mint_reasoning_item_id() -> str:
     return f"{REASONING_ITEM_ID_PREFIX}{uuid.uuid4()}"
+
+
+def hosted_tool_result_item_id(tool_use_id: str) -> str:
+    digest: Final = hashlib.sha256(tool_use_id.encode()).digest()[:16]
+    return f"{REASONING_ITEM_ID_PREFIX}{uuid.UUID(bytes=digest, version=4)}"
 
 
 def is_verifiable_thinking_block(block: Mapping[str, object]) -> bool:
@@ -73,11 +80,28 @@ def decode_thinking_blocks(encrypted_content: object) -> tuple[Mapping[str, obje
     return blocks or None
 
 
+def encode_hosted_tool_result(result: Mapping[str, object], origin: str) -> str:
+    return json.dumps(
+        [dict(result), {"type": _HOSTED_TOOL_RESULT_ORIGIN_TYPE, "origin": origin}], separators=(",", ":")
+    )
+
+
+def decode_hosted_tool_results_from(encrypted_content: object, origin: str) -> tuple[Mapping[str, object], ...]:
+    members: Final = tuple(filter(None, map(_json_object, _json_members(encrypted_content))))
+    tag: Final = {"type": _HOSTED_TOOL_RESULT_ORIGIN_TYPE, "origin": origin}
+    return tuple(filter(is_hosted_tool_result, members)) if tag in members else ()
+
+
 def decode_late_hosted_tool_results(encrypted_content: object) -> tuple[Mapping[str, object], ...]:
-    return tuple(
-        block
-        for block in map(_json_object, _json_members(encrypted_content))
-        if block is not None and is_hosted_tool_result(block)
+    members: Final = tuple(filter(None, map(_json_object, _json_members(encrypted_content))))
+    if any(member.get("type") == _HOSTED_TOOL_RESULT_ORIGIN_TYPE for member in members):
+        return ()
+    return tuple(filter(is_hosted_tool_result, members))
+
+
+def _carries_hosted_tool_result(encrypted_content: object) -> bool:
+    return any(
+        is_hosted_tool_result(member) for member in filter(None, map(_json_object, _json_members(encrypted_content)))
     )
 
 
@@ -135,7 +159,7 @@ def _is_minted(fields: Mapping[str, object]) -> bool:
     return (
         is_minted_reasoning_item_id(fields.get("id"))
         or decode_thinking_blocks(fields.get("encrypted_content")) is not None
-        or bool(decode_late_hosted_tool_results(fields.get("encrypted_content")))
+        or _carries_hosted_tool_result(fields.get("encrypted_content"))
     )
 
 

@@ -1,5 +1,8 @@
+import hashlib
+import json
 from collections.abc import Iterable, Iterator, Mapping, Sequence, Set
 from dataclasses import dataclass
+from itertools import chain
 from typing import TYPE_CHECKING, Final, Literal, TypeAlias
 
 from pydantic import ConfigDict, TypeAdapter, ValidationError
@@ -213,6 +216,108 @@ def provider_chat_config(model: str, custom_llm_provider: str | None) -> "BaseCo
     except ValueError:
         return None
     return ProviderConfigManager.get_provider_chat_config(model=model, provider=llm_provider)
+
+
+def resolved_llm_provider(model: str, custom_llm_provider: str | None) -> str | None:
+    from litellm.exceptions import BadRequestError
+    from litellm.litellm_core_utils.get_llm_provider_logic import resolve_model_and_provider_for_metadata
+
+    try:
+        return resolve_model_and_provider_for_metadata(model, custom_llm_provider)[1]
+    except BadRequestError:
+        return None
+
+
+def _str_kwarg(request_kwargs: Mapping[str, object], name: str) -> str | None:
+    value: Final = request_kwargs.get(name)
+    return value if isinstance(value, str) else None
+
+
+def _forwarded_anthropic_oauth_tokens(request_kwargs: Mapping[str, object]) -> tuple[str, ...]:
+    from litellm.llms.anthropic.common_utils import anthropic_oauth_token_from_header
+    from litellm.responses.bridge_check import str_keyed_mapping
+
+    header_sets: Final = tuple(
+        filter(None, (str_keyed_mapping(request_kwargs.get(name)) for name in ("headers", "extra_headers")))
+    )
+    authorization_values: Final = (
+        value
+        for header, value in chain.from_iterable(headers.items() for headers in header_sets)
+        if header.lower() == "authorization"
+    )
+    return tuple(filter(None, map(anthropic_oauth_token_from_header, authorization_values)))
+
+
+def _anthropic_account(request_kwargs: Mapping[str, object]) -> tuple[object, ...]:
+    from litellm.llms.anthropic.common_utils import AnthropicModelInfo
+    from litellm.llms.anthropic.wif import anthropic_federation_account
+
+    return (
+        AnthropicModelInfo.get_api_key(_str_kwarg(request_kwargs, "api_key")),
+        AnthropicModelInfo.get_auth_token(),
+        _forwarded_anthropic_oauth_tokens(request_kwargs),
+        anthropic_federation_account(request_kwargs),
+    )
+
+
+def _deployment_scope(provider: str, model: str, request_kwargs: Mapping[str, object]) -> tuple[object, ...]:
+    from litellm.llms.anthropic.common_utils import AnthropicModelInfo
+    from litellm.llms.anthropic_google_cloud.common_utils import GoogleCloudDeployment
+    from litellm.llms.azure_ai.common_utils import AzureFoundryModelInfo
+    from litellm.llms.bedrock.claude_platform.common_utils import BedrockClaudePlatformMixin
+    from litellm.llms.bedrock.common_utils import BedrockModelInfo
+    from litellm.llms.vertex_ai.vertex_llm_base import VertexBase
+
+    api_base: Final = _str_kwarg(request_kwargs, "api_base")
+    match provider:
+        case LlmProviders.ANTHROPIC.value:
+            return (AnthropicModelInfo.get_api_base(api_base), *_anthropic_account(request_kwargs))
+        case LlmProviders.ANTHROPIC_GOOGLE_CLOUD.value:
+            google_cloud: Final = GoogleCloudDeployment.from_params(request_kwargs)
+            return (
+                google_cloud.configured_api_base(api_base),
+                google_cloud.project,
+                google_cloud.workspace_id,
+                google_cloud.credentials,
+                _str_kwarg(request_kwargs, "api_key"),
+            )
+        case LlmProviders.AZURE_AI.value:
+            return (AzureFoundryModelInfo.get_api_base(api_base),)
+        case LlmProviders.VERTEX_AI.value:
+            return (
+                api_base,
+                VertexBase.safe_get_vertex_ai_project(dict(request_kwargs)),  # pyright: ignore[reportUnknownMemberType]  # untyped bag
+                VertexBase.safe_get_vertex_ai_location(request_kwargs),
+                VertexBase.safe_get_vertex_ai_credentials(dict(request_kwargs)),  # pyright: ignore[reportUnknownMemberType]  # untyped bag
+            )
+        case LlmProviders.BEDROCK.value:
+            return (
+                BedrockModelInfo.get_bedrock_route(model),
+                BedrockClaudePlatformMixin.configured_api_base(api_base),
+                BedrockClaudePlatformMixin.configured_aws_region_name(request_kwargs),
+                BedrockClaudePlatformMixin.workspace_id(request_kwargs),
+            )
+        case _:
+            return (api_base, _str_kwarg(request_kwargs, "api_key"))
+
+
+def search_result_origin(
+    model: str, custom_llm_provider: str | None, request_kwargs: Mapping[str, object]
+) -> str | None:
+    """
+    Claude rejects a search result another project, platform, or endpoint
+    encrypted, so a result names the deployment scope that returned it, as the
+    provider resolves it, hashed since the client sees it.
+    """
+    provider: Final = resolved_llm_provider(model, custom_llm_provider)
+    if provider is None:
+        return None
+    scope: Final = json.dumps(
+        _deployment_scope(provider, model, request_kwargs),
+        default=str,
+        sort_keys=True,
+    )
+    return f"{provider}:{hashlib.sha256(scope.encode()).hexdigest()[:16]}"
 
 
 def provider_builds_anthropic_request(model: str, custom_llm_provider: str | None) -> bool:

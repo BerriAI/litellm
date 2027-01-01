@@ -31,6 +31,7 @@ from litellm.llms.openai.responses.transformation import OpenAIResponsesAPIConfi
 from litellm.llms.openrouter.responses.transformation import OpenRouterResponsesAPIConfig
 from litellm.llms.vertex_ai.gemini.web_search_calls import gemini_web_search_calls
 from litellm.llms.xai.responses.transformation import XAIResponsesAPIConfig
+from litellm.responses.litellm_completion_transformation.reasoning_items import encode_hosted_tool_result
 from litellm.responses.litellm_completion_transformation.transformation import LiteLLMCompletionResponsesConfig
 from litellm.responses.utils import ResponsesAPIRequestUtils
 from litellm.types.llms.openai import (
@@ -1454,6 +1455,37 @@ class TestOpenAIResponsesAPIConfig:
         assert LiteLLMCompletionResponsesConfig._decode_thinking_blocks_from_input_item(bridge_reasoning[0]) == (
             {"type": "thinking", "thinking": "Check Paris first.", "signature": "sig-paris"},
         )
+
+    @pytest.mark.parametrize(
+        "config",
+        [
+            OpenAIResponsesAPIConfig(),
+            AzureOpenAIResponsesAPIConfig(),
+            BedrockOpenAIResponsesConfig(),
+            BedrockMantleResponsesAPIConfig(),
+        ],
+    )
+    def test_a_claude_search_result_resent_without_its_id_is_dropped_before_the_history_reaches_openai(self, config):
+        search_result: Final = {"type": "web_search_tool_result", "tool_use_id": "srvtoolu_01", "content": []}
+        history: Final = [
+            {"role": "user", "content": "Search the web for the population of Tokyo"},
+            {
+                "type": "reasoning",
+                "summary": [],
+                "encrypted_content": encode_hosted_tool_result(search_result, "anthropic:0123456789abcdef"),
+            },
+            {"role": "user", "content": "Name the source"},
+        ]
+
+        request = config.transform_responses_api_request(
+            model="gpt-5.6",
+            input=history,
+            response_api_optional_request_params={},
+            litellm_params=GenericLiteLLMParams(),
+            headers={},
+        )
+
+        assert [item.get("content") for item in request["input"]] == [history[0]["content"], history[2]["content"]]
 
     def test_bridge_minted_reasoning_is_dropped_when_handed_back_as_pydantic_output_items(self):
         history = [*self._claude_turn_bridged_to_responses_output(), {"role": "user", "content": "And Berlin?"}]
