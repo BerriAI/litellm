@@ -611,6 +611,11 @@ class OllamaChatCompletionResponseIterator(BaseModelResponseIterator):
         except Exception:
             return False
 
+    @staticmethod
+    def _lacks_provider_id(tool_call: Mapping[str, object]) -> bool:
+        provider_id: Final = tool_call.get("id")
+        return not (isinstance(provider_id, str) and provider_id)
+
     def chunk_parser(self, chunk: dict) -> ModelResponseStream:
         _raise_error_sent_in_chunk(cast("Mapping[str, object]", chunk))  # cast-ok: a decoded JSON object
         try:
@@ -652,10 +657,12 @@ class OllamaChatCompletionResponseIterator(BaseModelResponseIterator):
                     tool_call["index"] = self._next_tool_call_index
                     self._next_tool_call_index += 1
                     function_args = tool_call.get("function").get("arguments")
-                    if function_args is not None and len(function_args) > 0:
-                        is_function_call_complete = self._is_function_call_complete(function_args)
-                        if is_function_call_complete:
-                            tool_call["id"] = str(uuid.uuid4())
+                    if (
+                        function_args is not None
+                        and self._is_function_call_complete(function_args)
+                        and self._lacks_provider_id(tool_call)
+                    ):
+                        tool_call["id"] = str(uuid.uuid4())
 
             # PROCESS REASONING CONTENT
             reasoning_content: str | None = None

@@ -1529,6 +1529,41 @@ def test_ollama_aembeddings(mock_aembeddings):
         pytest.fail(f"Error occurred: {e}")
 
 
+class TestOllamaStreamingToolCallIds:
+    @staticmethod
+    def _chunk(arguments: dict[str, object], **id_field: object) -> dict[str, object]:
+        tool_call: Final = {**id_field, "function": {"index": 0, "name": "get_weather", "arguments": arguments}}
+        return {
+            "model": "qwen3.5:0.8b",
+            "message": {"role": "assistant", "content": "", "tool_calls": [tool_call]},
+            "done": False,
+        }
+
+    def test_ids_ollama_sends_are_kept(self):
+        iterator: Final = OllamaChatCompletionResponseIterator(streaming_response=iter([]), sync_stream=True)
+        chunks: Final = (
+            self._chunk({"city": "Sao Paulo"}, id="call_8uaqob2r"),
+            self._chunk({"city": "Zurich"}, id="call_nyjtbrz4"),
+        )
+
+        ids: Final = [(iterator.chunk_parser(chunk).choices[0].delta.tool_calls or [])[0].id for chunk in chunks]
+
+        assert ids == ["call_8uaqob2r", "call_nyjtbrz4"]
+
+    @pytest.mark.parametrize("arguments", [{"city": "Zurich"}, {}], ids=["with_arguments", "no_arguments"])
+    @pytest.mark.parametrize(
+        "id_field", [{}, {"id": ""}, {"id": None}, {"id": 7}], ids=["missing", "empty", "null", "number"]
+    )
+    def test_a_call_without_a_string_id_gets_a_generated_one(
+        self, id_field: dict[str, object], arguments: dict[str, object]
+    ):
+        iterator: Final = OllamaChatCompletionResponseIterator(streaming_response=iter([]), sync_stream=True)
+
+        tool_calls: Final = iterator.chunk_parser(self._chunk(arguments, **id_field)).choices[0].delta.tool_calls or []
+
+        assert isinstance(tool_calls[0].id, str) and tool_calls[0].id
+
+
 @pytest.mark.parametrize(
     "api_base",
     [
