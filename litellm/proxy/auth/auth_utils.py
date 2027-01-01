@@ -640,7 +640,11 @@ def _allow_model_level_clientside_configurable_parameters(
     """
     if llm_router is None:
         return False
-    deployments: Final = _model_group_deployments(model, llm_router, team_id)
+    deployments: Final = (
+        _model_group_deployments(model, llm_router, team_id)
+        if param == "aws_region_name"
+        else _routed_group_deployments(model, llm_router, team_id)
+    )
     return bool(deployments) and all(
         _deployment_allows(param, request_body_value, deployment["litellm_params"]) for deployment in deployments
     )
