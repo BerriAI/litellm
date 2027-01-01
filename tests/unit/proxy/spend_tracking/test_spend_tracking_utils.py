@@ -7072,6 +7072,64 @@ def test_spend_log_drops_request_arguments_only_on_mcp_tool_calls_with_message_l
     assert body == {"name": "records-lookup", "arguments": {"note": "private note"}}
 
 
+_FIREWORKS_TOKEN_IDS: Final = (987654321, 987654322)
+
+
+@pytest.mark.usefixtures("spend_log_writer")
+@pytest.mark.parametrize(
+    "request_headers,stores_provider_text",
+    [pytest.param(_REDACTION_ON, False, id="redaction_on"), pytest.param({}, True, id="redaction_off")],
+)
+def test_spend_log_drops_fireworks_raw_output_only_with_message_logging_off(
+    monkeypatch: pytest.MonkeyPatch, request_headers: Mapping[str, str], stores_provider_text: bool
+) -> None:
+    from litellm.proxy import proxy_server
+
+    monkeypatch.setattr(proxy_server, "general_settings", {"store_prompts_in_spend_logs": True})
+    prompt_token_id, output_token_id = _FIREWORKS_TOKEN_IDS
+    raw_output: Final = {
+        "prompt_fragments": ["private prompt"],
+        "completion": "private answer",
+        "completion_token_ids": [output_token_id],
+    }
+    perf_metrics: Final = {"server-processing-time": "0.1"}
+    metadata: Final = {
+        "headers": dict(request_headers),
+        "hidden_params": {
+            "fireworks_raw_outputs": [raw_output],
+            "fireworks_token_ids": [[output_token_id]],
+            "fireworks_prompt_token_ids": [prompt_token_id],
+            "fireworks_perf_metrics": perf_metrics,
+        },
+    }
+    answer: Final = {"role": "assistant", "content": "private answer"}
+
+    row: Final = get_logging_payload(
+        kwargs={
+            "model": "fireworks_ai/accounts/fireworks/models/glm-5p4",
+            "call_type": "acompletion",
+            "litellm_params": {
+                "metadata": metadata,
+                "proxy_server_request": {"body": {"model": "glm-5p4", "raw_output": True, "metadata": metadata}},
+            },
+            "standard_logging_object": {
+                "response": {"id": "fireworks-raw-output", "choices": [{"message": answer, "raw_output": raw_output}]}
+            },
+        },
+        response_obj={"id": "fireworks-raw-output"},
+        start_time=_ATTRIBUTION_TIME,
+        end_time=_ATTRIBUTION_TIME,
+    )
+
+    stored_request: Final = json.loads(row["proxy_server_request"])
+    stored: Final = json.dumps([json.loads(row["response"]), stored_request])
+    leaked: Final = tuple(
+        text in stored for text in ("private prompt", "private answer", *map(str, _FIREWORKS_TOKEN_IDS))
+    )
+    assert leaked == (stores_provider_text,) * 4, stored
+    assert stored_request["metadata"]["hidden_params"]["fireworks_perf_metrics"] == perf_metrics
+
+
 @pytest.mark.usefixtures("spend_log_writer")
 @pytest.mark.parametrize("queued", [False, True], ids=["written at once", "queued first"])
 def test_spend_log_of_an_opted_out_tool_call_keeps_only_the_arguments_under_global_redaction(

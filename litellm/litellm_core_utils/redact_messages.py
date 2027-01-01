@@ -25,6 +25,7 @@ import litellm
 from litellm.constants import (
     CACHE_HIT_MAY_KEEP_PROMPT_FIELDS,
     JSON_MODE_PREAMBLE_TEXT_KEY,
+    PROMPT_AND_OUTPUT_HIDDEN_PARAMS,
     REDACTED_BY_LITELLM,
     VLLM_PROMPT_DERIVED_FIELDS,
     VLLM_PROMPT_FIELD_REQUEST_PARAMS,
@@ -146,9 +147,7 @@ def _redacted_entries_for_opted_out_logger(model_call_details: Mapping[str, obje
         **(
             {
                 "litellm_params": _without_vertex_ai_metadata(
-                    redacted_litellm_params(
-                        _with_redacted_hidden_provider_specific_fields(litellm_params), call_type=call_type
-                    )
+                    redacted_litellm_params(litellm_params, call_type=call_type)
                 )
             }
             if litellm_params is not None
@@ -385,7 +384,7 @@ def _redact_streaming_response(streaming_response: object) -> object:
         for choice in streaming_response.choices:
             _redact_choice_content(choice)
         _redact_prompt_derived_fields(streaming_response)
-        _redact_response_hidden_provider_specific_fields(streaming_response)
+        _redact_response_hidden_params(streaming_response)
         if isinstance(streaming_response, litellm.ModelResponse):
             _redact_bedrock_guardrail_trace(streaming_response)
     elif isinstance(streaming_response, litellm.ResponsesAPIResponse):
@@ -420,6 +419,7 @@ def _redact_choice_content(choice: object) -> None:
     if isinstance(choice, (litellm.Choices, litellm.utils.StreamingChoices, litellm.utils.TextChoices)):
         drop_token_ids(choice)
         _drop_field_when_present(choice, "logprobs")
+        _drop_field_when_present(choice, "raw_output")
         _drop_prompt_derived_fields(choice)
         _redact_provider_specific_fields(choice)
     if isinstance(choice, litellm.Choices):
@@ -732,6 +732,7 @@ def _redacted_provider_specific_fields(fields: Mapping[str, object]) -> Mapping[
                 "custom_outputs",
                 "tool_search_items",
                 "token_ids",
+                "raw_output",
             )
             if key in fields
         },
@@ -1353,7 +1354,7 @@ def _redact_model_response_dict_choices(choices: Iterable[object], redacted_str:
         if isinstance(choice, dict):
             _redact_provider_specific_fields_dict(choice)
             _drop_prompt_derived_fields(choice)
-            for field in ("token_ids", "logprobs"):
+            for field in ("token_ids", "logprobs", "raw_output"):
                 if choice.get(field) is not None:
                     choice[field] = None
             if (
@@ -1391,49 +1392,45 @@ def _redacted_proxy_server_request(
     return {**without_classifier_audit(request), "body": redacted_body}
 
 
-def _redact_hidden_provider_specific_fields(params: Mapping[str, object]) -> None:
-    """Redact the provider_specific_fields copied into metadata hidden_params, keeping each metadata dict."""
+def _redacted_hidden_params(hidden_params: Mapping[str, object]) -> Mapping[str, object]:
+    fields: Final = _as_mapping(hidden_params.get("provider_specific_fields"))
+    return {
+        **{key: value for key, value in hidden_params.items() if key not in PROMPT_AND_OUTPUT_HIDDEN_PARAMS},
+        **({"provider_specific_fields": _redacted_provider_specific_fields(fields)} if fields is not None else {}),
+    }
+
+
+def _hidden_params_carry_text(hidden_params: Mapping[str, object]) -> bool:
+    return _as_mapping(hidden_params.get("provider_specific_fields")) is not None or any(
+        key in hidden_params for key in PROMPT_AND_OUTPUT_HIDDEN_PARAMS
+    )
+
+
+def _metadata_with_redacted_hidden_params(details: Mapping[str, object]) -> Mapping[str, object]:
+    return {
+        key: {**metadata, "hidden_params": redacted}
+        for key in ("metadata", "litellm_metadata")
+        if (metadata := _as_mapping(details.get(key))) is not None
+        and (hidden_params := _as_mapping(metadata.get("hidden_params"))) is not None
+        and (redacted := _redacted_hidden_params(hidden_params)) != hidden_params
+    }
+
+
+def _redact_metadata_hidden_params(params: Mapping[str, object]) -> None:
     for metadata in (params.get("metadata"), params.get("litellm_metadata")):
         if (
             (readable := _as_mapping(metadata)) is not None
             and (hidden_params := _as_mapping(readable.get("hidden_params"))) is not None
-            and (fields := _as_mapping(hidden_params.get("provider_specific_fields"))) is not None
+            and _hidden_params_carry_text(hidden_params)
             and isinstance(metadata, dict)
         ):
-            metadata["hidden_params"] = {
-                **hidden_params,
-                "provider_specific_fields": _redacted_provider_specific_fields(fields),
-            }
+            metadata["hidden_params"] = _redacted_hidden_params(hidden_params)
 
 
-def _with_redacted_hidden_provider_specific_fields(params: Mapping[str, object]) -> Mapping[str, object]:
-    """Copy of litellm_params whose metadata hidden_params carry redacted provider_specific_fields."""
-    return {
-        **params,
-        **{
-            key: {
-                **metadata,
-                "hidden_params": {
-                    **hidden_params,
-                    "provider_specific_fields": _redacted_provider_specific_fields(fields),
-                },
-            }
-            for key in ("metadata", "litellm_metadata")
-            if (metadata := _as_mapping(params.get(key))) is not None
-            and (hidden_params := _as_mapping(metadata.get("hidden_params"))) is not None
-            and (fields := _as_mapping(hidden_params.get("provider_specific_fields"))) is not None
-        },
-    }
-
-
-def _redact_response_hidden_provider_specific_fields(response: object) -> None:
+def _redact_response_hidden_params(response: object) -> None:
     hidden_params: Final = _as_mapping(getattr(response, "_hidden_params", None))
-    if hidden_params is not None and (fields := _as_mapping(hidden_params.get("provider_specific_fields"))) is not None:
-        setattr(  # noqa: B010  # typed as object
-            response,
-            "_hidden_params",
-            {**hidden_params, "provider_specific_fields": _redacted_provider_specific_fields(fields)},
-        )
+    if hidden_params is not None and _hidden_params_carry_text(hidden_params):
+        setattr(response, "_hidden_params", _redacted_hidden_params(hidden_params))  # noqa: B010  # typed as object
 
 
 def _without_vertex_ai_metadata(params: Mapping[str, object]) -> Mapping[str, object]:
@@ -1492,15 +1489,17 @@ def redacted_litellm_params(
 ) -> dict[str, object]:
     """
     Copy of litellm_params without classifier audit fields or baseline route request parameters.
-    redact_request_body also redacts the request instructions and the nested proxy_server_request body.
+    redact_request_body also redacts the request instructions, the nested proxy_server_request body, and the
+    provider text a response left in metadata hidden_params.
     A rerank call_type also redacts the rerank query, documents, and instruction.
     """
-    request: Final = _as_mapping(params.get("proxy_server_request"))
+    source: Final = {**params, **_metadata_with_redacted_hidden_params(params)} if redact_request_body else params
+    request: Final = _as_mapping(source.get("proxy_server_request"))
     return {
-        **(_with_redacted_request_fields(params, call_type) if redact_request_body else params),
+        **(_with_redacted_request_fields(source, call_type) if redact_request_body else source),
         **{
             key: _redacted_baseline_metadata(value)
-            for key, value in params.items()
+            for key, value in source.items()
             if key in ("metadata", "litellm_metadata") and isinstance(value, Mapping)
         },
         **(
@@ -1538,7 +1537,7 @@ def perform_redaction(
     params: Final = _as_mapping(model_call_details.get("litellm_params"))
     if params is not None:
         if redact_streaming_responses:
-            _redact_hidden_provider_specific_fields(params)
+            _redact_metadata_hidden_params(params)
             if is_redacted_no_log_call(params):
                 _redact_hidden_params_content(params)
         model_call_details["litellm_params"] = _without_vertex_ai_metadata(
@@ -1562,6 +1561,7 @@ def perform_redaction(
             {
                 **_logged_param_redactions(model_call_details, request_call_type),
                 **_raw_rerank_response_redaction(model_call_details, request_call_type),
+                **_metadata_with_redacted_hidden_params(model_call_details),
                 **({"recovered_provider_errors": recovered_errors} if recovered_errors is not None else {}),
                 **(
                     {
@@ -1625,7 +1625,7 @@ def perform_redaction(
                 for choice in _result.choices:
                     _redact_choice_content(choice)
             _redact_prompt_derived_fields(_result)
-            _redact_response_hidden_provider_specific_fields(_result)
+            _redact_response_hidden_params(_result)
             _redact_bedrock_guardrail_trace(_result)
             if params is not None and is_redacted_no_log_call(params):
                 _redact_raw_provider_payloads_in_hidden_params(_result)

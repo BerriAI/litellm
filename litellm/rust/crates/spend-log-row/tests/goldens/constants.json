@@ -132,6 +132,11 @@
   "litellm-enable-message-redaction",
   "x-litellm-enable-message-redaction"
  ],
+ "PROMPT_AND_OUTPUT_HIDDEN_PARAMS": [
+  "fireworks_raw_outputs",
+  "fireworks_token_ids",
+  "fireworks_prompt_token_ids"
+ ],
  "_STAMPED_METADATA_KEYS": [
   "agent_actor_chain",
   "autorouter_baseline_observation",

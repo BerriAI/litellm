@@ -13,9 +13,10 @@ use crate::RowConfig;
 use crate::consts::{
     BEDROCK_GUARDRAIL_TRACE_FIELDS, CLASSIFIER_AUDIT_FIELDS, MATCHED_TEXT_KEYS,
     MESSAGE_REDACTION_ENABLE_HEADERS, NESTED_REQUEST_FIELDS, NUMERIC_COMPRESSION_STAT_KEYS,
-    PROMPT_CARRYING_GUARDRAIL_FIELDS, REDACTED_REQUEST_FIELDS, REDACTED_RERANK_REQUEST_FIELDS,
-    REDACTED_SEARCH_REQUEST_FIELDS, RERANK_CALL_TYPES, SEARCH_CALL_TYPES,
-    VERTEX_AI_PROVIDER_METADATA_FIELDS, WEB_ACTION_LIST_FIELDS, WEB_ACTION_TEXT_FIELDS,
+    PROMPT_AND_OUTPUT_HIDDEN_PARAMS, PROMPT_CARRYING_GUARDRAIL_FIELDS, REDACTED_REQUEST_FIELDS,
+    REDACTED_RERANK_REQUEST_FIELDS, REDACTED_SEARCH_REQUEST_FIELDS, RERANK_CALL_TYPES,
+    SEARCH_CALL_TYPES, VERTEX_AI_PROVIDER_METADATA_FIELDS, WEB_ACTION_LIST_FIELDS,
+    WEB_ACTION_TEXT_FIELDS,
 };
 use crate::input::{RequestMetadata, RowInput};
 use crate::privacy::json_serializable;
@@ -25,7 +26,7 @@ const REDACTED_BY_LITELLM: &str = "redacted-by-litellm";
 const DISABLE_HEADER: &str = "litellm-disable-message-redaction";
 const SERVED_OUTPUT_TEXTS_KEY: &str = "served_output_texts";
 const REDACTED_REASONING_FIELDS: [&str; 3] = ["reasoning_content", "reasoning", "reasoning_text"];
-const DROPPED_PROVIDER_FIELDS: [&str; 21] = [
+const DROPPED_PROVIDER_FIELDS: [&str; 22] = [
     "thinking_blocks",
     "reasoningContentBlocks",
     "reasoningContent",
@@ -47,6 +48,7 @@ const DROPPED_PROVIDER_FIELDS: [&str; 21] = [
     "custom_outputs",
     "tool_search_items",
     "token_ids",
+    "raw_output",
 ];
 const METADATA_BUCKETS: [&str; 2] = ["metadata", "litellm_metadata"];
 
@@ -269,7 +271,7 @@ fn redacted_choice(choice: &Value) -> Value {
                 copy.set(key, with_redacted_provider_fields(holder));
             }
         }
-        for field in ["token_ids", "logprobs"] {
+        for field in ["token_ids", "logprobs", "raw_output"] {
             if is_set(source, field) {
                 copy.set(field, Value::None);
             }
@@ -589,29 +591,55 @@ fn redacted_messages() -> Value {
     ])])
 }
 
-/// `_redact_hidden_provider_specific_fields(params)`: the provider fields the success handler
-/// copied into each metadata bucket's `hidden_params`.
-fn with_hidden_provider_fields_redacted(params: &Value) -> Value {
-    edit_dict(params, |source, copy| {
-        for bucket_key in METADATA_BUCKETS {
-            let bucket = get_or_none(source, bucket_key);
-            let hidden = get_or_none(bucket, "hidden_params");
-            if let fields @ Value::Dict(_) = get_or_none(hidden, "provider_specific_fields") {
-                copy.set(
+/// `_redacted_hidden_params(hidden)`: the hidden params without the prompt and output text a
+/// provider returned in them.
+fn redacted_hidden_params(hidden: &Value) -> Value {
+    edit_dict(hidden, |source, copy| {
+        for field in PROMPT_AND_OUTPUT_HIDDEN_PARAMS {
+            copy.remove(field);
+        }
+        if let fields @ Value::Dict(_) = get_or_none(source, "provider_specific_fields") {
+            copy.set(
+                "provider_specific_fields",
+                redacted_provider_specific_fields(fields),
+            );
+        }
+    })
+}
+
+fn hidden_params_carry_text(hidden: &Value) -> bool {
+    is_mapping(get_or_none(hidden, "provider_specific_fields"))
+        || PROMPT_AND_OUTPUT_HIDDEN_PARAMS
+            .iter()
+            .any(|field| has(hidden, field))
+}
+
+/// `_metadata_with_redacted_hidden_params(details)`: copies of the metadata buckets whose
+/// `hidden_params` carry provider text, with that text redacted.
+fn metadata_with_redacted_hidden_params(details: &Value) -> Vec<(&'static str, Value)> {
+    METADATA_BUCKETS
+        .into_iter()
+        .filter_map(|bucket_key| {
+            let bucket = get_or_none(details, bucket_key);
+            match get_or_none(bucket, "hidden_params") {
+                hidden @ Value::Dict(_) if hidden_params_carry_text(hidden) => Some((
                     bucket_key,
                     edit_dict(bucket, |_, bucket| {
-                        bucket.set(
-                            "hidden_params",
-                            edit_dict(hidden, |_, hidden| {
-                                hidden.set(
-                                    "provider_specific_fields",
-                                    redacted_provider_specific_fields(fields),
-                                );
-                            }),
-                        );
+                        bucket.set("hidden_params", redacted_hidden_params(hidden));
                     }),
-                );
+                )),
+                _ => None,
             }
+        })
+        .collect()
+}
+
+/// `_redact_metadata_hidden_params(params)`: the hidden params the success handler copied into
+/// each metadata bucket.
+fn with_metadata_hidden_params_redacted(params: &Value) -> Value {
+    edit_dict(params, |source, copy| {
+        for (bucket_key, bucket) in metadata_with_redacted_hidden_params(source) {
+            copy.set(bucket_key, bucket);
         }
     })
 }
@@ -672,7 +700,7 @@ fn redacted_request(details: &Value, call_type: &Value) -> Value {
         if let params @ Value::Dict(_) = get_or_none(source, "litellm_params") {
             copy.set(
                 "litellm_params",
-                redacted_litellm_params(&with_hidden_provider_fields_redacted(params), call_type),
+                redacted_litellm_params(&with_metadata_hidden_params_redacted(params), call_type),
             );
         }
         copy.set("messages", redacted_messages());
@@ -680,6 +708,7 @@ fn redacted_request(details: &Value, call_type: &Value) -> Value {
         copy.set("input", text(""));
         let current = copy.clone().into_value();
         let mut updates = request_field_redactions(&current, call_type);
+        updates.extend(metadata_with_redacted_hidden_params(source));
         if let optional @ Value::Dict(items) = get_or_none(&current, "optional_params")
             && !items.is_empty()
         {
@@ -756,6 +785,46 @@ mod tests {
     fn redacted_answers_lose_their_logprobs(#[case] response: &str, #[case] expected: &str) {
         assert_eq!(
             json::dumps_compact(&redacted_response(&parsed(response))).unwrap(),
+            expected
+        );
+    }
+
+    #[rstest]
+    #[case::on_the_choice(
+        r#"{"choices":[{"message":{"content":"hi"},"raw_output":{"prompt_fragments":["say hi"],"completion":"hi"}}]}"#,
+        r#"{"choices":[{"message":{"content":"redacted-by-litellm"},"raw_output":null}]}"#
+    )]
+    #[case::in_provider_specific_fields(
+        r#"{"choices":[{"message":{"content":"hi","provider_specific_fields":{"raw_output":{"prompt_fragments":["say hi"]}}},"provider_specific_fields":{"raw_output":{"completion":"hi"}}}]}"#,
+        r#"{"choices":[{"message":{"content":"redacted-by-litellm","provider_specific_fields":{"raw_output":null}},"provider_specific_fields":{"raw_output":null}}]}"#
+    )]
+    fn fireworks_raw_output_leaves_the_redacted_choice(
+        #[case] response: &str,
+        #[case] expected: &str,
+    ) {
+        assert_eq!(
+            json::dumps_compact(&redacted_response(&parsed(response))).unwrap(),
+            expected
+        );
+    }
+
+    // Expected values are perform_redaction(model_call_details=body, result=None) on CPython
+    #[rstest]
+    #[case::request_metadata(
+        r#"{"metadata":{"user":"u","hidden_params":{"fireworks_raw_outputs":[{"completion":"hi"}],"fireworks_token_ids":[[1]],"fireworks_prompt_token_ids":[2],"fireworks_perf_metrics":{"ttft":"0.1"}}}}"#,
+        r#"{"metadata":{"user":"u","hidden_params":{"fireworks_perf_metrics":{"ttft":"0.1"}}},"messages":[{"role":"user","content":"redacted-by-litellm"}],"prompt":"","input":""}"#
+    )]
+    #[case::litellm_params_metadata(
+        r#"{"litellm_params":{"litellm_metadata":{"hidden_params":{"fireworks_raw_outputs":[{"completion":"hi"}],"fireworks_perf_metrics":{"ttft":"0.1"}}}}}"#,
+        r#"{"litellm_params":{"litellm_metadata":{"hidden_params":{"fireworks_perf_metrics":{"ttft":"0.1"}}}},"messages":[{"role":"user","content":"redacted-by-litellm"}],"prompt":"","input":""}"#
+    )]
+    #[case::no_provider_text(
+        r#"{"metadata":{"user":"u","hidden_params":{"fireworks_perf_metrics":{"ttft":"0.1"}}}}"#,
+        r#"{"metadata":{"user":"u","hidden_params":{"fireworks_perf_metrics":{"ttft":"0.1"}}},"messages":[{"role":"user","content":"redacted-by-litellm"}],"prompt":"","input":""}"#
+    )]
+    fn provider_text_leaves_the_stored_hidden_params(#[case] body: &str, #[case] expected: &str) {
+        assert_eq!(
+            json::dumps_compact(&redacted_request_body(&parsed(body), &Value::None)).unwrap(),
             expected
         );
     }
