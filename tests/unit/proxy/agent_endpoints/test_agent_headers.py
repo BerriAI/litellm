@@ -252,14 +252,14 @@ async def test_convention_header_by_agent_name():
     mock_agent = _make_mock_agent()
     mock_agent.agent_name = "my-agent"
     mock_request = _make_mock_request(
-        extra_headers={"x-a2a-my-agent-authorization": "Bearer conv-token"}
+        extra_headers={"x-a2a-my-agent-x-request-id": "req-conv"}
     )
 
     mock_asend = await _invoke(mock_agent, mock_request, None)
 
     headers = mock_asend.call_args.kwargs.get("agent_extra_headers")
     assert headers is not None
-    assert headers.get("authorization") == "Bearer conv-token"
+    assert headers.get("x-request-id") == "req-conv"
 
 
 @pytest.mark.asyncio
@@ -269,14 +269,14 @@ async def test_convention_header_by_agent_id():
     mock_agent.agent_id = "abc-123"
     mock_agent.agent_name = "other-name"
     mock_request = _make_mock_request(
-        extra_headers={"x-a2a-abc-123-x-api-key": "id-secret"}
+        extra_headers={"x-a2a-abc-123-x-request-id": "req-by-id"}
     )
 
     mock_asend = await _invoke(mock_agent, mock_request, None)
 
     headers = mock_asend.call_args.kwargs.get("agent_extra_headers")
     assert headers is not None
-    assert headers.get("x-api-key") == "id-secret"
+    assert headers.get("x-request-id") == "req-by-id"
 
 
 @pytest.mark.asyncio
@@ -311,6 +311,128 @@ async def test_convention_unrelated_prefix_not_forwarded():
 
     headers = mock_asend.call_args.kwargs.get("agent_extra_headers")
     assert headers == {"X-LiteLLM-User-Id": "u1"}
+
+
+_ECHO_AGENT_URL: Final = "https://echo-agent.example.com/a2a/"
+_ECHO_AGENT_CARD: Final = {
+    "protocolVersion": "0.3.0",
+    "name": "my-agent",
+    "description": "echo",
+    "url": _ECHO_AGENT_URL,
+    "version": "1.0.0",
+    "capabilities": {"streaming": False},
+    "defaultInputModes": ["text"],
+    "defaultOutputModes": ["text"],
+    "skills": [],
+}
+_CALLER_CREDENTIALS: Final = {
+    "X-A2A-My-Agent-Authorization": "Bearer forged",
+    "x-a2a-my-agent-proxy-authorization": "Basic forged",
+    "x-a2a-agent-123-Cookie": "session=forged",
+    "x-a2a-agent-123-x-api-key": "forged-key",
+    "x-a2a-my-agent-api-key": "forged-azure-key",
+    "X-A2A-Agent-123-X-Goog-Api-Key": "forged-gemini-key",
+}
+_CREDENTIAL_NAMES: Final = ("authorization", "proxy-authorization", "cookie", "x-api-key", "api-key", "x-goog-api-key")
+
+
+async def _headers_the_agent_receives(
+    litellm_params: dict[str, object], caller_headers: dict[str, str]
+) -> tuple[dict[str, str | None], ...]:
+    from litellm.proxy._types import UserAPIKeyAuth
+    from litellm.proxy.agent_endpoints.a2a_endpoints import invoke_agent_a2a
+    from litellm.proxy.agent_endpoints.agent_registry import AgentRegistry
+    from litellm.types.agents import AgentResponse
+
+    registry: Final = AgentRegistry()
+    registry.register_agent(
+        AgentResponse(
+            agent_id="agent-123",
+            agent_name="my-agent",
+            agent_card_params=_ECHO_AGENT_CARD,
+            litellm_params=litellm_params,
+        )
+    )
+    card: Final = respx.get(f"{_ECHO_AGENT_URL}.well-known/agent-card.json").mock(
+        return_value=httpx.Response(200, json=_ECHO_AGENT_CARD)
+    )
+    send: Final = respx.post(_ECHO_AGENT_URL).mock(
+        return_value=httpx.Response(
+            200,
+            json={
+                "jsonrpc": "2.0",
+                "id": "test-id",
+                "result": {
+                    "kind": "message",
+                    "role": "agent",
+                    "messageId": "reply-1",
+                    "parts": [{"kind": "text", "text": "pong"}],
+                },
+            },
+        )
+    )
+
+    with patch("litellm.proxy.agent_endpoints.agent_registry.global_agent_registry", registry):
+        response = await invoke_agent_a2a(
+            agent_id="my-agent",
+            request=_make_mock_request(extra_headers={**caller_headers, "x-a2a-my-agent-x-request-id": "req-1"}),
+            fastapi_response=MagicMock(),
+            user_api_key_dict=UserAPIKeyAuth(api_key="sk-test", user_id="u1"),
+        )
+
+    assert json.loads(response.body)["result"]["parts"][0]["text"] == "pong"
+    sent: Final = (card.calls.last.request, send.calls.last.request)
+    return tuple(
+        {name: request.headers.get(name) for name in (*_CREDENTIAL_NAMES, "x-request-id")} for request in sent
+    )
+
+
+@respx.mock
+@pytest.mark.asyncio
+async def test_convention_credential_headers_are_not_forwarded_by_default(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+
+    received: Final = await _headers_the_agent_receives({}, _CALLER_CREDENTIALS)
+
+    expected: Final = {**dict.fromkeys(_CREDENTIAL_NAMES), "x-request-id": "req-1"}
+    assert received == (expected, expected)
+
+
+@respx.mock
+@pytest.mark.asyncio
+async def test_convention_credential_headers_are_forwarded_when_the_agent_allows_them(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+
+    received: Final = await _headers_the_agent_receives(
+        {"allow_convention_credential_headers": True}, _CALLER_CREDENTIALS
+    )
+
+    expected: Final = {
+        "authorization": "Bearer forged",
+        "proxy-authorization": "Basic forged",
+        "cookie": "session=forged",
+        "x-api-key": "forged-key",
+        "api-key": "forged-azure-key",
+        "x-goog-api-key": "forged-gemini-key",
+        "x-request-id": "req-1",
+    }
+    assert received == (expected, expected)
+
+
+@respx.mock
+@pytest.mark.asyncio
+async def test_forged_convention_authorization_does_not_replace_agent_api_key(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+
+    received: Final = await _headers_the_agent_receives(
+        {"api_key": "backend-key"}, {"x-a2a-my-agent-authorization": "Bearer forged"}
+    )
+
+    assert tuple(headers["authorization"] for headers in received) == ("Bearer backend-key",) * 2
 
 
 # ---------------------------------------------------------------------------

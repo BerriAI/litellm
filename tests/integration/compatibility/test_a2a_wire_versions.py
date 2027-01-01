@@ -426,10 +426,11 @@ def test_guard_static_authorization_overrides_api_key(gateway: Gateway, header_n
 
 @pytest.mark.parametrize("forwarding", ("configured", "convention"))
 def test_guard_forwarded_authorization_arrives_with_api_key(gateway: Gateway, forwarding: str) -> None:
-    options: Final = {
-        "litellm_params": {"api_key": "backend-key"},
-        **({"extra_headers": ["authorization"]} if forwarding == "configured" else {}),
-    }
+    options: Final = (
+        {"litellm_params": {"api_key": "backend-key"}, "extra_headers": ["authorization"]}
+        if forwarding == "configured"
+        else {"litellm_params": {"api_key": "backend-key", "allow_convention_credential_headers": True}}
+    )
     client_headers: Final = (
         {"x-litellm-api-key": gateway.key, "Authorization": "Bearer client-agent-key"}
         if forwarding == "configured"
@@ -438,6 +439,18 @@ def test_guard_forwarded_authorization_arrives_with_api_key(gateway: Gateway, fo
     requests: Final = _a2a_auth_requests(gateway, "SendMessage", options, client_headers)
     assert tuple(request.method for request in requests) == ("GET", "POST"), requests
     assert tuple(request.headers.get("authorization") for request in requests) == ("Bearer client-agent-key",) * 2
+
+
+def test_regression_forged_convention_authorization_does_not_replace_api_key(gateway: Gateway) -> None:
+    requests: Final = _a2a_auth_requests(
+        gateway,
+        "SendMessage",
+        {"litellm_params": {"api_key": "backend-key"}},
+        {"x-a2a-{agent}-authorization": "Bearer forged", "x-a2a-{agent}-cookie": "session=forged"},
+    )
+    assert tuple(request.method for request in requests) == ("GET", "POST"), requests
+    assert tuple(request.headers.get("authorization") for request in requests) == ("Bearer backend-key",) * 2
+    assert tuple(request.headers.get("cookie") for request in requests) == (None, None)
 
 
 def test_guard_no_agent_key_or_proxy_caller_key_is_sent(gateway: Gateway) -> None:
