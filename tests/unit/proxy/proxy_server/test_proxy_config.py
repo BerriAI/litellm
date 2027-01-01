@@ -22,7 +22,7 @@ import threading
 from collections.abc import Awaitable, Callable, Iterator, Mapping, Sequence
 from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import datetime, timedelta
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from types import MappingProxyType, SimpleNamespace
@@ -1331,7 +1331,7 @@ class _ConfigTransaction:
 class _ConfigDb:
     litellm_config: _ConfigTable
 
-    def tx(self) -> _ConfigTransaction:
+    def tx(self, **_options: object) -> _ConfigTransaction:
         return _ConfigTransaction(self.litellm_config)
 
 
@@ -1339,8 +1339,8 @@ class _ConfigDb:
 class _ConfigPrisma:
     db: _ConfigDb
 
-    def tx(self) -> _ConfigTransaction:
-        return self.db.tx()
+    def tx(self, **options: object) -> _ConfigTransaction:
+        return self.db.tx(**options)
 
     async def insert_data(self, *, data: Mapping[str, object], table_name: str) -> None:
         if table_name != "config":
@@ -1380,6 +1380,78 @@ async def test_ProxyConfig_save_config_merges_changed_keys_without_copying_file_
 
     assert table.rows == {"general_settings": {"db_only": "stored", "allowed_ips": ["127.0.0.1"]}}
     assert table.upserted_param_names == ["general_settings"]
+
+
+class _ManualClock:
+    def __init__(self) -> None:
+        self.now = timedelta()
+
+    def advance(self, by: timedelta) -> None:
+        self.now += by
+
+
+@dataclass(frozen=True, slots=True)
+class _ExpiringConfigTransaction:
+    transaction: _ConfigTransaction
+    clock: _ManualClock
+    started: timedelta
+    timeout: timedelta
+
+    @property
+    def litellm_config(self) -> _ConfigTable:
+        return self.transaction.litellm_config
+
+    async def __aenter__(self) -> _ExpiringConfigTransaction:
+        await self.transaction.__aenter__()
+        return self
+
+    async def __aexit__(self, *exc: object) -> None:
+        await self.transaction.__aexit__(*exc)
+
+    async def query_raw(self, query: str, param_name: str) -> None:
+        await self.transaction.query_raw(query, param_name)
+        if self.clock.now - self.started > self.timeout:
+            raise RuntimeError(f"Transaction already closed: the timeout for this transaction was {self.timeout}")
+
+
+@dataclass(frozen=True, slots=True)
+class _ExpiringConfigPrisma:
+    db: _ConfigDb
+    clock: _ManualClock
+
+    def tx(self, *, timeout: timedelta = timedelta(seconds=5), **_options: object) -> _ExpiringConfigTransaction:
+        return _ExpiringConfigTransaction(
+            transaction=_ConfigTransaction(self.db.litellm_config),
+            clock=self.clock,
+            started=self.clock.now,
+            timeout=timeout,
+        )
+
+
+@pytest.mark.asyncio
+async def test_ProxyConfig_save_config_queued_six_seconds_behind_another_workers_save_still_lands(monkeypatch):
+    from litellm.repositories.config_repository import CONFIG_PARAM_LOCK_SQL
+
+    proxy_config, table = _db_backed_proxy_config(monkeypatch, {"general_settings": {"db_only": "stored"}})
+    clock: Final = _ManualClock()
+    monkeypatch.setattr(
+        "litellm.proxy.proxy_server.prisma_client",
+        _ExpiringConfigPrisma(db=_ConfigDb(litellm_config=table), clock=clock),
+    )
+    baseline: Final = {"model_list": [], "general_settings": {"allowed_ips": []}}
+    proxy_config.update_config_state(config=baseline)
+
+    async with _ConfigTransaction(table) as other_worker:
+        await other_worker.query_raw(CONFIG_PARAM_LOCK_SQL, "general_settings")
+        save: Final = asyncio.create_task(
+            proxy_config.save_config({**baseline, "general_settings": {"allowed_ips": ["127.0.0.1"]}})
+        )
+        for _ in range(100):
+            await asyncio.sleep(0)
+        clock.advance(timedelta(seconds=6))
+    await save
+
+    assert table.rows == {"general_settings": {"db_only": "stored", "allowed_ips": ["127.0.0.1"]}}
 
 
 @pytest.mark.asyncio

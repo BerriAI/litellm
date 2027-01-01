@@ -355,7 +355,7 @@ class _StoredRouterSettings:
         self.fallbacks: Final = ConfigRepository(self.prisma_client, use_writer=True)
 
     @asynccontextmanager
-    async def _transaction(self) -> AsyncIterator[_ConfigTransaction]:
+    async def _transaction(self, **_options: object) -> AsyncIterator[_ConfigTransaction]:
         transaction: Final = _ConfigTransaction(self)
         try:
             yield transaction

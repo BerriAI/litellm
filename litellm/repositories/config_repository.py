@@ -5,7 +5,7 @@ from __future__ import annotations
 import json
 from collections.abc import Callable, Mapping, Sequence
 from contextlib import AbstractAsyncContextManager
-from datetime import datetime
+from datetime import datetime, timedelta
 from typing import TYPE_CHECKING, Final, Protocol, TypeVar, cast
 
 from pydantic import JsonValue, TypeAdapter, ValidationError
@@ -55,10 +55,12 @@ class _ConfigTransaction(Protocol):
 
 
 class _ConfigWriter(_ConfigTransaction, Protocol):
-    def tx(self) -> AbstractAsyncContextManager[_ConfigTransaction]: ...
+    def tx(self, *, timeout: timedelta) -> AbstractAsyncContextManager[_ConfigTransaction]: ...
 
 
 CONFIG_PARAM_LOCK_SQL: Final = "SELECT 1 AS locked FROM pg_advisory_xact_lock(hashtext($1))"
+# Counts the wait for the lock too, so an edit queued behind other workers is not expired at Prisma's 5 s default
+LOCKED_EDIT_TIMEOUT: Final = timedelta(seconds=30)
 ROUTER_SETTINGS_PARAM: Final = "router_settings"
 _JSON_VALUE: Final[TypeAdapter[JsonValue]] = TypeAdapter(JsonValue)
 _JSON_RULES: Final = TypeAdapter(list[JsonValue])
@@ -185,7 +187,7 @@ class ConfigRepository:
 
     async def edit_rules(self, fallback_key: str, edit: FallbackRulesEditor) -> FallbackRulesEdit:
         param_name: Final = ROUTER_SETTINGS_PARAM
-        async with self._writer.tx() as transaction:
+        async with self._writer.tx(timeout=LOCKED_EDIT_TIMEOUT) as transaction:
             await transaction.query_raw(CONFIG_PARAM_LOCK_SQL, param_name)
             row: Final = await transaction.litellm_config.find_unique(where={"param_name": param_name})
             value, result = _edited_router_settings(None if row is None else row.param_value, fallback_key, edit)
@@ -203,7 +205,7 @@ class ConfigRepository:
         """Change one parameter with other edits of it held off until this one commits, so two at once both
         land. ``edit`` is given its value, None while it is not set, and returns the value to save, or None to
         save nothing, with what to answer."""
-        async with self._writer.tx() as transaction:
+        async with self._writer.tx(timeout=LOCKED_EDIT_TIMEOUT) as transaction:
             await transaction.query_raw(CONFIG_PARAM_LOCK_SQL, param_name)
             row: Final = await transaction.litellm_config.find_unique(where={"param_name": param_name})
             stored: Final = None if row is None else row.param_value

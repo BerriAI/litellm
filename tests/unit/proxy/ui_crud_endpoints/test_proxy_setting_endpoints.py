@@ -3182,7 +3182,7 @@ class _StoredConfigRows:
         self.unreadable = unreadable
         self.litellm_config = self
 
-    def tx(self):
+    def tx(self, **_options: object):
         from contextlib import asynccontextmanager
 
         @asynccontextmanager

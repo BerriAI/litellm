@@ -458,7 +458,7 @@ def fake_prisma(
         litellm_organizationtable=FakeOrganizations(organizations, people),
         litellm_organizationmembership=FakeMemberships(people),
         litellm_config=config,
-        tx=lambda: config,
+        tx=lambda **_options: config,
     )
     transaction = partial(FakeTransaction, database, people)
     database._copy = transaction
