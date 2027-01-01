@@ -15,6 +15,7 @@ import re
 import time
 from collections.abc import Callable
 from dataclasses import dataclass
+from functools import partial
 from itertools import chain, product
 from typing import TYPE_CHECKING, Final, Literal
 
@@ -637,19 +638,32 @@ def _rebuild_leftovers(
     return tuple(index.name for index in invalid if _is_rebuild_leftover(index.name, name))
 
 
+def _drop_index_concurrently(connection: "psycopg.Connection[tuple[object, ...]]", schema: str, index: str) -> bool:
+    from psycopg import sql
+
+    connection.execute(sql.SQL("DROP INDEX CONCURRENTLY IF EXISTS {}").format(sql.Identifier(schema, index)))
+    return True
+
+
 def _drop_rebuild_leftovers(
     connection: "psycopg.Connection[tuple[object, ...]]", schema: str, table: str, name: str
 ) -> None:
     """Drop the invalid copies an interrupted REINDEX CONCURRENTLY of the index left on its
     table, named `<name>_ccnew` or `<name>_ccold` with the name cut to fit 63 bytes. Setup
-    drops them too, but a proxy started with --use_prisma_db_push never runs setup."""
+    drops them too, but a proxy started with --use_prisma_db_push never runs setup. Each drop
+    waits for open transactions only as long as `_with_bounded_lock` allows, so a long reader
+    never holds the migration lock and an operator's running REINDEX keeps its copy; a copy
+    left that way is dropped by a later index build."""
     import psycopg
-    from psycopg import sql
 
     for leftover in _rebuild_leftovers(connection, schema, table, name):
         logger.info("Dropping %s, left on %s by an interrupted rebuild of %s", leftover, table, name)
         try:
-            connection.execute(sql.SQL("DROP INDEX CONCURRENTLY IF EXISTS {}").format(sql.Identifier(schema, leftover)))
+            _with_bounded_lock(
+                connection,
+                partial(_drop_index_concurrently, connection, schema, leftover),
+                f"dropping {leftover} on {table}",
+            )
         except psycopg.Error as exc:
             logger.warning("Could not drop %s on %s, leaving it for the next index build: %s", leftover, table, exc)
 
@@ -708,18 +722,15 @@ def _build_leaf_index(
             )
             return False
         if existing is not None and existing.valid:
-            _drop_rebuild_leftovers(connection, schema, table, name)
             return True
         if existing is not None:
-            _drop_rebuild_leftovers(connection, schema, table, name)
-            rebuild: Final = _reindex_in_place(connection, schema, table, name)
-            _drop_rebuild_leftovers(connection, schema, table, name)
-            match rebuild:
+            match _reindex_in_place(connection, schema, table, name):
                 case "rebuilt":
                     return True
                 case "left_for_the_next_build":
                     return False
                 case "drop_and_rebuild":
+                    _drop_rebuild_leftovers(connection, schema, table, name)
                     logger.info("Dropping the invalid index %s left by an interrupted build on %s", name, table)
                     connection.execute(sql.SQL("DROP INDEX CONCURRENTLY {}").format(sql.Identifier(schema, name)))
         elif _adopt_equivalent_index(connection, schema, table, name, index):
@@ -740,10 +751,12 @@ def _build_leaf_index(
 
     current: Final = _index_state(connection, schema, name)
     needs_build: Final = current is None or not current.valid or current.table != table
-    if needs_build or _rebuild_leftovers(connection, schema, table, name):
-        if not _under_migration_lock(connection, build):
-            return False
+    built: Final = not needs_build or _under_migration_lock(connection, build)
+    if needs_build and built:
         time.sleep(_LOCK_HANDOVER_SECONDS)
+    _drop_rebuild_leftovers(connection, schema, table, name)
+    if not built:
+        return False
     _report_second_copies(connection, schema, table, name, index, concurrently=True)
     return True
 

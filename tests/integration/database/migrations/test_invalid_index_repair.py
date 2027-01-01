@@ -3,6 +3,7 @@ import threading
 import time
 import uuid
 from collections.abc import Iterator, Mapping
+from concurrent.futures import ThreadPoolExecutor, wait
 from dataclasses import replace
 from types import MappingProxyType
 from typing import ClassVar, Final
@@ -312,17 +313,93 @@ def test_the_background_build_drops_the_copy_a_killed_in_place_rebuild_left(
     assert _index_validity(scratch_schema) == {index.name: True}
 
 
+def _spend_logs_with_a_valid_call_id_index(schema: str) -> None:
+    with psycopg.connect(_base_url(), autocommit=True) as conn:
+        conn.execute(f'CREATE TABLE "{schema}"."LiteLLM_SpendLogs" ({SPEND_LOGS_COLUMNS})')
+        conn.execute(
+            f'CREATE INDEX "{CALL_ID_INDEX.name}" ON "{schema}"."LiteLLM_SpendLogs" {CALL_ID_INDEX.definition}'
+        )
+
+
 @requires_db
 def test_the_background_build_drops_a_rebuild_copy_left_beside_a_valid_index(scratch_schema: str) -> None:
-    with psycopg.connect(_base_url(), autocommit=True) as conn:
-        conn.execute(f'CREATE TABLE "{scratch_schema}"."LiteLLM_SpendLogs" ({SPEND_LOGS_COLUMNS})')
-        conn.execute(
-            f'CREATE INDEX "{CALL_ID_INDEX.name}" ON "{scratch_schema}"."LiteLLM_SpendLogs" {CALL_ID_INDEX.definition}'
-        )
+    _spend_logs_with_a_valid_call_id_index(scratch_schema)
     _leave_invalid_reindex_leftover(scratch_schema, "LiteLLM_SpendLogs", CALL_ID_INDEX.name)
     assert _index_validity(scratch_schema) == {CALL_ID_INDEX.name: True, f"{CALL_ID_INDEX.name}_ccnew": False}
 
     assert ensure_request_log_indexes(_base_url(), scratch_schema, indexes=(CALL_ID_INDEX,)) is True
+    assert _index_validity(scratch_schema) == {CALL_ID_INDEX.name: True}
+
+
+def _wait_until_a_leftover_drop_waits_for_a_lock(schema: str) -> None:
+    with psycopg.connect(_base_url(), autocommit=True) as conn:
+        for _ in range(400):
+            if conn.execute(
+                "SELECT 1 FROM pg_stat_activity WHERE query LIKE %s AND wait_event_type = 'Lock'",
+                (f'DROP INDEX CONCURRENTLY IF EXISTS "{schema}".%',),
+            ).fetchone():
+                return
+            time.sleep(0.025)
+    pytest.fail("no leftover drop waited for a lock")
+
+
+def _wait_until_the_index_exists(schema: str, index: str) -> None:
+    for _ in range(400):
+        if index in _index_validity(schema):
+            return
+        time.sleep(0.025)
+    pytest.fail(f"{index} never appeared")
+
+
+@requires_db
+def test_a_rebuild_copy_beside_a_valid_index_does_not_fail_a_second_build_while_a_reader_holds_the_table(
+    scratch_schema: str,
+) -> None:
+    _spend_logs_with_a_valid_call_id_index(scratch_schema)
+    _leave_invalid_reindex_leftover(scratch_schema, "LiteLLM_SpendLogs", CALL_ID_INDEX.name)
+
+    with ThreadPoolExecutor(max_workers=2) as pool, psycopg.connect(_base_url()) as reader:
+        reader.execute(f'SELECT count(*) FROM "{scratch_schema}"."LiteLLM_SpendLogs"')
+        first: Final = pool.submit(ensure_request_log_indexes, _base_url(), scratch_schema, (CALL_ID_INDEX,))
+        _wait_until_a_leftover_drop_waits_for_a_lock(scratch_schema)
+        second: Final = pool.submit(ensure_request_log_indexes, _base_url(), scratch_schema, (CALL_ID_INDEX,))
+        _ = wait((second,), timeout=2)
+        reader.rollback()
+        assert second.result(timeout=90) is True, "a second build must not fail while the first waits on a reader"
+        assert first.result(timeout=90) is True
+    assert _index_validity(scratch_schema)[CALL_ID_INDEX.name] is True
+
+
+def _let_the_deadlock_check_of_the_waiting_drop_pass() -> None:
+    with psycopg.connect(_base_url(), autocommit=True) as conn:
+        row: Final = conn.execute(
+            "SELECT extract(epoch FROM current_setting('deadlock_timeout')::interval)::float8"
+        ).fetchone()
+    assert row is not None
+    time.sleep(2 * float(row[0]))
+
+
+def _reindex_concurrently(schema: str, index: str) -> None:
+    with psycopg.connect(_base_url(), autocommit=True) as operator:
+        operator.execute(f'REINDEX INDEX CONCURRENTLY "{schema}"."{index}"')
+
+
+@requires_db
+def test_the_background_build_leaves_the_copy_of_an_operators_running_rebuild_alone(scratch_schema: str) -> None:
+    _spend_logs_with_a_valid_call_id_index(scratch_schema)
+
+    with ThreadPoolExecutor(max_workers=2) as pool, psycopg.connect(_base_url()) as writer:
+        writer.execute(
+            f'INSERT INTO "{scratch_schema}"."LiteLLM_SpendLogs" (litellm_call_id) VALUES (%s)', ("held-open",)
+        )
+        operator: Final = pool.submit(_reindex_concurrently, scratch_schema, CALL_ID_INDEX.name)
+        _wait_until_the_index_exists(scratch_schema, f"{CALL_ID_INDEX.name}_ccnew")
+        build: Final = pool.submit(ensure_request_log_indexes, _base_url(), scratch_schema, (CALL_ID_INDEX,))
+        _wait_until_a_leftover_drop_waits_for_a_lock(scratch_schema)
+        _let_the_deadlock_check_of_the_waiting_drop_pass()
+        writer.commit()
+        operator.result(timeout=60)
+        assert build.result(timeout=90) is True
     assert _index_validity(scratch_schema) == {CALL_ID_INDEX.name: True}
 
 
