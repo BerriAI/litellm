@@ -1368,11 +1368,6 @@
       "count": 3
     }
   },
-  "src/components/add_pass_through.tsx": {
-    "local/filename-pascal-case": {
-      "count": 1
-    }
-  },
   "src/components/agent_management/AgentSelector.tsx": {
     "prefer-const": {
       "count": 1
