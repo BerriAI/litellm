@@ -1,4 +1,5 @@
 import asyncio
+import threading
 from decimal import Decimal
 from typing import Final
 
@@ -129,5 +130,116 @@ async def test_async_call_with_a_none_force_timeout_uses_the_request_timeout() -
             decorated(model="test-model", force_timeout=None, request_timeout=SHORTEST_TIMEOUT_SECONDS),
             timeout=HANG_GUARD_SECONDS,
         )
+
+    assert f"longer than {SHORTEST_TIMEOUT_SECONDS} second(s)" in str(raised.value), str(raised.value)
+
+
+def test_sync_call_cleans_up_loop_thread_when_function_raises() -> None:
+    @timeout(timeout_duration=5.0)
+    def raises_value_error(**_kwargs: object) -> str:
+        raise ValueError("boom")
+
+    threads_before: Final = threading.active_count()
+    with pytest.raises(ValueError, match="boom"):
+        raises_value_error(model="test-model")
+
+    assert threading.active_count() == threads_before
+
+
+def test_sync_call_without_a_model_still_raises_timeout() -> None:
+    release: Final = threading.Event()
+
+    @timeout(timeout_duration=600.0)
+    def waits_for_release(**_kwargs: object) -> str:
+        release.wait(timeout=HANG_GUARD_SECONDS)
+        return "done"
+
+    try:
+        with pytest.raises(Timeout) as raised:
+            waits_for_release(request_timeout=SHORTEST_TIMEOUT_SECONDS)
+    finally:
+        release.set()
+
+    assert raised.value.model is None
+
+
+@pytest.mark.parametrize("timeout_kwarg", ["request_timeout", "force_timeout"])
+def test_sync_call_times_out_at_the_shorter_per_call_timeout(timeout_kwarg: str) -> None:
+    release: Final = threading.Event()
+
+    @timeout(timeout_duration=600.0)
+    def waits_for_release(**_kwargs: object) -> str:
+        release.wait(timeout=HANG_GUARD_SECONDS)
+        return "done"
+
+    try:
+        with pytest.raises(Timeout) as raised:
+            waits_for_release(model="test-model", **{timeout_kwarg: SHORTEST_TIMEOUT_SECONDS})
+    finally:
+        release.set()
+
+    assert f"longer than {SHORTEST_TIMEOUT_SECONDS} second(s)" in str(raised.value), str(raised.value)
+
+
+def test_sync_call_prefers_force_timeout_over_request_timeout() -> None:
+    release: Final = threading.Event()
+
+    @timeout(timeout_duration=600.0)
+    def waits_for_release(**_kwargs: object) -> str:
+        release.wait(timeout=HANG_GUARD_SECONDS)
+        return "done"
+
+    try:
+        with pytest.raises(Timeout) as raised:
+            waits_for_release(model="test-model", force_timeout=SHORTEST_TIMEOUT_SECONDS, request_timeout=600.0)
+    finally:
+        release.set()
+
+    assert f"longer than {SHORTEST_TIMEOUT_SECONDS} second(s)" in str(raised.value), str(raised.value)
+
+
+@pytest.mark.parametrize("timeout_kwarg", ["request_timeout", "force_timeout"])
+@pytest.mark.parametrize("not_a_duration", ["0", False, object(), 10**400, Decimal("sNaN"), 0, -1])
+def test_sync_call_ignores_a_per_call_timeout_that_is_not_a_duration(
+    timeout_kwarg: str, not_a_duration: object
+) -> None:
+    @timeout(timeout_duration=600.0)
+    def returns_immediately(**_kwargs: object) -> str:
+        return "completed"
+
+    result: Final = returns_immediately(model="test-model", **{timeout_kwarg: not_a_duration})
+
+    assert result == "completed"
+
+
+@pytest.mark.parametrize("timeout_kwarg", ["request_timeout", "force_timeout"])
+def test_sync_call_honors_a_per_call_timeout_that_converts_to_seconds(timeout_kwarg: str) -> None:
+    release: Final = threading.Event()
+
+    @timeout(timeout_duration=600.0)
+    def waits_for_release(**_kwargs: object) -> str:
+        release.wait(timeout=HANG_GUARD_SECONDS)
+        return "done"
+
+    try:
+        with pytest.raises(Timeout):
+            waits_for_release(model="test-model", **{timeout_kwarg: Decimal(str(SHORTEST_TIMEOUT_SECONDS))})
+    finally:
+        release.set()
+
+
+def test_sync_call_with_a_none_force_timeout_uses_the_request_timeout() -> None:
+    release: Final = threading.Event()
+
+    @timeout(timeout_duration=600.0)
+    def waits_for_release(**_kwargs: object) -> str:
+        release.wait(timeout=HANG_GUARD_SECONDS)
+        return "done"
+
+    try:
+        with pytest.raises(Timeout) as raised:
+            waits_for_release(model="test-model", force_timeout=None, request_timeout=SHORTEST_TIMEOUT_SECONDS)
+    finally:
+        release.set()
 
     assert f"longer than {SHORTEST_TIMEOUT_SECONDS} second(s)" in str(raised.value), str(raised.value)
