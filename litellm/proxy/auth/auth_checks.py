@@ -9368,20 +9368,51 @@ async def vector_store_access_check(
     that does not grant a requested store, and ProxyException (400, `invalid_request_error`) on a
     malformed `vector_store_ids` the request does not drop and, in legacy mode, an allowlist applies to.
     """
-    from litellm.proxy.proxy_server import prisma_client, user_api_key_cache
-
-    #########################################################
-    # Get the vector store the user is trying to access
-    #########################################################
     typed_request_body: Final = _typed_request_body(request_body)
+    return await _check_vector_store_ids_to_run(
+        requested_vector_store_ids(
+            typed_request_body,
+            deny_by_default,
+            lambda: _request_drop_policies(typed_request_body, llm_router, valid_token),
+        ),
+        team_object,
+        valid_token,
+        user_object=user_object,
+        project_object=project_object,
+        deny_by_default=deny_by_default,
+    )
+
+
+RequestedVectorStoreIds: TypeAlias = tuple[str, ...] | _UnreadableVectorStoreIds
+
+
+def requested_vector_store_ids(
+    request_body: Mapping[str, object], deny_by_default: bool, drop_policies: Callable[[], tuple[DropPolicy, ...]]
+) -> RequestedVectorStoreIds:
     requested_ids: Final = (
-        _strict_requested_vector_store_ids(typed_request_body)
+        _strict_requested_vector_store_ids(request_body)
         if deny_by_default
-        else _legacy_requested_vector_store_ids(
-            typed_request_body, lambda: _request_drop_policies(typed_request_body, llm_router, valid_token)
-        )
+        else _legacy_requested_vector_store_ids(request_body, drop_policies)
     )
     if isinstance(requested_ids, _UnreadableVectorStoreIds):
+        return requested_ids
+    rag_vector_store_id: Final = _get_rag_query_vector_store_id(request_body)
+    rag_ids: Final = (rag_vector_store_id,) if rag_vector_store_id is not None else ()
+    return tuple(dict.fromkeys((*requested_ids, *rag_ids)))
+
+
+async def _check_vector_store_ids_to_run(
+    vector_store_ids_to_run: RequestedVectorStoreIds,
+    team_object: LiteLLM_TeamTable | None,
+    valid_token: UserAPIKeyAuth | None,
+    *,
+    user_object: LiteLLM_UserTable | None,
+    project_object: LiteLLM_ProjectTableCachedObj | None,
+    deny_by_default: bool,
+) -> bool:
+    from litellm.proxy.proxy_server import prisma_client, user_api_key_cache
+
+    if isinstance(vector_store_ids_to_run, _UnreadableVectorStoreIds):
         project_grant_on_unreadable: Final = (
             await _cached_object_permission(
                 project_object.object_permission_id,
@@ -9409,9 +9440,6 @@ async def vector_store_access_check(
         ):
             raise _malformed_vector_store_ids()
         return True
-    rag_vector_store_id: Final = _get_rag_query_vector_store_id(typed_request_body)
-    rag_ids: Final = (rag_vector_store_id,) if rag_vector_store_id is not None else ()
-    vector_store_ids_to_run: Final = tuple(dict.fromkeys((*requested_ids, *rag_ids)))
     if not vector_store_ids_to_run:
         return True
 
@@ -9488,12 +9516,17 @@ async def vector_store_access_check_for_caller(store_ids: tuple[str, ...], calle
     await vector_store_access_check_for_request({"vector_store_ids": list(store_ids)}, caller)
 
 
-async def vector_store_access_check_for_request(request_body: Mapping[str, object], caller: UserAPIKeyAuth) -> None:
-    from litellm.proxy import proxy_server
+@dataclass(frozen=True, slots=True)
+class _CallerVectorStoreScope:
+    team: LiteLLM_TeamTable | None
+    user: LiteLLM_UserTable | None
+    project: LiteLLM_ProjectTableCachedObj | None
+
+
+async def _caller_vector_store_scope(caller: UserAPIKeyAuth, deny_by_default: bool) -> _CallerVectorStoreScope:
     from litellm.proxy._types import UI_TEAM_ID
     from litellm.proxy.auth.user_api_key_auth import team_object_from_token
     from litellm.proxy.proxy_server import (
-        llm_router,
         prisma_client,
         proxy_logging_obj,
         user_api_key_cache,
@@ -9512,7 +9545,6 @@ async def vector_store_access_check_for_request(request_body: Mapping[str, objec
             parent_otel_span=caller.parent_otel_span,
         )
     )
-    deny_by_default: Final = _vector_store_deny_by_default(_proxy_auth_settings(proxy_server))
     user: Final = (
         await get_user_object(
             user_id=caller.user_id,
@@ -9535,14 +9567,71 @@ async def vector_store_access_check_for_request(request_body: Mapping[str, objec
         if prisma_client is not None and caller.project_id is not None
         else None
     )
+    return _CallerVectorStoreScope(team=team, user=user, project=project)
+
+
+async def vector_store_access_check_for_request(request_body: Mapping[str, object], caller: UserAPIKeyAuth) -> None:
+    access: Final = caller_vector_store_access(caller)
+    scope: Final = await _caller_vector_store_scope(caller, access.deny_by_default)
     await vector_store_access_check(
         request_body=request_body,
-        team_object=team,
+        team_object=scope.team,
         valid_token=caller,
-        user_object=user,
-        project_object=project,
-        deny_by_default=deny_by_default,
-        llm_router=llm_router,
+        user_object=scope.user,
+        project_object=scope.project,
+        deny_by_default=access.deny_by_default,
+        llm_router=access.llm_router,
+    )
+
+
+@dataclass(frozen=True, slots=True)
+class CallerVectorStoreAccess:
+    """
+    One caller's vector store access, read once for many requests. `requested_ids` touches no I/O, so it can run
+    off the event loop. `check` passes only when every store the requests name is granted, which is when each
+    request alone would pass, so it looks the caller up once for all of them.
+    """
+
+    caller: UserAPIKeyAuth
+    deny_by_default: bool
+    llm_router: Router | None
+
+    def requested_ids(self, request_body: Mapping[str, object]) -> RequestedVectorStoreIds:
+        typed_request_body: Final = _typed_request_body(request_body)
+        return requested_vector_store_ids(
+            typed_request_body,
+            self.deny_by_default,
+            lambda: _request_drop_policies(typed_request_body, self.llm_router, self.caller),
+        )
+
+    async def check(self, requested: Iterable[RequestedVectorStoreIds]) -> None:
+        distinct: Final = tuple(dict.fromkeys(requested))
+        named: Final = tuple(dict.fromkeys(chain.from_iterable(ids for ids in distinct if isinstance(ids, tuple))))
+        to_check: Final = (
+            *(ids for ids in distinct if isinstance(ids, _UnreadableVectorStoreIds)),
+            *((named,) if named else ()),
+        )
+        if not to_check:
+            return
+        scope: Final = await _caller_vector_store_scope(self.caller, self.deny_by_default)
+        for vector_store_ids_to_run in to_check:
+            await _check_vector_store_ids_to_run(
+                vector_store_ids_to_run,
+                scope.team,
+                self.caller,
+                user_object=scope.user,
+                project_object=scope.project,
+                deny_by_default=self.deny_by_default,
+            )
+
+
+def caller_vector_store_access(caller: UserAPIKeyAuth) -> CallerVectorStoreAccess:
+    from litellm.proxy import proxy_server
+
+    return CallerVectorStoreAccess(
+        caller=caller,
+        deny_by_default=_vector_store_deny_by_default(_proxy_auth_settings(proxy_server)),
+        llm_router=proxy_server.llm_router,
     )
 
 

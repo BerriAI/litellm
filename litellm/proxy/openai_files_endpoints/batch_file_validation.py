@@ -89,7 +89,7 @@ def _file_size_bytes(file_source: bytes | BinaryIO) -> int:
     return size
 
 
-def _iter_lines(file_source: bytes | BinaryIO) -> Iterator[bytes]:
+def iter_lines(file_source: bytes | BinaryIO) -> Iterator[bytes]:
     if isinstance(file_source, bytes):
         return iter(file_source.splitlines())
     file_source.seek(0)
@@ -128,7 +128,7 @@ def _scan_lines(
 ) -> BatchFileValidationFailure | None:
     content_lines: Final = (
         (line_number, raw_line)
-        for line_number, raw_line in enumerate(_iter_lines(file_source), start=1)
+        for line_number, raw_line in enumerate(iter_lines(file_source), start=1)
         if raw_line.strip()
     )
     first_line: Final = next(content_lines, None)

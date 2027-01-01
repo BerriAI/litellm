@@ -33,7 +33,12 @@ from litellm.litellm_core_utils.batch_utils import rewrite_rows_naming_model
 from litellm.litellm_core_utils.prompt_templates.file_id_utils import extract_file_data
 from litellm.llms.openai.common_utils import CreatedOnSomeDeployments
 from litellm.models.managed_files import LiteLLM_ManagedFileTable
-from litellm.proxy._types import LiteLLM_UserTableFiltered, LitellmUserRoles, UserAPIKeyAuth
+from litellm.proxy._types import (
+    LiteLLM_ObjectPermissionTable,
+    LiteLLM_UserTableFiltered,
+    LitellmUserRoles,
+    UserAPIKeyAuth,
+)
 from litellm.proxy.hooks import get_proxy_hook
 from litellm.proxy.management_endpoints.internal_user_endpoints import ui_view_users
 from litellm.proxy.openai_files_endpoints.file_content_streaming_handler import (
@@ -1380,6 +1385,118 @@ def test_batch_upload_rejects_a_bucket_off_the_team_allowlist_before_the_provide
 
     assert response.status_code == 401, response.text
     assert "s3_bucket_name is not allowed in request body" in response.text
+    provider_upload.assert_not_awaited()
+
+
+def _row_naming_store(url: str, store: str) -> dict[str, object]:
+    if url == "/v1/responses":
+        body = {"model": "gpt-6.3-astra", "input": "hi", "tools": [{"type": "file_search", "vector_store_ids": [store]}]}
+    else:
+        body = {"model": "gpt-6.3-astra", "messages": [{"role": "user", "content": "hi"}], "vector_store_ids": [store]}
+    return {"custom_id": "row-store", "method": "POST", "url": url, "body": body}
+
+
+def _rows(*rows: dict[str, object]) -> bytes:
+    return b"".join(json.dumps(row).encode() + b"\n" for row in rows)
+
+
+_ROW_WITHOUT_A_STORE: Final = {
+    "custom_id": "row-plain",
+    "method": "POST",
+    "url": "/v1/chat/completions",
+    "body": {"model": "gpt-6.3-astra", "messages": [{"role": "user", "content": "hi"}]},
+}
+
+
+def _upload_rows_as(caller: UserAPIKeyAuth, content: bytes):
+    import litellm.proxy.proxy_server as ps
+
+    app.dependency_overrides[ps.user_api_key_auth] = lambda: caller
+    return _upload_batch_file({"x-litellm-model": "gemini-2.0-flash"}, {}, content)
+
+
+_KEY_ALLOWING_ONE_STORE: Final = UserAPIKeyAuth(
+    api_key="sk-key-a",
+    object_permission_id="key-a-permission",
+    object_permission=LiteLLM_ObjectPermissionTable(object_permission_id="key-a-permission", vector_stores=["vs_allowed"]),
+)
+_TEAM_ALLOWING_ONE_STORE: Final = UserAPIKeyAuth(
+    api_key="sk-team-a",
+    team_id="team-a",
+    team_object_permission=LiteLLM_ObjectPermissionTable(
+        object_permission_id="team-a-permission", vector_stores=["vs_allowed"]
+    ),
+)
+
+
+@pytest.mark.parametrize("url", ["/v1/responses", "/v1/chat/completions"])
+@pytest.mark.parametrize(
+    "caller, denied_type",
+    [(_KEY_ALLOWING_ONE_STORE, "key_vector_store_access_denied"), (_TEAM_ALLOWING_ONE_STORE, "team_vector_store_access_denied")],
+    ids=["key allowlist", "team allowlist"],
+)
+def test_batch_upload_refuses_a_row_naming_a_store_off_the_allowlist_like_a_direct_call(
+    batch_upload_seams, url: str, caller: UserAPIKeyAuth, denied_type: str
+):
+    _, provider_upload, _ = batch_upload_seams
+
+    response = _upload_rows_as(caller, _rows(_ROW_WITHOUT_A_STORE, _row_naming_store(url, "vs_blocked")))
+
+    assert response.status_code == 401, response.text
+    assert response.json()["error"]["type"] == denied_type
+    assert "vs_blocked" in response.json()["error"]["message"]
+    provider_upload.assert_not_awaited()
+
+
+@pytest.mark.parametrize("url", ["/v1/responses", "/v1/chat/completions"])
+@pytest.mark.parametrize("caller", [_KEY_ALLOWING_ONE_STORE, _TEAM_ALLOWING_ONE_STORE], ids=["key allowlist", "team allowlist"])
+def test_batch_upload_sends_rows_naming_only_allowed_stores_to_the_provider(
+    batch_upload_seams, url: str, caller: UserAPIKeyAuth
+):
+    _, provider_upload, _ = batch_upload_seams
+
+    response = _upload_rows_as(caller, _rows(_ROW_WITHOUT_A_STORE, _row_naming_store(url, "vs_allowed")))
+
+    assert response.status_code == 200, response.text
+    provider_upload.assert_awaited_once()
+
+
+@pytest.mark.parametrize(
+    "general_settings, caller, store_field, expected_status, expected_type",
+    [
+        (
+            {"vector_store_deny_by_default": True},
+            UserAPIKeyAuth(api_key="sk-no-grants").model_copy(update={"via_virtual_key": True}),
+            ["vs_any"],
+            401,
+            "key_vector_store_access_denied",
+        ),
+        ({}, _KEY_ALLOWING_ONE_STORE, 123, 400, "invalid_request_error"),
+    ],
+    ids=["deny by default, key without grants", "allowlist, malformed vector_store_ids"],
+)
+def test_batch_upload_answers_a_row_like_the_direct_call_under_each_vector_store_policy(
+    batch_upload_seams,
+    monkeypatch: pytest.MonkeyPatch,
+    general_settings: dict[str, object],
+    caller: UserAPIKeyAuth,
+    store_field: object,
+    expected_status: int,
+    expected_type: str,
+):
+    _, provider_upload, _ = batch_upload_seams
+    monkeypatch.setattr("litellm.proxy.proxy_server.general_settings", general_settings)
+    row: Final = {
+        "custom_id": "row-store",
+        "method": "POST",
+        "url": "/v1/chat/completions",
+        "body": {"model": "gemini-2.0-flash", "messages": [{"role": "user", "content": "hi"}], "vector_store_ids": store_field},
+    }
+
+    response = _upload_rows_as(caller, _rows(_ROW_WITHOUT_A_STORE, row))
+
+    assert response.status_code == expected_status, response.text
+    assert response.json()["error"]["type"] == expected_type
     provider_upload.assert_not_awaited()
 
 

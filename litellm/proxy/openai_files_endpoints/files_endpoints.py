@@ -97,6 +97,9 @@ from litellm.proxy.openai_files_endpoints.batch_guardrails import (
     rewrite_batch_input_file,
     scan_batch_input_file,
 )
+from litellm.proxy.openai_files_endpoints.batch_vector_store_access import (
+    refuse_batch_rows_naming_vector_stores_the_key_may_not_use,
+)
 from litellm.proxy.openai_files_endpoints.common_utils import (  # noqa: F401  # legacy module exports
     _is_base64_encoded_unified_file_id,  # pyright: ignore[reportPrivateUsage,reportUnusedImport]  # backwards-compatible package export
     apply_team_provider_credentials,
@@ -824,6 +827,8 @@ async def create_file(
             )
             if batch_file_failure is not None:
                 raise_batch_file_validation_failure(batch_file_failure)
+            if not passthrough:
+                await refuse_batch_rows_naming_vector_stores_the_key_may_not_use(file_source, user_api_key_dict)
 
         data = {"passthrough": True} if passthrough else {}
 
