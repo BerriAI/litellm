@@ -13966,7 +13966,7 @@ class TestStreamingClientDisconnectBilling:
         yield StreamAttempt(
             core=core,
             op="acompletion",
-            request=MappingProxyType({}),
+            request=MappingProxyType({"model": "gpt-4o"}),
             kwargs=MappingProxyType({}),
             group="gpt-4o",
             order=None,
