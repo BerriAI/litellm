@@ -102,6 +102,90 @@ async def test_prompt_check_scans_a_replayed_turn_that_only_has_server_tool_call
     }
 
 
+@pytest.mark.asyncio
+async def test_prompt_check_scans_text_of_responses_input_items(
+    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    route: Final = respx_mock.post("https://api.lakera.ai/v1/prompt_injection").mock(
+        return_value=httpx.Response(200, json={"results": [{"flagged": False}]})
+    )
+    moderation: Final = lakeraAI_Moderation(api_key="test-key", moderation_check="pre_call")
+
+    await moderation._check(
+        data={
+            "input": [
+                {"role": "user", "content": [{"type": "input_text", "text": "first part"}]},
+                {"role": "user", "content": "second part"},
+                "third part",
+                {"role": "user", "text": "item text", "content": "item content"},
+                {"role": "assistant", "content": [{"type": "refusal", "refusal": "refusal text"}]},
+                {"type": "reasoning", "summary": [{"type": "summary_text", "text": "reasoning summary"}]},
+                {"type": "function_call", "call_id": "call_1", "name": "lookup", "arguments": '{"q": "call arguments"}'},
+                {"type": "custom_tool_call", "call_id": "call_2", "name": "shell", "input": "custom tool input"},
+                {"type": "function_call_output", "call_id": "call_1", "output": "function output"},
+                {
+                    "type": "computer_call_output",
+                    "call_id": "call_3",
+                    "output": [{"type": "input_text", "text": "computer output"}],
+                },
+                {"type": "tool_result", "tool_use_id": "call_4", "content": "tool result"},
+                {"role": "user", "content": [{"type": "input_image", "image_url": "https://example.com/cat.png"}]},
+                {"role": "user", "content": [{"type": "input_image", "url": "https://example.com/dog.png"}]},
+                {"role": "user", "content": [{"type": "input_file", "filename": "notes.txt", "file_data": "file text"}]},
+                {"type": "image_generation_call", "id": "ig_1", "result": "aW1hZ2U="},
+                {"role": "user", "content": [{"type": "input_json", "data": {"note": "json note"}}]},
+                {"type": "shell_call", "call_id": "call_5", "action": {"commands": ["shell command"]}},
+            ]
+        },
+        user_api_key_dict=UserAPIKeyAuth(),
+        call_type="responses",
+    )
+
+    assert json.loads(route.calls.last.request.content)["input"].split("\n") == [
+        "first part",
+        "second part",
+        "third part",
+        "item text",
+        "item content",
+        "refusal text",
+        "reasoning summary",
+        "lookup",
+        '{"q": "call arguments"}',
+        "shell",
+        "custom tool input",
+        "function output",
+        "computer output",
+        "tool result",
+        "https://example.com/cat.png",
+        "https://example.com/dog.png",
+        "notes.txt",
+        "file text",
+        "aW1hZ2U=",
+        '{"note": "json note"}',
+        "shell command",
+    ]
+
+
+@pytest.mark.asyncio
+async def test_prompt_check_skips_embedding_token_arrays(
+    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    route: Final = respx_mock.post("https://api.lakera.ai/v1/prompt_injection").mock(
+        return_value=httpx.Response(200, json={"results": [{"flagged": False}]})
+    )
+    moderation: Final = lakeraAI_Moderation(api_key="test-key", moderation_check="pre_call")
+
+    await moderation._check(
+        data={"input": [[15339, 1917], [2028]]},
+        user_api_key_dict=UserAPIKeyAuth(),
+        call_type="embeddings",
+    )
+
+    assert not route.called
+
+
 class _ThresholdsWithExtraCategory(LakeraCategoryThresholds, total=False):
     moderated_content: ReadOnly[float]
 
