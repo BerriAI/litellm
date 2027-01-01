@@ -1141,6 +1141,48 @@ class AnthropicCacheControlHook(CustomPromptManagement):
         return tuple(point for point in remaining_points if point.get("location") != "tool_config")
 
     @staticmethod
+    def _cache_control_ttl_rank(control: object) -> int:
+        """Rank a cache_control value: 1 for the default / 5m TTL, 2 for 1h, 0 if absent."""
+        if control is None:
+            return 0
+        ttl: Final = _attribute_or_key(control, "ttl")
+        return 2 if ttl == "1h" else 1
+
+    @staticmethod
+    def _max_ttl_rank_in(value: object) -> int:
+        """Highest TTL rank of any cache_control mark on a message, block, or sequence."""
+        if value is None or isinstance(value, str):
+            return 0
+        items: Final = _as_object_list(value)
+        if items is not None:
+            return max((AnthropicCacheControlHook._max_ttl_rank_in(item) for item in items), default=0)
+        direct: Final = AnthropicCacheControlHook._cache_control_ttl_rank(_attribute_or_key(value, "cache_control"))
+        content_items: Final = _as_object_list(_attribute_or_key(value, "content")) or ()
+        tool_call_items: Final = _as_object_list(_attribute_or_key(value, "tool_calls")) or ()
+        nested: Final = max(
+            (
+                AnthropicCacheControlHook._max_ttl_rank_in(item)
+                for item in itertools.chain(content_items, tool_call_items)
+            ),
+            default=0,
+        )
+        return max(direct, nested)
+
+    @staticmethod
+    def _control_respecting_later_ttls(
+        control: ChatCompletionCachedContent, later_rank: int
+    ) -> ChatCompletionCachedContent:
+        """Raise an injected mark to 1h when a later mark uses 1h.
+
+        Anthropic rejects a request when a ``ttl='1h'`` breakpoint comes after a
+        default or ``5m`` breakpoint. An injected mark placed before a later 1h
+        mark therefore has to use 1h as well.
+        """
+        if later_rank >= 2 and AnthropicCacheControlHook._cache_control_ttl_rank(control) < 2:
+            return {**control, "type": "ephemeral", "ttl": "1h"}
+        return control
+
+    @staticmethod
     def _apply_message_injections(
         points: Sequence[CacheControlMessageInjectionPoint],
         messages: list[AllMessageValues],
@@ -1185,8 +1227,16 @@ class AnthropicCacheControlHook(CustomPromptManagement):
                     # Client already marked this message; don't overwrite it.
                     continue
 
+                target_control = (
+                    control
+                    if openai_dialect
+                    else AnthropicCacheControlHook._control_respecting_later_ttls(
+                        control,
+                        AnthropicCacheControlHook._max_ttl_rank_in(messages[target_index + 1 :]),
+                    )
+                )
                 messages[target_index] = AnthropicCacheControlHook._safe_insert_cache_control_in_message(
-                    messages[target_index], control, openai_dialect
+                    messages[target_index], target_control, openai_dialect
                 )
                 if AnthropicCacheControlHook._message_has_cache_control(messages[target_index], client_answers):
                     used_blocks += 1
@@ -1491,7 +1541,16 @@ class AnthropicCacheControlHook(CustomPromptManagement):
                 _carries_cache_breakpoint(b) for b in processed_system
             )
             if not system_already_has_cc:
-                control: Final = system_points[0].get("control") or ChatCompletionCachedContent(type="ephemeral")
+                configured_control: Final = system_points[0].get("control") or ChatCompletionCachedContent(
+                    type="ephemeral"
+                )
+                control: Final = (
+                    configured_control
+                    if openai_dialect
+                    else AnthropicCacheControlHook._control_respecting_later_ttls(
+                        configured_control, AnthropicCacheControlHook._max_ttl_rank_in(messages)
+                    )
+                )
                 if isinstance(processed_system, str):
                     processed_system = [
                         AnthropicCacheControlHook._system_block_with_breakpoint(
