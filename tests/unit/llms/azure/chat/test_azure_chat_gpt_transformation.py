@@ -1245,3 +1245,31 @@ def test_azure_moves_a_strict_described_ref_under_any_of(config: AzureOpenAIConf
     )
 
     assert _sent_address_schema(request) == {"anyOf": [{"$ref": "#/$defs/Address"}], "description": "Head office"}
+
+
+@pytest.mark.parametrize(
+    "model, litellm_params, expected",
+    [
+        (
+            "my-deployment",
+            {"base_model": "azure/gpt-4o"},
+            {"anyOf": [{"$ref": "#/$defs/Address"}], "description": "Head office"},
+        ),
+        ("DeepSeek-V3.2", {}, {"$ref": "#/$defs/Address", "description": "Head office"}),
+        ("my-deployment", {}, {"$ref": "#/$defs/Address", "description": "Head office"}),
+        ("gpt-4o", {"base_model": "DeepSeek-V3.2"}, {"$ref": "#/$defs/Address", "description": "Head office"}),
+    ],
+    ids=("base-model-names-openai", "other-model", "unknown-deployment", "base-model-names-other-model"),
+)
+def test_azure_moves_a_strict_described_ref_only_for_a_deployment_known_to_serve_an_openai_model(
+    model: str, litellm_params: dict[str, object], expected: dict[str, object]
+) -> None:
+    request: Final = AzureOpenAIConfig().transform_request(
+        model=model,
+        messages=[{"role": "user", "content": "hi"}],
+        optional_params=_strict_described_ref_params(),
+        litellm_params=litellm_params,
+        headers={},
+    )
+
+    assert _sent_address_schema(request) == expected

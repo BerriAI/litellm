@@ -42,6 +42,7 @@ from litellm.litellm_core_utils.reasoning_effort_utils import (
     warn_dropped_reasoning,
     warn_dropped_reasoning_params,
 )
+from litellm.llms.azure.chat.gpt_transformation import azure_strict_response_format_update
 from litellm.llms.azure.common_utils import BaseAzureLLM
 from litellm.llms.azure_ai.common_utils import (
     CHAT_COMPLETIONS_PATH,
@@ -828,6 +829,7 @@ class AzureAIStudioConfig(OpenAIConfig):
                 base_model if isinstance(base_model, str) else None,
             ),
             **_without_tool_choice_when_no_tools(optional_params),
+            **azure_strict_response_format_update(model, optional_params, litellm_params),
         }
 
     def transform_response(
