@@ -8,6 +8,7 @@ from collections.abc import AsyncGenerator, Awaitable, Callable, Iterator, Mappi
 from contextlib import asynccontextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass, replace
+from functools import partial
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Final
 from urllib.parse import quote, unquote, urlsplit
@@ -515,7 +516,8 @@ def _create_http_app(
             if result.structured_content is not None
             else [block.model_dump(mode="json") for block in result.content]
         )
-        output: Final = json.dumps(_redacted(value, mcp=operations[name].path.startswith("/v1/mcp/"))).replace(
+        redact: Final = partial(_redacted, mcp=operations[name].path.startswith("/v1/mcp/"))
+        output: Final = json.dumps(json.loads(json.dumps(value), object_hook=redact), default=_unheld).replace(
             caller.get().headers["authorization"].partition(" ")[2], "[redacted]"
         )
         view: Final = _SETTINGS.validate_python(args.get("response", {})).get(
@@ -559,47 +561,48 @@ def _arguments(args: Mapping[str, JsonValue]) -> Mapping[str, JsonValue]:
     )
 
 
-def _has_embedded_secret(name: str, item: JsonValue) -> bool:
+def _has_embedded_secret(name: str, item: object) -> bool:
     return isinstance(item, str) and name.endswith(_MCP_LOCATION) and any(mark in item for mark in "@?#")
 
 
-def _is_number(item: JsonValue) -> bool:
+def _is_number(item: object) -> bool:
     return isinstance(item, (int, float)) and not isinstance(item, bool)
 
 
-def _has_value(item: JsonValue) -> bool:
-    return item is not None and not _is_number(item)
+@dataclass(frozen=True, slots=True)
+class _Held:
+    definition: JsonValue
 
 
-def _is_key_id(name: str, item: JsonValue) -> bool:
-    return name in {"api_key", "token"} and isinstance(item, str) and _KEY_ID.fullmatch(item) is not None
+def _unheld(_: object) -> str:
+    return "[redacted]"
 
 
-def _redacted(value: JsonValue, mcp: bool = False, parameters: bool = False) -> JsonValue:
-    if isinstance(value, list):
-        return [_redacted(item, mcp) for item in value]
-    if not isinstance(value, dict):
-        return value
-
-    def safe(key: str, item: JsonValue) -> JsonValue:
+def _redacted(fields: Mapping[str, "JsonValue | _Held"], mcp: bool = False) -> Mapping[str, "JsonValue | _Held"]:
+    def safe(key: str, item: "JsonValue | _Held") -> "JsonValue | _Held":
         name: Final = key.lower()
         if name == "litellm_params":
             try:
-                params: Final = _redacted(json.loads(item) if isinstance(item, str) else item)
+                params: Final = json.loads(item, object_hook=_redacted) if isinstance(item, str) else item
             except ValueError:
                 return "[redacted]"
             if not isinstance(params, dict):
                 return "[redacted]"
             return {field: params[field] for field in ("model", "litellm_credential_name") if field in params}
-        definition: Final = parameters and isinstance(item, dict)
-        stored: Final = name in _MCP_SECRET or _has_embedded_secret(name, item)
-        if mcp and stored and not definition:
-            return "[redacted]"
-        if _SECRET.search(key) and _has_value(item) and not _is_key_id(name, item):
-            return "[redacted]"
-        return _redacted(item, mcp, key == "properties" and value.get("type") == "object")
+        if mcp and (name in _MCP_SECRET or _has_embedded_secret(name, item)):
+            return _Held(item) if isinstance(item, dict) else "[redacted]"
+        if not _SECRET.search(key) or item is None or _is_number(item):
+            return item
+        if name in {"api_key", "token"} and isinstance(item, str) and _KEY_ID.fullmatch(item):
+            return item
+        return "[redacted]"
 
-    return {key: safe(key, item) for key, item in value.items()}
+    safe_fields: Final = {key: safe(key, item) for key, item in fields.items()}
+    properties: Final = safe_fields.get("properties")
+    if fields.get("type") != "object" or not isinstance(properties, dict):
+        return safe_fields
+    shown: Final = {key: item.definition if isinstance(item, _Held) else item for key, item in properties.items()}
+    return {**safe_fields, "properties": shown}
 
 
 def _profile(response: "httpx2.Response", tool: str | None) -> Authorization:
