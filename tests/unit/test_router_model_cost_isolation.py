@@ -1994,6 +1994,7 @@ def test_token_count_settings_stay_on_the_deployment_that_set_them() -> None:
         "token_count_responses_tool_framing": 2,
         "token_count_user_turn_framing": 4,
         "token_count_tool_call_framing": 6,
+        "token_count_host_rendered_tool_framing": 4,
         "token_count_thinking_framing": 4,
         "token_count_non_thinking_framing": 6,
         "token_count_thinking_on_by_default": True,

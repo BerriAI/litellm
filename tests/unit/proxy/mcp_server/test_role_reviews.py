@@ -105,6 +105,22 @@ async def test_nobody_decides_what_could_be_their_own(submitted_by: str | None, 
     assert refused == (403, "Only a proxy admin can do this. No role includes it.")
 
 
+@pytest.mark.parametrize("approving", [True, False])
+async def test_a_role_holder_without_a_user_decides_no_submission(approving: bool) -> None:
+    key: Final = UserAPIKeyAuth(team_id="t", user_role=LitellmUserRoles.INTERNAL_USER).with_role_permissions(
+        frozenset({READ, APPROVE})
+    )
+
+    assert await _refusal(_submitted(), key, approving=approving) == ADMIN_ONLY
+
+
+@pytest.mark.parametrize("approving", [True, False])
+async def test_a_proxy_admin_without_a_user_still_decides(approving: bool) -> None:
+    admin: Final = UserAPIKeyAuth(user_role=LitellmUserRoles.PROXY_ADMIN)
+
+    assert await _refusal(_submitted(), admin, approving=approving) is None
+
+
 @pytest.mark.parametrize(
     "fields, seen",
     [

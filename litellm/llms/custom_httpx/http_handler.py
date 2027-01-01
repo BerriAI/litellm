@@ -31,7 +31,7 @@ from httpx._utils import get_environment_proxies
 from pydantic import TypeAdapter
 
 import litellm
-from litellm._logging import verbose_logger
+from litellm._logging import redact_aws_sigv4_echoes, redact_aws_sigv4_echoes_in_body, verbose_logger
 from litellm.constants import (
     _DEFAULT_TTL_FOR_HTTPX_CLIENTS,
     AIOHTTP_CONNECTOR_LIMIT,
@@ -820,10 +820,12 @@ def _raise_masked_sync_error(e: httpx.HTTPStatusError, stream: bool) -> NoReturn
     """Raise a MaskedHTTPStatusError for sync HTTP handlers."""
     if stream:
         try:
-            _body: Final = mask_sensitive_info(
-                decode_error_body(
-                    _safe_read_response(e.response, timeout=_STREAMING_ERROR_BODY_READ_TIMEOUT_SECONDS),
-                    e.response,
+            _body: Final = redact_aws_sigv4_echoes(
+                mask_sensitive_info(
+                    decode_error_body(
+                        _safe_read_response(e.response, timeout=_STREAMING_ERROR_BODY_READ_TIMEOUT_SECONDS),
+                        e.response,
+                    )
                 )
             )
             raise MaskedHTTPStatusError(e, message=_body, text=_body) from None
@@ -832,7 +834,7 @@ def _raise_masked_sync_error(e: httpx.HTTPStatusError, stream: bool) -> NoReturn
                 e.response.close()
             except Exception:
                 pass
-    _text: Final = mask_sensitive_info(_safe_get_response_text(e.response))
+    _text: Final = redact_aws_sigv4_echoes(mask_sensitive_info(_safe_get_response_text(e.response)))
     raise MaskedHTTPStatusError(e, message=_text, text=_text) from None
 
 
@@ -872,10 +874,12 @@ async def _raise_masked_async_error(e: httpx.HTTPStatusError, stream: bool) -> N
     """Raise a MaskedHTTPStatusError for async HTTP handlers."""
     if stream:
         try:
-            _body: Final = mask_sensitive_info(
-                decode_error_body(
-                    await _safe_aread_response(e.response, timeout=_STREAMING_ERROR_BODY_READ_TIMEOUT_SECONDS),
-                    e.response,
+            _body: Final = redact_aws_sigv4_echoes(
+                mask_sensitive_info(
+                    decode_error_body(
+                        await _safe_aread_response(e.response, timeout=_STREAMING_ERROR_BODY_READ_TIMEOUT_SECONDS),
+                        e.response,
+                    )
                 )
             )
             raise MaskedHTTPStatusError(e, message=_body, text=_body) from None
@@ -884,7 +888,7 @@ async def _raise_masked_async_error(e: httpx.HTTPStatusError, stream: bool) -> N
                 await e.response.aclose()
             except Exception:
                 pass
-    _text: Final = mask_sensitive_info(_safe_get_response_text(e.response))
+    _text: Final = redact_aws_sigv4_echoes(mask_sensitive_info(_safe_get_response_text(e.response)))
     raise MaskedHTTPStatusError(e, message=_text, text=_text) from None
 
 
@@ -1038,7 +1042,7 @@ class MaskedHTTPStatusError(httpx.HTTPStatusError):
         # encoding headers before rebuilding the Response (otherwise httpx will
         # try to decode the bytes a second time and raise DecodingError).
         try:
-            response_content = original_error.response.content
+            response_content = redact_aws_sigv4_echoes_in_body(original_error.response.content)
         except Exception:
             response_content = b""
 

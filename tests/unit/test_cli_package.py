@@ -6,6 +6,7 @@ import importlib.util
 import io
 import runpy
 import shutil
+import stat
 import sys
 from pathlib import Path
 from types import ModuleType
@@ -64,7 +65,21 @@ def test_wheel_mapping_preserves_payload_and_records_installed_package_paths(tmp
         if name != record
     }
     assert {name: (digest, size) for name, digest, size in rows} == {**expected, record: ("", "")}
-    assert set(contents) == {"litellm_cli/__init__.py", "litellm_cli/main.py", "litellm/__init__.py", record}
+    assert set(contents) == {
+        "litellm_cli/__init__.py",
+        "litellm_cli/main.py",
+        "litellm/__init__.py",
+        "litellm/_release.py",
+        record,
+    }
+
+
+def test_wheel_mapping_lets_other_users_read_the_release_module(tmp_path: Path) -> None:
+    wheel: Final = _wheel(tmp_path, {"litellm/cli/__init__.py": b"", "litellm-1.0.dist-info/RECORD": b""})
+    _mapper().map_wheel(wheel)
+    with ZipFile(wheel) as archive:
+        mode: Final = archive.getinfo("litellm/_release.py").external_attr >> 16
+    assert mode & stat.S_IROTH, f"litellm/_release.py has mode {oct(mode)}"
 
 
 def test_release_command_maps_each_produced_wheel(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:

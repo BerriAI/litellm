@@ -73,7 +73,7 @@ from litellm.proxy.auth.user_api_key_auth import user_api_key_auth
 from litellm.proxy.common_utils.rbac_utils import check_feature_access_for_user
 from litellm.proxy.management_endpoints.common_daily_activity import get_daily_activity, unless_database_fails
 from litellm.proxy.mcp_server.ui_session_utils import is_ui_session_credential
-from litellm.proxy.utils import PrismaClient, get_custom_url
+from litellm.proxy.utils import PrismaClient, get_gateway_custom_url
 from litellm.repositories.chunked_in import find_many_in
 from litellm.types.agents import (
     AgentCard,
@@ -102,8 +102,8 @@ from litellm.types.proxy.management_endpoints.common_daily_activity import (
 
 
 def _proxy_base_url(http_request: Request) -> str:
-    """Return the proxy's public base URL, preferring PROXY_BASE_URL when set."""
-    return get_custom_url(str(http_request.base_url), route=None)
+    """Return the public base URL that serves /a2a, which is the gateway's when this is a backend component."""
+    return get_gateway_custom_url(str(http_request.base_url), route=None)
 
 
 def _validate_protocol_version(upstream_card: AgentCard | None) -> None:
@@ -243,7 +243,7 @@ def _redact_sensitive_agent_fields(
             if copy.agent_card_params:
                 copy.agent_card_params = _non_admin_agent_card(
                     copy.agent_card_params,
-                    get_custom_url(request_base_url, route=f"a2a/{copy.agent_id}"),
+                    get_gateway_custom_url(request_base_url, route=f"a2a/{copy.agent_id}"),
                 )
         if copy.litellm_params:
             copy.litellm_params = _redact_agent_litellm_params_dict(copy.litellm_params)

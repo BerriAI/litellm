@@ -41,7 +41,11 @@ from litellm.litellm_core_utils.core_helpers import (
     only,
     without,
 )
-from litellm.litellm_core_utils.internal_call_metadata import without_budget_reservation
+from litellm.litellm_core_utils.internal_call_metadata import (
+    without_budget_reservation,
+    without_logging_record_ids,
+    without_logging_record_ids_in_call_kwargs,
+)
 from litellm.litellm_core_utils.routing_common_utils import get_request_team_id, without_router_only_kwargs
 from litellm.responses.input_items_query import INPUT_ITEMS_QUERY_KEYS
 from litellm.responses.retrieve_stream_query import without_retrieve_stream_defaults
@@ -1188,7 +1192,7 @@ def _attempt_call(
         case "moderation":
             update_kwargs_with_deployment(shaping, deployment, kwargs, usage=core.router_usage)
             kwargs["model"] = model_name
-            kwargs.update(data)
+            kwargs.update(without(data, "timeout"))
             return AttemptCall(plan.host_op, kwargs, kwargs, model_name, group)
         case "search":
             return _search_attempt(core, plan, kwargs, group)
@@ -1737,7 +1741,7 @@ def _generic_silent_snapshot(
             }
         )
     )
-    metadata: Final = without_budget_reservation(as_dict(copied.get("litellm_metadata")))
+    metadata: Final = without_budget_reservation(without_logging_record_ids(as_dict(copied.get("litellm_metadata"))))
     metadata.pop("litellm_parent_otel_span", None)
     metadata.pop("standard_logging_guardrail_information", None)
     metadata["is_silent_experiment"] = True
@@ -1947,7 +1951,7 @@ def _silent_kwargs(kwargs: Mapping[str, object]) -> dict[str, object]:  # mutabl
     silent.pop("litellm_call_id", None)  # pyright: ignore[reportUnknownMemberType]  # litellm's untyped helpers and request values
     silent.pop("litellm_logging_obj", None)  # pyright: ignore[reportUnknownMemberType]  # litellm's untyped helpers and request values
     silent.pop("standard_logging_object", None)  # pyright: ignore[reportUnknownMemberType]  # litellm's untyped helpers and request values
-    return silent  # pyright: ignore[reportUnknownVariableType]  # litellm's untyped helpers and request values
+    return without_logging_record_ids_in_call_kwargs(as_dict(silent))  # pyright: ignore[reportUnknownArgumentType]  # litellm's untyped helpers and request values
 
 
 def _snapshot(kwargs: Mapping[str, object]) -> dict[str, object]:  # mutable-ok: a snapshot handed to a background task
