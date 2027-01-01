@@ -132,6 +132,117 @@ class TestLegacyWebSearchNameGate:
         assert is_web_search_tool({"name": "WebSearch", "description": "search"})
 
 
+CLIENT_WEB_SEARCH_TOOL = {
+    "type": "custom",
+    "name": "web_search",
+    "description": "Search with the client's own backend",
+    "input_schema": {
+        "type": "object",
+        "properties": {"queries": {"type": "array", "items": {"type": "string"}}},
+        "required": ["queries"],
+    },
+}
+
+
+class TestClientDefinedWebSearchToolGate:
+    """A client tool named ``web_search`` with its own ``input_schema`` is
+    run by the client, so interception must leave it, and the request's
+    streaming mode, untouched. Hosted tools carry no schema and stay
+    intercepted."""
+
+    def test_client_tool_with_schema_passes_through(self):
+        assert not is_web_search_tool(CLIENT_WEB_SEARCH_TOOL)
+
+    def test_schema_less_web_search_marker_still_matched(self):
+        assert is_web_search_tool({"name": "web_search", "type": "custom"})
+
+    def test_hosted_tool_still_matched(self):
+        assert is_web_search_tool({"type": "web_search_20250305", "name": "web_search"})
+
+    @pytest.mark.asyncio
+    async def test_pre_request_hook_leaves_client_tool_and_stream_alone(self):
+        logger = WebSearchInterceptionLogger(enabled_providers=["anthropic"])
+        kwargs = {
+            "tools": [dict(CLIENT_WEB_SEARCH_TOOL)],
+            "stream": True,
+            "litellm_params": {"custom_llm_provider": "anthropic"},
+        }
+        out = await logger.async_pre_request_hook(model="anthropic/claude", messages=[], kwargs=kwargs)
+        assert out is None
+        assert kwargs["stream"] is True
+        assert kwargs["tools"] == [CLIENT_WEB_SEARCH_TOOL]
+
+    @pytest.mark.asyncio
+    async def test_pre_request_hook_still_converts_hosted_tool(self):
+        logger = WebSearchInterceptionLogger(enabled_providers=["anthropic"])
+        kwargs = {
+            "tools": [{"type": "web_search_20250305", "name": "web_search"}],
+            "stream": True,
+            "litellm_params": {"custom_llm_provider": "anthropic"},
+        }
+        out = await logger.async_pre_request_hook(model="anthropic/claude", messages=[], kwargs=kwargs)
+        assert out is not None
+        assert [tool["name"] for tool in out["tools"]] == ["litellm_web_search"]
+        assert out["stream"] is False
+
+    @pytest.mark.asyncio
+    async def test_client_tool_use_is_not_intercepted_beside_litellm_tool(self):
+        logger = WebSearchInterceptionLogger(enabled_providers=["anthropic"])
+        tools = [
+            {"name": "litellm_web_search", "input_schema": {"type": "object"}},
+            dict(CLIENT_WEB_SEARCH_TOOL),
+        ]
+        response = {
+            "content": [
+                {
+                    "type": "tool_use",
+                    "id": "toolu_client",
+                    "name": "web_search",
+                    "input": {"queries": ["nobel"]},
+                }
+            ]
+        }
+        should_run, _ = await logger.async_should_run_agentic_loop(
+            response=response,
+            model="anthropic/claude",
+            messages=[],
+            tools=tools,
+            stream=False,
+            custom_llm_provider="anthropic",
+            kwargs={},
+        )
+        assert should_run is False
+
+    @pytest.mark.asyncio
+    async def test_litellm_tool_use_still_intercepted_beside_client_tool(self):
+        logger = WebSearchInterceptionLogger(enabled_providers=["anthropic"])
+        tools = [
+            {"name": "litellm_web_search", "input_schema": {"type": "object"}},
+            dict(CLIENT_WEB_SEARCH_TOOL),
+        ]
+        response = {
+            "content": [
+                {
+                    "type": "tool_use",
+                    "id": "toolu_litellm",
+                    "name": "litellm_web_search",
+                    "input": {"query": "nobel"},
+                }
+            ]
+        }
+        should_run, tools_dict = await logger.async_should_run_agentic_loop(
+            response=response,
+            model="anthropic/claude",
+            messages=[],
+            tools=tools,
+            stream=False,
+            custom_llm_provider="anthropic",
+            kwargs={},
+        )
+        assert should_run is True
+        assert [call["name"] for call in tools_dict["tool_calls"]] == ["litellm_web_search"]
+
+
 class TestBuildWebSearchToolResultBlock:
     """The block-builder must produce the Anthropic-native shape exactly."""
 
