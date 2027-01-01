@@ -2970,6 +2970,7 @@ async def token_endpoint(
             client_secret=client_secret,
             redeem_assertion=redeem_id_jag_assertion,
             lookup_hosted_redirect_origin=_connected_moyai_url,
+            lookup_vendor_credential=_refresh_vendor_credential_state,
         )
 
     lookup_name: Final = mcp_server_name or presented_client_id
@@ -2993,12 +2994,13 @@ async def token_endpoint(
     )
 
 
-async def _vendor_credential_state(user_id: str, server: MCPServer) -> VendorCredentialState:
-    """Whether the gateway itself can see a live vendor credential for this user and server.
-
-    The one reading of "authorized" the connect page displays and the finish step enforces, so
-    the button a user sees and the grant they get cannot disagree. A read fault is neither, and
-    fails the scoped grant closed."""
+async def _read_vendor_credential_state(
+    user_id: str,
+    server: MCPServer,
+    *,
+    require_all_scopes: bool,
+    use_writer: bool,
+) -> VendorCredentialState:
     from litellm.proxy.mcp_server.db import (  # noqa: PLC0415  # circular import at module load
         credential_satisfies_binding,
         get_user_oauth_credential,
@@ -3009,16 +3011,34 @@ async def _vendor_credential_state(user_id: str, server: MCPServer) -> VendorCre
     if prisma_client is None:
         return "unavailable"
     try:
-        credential: Final = await get_user_oauth_credential(prisma_client, user_id, server.server_id)
+        credential: Final = (
+            await get_user_oauth_credential(prisma_client, user_id, server.server_id, use_writer=True)
+            if use_writer
+            else await get_user_oauth_credential(prisma_client, user_id, server.server_id)
+        )
     except Exception:  # noqa: BLE001  # a credential-read fault must fail the scoped grant closed
         return "unavailable"
-    if oauth_grant_state(credential) == "absent" or credential is None or credential.get("needs_scopes"):
+    missing_scope: Final = require_all_scopes and bool(credential is not None and credential.get("needs_scopes"))
+    if credential is None or oauth_grant_state(credential) == "absent" or missing_scope:
         return "absent"
     try:
         bound: Final = await credential_satisfies_binding(user_id, server, credential)
     except Exception:  # noqa: BLE001  # a caller-principal read fault must fail the scoped grant closed
         return "unavailable"
     return "present" if bound else "absent"
+
+
+async def _vendor_credential_state(user_id: str, server: MCPServer) -> VendorCredentialState:
+    """Whether the gateway itself can see a live vendor credential for this user and server.
+
+    The one reading of "authorized" the connect page displays and the finish step enforces, so
+    the button a user sees and the grant they get cannot disagree. A read fault is neither, and
+    fails the scoped grant closed."""
+    return await _read_vendor_credential_state(user_id, server, require_all_scopes=True, use_writer=False)
+
+
+async def _refresh_vendor_credential_state(user_id: str, server: MCPServer) -> VendorCredentialState:
+    return await _read_vendor_credential_state(user_id, server, require_all_scopes=False, use_writer=True)
 
 
 @router.get("/authorize/flow")
