@@ -7346,7 +7346,7 @@ class ProxyLogging:
         turns_logged: Callable[[], Awaitable[bool]] | None = None,
     ) -> None:
         """Release what a Responses WebSocket took at admission. Only call this once that admission succeeded:
-        the legacy limiter keeps no record of its acquisitions and decrements unconditionally."""
+        the legacy limiter keeps no record of its per-key acquisitions and decrements them unconditionally."""
         limiter: Final = self.get_proxy_hook("parallel_request_limiter")
         if isinstance(limiter, ParallelRequestLimiterHook):
             await limiter.async_release_responses_websocket_admission(user_api_key_dict, close, turns_logged)
