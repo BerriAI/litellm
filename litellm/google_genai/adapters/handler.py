@@ -1,4 +1,4 @@
-from collections.abc import AsyncIterator, Coroutine, Mapping
+from collections.abc import AsyncIterator, Coroutine, Iterator, Mapping
 from typing import Final, cast
 
 from openai.types.chat import ChatCompletionStreamOptionsParam
@@ -16,7 +16,7 @@ from litellm.types.google_genai.adapters import GenerateContentCompletionKwargs
 from litellm.types.router import GenericLiteLLMParams
 from litellm.types.utils import CustomPricingLiteLLMParams, ModelResponse
 
-from .transformation import GoogleGenAIAdapter, GoogleGenAISSEStream
+from .transformation import GoogleGenAIAdapter, GoogleGenAISSEStream, GoogleGenAISyncSSEStream
 
 # Initialize adapter
 GOOGLE_GENAI_ADAPTER: Final = GoogleGenAIAdapter()
@@ -198,7 +198,12 @@ class GenerateContentToCompletionHandler:
         _is_async: bool = False,
         custom_logging_obj: LiteLLMLoggingObj | None = None,
         **kwargs: object,
-    ) -> dict[str, object] | AsyncIterator[bytes] | Coroutine[None, None, dict[str, object] | AsyncIterator[bytes]]:
+    ) -> (
+        dict[str, object]
+        | Iterator[bytes]
+        | AsyncIterator[bytes]
+        | Coroutine[None, None, dict[str, object] | AsyncIterator[bytes]]
+    ):
         """Handle generate_content call using completion adapter"""
 
         if _is_async:
@@ -231,17 +236,13 @@ class GenerateContentToCompletionHandler:
         if stream:
             # Check if completion_response is actually a stream or a ModelResponse
             # This can happen in error cases or when stream is not properly supported
-            if not hasattr(completion_response, "__iter__"):
-                # If it's not a stream, treat it as a regular response
+            if isinstance(completion_response, ModelResponse):
                 return _generate_content_response(completion_response, kwargs)
-            else:
-                # Transform streaming completion response to generate_content format
-                transformed_stream: Final = GOOGLE_GENAI_ADAPTER.translate_completion_output_params_streaming(
-                    completion_response
-                )
-                if transformed_stream is not None:
-                    return transformed_stream
-                raise ValueError("Failed to transform streaming response")
+            return GoogleGenAISyncSSEStream(
+                GOOGLE_GENAI_ADAPTER.translate_completion_output_params_sync_streaming(completion_response),
+                fireworks_provider_headers_hidden_params(completion_response),
+                completion_response,
+            )
         else:
             # Transform completion response back to generate_content format
             return _generate_content_response(

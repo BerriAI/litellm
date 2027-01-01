@@ -1,6 +1,8 @@
+import asyncio
+import inspect
 import json
 import re
-from collections.abc import AsyncGenerator, Callable, Iterator, Mapping, Sequence
+from collections.abc import AsyncGenerator, Callable, Generator, Iterator, Mapping, Sequence
 from itertools import chain
 from types import MappingProxyType, TracebackType
 from typing import Annotated, Final, TypeAlias, TypeVar, cast
@@ -27,7 +29,7 @@ from litellm.litellm_core_utils.get_supported_openai_params import get_supported
 from litellm.litellm_core_utils.hidden_params import PricedAtStreamEnd
 from litellm.litellm_core_utils.json_validation_rule import normalize_json_schema_types, normalize_tool_schema
 from litellm.litellm_core_utils.prompt_templates.common_utils import filter_value_from_dict
-from litellm.llms.custom_httpx.stream_close import aclose_if_supported, close_if_supported
+from litellm.llms.custom_httpx.stream_close import SyncStreamCleanup, aclose_if_supported, close_if_supported
 from litellm.types.llms.openai import (
     AllMessageValues,
     ChatCompletionAssistantMessage,
@@ -454,6 +456,36 @@ class GoogleGenAISSEStream(AsyncGenerator[bytes, None], PricedAtStreamEnd):
         await self._byte_stream.aclose()
 
 
+class GoogleGenAISyncSSEStream(Iterator[bytes], PricedAtStreamEnd):
+    def __init__(
+        self, byte_stream: Generator[bytes, None, None], bridged: Mapping[str, object], completion_stream: object
+    ) -> None:
+        self._byte_stream: Final = byte_stream
+        self._completion_stream: Final = completion_stream
+        self._hidden_params: Final[dict[str, object]] = dict(bridged)  # mutable-ok: the router tags it
+        self.sync_stream_cleanup: Final = SyncStreamCleanup()
+
+    def __next__(self) -> bytes:
+        with self.sync_stream_cleanup.close_on_iteration_end(self.close):
+            return next(self._byte_stream)
+
+    async def __aiter__(self) -> AsyncGenerator[bytes, None]:
+        try:
+            while (frame := await asyncio.to_thread(next, self, None)) is not None:
+                yield frame
+        except (GeneratorExit, asyncio.CancelledError):
+            self.close()
+            raise
+
+    def close(self) -> None:
+        try:
+            close_if_supported(self._completion_stream)
+            if inspect.getgeneratorstate(self._byte_stream) != inspect.GEN_RUNNING:
+                self._byte_stream.close()
+        finally:
+            self.sync_stream_cleanup.close()
+
+
 class GoogleGenAIStreamWrapper(AdapterCompletionStreamWrapper):
     """
     Wrapper for streaming Google GenAI generate_content responses.
@@ -579,47 +611,43 @@ class GoogleGenAIStreamWrapper(AdapterCompletionStreamWrapper):
         except Exception:
             raise StopAsyncIteration
 
-    def google_genai_sse_wrapper(self) -> Iterator[bytes]:
-        """
-        Convert Google GenAI streaming chunks to Server-Sent Events format.
-        """
-        for chunk in self.completion_stream:
-            if isinstance(chunk, dict):
-                payload = f"data: {json.dumps(chunk)}\n\n"
-                yield payload.encode()
-            else:
-                yield chunk
+    def _sse_frame(self, chunk: object) -> bytes | None:
+        if isinstance(chunk, dict):
+            return f"data: {json.dumps(chunk)}\n\n".encode()
+        if isinstance(chunk, ModelResponseStream):
+            transformed_chunk: Final = GoogleGenAIAdapter().translate_streaming_completion_to_generate_content(
+                chunk, self
+            )
+            return (
+                f"data: {json.dumps(transformed_chunk)}\n\n".encode() if isinstance(transformed_chunk, dict) else None
+            )
+        if isinstance(chunk, str):
+            return chunk.encode()
+        return str(chunk).encode()
+
+    def _held_finish_frame(self) -> bytes | None:
+        finish_chunk: Final = self.take_finish_chunk_awaiting_usage()
+        return f"data: {json.dumps(finish_chunk)}\n\n".encode() if finish_chunk else None
+
+    def google_genai_sse_wrapper(self) -> Generator[bytes, None, None]:
+        try:
+            for chunk in self.completion_stream:
+                if (frame := self._sse_frame(chunk)) is not None:
+                    yield frame
+        except GeneratorExit:
+            self.close()
+            raise
+        finish_frame: Final = self._held_finish_frame()
+        if finish_frame is not None:
+            yield finish_frame
 
     async def async_google_genai_sse_wrapper(self) -> AsyncGenerator[bytes, None]:
-        """
-        Async version of google_genai_sse_wrapper.
-        """
-        from litellm.types.utils import ModelResponseStream
-
         async for chunk in self.completion_stream:
-            if isinstance(chunk, dict):
-                payload = f"data: {json.dumps(chunk)}\n\n"
-                yield payload.encode()
-            elif isinstance(chunk, ModelResponseStream):
-                # Transform OpenAI streaming chunk to Google GenAI format
-                transformed_chunk = GoogleGenAIAdapter().translate_streaming_completion_to_generate_content(chunk, self)
-
-                if isinstance(transformed_chunk, dict):  # Only return non-empty chunks
-                    payload = f"data: {json.dumps(transformed_chunk)}\n\n"
-                    yield payload.encode()
-                else:
-                    # For empty chunks, continue to next iteration
-                    continue
-            else:
-                # For other chunk types, yield them directly
-                if hasattr(chunk, "encode"):
-                    yield chunk.encode()
-                else:
-                    yield str(chunk).encode()
-
-        finish_chunk: Final = self.take_finish_chunk_awaiting_usage()
-        if finish_chunk:
-            yield f"data: {json.dumps(finish_chunk)}\n\n".encode()
+            if (frame := self._sse_frame(chunk)) is not None:
+                yield frame
+        finish_frame: Final = self._held_finish_frame()
+        if finish_frame is not None:
+            yield finish_frame
 
 
 class GoogleGenAIAdapter:
@@ -744,6 +772,11 @@ class GoogleGenAIAdapter:
         google_genai_wrapper: Final = GoogleGenAIStreamWrapper(completion_stream=completion_stream)
         # Return the SSE-wrapped version for proper event formatting
         return google_genai_wrapper.async_google_genai_sse_wrapper()
+
+    def translate_completion_output_params_sync_streaming(
+        self, completion_stream: object
+    ) -> Generator[bytes, None, None]:
+        return GoogleGenAIStreamWrapper(completion_stream=completion_stream).google_genai_sse_wrapper()
 
     def _transform_google_genai_tools_to_openai(
         self,

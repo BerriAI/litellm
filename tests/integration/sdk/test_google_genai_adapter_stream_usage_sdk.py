@@ -11,7 +11,7 @@ from integration._support.wire import Reply, Request, Wire, wire_server
 from pydantic import JsonValue, TypeAdapter
 
 import litellm
-from litellm.google_genai import agenerate_content, agenerate_content_stream, generate_content
+from litellm.google_genai import agenerate_content, agenerate_content_stream, generate_content, generate_content_stream
 from litellm.integrations.custom_logger import CustomLogger
 
 _JSON_OBJECT: Final = TypeAdapter(dict[str, JsonValue])
@@ -197,7 +197,7 @@ def _sse_chunks(frames: Sequence[bytes]) -> list[dict[str, JsonValue]]:
     return [_JSON_OBJECT.validate_json(part.removeprefix("data: ")) for part in parts]
 
 
-@pytest.mark.parametrize(
+_CALLER_USAGE_OPTIONS: Final = pytest.mark.parametrize(
     ("stream_options", "asks"),
     [
         pytest.param(None, True, id="caller_sends_none"),
@@ -205,6 +205,28 @@ def _sse_chunks(frames: Sequence[bytes]) -> list[dict[str, JsonValue]]:
         pytest.param({"include_usage": False}, False, id="caller_opts_out"),
     ],
 )
+
+
+def _assert_usage_follows_the_caller(wire: Wire, frames: Sequence[bytes], asks: bool) -> None:
+    chunks: Final = _sse_chunks(frames)
+    zero: Final = {"promptTokenCount": 0, "candidatesTokenCount": 0, "totalTokenCount": 0}
+    assert _stop_usage(chunks) == [_GEMINI_USAGE if asks else zero], chunks
+    bodies: Final = _upstream_bodies(wire)
+    assert len(bodies) == 1 and bodies[0].get("stream_options") == ({"include_usage": True} if asks else None), bodies
+
+
+@_CALLER_USAGE_OPTIONS
+def test_sync_generate_content_stream_adapter_usage_follows_the_caller(
+    wire: Wire, stream_options: JsonValue, asks: bool
+) -> None:
+    options: Final = {} if stream_options is None else {"stream_options": stream_options}
+    stream: Final = generate_content_stream(
+        model="openai/gpt-5.4-mini", contents=_contents(), api_base=wire.url, api_key=_PROVIDER_KEY, **options
+    )
+    _assert_usage_follows_the_caller(wire, tuple(stream), asks)
+
+
+@_CALLER_USAGE_OPTIONS
 async def test_async_generate_content_stream_adapter_usage_follows_the_caller(
     wire: Wire, stream_options: JsonValue, asks: bool
 ) -> None:
@@ -212,12 +234,7 @@ async def test_async_generate_content_stream_adapter_usage_follows_the_caller(
     stream: Final = await agenerate_content_stream(
         model="openai/gpt-5.4-mini", contents=_contents(), api_base=wire.url, api_key=_PROVIDER_KEY, **options
     )
-    frames: Final = tuple([frame async for frame in stream])
-    chunks: Final = _sse_chunks(frames)
-    zero: Final = {"promptTokenCount": 0, "candidatesTokenCount": 0, "totalTokenCount": 0}
-    assert _stop_usage(chunks) == [_GEMINI_USAGE if asks else zero], chunks
-    bodies: Final = _upstream_bodies(wire)
-    assert len(bodies) == 1 and bodies[0].get("stream_options") == ({"include_usage": True} if asks else None), bodies
+    _assert_usage_follows_the_caller(wire, tuple([frame async for frame in stream]), asks)
 
 
 def test_sync_generate_content_adapter_error_keeps_the_provider_status_and_logs_once(

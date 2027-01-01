@@ -4,8 +4,14 @@ Test to verify the Google GenAI generate_content handler functionality
 """
 
 import asyncio
+import contextlib
+import gc
 import json
+import threading
 import time
+from collections.abc import Iterator, Sequence
+from concurrent.futures import ThreadPoolExecutor
+from types import MappingProxyType
 from typing import Final
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -14,40 +20,21 @@ import pytest
 import respx
 
 import litellm
+from litellm.google_genai import agenerate_content_stream, generate_content_stream
 from litellm.google_genai.adapters.handler import GenerateContentToCompletionHandler
-from litellm.google_genai.adapters.transformation import GoogleGenAIAdapter, GoogleGenAIStreamWrapper
+from litellm.google_genai.adapters.transformation import (
+    GoogleGenAIAdapter,
+    GoogleGenAIStreamWrapper,
+    GoogleGenAISyncSSEStream,
+)
 from litellm.integrations.custom_logger import CustomLogger
+from litellm.llms.custom_llm import CustomLLM
+from litellm.redis.stores.router_pod_sessions import PodAttemptLease, PodReservation, RouterPodSessionStore
+from litellm.router_config import build_router_config
+from litellm.router_python_host import python_host
+from litellm.router_rust.core import RustCore
+from litellm.router_rust.invoke.streaming import StreamAttempt, open_attempt_stream_sync
 from litellm.types.utils import Delta, ModelResponseStream, StreamingChoices, Usage
-
-
-def test_stream_response_when_stream_requested_sync():
-    """
-    Test that when a stream response is returned and streaming was requested,
-    the sync handler correctly transforms it to generate_content streaming format.
-    """
-    # Mock a stream response
-    mock_stream = MagicMock()
-    mock_stream.__iter__ = MagicMock(return_value=iter([]))
-
-    # Mock the GoogleGenAIAdapter's translate_completion_output_params_streaming method
-    with patch.object(
-        GoogleGenAIAdapter,
-        "translate_completion_output_params_streaming",
-        return_value=mock_stream,
-    ) as mock_translate:
-        with patch("litellm.completion", return_value=mock_stream):
-            # Call the handler with stream=True
-            result = GenerateContentToCompletionHandler.generate_content_handler(
-                model="gemini-pro",
-                contents=[{"role": "user", "parts": [{"text": "Hello"}]}],
-                litellm_params={},  # Empty dict for params
-                stream=True,
-            )
-
-            # Verify that translate_completion_output_params_streaming was called
-            mock_translate.assert_called_once_with(mock_stream)
-            # Verify the result is the transformed stream
-            assert result == mock_stream
 
 
 @pytest.mark.asyncio
@@ -140,32 +127,6 @@ async def test_bridged_sdk_stream_supports_async_generator_protocol(_httpx_trans
             await stream.athrow(RuntimeError("caller stopped"))
         with pytest.raises(StopAsyncIteration):
             await stream.__anext__()
-
-def test_stream_transformation_error_sync():
-    """
-    Test that when a stream transformation fails, the sync handler raises a ValueError.
-    """
-    # Mock a stream response
-    mock_stream = MagicMock()
-    mock_stream.__iter__ = MagicMock(return_value=iter([]))
-
-    # Mock the GoogleGenAIAdapter's translate_completion_output_params_streaming method to return None
-    with patch.object(
-        GoogleGenAIAdapter,
-        "translate_completion_output_params_streaming",
-        return_value=None,
-    ):
-        # Patch litellm.completion directly to prevent real API calls
-        with patch("litellm.completion", return_value=mock_stream):
-            # Call the handler with stream=True and expect a ValueError
-            with pytest.raises(ValueError, match="Failed to transform streaming response"):
-                GenerateContentToCompletionHandler.generate_content_handler(
-                    model="gemini-pro",
-                    contents=[{"role": "user", "parts": [{"text": "Hello"}]}],
-                    litellm_params={},  # Empty dict for params
-                    stream=True,
-                )
-
 
 @pytest.mark.asyncio
 async def test_stream_transformation_error_async():
@@ -765,3 +726,443 @@ async def test_stream_generate_content_bridged_to_another_provider_adds_no_provi
 
     assert get_hidden_params_dict(stream) == {}
     assert [frame async for frame in stream] == []
+
+
+_CHAT_TOOL_SSE: Final = (
+    "".join(
+        f"data: {json.dumps({'id': 'c', 'object': 'chat.completion.chunk', 'created': 1, 'model': 'm', **chunk})}\n\n"
+        for chunk in (
+            {
+                "choices": [
+                    {
+                        "index": 0,
+                        "delta": {
+                            "role": "assistant",
+                            "tool_calls": [
+                                {
+                                    "index": 0,
+                                    "id": "call_1",
+                                    "type": "function",
+                                    "function": {"name": "get_weather", "arguments": ""},
+                                }
+                            ],
+                        },
+                        "finish_reason": None,
+                    }
+                ]
+            },
+            {
+                "choices": [
+                    {
+                        "index": 0,
+                        "delta": {"tool_calls": [{"index": 0, "function": {"arguments": '{"city": "Paris"}'}}]},
+                        "finish_reason": None,
+                    }
+                ]
+            },
+            {"choices": [{"index": 0, "delta": {}, "finish_reason": "tool_calls"}]},
+            {"choices": [], "usage": {"prompt_tokens": 40, "completion_tokens": 9, "total_tokens": 49}},
+        )
+    )
+    + "data: [DONE]\n\n"
+)
+_WEATHER_TOOLS: Final = [
+    {
+        "functionDeclarations": [
+            {
+                "name": "get_weather",
+                "parameters": {"type": "object", "properties": {"city": {"type": "string"}}, "required": ["city"]},
+            }
+        ]
+    }
+]
+_WEATHER_CONTENTS: Final = [{"role": "user", "parts": [{"text": "What is the weather in Paris?"}]}]
+
+
+def _generate_content_payloads(frames: Sequence[bytes]) -> list[dict[str, object]]:
+    return [
+        json.loads(line.removeprefix("data: "))
+        for line in b"".join(frames).decode().splitlines()
+        if line.startswith("data: {")
+    ]
+
+
+def _sync_generate_content_stream(
+    entrypoint: str, deployment: dict[str, str], options: dict[str, object]
+) -> Iterator[bytes]:
+    match entrypoint:
+        case "router":
+            router: Final = litellm.Router(model_list=[{"model_name": "chat", "litellm_params": deployment}])
+            return router.generate_content_stream(
+                model="chat", contents=_WEATHER_CONTENTS, tools=_WEATHER_TOOLS, **options
+            )
+        case _:
+            return generate_content_stream(
+                contents=_WEATHER_CONTENTS, tools=_WEATHER_TOOLS, **deployment, **options
+            )
+
+
+async def _async_generate_content_stream(
+    entrypoint: str, deployment: dict[str, str], options: dict[str, object]
+) -> object:
+    match entrypoint:
+        case "router":
+            router: Final = litellm.Router(model_list=[{"model_name": "chat", "litellm_params": deployment}])
+            return await router.agenerate_content_stream(
+                model="chat", contents=_WEATHER_CONTENTS, tools=_WEATHER_TOOLS, **options
+            )
+        case _:
+            return await agenerate_content_stream(
+                contents=_WEATHER_CONTENTS, tools=_WEATHER_TOOLS, **deployment, **options
+            )
+
+
+async def _async_generate_content_frames(
+    entrypoint: str, deployment: dict[str, str], options: dict[str, object]
+) -> tuple[bytes, ...]:
+    stream: Final = await _async_generate_content_stream(entrypoint, deployment, options)
+    return tuple([frame async for frame in stream])
+
+
+async def _sync_stream_read_with_async_for(
+    entrypoint: str, deployment: dict[str, str], options: dict[str, object]
+) -> tuple[bytes, ...]:
+    stream: Final = _sync_generate_content_stream(entrypoint, deployment, options)
+    return tuple([frame async for frame in stream])
+
+
+@pytest.mark.parametrize("entrypoint", ["sdk", "router"])
+@pytest.mark.parametrize(
+    ("model", "api_base", "upstream_url", "upstream_sse", "options", "first_part", "prompt_tokens"),
+    [
+        (
+            "hosted_vllm/grok",
+            "http://upstream.test/v1",
+            "http://upstream.test/v1/chat/completions",
+            _CHAT_TOOL_SSE,
+            {},
+            {"functionCall": {"name": "get_weather", "args": {"city": "Paris"}}},
+            40,
+        ),
+        (
+            "hosted_vllm/grok",
+            "http://upstream.test/v1",
+            "http://upstream.test/v1/chat/completions",
+            _CHAT_SSE,
+            {"stream_options": {"include_usage": False}},
+            {"text": "144"},
+            0,
+        ),
+        (
+            "anthropic/claude-haiku-4-5",
+            "http://upstream.test",
+            "http://upstream.test/v1/messages",
+            _ANTHROPIC_SSE,
+            {},
+            {"text": "144"},
+            20,
+        ),
+    ],
+    ids=["openai_compatible_tool_call", "openai_compatible_without_usage", "anthropic"],
+)
+def test_sync_generate_content_stream_yields_the_async_frames_and_forwards_tools(
+    _httpx_transport: None,
+    entrypoint: str,
+    model: str,
+    api_base: str,
+    upstream_url: str,
+    upstream_sse: str,
+    options: dict[str, object],
+    first_part: dict[str, object],
+    prompt_tokens: int,
+):
+    deployment: Final = {"model": model, "api_base": api_base, "api_key": "k"}
+    with respx.mock() as upstream:
+        route: Final = upstream.post(upstream_url).mock(
+            side_effect=lambda _: httpx.Response(200, text=upstream_sse, headers={"content-type": "text/event-stream"})
+        )
+        sync_frames: Final = tuple(_sync_generate_content_stream(entrypoint, deployment, options))
+        async_frames: Final = asyncio.run(_async_generate_content_frames(entrypoint, deployment, options))
+        sync_frames_read_async: Final = asyncio.run(_sync_stream_read_with_async_for(entrypoint, deployment, options))
+
+    sync_payloads: Final = _generate_content_payloads(sync_frames)
+    assert sync_payloads == _generate_content_payloads(async_frames)
+    assert sync_payloads == _generate_content_payloads(sync_frames_read_async)
+    assert sync_payloads[0]["candidates"][0]["content"]["parts"] == [first_part]
+    assert sync_payloads[-1]["candidates"][0]["finishReason"] == "STOP"
+    assert sync_payloads[-1]["usageMetadata"]["promptTokenCount"] == prompt_tokens
+    sent_tools: Final = [json.loads(call.request.content)["tools"] for call in route.calls]
+    assert [[tool.get("function", tool)["name"] for tool in tools] for tools in sent_tools] == [["get_weather"]] * 3
+
+
+def test_sync_router_generate_content_stream_names_the_deployment_that_answered(_httpx_transport: None):
+    router: Final = litellm.Router(
+        model_list=[
+            {
+                "model_name": "chat",
+                "litellm_params": {"model": "hosted_vllm/grok", "api_base": "http://upstream.test/v1", "api_key": "k"},
+                "model_info": {"id": "chat-deployment"},
+            }
+        ]
+    )
+    with respx.mock() as upstream:
+        upstream.post("http://upstream.test/v1/chat/completions").respond(
+            text=_CHAT_SSE, headers={"content-type": "text/event-stream"}
+        )
+        stream: Final = router.generate_content_stream(model="chat", contents=_WEATHER_CONTENTS)
+        frames: Final = tuple(stream)
+
+    assert _generate_content_payloads(frames)[-1]["candidates"][0]["finishReason"] == "STOP"
+    assert stream._hidden_params["model_id"] == "chat-deployment"
+
+
+class _RecordingUpstream(httpx.SyncByteStream, httpx.AsyncByteStream):
+    def __init__(self, body: bytes) -> None:
+        self._events: Final = body.split(b"\n\n")
+        self.closed = False
+
+    def __iter__(self) -> Iterator[bytes]:
+        return iter([event + b"\n\n" for event in self._events])
+
+    async def __aiter__(self):
+        for event in self._events:
+            yield event + b"\n\n"
+
+    def close(self) -> None:
+        self.closed = True
+
+    async def aclose(self) -> None:
+        self.closed = True
+
+
+_LONG_CHAT_SSE: Final = "".join(
+    f"data: {json.dumps({'id': 'c', 'object': 'chat.completion.chunk', 'created': 1, 'model': 'm', 'choices': [{'index': 0, 'delta': {'content': f'w{i} '}, 'finish_reason': None}]})}\n\n"
+    for i in range(20)
+)
+
+
+@pytest.mark.parametrize("frames_read", [0, 1])
+def test_closing_a_sync_generate_content_stream_early_closes_the_provider_stream(
+    _httpx_transport: None, frames_read: int
+):
+    upstream_body: Final = _RecordingUpstream(_LONG_CHAT_SSE.encode())
+
+    with respx.mock() as upstream:
+        upstream.post("http://upstream.test/v1/chat/completions").mock(
+            return_value=httpx.Response(200, headers={"content-type": "text/event-stream"}, stream=upstream_body)
+        )
+        stream: Final = generate_content_stream(
+            model="openai/gpt-5.4-mini", contents=_WEATHER_CONTENTS, api_base="http://upstream.test/v1", api_key="k"
+        )
+        frames: Final = [next(stream) for _ in range(frames_read)]
+        stream.close()
+        closed_when_the_caller_closed: Final = upstream_body.closed
+
+    assert all(frame.startswith(b"data: ") for frame in frames) and len(frames) == frames_read
+    assert closed_when_the_caller_closed
+
+
+class _HeldUpstream(httpx.SyncByteStream):
+    def __init__(self, first_event: bytes) -> None:
+        self._first_event: Final = first_event
+        self.reader_waiting: Final = threading.Event()
+        self.released: Final = threading.Event()
+        self.closed = False
+
+    def __iter__(self) -> Iterator[bytes]:
+        yield self._first_event
+        self.reader_waiting.set()
+        self.released.wait(timeout=30)
+
+    def close(self) -> None:
+        self.closed = True
+
+
+def test_closing_a_sync_generate_content_stream_from_another_thread_closes_the_provider_stream(
+    _httpx_transport: None,
+):
+    upstream_body: Final = _HeldUpstream(_LONG_CHAT_SSE.split("\n\n")[0].encode() + b"\n\n")
+
+    with respx.mock() as upstream, ThreadPoolExecutor(max_workers=1) as reader:
+        upstream.post("http://upstream.test/v1/chat/completions").mock(
+            return_value=httpx.Response(200, headers={"content-type": "text/event-stream"}, stream=upstream_body)
+        )
+        stream: Final = generate_content_stream(
+            model="openai/gpt-5.4-mini", contents=_WEATHER_CONTENTS, api_base="http://upstream.test/v1", api_key="k"
+        )
+        first_frame: Final = next(stream)
+        reader.submit(list, stream)
+        reader_blocked_on_the_provider: Final = upstream_body.reader_waiting.wait(timeout=30)
+        try:
+            stream.close()
+            closed_when_the_caller_closed: Final = upstream_body.closed
+        finally:
+            upstream_body.released.set()
+
+    assert first_frame.startswith(b"data: ")
+    assert reader_blocked_on_the_provider
+    assert closed_when_the_caller_closed
+
+
+async def _first_frame_then_stop_reading(stream: GoogleGenAISyncSSEStream) -> bytes:
+    frames: Final = stream.__aiter__()
+    first_frame: Final = await anext(frames)
+    await frames.aclose()
+    return first_frame
+
+
+def test_stopping_async_for_over_a_sync_generate_content_stream_closes_the_provider_stream(_httpx_transport: None):
+    upstream_body: Final = _RecordingUpstream(_LONG_CHAT_SSE.encode())
+
+    with respx.mock() as upstream:
+        upstream.post("http://upstream.test/v1/chat/completions").mock(
+            return_value=httpx.Response(200, headers={"content-type": "text/event-stream"}, stream=upstream_body)
+        )
+        stream: Final = generate_content_stream(
+            model="openai/gpt-5.4-mini", contents=_WEATHER_CONTENTS, api_base="http://upstream.test/v1", api_key="k"
+        )
+        first_frame: Final = asyncio.run(_first_frame_then_stop_reading(stream))
+        closed_when_the_caller_stopped: Final = upstream_body.closed
+
+    assert first_frame.startswith(b"data: ")
+    assert closed_when_the_caller_stopped
+
+
+async def _cancel_async_for_while_the_provider_holds(
+    stream: GoogleGenAISyncSSEStream, upstream_body: _HeldUpstream
+) -> bool:
+    async def read_every_frame() -> list[bytes]:
+        return [frame async for frame in stream]
+
+    reader: Final = asyncio.create_task(read_every_frame())
+    await asyncio.to_thread(upstream_body.reader_waiting.wait, 30)
+    reader.cancel()
+    with contextlib.suppress(asyncio.CancelledError):
+        await reader
+    closed_when_cancelled: Final = upstream_body.closed
+    upstream_body.released.set()
+    return closed_when_cancelled
+
+
+def test_cancelling_async_for_over_a_sync_generate_content_stream_closes_the_provider_stream(
+    _httpx_transport: None,
+):
+    upstream_body: Final = _HeldUpstream(_LONG_CHAT_SSE.split("\n\n")[0].encode() + b"\n\n")
+
+    with respx.mock() as upstream:
+        upstream.post("http://upstream.test/v1/chat/completions").mock(
+            return_value=httpx.Response(200, headers={"content-type": "text/event-stream"}, stream=upstream_body)
+        )
+        stream: Final = generate_content_stream(
+            model="openai/gpt-5.4-mini", contents=_WEATHER_CONTENTS, api_base="http://upstream.test/v1", api_key="k"
+        )
+        try:
+            closed_when_cancelled: Final = asyncio.run(_cancel_async_for_while_the_provider_holds(stream, upstream_body))
+        finally:
+            upstream_body.released.set()
+
+    assert closed_when_cancelled
+
+
+async def _read_with_async_for(stream: object) -> tuple[bytes, ...]:
+    return tuple([frame async for frame in stream])
+
+
+def test_a_pod_leased_sync_generate_content_stream_reads_with_async_for_and_releases_its_lease(
+    _httpx_transport: None,
+):
+    store: Final = RouterPodSessionStore()
+    pods: Final = ("first", "second")
+    held: Final = store.reserve("pool", "held", pods, 0, "held")
+    assert isinstance(held, PodReservation)
+    lease: Final = PodAttemptLease(store, held)
+    core: Final = RustCore.build(build_router_config(MappingProxyType({"model_list": []})), python_host)
+    attempt: Final = StreamAttempt(
+        core=core,
+        op="generate_content_stream",
+        request=MappingProxyType({"model": "chat"}),
+        kwargs=MappingProxyType({"stream": True}),
+        group="chat",
+        order=None,
+        depth=0,
+        level=0,
+        deployment_id=None,
+        attempted_retries=0,
+        pod_lease=lease,
+    )
+    try:
+        with respx.mock() as upstream:
+            upstream.post("http://upstream.test/v1/chat/completions").respond(
+                text=_CHAT_SSE, headers={"content-type": "text/event-stream"}
+            )
+            stream: Final = generate_content_stream(
+                model="openai/gpt-5.4-mini", contents=_WEATHER_CONTENTS, api_base="http://upstream.test/v1", api_key="k"
+            )
+            leased: Final = open_attempt_stream_sync(attempt, stream, None)
+            frames: Final = asyncio.run(_read_with_async_for(leased))
+    finally:
+        core.retire()
+
+    assert lease.transferred
+    assert _generate_content_payloads(frames)[-1]["candidates"][0]["finishReason"] == "STOP"
+    after: Final = store.reserve("pool", "after", pods, 0, "after")
+    assert isinstance(after, PodReservation)
+    assert after.ip == held.ip
+
+
+class _OpenProviderStream:
+    def __init__(self) -> None:
+        self.closed = False
+
+    def __iter__(self) -> Iterator[litellm.GenericStreamingChunk]:
+        return self
+
+    def __next__(self) -> litellm.GenericStreamingChunk:
+        return litellm.GenericStreamingChunk(
+            text="word ", tool_use=None, is_finished=False, finish_reason="", index=0, usage=None
+        )
+
+    def close(self) -> None:
+        self.closed = True
+
+
+class _OpenStreamLLM(CustomLLM):
+    def __init__(self, stream: _OpenProviderStream) -> None:
+        super().__init__()
+        self._stream: Final = stream
+
+    def streaming(self, **kwargs: object) -> Iterator[litellm.GenericStreamingChunk]:
+        return self._stream
+
+
+def test_dropping_a_half_read_sync_generate_content_stream_closes_the_provider_stream(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    provider_stream: Final = _OpenProviderStream()
+    monkeypatch.setattr(
+        litellm,
+        "custom_provider_map",
+        [{"provider": "open_stream_test", "custom_handler": _OpenStreamLLM(provider_stream)}],
+    )
+    monkeypatch.setattr(litellm, "_custom_providers", [*litellm._custom_providers])
+    monkeypatch.setattr(litellm, "provider_list", [*litellm.provider_list])
+    litellm.utils.custom_llm_setup()
+
+    first_frame: Final = next(generate_content_stream(model="open_stream_test/m", contents=_WEATHER_CONTENTS))
+    gc.collect()
+
+    assert first_frame.startswith(b"data: ")
+    assert provider_stream.closed
+
+
+def test_sync_generate_content_stream_answers_a_full_response_when_the_completion_is_not_streamed():
+    result: Final = generate_content_stream(
+        model="hosted_vllm/grok",
+        contents=_WEATHER_CONTENTS,
+        api_base="http://upstream.test/v1",
+        api_key="k",
+        mock_response=_CHAT_BODY,
+    )
+
+    assert result["candidates"][0]["content"]["parts"] == [{"text": "144"}]
+
