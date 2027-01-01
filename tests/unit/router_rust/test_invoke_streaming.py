@@ -798,7 +798,7 @@ async def test_a_streamed_fallback_that_also_fails_logs_with_the_request_ids(
     host.answer("openai/b", rate_limit())
     stream: Final = await _complete_correlated(_core_falling_back(host), "1", stream=True)
 
-    with pytest.raises(Exception):  # noqa: B017  # which error the stream ends on is not what this test is about
+    with pytest.raises(RateLimitError):
         await collect_texts(stream)
 
     failed: Final = tuple(line for line in correlated_router_lines() if "allback also failed" in line[0])
