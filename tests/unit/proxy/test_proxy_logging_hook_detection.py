@@ -1887,6 +1887,14 @@ class _MasksThroughApplyGuardrail(CustomGuardrail):
         return {**inputs, "texts": [text.replace("alice@example.com", "[MASKED]") for text in inputs.get("texts", [])]}
 
 
+class _MasksSearchQueries(CustomLogger):
+    async def async_post_call_success_hook(self, data, user_api_key_dict, response):
+        fields = response.choices[0].message.provider_specific_fields
+        queries = fields["web_search_queries"]
+        fields["web_search_queries"] = [query.replace("alice@example.com", "[MASKED]") for query in queries]
+        return response
+
+
 class _MasksResponsesOutput(CustomLogger):
     async def async_post_call_success_hook(self, data, user_api_key_dict, response):
         for part in (part for item in response.output for part in getattr(item, "content", None) or ()):
@@ -1897,7 +1905,7 @@ class _MasksResponsesOutput(CustomLogger):
 _PAUSED_STOP_DETAILS: Final = {"type": "max_tokens", "resumption": {"type": "available", "token": "state"}}
 
 
-def _paused_chat_answer(content="Step one.", cut_off_blocks=None):
+def _paused_chat_answer(content="Step one.", cut_off_blocks=None, extra_fields=None):
     from litellm.types.utils import Choices, Message, ModelResponse
 
     return ModelResponse(
@@ -1912,6 +1920,7 @@ def _paused_chat_answer(content="Step one.", cut_off_blocks=None):
                         "stop_details": copy.deepcopy(_PAUSED_STOP_DETAILS),
                         "incomplete_content": cut_off_blocks
                         or [{"type": "incomplete_text", "text": " Then mail alice@example.com"}],
+                        **(extra_fields or {}),
                     },
                 ),
             )
@@ -2034,6 +2043,18 @@ async def test_a_masking_apply_guardrail_beside_a_logger_hook_masks_the_cut_off_
     ]
     assert message.provider_specific_fields["stop_details"] == _PAUSED_STOP_DETAILS
     assert answer._hidden_params["additional_headers"] == {"x-checked": "yes"}
+
+
+@pytest.mark.asyncio
+async def test_a_hook_edit_outside_the_answer_text_survives_when_a_paused_answer_gets_its_token_back(monkeypatch):
+    answer = await _checked_paused_answer(
+        monkeypatch,
+        [_MasksSearchQueries()],
+        _paused_chat_answer(extra_fields={"web_search_queries": ["mail alice@example.com"]}),
+    )
+
+    _assert_paused_answer_kept(answer)
+    assert answer.choices[0].message.provider_specific_fields["web_search_queries"] == ["mail [MASKED]"]
 
 
 _PAUSED_RESPONSES_CUT_OFF_BLOCKS: Final = [

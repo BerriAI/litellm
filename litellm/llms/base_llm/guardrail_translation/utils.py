@@ -489,16 +489,36 @@ def _has_field(holder: object, field: str) -> bool:
     return field in holder if isinstance(holder, dict) else hasattr(holder, field)
 
 
-def _paused_fields(paused: object, fold: _Fold) -> tuple[_PausedField, ...]:
-    return tuple(
-        _PausedField(field, copy.deepcopy(stream_item_field(paused, field)), _has_field(paused, field))
-        for field in _ordinary_cut_off_fields(paused, fold)
+def _resumable_provider_fields(checked: object, paused_fields: Mapping[object, object]) -> Mapping[object, object]:
+    checked_fields: Final = _dict_or_none(stream_item_field(checked, "provider_specific_fields")) or {}
+    paused_stop_details: Final = _dict_or_none(paused_fields.get("stop_details"))
+    checked_stop_details: Final = _dict_or_none(checked_fields.get("stop_details")) or paused_stop_details
+    resumption: Final = (
+        {"stop_details": {**checked_stop_details, "resumption": copy.deepcopy(paused_stop_details["resumption"])}}
+        if paused_stop_details is not None and checked_stop_details is not None and "resumption" in paused_stop_details
+        else {}
     )
+    return {
+        **checked_fields,
+        "incomplete_content": copy.deepcopy(paused_fields.get("incomplete_content")),
+        **resumption,
+    }
+
+
+def _paused_fields(checked: object, paused: object, fold: _Fold) -> tuple[_PausedField, ...]:
+    fields: Final = _cut_off_fields(paused)
+    if fields is None:
+        return ()
+    answer: Final = tuple(
+        _PausedField(field, copy.deepcopy(stream_item_field(paused, field)), _has_field(paused, field))
+        for field in fold(paused, fields)
+    )
+    return (*answer, _PausedField("provider_specific_fields", dict(_resumable_provider_fields(checked, fields)), True))
 
 
 def _paused_field_writes(restored: object, paused: object) -> Iterator[tuple[object, _PausedField]]:
     for (holder, fold), (paused_holder, _) in zip(_answer_holders(restored), _answer_holders(paused), strict=False):
-        for field in _paused_fields(paused_holder, fold):
+        for field in _paused_fields(holder, paused_holder, fold):
             yield holder, field
 
 
