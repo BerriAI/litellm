@@ -224,6 +224,7 @@ azureAIGPT5Config: Final = AzureAIGPT5Config()
 
 _REASONING_EFFORT: Final = "reasoning_effort"
 _LEVELS_LEFT_TO_THE_MODEL: Final = frozenset(("default", "auto"))
+_SAMPLING_PARAMS: Final = ("logprobs", "top_logprobs", "top_p")
 
 
 def _catalog_row(key: str) -> Mapping[str, object] | None:
@@ -400,12 +401,28 @@ class AzureAIStudioConfig(OpenAIConfig):
         name: Final = base_model.rsplit("/", 1)[-1]
         return name if azureAIGPT5Config.is_model_gpt_5_model(name) else None
 
+    @staticmethod
+    def sampling_base_model(model: str, base_model: str | None) -> str | None:
+        """The gpt-5-family base_model of a deployment with a gpt-5 name LiteLLM has no entry for, such as
+        gpt-5.4-prod. Such a deployment accepts the logprobs, top_logprobs, and top_p its base_model offers."""
+        if (
+            base_model is None
+            or not azureAIGPT5Config.is_model_gpt_5_model(model)
+            or has_catalog_entry(model, "azure_ai")
+        ):
+            return None
+        name: Final = base_model.rsplit("/", 1)[-1]
+        return name if azureAIGPT5Config.is_model_gpt_5_model(name) else None
+
     def params_from_base_model(self, model: str, base_model: str) -> tuple[str, ...]:
         """The params a base_model adds to a deployment's own: only those the deployment's request carries,
         since the request keeps the deployment name's shape."""
         base_model_params: Final = tuple(self.get_supported_openai_params(base_model))
         carried: Final = frozenset(
-            azureAIGPT5Config.supported_openai_params(model, refuses_tool_choice=lambda _: False)
+            (
+                *azureAIGPT5Config.supported_openai_params(model, refuses_tool_choice=lambda _: False),
+                *(_SAMPLING_PARAMS if self.sampling_base_model(model, base_model) else ()),
+            )
             if azureAIGPT5Config.is_model_gpt_5_model(model)
             else (
                 *cast(  # cast-ok: OpenAIConfig returns parameter names but leaves the list elements untyped
@@ -479,6 +496,19 @@ class AzureAIStudioConfig(OpenAIConfig):
     ) -> dict[str, object]:  # mutable-ok: OpenAIConfig.map_openai_params signature
         detection_model: Final = self.gpt_5_base_model(model, base_model) or model
         if azureAIGPT5Config.is_model_gpt_5_model(detection_model):
+            unsent: Final = (
+                [param for param in _SAMPLING_PARAMS if param in non_default_params]
+                if self.sampling_base_model(model, base_model)
+                else []
+            )
+            if unsent:
+                verbose_logger.warning(
+                    "azure_ai/%s takes %s from its base_model %s but its request does not carry them, "
+                    "so they are not sent. Name the deployment after its model to send them.",
+                    model,
+                    unsent,
+                    base_model,
+                )
             return azureAIGPT5Config.map_openai_params(
                 non_default_params=non_default_params,
                 optional_params=optional_params,
