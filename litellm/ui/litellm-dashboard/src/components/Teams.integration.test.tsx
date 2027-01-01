@@ -53,7 +53,9 @@ describe("Teams creation integration", () => {
   it("defaults Lens tracing on without stamping a team override", async () => {
     renderWithProviders(<Teams accessToken="sk-session-test" userID="test-admin" userRole="Admin" premiumUser />);
     fireEvent.click(screen.getAllByRole("button", { name: /create team/i })[0]);
-    const toggle = screen.getByRole("switch", { name: "Lens" });
+    expect(screen.queryByRole("switch", { name: "Lens" })).not.toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: /logging settings/i }));
+    const toggle = await screen.findByRole("switch", { name: "Lens" });
     await waitFor(() => expect(toggle).not.toHaveAttribute("aria-disabled", "true"));
     expect(toggle).toBeChecked();
     fireEvent.change(screen.getByLabelText(/team name/i), { target: { value: "Tracing team" } });
@@ -69,7 +71,9 @@ describe("Teams creation integration", () => {
   it("sends an explicit Lens tracing opt-out in team metadata", async () => {
     renderWithProviders(<Teams accessToken="sk-session-test" userID="test-admin" userRole="Admin" premiumUser />);
     fireEvent.click(screen.getAllByRole("button", { name: /create team/i })[0]);
-    const toggle = screen.getByRole("switch", { name: "Lens" });
+    expect(screen.queryByRole("switch", { name: "Lens" })).not.toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: /logging settings/i }));
+    const toggle = await screen.findByRole("switch", { name: "Lens" });
     await waitFor(() => expect(toggle).not.toHaveAttribute("aria-disabled", "true"));
     fireEvent.click(toggle);
     fireEvent.change(screen.getByLabelText(/team name/i), { target: { value: "Tracing off team" } });
