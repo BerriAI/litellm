@@ -147,7 +147,8 @@ def _reconstruct_ui_where_from_sql(sql_query, params):
         code = re.search(r"error_code'(?:, 128\))? = \$(\d+)", cond)
         msg = re.search(r"error_message' LIKE \$(\d+)", cond)
         credential = re.fullmatch(r"metadata->>'used_client_oauth_token' = \$(\d+)", cond)
-        sess = re.fullmatch(r"session_id LIKE \$(\d+)", cond)
+        sess = re.fullmatch(r"session_id = \$(\d+)", cond)
+        sess_like = re.fullmatch(r"session_id LIKE \$(\d+)", cond)
         status = re.fullmatch(r"status = \$(\d+)", cond)
         api_key_not_in = re.fullmatch(r"api_key NOT IN \(\$(\d+), \$(\d+)\)", cond)
         api_key_any = re.fullmatch(r"api_key = ANY\(\$(\d+)::text\[\]\)", cond)
@@ -177,7 +178,9 @@ def _reconstruct_ui_where_from_sql(sql_query, params):
             elif "acreate_batch" in cond:
                 where["span_type"] = "batch"
         elif sess:
-            where["session_id"] = {"contains": str(params[int(sess.group(1)) - 1]).strip("%")}
+            where["session_id"] = {"equals": params[int(sess.group(1)) - 1]}
+        elif sess_like:
+            where["session_id"] = {"contains": str(params[int(sess_like.group(1)) - 1]).strip("%")}
         elif status:
             where["status"] = {"equals": params[int(status.group(1)) - 1]}
         elif api_key_any:
@@ -344,6 +347,13 @@ def make_ui_spend_logs_mock_prisma(
             if "COUNT(*)" in sql_query:
                 cap_plus_one = params[-1]
                 return [{"total_count": min(total, cap_plus_one)}]
+            if "AS session_logs" in sql_query:
+                session_rows, caller_filters = sql_query.split("AS session_logs", 1)
+                probe_where = {
+                    **_reconstruct_ui_where_from_sql(session_rows, params),
+                    **_reconstruct_ui_where_from_sql(caller_filters, params),
+                }
+                return filter_fn(probe_where)[:1]
             if "unnest(" in sql_query:
                 return [
                     row
@@ -1187,9 +1197,10 @@ async def test_ui_view_spend_logs_search_with_user_filter_is_not_narrowed_to_the
     [
         ("session-filter-demo-1", {"req1", "req2"}),
         ("session-filter-demo-2", {"req3"}),
-        ("session-filter", {"req1", "req2", "req3"}),
-        ("demo", {"req1", "req2", "req3"}),
+        ("session-filter-demo", {"req1", "req2", "req3", "req5"}),
+        ("demo", {"req1", "req2", "req3", "req5"}),
         ("no-such-session", set()),
+        ("", {"req1", "req2", "req3", "req4", "req5"}),
     ],
 )
 async def test_ui_view_spend_logs_with_session_id(client, monkeypatch, session_id_query, expected_request_ids):
@@ -1210,12 +1221,15 @@ async def test_ui_view_spend_logs_with_session_id(client, monkeypatch, session_i
         make_log("req2", "session-filter-demo-1"),
         make_log("req3", "session-filter-demo-2"),
         make_log("req4", "unrelated-abc"),
+        make_log("req5", "session-filter-demo-10"),
     ]
 
     def filter_by_session(where):
         session_filter = where.get("session_id")
         if session_filter is None:
             return mock_spend_logs
+        if "equals" in session_filter:
+            return [log for log in mock_spend_logs if session_filter["equals"] == log["session_id"]]
         return [log for log in mock_spend_logs if session_filter["contains"] in log["session_id"]]
 
     monkeypatch.setattr(
@@ -1240,6 +1254,60 @@ async def test_ui_view_spend_logs_with_session_id(client, monkeypatch, session_i
     assert data["total"] == len(expected_request_ids)
     assert {log["request_id"] for log in data["data"]} == expected_request_ids
     assert all(session_id_query in log["session_id"] for log in data["data"])
+
+
+@pytest.mark.asyncio
+async def test_ui_view_spend_logs_session_id_matches_exactly_only_a_session_the_caller_can_see(client, monkeypatch):
+    def make_log(request_id, user, session_id):
+        return {
+            "id": f"log-{request_id}",
+            "request_id": request_id,
+            "api_key": "sk-test-key",
+            "user": user,
+            "session_id": session_id,
+            "spend": 0.05,
+            "startTime": datetime.datetime.now(timezone.utc).isoformat(),
+            "model": "gpt-4",
+        }
+
+    mock_spend_logs = [
+        make_log("own", "internal_user_1", "shared-session-77"),
+        make_log("foreign", "internal_user_2", "shared-session-7"),
+    ]
+
+    def filter_by_user_and_session(where):
+        session_filter = where.get("session_id", {})
+        return [
+            log
+            for log in mock_spend_logs
+            if where.get("user") in (None, log["user"])
+            and (
+                log["session_id"] == session_filter["equals"]
+                if "equals" in session_filter
+                else session_filter.get("contains", "") in log["session_id"]
+            )
+        ]
+
+    monkeypatch.setattr(
+        "litellm.proxy.proxy_server.prisma_client",
+        make_ui_spend_logs_mock_prisma(mock_spend_logs, filter_by_user_and_session),
+    )
+    app.dependency_overrides[ps.user_api_key_auth] = lambda: UserAPIKeyAuth(
+        user_role=LitellmUserRoles.INTERNAL_USER, user_id="internal_user_1"
+    )
+
+    try:
+        start_date, end_date = _default_date_range()
+        response = client.get(
+            "/spend/logs/ui",
+            params={"session_id": "shared-session-7", "start_date": start_date, "end_date": end_date},
+            headers={"Authorization": "Bearer sk-test"},
+        )
+    finally:
+        app.dependency_overrides.pop(ps.user_api_key_auth, None)
+
+    assert response.status_code == 200
+    assert [log["request_id"] for log in response.json()["data"]] == ["own"]
 
 
 # Mock spend logs with distinct values for sorting tests.

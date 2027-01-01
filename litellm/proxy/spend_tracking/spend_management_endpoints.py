@@ -2594,6 +2594,29 @@ def _build_spend_log_search_condition(
     return _SpendLogSearchCondition(sql=sql, params=(search, start_date, end_date))
 
 
+_SESSION_ID_PROBE_ROWS: Final = 1000
+
+
+async def _build_spend_log_session_condition(
+    prisma_client: PrismaClient,
+    session_id: str,
+    sql_conditions: Sequence[str],
+    sql_params: Sequence[object],
+    next_param_index: int,
+) -> _SpendLogSearchCondition:
+    exact_sql: Final = f"session_id = ${next_param_index}"
+    exact_probe: Final = (
+        f'SELECT 1 FROM (SELECT * FROM "LiteLLM_SpendLogs" WHERE {exact_sql} LIMIT {_SESSION_ID_PROBE_ROWS}) '
+        f"AS session_logs WHERE {' AND '.join(sql_conditions) or 'TRUE'} LIMIT 1"
+    )
+    if session_id and await _query_spend_logs(prisma_client, exact_probe, *sql_params, session_id):
+        return _SpendLogSearchCondition(sql=exact_sql, params=(session_id,))
+    like_escaped_session_id: Final = session_id.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+    return _SpendLogSearchCondition(
+        sql=f"session_id LIKE ${next_param_index}", params=(f"%{like_escaped_session_id}%",)
+    )
+
+
 @router.get(
     "/spend/logs/v2",
     tags=["Budget & Spend Tracking"],
@@ -2629,7 +2652,10 @@ async def ui_view_spend_logs(
     ),
     session_id: str | None = fastapi.Query(
         default=None,
-        description="Filter spend logs by session_id (partial string match)",
+        description=(
+            "Filter spend logs by session_id. A full session_id that has logs matches exactly, "
+            "and any other value is a partial string match"
+        ),
     ),
     team_id: str | None = fastapi.Query(
         default=None,
@@ -2964,28 +2990,6 @@ async def ui_view_spend_logs(
         sql_params: Final[list[object]] = [organization_ids] if organization_ids is not None else []
         p = len(sql_params) + 1
 
-        # Date range. Wrap the param side with `AT TIME ZONE 'UTC'` so comparison
-        # against the plain `timestamp` column does not depend on the DB session
-        # timezone (see #22529). Absent for a request_id-only lookup (see above).
-        if start_date_obj is not None and end_date_obj is not None and not search_owns_window:
-            sql_conditions.append(f"\"startTime\" >= (${p}::timestamptz AT TIME ZONE 'UTC')")
-            sql_params.append(start_date_obj)
-            p += 1
-            sql_conditions.append(f"\"startTime\" <= (${p}::timestamptz AT TIME ZONE 'UTC')")
-            sql_params.append(end_date_obj)
-            p += 1
-
-        if search is not None and start_date_obj is not None and end_date_obj is not None:
-            search_condition: Final = _build_spend_log_search_condition(
-                search=search,
-                start_date=start_date_obj,
-                end_date=end_date_obj,
-                next_param_index=p,
-            )
-            sql_conditions.append(search_condition.sql)
-            sql_params.extend(search_condition.params)
-            p += len(search_condition.params)  # rebind-ok: advances the file's shared $N placeholder counter
-
         # Equality filters - read effective values from where_conditions (post-authorization)
         for sql_col, wc_key in [
             ("team_id", "team_id"),
@@ -3016,10 +3020,34 @@ async def ui_view_spend_logs(
             p += len(scope_params)
 
         if session_id is not None and isinstance(session_id, str):
-            like_escaped_session_id: Final = session_id.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
-            sql_conditions.append(f"session_id LIKE ${p}")
-            sql_params.append(f"%{like_escaped_session_id}%")
+            session_condition: Final = await _build_spend_log_session_condition(
+                prisma_client, session_id, sql_conditions, sql_params, p
+            )
+            sql_conditions.append(session_condition.sql)
+            sql_params.extend(session_condition.params)
             p += 1
+
+        # Date range. Wrap the param side with `AT TIME ZONE 'UTC'` so comparison
+        # against the plain `timestamp` column does not depend on the DB session
+        # timezone (see #22529). Absent for a request_id-only lookup (see above).
+        if start_date_obj is not None and end_date_obj is not None and not search_owns_window:
+            sql_conditions.append(f"\"startTime\" >= (${p}::timestamptz AT TIME ZONE 'UTC')")
+            sql_params.append(start_date_obj)
+            p += 1
+            sql_conditions.append(f"\"startTime\" <= (${p}::timestamptz AT TIME ZONE 'UTC')")
+            sql_params.append(end_date_obj)
+            p += 1
+
+        if search is not None and start_date_obj is not None and end_date_obj is not None:
+            search_condition: Final = _build_spend_log_search_condition(
+                search=search,
+                start_date=start_date_obj,
+                end_date=end_date_obj,
+                next_param_index=p,
+            )
+            sql_conditions.append(search_condition.sql)
+            sql_params.extend(search_condition.params)
+            p += len(search_condition.params)  # rebind-ok: advances the file's shared $N placeholder counter
 
         scope_api_keys: Final = (
             await _scope_api_keys(
