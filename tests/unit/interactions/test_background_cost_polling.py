@@ -25,6 +25,7 @@ from litellm.interactions.background_cost_polling import (
 )
 from litellm.litellm_core_utils.core_helpers import get_litellm_metadata_from_kwargs
 from litellm.litellm_core_utils.litellm_logging import Logging as LitellmLogging
+from litellm.litellm_core_utils.litellm_logging import resolve_vertex_location_for_cost
 from litellm.proxy.spend_tracking.spend_tracking_utils import get_logging_payload
 from litellm.types.interactions import InteractionsAPIResponse
 from tests._support.clock_loops import AutojumpClockLoop
@@ -1114,6 +1115,15 @@ async def test_a_bill_settled_off_the_creating_worker_matches_the_creating_worke
 
     assert "team-a" in creator_row["request_tags"]
     assert rebuilt_row == creator_row
+
+
+def test_a_bill_settled_off_the_creating_worker_prices_the_vertex_location_the_create_was_sent_to(monkeypatch):
+    monkeypatch.setenv("VERTEXAI_LOCATION", "us-central1")
+    creator = _logging_obj(litellm_params={"vertex_location": "global"})
+
+    rebuilt = _rebuild_logging_obj(_create_context(creator, "vertex_ai"))
+
+    assert resolve_vertex_location_for_cost("vertex_ai", rebuilt.litellm_params, None, None) == "global"
 
 
 class _ClaimAnswersOnlyAfterTheLastFetch:

@@ -1609,8 +1609,30 @@ def _resent_without_drop_params(
     return _format_response(response, retried)
 
 
+def _asks_before_dropping_input(call: DecisionsCall, forwarded: DecisionsCall) -> bool:
+    return (
+        forwarded.ir_request.drop_params
+        and not call.ir_request.drop_params
+        and not call.ir_request.dropped_image_positions
+        and (has_json_input(call.ir_request.input) or has_file_input(call.ir_request.input))
+    )
+
+
 async def asend(call: DecisionsCall) -> DecisionsResponse | OpenAIDecisionResponse:
-    supported: Final = _checked_images(_without_a_drop_params_the_server_refuses(await _awith_global_drop_params(call)))
+    forwarded: Final = _without_a_drop_params_the_server_refuses(await _awith_global_drop_params(call))
+    if not _asks_before_dropping_input(call, forwarded):
+        return await _asend(call, forwarded)
+    started: Final = time.monotonic()
+    try:
+        return await _asend(call, _without_drop_params(forwarded))
+    except Exception as error:
+        if not forwarded.provider_config.asks_for_drop_params(error):
+            raise
+    return await _asend(call, replace(forwarded, timeout=_time_left(forwarded.timeout, started)))
+
+
+async def _asend(call: DecisionsCall, sent: DecisionsCall) -> DecisionsResponse | OpenAIDecisionResponse:
+    supported: Final = _checked_images(sent)
     inlined: Final = _checked_inlined_images(await _async_with_remote_images_inlined(supported))
     started: Final = time.monotonic()
     try:
@@ -1625,7 +1647,20 @@ async def asend(call: DecisionsCall) -> DecisionsResponse | OpenAIDecisionRespon
 
 
 def send(call: DecisionsCall) -> DecisionsResponse | OpenAIDecisionResponse:
-    supported: Final = _checked_images(_without_a_drop_params_the_server_refuses(_with_global_drop_params(call)))
+    forwarded: Final = _without_a_drop_params_the_server_refuses(_with_global_drop_params(call))
+    if not _asks_before_dropping_input(call, forwarded):
+        return _send(call, forwarded)
+    started: Final = time.monotonic()
+    try:
+        return _send(call, _without_drop_params(forwarded))
+    except Exception as error:
+        if not forwarded.provider_config.asks_for_drop_params(error):
+            raise
+    return _send(call, replace(forwarded, timeout=_time_left(forwarded.timeout, started)))
+
+
+def _send(call: DecisionsCall, sent: DecisionsCall) -> DecisionsResponse | OpenAIDecisionResponse:
+    supported: Final = _checked_images(sent)
     inlined: Final = _checked_inlined_images(_with_remote_images_inlined(supported))
     started: Final = time.monotonic()
     try:

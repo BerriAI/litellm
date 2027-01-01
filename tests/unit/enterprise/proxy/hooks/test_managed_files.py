@@ -8321,6 +8321,134 @@ async def test_image_edit_naming_64_distinct_files_is_not_rejected_for_size() ->
     assert _REQUEST_KWARGS.validate_python(result)["images"] == data["images"]
 
 
+_STORED_PDF: Final = b"%PDF-1.4 stored by the proxy, never uploaded to a provider"
+_STORED_PDF_DATA_URI: Final = "data:application/pdf;base64," + base64.b64encode(_STORED_PDF).decode()
+_CHAT_API_BASE: Final = "https://llm.example.test/v1"
+
+
+class _InMemoryBlobStorage:
+    def __init__(self) -> None:
+        self.objects: dict[str, bytes] = {}
+
+    async def upload_file(
+        self,
+        file_content: bytes,
+        filename: str,
+        content_type: str,
+        path_prefix: str | None = None,
+        file_naming_strategy: str = "uuid",
+    ) -> str:
+        url: Final = f"https://account.blob.core.windows.net/files/{len(self.objects)}-{filename}"
+        self.objects[url] = file_content
+        return url
+
+    async def download_file(self, storage_url: str) -> bytes:
+        return self.objects[storage_url]
+
+
+class _PrismaShapedManagedFileRow:
+    def __init__(self, create: Mapping[str, object]) -> None:
+        self._fields: Final = {
+            **create,
+            "model_mappings": json.loads(cast(str, create["model_mappings"])),
+            "file_object": json.loads(cast(str, create["file_object"])),
+        }
+        for key, value in self._fields.items():
+            setattr(self, key, value)
+
+    def model_dump(self) -> dict[str, object]:
+        return dict(self._fields)
+
+
+class _PrismaShapedManagedFileTable:
+    def __init__(self) -> None:
+        self.rows: dict[str, _PrismaShapedManagedFileRow] = {}
+
+    async def upsert(
+        self, where: Mapping[str, str], data: Mapping[str, Mapping[str, object]]
+    ) -> _PrismaShapedManagedFileRow:
+        self.rows[where["unified_file_id"]] = _PrismaShapedManagedFileRow(data["create"])
+        return self.rows[where["unified_file_id"]]
+
+    async def find_first(self, where: Mapping[str, str]) -> _PrismaShapedManagedFileRow | None:
+        return self.rows.get(where["unified_file_id"])
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("_respx_sees_provider_calls")
+@pytest.mark.parametrize("model", ["gpt-4.1", "my-vertex-chat-model", "gemini-2.5-pro"])
+@respx.mock
+async def test_chat_completion_sends_a_target_storage_file_inline_whatever_the_model_is_called(model: str) -> None:
+    import litellm
+    from litellm.proxy.openai_files_endpoints.storage_backend_service import StorageBackendFileService
+
+    storage: Final = _InMemoryBlobStorage()
+    hook: Final = PROXY_LiteLLMManagedFiles(
+        internal_usage_cache=DualCache(),
+        prisma_client=MagicMock(db=MagicMock(litellm_managedfiletable=_PrismaShapedManagedFileTable())),
+    )
+    user: Final = UserAPIKeyAuth(user_id="test-user", parent_otel_span=None)
+    chat_route: Final = respx.post(f"{_CHAT_API_BASE}/chat/completions").respond(
+        json={
+            "id": "chatcmpl-1",
+            "object": "chat.completion",
+            "created": 0,
+            "model": model,
+            "choices": [{"index": 0, "message": {"role": "assistant", "content": "ok"}, "finish_reason": "stop"}],
+            "usage": {"prompt_tokens": 1, "completion_tokens": 1, "total_tokens": 2},
+        }
+    )
+
+    with (
+        patch("litellm.proxy.openai_files_endpoints.storage_backend_service.get_storage_backend", return_value=storage),
+        patch("litellm_enterprise.proxy.hooks.managed_files.get_storage_backend", return_value=storage),
+    ):
+        uploaded: Final = await StorageBackendFileService.upload_file_to_storage_backend(
+            file_data={
+                "filename": "report.pdf",
+                "content": _STORED_PDF,
+                "content_type": "application/pdf",
+                "headers": {},
+            },
+            target_storage="azure_storage",
+            target_model_names=[model],
+            purpose="user_data",
+            proxy_logging_obj=MagicMock(get_proxy_hook=MagicMock(return_value=hook)),
+            user_api_key_dict=user,
+        )
+        data: Final = await hook.async_pre_call_hook(
+            user_api_key_dict=user,
+            cache=DualCache(),
+            data={
+                "model": model,
+                "messages": [
+                    {
+                        "role": "user",
+                        "content": [
+                            {"type": "text", "text": "Summarise the attached report."},
+                            {"type": "file", "file": {"file_id": uploaded.id}},
+                        ],
+                    }
+                ],
+            },
+            call_type="acompletion",
+        )
+
+    await litellm.acompletion(
+        model=f"openai/{model}",
+        api_base=_CHAT_API_BASE,
+        api_key="provider-key",
+        messages=data["messages"],
+        model_file_id_mapping=data["model_file_id_mapping"],
+        model_info={"id": "deployment-1"},
+    )
+
+    sent_file: Final = json.loads(chat_route.calls[0].request.content)["messages"][0]["content"][1]["file"]
+    assert sent_file["file_data"] == _STORED_PDF_DATA_URI
+    assert sent_file["filename"] == "report.pdf"
+    assert "file_id" not in sent_file
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize("update_kind", ["add", "replace"])
 @pytest.mark.parametrize(
