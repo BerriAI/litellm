@@ -3,8 +3,8 @@ export type Span = { readonly left: number; readonly right: number };
 export const scrollToReveal = (strip: Span, tab: Span, startMargin: number, endMargin: number): number => {
   const pastEnd = tab.right + endMargin - strip.right;
   const pastStart = strip.left - (tab.left - startMargin);
-  if (pastEnd > 0) return Math.min(pastEnd, -pastStart);
-  if (pastStart > 0) return -pastStart;
+  if (pastEnd > 0) return Math.min(pastEnd, tab.left - strip.left);
+  if (pastStart > 0) return -Math.min(pastStart, strip.right - tab.right);
   return 0;
 };
 

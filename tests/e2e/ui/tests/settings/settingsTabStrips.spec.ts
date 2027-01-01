@@ -6,6 +6,7 @@ import { navigateToPage } from "../../helpers/navigation";
 
 const END_FADE_PX = 40;
 const STRIP_WIDTH_PX = 360;
+const NARROW_STRIP_WIDTH_PX = 250;
 
 type TabUnderFade = { name: string; x: number; y: number };
 
@@ -67,37 +68,39 @@ test.describe("Settings tab strips", () => {
   test.use({ storageState: ADMIN_STORAGE_PATH, viewport: { width: 800, height: 900 } });
 
   for (const { page: settingsPage, title, oneTab } of strips) {
-    test(`a mouse alone reaches every ${title} tab when the strip is wider than the page`, async ({ page }) => {
-      await navigateToPage(page, settingsPage);
-      const strip = page.getByRole("tablist").filter({ has: page.getByRole("tab", { name: oneTab, exact: true }) });
-      const tabs = strip.getByRole("tab");
-      await expect(tabs.first()).toBeVisible();
-      await strip.evaluate((list, width) => {
-        list.style.maxWidth = `${width}px`;
-      }, STRIP_WIDTH_PX);
-      expect(
-        await firstTabUnderEndFade(strip),
-        `some ${title} tab should start under the end fade in a ${STRIP_WIDTH_PX}px strip`,
-      ).not.toBeNull();
+    for (const stripWidth of [STRIP_WIDTH_PX, NARROW_STRIP_WIDTH_PX]) {
+      test(`a mouse alone reaches every ${title} tab in a ${stripWidth}px strip`, async ({ page }) => {
+        await navigateToPage(page, settingsPage);
+        const strip = page.getByRole("tablist").filter({ has: page.getByRole("tab", { name: oneTab, exact: true }) });
+        const tabs = strip.getByRole("tab");
+        await expect(tabs.first()).toBeVisible();
+        await strip.evaluate((list, width) => {
+          list.style.maxWidth = `${width}px`;
+        }, stripWidth);
+        expect(
+          await firstTabUnderEndFade(strip),
+          `some ${title} tab should start under the end fade in a ${stripWidth}px strip`,
+        ).not.toBeNull();
 
-      const tabCount = await tabs.count();
-      for (let clicks = 0; clicks < tabCount; clicks++) {
-        const edgeTab = await firstTabUnderEndFade(strip);
-        if (!edgeTab) break;
-        await page.mouse.click(edgeTab.x, edgeTab.y);
-        const clicked = strip.getByRole("tab", { name: edgeTab.name, exact: true });
-        await expect(clicked).toHaveAttribute("aria-selected", "true");
+        const tabCount = await tabs.count();
+        for (let clicks = 0; clicks < tabCount; clicks++) {
+          const edgeTab = await firstTabUnderEndFade(strip);
+          if (!edgeTab) break;
+          await page.mouse.click(edgeTab.x, edgeTab.y);
+          const clicked = strip.getByRole("tab", { name: edgeTab.name, exact: true });
+          await expect(clicked).toHaveAttribute("aria-selected", "true");
+          await expect
+            .poll(() => isClearOfEndFade(strip, clicked), { message: `${edgeTab.name} ends clear of the end fade` })
+            .toBe(true);
+        }
+
         await expect
-          .poll(() => isClearOfEndFade(strip, clicked), { message: `${edgeTab.name} ends clear of the end fade` })
+          .poll(() => isClearOfEndFade(strip, tabs.last()), {
+            message: `the last ${title} tab ends clear of the end fade`,
+          })
           .toBe(true);
-      }
-
-      await expect
-        .poll(() => isClearOfEndFade(strip, tabs.last()), {
-          message: `the last ${title} tab ends clear of the end fade`,
-        })
-        .toBe(true);
-    });
+      });
+    }
 
     test(`a double-click on a ${title} tab under the end fade opens that tab`, async ({ page }) => {
       await navigateToPage(page, settingsPage);
@@ -112,7 +115,10 @@ test.describe("Settings tab strips", () => {
 
       await page.mouse.dblclick(edgeTab.x, edgeTab.y);
 
-      await expect(strip.getByRole("tab", { name: edgeTab.name, exact: true })).toHaveAttribute("aria-selected", "true");
+      await expect(strip.getByRole("tab", { name: edgeTab.name, exact: true })).toHaveAttribute(
+        "aria-selected",
+        "true",
+      );
     });
   }
 });
