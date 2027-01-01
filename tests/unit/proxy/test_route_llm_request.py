@@ -7,7 +7,7 @@ import threading
 import weakref
 from collections.abc import Awaitable, Callable, Coroutine, Iterator, Mapping
 from datetime import datetime, timezone
-from types import SimpleNamespace
+from types import MappingProxyType, SimpleNamespace
 from typing import Final, cast
 from unittest.mock import MagicMock
 from uuid import uuid4
@@ -22,7 +22,9 @@ from fastapi import HTTPException
 import litellm
 from litellm._logging import verbose_proxy_logger
 from litellm.caching.caching import Cache, DualCache
+from litellm.integrations.custom_guardrail import CustomGuardrail
 from litellm.integrations.custom_logger import CustomLogger
+from litellm.litellm_core_utils.core_helpers import get_litellm_metadata_from_kwargs
 from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLoggingObj
 from litellm.litellm_core_utils.logging_worker import GLOBAL_LOGGING_WORKER
 from litellm.proxy._types import UserAPIKeyAuth
@@ -45,6 +47,7 @@ from litellm.router_strategy.adaptive_router.config import (
     ADAPTIVE_ROUTER_CHOSEN_MODEL_KEY,
     ADAPTIVE_ROUTER_RESPONSE_HEADER,
 )
+from litellm.types.guardrails import GuardrailEventHooks
 from litellm.types.router import RouterErrors, RouterGeneralSettings, RouterRateLimitError
 from tests.unit.proxy.router_entry_point_stubs import route_entry_points_to_stubs
 
@@ -3522,6 +3525,58 @@ async def test_user_config_deployment_with_an_unbalanceable_top_level_metric_get
 @pytest.mark.asyncio
 async def test_user_config_with_only_an_unbalanceable_limit_is_still_served(unbalanceable: dict[str, float]) -> None:
     assert await _user_config_answers([_answering_deployment("only", **unbalanceable)], requests=3) == {"only"}
+
+
+class _LoggedMetadataRecorder(_SuccessRecorder):
+    def __init__(self) -> None:
+        super().__init__()
+        self.request_metadata: Final[list[object]] = []
+
+    async def async_log_success_event(self, kwargs, response_obj, start_time, end_time):
+        self.request_metadata.append(dict(get_litellm_metadata_from_kwargs(kwargs)))
+        await super().async_log_success_event(kwargs, response_obj, start_time, end_time)
+
+
+_PROXY_SET_METADATA: Final = MappingProxyType(
+    {
+        "tags": ["key-tag"],
+        "guardrails": ["key-guard"],
+        "requester_ip_address": "10.0.0.1",
+        "user_agent": "OpenAI/Python 2.33.0",
+        "agent_id": "key-agent",
+    }
+)
+
+
+@pytest.mark.parametrize("default_name", ["metadata", "litellm_metadata"])
+@pytest.mark.asyncio
+async def test_a_user_config_object_default_keeps_the_metadata_the_proxy_set(
+    monkeypatch: pytest.MonkeyPatch, default_name: str
+) -> None:
+    recorder: Final = _LoggedMetadataRecorder()
+    monkeypatch.setattr(litellm, "callbacks", [recorder])
+    data: Final = {
+        "model": "qa-mini",
+        "messages": [{"role": "user", "content": "hi"}],
+        "metadata": dict(_PROXY_SET_METADATA),
+        "user_config": {
+            "model_list": [_mock_deployment("qa-mini")],
+            "default_litellm_params": {default_name: dict.fromkeys(_PROXY_SET_METADATA, {"k": "v"})},
+        },
+    }
+
+    await (await route_request(data, None, None, "acompletion"))
+    await asyncio.wait_for(recorder.logged.wait(), timeout=10)
+
+    logged: Final = recorder.standard_logging_objects[-1]
+    assert isinstance(logged, dict), logged
+    post_call_guardrail: Final = CustomGuardrail(guardrail_name="key-guard", event_hook=GuardrailEventHooks.post_call)
+    logged_metadata: Final = recorder.request_metadata[-1]
+    assert {key: logged_metadata.get(key) for key in _PROXY_SET_METADATA if key != "guardrails"} == {
+        key: value for key, value in _PROXY_SET_METADATA.items() if key != "guardrails"
+    }
+    assert logged["request_tags"] == ["key-tag"]
+    assert post_call_guardrail.should_run_guardrail(data=data, event_type=GuardrailEventHooks.post_call)
 
 
 @pytest.mark.asyncio

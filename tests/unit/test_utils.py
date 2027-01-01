@@ -12811,6 +12811,18 @@ def test_validate_user_messages_invalid_content_type():
             "expected": [],
         },
         {
+            "name": "string_requester_metadata",
+            "callbacks": [CustomGuardrail(guardrail_name="test_guardrail", default_on=True)],
+            "kwargs": {"metadata": {"requester_metadata": "x"}},
+            "expected": ["test_guardrail"],
+        },
+        {
+            "name": "list_requester_metadata",
+            "callbacks": [CustomGuardrail(guardrail_name="test_guardrail", default_on=True)],
+            "kwargs": {"metadata": {"requester_metadata": ["a"]}},
+            "expected": ["test_guardrail"],
+        },
+        {
             "name": "none_callback",
             "callbacks": [
                 None,

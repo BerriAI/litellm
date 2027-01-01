@@ -829,12 +829,9 @@ def _same_v2_callback(existing: object, callback: object) -> bool:
     )
 
 
-class _SupportsGet(Protocol):
-    def get(self, key: str, /) -> object: ...
-
-
 def _metadata_field(metadata: object, key: str) -> object:
-    return require_attributes(metadata, _SupportsGet, "get").get(key) if metadata else None
+    fields: Final = as_str_mapping(metadata)
+    return None if fields is None else fields.get(key)
 
 
 def get_request_guardrails(kwargs: Mapping[str, object]) -> object:
