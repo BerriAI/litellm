@@ -72,7 +72,7 @@ class BaseCache(ABC):
         raise NotImplementedError
 
     async def disconnect(self) -> None:
-        raise NotImplementedError
+        return None
 
     async def test_connection(self) -> dict[str, str]:
         """

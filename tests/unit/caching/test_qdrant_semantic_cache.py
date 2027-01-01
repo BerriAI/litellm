@@ -4,7 +4,9 @@ import types
 from typing import Final
 from unittest.mock import AsyncMock, MagicMock, patch
 
+import httpx
 import pytest
+import respx
 
 from tests.unit.proxy.router_entry_point_stubs import route_entry_points_to_stubs
 
@@ -1097,3 +1099,234 @@ async def test_qdrant_entries_are_stored_as_json_so_a_large_hit_is_not_parsed_as
     assert json.loads(stored) == entry
     assert cache._get_cache_logic(stored) == entry
     assert cache._get_cache_logic(str(entry)) == entry, "an entry an older proxy wrote must still be a hit"
+
+
+QDRANT_TEST_BASE = "http://qdrant.test"
+RACE_COLLECTION_URL = f"{QDRANT_TEST_BASE}/collections/race_collection"
+
+
+def _qdrant_reply(result: object) -> httpx.Response:
+    return httpx.Response(200, json={"result": result, "status": "ok", "time": 0.001})
+
+
+def _qdrant_error(status_code: int, message: str) -> httpx.Response:
+    return httpx.Response(status_code, json={"status": {"error": message}, "time": 0.001})
+
+
+@pytest.mark.parametrize(
+    ("create_reply", "exists_after_create"),
+    [
+        pytest.param(
+            _qdrant_error(409, "Wrong input: Collection `race_collection` already exists!"),
+            False,
+            id="conflict-while-another-node-still-applies-the-create",
+        ),
+        pytest.param(
+            _qdrant_error(500, "Service internal error: 0 of 0 read operations failed"),
+            True,
+            id="another-failed-create-while-the-collection-exists",
+        ),
+    ],
+)
+def test_qdrant_semantic_cache_uses_the_collection_another_worker_created_first(
+    create_reply: httpx.Response, exists_after_create: bool
+):
+    from litellm.caching.qdrant_semantic_cache import QdrantSemanticCache
+
+    with respx.mock() as qdrant:
+        qdrant.get(f"{RACE_COLLECTION_URL}/exists").mock(
+            side_effect=[_qdrant_reply({"exists": False}), _qdrant_reply({"exists": exists_after_create})]
+        )
+        qdrant.put(RACE_COLLECTION_URL).mock(return_value=create_reply)
+        qdrant.get(RACE_COLLECTION_URL).mock(return_value=_qdrant_reply({"status": "green"}))
+        payload_index = qdrant.put(f"{RACE_COLLECTION_URL}/index").mock(
+            return_value=_qdrant_reply({"status": "acknowledged"})
+        )
+
+        QdrantSemanticCache(
+            collection_name="race_collection",
+            qdrant_api_base=QDRANT_TEST_BASE,
+            similarity_threshold=0.8,
+        )
+
+    assert payload_index.called
+
+
+def test_qdrant_semantic_cache_create_failure_names_the_qdrant_status_and_message():
+    from litellm.caching.qdrant_semantic_cache import QdrantSemanticCache
+
+    with respx.mock() as qdrant:
+        qdrant.get(f"{RACE_COLLECTION_URL}/exists").mock(return_value=_qdrant_reply({"exists": False}))
+        qdrant.put(RACE_COLLECTION_URL).mock(
+            return_value=_qdrant_error(400, "Wrong input: Not enough space on disk")
+        )
+
+        with pytest.raises(ValueError, match=r"race_collection: HTTP 400 .*Not enough space on disk"):
+            QdrantSemanticCache(
+                collection_name="race_collection",
+                qdrant_api_base=QDRANT_TEST_BASE,
+                similarity_threshold=0.8,
+            )
+
+
+def test_qdrant_semantic_cache_exists_check_failure_names_the_qdrant_message():
+    from litellm.caching.qdrant_semantic_cache import QdrantSemanticCache
+
+    with respx.mock() as qdrant:
+        qdrant.get(f"{RACE_COLLECTION_URL}/exists").mock(
+            return_value=_qdrant_error(503, "Service Unavailable: node is not ready")
+        )
+
+        with pytest.raises(ValueError, match="node is not ready"):
+            QdrantSemanticCache(
+                collection_name="race_collection",
+                qdrant_api_base=QDRANT_TEST_BASE,
+                similarity_threshold=0.8,
+            )
+
+
+@pytest.mark.parametrize(
+    "recheck_failure",
+    [
+        pytest.param(_qdrant_error(503, "Service Unavailable: node is not ready"), id="qdrant-answers-an-error"),
+        pytest.param(httpx.ConnectError("node is not ready"), id="the-connection-fails"),
+    ],
+)
+def test_qdrant_semantic_cache_create_failure_keeps_its_message_when_the_recheck_fails(
+    recheck_failure: httpx.Response | httpx.ConnectError,
+):
+    from litellm.caching.qdrant_semantic_cache import QdrantSemanticCache
+
+    with respx.mock() as qdrant:
+        qdrant.get(f"{RACE_COLLECTION_URL}/exists").mock(
+            side_effect=[_qdrant_reply({"exists": False}), recheck_failure]
+        )
+        qdrant.put(RACE_COLLECTION_URL).mock(return_value=_qdrant_error(400, "Wrong input: bad quantization"))
+
+        with pytest.raises(ValueError, match=r"race_collection: HTTP 400 .*bad quantization") as raised:
+            QdrantSemanticCache(
+                collection_name="race_collection",
+                qdrant_api_base=QDRANT_TEST_BASE,
+                similarity_threshold=0.8,
+            )
+
+    assert "node is not ready" in str(raised.value.__cause__)
+
+
+def test_qdrant_semantic_cache_keeps_the_collection_details_qdrant_gave_at_boot():
+    from litellm.caching.qdrant_semantic_cache import QdrantSemanticCache
+
+    details: Final = {"result": {"status": "green", "points_count": 3}, "status": "ok", "time": 0.001}
+    with respx.mock() as qdrant:
+        qdrant.get(f"{RACE_COLLECTION_URL}/exists").mock(return_value=_qdrant_reply({"exists": True}))
+        details_read = qdrant.get(RACE_COLLECTION_URL).mock(return_value=httpx.Response(200, json=details))
+        qdrant.put(f"{RACE_COLLECTION_URL}/index").mock(return_value=_qdrant_reply({"status": "acknowledged"}))
+        cache = QdrantSemanticCache(
+            collection_name="race_collection",
+            qdrant_api_base=QDRANT_TEST_BASE,
+            similarity_threshold=0.8,
+        )
+
+        assert cache.collection_info == details
+        assert cache.collection_info == details
+
+    assert details_read.call_count == 1
+    cache.collection_info = {"status": "overridden"}
+    assert cache.collection_info == {"status": "overridden"}
+
+
+def test_qdrant_semantic_cache_boots_when_the_collection_details_read_drops():
+    from litellm.caching.qdrant_semantic_cache import QdrantSemanticCache
+
+    with respx.mock() as qdrant:
+        qdrant.get(f"{RACE_COLLECTION_URL}/exists").mock(return_value=_qdrant_reply({"exists": True}))
+        qdrant.get(RACE_COLLECTION_URL).mock(side_effect=httpx.RemoteProtocolError("Server disconnected"))
+        payload_index = qdrant.put(f"{RACE_COLLECTION_URL}/index").mock(
+            return_value=_qdrant_reply({"status": "acknowledged"})
+        )
+        cache = QdrantSemanticCache(
+            collection_name="race_collection",
+            qdrant_api_base=QDRANT_TEST_BASE,
+            similarity_threshold=0.8,
+        )
+
+    assert cache.collection_info == {}
+    assert payload_index.called
+
+
+def test_qdrant_semantic_cache_boots_when_a_dropped_create_left_the_collection_created():
+    from litellm.caching.qdrant_semantic_cache import QdrantSemanticCache
+
+    with respx.mock() as qdrant:
+        qdrant.get(f"{RACE_COLLECTION_URL}/exists").mock(
+            side_effect=[_qdrant_reply({"exists": False}), _qdrant_reply({"exists": True})]
+        )
+        qdrant.put(RACE_COLLECTION_URL).mock(side_effect=httpx.RemoteProtocolError("Server disconnected"))
+        qdrant.get(RACE_COLLECTION_URL).mock(return_value=_qdrant_reply({"status": "green"}))
+        payload_index = qdrant.put(f"{RACE_COLLECTION_URL}/index").mock(
+            return_value=_qdrant_reply({"status": "acknowledged"})
+        )
+
+        QdrantSemanticCache(
+            collection_name="race_collection",
+            qdrant_api_base=QDRANT_TEST_BASE,
+            similarity_threshold=0.8,
+        )
+
+    assert payload_index.called
+
+
+def test_qdrant_semantic_cache_raises_the_dropped_create_when_no_collection_exists():
+    from litellm.caching.qdrant_semantic_cache import QdrantSemanticCache
+
+    with respx.mock() as qdrant:
+        qdrant.get(f"{RACE_COLLECTION_URL}/exists").mock(return_value=_qdrant_reply({"exists": False}))
+        qdrant.put(RACE_COLLECTION_URL).mock(side_effect=httpx.RemoteProtocolError("Server disconnected"))
+
+        with pytest.raises(httpx.RemoteProtocolError, match="Server disconnected"):
+            QdrantSemanticCache(
+                collection_name="race_collection",
+                qdrant_api_base=QDRANT_TEST_BASE,
+                similarity_threshold=0.8,
+            )
+
+
+@pytest.mark.parametrize(
+    "create_reply",
+    [
+        pytest.param(httpx.Response(200, json={"result": False, "status": "ok"}), id="qdrant-reports-no-create"),
+        pytest.param(httpx.Response(200, text="<html>gateway error page</html>"), id="a-proxy-in-front-answers-html"),
+    ],
+)
+def test_qdrant_semantic_cache_treats_an_unsuccessful_200_create_as_a_failed_create(create_reply: httpx.Response):
+    from litellm.caching.qdrant_semantic_cache import QdrantSemanticCache
+
+    with respx.mock() as qdrant:
+        qdrant.get(f"{RACE_COLLECTION_URL}/exists").mock(return_value=_qdrant_reply({"exists": False}))
+        qdrant.put(RACE_COLLECTION_URL).mock(return_value=create_reply)
+
+        with pytest.raises(ValueError, match=r"race_collection: HTTP 200 "):
+            QdrantSemanticCache(
+                collection_name="race_collection",
+                qdrant_api_base=QDRANT_TEST_BASE,
+                similarity_threshold=0.8,
+            )
+
+
+@pytest.mark.asyncio
+async def test_shutting_down_a_qdrant_semantic_cache_completes():
+    from litellm.caching.caching import Cache
+    from litellm.types.caching import LiteLLMCacheType
+
+    with respx.mock() as qdrant:
+        qdrant.get(f"{RACE_COLLECTION_URL}/exists").mock(return_value=_qdrant_reply({"exists": True}))
+        qdrant.get(RACE_COLLECTION_URL).mock(return_value=_qdrant_reply({"status": "green"}))
+        qdrant.put(f"{RACE_COLLECTION_URL}/index").mock(return_value=_qdrant_reply({"status": "acknowledged"}))
+        cache = Cache(
+            type=LiteLLMCacheType.QDRANT_SEMANTIC,
+            qdrant_api_base=QDRANT_TEST_BASE,
+            qdrant_collection_name="race_collection",
+            similarity_threshold=0.8,
+        )
+
+    assert await cache.disconnect() is None

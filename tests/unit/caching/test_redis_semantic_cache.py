@@ -1688,3 +1688,12 @@ def test_redis_semantic_cache_prompt_extraction_keeps_tool_result_text():
     )
 
     assert prompt == "list the filescalc.py test_calc.py"
+
+
+@pytest.mark.asyncio
+async def test_shutting_down_a_redis_semantic_cache_completes():
+    from litellm.caching.redis_semantic_cache import RedisSemanticCache
+
+    cache = RedisSemanticCache.__new__(RedisSemanticCache)
+
+    assert await cache.disconnect() is None

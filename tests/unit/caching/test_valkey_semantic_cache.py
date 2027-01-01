@@ -526,3 +526,12 @@ async def test_index_info_uses_valkey_ft_info():
 
     assert result == {"num_docs": 3}
     async_client.ft.assert_called_once_with("test_index")
+
+
+@pytest.mark.asyncio
+async def test_shutting_down_a_valkey_semantic_cache_completes():
+    from litellm.caching.valkey_semantic_cache import ValkeySemanticCache
+
+    cache = ValkeySemanticCache.__new__(ValkeySemanticCache)
+
+    assert await cache.disconnect() is None
