@@ -37,6 +37,7 @@ from litellm.cost.shared.token_details import parse_prompt_tokens_details
 from litellm.integrations.custom_logger import CustomLogger
 from litellm.litellm_core_utils.exception_mapping_utils import exception_type
 from litellm.litellm_core_utils.get_model_cost_map import GetModelCostMap
+from litellm.litellm_core_utils.litellm_logging import BilledRoundsSpend
 from litellm.litellm_core_utils.logging_worker import GLOBAL_LOGGING_WORKER
 from litellm.litellm_core_utils.model_cost_table import publish
 from litellm.llms.anthropic.messages.native import handler as anthropic_messages_handler
@@ -62,7 +63,7 @@ from litellm.llms.vertex_ai.vertex_llm_base import VertexBase
 from litellm.main import vertex_chat_completion
 from litellm.types.llms.base import CachedTokensDetails
 from litellm.types.llms.vertex_ai import RequestBody, UsageMetadata
-from litellm.types.utils import ModelInfo, ModelResponseStream, StreamingChoices, Usage
+from litellm.types.utils import CostBreakdown, ModelInfo, ModelResponseStream, StreamingChoices, Usage
 from litellm.utils import CustomStreamWrapper
 from tests._vcr_conftest_common import install_live_call_probe, record_vcr_outcome
 
@@ -15377,26 +15378,34 @@ async def _ask_gemini_4_carbon(
     )
 
 
-@pytest.mark.asyncio
-@pytest.mark.parametrize(
-    "candidates",
-    (
-        (_EMPTY_MALFORMED,),
-        ({"finishReason": "MALFORMED_RESPONSE", "index": 0},),
+_MALFORMED_WITHOUT_OUTPUT: Final = (
+    pytest.param((_EMPTY_MALFORMED,), id="function-call-no-parts"),
+    pytest.param(({"finishReason": "MALFORMED_RESPONSE", "index": 0},), id="response-no-content"),
+    pytest.param(
         ({"content": {"role": "model", "parts": [{"text": ""}]}, "finishReason": "MALFORMED_FUNCTION_CALL"},),
+        id="empty-text-part",
+    ),
+    pytest.param(
         (
             {
                 "content": {"role": "model", "parts": [{"text": "Call get_weather for Oslo.", "thought": True}]},
                 "finishReason": "MALFORMED_FUNCTION_CALL",
             },
         ),
+        id="thoughts-only",
+    ),
+    pytest.param(
         (
             {**_EMPTY_MALFORMED, "index": 0},
             {"content": {"role": "model", "parts": []}, "finishReason": "MALFORMED_RESPONSE", "index": 1},
         ),
+        id="every-candidate",
     ),
-    ids=("function-call-no-parts", "response-no-content", "empty-text-part", "thoughts-only", "every-candidate"),
 )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("candidates", _MALFORMED_WITHOUT_OUTPUT)
 async def test_gemini_malformed_finish_with_no_output_raises_a_retriable_500(
     candidates: Sequence[Mapping[str, object]],
 ) -> None:
@@ -15569,6 +15578,207 @@ async def test_gemini_malformed_finish_with_no_output_bills_the_tokens_on_the_fa
     assert capture.failures[0]["completion_tokens"] == 381
     assert capture.failures[0]["prompt_tokens"] == 9098
     assert cast(float, capture.failures[0]["response_cost"]) > 0
+
+
+def _gemini_4_carbon_transport(*frames: Mapping[str, object]) -> httpx.MockTransport:
+    def reply(request: httpx.Request) -> httpx.Response:
+        headers: Final = {"x-goog-request-id": "request-1"}
+        if ":streamGenerateContent" not in request.url.path:
+            return httpx.Response(200, headers=headers, json=dict(frames[-1]))
+        return httpx.Response(
+            200,
+            headers={**headers, "content-type": "text/event-stream"},
+            content="".join(f"data: {json.dumps(frame)}\r\n\r\n" for frame in frames).encode(),
+        )
+
+    return httpx.MockTransport(reply)
+
+
+async def _stream_gemini_4_carbon(*frames: Mapping[str, object], is_async: bool) -> tuple[ModelResponseStream, ...]:
+    request: Final = {
+        "model": "gemini/gemini-4-carbon",
+        "messages": [{"role": "user", "content": "What is the weather in Oslo?"}],
+        "stream": True,
+        "api_key": "test-api-key",
+    }
+    transport: Final = _gemini_4_carbon_transport(*frames)
+    if is_async:
+        stream: Final = await litellm.acompletion(**request, client=AsyncHTTPHandler(transport=transport))
+        return tuple([chunk async for chunk in stream])
+    return tuple(litellm.completion(**request, client=HTTPHandler(client=httpx.Client(transport=transport))))
+
+
+def _malformed_frame(*candidates: Mapping[str, object]) -> Mapping[str, object]:
+    return {"responseId": "response-1", "candidates": list(candidates), "usageMetadata": _MALFORMED_USAGE}
+
+
+_THINKING_FRAME: Final = {
+    "candidates": [{"content": {"role": "model", "parts": [{"text": "Looking up Oslo.", "thought": True}]}}],
+}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("candidates", _MALFORMED_WITHOUT_OUTPUT)
+async def test_gemini_streamed_malformed_finish_with_no_output_fails_like_the_unstreamed_call(
+    candidates: Sequence[Mapping[str, object]],
+) -> None:
+    frame: Final = _malformed_frame(*candidates)
+    with pytest.raises(litellm.InternalServerError) as unstreamed:
+        await litellm.acompletion(
+            model="gemini/gemini-4-carbon",
+            messages=[{"role": "user", "content": "What is the weather in Oslo?"}],
+            api_key="test-api-key",
+            client=AsyncHTTPHandler(transport=_gemini_4_carbon_transport(frame)),
+        )
+    with pytest.raises(litellm.exceptions.MidStreamFallbackError) as streamed:
+        await _stream_gemini_4_carbon(frame, is_async=True)
+
+    assert streamed.value.status_code == 500
+    assert isinstance(streamed.value.original_exception, litellm.InternalServerError)
+    assert getattr(streamed.value.original_exception, PROVIDER_ERROR_BODY_ATTRIBUTE) == getattr(
+        unstreamed.value, PROVIDER_ERROR_BODY_ATTRIBUTE
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("is_async", [True, False], ids=["async", "sync"])
+@pytest.mark.parametrize("finish_reason", ["MALFORMED_FUNCTION_CALL", "MALFORMED_RESPONSE"])
+async def test_gemini_stream_that_only_thought_before_a_malformed_finish_ends_in_a_500(
+    finish_reason: str, is_async: bool
+) -> None:
+    with pytest.raises(litellm.exceptions.MidStreamFallbackError) as streamed:
+        await _stream_gemini_4_carbon(
+            _THINKING_FRAME,
+            _malformed_frame({"content": {"role": "model", "parts": []}, "finishReason": finish_reason}),
+            is_async=is_async,
+        )
+
+    assert streamed.value.status_code == 500
+    assert f"Gemini finished with {finish_reason} and returned no output" in str(streamed.value)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("frames", "expected"),
+    (
+        (
+            (
+                {"candidates": [{"content": {"role": "model", "parts": [{"text": "Oslo is 4C."}]}}]},
+                _malformed_frame({"content": {"role": "model", "parts": []}, "finishReason": "MALFORMED_RESPONSE"}),
+            ),
+            (("stop", "content"),),
+        ),
+        (
+            (
+                {
+                    "candidates": [
+                        {
+                            "content": {
+                                "role": "model",
+                                "parts": [{"functionCall": {"name": "get_weather", "args": {"city": "Oslo"}}}],
+                            }
+                        }
+                    ]
+                },
+                _malformed_frame(_EMPTY_MALFORMED),
+            ),
+            (("tool_calls", "tool_calls"),),
+        ),
+        (
+            (
+                _malformed_frame(
+                    {**_EMPTY_MALFORMED, "index": 0},
+                    {"content": {"parts": [{"text": "Oslo is 4C."}]}, "finishReason": "STOP", "index": 1},
+                ),
+            ),
+            (("stop", None), ("stop", "content")),
+        ),
+    ),
+    ids=("text-then-malformed", "tool-call-then-malformed", "one-good-candidate"),
+)
+async def test_gemini_stream_with_any_output_before_a_malformed_finish_still_streams(
+    frames: Sequence[Mapping[str, object]], expected: tuple[tuple[str, str | None], ...]
+) -> None:
+    chunks: Final = await _stream_gemini_4_carbon(*frames, is_async=True)
+    rebuilt: Final = cast(ModelResponse, litellm.stream_chunk_builder(list(chunks)))
+
+    assert (
+        tuple(
+            (
+                choice.finish_reason,
+                next((name for name in _MESSAGE_OUTPUTS if getattr(choice.message, name, None)), None),
+            )
+            for choice in rebuilt.choices
+        )
+        == expected
+    )
+
+
+@pytest.mark.asyncio
+async def test_gemini_streamed_malformed_finish_with_no_output_bills_the_tokens_on_the_failure_log(
+    local_model_cost_map: None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    capture: Final = _FailureCapture()
+    monkeypatch.setattr(litellm, "callbacks", [capture])
+
+    with pytest.raises(litellm.exceptions.MidStreamFallbackError):
+        await _stream_gemini_4_carbon(_THINKING_FRAME, _malformed_frame(_EMPTY_MALFORMED), is_async=True)
+    await asyncio.sleep(0)
+    await asyncio.wait_for(GLOBAL_LOGGING_WORKER.flush(), timeout=10.0)
+
+    assert len(capture.failures) == 1
+    assert capture.failures[0]["completion_tokens"] == 381
+    assert capture.failures[0]["prompt_tokens"] == 9098
+    assert cast(float, capture.failures[0]["response_cost"]) > 0
+
+
+async def _streamed_failure_cost(
+    frames: Sequence[Mapping[str, object]], earlier: BilledRoundsSpend | None, capture: _FailureCapture
+) -> float:
+    logged_before: Final = len(capture.failures)
+    stream: Final = await litellm.acompletion(
+        model="gemini/gemini-4-carbon",
+        messages=[{"role": "user", "content": "What is the weather in Oslo?"}],
+        stream=True,
+        api_key="test-api-key",
+        client=AsyncHTTPHandler(transport=_gemini_4_carbon_transport(*frames)),
+    )
+    if earlier is not None:
+        stream.bill_failure_after_earlier_rounds(earlier)
+    with pytest.raises(litellm.exceptions.MidStreamFallbackError):
+        _ = [chunk async for chunk in stream]
+    await asyncio.sleep(0)
+    await asyncio.wait_for(GLOBAL_LOGGING_WORKER.flush(), timeout=10.0)
+    assert len(capture.failures) == logged_before + 1
+    return cast(float, capture.failures[-1]["response_cost"])
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "frames",
+    [
+        pytest.param((_malformed_frame(_EMPTY_MALFORMED),), id="no-chunk-before-the-failure"),
+        pytest.param((_THINKING_FRAME, _malformed_frame(_EMPTY_MALFORMED)), id="thoughts-before-the-failure"),
+    ],
+)
+async def test_gemini_streamed_malformed_follow_up_round_drops_the_fixed_margin_its_earlier_rounds_paid(
+    frames: Sequence[Mapping[str, object]], local_model_cost_map: None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    fixed_margin: Final = 0.001
+    monkeypatch.setattr(litellm, "cost_margin_config", {"gemini": {"fixed_amount": fixed_margin}})
+    earlier: Final = BilledRoundsSpend(
+        Usage(prompt_tokens=5, completion_tokens=2, total_tokens=7),
+        0.01,
+        CostBreakdown(total_cost=0.01, margin_fixed_amount=fixed_margin),
+    )
+
+    capture: Final = _FailureCapture()
+    monkeypatch.setattr(litellm, "callbacks", [capture])
+
+    alone: Final = await _streamed_failure_cost(frames, None, capture)
+    after_earlier_rounds: Final = await _streamed_failure_cost(frames, earlier, capture)
+
+    assert after_earlier_rounds == pytest.approx(alone - fixed_margin)
 
 
 @pytest.mark.parametrize(

@@ -3827,12 +3827,14 @@ class CustomStreamWrapper:
         moves it into terminal failure usage before opening the next attempt,
         so a recovered attempt logs its own usage.
         """
-        if self.logging_obj is None or not self.chunks:
+        if self.logging_obj is None:
             return
         recorded: Final = self._failure_usage_the_wrapped_stream_recorded()
         if recorded is not None:
             if self._earlier_rounds_spend is not None:
                 self.logging_obj.record_failure_after_earlier_rounds(self._earlier_rounds_spend, *recorded)
+            return
+        if not self.chunks:
             return
         try:
             from litellm.litellm_core_utils.streaming_chunk_builder_utils import should_skip_partial_stream_rebuild
