@@ -3,6 +3,7 @@ from __future__ import annotations
 import hashlib
 import json
 import math
+import operator
 import re
 import time
 from collections.abc import Callable, Mapping, MutableMapping, Sequence
@@ -669,8 +670,8 @@ _THINKING_REPLAYING_CALL_TYPES: Final = frozenset(
 def _with_thinking_that_survives_the_retrieve_tool(request: Mapping[str, object]) -> Mapping[str, object]:
     """Keeps a Claude model that binds each thinking block to the tools it was written with from rejecting the
     conversation once ``headroom_retrieve`` joins or leaves ``tools``: Claude drops the blocks that no longer match
-    when the request's ``thinking`` can say so, and otherwise the replayed blocks are left out of a request that adds
-    the tool, since they were written without it."""
+    when the request's ``thinking`` can say so, and otherwise the replayed blocks are left out, since any turn may
+    follow one whose blocks were written with a different set of tools."""
     binding: Final = _thinking_binding(request)
     if binding == "unbound":
         return request
@@ -684,9 +685,12 @@ def _with_thinking_that_survives_the_retrieve_tool(request: Mapping[str, object]
             return request
         return {**request, "thinking": {**thinking, "block_binding": {"prefix_mismatch_behavior": "drop_block"}}}
     messages: Final = request.get("messages")
-    if not has_headroom_retrieve_tool(request.get("tools")) or not _is_object_list(messages):
+    if not _is_object_list(messages):
         return request
-    return {**request, "messages": [_without_replayed_thinking(message) for message in messages]}
+    kept: Final = tuple(map(_without_replayed_thinking, messages))
+    if all(map(operator.is_, kept, messages)):
+        return request
+    return {**request, "messages": list(kept)}
 
 
 def _thinking_binding(request: Mapping[str, object]) -> Literal["unbound", "takes_drop_block", "binds"]:
@@ -1491,12 +1495,19 @@ class HeadroomGuardrail(CustomGuardrail):
         effective: Final = kwargs if base_result is None else _REQUEST_DATA_ADAPTER.validate_python(base_result)
         prepared: Final = (
             _with_thinking_that_survives_the_retrieve_tool(effective)
-            if self.ccr_retrieval and call_type in _THINKING_REPLAYING_CALL_TYPES
+            if call_type in _THINKING_REPLAYING_CALL_TYPES and self._may_add_retrieve_tool(effective)
             else effective
         )
         if call_type in _STREAM_CONVERTIBLE_CALL_TYPES and self._holds_back_stream(prepared):
             return as_converted_stream(prepared, HEADROOM_INTERCEPTION_PREFIX)
         return base_result if prepared is effective else dict(prepared)
+
+    def _may_add_retrieve_tool(self, request: Mapping[str, object]) -> bool:
+        return (
+            self.ccr_retrieval or (self.gateway_turn_redrive and self.compression_mode == "ccr")
+        ) and self.should_run_guardrail(  # pyright: ignore[reportUnknownMemberType]  # takes the untyped request dict
+            request, GuardrailEventHooks.pre_call
+        )
 
     def _holds_back_stream(self, request: Mapping[str, object]) -> bool:
         return (
@@ -1584,9 +1595,9 @@ class HeadroomGuardrail(CustomGuardrail):
     async def async_post_agentic_loop_response_hook(
         self, response: object, plan: AgenticLoopPlan, kwargs: Mapping[str, object]
     ) -> object:
-        """Drop the answer's thinking when the target checks Claude thinking signatures.
+        """Drop the answer's thinking when the target binds Claude thinking to the conversation before it.
 
-        The follow-up's thinking is signed over a conversation that holds the hidden retrieval round, so Claude
+        The follow-up's thinking is signed over a conversation that holds the hidden retrieval round, so such a model
         rejects the client's next request that replays it, as it does for a streamed follow-up.
         """
         patch: Final = plan.request_patch
@@ -1595,7 +1606,8 @@ class HeadroomGuardrail(CustomGuardrail):
         base_model: Final = kwargs.get("base_model")
         api_base: Final = kwargs.get("api_base")
         names: Final = (model, base_model if isinstance(base_model, str) else "")
-        if any(
+        target: Final = {**kwargs, "model": model} if model else kwargs
+        if _thinking_binding(target) != "unbound" and any(
             verifies_claude_thinking_signatures(
                 provider if isinstance(provider, str) else None,
                 name,

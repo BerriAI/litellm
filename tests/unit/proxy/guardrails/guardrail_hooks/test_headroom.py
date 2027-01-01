@@ -64,6 +64,7 @@ from litellm.types.integrations.custom_logger import (
     HEADROOM_CONVERTED_STREAM_KEY,
     HEADROOM_STREAM_OPTIONS_KEY,
     AgenticLoopPlan,
+    AgenticLoopRequestPatch,
 )
 from litellm.types.llms.openai import ResponseAPIUsage, ResponsesAPIResponse
 from litellm.types.proxy.auth.user_api_key_auth import UserAPIKeyAuth
@@ -3036,7 +3037,7 @@ async def test_pre_call_deployment_hook_keeps_replayed_thinking_valid_when_the_r
             False,
             id="retrieve_tool_added_to_a_binding_model",
         ),
-        pytest.param("anthropic/claude-sonnet-5-6", [_READ_LOG_TOOL], True, id="tools_as_the_client_sent_them"),
+        pytest.param("anthropic/claude-sonnet-5-6", [_READ_LOG_TOOL], False, id="turn_headroom_left_uncut"),
         pytest.param(
             "anthropic/claude-haiku-4-5",
             [_READ_LOG_TOOL, _retrieve_tool_definition()],
@@ -3085,8 +3086,27 @@ async def test_pre_call_deployment_hook_leaves_out_replayed_thinking_where_the_p
 
 
 @pytest.mark.asyncio
-async def test_pre_call_deployment_hook_leaves_thinking_alone_without_retrieval() -> None:
-    guardrail: Final = _make_guardrail(ccr_retrieval=False)
+@pytest.mark.parametrize(
+    ("config", "sent_binding"),
+    [
+        pytest.param({}, {"prefix_mismatch_behavior": "drop_block"}, id="per_message_retrieval"),
+        pytest.param(
+            {"ccr_retrieval": False, "gateway_turn": True, "gateway_turn_redrive": True, "compression_mode": "ccr"},
+            {"prefix_mismatch_behavior": "drop_block"},
+            id="gateway_turn_retrieval_without_per_message_retrieval",
+        ),
+        pytest.param({"ccr_retrieval": False}, None, id="no_retrieval"),
+        pytest.param(
+            {"default_on": False, "event_hook": GuardrailEventHooks.pre_call},
+            None,
+            id="guardrail_not_on_for_the_request",
+        ),
+    ],
+)
+async def test_pre_call_deployment_hook_changes_thinking_only_where_headroom_may_add_the_retrieve_tool(
+    config: dict[str, object], sent_binding: dict[str, str] | None
+) -> None:
+    guardrail: Final = _make_guardrail(**config)
     kwargs: Final[dict[str, object]] = {
         "model": "anthropic/claude-opus-5-6",
         "messages": [dict(message) for message in _REPLAYED_TOOL_TURN],
@@ -3097,7 +3117,31 @@ async def test_pre_call_deployment_hook_leaves_thinking_alone_without_retrieval(
     result: Final = await guardrail.async_pre_call_deployment_hook(kwargs=kwargs, call_type=CallTypes.anthropic_messages)
 
     sent: Final = kwargs if result is None else result
-    assert sent["thinking"] == {"type": "adaptive"}
+    assert dict(sent["thinking"]).get("block_binding") == sent_binding
+    assert sent["messages"] == list(_REPLAYED_TOOL_TURN)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("model_info", "keeps_thinking"),
+    [
+        pytest.param({"supports_thinking_block_binding": True}, False, id="model_binds_thinking_to_the_conversation"),
+        pytest.param({"supports_thinking_block_binding": False}, True, id="model_that_does_not_bind"),
+    ],
+)
+async def test_post_agentic_loop_response_hook_drops_the_answers_thinking_only_where_the_model_binds_it(
+    guardrail: HeadroomGuardrail, model_info: dict[str, bool], keeps_thinking: bool
+) -> None:
+    answer: Final = {"role": "assistant", "content": [_SIGNED_THINKING, {"type": "text", "text": "NEEDLE-1"}]}
+    plan: Final = AgenticLoopPlan(
+        run_agentic_loop=True, request_patch=AgenticLoopRequestPatch(model="claude-sonnet-5-6")
+    )
+
+    sent: Final = await guardrail.async_post_agentic_loop_response_hook(
+        answer, plan, {"custom_llm_provider": "anthropic", "model_info": model_info}
+    )
+
+    assert sent["content"] == ([_SIGNED_THINKING] if keeps_thinking else []) + [{"type": "text", "text": "NEEDLE-1"}]
 
 
 @pytest.mark.asyncio
