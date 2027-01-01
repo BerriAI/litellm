@@ -20,7 +20,17 @@ from litellm.compression.compress import get_protected_indices
 from litellm.constants import HTTP_HANDLER_CONNECT_TIMEOUT_SECONDS
 from litellm.integrations.custom_guardrail import (
     CustomGuardrail,
+    is_server_classified_stream,
     log_guardrail_information,
+)
+from litellm.litellm_core_utils.agentic_loop_settings import (
+    is_first_agentic_round,
+    is_last_agentic_follow_up,
+    reached_agentic_loop_cap,
+)
+from litellm.litellm_core_utils.allowed_tools_tool_choice import (
+    allowed_tools_tool_choice_with_function,
+    retrieve_follow_up_tool_choice,
 )
 from litellm.litellm_core_utils.core_helpers import require_attributes
 from litellm.litellm_core_utils.prompt_templates.factory import (
@@ -463,6 +473,10 @@ def _store_request_contexts(
         request_data[HEADROOM_REQUEST_CONTEXT_KEY] = contexts
         return
     request_data.pop(HEADROOM_REQUEST_CONTEXT_KEY, None)
+
+
+def _issued_in(hash_value: str, contexts: tuple[HeadroomRequestContext, ...]) -> bool:
+    return any(hash_value in c.issued_hashes for c in contexts)
 
 
 def _retrieve_hash(tool_call: Mapping[str, object]) -> str:
@@ -1141,7 +1155,23 @@ class HeadroomGuardrail(CustomGuardrail):
         else:
             merged_tools = list(existing_tools) if isinstance(existing_tools, list) else [retrieve_tool]
 
+        if not has_headroom_retrieve_tool(existing_tools):
+            self._claim_added_retrieve_tool(request_data)
         return {**inputs, "structured_messages": compressed, "tools": merged_tools}  # pyright: ignore[reportReturnType]
+
+    def _claim_added_retrieve_tool(
+        self,
+        request_data: dict[str, object],  # mutable-ok: the outgoing request the marker and choice are written on
+    ) -> None:
+        self.mark_retrieve_tool_added(request_data)
+        if (
+            "tool_choice" in request_data
+            and not is_server_classified_stream(request_data)
+            and not reached_agentic_loop_cap(request_data)
+        ):
+            request_data["tool_choice"] = allowed_tools_tool_choice_with_function(  # rebind-ok: outgoing request
+                request_data["tool_choice"], HEADROOM_RETRIEVE_TOOL_NAME
+            )
 
     async def async_pre_call_deployment_hook(
         self,
@@ -1238,9 +1268,8 @@ class HeadroomGuardrail(CustomGuardrail):
         tool_calls: Final[list[dict[str, object]]] = tools.get("tool_calls", [])
 
         now: Final = time.monotonic()
-        live_contexts: Final = tuple(
-            c for c in _request_contexts(_REQUEST_DATA_ADAPTER.validate_python(kwargs)) if c.expires_at > now
-        )
+        request: Final = _REQUEST_DATA_ADAPTER.validate_python(kwargs)
+        live_contexts: Final = tuple(c for c in _request_contexts(request) if c.expires_at > now)
         retrieved: Final[list[tuple[dict[str, object], str]]] = [
             (tc, await self._answer_retrieve(tc, live_contexts)) for tc in tool_calls
         ]
@@ -1259,8 +1288,19 @@ class HeadroomGuardrail(CustomGuardrail):
         max_tokens: Final[int | None] = anthropic_messages_optional_request_params.get("max_tokens") or kwargs.get(
             "max_tokens"
         )
+        registered: Final[Sequence[object]] = litellm.callbacks
+        follow_up_tool_choice: Final = retrieve_follow_up_tool_choice(
+            _REQUEST_DATA_ADAPTER.validate_python(anthropic_messages_optional_request_params).get("tool_choice"),
+            own_tool_names=self.own_added_tool_names(request),
+            added_tool_names=self.server_tool_names_added_to(request, registered),
+            resolved_any=any(_issued_in(_retrieve_hash(tc), live_contexts) for tc in tool_calls),
+            first_round=is_first_agentic_round(request),
+            last_follow_up=is_last_agentic_follow_up(request),
+        )
         optional_params_without_max_tokens: Final = {
-            k: v for k, v in anthropic_messages_optional_request_params.items() if k != "max_tokens"
+            k: follow_up_tool_choice if k == "tool_choice" else v
+            for k, v in anthropic_messages_optional_request_params.items()
+            if k != "max_tokens"
         }
 
         full_model_name = model
@@ -1284,9 +1324,7 @@ class HeadroomGuardrail(CustomGuardrail):
                 optional_params=optional_params_without_max_tokens,
                 kwargs={
                     **{
-                        k: v
-                        for k, v in _REQUEST_DATA_ADAPTER.validate_python(kwargs).items()
-                        if not k.startswith("_headroom") and k != "litellm_logging_obj"
+                        k: v for k, v in request.items() if not k.startswith("_headroom") and k != "litellm_logging_obj"
                     },
                     **({HEADROOM_REQUEST_CONTEXT_KEY: live_contexts} if live_contexts else {}),
                 },

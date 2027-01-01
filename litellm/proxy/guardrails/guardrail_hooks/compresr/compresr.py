@@ -36,7 +36,19 @@ from litellm._logging import verbose_proxy_logger
 from litellm.constants import PRE_CALL_EXECUTED_GUARDRAILS_KEY
 from litellm.integrations.custom_guardrail import (
     CustomGuardrail,
+    is_retrieve_tool_added_marker,
+    is_server_classified_stream,
     log_guardrail_information,
+)
+from litellm.litellm_core_utils.agentic_loop_settings import (
+    is_first_agentic_round,
+    is_last_agentic_follow_up,
+    reached_agentic_loop_cap,
+)
+from litellm.litellm_core_utils.allowed_tools_tool_choice import (
+    allowed_tools_tool_choice_with_function,
+    is_allowed_tools_tool_choice,
+    retrieve_follow_up_tool_choice,
 )
 from litellm.litellm_core_utils.core_helpers import require_attributes
 from litellm.litellm_core_utils.prompt_templates.factory import (
@@ -76,6 +88,7 @@ if TYPE_CHECKING:
 
 BYPASS_HEADER: Final = "x-compresr-bypass"
 _DECODED_JSON: Final = TypeAdapter(object)
+_REQUEST_PARAMS: Final = TypeAdapter(dict[str, object])
 COMPRESR_RETRIEVE_TOOL_NAME: Final = "compresr_retrieve"
 DEFAULT_API_BASE: Final = "https://api.compresr.ai"
 DEFAULT_COMPRESSION_MODEL: Final = "latte_v2"
@@ -331,6 +344,20 @@ def _merge_retrieve_tool(existing_tools: object) -> list[object] | None:
     if has_compresr_retrieve_tool(existing_tools):
         return list(existing_tools)
     return list(existing_tools) + [retrieve_tool]
+
+
+def _retrieve_calls_are_answered(request_data: Mapping[str, object]) -> bool:
+    return not (
+        request_data.get("stream")
+        or request_data.get("background")
+        or is_server_classified_stream(request_data)
+        or reached_agentic_loop_cap(request_data)
+    )
+
+
+def _retrieve_call_hash(tool_call: Mapping[str, object]) -> str:
+    arguments: Final = tool_call.get("arguments", {})
+    return str(arguments.get("hash", "")) if _is_str_object_dict(arguments) else ""
 
 
 def _extract_compresr_tool_calls(response: object) -> list[dict[str, object]]:
@@ -693,6 +720,45 @@ class CompresrGuardrail(CustomGuardrail):
             verbose_proxy_logger.warning("Compresr: originals-store byte cap hit, evicted hash=%s", key)
         return bounded
 
+    def _claim_added_retrieve_tool(
+        self,
+        request_data: dict[str, object],  # mutable-ok: the outgoing request the marker and choice are written on
+    ) -> None:
+        self.mark_retrieve_tool_added(request_data)
+        if "tool_choice" in request_data and _retrieve_calls_are_answered(request_data):
+            request_data["tool_choice"] = allowed_tools_tool_choice_with_function(  # rebind-ok: outgoing request
+                request_data["tool_choice"], COMPRESR_RETRIEVE_TOOL_NAME
+            )
+
+    def _holds_original(self, store_key: str | None, hash_value: str) -> bool:
+        if not store_key:
+            return False
+        originals, expiry = self._originals_by_call_id.get(store_key, ({}, 0.0))
+        return expiry > time.monotonic() and hash_value in originals
+
+    def _another_compresr_holds(self, store_key: str | None, tool_calls: Sequence[Mapping[str, object]]) -> bool:
+        hashes: Final = frozenset(map(_retrieve_call_hash, tool_calls))
+        registered: Final[Sequence[object]] = litellm.callbacks
+        return any(
+            isinstance(callback, CompresrGuardrail)
+            and callback is not self
+            and any(callback._holds_original(store_key, hash_value) for hash_value in hashes)
+            for callback in registered
+        )
+
+    def _answers_unknown_hashes(
+        self,
+        request: Mapping[str, object],
+        store_key: str | None,
+        tool_calls: Sequence[Mapping[str, object]],
+        tool_choice: object,
+    ) -> bool:
+        return (
+            is_allowed_tools_tool_choice(tool_choice)
+            and self.retrieve_tool_added(request)
+            and not self._another_compresr_holds(store_key, tool_calls)
+        )
+
     def _retrieve_original(self, store_key: str | None, hash_value: str) -> str | None:
         """Stored original for a marker hash, or None if not issued for this
         request (unknown, expired, or from another caller's scope)."""
@@ -716,8 +782,7 @@ class CompresrGuardrail(CustomGuardrail):
         seen: Final[set[str]] = set()
         resolved_any = False
         for idx, tc in enumerate(tool_calls):
-            arguments = tc.get("arguments", {})
-            hash_value = str(arguments.get("hash", "")) if _is_str_object_dict(arguments) else ""
+            hash_value = _retrieve_call_hash(tc)
             if idx >= _MAX_RETRIEVALS_PER_LOOP:
                 result = "[compresr: retrieval limit reached for this turn]"
             elif hash_value in seen:
@@ -1068,6 +1133,8 @@ class CompresrGuardrail(CustomGuardrail):
         merged_tools: Final = _merge_retrieve_tool(inputs.get("tools"))
         if merged_tools is not None:
             compressed_inputs["tools"] = merged_tools
+            if not has_compresr_retrieve_tool(inputs.get("tools")):
+                self._claim_added_retrieve_tool(request_data)
         return compressed_inputs  # pyright: ignore[reportReturnType]  # plain dicts satisfy AllMessageValues at runtime
 
     async def async_should_run_agentic_loop(
@@ -1104,8 +1171,11 @@ class CompresrGuardrail(CustomGuardrail):
         self._prune_originals()
         store_key: Final = _scoped_store_key(logging_obj)
         retrieved, resolved_any = self._resolve_retrievals(store_key, tool_calls)
-        if not resolved_any:
-            # Nothing this guardrail stored resolved; skip the extra provider round-trip.
+        request_params: Final = _REQUEST_PARAMS.validate_python(anthropic_messages_optional_request_params)
+        request: Final = _REQUEST_PARAMS.validate_python(kwargs)
+        if not resolved_any and not self._answers_unknown_hashes(
+            request, store_key, tool_calls, request_params.get("tool_choice")
+        ):
             return AgenticLoopPlan(run_agentic_loop=False)
 
         if _is_responses_api_response(response):
@@ -1121,8 +1191,19 @@ class CompresrGuardrail(CustomGuardrail):
 
         anthropic_max: Final = anthropic_messages_optional_request_params.get("max_tokens")
         max_tokens: Final[int | None] = anthropic_max if anthropic_max is not None else kwargs.get("max_tokens")
+        registered: Final[Sequence[object]] = litellm.callbacks
+        follow_up_tool_choice: Final = retrieve_follow_up_tool_choice(
+            request_params.get("tool_choice"),
+            own_tool_names=self.own_added_tool_names(request),
+            added_tool_names=self.server_tool_names_added_to(request, registered),
+            resolved_any=resolved_any,
+            first_round=is_first_agentic_round(request),
+            last_follow_up=is_last_agentic_follow_up(request),
+        )
         optional_params_without_max_tokens: Final = {
-            k: v for k, v in anthropic_messages_optional_request_params.items() if k != "max_tokens"
+            k: follow_up_tool_choice if k == "tool_choice" else v
+            for k, v in request_params.items()
+            if k != "max_tokens"
         }
 
         full_model_name = model
@@ -1147,17 +1228,22 @@ class CompresrGuardrail(CustomGuardrail):
                 kwargs=self._sanitized_follow_up_kwargs(kwargs),
             ),
             metadata={"tool_type": "compresr_retrieve"},
+            bills_every_round=True,
         )
 
     def _sanitized_follow_up_kwargs(self, kwargs: Mapping[str, object]) -> dict[str, object]:
-        """Copy of the request kwargs for the retrieval follow-up with other
-        guardrails' pre-call-executed markers stripped, so input guardrails
-        re-inspect the restored originals; only this guardrail's own marker is
-        kept, to avoid recompressing what it just retrieved."""
+        """Copy of the request kwargs for the retrieval follow-up with the
+        pre-call-executed markers of content guardrails stripped, so they
+        re-inspect the restored originals. The markers of guardrails that answer
+        their own tool calls (this one and any other compression guardrail) are
+        kept, so none of them recompresses what was just retrieved, and every
+        retrieve-tool marker is kept, so whichever Compresr added the tool keeps
+        answering retrieve calls on later rounds."""
         out: Final[dict[str, object]] = {
             k: v for k, v in kwargs.items() if not k.startswith("_compresr") and k != "litellm_logging_obj"
         }
-        own_marker: Final = self._pre_call_marker()
+        registered: Final[Sequence[object]] = litellm.callbacks
+        kept_pre_call_markers: Final = self.tool_answering_pre_call_markers(registered)
         for meta_key in ("metadata", "litellm_metadata"):
             meta = out.get(meta_key)
             if not _is_str_object_dict(meta):
@@ -1165,7 +1251,7 @@ class CompresrGuardrail(CustomGuardrail):
             executed = meta.get(PRE_CALL_EXECUTED_GUARDRAILS_KEY)
             if not _is_object_list(executed):
                 continue
-            kept = [m for m in executed if own_marker is not None and m == own_marker]
+            kept = [m for m in executed if m in kept_pre_call_markers or is_retrieve_tool_added_marker(m)]
             out[meta_key] = (
                 {**meta, PRE_CALL_EXECUTED_GUARDRAILS_KEY: kept}
                 if kept

@@ -477,6 +477,40 @@ def allowed_tools_tool_choice_without(
     return _with_entries(layout, kept) if kept else "none"
 
 
+def _names_one_of(tool: Mapping[str, object], function_names: frozenset[str]) -> bool:
+    flattened: Final = _responses_allowed_tool(tool)
+    return flattened is not None and flattened.get("type") == "function" and flattened.get("name") in function_names
+
+
+def allowed_tools_tool_choice_without_functions(tool_choice: object, function_names: frozenset[str]) -> object:
+    return allowed_tools_tool_choice_without(tool_choice, lambda tool: _names_one_of(tool, function_names))
+
+
+def allowed_tools_tool_choice_without_function(tool_choice: object, function_name: str) -> object:
+    return allowed_tools_tool_choice_without_functions(tool_choice, frozenset({function_name}))
+
+
+def retrieve_follow_up_tool_choice(
+    tool_choice: object,
+    *,
+    own_tool_names: frozenset[str],
+    added_tool_names: frozenset[str],
+    resolved_any: bool,
+    first_round: bool,
+    last_follow_up: bool,
+) -> object:
+    if last_follow_up:
+        return allowed_tools_tool_choice_without_functions(tool_choice, added_tool_names | own_tool_names)
+    if resolved_any and first_round and _lets_the_model_answer(tool_choice):
+        return tool_choice
+    return allowed_tools_tool_choice_without_functions(tool_choice, own_tool_names)
+
+
+def _lets_the_model_answer(tool_choice: object) -> bool:
+    parsed: Final = parse_allowed_tools_tool_choice(tool_choice)
+    return parsed is not None and parsed.allowed_tools.mode == "auto"
+
+
 def allowed_tools_tool_choice_kept_on_follow_up(tool_choice: object) -> Mapping[str, object]:
     if not is_allowed_tools_tool_choice(tool_choice):
         return MappingProxyType({})

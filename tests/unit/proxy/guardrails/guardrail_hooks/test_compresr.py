@@ -18,8 +18,9 @@ Tests cover:
 import datetime
 import hashlib
 import json
+from collections.abc import Mapping
 from types import SimpleNamespace
-from typing import Final
+from typing import ClassVar, Final
 from unittest.mock import AsyncMock, MagicMock, create_autospec, patch
 
 import httpx
@@ -27,16 +28,23 @@ import pytest
 from fastapi import HTTPException
 
 import litellm
+from litellm.integrations.custom_guardrail import CustomGuardrail
+from litellm.integrations.custom_logger import CustomLogger
 from litellm.constants import PRE_CALL_EXECUTED_GUARDRAILS_KEY
+from litellm.integrations.custom_guardrail import guardrail_request_data_with_streaming
+from litellm.litellm_core_utils.chat_completion_agentic_loop import billed_responses_follow_up
 from litellm.litellm_core_utils.litellm_logging import Logging
 from litellm.proxy.guardrails.guardrail_hooks.compresr.compresr import (
     COMPRESR_RETRIEVE_TOOL_NAME,
     CompresrGuardrail,
     _content_hash,
+    _MAX_TRACKED_CALLS,
     _extract_compresr_tool_calls,
     _scoped_store_key,
     has_compresr_retrieve_tool,
 )
+from litellm.types.integrations.custom_logger import AgenticLoopPlan
+from litellm.types.llms.openai import ResponseAPIUsage, ResponsesAPIResponse
 from litellm.types.utils import CallTypes, GenericGuardrailAPIInputs
 
 FAKE_API_BASE = "https://compresr.example.com"
@@ -1083,6 +1091,173 @@ async def test_non_list_tools_left_untouched_when_injecting(guardrail: CompresrG
     assert result["tools"] is odd_tools
 
 
+_CALLERS_OWN_RETRIEVE_TOOL: Final = {
+    "type": "function",
+    "function": {"name": COMPRESR_RETRIEVE_TOOL_NAME, "parameters": {"type": "object", "properties": {}}},
+}
+
+
+CHAT_ALLOWED_TOOLS_CHOICE: Final = {
+    "type": "allowed_tools",
+    "allowed_tools": {"mode": "required", "tools": [{"type": "function", "function": {"name": "web_search"}}]},
+}
+RESPONSES_ALLOWED_TOOLS_CHOICE: Final = {
+    "type": "allowed_tools",
+    "mode": "auto",
+    "tools": [{"type": "function", "name": "web_search"}],
+}
+NO_CALLER_SCOPE: Final = SimpleNamespace(
+    litellm_call_id="call-id-1", model_call_details={"litellm_params": {"metadata": {}}}
+)
+
+
+async def _apply_with_tool_choice(
+    guardrail: CompresrGuardrail,
+    tool_choice: object,
+    logging_obj: object,
+    compressed_context: str = "compressed summary",
+    tools: object = None,
+    request_fields: Mapping[str, object] | None = None,
+) -> tuple[GenericGuardrailAPIInputs, dict[str, object]]:
+    request_data: Final[dict[str, object]] = {
+        "model": "gpt-5.6",
+        "tool_choice": json.loads(json.dumps(tool_choice)),
+        **(request_fields or {}),
+    }
+    inputs: Final = GenericGuardrailAPIInputs(
+        structured_messages=[dict(m) for m in AGENT_MESSAGES], **({} if tools is None else {"tools": tools})
+    )
+    mock_post: Final = AsyncMock(return_value=_make_single_compress_response(compressed_context=compressed_context))
+    with patch.object(guardrail.async_handler, "post", mock_post):
+        result: Final = await guardrail.apply_guardrail(
+            inputs=inputs,
+            request_data=request_data,
+            input_type="request",
+            logging_obj=logging_obj,
+        )
+    return result, request_data
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("tool_choice", "expected"),
+    [
+        pytest.param(
+            CHAT_ALLOWED_TOOLS_CHOICE,
+            {
+                "type": "allowed_tools",
+                "allowed_tools": {
+                    "mode": "required",
+                    "tools": [
+                        {"type": "function", "function": {"name": "web_search"}},
+                        {"type": "function", "function": {"name": COMPRESR_RETRIEVE_TOOL_NAME}},
+                    ],
+                },
+            },
+            id="chat_layout",
+        ),
+        pytest.param(
+            RESPONSES_ALLOWED_TOOLS_CHOICE,
+            {
+                "type": "allowed_tools",
+                "mode": "auto",
+                "tools": [
+                    {"type": "function", "name": "web_search"},
+                    {"type": "function", "name": COMPRESR_RETRIEVE_TOOL_NAME},
+                ],
+            },
+            id="responses_layout",
+        ),
+    ],
+)
+async def test_allowed_tools_choice_lets_the_model_call_the_retrieve_tool(
+    guardrail: CompresrGuardrail, tool_choice: object, expected: dict[str, object]
+):
+    result, request_data = await _apply_with_tool_choice(guardrail, tool_choice, _logging_obj("call-id-1"))
+
+    assert has_compresr_retrieve_tool(result["tools"])
+    assert request_data["tool_choice"] == expected
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "tool_choice",
+    [
+        "auto",
+        "none",
+        "required",
+        {"type": "function", "function": {"name": "web_search"}},
+        {"type": "function", "name": "web_search"},
+    ],
+)
+async def test_tool_choice_other_than_allowed_tools_is_sent_as_is(guardrail: CompresrGuardrail, tool_choice: object):
+    result, request_data = await _apply_with_tool_choice(guardrail, tool_choice, _logging_obj("call-id-1"))
+
+    assert has_compresr_retrieve_tool(result["tools"])
+    assert request_data["tool_choice"] == tool_choice
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("guardrail_kwargs", "logging_obj", "compressed_context", "tools"),
+    [
+        pytest.param({"enable_retrieval": False}, _logging_obj("call-id-1"), "compressed summary", None, id="recovery_off"),
+        pytest.param({}, NO_CALLER_SCOPE, "compressed summary", None, id="no_caller_scope"),
+        pytest.param({}, _logging_obj("call-id-1"), TOOL_OUTPUT, None, id="nothing_compressed"),
+        pytest.param(
+            {},
+            _logging_obj("call-id-1"),
+            "compressed summary",
+            {"type": "function", "function": {"name": "web_search"}},
+            id="tools_not_a_list",
+        ),
+    ],
+)
+async def test_allowed_tools_choice_is_untouched_when_no_retrieve_tool_goes_out(
+    guardrail_kwargs: dict[str, bool], logging_obj: object, compressed_context: str, tools: object
+):
+    result, request_data = await _apply_with_tool_choice(
+        _make_guardrail(**guardrail_kwargs),
+        CHAT_ALLOWED_TOOLS_CHOICE,
+        logging_obj,
+        compressed_context=compressed_context,
+        tools=tools,
+    )
+
+    assert not has_compresr_retrieve_tool(result.get("tools"))
+    assert request_data["tool_choice"] == CHAT_ALLOWED_TOOLS_CHOICE
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("tool_choice", [CHAT_ALLOWED_TOOLS_CHOICE, RESPONSES_ALLOWED_TOOLS_CHOICE])
+@pytest.mark.parametrize(
+    "request_fields",
+    [
+        pytest.param({"stream": True}, id="stream"),
+        pytest.param({"background": True}, id="background_response"),
+        pytest.param(guardrail_request_data_with_streaming({}, is_streaming=True), id="responses_websocket_frame"),
+        pytest.param({"_agentic_loop_depth": 3}, id="last_follow_up_the_loop_allows"),
+    ],
+)
+async def test_request_with_no_retrieve_loop_keeps_the_allowed_tools_choice(
+    guardrail: CompresrGuardrail, tool_choice: object, request_fields: Mapping[str, object]
+):
+    _, request_data = await _apply_with_tool_choice(
+        guardrail, tool_choice, _logging_obj("call-id-1"), request_fields=request_fields
+    )
+
+    assert request_data["tool_choice"] == tool_choice
+
+
+@pytest.mark.asyncio
+async def test_a_callers_own_retrieve_tool_keeps_the_callers_allowed_tools_choice(guardrail: CompresrGuardrail):
+    _, request_data = await _apply_with_tool_choice(
+        guardrail, CHAT_ALLOWED_TOOLS_CHOICE, _logging_obj("call-id-1"), tools=[_CALLERS_OWN_RETRIEVE_TOOL]
+    )
+
+    assert request_data["tool_choice"] == CHAT_ALLOWED_TOOLS_CHOICE
+
+
 def test_extract_compresr_tool_calls_tolerates_missing_keys():
     # A retrieve call missing id/arguments must not KeyError in the post-call
     # hook; it extracts with safe defaults and resolves to a rejection later.
@@ -1171,6 +1346,532 @@ async def test_agentic_plan_returns_stored_original(guardrail: CompresrGuardrail
     assert tool_result["content"] == TOOL_OUTPUT
 
 
+async def _plan_after_a_resolved_retrieve(
+    guardrail: CompresrGuardrail,
+    tool_choice: Mapping[str, object],
+    loop_kwargs: Mapping[str, object],
+    also_added_by: tuple[CustomGuardrail, ...] = (),
+) -> AgenticLoopPlan:
+    hash_value: Final = hashlib.sha256(TOOL_OUTPUT.encode()).hexdigest()[:24]
+    request: Final = await _compressed_request(guardrail)
+    for adder in also_added_by:
+        adder.mark_retrieve_tool_added(request)
+    return await guardrail.async_build_agentic_loop_plan(
+        tools={"tool_calls": [_retrieve_tool_call(hash_value, "call_abc")]},
+        model="gpt-5.6",
+        messages=[{"role": "user", "content": "Refund the order"}],
+        response=_make_openai_response_with_tool_call(
+            COMPRESR_RETRIEVE_TOOL_NAME, {"hash": hash_value}, tool_id="call_abc"
+        ),
+        anthropic_messages_provider_config=None,
+        anthropic_messages_optional_request_params={"tool_choice": json.loads(json.dumps(tool_choice))},
+        logging_obj=_logging_obj("call-id-1"),
+        stream=False,
+        kwargs={**request, **loop_kwargs},
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("tool_choice", "follow_up_choice"),
+    [
+        pytest.param(
+            {
+                "type": "allowed_tools",
+                "mode": "required",
+                "tools": [
+                    {"type": "function", "name": "issue_refund"},
+                    {"type": "function", "name": COMPRESR_RETRIEVE_TOOL_NAME},
+                ],
+            },
+            {"type": "allowed_tools", "mode": "required", "tools": [{"type": "function", "name": "issue_refund"}]},
+            id="required_follow_up_must_call_a_caller_tool",
+        ),
+        pytest.param(
+            {
+                "type": "allowed_tools",
+                "allowed_tools": {
+                    "mode": "auto",
+                    "tools": [
+                        {"type": "function", "function": {"name": "issue_refund"}},
+                        {"type": "function", "function": {"name": COMPRESR_RETRIEVE_TOOL_NAME}},
+                    ],
+                },
+            },
+            {
+                "type": "allowed_tools",
+                "allowed_tools": {"mode": "auto", "tools": [{"type": "function", "function": {"name": "issue_refund"}}]},
+            },
+            id="auto_follow_up_must_answer",
+        ),
+    ],
+)
+@pytest.mark.parametrize(
+    "loop_kwargs",
+    [{"_agentic_loop_depth": 2}, {"max_agentic_loops": 1}],
+    ids=["third_round_of_the_default_cap", "configured_cap_of_one"],
+)
+async def test_last_follow_up_the_loop_allows_sends_the_callers_choice_without_the_retrieve_tool(
+    guardrail: CompresrGuardrail,
+    tool_choice: dict[str, object],
+    follow_up_choice: object,
+    loop_kwargs: dict[str, object],
+):
+    plan: Final = await _plan_after_a_resolved_retrieve(guardrail, tool_choice, loop_kwargs)
+
+    assert plan.request_patch is not None
+    assert plan.request_patch.optional_params["tool_choice"] == follow_up_choice
+
+
+class _OtherRetrieveToolCallback(CustomLogger):
+    server_fulfilled_tool_names: ClassVar[frozenset[str]] = frozenset({"other_retrieve"})
+
+
+class _SharedNameRetrieveGuardrail(CustomGuardrail):
+    server_fulfilled_tool_names: ClassVar[frozenset[str]] = frozenset({"shared_retrieve"})
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("other_guardrail_added_its_tool", "kept_tools"),
+    [
+        pytest.param(False, [{"type": "function", "name": "shared_retrieve"}], id="callers_own_tool_is_kept"),
+        pytest.param(True, [], id="other_guardrails_added_tool_is_dropped"),
+    ],
+)
+async def test_last_follow_up_drops_another_guardrails_tool_only_when_it_added_that_tool(
+    guardrail: CompresrGuardrail,
+    monkeypatch: pytest.MonkeyPatch,
+    other_guardrail_added_its_tool: bool,
+    kept_tools: list[object],
+):
+    other: Final = _SharedNameRetrieveGuardrail(guardrail_name="shared-name-guardrail")
+    monkeypatch.setattr(litellm, "callbacks", [guardrail, other])
+    tool_choice: Final = {
+        "type": "allowed_tools",
+        "mode": "auto",
+        "tools": [
+            {"type": "function", "name": "shared_retrieve"},
+            {"type": "function", "name": COMPRESR_RETRIEVE_TOOL_NAME},
+        ],
+    }
+
+    plan: Final = await _plan_after_a_resolved_retrieve(
+        guardrail, tool_choice, {"_agentic_loop_depth": 2}, (other,) if other_guardrail_added_its_tool else ()
+    )
+
+    assert plan.request_patch is not None
+    assert plan.request_patch.optional_params["tool_choice"] == (
+        {"type": "allowed_tools", "mode": "auto", "tools": kept_tools} if kept_tools else "none"
+    )
+
+
+@pytest.mark.asyncio
+async def test_last_follow_up_the_loop_allows_drops_every_registered_retrieve_tool(
+    guardrail: CompresrGuardrail, monkeypatch: pytest.MonkeyPatch
+):
+    monkeypatch.setattr(litellm, "callbacks", [guardrail, _OtherRetrieveToolCallback()])
+    tool_choice: Final = {
+        "type": "allowed_tools",
+        "mode": "required",
+        "tools": [
+            {"type": "function", "name": "issue_refund"},
+            {"type": "function", "name": COMPRESR_RETRIEVE_TOOL_NAME},
+            {"type": "function", "name": "other_retrieve"},
+        ],
+    }
+
+    plan: Final = await _plan_after_a_resolved_retrieve(guardrail, tool_choice, {"_agentic_loop_depth": 2})
+
+    assert plan.request_patch is not None
+    assert plan.request_patch.optional_params["tool_choice"] == {
+        "type": "allowed_tools",
+        "mode": "required",
+        "tools": [{"type": "function", "name": "issue_refund"}],
+    }
+
+
+@pytest.mark.asyncio
+async def test_a_second_retrieve_round_drops_the_retrieve_tool_so_the_model_answers(guardrail: CompresrGuardrail):
+    tool_choice: Final = {
+        "type": "allowed_tools",
+        "mode": "auto",
+        "tools": [{"type": "function", "name": "issue_refund"}, {"type": "function", "name": COMPRESR_RETRIEVE_TOOL_NAME}],
+    }
+
+    plan: Final = await _plan_after_a_resolved_retrieve(guardrail, tool_choice, {"_agentic_loop_depth": 1})
+
+    assert plan.request_patch is not None
+    assert plan.request_patch.optional_params["tool_choice"] == {
+        "type": "allowed_tools",
+        "mode": "auto",
+        "tools": [{"type": "function", "name": "issue_refund"}],
+    }
+
+
+@pytest.mark.asyncio
+async def test_required_follow_up_drops_the_retrieve_tool_so_the_model_calls_a_caller_tool(guardrail: CompresrGuardrail):
+    tool_choice: Final = {
+        "type": "allowed_tools",
+        "mode": "required",
+        "tools": [{"type": "function", "name": "issue_refund"}, {"type": "function", "name": COMPRESR_RETRIEVE_TOOL_NAME}],
+    }
+
+    plan: Final = await _plan_after_a_resolved_retrieve(guardrail, tool_choice, {})
+
+    assert plan.request_patch is not None
+    assert plan.request_patch.optional_params["tool_choice"] == {
+        "type": "allowed_tools",
+        "mode": "required",
+        "tools": [{"type": "function", "name": "issue_refund"}],
+    }
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "tool_choice",
+    [
+        {
+            "type": "allowed_tools",
+            "mode": "auto",
+            "tools": [{"type": "function", "name": "issue_refund"}, {"type": "function", "name": COMPRESR_RETRIEVE_TOOL_NAME}],
+        },
+        {
+            "type": "allowed_tools",
+            "allowed_tools": {
+                "mode": "auto",
+                "tools": [
+                    {"type": "function", "function": {"name": "issue_refund"}},
+                    {"type": "function", "function": {"name": COMPRESR_RETRIEVE_TOOL_NAME}},
+                ],
+            },
+        },
+    ],
+    ids=["responses_layout", "chat_layout"],
+)
+async def test_retrieve_follow_up_keeps_the_retrieve_tool_so_the_model_can_look_up_another_result(
+    guardrail: CompresrGuardrail, tool_choice: dict[str, object]
+):
+    plan: Final = await _plan_after_a_resolved_retrieve(guardrail, tool_choice, {})
+
+    assert plan.request_patch is not None
+    assert plan.request_patch.optional_params["tool_choice"] == tool_choice
+
+
+_ALLOWED_TOOLS_AUTO: Final = {
+    "type": "allowed_tools",
+    "mode": "auto",
+    "tools": [{"type": "function", "name": "issue_refund"}, {"type": "function", "name": COMPRESR_RETRIEVE_TOOL_NAME}],
+}
+
+
+async def _compressed_request(
+    *guardrails: CompresrGuardrail, call_id: str = "call-id-1", tools: list[object] | None = None
+) -> dict[str, object]:
+    request_data: Final[dict[str, object]] = {
+        "model": "gpt-5.6",
+        "tool_choice": json.loads(json.dumps(_ALLOWED_TOOLS_AUTO)),
+    }
+    for compressing in guardrails:
+        with patch.object(compressing.async_handler, "post", AsyncMock(return_value=_make_single_compress_response())):
+            await compressing.apply_guardrail(
+                inputs=GenericGuardrailAPIInputs(
+                    structured_messages=[dict(m) for m in AGENT_MESSAGES], **({} if tools is None else {"tools": tools})
+                ),
+                request_data=request_data,
+                input_type="request",
+                logging_obj=_logging_obj(call_id),
+            )
+    return request_data
+
+
+async def _plan_for_hash(
+    guardrail: CompresrGuardrail,
+    hash_value: str,
+    tool_choice: object = _ALLOWED_TOOLS_AUTO,
+    request: Mapping[str, object] | None = None,
+) -> AgenticLoopPlan:
+    return await guardrail.async_build_agentic_loop_plan(
+        tools={"tool_calls": [_retrieve_tool_call(hash_value, "call_abc")]},
+        model="gpt-5.6",
+        messages=[{"role": "user", "content": "q"}],
+        response=_make_openai_response_with_tool_call(
+            COMPRESR_RETRIEVE_TOOL_NAME, {"hash": hash_value}, tool_id="call_abc"
+        ),
+        anthropic_messages_provider_config=None,
+        anthropic_messages_optional_request_params={} if tool_choice is None else {"tool_choice": tool_choice},
+        logging_obj=_logging_obj("call-id-1"),
+        stream=False,
+        kwargs=dict(request or {}),
+    )
+
+
+@pytest.mark.asyncio
+async def test_retrieve_call_for_an_unknown_hash_is_answered_instead_of_reaching_the_client(
+    guardrail: CompresrGuardrail, monkeypatch: pytest.MonkeyPatch
+):
+    monkeypatch.setattr(litellm, "callbacks", [guardrail])
+    request: Final = await _compressed_request(guardrail)
+
+    plan: Final = await _plan_for_hash(guardrail, "e" * 24, request=request)
+
+    assert plan.run_agentic_loop is True
+    assert plan.request_patch is not None
+    tool_result: Final = plan.request_patch.messages[-1]
+    assert tool_result["role"] == "tool"
+    assert tool_result["tool_call_id"] == "call_abc"
+    assert "not found" in tool_result["content"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("compressing_guardrail_names", "callers_tools"),
+    [((), None), (("other-compresr",), None), (("compresr",), [_CALLERS_OWN_RETRIEVE_TOOL])],
+    ids=[
+        "no_compresr_ran_on_the_request",
+        "another_compresr_added_its_tool",
+        "the_caller_already_sent_the_retrieve_tool",
+    ],
+)
+async def test_retrieve_call_on_a_request_this_guardrail_never_added_its_tool_to_is_left_to_the_client(
+    guardrail: CompresrGuardrail,
+    monkeypatch: pytest.MonkeyPatch,
+    compressing_guardrail_names: tuple[str, ...],
+    callers_tools: list[object] | None,
+):
+    monkeypatch.setattr(litellm, "callbacks", [guardrail])
+    request: Final = await _compressed_request(
+        *(_make_guardrail(guardrail_name=name) for name in compressing_guardrail_names), tools=callers_tools
+    )
+
+    plan: Final = await _plan_for_hash(guardrail, "e" * 24, request=request)
+
+    assert plan.run_agentic_loop is False
+
+
+@pytest.mark.asyncio
+async def test_unknown_hash_follow_up_cannot_call_the_retrieve_tool_again(
+    guardrail: CompresrGuardrail, monkeypatch: pytest.MonkeyPatch
+):
+    monkeypatch.setattr(litellm, "callbacks", [guardrail])
+    request: Final = await _compressed_request(guardrail)
+    choice: Final = {
+        "type": "allowed_tools",
+        "mode": "auto",
+        "tools": [{"type": "function", "name": "issue_refund"}, {"type": "function", "name": COMPRESR_RETRIEVE_TOOL_NAME}],
+    }
+    stale_hash: Final = "e" * 24
+
+    plan: Final = await guardrail.async_build_agentic_loop_plan(
+        tools={"tool_calls": [_retrieve_tool_call(stale_hash, "call_abc")]},
+        model="gpt-5.6",
+        messages=[{"role": "user", "content": "q"}],
+        response=_make_openai_response_with_tool_call(
+            COMPRESR_RETRIEVE_TOOL_NAME, {"hash": stale_hash}, tool_id="call_abc"
+        ),
+        anthropic_messages_provider_config=None,
+        anthropic_messages_optional_request_params={"tool_choice": choice},
+        logging_obj=_logging_obj("call-id-1"),
+        stream=False,
+        kwargs=request,
+    )
+
+    assert plan.request_patch is not None
+    assert "not found" in plan.request_patch.messages[-1]["content"]
+    assert plan.request_patch.optional_params["tool_choice"] == {
+        "type": "allowed_tools",
+        "mode": "auto",
+        "tools": [{"type": "function", "name": "issue_refund"}],
+    }
+
+
+@pytest.mark.asyncio
+async def test_stale_hash_in_the_follow_up_after_a_found_one_is_answered_instead_of_reaching_the_client(
+    guardrail: CompresrGuardrail, monkeypatch: pytest.MonkeyPatch
+):
+    monkeypatch.setattr(litellm, "callbacks", [guardrail])
+    request: Final = await _compressed_request(guardrail)
+    hash_value: Final = hashlib.sha256(TOOL_OUTPUT.encode()).hexdigest()[:24]
+    first_round: Final = await _plan_for_hash(guardrail, hash_value, request=request)
+    assert first_round.request_patch is not None
+
+    follow_up_round: Final = await _plan_for_hash(
+        guardrail,
+        "e" * 24,
+        first_round.request_patch.optional_params["tool_choice"],
+        request=first_round.request_patch.kwargs,
+    )
+
+    assert follow_up_round.run_agentic_loop is True
+    assert follow_up_round.request_patch is not None
+    assert "not found" in follow_up_round.request_patch.messages[-1]["content"]
+
+
+@pytest.mark.asyncio
+async def test_stale_hash_after_another_compresr_guardrails_follow_up_is_answered_by_the_one_that_added_the_tool(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    adder: Final = _make_guardrail(guardrail_name="compresr-adder")
+    other: Final = _make_guardrail(guardrail_name="compresr-other")
+    monkeypatch.setattr(litellm, "callbacks", [adder, other])
+    request: Final = await _compressed_request(adder)
+    others_hash: Final = "f" * 24
+    other._store_originals(_scoped_store_key(_logging_obj("call-id-1")), {others_hash: TOOL_OUTPUT})
+    others_round: Final = await _plan_for_hash(other, others_hash, request=request)
+    assert others_round.request_patch is not None
+
+    stale_round: Final = await _plan_for_hash(
+        adder,
+        "e" * 24,
+        others_round.request_patch.optional_params["tool_choice"],
+        request=others_round.request_patch.kwargs,
+    )
+
+    assert stale_round.run_agentic_loop is True
+    assert stale_round.request_patch is not None
+    assert "not found" in stale_round.request_patch.messages[-1]["content"]
+
+
+@pytest.mark.asyncio
+async def test_allowed_tools_retrieve_call_is_answered_after_its_originals_were_evicted(
+    guardrail: CompresrGuardrail, monkeypatch: pytest.MonkeyPatch
+):
+    monkeypatch.setattr(litellm, "callbacks", [guardrail])
+    request: Final = await _compressed_request(guardrail)
+    hash_value: Final = hashlib.sha256(TOOL_OUTPUT.encode()).hexdigest()[:24]
+    plan_before_eviction: Final = await _plan_for_hash(guardrail, hash_value, request=request)
+    for newer_call in range(_MAX_TRACKED_CALLS):
+        await _compressed_request(guardrail, call_id=f"newer-call-{newer_call}")
+
+    plan: Final = await _plan_for_hash(guardrail, hash_value, request=request)
+
+    assert plan_before_eviction.request_patch is not None
+    assert plan_before_eviction.request_patch.messages[-1]["content"] == TOOL_OUTPUT
+    assert plan.run_agentic_loop is True
+    assert plan.request_patch is not None
+    assert "not found" in plan.request_patch.messages[-1]["content"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("tool_choice", ["auto", None], ids=["plain_auto", "no_tool_choice"])
+async def test_unknown_hash_outside_an_allowed_tools_choice_is_left_to_the_client(
+    guardrail: CompresrGuardrail, monkeypatch: pytest.MonkeyPatch, tool_choice: object
+):
+    guardrail._store_originals(_scoped_store_key(_logging_obj("call-id-1")), {"a" * 24: TOOL_OUTPUT})
+    monkeypatch.setattr(litellm, "callbacks", [guardrail])
+
+    plan: Final = await _plan_for_hash(guardrail, "e" * 24, tool_choice)
+
+    assert plan.run_agentic_loop is False
+
+
+def _responses_round(output: list[dict[str, object]], input_tokens: int, output_tokens: int) -> ResponsesAPIResponse:
+    return ResponsesAPIResponse(
+        id="resp_1",
+        created_at=0,
+        model="gpt-4o-mini",
+        object="response",
+        status="completed",
+        output=output,
+        usage=ResponseAPIUsage(
+            input_tokens=input_tokens, output_tokens=output_tokens, total_tokens=input_tokens + output_tokens
+        ),
+    )
+
+
+@pytest.mark.asyncio
+async def test_responses_retrieval_bills_the_round_that_asked_for_the_retrieve_with_its_followup(
+    guardrail: CompresrGuardrail,
+):
+    from litellm.proxy._types import UserAPIKeyAuth
+
+    hash_value: Final = hashlib.sha256(TOOL_OUTPUT.encode()).hexdigest()[:24]
+    logging_obj: Final = Logging(
+        model="gpt-4o-mini",
+        messages=[],
+        stream=False,
+        call_type=CallTypes.aresponses.value,
+        start_time=datetime.datetime(2026, 1, 1, tzinfo=datetime.timezone.utc),
+        litellm_call_id="call-1",
+        function_id="fn-compresr-billing",
+    )
+    logging_obj.update_environment_variables(
+        model="gpt-4o-mini",
+        optional_params={},
+        litellm_params={"metadata": {"user_api_key_auth": UserAPIKeyAuth(api_key="hash-default")}},
+        custom_llm_provider="openai",
+    )
+    store_key: Final = _scoped_store_key(logging_obj)
+    assert store_key is not None
+    guardrail._store_originals(store_key, {hash_value: TOOL_OUTPUT})
+    retrieve_round: Final = _responses_round(
+        [
+            {
+                "type": "function_call",
+                "id": "fc_abc",
+                "call_id": "call_abc",
+                "name": COMPRESR_RETRIEVE_TOOL_NAME,
+                "arguments": json.dumps({"hash": hash_value}),
+                "status": "completed",
+            }
+        ],
+        input_tokens=1000,
+        output_tokens=50,
+    )
+    answer_round: Final = _responses_round(
+        [
+            {
+                "type": "message",
+                "id": "msg_1",
+                "role": "assistant",
+                "status": "completed",
+                "content": [{"type": "output_text", "text": "The tracking number is TRK1.", "annotations": []}],
+            }
+        ],
+        input_tokens=3000,
+        output_tokens=20,
+    )
+
+    plan: Final = await guardrail.async_build_agentic_loop_plan(
+        tools={"tool_calls": [_retrieve_tool_call(hash_value, "call_abc")]},
+        model="gpt-4o-mini",
+        messages=[{"role": "user", "content": "What is the tracking number?"}],
+        response=retrieve_round,
+        anthropic_messages_provider_config=None,
+        anthropic_messages_optional_request_params={},
+        logging_obj=logging_obj,
+        stream=False,
+        kwargs={},
+    )
+    billed: Final = billed_responses_follow_up(retrieve_round, answer_round, logging_obj, plan)
+
+    assert isinstance(billed, ResponsesAPIResponse)
+    assert billed.usage is not None
+    assert (billed.usage.input_tokens, billed.usage.output_tokens, billed.usage.total_tokens) == (4000, 70, 4070)
+    price: Final = litellm.model_cost["gpt-4o-mini"]
+    assert billed._hidden_params["response_cost"] == pytest.approx(
+        4000 * price["input_cost_per_token"] + 70 * price["output_cost_per_token"]
+    )
+
+@pytest.mark.asyncio
+async def test_retrieve_call_for_a_hash_another_compresr_guardrail_holds_is_left_to_it(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    holder: Final = _make_guardrail(guardrail_name="compresr-holder")
+    bystander: Final = _make_guardrail(guardrail_name="compresr-bystander")
+    hash_value: Final = "f" * 24
+    request: Final = await _compressed_request(holder, bystander)
+    holder._store_originals(_scoped_store_key(_logging_obj("call-id-1")), {hash_value: TOOL_OUTPUT})
+    monkeypatch.setattr(litellm, "callbacks", [bystander, holder])
+
+    bystander_plan: Final = await _plan_for_hash(bystander, hash_value, request=request)
+    holder_plan: Final = await _plan_for_hash(holder, hash_value, request=request)
+
+    assert bystander_plan.run_agentic_loop is False
+    assert holder_plan.request_patch is not None
+    assert holder_plan.request_patch.messages[-1]["content"] == TOOL_OUTPUT
+
+
 @pytest.mark.asyncio
 async def test_agentic_plan_preserves_list_shaped_assistant_text(guardrail: CompresrGuardrail):
     """Some providers return chat assistant content as list-of-parts; the
@@ -1235,6 +1936,24 @@ async def test_agentic_plan_strips_other_guardrails_executed_markers(guardrail: 
     assert PRE_CALL_EXECUTED_GUARDRAILS_KEY not in out["litellm_metadata"]
     assert kwargs["metadata"][PRE_CALL_EXECUTED_GUARDRAILS_KEY] == [own_marker, "token:pii_guardrail"]
     assert kwargs["litellm_metadata"][PRE_CALL_EXECUTED_GUARDRAILS_KEY] == ["token:other_guardrail"]
+
+
+@pytest.mark.asyncio
+async def test_retrieval_follow_up_keeps_another_compression_guardrails_marker_so_it_does_not_recompress(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    retriever: Final = _make_guardrail(guardrail_name="compresr-retriever")
+    other: Final = _make_guardrail(guardrail_name="compresr-other")
+    monkeypatch.setattr(litellm, "callbacks", [retriever, other])
+    request: Final = await _compressed_request(retriever)
+    other.mark_pre_call_hook_ran(request)
+
+    plan: Final = await _plan_for_hash(
+        retriever, hashlib.sha256(TOOL_OUTPUT.encode()).hexdigest()[:24], request=request
+    )
+
+    assert plan.request_patch is not None
+    assert other.pre_call_hook_ran_or_raised(plan.request_patch.kwargs)
 
 
 @pytest.mark.asyncio

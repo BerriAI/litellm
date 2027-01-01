@@ -101,6 +101,7 @@ _WEB_SEARCH_DENIED_MARKER: Final = f"web_search_denied:{_PRE_CALL_EXECUTED_TOKEN
 _PRE_CALL_RAISED_TOKEN: Final = secrets.token_hex(16)
 _DEPLOYMENT_HOOK_RAN_TOKEN: Final = secrets.token_hex(16)
 _POST_CALL_CHECKED_TOKEN: Final = secrets.token_hex(16)
+_RETRIEVE_TOOL_ADDED_TOKEN: Final = f"retrieve_tool_added:{_PRE_CALL_EXECUTED_TOKEN}"
 
 _GUARDRAIL_BLOCK_STATUS_CODES: Final = frozenset({400, 403, 422})
 
@@ -481,6 +482,10 @@ def without_server_streaming_classification(data: Mapping[str, object]) -> dict[
     }
 
 
+def is_server_classified_stream(data: Mapping[str, object]) -> bool:
+    return data.get(SERVER_STREAMING_CLASSIFICATION_KEY) is SERVER_STREAMING_CLASSIFICATION_MARKER
+
+
 def guardrail_request_data_with_streaming(
     data: Mapping[str, object],
     *,
@@ -582,6 +587,14 @@ def _record_guardrail_marker(
                 meta[PRE_CALL_EXECUTED_GUARDRAILS_KEY] = [marker]
             return
     data["metadata"] = {PRE_CALL_EXECUTED_GUARDRAILS_KEY: [marker]}
+
+
+def _added_its_server_tools(callback: CustomLogger, request: Mapping[str, object]) -> bool:
+    return not isinstance(callback, CustomGuardrail) or callback.retrieve_tool_added(request)
+
+
+def is_retrieve_tool_added_marker(marker: object) -> bool:
+    return isinstance(marker, str) and marker.startswith(f"{_RETRIEVE_TOOL_ADDED_TOKEN}:")
 
 
 def record_web_search_denied(
@@ -1342,6 +1355,33 @@ class CustomGuardrail(CustomLogger):
     def deployment_hook_ran(self, data: Mapping[str, object]) -> bool:
         """Whether a deployment-level hook ran this guardrail as a policy pipeline step of this request."""
         return _request_carries_marker(data, self._marker(_DEPLOYMENT_HOOK_RAN_TOKEN))
+
+    def mark_retrieve_tool_added(
+        self,
+        data: dict[str, object],  # mutable-ok: the request payload the marker is recorded on
+    ) -> None:
+        _record_guardrail_marker(data, self._retrieve_tool_added_marker())
+
+    def retrieve_tool_added(self, data: Mapping[str, object]) -> bool:
+        return _request_carries_marker(data, self._retrieve_tool_added_marker())
+
+    def own_added_tool_names(self, request: Mapping[str, object]) -> frozenset[str]:
+        return self.server_fulfilled_tool_names if self.retrieve_tool_added(request) else frozenset()
+
+    def server_tool_names_added_to(self, request: Mapping[str, object], callbacks: Iterable[object]) -> frozenset[str]:
+        answering: Final = (c for c in (self, *callbacks) if isinstance(c, CustomLogger))
+        return frozenset(
+            chain.from_iterable(c.server_fulfilled_tool_names for c in answering if _added_its_server_tools(c, request))
+        )
+
+    def tool_answering_pre_call_markers(self, callbacks: Iterable[object]) -> frozenset[str]:
+        answering: Final = (
+            c for c in (self, *callbacks) if isinstance(c, CustomGuardrail) and c.server_fulfilled_tool_names
+        )
+        return frozenset(marker for marker in (guardrail._pre_call_marker() for guardrail in answering) if marker)
+
+    def _retrieve_tool_added_marker(self) -> str | None:
+        return self._marker(_RETRIEVE_TOOL_ADDED_TOKEN)
 
     def _record_deployment_hook_run(
         self,
