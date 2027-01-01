@@ -36,7 +36,7 @@ from litellm.llms.base_llm.chat.transformation import BaseLLMException
 from litellm.llms.base_llm.responses.codex_compat import drop_unsupported_tools, normalize_codex_input_items
 from litellm.llms.base_llm.responses.transformation import ReasoningSummaryLevel
 from litellm.llms.bedrock.base_aws_llm import BaseAWSLLM, sign_aws_request
-from litellm.llms.bedrock.common_utils import BedrockError
+from litellm.llms.bedrock.common_utils import BedrockError, with_schema_size_limits_bedrock_accepts
 from litellm.llms.bedrock_mantle.common_utils import (
     MANTLE_HOST_RE,
     BedrockMantleAuthMixin,
@@ -333,9 +333,10 @@ class BedrockMantleResponsesAPIConfig(BedrockMantleAuthMixin, OpenAIResponsesAPI
         region: Final = cls._resolve_region(
             {"aws_region_name": litellm_params.aws_region_name, "api_base": litellm_params.api_base}
         )
+        bounded: Final = with_schema_size_limits_bedrock_accepts(params, model)
         if mantle_supports_all_json_schema_keywords(model, region, litellm_params, model_cost_table.published()):
-            return params
-        return with_values_gemma_4_accepts(params, model, cls._value_gemma_4_accepts)
+            return bounded
+        return with_values_gemma_4_accepts(bounded, model, cls._value_gemma_4_accepts)
 
     @classmethod
     def _value_gemma_4_accepts(cls, key: str, value: object) -> object:

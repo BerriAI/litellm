@@ -31865,6 +31865,7 @@
         "supports_tool_choice": true
     },
     "deepseek.v3-v1:0": {
+        "bedrock_supports_converse_tool_max_items_above_10000": false,
         "successor_model": "deepseek.v3.2",
         "deprecation_date": "2027-03-30",
         "deprecation_source": "https://docs.aws.amazon.com/bedrock/latest/userguide/model-card-deepseek-deepseek-v3-1.html",
@@ -31888,6 +31889,7 @@
         "supports_native_structured_output": true
     },
     "deepseek.v3.2": {
+        "bedrock_supports_converse_tool_max_items_above_10000": false,
         "input_cost_per_token": 6.2e-07,
         "input_cost_per_token_batches": 3.1e-07,
         "input_cost_per_token_flex": 3.1e-07,
@@ -44654,6 +44656,7 @@
         "output_cost_per_token": 2e-06
     },
     "google.gemma-3-12b-it": {
+        "bedrock_supports_converse_tool_max_items_above_10000": false,
         "successor_model": "bedrock_mantle/google.gemma-4-26b-a4b",
         "deprecation_date": "2027-03-30",
         "deprecation_source": "https://docs.aws.amazon.com/bedrock/latest/userguide/model-lifecycle-legacy.html",
@@ -44677,6 +44680,7 @@
         "supports_vision": true
     },
     "google.gemma-3-27b-it": {
+        "bedrock_supports_converse_tool_max_items_above_10000": false,
         "successor_model": "bedrock_mantle/google.gemma-4-31b",
         "deprecation_date": "2027-03-30",
         "deprecation_source": "https://docs.aws.amazon.com/bedrock/latest/userguide/model-lifecycle-legacy.html",
@@ -44700,6 +44704,7 @@
         "supports_vision": true
     },
     "google.gemma-3-4b-it": {
+        "bedrock_supports_converse_tool_max_items_above_10000": false,
         "successor_model": "bedrock_mantle/google.gemma-4-e2b",
         "deprecation_date": "2027-03-30",
         "deprecation_source": "https://docs.aws.amazon.com/bedrock/latest/userguide/model-lifecycle-legacy.html",
@@ -54551,6 +54556,7 @@
         "supports_tool_choice": true
     },
     "minimax.minimax-m2": {
+        "bedrock_supports_converse_tool_max_items_above_10000": false,
         "successor_model": "minimax.minimax-m2.5",
         "deprecation_date": "2027-03-30",
         "deprecation_source": "https://docs.aws.amazon.com/bedrock/latest/userguide/model-lifecycle-legacy.html",
@@ -54575,6 +54581,7 @@
         "supports_vision": false
     },
     "minimax.minimax-m2.1": {
+        "bedrock_supports_converse_tool_max_items_above_10000": false,
         "successor_model": "minimax.minimax-m2.5",
         "deprecation_date": "2027-03-30",
         "deprecation_source": "https://docs.aws.amazon.com/bedrock/latest/userguide/model-lifecycle-legacy.html",
@@ -54599,6 +54606,7 @@
         "supports_vision": false
     },
     "minimax.minimax-m2.5": {
+        "bedrock_supports_converse_tool_max_items_above_10000": false,
         "input_cost_per_token": 3e-07,
         "input_cost_per_token_batches": 1.5e-07,
         "input_cost_per_token_flex": 1.5e-07,
@@ -54862,6 +54870,7 @@
     },
     "mistral.devstral-2-123b": {
         "bedrock_invoke_takes_openai_chat_body": true,
+        "bedrock_supports_converse_tool_max_items_above_10000": false,
         "successor_model": "mistral/mistral-medium-3-5",
         "deprecation_date": "2027-03-30",
         "deprecation_source": "https://docs.aws.amazon.com/bedrock/latest/userguide/model-lifecycle-legacy.html",
@@ -54893,6 +54902,7 @@
         "bedrock_provider_config": {
             "invoke_takes_openai_chat_body": true
         },
+        "bedrock_supports_converse_tool_max_items_above_10000": false,
         "input_cost_per_token": 5e-07,
         "input_cost_per_token_batches": 2.5e-07,
         "input_cost_per_token_flex": 2.5e-07,
@@ -54915,6 +54925,7 @@
     },
     "mistral.ministral-3-14b-instruct": {
         "bedrock_invoke_takes_openai_chat_body": true,
+        "bedrock_supports_converse_tool_max_items_above_10000": false,
         "deprecation_date": "2027-04-25",
         "deprecation_source": "https://docs.aws.amazon.com/bedrock/latest/userguide/model-card-mistral-ai-ministral-14b-3-0.md",
         "input_cost_per_token": 2e-07,
@@ -54943,6 +54954,7 @@
     },
     "mistral.ministral-3-3b-instruct": {
         "bedrock_invoke_takes_openai_chat_body": true,
+        "bedrock_supports_converse_tool_max_items_above_10000": false,
         "deprecation_date": "2027-04-25",
         "deprecation_source": "https://docs.aws.amazon.com/bedrock/latest/userguide/model-card-mistral-ai-ministral-3b.md",
         "input_cost_per_token": 1e-07,
@@ -54971,6 +54983,7 @@
     },
     "mistral.ministral-3-8b-instruct": {
         "bedrock_invoke_takes_openai_chat_body": true,
+        "bedrock_supports_converse_tool_max_items_above_10000": false,
         "deprecation_date": "2027-04-25",
         "deprecation_source": "https://docs.aws.amazon.com/bedrock/latest/userguide/model-card-mistral-ai-ministral-3-8b.md",
         "input_cost_per_token": 1.5e-07,
@@ -55064,6 +55077,7 @@
     },
     "mistral.mistral-large-3-675b-instruct": {
         "bedrock_invoke_takes_openai_chat_body": true,
+        "bedrock_supports_converse_tool_max_items_above_10000": false,
         "input_cost_per_token": 5e-07,
         "input_cost_per_token_batches": 2.5e-07,
         "input_cost_per_token_flex": 2.5e-07,
@@ -55136,6 +55150,7 @@
     },
     "mistral.voxtral-mini-3b-2507": {
         "bedrock_invoke_takes_openai_chat_body": true,
+        "bedrock_supports_converse_tool_max_items_above_10000": false,
         "successor_model": "mistral/voxtral-mini-2602",
         "deprecation_date": "2027-03-30",
         "deprecation_source": "https://docs.aws.amazon.com/bedrock/latest/userguide/model-lifecycle-legacy.html",
@@ -55161,6 +55176,7 @@
     },
     "mistral.voxtral-small-24b-2507": {
         "bedrock_invoke_takes_openai_chat_body": true,
+        "bedrock_supports_converse_tool_max_items_above_10000": false,
         "deprecation_date": "2027-03-30",
         "deprecation_source": "https://docs.aws.amazon.com/bedrock/latest/userguide/model-lifecycle-legacy.html",
         "input_cost_per_token": 1e-07,
@@ -56655,6 +56671,7 @@
         "supports_vision": true
     },
     "moonshot.kimi-k2-thinking": {
+        "bedrock_supports_converse_tool_max_items_above_10000": false,
         "successor_model": "moonshotai.kimi-k3.1",
         "deprecation_date": "2027-03-30",
         "deprecation_source": "https://docs.aws.amazon.com/bedrock/latest/userguide/model-lifecycle-legacy.html",
@@ -56680,6 +56697,7 @@
         "supports_vision": false
     },
     "moonshotai.kimi-k2.5": {
+        "bedrock_supports_converse_tool_max_items_above_10000": false,
         "deprecation_date": "2027-04-25",
         "deprecation_source": "https://docs.aws.amazon.com/bedrock/latest/userguide/model-card-moonshot-ai-kimi-k2-5.md",
         "input_cost_per_token": 6e-07,
@@ -58049,6 +58067,7 @@
         "source": "https://tokenfactory.nebius.com/models/catalog/embedding/Qwen%2FQwen3-Embedding-8B"
     },
     "nvidia.nemotron-nano-12b-v2": {
+        "bedrock_supports_converse_tool_max_items_above_10000": false,
         "deprecation_date": "2027-03-30",
         "deprecation_source": "https://docs.aws.amazon.com/bedrock/latest/userguide/model-lifecycle-legacy.html",
         "input_cost_per_token": 2e-07,
@@ -58071,6 +58090,7 @@
         "supports_vision": true
     },
     "nvidia.nemotron-nano-9b-v2": {
+        "bedrock_supports_converse_tool_max_items_above_10000": false,
         "successor_model": "nvidia.nemotron-nano-3-30b",
         "deprecation_date": "2027-03-30",
         "deprecation_source": "https://docs.aws.amazon.com/bedrock/latest/userguide/model-lifecycle-legacy.html",
@@ -58094,6 +58114,7 @@
         "supports_vision": false
     },
     "nvidia.nemotron-nano-3-30b": {
+        "bedrock_supports_converse_tool_max_items_above_10000": false,
         "input_cost_per_token": 6e-08,
         "input_cost_per_token_batches": 3e-08,
         "input_cost_per_token_flex": 3e-08,
@@ -58116,6 +58137,7 @@
         "supports_vision": false
     },
     "nvidia.nemotron-super-3-120b": {
+        "bedrock_supports_converse_tool_max_items_above_10000": false,
         "input_cost_per_token": 1.5e-07,
         "input_cost_per_token_batches": 7.5e-08,
         "input_cost_per_token_flex": 7.5e-08,
@@ -60212,6 +60234,7 @@
         "output_cost_per_token": 0.0
     },
     "openai.gpt-oss-120b-1:0": {
+        "bedrock_supports_converse_tool_max_items_above_10000": false,
         "supports_vision": false,
         "supported_endpoints": [
             "/v1/chat/completions"
@@ -60241,6 +60264,7 @@
         }
     },
     "openai.gpt-oss-20b-1:0": {
+        "bedrock_supports_converse_tool_max_items_above_10000": false,
         "supports_vision": false,
         "supported_endpoints": [
             "/v1/chat/completions"
@@ -60273,6 +60297,7 @@
         "bedrock_provider_config": {
             "supports_runtime_chat_completions_inline_reasoning": true
         },
+        "bedrock_supports_converse_tool_max_items_above_10000": false,
         "input_cost_per_token": 1.5e-07,
         "input_cost_per_token_batches": 7e-08,
         "input_cost_per_token_flex": 7e-08,
@@ -60297,6 +60322,7 @@
         "bedrock_provider_config": {
             "supports_runtime_chat_completions_inline_reasoning": true
         },
+        "bedrock_supports_converse_tool_max_items_above_10000": false,
         "input_cost_per_token": 7e-08,
         "input_cost_per_token_batches": 3e-08,
         "input_cost_per_token_flex": 3e-08,
@@ -61148,6 +61174,7 @@
     },
     "qwen.qwen3-coder-480b-a35b-v1:0": {
         "bedrock_invoke_takes_openai_chat_body": true,
+        "bedrock_supports_converse_tool_max_items_above_10000": false,
         "successor_model": "qwen.qwen3-coder-next",
         "deprecation_date": "2027-03-30",
         "deprecation_source": "https://docs.aws.amazon.com/bedrock/latest/userguide/model-card-qwen-qwen3-coder-480b-a35b-instruct.html",
@@ -61177,6 +61204,7 @@
     },
     "qwen.qwen3-235b-a22b-2507-v1:0": {
         "bedrock_invoke_takes_openai_chat_body": true,
+        "bedrock_supports_converse_tool_max_items_above_10000": false,
         "input_cost_per_token": 2.2e-07,
         "input_cost_per_token_flex": 1.1e-07,
         "input_cost_per_token_priority": 3.85e-07,
@@ -61200,6 +61228,7 @@
     },
     "qwen.qwen3-coder-30b-a3b-v1:0": {
         "bedrock_invoke_takes_openai_chat_body": true,
+        "bedrock_supports_converse_tool_max_items_above_10000": false,
         "successor_model": "qwen.qwen3-coder-next",
         "deprecation_date": "2027-03-30",
         "deprecation_source": "https://docs.aws.amazon.com/bedrock/latest/userguide/model-lifecycle-legacy.html",
@@ -61228,6 +61257,7 @@
     },
     "qwen.qwen3-32b-v1:0": {
         "bedrock_invoke_takes_openai_chat_body": true,
+        "bedrock_supports_converse_tool_max_items_above_10000": false,
         "input_cost_per_token": 1.5e-07,
         "input_cost_per_token_batches": 7.5e-08,
         "input_cost_per_token_flex": 7.5e-08,
@@ -61253,6 +61283,7 @@
     },
     "qwen.qwen3-next-80b-a3b": {
         "bedrock_invoke_takes_openai_chat_body": true,
+        "bedrock_supports_converse_tool_max_items_above_10000": false,
         "input_cost_per_token": 1.4e-07,
         "cache_read_input_token_cost_batches": 0.0,
         "input_cost_per_token_batches": 7e-08,
@@ -61406,6 +61437,7 @@
     },
     "qwen.qwen3-vl-235b-a22b": {
         "bedrock_invoke_takes_openai_chat_body": true,
+        "bedrock_supports_converse_tool_max_items_above_10000": false,
         "input_cost_per_token": 5.3e-07,
         "input_cost_per_token_batches": 2.6e-07,
         "input_cost_per_token_flex": 2.6e-07,
@@ -61431,6 +61463,7 @@
     },
     "qwen.qwen3-coder-next": {
         "bedrock_invoke_takes_openai_chat_body": true,
+        "bedrock_supports_converse_tool_max_items_above_10000": false,
         "input_cost_per_token": 5e-07,
         "input_cost_per_token_batches": 2.5e-07,
         "input_cost_per_token_flex": 2.5e-07,
@@ -65658,6 +65691,7 @@
         }
     },
     "us-gov.xai.grok-4.6": {
+        "bedrock_supports_converse_tool_max_items_above_10000": false,
         "bedrock_converse_min_max_tokens": 16,
         "supports_regex_lookaround": false,
         "input_cost_per_token": 2.64e-06,
@@ -72040,6 +72074,7 @@
         "alias_of": "xai/grok-4.7"
     },
     "zai.glm-4.7": {
+        "bedrock_supports_converse_tool_max_items_above_10000": false,
         "deprecation_date": "2027-03-30",
         "deprecation_source": "https://docs.aws.amazon.com/bedrock/latest/userguide/model-lifecycle-legacy.html",
         "successor_model": "zai.glm-5",
@@ -72065,6 +72100,7 @@
         "supports_vision": false
     },
     "zai.glm-5": {
+        "bedrock_supports_converse_tool_max_items_above_10000": false,
         "deprecation_date": "2027-04-25",
         "deprecation_source": "https://docs.aws.amazon.com/bedrock/latest/userguide/model-card-zai-glm-5.md",
         "input_cost_per_token": 1e-06,
@@ -72090,6 +72126,7 @@
         "supports_vision": false
     },
     "zai.glm-4.7-flash": {
+        "bedrock_supports_converse_tool_max_items_above_10000": false,
         "deprecation_date": "2027-03-30",
         "deprecation_source": "https://docs.aws.amazon.com/bedrock/latest/userguide/model-lifecycle-legacy.html",
         "input_cost_per_token": 7e-08,
@@ -77912,6 +77949,7 @@
         "source": "https://docs.aws.amazon.com/bedrock/latest/userguide/model-card-openai-gpt-56-luna.html"
     },
     "us.openai.gpt-5.6-sol": {
+        "bedrock_supports_converse_tool_max_items_above_10000": false,
         "bedrock_converse_min_max_tokens": 16,
         "supports_bedrock_runtime_chat_completions_response_format": true,
         "input_cost_per_token": 5.5e-06,
@@ -77968,6 +78006,7 @@
         }
     },
     "global.openai.gpt-5.6-sol": {
+        "bedrock_supports_converse_tool_max_items_above_10000": false,
         "bedrock_converse_min_max_tokens": 16,
         "supports_bedrock_runtime_chat_completions_response_format": true,
         "input_cost_per_token": 5e-06,
@@ -78486,6 +78525,7 @@
         }
     },
     "us.openai.gpt-5.6-terra": {
+        "bedrock_supports_converse_tool_max_items_above_10000": false,
         "bedrock_converse_min_max_tokens": 16,
         "supports_bedrock_runtime_chat_completions_response_format": true,
         "input_cost_per_token": 2.2e-06,
@@ -78542,6 +78582,7 @@
         }
     },
     "us-gov.openai.gpt-5.6-terra": {
+        "bedrock_supports_converse_tool_max_items_above_10000": false,
         "bedrock_converse_min_max_tokens": 16,
         "supports_bedrock_runtime_chat_completions_response_format": true,
         "input_cost_per_token": 2.7e-06,
@@ -78593,6 +78634,7 @@
         }
     },
     "global.openai.gpt-5.6-terra": {
+        "bedrock_supports_converse_tool_max_items_above_10000": false,
         "bedrock_converse_min_max_tokens": 16,
         "supports_bedrock_runtime_chat_completions_response_format": true,
         "input_cost_per_token": 2e-06,
@@ -78649,6 +78691,7 @@
         }
     },
     "us.openai.gpt-5.6-luna": {
+        "bedrock_supports_converse_tool_max_items_above_10000": false,
         "bedrock_converse_min_max_tokens": 16,
         "supports_bedrock_runtime_chat_completions_response_format": true,
         "input_cost_per_token": 2.2e-07,
@@ -78705,6 +78748,7 @@
         }
     },
     "us-gov.openai.gpt-5.6-luna": {
+        "bedrock_supports_converse_tool_max_items_above_10000": false,
         "bedrock_converse_min_max_tokens": 16,
         "supports_bedrock_runtime_chat_completions_response_format": true,
         "input_cost_per_token": 2.7e-07,
@@ -78756,6 +78800,7 @@
         }
     },
     "us.openai.gpt-5.4": {
+        "bedrock_supports_converse_tool_max_items_above_10000": false,
         "bedrock_converse_min_max_tokens": 16,
         "input_cost_per_token": 2.75e-06,
         "input_cost_per_token_above_272k_tokens": 5.5e-06,
@@ -78805,6 +78850,7 @@
         }
     },
     "us-gov.openai.gpt-5.4": {
+        "bedrock_supports_converse_tool_max_items_above_10000": false,
         "bedrock_converse_min_max_tokens": 16,
         "input_cost_per_token": 3.375e-06,
         "input_cost_per_token_batches": 1.6875e-06,
@@ -78844,6 +78890,7 @@
         }
     },
     "global.openai.gpt-5.4": {
+        "bedrock_supports_converse_tool_max_items_above_10000": false,
         "bedrock_converse_min_max_tokens": 16,
         "input_cost_per_token": 2.5e-06,
         "input_cost_per_token_above_272k_tokens": 5e-06,
@@ -78893,6 +78940,7 @@
         }
     },
     "us.openai.gpt-5.5": {
+        "bedrock_supports_converse_tool_max_items_above_10000": false,
         "bedrock_converse_min_max_tokens": 16,
         "input_cost_per_token": 5.5e-06,
         "input_cost_per_token_above_272k_tokens": 1.1e-05,
@@ -78942,6 +78990,7 @@
         }
     },
     "global.openai.gpt-5.5": {
+        "bedrock_supports_converse_tool_max_items_above_10000": false,
         "bedrock_converse_min_max_tokens": 16,
         "input_cost_per_token": 5e-06,
         "input_cost_per_token_above_272k_tokens": 1e-05,
@@ -78991,6 +79040,7 @@
         }
     },
     "global.openai.gpt-5.6-luna": {
+        "bedrock_supports_converse_tool_max_items_above_10000": false,
         "bedrock_converse_min_max_tokens": 16,
         "supports_bedrock_runtime_chat_completions_response_format": true,
         "input_cost_per_token": 2e-07,
@@ -79181,6 +79231,7 @@
         "alias_of": "bedrock_mantle/openai.gpt-6-luna"
     },
     "us.openai.gpt-6-astra": {
+        "bedrock_supports_converse_tool_max_items_above_10000": false,
         "bedrock_converse_min_max_tokens": 16,
         "supports_bedrock_runtime_chat_completions_response_format": true,
         "input_cost_per_token": 1.1e-05,
@@ -79363,6 +79414,7 @@
         }
     },
     "global.openai.gpt-6-astra": {
+        "bedrock_supports_converse_tool_max_items_above_10000": false,
         "bedrock_converse_min_max_tokens": 16,
         "supports_bedrock_runtime_chat_completions_response_format": true,
         "input_cost_per_token": 1e-05,
@@ -79432,6 +79484,7 @@
         "alias_of": "global.openai.gpt-6.3-astra"
     },
     "openai.gpt-6-sol": {
+        "bedrock_supports_converse_tool_max_items_above_10000": false,
         "bedrock_converse_min_max_tokens": 16,
         "input_cost_per_token": 2e-06,
         "input_cost_per_token_above_272k_tokens": 4e-06,
@@ -79536,6 +79589,7 @@
         }
     },
     "openai.gpt-6-luna": {
+        "bedrock_supports_converse_tool_max_items_above_10000": false,
         "bedrock_converse_min_max_tokens": 16,
         "input_cost_per_token": 1e-07,
         "input_cost_per_token_above_272k_tokens": 2e-07,
@@ -79991,6 +80045,7 @@
         "alias_of": "bedrock_mantle/anthropic.claude-sonnet-5-5"
     },
     "us.xai.grok-4.6": {
+        "bedrock_supports_converse_tool_max_items_above_10000": false,
         "bedrock_converse_min_max_tokens": 16,
         "supports_regex_lookaround": false,
         "input_cost_per_token": 2.2e-06,
@@ -80031,6 +80086,7 @@
         }
     },
     "global.xai.grok-4.6": {
+        "bedrock_supports_converse_tool_max_items_above_10000": false,
         "bedrock_converse_min_max_tokens": 16,
         "supports_regex_lookaround": false,
         "input_cost_per_token": 2e-06,
@@ -100848,6 +100904,7 @@
         "supports_vision": false
     },
     "global.xai.grok-4.7": {
+        "bedrock_supports_converse_tool_max_items_above_10000": false,
         "bedrock_converse_min_max_tokens": 16,
         "supports_regex_lookaround": false,
         "supported_endpoints": ["/v1/chat/completions"],
@@ -100888,6 +100945,7 @@
         "alias_of": "global.xai.grok-4.7"
     },
     "us.xai.grok-4.7": {
+        "bedrock_supports_converse_tool_max_items_above_10000": false,
         "bedrock_converse_min_max_tokens": 16,
         "supports_regex_lookaround": false,
         "supported_endpoints": ["/v1/chat/completions"],
@@ -100925,6 +100983,7 @@
         "supports_response_schema": true
     },
     "us-gov.xai.grok-4.7": {
+        "bedrock_supports_converse_tool_max_items_above_10000": false,
         "bedrock_converse_min_max_tokens": 16,
         "supports_regex_lookaround": false,
         "supported_endpoints": ["/v1/chat/completions"],
@@ -101127,6 +101186,7 @@
         "alias_of": "gpt-6.2-sol"
     },
     "global.openai.gpt-6.1-sol": {
+        "bedrock_supports_converse_tool_max_items_above_10000": false,
         "bedrock_converse_min_max_tokens": 16,
         "cache_creation_input_token_cost": 2.5e-06,
         "cache_creation_input_token_cost_above_272k_tokens": 5e-06,
@@ -101247,6 +101307,7 @@
         "alias_of": "bedrock_mantle/openai.gpt-6.2-sol"
     },
     "us.openai.gpt-6.1-sol": {
+        "bedrock_supports_converse_tool_max_items_above_10000": false,
         "bedrock_converse_min_max_tokens": 16,
         "cache_creation_input_token_cost": 2.75e-06,
         "cache_creation_input_token_cost_above_272k_tokens": 5.5e-06,
@@ -105045,6 +105106,7 @@
         "supports_xhigh_reasoning_effort": true
     },
     "global.openai.gpt-6.1-terra": {
+        "bedrock_supports_converse_tool_max_items_above_10000": false,
         "bedrock_converse_min_max_tokens": 16,
         "cache_creation_input_token_cost": 1.25e-06,
         "cache_creation_input_token_cost_above_272k_tokens": 2.5e-06,
@@ -105106,6 +105168,7 @@
         "alias_of": "global.openai.gpt-6.1-terra"
     },
     "us.openai.gpt-6.1-terra": {
+        "bedrock_supports_converse_tool_max_items_above_10000": false,
         "bedrock_converse_min_max_tokens": 16,
         "cache_creation_input_token_cost": 1.375e-06,
         "cache_creation_input_token_cost_above_272k_tokens": 2.75e-06,
@@ -130503,6 +130566,7 @@
         "supports_web_search": true
     },
     "openai.gpt-6.2-astra": {
+        "bedrock_supports_converse_tool_max_items_above_10000": false,
         "bedrock_converse_min_max_tokens": 16,
         "cache_creation_input_token_cost": 1e-05,
         "cache_creation_input_token_cost_above_272k_tokens": 2e-05,
@@ -130571,6 +130635,7 @@
         }
     },
     "openai.gpt-6.2-sol": {
+        "bedrock_supports_converse_tool_max_items_above_10000": false,
         "bedrock_converse_min_max_tokens": 16,
         "cache_creation_input_token_cost": 2.5e-06,
         "cache_creation_input_token_cost_above_272k_tokens": 5e-06,
@@ -140900,6 +140965,7 @@
         "bedrock_provider_config": {
             "use_openai_responses_path": true
         },
+        "bedrock_supports_converse_tool_max_items_above_10000": false,
         "cache_creation_input_token_cost": 2.75e-07,
         "cache_creation_input_token_cost_above_272k_tokens": 5.5e-07,
         "cache_read_input_token_cost": 2.2e-08,
@@ -140949,6 +141015,7 @@
         "bedrock_provider_config": {
             "use_openai_responses_path": true
         },
+        "bedrock_supports_converse_tool_max_items_above_10000": false,
         "cache_creation_input_token_cost": 2.75e-06,
         "cache_creation_input_token_cost_above_272k_tokens": 5.5e-06,
         "cache_read_input_token_cost": 2.2e-07,
@@ -152069,6 +152136,7 @@
             "supports_converse_reasoning_effort_block": true,
             "supports_stop_sequences": false
         },
+        "bedrock_supports_converse_tool_max_items_above_10000": false,
         "cache_creation_input_token_cost": 1.25e-06,
         "cache_creation_input_token_cost_batches": 1.25e-06,
         "cache_read_input_token_cost": 3e-08,
@@ -152105,6 +152173,7 @@
             "supports_converse_reasoning_effort_block": true,
             "supports_stop_sequences": false
         },
+        "bedrock_supports_converse_tool_max_items_above_10000": false,
         "cache_creation_input_token_cost": 1.375e-06,
         "cache_creation_input_token_cost_batches": 1.375e-06,
         "cache_read_input_token_cost": 3.3e-08,
@@ -154767,6 +154836,7 @@
             "supports_openai_prompt_cache_breakpoint": true,
             "supports_runtime_chat_completions_response_format": true
         },
+        "bedrock_supports_converse_tool_max_items_above_10000": false,
         "cache_creation_input_token_cost": 1e-05,
         "cache_creation_input_token_cost_above_272k_tokens": 2e-05,
         "cache_read_input_token_cost": 4e-07,
@@ -154825,6 +154895,7 @@
             "supports_openai_prompt_cache_breakpoint": true,
             "supports_runtime_chat_completions_response_format": true
         },
+        "bedrock_supports_converse_tool_max_items_above_10000": false,
         "cache_creation_input_token_cost": 1.1e-05,
         "cache_creation_input_token_cost_above_272k_tokens": 2.2e-05,
         "cache_read_input_token_cost": 4.4e-07,

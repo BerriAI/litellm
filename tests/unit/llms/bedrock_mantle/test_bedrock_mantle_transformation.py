@@ -1799,3 +1799,62 @@ def test_a_mantle_credential_source_outage_stays_a_retryable_500(monkeypatch: py
         exception_type(model="openai.gpt-6-sol", original_exception=signing.value, custom_llm_provider="bedrock_mantle")
 
     assert mapped.value.status_code == 500
+
+
+def _sized_schema(max_length: int, max_items: int) -> dict[str, object]:
+    return {
+        "type": "object",
+        "properties": {
+            "text": {"type": "string", "maxLength": max_length},
+            "tags": {"type": "array", "items": {"type": "string", "maxLength": max_length}, "maxItems": max_items},
+        },
+        "required": ["text", "tags"],
+        "additionalProperties": False,
+    }
+
+
+def _json_schema_response_format(bound: int, strict: Mapping[str, bool]) -> dict[str, object]:
+    return {"type": "json_schema", "json_schema": {"name": "reply", "schema": _sized_schema(bound, bound), **strict}}
+
+
+_STRICT_SETTINGS_AND_SENT_BOUNDS: Final = (({"strict": True}, 10_000), ({"strict": False}, 20_000), ({}, 20_000))
+
+
+@pytest.mark.parametrize(("strict", "sent_bound"), _STRICT_SETTINGS_AND_SENT_BOUNDS)
+@pytest.mark.parametrize("through_extra_body", [False, True])
+@pytest.mark.parametrize("model", ["openai.gpt-oss-120b", "google.gemma-4-31b"])
+def test_mantle_chat_lowers_only_the_schema_size_limits_bedrock_refuses(
+    monkeypatch: pytest.MonkeyPatch, model: str, through_extra_body: bool, strict: dict[str, bool], sent_bound: int
+) -> None:
+    _use_mantle_bearer(monkeypatch)
+    handler: Final = Mock(side_effect=_reply_by_route)
+    output: Final = {"response_format": _json_schema_response_format(20_000, strict)}
+    tool: Final = {"name": "save", "parameters": _sized_schema(20_000, 20_000), **strict}
+
+    litellm.completion(
+        model=f"bedrock_mantle/{model}",
+        messages=[{"role": "user", "content": "hello"}],
+        tools=[{"type": "function", "function": tool}],
+        client=_recording_client(handler),
+        **({"extra_body": output} if through_extra_body else output),
+    )
+
+    sent: Final = json.loads(handler.call_args_list[0].args[0].content)
+    assert sent["response_format"] == _json_schema_response_format(sent_bound, strict)
+    assert sent["tools"][0]["function"]["parameters"] == _sized_schema(20_000, 10_000)
+
+
+@pytest.mark.parametrize(("bound", "warnings"), [(20_000, 1), (10_000, 0)])
+def test_mantle_chat_warns_once_only_when_a_strict_size_limit_was_lowered(
+    bound: int, warnings: int, caplog: pytest.LogCaptureFixture
+) -> None:
+    with caplog.at_level(logging.WARNING, logger="LiteLLM"):
+        BedrockMantleChatConfig().transform_request(
+            model="openai.gpt-oss-120b",
+            messages=[{"role": "user", "content": "hello"}],
+            optional_params={"response_format": _json_schema_response_format(bound, {"strict": True})},
+            litellm_params={},
+            headers={},
+        )
+
+    assert ["openai.gpt-oss-120b" in record.getMessage() for record in caplog.records] == [True] * warnings

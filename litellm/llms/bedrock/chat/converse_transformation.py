@@ -115,6 +115,7 @@ from litellm.llms.bedrock.common_utils import (
     bedrock_native_output_format,
     bedrock_native_output_retry_requested,
     bedrock_supports_tool_search,
+    converse_tools_bedrock_accepts,
     deployment_model_info,
     resolve_bedrock_service_tier,
 )
@@ -327,6 +328,26 @@ def _tools_the_model_accepts(
     if bedrock_model_supports_regex_lookaround(model, litellm_params):
         return list(tools)
     return [tool_with_sanitized_parameters(tool, drop_lookaround_regex_patterns) for tool in tools]
+
+
+def _converse_tool_blocks(
+    tools: Sequence[Mapping[str, object]],
+    model: str,
+    litellm_params: Mapping[str, object] | None,
+    *,
+    deployment_model: str | None,
+    model_info: Mapping[str, object] | None,
+) -> tuple[BedrockToolBlock, ...]:
+    blocks: Final = _bedrock_tools_pt(
+        _tools_the_model_accepts(tools, model, litellm_params),
+        model=model,
+        deployment_model=deployment_model,
+        model_info=model_info,
+    )
+    return tuple(
+        cast(BedrockToolBlock, block)  # cast-ok: the same tool block, with only limits in its schema lowered
+        for block in converse_tools_bedrock_accepts(blocks, model)
+    )
 
 
 _OUTPUT_CONFIG_BLOCK: Final = TypeAdapter(OutputConfigBlock)
@@ -2911,12 +2932,15 @@ class AmazonConverseConfig(BaseConfig):
             computer_use_tools, regular_tools = self._separate_computer_use_tools(filtered_tools, model)
 
             # Process regular function tools using existing logic
-            bedrock_tools = _bedrock_tools_pt(
-                _tools_the_model_accepts(regular_tools, model, litellm_params),
-                model=model,
-                deployment_model=deployment_model,
-                model_info=model_info,
-            )
+            bedrock_tools = [
+                *_converse_tool_blocks(
+                    regular_tools,
+                    model,
+                    litellm_params,
+                    deployment_model=deployment_model,
+                    model_info=model_info,
+                )
+            ]
 
             # Add computer use tools and anthropic_beta if needed (only when computer use tools are present)
             if computer_use_tools:
@@ -2981,12 +3005,15 @@ class AmazonConverseConfig(BaseConfig):
                 additional_request_params["tools"] = transformed_computer_tools
         else:
             # No computer use tools, process all tools as regular tools
-            bedrock_tools = _bedrock_tools_pt(
-                _tools_the_model_accepts(_TOOLS_AS_SENT.validate_python(filtered_tools), model, litellm_params),
-                model=model,
-                deployment_model=deployment_model,
-                model_info=model_info,
-            )
+            bedrock_tools = [
+                *_converse_tool_blocks(
+                    _TOOLS_AS_SENT.validate_python(filtered_tools),
+                    model,
+                    litellm_params,
+                    deployment_model=deployment_model,
+                    model_info=model_info,
+                )
+            ]
 
         # Append pre-formatted tools (systemTool etc.) after transformation
         bedrock_tools.extend(pre_formatted_tools)

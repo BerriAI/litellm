@@ -6,6 +6,7 @@ falls back to the Chat Completions bridge and rides Converse.
 
 import json
 import logging
+from collections.abc import Mapping
 from importlib.resources import files
 from typing import Final
 from unittest.mock import patch
@@ -1388,3 +1389,61 @@ def test_web_search_is_still_dropped_in_the_region_the_aws_lookup_finds(monkeypa
         headers={},
     )
     assert "tools" not in body
+
+
+def _sized_schema(max_length: int, max_items: int) -> dict[str, object]:
+    return {
+        "type": "object",
+        "properties": {
+            "text": {"type": "string", "maxLength": max_length},
+            "tags": {"type": "array", "items": {"type": "string", "maxLength": max_length}, "maxItems": max_items},
+        },
+        "required": ["text", "tags"],
+        "additionalProperties": False,
+    }
+
+
+def _json_schema_text(bound: int, strict: Mapping[str, bool]) -> dict[str, object]:
+    return {"format": {"type": "json_schema", "name": "reply", "schema": _sized_schema(bound, bound), **strict}}
+
+
+_STRICT_SETTINGS_AND_SENT_BOUNDS: Final = (({"strict": True}, 10_000), ({"strict": False}, 20_000), ({}, 20_000))
+
+
+@pytest.mark.parametrize(("strict", "sent_bound"), _STRICT_SETTINGS_AND_SENT_BOUNDS)
+@pytest.mark.parametrize("through_extra_body", [False, True])
+def test_only_the_schema_size_limits_bedrock_refuses_are_lowered(
+    respx_mock: respx.MockRouter, through_extra_body: bool, strict: dict[str, bool], sent_bound: int
+) -> None:
+    output: Final = {"text": _json_schema_text(20_000, strict)}
+    tool: Final = {"type": "function", "name": "save", "parameters": _sized_schema(20_000, 20_000), **strict}
+
+    sent: Final = _sent_responses_request(
+        respx_mock,
+        "us-east-1",
+        tools=[tool],
+        **({"extra_body": output} if through_extra_body else output),
+    )
+
+    assert sent["text"] == _json_schema_text(sent_bound, strict)
+    assert sent["tools"][0]["parameters"] == _sized_schema(20_000, 10_000)
+
+
+def test_a_size_limit_bedrock_refuses_is_lowered_in_codex_namespaces_and_additional_tools(
+    respx_mock: respx.MockRouter,
+) -> None:
+    def tools(max_items: int) -> list[dict[str, object]]:
+        save: Final = {"type": "function", "name": "save", "parameters": _sized_schema(20_000, max_items)}
+        return [save, {"type": "namespace", "name": "files", "description": "Files", "tools": [save]}]
+
+    def additional_tools(max_items: int) -> dict[str, object]:
+        return {"type": "additional_tools", "role": "developer", "tools": tools(max_items)}
+
+    message: Final = {"type": "message", "role": "user", "content": "hello", "tools": tools(20_000)}
+
+    sent: Final = _sent_responses_request(
+        respx_mock, "us-east-1", input=[additional_tools(20_000), message], tools=tools(20_000)
+    )
+
+    assert sent["tools"] == tools(10_000)
+    assert sent["input"] == [additional_tools(10_000), message]

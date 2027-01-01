@@ -1,13 +1,13 @@
 import re
-from collections.abc import Callable, Iterator, Mapping
+from collections.abc import Callable, Iterable, Iterator, Mapping
 from functools import partial, reduce
 from graphlib import CycleError, TopologicalSorter
 from itertools import chain, islice
 from types import MappingProxyType
-from typing import Final
+from typing import Final, TypeAlias
 from urllib.parse import unquote
 
-from pydantic import TypeAdapter
+from pydantic import JsonValue, TypeAdapter, ValidationError
 
 _TOP_LEVEL_SCHEMA_COMBINATORS: Final = ("allOf", "anyOf", "oneOf")
 _OPENAI_REJECTED_TOP_LEVEL_SCHEMA_KEYS: Final = ("enum", "const", "not")
@@ -332,6 +332,8 @@ _SUBSCHEMA_LIST_KEYWORDS: Final = frozenset({"allOf", "anyOf", "items", "oneOf",
 _SUBSCHEMA_MAP_KEYWORDS: Final = frozenset(
     {"$defs", "definitions", "dependentSchemas", "patternProperties", "properties"}
 )
+_TagValue: TypeAlias = tuple[bool, str | int | float]
+_LOOSER_WHEN_CAPPED: Final = frozenset({"contains", "if", "not"})
 
 _MAX_SCHEMA_NESTING: Final = 1024
 
@@ -388,6 +390,38 @@ def drop_schema_keywords(schema: Mapping[str, object], keywords: frozenset[str])
     if keeping_every_not is schema:
         return schema
     return _schema_without_keywords(schema, keywords, drop_referencing_nots=True)
+
+
+def cap_schema_keywords(schema: Mapping[str, object], keywords: frozenset[str], maximum: int) -> Mapping[str, object]:
+    """Lower each of ``keywords`` above ``maximum`` to ``maximum`` in every schema position.
+
+    The walk is the one :func:`drop_schema_keywords` does, so names and data that only look like a keyword stay. A
+    subschema where a lower bound could allow values the caller ruled out is kept as sent, which is anything under
+    ``not``, ``if``, or ``contains``, and a ``oneOf`` whose branches may overlap. For the same reason the whole schema
+    is kept as sent when one of those holds a reference, since that may reach a schema this would lower. The input is
+    never mutated, and the same object comes back when nothing was above ``maximum``.
+    """
+    if not _may_hold_keyword_above(schema, keywords, maximum) or _any_uncapped_subschema_holds_reference(schema):
+        return schema
+    rewrite: Final = partial(_node_with_capped_keywords, root=schema, keywords=keywords, maximum=maximum)
+    rebuild: Final = partial(_schema_rebuilt, rewrite=rewrite, subschemas=partial(_subschemas_safe_to_cap, root=schema))
+    return _with_component_schemas_rebuilt(rebuild(schema), rebuild)
+
+
+def _may_hold_keyword_above(schema: Mapping[str, object], keywords: frozenset[str], maximum: int) -> bool:
+    try:
+        pending: Final[list[JsonValue]] = [_JSON_VALUE.validate_python(schema)]  # mutable-ok: per-call scan stack
+    except ValidationError:
+        return True
+    while pending:
+        node = pending.pop()
+        if isinstance(node, dict):
+            if any(isinstance(limit := node.get(key), (int, float)) and limit > maximum for key in keywords):
+                return True
+            pending.extend(node.values())
+        elif isinstance(node, list):
+            pending.extend(node)
+    return False
 
 
 def _schema_without_keywords(
@@ -526,6 +560,7 @@ def schema_has_node_matching(schema: Mapping[str, object], predicate: Callable[[
 
 
 _SCHEMA_LIST: Final = TypeAdapter(tuple[object, ...])
+_JSON_VALUE: Final[TypeAdapter[JsonValue]] = TypeAdapter(JsonValue)
 _JSON_OBJECT: Final = TypeAdapter(dict[object, object])
 
 
@@ -595,6 +630,71 @@ def _subschemas_outside_not(node: Mapping[str, object]) -> Iterator[Mapping[str,
     return _subschemas({key: value for key, value in node.items() if key != "not"} if "not" in node else node)
 
 
+def _subschemas_safe_to_cap(node: Mapping[str, object], root: Mapping[str, object]) -> Iterator[Mapping[str, object]]:
+    uncapped: Final = _keywords_kept_uncapped(node, root)
+    return _subschemas({key: value for key, value in node.items() if key not in uncapped})
+
+
+def _keywords_kept_uncapped(node: Mapping[str, object], root: Mapping[str, object]) -> frozenset[str]:
+    return _LOOSER_WHEN_CAPPED if _one_of_is_exclusive(node, root) else _LOOSER_WHEN_CAPPED | {"oneOf"}
+
+
+def _one_of_is_exclusive(node: Mapping[str, object], root: Mapping[str, object]) -> bool:
+    """Whether the declared types, or a tag every object branch requires, show that no value matches two branches."""
+    if "oneOf" not in node:
+        return True
+    branches: Final = tuple(_branch_with_ref_resolved(branch, root) for branch in _list_at(node, "oneOf"))
+    types: Final = tuple(map(_declared_types, branches))
+    if not all(types) or not _all_distinct(chain.from_iterable(names - {"object"} for names in types)):
+        return False
+    tags: Final = tuple(
+        _required_tag_values(branch) for branch, names in zip(branches, types, strict=True) if "object" in names
+    )
+    return len(tags) < 2 or any(
+        all(name in values for values in tags) and _all_distinct(chain.from_iterable(values[name] for values in tags))
+        for name in tags[0]
+    )
+
+
+def _branch_with_ref_resolved(branch: object, root: Mapping[str, object]) -> Mapping[str, object]:
+    held: Final = _schema_at({"branch": branch}, "branch") or _EMPTY_SCHEMA
+    ref: Final = held.get("$ref")
+    target: Final = _resolve_local_schema_ref(root, ref) if isinstance(ref, str) else None
+    if target is None:
+        return held
+    return {
+        **target,
+        **held,
+        "properties": {**_schema_properties(target), **_schema_properties(held)},
+        "required": [*_schema_required_names(target), *_schema_required_names(held)],
+    }
+
+
+def _declared_types(branch: Mapping[str, object]) -> frozenset[str]:
+    declared: Final = _list_at(branch, "type") or (branch.get("type"),)
+    return frozenset(name for name in declared if isinstance(name, str))
+
+
+def _required_tag_values(branch: Mapping[str, object]) -> Mapping[str, frozenset[_TagValue]]:
+    properties: Final = _schema_properties(branch)
+    required: Final = _schema_required_names(branch)
+    return {name: values for name in properties if name in required and (values := _literal_values(properties, name))}
+
+
+def _literal_values(properties: Mapping[str, object], name: str) -> frozenset[_TagValue]:
+    held: Final = _schema_at(properties, name) or _EMPTY_SCHEMA
+    values: Final = (held["const"],) if "const" in held else _list_at(held, "enum")
+    literals: Final = tuple(
+        (isinstance(value, bool), value) for value in values if isinstance(value, (str, int, float))
+    )
+    return frozenset(literals) if len(literals) == len(values) else frozenset()
+
+
+def _all_distinct(values: Iterable[object]) -> bool:
+    listed: Final = tuple(values)
+    return len(listed) == len(frozenset(listed))
+
+
 def _node_without_rejected_regex(
     node: Mapping[str, object],
     rebuilt: Mapping[int, Mapping[str, object]],
@@ -626,6 +726,39 @@ def _node_without_keywords(
         if key not in dropped
     }
     return node if len(kept) == len(node) and all(kept[key] is node[key] for key in kept) else kept
+
+
+def _node_with_capped_keywords(
+    node: Mapping[str, object],
+    rebuilt: Mapping[int, Mapping[str, object]],
+    root: Mapping[str, object],
+    keywords: frozenset[str],
+    maximum: int,
+) -> Mapping[str, object]:
+    uncapped: Final = _keywords_kept_uncapped(node, root)
+    capped: Final = {
+        key: value
+        if key in uncapped
+        else maximum
+        if key in keywords and isinstance(value, (int, float)) and value > maximum
+        else _keyword_value_rebuilt(key, value, rebuilt, _rejects_no_regex)
+        for key, value in node.items()
+    }
+    return node if all(capped[key] is node[key] for key in capped) else capped
+
+
+def _any_uncapped_subschema_holds_reference(schema: Mapping[str, object]) -> bool:
+    components: Final = _schema_at(schema, "components")
+    named: Final = _named_schemas(None if components is None else _schema_at(components, "schemas"))
+    levels: Final = partial(_schema_levels_through, subschemas=partial(_subschemas_safe_to_cap, root=schema))
+    bodies: Final = (schema, *(body for _, body in named))
+    walked: Final = chain.from_iterable(islice(levels(body), _MAX_SCHEMA_NESTING) for body in bodies)
+    return any(_uncapped_subschema_holds_reference(node, schema) for node in chain.from_iterable(walked))
+
+
+def _uncapped_subschema_holds_reference(node: Mapping[str, object], root: Mapping[str, object]) -> bool:
+    uncapped: Final = {key: node[key] for key in _keywords_kept_uncapped(node, root) if key in node}
+    return any(not _REFERENCE_KEYWORDS.isdisjoint(sub) for sub in _schema_nodes(uncapped))
 
 
 def _not_holds_reference(node: Mapping[str, object]) -> bool:

@@ -42,7 +42,7 @@ from litellm.types.router import GenericLiteLLMParams
 from litellm.types.utils import ModelResponse
 
 from ...base_llm.chat.transformation import BaseLLMException
-from ...bedrock.common_utils import BedrockError
+from ...bedrock.common_utils import BedrockError, with_schema_size_limits_bedrock_accepts
 from ...openai_like.chat.transformation import OpenAILikeChatConfig
 from ..common_utils import mantle_base_segment, split_mantle_region_prefix
 
@@ -135,11 +135,12 @@ def _chat_request_region(litellm_params: Mapping[str, object]) -> str:
 def _with_schemas_model_accepts(
     params: Mapping[str, object], model: str, litellm_params: Mapping[str, object]
 ) -> Mapping[str, object]:
+    bounded: Final = with_schema_size_limits_bedrock_accepts(params, model)
     if mantle_supports_all_json_schema_keywords(
         model, _chat_request_region(litellm_params), litellm_params, model_cost_table.published()
     ):
-        return params
-    return with_values_gemma_4_accepts(params, model, _chat_value_gemma_4_accepts)
+        return bounded
+    return with_values_gemma_4_accepts(bounded, model, _chat_value_gemma_4_accepts)
 
 
 class BedrockMantleChatConfig(BedrockMantleAuthMixin, OpenAILikeChatConfig):

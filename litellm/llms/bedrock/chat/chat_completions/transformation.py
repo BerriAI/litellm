@@ -54,6 +54,7 @@ from litellm.llms.bedrock.common_utils import (
     split_bedrock_region_path,
     strip_bedrock_routing_prefix,
     strip_bedrock_runtime_route_suffix,
+    with_schema_size_limits_bedrock_accepts,
 )
 from litellm.llms.openai.chat.gpt_transformation import OpenAIChatCompletionStreamingHandler
 from litellm.llms.openai_like.chat.transformation import OpenAILikeChatConfig
@@ -590,13 +591,24 @@ class AmazonBedrockRuntimeChatCompletionsConfig(OpenAILikeChatConfig):
         return deployment_prompt_cache_breakpoint_support(model, "bedrock", litellm_params) is True
 
     def _inference_params(
-        self, optional_params: Mapping[str, object]
+        self, optional_params: Mapping[str, object], model: str
     ) -> dict[str, object]:  # mutable-ok: BaseConfig signature of transform_request
         return {
             key: value
-            for key, value in optional_params.items()
+            for key, value in with_schema_size_limits_bedrock_accepts(optional_params, model).items()
             if key not in self._aws_signer.aws_authentication_params
         }
+
+    def transform_extra_body(
+        self,
+        extra_body: Mapping[str, object],
+        request: Mapping[str, object],
+        model: str,
+        litellm_params: Mapping[str, object],
+    ) -> Mapping[str, object]:
+        return with_schema_size_limits_bedrock_accepts(
+            super().transform_extra_body(extra_body, request, model, litellm_params), model
+        )
 
     def transform_request(
         self,
@@ -610,7 +622,7 @@ class AmazonBedrockRuntimeChatCompletionsConfig(OpenAILikeChatConfig):
         return super().transform_request(
             model=split_bedrock_region_path(model)[1],
             messages=inline_remote_media(messages, should_inline=inline_remote_image_urls),
-            optional_params=self._inference_params(optional_params_view),
+            optional_params=self._inference_params(optional_params_view, model),
             litellm_params=litellm_params,
             headers=headers,
         )
@@ -627,7 +639,7 @@ class AmazonBedrockRuntimeChatCompletionsConfig(OpenAILikeChatConfig):
         return await super().async_transform_request(
             model=split_bedrock_region_path(model)[1],
             messages=await async_inline_remote_media(messages, should_inline=inline_remote_image_urls),
-            optional_params=self._inference_params(optional_params_view),
+            optional_params=self._inference_params(optional_params_view, model),
             litellm_params=litellm_params,
             headers=headers,
         )
