@@ -404,6 +404,61 @@ async def test_stamped_auth_object_reflects_header_derived_identity():
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
+    ("token_fields", "global_aliases"),
+    [
+        pytest.param({"team_id": "team-1", "team_model_aliases": {"fast": "gpub"}}, {}, id="team-alias"),
+        pytest.param({"aliases": {"fast": "gpub"}}, {}, id="key-alias"),
+        pytest.param({}, {"fast": "gpub"}, id="model-alias-map"),
+    ],
+)
+async def test_a_model_list_naming_the_model_the_client_sent_reaches_every_deployment_it_is_rewritten_to(
+    monkeypatch: pytest.MonkeyPatch, token_fields: dict[str, object], global_aliases: dict[str, str]
+) -> None:
+    from litellm.proxy.litellm_pre_call_utils import add_litellm_data_to_request, global_then_key_alias_target
+
+    monkeypatch.setattr(litellm, "model_alias_map", global_aliases)
+
+    request_mock: Final = MagicMock(spec=Request)
+    request_mock.url = MagicMock()
+    request_mock.url.path = "/v1/chat/completions"
+    request_mock.url.__str__.return_value = "http://localhost/v1/chat/completions"
+    request_mock.method = "POST"
+    request_mock.query_params = {}
+    request_mock.headers = {"Content-Type": "application/json"}
+    request_mock.client = MagicMock()
+    request_mock.client.host = "127.0.0.1"
+    user_api_key_dict: Final = UserAPIKeyAuth(api_key="hashed-key", metadata={}, team_metadata={}, **token_fields)
+    user_api_key_dict.apply_object_model_scopes((("fast", "G"),))
+    router: Final = litellm.Router(
+        model_list=[
+            {"model_name": "gpub", "litellm_params": {"model": "openai/gpt-6.3-astra"}, "model_info": {"id": "open"}},
+            {
+                "model_name": "gpub",
+                "litellm_params": {"model": "openai/gpt-6.3-astra"},
+                "model_info": {"id": "grouped", "access_groups": ["G"]},
+            },
+        ]
+    )
+
+    prepared: Final = await add_litellm_data_to_request(
+        data={"model": "fast"},
+        request=request_mock,
+        user_api_key_dict=user_api_key_dict,
+        proxy_config=MagicMock(),
+        general_settings={},
+        version="test-version",
+    )
+    routed: Final = global_then_key_alias_target(prepared["model"], user_api_key_dict)
+    healthy: Final = await router.select(
+        routed, {"model": routed, "metadata": prepared["metadata"]}, kind="healthy"
+    )
+
+    assert routed == "gpub"
+    assert {deployment["model_info"]["id"] for deployment in healthy} == {"open", "grouped"}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
     ("header_user", "key_metadata", "proxy_default_budget_id", "expected_end_user_id"),
     [
         ("unknown-end-user", {}, None, None),

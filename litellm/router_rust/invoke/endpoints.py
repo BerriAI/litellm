@@ -182,6 +182,7 @@ class EndpointCore(Protocol):
         messages: object = None,
         batch_upload: bool = False,
         batch_api: bool = False,
+        stored_resource: bool = False,
     ) -> Mapping[str, object] | Sequence[Mapping[str, object]]: ...
 
     async def acompletion(self, *args: object, **kwargs: object) -> object: ...  # kwargs-ok: endpoint payload
@@ -2872,6 +2873,7 @@ class RustEndpoints:
                 specific_deployment=bool(specific) or None,
                 messages=_user_message("retrieve-api-fake-text"),
                 batch_api=True,
+                stored_resource=True,
             )
         else:
             healthy = [as_dict(r) for r in self._core.served_deployments()]  # rebind-ok: as Python rebinds it

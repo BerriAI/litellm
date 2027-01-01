@@ -11,14 +11,19 @@ import responses
 import respx
 from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric import rsa
-from fastapi import Request
+from fastapi import Request, Response
 from fastapi.testclient import TestClient
 
 import litellm
 from litellm import Router
 from litellm.proxy import proxy_server
-from litellm.proxy._types import UserAPIKeyAuth
-from litellm.proxy.pass_through_endpoints.llm_passthrough_endpoints import caller_headers_without_litellm_secrets
+from litellm.proxy._types import ProxyException, UserAPIKeyAuth
+from litellm.proxy.pass_through_endpoints.llm_passthrough_endpoints import (
+    azure_proxy_route,
+    caller_headers_without_litellm_secrets,
+    nvidia_nim_proxy_route,
+    vllm_proxy_route,
+)
 from litellm.proxy.utils import hash_token
 from litellm.router import Deployment, LiteLLM_Params
 from tests._vcr_conftest_common import install_live_call_probe, record_vcr_outcome
@@ -1939,3 +1944,217 @@ def test_router_model_passthrough_metadata_keeps_non_object_spend_logs_metadata_
     )
 
     assert get_passthrough_router_request_metadata(caller, request)["spend_logs_metadata"] == expected
+
+
+def _split_by_access_group(name: str, litellm_params: Mapping[str, object]) -> list[dict[str, object]]:
+    return [
+        {
+            "model_name": name,
+            "litellm_params": dict(litellm_params),
+            "model_info": {"id": f"{name}-{group}", "access_groups": [group]},
+        }
+        for group in ("G", "H")
+    ]
+
+
+def _relay_router() -> Router:
+    return Router(
+        model_list=[
+            *_split_by_access_group(
+                "vgroup", {"model": "hosted_vllm/llama-4-scout", "api_base": "http://vllm.invalid/v1"}
+            ),
+            *_split_by_access_group(
+                "azgroup",
+                {
+                    "model": "azure/gpt-5",
+                    "api_base": "https://az.invalid",
+                    "api_key": "key-azure",
+                    "api_version": "2024-10-21",
+                },
+            ),
+            *_split_by_access_group(
+                "nimgroup",
+                {
+                    "model": "nvidia_nim/nvidia/nemoretriever-page-elements-v2",
+                    "api_base": "http://nim.invalid",
+                    "api_key": "key-nim",
+                },
+            ),
+        ]
+    )
+
+
+def _relay_request(path: str, body: Mapping[str, object]) -> Request:
+    raw: Final = json.dumps(body).encode()
+
+    async def receive() -> dict[str, object]:
+        return {"type": "http.request", "body": raw, "more_body": False}
+
+    return Request(
+        {
+            "type": "http",
+            "http_version": "1.1",
+            "method": "POST",
+            "scheme": "http",
+            "path": path,
+            "raw_path": path.encode(),
+            "root_path": "",
+            "query_string": b"",
+            "headers": [(b"content-type", b"application/json")],
+            "client": ("127.0.0.1", 51234),
+            "server": ("proxy.local", 4000),
+            "state": {},
+        },
+        receive,
+    )
+
+
+RelayRoute = Callable[..., Awaitable[Response]]
+_MESSAGES: Final = [{"role": "user", "content": "hi"}]
+_ROUTER_MODEL_RELAYS: Final = (
+    pytest.param(
+        vllm_proxy_route,
+        "/chat/completions",
+        "/vllm/chat/completions",
+        {"model": "vgroup", "messages": _MESSAGES},
+        "vllm.invalid",
+        id="vllm",
+    ),
+    pytest.param(
+        azure_proxy_route,
+        "openai/deployments/azgroup/chat/completions",
+        "/azure/openai/deployments/azgroup/chat/completions",
+        {"messages": _MESSAGES},
+        "az.invalid",
+        id="azure",
+    ),
+    pytest.param(
+        nvidia_nim_proxy_route,
+        "nimgroup/v1/infer",
+        "/nvidia_nim/nimgroup/v1/infer",
+        {"input": [{"type": "image_url", "url": "data:image/png;base64,AAAA"}]},
+        "nim.invalid",
+        id="nvidia-nim",
+    ),
+)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("route", "endpoint", "path", "body", "host"), _ROUTER_MODEL_RELAYS)
+async def test_a_router_model_relay_answers_the_model_limits_refusal_with_its_own_403(
+    respx_mock: respx.MockRouter,
+    httpx_transport: None,
+    monkeypatch: pytest.MonkeyPatch,
+    route: RelayRoute,
+    endpoint: str,
+    path: str,
+    body: Mapping[str, object],
+    host: str,
+) -> None:
+    upstream: Final = respx_mock.route(host=host).mock(return_value=httpx.Response(200, json={}))
+    monkeypatch.setattr(proxy_server, "llm_router", _relay_router())
+    caller: Final = UserAPIKeyAuth(api_key="hashed-token", models=["H"]).with_customer_model_scopes((("G",),))
+
+    with pytest.raises(ProxyException) as refused:
+        await route(
+            endpoint=endpoint, request=_relay_request(path, body), fastapi_response=Response(), user_api_key_dict=caller
+        )
+
+    assert (refused.value.code, refused.value.type, refused.value.param) == ("403", "key_model_access_denied", "model")
+    assert "model limits" in refused.value.message
+    assert not upstream.called
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("route", "endpoint", "path", "body", "host"), _ROUTER_MODEL_RELAYS)
+async def test_a_router_model_relay_still_answers_with_the_deployments_own_error(
+    respx_mock: respx.MockRouter,
+    httpx_transport: None,
+    monkeypatch: pytest.MonkeyPatch,
+    route: RelayRoute,
+    endpoint: str,
+    path: str,
+    body: Mapping[str, object],
+    host: str,
+) -> None:
+    rejection: Final = {"error": {"message": "the deployment rejected the request"}}
+    respx_mock.route(host=host).mock(return_value=httpx.Response(422, json=rejection))
+    monkeypatch.setattr(proxy_server, "llm_router", _relay_router())
+
+    response: Final = await route(
+        endpoint=endpoint,
+        request=_relay_request(path, body),
+        fastapi_response=Response(),
+        user_api_key_dict=UserAPIKeyAuth(api_key="hashed-token"),
+    )
+
+    assert (response.status_code, json.loads(response.body)) == (422, rejection)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("route", "endpoint", "path", "body", "host"), _ROUTER_MODEL_RELAYS)
+async def test_a_router_model_relay_raises_the_routers_own_error_when_every_deployment_cools_down(
+    respx_mock: respx.MockRouter,
+    httpx_transport: None,
+    monkeypatch: pytest.MonkeyPatch,
+    route: RelayRoute,
+    endpoint: str,
+    path: str,
+    body: Mapping[str, object],
+    host: str,
+) -> None:
+    upstream: Final = respx_mock.route(host=host).mock(return_value=httpx.Response(200, json={}))
+    router: Final = _relay_router()
+    for deployment in router.registry().deployments():
+        router.health().cooldowns.add_deployment_to_cooldown(
+            deployment["model_info"]["id"], Exception("429 throttled"), 429, 60
+        )
+    monkeypatch.setattr(proxy_server, "llm_router", router)
+
+    with pytest.raises(litellm.BadRequestError):
+        await route(
+            endpoint=endpoint,
+            request=_relay_request(path, body),
+            fastapi_response=Response(),
+            user_api_key_dict=UserAPIKeyAuth(api_key="hashed-token"),
+        )
+
+    assert not upstream.called
+
+
+class _RecordingSpendWriter:
+    def __init__(self) -> None:
+        self.request_ids: Final[list[object]] = []
+
+    async def update_database(self, **fields: object) -> bool:
+        row: Final = fields["kwargs"]
+        assert isinstance(row, Mapping)
+        self.request_ids.append(row.get("litellm_call_id"))
+        return True
+
+
+@pytest.mark.asyncio
+async def test_each_model_limits_refusal_on_a_router_model_relay_writes_its_own_failure_row(
+    httpx_transport: None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from litellm.proxy.hooks.proxy_track_cost_callback import ProxyDBLogger
+
+    writer: Final = _RecordingSpendWriter()
+    monkeypatch.setattr(litellm, "callbacks", [ProxyDBLogger(spend_writer=lambda: writer)])
+    monkeypatch.setattr(proxy_server, "llm_router", _relay_router())
+    caller: Final = UserAPIKeyAuth(api_key="hashed-token", models=["H"]).with_customer_model_scopes((("G",),))
+
+    async def refused_call_id() -> str:
+        with pytest.raises(ProxyException) as refused:
+            await vllm_proxy_route(
+                endpoint="/chat/completions",
+                request=_relay_request("/vllm/chat/completions", {"model": "vgroup", "messages": _MESSAGES}),
+                fastapi_response=Response(),
+                user_api_key_dict=caller,
+            )
+        return refused.value.headers["x-litellm-call-id"]
+
+    answered: Final = [await refused_call_id() for _ in range(10)]
+
+    assert len(set(answered)) == 10
+    assert sorted(map(str, writer.request_ids)) == sorted(answered)

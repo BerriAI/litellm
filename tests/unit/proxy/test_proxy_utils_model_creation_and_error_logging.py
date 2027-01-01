@@ -2863,6 +2863,37 @@ class TestPostCallFailureHookLLMExceptionAlerting:
         assert (await self._alerted(Exception("upstream 503"))).called is True
 
     @pytest.mark.asyncio
+    async def test_the_routers_model_limits_refusal_does_not_alert(self):
+        router: Final = litellm.Router(
+            model_list=[
+                {
+                    "model_name": "inter",
+                    "litellm_params": {"model": "openai/gpt-6.3-astra", "api_key": f"key-{group}"},
+                    "model_info": {"id": f"inter-{group}", "access_groups": [group]},
+                }
+                for group in ("G", "H")
+            ]
+        )
+        caller: Final = UserAPIKeyAuth(api_key="hashed-key", models=["H"]).with_customer_model_scopes((("G",),))
+        with pytest.raises(litellm.PermissionDeniedError) as refused:
+            await router.acompletion(
+                model="inter", messages=[{"role": "user", "content": "hi"}], metadata={"user_api_key_auth": caller}
+            )
+
+        assert (await self._alerted(refused.value)).called is False
+
+    @pytest.mark.asyncio
+    async def test_a_providers_own_permission_denied_error_still_alerts(self):
+        denied: Final = litellm.PermissionDeniedError(
+            message="the provider denied the request",
+            llm_provider="openai",
+            model="gpt-6.3-astra",
+            response=httpx.Response(status_code=403, request=httpx.Request("POST", "https://litellm.invalid")),
+        )
+
+        assert (await self._alerted(denied)).called is True
+
+    @pytest.mark.asyncio
     async def test_http_exception_5xx_alerts(self):
         alerting_handler = await self._alerted(
             HTTPException(

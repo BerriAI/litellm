@@ -48,6 +48,9 @@ pub struct RouterRequest {
     /// The key's own `models`, which decide that narrowing when they restrict the key and reach
     /// the model, so a team's wider list does not reopen another access group's deployments.
     pub key_models: Vec<String>,
+    /// The other model lists the caller is held to (the end user's, a customer level's, the
+    /// project's), each of which narrows like `allowed_models` on its own.
+    pub scope_models: Vec<Vec<String>>,
     /// For a proxy admin, the model the request names (`model`, else the metadata
     /// `model_group`), which keeps one team's deployments listed under it (`filter_team_based_models`).
     pub admin_model: Option<String>,
@@ -120,7 +123,8 @@ pub struct RouterRequest {
     pub unrouted: bool,
     /// `passthrough_on_no_deployment`: a pick that fails hands the attempt to the host under the
     /// requested name, inside the level's retries and fallbacks, with no outcome recorded for a
-    /// deployment (`_ageneric_api_call_with_fallbacks_helper`).
+    /// deployment (`_ageneric_api_call_with_fallbacks_helper`). A pick the caller's model limits
+    /// refused ([`Error::NoPermittedDeployments`]) stays the level's failure.
     pub passthrough_on_no_deployment: bool,
     /// With `passthrough_on_no_deployment`, a callback filter's refusal is the level's failure
     /// instead of a pick that failed: the group has deployments, so the caller gets the filter's

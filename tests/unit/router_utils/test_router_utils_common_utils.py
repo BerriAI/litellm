@@ -1,8 +1,10 @@
 import logging
 from collections.abc import Callable, Mapping
 from itertools import chain
+from types import SimpleNamespace
+from collections.abc import Mapping
 from typing import Dict, Final, List, Optional, Union
-from unittest.mock import Mock
+from unittest.mock import AsyncMock, Mock, patch
 
 import pytest
 
@@ -25,6 +27,7 @@ from litellm.litellm_core_utils.routing_common_utils import (
     PROVIDER_SCOPED_CREDENTIAL_PARAMS,
     warn_on_provider_credential_mismatch,
 )
+from litellm.types.proxy.auth.customer_hierarchy import CustomerHierarchyAuth, CustomerScopeAuth
 from litellm.types.router import Deployment, FallbackSkipReason, LiteLLM_Params, ModelInfo, SkippedFallbackTarget
 from litellm.types.utils import ProviderSpecificModelInfo
 from tests.unit.conftest import BEDROCK_TTL_PROBE, ONE_HOUR_CACHE_WRITE_PRICE
@@ -447,6 +450,377 @@ async def test_filter_deployments_by_model_access_groups_access_group_only_key()
 
     assert [deployment["model_info"]["id"] for deployment in healthy] == ["ag2"]
     assert served == {"ag2"}
+
+
+def _shared_name_router() -> Router:
+    return Router(
+        model_list=[
+            {
+                "model_name": "gpub",
+                "litellm_params": {"model": "openai/gpt-6.3-astra", "api_key": "key-1", "mock_response": "open"},
+                "model_info": {"id": "open"},
+            },
+            {
+                "model_name": "gpub",
+                "litellm_params": {"model": "openai/gpt-6.3-astra", "api_key": "key-2", "mock_response": "grouped"},
+                "model_info": {"id": "grouped", "access_groups": ["G"]},
+            },
+        ]
+    )
+
+
+def _auth_held_to(scope: tuple[str, ...], key_models: list[str] | None = None) -> UserAPIKeyAuth:
+    auth: Final = UserAPIKeyAuth(api_key="hashed-key", models=key_models or [])
+    auth.apply_object_model_scopes((scope,))
+    return auth
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("auth", "expected"),
+    [
+        pytest.param(UserAPIKeyAuth(api_key="hashed-key"), {"open", "grouped"}, id="unrestricted"),
+        pytest.param(_auth_held_to(("G",)), {"grouped"}, id="end-user-or-project"),
+        pytest.param(_auth_held_to(("G",), key_models=["gpub"]), {"grouped"}, id="team-under-a-key-naming-the-model"),
+        pytest.param(_auth_held_to(("G", "gp*")), {"open", "grouped"}, id="a-pattern-reaching-the-model"),
+        pytest.param(
+            UserAPIKeyAuth(api_key="hashed-key").with_customer_model_scopes((("G",),)),
+            {"grouped"},
+            id="customer-usage",
+        ),
+        pytest.param(
+            UserAPIKeyAuth(
+                api_key="hashed-key",
+                customer_hierarchy=CustomerHierarchyAuth(
+                    scopes=(CustomerScopeAuth(key="customer_member", entity_id="member", allowed_models=("G",)),)
+                ),
+            ),
+            {"grouped"},
+            id="customer-hierarchy",
+        ),
+    ],
+)
+async def test_a_callers_other_model_lists_keep_a_shared_name_to_their_access_groups(
+    auth: UserAPIKeyAuth, expected: set[str]
+) -> None:
+    router: Final = _shared_name_router()
+    metadata: Final = {"user_api_key_auth": auth}
+
+    healthy: Final = await router.select("gpub", {"model": "gpub", "metadata": metadata}, kind="healthy")
+    served: Final = {
+        (
+            await router.acompletion(
+                model="gpub", messages=[{"role": "user", "content": "hi"}], metadata=dict(metadata)
+            )
+        )._hidden_params["model_id"]
+        for _ in range(10)
+    }
+
+    assert {deployment["model_info"]["id"] for deployment in healthy} == expected
+    assert served <= expected
+
+
+@pytest.mark.asyncio
+async def test_a_model_list_reaching_a_pinned_deployment_through_a_pattern_keeps_it() -> None:
+    auth: Final = UserAPIKeyAuth(api_key="hashed-key").with_customer_model_scopes((("G", "gp*"),))
+
+    response: Final = await _shared_name_router().acompletion(
+        model="open", messages=[{"role": "user", "content": "hi"}], metadata={"user_api_key_auth": auth}
+    )
+
+    assert response._hidden_params["model_id"] == "open"
+
+
+def test_the_routable_lookup_sees_a_pattern_reaching_the_model_as_calls_do() -> None:
+    routable: Final = _shared_name_router().registry().deployments(
+        "gpub", source="routable", request={"metadata": {"user_api_key_auth": _auth_held_to(("G", "gp*"))}}
+    )
+
+    assert {deployment["model_info"]["id"] for deployment in routable} == {"open", "grouped"}
+
+
+@pytest.mark.asyncio
+async def test_a_scope_naming_a_router_alias_reaches_its_targets_deployments_and_a_key_does_not() -> None:
+    router: Final = Router(
+        model_list=[
+            {
+                "model_name": "gpub",
+                "litellm_params": {"model": "openai/gpt-6.3-astra", "api_key": "key-1", "mock_response": "open"},
+                "model_info": {"id": "open"},
+            },
+            {
+                "model_name": "gpub",
+                "litellm_params": {"model": "openai/gpt-6.3-astra", "api_key": "key-2", "mock_response": "grouped"},
+                "model_info": {"id": "grouped", "access_groups": ["G"]},
+            },
+        ],
+        model_group_alias={"fast": "gpub"},
+    )
+    scoped: Final = {"user_api_key_auth": _auth_held_to(("fast", "G"))}
+    keyed: Final = {"user_api_key_auth": UserAPIKeyAuth(api_key="hashed-key", models=["fast", "G"])}
+
+    scoped_healthy: Final = await router.select("fast", {"model": "fast", "metadata": scoped}, kind="healthy")
+    keyed_healthy: Final = await router.select("fast", {"model": "fast", "metadata": keyed}, kind="healthy")
+
+    assert {deployment["model_info"]["id"] for deployment in scoped_healthy} == {"open", "grouped"}
+    assert {deployment["model_info"]["id"] for deployment in keyed_healthy} == {"grouped"}
+
+
+def _wildcard_router() -> Router:
+    return Router(
+        model_list=[
+            {
+                "model_name": "openai/*",
+                "litellm_params": {"model": "openai/*", "api_key": "key-1", "mock_response": "open"},
+                "model_info": {"id": "open"},
+            },
+            {
+                "model_name": "openai/*",
+                "litellm_params": {"model": "openai/*", "api_key": "key-2", "mock_response": "grouped"},
+                "model_info": {"id": "grouped", "access_groups": ["G"]},
+            },
+        ]
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("auth", "expected"),
+    [
+        pytest.param(_auth_held_to(("G",)), {"grouped"}, id="end-user-kept-to-its-group"),
+        pytest.param(_auth_held_to(("G", "openai/*")), {"open", "grouped"}, id="end-user-with-the-pattern"),
+        pytest.param(UserAPIKeyAuth(api_key="hashed-key", models=["G"]), {"open", "grouped"}, id="key-as-on-main"),
+        pytest.param(
+            UserAPIKeyAuth(api_key="hashed-key", models=["G", "openai/*"]),
+            {"open", "grouped"},
+            id="key-with-the-pattern-as-on-main",
+        ),
+    ],
+)
+async def test_a_wildcard_route_is_narrowed_by_model_scopes_only(auth: UserAPIKeyAuth, expected: set[str]) -> None:
+    healthy: Final = await _wildcard_router().select(
+        "openai/gpt-6-luna",
+        {"model": "openai/gpt-6-luna", "metadata": {"user_api_key_auth": auth}},
+        kind="healthy",
+    )
+
+    assert {deployment["model_info"]["id"] for deployment in healthy} == expected
+
+
+@pytest.mark.asyncio
+async def test_a_fallback_hop_to_a_wildcard_model_gets_the_grant_a_direct_call_gets() -> None:
+    router: Final = Router(
+        model_list=[
+            {
+                "model_name": "primary",
+                "litellm_params": {"model": "openai/gpt-6.3-astra", "api_key": "key-0", "mock_response": "primary"},
+                "model_info": {"id": "primary", "access_groups": ["G"]},
+            },
+            {
+                "model_name": "openai/*",
+                "litellm_params": {"model": "openai/*", "api_key": "key-1", "mock_response": "open"},
+                "model_info": {"id": "open"},
+            },
+            {
+                "model_name": "openai/*",
+                "litellm_params": {"model": "openai/*", "api_key": "key-2", "mock_response": "grouped"},
+                "model_info": {"id": "grouped", "access_groups": ["G"]},
+            },
+        ]
+    )
+    auth: Final = _auth_held_to(("G", "openai/*"))
+
+    served: Final = {
+        (
+            await router.acompletion(
+                model="primary",
+                messages=[{"role": "user", "content": "hi"}],
+                metadata={"user_api_key_auth": auth},
+                mock_testing_fallbacks=True,
+                fallbacks=["openai/gpt-6-luna"],
+            )
+        )._hidden_params["model_id"]
+        for _ in range(24)
+    }
+
+    assert served == {"open", "grouped"}
+
+
+@pytest.mark.asyncio
+async def test_an_auth_object_carrying_only_key_models_still_routes_by_them() -> None:
+    auth: Final = SimpleNamespace(models=["G"], team_models=[])
+
+    healthy: Final = await _shared_name_router().select(
+        "gpub", {"model": "gpub", "metadata": {"user_api_key_auth": auth}}, kind="healthy"
+    )
+
+    assert [deployment["model_info"]["id"] for deployment in healthy] == ["grouped"]
+
+
+def _disjoint_groups_router(
+    fallbacks: list[dict[str, list[str]]] | None = None, retry_policy: Mapping[str, object] | None = None
+) -> Router:
+    return Router(
+        fallbacks=fallbacks,
+        retry_policy=retry_policy,
+        model_list=[
+            {
+                "model_name": "inter",
+                "litellm_params": {"model": "openai/gpt-6.3-astra", "api_key": "key-1", "mock_response": "g"},
+                "model_info": {"id": "g-only", "access_groups": ["G"]},
+            },
+            {
+                "model_name": "inter",
+                "litellm_params": {"model": "openai/gpt-6.3-astra", "api_key": "key-2", "mock_response": "h"},
+                "model_info": {"id": "h-only", "access_groups": ["H"]},
+            },
+            {
+                "model_name": "solo",
+                "litellm_params": {"model": "openai/gpt-6.3-astra", "api_key": "key-3", "mock_response": "solo"},
+                "model_info": {"id": "solo"},
+            },
+            {
+                "model_name": "broken",
+                "litellm_params": {
+                    "model": "openai/gpt-6.3-astra",
+                    "api_key": "key-4",
+                    "mock_response": "litellm.InternalServerError",
+                },
+                "model_info": {"id": "broken"},
+            },
+        ]
+    )
+
+
+@pytest.mark.asyncio
+async def test_model_limits_sharing_no_deployment_of_the_model_refuse_with_a_model_access_error() -> None:
+    auth: Final = _auth_held_to(("G",), key_models=["H"])
+
+    with pytest.raises(litellm.PermissionDeniedError) as refused:
+        await _disjoint_groups_router().acompletion(
+            model="inter", messages=[{"role": "user", "content": "hi"}], metadata={"user_api_key_auth": auth}
+        )
+
+    assert type(refused.value) is litellm.PermissionDeniedError
+    assert refused.value.status_code == 403
+    assert (refused.value.type, refused.value.param) == ("key_model_access_denied", "model")
+    assert "model limits" in refused.value.message
+    assert "'inter'" in refused.value.message
+
+
+@pytest.mark.asyncio
+async def test_a_model_limits_refusal_under_a_retry_policy_still_falls_back() -> None:
+    router: Final = _disjoint_groups_router(retry_policy={"DefaultRetries": 3, "PermissionDeniedErrorRetries": 3})
+    metadata: Final = {"user_api_key_auth": _auth_held_to(("G",), key_models=["H"])}
+
+    with pytest.raises(litellm.PermissionDeniedError):
+        await router.acompletion(model="inter", messages=[{"role": "user", "content": "hi"}], metadata=metadata)
+    response: Final = await router.acompletion(
+        model="inter", messages=[{"role": "user", "content": "hi"}], metadata=metadata, fallbacks=["solo"]
+    )
+
+    assert response._hidden_params["model_id"] == "solo"
+
+
+@pytest.mark.asyncio
+async def test_a_model_limits_refusal_names_no_fallback_to_configure() -> None:
+    router: Final = _disjoint_groups_router(fallbacks=[{"solo": ["inter"]}])
+
+    with pytest.raises(litellm.PermissionDeniedError) as refused:
+        await router.acompletion(
+            model="inter",
+            messages=[{"role": "user", "content": "hi"}],
+            metadata={"user_api_key_auth": _auth_held_to(("G",), key_models=["H"])},
+        )
+
+    assert "fallback" not in refused.value.message.lower()
+
+
+@pytest.mark.asyncio
+async def test_a_model_limits_refusal_whose_fallback_fails_says_the_fallback_failed() -> None:
+    with pytest.raises(litellm.PermissionDeniedError) as refused:
+        await _disjoint_groups_router().acompletion(
+            model="inter",
+            messages=[{"role": "user", "content": "hi"}],
+            metadata={"user_api_key_auth": _auth_held_to(("G",), key_models=["H"])},
+            fallbacks=["broken"],
+        )
+
+    assert "model limits" in refused.value.message
+    assert "also failed" in refused.value.message
+
+
+@pytest.mark.asyncio
+async def test_an_upstream_model_access_refusal_keeps_the_fallback_hint() -> None:
+    import httpx
+
+    upstream: Final = litellm.PermissionDeniedError(
+        message="upstream refused",
+        llm_provider="openai",
+        model="gpt-6.3-astra",
+        response=httpx.Response(status_code=403, request=httpx.Request("POST", "https://litellm.invalid")),
+        body={"type": "key_model_access_denied", "param": "model"},
+    )
+    router: Final = Router(
+        model_list=[
+            {
+                "model_name": "upstream",
+                "litellm_params": {"model": "openai/gpt-6.3-astra", "api_key": "key-1"},
+                "model_info": {"id": "upstream"},
+            },
+        ],
+        fallbacks=[{"solo": ["upstream"]}],
+    )
+
+    with pytest.raises(litellm.PermissionDeniedError) as refused:
+        await router.acompletion(
+            model="upstream", messages=[{"role": "user", "content": "hi"}], mock_response=upstream
+        )
+
+    assert "Add a fallbacks entry" in refused.value.message
+
+
+@pytest.mark.asyncio
+async def test_a_model_refused_by_model_limits_still_falls_back() -> None:
+    auth: Final = _auth_held_to(("G",), key_models=["H"])
+
+    response: Final = await _disjoint_groups_router().acompletion(
+        model="inter",
+        messages=[{"role": "user", "content": "hi"}],
+        metadata={"user_api_key_auth": auth},
+        fallbacks=["solo"],
+    )
+
+    assert response._hidden_params["model_id"] == "solo"
+
+
+@pytest.mark.asyncio
+async def test_a_container_create_the_model_limits_refuse_never_reaches_the_provider() -> None:
+    auth: Final = _auth_held_to(("G",), key_models=["H"])
+
+    with patch("litellm.containers.acreate_container", new_callable=AsyncMock) as create:
+        with pytest.raises(litellm.PermissionDeniedError) as refused:
+            await _disjoint_groups_router(retry_policy={"DefaultRetries": 2}).acreate_container(
+                model="inter", name="sandbox", metadata={"user_api_key_auth": auth}
+            )
+
+    assert refused.value.status_code == 403
+    assert "model limits" in refused.value.message
+    create.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_a_container_create_for_a_name_no_deployment_serves_still_passes_through() -> None:
+    auth: Final = _auth_held_to(("G",), key_models=["H"])
+
+    with patch("litellm.containers.acreate_container", new_callable=AsyncMock) as create:
+        create.return_value = {"id": "cntr_upstream"}
+        served: Final = await _disjoint_groups_router().acreate_container(
+            model="not-a-group", name="sandbox", metadata={"user_api_key_auth": auth}
+        )
+
+    assert served["id"] == "cntr_upstream"
+    assert (create.call_args.kwargs["model"], "api_key" in create.call_args.kwargs) == ("not-a-group", False)
 
 
 class TestAddModelFileIdMappings:

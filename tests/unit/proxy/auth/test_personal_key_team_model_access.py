@@ -60,6 +60,9 @@ _TEAMS: Final[Mapping[str, LiteLLM_TeamTableCachedObj]] = {
         team_id="team-billing-a", models=["shared", "gpt-b"], max_budget=10, spend=2
     ),
     "team-billing-b": LiteLLM_TeamTableCachedObj(team_id="team-billing-b", models=["shared"], max_budget=10, spend=3),
+    "team-g": LiteLLM_TeamTableCachedObj(team_id="team-g", models=["G"]),
+    "team-gpub": LiteLLM_TeamTableCachedObj(team_id="team-gpub", models=["gpub"]),
+    "team-h": LiteLLM_TeamTableCachedObj(team_id="team-h", models=["H"]),
 }
 
 _ROUTER: Final = litellm.Router(
@@ -643,7 +646,9 @@ async def test_model_listing_empty_without_database(monkeypatch: pytest.MonkeyPa
     assert listed == []
 
 
-def _billing_database(monkeypatch: pytest.MonkeyPatch, owner: LiteLLM_UserTable) -> None:
+def _billing_database(
+    monkeypatch: pytest.MonkeyPatch, owner: LiteLLM_UserTable, router: litellm.Router = _ROUTER
+) -> None:
     cache: Final = UserApiKeyCache()
     cache.set_cache(AuthObject.user(owner.user_id), owner, model_type=LiteLLM_UserTable)
     for team in _TEAMS.values():
@@ -660,8 +665,8 @@ def _billing_database(monkeypatch: pytest.MonkeyPatch, owner: LiteLLM_UserTable)
     database.get_data = AsyncMock(return_value=None)
     monkeypatch.setattr(proxy_server, "prisma_client", database)
     monkeypatch.setattr(proxy_server, "user_api_key_cache", cache)
-    monkeypatch.setattr(proxy_server, "llm_router", _ROUTER)
-    monkeypatch.setattr(proxy_server, "llm_model_list", _ROUTER.model_list)
+    monkeypatch.setattr(proxy_server, "llm_router", router)
+    monkeypatch.setattr(proxy_server, "llm_model_list", router.model_list)
     monkeypatch.setattr(proxy_server, "general_settings", {})
     monkeypatch.setattr(proxy_server, "spend_counter_store", SpendCounterStore(connect(None).spend_counters()))
     monkeypatch.setattr(proxy_server, "master_key", "test-master")
@@ -859,6 +864,98 @@ async def test_dashboard_spend_row_and_budget_use_the_same_granting_team(
         assert any(expected_team in key for key in get_reserved_counter_keys(billed.budget_reservation))
         assert not any("team-billing-b" in key for key in get_reserved_counter_keys(billed.budget_reservation))
     await release_budget_reservation(billed.budget_reservation)
+
+
+_NO_OWN_MODELS: Final = ["no-default-models"]
+
+
+def _grouped_router() -> litellm.Router:
+    def deployment(name: str, model_id: str, groups: list[str]) -> dict[str, object]:
+        return {
+            "model_name": name,
+            "litellm_params": {"model": "openai/gpt-6.3-astra", "api_key": "sk-fake"},
+            "model_info": {"id": model_id, "access_groups": groups},
+        }
+
+    return litellm.Router(
+        model_list=[
+            deployment("gpub", "gpub-g", ["G"]),
+            deployment("gpub", "gpub-open", []),
+            deployment("inter", "inter-g", ["G"]),
+            deployment("inter", "inter-h", ["H"]),
+        ]
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("owner_models", "owner_teams", "member_models", "model", "expected"),
+    [
+        pytest.param(_NO_OWN_MODELS, ["team-g", "team-h"], {}, "inter", {"inter-g", "inter-h"}, id="two-teams"),
+        pytest.param(_NO_OWN_MODELS, ["team-g"], {}, "gpub", {"gpub-g", "gpub-open"}, id="one-team-limited-to-a-group"),
+        pytest.param(
+            _NO_OWN_MODELS,
+            ["team-gpub"],
+            {"team-gpub": ["G"]},
+            "gpub",
+            {"gpub-g", "gpub-open"},
+            id="member-limited-to-a-group",
+        ),
+        pytest.param(["G"], ["team-g"], {}, "gpub", {"gpub-g", "gpub-open"}, id="owner-list-naming-a-group"),
+    ],
+)
+async def test_a_dashboard_session_routes_as_main_does_whatever_its_owners_teams_and_lists(
+    monkeypatch: pytest.MonkeyPatch,
+    teams: None,
+    owner_models: list[str],
+    owner_teams: list[str],
+    member_models: Mapping[str, list[str]],
+    model: str,
+    expected: set[str],
+) -> None:
+    routed: Final = await _dashboard_routed(monkeypatch, owner_models, owner_teams, member_models, {"model": model})
+
+    assert routed == expected
+
+
+async def _dashboard_routed(
+    monkeypatch: pytest.MonkeyPatch,
+    owner_models: list[str],
+    owner_teams: list[str],
+    member_models: Mapping[str, list[str]],
+    request_data: dict[str, object],
+) -> set[str]:
+    """The deployments the request's model routes to for a dashboard session of owner u1 once auth billed it."""
+    from litellm.proxy._types import LiteLLM_BudgetTable, LiteLLM_TeamMembership
+
+    async def _membership(user_id: str, team_id: str, **_: object) -> LiteLLM_TeamMembership | None:
+        allowed: Final = member_models.get(team_id)
+        if allowed is None:
+            return None
+        return LiteLLM_TeamMembership(
+            user_id=user_id, team_id=team_id, litellm_budget_table=LiteLLM_BudgetTable(allowed_models=allowed)
+        )
+
+    monkeypatch.setattr(auth_checks, "get_team_membership", _membership)
+    router: Final = _grouped_router()
+    _billing_database(monkeypatch, LiteLLM_UserTable(user_id="u1", models=owner_models, teams=owner_teams), router)
+    token: Final = UserAPIKeyAuth(
+        api_key="dashboard-key", user_id="u1", team_id=UI_TEAM_ID, user_role=LitellmUserRoles.INTERNAL_USER
+    )
+    request: Final = Request({"type": "http", "method": "POST", "path": "/chat/completions", "headers": []})
+    model: Final = str(request_data["model"])
+
+    billed: Final = await _authorize_authenticated_request(
+        token, request, request_data, "/chat/completions", "dashboard-key", force_virtual_key_checks=True
+    )
+    assert billed is not None
+    try:
+        healthy: Final = await router.select(
+            model, {"model": model, "metadata": {"user_api_key_auth": billed}}, kind="healthy"
+        )
+    finally:
+        await release_budget_reservation(billed.budget_reservation)
+    return {deployment["model_info"]["id"] for deployment in healthy}
 
 
 @pytest.mark.asyncio

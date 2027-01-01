@@ -196,7 +196,13 @@ from litellm.router_rust.routing_stores import (
     RoutingStores,
     service_target_of,
 )
-from litellm.router_rust.steps.access import caller_fields, pinned_deployment_wildcard_grant, selection_refusal
+from litellm.router_rust.steps.access import (
+    STORED_RESOURCE_CALLS,
+    caller_fields,
+    is_model_access_refusal,
+    pinned_deployment_wildcard_grant,
+    selection_refusal,
+)
 from litellm.router_rust.steps.callbacks import OptionalChecks, RustOptionalChecks, narrowed_for_custom_pick
 from litellm.router_rust.steps.plugins import SYNC_PATH_MESSAGE, candidate_models, run_plugins
 from litellm.router_rust.steps.precall import (
@@ -1258,8 +1264,17 @@ def _request_start_fields(request: Mapping[str, object]) -> RequestStartFields:
         ) from None
 
 
-def _start_fields(request: Mapping[str, object]) -> Mapping[str, object]:
-    """The request fields the Rust core routes on."""
+def _model_call_fields(plan: Plan | None, fields: Mapping[str, object]) -> Mapping[str, object]:
+    """A call on a stored resource that invokes no model is not held to the caller's scope lists."""
+    stored: Final = plan is not None and plan.endpoint in STORED_RESOURCE_CALLS
+    return {name: value for name, value in fields.items() if not stored or name != "scope_models"}
+
+
+def _start_fields(
+    request: Mapping[str, object], model: object, registry: RouterRegistry, hop_models: Iterable[str] = ()
+) -> Mapping[str, object]:
+    """The request fields the Rust core routes on for a call for ``model`` whose fallbacks may route to
+    ``hop_models``."""
     normalized: Final = _request_start_fields(request)
     excluded: Final = {
         name: True
@@ -1282,7 +1297,7 @@ def _start_fields(request: Mapping[str, object]) -> Mapping[str, object]:
         **({"provider_prefixed": prefixed} if prefixed else {}),
         **request_retry_fields(request.get("num_retries")),
         **request_fields,
-        **caller_fields(request),
+        **caller_fields(request, model, registry, hop_models),
     }
 
 
@@ -1624,6 +1639,7 @@ class _EndpointPort:
         messages: object = None,
         batch_upload: bool = False,
         batch_api: bool = False,
+        stored_resource: bool = False,
     ) -> Mapping[str, object] | Sequence[Mapping[str, object]]:
         return await self._core.select(
             model,
@@ -1633,6 +1649,7 @@ class _EndpointPort:
             messages=messages,
             batch_upload=batch_upload,
             batch_api=batch_api,
+            stored_resource=stored_resource,
         )
 
     async def acompletion(self, *args: object, **kwargs: object) -> object:  # kwargs-ok: endpoint payload
@@ -2727,6 +2744,7 @@ class RustCore(
         batch_upload: bool = False,
         batch_api: bool = False,
         override_pre_call_check: bool = True,
+        stored_resource: bool = False,
         **_: object,  # kwargs-ok: the RouterCore select options this core ignores
     ) -> Mapping[str, object] | Sequence[Mapping[str, object]]:
         """Pick a deployment for ``model`` without calling it (``pick``), list the deployments a
@@ -2748,6 +2766,7 @@ class RustCore(
             batch_upload=batch_upload,
             batch_api=batch_api,
             override_pre_call_check=override_pre_call_check,
+            stored_resource=stored_resource,
         )
         if kind == "pass_through":
             with picks_reserve(_IN_PASS_THROUGH_CALL.get()):
@@ -3043,7 +3062,7 @@ class RustCore(
     ) -> Mapping[str, object]:
         """The document router-core starts a call from: what it routes on, then what this call changes."""
         fields: dict[str, object] = {"model": model}  # mutable-ok: built up below, later keys win  # rebind-ok: same
-        fields.update(self._routing_fields(prepared, plan.pick_input(prepared)[0]))
+        fields.update(_model_call_fields(plan, self._routing_fields(prepared, plan.pick_input(prepared)[0])))
         fields.update(pinned_video_deployment(plan, request))
         fields.update(pinned_request_deployment(plan, request))
         fields.update(unrouted_fields(plan))
@@ -3130,26 +3149,36 @@ class RustCore(
             model,
             _document(
                 {
-                    **_start_fields(request),
+                    **_start_fields(request, model, self.registry()),
                     **({"endpoint": endpoint} if endpoint is not None else {}),
                     "wildcard_request": wildcard_request(model),
                 }
             ),
         )
 
-    def _routing_fields(self, request: Mapping[str, object], messages: object = None) -> Mapping[str, object]:
-        """The request fields the Rust core routes on, and whether its tag stage may apply: the
-        router's ``enable_tag_filtering``, the request's own, or a deployment's
+    def _routing_fields(
+        self, request: Mapping[str, object], messages: object = None, model: object = None
+    ) -> Mapping[str, object]:
+        """The request fields the Rust core routes on for ``model`` (the request's own by default), and whether its
+        tag stage may apply: the router's ``enable_tag_filtering``, the request's own, or a deployment's
         ``model_info.enable_tag_filtering`` (``get_deployments_for_tag``'s effective setting)."""
         filter_tags: Final = (
             self._resolved.enable_tag_filtering
             or request.get("enable_tag_filtering") is True
             or self._model_tag_filtering()
         )
-        fields: dict[str, object] = dict(_start_fields(request))  # mutable-ok: built up below  # rebind-ok: same
+        fields: dict[str, object] = dict(  # mutable-ok: built up below  # rebind-ok: same
+            _start_fields(
+                request,
+                request.get("model") if model is None else model,
+                self.registry(),
+                self._policy_lookup_names(request),
+            )
+        )
         fields.update(self._group_policy_fields(request))
+        team_id: Final = get_request_team_id(request)
         pinned_grant: Final = pinned_deployment_wildcard_grant(
-            request.get("model"), fields.get("allowed_models"), get_request_team_id(request), self.registry()
+            request.get("model"), fields.get("allowed_models"), team_id, self.registry()
         )
         if pinned_grant is not None:
             fields["allowed_models"] = list(pinned_grant)
@@ -3435,7 +3464,7 @@ class RustCore(
         routing: Final = _document(
             {
                 "model": _routed_model(request),
-                **self._routing_fields(request),
+                **_model_call_fields(plan, self._routing_fields(request)),
                 **(self._selection_fields(plan, request) if plan is not None else {}),
                 **self._retry_policy_raises(request),
                 **continuation_routing(self, request),
@@ -3450,7 +3479,7 @@ class RustCore(
         routing: Final = _document(
             {
                 "model": _routed_model(request),
-                **_start_fields(request),
+                **_start_fields(request, _routed_model(request), self.registry(), self._policy_lookup_names(request)),
                 **self._group_policy_fields(request),
                 **self._retry_policy_raises(request),
             }
@@ -4591,6 +4620,7 @@ class _Selection:
         batch_upload: bool = False,
         batch_api: bool = False,
         override_pre_call_check: bool = True,
+        stored_resource: bool = False,
     ) -> None:
         self._core: Final = core
         self._override_pre_call_check: Final = override_pre_call_check
@@ -4603,10 +4633,11 @@ class _Selection:
         self._kind: Final = kind
         self._messages: Final = messages
         self._input: Final = input
+        routing: Final = core._routing_fields(request, messages, self._model)  # pyright: ignore[reportPrivateUsage]  # the selection serves its own core
         fields: Final = {
-            **core._routing_fields(request, messages),  # pyright: ignore[reportPrivateUsage]  # the selection serves its own core
+            **{name: value for name, value in routing.items() if not stored_resource or name != "scope_models"},
             **_narrowing_fields(request, kind),
-        }  # pyright: ignore[reportPrivateUsage]  # the selection serves its own core
+        }
         # The pick's argument alone: a `specific_deployment` key in its request is no argument, and
         # `_common_checks_available_deployment` reads nothing but True.
         fields.pop("specific_deployment", None)
@@ -6856,7 +6887,11 @@ class _Driver:
         group: Final[Sequence[object] | None] = (
             found if found is not None or generic is None else _as_list(_as_list(fallbacks)[generic]["*"])  # pyright: ignore[reportIndexIssue, reportCallIssue, reportArgumentType, reportUnknownArgumentType]  # the entry the lookup matched
         )
-        return format_no_fallback_group_message(lookup, _as_list(fallbacks)) if group is None else outcome(group)  # pyright: ignore[reportArgumentType]  # the fallbacks config shape
+        if group is not None:
+            return outcome(group)
+        if is_model_access_refusal(primary):
+            return ""
+        return format_no_fallback_group_message(lookup, _as_list(fallbacks))  # pyright: ignore[reportArgumentType]  # the fallbacks config shape
 
     def _fallback_detail(self, primary: BaseException, failed_hop: BaseException | None = None) -> str:
         """``run_async_fallback`` raises its last hop's error, or the primary's when no hop ran."""

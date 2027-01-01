@@ -1406,16 +1406,17 @@ impl<H: RouterHost> Call<'_, H> {
         level.failures.first = failed.deployment_id.clone();
         level.chain.provider_refused_window |= refused_by_provider(&failed.error);
         self.pick_failed(level, &failed.error);
-        // A guardrail's block, a failure no retry can clear and a create the provider may already
-        // hold are re-raised as they are, before anything else looks at them
-        // (`async_function_with_retries`).
+        // A guardrail's block, a failure no retry can clear (the caller's model limits leaving the
+        // group no deployment included) and a create the provider may already hold are re-raised
+        // as they are, before anything else looks at them (`async_function_with_retries`).
         if matches!(
             &*failed.error,
             Error::Attempt { failure, .. }
                 if failure.kind == FailureKind::GuardrailIntervention
                     || failure.ends_retries()
                     || failure.create_may_exist
-        ) {
+        ) || matches!(&*failed.error, Error::NoPermittedDeployments { .. })
+        {
             return Err(failed);
         }
         // The first failure looks the group's retry policy up; a lookup that raises replaces the
@@ -1771,6 +1772,7 @@ impl<H: RouterHost> Call<'_, H> {
             Ok(picked) => picked,
             Err(failed)
                 if request.passthrough_on_no_deployment
+                    && !matches!(&*failed.error, Error::NoPermittedDeployments { .. })
                     && !(request.keep_callback_filter_refusal
                         && failed.error.is_callback_filter_refusal()) =>
             {
@@ -1806,6 +1808,7 @@ impl<H: RouterHost> Call<'_, H> {
                         proxy_admin: request.proxy_admin,
                         key_models: &request.key_models,
                         allowed_models: &request.allowed_models,
+                        scope_models: &request.scope_models,
                         wildcard_request: candidates.wildcard_request.as_deref(),
                         refuse_cross_group_litellm_model: snapshot
                             .settings

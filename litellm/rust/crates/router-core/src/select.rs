@@ -380,6 +380,7 @@ impl<H: RouterHost> Call<'_, H> {
             proxy_admin: request.proxy_admin,
             key_models: &request.key_models,
             allowed_models: &request.allowed_models,
+            scope_models: &request.scope_models,
             endpoint,
             requested: inputs.requested.as_deref().unwrap_or(name),
             wildcard_request: wildcard_request.as_deref(),

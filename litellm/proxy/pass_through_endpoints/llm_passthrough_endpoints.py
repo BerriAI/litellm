@@ -30,7 +30,7 @@ from fastapi import APIRouter, Depends, HTTPException, Request, Response, Securi
 from fastapi.responses import StreamingResponse
 from pydantic import ConfigDict, JsonValue, TypeAdapter, ValidationError
 from starlette.websockets import WebSocketState
-from typing_extensions import ReadOnly, TypedDict, assert_never
+from typing_extensions import Never, ReadOnly, TypedDict, assert_never
 
 import litellm
 from litellm import get_llm_provider
@@ -66,6 +66,7 @@ from litellm.exceptions import (
     AuthenticationError,
     BlockedPiiEntityError,
     GuardrailRaisedException,
+    PermissionDeniedError,
     ServiceUnavailableError,
 )
 from litellm.integrations.custom_guardrail import guardrail_request_data_with_streaming, is_guardrail_intervention
@@ -230,6 +231,7 @@ from litellm.proxy.vector_store_endpoints.utils import (
     is_allowed_to_call_vector_store_endpoint,
     normalize_litellm_params,
 )
+from litellm.router_rust.steps.access import is_model_access_refusal
 from litellm.secret_managers.main import get_secret_str, normalize_nonempty_secret_str, str_to_bool
 from litellm.types.passthrough_endpoints.eu_jev import EuJevDecisionRequest, EuJevDecisionResponse
 from litellm.types.passthrough_endpoints.pass_through_endpoints import (
@@ -987,6 +989,7 @@ async def vllm_proxy_route(
                 team_id=user_api_key_dict.team_id,
             ),
         )
+        vllm_metadata: Final = get_passthrough_router_request_metadata(user_api_key_dict, request)
         try:
             result: Final = cast(
                 httpx.Response,
@@ -1006,7 +1009,7 @@ async def vllm_proxy_route(
                     params=None,
                     headers=None,
                     cookies=None,
-                    litellm_metadata=get_passthrough_router_request_metadata(user_api_key_dict, request),
+                    litellm_metadata=vllm_metadata,
                 ),
             )
         except httpx.HTTPStatusError as upstream_error:
@@ -1018,6 +1021,12 @@ async def vllm_proxy_route(
                 endpoint,
             )
             return await _relay_upstream_response(upstream_error.response)
+        except PermissionDeniedError as refusal:
+            if not is_model_access_refusal(refusal):
+                raise
+            await _raise_model_limits_refusal(
+                refusal, request, request_body.get("model"), vllm_metadata, user_api_key_dict
+            )
 
         if is_streaming_request:
             upstream_bytes: Final = _relay_response_bytes(result)
@@ -3056,6 +3065,29 @@ async def _relay_azure_router_model(
     )
 
 
+async def _raise_model_limits_refusal(
+    refusal: Exception,
+    request: Request,
+    model: object,
+    litellm_metadata: Mapping[str, object],
+    user_api_key_dict: UserAPIKeyAuth,
+) -> Never:
+    from litellm.proxy.common_request_processing import ProxyBaseLLMRequestProcessing
+    from litellm.proxy.proxy_server import proxy_logging_obj
+
+    processor: Final = ProxyBaseLLMRequestProcessing(
+        data={
+            "model": model,
+            "litellm_metadata": dict(litellm_metadata),
+            "litellm_call_id": resolve_litellm_call_id(request.headers.get(LITELLM_CALL_ID_HEADER)),
+        },
+        route_type="allm_passthrough_route",
+    )
+    await processor.handle_llm_api_exception(
+        e=refusal, user_api_key_dict=user_api_key_dict, proxy_logging_obj=proxy_logging_obj
+    )
+
+
 def _mark_a_relay_that_rewrites_the_path(request: Request, endpoint: str, model_group: str) -> None:
     if replace_path_segment(endpoint, model_group, "") != endpoint:
         mark_model_group_relay(request)
@@ -3073,6 +3105,7 @@ async def _relay_router_model(
     from litellm.proxy.litellm_pre_call_utils import passthrough_request_headers
 
     _mark_a_relay_that_rewrites_the_path(request, endpoint, model)
+    litellm_metadata: Final = get_passthrough_router_request_metadata(user_api_key_dict, request)
     try:
         result: Final = _DECODED_JSON.validate_python(
             await llm_router.allm_passthrough_route(
@@ -3091,12 +3124,14 @@ async def _relay_router_model(
                 params=None,
                 headers=None,
                 cookies=None,
-                litellm_metadata=get_passthrough_router_request_metadata(user_api_key_dict, request),
+                litellm_metadata=litellm_metadata,
             )
         )
     except httpx.HTTPStatusError as upstream_error:
         return await _relay_upstream_response(upstream_error.response)
     except Exception as error:
+        if is_model_access_refusal(error):
+            await _raise_model_limits_refusal(error, request, model, litellm_metadata, user_api_key_dict)
         rejection: Final = entra_rejection_in(error)
         if rejection is None:
             raise

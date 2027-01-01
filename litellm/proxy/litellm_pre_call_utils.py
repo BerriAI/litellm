@@ -4472,8 +4472,14 @@ async def add_litellm_data_to_request(
             _customer_usage.attribution.model_dump_json()
         )
 
-    _customer_request_auth: Final = user_api_key_dict.with_customer_model_scopes(
+    _scoped_request_auth: Final = user_api_key_dict.with_customer_model_scopes(
         _customer_usage.model_scopes if _customer_usage is not None else ()
+    )
+    _client_model: Final = _REQUEST_FIELDS.validate_python(data).get("model")
+    _customer_request_auth: Final = (
+        _scoped_request_auth.with_client_model(_client_model)
+        if isinstance(_client_model, str)
+        else _scoped_request_auth
     )
 
     data = LiteLLMProxyRequestSetup.add_user_api_key_auth_to_request_metadata(
