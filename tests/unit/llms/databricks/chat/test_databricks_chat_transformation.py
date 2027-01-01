@@ -1599,6 +1599,40 @@ def test_adaptive_claude_translates_reasoning_effort_to_output_config(_use_local
     assert "reasoning_effort" not in params
 
 
+@pytest.mark.parametrize("model", ("system.ai.claude-sonnet-4-6", "system.ai.claude-opus-4-6"))
+def test_model_service_claude_4_6_sends_the_chosen_reasoning_effort(_use_local_model_cost_map, model: str):
+    params = litellm.utils.get_optional_params(
+        model=model, custom_llm_provider="databricks", reasoning_effort="high", max_tokens=2048
+    )
+    assert {key: params.get(key) for key in ("thinking", "output_config", "max_tokens")} == {
+        "thinking": {"type": "adaptive", "display": "summarized"},
+        "output_config": {"effort": "high"},
+        "max_tokens": 2048,
+    }
+
+
+@pytest.mark.parametrize(
+    "model",
+    (
+        "system.ai.claude-haiku-4-5",
+        "system.ai.claude-opus-4-1",
+        "system.ai.claude-opus-4-5",
+        "system.ai.claude-opus-4-6",
+        "system.ai.claude-sonnet-4-5",
+        "system.ai.claude-sonnet-4-6",
+    ),
+)
+def test_model_service_claude_is_listed_with_image_input(_use_local_model_cost_map, model: str):
+    assert litellm.supports_vision(model=model, custom_llm_provider="databricks") is True
+    assert litellm.get_model_info(model=model, custom_llm_provider="databricks")["supports_vision"] is True
+
+
+@pytest.mark.parametrize("model", ("system.ai.gemini-3-1-flash-lite", "system.ai.gemini-3-flash"))
+def test_model_service_gemini_3_flash_is_listed_with_reasoning(_use_local_model_cost_map, model: str):
+    assert litellm.supports_reasoning(model=model, custom_llm_provider="databricks") is True
+    assert litellm.get_model_info(model=model, custom_llm_provider="databricks")["supports_reasoning"] is True
+
+
 def test_unmapped_claude_endpoint_still_translates(_use_local_model_cost_map):
     params = _map_reasoning_effort("my-claude-serving-endpoint", "low")
     assert params.get("thinking") == {
