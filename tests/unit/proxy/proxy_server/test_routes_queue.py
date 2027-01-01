@@ -487,6 +487,22 @@ def test_queued_chat_carries_key_team_and_caller_tags_and_the_budget_reservation
     assert metadata["user_api_key_budget_reservation"] == reservation
 
 
+def test_a_queued_call_from_a_jwt_caller_with_no_key_user_or_team_is_billed_to_that_sign_in(
+    client: TestClient,
+    auth_as: Callable[..., AbstractContextManager[None]],
+    patched_queue: MagicMock,
+) -> None:
+    from litellm.proxy.hooks.proxy_track_cost_callback import caller_signed_in_without_key
+
+    payload: Final = {"model": "gpt-4", "messages": [{"role": "user", "content": "hi"}]}
+    with auth_as(user_id=None, api_key=None, jwt_claims={"sub": "svc-unmapped"}):
+        response: Final = client.post("/queue/chat/completions", json=payload)
+    assert response.status_code == 200, response.text
+    metadata: Final = patched_queue.schedule_acompletion.call_args.kwargs["metadata"]
+    assert caller_signed_in_without_key(metadata)
+    assert metadata["user_api_key"] is None
+
+
 @pytest.mark.parametrize(
     ("key_metadata", "litellm_metadata"),
     [({"tags": ["key-tag"]}, {}), ({}, {"tags": ["key-tag"]})],

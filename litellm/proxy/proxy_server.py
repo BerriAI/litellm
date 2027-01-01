@@ -22128,9 +22128,9 @@ async def async_queue_request(
             **LiteLLMProxyRequestSetup.caller_metadata(data.get("metadata")),
         }
         data["metadata"] = queued_metadata
-        logged_api_key: Final = LiteLLMProxyRequestSetup.get_logged_api_key(user_api_key_dict)
-        queued_metadata["user_api_key"] = logged_api_key
-        queued_metadata["user_api_key_hash"] = logged_api_key
+        logged_caller: Final = LiteLLMProxyRequestSetup.get_logged_caller(user_api_key_dict)
+        queued_metadata.update(logged_caller)
+        queued_metadata["user_api_key_hash"] = logged_caller["user_api_key"]
         queued_metadata.update(LiteLLMProxyRequestSetup.get_tenant_logging_metadata(user_api_key_dict))
         _headers: Final = safe_get_request_headers(request).copy()
         _headers.pop("authorization", None)  # do not store the original `sk-..` api key in the db

@@ -2438,7 +2438,7 @@ class WebSearchInterceptionLogger(CustomLogger):
             **LiteLLMProxyRequestSetup.get_tenant_logging_metadata(user_api_key_auth),
             **parent_correlation.as_search_metadata(),
             "model_group": search_tool_name,
-            "user_api_key": LiteLLMProxyRequestSetup.get_logged_api_key(user_api_key_auth),
+            **LiteLLMProxyRequestSetup.get_logged_caller(user_api_key_auth),
             "user_api_key_auth": user_api_key_auth,
         }
 

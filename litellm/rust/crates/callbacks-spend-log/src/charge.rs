@@ -1025,7 +1025,8 @@ fn should_track_cost_callback(success: &Success) -> bool {
         return false;
     }
     let identity = &success.identity;
-    identity.agent_id.is_some()
+    identity.signed_in_without_key
+        || identity.agent_id.is_some()
         || identity.app_id.is_some()
         || identity.token.is_some()
         || identity.user_id.is_some()

@@ -24,6 +24,7 @@ from litellm.constants import (
     DEFAULT_IN_MEMORY_TTL,
     JWT_SESSION_KEY_PREFIX,
     PROXY_STAMPED_AGENT_METADATA_KEYS,
+    SIGNED_IN_WITHOUT_KEY_METADATA_KEY,
 )
 from litellm.cost.shared.guardrail_cost import (
     guardrail_entries,
@@ -1378,6 +1379,9 @@ class _ProxyDBLogger(CustomLogger):
                     app_id=_tracked_app_id(
                         metadata,  # pyright: ignore[reportUnknownArgumentType]  # validated legacy callback metadata
                     ),
+                    signed_in_without_key=caller_signed_in_without_key(
+                        metadata,  # pyright: ignore[reportUnknownArgumentType]  # validated legacy callback metadata
+                    ),
                 ):
                     ## UPDATE DATABASE
                     charged_cost: Final = await _charge_request_cost(
@@ -1711,6 +1715,10 @@ def _tracked_app_id(metadata: object) -> str | None:
     return value if isinstance(value, str) and value else None
 
 
+def caller_signed_in_without_key(metadata: object) -> bool:
+    return _str_keyed_fields(metadata).get(SIGNED_IN_WITHOUT_KEY_METADATA_KEY) is True
+
+
 def _should_track_cost_callback(
     user_api_key: str | None,
     user_id: str | None,
@@ -1719,6 +1727,7 @@ def _should_track_cost_callback(
     call_type: str | None = None,
     agent_id: str | None = None,
     app_id: str | None = None,
+    signed_in_without_key: bool = False,
 ) -> bool:
     """
     Determine if the cost callback should be tracked based on the kwargs
@@ -1736,7 +1745,8 @@ def _should_track_cost_callback(
         return False
 
     if (
-        agent_id is not None
+        signed_in_without_key
+        or agent_id is not None
         or app_id is not None
         or user_api_key is not None
         or user_id is not None

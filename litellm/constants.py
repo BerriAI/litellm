@@ -2108,6 +2108,7 @@ CLI_SESSION_KEY_PREFIX: Final = "cli-session"
 JWT_SESSION_KEY_PREFIX: Final = "jwt-session"
 JWT_SESSION_KEY_MAX_USER_ID_BYTES: Final = 512
 JWT_SESSION_KEY_HASHED_USER_ID_PREFIX: Final = "sha256:"
+SIGNED_IN_WITHOUT_KEY_METADATA_KEY: Final = "user_api_key_signed_in_without_key"
 # Support both CLI_JWT_EXPIRATION_HOURS and LITELLM_CLI_JWT_EXPIRATION_HOURS for backwards compatibility
 CLI_JWT_EXPIRATION_HOURS: Final = get_env_int(
     "CLI_JWT_EXPIRATION_HOURS", get_env_int("LITELLM_CLI_JWT_EXPIRATION_HOURS", 24)

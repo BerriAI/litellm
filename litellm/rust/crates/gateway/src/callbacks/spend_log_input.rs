@@ -62,6 +62,7 @@ struct Identity<'a> {
     project_id: Option<&'a str>,
     end_user_id: Option<&'a str>,
     key_alias: Option<&'a str>,
+    signed_in_without_key: bool,
 }
 
 /// The call's one row. It names no model access group to charge, since `host/auth` declines a
@@ -258,6 +259,7 @@ pub(super) fn success(served: &Served<'_>) -> Option<serde_json::Value> {
             project_id: charged.project.as_ref().map(|project| project.id.as_str()),
             end_user_id: charged.end_user_id.as_deref(),
             key_alias: charged.key_alias.as_deref(),
+            signed_in_without_key: charged.signed_in_without_key,
         },
         call_type: served.call_type.into(),
         stream: served.stream,
@@ -539,6 +541,23 @@ mod tests {
         let tags = ["down".to_owned(), "up".to_owned()];
         let row = row(&tagged(&tags, user_agent, &key(), &call(None), false));
         assert_eq!(row.request_tags, logged);
+    }
+
+    #[rstest]
+    #[case::a_jwt_caller(true)]
+    #[case::a_key(false)]
+    fn the_spend_log_hears_whether_the_caller_signed_in_without_a_key(
+        #[case] signed_in_without_key: bool,
+    ) {
+        let charged = Charged {
+            signed_in_without_key,
+            ..key()
+        };
+        let sent = input(&charged, &call(None), false);
+        assert_eq!(
+            sent["identity"]["signed_in_without_key"],
+            json!(signed_in_without_key)
+        );
     }
 
     #[rstest]

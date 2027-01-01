@@ -110,16 +110,21 @@ pub(super) fn to_charged(identity: &Authenticated<RustRows>) -> Charged {
             (session_key, None, user_id, None, None, None)
         }
     };
+    let team = holder.team().map(Team::label);
+    let end_user_id = end_user
+        .as_ref()
+        .and_then(|end_user| end_user.end_user_id.clone());
+    let names_no_one =
+        key_hash.is_none() && user_id.is_none() && team.is_none() && end_user_id.is_none();
     Charged {
+        signed_in_without_key: names_no_one && matches!(credential, Credential::Jwt { .. }),
         key_hash,
         key_alias,
         user_id,
-        team: holder.team().map(Team::label),
+        team,
         org: org.as_ref().map(Named::label),
         project: project.as_ref().map(Named::label),
-        end_user_id: end_user
-            .as_ref()
-            .and_then(|end_user| end_user.end_user_id.clone()),
+        end_user_id,
         spend: budget.as_ref().map(|budget| budget.spend),
         max_budget: budget.and_then(|budget| budget.max),
         budget_reset_at,
@@ -1011,6 +1016,13 @@ mod tests {
             user_id: Some("__db_unavailable_fallback__".to_owned()),
             spend: Some(0.0),
             metadata: Some(Map::new()),
+            ..Charged::default()
+        }
+    )]
+    #[case::a_jwt_that_names_nobody(
+        jwt(Holder::Nobody),
+        Charged {
+            signed_in_without_key: true,
             ..Charged::default()
         }
     )]

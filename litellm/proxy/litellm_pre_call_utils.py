@@ -65,6 +65,7 @@ from litellm.constants import (
     SESSION_ID_GENERATED_METADATA_KEY,
     SESSION_ID_INHERITED_METADATA_KEY,
     SESSION_ID_OMITTED_METADATA_KEY,
+    SIGNED_IN_WITHOUT_KEY_METADATA_KEY,
     TYPESAFE_DANGER_ZONE_HEADER_PREFIX,
     UI_SESSION_TOKEN_TEAM_ID,
     USAGE_BASED_ROUTING_COUNTED_TOKENS_METADATA_KEY,
@@ -3151,6 +3152,24 @@ class LiteLLMProxyRequestSetup:
         return own_api_key
 
     @staticmethod
+    def get_logged_caller(user_api_key_dict: UserAPIKeyAuth) -> Mapping[str, object]:
+        logged_api_key: Final = LiteLLMProxyRequestSetup.get_logged_api_key(user_api_key_dict)
+        names_no_one: Final = (
+            logged_api_key is None
+            and user_api_key_dict.user_id is None
+            and user_api_key_dict.team_id is None
+            and (user_api_key_dict.end_user_id is None or litellm.disable_end_user_cost_tracking)
+        )
+        return {
+            "user_api_key": logged_api_key,
+            **(
+                {SIGNED_IN_WITHOUT_KEY_METADATA_KEY: True}
+                if names_no_one and _signed_in_without_a_key(user_api_key_dict)
+                else {}
+            ),
+        }
+
+    @staticmethod
     def get_sanitized_user_information_from_key(
         user_api_key_dict: UserAPIKeyAuth,
     ) -> StandardLoggingUserAPIKeyMetadata:
@@ -3318,8 +3337,9 @@ class LiteLLMProxyRequestSetup:
             data[_metadata_variable_name] = {  # rebind-ok: sanitize the legacy request metadata before trusted stamping
                 key: value for key, value in incoming_metadata.items() if key not in protected_keys
             }
-        data[_metadata_variable_name].update(user_api_key_logged_metadata)
-        data[_metadata_variable_name]["user_api_key"] = LiteLLMProxyRequestSetup.get_logged_api_key(user_api_key_dict)
+        data[_metadata_variable_name].update(
+            {**user_api_key_logged_metadata, **LiteLLMProxyRequestSetup.get_logged_caller(user_api_key_dict)}
+        )
 
         # Key-owned agent_id for spend attribution; keep existing (e.g. from header) if key has none
         _key_agent_id: Final = getattr(user_api_key_dict, "agent_id", None)

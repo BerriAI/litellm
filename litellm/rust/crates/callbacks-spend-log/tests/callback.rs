@@ -417,6 +417,40 @@ async fn a_priced_success_queues_one_ledger_row_under_the_typed_request_id(golde
 }
 
 #[rstest]
+#[case::signed_in_without_a_key(true, 1)]
+#[case::not_signed_in(false, 0)]
+#[tokio::test]
+async fn a_success_with_no_key_user_or_team_queues_a_row_only_for_a_signed_in_caller(
+    golden: (Json, Json),
+    #[case] signed_in_without_key: bool,
+    #[case] rows: usize,
+) {
+    let (config, row) = golden;
+    let harness = harness(Store::default());
+    let mut request = success(&config, row);
+    request["identity"] = json!({
+        "token": null,
+        "user_id": null,
+        "team_id": null,
+        "end_user_id": null,
+        "signed_in_without_key": signed_in_without_key,
+    });
+
+    run(
+        &harness,
+        input(Hook::AttemptEnded, request, priced(0.25), None),
+        false,
+    )
+    .await;
+
+    let queued = queued(&harness);
+    assert_eq!(queued.len(), rows);
+    if let Some(entry) = queued.first() {
+        assert_eq!(row_json(entry)["spend"], json!(0.25));
+    }
+}
+
+#[rstest]
 #[tokio::test]
 async fn a_tag_created_after_the_request_finished_is_not_charged(golden: (Json, Json)) {
     let (config, mut row) = golden;

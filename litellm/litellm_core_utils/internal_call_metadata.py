@@ -30,6 +30,7 @@ from litellm.constants import (
     NON_INFERENCE_CALL_TYPES,
     SESSION_ID_GENERATED_METADATA_KEY,
     SESSION_ID_INHERITED_METADATA_KEY,
+    SIGNED_IN_WITHOUT_KEY_METADATA_KEY,
 )
 from litellm.litellm_core_utils.core_helpers import as_str_mapping
 from litellm.litellm_core_utils.initialize_dynamic_callback_params import initialize_standard_callback_dynamic_params
@@ -87,6 +88,7 @@ FORWARDABLE_IDENTITY_METADATA_KEYS: Final = frozenset(
     {
         "user_api_key",
         "user_api_key_hash",
+        SIGNED_IN_WITHOUT_KEY_METADATA_KEY,
         "user_api_key_alias",
         "user_api_key_team_id",
         "user_api_key_org_id",

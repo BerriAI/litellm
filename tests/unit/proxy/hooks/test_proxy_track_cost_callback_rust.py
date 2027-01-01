@@ -22,6 +22,7 @@ from litellm.proxy._types import UserAPIKeyAuth
 from litellm.proxy.auth import auth_checks
 from litellm.proxy.db.native_database import ServiceLoggingEvents
 from litellm.proxy.db.rust_spend_log_writer import install_rust_spend_log_writer, uninstall_rust_spend_log_writer
+from litellm.proxy.litellm_pre_call_utils import LiteLLMProxyRequestSetup
 from litellm.proxy.hooks.rust_spend_logger import (
     _SPEND_LOG_CALL,  # pyright: ignore[reportPrivateUsage]  # the host reads the call it serves from here
     SpendLogHost,
@@ -153,6 +154,27 @@ async def test_a_priced_completion_queues_one_ledger_row_and_runs_the_post_write
     assert call["payload"]["request_id"] == rows[0]["request_id"]  # pyright: ignore[reportIndexIssue]  # the recorded payload dict
     assert call["payload"]["startTime"] == rows[0]["startTime"]  # pyright: ignore[reportIndexIssue]  # the recorded payload dict
     assert "T" in call["payload"]["startTime"]  # pyright: ignore[reportIndexIssue, reportOperatorIssue]  # the tool usage date takes the text before T
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "caller, rows",
+    [
+        (UserAPIKeyAuth(api_key=None, jwt_claims={"sub": "svc-unmapped", "client_id": "svc-unmapped"}), 1),
+        (UserAPIKeyAuth(api_key=None), 0),
+    ],
+    ids=["jwt_that_maps_to_nobody", "never_signed_in"],
+)
+async def test_a_completion_with_no_key_user_or_team_queues_a_ledger_row_only_for_a_signed_in_caller(
+    proxy: Proxy, caller: UserAPIKeyAuth, rows: int
+) -> None:
+    stamped: Final = LiteLLMProxyRequestSetup.add_user_api_key_auth_to_request_metadata(
+        data={"metadata": {}}, user_api_key_dict=caller, _metadata_variable_name="metadata"
+    )
+
+    await _complete(stamped["metadata"])
+
+    assert len(await proxy.rows()) == rows
 
 
 @pytest.mark.asyncio

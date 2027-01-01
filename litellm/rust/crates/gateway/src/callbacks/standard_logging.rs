@@ -90,6 +90,7 @@ fn caller(charged: &Charged, request_route: Option<&str>) -> Caller {
         max_budget,
         budget_reset_at,
         metadata,
+        signed_in_without_key: _,
     } = charged;
     Caller {
         key: Key {
