@@ -7,9 +7,11 @@ from dataclasses import dataclass
 from types import MappingProxyType, TracebackType
 from typing import Final
 
+from typing_extensions import ReadOnly, TypedDict
+
 from litellm._logging import verbose_proxy_logger
 from litellm.caching.redis_batch import Batch, RequestRedisBatches, active_request_redis_batches
-from litellm.proxy._types import UserAPIKeyAuth
+from litellm.proxy._types import UI_TEAM_ID, UserAPIKeyAuth
 from litellm.redis.stores.spend_counters import (
     SpendCounterStore,
     end_user_counter,
@@ -181,6 +183,36 @@ def release_spend_counter_batch() -> None:
     batch: Final = _active_batch.get()
     if batch is not None:
         batch.close()
+
+
+def team_spend_excluded_from_user_spend() -> bool:
+    from litellm.proxy.proxy_server import general_settings_view
+
+    return general_settings_view().get("exclude_team_spend_from_user_spend") is True
+
+
+def excludes_team_spend_from_user(team_id: object) -> bool:
+    return isinstance(team_id, str) and team_id not in ("", UI_TEAM_ID) and team_spend_excluded_from_user_spend()
+
+
+def excludes_logged_team_spend_from_user(team_id: object, team_from_mcp_header: object) -> bool:
+    return team_from_mcp_header is not True and excludes_team_spend_from_user(team_id)
+
+
+class McpHeaderTeamMarker(TypedDict, total=False):
+    user_api_key_team_from_mcp_header: ReadOnly[bool]
+
+
+def mcp_header_team_marker(auth: UserAPIKeyAuth) -> McpHeaderTeamMarker:
+    if auth.team_id or not auth.mcp_passthrough_team_id or not team_spend_excluded_from_user_spend():
+        return McpHeaderTeamMarker()
+    return McpHeaderTeamMarker(user_api_key_team_from_mcp_header=True)
+
+
+PERSONAL_SPEND_LOG_FILTER: Final = (
+    " AND (team_id IS NULL OR team_id IN ('', 'litellm-dashboard')"
+    " OR (metadata -> 'user_api_key_team_from_mcp_header') = 'true')"
+)
 
 
 def _iter_entity_counter_keys(

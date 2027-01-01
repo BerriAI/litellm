@@ -383,3 +383,61 @@ async def test_a_budgeted_team_whose_id_names_a_window_keeps_its_charge_and_gets
     )
 
     assert store.snapshot() == {team_counter_key: 1.5}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("exclude_user_spend", "expect_user_spend"), [(True, False), (False, True)])
+async def test_increment_spend_counters_leaves_the_user_counters_out_only_for_excluded_team_spend(
+    monkeypatch: pytest.MonkeyPatch,
+    native_budgets_on: None,
+    exclude_user_spend: bool,
+    expect_user_spend: bool,
+) -> None:
+    from datetime import datetime, timezone
+
+    _ = native_budgets_on
+    window_reset: Final = datetime(2026, 12, 15, 0, 0, tzinfo=timezone.utc)
+    user_win_key: Final = user_window_counter("user-1", "7d")
+    store: Final = rust_memory_store(
+        monkeypatch,
+        {
+            "spend:key:hashed": 0.0,
+            "spend:team:team-1": 0.0,
+            "spend:team_member:user-1:team-1": 0.0,
+            "spend:user:user-1": 0.0,
+            user_win_key: 0.0,
+        },
+    )
+    monkeypatch.setattr(ps, "spend_counter_store", store)
+    user_cache: Final = UserApiKeyCache()
+    user_cache.set_cache(
+        key=AuthObject.user("user-1"),
+        value=LiteLLM_UserTable(
+            user_id="user-1",
+            spend=0.0,
+            budget_limits=[
+                {
+                    "budget_duration": "7d",
+                    "max_budget": 10.0,
+                    "spend": 0.0,
+                    "reset_at": window_reset.isoformat(),
+                }
+            ],
+        ),
+    )
+    monkeypatch.setattr(ps, "user_api_key_cache", user_cache)
+    monkeypatch.setattr(ps, "prisma_client", None)
+
+    await ps.increment_spend_counters(
+        token="hashed",
+        team_id="team-1",
+        user_id="user-1",
+        response_cost=2.5,
+        exclude_user_spend=exclude_user_spend,
+    )
+
+    assert store.get_local("spend:key:hashed") == pytest.approx(2.5)
+    assert store.get_local("spend:user:user-1") == pytest.approx(2.5 if expect_user_spend else 0.0)
+    assert store.get_local(user_win_key) == pytest.approx(2.5 if expect_user_spend else 0.0)
+    assert store.get_local("spend:team:team-1") == pytest.approx(2.5)
+    assert store.get_local("spend:team_member:user-1:team-1") == pytest.approx(2.5)

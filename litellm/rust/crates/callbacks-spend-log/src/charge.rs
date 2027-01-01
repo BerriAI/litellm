@@ -281,6 +281,9 @@ impl<S: LedgerStore + 'static> SpendLogCallback<S> {
         {
             enrich_row(&mut success.row, &enriched);
             let identity = &mut success.identity;
+            if identity.team_id.is_none() {
+                identity.exclude_user_spend = enriched.exclude_user_spend;
+            }
             fill(&mut identity.key_alias, &enriched.key_alias);
             fill(&mut identity.user_id, &enriched.user_id);
             fill(&mut identity.team_id, &enriched.team_id);
@@ -597,6 +600,7 @@ impl<S: LedgerStore + 'static> SpendLogCallback<S> {
                 user_id: identity.user_id.clone(),
                 org_id: identity.org_id.clone(),
                 end_user_id: identity.end_user_id.clone(),
+                exclude_user_spend: identity.exclude_user_spend,
                 charges: billable.is_some_and(|cost| cost != 0.0),
                 warm_committed: write.request.committed_tracked.is_none()
                     && billable.is_some_and(|cost| cost > 0.0),
@@ -720,6 +724,9 @@ impl<S: LedgerStore + 'static> SpendLogCallback<S> {
             "proxy_budget_name".to_owned(),
             settings.proxy_budget_name.clone(),
         ));
+        if identity.exclude_user_spend {
+            entities.push(("user_spend_excluded".to_owned(), Some("true".to_owned())));
+        }
         let charges = billable.is_some_and(|cost| cost != 0.0);
         let columns = row.ledger_columns(&LedgerInput {
             billable_cost: billable,
@@ -983,6 +990,7 @@ fn counter_step(
                 .collect(),
         ),
         response_cost: Some(charge.cost),
+        exclude_user_spend: identity.exclude_user_spend,
         committed_tracked: written.committed_tracked,
         customer_windows: written.customer_windows,
         customer_scopes: if charge.customer_hierarchy {
@@ -1078,6 +1086,7 @@ async fn after_charge(success: &Success, charged: f64, host: &Host) {
             user_id: identity.user_id.clone(),
             end_user_id: identity.end_user_id.clone(),
             team_id: identity.team_id.clone(),
+            exclude_user_spend: identity.exclude_user_spend,
             tags: policy::tags(&success.row.row),
             response_cost: charged,
             end_user_max_budget: success.end_user_max_budget,

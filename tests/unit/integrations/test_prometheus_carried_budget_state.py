@@ -7,6 +7,7 @@ auth, SDK callers, failure paths)
 import asyncio
 from collections.abc import Sequence
 from datetime import datetime, timezone
+from functools import partial
 from typing import Final
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -21,6 +22,7 @@ from litellm.caching.redis_batch import (
 from litellm.integrations.prometheus import PrometheusLogger
 from litellm.proxy import proxy_server
 from litellm.proxy._types import (
+    UI_TEAM_ID,
     LiteLLM_BudgetTable,
     LiteLLM_OrganizationTable,
     LiteLLM_TeamTable,
@@ -30,10 +32,12 @@ from litellm.proxy._types import (
 from litellm.proxy.litellm_pre_call_utils import LiteLLMProxyRequestSetup
 from litellm.proxy.spend_tracking.carried_budget_state import (
     carried_budget_metadata,
+    carry_committed_budget_spend,
     carry_organization_budget_state,
     carry_team_and_user_budget_state,
 )
-from litellm.proxy.spend_tracking.spend_counter_batch import PendingSpendIncrement
+from litellm.proxy.spend_tracking.committed_spend import read_admission_committed_spend
+from litellm.proxy.spend_tracking.spend_counter_batch import PendingSpendIncrement, mcp_header_team_marker
 from litellm.types.proxy.carried_budget_state import (
     CommittedBudgetSpend,
     EntitySpendCounterKeys,
@@ -159,6 +163,7 @@ def _request_metadata(token: UserAPIKeyAuth) -> dict:
     """What add_user_api_key_auth_to_request_metadata leaves in litellm_params["metadata"]."""
     return {
         **LiteLLMProxyRequestSetup.get_sanitized_user_information_from_key(token),
+        **mcp_header_team_marker(token),
         **carried_budget_metadata(token),
         "user_api_key_auth": token,
     }
@@ -182,9 +187,9 @@ def _stub_gauges(prometheus_logger: PrometheusLogger) -> None:
         setattr(prometheus_logger, name, MagicMock())
 
 
-async def _emit(prometheus_logger: PrometheusLogger, metadata: dict) -> None:
+async def _emit(prometheus_logger: PrometheusLogger, metadata: dict, team: str | None = "t1") -> None:
     await prometheus_logger._increment_remaining_budget_metrics(
-        user_api_team="t1",
+        user_api_team=team,
         user_api_team_alias="team-alias",
         user_api_key="hashed",
         user_api_key_alias="key-alias",
@@ -603,6 +608,46 @@ async def test_a_budget_hold_on_the_enforcement_counters_never_shows_in_the_gaug
         "user": pytest.approx(40.0),
         "org": pytest.approx(438.0),
     }
+
+
+async def _authed_with_committed_spend(team_id: str | None, header_team: str | None) -> UserAPIKeyAuth:
+    token: Final = _authed_token().model_copy(update={"team_id": team_id, "mcp_passthrough_team_id": header_team})
+    await carry_committed_budget_spend(
+        valid_token=token,
+        team_object=None if team_id is None else LiteLLM_TeamTable(team_id=team_id, max_budget=300.0),
+        user_object=LiteLLM_UserTable(user_id="u1", max_budget=50.0),
+        end_user_object=None,
+        read_committed=partial(read_admission_committed_spend, proxy_server.spend_counter_store),
+    )
+    return token
+
+
+@pytest.mark.parametrize(
+    ("excluded", "team_id", "header_team", "user_remaining"),
+    [
+        pytest.param(True, "t1", None, 42.0, id="excluded_team_request"),
+        pytest.param(False, "t1", None, 39.0, id="team_request_without_exclusion"),
+        pytest.param(True, UI_TEAM_ID, None, 39.0, id="admin_ui_session"),
+        pytest.param(True, None, None, 39.0, id="personal_request"),
+        pytest.param(True, None, "mcp-team", 39.0, id="trusted_mcp_team_header"),
+    ],
+)
+@pytest.mark.asyncio
+async def test_user_gauge_moves_only_for_requests_charged_to_the_user(
+    prometheus_logger, getters, spend_counters, monkeypatch, excluded, team_id, header_team, user_remaining
+):
+    monkeypatch.setitem(proxy_server.general_settings, "exclude_team_spend_from_user_spend", excluded)
+    _store_committed(spend_counters, key=3.0, team=30.0, user=8.0, org=60.0)
+    token: Final = await _authed_with_committed_spend(team_id, header_team)
+    metadata: Final = _request_metadata(token)
+    prometheus_logger.litellm_remaining_user_budget_metric.labels(user="u1").set(42.0)
+    _store_committed(spend_counters, key=5.0, team=32.0, user=11.0, org=62.0)
+
+    await _emit(prometheus_logger, metadata, team=metadata["user_api_key_team_id"])
+
+    assert REGISTRY.get_sample_value("litellm_remaining_user_budget_metric", {"user": "u1"}) == pytest.approx(
+        user_remaining
+    ), "the gauge read 42.0 of 50.0 before this 2.0 request and the user's committed spend went from 8.0 to 11.0"
 
 
 def _failed_request(metadata: dict, response_cost: float = 0.0) -> dict:

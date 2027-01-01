@@ -870,3 +870,67 @@ def test_receipts_without_customer_identity_do_not_create_customer_daily_rows() 
         "metadata": {"accounting_entities": {"api_key": "key"}},
     }
     assert not tuple(item for item in project(row) if item.table == "LiteLLM_DailyCustomerMemberSpend")
+
+
+@pytest.mark.parametrize(
+    ("recorded", "live_setting", "user_charged"),
+    [
+        (None, None, True),
+        (None, True, True),
+        ("false", True, True),
+        ("true", None, False),
+        ("true", False, False),
+    ],
+)
+def test_projection_leaves_the_user_out_only_when_the_delivery_recorded_it(
+    monkeypatch: pytest.MonkeyPatch, recorded: str | None, live_setting: bool | None, user_charged: bool
+) -> None:
+    from litellm.proxy import proxy_server
+
+    if live_setting is None:
+        monkeypatch.delitem(proxy_server.general_settings, "exclude_team_spend_from_user_spend", raising=False)
+    else:
+        monkeypatch.setitem(proxy_server.general_settings, "exclude_team_spend_from_user_spend", live_setting)
+    windows: Final = [
+        {
+            "entity_type": entity_type,
+            "entity_id": entity_id,
+            "window_duration": "7d",
+            "window_start": _NOW.isoformat(),
+            "reset_at": None,
+        }
+        for entity_type, entity_id in (("user", "user-1"), ("team", "team-1"))
+    ]
+    row: Final[Mapping[str, object]] = {
+        "request_id": "team-spend",
+        "startTime": _NOW,
+        "api_key": "key-1",
+        "user": "user-1",
+        "team_id": "team-1",
+        "end_user": "end-user-1",
+        "model": "gpt-4o",
+        "model_group": "gpt-4o",
+        "custom_llm_provider": "openai",
+        "spend": 0.5,
+        "metadata": {
+            "accounting_entities": {
+                "api_key": "key-1",
+                "user": "user-1",
+                "proxy_budget_name": "litellm-proxy-budget",
+                "team_id": "team-1",
+                "end_user": "end-user-1",
+                **({"user_spend_excluded": recorded} if recorded is not None else {}),
+            },
+            "accounting_windows": windows,
+        },
+    }
+    contributions: Final = project(row)
+    users: Final = {dict(item.key)["user_id"] for item in contributions if item.table == "LiteLLM_UserTable"}
+    window_owners: Final = {
+        dict(item.key)["entity_type"] for item in contributions if item.table == "LiteLLM_BudgetWindowSpend"
+    }
+    tables: Final = {item.table for item in contributions}
+
+    assert users == ({"user-1", "litellm-proxy-budget"} if user_charged else {"litellm-proxy-budget"})
+    assert window_owners == ({"user", "team"} if user_charged else {"team"})
+    assert {"LiteLLM_DailyUserSpend", "LiteLLM_TeamTable", "LiteLLM_TeamMembership", "LiteLLM_EndUserTable"} <= tables

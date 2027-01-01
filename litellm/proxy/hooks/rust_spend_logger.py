@@ -122,6 +122,7 @@ async def _add_spend_to_cached_objects(request: Mapping[str, object], kwargs: Ma
         team_id=_text(request.get("team_id")),
         parent_otel_span=get_parent_otel_span_from_kwargs(dict(kwargs)),
         tags=await _counted_tags(request.get("tags"), kwargs),
+        exclude_user_spend=request.get("exclude_user_spend") is True,
     )
 
 
@@ -168,7 +169,7 @@ async def _committed_tracked(request: Mapping[str, object]) -> Sequence[str]:
         EntitySpendCounterKeys.of(
             token=_text(request.get("token")),
             team_id=_text(request.get("team_id")),
-            user_id=_text(request.get("user_id")),
+            user_id=None if request.get("exclude_user_spend") is True else _text(request.get("user_id")),
             org_id=_text(request.get("org_id")),
             end_user_id=_text(request.get("end_user_id")),
         ),
@@ -214,6 +215,8 @@ class SpendLogHost:
             )
 
     async def enrich_key_identity(self, request: Mapping[str, object]) -> Mapping[str, object]:
+        from litellm.proxy.spend_tracking.spend_counter_batch import excludes_team_spend_from_user
+
         metadata: Final[dict[str, object]] = {  # mutable-ok: the enrichment fills it in place
             "user_api_key": request.get("api_key"),
             **{logged: request.get(member) for member, logged in _KEY_IDENTITY},
@@ -221,7 +224,10 @@ class SpendLogHost:
         _ = await ProxyDBLogger._enrich_failure_metadata_with_key_info(  # pyright: ignore[reportPrivateUsage, reportUnknownMemberType, reportUnknownVariableType]  # the cost callback's own enrichment fills the dict in place
             metadata=metadata, resolve_missing_key_identity=request.get("resolve_missing_key_identity") is True
         )
-        return {member: _text(metadata.get(logged)) for member, logged in _KEY_IDENTITY}
+        return {
+            **{member: _text(metadata.get(logged)) for member, logged in _KEY_IDENTITY},
+            "exclude_user_spend": excludes_team_spend_from_user(metadata.get("user_api_key_team_id")),
+        }
 
     async def accounting_context(self, request: Mapping[str, object]) -> Mapping[str, object]:
         from litellm.proxy.proxy_server import accounting_window_keys, customer_accounting_counters

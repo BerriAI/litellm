@@ -6,7 +6,7 @@
 //! a pattern added to `SensitiveDataMasker`, a header added to the client IP list.
 
 /// `SpendLogsMetadata.__annotations__`, in order: the keys of the stored metadata JSON.
-pub(crate) const SPEND_LOGS_METADATA_FIELDS: [&str; 68] = [
+pub(crate) const SPEND_LOGS_METADATA_FIELDS: [&str; 69] = [
     "user_api_key_customer_org_id",
     "user_api_key_app_id",
     "user_api_key_app_group_id",
@@ -28,6 +28,7 @@ pub(crate) const SPEND_LOGS_METADATA_FIELDS: [&str; 68] = [
     "user_api_key",
     "user_api_key_alias",
     "user_api_key_team_id",
+    "user_api_key_team_from_mcp_header",
     "user_api_key_project_id",
     "user_api_key_project_alias",
     "user_api_key_org_id",
@@ -78,7 +79,7 @@ pub(crate) const SPEND_LOGS_METADATA_FIELDS: [&str; 68] = [
 ];
 
 /// `_STAMPED_METADATA_KEYS`: metadata keys the row stamps itself instead of copying.
-pub(crate) const STAMPED_METADATA_KEYS: [&str; 24] = [
+pub(crate) const STAMPED_METADATA_KEYS: [&str; 25] = [
     "router_metadata",
     "azure_spillover",
     "autorouter_savings",
@@ -103,6 +104,7 @@ pub(crate) const STAMPED_METADATA_KEYS: [&str; 24] = [
     "user_api_key_customer_member_id",
     "user_api_key_customer_member_alias",
     "agent_actor_chain",
+    "user_api_key_team_from_mcp_header",
 ];
 
 /// `_CustomerIdentityMetadata.__annotations__`.

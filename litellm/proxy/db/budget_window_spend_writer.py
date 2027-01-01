@@ -34,6 +34,10 @@ from litellm.proxy.db.db_transaction_queue.window_spend_update_queue import (
     to_naive_utc,
     window_spend_group_key,
 )
+from litellm.proxy.spend_tracking.spend_counter_batch import (
+    PERSONAL_SPEND_LOG_FILTER,
+    team_spend_excluded_from_user_spend,
+)
 
 if TYPE_CHECKING:
     from litellm.proxy.utils import PrismaClient
@@ -132,6 +136,10 @@ _SEED_FROM_SPEND_LOGS_TEAM_UNBOUNDED_SQL: Final = (
 _SEED_FROM_SPEND_LOGS_USER_SQL: Final = _SEED_FROM_SPEND_LOGS_TEAM_SQL.replace("team_id =", '"user" =')
 _SEED_FROM_SPEND_LOGS_USER_UNBOUNDED_SQL: Final = _SEED_FROM_SPEND_LOGS_TEAM_UNBOUNDED_SQL.replace(
     "team_id =", '"user" ='
+)
+_SEED_FROM_SPEND_LOGS_USER_PERSONAL_SQL: Final = _SEED_FROM_SPEND_LOGS_USER_SQL + PERSONAL_SPEND_LOG_FILTER
+_SEED_FROM_SPEND_LOGS_USER_PERSONAL_UNBOUNDED_SQL: Final = (
+    _SEED_FROM_SPEND_LOGS_USER_UNBOUNDED_SQL + PERSONAL_SPEND_LOG_FILTER
 )
 
 _UPSERT_TRANSACTION_TIMEOUT: Final = timedelta(seconds=60)
@@ -303,12 +311,17 @@ async def spend_logs_seed_totals(
     counts everything: that can only over-count once, which enforcement
     tolerates, whereas under-counting is a budget bypass.
     """
+    user_queries: Final = (
+        (_SEED_FROM_SPEND_LOGS_USER_PERSONAL_SQL, _SEED_FROM_SPEND_LOGS_USER_PERSONAL_UNBOUNDED_SQL)
+        if team_spend_excluded_from_user_spend()
+        else (_SEED_FROM_SPEND_LOGS_USER_SQL, _SEED_FROM_SPEND_LOGS_USER_UNBOUNDED_SQL)
+    )
     queries: Final = (
         (_SEED_FROM_SPEND_LOGS_KEY_SQL, _SEED_FROM_SPEND_LOGS_KEY_UNBOUNDED_SQL)
         if entity_type == Litellm_EntityType.KEY.value
         else (_SEED_FROM_SPEND_LOGS_TEAM_SQL, _SEED_FROM_SPEND_LOGS_TEAM_UNBOUNDED_SQL)
         if entity_type == Litellm_EntityType.TEAM.value
-        else (_SEED_FROM_SPEND_LOGS_USER_SQL, _SEED_FROM_SPEND_LOGS_USER_UNBOUNDED_SQL)
+        else user_queries
         if entity_type == Litellm_EntityType.USER.value
         else None
     )

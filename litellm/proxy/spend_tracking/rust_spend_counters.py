@@ -252,6 +252,7 @@ async def charge_spend_counters(
     committed_spend_scope: EntitySpendCounterKeys | None,
     customer_counters: Sequence[BudgetCounter],
     customer_hierarchy: object,
+    exclude_user_spend: bool = False,
 ) -> None:
     """The ledger's whole post-call counter step for one charge, run by the Rust engine on the proxy's store."""
     from litellm.proxy.proxy_server import spend_counter_store
@@ -271,6 +272,7 @@ async def charge_spend_counters(
         "tags": _names(tags),
         "model_access_groups": _names(model_access_groups),
         "response_cost": response_cost,
+        "exclude_user_spend": exclude_user_spend,
         "committed_tracked": () if committed_spend_scope is None else tuple(committed_spend_scope.tracked()),
         "customer_windows": tuple(
             {

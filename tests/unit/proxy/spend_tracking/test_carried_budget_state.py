@@ -1,6 +1,7 @@
 """Auth-resolved budget state rides on ``UserAPIKeyAuth`` and round-trips through request metadata."""
 
 from datetime import datetime, timezone
+from typing import Final
 
 import pytest
 
@@ -231,3 +232,42 @@ async def test_committed_spend_reads_the_team_org_when_the_key_has_none():
 
     assert reads == [EntitySpendCounterKeys(org="spend:org:team-org")]
     assert token.committed_budget_spend == CommittedBudgetSpend(org=41.0)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("team_id", "toggle", "expect_user_committed_key"),
+    [
+        ("team-1", True, False),
+        ("team-1", None, True),
+        ("litellm-dashboard", True, True),
+        (None, True, True),
+    ],
+)
+async def test_carry_committed_budget_spend_leaves_the_user_counter_out_only_for_excluded_team_spend(
+    monkeypatch: pytest.MonkeyPatch,
+    team_id: str | None,
+    toggle: bool | None,
+    expect_user_committed_key: bool,
+) -> None:
+    import litellm.proxy.proxy_server as ps
+
+    if toggle is None:
+        monkeypatch.delitem(ps.general_settings, "exclude_team_spend_from_user_spend", raising=False)
+    else:
+        monkeypatch.setitem(ps.general_settings, "exclude_team_spend_from_user_spend", toggle)
+    token: Final = UserAPIKeyAuth(token="hashed-key", team_id=team_id, user_id="user-1", max_budget=50.0)
+
+    await carry_committed_budget_spend(
+        valid_token=token,
+        team_object=LiteLLM_TeamTable(team_id=team_id, max_budget=100.0) if team_id is not None else None,
+        user_object=LiteLLM_UserTable(user_id="user-1", max_budget=25.0),
+        end_user_object=None,
+        read_committed=None,
+    )
+
+    assert token.committed_budget_spend is not None
+    tracked: Final = set(token.committed_budget_spend.counter_keys.tracked())
+    assert ("spend:user:user-1" in tracked) is expect_user_committed_key
+    if team_id is not None:
+        assert f"spend:team:{team_id}" in tracked

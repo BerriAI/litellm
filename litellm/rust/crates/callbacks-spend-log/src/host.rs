@@ -39,6 +39,7 @@ pub struct EnrichedKeyIdentity {
     pub org_id: Option<String>,
     pub project_id: Option<String>,
     pub team_alias: Option<String>,
+    pub exclude_user_spend: bool,
 }
 
 impl HostCall for EnrichKeyIdentity {
@@ -91,6 +92,7 @@ pub struct AccountingContext {
     pub user_id: Option<String>,
     pub org_id: Option<String>,
     pub end_user_id: Option<String>,
+    pub exclude_user_spend: bool,
     /// The row charges a cost, so the customer and budget windows are resolved.
     pub charges: bool,
     /// The request carried no committed twins and charges a positive cost, so the host warms
@@ -162,6 +164,7 @@ pub struct AfterCharge {
     pub user_id: Option<String>,
     pub end_user_id: Option<String>,
     pub team_id: Option<String>,
+    pub exclude_user_spend: bool,
     pub tags: Option<Vec<String>>,
     pub response_cost: f64,
     pub end_user_max_budget: Option<f64>,

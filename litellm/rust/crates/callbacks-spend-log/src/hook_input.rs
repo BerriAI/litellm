@@ -112,6 +112,7 @@ pub struct Identity {
     pub token: Option<String>,
     pub user_id: Option<String>,
     pub team_id: Option<String>,
+    pub exclude_user_spend: bool,
     pub org_id: Option<String>,
     pub project_id: Option<String>,
     pub end_user_id: Option<String>,

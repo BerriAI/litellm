@@ -13,10 +13,11 @@ use litellm_spend_log_row::{SpendLogRow, SpendLogStatus};
 use crate::QueuedSpendLog;
 
 /// `SPEND_LOGS_METADATA_ALWAYS_KEPT_FIELDS`: metadata fields no retention setting drops.
-const ALWAYS_KEPT: [&str; 3] = [
+const ALWAYS_KEPT: [&str; 4] = [
     "cold_storage_object_key",
     "litellm_previous_response_ids",
     "status",
+    "user_api_key_team_from_mcp_header",
 ];
 
 /// Which metadata fields a logged row keeps (`general_settings.spend_logs_metadata_fields`),
@@ -233,11 +234,19 @@ mod tests {
     }
 
     #[rstest]
-    #[case::include(Retention { include: Some(vec!["a".into()]), exclude: None }, json!({"a": 1, "status": "success"}))]
-    #[case::exclude(Retention { include: None, exclude: Some(vec!["a".into()]) }, json!({"b": 2, "status": "success"}))]
+    #[case::include(
+        Retention { include: Some(vec!["a".into()]), exclude: None },
+        json!({"a": 1, "status": "success", "user_api_key_team_from_mcp_header": true})
+    )]
+    #[case::exclude(
+        Retention { include: None, exclude: Some(vec!["a".into()]) },
+        json!({"b": 2, "status": "success", "user_api_key_team_from_mcp_header": true})
+    )]
     fn retains_configured_metadata_fields(#[case] retention: Retention, #[case] expected: Value) {
         let write = spend_log_write(
-            &entry(r#", "metadata": "{\"a\": 1, \"b\": 2, \"status\": \"success\"}""#),
+            &entry(
+                r#", "metadata": "{\"a\": 1, \"b\": 2, \"status\": \"success\", \"user_api_key_team_from_mcp_header\": true}""#,
+            ),
             Some(&retention),
             now(),
         )

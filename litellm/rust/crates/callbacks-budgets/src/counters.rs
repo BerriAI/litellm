@@ -266,7 +266,9 @@ pub(crate) fn plan(step: &CounterStep) -> Vec<Scope> {
             }],
         )]));
     }
-    if let Some(user_id) = &step.user_id {
+    if !step.exclude_user_spend
+        && let Some(user_id) = &step.user_id
+    {
         scopes.push(Scope::sequential([
             counter(
                 SpendCounter::User(user_id.clone()),
@@ -448,6 +450,28 @@ mod tests {
                 vec!["project_id:p1".into()],
             ]
         );
+    }
+
+    #[rstest]
+    #[case::charged(false, true)]
+    #[case::excluded(true, false)]
+    fn the_user_scope_is_left_out_only_when_its_spend_is_excluded(
+        #[case] exclude_user_spend: bool,
+        #[case] user_scope: bool,
+    ) {
+        let planned = keys(&plan(&CounterStep {
+            exclude_user_spend,
+            ..full_step()
+        }));
+        assert_eq!(
+            planned.contains(&vec!["spend:user:u1".to_owned(), "windows:u1".into()]),
+            user_scope
+        );
+        assert!(planned.contains(&vec![
+            "spend:team:t1".to_owned(),
+            "windows:team_id:t1".into()
+        ]));
+        assert!(planned.contains(&vec!["spend:team_member:u1:t1".to_owned()]));
     }
 
     #[rstest]
