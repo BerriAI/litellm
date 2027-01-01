@@ -15,9 +15,13 @@ import respx
 from fastapi import FastAPI, HTTPException, Request, Response
 from fastapi.testclient import TestClient
 
+import litellm
 import litellm.proxy.common_request_processing as common_request_processing_mod
 import litellm.proxy.proxy_server as proxy_server_mod
 from litellm._logging import verbose_proxy_logger
+from litellm.caching.dual_cache import DualCache
+from litellm.exceptions import ServiceUnavailableError
+from litellm.integrations.custom_logger import CustomLogger
 from litellm.proxy._types import ProxyException, UserAPIKeyAuth
 from litellm.proxy.rerank_endpoints.endpoints import rerank
 from litellm.types.utils import RerankResponse
@@ -273,6 +277,41 @@ async def test_a_routing_callbacks_proxy_exception_keeps_its_retry_after(monkeyp
     assert error.headers == {"Retry-After": "17", "X-Test-Reason": "capacity_limit", "x-litellm-call-id": "call-1"}
 
 
+class _RejectsBeforeTheCall(CustomLogger):
+    async def async_pre_call_hook(
+        self, user_api_key_dict: UserAPIKeyAuth, cache: DualCache, data: dict[str, object], call_type: str
+    ) -> None:
+        rejection: Final = ServiceUnavailableError(message="budget reached", llm_provider="", model="")
+        rejection.headers = {"Retry-After": "17", "X-Check": "kept", "Set-Cookie": "session=1", "Content-Length": "1"}
+        raise rejection
+
+
+def test_rerank_keeps_the_safe_headers_of_a_litellm_error_a_callback_raised(monkeypatch: pytest.MonkeyPatch) -> None:
+    from litellm.proxy.auth.user_api_key_auth import user_api_key_auth
+    from litellm.proxy.rerank_endpoints.endpoints import router as rerank_router
+    from litellm.proxy.utils import ProxyLogging
+
+    monkeypatch.setattr(proxy_server_mod, "llm_router", MagicMock())
+    monkeypatch.setattr(proxy_server_mod, "proxy_logging_obj", ProxyLogging(user_api_key_cache=MagicMock()))
+    monkeypatch.setattr(litellm, "callbacks", [_RejectsBeforeTheCall()])
+    app: Final = FastAPI()
+    app.include_router(rerank_router)
+    app.add_exception_handler(ProxyException, proxy_server_mod.openai_exception_handler)
+    app.dependency_overrides[user_api_key_auth] = lambda: UserAPIKeyAuth()
+
+    with TestClient(app, raise_server_exceptions=False) as client:
+        response: Final = client.post(
+            "/v1/rerank",
+            json={"model": "rerank-model", "query": "q", "documents": ["a", "b"]},
+            headers={"x-litellm-call-id": "call-1"},
+        )
+
+    assert response.status_code == 503, response.text
+    relayed: Final = {name: response.headers.get(name) for name in ("retry-after", "x-check", "set-cookie")}
+    assert relayed == {"retry-after": "17", "x-check": "kept", "set-cookie": None}, response.headers
+    assert response.headers.get_list("x-litellm-call-id") == ["call-1"]
+
+
 @pytest.mark.asyncio
 async def test_a_rejection_raised_before_routing_keeps_its_own_status(monkeypatch: pytest.MonkeyPatch):
     """A ProxyException stores its status as the string ``code``, which the tail used to
@@ -285,7 +324,7 @@ async def test_a_rejection_raised_before_routing_keeps_its_own_status(monkeypatc
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("cancel_on_disconnect", [True, "true"])
+@pytest.mark.parametrize("cancel_on_disconnect", [True, "true", "1"])
 async def test_hang_up_with_cancel_on_disconnect_cancels_the_rerank_call_and_answers_499(
     monkeypatch: pytest.MonkeyPatch, cancel_on_disconnect: object
 ) -> None:
@@ -336,6 +375,58 @@ async def test_hang_up_with_cancel_on_disconnect_cancels_the_rerank_call_and_ans
 
     assert raised.value.code == "499"
     assert upstream_cancelled.is_set()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("cancel_on_disconnect", ["false", "0", "no", "off"])
+async def test_hang_up_with_cancel_on_disconnect_written_as_off_lets_the_rerank_call_finish(
+    monkeypatch: pytest.MonkeyPatch, cancel_on_disconnect: str
+) -> None:
+    body: Final = json.dumps({"model": "rerank-model", "query": "q", "documents": ["a", "b"]}).encode()
+    messages: Final = iter(({"type": "http.request", "body": body, "more_body": False}, {"type": "http.disconnect"}))
+    upstream_cancelled: Final = asyncio.Event()
+    reranked: Final = RerankResponse(id="rerank-1", results=[{"index": 0, "relevance_score": 0.9}])
+    reranked._hidden_params = dict(HIDDEN_PARAMS)
+
+    async def receive() -> dict[str, object]:
+        return next(messages)
+
+    async def finishing_upstream() -> RerankResponse:
+        try:
+            await asyncio.sleep(0.05)
+        except asyncio.CancelledError:
+            upstream_cancelled.set()
+            raise
+        return reranked
+
+    async def finishing_route_request(**kwargs: object) -> object:
+        return finishing_upstream()
+
+    async def fake_add_litellm_data_to_request(**kwargs: object) -> object:
+        return kwargs["data"]
+
+    proxy_logging_obj: Final = MagicMock()
+    proxy_logging_obj.pre_call_hook = AsyncMock(side_effect=lambda **kwargs: kwargs["data"])
+    proxy_logging_obj.update_request_status = AsyncMock()
+    monkeypatch.setattr(proxy_server_mod, "general_settings", {"cancel_on_disconnect": cancel_on_disconnect})
+    monkeypatch.setattr(proxy_server_mod, "add_litellm_data_to_request", fake_add_litellm_data_to_request)
+    monkeypatch.setattr(proxy_server_mod, "route_request", finishing_route_request)
+    monkeypatch.setattr(proxy_server_mod, "proxy_logging_obj", proxy_logging_obj)
+    monkeypatch.setattr(proxy_server_mod, "llm_router", MagicMock())
+    monkeypatch.setattr(proxy_server_mod, "version", "1.2.3")
+    fastapi_response: Final = Response()
+    request: Final = Request(
+        scope={"type": "http", "method": "POST", "path": "/rerank", "headers": [], "query_string": b""},
+        receive=receive,
+    )
+
+    await asyncio.wait_for(
+        rerank(request=request, fastapi_response=fastapi_response, user_api_key_dict=UserAPIKeyAuth(api_key="sk-test")),
+        timeout=5,
+    )
+
+    assert not upstream_cancelled.is_set()
+    assert fastapi_response.headers["x-litellm-response-cost"] == "0.002"
 
 
 def test_failed_rerank_spend_row_records_arerank(

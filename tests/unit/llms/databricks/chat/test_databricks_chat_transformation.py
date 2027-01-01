@@ -737,6 +737,37 @@ def test_transform_request_accepts_an_openai_message_object_in_history() -> None
     assert [message.get("content") for message in outgoing] == ["Earlier question", "Earlier answer", "Next question"]
 
 
+@pytest.mark.parametrize(
+    "trailing_turns",
+    [
+        pytest.param([], id="message-object-is-the-last-message"),
+        pytest.param(
+            [{"role": "assistant", "content": "", "reasoning_content": "Plan."}],
+            id="message-object-is-exposed-by-a-dropped-reasoning-turn",
+        ),
+    ],
+)
+def test_transform_request_json_object_accepts_an_openai_message_object_in_history(
+    trailing_turns: list[AllMessageValues],
+) -> None:
+    earlier_answer: Final = ChatCompletionMessage(role="assistant", content="Earlier answer in JSON")
+
+    outgoing: Final = _outgoing_messages(
+        "databricks-gpt-oss-120b",
+        [
+            {"role": "user", "content": "Earlier question"},
+            cast(AllMessageValues, earlier_answer),  # cast-ok: SDK callers pass response messages back as history
+            *trailing_turns,
+        ],
+        _JSON_OBJECT,
+    )
+
+    assert outgoing == [
+        {"role": "user", "content": "Earlier question"},
+        {"role": "assistant", "content": "Earlier answer in JSON"},
+    ]
+
+
 def test_transform_request_json_object_keeps_earlier_turns_as_sent() -> None:
     earlier_turn: Final[AllMessageValues] = {
         "role": "user",
@@ -826,20 +857,14 @@ def _reasoning_summary_block(text: str) -> dict[str, object]:
         pytest.param(
             "databricks-gpt-oss-120b",
             {"role": "assistant", "content": "", "thinking_blocks": [_THINKING_BLOCK]},
-            [
-                {"role": "user", "content": _TWO_TEXT_BLOCKS},
-                {"role": "assistant", "content": [_reasoning_summary_block("Plan the reply.")]},
-            ],
-            id="hosted-thinking-only-turn-is-replayed-not-dropped",
+            [{"role": "user", "content": "Reply in JSON"}],
+            id="hosted-trailing-thinking-only-turn-is-dropped-not-replayed",
         ),
         pytest.param(
             "databricks-gpt-oss-120b",
             {"role": "assistant", "content": None, "reasoning_content": "Plan."},
-            [
-                {"role": "user", "content": _TWO_TEXT_BLOCKS},
-                {"role": "assistant", "content": [_reasoning_summary_block("Plan.")]},
-            ],
-            id="hosted-reasoning-only-turn-is-replayed-not-dropped",
+            [{"role": "user", "content": "Reply in JSON"}],
+            id="hosted-trailing-reasoning-only-turn-is-dropped-not-replayed",
         ),
     ],
 )
@@ -848,8 +873,8 @@ def test_transform_request_json_object_joins_the_message_before_a_dropped_assist
     dropped_turn: AllMessageValues,
     expected: list[dict[str, object]],
 ) -> None:
-    """json_object mode may only rewrite messages up to the last one that will actually be sent, so its
-    drop prediction must match `_transform_messages`: hosted models replay reasoning instead of dropping."""
+    """Databricks reads the json_object "json" check off the last message sent, so a trailing assistant turn
+    with nothing but reasoning is dropped for every model and the turn before it carries the instruction."""
     assert (
         _outgoing_messages(
             model,
@@ -1826,7 +1851,9 @@ def test_completion_merges_leading_system_and_developer_messages_for_chat_templa
                 "object": "chat.completion",
                 "created": 1677652288,
                 "model": "my-custom-model",
-                "choices": [{"index": 0, "message": {"role": "assistant", "content": "Answer"}, "finish_reason": "stop"}],
+                "choices": [
+                    {"index": 0, "message": {"role": "assistant", "content": "Answer"}, "finish_reason": "stop"}
+                ],
                 "usage": {"prompt_tokens": 9, "completion_tokens": 1, "total_tokens": 10},
             },
         )
@@ -1862,7 +1889,9 @@ def test_completion_merges_system_messages_when_one_has_empty_content(respx_mock
                 "object": "chat.completion",
                 "created": 1677652288,
                 "model": "my-custom-model",
-                "choices": [{"index": 0, "message": {"role": "assistant", "content": "Answer"}, "finish_reason": "stop"}],
+                "choices": [
+                    {"index": 0, "message": {"role": "assistant", "content": "Answer"}, "finish_reason": "stop"}
+                ],
                 "usage": {"prompt_tokens": 9, "completion_tokens": 1, "total_tokens": 10},
             },
         )
@@ -1926,19 +1955,12 @@ def test_completions_with_sync_http_handler(monkeypatch):
             extraparam="testpassingextraparam",
         )
 
-        assert (
-            mock_post.call_args.kwargs["headers"]["Content-Type"] == "application/json"
-        )
-        assert (
-            mock_post.call_args.kwargs["headers"]["Authorization"]
-            == f"Bearer {api_key}"
-        )
+        assert mock_post.call_args.kwargs["headers"]["Content-Type"] == "application/json"
+        assert mock_post.call_args.kwargs["headers"]["Authorization"] == f"Bearer {api_key}"
         assert mock_post.call_args.kwargs["url"] == f"{base_url}/chat/completions"
         assert mock_post.call_args.kwargs["stream"] == False
 
-        actual_data = json.loads(
-            mock_post.call_args.kwargs["data"]
-        )  # Deserialize the actual data
+        actual_data = json.loads(mock_post.call_args.kwargs["data"])  # Deserialize the actual data
         expected_data = {
             "model": "dbrx-instruct-071224",
             "messages": messages,
@@ -1968,9 +1990,7 @@ def test_completions_with_async_http_handler(monkeypatch):
 
     messages = [{"role": "user", "content": "How are you?"}]
 
-    with patch.object(
-        AsyncHTTPHandler, "post", return_value=mock_response
-    ) as mock_post:
+    with patch.object(AsyncHTTPHandler, "post", return_value=mock_response) as mock_post:
         response = asyncio.run(
             litellm.acompletion(
                 model="databricks/dbrx-instruct-071224",
@@ -1981,19 +2001,12 @@ def test_completions_with_async_http_handler(monkeypatch):
             )
         )
 
-        assert (
-            mock_post.call_args.kwargs["headers"]["Content-Type"] == "application/json"
-        )
-        assert (
-            mock_post.call_args.kwargs["headers"]["Authorization"]
-            == f"Bearer {api_key}"
-        )
+        assert mock_post.call_args.kwargs["headers"]["Content-Type"] == "application/json"
+        assert mock_post.call_args.kwargs["headers"]["Authorization"] == f"Bearer {api_key}"
         assert mock_post.call_args.kwargs["url"] == f"{base_url}/chat/completions"
         assert mock_post.call_args.kwargs["stream"] == False
 
-        actual_data = json.loads(
-            mock_post.call_args.kwargs["data"]
-        )  # Deserialize the actual data
+        actual_data = json.loads(mock_post.call_args.kwargs["data"])  # Deserialize the actual data
         expected_data = {
             "model": "dbrx-instruct-071224",
             "messages": messages,
@@ -2028,19 +2041,12 @@ def test_completions_streaming_with_sync_http_handler(monkeypatch):
         assert "chatcmpl" in str(response)
         assert len(response) == 4
 
-        assert (
-            mock_post.call_args.kwargs["headers"]["Content-Type"] == "application/json"
-        )
-        assert (
-            mock_post.call_args.kwargs["headers"]["Authorization"]
-            == f"Bearer {api_key}"
-        )
+        assert mock_post.call_args.kwargs["headers"]["Content-Type"] == "application/json"
+        assert mock_post.call_args.kwargs["headers"]["Authorization"] == f"Bearer {api_key}"
         assert mock_post.call_args.kwargs["url"] == f"{base_url}/chat/completions"
         assert mock_post.call_args.kwargs["stream"] == True
 
-        actual_data = json.loads(
-            mock_post.call_args.kwargs["data"]
-        )  # Deserialize the actual data
+        actual_data = json.loads(mock_post.call_args.kwargs["data"])  # Deserialize the actual data
         expected_data = {
             "model": "dbrx-instruct-071224",
             "messages": messages,
@@ -2062,9 +2068,7 @@ def test_completions_streaming_with_async_http_handler(monkeypatch):
     messages = [{"role": "user", "content": "How are you?"}]
     mock_response = mock_http_handler_chat_async_streaming_response()
 
-    with patch.object(
-        AsyncHTTPHandler, "post", return_value=mock_response
-    ) as mock_post:
+    with patch.object(AsyncHTTPHandler, "post", return_value=mock_response) as mock_post:
         response_stream: CustomStreamWrapper = asyncio.run(
             litellm.acompletion(
                 model="databricks/dbrx-instruct-071224",
@@ -2085,19 +2089,12 @@ def test_completions_streaming_with_async_http_handler(monkeypatch):
         assert "chatcmpl" in str(response)
         assert len(response) == 4
 
-        assert (
-            mock_post.call_args.kwargs["headers"]["Content-Type"] == "application/json"
-        )
-        assert (
-            mock_post.call_args.kwargs["headers"]["Authorization"]
-            == f"Bearer {api_key}"
-        )
+        assert mock_post.call_args.kwargs["headers"]["Content-Type"] == "application/json"
+        assert mock_post.call_args.kwargs["headers"]["Authorization"] == f"Bearer {api_key}"
         assert mock_post.call_args.kwargs["url"] == f"{base_url}/chat/completions"
         assert mock_post.call_args.kwargs["stream"] == True
 
-        actual_data = json.loads(
-            mock_post.call_args.kwargs["data"]
-        )  # Deserialize the actual data
+        actual_data = json.loads(mock_post.call_args.kwargs["data"])  # Deserialize the actual data
         expected_data = {
             "model": "dbrx-instruct-071224",
             "messages": messages,
@@ -2160,9 +2157,7 @@ def test_embeddings_with_async_http_handler(monkeypatch):
 
     inputs = ["Hello", "World"]
 
-    with patch.object(
-        AsyncHTTPHandler, "post", return_value=mock_response
-    ) as mock_post:
+    with patch.object(AsyncHTTPHandler, "post", return_value=mock_response) as mock_post:
         response = asyncio.run(
             litellm.aembedding(
                 model="databricks/bge-large-en-v1.5",
@@ -2223,9 +2218,7 @@ async def test_databricks_embeddings(sync_mode, monkeypatch):
                 client=sync_handler,
             )
 
-            openai.types.CreateEmbeddingResponse.model_validate(
-                response.model_dump(), strict=True
-            )
+            openai.types.CreateEmbeddingResponse.model_validate(response.model_dump(), strict=True)
 
             mock_post.assert_called_once_with(
                 f"{base_url}/embeddings",
@@ -2244,9 +2237,7 @@ async def test_databricks_embeddings(sync_mode, monkeypatch):
             )
     else:
         async_handler = AsyncHTTPHandler()
-        with patch.object(
-            AsyncHTTPHandler, "post", return_value=mock_response
-        ) as mock_post:
+        with patch.object(AsyncHTTPHandler, "post", return_value=mock_response) as mock_post:
             response = await litellm.aembedding(
                 model="databricks/databricks-bge-large-en",
                 input=inputs,
@@ -2254,9 +2245,7 @@ async def test_databricks_embeddings(sync_mode, monkeypatch):
                 client=async_handler,
             )
 
-            openai.types.CreateEmbeddingResponse.model_validate(
-                response.model_dump(), strict=True
-            )
+            openai.types.CreateEmbeddingResponse.model_validate(response.model_dump(), strict=True)
 
             mock_post.assert_called_once_with(
                 f"{base_url}/embeddings",
@@ -2284,9 +2273,7 @@ def test_completion_with_prompt_caching_anthropic_model_repeat(monkeypatch):
     sync_handler = HTTPHandler()
     mock_response = Mock(spec=httpx.Response)
     mock_response.status_code = 200
-    mock_response.json.return_value = (
-        mock_chat_response_anthropic_prompt_caching_repeat()
-    )
+    mock_response.json.return_value = mock_chat_response_anthropic_prompt_caching_repeat()
 
     mock_text = "example text" * 512
     messages = [
@@ -2319,13 +2306,8 @@ def test_completion_with_prompt_caching_anthropic_model_repeat(monkeypatch):
             temperature=0.5,
             extraparam="testpassingextraparam",
         )
-        assert (
-            mock_post.call_args.kwargs["headers"]["Content-Type"] == "application/json"
-        )
-        assert (
-            mock_post.call_args.kwargs["headers"]["Authorization"]
-            == f"Bearer {api_key}"
-        )
+        assert mock_post.call_args.kwargs["headers"]["Content-Type"] == "application/json"
+        assert mock_post.call_args.kwargs["headers"]["Authorization"] == f"Bearer {api_key}"
         assert mock_post.call_args.kwargs["url"] == f"{base_url}/chat/completions"
         assert mock_post.call_args.kwargs["stream"] == False
 
@@ -2381,25 +2363,21 @@ def test_completion_with_prompt_caching_nonanthropic_model(monkeypatch):
             temperature=0.5,
             extraparam="testpassingextraparam",
         )
-        assert (
-            mock_post.call_args.kwargs["headers"]["Content-Type"] == "application/json"
-        )
-        assert (
-            mock_post.call_args.kwargs["headers"]["Authorization"]
-            == f"Bearer {api_key}"
-        )
+        assert mock_post.call_args.kwargs["headers"]["Content-Type"] == "application/json"
+        assert mock_post.call_args.kwargs["headers"]["Authorization"] == f"Bearer {api_key}"
         assert mock_post.call_args.kwargs["url"] == f"{base_url}/chat/completions"
         assert mock_post.call_args.kwargs["stream"] == False
 
         # TODO: add test for entire expected output schema in the future
         # Check the response object returned from litellm.completion()
         assert "gpt-oss-20b" in response["model"]
-        assert ("cache_read_input_tokens" not in response["usage"]) or response[
-            "usage"
-        ]["cache_read_input_tokens"] in [0, None]
-        assert ("cache_creation_input_tokens" not in response["usage"]) or response[
-            "usage"
-        ]["cache_creation_input_tokens"] in [0, None]
+        assert ("cache_read_input_tokens" not in response["usage"]) or response["usage"]["cache_read_input_tokens"] in [
+            0,
+            None,
+        ]
+        assert ("cache_creation_input_tokens" not in response["usage"]) or response["usage"][
+            "cache_creation_input_tokens"
+        ] in [0, None]
         assert response["usage"]["prompt_tokens"] == 1638
         assert response["usage"]["completion_tokens"] == 500
         assert response["usage"]["total_tokens"] == 2138
@@ -2467,9 +2445,7 @@ def test_databricks_anthropic_function_call_with_no_schema(model, monkeypatch):
             },
         }
     ]
-    messages = [
-        {"role": "user", "content": "What is the current temperature in New York?"}
-    ]
+    messages = [{"role": "user", "content": "What is the current temperature in New York?"}]
 
     with patch.object(HTTPHandler, "post", return_value=mock_response):
         response = litellm.completion(
@@ -2482,10 +2458,7 @@ def test_databricks_anthropic_function_call_with_no_schema(model, monkeypatch):
 
         assert response.choices[0].message.tool_calls is not None
         assert len(response.choices[0].message.tool_calls) == 1
-        assert (
-            response.choices[0].message.tool_calls[0].function.name
-            == "get_current_weather"
-        )
+        assert response.choices[0].message.tool_calls[0].function.name == "get_current_weather"
 
 
 def test_databricks_anthropic_user_string_content_cache_injection(monkeypatch):
@@ -2515,13 +2488,8 @@ def test_databricks_anthropic_user_string_content_cache_injection(monkeypatch):
             cache_control_injection_points=cache_control_injection_points,
             extraparam="testpassingextraparam",
         )
-        assert (
-            mock_post.call_args.kwargs["headers"]["Content-Type"] == "application/json"
-        )
-        assert (
-            mock_post.call_args.kwargs["headers"]["Authorization"]
-            == f"Bearer {api_key}"
-        )
+        assert mock_post.call_args.kwargs["headers"]["Content-Type"] == "application/json"
+        assert mock_post.call_args.kwargs["headers"]["Authorization"] == f"Bearer {api_key}"
         assert mock_post.call_args.kwargs["url"] == f"{base_url}/chat/completions"
         assert mock_post.call_args.kwargs["stream"] == False
 
@@ -2562,13 +2530,8 @@ def test_databricks_anthropic_system_string_content_cache_injection(monkeypatch)
             cache_control_injection_points=cache_control_injection_points,
             extraparam="testpassingextraparam",
         )
-        assert (
-            mock_post.call_args.kwargs["headers"]["Content-Type"] == "application/json"
-        )
-        assert (
-            mock_post.call_args.kwargs["headers"]["Authorization"]
-            == f"Bearer {api_key}"
-        )
+        assert mock_post.call_args.kwargs["headers"]["Content-Type"] == "application/json"
+        assert mock_post.call_args.kwargs["headers"]["Authorization"] == f"Bearer {api_key}"
         assert mock_post.call_args.kwargs["url"] == f"{base_url}/chat/completions"
         assert mock_post.call_args.kwargs["stream"] == False
 
@@ -2593,9 +2556,7 @@ def test_databricks_anthropic_system_string_content_cache_injection_not_enough_t
     sync_handler = HTTPHandler()
     mock_response = Mock(spec=httpx.Response)
     mock_response.status_code = 200
-    mock_response.json.return_value = (
-        mock_chat_response_anthropic_prompt_caching_not_enough_tokens()
-    )
+    mock_response.json.return_value = mock_chat_response_anthropic_prompt_caching_not_enough_tokens()
 
     mock_text = "example text" * 512
     messages = [
@@ -2616,13 +2577,8 @@ def test_databricks_anthropic_system_string_content_cache_injection_not_enough_t
             cache_control_injection_points=cache_control_injection_points,
             extraparam="testpassingextraparam",
         )
-        assert (
-            mock_post.call_args.kwargs["headers"]["Content-Type"] == "application/json"
-        )
-        assert (
-            mock_post.call_args.kwargs["headers"]["Authorization"]
-            == f"Bearer {api_key}"
-        )
+        assert mock_post.call_args.kwargs["headers"]["Content-Type"] == "application/json"
+        assert mock_post.call_args.kwargs["headers"]["Authorization"] == f"Bearer {api_key}"
         assert mock_post.call_args.kwargs["url"] == f"{base_url}/chat/completions"
         assert mock_post.call_args.kwargs["stream"] == False
 
@@ -3038,9 +2994,7 @@ def test_databricks_claude_json_tool_is_forced_only_when_the_model_will_not_thin
         )
     )
 
-    assert (
-        request.get("tool_choice") == {"type": "function", "function": {"name": "json_tool_call"}}
-    ) is forced
+    assert (request.get("tool_choice") == {"type": "function", "function": {"name": "json_tool_call"}}) is forced
     assert optional_params["tools"][0]["function"].get("description") == (
         None if forced else RESPONSE_FORMAT_UNFORCED_TOOL_DESCRIPTION
     )
@@ -3114,6 +3068,84 @@ def test_completion_with_prompt_caching_anthropic_model(
     assert response.usage.total_tokens == 1666
     assert response.usage.cache_read_input_tokens == 0
     assert response.usage.cache_creation_input_tokens == 1545
+
+
+def _cache_write_usage(write_5m: int, write_1h: int, reports_split: bool) -> dict[str, object]:
+    split: Final = (
+        {"cache_creation": {"ephemeral_5m_input_tokens": write_5m, "ephemeral_1h_input_tokens": write_1h}}
+        if reports_split
+        else {}
+    )
+    return {
+        "cache_read_input_tokens": 0,
+        "completion_tokens": 20,
+        "prompt_tokens": 11 + write_5m + write_1h,
+        "total_tokens": 31 + write_5m + write_1h,
+        "cache_creation_input_tokens": write_5m + write_1h,
+        **split,
+    }
+
+
+def _usage_frame(usage: dict[str, object], delta: dict[str, object], finish_reason: str | None) -> bytes:
+    chunk: Final = {
+        "id": "msg_1",
+        "object": "chat.completion.chunk",
+        "created": 0,
+        "model": "databricks-claude-haiku-5-5",
+        "choices": [{"index": 0, "delta": delta, "finish_reason": finish_reason}],
+        "usage": usage,
+    }
+    return f"data: {json.dumps(chunk)}\n\n".encode()
+
+
+def _billed_response(respx_mock: respx.MockRouter, usage: dict[str, object], stream: bool) -> litellm.ModelResponse:
+    request: Final[dict[str, object]] = {
+        "model": "databricks/databricks-claude-haiku-5-5",
+        "messages": [
+            {
+                "role": "system",
+                "content": [{"type": "text", "text": "Facts.", "cache_control": {"type": "ephemeral", "ttl": "1h"}}],
+            },
+            {"role": "user", "content": "Say hi."},
+        ],
+        "api_base": DATABRICKS_API_BASE,
+        "api_key": DATABRICKS_API_KEY,
+    }
+    if not stream:
+        respx_mock.post(DATABRICKS_CHAT_COMPLETIONS_URL).mock(
+            return_value=httpx.Response(200, json=_databricks_chat_response("databricks-claude-haiku-5-5", usage))
+        )
+        return litellm.completion(**request)
+    opening_usage: Final = {**usage, "completion_tokens": None, "total_tokens": None}
+    body: Final = b"".join(
+        (
+            _usage_frame(opening_usage, {"role": "assistant", "content": "Hi"}, None),
+            _usage_frame(usage, {"content": ""}, "stop"),
+            b"data: [DONE]\n\n",
+        )
+    )
+    respx_mock.post(DATABRICKS_CHAT_COMPLETIONS_URL).mock(
+        return_value=httpx.Response(200, content=body, headers={"content-type": "text/event-stream"})
+    )
+    chunks: Final = list(litellm.completion(**request, stream=True, stream_options={"include_usage": True}))
+    return litellm.stream_chunk_builder(chunks)
+
+
+@pytest.mark.usefixtures("_databricks_httpx_transport", "_use_local_model_cost_map")
+@pytest.mark.parametrize("stream", [False, True], ids=["non-stream", "stream"])
+@pytest.mark.parametrize(("write_5m", "write_1h"), [(0, 24628), (4000, 9000)], ids=["all-1h", "mixed"])
+def test_claude_one_hour_cache_writes_bill_at_the_one_hour_rate(
+    respx_mock: respx.MockRouter, stream: bool, write_5m: int, write_1h: int
+) -> None:
+    rates: Final = litellm.get_model_info("databricks/databricks-claude-haiku-5-5")
+    split_response: Final = _billed_response(respx_mock, _cache_write_usage(write_5m, write_1h, True), stream)
+    unsplit_response: Final = _billed_response(respx_mock, _cache_write_usage(write_5m, write_1h, False), stream)
+
+    split_details: Final = split_response.usage.prompt_tokens_details.cache_creation_token_details
+    assert (split_details.ephemeral_5m_input_tokens, split_details.ephemeral_1h_input_tokens) == (write_5m, write_1h)
+    assert litellm.completion_cost(split_response) - litellm.completion_cost(unsplit_response) == pytest.approx(
+        write_1h * (rates["cache_creation_input_token_cost_above_1hr"] - rates["cache_creation_input_token_cost"])
+    )
 
 
 def test_get_optional_params_keeps_service_tier_for_databricks() -> None:
@@ -3462,7 +3494,9 @@ def test_claude_json_schema_stream_sends_a_text_answer_as_it_arrives(respx_mock:
 
 @pytest.mark.usefixtures("_databricks_httpx_transport")
 @pytest.mark.parametrize("call", ["completion", "acompletion"])
-def test_claude_json_schema_stream_sends_prose_before_the_user_tool_call(respx_mock: respx.MockRouter, call: str) -> None:
+def test_claude_json_schema_stream_sends_prose_before_the_user_tool_call(
+    respx_mock: respx.MockRouter, call: str
+) -> None:
     user_tool_opening: Final = _tool_call_opening(0, "get_weather", _GET_WEATHER_ARGUMENTS)
     choices: Final = _json_schema_stream_choices(
         respx_mock, call, _sse_stream((*_PROSE_DELTAS, user_tool_opening), "tool_calls")
@@ -3656,7 +3690,9 @@ def test_databricks_claude_cache_control_cap_keeps_room_for_a_top_level_cache_co
     ],
 )
 @pytest.mark.parametrize("drop_params", [False, True])
-def test_none_disables_only_optional_default_thinking(model: str, expected: dict[str, str] | None, drop_params: bool) -> None:
+def test_none_disables_only_optional_default_thinking(
+    model: str, expected: dict[str, str] | None, drop_params: bool
+) -> None:
     params: Final = DatabricksConfig().map_openai_params({"reasoning_effort": "none"}, {}, model, drop_params)
     assert params.get("thinking") == expected
     assert "output_config" not in params
@@ -3703,7 +3739,9 @@ def test_completion_sends_extra_body_tools_and_max_tokens_to_databricks_unchange
                 "object": "chat.completion",
                 "created": 1677652288,
                 "model": "databricks-meta-llama-3-3-70b-instruct",
-                "choices": [{"index": 0, "message": {"role": "assistant", "content": "Answer"}, "finish_reason": "stop"}],
+                "choices": [
+                    {"index": 0, "message": {"role": "assistant", "content": "Answer"}, "finish_reason": "stop"}
+                ],
                 "usage": {"prompt_tokens": 9, "completion_tokens": 1, "total_tokens": 10},
             },
         )
@@ -3725,6 +3763,255 @@ def test_completion_sends_extra_body_tools_and_max_tokens_to_databricks_unchange
     assert request_body["max_tokens"] == 60
 
 
+def test_completion_keeps_sampling_params_with_thinking_and_extra_body_under_drop_params(
+    respx_mock: respx.MockRouter,
+) -> None:
+    upstream: Final = respx_mock.post("https://example.databricks.test/serving-endpoints/chat/completions").mock(
+        return_value=httpx.Response(
+            status_code=200,
+            json={
+                "id": "chatcmpl-123",
+                "object": "chat.completion",
+                "created": 1677652288,
+                "model": "databricks-claude-fable-5-1",
+                "choices": [
+                    {"index": 0, "message": {"role": "assistant", "content": "Answer"}, "finish_reason": "stop"}
+                ],
+                "usage": {"prompt_tokens": 9, "completion_tokens": 1, "total_tokens": 10},
+            },
+        )
+    )
+
+    litellm.completion(
+        model="databricks/databricks-claude-fable-5-1",
+        messages=[{"role": "user", "content": "What is the weather in Paris?"}],
+        api_base="https://example.databricks.test/serving-endpoints",
+        api_key="fake-databricks-api-key",
+        max_tokens=2048,
+        num_retries=0,
+        drop_params=True,
+        thinking={"type": "enabled", "budget_tokens": 1024},
+        temperature=0.2,
+        top_p=0.5,
+        extra_body={"usage_context": {"team": "search"}},
+    )
+
+    request_body: Final = json.loads(upstream.calls[0].request.read())
+    assert request_body.get("thinking") is not None
+    assert {key: request_body.get(key) for key in ("temperature", "top_p", "usage_context")} == {
+        "temperature": 0.2,
+        "top_p": 0.5,
+        "usage_context": {"team": "search"},
+    }
+
+
+def test_completion_forwards_logprobs_and_returns_the_reported_log_probabilities(respx_mock: respx.MockRouter) -> None:
+    reported_logprobs: Final = {
+        "content": [
+            {
+                "token": "Hi",
+                "logprob": -0.25,
+                "bytes": [72, 105],
+                "top_logprobs": [
+                    {"token": "Hi", "logprob": -0.25, "bytes": [72, 105]},
+                    {"token": "Hello", "logprob": -1.5, "bytes": [72, 101, 108, 108, 111]},
+                ],
+            }
+        ]
+    }
+    upstream: Final = respx_mock.post("https://example.databricks.test/serving-endpoints/chat/completions").mock(
+        return_value=httpx.Response(
+            status_code=200,
+            json={
+                "id": "chatcmpl-123",
+                "object": "chat.completion",
+                "created": 1677652288,
+                "model": "databricks-meta-llama-3-3-70b-instruct",
+                "choices": [
+                    {
+                        "index": 0,
+                        "message": {"role": "assistant", "content": "Hi"},
+                        "finish_reason": "stop",
+                        "logprobs": reported_logprobs,
+                    }
+                ],
+                "usage": {"prompt_tokens": 9, "completion_tokens": 1, "total_tokens": 10},
+            },
+        )
+    )
+
+    response: Final = litellm.completion(
+        model="databricks/databricks-meta-llama-3-3-70b-instruct",
+        messages=[{"role": "user", "content": "Say hi"}],
+        api_base="https://example.databricks.test/serving-endpoints",
+        api_key="<DATABRICKS_API_KEY>",
+        num_retries=0,
+        logprobs=True,
+        top_logprobs=2,
+    )
+
+    request_body: Final = json.loads(upstream.calls[0].request.read())
+    assert {key: request_body.get(key) for key in ("logprobs", "top_logprobs")} == {"logprobs": True, "top_logprobs": 2}
+    assert response.choices[0].logprobs.model_dump(exclude_none=True) == reported_logprobs
+
+
+@pytest.mark.parametrize(
+    "model",
+    [
+        pytest.param("databricks-claude-sonnet-4-5", id="listed-without-the-logprobs-flag"),
+        pytest.param("my-custom-serving-endpoint", id="missing-from-the-cost-map"),
+    ],
+)
+def test_models_that_do_not_report_log_probabilities_still_reject_logprobs(
+    respx_mock: respx.MockRouter, model: str
+) -> None:
+    upstream: Final = respx_mock.post("https://example.databricks.test/serving-endpoints/chat/completions")
+
+    with pytest.raises(litellm.UnsupportedParamsError, match="logprobs"):
+        litellm.completion(
+            model=f"databricks/{model}",
+            messages=[{"role": "user", "content": "Say hi"}],
+            api_base="https://example.databricks.test/serving-endpoints",
+            api_key="<DATABRICKS_API_KEY>",
+            num_retries=0,
+            logprobs=True,
+            top_logprobs=2,
+        )
+
+    assert upstream.call_count == 0
+
+
+@pytest.mark.parametrize(
+    "registration",
+    [
+        pytest.param({"databricks/my-fine-tuned-endpoint": {"supports_logprobs": True}}, id="provider-prefixed-name"),
+        pytest.param(
+            {"my-fine-tuned-endpoint": {"litellm_provider": "databricks", "mode": "chat", "supports_logprobs": True}},
+            id="bare-name",
+        ),
+    ],
+)
+def test_serving_endpoint_registered_with_logprobs_support_forwards_logprobs(
+    respx_mock: respx.MockRouter, registration: dict[str, dict[str, object]]
+) -> None:
+    upstream: Final = respx_mock.post("https://example.databricks.test/serving-endpoints/chat/completions").mock(
+        return_value=httpx.Response(
+            status_code=200,
+            json={
+                "id": "chatcmpl-123",
+                "object": "chat.completion",
+                "created": 1677652288,
+                "model": "my-fine-tuned-endpoint",
+                "choices": [{"index": 0, "message": {"role": "assistant", "content": "Hi"}, "finish_reason": "stop"}],
+                "usage": {"prompt_tokens": 9, "completion_tokens": 1, "total_tokens": 10},
+            },
+        )
+    )
+
+    litellm.register_model(registration)
+
+    litellm.completion(
+        model="databricks/my-fine-tuned-endpoint",
+        messages=[{"role": "user", "content": "Say hi"}],
+        api_base="https://example.databricks.test/serving-endpoints",
+        api_key="<DATABRICKS_API_KEY>",
+        num_retries=0,
+        logprobs=True,
+        top_logprobs=2,
+    )
+
+    request_body: Final = json.loads(upstream.calls[0].request.read())
+    assert {key: request_body.get(key) for key in ("logprobs", "top_logprobs")} == {
+        "logprobs": True,
+        "top_logprobs": 2,
+    }
+
+
+def test_text_completion_integer_logprobs_is_never_sent_to_databricks(
+    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    upstream: Final = respx_mock.post("https://example.databricks.test/serving-endpoints/chat/completions").mock(
+        return_value=httpx.Response(
+            status_code=200,
+            json={
+                "id": "chatcmpl-123",
+                "object": "chat.completion",
+                "created": 1677652288,
+                "model": "databricks-meta-llama-3-3-70b-instruct",
+                "choices": [{"index": 0, "message": {"role": "assistant", "content": "Hi"}, "finish_reason": "stop"}],
+                "usage": {"prompt_tokens": 9, "completion_tokens": 1, "total_tokens": 10},
+            },
+        )
+    )
+
+    def send(drop_params: bool) -> None:
+        litellm.text_completion(
+            model="databricks/databricks-meta-llama-3-3-70b-instruct",
+            prompt="Say hi",
+            api_base="https://example.databricks.test/serving-endpoints",
+            api_key="<DATABRICKS_API_KEY>",
+            num_retries=0,
+            logprobs=2,
+            drop_params=drop_params,
+        )
+
+    with pytest.raises(litellm.UnsupportedParamsError, match="logprobs"):
+        send(drop_params=False)
+    assert upstream.call_count == 0
+
+    send(drop_params=True)
+    monkeypatch.setattr(litellm, "drop_params", True)
+    send(drop_params=False)
+    assert ["logprobs" in json.loads(call.request.read()) for call in upstream.calls] == [False, False]
+
+
+def test_responses_api_keeps_rejecting_top_logprobs_the_chat_bridge_cannot_return(
+    respx_mock: respx.MockRouter,
+) -> None:
+    upstream: Final = respx_mock.post("https://example.databricks.test/serving-endpoints/chat/completions").mock(
+        return_value=httpx.Response(
+            status_code=200,
+            json={
+                "id": "chatcmpl-123",
+                "object": "chat.completion",
+                "created": 1677652288,
+                "model": "databricks-meta-llama-3-3-70b-instruct",
+                "choices": [{"index": 0, "message": {"role": "assistant", "content": "Hi"}, "finish_reason": "stop"}],
+                "usage": {"prompt_tokens": 9, "completion_tokens": 1, "total_tokens": 10},
+            },
+        )
+    )
+
+    def send(drop_params: bool) -> None:
+        litellm.responses(
+            model="databricks/databricks-meta-llama-3-3-70b-instruct",
+            input="Say hi",
+            api_base="https://example.databricks.test/serving-endpoints",
+            api_key="<DATABRICKS_API_KEY>",
+            num_retries=0,
+            top_logprobs=2,
+            drop_params=drop_params,
+        )
+
+    with pytest.raises(litellm.UnsupportedParamsError, match="top_logprobs"):
+        send(drop_params=False)
+    assert upstream.call_count == 0
+
+    send(drop_params=True)
+    assert ["top_logprobs" in json.loads(call.request.read()) for call in upstream.calls] == [False]
+
+    litellm.completion(
+        model="databricks/databricks-meta-llama-3-3-70b-instruct",
+        messages=[{"role": "user", "content": "Say hi"}],
+        api_base="https://example.databricks.test/serving-endpoints",
+        api_key="<DATABRICKS_API_KEY>",
+        num_retries=0,
+        logprobs=True,
+        top_logprobs=2,
+    )
+    assert json.loads(upstream.calls[-1].request.read())["top_logprobs"] == 2
+
+
 def test_completion_returns_the_tool_call_when_databricks_omits_content(respx_mock: respx.MockRouter) -> None:
     tool_call: Final = {
         "id": "call_weather",
@@ -3740,7 +4027,11 @@ def test_completion_returns_the_tool_call_when_databricks_omits_content(respx_mo
                 "created": 1677652288,
                 "model": "databricks-meta-llama-3-3-70b-instruct",
                 "choices": [
-                    {"index": 0, "message": {"role": "assistant", "tool_calls": [tool_call]}, "finish_reason": "tool_calls"}
+                    {
+                        "index": 0,
+                        "message": {"role": "assistant", "tool_calls": [tool_call]},
+                        "finish_reason": "tool_calls",
+                    }
                 ],
                 "usage": {"prompt_tokens": 9, "completion_tokens": 3, "total_tokens": 12},
             },
@@ -4130,7 +4421,13 @@ def test_gemini_image_model_returns_generated_images_next_to_the_text(respx_mock
         "object": "chat.completion",
         "created": 0,
         "model": "databricks-gemini-3-1-flash-image",
-        "choices": [{"index": 0, "message": {"role": "assistant", "content": [said, apple, remote, pear]}, "finish_reason": "stop"}],
+        "choices": [
+            {
+                "index": 0,
+                "message": {"role": "assistant", "content": [said, apple, remote, pear]},
+                "finish_reason": "stop",
+            }
+        ],
         "usage": {"prompt_tokens": 10, "completion_tokens": 10, "total_tokens": 20},
     }
     respx_mock.post(DATABRICKS_CHAT_COMPLETIONS_URL).mock(

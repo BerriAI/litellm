@@ -11,13 +11,16 @@ import importlib
 import json
 import logging
 import os
+import pickle
+import sys
 import threading
 from collections.abc import AsyncIterator, Callable, Iterable, Mapping
+from dataclasses import dataclass
 from datetime import datetime
-from functools import reduce
+from functools import partial, reduce
 from itertools import chain
 from types import MappingProxyType, SimpleNamespace
-from typing import Final, Optional, Protocol, Union, runtime_checkable
+from typing import Final, NoReturn, Optional, Protocol, Union, runtime_checkable
 from unittest.mock import patch
 
 import httpx
@@ -41,6 +44,7 @@ from litellm.integrations.custom_logger import CustomLogger
 from litellm.integrations.custom_logger_v2 import Field, Patch
 from litellm.integrations.opentelemetry import OpenTelemetry
 from litellm.integrations.shadow_eval_logger import GuardrailRequestSnapshot, ShadowEvalLogger
+from litellm.litellm_core_utils.hidden_params import get_hidden_params, set_hidden_params
 from litellm.litellm_core_utils.litellm_logging import Logging
 from litellm.litellm_core_utils.logging_worker import GLOBAL_LOGGING_WORKER
 from litellm.litellm_core_utils.redact_messages import (
@@ -422,6 +426,52 @@ def test_redaction_hides_the_answer_of_a_responses_api_reply_the_client_gets_as_
     assert SECRET not in json.dumps(logged), logged
     assert REDACTED_BY_LITELLM in json.dumps(logged), logged
     assert jsonable_encoder(served)["output"][0]["content"][0]["text"] == SECRET
+
+
+def test_redaction_logs_a_responses_api_reply_whose_tool_choice_lists_allowed_tools() -> None:
+    tool_choice: Final = {
+        "type": "allowed_tools",
+        "mode": "required",
+        "tools": [{"type": "function", "name": "get_weather"}, {"type": "clock"}],
+    }
+    served: Final = OpenAIResponsesAPIConfig().transform_response_api_response(
+        model="gpt-5.6",
+        raw_response=httpx.Response(
+            200,
+            json={
+                "id": "resp_1",
+                "created_at": 1,
+                "model": "gpt-5.6",
+                "object": "response",
+                "status": "completed",
+                "tool_choice": tool_choice,
+                "output": [
+                    {
+                        "id": "msg_1",
+                        "type": "message",
+                        "role": "assistant",
+                        "status": "completed",
+                        "content": [{"type": "output_text", "text": SECRET, "annotations": []}],
+                    }
+                ],
+            },
+        ),
+        logging_obj=Logging(
+            model="gpt-5.6",
+            messages=[],
+            stream=False,
+            call_type="responses",
+            start_time=None,
+            litellm_call_id="test",
+            function_id="test",
+        ),
+    )
+
+    logged: Final = _as_plain_data(perform_redaction({}, served))
+
+    assert SECRET not in json.dumps(logged), logged
+    assert isinstance(logged, dict) and logged["tool_choice"] == tool_choice
+    assert jsonable_encoder(served)["tool_choice"] == tool_choice
 
 
 def test_an_opted_out_callback_gets_neither_the_prompt_nor_the_answer_of_a_stream_chunk() -> None:
@@ -2027,6 +2077,250 @@ def test_perform_redaction_drops_the_served_output_texts_from_the_callback_kwarg
     assert SERVED_OUTPUT_TEXTS_KEY not in details
 
 
+_PROVIDER_REQUEST: Final = {
+    "model": "gpt-4o",
+    "messages": [{"role": "user", "content": "secret prompt"}],
+    "tools": [{"type": "function", "function": {"name": "lookup"}}],
+    "max_tokens": 5,
+    "extra_body": {"tool_choice": "auto", "metadata": {"note": "secret prompt"}},
+}
+_PROVIDER_REQUEST_WITHOUT_CONTENT: Final = {
+    "model": "gpt-4o",
+    "messages": REDACTED_BY_LITELLM,
+    "tools": [{"type": "function", "function": {"name": "lookup"}}],
+    "max_tokens": REDACTED_BY_LITELLM,
+    "extra_body": {"tool_choice": "auto", "metadata": REDACTED_BY_LITELLM},
+}
+_RAW_RESPONSE: Final = '{"choices": [{"message": {"content": "secret answer"}}]}'
+_REQUEST_STR: Final = 'curl -X POST https://api.openai.com/v1 -d \'{"messages": "secret prompt"}\''
+_HIDDEN_PARAMS: Final = MappingProxyType(
+    {
+        "model_id": "deployment",
+        "response_cost": 0.25,
+        "custom_llm_provider": "openai",
+        "provider_response_model": "gpt-4o-2024-08-06",
+        "litellm_call_id": "call-1",
+        "_response_ms": 812.5,
+        "callback_duration_ms": 0.0,
+        "region_name": None,
+        "original_response": _RAW_RESPONSE,
+        "scaledown_response": {"summary": "secret answer"},
+    }
+)
+_HIDDEN_PARAMS_WITHOUT_CONTENT: Final = {
+    **_HIDDEN_PARAMS,
+    "original_response": REDACTED_BY_LITELLM,
+    "scaledown_response": REDACTED_BY_LITELLM,
+}
+
+
+@pytest.mark.parametrize(
+    ("no_log_mode", "client_body", "provider_request", "logged"),
+    [
+        pytest.param(
+            "redact",
+            {"no-log": True},
+            _PROVIDER_REQUEST,
+            (
+                _PROVIDER_REQUEST_WITHOUT_CONTENT,
+                REDACTED_BY_LITELLM,
+                REDACTED_BY_LITELLM,
+                _HIDDEN_PARAMS_WITHOUT_CONTENT,
+            ),
+            id="redacted-no-log-request",
+        ),
+        pytest.param(
+            "redact",
+            {"no-log": True},
+            json.dumps(_PROVIDER_REQUEST),
+            ({}, REDACTED_BY_LITELLM, REDACTED_BY_LITELLM, _HIDDEN_PARAMS_WITHOUT_CONTENT),
+            id="redacted-no-log-request-with-a-text-provider-request",
+        ),
+        pytest.param(
+            "redact",
+            {},
+            _PROVIDER_REQUEST,
+            (_PROVIDER_REQUEST, _RAW_RESPONSE, _REQUEST_STR, _HIDDEN_PARAMS),
+            id="request-without-no-log",
+        ),
+        pytest.param(
+            "skip",
+            {"no-log": True},
+            _PROVIDER_REQUEST,
+            (_PROVIDER_REQUEST, _RAW_RESPONSE, _REQUEST_STR, _HIDDEN_PARAMS),
+            id="skip-mode",
+        ),
+    ],
+)
+@pytest.mark.parametrize("metadata_field", ["metadata", "litellm_metadata"])
+def test_redaction_drops_the_raw_provider_request_and_response_of_a_no_log_request_that_redact_mode_logs(
+    monkeypatch: pytest.MonkeyPatch,
+    no_log_mode: str,
+    client_body: Mapping[str, object],
+    provider_request: object,
+    logged: tuple[object, str, str, Mapping[str, object]],
+    metadata_field: str,
+) -> None:
+    monkeypatch.setattr(litellm, "no_log_mode", no_log_mode)
+    metadata: Final[dict[str, object]] = {"hidden_params": {**_HIDDEN_PARAMS}}
+    details: Final[dict[str, object]] = {
+        "litellm_params": {
+            "no-log": False,
+            metadata_field: metadata,
+            "proxy_server_request": {"body": {"model": "gpt-4o", metadata_field: metadata, **client_body}},
+        },
+        "additional_args": {
+            "api_base": "https://api.openai.com/v1",
+            "complete_input_dict": provider_request,
+            "request_str": _REQUEST_STR,
+        },
+        "original_response": _RAW_RESPONSE,
+        "raw_request_typed_dict": {
+            "raw_request_api_base": "https://api.openai.com/v1",
+            "raw_request_body": provider_request,
+        },
+    }
+
+    perform_redaction(details, None)
+
+    assert (
+        details["additional_args"],
+        details["original_response"],
+        details["raw_request_typed_dict"],
+        metadata["hidden_params"],
+    ) == (
+        {"api_base": "https://api.openai.com/v1", "complete_input_dict": logged[0], "request_str": logged[2]},
+        logged[1],
+        {"raw_request_api_base": "https://api.openai.com/v1", "raw_request_body": logged[0]},
+        logged[3],
+    )
+
+
+_RESPONSE_HIDDEN_PARAMS: Final = MappingProxyType(
+    {
+        "model_id": "deployment",
+        "provider_response_model": "gpt-4o-2024-08-06",
+        "response_cost": 0.25,
+        "region_name": None,
+        "original_response": _RAW_RESPONSE,
+        "scaledown_response": {"summary": "secret answer"},
+        "provider_native_response": {"pages": [{"markdown": "secret answer"}]},
+    }
+)
+
+
+@pytest.mark.parametrize(
+    ("no_log_mode", "client_body", "logged"),
+    [
+        pytest.param(
+            "redact",
+            {"no-log": True},
+            {
+                **_RESPONSE_HIDDEN_PARAMS,
+                "original_response": REDACTED_BY_LITELLM,
+                "scaledown_response": REDACTED_BY_LITELLM,
+                "provider_native_response": REDACTED_BY_LITELLM,
+            },
+            id="redacted-no-log-request",
+        ),
+        pytest.param("redact", {}, _RESPONSE_HIDDEN_PARAMS, id="request-without-no-log"),
+        pytest.param("skip", {"no-log": True}, _RESPONSE_HIDDEN_PARAMS, id="skip-mode"),
+    ],
+)
+@pytest.mark.parametrize(
+    "make_response",
+    [
+        lambda: ModelResponse(choices=[{"index": 0, "message": {"role": "assistant", "content": SECRET}}]),
+        lambda: TextCompletionResponse(choices=[{"index": 0, "text": SECRET, "finish_reason": "stop"}]),
+    ],
+    ids=["chat", "text-completion"],
+)
+def test_redaction_drops_the_raw_provider_payloads_a_logged_no_log_response_keeps_in_its_hidden_params(
+    monkeypatch: pytest.MonkeyPatch,
+    no_log_mode: str,
+    client_body: Mapping[str, object],
+    logged: Mapping[str, object],
+    make_response: Callable[[], ModelResponse | TextCompletionResponse],
+) -> None:
+    monkeypatch.setattr(litellm, "no_log_mode", no_log_mode)
+    response: Final = make_response()
+    set_hidden_params(response, {**_RESPONSE_HIDDEN_PARAMS})
+    details: Final[dict[str, object]] = {
+        "litellm_params": {
+            "no-log": False,
+            "metadata": {},
+            "proxy_server_request": {"body": {"model": "gpt-4o", **client_body}},
+        },
+    }
+
+    redacted: Final = perform_redaction(details, response)
+
+    assert (dict(get_hidden_params(redacted) or {}), dict(get_hidden_params(response) or {})) == (
+        logged,
+        _RESPONSE_HIDDEN_PARAMS,
+    ), "only the logged copy loses the raw provider payloads"
+
+
+_OTHER_FORMAT_PROMPT_FIELDS: Final = MappingProxyType(
+    {
+        "document": {"type": "document_url", "document_url": "https://example.com/secret.pdf"},
+        "contents": [{"role": "user", "parts": [{"text": "secret prompt"}]}],
+        "systemInstruction": {"parts": [{"text": "secret system prompt"}]},
+        "system_instruction": {"parts": [{"text": "secret system prompt"}]},
+    }
+)
+
+
+def _logged_proxy_request_body(body: dict[str, object]) -> Mapping[str, object]:
+    details: Final[dict[str, object]] = {"litellm_params": {"proxy_server_request": {"body": body}}}
+    perform_redaction(details, None)
+    return TypeAdapter(dict[str, dict[str, dict[str, object]]]).validate_python(details["litellm_params"])[
+        "proxy_server_request"
+    ]["body"]
+
+
+def _logged_failure_row_body(body: dict[str, object]) -> Mapping[str, object]:
+    stored: Final = {**body}
+    perform_redaction(stored, None)
+    return stored
+
+
+@pytest.mark.parametrize(
+    ("no_log_mode", "client_body", "redacted"),
+    [
+        pytest.param("redact", {"no-log": True}, True, id="redacted-no-log-request"),
+        pytest.param("redact", {}, False, id="request-without-no-log"),
+        pytest.param("skip", {"no-log": True}, False, id="skip-mode"),
+    ],
+)
+@pytest.mark.parametrize(
+    "logged_body", [_logged_proxy_request_body, _logged_failure_row_body], ids=["stored-request", "failure-row"]
+)
+def test_redaction_drops_the_ocr_document_and_gemini_prompt_from_the_stored_body_of_a_no_log_request(
+    monkeypatch: pytest.MonkeyPatch,
+    no_log_mode: str,
+    client_body: Mapping[str, object],
+    redacted: bool,
+    logged_body: Callable[[dict[str, object]], Mapping[str, object]],
+) -> None:
+    monkeypatch.setattr(litellm, "no_log_mode", no_log_mode)
+    body: Final[dict[str, object]] = {
+        "model": "gemini-3.8-flash",
+        **copy.deepcopy(dict(_OTHER_FORMAT_PROMPT_FIELDS)),
+        **client_body,
+    }
+
+    logged: Final = logged_body(body)
+
+    assert (
+        {field: logged[field] for field in _OTHER_FORMAT_PROMPT_FIELDS},
+        {field: body[field] for field in _OTHER_FORMAT_PROMPT_FIELDS},
+    ) == (
+        {field: REDACTED_BY_LITELLM if redacted else value for field, value in _OTHER_FORMAT_PROMPT_FIELDS.items()},
+        dict(_OTHER_FORMAT_PROMPT_FIELDS),
+    ), "only the logged copy of the request body loses the prompt fields"
+
+
 @pytest.mark.parametrize("callback_only", (False, True))
 @pytest.mark.parametrize("with_standard_payload", (False, True))
 def test_baseline_snapshots_are_redacted_without_mutating_request_state(
@@ -2916,6 +3210,113 @@ async def test_turning_off_message_logging_gives_every_callback_only_the_redacte
     await _deliver_success(call_type, build_served(), [logged], sync=sync)
 
     assert logged.delivered == ({"text": REDACTED_BY_LITELLM},)
+
+
+class _StandardLoggingRecorder(CustomLogger):
+    def __init__(self) -> None:
+        super().__init__()
+        self.logged: tuple[object, ...] = ()
+
+    def log_success_event(
+        self, kwargs: dict[str, object], response_obj: object, start_time: datetime, end_time: datetime
+    ) -> None:
+        self.logged = (*self.logged, kwargs.get("standard_logging_object"))
+
+    async def async_log_success_event(
+        self, kwargs: dict[str, object], response_obj: object, start_time: datetime, end_time: datetime
+    ) -> None:
+        self.logged = (*self.logged, kwargs.get("standard_logging_object"))
+
+
+def _responses_result_nested_past_the_recursion_limit() -> litellm.ResponsesAPIResponse:
+    nested: Final = reduce(lambda inner, _: {"next": inner}, range(sys.getrecursionlimit()), {})
+    return litellm.ResponsesAPIResponse.model_validate(
+        {**mock_responses_api_response(SECRET).model_dump(), "metadata": nested}
+    )
+
+
+def _chat_result_carrying(uncopyable: object) -> ModelResponse:
+    served: Final = ModelResponse(
+        choices=[{"index": 0, "message": {"role": "assistant", "content": SECRET}}],
+        usage={"prompt_tokens": 3, "completion_tokens": 5, "total_tokens": 8},
+    )
+    served._hidden_params = {**served._hidden_params, "session": uncopyable}
+    return served
+
+
+def _chat_result_carrying_a_mappingproxy() -> ModelResponse:
+    return _chat_result_carrying(MappingProxyType({"id": "rt"}))
+
+
+@dataclass(frozen=True, slots=True)
+class _RefusesCopying:
+    refusal: type[Exception]
+
+    def __deepcopy__(self, memo: dict[int, object]) -> NoReturn:
+        raise self.refusal("this value refuses copying")
+
+
+def _chat_result_holding_a_response_that_points_back_at_itself() -> ModelResponse:
+    looped: Final = ModelResponse()
+    looped._hidden_params = {"response": looped}
+    served: Final = _chat_result_carrying_a_mappingproxy()
+    served._hidden_params = {**served._hidden_params, "looped": looped}
+    return served
+
+
+@pytest.mark.usefixtures("drain_logging_worker", "isolate_litellm_state", "setup_and_teardown")
+@pytest.mark.asyncio
+@pytest.mark.parametrize("sync", [pytest.param(True, id="sync"), pytest.param(False, id="async")])
+@pytest.mark.parametrize(
+    ("call_type", "build_served"),
+    [
+        pytest.param("acompletion", partial(_chat_result_carrying, (item for item in ())), id="iterator"),
+        pytest.param("acompletion", _chat_result_carrying_a_mappingproxy, id="mappingproxy"),
+        pytest.param("acompletion", _chat_result_holding_a_response_that_points_back_at_itself, id="cycle"),
+        pytest.param("aresponses", _responses_result_nested_past_the_recursion_limit, id="too-deep"),
+        *(
+            pytest.param("acompletion", partial(_chat_result_carrying, _RefusesCopying(refusal)), id=refusal.__name__)
+            for refusal in (pickle.PicklingError, AttributeError, NotImplementedError)
+        ),
+        pytest.param(
+            "acompletion", partial(_chat_result_carrying, {(key for key in ()): "rt"}), id="uncopyable-dict-key"
+        ),
+    ],
+)
+@pytest.mark.timeout(30)
+async def test_turning_off_message_logging_still_logs_a_response_deepcopy_refuses(
+    call_type: str,
+    build_served: Callable[[], litellm.ResponsesAPIResponse | ModelResponse],
+    sync: bool,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(litellm, "turn_off_message_logging", True)
+    served: Final = build_served()
+    logged: Final = _StandardLoggingRecorder()
+
+    await _deliver_success(call_type, served, [logged], sync=sync)
+
+    (standard_logging_object,) = logged.logged
+    assert isinstance(standard_logging_object, dict)
+    assert served.usage is not None
+    assert standard_logging_object["total_tokens"] == served.usage.total_tokens
+    assert SECRET not in str(standard_logging_object["response"])
+    assert SECRET in served.model_dump_json(exclude={"metadata"})
+
+
+@pytest.mark.parametrize("key", ["complete_streaming_response", "async_complete_streaming_response"])
+def test_an_opted_out_callback_gets_a_redacted_copy_of_a_streamed_response_deepcopy_refuses(key: str) -> None:
+    streamed: Final = _chat_result_carrying_a_mappingproxy()
+
+    redacted: Final = redacted_model_call_details_for_custom_logger(
+        {"stream": True, key: streamed}, CustomLogger(message_logging=False)
+    )
+
+    logged_response: Final = redacted[key]
+    assert isinstance(logged_response, ModelResponse)
+    assert SECRET not in logged_response.model_dump_json()
+    assert logged_response.usage == streamed.usage
+    assert SECRET in streamed.model_dump_json()
 
 
 class _ErrorLogRecorder(logging.Handler):
@@ -4182,6 +4583,93 @@ def test_one_callback_opting_out_redacts_a_query_image_only_for_itself() -> None
     assert SECRET in json.dumps(details, default=str)
 
 
+def _search_query_details(call_type: str, query: str | list[str]) -> dict[str, object]:
+    return {
+        "call_type": call_type,
+        "optional_params": {"vector_store_id": "vs_1", "query": query, "max_num_results": 2},
+        "litellm_params": {"proxy_server_request": {"body": {"query": query, "max_num_results": 2}}},
+        "additional_args": {"complete_input_dict": {"query": query, "max_num_results": 2}},
+        "standard_logging_object": {
+            "call_type": call_type,
+            "model_parameters": {"vector_store_id": "vs_1", "query": query, "max_num_results": 2},
+            "messages": [],
+            "response": {},
+        },
+    }
+
+
+_SEARCH_QUERIES: Final = pytest.mark.parametrize("query", [SECRET, [SECRET, SECRET]], ids=["text", "list"])
+_SEARCH_CALL_TYPES: Final = pytest.mark.parametrize(
+    "call_type", ["vector_store_search", "avector_store_search", "search", "asearch"]
+)
+
+
+@_SEARCH_CALL_TYPES
+@_SEARCH_QUERIES
+def test_redaction_removes_a_search_query_from_every_logged_copy(call_type: str, query: str | list[str]) -> None:
+    details: Final = _search_query_details(call_type, query)
+
+    perform_redaction(details, result=None)
+
+    assert SECRET not in json.dumps(details, default=str)
+    assert (
+        details["optional_params"],
+        details["additional_args"]["complete_input_dict"],
+        details["standard_logging_object"]["model_parameters"],
+    ) == (
+        {"vector_store_id": "vs_1", "query": REDACTED_BY_LITELLM, "max_num_results": 2},
+        {"query": REDACTED_BY_LITELLM, "max_num_results": 2},
+        {"vector_store_id": "vs_1", "query": REDACTED_BY_LITELLM, "max_num_results": 2},
+    )
+
+
+@_SEARCH_CALL_TYPES
+@_SEARCH_QUERIES
+def test_one_callback_opting_out_redacts_a_search_query_only_for_itself(call_type: str, query: str | list[str]) -> None:
+    details: Final = _search_query_details(call_type, query)
+
+    redacted: Final = redacted_model_call_details_for_custom_logger(details, TestCustomLogger(message_logging=False))
+
+    assert SECRET not in json.dumps(redacted, default=str)
+    assert details == _search_query_details(call_type, query)
+
+
+@_SEARCH_CALL_TYPES
+@_SEARCH_QUERIES
+def test_logger_that_turned_off_message_logging_receives_no_search_query(call_type: str, query: str | list[str]) -> None:
+    details: Final = _search_query_details(call_type, query)
+
+    redacted: Final = CustomLogger(
+        turn_off_message_logging=True
+    ).redact_standard_logging_payload_from_model_call_details(details)
+
+    assert SECRET not in json.dumps(redacted, default=str)
+    assert details == _search_query_details(call_type, query)
+
+
+@_SEARCH_CALL_TYPES
+def test_opted_out_callback_gets_a_redacted_search_query_when_call_type_is_an_excluded_field(call_type: str) -> None:
+    details: Final = _search_query_details(call_type, SECRET)
+    logged_without_call_type: Final = {
+        **details,
+        "standard_logging_object": {
+            "model_parameters": {"vector_store_id": "vs_1", "query": SECRET, "max_num_results": 2},
+            "messages": [],
+            "response": {},
+        },
+    }
+
+    redacted: Final = redacted_model_call_details_for_custom_logger(
+        logged_without_call_type, TestCustomLogger(message_logging=False)
+    )
+
+    assert redacted["standard_logging_object"]["model_parameters"] == {
+        "vector_store_id": "vs_1",
+        "query": REDACTED_BY_LITELLM,
+        "max_num_results": 2,
+    }
+
+
 def _rerank_request() -> dict[str, object]:
     return {"query": SECRET, "documents": [SECRET, {"text": SECRET}], "instruction": SECRET, "top_n": 3}
 
@@ -4312,9 +4800,8 @@ def test_redaction_reads_the_payload_call_type_when_the_request_one_is_unusable(
     }
 
 
-@pytest.mark.parametrize("call_type", ["asearch", "avector_store_search", "aocr"])
-def test_redaction_keeps_query_and_documents_on_calls_that_are_not_rerank(call_type: str) -> None:
-    details: Final = _logged_request_details(call_type, _rerank_request())
+def test_redaction_keeps_query_and_documents_on_calls_that_are_not_rerank() -> None:
+    details: Final = _logged_request_details("aocr", _rerank_request())
 
     perform_redaction(details, result=None)
 
@@ -4353,10 +4840,10 @@ def test_one_callback_opting_out_redacts_a_rerank_request_only_for_itself(
     "call_type,logged_request",
     [
         pytest.param("arerank", dict.fromkeys(("query", "documents", "instruction"), REDACTED_BY_LITELLM), id="rerank"),
-        pytest.param("asearch", _rerank_request(), id="search"),
+        pytest.param("asearch", {**_rerank_request(), "query": REDACTED_BY_LITELLM}, id="search"),
     ],
 )
-def test_logger_level_redaction_redacts_query_and_documents_only_on_rerank_calls(
+def test_logger_level_redaction_redacts_documents_only_on_rerank_calls(
     call_type: str, logged_request: Mapping[str, object]
 ) -> None:
     details: Final = _logged_request_details(call_type, _rerank_request())
@@ -4432,6 +4919,70 @@ def test_one_callback_opting_out_gets_no_raw_rerank_response_only_for_itself(ori
     redacted: Final = redacted_model_call_details_for_custom_logger(details, TestCustomLogger(message_logging=False))
 
     assert (redacted["original_response"], details["original_response"]) == (REDACTED_BY_LITELLM, original_response)
+
+
+_LOGGED_MCP_TOOL_CALL: Final = MappingProxyType(
+    {
+        "name": "lookup",
+        "mcp_server_name": "records",
+        "namespaced_tool_name": "records/lookup",
+        "mcp_session_id": "session-1",
+        "mcp_server_cost_info": {"default_cost_per_query": 0.25},
+    }
+)
+
+
+def _mcp_call_details(call_type: str = "call_mcp_tool") -> dict[str, object]:
+    tool_call: Final = {**_LOGGED_MCP_TOOL_CALL, "arguments": {"note": SECRET}, "result": {"note": SECRET}}
+    return {
+        "call_type": call_type,
+        "mcp_tool_call_metadata": tool_call,
+        "litellm_params": {"proxy_server_request": {"body": {"name": "lookup", "arguments": {"note": SECRET}}}},
+        "standard_logging_object": {
+            "call_type": call_type,
+            "messages": [],
+            "response": {},
+            "metadata": {"user_api_key_alias": "some-key", "mcp_tool_call_metadata": dict(tool_call)},
+        },
+    }
+
+
+@pytest.mark.parametrize("opt_out", [{"message_logging": False}, {"turn_off_message_logging": True}], ids=str)
+def test_one_callback_turning_message_logging_off_loses_mcp_tool_content_only_for_itself(
+    opt_out: Mapping[str, bool],
+) -> None:
+    details: Final = _mcp_call_details()
+    callback: Final = CustomLogger(**opt_out)
+
+    redacted: Final = redacted_model_call_details_for_custom_logger(
+        callback.redact_standard_logging_payload_from_model_call_details(details), callback
+    )
+
+    assert SECRET not in json.dumps(redacted, default=str)
+    assert redacted["mcp_tool_call_metadata"] == _LOGGED_MCP_TOOL_CALL
+    assert redacted["standard_logging_object"]["metadata"] == {
+        "user_api_key_alias": "some-key",
+        "mcp_tool_call_metadata": _LOGGED_MCP_TOOL_CALL,
+    }
+    assert details == _mcp_call_details()
+
+
+def test_redaction_keeps_the_shared_tool_arguments_for_the_guardrails_that_run_after_it() -> None:
+    details: Final = _mcp_call_details()
+
+    perform_redaction(details, result=None)
+
+    assert details["mcp_tool_call_metadata"] == _mcp_call_details()["mcp_tool_call_metadata"]
+    assert SECRET not in json.dumps({**details, "mcp_tool_call_metadata": None}, default=str)
+
+
+@pytest.mark.parametrize("call_type", ["acompletion", "aresponses", "list_mcp_tools", "allm_passthrough_route"])
+def test_redaction_keeps_a_field_named_arguments_in_the_request_body_of_other_calls(call_type: str) -> None:
+    details: Final = _mcp_call_details(call_type)
+
+    perform_redaction(details, result=None)
+
+    assert details["litellm_params"]["proxy_server_request"]["body"]["arguments"] == {"note": SECRET}
 
 
 def test_one_callback_opting_out_redacts_an_image_sent_to_apply_guardrail_only_for_itself() -> None:

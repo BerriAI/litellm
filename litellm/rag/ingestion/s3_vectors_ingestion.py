@@ -18,7 +18,7 @@ from __future__ import annotations
 import hashlib
 import uuid
 from collections.abc import Mapping, Sequence
-from typing import TYPE_CHECKING, ClassVar, Final, Literal, Protocol, TypedDict
+from typing import TYPE_CHECKING, ClassVar, Final, Literal, TypedDict
 
 from pydantic import TypeAdapter
 
@@ -31,11 +31,6 @@ from litellm.constants import (
 )
 from litellm.litellm_core_utils.core_helpers import (
     int_of,
-    iter_items,
-    json_contains,
-    length_of,
-    require_attributes,
-    require_get,
 )
 from litellm.litellm_core_utils.safe_json_dumps import safe_dumps
 from litellm.llms.bedrock.base_aws_llm import BaseAWSLLM
@@ -76,25 +71,13 @@ class S3VectorsQueryMatch(TypedDict, total=False):
     metadata: Mapping[str, str]
 
 
-class S3VectorsQueryResponse(TypedDict, total=False):
-    vectors: Sequence[S3VectorsQueryMatch]
-
-
 _DECODED_JSON: Final = TypeAdapter(object)
-
-
-class _SupportsLower(Protocol):
-    def lower(self) -> object: ...
 
 
 def _configured_dimension(config: Mapping[str, object]) -> int | None:
     if "dimension" in config:
         return int_of(config["dimension"])
     return None
-
-
-def _lowered(value: object) -> object:
-    return require_attributes(value, _SupportsLower, "lower").lower()
 
 
 class S3VectorsRAGIngestion(BaseRAGIngestion, BaseAWSLLM):
@@ -508,64 +491,3 @@ class S3VectorsRAGIngestion(BaseRAGIngestion, BaseAWSLLM):
         # Return vector_store_id in format bucket_name:index_name for S3 Vectors search compatibility
         vector_store_id: Final = f"{self.vector_bucket_name}:{self.index_name}"
         return vector_store_id, filename
-
-    async def query_vector_store(
-        self, vector_store_id: str, query: str, top_k: int = 5
-    ) -> S3VectorsQueryResponse | None:
-        """
-        Query S3 Vectors using QueryVectors API.
-
-        Args:
-            vector_store_id: Index name
-            query: Query text
-            top_k: Number of results to return
-
-        Returns:
-            Query results with vectors and metadata
-        """
-        verbose_logger.debug("Querying index %s with query: %s", vector_store_id, query)
-
-        # Generate query embedding
-        if not self.embedding_config:
-            self.embedding_config = {"model": "text-embedding-3-small"}
-
-        embedding_model: Final = self.embedding_config.get("model", "text-embedding-3-small")
-
-        response = await litellm.aembedding(model=embedding_model, input=[query])
-        query_embedding: Final[Sequence[float]] = response.data[0]["embedding"]
-
-        request_body: Final = {
-            "indexName": vector_store_id,
-            "queryVector": {"float32": query_embedding},
-            "topK": top_k,
-            "returnDistance": True,
-            "returnMetadata": True,
-        }
-
-        try:
-            query_response: Final = await self.vector_request("QueryVectors", request_body)
-            if query_response.status_code == 200:
-                results: Final = require_attributes(
-                    _DECODED_JSON.validate_python(query_response.json()), S3VectorsQueryResponse, "get"
-                )
-                matches: Final = results.get("vectors")
-                verbose_logger.debug("Query returned %s results", length_of(results.get("vectors", [])))
-
-                # Check if query terms appear in results
-                if matches:
-                    for result in iter_items(matches):
-                        metadata = require_get(result).get("metadata", {})
-                        source_text = require_get(metadata).get("source_text", "")
-                        if json_contains(_lowered(source_text), query.lower()):
-                            return results
-
-                # Return results even if exact match not found
-                return results
-            else:
-                verbose_logger.error(
-                    "QueryVectors failed with status %s: %s", query_response.status_code, query_response.text
-                )
-                return None
-        except Exception as e:
-            verbose_logger.exception("Error querying vectors: %s", e)
-            return None

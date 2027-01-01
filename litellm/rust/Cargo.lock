@@ -3549,6 +3549,7 @@ dependencies = [
  "aws-credential-types",
  "aws-lc-rs",
  "aws-runtime",
+ "aws-sdk-sso",
  "aws-sdk-sts",
  "aws-sigv4",
  "aws-smithy-runtime-api",
@@ -3563,6 +3564,7 @@ dependencies = [
  "litellm-llms-types",
  "litellm-secret-value",
  "litellm-secrets",
+ "litellm-tracing",
  "moka",
  "reqwest",
  "rstest",
@@ -3571,6 +3573,7 @@ dependencies = [
  "tempfile",
  "thiserror 2.0.21",
  "tokio",
+ "tracing",
  "url",
  "veil",
 ]
@@ -4088,6 +4091,7 @@ dependencies = [
  "serde_json",
  "serde_with",
  "serde_yaml_ng",
+ "spiffe",
  "struct-field-names-as-array",
  "strum",
  "thiserror 2.0.21",
@@ -4387,6 +4391,7 @@ dependencies = [
  "litellm-starlette",
  "rstest",
  "serde_json",
+ "spiffe",
  "strum",
  "subtle",
  "thiserror 2.0.21",
@@ -4908,6 +4913,7 @@ dependencies = [
  "percent-encoding",
  "reqwest",
  "rstest",
+ "tempfile",
  "thiserror 2.0.21",
  "tokio",
  "tracing",
@@ -4989,6 +4995,7 @@ dependencies = [
  "litellm-token-counter",
  "litellm-tracing",
  "parking_lot",
+ "pep440_rs",
  "prost",
  "pyo3",
  "pyo3-async-runtimes",
@@ -5004,6 +5011,7 @@ dependencies = [
  "thiserror 2.0.21",
  "tokio",
  "tokio-tungstenite",
+ "toml",
  "tracing",
  "veil",
  "wiremock",
@@ -5202,12 +5210,14 @@ name = "litellm-router-core"
 version = "0.1.0"
 dependencies = [
  "arc-swap",
+ "criterion",
  "jiff",
  "litellm-cache",
  "litellm-core-utils",
  "litellm-llms-types",
  "litellm-python-compat",
  "litellm-router-types",
+ "litellm-standard-logging",
  "parking_lot",
  "rand 0.8.7",
  "rstest",
@@ -5219,6 +5229,7 @@ dependencies = [
  "thiserror 2.0.21",
  "tokio",
  "tracing",
+ "veil",
 ]
 
 [[package]]
@@ -6238,6 +6249,18 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "88b39c9bfcfc231068454382784bb460aae594343fb030d46e9f50a645418412"
 dependencies = [
  "base64ct",
+]
+
+[[package]]
+name = "pep440_rs"
+version = "0.7.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "31095ca1f396e3de32745f42b20deef7bc09077f918b085307e8eab6ddd8fb9c"
+dependencies = [
+ "once_cell",
+ "serde",
+ "unicode-width",
+ "unscanny",
 ]
 
 [[package]]
@@ -7767,6 +7790,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "spiffe"
+version = "0.19.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "bb3330f98f1b0c56c42e8d25f4793b242ffd2df57cb21d0cfdd8dfc24cc444b8"
+dependencies = [
+ "thiserror 2.0.21",
+]
+
+[[package]]
 name = "spin"
 version = "0.9.9"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -8853,6 +8885,12 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c6f5d3c3b1bf09027a88a6bc961fc00497d651009560b5463668dc81b0fa87a8"
 
 [[package]]
+name = "unicode-width"
+version = "0.2.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "ca718471876992059f251e33aafc334346ada08042b7661dd1fe313a9bced557"
+
+[[package]]
 name = "unicode-xid"
 version = "0.2.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -8879,6 +8917,12 @@ name = "unsafe-libyaml"
 version = "0.2.11"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "673aac59facbab8a9007c7f6108d11f63b603f7cabff99fabf650fea5c32b861"
+
+[[package]]
+name = "unscanny"
+version = "0.1.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "e9df2af067a7953e9c3831320f35c1cc0600c30d44d9f7a12b01db1cd88d6b47"
 
 [[package]]
 name = "untrusted"

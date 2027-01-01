@@ -20,7 +20,7 @@ from typing_extensions import NotRequired, ReadOnly, TypedDict
 from litellm._logging import verbose_logger
 from litellm.caching.in_memory_cache import InMemoryCache
 from litellm.constants import GITHUB_COPILOT_DEFAULT_HOST, GITHUB_COPILOT_USER_SESSION_TTL_SECONDS
-from litellm.litellm_core_utils.asyncify import can_block_current_thread
+from litellm.litellm_core_utils.asyncify import can_block_current_thread, wait_for_a_human
 from litellm.llms.custom_httpx.http_handler import get_httpx_client
 
 from .common_utils import (
@@ -220,7 +220,7 @@ class Authenticator:
         for attempt in range(3):
             verbose_logger.debug("Access token acquisition attempt %s/3", attempt + 1)
             try:
-                access_token = self._login()
+                access_token = wait_for_a_human(self._login)
                 try:
                     with open(self.access_token_file, "w") as f:
                         f.write(access_token)

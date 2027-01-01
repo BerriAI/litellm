@@ -5,24 +5,12 @@ import { Bar, BarChart, CartesianGrid, XAxis, YAxis } from "recharts";
 import { type ChartConfig, ChartContainer, ChartTooltip, ChartTooltipContent } from "@/components/ui/chart";
 import i18n from "@/i18n/i18n";
 import { cn } from "@/lib/cva.config";
+import { stackedUsageColor } from "./stackedUsagePalette";
+
+export { STACKED_USAGE_PALETTE, stackedUsageColor } from "./stackedUsagePalette";
 
 const LOG_SCALE_DOMAIN: [number, "auto"] = [1, "auto"];
 const LINEAR_SCALE_DOMAIN: [number, "auto"] = [0, "auto"];
-
-export const STACKED_USAGE_PALETTE = [
-  "#ec4899",
-  "#a855f7",
-  "#f59e0b",
-  "#3b82f6",
-  "#10b981",
-  "#ef4444",
-  "#14b8a6",
-  "#84cc16",
-  "#6366f1",
-  "#f97316",
-] as const;
-
-export const stackedUsageColor = (index: number) => STACKED_USAGE_PALETTE[index % STACKED_USAGE_PALETTE.length];
 
 export type StackedUsageScale = "linear" | "log";
 
@@ -42,6 +30,9 @@ export interface StackedUsageChartProps {
   totalFor?: (xValue: string) => number | undefined;
   totalLabel?: string;
   scale?: StackedUsageScale;
+  allowDecimals?: boolean;
+  yAxisWidth?: number;
+  evenXTicks?: boolean;
   className?: string;
 }
 
@@ -82,6 +73,9 @@ export function StackedUsageChart({
   totalFor,
   totalLabel = i18n.t("shared.charts.stackedUsageChart.total"),
   scale = "linear",
+  allowDecimals = true,
+  yAxisWidth,
+  evenXTicks = false,
   className,
 }: StackedUsageChartProps) {
   const fill = (index: number) => colors?.[index] ?? stackedUsageColor(index);
@@ -97,19 +91,22 @@ export function StackedUsageChart({
 
   return (
     <ChartContainer config={config} className={cn("aspect-auto h-[380px] w-full", className)}>
-      <BarChart data={[...data]} margin={{ left: 8, right: 8 }} barCategoryGap="15%" maxBarSize={64}>
+      <BarChart data={[...data]} margin={{ top: 10, left: 8, right: 8 }} barCategoryGap="15%" maxBarSize={64}>
         <CartesianGrid vertical={false} />
         <XAxis
           dataKey={xKey}
           tickLine={false}
           axisLine={false}
-          minTickGap={48}
+          minTickGap={evenXTicks ? 32 : 48}
+          interval={evenXTicks ? "equidistantPreserveStart" : "preserveEnd"}
           tickFormatter={(value) => xLabel(String(value))}
         />
         <YAxis
           scale={scale}
+          width={yAxisWidth}
           domain={scale === "log" ? LOG_SCALE_DOMAIN : LINEAR_SCALE_DOMAIN}
           allowDataOverflow
+          allowDecimals={allowDecimals}
           tickLine={false}
           axisLine={false}
           tickFormatter={(value) => format(Number(value))}
@@ -117,7 +114,7 @@ export function StackedUsageChart({
         <ChartTooltip
           content={
             <ChartTooltipContent
-              className="min-w-48"
+              className="min-w-48 [&_div:empty]:hidden"
               labelFormatter={tooltipHeader}
               formatter={(value, _name, item) => (
                 <StackedUsageTooltipRow

@@ -1,3 +1,4 @@
+import asyncio
 import copy
 import itertools
 import json
@@ -23,8 +24,10 @@ from litellm.integrations.anthropic_cache_control_hook import (
     EXTERNAL_BREAKPOINTS_STAMP,
     AnthropicCacheControlHook,
     configured_injection_points,
+    deployment_prompt_cache_breakpoint_support,
     supports_openai_prompt_cache_breakpoint,
 )
+from litellm.integrations.custom_secret_manager import CustomSecretManager
 from litellm.litellm_core_utils.model_cost_table import publish
 from litellm.litellm_core_utils.prompt_templates.factory import (
     _convert_to_bedrock_tool_call_invoke,
@@ -33,6 +36,7 @@ from litellm.litellm_core_utils.prompt_templates.factory import (
 from litellm.llms.anthropic.chat.transformation import AnthropicConfig
 from litellm.llms.custom_httpx.http_handler import AsyncHTTPHandler
 from litellm.types.llms.openai import AllMessageValues, ChatCompletionAssistantToolCall
+from litellm.types.secret_managers.main import KeyManagementSettings, KeyManagementSystem
 from litellm.types.utils import ChatCompletionMessageToolCall, LlmProviders, Message
 from litellm.utils import ProviderConfigManager
 
@@ -42,6 +46,32 @@ def _no_openai_api_base_override(monkeypatch):
     monkeypatch.delenv("OPENAI_BASE_URL", raising=False)
     monkeypatch.delenv("OPENAI_API_BASE", raising=False)
     monkeypatch.setattr(litellm, "api_base", None)
+
+
+class _StoredSecrets(CustomSecretManager):
+    def __init__(self, secrets: Mapping[str, str]) -> None:
+        super().__init__(secret_manager_name="stored-secrets")
+        self.secrets: Final = secrets
+        self.reads: list[str] = []
+
+    async def async_read_secret(
+        self, secret_name: str, optional_params: Mapping[str, object] | None = None, timeout: object = None
+    ) -> str | None:
+        return self.sync_read_secret(secret_name, optional_params, timeout)
+
+    def sync_read_secret(
+        self, secret_name: str, optional_params: Mapping[str, object] | None = None, timeout: object = None
+    ) -> str | None:
+        self.reads.append(secret_name)
+        return self.secrets.get(secret_name)
+
+
+def _use_secret_manager(monkeypatch: pytest.MonkeyPatch, secrets: Mapping[str, str]) -> _StoredSecrets:
+    manager: Final = _StoredSecrets(secrets)
+    monkeypatch.setattr(litellm, "secret_manager_client", manager)
+    monkeypatch.setattr(litellm, "_key_management_system", KeyManagementSystem.CUSTOM)
+    monkeypatch.setattr(litellm, "_key_management_settings", KeyManagementSettings(access_mode="read_only"))
+    return manager
 
 
 def _rendered_log_message(call):
@@ -2449,6 +2479,73 @@ class TestEnableAnthropicPromptCaching:
         assert self._points(model=qualified, provider=None) == []
         assert AnthropicCacheControlHook.messages_with_default_injections(self.MESSAGES, [qualified]) == self.MESSAGES
 
+    @pytest.mark.parametrize(
+        ("model_info", "expected_indexes"),
+        [
+            pytest.param({"base_model": "anthropic.claude-qa-cached"}, [None, -1], id="claude-base-model-that-caches"),
+            pytest.param(
+                {"base_model": "anthropic.claude-qa-uncached", "supports_prompt_caching": True},
+                [None, -1],
+                id="claude-base-model-declared-caching",
+            ),
+            pytest.param({"base_model": "anthropic.claude-qa-uncached"}, [], id="claude-base-model-without-caching"),
+            pytest.param(
+                {"base_model": "anthropic.claude-qa-cached", "supports_prompt_caching": False},
+                [],
+                id="claude-base-model-declared-not-caching",
+            ),
+            pytest.param({"base_model": "amazon.nova-qa-cached"}, [], id="non-claude-base-model"),
+            pytest.param({"supports_prompt_caching": True}, [], id="no-base-model"),
+        ],
+    )
+    @pytest.mark.parametrize("infer_provider", [False, True])
+    def test_bedrock_application_inference_profile_is_identified_by_its_base_model(
+        self, monkeypatch, local_model_cost_map, model_info, expected_indexes, infer_provider
+    ):
+        for name, cached in (
+            ("anthropic.claude-qa-cached", True),
+            ("anthropic.claude-qa-uncached", False),
+            ("amazon.nova-qa-cached", True),
+        ):
+            monkeypatch.setitem(
+                litellm.model_cost,
+                name,
+                {"litellm_provider": "bedrock", "mode": "chat", "supports_prompt_caching": cached},
+            )
+        monkeypatch.setattr(litellm, "enable_anthropic_prompt_caching", True)
+        profile = "arn:aws:bedrock:us-east-1:123456789012:application-inference-profile/opaque"
+
+        points = AnthropicCacheControlHook.get_default_injection_points(
+            messages=copy.deepcopy(self.MESSAGES),
+            system=None,
+            model=f"bedrock/{profile}" if infer_provider else profile,
+            custom_llm_provider=None if infer_provider else "bedrock",
+            model_info=model_info,
+        )
+
+        assert [point["index"] for point in points] == expected_indexes, points
+
+    @pytest.mark.parametrize("provider", ["anthropic", "vertex_ai", "azure_ai"])
+    def test_base_model_does_not_turn_on_auto_caching_outside_bedrock(
+        self, monkeypatch, local_model_cost_map, provider
+    ):
+        monkeypatch.setitem(
+            litellm.model_cost,
+            "claude-qa-cached",
+            {"litellm_provider": provider, "mode": "chat", "supports_prompt_caching": True},
+        )
+        monkeypatch.setattr(litellm, "enable_anthropic_prompt_caching", True)
+
+        points = AnthropicCacheControlHook.get_default_injection_points(
+            messages=copy.deepcopy(self.MESSAGES),
+            system=None,
+            model="opaque-deployment",
+            custom_llm_provider=provider,
+            model_info={"base_model": "claude-qa-cached"},
+        )
+
+        assert points == []
+
     @pytest.mark.parametrize("provider", ["vertex_ai", "azure_ai"])
     @pytest.mark.parametrize("client_control", ["none", "message", "system", "tool", "function", "top_level"])
     @pytest.mark.parametrize("envelope", ["request", "extra_body"])
@@ -3608,6 +3705,33 @@ class TestOpenAIPromptCacheBreakpoint:
         assert supports_openai_prompt_cache_breakpoint(model) is expected
 
     @pytest.mark.parametrize(
+        "deployment,expected",
+        [
+            ("gpt-35-turbo", False),
+            ("gpt-35-turbo-16k", False),
+            ("gpt-41-mini", False),
+            ("gpt-45-preview", False),
+            ("gpt-54", False),
+            ("gpt-55", False),
+            ("gpt-56", True),
+            ("gpt-61-sol", True),
+            ("gpt-6.1-sol", True),
+            ("gpt-5-6-sol", True),
+            ("gpt-5-4-mini", False),
+            ("gpt-5-10", False),
+            ("gpt-5-12", False),
+            ("gpt-5-50-ptu", False),
+            ("gpt-432k", None),
+        ],
+    )
+    def test_azure_deployment_name_support_truth_table(self, deployment, expected):
+        assert deployment_prompt_cache_breakpoint_support(deployment, "azure", {}) is expected
+
+    @pytest.mark.parametrize("model", ["gpt-5-10", "gpt-12", "gpt-41"])
+    def test_azure_deployment_name_rule_does_not_apply_to_openai(self, model):
+        assert deployment_prompt_cache_breakpoint_support(model, "openai", {}) is True
+
+    @pytest.mark.parametrize(
         "model,provider,expected",
         [
             ("openai/gpt-5.6", None, True),
@@ -4064,6 +4188,25 @@ class TestChatPathProviderStamp:
         out, params = self._seed_and_run("gpt-5.6", None)
         assert out[0] == self.ANTHROPIC_STYLE
         assert "prompt_cache_options" not in params
+
+    @pytest.mark.parametrize("secret_name", ["OPENAI_BASE_URL", "OPENAI_API_BASE"])
+    def test_secret_manager_api_base_override_keeps_anthropic_style_markers(self, monkeypatch, secret_name):
+        _use_secret_manager(monkeypatch, {secret_name: self.CUSTOM_API_BASE})
+        out, params = self._seed_and_run("gpt-5.6", None)
+        assert out[0] == self.ANTHROPIC_STYLE
+        assert "prompt_cache_options" not in params
+
+    def test_secret_manager_openai_api_base_uses_openai_dialect(self, monkeypatch):
+        _use_secret_manager(monkeypatch, {"OPENAI_BASE_URL": "https://eu.api.openai.com/v1"})
+        out, params = self._seed_and_run("gpt-5.6", None)
+        assert out[0]["content"] == self.OPENAI_STYLE
+        assert params["prompt_cache_options"] == {"mode": "implicit"}
+
+    def test_request_api_base_asks_the_secret_manager_nothing(self, monkeypatch):
+        manager: Final = _use_secret_manager(monkeypatch, {"OPENAI_BASE_URL": self.CUSTOM_API_BASE})
+        out, _ = self._seed_and_run("gpt-5.6", None, api_base="https://api.openai.com/v1")
+        assert out[0]["content"] == self.OPENAI_STYLE
+        assert {"OPENAI_BASE_URL", "OPENAI_API_BASE"}.isdisjoint(manager.reads)
 
     def test_global_litellm_api_base_keeps_anthropic_style_markers(self, monkeypatch):
         monkeypatch.setattr(litellm, "api_base", self.CUSTOM_API_BASE)

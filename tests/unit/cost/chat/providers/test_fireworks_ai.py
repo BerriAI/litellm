@@ -13,8 +13,12 @@ from litellm.cost.shared.token_cost import (
     get_token_type_cost_breakdown,
 )
 from litellm.cost.chat.providers.fireworks_ai import cost_per_token
+from litellm.cost.dispatch import cost_per_token as dispatch_cost_per_token
+from litellm.cost.entry import response_cost_calculator
+from litellm.types.llms.openai import ResponseAPIUsage, ResponsesAPIResponse
 from litellm.types.utils import (
     CompletionTokensDetailsWrapper,
+    ModelResponse,
     OffPeakPricing,
     PromptTokensDetailsWrapper,
     Usage,
@@ -52,6 +56,129 @@ def test_warm_call_cheaper_than_cold_call():
     warm_prompt_cost, _ = cost_per_token(model=MODEL, usage=_usage(prompt_tokens, 7020, completion_tokens))
 
     assert warm_prompt_cost < cold_prompt_cost
+
+
+PRIORITY_MODEL = "accounts/fireworks/models/priority-tier-test"
+
+
+@pytest.mark.parametrize(
+    ("service_tier", "input_cost", "cache_read_cost", "output_cost"),
+    [
+        (None, 1e-07, 1e-08, 4e-07),
+        ("priority", 3e-07, 5e-08, 9e-07),
+        ("Priority", 3e-07, 5e-08, 9e-07),
+    ],
+)
+def test_a_priority_tier_call_is_billed_at_the_rows_priority_rates(
+    service_tier: str | None, input_cost: float, cache_read_cost: float, output_cost: float
+):
+    """Regression: a Fireworks call served on the priority tier was billed at the standard rates."""
+    litellm.model_cost = {  # test-quality-ok: the restore_model_cost fixture returns litellm.model_cost to the original object after each test
+        **litellm.model_cost,
+        f"fireworks_ai/{PRIORITY_MODEL}": {
+            "litellm_provider": "fireworks_ai",
+            "mode": "chat",
+            "input_cost_per_token": 1e-07,
+            "cache_read_input_token_cost": 1e-08,
+            "output_cost_per_token": 4e-07,
+            "input_cost_per_token_priority": 3e-07,
+            "cache_read_input_token_cost_priority": 5e-08,
+            "output_cost_per_token_priority": 9e-07,
+        },
+    }
+
+    prompt_cost, completion_cost = dispatch_cost_per_token(
+        model=PRIORITY_MODEL,
+        custom_llm_provider="fireworks_ai",
+        usage_object=_usage(prompt_tokens=1000, cached_tokens=300, completion_tokens=200),
+        service_tier=service_tier,
+    )
+
+    assert math.isclose(prompt_cost, (700 * input_cost) + (300 * cache_read_cost), rel_tol=1e-10)
+    assert math.isclose(completion_cost, 200 * output_cost, rel_tol=1e-10)
+
+
+PRIORITY_TIER_ROW: Final = {
+    "litellm_provider": "fireworks_ai",
+    "mode": "chat",
+    "input_cost_per_token": 1e-07,
+    "output_cost_per_token": 4e-07,
+    "input_cost_per_token_priority": 3e-07,
+    "output_cost_per_token_priority": 9e-07,
+}
+STANDARD_COST: Final = (1000 * 1e-07) + (200 * 4e-07)
+PRIORITY_COST: Final = (1000 * 3e-07) + (200 * 9e-07)
+
+
+@pytest.mark.parametrize(
+    ("call_type", "requested_tier", "served_tier", "expected_cost"),
+    [
+        ("aresponses", "priority", None, STANDARD_COST),
+        ("responses", "priority", None, STANDARD_COST),
+        ("aresponses", None, None, STANDARD_COST),
+        ("aresponses", "priority", "priority", PRIORITY_COST),
+        ("acompletion", "priority", None, PRIORITY_COST),
+        ("acompletion", "priority", "priority", PRIORITY_COST),
+        ("acompletion", None, None, STANDARD_COST),
+    ],
+)
+def test_a_responses_call_that_only_requested_priority_is_billed_at_the_standard_rates(
+    call_type: str, requested_tier: str | None, served_tier: str | None, expected_cost: float
+):
+    """Regression: Fireworks rates a Responses API call at the standard tier even when the request asks for
+    priority, and its response names no tier, but the call was billed at the priority rates."""
+    litellm.model_cost = {  # test-quality-ok: the restore_model_cost fixture returns litellm.model_cost to the original object after each test
+        **litellm.model_cost,
+        f"fireworks_ai/{PRIORITY_MODEL}": PRIORITY_TIER_ROW,
+    }
+    response: Final = (
+        ResponsesAPIResponse(
+            id="resp_test",
+            created_at=1700000000,
+            output=[],
+            model=PRIORITY_MODEL,
+            service_tier=served_tier,
+            usage=ResponseAPIUsage(input_tokens=1000, output_tokens=200, total_tokens=1200),
+        )
+        if call_type in ("responses", "aresponses")
+        else ModelResponse(
+            model=PRIORITY_MODEL,
+            service_tier=served_tier,
+            usage=Usage(prompt_tokens=1000, completion_tokens=200, total_tokens=1200),
+        )
+    )
+
+    cost: Final = response_cost_calculator(
+        response_object=response,
+        model=f"fireworks_ai/{PRIORITY_MODEL}",
+        custom_llm_provider="fireworks_ai",
+        call_type=call_type,
+        optional_params={} if requested_tier is None else {"service_tier": requested_tier},
+    )
+
+    assert math.isclose(cost, expected_cost, rel_tol=1e-10), f"{call_type} requested={requested_tier} served={served_tier}"
+
+
+@pytest.mark.parametrize("hidden_provider", ["fireworks_ai", None])
+def test_a_responses_call_priced_from_the_response_alone_is_billed_at_the_standard_rates(hidden_provider: str | None):
+    """`completion_cost` given only the response and the request's priority tier finds Fireworks from the
+    response, so it must not bill the requested tier either."""
+    litellm.model_cost = {  # test-quality-ok: the restore_model_cost fixture returns litellm.model_cost to the original object after each test
+        **litellm.model_cost,
+        f"fireworks_ai/{PRIORITY_MODEL}": PRIORITY_TIER_ROW,
+    }
+    response: Final = ResponsesAPIResponse(
+        id="resp_test",
+        created_at=1700000000,
+        output=[],
+        model=f"fireworks_ai/{PRIORITY_MODEL}",
+        usage=ResponseAPIUsage(input_tokens=1000, output_tokens=200, total_tokens=1200),
+    )
+    response._hidden_params = {} if hidden_provider is None else {"custom_llm_provider": hidden_provider}
+
+    cost: Final = litellm.completion_cost(completion_response=response, optional_params={"service_tier": "priority"})
+
+    assert math.isclose(cost, STANDARD_COST, rel_tol=1e-10), f"hidden provider {hidden_provider}"
 
 
 OFF_PEAK_MODEL = "accounts/fireworks/models/off-peak-test"

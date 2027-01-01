@@ -257,7 +257,7 @@ def test_redis_semantic_cache_set_cache_stores_cache_key_filter(monkeypatch):
 
         redis_semantic_cache.llmcache.store.assert_called_once_with(
             "What is the capital of France?",
-            "{'content': 'Paris'}",
+            '{"content": "Paris"}',
             vector=[0.1, 0.2, 0.3],
             filters={RedisSemanticCache.CACHE_KEY_FIELD_NAME: "test_key"},
             ttl=60,
@@ -689,7 +689,7 @@ async def test_redis_semantic_cache_async_set_cache_stores_cache_key_filter(
 
         redis_semantic_cache.llmcache.astore.assert_called_once_with(
             "What is the capital of France?",
-            "{'content': 'Paris'}",
+            '{"content": "Paris"}',
             vector=[0.1, 0.2, 0.3],
             filters={RedisSemanticCache.CACHE_KEY_FIELD_NAME: "test_key"},
             ttl=60,
@@ -715,7 +715,7 @@ def test_redis_semantic_cache_set_cache_uses_responses_string_input():
 
     redis_semantic_cache.llmcache.store.assert_called_once_with(
         "What is the capital of France?",
-        "{'content': 'Paris'}",
+        '{"content": "Paris"}',
         vector=[0.1, 0.2, 0.3],
         filters={RedisSemanticCache.CACHE_KEY_FIELD_NAME: "test_key"},
     )
@@ -791,7 +791,7 @@ def test_redis_semantic_cache_set_cache_flattens_structured_responses_input():
 
     redis_semantic_cache.llmcache.store.assert_called_once_with(
         "What is the capital of France?\nAnswer briefly.",
-        "{'content': 'Paris'}",
+        '{"content": "Paris"}',
         vector=[0.1, 0.2, 0.3],
         filters={RedisSemanticCache.CACHE_KEY_FIELD_NAME: "test_key"},
     )
@@ -998,7 +998,7 @@ async def test_redis_semantic_cache_async_paths_use_responses_string_input():
 
     redis_semantic_cache.llmcache.astore.assert_called_once_with(
         "What is the capital of France?",
-        "{'content': 'Paris'}",
+        '{"content": "Paris"}',
         vector=[0.1, 0.2, 0.3],
         filters={RedisSemanticCache.CACHE_KEY_FIELD_NAME: "test_key"},
     )
@@ -1263,7 +1263,7 @@ def test_redis_sync_set_cache_passes_precomputed_vector():
     cache._get_embedding.assert_called_once()
     cache.llmcache.store.assert_called_once_with(
         "What is the capital of France?",
-        "{'content': 'Paris'}",
+        '{"content": "Paris"}',
         vector=[0.1, 0.2, 0.3],
         filters={RedisSemanticCache.CACHE_KEY_FIELD_NAME: "test_key"},
     )
@@ -1306,7 +1306,7 @@ def test_redis_sync_get_cache_passes_precomputed_vector():
 
 
 @pytest.mark.asyncio
-async def test_redis_async_embedding_forwards_full_metadata(monkeypatch):
+async def test_redis_async_embedding_forwards_metadata_without_log_record_ids(monkeypatch):
     import types
 
     from litellm.caching.redis_semantic_cache import RedisSemanticCache
@@ -1324,13 +1324,22 @@ async def test_redis_async_embedding_forwards_full_metadata(monkeypatch):
 
     await cache._get_async_embedding(
         "hello",
-        metadata={"user_api_key": "sk-x", "user_api_key_team_id": "team-1"},
+        metadata={
+            "user_api_key": "sk-x",
+            "user_api_key_team_id": "team-1",
+            "trace_id": "trace-1",
+            "generation_id": "gen-1",
+            "run_id": "run-1",
+        },
     )
 
     md = router.aembedding.call_args.kwargs["metadata"]
     assert md["user_api_key"] == "sk-x"
     assert md["user_api_key_team_id"] == "team-1"  # FAILS today: team_id is dropped
     assert md["semantic-cache-embedding"] is True
+    assert md["trace_id"] == "trace-1"
+    assert "generation_id" not in md
+    assert "run_id" not in md
 
 
 LONG_PROMPT = " ".join(f"token{i}" for i in range(300))

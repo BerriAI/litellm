@@ -14,30 +14,41 @@ from __future__ import annotations
 
 import functools
 import json
-from collections.abc import AsyncGenerator, Awaitable, Callable, Generator, Mapping, Sequence
+from collections.abc import AsyncGenerator, Awaitable, Callable, Generator, Iterator, Mapping, Sequence
 from contextlib import asynccontextmanager, contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Final, Literal, TypeAlias
+from weakref import WeakKeyDictionary
 
 import anyio
 import anyio.to_thread
 from opentelemetry.sdk.trace import ReadableSpan, SpanProcessor
-from opentelemetry.trace import Link, Span, SpanKind, Tracer, TracerProvider, get_current_span
+from opentelemetry.trace import (
+    INVALID_SPAN,
+    Link,
+    Span,
+    SpanKind,
+    Tracer,
+    TracerProvider,
+    get_current_span,
+    set_span_in_context,
+)
+from opentelemetry.util._decorator import (
+    _agnosticcontextmanager,  # pyright: ignore[reportPrivateUsage]  # the decorator the SDK Tracer uses for this method
+)
 from pydantic import TypeAdapter
 
 from litellm._logging import verbose_logger
 from litellm.integrations.langfuse.trace_id import resolve_trace_id
+from litellm.integrations.otel.model.config import caller_trace_id_in_tracestate, ignores_context_propagation
 from litellm.integrations.otel.model.semconv import LiteLLM
 from litellm.integrations.otel.model.utils import as_str_mapping
 
 if TYPE_CHECKING:
     from opentelemetry.context import Context
     from opentelemetry.sdk.trace import Span as SDKSpan
-    from opentelemetry.util._decorator import (
-        _AgnosticContextManager,  # pyright: ignore[reportPrivateUsage]  # the return type the Tracer ABC declares
-    )
     from opentelemetry.util.types import Attributes
     from starlette.types import Message, Receive, Scope
 
@@ -78,6 +89,10 @@ _NOT_NAMED: Final = TraceNaming()
 
 _pending_naming: Final[ContextVar[TraceNaming | None]] = ContextVar("litellm_otel_pending_naming", default=None)
 _request_started_ns: Final[ContextVar[int | None]] = ContextVar("litellm_otel_request_started_ns", default=None)
+_ignored_caller_traces: Final[WeakKeyDictionary[Span, int]] = WeakKeyDictionary()
+_untraced_ignored_caller: Final[ContextVar[int | None]] = ContextVar(
+    "litellm_otel_untraced_ignored_caller", default=None
+)
 
 _TRACE_HEADER_PREFIX: Final = "langfuse_"
 _TRACE_KEY: Final = "trace_id"
@@ -95,13 +110,20 @@ _DECODED_BODY: Final = TypeAdapter(object)
 
 class LookaheadBudget:
     """The bytes all of a worker's lookaheads hold at once, bodies read and bodies decoded alike. A request that
-    finds it spent names no trace instead of waiting, so no request queues behind another before auth."""
+    finds it spent names no trace instead of waiting, so no request queues behind another before auth. Decoded
+    bodies kept for the app are given back, oldest first, whenever another request needs their room."""
 
     def __init__(self, max_bytes: int = _MAX_LOOKAHEAD_BYTES_IN_FLIGHT) -> None:
         self.max_bytes: Final = max_bytes
         self.held_bytes = 0
+        self.keeping: Final[dict[_Hold, None]] = {}  # mutable-ok: kept bodies join and leave as requests come and go
 
     def try_hold(self, size: int) -> bool:
+        if self.held_bytes + size > self.max_bytes and self.held_bytes - self.kept_bytes() + size <= self.max_bytes:
+            for keeper in tuple(self.keeping):
+                keeper.give_back_kept()
+                if self.held_bytes + size <= self.max_bytes:
+                    break
         if self.held_bytes + size > self.max_bytes:
             return False
         self.held_bytes += size
@@ -110,6 +132,9 @@ class LookaheadBudget:
     def release(self, size: int) -> None:
         self.held_bytes -= size
 
+    def kept_bytes(self) -> int:
+        return sum(keeper.kept_size for keeper in self.keeping)
+
 
 class _Hold:
     """One request's share of the budget, given back once the app takes the body or the request ends."""
@@ -117,6 +142,8 @@ class _Hold:
     def __init__(self, budget: LookaheadBudget) -> None:
         self.budget: Final = budget
         self.size = 0
+        self.kept_size = 0
+        self.drop_kept: Callable[[], None] | None = None
 
     def grow(self, size: int) -> bool:
         if not self.budget.try_hold(size):
@@ -124,9 +151,31 @@ class _Hold:
         self.size += size
         return True
 
+    def keep(self, size: int, drop: Callable[[], None]) -> bool:
+        """Hold ``size`` bytes the request can do without, which ``drop`` frees when another request needs them."""
+        if not self.grow(size):
+            return False
+        self.kept_size = size
+        self.drop_kept = drop
+        self.budget.keeping[self] = None
+        return True
+
+    def give_back_kept(self) -> None:
+        drop: Final = self.drop_kept
+        if drop is not None:
+            drop()
+        self.budget.keeping.pop(self, None)
+        self.budget.release(self.kept_size)
+        self.size -= self.kept_size
+        self.kept_size = 0
+        self.drop_kept = None
+
     def release(self) -> None:
+        self.budget.keeping.pop(self, None)
         self.budget.release(self.size)
         self.size = 0
+        self.kept_size = 0
+        self.drop_kept = None
 
 
 class NamedTraceSpanProcessor(SpanProcessor):
@@ -226,9 +275,9 @@ class _ArrivalTimedTracer(Tracer):
         record_exception: bool = True,
         set_status_on_exception: bool = True,
     ) -> Span:
-        return self.tracer.start_span(
+        span: Final = self.tracer.start_span(
             name,
-            context,
+            _server_span_context(kind, context),
             kind,
             attributes,
             links,
@@ -236,7 +285,10 @@ class _ArrivalTimedTracer(Tracer):
             record_exception,
             set_status_on_exception,
         )
+        _remember_ignored_caller(kind, context, span)
+        return span
 
+    @_agnosticcontextmanager
     def start_as_current_span(
         self,
         name: str,
@@ -248,10 +300,10 @@ class _ArrivalTimedTracer(Tracer):
         record_exception: bool = True,
         set_status_on_exception: bool = True,
         end_on_exit: bool = True,
-    ) -> _AgnosticContextManager[Span]:
-        return self.tracer.start_as_current_span(
+    ) -> Iterator[Span]:
+        with self.tracer.start_as_current_span(
             name,
-            context,
+            _server_span_context(kind, context),
             kind,
             attributes,
             links,
@@ -259,11 +311,45 @@ class _ArrivalTimedTracer(Tracer):
             record_exception,
             set_status_on_exception,
             end_on_exit,
-        )
+        ) as span:
+            _remember_ignored_caller(kind, context, span)
+            yield span
 
 
 def _arrival(kind: SpanKind, start_time: int | None) -> int | None:
     return _request_started_ns.get() if kind is SpanKind.SERVER and start_time is None else start_time
+
+
+def _server_span_context(kind: SpanKind, context: Context | None) -> Context | None:
+    """``context`` without the caller's span for a server span when the proxy ignores context propagation."""
+    if kind is SpanKind.SERVER and ignores_context_propagation():
+        return set_span_in_context(INVALID_SPAN, context)
+    return context
+
+
+def _remember_ignored_caller(kind: SpanKind, context: Context | None, span: Span) -> None:
+    if kind is not SpanKind.SERVER or not ignores_context_propagation():
+        return
+    caller: Final = get_current_span(context).get_span_context()
+    if not caller.is_valid:
+        return
+    carried: Final = caller_trace_id_in_tracestate(caller.trace_state.to_header())
+    trace_id: Final = caller.trace_id if carried is None else int(carried, 16)
+    if span.get_span_context().is_valid:
+        _ignored_caller_traces[span] = trace_id
+    else:
+        _untraced_ignored_caller.set(trace_id)
+
+
+def ignored_caller_trace_id(span: object) -> int | None:
+    """The trace id of the caller's context that the request's server span, started while the proxy ignores context
+    propagation, did not continue: the one remembered for ``span``, else for the server span whose trace ``span`` is
+    in, else, when ``span`` is no span tracing recorded, the one this request's untraced server span ignored."""
+    if not isinstance(span, Span) or not span.get_span_context().is_valid:
+        return _untraced_ignored_caller.get()
+    server: Final = get_current_span()
+    in_server_trace: Final = server.get_span_context().trace_id == span.get_span_context().trace_id
+    return _ignored_caller_traces.get(span, _ignored_caller_traces.get(server) if in_server_trace else None)
 
 
 def forget_named_trace() -> None:
@@ -280,7 +366,10 @@ def sdk_named_trace_id(litellm_params: Mapping[str, object]) -> int | None:
 
 
 def _continues_a_trace(scope: Scope) -> bool:
-    """Whether the request's propagation headers carry a valid trace, read the way its server span reads them."""
+    """Whether the request's propagation headers carry a valid trace its server span continues, read the way the
+    server span reads them."""
+    if ignores_context_propagation():
+        return False
     from opentelemetry import propagate, trace
     from opentelemetry.instrumentation.asgi import (  # pyright: ignore[reportMissingTypeStubs]  # upstream ships no py.typed marker
         asgi_getter,
@@ -531,7 +620,16 @@ async def _read_named_trace(
         decoded: Final = await anyio.to_thread.run_sync(_decoded, coding, sent, limit)
         if isinstance(decoded, str):
             return _unread(headers, route, decoded), replay
-        return await _body_named(kind, scope, headers, decoded), replay
+        body, whole = decoded
+        if whole and ignores_context_propagation():
+            from litellm.proxy.middleware.request_body_decompression_middleware import (
+                drop_decoded_ahead,
+                keep_decoded_ahead,
+            )
+
+            if hold.keep(len(body), lambda: drop_decoded_ahead(scope)):
+                keep_decoded_ahead(scope, sent, body)
+        return await _body_named(kind, scope, headers, body), replay
     finally:
         hold.budget.release(limit)
 
@@ -542,8 +640,9 @@ def _decoded_limit(sent: bytes, cap: int) -> int:
     return min(cap, len(sent) * MAX_REQUEST_BODY_DECOMPRESSION_RATIO)
 
 
-def _decoded(coding: str, sent: bytes, limit: int) -> bytes | SkipReason:
-    """A body sent with a ``Content-Encoding``, which the proxy only decodes further in, else why it was not read.
+def _decoded(coding: str, sent: bytes, limit: int) -> tuple[bytes, bool] | SkipReason:
+    """A body sent with a ``Content-Encoding``, which the proxy only decodes further in, and whether that decoding
+    can reuse it since it decoded whole with nothing after its end, else why it was not read.
 
     This runs ahead of the proxy's own decoding and the memory it budgets for it, so a body is decoded to at most
     ``limit``, which the caller holds in the lookahead budget. One that is larger, damaged or in a coding the proxy
@@ -558,7 +657,7 @@ def _decoded(coding: str, sent: bytes, limit: int) -> bytes | SkipReason:
     name: Final = CODING_ALIASES.get(coding, coding)
     starts_encoded: Final = CODING_SIGNATURES.get(name)
     if starts_encoded is not None and not starts_encoded(sent):
-        return sent
+        return sent, False
     codec: Final = AVAILABLE_CODECS.get(name)
     if codec is None:
         return "unknown_encoding"
@@ -569,7 +668,7 @@ def _decoded(coding: str, sent: bytes, limit: int) -> bytes | SkipReason:
         return "undecodable"
     if not decompressor.eof or len(decoded) > limit:
         return "decoded_too_large"
-    return decoded
+    return decoded, not decompressor.unused_data
 
 
 def _declared_length(headers: Mapping[str, str]) -> int:

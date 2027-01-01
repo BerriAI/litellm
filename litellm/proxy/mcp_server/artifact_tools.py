@@ -461,6 +461,20 @@ def _resolve_artifact_tool_name(name: str, builtin: BuiltinArtifactsServer | Non
     )
 
 
+def _hidden_by_config() -> bool:
+    from litellm.proxy import proxy_server
+
+    return service.artifacts_disabled_by_config(proxy_server.current_general_settings())
+
+
+def is_hidden_builtin_artifacts(server: object) -> bool:
+    return isinstance(server, BuiltinArtifactsServer) and _hidden_by_config()
+
+
+def is_hidden_builtin_artifacts_server(server_id: str) -> bool:
+    return server_id == ARTIFACTS_MCP_ID and _hidden_by_config() and _registered_artifacts_server() is not None
+
+
 async def builtin_artifact_tools_for_caller(
     user_api_key_auth: UserAPIKeyAuth | None,
 ) -> tuple[Tool, ...]:
@@ -468,7 +482,7 @@ async def builtin_artifact_tools_for_caller(
     (e.g., dashboard tool preview), returns all artifact tools; when called by an MCP client,
     requires caller access and applies any per-tool restrictions."""
     builtin: Final = configured_artifacts_server()
-    if builtin is None:
+    if builtin is None or _hidden_by_config():
         return ()
     if user_api_key_auth is None:
         return _tools()
@@ -550,17 +564,25 @@ async def artifact_tool_definitions(
     user_api_key_auth: UserAPIKeyAuth | None, scoped_to: Sequence[str] | None = None
 ) -> tuple[Tool, ...]:
     """The artifact tools to add to this caller's listing, subject to the caller's MCP grants."""
+    if _hidden_by_config():
+        return ()
+    return await granted_artifact_tools(user_api_key_auth, scoped_to)
+
+
+async def granted_artifact_tools(
+    user_api_key_auth: UserAPIKeyAuth | None, scoped_to: Sequence[str] | None = None
+) -> tuple[Tool, ...]:
+    """The artifact tools the caller's MCP grants cover, including when the config keeps them out of listings."""
     if user_api_key_auth is None or not await caller_may_use_artifacts(user_api_key_auth, scoped_to):
         return ()
     return await _allowed_tools(user_api_key_auth, _registered_artifacts_server())
 
 
 def artifact_url(artifact_id: str) -> str:
-    """The dashboard page that shows the artifact: under ``PROXY_BASE_URL`` when set, else under the base URL of
-    the MCP request being served."""
     from litellm.proxy.mcp_server.server import active_gateway_base_url
+    from litellm.proxy.utils import get_custom_url
 
-    return f"{active_gateway_base_url().rstrip('/')}/ui/artifact?id={quote(artifact_id, safe='')}"
+    return get_custom_url(active_gateway_base_url(), route=f"ui/artifact?id={quote(artifact_id, safe='')}")
 
 
 def _result(text: str, *, is_error: bool = False) -> CallToolResult:

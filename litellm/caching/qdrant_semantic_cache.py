@@ -44,7 +44,7 @@ from ._embedding_router import (
     resolve_embedding_timeout,
     truncate_embedding_input,
 )
-from .base_cache import BaseCache
+from .base_cache import BaseCache, semantic_cache_entry_text
 
 _WAIT_FOR_INDEXING: Final = MappingProxyType({"wait": "true"})
 _EMBEDDING_VECTOR: Final = TypeAdapter(object)
@@ -311,9 +311,6 @@ class QdrantSemanticCache(BaseCache):
         # get the embedding
         embedding: Final = _EMBEDDING_VECTOR.validate_python(embedding_response["data"][0]["embedding"])
 
-        value = str(value)
-        assert isinstance(value, str)
-
         data: Final = {
             "points": [
                 {
@@ -322,7 +319,7 @@ class QdrantSemanticCache(BaseCache):
                     "payload": {
                         self.CACHE_KEY_FIELD_NAME: str(key),
                         "text": prompt,
-                        "response": value,
+                        "response": semantic_cache_entry_text(value),
                     },
                 },
             ]
@@ -420,9 +417,6 @@ class QdrantSemanticCache(BaseCache):
         # get the embedding
         embedding: Final = _EMBEDDING_VECTOR.validate_python(embedding_response["data"][0]["embedding"])
 
-        value = str(value)
-        assert isinstance(value, str)
-
         data: Final = {
             "points": [
                 {
@@ -431,7 +425,7 @@ class QdrantSemanticCache(BaseCache):
                     "payload": {
                         self.CACHE_KEY_FIELD_NAME: str(key),
                         "text": prompt,
-                        "response": value,
+                        "response": semantic_cache_entry_text(value),
                     },
                 },
             ]
@@ -516,9 +510,6 @@ class QdrantSemanticCache(BaseCache):
         else:
             # cache miss !
             return None
-
-    async def _collection_info(self):
-        return self.collection_info
 
     async def async_set_cache_pipeline(self, cache_list: Iterable[Sequence[object]], **kwargs: object):
         tasks: Final = []

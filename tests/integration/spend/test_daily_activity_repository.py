@@ -525,6 +525,52 @@ async def test_tag_entity_rollups_bound_keys_and_preserve_full_scope_totals() ->
 
 
 @pytest.mark.asyncio
+async def test_tag_entity_rollups_return_only_the_highest_spend_tags_and_keep_full_totals() -> None:
+    async with _daily_activity_database(include_tag_activity=True) as database:
+        scope: Final = DailyActivityScope(
+            table=DailyActivityTable.TAG,
+            entity_id_field="tag",
+            entity_ids=None,
+            exclude_entity_ids=(),
+            api_keys=None,
+            start_date="2026-06-01",
+            end_date="2026-06-02",
+            model=None,
+            timezone_offset_minutes=None,
+        )
+        tag_spend: Final = _TAG_ROLLUP_METRICS_ADAPTER.validate_python(
+            await database.query_raw(
+                """
+                SELECT tag, '' AS date, SUM(spend)::float AS spend,
+                       SUM(api_requests)::bigint AS api_requests,
+                       SUM(prompt_tokens)::bigint AS prompt_tokens
+                FROM "LiteLLM_DailyTagSpend"
+                WHERE date >= $1 AND date <= $2
+                GROUP BY tag
+                ORDER BY SUM(spend) DESC
+                """,
+                "2026-06-01",
+                "2026-06-02",
+            )
+        )
+        assert len(tag_spend) == 4
+        assert len({row.spend for row in tag_spend}) == 4
+
+        response: Final = await get_daily_activity_aggregated(
+            _repository(database), scope, include_entity_breakdown=True, api_key_limit=3, entity_limit=2
+        )
+
+        assert set().union(*(day.breakdown.entities for day in response.results)) == {row.tag for row in tag_spend[:2]}
+
+        uncapped: Final = await get_daily_activity_aggregated(
+            _repository(database), scope, include_entity_breakdown=True, api_key_limit=3
+        )
+        assert set().union(*(day.breakdown.entities for day in uncapped.results)) == {row.tag for row in tag_spend}
+        assert isclose(response.metadata.total_spend, sum(row.spend for row in tag_spend), rel_tol=1e-9)
+        assert response.metadata.total_api_requests == sum(row.api_requests for row in tag_spend)
+
+
+@pytest.mark.asyncio
 async def test_key_pages_match_full_tag_ranking_and_aggregate_top_keys() -> None:
     async with _daily_activity_database(include_tag_activity=True) as database:
         scope: Final = DailyActivityScope(
@@ -633,6 +679,75 @@ async def test_top_api_key_rank_is_order_independent_for_float_ties() -> None:
             expected_keys,
         ), f"plain float SUM totals: {float_spends}"
         assert frozenset(row.api_key for row in key_page.rows) == expected_keys
+
+
+@pytest.mark.asyncio
+async def test_capped_tag_rollup_ranks_tags_by_exact_spend_when_float_sums_differ() -> None:
+    async with _daily_activity_database(include_tag_float_tie_activity=True) as database:
+        float_totals: Final = _TAG_ROLLUP_METRICS_ADAPTER.validate_python(
+            await database.query_raw(
+                """
+                SELECT tag, '' AS date, SUM(spend)::float AS spend,
+                       SUM(api_requests)::bigint AS api_requests,
+                       SUM(prompt_tokens)::bigint AS prompt_tokens
+                FROM "LiteLLM_DailyTagSpend"
+                WHERE date = $1
+                GROUP BY tag
+                """,
+                "2026-06-02",
+            )
+        )
+        float_spends: Final = MappingProxyType({row.tag: row.spend for row in float_totals})
+        assert float_spends["tag-tie-b"] > float_spends["tag-tie-a"]
+        assert {row.tag: row.api_requests for row in float_totals} == {"tag-tie-a": 2, "tag-tie-b": 2}
+
+        scope: Final = DailyActivityScope(
+            table=DailyActivityTable.TAG,
+            entity_id_field="tag",
+            entity_ids=None,
+            exclude_entity_ids=(),
+            api_keys=None,
+            start_date="2026-06-02",
+            end_date="2026-06-02",
+            model=None,
+            timezone_offset_minutes=None,
+        )
+        aggregate: Final = await _repository(database).aggregated(
+            scope, include_entity_breakdown=True, api_key_limit=1, entity_limit=1
+        )
+
+        assert frozenset(row.entity_id for row in aggregate.entity_rows or ()) == frozenset(("tag-tie-a",)), (
+            f"tags tied at 0.3 exact spend rank by name, plain float SUM totals: {dict(float_spends)}"
+        )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stored_spend", ["NaN", "Infinity", "1e300"])
+async def test_capped_tag_rollup_ranks_a_tag_with_unbounded_stored_spend_first(stored_spend: str) -> None:
+    async with _daily_activity_database(include_tag_float_tie_activity=True) as database:
+        await database.execute_raw(
+            """UPDATE "LiteLLM_DailyTagSpend" SET spend = $1::text::float8 WHERE tag = 'tag-tie-b' AND date = $2""",
+            stored_spend,
+            "2026-06-02",
+        )
+        scope: Final = DailyActivityScope(
+            table=DailyActivityTable.TAG,
+            entity_id_field="tag",
+            entity_ids=None,
+            exclude_entity_ids=(),
+            api_keys=None,
+            start_date="2026-06-02",
+            end_date="2026-06-02",
+            model=None,
+            timezone_offset_minutes=None,
+        )
+        aggregate: Final = await _repository(database).aggregated(
+            scope, include_entity_breakdown=True, api_key_limit=1, entity_limit=1
+        )
+
+        assert frozenset(row.entity_id for row in aggregate.entity_rows or ()) == frozenset(("tag-tie-b",)), (
+            f"a tag storing {stored_spend} spend ranks above finite spend, as a float sum ranks it"
+        )
 
 
 @pytest.mark.asyncio

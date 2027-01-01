@@ -75,12 +75,30 @@ That's it! The provider will be automatically loaded and available.
     // starts_background_runs marks a /v1/responses provider that answers a
     // background: true request with a queued run instead of the reply, so chat
     // completions bridged to it refuse background unless the call streams
+    // web_search_options_as_tool sends web_search_options as a
+    // {"type": "web_search"} tool next to the request's function tools
+    // web_search_sources_as_annotations turns each message.web_search source
+    // the answer cites as [n] or [n](url) into a url_citation annotation
+    // rejects_native_responses_websocket marks a /v1/responses provider that
+    // refuses OpenAI's native WebSocket handshake, so a Responses WebSocket
+    // session runs through LiteLLM's HTTP bridge instead
     "special_handling": {
       "convert_content_list_to_string": true
     },
 
     // Optional: Capabilities every model of this provider has, used when a
-    // model has no cost map row or its row leaves the field unset
+    // model has no cost map row or its row leaves the field unset. Tool params
+    // reach a chat model with no built-in cost map row unless
+    // supports_function_calling is false here. To drop them for one model, set
+    // model_info: {supports_function_calling: false} on its deployment, which
+    // covers every deployment of that model. On a wildcard deployment
+    // (model: <provider>/*) it covers every such model the wildcard matches. To
+    // drop them for one deployment
+    // only, set additional_drop_params: ["tools", "tool_choice",
+    // "parallel_tool_calls", "functions", "function_call"] in its
+    // litellm_params, though model info still reports tool support. A provider
+    // missing from the LlmProviders enum never filters params, so it sends
+    // tools either way
     "provider_info": {
       "supports_function_calling": true
     }
@@ -161,6 +179,20 @@ When some models are served at a different base URL than the rest, list them und
     "base_url": "https://api.example.com/v2",
     "model_base_urls": {
       "legacy-model": "https://api.example.com/v1"
+    }
+  }
+}
+```
+
+When the provider's `api_base_env` or a deployment's `api_base` names a host shared with non-chat routes, list the path each chat model needs under `model_api_paths`. LiteLLM adds it to whichever base wins, unless that base already ends with it, so `https://api.example.com` and `https://api.example.com/v1` both resolve to `https://api.example.com/v1`:
+
+```json
+{
+  "your_provider": {
+    "base_url": "https://api.example.com",
+    "api_base_env": "YOUR_PROVIDER_API_BASE",
+    "model_api_paths": {
+      "chat-model": "v1"
     }
   }
 }

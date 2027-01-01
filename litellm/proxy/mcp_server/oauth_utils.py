@@ -602,8 +602,13 @@ _DEFAULT_NATIVE_REDIRECT_URIS: Final[list[str]] = [
     "cursor://anysphere.cursor-mcp/oauth/callback",
 ]
 
-_GOOGLE_AUTHORIZATION_HOSTS: Final = frozenset({"accounts.google.com"})
-_GOOGLE_OFFLINE_ACCESS_PARAMS: Final = GOOGLE_REFRESH_TOKEN_PARAMS
+_NO_PARAMS: Final = MappingProxyType[str, str]({})
+_OFFLINE_ACCESS_PARAMS: Final = MappingProxyType(
+    {
+        "accounts.google.com": GOOGLE_REFRESH_TOKEN_PARAMS,
+        "www.dropbox.com": MappingProxyType({"token_access_type": "offline"}),
+    }
+)
 
 _warned_invalid_proxy_base_url: str | None = None
 
@@ -663,11 +668,7 @@ _redact_mcp_resource_url: Final = redact_mcp_resource_url
 
 def build_upstream_authorize_url(authorization_url: str, params: Mapping[str, str]) -> str:
     parsed: Final = urlparse(authorization_url)
-    provider_defaults: Final = (
-        _GOOGLE_OFFLINE_ACCESS_PARAMS
-        if parsed.hostname in _GOOGLE_AUTHORIZATION_HOSTS
-        else MappingProxyType[str, str]({})
-    )
+    provider_defaults: Final = _OFFLINE_ACCESS_PARAMS.get(parsed.hostname or "", _NO_PARAMS)
     merged: Final = {**provider_defaults, **dict(parse_qsl(parsed.query)), **params}
     return urlunparse(parsed._replace(query=urlencode(merged)))
 
@@ -769,6 +770,14 @@ def get_byok_www_authenticate() -> str:
     return f'Bearer resource_metadata="{base_url}{BYOK_RESOURCE_METADATA_PATH}"'
 
 
+def _is_url_netloc(netloc: str) -> bool:
+    try:
+        urlsplit(f"//{netloc}")
+    except ValueError:
+        return False
+    return True
+
+
 def get_request_base_url(request: Request) -> str:
     """
     Get the base URL for the request, considering X-Forwarded-* headers.
@@ -795,7 +804,7 @@ def get_request_base_url(request: Request) -> str:
 
     scheme: Final = x_forwarded_proto if x_forwarded_proto else parsed.scheme
 
-    if x_forwarded_host:
+    if x_forwarded_host and _is_url_netloc(x_forwarded_host):
         # X-Forwarded-Host may already include port (e.g., "example.com:8080")
         if ":" in x_forwarded_host and not x_forwarded_host.startswith("["):
             netloc = x_forwarded_host

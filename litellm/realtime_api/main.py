@@ -29,6 +29,8 @@ from litellm.litellm_core_utils.get_llm_provider_logic import get_llm_provider
 from litellm.llms.base_llm.realtime.http_transformation import BaseRealtimeHTTPConfig
 from litellm.llms.base_llm.realtime.transformation import BaseRealtimeConfig
 from litellm.llms.custom_httpx.llm_http_handler import BaseLLMHTTPHandler
+from litellm.llms.openai.common_utils import resolve_openai_compatible_api_key
+from litellm.llms.openai.data_residency import infer_openai_data_residency
 from litellm.llms.xai.common_utils import XAIModelInfo
 from litellm.secret_managers.main import get_secret_str
 from litellm.types.llms.vertex_ai import VERTEX_CREDENTIALS_TYPES, VertexAccessTokenResolver
@@ -79,8 +81,10 @@ from ..llms.openai.realtime.handler import (
     confirm_gateway_session_started,
     confirm_session_started,
 )
+from ..llms.openai.realtime.http_transformation import OpenAIRealtimeHTTPConfig
 from ..llms.openai.workload_identity import openai_static_api_key, resolve_openai_bearer_token_async
 from ..llms.openai_like.common_utils import missing_json_provider_key_error, with_canonical_authorization
+from ..llms.openai_like.json_loader import JSONProviderRegistry
 from ..llms.soniox.realtime.transformation import SonioxRealtimeOptions, soniox_realtime_health_check
 from ..llms.vertex_ai.audio_transcription.realtime_transformation import is_vertex_speech_to_text_model
 from ..llms.vertex_ai.common_utils import VertexAIError
@@ -290,6 +294,20 @@ async def _refuse_session(
     logging_obj.model_call_details[REALTIME_SESSION_FAILURE_LOGGED_KEY] = True
 
 
+async def _refuse_transcription_intent(
+    websocket: "WebSocket", logging_obj: LiteLLMLogging, model: str, custom_llm_provider: str
+) -> None:
+    message: Final = f"{model} does not support intent=transcription. Connect without the intent query parameter"
+    await _refuse_session(
+        websocket,
+        logging_obj,
+        message,
+        BadRequestError(message=message, model=model, llm_provider=custom_llm_provider),
+        error_type="invalid_request_error",
+        fallback_reason="intent=transcription is not supported for this model",
+    )
+
+
 async def _refuse_translation_session(
     websocket: "WebSocket",
     rejection: _TranslationRejection,
@@ -333,7 +351,7 @@ def _get_realtime_http_provider_config(
     resolved_api_key: Final = (
         provider_config.get_api_key(api_key=raw_api_key, litellm_params=litellm_params)
         if provider_config is not None
-        else (raw_api_key or litellm.api_key or litellm.openai_key or get_secret_str("OPENAI_API_KEY") or "")
+        else (resolve_openai_compatible_api_key(raw_api_key, custom_llm_provider, raw_api_base, get_secret_str) or "")
     )
     resolved_api_base: Final = (
         provider_config.get_api_base(api_base=raw_api_base)
@@ -357,7 +375,9 @@ async def _realtime_http_bearer_token(
 
 def _caller_extra_headers(custom_llm_provider: str, kwargs: Mapping[str, object]) -> Mapping[str, object] | None:
     extra_headers: Final = as_str_mapping(kwargs.get("extra_headers"))
-    return None if extra_headers is None else with_canonical_authorization(custom_llm_provider, dict(extra_headers))
+    if extra_headers is None or not JSONProviderRegistry.exists(custom_llm_provider):
+        return extra_headers
+    return with_canonical_authorization(custom_llm_provider, None, dict(extra_headers))
 
 
 async def _get_realtime_http_extra_headers(
@@ -1106,17 +1126,24 @@ async def _arealtime(
     user: Final = kwargs.get("user", None)
     litellm_params: Final = GenericLiteLLMParams(**kwargs)
 
-    litellm_params_dict: Final[dict[str, object]] = {  # mutable-ok: update_from_kwargs pops from it
-        **get_litellm_params(**kwargs),
-        CallTypes.arealtime.value: True,
-    }
-
     model, _custom_llm_provider, dynamic_api_key, dynamic_api_base = get_llm_provider(
         model=model,
         custom_llm_provider=litellm_params.custom_llm_provider,
         api_base=api_base,
         api_key=api_key,
     )
+    deployment_api_base: Final = dynamic_api_base or litellm_params.api_base
+    openai_websocket_api_base: Final = (
+        OpenAIRealtimeHTTPConfig().get_api_base(deployment_api_base)
+        if _custom_llm_provider == "openai" and (query_params or {}).get("call_id")
+        else deployment_api_base or litellm.api_base or "https://api.openai.com/"
+    )
+
+    litellm_params_dict: Final[dict[str, object]] = {  # mutable-ok: update_from_kwargs pops from it
+        **get_litellm_params(**kwargs),
+        "data_residency": infer_openai_data_residency(_custom_llm_provider, openai_websocket_api_base),
+        CallTypes.arealtime.value: True,
+    }
 
     upstream_query_params: Final = _query_params_with_provider_model(query_params, model)
 
@@ -1171,6 +1198,13 @@ async def _arealtime(
             drop_params=drop_params,
             litellm_params=deployment_params,
         )
+    if (
+        provider_config is not None
+        and (upstream_query_params or {}).get("intent") == "transcription"
+        and not provider_config.accepts_transcription_intent()
+    ):
+        await _refuse_transcription_intent(websocket, litellm_logging_obj, model, _custom_llm_provider)
+        return
     if provider_config is not None:
         await base_llm_http_handler.async_realtime(
             model=model,
@@ -1244,7 +1278,7 @@ async def _arealtime(
             drop_params=drop_params,
         )
     elif _custom_llm_provider == "openai":
-        api_base = dynamic_api_base or litellm_params.api_base or litellm.api_base or "https://api.openai.com/"
+        api_base = openai_websocket_api_base
         api_key = await resolve_openai_bearer_token_async(
             static_api_key=openai_static_api_key(dynamic_api_key), api_base=api_base, litellm_params=kwargs
         )
@@ -1547,17 +1581,10 @@ async def realtime_health_check(
     elif custom_llm_provider == "openai":
         url = openai_realtime.construct_url(api_base=openai_api_base, query_params={"model": model})
     elif custom_llm_provider == "elevenlabs":
-        from ..llms.elevenlabs.realtime.transformation import (
-            elevenlabs_realtime_health_check,
-            realtime_options_from_params,
-        )
+        from ..llms.elevenlabs.realtime.transformation import elevenlabs_realtime_config
 
-        return await elevenlabs_realtime_health_check(
-            model=model,
-            api_base=resolved_api_base,
-            api_key=health_check_api_key,
-            options=realtime_options_from_params(resolved_params),
-        )
+        config: Final = elevenlabs_realtime_config(resolved_params, model=model, drop_params=False)
+        return await config.health_check(model, resolved_api_base, health_check_api_key)
     elif custom_llm_provider == "soniox":
         return await soniox_realtime_health_check(
             model=model,

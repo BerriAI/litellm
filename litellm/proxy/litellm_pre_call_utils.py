@@ -3,6 +3,7 @@ import copy
 import hashlib
 import itertools
 import json
+import os
 import re
 import secrets
 import time
@@ -20,6 +21,7 @@ from typing import (
     TypeAlias,
     cast,  # noqa: TID251  # narrows untyped deployment and credential payloads
 )
+from urllib.parse import parse_qsl, unquote_plus, urlencode, urlsplit, urlunsplit
 from weakref import WeakSet
 
 from fastapi import HTTPException, Request, status
@@ -40,8 +42,10 @@ from litellm.constants import (
     CLIENT_OUTPUT_CEILING_METADATA_KEY,
     COMPLEXITY_ROUTER_CHILD_SESSION_ID_METADATA_KEY,
     CONSUMED_REQUEST_TAGS_METADATA_KEY,
+    DEFAULT_MAX_RECURSE_DEPTH,
     EXACT_CACHE_NO_PARTITION,
     EXACT_CACHE_PARTITION_METADATA_KEY,
+    GOOGLE_DECISIONS_REQUEST_KWARG,
     INTERNAL_CALL_ORIGIN_METADATA_KEY,
     LITELLM_PROXY_MASTER_KEY_ALIAS,
     LITELLM_TRACE_CONTROL_METADATA_FIELDS,
@@ -54,6 +58,7 @@ from litellm.constants import (
     ROUTER_USAGE_COUNTED_TOKENS_METADATA_KEY,
     ROUTING_REQUEST_TAGS_METADATA_KEY,
     SEMANTIC_CACHE_POLICY_KEY,
+    SENT_SESSION_ID_PARAM_KEY,
     SESSION_DEPLOYMENT_AFFINITY_CONVERSATION_METADATA_KEY,
     SESSION_DEPLOYMENT_AFFINITY_DECLINED_METADATA_KEY,
     SESSION_DEPLOYMENT_AFFINITY_TTL_METADATA_KEY,
@@ -64,6 +69,7 @@ from litellm.constants import (
     UI_SESSION_TOKEN_TEAM_ID,
     USAGE_BASED_ROUTING_COUNTED_TOKENS_METADATA_KEY,
     VECTOR_STORE_CALLER_METADATA_KWARG,
+    WEBSOCKET_SUBPROTOCOL_API_KEY_PREFIX,
     X_LITELLM_DISABLE_CALLBACKS,
 )
 from litellm.cost.shared.guardrail_cost import object_mapping
@@ -72,8 +78,15 @@ from litellm.integrations.custom_logger_v2.dispatcher import RequestScope
 from litellm.integrations.custom_logger_v2.host import enter_request_scope
 from litellm.integrations.custom_logger_v2.logger import CustomLoggerV2
 from litellm.integrations.custom_logger_v2.selection import RequestSelection
+from litellm.litellm_core_utils.clientside_credential_handler import (
+    FALLBACK_ENTRY_CREDENTIALS_KWARG,
+    is_blank_configurable_credential,
+    is_blank_credential,
+    is_whitespace_only,
+)
 from litellm.litellm_core_utils.core_helpers import (
     apply_best_effort_alias,
+    as_object_list,
     as_str_mapping,
     attribute_or_none,
     decoded_json_object,
@@ -94,7 +107,9 @@ from litellm.litellm_core_utils.initialize_dynamic_callback_params import (
 )
 from litellm.litellm_core_utils.internal_call_metadata import MODEL_ACCESS_GROUP_METADATA_KEY
 from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLoggingObj
-from litellm.litellm_core_utils.safe_json_loads import safe_json_loads
+from litellm.litellm_core_utils.redact_messages import is_redacted_no_log_call, redacts_no_log_request
+from litellm.litellm_core_utils.safe_json_loads import safe_json_loads, safe_json_loads_value
+from litellm.litellm_core_utils.sensitive_data_masker import SensitiveDataMasker, mask_credentials_in_payload
 from litellm.litellm_core_utils.url_utils import (
     is_url_destination_allowed_by_host,
     provider_url_destination_candidates,
@@ -104,6 +119,7 @@ from litellm.llms.anthropic.messages.utils import (
     MessagesKeyHashStamp,
     prompt_cache_key_from_user_id,
 )
+from litellm.llms.sap.credentials import reject_credential_document_naming_server_files
 from litellm.proxy._types import (
     STORED_CALLBACK_ENTRY,
     AddTeamCallback,
@@ -118,6 +134,8 @@ from litellm.proxy._types import (
     UserAPIKeyAuth,
 )
 from litellm.proxy.auth.auth_utils import (
+    caller_aws_field_paths,
+    coerce_user_id_to_str,
     get_request_route,
     get_request_route_template,
     reject_unopted_credential_document,
@@ -144,7 +162,10 @@ from litellm.proxy.common_utils.customer_usage import (
     resolve_customer_usage,
 )
 from litellm.proxy.common_utils.http_parsing_utils import (  # noqa: F401  # legacy module exports
+    DecodedJson,
+    JsonNestedTooDeep,
     _safe_get_request_headers,  # pyright: ignore[reportPrivateUsage,reportUnusedImport]  # backwards-compatible package export
+    decode_json_within_nesting_limit,
     detach_request_parsed_body,
     safe_get_request_headers,
 )
@@ -152,6 +173,7 @@ from litellm.proxy.spend_tracking.carried_budget_state import carried_budget_met
 from litellm.types.caching import ExactCacheScope
 from litellm.types.integrations.anthropic_cache_control_hook import GATEWAY_INJECTED_CACHE_METADATA_KEY
 from litellm.types.proxy.auth.customer_hierarchy import customer_budget_scopes_metadata
+from litellm.types.proxy.auth.user_api_key_auth import jwt_session_key
 from litellm.types.semantic_cache import (
     CachePolicyScope,
     SemanticCacheParams,
@@ -331,6 +353,32 @@ def _trace_id_from_otel_span(span: "OtelSpan | None") -> str | None:
     return format(trace_id, "032x")
 
 
+def _ignored_caller_trace_id(span: "OtelSpan | None") -> str | None:
+    """The caller's trace id the request's server span did not continue because the proxy ignores context
+    propagation, so LiteLLM's trace id still follows the caller."""
+    if str_to_bool(os.getenv("OTEL_IGNORE_CONTEXT_PROPAGATION")) is not True:
+        return None
+    try:
+        from litellm.integrations.otel.plumbing.named_trace import ignored_caller_trace_id
+    except ImportError:
+        return None
+    trace_id: Final = ignored_caller_trace_id(span)
+    return None if trace_id is None else format(trace_id, "032x")
+
+
+def _caller_trace_id_in_tracestate(headers: Mapping[str, object]) -> str | None:
+    """The trace id of the original caller that a proxy ignoring context propagation wrote into the ``tracestate``
+    of a call it sent upstream, when that upstream calls the proxy back with it."""
+    tracestate: Final = headers.get("tracestate")
+    if not isinstance(tracestate, str) or str_to_bool(os.getenv("OTEL_IGNORE_CONTEXT_PROPAGATION")) is not True:
+        return None
+    try:
+        from litellm.integrations.otel.model.config import caller_trace_id_in_tracestate, ignores_context_propagation
+    except ImportError:
+        return None
+    return caller_trace_id_in_tracestate(tracestate) if ignores_context_propagation() else None
+
+
 def add_otel_trace_id_to_request(
     data: dict[str, object], _metadata_variable_name: str, parent_otel_span: "OtelSpan | None"
 ) -> None:
@@ -340,7 +388,7 @@ def add_otel_trace_id_to_request(
     requester_metadata: Final = data.get("metadata")
     if any(isinstance(m, dict) and m.get("trace_id") for m in (metadata, requester_metadata)):
         return
-    trace_id: Final = _trace_id_from_otel_span(parent_otel_span)
+    trace_id: Final = _ignored_caller_trace_id(parent_otel_span) or _trace_id_from_otel_span(parent_otel_span)
     if trace_id is None:
         return
     data["litellm_trace_id"] = trace_id  # rebind-ok: data is an out-param
@@ -493,7 +541,10 @@ def sanitize_for_log(value: object) -> str:
     return _sanitize_for_log(value)
 
 
-from litellm.litellm_core_utils.routing_common_utils import resolve_model_group_alias
+from litellm.litellm_core_utils.routing_common_utils import (
+    metadata_defaults_under_request,
+    resolve_model_group_alias,
+)
 from litellm.proxy.pricing_currency import (
     PRICING_CURRENCY_FIELD,
     PricingCurrencyRejected,
@@ -508,7 +559,7 @@ from litellm.types.litellm_params import (
     PROMPT_MANAGEMENT_APPLIED_FIELD,
     STREAM_USAGE_INJECTED_FIELD,
 )
-from litellm.types.llms.anthropic import ANTHROPIC_API_HEADERS
+from litellm.types.llms.anthropic import ANTHROPIC_ADVISOR_TOOL_TYPE, ANTHROPIC_API_HEADERS
 from litellm.types.router import (
     BaggageMappedTagsStamp,
     ForwardedClientHeaders,
@@ -636,6 +687,7 @@ _UNTRUSTED_ROOT_CONTROL_FIELDS: Final = (
     "pillar_response_headers",
     "_guardrail_pipelines",
     "_pipeline_managed_guardrails",
+    FALLBACK_ENTRY_CREDENTIALS_KWARG,
     # Callback-registration fields. ``callbacks``, ``service_callback``,
     # and ``logger_fn`` are read by ``litellm.utils.function_setup`` and
     # appended to process-wide ``litellm.{input,success,failure,_async_*,
@@ -669,6 +721,7 @@ _UNTRUSTED_ROOT_CONTROL_FIELDS: Final = (
 )
 
 _UNTRUSTED_METADATA_CONTROL_FIELDS: Final = (
+    "user_api_key",
     "used_client_oauth_token",
     "claude_subscription_usage",
     "disable_global_guardrails",
@@ -827,7 +880,7 @@ def _invalid_metadata_type_error(field: str, value: object) -> ProxyException:
     )
 
 
-def _normalized_metadata_object(field: str, value: object) -> Mapping[str, object]:
+def normalized_metadata_object(field: str, value: object) -> Mapping[str, object]:
     """Return ``value`` as a metadata object or raise a 400 like OpenAI does.
 
     A JSON string that parses to an object is accepted because multipart/form-data
@@ -837,9 +890,39 @@ def _normalized_metadata_object(field: str, value: object) -> Mapping[str, objec
     """
     if isinstance(value, dict):
         return value
-    if isinstance(value, str) and isinstance((parsed := _DECODED_JSON.validate_python(safe_json_loads(value))), dict):
-        return parsed
-    raise _invalid_metadata_type_error(field=field, value=value)
+    match decode_json_within_nesting_limit(value) if isinstance(value, str) else None:
+        case DecodedJson(value=parsed) if (metadata := as_str_mapping(parsed)) is not None:
+            return metadata
+        case JsonNestedTooDeep(reason=reason):
+            raise _nested_too_deep_error(field=field, reason=reason)
+        case _:
+            raise _invalid_metadata_type_error(field=field, value=value)
+
+
+_SPEND_LOGS_METADATA_HEADER: Final = "x-litellm-spend-logs-metadata"
+
+
+def _nested_too_deep_error(field: str, reason: str) -> ProxyException:
+    return ProxyException(
+        message=f"Invalid '{field}': {reason}", type=ProxyErrorTypes.bad_request_error, param=field, code=400
+    )
+
+
+def _metadata_json(text: str) -> object:
+    decoded: Final = decode_json_within_nesting_limit(text)
+    return decoded.value if isinstance(decoded, DecodedJson) else None
+
+
+def _caller_metadata_json(field: str, text: str) -> object:
+    decoded: Final = decode_json_within_nesting_limit(text)
+    if isinstance(decoded, JsonNestedTooDeep):
+        raise _nested_too_deep_error(field=field, reason=decoded.reason)
+    return decoded.value if isinstance(decoded, DecodedJson) else None
+
+
+def _caller_spend_logs_metadata(headers: Mapping[str, str]) -> object:
+    header: Final = headers.get(_SPEND_LOGS_METADATA_HEADER)
+    return None if header is None else _caller_metadata_json(_SPEND_LOGS_METADATA_HEADER, header)
 
 
 def _serves_through_db_outage() -> bool:
@@ -886,23 +969,23 @@ def normalized_metadata_slot(
     raw: Final = request_data.get(metadata_variable_name)
     if isinstance(raw, dict):
         return raw
-    parsed: Final = safe_json_loads(raw) if isinstance(raw, str) else None
+    parsed: Final = _metadata_json(raw) if isinstance(raw, str) else None
     normalized: Final[dict[str, object]] = parsed if isinstance(parsed, dict) else {}
     request_data[metadata_variable_name] = normalized
     return normalized
 
 
-def _holds_metadata_object(value: object) -> bool:
+def _holds_metadata_object(field: str, value: object) -> bool:
     if value is None or isinstance(value, dict):
         return True
-    return isinstance(value, str) and isinstance(_DECODED_JSON.validate_python(safe_json_loads(value)), dict)
+    return isinstance(value, str) and isinstance(_caller_metadata_json(field, value), dict)
 
 
 def _metadata_object_or_error(field: str, value: object) -> Mapping[str, object] | ProxyException:
     if value is None:
         return {}
     try:
-        return dict(_normalized_metadata_object(field, value))
+        return dict(normalized_metadata_object(field, value))
     except ProxyException as invalid_type:
         return invalid_type
 
@@ -947,7 +1030,7 @@ def _strip_system_tags(fields: MutableMapping[str, object]) -> None:  # mutable-
 def strip_caller_system_tags(data: MutableMapping[str, object]) -> None:  # mutable-ok: sanitize the shared request
     _strip_system_tags(data)
     for slot in ("metadata", "litellm_metadata"):
-        if (raw := data.get(slot)) is not None and _holds_metadata_object(raw):
+        if (raw := data.get(slot)) is not None and _holds_metadata_object(slot, raw):
             _strip_system_tags(normalized_metadata_slot(data, slot))
 
 
@@ -993,6 +1076,22 @@ def _key_or_team_allows_client_mock_response(
     )
 
 
+def drop_client_set_user_api_key_fields(
+    fields: MutableMapping[str, object],  # mutable-ok: strips the request dict later hooks and logging share
+) -> None:
+    user_api_key_fields: Final = tuple(key for key in fields if key.startswith("user_api_key_"))
+    for key in user_api_key_fields:
+        fields.pop(key)
+
+
+def drop_client_set_user_api_key_metadata_fields(
+    data: MutableMapping[str, object],  # mutable-ok: strips the metadata the request carries on
+) -> None:
+    for slot in ("metadata", "litellm_metadata"):
+        if (raw := data.get(slot)) is not None and _holds_metadata_object(slot, raw):
+            drop_client_set_user_api_key_fields(normalized_metadata_slot(data, slot))
+
+
 def _key_or_team_allows_client_message_redaction_opt_out(
     user_api_key_dict: UserAPIKeyAuth,
 ) -> bool:
@@ -1019,8 +1118,37 @@ def client_pricing_fields_stripped_for(user_api_key_dict: UserAPIKeyAuth) -> fro
     )
 
 
+def client_pricing_metadata_fields_stripped_for(user_api_key_dict: UserAPIKeyAuth) -> frozenset[str]:
+    return (
+        frozenset()
+        if _key_or_team_allows_client_pricing_override(user_api_key_dict)
+        else _CLIENT_PRICING_METADATA_FIELDS
+    )
+
+
+def without_client_callback_credentials(body: Mapping[str, object]) -> Mapping[str, object]:
+    cleaned: Final[dict[str, object]] = copy.deepcopy(  # mutable-ok: _strip_client_callback_credentials strips in place
+        dict(body)
+    )
+    _strip_client_callback_credentials(cleaned)
+    return MappingProxyType(cleaned)
+
+
 def _opts_out_of_message_redaction(fields: Mapping[str, object]) -> bool:
     return "turn_off_message_logging" in fields and _is_false_like(fields["turn_off_message_logging"])
+
+
+def client_message_redaction_fields(
+    fields: Mapping[str, object], user_api_key_dict: UserAPIKeyAuth
+) -> Mapping[str, object]:
+    if "turn_off_message_logging" not in fields:
+        return {}
+    opt_out_refused: Final = (
+        _opts_out_of_message_redaction(fields)
+        and litellm.turn_off_message_logging is True
+        and not _key_or_team_allows_client_message_redaction_opt_out(user_api_key_dict)
+    )
+    return {} if opt_out_refused else {"turn_off_message_logging": fields["turn_off_message_logging"]}
 
 
 def _strip_client_message_redaction_opt_out(data: dict[str, object]) -> None:
@@ -1072,6 +1200,12 @@ def _strip_client_callback_credentials(
             "Configure these on the team or key callback settings instead.",
             ", ".join(sorted(stripped)),
         )
+
+
+def strip_queued_request_callback_credentials(
+    data: dict[str, object],  # mutable-ok: strips in place on the queued request body before it is scheduled
+) -> None:
+    _strip_client_callback_credentials(data)
 
 
 async def _usd_request_prices(
@@ -1191,6 +1325,130 @@ def _strip_router_reserved_metadata(
             verbose_proxy_logger.debug(
                 "Stripped router-reserved metadata field from request body: %s.%s", metadata_key, field
             )
+
+
+_METADATA_SLOTS: Final = ("metadata", "litellm_metadata")
+_FALLBACK_LIST_KEYS: Final = ("fallbacks", "default_fallbacks", "context_window_fallbacks", "content_policy_fallbacks")
+_CALLER_UNSETTABLE_METADATA_FIELDS: Final = ROUTER_RESERVED_METADATA_FIELDS | frozenset(
+    {"standard_logging_guardrail_information", "user_api_end_user_max_budget", "headers", "requester_metadata"}
+)
+
+
+def _is_proxy_or_router_owned_metadata_key(key: str) -> bool:
+    return _is_proxy_owned_metadata_key(key) or key in _CALLER_UNSETTABLE_METADATA_FIELDS
+
+
+def _without_system_tags(tags: object) -> object:
+    entries: Final = as_object_list(tags)
+    if entries is None:
+        return tags
+    return [tag for tag in entries if not is_system_tag(tag)]
+
+
+def _caller_settable_metadata(metadata: object) -> object:
+    fields: Final = as_str_mapping(metadata)
+    if fields is None:
+        return metadata
+    return {
+        key: _without_system_tags(value) if key == "tags" else value
+        for key, value in fields.items()
+        if not _is_proxy_or_router_owned_metadata_key(key)
+    }
+
+
+def _fallbacks_without_target_metadata(fallbacks: object, depth: int = 0) -> object:
+    entries: Final = as_object_list(fallbacks)
+    if entries is None:
+        return fallbacks
+    if depth > 2 * litellm.ROUTER_MAX_FALLBACKS:
+        return []
+    return [_fallback_entry_without_target_metadata(entry, depth) for entry in entries]
+
+
+def _fallback_entry_without_target_metadata(entry: object, depth: int) -> object:
+    fields: Final = as_str_mapping(entry)
+    if fields is None:
+        return entry
+    if isinstance(fields.get("model"), str):
+        return {
+            key: _fallbacks_without_target_metadata(value, depth + 1) if key in _FALLBACK_LIST_KEYS else value
+            for key, value in fields.items()
+            if key not in _METADATA_SLOTS
+        }
+    return {
+        key: value if as_object_list(value) is None else _fallbacks_without_target_metadata(value, depth + 1)
+        for key, value in fields.items()
+        if key not in _METADATA_SLOTS or as_object_list(value) is not None
+    }
+
+
+def _caller_settable_param(key: str, value: object) -> object:
+    if key in _METADATA_SLOTS:
+        return _caller_settable_metadata(value)
+    if key == "tags":
+        return _without_system_tags(value)
+    if key in _FALLBACK_LIST_KEYS:
+        return _fallbacks_without_target_metadata(value)
+    return value
+
+
+def _with_litellm_metadata_under_metadata(params: Mapping[str, object]) -> Mapping[str, object]:
+    litellm_metadata: Final = as_str_mapping(params.get("litellm_metadata"))
+    if litellm_metadata is None:
+        return params
+    metadata: Final = as_str_mapping(params.get("metadata")) or {}
+    merged: Final = {
+        **metadata,
+        **metadata_defaults_under_request(defaults=litellm_metadata, request_metadata=metadata),
+    }
+    return {**{key: value for key, value in params.items() if key != "litellm_metadata"}, "metadata": merged}
+
+
+def _default_params_without_proxy_owned_metadata(default_params: object) -> object:
+    params: Final = as_str_mapping(default_params)
+    if params is None:
+        return default_params
+    return {
+        key: _caller_settable_param(key, value) for key, value in _with_litellm_metadata_under_metadata(params).items()
+    }
+
+
+def _deployment_without_proxy_owned_metadata(deployment: object) -> object:
+    fields: Final = as_str_mapping(deployment)
+    params: Final = as_str_mapping(fields.get("litellm_params")) if fields is not None else None
+    if fields is None or params is None:
+        return deployment
+    return {
+        **fields,
+        "litellm_params": {
+            key: _caller_settable_param(key, value) for key, value in params.items() if key != "litellm_metadata"
+        },
+    }
+
+
+def _user_config_entry_without_proxy_owned_metadata(key: str, value: object) -> object:
+    if key == "default_litellm_params":
+        return _default_params_without_proxy_owned_metadata(value)
+    if key in _FALLBACK_LIST_KEYS:
+        return _fallbacks_without_target_metadata(value)
+    deployments: Final = as_object_list(value) if key == "model_list" else None
+    if deployments is None:
+        return value
+    return [_deployment_without_proxy_owned_metadata(deployment) for deployment in deployments]
+
+
+def _user_config_without_proxy_owned_metadata(user_config: object) -> Mapping[str, object] | None:
+    """The router fills request metadata from a client ``user_config``'s defaults, deployments and fallback targets
+    after the request's own metadata strip, so the names, guardrail results and system tags that strip drops are
+    dropped from those slots too. A default ``litellm_metadata`` folds under the default ``metadata`` as the request's
+    own does. A deployment's ``litellm_metadata`` is dropped and its ``metadata`` filtered, since the former reaches
+    nothing but a second logging bucket. A fallback target's metadata is dropped, since it replaces the request's own.
+    Like the auth check's walk, an entry with a string ``model`` is a target and any other entry also maps groups to
+    nested target lists through its list values."""
+    fields: Final = as_str_mapping(user_config)
+    if fields is None:
+        return None
+    return {key: _user_config_entry_without_proxy_owned_metadata(key, value) for key, value in fields.items()}
 
 
 def get_metadata_variable_name(request: Request, data: Mapping[str, object] | None = None) -> str:
@@ -1901,7 +2159,7 @@ def refused_request_logging_fields(
         return MappingProxyType(
             {
                 **_callback_settings_fields(TeamCallbackMetadata(callback_vars={"turn_off_message_logging": "True"})),
-                **_key_disabled_callbacks_fields(user_api_key_dict),
+                **key_disabled_callbacks_fields(user_api_key_dict),
             }
         )
 
@@ -1913,12 +2171,12 @@ def key_and_team_logging_fields(user_api_key_dict: UserAPIKeyAuth, proxy_config:
     return MappingProxyType(
         {
             **(_callback_settings_fields(callback_settings_obj) if callback_settings_obj is not None else {}),
-            **_key_disabled_callbacks_fields(user_api_key_dict),
+            **key_disabled_callbacks_fields(user_api_key_dict),
         }
     )
 
 
-def _key_disabled_callbacks_fields(user_api_key_dict: UserAPIKeyAuth) -> Mapping[str, object]:
+def key_disabled_callbacks_fields(user_api_key_dict: UserAPIKeyAuth) -> Mapping[str, object]:
     disabled_callbacks: Final = (user_api_key_dict.metadata or {}).get("litellm_disabled_callbacks")
     if disabled_callbacks and isinstance(disabled_callbacks, list):
         return MappingProxyType({"litellm_disabled_callbacks": disabled_callbacks})
@@ -1981,7 +2239,8 @@ def bind_v2_request_scope(
     scope: Final = enter_request_scope(
         RequestSelection(
             caller_opt_outs=_dynamically_disabled_backends(user_api_key_dict, request_headers),
-            no_log=data.get("no-log") is True and not litellm.global_disable_no_log_param,
+            no_log=(data.get("no-log") is True and not litellm.global_disable_no_log_param)
+            or is_redacted_no_log_call(data),
         )
     )
     from litellm.litellm_core_utils.litellm_logging import Logging
@@ -2299,8 +2558,7 @@ def clean_headers(
         elif forward_llm_provider_auth_headers and header_lower in _SPECIAL_HEADERS_CACHE:
             if header_lower == "authorization":
                 continue
-            # Never forward x-litellm-api-key (it's for proxy auth only)
-            if header_lower == "x-litellm-api-key":
+            if header_lower in ("x-litellm-api-key", "x-litellm-claude-connection-token"):
                 continue
             clean_headers[header] = value
         elif header_lower not in _SPECIAL_HEADERS_CACHE:
@@ -2328,17 +2586,17 @@ def _carries_a_caller_header(headers: object) -> bool:
     return any(name.lower() not in _HEADERS_THAT_CANNOT_CHANGE_PROVIDER_AUTH for name in _request_fields(headers))
 
 
-def _caller_credential_fields(data: Mapping[str, object]) -> tuple[str, ...]:
+def caller_credential_fields(data: Mapping[str, object]) -> tuple[str, ...]:
     """Names of the request fields through which the caller can change how the provider authenticates the call:
     ``api_key``, ``organization``, and ``headers``, ``extra_headers`` or a ``provider_specific_header`` entry's
     ``extra_headers`` that carry any header besides the key and user details the proxy adds under
     ``add_user_information_to_llm_headers`` and the ``anthropic-version`` and ``anthropic-beta`` headers.
     """
     carried: Final = {
-        "api_key": "api_key" in data,
+        "api_key": not is_blank_credential(data.get("api_key")),
         "extra_headers": _carries_a_caller_header(data.get("extra_headers")),
         "headers": _carries_a_caller_header(data.get("headers")),
-        "organization": "organization" in data,
+        "organization": not is_blank_credential(data.get("organization")),
         "provider_specific_header": any(
             _carries_a_caller_header(_request_fields(entry).get("extra_headers"))
             for entry in _request_entries(data.get("provider_specific_header"))
@@ -2378,10 +2636,24 @@ def redact_credential_headers(headers: Mapping[str, str]) -> Mapping[str, str]:
         header: (
             REDACTED_HEADER_VALUE
             if _is_credential_header(header) or matches_proxy_key_header(header, custom)
+            else _without_subprotocol_api_keys(value)
+            if header.lower() == "sec-websocket-protocol"
             else value
         )
         for header, value in headers.items()
     }
+
+
+def _without_subprotocol_api_keys(protocols: str) -> str:
+    entries: Final = tuple(map(str.strip, protocols.split(",")))
+    if not any(entry.startswith(WEBSOCKET_SUBPROTOCOL_API_KEY_PREFIX) for entry in entries):
+        return protocols
+    return ", ".join(
+        f"{WEBSOCKET_SUBPROTOCOL_API_KEY_PREFIX}{REDACTED_HEADER_VALUE}"
+        if entry.startswith(WEBSOCKET_SUBPROTOCOL_API_KEY_PREFIX)
+        else entry
+        for entry in entries
+    )
 
 
 def matches_proxy_key_header(header: str, configured: object) -> bool:
@@ -2422,6 +2694,10 @@ def without_credential_headers(headers: Mapping[str, str]) -> Mapping[str, str]:
 class TenantLoggingMetadata(TypedDict):
     user_api_key_metadata: ReadOnly[Mapping[str, object] | None]
     user_api_key_team_metadata: ReadOnly[Mapping[str, object] | None]
+
+
+def _signed_in_without_a_key(caller: UserAPIKeyAuth) -> bool:
+    return caller.jwt_claims is not None or caller.authenticated_by_custom_auth or caller.via_trusted_header
 
 
 class LiteLLMProxyRequestSetup:
@@ -2486,20 +2762,24 @@ class LiteLLMProxyRequestSetup:
         Workaround for client request from Vercel's AI SDK.
         """
         num_retries_header: Final = headers.get("x-litellm-num-retries", None)
-        if num_retries_header is not None:
+        if num_retries_header is None:
+            return None
+        try:
             return int(num_retries_header)
-        return None
+        except ValueError:
+            raise HTTPException(
+                status_code=400,
+                detail=f"Invalid x-litellm-num-retries header: {num_retries_header!r}. Expected an integer.",
+            ) from None
 
     @staticmethod
     def get_spend_logs_metadata_from_request_headers(headers: Mapping[str, str]) -> object:
         """
         Get the `spend_logs_metadata` from the request headers.
         """
-        from litellm.litellm_core_utils.safe_json_loads import safe_json_loads
-
         spend_logs_metadata_header: Final = headers.get("x-litellm-spend-logs-metadata", None)
         if spend_logs_metadata_header is not None:
-            return _DECODED_JSON.validate_python(safe_json_loads(spend_logs_metadata_header))
+            return _metadata_json(spend_logs_metadata_header)
         return None
 
     @staticmethod
@@ -2746,7 +3026,7 @@ class LiteLLMProxyRequestSetup:
 
         request_body: Final = cast(Mapping[str, object], data)  # cast-ok: request body is a str-keyed JSON object
         _drop_client_session_metadata(request_body)
-        spend_logs_metadata: Final = LiteLLMProxyRequestSetup.get_spend_logs_metadata_from_request_headers(headers)
+        spend_logs_metadata: Final = _caller_spend_logs_metadata(headers)
         metadata_from_headers: Final = (
             LitellmMetadataFromRequestHeaders(spend_logs_metadata=spend_logs_metadata)
             if spend_logs_metadata is not None
@@ -2811,7 +3091,9 @@ class LiteLLMProxyRequestSetup:
         if "litellm_trace_id" not in data:
             traceparent: Final = normalized_headers.get("traceparent")
             if isinstance(traceparent, str):
-                trace_id_from_traceparent: Final = _trace_id_from_traceparent(traceparent)
+                trace_id_from_traceparent: Final = _caller_trace_id_in_tracestate(
+                    normalized_headers
+                ) or _trace_id_from_traceparent(traceparent)
                 # The caller's metadata wins over the header fallback unless
                 # both carry the same id: stamping the root field then claims
                 # nothing the caller did not already ask for, and keeps the
@@ -2856,10 +3138,17 @@ class LiteLLMProxyRequestSetup:
         return data
 
     @staticmethod
-    def get_logged_api_key(user_api_key_dict: UserAPIKeyAuth) -> str | None:
+    def get_own_api_key(user_api_key_dict: UserAPIKeyAuth) -> str | None:
         if user_api_key_dict.is_session_token and user_api_key_dict.key_alias:
             return user_api_key_dict.key_alias
         return user_api_key_dict.api_key
+
+    @staticmethod
+    def get_logged_api_key(user_api_key_dict: UserAPIKeyAuth) -> str | None:
+        own_api_key: Final = LiteLLMProxyRequestSetup.get_own_api_key(user_api_key_dict)
+        if own_api_key is None and _signed_in_without_a_key(user_api_key_dict):
+            return jwt_session_key(user_api_key_dict.user_id)
+        return own_api_key
 
     @staticmethod
     def get_sanitized_user_information_from_key(
@@ -3244,18 +3533,6 @@ class LiteLLMProxyRequestSetup:
     _merge_tags = merge_tags
 
     @staticmethod
-    def add_team_based_callbacks_from_config(
-        team_id: str,
-        proxy_config: ProxyConfig,
-    ) -> TeamCallbackMetadata | None:
-        """
-        Add team-based callbacks from the config
-        """
-        return _kept_team_callback_settings(
-            LiteLLMProxyRequestSetup.team_callbacks_from_config(team_id=team_id, proxy_config=proxy_config)
-        )
-
-    @staticmethod
     def team_callbacks_from_config(
         team_id: str,
         proxy_config: ProxyConfig,
@@ -3414,11 +3691,11 @@ class LiteLLMProxyRequestSetup:
             if metadata_variable_name is not None
             else get_metadata_variable_name_from_kwargs(request_data)
         )
-        if slot == "metadata" or not _holds_metadata_object(request_data.get(slot)):
+        if slot == "metadata" or not _holds_metadata_object(slot, request_data.get(slot)):
             return
         raw_caller_metadata: Final = request_data.get("metadata")
         caller_metadata: Final = (
-            _DECODED_JSON.validate_python(safe_json_loads(raw_caller_metadata))
+            _caller_metadata_json("metadata", raw_caller_metadata)
             if isinstance(raw_caller_metadata, str)
             else raw_caller_metadata
         )
@@ -3551,6 +3828,107 @@ class LiteLLMProxyRequestSetup:
         )
 
 
+_USER_CONFIG_LOG_MASKER: Final = SensitiveDataMasker(
+    non_sensitive_overrides=frozenset(
+        {"cost", "url", "endpoint", "type", "name", "limit", "cache", "groups", "params", "mode", "bos", "eos"}
+    ),
+    extra_sensitive_patterns=frozenset({"apikey"}),
+    split_camel_case=True,
+)
+_URL_QUERY_CREDENTIAL_NAMES: Final = frozenset({"sig", "signature", "code"})
+_URL_PARAM_SEPARATORS: Final = re.compile(r"([&;])")
+
+
+def with_masked_user_config(body: Mapping[str, object]) -> Mapping[str, object]:
+    return {key: _logged_body_value(key, value) for key, value in body.items()}
+
+
+def _logged_body_value(key: str, value: object) -> object:
+    if key == "user_config":
+        return _logged_user_config(value)
+    if key.startswith("user_config["):
+        return _logged_user_config_form_field(key, value)
+    return value
+
+
+def _logged_user_config_form_field(key: str, value: object) -> object:
+    field_name: Final = next(
+        (name for name in reversed(key.replace("]", "").split("[")[1:]) if name and not name.isdigit()), ""
+    )
+    masked: Final = as_str_mapping(_masked_user_config_value({field_name: value}))
+    return value if masked is None else masked.get(field_name, value)
+
+
+def _logged_user_config(user_config: object) -> object:
+    if isinstance(user_config, str):
+        return _logged_user_config_text(user_config)
+    return _masked_user_config_value(user_config)
+
+
+def _logged_user_config_text(text: str) -> str:
+    parsed: Final = safe_json_loads_value(text)
+    if as_str_mapping(parsed) is None and as_object_list(parsed) is None:
+        return _USER_CONFIG_LOG_MASKER.mask_value(text)
+    return json.dumps(_masked_user_config_value(parsed), default=str)
+
+
+def _masked_user_config_value(user_config: object) -> object:
+    return _with_masked_url_credentials(
+        mask_credentials_in_payload(user_config, _USER_CONFIG_LOG_MASKER, max_depth=DEFAULT_MAX_RECURSE_DEPTH)
+    )
+
+
+def _with_masked_url_credentials(node: object) -> object:
+    if isinstance(node, str):
+        return _masked_url_credentials(node) if "://" in node else node
+    mapping: Final = as_str_mapping(node)
+    if mapping is not None:
+        return {key: _with_masked_url_credentials(value) for key, value in mapping.items()}
+    items: Final = as_object_list(node)
+    return node if items is None else [_with_masked_url_credentials(item) for item in items]
+
+
+def _masked_url_credentials(url: str) -> str:
+    try:
+        parts: Final = urlsplit(url)
+    except ValueError:
+        return _USER_CONFIG_LOG_MASKER.mask_value(url)
+    query: Final = _masked_url_params(parts.query)
+    fragment: Final = _masked_url_params(parts.fragment)
+    netloc: Final = _masked_userinfo(parts.netloc)
+    if (query, fragment, netloc) == (parts.query, parts.fragment, parts.netloc):
+        return url
+    return urlunsplit((parts.scheme, netloc, parts.path, query, fragment))
+
+
+def _masked_url_params(params: str) -> str:
+    return "".join(_masked_url_param(piece) for piece in _URL_PARAM_SEPARATORS.split(params))
+
+
+def _masked_url_param(param: str) -> str:
+    name, separator, value = param.partition("=")
+    if not separator:
+        return param
+    decoded_name: Final = unquote_plus(name)
+    name_segments: Final = frozenset(decoded_name.lower().replace("-", "_").split("_"))
+    if name_segments & _URL_QUERY_CREDENTIAL_NAMES or _USER_CONFIG_LOG_MASKER.is_sensitive_key(decoded_name):
+        return f"{name}={_USER_CONFIG_LOG_MASKER.mask_value(value)}"
+    return param
+
+
+def _masked_userinfo(netloc: str) -> str:
+    userinfo, at, host = netloc.rpartition("@")
+    if not at:
+        return netloc
+    user, colon, password = userinfo.partition(":")
+    masked_userinfo: Final = (
+        f"{user}:{_USER_CONFIG_LOG_MASKER.mask_value(password)}"
+        if colon
+        else _USER_CONFIG_LOG_MASKER.mask_value(userinfo)
+    )
+    return f"{masked_userinfo}@{host}"
+
+
 def refresh_proxy_server_request_body_snapshot(
     data: MutableMapping[str, object],
     *,
@@ -3586,18 +3964,29 @@ def refresh_proxy_server_request_body_snapshot(
                 "proxy_server_request",
                 "litellm_logging_obj",
                 VECTOR_STORE_CALLER_METADATA_KWARG,
+                GOOGLE_DECISIONS_REQUEST_KWARG,
                 STREAM_USAGE_INJECTED_FIELD,
                 "_litellm_strip_stream_usage",
                 "_headroom_request_context",
+                SENT_SESSION_ID_PARAM_KEY,
+                FALLBACK_ENTRY_CREDENTIALS_KWARG,
             }
         )
         | _TRANSPORT_ONLY_CREDENTIAL_KEYS
         | _CALLBACK_CREDENTIAL_KEYS
     )
     body: Final = {
-        k: v for k, v in without_server_streaming_classification(data).items() if k not in _body_snapshot_exclude
+        **with_masked_user_config(
+            {k: v for k, v in without_server_streaming_classification(data).items() if k not in _body_snapshot_exclude}
+        ),
+        **({"no-log": True} if is_redacted_no_log_call(data) else {}),
     }
     proxy_server_request["body"] = body
+    blank_fields: Final = frozenset(key for key, value in body.items() if is_blank_configurable_credential(key, value))
+    if blank_fields:
+        proxy_server_request["body_fields"] = tuple(sorted(frozenset(body) - blank_fields))
+    else:
+        proxy_server_request.pop("body_fields", None)
     if guardrails_applied and isinstance(logging_obj, Logging):
         metadata: Final = data.get(get_metadata_variable_name_from_kwargs(data))
         logging_obj.shadow_eval_request_snapshot = GuardrailRequestSnapshot.capture(
@@ -3608,6 +3997,7 @@ def refresh_proxy_server_request_body_snapshot(
 def _reject_unopted_credential_document(api_key: str, general_settings: Mapping[str, object] | None) -> None:
     try:
         reject_unopted_credential_document(api_key, general_settings or {})
+        reject_credential_document_naming_server_files(api_key)
     except ValueError as e:
         raise ProxyException(
             message=f"Authentication Error, {e}", type=ProxyErrorTypes.auth_error, param=None, code=401
@@ -3623,7 +4013,7 @@ def _forwards_llm_provider_auth_headers(general_settings: Mapping[str, object] |
 
 
 def _cleaned_request_headers(
-    request: Request,
+    request: HTTPConnection,
     general_settings: Mapping[str, object] | None,
     *,
     allow_client_message_redaction_opt_out: bool,
@@ -3672,6 +4062,59 @@ def logging_safe_request_headers(
     )
 
 
+class GuardrailRequestContext(TypedDict):
+    url: ReadOnly[str]
+    method: ReadOnly[str]
+    headers: ReadOnly[Mapping[str, str]]
+
+
+def _url_with_redacted_query_values(request: HTTPConnection) -> str:
+    parts: Final = urlsplit(str(request.url))
+    redacted_query: Final = urlencode(
+        [(name, REDACTED_HEADER_VALUE) for name, _ in parse_qsl(parts.query, keep_blank_values=True)], safe="*"
+    )
+    return urlunsplit((parts.scheme, parts.netloc, parts.path, redacted_query, parts.fragment))
+
+
+def guardrail_request_context(
+    request: HTTPConnection,
+    general_settings: Mapping[str, object] | None,
+    user_api_key_dict: UserAPIKeyAuth,
+) -> GuardrailRequestContext:
+    from litellm.proxy.auth.user_api_key_auth import is_iap_authenticated
+
+    headers: Final = _cleaned_request_headers(
+        request,
+        general_settings,
+        allow_client_message_redaction_opt_out=_key_or_team_allows_client_message_redaction_opt_out(user_api_key_dict),
+        iap_authenticated=is_iap_authenticated(request),
+    )
+    return {
+        "url": _url_with_redacted_query_values(request),
+        "method": request.method if isinstance(request, Request) else "GET",
+        "headers": _logging_safe_headers_from(headers),
+    }
+
+
+async def _validated_header_end_user_id(header_user: str, user_api_key_dict: UserAPIKeyAuth) -> str | None:
+    from litellm.proxy.auth.auth_checks import get_key_end_user_budget_id, resolve_and_validate_end_user_id
+    from litellm.proxy.proxy_server import prisma_client, proxy_logging_obj, user_api_key_cache
+
+    end_user_id: Final = coerce_user_id_to_str(header_user) if litellm.validate_end_user_id_in_db else header_user
+    if end_user_id is None:
+        return None
+    return await resolve_and_validate_end_user_id(
+        raw_end_user_id=end_user_id,
+        prisma_client=prisma_client,
+        user_api_key_cache=user_api_key_cache,
+        parent_otel_span=user_api_key_dict.parent_otel_span,
+        proxy_logging_obj=proxy_logging_obj,
+        key_end_user_budget_id=get_key_end_user_budget_id(
+            user_api_key_dict.metadata  # pyright: ignore[reportUnknownMemberType, reportUnknownArgumentType]  # untyped base field
+        ),
+    )
+
+
 async def add_litellm_data_to_request(
     data: dict,
     request: Request,
@@ -3703,12 +4146,17 @@ async def add_litellm_data_to_request(
     from litellm.proxy.proxy_server import llm_router, premium_user
     from litellm.types.proxy.litellm_pre_call_utils import RedactedDict, SecretFields
 
-    apply_best_effort_alias(cast("dict[str, object]", data))  # cast-ok: JSON request keys are strings
+    _body: Final = cast("dict[str, object]", data)  # cast-ok: JSON request keys are strings
+    apply_best_effort_alias(_body)
     # Strip internal-only keys from user input before the proxy sets its own.
     # These keys are injected by the proxy itself below — user-supplied values
     # must not be trusted.
     _allow_client_mock_response: Final = _key_or_team_allows_client_mock_response(user_api_key_dict)
-    _allow_client_message_redaction_opt_out = _key_or_team_allows_client_message_redaction_opt_out(user_api_key_dict)
+    _redacts_no_log: Final = redacts_no_log_request(as_str_mapping(_DECODED_JSON.validate_python(data)))
+    _allow_client_message_redaction_opt_out = (
+        not _redacts_no_log and _key_or_team_allows_client_message_redaction_opt_out(user_api_key_dict)
+    )
+    drop_client_set_user_api_key_fields(_body)
     for _internal_key in _UNTRUSTED_ROOT_CONTROL_FIELDS:
         if _allow_client_mock_response and _internal_key in _CLIENT_MOCK_CONTROL_FIELDS:
             continue
@@ -3720,7 +4168,7 @@ async def add_litellm_data_to_request(
         if data.get(_metadata_field) is not None
     }
     _normalized_metadata_by_field: Final = {
-        _metadata_field: _normalized_metadata_object(_metadata_field, _raw_metadata)
+        _metadata_field: normalized_metadata_object(_metadata_field, _raw_metadata)
         for _metadata_field, _raw_metadata in _raw_metadata_by_field.items()
     }
     data.update(_normalized_metadata_by_field)
@@ -3776,12 +4224,19 @@ async def add_litellm_data_to_request(
     # attacker-forged user_api_key_* fields.
     _litellm_received_at: Final[datetime | None] = getattr(request.state, "litellm_received_at", None)
     arrival_time: Final = _litellm_received_at.timestamp() if _litellm_received_at is not None else time.time()
+    sent_fields: Final = _REQUEST_FIELDS.validate_python(data)
     data["proxy_server_request"] = {
         "url": str(request.url),
         "method": request.method,
         "headers": _logging_safe_headers,
         "body": None,  # filled in post-strip; see below
-        "credential_fields": tuple(sorted(name for name in _TRANSPORT_ONLY_CREDENTIAL_KEYS if name in data)),
+        "credential_fields": tuple(
+            sorted(
+                name
+                for name in _TRANSPORT_ONLY_CREDENTIAL_KEYS
+                if name in sent_fields and not is_blank_configurable_credential(name, sent_fields[name])
+            )
+        ),
         "arrival_time": arrival_time,  # Track when request arrived at proxy
     }
 
@@ -3855,7 +4310,7 @@ async def add_litellm_data_to_request(
     user: Final = LiteLLMProxyRequestSetup.get_user_from_headers(_headers, general_settings)
     if user is not None:
         if user_api_key_dict.end_user_id is None:
-            user_api_key_dict.end_user_id = user
+            user_api_key_dict.end_user_id = await _validated_header_end_user_id(user, user_api_key_dict)
         if "user" not in data:
             data["user"] = user
 
@@ -3883,8 +4338,11 @@ async def add_litellm_data_to_request(
 
     ## Forward any LLM API Provider specific headers in extra_headers
     used_client_oauth_token: Final = add_provider_specific_headers_to_request(data=data, headers=_headers)
-    caller_fields: Final = _caller_credential_fields(_REQUEST_FIELDS.validate_python(data))
+    caller_fields: Final = caller_credential_fields(_REQUEST_FIELDS.validate_python(data))
     data["proxy_server_request"]["caller_credential_fields"] = caller_fields  # rebind-ok: data is an out-param
+    data["proxy_server_request"]["caller_aws_fields"] = caller_aws_field_paths(  # rebind-ok: data is an out-param
+        _REQUEST_FIELDS.validate_python(data)
+    )
 
     ## Cache Controls
     cache_control_header: Final[str | None] = _headers.get("cache-control")
@@ -3947,6 +4405,11 @@ async def add_litellm_data_to_request(
             data[field] = price  # rebind-ok: data is an out-param
     strip_client_guardrail_information(data)
     _strip_router_reserved_metadata(data)
+    sanitized_user_config: Final = _user_config_without_proxy_owned_metadata(
+        _DECODED_JSON.validate_python(data["user_config"]) if "user_config" in data else None
+    )
+    if sanitized_user_config is not None:
+        data["user_config"] = sanitized_user_config  # rebind-ok: data is an out-param
 
     # Same reason as the strips above: runs after the metadata string-to-dict parse
     # so JSON-string metadata cannot smuggle callback credentials past the dict guard.
@@ -4195,6 +4658,7 @@ async def add_litellm_data_to_request(
         {
             **key_and_team_logging_fields(user_api_key_dict=user_api_key_dict, proxy_config=proxy_config),
             **_response_cache_fields(_DECODED_JSON.validate_python(data), user_api_key_dict),
+            **({"no-log": False, "turn_off_message_logging": True} if _redacts_no_log else {}),
         }
     )
 
@@ -4211,6 +4675,11 @@ async def add_litellm_data_to_request(
     # Team Model Aliases
     _update_model_if_team_alias_exists(
         data=data,
+        user_api_key_dict=user_api_key_dict,
+    )
+
+    _update_advisor_models_if_team_alias_exists(
+        data=cast(dict[str, object], data),  # cast-ok: request body is a str-keyed JSON object
         user_api_key_dict=user_api_key_dict,
     )
 
@@ -4736,6 +5205,29 @@ def _update_model_if_team_alias_exists(
         data["model"] = rewrite.target
 
 
+def _advisor_tool_with_team_alias(tool: object, user_api_key_dict: UserAPIKeyAuth, llm_router: Router | None) -> object:
+    fields: Final = as_str_mapping(tool)
+    if fields is None or fields.get("type") != ANTHROPIC_ADVISOR_TOOL_TYPE:
+        return tool
+    target: Final = team_alias_target(fields.get("model"), user_api_key_dict, llm_router)
+    return tool if target is None else {**fields, "model": target}
+
+
+def _update_advisor_models_if_team_alias_exists(
+    data: dict[str, object],  # mutable-ok: request preparation rewrites the body tools in place
+    user_api_key_dict: UserAPIKeyAuth,
+) -> None:
+    """Point each native advisor tool's model at the team's alias target, as is done for ``model``."""
+    tools: Final = as_object_list(data.get("tools"))
+    if not tools or not user_api_key_dict.team_model_aliases:
+        return
+    from litellm.proxy.proxy_server import llm_router
+
+    data["tools"] = [  # rebind-ok: data is an out-param
+        _advisor_tool_with_team_alias(tool, user_api_key_dict, llm_router) for tool in tools
+    ]
+
+
 @dataclass(frozen=True, slots=True)
 class _StaleTeamAliasWarning:
     key: str
@@ -4919,7 +5411,11 @@ def _apply_credential_overrides_from_model_config(
         return
 
     # Respect clientside credentials — highest precedence
-    if data.get("api_base") is not None or data.get("api_key") is not None:
+    fields: Final = _REQUEST_FIELDS.validate_python(data)
+    caller_api_key: Final = fields.get("api_key")
+    if not is_blank_credential(fields.get("api_base")):
+        return
+    if not is_blank_credential(caller_api_key) and not is_whitespace_only(caller_api_key):
         return
 
     model_name: Final = data.get("model")
@@ -4969,9 +5465,21 @@ def _apply_credential_overrides_from_model_config(
         )
         return
 
+    if is_whitespace_only(caller_api_key):
+        if "api_key" not in credential_values:
+            return
+        raise HTTPException(
+            status_code=400,
+            detail={
+                "error": "invalid_request",
+                "param": "api_key",
+                "message": "api_key is only whitespace. Send a real key, or leave api_key out to use the model's own.",
+            },
+        )
+
     # Apply credential overrides only for keys not already in the request
     for key in ("api_base", "api_key", "api_version"):
-        if key in credential_values and key not in data:
+        if key in credential_values and is_blank_credential(fields.get(key)):
             data[key] = credential_values[key]
 
     _safe_model: Final = str(model_name).replace("\n", "").replace("\r", "")
@@ -5319,12 +5827,51 @@ def _add_guardrails_from_policies_in_metadata(
     )
 
 
+def _guardrail_entry_names(entry: object) -> tuple[str, ...]:
+    if isinstance(entry, str):
+        return (entry,)
+    if isinstance(entry, dict):
+        keys: Final = cast("dict[object, object]", entry)  # cast-ok: keys are narrowed to str below
+        return tuple(key for key in keys if isinstance(key, str))
+    return ()
+
+
+def _guardrail_names(bucket: object) -> frozenset[str]:
+    fields: Final = as_str_mapping(bucket)
+    entries: Final = as_object_list(fields.get("guardrails")) if fields is not None else None
+    return frozenset(itertools.chain.from_iterable(_guardrail_entry_names(entry) for entry in entries or ()))
+
+
+def _directly_enabled_guardrail_names(data: Mapping[str, object]) -> frozenset[str]:
+    """Guardrails the key, team, project, or request enabled by name, as the request buckets list them right now."""
+    return (
+        _guardrail_names(data) | _guardrail_names(data.get("metadata")) | _guardrail_names(data.get("litellm_metadata"))
+    )
+
+
+def directly_enabled_guardrails(
+    user_api_key_dict: UserAPIKeyAuth, request_guardrails: Sequence[object] = ()
+) -> frozenset[str]:
+    """Guardrails the key, team, project, or request enables by name, for a caller whose request bucket already
+    holds the guardrails policies added and so can no longer tell the two apart."""
+    auth_buckets: Final = ("metadata", "team_metadata", "project_metadata")
+    sources: Final[tuple[object, ...]] = (
+        *(getattr(user_api_key_dict, field, None) for field in auth_buckets),
+        {"guardrails": list(request_guardrails)},
+    )
+    return frozenset(itertools.chain.from_iterable(_guardrail_names(source) for source in sources))
+
+
 def add_guardrails_from_auth_metadata(
     user_api_key_dict: UserAPIKeyAuth,
     data: dict[str, object],  # mutable-ok: writes guardrails into the live request dict, same contract as helpers
     metadata_variable_name: str,
-) -> None:
-    """Resolve key, team, and project guardrails, direct and via policies, onto the request metadata."""
+) -> frozenset[str]:
+    """
+    Resolve key, team, and project guardrails, direct and via policies, onto the request metadata.
+
+    Returns the guardrails enabled by name, read before the key, team, and project policies add theirs.
+    """
     add_guardrails_from_key_or_team_metadata(
         key_metadata=user_api_key_dict.metadata,
         team_metadata=user_api_key_dict.team_metadata,
@@ -5332,6 +5879,7 @@ def add_guardrails_from_auth_metadata(
         data=data,
         metadata_variable_name=metadata_variable_name,
     )
+    directly_enabled: Final = _directly_enabled_guardrail_names(data)
     _add_guardrails_from_policies_in_metadata(
         key_metadata=user_api_key_dict.metadata,
         team_metadata=user_api_key_dict.team_metadata,
@@ -5339,6 +5887,7 @@ def add_guardrails_from_auth_metadata(
         data=data,
         metadata_variable_name=metadata_variable_name,
     )
+    return directly_enabled
 
 
 async def move_guardrails_to_metadata(
@@ -5377,7 +5926,7 @@ async def move_guardrails_to_metadata(
             data.pop("policies", None)
             return
 
-    add_guardrails_from_auth_metadata(
+    directly_enabled_guardrails: Final = add_guardrails_from_auth_metadata(
         user_api_key_dict=user_api_key_dict,
         data=data,  # pyright: ignore[reportUnknownArgumentType]  # request data retains a legacy dynamic shape
         metadata_variable_name=_metadata_variable_name,
@@ -5390,6 +5939,7 @@ async def move_guardrails_to_metadata(
         data=data,
         metadata_variable_name=_metadata_variable_name,
         user_api_key_dict=user_api_key_dict,
+        directly_enabled_guardrails=directly_enabled_guardrails,
     )
 
     #########################################################################################
@@ -5438,9 +5988,13 @@ def _match_and_track_policies(
     request_body_policies: Sequence[str],
     policies_override: dict[str, "Policy"] | None = None,
     attachment_registry_override: "AttachmentRegistry | None" = None,
+    directly_enabled_guardrails: frozenset[str] | None = None,
 ) -> tuple[list[str], dict[str, str]]:
     """
     Match policies via attachments and request body, track them in metadata.
+
+    `directly_enabled_guardrails` is the set read before key, team, and project policies added theirs. Without
+    it the request buckets are read as they are, for callers that resolve no such policies first.
 
     Returns:
         Tuple of (applied_policy_names, policy_reasons)
@@ -5458,7 +6012,16 @@ def _match_and_track_policies(
         attachment_registry_override if attachment_registry_override is not None else get_attachment_registry()
     )
     matches_with_reasons: Final = attachment_registry.get_attached_policies_with_reasons(
-        context, PolicyMatcher.policy_applies(context, policies_override)
+        context,
+        PolicyMatcher.policy_applies(context, policies_override),
+        PolicyMatcher.policy_hooks(policies_override),
+        PolicyMatcher.pipeline_steps_any_of(
+            _guardrail_names(data) | directly_enabled_guardrails
+            if directly_enabled_guardrails is not None
+            else _directly_enabled_guardrail_names(data),
+            context,
+            policies_override,
+        ),
     )
     matching_policy_names: Final = [m["policy_name"] for m in matches_with_reasons]
     policy_reasons: Final = {m["policy_name"]: m["matched_via"] for m in matches_with_reasons}
@@ -5584,6 +6147,7 @@ async def add_guardrails_from_policy_engine(
     data: dict[str, object],  # mutable-ok: pops the request's policies and records the resolved guardrails in place
     metadata_variable_name: str,
     user_api_key_dict: UserAPIKeyAuth,
+    directly_enabled_guardrails: frozenset[str] | None = None,
 ) -> None:
     """
     Add guardrails from the policy engine based on request context.
@@ -5602,6 +6166,8 @@ async def add_guardrails_from_policy_engine(
         data: The request data to update
         metadata_variable_name: The name of the metadata field in data
         user_api_key_dict: The user's API key authentication info
+        directly_enabled_guardrails: Guardrails enabled by name, read before key, team, and project policies
+            added theirs. Without it the request buckets are read as they are
     """
     from litellm._logging import verbose_proxy_logger
     from litellm.proxy.policy_engine.policy_registry import get_policy_registry
@@ -5665,6 +6231,7 @@ async def add_guardrails_from_policy_engine(
         context,
         request_body_policies,
         policies_override=merged_policies if request_body_version_ids else None,
+        directly_enabled_guardrails=directly_enabled_guardrails,
     )
 
     # Resolve and apply guardrails. Use applied_policy_names so request-body policies
@@ -5688,10 +6255,16 @@ _ANTHROPIC_API_HEADER_PROVIDERS: Final = ",".join(
     )
 )
 _NATIVE_MESSAGES_ANTHROPIC_API_HEADER_PROVIDERS: Final = ",".join(
-    (LlmProviders.AZURE_AI.value, LlmProviders.DATABRICKS.value)
+    (
+        LlmProviders.AZURE_AI.value,
+        LlmProviders.DATABRICKS.value,
+        LlmProviders.OPENCODE.value,
+        LlmProviders.OPENCODE_GO.value,
+    )
 )
 _ANTHROPIC_OAUTH_CREDENTIAL_PROVIDERS: Final = ",".join(sorted(ANTHROPIC_OAUTH_FORWARD_PROVIDERS))
 _CHATGPT_OAUTH_CREDENTIAL_PROVIDERS: Final = LlmProviders.CHATGPT.value
+_OPENCODE_PROVIDERS: Final = ",".join((LlmProviders.OPENCODE.value, LlmProviders.OPENCODE_GO.value))
 
 
 def forwarded_client_headers_stamp(
@@ -5732,6 +6305,9 @@ def add_provider_specific_headers_to_request(
         for header, value in headers.items()
         if header.lower().startswith(TYPESAFE_DANGER_ZONE_HEADER_PREFIX)
     }
+    opencode_session_headers: Final = {
+        header: value for header, value in headers.items() if header.lower() == "x-opencode-session" and value.strip()
+    }
 
     scoped_headers: Final = [
         scoped_header
@@ -5756,6 +6332,7 @@ def add_provider_specific_headers_to_request(
             ProviderSpecificHeader(
                 custom_llm_provider=LlmProviders.TYPESAFE.value, extra_headers=typesafe_danger_zone_headers
             ),
+            ProviderSpecificHeader(custom_llm_provider=_OPENCODE_PROVIDERS, extra_headers=opencode_session_headers),
             ProviderSpecificHeader(
                 custom_llm_provider=_CHATGPT_OAUTH_CREDENTIAL_PROVIDERS,
                 extra_headers=chatgpt_oauth_credential_headers,
