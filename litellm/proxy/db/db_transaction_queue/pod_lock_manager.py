@@ -224,7 +224,8 @@ end
         Atomically delete lock key only if current pod owns it.
 
         Falls back to get/delete for non-RedisCache implementations that do not
-        expose Lua script registration.
+        expose Lua script registration. When the script itself fails, leaves the
+        lock to expire on its TTL.
         """
         script_register: Final = (
             self.redis_cache.async_register_script
@@ -240,15 +241,13 @@ end
                 # the Lua equality check matches and the lock is released
                 result = await self._release_lock_script(keys=[lock_key], args=[json.dumps(self.pod_id)])
                 return int_of(result or 0)
-            except Exception:
-                # Lua execution failed (e.g. Redis restart cleared loaded scripts,
-                # or scripting is disabled). Reset cached script handle and fall
-                # through to the GET + DEL fallback so the lock is still released.
+            except Exception:  # noqa: BLE001  # refuse non-atomic fallback; a separate GET+DEL could delete another pod's lock
                 self._release_lock_script = None
                 verbose_proxy_logger.warning(
-                    "Lua compare-and-delete failed for lock_key=%s, falling back to GET+DEL",
+                    "Lua compare-and-delete failed for lock_key=%s; leaving the lock to expire on its TTL",
                     lock_key,
                 )
+                return 0
 
         current_value = await self.redis_cache.async_get_cache(lock_key)
         if isinstance(current_value, bytes):
