@@ -253,7 +253,7 @@ class StrategySelectors:
 
             logging_obj: Final = request.get("litellm_logging_obj")
             if isinstance(logging_obj, Logging):
-                logging_obj.add_dynamic_callback(selector)
+                logging_obj.replace_global_callback(selector)
         return selector
 
     def _registered_strategies(self) -> frozenset[str]:
