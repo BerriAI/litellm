@@ -2485,6 +2485,212 @@ def _paused_turn_replay(
     return tuple(block for block in tool_invokes if _block_id(block) not in dropped_ids), ()
 
 
+class _PlacedToolCall(NamedTuple):
+    position: int
+    text_before: int | None
+
+
+class _WrittenEntry(NamedTuple):
+    text_before: int | None
+    text_through: int | None
+    blocks: tuple[AnthropicMessagesAssistantMessageValues, ...]
+
+
+def _placed_tool_call(call: object, *, records_text: bool, streamed: bool) -> tuple[str, _PlacedToolCall] | None:
+    call_id: Final = message_field(call, "id")
+    position: Final = message_field(call, "block_index" if streamed else "index")
+    text_offset: Final = message_field(call, "text_offset") or 0
+    if not isinstance(call_id, str):
+        return None
+    if type(position) is not int or type(text_offset) is not int:
+        return None
+    return call_id, _PlacedToolCall(position, text_offset if records_text else None)
+
+
+def _placed_tool_calls(
+    message: Mapping[str, object], rename_tool_use_id: Callable[[str], str]
+) -> Mapping[str, _PlacedToolCall] | None:
+    """
+    Where the reply wrote each tool call among its blocks, and for a server call the length of the text before
+    it. An unstreamed reply gives every call its ``index``, while a stream numbers its tool calls apart and
+    places only server calls, with ``block_index``. ``None`` when any call is left without a place.
+    """
+    provider_fields: Final = as_str_mapping(message.get("provider_specific_fields")) or {}
+    server_tool_calls: Final = parts_of(provider_fields.get("server_tool_calls"))
+    streamed: Final = any(message_field(call, "tool_calls_before") is not None for call in server_tool_calls)
+    placed: Final = (
+        *(_placed_tool_call(call, records_text=True, streamed=streamed) for call in server_tool_calls),
+        *(
+            _placed_tool_call(call, records_text=False, streamed=streamed)
+            for call in parts_of(message.get("tool_calls"))
+        ),
+    )
+    if not placed or None in placed:
+        return None
+    return MappingProxyType({rename_tool_use_id(call_id): where for call_id, where in filter(None, placed)})
+
+
+_ToolBlock = TypeVar("_ToolBlock", bound=Mapping[str, object])
+
+
+def _answers_only_its_call(group: Sequence[Mapping[str, object]]) -> bool:
+    return all(block.get("tool_use_id") == _block_id(group[0]) for block in group[1:])
+
+
+def _tool_groups(tool_invokes: Sequence[_ToolBlock]) -> tuple[tuple[_ToolBlock, ...], ...] | None:
+    starts: Final = tuple(
+        index for index, block in enumerate(tool_invokes) if block.get("type") in ("server_tool_use", "tool_use")
+    )
+    if not starts or starts[0] != 0:
+        return None
+    groups: Final = tuple(
+        tuple(tool_invokes[start:end]) for start, end in zip(starts, (*starts[1:], len(tool_invokes)))
+    )
+    return groups if all(map(_answers_only_its_call, groups)) else None
+
+
+def _text_entries(text: str, cuts: Iterable[int], cache_control: Mapping[str, object]) -> tuple[_WrittenEntry, ...]:
+    bounds: Final = sorted(frozenset((0, len(text), *(min(cut, len(text)) for cut in cuts))))
+    spans: Final = tuple((start, end) for start, end in zip(bounds, bounds[1:]) if text[start:end].strip())
+    return tuple(
+        _WrittenEntry(
+            start,
+            end,
+            (
+                cast(  # cast-ok: the message's own cache_control, validated where the text block is replayed
+                    "AnthropicMessagesTextParam",
+                    {"type": "text", "text": text[start:end], **(cache_control if index == len(spans) - 1 else {})},
+                ),
+            ),
+        )
+        for index, (start, end) in enumerate(spans)
+    )
+
+
+def _written_before(entry: _WrittenEntry) -> tuple[int, bool]:
+    return (entry.text_before or 0, entry.text_through != entry.text_before)
+
+
+def _text_through(before: int, entry: _WrittenEntry) -> int:
+    return before if entry.text_through is None else entry.text_through
+
+
+def _agrees_with_recorded_text(entries: Sequence[_WrittenEntry]) -> bool:
+    text_written: Final = itertools.accumulate(entries, _text_through, initial=0)
+    return all(entry.text_before is None or entry.text_before == before for entry, before in zip(entries, text_written))
+
+
+def _str_ids(values: Iterable[object]) -> frozenset[str]:
+    return frozenset(value for value in values if isinstance(value, str))
+
+
+def _is_one_of(value: object, ids: Container[str]) -> bool:
+    return isinstance(value, str) and value in ids
+
+
+def _results_answer_only_own_calls(message: Mapping[str, object], provider_fields: Mapping[str, object]) -> bool:
+    own_call_ids: Final = _str_ids(
+        message_field(call, "id")
+        for call in (*parts_of(provider_fields.get("server_tool_calls")), *parts_of(message.get("tool_calls")))
+    )
+    return all(
+        _is_one_of(message_field(result, "tool_use_id"), own_call_ids)
+        for result in (
+            *parts_of(provider_fields.get("web_search_results")),
+            *parts_of(provider_fields.get("tool_results")),
+        )
+    )
+
+
+def _text_of_a_placeable_turn(
+    message: Mapping[str, object], raw_thinking: Sequence[object], thinking_blocks: Sequence[object]
+) -> str | None:
+    content: Final = message.get("content")
+    provider_fields: Final = as_str_mapping(message.get("provider_specific_fields")) or {}
+    if not (content is None or isinstance(content, str)) or content == EMPTY_TEXT_PLACEHOLDER:
+        return None
+    if provider_fields.get("compaction_blocks") or len(raw_thinking) != len(thinking_blocks):
+        return None
+    return (content or "") if _results_answer_only_own_calls(message, provider_fields) else None
+
+
+def _placed_tool_groups(
+    message: Mapping[str, object],
+    tool_invokes: Sequence[_AnthropicToolInvokeItem],
+    rename_tool_use_id: Callable[[str], str],
+) -> tuple[tuple[tuple[_AnthropicToolInvokeItem, ...], _PlacedToolCall], ...] | None:
+    placed: Final = _placed_tool_calls(message, rename_tool_use_id)
+    groups: Final = _tool_groups(tool_invokes)
+    if placed is None or groups is None or not all(_is_one_of(_block_id(group[0]), placed) for group in groups):
+        return None
+    if not any(message_field(group[0], "type") == "server_tool_use" for group in groups):
+        return None
+    return tuple((group, placed[str(_block_id(group[0]))]) for group in groups)
+
+
+def _server_tool_turn_in_written_order(
+    message: Mapping[str, object],
+    tool_invokes: Sequence[_AnthropicToolInvokeItem],
+    replayed_tool_invokes: Sequence[_AnthropicToolInvokeItem],
+    thinking_blocks: Sequence[ChatCompletionThinkingBlock | ChatCompletionRedactedThinkingBlock],
+    rename_tool_use_id: Callable[[str], str],
+) -> tuple[AnthropicMessagesAssistantMessageValues, ...] | None:
+    """
+    An unstreamed reply gives each tool call its block ``index``, and each server call and thinking block
+    the length of the text written before it, so a turn goes back exactly as Claude wrote it, which a
+    resumed answer needs. ``None`` when those leave any block's place open, as after a stream.
+    """
+    raw_thinking: Final = as_object_list(with_forwarded_text_offsets(message, message.get("thinking_blocks"))) or []
+    text: Final = _text_of_a_placeable_turn(message, raw_thinking, thinking_blocks)
+    placed_groups: Final = _placed_tool_groups(message, tool_invokes, rename_tool_use_id)
+    if text is None or placed_groups is None:
+        return None
+    groups: Final = tuple(group for group, _ in placed_groups)
+    placements: Final = tuple(where for _, where in placed_groups)
+    kept_ids: Final = _str_ids(map(_block_id, replayed_tool_invokes))
+    tool_entries: Final = tuple(
+        _WrittenEntry(
+            where.text_before,
+            where.text_before,
+            tuple(map(_as_assistant_block, group)) if _block_id(group[0]) in kept_ids else (),
+        )
+        for where, group in zip(placements, groups)
+    )
+    thinking_offsets: Final = tuple(_text_offset(as_str_mapping(block)) for block in raw_thinking)
+    free_entries: Final = sorted(
+        (
+            *(_WrittenEntry(offset, offset, (block,)) for offset, block in zip(thinking_offsets, thinking_blocks)),
+            *_text_entries(
+                text,
+                (*thinking_offsets, *(where.text_before or 0 for where in placements)),
+                {"cache_control": message["cache_control"]} if "cache_control" in message else {},
+            ),
+        ),
+        key=_written_before,
+    )
+    taken: Final = tuple(
+        itertools.chain.from_iterable(
+            range(where.position, where.position + len(group)) for where, group in zip(placements, groups)
+        )
+    )
+    gaps: Final = sorted(frozenset(range(max(taken) + 1)) - frozenset(taken))
+    if len(frozenset(taken)) != len(taken) or len(free_entries) < len(gaps):
+        return None
+    by_position: Final = MappingProxyType(
+        {
+            **{where.position: entry for where, entry in zip(placements, tool_entries)},
+            **dict(zip(gaps, free_entries)),
+        }
+    )
+    written: Final = (
+        *(by_position[position] for position in sorted(by_position)),
+        *free_entries[len(gaps) :],
+    )
+    if not _agrees_with_recorded_text(written):
+        return None
+    return tuple(itertools.chain.from_iterable(entry.blocks for entry in written))
+
+
 def _str_mappings_in(items: object) -> tuple[Mapping[str, object], ...]:
     try:
         validated: Final = _OBJECT_LIST.validate_python(items)
@@ -4282,6 +4488,19 @@ def anthropic_messages_pt(
             )
 
             if (
+                written_turn := _server_tool_turn_in_written_order(
+                    assistant_content_block,
+                    tool_invoke_results,
+                    replayed_tool_invokes,
+                    thinking_blocks or (),
+                    rename_tool_use_id,
+                )
+            ) is not None:
+                assistant_content.extend(
+                    block for block in written_turn if message_field(block, "id") not in unique_tool_ids
+                )
+                unique_tool_ids.update(filter(None, (message_field(block, "id") for block in written_turn)))
+            elif (
                 thinking_blocks is not None
                 and _has_server_tool_calls
                 and isinstance(assistant_content_block.get("content", None), (str, type(None)))
@@ -4460,7 +4679,7 @@ def anthropic_messages_pt(
 
                     assistant_content.append(_anthropic_text_content_element)
 
-            if assistant_tool_calls is not None:  # support assistant tool invoke conversion
+            if assistant_tool_calls is not None and written_turn is None:  # support assistant tool invoke conversion
                 # Prevent "tool_use ids must be unique" errors by filtering duplicates
                 # This can happen when merging history that already contains the tool calls
                 for item in replayed_tool_invokes:

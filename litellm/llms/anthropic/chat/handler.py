@@ -127,6 +127,10 @@ _STR_KEYED_MAPPING: Final = TypeAdapter(Mapping[str, object])
 class _StreamedServerToolCall(ChatCompletionToolCallChunk):
     tool_calls_before: ReadOnly[int]
     """How many regular tool calls Claude wrote before this one, since a streamed reply keeps no shared index."""
+    block_index: ReadOnly[int]
+    """Where Claude wrote it among the reply's blocks."""
+    text_offset: ReadOnly[int]
+    """How much of the reply's text Claude wrote before it."""
 
 
 def _loads_stream_chunk(payload: str) -> dict[str, object] | None:
@@ -1622,7 +1626,7 @@ class ModelResponseIterator:
                             )
 
             elif type_chunk == "content_block_stop":
-                ContentBlockStop(**chunk)
+                stopped_block: Final = ContentBlockStop(**chunk)
                 if chunk.get("incomplete") is True:  # pyright: ignore[reportUnknownMemberType]  # the stream event arrives as a bare dict
                     provider_specific_fields["incomplete"] = True
                 # check if tool call content block - only for tool_use and server_tool_use blocks
@@ -1668,6 +1672,8 @@ class ModelResponseIterator:
                                 ),
                                 index=len(self._server_tool_calls),
                                 tool_calls_before=self.tool_index + 1,
+                                block_index=stopped_block["index"],
+                                text_offset=self._streamed_text_length,
                             ),
                         )
                         provider_specific_fields["server_tool_calls"] = list(self._server_tool_calls)

@@ -6631,7 +6631,9 @@ _WRITTEN_WITH_THINKING_AFTER_TEXT: Final = (
 )
 
 
-def _anthropic_stream_events(written: tuple[dict[str, object], ...]) -> tuple[dict[str, object], ...]:
+def _anthropic_stream_events(
+    written: tuple[dict[str, object], ...], stop_reason: str = "tool_use"
+) -> tuple[dict[str, object], ...]:
     def block_events(index: int, block: dict[str, object]) -> tuple[dict[str, object], ...]:
         match block:
             case {"type": "thinking", "thinking": thinking, "signature": signature}:
@@ -6643,9 +6645,12 @@ def _anthropic_stream_events(written: tuple[dict[str, object], ...]) -> tuple[di
             case {"type": "text", "text": text}:
                 start = {"type": "text", "text": ""}
                 deltas = ({"type": "text_delta", "text": text},)
-            case {"type": "tool_use", "input": tool_input}:
+            case {"type": "tool_use" | "server_tool_use", "input": tool_input}:
                 start = {**block, "input": {}}
                 deltas = ({"type": "input_json_delta", "partial_json": json.dumps(tool_input)},)
+            case {"type": "web_search_tool_result"}:
+                start = block
+                deltas = ()
             case _:
                 raise AssertionError(block)
         return (
@@ -6658,11 +6663,50 @@ def _anthropic_stream_events(written: tuple[dict[str, object], ...]) -> tuple[di
         *chain.from_iterable(block_events(index, block) for index, block in enumerate(written)),
         {
             "type": "message_delta",
-            "delta": {"stop_reason": "tool_use", "stop_sequence": None},
+            "delta": {"stop_reason": stop_reason, "stop_sequence": None},
             "usage": {"output_tokens": 30},
         },
         {"type": "message_stop"},
     )
+
+
+def _finished_search(search_id: str) -> tuple[dict[str, object], dict[str, object]]:
+    return (
+        {"type": "server_tool_use", "id": search_id, "name": "web_search", "input": {"query": search_id}},
+        {
+            "type": "web_search_tool_result",
+            "tool_use_id": search_id,
+            "content": [
+                {"type": "web_search_result", "url": "https://city.example", "title": search_id, "encrypted_content": "e"}
+            ],
+        },
+    )
+
+
+_PAUSED_SEARCH_WITH_THINKING: Final = (
+    {"type": "thinking", "thinking": "Plan the searches.", "signature": "sig-plan"},
+    {"type": "text", "text": "Searching now."},
+    *_finished_search("srvtoolu_a"),
+    {"type": "text", "text": "Found Tokyo."},
+    *_finished_search("srvtoolu_b"),
+    {"type": "thinking", "thinking": "One more city.", "signature": "sig-more"},
+    {"type": "server_tool_use", "id": "srvtoolu_pending", "name": "web_search", "input": {"query": "next"}},
+)
+
+
+def test_streamed_paused_search_turn_sent_back_as_assembled_replays_its_blocks_unchanged():
+    iterator: Final = ModelResponseIterator(streaming_response=MagicMock(), sync_stream=True, json_mode=False)
+    chunks: Final = [
+        iterator.chunk_parser(event)
+        for event in _anthropic_stream_events(_PAUSED_SEARCH_WITH_THINKING, stop_reason="pause_turn")
+    ]
+    user_message: Final = {"role": "user", "content": "Find sister cities"}
+
+    assistant: Final = litellm.stream_chunk_builder(chunks=chunks, messages=[user_message]).choices[0].message
+    history: Final = [user_message, json.loads(assistant.model_dump_json(exclude_none=True))]
+    replayed: Final = anthropic_messages_pt(messages=history, model="claude-opus-5-6", llm_provider="anthropic")
+
+    assert replayed[1]["content"] == list(_PAUSED_SEARCH_WITH_THINKING)
 
 
 def test_streamed_thinking_written_after_text_goes_back_where_claude_wrote_it():

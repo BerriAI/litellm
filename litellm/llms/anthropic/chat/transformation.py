@@ -269,6 +269,19 @@ def _written_after_text(
             yield {**block, "text_offset": written}
 
 
+def _text_written_before_each_block(completion_response: Mapping[str, object]) -> tuple[int, ...]:
+    content: Final = tuple(
+        as_str_mapping(block) or {} for block in as_object_list(completion_response.get("content")) or ()
+    )
+    return tuple(accumulate(content, _text_length_through, initial=0))
+
+
+def _with_text_written_before(call: ChatCompletionToolCallChunk, text_before: Sequence[int]) -> Mapping[str, object]:
+    """A server tool call written after text carries the length of that text as ``text_offset``, as a thinking block does."""
+    written: Final = text_before[call["index"]] if 0 <= call["index"] < len(text_before) else 0
+    return {**call, "text_offset": written} if written else call
+
+
 def _iteration_tokens(iteration: Mapping[str, object], field: str) -> int:
     count: Final = iteration.get(field)
     return int(count) if isinstance(count, (int, float)) and 0 < count < float("inf") else 0
@@ -3962,7 +3975,10 @@ class AnthropicConfig(AnthropicModelInfo, BaseConfig):
         if compaction_blocks is not None:
             provider_specific_fields["compaction_blocks"] = compaction_blocks
 
-        server_tool_calls: Final = [tc for tc in tool_calls if tc["id"] in server_tool_use_ids]
+        text_before: Final = _text_written_before_each_block(completion_response)
+        server_tool_calls: Final = [
+            _with_text_written_before(tc, text_before) for tc in tool_calls if tc["id"] in server_tool_use_ids
+        ]
         if server_tool_calls:
             provider_specific_fields["server_tool_calls"] = server_tool_calls
 

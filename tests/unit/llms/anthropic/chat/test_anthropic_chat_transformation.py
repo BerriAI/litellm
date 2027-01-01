@@ -12309,6 +12309,104 @@ def test_pause_turn_lists_the_search_it_has_not_run_yet_as_in_progress(
     assert [(call.id, call.status, call.action.query) for call in calls] == expected_calls
 
 
+def _signed_thinking(thought: str) -> dict:
+    return {"type": "thinking", "thinking": thought, "signature": f"sig-{thought}"}
+
+
+def _finished_search(search_id: str) -> tuple[dict, dict]:
+    return (
+        {"type": "server_tool_use", "id": search_id, "name": "web_search", "input": {"query": search_id}},
+        {
+            "type": "web_search_tool_result",
+            "tool_use_id": search_id,
+            "content": [
+                {"type": "web_search_result", "url": "https://city.example", "title": search_id, "encrypted_content": "e"}
+            ],
+        },
+    )
+
+
+_SEARCHING_NOW: Final = {"type": "text", "text": "Searching now."}
+_FOUND_TOKYO: Final = {"type": "text", "text": "Found Tokyo."}
+_PAUSED_SEARCH_TURNS: Final = pytest.mark.parametrize(
+    "paused_blocks",
+    [
+        pytest.param(
+            (
+                _signed_thinking("plan"),
+                _SEARCHING_NOW,
+                *_finished_search("srvtoolu_a"),
+                *_finished_search("srvtoolu_b"),
+                _signed_thinking("more"),
+                *_finished_search("srvtoolu_c"),
+                _PENDING_SEARCH,
+            ),
+            id="thinking_between_searches",
+        ),
+        pytest.param(
+            (
+                _signed_thinking("plan"),
+                _SEARCHING_NOW,
+                *_finished_search("srvtoolu_a"),
+                _FOUND_TOKYO,
+                *_finished_search("srvtoolu_b"),
+                _PENDING_SEARCH,
+            ),
+            id="text_between_searches",
+        ),
+        pytest.param(
+            (_SEARCHING_NOW, *_finished_search("srvtoolu_a"), _FOUND_TOKYO, _PENDING_SEARCH),
+            id="without_thinking",
+        ),
+    ],
+)
+
+
+def _paused_search_message_as_returned(paused_blocks: tuple[dict, ...]) -> dict:
+    paused: Final = _transform_message_body(
+        {
+            **_paused_turn(*paused_blocks),
+            "stop_details": {"type": "pause_turn", "resumption": {"type": "available", "token": "resume-here"}},
+        }
+    )
+    return json.loads(paused.choices[0].message.model_dump_json(exclude_none=True))
+
+
+@_PAUSED_SEARCH_TURNS
+def test_a_paused_search_turn_sent_back_as_returned_resumes_with_its_blocks_unchanged(
+    local_model_cost_map, paused_blocks: tuple[dict, ...]
+):
+    request: Final = AnthropicConfig().transform_request(
+        model=UNFLAGGED_CLAUDE,
+        messages=[
+            {"role": "user", "content": "Find sister cities."},
+            _paused_search_message_as_returned(paused_blocks),
+        ],
+        optional_params={"max_tokens": 256, "resumption": {"type": "enabled", "token": "resume-here"}},
+        litellm_params={},
+        headers={},
+    )
+
+    assert request["messages"][-1] == {"role": "assistant", "content": list(paused_blocks)}
+
+
+@_PAUSED_SEARCH_TURNS
+def test_a_new_message_after_a_paused_search_turn_keeps_its_blocks_in_order_without_the_unrun_search(
+    local_model_cost_map, paused_blocks: tuple[dict, ...]
+):
+    request: Final = _chat_request(
+        AnthropicConfig(),
+        UNFLAGGED_CLAUDE,
+        [
+            {"role": "user", "content": "Find sister cities."},
+            _paused_search_message_as_returned(paused_blocks),
+            {"role": "user", "content": "Stop there."},
+        ],
+    )
+
+    assert request["messages"][1] == {"role": "assistant", "content": list(paused_blocks[:-1])}
+
+
 def _json_mode_message_body(stop_reason: str, stop_details: dict | None) -> dict:
     return {
         **_refusal_message_body(stop_reason, stop_details),
