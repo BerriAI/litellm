@@ -99,9 +99,7 @@ describe("UserBannerSettings", () => {
     renderWithProviders(<UserBannerSettings />);
     fireEvent.click(screen.getByRole("button", { name: "Save banner" }));
 
-    await waitFor(() =>
-      expect(mutateAsync).toHaveBeenCalledWith({ enabled: false, message: "", severity: "info" }),
-    );
+    await waitFor(() => expect(mutateAsync).toHaveBeenCalledWith({ enabled: false, message: "", severity: "info" }));
   });
 
   it("locks submit while in flight and ignores duplicate clicks", async () => {
@@ -157,9 +155,7 @@ describe("UserBannerSettings", () => {
     fireEvent.click(screen.getByRole("button", { name: "Save banner" }));
 
     await waitFor(() => {
-      const destructive = screen
-        .getAllByRole("alert")
-        .find((el) => el.getAttribute("data-variant") === "destructive");
+      const destructive = screen.getAllByRole("alert").find((el) => el.getAttribute("data-variant") === "destructive");
       expect(destructive).toHaveTextContent("DB down");
     });
     expect(messageInput).toHaveValue("Edited draft");

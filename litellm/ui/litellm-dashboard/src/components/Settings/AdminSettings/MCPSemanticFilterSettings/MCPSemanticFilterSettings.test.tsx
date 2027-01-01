@@ -211,7 +211,9 @@ describe("MCPSemanticFilterSettings", () => {
   });
 
   it("shows an error alert when the mutation fails and keeps user edits", async () => {
-    mockMutateAsync.mockRejectedValue(new ApiError("Failed to update settings", 500, { detail: "Failed to update settings" }));
+    mockMutateAsync.mockRejectedValue(
+      new ApiError("Failed to update settings", 500, { detail: "Failed to update settings" }),
+    );
     const user = userEvent.setup();
     await renderSettings({ accessToken: "test-token" });
 
@@ -219,9 +221,7 @@ describe("MCPSemanticFilterSettings", () => {
     await user.click(screen.getByRole("button", { name: /save settings/i }));
 
     await waitFor(() => {
-      const destructive = screen
-        .getAllByRole("alert")
-        .find((el) => el.getAttribute("data-variant") === "destructive");
+      const destructive = screen.getAllByRole("alert").find((el) => el.getAttribute("data-variant") === "destructive");
       expect(destructive).toHaveTextContent("Failed to update settings");
     });
     expect(screen.getByRole("switch")).toHaveAttribute("data-checked");
@@ -241,6 +241,45 @@ describe("MCPSemanticFilterSettings", () => {
     const topK = screen.getByRole("spinbutton");
     expect(topK).toHaveAttribute("aria-invalid", "true");
     expect(topK).toHaveFocus();
+  });
+
+  it("maps server field errors to embedding_model and focuses the combobox", async () => {
+    mockMutateAsync.mockRejectedValue(
+      new ApiError("Validation failed", 422, {
+        detail: [{ loc: ["body", "embedding_model"], msg: "Unknown embedding model" }],
+      }),
+    );
+    await renderSettings({ accessToken: "test-token" });
+
+    fireEvent.click(screen.getByRole("button", { name: /save settings/i }));
+
+    expect(await screen.findByText("Unknown embedding model")).toBeInTheDocument();
+    const combobox = screen.getByRole("combobox");
+    expect(combobox).toHaveAttribute("aria-invalid", "true");
+    expect(combobox).toHaveFocus();
+  });
+
+  it("preserves newer edits made while a save is in flight instead of overwriting them", async () => {
+    let resolveSave!: (value: MCPSemanticFilterSettingsPayload) => void;
+    mockMutateAsync.mockImplementation(
+      () =>
+        new Promise<MCPSemanticFilterSettingsPayload>((resolve) => {
+          resolveSave = resolve;
+        }),
+    );
+    await renderSettings({ accessToken: "test-token" });
+
+    fireEvent.click(screen.getByRole("button", { name: /save settings/i }));
+    await screen.findByRole("button", { name: /saving/i });
+
+    const topK = screen.getByRole("spinbutton");
+    fireEvent.change(topK, { target: { value: "42" } });
+
+    resolveSave(SWITCH_ONLY_PAYLOAD);
+    await screen.findByRole("button", { name: /save settings/i });
+
+    expect(topK).toHaveValue(42);
+    expect(screen.queryByText("Saved")).not.toBeInTheDocument();
   });
 
   it("should send the default values as the payload when only the switch is toggled", async () => {

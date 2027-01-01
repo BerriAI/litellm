@@ -1,5 +1,4 @@
 import {
-  ConfigType,
   DeleteProxyConfigFieldRequest,
   useDeleteProxyConfigField,
   useProxyConfig,

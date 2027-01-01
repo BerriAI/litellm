@@ -1,11 +1,6 @@
 import { apiClient } from "@/components/networking";
 import { useMutation, useQueryClient } from "@tanstack/react-query";
-import {
-  type UpdateUserBannerResponse,
-  type UserBanner,
-  type UserBannerUpdate,
-  userBannerKeys,
-} from "./useUserBanner";
+import { type UpdateUserBannerResponse, type UserBanner, type UserBannerUpdate, userBannerKeys } from "./useUserBanner";
 
 export const useUpdateUserBanner = (accessToken: string | null) => {
   const queryClient = useQueryClient();

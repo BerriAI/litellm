@@ -31,7 +31,8 @@ export const parseCoreTools = (text: string): string[] =>
 export const clampTopK = (value: number): number => Math.min(TOP_K_MAX, Math.max(TOP_K_MIN, Math.round(value)));
 
 export const storedValuesToForm = (values: StoredToolSearchValues): ToolSearchFormValues => ({
-  embedding_model: typeof values.embedding_model === "string" ? values.embedding_model : DEFAULT_FORM_VALUES.embedding_model,
+  embedding_model:
+    typeof values.embedding_model === "string" ? values.embedding_model : DEFAULT_FORM_VALUES.embedding_model,
   rerank_model: typeof values.rerank_model === "string" ? values.rerank_model : DEFAULT_FORM_VALUES.rerank_model,
   top_k: typeof values.top_k === "number" && Number.isFinite(values.top_k) ? values.top_k : DEFAULT_FORM_VALUES.top_k,
   similarity_threshold:

@@ -139,7 +139,12 @@ const LoggingSettingsForm: React.FC<LoggingSettingsFormProps> = ({ initialValues
     form.clearErrors("root");
     try {
       await onSubmit(values);
-      setSaved(true);
+      if (JSON.stringify(form.getValues()) === JSON.stringify(values)) {
+        form.reset(values);
+        setSaved(true);
+      } else {
+        form.reset(values, { keepValues: true });
+      }
     } catch (error) {
       applyServerErrors(error, form, {
         fieldMap: SERVER_FIELD_MAP,

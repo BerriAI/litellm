@@ -94,23 +94,24 @@ export default function MCPToolSearchSettings({ accessToken }: MCPToolSearchSett
     return () => subscription.unsubscribe();
   }, [form]);
 
-  const { isSubmitting, onSubmit: handleSubmit } = useFormSubmitLock(
-    form,
-    async (formValues: ToolSearchFormValues) => {
-      setSaved(false);
-      form.clearErrors("root");
-      try {
-        await updateSettingsAsync(formToPayload(formValues));
+  const { isSubmitting, onSubmit: handleSubmit } = useFormSubmitLock(form, async (formValues: ToolSearchFormValues) => {
+    setSaved(false);
+    form.clearErrors("root");
+    try {
+      await updateSettingsAsync(formToPayload(formValues));
+      if (JSON.stringify(form.getValues()) === JSON.stringify(formValues)) {
         form.reset(formValues);
         setSaved(true);
-      } catch (saveError) {
-        applyServerErrors(saveError, form, {
-          fieldMap: SERVER_FIELD_MAP,
-          fallbackMessage: parseErrorMessage(saveError),
-        });
+      } else {
+        form.reset(formValues, { keepValues: true });
       }
-    },
-  );
+    } catch (saveError) {
+      applyServerErrors(saveError, form, {
+        fieldMap: SERVER_FIELD_MAP,
+        fallbackMessage: parseErrorMessage(saveError),
+      });
+    }
+  });
 
   if (!accessToken) {
     return (
@@ -163,12 +164,22 @@ export default function MCPToolSearchSettings({ accessToken }: MCPToolSearchSett
                     t("mcpServers.toolSearchSettings.fields.embeddingModel.hint"),
                   )}
                 >
-                  {({ value, onChange, id, "aria-invalid": ariaInvalid, "aria-describedby": ariaDescribedBy }) => (
+                  {({
+                    ref,
+                    value,
+                    onChange,
+                    onBlur,
+                    id,
+                    "aria-invalid": ariaInvalid,
+                    "aria-describedby": ariaDescribedBy,
+                  }) => (
                     <SearchSelect
+                      ref={ref}
                       inputId={id}
                       options={embeddingModels.map((model) => ({ label: model.model_group, value: model.model_group }))}
                       value={value}
                       onValueChange={onChange}
+                      onBlur={onBlur}
                       allowClear
                       placeholder={
                         loadingModels
@@ -195,7 +206,15 @@ export default function MCPToolSearchSettings({ accessToken }: MCPToolSearchSett
                     t("mcpServers.toolSearchSettings.fields.topK.hint"),
                   )}
                 >
-                  {({ ref, value, onChange, onBlur, id, "aria-invalid": ariaInvalid, "aria-describedby": ariaDescribedBy }) => (
+                  {({
+                    ref,
+                    value,
+                    onChange,
+                    onBlur,
+                    id,
+                    "aria-invalid": ariaInvalid,
+                    "aria-describedby": ariaDescribedBy,
+                  }) => (
                     <Input
                       id={id}
                       ref={ref}
@@ -262,7 +281,15 @@ export default function MCPToolSearchSettings({ accessToken }: MCPToolSearchSett
                     t("mcpServers.toolSearchSettings.fields.coreTools.hint"),
                   )}
                 >
-                  {({ ref, value, onChange, onBlur, id, "aria-invalid": ariaInvalid, "aria-describedby": ariaDescribedBy }) => (
+                  {({
+                    ref,
+                    value,
+                    onChange,
+                    onBlur,
+                    id,
+                    "aria-invalid": ariaInvalid,
+                    "aria-describedby": ariaDescribedBy,
+                  }) => (
                     <Textarea
                       id={id}
                       ref={ref}

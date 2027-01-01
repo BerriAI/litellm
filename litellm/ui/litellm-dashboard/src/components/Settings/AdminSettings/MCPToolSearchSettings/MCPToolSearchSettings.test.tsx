@@ -135,9 +135,7 @@ describe("MCPToolSearchSettings", () => {
     fireEvent.click(screen.getByRole("button", { name: /save settings/i }));
 
     await waitFor(() => {
-      const destructive = screen
-        .getAllByRole("alert")
-        .find((el) => el.getAttribute("data-variant") === "destructive");
+      const destructive = screen.getAllByRole("alert").find((el) => el.getAttribute("data-variant") === "destructive");
       expect(destructive).toHaveTextContent("Backend error");
     });
   });

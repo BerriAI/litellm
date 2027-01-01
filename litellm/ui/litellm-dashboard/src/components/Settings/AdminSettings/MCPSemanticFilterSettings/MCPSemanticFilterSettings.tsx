@@ -140,8 +140,12 @@ export default function MCPSemanticFilterSettings({ accessToken }: MCPSemanticFi
       form.clearErrors("root");
       try {
         await updateSettingsAsync(formToPayload(formValues));
-        form.reset(formValues);
-        setSaved(true);
+        if (JSON.stringify(form.getValues()) === JSON.stringify(formValues)) {
+          form.reset(formValues);
+          setSaved(true);
+        } else {
+          form.reset(formValues, { keepValues: true });
+        }
       } catch (saveError) {
         applyServerErrors(saveError, form, {
           fieldMap: SERVER_FIELD_MAP,
@@ -216,7 +220,14 @@ export default function MCPSemanticFilterSettings({ accessToken }: MCPSemanticFi
                           )}
                           description={schema?.properties?.enabled?.description}
                         >
-                          {({ value, onChange, onBlur, id, "aria-invalid": ariaInvalid, "aria-describedby": ariaDescribedBy }) => (
+                          {({
+                            value,
+                            onChange,
+                            onBlur,
+                            id,
+                            "aria-invalid": ariaInvalid,
+                            "aria-describedby": ariaDescribedBy,
+                          }) => (
                             <Switch
                               id={id}
                               checked={value}
@@ -245,8 +256,17 @@ export default function MCPSemanticFilterSettings({ accessToken }: MCPSemanticFi
                             t("mcpServers.semanticFilterSettings.fields.embeddingModel.hint"),
                           )}
                         >
-                          {({ value, onChange, id, "aria-invalid": ariaInvalid, "aria-describedby": ariaDescribedBy }) => (
+                          {({
+                            ref,
+                            value,
+                            onChange,
+                            onBlur,
+                            id,
+                            "aria-invalid": ariaInvalid,
+                            "aria-describedby": ariaDescribedBy,
+                          }) => (
                             <SearchSelect
+                              ref={ref}
                               inputId={id}
                               options={embeddingModels.map((model) => ({
                                 label: model.model_group,
@@ -254,6 +274,7 @@ export default function MCPSemanticFilterSettings({ accessToken }: MCPSemanticFi
                               }))}
                               value={value}
                               onValueChange={onChange}
+                              onBlur={onBlur}
                               allowClear={false}
                               placeholder={
                                 loadingModels
@@ -280,7 +301,15 @@ export default function MCPSemanticFilterSettings({ accessToken }: MCPSemanticFi
                             t("mcpServers.semanticFilterSettings.fields.topK.hint"),
                           )}
                         >
-                          {({ ref, value, onChange, onBlur, id, "aria-invalid": ariaInvalid, "aria-describedby": ariaDescribedBy }) => (
+                          {({
+                            ref,
+                            value,
+                            onChange,
+                            onBlur,
+                            id,
+                            "aria-invalid": ariaInvalid,
+                            "aria-describedby": ariaDescribedBy,
+                          }) => (
                             <Input
                               id={id}
                               ref={ref}
@@ -290,9 +319,7 @@ export default function MCPSemanticFilterSettings({ accessToken }: MCPSemanticFi
                               value={value ?? ""}
                               aria-invalid={ariaInvalid}
                               aria-describedby={ariaDescribedBy}
-                              onChange={(event) =>
-                                onChange(parseTopK(event.target.value, event.target.valueAsNumber))
-                              }
+                              onChange={(event) => onChange(parseTopK(event.target.value, event.target.valueAsNumber))}
                               onBlur={() => {
                                 onChange(clampTopK(value));
                                 onBlur();
@@ -309,7 +336,13 @@ export default function MCPSemanticFilterSettings({ accessToken }: MCPSemanticFi
                             t("mcpServers.semanticFilterSettings.fields.similarityThreshold.hint"),
                           )}
                         >
-                          {({ value, onChange, id, "aria-invalid": ariaInvalid, "aria-describedby": ariaDescribedBy }) => (
+                          {({
+                            value,
+                            onChange,
+                            id,
+                            "aria-invalid": ariaInvalid,
+                            "aria-describedby": ariaDescribedBy,
+                          }) => (
                             <div className="w-full">
                               <Slider
                                 id={id}

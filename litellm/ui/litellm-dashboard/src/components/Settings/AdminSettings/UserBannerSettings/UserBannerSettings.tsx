@@ -55,13 +55,7 @@ export default function UserBannerSettings() {
   const { mutateAsync: saveBannerAsync } = useUpdateUserBanner(accessToken);
   const persisted = banner ?? EMPTY_BANNER;
 
-  return (
-    <UserBannerSettingsForm
-      persisted={persisted}
-      isLoading={isLoading}
-      saveBannerAsync={saveBannerAsync}
-    />
-  );
+  return <UserBannerSettingsForm persisted={persisted} isLoading={isLoading} saveBannerAsync={saveBannerAsync} />;
 }
 
 interface UserBannerSettingsFormProps {
@@ -72,10 +66,7 @@ interface UserBannerSettingsFormProps {
 
 function UserBannerSettingsForm({ persisted, isLoading, saveBannerAsync }: UserBannerSettingsFormProps) {
   const { t } = useTranslation();
-  const schema = useMemo(
-    () => createUserBannerSchema(t("adminPanel.userBannerSettings.message.missing")),
-    [t],
-  );
+  const schema = useMemo(() => createUserBannerSchema(t("adminPanel.userBannerSettings.message.missing")), [t]);
   const form = useZodForm(schema, {
     mode: "onTouched",
     defaultValues: toUserBannerFields(persisted),
@@ -112,8 +103,12 @@ function UserBannerSettingsForm({ persisted, isLoading, saveBannerAsync }: UserB
     form.clearErrors("root");
     try {
       await saveBannerAsync(values);
-      form.reset(values);
-      setSaved(true);
+      if (JSON.stringify(form.getValues()) === JSON.stringify(values)) {
+        form.reset(values);
+        setSaved(true);
+      } else {
+        form.reset(values, { keepValues: true });
+      }
     } catch (error) {
       applyServerErrors(error, form, {
         fieldMap: SERVER_FIELD_MAP,
@@ -140,7 +135,14 @@ function UserBannerSettingsForm({ persisted, isLoading, saveBannerAsync }: UserB
                 label={t("adminPanel.userBannerSettings.publish")}
                 orientation="horizontal"
               >
-                {({ id, value, onChange, onBlur, "aria-invalid": ariaInvalid, "aria-describedby": ariaDescribedBy }) => (
+                {({
+                  id,
+                  value,
+                  onChange,
+                  onBlur,
+                  "aria-invalid": ariaInvalid,
+                  "aria-describedby": ariaDescribedBy,
+                }) => (
                   <Switch
                     id={id}
                     checked={Boolean(value)}
@@ -177,7 +179,15 @@ function UserBannerSettingsForm({ persisted, isLoading, saveBannerAsync }: UserB
                 name="severity"
                 label={t("adminPanel.userBannerSettings.severity.label")}
               >
-                {({ id, ref, value, onChange, onBlur, "aria-invalid": ariaInvalid, "aria-describedby": ariaDescribedBy }) => (
+                {({
+                  id,
+                  ref,
+                  value,
+                  onChange,
+                  onBlur,
+                  "aria-invalid": ariaInvalid,
+                  "aria-describedby": ariaDescribedBy,
+                }) => (
                   <Select
                     items={SEVERITY_ITEMS.map((item) => ({ value: item.value, label: t(item.label) }))}
                     value={value}
