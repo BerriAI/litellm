@@ -750,6 +750,17 @@ export const PARTNER_GUARDRAIL_CARDS: GuardrailCardInfo[] = [
     providerKey: "CrowdstrikeAidr",
   },
   {
+    id: "netzilo_aidr",
+    name: "Netzilo",
+    description:
+      "Netzilo judges every prompt, answer, and tool call against the guardrails of the calling user's own Netzilo filters, resolved through their groups.",
+    descriptionKey: "guardrails.gardenCatalog.partner.netzilo_aidr.description",
+    category: "partner",
+    logo: guardrailLogoMap["Netzilo AI Guardrail"],
+    tags: ["Security", "Prompt Injection", "Data Protection", "Policy"],
+    providerKey: "Netzilo",
+  },
+  {
     id: "realmlabs",
     name: "Realm Labs",
     description:

@@ -411,6 +411,12 @@ export const GUARDRAIL_PRESETS: Record<string, GuardrailPreset> = {
     mode: ["pre_call", "post_call"],
     defaultOn: false,
   },
+  netzilo_aidr: {
+    provider: "Netzilo",
+    guardrailNameSuggestion: "Netzilo AI Guardrail",
+    mode: ["pre_call", "post_call"],
+    defaultOn: false,
+  },
   realmlabs: {
     provider: "Realmlabs",
     guardrailNameSuggestion: "realmguard",
