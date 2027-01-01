@@ -1,79 +1,159 @@
 """Agent conversations that send the whole history back on every request, the way Open WebUI, Codex and Claude Code do.
 
-Each user turn asks the model to think, write a sentence, think again and then call a tool, so the history carries
-whatever order of thinking, text and tool calls the model writes. A provider that rejects the replayed history raises
-the SDK's own error out of the conversation."""
+A conversation is a script of user turns. Each turn offers its tools, and the model may call them any number of times
+before it answers, so the history carries whatever order of thinking, text and tool calls the model writes. A provider
+that rejects the replayed history raises the SDK's own error out of the conversation."""
 
 from __future__ import annotations
 
 import json
 import secrets
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
-from typing import Final, cast
+from types import MappingProxyType
+from typing import Final, Literal, cast
 
 import anthropic
 import openai
+from anthropic.types import MessageParam, OutputConfigParam, ThinkingConfigParam, ToolParam
 from e2e_metadata import step
-from anthropic.types import MessageParam, ToolParam
-from openai.types.chat import ChatCompletionMessage, ChatCompletionMessageParam, ChatCompletionToolParam
+from llm_translation.sdk_clients import NO_PROXY_CACHE
+from model_launch.replies import Call, Reply, chat_reply, messages_reply, responses_reply
+from openai.types.chat import ChatCompletion, ChatCompletionMessage, ChatCompletionMessageParam, ChatCompletionToolParam
 from openai.types.responses import (
     FunctionToolParam,
     Response,
     ResponseCompletedEvent,
-    ResponseFunctionToolCall,
     ResponseIncompleteEvent,
     ResponseInputItemParam,
     ResponseOutputMessage,
+    ResponseTextConfigParam,
 )
-from llm_translation.sdk_clients import NO_PROXY_CACHE
+from openai.types.shared_params import Reasoning, ResponseFormatJSONSchema
 
-TOOL_NAME: Final = "get_inventory"
-TOOL_DESCRIPTION: Final = "Look up the units in stock for one warehouse."
-TOOL_SCHEMA: Final[dict[str, object]] = {
-    "type": "object",
-    "properties": {"warehouse": {"type": "string"}},
-    "required": ["warehouse"],
-}
 MAX_REQUESTS_PER_TURN: Final = 6
 MAX_OUTPUT_TOKENS: Final = 16000
+WAREHOUSES: Final = ("Linz", "Graz", "Wels", "Steyr")
+SCHEMA_NAME: Final = "stock_answer"
 
-USER_TURNS: Final = (
-    (
-        "Think about which warehouse to check first. Then write one sentence telling me your plan, and keep going after "
-        "it: think again about whether Linz or Graz is the better first choice and call get_inventory for it. I can only "
-        "read your sentence once the get_inventory call has been made, so never end the reply on the sentence."
-    ),
-    (
-        "Think about which warehouse to check next. Then write one sentence telling me your plan, and keep going after "
-        "it: think again about whether Wels or Steyr is the better choice and call get_inventory for it. I can only "
-        "read your sentence once the get_inventory call has been made, so never end the reply on the sentence."
-    ),
-    (
-        "Do not call any tool in this turn. Think about which of these cities suits a new warehouse. Then write one "
-        "sentence with your first impression. Then think again about transport links and labour cost. Then write "
-        "your final answer in two sentences."
-    ),
-    "Thanks. Now tell me only the number of units get_inventory reported for the first warehouse you checked.",
+
+@dataclass(frozen=True, slots=True)
+class Tool:
+    name: str
+    description: str
+    parameters: Mapping[str, object]
+
+    def schema(self) -> dict[str, object]:
+        return dict(self.parameters)
+
+
+GET_INVENTORY: Final = Tool(
+    "get_inventory",
+    "Look up the units in stock for one warehouse.",
+    MappingProxyType({"type": "object", "properties": {"warehouse": {"type": "string"}}, "required": ["warehouse"]}),
+)
+LIST_WAREHOUSES: Final = Tool(
+    "list_warehouses",
+    "List the warehouses that hold stock, with the code of today's stock report.",
+    MappingProxyType({"type": "object", "properties": {}}),
 )
 
 
 @dataclass(frozen=True, slots=True)
-class Conversation:
-    tool_calls: int
-    last_answer: str
-    units: int
+class Stock:
+    """What the tools answer in one conversation, drawn fresh so only the conversation itself can hold it."""
+
+    units: Mapping[str, int]
+    code: str
+
+    @staticmethod
+    def uniform() -> Stock:
+        units: Final = 100 + secrets.randbelow(900)
+        return Stock(MappingProxyType(dict.fromkeys(WAREHOUSES, units)), _fresh_code())
+
+    @staticmethod
+    def distinct() -> Stock:
+        return Stock(MappingProxyType(dict(zip(WAREHOUSES, _distinct_counts(len(WAREHOUSES))))), _fresh_code())
+
+    def result(self, call: Call) -> str:
+        if call.name == LIST_WAREHOUSES.name:
+            return json.dumps({"warehouses": list(WAREHOUSES), "report_code": self.code})
+        named: Final = warehouse_named(call)
+        if named is None:
+            return json.dumps({"error": f"unknown warehouse, use one of {', '.join(WAREHOUSES)}"})
+        return json.dumps({"units": self.units[named]})
 
 
-def _fresh_units() -> int:
-    return 100 + secrets.randbelow(900)
+def warehouse_named(call: Call) -> str | None:
+    return next((warehouse for warehouse in WAREHOUSES if warehouse.lower() in call.arguments.lower()), None)
 
 
-def _tool_result(units: int) -> str:
-    return json.dumps({"units": units})
+def _fresh_code() -> str:
+    return f"R-{secrets.token_hex(3).upper()}"
 
 
-MODEL_CHOICE_ATTEMPTS: Final = 3
+def _distinct_counts(count: int) -> tuple[int, ...]:
+    drawn: Final = tuple(dict.fromkeys(100 + secrets.randbelow(900) for _ in range(count * 4)))
+    return drawn[:count] if len(drawn) >= count else _distinct_counts(count)
+
+
+@dataclass(frozen=True, slots=True)
+class Turn:
+    prompt: str
+    tools: tuple[Tool, ...] = (GET_INVENTORY,)
+    max_output_tokens: int = MAX_OUTPUT_TOKENS
+    answer_schema: Mapping[str, object] | None = None
+
+    @property
+    def capped(self) -> bool:
+        return self.max_output_tokens < MAX_OUTPUT_TOKENS
+
+    def schema(self) -> dict[str, object] | None:
+        return dict(self.answer_schema) if self.answer_schema is not None else None
+
+
+SUITE_TURNS: Final = (
+    Turn(
+        "Think about which warehouse to check first. Then write one sentence telling me your plan, and keep going "
+        "after it: think again about whether Linz or Graz is the better first choice and call get_inventory for it. I "
+        "can only read your sentence once the get_inventory call has been made, so never end the reply on the sentence."
+    ),
+    Turn(
+        "Think about which warehouse to check next. Then write one sentence telling me your plan, and keep going after "
+        "it: think again about whether Wels or Steyr is the better choice and call get_inventory for it. I can only "
+        "read your sentence once the get_inventory call has been made, so never end the reply on the sentence."
+    ),
+    Turn(
+        "Do not call any tool in this turn. Think about which of these cities suits a new warehouse. Then write one "
+        "sentence with your first impression. Then think again about transport links and labour cost. Then write "
+        "your final answer in two sentences."
+    ),
+    Turn("Thanks. Now tell me only the number of units get_inventory reported for the first warehouse you checked."),
+)
+
+
+@dataclass(frozen=True, slots=True)
+class Transcript:
+    stock: Stock
+    turns: tuple[tuple[Reply, ...], ...]
+
+    @property
+    def answer(self) -> str:
+        return self.answer_to(-1)
+
+    @property
+    def tool_calls(self) -> int:
+        return sum(len(reply.calls) for replies in self.turns for reply in replies)
+
+    def answer_to(self, turn: int) -> str:
+        return self.turns[turn][-1].text
+
+    def outline(self) -> str:
+        """One line per turn, with one bracket per request: `turn 1: [thinking text call] [text]`."""
+        return "; ".join(
+            f"turn {index + 1}: {' '.join(f'[{reply.outline()}]' for reply in replies)}"
+            for index, replies in enumerate(self.turns)
+        )
 
 
 class ConversationStalled(AssertionError):
@@ -84,40 +164,91 @@ class ModelRefused(AssertionError):
     """The model's own safety filter declined the prompt, which says nothing about the history LiteLLM replayed."""
 
 
+class ShapeNotProduced(AssertionError):
+    """The model never wrote the shape a case replays, so the run proves nothing about that replay."""
+
+
+def _cached(part: Mapping[str, object]) -> dict[str, object]:
+    return {**part, "cache_control": {"type": "ephemeral"}}
+
+
+def _parts(content: object) -> tuple[Mapping[str, object], ...]:
+    if isinstance(content, str):
+        return ({"type": "text", "text": content},) if content else ()
+    if isinstance(content, list):
+        return tuple(cast(Mapping[str, object], part) for part in cast(list[object], content) if isinstance(part, dict))
+    return ()
+
+
+def _with_last_part_cached(message: Mapping[str, object]) -> Mapping[str, object]:
+    parts: Final = _parts(message.get("content"))
+    if not parts or parts[-1].get("type") in ("thinking", "redacted_thinking"):
+        return message
+    return {**message, "content": [*(dict(part) for part in parts[:-1]), _cached(parts[-1])]}
+
+
+def _last_index(messages: Sequence[Mapping[str, object]], roles: frozenset[str]) -> int | None:
+    return next((index for index in reversed(range(len(messages))) if messages[index].get("role") in roles), None)
+
+
+def cache_breakpoints(
+    messages: Sequence[Mapping[str, object]], user_roles: frozenset[str]
+) -> tuple[Mapping[str, object], ...]:
+    """Claude Code's request shape: a cache breakpoint on the last block of the newest assistant and user messages."""
+    marked: Final = frozenset(
+        index
+        for index in (_last_index(messages, frozenset({"assistant"})), _last_index(messages, user_roles))
+        if index is not None
+    )
+    return tuple(
+        _with_last_part_cached(message) if index in marked else message for index, message in enumerate(messages)
+    )
+
+
 def _refused(response: Response) -> bool:
     filtered: Final = response.incomplete_details is not None and response.incomplete_details.reason == "content_filter"
     messages: Final = tuple(item for item in response.output if isinstance(item, ResponseOutputMessage))
-    return filtered or any(_has_refusal(message) for message in messages)
+    return filtered or any(part.type == "refusal" for message in messages for part in message.content)
 
 
-def _has_refusal(message: ResponseOutputMessage) -> bool:
-    return any(part.type == "refusal" for part in message.content)
+def _responses_text(turn: Turn) -> ResponseTextConfigParam | openai.Omit:
+    schema: Final = turn.schema()
+    if schema is None:
+        return openai.omit
+    return {"format": {"type": "json_schema", "name": SCHEMA_NAME, "schema": schema, "strict": True}}
 
 
 def _responses_reply(
     client: openai.OpenAI,
     model: str,
+    turn: Turn,
     items: Sequence[ResponseInputItemParam],
     previous_response_id: str | None,
     *,
     stream: bool,
+    summary: bool,
 ) -> Response:
-    tool: Final[FunctionToolParam] = {
-        "type": "function",
-        "name": TOOL_NAME,
-        "description": TOOL_DESCRIPTION,
-        "parameters": TOOL_SCHEMA,
-        "strict": False,
-    }
+    tools: Final[list[FunctionToolParam]] = [
+        {
+            "type": "function",
+            "name": tool.name,
+            "description": tool.description,
+            "parameters": tool.schema(),
+            "strict": False,
+        }
+        for tool in turn.tools
+    ]
+    reasoning: Final[Reasoning] = {"effort": "high", "summary": "auto"} if summary else {"effort": "high"}
     if not stream:
         return client.responses.create(
             model=model,
             input=list(items),
             previous_response_id=previous_response_id,
-            tools=[tool],
-            reasoning={"effort": "high", "summary": "auto"},
+            tools=tools if tools else openai.omit,
+            reasoning=reasoning,
             include=["reasoning.encrypted_content"],
-            max_output_tokens=MAX_OUTPUT_TOKENS,
+            max_output_tokens=turn.max_output_tokens,
+            text=_responses_text(turn),
             extra_body=NO_PROXY_CACHE,
         )
     events: Final = tuple(
@@ -125,10 +256,11 @@ def _responses_reply(
             model=model,
             input=list(items),
             previous_response_id=previous_response_id,
-            tools=[tool],
-            reasoning={"effort": "high", "summary": "auto"},
+            tools=tools if tools else openai.omit,
+            reasoning=reasoning,
             include=["reasoning.encrypted_content"],
-            max_output_tokens=MAX_OUTPUT_TOKENS,
+            max_output_tokens=turn.max_output_tokens,
+            text=_responses_text(turn),
             stream=True,
             extra_body=NO_PROXY_CACHE,
         )
@@ -143,134 +275,298 @@ def _responses_reply(
 @step(
     "Hold a tool-calling conversation with {model} on /v1/responses, stream: {stream}, resend history: {resend_history}"
 )
-def hold_responses_conversation(
-    client: openai.OpenAI, model: str, *, stream: bool, resend_history: bool
-) -> Conversation:
+def hold_responses(
+    client: openai.OpenAI,
+    model: str,
+    turns: Sequence[Turn],
+    stock: Stock,
+    *,
+    stream: bool,
+    resend_history: bool,
+    summary: bool = True,
+) -> Transcript:
     history: tuple[ResponseInputItemParam, ...] = ()  # rebind-ok: the conversation grows by one turn per request
     previous: str | None = None  # rebind-ok: each request points at the response before it
-    units: Final = _fresh_units()
-    tool_calls = 0  # rebind-ok: a count kept across the turns
-    text = ""  # rebind-ok: the last answer replaces the one before it
-    for prompt in USER_TURNS:
-        pending: tuple[ResponseInputItemParam, ...] = ({"role": "user", "content": prompt},)
+    recorded: tuple[tuple[Reply, ...], ...] = ()  # rebind-ok: one entry per finished user turn
+    for turn in turns:
+        pending: tuple[ResponseInputItemParam, ...] = ({"role": "user", "content": turn.prompt},)
+        replies: tuple[Reply, ...] = ()  # rebind-ok: one entry per request in this turn
         for _ in range(MAX_REQUESTS_PER_TURN):
             response = _responses_reply(
                 client,
                 model,
+                turn,
                 (*history, *pending) if resend_history else pending,
                 None if resend_history else previous,
                 stream=stream,
+                summary=summary,
             )
             if _refused(response):
                 raise ModelRefused(repr(response.output))
-            assert response.status == "completed", f"response did not complete: {response!r}"
-            calls = tuple(item for item in response.output if isinstance(item, ResponseFunctionToolCall))
+            reply = responses_reply(response)
+            assert response.status == "completed" or (turn.capped and reply.capped), (
+                f"response did not complete: {response!r}"
+            )
             history = (
                 *history,
                 *pending,
                 *(cast(ResponseInputItemParam, item.model_dump(exclude_none=True)) for item in response.output),
             )
             previous = response.id
-            text = response.output_text
-            tool_calls += len(calls)
-            if not calls:
+            replies = (*replies, reply)
+            if not reply.calls:
                 break
             pending = tuple(
-                {"type": "function_call_output", "call_id": call.call_id, "output": _tool_result(units)}
-                for call in calls
+                {"type": "function_call_output", "call_id": call.id, "output": stock.result(call)}
+                for call in reply.calls
             )
         else:
             raise ConversationStalled(f"{model} was still calling tools after {MAX_REQUESTS_PER_TURN} requests")
-    return Conversation(tool_calls, text, units)
+        recorded = (*recorded, replies)
+    return Transcript(stock, recorded)
 
 
-def _chat_reply(
-    client: openai.OpenAI, model: str, messages: Sequence[ChatCompletionMessageParam], *, stream: bool
-) -> ChatCompletionMessage:
-    tool: Final[ChatCompletionToolParam] = {
-        "type": "function",
-        "function": {"name": TOOL_NAME, "description": TOOL_DESCRIPTION, "parameters": TOOL_SCHEMA},
-    }
+type Rebuild = Callable[[ChatCompletionMessage], tuple[ChatCompletionMessageParam, ...]]
+
+
+def as_returned(message: ChatCompletionMessage) -> tuple[ChatCompletionMessageParam, ...]:
+    return (cast(ChatCompletionMessageParam, message.model_dump(exclude_none=True, exclude={"parsed"})),)
+
+
+@dataclass(frozen=True, slots=True)
+class ChatClient:
+    """How a chat client shapes what it sends: the assistant message it keeps, cache breakpoints, and extra fields."""
+
+    rebuild: Rebuild = as_returned
+    cache_control: bool = False
+    extra_body: Mapping[str, object] = MappingProxyType({})
+
+
+PLAIN_CHAT_CLIENT: Final = ChatClient()
+
+
+def _chat_tools(turn: Turn) -> list[ChatCompletionToolParam]:
+    return [
+        {
+            "type": "function",
+            "function": {"name": tool.name, "description": tool.description, "parameters": tool.schema()},
+        }
+        for tool in turn.tools
+    ]
+
+
+def _chat_format(turn: Turn) -> ResponseFormatJSONSchema | openai.Omit:
+    schema: Final = turn.schema()
+    if schema is None:
+        return openai.omit
+    return {"type": "json_schema", "json_schema": {"name": SCHEMA_NAME, "schema": schema, "strict": True}}
+
+
+def _chat_completion(
+    client: openai.OpenAI,
+    model: str,
+    turn: Turn,
+    messages: Sequence[ChatCompletionMessageParam],
+    chat_client: ChatClient,
+    *,
+    stream: bool,
+) -> ChatCompletion:
+    tools: Final = _chat_tools(turn)
+    extra_body: Final = {**NO_PROXY_CACHE, **chat_client.extra_body}
     if not stream:
-        choice: Final = client.chat.completions.create(
+        completion: Final = client.chat.completions.create(
             model=model,
             messages=list(messages),
-            tools=[tool],
+            tools=tools if tools else openai.omit,
             reasoning_effort="high",
-            max_completion_tokens=MAX_OUTPUT_TOKENS,
-            extra_body=NO_PROXY_CACHE,
-        ).choices[0]
-        if choice.finish_reason == "content_filter":
-            raise ModelRefused(repr(choice))
-        return choice.message
+            max_completion_tokens=turn.max_output_tokens,
+            response_format=_chat_format(turn),
+            extra_body=extra_body,
+        )
+        if completion.choices[0].finish_reason == "content_filter":
+            raise ModelRefused(repr(completion.choices[0]))
+        return completion
     with client.chat.completions.stream(
         model=model,
         messages=list(messages),
-        tools=[tool],
+        tools=tools if tools else openai.omit,
         reasoning_effort="high",
-        max_completion_tokens=MAX_OUTPUT_TOKENS,
-        extra_body=NO_PROXY_CACHE,
+        max_completion_tokens=turn.max_output_tokens,
+        response_format=_chat_format(turn),
+        stream_options={"include_usage": True} if chat_client.cache_control else openai.omit,
+        extra_body=extra_body,
     ) as events:
         try:
-            return events.get_final_completion().choices[0].message
+            return events.get_final_completion()
+        except openai.LengthFinishReasonError as cut:
+            return cut.completion
         except openai.ContentFilterFinishReasonError as refusal:
             raise ModelRefused(str(refusal)) from refusal
 
 
+def _within_cap(turn: Turn, reply: Reply) -> None:
+    assert turn.capped or not reply.capped, (
+        f"the reply stopped at the {turn.max_output_tokens}-token output limit: {reply.outline()}"
+    )
+
+
+def _chat_sent(
+    history: Sequence[ChatCompletionMessageParam], chat_client: ChatClient
+) -> Sequence[ChatCompletionMessageParam]:
+    if not chat_client.cache_control:
+        return history
+    marked: Final = cache_breakpoints(cast(Sequence[Mapping[str, object]], history), frozenset({"user", "tool"}))
+    return cast(Sequence[ChatCompletionMessageParam], marked)
+
+
 @step("Hold a tool-calling conversation with {model} on /v1/chat/completions, stream: {stream}")
-def hold_chat_conversation(client: openai.OpenAI, model: str, *, stream: bool) -> Conversation:
+def hold_chat(
+    client: openai.OpenAI,
+    model: str,
+    turns: Sequence[Turn],
+    stock: Stock,
+    *,
+    stream: bool,
+    chat_client: ChatClient = PLAIN_CHAT_CLIENT,
+) -> Transcript:
     history: tuple[ChatCompletionMessageParam, ...] = ()  # rebind-ok: the conversation grows by one turn per request
-    units: Final = _fresh_units()
-    tool_calls = 0  # rebind-ok: a count kept across the turns
-    text = ""  # rebind-ok: the last answer replaces the one before it
-    for prompt in USER_TURNS:
-        history = (*history, {"role": "user", "content": prompt})
+    recorded: tuple[tuple[Reply, ...], ...] = ()  # rebind-ok: one entry per finished user turn
+    for turn in turns:
+        history = (*history, {"role": "user", "content": turn.prompt})
+        replies: tuple[Reply, ...] = ()  # rebind-ok: one entry per request in this turn
         for _ in range(MAX_REQUESTS_PER_TURN):
-            message = _chat_reply(client, model, history, stream=stream)
-            calls = tuple(message.tool_calls or ())
+            completion = _chat_completion(
+                client, model, turn, _chat_sent(history, chat_client), chat_client, stream=stream
+            )
+            reply = chat_reply(completion)
+            _within_cap(turn, reply)
             history = (
                 *history,
-                cast(ChatCompletionMessageParam, message.model_dump(exclude_none=True, exclude={"parsed"})),
+                *chat_client.rebuild(completion.choices[0].message),
                 *(
                     cast(
                         ChatCompletionMessageParam,
-                        {"role": "tool", "tool_call_id": call.id, "content": _tool_result(units)},
+                        {"role": "tool", "tool_call_id": call.id, "content": stock.result(call)},
                     )
-                    for call in calls
+                    for call in reply.calls
                 ),
             )
-            text = message.content or ""
-            tool_calls += len(calls)
-            if not calls:
+            replies = (*replies, reply)
+            if not reply.calls:
                 break
         else:
             raise ConversationStalled(f"{model} was still calling tools after {MAX_REQUESTS_PER_TURN} requests")
-    return Conversation(tool_calls, text, units)
+        recorded = (*recorded, replies)
+    return Transcript(stock, recorded)
 
 
-@step("Hold a streamed tool-calling conversation with {model} on /v1/messages")
-def hold_messages_conversation(client: anthropic.Anthropic, model: str) -> Conversation:
-    tool: Final[ToolParam] = {"name": TOOL_NAME, "description": TOOL_DESCRIPTION, "input_schema": TOOL_SCHEMA}
+type ThinkingMode = Literal["adaptive", "enabled", "between_tools"]
+
+ENABLED_THINKING_BUDGET: Final = 4096
+
+
+@dataclass(frozen=True, slots=True)
+class MessagesClient:
+    """How a /v1/messages client shapes what it sends: its thinking mode, cache breakpoints, and stop sequences."""
+
+    thinking: ThinkingMode = "adaptive"
+    cache_control: bool = False
+    stop_sequences: tuple[str, ...] = ()
+
+
+PLAIN_MESSAGES_CLIENT: Final = MessagesClient()
+
+
+def _thinking(mode: ThinkingMode) -> ThinkingConfigParam | anthropic.Omit:
+    match mode:
+        case "adaptive":
+            return {"type": "adaptive"}
+        case "enabled":
+            return {"type": "enabled", "budget_tokens": ENABLED_THINKING_BUDGET}
+        case "between_tools":
+            return anthropic.omit
+
+
+def _messages_extra_body(mode: ThinkingMode) -> dict[str, object]:
+    return {**NO_PROXY_CACHE, **({"thinking": {"type": "between_tools"}} if mode == "between_tools" else {})}
+
+
+def _output_config(turn: Turn) -> OutputConfigParam:
+    schema: Final = turn.schema()
+    if schema is None:
+        return {"effort": "high"}
+    return {"effort": "high", "format": {"type": "json_schema", "schema": schema}}
+
+
+def _messages_tools(turn: Turn) -> list[ToolParam]:
+    return [{"name": tool.name, "description": tool.description, "input_schema": tool.schema()} for tool in turn.tools]
+
+
+def _message(
+    client: anthropic.Anthropic,
+    model: str,
+    turn: Turn,
+    messages: Sequence[MessageParam],
+    messages_client: MessagesClient,
+    *,
+    stream: bool,
+) -> anthropic.types.Message:
+    tools: Final = _messages_tools(turn)
+    stop_sequences: Final = list(messages_client.stop_sequences)
+    if not stream:
+        return client.messages.create(
+            model=model,
+            messages=list(messages),
+            tools=tools if tools else anthropic.omit,
+            max_tokens=turn.max_output_tokens,
+            thinking=_thinking(messages_client.thinking),
+            output_config=_output_config(turn),
+            stop_sequences=stop_sequences if stop_sequences else anthropic.omit,
+            extra_body=_messages_extra_body(messages_client.thinking),
+        )
+    with client.messages.stream(
+        model=model,
+        messages=list(messages),
+        tools=tools if tools else anthropic.omit,
+        max_tokens=turn.max_output_tokens,
+        thinking=_thinking(messages_client.thinking),
+        output_config=_output_config(turn),
+        stop_sequences=stop_sequences if stop_sequences else anthropic.omit,
+        extra_body=_messages_extra_body(messages_client.thinking),
+    ) as events:
+        return events.get_final_message()
+
+
+def _messages_sent(history: Sequence[MessageParam], messages_client: MessagesClient) -> Sequence[MessageParam]:
+    if not messages_client.cache_control:
+        return history
+    marked: Final = cache_breakpoints(cast(Sequence[Mapping[str, object]], history), frozenset({"user"}))
+    return cast(Sequence[MessageParam], marked)
+
+
+@step("Hold a tool-calling conversation with {model} on /v1/messages, stream: {stream}")
+def hold_messages(
+    client: anthropic.Anthropic,
+    model: str,
+    turns: Sequence[Turn],
+    stock: Stock,
+    *,
+    stream: bool,
+    messages_client: MessagesClient = PLAIN_MESSAGES_CLIENT,
+) -> Transcript:
     history: tuple[MessageParam, ...] = ()  # rebind-ok: the conversation grows by one turn per request
-    units: Final = _fresh_units()
-    tool_calls = 0  # rebind-ok: a count kept across the turns
-    text = ""  # rebind-ok: the last answer replaces the one before it
-    for prompt in USER_TURNS:
-        history = (*history, {"role": "user", "content": prompt})
+    recorded: tuple[tuple[Reply, ...], ...] = ()  # rebind-ok: one entry per finished user turn
+    for turn in turns:
+        history = (*history, {"role": "user", "content": turn.prompt})
+        replies: tuple[Reply, ...] = ()  # rebind-ok: one entry per request in this turn
         for _ in range(MAX_REQUESTS_PER_TURN):
-            with client.messages.stream(
-                model=model,
-                messages=list(history),
-                tools=[tool],
-                max_tokens=MAX_OUTPUT_TOKENS,
-                thinking={"type": "adaptive"},
-                output_config={"effort": "high"},
-                extra_body=NO_PROXY_CACHE,
-            ) as events:
-                message = events.get_final_message()
+            message = _message(
+                client, model, turn, _messages_sent(history, messages_client), messages_client, stream=stream
+            )
             if message.stop_reason == "refusal":
                 raise ModelRefused(repr(message))
-            calls = tuple(block for block in message.content if block.type == "tool_use")
+            reply = messages_reply(message)
+            _within_cap(turn, reply)
             history = (
                 *history,
                 cast(
@@ -281,45 +577,75 @@ def hold_messages_conversation(client: anthropic.Anthropic, model: str) -> Conve
                     },
                 ),
             )
-            text = "".join(block.text for block in message.content if block.type == "text")
-            tool_calls += len(calls)
-            if not calls:
+            replies = (*replies, reply)
+            if not reply.calls:
                 break
             history = (
                 *history,
                 {
                     "role": "user",
                     "content": [
-                        {"type": "tool_result", "tool_use_id": call.id, "content": _tool_result(units)}
-                        for call in calls
+                        {"type": "tool_result", "tool_use_id": call.id, "content": stock.result(call)}
+                        for call in reply.calls
                     ],
                 },
             )
         else:
             raise ConversationStalled(f"{model} was still calling tools after {MAX_REQUESTS_PER_TURN} requests")
-    return Conversation(tool_calls, text, units)
+        recorded = (*recorded, replies)
+    return Transcript(stock, recorded)
 
 
-def _with_tool_call(hold_conversation: Callable[[], Conversation], attempts: int) -> Conversation:
+MODEL_CHOICE_ATTEMPTS: Final = 3
+
+type Shape = Callable[[Transcript], str | None]
+
+
+def _held(hold: Callable[[], Transcript], shape: Shape, attempts: int) -> Transcript:
     try:
-        conversation: Final = hold_conversation()
+        transcript: Final = hold()
     except ModelRefused:
         if attempts == 1:
             raise
-    else:
-        if conversation.tool_calls or attempts == 1:
-            return conversation
-    return _with_tool_call(hold_conversation, attempts - 1)
+        return _held(hold, shape, attempts - 1)
+    missing: Final = shape(transcript)
+    if missing is None:
+        return transcript
+    if attempts == 1:
+        raise ShapeNotProduced(
+            f"shape not produced in {MODEL_CHOICE_ATTEMPTS} conversations: {missing}. The last one wrote "
+            f"{transcript.outline()}"
+        )
+    return _held(hold, shape, attempts - 1)
 
 
-def assert_agent_finishes(hold_conversation: Callable[[], Conversation]) -> None:
-    """A refusal or an answer with no tool call is the model's choice on that run, so only those are tried again."""
-    conversation: Final = _with_tool_call(hold_conversation, MODEL_CHOICE_ATTEMPTS)
-    assert conversation.tool_calls, (
-        f"the model never called the tool in {MODEL_CHOICE_ATTEMPTS} conversations, so no tool turn was replayed: "
-        f"{conversation.last_answer!r}"
+def hold_shaped(hold: Callable[[], Transcript], shape: Shape) -> Transcript:
+    """A refusal or a conversation without the shape is the model's choice on that run, so only those are tried again."""
+    return _held(hold, shape, MODEL_CHOICE_ATTEMPTS)
+
+
+def called_a_tool(transcript: Transcript) -> str | None:
+    return None if transcript.tool_calls else f"the model never called the tool: {transcript.answer!r}"
+
+
+def assert_recalls(transcript: Transcript, value: object, *, turn: int = -1) -> None:
+    answer: Final = transcript.answer_to(turn)
+    number: Final = range(1, len(transcript.turns) + 1)[turn]
+    assert str(value) in answer, (
+        f"turn {number} should repeat {value}, which only the earlier turns hold, so the model lost the tool result or "
+        f"the earlier turns: {answer!r}"
     )
-    assert str(conversation.units) in conversation.last_answer, (
-        f"the tool returned {conversation.units} units in the first turn, and the last answer does not repeat it, so "
-        f"the model lost the tool result or the earlier turns: {conversation.last_answer!r}"
-    )
+
+
+def all_of(*shapes: Shape) -> Shape:
+    def first_missing(transcript: Transcript) -> str | None:
+        return next((missing for shape in shapes if (missing := shape(transcript)) is not None), None)
+
+    return first_missing
+
+
+def assert_agent_finishes(hold: Callable[[], Transcript], *shapes: Shape) -> Transcript:
+    """The suite's pass rule: the model called the tool, and the last answer repeats the units the first call got."""
+    transcript: Final = hold_shaped(hold, all_of(called_a_tool, *shapes))
+    assert_recalls(transcript, transcript.stock.units[WAREHOUSES[0]])
+    return transcript
