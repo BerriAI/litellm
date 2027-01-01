@@ -1480,7 +1480,7 @@ async def test_faked_azure_stream_reports_the_served_model_charge(
 @pytest.mark.parametrize("sync", [False, True])
 @pytest.mark.parametrize("status", ["completed", "incomplete"])
 @pytest.mark.parametrize(
-    ("deployment_price", "price_at_replay", "replayed_cost"),
+    ("deployment_price", "price_at_replay", "deployment_cost"),
     [
         (None, None, None),
         (
@@ -1497,13 +1497,13 @@ async def test_faked_azure_stream_reports_the_served_model_charge(
     ],
     ids=["unpriced_deployment", "priced_deployment", "price_raised_before_replay", "replay_on_unpriced_deployment"],
 )
-async def test_cache_hit_on_a_faked_azure_stream_shows_only_what_the_deployment_price_billed_first(
+async def test_cache_hit_on_a_faked_azure_stream_shows_the_zero_it_bills_whatever_the_deployment_price(
     monkeypatch: pytest.MonkeyPatch,
     sync: bool,
     status: str,
     deployment_price: dict[str, float] | None,
     price_at_replay: dict[str, float] | None,
-    replayed_cost: float | None,
+    deployment_cost: float | None,
 ) -> None:
     from litellm.llms.azure.responses.transformation import AzureOpenAIResponsesAPIConfig
 
@@ -1584,12 +1584,10 @@ async def test_cache_hit_on_a_faked_azure_stream_shows_only_what_the_deployment_
     )
     replayed_events: Final = list(replay) if sync else [event async for event in replay]
 
-    first_cost: Final = 20 * 3e-6 + 60 * 5e-6 if deployment_price is None else replayed_cost
+    first_cost: Final = 20 * 3e-6 + 60 * 5e-6 if deployment_price is None else deployment_cost
     assert first_events[-1].response.usage.cost == pytest.approx(first_cost)
     assert replayed_events[-1].type == f"response.{status}"
-    assert replayed_events[-1].response.usage.cost == (
-        None if replayed_cost is None else pytest.approx(replayed_cost)
-    )
+    assert replayed_events[-1].response.usage.cost == 0.0
 
 
 def test_stamp_responses_usage_cost_stamps_computed_cost():
@@ -4660,3 +4658,57 @@ def test_streamed_delta_on_an_event_that_is_not_tool_input_is_left_as_sent():
     )
 
     assert fields["delta"] == {"q": 1}
+
+
+class _ResponsesBillRecorder(CustomLogger):
+    def __init__(self) -> None:
+        super().__init__()
+        self.billed: Final[dict[str, object]] = {}
+        self.saved: Final[dict[str, object]] = {}
+
+    async def async_log_success_event(
+        self, kwargs: dict[str, object], response_obj: object, start_time: object, end_time: object
+    ) -> None:
+        call_id: Final = str(kwargs["litellm_call_id"])
+        self.billed[call_id] = kwargs.get("response_cost")
+        payload: Final = kwargs.get("standard_logging_object")
+        self.saved[call_id] = payload.get("saved_cache_cost") if isinstance(payload, dict) else None
+
+
+@pytest.mark.asyncio
+async def test_streamed_responses_cache_hit_reports_the_cost_it_bills(monkeypatch: pytest.MonkeyPatch) -> None:
+    from litellm._uuid import uuid
+    from litellm.caching.caching import Cache
+    from litellm.caching.caching_handler import _PENDING_CACHE_WRITES
+    from litellm.litellm_core_utils.logging_worker import GLOBAL_LOGGING_WORKER
+
+    monkeypatch.setattr(litellm, "cache", Cache(type="local"))
+    recorder: Final = _ResponsesBillRecorder()
+    monkeypatch.setattr(litellm, "callbacks", [recorder])
+    prompt: Final = f"streamed responses cache cost {uuid.uuid4()}"
+
+    async def completed_cost(call_id: str) -> object:
+        stream: Final = await litellm.aresponses(
+            model="openai/gpt-4o-mini",
+            input=prompt,
+            stream=True,
+            caching=True,
+            mock_response="hi there friend",
+            litellm_call_id=call_id,
+        )
+        events: Final = [event async for event in stream]
+        for _ in range(200):
+            await GLOBAL_LOGGING_WORKER.flush()
+            await asyncio.gather(*_PENDING_CACHE_WRITES)
+            if call_id in recorder.billed:
+                break
+            await asyncio.sleep(0.05)
+        return events[-1].response.usage.cost
+
+    miss_cost: Final = await completed_cost("responses-miss")
+    hit_cost: Final = await completed_cost("responses-hit")
+
+    assert isinstance(miss_cost, float) and miss_cost > 0
+    assert recorder.billed["responses-miss"] == pytest.approx(miss_cost)
+    assert (hit_cost, recorder.billed["responses-hit"]) == (0.0, 0.0)
+    assert recorder.saved["responses-hit"] == pytest.approx(miss_cost)

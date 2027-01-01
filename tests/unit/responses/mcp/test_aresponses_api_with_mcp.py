@@ -3718,6 +3718,37 @@ async def test_bridged_stream_auto_execute_bills_nothing_for_a_round_served_from
     assert client.usage.cost == pytest.approx(_bridged_round_cost(470, 4))
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("fixed_margin", [None, _FIXED_MARGIN])
+async def test_stream_auto_execute_served_wholly_from_the_response_cache_saves_what_the_first_request_billed(
+    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch, fixed_margin: float | None
+):
+    if fixed_margin is not None:
+        monkeypatch.setattr(litellm, "cost_margin_config", {"openai": {"fixed_amount": fixed_margin}})
+    monkeypatch.setattr(litellm, "cache", litellm.Cache(type="local"))
+    provider: Final = _serve_responses(
+        respx_mock, monkeypatch, (_streamed(_ROUND_ONE_BODY), _streamed(_ROUND_TWO_BODY))
+    )
+    warm: Final = _RoundRecorder()
+    await _stream_auto_execute(_rounds_logging_obj(warm, "mcp-stream-cache-warm"))
+    await _settle(lambda: len(warm.logged) > 0)
+
+    cached: Final = _RoundRecorder()
+    events: Final = await _stream_auto_execute(_rounds_logging_obj(cached, "mcp-stream-cache-repeat"))
+    await _settle(lambda: len(cached.logged) > 0)
+
+    assert provider.call_count == 2
+    first_cost: Final = warm.logged[0]["response_cost"]
+    assert first_cost == pytest.approx(
+        _round_cost(_ROUND_ONE_BODY) + _round_cost(_ROUND_TWO_BODY) - (fixed_margin or 0.0)
+    )
+    assert cached.logged[0]["cache_hit"] is True
+    assert cached.logged[0]["response_cost"] == 0.0
+    assert cached.logged[0]["saved_cache_cost"] == pytest.approx(first_cost)
+    client_usage: Final = _final_response(events).usage
+    assert client_usage is not None and client_usage.cost == 0.0
+
+
 def _function_call_round(call_id: str) -> Mapping[str, object]:
     return MappingProxyType(
         {

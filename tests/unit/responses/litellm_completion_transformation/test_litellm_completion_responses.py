@@ -9871,3 +9871,66 @@ def test_a_tool_output_keeps_its_call_when_reasoning_sits_between_them(
         if message_field(message, "role") in ("tool", "user") and message_field(message, "content") != "list the files"
     ]
     assert outputs == expected
+
+
+@pytest.mark.asyncio
+async def test_bridged_stream_cache_hit_reports_the_zero_cost_it_bills(monkeypatch: pytest.MonkeyPatch) -> None:
+    from litellm._uuid import uuid
+    from litellm.caching.caching import Cache
+    from litellm.caching.caching_handler import _PENDING_CACHE_WRITES
+    from litellm.integrations.custom_logger import CustomLogger
+    from litellm.litellm_core_utils.logging_worker import GLOBAL_LOGGING_WORKER
+    from litellm.responses.litellm_completion_transformation.streaming_iterator import (
+        LiteLLMCompletionStreamingIterator,
+    )
+
+    class BilledCostRecorder(CustomLogger):
+        def __init__(self) -> None:
+            super().__init__()
+            self.billed: Final[dict[str, object]] = {}
+
+        async def async_log_success_event(
+            self, kwargs: dict[str, object], response_obj: object, start_time: object, end_time: object
+        ) -> None:
+            self.billed[str(kwargs["litellm_call_id"])] = kwargs.get("response_cost")
+
+    cache: Final = Cache(type="local")
+    monkeypatch.setattr(litellm, "cache", cache)
+    recorder: Final = BilledCostRecorder()
+    monkeypatch.setattr(litellm, "callbacks", [recorder])
+    messages: Final = [{"role": "user", "content": f"bridged cache cost {uuid.uuid4()}"}]
+
+    async def completed_cost(call_id: str) -> object:
+        chat_stream: Final = await litellm.acompletion(
+            model="anthropic/claude-sonnet-5-6",
+            messages=messages,
+            mock_response="Thursday looks driest, so plan the walking tour then.",
+            stream=True,
+            caching=True,
+            api_key="test-key",
+            litellm_call_id=call_id,
+        )
+        iterator: Final = LiteLLMCompletionStreamingIterator(
+            model="anthropic/claude-sonnet-5-6",
+            litellm_custom_stream_wrapper=chat_stream,
+            request_input=messages[0]["content"],
+            responses_api_request={},
+            custom_llm_provider="anthropic",
+        )
+        events: Final = [event async for event in iterator]
+        for _ in range(200):
+            await GLOBAL_LOGGING_WORKER.flush()
+            await asyncio.gather(*_PENDING_CACHE_WRITES)
+            if cache.cache.cache_dict and call_id in recorder.billed:
+                break
+            await asyncio.sleep(0.05)
+        completed: Final = next(event for event in events if event.type == "response.completed")
+        return completed.response.usage.cost
+
+    miss_cost: Final = await completed_cost("bridged-miss")
+    hit_cost: Final = await completed_cost("bridged-hit")
+
+    billed_miss: Final = recorder.billed["bridged-miss"]
+    assert isinstance(miss_cost, float) and miss_cost > 0
+    assert isinstance(billed_miss, float) and billed_miss > 0
+    assert (hit_cost, recorder.billed["bridged-hit"]) == (0.0, 0.0)

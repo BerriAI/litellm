@@ -8,6 +8,7 @@ from pydantic import BaseModel, TypeAdapter
 from pydantic_core import to_jsonable_python
 
 from litellm.cost.shared.response_usage import served_service_tier
+from litellm.litellm_core_utils.core_helpers import UPSTREAM_USAGE_COST
 from litellm.litellm_core_utils.hidden_params import get_hidden_params, served_from_cache, set_hidden_params
 from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLoggingObj
 from litellm.litellm_core_utils.service_tier_utils import usage_with_service_tier
@@ -176,8 +177,21 @@ def billed_for_every_round(
         else None
     )
     billed: Final = final.model_copy(update=MappingProxyType({"usage": _usage_of_both_rounds(first, final)}))
-    set_hidden_params(billed, {**(get_hidden_params(final) or {}), "response_cost": total_cost})
+    set_hidden_params(
+        billed,
+        {
+            **(get_hidden_params(final) or {}),
+            "response_cost": total_cost,
+            **_unknown_upstream_cost_once_a_round_was_cached(first, final),
+        },
+    )
     return billed
+
+
+def _unknown_upstream_cost_once_a_round_was_cached(first: _Round, final: _Round) -> Mapping[str, object]:
+    stamped: Final = any(UPSTREAM_USAGE_COST in (get_hidden_params(round_) or {}) for round_ in (first, final))
+    cached: Final = served_from_cache(first) or served_from_cache(final)
+    return MappingProxyType({UPSTREAM_USAGE_COST: None} if stamped and cached else {})
 
 
 @contextmanager

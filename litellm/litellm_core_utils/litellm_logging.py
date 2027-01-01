@@ -165,6 +165,7 @@ from litellm.litellm_core_utils.classifier_logging import (
     is_classifier_call,
 )
 from litellm.litellm_core_utils.core_helpers import (
+    UPSTREAM_USAGE_COST,
     as_object_list,
     as_str_mapping,
     attribute_or_none,
@@ -7614,7 +7615,10 @@ class Logging(LiteLLMLoggingBaseClass):
                 set_response_cost_in_hidden_params(
                     result.response,
                     provider_reported_usage_cost(
-                        result.response.usage, self.model_call_details.get("custom_llm_provider")
+                        _usage_as_cached(
+                            result.response, result.response.usage, self.model_call_details.get("cache_hit") is True
+                        ),
+                        self.model_call_details.get("custom_llm_provider"),
                     ),
                 )
                 transformed_usage: Final = ResponseAPILoggingUtils.transform_response_api_usage_to_chat_usage(
@@ -10256,6 +10260,27 @@ def _get_status_fields(
     return StandardLoggingPayloadStatusFields(llm_api_status=llm_api_status, guardrail_status=guardrail_status)
 
 
+def _usage_as_cached(response: object, usage: ResponseAPIUsage, cache_hit: bool) -> ResponseAPIUsage:
+    hidden_params: Final = get_hidden_params(response)
+    if not cache_hit or hidden_params is None or UPSTREAM_USAGE_COST not in hidden_params:
+        return usage
+    return usage.model_copy(update={"cost": hidden_params[UPSTREAM_USAGE_COST]})
+
+
+def _with_upstream_usage_cost(response: object) -> object:
+    hidden_params: Final = get_hidden_params(response)
+    usage: Final[object] = getattr(response, "usage", None)
+    if hidden_params is None or UPSTREAM_USAGE_COST not in hidden_params:
+        return response
+    if not isinstance(response, BaseModel) or not isinstance(usage, BaseModel):
+        return response
+    restored: Final = response.model_copy(
+        update={"usage": usage.model_copy(update={"cost": hidden_params[UPSTREAM_USAGE_COST]})}
+    )
+    set_hidden_params(restored, dict(hidden_params))
+    return restored
+
+
 def _served_from_cache_at_no_charge(result: object) -> bool:
     hidden_params: Final = get_hidden_params(result)
     return served_from_cache(result) and hidden_params is not None and hidden_params.get("response_cost") == 0
@@ -10508,7 +10533,11 @@ def get_standard_logging_object_payload(
 
         if cache_hit is True or served_from_cache(init_response_obj):
             id = f"{id}_cache_hit{time.time()}"  # do not duplicate the request id
-        uncached_price: Final = logging_obj.uncached_price(result=init_response_obj) if cache_hit is True else None
+        uncached_price: Final = (
+            logging_obj.uncached_price(result=_with_upstream_usage_cost(init_response_obj))
+            if cache_hit is True
+            else None
+        )
         saved_cache_cost: Final = (uncached_price.cost if uncached_price is not None else None) or 0.0
 
         ## Get model cost information ##
