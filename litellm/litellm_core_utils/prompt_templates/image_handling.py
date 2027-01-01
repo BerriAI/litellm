@@ -268,6 +268,10 @@ def is_pdf_media_type(media_type: str) -> bool:
     return _bare_media_type(media_type) in _PDF_MEDIA_TYPES
 
 
+def is_plain_text_media_type(media_type: str) -> bool:
+    return _bare_media_type(media_type) == "text/plain"
+
+
 def is_unformatted_pdf_link(url: str, image_format: str | None) -> bool:
     lowered: Final = url.lower()
     return not image_format and (urlparse(lowered).path.endswith(".pdf") or lowered.endswith(".pdf"))
