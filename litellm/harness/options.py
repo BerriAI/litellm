@@ -32,9 +32,12 @@ class OpenCodeOptions:
 
 @dataclass(frozen=True)
 class PiOptions:
+    """Set no_context_files to skip Pi's automatic AGENTS.md and CLAUDE.md discovery."""
+
     thinking: PiThinkingLevel | None = None
     config: Mapping[str, object] = field(default_factory=dict[str, object])
     env: Mapping[str, str] = field(default_factory=dict[str, str])
+    no_context_files: bool = False
 
 
 @dataclass(frozen=True)

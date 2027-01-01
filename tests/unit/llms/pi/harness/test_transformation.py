@@ -735,6 +735,17 @@ def test_session_setup_instructions_and_skills():
     assert "--append-system-prompt" not in plain_argv and "--skill" not in plain_argv
 
 
+@pytest.mark.parametrize("session", [None, SESSION])
+def test_no_context_files_preserves_explicit_instructions_and_skills(session: str | None) -> None:
+    ctx: Final = make_ctx(options=PiOptions(no_context_files=True), instructions="Be terse.", skills=["/s/greeter"])
+    request: Final = CONFIG.transform_turn_request(ctx, setup_for(ctx), PRIVATE, "hello", session)
+    assert "--no-context-files" in request.argv
+    assert flag(request.argv, "--append-system-prompt") == f"{PRIVATE}/instructions.md"
+    assert flag(request.argv, "--skill") == f"{PRIVATE}/skills"
+    if session is not None:
+        assert flag(request.argv, "--session") == session
+
+
 def test_turn_request_argv_and_session_continuation():
     ctx: Final = make_ctx(options=PiOptions(thinking="high"))
     setup: Final = setup_for(ctx)
