@@ -6100,7 +6100,7 @@ def _policy_match_tags(request_data: Mapping[str, object], metadata_variable_nam
     from litellm.router_strategy.tag_based_routing import without_baggage_mapped_tags
 
     tags: Final = without_baggage_mapped_tags(
-        get_tags_from_request_body(request_data), request_data.get(metadata_variable_name)
+        get_tags_from_request_body(request_data, metadata_variable_name), request_data.get(metadata_variable_name)
     )
     return list(tags) if tags else None
 
