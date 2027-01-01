@@ -10,6 +10,7 @@ import contextlib
 import http.client
 import json
 import os
+import re
 import secrets
 import signal
 import socket
@@ -39,6 +40,9 @@ class _Args:
     ready_deadline: float = 120.0
     shutdown_deadline: float = 20.0
     poll_interval: float = 0.5
+    database_url: str | None = None
+    num_workers: int | None = None
+    settle_window: float = 20.0
 
 
 def fail(reason: str) -> NoReturn:
@@ -147,6 +151,10 @@ general_settings:
   master_key: os.environ/LITELLM_MASTER_KEY
 """
 
+_UVICORN_WORKER_STARTED: Final = re.compile(r"Started server process \[(\d+)\]")
+_UVICORN_WORKER_DIED: Final = re.compile(r"Child process \[(\d+)\] died")
+_WORKER_HEALTHCHECK_ENV: Final = "TIMEOUT_WORKER_HEALTHCHECK"
+
 
 def _listen_inode(port: int) -> str | None:
     target: Final = f"{port:04X}"
@@ -211,6 +219,84 @@ def _verify_port_owner(port: int, proc: subprocess.Popen[bytes]) -> CheckResult:
     return CheckResult(ok=True)
 
 
+def _read_readiness(port: int) -> tuple[int, str] | None:
+    try:
+        conn: Final = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+        conn.request("GET", "/health/readiness")
+        resp: Final = conn.getresponse()
+        reading: Final = (resp.status, resp.read().decode())
+        conn.close()
+    except (http.client.HTTPException, ConnectionError, OSError):
+        return None
+    return reading
+
+
+def _parse_json(body: str) -> object:
+    try:
+        return cast(object, json.loads(body))
+    except json.JSONDecodeError:
+        return None
+
+
+def _proxy_env(master_key: str, database_url: str | None) -> dict[str, str]:
+    base: Final = {
+        **os.environ,
+        "LITELLM_MASTER_KEY": master_key,
+        "LITELLM_LOCAL_MODEL_COST_MAP": "True",
+    }
+    if database_url is None:
+        return base
+    return {
+        **{key: value for key, value in base.items() if key != _WORKER_HEALTHCHECK_ENV},
+        "DATABASE_URL": database_url,
+        "LITELLM_LOG": "INFO",
+    }
+
+
+def _settle(proc: subprocess.Popen[bytes], port: int, expected: object, args: _Args) -> CheckResult:
+    deadline: Final = time.monotonic() + args.settle_window
+    while time.monotonic() < deadline:
+        if proc.poll() is not None:
+            return CheckResult(ok=False, detail=f"proxy exited with code {proc.returncode} during the settle window")
+        reading = _read_readiness(port)
+        if reading is None:
+            return CheckResult(ok=False, detail="readiness stopped answering during the settle window")
+        if reading[0] != 200 or _parse_json(reading[1]) != expected:
+            return CheckResult(
+                ok=False, detail=f"readiness changed during the settle window: {reading[0]} {reading[1]}"
+            )
+        time.sleep(args.poll_interval)
+    return CheckResult(ok=True)
+
+
+def _check_worker_restarts(log_text: str, expected_workers: int) -> CheckResult:
+    died: Final = _UVICORN_WORKER_DIED.findall(log_text)
+    if died:
+        return CheckResult(
+            ok=False,
+            detail=f"uvicorn restarted worker(s) {', '.join(died)} after they died or missed the worker health check",
+        )
+    started: Final = frozenset(_UVICORN_WORKER_STARTED.findall(log_text))
+    if len(started) < expected_workers:
+        return CheckResult(
+            ok=False,
+            detail=(
+                f"the log shows {len(started)} uvicorn 'Started server process' lines for {expected_workers} "
+                "worker(s), so uvicorn's INFO log is hidden and a worker restart would go unseen"
+            ),
+        )
+    return CheckResult(ok=True)
+
+
+def _check_settled_workers(
+    proc: subprocess.Popen[bytes], port: int, expected: object, log_path: Path, args: _Args
+) -> CheckResult:
+    settled: Final = _settle(proc, port, expected, args)
+    if not settled.ok:
+        return settled
+    return _check_worker_restarts(log_path.read_text(errors="replace"), args.num_workers or 1)
+
+
 def cmd_proxy_startup(args: _Args) -> int:
     diagnostics: Final = Path(args.diagnostics_dir)
     diagnostics.mkdir(parents=True, exist_ok=True)
@@ -230,14 +316,15 @@ def cmd_proxy_startup(args: _Args) -> int:
         "outcome": "failed",
     }
     log_file: Final = log_path.open("w")
-    env: Final = {
-        **os.environ,
-        "LITELLM_MASTER_KEY": master_key,
-        "LITELLM_LOCAL_MODEL_COST_MAP": "True",
+    env: Final = _proxy_env(master_key, args.database_url)
+    worker_args: Final = () if args.num_workers is None else ("--num_workers", str(args.num_workers))
+    expected_readiness: Final = {
+        "status": "healthy",
+        "db": "Not connected" if args.database_url is None else "connected",
     }
     started: Final = time.monotonic()
     proc: Final = subprocess.Popen(
-        [str(litellm_bin), "--config", str(config_path), "--host", "127.0.0.1", "--port", str(port)],
+        [str(litellm_bin), "--config", str(config_path), "--host", "127.0.0.1", "--port", str(port), *worker_args],
         stdout=log_file,
         stderr=subprocess.STDOUT,
         start_new_session=True,
@@ -250,18 +337,13 @@ def cmd_proxy_startup(args: _Args) -> int:
             log_file.close()
             result_path.write_text(json.dumps(outcome))
             fail(f"proxy exited early with code {proc.returncode}\n{tail(log_path)}")
-        try:
-            conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
-            conn.request("GET", "/health/readiness")
-            resp = conn.getresponse()
-            last_status = resp.status
-            candidate = resp.read().decode()
-            conn.close()
-        except (http.client.HTTPException, ConnectionError, OSError):
+        reading = _read_readiness(port)
+        if reading is None:
             time.sleep(args.poll_interval)
             continue
+        last_status = reading[0]
         if last_status == 200:
-            body = candidate
+            body = reading[1]
             break
         time.sleep(args.poll_interval)
     outcome["time_to_ready_s"] = round(time.monotonic() - started, 3)
@@ -271,11 +353,7 @@ def cmd_proxy_startup(args: _Args) -> int:
         detail = f"last status {last_status}" if last_status is not None else "no response"
         fail(f"readiness not reached within {args.ready_deadline}s ({detail})\n{tail(log_path)}")
     outcome["readiness"] = body
-    try:
-        readiness = cast(object, json.loads(body))
-    except json.JSONDecodeError:
-        readiness = None
-    if readiness != {"status": "healthy", "db": "Not connected"}:
+    if _parse_json(body) != expected_readiness:
         _terminate(proc, log_file)
         result_path.write_text(json.dumps(outcome))
         fail(f"unexpected readiness body: {body}")
@@ -284,6 +362,15 @@ def cmd_proxy_startup(args: _Args) -> int:
         _terminate(proc, log_file)
         result_path.write_text(json.dumps(outcome))
         fail(owner_check.detail)
+    workers_check: Final = (
+        CheckResult(ok=True)
+        if args.database_url is None
+        else _check_settled_workers(proc, port, expected_readiness, log_path, args)
+    )
+    if not workers_check.ok:
+        _terminate(proc, log_file)
+        result_path.write_text(json.dumps(outcome))
+        fail(f"{workers_check.detail}\n{tail(log_path)}")
     shutdown_started: Final = time.monotonic()
     os.killpg(proc.pid, signal.SIGTERM)
     try:
@@ -341,6 +428,9 @@ def main() -> int:
     p_proxy.add_argument("--ready-deadline", type=float, default=120)
     p_proxy.add_argument("--shutdown-deadline", type=float, default=20)
     p_proxy.add_argument("--poll-interval", type=float, default=0.5)
+    p_proxy.add_argument("--database-url", default=None)
+    p_proxy.add_argument("--num-workers", type=int, default=None)
+    p_proxy.add_argument("--settle-window", type=float, default=20)
     args: Final = parser.parse_args(namespace=_Args())
     handlers: Final = {
         "verify-isolation": cmd_verify_isolation,

@@ -22,6 +22,10 @@ from litellm.proxy.db.db_url_settings import DatabaseURLSettings
 
 DatabaseURLSettings.from_env().apply_to_env()
 
+from litellm.proxy.db.prisma_generated_client import postpone_and_report_generated_client
+
+postpone_and_report_generated_client()
+
 from litellm.proxy._lazy_features import LazyFeature, limit_lazy_paths
 from litellm.proxy.common_utils.openapi_route import proxy_documentation_route_name
 from litellm.proxy.proxy_server import app

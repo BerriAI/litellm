@@ -28,6 +28,10 @@ from litellm.proxy.db.db_url_settings import DatabaseURLSettings
 
 DatabaseURLSettings.from_env().apply_to_env()
 
+from litellm.proxy.db.prisma_generated_client import postpone_and_report_generated_client
+
+postpone_and_report_generated_client()
+
 from gateway.routes.allowlist import (
     GATEWAY_EXACT_PATHS,
     GATEWAY_MOUNT_PATHS,

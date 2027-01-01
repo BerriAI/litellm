@@ -39,6 +39,12 @@ from litellm.proxy.db.pgbouncer import (
     export_pooled_database_url,
     start_in_container_pgbouncer,
 )
+from litellm.proxy.db.prisma_generated_client import (
+    PostponeOutcome,
+    postpone_generated_client_annotations,
+    report_generated_client_postponement,
+    warn_generated_client_not_postponed,
+)
 from litellm.proxy.db.query_engine_reaper import start_query_engine_reaper
 from litellm.proxy.granian_respawn import serve_replacing_dead_workers
 from litellm.proxy.server_listener import PrivateListener, gunicorn_overrides
@@ -1176,6 +1182,7 @@ class CliDependencies:
     decrypt_env: Callable[[], Mapping[str, str | bool]] = _decrypt_env_var
     license_check: Callable[[], _ControlPlaneLicense] = _control_plane_license_check
     migrate_control_plane: Callable[[], None] = _migrate_control_plane
+    postpone_generated_client: Callable[[], PostponeOutcome] = postpone_generated_client_annotations
 
 
 def _decrypt_kms_env_vars(decrypt_env: Callable[[], Mapping[str, str | bool]]) -> None:
@@ -1788,6 +1795,10 @@ def run_server(
             raise SystemExit(supervised)
 
     args: Final = locals()
+    postponement: Final = dependencies.postpone_generated_client()
+    warn_generated_client_not_postponed(postponement)
+    if version is True or health is True or test is True:
+        report_generated_client_postponement(postponement)
     try:
         from litellm.proxy.auth.auth_utils import record_forwarded_allow_ips_at_server_start
         from litellm.proxy.proxy_server import (
@@ -1992,6 +2003,7 @@ def run_server(
             if database_url is not None and isinstance(database_url, str):
                 os.environ["DATABASE_URL"] = database_url
 
+        report_generated_client_postponement(postponement)
         # Handle database URL construction when no config file is used
         if config is None and os.getenv("DATABASE_URL") is None:
             # Use helper function to construct DATABASE_URL from individual variables

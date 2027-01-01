@@ -48,6 +48,7 @@ from litellm.proxy.control_plane.main import serve as serve_control_plane
 from litellm.proxy.control_plane.settings import ControlPlaneSettings
 from litellm.proxy.db.connection_budget import RUST_READER_CONNECTIONS_ENV_VAR, RUST_WRITER_CONNECTIONS_ENV_VAR
 from litellm.proxy.db.db_url_settings import PRISMA_APPLICATION_NAME
+from litellm.proxy.db.prisma_generated_client import AlreadyPostponed, CouldNotPostpone, NotNeeded, Postponed
 from litellm.proxy.proxy_cli import CliDependencies, ProxyInitializationHelpers, run_server
 from litellm.proxy.rust_forward.mode import Supervised, supervised_environment
 from litellm.proxy.rust_forward.server import Listener, Server
@@ -5712,6 +5713,110 @@ def test_version_prints_the_version_even_with_the_control_plane_flag(mock_uvicor
     result: Final = CliRunner().invoke(run_server, ["--control-plane", "--version"])
     assert result.exit_code == 0, result.output
     assert "version" in result.output.lower() and mock_uvicorn_run.call_count == 0
+
+
+GENERATED_PRISMA_TYPES: Final = Path("/opt/venv/lib/python3.14/site-packages/prisma/types.py")
+
+
+def _boot_output(
+    tmp_path: Path,
+    outcome: Postponed | CouldNotPostpone | NotNeeded | AlreadyPostponed,
+    litellm_settings: dict[str, object],
+    args: tuple[str, ...] = ("--skip_server_startup",),
+) -> str:
+    from litellm.proxy.proxy_server import ProxyConfig
+
+    config_path: Final = tmp_path / "config.yaml"
+    config_path.write_text(yaml.dump({"model_list": [], "litellm_settings": litellm_settings}))
+    mock_proxy_module: Final = MagicMock(
+        app=MagicMock(), ProxyConfig=ProxyConfig, KeyManagementSettings=MagicMock(), save_worker_config=MagicMock()
+    )
+    clean_env: Final = {
+        k: v
+        for k, v in os.environ.items()
+        if k not in ("DATABASE_URL", "DIRECT_URL", "JSON_LOGS", "LITELLM_SUPPRESS_STARTUP_OUTPUT", "CONFIG_FILE_PATH")
+    }
+    with (
+        patch.dict(os.environ, clean_env, clear=True),
+        patch.dict("sys.modules", {"proxy_server": mock_proxy_module, "litellm.proxy.proxy_server": mock_proxy_module}),
+        patch("atexit.register"),
+    ):
+        result: Final = CliRunner().invoke(
+            run_server,
+            ["--config", str(config_path), *args],
+            obj=CliDependencies(postpone_generated_client=lambda: outcome),
+        )
+    assert result.exit_code == 0, result.output
+    return result.output
+
+
+READ_ONLY: Final = "[Errno 30] Read-only file system"
+
+
+@pytest.mark.parametrize(
+    ("outcome", "reported"),
+    [
+        (Postponed(path=GENERATED_PRISMA_TYPES), (str(GENERATED_PRISMA_TYPES), "postpones annotation evaluation")),
+        (CouldNotPostpone(path=GENERATED_PRISMA_TYPES, reason=READ_ONLY), (str(GENERATED_PRISMA_TYPES), READ_ONLY)),
+    ],
+)
+def test_proxy_startup_reports_a_generated_prisma_client_it_postponed_or_could_not(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    outcome: Postponed | CouldNotPostpone,
+    reported: tuple[str, ...],
+) -> None:
+    monkeypatch.setattr(litellm, "suppress_startup_output", False)
+
+    output: Final = _boot_output(tmp_path, outcome, {})
+
+    assert all(fragment in output for fragment in reported), output
+
+
+def test_suppressed_startup_output_hides_the_postponed_client_line_but_keeps_its_warning(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(litellm, "suppress_startup_output", False)
+
+    postponed: Final = _boot_output(tmp_path, Postponed(path=GENERATED_PRISMA_TYPES), {"suppress_startup_output": True})
+    monkeypatch.setattr(litellm, "suppress_startup_output", False)
+    could_not: Final = _boot_output(
+        tmp_path,
+        CouldNotPostpone(path=GENERATED_PRISMA_TYPES, reason=READ_ONLY),
+        {"suppress_startup_output": True},
+    )
+
+    assert str(GENERATED_PRISMA_TYPES) not in postponed, postponed
+    assert READ_ONLY in could_not, could_not
+
+
+@pytest.mark.parametrize("outcome", [NotNeeded(), AlreadyPostponed(path=GENERATED_PRISMA_TYPES)])
+def test_proxy_startup_says_nothing_about_a_generated_prisma_client_that_needs_no_change(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, outcome: NotNeeded | AlreadyPostponed
+) -> None:
+    monkeypatch.setattr(litellm, "suppress_startup_output", False)
+
+    output: Final = _boot_output(tmp_path, outcome, {})
+
+    assert str(GENERATED_PRISMA_TYPES) not in output and "Prisma client" not in output, output
+
+
+def test_a_client_it_could_not_postpone_is_warned_about_before_the_config_is_read(tmp_path: Path) -> None:
+    output: Final = _boot_output(
+        tmp_path, CouldNotPostpone(path=GENERATED_PRISMA_TYPES, reason=READ_ONLY), {}, args=("--version",)
+    )
+
+    assert str(GENERATED_PRISMA_TYPES) in output and READ_ONLY in output, output
+    assert output.index(READ_ONLY) < output.index("LiteLLM: Current Version"), output
+
+
+def test_version_says_it_postponed_the_generated_prisma_client_before_printing_the_version(tmp_path: Path) -> None:
+    output: Final = _boot_output(tmp_path, Postponed(path=GENERATED_PRISMA_TYPES), {}, args=("--version",))
+
+    printed: Final = [line for line in output.splitlines() if line.strip()]
+    assert len(printed) == 2, output
+    assert str(GENERATED_PRISMA_TYPES) in printed[0] and "postpones annotation evaluation" in printed[0], output
+    assert printed[1].startswith("LiteLLM: Current Version"), output
 
 
 @pytest.mark.parametrize("flag", ["--run_hypercorn", "--run_gunicorn", "--run_granian", "--reload"])

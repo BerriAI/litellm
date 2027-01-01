@@ -5,6 +5,7 @@ import stat
 import subprocess
 import sys
 import textwrap
+from collections.abc import Sequence
 from pathlib import Path
 from typing import Final, cast
 
@@ -231,6 +232,153 @@ def test_proxy_startup_wrong_body_fails(tmp_path: Path) -> None:
 
     assert proc.returncode != 0
     assert "connected" in proc.stderr
+
+
+DATABASE_URL: Final = "postgresql://smoke@127.0.0.1:5432/smoke"
+WORKERS_STARTED: Final = ("INFO:     Started server process [101]", "INFO:     Started server process [102]")
+
+
+def _fake_database_proxy(
+    tmp_path: Path,
+    readiness: Sequence[tuple[int, str]],
+    log_lines: Sequence[str] = WORKERS_STARTED,
+    log_after_ready: Sequence[str] = (),
+) -> Path:
+    return _fake_litellm(
+        tmp_path,
+        f"""
+        import http.server, json, os, pathlib, sys, threading
+        port = int(sys.argv[sys.argv.index("--port") + 1])
+        observed_env = {{name: os.environ.get(name) for name in ("DATABASE_URL", "TIMEOUT_WORKER_HEALTHCHECK", "LITELLM_LOG")}}
+        pathlib.Path(sys.argv[0]).with_name("observed.json").write_text(json.dumps({{"argv": sys.argv[1:], "env": observed_env}}))
+        for line in {list(log_lines)!r}:
+            print(line, file=sys.stderr, flush=True)
+        readiness = {list(readiness)!r}
+        hits = [0]
+        def log_after_ready():
+            for line in {list(log_after_ready)!r}:
+                print(line, file=sys.stderr, flush=True)
+        class H(http.server.BaseHTTPRequestHandler):
+            def do_GET(self):
+                status, db = readiness[min(hits[0], len(readiness) - 1)]
+                hits[0] += 1
+                if hits[0] == 1:
+                    threading.Timer(0.2, log_after_ready).start()
+                body = json.dumps({{"status": "healthy", "db": db}}).encode()
+                self.send_response(status)
+                self.send_header("content-type", "application/json")
+                self.end_headers()
+                self.wfile.write(body)
+            def log_message(self, *a):
+                pass
+        http.server.HTTPServer(("127.0.0.1", port), H).serve_forever()
+        """,
+    )
+
+
+def _run_database_startup(tmp_path: Path, fake: Path) -> subprocess.CompletedProcess[str]:
+    return _run(
+        tmp_path,
+        "proxy-startup",
+        "--diagnostics-dir",
+        str(tmp_path / "diag"),
+        "--litellm-bin",
+        str(fake),
+        "--ready-deadline",
+        "15",
+        "--database-url",
+        DATABASE_URL,
+        "--num-workers",
+        "2",
+        "--settle-window",
+        "3",
+    )
+
+
+def test_database_startup_boots_workers_against_the_database_with_uvicorn_defaults(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("TIMEOUT_WORKER_HEALTHCHECK", "1")
+    monkeypatch.setenv("LITELLM_LOG", "ERROR")
+    fake: Final = _fake_database_proxy(tmp_path, [(200, "connected")])
+
+    proc: Final = _run_database_startup(tmp_path, fake)
+
+    assert proc.returncode == 0, proc.stderr
+    observed: Final = cast(dict[str, object], json.loads((tmp_path / "observed.json").read_text()))
+    argv: Final = cast(list[str], observed["argv"])
+    assert argv[argv.index("--num_workers") + 1] == "2"
+    assert observed["env"] == {"DATABASE_URL": DATABASE_URL, "TIMEOUT_WORKER_HEALTHCHECK": None, "LITELLM_LOG": "INFO"}
+
+
+def test_database_startup_rejects_a_proxy_without_a_connected_database(tmp_path: Path) -> None:
+    fake: Final = _fake_database_proxy(tmp_path, [(200, "Not connected")])
+
+    proc: Final = _run_database_startup(tmp_path, fake)
+
+    assert proc.returncode != 0
+    assert "unexpected readiness body" in proc.stderr
+
+
+def test_database_startup_fails_when_uvicorn_restarts_a_worker_after_readiness(tmp_path: Path) -> None:
+    fake: Final = _fake_database_proxy(
+        tmp_path, [(200, "connected")], log_after_ready=["INFO:     Child process [102] died"]
+    )
+
+    proc: Final = _run_database_startup(tmp_path, fake)
+
+    assert proc.returncode != 0
+    assert "restarted worker(s) 102" in proc.stderr
+
+
+def test_database_startup_fails_when_readiness_drops_during_the_settle_window(tmp_path: Path) -> None:
+    fake: Final = _fake_database_proxy(tmp_path, [(200, "connected"), (503, "disconnected")])
+
+    proc: Final = _run_database_startup(tmp_path, fake)
+
+    assert proc.returncode != 0
+    assert "readiness changed during the settle window" in proc.stderr
+
+
+def test_database_startup_fails_when_readiness_stops_answering_during_the_settle_window(tmp_path: Path) -> None:
+    fake: Final = _fake_litellm(
+        tmp_path,
+        f"""
+        import http.server, json, sys, threading
+        port = int(sys.argv[sys.argv.index("--port") + 1])
+        for line in {list(WORKERS_STARTED)!r}:
+            print(line, file=sys.stderr, flush=True)
+        answered = threading.Event()
+        class H(http.server.BaseHTTPRequestHandler):
+            def do_GET(self):
+                if answered.is_set():
+                    self.close_connection = True
+                    return
+                body = json.dumps({{"status": "healthy", "db": "connected"}}).encode()
+                self.send_response(200)
+                self.send_header("content-type", "application/json")
+                self.end_headers()
+                self.wfile.write(body)
+                answered.set()
+            def log_message(self, *a):
+                pass
+        http.server.HTTPServer(("127.0.0.1", port), H).serve_forever()
+        """,
+    )
+
+    proc: Final = _run_database_startup(tmp_path, fake)
+
+    assert proc.returncode != 0
+    assert "readiness stopped answering during the settle window" in proc.stderr
+
+
+def test_database_startup_fails_when_uvicorn_worker_logs_are_hidden(tmp_path: Path) -> None:
+    fake: Final = _fake_database_proxy(tmp_path, [(200, "connected")], log_lines=WORKERS_STARTED[:1])
+
+    proc: Final = _run_database_startup(tmp_path, fake)
+
+    assert proc.returncode != 0
+    assert "Started server process" in proc.stderr
 
 
 def test_interpreter_expect_mismatch_fails() -> None:
