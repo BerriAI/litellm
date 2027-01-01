@@ -130,3 +130,14 @@ def test_voyage_embedding_request_only_carries_encoding_formats_voyage_accepts(
     optional_params: Final = get_optional_params_embeddings(model=model, custom_llm_provider="voyage", **openai_params)
 
     assert optional_params == expected
+
+
+def test_validate_environment_preserves_custom_gateway_headers() -> None:
+    original: Final = {"X-Gateway-Token": "gateway-token", "X-Trace-ID": "trace-id"}
+    headers: Final = VoyageEmbeddingConfig().validate_environment(
+        headers=original, model="test-model", messages=[], optional_params={}, litellm_params={}, api_key="provider-key"
+    )
+    assert headers["X-Gateway-Token"] == "gateway-token"
+    assert headers["X-Trace-ID"] == "trace-id"
+    assert headers["Authorization"] == "Bearer provider-key"
+    assert original == {"X-Gateway-Token": "gateway-token", "X-Trace-ID": "trace-id"}
