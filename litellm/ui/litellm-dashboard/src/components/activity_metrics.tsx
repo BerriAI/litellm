@@ -272,6 +272,7 @@ export const ModelSection = ({
   fetchTopApiKeys?: (model: string) => Promise<ModelTopKeysResponse>;
 }) => {
   const { t } = useTranslation();
+  const hasSuccessfulRequests = metrics.total_successful_requests > 0;
   return (
     <div className="grid gap-3">
       <StatStrip columns={5}>
@@ -291,18 +292,24 @@ export const ModelSection = ({
           <Stat
             label={t("activityMetrics.stats.totalTokens")}
             value={<StatValue>{metrics.total_tokens.toLocaleString()}</StatValue>}
-            hint={t("activityMetrics.stats.avgTokensPerRequest", {
-              value: Math.round(metrics.total_tokens / metrics.total_successful_requests),
-            })}
+            hint={
+              hasSuccessfulRequests &&
+              t("activityMetrics.stats.avgTokensPerRequest", {
+                value: Math.round(metrics.total_tokens / metrics.total_successful_requests),
+              })
+            }
           />
         </StatCell>
         <StatCell>
           <Stat
             label={t("activityMetrics.stats.totalSpend")}
             value={<StatValue>${formatNumberWithCommas(metrics.total_spend, 2)}</StatValue>}
-            hint={t("activityMetrics.stats.spendPerRequest", {
-              value: formatNumberWithCommas(metrics.total_spend / metrics.total_successful_requests, 3),
-            })}
+            hint={
+              hasSuccessfulRequests &&
+              t("activityMetrics.stats.spendPerRequest", {
+                value: formatNumberWithCommas(metrics.total_spend / metrics.total_successful_requests, 3),
+              })
+            }
           />
         </StatCell>
         <StatCell>

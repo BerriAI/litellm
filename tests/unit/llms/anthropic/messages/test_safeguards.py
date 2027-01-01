@@ -15,7 +15,7 @@ import respx
 
 import litellm
 from litellm.caching.dual_cache import DualCache
-from litellm.constants import SESSION_ID_INHERITED_METADATA_KEY
+from litellm.constants import INTERNAL_CALL_ORIGIN_METADATA_KEY, SESSION_ID_INHERITED_METADATA_KEY
 from litellm.integrations.custom_logger import CustomLogger
 from litellm.litellm_core_utils.logging_worker import GLOBAL_LOGGING_WORKER
 from litellm.llms.anthropic.messages.caller_model_checks import (
@@ -62,7 +62,7 @@ from litellm.types.decisions import (
 from litellm.types.llms.anthropic import AnthropicResponseContentBlockToolUse
 from litellm.types.proxy.guardrails.guardrail_hooks.decision_model import DecisionModelCheck
 from litellm.types.router import RouterErrors
-from litellm.types.utils import Choices, Message, ModelResponse
+from litellm.types.utils import SAFEGUARDS_CLASSIFIER_CALL_ORIGIN, Choices, Message, ModelResponse
 from tests.unit.llms.anthropic.messages.conftest import ProxyAuthState
 
 DANGEROUS_TOOL_USE_REQUEST: Final = [{"type": "dangerous_tool_use", "classifier_context": {"permission_mode": "auto"}}]
@@ -437,6 +437,7 @@ async def test_build_evaluator_prefers_the_router_and_keeps_only_the_attribution
         "headers": {"x": "y"},
         "user_api_key_auth": caller,
         SESSION_ID_INHERITED_METADATA_KEY: True,
+        INTERNAL_CALL_ORIGIN_METADATA_KEY: "safeguards_classifier",
     }
     assert router.calls[0]["allowed_model_region"] == "us"
     assert evaluator.classifier_context == '{"permission_mode": "auto"}'
@@ -600,7 +601,8 @@ async def test_the_classifier_call_charges_the_team_members_classifier_budget_so
                 "user_api_key_team_id": "team-1",
                 "user_api_key_team_member_model_max_budget": budget,
                 "user_api_key_auth": member,
-            }
+            },
+            SAFEGUARDS_CLASSIFIER_CALL_ORIGIN,
         ),
         allowed_model_region=None,
         acompletion=router.acompletion,
@@ -634,7 +636,10 @@ def test_build_evaluator_without_a_router_calls_litellm_directly():
         )
     assert evaluator is not None
     assert evaluator.acompletion is litellm.acompletion
-    assert evaluator.litellm_metadata == {SESSION_ID_INHERITED_METADATA_KEY: True}
+    assert evaluator.litellm_metadata == {
+        SESSION_ID_INHERITED_METADATA_KEY: True,
+        INTERNAL_CALL_ORIGIN_METADATA_KEY: "safeguards_classifier",
+    }
 
 
 def test_render_transcript_keeps_turns_and_tool_calls_and_truncates_tool_results():

@@ -15,7 +15,7 @@ from litellm.router_strategy.switchyard_router.config import SwitchyardRouterCon
 from litellm.router_strategy.switchyard_router.switchyard_router import SwitchyardRouter
 from litellm.types.decisions import OpenAIDecisionResponse
 from litellm.types.router import Deployment
-from litellm.types.utils import ModelResponse
+from litellm.types.utils import SAFEGUARDS_CLASSIFIER_CALL_ORIGIN, ModelResponse
 
 libsy = pytest.importorskip("switchyard_rust.libsy")
 
@@ -238,7 +238,7 @@ async def test_a_sub_call_carrying_its_parents_session_neither_joins_nor_spends_
     parent: Final = {"litellm_session_id": "s1", "litellm_metadata": parent_metadata}
     sub_call: Final = {
         **proxy_sub_call_logging_kwargs(parent),
-        "litellm_metadata": proxy_sub_call_metadata(parent_metadata),
+        "litellm_metadata": proxy_sub_call_metadata(parent_metadata, SAFEGUARDS_CLASSIFIER_CALL_ORIGIN),
     }
     assert sub_call["litellm_session_id"] == "s1"
     assert await pick(switchyard, parent, ("CUDA out of memory",)) == "strong"

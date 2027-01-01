@@ -489,6 +489,24 @@ describe("ActivityMetrics", () => {
     expect(zeroElements.length).toBeGreaterThan(0);
   });
 
+  it("omits per-request averages for a model with spend but no successful requests", () => {
+    const internalCallOnlyModel: Record<string, ModelActivityData> = {
+      "gpt-4": {
+        ...mockModelMetrics["gpt-4"],
+        total_requests: 0,
+        total_successful_requests: 0,
+        total_tokens: 727,
+        total_spend: 0.0025,
+      },
+    };
+
+    render(<ActivityMetrics modelMetrics={internalCallOnlyModel} />);
+
+    expect(screen.getAllByText("727").length).toBeGreaterThan(0);
+    expect(screen.queryByText(/per successful request/)).not.toBeInTheDocument();
+    expect(screen.queryByText(/Infinity|NaN/)).not.toBeInTheDocument();
+  });
+
   it("should display prompt caching token counts when visible", () => {
     render(<ActivityMetrics modelMetrics={mockModelMetrics} hidePromptCachingMetrics={false} />);
     expect(screen.getByText(/Cache Read:.*tokens/)).toBeInTheDocument();

@@ -35,6 +35,7 @@ from litellm.types.llms.anthropic import (
     CompactionBlock,
     UsageIteration,
 )
+from litellm.types.utils import CONTEXT_MANAGEMENT_SUMMARY_CALL_ORIGIN
 
 if TYPE_CHECKING:
     from litellm.litellm_core_utils.streaming_handler import CustomStreamWrapper
@@ -803,7 +804,7 @@ async def apply_compact_20260112(
 
     prompt: Final = _build_summary_prompt(edit_spec, tools)
     summary_messages: Final = _build_summary_messages(effective_messages, prompt, system=augmented_system)
-    propagated_metadata: Final = proxy_sub_call_metadata(litellm_metadata)
+    propagated_metadata: Final = proxy_sub_call_metadata(litellm_metadata, CONTEXT_MANAGEMENT_SUMMARY_CALL_ORIGIN)
     allowed_model_region: Final = getattr(user_api_key_auth, "allowed_model_region", None)
 
     try:
