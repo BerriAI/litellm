@@ -14,7 +14,7 @@ import time
 import weakref
 from collections.abc import AsyncGenerator, AsyncIterator, Awaitable, Callable, Generator, Iterator, Mapping, Sequence
 from dataclasses import dataclass, replace
-from datetime import datetime
+from datetime import datetime, timedelta
 from types import FrameType, MappingProxyType, SimpleNamespace
 from typing import Final, cast
 
@@ -53,6 +53,7 @@ from litellm.interactions.streaming_iterator import (
 from litellm.litellm_core_utils.asyncify import can_block_current_thread, wait_for_a_human
 from litellm.litellm_core_utils.audio_utils.transcription_streaming import LoggingAsyncTranscriptionStream
 from litellm.litellm_core_utils.litellm_logging import Logging
+from litellm.litellm_core_utils.routing_common_utils import MID_STREAM_CONTINUATION_KWARG
 from litellm.litellm_core_utils.streaming_handler import CustomStreamWrapper
 from litellm.llms.anthropic.chat.handler import ModelResponseIterator as AnthropicStreamIterator
 from litellm.llms.anthropic.messages.native import handler as python_messages
@@ -104,6 +105,11 @@ from litellm.router_rust.invoke.streaming import (
     wrap_anthropic_stream,
     wrap_chat_stream,
     wrap_chat_stream_sync,
+)
+from litellm.router_utils.pre_call_checks.continuation_prefill_check import (
+    MID_STREAM_CONTINUATION_MARKER,
+    RESPONSES_CONTINUATION_KWARG,
+    ResponsesContinuation,
 )
 from litellm.text_completions.streaming_iterator import TextCompletionStreamWrapper
 from litellm.types.llms.openai import HttpxBinaryResponseContent
@@ -277,6 +283,202 @@ def stream_attempt() -> Iterator[StreamAttempt]:
         attempted_retries=0,
     )
     core.retire()
+
+
+_PRIMARY_REQUEST: Final = MappingProxyType({"model": "stream-primary"})
+_CHAT_CONTINUATION: Final = MappingProxyType(
+    {"model": "stream-primary", MID_STREAM_CONTINUATION_KWARG: MID_STREAM_CONTINUATION_MARKER}
+)
+_RESPONSES_CONTINUATION: Final = MappingProxyType(
+    {"model": "stream-primary", RESPONSES_CONTINUATION_KWARG: ResponsesContinuation("Hey", "Hello")}
+)
+
+
+def _retried_first_token(attempt: StreamAttempt, cut: BaseException) -> object:
+    retried: Final = asyncio.run(attempt.retry(cut))
+    assert isinstance(retried, tuple)
+    return retried[0]
+
+
+@pytest.mark.parametrize(
+    ("recover", "attempt_request", "failed_call_started_seconds", "client_saw_output"),
+    [
+        (lambda attempt, cut: asyncio.run(attempt.fallback(cut)), _PRIMARY_REQUEST, 0.5, False),
+        (_retried_first_token, _PRIMARY_REQUEST, 0.5, False),
+        (lambda attempt, cut: asyncio.run(attempt.fallback(cut, _CHAT_CONTINUATION)), _PRIMARY_REQUEST, 0.5, True),
+        (lambda attempt, cut: asyncio.run(attempt.fallback(cut, _RESPONSES_CONTINUATION)), _PRIMARY_REQUEST, 0.5, True),
+        (lambda attempt, cut: asyncio.run(attempt.fallback(cut)), _CHAT_CONTINUATION, 0.5, True),
+        (_retried_first_token, _RESPONSES_CONTINUATION, 0.5, True),
+        (lambda attempt, cut: asyncio.run(attempt.fallback(cut)), _PRIMARY_REQUEST, 2.0, True),
+        (_retried_first_token, _PRIMARY_REQUEST, 2.0, True),
+        (lambda attempt, cut: asyncio.run(attempt.fallback(cut)), _PRIMARY_REQUEST, None, True),
+    ],
+    ids=[
+        "fallback",
+        "retry",
+        "chat_continuation",
+        "responses_continuation",
+        "fallback_after_a_continuation",
+        "retry_after_a_continuation",
+        "fallback_after_an_earlier_stream_of_the_request_sent_text",
+        "retry_after_an_earlier_stream_of_the_request_sent_text",
+        "fallback_from_a_provider_that_stamps_no_call_start",
+    ],
+)
+def test_the_next_attempt_keeps_the_first_token_only_when_the_client_saw_it(
+    recover: Callable[[StreamAttempt, BaseException], object],
+    attempt_request: Mapping[str, object],
+    failed_call_started_seconds: float | None,
+    client_saw_output: bool,
+) -> None:
+    request_start: Final = datetime(2026, 1, 1, 12, 0, 0)
+    first_token: Final = request_start + timedelta(seconds=1)
+    logging_obj: Final = Logging(
+        model="gpt-4o-mini",
+        messages=[{"role": "user", "content": "Hey"}],
+        stream=True,
+        call_type="acompletion",
+        start_time=request_start,
+        litellm_call_id="cut-stream",
+        function_id="f",
+    )
+    logging_obj.update_completion_start_time(first_token)
+    if failed_call_started_seconds is not None:
+        logging_obj.model_call_details["api_call_start_time"] = request_start + timedelta(
+            seconds=failed_call_started_seconds
+        )
+
+    class _NextAttempt:
+        async def recover_stream(
+            self,
+            recovery: str,
+            op: str,
+            request: Mapping[str, object],
+            origin: Mapping[str, object],
+            failure: BaseException,
+            *,
+            caller_key_origin: str | None = None,
+        ) -> object:
+            return logging_obj.completion_start_time
+
+        async def retry_stream(
+            self,
+            op: str,
+            request: Mapping[str, object],
+            origin: Mapping[str, object],
+            failure: BaseException,
+            *,
+            pod_scope: object = None,
+            caller_key_origin: str | None = None,
+        ) -> object:
+            return (logging_obj.completion_start_time, 1, 1)
+
+        def called_pod(self, deployment_id: str | None, kwargs: Mapping[str, object], *, sync: bool) -> None:
+            return None
+
+        def pod_scope(self, pod: object, *, sync: bool) -> None:
+            return None
+
+    attempt: Final = StreamAttempt(
+        core=cast("RustCore", _NextAttempt()),
+        op="acompletion",
+        request=attempt_request,
+        kwargs={"litellm_logging_obj": logging_obj},
+        group="stream-primary",
+        order=None,
+        depth=0,
+        level=0,
+        deployment_id="dep-primary",
+        attempted_retries=0,
+    )
+    cut: Final = litellm.APIConnectionError(
+        message="upstream reset after role chunk", model="gpt-4o-mini", llm_provider="openai"
+    )
+
+    assert recover(attempt, cut) == (first_token if client_saw_output else None)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("attempt_request", "client_saw_output"),
+    [(_PRIMARY_REQUEST, False), (_CHAT_CONTINUATION, True)],
+    ids=["first_attempt", "continuation"],
+)
+async def test_a_timed_attempt_that_fails_before_text_keeps_the_first_token_only_when_the_client_saw_it(
+    stream_attempt: StreamAttempt, attempt_request: Mapping[str, object], client_saw_output: bool
+) -> None:
+    request_start: Final = datetime(2026, 1, 1, 12, 0, 0)
+    logging_obj: Final = Logging(
+        model="gpt-4o-mini",
+        messages=[{"role": "user", "content": "Hey"}],
+        stream=True,
+        call_type="acompletion",
+        start_time=request_start,
+        litellm_call_id="timed-attempt",
+        function_id="f",
+    )
+    logging_obj.update_completion_start_time(request_start)
+    logging_obj.model_call_details["api_call_start_time"] = request_start
+
+    async def role_chunk_then_error() -> AsyncIterator[ModelResponseStream]:
+        yield ModelResponseStream(choices=[StreamingChoices(delta=Delta(role="assistant"))])
+        raise litellm.InternalServerError("upstream overloaded", llm_provider="openai", model="gpt-4o-mini")
+
+    source: Final = CustomStreamWrapper(
+        completion_stream=role_chunk_then_error(),
+        model="gpt-4o-mini",
+        custom_llm_provider="cached_response",
+        logging_obj=logging_obj,
+    )
+    attempt: Final = replace(
+        stream_attempt,
+        op="acompletion",
+        request=attempt_request,
+        kwargs=MappingProxyType({"stream": True, "litellm_logging_obj": logging_obj}),
+    )
+
+    with pytest.raises(litellm.InternalServerError):
+        await open_attempt_stream(attempt, source, FirstOutputDeadline(seconds=30, at=anyio.current_time() + 30))
+
+    assert (logging_obj.completion_start_time is not None) is client_saw_output
+
+
+@pytest.mark.asyncio
+async def test_a_timed_attempt_the_client_abandons_keeps_its_first_token(stream_attempt: StreamAttempt) -> None:
+    request_start: Final = datetime(2026, 1, 1, 12, 0, 0)
+    logging_obj: Final = Logging(
+        model="gpt-4o-mini",
+        messages=[{"role": "user", "content": "Hey"}],
+        stream=True,
+        call_type="acompletion",
+        start_time=request_start,
+        litellm_call_id="abandoned-timed-attempt",
+        function_id="f",
+    )
+    logging_obj.model_call_details["api_call_start_time"] = request_start
+
+    async def role_chunk_then_stall() -> AsyncIterator[ModelResponseStream]:
+        yield ModelResponseStream(choices=[StreamingChoices(delta=Delta(role="assistant"))])
+        await anyio.sleep_forever()
+
+    source: Final = CustomStreamWrapper(
+        completion_stream=role_chunk_then_stall(),
+        model="gpt-4o-mini",
+        custom_llm_provider="cached_response",
+        logging_obj=logging_obj,
+    )
+    attempt: Final = replace(
+        stream_attempt,
+        op="acompletion",
+        request=_PRIMARY_REQUEST,
+        kwargs=MappingProxyType({"stream": True, "litellm_logging_obj": logging_obj}),
+    )
+
+    with anyio.move_on_after(0.2) as client_gone:
+        await open_attempt_stream(attempt, source, FirstOutputDeadline(seconds=30, at=anyio.current_time() + 30))
+
+    assert client_gone.cancelled_caught
+    assert logging_obj.completion_start_time is not None
 
 
 def test_generic_sync_iterator_owns_its_pod_lease(stream_attempt: StreamAttempt) -> None:

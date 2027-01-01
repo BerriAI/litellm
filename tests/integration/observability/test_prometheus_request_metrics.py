@@ -33,6 +33,8 @@ _FAILING: Final = "prometheus-failing-endpoint"
 _LATENCY: Final = "prometheus-latency-endpoint"
 _DECODE: Final = "prometheus-decode-endpoint"
 _SINGLE_TOKEN: Final = "prometheus-single-token-endpoint"
+_CUT_AFTER_ROLE: Final = "prometheus-cut-after-role-endpoint"
+_STREAM_FALLBACK: Final = "prometheus-stream-fallback-endpoint"
 _CUT: Final = "prometheus-cut-stream-endpoint"
 _FINISHED: Final = "prometheus-finished-stream-endpoint"
 _ABANDONED: Final = "prometheus-abandoned-stream-endpoint"
@@ -48,6 +50,7 @@ _SURFACES: Final = MappingProxyType(
 _END_USER: Final = f"prometheus-end-user-{uuid.uuid4().hex}"
 _STREAMED_TOKENS: Final = 5
 _PAUSE_SECONDS: Final = 0.3
+_CUT_AFTER_SECONDS: Final = 1.0
 
 
 @dataclass(frozen=True, slots=True)
@@ -86,6 +89,15 @@ def _streamed(completion_tokens: int) -> Reply:
     )
 
 
+def _cut_after_role() -> Reply:
+    error: Final = {"error": {"message": "upstream overloaded", "type": "server_error", "code": "500"}}
+    return Reply(
+        content_type="text/event-stream",
+        chunks=(_frame({"role": "assistant", "content": ""}), f"data: {json.dumps(error)}\n\n".encode()),
+        pause_between_chunks=_CUT_AFTER_SECONDS,
+    )
+
+
 def _event(event: dict[str, object]) -> bytes:
     return f"event: {event['type']}\ndata: {json.dumps(event)}\n\n".encode()
 
@@ -112,6 +124,8 @@ def _responses_stream(model: str) -> Reply:
 
 def _respond(request: Request) -> Reply:
     body: Final = json.loads(request.body)
+    if body.get("stream") and body["model"] == "cut-after-role":
+        return _cut_after_role()
     if body["model"] == "429":
         return Reply(
             status=429,
@@ -160,6 +174,8 @@ def _config(directory: Path, upstream: Wire) -> Path:
             }
             for name in (_GOOD, _LATENCY)
         ),
+        {"model_name": _CUT_AFTER_ROLE, "litellm_params": {"model": "openai/cut-after-role", **params}},
+        {"model_name": _STREAM_FALLBACK, "litellm_params": {"model": "openai/gpt-4o-mini", **params}},
         {"model_name": _DECODE, "litellm_params": {"model": "openai/gpt-4o-mini", **params}},
         {"model_name": _SINGLE_TOKEN, "litellm_params": {"model": "openai/single-token", **params}},
         {"model_name": _LIMITED, "litellm_params": {"model": "openai/429", **params}},
@@ -179,6 +195,7 @@ def _config(directory: Path, upstream: Wire) -> Path:
     configuration["litellm_settings"]["callbacks"] = ["prometheus"]
     configuration["litellm_settings"]["disable_end_user_cost_tracking_prometheus_only"] = True
     configuration.setdefault("router_settings", {})["num_retries"] = 0
+    configuration["router_settings"]["fallbacks"] = [{_CUT_AFTER_ROLE: [_STREAM_FALLBACK]}]
     path: Final = directory / "prometheus-request-metrics.yaml"
     path.write_text(yaml.safe_dump(configuration))
     return path
@@ -307,6 +324,28 @@ def test_a_single_token_stream_counts_as_a_success_without_a_latency_per_output_
     samples: Final = scrape(rig.gateway)
     assert _series(samples, "litellm_output_tokens_metric_total", requested_model=_SINGLE_TOKEN)
     assert not _series(samples, "litellm_deployment_latency_per_output_token_count", model_group=_SINGLE_TOKEN)
+
+
+def test_a_stream_cut_after_its_first_chunk_reports_the_fallbacks_own_time_to_first_token(rig: _Rig) -> None:
+    response: Final = rig.gateway.request(
+        "POST",
+        "/chat/completions",
+        {
+            "model": _CUT_AFTER_ROLE,
+            "messages": [{"role": "user", "content": f"cut {uuid.uuid4().hex}"}],
+            "stream": True,
+        },
+    )
+    assert response.status_code == 200, response.text
+    assert "token" in response.text and response.text.rstrip().endswith("data: [DONE]"), response.text
+    assert [json.loads(request.body)["model"] for request in rig.upstream.drain()] == ["cut-after-role", "gpt-4o-mini"]
+    name: Final = "litellm_llm_api_time_to_first_token_metric"
+    assert [sample.value for sample in _until(rig, f"{name}_count", model_group=_STREAM_FALLBACK)] == [1.0]
+    ttft: Final = [sample.value for sample in _until(rig, f"{name}_sum", model_group=_STREAM_FALLBACK)]
+    fallback_stream_seconds: Final = (_STREAMED_TOKENS + 2) * _PAUSE_SECONDS
+    assert len(ttft) == 1 and 0 <= ttft[0] < fallback_stream_seconds / 2, (
+        f"{ttft} is not the time the fallback took to send its own first chunk"
+    )
 
 
 def test_client_side_fallbacks_count_one_success_and_one_failure(rig: _Rig) -> None:
