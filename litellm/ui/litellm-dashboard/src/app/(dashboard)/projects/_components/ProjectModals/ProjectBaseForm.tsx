@@ -113,7 +113,7 @@ export function ProjectBaseForm({ form, advancedOpen, onAdvancedOpenChange }: Pr
 
       <FieldGroup>
         <div className="grid grid-cols-1 gap-6 sm:grid-cols-2">
-          <FormField control={form.control} name="project_alias" label={t("projects.form.projectName")}>
+          <FormField control={form.control} name="project_alias" label={t("projects.form.projectName")} required>
             {({ ref, ...field }) => (
               <Input
                 {...field}
@@ -124,10 +124,11 @@ export function ProjectBaseForm({ form, advancedOpen, onAdvancedOpenChange }: Pr
             )}
           </FormField>
 
-          <FormField control={form.control} name="team_id" label={t("projects.form.team")}>
-            {({ id, value, onChange, ref: _ref, ...field }) => (
+          <FormField control={form.control} name="team_id" label={t("projects.form.team")} required>
+            {({ id, value, onChange, ref, ...field }) => (
               <SearchSelect
                 {...field}
+                ref={ref}
                 inputId={id}
                 options={teamOptions}
                 value={value}

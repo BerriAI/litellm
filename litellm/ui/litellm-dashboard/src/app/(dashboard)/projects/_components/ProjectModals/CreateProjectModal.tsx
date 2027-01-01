@@ -5,76 +5,119 @@ import { useTranslation } from "react-i18next";
 import { FolderPlus } from "lucide-react";
 
 import { toast } from "@/lib/toast";
+import { applyServerErrors } from "@/lib/forms/applyServerErrors";
+import { useFormSubmitLock } from "@/lib/forms/useFormSubmitLock";
 import { useZodForm } from "@/lib/forms/useZodForm";
-import { Button } from "@/components/ui/button";
-import { UiLoadingSpinner } from "@/components/ui/ui-loading-spinner";
+import { FormDialog } from "@/components/shared/form/FormDialog";
+import { FormErrorAlert } from "@/components/shared/form/FormErrorAlert";
+import { FormFooter } from "@/components/shared/form/FormFooter";
 import { useCreateProject, ProjectCreateParams } from "@/app/(dashboard)/hooks/projects/useCreateProject";
 import { ProjectBaseForm } from "./ProjectBaseForm";
-import { emptyProjectFormValues, projectFormSchema } from "./projectFormSchema";
+import { emptyProjectFormValues, projectFormSchema, type ProjectFormValues } from "./projectFormSchema";
 import { buildProjectCreateParams } from "./projectFormUtils";
-import { Dialog, DialogContent, DialogHeader, DialogTitle } from "@/components/ui/dialog";
 
 interface CreateProjectModalProps {
   isOpen: boolean;
   onClose: () => void;
 }
 
-function CreateProjectForm({ onClose }: { onClose: () => void }) {
+const PROJECT_SERVER_FIELD_MAP: Record<string, keyof ProjectFormValues> = {
+  project_alias: "project_alias",
+  team_id: "team_id",
+  description: "description",
+  models: "models",
+  max_budget: "max_budget",
+  blocked: "isBlocked",
+  guardrails: "guardrails",
+};
+
+const ADVANCED_PROJECT_FIELDS: readonly (keyof ProjectFormValues)[] = [
+  "isBlocked",
+  "guardrails",
+  "modelLimits",
+  "metadata",
+];
+
+export function CreateProjectModal({ isOpen, onClose }: CreateProjectModalProps) {
   const { t } = useTranslation();
-  const form = useZodForm(projectFormSchema, { defaultValues: emptyProjectFormValues });
+  const form = useZodForm(projectFormSchema, {
+    defaultValues: emptyProjectFormValues,
+    mode: "onTouched",
+  });
   const createMutation = useCreateProject();
   const [advancedOpen, setAdvancedOpen] = useState(false);
 
-  const handleSubmit = form.handleSubmit((values) => {
-    const params: ProjectCreateParams = {
-      ...buildProjectCreateParams(values),
-      team_id: values.team_id,
-    };
+  const resetForm = () => {
+    form.reset(emptyProjectFormValues);
+    setAdvancedOpen(false);
+  };
 
-    createMutation.mutate(params, {
-      onSuccess: () => {
+  const openAdvancedIfErrored = (fields: readonly (keyof ProjectFormValues)[]) => {
+    if (fields.some((name) => ADVANCED_PROJECT_FIELDS.includes(name))) {
+      setAdvancedOpen(true);
+    }
+  };
+
+  const { isSubmitting, onSubmit } = useFormSubmitLock(
+    form,
+    async (values) => {
+      form.clearErrors("root.serverError");
+      const params: ProjectCreateParams = {
+        ...buildProjectCreateParams(values),
+        team_id: values.team_id,
+      };
+      try {
+        await createMutation.mutateAsync(params);
         toast.success(t("projects.createModal.toast.created"));
-        form.reset(emptyProjectFormValues);
+        resetForm();
         onClose();
-      },
-      onError: (error) => {
-        toast.error(error.message || t("projects.createModal.toast.failed"));
-      },
-    });
-  });
+      } catch (error) {
+        const result = applyServerErrors(error, form, {
+          fallbackMessage: t("projects.createModal.toast.failed"),
+          fieldMap: PROJECT_SERVER_FIELD_MAP,
+        });
+        openAdvancedIfErrored(result.mappedFields as (keyof ProjectFormValues)[]);
+      }
+    },
+    (errors) => {
+      if (ADVANCED_PROJECT_FIELDS.some((name) => Boolean(errors[name]))) {
+        setAdvancedOpen(true);
+      }
+    },
+  );
 
   const handleCancel = () => {
-    form.reset(emptyProjectFormValues);
+    if (isSubmitting) return;
+    resetForm();
     onClose();
   };
 
   return (
-    <form onSubmit={(event) => event.preventDefault()}>
-      <ProjectBaseForm form={form} advancedOpen={advancedOpen} onAdvancedOpenChange={setAdvancedOpen} />
+    <FormDialog
+      open={isOpen}
+      onOpenChange={(open) => {
+        if (!open) onClose();
+      }}
+      onReset={resetForm}
+      isSubmitting={isSubmitting}
+      title={t("projects.createModal.title")}
+      titleClassName="text-lg"
+      contentClassName="max-h-[calc(100dvh-2rem)] overflow-y-auto sm:max-w-[720px]"
+    >
+      <form onSubmit={onSubmit} noValidate>
+        <ProjectBaseForm form={form} advancedOpen={advancedOpen} onAdvancedOpenChange={setAdvancedOpen} />
 
-      <div className="mt-6 flex justify-end gap-2 border-t border-border pt-4">
-        <Button type="button" variant="outline" onClick={handleCancel}>
-          {t("projects.createModal.cancel")}
-        </Button>
-        <Button type="button" onClick={() => void handleSubmit()} disabled={createMutation.isPending}>
-          {createMutation.isPending ? <UiLoadingSpinner /> : <FolderPlus />}
-          {t("projects.createModal.submit")}
-        </Button>
-      </div>
-    </form>
-  );
-}
+        <FormErrorAlert message={form.formState.errors.root?.serverError?.message} className="mt-4" />
 
-export function CreateProjectModal({ isOpen, onClose }: CreateProjectModalProps) {
-  const { t } = useTranslation();
-  return (
-    <Dialog open={isOpen} onOpenChange={(open) => !open && onClose()}>
-      <DialogContent className="max-h-[calc(100dvh-2rem)] overflow-y-auto sm:max-w-[720px]">
-        <DialogHeader>
-          <DialogTitle className="text-lg">{t("projects.createModal.title")}</DialogTitle>
-        </DialogHeader>
-        <CreateProjectForm onClose={onClose} />
-      </DialogContent>
-    </Dialog>
+        <FormFooter
+          isSubmitting={isSubmitting}
+          cancelLabel={t("projects.createModal.cancel")}
+          onCancel={handleCancel}
+          submitLabel={t("projects.createModal.submit")}
+          submitIcon={<FolderPlus />}
+          bordered
+        />
+      </form>
+    </FormDialog>
   );
 }
