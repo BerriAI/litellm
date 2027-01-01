@@ -194,7 +194,7 @@ def mcp_list_tools_span_name(data: "MCPListToolsSpanData") -> str:
 
 
 def guardrail_span_name(data: "GuardrailSpanData") -> str:
-    return f"execute_guardrail {data.guardrail_name}".strip()
+    return f"execute_guardrail {data.guardrail_name} {data.scope or ''}".strip()
 
 
 _SERVICE_VERB_BY_CALL_TYPE: Final[dict[str, str]] = {

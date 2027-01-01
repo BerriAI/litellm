@@ -109,6 +109,22 @@ class VertexAIPartnerModels(VertexBase):
             return True
         return False
 
+    @staticmethod
+    def chat_calls_openai_like_handler(model: str) -> bool:
+        """A chat call to ``model`` goes out through the OpenAI-like chat handler, as an AI21 or Mistral model's does."""
+        return (
+            not VertexAIPartnerModels.should_use_openai_handler(model)
+            and PartnerModelPrefixes.CLAUDE_PREFIX not in model
+            and any(
+                prefix in model
+                for prefix in (
+                    PartnerModelPrefixes.MISTRAL_PREFIX,
+                    PartnerModelPrefixes.CODERESTAL_PREFIX,
+                    PartnerModelPrefixes.JAMBA_PREFIX,
+                )
+            )
+        )
+
     def completion(
         self,
         model: str,

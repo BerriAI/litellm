@@ -11,7 +11,7 @@ import json
 import os
 import re
 from collections.abc import AsyncGenerator, AsyncIterable, Iterable, Mapping, Sequence
-from datetime import datetime
+from datetime import datetime, timezone
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Any, Final, Literal, Optional, TypeAlias
 from urllib.parse import urlparse
@@ -2104,6 +2104,21 @@ class PanwPrismaAirsHandler(CustomGuardrail):
                     error_detail = self._build_error_detail(mcp_scan_result, is_response=False)
                     raise HTTPException(status_code=400, detail=error_detail)
 
+        scanned_texts: Final = any(
+            text and text.strip() and (scannable_indices is None or index in scannable_indices)
+            for index, text in enumerate(texts)
+        )
+        if not (scanned_texts or tool_calls or (mcp_tool_name and input_type == "request")):
+            ended: Final = datetime.now(timezone.utc).timestamp()
+            self.add_standard_logging_guardrail_information_to_request_data(
+                guardrail_provider=self._PROVIDER_NAME,
+                guardrail_json_response="PANW Prisma AIRS found nothing it scans in this call",
+                request_data=request_data,
+                guardrail_status="not_run",
+                start_time=start_time.timestamp(),
+                end_time=ended,
+                duration=ended - start_time.timestamp(),
+            )
         inputs["texts"] = new_texts
         add_guardrail_to_applied_guardrails_header(request_data=request_data, guardrail_name=self.guardrail_name)
         return inputs

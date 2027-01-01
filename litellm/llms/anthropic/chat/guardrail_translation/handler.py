@@ -14,7 +14,6 @@ Pattern Overview:
 
 import asyncio
 import json
-import sys
 from collections import Counter
 from collections.abc import Awaitable, Callable, Iterable, Iterator, Mapping, MutableSequence, Sequence
 from copy import deepcopy
@@ -74,6 +73,17 @@ from litellm.llms.base_llm.guardrail_translation.base_translation import (
     BaseTranslation,
     StreamingScanKey,
     StreamTransformSink,
+)
+from litellm.llms.base_llm.guardrail_translation.replayed_reasoning import (
+    DeploymentLookup,
+    FallbackSettings,
+    ProbedReasoning,
+    ReasoningLookups,
+    proxy_deployments,
+    proxy_router_settings,
+    record_unscanned_messages_thinking,
+    sent_messages_thinking,
+    start_reasoning_scan,
 )
 from litellm.llms.base_llm.guardrail_translation.utils import (
     anthropic_inline_tool_definitions,
@@ -167,20 +177,6 @@ class ToolUseInputTarget:
 
 MessageTextTarget = MessageContentTarget | ContentBlockTextTarget | ToolResultStringTarget | ToolResultBlockTextTarget
 InputWriteBackTarget = SystemStringTarget | SystemBlockTextTarget | MessageTextTarget
-
-
-class DeploymentLookup(Protocol):
-    def deployments(
-        self, model_name: str | None = None, *, team_id: str | None = None
-    ) -> Sequence[Mapping[str, object]] | None: ...
-
-
-def _proxy_deployments() -> DeploymentLookup | None:
-    if "litellm.proxy.proxy_server" not in sys.modules:
-        return None
-    from litellm.proxy.proxy_server import llm_router
-
-    return llm_router.registry() if llm_router is not None else None
 
 
 def _deployment_consumes_cache_control(deployment: Mapping[str, object]) -> bool:
@@ -1105,10 +1101,15 @@ class AnthropicMessagesHandler(BaseTranslation):
     delivers_ended_stream_rewrites = True
     assembles_streamed_response = True
 
-    def __init__(self, deployment_lookup: Callable[[], DeploymentLookup | None] = _proxy_deployments):
+    def __init__(
+        self,
+        deployment_lookup: Callable[[], DeploymentLookup | None] = proxy_deployments,
+        router_settings: Callable[[], FallbackSettings | None] = proxy_router_settings,
+    ) -> None:
         super().__init__()
         self.adapter = LiteLLMAnthropicMessagesAdapter()
         self._deployment_lookup: Final = deployment_lookup
+        self._reasoning_lookups: Final = ReasoningLookups(deployment_lookup, router_settings)
 
     def post_call_hook_response(self, response: object) -> object:
         if not isinstance(response, ModelResponse):
@@ -1393,6 +1394,16 @@ class AnthropicMessagesHandler(BaseTranslation):
         )
         return result if result else None
 
+    async def record_unscanned_reasoning(
+        self,
+        data: dict[str, object],  # mutable-ok: guardrails record what they did on the request
+        guardrail_to_apply: "CustomGuardrail",
+    ) -> None:
+        messages: Final = as_object_list(data.get("messages"))
+        if messages is None or effective_scan_only_tool_results_for_guardrail(guardrail_to_apply):
+            return
+        await record_unscanned_messages_thinking(data, messages, self._reasoning_lookups)
+
     async def process_input_messages(
         self,
         data: dict,
@@ -1491,6 +1502,23 @@ class AnthropicMessagesHandler(BaseTranslation):
             *top_level_system_scanned,
             *(item for one_message in extracted for item in one_message.scanned),
         )
+        message_items: Final = cast("Sequence[object]", messages)  # cast-ok: request messages arrive untyped
+        probed_reasoning: Final = (
+            ProbedReasoning()
+            if scan_only_tool_results
+            else await sent_messages_thinking(
+                {**(request_data if request_data is not None else request_fields), "model": model},
+                message_items,
+                self._reasoning_lookups,
+            )
+        )
+        reasoning_scan: Final = start_reasoning_scan(
+            guardrail_to_apply,
+            probed_reasoning,
+            request_data or cast("dict[str, object]", data),  # cast-ok: the request dict arrives untyped
+            litellm_logging_obj,
+            model=model,
+        )
         texts_to_check: Final = [item.text for item in scanned]
         images_to_check: Final = [image for one_message in extracted for image in one_message.images]
         scanned_tool_calls: Final = tuple(item for one_message in extracted for item in one_message.tool_calls)
@@ -1519,11 +1547,13 @@ class AnthropicMessagesHandler(BaseTranslation):
             original_tool_names: Final = _original_tool_names(
                 cast(Mapping[str, object], data)  # cast-ok: Anthropic request body
             )
-            guardrailed_inputs: Final = await guardrail_to_apply.apply_guardrail(
-                inputs=inputs,
-                request_data=data if request_data is None else request_data,
-                input_type="request",
-                logging_obj=litellm_logging_obj,
+            guardrailed_inputs: Final = await reasoning_scan.alongside(
+                guardrail_to_apply.apply_guardrail(
+                    inputs=inputs,
+                    request_data=data if request_data is None else request_data,
+                    input_type="request",
+                    logging_obj=litellm_logging_obj,
+                )
             )
 
             guardrailed_texts: Final = guardrailed_inputs.get("texts", [])
@@ -1581,6 +1611,7 @@ class AnthropicMessagesHandler(BaseTranslation):
                     scanned_system_blocks=scanned_system_blocks,
                 )
 
+        await reasoning_scan.write_back(as_object_list(request_fields.get("messages")) or (), guardrail_to_apply)
         verbose_proxy_logger.debug("Anthropic Messages: Processed input messages: %s", messages)
 
         return data

@@ -235,6 +235,7 @@ DEFAULT_REPLICATE_SYNC_POLLING_RETRIES: Final = get_env_int("DEFAULT_REPLICATE_S
 REPLICATE_MAX_OUTPUT_DOWNLOAD_BYTES: Final = get_env_int("REPLICATE_MAX_OUTPUT_DOWNLOAD_BYTES", 512 * 1024 * 1024)
 DEFAULT_IMAGE_TOKEN_COUNT: Final = get_env_int("DEFAULT_IMAGE_TOKEN_COUNT", 250)
 HF_CONFIG_FETCH_TIMEOUT_SECONDS: Final = 10.0
+HF_CHAT_TEMPLATE_MISS_TTL_SECONDS: Final = 600
 HUGGINGFACE_TOKENIZER_LOAD_RETRY_SECONDS: Final = get_env_int_in_range(
     "HUGGINGFACE_TOKENIZER_LOAD_RETRY_SECONDS", 60, 1, 86400
 )
@@ -1063,6 +1064,7 @@ PROVIDERS_THAT_AUTHENTICATE_ON_PROVIDER_INFO: Final = frozenset(
         "chatgpt",
     }
 )
+REPLAYED_REASONING_GUARDRAIL_SCOPE: Final = "replayed_reasoning"
 
 OLLAMA_PROVIDERS: Final = frozenset({"ollama", "ollama_chat"})
 PROVIDERS_WITH_RUNTIME_MODEL_INFO_LOOKUPS: Final = frozenset({*OLLAMA_PROVIDERS, "lemonade"})
@@ -1979,6 +1981,7 @@ ALLOWED_VERTEX_AI_PASSTHROUGH_HEADERS: Final = {
 PASS_THROUGH_HEADER_PREFIX: Final = "x-pass-"
 TYPESAFE_DANGER_ZONE_HEADER_PREFIX: Final = "typesafe-danger-zone-"
 INTERNAL_KWARG_PREFIX: Final = "_litellm_"
+UNSCANNED_REASONING_KWARG: Final = f"{INTERNAL_KWARG_PREFIX}unscanned_replayed_reasoning"
 DEFAULT_MODEL_COST_MAP_URL: Final = (
     "https://raw.githubusercontent.com/BerriAI/litellm/main/model_prices_and_context_window.json"
 )

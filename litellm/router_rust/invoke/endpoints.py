@@ -25,7 +25,11 @@ from pydantic import JsonValue, TypeAdapter, ValidationError
 
 from litellm._internal_context import service_target
 from litellm._logging import verbose_router_logger
-from litellm.constants import SILENT_MODEL_MIRROR_ALLOWED_CALL_TYPES, X_LITELLM_DISABLE_CALLBACKS
+from litellm.constants import (
+    SILENT_MODEL_MIRROR_ALLOWED_CALL_TYPES,
+    UNSCANNED_REASONING_KWARG,
+    X_LITELLM_DISABLE_CALLBACKS,
+)
 from litellm.litellm_core_utils.add_retry_fallback_headers import (
     add_fallback_headers_to_response,
     add_retry_headers_to_response,
@@ -263,6 +267,7 @@ ROUTING_KEYS: Final = frozenset(
         "mock_testing_context_fallbacks",
         "mock_testing_content_policy_fallbacks",
         "mock_testing_rate_limit_error",
+        UNSCANNED_REASONING_KWARG,
     }
 )
 
@@ -1107,7 +1112,9 @@ def _attempt_call(
                 deployment_params_with_request_reasoning_override(data, kwargs)
             )
             silent_model = params.pop("silent_model", None)  # rebind-ok: rebound as the Python router rebinds it
-            start_silent_experiments(core, plan, silent_model, named.get("messages"), kwargs)
+            start_silent_experiments(
+                core, plan, silent_model, named.get("messages"), _with_unscanned_reasoning(kwargs, request)
+            )
             if "messages" in named:
                 kwargs.setdefault("messages", named["messages"])
             update_kwargs_with_deployment(
@@ -1167,7 +1174,15 @@ def _attempt_call(
             return AttemptCall(plan.host_op, final, kwargs, str(data.get("model")), group)
         case "generic":
             return _generic_attempt(
-                core, plan, kwargs, deployment, data, requested, group, request.get(_GENERIC_MIRROR_STATE_KEY)
+                core,
+                plan,
+                kwargs,
+                deployment,
+                data,
+                requested,
+                group,
+                request.get(_GENERIC_MIRROR_STATE_KEY),
+                _with_unscanned_reasoning({}, request),
             )
         case "generic_sync":
             update_kwargs_with_deployment(
@@ -1262,6 +1277,7 @@ def _generic_attempt(
     requested: str,
     group: str,
     mirror_state: object,
+    mirrored_reasoning: Mapping[str, object],
 ) -> AttemptCall:
     """`_ageneric_api_call_with_fallbacks_helper` for one deployment."""
     from litellm.llms.base_llm.passthrough.transformation import replace_path_segment
@@ -1291,9 +1307,9 @@ def _generic_attempt(
         core,
         plan,
         data,
-        {**kwargs, "store": False}
+        {**kwargs, "store": False, **mirrored_reasoning}
         if _opts_out_of_storage(plan.endpoint, data, core.shaping.default_litellm_params, kwargs)
-        else kwargs,
+        else {**kwargs, **mirrored_reasoning},
         mirror_state,
     )
     shadow_extras: Final[Mapping[str, object]] = (
@@ -2013,6 +2029,13 @@ def _silent_thread(core: EndpointCore, silent_model: str, messages: object, kwar
             loop.close()
     except Exception:  # noqa: BLE001, S110  # a silent experiment never fails the primary call
         pass
+
+
+def _with_unscanned_reasoning(kwargs: Mapping[str, object], request: Mapping[str, object]) -> Mapping[str, object]:
+    """A mirror reads the reasoning the request's guardrails left unscanned, so its attempts strip or refuse it as a
+    fallback's do."""
+    unscanned: Final = request.get(UNSCANNED_REASONING_KWARG)
+    return kwargs if unscanned is None else {**kwargs, UNSCANNED_REASONING_KWARG: unscanned}
 
 
 def start_silent_experiments(

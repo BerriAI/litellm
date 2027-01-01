@@ -291,6 +291,7 @@ class GuardrailSpanData:
     # billed, the default; False means report-only). Mirrors
     # ``guardrail_cost_in_spend`` so trace consumers can avoid double-counting.
     cost_in_spend: bool | None = None
+    scope: str | None = None
     # Set when the guardrail intervened/blocked or failed, so the emitter marks
     # the span ERROR — a blocking guardrail is an error outcome for that span.
     error: SpanError | None = None
@@ -337,6 +338,7 @@ class GuardrailSpanData:
             usage_json=_json_or_none(usage) if usage is not None else None,
             cost=as_float(get("guardrail_cost")),
             cost_in_spend=in_spend if isinstance(in_spend, bool) else None,
+            scope=as_str(get("guardrail_scope")),
             error=error,
         )
 

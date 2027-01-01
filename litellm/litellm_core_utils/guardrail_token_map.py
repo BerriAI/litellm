@@ -4,12 +4,13 @@ import html
 import json
 import re
 from bisect import bisect_right
-from collections.abc import Callable, Iterable, Mapping
+from collections.abc import Awaitable, Callable, Iterable, Iterator, Mapping
+from contextvars import ContextVar
 from dataclasses import dataclass
 from functools import reduce
-from itertools import chain, groupby
+from itertools import chain, count, groupby
 from types import MappingProxyType
-from typing import Annotated, Final, NamedTuple
+from typing import Annotated, Final, NamedTuple, TypeAlias, TypeVar
 
 from pydantic import ConfigDict, Field, TypeAdapter, ValidationError
 
@@ -43,6 +44,64 @@ _JSON_DOCUMENT: Final[TypeAdapter[Mapping[str, object] | tuple[object, ...]]] = 
 
 class RefusedTokenMap(GuardrailRaisedException):
     pass
+
+
+_Run = TypeVar("_Run")
+
+
+StagedTokenMap: TypeAlias = tuple[str | None, Mapping[str, str]]
+_staged_answers: Final[ContextVar[list[StagedTokenMap] | None]] = ContextVar(  # mutable-ok: answers held aside
+    "litellm_staged_token_maps", default=None
+)
+
+
+async def with_token_maps_held_aside(run: Awaitable[_Run]) -> tuple[_Run, tuple[StagedTokenMap, ...]]:
+    """Awaits ``run`` with the token_map answers of its guardrails held aside instead of joining the request's maps,
+    so the caller can join them later with ``GuardrailTokenMaps.adopt``, which renames the placeholders they share."""
+    held: Final[list[StagedTokenMap]] = []  # mutable-ok: the answers held aside while ``run`` runs
+    token: Final = _staged_answers.set(held)
+    try:
+        return await run, tuple(held)
+    finally:
+        _staged_answers.reset(token)
+
+
+_NUMBERED: Final = re.compile(r"\A(.*?)(\d+)(\D*)\Z", re.DOTALL)
+_CLOSING: Final = frozenset(")]}>")
+
+
+def _spellings_after(placeholder: str) -> Iterator[str]:
+    numbered: Final = _NUMBERED.match(placeholder)
+    if numbered is not None:
+        head, digits, tail = numbered.groups()
+        return (f"{head}{number}{tail}" for number in count(int(digits) + 1))
+    if placeholder[-1] in _CLOSING:
+        return (f"{placeholder[:-1]}_{number}{placeholder[-1]}" for number in count(2))
+    return (f"{placeholder}_{number}" for number in count(2))
+
+
+def _fresh_name(placeholder: str, taken: frozenset[str]) -> str:
+    return next(spelling for spelling in _spellings_after(placeholder) if spelling not in taken)
+
+
+def _renamed(
+    renames: tuple[Mapping[str, str], frozenset[str]], answer: tuple[str, str], held: TokenMap
+) -> tuple[Mapping[str, str], frozenset[str]]:
+    so_far, taken = renames
+    placeholder, value = answer
+    if held.values.get(placeholder, value) in (value, restored_text(value, held).text):
+        return so_far, taken
+    fresh: Final = _fresh_name(placeholder, taken)
+    return {**so_far, placeholder: fresh}, taken | {fresh}
+
+
+def with_placeholders_renamed(text: str, placeholders: Iterable[str], renames: Mapping[str, str]) -> str:
+    """``text`` with each placeholder of one answer under its new name, the longest one winning where two start at the
+    same place."""
+    named: Final = {placeholder: renames.get(placeholder, placeholder) for placeholder in placeholders}
+    if not renames or not named:
+        return text
+    return _lookup_of(named).pattern.sub(lambda match: named[match.group()], text)
 
 
 @dataclass(frozen=True, slots=True, repr=False)
@@ -235,6 +294,8 @@ class GuardrailTokenMaps:
             return INVALID_TOKEN_MAP
         if guardrail_name not in self._returned:
             return UNRESTORABLE_TOKEN_MAP if values else values
+        if _staged_answers.get() is not None:
+            return values if len(values) <= MAX_TOKEN_MAP_ENTRIES else INVALID_TOKEN_MAP
         held: Final = self.restoring.values
         if any(
             held.get(placeholder, value) not in (value, restored_text(value, self.restoring).text)
@@ -253,12 +314,30 @@ class GuardrailTokenMaps:
     def keep(self, guardrail_name: str | None, token_map: Mapping[str, str]) -> None:
         if guardrail_name not in self._returned:
             return
+        if (staged := _staged_answers.get()) is not None:
+            staged.append((guardrail_name, token_map))
+            return
         self._returned = MappingProxyType({**self._returned, guardrail_name: token_map})
         held: Final = self.restoring.values
         if token_map.keys() <= held.keys():
             return
         left_to_earlier_answers: Final = {placeholder: placeholder for placeholder in token_map if placeholder in held}
         self.restoring = token_map_of({**token_map, **left_to_earlier_answers}, self.restoring)
+
+    def adopt(self, guardrail_name: str | None, values: Mapping[str, str]) -> Mapping[str, str] | str:
+        """Joins an answer held aside by ``staged_token_maps``. Each of its placeholders that this request already uses
+        for a different value gets a fresh name first. Returns those renames, or why the request is refused."""
+        taken: Final = frozenset(self.restoring.values) | frozenset(values)
+        renames, _ = reduce(
+            lambda so_far, answer: _renamed(so_far, answer, self.restoring), values.items(), ({}, taken)
+        )
+        kept: Final = self.merged(
+            guardrail_name, {renames.get(placeholder, placeholder): value for placeholder, value in values.items()}
+        )
+        if isinstance(kept, str):
+            return kept
+        self.keep(guardrail_name, kept)
+        return MappingProxyType(dict(renames))
 
     def drop(self) -> None:
         self._returned = MappingProxyType(dict.fromkeys(self._returned, _NOTHING_TO_RESTORE.values))

@@ -1,3 +1,4 @@
+import asyncio
 import contextlib
 import contextvars
 import copy
@@ -5,8 +6,11 @@ import hashlib
 import json
 import os
 import secrets
-from collections.abc import Awaitable, Callable, Generator, Iterable, Mapping, Sequence
+import threading
+import weakref
+from collections.abc import Awaitable, Callable, Coroutine, Generator, Iterable, Mapping, Sequence
 from datetime import datetime
+from functools import reduce
 from itertools import chain
 from types import MappingProxyType
 from typing import (
@@ -19,6 +23,7 @@ from typing import (
     Optional,
     Protocol,
     TypeAlias,
+    TypeVar,
     cast,
     get_args,
 )
@@ -29,7 +34,13 @@ from pydantic import BaseModel, TypeAdapter
 from litellm._internal_context import with_service_target
 from litellm._logging import verbose_logger
 from litellm.caching import DualCache
-from litellm.cost.shared.guardrail_cost import log_guardrail_entries, proxy_recorded, proxy_recorded_entries
+from litellm.caching.evicted_client_closer import running_loop_token
+from litellm.cost.shared.guardrail_cost import (
+    ProxyRecordedGuardrailInformation,
+    log_guardrail_entries,
+    proxy_recorded,
+    proxy_recorded_entries,
+)
 from litellm.integrations.custom_logger import CustomLogger
 from litellm.litellm_core_utils.core_helpers import (
     as_str_mapping,
@@ -59,6 +70,7 @@ from litellm.types.utils import (
     GuardrailStatus,
     GuardrailTracingDetail,
     LLMResponseTypes,
+    ReplayedReasoningScanResult,
     StandardLoggingGuardrailInformation,
 )
 
@@ -74,6 +86,7 @@ from litellm.constants import (
     GUARDRAIL_SCANNED_MESSAGES_CACHE_TTL_SECONDS,
     LOGS_GUARDRAIL_INFORMATION_MARKER,
     PRE_CALL_EXECUTED_GUARDRAILS_KEY,
+    REPLAYED_REASONING_GUARDRAIL_SCOPE,
     SERVER_STREAMING_CLASSIFICATION_KEY,
     SERVER_STREAMING_CLASSIFICATION_MARKER,
 )
@@ -115,10 +128,33 @@ DEFAULT_ADVISORY_MESSAGE: Final = (
 _guardrail_self_recorded: Final[contextvars.ContextVar[bool]] = contextvars.ContextVar(
     "litellm_guardrail_self_recorded", default=False
 )
+guardrail_scope: Final[contextvars.ContextVar[str | None]] = contextvars.ContextVar(
+    "litellm_guardrail_scope", default=None
+)
+_SCANNED_TEXTS_LOCKS: Final = weakref.WeakValueDictionary[tuple[int | None, str], asyncio.Lock]()
+_SCANNED_TEXTS_LOCKS_GUARD: Final = threading.Lock()
+
+
+def _scanned_texts_lock(cache_key: str) -> asyncio.Lock:
+    key: Final = (running_loop_token(), cache_key)
+    with _SCANNED_TEXTS_LOCKS_GUARD:
+        lock: Final = _SCANNED_TEXTS_LOCKS.get(key)
+        if lock is not None:
+            return lock
+        created: Final = asyncio.Lock()
+        _SCANNED_TEXTS_LOCKS[key] = created
+        return created
+
+
+_Started = TypeVar("_Started")
 
 
 class DuringRunCollector(Protocol):
     def add(self, record: object) -> None: ...
+
+    def replace(self, records: Sequence[object], record: object) -> None: ...
+
+    def start_alongside(self, run: Coroutine[object, object, _Started]) -> "asyncio.Task[_Started]": ...
 
 
 # Set while a during_call or during_mcp_call hook task starts, so the records its guardrail runs log are collected
@@ -1090,14 +1126,15 @@ class CustomGuardrail(CustomLogger):
         cache_key: Final = self._scanned_texts_cache_key(session_id, cache_scope)
         current_hashes: Final = [self._scanned_text_hash(text) for text in texts]
         try:
-            existing: Final[object] = await cache.async_get_cache(key=cache_key)
-            existing_hashes: Final[list[str]] = [str(h) for h in existing] if isinstance(existing, list) else []
-            merged: Final[list[str]] = list(dict.fromkeys(existing_hashes + current_hashes))
-            await cache.async_set_cache(
-                key=cache_key,
-                value=merged,
-                ttl=GUARDRAIL_SCANNED_MESSAGES_CACHE_TTL_SECONDS,
-            )
+            async with _scanned_texts_lock(cache_key):
+                existing: Final[object] = await cache.async_get_cache(key=cache_key)
+                existing_hashes: Final[list[str]] = [str(h) for h in existing] if isinstance(existing, list) else []
+                merged: Final[list[str]] = list(dict.fromkeys(existing_hashes + current_hashes))
+                await cache.async_set_cache(
+                    key=cache_key,
+                    value=merged,
+                    ttl=GUARDRAIL_SCANNED_MESSAGES_CACHE_TTL_SECONDS,
+                )
         except Exception as e:  # noqa: BLE001  # cache is best-effort; any failure must not block the request
             verbose_logger.warning(
                 "Guardrail %s: failed to persist scanned-message cache (%s); next call will re-scan.",
@@ -2008,6 +2045,10 @@ class CustomGuardrail(CustomLogger):
             duration=duration,
             masked_entity_count=masked_entity_count,
             **(tracing_detail or {}),
+        ) | (
+            StandardLoggingGuardrailInformation(guardrail_scope=scope)
+            if (scope := guardrail_scope.get())
+            else StandardLoggingGuardrailInformation()
         )
         slg: Final = proxy_recorded(recorded_entry)
 
@@ -2032,13 +2073,10 @@ class CustomGuardrail(CustomLogger):
 
         # Emit the otel guardrail span here, where every guardrail execution lands,
         # rather than relying on a post-call hook that does not fire on every path
-        # (e.g. a pass-through request that passes its guardrails).
-        try:
-            from litellm.integrations.otel.logger import emit_guardrail_span
-
-            emit_guardrail_span(slg)
-        except Exception:
-            pass
+        # (e.g. a pass-through request that passes its guardrails). A replayed reasoning
+        # scan's span waits for the scan to be folded, so one evaluation emits one span.
+        if scope != REPLAYED_REASONING_GUARDRAIL_SCOPE:
+            _emit_guardrail_span(slg)
 
     async def apply_guardrail(
         self,
@@ -2382,14 +2420,13 @@ def _folded_entry(
     )
 
 
-def fold_guardrail_log_entries(
+def _rewrite_guardrail_logs(
     request_data: Mapping[str, object],
-    earlier: StandardLoggingGuardrailInformation,
-    later: StandardLoggingGuardrailInformation,
-) -> StandardLoggingGuardrailInformation:
-    summed: Final = _folded_entry(earlier, later)
-    # Scans the proxy recorded stay proxy-recorded once folded, so a failed request still bills them.
-    folded: Final = proxy_recorded(summed) if len(proxy_recorded_entries((earlier, later))) == 2 else summed
+    replaced: StandardLoggingGuardrailInformation,
+    folded: StandardLoggingGuardrailInformation,
+    removed: Sequence[StandardLoggingGuardrailInformation],
+) -> None:
+    removed_ids: Final = frozenset(map(id, removed))
     logging_obj: Final = request_data.get("litellm_logging_obj")
     model_call_details: Final = as_str_mapping(attribute_or_none(logging_obj, "model_call_details"))
     metadata_dicts: Final = (
@@ -2400,8 +2437,311 @@ def fold_guardrail_log_entries(
     logs: Final = tuple(_guardrail_log_in(metadata) for metadata in metadata_dicts)
     for log in logs:
         if log is not None:
-            log[:] = tuple(folded if entry is later else entry for entry in log if entry is not earlier)
+            log[:] = tuple(folded if entry is replaced else entry for entry in log if id(entry) not in removed_ids)
+
+
+def _kept_proxy_recorded(
+    folded: StandardLoggingGuardrailInformation, entries: Sequence[StandardLoggingGuardrailInformation]
+) -> StandardLoggingGuardrailInformation:
+    # Scans the proxy recorded stay proxy-recorded once folded, so a failed request still bills them.
+    return proxy_recorded(folded) if len(proxy_recorded_entries(tuple(entries))) == len(entries) else folded
+
+
+def fold_guardrail_log_entries(
+    request_data: Mapping[str, object],
+    earlier: StandardLoggingGuardrailInformation,
+    later: StandardLoggingGuardrailInformation,
+) -> StandardLoggingGuardrailInformation:
+    folded: Final = _kept_proxy_recorded(_folded_entry(earlier, later), (earlier, later))
+    _rewrite_guardrail_logs(request_data, later, folded, (earlier,))
     return folded
+
+
+_STATUS_SEVERITY: Final[Mapping[GuardrailStatus, int]] = MappingProxyType(
+    {
+        "not_run": 0,
+        "success": 1,
+        "guardrail_flagged": 2,
+        "guardrail_failed_to_respond": 3,
+        "guardrail_intervened": 4,
+    }
+)
+
+
+def _severity(status: GuardrailStatus) -> int:
+    return _STATUS_SEVERITY.get(status, 0)
+
+
+def _worse_status(first: GuardrailStatus | None, second: GuardrailStatus | None) -> GuardrailStatus | None:
+    if first is None or second is None:
+        return second if first is None else first
+    return second if _severity(second) > _severity(first) else first
+
+
+def _longer(first: float | None, second: float | None) -> float | None:
+    present: Final = tuple(value for value in (first, second) if value is not None)
+    return max(present) if present else None
+
+
+def _earlier(first: float | None, second: float | None) -> float | None:
+    present: Final = tuple(value for value in (first, second) if value is not None)
+    return min(present) if present else None
+
+
+def _summed_counts(first: Mapping[str, int] | None, second: Mapping[str, int] | None) -> Mapping[str, int] | None:
+    if first is None and second is None:
+        return None
+    return _summed_usage(first, second)
+
+
+def _status(entry: StandardLoggingGuardrailInformation) -> GuardrailStatus | None:
+    if "guardrail_status" not in entry:
+        return None
+    return entry["guardrail_status"]
+
+
+def _start_time(entry: StandardLoggingGuardrailInformation) -> float | None:
+    if "start_time" not in entry:
+        return None
+    return entry["start_time"]
+
+
+def _end_time(entry: StandardLoggingGuardrailInformation) -> float | None:
+    if "end_time" not in entry:
+        return None
+    return entry["end_time"]
+
+
+def _duration(entry: StandardLoggingGuardrailInformation) -> float | None:
+    if "duration" not in entry:
+        return None
+    return entry["duration"]
+
+
+def _masked_counts(entry: StandardLoggingGuardrailInformation) -> Mapping[str, int] | None:
+    if "masked_entity_count" not in entry:
+        return None
+    return entry["masked_entity_count"]
+
+
+def guardrail_entry_scope(entry: StandardLoggingGuardrailInformation) -> str | None:
+    if "guardrail_scope" not in entry:
+        return None
+    return entry["guardrail_scope"]
+
+
+def _folded_scan(entry: StandardLoggingGuardrailInformation) -> ReplayedReasoningScanResult | None:
+    if "replayed_reasoning_scan" not in entry:
+        return None
+    return entry["replayed_reasoning_scan"]
+
+
+def _scan_result(scan: StandardLoggingGuardrailInformation, *, applied: bool = True) -> ReplayedReasoningScanResult:
+    status: Final = _status(scan) or "success"
+    return ReplayedReasoningScanResult(
+        guardrail_status=status,
+        duration=_duration(scan),
+        masked_entity_count=_masked_counts(scan),
+        **({"blocked_for_fallbacks": True} if not applied and status == "guardrail_intervened" else {}),
+    )
+
+
+def _merged_scan_result(
+    recorded: ReplayedReasoningScanResult | None, scan: ReplayedReasoningScanResult
+) -> ReplayedReasoningScanResult:
+    if recorded is None:
+        return scan
+    held: Final = recorded.get("blocked_for_fallbacks", False) or scan.get("blocked_for_fallbacks", False)
+    return ReplayedReasoningScanResult(
+        guardrail_status=_worse_status(recorded.get("guardrail_status"), scan.get("guardrail_status")) or "success",
+        duration=_longer(recorded.get("duration"), scan.get("duration")),
+        masked_entity_count=_summed_counts(recorded.get("masked_entity_count"), scan.get("masked_entity_count")),
+        **({"blocked_for_fallbacks": True} if held else {}),
+    )
+
+
+def _with_reasoning_scan(
+    entry: StandardLoggingGuardrailInformation, scan: StandardLoggingGuardrailInformation, *, applied: bool
+) -> StandardLoggingGuardrailInformation:
+    billed: Final = (
+        StandardLoggingGuardrailInformation(
+            guardrail_usage=_summed_usage(_usage(entry), _usage(scan)),
+            guardrail_cost=_summed(_cost(entry), _cost(scan)),
+            guardrail_cost_by_unit=_summed_unit_costs(_unit_costs(entry), _unit_costs(scan)),
+        )
+        if "guardrail_usage" in entry or "guardrail_usage" in scan
+        else StandardLoggingGuardrailInformation()
+    )
+    status: Final = _worse_status(_status(entry), _status(scan) if applied else None)
+    return (
+        entry
+        | StandardLoggingGuardrailInformation(
+            start_time=_earlier(_start_time(entry), _start_time(scan)),
+            end_time=_longer(_end_time(entry), _end_time(scan)),
+            duration=_longer(_duration(entry), _duration(scan)),
+            replayed_reasoning_scan=_merged_scan_result(_folded_scan(entry), _scan_result(scan, applied=applied)),
+        )
+        | (
+            StandardLoggingGuardrailInformation(guardrail_status=status)
+            if status is not None
+            else StandardLoggingGuardrailInformation()
+        )
+        | billed
+    )
+
+
+def _emit_guardrail_span(entry: StandardLoggingGuardrailInformation) -> None:
+    try:
+        from litellm.integrations.otel.logger import emit_guardrail_span
+
+        emit_guardrail_span(entry)
+    except Exception:  # noqa: BLE001  # span emission never breaks guardrail evaluation
+        pass
+
+
+class HeldReasoningGuardrailInformation(ProxyRecordedGuardrailInformation):
+    """A guardrail entry whose replayed reasoning scan blocked reasoning only fallbacks read. It holds the span of
+    that scan until the request's outcome says whether the block applied, so the scan emits one span."""
+
+    def __init__(self, fields: Mapping[str, object], span: StandardLoggingGuardrailInformation) -> None:
+        super().__init__(fields)
+        self._held_span: StandardLoggingGuardrailInformation | None = span
+
+    def take_held_span(self) -> StandardLoggingGuardrailInformation | None:
+        span: Final = self._held_span
+        self._held_span = None
+        return span
+
+    def __copy__(self) -> ProxyRecordedGuardrailInformation:
+        return ProxyRecordedGuardrailInformation(self)
+
+    def __deepcopy__(self, memo: dict[int, object]) -> ProxyRecordedGuardrailInformation:  # mutable-ok: deepcopy's memo
+        return ProxyRecordedGuardrailInformation(copy.deepcopy(dict(self), memo))
+
+
+def _reasoning_span(
+    scans: Sequence[StandardLoggingGuardrailInformation], unapplied: frozenset[int]
+) -> StandardLoggingGuardrailInformation:
+    applied: Final = tuple(scan for scan in scans if id(scan) not in unapplied)
+    counts: Final = tuple(count for count in map(_masked_counts, applied) if count)
+    return scans[0] | StandardLoggingGuardrailInformation(
+        guardrail_status=reduce(_worse_status, (None, *map(_status, applied))) or "success",
+        start_time=min(_present(map(_start_time, scans)), default=None),
+        end_time=max(_present(map(_end_time, scans)), default=None),
+        duration=max(_present(map(_duration, scans)), default=None),
+        masked_entity_count={
+            key: sum(count.get(key, 0) for count in counts) for key in dict.fromkeys(chain.from_iterable(counts))
+        },
+    )
+
+
+def _present(values: Iterable[float | None]) -> tuple[float, ...]:
+    return tuple(value for value in values if value is not None)
+
+
+def _holds_back_a_block(scans: Sequence[StandardLoggingGuardrailInformation], unapplied: frozenset[int]) -> bool:
+    return any(id(scan) in unapplied and _status(scan) == "guardrail_intervened" for scan in scans)
+
+
+def _logged_with_span(
+    folded: StandardLoggingGuardrailInformation, span: StandardLoggingGuardrailInformation, *, held: bool
+) -> StandardLoggingGuardrailInformation:
+    if held and isinstance(folded, ProxyRecordedGuardrailInformation):
+        return cast(  # cast-ok: a marked copy of the folded entry
+            StandardLoggingGuardrailInformation, HeldReasoningGuardrailInformation(folded, span)
+        )
+    _emit_guardrail_span(span)
+    return folded
+
+
+def fold_replayed_reasoning_scans(
+    request_data: Mapping[str, object],
+    logged_before: Sequence[StandardLoggingGuardrailInformation],
+    guardrail_name: str | None,
+    unapplied: frozenset[int] = frozenset(),
+) -> None:
+    """Folds the entries a guardrail's replayed reasoning scan logged into the entry of its main scan, so each
+    guardrail run still logs one entry, and emits one span for the reasoning scan. A scan in ``unapplied`` blocked
+    only reasoning that fallbacks read, so its verdict and its span wait until an attempt is refused or the request
+    ends without one."""
+    logged: Final = guardrail_log_entries_since(request_data, logged_before, guardrail_name)
+    scans: Final = tuple(
+        entry for entry in logged if guardrail_entry_scope(entry) == REPLAYED_REASONING_GUARDRAIL_SCOPE
+    )
+    main: Final = next(
+        (entry for entry in logged if guardrail_entry_scope(entry) != REPLAYED_REASONING_GUARDRAIL_SCOPE), None
+    )
+    if not scans:
+        return
+    span: Final = _reasoning_span(scans, unapplied)
+    if _already_one_entry(main, scans, unapplied):
+        _emit_guardrail_span(span)
+        return
+    base: Final = main if main is not None else _unapplied_view(scans[0], applied=id(scans[0]) not in unapplied)
+    folded: Final = reduce(
+        lambda entry, scan: _with_reasoning_scan(entry, scan, applied=id(scan) not in unapplied),
+        scans if main is not None else scans[1:],
+        base,
+    )
+    first: Final = main if main is not None else scans[0]
+    logged_entry: Final = _logged_with_span(
+        _kept_proxy_recorded(folded, (first, *scans)), span, held=_holds_back_a_block(scans, unapplied)
+    )
+    _rewrite_guardrail_logs(request_data, first, logged_entry, tuple(scan for scan in scans if scan is not first))
+    if (collector := during_records.get()) is not None:
+        collector.replace((first, *scans), logged_entry)
+
+
+def _already_one_entry(
+    main: StandardLoggingGuardrailInformation | None,
+    scans: Sequence[StandardLoggingGuardrailInformation],
+    unapplied: frozenset[int],
+) -> bool:
+    return main is None and len(scans) == 1 and id(scans[0]) not in unapplied
+
+
+def _unapplied_view(scan: StandardLoggingGuardrailInformation, *, applied: bool) -> StandardLoggingGuardrailInformation:
+    if applied:
+        return scan
+    return scan | StandardLoggingGuardrailInformation(
+        guardrail_status="success", replayed_reasoning_scan=_scan_result(scan, applied=False)
+    )
+
+
+def holds_fallback_block(entry: object) -> bool:
+    """A guardrail entry whose replayed reasoning scan blocked reasoning only fallbacks read, which counts as a block
+    once an attempt that would send it is refused or the request fails."""
+    fields: Final = as_str_mapping(entry)
+    scan: Final = None if fields is None else as_str_mapping(fields.get("replayed_reasoning_scan"))
+    return scan is not None and scan.get("blocked_for_fallbacks") is True
+
+
+def count_replayed_reasoning_block(request_data: Mapping[str, object], guardrail_name: str | None) -> None:
+    """Counts a block the guardrail's replayed reasoning scan held back for the attempts that would send it, once
+    one of them is refused. The entry changes in place, so every log and payload holding it counts one block."""
+    for entry in guardrail_log_entries(request_data):
+        if _name(entry) == guardrail_name and holds_fallback_block(entry):
+            entry["guardrail_status"] = "guardrail_intervened"
+            _release_held_span(entry)
+
+
+def _release_held_span(entry: object) -> None:
+    if not isinstance(entry, HeldReasoningGuardrailInformation):
+        return
+    held: Final = entry.take_held_span()
+    if held is None:
+        return
+    blocked: Final = entry.get("guardrail_status") == "guardrail_intervened"
+    _emit_guardrail_span(
+        held | StandardLoggingGuardrailInformation(guardrail_status="guardrail_intervened") if blocked else held
+    )
+
+
+def release_held_reasoning_spans(entries: Iterable[object]) -> None:
+    """Emits the span each held replayed reasoning scan in ``entries`` still holds, an error once its block was
+    counted because an attempt was refused, and a pass otherwise."""
+    for entry in entries:
+        _release_held_span(entry)
 
 
 def _sync_guardrail_info_to_logging_obj(request_data: dict, logging_obj: object, fresh: object = None) -> None:

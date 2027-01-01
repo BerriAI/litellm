@@ -504,6 +504,15 @@ def isolate_exception_hooks() -> Iterator[None]:
         yield
 
 
+def _forget_fetched_templates_and_probes() -> None:
+    templates: Final = sys.modules.get("litellm.litellm_core_utils.prompt_templates.huggingface_template_handler")
+    if templates is not None:
+        templates.forget_fetched_chat_templates()
+    probes: Final = sys.modules.get("litellm.llms.base_llm.guardrail_translation.replayed_reasoning")
+    if probes is not None:
+        probes.forget_probe_observations()
+
+
 @pytest.fixture(autouse=True)
 def isolate_litellm_globals() -> Iterator[None]:
     original_callbacks: Final = {name: list(getattr(litellm, name) or []) for name in CALLBACK_LISTS}
@@ -521,6 +530,7 @@ def isolate_litellm_globals() -> Iterator[None]:
     original_tool_policy_registry: Final = tool_registry_writer_module._tool_policy_registry
     _flush_client_caches()
     clear_cached_imports()
+    _forget_fetched_templates_and_probes()
     for name in CALLBACK_LISTS:
         setattr(litellm, name, [])
     routers_holding_global_callbacks.clear()
@@ -536,6 +546,7 @@ def isolate_litellm_globals() -> Iterator[None]:
     yield
     _flush_client_caches()
     clear_cached_imports()
+    _forget_fetched_templates_and_probes()
     leaked_clients: Final = tuple(litellm.__dict__.pop(name, None) for name in MODULE_LEVEL_CLIENTS)
     for name, client in zip(MODULE_LEVEL_CLIENTS, leaked_clients):
         if client is not original_clients.get(name):

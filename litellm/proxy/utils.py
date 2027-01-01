@@ -196,6 +196,7 @@ from litellm.integrations.custom_guardrail import (
     MCP_SERVER_GUARDRAILS_KEY,
     CustomGuardrail,
     ModifyResponseException,
+    holds_fallback_block,
     is_guardrail_intervention,
     merged_guardrail_entries,
 )
@@ -2709,6 +2710,21 @@ class LateStreamChunkHookWatch:
         return text
 
 
+_CALL_TYPE_VALUES: Final = frozenset(member.value for member in CallTypes)
+
+
+def _runs_during_call(callback: CustomGuardrail, data: Mapping[str, object], call_type: str) -> bool:
+    moderation_check: Final[object] = getattr(callback, "moderation_check", None)
+    if callback.event_hook is None and hasattr(callback, "moderation_check"):
+        return moderation_check != "pre_call"
+    event_type: Final = (
+        GuardrailEventHooks.during_mcp_call
+        if call_type == CallTypes.call_mcp_tool.value
+        else GuardrailEventHooks.during_call
+    )
+    return callback.should_run_guardrail(data=data, event_type=event_type) is True
+
+
 def routes_through_apply_guardrail(callback: CustomGuardrail) -> bool:
     return subclass_overrides_hook(type(callback), "apply_guardrail", CustomGuardrail) and not getattr(
         callback, "use_native_lifecycle_hooks", False
@@ -3894,14 +3910,20 @@ class ProxyLogging:
                 guardrail_name or getattr(callback, "guardrail_name", callback.__class__.__name__) or "unknown"
             )
 
-            self.emit_guardrail_metrics(
-                guardrail_name=metrics_guardrail_name,
-                latency_seconds=latency_seconds,
-                status=status,
-                error_type=error_type,
-                hook_type="pre_call",
+            held: Final = completed and ProxyLogging._holds_fallback_block(
+                cast("Mapping[str, object]", data),  # cast-ok: a hook may hand back an untyped request dict
+                str(metrics_guardrail_name),
+                recorded_before,
             )
-            if completed or caught_exc is not None:
+            if not held:
+                self.emit_guardrail_metrics(
+                    guardrail_name=metrics_guardrail_name,
+                    latency_seconds=latency_seconds,
+                    status=status,
+                    error_type=error_type,
+                    hook_type="pre_call",
+                )
+            if not held and (completed or caught_exc is not None):
                 self.emit_guardrail_action_metrics(
                     guardrail_name=metrics_guardrail_name,
                     hook_type=event_type.value,
@@ -4678,6 +4700,14 @@ class ProxyLogging:
         return data
 
     @staticmethod
+    def _holds_fallback_block(request_data: Mapping[str, object], guardrail_name: str, recorded_before: int) -> bool:
+        """The run's block on reasoning only fallbacks read counts at the request's outcome, so it is not counted now."""
+        return any(
+            holds_fallback_block(entry) and "guardrail_name" in entry and entry["guardrail_name"] == guardrail_name
+            for entry in recorded_guardrail_information(request_data)[recorded_before:]
+        )
+
+    @staticmethod
     def emit_guardrail_metrics(
         guardrail_name: str,
         latency_seconds: float,
@@ -4974,14 +5004,18 @@ class ProxyLogging:
             completed = True  # rebind-ok: distinguishes normal completion from CancelledError/GeneratorExit
             return result
         finally:
-            ProxyLogging.emit_guardrail_metrics(
-                guardrail_name=guardrail_name,
-                latency_seconds=time.perf_counter() - start_time,
-                status=status,
-                error_type=error_type,
-                hook_type=hook_type,
+            held: Final = completed and ProxyLogging._holds_fallback_block(
+                request_data, guardrail_name, recorded_before
             )
-            if completed or caught_exc is not None:
+            if not held:
+                ProxyLogging.emit_guardrail_metrics(
+                    guardrail_name=guardrail_name,
+                    latency_seconds=time.perf_counter() - start_time,
+                    status=status,
+                    error_type=error_type,
+                    hook_type=hook_type,
+                )
+            if not held and (completed or caught_exc is not None):
                 ProxyLogging.emit_guardrail_action_metrics(
                     guardrail_name=guardrail_name,
                     hook_type=action_hook_type or hook_type,
@@ -5201,6 +5235,28 @@ class ProxyLogging:
         )
         return data
 
+    async def record_unscanned_reasoning_before_dispatch(
+        self,
+        data: dict[str, object],  # mutable-ok: guardrails record what they did on the request
+        call_type: str,
+    ) -> None:
+        guardrails: Final = tuple(
+            callback
+            for callback in litellm.callbacks
+            if isinstance(callback, CustomGuardrail)
+            and routes_through_apply_guardrail(callback)
+            and not callback.use_native_during_call_hook
+            and _runs_during_call(callback, data, call_type)
+        )
+        if not guardrails or call_type not in _CALL_TYPE_VALUES:
+            return
+        translation_class: Final = load_guardrail_translation_mappings().get(CallTypes(call_type))
+        if translation_class is None:
+            return
+        translation: Final = translation_class()
+        for guardrail in guardrails:
+            await translation.record_unscanned_reasoning(data, guardrail)
+
     def _start_during_call(
         self,
         callback: object,
@@ -5220,20 +5276,7 @@ class ProxyLogging:
             and user_api_key_dict is not None
         ):
             return callback.async_moderation_hook(data=data, user_api_key_dict=user_api_key_dict, call_type=call_type)
-        if not isinstance(callback, CustomGuardrail):
-            return None
-        if callback.event_hook is None and hasattr(callback, "moderation_check"):
-            if callback.moderation_check == "pre_call":
-                return None
-        elif (
-            callback.should_run_guardrail(
-                data=data,
-                event_type=GuardrailEventHooks.during_mcp_call
-                if call_type == CallTypes.call_mcp_tool.value
-                else GuardrailEventHooks.during_call,
-            )
-            is not True
-        ):
+        if not isinstance(callback, CustomGuardrail) or not _runs_during_call(callback, data, call_type):
             return None
         user_api_key_auth_dict: Final = (
             self._convert_user_api_key_auth_to_dict(user_api_key_dict)
