@@ -32,7 +32,7 @@ def _prisma_indexes_of(schema: str, model: str) -> frozenset[str]:
     body: Final = re.search(rf"model {model} \{{(.*?)\n\}}", schema, re.DOTALL)
     assert body is not None, model
     declarations: Final[tuple[str, ...]] = tuple(
-        match.group(1) for match in re.finditer(r"@@index\(\[([^\]]+)\]\)", body.group(1))
+        match.group(1) for match in re.finditer(r"@@index\(\[([^\]]+)\](?:,\s*type:\s*\w+)?\)", body.group(1))
     )
     return frozenset(
         f"{model}_{'_'.join(column.strip() for column in columns.split(','))}_idx" for columns in declarations

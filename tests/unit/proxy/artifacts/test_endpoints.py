@@ -92,6 +92,41 @@ async def test_opening_returns_the_page_to_whoever_may_see_it_and_one_404_to_eve
 
 
 @pytest.mark.asyncio
+async def test_tags_are_editable_and_filterable_without_exposing_them_on_public_links(
+    gateway: _Gateway, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(
+        proxy_server,
+        "general_settings",
+        {"artifacts_enabled": True, "artifact_settings": {"allow_public_links": True}},
+    )
+    published: Final = await _publish(gateway.prisma, tags=["Staff"])
+    artifact_path: Final = f"/artifact/{published.artifact_id}"
+    shared: Final = gateway.patch(artifact_path, json={"visibility": "public"})
+    assert shared.status_code == 200, shared.text
+    bad_update: Final = gateway.patch(artifact_path, json={"tags": [" \t"]})
+    assert bad_update.status_code == 422, bad_update.text
+    too_long_when_folded: Final = gateway.patch(artifact_path, json={"tags": ["İ" * 64]})
+    assert too_long_when_folded.status_code == 422, too_long_when_folded.text
+    signed_in: Final = gateway.get(artifact_path)
+    assert signed_in.status_code == 200 and signed_in.json()["tags"] == ["staff"], signed_in.text
+    anonymous: Final = gateway.get("/public/artifact", params={"artifact_id": published.artifact_id})
+    assert anonymous.status_code == 200 and anonymous.json()["source"]["content"] == PAGE, anonymous.text
+    assert "tags" not in anonymous.json()
+
+    gateway.sign_in("root")
+    replaced: Final = gateway.patch(artifact_path, json={"tags": ["  Straße ", "STRASSE", "weekly"]})
+    assert replaced.status_code == 200 and replaced.json()["tags"] == ["strasse", "weekly"], replaced.text
+    selected: Final = gateway.get("/artifact/list?scope=manage&tags=Straße&tags=weekly")
+    assert selected.status_code == 200, selected.text
+    assert [(row["artifact_id"], row["tags"]) for row in selected.json()["artifacts"]] == [
+        (published.artifact_id, ["strasse", "weekly"])
+    ]
+    partial: Final = gateway.get("/artifact/list?scope=manage&tags=stras")
+    assert partial.status_code == 200 and partial.json()["artifacts"] == [], partial.text
+
+
+@pytest.mark.asyncio
 async def test_manage_requires_an_admin_and_private_artifacts_stay_out_of_the_admins_personal_views(gateway):
     private = await _publish(gateway.prisma, title="Private draft")
     public = await _publish(gateway.prisma, title="Gateway exhibit", visibility="everyone")

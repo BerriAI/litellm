@@ -15,6 +15,7 @@ from itertools import groupby
 from typing import TYPE_CHECKING, Annotated, Final, Literal, TypeAlias
 
 from pydantic import (
+    AfterValidator,
     BaseModel,
     ConfigDict,
     Field,
@@ -62,6 +63,20 @@ _STORED_CONTENT_TYPE: Final = "application/octet-stream"
 _WITH_SHARES: Final = {"owner": True, "shares": {"include": {"user": True}}}
 _ARTIFACT_ID: Final = re.compile(r"[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}")
 _UserId: TypeAlias = Annotated[str, StringConstraints(min_length=1, max_length=256)]
+_MAX_TAG_LENGTH: Final = 64
+_ArtifactTag: TypeAlias = Annotated[
+    str,
+    StringConstraints(strip_whitespace=True, min_length=1, max_length=_MAX_TAG_LENGTH, pattern=r"^[^\x00-\x1f\x7f]+$"),
+    AfterValidator(str.casefold),
+    Field(max_length=_MAX_TAG_LENGTH),
+]
+
+
+def _unique_tags(tags: tuple[str, ...]) -> tuple[str, ...]:
+    return tuple(dict.fromkeys(tags))
+
+
+ArtifactTags: TypeAlias = Annotated[tuple[_ArtifactTag, ...], Field(max_length=20), AfterValidator(_unique_tags)]
 
 
 ArtifactBrowseScope: TypeAlias = Literal["accessible", "library", "shared", "explore", "manage"]
@@ -145,6 +160,7 @@ class PublishRequest(ArtifactSource):
     content: Annotated[str, StringConstraints(strip_whitespace=False, min_length=1, max_length=MAX_ARTIFACT_BYTES)]
     title: str = Field(min_length=1, max_length=200)
     artifact_id: str | None = None
+    tags: ArtifactTags | None = None
     visibility: ArtifactVisibility | None = None
     share_with: tuple[_UserId, ...] | None = Field(default=None, max_length=MAX_SHARE_RECIPIENTS)
 
@@ -167,6 +183,9 @@ class ArtifactSharingUpdate(BaseModel):
 
     visibility: ArtifactVisibility | None = None
     share_with: tuple[_UserId, ...] | None = Field(default=None, max_length=MAX_SHARE_RECIPIENTS)
+    tags: ArtifactTags | None = Field(
+        default=None, description="Replace the tags. Omit to keep them or pass [] to clear them."
+    )
 
 
 class ArtifactRecipient(BaseModel):
@@ -185,6 +204,7 @@ class Artifact(BaseModel):
 
     artifact_id: str
     title: str
+    tags: tuple[str, ...] = Field(default_factory=tuple, description="Tags visible to signed-in viewers.")
     visibility: ArtifactVisibility
     owner_user_id: str
     owner_user_email: str | None = None
@@ -498,6 +518,7 @@ def _as_artifact(
     return Artifact(
         artifact_id=row.artifact_id,
         title=row.title,
+        tags=tuple(row.tags or ()) if viewer is not None else (),
         visibility=ArtifactVisibility(row.visibility),
         owner_user_id=row.user_id,
         owner_user_email=row.owner.user_email if row.owner else None,
@@ -1013,6 +1034,7 @@ async def prepare_publish(
     candidate: Final = Artifact(
         artifact_id=artifact_id,
         title=request.title,
+        tags=request.tags if request.tags is not None else (previous.tags if previous is not None else ()),
         visibility=visibility,
         owner_user_id=previous.owner_user_id if previous is not None else viewer.user_id,
         owner_user_email=previous.owner_user_email if previous is not None else viewer.user_email,
@@ -1031,6 +1053,7 @@ async def prepare_publish(
             "title": candidate.title,
             "visibility": candidate.visibility.value,
             "updated_at": revision,
+            **({"tags": request.tags} if request.tags is not None else {}),
             **stored,
         }
         try:
@@ -1137,17 +1160,30 @@ async def _page_of(
 
 
 async def list_own(
-    prisma_client: "PrismaClient", viewer: Viewer, sharing: Sharing | None = None, *, offset: int = 0
+    prisma_client: "PrismaClient",
+    viewer: Viewer,
+    sharing: Sharing | None = None,
+    *,
+    offset: int = 0,
+    tags: tuple[str, ...] = (),
 ) -> ArtifactPage:
     """The viewer's own pages. With ``sharing``, each carries the limit on it."""
     page, _ = await _page_of(
-        prisma_client, _ListPolicy({"user_id": viewer.user_id}, include_team=False), viewer, offset, sharing
+        prisma_client,
+        _ListPolicy({"user_id": viewer.user_id, **_tag_filter(tags)}, include_team=False),
+        viewer,
+        offset,
+        sharing,
     )
     return page
 
 
 def _containing(text: str) -> Mapping[str, str]:
     return {"contains": escape_like(text), "mode": "insensitive"}
+
+
+def _tag_filter(tags: tuple[str, ...]) -> Mapping[str, object]:
+    return {"tags": {"has_every": tags}} if tags else {}
 
 
 async def list_visible(
@@ -1159,6 +1195,7 @@ async def list_visible(
     search: str = "",
     owner: str = "",
     scope: ArtifactListScope = "accessible",
+    tags: tuple[str, ...] = (),
 ) -> ArtifactPage | Refused:
     async def read(reader: "PrismaClient | limits.ListingSnapshot") -> tuple[ArtifactPage | Refused, bool]:
         stored: Final = await limits.stored_limits(reader)
@@ -1167,6 +1204,7 @@ async def list_visible(
             return policy, False
         where: Final = {
             **policy.where,
+            **_tag_filter(tags),
             **({"title": _containing(search.strip())} if search.strip() else {}),
             **(
                 {"owner": {"is": {"OR": [{"user_id": _containing(owner)}, {"user_email": _containing(owner)}]}}}
@@ -1468,7 +1506,10 @@ async def update_sharing(
     saved: Final = await _updated(
         prisma_client,
         artifact_id,
-        {"visibility": request.visibility.value} if request.visibility is not None else {},
+        {
+            **({"visibility": request.visibility.value} if request.visibility is not None else {}),
+            **({"tags": request.tags} if request.tags is not None else {}),
+        },
         invited,
         expected_updated_at=request.expected_updated_at or existing.updated_at,
     )

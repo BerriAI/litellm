@@ -2123,6 +2123,7 @@ model LiteLLM_ArtifactTable {
   user_id     String
   team_id     String?
   title       String
+  tags        String[] @default([])
   visibility  String   @default("private")
   format      String   @default("html")
   storage_url String?
@@ -2137,6 +2138,7 @@ model LiteLLM_ArtifactTable {
 
   @@index([user_id])
   @@index([team_id])
+  @@index([tags], type: Gin)
 }
 
 // The contents of an artifact stored in Postgres, at most one row per artifact. It is its own table so that listing

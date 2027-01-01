@@ -80,6 +80,10 @@ END_USER_RESTRICTED_PREDICATE: Final = (
     "OR (default_model IS NOT NULL) OR (object_permission_id IS NOT NULL) OR (models <> '{}'::text[]))"
 )
 
+ARTIFACT_TAGS_INDEX: Final = RequestLogIndex(
+    "LiteLLM_ArtifactTable", "LiteLLM_ArtifactTable_tags_idx", 'USING GIN ("tags")'
+)
+
 REQUEST_LOG_INDEXES: Final = (
     RequestLogIndex("LiteLLM_SpendLogs", "LiteLLM_SpendLogs_api_key_startTime_idx", '("api_key", "startTime")'),
     RequestLogIndex("LiteLLM_SpendLogs", "LiteLLM_SpendLogs_litellm_call_id_idx", '("litellm_call_id")'),
@@ -115,6 +119,7 @@ REQUEST_LOG_INDEXES: Final = (
         "WHERE (metadata->'error_information'->>'error_code') IS NOT NULL",
         max_bytes=4 * 1024**3,
     ),
+    ARTIFACT_TAGS_INDEX,
 )
 
 _IDENTIFIER_MAX_BYTES: Final = 63
@@ -124,6 +129,7 @@ _DDL_RETRY_BASE_SECONDS: Final = 0.25
 _DDL_RETRY_MAX_SECONDS: Final = 8.0
 _LOCK_HANDOVER_SECONDS: Final = 2.0
 _DIGEST_LENGTH: Final = 8
+_INDEX_METHOD: Final = re.compile(r"^\s*USING\s+(\w+)\b", re.IGNORECASE)
 _CREATE_INDEX_STATEMENT: Final = re.compile(
     r'^\s*CREATE\s+(?:UNIQUE\s+)?INDEX\s+(?:CONCURRENTLY\s+)?(?:IF\s+NOT\s+EXISTS\s+)?"(?P<index>[^"]+)"\s+ON\b',
     re.IGNORECASE,
@@ -601,8 +607,13 @@ def _build_leaf_index(
             connection.execute(sql.SQL("DROP INDEX CONCURRENTLY {}").format(sql.Identifier(schema, name)))
         elif _adopt_equivalent_index(connection, schema, table, name, index):
             return True
-        blockers: Final = find_blockers(
-            connection, schema, checks_for_index(table, name, index.columns), migration_data_check_timeout_seconds()
+        method: Final = _INDEX_METHOD.match(index.definition)
+        blockers: Final = (
+            find_blockers(
+                connection, schema, checks_for_index(table, name, index.columns), migration_data_check_timeout_seconds()
+            )
+            if method is None or method[1].casefold() == "btree"
+            else ()
         )
         if blockers:
             logger.warning("Not building index %s on %s. %s", name, table, report(blockers))

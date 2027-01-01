@@ -1,6 +1,7 @@
 import hashlib
 import os
 import queue
+import random
 import secrets
 import shutil
 import subprocess
@@ -1345,6 +1346,46 @@ def test_the_serving_proxy_setup_applies_the_inert_migrations_and_builds_no_inde
     assert _migration_job(use_v2_resolver) is True
     _assert_index_covers_every_partition(partitioned_database, API_KEY_INDEX, "api_key_startTime_idx")
     _assert_index_covers_every_partition(partitioned_database, CALL_ID_INDEX, "litellm_call_id_idx")
+
+
+@requires_db
+@pytest.mark.parametrize("release", ("20261231035500_artifact_tags",))
+def test_artifact_tag_upgrade_leaves_the_index_to_the_online_builder(scratch_database: str) -> None:
+    index_name: Final = "LiteLLM_ArtifactTable_tags_idx"
+    owner: Final = "artifact-upgrade-owner"
+    with psycopg.connect(scratch_database) as conn:
+        conn.execute('INSERT INTO "LiteLLM_UserTable" (user_id) VALUES (%s)', (owner,))
+        conn.execute(
+            'INSERT INTO "LiteLLM_ArtifactTable" (artifact_id, user_id, title) VALUES (%s, %s, %s)',
+            (str(uuid.uuid4()), owner, "Saved report"),
+        )
+
+    assert ProxyExtrasDBManager.setup_database(use_migrate=True, use_v2_resolver=True) is True
+    assert _indexed_table(scratch_database, index_name) is None
+    randomizer: Final = random.Random(4106601)
+    wide_tags: Final = [
+        "".join(chr(codepoint) for codepoint in randomizer.sample(range(0x20000, 0x2A6E0), 64)) for _ in range(20)
+    ]
+    with psycopg.connect(scratch_database) as conn:
+        saved: Final = conn.execute(
+            'SELECT title, tags FROM "LiteLLM_ArtifactTable" WHERE user_id = %s', (owner,)
+        ).fetchone()
+        conn.execute('UPDATE "LiteLLM_ArtifactTable" SET tags = %s WHERE user_id = %s', (wide_tags, owner))
+    assert saved == ("Saved report", [])
+
+    assert ProxyExtrasDBManager.build_request_log_indexes() is True
+    with psycopg.connect(scratch_database) as conn:
+        index: Final = conn.execute(
+            "SELECT i.indisvalid, am.amname FROM pg_index i "
+            "JOIN pg_class c ON c.oid = i.indexrelid JOIN pg_am am ON am.oid = c.relam "
+            "WHERE i.indexrelid = to_regclass(%s)",
+            (f'"{index_name}"',),
+        ).fetchone()
+        filtered: Final = conn.execute(
+            'SELECT title FROM "LiteLLM_ArtifactTable" WHERE tags @> %s', ([wide_tags[0], wide_tags[-1]],)
+        ).fetchone()
+    assert index == (True, "gin")
+    assert filtered == ("Saved report",)
 
 
 @requires_db

@@ -120,6 +120,7 @@ async def test_publish_stores_the_page_and_takes_owner_and_team_from_the_caller(
         "user_id": "owner",
         "team_id": "team-a",
         "title": "Q4 report",
+        "tags": (),
         "visibility": "private",
         "storage_url": None,
         "updated_at": revision,
