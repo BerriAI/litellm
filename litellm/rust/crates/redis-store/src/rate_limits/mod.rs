@@ -357,6 +357,7 @@ impl RateLimits {
         request: &RequestRedis,
         gauges: &[Scope],
         slot_id: &str,
+        on_failure: impl FnOnce() + std::marker::Send + 'static,
     ) -> bool {
         let Some(declared) = self.declare_release(Send::PostCall(request), gauges, slot_id) else {
             return false;
@@ -365,8 +366,9 @@ impl RateLimits {
             if let Err(error) = declared.await_reply().await {
                 crate::failure_log::redis_failure!(
                     &error,
-                    "parallel_release_script failed, the slot stays released in memory only"
+                    "parallel_release_script failed after the slot was released in memory"
                 );
+                on_failure();
             }
         });
         true
