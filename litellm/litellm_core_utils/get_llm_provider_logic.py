@@ -736,6 +736,11 @@ def _get_openai_compatible_provider_info(
     elif custom_llm_provider == "cerebras":
         api_base = api_base or get_secret("CEREBRAS_API_BASE") or "https://api.cerebras.ai/v1"
         dynamic_api_key = api_key or get_secret_str("CEREBRAS_API_KEY")
+    elif custom_llm_provider == "textmine":
+        from litellm.llms.textmine.common_utils import connection
+
+        region_base, region_key = connection(api_base, api_key)
+        return model, custom_llm_provider, region_key, region_base
     elif custom_llm_provider == "nadir":
         default_nadir_base: Final = get_secret_str("NADIR_API_BASE") or NADIR_DEFAULT_API_BASE
         caller_base: Final = api_base

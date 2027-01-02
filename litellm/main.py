@@ -7391,7 +7391,7 @@ def embedding(
                 aembedding=aembedding,
                 litellm_params={},
             )
-        elif custom_llm_provider == "voyage" or custom_llm_provider == "infinity":
+        elif custom_llm_provider in ("voyage", "infinity", "textmine"):
             response = base_llm_http_handler.embedding(
                 model=model,
                 input=input,

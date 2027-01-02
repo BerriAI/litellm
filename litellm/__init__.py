@@ -700,6 +700,7 @@ azure_ai_models: Set[str] = set()
 jina_ai_models: Set[str] = set()
 voyage_models: Set[str] = set()
 infinity_models: Set[str] = set()
+textmine_models: Final[set[str]] = set()  # mutable-ok: price reloads update this registry in place
 heroku_models: Set[str] = set()
 databricks_models: Set[str] = set()
 cloudflare_models: Set[str] = set()
@@ -899,6 +900,7 @@ def _provider_model_sets() -> Mapping[str, set[str]]:  # mutable-ok: live provid
             "azure_ai": azure_ai_models,
             "voyage": voyage_models,
             "infinity": infinity_models,
+            "textmine": textmine_models,
             "databricks": databricks_models,
             "cloudflare": cloudflare_models,
             "codestral": codestral_models,
@@ -1253,6 +1255,7 @@ def _known_models() -> frozenset[str]:
         | azure_ai_models
         | voyage_models
         | infinity_models
+        | textmine_models
         | databricks_models
         | cloudflare_models
         | codestral_models
@@ -1404,6 +1407,7 @@ def _build_models_by_provider() -> dict[str, Collection[str]]:
         "azure_ai": azure_ai_models,
         "voyage": voyage_models,
         "infinity": infinity_models,
+        "textmine": textmine_models,
         "databricks": databricks_models,
         "cloudflare": cloudflare_models,
         "codestral": codestral_models,
