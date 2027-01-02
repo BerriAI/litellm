@@ -154,7 +154,7 @@ def _run_worker_pool(config: Config, sockets: Sequence[socket] | None) -> None:
             sockets=shared_sockets,
         )
         if "target" in signature(Multiprocess).parameters
-        else (RecyclingReloadWorkerPool if recycling else ReloadWorkerPool)(config=config, sockets=shared_sockets)
+        else RecyclingReloadWorkerPool(config=config, sockets=shared_sockets)
     )
     reloader: Final = multiprocessing.parent_process()
     if reloader is not None:

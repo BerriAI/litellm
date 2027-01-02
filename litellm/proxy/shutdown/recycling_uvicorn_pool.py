@@ -1,16 +1,56 @@
 import logging
+import pickle
+import time
+from socket import socket
 from typing import Final
 
-from uvicorn import Server
+from uvicorn import Config, Server
 from uvicorn import config as uvicorn_config
 from uvicorn.supervisors.multiprocess import Multiprocess, Process
 
 from litellm.proxy.shutdown.recycling_uvicorn_server import RecyclingUvicornServer
 
 LOGGER: Final = logging.getLogger("uvicorn.error")
+WORKER_STARTUP_SECONDS: Final = 300
+EXIT_CHECK_SECONDS: Final = 0.5
 
 
 class RecyclingProcess(Process):
+    def __init__(
+        self,
+        config: Config,
+        sockets: list[socket],  # mutable-ok: uvicorn's Process takes a concrete list
+        startup_seconds: float = WORKER_STARTUP_SECONDS,
+    ) -> None:
+        super().__init__(config, sockets)
+        self._startup_deadline: Final = time.monotonic() + startup_seconds
+        self.serving: bool = False
+        self._awaiting_pong: bool = False
+
+    def is_alive(self, timeout: float = 5) -> bool:
+        deadline: Final = time.monotonic() + timeout
+        starting: Final = not self.serving and time.monotonic() < self._startup_deadline
+        try:
+            while self.process.is_alive():
+                if self._answers_ping(0 if starting else min(timeout, EXIT_CHECK_SECONDS)) or starting:
+                    return True
+                if time.monotonic() >= deadline:
+                    LOGGER.error("Child process [%s] did not answer a health check in %s seconds", self.pid, timeout)
+                    return False
+        except (OSError, EOFError, pickle.UnpicklingError):
+            return False
+        return False
+
+    def _answers_ping(self, wait: float) -> bool:
+        if not self._awaiting_pong:
+            self.parent_conn.send(b"ping")
+            self._awaiting_pong = True
+        if not self.parent_conn.poll(wait):
+            return False
+        self.serving = bool(self.parent_conn.recv()) or self.serving
+        self._awaiting_pong = False
+        return True
+
     @property
     def server(self) -> Server:
         if self._server is None:

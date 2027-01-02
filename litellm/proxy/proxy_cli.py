@@ -2373,7 +2373,7 @@ def run_server(
                         "and an OS other than Windows, so only a single worker reloads.\033[0m"
                     )
                 uvicorn_args.update(worker_overrides)
-            if max_requests_before_restart is None:
+            if max_requests_before_restart is None and (num_workers == 1 or reload):
                 uvicorn.run(**uvicorn_args, workers=num_workers)
             else:
                 from litellm.proxy import dev_reload
