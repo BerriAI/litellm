@@ -107,6 +107,30 @@ class CustomCodeParamsBody(GuardrailParamsBase):
     custom_code: str
 
 
+class ToolPolicyParamsBody(GuardrailParamsBase):
+    """tool_policy reads its decisions from the tool registry and the caller's
+    blocked-tool overrides, so the guardrail itself carries no rules."""
+
+    guardrail: Literal["tool_policy"] = "tool_policy"
+
+
+class JudgeCriterionBody(BaseModel):
+    """One scoring criterion. Weights across a guardrail's criteria must sum to
+    100 or the proxy rejects the registration."""
+
+    name: str
+    weight: int
+    description: str
+
+
+class LLMAsAJudgeParamsBody(GuardrailParamsBase):
+    guardrail: Literal["llm_as_a_judge"] = "llm_as_a_judge"
+    judge_model: str
+    criteria: list[JudgeCriterionBody]
+    overall_threshold: float
+    on_failure: Literal["block", "log"]
+
+
 GuardrailParamsBody = (
     ContentFilterParamsBody
     | BedrockGuardrailParamsBody
@@ -114,6 +138,8 @@ GuardrailParamsBody = (
     | BlockCodeExecutionParamsBody
     | ToolPermissionParamsBody
     | CustomCodeParamsBody
+    | ToolPolicyParamsBody
+    | LLMAsAJudgeParamsBody
 )
 
 
