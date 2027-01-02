@@ -55,6 +55,7 @@ from litellm.integrations.custom_guardrail import (
     without_server_streaming_classification,
 )
 from litellm.litellm_core_utils.attempt_settlement import release_in_background
+from litellm.litellm_core_utils.chat_completion_agentic_loop import refused_turn_billed_on_failure
 from litellm.litellm_core_utils.core_helpers import (
     UPSTREAM_USAGE_COST,
     apply_best_effort_alias,
@@ -882,19 +883,20 @@ async def cursor_chat_completions(
                 if isinstance(response.usage, ResponseAPIUsage) and UPSTREAM_USAGE_COST in hidden_params
                 else response
             )
-            transformed_response: Final = responses_api_bridge.transformation_handler.transform_response(
-                model=processor.data.get("model", ""),
-                raw_response=chat_source,
-                model_response=ModelResponse(),
-                logging_obj=logging_obj,
-                request_data=processor.data,
-                messages=processor.data.get("input", []),
-                optional_params={},
-                litellm_params={},
-                encoding=None,
-                api_key=None,
-                json_mode=None,
-            )
+            with refused_turn_billed_on_failure(logging_obj, chat_source):
+                transformed_response: Final = responses_api_bridge.transformation_handler.transform_response(
+                    model=processor.data.get("model", ""),
+                    raw_response=chat_source,
+                    model_response=ModelResponse(),
+                    logging_obj=logging_obj,
+                    request_data=processor.data,
+                    messages=processor.data.get("input", []),
+                    optional_params={},
+                    litellm_params={},
+                    encoding=None,
+                    api_key=None,
+                    json_mode=None,
+                )
             return transformed_response
 
         # Streaming responses are already transformed by cursor_select_data_generator

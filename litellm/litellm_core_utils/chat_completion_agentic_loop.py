@@ -1,8 +1,8 @@
 # this is a patch to allow for agentic loops covering llm_http_handler.py and openai sdk based calling flows for the .completion() api
 
 import json
-from collections.abc import Awaitable, Callable, Iterable, Iterator, Mapping, Sequence
-from contextlib import AbstractContextManager
+from collections.abc import Awaitable, Callable, Generator, Iterable, Iterator, Mapping, Sequence
+from contextlib import AbstractContextManager, contextmanager
 from itertools import chain
 from types import MappingProxyType
 from typing import Final, TypeVar
@@ -17,6 +17,7 @@ from litellm._internal_context import (
 )
 from litellm._logging import verbose_logger
 from litellm.cost.shared.guardrail_cost import is_str_keyed_dict, object_items
+from litellm.exceptions import AgenticLoopRefusedError
 from litellm.integrations.custom_logger import CustomLogger
 from litellm.litellm_core_utils.agentic_followup_failure import mark_agentic_followup_failure, rounds_served_before
 from litellm.litellm_core_utils.agentic_followup_kwargs import build_agentic_followup_kwargs
@@ -93,6 +94,25 @@ def _follow_ups_bill_themselves(logging_obj: object, request_kwargs: Mapping[str
     return _first_round_bills_itself(logging_obj) and not converted_stream_requested(request_kwargs)
 
 
+def bill_served_round_on_failure(error: BaseException, *, logging_obj: object, response: object, stream: bool) -> None:
+    if stream or not isinstance(logging_obj, LiteLLMLoggingObject):
+        mark_agentic_followup_failure(error, rounds_served_before(error))
+        return
+    this_round: Final = None if _first_round_bills_itself(logging_obj) else logging_obj.served_round(response)
+    served_rounds: Final = (*rounds_served_before(error), *(() if this_round is None else (this_round,)))
+    mark_agentic_followup_failure(error, served_rounds)
+    logging_obj.record_served_rounds_for_failure(served_rounds)
+
+
+@contextmanager
+def refused_turn_billed_on_failure(logging_obj: object, response: object) -> Generator[None]:
+    try:
+        yield
+    except AgenticLoopRefusedError as refused:
+        bill_served_round_on_failure(refused, logging_obj=logging_obj, response=response, stream=False)
+        raise
+
+
 async def bill_first_round_on_failure(
     dispatch: Awaitable[_DispatchResult], *, logging_obj: object, response: object, stream: bool
 ) -> _DispatchResult:
@@ -100,13 +120,7 @@ async def bill_first_round_on_failure(
         with applying_global_retries():
             return await dispatch
     except Exception as error:
-        if stream or not isinstance(logging_obj, LiteLLMLoggingObject):
-            mark_agentic_followup_failure(error, rounds_served_before(error))
-            raise
-        this_round: Final = None if _first_round_bills_itself(logging_obj) else logging_obj.served_round(response)
-        served_rounds: Final = (*rounds_served_before(error), *(() if this_round is None else (this_round,)))
-        mark_agentic_followup_failure(error, served_rounds)
-        logging_obj.record_served_rounds_for_failure(served_rounds)
+        bill_served_round_on_failure(error, logging_obj=logging_obj, response=response, stream=stream)
         raise
 
 

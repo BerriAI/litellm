@@ -87,6 +87,7 @@ from litellm.litellm_core_utils.agentic_loop_refusal import (
     finalize_refused_responses_turn,
     is_refused_item,
     refused_tool_call_identifiers,
+    with_agentic_loop_refusal,
 )
 from litellm.litellm_core_utils.agentic_loop_settings import (
     DEFAULT_MAX_AGENTIC_LOOPS,
@@ -7010,6 +7011,12 @@ class BaseLLMHTTPHandler:
         return not stream and api_surface in ("anthropic_messages", "responses")
 
     @staticmethod
+    def _refused_turn(response: object, rail: AgenticLoopSafetyError, claimed: object) -> object:
+        return with_agentic_loop_refusal(
+            BaseLLMHTTPHandler._finalize_refused_agentic_response(response=response, tool_calls=claimed), rail, claimed
+        )
+
+    @staticmethod
     def _finalize_refused_agentic_response(response: object, tool_calls: object) -> object:
         """
         Turn the response into a terminal turn after a safety rail refused the rerun.
@@ -7369,9 +7376,10 @@ class BaseLLMHTTPHandler:
                     raise
                 verbose_logger.warning("LiteLLM.AgenticLoopRefused: ending turn [rail=%s]", type(e).__name__)
                 return self._maybe_wrap_in_fake_stream(
-                    self._finalize_refused_agentic_response(
-                        response=response,
-                        tool_calls=await every_claimed_tool_call(
+                    self._refused_turn(
+                        response,
+                        e,
+                        await every_claimed_tool_call(
                             tool_calls,
                             (
                                 other.async_should_run_agentic_loop(

@@ -38,11 +38,13 @@ from litellm.completion_extras.litellm_responses_transformation.history import (
     replay_items,
     requested_phase,
 )
+from litellm.exceptions import AgenticLoopRefusedError
 from litellm.integrations.anthropic_cache_control_hook import (
     AnthropicCacheControlHook,
     routed_model_info,
     supports_openai_prompt_cache_breakpoint,
 )
+from litellm.litellm_core_utils.agentic_loop_refusal import recorded_agentic_loop_refusal
 from litellm.litellm_core_utils.allowed_tools_tool_choice import (
     parse_allowed_tools_tool_choice,
     responses_allowed_tools_tool_choice,
@@ -340,6 +342,11 @@ def _vertex_credential_params(
 def _served_provider(litellm_params: Mapping[str, object]) -> str | None:
     custom_llm_provider: Final = litellm_params.get("custom_llm_provider")
     return custom_llm_provider if isinstance(custom_llm_provider, str) else None
+
+
+def _answers_the_caller(choice: "Choices") -> bool:
+    message: Final = choice.message
+    return bool(message.content or message.tool_calls) or carries_tool_search_items(message.provider_specific_fields)
 
 
 def _is_a_bedrock_turn_of_reasoning_alone(
@@ -2421,6 +2428,16 @@ class LiteLLMResponsesTransformationHandler(CompletionTransformationBridge):
 
         incomplete_reason: Final = _incomplete_reason_from_response(raw_response)
         response_is_incomplete: Final = raw_response.status == "incomplete" or incomplete_reason is not None
+
+        refusal: Final = recorded_agentic_loop_refusal(raw_response)
+        if refusal is not None and not response_is_incomplete and not any(map(_answers_the_caller, choices)):
+            raise AgenticLoopRefusedError.from_refusal(
+                rail=refusal.rail,
+                reason=refusal.reason,
+                refused_tools=refusal.refused_tools,
+                llm_provider=_served_provider(litellm_params),
+                model=model,
+            )
 
         if len(choices) == 0 and not response_is_incomplete:
             if raw_response.status in _UNFINISHED_RUN_STATUSES and requests_background_run(request_data):

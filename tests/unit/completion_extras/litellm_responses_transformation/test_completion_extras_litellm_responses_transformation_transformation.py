@@ -28,6 +28,7 @@ from openai.types.responses.response_reasoning_item import (
 )
 
 import litellm
+from litellm.caching.caching_handler import _PENDING_CACHE_WRITES
 from litellm.completion_extras.litellm_responses_transformation.transformation import (
     LiteLLMResponsesTransformationHandler,
 )
@@ -35,6 +36,7 @@ from litellm.integrations.custom_logger import CustomLogger
 from litellm.responses.instructions_length import RESPONSES_INSTRUCTIONS_MAX_LENGTH
 from litellm.litellm_core_utils.streaming_handler import CustomStreamWrapper
 from litellm.responses.streaming_iterator import BaseResponsesAPIStreamingIterator, _estimate_usage_safely
+from litellm.types.integrations.custom_logger import AgenticLoopPlan, AgenticLoopRequestPatch
 from litellm.types.llms.openai import AllMessageValues, REASONING_EFFORT, ResponseAPIUsage, ResponsesAPIResponse
 from litellm.types.utils import ModelResponse, StandardLoggingPayload, TextCompletionResponse
 
@@ -9975,3 +9977,465 @@ def test_bedrock_reasoning_stored_with_a_tool_search_replays_only_to_the_model_t
         item["encrypted_content"] for item in input_items if isinstance(item, dict) and item.get("type") == "reasoning"
     ] == replayed
     assert search_call in input_items
+
+
+class _ServerSideLookupLoop(CustomLogger):
+    """Answers the model's ``lookup_rows`` calls itself, the way a compression guardrail answers its retrieve tool."""
+
+    async def async_should_run_agentic_loop(
+        self,
+        response: object,
+        model: str,
+        messages: Sequence[Mapping[str, object]],
+        tools: Sequence[Mapping[str, object]] | None,
+        stream: bool,
+        custom_llm_provider: str,
+        kwargs: Mapping[str, object],
+    ) -> tuple[bool, dict[str, object]]:
+        output: Final = response.output if isinstance(response, ResponsesAPIResponse) else []
+        calls: Final = [item for item in output if getattr(item, "name", None) == "lookup_rows"]
+        return bool(calls), {"tool_calls": [{"id": call.call_id, "name": call.name} for call in calls]}
+
+    async def async_build_agentic_loop_plan(
+        self,
+        tools: Mapping[str, Sequence[Mapping[str, str]]],
+        model: str,
+        messages: Sequence[Mapping[str, object]],
+        response: object,
+        anthropic_messages_provider_config: object,
+        anthropic_messages_optional_request_params: Mapping[str, object],
+        logging_obj: object,
+        stream: bool,
+        kwargs: Mapping[str, object],
+    ) -> AgenticLoopPlan:
+        answered: Final = itertools.chain.from_iterable(
+            (
+                {"type": "function_call", "call_id": call["id"], "name": call["name"], "arguments": "{}"},
+                {"type": "function_call_output", "call_id": call["id"], "output": "rec-0317 code VC-1"},
+            )
+            for call in tools["tool_calls"]
+        )
+        return AgenticLoopPlan(
+            run_agentic_loop=True,
+            request_patch=AgenticLoopRequestPatch(
+                messages=[*messages, *answered], optional_params=dict(anthropic_messages_optional_request_params)
+            ),
+            bills_every_round=True,
+        )
+
+
+def _lookup_round(call_id: str, input_tokens: int, output_tokens: int, text: str | None = None) -> dict[str, object]:
+    message: Final = (
+        []
+        if text is None
+        else [
+            {
+                "type": "message",
+                "id": f"msg_{call_id}",
+                "status": "completed",
+                "role": "assistant",
+                "content": [{"type": "output_text", "text": text, "annotations": []}],
+            }
+        ]
+    )
+    return {
+        "id": f"resp_{call_id}",
+        "object": "response",
+        "created_at": 1798650000,
+        "status": "completed",
+        "model": "gpt-6.3-astra",
+        "output": [
+            {"type": "reasoning", "id": f"rs_{call_id}", "summary": []},
+            *message,
+            {
+                "type": "function_call",
+                "id": f"fc_{call_id}",
+                "call_id": call_id,
+                "name": "lookup_rows",
+                "arguments": "{}",
+                "status": "completed",
+            },
+        ],
+        "usage": {"input_tokens": input_tokens, "output_tokens": output_tokens, "total_tokens": input_tokens + output_tokens},
+        "parallel_tool_calls": False,
+        "tool_choice": "auto",
+        "tools": [],
+    }
+
+
+_LOOKUP_REQUEST: Final = MappingProxyType(
+    {
+        "messages": [{"role": "user", "content": "What is the code of rec-0317?"}],
+        "tools": [
+            {
+                "type": "function",
+                "function": {"name": "lookup_rows", "parameters": {"type": "object", "properties": {}}},
+            }
+        ],
+        "reasoning_effort": "high",
+        "max_agentic_loops": 1,
+        "api_key": "<API_KEY>",
+    }
+)
+
+
+@pytest.mark.asyncio
+async def test_a_refused_agentic_rerun_with_nothing_left_raises_a_typed_error(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(litellm, "callbacks", [_ServerSideLookupLoop()])
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    with respx.mock(assert_all_called=True) as router:
+        upstream: Final = router.post("https://api.openai.com/v1/responses").mock(
+            side_effect=[
+                httpx.Response(200, json=_lookup_round("call_1", 100, 20)),
+                httpx.Response(200, json=_lookup_round("call_2", 150, 30)),
+            ]
+        )
+        with pytest.raises(litellm.UnprocessableEntityError) as refused:
+            await litellm.acompletion(model="openai/responses/gpt-6.3-astra", **_LOOKUP_REQUEST)
+
+    assert upstream.call_count == 2
+    assert isinstance(refused.value, litellm.AgenticLoopRefusedError)
+    assert (refused.value.rail, refused.value.refused_tools) == ("AgenticLoopLimitError", ("lookup_rows",))
+    assert "max_agentic_loops" in str(refused.value)
+    assert "gpt-6.3-astra" not in str(refused.value)
+    assert "Unknown items" not in str(refused.value)
+    assert (refused.value.status_code, refused.value.type) == (422, "agentic_loop_refused")
+
+
+@pytest.mark.asyncio
+async def test_a_refused_agentic_rerun_that_still_holds_an_answer_returns_it(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(litellm, "callbacks", [_ServerSideLookupLoop()])
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    with respx.mock(assert_all_called=True) as router:
+        router.post("https://api.openai.com/v1/responses").mock(
+            side_effect=[
+                httpx.Response(200, json=_lookup_round("call_1", 100, 20)),
+                httpx.Response(200, json=_lookup_round("call_2", 150, 30, text="rec-0317 has code VC-1")),
+            ]
+        )
+        answered: Final = await litellm.acompletion(model="openai/responses/gpt-6.3-astra", **_LOOKUP_REQUEST)
+
+    assert isinstance(answered, ModelResponse)
+    assert (answered.choices[0].message.content, answered.choices[0].finish_reason) == ("rec-0317 has code VC-1", "stop")
+    assert answered.choices[0].message.tool_calls is None
+
+
+def _looping_router(fallbacks: list[dict[str, list[str]]]) -> litellm.Router:
+    return litellm.Router(
+        model_list=[
+            {
+                "model_name": "looping",
+                "litellm_params": {
+                    "model": "openai/responses/gpt-6.3-astra",
+                    "api_key": "<API_KEY>",
+                    "api_base": "https://looping.test/v1",
+                    "max_agentic_loops": 1,
+                },
+            },
+            {
+                "model_name": "backup",
+                "litellm_params": {
+                    "model": "openai/responses/gpt-6.3-astra",
+                    "api_key": "<API_KEY>",
+                    "api_base": "https://backup.test/v1",
+                },
+            },
+        ],
+        fallbacks=fallbacks,
+        num_retries=2,
+    )
+
+
+def _looping_rounds() -> list[httpx.Response]:
+    return [
+        httpx.Response(200, json=_lookup_round(f"call_{index}", 100, 20)) for index in range(1, 7)
+    ]
+
+
+_ROUTER_REQUEST: Final = MappingProxyType(
+    {key: value for key, value in _LOOKUP_REQUEST.items() if key not in ("api_key", "max_agentic_loops")}
+)
+
+
+@pytest.mark.asyncio
+async def test_a_router_never_reruns_the_paid_loop_of_a_refused_agentic_rerun(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    monkeypatch.setattr(litellm, "callbacks", [_ServerSideLookupLoop()])
+    with respx.mock(assert_all_called=False) as router:
+        looping: Final = router.post("https://looping.test/v1/responses").mock(side_effect=_looping_rounds())
+        with pytest.raises(litellm.UnprocessableEntityError):
+            await _looping_router(fallbacks=[]).acompletion(model="looping", **_ROUTER_REQUEST)
+
+    assert looping.call_count == 2
+
+
+@pytest.mark.asyncio
+async def test_a_router_falls_back_on_a_refused_agentic_rerun(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    monkeypatch.setattr(litellm, "callbacks", [_ServerSideLookupLoop()])
+    backup_answer: Final = _lookup_round("call_backup", 90, 10, text="rec-0317 has code VC-1")
+    with respx.mock(assert_all_called=True) as router:
+        looping: Final = router.post("https://looping.test/v1/responses").mock(side_effect=_looping_rounds())
+        backup: Final = router.post("https://backup.test/v1/responses").mock(
+            return_value=httpx.Response(
+                200,
+                json={**backup_answer, "output": [item for item in backup_answer["output"] if item["type"] == "message"]},
+            )
+        )
+        answered: Final = await _looping_router(fallbacks=[{"looping": ["backup"]}]).acompletion(
+            model="looping", **_ROUTER_REQUEST
+        )
+
+    assert looping.call_count == 2
+    assert backup.call_count == 1
+    assert isinstance(answered, ModelResponse)
+    assert answered.choices[0].message.content == "rec-0317 has code VC-1"
+
+
+class _HiddenParamsRecorder(CustomLogger):
+    def __init__(self) -> None:
+        super().__init__()
+        self.logged: tuple[str, ...] = ()
+        self.seen: Final = asyncio.Event()
+
+    async def async_log_success_event(self, kwargs, response_obj, start_time, end_time) -> None:
+        hidden_params: Final = kwargs["litellm_params"]["metadata"]["hidden_params"]
+        self.logged = (*self.logged, json.dumps(hidden_params["agentic_loop_refusal"]))
+        self.seen.set()
+
+
+@pytest.mark.asyncio
+async def test_a_refused_responses_turn_hands_success_callbacks_a_json_safe_refusal_record(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    recorder: Final = _HiddenParamsRecorder()
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    monkeypatch.setattr(litellm, "callbacks", [_ServerSideLookupLoop(), recorder])
+    with respx.mock(assert_all_called=True) as router:
+        router.post("https://api.openai.com/v1/responses").mock(
+            side_effect=[
+                httpx.Response(200, json=_lookup_round("call_1", 100, 20)),
+                httpx.Response(200, json=_lookup_round("call_2", 150, 30, text="Let me look that up")),
+            ]
+        )
+        answer: Final = await litellm.aresponses(
+            model="openai/gpt-6.3-astra",
+            input=[{"role": "user", "content": "What is the code of rec-0317?"}],
+            tools=[{"type": "function", "name": "lookup_rows", "parameters": {"type": "object", "properties": {}}}],
+            max_agentic_loops=1,
+            api_key="<API_KEY>",
+        )
+        await asyncio.wait_for(recorder.seen.wait(), timeout=30)
+
+    assert answer.output_text == "Let me look that up"
+    assert [json.loads(logged) for logged in recorder.logged] == [
+        {
+            "rail": "AgenticLoopLimitError",
+            "reason": "the turn reached its max_agentic_loops limit",
+            "refused_tools": ["lookup_rows"],
+        }
+    ]
+
+
+@pytest.mark.parametrize(
+    ("left_item", "cacheable"),
+    [
+        ({"type": "reasoning", "id": "rs_1", "summary": []}, False),
+        (
+            {
+                "type": "message",
+                "id": "msg_1",
+                "status": "completed",
+                "role": "assistant",
+                "content": [{"type": "output_text", "text": "rec-0317 has code VC-1", "annotations": []}],
+            },
+            True,
+        ),
+        (
+            {
+                "type": "function_call",
+                "id": "fc_1",
+                "call_id": "call_1",
+                "name": "client_tool",
+                "arguments": "{}",
+                "status": "completed",
+            },
+            True,
+        ),
+        (
+            {
+                "type": "apply_patch_call",
+                "id": "apc_1",
+                "call_id": "call_1",
+                "status": "completed",
+                "operation": {"type": "delete_file", "path": "a.py"},
+            },
+            True,
+        ),
+    ],
+    ids=["reasoning_only", "text", "client_tool_call", "apply_patch_call"],
+)
+def test_a_refused_turn_is_cacheable_exactly_when_it_still_answers_the_caller(
+    left_item: dict[str, object], cacheable: bool
+) -> None:
+    from litellm.caching.caching_handler import is_response_without_output
+    from litellm.litellm_core_utils.agentic_loop_refusal import with_agentic_loop_refusal
+    from litellm.types.integrations.custom_logger import AgenticLoopLimitError
+
+    turn: Final = ResponsesAPIResponse(**{**_lookup_round("call_1", 100, 20), "output": [left_item]})
+    refused: Final = with_agentic_loop_refusal(turn, AgenticLoopLimitError("limit"), {"tool_calls": []})
+
+    assert is_response_without_output(refused) is not cacheable
+
+
+@pytest.mark.asyncio
+async def test_a_refused_agentic_rerun_never_counts_against_the_deployments_health(monkeypatch: pytest.MonkeyPatch) -> None:
+    from litellm.litellm_core_utils.logging_worker import GLOBAL_LOGGING_WORKER
+    from litellm.router_api import RoutingContext
+    from litellm.router_utils.router_callbacks.track_deployment_metrics import (
+        get_deployment_failures_for_current_minute,
+    )
+
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    monkeypatch.setattr(litellm, "callbacks", [_ServerSideLookupLoop()])
+    looping_router: Final = _looping_router(fallbacks=[])
+    with respx.mock(assert_all_called=False) as router:
+        router.post("https://looping.test/v1/responses").mock(side_effect=_looping_rounds())
+        for _ in range(3):
+            with pytest.raises(litellm.AgenticLoopRefusedError):
+                await looping_router.acompletion(model="looping", **_ROUTER_REQUEST)
+        await GLOBAL_LOGGING_WORKER.flush()
+
+    deployment_id: Final = looping_router.model_list[0]["model_info"]["id"]
+    assert get_deployment_failures_for_current_minute(RoutingContext(looping_router), deployment_id) == 0
+
+
+@pytest.mark.parametrize("served_by", ["bedrock", "openai"])
+def test_a_refused_turn_of_reasoning_alone_raises_on_every_provider_the_bridge_serves(served_by: str) -> None:
+    from types import SimpleNamespace
+
+    from litellm.litellm_core_utils.agentic_loop_refusal import with_agentic_loop_refusal
+    from litellm.types.integrations.custom_logger import AgenticLoopLimitError
+
+    reasoning_only: Final = ResponsesAPIResponse(
+        **{**_lookup_round("call_1", 100, 20), "output": [{"type": "reasoning", "id": "rs_call_1", "summary": []}]}
+    )
+    turn: Final = with_agentic_loop_refusal(
+        reasoning_only, AgenticLoopLimitError("Exceeded max_agentic_loops=1"), {"tool_calls": [{"id": "call_1", "name": "lookup_rows"}]}
+    )
+    assert isinstance(turn, ResponsesAPIResponse)
+
+    def transformed() -> ModelResponse:
+        return LiteLLMResponsesTransformationHandler().transform_response(
+            model="gpt-6.3-astra",
+            raw_response=turn,
+            model_response=ModelResponse(),
+            logging_obj=SimpleNamespace(model_call_details={}, bridged_chat_request=None),
+            request_data={},
+            messages=[],
+            optional_params={},
+            litellm_params={"custom_llm_provider": served_by},
+            encoding=None,
+        )
+
+    with pytest.raises(litellm.AgenticLoopRefusedError):
+        transformed()
+
+
+@pytest.mark.parametrize(
+    "rail, reason",
+    [
+        ("limit", "the turn reached its max_agentic_loops limit"),
+        ("repeat", "the model repeated the same tool calls"),
+        ("tool_choice", "the request's allowed_tools tool_choice excludes a tool the model called"),
+    ],
+)
+def test_each_refusing_rail_names_its_own_reason_on_the_typed_error(rail: str, reason: str) -> None:
+    from types import SimpleNamespace
+
+    from litellm.litellm_core_utils.agentic_loop_refusal import with_agentic_loop_refusal
+    from litellm.types.integrations.custom_logger import (
+        AgenticLoopLimitError,
+        AgenticLoopSafetyError,
+        AgenticLoopToolChoiceError,
+    )
+
+    error: Final = {
+        "limit": AgenticLoopLimitError("Exceeded max_agentic_loops=1"),
+        "repeat": AgenticLoopSafetyError("Agentic loop detected repeated tool-call fingerprint; aborting rerun"),
+        "tool_choice": AgenticLoopToolChoiceError("gpt-6.3-astra"),
+    }[rail]
+    reasoning_only: Final = ResponsesAPIResponse(
+        **{**_lookup_round("call_1", 100, 20), "output": [{"type": "reasoning", "id": "rs_call_1", "summary": []}]}
+    )
+    turn: Final = with_agentic_loop_refusal(reasoning_only, error, {"tool_calls": [{"id": "call_1", "name": "lookup_rows"}]})
+
+    with pytest.raises(litellm.AgenticLoopRefusedError) as refused:
+        LiteLLMResponsesTransformationHandler().transform_response(
+            model="gpt-6.3-astra",
+            raw_response=turn,
+            model_response=ModelResponse(),
+            logging_obj=SimpleNamespace(model_call_details={}, bridged_chat_request=None),
+            request_data={},
+            messages=[],
+            optional_params={},
+            litellm_params={"custom_llm_provider": "openai"},
+            encoding=None,
+        )
+
+    assert reason in str(refused.value)
+    assert refused.value.rail == type(error).__name__
+    assert "gpt-6.3-astra" not in str(refused.value)
+
+
+@pytest.mark.asyncio
+async def test_a_refused_agentic_turn_is_never_served_from_the_response_cache(monkeypatch: pytest.MonkeyPatch) -> None:
+    from litellm.caching.caching import Cache
+
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    monkeypatch.setattr(litellm, "callbacks", [_ServerSideLookupLoop()])
+    monkeypatch.setattr(litellm, "cache", Cache(type="local"))
+    with respx.mock(assert_all_called=True) as router:
+        upstream: Final = router.post("https://api.openai.com/v1/responses").mock(
+            side_effect=[
+                httpx.Response(200, json=_lookup_round(f"call_{index}", 100, 20)) for index in range(1, 5)
+            ]
+        )
+        for _ in range(2):
+            with pytest.raises(litellm.AgenticLoopRefusedError):
+                await litellm.acompletion(model="openai/responses/gpt-6.3-astra", caching=True, **_LOOKUP_REQUEST)
+            await asyncio.gather(*_PENDING_CACHE_WRITES)
+
+    assert upstream.call_count == 4
+
+
+@pytest.mark.asyncio
+async def test_a_refused_responses_turn_that_still_holds_text_is_served_from_the_cache(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from litellm.caching.caching import Cache
+
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    monkeypatch.setattr(litellm, "callbacks", [_ServerSideLookupLoop()])
+    monkeypatch.setattr(litellm, "cache", Cache(type="local"))
+    request: Final = {
+        "input": [{"role": "user", "content": "What is the code of rec-0317?"}],
+        "tools": [{"type": "function", "name": "lookup_rows", "parameters": {"type": "object", "properties": {}}}],
+        "max_agentic_loops": 1,
+        "api_key": "<API_KEY>",
+    }
+    with respx.mock(assert_all_called=True) as router:
+        upstream: Final = router.post("https://api.openai.com/v1/responses").mock(
+            side_effect=[
+                httpx.Response(200, json=_lookup_round("call_1", 100, 20)),
+                httpx.Response(200, json=_lookup_round("call_2", 150, 30, text="Let me look that up")),
+            ]
+        )
+        first: Final = await litellm.aresponses(model="openai/gpt-6.3-astra", caching=True, **request)
+        await asyncio.gather(*_PENDING_CACHE_WRITES)
+        repeat: Final = await litellm.aresponses(model="openai/gpt-6.3-astra", caching=True, **request)
+
+    assert upstream.call_count == 2
+    assert (first.output_text, repeat.output_text) == ("Let me look that up", "Let me look that up")

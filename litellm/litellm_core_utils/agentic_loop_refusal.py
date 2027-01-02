@@ -1,11 +1,19 @@
 import asyncio
 from collections.abc import Awaitable, Iterable, Mapping
+from dataclasses import dataclass
 from itertools import chain
 from types import MappingProxyType
 from typing import Final
 
 from litellm._logging import verbose_logger
+from litellm.litellm_core_utils.core_helpers import as_str_mapping
+from litellm.litellm_core_utils.hidden_params import get_hidden_params, set_hidden_params
 from litellm.litellm_core_utils.prompt_templates.mid_conversation_system import message_field, parts_of
+from litellm.types.integrations.custom_logger import (
+    AgenticLoopLimitError,
+    AgenticLoopSafetyError,
+    AgenticLoopToolChoiceError,
+)
 from litellm.types.llms.openai import ResponsesAPIResponse
 from litellm.types.utils import (
     ChatCompletionMessageCustomToolCall,
@@ -73,6 +81,16 @@ def is_refused_item(
     return is_refused_call(message_field(item, id_field), message_field(item, "name"), refused_ids, refused_names)
 
 
+@dataclass(frozen=True, slots=True)
+class AgenticLoopRefusal:
+    rail: str
+    reason: str
+    refused_tools: tuple[str, ...]
+
+
+_REFUSAL_HIDDEN_PARAM: Final = "agentic_loop_refusal"
+
+
 def finalize_refused_responses_turn(response: ResponsesAPIResponse, tool_calls: object) -> ResponsesAPIResponse:
     refused_ids, refused_names = refused_tool_call_identifiers(tool_calls)
     kept: Final = [
@@ -81,6 +99,64 @@ def finalize_refused_responses_turn(response: ResponsesAPIResponse, tool_calls: 
         if not is_refused_item(item, "function_call", "call_id", refused_ids, refused_names)
     ]
     return response.model_copy(update={"output": kept})
+
+
+def _plain_reason(rail: Exception) -> str:
+    match rail:
+        case AgenticLoopLimitError():
+            return "the turn reached its max_agentic_loops limit"
+        case AgenticLoopToolChoiceError():
+            return "the request's allowed_tools tool_choice excludes a tool the model called"
+        case _ if type(rail) is AgenticLoopSafetyError:
+            return "the model repeated the same tool calls"
+        case _:
+            return "an agentic loop safety check stopped it"
+
+
+def with_agentic_loop_refusal(turn: object, rail: Exception, tool_calls: object) -> object:
+    if not isinstance(turn, ResponsesAPIResponse):
+        return turn
+    refusal: Final = AgenticLoopRefusal(
+        rail=type(rail).__name__,
+        reason=_plain_reason(rail),
+        refused_tools=tuple(sorted(_strings(message_field(call, "name") for call in _claimed_calls(tool_calls)))),
+    )
+    recorded: Final = turn.model_copy()
+    as_logged: Final = {"rail": refusal.rail, "reason": refusal.reason, "refused_tools": refusal.refused_tools}
+    set_hidden_params(recorded, {**(get_hidden_params(turn) or {}), _REFUSAL_HIDDEN_PARAM: as_logged})
+    return recorded
+
+
+def recorded_agentic_loop_refusal(response: object) -> AgenticLoopRefusal | None:
+    recorded: Final = as_str_mapping((get_hidden_params(response) or {}).get(_REFUSAL_HIDDEN_PARAM))
+    if recorded is None:
+        return None
+    rail: Final = recorded.get("rail")
+    reason: Final = recorded.get("reason")
+    if not isinstance(rail, str) or not isinstance(reason, str):
+        return None
+    tools: Final = parts_of(recorded.get("refused_tools"))
+    return AgenticLoopRefusal(rail=rail, reason=reason, refused_tools=tuple(t for t in tools if isinstance(t, str)))
+
+
+_ANSWERING_ITEM_TYPES: Final = frozenset(
+    {"function_call", "custom_tool_call", "apply_patch_call", "tool_search_call", "tool_search_output"}
+)
+
+
+def _holds_an_answer(item: object) -> bool:
+    item_type: Final = message_field(item, "type")
+    if item_type in _ANSWERING_ITEM_TYPES:
+        return True
+    return item_type == "message" and any(
+        message_field(part, "text") for part in parts_of(message_field(item, "content"))
+    )
+
+
+def refused_without_an_answer(response: ResponsesAPIResponse) -> bool:
+    return recorded_agentic_loop_refusal(response) is not None and not any(
+        map(_holds_an_answer, parts_of(message_field(response, "output")))
+    )
 
 
 def _is_refused_chat_tool_call(call: object, refused_ids: frozenset[str], refused_names: frozenset[str]) -> bool:

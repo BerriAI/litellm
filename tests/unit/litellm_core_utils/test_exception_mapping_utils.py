@@ -5112,3 +5112,28 @@ def test_anthropic_429_with_the_provider_response_attached_drops_the_request_cre
     assert {name: reply.headers.get(name) for name in _ANTHROPIC_429_HEADERS} == _ANTHROPIC_429_HEADERS
     assert reply.json() == _ANTHROPIC_429_BODY
     assert _ANTHROPIC_CALLER_KEY not in str(reply.request.url) + str(reply.request.headers.raw)
+
+
+def test_a_litellm_proxy_caller_gets_the_agentic_loop_refusal_back_as_its_typed_error():
+    import httpx
+    import openai
+
+    import litellm
+    from litellm.litellm_core_utils.exception_mapping_utils import exception_type
+
+    refusal_text = (
+        "litellm.AgenticLoopRefusedError: LiteLLM ended the agentic loop before the model answered, because the turn "
+        "reached its max_agentic_loops limit (AgenticLoopLimitError). Dropping the unanswered headroom_retrieve calls "
+        "left no answer or client tool call to return"
+    )
+    proxy_answer = openai.UnprocessableEntityError(
+        message=refusal_text,
+        response=httpx.Response(422, request=httpx.Request("POST", "http://proxy.test/v1/chat/completions")),
+        body={"message": refusal_text, "type": "agentic_loop_refused", "code": "422"},
+    )
+
+    with pytest.raises(litellm.AgenticLoopRefusedError) as raised:
+        exception_type(model="astra-capped", original_exception=proxy_answer, custom_llm_provider="litellm_proxy")
+
+    assert raised.value.status_code == 422
+    assert "max_agentic_loops limit" in str(raised.value)

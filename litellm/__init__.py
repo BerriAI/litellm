@@ -1629,6 +1629,7 @@ from .evals.main import (
 from .integrations import *
 from .llms.custom_httpx.async_client_cleanup import close_litellm_async_clients
 from .exceptions import (
+    AgenticLoopRefusedError as AgenticLoopRefusedError,
     AuthenticationError,
     CallerCredentialAuthenticationError as CallerCredentialAuthenticationError,
     CallerCredentialRateLimitError as CallerCredentialRateLimitError,

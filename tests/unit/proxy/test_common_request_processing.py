@@ -5349,6 +5349,118 @@ class TestHandleLLMApiExceptionReportsWhatAFailedAgenticFollowUpBills:
         )
         assert await self._error_response_cost(serve_the_first_call=False) == 0
 
+    @pytest.mark.asyncio
+    async def test_a_refused_rerun_on_the_responses_bridge_reports_every_round_it_served(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from litellm.types.integrations.custom_logger import AgenticLoopPlan, AgenticLoopRequestPatch
+        from litellm.types.llms.openai import ResponsesAPIResponse
+
+        class ServerSideRetrieveLoop(CustomLogger):
+            async def async_should_run_agentic_loop(
+                self,
+                response: object,
+                model: str,
+                messages: object,
+                tools: object,
+                stream: bool,
+                custom_llm_provider: str,
+                kwargs: object,
+            ) -> tuple[bool, dict[str, object]]:
+                output: Final = response.output if isinstance(response, ResponsesAPIResponse) else []
+                calls: Final = [item for item in output if getattr(item, "name", None) == "retrieve"]
+                return bool(calls), {"tool_calls": [{"id": call.call_id, "name": call.name} for call in calls]}
+
+            async def async_build_agentic_loop_plan(
+                self,
+                tools: dict,
+                model: str,
+                messages: list,
+                response: object,
+                anthropic_messages_provider_config: object,
+                anthropic_messages_optional_request_params: dict,
+                logging_obj: object,
+                stream: bool,
+                kwargs: dict,
+            ) -> AgenticLoopPlan:
+                answered: Final = chain.from_iterable(
+                    (
+                        {"type": "function_call", "call_id": call["id"], "name": "retrieve", "arguments": "{}"},
+                        {"type": "function_call_output", "call_id": call["id"], "output": "row 317"},
+                    )
+                    for call in tools["tool_calls"]
+                )
+                return AgenticLoopPlan(
+                    run_agentic_loop=True,
+                    request_patch=AgenticLoopRequestPatch(
+                        messages=[*messages, *answered], optional_params=dict(anthropic_messages_optional_request_params)
+                    ),
+                    bills_every_round=True,
+                )
+
+        def retrieve_round(call_id: str, input_tokens: int, output_tokens: int) -> dict[str, object]:
+            return {
+                "id": f"resp_{call_id}",
+                "object": "response",
+                "created_at": 1798650000,
+                "status": "completed",
+                "model": "gpt-6.3-astra",
+                "output": [
+                    {"type": "reasoning", "id": f"rs_{call_id}", "summary": []},
+                    {"type": "function_call", "id": f"fc_{call_id}", "call_id": call_id, "name": "retrieve", "arguments": "{}"},
+                ],
+                "usage": {"input_tokens": input_tokens, "output_tokens": output_tokens, "total_tokens": input_tokens + output_tokens},
+                "parallel_tool_calls": False,
+                "tool_choice": "auto",
+                "tools": [],
+            }
+
+        monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+        monkeypatch.setattr(litellm, "callbacks", [ServerSideRetrieveLoop()])
+        processing_obj: Final = ProxyBaseLLMRequestProcessing(
+            data={"model": "gpt-6.3-astra", "messages": [{"role": "user", "content": "find row 317"}]}
+        )
+        caller: Final = ProxyUserAPIKeyAuth(request_route="/v1/chat/completions")
+        mock_request: Final = MagicMock(spec=Request)
+        mock_request.headers = {}
+        proxy_logging: Final = ProxyLogging(user_api_key_cache=DualCache())
+        proxy_logging.alert_types = []
+        _, logging_obj = await processing_obj.common_processing_pre_call_logic(
+            request=mock_request,
+            general_settings={},
+            user_api_key_dict=caller,
+            proxy_logging_obj=proxy_logging,
+            proxy_config=MagicMock(spec=ProxyConfig),
+            route_type="acompletion",
+        )
+        logging_obj.defer_async_logging = True
+        with respx.mock(assert_all_called=True) as router:
+            router.post("https://api.openai.com/v1/responses").mock(
+                side_effect=[
+                    httpx.Response(200, json=retrieve_round("call_1", 782, 35)),
+                    httpx.Response(200, json=retrieve_round("call_2", 11391, 35)),
+                ]
+            )
+            with pytest.raises(litellm.UnprocessableEntityError) as refused:
+                await litellm.acompletion(
+                    model="openai/responses/gpt-6.3-astra",
+                    messages=[{"role": "user", "content": "find row 317"}],
+                    tools=[{"type": "function", "function": {"name": "retrieve", "parameters": {"type": "object"}}}],
+                    max_agentic_loops=1,
+                    api_key="<API_KEY>",
+                    litellm_logging_obj=logging_obj,
+                )
+        with pytest.raises(ProxyException) as raised:
+            await processing_obj.handle_llm_api_exception(
+                e=refused.value, user_api_key_dict=caller, proxy_logging_obj=proxy_logging
+            )
+
+        price: Final = litellm.model_cost["gpt-6.3-astra"]
+        assert (raised.value.code, raised.value.type) == ("422", "agentic_loop_refused")
+        assert float(raised.value.headers["x-litellm-response-cost"]) == pytest.approx(
+            (782 + 11391) * price["input_cost_per_token"] + (35 + 35) * price["output_cost_per_token"]
+        )
+
 
 @pytest.mark.asyncio
 class TestHandleLLMApiExceptionDictDetail:
