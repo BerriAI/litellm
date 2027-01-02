@@ -2699,7 +2699,6 @@ describe("KeyEditView", () => {
     rpm_limit_type: null,
     tpd_limit: 250000,
     throttle_on_budget_exceeded: false,
-    enable_prompt_caching: false,
     max_parallel_requests: 10,
     guardrails: undefined,
     disable_global_guardrails: false,
@@ -2901,6 +2900,34 @@ describe("KeyEditView", () => {
         disable_global_guardrails: true,
       });
     });
+
+    it.each([
+      { stored: {}, clicks: 0, sent: {}, dirty: false },
+      { stored: {}, clicks: 1, sent: { enable_prompt_caching: true }, dirty: true },
+      { stored: {}, clicks: 2, sent: {}, dirty: false },
+      { stored: { enable_prompt_caching: true }, clicks: 0, sent: { enable_prompt_caching: true }, dirty: false },
+      { stored: { enable_prompt_caching: true }, clicks: 1, sent: { enable_prompt_caching: false }, dirty: true },
+      { stored: { enable_prompt_caching: false }, clicks: 0, sent: { enable_prompt_caching: false }, dirty: false },
+      { stored: { enable_prompt_caching: false }, clicks: 2, sent: { enable_prompt_caching: false }, dirty: false },
+    ])(
+      "sends $sent when the key stores $stored and the prompt caching switch is clicked $clicks times",
+      async ({ stored, clicks, sent, dirty }) => {
+        const onSubmitMock = vi.fn().mockResolvedValue(undefined);
+        renderForPayload(onSubmitMock, { ...MOCK_KEY_DATA, metadata: stored } as KeyResponse);
+        const promptCaching = await screen.findByRole("switch", { name: /enable prompt caching/i });
+
+        for (let click = 0; click < clicks; click += 1) {
+          await userEvent.click(promptCaching);
+        }
+        await userEvent.click(screen.getByRole("button", { name: /save changes/i }));
+
+        await waitFor(() => expect(onSubmitMock).toHaveBeenCalledTimes(1));
+        const [payload, dirtyFields] = onSubmitMock.mock.calls[0];
+        const submitted = Object.entries(payload).filter(([field]) => field === "enable_prompt_caching");
+        expect(submitted).toStrictEqual(Object.entries(sent));
+        expect(dirtyFields.includes("enable_prompt_caching")).toBe(dirty);
+      },
+    );
 
     it("carries a tag typed into the tags control into the payload", async () => {
       const onSubmitMock = vi.fn().mockResolvedValue(undefined);
