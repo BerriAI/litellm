@@ -53,6 +53,10 @@ _request_parent_otel_span: Final[ContextVar[Span | None]] = ContextVar("request_
 
 _service_call_requests: Final[ContextVar[tuple[Context, ...]]] = ContextVar("service_call_requests", default=())
 
+_active_async_input_logging_ids: Final[ContextVar[frozenset[int]]] = ContextVar(
+    "_active_async_input_logging_ids", default=frozenset()
+)
+
 
 @contextmanager
 def retrying_call(*, retries_itself: bool) -> Generator[None]:
@@ -310,3 +314,17 @@ def current_billing_time() -> datetime:
     """The pinned billing moment, or now in UTC outside a pinned block."""
     pinned: Final = _billing_time.get()
     return pinned if pinned is not None else datetime.now(timezone.utc)
+
+
+@contextmanager
+def active_async_input_call(logging_obj_id: int) -> Generator[bool]:
+    """Tracks which ``Logging`` instances have already dispatched async input callbacks in the active call stack."""
+    current: Final = _active_async_input_logging_ids.get()
+    if logging_obj_id in current:
+        yield True
+        return
+    token: Final = _active_async_input_logging_ids.set(current | {logging_obj_id})
+    try:
+        yield False
+    finally:
+        _restore(_active_async_input_logging_ids, token)

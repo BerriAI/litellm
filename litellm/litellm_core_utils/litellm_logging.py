@@ -190,6 +190,7 @@ from litellm.litellm_core_utils.core_helpers import (
     single_log_line,
     subscript,
 )
+from litellm.litellm_core_utils.coroutine_checker import coroutine_checker
 from litellm.litellm_core_utils.error_normalization import normalize_error
 from litellm.litellm_core_utils.get_litellm_params import get_litellm_params
 from litellm.litellm_core_utils.guardrail_token_map import GuardrailTokenMaps
@@ -2851,6 +2852,53 @@ class Logging(LiteLLMLoggingBaseClass):
             *(self.dynamic_input_callbacks or ()),
         )
 
+    def _async_input_callbacks(self) -> tuple[Callable[..., Awaitable[object]] | CustomLogger, ...]:
+        async_global: Final = self._without_replaced_global_callbacks(litellm._async_input_callback)
+        seen_ids: Final = set[int]()
+        selected: Final = list[Callable[..., Awaitable[object]] | CustomLogger]()
+        for cb in (*async_global, *self._input_callbacks()):
+            cb_id = id(cb)
+            if cb_id in seen_ids:
+                continue
+            if isinstance(cb, CustomLogger):
+                if type(cb).async_log_pre_api_call is CustomLogger.async_log_pre_api_call:
+                    continue
+                seen_ids.add(cb_id)
+                selected.append(cb)
+                continue
+            if not coroutine_checker.is_async_callable(cb):
+                continue
+            seen_ids.add(cb_id)
+            selected.append(cast("Callable[..., Awaitable[object]]", cb))  # cast-ok: is_async_callable checked
+        return tuple(selected)
+
+    async def async_pre_call(self) -> None:
+        callbacks: Final = self._async_input_callbacks()
+        if not callbacks:
+            return
+        base_payload: Final = {
+            **call_details_for_callbacks(self.model_call_details),
+            "model": self.model,
+            "messages": self.messages,
+            "log_event_type": "pre_api_call",
+        }
+        for callback in callbacks:
+            try:
+                if isinstance(callback, CustomLogger):
+                    await callback.async_log_pre_api_call(
+                        model=self.model,
+                        messages=self.messages,
+                        kwargs=dict(base_payload),
+                    )
+                else:
+                    await callback(dict(base_payload))
+            except Exception as e:  # noqa: BLE001  # Third-party callbacks must not fail the request
+                verbose_logger.exception(
+                    "LiteLLM.LoggingError: [Non-Blocking] Exception occurred while async pre-call logging %s", e
+                )
+                if capture_exception:
+                    capture_exception(e)
+
     def _breadcrumb_details(self) -> dict[str, object]:  # mutable-ok: the breadcrumb pops message keys from it
         details: Final = call_details_for_callbacks(self.model_call_details)
         try:
@@ -2880,7 +2928,9 @@ class Logging(LiteLLMLoggingBaseClass):
                     messages=self.messages,
                     kwargs=self.model_call_details,
                 )
-            elif callable(callback) and customLogger is not None:  # custom logger functions
+            elif (
+                callable(callback) and customLogger is not None and not coroutine_checker.is_async_callable(callback)
+            ):  # custom logger functions
                 customLogger.log_input_event(
                     model=self.model,
                     messages=self.messages,
