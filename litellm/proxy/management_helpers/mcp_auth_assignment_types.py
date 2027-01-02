@@ -1,6 +1,6 @@
 """What a request asks of a holder's account map, what a check answers, and the errors a refusal becomes."""
 
-from collections.abc import Mapping, Sequence
+from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import Final, TypeAlias
 
@@ -16,7 +16,6 @@ from litellm.types.proxy.management_endpoints.request_base import (
 )
 
 _SENT: Final[TypeAdapter[Mapping[str, str] | None]] = TypeAdapter(Mapping[str, str] | None)
-SERVER_LIST: Final[TypeAdapter[Sequence[str] | None]] = TypeAdapter(Sequence[str] | None)
 
 
 @dataclass(frozen=True, slots=True)
@@ -42,7 +41,6 @@ class StoredGrant:
     """What a holder's permission row has now. No row, or no map, is an empty map."""
 
     assignment: Mapping[str, str] | StoredProfileGrantError
-    mcp_servers: tuple[str, ...]
 
 
 @dataclass(frozen=True, slots=True)
@@ -65,14 +63,7 @@ class UnknownServer:
     server_id: str
 
 
-@dataclass(frozen=True, slots=True)
-class UnlistedServer:
-    """The server is not in the holder's mcp_servers after this edit."""
-
-    server_id: str
-
-
-AssignmentRefusal: TypeAlias = NotProxyAdmin | UnknownServer | UnlistedServer | ProfileRefusal
+AssignmentRefusal: TypeAlias = NotProxyAdmin | UnknownServer | ProfileRefusal
 
 
 class AssignmentNotSaved(HTTPException):
@@ -97,7 +88,7 @@ def requested_assignment(
 
 
 def _replacing(sent: Mapping[str, str] | None) -> RequestedAssignment:
-    return ReplaceAssignment(sent) if sent else ClearAssignment()
+    return ClearAssignment() if sent is None else ReplaceAssignment(sent)
 
 
 def refusal_error(refusal: AssignmentRefusal) -> HTTPException:
@@ -107,10 +98,6 @@ def refusal_error(refusal: AssignmentRefusal) -> HTTPException:
             return HTTPException(status_code=403, detail="Only a proxy admin can set mcp_auth_profiles.")
         case UnknownServer(server_id=server_id):
             return _bad_request(f"MCP server '{server_id}' does not exist")
-        case UnlistedServer(server_id=server_id):
-            return _bad_request(
-                f"Add MCP server '{server_id}' to object_permission.mcp_servers to assign it an account"
-            )
         case _:
             return _bad_request(unusable_profile_detail(refusal))
 
@@ -130,7 +117,6 @@ def map_to_write(checked: NothingToWrite | WriteAssignment | AssignmentRefusal) 
             raise refusal_error(checked)
 
 
-def with_map(info: Mapping[str, object], grants: Mapping[str, str] | StoredProfileGrantError) -> Mapping[str, object]:
-    """A key answer with ``grants`` as its permission's account map."""
+def with_permission_fields(info: Mapping[str, object], fields: Mapping[str, object]) -> Mapping[str, object]:
     permission: Final = as_str_mapping(info.get("object_permission")) or {}
-    return {**info, "object_permission": {**permission, "mcp_auth_profiles": grants}}
+    return {**info, "object_permission": {**permission, **fields}}

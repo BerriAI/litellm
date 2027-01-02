@@ -13,8 +13,7 @@ use crate::RawJson;
 #[derive(serde::Deserialize, serde::Serialize)]
 pub struct ObjectPermission {
     pub object_permission_id: String,
-    #[serde_as(as = "serde_with::DefaultOnNull")]
-    pub mcp_servers: Vec<String>,
+    pub mcp_servers: Option<Vec<String>>, // `None` is no list of the holder's own, see `as_read`
     #[serde_as(as = "serde_with::DefaultOnNull")]
     pub mcp_access_groups: Vec<String>,
     pub mcp_tool_permissions: Option<RawJson>,
@@ -40,6 +39,21 @@ pub struct ObjectPermission {
     pub mcp_auth_profiles: Option<RawJson>,
 }
 
+impl ObjectPermission {
+    /// The row as every reader takes it. A NULL `mcp_servers` is no list of the holder's own only on
+    /// a row no other MCP column scopes: an older writer adds a group or a toolset and leaves the NULL.
+    pub fn as_read(mut self) -> Self {
+        let tools = self.mcp_tool_permissions.as_ref();
+        if !self.mcp_access_groups.is_empty()
+            || !self.mcp_toolsets.is_empty()
+            || tools.is_some_and(|tools| !matches!(tools.get(), "{}" | "null"))
+        {
+            self.mcp_servers.get_or_insert_default();
+        }
+        self
+    }
+}
+
 pub(super) async fn find_object_permission(
     executor: impl PgExecutor<'_>,
     object_permission_id: &str,
@@ -50,7 +64,8 @@ pub(super) async fn find_object_permission(
         object_permission_id,
     )
     .fetch_optional(executor)
-    .await?)
+    .await?
+    .map(ObjectPermission::as_read))
 }
 
 #[cfg(test)]
@@ -74,6 +89,7 @@ mod tests {
         )
         .unwrap();
 
+        assert_eq!(permission.mcp_servers, None);
         assert_eq!(
             (
                 permission.models,
@@ -173,7 +189,7 @@ mod tests {
         );
         assert_eq!(
             (found.mcp_servers, found.models, found.skills),
-            (vec![], vec![], vec![])
+            (None, vec![], vec![])
         );
         Ok(())
     }

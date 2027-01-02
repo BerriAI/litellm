@@ -33067,7 +33067,7 @@ export interface components {
             key: string;
             /** Max Budget */
             max_budget?: number | null;
-            object_permission?: components["schemas"]["LiteLLM_ObjectPermissionBase"] | null;
+            object_permission?: components["schemas"]["PermissionWithAccounts"] | null;
             /** Tags */
             tags?: string[] | null;
             /** Team Id */
@@ -48485,7 +48485,7 @@ export interface components {
             mcp_access_groups?: string[] | null;
             /**
              * Mcp Auth Profiles
-             * @description Proxy admins can map a listed MCP server ID to a configured profile or default. Omit to inherit.
+             * @description Proxy admins can map an MCP server ID to a configured profile or default. Omit to inherit.
              */
             mcp_auth_profiles?: {
                 [key: string]: string;
@@ -50180,7 +50180,7 @@ export interface components {
             new_key?: string | null;
             /** New Master Key */
             new_master_key?: string | null;
-            object_permission?: components["schemas"]["LiteLLM_ObjectPermissionBase"] | null;
+            object_permission?: components["schemas"]["PermissionWithAccounts"] | null;
             /** Organization Id */
             organization_id?: string | null;
             /**
@@ -57991,7 +57991,7 @@ export interface components {
              * @default []
              */
             models: unknown[] | null;
-            object_permission?: components["schemas"]["LiteLLM_ObjectPermissionBase"] | null;
+            object_permission?: components["schemas"]["PermissionWithAccounts"] | null;
             /** Organization Id */
             organization_id?: string | null;
             /**

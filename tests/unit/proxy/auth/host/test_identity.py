@@ -74,6 +74,20 @@ async def test_virtual_key_is_marked_and_named_by_its_hash(
 
 
 @pytest.mark.asyncio
+async def test_virtual_key_keeps_a_permission_with_no_server_list(
+    project_outcome: Callable[[RustIdentity], Awaitable[UserAPIKeyAuth]],
+) -> None:
+    permission: Final = LiteLLM_ObjectPermissionTable(object_permission_id="op-1", mcp_servers=None)
+
+    token: Final = await project_outcome(
+        RustIdentity.VirtualKey(context=_context(UserAPIKeyAuth(token="hashed", object_permission=permission)))
+    )
+
+    assert token.object_permission == permission
+    assert token.object_permission is not permission
+
+
+@pytest.mark.asyncio
 async def test_keyless_team_permission_never_reaches_a_key_without_a_team(
     project_outcome: Callable[[RustIdentity], Awaitable[UserAPIKeyAuth]],
 ) -> None:

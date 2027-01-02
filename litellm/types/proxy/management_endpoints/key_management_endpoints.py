@@ -2,7 +2,7 @@ from collections.abc import Mapping
 from datetime import datetime
 from typing import Final, Literal, TypeAlias
 
-from pydantic import ConfigDict, Field, model_validator
+from pydantic import ConfigDict, Field, field_validator, model_validator
 from typing_extensions import ReadOnly, TypedDict
 
 from litellm.models.verification_token import LiteLLM_VerificationToken
@@ -13,7 +13,11 @@ from litellm.types.proxy.management_endpoints.key_requests import (
     RegenerateKeyRequest,
     UpdateKeyRequest,
 )
-from litellm.types.proxy.management_endpoints.request_base import LiteLLM_ObjectPermissionBase
+from litellm.types.proxy.management_endpoints.request_base import (
+    LiteLLM_ObjectPermissionBase,
+    PermissionWithAccounts,
+    parse_account_permission,
+)
 
 
 class KeyTokenWhere(TypedDict):
@@ -41,6 +45,10 @@ class BulkUpdateKeyRequestItem(LiteLLMBaseModel):
     team_id: str | None = None  # Team ID associated with key
     tags: list[str] | None = None  # Tags for organizing keys
     object_permission: LiteLLM_ObjectPermissionBase | None = None
+
+    _keep_accounts = field_validator(
+        "object_permission", mode="before", json_schema_input_type=PermissionWithAccounts | None
+    )(parse_account_permission)
 
 
 class BulkUpdateKeyRequest(LiteLLMBaseModel):
