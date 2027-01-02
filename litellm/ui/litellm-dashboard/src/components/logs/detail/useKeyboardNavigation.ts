@@ -21,7 +21,14 @@ export function useKeyboardNavigation({
   onSelectLog,
 }: UseKeyboardNavigationProps) {
   const { t } = useTranslation();
-  const index = currentLog ? allLogs.findIndex((log) => log.request_id === currentLog.request_id) : -1;
+  const index = currentLog
+    ? allLogs.findIndex(
+        (log) =>
+          log.request_id === currentLog.request_id &&
+          log.source_region === currentLog.source_region &&
+          log.startTime === currentLog.startTime,
+      )
+    : -1;
   const selectAt = (next: number) => {
     const log = allLogs[next];
     if (currentLog && log) onSelectLog?.(log);

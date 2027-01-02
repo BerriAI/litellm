@@ -19,4 +19,14 @@ describe("useKeyboardNavigation", () => {
     fireEvent.keyDown(document.body, { key: "j" });
     expect(onSelectLog).toHaveBeenCalledExactlyOnceWith(logs[1]);
   });
+
+  it("moves from the selected replica rather than the first matching request id", () => {
+    const [us, eu] = ["us", "eu"].map((source_region) => ({ ...logs[0], source_region }));
+    const onSelectLog = vi.fn();
+    const props = { isOpen: true, currentLog: eu, allLogs: [us, eu, logs[1]], onClose: vi.fn(), onSelectLog };
+    renderHook(() => useKeyboardNavigation(props));
+
+    fireEvent.keyDown(document.body, { key: "j" });
+    expect(onSelectLog).toHaveBeenCalledExactlyOnceWith(logs[1]);
+  });
 });

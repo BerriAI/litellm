@@ -7,16 +7,18 @@ import json
 import math
 import os
 import wave
-from collections.abc import Mapping
+from collections.abc import AsyncIterator, Callable, Mapping
+from contextlib import asynccontextmanager
 from datetime import datetime, timedelta, timezone
 from datetime import time as dt_time
+from functools import partial
 from types import SimpleNamespace
 from typing import Final
 from unittest.mock import patch
 
 import jwt
 import pytest
-from fastapi import Request
+from fastapi import HTTPException, Request
 
 import litellm
 from litellm.caching import DualCache
@@ -34,10 +36,13 @@ from litellm.proxy._types import (
 )
 from litellm.proxy.common_utils.timezone_utils import BudgetResetSettings, get_budget_window_reset_fields
 from litellm.proxy.common_utils.user_api_key_cache import UserApiKeyCache
+from litellm.proxy.db.fleet_budget_spend import read_replica_budget_spend
 from litellm.proxy.spend_tracking.budget_reservation import (
     DEFAULT_MAX_OUTPUT_TOKENS_FALLBACK,
     _get_budget_counters,
+    _get_budget_limit_counters,
     _get_team_member_budget_counter,
+    _native_budget_plan,
     count_request_input_tokens,
     customer_window_counters,
     estimate_request_input_cost,
@@ -49,10 +54,17 @@ from litellm.proxy.spend_tracking.budget_reservation import (
     reserve_budget_for_request,
 )
 from litellm.proxy.spend_tracking.input_tokens import count_input_tokens_for_model
-from litellm.proxy.utils import ProxyLogging
+from litellm.proxy.utils import PrismaClient, ProxyLogging
 from litellm.redis.stores.auth_cache import AuthObject
 from litellm.redis.stores.connection import connect
-from litellm.redis.stores.spend_counters import SpendCounterStore, user_window_counter
+from litellm.redis.stores.spend_counters import (
+    SpendCounterStore,
+    end_user_counter,
+    key_window_counter,
+    team_window_counter,
+    user_counter,
+    user_window_counter,
+)
 from litellm.router import Router
 from litellm.types.proxy.auth.customer_hierarchy import CustomerHierarchyAuth, CustomerScopeAuth
 from litellm.types.router import Deployment, LiteLLM_Params, ModelInfo
@@ -396,6 +408,138 @@ def spend_counter_store(monkeypatch: pytest.MonkeyPatch) -> SpendCounterStore:
     monkeypatch.setattr(proxy_server, "spend_counter_store", store)
     monkeypatch.setattr(proxy_server, "prisma_client", None)
     return store
+
+
+class _FleetSpendDatabase:
+    def __init__(self, column: str, entity_id: str, cutoff: str | None, *, started: bool = True) -> None:
+        self.column = column
+        self.parameters = (entity_id, cutoff)
+        self.started = started
+
+    async def query_raw(self, query: str, *args: object) -> tuple[Mapping[str, object], ...]:
+        if '"LiteLLM_SpendLogReplication"' in query:
+            return ({"started": self.started},)
+        assert 'FROM "LiteLLM_FleetBudgetSpend"' in query
+        assert f'source_region IS NOT NULL AND "{self.column}" = $1' in query
+        return ({"spend": 4.0 if args == self.parameters else 0.0},)
+
+    async def execute_raw(self, query: str, *args: object) -> int:
+        return 0
+
+    @asynccontextmanager
+    async def tx(self) -> AsyncIterator[_FleetSpendDatabase]:
+        yield self
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "entity_type,column,window_key,entity_id",
+    [
+        ("Key", "api_key", key_window_counter, "fleet-account"),
+        ("Team", "team_id", team_window_counter, "fleet-account"),
+        ("User", "user", user_window_counter, "fleet-account"),
+        ("User", "user", user_window_counter, "org:member:42"),
+    ],
+)
+async def test_budget_limits_reservation_counts_fleet_spend_in_active_window(
+    entity_type: str,
+    column: str,
+    window_key: Callable[[str, str], str],
+    entity_id: str,
+    spend_counter_store: SpendCounterStore,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    counter_key: Final = window_key(entity_id, "1d")
+    counters: Final = _get_budget_limit_counters(
+        partial(window_key, entity_id),
+        entity_type,
+        entity_id,
+        [{"budget_duration": "1d", "max_budget": 10.0, "reset_at": "2026-11-25T00:00:00Z"}],
+        fallback_spend=0.0,
+    )
+    prisma: Final = PrismaClient.__new__(PrismaClient)
+    monkeypatch.setattr(
+        prisma, "db", _FleetSpendDatabase(column, entity_id, "2026-11-24T00:00:00+00:00"), raising=False
+    )
+    monkeypatch.setattr(proxy_server, "prisma_client", prisma)
+    spend_counter_store.set_local(counter_key, 7.0)
+
+    with pytest.raises(litellm.BudgetExceededError) as denial:
+        await _native_budget_plan(
+            counters,
+            UserAPIKeyAuth(token="fleet-key"),
+            reservation_cost=1.0,
+            input_token_counts={},
+            input_cost=None,
+            fail_closed_budget_enforcement=True,
+            proxy_logging_obj=ProxyLogging(user_api_key_cache=UserApiKeyCache()),
+        )
+
+    assert denial.value.current_cost == 12.0
+    assert spend_counter_store.get_local(counter_key) == 7.0
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("setting", ["disable_spend_logs", "disable_error_logs"])
+@pytest.mark.parametrize("replicating", [True, False])
+async def test_reservation_is_refused_while_a_replicating_region_keeps_no_spend_logs(
+    setting: str,
+    replicating: bool,
+    spend_counter_store: SpendCounterStore,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    counter_key: Final = key_window_counter("fleet-account", "1d")
+    counters: Final = _get_budget_limit_counters(
+        partial(key_window_counter, "fleet-account"),
+        "Key",
+        "fleet-account",
+        [{"budget_duration": "1d", "max_budget": 10.0, "reset_at": "2026-11-25T00:00:00Z"}],
+        fallback_spend=0.0,
+    )
+    prisma: Final = PrismaClient.__new__(PrismaClient)
+    database: Final = _FleetSpendDatabase(
+        "api_key", "fleet-account", "2026-11-24T00:00:00+00:00", started=replicating
+    )
+    monkeypatch.setattr(prisma, "db", database, raising=False)
+    monkeypatch.setattr(proxy_server, "prisma_client", prisma)
+    monkeypatch.setattr(proxy_server, "disable_spend_logs", setting == "disable_spend_logs")
+    monkeypatch.setattr(proxy_server, "general_settings", {setting: True})
+    spend_counter_store.set_local(counter_key, 1.0)
+
+    async def reserve() -> dict[str, object] | None:
+        return await _native_budget_plan(
+            counters,
+            UserAPIKeyAuth(token="fleet-key"),
+            reservation_cost=1.0,
+            input_token_counts={},
+            input_cost=None,
+            fail_closed_budget_enforcement=True,
+            proxy_logging_obj=ProxyLogging(user_api_key_cache=UserApiKeyCache()),
+        )
+
+    if not replicating:
+        assert await reserve() is not None
+        return
+    with pytest.raises(HTTPException) as refusal:
+        await reserve()
+    assert refusal.value.status_code == 503
+    assert setting in str(refusal.value.detail)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "column,counter_key,entity_id",
+    [
+        ("user", user_counter, "org:member:42"),
+        ("end_user", end_user_counter, "external:tenant:42"),
+    ],
+)
+async def test_primary_fleet_spend_preserves_colon_bearing_ids(
+    column: str, counter_key: Callable[[str], str], entity_id: str
+) -> None:
+    database: Final = _FleetSpendDatabase(column, entity_id, None)
+
+    assert await read_replica_budget_spend(database, counter_key(entity_id), postgres_sqlstate=lambda _: None) == 4.0
 
 
 async def _reserve_for_tiny_budget_key(route: str, request_body: dict[str, object]) -> dict[str, object] | None:

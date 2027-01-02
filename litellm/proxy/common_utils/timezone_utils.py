@@ -115,6 +115,13 @@ def get_budget_window_reset_fields(
     )
 
 
+def primary_budget_window_start(duration: str | None, reset_at: datetime | None) -> datetime | None:
+    if duration is None or reset_at is None:
+        return None
+    reset: Final = reset_at.replace(tzinfo=reset_at.tzinfo or timezone.utc)
+    return datetime.fromisoformat(get_budget_window_reset_fields(duration, reset_at=reset)["window_start"])
+
+
 def keeps_budget_reset(requested_duration: str, stored_duration: str | None, stored_reset_at: datetime | None) -> bool:
     return stored_reset_at is not None and requested_duration == stored_duration
 
