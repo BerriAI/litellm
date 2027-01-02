@@ -1,5 +1,6 @@
 import asyncio
 import gc
+import sys
 import threading
 import weakref
 from collections.abc import Awaitable, Callable, Coroutine, Mapping, Set
@@ -148,6 +149,27 @@ async def test_design_doc_worked_example_runs_in_its_stages_and_audit_sees_the_f
     assert seen_by_audit == []
     await sink.run_all()
     assert seen_by_audit == [scanned]
+
+
+async def test_long_chain_of_noop_callbacks_keeps_edits_and_runs_every_stage() -> None:
+    seen: list[object] = []
+
+    async def observe(view: object, ctx: CallContext[object]) -> None:
+        seen.append(getattr(view, "messages"))
+
+    count = sys.getrecursionlimit()
+    edit = Patch().set(F.messages, ())
+    observer = v2_callback("observer", behaviour=observe, reads={F.messages}, may_abort=True)
+    scope = dispatcher(
+        v2_callback("edit", behaviour=returning(edit), writes={F.messages}, may_abort=True),
+        *((observer,) * count),
+    ).open_scope(RequestSelection())
+
+    result = await scope.run_hook(Hook.pre_call, FIELDS, None)
+
+    assert seen == [()] * count
+    assert result.patches == (edit,)
+    assert result.fields[F.messages] == ()
 
 
 async def test_patches_come_back_in_list_order_even_when_stages_run_out_of_it() -> None:
