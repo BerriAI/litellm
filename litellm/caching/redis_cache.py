@@ -78,6 +78,16 @@ class _SyncRedisEval(Protocol):
     def eval(self, script: str, numkeys: int, *args: str | int) -> object: ...
 
 
+class _SyncRedisPipeline(Protocol):
+    def set(self, name: str, value: int, *, ex: int) -> object: ...
+
+    def execute(self, raise_on_error: bool = True) -> Sequence[object]: ...
+
+
+class _SyncRedisPipelines(Protocol):
+    def pipeline(self, transaction: bool = True) -> _SyncRedisPipeline: ...
+
+
 class _AsyncRedisCommands(Protocol):
     """Async redis commands this cache issues.
 
@@ -501,7 +511,7 @@ async def _getset_existing_before_redis_6_2(
     return previous
 
 
-def _is_redis_reply(exc: BaseException) -> bool:
+def is_redis_reply(exc: BaseException) -> bool:
     """A reply that proves Redis answers. A replica refusing a write is the old primary mid-failover, so it does not."""
     try:
         reply, failover = _redis_reply_error_types()
@@ -516,7 +526,7 @@ def _fail_circuit_breaker(health: RedisHealth | None, admission: _BreakerAdmissi
     if _is_redis_health_failure(exc):
         health.failed(admission.admission, exc)
         return
-    if _is_redis_reply(exc):
+    if is_redis_reply(exc):
         _exit_circuit_breaker(admission)
 
 
@@ -997,6 +1007,23 @@ class RedisCache(BaseCache):
         return _LUA_COUNT.validate_python(count)
 
     @_redis_circuit_breaker_guard_sync
+    def set_present(self, keys: Sequence[str], ttl: int) -> None:
+        """Write each of ``keys`` for ``ttl`` seconds with its own SET, all in one pipelined round trip, so a Redis
+        proxy routes every key to its own server. A refused write raises Redis's own reply, which redis-py would
+        otherwise prefix with the failing command's position in the pipeline."""
+        client: Final[object] = getattr(self, "redis_client", None)
+        if not has_attributes(client, _SyncRedisPipelines, "pipeline"):
+            raise NotImplementedError("Redis client does not support pipelines")
+        pipe: Final = client.pipeline(transaction=False)
+        for key in keys:
+            pipe.set(self.check_and_fix_namespace(key), 1, ex=ttl)
+        refused: Final = next(
+            (reply for reply in pipe.execute(raise_on_error=False) if isinstance(reply, Exception)), None
+        )
+        if refused is not None:
+            raise refused
+
+    @_redis_circuit_breaker_guard_sync
     def batch_get_counts(self, key_list: list[str]) -> tuple[int | None, ...]:
         """Read integer counters for ``key_list``, in order, raising when Redis cannot answer.
 
@@ -1069,6 +1096,13 @@ class RedisCache(BaseCache):
         if not has_attributes(client, _SyncRedisEval, "eval"):
             raise NotImplementedError("Redis client does not support scripts")
         return client.eval(script, len(keys), *(self.check_and_fix_namespace(key) for key in keys), *args)
+
+    @_redis_circuit_breaker_guard
+    async def async_run_script(self, script: str, keys: Sequence[str], args: Sequence[str | int]) -> object:
+        """Run ``script`` with EVAL, as ``run_sync_script`` does, for a server or proxy that may not take SCRIPT LOAD."""
+        return await self._async_commands().eval(
+            script, len(keys), *(self.check_and_fix_namespace(key) for key in keys), *args
+        )
 
     def async_register_script(self, script: str) -> Callable[..., Awaitable[object]]:
         """
