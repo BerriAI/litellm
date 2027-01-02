@@ -3925,6 +3925,20 @@ class ProxyBaseLLMRequestProcessing:
             if logging_caching_headers:
                 headers.update(logging_caching_headers)
 
+        from litellm.proxy.inference_receipt import build_inference_receipt_headers
+
+        receipt_headers: Final = build_inference_receipt_headers(
+            call_id=resolved_call_id,
+            served_model=model_name,
+            served_deployment_id=model_id,
+            hidden_params=hidden_params,
+            request_data=request_data,
+            litellm_logging_obj=litellm_logging_obj,
+            extra_headers=headers,
+        )
+        if receipt_headers:
+            headers.update(receipt_headers)
+
         try:
             present: Final = {key: str(value) for key, value in headers.items() if value not in exclude_values}
         except Exception as e:
