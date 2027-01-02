@@ -690,10 +690,10 @@ class OllamaChatCompletionResponseIterator(BaseModelResponseIterator):
 
             if chunk["done"] is True:
                 finish_reason = chunk.get("done_reason") or "stop"
-                # Override finish_reason when tool_calls appeared in any chunk
+                # Override a "stop" finish_reason when tool_calls appeared in any chunk
                 # Fixes: https://github.com/BerriAI/litellm/issues/18922
                 # Fixes: https://github.com/BerriAI/litellm/issues/34692
-                if self.seen_tool_calls:
+                if self.seen_tool_calls and finish_reason == "stop":
                     finish_reason = "tool_calls"
                 choices = [
                     StreamingChoices(

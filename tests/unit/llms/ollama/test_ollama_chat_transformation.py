@@ -700,6 +700,34 @@ class TestOllamaFinishReasonLength:
             done_result.choices[0].finish_reason == "tool_calls"
         ), f"Expected 'tool_calls' when tool_calls were streamed earlier, got '{done_result.choices[0].finish_reason}'"
 
+    @pytest.mark.parametrize("on_done_chunk", [False, True])
+    def test_finish_reason_length_survives_streamed_tool_call(self, on_done_chunk: bool):
+        """Streaming: a stream cut off by num_predict after a tool call must keep finish_reason='length'."""
+        iterator = OllamaChatCompletionResponseIterator(
+            streaming_response=iter([]),
+            sync_stream=True,
+        )
+
+        tool_message = {
+            "role": "assistant",
+            "content": "",
+            "tool_calls": [{"function": {"name": "get_weather", "arguments": {"city": "San Francisco"}}}],
+        }
+        empty_message = {"role": "assistant", "content": ""}
+        tool_chunk = {"model": "qwen3:8b", "message": tool_message, "done": False}
+        done_chunk = {
+            "model": "qwen3:8b",
+            "message": tool_message if on_done_chunk else empty_message,
+            "done": True,
+            "done_reason": "length",
+        }
+
+        chunks = [done_chunk] if on_done_chunk else [tool_chunk, done_chunk]
+        results = [iterator.chunk_parser(chunk) for chunk in chunks]
+
+        assert results[0].choices[0].delta.tool_calls is not None
+        assert results[-1].choices[0].finish_reason == "length"
+
 
 class TestOllamaReasoningContentStreaming:
     """Test that reasoning_content is properly extracted from all thinking chunks."""
