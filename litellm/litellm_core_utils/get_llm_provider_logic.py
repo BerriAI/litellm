@@ -5,6 +5,7 @@ from pydantic import ValidationError
 
 import litellm
 from litellm.constants import (
+    AIRCAPS_DEFAULT_API_BASE,
     NADIR_DEFAULT_API_BASE,
     PROVIDERS_THAT_AUTHENTICATE_ON_PROVIDER_INFO,
     REPLICATE_MODEL_NAME_WITH_ID_LENGTH,
@@ -733,6 +734,11 @@ def _get_openai_compatible_provider_info(
             api_base or get_secret_str("ZOOM_AI_API_BASE") or ZOOM_AI_DEFAULT_API_BASE
         )
         dynamic_api_key = api_key or get_secret_str("ZOOM_AI_API_KEY")  # rebind-ok: mirrors sibling provider branches
+    elif custom_llm_provider == "aircaps":
+        api_base = (  # rebind-ok: mirrors sibling provider branches
+            api_base or get_secret_str("AIRCAPS_API_BASE") or AIRCAPS_DEFAULT_API_BASE
+        )
+        dynamic_api_key = api_key or get_secret_str("AIRCAPS_API_KEY")  # rebind-ok: mirrors sibling provider branches
     elif custom_llm_provider == "cerebras":
         api_base = api_base or get_secret("CEREBRAS_API_BASE") or "https://api.cerebras.ai/v1"
         dynamic_api_key = api_key or get_secret_str("CEREBRAS_API_KEY")
