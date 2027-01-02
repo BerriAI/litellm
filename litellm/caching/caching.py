@@ -76,6 +76,7 @@ from .s3_cache import S3Cache
 RESPONSE_CACHE_TARGET: Final = "llm_response"
 _SHARED_DEFAULT_CALL_TYPES: Final = list(DEFAULT_CACHING_SUPPORTED_CALL_TYPES)
 _IN_MEMORY_TIER_CACHE_TYPES: Final = (LiteLLMCacheType.LOCAL, LiteLLMCacheType.REDIS)
+_CACHE_TYPES_WITHOUT_EXPIRY: Final = (LiteLLMCacheType.GCS, LiteLLMCacheType.AZURE_BLOB)
 _REQUEST_TTL_TYPES: Final = (int, float, str)
 _ALWAYS_KEYED_PROVIDER_PARAMS: Final = frozenset(
     {
@@ -549,6 +550,15 @@ def kwargs_for_input(
             else {}
         ),
     }
+
+
+def _whole_ttl_seconds(value: object) -> int | None:
+    if not isinstance(value, _REQUEST_TTL_TYPES) or isinstance(value, bool):
+        return None
+    try:
+        return math.ceil(float(value))
+    except (ValueError, OverflowError):
+        return None
 
 
 def _is_positive_finite_ttl(value: object) -> bool:
@@ -1319,11 +1329,12 @@ class Cache:
                             kwargs["ttl"] = v
 
                 ttl: Final = response_cache_policy_ttl(kwargs)
+                entry_ttl: Final = self._entry_ttl(ttl, kwargs.get("ttl"))
                 entry: Final = {
                     "timestamp": time.time(),
                     **_stored_response_fields(result),
                     **self._prompt_follows_cache_key(cache_key, kwargs),
-                    **({"response_cache_ttl": ttl} if ttl is not None and not self._is_semantic_cache() else {}),
+                    **({"response_cache_ttl": entry_ttl} if entry_ttl is not None else {}),
                 }
                 cached_data: Final = (
                     {name: value for name, value in entry.items() if name != CACHE_ENTRY_STREAM_LOGPROBS_KEY}
@@ -1341,6 +1352,14 @@ class Cache:
                 raise Exception("cache key is None")
         except Exception as e:
             raise e
+
+    def _entry_ttl(self, policy_ttl: int | None, write_ttl: object) -> int | None:
+        """The lifetime to store in the entry, for reads to enforce when the backend cannot expire it"""
+        if self._is_semantic_cache():
+            return None
+        if policy_ttl is not None:
+            return policy_ttl
+        return _whole_ttl_seconds(write_ttl) if self.type in _CACHE_TYPES_WITHOUT_EXPIRY else None
 
     def _stream_logprobs_pass_memory_limit(self, entry: Mapping[str, object]) -> bool:
         return (

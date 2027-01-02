@@ -28,6 +28,7 @@ import litellm
 import litellm.caching.redis_cache as redis_cache_module
 from litellm import CustomLLM, acompletion, aembedding, completion, embedding
 from litellm._internal_context import current_service_target
+from litellm.caching.base_cache import BaseCache
 from litellm.caching.caching import Cache, CacheMode, enable_cache, response_cache_phase, update_cache
 from litellm.caching.caching_handler import _PENDING_CACHE_WRITES
 from litellm.caching.dual_cache import DualCache
@@ -3617,3 +3618,76 @@ def test_responses_cache_key_differs_when_only_the_storage_routing_key_differs()
     assert key_for("tenant-a") == key_for("tenant-a")
     assert key_for("tenant-a") != key_for("tenant-b")
     assert key_for("tenant-a") != cache.get_cache_key(model="gpt-4.1-mini", input="hi", store=True)
+
+
+class _ObjectStore(BaseCache):
+    """Keeps entries as JSON and never expires them, like a GCS bucket or an Azure Blob container."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.objects: dict[str, str] = {}
+
+    def set_cache(self, key: str, value: object, **kwargs: object) -> None:
+        self.objects[key] = json.dumps(value)
+
+    async def async_set_cache(self, key: str, value: object, **kwargs: object) -> None:
+        self.set_cache(key, value)
+
+    async def async_set_cache_pipeline(self, cache_list: list[tuple[str, object]], **kwargs: object) -> None:
+        for key, value in cache_list:
+            self.set_cache(key, value)
+
+    def get_cache(self, key: str, **kwargs: object) -> object:
+        return json.loads(self.objects[key]) if key in self.objects else None
+
+    async def async_get_cache(self, key: str, **kwargs: object) -> object:
+        return self.get_cache(key)
+
+    def age_entries(self, seconds: float) -> None:
+        self.objects = {
+            key: json.dumps({**entry, "timestamp": entry["timestamp"] - seconds})
+            for key, entry in ((key, json.loads(raw)) for key, raw in self.objects.items())
+        }
+
+
+@pytest.mark.parametrize("use_async", [False, True], ids=["sync", "async"])
+@pytest.mark.parametrize("cache_type", [LiteLLMCacheType.GCS, LiteLLMCacheType.AZURE_BLOB])
+@pytest.mark.parametrize(
+    ("configured_ttl", "request_ttl", "age", "expect_hit"),
+    [
+        (60, None, 30, True),
+        (60, None, 61, False),
+        (None, 60, 61, False),
+        (None, "60", 61, False),
+        (None, 0.5, 2, False),
+        (None, 0, 0, False),
+        (60, 600, 61, True),
+        (600, 60, 61, False),
+        (None, None, 10**6, True),
+    ],
+)
+@pytest.mark.asyncio
+async def test_object_store_cache_stops_serving_a_response_after_its_ttl(
+    use_async: bool,
+    cache_type: LiteLLMCacheType,
+    configured_ttl: float | None,
+    request_ttl: float | str | None,
+    age: float,
+    expect_hit: bool,
+):
+    store = _ObjectStore()
+    cache = Cache(type=LiteLLMCacheType.LOCAL, ttl=configured_ttl)
+    cache.type = cache_type
+    cache.cache = store
+    request = {"model": "gpt-4o-mini", "messages": [{"role": "user", "content": "hi"}]}
+    controls = {} if request_ttl is None else {"cache": {"ttl": request_ttl}}
+
+    if use_async:
+        await cache.async_add_cache({"answer": "stored"}, **request, **controls)
+    else:
+        cache.add_cache({"answer": "stored"}, **request, **controls)
+    assert len(store.objects) == 1
+    store.age_entries(age)
+    found = await cache.async_get_cache(**request) if use_async else cache.get_cache(**request)
+
+    assert found == ({"answer": "stored"} if expect_hit else None)
