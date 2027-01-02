@@ -558,6 +558,7 @@ from litellm.proxy.auth.auth_utils import (
     MAX_REQUEST_SIZE_MB_SETTING,
     check_response_size_is_safe,
     is_request_body_safe,
+    iter_request_fallback_targets,
     log_model_access_denial,
     log_once_if_budget_reservation_disabled,
     model_name_holds_a_newline,
@@ -685,8 +686,10 @@ from litellm.proxy.common_utils.http_parsing_utils import (  # noqa: F401, RUF10
     dispatches_model_kind,
     dispatches_url_model,
     get_form_data,
+    is_form_content_type,
     parse_json_route_body,
     read_json_route_body,
+    read_json_route_object,
     read_request_body,
     resolve_inference_model,
     safe_get_request_headers,
@@ -15688,6 +15691,19 @@ async def _fail_audio_speech_response(_response: HttpxBinaryResponseContent, err
     await _close_audio_speech_response(_response)
 
 
+async def _read_speech_body(request: Request) -> Mapping[str, object]:
+    if is_form_content_type(request.headers.get("content-type", "")):
+        raise HTTPException(status_code=415, detail="Send speech requests as JSON.")
+    body: Final = await read_json_route_object(request)
+    if any(
+        "dict_id" in target or "dict_id" in (as_str_mapping(target.get("extra_body")) or {})
+        for target in (body, *iter_request_fallback_targets(body))
+        if not isinstance(target, str)
+    ):
+        raise HTTPException(status_code=400, detail="Select a deployment configured with the pronunciation dictionary.")
+    return body
+
+
 @router.post(
     "/v1/audio/speech",
     dependencies=[Depends(user_api_key_auth)],
@@ -15712,9 +15728,8 @@ async def audio_speech(
     litellm_call_id: Final = resolve_litellm_call_id(request.headers.get("x-litellm-call-id"))
     data: dict[str, object] = {"litellm_call_id": litellm_call_id}
     try:
-        # Use meteorjson to parse JSON data, meteorjson speeds up requests significantly
-        body: Final = await read_json_route_body(request)
-        data = meteorjson.loads(body) | data
+        body: Final = await _read_speech_body(request)
+        data = {**body, **data}
 
         # Include original request and headers in the data
         data = await add_litellm_data_to_request(

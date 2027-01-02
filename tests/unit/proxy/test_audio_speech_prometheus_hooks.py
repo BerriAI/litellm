@@ -1,5 +1,6 @@
 import asyncio
 import os
+from typing import Final
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import httpx
@@ -141,3 +142,23 @@ async def test_audio_speech_failure_calls_post_call_failure_hook(client_no_auth)
     mock_success_hook.assert_not_called()
     call_kw = mock_failure_hook.call_args.kwargs
     assert "user_api_key_dict" in call_kw and "original_exception" in call_kw
+
+
+@pytest.mark.parametrize(
+    "body",
+    (
+        {"dict_id": "example"},
+        {"extra_body": {"dict_id": "example"}},
+        {"fallbacks": [{"model": "speech", "dict_id": "example"}]},
+        {"fallbacks": [{"model": "speech", "extra_body": {"dict_id": "example"}}]},
+    ),
+)
+def test_speech_only_accepts_deployment_dictionaries(client_no_auth: TestClient, body: dict[str, object]) -> None:
+    response: Final = client_no_auth.post("/v1/audio/speech", json={"model": "speech", "input": "Hello", **body})
+    assert response.status_code == 400
+    assert "pronunciation dictionary" in response.text
+
+
+def test_speech_refuses_form_content_types(client_no_auth: TestClient) -> None:
+    response: Final = client_no_auth.post("/v1/audio/speech", data={"input": "Hello", "model": "speech"})
+    assert response.status_code == 415

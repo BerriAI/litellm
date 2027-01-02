@@ -13435,21 +13435,22 @@ class ProviderConfigManager:
             BaseTextToSpeechConfig,
         )
 
-        if litellm.LlmProviders.AZURE == provider:
-            # Only return Azure AVA config for Azure Speech Service models (speech/)
-            # Azure OpenAI TTS models (azure/azure-tts) should not use this config
-            if model.startswith("speech/"):
-                from litellm.llms.azure.text_to_speech.transformation import (
-                    AzureAVATextToSpeechConfig,
-                )
+        if litellm.LlmProviders.AZURE == provider and model.startswith("speech/"):
+            from litellm.llms.azure.text_to_speech.transformation import (
+                AzureAVATextToSpeechConfig,
+            )
 
-                return AzureAVATextToSpeechConfig()
+            return AzureAVATextToSpeechConfig()
         elif litellm.LlmProviders.ELEVENLABS == provider:
             from litellm.llms.elevenlabs.text_to_speech.transformation import (
                 ElevenLabsTextToSpeechConfig,
             )
 
             return ElevenLabsTextToSpeechConfig()
+        elif litellm.LlmProviders.SARVAM == provider:
+            from litellm.llms.sarvam.text_to_speech.transformation import SarvamTextToSpeechConfig
+
+            return SarvamTextToSpeechConfig()
         elif litellm.LlmProviders.GNANI == provider:
             from litellm.llms.gnani.text_to_speech.transformation import GnaniTextToSpeechConfig
 
