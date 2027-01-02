@@ -1,4 +1,5 @@
 import asyncio
+import math
 import sys
 from collections.abc import Callable, Mapping
 from contextvars import ContextVar
@@ -301,7 +302,8 @@ class _PROXY_MaxParallelRequestsHandler(CustomLogger):
             descriptor_key=scope.rate_limit_type,
         )
 
-    def time_to_next_minute(self) -> float:
+    def time_to_next_minute(self) -> int:
+        """Whole seconds, rounded up: `Retry-After` allows only an integer (RFC 9110, section 10.2.3)."""
         # Get the current time
         now: Final = self._clock()
 
@@ -309,7 +311,7 @@ class _PROXY_MaxParallelRequestsHandler(CustomLogger):
         next_minute: Final = (now + timedelta(minutes=1)).replace(second=0, microsecond=0)
 
         # Calculate the difference in seconds
-        seconds_to_next_minute: Final = (next_minute - now).total_seconds()
+        seconds_to_next_minute: Final = math.ceil((next_minute - now).total_seconds())
 
         return seconds_to_next_minute
 

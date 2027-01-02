@@ -489,12 +489,19 @@ async def test_a_request_in_one_minute_is_not_counted_by_a_pre_call_in_the_next_
     ) == {"current_requests": 1, "current_tpm": 0, "current_rpm": 1}
 
 
+@pytest.mark.parametrize(
+    "second,microsecond,expected",
+    [(0, 0, "60"), (30, 0, "30"), (45, 500000, "15"), (59, 999999, "1")],
+    ids=["minute-start", "whole-seconds", "rounds-up", "never-zero"],
+)
 @pytest.mark.asyncio
-async def test_retry_after_is_the_seconds_until_the_next_minute_of_the_injected_clock():
+async def test_retry_after_is_the_whole_seconds_until_the_next_minute_of_the_injected_clock(
+    second: int, microsecond: int, expected: str
+):
     internal_usage_cache: Final = InternalUsageCache(DualCache())
     handler: Final = PROXY_MaxParallelRequestsHandler(
         internal_usage_cache=internal_usage_cache,
-        clock=_clock_reading(itertools.repeat(datetime(2026, 3, 10, 12, 0, 45, 500000))),
+        clock=_clock_reading(itertools.repeat(datetime(2026, 3, 10, 12, 0, second, microsecond))),
     )
     session: Final = UserAPIKeyAuth(api_key="sk-retry-after", rpm_limit=1)
 
@@ -506,7 +513,7 @@ async def test_retry_after_is_the_seconds_until_the_next_minute_of_the_injected_
             user_api_key_dict=session, cache=DualCache(), data={"model": "gpt-4o-mini"}, call_type="completion"
         )
 
-    assert exc_info.value.headers["retry-after"] == "14.5"
+    assert exc_info.value.headers["retry-after"] == expected
 
 
 @pytest.mark.asyncio
@@ -874,7 +881,7 @@ async def test_a_refused_socket_turn_gets_the_same_429_a_fresh_request_gets(
         return (error.status_code, error.detail, error.headers, error.rate_limit_type, error.llm_provider)
 
     assert wire(turn_refusal.value) == wire(request_refusal.value)
-    assert turn_refusal.value.headers == {"retry-after": "30.0"}
+    assert turn_refusal.value.headers == {"retry-after": "30"}
 
 
 @pytest.mark.asyncio
