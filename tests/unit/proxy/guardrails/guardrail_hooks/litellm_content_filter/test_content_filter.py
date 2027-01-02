@@ -1998,6 +1998,88 @@ async def test_value_right_after_an_escaped_line_break_is_masked(
     assert result["texts"] == [f"Records:{escape}{tag}{escape}end"]
 
 
+def _prebuilt_masking_filter(*pattern_names: str) -> ContentFilterGuardrail:
+    return ContentFilterGuardrail(
+        guardrail_name="cf-prebuilt-mask",
+        patterns=[
+            ContentFilterPattern(pattern_type="prebuilt", pattern_name=name, action=ContentFilterAction.MASK)
+            for name in pattern_names
+        ],
+    )
+
+
+@pytest.mark.parametrize(
+    "sentence",
+    ["番号は{}です", "カード{}まで", "号码是{}吗", "번호는{}입니다", "หมายเลข{}ครับ", "番号は{}です\\n次の行"],
+)
+@pytest.mark.parametrize(
+    ("pattern_name", "value", "tag"),
+    [
+        ("us_ssn", "123-45-6789", "[US_SSN_REDACTED]"),
+        ("visa", "4111 1111 1111 1111", "[VISA_REDACTED]"),
+        ("ipv4", "192.168.10.25", "[IPV4_REDACTED]"),
+        ("email", "taro@example.com", "[EMAIL_REDACTED]"),
+        ("aws_access_key", "AKIAIOSFODNN7EXAMPLE", "[AWS_ACCESS_KEY_REDACTED]"),
+        ("iban", "DE89370400440532013000", "[IBAN_REDACTED]"),
+    ],
+)
+@pytest.mark.asyncio
+async def test_value_touching_a_letter_of_a_script_written_without_spaces_is_masked(
+    sentence: str, pattern_name: str, value: str, tag: str
+) -> None:
+    result: Final = await _prebuilt_masking_filter(pattern_name).apply_guardrail(
+        inputs={"texts": [sentence.format(value)]}, request_data={"metadata": {}}, input_type="request"
+    )
+
+    assert result["texts"] == [sentence.format(tag)]
+
+
+@pytest.mark.parametrize("text", ["BSNは123456782です", "123456782がBSNです"])
+@pytest.mark.asyncio
+async def test_contextual_value_and_its_keyword_are_matched_when_both_touch_japanese(text: str) -> None:
+    result: Final = await _prebuilt_masking_filter("nl_bsn_contextual").apply_guardrail(
+        inputs={"texts": [text]}, request_data={"metadata": {}}, input_type="request"
+    )
+
+    assert result["texts"] == [text.replace("123456782", "[NL_BSN_CONTEXTUAL_REDACTED]")]
+
+
+@pytest.mark.parametrize(
+    ("pattern_name", "text"),
+    [
+        ("us_phone", "101と102と1030"),
+        ("visa", "注文ABC4111111111111111"),
+        ("visa", "番号は41111111111111112です"),
+        ("nl_bsn_contextual", "BSNを確認しました。次に、注文番号は123456782です"),
+    ],
+)
+@pytest.mark.asyncio
+async def test_japanese_around_digits_that_are_not_the_value_is_left_alone(pattern_name: str, text: str) -> None:
+    result: Final = await _prebuilt_masking_filter(pattern_name).apply_guardrail(
+        inputs={"texts": [text]}, request_data={"metadata": {}}, input_type="request"
+    )
+
+    assert result["texts"] == [text]
+
+
+@pytest.mark.asyncio
+async def test_custom_regex_reads_japanese_letters_as_written() -> None:
+    guardrail: Final = ContentFilterGuardrail(
+        guardrail_name="cf-symbol-run",
+        patterns=[
+            ContentFilterPattern(
+                pattern_type="regex", pattern=r"[^\w\s]{3,}", name="symbol_run", action=ContentFilterAction.MASK
+            )
+        ],
+    )
+
+    result: Final = await guardrail.apply_guardrail(
+        inputs={"texts": ["社内規定を確認 !!!"]}, request_data={"metadata": {}}, input_type="request"
+    )
+
+    assert result["texts"] == ["社内規定を確認 [SYMBOL_RUN_REDACTED]"]
+
+
 @pytest.mark.asyncio
 async def test_blocked_category_keyword_right_after_an_escaped_line_break_is_blocked() -> None:
     with pytest.raises(HTTPException) as exc_info:
