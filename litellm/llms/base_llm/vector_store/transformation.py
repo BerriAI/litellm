@@ -277,7 +277,7 @@ class BaseVectorStoreConfig:
     def get_vector_store_url(self, api_base: str, encoded_vector_store_id: str) -> str:
         """Url of one vector store for retrieve, update and delete. Providers whose
         ``get_complete_url`` adds a query string, like Azure, override this."""
-        return f"{api_base}/{encoded_vector_store_id}"
+        return f"{api_base.rstrip('/')}/{encoded_vector_store_id}"
 
     def get_vector_store_list_url(self, api_base: str) -> str:
         return api_base
