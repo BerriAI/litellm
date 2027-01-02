@@ -110,11 +110,22 @@ def provider_family_health_check_mode(
     return mantle_health_check_mode(model)
 
 
+def cost_map_entry(model: str) -> Mapping[str, object]:
+    return as_str_mapping(published().get(model)) or MappingProxyType({})
+
+
+def bills_per_generated_clip(entry: Mapping[str, object]) -> bool:
+    return bool(entry.get("output_cost_per_image")) and not entry.get("output_cost_per_token")
+
+
+def _priced_per_generated_clip(model: str, custom_llm_provider: str) -> bool:
+    return any(bills_per_generated_clip(cost_map_entry(name)) for name in (model, f"{custom_llm_provider}/{model}"))
+
+
 def _cost_map_mode(model: str) -> str | None:
     from litellm.litellm_core_utils.health_check_utils import OPTIONAL_STR
 
-    row: Final = as_str_mapping(published().get(model))
-    return OPTIONAL_STR.validate_python(row.get("mode") if row is not None else None)
+    return OPTIONAL_STR.validate_python(cost_map_entry(model).get("mode"))
 
 
 def default_health_check_mode(requested_model: str, model: str, custom_llm_provider: str) -> str:
@@ -177,8 +188,7 @@ def _is_route_segment(custom_llm_provider: str, segment: str, model_after_segmen
     return base_model is not None and not base_model.startswith(f"{segment}/")
 
 
-def wildcard_health_check_models(wildcard: str, custom_llm_provider: str) -> tuple[str, ...]:
-    from litellm.litellm_core_utils.llm_request_utils import rank_chat_models_from_llm_provider
+def _wildcard_route(wildcard: str, custom_llm_provider: str) -> tuple[str, str, re.Pattern[str]]:
     from litellm.litellm_core_utils.pattern_match_deployments import PatternMatchRouter
 
     provider_prefix: Final = f"{custom_llm_provider}/"
@@ -193,12 +203,39 @@ def wildcard_health_check_models(wildcard: str, custom_llm_provider: str) -> tup
     )
     route_prefix: Final = "".join(f"{segments[segment_index]}/" for segment_index in route_segments)
     model_regex: Final = re.compile(PatternMatchRouter().pattern_to_regex("/".join(segments[len(route_segments) :])))
+    return provider_prefix, route_prefix, model_regex
+
+
+def _cost_map_chat_row(model: str, custom_llm_provider: str) -> bool:
+    return any(cost_map_entry(name).get("mode") == "chat" for name in (model, f"{custom_llm_provider}/{model}"))
+
+
+def wildcard_serves_only_models_priced_per_clip(wildcard: str, custom_llm_provider: str) -> bool:
+    from litellm.utils import bundled_provider_models
+
+    provider_prefix, _, model_regex = _wildcard_route(wildcard, custom_llm_provider)
+    served: Final = tuple(
+        model
+        for model in bundled_provider_models(custom_llm_provider)
+        if model_regex.fullmatch(model.removeprefix(provider_prefix)) and _cost_map_chat_row(model, custom_llm_provider)
+    )
+    return bool(served) and all(_priced_per_generated_clip(model, custom_llm_provider) for model in served)
+
+
+def wildcard_health_check_models(wildcard: str, custom_llm_provider: str) -> tuple[str, ...]:
+    from litellm.litellm_core_utils.llm_request_utils import rank_chat_models_from_llm_provider
+
+    provider_prefix, route_prefix, model_regex = _wildcard_route(wildcard, custom_llm_provider)
     ranked_model_ids: Final = tuple(
         (ranked_model.model.removeprefix(provider_prefix), ranked_model)
         for ranked_model in rank_chat_models_from_llm_provider(custom_llm_provider)
     )
+    unbilled_model_ids: Final = tuple(
+        ranked for ranked in ranked_model_ids if not _priced_per_generated_clip(ranked[1].model, custom_llm_provider)
+    )
+    served_unbilled: Final = tuple(ranked for ranked in unbilled_model_ids if model_regex.fullmatch(ranked[0]))
     served_model_ids: Final = sorted(
-        (ranked for ranked in ranked_model_ids if model_regex.fullmatch(ranked[0])),
+        served_unbilled or (ranked for ranked in ranked_model_ids if model_regex.fullmatch(ranked[0])),
         key=lambda ranked: (ranked[1].is_past_deprecation_date, ranked[1].route_rank, ranked[1].cost, ranked[0]),
     )
     served_probes: Final = itertools.islice(
@@ -206,7 +243,8 @@ def wildcard_health_check_models(wildcard: str, custom_llm_provider: str) -> tup
         WILDCARD_HEALTH_CHECK_SERVED_MODEL_COUNT,
     )
     provider_probes: Final = (
-        f"{provider_prefix}{model_id}" for model_id, _ in ranked_model_ids[:WILDCARD_HEALTH_CHECK_PROVIDER_MODEL_COUNT]
+        f"{provider_prefix}{model_id}"
+        for model_id, _ in unbilled_model_ids[:WILDCARD_HEALTH_CHECK_PROVIDER_MODEL_COUNT]
     )
     return tuple(dict.fromkeys((*served_probes, *provider_probes)))
 

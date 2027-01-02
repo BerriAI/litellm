@@ -179,6 +179,7 @@ def test_a_text_only_image_health_probe_records_what_the_same_answer_bills_a_cal
             vertex_project=_PROJECT,
             vertex_location=_LOCATION,
             vertex_credentials=service_account_json(_PROJECT, gateway.upstream_url.rstrip("/")),
+            model_info={"disable_background_health_check": False},
         )
         key: Final = scenario.key(models=[model])
         caller: Final = gateway.request("POST", "/v1/images/generations", {"model": model, "prompt": "test"}, key=key)
@@ -197,3 +198,25 @@ def test_a_text_only_image_health_probe_records_what_the_same_answer_bills_a_cal
         caller_spend: Final = _spend_for_key(key)
         assert caller_spend > 0
         assert (probe_rows[0]["status"], float(str(probe_rows[0]["spend"]))) == ("failure", pytest.approx(caller_spend))
+
+
+@pytest.mark.timeout(150)
+def test_an_image_deployment_that_does_not_opt_in_gets_no_health_probe(gateway: Gateway) -> None:
+    with (
+        wire_server(_image_reply(None, True, True, prompt="test", backend=_PRICE_MAP_BACKEND)) as wire,
+        gateway.scenario() as scenario,
+    ):
+        model: Final = scenario.model(
+            model=f"vertex_ai/{_PRICE_MAP_BACKEND}",
+            api_base=f"{wire.url}{_MODEL_PATH}/{_PRICE_MAP_BACKEND}:generateContent",
+            api_key=None,
+            vertex_project=_PROJECT,
+            vertex_location=_LOCATION,
+            vertex_credentials=service_account_json(_PROJECT, gateway.upstream_url.rstrip("/")),
+        )
+        health: Final = gateway.request("GET", "/health", params={"model": model})
+
+        assert health.status_code == 200, health.text
+        assert (health.json()["healthy_count"], health.json()["unhealthy_count"]) == (0, 0), health.text
+        assert health.json()["warnings"], health.text
+        assert [request for request in wire.drain() if request.method == "POST"] == []

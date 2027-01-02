@@ -1904,6 +1904,61 @@ def test_wildcard_health_check_probes_the_cheapest_served_chat_models_before_the
     assert wildcard_health_check_models(wildcard=wildcard, custom_llm_provider=custom_llm_provider) == expected
 
 
+def test_a_wildcard_never_probes_a_model_priced_per_generated_clip(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(litellm, "model_cost", dict(litellm.model_cost))
+    litellm.register_model(
+        {
+            "gemini/zz-fixture-clip": {
+                "litellm_provider": "gemini",
+                "mode": "chat",
+                "max_tokens": 1024,
+                "input_cost_per_token": 0,
+                "output_cost_per_token": 0,
+                "output_cost_per_image": 0.1,
+            },
+            "gemini/zz-fixture-chat": {
+                "litellm_provider": "gemini",
+                "mode": "chat",
+                "max_tokens": 1024,
+                "input_cost_per_token": 1e-7,
+                "output_cost_per_token": 1e-7,
+            },
+        }
+    )
+    monkeypatch.setitem(litellm.models_by_provider, "gemini", ["gemini/zz-fixture-clip", "gemini/zz-fixture-chat"])
+
+    assert wildcard_health_check_models(wildcard="gemini/*", custom_llm_provider="gemini") == ("gemini/zz-fixture-chat",)
+
+
+def test_a_wildcard_that_serves_only_per_clip_models_still_probes_them(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(litellm, "model_cost", dict(litellm.model_cost))
+    clip_row: Final = {"litellm_provider": "gemini", "mode": "chat", "max_tokens": 1024, "output_cost_per_image": 0.1}
+    litellm.register_model(
+        {
+            "gemini/zz-fixture-clip-a": clip_row,
+            "gemini/zz-fixture-clip-b": clip_row,
+            "gemini/zz-fixture-chat": {
+                "litellm_provider": "gemini",
+                "mode": "chat",
+                "max_tokens": 1024,
+                "input_cost_per_token": 1e-7,
+                "output_cost_per_token": 1e-7,
+            },
+        }
+    )
+    monkeypatch.setitem(
+        litellm.models_by_provider,
+        "gemini",
+        ["gemini/zz-fixture-clip-a", "gemini/zz-fixture-clip-b", "gemini/zz-fixture-chat"],
+    )
+
+    assert wildcard_health_check_models(wildcard="gemini/zz-fixture-clip-*", custom_llm_provider="gemini") == (
+        "gemini/zz-fixture-clip-a",
+        "gemini/zz-fixture-clip-b",
+        "gemini/zz-fixture-chat",
+    )
+
+
 def _fail_first_databricks_claude_probe(request: httpx.Request) -> httpx.Response:
     model: Final = json.loads(request.content)["model"]
     if model == "databricks-claude-fixture-a":
