@@ -165419,5 +165419,68 @@
         "supports_response_schema": true,
         "supports_tool_choice": true,
         "supports_vision": true
+    },
+    "giggy/giggyspeech": {
+        "input_cost_per_character": 8e-07,
+        "litellm_provider": "giggy",
+        "metadata": {
+            "comment": "Giggy TTS Fast default (.80 per 1M characters on Max/Scale credits); native Batch is .60/1M (6e-07/char); Streaming is /1M (/1M REST Latin-script)"
+        },
+        "mode": "audio_speech",
+        "source": "https://giggy.ai/pricing",
+        "supported_endpoints": [
+            "/v1/audio/speech"
+        ]
+    },
+    "giggy/giggyspeech-batch": {
+        "input_cost_per_character": 6e-07,
+        "litellm_provider": "giggy",
+        "metadata": {
+            "comment": "Giggy TTS Batch mode (.60 per 1M characters on Max/Scale credits; 0 credit API minimum)"
+        },
+        "mode": "audio_speech",
+        "source": "https://giggy.ai/pricing",
+        "supported_endpoints": [
+            "/v1/audio/speech"
+        ]
+    },
+    "giggy/giggy-stt": {
+        "input_cost_per_second": 1.111e-05,
+        "litellm_provider": "giggy",
+        "metadata": {
+            "calculation": ".04/3600 seconds = .00001111 per second (Fast default; Batch is .02/hr = 5.556e-06/s; Streaming is .08/hr = 2.222e-05/s)"
+        },
+        "mode": "audio_transcription",
+        "output_cost_per_second": 0.0,
+        "source": "https://giggy.ai/pricing",
+        "supported_endpoints": [
+            "/v1/audio/transcriptions"
+        ]
+    },
+    "giggy/giggy-stt-batch": {
+        "input_cost_per_second": 5.556e-06,
+        "litellm_provider": "giggy",
+        "metadata": {
+            "calculation": ".02/3600 seconds = .000005556 per second (Batch mode on Max/Scale credits)"
+        },
+        "mode": "audio_transcription",
+        "output_cost_per_second": 0.0,
+        "source": "https://giggy.ai/pricing",
+        "supported_endpoints": [
+            "/v1/audio/transcriptions"
+        ]
+    },
+    "giggy/giggy-stt-streaming": {
+        "input_cost_per_second": 2.222e-05,
+        "litellm_provider": "giggy",
+        "metadata": {
+            "calculation": ".08/3600 seconds = .00002222 per second (Streaming mode on Max/Scale credits)"
+        },
+        "mode": "audio_transcription",
+        "output_cost_per_second": 0.0,
+        "source": "https://giggy.ai/pricing",
+        "supported_endpoints": [
+            "/v1/audio/transcriptions"
+        ]
     }
 }
