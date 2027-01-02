@@ -62330,11 +62330,23 @@
     },
     "nvidia_nim/nvidia/nemotron-3.5-embed-1b": {
         "litellm_provider": "nvidia_nim",
-        "source": "https://integrate.api.nvidia.com/v1/models"
+        "mode": "embedding",
+        "output_vector_size": 2048,
+        "source": "https://build.nvidia.com/nvidia/nemotron-3_5-embed-1b.md",
+        "supported_endpoints": [
+            "/v1/embeddings"
+        ],
+        "supports_embedding_image_input": true
     },
     "nvidia_nim/nvidia/nemotron-3.5-embed-8b": {
         "litellm_provider": "nvidia_nim",
-        "source": "https://integrate.api.nvidia.com/v1/models"
+        "mode": "embedding",
+        "output_vector_size": 4096,
+        "source": "https://build.nvidia.com/nvidia/nemotron-3_5-embed-8b.md",
+        "supported_endpoints": [
+            "/v1/embeddings"
+        ],
+        "supports_embedding_image_input": true
     },
     "nvidia_nim/nvidia/nemotron-3.5-lightning-30b-a3b": {
         "litellm_provider": "nvidia_nim",
