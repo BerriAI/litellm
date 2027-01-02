@@ -89,12 +89,19 @@ class SettledTransaction(Generic[_TransactionT]):
             async with db_span("read_spend_transaction_id", None):
                 (row,) = _ID_ROWS.validate_python(await transaction.query_raw(TRANSACTION_ID_SQL))
         except BaseException as e:
-            _ = await self._transaction.__aexit__(type(e), e, e.__traceback__)
+            await self._roll_back(e)
             if isinstance(e, DB_CONNECTION_ERROR_TYPES):
                 raise _nothing_written(e) from e
             raise
         self._transaction_id = row["transaction_id"]
         return transaction
+
+    async def _roll_back(self, error: BaseException) -> None:
+        try:
+            _ = await self._transaction.__aexit__(type(error), error, error.__traceback__)
+        except Exception as rollback_error:  # noqa: BLE001  # Postgres ends it anyway, and `error` decides the retry
+            if rollback_error is not error:
+                verbose_db_logger.debug("Could not roll back a transaction that wrote nothing: %s", rollback_error)
 
     async def __aexit__(
         self,

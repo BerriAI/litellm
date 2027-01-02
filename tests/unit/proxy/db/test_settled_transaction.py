@@ -46,11 +46,13 @@ class _Database:
         begin_error: Exception | None = None,
         id_error: Exception | None = None,
         commit_error: Exception | None = None,
+        rollback_error: Exception | None = None,
     ) -> None:
         self._statuses = iter(statuses)
         self._begin_error: Final = begin_error
         self._id_error: Final = id_error
         self._commit_error: Final = commit_error
+        self._rollback_error: Final = rollback_error
         self.status_reads: tuple[tuple[object, ...], ...] = ()
         self.rolled_back = False
 
@@ -62,6 +64,8 @@ class _Database:
             yield _Transaction(self._id_error)
         except BaseException:
             self.rolled_back = True
+            if self._rollback_error is not None:
+                raise self._rollback_error
             raise
         if self._commit_error is not None:
             raise self._commit_error
@@ -183,6 +187,18 @@ async def test_a_connection_lost_before_the_first_write_may_be_retried(
 
     assert database.rolled_back is (step == "id_error")
     assert database.status_reads == ()
+
+
+@pytest.mark.parametrize("id_error", [_LOST, httpx.ConnectError("refused"), _DEADLOCK, ValueError("bad row")])
+@pytest.mark.asyncio
+async def test_a_failed_rollback_does_not_hide_that_nothing_was_written(id_error: Exception) -> None:
+    database: Final = _Database(id_error=id_error, rollback_error=httpx.ReadError("connection reset again"))
+
+    with pytest.raises(Exception) as raised:  # noqa: B017, PT011  # any type will do, the retry rule is what matters
+        await _run(database)
+
+    assert database.rolled_back
+    assert db_write_failure_is_requeue_safe(raised.value)
 
 
 @pytest.mark.asyncio
