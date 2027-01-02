@@ -167,7 +167,7 @@ describe("Artifacts page", () => {
     );
   });
 
-  it("lets an admin change only the maximum artifacts per user", async () => {
+  it("keeps a saved artifact limit when the list refreshes during a domain edit", async () => {
     const user = userEvent.setup();
     useAuthorizedMock.mockReturnValue({ userId: "admin", userRole: "Admin", accessToken: "test" });
     const listing = {
@@ -177,9 +177,19 @@ describe("Artifacts page", () => {
       viewer_policy: { allowed_link_domains: [], allowed_image_domains: [], allowed_data_origins: [] },
       artifact_capacity: { max_artifacts_per_user: 200, managed_by_config: false },
     };
+    const refresh = Promise.withResolvers<void>();
     vi.stubGlobal(
       "fetch",
-      vi.fn(async (request: Request) => (request.method === "GET" ? json(listing) : respond(request))),
+      vi.fn(async (request: Request) => {
+        if (request.method !== "GET") return respond(request);
+        if (!requests("PATCH").length) return json(listing);
+        await refresh.promise;
+        return json({
+          ...listing,
+          managed_viewer_fields: ["allowed_image_domains"],
+          artifact_capacity: { max_artifacts_per_user: 500, managed_by_config: false },
+        });
+      }),
     );
     renderPage();
     await user.click(await screen.findByRole("button", { name: "Artifact settings" }));
@@ -196,6 +206,17 @@ describe("Artifacts page", () => {
         { method: "PATCH", path: "/update/ui_settings", body: { artifact_max_per_user: 500 } },
       ]),
     );
+
+    await waitFor(() => expect(screen.queryByRole("dialog")).not.toBeInTheDocument());
+    await user.click(screen.getByRole("button", { name: "Artifact settings" }));
+    const reopened = within(await screen.findByRole("dialog"));
+    await user.click(reopened.getByRole("combobox", { name: "External links" }));
+    await user.click(await screen.findByRole("option", { name: "Any HTTPS destination" }));
+    refresh.resolve();
+    await reopened.findByText("Managed by config");
+    await user.click(reopened.getByRole("button", { name: "Save changes" }));
+    await waitFor(() => expect(requests("PATCH")).toHaveLength(2));
+    expect(requests("PATCH")[1].body).toEqual({ artifact_allowed_link_domains: ["*"] });
   });
 
   it.each([

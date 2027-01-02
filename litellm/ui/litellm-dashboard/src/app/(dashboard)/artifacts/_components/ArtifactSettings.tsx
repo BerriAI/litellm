@@ -115,7 +115,8 @@ function SettingsDialog({ policy, managed, capacity, onSaved, close }: Props & {
   const { t } = useTranslation();
   const form = useZodForm(artifactSettingsSchema, { defaultValues: toArtifactSettingsForm(policy) });
   const [links, images, data] = useWatch({ control: form.control, name: ["links", "images", "data"] });
-  const [capacityDraft, setCapacityDraft] = useState(() => capacity?.max_artifacts_per_user.toString() ?? "");
+  const [editedCapacity, setEditedCapacity] = useState<string>();
+  const capacityDraft = editedCapacity ?? capacity?.max_artifacts_per_user ?? "";
   const parsedCapacity = artifactCapacityValue.safeParse(Number(capacityDraft));
   const editableCapacity = capacity?.managed_by_config === false;
   const invalidCapacity = editableCapacity && !parsedCapacity.success;
@@ -164,7 +165,7 @@ function SettingsDialog({ policy, managed, capacity, onSaved, close }: Props & {
               min={1}
               step={1}
               value={capacityDraft}
-              onChange={(event) => setCapacityDraft(event.target.value)}
+              onChange={(event) => setEditedCapacity(event.target.value)}
               disabled={capacity.managed_by_config}
               aria-invalid={invalidCapacity}
               aria-describedby="artifact-capacity-help"
