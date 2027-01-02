@@ -6,7 +6,7 @@ import itertools
 import json
 import logging
 import re
-from collections.abc import AsyncIterator, Awaitable, Callable, Iterator, Mapping
+from collections.abc import AsyncIterator, Awaitable, Callable, Iterator, Mapping, Sequence
 from contextlib import AbstractAsyncContextManager, asynccontextmanager, contextmanager
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -25,8 +25,8 @@ import litellm
 from litellm._logging import verbose_proxy_logger
 from litellm._service_logger import ServiceTypes
 from litellm.constants import SPEND_ROLLUP_LOCK_TIMEOUT_MS
-from litellm.integrations.customer_budget_webhook import CustomerBudgetWebhook
 from litellm.integrations.custom_logger import CustomLogger
+from litellm.integrations.customer_budget_webhook import CustomerBudgetWebhook
 from litellm.litellm_core_utils.tool_fields import truncate_tool_name
 from litellm.llms.custom_httpx.http_handler import AsyncHTTPHandler
 from litellm.proxy._types import (
@@ -45,8 +45,6 @@ from litellm.proxy.db.db_spend_update_writer import (
     _SpendTableName,
     request_uses_spend_logs_ledger,
 )
-from litellm.proxy.spend_tracking.spend_logs_ledger_setting import capture_spend_logs_ledger_setting
-from litellm.types.proxy.auth.customer_hierarchy import CustomerHierarchyIds
 from litellm.proxy.db.db_transaction_queue.daily_spend_update_queue import DailySpendUpdateQueue
 from litellm.proxy.db.db_transaction_queue.redis_update_buffer import RedisUpdateBuffer
 from litellm.proxy.db.db_transaction_queue.spend_update_queue import SpendUpdateQueue
@@ -61,11 +59,13 @@ from litellm.proxy.spend_tracking.spend_event import (
     decode_spend_event,
     spend_event_callback_args,
 )
+from litellm.proxy.spend_tracking.spend_logs_ledger_setting import capture_spend_logs_ledger_setting
 from litellm.proxy.utils import ProxyLogging
 from litellm.responses.streaming_iterator import drain_logging_tasks
 from litellm.types.caching import RedisPipelineLpopOperation, RedisPipelineRpushOperation
+from litellm.types.proxy.auth.customer_hierarchy import CustomerHierarchyIds
 from litellm.types.utils import ModelResponse
-from tests.unit.proxy.db.fake_prisma_engine import engine_call
+from tests.unit.proxy.db.fake_prisma_engine import engine_call, transaction_query_raw, transaction_rows
 
 
 @pytest.fixture(autouse=True)
@@ -641,6 +641,9 @@ class _RecordingDb:
         if self._execute_raw is not None:
             return self._execute_raw()
         return len(args)
+
+    async def query_raw(self, query: str, *args: object) -> Sequence[object]:
+        return transaction_rows(query) or ()
 
     @asynccontextmanager
     async def _tx(self) -> AsyncIterator["_RecordingDb"]:
@@ -1301,6 +1304,7 @@ async def test_commit_spend_updates_to_db_increments_agent_spend():
     mock_transaction = AsyncMock()
     mock_transaction.__aenter__ = AsyncMock(return_value=mock_transaction)
     mock_transaction.__aexit__ = AsyncMock(return_value=False)
+    mock_transaction.query_raw = transaction_query_raw()
     mock_transaction.batch_ = MagicMock(
         return_value=AsyncMock(
             __aenter__=AsyncMock(return_value=mock_batcher),
@@ -1349,6 +1353,7 @@ async def test_commit_spend_updates_to_db_increments_every_customer_hierarchy_ta
     mock_transaction = AsyncMock()
     mock_transaction.__aenter__ = AsyncMock(return_value=mock_transaction)
     mock_transaction.__aexit__ = AsyncMock(return_value=False)
+    mock_transaction.query_raw = transaction_query_raw()
     mock_transaction.batch_ = MagicMock(
         return_value=AsyncMock(
             __aenter__=AsyncMock(return_value=mock_batcher),
@@ -1406,6 +1411,7 @@ async def test_committed_customer_budget_webhooks_include_scope_and_dedupe(
     batch: Final = MagicMock()
     transaction: Final = AsyncMock()
     transaction.__aenter__.return_value = transaction
+    transaction.query_raw = transaction_query_raw()
     transaction.batch_ = MagicMock(return_value=AsyncMock(__aenter__=AsyncMock(return_value=batch)))
     prisma: Final = MagicMock()
     prisma.db.tx.return_value = transaction
@@ -1564,6 +1570,7 @@ def _team_member_flush_fixtures() -> tuple[AsyncMock, MagicMock]:
     mock_transaction = AsyncMock()
     mock_transaction.__aenter__ = AsyncMock(return_value=mock_transaction)
     mock_transaction.__aexit__ = AsyncMock(return_value=False)
+    mock_transaction.query_raw = transaction_query_raw()
     mock_transaction.execute_raw = AsyncMock(return_value=1)
 
     mock_prisma_client = MagicMock()
@@ -2540,6 +2547,7 @@ async def test_commit_key_spend_updates_includes_last_active():
     mock_transaction = AsyncMock()
     mock_transaction.__aenter__ = AsyncMock(return_value=mock_transaction)
     mock_transaction.__aexit__ = AsyncMock(return_value=False)
+    mock_transaction.query_raw = transaction_query_raw()
     mock_transaction.batch_ = MagicMock(
         return_value=AsyncMock(
             __aenter__=AsyncMock(return_value=mock_batcher),
@@ -2618,6 +2626,7 @@ async def test_commit_spend_updates_to_db_increments_key_total_spend_alongside_s
     mock_transaction = AsyncMock()
     mock_transaction.__aenter__ = AsyncMock(return_value=mock_transaction)
     mock_transaction.__aexit__ = AsyncMock(return_value=False)
+    mock_transaction.query_raw = transaction_query_raw()
     mock_transaction.batch_ = MagicMock(
         return_value=AsyncMock(
             __aenter__=AsyncMock(return_value=mock_batcher),
@@ -3544,14 +3553,13 @@ async def test_commit_spend_updates_iterates_in_sorted_order(
     mock_transaction = AsyncMock()
     mock_transaction.__aenter__ = AsyncMock(return_value=mock_transaction)
     mock_transaction.__aexit__ = AsyncMock(return_value=False)
+    mock_transaction.query_raw = transaction_query_raw()
     mock_transaction.batch_ = MagicMock(
         return_value=AsyncMock(
             __aenter__=AsyncMock(return_value=mock_batcher),
             __aexit__=AsyncMock(return_value=False),
         )
     )
-
-    mock_transaction.query_raw = AsyncMock(return_value=[])
 
     mock_prisma_client = MagicMock()
     mock_prisma_client.db = MagicMock()
@@ -3915,12 +3923,17 @@ class _WindowSpendFakeBatcher:
 class _WindowSpendFakeDB:
     """Minimal prisma_client.db that records the raw statements it is handed."""
 
+    transaction_status: str | None = None
+
     def __init__(self, existing_rows=None):
         self.existing_rows = existing_rows or []
         self.query_raw_calls = []
         self.batcher = _WindowSpendFakeBatcher()
 
     async def query_raw(self, query, *args):
+        answer = transaction_rows(query, self.transaction_status)
+        if answer is not None:
+            return answer
         self.query_raw_calls.append((query, args))
         if "LiteLLM_BudgetWindowSpend" in query:
             return self.existing_rows
@@ -4186,6 +4199,90 @@ async def test_failed_daily_spend_commit_is_requeued_only_when_the_rows_are_prov
     assert db_writer.daily_spend_update_queue.update_queue.empty()
 
 
+def _server_closed_the_connection() -> PrismaDataError:
+    return PrismaDataError(
+        data={"user_facing_error": {"error_code": "P1017", "message": "Server has closed the connection."}}
+    )
+
+
+class _CommitReplyLostDB(_DailySpendFakeDB):
+    """Loses the reply to the first COMMIT of a daily upsert; Postgres kept the upsert only if it says so."""
+
+    def __init__(self, error: Exception, status: str | None) -> None:
+        super().__init__(failing_table=None)
+        self.transaction_status = status
+        self._errors = iter((error,))
+        self.kept: tuple[Statement, ...] = ()
+
+    @asynccontextmanager
+    async def _tx(self) -> AsyncIterator["_CommitReplyLostDB"]:
+        sent_before: Final = len(_daily_upserts(self, "LiteLLM_DailyUserSpend"))
+        yield self
+        sent: Final = tuple(_daily_upserts(self, "LiteLLM_DailyUserSpend")[sent_before:])
+        error: Final = next(self._errors, None) if sent else None
+        if error is None or self.transaction_status == "committed":
+            self.kept = (*self.kept, *sent)
+        if error is not None:
+            raise error
+
+
+@pytest.mark.parametrize(
+    "error",
+    [
+        pytest.param(httpx.ReadError("reset"), id="query engine connection reset"),
+        pytest.param(httpx.RemoteProtocolError("Server disconnected"), id="query engine died"),
+        pytest.param(_server_closed_the_connection(), id="postgres connection closed"),
+    ],
+)
+@pytest.mark.parametrize(
+    ("status", "times_kept"),
+    [
+        pytest.param("committed", 1, id="postgres says committed"),
+        pytest.param("aborted", 1, id="postgres says rolled back"),
+        pytest.param(None, 0, id="postgres no longer knows"),
+    ],
+)
+@pytest.mark.asyncio
+async def test_daily_spend_whose_commit_reply_was_lost_is_counted_exactly_once(
+    error: Exception, status: str | None, times_kept: int
+):
+    """Resending a batch that did commit counted its requests twice, and giving up one that did not lost them."""
+    db_writer = DBSpendUpdateWriter()
+    await db_writer.daily_spend_update_queue.add_update({"user-key": _daily_txn(user_id="user-1")})
+    db = _CommitReplyLostDB(error, status)
+    proxy_logging_obj = MagicMock()
+    proxy_logging_obj.failure_handler = AsyncMock()
+
+    for _ in range(2):
+        await db_writer._commit_spend_updates_to_db_without_redis_buffer(
+            prisma_client=_WindowSpendFakePrisma(db), n_retry_times=0, proxy_logging_obj=proxy_logging_obj
+        )
+
+    assert len(db.kept) == times_kept
+    assert db_writer.daily_spend_update_queue.update_queue.empty()
+
+
+@pytest.mark.asyncio
+async def test_daily_spend_whose_statement_reply_was_lost_lands_once_postgres_reports_the_rollback():
+    db_writer = DBSpendUpdateWriter()
+    await db_writer.daily_spend_update_queue.add_update({"user-key": _daily_txn(user_id="user-1")})
+    db = _DailySpendFakeDB(failing_table="LiteLLM_DailyUserSpend", failure=httpx.ReadError("reset"))
+    db.transaction_status = "aborted"
+    proxy_logging_obj = MagicMock()
+    proxy_logging_obj.failure_handler = AsyncMock()
+
+    await db_writer._commit_spend_updates_to_db_without_redis_buffer(
+        prisma_client=_WindowSpendFakePrisma(db), n_retry_times=0, proxy_logging_obj=proxy_logging_obj
+    )
+    db.failing_table = None
+    await db_writer._commit_spend_updates_to_db_without_redis_buffer(
+        prisma_client=_WindowSpendFakePrisma(db), n_retry_times=0, proxy_logging_obj=proxy_logging_obj
+    )
+
+    assert len(_daily_upserts(db, "LiteLLM_DailyUserSpend")) == 1
+    assert db_writer.daily_spend_update_queue.update_queue.empty()
+
+
 @pytest.mark.asyncio
 async def test_failed_daily_spend_commit_drops_only_the_batch_that_was_sent():
     """A tick holding more than one batch of 100 rows sends them one statement at a time, and
@@ -4364,6 +4461,9 @@ async def test_failed_per_entity_increment_from_redis_restores_only_what_may_sti
         async def execute_raw(self, query: str, *args: object) -> int:
             return 0
 
+        async def query_raw(self, query: str, *args: object) -> Sequence[object]:
+            return transaction_rows(query) or ()
+
         async def __aenter__(self):
             return self
 
@@ -4372,6 +4472,7 @@ async def test_failed_per_entity_increment_from_redis_restores_only_what_may_sti
 
     mock_prisma_client = MagicMock()
     mock_prisma_client.db.tx = MagicMock(return_value=_Transaction())
+    mock_prisma_client.db.query_raw = transaction_query_raw()
     proxy_logging_obj = MagicMock()
     proxy_logging_obj.failure_handler = AsyncMock()
 
@@ -4502,6 +4603,7 @@ async def test_commit_spend_updates_to_db_does_not_stamp_key_settings_updated_at
     mock_transaction = AsyncMock()
     mock_transaction.__aenter__ = AsyncMock(return_value=mock_transaction)
     mock_transaction.__aexit__ = AsyncMock(return_value=False)
+    mock_transaction.query_raw = transaction_query_raw()
     mock_transaction.batch_ = MagicMock(
         return_value=AsyncMock(
             __aenter__=AsyncMock(return_value=mock_batcher),
@@ -4765,7 +4867,7 @@ def _good_tx(mock_batcher):
     tx = AsyncMock()
     tx.__aenter__ = AsyncMock(return_value=tx)
     tx.__aexit__ = engine_call(False)
-    tx.query_raw = engine_call([])
+    tx.query_raw = transaction_query_raw()
     tx.batch_ = MagicMock(
         return_value=AsyncMock(
             __aenter__=AsyncMock(return_value=mock_batcher),
@@ -6298,7 +6400,9 @@ async def test_tag_batch_drained_from_redis_and_cancelled_while_committing_is_no
 
 
 class _CommitFailingDailySpendFakeDB(_CommittingDailySpendFakeDB):
-    """COMMIT leaves for the server but the reply comes back as a failure."""
+    """COMMIT leaves for the server, the reply is lost, and Postgres reports the transaction as rolled back."""
+
+    transaction_status = "aborted"
 
     @asynccontextmanager
     async def _tx(self) -> AsyncIterator["_CommitFailingDailySpendFakeDB"]:

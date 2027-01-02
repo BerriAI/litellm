@@ -1,6 +1,6 @@
 import math
-from contextlib import asynccontextmanager
 from collections.abc import Awaitable, Callable, Mapping, Sequence
+from contextlib import asynccontextmanager
 from datetime import datetime, timedelta, timezone
 from typing import Any, Final
 
@@ -20,6 +20,7 @@ from litellm.proxy.db.db_transaction_queue.window_spend_update_queue import (
     to_wire_payload,
 )
 from litellm.proxy.db.log_db_metrics import record_db_io
+from tests.unit.proxy.db.fake_prisma_engine import transaction_rows
 
 WINDOW_A = datetime(2026, 8, 1, tzinfo=timezone.utc)
 WINDOW_B = datetime(2026, 8, 31, tzinfo=timezone.utc)
@@ -54,6 +55,9 @@ class _FakeDB:
 
     async def query_raw(self, query: str, *args: Any) -> Sequence[Mapping[str, object]]:
         record_db_io()
+        answer = transaction_rows(query)
+        if answer is not None:
+            return answer
         self.query_raw_calls.append((query, args))
         return (next(self.committed_rows),) if "RETURNING" in query else self.existing_rows
 

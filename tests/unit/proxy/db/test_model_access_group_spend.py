@@ -12,6 +12,7 @@ from litellm.proxy.db.db_transaction_queue.daily_spend_update_queue import Daily
 from litellm.proxy.db.db_transaction_queue.redis_update_buffer import RedisUpdateBuffer
 from litellm.proxy.db.db_transaction_queue.spend_update_queue import SpendUpdateQueue
 from litellm.proxy.spend_tracking.spend_tracking_utils import get_request_model_access_groups
+from tests.unit.proxy.db.fake_prisma_engine import transaction_rows
 
 
 class _FakeRouter:
@@ -69,6 +70,9 @@ class _FakeTransaction:
 
     async def execute_raw(self, query: str, *args: object) -> int:
         return 0
+
+    async def query_raw(self, query: str, *args: object) -> Sequence[object]:
+        return transaction_rows(query) or ()
 
     async def __aenter__(self) -> "_FakeTransaction":
         return self

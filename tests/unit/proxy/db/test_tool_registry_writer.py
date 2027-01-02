@@ -28,6 +28,7 @@ from litellm.proxy.db.tool_registry_writer import (
     list_tools,
     update_tool_policy,
 )
+from tests.unit.proxy.db.fake_prisma_engine import open_transactions_on
 
 
 def _mock_row(**kwargs):
@@ -72,6 +73,7 @@ def _make_prisma(
     prisma.db.litellm_tooltable = MagicMock()
     prisma.db.litellm_tooltable.upsert = AsyncMock(return_value=upsert_return)
     prisma.db.execute_raw = AsyncMock(return_value=1)
+    open_transactions_on(prisma.db)
     prisma.db.litellm_tooltable.find_many = AsyncMock(return_value=find_many_rows if find_many_rows is not None else [])
     prisma.db.litellm_tooltable.find_unique = AsyncMock(return_value=find_unique_row)
     prisma.db.litellm_verificationtoken = MagicMock()
@@ -512,6 +514,7 @@ async def test_commit_with_redis_writes_every_workers_tools_in_one_statement_fro
     queue.add_update({"tool_name": "get_weather", "origin": "user_defined"})
     prisma_client = MagicMock()
     prisma_client.db.execute_raw = AsyncMock(return_value=2)
+    open_transactions_on(prisma_client.db)
     prisma_client.db.litellm_tooltable.upsert = AsyncMock()
 
     await commit_tool_discoveries(
@@ -545,6 +548,7 @@ async def test_commit_without_redis_writes_only_this_workers_tools_in_one_statem
     queue.add_update({"tool_name": "search", "origin": "user_defined"})
     prisma_client = MagicMock()
     prisma_client.db.execute_raw = AsyncMock(return_value=2)
+    open_transactions_on(prisma_client.db)
 
     await commit_tool_discoveries(
         prisma_client=prisma_client,
@@ -582,6 +586,7 @@ async def test_failed_tool_table_write_requeues_the_rows_only_when_they_provably
     queue.add_update({"tool_name": "get_weather", "origin": "user_defined"})
     prisma_client = MagicMock()
     prisma_client.db.execute_raw = AsyncMock(side_effect=failure)
+    open_transactions_on(prisma_client.db)
 
     await commit_tool_discoveries(
         prisma_client=prisma_client,
@@ -687,6 +692,7 @@ async def test_failed_write_without_redis_keeps_the_rows_in_the_queue_only_when_
     queue.add_update({"tool_name": "get_weather", "origin": "user_defined"})
     prisma_client = MagicMock()
     prisma_client.db.execute_raw = AsyncMock(side_effect=failure)
+    open_transactions_on(prisma_client.db)
 
     await commit_tool_discoveries(
         prisma_client=prisma_client,

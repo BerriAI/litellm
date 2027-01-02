@@ -7,6 +7,7 @@ from litellm.proxy._types import DailyTagSpendTransaction
 from litellm.proxy.db.db_spend_update_writer import DBSpendUpdateWriter
 from litellm.proxy.db.rollup_lock_timeout import rollup_lock_timeout_sql
 from litellm.proxy.utils import update_daily_tag_spend
+from tests.unit.proxy.db.fake_prisma_engine import transaction_query_raw
 
 
 @pytest.mark.asyncio
@@ -96,6 +97,7 @@ async def test_daily_tag_spend_retries_then_succeeds():
 
     prisma_client.db.execute_raw = AsyncMock(side_effect=execute_raw)
     prisma_client.db.tx.return_value.__aenter__.return_value.execute_raw = prisma_client.db.execute_raw
+    prisma_client.db.tx.return_value.__aenter__.return_value.query_raw = transaction_query_raw()
 
     daily_spend_transactions: dict[str, DailyTagSpendTransaction] = {
         "k": {

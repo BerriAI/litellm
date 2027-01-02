@@ -11,6 +11,7 @@ from litellm.litellm_core_utils.core_helpers import require_attributes
 from litellm.proxy._types import (
     DB_CONNECTION_ERROR_TYPES,
     DB_RETRY_SAFE_ERROR_TYPES,
+    DBTransactionOutcomeUnknownError,
     ProxyErrorTypes,
     ProxyException,
 )
@@ -868,6 +869,8 @@ def db_write_failure_is_requeue_safe(e: Exception) -> bool:
     """Whether a failed write provably never applied, so its rows can be sent again without double counting."""
     if isinstance(e, RustDatabaseFailure):
         return e.requeue_safe
+    if isinstance(e, DBTransactionOutcomeUnknownError):
+        return False
     if isinstance(e, DB_CONNECTION_ERROR_TYPES):
         return isinstance(e, DB_RETRY_SAFE_ERROR_TYPES)
     sqlstate: Final = PrismaDBExceptionHandler.postgres_sqlstate(e)

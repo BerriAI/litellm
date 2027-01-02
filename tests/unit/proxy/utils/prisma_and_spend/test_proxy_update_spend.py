@@ -19,6 +19,7 @@ import pytest
 import litellm.proxy.utils as utils_mod
 from litellm.proxy.db.spend_log_batching import spend_log_row_bytes
 from litellm.proxy.utils import PrismaClient, ProxyUpdateSpend, enqueue_spend_logs
+from tests.unit.proxy.db.fake_prisma_engine import transaction_query_raw
 
 
 @pytest.fixture(autouse=True)
@@ -47,6 +48,7 @@ async def test_update_end_user_spend_upserts_each_end_user(
     batcher.litellm_endusertable.upsert = MagicMock()
     transaction = MagicMock()
     transaction.batch_ = lambda: _AsyncCM(batcher)
+    transaction.query_raw = transaction_query_raw()
     mock_prisma_client.db.tx = lambda timeout: _AsyncCM(transaction)
 
     proxy_logging = MagicMock()
@@ -87,6 +89,7 @@ async def test_update_end_user_spend_retries_on_connect_error(
     original exception bubbles up via ``_raise_failed_update_spend_exception``.
     """
     import httpx
+
     import litellm.proxy.utils as utils_mod
 
     sleeps: list[float] = []
@@ -181,6 +184,7 @@ async def test_update_end_user_spend_retries_on_deadlock_then_commits(
     batcher.litellm_endusertable.upsert = MagicMock()
     transaction = MagicMock()
     transaction.batch_ = lambda: _AsyncCM(batcher)
+    transaction.query_raw = transaction_query_raw()
     mock_prisma_client.db.tx = MagicMock(side_effect=[_failing_tx(_end_user_deadlock_error()), _AsyncCM(transaction)])
 
     proxy_logging = MagicMock()
@@ -351,6 +355,7 @@ async def test_update_spend_logs_failure_raises_after_retries(
     via ``_raise_failed_update_spend_exception``.
     """
     import httpx
+
     import litellm.proxy.utils as utils_mod
 
     async def _fake_sleep(_: float) -> None:

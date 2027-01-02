@@ -29,6 +29,7 @@ from litellm.proxy.db.exception_handler import (
     call_with_db_reconnect_retry,
     db_write_never_sent,
 )
+from litellm.proxy.db.settled_transaction import SPEND_TRANSACTION_TIMEOUT, SettledTransaction
 from litellm.proxy.db.spend_log_tool_index import tool_name_fits_index
 from litellm.proxy.db.tool_table_bulk_upsert import build_tool_bulk_upsert, tool_upsert_chunks
 from litellm.repositories.object_permission_repository import ObjectPermissionRepository
@@ -142,8 +143,11 @@ async def _write_tool_chunk(
 ) -> bool:
     sql, params = build_tool_bulk_upsert(rows)
     try:
-        async with db_span("commit_tool_discoveries", "LiteLLM_ToolTable"):
-            await prisma_client.db.execute_raw(sql, *params)  # pyright: ignore[reportAny]  # untyped prisma client
+        async with (
+            db_span("commit_tool_discoveries", "LiteLLM_ToolTable"),
+            SettledTransaction(prisma_client, prisma_client.db.tx(timeout=SPEND_TRANSACTION_TIMEOUT)) as transaction,
+        ):
+            _ = await transaction.execute_raw(sql, *params)
     except Exception as e:  # noqa: BLE001  # a failed statement must not stop the remaining chunks
         if can_requeue(e):
             verbose_db_logger.warning("Tool discovery - retrying %d tool rows next tick. Error: %s", len(rows), e)
