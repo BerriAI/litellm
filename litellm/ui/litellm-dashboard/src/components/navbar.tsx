@@ -67,7 +67,7 @@ const Navbar: React.FC<NavbarProps> = ({
   return (
     <nav className="sticky top-0 z-chrome border-b border-border bg-card">
       <div className="w-full">
-        <div className={cn("flex h-14 items-center px-4", isPublicPage && "gap-4 sm:px-6")}>
+        <div className={cn("flex h-14 min-w-0 items-center px-2 sm:px-4", isPublicPage && "gap-4 sm:px-6")}>
           <div className="flex shrink-0 items-center">
             {onToggleSidebar && (
               <button
@@ -90,7 +90,7 @@ const Navbar: React.FC<NavbarProps> = ({
                 <div className="relative">
                   <div
                     className={cn(
-                      "flex h-10 max-w-48 items-center justify-center overflow-hidden",
+                      "flex h-10 max-w-20 items-center justify-center overflow-hidden lg:max-w-48",
                       isPublicPage && "h-8 max-w-36 sm:h-10 sm:max-w-48",
                     )}
                   >
@@ -109,7 +109,7 @@ const Navbar: React.FC<NavbarProps> = ({
                 </div>
               </Link>
               {version && (
-                <div className="relative">
+                <div className="relative hidden lg:block">
                   {!disableBouncingIcon && (
                     <span
                       className="absolute -left-2 -top-1 animate-bounce text-lg"
@@ -137,12 +137,12 @@ const Navbar: React.FC<NavbarProps> = ({
           {publicNavigation}
 
           {!isPublicPage && (
-            <div className="ml-4 flex shrink-0 items-center border-l border-border pl-4">
-              <ViewSwitcher />
+            <div className="ml-2 flex min-w-0 flex-1 items-center border-l border-border pl-2 lg:ml-4 lg:flex-none lg:shrink-0 lg:pl-4">
+              <ViewSwitcher className="min-w-0 max-w-full px-2 lg:max-w-[220px] lg:px-3" />
             </div>
           )}
 
-          <div className="ml-auto flex min-w-0 flex-1 items-center justify-end gap-4">
+          <div className="ml-auto flex shrink-0 items-center justify-end gap-2 lg:min-w-0 lg:flex-1 lg:gap-4">
             {showWorkerSwitch && (
               <div className="flex shrink-0 items-center">
                 <WorkerDropdown onWorkerSwitch={handleWorkerSwitch} />
@@ -151,20 +151,20 @@ const Navbar: React.FC<NavbarProps> = ({
 
             <nav
               aria-label={t("shell.navbar.productDocs")}
-              className={`flex min-w-0 items-center gap-2 ${showWorkerSwitch ? "border-l border-border pl-4" : ""}`}
+              className={`hidden min-w-0 items-center gap-2 lg:flex ${showWorkerSwitch ? "border-l border-border pl-4" : ""}`}
             >
               <DocsLink />
               <BlogDropdown />
             </nav>
 
             {!hideCommunityLinks && (
-              <div className="hidden shrink-0 items-center border-l border-border pl-4 sm:flex">
+              <div className="hidden shrink-0 items-center border-l border-border pl-4 lg:flex">
                 <CommunityEngagementButtons />
               </div>
             )}
 
             {!isPublicPage && (
-              <div className="flex shrink-0 items-center border-l border-border pl-4">
+              <div className="flex shrink-0 items-center lg:border-l lg:border-border lg:pl-4">
                 <div className="flex items-center gap-0.5 rounded-lg bg-muted px-1 py-0 transition-colors hover:bg-accent">
                   <ThemeToggle />
                   <span className="mx-0.5 h-6 w-px shrink-0 bg-border" aria-hidden />

@@ -155,6 +155,21 @@ describe("Navbar", () => {
     expect(screen.getByRole("button", { name: /open account menu/i })).toBeInTheDocument();
   });
 
+  it("should keep workspace navigation shrinkable in the header on narrow viewports", () => {
+    renderWithProviders(<Navbar {...defaultProps} />);
+
+    const switcher = screen.getByRole("button", { name: "Switch workspace, current: AI Gateway" });
+    expect(switcher).toHaveClass("min-w-0", "max-w-full");
+    expect(switcher.parentElement).toHaveClass("min-w-0", "flex-1");
+    expect(within(switcher).getByText("AI Gateway")).toHaveClass("min-w-0", "truncate");
+
+    const logoFrame = screen.getByAltText("LiteLLM Brand").parentElement;
+    expect(logoFrame).toHaveClass("max-w-20", "lg:max-w-48");
+
+    const productNav = screen.getByRole("navigation", { name: "Product documentation" });
+    expect(productNav).toHaveClass("hidden", "lg:flex");
+  });
+
   it("should link the logo to the UI home route rather than the proxy origin", () => {
     renderWithProviders(<Navbar {...defaultProps} />);
 
