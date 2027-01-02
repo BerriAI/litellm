@@ -1,4 +1,5 @@
-from collections.abc import Mapping, Sequence
+from collections.abc import Awaitable, Callable, Mapping, Sequence
+from functools import partial
 from types import MappingProxyType
 from typing import (
     TYPE_CHECKING,
@@ -26,10 +27,7 @@ from litellm.proxy.auth.user_api_key_auth import user_api_key_auth
 from litellm.proxy.common_request_processing import ProxyBaseLLMRequestProcessing
 from litellm.proxy.common_utils.http_parsing_utils import read_raw_json_body
 from litellm.proxy.common_utils.registry_read_through import register_created_vector_store_index
-from litellm.proxy.litellm_pre_call_utils import (
-    drop_client_set_user_api_key_fields,
-    drop_client_set_user_api_key_metadata_fields,
-)
+from litellm.proxy.litellm_pre_call_utils import add_litellm_data_to_request
 from litellm.proxy.route_llm_request import JSON_OBJECT_ADAPTER
 from litellm.proxy.utils import jsonify_object
 from litellm.proxy.vector_store_endpoints.utils import (
@@ -49,6 +47,7 @@ from litellm.vector_stores.vector_store_registry import VectorStoreIndexRegistry
 
 if TYPE_CHECKING:
     from litellm import Router
+    from litellm.proxy.utils import ProxyLogging
 
 router: Final = APIRouter()
 
@@ -60,7 +59,7 @@ class _CreatesManagedVectorStores(Protocol):
         self,
         create_request: Mapping[str, object],
         llm_router: "Router",
-        target_model_names_list: Sequence[object],
+        target_model_names_list: Sequence[str],
         litellm_parent_otel_span: object,
         user_api_key_dict: UserAPIKeyAuth,
     ) -> object: ...
@@ -74,6 +73,52 @@ BLOCKED_QUERY_EMBEDDING_SELECTION_PARAMS: Final = frozenset(
         "litellm_credential_name",
     }
 )
+
+
+def _model_names(target_model_names: object) -> Sequence[str] | None:
+    if isinstance(target_model_names, str):
+        return [name.strip() for name in target_model_names.split(",")]
+    names: Final = as_object_list(target_model_names)
+    if names is None:
+        return None
+    model_names: Final = [name for name in names if isinstance(name, str)]
+    return model_names if len(model_names) == len(names) else None
+
+
+def _managed_vector_store_create(
+    target_model_names: object,
+    proxy_logging_obj: "ProxyLogging",
+    llm_router: "Router | None",
+    user_api_key_dict: UserAPIKeyAuth,
+) -> Callable[..., Awaitable[object]] | None:
+    if not target_model_names:
+        return None
+    target_model_names_list: Final = _model_names(target_model_names)
+    if target_model_names_list is None:
+        raise HTTPException(
+            status_code=400,
+            detail="target_model_names must be a comma-separated string or list of model names",
+        )
+    managed_vector_stores: Final = proxy_logging_obj.get_proxy_hook("managed_vector_stores")
+    if managed_vector_stores is None:
+        raise HTTPException(
+            status_code=500,
+            detail="Managed vector stores not configured. Please ensure the proxy is initialized with database support.",
+        )
+    if llm_router is None:
+        raise HTTPException(
+            status_code=500,
+            detail="LLM Router not initialized. Ensure models are added to proxy.",
+        )
+    return partial(
+        require_attributes(
+            managed_vector_stores, _CreatesManagedVectorStores, "acreate_vector_store"
+        ).acreate_vector_store,
+        llm_router=llm_router,
+        target_model_names_list=target_model_names_list,
+        litellm_parent_otel_span=user_api_key_dict.parent_otel_span,
+        user_api_key_dict=user_api_key_dict,
+    )
 
 
 def reject_caller_embedding_selection_params(payload: Mapping[str, object], source: str) -> None:
@@ -318,7 +363,7 @@ async def vector_store_create(
         select_data_generator,
         user_api_base,
         user_max_tokens,
-        user_model,
+        user_model_view,
         user_request_timeout,
         user_temperature,
         version,
@@ -327,57 +372,34 @@ async def vector_store_create(
     data: Final = cast(  # cast-ok: a JSON request body has string keys
         "dict[str, object]", await read_request_body(request=request)
     )
+    settings: Final = cast("dict[str, object]", general_settings)  # cast-ok: the proxy config dict has string keys
     data[VECTOR_STORE_CALLER_METADATA_KWARG] = callers_metadata_snapshot(
         await read_raw_json_body(request), VectorStoreWriteBody.model_validate(data)
     )
 
     # Check for target_model_names parameter
-    target_model_names: Final = _DECODED_JSON.validate_python(data.pop("target_model_names", None))
-
-    if target_model_names:
-        # Use managed vector stores for multi-model support
-        target_model_names_list: Final = (
-            [m.strip() for m in target_model_names.split(",")]
-            if isinstance(target_model_names, str)
-            else as_object_list(target_model_names)
-        )
-        if target_model_names_list is None:
-            raise HTTPException(
-                status_code=400,
-                detail="target_model_names must be a comma-separated string or list of model names",
-            )
-
-        # Get managed vector stores hook
-        managed_vector_stores: Final = proxy_logging_obj.get_proxy_hook("managed_vector_stores")
-        if managed_vector_stores is None:
-            raise HTTPException(
-                status_code=500,
-                detail="Managed vector stores not configured. Please ensure the proxy is initialized with database support.",
-            )
-
-        if llm_router is None:
-            raise HTTPException(
-                status_code=500,
-                detail="LLM Router not initialized. Ensure models are added to proxy.",
-            )
-
-        drop_client_set_user_api_key_fields(data)
-        drop_client_set_user_api_key_metadata_fields(data)
-        # Create vector store across multiple models
-        response: Final = await require_attributes(
-            managed_vector_stores, _CreatesManagedVectorStores, "acreate_vector_store"
-        ).acreate_vector_store(
-            create_request=decoded_json_object(_DECODED_JSON.validate_python(data)),
-            llm_router=llm_router,
-            target_model_names_list=target_model_names_list,
-            litellm_parent_otel_span=user_api_key_dict.parent_otel_span,
-            user_api_key_dict=user_api_key_dict,
-        )
-
-        return response
-
-    processor: Final = ProxyBaseLLMRequestProcessing(data=data)
+    managed_create: Final = _managed_vector_store_create(
+        _DECODED_JSON.validate_python(data.pop("target_model_names", None)),
+        proxy_logging_obj,
+        llm_router,
+        user_api_key_dict,
+    )
+    processor: Final = ProxyBaseLLMRequestProcessing(data=data, route_type="avector_store_create")
     try:
+        if managed_create is not None:
+            prepared_request: Final = _DECODED_JSON.validate_python(
+                await add_litellm_data_to_request(
+                    data=data,
+                    request=request,
+                    user_api_key_dict=user_api_key_dict,
+                    proxy_config=proxy_config,
+                    general_settings=settings,
+                    version=version,
+                    route_type="avector_store_create",
+                )
+            )
+            processor.route_type_sent_to_provider = "avector_store_create"
+            return await managed_create(create_request=decoded_json_object(prepared_request))
         return await processor.base_process_llm_request(
             request=request,
             fastapi_response=fastapi_response,
@@ -385,11 +407,11 @@ async def vector_store_create(
             route_type="avector_store_create",
             proxy_logging_obj=proxy_logging_obj,
             llm_router=llm_router,
-            general_settings=general_settings,
+            general_settings=settings,
             proxy_config=proxy_config,
             select_data_generator=select_data_generator,
             model=None,
-            user_model=user_model,
+            user_model=user_model_view(),
             user_temperature=user_temperature,
             user_request_timeout=user_request_timeout,
             user_max_tokens=user_max_tokens,

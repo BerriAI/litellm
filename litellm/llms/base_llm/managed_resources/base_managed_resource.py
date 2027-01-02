@@ -12,7 +12,7 @@ from pydantic import TypeAdapter
 
 from litellm import verbose_logger
 from litellm._internal_context import with_service_target
-from litellm.litellm_core_utils.core_helpers import require_attributes
+from litellm.litellm_core_utils.core_helpers import as_str_mapping, require_attributes
 from litellm.llms.base_llm.managed_resources.isolation import (
     build_list_page,
     build_owner_filter,
@@ -44,6 +44,22 @@ else:
 ResourceObjectType = TypeVar("ResourceObjectType")
 
 _UNTYPED_VALUE: Final = TypeAdapter(object)
+_ROUTER_STAMPED_METADATA_BUCKETS: Final = ("metadata", "litellm_metadata")
+
+
+def _own_metadata_buckets(request_data: Mapping[str, object]) -> Mapping[str, object]:
+    return {
+        bucket: dict(fields)
+        for bucket in _ROUTER_STAMPED_METADATA_BUCKETS
+        if (fields := as_str_mapping(request_data.get(bucket))) is not None
+    }
+
+
+def _per_model_request(request_data: Mapping[str, object]) -> Mapping[str, object]:
+    return {
+        **{field: value for field, value in request_data.items() if field != "model"},
+        **_own_metadata_buckets(request_data),
+    }
 
 
 @runtime_checkable
@@ -393,7 +409,7 @@ class BaseManagedResource(ABC, Generic[ResourceObjectType]):
             individual_response = await self.create_resource_for_model(
                 llm_router=llm_router,
                 model=model,
-                request_data=request_data,
+                request_data=dict(_per_model_request(request_data)),
                 litellm_parent_otel_span=litellm_parent_otel_span,
             )
             responses.append(individual_response)

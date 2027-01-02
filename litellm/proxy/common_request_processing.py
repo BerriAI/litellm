@@ -259,6 +259,7 @@ from litellm.proxy.common_utils.sse_keepalive import (
     seal_open_sse_frame,
     wrap_sse_stream_with_keepalive_pings,
 )
+from litellm.proxy.db.exception_handler import PrismaDBExceptionHandler
 from litellm.proxy.dd_span_tagger import DDSpanTagger
 from litellm.proxy.guardrails.auto_router_compression import arm_pre_call as _arm_auto_router_compression
 from litellm.proxy.guardrails.latency_added import CallBeside
@@ -6330,6 +6331,12 @@ class ProxyBaseLLMRequestProcessing:
                 status_code=http_status_error.response.status_code,
                 detail={"error": redact_internal_details_from_client_message(error_text)},
                 headers=response_headers,
+            )
+        if PrismaDBExceptionHandler.is_database_outage_in_chain(failure):
+            raise _with_notice_when_created(
+                PrismaDBExceptionHandler.service_unavailable_proxy_exception(failure, headers=response_headers),
+                e,
+                created,
             )
         error_msg: Final = f"{failure}"
         # Extract status_code from the exception if it carries one.

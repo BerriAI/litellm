@@ -64,6 +64,7 @@ _STATEMENT_TIMEOUT_SQLSTATE: Final = "57014"
 _REJECTED_ROW_SQLSTATE_CLASSES: Final = frozenset({"22", "23", "54"})
 _REFUSED_WRITE_SQLSTATE_CLASSES: Final = frozenset({"22", "23", "25", "42", "53", "54", "55"})
 _STATEMENT_TIMEOUT_PHRASE: Final = "canceling statement due to statement timeout"
+_STALE_PLAN_PHRASE: Final = "cached plan must not change result type"
 
 
 def exception_chain(e: BaseException) -> Iterator[BaseException]:
@@ -489,6 +490,15 @@ class PrismaDBExceptionHandler:
         return _STATEMENT_TIMEOUT_PHRASE in str(e).lower()
 
     @staticmethod
+    def is_stale_plan_error(e: Exception) -> bool:
+        try:
+            import prisma
+        except ImportError:
+            return False
+
+        return isinstance(e, _exception_types(prisma.errors.PrismaError)) and _STALE_PLAN_PHRASE in str(e).lower()
+
+    @staticmethod
     def postgres_sqlstate(e: Exception) -> str | None:
         """The SQLSTATE Postgres attached to a failed statement, as prisma surfaces it, or None."""
         try:
@@ -592,7 +602,7 @@ class PrismaDBExceptionHandler:
             return True
         if PrismaDBExceptionHandler.is_prisma_engine_internal_error(e):
             return True
-        if "cached plan must not change result type" in str(e).lower():
+        if PrismaDBExceptionHandler.is_stale_plan_error(e):
             return True
 
         # OSError already covers ConnectionError and (Py3.3+) TimeoutError.
@@ -646,12 +656,13 @@ class PrismaDBExceptionHandler:
         )
 
     @staticmethod
-    def service_unavailable_proxy_exception(e: Exception) -> ProxyException:
+    def service_unavailable_proxy_exception(e: Exception, headers: Mapping[str, str] | None = None) -> ProxyException:
         return ProxyException(
             message=PrismaDBExceptionHandler.database_unavailable_message(e),
             type=ProxyErrorTypes.no_db_connection,
             param=None,
             code=HTTPStatus.SERVICE_UNAVAILABLE.value,
+            headers=None if headers is None else dict(headers),
         )
 
     @staticmethod

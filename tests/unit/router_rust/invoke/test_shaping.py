@@ -1,7 +1,9 @@
 from collections.abc import Mapping
 from typing import Final
 
+import httpx
 import pytest
+import respx
 
 import litellm
 from litellm.exceptions import BadRequestError
@@ -247,6 +249,21 @@ async def test_the_request_api_key_goes_through_when_it_overrides_nothing_blank(
 
     (call,) = host.calls_to("acompletion")
     assert call.kwargs["api_key"] == sent
+
+
+@pytest.mark.asyncio
+async def test_a_caller_key_on_a_vector_store_create_runs_on_the_callers_key(
+    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    upstream: Final = respx_mock.post("https://api.openai.com/v1/vector_stores").mock(
+        return_value=httpx.Response(200, json={"id": "vs_caller", "object": "vector_store", "created_at": 0})
+    )
+    router: Final = litellm.Router(model_list=[_deployment(api_key=_CONFIGURED)], num_retries=0)
+
+    await router.avector_store_create(model="a", name="docs", api_key="caller-key")
+
+    assert upstream.calls.last.request.headers["authorization"] == "Bearer caller-key"
 
 
 @pytest.mark.parametrize("blank", [None, ""])

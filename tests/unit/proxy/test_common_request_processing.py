@@ -237,6 +237,25 @@ async def test_a_raw_provider_error_reads_its_body_by_the_declared_charset() -> 
     assert raised.value.detail == {"error": body}
 
 
+@pytest.mark.asyncio
+async def test_a_provider_error_that_quotes_a_database_error_keeps_its_own_status() -> None:
+    error: Final = litellm.BadRequestError(
+        message="OpenAIException - Unrecognized request argument supplied: cached plan must not change result type",
+        model="gpt-5.5",
+        llm_provider="openai",
+    )
+
+    with pytest.raises(ProxyException) as raised:
+        await ProxyBaseLLMRequestProcessing(data={}).handle_llm_api_exception(
+            e=error,
+            user_api_key_dict=ProxyUserAPIKeyAuth(api_key="sk-test"),
+            proxy_logging_obj=ProxyLogging(user_api_key_cache=DualCache()),
+        )
+
+    assert raised.value.code == "400"
+    assert raised.value.type != "no_db_connection"
+
+
 def test_attach_guardrail_information_copies_recorded_entries_onto_model_response():
     recorded = [
         {"guardrail_name": "first", "guardrail_status": "success"},

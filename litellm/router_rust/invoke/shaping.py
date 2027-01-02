@@ -538,7 +538,7 @@ def _clientside_deployment(
         litellm_params=litellm_params, request_kwargs=dict(kwargs)
     )
     metadata_variable_name: Final = get_router_metadata_variable_name(function_name=function_name)
-    model_group: Final = as_dict(kwargs.get(metadata_variable_name)).get("model_group")
+    model_group: Final = as_dict(kwargs.get(metadata_variable_name)).get("model_group") or deployment.get("model_name")
     model_id: Final = generate_deployment_id(model_group, dynamic_litellm_params)  # pyright: ignore[reportArgumentType, reportUnknownArgumentType]  # the group as the request carries it
     original_model_id: Final = model_info.get("id")
     model_info["id"] = model_id

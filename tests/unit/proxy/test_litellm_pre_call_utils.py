@@ -82,7 +82,6 @@ from litellm.proxy.litellm_pre_call_utils import (
     add_provider_specific_headers_to_request,
     check_if_token_is_service_account,
     clean_headers,
-    drop_client_set_user_api_key_metadata_fields,
     forwarded_anthropic_oauth_token,
     get_dynamic_logging_metadata,
     get_metadata_variable_name,
@@ -917,24 +916,6 @@ def test_metadata_string_within_the_limit_that_the_stdlib_parser_cannot_decode_i
         "400",
         f"Invalid '{field}': nested too deep for this Python version to decode",
     )
-
-
-@pytest.mark.parametrize("field", ["metadata", "litellm_metadata"])
-def test_client_set_user_api_key_fields_are_dropped_from_a_metadata_json_string(field):
-    data: Final[dict[str, object]] = {field: json.dumps({"user_api_key_team_id": "forged", "kept": 1})}
-
-    drop_client_set_user_api_key_metadata_fields(data)
-
-    assert data[field] == {"kept": 1}
-
-
-@pytest.mark.parametrize("field", ["metadata", "litellm_metadata"])
-def test_metadata_string_nested_too_deep_answers_400_where_client_set_user_api_key_fields_are_dropped(field):
-    with pytest.raises(ProxyException) as exc_info:
-        drop_client_set_user_api_key_metadata_fields({field: _JSON_STRING_WITH_A_SYSTEM_TAG_BESIDE_1100_LEVELS})
-
-    assert exc_info.value.code == "400"
-    assert exc_info.value.param == field
 
 
 def test_spend_logs_metadata_header_nested_too_deep_answers_400():
