@@ -98,12 +98,16 @@ from litellm.llms.base_llm.chat.transformation import REQUEST_PARAMS, BaseConfig
 from litellm.types.llms.anthropic import (
     ANTHROPIC_ADVISOR_TOOL_TYPE,
     ANTHROPIC_BETA_HEADER_VALUES,
+    ANTHROPIC_CODE_EXECUTION_RESULT_TYPES,
+    ANTHROPIC_CODE_EXECUTION_TOOL_NAMES,
     ANTHROPIC_HOSTED_TOOLS,
     ANTHROPIC_TOOL_SEARCH_TOOL_TYPES,
+    CODE_EXECUTION_POSITIONS_FIELD,
     CONTAINER_UPLOAD_CODE_EXECUTION_TYPE,
     FIRST_PARTY_ANTHROPIC_API_PROVIDERS,
     AllAnthropicPassThroughMessageValues,
     AllAnthropicToolsValues,
+    AnthropicCodeExecutionPosition,
     AnthropicCodeExecutionTool,
     AnthropicComputerTool,
     AnthropicHostedTools,
@@ -264,6 +268,60 @@ def _written_after_text(
             yield {**block, "text_offset": written}
         else:
             yield {**block, "text_offset": written}
+
+
+def _is_thinking_block(block: Mapping[str, object]) -> bool:
+    return block.get("type") in ("thinking", "redacted_thinking")
+
+
+def _is_server_tool_block(block: Mapping[str, object]) -> bool:
+    block_type: Final = block.get("type")
+    return block_type == "server_tool_use" or (isinstance(block_type, str) and block_type.endswith("_tool_result"))
+
+
+def _code_execution_step_id(block: Mapping[str, object]) -> str | None:
+    match block:
+        case {"type": "server_tool_use", "id": str() as step_id, "name": str() as name} if (
+            name in ANTHROPIC_CODE_EXECUTION_TOOL_NAMES
+        ):
+            return step_id
+        case {"type": str() as block_type, "tool_use_id": str() as step_id} if (
+            block_type in ANTHROPIC_CODE_EXECUTION_RESULT_TYPES
+        ):
+            return step_id
+        case _:
+            return None
+
+
+def _code_execution_positions(completion_response: Mapping[str, object]) -> tuple[AnthropicCodeExecutionPosition, ...]:
+    """
+    Where each code execution step's call and result sit in a reply. A call
+    written beside a client tool call runs only once the client answers, and its
+    result opens the next reply, so a step may have only one of the two here,
+    and the absent one takes the other's place.
+    """
+    content: Final = tuple(filter(None, map(as_str_mapping, as_object_list(completion_response.get("content")) or ())))
+    text_before: Final = tuple(accumulate(content, _text_length_through, initial=0))
+    thinking_before: Final = tuple(accumulate((int(_is_thinking_block(block)) for block in content), initial=0))
+    server_blocks_before: Final = tuple(accumulate((int(_is_server_tool_block(block)) for block in content), initial=0))
+    step_of_block: Final = tuple(map(_code_execution_step_id, content))
+    is_call: Final = tuple(block.get("type") == "server_tool_use" for block in content)
+    call_at: Final = {step: index for index, step in enumerate(step_of_block) if step is not None and is_call[index]}
+    result_at: Final = {
+        step: index for index, step in enumerate(step_of_block) if step is not None and not is_call[index]
+    }
+    return tuple(
+        AnthropicCodeExecutionPosition(
+            id=step,
+            text_offset=text_before[call_at.get(step, result_at.get(step, 0))],
+            thinking_offset=thinking_before[call_at.get(step, result_at.get(step, 0))],
+            block_offset=server_blocks_before[call_at.get(step, result_at.get(step, 0))],
+            result_text_offset=text_before[result_at.get(step, call_at.get(step, 0))],
+            result_thinking_offset=thinking_before[result_at.get(step, call_at.get(step, 0))],
+            result_block_offset=server_blocks_before[result_at.get(step, call_at.get(step, 0))],
+        )
+        for step in dict.fromkeys(step for step in step_of_block if step is not None)
+    )
 
 
 def _iteration_tokens(iteration: Mapping[str, object], field: str) -> int:
@@ -3044,6 +3102,7 @@ class AnthropicConfig(AnthropicModelInfo, BaseConfig):
             anthropic_messages_pt,
             awaits_code_execution_result,
             replayed_container_id,
+            with_code_steps_in_written_order,
             with_reasoning_content_as_thinking_block,
         )
         from litellm.llms.anthropic.messages.native.utils import renames_tool_use_ids_up_front
@@ -3190,7 +3249,7 @@ class AnthropicConfig(AnthropicModelInfo, BaseConfig):
             translation: Final = translated_without_malformed_thinking_blocks(
                 lambda turns: anthropic_messages_pt(
                     model=model,
-                    messages=list(self._with_pdf_links_formatted(turns)),
+                    messages=list(self._with_pdf_links_formatted(with_code_steps_in_written_order(turns))),
                     llm_provider=self._resolved_provider,
                     drop_params=drop_params,
                     rewrites_tool_use_ids=rewrites_tool_use_ids,
@@ -3989,6 +4048,10 @@ class AnthropicConfig(AnthropicModelInfo, BaseConfig):
 
         if tool_results is not None:
             provider_specific_fields["tool_results"] = tool_results
+
+        code_execution_positions: Final = _code_execution_positions(completion_response)
+        if code_execution_positions:
+            provider_specific_fields[CODE_EXECUTION_POSITIONS_FIELD] = list(code_execution_positions)
 
         container: Final = completion_response.get("container")
         container_fields: Final[Mapping[str, object] | None] = container if isinstance(container, dict) else None

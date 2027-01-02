@@ -54,6 +54,10 @@ from litellm.llms.custom_httpx.http_handler import (
 )
 from litellm.llms.custom_httpx.sse_lines import aiter_sse_lines, iter_sse_lines
 from litellm.types.llms.anthropic import (
+    ANTHROPIC_CODE_EXECUTION_RESULT_TYPES,
+    ANTHROPIC_CODE_EXECUTION_TOOL_NAMES,
+    CODE_EXECUTION_POSITIONS_FIELD,
+    AnthropicCodeExecutionPosition,
     ContentBlockDelta,
     ContentBlockStart,
     ContentBlockStop,
@@ -1139,6 +1143,13 @@ class _TextOffset(TypedDict, total=False):
     text_offset: ReadOnly[int]
 
 
+@dataclass(frozen=True, slots=True)
+class _WrittenAt:
+    text_offset: int
+    thinking_offset: int
+    block_offset: int
+
+
 class ModelResponseIterator:
     def __init__(
         self,
@@ -1218,6 +1229,10 @@ class ModelResponseIterator:
         self._current_server_tool_name: str = ""
         self._server_tool_calls: tuple[_StreamedServerToolCall, ...] = ()
         self._container_id: object = None
+        self._server_tool_use_starts: Mapping[str, _WrittenAt] = MappingProxyType({})
+        self._code_execution_positions: tuple[AnthropicCodeExecutionPosition, ...] = ()
+        self._code_call_ids: tuple[str, ...] = ()
+        self._server_tool_blocks_started: int = 0
 
     @property
     def accumulated_json(self) -> str:
@@ -1447,6 +1462,53 @@ class ModelResponseIterator:
             tool_name=tool_name,
         )
 
+    def _written_so_far(self) -> _WrittenAt:
+        written_at: Final = _WrittenAt(
+            text_offset=self._streamed_text_length + len(self._held_prose),
+            thinking_offset=self.thinking_block_index + 1,
+            block_offset=self._server_tool_blocks_started,
+        )
+        self._server_tool_blocks_started += 1
+        return written_at
+
+    def _record_code_execution_position(self, step_id: str, called_at: _WrittenAt, result_at: _WrittenAt) -> None:
+        position: Final = AnthropicCodeExecutionPosition(
+            id=step_id,
+            text_offset=called_at.text_offset,
+            thinking_offset=called_at.thinking_offset,
+            block_offset=called_at.block_offset,
+            result_text_offset=result_at.text_offset,
+            result_thinking_offset=result_at.thinking_offset,
+            result_block_offset=result_at.block_offset,
+        )
+        self._code_execution_positions = (
+            *(earlier for earlier in self._code_execution_positions if earlier["id"] != step_id),
+            position,
+        )
+
+    def _code_execution_positions_after(
+        self, result: Mapping[str, object], result_written_at: _WrittenAt
+    ) -> Mapping[str, object]:
+        if result.get("type") not in ANTHROPIC_CODE_EXECUTION_RESULT_TYPES:
+            return {}
+        step_id: Final = str(result.get("tool_use_id"))
+        self._record_code_execution_position(
+            step_id, self._server_tool_use_starts.get(step_id, result_written_at), result_written_at
+        )
+        return {CODE_EXECUTION_POSITIONS_FIELD: list(self._code_execution_positions)}
+
+    def _unrun_code_call_positions(self) -> Mapping[str, object]:
+        """A code call written beside a client tool call runs once the client answers, so it has no result here."""
+        positioned: Final = frozenset(position["id"] for position in self._code_execution_positions)
+        unrun: Final = tuple(
+            (step_id, self._server_tool_use_starts[step_id])
+            for step_id in self._code_call_ids
+            if step_id not in positioned and step_id in self._server_tool_use_starts
+        )
+        for step_id, called_at in unrun:
+            self._record_code_execution_position(step_id, called_at, called_at)
+        return {CODE_EXECUTION_POSITIONS_FIELD: list(self._code_execution_positions)} if unrun else {}
+
     def _build_code_interpreter_results(self) -> list[OutputCodeInterpreterCall]:
         """Convert accumulated tool_results to OutputCodeInterpreterCall objects.
 
@@ -1537,6 +1599,7 @@ class ModelResponseIterator:
                     # come in subsequent content_block_delta chunks and get accumulated.
                     # Using str(input) here would prepend '{}' causing invalid JSON accumulation.
                     if content_block_start["content_block"]["type"] == "tool_use":
+                        provider_specific_fields.update(self._unrun_code_call_positions())
                         self.tool_index += 1
                         tool_use = ChatCompletionToolCallChunk(
                             id=content_block_start["content_block"]["id"],
@@ -1554,6 +1617,14 @@ class ModelResponseIterator:
                     if content_block_start["content_block"]["type"] == "server_tool_use":
                         self._current_server_tool_id = content_block_start["content_block"]["id"]
                         self._current_server_tool_name = _stream_tool_name
+                        if _stream_tool_name in ANTHROPIC_CODE_EXECUTION_TOOL_NAMES:
+                            self._code_call_ids = (*self._code_call_ids, self._current_server_tool_id)
+                        self._server_tool_use_starts = MappingProxyType(
+                            {
+                                **self._server_tool_use_starts,
+                                self._current_server_tool_id: self._written_so_far(),
+                            }
+                        )
                         tool_input: Final = content_block_start["content_block"].get("input", {})
                         self._server_tool_inputs[self._current_server_tool_id] = tool_input
                         if _stream_tool_name in HOSTED_WEB_TOOL_NAMES:
@@ -1592,6 +1663,7 @@ class ModelResponseIterator:
                 elif content_block_start["content_block"]["type"].endswith("_tool_result"):
                     # Handle all tool result types (web_search, bash_code_execution, text_editor, etc.)
                     content_type: Final = content_block_start["content_block"]["type"]
+                    result_written_at: Final = self._written_so_far()
 
                     # Special handling for web_search_tool_result for backwards compatibility
                     if content_type == "web_search_tool_result":
@@ -1613,6 +1685,11 @@ class ModelResponseIterator:
                     else:
                         self.tool_results.append(content_block_start["content_block"])
                         provider_specific_fields["tool_results"] = self.tool_results
+                        provider_specific_fields.update(
+                            self._code_execution_positions_after(
+                                content_block_start["content_block"], result_written_at
+                            )
+                        )
                         if content_type != "tool_search_tool_result":
                             # Convert to provider-neutral code_interpreter_results
                             provider_specific_fields["code_interpreter_results"] = (
@@ -1681,6 +1758,7 @@ class ModelResponseIterator:
             elif type_chunk == "message_delta":
                 finish_reason, usage, container, stop_reason_fields = self._handle_message_delta(chunk)
                 provider_specific_fields.update(stop_reason_fields)
+                provider_specific_fields.update(self._unrun_code_call_positions())
                 text = self._release_answer_close() + self._drain_split_answer_blocks() + self._release_held_prose()
                 provider_specific_fields.update(self._released_text_offsets())
                 self._released_offsets_sent = True

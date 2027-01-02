@@ -15330,6 +15330,220 @@ def test_a_turn_goes_back_to_anthropic_with_thinking_and_text_where_claude_wrote
     assert replayed[1]["content"] == list(written)
 
 
+def _recorded_step(step: str, text_before: int, thinking_before: int, server_blocks_before: int) -> dict[str, object]:
+    return {
+        "id": step,
+        "text_offset": text_before,
+        "thinking_offset": thinking_before,
+        "block_offset": server_blocks_before,
+        "result_text_offset": text_before,
+        "result_thinking_offset": thinking_before,
+        "result_block_offset": server_blocks_before + 1,
+    }
+
+
+_SCRIPT_WRITTEN: Final = (
+    {
+        "type": "server_tool_use",
+        "id": "srvtoolu_write",
+        "name": "text_editor_code_execution",
+        "input": {"command": "create", "path": "/tmp/calc.py", "file_text": "print(37 * 91 + 12)\n"},
+    },
+    {
+        "type": "text_editor_code_execution_tool_result",
+        "tool_use_id": "srvtoolu_write",
+        "content": {"type": "text_editor_code_execution_create_result", "is_file_update": False},
+    },
+)
+_SCRIPT_RUN: Final = (
+    {"type": "server_tool_use", "id": "srvtoolu_run", "name": "bash_code_execution", "input": {"command": "ls"}},
+    {
+        "type": "bash_code_execution_tool_result",
+        "tool_use_id": "srvtoolu_run",
+        "content": {
+            "type": "bash_code_execution_result",
+            "stdout": "calc.py\n",
+            "stderr": "",
+            "return_code": 0,
+            "content": [],
+        },
+    },
+)
+
+
+@pytest.mark.parametrize(
+    ("written", "expected_positions"),
+    [
+        pytest.param(
+            (
+                _THINKING_BEFORE_TEXT,
+                {"type": "text", "text": "Creating it. "},
+                *_SCRIPT_WRITTEN,
+                {"type": "text", "text": "Running it. "},
+                *_SCRIPT_RUN,
+                _THINKING_AFTER_TEXT,
+                _INVENTORY_CALL,
+            ),
+            [
+                _recorded_step("srvtoolu_write", len("Creating it. "), 1, 0),
+                _recorded_step("srvtoolu_run", len("Creating it. Running it. "), 1, 2),
+            ],
+            id="steps-between-texts",
+        ),
+        pytest.param(
+            (*_SCRIPT_WRITTEN, *_SCRIPT_RUN, _REDACTED_AFTER_TEXT, _THINKING_AFTER_TEXT, _INVENTORY_CALL),
+            [
+                _recorded_step("srvtoolu_write", 0, 0, 0),
+                _recorded_step("srvtoolu_run", 0, 0, 2),
+            ],
+            id="steps-before-thinking",
+        ),
+        pytest.param(
+            (_THINKING_BEFORE_TEXT, _SCRIPT_RUN[0], _INVENTORY_CALL),
+            [{**_recorded_step(str(_SCRIPT_RUN[0]["id"]), 0, 1, 0), "result_block_offset": 0}],
+            id="call-written-beside-a-client-call",
+        ),
+        pytest.param(
+            (_SCRIPT_RUN[1], {"type": "text", "text": "It printed 3379."}),
+            [{**_recorded_step(str(_SCRIPT_RUN[1]["tool_use_id"]), 0, 0, 0), "result_block_offset": 0}],
+            id="result-opening-the-next-reply",
+        ),
+    ],
+)
+def test_a_parsed_turn_records_where_claude_ran_each_code_execution_step(
+    written: tuple[dict[str, object], ...], expected_positions: list[dict[str, object]] | None
+) -> None:
+    message: Final = _parsed_assistant_message(copy.deepcopy(list(written)), "tool_use")
+
+    assert message.provider_specific_fields.get("code_execution_positions") == expected_positions
+
+
+_SECOND_RUN: Final = (
+    {"type": "server_tool_use", "id": "srvtoolu_again", "name": "bash_code_execution", "input": {"command": "pwd"}},
+    {
+        "type": "bash_code_execution_tool_result",
+        "tool_use_id": "srvtoolu_again",
+        "content": {
+            "type": "bash_code_execution_result",
+            "stdout": "/tmp\n",
+            "stderr": "",
+            "return_code": 0,
+            "content": [],
+        },
+    },
+)
+_CHAT_CODE_TURNS: Final = (
+    pytest.param((*_SCRIPT_RUN, _THINKING_AFTER_TEXT, _INVENTORY_CALL), id="code-run-before-thinking"),
+    pytest.param(
+        (
+            _THINKING_BEFORE_TEXT,
+            _SCRIPT_RUN[0],
+            _SECOND_RUN[0],
+            _SCRIPT_RUN[1],
+            _SECOND_RUN[1],
+            _THINKING_AFTER_TEXT,
+            _INVENTORY_CALL,
+        ),
+        id="parallel-code-runs",
+    ),
+    pytest.param(
+        (
+            _THINKING_BEFORE_TEXT,
+            {"type": "text", "text": "Creating it. "},
+            *_SCRIPT_WRITTEN,
+            _THINKING_AFTER_TEXT,
+            {"type": "text", "text": "Now the lookup."},
+            _INVENTORY_CALL,
+        ),
+        id="code-run-between-texts",
+    ),
+    pytest.param((_THINKING_BEFORE_TEXT, _SCRIPT_RUN[0], _INVENTORY_CALL), id="code-call-beside-a-client-call"),
+    pytest.param((_THINKING_BEFORE_TEXT, _INVENTORY_CALL, _SCRIPT_RUN[0]), id="code-call-after-a-client-call"),
+)
+
+
+def _with_content_as_text_parts(message: dict[str, object]) -> dict[str, object]:
+    content: Final = message.get("content")
+    return {**message, "content": [{"type": "text", "text": content}] if isinstance(content, str) else content}
+
+
+@pytest.mark.parametrize(
+    "resent",
+    [
+        pytest.param(lambda message: message, id="content-as-a-string"),
+        pytest.param(_with_content_as_text_parts, id="content-as-text-parts"),
+    ],
+)
+@pytest.mark.parametrize("written", _CHAT_CODE_TURNS)
+def test_a_chat_completions_reply_that_ran_code_goes_back_to_claude_as_claude_wrote_it(
+    written: tuple[dict[str, object], ...], resent: Callable[[dict[str, object]], dict[str, object]]
+) -> None:
+    reply: Final = _parsed_assistant_message(copy.deepcopy(list(written)), "tool_use")
+    history: Final = json.loads(
+        json.dumps(
+            [
+                {"role": "user", "content": "Check the Linz warehouse."},
+                resent(reply.model_dump()),
+                {"role": "tool", "tool_call_id": "toolu_linz", "content": "42"},
+            ]
+        )
+    )
+
+    sent: Final = AnthropicConfig().transform_request(
+        model="claude-opus-5-6",
+        messages=history,
+        optional_params={"tools": [{"type": "code_execution_20250825", "name": "code_execution"}]},
+        litellm_params={},
+        headers={},
+    )
+
+    assert sent["messages"][1] == {"role": "assistant", "content": list(written)}, json.dumps(sent["messages"][1])
+
+
+def test_a_cache_mark_on_resent_text_parts_stays_on_the_text_that_ends_the_part() -> None:
+    written: Final = (
+        _THINKING_BEFORE_TEXT,
+        {"type": "text", "text": "Creating it. "},
+        *_SCRIPT_WRITTEN,
+        _THINKING_AFTER_TEXT,
+        {"type": "text", "text": "Now the lookup."},
+        _INVENTORY_CALL,
+    )
+    reply: Final = json.loads(json.dumps(_parsed_assistant_message(copy.deepcopy(list(written)), "tool_use").model_dump()))
+    resent: Final = {
+        **reply,
+        "content": [
+            {"type": "text", "text": "Creating"},
+            {"type": "text", "text": " it. Now the lookup.", "cache_control": {"type": "ephemeral"}},
+        ],
+    }
+
+    sent: Final = AnthropicConfig().transform_request(
+        model="claude-opus-5-6",
+        messages=[
+            {"role": "user", "content": "Check the Linz warehouse."},
+            resent,
+            {"role": "tool", "tool_call_id": "toolu_linz", "content": "42"},
+        ],
+        optional_params={"tools": [{"type": "code_execution_20250825", "name": "code_execution"}]},
+        litellm_params={},
+        headers={},
+    )
+
+    assert sent["messages"][1] == {
+        "role": "assistant",
+        "content": [
+            _THINKING_BEFORE_TEXT,
+            {"type": "text", "text": "Creating"},
+            {"type": "text", "text": " it. "},
+            *_SCRIPT_WRITTEN,
+            _THINKING_AFTER_TEXT,
+            {"type": "text", "text": "Now the lookup.", "cache_control": {"type": "ephemeral"}},
+            _INVENTORY_CALL,
+        ],
+    }, json.dumps(sent["messages"][1])
+
+
 def test_json_tool_answer_after_prose_and_thinking_stays_one_parseable_message() -> None:
     from litellm.responses.litellm_completion_transformation.transformation import LiteLLMCompletionResponsesConfig
 

@@ -964,18 +964,18 @@ def test_streamed_compaction_item_done_carries_the_same_newest_block_as_the_comp
         )
     )
     streamed: Final = tuple(
-        (event.item.id, json.loads(event.item.encrypted_content)["content"])
+        (event.output_index, event.item.id, json.loads(event.item.encrypted_content)["content"])
         for event in events
         if event.type == ResponsesAPIStreamEvents.OUTPUT_ITEM_DONE and event.item.type == "compaction"
     )
     completed: Final = tuple(
-        (item.id, json.loads(item.encrypted_content)["content"])
-        for item in events[-1].response.output
+        (place, item.id, json.loads(item.encrypted_content)["content"])
+        for place, item in enumerate(events[-1].response.output)
         if item.type == "compaction"
     )
 
     assert streamed == completed
-    assert [summary for _, summary in completed] == ["Second summary."]
+    assert [summary for _, _, summary in completed] == ["Second summary."]
 
 
 def test_responses_over_anthropic_send_back_a_compaction_item_replayed_as_sdk_output(

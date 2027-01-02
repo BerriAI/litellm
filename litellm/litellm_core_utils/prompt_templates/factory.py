@@ -61,6 +61,12 @@ from litellm.litellm_core_utils.prompt_templates.mid_conversation_system import 
 from litellm.litellm_core_utils.tool_fields import tools_without_hosted_mcp
 from litellm.litellm_core_utils.url_utils import async_safe_get, safe_get
 from litellm.llms.custom_httpx.http_handler import HTTPHandler, get_async_httpx_client, header_value
+from litellm.responses.litellm_completion_transformation.code_execution_steps import (
+    WrittenPiece,
+    code_execution_blocks,
+    tool_calls_written_before_by_server_tool_call_id,
+    turn_in_written_order,
+)
 from litellm.types.files import get_file_extension_from_mime_type, get_file_mime_type_from_extension
 from litellm.types.llms.anthropic import *
 from litellm.types.llms.bedrock import CachePointBlock
@@ -2390,31 +2396,6 @@ def _block_id(block: Mapping[str, object]) -> object:
     return block.get("id")
 
 
-def _tool_calls_written_before(server_tool_call: object, tool_calls: Sequence[object]) -> int | None:
-    """How many of the reply's tool calls Claude wrote before this server call. A streamed reply
-    records the count on the server call, and an unstreamed one gives every call its ``index``."""
-    streamed_count: Final = message_field(server_tool_call, "tool_calls_before")
-    if isinstance(streamed_count, int):
-        return streamed_count
-    written_at: Final = message_field(server_tool_call, "index")
-    indexes: Final = tuple(message_field(tool_call, "index") for tool_call in tool_calls)
-    if not isinstance(written_at, int) or not all(isinstance(index, int) for index in indexes):
-        return None
-    return sum(1 for index in indexes if isinstance(index, int) and index < written_at)
-
-
-def _tool_calls_written_before_by_server_tool_call_id(
-    server_tool_calls: Sequence[object], tool_calls: Sequence[object]
-) -> Mapping[object, int | None]:
-    server_tool_call_ids: Final = frozenset(message_field(call, "id") for call in server_tool_calls)
-    regular_tool_calls: Final = tuple(
-        call for call in tool_calls if message_field(call, "id") not in server_tool_call_ids
-    )
-    return {
-        message_field(call, "id"): _tool_calls_written_before(call, regular_tool_calls) for call in server_tool_calls
-    }
-
-
 def _unrun_server_tool_uses_around_tool_uses(
     unrun_server_tool_uses: Sequence[_AnthropicToolInvokeItem],
     tool_uses: Sequence[_AnthropicToolInvokeItem],
@@ -2446,6 +2427,22 @@ def _unrun_server_tool_uses_around_tool_uses(
     callers: Final = tuple(use for use in unrun_server_tool_uses if message_field(use, "id") in calling_ids)
     others: Final = tuple(use for use in unrun_server_tool_uses if message_field(use, "id") not in calling_ids)
     return (*callers, *tool_uses, *others)
+
+
+def _tool_invokes_in_written_order(
+    tool_invokes: Sequence[_AnthropicToolInvokeItem], tool_calls_before_by_id: Mapping[object, int | None]
+) -> tuple[_AnthropicToolInvokeItem, ...]:
+    """A reply's unrun server calls go back among its tool calls where Claude wrote them, once the reply records where."""
+    unrun_ids: Final = _unrun_server_tool_use_ids(tool_invokes)
+    unrun: Final = tuple(item for item in tool_invokes if _block_id(item) in unrun_ids)
+    if not unrun or any(tool_calls_before_by_id.get(_block_id(use)) is None for use in unrun):
+        return tuple(tool_invokes)
+    regular: Final = tuple(item for item in tool_invokes if item.get("type") == "tool_use")
+    placed_ids: Final = unrun_ids | frozenset(map(_block_id, regular))
+    return (
+        *(item for item in tool_invokes if _block_id(item) not in placed_ids),
+        *_unrun_server_tool_uses_around_tool_uses(unrun, regular, tool_calls_before_by_id),
+    )
 
 
 def _unrun_server_tool_use_ids(blocks: Sequence[Mapping[str, object]]) -> frozenset[object]:
@@ -2754,6 +2751,119 @@ def awaits_code_execution_result(messages: Iterable[AllAnthropicPassThroughMessa
     blocks: Final = tuple(_assistant_blocks(messages))
     caller_ids: Final = frozenset(tool_id for tool_id in map(_code_execution_caller_id, blocks) if tool_id is not None)
     return bool(caller_ids - _server_tool_result_ids(blocks))
+
+
+def _is_text_part(part: Mapping[str, object] | None) -> bool:
+    return part is not None and part.get("type") == "text" and isinstance(part.get("text"), str)
+
+
+def _text_parts(content: object) -> tuple[Mapping[str, object], ...] | None:
+    """The message's text as text parts, or None when its content holds anything but text."""
+    if content is None or isinstance(content, str):
+        return ({"type": "text", "text": content},) if content else ()
+    if not isinstance(content, list):
+        return None
+    parts: Final = tuple(map(as_str_mapping, content))
+    return tuple(filter(None, parts)) if all(map(_is_text_part, parts)) else None
+
+
+def _part_text(part: Mapping[str, object]) -> str:
+    text: Final = part.get("text")
+    return text if isinstance(text, str) else ""
+
+
+def _slice_of_part(part: Mapping[str, object], part_start: int, start: int, end: int) -> Mapping[str, object] | None:
+    text: Final = _part_text(part)
+    part_end: Final = part_start + len(text)
+    low: Final = max(start, part_start)
+    high: Final = min(end, part_end)
+    if low >= high:
+        return None
+    return {**(part if high == part_end else {"type": "text"}), "text": text[low - part_start : high - part_start]}
+
+
+def _parts_between(parts: Sequence[Mapping[str, object]], start: int, end: int) -> tuple[Mapping[str, object], ...]:
+    """
+    The text parts written from ``start`` to ``end`` of the message's text. A
+    part cut at a code step keeps its own fields, a cache mark included, on the
+    slice that ends where the part ends.
+    """
+    part_starts: Final = tuple(itertools.accumulate((len(_part_text(part)) for part in parts), initial=0))
+    return tuple(
+        filter(None, (_slice_of_part(part, part_start, start, end) for part, part_start in zip(parts, part_starts)))
+    )
+
+
+def _written_parts(
+    piece: WrittenPiece, start: int, parts: Sequence[Mapping[str, object]]
+) -> tuple[Mapping[str, object], ...]:
+    return (*_parts_between(parts, start, start + len(piece.text)), *piece.blocks)
+
+
+def _without_placed_code_steps(provider_fields: Mapping[str, object], step_ids: frozenset[str]) -> Mapping[str, object]:
+    server_tool_calls: Final = as_object_list(provider_fields.get("server_tool_calls")) or ()
+    return {
+        **{key: value for key, value in provider_fields.items() if key != CODE_EXECUTION_POSITIONS_FIELD},
+        "server_tool_calls": [call for call in server_tool_calls if message_field(call, "id") not in step_ids],
+    }
+
+
+def _rest_of_the_content(content: object, parts: Sequence[Mapping[str, object]], start: int, text: str) -> object:
+    if not isinstance(content, list):
+        return text or None
+    return list(_parts_between(parts, start, start + len(text))) or None
+
+
+def _code_steps_in_written_order(message: AllMessageValues) -> tuple[AllMessageValues, ...]:
+    """
+    Claude signs each thinking block over every block written before it, its code
+    execution steps included, so an assistant message that records where its steps
+    sat goes back as Claude wrote it: its text, thinking, and code blocks in order,
+    then the rest of the message. A call that waits on the client's tool results
+    stays with the rest, which puts it among those tool calls where Claude wrote it.
+    """
+    fields: Final = as_str_mapping(message) or {}
+    provider_fields: Final = as_str_mapping(fields.get("provider_specific_fields"))
+    content: Final = fields.get("content")
+    parts: Final = _text_parts(content)
+    if fields.get("role") != "assistant" or provider_fields is None or parts is None:
+        return (message,)
+    code_blocks: Final = tuple(code for code in code_execution_blocks(provider_fields) if not code.awaits_result)
+    thinking_blocks: Final = tuple(
+        filter(None, map(as_str_mapping, as_object_list(fields.get("thinking_blocks")) or ()))
+    )
+    written: Final = turn_in_written_order("".join(map(_part_text, parts)), thinking_blocks, code_blocks)
+    if written is None:
+        return (message,)
+    piece_starts: Final = tuple(itertools.accumulate((len(piece.text) for piece in written), initial=0))
+    return (
+        cast(  # cast-ok: an assistant row of Anthropic blocks, which the assistant branch replays as given
+            "AllMessageValues",
+            {
+                "role": "assistant",
+                "content": list(
+                    itertools.chain.from_iterable(
+                        _written_parts(piece, start, parts) for piece, start in zip(written[:-1], piece_starts)
+                    )
+                ),
+            },
+        ),
+        cast(  # cast-ok: the same assistant message without the blocks placed above
+            "AllMessageValues",
+            {
+                **fields,
+                "content": _rest_of_the_content(content, parts, piece_starts[-2], written[-1].text),
+                "thinking_blocks": None,
+                "provider_specific_fields": _without_placed_code_steps(
+                    provider_fields, frozenset(code.step_id for code in code_blocks)
+                ),
+            },
+        ),
+    )
+
+
+def with_code_steps_in_written_order(messages: Iterable[AllMessageValues]) -> tuple[AllMessageValues, ...]:
+    return tuple(itertools.chain.from_iterable(map(_code_steps_in_written_order, messages)))
 
 
 def replayed_container_id(messages: Sequence[object]) -> str | None:
@@ -4369,7 +4479,7 @@ def anthropic_messages_pt(
                 for item in _unrun_server_tool_uses_around_tool_uses(
                     pending_server_tool_uses,
                     regular_tool_uses,
-                    _tool_calls_written_before_by_server_tool_call_id(
+                    tool_calls_written_before_by_server_tool_call_id(
                         parts_of(_provider_specific_fields.get("server_tool_calls")), assistant_tool_calls or ()
                     ),
                 ):
@@ -4456,7 +4566,12 @@ def anthropic_messages_pt(
             if assistant_tool_calls is not None:  # support assistant tool invoke conversion
                 # Prevent "tool_use ids must be unique" errors by filtering duplicates
                 # This can happen when merging history that already contains the tool calls
-                for item in replayed_tool_invokes:
+                for item in _tool_invokes_in_written_order(
+                    replayed_tool_invokes,
+                    tool_calls_written_before_by_server_tool_call_id(
+                        parts_of(_provider_specific_fields.get("server_tool_calls")), assistant_tool_calls
+                    ),
+                ):
                     # tool_use items are typically dicts, but handle objects just in case
                     item_id = item.get("id") if isinstance(item, dict) else getattr(item, "id", None)
 

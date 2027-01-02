@@ -1,7 +1,8 @@
+import asyncio
 import base64
 import json
 import sqlite3
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import AsyncIterator, Callable, Mapping, Sequence
 from dataclasses import dataclass
 from itertools import chain
 from types import MappingProxyType, SimpleNamespace
@@ -16,15 +17,18 @@ from fastapi.testclient import TestClient
 
 import litellm
 from litellm.constants import LITELLM_TRUNCATED_PAYLOAD_FIELD, PREVIOUS_RESPONSE_IDS_METADATA_KEY, REDACTED_BY_LITELLM
+from litellm.integrations.custom_logger import CustomLogger
 from litellm.litellm_core_utils.core_helpers import as_str_mapping
 from litellm.litellm_core_utils.prompt_templates.factory import EMPTY_TEXT_PLACEHOLDER
 from litellm.litellm_core_utils.prompt_templates.mid_conversation_system import message_field
 from litellm.litellm_core_utils.redact_messages import redacted_standard_logging_payload
 from litellm.litellm_core_utils.tool_fields import chat_member_name, truncate_tool_name
+from litellm.llms.custom_httpx.http_handler import AsyncHTTPHandler, HTTPHandler
 from litellm.llms.vertex_ai.gemini.web_search_calls import gemini_web_search_calls
 from litellm.proxy._types import SpendLogsPayload
 from litellm.proxy.spend_tracking.legacy_spend_log_rows import (
     _get_proxy_server_request_for_spend_logs_payload,
+    _get_response_for_spend_logs_payload,
 )
 from litellm.responses.litellm_completion_transformation import session_handler
 from litellm.responses.litellm_completion_transformation.session_handler import (
@@ -39,8 +43,8 @@ from litellm.responses.litellm_completion_transformation.transformation import (
 )
 from litellm.responses.mcp.litellm_proxy_mcp_handler import LiteLLM_Proxy_MCP_Handler
 from litellm.responses.utils import ResponsesAPIRequestUtils
-from litellm.types.llms.openai import ResponsesAPIResponse
-from litellm.types.utils import Message
+from litellm.types.llms.openai import ResponsesAPIResponse, ResponsesAPIStreamingResponse
+from litellm.types.utils import Message, StandardLoggingPayload
 
 
 @pytest.mark.asyncio
@@ -3981,6 +3985,788 @@ def test_a_stored_chat_reply_that_offered_remote_mcp_replays_only_its_newest_thi
     assistants: Final = [message for message in history if message["role"] == "assistant"]
     assert [message["thinking_blocks"] for message in assistants] == [blocks[-kept_blocks:]]
     assert [message["provider_specific_fields"]["thinking_blocks"] for message in assistants] == [blocks[-kept_blocks:]]
+
+
+def _claude_thinking(signature: str) -> dict[str, object]:
+    return {"type": "thinking", "thinking": "", "signature": signature}
+
+
+def _claude_bash(step: str, command: str) -> dict[str, object]:
+    return {
+        "type": "server_tool_use",
+        "id": f"srvtoolu_{step}",
+        "name": "bash_code_execution",
+        "input": {"command": command},
+    }
+
+
+def _claude_bash_result(step: str, stdout: str) -> dict[str, object]:
+    return {
+        "type": "bash_code_execution_tool_result",
+        "tool_use_id": f"srvtoolu_{step}",
+        "content": {
+            "type": "bash_code_execution_result",
+            "stdout": stdout,
+            "stderr": "",
+            "return_code": 0,
+            "content": [],
+        },
+    }
+
+
+_CLAUDE_INVENTORY_LOOKUP: Final = {
+    "type": "tool_use",
+    "id": "toolu_inventory",
+    "name": "get_inventory",
+    "input": {"sku": "SKU-3379"},
+}
+_CLAUDE_FOLLOW_UP_ANSWER: Final = ({"type": "text", "text": "42 in stock."},)
+_CLAUDE_CONTAINER: Final = {"id": "container_calc", "expires_at": "2026-12-24T00:00:00Z"}
+
+
+def _claude_stream(written: Sequence[Mapping[str, object]], stop_reason: str) -> bytes:
+    def block_events(index: int, block: Mapping[str, object]) -> tuple[dict[str, object], ...]:
+        match block:
+            case {"type": "thinking", "signature": signature}:
+                start: Mapping[str, object] = {"type": "thinking", "thinking": "", "signature": ""}
+                deltas: tuple[dict[str, object], ...] = ({"type": "signature_delta", "signature": signature},)
+            case {"type": "text", "text": text}:
+                start = {"type": "text", "text": ""}
+                deltas = ({"type": "text_delta", "text": text},)
+            case {"type": "tool_use" | "server_tool_use", "input": tool_input}:
+                start = {**block, "input": {}}
+                deltas = ({"type": "input_json_delta", "partial_json": json.dumps(tool_input)},)
+            case _:
+                start = block
+                deltas = ()
+        return (
+            {"type": "content_block_start", "index": index, "content_block": dict(start)},
+            *({"type": "content_block_delta", "index": index, "delta": delta} for delta in deltas),
+            {"type": "content_block_stop", "index": index},
+        )
+
+    events: Final = (
+        {
+            "type": "message_start",
+            "message": {
+                "id": "msg_code_execution",
+                "type": "message",
+                "role": "assistant",
+                "model": "claude-opus-5-6",
+                "content": [],
+                "usage": {"input_tokens": 40, "output_tokens": 1},
+            },
+        },
+        *chain.from_iterable(block_events(index, block) for index, block in enumerate(written)),
+        {
+            "type": "message_delta",
+            "delta": {"stop_reason": stop_reason, "stop_sequence": None, "container": _CLAUDE_CONTAINER},
+            "usage": {"output_tokens": 30},
+        },
+        {"type": "message_stop"},
+    )
+    return "".join(f"event: {event['type']}\ndata: {json.dumps(event)}\n\n" for event in events).encode()
+
+
+class _ScriptedClaudeConversation:
+    """Claude writes ``first_turn``, then answers every later request with ``follow_up``."""
+
+    def __init__(
+        self,
+        first_turn: Sequence[Mapping[str, object]],
+        follow_up: Sequence[Mapping[str, object]] = _CLAUDE_FOLLOW_UP_ANSWER,
+    ) -> None:
+        self._first_turn: Final = first_turn
+        self._follow_up: Final = follow_up
+        self.request_bodies: tuple[dict[str, object], ...] = ()
+
+    def __call__(self, request: httpx.Request) -> httpx.Response:
+        body: Final = json.loads(request.content)
+        written: Final = self._follow_up if self.request_bodies else self._first_turn
+        stop_reason: Final = "end_turn" if self.request_bodies else "tool_use"
+        self.request_bodies = (*self.request_bodies, body)
+        if body.get("stream"):
+            return httpx.Response(
+                200,
+                content=_claude_stream(written, stop_reason),
+                headers={"content-type": "text/event-stream"},
+                request=request,
+            )
+        return httpx.Response(
+            200,
+            json={
+                "id": "msg_code_execution",
+                "type": "message",
+                "role": "assistant",
+                "model": "claude-opus-5-6",
+                "content": list(written),
+                "container": _CLAUDE_CONTAINER,
+                "stop_reason": stop_reason,
+                "stop_sequence": None,
+                "usage": {"input_tokens": 40, "output_tokens": 30},
+            },
+            request=request,
+        )
+
+
+class _LoggedTurns(CustomLogger):
+    def __init__(self) -> None:
+        super().__init__()
+        self.logged: tuple[Mapping[str, object], ...] = ()
+
+    async def async_log_success_event(self, kwargs, response_obj, start_time, end_time) -> None:
+        self.logged = (*self.logged, kwargs)
+
+    async def turn(self, index: int) -> Mapping[str, object]:
+        for _ in range(200):
+            if len(self.logged) > index:
+                return self.logged[index]
+            await asyncio.sleep(0.05)
+        raise AssertionError(f"turn {index + 1} was never logged")
+
+
+async def _completed(response: object) -> ResponsesAPIResponse:
+    if isinstance(response, ResponsesAPIResponse):
+        return response
+    events: Final = [event async for event in cast(AsyncIterator[ResponsesAPIStreamingResponse], response)]
+    return next(event.response for event in events if event.type == "response.completed")
+
+
+def _turn_stored_like_the_proxy(
+    logged: Mapping[str, object], request_body: Mapping[str, object], reply: ResponsesAPIResponse | None = None
+) -> dict[str, object]:
+    logged_payload: Final = cast(StandardLoggingPayload, logged["standard_logging_object"])
+    payload: Final = (
+        logged_payload
+        if reply is None
+        else cast(
+            StandardLoggingPayload, {**logged_payload, "response": reply.model_dump(mode="json", exclude_none=True)}
+        )
+    )
+    with patch(
+        "litellm.proxy.spend_tracking.spend_tracking_utils.should_store_prompts_and_responses_in_spend_logs",
+        return_value=True,
+    ):
+        response: Final = json.loads(_get_response_for_spend_logs_payload(payload, dict(logged)))
+        proxy_server_request: Final = json.loads(
+            _get_proxy_server_request_for_spend_logs_payload(
+                metadata={}, litellm_params={"proxy_server_request": {"body": dict(request_body)}}, kwargs={}
+            )
+        )
+    return {
+        "request_id": payload["id"],
+        "call_type": "aresponses",
+        "session_id": "code-execution-session",
+        "custom_llm_provider": payload.get("custom_llm_provider"),
+        "model_id": payload.get("model_id"),
+        "proxy_server_request": proxy_server_request,
+        "response": response,
+    }
+
+
+_CODE_RUN_BEFORE_THINKING: Final = (
+    _claude_bash("calc", "echo $((37 * 91 + 12))"),
+    _claude_bash_result("calc", "3379\n"),
+    _claude_thinking("sig-check"),
+    _CLAUDE_INVENTORY_LOOKUP,
+)
+_PARALLEL_CODE_RUNS: Final = (
+    _claude_thinking("sig-plan"),
+    _claude_bash("first", "python3 -c 'print(17**5 % 1000)'"),
+    _claude_bash("second", "python3 -c 'print(23**4 % 997)'"),
+    _claude_bash_result("first", "857\n"),
+    _claude_bash_result("second", "717\n"),
+    _claude_thinking("sig-check"),
+    _CLAUDE_INVENTORY_LOOKUP,
+)
+_CODE_EXECUTION_REQUEST: Final = MappingProxyType(
+    {
+        "model": "anthropic/claude-opus-5-6",
+        "tools": [
+            {"type": "code_execution_20250825", "name": "code_execution"},
+            {"type": "function", "name": "get_inventory", "parameters": {"type": "object", "properties": {}}},
+        ],
+        "reasoning": {"effort": "high"},
+    }
+)
+_COMPUTE_THEN_LOOK_UP: Final = (
+    {"role": "user", "content": "Compute 37 * 91 + 12 with code, then look up SKU-<result>."},
+)
+_INVENTORY_COUNT: Final = {"type": "function_call_output", "call_id": "toolu_inventory", "output": "42 units"}
+_CODE_RUN_BETWEEN_TEXTS: Final = (
+    {"type": "text", "text": "Let me compute it. "},
+    _claude_bash("calc", "echo $((37 * 91 + 12))"),
+    _claude_bash_result("calc", "3379\n"),
+    _claude_thinking("sig-check"),
+    {"type": "text", "text": "Looking up SKU-3379."},
+    _CLAUDE_INVENTORY_LOOKUP,
+)
+_CODE_RUN_THEN_A_TEXT_ANSWER: Final = (
+    _claude_thinking("sig-plan"),
+    _claude_bash("calc", "echo $((37 * 91 + 12))"),
+    _claude_bash_result("calc", "3379\n"),
+    _claude_thinking("sig-check"),
+    {"type": "text", "text": "It is 3379."},
+)
+_CODE_EXECUTION_TURNS: Final = (
+    pytest.param(_CODE_RUN_BEFORE_THINKING, id="code-run-before-thinking"),
+    pytest.param(_PARALLEL_CODE_RUNS, id="parallel-code-runs"),
+    pytest.param(_CODE_RUN_BETWEEN_TEXTS, id="code-run-between-texts"),
+)
+
+
+def _scripted_transport(server: _ScriptedClaudeConversation, stream: bool) -> dict[str, object]:
+    return {
+        "api_key": "anthropic-test-key",
+        "client": AsyncHTTPHandler(transport=httpx.MockTransport(server)),
+        "stream": stream,
+    }
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stored_as_responses_output", [False, True], ids=["stored_as_chat", "stored_as_responses"])
+@pytest.mark.parametrize("stream", [False, True], ids=["non_streaming", "streaming"])
+@pytest.mark.parametrize("written", _CODE_EXECUTION_TURNS)
+async def test_a_previous_response_id_turn_resends_claude_code_steps_where_claude_wrote_them(
+    written: tuple[dict[str, object], ...],
+    stream: bool,
+    stored_as_responses_output: bool,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Claude signs each thinking block over the code steps before it, and the stored reply is all a follow-up resends."""
+    logged_turns: Final = _LoggedTurns()
+    monkeypatch.setattr(litellm, "callbacks", [logged_turns])
+    server: Final = _ScriptedClaudeConversation(written)
+    transport: Final = _scripted_transport(server, stream)
+
+    first: Final = await _completed(
+        await litellm.aresponses(input=list(_COMPUTE_THEN_LOOK_UP), **_CODE_EXECUTION_REQUEST, **transport)
+    )
+    stored: Final = _StoredSpendLogs(
+        (
+            _turn_stored_like_the_proxy(
+                await logged_turns.turn(0),
+                {**_CODE_EXECUTION_REQUEST, "input": list(_COMPUTE_THEN_LOOK_UP)},
+                first if stored_as_responses_output else None,
+            ),
+        )
+    )
+    with patch("litellm.proxy.proxy_server.prisma_client", SimpleNamespace(db=stored)):
+        await _completed(
+            await litellm.aresponses(
+                input=[_INVENTORY_COUNT], previous_response_id=first.id, **_CODE_EXECUTION_REQUEST, **transport
+            )
+        )
+
+    resent: Final = server.request_bodies[1]["messages"]
+    assert isinstance(resent, list)
+    assert resent[1] == {"role": "assistant", "content": list(written)}, json.dumps(resent[1])
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stream", [False, True], ids=["non_streaming", "streaming"])
+@pytest.mark.parametrize("written", _CODE_EXECUTION_TURNS)
+async def test_a_previous_response_id_turn_resends_code_steps_a_stored_input_carried_where_claude_wrote_them(
+    written: tuple[dict[str, object], ...], stream: bool, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A client that resent Claude's output once and then continues by id leaves those code steps in a stored input."""
+    logged_turns: Final = _LoggedTurns()
+    monkeypatch.setattr(litellm, "callbacks", [logged_turns])
+    server: Final = _ScriptedClaudeConversation(written)
+    transport: Final = _scripted_transport(server, stream)
+    first: Final = await _completed(
+        await litellm.aresponses(input=list(_COMPUTE_THEN_LOOK_UP), **_CODE_EXECUTION_REQUEST, **transport)
+    )
+    resent_input: Final = [
+        *_COMPUTE_THEN_LOOK_UP,
+        *(item.model_dump(exclude_none=True) for item in first.output),
+        _INVENTORY_COUNT,
+    ]
+    second: Final = await _completed(
+        await litellm.aresponses(input=resent_input, **_CODE_EXECUTION_REQUEST, **transport)
+    )
+    stored: Final = _StoredSpendLogs(
+        (_turn_stored_like_the_proxy(await logged_turns.turn(1), {**_CODE_EXECUTION_REQUEST, "input": resent_input}),)
+    )
+
+    with patch("litellm.proxy.proxy_server.prisma_client", SimpleNamespace(db=stored)):
+        await _completed(
+            await litellm.aresponses(
+                input=[{"role": "user", "content": "Thanks."}],
+                previous_response_id=second.id,
+                **_CODE_EXECUTION_REQUEST,
+                **transport,
+            )
+        )
+
+    continued: Final = server.request_bodies[2]["messages"]
+    assert isinstance(continued, list)
+    assert continued[1] == {"role": "assistant", "content": list(written)}, json.dumps(continued[1])
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stored_as_responses_output", [False, True], ids=["stored_as_chat", "stored_as_responses"])
+@pytest.mark.parametrize("stream", [False, True], ids=["non_streaming", "streaming"])
+async def test_a_previous_response_id_turn_keeps_every_thinking_block_of_a_code_run_answered_in_text(
+    stream: bool, stored_as_responses_output: bool, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A text answer whose thinking blocks sit between code steps records each block's place."""
+    logged_turns: Final = _LoggedTurns()
+    monkeypatch.setattr(litellm, "callbacks", [logged_turns])
+    server: Final = _ScriptedClaudeConversation(_CODE_RUN_THEN_A_TEXT_ANSWER)
+    transport: Final = _scripted_transport(server, stream)
+    first: Final = await _completed(
+        await litellm.aresponses(input=list(_COMPUTE_THEN_LOOK_UP), **_CODE_EXECUTION_REQUEST, **transport)
+    )
+    stored: Final = _StoredSpendLogs(
+        (
+            _turn_stored_like_the_proxy(
+                await logged_turns.turn(0),
+                {**_CODE_EXECUTION_REQUEST, "input": list(_COMPUTE_THEN_LOOK_UP)},
+                first if stored_as_responses_output else None,
+            ),
+        )
+    )
+
+    with patch("litellm.proxy.proxy_server.prisma_client", SimpleNamespace(db=stored)):
+        await _completed(
+            await litellm.aresponses(
+                input=[{"role": "user", "content": "Thanks."}],
+                previous_response_id=first.id,
+                **_CODE_EXECUTION_REQUEST,
+                **transport,
+            )
+        )
+
+    assert server.request_bodies[1]["messages"][1] == {"role": "assistant", "content": list(_CODE_RUN_THEN_A_TEXT_ANSWER)}
+
+
+_SCRIPT_WRITTEN_THEN_RUN: Final = (
+    {
+        "type": "server_tool_use",
+        "id": "srvtoolu_write",
+        "name": "text_editor_code_execution",
+        "input": {"command": "create", "path": "/tmp/calc.py", "file_text": "print(37 * 91 + 12)\n"},
+    },
+    {
+        "type": "text_editor_code_execution_tool_result",
+        "tool_use_id": "srvtoolu_write",
+        "content": {"type": "text_editor_code_execution_create_result", "is_file_update": False},
+    },
+    _claude_bash("run", "python3 /tmp/calc.py"),
+    _claude_bash_result("run", "3379\n"),
+    _claude_thinking("sig-check"),
+    _CLAUDE_INVENTORY_LOOKUP,
+)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stream", [False, True], ids=["non_streaming", "streaming"])
+async def test_a_previous_response_id_turn_after_finished_code_runs_gets_a_new_container(
+    stream: bool, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    logged_turns: Final = _LoggedTurns()
+    monkeypatch.setattr(litellm, "callbacks", [logged_turns])
+    server: Final = _ScriptedClaudeConversation(_SCRIPT_WRITTEN_THEN_RUN)
+    transport: Final = _scripted_transport(server, stream)
+    first: Final = await _completed(
+        await litellm.aresponses(input=list(_COMPUTE_THEN_LOOK_UP), **_CODE_EXECUTION_REQUEST, **transport)
+    )
+    stored: Final = _StoredSpendLogs(
+        (
+            _turn_stored_like_the_proxy(
+                await logged_turns.turn(0), {**_CODE_EXECUTION_REQUEST, "input": list(_COMPUTE_THEN_LOOK_UP)}
+            ),
+        )
+    )
+
+    with patch("litellm.proxy.proxy_server.prisma_client", SimpleNamespace(db=stored)):
+        await _completed(
+            await litellm.aresponses(
+                input=[_INVENTORY_COUNT], previous_response_id=first.id, **_CODE_EXECUTION_REQUEST, **transport
+            )
+        )
+
+    assert server.request_bodies[1].get("container") is None
+
+
+_DEPLOYMENT_A: Final = MappingProxyType({"litellm_metadata": {"model_info": {"id": "claude-deployment-a"}}})
+_SCRIPT_WRITTEN_THEN_A_RUN_BESIDE_THE_LOOKUP: Final = (
+    *_SCRIPT_WRITTEN_THEN_RUN[:-1],
+    _claude_bash("again", "python3 /tmp/calc.py"),
+    _SCRIPT_WRITTEN_THEN_RUN[-1],
+)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stored_as_responses_output", [False, True], ids=["stored_as_chat", "stored_as_responses"])
+@pytest.mark.parametrize(
+    ("follow_up_deployment", "sent_container"),
+    [
+        pytest.param(_DEPLOYMENT_A, "container_calc", id="the-deployment-that-ran-the-code"),
+        pytest.param(
+            MappingProxyType({"litellm_metadata": {"model_info": {"id": "claude-deployment-b"}}}),
+            None,
+            id="another-deployment-of-the-provider",
+        ),
+        pytest.param(
+            MappingProxyType(
+                {
+                    "model": "azure_ai/claude-opus-5-6",
+                    "api_base": "https://claude-test.services.ai.azure.com/anthropic",
+                    "litellm_metadata": {"model_info": {"id": "claude-deployment-a"}},
+                }
+            ),
+            None,
+            id="another-provider",
+        ),
+    ],
+)
+async def test_a_previous_response_id_turn_names_a_container_only_to_the_deployment_that_issued_it(
+    follow_up_deployment: Mapping[str, object],
+    sent_container: str | None,
+    stored_as_responses_output: bool,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    logged_turns: Final = _LoggedTurns()
+    monkeypatch.setattr(litellm, "callbacks", [logged_turns])
+    server: Final = _ScriptedClaudeConversation(_SCRIPT_WRITTEN_THEN_A_RUN_BESIDE_THE_LOOKUP)
+    transport: Final = _scripted_transport(server, False)
+    first: Final = await _completed(
+        await litellm.aresponses(
+            input=list(_COMPUTE_THEN_LOOK_UP), **_CODE_EXECUTION_REQUEST, **transport, **_DEPLOYMENT_A
+        )
+    )
+    stored_turn: Final = _turn_stored_like_the_proxy(
+        await logged_turns.turn(0),
+        {**_CODE_EXECUTION_REQUEST, "input": list(_COMPUTE_THEN_LOOK_UP)},
+        first if stored_as_responses_output else None,
+    )
+    stored: Final = _StoredSpendLogs(({**stored_turn, "model_id": "claude-deployment-a"},))
+
+    with patch("litellm.proxy.proxy_server.prisma_client", SimpleNamespace(db=stored)):
+        await _completed(
+            await litellm.aresponses(
+                input=[_INVENTORY_COUNT],
+                previous_response_id=first.id,
+                **{**_CODE_EXECUTION_REQUEST, **transport, **follow_up_deployment},
+            )
+        )
+
+    assert server.request_bodies[1].get("container") == sent_container
+
+
+_CODE_RUN_CALLING_THE_LOOKUP: Final = (
+    {
+        "type": "server_tool_use",
+        "id": "srvtoolu_calc",
+        "name": "code_execution",
+        "input": {"code": "print(get_inventory(sku='SKU-3379'))"},
+    },
+    {**_CLAUDE_INVENTORY_LOOKUP, "caller": {"type": "code_execution_20260120", "tool_id": "srvtoolu_calc"}},
+)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("follow_up_deployment", "sent_container"),
+    [
+        pytest.param(_DEPLOYMENT_A, "container_calc", id="the-deployment-running-the-code"),
+        pytest.param(
+            MappingProxyType({"litellm_metadata": {"model_info": {"id": "claude-deployment-b"}}}),
+            None,
+            id="another-deployment-of-the-provider",
+        ),
+    ],
+)
+async def test_a_previous_response_id_turn_answering_a_running_code_call_names_its_container(
+    follow_up_deployment: Mapping[str, object], sent_container: str | None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Claude's code run waits on the client's tool result, and only the container running it can take that result."""
+    logged_turns: Final = _LoggedTurns()
+    monkeypatch.setattr(litellm, "callbacks", [logged_turns])
+    server: Final = _ScriptedClaudeConversation(_CODE_RUN_CALLING_THE_LOOKUP)
+    transport: Final = _scripted_transport(server, False)
+    request: Final = {
+        **_CODE_EXECUTION_REQUEST,
+        "tools": [{"type": "code_execution_20260120", "name": "code_execution"}, _CODE_EXECUTION_REQUEST["tools"][1]],
+    }
+    first: Final = await _completed(
+        await litellm.aresponses(input=list(_COMPUTE_THEN_LOOK_UP), **request, **transport, **_DEPLOYMENT_A)
+    )
+    stored_turn: Final = _turn_stored_like_the_proxy(
+        await logged_turns.turn(0), {**request, "input": list(_COMPUTE_THEN_LOOK_UP)}
+    )
+    stored: Final = _StoredSpendLogs(({**stored_turn, "model_id": "claude-deployment-a"},))
+
+    with patch("litellm.proxy.proxy_server.prisma_client", SimpleNamespace(db=stored)):
+        await _completed(
+            await litellm.aresponses(
+                input=[_INVENTORY_COUNT],
+                previous_response_id=first.id,
+                **{**request, **transport, **follow_up_deployment},
+            )
+        )
+
+    assert server.request_bodies[1]["messages"][1] == {"role": "assistant", "content": list(_CODE_RUN_CALLING_THE_LOOKUP)}
+    assert server.request_bodies[1].get("container") == sent_container
+
+
+_CODE_CALL_BESIDE_A_CLIENT_CALL: Final = (
+    _claude_thinking("sig-plan"),
+    {"type": "text", "text": "SKU-63. Running both at once. "},
+    _claude_bash("note", "echo SKU-63 > /tmp/qa_sku.txt && cat /tmp/qa_sku.txt"),
+    _CLAUDE_INVENTORY_LOOKUP,
+)
+_CODE_CALL_AFTER_A_CLIENT_CALL: Final = (
+    *_CODE_CALL_BESIDE_A_CLIENT_CALL[:2],
+    _CLAUDE_INVENTORY_LOOKUP,
+    _CODE_CALL_BESIDE_A_CLIENT_CALL[2],
+)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stored_as_responses_output", [False, True], ids=["stored_as_chat", "stored_as_responses"])
+@pytest.mark.parametrize(
+    "written",
+    [
+        pytest.param(_CODE_CALL_BESIDE_A_CLIENT_CALL, id="code-call-first"),
+        pytest.param(_CODE_CALL_AFTER_A_CLIENT_CALL, id="client-call-first"),
+    ],
+)
+@pytest.mark.parametrize("stream", [False, True], ids=["non_streaming", "streaming"])
+async def test_a_previous_response_id_turn_runs_an_unrun_code_call_where_claude_wrote_it_in_its_container(
+    stream: bool,
+    written: tuple[dict[str, object], ...],
+    stored_as_responses_output: bool,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    logged_turns: Final = _LoggedTurns()
+    monkeypatch.setattr(litellm, "callbacks", [logged_turns])
+    server: Final = _ScriptedClaudeConversation(written)
+    transport: Final = _scripted_transport(server, stream)
+    first: Final = await _completed(
+        await litellm.aresponses(input=list(_COMPUTE_THEN_LOOK_UP), **_CODE_EXECUTION_REQUEST, **transport)
+    )
+    stored: Final = _StoredSpendLogs(
+        (
+            _turn_stored_like_the_proxy(
+                await logged_turns.turn(0),
+                {**_CODE_EXECUTION_REQUEST, "input": list(_COMPUTE_THEN_LOOK_UP)},
+                first if stored_as_responses_output else None,
+            ),
+        )
+    )
+
+    with patch("litellm.proxy.proxy_server.prisma_client", SimpleNamespace(db=stored)):
+        await _completed(
+            await litellm.aresponses(
+                input=[_INVENTORY_COUNT], previous_response_id=first.id, **_CODE_EXECUTION_REQUEST, **transport
+            )
+        )
+
+    resent: Final = server.request_bodies[1]
+    assert resent["messages"][1] == {"role": "assistant", "content": list(written)}
+    assert resent.get("container") == (None if stored_as_responses_output else "container_calc")
+
+
+async def _streamed_code_items(response: object) -> tuple[ResponsesAPIResponse, tuple[Mapping[str, object], ...]]:
+    if isinstance(response, ResponsesAPIResponse):
+        return response, ()
+    events: Final = [event async for event in cast(AsyncIterator[ResponsesAPIStreamingResponse], response)]
+    completed: Final = next(event.response for event in events if event.type == "response.completed")
+    streamed: Final = tuple(
+        cast(Mapping[str, object], event.item.model_dump())
+        for event in events
+        if event.type == "response.output_item.done" and getattr(event.item, "type", None) == "code_interpreter_call"
+    )
+    return completed, streamed
+
+
+_CODE_RESULT_FOR_THE_CALL_BESIDE_THE_CLIENT_CALL: Final = (
+    _claude_bash_result("note", "SKU-63\n"),
+    {"type": "text", "text": "42 in stock of SKU-63."},
+)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("continuation", ["resend", "previous_response_id"])
+@pytest.mark.parametrize("stream", [False, True], ids=["non_streaming", "streaming"])
+async def test_a_code_result_that_comes_a_reply_after_its_call_shows_the_code_that_ran(
+    stream: bool, continuation: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Claude runs a code call written beside a client tool call once the client answers, in the next reply."""
+    logged_turns: Final = _LoggedTurns()
+    monkeypatch.setattr(litellm, "callbacks", [logged_turns])
+    server: Final = _ScriptedClaudeConversation(
+        _CODE_CALL_BESIDE_A_CLIENT_CALL, _CODE_RESULT_FOR_THE_CALL_BESIDE_THE_CLIENT_CALL
+    )
+    transport: Final = _scripted_transport(server, stream)
+    first: Final = await _completed(
+        await litellm.aresponses(input=list(_COMPUTE_THEN_LOOK_UP), **_CODE_EXECUTION_REQUEST, **transport)
+    )
+    stored: Final = _StoredSpendLogs(
+        (
+            _turn_stored_like_the_proxy(
+                await logged_turns.turn(0), {**_CODE_EXECUTION_REQUEST, "input": list(_COMPUTE_THEN_LOOK_UP)}, first
+            ),
+        )
+    )
+    follow_up: Final = (
+        {"input": [_INVENTORY_COUNT], "previous_response_id": first.id}
+        if continuation == "previous_response_id"
+        else {
+            "input": [
+                *_COMPUTE_THEN_LOOK_UP,
+                *(item.model_dump(exclude_none=True) for item in first.output),
+                _INVENTORY_COUNT,
+            ]
+        }
+    )
+
+    with patch("litellm.proxy.proxy_server.prisma_client", SimpleNamespace(db=stored)):
+        second, streamed = await _streamed_code_items(
+            await litellm.aresponses(**follow_up, **_CODE_EXECUTION_REQUEST, **transport)
+        )
+
+    ran: Final = "echo SKU-63 > /tmp/qa_sku.txt && cat /tmp/qa_sku.txt"
+    assert [
+        (getattr(item, "id", None), getattr(item, "code", None))
+        for item in second.output
+        if getattr(item, "type", None) == "code_interpreter_call"
+    ] == [("srvtoolu_note", ran)]
+    assert [(item["id"], item["code"]) for item in streamed] == ([("srvtoolu_note", ran)] if stream else [])
+
+
+def test_a_sync_resend_of_a_code_call_beside_a_client_call_shows_the_code_its_late_result_ran() -> None:
+    server: Final = _ScriptedClaudeConversation(
+        _CODE_CALL_BESIDE_A_CLIENT_CALL, _CODE_RESULT_FOR_THE_CALL_BESIDE_THE_CLIENT_CALL
+    )
+    transport: Final = {
+        "api_key": "anthropic-test-key",
+        "client": HTTPHandler(client=httpx.Client(transport=httpx.MockTransport(server))),
+    }
+    first: Final = cast(
+        ResponsesAPIResponse,
+        litellm.responses(input=list(_COMPUTE_THEN_LOOK_UP), **_CODE_EXECUTION_REQUEST, **transport),
+    )
+
+    second: Final = cast(
+        ResponsesAPIResponse,
+        litellm.responses(
+            input=[
+                *_COMPUTE_THEN_LOOK_UP,
+                *(item.model_dump(exclude_none=True) for item in first.output),
+                _INVENTORY_COUNT,
+            ],
+            **_CODE_EXECUTION_REQUEST,
+            **transport,
+        ),
+    )
+
+    assert [
+        getattr(item, "code", None) for item in second.output if getattr(item, "type", None) == "code_interpreter_call"
+    ] == ["echo SKU-63 > /tmp/qa_sku.txt && cat /tmp/qa_sku.txt"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stored_as_responses_output", [False, True], ids=["stored_as_chat", "stored_as_responses"])
+async def test_a_previous_response_id_turn_offering_no_code_tool_sends_no_code_steps(
+    stored_as_responses_output: bool, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    logged_turns: Final = _LoggedTurns()
+    monkeypatch.setattr(litellm, "callbacks", [logged_turns])
+    server: Final = _ScriptedClaudeConversation(_CODE_RUN_BEFORE_THINKING)
+    transport: Final = _scripted_transport(server, False)
+    first: Final = await _completed(
+        await litellm.aresponses(input=list(_COMPUTE_THEN_LOOK_UP), **_CODE_EXECUTION_REQUEST, **transport)
+    )
+    stored: Final = _StoredSpendLogs(
+        (
+            _turn_stored_like_the_proxy(
+                await logged_turns.turn(0),
+                {**_CODE_EXECUTION_REQUEST, "input": list(_COMPUTE_THEN_LOOK_UP)},
+                first if stored_as_responses_output else None,
+            ),
+        )
+    )
+
+    with patch("litellm.proxy.proxy_server.prisma_client", SimpleNamespace(db=stored)):
+        await _completed(
+            await litellm.aresponses(
+                input=[_INVENTORY_COUNT],
+                previous_response_id=first.id,
+                **{**_CODE_EXECUTION_REQUEST, "tools": [_CODE_EXECUTION_REQUEST["tools"][1]]},
+                **transport,
+            )
+        )
+
+    sent_blocks: Final = [
+        block.get("type")
+        for block in chain.from_iterable(
+            message["content"] if isinstance(message["content"], list) else ()
+            for message in server.request_bodies[1]["messages"]
+        )
+    ]
+    assert "server_tool_use" not in sent_blocks
+    assert "bash_code_execution_tool_result" not in sent_blocks
+
+
+def test_a_stored_claude_reply_that_ran_code_beside_a_remote_mcp_tool_goes_back_as_claude_wrote_it() -> None:
+    from litellm.llms.anthropic.chat.transformation import AnthropicConfig
+
+    written: Final = (
+        _claude_thinking("sig-plan"),
+        _claude_bash("calc", "echo $((37 * 91 + 12))"),
+        _claude_bash_result("calc", "3379\n"),
+        _claude_thinking("sig-check"),
+        _CLAUDE_INVENTORY_LOOKUP,
+    )
+    reply: Final = (
+        litellm.AnthropicConfig()
+        .transform_parsed_response(
+            completion_response={
+                "id": "msg_stored",
+                "type": "message",
+                "role": "assistant",
+                "model": "claude-opus-5-6",
+                "content": list(written),
+                "stop_reason": "tool_use",
+                "stop_sequence": None,
+                "usage": {"input_tokens": 40, "output_tokens": 30},
+            },
+            raw_response=httpx.Response(200, request=httpx.Request("POST", "https://api.anthropic.com/v1/messages")),
+            model_response=litellm.ModelResponse(),
+            json_mode=False,
+        )
+        .model_dump()
+    )
+    history: Final = ResponsesSessionHandler.extend_chat_completion_message_with_spend_log_payload(
+        spend_log={"response": reply},
+        proxy_server_request_dict={
+            "input": list(_COMPUTE_THEN_LOOK_UP),
+            "tools": [*_CODE_EXECUTION_REQUEST["tools"], _REMOTE_MCP_TOOL],
+        },
+        chat_completion_message_history=[],
+        replay_code_execution=True,
+    )
+
+    sent: Final = AnthropicConfig().transform_request(
+        model="claude-opus-5-6",
+        messages=json.loads(
+            json.dumps(
+                [
+                    *(message.model_dump() if isinstance(message, Message) else message for message in history),
+                    {"role": "tool", "tool_call_id": "toolu_inventory", "content": "42 units"},
+                ]
+            )
+        ),
+        optional_params={"tools": [{"type": "code_execution_20250825", "name": "code_execution"}]},
+        litellm_params={},
+        headers={},
+    )
+
+    assert sent["messages"][1] == {"role": "assistant", "content": list(written)}
 
 
 def _stored_function_call_after_two_thinking_blocks(stored_as: str, blocks: list[dict[str, str]]) -> dict[str, object]:

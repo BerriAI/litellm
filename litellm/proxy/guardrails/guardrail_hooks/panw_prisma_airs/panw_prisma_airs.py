@@ -55,6 +55,7 @@ from litellm.llms.custom_httpx.http_handler import (
     get_async_httpx_client,
     httpxSpecialProvider,
 )
+from litellm.llms.openai.responses.guardrail_translation.code_steps import scanned_code_step_texts
 from litellm.llms.openai.responses.guardrail_translation.handler import (
     holds_tool_result,
     scannable_instructions,
@@ -136,8 +137,17 @@ class _ResponsesInputItem(LiteLLMBaseModel):
     content: str | tuple[_ResponsesContentPart, ...] | None = None
     output: object = None
     call_id: object = None
+    encrypted_content: object = None
 
     def text_count(self, *, skip_system: bool, skip_tool: bool) -> int:
+        code_step_texts: Final = (
+            0
+            if role_out_of_guardrail_scope("tool", skip_system_message=skip_system, skip_tool_message=skip_tool)
+            else len(scanned_code_step_texts(self))
+        )
+        return code_step_texts + self._own_text_count(skip_system=skip_system, skip_tool=skip_tool)
+
+    def _own_text_count(self, *, skip_system: bool, skip_tool: bool) -> int:
         is_tool_output: Final = holds_tool_result(self)
         role: Final = "tool" if is_tool_output else (self.role or "").lower()
         if role_out_of_guardrail_scope(role, skip_system_message=skip_system, skip_tool_message=skip_tool):

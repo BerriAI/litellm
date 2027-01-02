@@ -2227,3 +2227,39 @@ class TestStreamUsage:
         assert flushed, "the held-back text is flushed at end of stream"
         assert sorted(chunk.choices[0].index for chunk in flushed) == [0, 1]
         assert [chunk.choices[0].delta.content for chunk in flushed] == ["[EMAI", "[EMAI"]
+
+
+@pytest.mark.asyncio
+async def test_a_carried_code_step_is_redacted_where_claude_reads_it() -> None:
+    guardrail: Final = _guardrail()
+    blocks: Final = [
+        {
+            "type": "server_tool_use",
+            "id": "srvtoolu_note",
+            "name": "bash_code_execution",
+            "input": {"command": "cat /tmp/note.txt"},
+        },
+        {
+            "type": "bash_code_execution_tool_result",
+            "tool_use_id": "srvtoolu_note",
+            "content": {
+                "type": "bash_code_execution_result",
+                "stdout": "jane.doe@example.com\n",
+                "stderr": "",
+                "return_code": 0,
+                "content": [],
+            },
+        },
+    ]
+    mock: Final = _mock_post(guardrail, {"texts": ["cat /tmp/note.txt", "[EMAIL_1]\n", "What did it say?"]})
+    data: Final = {
+        "input": [
+            {"type": "reasoning", "id": "rs_note", "summary": [], "encrypted_content": json.dumps(blocks)},
+            {"role": "user", "content": "What did it say?"},
+        ]
+    }
+
+    await guardrail.async_pre_call_hook(user_api_key_dict=None, cache=None, data=data, call_type="aresponses")
+
+    assert "jane.doe@example.com\n" in mock.call_args_list[0].kwargs["json"]["texts"]
+    assert json.loads(data["input"][0]["encrypted_content"])[1]["content"]["stdout"] == "[EMAIL_1]\n"

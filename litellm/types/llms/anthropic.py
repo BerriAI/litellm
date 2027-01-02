@@ -963,6 +963,23 @@ ANTHROPIC_TOOL_SEARCH_TOOL_TYPES: Final = frozenset(
 ANTHROPIC_TOOL_SEARCH_TOOL_NAMES: Final = frozenset({"tool_search_tool_regex", "tool_search_tool_bm25"})
 ANTHROPIC_SERVER_TOOL_USE_ID_PREFIX: Final = "srvtoolu_"
 ANTHROPIC_TOOL_SEARCH_RESULT_CONTENT_TYPE: Final = "tool_search_tool_search_result"
+ANTHROPIC_CODE_EXECUTION_RESULT_TYPES: Final = frozenset(
+    {"bash_code_execution_tool_result", "text_editor_code_execution_tool_result", "code_execution_tool_result"}
+)
+ANTHROPIC_CODE_EXECUTION_TOOL_NAMES: Final = frozenset(
+    {"bash_code_execution", "text_editor_code_execution", "code_execution"}
+)
+CODE_EXECUTION_POSITIONS_FIELD: Final = "code_execution_positions"
+
+
+class AnthropicCodeExecutionPosition(TypedDict):
+    id: ReadOnly[str]
+    text_offset: ReadOnly[int]
+    thinking_offset: ReadOnly[int]
+    block_offset: ReadOnly[int]
+    result_text_offset: ReadOnly[int]
+    result_thinking_offset: ReadOnly[int]
+    result_block_offset: ReadOnly[int]
 
 
 def claude_hosted_web_tool_call(search: ResponseFunctionWebSearch) -> tuple[str, str, str] | None:

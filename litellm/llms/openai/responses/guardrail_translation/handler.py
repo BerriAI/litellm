@@ -46,7 +46,7 @@ from collections.abc import (
     MutableSequence,
     Sequence,
 )
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from functools import partial
 from itertools import accumulate, chain, count, groupby, repeat
 from types import MappingProxyType
@@ -102,6 +102,13 @@ from litellm.llms.base_llm.guardrail_translation.utils import (
     unappliable_request_rewrite,
     with_web_search_call_arguments,
 )
+from litellm.llms.openai.responses.guardrail_translation.code_steps import (
+    code_step_ids,
+    code_step_row_rewrites,
+    scanned_code_step_texts,
+    with_code_step_rewrites,
+    without_code_step_rows,
+)
 from litellm.llms.openai.responses.guardrail_translation.tool_merge import (
     append_returned_tools,
     merge_guardrailed_tools,
@@ -114,7 +121,9 @@ from litellm.responses.litellm_completion_transformation.compaction_items import
 )
 from litellm.responses.litellm_completion_transformation.custom_tools import without_malformed_tool_flags
 from litellm.responses.litellm_completion_transformation.reasoning_items import (
+    CodeStepText,
     thinking_block_texts,
+    with_code_step_texts,
     with_thinking_text,
 )
 from litellm.responses.litellm_completion_transformation.tool_search import is_server_tool_search_tool
@@ -517,7 +526,11 @@ def _is_tool_search_item(item: object) -> bool:
 
 
 def _joins_assistant_turn(item: object) -> bool:
-    return _is_tool_call_item(item) or _is_tool_search_item(item)
+    return (
+        _is_tool_call_item(item)
+        or _is_tool_search_item(item)
+        or stream_item_field(item, "type") == "code_interpreter_call"
+    )
 
 
 def _hosted_web_tool_call(item: object, index: int) -> ChatCompletionToolCallChunk | None:
@@ -1136,6 +1149,9 @@ def _input_item_provenance(
     return item_for_message, tainted
 
 
+_InputTextSlot: TypeAlias = tuple[int, int | None | CodeStepText]
+
+
 class _RequestFields(NamedTuple):
     input: tuple[object, ...]
     instructions: str | None
@@ -1143,7 +1159,7 @@ class _RequestFields(NamedTuple):
 
 class _ExtractedInputs(NamedTuple):
     inputs: GenericGuardrailAPIInputs
-    task_mappings: tuple[tuple[int, int | None], ...]
+    task_mappings: tuple[_InputTextSlot, ...]
     instructions: str | None
 
 
@@ -1337,6 +1353,14 @@ def _summarized_encrypted_content(item: Mapping[str, object]) -> str | None:
         return None
     encrypted_content: Final = item["encrypted_content"]
     return encrypted_content if isinstance(encrypted_content, str) else None
+
+
+def _write_back_code_step_text(item: Mapping[str, object], slot: CodeStepText, guardrail_response: str) -> None:
+    encrypted_content: Final = item.get("encrypted_content")
+    if isinstance(encrypted_content, str):
+        _assignable(item)["encrypted_content"] = with_code_step_texts(
+            encrypted_content, (replace(slot, text=guardrail_response),)
+        )
 
 
 def _rewritten_whole_text(item: object, field: str, guardrail_response: str) -> object | None:
@@ -1670,13 +1694,14 @@ class OpenAIResponsesHandler(BaseTranslation):
     assembles_streamed_response = True
 
     def get_structured_messages(
-        self, data: dict[str, object], *, keep_tool_errors: bool = False
+        self, data: dict[str, object], *, keep_tool_errors: bool = False, code_step_rows: bool = False
     ) -> list[AllMessageValues] | None:
         """
         Convert Responses API request data to OpenAI-spec structured messages.
 
         Transforms `input` (string or ResponseInputParam) and optional
-        `instructions` into chat completion messages.
+        `instructions` into chat completion messages. ``code_step_rows`` adds a
+        ``tool`` row per code execution step Claude's reasoning items carry.
         """
         input_data: Final[object] = data.get("input")
         if not _is_responses_input(input_data):
@@ -1686,6 +1711,7 @@ class OpenAIResponsesHandler(BaseTranslation):
             responses_api_request=data,
             replay_tool_search=True,
             member_name=qualified_member_name,
+            code_step_rows=code_step_rows,
         )
         return cast(list[AllMessageValues], messages) if messages else None
 
@@ -1713,8 +1739,7 @@ class OpenAIResponsesHandler(BaseTranslation):
             if isinstance(input_data, str)
             else _with_mcp_exchanges_as_function_calls(input_data, mcp_call_ids)
         )
-        structured_messages: Final = self.get_structured_messages({**data, "input": chat_input})
-        all_messages: Final = structured_messages or []
+        all_messages: Final = self.get_structured_messages({**data, "input": chat_input}, code_step_rows=True) or []
         texts_by_tool_row: Final = _texts_by_tool_row(all_messages, chat_input)
         scoped_indices: Final = tuple(
             index
@@ -1727,7 +1752,7 @@ class OpenAIResponsesHandler(BaseTranslation):
             (_split_into_text_parts(all_messages[index], texts_by_tool_row.get(index, ())), all_messages[index])
             for index in scoped_indices
         )
-        scoped_structured_messages: Final = [split for split, _ in split_rows] if structured_messages else None
+        scoped_structured_messages: Final = [split for split, _ in split_rows] if all_messages else None
         raw_tools: Final = data.get("tools")
         original_tools: Final[tuple[Mapping[str, object], ...]] = (
             tuple(raw_tools) if isinstance(raw_tools, list) else ()
@@ -1782,7 +1807,7 @@ class OpenAIResponsesHandler(BaseTranslation):
         )
         written_back: Final = self._written_back_request_fields(
             data,
-            structured_messages or (),
+            all_messages,
             scoped_indices,
             scoped_structured_messages,
             tuple((split, original) for split, original in split_rows if split is not original),
@@ -1848,7 +1873,7 @@ class OpenAIResponsesHandler(BaseTranslation):
         instructions: Final = scannable_instructions(data, skip_system=skip_system or scan_only)
         texts_to_check: Final[list[str]] = [] if instructions is None else [instructions]
         images_to_check: Final[list[str]] = []
-        task_mappings: Final[list[tuple[int, int | None]]] = []
+        task_mappings: Final[list[_InputTextSlot]] = []
         tools_to_check: Final[list[ChatCompletionToolParam]] = list(  # mutable-ok: guardrail inputs want a list
             copy.deepcopy(
                 tuple(
@@ -1862,7 +1887,13 @@ class OpenAIResponsesHandler(BaseTranslation):
             if not scan_only:
                 texts_to_check.append(input_data)
         else:
+            scans_tool_results: Final = not role_out_of_guardrail_scope(
+                "tool", skip_system_message=skip_system, skip_tool_message=skip_tool, scan_only_tool_results=scan_only
+            )
             for msg_idx, message in enumerate(input_data):
+                for code_text in scanned_code_step_texts(message) if scans_tool_results else ():
+                    texts_to_check.append(code_text.text)
+                    task_mappings.append((msg_idx, code_text))
                 if role_out_of_guardrail_scope(
                     _input_item_role(message),
                     skip_system_message=skip_system,
@@ -1911,8 +1942,27 @@ class OpenAIResponsesHandler(BaseTranslation):
                 full_messages=structured_messages, scoped_indices=scoped_indices, guardrailed_scoped=guardrailed
             )
         )
-        return _patch_or_convert_request_fields(
-            data.get("input"), data.get("instructions"), structured_messages, merged, data.get("tools")
+        raw_input: Final = data.get("input")
+        input_items: Final = as_object_list(raw_input) or ()
+        step_ids: Final = code_step_ids(input_items)
+        if not step_ids:
+            return _patch_or_convert_request_fields(
+                raw_input, data.get("instructions"), structured_messages, merged, data.get("tools")
+            )
+        rewrites: Final = code_step_row_rewrites(merged, input_items)
+        if rewrites is None:
+            raise unappliable_request_rewrite(guardrail_to_apply.guardrail_name)
+        fields: Final = _patch_or_convert_request_fields(
+            raw_input,
+            data.get("instructions"),
+            without_code_step_rows(structured_messages, step_ids),
+            list(without_code_step_rows(merged, step_ids)),
+            data.get("tools"),
+        )
+        return (
+            None
+            if fields is None
+            else fields._replace(input=tuple(with_code_step_rewrites(item, rewrites) for item in fields.input))
         )
 
     def extract_request_tool_names(self, data: Mapping[str, object]) -> list[str]:
@@ -1957,7 +2007,7 @@ class OpenAIResponsesHandler(BaseTranslation):
         msg_idx: int,
         texts_to_check: list[str],
         images_to_check: list[str],
-        task_mappings: list[tuple[int, int | None]],
+        task_mappings: list[_InputTextSlot],
     ) -> None:
         """
         Extract text content and images from an input message.
@@ -2005,7 +2055,7 @@ class OpenAIResponsesHandler(BaseTranslation):
         self,
         messages: Sequence[Mapping[str, object]],
         responses: Sequence[str],
-        task_mappings: Sequence[tuple[int, int | None]],
+        task_mappings: Sequence[_InputTextSlot],
     ) -> None:
         """
         Apply guardrail responses back to input messages.
@@ -2015,10 +2065,12 @@ class OpenAIResponsesHandler(BaseTranslation):
 
         Override this method to customize how responses are applied.
         """
-        for guardrail_response, mapping in zip(responses, task_mappings):
-            msg_idx = cast(int, mapping[0])
-            content_idx_optional = cast(int | None, mapping[1])
+        for guardrail_response, (msg_idx, slot) in zip(responses, task_mappings):
             item = messages[msg_idx]
+            if isinstance(slot, CodeStepText):
+                _write_back_code_step_text(item, slot, guardrail_response)
+                continue
+            content_idx_optional = slot
 
             encrypted_content = _summarized_encrypted_content(item)
             if encrypted_content is not None:

@@ -12,7 +12,7 @@ import json
 import math
 import re
 from collections.abc import Callable, Iterator, Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from itertools import count
 from typing import Final
 
@@ -30,6 +30,11 @@ from litellm.responses.litellm_completion_transformation.compaction_items import
     compaction_summary,
     input_items,
     with_visited_compaction_summary,
+)
+from litellm.responses.litellm_completion_transformation.reasoning_items import (
+    code_step_rows,
+    code_step_texts,
+    with_code_step_texts,
 )
 
 # Call types whose body carries free-form chat / prompt text that
@@ -339,6 +344,7 @@ def _coerce_input_to_messages(input_value: object) -> list[dict[str, object]]:
             if _part_text(item) is not None:
                 messages.append({"role": item.get("role") or "user", "content": [item]})
             elif item.get("type") == "reasoning":
+                messages.extend(map(dict, code_step_rows(item.get("encrypted_content"))))
                 if "content" in item:
                     messages.append(
                         {
@@ -390,6 +396,29 @@ def _call_item(item: object) -> tuple[str, object] | None:
     fields: Final = _text_object(item)
     field: Final = _CALL_ITEM_FIELDS.get(str(fields.get("type"))) if fields is not None else None
     return (field, fields.get(field)) if fields is not None and field is not None and field in fields else None
+
+
+@dataclass(frozen=True, slots=True)
+class _VisitedCodeSteps:
+    encrypted_content: str
+    visited: int
+
+
+def _visited_code_steps(item: Mapping[str, object], visit: Callable[[str], str]) -> _VisitedCodeSteps | None:
+    """
+    A reasoning item's code execution steps go back to Claude as tool results,
+    so each of their texts is visited and written back where it was read.
+    """
+    encrypted_content: Final = item.get("encrypted_content")
+    texts: Final = code_step_texts(encrypted_content)
+    if not texts or not isinstance(encrypted_content, str):
+        return None
+    return _VisitedCodeSteps(
+        encrypted_content=with_code_step_texts(
+            encrypted_content, tuple(replace(text, text=visit(text.text)) for text in texts)
+        ),
+        visited=len(texts),
+    )
 
 
 def walk_user_text(
@@ -532,6 +561,9 @@ def walk_user_text(
                     visited += 1
                     input_value[idx] = {**item, "text": visit(item_text)}
                 elif item.get("type") == "reasoning":
+                    if not skip_tool_message and (rewritten_steps := _visited_code_steps(item, visit)) is not None:
+                        visited += rewritten_steps.visited
+                        item["encrypted_content"] = rewritten_steps.encrypted_content
                     if "content" in item:
                         item["content"] = _rewrite_content(item["content"])
                     if isinstance(item.get("summary"), list):
