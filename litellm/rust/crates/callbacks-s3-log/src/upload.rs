@@ -1,6 +1,6 @@
 use std::{
     sync::{
-        Arc,
+        Arc, Mutex, PoisonError,
         atomic::{AtomicUsize, Ordering},
     },
     time::{Duration, SystemTime},
@@ -15,9 +15,9 @@ use litellm_s3::signed::{Reply, SendError, SignedRequest, send};
 use reqwest::Method;
 
 use crate::{
-    key::{hex_sha256, object_url},
+    key::{Location, hex_sha256, locate},
     limiter::Limiter,
-    settings::{Environment, Settings},
+    settings::{Environment, Settings, valid_region},
 };
 
 const ATTEMPTS: u32 = 3;
@@ -163,6 +163,7 @@ pub struct Uploader {
     pub clock: Clock,
     pub backoff: Backoff,
     pub retries: AtomicUsize,
+    pub bucket_region: Mutex<Option<String>>,
 }
 
 enum Attempt {
@@ -170,17 +171,17 @@ enum Attempt {
     Failed(SendError),
 }
 
+fn xml_element<'a>(body: &'a str, element: &str) -> Option<&'a str> {
+    let open = format!("<{element}>");
+    let close = format!("</{element}>");
+    body.split(open.as_str()).skip(1).find_map(|after| {
+        let length = after.find('<').unwrap_or(after.len());
+        (length > 0 && after[length..].starts_with(close.as_str())).then_some(&after[..length])
+    })
+}
+
 pub fn error_code(body: &str) -> Option<&str> {
-    let mut rest = body;
-    while let Some(start) = rest.find("<Code>") {
-        let after = &rest[start + "<Code>".len()..];
-        let code_length = after.find('<').unwrap_or(after.len());
-        if code_length > 0 && after[code_length..].starts_with("</Code>") {
-            return Some(&after[..code_length]);
-        }
-        rest = after;
-    }
-    None
+    xml_element(body, "Code")
 }
 
 pub fn is_terminal(status: u16, body: &str) -> bool {
@@ -190,6 +191,19 @@ pub fn is_terminal(status: u16, body: &str) -> bool {
 
 pub fn python_backoff(attempt: u32) -> Duration {
     Duration::from_secs_f64(f64::from(1u32 << attempt) * (0.5 + rand::random::<f64>()))
+}
+
+pub fn taught_region<'a>(reply: &'a Reply, signed_region: &str) -> Option<&'a str> {
+    if !matches!(reply.status, 301 | 400) {
+        return None;
+    }
+    let teaches = |region: &&str| valid_region(region) && *region != signed_region;
+    reply.bucket_region.as_deref().filter(teaches).or_else(|| {
+        std::str::from_utf8(&reply.body)
+            .ok()
+            .and_then(|body| xml_element(body, "Region"))
+            .filter(teaches)
+    })
 }
 
 fn is_throttled(attempt: &Attempt) -> bool {
@@ -245,16 +259,45 @@ impl Uploader {
             .await;
     }
 
+    fn locate(&self, key: &str) -> Result<Location, String> {
+        let bucket_region = self
+            .bucket_region
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone();
+        locate(
+            &self.settings,
+            bucket_region,
+            self.environment_region.clone(),
+            key,
+        )
+    }
+
+    fn learn_region(&self, reply: &Reply, signed_region: &str) -> bool {
+        let Some(region) = taught_region(reply, signed_region) else {
+            return false;
+        };
+        let previous = self
+            .bucket_region
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .replace(region.to_owned());
+        if previous.as_deref() != Some(region) {
+            tracing::warn!(
+                "s3 logging: S3 says the bucket is in {region}, not {signed_region}, sending to {region} from now on"
+            );
+        }
+        true
+    }
+
     async fn attempt(
         &self,
         url: &str,
+        region: &str,
         headers: &[(String, String)],
         body: &Bytes,
     ) -> Result<Attempt, String> {
         let credentials = self.resolve_credentials().await?;
-        let region = self
-            .settings
-            .signing_region(|| Ok(self.environment_region.clone()))?;
         let put = || {
             send(
                 &self.client,
@@ -263,7 +306,7 @@ impl Uploader {
                     url,
                     headers,
                     body: body.clone(),
-                    region: &region,
+                    region,
                     credentials: &credentials,
                     time: (self.clock)(),
                     read_timeout: Some(self.settings.attempt_timeout),
@@ -304,11 +347,18 @@ impl Uploader {
         limiter: &Limiter,
         in_flush: bool,
     ) -> Outcome {
-        let url = object_url(&self.settings, &object.key);
         let headers = self.headers(object, body);
         let mut attempt_number = 0;
+        let mut redirected = false;
         let last = loop {
-            let attempt = match self.attempt(&url, &headers, body).await {
+            let Location { region, url } = match self.locate(&object.key) {
+                Ok(location) => location,
+                Err(error) => {
+                    tracing::error!("Error uploading to s3: {error}");
+                    return Outcome::Retry;
+                }
+            };
+            let attempt = match self.attempt(&url, &region, &headers, body).await {
                 Ok(attempt) => attempt,
                 Err(error) => {
                     tracing::error!("Error uploading to s3: {error}");
@@ -316,6 +366,13 @@ impl Uploader {
                 }
             };
             limiter.record(is_throttled(&attempt));
+            if !redirected
+                && let Attempt::Reply(reply) = &attempt
+                && self.learn_region(reply, &region)
+            {
+                redirected = true;
+                continue;
+            }
             if attempt_number + 1 >= ATTEMPTS {
                 break attempt;
             }
@@ -372,6 +429,27 @@ impl Uploader {
         }
     }
 
+    async fn read(&self, key: &str, credentials: &Credentials) -> Result<(Reply, String), String> {
+        let Location { region, url } = self.locate(key)?;
+        let headers = [("x-amz-content-sha256".to_owned(), EMPTY_SHA256.to_owned())];
+        let reply = send(
+            &self.download_client,
+            SignedRequest {
+                method: Method::GET,
+                url: &url,
+                headers: &headers,
+                body: Bytes::new(),
+                region: &region,
+                credentials,
+                time: (self.clock)(),
+                read_timeout: Some(self.settings.download_read_timeout),
+            },
+        )
+        .await
+        .map_err(|error| error.to_string())?;
+        Ok((reply, region))
+    }
+
     pub async fn download(&self, key: &str) -> Option<Bytes> {
         let credentials = match self.resolve_credentials().await {
             Ok(credentials) => credentials,
@@ -380,31 +458,16 @@ impl Uploader {
                 return None;
             }
         };
-        let Some(region) = self
-            .settings
-            .region_name
+        let first = self.read(key, &credentials).await;
+        let learned = first
             .as_ref()
-            .map(litellm_python_compat::json::loaded_str)
-        else {
-            tracing::error!("Error downloading from S3: no s3_region_name to sign with");
-            return None;
+            .is_ok_and(|(reply, region)| self.learn_region(reply, region));
+        let read = if learned {
+            self.read(key, &credentials).await
+        } else {
+            first
         };
-        let headers = [("x-amz-content-sha256".to_owned(), EMPTY_SHA256.to_owned())];
-        let reply = send(
-            &self.download_client,
-            SignedRequest {
-                method: Method::GET,
-                url: &object_url(&self.settings, key),
-                headers: &headers,
-                body: Bytes::new(),
-                region: &region,
-                credentials: &credentials,
-                time: (self.clock)(),
-                read_timeout: Some(self.settings.download_read_timeout),
-            },
-        )
-        .await;
-        match reply {
+        match read.map(|(reply, _)| reply) {
             Ok(reply) if reply.status == 200 => Some(reply.body),
             Ok(reply) => {
                 tracing::error!("S3 object not found, saw response={}", reply.text());
@@ -447,6 +510,58 @@ mod tests {
         #[case] expected: bool,
     ) {
         assert_eq!(is_terminal(status, body), expected);
+    }
+
+    #[rstest]
+    #[case::permanent_redirect(301, Some("eu-west-1"), Some("eu-west-1"))]
+    #[case::wrong_signing_region(400, Some("eu-west-1"), Some("eu-west-1"))]
+    #[case::no_header(301, None, None)]
+    #[case::same_region(301, Some("us-east-1"), None)]
+    #[case::invalid_region(301, Some("EU_West"), None)]
+    #[case::empty_region(400, Some(""), None)]
+    #[case::delivered(200, Some("eu-west-1"), None)]
+    #[case::forbidden(403, Some("eu-west-1"), None)]
+    fn only_a_redirect_naming_another_valid_region_teaches_it(
+        #[case] status: u16,
+        #[case] bucket_region: Option<&str>,
+        #[case] expected: Option<&str>,
+    ) {
+        let reply = Reply {
+            status,
+            bucket_region: bucket_region.map(str::to_owned),
+            body: Bytes::new(),
+        };
+        assert_eq!(taught_region(&reply, "us-east-1"), expected);
+    }
+
+    fn wrong_signing_region(bucket_region: &str) -> Bytes {
+        Bytes::from(format!(
+            "<Error><Code>AuthorizationHeaderMalformed</Code><Message>The authorization header is malformed; \
+             the region 'us-west-2' is wrong; expecting '{bucket_region}'</Message>\
+             <Region>{bucket_region}</Region><RequestId>R</RequestId><HostId>H</HostId></Error>"
+        ))
+    }
+
+    #[rstest]
+    #[case::body_names_the_bucket_region(400, None, "us-east-2", "us-west-2", Some("us-east-2"))]
+    #[case::invalid_header(400, Some("EU_West"), "us-east-2", "us-west-2", Some("us-east-2"))]
+    #[case::header_wins(400, Some("eu-west-1"), "us-east-2", "us-west-2", Some("eu-west-1"))]
+    #[case::signed_for_the_body_region(400, None, "us-east-2", "us-east-2", None)]
+    #[case::invalid_body_region(400, None, "US_East", "us-west-2", None)]
+    #[case::forbidden(403, None, "us-east-2", "us-west-2", None)]
+    fn a_wrong_region_error_body_teaches_when_the_header_does_not(
+        #[case] status: u16,
+        #[case] bucket_region: Option<&str>,
+        #[case] body_region: &str,
+        #[case] signed_region: &str,
+        #[case] expected: Option<&str>,
+    ) {
+        let reply = Reply {
+            status,
+            bucket_region: bucket_region.map(str::to_owned),
+            body: wrong_signing_region(body_region),
+        };
+        assert_eq!(taught_region(&reply, signed_region), expected);
     }
 
     #[rstest]
