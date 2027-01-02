@@ -2,6 +2,8 @@
 //! the body, model in the URL, Vertex's betas and labels), sent with a Google access token to the
 //! project and region the call resolves.
 
+use std::collections::BTreeMap;
+
 use crate::anthropic::messages::handler::shape_anthropic_messages_request;
 use crate::vertex_ai::common_utils::vertex_region;
 use litellm_auth::VertexParams;
@@ -9,7 +11,7 @@ use litellm_auth_gcp::{
     VertexConfig, get_vertex_ai_project, get_vertex_ai_project_from_credentials, secret_names,
     vertex::vertex_location,
 };
-use litellm_host::interceptors::RetriedRequest;
+use litellm_host::{interceptors::RetriedRequest, raw_json};
 use litellm_http::request::{header_value, without_headers};
 use litellm_llms_types::{
     formats::messages::{MessagesOptionalParams, MessagesRequest, MessagesTool, OutputConfig},
@@ -57,6 +59,8 @@ const CONTENT_TYPE_HEADER: &str = "content-type";
 const JSON_CONTENT_TYPE: &str = "application/json";
 const VERSIONS_SERVED_AS_VERTEX_DEFAULT: [&str; 3] = ["", "2023-01-01", "2023-06-01"];
 const VERSIONS_VERTEX_ACCEPTS_IN_BODY: [&str; 2] = [ANTHROPIC_VERSION, "2026-10-21"];
+const FIELDS_STATIC_ACROSS_TURNS: [&str; 2] = ["tools", "system"];
+const FIELDS_GROWING_EACH_TURN: [&str; 1] = ["messages"];
 
 /// Claude on Vertex AI, Python's `VertexAIPartnerModelsAnthropicMessagesConfig`: the Anthropic
 /// payload addressed to a project and location, authenticated with a Google access token.
@@ -227,10 +231,17 @@ impl MessagesDialect for VertexAiMessagesConfig {
         Ok((strip_cache_control_scope(request), headers))
     }
 
-    /// Vertex addresses the model in the URL and rejects it in the body. Its prompt cache misses
-    /// when the growing `messages` precede the stable `system` and `tools`, so `messages` go last.
+    /// Vertex addresses the model in the URL and rejects it in the body.
     fn wire_body(&self, body: Value) -> Value {
-        with_messages_last(without_model(body))
+        lead_with_prompt_cache_prefix(without_model(body))
+    }
+
+    fn wire_bytes(
+        &self,
+        body: &Value,
+        static_prefix_min_bytes: usize,
+    ) -> serde_json::Result<Vec<u8>> {
+        with_padded_static_prefix(body, static_prefix_min_bytes)
     }
 }
 
@@ -477,13 +488,42 @@ fn without_model(mut body: Value) -> Value {
     body
 }
 
-fn with_messages_last(mut body: Value) -> Value {
-    if let Value::Object(fields) = &mut body
-        && let Some(messages) = fields.shift_remove("messages")
-    {
-        fields.insert("messages".to_string(), messages);
+fn lead_with_prompt_cache_prefix(body: Value) -> Value {
+    match body {
+        Value::Object(mut fields) => {
+            let prefix: Vec<(String, Value)> = FIELDS_STATIC_ACROSS_TURNS
+                .iter()
+                .chain(&FIELDS_GROWING_EACH_TURN)
+                .filter_map(|field| fields.shift_remove_entry(*field))
+                .collect();
+            Value::Object(prefix.into_iter().chain(fields).collect())
+        }
+        other => other,
     }
-    body
+}
+
+/// Puts whitespace in front of the body until `tools` and `system` end at `min_bytes`. According to
+/// Google's Vertex AI support, Vertex picks the serving region from a hash of the first 16,384 body
+/// bytes, and each region has its own prompt cache. Without padding, each new message of a small
+/// prompt changes that hash.
+fn with_padded_static_prefix(body: &Value, min_bytes: usize) -> serde_json::Result<Vec<u8>> {
+    let serialized = raw_json::to_vec(body)?;
+    let static_fields: BTreeMap<&str, &Value> = FIELDS_STATIC_ACROSS_TURNS
+        .into_iter()
+        .filter_map(|field| Some((field, body.get(field)?)))
+        .collect();
+    let static_end = raw_json::to_vec(&static_fields)?.len() - 1;
+    if static_fields.is_empty()
+        || static_end >= min_bytes
+        || !contains(&serialized, br#""cache_control""#)
+    {
+        return Ok(serialized);
+    }
+    Ok([b" ".repeat(min_bytes - static_end), serialized].concat())
+}
+
+fn contains(bytes: &[u8], needle: &[u8]) -> bool {
+    bytes.windows(needle.len()).any(|window| window == needle)
 }
 
 fn vertex_version<'a>(
@@ -1151,7 +1191,7 @@ mod tests {
     }
 
     #[rstest]
-    fn the_wire_body_puts_messages_after_every_other_field() {
+    fn the_wire_body_leads_with_tools_then_system_then_messages() {
         let request: MessagesRequest = serde_json::from_value(json!({
             "model": "claude-sonnet-4-5@20250929",
             "max_tokens": 16,
@@ -1168,12 +1208,16 @@ mod tests {
         .unwrap();
         let wire = VERTEX_AI_MESSAGES_CONFIG.wire_body(body.clone());
         let fields = wire.as_object().unwrap();
-        assert_eq!(
-            fields.keys().next_back().map(String::as_str),
-            Some("messages")
-        );
-        assert_eq!(fields["messages"], body["messages"]);
-        assert_eq!(fields.len(), body.as_object().unwrap().len() - 1);
+        let leading: Vec<&str> = fields.keys().take(3).map(String::as_str).collect();
+        assert_eq!(leading, ["tools", "system", "messages"]);
+        let sent: serde_json::Map<String, Value> = body
+            .as_object()
+            .unwrap()
+            .iter()
+            .filter(|(field, _)| *field != "model")
+            .map(|(field, value)| (field.clone(), value.clone()))
+            .collect();
+        assert_eq!(fields, &sent);
     }
 
     #[rstest]

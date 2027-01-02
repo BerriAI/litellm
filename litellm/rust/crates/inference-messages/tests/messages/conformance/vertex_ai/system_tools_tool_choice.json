@@ -14,7 +14,7 @@
           "Bearer <google-token>"
         ],
         "content-length": [
-          "699"
+          "16760"
         ],
         "content-type": [
           "application/json"
@@ -24,7 +24,40 @@
         ]
       },
       "body": {
-        "anthropic_version": "vertex-2023-10-16",
+        "tools": [
+          {
+            "name": "get_weather",
+            "description": "Weather for a city",
+            "input_schema": {
+              "type": "object",
+              "properties": {
+                "city": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "city"
+              ]
+            }
+          },
+          {
+            "type": "custom",
+            "name": "get_time",
+            "input_schema": {
+              "type": "object"
+            }
+          }
+        ],
+        "system": [
+          {
+            "type": "text",
+            "text": "be terse",
+            "cache_control": {
+              "type": "ephemeral",
+              "ttl": "5m"
+            }
+          }
+        ],
         "messages": [
           {
             "role": "user",
@@ -54,41 +87,8 @@
             ]
           }
         ],
+        "anthropic_version": "vertex-2023-10-16",
         "max_tokens": 16,
-        "system": [
-          {
-            "type": "text",
-            "text": "be terse",
-            "cache_control": {
-              "type": "ephemeral",
-              "ttl": "5m"
-            }
-          }
-        ],
-        "tools": [
-          {
-            "name": "get_weather",
-            "description": "Weather for a city",
-            "input_schema": {
-              "type": "object",
-              "properties": {
-                "city": {
-                  "type": "string"
-                }
-              },
-              "required": [
-                "city"
-              ]
-            }
-          },
-          {
-            "type": "custom",
-            "name": "get_time",
-            "input_schema": {
-              "type": "object"
-            }
-          }
-        ],
         "tool_choice": {
           "type": "tool",
           "name": "get_weather"

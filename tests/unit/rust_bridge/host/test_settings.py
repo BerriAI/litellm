@@ -239,6 +239,7 @@ def test_provider_defaults_read_the_litellm_globals(monkeypatch: pytest.MonkeyPa
     monkeypatch.setattr(litellm, "bedrock_session_tag_fields", ["user_api_key_team_id"])
     monkeypatch.setattr(litellm, "bedrock_session_name_fields", ["user_api_key_user_id"])
     monkeypatch.setattr(litellm, "vertex_request_label_fields", ["user_api_key_team_id"])
+    monkeypatch.setattr(litellm, "vertex_claude_static_prefix_min_bytes", 32_768)
 
     assert settings.provider_defaults() == settings.ProviderDefaults(
         vertex_project="configured-project",
@@ -252,4 +253,5 @@ def test_provider_defaults_read_the_litellm_globals(monkeypatch: pytest.MonkeyPa
         bedrock_session_tag_fields=["user_api_key_team_id"],
         bedrock_session_name_fields=["user_api_key_user_id"],
         vertex_request_label_fields=["user_api_key_team_id"],
+        vertex_claude_static_prefix_min_bytes=32_768,
     )

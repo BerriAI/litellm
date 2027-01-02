@@ -309,6 +309,7 @@ fn shaping(
         vertex: match deployment.provider() {
             VERTEX_AI => VertexShaping {
                 supported_regions: supported_regions(catalog, &params.model),
+                ..VertexShaping::default()
             },
             _ => VertexShaping::default(),
         },

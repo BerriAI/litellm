@@ -94,12 +94,6 @@ pub fn outbound_request(
     }
 }
 
-pub fn raw_leaf_body(body: &Value) -> Result<Bytes, litellm_http::Error> {
-    litellm_host::raw_json::to_vec(body)
-        .map(Bytes::from)
-        .map_err(litellm_http::Error::request_body)
-}
-
 pub fn serialized_outbound_request(
     authenticated: Authenticated,
     url: &str,
