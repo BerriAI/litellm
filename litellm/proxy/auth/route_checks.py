@@ -1,6 +1,7 @@
 import posixpath
 import re
 from collections.abc import Collection, Iterable, Mapping
+from functools import lru_cache
 from itertools import accumulate, chain
 from typing import Final, cast
 
@@ -173,6 +174,22 @@ def is_proxy_credential_pass_through_route(route: str) -> bool:
 
 def _allowed_passthrough_routes(metadata: Mapping[str, object] | None) -> object:
     return (metadata or {}).get("allowed_passthrough_routes")
+
+
+_STATIC_INFERENCE_PATHS: Final = frozenset(
+    path for path in LiteLLMRoutes.llm_api_routes.value if "{" not in path and "*" not in path
+)
+_BUILTIN_ROUTE_GROUPS: Final = (
+    LiteLLMRoutes.management_routes.value,
+    LiteLLMRoutes.passthrough_routes_wildcard.value,
+    LiteLLMRoutes.mcp_inference_routes.value,
+    LiteLLMRoutes.agent_inference_routes.value,
+)
+
+
+@lru_cache(maxsize=512)
+def _matches_builtin_patterns(route: str, patterns: tuple[str, ...]) -> bool:
+    return RouteChecks.matches_route_patterns(route, patterns)
 
 
 class RouteChecks:
@@ -905,6 +922,16 @@ class RouteChecks:
         if route in allowed_routes:
             return True
 
+        if (
+            type(route) is str
+            and route in _STATIC_INFERENCE_PATHS
+            and any(allowed_routes is group for group in _BUILTIN_ROUTE_GROUPS)
+        ):
+            return _matches_builtin_patterns(route, tuple(allowed_routes))
+        return RouteChecks.matches_route_patterns(route, allowed_routes)
+
+    @staticmethod
+    def matches_route_patterns(route: str, allowed_routes: Collection[str]) -> bool:
         #########################################################
         # wildcard match route is in allowed_routes
         # e.g calling /anthropic/v1/messages is allowed if allowed_routes has /anthropic/*
