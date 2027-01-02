@@ -677,3 +677,47 @@ def test_redact_credentials_in_payload_drops_listed_keys_at_any_depth_with_the_g
         "nested": {"keep": 1, "deeper": [{"apiKey": "REDACTED"}]},
     }
     assert redact_credentials_in_payload(payload)["cost_center_api_key"] == "sk-cost"
+
+
+def test_mask_dict_masks_values_nested_under_a_sensitive_key():
+    masker = SensitiveDataMasker()
+    masked = masker.mask_dict(
+        {
+            "auth": {"header": "header-value-abcdefghijklmnopqrstuvwxyz", "enabled": True},
+            "credentials": {"value": "credential-value-1234567890"},
+            "api_key": [{"value": "key-value-abcdefghijklmnop"}],
+            "model": "gpt-4o",
+        }
+    )
+
+    assert "abcdefghijklmnopqrstuvwxyz" not in str(masked)
+    assert "credential-value-1234567890" not in str(masked)
+    assert "abcdefghijklmnop" not in str(masked)
+    assert masked["auth"]["enabled"] is True
+    assert masked["model"] == "gpt-4o"
+
+
+def test_mask_dict_preserves_numeric_config_under_sensitive_key():
+    masker = SensitiveDataMasker()
+    masked = masker.mask_dict(
+        {
+            "token_thresholds": {"soft_limit": 1000, "hard_limit": 2000},
+            "api_key": 123456789,
+        }
+    )
+    assert masked["token_thresholds"] == {"soft_limit": 1000, "hard_limit": 2000}
+    assert masked["api_key"] != 123456789
+
+
+def test_mask_credentials_in_payload_masks_a_dict_nested_under_a_sensitive_key():
+    from litellm.litellm_core_utils.sensitive_data_masker import mask_credentials_in_payload
+
+    result = mask_credentials_in_payload(
+        {
+            "auth": {"header": "header-value-abcdefghijklmnopqrstuvwxyz"},
+            "model": "gpt-4o",
+        }
+    )
+
+    assert "abcdefghijklmnopqrstuvwxyz" not in str(result)
+    assert result["model"] == "gpt-4o"

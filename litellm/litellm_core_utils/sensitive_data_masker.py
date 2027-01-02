@@ -119,7 +119,9 @@ class SensitiveDataMasker:
 
         for item in values:
             if isinstance(item, Mapping):
-                masked_items.append(self.mask_dict(dict(item), depth + 1, max_depth, excluded_keys))
+                masked_items.append(
+                    self.mask_dict(dict(item), depth + 1, max_depth, excluded_keys, key_is_sensitive)
+                )
             elif isinstance(item, list):
                 masked_items.append(self._mask_sequence(item, depth + 1, max_depth, excluded_keys, key_is_sensitive))
             elif key_is_sensitive and isinstance(item, str):
@@ -136,6 +138,7 @@ class SensitiveDataMasker:
         depth: int = 0,
         max_depth: int = DEFAULT_MAX_RECURSE_DEPTH_SENSITIVE_DATA_MASKER,
         excluded_keys: set[str] | None = None,
+        key_is_sensitive: bool = False,
     ) -> dict[str, Any]:
         if depth >= max_depth:
             return data
@@ -143,14 +146,21 @@ class SensitiveDataMasker:
         masked_data: Final[dict[str, object]] = {}
         for k, v in _object_items(data):
             try:
-                key_is_sensitive = self.is_sensitive_key(k, excluded_keys)
+                own_sensitive = self.is_sensitive_key(k, excluded_keys)
+                effective_sensitive = key_is_sensitive or own_sensitive
                 if isinstance(v, Mapping):
-                    masked_data[k] = self.mask_dict(dict(v), depth + 1, max_depth, excluded_keys)
+                    masked_data[k] = self.mask_dict(
+                        dict(v), depth + 1, max_depth, excluded_keys, effective_sensitive
+                    )
                 elif isinstance(v, list):
-                    masked_data[k] = self._mask_sequence(v, depth + 1, max_depth, excluded_keys, key_is_sensitive)
+                    masked_data[k] = self._mask_sequence(v, depth + 1, max_depth, excluded_keys, effective_sensitive)
                 elif hasattr(v, "__dict__") and not isinstance(v, type):
-                    masked_data[k] = self.mask_dict(vars(v), depth + 1, max_depth, excluded_keys)
-                elif key_is_sensitive:
+                    masked_data[k] = self.mask_dict(
+                        vars(v), depth + 1, max_depth, excluded_keys, effective_sensitive
+                    )
+                # Inherited sensitivity masks strings only; preserve numeric/bool config
+                # (e.g. token_thresholds) so a masked view can be saved back.
+                elif effective_sensitive and (own_sensitive or isinstance(v, str)):
                     str_value = str(v) if v is not None else ""
                     masked_data[k] = self.mask_value(str_value)
                 else:
@@ -223,7 +233,7 @@ class _PayloadWalker:
             return self.masker.mask_value(node) if key_is_sensitive and isinstance(node, str) and node else node
         if depth >= self.max_depth:
             return REDACTED
-        memo_key: Final = (id(node), key_is_sensitive and not isinstance(node, Mapping))
+        memo_key: Final = (id(node), key_is_sensitive)
         cached: Final = self._memo.get(memo_key)
         if cached is not None:
             return cached[1]
@@ -238,7 +248,10 @@ class _PayloadWalker:
         if isinstance(node, BaseModel):
             return self.walk(node.model_dump(), key_is_sensitive, depth)
         if isinstance(node, Mapping):
-            return {k: self.walk(v, self.masker.is_sensitive_key(k), depth + 1) for k, v in node.items()}
+            return {
+                k: self.walk(v, key_is_sensitive or self.masker.is_sensitive_key(k), depth + 1)
+                for k, v in node.items()
+            }
         if isinstance(node, tuple):
             return tuple(self.walk(item, key_is_sensitive, depth + 1) for item in node)
         return [self.walk(item, key_is_sensitive, depth + 1) for item in node]
