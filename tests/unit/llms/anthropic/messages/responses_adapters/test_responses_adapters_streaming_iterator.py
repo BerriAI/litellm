@@ -1562,11 +1562,21 @@ async def _read_until_blocks_close(sse: AnthropicResponsesSSEByteStream, open_bl
     await _read_until_blocks_close(sse, open_blocks - (b'"content_block_stop"' in frame))
 
 
+def _maybe_wrap_for_fallbacks(
+    provider_stream: ResponsesAPIStreamingIterator, model_has_router_fallbacks: bool
+) -> ResponsesAPIStreamingIterator | FallbackResponsesStreamWrapper:
+    if not model_has_router_fallbacks:
+        return provider_stream
+    return FallbackResponsesStreamWrapper(
+        async_generator=_relayed(provider_stream), attempt=Mock(), source_iterator=provider_stream
+    )
+
+
 def _output_tokens_billed_on_disconnect(
-    shape: _ToolCallStreamShape, split_arguments: Callable[[str], tuple[str, ...]]
+    shape: _ToolCallStreamShape, split_arguments: Callable[[str], tuple[str, ...]], model_has_router_fallbacks: bool
 ) -> int | None:
     async def _disconnect_after_the_tool_calls() -> int | None:
-        upstream: Final = ResponsesAPIStreamingIterator(
+        provider_stream: Final = ResponsesAPIStreamingIterator(
             response=httpx.Response(
                 200,
                 stream=_ToolCallProviderStream(
@@ -1582,6 +1592,7 @@ def _output_tokens_billed_on_disconnect(
             request_data={"model": "gpt-5.4-nano", "input": "read the notes and list the files"},
             custom_llm_provider="openai",
         )
+        upstream: Final = _maybe_wrap_for_fallbacks(provider_stream, model_has_router_fallbacks)
         sse: Final = AnthropicResponsesStreamWrapper(responses_stream=upstream, model="m").async_anthropic_sse_wrapper()
         await _read_until_blocks_close(sse, len(_PARALLEL_CALLS))
         partial: Final = sse.partial_response_on_disconnect()
@@ -1600,9 +1611,14 @@ def _output_tokens_billed_on_disconnect(
     ],
     ids=["done_events_only", "output_item_done_only", "arguments_done_only"],
 )
-def test_a_disconnect_after_done_only_tool_calls_bills_the_arguments_the_client_received(shape: _ToolCallStreamShape):
-    billed_for_done_only: Final = _output_tokens_billed_on_disconnect(shape, _no_deltas)
-    billed_for_deltas: Final = _output_tokens_billed_on_disconnect(_ToolCallStreamShape(), _halves)
+@pytest.mark.parametrize("model_has_router_fallbacks", [False, True])
+def test_a_disconnect_after_done_only_tool_calls_bills_the_arguments_the_client_received(
+    shape: _ToolCallStreamShape, model_has_router_fallbacks: bool
+) -> None:
+    billed_for_done_only: Final = _output_tokens_billed_on_disconnect(shape, _no_deltas, model_has_router_fallbacks)
+    billed_for_deltas: Final = _output_tokens_billed_on_disconnect(
+        _ToolCallStreamShape(), _halves, model_has_router_fallbacks
+    )
 
     assert billed_for_deltas
     assert billed_for_done_only == billed_for_deltas
@@ -1650,13 +1666,7 @@ def test_a_disconnect_right_after_the_search_blocks_bills_each_search_as_provide
             request_data={"model": "gpt-5.4-nano", "input": "what is the latest Python release?"},
             custom_llm_provider="openai",
         )
-        relayed: Final = (
-            FallbackResponsesStreamWrapper(
-                async_generator=_relayed(provider_stream), attempt=Mock(), source_iterator=provider_stream
-            )
-            if model_has_router_fallbacks
-            else provider_stream
-        )
+        relayed: Final = _maybe_wrap_for_fallbacks(provider_stream, model_has_router_fallbacks)
         sse: Final = AnthropicResponsesStreamWrapper(
             responses_stream=relayed, model="m", web_search_requested=True
         ).async_anthropic_sse_wrapper()
@@ -1914,13 +1924,7 @@ async def test_a_disconnect_after_a_whole_reasoning_item_bills_the_thinking_the_
         request_data={"model": "gpt-5.4-nano", "input": "tell me a story"},
         custom_llm_provider="openai",
     )
-    upstream: Final = (
-        FallbackResponsesStreamWrapper(
-            async_generator=_relayed(provider_stream), attempt=Mock(), source_iterator=provider_stream
-        )
-        if model_has_router_fallbacks
-        else provider_stream
-    )
+    upstream: Final = _maybe_wrap_for_fallbacks(provider_stream, model_has_router_fallbacks)
     sse: Final = AnthropicResponsesStreamWrapper(responses_stream=upstream, model="m").async_anthropic_sse_wrapper()
     await _read_until_blocks_close(sse, 1)
 

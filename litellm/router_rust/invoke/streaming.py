@@ -3227,6 +3227,10 @@ class FallbackResponsesStreamWrapper(BaseResponsesAPIStreamingIterator):
         if isinstance(self._billing_source, BaseResponsesAPIStreamingIterator):
             self._billing_source.record_relayed_reasoning(reasoning)
 
+    def record_relayed_tool_arguments(self, arguments: str) -> None:
+        if isinstance(self._billing_source, BaseResponsesAPIStreamingIterator):
+            self._billing_source.record_relayed_tool_arguments(arguments)
+
     def record_relayed_web_search_call(self, call: ResponseFunctionWebSearch) -> None:
         if isinstance(self._billing_source, BaseResponsesAPIStreamingIterator):
             self._billing_source.record_relayed_web_search_call(call)
