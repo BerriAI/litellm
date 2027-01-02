@@ -17,7 +17,7 @@ from redis import Redis
 from litellm.caching.redis_cache import RedisCache
 from litellm.constants import REDIS_DAILY_TAG_SPEND_UPDATE_BUFFER_KEY
 from litellm.proxy.db.db_spend_update_writer import DBSpendUpdateWriter
-from litellm.proxy.db.db_transaction_queue.spend_claim import SpendClaim, take_spend_claim
+from litellm.proxy.db.db_transaction_queue.spend_claim import SpendClaim, SpendClaimLostError, take_spend_claim
 from tests.integration._support.database import scratch_database
 
 _ROOT: Final = Path(__file__).resolve().parents[3]
@@ -157,4 +157,20 @@ async def test_a_transaction_lost_in_a_failover_is_written_again(ledger: Prisma,
 
     await _tick(ledger)
 
+    assert await _requests(ledger) == 1
+
+
+@pytest.mark.asyncio
+async def test_a_slow_worker_cannot_commit_or_release_a_batch_another_worker_took_over(
+    ledger: Prisma, queue: Redis
+) -> None:
+    slow: Final = await _claimed_by_a_worker_that_dies()
+    current: Final = await _claimed_by_a_worker_that_dies()
+
+    with pytest.raises(SpendClaimLostError):
+        await _lose_the_connection_before_commit(ledger, slow)
+    await slow.release()
+
+    assert current.entries == slow.entries
+    await _tick(ledger)
     assert await _requests(ledger) == 1
