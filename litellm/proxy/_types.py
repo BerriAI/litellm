@@ -508,6 +508,7 @@ class LiteLLMRoutes(enum.Enum):
     )
 
     litellm_native_routes = [
+        "/gnani/api/v1/tts",
         "/rag/ingest",
         "/v1/rag/ingest",
         "/rag/query",
