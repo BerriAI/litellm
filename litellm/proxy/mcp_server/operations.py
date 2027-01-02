@@ -3020,11 +3020,12 @@ async def _run_post_mcp_call_guardrails(
             litellm_logging_obj if recorded else None,
         )
     from litellm.proxy.litellm_pre_call_utils import add_guardrails_from_auth_metadata
+    from litellm.proxy.utils import mcp_guardrail_gate_data
 
     base_request_data: Final[Mapping[str, object]] = (
         litellm_logging_obj.model_call_details if litellm_logging_obj is not None else request_data
     )
-    request_metadata: Final[object | None] = base_request_data.get("metadata")
+    request_metadata: Final[object | None] = mcp_guardrail_gate_data(base_request_data).get("metadata")
     metadata: Final[Mapping[str, object]] = (
         TypeAdapter(Mapping[str, object]).validate_python(request_metadata)
         if isinstance(request_metadata, Mapping)
