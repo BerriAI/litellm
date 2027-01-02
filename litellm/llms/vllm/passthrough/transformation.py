@@ -54,7 +54,7 @@ class VLLMPassthroughConfig(VLLMModelInfo, BasePassthroughConfig):
         return {"Authorization": f"Bearer {api_key}"}
 
     def is_streaming_request(self, endpoint: str, request_data: Mapping[str, object]) -> bool:
-        return "stream" in request_data
+        return bool(request_data.get("stream"))
 
     def get_complete_url(
         self,
