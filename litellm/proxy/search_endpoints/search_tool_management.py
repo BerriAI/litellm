@@ -3,14 +3,18 @@ CRUD ENDPOINTS FOR SEARCH TOOLS
 """
 
 from collections.abc import Awaitable, Callable, Mapping, Sequence
+from dataclasses import dataclass
 from datetime import datetime
+from functools import reduce
 from typing import Any, Final, TypeAlias
 
 from fastapi import APIRouter, Depends, HTTPException
+from pydantic import TypeAdapter
 from typing_extensions import ReadOnly, Required, TypedDict
 
 from litellm._logging import verbose_proxy_logger
-from litellm.constants import UI_SESSION_TOKEN_TEAM_ID
+from litellm.constants import DEFAULT_MAX_RECURSE_DEPTH, UI_SESSION_TOKEN_TEAM_ID
+from litellm.litellm_core_utils.core_helpers import as_object_list, as_str_mapping
 from litellm.proxy._types import (
     LiteLLM_TeamTable,
     LitellmUserRoles,
@@ -27,8 +31,9 @@ from litellm.types.search import (
     ListSearchToolsResponse,
     SearchTool,
     SearchToolInfoResponse,
+    SearchToolLiteLLMParams,
 )
-from litellm.types.utils import SearchProviders
+from litellm.types.utils import SearchProviders, SearchProvidersSet
 
 #### SEARCH TOOLS ENDPOINTS ####
 
@@ -51,6 +56,72 @@ def _convert_datetime_to_str(value: datetime | str | None) -> str | None:
     if isinstance(value, datetime):
         return value.isoformat()
     return value
+
+
+SecretPath: TypeAlias = tuple[str | int, ...]
+
+
+def _with_secrets_replaced(
+    params: Mapping[str, object],
+    replace: Callable[[SecretPath, object], object],
+    path: SecretPath = (),
+    inside_secret: bool = False,
+) -> Mapping[str, object]:
+    from litellm.litellm_core_utils.litellm_logging import holds_a_secret
+
+    return {
+        key: _with_secret_replaced((*path, key), value, replace, inside_secret or holds_a_secret(key, value))
+        for key, value in params.items()
+    }
+
+
+def _with_secret_replaced(
+    path: SecretPath, value: object, replace: Callable[[SecretPath, object], object], is_secret: bool
+) -> object:
+    nested: Final = as_str_mapping(value)
+    items: Final = as_object_list(value)
+    if len(path) >= DEFAULT_MAX_RECURSE_DEPTH or (nested is None and items is None):
+        return replace(path, value) if is_secret else value
+    if nested is not None:
+        return _with_secrets_replaced(nested, replace, path, is_secret)
+    return [_with_secret_replaced((*path, index), item, replace, is_secret) for index, item in enumerate(items or ())]
+
+
+def _masked_secret(_path: SecretPath, value: object) -> object:
+    from litellm.litellm_core_utils.litellm_logging import get_masked_values
+
+    return get_masked_values({"secret": value}, unmasked_length=4, number_of_asterisks=4)["secret"]
+
+
+def _shown_litellm_params(litellm_params: Mapping[str, object]) -> Mapping[str, object]:
+    return _with_secrets_replaced(litellm_params, _masked_secret)
+
+
+_SET_BY_THE_CONNECTION_TEST: Final = frozenset(("query", "search_provider", "max_results", "timeout"))
+
+
+def _refused_params_detail(litellm_params: Mapping[str, object]) -> str | None:
+    from litellm.search.main import params_the_provider_rejects
+
+    provider: Final = litellm_params.get("search_provider")
+    if not isinstance(provider, str) or provider not in SearchProvidersSet:
+        return None
+    refused: Final = sorted(params_the_provider_rejects(provider, litellm_params))
+    if not refused:
+        return None
+    return f"{provider} does not accept these params: {', '.join(refused)}. Remove them, or set drop_params to true."
+
+
+def _child(value: object, key: str | int) -> object:
+    if isinstance(key, str):
+        fields: Final = as_str_mapping(value)
+        return None if fields is None else fields.get(key)
+    items: Final = as_object_list(value)
+    return items[key] if items is not None and key < len(items) else None
+
+
+def _value_at(params: Mapping[str, object], path: SecretPath) -> object:
+    return reduce(_child, path, params)
 
 
 TeamObjectLookup: TypeAlias = Callable[[str, UserAPIKeyAuth], Awaitable[LiteLLM_TeamTable]]
@@ -213,7 +284,6 @@ async def list_search_tools(
     }
     ```
     """
-    from litellm.litellm_core_utils.litellm_logging import get_masked_values
     from litellm.proxy.proxy_server import prisma_client, proxy_config
 
     if prisma_client is None:
@@ -242,11 +312,7 @@ async def list_search_tools(
             tool_name = config_search_tool.get("search_tool_name")
             if tool_name:
                 litellm_params_dict = dict(config_search_tool.get("litellm_params", {}))
-                masked_litellm_params_dict = get_masked_values(
-                    litellm_params_dict,
-                    unmasked_length=4,
-                    number_of_asterisks=4,
-                )
+                masked_litellm_params_dict = dict(_shown_litellm_params(litellm_params_dict))
                 config_tool_info = config_search_tool.get("search_tool_info")
 
                 search_tool_configs.append(
@@ -267,11 +333,7 @@ async def list_search_tools(
 
         for db_search_tool in search_tools_from_db:
             litellm_params_dict = dict(db_search_tool.get("litellm_params", {}))
-            masked_litellm_params_dict = get_masked_values(
-                litellm_params_dict,
-                unmasked_length=4,
-                number_of_asterisks=4,
-            )
+            masked_litellm_params_dict = dict(_shown_litellm_params(litellm_params_dict))
 
             search_tool_configs.append(
                 SearchToolInfoResponse(
@@ -349,6 +411,10 @@ async def create_search_tool(request: CreateSearchToolRequest):
     if prisma_client is None:
         raise HTTPException(status_code=500, detail="Prisma client not initialized")
 
+    refused: Final = _refused_params_detail(request.search_tool["litellm_params"])
+    if refused is not None:
+        raise HTTPException(status_code=400, detail=refused)
+
     try:
         result: Final = await SEARCH_TOOL_REGISTRY.add_search_tool_to_db(
             search_tool=request.search_tool, prisma_client=prisma_client
@@ -371,23 +437,51 @@ class UpdateSearchToolRequest(LiteLLMBaseModel):
     search_tool: SearchTool
 
 
-def _keep_stored_api_key_sent_back_masked(sent: SearchTool, stored: SearchTool) -> SearchTool:
-    from litellm.litellm_core_utils.litellm_logging import get_masked_values
+_SEARCH_TOOL_LITELLM_PARAMS: Final = TypeAdapter(SearchToolLiteLLMParams)
+_SETTINGS_THAT_DO_NOT_MOVE_SECRETS: Final = frozenset(
+    {"input_cost_per_query", "timeout", "max_retries", "search_tool_name"}
+)
 
+
+@dataclass(frozen=True, slots=True)
+class _MaskedSecretsRefused:
+    detail: str
+
+
+def _carries_masked_secret(params: Mapping[str, object]) -> bool:
+    from litellm.litellm_core_utils.litellm_logging import is_masked_value
+
+    return _with_secrets_replaced(params, lambda _path, value: None if is_masked_value(value) else value) != params
+
+
+def _settings_besides_secrets(params: Mapping[str, object]) -> Mapping[str, object]:
+    return {
+        key: value
+        for key, value in _with_secrets_replaced(params, lambda _path, _value: None).items()
+        if key not in _SETTINGS_THAT_DO_NOT_MOVE_SECRETS and value is not None
+    }
+
+
+def _keep_stored_secrets_sent_back_masked(sent: SearchTool, stored: SearchTool) -> SearchTool | _MaskedSecretsRefused:
     sent_params: Final = sent["litellm_params"]
     stored_params: Final = stored["litellm_params"]
-    stored_key: Final = stored_params.get("api_key")
-    if stored_key is None:
+    shown_params: Final = _shown_litellm_params(stored_params)
+
+    def stored_if_sent_back_masked(path: SecretPath, value: object) -> object:
+        stored_value: Final = _value_at(stored_params, path)
+        return stored_value if value == _value_at(shown_params, path) != stored_value else value
+
+    restored_params: Final = _with_secrets_replaced(sent_params, stored_if_sent_back_masked)
+    if restored_params == sent_params and not _carries_masked_secret(sent_params):
         return sent
-    if (sent_params.get("search_provider"), sent_params.get("api_base")) != (
-        stored_params.get("search_provider"),
-        stored_params.get("api_base"),
+    if _carries_masked_secret(restored_params) or _settings_besides_secrets(sent_params) != _settings_besides_secrets(
+        stored_params
     ):
-        return sent
-    masked_stored_key: Final = get_masked_values({"api_key": stored_key}, unmasked_length=4, number_of_asterisks=4)
-    if sent_params.get("api_key") != masked_stored_key["api_key"]:
-        return sent
-    return {**sent, "litellm_params": {**sent_params, "api_key": stored_key}}
+        return _MaskedSecretsRefused(
+            detail="Send the secret values again: this edit sends a masked value that matches no stored secret, "
+            "or changes a setting that can decide where the secrets are sent"
+        )
+    return {**sent, "litellm_params": _SEARCH_TOOL_LITELLM_PARAMS.validate_python(restored_params)}
 
 
 @router.put(
@@ -440,6 +534,10 @@ async def update_search_tool(search_tool_id: str, request: UpdateSearchToolReque
     if prisma_client is None:
         raise HTTPException(status_code=500, detail="Prisma client not initialized")
 
+    refused: Final = _refused_params_detail(request.search_tool["litellm_params"])
+    if refused is not None:
+        raise HTTPException(status_code=400, detail=refused)
+
     try:
         # Check if search tool exists
         existing_tool: Final = await SEARCH_TOOL_REGISTRY.get_search_tool_by_id_from_db(
@@ -452,9 +550,13 @@ async def update_search_tool(search_tool_id: str, request: UpdateSearchToolReque
                 detail=f"Search tool with ID {search_tool_id} not found",
             )
 
+        search_tool: Final = _keep_stored_secrets_sent_back_masked(request.search_tool, existing_tool)
+        if isinstance(search_tool, _MaskedSecretsRefused):
+            raise HTTPException(status_code=400, detail=search_tool.detail)
+
         result: Final = await SEARCH_TOOL_REGISTRY.update_search_tool_in_db(
             search_tool_id=search_tool_id,
-            search_tool=_keep_stored_api_key_sent_back_masked(request.search_tool, existing_tool),
+            search_tool=search_tool,
             prisma_client=prisma_client,
         )
 
@@ -561,7 +663,6 @@ async def get_search_tool_info(search_tool_id: str):
     }
     ```
     """
-    from litellm.litellm_core_utils.litellm_logging import get_masked_values
     from litellm.proxy.proxy_server import prisma_client
 
     if prisma_client is None:
@@ -581,11 +682,7 @@ async def get_search_tool_info(search_tool_id: str):
 
         # Mask sensitive data
         litellm_params_dict: Final = dict(result.get("litellm_params", {}))
-        masked_litellm_params_dict: Final = get_masked_values(
-            litellm_params_dict,
-            unmasked_length=4,
-            number_of_asterisks=4,
-        )
+        masked_litellm_params_dict: Final = dict(_shown_litellm_params(litellm_params_dict))
 
         return SearchToolInfoResponse(
             search_tool_id=result.get("search_tool_id"),
@@ -657,8 +754,6 @@ async def test_search_tool_connection(request: TestSearchToolConnectionRequest):
         # Extract params from request
         litellm_params: Final = request.litellm_params
         search_provider: Final = litellm_params.get("search_provider")
-        api_key: Final = litellm_params.get("api_key")
-        api_base: Final = litellm_params.get("api_base")
 
         if not search_provider:
             raise HTTPException(status_code=400, detail="search_provider is required in litellm_params")
@@ -670,11 +765,9 @@ async def test_search_tool_connection(request: TestSearchToolConnectionRequest):
         response: Final = await asearch(
             query=test_query,
             search_provider=search_provider,
-            api_key=api_key,
-            api_base=api_base,
-            search_tool_name=litellm_params.get("search_tool_name"),
             max_results=1,  # Minimize results to reduce cost
             timeout=10.0,  # 10 second timeout for test
+            **{key: value for key, value in litellm_params.items() if key not in _SET_BY_THE_CONNECTION_TEST},
         )
 
         verbose_proxy_logger.debug("Successfully tested connection to %s search provider", search_provider)

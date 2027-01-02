@@ -3,6 +3,8 @@ import { fireEvent, render, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import * as networking from "@/components/networking";
+import { ApiError } from "@/lib/http/client";
+import { toast } from "@/lib/toast";
 import * as roles from "@/utils/roles";
 import SearchTools from "./SearchTools";
 import { SearchTool } from "./types";
@@ -158,6 +160,18 @@ describe("SearchTools edit payload", () => {
 
     expect(await screen.findByText("Cost per query cannot be negative")).toBeInTheDocument();
     expect(networking.updateSearchTool).not.toHaveBeenCalled();
+  });
+
+  it("shows the proxy's reason when it refuses an edit", async () => {
+    const detail = "Send the secret values again: this edit sends a masked value that matches no stored secret";
+    vi.mocked(networking.updateSearchTool).mockRejectedValue(new ApiError(detail, 400, { detail }));
+    const user = userEvent.setup();
+    renderPage();
+    await openEditModal(user);
+
+    await user.click(screen.getByRole("button", { name: "OK" }));
+
+    await waitFor(() => expect(toast.error).toHaveBeenCalledWith(`Failed to update search tool: ${detail}`));
   });
 
   it("carries an edited description through to search_tool_info", async () => {

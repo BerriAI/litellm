@@ -3,13 +3,15 @@ Search Tool Registry for managing search tool configurations.
 """
 
 import os
-from collections.abc import Iterator, Mapping, Sequence
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from datetime import datetime, timezone
 from typing import Final, Protocol, TypeVar
 
 from pydantic import TypeAdapter, ValidationError
 
 from litellm._logging import verbose_proxy_logger
+from litellm.constants import DEFAULT_MAX_RECURSE_DEPTH
+from litellm.litellm_core_utils.core_helpers import as_object_list, as_str_mapping
 from litellm.litellm_core_utils.safe_json_dumps import safe_dumps
 from litellm.proxy.auth.master_key_boot_check import SALT_KEY_ENV_VAR
 from litellm.proxy.common_utils.encrypt_decrypt_utils import (  # noqa: F401  # legacy module exports
@@ -72,6 +74,16 @@ def _stored_litellm_params(row: SearchToolRecord) -> Mapping[str, object] | None
         return None
 
 
+def _with_each_string(value: object, transform: Callable[[object], object], depth: int = 0) -> object:
+    nested: Final = as_str_mapping(value)
+    items: Final = as_object_list(value)
+    if depth >= DEFAULT_MAX_RECURSE_DEPTH or (nested is None and items is None):
+        return transform(value)
+    if nested is not None:
+        return {key: _with_each_string(inner, transform, depth + 1) for key, inner in nested.items()}
+    return [_with_each_string(item, transform, depth + 1) for item in items or ()]
+
+
 def _encrypted_search_tool_value(value: object) -> object:
     if not isinstance(value, str):
         return value
@@ -83,9 +95,29 @@ def _encrypted_search_tool_value(value: object) -> object:
         return value
 
 
+def _encrypted_nested(value: object, inside_secret: bool, depth: int = 0) -> object:
+    from litellm.litellm_core_utils.litellm_logging import holds_a_secret
+
+    nested: Final = as_str_mapping(value)
+    items: Final = as_object_list(value)
+    if depth >= DEFAULT_MAX_RECURSE_DEPTH or (nested is None and items is None):
+        return _encrypted_search_tool_value(value) if inside_secret else value
+    if nested is not None:
+        return {
+            key: _encrypted_nested(inner, inside_secret or holds_a_secret(key, inner), depth + 1)
+            for key, inner in nested.items()
+        }
+    return [_encrypted_nested(item, inside_secret, depth + 1) for item in items or ()]
+
+
 def encrypt_search_tool_litellm_params(litellm_params: Mapping[str, object]) -> Mapping[str, object]:
-    """Encrypt every string value of a search tool's litellm_params for storage."""
-    return {key: _encrypted_search_tool_value(value) for key, value in litellm_params.items()}
+    """Encrypt top-level strings, and nested ones only under a secret-named key, so older proxies read the rest."""
+    from litellm.litellm_core_utils.litellm_logging import holds_a_secret
+
+    return {
+        key: _encrypted_nested(value, isinstance(value, str) or holds_a_secret(key, value))
+        for key, value in litellm_params.items()
+    }
 
 
 def _search_tool_plaintext(value: str) -> str | None:
@@ -102,7 +134,7 @@ def _decrypted_search_tool_value(value: object) -> object:
 
 def decrypt_search_tool_litellm_params(litellm_params: Mapping[str, object]) -> Mapping[str, object]:
     """Decrypt stored litellm_params values; values that are not ciphertext are returned unchanged."""
-    return {key: _decrypted_search_tool_value(value) for key, value in litellm_params.items()}
+    return {key: _with_each_string(value, _decrypted_search_tool_value) for key, value in litellm_params.items()}
 
 
 def _reencrypt_search_tool_value(value: object, encryption_key: str) -> object:
@@ -125,7 +157,7 @@ async def _rotate_search_tool_row(
             data={
                 "litellm_params": safe_dumps(
                     {
-                        key: _reencrypt_search_tool_value(value, encryption_key)
+                        key: _with_each_string(value, lambda inner: _reencrypt_search_tool_value(inner, encryption_key))
                         for key, value in expected_litellm_params.items()
                     }
                 )

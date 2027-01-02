@@ -53387,7 +53387,7 @@ export interface components {
         };
         /**
          * SearchToolLiteLLMParams
-         * @description LiteLLM params for search tools configuration.
+         * @description LiteLLM params for search tools configuration, plus any provider-specific key, as a config.yaml tool takes.
          */
         SearchToolLiteLLMParams: {
             /** Api Base */
@@ -53404,6 +53404,8 @@ export interface components {
             search_tool_name?: string | null;
             /** Timeout */
             timeout?: number | null;
+        } & {
+            [key: string]: unknown;
         };
         /** ServerToolsResponse */
         ServerToolsResponse: {

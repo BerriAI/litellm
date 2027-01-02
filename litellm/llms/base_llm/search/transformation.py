@@ -3,6 +3,7 @@ Base Search transformation configuration.
 """
 
 import builtins
+from collections.abc import Iterable
 from typing import TYPE_CHECKING, Any, Final, Literal
 from urllib.parse import urlsplit
 
@@ -118,6 +119,20 @@ class BaseSearchConfig:
 
     def forwarded_litellm_params(self) -> frozenset[str]:
         return frozenset()
+
+    def accepted_native_params(self) -> frozenset[str] | None:
+        """
+        Every native request param this provider accepts, or None when it ignores
+        params it does not read. A provider that refuses unknown params lists them,
+        so ``drop_params`` can drop the rest and a search tool cannot save them.
+        """
+        return None
+
+    def rejected_params(self, params: Iterable[str]) -> frozenset[str]:
+        accepted: Final = self.accepted_native_params()
+        if accepted is None:
+            return frozenset()
+        return frozenset(params) - accepted - self.get_supported_perplexity_optional_params()
 
     def dashboard_configurable(self) -> bool:
         return True

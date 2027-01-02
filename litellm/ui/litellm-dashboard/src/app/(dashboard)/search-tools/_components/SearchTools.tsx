@@ -9,6 +9,7 @@ import i18n from "@/i18n/i18n";
 import { z } from "zod";
 import DeleteResourceModal from "@/components/common_components/DeleteResourceModal";
 import { toast } from "@/lib/toast";
+import { ApiError, extractProxyErrorMessage } from "@/lib/http/client";
 import {
   deleteSearchTool,
   fetchAvailableSearchProviders,
@@ -164,7 +165,11 @@ const SearchTools: React.FC<SearchToolsProps> = ({ accessToken, userRole, userID
         refetch();
       } catch (error) {
         console.error("Failed to update search tool:", error);
-        toast.error(t("searchTools.page.toasts.updateFailed"));
+        toast.error(
+          error instanceof ApiError && typeof error.body === "object"
+            ? t("searchTools.page.toasts.updateFailedWithError", { error: extractProxyErrorMessage(error) })
+            : t("searchTools.page.toasts.updateFailed"),
+        );
       }
     },
     (errors) => {

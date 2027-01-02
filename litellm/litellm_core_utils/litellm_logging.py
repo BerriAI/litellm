@@ -235,6 +235,7 @@ from litellm.litellm_core_utils.redact_messages import (
     should_redact_message_logging,
     with_own_containers,
 )
+from litellm.litellm_core_utils.sensitive_data_masker import SensitiveDataMasker, redact_credentials_in_payload
 from litellm.litellm_core_utils.served_output_texts import (
     SERVED_OUTPUT_TEXTS_KEY,
     overlay_served_output_texts,
@@ -7990,6 +7991,20 @@ _SENSITIVE_KEYWORDS: Final = (
 def has_sensitive_keyword(key: str) -> bool:
     lowered: Final = key.lower()
     return any(keyword in lowered for keyword in _SENSITIVE_KEYWORDS)
+
+
+_SECRET_NAMES: Final = SensitiveDataMasker()
+
+
+def holds_a_secret(key: str, value: object) -> bool:
+    return has_sensitive_keyword(key) or (not isinstance(value, Mapping) and _SECRET_NAMES.is_sensitive_key(key))
+
+
+def redact_secret_named_values(payload: Mapping[str, object]) -> Mapping[str, object]:
+    return redact_credentials_in_payload(
+        payload,
+        is_credential=lambda key, value: has_sensitive_keyword(key) and not isinstance(value, (bool, int, float)),
+    )
 
 
 def is_masked_value(value: object, unmasked_length: int = 4, number_of_asterisks: int = 4) -> bool:

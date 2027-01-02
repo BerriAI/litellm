@@ -4,11 +4,12 @@ Calls Firecrawl's /search endpoint to search the web.
 Firecrawl API Reference: https://docs.firecrawl.dev/api-reference/endpoint/search
 """
 
-from collections.abc import Iterable, Mapping
-from typing import Final, TypedDict
+from collections.abc import Iterable, Mapping, Sequence
+from typing import Final, Literal, TypedDict
 
 import httpx
 from pydantic import ConfigDict, TypeAdapter
+from typing_extensions import ReadOnly
 
 from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLoggingObj
 from litellm.litellm_core_utils.url_utils import ensure_api_route
@@ -44,6 +45,19 @@ class FirecrawlSearchRequest(_FirecrawlSearchRequestRequired, total=False):
     timeout: int  # Optional - timeout in milliseconds (default 60000)
     ignoreInvalidURLs: bool  # Optional - exclude invalid URLs (default false)
     scrapeOptions: dict  # Optional - options for scraping search results
+    lane: ReadOnly[Literal["instant", "ultra"]]
+    domainTools: ReadOnly[bool]
+    toolDetail: ReadOnly[Literal["compact", "summary", "full"]]
+    includeDomains: ReadOnly[Sequence[str]]
+    excludeDomains: ReadOnly[Sequence[str]]
+    date: ReadOnly[Mapping[str, str]]
+    safe: ReadOnly[bool]
+    highlights: ReadOnly[bool | Mapping[str, int]]
+    enterprise: ReadOnly[Sequence[Literal["anon", "zdr"]]]
+    threatProtection: ReadOnly[Mapping[str, object]]
+
+
+_FIRECRAWL_REQUEST_FIELDS: Final = FirecrawlSearchRequest.__required_keys__ | FirecrawlSearchRequest.__optional_keys__
 
 
 class FirecrawlSearchConfig(BaseSearchConfig):
@@ -52,6 +66,9 @@ class FirecrawlSearchConfig(BaseSearchConfig):
     @staticmethod
     def ui_friendly_name() -> str:
         return "Firecrawl"
+
+    def accepted_native_params(self) -> frozenset[str]:
+        return _FIRECRAWL_REQUEST_FIELDS
 
     def validate_environment(
         self,

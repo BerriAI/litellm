@@ -15,7 +15,9 @@ from pydantic import TypeAdapter
 import litellm
 from litellm._logging import verbose_logger
 from litellm.constants import request_timeout
+from litellm.litellm_core_utils.core_helpers import drops_unsupported_params
 from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLoggingObj
+from litellm.litellm_core_utils.litellm_logging import redact_secret_named_values
 from litellm.llms.base_llm.search.transformation import BaseSearchConfig, SearchResponse
 from litellm.llms.custom_httpx.llm_http_handler import BaseLLMHTTPHandler
 from litellm.types.utils import SearchProviders
@@ -27,6 +29,8 @@ base_llm_http_handler = BaseLLMHTTPHandler()
 
 
 _SEARCH_KWARGS: Final = TypeAdapter(Mapping[str, object])
+_DROP_PARAMS: Final = "drop_params"
+_SEARCH_ARGUMENTS: Final = frozenset(("query", "search_provider", "api_key", "api_base", "timeout", "extra_headers"))
 
 
 def _search_pricing_params(kwargs: Mapping[str, object]) -> Mapping[str, object]:
@@ -170,6 +174,20 @@ async def asearch(
         )
 
 
+def _provider_params(config: BaseSearchConfig, params: Mapping[str, object]) -> Mapping[str, object]:
+    return {
+        **filter_out_litellm_params(kwargs=params, excluding=frozenset((_DROP_PARAMS,))),
+        **{key: params[key] for key in config.forwarded_litellm_params() if key in params},
+    }
+
+
+def params_the_provider_rejects(search_provider: str, litellm_params: Mapping[str, object]) -> frozenset[str]:
+    config: Final = ProviderConfigManager.get_provider_search_config(provider=SearchProviders(search_provider))
+    if config is None or drops_unsupported_params(litellm_params.get(_DROP_PARAMS)):
+        return frozenset()
+    return config.rejected_params(frozenset(_provider_params(config, litellm_params)) - _SEARCH_ARGUMENTS)
+
+
 @client
 def search(
     query: str | list[str],
@@ -268,20 +286,17 @@ def search(
             country=country,
         )
 
-        # Filter out internal LiteLLM parameters from kwargs
         search_kwargs: Final = _SEARCH_KWARGS.validate_python(kwargs)
-        filtered_kwargs: Final = {
-            **filter_out_litellm_params(kwargs=search_kwargs),
-            **{
-                key: search_kwargs[key]
-                for key in search_provider_config.forwarded_litellm_params()
-                if key in search_kwargs
-            },
-        }
+        filtered_kwargs: Final = _provider_params(search_provider_config, search_kwargs)
+        dropped: Final[frozenset[str]] = (
+            search_provider_config.rejected_params(filtered_kwargs)
+            if drops_unsupported_params(search_kwargs.get(_DROP_PARAMS))
+            else frozenset()
+        )
 
         # Add remaining kwargs to optional_params (for provider-specific params)
         for key, value in filtered_kwargs.items():
-            if key not in optional_params:
+            if key not in optional_params and key not in dropped:
                 optional_params[key] = value
 
         verbose_logger.debug("Search optional_params: %s", optional_params)
@@ -305,7 +320,7 @@ def search(
         litellm_logging_obj.update_from_kwargs(
             kwargs=search_kwargs,
             model=model_name,
-            optional_params=optional_params,
+            optional_params=dict(redact_secret_named_values(optional_params)),
             litellm_params={
                 "litellm_call_id": litellm_call_id,
                 "api_base": complete_url,

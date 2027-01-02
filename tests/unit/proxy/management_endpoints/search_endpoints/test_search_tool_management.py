@@ -1,9 +1,10 @@
 import contextlib
 import json
+import secrets
 from collections.abc import Callable
 from datetime import datetime
 from types import SimpleNamespace
-from typing import Final
+from typing import Final, NamedTuple
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
@@ -1127,6 +1128,59 @@ def test_update_search_tool_keeps_the_stored_key_the_dashboard_sends_back_masked
     assert router.settings().search_tools[0]["litellm_params"]["api_key"] == expected_api_key
 
 
+def test_a_short_secret_keeps_its_mask_across_repeated_dashboard_edits() -> None:
+    short_secret: Final = secrets.token_hex(2)
+    stored_row: Final = {
+        **_search_tool_row("web"),
+        "litellm_params": {"search_provider": "tavily", "api_key": short_secret},
+    }
+    with _live_router_and_db([stored_row]) as router:
+        client: Final = TestClient(app)
+        shown_params: Final = client.get("/search_tools/web-id").json()["litellm_params"]
+        first_edit: Final = client.put(
+            "/search_tools/web-id",
+            json={"search_tool": {"search_tool_name": "web", "litellm_params": shown_params}},
+        )
+        second_edit: Final = client.put(
+            "/search_tools/web-id",
+            json={"search_tool": {"search_tool_name": "web", "litellm_params": first_edit.json()["litellm_params"]}},
+        )
+
+    assert (first_edit.status_code, second_edit.status_code) == (200, 200), second_edit.text
+    assert first_edit.json()["litellm_params"]["api_key"] == shown_params["api_key"]
+    assert router.settings().search_tools[0]["litellm_params"]["api_key"] == short_secret
+
+
+@pytest.mark.parametrize(
+    ("litellm_params", "expected_status"),
+    [
+        ({"search_provider": "firecrawl", "includeDomain": ["litellm.ai"]}, 400),
+        ({"search_provider": "firecrawl", "includeDomain": ["litellm.ai"], "drop_params": True}, 200),
+        ({"search_provider": "firecrawl", "includeDomains": ["litellm.ai"]}, 200),
+        ({"search_provider": "tavily", "includeDomain": ["litellm.ai"]}, 200),
+    ],
+    ids=["firecrawl-unknown-param", "firecrawl-drop-params", "firecrawl-native-param", "tavily-takes-any-param"],
+)
+def test_create_and_update_refuse_params_the_provider_rejects(
+    litellm_params: dict[str, object], expected_status: int
+) -> None:
+    with _live_router_and_db([_search_tool_row("web")]) as router:
+        client: Final = TestClient(app)
+        created: Final = client.post(
+            "/search_tools", json={"search_tool": {"search_tool_name": "new", "litellm_params": litellm_params}}
+        )
+        edited: Final = client.put(
+            "/search_tools/web-id", json={"search_tool": {"search_tool_name": "web", "litellm_params": litellm_params}}
+        )
+
+    assert (created.status_code, edited.status_code) == (expected_status, expected_status), created.text
+    refusals: Final = [str(response.json().get("detail", "")) for response in (created, edited)]
+    assert ["does not accept these params: includeDomain." in refusal for refusal in refusals] == [
+        expected_status == 400
+    ] * 2
+    assert len(router.settings().search_tools) == {400: 1, 200: 2}[expected_status]
+
+
 @pytest.mark.parametrize(
     "endpoint_change",
     [{"search_provider": "exa_ai"}, {"api_base": "https://search.other-host.example"}],
@@ -1145,8 +1199,8 @@ def test_update_search_tool_never_sends_the_stored_key_to_a_new_endpoint(endpoin
             json={"search_tool": {"search_tool_name": "web", "litellm_params": {**shown_params, **endpoint_change}}},
         )
 
-    assert response.status_code == 200
-    assert router.settings().search_tools[0]["litellm_params"]["api_key"] == shown_params["api_key"]
+    assert response.status_code == 400, response.text
+    assert router.settings().search_tools[0]["litellm_params"] == stored_row["litellm_params"]
 
 
 @pytest.mark.asyncio
@@ -1505,7 +1559,15 @@ async def test_master_key_rotation_reencrypts_only_values_the_current_key_decryp
     legacy_params = {"search_provider": "perplexity", "api_key": "pplx-legacy"}
     table = _InMemorySearchToolsTable(
         [
-            _stored_row("encrypted-id", "encrypted", {"api_key": encrypt_value_helper("tvly-new"), "timeout": 30}),
+            _stored_row(
+                "encrypted-id",
+                "encrypted",
+                {
+                    "api_key": encrypt_value_helper("tvly-new"),
+                    "timeout": 30,
+                    "extra_headers": {"Authorization": encrypt_value_helper("Bearer nested")},
+                },
+            ),
             _stored_row("legacy-id", "legacy", dict(legacy_params)),
             _stored_row("foreign-id", "foreign", {"api_key": foreign_ciphertext}),
         ]
@@ -1517,6 +1579,7 @@ async def test_master_key_rotation_reencrypts_only_values_the_current_key_decryp
 
     encrypted_params = table.rows["encrypted-id"].litellm_params
     assert decrypt_if_encrypted_with(encrypted_params["api_key"], new_key) == "tvly-new"
+    assert decrypt_if_encrypted_with(encrypted_params["extra_headers"]["Authorization"], new_key) == "Bearer nested"
     assert encrypted_params["timeout"] == 30
     assert table.rows["legacy-id"].litellm_params == legacy_params
     assert table.rows["foreign-id"].litellm_params == {"api_key": foreign_ciphertext}
@@ -1697,6 +1760,264 @@ async def test_a_proxy_search_tool_created_through_the_api_keeps_its_downstream_
         (tool["search_tool_name"], tool["litellm_params"].get("search_tool_name"))
         for tool in router.settings().search_tools
     ] == [("proxy-alias", "remote-tavily")]
+
+
+def _masked(value: str) -> str:
+    return f"{value[:2]}****{value[-2:]}"
+
+
+def _generated(prefix: str) -> str:
+    return "-".join((prefix, secrets.token_hex(12)))
+
+
+class _EditOutcome(NamedTuple):
+    created_params: dict[str, object]
+    shown_params: dict[str, object]
+    edit_status: int
+    loaded_params: dict[str, object]
+    stored_params: dict[str, object]
+
+
+def decrypt_search_tool_value_at_top_level(value: object) -> object:
+    """How a proxy from before nested values were stored reads a row: only top-level strings are decrypted."""
+    from litellm.proxy.common_utils.encrypt_decrypt_utils import decrypt_value_helper
+
+    return decrypt_value_helper(value, key="search_tool", return_original_value=True) if isinstance(value, str) else value
+
+
+def _create_then_edit(
+    sent_params: dict[str, object], edit: Callable[[dict[str, object]], dict[str, object]]
+) -> _EditOutcome:
+    """Create a tool through the API, then PUT back what `edit` makes of its listed params, as the dashboard does."""
+    from litellm.proxy.auth.user_api_key_auth import user_api_key_auth
+    from litellm.proxy.proxy_server import ProxyConfig
+
+    proxy_config: Final = ProxyConfig()
+    proxy_config.update_config_state({})
+    router: Final = Router(model_list=[], search_tools=[])
+    table: Final = _InMemorySearchToolsTable()
+    app.dependency_overrides[user_api_key_auth] = lambda: UserAPIKeyAuth(
+        user_role=LitellmUserRoles.PROXY_ADMIN, user_id="admin_user"
+    )
+    try:
+        with (
+            patch("litellm.proxy.proxy_server.prisma_client", _prisma_client_over(table)),  # test-quality-ok: proxy globals are the only seam
+            patch("litellm.proxy.proxy_server.proxy_config", proxy_config),  # test-quality-ok: proxy globals are the only seam
+            patch("litellm.proxy.proxy_server.llm_router", router),  # test-quality-ok: proxy globals are the only seam
+        ):
+            client: Final = TestClient(app)
+            created: Final = client.post(
+                "/search_tools", json={"search_tool": {"search_tool_name": "web", "litellm_params": sent_params}}
+            )
+            assert created.status_code == 200, created.text
+            identity: Final = created.json()["search_tool_id"]
+            shown_params: Final = client.get(f"/search_tools/{identity}").json()["litellm_params"]
+            listed_params: Final = client.get("/search_tools/list").json()["search_tools"][0]["litellm_params"]
+            edited: Final = client.put(
+                f"/search_tools/{identity}",
+                json={
+                    "search_tool": {
+                        "search_tool_name": "web",
+                        "litellm_params": edit(listed_params),
+                        "search_tool_info": {"description": "edited in the dashboard"},
+                    }
+                },
+            )
+    finally:
+        app.dependency_overrides.pop(user_api_key_auth, None)
+    assert listed_params == shown_params
+    return _EditOutcome(
+        created.json()["litellm_params"],
+        shown_params,
+        edited.status_code,
+        router.settings().search_tools[0]["litellm_params"],
+        next(iter(table.rows.values())).litellm_params,
+    )
+
+
+def _agentcore_params() -> dict[str, object]:
+    return {
+        "search_provider": "agentcore",
+        "api_base": "https://web.gateway.bedrock-agentcore.eu-west-1.amazonaws.com/mcp",
+        "aws_region_name": "eu-west-1",
+        "aws_role_name": "search-gateway-invoker",
+        "aws_access_key_id": _generated("access"),
+        "aws_secret_access_key": _generated("secret"),
+        "timeout": 30,
+    }
+
+
+@pytest.mark.asyncio
+async def test_provider_params_created_through_the_api_survive_a_dashboard_edit(salt_key):
+    sent_params: Final = _agentcore_params()
+
+    outcome: Final = _create_then_edit(sent_params, lambda listed: listed)
+
+    assert outcome.shown_params == {
+        **sent_params,
+        "aws_access_key_id": _masked(sent_params["aws_access_key_id"]),
+        "aws_secret_access_key": _masked(sent_params["aws_secret_access_key"]),
+    }
+    assert (outcome.edit_status, outcome.loaded_params) == (200, sent_params)
+    assert sorted(outcome.stored_params) == sorted(sent_params)
+    assert [k for k, v in sent_params.items() if isinstance(v, str) and outcome.stored_params[k] == v] == []
+
+
+@pytest.mark.parametrize(
+    "setting_change",
+    [
+        {"aws_sts_endpoint": "https://sts.other-host.example"},
+        {"aws_role_name": "another-role"},
+        {"api_base": "https://web.gateway.bedrock-agentcore.us-east-1.amazonaws.com/mcp"},
+    ],
+    ids=["sts-endpoint-added", "role-changed", "api-base-changed"],
+)
+@pytest.mark.asyncio
+async def test_an_edit_that_can_move_the_keys_and_sends_them_masked_is_refused(salt_key, setting_change):
+    sent_params: Final = _agentcore_params()
+
+    outcome: Final = _create_then_edit(sent_params, lambda listed: {**listed, **setting_change})
+
+    assert (outcome.edit_status, outcome.loaded_params) == (400, sent_params)
+
+
+@pytest.mark.asyncio
+async def test_an_edit_that_can_move_the_keys_saves_secrets_typed_again(salt_key):
+    sent_params: Final = _agentcore_params()
+    retyped: Final = {"aws_access_key_id": _generated("access"), "aws_secret_access_key": _generated("secret")}
+    moved: Final = {"aws_sts_endpoint": "https://sts.other-host.example", **retyped}
+
+    outcome: Final = _create_then_edit(sent_params, lambda listed: {**listed, **moved})
+
+    assert (outcome.edit_status, outcome.loaded_params) == (200, {**sent_params, **moved})
+
+
+@pytest.mark.asyncio
+async def test_an_edit_that_shortens_a_secret_list_without_sending_it_again_is_refused(salt_key):
+    sent_params: Final = {
+        "search_provider": "tavily",
+        "api_key": _generated("tvly"),
+        "session_tokens": [_generated("first"), _generated("second")],
+    }
+
+    outcome: Final = _create_then_edit(
+        sent_params, lambda listed: {**listed, "api_key": sent_params["api_key"], "session_tokens": listed["session_tokens"][1:]}
+    )
+
+    assert (outcome.edit_status, outcome.loaded_params) == (400, sent_params)
+
+
+@pytest.mark.parametrize(
+    "setting_change",
+    [{"input_cost_per_query": 0.02}, {"timeout": 45}, {"max_retries": 3}],
+    ids=["cost", "timeout", "max-retries"],
+)
+@pytest.mark.asyncio
+async def test_an_edit_of_a_setting_that_does_not_move_the_keys_keeps_the_stored_secrets(salt_key, setting_change):
+    sent_params: Final = _agentcore_params()
+
+    outcome: Final = _create_then_edit(sent_params, lambda listed: {**listed, **setting_change})
+
+    assert (outcome.edit_status, outcome.loaded_params) == (200, {**sent_params, **setting_change})
+
+
+@pytest.mark.asyncio
+async def test_secrets_under_cookie_and_auth_names_are_masked_encrypted_and_kept_across_an_edit(salt_key):
+    cookie: Final = "=".join(("session", _generated("cookie")))
+    basic_auth: Final = _generated("basic")
+    sent_params: Final = {
+        "search_provider": "tavily",
+        "api_key": _generated("tvly"),
+        "basic_auth": basic_auth,
+        "extra_headers": {"Cookie": cookie, "x-search-team": "research"},
+    }
+
+    outcome: Final = _create_then_edit(sent_params, lambda listed: listed)
+
+    assert (outcome.shown_params["basic_auth"], outcome.shown_params["extra_headers"]) == (
+        _masked(basic_auth),
+        {"Cookie": _masked(cookie), "x-search-team": "research"},
+    )
+    assert (outcome.edit_status, outcome.loaded_params) == (200, sent_params)
+    assert [secret for secret in (cookie, basic_auth) if secret in json.dumps(outcome.stored_params)] == []
+
+
+@pytest.mark.asyncio
+async def test_nested_secrets_are_masked_where_shown_encrypted_at_rest_and_kept_across_a_dashboard_edit(salt_key):
+    authorization: Final = " ".join(("Bearer", _generated("header")))
+    client_secret: Final = _generated("client")
+    private_key: Final = _generated("private")
+    tokens: Final = [_generated("first"), _generated("second")]
+    listed_secrets: Final = [_generated("labelled"), _generated("header"), _generated("nested")]
+    sent_params: Final = {
+        "search_provider": "tavily",
+        "api_key": _generated("tvly"),
+        "extra_headers": {"Authorization": authorization, "x-search-team": "research"},
+        "extra_body": {
+            "auth": {"client_secret": client_secret, "audience": "search"},
+            "credentials": {"client_id": "search-app", "private_key": private_key},
+        },
+        "session_tokens": tokens,
+        "api_keys": [{"label": "primary", "value": listed_secrets[0]}],
+        "extra_headers_list": [{"x-api-key": listed_secrets[1]}, {"x-search-team": "research"}],
+        "extra_meta": {"credentials": [[listed_secrets[2]]]},
+    }
+
+    def edit_client_id(listed: dict[str, object]) -> dict[str, object]:
+        extra_body: Final = listed["extra_body"]
+        assert isinstance(extra_body, dict)
+        return {**listed, "extra_body": {**extra_body, "credentials": {**extra_body["credentials"], "client_id": "new-app"}}}
+
+    outcome: Final = _create_then_edit(sent_params, edit_client_id)
+
+    assert outcome.shown_params["extra_headers"] == {"Authorization": _masked(authorization), "x-search-team": "research"}
+    assert outcome.shown_params["extra_body"] == {
+        "auth": {"client_secret": _masked(client_secret), "audience": "search"},
+        "credentials": {"client_id": _masked("search-app"), "private_key": _masked(private_key)},
+    }
+    assert outcome.shown_params["session_tokens"] == [_masked(token) for token in tokens]
+    assert (outcome.shown_params["api_keys"], outcome.shown_params["extra_headers_list"]) == (
+        [{"label": _masked("primary"), "value": _masked(listed_secrets[0])}],
+        [{"x-api-key": _masked(listed_secrets[1])}, {"x-search-team": "research"}],
+    )
+    assert outcome.shown_params["extra_meta"] == {"credentials": [[_masked(listed_secrets[2])]]}
+    assert outcome.created_params == sent_params
+    assert outcome.edit_status == 200
+    assert outcome.loaded_params == {
+        **sent_params,
+        "extra_body": {**sent_params["extra_body"], "credentials": {"client_id": "new-app", "private_key": private_key}},
+    }
+    secrets_sent: Final = (authorization, client_secret, private_key, *tokens, *listed_secrets)
+    assert [secret for secret in secrets_sent if secret in json.dumps(outcome.stored_params)] == []
+    read_by_an_older_proxy: Final = {
+        key: decrypt_search_tool_value_at_top_level(value) for key, value in outcome.stored_params.items()
+    }
+    assert (
+        read_by_an_older_proxy["extra_headers"]["x-search-team"],
+        read_by_an_older_proxy["extra_body"]["auth"]["audience"],
+        read_by_an_older_proxy["extra_headers_list"][1],
+    ) == ("research", "search", {"x-search-team": "research"})
+
+
+def test_test_connection_sends_the_tools_provider_specific_params(
+    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    route: Final = respx_mock.post("https://api.tavily.com/search").respond(json={"results": []})
+    with _override_auth(UserAPIKeyAuth(user_role=LitellmUserRoles.PROXY_ADMIN, user_id="admin_user")):
+        response: Final = TestClient(app).post(
+            "/search_tools/test_connection",
+            json={
+                "litellm_params": {
+                    "search_provider": "tavily",
+                    "api_key": "test-key",
+                    "include_domains": ["docs.litellm.ai"],
+                }
+            },
+        )
+
+    assert response.json()["status"] == "success", response.text
+    assert json.loads(route.calls.last.request.content)["include_domains"] == ["docs.litellm.ai"]
 
 
 def test_test_connection_on_a_proxy_search_tool_calls_the_downstream_tool_it_names(

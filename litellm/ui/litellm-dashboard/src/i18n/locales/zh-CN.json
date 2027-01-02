@@ -2034,7 +2034,8 @@
         "deleted": "搜索工具已删除",
         "deleteFailed": "删除搜索工具失败",
         "updated": "搜索工具已更新",
-        "updateFailed": "更新搜索工具失败"
+        "updateFailed": "更新搜索工具失败",
+        "updateFailedWithError": "更新搜索工具失败：{{error}}"
       },
       "deleteModal": {
         "title": "删除搜索工具",
