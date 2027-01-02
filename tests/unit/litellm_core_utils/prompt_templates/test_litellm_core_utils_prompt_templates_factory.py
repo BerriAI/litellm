@@ -12252,3 +12252,24 @@ def test_blank_text_between_thinking_blocks_is_not_sent_as_its_own_text_block() 
     replayed: Final = anthropic_messages_pt([MESSAGES[0], turn, MESSAGES[2]], "claude-opus-5-6", "anthropic")
 
     assert replayed[1]["content"] == [FIRST, SECOND, {"type": "text", "text": "Done."}]
+
+
+def test_anthropic_tool_result_shape_is_stable_across_string_and_list_content() -> None:
+    """String and one-part-list tool content must translate identically (#62019).
+
+    Clients that move a cache_control mark turn the string content into a
+    one-part list and back; if the two shapes translate differently, the
+    prompt-cache prefix written on one turn stops matching the next.
+    """
+    from_string = convert_to_anthropic_tool_result(
+        {"role": "tool", "tool_call_id": "toolu_01", "content": "ls output"}
+    )
+    from_list = convert_to_anthropic_tool_result(
+        {
+            "role": "tool",
+            "tool_call_id": "toolu_01",
+            "content": [{"type": "text", "text": "ls output"}],
+        }
+    )
+    assert from_string == from_list
+    assert from_string["content"] == [{"type": "text", "text": "ls output"}]

@@ -2132,7 +2132,14 @@ def convert_to_anthropic_tool_result(
         ]
     ) = ""
     if isinstance(message["content"], str):
-        anthropic_content = message["content"]
+        # Normalize to the same one-text-block list a list-shaped tool
+        # message produces. Emitting the bare string here while a
+        # one-part list stays a list makes the same tool result translate
+        # to two different tool_result blocks, so a prompt-cache prefix
+        # written on one turn no longer matches the next when a client
+        # switches between the two shapes (e.g. moving a cache_control
+        # mark off the message).
+        anthropic_content = [{"type": "text", "text": message["content"]}]
     elif isinstance(message["content"], list):
         content_list: Final = message["content"]
         anthropic_content_list: list[
