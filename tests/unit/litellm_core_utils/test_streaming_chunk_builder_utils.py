@@ -3233,6 +3233,69 @@ def test_stream_chunk_builder_keeps_reasoning_items_on_text_only_replies():
     assert response.choices[0].message.reasoning_items == reasoning_items
 
 
+def test_stream_chunk_builder_strips_streaming_index_from_reasoning_items_without_mutating_deltas() -> None:
+    from litellm.types.utils import Delta, ModelResponseStream, StreamingChoices
+
+    first_item: Final[dict[str, object]] = {
+        "type": "reasoning",
+        "id": "rs_1",
+        "summary": [],
+        "encrypted_content": "enc_1",
+        "index": 0,
+    }
+    second_item: Final[dict[str, object]] = {
+        "type": "reasoning",
+        "id": "rs_2",
+        "summary": [{"type": "summary_text", "text": "Step 2"}],
+        "encrypted_content": "enc_2",
+        "index": 1,
+    }
+    chunks: Final = [
+        ModelResponseStream(
+            id="chatcmpl-rs-idx",
+            created=1,
+            model="gpt-5.6",
+            object="chat.completion.chunk",
+            choices=[
+                StreamingChoices(
+                    finish_reason=None,
+                    index=0,
+                    delta=Delta(content=None, role="assistant", reasoning_items=[first_item]),
+                )
+            ],
+        ),
+        ModelResponseStream(
+            id="chatcmpl-rs-idx",
+            created=1,
+            model="gpt-5.6",
+            object="chat.completion.chunk",
+            choices=[
+                StreamingChoices(
+                    finish_reason="stop",
+                    index=0,
+                    delta=Delta(content="Done", reasoning_items=[second_item]),
+                )
+            ],
+        ),
+    ]
+
+    response: Final = stream_chunk_builder(chunks=list(chunks))
+
+    assert response is not None
+    assert response.choices[0].message.content == "Done"
+    assert response.choices[0].message.reasoning_items == [
+        {"type": "reasoning", "id": "rs_1", "summary": [], "encrypted_content": "enc_1"},
+        {
+            "type": "reasoning",
+            "id": "rs_2",
+            "summary": [{"type": "summary_text", "text": "Step 2"}],
+            "encrypted_content": "enc_2",
+        },
+    ]
+    assert first_item["index"] == 0
+    assert second_item["index"] == 1
+
+
 def test_stream_chunk_builder_carries_the_bedrock_guardrail_trace_and_records_it_on_the_logging_object(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

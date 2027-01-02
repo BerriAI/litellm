@@ -9975,3 +9975,458 @@ def test_bedrock_reasoning_stored_with_a_tool_search_replays_only_to_the_model_t
         item["encrypted_content"] for item in input_items if isinstance(item, dict) and item.get("type") == "reasoning"
     ] == replayed
     assert search_call in input_items
+
+
+def test_output_item_done_reasoning_stateless_emits_reasoning_items_immediately() -> None:
+    from litellm.completion_extras.litellm_responses_transformation.transformation import (
+        OpenAiResponsesToChatCompletionStreamIterator,
+    )
+
+    reasoning: Final = {
+        "type": "reasoning",
+        "id": "rs_audit",
+        "summary": [],
+        "status": "completed",
+        "encrypted_content": "opaque_audit_value",
+    }
+    chunk: Final = OpenAiResponsesToChatCompletionStreamIterator.translate_responses_chunk_to_openai_stream(
+        {"type": "response.output_item.done", "output_index": 0, "item": reasoning}
+    )
+
+    assert len(chunk.choices) == 1
+    assert chunk.choices[0].finish_reason is None
+    reasoning_items: Final = getattr(chunk.choices[0].delta, "reasoning_items", None)
+    assert reasoning_items == [
+        {
+            "id": "rs_audit",
+            "type": "reasoning",
+            "encrypted_content": "opaque_audit_value",
+            "summary": [],
+            "index": 0,
+        }
+    ]
+
+
+@pytest.mark.parametrize(
+    ("terminal_event_type", "expected_finish_reason"),
+    [("response.completed", "stop"), ("response.incomplete", "length")],
+)
+def test_stream_iterator_emits_reasoning_items_on_output_item_done_without_duplicating_at_terminal_event(
+    terminal_event_type: str, expected_finish_reason: str
+) -> None:
+    from openai.lib.streaming.chat import ChatCompletionStreamState
+    from openai.types.chat import ChatCompletionChunk
+
+    from litellm.completion_extras.litellm_responses_transformation.transformation import (
+        OpenAiResponsesToChatCompletionStreamIterator,
+    )
+
+    first_reasoning: Final = {
+        "type": "reasoning",
+        "id": "rs_first",
+        "summary": [],
+        "status": "completed",
+        "encrypted_content": "enc_first",
+    }
+    second_reasoning: Final = {
+        "type": "reasoning",
+        "id": "rs_second",
+        "summary": [{"type": "summary_text", "text": "Second step"}],
+        "status": "completed",
+        "encrypted_content": "enc_second",
+    }
+    terminal_response: Final[dict[str, object]] = {
+        "id": "resp_stream_dedup",
+        "status": "completed" if terminal_event_type == "response.completed" else "incomplete",
+        "output": [first_reasoning, second_reasoning],
+    }
+    if terminal_event_type == "response.incomplete":
+        terminal_response["incomplete_details"] = {"reason": "max_output_tokens"}
+
+    events: Final = (
+        {"type": "response.created", "response": {"id": "resp_stream_dedup"}},
+        {
+            "type": "response.output_item.added",
+            "output_index": 0,
+            "item": {**first_reasoning, "status": "in_progress"},
+        },
+        {"type": "response.output_item.done", "output_index": 0, "item": first_reasoning},
+        {"type": "response.output_text.delta", "output_index": 1, "content_index": 0, "delta": "Answer."},
+        {"type": "response.output_item.done", "output_index": 2, "item": second_reasoning},
+        {"type": terminal_event_type, "response": terminal_response},
+    )
+
+    iterator: Final = OpenAiResponsesToChatCompletionStreamIterator(
+        streaming_response=None, sync_stream=True, replays_openai_history=True
+    )
+    chunks: Final = [iterator.chunk_parser(event) for event in events]
+
+    assert getattr(chunks[2].choices[0].delta, "reasoning_items", None) == [
+        {
+            "id": "rs_first",
+            "type": "reasoning",
+            "encrypted_content": "enc_first",
+            "summary": [],
+            "index": 0,
+        }
+    ]
+    assert chunks[2].choices[0].finish_reason is None
+    assert getattr(chunks[4].choices[0].delta, "reasoning_items", None) == [
+        {
+            "id": "rs_second",
+            "type": "reasoning",
+            "encrypted_content": "enc_second",
+            "summary": [{"type": "summary_text", "text": "Second step"}],
+            "index": 1,
+        }
+    ]
+    assert chunks[4].choices[0].finish_reason is None
+    assert getattr(chunks[5].choices[0].delta, "reasoning_items", None) is None
+    assert chunks[5].choices[0].finish_reason == expected_finish_reason
+
+    rebuilt: Final = litellm.stream_chunk_builder(chunks)
+    assert rebuilt is not None
+    rebuilt_items: Final = rebuilt.choices[0].message.reasoning_items
+    assert rebuilt_items == [
+        {
+            "id": "rs_first",
+            "type": "reasoning",
+            "encrypted_content": "enc_first",
+            "summary": [],
+        },
+        {
+            "id": "rs_second",
+            "type": "reasoning",
+            "encrypted_content": "enc_second",
+            "summary": [{"type": "summary_text", "text": "Second step"}],
+        },
+    ]
+    assert getattr(chunks[2].choices[0].delta, "reasoning_items", None)[0]["index"] == 0
+    assert getattr(chunks[4].choices[0].delta, "reasoning_items", None)[0]["index"] == 1
+
+    sdk_state: Final = ChatCompletionStreamState()
+    for chunk in chunks:
+        sdk_state.handle_chunk(
+            ChatCompletionChunk.model_validate(
+                {"model": "gpt-5.6", **json.loads(chunk.model_dump_json(exclude_none=True, exclude_unset=True))}
+            )
+        )
+    sdk_message: Final = sdk_state.current_completion_snapshot.choices[0].message.model_dump(exclude_none=True)
+    assert [item["id"] for item in sdk_message["reasoning_items"]] == ["rs_first", "rs_second"]
+
+
+def test_stream_iterator_deduplicates_idless_reasoning_items_and_keeps_unemitted_terminal_items() -> None:
+    from litellm.completion_extras.litellm_responses_transformation.transformation import (
+        OpenAiResponsesToChatCompletionStreamIterator,
+    )
+
+    idless_item: Final = {
+        "type": "reasoning",
+        "encrypted_content": "enc_same",
+        "summary": [],
+    }
+    unemitted_item: Final = {
+        "type": "reasoning",
+        "id": "rs_terminal_only",
+        "encrypted_content": "enc_terminal",
+        "summary": [],
+    }
+    iterator: Final = OpenAiResponsesToChatCompletionStreamIterator(streaming_response=None, sync_stream=True)
+
+    done_chunk: Final = iterator.chunk_parser(
+        {"type": "response.output_item.done", "output_index": 0, "item": idless_item}
+    )
+    completed_chunk: Final = iterator.chunk_parser(
+        {
+            "type": "response.completed",
+            "response": {
+                "id": "resp_idless",
+                "status": "completed",
+                "output": [idless_item, idless_item, unemitted_item],
+            },
+        }
+    )
+
+    done_items: Final = getattr(done_chunk.choices[0].delta, "reasoning_items", None)
+    terminal_items: Final = getattr(completed_chunk.choices[0].delta, "reasoning_items", None)
+    assert done_items is not None
+    assert len(done_items) == 1
+    assert done_items[0]["index"] == 0
+    assert terminal_items is not None
+    assert len(terminal_items) == 2
+    assert [item["index"] for item in terminal_items] == [1, 2]
+    assert [item["encrypted_content"] for item in terminal_items] == ["enc_same", "enc_terminal"]
+
+    rebuilt: Final = litellm.stream_chunk_builder([done_chunk, completed_chunk])
+    assert rebuilt is not None
+    rebuilt_items: Final = rebuilt.choices[0].message.reasoning_items
+    assert rebuilt_items is not None
+    assert [item["encrypted_content"] for item in rebuilt_items] == ["enc_same", "enc_same", "enc_terminal"]
+
+
+@pytest.mark.asyncio
+async def test_interrupted_stream_delivers_completed_reasoning_item_before_disconnect() -> None:
+    from litellm.completion_extras.litellm_responses_transformation.transformation import (
+        OpenAiResponsesToChatCompletionStreamIterator,
+    )
+    from litellm.litellm_core_utils.streaming_handler import CustomStreamWrapper
+
+    reasoning: Final = {
+        "type": "reasoning",
+        "id": "rs_before_drop",
+        "summary": [],
+        "status": "completed",
+        "encrypted_content": "enc_before_drop",
+    }
+    sse_lines: Final = (
+        f"data: {json.dumps({'type': 'response.created', 'response': {'id': 'resp_drop'}})}",
+        f"data: {json.dumps({'type': 'response.output_item.added', 'output_index': 0, 'item': {**reasoning, 'status': 'in_progress'}})}",
+        f"data: {json.dumps({'type': 'response.output_item.done', 'output_index': 0, 'item': reasoning})}",
+    )
+
+    def _sync_dropping_stream():
+        yield from sse_lines
+        raise ConnectionError("upstream dropped before response.completed")
+
+    async def _async_dropping_stream():
+        for line in sse_lines:
+            yield line
+        raise ConnectionError("upstream dropped before response.completed")
+
+    def _drain_sync(stream, collected: list[object]) -> None:
+        for chunk in stream:
+            collected.append(chunk)
+
+    async def _drain_async(stream, collected: list[object]) -> None:
+        async for chunk in stream:
+            collected.append(chunk)
+
+    sync_wrapper: Final = CustomStreamWrapper(
+        completion_stream=OpenAiResponsesToChatCompletionStreamIterator(
+            streaming_response=_sync_dropping_stream(),
+            sync_stream=True,
+        ),
+        model="gpt-5.6",
+        custom_llm_provider="openai",
+        logging_obj=MagicMock(),
+    )
+    sync_received: Final[list[object]] = []
+    with pytest.raises(Exception, match=r"upstream dropped before response\.completed"):
+        _drain_sync(sync_wrapper, sync_received)
+
+    assert len(sync_received) == 1
+    assert sync_received[0].choices[0].finish_reason is None
+    assert sync_received[0].choices[0].delta.role == "assistant"
+    assert getattr(sync_received[0].choices[0].delta, "reasoning_items", None) == [
+        {
+            "id": "rs_before_drop",
+            "type": "reasoning",
+            "encrypted_content": "enc_before_drop",
+            "summary": [],
+            "index": 0,
+        }
+    ]
+
+    from unittest.mock import AsyncMock
+
+    async_logging_obj: Final = MagicMock()
+    async_logging_obj.dispatch_attempt_failure_handlers = AsyncMock()
+    async_wrapper: Final = CustomStreamWrapper(
+        completion_stream=OpenAiResponsesToChatCompletionStreamIterator(
+            streaming_response=_async_dropping_stream(),
+            sync_stream=False,
+        ),
+        model="gpt-5.6",
+        custom_llm_provider="openai",
+        logging_obj=async_logging_obj,
+    )
+    async_received: Final[list[object]] = []
+    with pytest.raises(Exception, match=r"upstream dropped before response\.completed"):
+        await _drain_async(async_wrapper, async_received)
+
+    assert len(async_received) == 1
+    assert async_received[0].choices[0].finish_reason is None
+    assert async_received[0].choices[0].delta.role == "assistant"
+    assert getattr(async_received[0].choices[0].delta, "reasoning_items", None) == [
+        {
+            "id": "rs_before_drop",
+            "type": "reasoning",
+            "encrypted_content": "enc_before_drop",
+            "summary": [],
+            "index": 0,
+        }
+    ]
+
+
+def test_output_item_done_reasoning_stamps_bedrock_origin_and_deduplicates_at_completion() -> None:
+    from litellm.completion_extras.litellm_responses_transformation.transformation import (
+        OpenAiResponsesToChatCompletionStreamIterator,
+        reasoning_origin_for,
+    )
+
+    origin: Final = reasoning_origin_for("bedrock", "us.openai.gpt-5.6-sol")
+    assert origin is not None
+    raw_idless_reasoning: Final = {
+        "type": "reasoning",
+        "encrypted_content": "gAAAA-bedrock-idless",
+        "summary": [],
+    }
+    iterator: Final = OpenAiResponsesToChatCompletionStreamIterator(
+        streaming_response=None, sync_stream=True, reasoning_origin=origin
+    )
+
+    done_chunk: Final = iterator.chunk_parser(
+        {"type": "response.output_item.done", "output_index": 0, "item": raw_idless_reasoning}
+    )
+    completed_chunk: Final = iterator.chunk_parser(
+        {
+            "type": "response.completed",
+            "response": {"id": "resp_bedrock", "status": "completed", "output": [raw_idless_reasoning]},
+        }
+    )
+
+    assert getattr(done_chunk.choices[0].delta, "reasoning_items", None) == [
+        {
+            "id": "",
+            "type": "reasoning",
+            "encrypted_content": f"{origin}gAAAA-bedrock-idless",
+            "summary": [],
+            "index": 0,
+        }
+    ]
+    assert getattr(completed_chunk.choices[0].delta, "reasoning_items", None) is None
+
+
+@pytest.mark.parametrize("streams_reasoning_signatures", [False, True])
+def test_streams_reasoning_signatures_without_encrypted_content_does_not_open_spurious_text_block(
+    streams_reasoning_signatures: bool,
+) -> None:
+    from litellm.completion_extras.litellm_responses_transformation.transformation import (
+        OpenAiResponsesToChatCompletionStreamIterator,
+    )
+    from litellm.litellm_core_utils.streaming_handler import CustomStreamWrapper
+    from litellm.llms.anthropic.messages.adapters.streaming_iterator import AnthropicStreamWrapper
+
+    reasoning: Final = {
+        "type": "reasoning",
+        "id": "rs_unsigned",
+        "summary": [{"type": "summary_text", "text": "Checking weather."}],
+    }
+    tool_call: Final = {
+        "type": "function_call",
+        "id": "fc_1",
+        "call_id": "call_1",
+        "name": "get_weather",
+        "arguments": '{"city":"Oslo"}',
+    }
+    events: Final = (
+        {"type": "response.created", "response": {"id": "resp_anth"}},
+        {"type": "response.reasoning_summary_text.delta", "output_index": 0, "delta": "Checking weather."},
+        {"type": "response.output_item.done", "output_index": 0, "item": reasoning},
+        {"type": "response.output_item.added", "output_index": 1, "item": {**tool_call, "arguments": ""}},
+        {"type": "response.function_call_arguments.delta", "output_index": 1, "delta": '{"city":"Oslo"}'},
+        {"type": "response.output_item.done", "output_index": 1, "item": tool_call},
+        {
+            "type": "response.completed",
+            "response": {"id": "resp_anth", "status": "completed", "output": [tool_call]},
+        },
+    )
+    sse_lines: Final = [f"data: {json.dumps(event)}" for event in events]
+    chat_stream: Final = CustomStreamWrapper(
+        completion_stream=OpenAiResponsesToChatCompletionStreamIterator(
+            streaming_response=iter(sse_lines),
+            sync_stream=True,
+            streams_reasoning_signatures=streams_reasoning_signatures,
+        ),
+        model="gpt-5.6",
+        custom_llm_provider="openai",
+        logging_obj=MagicMock(),
+    )
+    anth_events: Final = list(AnthropicStreamWrapper(completion_stream=chat_stream, model="gpt-5.6"))
+    started_types: Final = [
+        event["content_block"]["type"] for event in anth_events if event.get("type") == "content_block_start"
+    ]
+    assert started_types == ["thinking", "tool_use"]
+
+
+def test_replays_openai_history_tool_call_turn_keeps_none_content_and_valid_replay_checksum() -> None:
+    from litellm.completion_extras.litellm_responses_transformation.history import replay_items
+    from litellm.completion_extras.litellm_responses_transformation.transformation import (
+        OpenAiResponsesToChatCompletionStreamIterator,
+    )
+    from litellm.litellm_core_utils.streaming_handler import CustomStreamWrapper
+
+    reasoning: Final = {
+        "type": "reasoning",
+        "id": "rs_tool_only",
+        "summary": [{"type": "summary_text", "text": "Need weather."}],
+        "status": "completed",
+        "encrypted_content": "enc_tool_only",
+    }
+    tool_call: Final = {
+        "type": "function_call",
+        "id": "fc_tool_only",
+        "call_id": "call_tool_only",
+        "name": "get_weather",
+        "arguments": '{"city":"Oslo"}',
+    }
+    events: Final = (
+        {"type": "response.created", "response": {"id": "resp_tool_replay"}},
+        {"type": "response.output_item.done", "output_index": 0, "item": reasoning},
+        {"type": "response.output_item.added", "output_index": 1, "item": {**tool_call, "arguments": ""}},
+        {"type": "response.function_call_arguments.delta", "output_index": 1, "delta": '{"city":"Oslo"}'},
+        {"type": "response.output_item.done", "output_index": 1, "item": tool_call},
+        {
+            "type": "response.completed",
+            "response": {"id": "resp_tool_replay", "status": "completed", "output": [reasoning, tool_call]},
+        },
+    )
+    sse_lines: Final = [f"data: {json.dumps(event)}" for event in events]
+    wrapper: Final = CustomStreamWrapper(
+        completion_stream=OpenAiResponsesToChatCompletionStreamIterator(
+            streaming_response=iter(sse_lines),
+            sync_stream=True,
+            replays_openai_history=True,
+        ),
+        model="gpt-5.6",
+        custom_llm_provider="openai",
+        logging_obj=MagicMock(),
+    )
+    chunks: Final = list(wrapper)
+
+    assert all(chunk.choices[0].delta.content is None for chunk in chunks)
+    reasoning_chunks: Final = [
+        chunk for chunk in chunks if getattr(chunk.choices[0].delta, "reasoning_items", None) is not None
+    ]
+    assert len(reasoning_chunks) == 1
+    assert reasoning_chunks[0].choices[0].finish_reason is None
+    assert getattr(reasoning_chunks[0].choices[0].delta, "reasoning_items", None) == [
+        {
+            "id": "rs_tool_only",
+            "type": "reasoning",
+            "encrypted_content": "enc_tool_only",
+            "summary": [{"type": "summary_text", "text": "Need weather."}],
+            "index": 0,
+        }
+    ]
+    assert chunks[-1].choices[0].finish_reason == "tool_calls"
+    assert getattr(chunks[-1].choices[0].delta, "reasoning_items", None) is None
+
+    rebuilt: Final = litellm.stream_chunk_builder(chunks)
+    assert rebuilt is not None
+    message: Final = rebuilt.choices[0].message
+    assert message.content is None
+    assert message.reasoning_items == [
+        {
+            "id": "rs_tool_only",
+            "type": "reasoning",
+            "encrypted_content": "enc_tool_only",
+            "summary": [{"type": "summary_text", "text": "Need weather."}],
+        }
+    ]
+    replayed: Final = replay_items(message, replay_tool_search=False)
+    assert replayed is not None
+    assert [item["type"] for item in replayed.items] == ["reasoning", "function_call"]
+    assert replayed.items[0]["id"] == "rs_tool_only"
+    assert replayed.items[0]["encrypted_content"] == "enc_tool_only"
+    assert replayed.items[1]["call_id"] == "call_tool_only"

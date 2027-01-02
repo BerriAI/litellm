@@ -488,6 +488,7 @@ class _BuiltReasoningItem(TypedDict):
     encrypted_content: str | None
     summary: Sequence[_ReasoningSummaryText]
     content: ReadOnly[NotRequired[Sequence[_ReasoningText]]]
+    index: ReadOnly[NotRequired[int]]
 
 
 def _reasoning_part_text(part: object) -> str | None:
@@ -887,6 +888,58 @@ def _as_chat_reasoning_items(
     return cast(list[ChatCompletionReasoningItem], list(reasoning_items))
 
 
+@dataclass(frozen=True, slots=True)
+class _ReasoningItemKey:
+    kind: Literal["id", "content"]
+    item_id: str | None = None
+    encrypted_content: str | None = None
+    summary: tuple[tuple[str, str], ...] = ()
+    content: tuple[tuple[str, str], ...] = ()
+
+
+def _reasoning_item_key(item: _BuiltReasoningItem | ChatCompletionReasoningItem) -> _ReasoningItemKey:
+    item_id: Final = item.get("id")
+    if isinstance(item_id, str) and item_id:
+        return _ReasoningItemKey(kind="id", item_id=item_id)
+    encrypted_content: Final = item.get("encrypted_content")
+    summary: Final = tuple(
+        (str(part.get("type", "")), str(part.get("text", ""))) for part in (item.get("summary") or ())
+    )
+    content: Final = tuple(
+        (str(part.get("type", "")), str(part.get("text", ""))) for part in (item.get("content") or ())
+    )
+    return _ReasoningItemKey(
+        kind="content",
+        encrypted_content=encrypted_content if isinstance(encrypted_content, str) else None,
+        summary=summary,
+        content=content,
+    )
+
+
+def _unemitted_reasoning_items(
+    items: Sequence[_BuiltReasoningItem],
+    emitted_keys: Sequence[_ReasoningItemKey],
+) -> tuple[_BuiltReasoningItem, ...]:
+    if not emitted_keys:
+        return tuple(items)
+    keys: Final = tuple(_reasoning_item_key(item) for item in items)
+    return tuple(
+        item for index, (item, key) in enumerate(zip(items, keys)) if keys[:index].count(key) >= emitted_keys.count(key)
+    )
+
+
+def _with_stream_reasoning_index(
+    items: Sequence[_BuiltReasoningItem],
+    start_index: int,
+) -> tuple[_BuiltReasoningItem, ...]:
+    return tuple({**item, "index": start_index + offset} for offset, item in enumerate(items))
+
+
+def _delta_reasoning_items(delta: Delta) -> Sequence[ChatCompletionReasoningItem]:
+    reasoning_items: Final[Sequence[ChatCompletionReasoningItem] | None] = getattr(delta, "reasoning_items", None)
+    return reasoning_items or ()
+
+
 def _with_stream_block_index(
     block: Mapping[str, object],
     index: int,
@@ -1280,6 +1333,12 @@ def _is_message_item_done(chunk: _StreamEvent) -> bool:
     if _responses_event_type(chunk) != ResponsesAPIStreamEvents.OUTPUT_ITEM_DONE.value:
         return False
     return _payload_type(chunk.get("item")) == "message"
+
+
+def _is_reasoning_item_done(chunk: _StreamEvent) -> bool:
+    if _responses_event_type(chunk) != ResponsesAPIStreamEvents.OUTPUT_ITEM_DONE.value:
+        return False
+    return _payload_type(chunk.get("item")) == "reasoning"
 
 
 def is_structured_output_request(optional_params: Mapping[str, object]) -> bool:
@@ -2898,6 +2957,7 @@ class OpenAiResponsesToChatCompletionStreamIterator(BaseModelResponseIterator):
         self._reasoning_summary_streamed: bool = False
         self._summary_streamed_outputs: frozenset[int | None] = frozenset()
         self._tool_arguments_streamed_outputs: frozenset[int] = frozenset()
+        self._emitted_reasoning_item_keys: tuple[_ReasoningItemKey, ...] = ()
         self._streamed_content_length: int = 0
         self._content_part_offsets: Mapping[tuple[int, int], int] = MappingProxyType({})
 
@@ -2956,6 +3016,7 @@ class OpenAiResponsesToChatCompletionStreamIterator(BaseModelResponseIterator):
         reasoning_summary_streamed: bool = False,
         keeps_raw_reasoning_text: bool = False,
         annotation_offset: int = 0,
+        emitted_reasoning_item_keys: Sequence[_ReasoningItemKey] = (),
     ) -> "ModelResponseStream":
         """
         Translate a Responses API streaming chunk to OpenAI chat completion streaming format.
@@ -2970,6 +3031,7 @@ class OpenAiResponsesToChatCompletionStreamIterator(BaseModelResponseIterator):
             item_phase: Phase of the message item this chunk belongs to
             reasoning_summary_streamed: Whether earlier chunks already streamed reasoning summary text
             annotation_offset: Length of the content streamed before the annotated content part
+            emitted_reasoning_item_keys: Reasoning item keys already emitted on `output_item.done` in this stream
 
         Returns:
             ModelResponseStream: OpenAI-formatted streaming chunk
@@ -3135,6 +3197,31 @@ class OpenAiResponsesToChatCompletionStreamIterator(BaseModelResponseIterator):
                         )
                     ]
                 )
+            elif (
+                reasoning_output := as_str_mapping(require_attributes(stream_event, _StreamEvent, "get").get("item"))
+            ) is not None and reasoning_output.get("type") == "reasoning":
+                done_reasoning_items: Final = _as_chat_reasoning_items(
+                    _with_stream_reasoning_index(
+                        _reasoning_items_from_output_items(
+                            _with_reasoning_origin((dict(reasoning_output),), reasoning_origin),
+                            keeps_raw_text=keeps_raw_reasoning_text,
+                        ),
+                        start_index=len(emitted_reasoning_item_keys),
+                    )
+                )
+                if done_reasoning_items is not None:
+                    return ModelResponseStream(
+                        choices=[
+                            StreamingChoices(
+                                index=0,
+                                delta=Delta(
+                                    content=None if replays_openai_history else "",
+                                    reasoning_items=done_reasoning_items,
+                                ),
+                                finish_reason=None,
+                            )
+                        ]
+                    )
         elif event_type == "response.output_text.delta":
             # Content part added to output
             content_part = parsed_chunk.get("delta", None)
@@ -3211,9 +3298,22 @@ class OpenAiResponsesToChatCompletionStreamIterator(BaseModelResponseIterator):
                 else ("tool_calls" if has_function_calls else "stop")
             )
 
+            typed_response: Final = as_str_mapping(
+                require_attributes(stream_event, _StreamEvent, "get").get("response")
+            )
+            typed_output_items: Final = (
+                as_object_list(typed_response.get("output")) if typed_response is not None else None
+            )
             terminal_reasoning_items_typed: Final = _as_chat_reasoning_items(
-                _reasoning_items_from_output_items(
-                    _with_reasoning_origin(output_items, reasoning_origin), keeps_raw_text=keeps_raw_reasoning_text
+                _with_stream_reasoning_index(
+                    _unemitted_reasoning_items(
+                        _reasoning_items_from_output_items(
+                            _with_reasoning_origin(typed_output_items or (), reasoning_origin),
+                            keeps_raw_text=keeps_raw_reasoning_text,
+                        ),
+                        emitted_reasoning_item_keys,
+                    ),
+                    start_index=len(emitted_reasoning_item_keys),
                 )
             )
             output_payload: Final = cast(object, output_items)  # cast-ok: untyped
@@ -3289,6 +3389,7 @@ class OpenAiResponsesToChatCompletionStreamIterator(BaseModelResponseIterator):
         self._remember_message_phase(event)
         reasoning_chunk: Final = (
             _reasoning_done_stream_chunk(event, self._summary_streamed_outputs, self._reasoning_origin)
+            or (self._empty_content_chunk() if _is_reasoning_item_done(event) else None)
             if self._streams_reasoning_signatures
             else None
         )
@@ -3315,8 +3416,18 @@ class OpenAiResponsesToChatCompletionStreamIterator(BaseModelResponseIterator):
                 reasoning_summary_streamed=self._reasoning_summary_streamed,
                 keeps_raw_reasoning_text=self._streams_reasoning_signatures,
                 annotation_offset=self._content_part_offset(event),
+                emitted_reasoning_item_keys=self._emitted_reasoning_item_keys,
             )
         )
+        if _is_reasoning_item_done(event):
+            emitted_items: Final = tuple(
+                chain.from_iterable(_delta_reasoning_items(choice.delta) for choice in translated.choices)
+            )
+            if emitted_items:
+                self._emitted_reasoning_item_keys = (
+                    *self._emitted_reasoning_item_keys,
+                    *(_reasoning_item_key(item) for item in emitted_items),
+                )
         self._streamed_content_length += sum(len(choice.delta.content or "") for choice in translated.choices)
         if unstreamed_tool_arguments or _starts_streaming_tool_arguments(event):
             self._tool_arguments_streamed_outputs = self._tool_arguments_streamed_outputs | {output_index}
