@@ -598,3 +598,14 @@ def test_openai_like_never_forwards_a_resumption_field_without_its_beta(
     )
     beta_sent: Final = "resumption-2026-10-08" in headers.get("anthropic-beta", "")
     assert (next(iter(field)) in body) == beta_sent, (headers, body)
+
+
+def test_openai_like_host_answers_safeguards_unless_the_deployment_declines() -> None:
+    assert OpenAILikeAnthropicMessagesConfig().supports_safeguards() is True
+    assert OpenAILikeAnthropicMessagesConfig(safeguards=False).supports_safeguards() is False
+
+
+@pytest.mark.parametrize(("safeguards", "drop_params", "expected"), [(True, True, False), (False, True, True)])
+def test_declined_safeguards_drop_under_drop_params(safeguards: bool, drop_params: bool, expected: bool) -> None:
+    config: Final = OpenAILikeAnthropicMessagesConfig(safeguards=safeguards)
+    assert config.drops_safeguards(({"type": "dangerous_tool_use"},), drop_params) is expected
