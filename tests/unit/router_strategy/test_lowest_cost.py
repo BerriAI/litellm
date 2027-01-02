@@ -545,3 +545,43 @@ async def test_cost_based_routing_prices_an_azure_deployment_through_its_base_mo
         "a cost-map priced Azure deployment must beat a $2 per token deployment, "
         "it loses only when it is scored at the $10 unmapped default"
     )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "free_model",
+    [
+        "hosted_vllm/my-local-model",
+        "openai/gpt-4.1",
+    ],
+    ids=["unmapped_self_hosted", "cost_map_override"],
+)
+async def test_cost_based_routing_preserves_explicit_zero_token_prices(free_model: str) -> None:
+    handler: Final = LowestCostLoggingHandler(router_cache=DualCache())
+    healthy_deployments: Final = [
+        {
+            "model_name": "shared-model",
+            "litellm_params": {
+                "model": "openai/gpt-4.1",
+                "input_cost_per_token": 0.00001,
+                "output_cost_per_token": 0.00002,
+            },
+            "model_info": {"id": "paid-deployment"},
+        },
+        {
+            "model_name": "shared-model",
+            "litellm_params": {
+                "model": free_model,
+                "input_cost_per_token": 0.0,
+                "output_cost_per_token": 0.0,
+            },
+            "model_info": {"id": "free-deployment"},
+        },
+    ]
+
+    picked: Final = await handler.async_get_available_deployments(
+        model_group="shared-model",
+        healthy_deployments=healthy_deployments,
+    )
+
+    assert picked is not None and picked["model_info"]["id"] == "free-deployment"
