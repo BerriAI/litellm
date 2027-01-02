@@ -278,20 +278,17 @@ class LowestCostLoggingHandler(CustomLogger):
             deployment_view: object = _deployment
             map_input_cost, map_output_cost = _deployment_cost_map_rates(deployment_view)
 
-            # check if user provided input_cost_per_token and output_cost_per_token in litellm_params
-            item_input_cost = None
-            item_output_cost = None
-            if _deployment.get("litellm_params", {}).get("input_cost_per_token", None):
-                item_input_cost = _deployment.get("litellm_params", {}).get("input_cost_per_token")
-
-            if _deployment.get("litellm_params", {}).get("output_cost_per_token", None):
-                item_output_cost = _deployment.get("litellm_params", {}).get("output_cost_per_token")
-
-            if item_input_cost is None:
-                item_input_cost = map_input_cost if map_input_cost is not None else 5.0
-
-            if item_output_cost is None:
-                item_output_cost = map_output_cost if map_output_cost is not None else 5.0
+            litellm_params = str_keyed(_deployment.get("litellm_params"))
+            custom_input = _as_rate(litellm_params.get("input_cost_per_token"))
+            item_input_cost = (
+                custom_input if custom_input is not None else (map_input_cost if map_input_cost is not None else 5.0)
+            )
+            custom_output = _as_rate(litellm_params.get("output_cost_per_token"))
+            item_output_cost = (
+                custom_output
+                if custom_output is not None
+                else (map_output_cost if map_output_cost is not None else 5.0)
+            )
 
             # if litellm["model"] is not in model_cost map -> use item_cost = $10
 
