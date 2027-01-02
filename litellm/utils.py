@@ -6678,6 +6678,15 @@ def _map_params_with_provider_config(
             base_model=base_model,
             allowed_openai_params=allowed_openai_param_names(allowed_openai_params),
         )
+    if custom_llm_provider == "oci" and isinstance(provider_config, litellm.OCIChatConfig):
+        return provider_config.map_openai_params(  # pyright: ignore[reportUnknownMemberType, reportUnknownVariableType]  # OCI's config takes and returns bare dicts
+            non_default_params=non_default_params,
+            optional_params=optional_params,
+            model=model,
+            drop_params=drop_params,
+            reasoning_effort_rounding=_reasoning_effort_rounding(model_info),
+            declared_reasoning_efforts=_deployment_reasoning_effort_levels(model_info),
+        )
     if isinstance(provider_config, litellm.ZAIChatConfig):
         return provider_config.map_openai_params(
             non_default_params=non_default_params,

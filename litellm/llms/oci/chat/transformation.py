@@ -10,7 +10,8 @@ implement the LiteLLM BaseConfig interface.  Heavy-lifting lives in:
 """
 
 import json
-from collections.abc import AsyncIterator, Callable, Iterator, Mapping
+from collections.abc import AsyncIterator, Callable, Iterator, Mapping, Sequence
+from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Final
 
 import httpx
@@ -20,14 +21,22 @@ import litellm
 from litellm._logging import verbose_logger
 from litellm.constants import DEFAULT_OCI_CHAT_MAX_TOKENS
 from litellm.litellm_core_utils.allowed_tools_tool_choice import HostedMcpToolHandling
-from litellm.litellm_core_utils.core_helpers import decoded_json_object
+from litellm.litellm_core_utils.core_helpers import chunk_usage, decoded_json_object
 from litellm.litellm_core_utils.logging_utils import track_llm_api_timing
 from litellm.litellm_core_utils.prompt_templates.common_utils import (
     merge_consecutive_system_messages,
     messages_with_file_parts_as_image_urls,
     system_messages_first,
 )
-from litellm.litellm_core_utils.reasoning_effort_capability import declared_reasoning_efforts_for_model
+from litellm.litellm_core_utils.reasoning_effort_capability import (
+    configured_reasoning_effort_rounding,
+    declared_reasoning_efforts_for_map_key,
+)
+from litellm.litellm_core_utils.reasoning_effort_strength import (
+    DEFAULT_REASONING_EFFORT,
+    ReasoningEffortRounding,
+    nearest_declared_reasoning_effort,
+)
 from litellm.litellm_core_utils.reasoning_effort_utils import warn_dropped_reasoning
 from litellm.litellm_core_utils.streaming_handler import CustomStreamWrapper
 from litellm.litellm_core_utils.tool_fields import tool_params_without_hosted_mcp
@@ -67,6 +76,7 @@ from litellm.types.llms.oci import (
     OCIChatRequestPayload,
     OCICompletionPayload,
     OCIServingMode,
+    OCIStreamOptions,
     OCIVendors,
 )
 from litellm.types.llms.openai import AllMessageValues
@@ -74,6 +84,7 @@ from litellm.types.utils import (
     LlmProviders,
     ModelResponse,
     ModelResponseStream,
+    Usage,
 )
 from litellm.utils import supports_reasoning
 
@@ -320,9 +331,67 @@ def _normalize_response_format(selected_params: dict[str, object], vendor: OCIVe
     selected_params["responseFormat"] = {"type": "JSON_OBJECT" if fmt == "JSON" else fmt}
 
 
-def _model_supports_reasoning_effort(model: str) -> bool:
+def _declared_reasoning_efforts(model: str) -> tuple[str, ...] | None:
     name: Final = model[4:] if model.lower().startswith("oci/") else model
-    return declared_reasoning_efforts_for_model(name, "oci") != ()
+    return declared_reasoning_efforts_for_map_key(f"oci/{name}")
+
+
+def _model_supports_reasoning_effort(model: str) -> bool:
+    return _declared_reasoning_efforts(model) != ()
+
+
+@dataclass(frozen=True, slots=True)
+class _SendEffort:
+    level: object
+
+
+@dataclass(frozen=True, slots=True)
+class _OmitEffort:
+    pass
+
+
+@dataclass(frozen=True, slots=True)
+class _RefuseEffort:
+    reason: str
+
+
+def _normalized_effort(effort: str) -> str:
+    return "none" if effort.lower() == "disable" else effort.lower()
+
+
+def _effort_level(effort: object) -> object:
+    match effort:
+        case {"effort": str(level)}:
+            return _normalized_effort(level)
+        case Mapping():
+            return None
+        case str():
+            return _normalized_effort(effort)
+        case _:
+            return effort
+
+
+def _reasoning_effort_decision(
+    model: str,
+    effort: object,
+    deployment_levels: Sequence[str] | None,
+    rounding: ReasoningEffortRounding,
+) -> _SendEffort | _OmitEffort | _RefuseEffort:
+    declared: Final = tuple(deployment_levels) if deployment_levels is not None else _declared_reasoning_efforts(model)
+    source: Final = "the deployment's model_info" if deployment_levels is not None else "the model map"
+    if declared is None:
+        return _SendEffort(effort)
+    if declared == ():
+        return _RefuseEffort(f"{source} lists no reasoning_effort levels for it, so OCI would reject reasoningEffort")
+    level: Final = _effort_level(effort)
+    if level == DEFAULT_REASONING_EFFORT:
+        return _OmitEffort()
+    accepted: Final = nearest_declared_reasoning_effort(level, declared, rounding) if isinstance(level, str) else None
+    if accepted in declared:
+        return _SendEffort(accepted)
+    return _RefuseEffort(
+        f"{source} lists only {', '.join(declared)} for it, so OCI would reject reasoningEffort {effort!r}"
+    )
 
 
 def get_vendor_from_model(model: str) -> OCIVendors:
@@ -433,9 +502,12 @@ class OCIChatConfig(BaseConfig):
         optional_params: dict,
         model: str,
         drop_params: bool,
+        reasoning_effort_rounding: ReasoningEffortRounding | None = None,
+        declared_reasoning_efforts: Sequence[str] | None = None,
     ) -> dict:
         adapted_params: Final = {}
         vendor: Final = get_vendor_from_model(model)
+        rounding: Final = reasoning_effort_rounding or configured_reasoning_effort_rounding()
         param_map: Final = (
             self.openai_to_oci_cohere_param_map if vendor == OCIVendors.COHERE else self.openai_to_oci_generic_param_map
         )
@@ -455,23 +527,23 @@ class OCIChatConfig(BaseConfig):
         )
         for key, value in request_params.items():
             alias = param_map.get(key)
-            if key == "reasoning_effort" and alias and not _model_supports_reasoning_effort(model):
-                if drop_params or litellm.drop_params:
-                    warn_dropped_reasoning(
-                        key,
-                        value,
-                        model,
-                        "the model map lists no reasoning_effort levels for it, so OCI would reject reasoningEffort.",
-                        drop_params_gated=True,
-                    )
-                    continue
-                raise OCIError(
-                    status_code=400,
-                    message=(
-                        f"param `reasoning_effort` is not supported on OCI model `{model}` "
-                        "(the model rejects reasoningEffort); set drop_params=True to omit it"
-                    ),
-                )
+            if key == "reasoning_effort" and alias:
+                match _reasoning_effort_decision(model, value, declared_reasoning_efforts, rounding):
+                    case _SendEffort(level=level):
+                        adapted_params[alias] = level
+                    case _OmitEffort():
+                        pass
+                    case _RefuseEffort(reason=reason) if drop_params or litellm.drop_params:
+                        warn_dropped_reasoning(key, value, model, f"{reason}.", drop_params_gated=True)
+                    case _RefuseEffort(reason=reason):
+                        raise OCIError(
+                            status_code=400,
+                            message=(
+                                f"param `reasoning_effort` value {value!r} is not supported on OCI model `{model}` "
+                                f"({reason}); set drop_params=True to omit it"
+                            ),
+                        )
+                continue
             if alias is False:
                 # max_retries is a litellm-level control param (litellm applies
                 # retries itself); it is never a generation param OCI accepts, so
@@ -727,13 +799,20 @@ class OCIChatConfig(BaseConfig):
                 if model.lower().removeprefix("oci/").startswith("google.gemini")
                 else generic_messages
             )
+            generic_request: Final = OCIChatRequestPayload.model_validate(
+                {
+                    "apiFormat": vendor.value,
+                    "messages": adapt_messages_to_generic_oci_standard(normalized_messages),
+                    **self._get_optional_params(vendor, optional_params, model),
+                }
+            )
             data = OCICompletionPayload(
                 compartmentId=oci_compartment_id,
                 servingMode=serving_mode,
-                chatRequest=OCIChatRequestPayload(
-                    apiFormat=vendor.value,
-                    messages=adapt_messages_to_generic_oci_standard(normalized_messages),
-                    **self._get_optional_params(vendor, optional_params, model),
+                chatRequest=(
+                    generic_request.model_copy(update={"streamOptions": OCIStreamOptions(isIncludeUsage=True)})
+                    if generic_request.isStream and oci_serving_mode == "ON_DEMAND"
+                    else generic_request
                 ),
             )
 
@@ -906,7 +985,10 @@ class OCIStreamWrapper(CustomStreamWrapper):
             if choice.finish_reason is not None:
                 self.received_finish_reason = choice.finish_reason
                 self.sent_last_chunk = True
-        return self.model_response_creator(chunk={"choices": parsed.choices})
+        usage: Final = chunk_usage(parsed)
+        return self.model_response_creator(
+            chunk={"choices": parsed.choices, **({"usage": usage} if isinstance(usage, Usage) else {})}
+        )
 
     def chunk_creator(self, chunk: object) -> ModelResponseStream | None:
         if not isinstance(chunk, str):

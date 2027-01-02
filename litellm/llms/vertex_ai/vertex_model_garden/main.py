@@ -116,7 +116,7 @@ class VertexAIModelGardenModels(VertexBase):
             optional_params["stream"] = stream
             if api_base is None:
                 api_base = create_vertex_url(
-                    vertex_location=vertex_location or "us-central1",
+                    vertex_location=vertex_location or self.get_vertex_region(vertex_region=None, model=model),
                     vertex_project=vertex_project or project_id,
                     stream=stream,
                     model=model,

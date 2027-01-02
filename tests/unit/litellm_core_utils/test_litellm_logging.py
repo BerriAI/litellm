@@ -14214,6 +14214,27 @@ def test_resolve_vertex_location_for_cost_default_region(monkeypatch):
     assert _resolve("vertex_ai", None, None, "gemini-3.5-flash") == "us-central1"
 
 
+@pytest.mark.usefixtures("local_model_cost_map")
+@pytest.mark.parametrize(
+    ("model", "litellm_params", "location"),
+    [
+        ("xai/grok-4.7", {}, "us"),
+        ("xai/grok-4.20-reasoning", {}, "global"),
+        ("openai/xai/grok-4.3", {}, "global"),
+        ("xai/grok-4.20-reasoning", {"vertex_location": "europe-west4"}, "europe-west4"),
+        ("xai/grok-4.20-reasoning", {"vertex_location": "us-central1"}, "us-central1"),
+    ],
+)
+def test_a_model_garden_call_prices_in_the_location_dispatch_sends_it_to(
+    monkeypatch: pytest.MonkeyPatch, model: str, litellm_params: dict[str, str], location: str
+) -> None:
+    monkeypatch.delenv("VERTEXAI_LOCATION", raising=False)
+    monkeypatch.delenv("VERTEX_LOCATION", raising=False)
+    monkeypatch.setattr(litellm, "vertex_location", None)
+
+    assert _resolve("vertex_ai", litellm_params, None, model) == location
+
+
 def test_resolve_vertex_location_for_cost_without_a_model(monkeypatch: pytest.MonkeyPatch) -> None:
     """A retrieve of a raw Vertex batch id carries no model, and still prices in its configured location."""
     monkeypatch.delenv("VERTEXAI_LOCATION", raising=False)

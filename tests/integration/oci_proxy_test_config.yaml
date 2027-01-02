@@ -10,7 +10,7 @@ model_list:
       model: oci/google.gemini-2.5-flash
   - model_name: oci-grok
     litellm_params:
-      model: oci/xai.grok-3-mini
+      model: oci/xai.grok-4.3
   - model_name: oci-embed
     litellm_params:
       model: oci/cohere.embed-v4.0

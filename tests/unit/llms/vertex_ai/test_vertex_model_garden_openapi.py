@@ -294,3 +294,63 @@ def test_sync_endpoint_error_keeps_its_status(
             custom_llm_provider="vertex_ai",
             original_exception=raised.value,
         )
+
+
+def _answer_and_record(sent_urls: list[str]) -> Callable[[httpx.Request], httpx.Response]:
+    def answer(request: httpx.Request) -> httpx.Response:
+        sent_urls.append(str(request.url))
+        return httpx.Response(
+            200,
+            json={
+                "id": "chatcmpl-test",
+                "object": "chat.completion",
+                "created": 1,
+                "model": "test",
+                "choices": [{"index": 0, "message": {"role": "assistant", "content": "hi"}, "finish_reason": "stop"}],
+                "usage": {"prompt_tokens": 1, "completion_tokens": 1, "total_tokens": 2},
+            },
+            request=request,
+        )
+
+    return answer
+
+
+# On 2026-12-30 Vertex AI answered 400 "Publisher model 'xai/<id>' in region 'us-central1' is only available via
+# global endpoint." for the grok rows, and Google's model pages listed the US multi-region and global for grok-4.6
+# and grok-4.7 and only global for grok-4.3 and grok-4.20
+@pytest.mark.usefixtures("local_model_cost_map")
+@pytest.mark.parametrize(
+    ("model", "vertex_location", "sent_location"),
+    [
+        ("xai/grok-4.7", None, "us"),
+        ("xai/grok-4.20-non-reasoning", None, "global"),
+        ("xai/grok-4.3", None, "global"),
+        ("xai/grok-4.6", "global", "global"),
+        ("xai/grok-4.3", "europe-west4", "europe-west4"),
+        ("xai/grok-4.1-fast-reasoning", None, "us-central1"),
+    ],
+)
+def test_a_publisher_model_with_no_location_is_called_in_the_first_region_its_cost_map_row_lists(
+    model: str, vertex_location: str | None, sent_location: str
+) -> None:
+    sent_urls: list[str] = []
+    _ModelGardenWithFakeToken().completion(
+        model=model,
+        messages=[{"role": "user", "content": "hello"}],
+        model_response=ModelResponse(),
+        print_verbose=print,
+        encoding=None,
+        logging_obj=MagicMock(),
+        api_base=None,
+        optional_params={},
+        custom_prompt_dict={},
+        headers=None,
+        timeout=8.0,
+        litellm_params={},
+        vertex_project="test-project",
+        vertex_location=vertex_location,
+        client=HTTPHandler(client=httpx.Client(transport=httpx.MockTransport(_answer_and_record(sent_urls)))),
+    )
+
+    assert len(sent_urls) == 1
+    assert f"/locations/{sent_location}/endpoints/openapi/chat/completions" in sent_urls[0]

@@ -830,7 +830,9 @@ def model_excludes_effort(
 ) -> bool:
     from litellm.litellm_core_utils.reasoning_effort_capability import deployment_rounds_reasoning_effort
 
-    if deployment_rounds_reasoning_effort(deployment_model_info):
+    if deployment_rounds_reasoning_effort(deployment_model_info) or _oci_row_rounds_reasoning_effort(
+        model, custom_llm_provider
+    ):
         return False
     row_model: Final = _cost_map_model(model, deployment_model_info)
     levels: Final = deployment_reasoning_efforts(row_model, custom_llm_provider, deployment_model_info) or ()
@@ -883,12 +885,26 @@ def unset_reasoning_effort(model: str, custom_llm_provider: str | None, *, deplo
     )
 
 
+def _oci_row_rounds_reasoning_effort(model: str, custom_llm_provider: str | None) -> bool:
+    try:
+        provider_model, provider, _, _ = litellm.get_llm_provider(model=model, custom_llm_provider=custom_llm_provider)
+    except litellm.exceptions.BadRequestError:
+        return False
+    if provider != "oci":
+        return False
+    from litellm.litellm_core_utils.reasoning_effort_capability import declared_reasoning_efforts_for_map_key
+
+    return bool(declared_reasoning_efforts_for_map_key(f"oci/{provider_model}"))
+
+
 def _provider_rounds_reasoning_effort(model: str, custom_llm_provider: str | None) -> bool:
     try:
         _, provider, _, _ = litellm.get_llm_provider(model=model, custom_llm_provider=custom_llm_provider)
     except litellm.exceptions.BadRequestError:
         return False
-    return provider in _PROVIDERS_ROUNDING_REASONING_EFFORT
+    return provider in _PROVIDERS_ROUNDING_REASONING_EFFORT or _oci_row_rounds_reasoning_effort(
+        model, custom_llm_provider
+    )
 
 
 def normalize_reasoning_effort_value(

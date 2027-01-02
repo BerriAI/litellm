@@ -29,6 +29,7 @@ from litellm.types.llms.oci import (
     OCIResponseUsage,
     OCIRoles,
     OCIStreamChunk,
+    OCIStreamUsage,
     OCITextContentPart,
     OCIToolCall,
     OCIToolDefinition,
@@ -332,6 +333,18 @@ def _usage_from_oci(oci_usage: OCIResponseUsage) -> Usage:
     )
 
 
+def _reported_stream_usage(usage: OCIStreamUsage | None) -> OCIResponseUsage | None:
+    if usage is None or usage.promptTokens is None or usage.totalTokens is None:
+        return None
+    return OCIResponseUsage(
+        promptTokens=usage.promptTokens,
+        completionTokens=usage.completionTokens,
+        totalTokens=usage.totalTokens,
+        completionTokensDetails=usage.completionTokensDetails,
+        promptTokensDetails=usage.promptTokensDetails,
+    )
+
+
 def handle_generic_response(
     json_data: dict,
     model: str,
@@ -392,7 +405,7 @@ def handle_generic_stream_chunk(dict_chunk: Mapping) -> ModelResponseStream:
             tool_call.setdefault("name", "")
 
     try:
-        typed_chunk: Final = OCIStreamChunk(**dict_chunk)
+        typed_chunk: Final = OCIStreamChunk.model_validate(dict_chunk)
     except (TypeError, ValidationError) as e:
         raise OCIError(
             status_code=500,
@@ -444,19 +457,21 @@ def handle_generic_stream_chunk(dict_chunk: Mapping) -> ModelResponseStream:
         ]
 
     finish_reason: Final[str | None] = normalize_oci_finish_reason(typed_chunk.finishReason)
+    choices: Final = [
+        StreamingChoices(
+            index=typed_chunk.index,
+            delta=Delta(
+                content=text,
+                tool_calls=tool_calls,
+                provider_specific_fields=None,
+                thinking_blocks=None,
+                reasoning_content=None,
+            ),
+            finish_reason=finish_reason,
+        )
+    ]
 
-    return ModelResponseStream(
-        choices=[
-            StreamingChoices(
-                index=typed_chunk.index,
-                delta=Delta(
-                    content=text,
-                    tool_calls=tool_calls,
-                    provider_specific_fields=None,
-                    thinking_blocks=None,
-                    reasoning_content=None,
-                ),
-                finish_reason=finish_reason,
-            )
-        ]
-    )
+    reported_usage: Final = _reported_stream_usage(typed_chunk.usage)
+    if reported_usage is None:
+        return ModelResponseStream(choices=choices)
+    return ModelResponseStream(choices=choices, usage=_usage_from_oci(reported_usage))

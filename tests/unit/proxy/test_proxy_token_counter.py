@@ -4637,6 +4637,9 @@ _AZURE_GROK_4_3: Final = "azure_ai/grok-4.3"
 _VERTEX_GROK_4_3: Final = "vertex_ai/xai/grok-4.3"
 _MANTLE_GROK_4_3: Final = "bedrock_mantle/xai.grok-4.3"
 _PERPLEXITY_GROK_4_3: Final = "perplexity/xai/grok-4.3"
+_OCI_GROK_4_3: Final = "oci/xai.grok-4.3"
+_OCI_GROK_4_6: Final = "oci/xai.grok-4.6"
+_OCI_GROK_4_7: Final = "oci/xai.grok-4.7"
 _BEDROCK_GROK_4_6: Final = "bedrock/us.xai.grok-4.6"
 _BEDROCK_GLOBAL_GROK_4_6: Final = "bedrock/converse/global.xai.grok-4.6"
 _BEDROCK_KIMI_K2_5: Final = "bedrock/moonshotai.kimi-k2.5"
@@ -4682,14 +4685,23 @@ def checked_in_cost_map() -> None:
 # Foundry grok-4-1-fast-non-reasoning and grok-4.3, Vertex AI xai/grok-4.3 and Bedrock Mantle xai.grok-4.3 on 2026-11-17,
 # except the request with no tools through Azure AI Foundry grok-4.3, billed on 2026-11-21, usage.prompt_tokens that
 # POST /v1/chat/completions billed through Baseten and Together for each DeepSeek-V4.1-Flash name on 2026-12-04 and for
-# their -1214 names and Together's -1017-spot on 2026-12-24, and
+# their -1214 names and Together's -1017-spot on 2026-12-24,
 # usage.input_tokens plus cache_read_input_tokens and cache_creation_input_tokens that POST /v1/messages billed through
-# Bedrock us.xai.grok-4.6, moonshotai.kimi-k2.5 and us.deepseek.r1-v1:0 on 2026-12-08
+# Bedrock us.xai.grok-4.6, moonshotai.kimi-k2.5 and us.deepseek.r1-v1:0 on 2026-12-08, and
+# chatResponse.usage.promptTokens that OCI's GenerativeAiInferenceClient.chat billed for the same requests through
+# xai.grok-4.3, xai.grok-4.6 and xai.grok-4.7 in us-chicago-1 on 2026-12-25
 @pytest.mark.usefixtures("checked_in_cost_map")
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     ("model", "system", "tools", "billed_prompt_tokens"),
     [
+        (_OCI_GROK_4_3, None, (), 199),
+        (_OCI_GROK_4_3, None, (_GET_WEATHER,), 283),
+        (_OCI_GROK_4_3, None, _THREE_TOOLS, 402),
+        (_OCI_GROK_4_3, None, (_FILL_FORM,), 530),
+        (_OCI_GROK_4_3, _WEATHER_SYSTEM, (_GET_WEATHER,), 297),
+        (_OCI_GROK_4_6, None, (), 1258),
+        (_OCI_GROK_4_7, None, (), 1258),
         (_AZURE_GROK_4_1, None, (), 163),
         (_AZURE_GROK_4_1, None, (_GET_WEATHER,), 357),
         (_AZURE_GROK_4_1, None, _THREE_TOOLS, 445),
@@ -5908,7 +5920,9 @@ async def test_azure_responses_estimate_stays_at_or_just_over_the_billed_prompt_
 # weather in Paris?" with these tools, and through Bedrock us.xai.grok-4.6, global.xai.grok-4.6 and moonshotai.kimi-k2.5
 # on 2026-12-08, the /v1/messages bills adding cache_read_input_tokens and cache_creation_input_tokens. Each host bills
 # more hidden tokens per tool as the schema grows, so one flat tool framing per host lands from 0 to 175 tokens over
-# these bills on Mantle, 102 on Perplexity, 74 on Azure, 26 on Bedrock grok-4.6 and 56 on Bedrock Kimi K2.5
+# these bills on Mantle, 102 on Perplexity, 74 on Azure, 26 on Bedrock grok-4.6 and 56 on Bedrock Kimi K2.5. OCI's
+# GenerativeAiInferenceClient.chat billed the same requests through xai.grok-4.6 and xai.grok-4.7 in us-chicago-1 on
+# 2026-12-25, where one flat tool framing lands up to 30 tokens over
 @pytest.mark.usefixtures("checked_in_cost_map")
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
@@ -5926,6 +5940,14 @@ async def test_azure_responses_estimate_stays_at_or_just_over_the_billed_prompt_
         (_AZURE_GROK_4_1_NON_REASONING, True, _THREE_TOOLS, 276, 80),
         (_AZURE_GROK_4_1_NON_REASONING, True, (_FILL_FORM,), 371, 80),
         (_AZURE_GROK_4_1_NON_REASONING, True, _DEPLOYMENT_TOOLS, 614, 80),
+        (_OCI_GROK_4_6, False, (_GET_WEATHER,), 1343, 30),
+        (_OCI_GROK_4_6, False, _THREE_TOOLS, 1463, 30),
+        (_OCI_GROK_4_6, False, (_FILL_FORM,), 1590, 30),
+        (_OCI_GROK_4_6, False, _DEPLOYMENT_TOOLS, 1840, 30),
+        (_OCI_GROK_4_6, False, _get_weather_copies(20), 2428, 30),
+        (_OCI_GROK_4_7, False, (_GET_WEATHER,), 1343, 30),
+        (_OCI_GROK_4_7, False, _DEPLOYMENT_TOOLS, 1840, 30),
+        (_OCI_GROK_4_7, False, _get_weather_copies(20), 2428, 30),
         (_BEDROCK_GROK_4_6, False, (_GET_WEATHER,), 124, 30),
         (_BEDROCK_GROK_4_6, False, _THREE_TOOLS, 246, 30),
         (_BEDROCK_GROK_4_6, False, (_FILL_FORM,), 371, 30),
@@ -6297,7 +6319,9 @@ async def test_every_bedrock_row_of_a_model_counts_like_the_row_it_was_measured_
     monkeypatch: pytest.MonkeyPatch, model_id: str, measured: str, tools: tuple[dict[str, object], ...]
 ):
     rows: Final = tuple(
-        row if "/" in row else f"bedrock/converse/{row}" for row in litellm.model_cost if row.endswith(model_id)
+        row if "/" in row else f"bedrock/converse/{row}"
+        for row, entry in litellm.model_cost.items()
+        if row.endswith(model_id) and str(entry.get("litellm_provider")).startswith("bedrock")
     )
     monkeypatch.setattr(
         litellm.proxy.proxy_server,

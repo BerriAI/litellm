@@ -59057,13 +59057,19 @@
         "supports_response_schema": false
     },
     "oci/xai.grok-4.20": {
-        "input_cost_per_token": 3e-06,
+        "deprecation_date": "2026-12-30",
+        "successor_model": "oci/xai.grok-4.20-reasoning",
+        "cache_read_input_token_cost": 2e-07,
+        "cache_read_input_token_cost_above_200k_tokens": 4e-07,
+        "input_cost_per_token": 1.25e-06,
+        "input_cost_per_token_above_200k_tokens": 2.5e-06,
         "litellm_provider": "oci",
         "token_count_tool_template": "grok-4.3",
         "max_input_tokens": 131072,
         "max_output_tokens": 131072,
         "mode": "chat",
-        "output_cost_per_token": 1.5e-05,
+        "output_cost_per_token": 2.5e-06,
+        "output_cost_per_token_above_200k_tokens": 5e-06,
         "reasoning_effort_levels": [],
         "source": "https://www.oracle.com/artificial-intelligence/generative-ai/generative-ai-service/pricing",
         "supports_function_calling": true,
@@ -59146,6 +59152,72 @@
         "source": "https://www.oracle.com/artificial-intelligence/generative-ai/generative-ai-service/pricing",
         "supports_function_calling": true,
         "supports_reasoning": true
+    },
+    "oci/xai.grok-4.3": {
+        "cache_read_input_token_cost": 2e-07,
+        "cache_read_input_token_cost_above_200k_tokens": 4e-07,
+        "input_cost_per_token": 1.25e-06,
+        "input_cost_per_token_above_200k_tokens": 2.5e-06,
+        "litellm_provider": "oci",
+        "token_count_tool_template": "grok-4.3",
+        "token_count_framing": 185,
+        "token_count_tool_framing": 214,
+        "max_input_tokens": 1000000,
+        "max_output_tokens": 1000000,
+        "mode": "chat",
+        "output_cost_per_token": 2.5e-06,
+        "output_cost_per_token_above_200k_tokens": 5e-06,
+        "reasoning_effort_levels": ["none", "minimal", "low", "medium", "high"],
+        "source": "https://www.oracle.com/artificial-intelligence/generative-ai/generative-ai-service/pricing",
+        "supports_function_calling": true,
+        "supports_reasoning": true,
+        "supports_response_schema": true,
+        "supports_tool_choice": true,
+        "supports_vision": true
+    },
+    "oci/xai.grok-4.6": {
+        "cache_read_input_token_cost": 5e-07,
+        "cache_read_input_token_cost_above_200k_tokens": 1e-06,
+        "input_cost_per_token": 2e-06,
+        "input_cost_per_token_above_200k_tokens": 4e-06,
+        "litellm_provider": "oci",
+        "token_count_tool_template": "grok-4.3",
+        "token_count_framing": 1244,
+        "token_count_tool_framing": 1290,
+        "max_input_tokens": 500000,
+        "max_output_tokens": 500000,
+        "mode": "chat",
+        "output_cost_per_token": 6e-06,
+        "output_cost_per_token_above_200k_tokens": 1.2e-05,
+        "reasoning_effort_levels": ["minimal", "low", "medium", "high"],
+        "source": "https://www.oracle.com/artificial-intelligence/generative-ai/generative-ai-service/pricing",
+        "supports_function_calling": true,
+        "supports_reasoning": true,
+        "supports_response_schema": true,
+        "supports_tool_choice": true,
+        "supports_vision": true
+    },
+    "oci/xai.grok-4.7": {
+        "cache_read_input_token_cost": 5e-07,
+        "cache_read_input_token_cost_above_200k_tokens": 1e-06,
+        "input_cost_per_token": 2e-06,
+        "input_cost_per_token_above_200k_tokens": 4e-06,
+        "litellm_provider": "oci",
+        "token_count_tool_template": "grok-4.3",
+        "token_count_framing": 1244,
+        "token_count_tool_framing": 1290,
+        "max_input_tokens": 500000,
+        "max_output_tokens": 500000,
+        "mode": "chat",
+        "output_cost_per_token": 6e-06,
+        "output_cost_per_token_above_200k_tokens": 1.2e-05,
+        "reasoning_effort_levels": ["minimal", "low", "medium", "high"],
+        "source": "https://www.oracle.com/artificial-intelligence/generative-ai/generative-ai-service/pricing",
+        "supports_function_calling": true,
+        "supports_reasoning": true,
+        "supports_response_schema": true,
+        "supports_tool_choice": true,
+        "supports_vision": true
     },
     "oci/xai.grok-code-fast-1": {
         "deprecation_date": "2026-08-15",
@@ -60836,14 +60908,6 @@
         "supports_reasoning": false,
         "supports_function_calling": true,
         "supports_image_size": false
-    },
-    "perplexity/xai/grok-4-1-fast-non-reasoning": {
-        "litellm_provider": "perplexity",
-        "token_count_tool_template": "grok-4.1",
-        "mode": "responses",
-        "supports_web_search": true,
-        "supports_reasoning": false,
-        "supports_function_calling": true
     },
     "perplexity/perplexity/sonar": {
         "litellm_provider": "perplexity",
@@ -70611,6 +70675,7 @@
     "vertex_ai/xai/grok-4.1-fast-non-reasoning": {
         "deprecation_date": "2026-08-20",
         "deprecation_source": "https://docs.cloud.google.com/gemini-enterprise-agent-platform/release-notes#July_08_2026",
+        "successor_model": "vertex_ai/xai/grok-4.20-non-reasoning",
         "cache_read_input_token_cost": 5e-08,
         "cache_read_input_token_cost_batches": 2.5e-08,
         "input_cost_per_token": 2e-07,
@@ -70633,6 +70698,7 @@
     "vertex_ai/xai/grok-4.1-fast-reasoning": {
         "deprecation_date": "2026-08-20",
         "deprecation_source": "https://docs.cloud.google.com/gemini-enterprise-agent-platform/release-notes#July_08_2026",
+        "successor_model": "vertex_ai/xai/grok-4.3",
         "cache_read_input_token_cost": 5e-08,
         "cache_read_input_token_cost_batches": 2.5e-08,
         "input_cost_per_token": 2e-07,
@@ -70666,6 +70732,9 @@
         "output_cost_per_token": 2.5e-06,
         "output_cost_per_token_above_200k_tokens": 5e-06,
         "source": "https://cloud.google.com/gemini-enterprise-agent-platform/generative-ai/pricing",
+        "supported_regions": [
+            "global"
+        ],
         "supports_function_calling": true,
         "supports_prompt_caching": true,
         "supports_response_schema": true,
@@ -70686,6 +70755,9 @@
         "output_cost_per_token": 2.5e-06,
         "output_cost_per_token_above_200k_tokens": 5e-06,
         "source": "https://cloud.google.com/gemini-enterprise-agent-platform/generative-ai/pricing",
+        "supported_regions": [
+            "global"
+        ],
         "supports_function_calling": true,
         "supports_prompt_caching": true,
         "supports_reasoning": true,
@@ -70709,6 +70781,9 @@
         "output_cost_per_token": 2.5e-06,
         "output_cost_per_token_above_200k_tokens": 5e-06,
         "source": "https://cloud.google.com/gemini-enterprise-agent-platform/generative-ai/pricing",
+        "supported_regions": [
+            "global"
+        ],
         "supports_function_calling": true,
         "supports_prompt_caching": true,
         "supports_reasoning": true,
@@ -70729,6 +70804,10 @@
         "output_cost_per_token": 6e-06,
         "output_cost_per_token_above_200k_tokens": 1.2e-05,
         "source": "https://cloud.google.com/gemini-enterprise-agent-platform/generative-ai/pricing",
+        "supported_regions": [
+            "us",
+            "global"
+        ],
         "supports_function_calling": true,
         "supports_prompt_caching": true,
         "supports_reasoning": true,
@@ -101157,6 +101236,10 @@
         "output_cost_per_token": 6e-06,
         "output_cost_per_token_above_200k_tokens": 1.2e-05,
         "source": "https://cloud.google.com/gemini-enterprise-agent-platform/generative-ai/pricing",
+        "supported_regions": [
+            "us",
+            "global"
+        ],
         "supports_function_calling": true,
         "supports_prompt_caching": true,
         "supports_reasoning": true,

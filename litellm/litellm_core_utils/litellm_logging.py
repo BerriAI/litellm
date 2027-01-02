@@ -795,6 +795,11 @@ def resolve_vertex_location_for_cost(
     """
     if custom_llm_provider is None or not custom_llm_provider.startswith("vertex_ai"):
         return None
+    from litellm.llms.vertex_ai.common_utils import (
+        VertexAIModelRoute,
+        get_vertex_ai_model_route,
+        get_vertex_base_model_name,
+    )
     from litellm.llms.vertex_ai.vertex_llm_base import VertexBase
 
     empty: Final[Mapping[str, object]] = MappingProxyType({})
@@ -803,6 +808,12 @@ def resolve_vertex_location_for_cost(
         or VertexBase.explicit_vertex_ai_location(litellm_params or empty)
         or VertexBase.safe_get_vertex_ai_location(empty)
     )
+    route_model: Final = model.removeprefix("vertex_ai/") if model is not None else None
+    if (
+        route_model is not None
+        and get_vertex_ai_model_route(route_model, litellm_params) == VertexAIModelRoute.MODEL_GARDEN
+    ):
+        return configured_location or VertexBase.get_vertex_region(None, get_vertex_base_model_name(route_model))
     return VertexBase.get_vertex_region(configured_location, model)
 
 
