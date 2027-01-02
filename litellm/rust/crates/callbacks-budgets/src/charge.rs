@@ -1107,8 +1107,9 @@ fn increments(named: Named, warmed: &[Warmed], cost: f64) -> Charged {
 }
 
 /// `_apply_spend_counter_increments`: the request's post-call pipeline when it has one, which
-/// tracks a committed twin's increment until it lands, else one pipeline now that drops every
-/// counter when it fails. A timed out or breaker-blocked pipeline is dropped silently.
+/// tracks a committed twin's increment until it lands, else one pipeline now. A failed pipeline
+/// drops its counters from Redis and memory keeps the charges; a timed out or breaker-blocked one
+/// is not reported.
 async fn apply(
     store: &Arc<SpendCounters>,
     request: Option<&RequestRedis>,
@@ -1124,8 +1125,7 @@ async fn apply(
     }
     if let Err(error) = store.increment_many(pending).await {
         if store.has_redis() {
-            let counters: Vec<SpendCounter> = pending.iter().map(|(c, _)| c.clone()).collect();
-            store.invalidate(&counters).await;
+            store.fall_back_to_memory(pending).await;
             if is_unavailable(&error) {
                 return Ok(());
             }

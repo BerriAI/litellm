@@ -279,7 +279,8 @@ impl SpendCounters {
     }
 
     /// `increment_many` on the request's post-call batch. Each total reaches memory once the batch
-    /// goes out, and a counter whose increment failed is dropped everywhere. `false` without Redis.
+    /// goes out, and a counter whose increment failed is dropped from Redis while memory keeps the
+    /// charge ([`Self::fall_back_to_memory`]). `false` without Redis.
     /// The request tracks the increments when a committed counter is among them, so a reader later
     /// in the request knows whether its own charge has its reply.
     pub fn increment_many_post_call(
@@ -299,7 +300,7 @@ impl SpendCounters {
                     (*amount).into(),
                     Some(self.post_call_expiry(counter, remote.default_ttl)),
                 ));
-                (counter.clone(), total)
+                (counter.clone(), *amount, total)
             })
             .collect::<Vec<_>>();
         let store = Arc::clone(self);
@@ -307,7 +308,7 @@ impl SpendCounters {
             .iter()
             .any(|(counter, _)| matches!(counter, SpendCounter::Committed(_)));
         let mirror = async move {
-            for (counter, total) in declared {
+            for (counter, amount, total) in declared {
                 match total.await_reply().await {
                     Ok(total) => {
                         if let Err(error) = store.cache.memory().set(
@@ -323,10 +324,10 @@ impl SpendCounters {
                         crate::failure_log::redis_failure!(
                             &error,
                             &format!(
-                                "spend counter {key} increment did not land in the post-call pipeline; invalidating it"
+                                "spend counter {key} increment did not land in the post-call pipeline; dropping it from Redis"
                             ),
                         );
-                        store.invalidate(std::slice::from_ref(&counter)).await;
+                        store.fall_back_to_memory(&[(counter, amount)]).await;
                     }
                 }
             }
@@ -511,6 +512,39 @@ impl SpendCounters {
         if let Err(error) = self.delete(counters).await {
             tracing::debug!(%error, "dropping spend counters from Redis failed");
         }
+    }
+
+    /// Drops counters from Redis, best effort, and leaves memory as it is, so this pod still
+    /// answers reads while Redis is unreachable.
+    pub async fn drop_remote(&self, counters: &[SpendCounter]) {
+        let Some(client) = self.cache.redis().client() else {
+            return;
+        };
+        let keys: Vec<String> = counters.iter().map(SpendCounter::stored_key).collect();
+        let keys: Vec<&str> = keys.iter().map(String::as_str).collect();
+        if let Err(error) = client.send(commands::del(&keys)).await {
+            tracing::debug!(%error, "dropping spend counters from Redis failed");
+        }
+    }
+
+    /// For increments Redis may or may not have taken: Redis drops the counters so the next read
+    /// reseeds, and memory adds each charge to a counter it holds, so this pod keeps enforcing
+    /// budgets while Redis is down. A counter memory does not hold stays cold and reseeds.
+    pub async fn fall_back_to_memory(&self, increments: &[(SpendCounter, Number)]) {
+        let counters: Vec<SpendCounter> = increments.iter().map(|(c, _)| c.clone()).collect();
+        {
+            let _seeding = self.lock_seeds(&counters).await;
+            for (counter, amount) in increments {
+                let charged = self
+                    .cache
+                    .memory()
+                    .increment_if_present(&counter.stored_key(), *amount);
+                if let Err(error) = charged {
+                    tracing::warn!(%error, "keeping a spend counter charge in memory failed");
+                }
+            }
+        }
+        self.drop_remote(&counters).await;
     }
 }
 

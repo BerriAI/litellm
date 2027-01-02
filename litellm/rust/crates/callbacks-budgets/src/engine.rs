@@ -327,11 +327,12 @@ impl Admission<'_> {
             Err(error) => {
                 tracing::warn!(%error, "Skipping budget reservation because spend counter reservation failed");
                 let counters: Vec<SpendCounter> = increments.into_iter().map(|(c, _)| c).collect();
-                self.store.invalidate(&counters).await;
                 self.applied.retain(|entry| !ids.contains(&entry.id));
                 if self.plan.fail_closed {
+                    self.store.invalidate(&counters).await;
                     return Err(EngineError::Unavailable);
                 }
+                self.store.drop_remote(&counters).await;
                 return Ok(());
             }
         };
