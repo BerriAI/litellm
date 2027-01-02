@@ -20,6 +20,7 @@ from typing_extensions import LiteralString
 from litellm._logging import verbose_proxy_logger
 from litellm._uuid import uuid
 from litellm.caching.redis_cache import RedisCache
+from litellm.proxy.db.db_span import db_span
 
 _TAKE_SCRIPT: Final = """
 if redis.call("EXISTS", KEYS[2]) == 0 then
@@ -105,7 +106,8 @@ class SpendClaim:
 
     async def record_transaction(self, transaction: _Transaction, row_keys: Collection[str]) -> None:
         """Call inside the transaction, before its COMMIT, with the rows it writes."""
-        (row,) = await transaction.query_raw(_TRANSACTION_ID_SQL)
+        async with db_span("settle_daily_tag_spend", "LiteLLM_DailyTagSpend"):
+            (row,) = await transaction.query_raw(_TRANSACTION_ID_SQL)
         await self._record(f"{_TRANSACTION}{row['value']}", row_keys)
 
     async def record_dropped(self, row_keys: Collection[str]) -> None:
@@ -119,12 +121,13 @@ class SpendClaim:
     async def settled_rows(self, transaction: _Transaction) -> frozenset[str] | None:
         """The rows nobody may write again, or None while a transaction that holds some of them is still open."""
         rows_by_transaction: Final = _with_prefix(self.fields, _TRANSACTION)
-        statuses: Final = MappingProxyType(
-            {
-                transaction_id: (await transaction.query_raw(_TRANSACTION_STATUS_SQL, transaction_id))[0]["value"]
-                for transaction_id in rows_by_transaction
-            }
-        )
+        async with db_span("settle_daily_tag_spend", "LiteLLM_DailyTagSpend"):
+            statuses: Final = MappingProxyType(
+                {
+                    transaction_id: (await transaction.query_raw(_TRANSACTION_STATUS_SQL, transaction_id))[0]["value"]
+                    for transaction_id in rows_by_transaction
+                }
+            )
         if "in progress" in statuses.values():
             return None
         forgotten: Final = tuple(transaction_id for transaction_id, status in statuses.items() if status is None)
