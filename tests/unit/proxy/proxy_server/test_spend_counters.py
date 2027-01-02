@@ -27,6 +27,7 @@ from dataclasses import dataclass
 from datetime import datetime
 from typing import Final, Literal
 from unittest.mock import AsyncMock, MagicMock, call
+from uuid import uuid4
 
 import pytest
 from pydantic import BaseModel
@@ -35,11 +36,13 @@ import litellm
 import litellm.proxy.proxy_server as ps
 from litellm._internal_context import current_service_target
 from litellm.constants import GLOBAL_PROXY_SPEND_CACHE_KEY
+from litellm.models.budget import LiteLLM_BudgetTable
 from litellm.models.end_user import LiteLLM_EndUserTable
 from litellm.models.tag import LiteLLM_TagTable
 from litellm.models.team import LiteLLM_TeamTable, LiteLLM_TeamTableCachedObj
 from litellm.models.user import LiteLLM_UserTable
 from litellm.proxy._types import UserAPIKeyAuth
+from litellm.proxy.auth.auth_checks import check_end_user_budget
 from litellm.proxy.common_utils.cache_invalidation_pubsub import evict_local
 from litellm.proxy.common_utils.cache_pydantic_utils import CacheCodec, CacheValue
 from litellm.proxy.common_utils.user_api_key_cache import UserApiKeyCache
@@ -320,6 +323,108 @@ async def test_get_current_spend_end_user_without_a_row_keeps_the_cached_spend(m
 
     assert result == 20.0
     assert [command for command in spend.commands if command.startswith("SETMAX")] == []
+
+
+def _make_prisma_with_slow_end_user_row(spend: float):
+    """The read yields, so requests that start together are all in flight while it runs."""
+
+    async def find_unique(**_: object) -> MagicMock:
+        await asyncio.sleep(0.01)
+        return MagicMock(spend=spend)
+
+    prisma: Final = MagicMock()
+    prisma.db.litellm_endusertable.find_unique = AsyncMock(side_effect=find_unique)
+    return prisma
+
+
+def _customer_with_cached_spend(cached_spend: float) -> LiteLLM_EndUserTable:
+    """A new id each call: the reseed locks and the recorded-spend cache are process-wide and keyed by customer."""
+    return LiteLLM_EndUserTable(
+        user_id=f"customer-{uuid4().hex}",
+        blocked=False,
+        spend=cached_spend,
+        litellm_budget_table=LiteLLM_BudgetTable(max_budget=10.0),
+    )
+
+
+@pytest.mark.parametrize("redis", ({}, None), ids=("redis", "no-redis"))
+@pytest.mark.asyncio
+async def test_concurrent_requests_on_a_missing_end_user_counter_are_refused_on_recorded_spend(monkeypatch, redis):
+    """The counter expired or was lost and this worker's cached end-user object only holds part of the
+    customer's spend. The row is over budget, so no request may be admitted on the cached value."""
+    spend: Final = _spend_counters(monkeypatch, redis=redis)
+    prisma: Final = _make_prisma_with_slow_end_user_row(spend=10.08)
+    monkeypatch.setattr(ps, "prisma_client", prisma)
+    customer: Final = _customer_with_cached_spend(9.64)
+    counter_key: Final = f"spend:end_user:{customer.user_id}"
+
+    outcomes: Final = await asyncio.gather(
+        *(check_end_user_budget(customer, "/v1/chat/completions") for _ in range(20)),
+        return_exceptions=True,
+    )
+
+    assert [type(outcome) for outcome in outcomes] == [litellm.BudgetExceededError] * 20
+    assert await spend.store().read(counter_key) == (10.08, redis is not None)
+    assert prisma.db.litellm_endusertable.find_unique.await_count == 1
+
+
+@pytest.mark.parametrize("redis", ({}, None), ids=("redis", "no-redis"))
+@pytest.mark.asyncio
+async def test_end_user_is_admitted_right_after_a_reset_that_follows_a_refusal(monkeypatch, redis):
+    """The reset zeroes the row, drops the counter and evicts the cached object. Nothing read from the row
+    before the reset may refill the counter."""
+    spend: Final = _spend_counters(monkeypatch, redis=redis)
+    monkeypatch.setattr(ps, "prisma_client", _make_prisma_with_end_user_row(spend=10.08))
+    customer: Final = _customer_with_cached_spend(9.64)
+    counter_key: Final = f"spend:end_user:{customer.user_id}"
+    with pytest.raises(litellm.BudgetExceededError):
+        await check_end_user_budget(customer, "/v1/chat/completions")
+
+    monkeypatch.setattr(ps, "prisma_client", _make_prisma_with_end_user_row(spend=0.0))
+    await spend.store().delete((counter_key,))
+
+    await check_end_user_budget(customer.model_copy(update={"spend": 0.0}), "/v1/chat/completions")
+
+
+@pytest.mark.asyncio
+async def test_concurrent_requests_under_budget_on_a_missing_end_user_counter_read_the_row_once(monkeypatch):
+    _spend_counters(monkeypatch)
+    prisma: Final = _make_prisma_with_slow_end_user_row(spend=9.64)
+    monkeypatch.setattr(ps, "prisma_client", prisma)
+    customer: Final = _customer_with_cached_spend(9.64)
+
+    await asyncio.gather(*(check_end_user_budget(customer, "/v1/chat/completions") for _ in range(20)))
+
+    assert prisma.db.litellm_endusertable.find_unique.await_count == 1
+
+
+@pytest.mark.parametrize("recorded_spend", (None, 0.0), ids=("no-row", "row-behind-cache"))
+@pytest.mark.asyncio
+async def test_missing_end_user_counter_keeps_a_cached_spend_the_row_does_not_exceed(monkeypatch, recorded_spend):
+    spend: Final = _spend_counters(monkeypatch)
+    monkeypatch.setattr(ps, "prisma_client", _make_prisma_with_end_user_row(spend=recorded_spend))
+
+    result: Final = await ps.get_current_spend(
+        counter_key=f"spend:end_user:{uuid4().hex}",
+        fallback_spend=9.64,
+        max_budget=10.0,
+        fallback_authoritative=True,
+    )
+
+    assert result == 9.64
+    assert spend.redis == {}
+
+
+@pytest.mark.asyncio
+async def test_missing_end_user_counter_keeps_the_cached_spend_when_the_row_read_fails(monkeypatch):
+    spend: Final = _spend_counters(monkeypatch)
+    prisma: Final = MagicMock()
+    prisma.db.litellm_endusertable.find_unique = AsyncMock(side_effect=RuntimeError("database is down"))
+    monkeypatch.setattr(ps, "prisma_client", prisma)
+
+    await check_end_user_budget(_customer_with_cached_spend(9.64), "/v1/chat/completions")
+
+    assert spend.redis == {}
 
 
 @pytest.mark.asyncio

@@ -3817,8 +3817,30 @@ async def _read_spend_counter_estimate(counter_key: str, fallback_spend: float) 
     if db_spend is not None:
         return db_spend, True
 
+    if counter_key.startswith(END_USER_COUNTER_PREFIX):
+        seeded: Final = await _seed_missing_end_user_counter(counter_key=counter_key, cached_spend=fallback_spend)
+        if seeded is not None:
+            return seeded, True
+
     # 4. Caller-supplied fallback (DB unavailable).
     return fallback_spend, False
+
+
+async def _seed_missing_end_user_counter(counter_key: str, cached_spend: float) -> float | None:
+    """Seed a missing end-user counter from its row, or leave it missing and return None when the row is unreadable
+    or below ``cached_spend``, which may hold unflushed charges or predate a budget reset. The row is read fresh, not
+    through the floor cache: a reset deletes the counter but not that cache."""
+    async with await SpendCounterReseed.counter_lock(counter_key):
+        current, _ = await spend_counter_store.read(counter_key)
+        if current is not None:
+            return float(current)
+        recorded: Final = await SpendCounterReseed.end_user_from_db(
+            prisma_client=prisma_client, counter_key=counter_key
+        )
+        if recorded is None or recorded < cached_spend:
+            return None
+        await _repair_stale_spend_counter(counter_key=counter_key, db_spend=recorded)
+        return recorded
 
 
 async def increment_spend_counters(
