@@ -5,7 +5,7 @@ import time
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, replace
 from functools import reduce
-from itertools import chain, groupby, takewhile
+from itertools import accumulate, chain, groupby, takewhile
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Final, Literal, Optional, Protocol, TypeAlias, TypedDict, TypeVar, Union, cast
 
@@ -2088,6 +2088,48 @@ def _choice_streams(chunks: Sequence[_BaseChunk]) -> tuple[tuple[int, Sequence[_
     if len(indices) <= 1:
         return ((0, chunks),)
     return tuple((index, _narrowed_to_choice(chunks, index)) for index in indices)
+
+
+def combined_stream_tool_calls(
+    choices: Sequence[StreamingChoices],
+) -> tuple[ChatCompletionMessageToolCall | ChatCompletionMessageCustomToolCall, ...]:
+    """One call per call id, in the order the stream first sent them. A fragment naming a new id at an index starts a
+    new call, since a streamed MCP auto-run sends each model round's calls from index 0 again."""
+    fragments: Final = tuple(chain.from_iterable(choice.delta.tool_calls or () for choice in choices))
+    if not fragments:
+        return ()
+    keys: Final = _stream_call_keys(fragments)
+    positions: Final = {key: position for position, key in enumerate(dict.fromkeys(keys))}
+    tool_call_chunks: Final = [
+        _ToolCallChunk(
+            choices=[
+                _ToolCallChoice(
+                    index=0,
+                    delta=_ToolCallDelta(tool_calls=[fragment.model_copy(update={"index": positions[key]})]),
+                )
+            ]
+        )
+        for fragment, key in zip(fragments, keys, strict=True)
+    ]
+    return tuple(ChunkProcessor(tool_call_chunks).get_combined_tool_content(tool_call_chunks))
+
+
+_NO_CALL_IDS: Final[Mapping[int, str | None]] = MappingProxyType({})
+
+
+def _stream_call_keys(
+    fragments: Sequence[ChatCompletionDeltaToolCall | ChatCompletionDeltaCustomToolCall],
+) -> tuple[tuple[int, str | None], ...]:
+    call_ids: Final = tuple(accumulate(fragments, _with_fragment_call_id, initial=_NO_CALL_IDS))[1:]
+    return tuple((fragment.index, ids.get(fragment.index)) for fragment, ids in zip(fragments, call_ids, strict=True))
+
+
+def _with_fragment_call_id(
+    ids: Mapping[int, str | None], fragment: ChatCompletionDeltaToolCall | ChatCompletionDeltaCustomToolCall
+) -> Mapping[int, str | None]:
+    if not fragment.id or ids.get(fragment.index) == fragment.id:
+        return ids
+    return MappingProxyType({**ids, fragment.index: fragment.id})
 
 
 def _narrowed_to_choice(chunks: Sequence[_BaseChunk], index: int) -> tuple[_BaseChunk, ...]:
