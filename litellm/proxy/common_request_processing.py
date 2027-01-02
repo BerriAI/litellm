@@ -154,8 +154,10 @@ from litellm.litellm_core_utils.prompt_templates.file_id_utils import configurat
 from litellm.litellm_core_utils.routing_common_utils import resolve_model_group_alias
 from litellm.litellm_core_utils.safe_json_dumps import safe_dumps
 from litellm.litellm_core_utils.served_output_texts import (
+    SERVED_OUTPUT_TEXTS_KEY,
     record_served_output_texts,
     served_output_texts,
+    with_served_output_texts,
 )
 from litellm.litellm_core_utils.stream_cost_injection import (
     completion_cost_or_none,
@@ -707,6 +709,16 @@ def _logged_input_after_hooks(
         return _LOGGED_MESSAGES.validate_python(data.get("input" if logs_input else "messages")) or None
     except ValidationError:
         return None
+
+
+def _keep_deferred_guardrail_masking(
+    logging_obj: LiteLLMLoggingObj, served_texts: object, audited_texts: object, logged_reply: object
+) -> None:
+    if served_texts is None or audited_texts != served_texts:
+        return
+    logged_texts: Final = served_output_texts(logged_reply)
+    if logged_texts is not None and logged_texts != audited_texts:
+        record_served_output_texts(logging_obj.model_call_details, logged_texts)
 
 
 def _deferred_stream_logging_is_armed(request_data: Mapping[str, object]) -> bool:
@@ -6121,7 +6133,11 @@ class ProxyBaseLLMRequestProcessing:
         Extracted as a static method so tests can call the production
         implementation directly rather than reimplementing the closure.
         """
-        run: Final[HookRun[LLMResponseTypes]] = HookRun(response=assembled_response)
+        assembled: Final[LLMResponseTypes] = assembled_response
+        served_texts: Final[object] = captured_logging_obj.model_call_details.get(SERVED_OUTPUT_TEXTS_KEY)
+        served_reply: Final = with_served_output_texts(assembled, served_texts)
+        audited_texts: Final = served_output_texts(served_reply)
+        run: Final[HookRun[LLMResponseTypes]] = HookRun(response=served_reply)
         try:
             from litellm.proxy.proxy_server import llm_router as _global_llm_router
             from litellm.proxy.utils import (
@@ -6152,6 +6168,7 @@ class ProxyBaseLLMRequestProcessing:
             )
         finally:
             try:
+                _keep_deferred_guardrail_masking(captured_logging_obj, served_texts, audited_texts, run.response)
                 # Proxy streaming always runs in async context and proxy spend
                 # logging is async-only; force async dispatch so DB/spend
                 # callbacks fire regardless of the call-type heuristic in

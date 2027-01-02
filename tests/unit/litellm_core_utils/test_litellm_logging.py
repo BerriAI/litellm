@@ -6721,6 +6721,216 @@ async def test_a_logging_only_guardrail_with_nothing_left_to_mask_logs_the_reply
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("is_async", [False, True])
+async def test_a_streamed_text_completion_hands_success_callbacks_the_text_a_post_call_guardrail_served(
+    is_async: bool,
+) -> None:
+    from litellm.litellm_core_utils.served_output_texts import record_served_output_texts
+    from litellm.litellm_core_utils.served_output_texts import ServedChoiceText
+
+    logged: Final[list[_LoggedSuccess]] = []
+
+    class RecordingLogger(CustomLogger):
+        def log_success_event(
+            self, kwargs: Mapping[str, object], response_obj: object, start_time: object, end_time: object
+        ) -> None:
+            logged.append(_LoggedSuccess(kwargs, response_obj))
+
+        async def async_log_success_event(
+            self, kwargs: Mapping[str, object], response_obj: object, start_time: object, end_time: object
+        ) -> None:
+            logged.append(_LoggedSuccess(kwargs, response_obj))
+
+    provider_texts: Final = (" Paris. The capital of", " France, and Paris has landmarks.")
+    served_texts: Final = (" [KEYWORD_REDACTED]. The capital of", " France, and [KEYWORD_REDACTED] has landmarks.")
+    tokens_spelling_paris: Final = RebuiltStreamLogprobs(
+        content=[{"token": token, "logprob": -0.1, "bytes": None, "top_logprobs": []} for token in (" Paris", ".")]
+    )
+    assembled_stream: Final = ModelResponse(
+        model="Qwen/Qwen3-0.6B",
+        choices=[
+            {
+                "message": {"role": "assistant", "content": provider_texts[0]},
+                "finish_reason": "length",
+                "index": 0,
+                "logprobs": tokens_spelling_paris,
+            },
+            {"message": {"role": "assistant", "content": provider_texts[1]}, "finish_reason": "length", "index": 1},
+        ],
+        usage=Usage(prompt_tokens=6, completion_tokens=16, total_tokens=22),
+    )
+    callbacks: Final[list[str | Callable[..., object] | CustomLogger]] = [RecordingLogger()]
+    logging_obj: Final = LitellmLogging(
+        model="hosted_vllm/Qwen/Qwen3-0.6B",
+        messages=[{"role": "user", "content": "The capital of France is"}],
+        stream=True,
+        call_type="atext_completion" if is_async else "text_completion",
+        start_time=datetime.datetime(2026, 1, 1, tzinfo=datetime.timezone.utc),
+        litellm_call_id="masked-text-completion-stream",
+        function_id="masked-text-completion-stream",
+        dynamic_success_callbacks=None if is_async else callbacks,
+        dynamic_async_success_callbacks=callbacks if is_async else None,
+    )
+    logging_obj.update_environment_variables(litellm_params={"acompletion": is_async}, optional_params={})
+    record_served_output_texts(
+        logging_obj.model_call_details, tuple(ServedChoiceText(text) for text in served_texts)
+    )
+
+    if is_async:
+        await logging_obj.async_success_handler(result=assembled_stream)
+    else:
+        logging_obj.success_handler(result=assembled_stream, cache_hit=False)
+
+    assert len(logged) == 1
+    response_obj: Final = ModelResponse.model_validate(logged[0].response_obj)
+    assert tuple(choice.model_dump()["message"]["content"] for choice in response_obj.choices) == served_texts
+    assert response_obj.choices[0].model_dump().get("logprobs") is None
+    assert response_obj.usage == assembled_stream.usage
+    assert logged[0].streamed_reply_texts == (served_texts[0],)
+    assert tuple(choice.message.content for choice in assembled_stream.choices) == provider_texts
+
+
+def _responses_masking_reply(text: str, city: str) -> ResponsesAPIResponse:
+    return ResponsesAPIResponse(
+        id="resp-masked-stream",
+        created_at=1,
+        object="response",
+        status="completed",
+        model="gpt-6.3-astra",
+        output=[
+            {
+                "type": "message",
+                "id": "msg-1",
+                "status": "completed",
+                "role": "assistant",
+                "content": [{"type": "output_text", "text": text, "annotations": []}],
+            },
+            {
+                "type": "function_call",
+                "id": "fc-1",
+                "call_id": "call-1",
+                "name": "get_weather",
+                "arguments": json.dumps({"city": city}),
+                "status": "completed",
+            },
+        ],
+        usage=ResponseAPIUsage(input_tokens=12, output_tokens=9, total_tokens=21),
+    )
+
+
+def _responses_reply_output(response: object) -> tuple[object, ...]:
+    reply: Final = TypeAdapter(dict[str, object]).validate_python(
+        response.model_dump() if isinstance(response, ResponsesAPIResponse) else response
+    )
+    items: Final = TypeAdapter(list[dict[str, object]]).validate_python(reply["output"])
+    return tuple(json.dumps(item.get("content", item.get("arguments")), sort_keys=True) for item in items)
+
+
+async def _log_responses_reply_served_masked(
+    *, is_async: bool, stream: bool, provider_text: str, served_text: str, logging_only_guardrail: bool
+) -> _LoggedSuccess:
+    from litellm.litellm_core_utils.served_output_texts import (
+        record_served_output_texts,
+        served_output_texts,
+        served_stream_output_texts,
+    )
+
+    logged: Final[list[_LoggedSuccess]] = []
+
+    class RecordingLogger(CustomLogger):
+        def log_success_event(
+            self, kwargs: Mapping[str, object], response_obj: object, start_time: object, end_time: object
+        ) -> None:
+            logged.append(_LoggedSuccess(kwargs, response_obj))
+
+        async def async_log_success_event(
+            self, kwargs: Mapping[str, object], response_obj: object, start_time: object, end_time: object
+        ) -> None:
+            logged.append(_LoggedSuccess(kwargs, response_obj))
+
+    provider_reply: Final = _responses_masking_reply(provider_text, "Paris")
+    served_reply: Final = _responses_masking_reply(served_text, "[KEYWORD_REDACTED]")
+    callbacks: Final[list[str | Callable[..., object] | CustomLogger]] = [
+        *((_phone_masking_guardrail(masks=True),) if logging_only_guardrail else ()),
+        RecordingLogger(),
+    ]
+    logging_obj: Final = LitellmLogging(
+        model="openai/gpt-6.3-astra",
+        messages=[{"role": "user", "content": "The capital of France is"}],
+        stream=stream,
+        call_type="aresponses" if is_async else "responses",
+        start_time=datetime.datetime(2026, 1, 1, tzinfo=datetime.timezone.utc),
+        litellm_call_id="masked-responses-reply",
+        function_id="masked-responses-reply",
+        dynamic_success_callbacks=None if is_async else callbacks,
+        dynamic_async_success_callbacks=callbacks if is_async else None,
+    )
+    logging_obj.update_environment_variables(litellm_params={"aresponses": is_async}, optional_params={})
+    record_served_output_texts(
+        logging_obj.model_call_details,
+        served_stream_output_texts([ResponseCompletedEvent(type="response.completed", response=served_reply)])
+        if stream
+        else served_output_texts(served_reply),
+    )
+    result: Final = (
+        ResponseCompletedEvent(type="response.completed", response=provider_reply) if stream else provider_reply
+    )
+
+    if is_async:
+        await logging_obj.async_success_handler(result=result)
+    else:
+        logging_obj.success_handler(result=result, cache_hit=False)
+
+    assert len(logged) == 1
+    assert _responses_reply_output(provider_reply) == _responses_reply_output(
+        _responses_masking_reply(provider_text, "Paris")
+    )
+    return logged[0]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stream", [True, False])
+@pytest.mark.parametrize("is_async", [False, True])
+async def test_a_responses_reply_hands_success_callbacks_the_output_a_post_call_guardrail_served(
+    is_async: bool, stream: bool
+) -> None:
+    logged: Final = await _log_responses_reply_served_masked(
+        is_async=is_async,
+        stream=stream,
+        provider_text="The capital of France is Paris.",
+        served_text="The capital of France is [KEYWORD_REDACTED].",
+        logging_only_guardrail=False,
+    )
+
+    served_output: Final = _responses_reply_output(
+        _responses_masking_reply("The capital of France is [KEYWORD_REDACTED].", "[KEYWORD_REDACTED]")
+    )
+    assert _responses_reply_output(logged.response_obj) == served_output
+    assert _responses_reply_output(logged.standard_logging_object["response"]) == served_output
+    assert logged.standard_logging_object["total_tokens"] == 21
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("is_async", [False, True])
+async def test_a_logging_only_guardrail_masks_the_output_a_post_call_guardrail_served_on_a_responses_stream(
+    is_async: bool,
+) -> None:
+    logged: Final = await _log_responses_reply_served_masked(
+        is_async=is_async,
+        stream=True,
+        provider_text=f"Call {_PHONE} in Paris.",
+        served_text=f"Call {_PHONE} in [KEYWORD_REDACTED].",
+        logging_only_guardrail=True,
+    )
+
+    both_masked: Final = _responses_reply_output(
+        _responses_masking_reply(f"Call {_phone_masked(_PHONE)} in [KEYWORD_REDACTED].", "[KEYWORD_REDACTED]")
+    )
+    assert _responses_reply_output(logged.response_obj) == both_masked
+    assert _responses_reply_output(logged.standard_logging_object["response"]) == both_masked
+
+
+@pytest.mark.asyncio
 async def test_sync_callbacks_of_an_async_call_log_what_an_async_logging_only_guardrail_masked() -> None:
     from litellm.litellm_core_utils.served_output_texts import record_served_output_texts, served_output_texts
 

@@ -95,6 +95,10 @@ def _thinking_text(block: Mapping[str, object] | None) -> str | None:
     return text if isinstance(text, str) else None
 
 
+def minted_thinking_blocks(encrypted_content: object) -> tuple[Mapping[str, object], ...]:
+    return decode_thinking_blocks(_minted_blob(encrypted_content)) or ()
+
+
 def thinking_block_texts(encrypted_content: object) -> Mapping[int, str]:
     blocks: Final = map(_json_object, _json_members(_minted_blob(encrypted_content)))
     return MappingProxyType({index: text for index, block in enumerate(blocks) if (text := _thinking_text(block))})

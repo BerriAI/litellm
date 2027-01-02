@@ -31,6 +31,7 @@ import httpx
 import pytest
 import respx
 from fastapi import HTTPException
+from pydantic import TypeAdapter
 
 import litellm
 import litellm.proxy.proxy_server as proxy_server
@@ -54,11 +55,14 @@ from litellm.responses.streaming_iterator import drain_logging_tasks
 from litellm.types.caching import DEFAULT_CACHING_SUPPORTED_CALL_TYPES, CachingSupportedCallTypes, LiteLLMCacheType
 from litellm.types.guardrails import GuardrailEventHooks
 from litellm.types.utils import (
+    Choices,
     Delta,
     GenericGuardrailAPIInputs,
+    ModelResponse,
     ModelResponseStream,
     StandardLoggingPayload,
     StreamingChoices,
+    TextCompletionResponse,
 )
 from litellm.utils import ModelResponseListIterator, dispatch_success_logging
 from tests.unit.litellm_core_utils.weakly_parked_logger import weakly_parked_logger
@@ -1102,6 +1106,177 @@ async def test_a_cached_text_completion_stream_still_reaches_the_after_delivery_
 
     assert len(respx_mock.calls) == 1
     assert audited_on_the_cached_reply == 1
+
+
+class _MaskingAfterDelivery(CustomGuardrail):
+    def __init__(self, word: str) -> None:
+        super().__init__(guardrail_name=f"mask-{word}-after", default_on=True, event_hook=GuardrailEventHooks.post_call)
+        self.word: Final = word
+
+    async def async_post_call_success_hook(
+        self, data: dict[str, object], user_api_key_dict: UserAPIKeyAuth, response: object
+    ) -> object:
+        if isinstance(response, ModelResponse):
+            for choice in response.choices:
+                message: Final = cast(Choices, choice).message
+                message.content = (message.content or "").replace(self.word, "[MASKED]")
+        return response
+
+
+class _MaskingWhileStreaming(CustomGuardrail):
+    def __init__(self, word: str) -> None:
+        super().__init__(guardrail_name=f"mask-{word}-live", default_on=True, event_hook=GuardrailEventHooks.post_call)
+        self.word: Final = word
+
+    async def async_post_call_streaming_iterator_hook(
+        self,
+        user_api_key_dict: UserAPIKeyAuth,
+        response: AsyncIterator[object],
+        request_data: dict[str, object],
+    ) -> AsyncGenerator[object, None]:
+        async for chunk in response:
+            if isinstance(chunk, TextCompletionResponse):
+                for choice in chunk.choices:
+                    choice.text = (choice.text or "").replace(self.word, "[REDACTED]")
+            if isinstance(chunk, ModelResponseStream):
+                for streamed in chunk.choices:
+                    streamed.delta.content = (streamed.delta.content or "").replace(self.word, "[REDACTED]") or None
+            yield chunk
+
+
+def _logged_texts(reply: object) -> tuple[str, ...]:
+    dumped: Final = TypeAdapter(dict[str, object]).validate_python(
+        reply.model_dump() if isinstance(reply, ModelResponse | TextCompletionResponse) else reply
+    )
+    choices: Final = TypeAdapter(list[dict[str, object]]).validate_python(dumped["choices"])
+    return tuple(
+        str(choice["text"]) if "text" in choice else str(TypeAdapter(dict[str, object]).validate_python(choice["message"])["content"])
+        for choice in choices
+    )
+
+
+class _ReplyRecorder(CustomLogger):
+    def __init__(self) -> None:
+        super().__init__()
+        self.replies: tuple[tuple[tuple[str, ...], tuple[str, ...]], ...] = ()
+
+    async def async_log_success_event(
+        self, kwargs: Mapping[str, object], response_obj: object, start_time: datetime, end_time: datetime
+    ) -> None:
+        logged: Final = cast(StandardLoggingPayload, kwargs["standard_logging_object"])
+        self.replies = (*self.replies, (_logged_texts(response_obj), _logged_texts(logged["response"])))
+
+
+async def _stream_through_the_proxy(
+    call_type: Literal["acompletion", "atext_completion"], recorder: _ReplyRecorder, call_id: str
+) -> None:
+    logging_obj: Final = Logging(
+        model="gpt-4o-mini",
+        messages=[{"role": "user", "content": "hi"}],
+        stream=True,
+        call_type=call_type,
+        start_time=datetime(2026, 1, 1),
+        litellm_call_id=call_id,
+        function_id=call_id,
+        dynamic_async_success_callbacks=[recorder],
+    )
+    request_data: Final[dict[str, object]] = {"model": "gpt-4o-mini", "litellm_logging_obj": logging_obj}
+    route: Final = "/v1/completions" if call_type == "atext_completion" else "/v1/chat/completions"
+    user_api_key_dict: Final = UserAPIKeyAuth(request_route=route)
+    response: Final = (
+        await litellm.atext_completion(
+            model="gpt-4o-mini", prompt="hi", stream=True, api_key="<API_KEY>", litellm_logging_obj=logging_obj
+        )
+        if call_type == "atext_completion"
+        else await litellm.acompletion(
+            model="gpt-4o-mini",
+            messages=[{"role": "user", "content": "hi"}],
+            stream=True,
+            api_key="<API_KEY>",
+            litellm_logging_obj=logging_obj,
+        )
+    )
+    ProxyBaseLLMRequestProcessing(data=request_data)._arm_deferred_stream_dispatch(
+        response, call_type, user_api_key_dict, logging_obj
+    )
+    GLOBAL_LOGGING_WORKER.start()
+    running_before: Final = frozenset(asyncio.all_tasks())
+    _ = [frame async for frame in proxy_server.async_data_generator(response, user_api_key_dict, request_data)]
+    await _settle_stream_logging(running_before)
+
+
+async def _logged_replies_of_a_guarded_stream(
+    call_type: Literal["acompletion", "atext_completion"],
+    guardrails: tuple[CustomGuardrail, ...],
+    respx_mock: respx.MockRouter,
+    monkeypatch: pytest.MonkeyPatch,
+    replayed_from_the_cache: bool = False,
+) -> tuple[tuple[tuple[str, ...], tuple[str, ...]], ...]:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    monkeypatch.setenv("DISABLE_AIOHTTP_TRANSPORT", "True")
+    litellm.in_memory_llm_clients_cache.flush_cache()
+    respx_mock.post("https://api.openai.com/v1/chat/completions").mock(
+        return_value=_chat_sse_stream(("The capital is", " Paris", ", not", " Berlin", "."))
+    )
+    monkeypatch.setattr(proxy_server, "proxy_logging_obj", ProxyLogging(user_api_key_cache=UserApiKeyCache()))
+    if replayed_from_the_cache:
+        monkeypatch.setattr(
+            litellm,
+            "cache",
+            Cache(type=LiteLLMCacheType.LOCAL, supported_call_types=list(DEFAULT_CACHING_SUPPORTED_CALL_TYPES)),
+        )
+        monkeypatch.setattr(litellm, "callbacks", [])
+        await _stream_through_the_proxy(call_type, _ReplyRecorder(), f"fills-the-cache-{call_type}")
+    monkeypatch.setattr(litellm, "callbacks", list(guardrails))
+    recorder: Final = _ReplyRecorder()
+    await _stream_through_the_proxy(call_type, recorder, f"guarded-{call_type}-{len(guardrails)}")
+    return recorder.replies
+
+
+@pytest.mark.asyncio
+async def test_a_chat_stream_a_post_call_guardrail_masks_after_delivery_logs_its_masking_everywhere(
+    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    replies: Final = await _logged_replies_of_a_guarded_stream(
+        "acompletion", (_MaskingWhileStreaming("Rome"), _MaskingAfterDelivery("Paris")), respx_mock, monkeypatch
+    )
+
+    masked: Final = ("The capital is [MASKED], not Berlin.",)
+    assert replies == ((masked, masked),)
+
+
+@pytest.mark.asyncio
+async def test_a_cached_text_completion_stream_logs_the_masking_of_both_a_live_and_an_after_delivery_guardrail(
+    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    replies: Final = await _logged_replies_of_a_guarded_stream(
+        "atext_completion",
+        (_MaskingWhileStreaming("Paris"), _MaskingAfterDelivery("Berlin")),
+        respx_mock,
+        monkeypatch,
+        replayed_from_the_cache=True,
+    )
+
+    masked: Final = ("The capital is [REDACTED], not [MASKED].",)
+    assert len(respx_mock.calls) == 1
+    assert replies == ((masked, masked),)
+
+
+@pytest.mark.asyncio
+async def test_a_cached_text_completion_stream_an_after_delivery_guardrail_leaves_alone_logs_the_live_masking(
+    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    replies: Final = await _logged_replies_of_a_guarded_stream(
+        "atext_completion",
+        (_MaskingWhileStreaming("Paris"), _MaskingAfterDelivery("Rome")),
+        respx_mock,
+        monkeypatch,
+        replayed_from_the_cache=True,
+    )
+
+    masked: Final = ("The capital is [REDACTED], not Berlin.",)
+    assert len(respx_mock.calls) == 1
+    assert replies == ((masked, masked),)
 
 
 @pytest.mark.asyncio
