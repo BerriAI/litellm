@@ -152,8 +152,10 @@ def _messages_and_classifier(
         return _mappings(data.get("messages")), _classify_openai_block, _no_nested_blocks
     if call_type == CallTypes.anthropic_messages.value:
         return _mappings(data.get("messages")), _classify_anthropic_block, _anthropic_tool_result_blocks
-    if call_type in _RESPONSES_CALL_TYPES or call_type in _DECISIONS_CALL_TYPES:
+    if call_type in _RESPONSES_CALL_TYPES:
         return _mappings(data.get("input")), _classify_openai_block, _no_nested_blocks
+    if call_type in _DECISIONS_CALL_TYPES:
+        return _mappings(data.get("input")), _classify_decisions_block, _no_nested_blocks
     if call_type == CallTypes.allm_passthrough_route.value and data.get("custom_llm_provider") == "bedrock":
         body: Final = data.get("data")
         endpoint: Final = data.get("endpoint")
@@ -255,6 +257,24 @@ def _converse_tool_result_blocks(block: Mapping[str, object]) -> tuple[Mapping[s
 
 def _classify_nothing(block: Mapping[str, object]) -> _Classified:
     return None
+
+
+def _classify_decisions_block(block: Mapping[str, object]) -> _Classified:
+    classified: Final = _classify_openai_block(block)
+    if isinstance(classified, _Unscannable) and _is_image_in_a_form_bedrock_never_scans(block):
+        return None
+    return classified
+
+
+def _is_image_in_a_form_bedrock_never_scans(block: Mapping[str, object]) -> bool:
+    if block.get("type") not in _OPENAI_IMAGE_TYPES:
+        return False
+    image_url: Final = block.get("image_url")
+    url: Final = image_url.get("url") if _is_mapping(image_url) else image_url
+    if not isinstance(url, str) or not url.startswith("data:"):
+        return True
+    mime: Final = url.partition(",")[0].removeprefix("data:").lower().split(";")[0]
+    return mime not in _IMAGE_FORMAT_BY_MIME
 
 
 def _classify_openai_block(block: Mapping[str, object]) -> _Classified:

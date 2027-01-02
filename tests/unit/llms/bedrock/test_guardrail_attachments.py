@@ -694,3 +694,54 @@ def test_systemone_documents_are_flagged_as_unscannable(call_type: str) -> None:
     attachments = find_request_attachments(data, call_type, False, False)
 
     assert attachments.unscannable == ("document", "document")
+
+
+@pytest.mark.parametrize(
+    "image_url",
+    [
+        "https://example.com/photo.png",
+        "data:image/webp;base64,UklGRg==",
+        "data:image/gif;base64,R0lGODlh",
+    ],
+)
+@pytest.mark.parametrize("call_type", [CallTypes.decisions.value, CallTypes.adecisions.value])
+def test_decisions_images_bedrock_cannot_scan_are_left_to_the_model_while_png_and_pdf_are_still_checked(
+    call_type: str, image_url: str
+) -> None:
+    data = {
+        "input": [
+            {
+                "role": "user",
+                "content": [
+                    {"type": "input_text", "text": "is this a receipt"},
+                    {"type": "input_image", "image_url": image_url},
+                    {"type": "input_image", "image_url": f"data:image/png;base64,{PNG_B64}"},
+                    {"type": "input_file", "file_url": "https://example.com/a.pdf"},
+                ],
+            }
+        ],
+    }
+
+    attachments = find_request_attachments(data, call_type, False, False)
+
+    assert [image["image"]["format"] for image in attachments.images] == ["png"]
+    assert attachments.unscannable == ("input_file",)
+
+
+@pytest.mark.parametrize(
+    "image_url",
+    [
+        pytest.param(f"data:image/png;base64,{OVERSIZE_PNG_B64}", id="png-over-4mb"),
+        pytest.param("data:image/jpeg;base64,not base64!", id="jpeg-invalid-base64"),
+        pytest.param(f"data:image/png,{PNG_B64}", id="png-not-base64"),
+        pytest.param("data:image/png;base64,R0lGODlh", id="png-mime-with-gif-bytes"),
+    ],
+)
+@pytest.mark.parametrize("call_type", [CallTypes.decisions.value, CallTypes.adecisions.value])
+def test_decisions_png_and_jpeg_bedrock_cannot_scan_are_still_flagged(call_type: str, image_url: str) -> None:
+    data = {"input": [{"role": "user", "content": [{"type": "input_image", "image_url": image_url}]}]}
+
+    attachments = find_request_attachments(data, call_type, False, False)
+
+    assert attachments.images == ()
+    assert len(attachments.unscannable) == 1
