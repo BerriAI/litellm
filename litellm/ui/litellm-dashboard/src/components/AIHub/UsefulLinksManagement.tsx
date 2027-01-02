@@ -19,6 +19,18 @@ interface UsefulLinksManagementProps {
 
 const emptyLink = { url: "", displayName: "" };
 
+type StoredUsefulLinks = Record<string, string | { url: string; index: number }>;
+
+const toLinkRows = (usefulLinks: StoredUsefulLinks): UsefulLink[] =>
+  Object.entries(usefulLinks)
+    .map(([displayName, value]) =>
+      typeof value === "object"
+        ? { displayName, url: value.url, index: value.index ?? 0 }
+        : { displayName, url: value, index: 0 },
+    )
+    .sort((a, b) => a.index - b.index)
+    .map((link, index) => ({ ...link, id: `${index}-${link.displayName}` }));
+
 const UsefulLinksManagement: React.FC<UsefulLinksManagementProps> = ({ accessToken, userRole }) => {
   const { t } = useTranslation();
   const [links, setLinks] = useState<UsefulLink[]>([]);
@@ -30,6 +42,12 @@ const UsefulLinksManagement: React.FC<UsefulLinksManagementProps> = ({ accessTok
   const [isExpanded, setIsExpanded] = useState(true);
   const [isRearranging, setIsRearranging] = useState(false);
   const [originalLinksOrder, setOriginalLinksOrder] = useState<UsefulLink[]>([]);
+  const [savedLinks, setSavedLinks] = useState<StoredUsefulLinks>({});
+
+  const showStoredLinks = (usefulLinks: StoredUsefulLinks) => {
+    setSavedLinks(usefulLinks);
+    setLinks(toLinkRows(usefulLinks));
+  };
 
   const fetchUsefulLinks = async () => {
     if (!accessToken) return;
@@ -38,37 +56,7 @@ const UsefulLinksManagement: React.FC<UsefulLinksManagementProps> = ({ accessTok
       const response = await getPublicModelHubInfo();
 
       if (response && response.useful_links) {
-        const usefulLinks = response.useful_links || {};
-
-        // Convert object to array of links with ids
-        // Handle both old format (Dict[str, str]) and new format (Dict[str, {url, index}])
-        const linksArray = Object.entries(usefulLinks)
-          .map(([displayName, value]) => {
-            // Check if it's the new format with {url, index}
-            if (typeof value === "object" && value !== null && "url" in value) {
-              return {
-                id: `${(value as any).index ?? 0}-${displayName}`,
-                displayName,
-                url: value.url,
-                index: (value as any).index ?? 0,
-              };
-            } else {
-              // Old format: just a string URL
-              return {
-                id: `0-${displayName}`,
-                displayName,
-                url: value as string,
-                index: 0,
-              };
-            }
-          })
-          .sort((a, b) => (a.index ?? 0) - (b.index ?? 0))
-          .map((link, index) => ({
-            ...link,
-            id: `${index}-${link.displayName}`,
-          }));
-
-        setLinks(linksArray);
+        showStoredLinks(response.useful_links);
       } else {
         setLinks([]);
       }
@@ -92,7 +80,8 @@ const UsefulLinksManagement: React.FC<UsefulLinksManagementProps> = ({ accessTok
 
     try {
       const { useful_links } = toUsefulLinksRequest(updatedLinks);
-      await updateUsefulLinksCall(accessToken, useful_links);
+      const stored = await updateUsefulLinksCall(accessToken, useful_links, savedLinks);
+      showStoredLinks(stored.useful_links);
 
       return true;
     } catch (error) {
@@ -124,7 +113,6 @@ const UsefulLinksManagement: React.FC<UsefulLinksManagementProps> = ({ accessTok
     const updatedLinks = [...links, newLinkObj];
 
     if (await saveLinksToBackend(updatedLinks)) {
-      setLinks(updatedLinks);
       addForm.reset(emptyLink);
       toast.success(t("aiHub.usefulLinks.added"));
     }
@@ -148,7 +136,6 @@ const UsefulLinksManagement: React.FC<UsefulLinksManagementProps> = ({ accessTok
     const updatedLinks = links.map((link) => (link.id === editedLink.id ? editedLink : link));
 
     if (await saveLinksToBackend(updatedLinks)) {
-      setLinks(updatedLinks);
       handleCancelEdit();
       toast.success(t("aiHub.usefulLinks.updated"));
     }
@@ -162,7 +149,6 @@ const UsefulLinksManagement: React.FC<UsefulLinksManagementProps> = ({ accessTok
     const updatedLinks = links.filter((link) => link.id !== linkId);
 
     if (await saveLinksToBackend(updatedLinks)) {
-      setLinks(updatedLinks);
       toast.success(t("aiHub.usefulLinks.deleted"));
     }
   };

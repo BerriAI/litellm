@@ -25,6 +25,8 @@ import pytest
 from fastapi.testclient import TestClient
 
 from tests.unit.proxy.agent_endpoints.change_request_switch import switch_change_requests
+from tests.unit.proxy.fake_config_table import section_locked_transactions
+
 from .conftest import VOLATILE_KEYS, normalize
 
 
@@ -53,6 +55,7 @@ def _install_litellm_config(mock_prisma: MagicMock) -> MagicMock:
     table.delete = AsyncMock()
     mock_prisma.db.litellm_config = table
     mock_prisma.writer_db.litellm_config = table
+    mock_prisma.tx = section_locked_transactions(table)
     return table
 
 
@@ -71,6 +74,7 @@ def test_config_update_happy_admin(client, auth_as, mock_prisma, monkeypatch):
     monkeypatch.setattr(ps, "prisma_client", mock_prisma)
     fake_proxy_config = MagicMock()
     fake_proxy_config.add_deployment = AsyncMock()
+    fake_proxy_config.rewrite_config_section = ps.ProxyConfig().rewrite_config_section
     monkeypatch.setattr(ps, "proxy_config", fake_proxy_config)
 
     with auth_as(LitellmUserRoles.PROXY_ADMIN):
@@ -90,6 +94,7 @@ def test_config_update_persists_optional_pre_call_checks(client, auth_as, mock_p
     monkeypatch.setattr(ps, "prisma_client", mock_prisma)
     fake_proxy_config = MagicMock()
     fake_proxy_config.add_deployment = AsyncMock()
+    fake_proxy_config.rewrite_config_section = ps.ProxyConfig().rewrite_config_section
     monkeypatch.setattr(ps, "proxy_config", fake_proxy_config)
 
     with auth_as(LitellmUserRoles.PROXY_ADMIN):
@@ -128,6 +133,7 @@ def test_config_update_persists_model_group_affinity_config(client, auth_as, moc
     monkeypatch.setattr(ps, "prisma_client", mock_prisma)
     fake_proxy_config = MagicMock()
     fake_proxy_config.add_deployment = AsyncMock()
+    fake_proxy_config.rewrite_config_section = ps.ProxyConfig().rewrite_config_section
     monkeypatch.setattr(ps, "proxy_config", fake_proxy_config)
 
     model_group_affinity_config = {"gpt-4": ["session_affinity"]}
@@ -150,6 +156,7 @@ def test_config_update_persists_disable_cooldowns(client, auth_as, mock_prisma, 
     monkeypatch.setattr(ps, "prisma_client", mock_prisma)
     fake_proxy_config = MagicMock()
     fake_proxy_config.add_deployment = AsyncMock()
+    fake_proxy_config.rewrite_config_section = ps.ProxyConfig().rewrite_config_section
     monkeypatch.setattr(ps, "proxy_config", fake_proxy_config)
 
     with auth_as(LitellmUserRoles.PROXY_ADMIN):

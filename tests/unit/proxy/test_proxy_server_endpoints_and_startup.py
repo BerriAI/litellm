@@ -82,6 +82,13 @@ from litellm.rust_bridge._rust import RedisStoreError
 from litellm.types.passthrough_endpoints.pass_through_endpoints import LITELLM_PASS_THROUGH_ENDPOINT_MARKER
 from tests._master_key import MASTER_KEY
 from tests.unit.proxy.conftest import start_as_fips_build
+from tests.unit.proxy.fake_config_table import (
+    ConfigRows,
+    FirstSaveHangs,
+    ReplicaPrisma,
+    SectionLockHeldByAnotherProxy,
+    section_locked_transactions,
+)
 from tests.unit.proxy.router_entry_point_stubs import route_entry_points_to_stubs
 from tests.unit.proxy.spend_tracking.native_budgets_replica import native_reservation
 from tests.unit.redis.stores.auth_cache_double import shared_cache
@@ -10741,6 +10748,7 @@ class _FakePrismaClient:
             if replica_rows is None
             else _LaggingReplicaLitellmConfig(replica_rows, writer=self.writer_db.litellm_config)
         )
+        self.tx = section_locked_transactions(self.writer_db.litellm_config)
         self.jsonify_object = lambda obj: obj
 
 
@@ -10803,6 +10811,167 @@ def test_update_config_writes_only_sent_section(_update_config_setup):
         assert prisma.db.litellm_config.rows["environment_variables"] == {"FOO": "enc:bar"}
     finally:
         restore()
+
+
+@pytest.mark.parametrize(
+    "stored_general_settings, expected_alerting",
+    [({}, ["slack"]), ({"alerting": ["email"]}, ["email", "slack"]), ({"alerting": ["slack", "email"]}, ["slack", "email"])],
+)
+def test_update_config_alert_webhook_turns_on_slack_alerting_once(
+    _update_config_setup, stored_general_settings, expected_alerting
+):
+    webhooks = {"budget_alerts": "https://hooks.example.com/budget"}
+    client, prisma, restore = _update_config_setup(initial_rows={"general_settings": stored_general_settings})
+    try:
+        resp = client.post("/config/update", json={"general_settings": {"alert_to_webhook_url": webhooks}})
+        assert resp.status_code == 200
+        assert prisma.writer_db.litellm_config.rows["general_settings"] == {
+            "alerting": expected_alerting,
+            "alert_to_webhook_url": webhooks,
+        }
+    finally:
+        restore()
+
+
+@pytest.mark.asyncio
+async def test_update_config_and_a_concurrent_publish_both_stay_in_litellm_settings(monkeypatch):
+    from litellm.proxy import proxy_server
+    from litellm.proxy._types import ConfigYAML, LitellmUserRoles, UserAPIKeyAuth
+
+    rows = ConfigRows({"litellm_settings": {"drop_params": True}})
+    proxy_config = proxy_server.ProxyConfig()
+    monkeypatch.setattr(proxy_server, "prisma_client", ReplicaPrisma(rows))
+    monkeypatch.setattr(proxy_server, "store_model_in_db", True)
+    monkeypatch.setattr(proxy_server, "proxy_config", proxy_config)
+    monkeypatch.setattr(proxy_config, "add_deployment", AsyncMock(return_value=None))
+    request = MagicMock()
+    request.json = AsyncMock(return_value={"litellm_settings": {"num_retries": 3}})
+
+    await asyncio.gather(
+        proxy_server.update_config(
+            config_info=ConfigYAML(litellm_settings={"num_retries": 3}),
+            request=request,
+            user_api_key_dict=UserAPIKeyAuth(user_role=LitellmUserRoles.PROXY_ADMIN, api_key=MASTER_KEY),
+        ),
+        proxy_config.append_to_list_setting(
+            section_name="litellm_settings",
+            key="public_agent_groups",
+            item="agent-1",
+            listed_as=frozenset({"agent-1"}),
+            on_written=lambda _: None,
+        ),
+    )
+
+    assert rows.stored("litellm_settings") == {"drop_params": True, "num_retries": 3, "public_agent_groups": ["agent-1"]}
+
+
+def _config_update_on_a_replica(monkeypatch, stored: dict[str, dict[str, object]]) -> tuple[ConfigRows, ReplicaPrisma]:
+    rows = ConfigRows(stored)
+    replica = ReplicaPrisma(rows)
+    _serve_config_updates_from(monkeypatch, replica)
+    return rows, replica
+
+
+def _serve_config_updates_from(monkeypatch, prisma: object) -> None:
+    from litellm.proxy import proxy_server
+
+    proxy_config = proxy_server.ProxyConfig()
+    monkeypatch.setattr(proxy_server, "prisma_client", prisma)
+    monkeypatch.setattr(proxy_server, "store_model_in_db", True)
+    monkeypatch.setattr(proxy_server, "proxy_config", proxy_config)
+    monkeypatch.setattr(proxy_config, "add_deployment", AsyncMock(return_value=None))
+
+
+async def _send_config_update(litellm_settings: dict[str, object]) -> None:
+    from litellm.proxy import proxy_server
+    from litellm.proxy._types import ConfigYAML, LitellmUserRoles, UserAPIKeyAuth
+
+    request = MagicMock()
+    request.json = AsyncMock(return_value={"litellm_settings": litellm_settings})
+    await proxy_server.update_config(
+        config_info=ConfigYAML(litellm_settings=litellm_settings),
+        request=request,
+        user_api_key_dict=UserAPIKeyAuth(user_role=LitellmUserRoles.PROXY_ADMIN, api_key=MASTER_KEY),
+    )
+
+
+@pytest.mark.asyncio
+async def test_a_burst_of_config_updates_on_one_proxy_waits_its_turn_outside_the_database(monkeypatch):
+    rows, replica = _config_update_on_a_replica(monkeypatch, {"litellm_settings": {"drop_params": True}})
+
+    await asyncio.gather(*(_send_config_update({f"setting_{n}": n}) for n in range(8)))
+
+    assert rows.stored("litellm_settings") == {"drop_params": True, **{f"setting_{n}": n for n in range(8)}}
+    assert replica.open_transactions.most == 1
+
+
+@pytest.mark.asyncio
+async def test_a_config_update_queued_behind_a_stuck_save_answers_a_retryable_503(monkeypatch):
+    from litellm.proxy import proxy_server
+    from litellm.proxy._types import ProxyException
+
+    rows = ConfigRows({"litellm_settings": {"drop_params": True}})
+    stalled = FirstSaveHangs(rows)
+    _serve_config_updates_from(monkeypatch, stalled)
+    monkeypatch.setattr(proxy_server, "_SECTION_SAVE_QUEUE_SECONDS", 0.05)
+
+    first = asyncio.create_task(_send_config_update({"num_retries": 3}))
+    await stalled.first_save_entered.wait()
+    with pytest.raises(ProxyException) as busy:
+        await asyncio.wait_for(_send_config_update({"num_retries": 4}), timeout=5)
+    stalled.let_first_save_finish.set()
+    await first
+
+    assert (busy.value.code, busy.value.headers) == ("503", {"Retry-After": "1"})
+    assert rows.stored("litellm_settings") == {"drop_params": True, "num_retries": 3}
+
+
+@pytest.mark.asyncio
+async def test_a_config_update_that_times_out_behind_another_proxys_save_answers_a_retryable_503(monkeypatch):
+    from litellm.proxy._types import ProxyException
+
+    rows = ConfigRows({"litellm_settings": {"drop_params": True}})
+    _serve_config_updates_from(monkeypatch, SectionLockHeldByAnotherProxy(rows))
+
+    with pytest.raises(ProxyException) as busy:
+        await _send_config_update({"num_retries": 4})
+
+    assert (busy.value.code, busy.value.headers) == ("503", {"Retry-After": "1"})
+    assert rows.stored("litellm_settings") == {"drop_params": True}
+
+
+@pytest.mark.asyncio
+async def test_a_config_update_whose_later_section_is_busy_says_which_change_was_not_saved(monkeypatch):
+    from litellm.proxy import proxy_server
+    from litellm.proxy._types import ConfigYAML, LitellmUserRoles, ProxyException, UserAPIKeyAuth
+
+    rows = ConfigRows({"litellm_settings": {"drop_params": True}, "router_settings": {}})
+    _serve_config_updates_from(monkeypatch, SectionLockHeldByAnotherProxy(rows, held=frozenset({"router_settings"})))
+    sections = {"litellm_settings": {"num_retries": 4}, "router_settings": {"num_retries": 3}}
+    request = MagicMock()
+    request.json = AsyncMock(return_value=sections)
+
+    with pytest.raises(ProxyException) as busy:
+        await proxy_server.update_config(
+            config_info=ConfigYAML(**sections),
+            request=request,
+            user_api_key_dict=UserAPIKeyAuth(user_role=LitellmUserRoles.PROXY_ADMIN, api_key=MASTER_KEY),
+        )
+
+    assert (busy.value.code, busy.value.headers) == ("503", {"Retry-After": "1"})
+    assert "this request's router_settings change was not saved" in busy.value.message
+    assert rows.stored("litellm_settings") == {"drop_params": True, "num_retries": 4}
+    assert rows.stored("router_settings") == {}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("stored", "sent"), [(1, True), (30, 30.0)], ids=["int-to-bool", "int-to-float"])
+async def test_update_config_saves_a_value_that_only_changes_its_type(monkeypatch, stored: object, sent: object):
+    rows, _ = _config_update_on_a_replica(monkeypatch, {"litellm_settings": {"num_retries": stored}})
+
+    await _send_config_update({"num_retries": sent})
+
+    assert json.dumps(rows.stored("litellm_settings")) == json.dumps({"num_retries": sent})
 
 
 def test_update_config_keeps_an_environment_variable_the_read_replica_has_not_caught_up_on(_update_config_setup):

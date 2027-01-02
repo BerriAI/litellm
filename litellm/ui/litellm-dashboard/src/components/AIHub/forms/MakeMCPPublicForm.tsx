@@ -48,6 +48,7 @@ const MakeMCPPublicForm: React.FC<MakeMCPPublicFormProps> = ({
   const { getValues, setValue, watch } = useZodForm(makeMcpPublicSchema, { defaultValues: { serverIds: [] } });
   const [loading, setLoading] = useState(false);
   const selectedServers = new Set(watch("serverIds"));
+  const [previousServers, setPreviousServers] = useState<ReadonlySet<string>>(new Set());
   const hasPublicationMetadata = mcpHubData.every((server) => typeof server.mcp_info?.is_public_explicit === "boolean");
   const canManagePublication = hasPublicationMetadata && selectionCatalog === mcpHubData;
   const publicationYaml = [
@@ -60,6 +61,7 @@ const MakeMCPPublicForm: React.FC<MakeMCPPublicFormProps> = ({
   const handleClose = () => {
     setCurrentStep(0);
     setSelectionCatalog(null);
+    setPreviousServers(new Set());
     setValue("serverIds", []);
     onClose();
   };
@@ -99,6 +101,7 @@ const MakeMCPPublicForm: React.FC<MakeMCPPublicFormProps> = ({
   useEffect(() => {
     if (!visible || !hasPublicationMetadata) {
       setSelectionCatalog(null);
+      setPreviousServers(new Set());
       setValue("serverIds", []);
       return;
     }
@@ -106,6 +109,7 @@ const MakeMCPPublicForm: React.FC<MakeMCPPublicFormProps> = ({
       .filter((server) => server.mcp_info.is_public_explicit === true)
       .map((server) => server.server_id);
     setSelectionCatalog(mcpHubData);
+    setPreviousServers(new Set(publicServerIds));
     setValue("serverIds", Array.from(new Set(publicServerIds)));
     setCurrentStep(0);
   }, [visible, mcpHubData, hasPublicationMetadata, setValue]);
@@ -119,7 +123,7 @@ const MakeMCPPublicForm: React.FC<MakeMCPPublicFormProps> = ({
       const { mcp_server_ids: serverIdsToMakePublic } = toMcpPublicationRequest(result.data);
 
       // Make batch API call for all servers
-      await makeMCPPublicCall(accessToken, serverIdsToMakePublic);
+      await makeMCPPublicCall(accessToken, serverIdsToMakePublic, Array.from(previousServers));
 
       toast.success(t("aiHub.makeMcpPublic.updated"));
       handleClose();
