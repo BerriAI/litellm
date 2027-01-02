@@ -5,12 +5,14 @@ Tests the security hook that prevents user B from seeing response from user A.
 """
 
 import datetime
+import json
 from collections.abc import Callable, Mapping
 from typing import Final
 from unittest.mock import MagicMock, patch
 
 import pytest
 from fastapi import HTTPException
+from openai.types.responses import ResponseFunctionToolCall
 from pydantic import TypeAdapter
 
 from litellm.caching.dual_cache import DualCache
@@ -23,8 +25,12 @@ from litellm.proxy.hooks.responses_id_security import (
 )
 from litellm.proxy.spend_tracking.spend_tracking_utils import get_logging_payload
 from litellm.responses.utils import ResponsesAPIRequestUtils
+from litellm.types.llms.base import BaseLiteLLMOpenAIResponseObject
 from litellm.types.llms.openai import (
     GenericEvent,
+    OutputItemAddedEvent,
+    OutputItemDoneEvent,
+    OutputTextDeltaEvent,
     ResponseAPIUsage,
     ResponseCompletedEvent,
     ResponseCreatedEvent,
@@ -1744,3 +1750,1025 @@ class TestDeleteAnswersWithTheIdTheClientHolds:
         assert [hook._decrypt_response_id(logged_id) for logged_id in recorder.callback_response_ids] == [
             (_RAW_UPSTREAM_RESPONSE_ID, "admin-user", "admin-team")
         ]
+
+
+_RAW_MESSAGE_ITEM_ID: Final = "msg_fabricatedmessageitemaaaaaaaaaaaaaaaa"
+_RAW_REASONING_ITEM_ID: Final = "rs_fabricatedreasoningitembbbbbbbbbbbbbbb"
+_RAW_FUNCTION_CALL_ITEM_ID: Final = "fc_fabricatedfunctioncallitemccccccccccc"
+_RAW_APPROVAL_REQUEST_ITEM_ID: Final = "mcpr_fabricatedapprovalrequestitemdddddd"
+_RAW_ITEM_ID_WITHOUT_KIND: Final = "fabricateditemidwithoutakindeeeeeeeeeee"
+_ASSISTANT_TEXT: Final = ({"type": "output_text", "text": "anything", "annotations": []},)
+
+
+def _message_item(item_id: str) -> dict[str, object]:
+    return {
+        "type": "message",
+        "id": item_id,
+        "role": "assistant",
+        "status": "completed",
+        "content": list(_ASSISTANT_TEXT),
+    }
+
+
+def _answer_with_output(*items: object) -> ResponsesAPIResponse:
+    return _provider_answer(_FABRICATED_PROVIDER_RESPONSE_ID).model_copy(update={"output": list(items)})
+
+
+def _output_item_id(item: object) -> str:
+    return item["id"] if isinstance(item, dict) else item.id
+
+
+async def _issued_item_ids(hook: ResponsesIDSecurity, owner: UserAPIKeyAuth, *items: object) -> list[str]:
+    result: Final = await hook.async_post_call_success_hook(
+        data={}, user_api_key_dict=owner, response=_answer_with_output(*items)
+    )
+    return [_output_item_id(item) for item in result.output]
+
+
+async def _issued_item_id(hook: ResponsesIDSecurity, owner: UserAPIKeyAuth, raw_item_id: str) -> str:
+    (issued,) = await _issued_item_ids(hook, owner, _message_item(raw_item_id))
+    return issued
+
+
+async def _refusal(hook: ResponsesIDSecurity, caller: UserAPIKeyAuth, data: Mapping[str, object]) -> HTTPException:
+    with pytest.raises(HTTPException) as exc_info:
+        await _forwarded(hook, caller, data)
+    return exc_info.value
+
+
+async def _forwarded(
+    hook: ResponsesIDSecurity,
+    caller: UserAPIKeyAuth,
+    data: Mapping[str, object],
+    call_type: CallTypesLiteral = "aresponses",
+) -> dict[str, object]:
+    return await hook.async_pre_call_hook(
+        user_api_key_dict=caller, cache=MagicMock(), data={"model": "gpt-fake", **data}, call_type=call_type
+    )
+
+
+def _item_reference(item_id: str) -> dict[str, object]:
+    return {"type": "item_reference", "id": item_id}
+
+
+def _approval_response(approval_request_id: str) -> dict[str, object]:
+    return {"type": "mcp_approval_response", "approval_request_id": approval_request_id, "approve": True}
+
+
+_INPUT_CALL_TYPES: Final = ("aresponses", "acompact_responses")
+_ITEM_ID_CARRIERS: Final = {
+    "item-reference": lambda item_id: _item_reference(item_id),
+    "full-message": lambda item_id: _message_item(item_id),
+}
+
+
+class TestOutputItemIdsAreTiedToTheKeyThatReceivedThem:
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "general_settings",
+        [{"allow_unmanaged_response_ids": True}, {"disable_responses_id_security": True}],
+        ids=["allow-unmanaged-response-ids", "disable-responses-id-security"],
+    )
+    async def test_a_proxy_that_accepts_unissued_item_ids_hands_out_raw_ones(
+        self, salt_key_env: str, general_settings: dict[str, object]
+    ) -> None:
+        hook: Final = _hook(general_settings=general_settings)
+        caller: Final = _auth().model_copy(update={"request_route": "/v1/responses"})
+
+        issued: Final = await _issued_item_ids(hook, caller, _message_item(_RAW_MESSAGE_ITEM_ID))
+        streamed: Final = _streamed_item_ids(await _drained(hook, caller, _item_stream()))
+        page: Final = await _listed_page(hook, caller)
+
+        assert issued == [_RAW_MESSAGE_ITEM_ID]
+        assert set(streamed) == {_RAW_MESSAGE_ITEM_ID}
+        assert page == _input_items_page()
+
+    @pytest.mark.asyncio
+    async def test_an_admin_gets_raw_item_ids_back_while_another_key_gets_managed_ones(self, salt_key_env: str) -> None:
+        hook: Final = _hook()
+        item: Final = _message_item(_RAW_MESSAGE_ITEM_ID)
+
+        (admin_id,) = await _issued_item_ids(hook, _admin(), item)
+        (owner_id,) = await _issued_item_ids(hook, _auth(), item)
+        forwarded: Final = await _forwarded(hook, _admin(), {"input": [_item_reference(admin_id)]})
+
+        assert admin_id == _RAW_MESSAGE_ITEM_ID
+        assert owner_id.startswith("msg_") and owner_id != _RAW_MESSAGE_ITEM_ID
+        assert forwarded["input"] == [_item_reference(_RAW_MESSAGE_ITEM_ID)]
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("item", "raw_item_id", "visible_prefix"),
+        [
+            (_message_item(_RAW_MESSAGE_ITEM_ID), _RAW_MESSAGE_ITEM_ID, "msg_"),
+            (
+                BaseLiteLLMOpenAIResponseObject(type="reasoning", id=_RAW_REASONING_ITEM_ID, summary=[]),
+                _RAW_REASONING_ITEM_ID,
+                "rs_",
+            ),
+            (
+                ResponseFunctionToolCall(
+                    type="function_call",
+                    id=_RAW_FUNCTION_CALL_ITEM_ID,
+                    call_id="call_fabricatedclientcall",
+                    name="lookup",
+                    arguments="{}",
+                    status="completed",
+                ),
+                _RAW_FUNCTION_CALL_ITEM_ID,
+                "fc_",
+            ),
+            (_message_item(_RAW_ITEM_ID_WITHOUT_KIND), _RAW_ITEM_ID_WITHOUT_KIND, ""),
+        ],
+        ids=["dict-message", "litellm-reasoning", "openai-sdk-function-call", "id-without-kind"],
+    )
+    async def test_every_output_item_shape_gets_a_managed_id_that_keeps_its_kind_and_maps_back(
+        self, salt_key_env: str, item: object, raw_item_id: str, visible_prefix: str
+    ) -> None:
+        hook: Final = _hook()
+        owner: Final = _auth()
+
+        (issued,) = await _issued_item_ids(hook, owner, item)
+        forwarded: Final = await _forwarded(hook, owner, {"input": [_item_reference(issued)]})
+
+        assert issued.startswith(visible_prefix)
+        assert issued != raw_item_id
+        assert forwarded["input"] == [_item_reference(raw_item_id)]
+
+    @pytest.mark.asyncio
+    async def test_the_same_item_gets_the_same_id_on_every_read_and_a_different_one_per_owner(
+        self, salt_key_env: str
+    ) -> None:
+        hook: Final = _hook()
+        route: Final = {"request_route": "/v1/responses"}
+
+        created: Final = await _issued_item_id(hook, _auth(), _RAW_MESSAGE_ITEM_ID)
+        fetched_again: Final = await _issued_item_id(_hook(), _auth(), _RAW_MESSAGE_ITEM_ID)
+        streamed: Final = _streamed_item_ids(await _drained(hook, _auth().model_copy(update=route), _item_stream()))
+        listed: Final = await _listed_page(hook, _auth())
+        other_user: Final = await _issued_item_id(hook, _auth(user_id="stranger-user"), _RAW_MESSAGE_ITEM_ID)
+        other_team: Final = await _issued_item_id(hook, _auth(team_id="stranger-team"), _RAW_MESSAGE_ITEM_ID)
+
+        assert {created, fetched_again, *streamed, listed["first_id"]} == {created}
+        assert len({created, other_user, other_team}) == 3
+
+    @pytest.mark.asyncio
+    async def test_the_raw_response_keeps_its_item_ids_for_callbacks(self, salt_key_env: str) -> None:
+        provider_answer: Final = _answer_with_output(_message_item(_RAW_MESSAGE_ITEM_ID))
+
+        result: Final = await _hook().async_post_call_success_hook(
+            data={}, user_api_key_dict=_auth(), response=provider_answer
+        )
+
+        assert _output_item_id(result.output[0]) != _RAW_MESSAGE_ITEM_ID
+        assert _output_item_id(provider_answer.output[0]) == _RAW_MESSAGE_ITEM_ID
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("call_type", _INPUT_CALL_TYPES)
+    @pytest.mark.parametrize("carrier", sorted(_ITEM_ID_CARRIERS))
+    async def test_the_owner_gets_the_raw_item_id_forwarded(
+        self, salt_key_env: str, call_type: CallTypesLiteral, carrier: str
+    ) -> None:
+        hook: Final = _hook()
+        owner: Final = _auth()
+        issued: Final = await _issued_item_id(hook, owner, _RAW_MESSAGE_ITEM_ID)
+
+        forwarded: Final = await _forwarded(hook, owner, {"input": [_ITEM_ID_CARRIERS[carrier](issued)]}, call_type)
+
+        assert forwarded["input"] == [_ITEM_ID_CARRIERS[carrier](_RAW_MESSAGE_ITEM_ID)]
+
+    @pytest.mark.asyncio
+    async def test_the_owner_gets_the_raw_approval_request_id_forwarded(self, salt_key_env: str) -> None:
+        hook: Final = _hook()
+        owner: Final = _auth()
+        (issued,) = await _issued_item_ids(
+            hook, owner, {"type": "mcp_approval_request", "id": _RAW_APPROVAL_REQUEST_ITEM_ID, "name": "lookup"}
+        )
+
+        forwarded: Final = await _forwarded(hook, owner, {"input": [_approval_response(issued)]})
+
+        assert forwarded["input"] == [_approval_response(_RAW_APPROVAL_REQUEST_ITEM_ID)]
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("call_type", _INPUT_CALL_TYPES)
+    @pytest.mark.parametrize("carrier", ["item-reference", "approval-request-id"])
+    @pytest.mark.parametrize(
+        ("caller_user_id", "caller_team_id"),
+        [("stranger-user", "owner-team"), ("owner-user", "stranger-team")],
+        ids=["another-user", "another-team"],
+    )
+    async def test_another_user_or_team_cannot_reference_the_item(
+        self,
+        salt_key_env: str,
+        call_type: CallTypesLiteral,
+        carrier: str,
+        caller_user_id: str,
+        caller_team_id: str,
+    ) -> None:
+        hook: Final = _hook()
+        (issued,) = await _issued_item_ids(
+            hook, _auth(), {"type": "mcp_approval_request", "id": _RAW_APPROVAL_REQUEST_ITEM_ID, "name": "lookup"}
+        )
+        reference: Final = _item_reference(issued) if carrier == "item-reference" else _approval_response(issued)
+
+        with pytest.raises(HTTPException) as exc_info:
+            await _forwarded(
+                hook, _auth(user_id=caller_user_id, team_id=caller_team_id), {"input": [reference]}, call_type
+            )
+
+        assert exc_info.value.status_code == 403
+        assert "issued to a different user or team" in exc_info.value.detail
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("call_type", _INPUT_CALL_TYPES)
+    async def test_another_users_item_id_on_an_item_that_carries_its_content_is_dropped(
+        self, salt_key_env: str, call_type: CallTypesLiteral
+    ) -> None:
+        hook: Final = _hook()
+        issued: Final = await _issued_item_id(hook, _auth(), _RAW_MESSAGE_ITEM_ID)
+
+        forwarded: Final = await _forwarded(
+            hook, _auth(user_id="stranger-user"), {"input": [_message_item(issued)]}, call_type
+        )
+
+        assert forwarded["input"] == [{name: value for name, value in _message_item(issued).items() if name != "id"}]
+
+    @pytest.mark.asyncio
+    async def test_an_item_issued_to_a_user_without_a_team_stays_theirs_in_any_team(self, salt_key_env: str) -> None:
+        hook: Final = _hook()
+        issued: Final = await _issued_item_id(hook, _auth(team_id=""), _RAW_MESSAGE_ITEM_ID)
+
+        forwarded: Final = await _forwarded(hook, _auth(team_id="later-team"), {"input": [_item_reference(issued)]})
+        refusal: Final = await _refusal(
+            hook, _auth(user_id="stranger-user", team_id=""), {"input": [_item_reference(issued)]}
+        )
+
+        assert forwarded["input"] == [_item_reference(_RAW_MESSAGE_ITEM_ID)]
+        assert refusal.status_code == 403
+
+    @pytest.mark.asyncio
+    async def test_changing_the_binding_flag_does_not_widen_who_holds_the_item(self, salt_key_env: str) -> None:
+        hook: Final = _hook()
+        issued: Final = await _issued_item_id(hook, _auth(), _RAW_MESSAGE_ITEM_ID)
+        raw_id, _, suffix = issued.rpartition(".")
+        widened: Final = tuple(f"{raw_id}.{flag}{suffix[1:]}" for flag in "12" if flag != suffix[0])
+
+        refusals: Final = [
+            await _refusal(hook, _auth(team_id="stranger-team"), {"input": [_item_reference(item_id)]})
+            for item_id in widened
+        ] + [await _refusal(hook, _auth(user_id="stranger-user"), {"input": [_item_reference(widened[-1])]})]
+
+        assert [refusal.status_code for refusal in refusals] == [403] * len(refusals)
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "forged",
+        [
+            f"{_RAW_MESSAGE_ITEM_ID}.3{'A' * 22}",
+            f"{_RAW_MESSAGE_ITEM_ID}.1{'A' * 22}",
+            f"{_RAW_MESSAGE_ITEM_ID}.1{'é' * 22}",
+        ],
+        ids=["both-bound", "owner-bound", "non-ascii-tag"],
+    )
+    async def test_a_forged_item_id_tag_is_refused(self, salt_key_env: str, forged: str) -> None:
+        refusal: Final = await _refusal(_hook(), _auth(), {"input": [_item_reference(forged)]})
+
+        assert refusal.status_code == 403
+
+    @pytest.mark.asyncio
+    async def test_an_item_id_tagged_under_another_signing_key_is_refused(self, salt_key_env: str) -> None:
+        issued_elsewhere: Final = await _issued_item_id(
+            _hook(signing_key=f"{_UNIT_TEST_SALT_KEY}-of-another-proxy"), _auth(), _RAW_MESSAGE_ITEM_ID
+        )
+
+        refusal: Final = await _refusal(_hook(), _auth(), {"input": [_item_reference(issued_elsewhere)]})
+
+        assert refusal.status_code == 403
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("call_type", _INPUT_CALL_TYPES)
+    @pytest.mark.parametrize(
+        "input_item",
+        [
+            _item_reference(_RAW_MESSAGE_ITEM_ID),
+            {"id": _RAW_MESSAGE_ITEM_ID},
+            _approval_response(_RAW_APPROVAL_REQUEST_ITEM_ID),
+            _item_reference(f"{_RAW_MESSAGE_ITEM_ID}.0{'A' * 22}"),
+            _item_reference(_RAW_ITEM_ID_WITHOUT_KIND),
+        ],
+        ids=["item-reference", "untyped-reference", "approval-request-id", "unknown-binding-flag", "id-without-kind"],
+    )
+    async def test_a_reference_to_an_item_this_proxy_never_issued_is_refused(
+        self, salt_key_env: str, call_type: CallTypesLiteral, input_item: dict[str, object]
+    ) -> None:
+        data: Final = {"input": [input_item]}
+
+        with pytest.raises(HTTPException) as exc_info:
+            await _forwarded(_hook(), _auth(), data, call_type)
+
+        assert exc_info.value.status_code == 403
+        assert "references an item id this proxy did not issue" in exc_info.value.detail
+        assert "allow_unmanaged_response_ids" in exc_info.value.detail
+        assert data["input"] == [input_item]
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("call_type", _INPUT_CALL_TYPES)
+    @pytest.mark.parametrize(
+        "input_item",
+        [
+            _message_item(_RAW_MESSAGE_ITEM_ID),
+            _message_item(_RAW_ITEM_ID_WITHOUT_KIND),
+            {"type": "message", "id": "msg_0f3a7c2e-9b1d-4e5f-8a6b-1c2d3e4f5a6b", "role": "developer", "content": "x"},
+            {"type": "reasoning", "id": _RAW_REASONING_ITEM_ID, "summary": [], "encrypted_content": "opaque"},
+            {
+                "type": "function_call",
+                "id": _RAW_FUNCTION_CALL_ITEM_ID,
+                "call_id": "call_fabricated",
+                "name": "f",
+                "arguments": "{}",
+            },
+            {"type": "mcp_approval_response", "id": "mcpa_fabricated", "approval_request_id": None, "approve": True},
+        ],
+        ids=["message", "id-without-kind", "client-made-id", "reasoning", "function-call", "approval-response-own-id"],
+    )
+    async def test_an_unissued_id_on_an_item_that_carries_its_content_is_dropped(
+        self, salt_key_env: str, call_type: CallTypesLiteral, input_item: dict[str, object]
+    ) -> None:
+        data: Final = {"input": [input_item, {"role": "user", "content": "next"}]}
+
+        forwarded: Final = await _forwarded(_hook(), _auth(), data, call_type)
+
+        assert forwarded["input"] == [
+            {name: value for name, value in input_item.items() if name != "id"},
+            {"role": "user", "content": "next"},
+        ]
+        assert data["input"][0] == input_item
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("hook", "caller"),
+        [
+            (_hook(), _admin()),
+            (_hook(general_settings={"allow_unmanaged_response_ids": True}), _auth()),
+            (_hook(general_settings={"disable_responses_id_security": True}), _auth()),
+            (_hook(signing_key=None), _auth()),
+        ],
+        ids=["proxy-admin", "allow-unmanaged-response-ids", "disable-responses-id-security", "no-signing-key"],
+    )
+    async def test_escape_hatches_forward_a_raw_item_id_untouched(
+        self, salt_key_env: str, hook: ResponsesIDSecurity, caller: UserAPIKeyAuth
+    ) -> None:
+        sent: Final = [
+            _item_reference(_RAW_MESSAGE_ITEM_ID),
+            _message_item(_RAW_REASONING_ITEM_ID),
+            _approval_response(_RAW_APPROVAL_REQUEST_ITEM_ID),
+        ]
+
+        forwarded: Final = await _forwarded(hook, caller, {"input": sent})
+
+        assert [item is sent_item for item, sent_item in zip(forwarded["input"], sent, strict=True)] == [True] * 3
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("hook", "caller"),
+        [
+            (_hook(), _admin()),
+            (_hook(general_settings={"disable_responses_id_security": True}), _auth(user_id="stranger-user")),
+            (_hook(signing_key=None), _auth(user_id="stranger-user")),
+        ],
+        ids=["proxy-admin", "disable-responses-id-security", "no-signing-key"],
+    )
+    async def test_escape_hatches_forward_the_raw_id_behind_another_keys_issued_item_id(
+        self, salt_key_env: str, hook: ResponsesIDSecurity, caller: UserAPIKeyAuth
+    ) -> None:
+        issued: Final = await _issued_item_id(_hook(), _auth(), _RAW_MESSAGE_ITEM_ID)
+
+        forwarded: Final = await _forwarded(hook, caller, {"input": [_item_reference(issued)]})
+
+        assert forwarded["input"] == [_item_reference(_RAW_MESSAGE_ITEM_ID)]
+
+    @pytest.mark.asyncio
+    async def test_items_without_an_item_id_and_call_ids_are_left_alone(self, salt_key_env: str) -> None:
+        sent: Final = [
+            {"role": "user", "content": "hello"},
+            {"type": "function_call_output", "call_id": "call_fabricatedclientcall", "output": "42"},
+            {"type": "message", "id": "", "role": "user", "content": "empty id"},
+            "not an item",
+        ]
+
+        forwarded: Final = await _forwarded(_hook(), _auth(), {"input": sent, "previous_response_id": None})
+
+        assert [item is sent_item for item, sent_item in zip(forwarded["input"], sent, strict=True)] == [True] * 4
+
+    @pytest.mark.asyncio
+    async def test_output_items_without_an_item_id_keep_their_shape(self, salt_key_env: str) -> None:
+        output: Final = [
+            BaseLiteLLMOpenAIResponseObject(type="reasoning", summary=[]),
+            {"type": "web_search_call", "status": "completed"},
+            "not an item",
+        ]
+
+        result: Final = await _hook().async_post_call_success_hook(
+            data={}, user_api_key_dict=_auth(), response=_answer_with_output(*output)
+        )
+
+        assert [item is sent_item for item, sent_item in zip(result.output, output, strict=True)] == [True] * 3
+
+    @pytest.mark.asyncio
+    async def test_extra_body_input_is_held_to_the_same_rule(self, salt_key_env: str) -> None:
+        hook: Final = _hook()
+        owner: Final = _auth()
+        issued: Final = await _issued_item_id(hook, owner, _RAW_MESSAGE_ITEM_ID)
+
+        forwarded: Final = await _forwarded(
+            hook, owner, {"input": "hi", "extra_body": {"input": [_item_reference(issued)], "store": True}}
+        )
+        with pytest.raises(HTTPException) as exc_info:
+            await _forwarded(hook, owner, {"input": "hi", "extra_body": {"input": [_item_reference(_RAW_ITEM_ID)]}})
+
+        assert forwarded["extra_body"] == {"input": [_item_reference(_RAW_MESSAGE_ITEM_ID)], "store": True}
+        assert exc_info.value.status_code == 403
+
+    @pytest.mark.asyncio
+    async def test_response_ids_and_item_ids_never_stand_in_for_each_other(self, salt_key_env: str) -> None:
+        hook: Final = _hook()
+        owner: Final = _auth()
+        issued_item: Final = await _issued_item_id(hook, owner, _RAW_MESSAGE_ITEM_ID)
+        issued_response: Final = _issue_managed_id(hook, owner)
+
+        with pytest.raises(HTTPException) as item_as_response:
+            await _forwarded(hook, owner, {"previous_response_id": f"resp_{issued_item.partition('_')[2]}"})
+        with pytest.raises(HTTPException) as response_as_item:
+            await _forwarded(hook, owner, {"input": [_item_reference(issued_response)]})
+
+        assert (item_as_response.value.status_code, response_as_item.value.status_code) == (403, 403)
+        assert "response id was not issued" in item_as_response.value.detail
+        assert "references an item id this proxy did not issue" in response_as_item.value.detail
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "hook",
+        [_hook(general_settings={"disable_responses_id_security": True}), _hook(signing_key=None)],
+        ids=["disable-responses-id-security", "no-signing-key"],
+    )
+    async def test_output_item_ids_stay_raw_without_id_security(
+        self, salt_key_env: str, hook: ResponsesIDSecurity
+    ) -> None:
+        issued: Final = await _issued_item_ids(hook, _auth(), _message_item(_RAW_MESSAGE_ITEM_ID))
+
+        assert issued == [_RAW_MESSAGE_ITEM_ID]
+
+
+_RAW_ITEM_ID: Final = "msg_fabricatedunissueditemffffffffffffffff"
+
+
+def _completed_with_output(*items: object) -> ResponseCompletedEvent:
+    return ResponseCompletedEvent(
+        type=ResponsesAPIStreamEvents.RESPONSE_COMPLETED,
+        response=_streamed_response(_FABRICATED_PROVIDER_RESPONSE_ID).model_copy(update={"output": list(items)}),
+    )
+
+
+def _item_stream() -> list[object]:
+    return [
+        ResponseCreatedEvent(
+            type=ResponsesAPIStreamEvents.RESPONSE_CREATED,
+            response=_streamed_response(_FABRICATED_PROVIDER_RESPONSE_ID),
+        ),
+        OutputItemAddedEvent(
+            type=ResponsesAPIStreamEvents.OUTPUT_ITEM_ADDED,
+            output_index=0,
+            sequence_number=1,
+            item=BaseLiteLLMOpenAIResponseObject(type="message", id=_RAW_MESSAGE_ITEM_ID, content=[]),
+        ),
+        OutputTextDeltaEvent(
+            type=ResponsesAPIStreamEvents.OUTPUT_TEXT_DELTA,
+            item_id=_RAW_MESSAGE_ITEM_ID,
+            output_index=0,
+            content_index=0,
+            delta="anything",
+        ),
+        GenericEvent(
+            type="response.some_item_event_openai_adds_later",
+            item_id=_RAW_MESSAGE_ITEM_ID,
+            item={"type": "message", "id": _RAW_MESSAGE_ITEM_ID},
+        ),
+        OutputItemDoneEvent(
+            type=ResponsesAPIStreamEvents.OUTPUT_ITEM_DONE,
+            output_index=0,
+            item=BaseLiteLLMOpenAIResponseObject(**_message_item(_RAW_MESSAGE_ITEM_ID)),
+        ),
+        GenericEvent(type="response.queued", response={"id": _FABRICATED_PROVIDER_RESPONSE_ID, "output": []}),
+        GenericEvent(
+            type="response.some_event_openai_adds_later",
+            response={"id": _FABRICATED_PROVIDER_RESPONSE_ID, "output": [_message_item(_RAW_MESSAGE_ITEM_ID)]},
+        ),
+        _completed_with_output(_message_item(_RAW_MESSAGE_ITEM_ID)),
+    ]
+
+
+async def _drained(hook: ResponsesIDSecurity, caller: UserAPIKeyAuth, chunks: list[object]) -> list[object]:
+    async def stream():
+        for chunk in chunks:
+            yield chunk
+
+    return [
+        out
+        async for out in hook.async_post_call_streaming_iterator_hook(
+            user_api_key_dict=caller, response=stream(), request_data={}
+        )
+    ]
+
+
+def _streamed_item_ids(events: list[object]) -> list[str]:
+    _, added, delta, generic, done, _, later, completed = events
+    return [
+        added.item.id,
+        delta.item_id,
+        generic.item_id,
+        generic.item["id"],
+        done.item.id,
+        later.response["output"][0]["id"],
+        _output_item_id(completed.response.output[0]),
+    ]
+
+
+class TestStreamedItemIds:
+    @pytest.mark.asyncio
+    async def test_every_event_naming_an_item_carries_one_managed_id_that_maps_back(self, salt_key_env: str) -> None:
+        hook: Final = _hook()
+        caller: Final = _auth().model_copy(update={"request_route": "/v1/responses"})
+
+        streamed: Final = _streamed_item_ids(await _drained(hook, caller, _item_stream()))
+        forwarded: Final = await _forwarded(hook, caller, {"input": [_item_reference(streamed[0])]})
+
+        assert len(set(streamed)) == 1
+        assert streamed[0] != _RAW_MESSAGE_ITEM_ID
+        assert forwarded["input"] == [_item_reference(_RAW_MESSAGE_ITEM_ID)]
+
+    @pytest.mark.asyncio
+    async def test_a_stream_yielding_the_response_itself_manages_its_output(self, salt_key_env: str) -> None:
+        caller: Final = _auth().model_copy(update={"request_route": "/v1/responses/resp_anything"})
+        answer: Final = _streamed_response(_FABRICATED_PROVIDER_RESPONSE_ID).model_copy(
+            update={"output": [_message_item(_RAW_MESSAGE_ITEM_ID)]}
+        )
+
+        (streamed,) = await _drained(_hook(), caller, [answer])
+
+        assert _output_item_id(streamed.output[0]) != _RAW_MESSAGE_ITEM_ID
+        assert _output_item_id(streamed.output[0]).startswith("msg_")
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("hook", "route"),
+        [
+            (_hook(general_settings={"disable_responses_id_security": True}), "/v1/responses"),
+            (_hook(signing_key=None), "/v1/responses"),
+            (_hook(), "/chat/completions"),
+        ],
+        ids=["disable-responses-id-security", "no-signing-key", "not-a-responses-route"],
+    )
+    async def test_streams_without_id_security_keep_raw_item_ids(
+        self, salt_key_env: str, hook: ResponsesIDSecurity, route: str
+    ) -> None:
+        caller: Final = _auth().model_copy(update={"request_route": route})
+
+        streamed: Final = _streamed_item_ids(await _drained(hook, caller, _item_stream()))
+
+        assert streamed == [_RAW_MESSAGE_ITEM_ID] * 7
+
+    @pytest.mark.asyncio
+    async def test_an_admin_stream_keeps_raw_item_ids_while_another_keys_stream_is_managed(
+        self, salt_key_env: str
+    ) -> None:
+        hook: Final = _hook()
+        route: Final = {"request_route": "/v1/responses"}
+
+        admin_ids: Final = _streamed_item_ids(await _drained(hook, _admin().model_copy(update=route), _item_stream()))
+        owner_ids: Final = _streamed_item_ids(await _drained(hook, _auth().model_copy(update=route), _item_stream()))
+
+        assert admin_ids == [_RAW_MESSAGE_ITEM_ID] * 7
+        assert len(set(owner_ids)) == 1 and owner_ids[0] != _RAW_MESSAGE_ITEM_ID
+
+    @pytest.mark.asyncio
+    async def test_chunks_that_are_not_response_events_pass_through_as_they_are(self, salt_key_env: str) -> None:
+        caller: Final = _auth().model_copy(update={"request_route": "/v1/responses"})
+        chunks: Final = ["data: keep-alive", {"item_id": _RAW_MESSAGE_ITEM_ID}]
+
+        streamed: Final = await _drained(_hook(), caller, chunks)
+
+        assert [chunk is sent for chunk, sent in zip(streamed, chunks, strict=True)] == [True, True]
+
+
+class TestEncryptedContentAffinityItemIds:
+    @pytest.mark.asyncio
+    async def test_an_affinity_item_id_comes_back_to_the_router_as_it_was_issued(self, salt_key_env: str) -> None:
+        hook: Final = _hook()
+        owner: Final = _auth()
+        affinity_id: Final = ResponsesAPIRequestUtils.affinity_item_id(
+            "reasoning", _RAW_REASONING_ITEM_ID, None, "deployment-1"
+        )
+
+        issued: Final = await _issued_item_id(hook, owner, affinity_id)
+        forwarded: Final = await _forwarded(hook, owner, {"input": [_item_reference(issued)]})
+
+        assert issued.startswith("encitem_")
+        assert issued != affinity_id
+        assert forwarded["input"] == [_item_reference(affinity_id)]
+        assert ResponsesAPIRequestUtils.decode_encrypted_item_id(forwarded["input"][0]["id"]) == {
+            "model_id": "deployment-1",
+            "item_id": _RAW_REASONING_ITEM_ID,
+        }
+
+    @pytest.mark.asyncio
+    async def test_a_client_built_affinity_item_id_is_refused(self, salt_key_env: str) -> None:
+        client_built: Final = ResponsesAPIRequestUtils.affinity_item_id(
+            "reasoning", _RAW_REASONING_ITEM_ID, None, "deployment-1"
+        )
+
+        with pytest.raises(HTTPException) as exc_info:
+            await _forwarded(_hook(), _auth(), {"input": [_item_reference(client_built)]})
+
+        assert exc_info.value.status_code == 403
+
+
+_INPUT_ITEMS_ROUTE: Final = "/v1/responses/{response_id}/input_items"
+
+
+def _input_items_page() -> dict[str, object]:
+    return {
+        "object": "list",
+        "data": [_message_item(_RAW_MESSAGE_ITEM_ID), _message_item(_RAW_REASONING_ITEM_ID)],
+        "first_id": _RAW_MESSAGE_ITEM_ID,
+        "last_id": _RAW_REASONING_ITEM_ID,
+        "has_more": True,
+    }
+
+
+async def _listed_page(hook: ResponsesIDSecurity, caller: UserAPIKeyAuth) -> dict[str, object]:
+    return await hook.async_post_call_success_hook(
+        data={},
+        user_api_key_dict=caller.model_copy(update={"request_route": _INPUT_ITEMS_ROUTE}),
+        response=_input_items_page(),
+    )
+
+
+class TestInputItemsPages:
+    @pytest.mark.asyncio
+    async def test_listed_item_ids_and_cursors_come_back_managed_and_page_back_to_raw(self, salt_key_env: str) -> None:
+        hook: Final = _hook()
+        owner: Final = _auth()
+        page: Final = await _listed_page(hook, owner)
+
+        next_page: Final = await _forwarded(
+            hook,
+            owner,
+            {
+                "response_id": _issue_managed_id(hook, owner),
+                "after": page["last_id"],
+                "extra_query": {"before": page["first_id"], "limit": 2},
+            },
+            "alist_input_items",
+        )
+
+        assert [item["id"] for item in page["data"]] == [page["first_id"], page["last_id"]]
+        assert page["first_id"] != _RAW_MESSAGE_ITEM_ID
+        assert (page["object"], page["has_more"]) == ("list", True)
+        assert (next_page["after"], next_page["extra_query"]) == (
+            _RAW_REASONING_ITEM_ID,
+            {"before": _RAW_MESSAGE_ITEM_ID, "limit": 2},
+        )
+
+    @pytest.mark.asyncio
+    async def test_another_key_cannot_page_with_a_managed_cursor(self, salt_key_env: str) -> None:
+        hook: Final = _hook()
+        page: Final = await _listed_page(hook, _auth())
+        stranger: Final = _auth(user_id="stranger-user")
+
+        with pytest.raises(HTTPException) as exc_info:
+            await _forwarded(
+                hook,
+                stranger,
+                {"response_id": _issue_managed_id(hook, stranger), "extra_query": {"after": page["last_id"]}},
+                "alist_input_items",
+            )
+
+        assert exc_info.value.status_code == 403
+
+    @pytest.mark.asyncio
+    async def test_a_raw_cursor_pages_untouched(self, salt_key_env: str) -> None:
+        hook: Final = _hook()
+        owner: Final = _auth()
+
+        next_page: Final = await _forwarded(
+            hook,
+            owner,
+            {"response_id": _issue_managed_id(hook, owner), "after": _RAW_REASONING_ITEM_ID, "extra_query": {}},
+            "alist_input_items",
+        )
+
+        assert (next_page["after"], next_page["extra_query"]) == (_RAW_REASONING_ITEM_ID, {})
+
+    @pytest.mark.asyncio
+    async def test_a_cursor_whose_tag_is_not_base64_pages_untouched(self, salt_key_env: str) -> None:
+        hook: Final = _hook()
+        owner: Final = _auth()
+        cursor: Final = f"{_RAW_REASONING_ITEM_ID}.1{'é' * 22}"
+
+        next_page: Final = await _forwarded(
+            hook, owner, {"response_id": _issue_managed_id(hook, owner), "after": cursor}, "alist_input_items"
+        )
+
+        assert next_page["after"] == cursor
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "route",
+        [
+            "/v1/responses/resp_anything/input_items",
+            "/responses/resp_anything/input_items",
+            "/openai/v1/responses/resp_anything/input_items",
+        ],
+    )
+    async def test_a_list_on_each_proxy_route_comes_back_managed(self, salt_key_env: str, route: str) -> None:
+        page: Final = await _hook().async_post_call_success_hook(
+            data={}, user_api_key_dict=_auth().model_copy(update={"request_route": route}), response=_input_items_page()
+        )
+
+        assert (page["first_id"] != _RAW_MESSAGE_ITEM_ID, page["last_id"] != _RAW_REASONING_ITEM_ID) == (True, True)
+
+    @pytest.mark.asyncio
+    async def test_an_admin_lists_raw_item_ids_and_cursors(self, salt_key_env: str) -> None:
+        page: Final = await _listed_page(_hook(), _admin())
+
+        assert page == _input_items_page()
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "route", ["/v1/files", "/v1/responses", "/openai/responses/resp_anything/input_items", None]
+    )
+    async def test_a_list_on_another_route_is_left_alone(self, salt_key_env: str, route: str | None) -> None:
+        page: Final = _input_items_page()
+
+        result: Final = await _hook().async_post_call_success_hook(
+            data={}, user_api_key_dict=_auth().model_copy(update={"request_route": route}), response=page
+        )
+
+        assert result is page
+
+
+class TestExtraBodyPreviousResponseId:
+    @pytest.mark.asyncio
+    async def test_the_owner_continues_from_a_managed_id_sent_in_extra_body(self, salt_key_env: str) -> None:
+        hook: Final = _hook()
+        owner: Final = _auth()
+        issued: Final = _issue_managed_id(hook, owner)
+
+        forwarded: Final = await _forwarded(
+            hook, owner, {"input": "hi", "extra_body": {"previous_response_id": issued, "store": True}}
+        )
+
+        assert forwarded["extra_body"] == {"previous_response_id": _FABRICATED_PROVIDER_RESPONSE_ID, "store": True}
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("caller", "detail"),
+        [
+            (_auth(user_id="other-user"), "not associated with the user"),
+            (_auth(team_id="other-team"), "team"),
+        ],
+        ids=["another-user", "another-team"],
+    )
+    async def test_another_key_cannot_continue_from_a_managed_id_in_extra_body(
+        self, salt_key_env: str, caller: UserAPIKeyAuth, detail: str
+    ) -> None:
+        hook: Final = _hook()
+        issued: Final = _issue_managed_id(hook, _auth())
+
+        with pytest.raises(HTTPException) as exc_info:
+            await _forwarded(hook, caller, {"input": "hi", "extra_body": {"previous_response_id": issued}})
+
+        assert exc_info.value.status_code == 403
+        assert detail in exc_info.value.detail
+
+    @pytest.mark.asyncio
+    async def test_a_raw_id_in_extra_body_from_a_non_admin_key_is_refused(self, salt_key_env: str) -> None:
+        with pytest.raises(HTTPException) as exc_info:
+            await _forwarded(
+                _hook(),
+                _auth(),
+                {"input": "hi", "extra_body": {"previous_response_id": _FABRICATED_PROVIDER_RESPONSE_ID}},
+            )
+
+        assert exc_info.value.status_code == 403
+        assert "allow_unmanaged_response_ids" in exc_info.value.detail
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("hook", "caller"),
+        [
+            (_hook(), _admin()),
+            (_hook(general_settings={"allow_unmanaged_response_ids": True}), _auth()),
+        ],
+        ids=["proxy-admin", "allow-unmanaged-response-ids"],
+    )
+    async def test_a_raw_id_in_extra_body_passes_where_raw_ids_are_allowed(
+        self, salt_key_env: str, hook: ResponsesIDSecurity, caller: UserAPIKeyAuth
+    ) -> None:
+        sent: Final = {"previous_response_id": _FABRICATED_PROVIDER_RESPONSE_ID}
+
+        forwarded: Final = await _forwarded(hook, caller, {"input": "hi", "extra_body": sent})
+
+        assert forwarded["extra_body"] == sent
+
+
+def _approval_request_item(item_id: str) -> dict[str, object]:
+    return {
+        "type": "mcp_approval_request",
+        "id": item_id,
+        "server_label": "fabricated",
+        "name": "lookup",
+        "arguments": "{}",
+    }
+
+
+def _mcp_call_item(item_id: str, approval_request_id: str | None) -> dict[str, object]:
+    return {
+        "type": "mcp_call",
+        "id": item_id,
+        "server_label": "fabricated",
+        "name": "lookup",
+        "arguments": "{}",
+        "output": "42",
+        "approval_request_id": approval_request_id,
+    }
+
+
+_RAW_MCP_CALL_ITEM_ID: Final = "mcp_fabricatedmcpcallitemffffffffffffffff"
+
+
+class TestMcpCallApprovalRequestIds:
+    @pytest.mark.asyncio
+    async def test_an_mcp_call_names_its_approval_request_by_the_id_the_caller_holds(self, salt_key_env: str) -> None:
+        hook: Final = _hook()
+        owner: Final = _auth()
+
+        request_id, call_id = await _issued_item_ids(
+            hook,
+            owner,
+            _approval_request_item(_RAW_APPROVAL_REQUEST_ITEM_ID),
+            _mcp_call_item(_RAW_MCP_CALL_ITEM_ID, _RAW_APPROVAL_REQUEST_ITEM_ID),
+        )
+        answer: Final = await hook.async_post_call_success_hook(
+            data={},
+            user_api_key_dict=owner,
+            response=_answer_with_output(
+                _approval_request_item(_RAW_APPROVAL_REQUEST_ITEM_ID),
+                _mcp_call_item(_RAW_MCP_CALL_ITEM_ID, _RAW_APPROVAL_REQUEST_ITEM_ID),
+            ),
+        )
+        forwarded: Final = await _forwarded(hook, owner, {"input": list(answer.output)})
+
+        assert answer.output[1]["approval_request_id"] == answer.output[0]["id"]
+        assert answer.output[0]["id"] != _RAW_APPROVAL_REQUEST_ITEM_ID
+        assert (request_id.startswith("mcpr_"), call_id.startswith("mcp_")) == (True, True)
+        assert forwarded["input"] == [
+            _approval_request_item(_RAW_APPROVAL_REQUEST_ITEM_ID),
+            _mcp_call_item(_RAW_MCP_CALL_ITEM_ID, _RAW_APPROVAL_REQUEST_ITEM_ID),
+        ]
+
+    @pytest.mark.asyncio
+    async def test_an_mcp_call_without_an_approval_request_keeps_it_empty(self, salt_key_env: str) -> None:
+        answer: Final = await _hook().async_post_call_success_hook(
+            data={},
+            user_api_key_dict=_auth(),
+            response=_answer_with_output(_mcp_call_item(_RAW_MCP_CALL_ITEM_ID, None)),
+        )
+
+        assert answer.output[0]["approval_request_id"] is None
+        assert answer.output[0]["id"] != _RAW_MCP_CALL_ITEM_ID
+
+    @pytest.mark.asyncio
+    async def test_an_unissued_approval_request_id_on_a_replayed_mcp_call_is_dropped(self, salt_key_env: str) -> None:
+        hook: Final = _hook()
+        owner: Final = _auth()
+        (call_id,) = await _issued_item_ids(hook, owner, _mcp_call_item(_RAW_MCP_CALL_ITEM_ID, None))
+
+        forwarded: Final = await _forwarded(
+            hook, owner, {"input": [_mcp_call_item(call_id, _RAW_APPROVAL_REQUEST_ITEM_ID)]}
+        )
+
+        assert forwarded["input"] == [
+            {
+                name: value
+                for name, value in _mcp_call_item(_RAW_MCP_CALL_ITEM_ID, None).items()
+                if name != "approval_request_id"
+            }
+        ]
+
+    @pytest.mark.asyncio
+    async def test_another_keys_approval_request_id_on_an_approval_response_is_refused(self, salt_key_env: str) -> None:
+        hook: Final = _hook()
+        (request_id,) = await _issued_item_ids(hook, _auth(), _approval_request_item(_RAW_APPROVAL_REQUEST_ITEM_ID))
+
+        refusal: Final = await _refusal(
+            hook, _auth(user_id="stranger-user"), {"input": [_approval_response(request_id)]}
+        )
+
+        assert refusal.status_code == 403
+        assert "issued to a different user or team" in refusal.detail
+
+
+class TestWebSocketTurnItemIds:
+    @pytest.mark.asyncio
+    async def test_a_held_item_id_reaches_the_provider_raw_and_an_untagged_one_is_left_alone(
+        self, salt_key_env: str
+    ) -> None:
+        hook: Final = _hook()
+        owner: Final = _auth()
+        issued: Final = await _issued_item_id(hook, owner, _RAW_MESSAGE_ITEM_ID)
+        turn: Final = {"model": "gpt-fake", "input": [_item_reference(issued), _message_item(_RAW_REASONING_ITEM_ID)]}
+
+        held: Final = hook.held_input_item_ids(turn, owner)
+
+        assert held == {
+            "model": "gpt-fake",
+            "input": [_item_reference(_RAW_MESSAGE_ITEM_ID), _message_item(_RAW_REASONING_ITEM_ID)],
+        }
+
+    @pytest.mark.asyncio
+    async def test_another_keys_item_id_is_refused(self, salt_key_env: str) -> None:
+        hook: Final = _hook()
+        issued: Final = await _issued_item_id(hook, _auth(), _RAW_MESSAGE_ITEM_ID)
+
+        with pytest.raises(HTTPException) as exc_info:
+            hook.held_input_item_ids({"input": [_item_reference(issued)]}, _auth(user_id="stranger-user"))
+
+        assert exc_info.value.status_code == 403
+
+    @pytest.mark.asyncio
+    async def test_an_item_id_a_websocket_turn_returns_works_for_the_same_key_over_http(
+        self, salt_key_env: str
+    ) -> None:
+        hook: Final = _hook()
+        owner: Final = _auth()
+        tag_frame: Final = hook.websocket_frame_item_id_tagger(owner)
+        assert tag_frame is not None
+        frame: Final = json.dumps({"type": "response.output_item.done", "item": _message_item(_RAW_MESSAGE_ITEM_ID)})
+
+        returned_id: Final = json.loads(tag_frame(frame))["item"]["id"]
+        forwarded: Final = await _forwarded(hook, owner, {"input": [_item_reference(returned_id)]})
+        refusal: Final = await _refusal(
+            hook, _auth(user_id="stranger-user", team_id="stranger-team"), {"input": [_item_reference(returned_id)]}
+        )
+
+        assert forwarded["input"] == [_item_reference(_RAW_MESSAGE_ITEM_ID)]
+        assert refusal.status_code == 403
+
+    @pytest.mark.asyncio
+    async def test_every_websocket_event_names_an_item_by_the_id_http_hands_out(self, salt_key_env: str) -> None:
+        hook: Final = _hook()
+        owner: Final = _auth()
+        tag_frame: Final = hook.websocket_frame_item_id_tagger(owner)
+        assert tag_frame is not None
+        issued: Final = await _issued_item_id(hook, owner, _RAW_MESSAGE_ITEM_ID)
+        added: Final = {"type": "response.output_item.added", "item": _message_item(_RAW_MESSAGE_ITEM_ID)}
+        delta: Final = {"type": "response.output_text.delta", "item_id": _RAW_MESSAGE_ITEM_ID, "delta": "hi"}
+        completed: Final = {
+            "type": "response.completed",
+            "response": {"id": "resp_upstream", "output": [_message_item(_RAW_MESSAGE_ITEM_ID)]},
+        }
+
+        sent: Final = [json.loads(tag_frame(json.dumps(event))) for event in (added, delta, completed)]
+
+        assert [sent[0]["item"]["id"], sent[1]["item_id"], sent[2]["response"]["output"][0]["id"]] == [issued] * 3
+        assert (sent[1]["delta"], sent[2]["response"]["id"]) == ("hi", "resp_upstream")
+
+    @pytest.mark.parametrize(
+        "frame",
+        [
+            json.dumps({"type": "error", "status": 400, "error": {"message": "bad"}}),
+            json.dumps({"type": "response.created", "response": {"id": "resp_upstream", "output": []}}),
+            "not json",
+        ],
+        ids=["error", "no-output-yet", "not-json"],
+    )
+    def test_a_websocket_frame_naming_no_item_is_sent_unchanged(self, salt_key_env: str, frame: str) -> None:
+        tag_frame: Final = _hook().websocket_frame_item_id_tagger(_auth())
+        assert tag_frame is not None
+
+        assert tag_frame(frame) == frame
+
+    @pytest.mark.parametrize(
+        ("general_settings", "caller"),
+        [
+            ({"allow_unmanaged_response_ids": True}, _auth()),
+            ({"disable_responses_id_security": True}, _auth()),
+            ({}, _admin()),
+        ],
+        ids=["allow-unmanaged-response-ids", "disable-responses-id-security", "admin"],
+    )
+    def test_a_caller_on_raw_ids_gets_raw_websocket_item_ids(
+        self, salt_key_env: str, general_settings: Mapping[str, object], caller: UserAPIKeyAuth
+    ) -> None:
+        assert _hook(general_settings).websocket_frame_item_id_tagger(caller) is None

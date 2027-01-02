@@ -26,6 +26,7 @@ MINTED_ID: Final = re.compile(r"^rs_[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][
 _INNER_ID: Final = re.compile(r"response_id:([^;]+)")
 _WRAPPER_PREFIX: Final = "litellm:custom_llm_provider:"
 _PROXY_WRAPPED_PREFIX: Final = "litellm_proxy:responses_api:response_id:"
+_ITEM_ID_TAG_SUFFIX: Final = re.compile(r"^[123][A-Za-z0-9_-]{22}$")
 
 
 def signature(marker: str) -> str:
@@ -112,6 +113,15 @@ def response_identities(value: str) -> frozenset[str]:
 
 def same_response(left: str, right: str) -> bool:
     return bool(response_identities(left) & response_identities(right))
+
+
+def tagged_item_raw_id(value: str) -> str | None:
+    raw_id, separator, suffix = value.rpartition(".")
+    return raw_id if separator and raw_id and _ITEM_ID_TAG_SUFFIX.match(suffix) else None
+
+
+def raw_item_id(value: str) -> str:
+    return tagged_item_raw_id(value) or value
 
 
 @dataclass(frozen=True, slots=True)

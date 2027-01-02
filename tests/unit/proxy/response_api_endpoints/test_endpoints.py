@@ -4098,6 +4098,115 @@ class TestResponsesWSFirstFrameModelAuth:
         ]
 
     @pytest.mark.asyncio
+    async def test_frame_guard_sends_the_raw_id_behind_an_item_id_the_key_holds_and_refuses_another_keys(
+        self, monkeypatch
+    ):
+        from litellm.proxy._types import UserAPIKeyAuth
+        from litellm.proxy.hooks.responses_id_security import ResponsesIDSecurity
+        from litellm.proxy.response_api_endpoints.endpoints import _responses_ws_frame_guard
+        from litellm.responses.streaming_iterator import ResponsesWsFrameRejection
+        from litellm.types.llms.openai import ResponsesAPIResponse
+
+        signing_key = "websocket-unit-test-signing-key"
+        monkeypatch.setenv("LITELLM_SALT_KEY", signing_key)
+        raw_item_id = "msg_fabricatedwebsocketitemaaaaaaaaaaaaaa"
+        security = ResponsesIDSecurity(general_settings_reader=lambda: {}, signing_key_reader=lambda: signing_key)
+        owner = UserAPIKeyAuth(user_id="owner-user", team_id="owner-team")
+        stranger = UserAPIKeyAuth(user_id="stranger-user", team_id="owner-team")
+        answer = await security.async_post_call_success_hook(
+            data={},
+            user_api_key_dict=owner,
+            response=ResponsesAPIResponse(
+                id="resp_fabricatedwebsocketturn",
+                created_at=1234567890,
+                status="completed",
+                output=[{"type": "message", "id": raw_item_id, "role": "assistant", "content": []}],
+            ),
+        )
+        issued = answer.output[0]["id"]
+        proxy_logging_obj = MagicMock(during_call_hook=AsyncMock())
+        proxy_logging_obj.pre_call_hook = AsyncMock(side_effect=lambda **kwargs: kwargs["data"])
+
+        def guard_for(caller):
+            return _responses_ws_frame_guard(
+                {"model": "gpt-4o-mini", "litellm_metadata": {}},
+                caller,
+                proxy_logging_obj,
+                MagicMock(),
+                team_object=AsyncMock(return_value=None),
+                held_item_ids=security.held_input_item_ids,
+            )
+
+        def turn(item_id):
+            return json.dumps({"type": "response.create", "input": [{"type": "item_reference", "id": item_id}]})
+
+        held = await guard_for(owner)(turn(issued))
+        with pytest.raises(ResponsesWsFrameRejection) as refusal:
+            await guard_for(stranger)(turn(issued))
+
+        assert issued != raw_item_id
+        assert json.loads(held.frame)["input"] == [{"type": "item_reference", "id": raw_item_id}]
+        assert refusal.value.status_code == 403
+
+    @pytest.mark.asyncio
+    async def test_a_websocket_turn_hands_the_key_the_item_ids_http_hands_out(self, monkeypatch):
+        from litellm.proxy._types import UserAPIKeyAuth
+        from litellm.proxy.hooks.responses_id_security import ResponsesIDSecurity
+        from litellm.proxy.response_api_endpoints.endpoints import responses_websocket_endpoint
+        from litellm.types.llms.openai import ResponsesAPIResponse
+
+        signing_key = "websocket-unit-test-signing-key"
+        monkeypatch.setenv("LITELLM_SALT_KEY", signing_key)
+        raw_item = {"type": "message", "id": "msg_fabricatedwebsocketitemaaaaaaaaaaaaaa", "role": "assistant"}
+        security = ResponsesIDSecurity(general_settings_reader=lambda: {}, signing_key_reader=lambda: signing_key)
+        owner = UserAPIKeyAuth(user_id="owner-user", team_id="owner-team")
+        http_answer = await security.async_post_call_success_hook(
+            data={},
+            user_api_key_dict=owner,
+            response=ResponsesAPIResponse(
+                id="resp_fabricatedwebsocketturn", created_at=1234567890, status="completed", output=[raw_item]
+            ),
+        )
+        ws = MagicMock()
+        ws.headers = {}
+        ws.query_params = {}
+        ws.scope = {"headers": []}
+        ws.url = "ws://testserver/v1/responses"
+        ws.accept = AsyncMock()
+        ws.receive_text = AsyncMock(return_value=json.dumps({"type": "response.create", "model": "gpt-4o-mini"}))
+        ws.send_text = AsyncMock()
+        ws.close = AsyncMock()
+        processor = MagicMock()
+        processor.common_processing_pre_call_logic = AsyncMock(
+            return_value=({"model": "gpt-4o-mini", "litellm_metadata": {}}, MagicMock())
+        )
+
+        async def fake_llm_call():
+            return None
+
+        with (
+            patch(  # test-quality-ok: the pre-call processor needs a live proxy; the socket it hands to routing is what is under test
+                "litellm.proxy.response_api_endpoints.endpoints.ProxyBaseLLMRequestProcessing",
+                return_value=processor,
+            ),
+            patch(  # test-quality-ok: the proxy registers its id security hook at startup, which this test has none of
+                "litellm.proxy.response_api_endpoints.endpoints._proxy_response_id_security",
+                return_value=security,
+            ),
+            patch(  # test-quality-ok: routing is the seam where the socket the provider relay writes to becomes observable
+                "litellm.proxy.route_llm_request.route_request",
+                new_callable=AsyncMock,
+                return_value=fake_llm_call(),
+            ) as mock_route_request,
+        ):
+            await responses_websocket_endpoint(websocket=ws, model="gpt-4o-mini", user_api_key_dict=owner)
+            relayed_socket = mock_route_request.await_args.kwargs["data"]["websocket"]
+            await relayed_socket.send_text(json.dumps({"type": "response.output_item.done", "item": raw_item}))
+
+        sent = json.loads(ws.send_text.await_args.args[0])
+        assert sent["item"]["id"] == http_answer.output[0]["id"] != raw_item["id"]
+
+    @pytest.mark.asyncio
     @pytest.mark.parametrize("outcome", ["blocked", "refused"])
     async def test_frame_guard_bills_a_blocked_or_refused_turn_as_its_own_failed_request(self, outcome: str):
         from datetime import datetime
@@ -8514,6 +8623,11 @@ class TestResponsesInputTokens:
         from litellm.types.utils import ADDRESSED_RESPONSE_ID_FIELD
 
         class DecodingSecurity:
+            def authorized_input_item_ids(
+                self, data: Mapping[str, object], user_api_key_dict: object
+            ) -> dict[str, object]:
+                return dict(data)
+
             def authorize_response_id(self, response_id: str, user_api_key_dict: object) -> str:
                 return {"resp_client_form": "resp_raw"}[response_id]
 
@@ -8528,6 +8642,42 @@ class TestResponsesInputTokens:
             "resp_raw",
             "resp_client_form",
         )
+
+    def test_an_item_id_the_proxy_issued_reaches_the_counter_raw_and_an_unissued_one_answers_403(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from litellm.proxy.hooks.responses_id_security import ResponsesIDSecurity
+
+        salt_key: Final = "input-tokens-item-id-unit-test-salt"
+        monkeypatch.setenv("LITELLM_SALT_KEY", salt_key)
+        security: Final = ResponsesIDSecurity(general_settings_reader=lambda: {}, signing_key_reader=lambda: salt_key)
+        raw_item_id: Final = "msg_fabricatedcountedmessageitemaaaaaaaa"
+        answer: Final = ResponsesAPIResponse(id="resp_fabricated", created_at=1, output=[], status="completed")
+        listed: Final = asyncio.run(
+            security.async_post_call_success_hook(
+                data={},
+                user_api_key_dict=UserAPIKeyAuth(api_key="sk-test"),
+                response=answer.model_copy(update={"output": [{"type": "message", "id": raw_item_id}]}),
+            )
+        )
+        issued_item_id: Final = listed.output[0]["id"]
+
+        counted, counter = self._post_input_tokens(
+            {"model": "gpt-4o", "input": [{"type": "item_reference", "id": issued_item_id}]},
+            response_id_security=security,
+        )
+        refused, refused_counter = self._post_input_tokens(
+            {"model": "gpt-4o", "input": [{"type": "item_reference", "id": raw_item_id}]},
+            response_id_security=security,
+        )
+
+        assert counted.status_code == 200, counted.text
+        assert counter.await_args.kwargs["responses_request"]["input"] == [
+            {"type": "item_reference", "id": raw_item_id}
+        ]
+        assert refused.status_code == 403, refused.text
+        assert "allow_unmanaged_response_ids" in refused.json()["error"]["message"]
+        refused_counter.assert_not_awaited()
 
     def test_managed_file_ids_reach_the_counter_with_the_mapping_inference_uses(self) -> None:
         from litellm.integrations.custom_logger import CustomLogger

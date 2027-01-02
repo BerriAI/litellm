@@ -1782,17 +1782,48 @@ async def _with_managed_file_id_mapping(
     return caller_fields if mapping is None else {**caller_fields, MODEL_FILE_ID_MAPPING_FIELD: mapping}
 
 
-def _with_authorized_previous_response(
+def _item_ids_the_key_holds(data: Mapping[str, object], user_api_key_dict: UserAPIKeyAuth) -> Mapping[str, object]:
+    security: Final = _proxy_response_id_security()
+    return data if security is None else security.held_input_item_ids(data, user_api_key_dict)
+
+
+@dataclass(frozen=True, slots=True)
+class _ItemIdTaggingWebSocket:
+    websocket: WebSocket
+    tag_frame: Callable[[str], str]
+
+    async def send_text(self, data: str) -> None:
+        await self.websocket.send_text(self.tag_frame(data))
+
+    async def receive_text(self) -> str:
+        return await self.websocket.receive_text()
+
+    async def close(self, code: int = 1000, reason: str | None = None) -> None:
+        await self.websocket.close(code=code, reason=reason)
+
+
+def _socket_with_the_keys_item_ids(
+    websocket: WebSocket, user_api_key_dict: UserAPIKeyAuth
+) -> WebSocket | _ItemIdTaggingWebSocket:
+    security: Final = _proxy_response_id_security()
+    tag_frame: Final = None if security is None else security.websocket_frame_item_id_tagger(user_api_key_dict)
+    return websocket if tag_frame is None else _ItemIdTaggingWebSocket(websocket, tag_frame)
+
+
+def _with_authorized_response_and_item_ids(
     data: Mapping[str, object], security: ResponsesIDSecurity | None, user_api_key_dict: UserAPIKeyAuth
 ) -> Mapping[str, object]:
-    previous_response_id: Final = data.get("previous_response_id")
-    if security is None or not isinstance(previous_response_id, str) or not previous_response_id:
+    if security is None:
         return data
     try:
+        with_items: Final = security.authorized_input_item_ids(data, user_api_key_dict)
+        previous_response_id: Final = with_items.get("previous_response_id")
+        if not isinstance(previous_response_id, str) or not previous_response_id:
+            return with_items
         authorized_id: Final = security.authorize_response_id(previous_response_id, user_api_key_dict)
     except HTTPException as e:
         raise ProxyException(message=str(e.detail), type="permission_error", param=None, code=e.status_code) from e
-    return {**data, "previous_response_id": authorized_id, ADDRESSED_RESPONSE_ID_FIELD: previous_response_id}
+    return {**with_items, "previous_response_id": authorized_id, ADDRESSED_RESPONSE_ID_FIELD: previous_response_id}
 
 
 def _responses_invalid_request_response(
@@ -2097,7 +2128,7 @@ async def _responses_input_tokens(
     left_out_fields: Final = counted_fields.keys() | client_pricing_fields_stripped_for(user_api_key_dict)
     try:
         responses_request: Final = await _with_managed_file_id_mapping(
-            _with_authorized_previous_response(
+            _with_authorized_response_and_item_ids(
                 {
                     **{name: value for name, value in request_fields.items() if name not in left_out_fields},
                     **token_fields,
@@ -2581,6 +2612,7 @@ def _responses_ws_frame_guard(
         _refuse_vector_stores_the_key_may_not_use
     ),
     managed_files: Callable[[], _ManagedFileAccess | None] = _proxy_managed_files_hook,
+    held_item_ids: Callable[[Mapping[str, object], UserAPIKeyAuth], Mapping[str, object]] = _item_ids_the_key_holds,
 ) -> ResponsesWsFrameGuard:
     """Socket admission skips guardrails (the first frame's ``input`` is not part of the admitted request), so every
     ``response.create`` frame gets the pre_call and during_call guardrail walks the HTTP ``/v1/responses`` path runs on
@@ -2661,7 +2693,7 @@ def _responses_ws_frame_guard(
             )
             await _check_frame_may_modify_guardrails(selection_sources, user_api_key_dict, team_object)
             frame_data: Final = {
-                **turn_data,
+                **held_item_ids(turn_data, user_api_key_dict),
                 metadata_key: await _metadata_with_frame_guardrails(
                     bucket, selection_sources, model, metadata_key, user_api_key_dict
                 ),
@@ -3220,6 +3252,7 @@ async def _responses_websocket_session(
     routed_data: Final = dict(
         data,
         **_socket_trace_id(data),
+        websocket=_socket_with_the_keys_item_ids(websocket, user_api_key_dict),
         user_api_key_dict=user_api_key_dict,
         responses_ws_frame_guard=_responses_ws_frame_guard(
             data, user_api_key_dict, proxy_logging_obj, refused_turns.add
