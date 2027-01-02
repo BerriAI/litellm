@@ -10,6 +10,8 @@ from types import MappingProxyType
 from typing import TYPE_CHECKING, Annotated, Any, Final, Literal, NoReturn, Optional, TypeAlias, cast, get_type_hints
 
 import httpx
+from openai import NotGiven as OpenAINotGiven
+from openai import Omit
 from pydantic import BaseModel, ConfigDict, Field, TypeAdapter, ValidationError
 from typing_extensions import (
     TypeIs,  # noqa: TID251  # narrows a client input item before its mark is read
@@ -120,6 +122,7 @@ from litellm.responses.utils import (
 from litellm.types.integrations.custom_logger import CHAT_COMPLETION_AGENTIC_SURFACE
 from litellm.types.llms.openai import (
     AllMessageValues,
+    NotGiven,
     PromptObject,
     Reasoning,
     ResponseIncludable,
@@ -341,6 +344,29 @@ async def _return_after(
 _STR_MAPPING: Final = TypeAdapter(Mapping[str, object])
 _STR_DICT: Final = TypeAdapter(dict[str, object])
 _FORWARDED_VALUE: Final = TypeAdapter(object)
+_OBJECT_TUPLE: Final = TypeAdapter(tuple[object, ...])
+
+
+def _merge_litellm_system_prompt_into_instructions(instructions: object, litellm_system_prompt: object) -> object:
+    """Merge ``litellm_system_prompt`` into Responses ``instructions``, mirroring
+    ``add_system_prompt_to_messages(..., merge_with_first_system=True)``."""
+    if not isinstance(litellm_system_prompt, str) or not litellm_system_prompt.strip():
+        return instructions
+    if instructions is None or isinstance(instructions, (Omit, OpenAINotGiven, NotGiven)):
+        return litellm_system_prompt
+    if isinstance(instructions, str):
+        return f"{litellm_system_prompt.strip()}\n\n{instructions}" if instructions.strip() else litellm_system_prompt
+    if isinstance(instructions, list):
+        parts: Final = as_object_list(instructions)
+        if not parts:
+            return litellm_system_prompt
+        return [{"type": "text", "text": litellm_system_prompt.strip()}, *parts]
+    if isinstance(instructions, tuple):
+        tuple_parts: Final = _OBJECT_TUPLE.validate_python(instructions)
+        if not tuple_parts:
+            return litellm_system_prompt
+        return ({"type": "text", "text": litellm_system_prompt.strip()}, *tuple_parts)
+    return instructions
 
 
 def _client_trace_id(request_kwargs: Mapping[str, object]) -> str | None:
@@ -2081,6 +2107,20 @@ def responses(
                 use_chat_completions_api=use_chat_completions_api,
             )
         )
+        litellm_system_prompt: Final[object] = kwargs.pop("litellm_system_prompt", None)
+        local_vars_system_prompt: Final[object] = local_vars.pop("litellm_system_prompt", None)
+        effective_system_prompt: Final[object] = (
+            litellm_system_prompt if litellm_system_prompt is not None else local_vars_system_prompt
+        )
+        current_instructions: Final[object] = local_vars.get("instructions")
+        merged_instructions: Final[object] = _merge_litellm_system_prompt_into_instructions(
+            current_instructions, effective_system_prompt
+        )
+        if merged_instructions is not current_instructions:
+            local_vars["instructions"] = merged_instructions
+            instructions = cast(  # cast-ok: runtime callers may pass instruction content parts
+                str | None, merged_instructions
+            )
         _record_model_for_the_responses_agentic_loop(litellm_logging_obj, model, request_kwargs)
 
         from litellm.litellm_core_utils.core_helpers import attribute_or_none

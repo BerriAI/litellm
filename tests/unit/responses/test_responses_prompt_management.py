@@ -16,6 +16,7 @@ Covers:
 from importlib import import_module
 import asyncio
 import copy
+import json
 from datetime import datetime
 from typing import Final, List, cast
 from unittest.mock import AsyncMock, MagicMock, patch
@@ -862,3 +863,337 @@ def test_responses_ignores_a_shared_session_that_is_not_a_client_session() -> No
 
     assert response is handler.return_value
     assert handler.call_args.kwargs["shared_session"] is None
+
+
+_CHAT_COMPLETION_RESPONSE: Final = {
+    "id": "chatcmpl-1",
+    "object": "chat.completion",
+    "created": 1767225600,
+    "model": "gpt-4o",
+    "choices": [
+        {
+            "index": 0,
+            "message": {"role": "assistant", "content": "ok"},
+            "finish_reason": "stop",
+        }
+    ],
+    "usage": {"prompt_tokens": 10, "completion_tokens": 2, "total_tokens": 12},
+}
+
+
+@pytest.mark.parametrize(
+    ("caller_instructions", "system_prompt", "expected_instructions"),
+    [
+        (None, "Tier system prompt.", "Tier system prompt."),
+        ("", "Tier system prompt.", "Tier system prompt."),
+        ("   ", "Tier system prompt.", "Tier system prompt."),
+        ("Caller instructions.", "Tier system prompt.", "Tier system prompt.\n\nCaller instructions."),
+        ("Caller instructions.", "  Tier system prompt.  ", "Tier system prompt.\n\nCaller instructions."),
+        ("Caller instructions.", "   ", "Caller instructions."),
+        ("Caller instructions.", "", "Caller instructions."),
+    ],
+    ids=[
+        "no-caller-instructions",
+        "empty-caller-instructions",
+        "whitespace-caller-instructions",
+        "merges-before-caller-instructions",
+        "strips-system-prompt-when-merging",
+        "whitespace-system-prompt-leaves-caller-unchanged",
+        "empty-system-prompt-leaves-caller-unchanged",
+    ],
+)
+def test_sync_responses_merges_litellm_system_prompt_into_instructions(
+    respx_mock: respx.MockRouter,
+    caller_instructions: str | None,
+    system_prompt: str,
+    expected_instructions: str,
+) -> None:
+    route: Final = _mock_openai_responses(respx_mock)
+
+    litellm.responses(
+        input="Hello",
+        model="gpt-4o",
+        api_key="sk-test",
+        instructions=caller_instructions,
+        litellm_system_prompt=system_prompt,
+    )
+
+    assert route.call_count == 1
+    sent: Final = json.loads(route.calls[0].request.content)
+    assert sent["instructions"] == expected_instructions
+    assert "litellm_system_prompt" not in sent
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("caller_instructions", "expected_instructions"),
+    [
+        (None, "Tier system prompt."),
+        ("Caller instructions.", "Tier system prompt.\n\nCaller instructions."),
+    ],
+)
+async def test_async_responses_merges_litellm_system_prompt_into_instructions(
+    respx_mock: respx.MockRouter,
+    monkeypatch: pytest.MonkeyPatch,
+    caller_instructions: str | None,
+    expected_instructions: str,
+) -> None:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    route: Final = _mock_openai_responses(respx_mock)
+
+    await litellm.aresponses(
+        input="Hello",
+        model="gpt-4o",
+        api_key="sk-test",
+        instructions=caller_instructions,
+        litellm_system_prompt="Tier system prompt.",
+    )
+
+    assert route.call_count == 1
+    sent: Final = json.loads(route.calls[0].request.content)
+    assert sent["instructions"] == expected_instructions
+    assert "litellm_system_prompt" not in sent
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("is_async", [False, True], ids=["sync", "async"])
+@pytest.mark.parametrize(
+    ("caller_instructions", "expected_system_content"),
+    [
+        (None, "Tier system prompt."),
+        ("Caller instructions.", "Tier system prompt.\n\nCaller instructions."),
+        (
+            [{"type": "text", "text": "Caller part."}],
+            [{"type": "text", "text": "Tier system prompt."}, {"type": "text", "text": "Caller part."}],
+        ),
+    ],
+    ids=["no-caller-instructions", "str-caller-instructions", "list-part-caller-instructions"],
+)
+async def test_bridged_responses_sends_litellm_system_prompt_once(
+    respx_mock: respx.MockRouter,
+    monkeypatch: pytest.MonkeyPatch,
+    is_async: bool,
+    caller_instructions: object,
+    expected_system_content: object,
+) -> None:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    chat_route: Final = respx_mock.post("https://api.openai.com/v1/chat/completions").mock(
+        return_value=httpx.Response(200, json=_CHAT_COMPLETION_RESPONSE)
+    )
+
+    if is_async:
+        await litellm.aresponses(
+            input="Hello",
+            model="openai/gpt-4o",
+            api_key="sk-test",
+            instructions=cast(str | None, caller_instructions),
+            litellm_system_prompt="Tier system prompt.",
+            use_chat_completions_api=True,
+        )
+    else:
+        litellm.responses(
+            input="Hello",
+            model="openai/gpt-4o",
+            api_key="sk-test",
+            instructions=cast(str | None, caller_instructions),
+            litellm_system_prompt="Tier system prompt.",
+            use_chat_completions_api=True,
+        )
+
+    assert chat_route.call_count == 1
+    sent: Final = json.loads(chat_route.calls[0].request.content)
+    system_messages: Final = [msg for msg in sent["messages"] if msg["role"] == "system"]
+    assert system_messages == [{"role": "system", "content": expected_system_content}]
+    assert "litellm_system_prompt" not in sent
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("is_async", [False, True], ids=["sync", "async"])
+async def test_chat_to_responses_bridge_does_not_duplicate_litellm_system_prompt(
+    respx_mock: respx.MockRouter,
+    monkeypatch: pytest.MonkeyPatch,
+    is_async: bool,
+) -> None:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    responses_route: Final = _mock_openai_responses(respx_mock)
+
+    if is_async:
+        await litellm.acompletion(
+            model="openai/responses/gpt-4o",
+            messages=[{"role": "user", "content": "Hello"}],
+            api_key="sk-test",
+            litellm_system_prompt="Tier system prompt.",
+        )
+    else:
+        litellm.completion(
+            model="openai/responses/gpt-4o",
+            messages=[{"role": "user", "content": "Hello"}],
+            api_key="sk-test",
+            litellm_system_prompt="Tier system prompt.",
+        )
+
+    assert responses_route.call_count == 1
+    sent: Final = json.loads(responses_route.calls[0].request.content)
+    system_items: Final = [item for item in sent["input"] if item.get("role") == "system"]
+    assert system_items == [
+        {"type": "message", "role": "system", "content": [{"type": "input_text", "text": "Tier system prompt."}]}
+    ]
+    assert "instructions" not in sent
+    assert "litellm_system_prompt" not in sent
+
+
+@pytest.mark.asyncio
+async def test_async_prompt_managed_instructions_merge_with_litellm_system_prompt(
+    respx_mock: respx.MockRouter,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    route: Final = _mock_openai_responses(respx_mock)
+    logging_obj: Final = _make_logging_obj(
+        merged_model="openai/gpt-4o",
+        merged_messages=[{"role": "user", "content": "Hello"}],
+        merged_optional_params={"instructions": "Managed prompt instructions."},
+    )
+
+    await litellm.aresponses(
+        input="Hello",
+        model="gpt-4o",
+        api_key="sk-test",
+        prompt_id="managed-prompt",
+        litellm_system_prompt="Tier system prompt.",
+        litellm_logging_obj=logging_obj,
+    )
+
+    assert route.call_count == 1
+    sent: Final = json.loads(route.calls[0].request.content)
+    assert sent["instructions"] == "Tier system prompt.\n\nManaged prompt instructions."
+    assert "litellm_system_prompt" not in sent
+
+
+def test_sync_prompt_managed_instructions_merge_with_litellm_system_prompt(
+    respx_mock: respx.MockRouter,
+) -> None:
+    route: Final = _mock_openai_responses(respx_mock)
+    logging_obj: Final = _make_logging_obj(
+        merged_model="openai/gpt-4o",
+        merged_messages=[{"role": "user", "content": "Hello"}],
+        merged_optional_params={"instructions": "Managed prompt instructions."},
+    )
+
+    litellm.responses(
+        input="Hello",
+        model="gpt-4o",
+        api_key="sk-test",
+        prompt_id="managed-prompt",
+        litellm_system_prompt="Tier system prompt.",
+        litellm_logging_obj=logging_obj,
+    )
+
+    assert route.call_count == 1
+    sent: Final = json.loads(route.calls[0].request.content)
+    assert sent["instructions"] == "Tier system prompt.\n\nManaged prompt instructions."
+    assert "litellm_system_prompt" not in sent
+
+
+@pytest.mark.parametrize("system_prompt", ["", "   "], ids=["empty", "whitespace"])
+def test_sync_responses_omits_instructions_when_caller_none_and_system_prompt_blank(
+    respx_mock: respx.MockRouter,
+    system_prompt: str,
+) -> None:
+    route: Final = _mock_openai_responses(respx_mock)
+
+    litellm.responses(
+        input="Hello",
+        model="gpt-4o",
+        api_key="sk-test",
+        instructions=None,
+        litellm_system_prompt=system_prompt,
+    )
+
+    assert route.call_count == 1
+    sent: Final = json.loads(route.calls[0].request.content)
+    assert "instructions" not in sent
+    assert "litellm_system_prompt" not in sent
+
+
+@pytest.mark.parametrize("sentinel_kind", ["omit", "openai_not_given", "litellm_not_given"])
+def test_responses_replaces_sdk_not_given_sentinel_instructions_with_litellm_system_prompt(
+    respx_mock: respx.MockRouter,
+    sentinel_kind: str,
+) -> None:
+    from openai import NotGiven as OpenAINotGiven
+    from openai import Omit
+
+    from litellm.types.llms.openai import NotGiven
+
+    sentinel: Final[object] = {
+        "omit": Omit(),
+        "openai_not_given": OpenAINotGiven(),
+        "litellm_not_given": NotGiven(),
+    }[sentinel_kind]
+    route: Final = _mock_openai_responses(respx_mock)
+
+    litellm.responses(
+        input="Hello",
+        model="gpt-4o",
+        api_key="sk-test",
+        instructions=cast(str | None, sentinel),
+        litellm_system_prompt="Tier system prompt.",
+    )
+
+    assert route.call_count == 1
+    sent: Final = json.loads(route.calls[0].request.content)
+    assert sent["instructions"] == "Tier system prompt."
+    assert "litellm_system_prompt" not in sent
+
+
+@pytest.mark.parametrize(
+    ("caller_instructions", "expected_system_content"),
+    [
+        (
+            ({"type": "text", "text": "Caller tuple part."},),
+            [{"type": "text", "text": "Tier system prompt."}, {"type": "text", "text": "Caller tuple part."}],
+        ),
+        ((), "Tier system prompt."),
+        ([], "Tier system prompt."),
+    ],
+    ids=["non-empty-tuple-parts", "empty-tuple-parts", "empty-list-parts"],
+)
+def test_bridged_responses_merges_tuple_and_empty_sequence_instruction_parts(
+    respx_mock: respx.MockRouter,
+    caller_instructions: object,
+    expected_system_content: object,
+) -> None:
+    chat_route: Final = respx_mock.post("https://api.openai.com/v1/chat/completions").mock(
+        return_value=httpx.Response(200, json=_CHAT_COMPLETION_RESPONSE)
+    )
+
+    litellm.responses(
+        input="Hello",
+        model="openai/gpt-4o",
+        api_key="sk-test",
+        instructions=cast(str | None, caller_instructions),
+        litellm_system_prompt="Tier system prompt.",
+        use_chat_completions_api=True,
+    )
+
+    assert chat_route.call_count == 1
+    sent: Final = json.loads(chat_route.calls[0].request.content)
+    system_messages: Final = [msg for msg in sent["messages"] if msg["role"] == "system"]
+    assert system_messages == [{"role": "system", "content": expected_system_content}]
+    assert "litellm_system_prompt" not in sent
+
+
+def test_malformed_instructions_type_is_left_untouched_for_downstream_validation() -> None:
+    responses_main: Final = import_module("litellm.responses.main")
+
+    assert responses_main._merge_litellm_system_prompt_into_instructions(123, "Tier system prompt.") == 123
+    with pytest.raises(litellm.BadRequestError, match="instructions"):
+        litellm.responses(
+            input="Hello",
+            model="openai/gpt-4o",
+            api_key="sk-test",
+            instructions=cast(str | None, 123),
+            litellm_system_prompt="Tier system prompt.",
+            use_chat_completions_api=True,
+        )

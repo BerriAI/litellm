@@ -1871,9 +1871,11 @@ class LiteLLMResponsesTransformationHandler(CompletionTransformationBridge):
 
     def _build_sanitized_litellm_params(self, litellm_params: Mapping[str, object]) -> dict[str, object]:
         """Build sanitized litellm_params with merged metadata."""
-        responses_optional_param_keys: Final = set(ResponsesAPIOptionalRequestParams.__annotations__.keys())
+        excluded_keys: Final = frozenset(ResponsesAPIOptionalRequestParams.__annotations__) | frozenset(
+            {"litellm_system_prompt"}
+        )
         sanitized: Final[dict[str, object]] = {
-            key: value for key, value in litellm_params.items() if key not in responses_optional_param_keys
+            key: value for key, value in litellm_params.items() if key not in excluded_keys
         }
         legacy_metadata: Final = litellm_params.get("metadata")
         existing_litellm_metadata: Final = litellm_params.get("litellm_metadata")

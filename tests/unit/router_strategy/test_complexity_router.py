@@ -19139,3 +19139,265 @@ async def test_classifier_cap_overrides_openai_deployment_token_limits(
     assert {key: sent[key] for key in OUTPUT_TOKEN_CEILING_PARAMS if key in sent} == (
         {"max_completion_tokens": expected_cap} if expected_cap is not None else {}
     )
+
+
+class TestComplexityRouterResponsesTierSystemPrompt:
+    """Follow-up #57455: Complexity Router tier `litellm_system_prompt` reaches the Responses API provider once."""
+
+    SIMPLE_PROMPT: Final = "hi"
+    REASONING_PROMPT: Final = (
+        "Let's think step by step. Analyze this carefully and reason through each option. Show your work."
+    )
+
+    @staticmethod
+    def _responses_json(model: str) -> dict[str, object]:
+        return {
+            "id": "resp_tier_test",
+            "object": "response",
+            "created_at": 1767225600,
+            "status": "completed",
+            "model": model,
+            "output": [
+                {
+                    "type": "message",
+                    "id": "msg_tier_test",
+                    "status": "completed",
+                    "role": "assistant",
+                    "content": [{"type": "output_text", "text": "ok", "annotations": []}],
+                }
+            ],
+            "usage": {"input_tokens": 5, "output_tokens": 2, "total_tokens": 7},
+        }
+
+    @classmethod
+    def _responses_sse(cls, model: str) -> bytes:
+        completed: Final = cls._responses_json(model)
+        events: Final = (
+            ("response.created", {"type": "response.created", "response": {**completed, "status": "in_progress"}}),
+            ("response.completed", {"type": "response.completed", "response": completed}),
+        )
+        return "".join(f"event: {name}\ndata: {json.dumps(payload)}\n\n" for name, payload in events).encode()
+
+    @staticmethod
+    def _router(*, num_retries: int = 0) -> Router:
+        from litellm.router import RetryPolicy
+
+        return Router(
+            model_list=[
+                {
+                    "model_name": "complexity-alias",
+                    "litellm_params": {
+                        "model": "auto_router/complexity_router",
+                        "complexity_router_config": {
+                            "tiers": {
+                                "SIMPLE": {
+                                    "model_name": "simple-tier",
+                                    "litellm_params": {
+                                        "litellm_system_prompt": "SIMPLE_TIER_PROMPT",
+                                        "temperature": 0.42,
+                                        "max_output_tokens": 31,
+                                    },
+                                },
+                                "MEDIUM": "simple-tier",
+                                "COMPLEX": "reasoning-tier",
+                                "REASONING": {
+                                    "model_name": "reasoning-tier",
+                                    "litellm_params": {
+                                        "litellm_system_prompt": "REASONING_TIER_PROMPT",
+                                        "temperature": 0.15,
+                                        "max_output_tokens": 64,
+                                    },
+                                },
+                            }
+                        },
+                    },
+                },
+                {
+                    "model_name": "simple-tier",
+                    "litellm_params": {
+                        "model": "openai/gpt-4o-mini",
+                        "api_key": "sk-test-simple",
+                        "api_base": "https://simple-tier.test/v1",
+                    },
+                },
+                {
+                    "model_name": "reasoning-tier",
+                    "litellm_params": {
+                        "model": "openai/gpt-4o",
+                        "api_key": "sk-test-reasoning",
+                        "api_base": "https://reasoning-tier.test/v1",
+                    },
+                },
+                {
+                    "model_name": "direct-prompted",
+                    "litellm_params": {
+                        "model": "openai/gpt-4o-mini",
+                        "api_key": "sk-test-direct",
+                        "api_base": "https://direct-tier.test/v1",
+                        "litellm_system_prompt": "DIRECT_DEPLOYMENT_PROMPT",
+                        "temperature": 0.25,
+                        "max_output_tokens": 45,
+                    },
+                },
+            ],
+            num_retries=num_retries,
+            allowed_fails=5,
+            retry_after=0,
+            retry_policy=RetryPolicy(InternalServerErrorRetries=num_retries) if num_retries else None,
+        )
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("prompt", "expected_host", "expected_model", "tier_prompt", "expected_temp", "expected_max_tokens"),
+        [
+            (SIMPLE_PROMPT, "simple-tier.test", "gpt-4o-mini", "SIMPLE_TIER_PROMPT", 0.42, 31),
+            (REASONING_PROMPT, "reasoning-tier.test", "gpt-4o", "REASONING_TIER_PROMPT", 0.15, 64),
+        ],
+        ids=["SIMPLE", "REASONING"],
+    )
+    @pytest.mark.parametrize("stream", [False, True], ids=["non-streaming", "streaming"])
+    @pytest.mark.parametrize("caller_instructions", [None, "Caller instructions."], ids=["no-caller", "with-caller"])
+    async def test_aresponses_forwards_tier_system_prompt_and_generation_settings(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        prompt: str,
+        expected_host: str,
+        expected_model: str,
+        tier_prompt: str,
+        expected_temp: float,
+        expected_max_tokens: int,
+        stream: bool,
+        caller_instructions: str | None,
+    ) -> None:
+        monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+        router: Final = self._router()
+        http_response: Final = (
+            httpx.Response(
+                200,
+                headers={"content-type": "text/event-stream"},
+                content=self._responses_sse(expected_model),
+            )
+            if stream
+            else httpx.Response(200, json=self._responses_json(expected_model))
+        )
+
+        with respx.mock(assert_all_mocked=True) as upstream:
+            route: Final = upstream.post(f"https://{expected_host}/v1/responses").mock(return_value=http_response)
+            call_kwargs: dict[str, object] = {"model": "complexity-alias", "input": prompt, "stream": stream}
+            if caller_instructions is not None:
+                call_kwargs["instructions"] = caller_instructions
+            result: Final = await router.aresponses(**call_kwargs)
+            if stream:
+                _ = [event async for event in result]
+
+        assert route.call_count == 1
+        sent: Final = json.loads(route.calls[0].request.content)
+        expected_instructions: Final = (
+            f"{tier_prompt}\n\n{caller_instructions}" if caller_instructions is not None else tier_prompt
+        )
+        assert sent["model"] == expected_model
+        assert sent["instructions"] == expected_instructions
+        assert sent["temperature"] == expected_temp
+        assert sent["max_output_tokens"] == expected_max_tokens
+        assert "litellm_system_prompt" not in sent
+
+    @pytest.mark.asyncio
+    async def test_aresponses_retry_does_not_duplicate_tier_system_prompt(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+        router: Final = self._router(num_retries=1)
+
+        with respx.mock(assert_all_mocked=True) as upstream:
+            route: Final = upstream.post("https://simple-tier.test/v1/responses").mock(
+                side_effect=[
+                    httpx.Response(500, json={"error": {"message": "transient error"}}),
+                    httpx.Response(200, json=self._responses_json("gpt-4o-mini")),
+                ]
+            )
+            await router.aresponses(
+                model="complexity-alias",
+                input=self.SIMPLE_PROMPT,
+                instructions="Caller instructions.",
+            )
+
+        assert route.call_count == 2
+        for call in route.calls:
+            sent = json.loads(call.request.content)
+            assert sent["instructions"] == "SIMPLE_TIER_PROMPT\n\nCaller instructions."
+            assert "litellm_system_prompt" not in sent
+
+    def test_sync_router_responses_forwards_deployment_litellm_system_prompt(self) -> None:
+        router: Final = self._router()
+
+        with respx.mock(assert_all_mocked=True) as upstream:
+            route: Final = upstream.post("https://direct-tier.test/v1/responses").mock(
+                return_value=httpx.Response(200, json=self._responses_json("gpt-4o-mini"))
+            )
+            router.responses(
+                model="direct-prompted",
+                input="hello",
+                instructions="Caller instructions.",
+            )
+
+        assert route.call_count == 1
+        sent: Final = json.loads(route.calls[0].request.content)
+        assert sent["model"] == "gpt-4o-mini"
+        assert sent["instructions"] == "DIRECT_DEPLOYMENT_PROMPT\n\nCaller instructions."
+        assert sent["temperature"] == 0.25
+        assert sent["max_output_tokens"] == 45
+        assert "litellm_system_prompt" not in sent
+
+    @pytest.mark.asyncio
+    async def test_aresponses_translates_tier_max_tokens_and_forwards_system_prompt(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+        router: Final = Router(
+            model_list=[
+                {
+                    "model_name": "shared-complexity-alias",
+                    "litellm_params": {
+                        "model": "auto_router/complexity_router",
+                        "complexity_router_config": {
+                            "tiers": {
+                                "SIMPLE": {
+                                    "model_name": "simple-tier",
+                                    "litellm_params": {
+                                        "litellm_system_prompt": "SHARED_TIER_PROMPT",
+                                        "temperature": 0.42,
+                                        "max_tokens": 31,
+                                    },
+                                },
+                                "MEDIUM": "simple-tier",
+                                "COMPLEX": "simple-tier",
+                                "REASONING": "simple-tier",
+                            }
+                        },
+                    },
+                },
+                {
+                    "model_name": "simple-tier",
+                    "litellm_params": {
+                        "model": "openai/gpt-4o-mini",
+                        "api_key": "sk-test-simple",
+                        "api_base": "https://simple-tier.test/v1",
+                    },
+                },
+            ]
+        )
+
+        with respx.mock(assert_all_mocked=True) as upstream:
+            route: Final = upstream.post("https://simple-tier.test/v1/responses").mock(
+                return_value=httpx.Response(200, json=self._responses_json("gpt-4o-mini"))
+            )
+            await router.aresponses(model="shared-complexity-alias", input=self.SIMPLE_PROMPT)
+
+        assert route.call_count == 1
+        sent: Final = json.loads(route.calls[0].request.content)
+        assert sent["model"] == "gpt-4o-mini"
+        assert sent["instructions"] == "SHARED_TIER_PROMPT"
+        assert sent["temperature"] == 0.42
+        assert sent["max_output_tokens"] == 31
+        assert "max_tokens" not in sent
+        assert "litellm_system_prompt" not in sent
