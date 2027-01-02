@@ -82,6 +82,7 @@ from litellm.proxy.common_utils.openai_error_payload import (
     with_litellm_call_id,
     with_notice_when_the_file_or_batch_create_may_exist,
 )
+from litellm.proxy.hooks.responses_id_security import response_id_refuser
 from litellm.proxy.openai_files_endpoints.batch_file_validation import (
     BATCH_LINE_SHAPE,
     PASSTHROUGH_BATCH_LINE_SHAPE,
@@ -821,6 +822,7 @@ async def create_file(
                 _MAX_BATCH_FILE_SIZE_MB_ADAPTER.validate_python(general_settings.get("max_batch_file_size_mb")),
                 PASSTHROUGH_BATCH_LINE_SHAPE if passthrough else BATCH_LINE_SHAPE,
                 batch_file_record_limit(user_api_key_dict, general_settings_view()),
+                None if passthrough else response_id_refuser(proxy_logging_obj, user_api_key_dict),
             )
             if batch_file_failure is not None:
                 raise_batch_file_validation_failure(batch_file_failure)

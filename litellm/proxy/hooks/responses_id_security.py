@@ -5,6 +5,7 @@ This hook uses the DBSpendUpdateWriter to batch-write response IDs to the databa
 instead of writing immediately on each request.
 """
 
+import functools
 from collections.abc import AsyncGenerator, AsyncIterable, Callable, Mapping
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Final, TypeVar
@@ -39,6 +40,7 @@ from litellm.types.utils import (
 if TYPE_CHECKING:
     from litellm.caching.caching import DualCache
     from litellm.proxy._types import UserAPIKeyAuth
+    from litellm.proxy.utils import ProxyLogging
 
 
 _RESPONSES_API_PROVIDER_PREFIX: Final = "/openai"
@@ -158,6 +160,20 @@ def _held_id_naming(response_id: str | None, held_ids: Mapping[str, str]) -> str
     )
 
 
+_NO_FIELDS: Final[Mapping[str, object]] = MappingProxyType({})
+
+
+def _extra_body_previous_response_id_on_top(data: Mapping[str, object]) -> Mapping[str, object]:
+    """The SDK merges ``extra_body`` over the request, so its ``previous_response_id`` is the one the provider reads."""
+    extra_body: Final = as_str_mapping(data.get("extra_body"))
+    if extra_body is None or "previous_response_id" not in extra_body:
+        return _NO_FIELDS
+    return {
+        "previous_response_id": extra_body["previous_response_id"],
+        "extra_body": {key: value for key, value in extra_body.items() if key != "previous_response_id"},
+    }
+
+
 def _id_sent_back(response: ResponsesAPIResponse | DeleteResponseResult, held_ids: Mapping[str, str]) -> str | None:
     held_id: Final = _held_id_naming(response.id, held_ids)
     if held_id is not None:
@@ -184,7 +200,12 @@ class ResponsesIDSecurity(CustomLogger):
         addressed_id_field: Final = _ADDRESSED_RESPONSE_ID_FIELD_BY_CALL_TYPE.get(call_type)
         if addressed_id_field is None:
             return None
-        request_data: Final = _REQUEST_DATA_ADAPTER.validate_python(data)
+        validated_data: Final = _REQUEST_DATA_ADAPTER.validate_python(data)
+        request_data: Final = (
+            {**validated_data, **_extra_body_previous_response_id_on_top(validated_data)}
+            if call_type == "aresponses"
+            else validated_data
+        )
         authorized_data: Final = (
             {**request_data, **self._authorized_comparison_response_id_fields(request_data, user_api_key_dict)}
             if call_type == "aresponses"
@@ -257,6 +278,13 @@ class ResponsesIDSecurity(CustomLogger):
             return response_id
 
         raise HTTPException(status_code=403, detail=_UNMANAGED_RESPONSE_ID_DETAIL)
+
+    def response_id_refusal(self, response_id: str, user_api_key_dict: "UserAPIKeyAuth") -> str | None:
+        try:
+            self.authorize_response_id(response_id, user_api_key_dict)
+        except HTTPException as refusal:
+            return str(refusal.detail)
+        return None
 
     def _unmanaged_response_ids_allowed(self, user_api_key_dict: "UserAPIKeyAuth") -> bool:
         general_settings: Final = self._general_settings_reader()
@@ -487,3 +515,13 @@ def decrypted_response_id(response_id: str) -> str:
     """The id a client-facing response id stands for, the same for every encryption of one response."""
     original_response_id, _, _ = ResponsesIDSecurity()._decrypt_response_id(response_id)
     return original_response_id
+
+
+def response_id_refuser(
+    proxy_logging_obj: "ProxyLogging", user_api_key_dict: "UserAPIKeyAuth"
+) -> Callable[[str], str | None] | None:
+    """The live hook's refusal for one caller, remembered per id since a batch file names the same ids line after line."""
+    hook: Final = proxy_logging_obj.get_proxy_hook("responses_id_security")
+    if not isinstance(hook, ResponsesIDSecurity):
+        return None
+    return functools.cache(functools.partial(hook.response_id_refusal, user_api_key_dict=user_api_key_dict))

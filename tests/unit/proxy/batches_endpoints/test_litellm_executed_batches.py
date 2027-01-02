@@ -24,6 +24,7 @@ from litellm.litellm_core_utils.core_helpers import as_str_mapping
 from litellm.models.managed_files import LiteLLM_ManagedFileTable
 from litellm.proxy._types import LitellmUserRoles, ProxyException, UserAPIKeyAuth
 from litellm.proxy.batches_endpoints import litellm_executed_batches
+from litellm.proxy.hooks.responses_id_security import ResponsesIDSecurity
 from litellm.proxy.batches_endpoints.litellm_executed_batches import (
     BatchEndpoint,
     BatchInputLine,
@@ -48,7 +49,12 @@ from litellm.proxy.utils import PrismaClient, ProxyLogging
 from litellm.repositories.managed_batch_repository import ManagedBatchRepository
 from litellm.router import Router
 from litellm.types.caching import ExactCacheScope, LiteLLMCacheType
-from litellm.types.llms.openai import LiteLLMBatchCreateRequest, OpenAIFileObject, OpenAIFilesPurpose
+from litellm.types.llms.openai import (
+    LiteLLMBatchCreateRequest,
+    OpenAIFileObject,
+    OpenAIFilesPurpose,
+    ResponsesAPIResponse,
+)
 from litellm.types.utils import CallTypes, EmbeddingResponse, LiteLLMBatch, ModelResponse, SpecialEnums
 
 BATCH_MODEL: Final = "batch-model"
@@ -424,6 +430,7 @@ def make_runner(
     completion_window_seconds: float = 24 * 60 * 60,
     user: UserAPIKeyAuth | None = None,
     cache_partition: str | None = None,
+    proxy_logging_obj: ProxyLogging | None = None,
 ) -> Harness:
     store = store_factory({INPUT_FILE_ID: managed_input_file()} if files is None else files)
     router = FakeRouter()
@@ -439,7 +446,7 @@ def make_runner(
         prisma_client=cast("PrismaClient", prisma),
         managed_files=store,
         batches=ManagedBatchRepository(prisma),
-        proxy_logging_obj=MagicMock(spec=ProxyLogging),
+        proxy_logging_obj=proxy_logging_obj or MagicMock(spec=ProxyLogging),
         general_settings=general_settings,
         concurrency=concurrency,
         heartbeat_seconds=heartbeat_seconds,
@@ -1919,3 +1926,67 @@ async def test_responses_rows_send_no_client_callback_credentials_from_their_met
 
     assert row.finished.request_counts == BatchRequestCounts(completed=1, failed=0, total=1)
     assert row.upstream_body["metadata"] == {"order": "row-1"}
+
+
+_RESPONSE_ID_SALT_KEY: Final = "executed-batch-unit-test-salt-key"
+
+
+def _proxy_logging_with_response_id_security() -> tuple[ProxyLogging, ResponsesIDSecurity]:
+    hook: Final = ResponsesIDSecurity(
+        general_settings_reader=lambda: {}, signing_key_reader=lambda: _RESPONSE_ID_SALT_KEY
+    )
+    proxy_logging_obj: Final = MagicMock(spec=ProxyLogging)
+    proxy_logging_obj.get_proxy_hook.side_effect = lambda name: hook if name == "responses_id_security" else None
+    return proxy_logging_obj, hook
+
+
+@pytest.mark.parametrize(
+    "named",
+    (
+        pytest.param({"previous_response_id": "resp_issued_elsewhere"}, id="top-level"),
+        pytest.param({"extra_body": {"previous_response_id": "resp_issued_elsewhere"}}, id="extra_body"),
+    ),
+)
+async def test_create_rejects_a_responses_row_naming_a_response_id_the_key_may_not_use(
+    monkeypatch: pytest.MonkeyPatch, named: Mapping[str, object]
+) -> None:
+    monkeypatch.setenv("LITELLM_SALT_KEY", _RESPONSE_ID_SALT_KEY)
+    proxy_logging_obj, _ = _proxy_logging_with_response_id_security()
+    harness: Final = make_runner(
+        content=jsonl(
+            responses_row("hi"),
+            {**responses_row("go on", **named), "custom_id": "row-2"},
+        ),
+        proxy_logging_obj=proxy_logging_obj,
+    )
+
+    with pytest.raises(ProxyException) as raised:
+        await harness.create("/v1/responses")
+
+    assert raised.value.code == "403"
+    assert raised.value.type == "permission_error"
+    assert raised.value.message.startswith("Batch input file line 2 names a response id this key may not use.")
+    assert "allow_unmanaged_response_ids" in raised.value.message
+    assert raised.value.message.endswith("The batch was not created.")
+    assert harness.store.calls == []
+    assert harness.router.aresponses.await_count == 0
+
+
+async def test_create_runs_a_responses_row_naming_the_callers_own_response_id(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("LITELLM_SALT_KEY", _RESPONSE_ID_SALT_KEY)
+    proxy_logging_obj, hook = _proxy_logging_with_response_id_security()
+    user: Final = UserAPIKeyAuth(api_key="sk-batch-key", user_id="user-1", team_id="team-1")
+    own_id: Final = ResponsesAPIResponse.model_validate(
+        hook._encrypt_response_id(  # pyright: ignore[reportPrivateUsage]  # mints an id the way create hands one out
+            ResponsesAPIResponse(id="resp_owned_upstream", created_at=1, output=[], status="completed"), user
+        )
+    ).id
+    harness: Final = make_runner(
+        content=jsonl(responses_row("go on", previous_response_id=own_id)),
+        proxy_logging_obj=proxy_logging_obj,
+        user=user,
+    )
+
+    _, finished = await harness.create_and_finish("/v1/responses")
+
+    assert finished.request_counts == BatchRequestCounts(completed=1, failed=0, total=1)

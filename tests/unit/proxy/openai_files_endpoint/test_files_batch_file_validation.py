@@ -1,5 +1,8 @@
 import io
+import json
 import sys
+from collections.abc import Mapping
+from typing import Final
 
 import pytest
 
@@ -11,10 +14,12 @@ from litellm.proxy.openai_files_endpoints.batch_file_validation import (
     BatchFileInvalidJsonLine,
     BatchFileLineNotObject,
     BatchFileMissingLineKey,
+    BatchFileResponseIdRefused,
     BatchFileTooLarge,
     BatchFileTooManyRecords,
     BatchFileWrongExtension,
     check_batch_file_upload,
+    first_line_naming_a_refused_response_id,
     raise_batch_file_validation_failure,
 )
 from litellm.proxy.openai_files_endpoints.file_usage_caps import FileUsageLimit
@@ -248,3 +253,167 @@ def test_record_limit_applies_to_passthrough_rows():
     assert check_batch_file_upload(
         "batch.jsonl", content, None, PASSTHROUGH_BATCH_LINE_SHAPE, RECORD_LIMIT_3
     ) == BatchFileTooManyRecords(limit=RECORD_LIMIT_3)
+
+
+_FOREIGN_RESPONSE_ID: Final = "resp_foreign_conversation"
+_OWN_RESPONSE_ID: Final = "resp_own_conversation"
+_REFUSAL_DETAIL: Final = "Forbidden. This response id was not issued by this proxy."
+
+
+def _refuse_foreign(response_id: str) -> str | None:
+    return _REFUSAL_DETAIL if response_id == _FOREIGN_RESPONSE_ID else None
+
+
+def _responses_line(body: Mapping[str, object]) -> bytes:
+    request = {"model": "gpt-6.3-astra", **body}
+    line = {"custom_id": "req-responses", "method": "POST", "url": "/v1/responses", "body": request}
+    return json.dumps(line).encode()
+
+
+_TOP_LEVEL_RESPONSE_ID_LOCATIONS: Final = (
+    pytest.param(lambda response_id: {"previous_response_id": response_id}, id="previous_response_id"),
+    pytest.param(
+        lambda response_id: {"prompt_cache_options": {"comparison_response_id": response_id}},
+        id="comparison_response_id",
+    ),
+)
+_EXTRA_BODY_RESPONSE_ID_LOCATIONS: Final = (
+    pytest.param(lambda response_id: {"extra_body": {"previous_response_id": response_id}}, id="extra_body-previous"),
+    pytest.param(
+        lambda response_id: {"extra_body": {"prompt_cache_options": {"comparison_response_id": response_id}}},
+        id="extra_body-comparison",
+    ),
+)
+
+
+@pytest.mark.parametrize("located", _TOP_LEVEL_RESPONSE_ID_LOCATIONS)
+@pytest.mark.parametrize("as_handle", (False, True), ids=("bytes", "handle"))
+def test_line_naming_a_refused_response_id_is_rejected_with_its_line_number(located, as_handle):
+    content = VALID_LINE + b"\n\n" + _responses_line(located(_OWN_RESPONSE_ID)) + b"\n" + _responses_line(
+        located(_FOREIGN_RESPONSE_ID)
+    )
+    source = io.BytesIO(content) if as_handle else content
+
+    failure = check_batch_file_upload("batch.jsonl", source, None, refuse_response_id=_refuse_foreign)
+
+    assert failure == BatchFileResponseIdRefused(line_number=4, detail=_REFUSAL_DETAIL)
+    if as_handle:
+        assert source.tell() == 0
+
+
+def test_every_response_id_on_a_line_is_checked_even_when_extra_body_overrides_the_top_level():
+    line = _responses_line(
+        {"previous_response_id": _FOREIGN_RESPONSE_ID, "extra_body": {"previous_response_id": _OWN_RESPONSE_ID}}
+    )
+
+    assert check_batch_file_upload("batch.jsonl", line, None, refuse_response_id=_refuse_foreign) == (
+        BatchFileResponseIdRefused(line_number=1, detail=_REFUSAL_DETAIL)
+    )
+
+
+def test_lines_naming_only_allowed_response_ids_pass_and_non_string_ids_are_not_checked():
+    checked: list[str] = []
+
+    def refuse_nothing(response_id: str) -> str | None:
+        checked.append(response_id)
+        return None
+
+    content = b"\n".join(
+        (
+            VALID_LINE,
+            _responses_line({"previous_response_id": _OWN_RESPONSE_ID}),
+            _responses_line({"previous_response_id": None, "prompt_cache_options": {"comparison_response_id": 7}}),
+            _responses_line({"previous_response_id": "", "extra_body": {"prompt_cache_options": "not an object"}}),
+            json.dumps({"custom_id": "no-body", "method": "POST", "url": "/v1/responses", "body": "text"}).encode(),
+        )
+    )
+
+    assert check_batch_file_upload("batch.jsonl", content, None, refuse_response_id=refuse_nothing) is None
+    assert checked == [_OWN_RESPONSE_ID]
+
+
+def test_a_missing_key_on_an_earlier_line_is_reported_before_a_later_refused_response_id():
+    content = b'{"custom_id": "a", "method": "POST", "body": {}}\n' + _responses_line(
+        {"previous_response_id": _FOREIGN_RESPONSE_ID}
+    )
+
+    assert check_batch_file_upload("batch.jsonl", content, None, refuse_response_id=_refuse_foreign) == (
+        BatchFileMissingLineKey(line_number=1, key="url")
+    )
+
+
+def test_refused_response_id_maps_to_a_403_naming_the_line_and_the_reason():
+    with pytest.raises(ProxyException) as exc_info:
+        raise_batch_file_validation_failure(BatchFileResponseIdRefused(line_number=4, detail=_REFUSAL_DETAIL))
+
+    assert exc_info.value.code == "403"
+    assert exc_info.value.type == "permission_error"
+    assert exc_info.value.param == "file"
+    assert "line 4" in exc_info.value.message
+    assert _REFUSAL_DETAIL in exc_info.value.message
+    assert "not forwarded" in exc_info.value.message
+
+
+@pytest.mark.parametrize("as_handle", (False, True), ids=("bytes", "handle"))
+def test_first_refused_line_keeps_file_line_numbers_past_blank_and_unparseable_lines(as_handle):
+    content = b"\n".join(
+        (
+            _responses_line({"previous_response_id": _OWN_RESPONSE_ID}),
+            b"",
+            b"not json",
+            b"[1, 2]",
+            _responses_line({"extra_body": {"previous_response_id": _FOREIGN_RESPONSE_ID}}),
+        )
+    )
+
+    refused = first_line_naming_a_refused_response_id(io.BytesIO(content) if as_handle else content, _refuse_foreign)
+
+    assert refused == BatchFileResponseIdRefused(line_number=5, detail=_REFUSAL_DETAIL)
+
+
+def test_first_refused_line_is_none_when_every_id_is_allowed():
+    content = _responses_line({"previous_response_id": _OWN_RESPONSE_ID}) + b"\n" + VALID_LINE
+
+    assert first_line_naming_a_refused_response_id(content, _refuse_foreign) is None
+
+
+
+def _line(url: str, body: Mapping[str, object]) -> bytes:
+    return json.dumps({"custom_id": "req", "method": "POST", "url": url, "body": body}).encode()
+
+
+@pytest.mark.parametrize(
+    "line",
+    (
+        pytest.param(
+            _line("/v1/chat/completions", {"model": "m", "messages": [], "previous_response_id": _FOREIGN_RESPONSE_ID}),
+            id="chat-line",
+        ),
+        pytest.param(
+            _line("/v1/embeddings", {"model": "m", "input": "hi", "previous_response_id": _FOREIGN_RESPONSE_ID}),
+            id="embeddings-line",
+        ),
+        pytest.param(
+            _responses_line({"extra_body": {"previous_response_id": _FOREIGN_RESPONSE_ID}}), id="extra-body-at-upload"
+        ),
+    ),
+)
+def test_upload_ignores_ids_the_provider_never_reads(line):
+    assert check_batch_file_upload("batch.jsonl", line, None, refuse_response_id=_refuse_foreign) is None
+
+
+@pytest.mark.parametrize("located", (*_TOP_LEVEL_RESPONSE_ID_LOCATIONS, *_EXTRA_BODY_RESPONSE_ID_LOCATIONS))
+@pytest.mark.parametrize("url", ("/v1/responses", "/v1/responses/"))
+def test_first_refused_line_reads_the_ids_litellm_merges_from_extra_body(located, url):
+    content = VALID_LINE + b"\n" + _line(url, {"model": "m", "input": "hi", **located(_FOREIGN_RESPONSE_ID)})
+
+    assert first_line_naming_a_refused_response_id(content, _refuse_foreign) == BatchFileResponseIdRefused(
+        line_number=2, detail=_REFUSAL_DETAIL
+    )
+
+
+def test_first_refused_line_skips_lines_that_do_not_target_responses():
+    chat_body = {"model": "m", "messages": [], "previous_response_id": _FOREIGN_RESPONSE_ID}
+    content = _line("/v1/chat/completions", chat_body)
+
+    assert first_line_naming_a_refused_response_id(content, _refuse_foreign) is None

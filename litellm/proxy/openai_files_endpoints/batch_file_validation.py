@@ -1,11 +1,12 @@
 import json
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator, Mapping
 from dataclasses import dataclass
 from itertools import chain
 from typing import BinaryIO, Final, NoReturn
+from urllib.parse import urlsplit
 
 from pydantic import TypeAdapter
-from typing_extensions import assert_never
+from typing_extensions import TypeAliasType, assert_never
 
 from litellm.litellm_core_utils.core_helpers import as_str_mapping
 from litellm.proxy._types import ProxyException
@@ -69,6 +70,15 @@ class BatchFileMissingLineKey:
     line_shape: BatchLineShape = BATCH_LINE_SHAPE
 
 
+ResponseIdRefuser = TypeAliasType("ResponseIdRefuser", Callable[[str], str | None])
+
+
+@dataclass(frozen=True, slots=True)
+class BatchFileResponseIdRefused:
+    line_number: int
+    detail: str
+
+
 BatchFileValidationFailure = (
     BatchFileTooLarge
     | BatchFileTooManyRecords
@@ -77,6 +87,7 @@ BatchFileValidationFailure = (
     | BatchFileInvalidJsonLine
     | BatchFileLineNotObject
     | BatchFileMissingLineKey
+    | BatchFileResponseIdRefused
 )
 
 
@@ -96,7 +107,75 @@ def _iter_lines(file_source: bytes | BinaryIO) -> Iterator[bytes]:
     return iter(file_source)
 
 
-def _check_line(line_number: int, raw_line: bytes, line_shape: BatchLineShape) -> BatchFileValidationFailure | None:
+def _comparison_response_id(fields: Mapping[str, object]) -> object:
+    options: Final = as_str_mapping(fields.get("prompt_cache_options"))
+    return None if options is None else options.get("comparison_response_id")
+
+
+def _response_ids_in(fields: Mapping[str, object]) -> tuple[object, ...]:
+    return (fields.get("previous_response_id"), _comparison_response_id(fields))
+
+
+def _targets_responses(url: object) -> bool:
+    return isinstance(url, str) and urlsplit(url).path.rstrip("/").endswith("/responses")
+
+
+def _addressed_response_ids(body: Mapping[str, object], merges_extra_body: bool) -> tuple[str, ...]:
+    """A provider runs a row's top-level ids, while LiteLLM also merges the ``extra_body`` ids over them."""
+    extra_body: Final = as_str_mapping(body.get("extra_body")) if merges_extra_body else None
+    candidates: Final = (*_response_ids_in(body), *(() if extra_body is None else _response_ids_in(extra_body)))
+    return tuple(candidate for candidate in candidates if isinstance(candidate, str) and candidate)
+
+
+def _response_id_refusal_in(
+    body: Mapping[str, object], refuse_response_id: ResponseIdRefuser, merges_extra_body: bool
+) -> str | None:
+    refusals: Final = (
+        refuse_response_id(response_id) for response_id in _addressed_response_ids(body, merges_extra_body)
+    )
+    return next((refusal for refusal in refusals if refusal is not None), None)
+
+
+def _refused_response_id(
+    line_number: int, parsed: Mapping[str, object], refuse_response_id: ResponseIdRefuser, merges_extra_body: bool
+) -> BatchFileResponseIdRefused | None:
+    body: Final = as_str_mapping(parsed.get("body")) if _targets_responses(parsed.get("url")) else None
+    detail: Final = None if body is None else _response_id_refusal_in(body, refuse_response_id, merges_extra_body)
+    return None if detail is None else BatchFileResponseIdRefused(line_number=line_number, detail=detail)
+
+
+def _parsed_object(raw_line: bytes) -> Mapping[str, object] | None:
+    try:
+        return as_str_mapping(_DECODED_LINE.validate_python(json.loads(raw_line)))
+    except (ValueError, RecursionError):
+        return None
+
+
+def _numbered_objects(file_source: bytes | BinaryIO) -> Iterator[tuple[int, Mapping[str, object]]]:
+    candidates: Final = (
+        (line_number, _parsed_object(raw_line))
+        for line_number, raw_line in enumerate(_iter_lines(file_source), start=1)
+        if raw_line.strip()
+    )
+    return ((line_number, parsed) for line_number, parsed in candidates if parsed is not None)
+
+
+def first_line_naming_a_refused_response_id(
+    file_source: bytes | BinaryIO, refuse_response_id: ResponseIdRefuser
+) -> BatchFileResponseIdRefused | None:
+    refusals: Final = (
+        _refused_response_id(line_number, parsed, refuse_response_id, merges_extra_body=True)
+        for line_number, parsed in _numbered_objects(file_source)
+    )
+    return next((refusal for refusal in refusals if refusal is not None), None)
+
+
+def _check_line(
+    line_number: int,
+    raw_line: bytes,
+    line_shape: BatchLineShape,
+    refuse_response_id: ResponseIdRefuser | None,
+) -> BatchFileValidationFailure | None:
     try:
         parsed: Final = as_str_mapping(_DECODED_LINE.validate_python(json.loads(raw_line)))
     except (ValueError, RecursionError):
@@ -104,9 +183,11 @@ def _check_line(line_number: int, raw_line: bytes, line_shape: BatchLineShape) -
     if parsed is None:
         return BatchFileLineNotObject(line_number=line_number)
     missing: Final = next((key for key in line_shape.required_keys if key not in parsed), None)
-    if missing is None:
+    if missing is not None:
+        return BatchFileMissingLineKey(line_number=line_number, key=missing, line_shape=line_shape)
+    if refuse_response_id is None:
         return None
-    return BatchFileMissingLineKey(line_number=line_number, key=missing, line_shape=line_shape)
+    return _refused_response_id(line_number, parsed, refuse_response_id, merges_extra_body=False)
 
 
 def _check_record(
@@ -115,16 +196,18 @@ def _check_record(
     raw_line: bytes,
     line_shape: BatchLineShape,
     max_records: FileUsageLimit | None,
+    refuse_response_id: ResponseIdRefuser | None,
 ) -> BatchFileValidationFailure | None:
     if max_records is not None and record_number > max_records.value:
         return BatchFileTooManyRecords(limit=max_records)
-    return _check_line(line_number, raw_line, line_shape)
+    return _check_line(line_number, raw_line, line_shape, refuse_response_id)
 
 
 def _scan_lines(
     file_source: bytes | BinaryIO,
     line_shape: BatchLineShape,
     max_records: FileUsageLimit | None,
+    refuse_response_id: ResponseIdRefuser | None,
 ) -> BatchFileValidationFailure | None:
     content_lines: Final = (
         (line_number, raw_line)
@@ -135,7 +218,7 @@ def _scan_lines(
     if first_line is None:
         return BatchFileEmpty()
     failures: Final = (
-        _check_record(record_number, line_number, raw_line, line_shape, max_records)
+        _check_record(record_number, line_number, raw_line, line_shape, max_records, refuse_response_id)
         for record_number, (line_number, raw_line) in enumerate(chain((first_line,), content_lines), start=1)
     )
     return next((failure for failure in failures if failure is not None), None)
@@ -147,6 +230,7 @@ def check_batch_file_upload(
     max_batch_file_size_mb: int | None,
     line_shape: BatchLineShape = BATCH_LINE_SHAPE,
     max_records: FileUsageLimit | None = None,
+    refuse_response_id: ResponseIdRefuser | None = None,
 ) -> BatchFileValidationFailure | None:
     if filename is None or not filename.lower().endswith(".jsonl"):
         return BatchFileWrongExtension(filename=filename or "")
@@ -154,7 +238,7 @@ def check_batch_file_upload(
         size_bytes: Final = _file_size_bytes(file_source)
         if size_bytes > max_batch_file_size_mb * _MB:
             return BatchFileTooLarge(size_bytes=size_bytes, limit_mb=max_batch_file_size_mb)
-    scan_failure: Final = _scan_lines(file_source, line_shape, max_records)
+    scan_failure: Final = _scan_lines(file_source, line_shape, max_records, refuse_response_id)
     if not isinstance(file_source, bytes):
         file_source.seek(0)
     return scan_failure
@@ -231,5 +315,23 @@ def raise_batch_file_validation_failure(failure: BatchFileValidationFailure) -> 
                 param=key,
                 code=400,
             )
+        case BatchFileResponseIdRefused():
+            raise _response_id_refused(failure, "The file was not forwarded to the provider.")
         case _:
             assert_never(failure)
+
+
+def _response_id_refused(failure: BatchFileResponseIdRefused, outcome: str) -> ProxyException:
+    return ProxyException(
+        message=(
+            f"Batch input file line {failure.line_number} names a response id this key may not use. "
+            f"{failure.detail} {outcome}"
+        ),
+        type="permission_error",
+        param="file",
+        code=403,
+    )
+
+
+def raise_response_id_refused_at_batch_create(failure: BatchFileResponseIdRefused) -> NoReturn:
+    raise _response_id_refused(failure, "The batch was not created.")

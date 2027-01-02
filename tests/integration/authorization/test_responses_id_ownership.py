@@ -864,3 +864,55 @@ def test_allow_unmanaged_response_id_lifecycle_route_reaches_provider(
         )
         assert all(request.headers["authorization"] == f"Bearer {_API_KEY}" for request in requests), requests
         assert decoy.drain() == (), "The environment fallback deployment received a request"
+
+
+@pytest.mark.parametrize("prefix", ("/v1", "/openai/v1"))
+def test_regression_unmanaged_previous_response_id_inside_extra_body_is_denied(gateway: Gateway, prefix: str) -> None:
+    def respond(request: Request) -> Reply:
+        if request.target == "/v1/models":
+            return _model_discovery_reply()
+        return Reply(body=_response(f"resp_result_{uuid.uuid4().hex}"))
+
+    with wire_server(respond) as wire, gateway.scenario() as scenario:
+        model: Final = _deployment(scenario, wire)
+        team: Final = scenario.team(models=[model])
+        user: Final = scenario.member(team)
+        with _client(gateway, _key(scenario, team, user, model), prefix) as client:
+            _refused(
+                lambda: client.responses.create(
+                    model=model,
+                    input="unmanaged follow-up inside extra_body",
+                    extra_body={"extra_body": {"previous_response_id": f"resp_unmanaged_{uuid.uuid4().hex}"}},
+                ),
+                _UNMANAGED_DETAIL,
+            )
+            assert _contract_requests(wire) == (), "An unmanaged previous_response_id reached the provider"
+
+
+def test_owner_previous_response_id_inside_extra_body_reaches_the_provider_as_its_raw_id(gateway: Gateway) -> None:
+    raw_id: Final = f"resp_owned_{uuid.uuid4().hex}"
+
+    def respond(request: Request) -> Reply:
+        if request.target == "/v1/models":
+            return _model_discovery_reply()
+        assert (request.method, request.target) == ("POST", "/v1/responses")
+        body: Final = _JSON_OBJECT.validate_json(request.body)
+        if body["input"] == "seed owned response":
+            return Reply(body=_response(raw_id))
+        assert body == {"model": _MODEL, "input": "owned follow-up inside extra_body", "previous_response_id": raw_id}
+        return Reply(body=_response(f"resp_result_{uuid.uuid4().hex}"))
+
+    with wire_server(respond) as wire, gateway.scenario() as scenario:
+        model: Final = _deployment(scenario, wire)
+        team: Final = scenario.team(models=[model])
+        user: Final = scenario.member(team)
+        with _client(gateway, _key(scenario, team, user, model), "/v1") as client:
+            seeded: Final = client.responses.create(model=model, input="seed owned response")
+            assert seeded.id != raw_id
+            followed: Final = client.responses.create(
+                model=model,
+                input="owned follow-up inside extra_body",
+                extra_body={"extra_body": {"previous_response_id": seeded.id}},
+            )
+            assert followed.status == "completed", followed.model_dump_json()
+            assert len(_contract_requests(wire)) == 2
