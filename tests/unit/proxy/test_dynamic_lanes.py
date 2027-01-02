@@ -12,7 +12,12 @@ from litellm.proxy.dynamic_lanes import LanePool, lane_routes
 @pytest.mark.parametrize(
     "bad",
     [
+        {"writer_fence": 1},
+        {"backend": "local", "required_replicas": 1},
+        {"backend": "local", "writer_fence": True},
         {"backend": "other"},
+        {"required_replicas": True},
+        {"required_replicas": -1},
         {"levels": {"premium": 0}},
         {"weights": {"team": "missing"}},
         {"default_weight": "unknown"},

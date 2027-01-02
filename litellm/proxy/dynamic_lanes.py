@@ -17,6 +17,7 @@ from typing import Annotated, Final, Literal, TypeAlias
 import anyio
 from fastapi import HTTPException, Request
 from pydantic import BaseModel, ConfigDict, Field, PrivateAttr, TypeAdapter, model_validator
+from redis.asyncio import Redis
 from redis.exceptions import RedisError
 
 from litellm._logging import verbose_proxy_logger
@@ -122,6 +123,8 @@ class LanePool(BaseModel):
     slots: int = Field(ge=1, le=256)
     backend: Literal["local", "redis"] = "local"
     _state: _LocalState = PrivateAttr(default_factory=_LocalState)
+    writer_fence: bool = False
+    required_replicas: int = Field(default=0, ge=0, le=16)
     max_waiting: int = Field(default=64, ge=1, le=256)
     max_waiting_per_caller: int = Field(default=32, ge=1, le=256)
     wait_seconds: int = Field(default=30, ge=1, le=300)
@@ -132,6 +135,8 @@ class LanePool(BaseModel):
 
     @model_validator(mode="after")
     def check_levels(self) -> "LanePool":
+        if self.backend == "local" and (self.writer_fence or self.required_replicas):
+            raise ValueError("Local pools cannot use Redis fencing or replication")
         for value in (self.default_weight, *self.weights.values()):
             if isinstance(value, str) and value not in self.levels:
                 raise ValueError("Unknown dynamic lane level")
@@ -192,6 +197,16 @@ local live, queue, service, pulses = KEYS[1], KEYS[2], KEYS[3], KEYS[4]
 local op, ticket, flow = ARGV[1], ARGV[2], ARGV[3]
 local slots, bound, per_flow = tonumber(ARGV[4]), tonumber(ARGV[5]), tonumber(ARGV[6])
 local lease, timeout = tonumber(ARGV[7]), tonumber(ARGV[8])
+if KEYS[5] and op ~= 'drop' then
+    local permit = redis.call('GET', KEYS[5])
+    local ttl = redis.call('PTTL', KEYS[5])
+    if not permit or ttl < 5000 or ttl > 15000 then return -2 end
+    local node = string.match(redis.call('INFO', 'server'), 'run_id:(%w+)')
+    local replication = redis.call('INFO', 'replication')
+    local lineage = string.match(replication, 'master_replid:(%w+)')
+    if string.match(replication, 'role:(%w+)') ~= 'master'
+        or permit ~= node .. ':' .. lineage then return -2 end
+end
 local clock = redis.call('TIME')
 local now = tonumber(clock[1]) * 1000000 + tonumber(clock[2])
 redis.call('ZREMRANGEBYSCORE', live, '-inf', now)
@@ -333,6 +348,25 @@ async def _renew(change: Operation, owner: asyncio.Task[object]) -> None:
     owner.cancel()
 
 
+_ACK_REPLIES: Final = TypeAdapter(tuple[float | None, bool, int])
+
+
+async def _confirm_replication(cache: RedisCache, live: str, ticket: str, replicas: int) -> None:
+    client: Final = cache.init_async_client()
+    if not isinstance(client, Redis):
+        raise RedisError("Lane replication checks require a single Redis primary")
+    key: Final = cache.check_and_fix_namespace(live)
+    # WAIT only covers writes on this connection. Verify the lease and write a
+    # barrier on that same connection before waiting for replica offsets.
+    async with client.pipeline(transaction=False) as pipe:
+        pipe.zscore(key, ticket)
+        pipe.set(f"{key}:barrier", uuid.uuid4().hex, px=_LEASE_MS)
+        pipe.wait(replicas, 700)  # pyright: ignore[reportUnknownMemberType]  # redis-py leaves WAIT options untyped
+        score, written, count = _ACK_REPLIES.validate_python(await pipe.execute())  # pyright: ignore[reportUnknownMemberType]  # validate untyped pipeline replies here
+    if score is None or not written or count < replicas:
+        raise RuntimeError("Insufficient replicas acknowledged the lane")
+
+
 @asynccontextmanager
 async def admission(
     pool: LanePool, auth: UserAPIKeyAuth, cache: RedisCache, request: Request
@@ -341,7 +375,8 @@ async def admission(
     ticket: Final = f"{flow}:{weight}:{uuid.uuid4().hex}"
     tag: Final = hashlib.sha256(pool.name.encode()).hexdigest()
     fields: Final = ("live", "queue", "service", "pulses")
-    keys: Final = tuple(f"dla:v1:{{{tag}}}:{name}" for name in fields)
+    names: Final = (*fields, "writer") if pool.writer_fence else fields
+    keys: Final = tuple(f"dla:v1:{{{tag}}}:{name}" for name in names)
     run: Final = cache.async_register_script(_SCRIPT)
 
     async def change(op: str) -> int:
@@ -355,9 +390,17 @@ async def admission(
             _LEASE_MS,
             pool.wait_seconds * 1000,
         )
+        started: Final = time.monotonic()
         result: Final = await asyncio.wait_for(run(keys, args), timeout=2)
+        if result == -2:
+            raise RedisError("Redis writer permit unavailable")
         if type(result) is not int:
             raise RuntimeError("Unexpected lane coordination response")
+        granted: Final = result == 1 and op != "drop"
+        if pool.required_replicas and granted:
+            await asyncio.wait_for(_confirm_replication(cache, keys[0], ticket, pool.required_replicas), timeout=1.5)
+        if pool.writer_fence and granted and time.monotonic() - started >= 4:
+            raise RedisError("Redis writer confirmation took too long")
         return result
 
     scope: Final = _SCOPE.get()

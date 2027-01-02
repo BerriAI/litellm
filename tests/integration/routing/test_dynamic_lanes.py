@@ -1,10 +1,12 @@
 import asyncio
+import hashlib
 from pathlib import Path
 from typing import Final
 
 import pytest
 from fastapi import HTTPException, Request
 from integration._support.redis_process import owned_redis
+from redis import Redis
 
 from litellm.caching.redis_cache import RedisCache
 from litellm.proxy._types import UserAPIKeyAuth
@@ -114,6 +116,17 @@ async def test_lost_lease_cancels_stream_owner_after_dispatch_finished(tmp_path:
 
 
 @pytest.mark.asyncio
+async def test_unreplicated_grant_never_dispatches(tmp_path: Path):
+    with owned_redis(tmp_path) as server:
+        cache: Final = RedisCache(host=server.host, port=server.port)
+        pool: Final = LanePool(backend="redis", name="shared", models=["a"], slots=1, required_replicas=1)
+        with pytest.raises(HTTPException) as unavailable:
+            async with admission(pool, UserAPIKeyAuth(), cache, WaitingRequest()):
+                pytest.fail("dispatched without any replica")
+        assert unavailable.value.status_code == 503
+
+
+@pytest.mark.asyncio
 async def test_two_slots_rotate_fractional_shares_then_lend_to_one_caller(tmp_path: Path):
     with owned_redis(tmp_path) as server:
         cache: Final = RedisCache(host=server.host, port=server.port)
@@ -159,3 +172,35 @@ async def test_two_slots_rotate_fractional_shares_then_lend_to_one_caller(tmp_pa
             for task in (*first, *second):
                 task.cancel()
             await asyncio.gather(*first, *second, return_exceptions=True)
+
+
+@pytest.mark.asyncio
+async def test_only_current_writer_with_a_valid_permit_can_admit(tmp_path: Path):
+    with owned_redis(tmp_path) as server, Redis(host=server.host, port=server.port, decode_responses=True) as authority:
+        cache: Final = RedisCache(host=server.host, port=server.port)
+        pool: Final = LanePool(backend="redis", name="shared", models=["a"], slots=1, writer_fence=True)
+        tag: Final = hashlib.sha256(pool.name.encode()).hexdigest()
+        key: Final = f"dla:v1:{{{tag}}}:writer"
+        node: Final = authority.info("server")["run_id"]
+        lineage: Final = authority.info("replication")["master_replid"]
+        permit: Final = f"{node}:{lineage}"
+
+        async def dispatch() -> bool:
+            async with admission(pool, UserAPIKeyAuth(), cache, WaitingRequest()):
+                return True
+
+        async def refused() -> None:
+            with pytest.raises(HTTPException) as blocked:
+                await dispatch()
+            assert blocked.value.status_code == 503
+
+        await refused()
+        authority.set(key, permit)
+        await refused()
+        for marker, ttl in ((permit, 1000), (permit, 30000), ("other:" + lineage, 12000), (node + ":other", 12000)):
+            authority.set(key, marker, px=ttl)
+            await refused()
+        authority.set(key, permit, px=12000)
+        assert await dispatch()
+        authority.delete(key)
+        await refused()
