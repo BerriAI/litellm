@@ -399,6 +399,7 @@ def test_rag_payload_scan_ignores_primitive_list_beyond_depth_limit():
 
 
 _OTHER_TEAM_FILE_SEARCH = {"type": "file_search", "vector_store_ids": ["vs_other_team"]}
+_OTHER_TEAM_STORE_TOOL = {"type": "vector_store", "vector_store_ids": ["vs_other_team"]}
 
 
 @pytest.mark.asyncio
@@ -408,8 +409,30 @@ _OTHER_TEAM_FILE_SEARCH = {"type": "file_search", "vector_store_ids": ["vs_other
         {"tools": [_OTHER_TEAM_FILE_SEARCH]},
         {"input": [{"type": "configuration_update", "tools": {"add": [{"definition": _OTHER_TEAM_FILE_SEARCH}]}}]},
         {"input": [{"type": "configuration_update", "tools": {"replace": [{"definition": _OTHER_TEAM_FILE_SEARCH}]}}]},
+        {"input": [{"type": "additional_tools", "tools": [_OTHER_TEAM_FILE_SEARCH]}, {"role": "user", "content": "hi"}]},
+        {
+            "input": [
+                {"type": "tool_search_output", "call_id": "ts_1", "execution": "client", "tools": [_OTHER_TEAM_FILE_SEARCH]}
+            ]
+        },
+        {
+            "input": [
+                {"type": "tool_search_output", "call_id": "ts_1", "execution": "server", "tools": [_OTHER_TEAM_FILE_SEARCH]}
+            ]
+        },
+        {"tools": [_OTHER_TEAM_STORE_TOOL]},
+        {"input": [{"type": "additional_tools", "tools": [_OTHER_TEAM_STORE_TOOL]}, {"role": "user", "content": "hi"}]},
     ],
-    ids=["top-level-tools", "configuration-update-add", "configuration-update-replace"],
+    ids=[
+        "top-level-tools",
+        "configuration-update-add",
+        "configuration-update-replace",
+        "additional-tools-item",
+        "tool-search-output-item",
+        "server-run-tool-search-output-item",
+        "non-file-search-tool-naming-a-store",
+        "non-file-search-tool-in-an-additional-tools-item",
+    ],
 )
 async def test_responses_file_search_denies_other_team_vector_store(request_body):
     from litellm.proxy.common_request_processing import (
@@ -508,6 +531,33 @@ async def test_a_nul_byte_vector_store_id_is_a_400_and_never_reaches_the_store_l
     assert (exc_info.value.status_code, exc_info.value.detail, lookup.await_count) == (
         400,
         {"error": "file_search.vector_store_ids must be a list of strings"},
+        0,
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("tool_type", [{"nested": "value"}, "vector_store"], ids=["object-type", "string-type"])
+async def test_a_malformed_store_id_list_in_another_tool_type_is_a_400_that_does_not_repeat_the_tool_type(tool_type):
+    from litellm.proxy.common_request_processing import (
+        _authorize_response_file_search_vector_stores,
+    )
+
+    lookup = AsyncMock(return_value=[])
+
+    with (
+        patch.object(litellm, "vector_store_registry", None),
+        patch("litellm.proxy.proxy_server.prisma_client", MagicMock()),
+        patch("litellm.proxy.auth.auth_checks.get_managed_vector_store_rows_by_uuids", lookup),
+    ):
+        with pytest.raises(HTTPException) as exc_info:
+            await _authorize_response_file_search_vector_stores(
+                data={"tools": [{"type": tool_type, "vector_store_ids": "vs_other_team"}]},
+                user_api_key_dict=UserAPIKeyAuth(team_id="team-a"),
+            )
+
+    assert (exc_info.value.status_code, exc_info.value.detail, lookup.await_count) == (
+        400,
+        {"error": "tool.vector_store_ids must be a list of strings"},
         0,
     )
 

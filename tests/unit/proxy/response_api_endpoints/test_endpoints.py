@@ -4520,7 +4520,7 @@ class TestResponsesWSFirstFrameModelAuth:
         assert "vs_granted" in granted.frame
 
     @pytest.mark.asyncio
-    @pytest.mark.parametrize("placement", ["tools", "add", "replace"])
+    @pytest.mark.parametrize("placement", ["tools", "add", "replace", "additional_tools", "tool_search_output"])
     async def test_frame_guard_refuses_a_managed_file_search_store_of_another_team(self, placement: str):
         import base64
         from functools import partial
@@ -4538,11 +4538,16 @@ class TestResponsesWSFirstFrameModelAuth:
             "type": "file_search",
             "vector_store_ids": [base64.urlsafe_b64encode(unified_id.encode()).decode().rstrip("=")],
         }
-        turn: Final = (
-            {"input": "hi", "tools": [file_search]}
-            if placement == "tools"
-            else {"input": [{"type": "configuration_update", "tools": {placement: [{"definition": file_search}]}}]}
-        )
+        turns: Final = {
+            "tools": {"input": "hi", "tools": [file_search]},
+            "additional_tools": {"input": [{"type": "additional_tools", "tools": [file_search]}]},
+            "tool_search_output": {
+                "input": [{"type": "tool_search_output", "call_id": "ts_1", "execution": "client", "tools": [file_search]}]
+            },
+        }
+        turn: Final = turns.get(placement) or {
+            "input": [{"type": "configuration_update", "tools": {placement: [{"definition": file_search}]}}]
+        }
         frame: Final = json.dumps({"type": "response.create", **turn})
         stored_rows: Final = [SimpleNamespace(vector_store_id="uuid-owned", team_id="team-owner")]
         hook: Final = PROXY_LiteLLMManagedFiles(internal_usage_cache=MagicMock(), prisma_client=AsyncMock())

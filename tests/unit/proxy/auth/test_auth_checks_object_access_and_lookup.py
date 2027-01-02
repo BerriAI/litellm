@@ -3685,6 +3685,38 @@ async def test_file_search_inside_additional_tools_input_item_needs_a_vector_sto
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("deny_by_default", [False, True], ids=["legacy", "deny-by-default"])
+@pytest.mark.parametrize(
+    ("key_vector_stores", "denied_by"),
+    [(["KBSTOREA"], _KEY_DENIED), (["KBSTOREB"], None)],
+    ids=["ungranted", "granted"],
+)
+async def test_file_search_loaded_by_a_tool_search_output_input_item_needs_a_vector_store_grant(
+    deny_by_default: bool, key_vector_stores: list[str], denied_by: ProxyErrorTypes | None
+):
+    await _assert_rag_query_outcome(
+        _common_checks_for_rag_query(
+            {"vector_store_deny_by_default": deny_by_default},
+            _virtual_key(object_permission_id="key-permission"),
+            SimpleNamespace(vector_stores=key_vector_stores),
+            request_body={
+                "model": "gpt-4o-mini",
+                "input": [
+                    {"type": "message", "role": "user", "content": "what is in this KB?"},
+                    {
+                        "type": "tool_search_output",
+                        "call_id": "ts_1",
+                        "execution": "client",
+                        "tools": [{"type": "file_search", "vector_store_ids": ["KBSTOREB"]}],
+                    },
+                ],
+            },
+        ),
+        denied_by,
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("deny_by_default", [False, True], ids=["legacy", "deny-by-default"])
 @pytest.mark.parametrize("update_kind", ["add", "replace"])
 @pytest.mark.parametrize(
     ("key_vector_stores", "denied_by"),

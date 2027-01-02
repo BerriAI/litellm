@@ -62,7 +62,7 @@ from litellm.litellm_core_utils.prompt_templates.common_utils import (
     extract_file_metadata,
 )
 from litellm.litellm_core_utils.prompt_templates.factory import gemini_media_source
-from litellm.litellm_core_utils.prompt_templates.file_id_utils import configuration_update_tool_definitions
+from litellm.litellm_core_utils.prompt_templates.file_id_utils import input_tool_definitions
 from litellm.llms.base_llm.files.storage_backend_factory import get_storage_backend
 from litellm.llms.base_llm.files.transformation import BaseFileEndpoints, FileListModelScope
 from litellm.llms.base_llm.managed_resources.isolation import (
@@ -2745,7 +2745,7 @@ class _PROXY_LiteLLMManagedFiles(CustomLogger, BaseFileEndpoints):
         unified_vs_ids: Final = self.get_vector_store_ids_from_file_search_tools(
             [
                 *(tools if isinstance(tools, list) else []),
-                *map(dict, configuration_update_tool_definitions(data.get("input"))),
+                *map(dict, input_tool_definitions(data.get("input"))),
             ]
         )
         if unified_vs_ids:

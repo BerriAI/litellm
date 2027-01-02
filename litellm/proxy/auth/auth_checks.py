@@ -50,7 +50,7 @@ from litellm.litellm_core_utils.access_windows import filter_reserved_deployment
 from litellm.litellm_core_utils.core_helpers import as_str_mapping
 from litellm.litellm_core_utils.dd_tracing import tracer
 from litellm.litellm_core_utils.get_llm_provider_logic import get_llm_provider
-from litellm.litellm_core_utils.prompt_templates.file_id_utils import configuration_update_tool_definitions
+from litellm.litellm_core_utils.prompt_templates.file_id_utils import input_tool_definitions
 from litellm.litellm_core_utils.resource_ownership import is_proxy_admin
 from litellm.litellm_core_utils.routing_common_utils import team_may_use_deployment
 from litellm.litellm_core_utils.safe_json_loads import safe_json_loads
@@ -191,7 +191,6 @@ from litellm.repositories.team_membership_repository import TeamMembershipReposi
 from litellm.repositories.team_repository import TeamRepository
 from litellm.repositories.user_repository import NewUserDefaults, UserRepository, unstored_default_keys
 from litellm.repositories.verification_token_repository import VerificationTokenRepository
-from litellm.responses.additional_tools import additional_tools_in_input
 from litellm.router import Router
 from litellm.router_api import RegistryReader, RouterRegistry
 from litellm.rust_bridge._rust import RateCard, RustDatabaseFailure
@@ -9101,8 +9100,7 @@ def _request_tools(request_body: Mapping[str, object]) -> tuple[object, ...]:
     request_input: Final = request_body.get("input")
     return (
         *_tools(request_body.get("tools")),
-        *additional_tools_in_input(request_input),
-        *configuration_update_tool_definitions(request_input),
+        *input_tool_definitions(request_input),
     )
 
 
@@ -9116,8 +9114,8 @@ def _tool_vector_store_ids(tool: object) -> tuple[str, ...]:
 
 def _strict_requested_vector_store_ids(request_body: Mapping[str, object]) -> tuple[str, ...]:
     """
-    Same fields VectorStoreRegistry.get_vector_store_ids_to_run reads, plus the tools of `additional_tools`
-    input items, but a vector_store_ids that is not a list of strings is a 400 instead of being skipped or
+    Same fields VectorStoreRegistry.get_vector_store_ids_to_run reads, plus the tools that Responses input items
+    declare or load, but a vector_store_ids that is not a list of strings is a 400 instead of being skipped or
     iterated, and tools that are not objects name no store.
     """
     return tuple(
