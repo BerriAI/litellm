@@ -845,6 +845,34 @@ class TestLoggingWorker:
         assert mock_coro.called
 
     @pytest.mark.asyncio
+    async def test_idle_worker_releases_the_last_request_it_logged(self) -> None:
+        class Request:
+            def release(self) -> None:
+                return None
+
+        async def log() -> None:
+            return None
+
+        worker: Final = LoggingWorker()
+
+        def enqueue_request() -> weakref.ref[Request]:
+            request: Final = Request()
+            worker.ensure_initialized_and_enqueue(log(), on_discard=request.release)
+            return weakref.ref(request)
+
+        gc.disable()
+        try:
+            reference: Final = enqueue_request()
+            assert worker._queue is not None
+            await asyncio.wait_for(worker._queue.join(), timeout=5)
+            while worker._running_tasks:
+                await asyncio.sleep(0)
+            assert reference() is None, "the idle worker still holds the last request it logged"
+        finally:
+            gc.enable()
+            await worker.stop()
+
+    @pytest.mark.asyncio
     async def test_clear_queue_with_time_limit(self, logging_worker):
         """Test that clear_queue respects the time limit."""
         # Create several mock coroutines that take time to complete

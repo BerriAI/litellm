@@ -295,6 +295,7 @@ class LoggingWorker:
                     processing_task = asyncio.create_task(self._process_log_task(task, self._sem, queue))
                     self._running_tasks.add(processing_task)
                     processing_task.add_done_callback(self._running_tasks.discard)
+                    del task
                 except Exception:
                     # If task creation fails, release semaphore to prevent deadlock
                     self._sem.release()
