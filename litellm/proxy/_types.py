@@ -733,6 +733,8 @@ class LiteLLMRoutes(enum.Enum):
 
     management_routes = (
         [
+            "/sarvam/text-to-speech/pronunciation-dictionary",
+            "/sarvam/text-to-speech/pronunciation-dictionary/{dict_id}",
             # user
             "/user/new",
             "/management/v1/users/bulk",
