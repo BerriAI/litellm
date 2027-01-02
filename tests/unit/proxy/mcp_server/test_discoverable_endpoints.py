@@ -18014,3 +18014,254 @@ async def test_a_save_that_loses_to_another_sign_in_reuses_the_replica_copy_when
     )
 
     assert (result, server.client_id) == ("reused", "winner")
+
+
+class _SingleUseAsyncRedis(_InMemoryAsyncRedis):
+    async def async_get_cache(self, key: str) -> object:
+        held: Final = self.store.get(key)
+        return None if held is None else held[0]
+
+    async def async_delete_cache(self, key: str) -> object:
+        return self.store.pop(key, None) is not None
+
+
+def _authorization_url_server():
+    return _cimd_oauth_server().model_copy(update={"client_id": "stored-client", "scopes": ["tools.read"]})
+
+
+def _authorization_url_caller(monkeypatch: pytest.MonkeyPatch, user_id: str | None = "key-user-1", allowed: bool = True):
+    """The identity the route admitted, with the credential-write policy answering ``allowed`` for it."""
+    from litellm.proxy._types import UserAPIKeyAuth
+    from litellm.proxy.mcp_server import discoverable_endpoints as endpoints
+
+    caller: Final = UserAPIKeyAuth(user_id=user_id)
+
+    async def policy(_request: object, auth: object, _server_id: str) -> bool:
+        return allowed and auth is caller
+
+    monkeypatch.setattr(endpoints, "can_store_oauth_credential", policy)
+    return caller
+
+
+async def _authorization_url_without_a_browser(monkeypatch: pytest.MonkeyPatch, redis: object, state: str) -> str:
+    from litellm.proxy import proxy_server
+    from litellm.proxy.mcp_server import discoverable_endpoints as endpoints
+
+    monkeypatch.setenv("LITELLM_SALT_KEY", "scope-grant-test-salt")
+    monkeypatch.setattr(proxy_server, "redis_usage_cache", redis)
+    started: Final = await endpoints.upstream_authorization_url(
+        _callback_request_with_cookies(),
+        _authorization_url_server(),
+        "stored-client",
+        "https://proxy.example.com/app/callback",
+        state,
+        "c" * 43,
+        _authorization_url_caller(monkeypatch),
+    )
+    assert started.callback_url == "https://proxy.example.com/callback"
+    return started.url
+
+
+@pytest.mark.asyncio
+async def test_authorization_url_flow_completes_once_with_no_browser_cookie(monkeypatch: pytest.MonkeyPatch) -> None:
+    from urllib.parse import parse_qs, urlsplit
+
+    from litellm.proxy.mcp_server import discoverable_endpoints as endpoints
+
+    redis: Final = _SingleUseAsyncRedis()
+    app_state: Final = "app-state-bound-to-its-browser-session"
+    url: Final = await _authorization_url_without_a_browser(monkeypatch, redis, app_state)
+
+    sent_upstream: Final = parse_qs(urlsplit(url).query)
+    handle: Final = sent_upstream["state"][0]
+    assert url.startswith("https://idp.example.com/authorize?")
+    assert sent_upstream["redirect_uri"] == ["https://proxy.example.com/callback"]
+    assert sent_upstream["code_challenge"] == ["c" * 43]
+    assert sent_upstream["code_challenge_method"] == ["S256"]
+    assert endpoints._is_oauth_state_handle(handle)
+    assert app_state not in url
+    assert all(str(value).startswith("redis_v1:") and app_state not in str(value) for value, _ in redis.store.values())
+
+    first: Final = await endpoints.callback(
+        request=_callback_request_with_cookies(), code="upstream-code", state=handle
+    )
+    replay: Final = await endpoints.callback(
+        request=_callback_request_with_cookies(), code="upstream-code", state=handle
+    )
+
+    returned: Final = urlsplit(first.headers["location"])
+    assert first.status_code == 302
+    assert f"{returned.scheme}://{returned.netloc}{returned.path}" == "https://proxy.example.com/app/callback"
+    assert parse_qs(returned.query)["state"] == [app_state]
+    assert redis.store == {}
+    assert replay.status_code == 400
+    assert "invalid_state" in bytes(replay.body).decode()
+
+
+@pytest.mark.asyncio
+async def test_callback_rejects_a_handle_that_no_authorization_url_flow_stored(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import secrets
+
+    from litellm.proxy.mcp_server import discoverable_endpoints as endpoints
+
+    redis: Final = _SingleUseAsyncRedis()
+    await _authorization_url_without_a_browser(monkeypatch, redis, "app-state-bound-to-its-browser-session")
+
+    response: Final = await endpoints.callback(
+        request=_callback_request_with_cookies(), code="upstream-code", state=secrets.token_urlsafe(32)
+    )
+
+    assert response.status_code == 400
+    assert "invalid_state" in bytes(response.body).decode()
+    assert len(redis.store) == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "redis",
+    [None, _InMemoryAsyncRedis(fail_set=True), _InMemoryAsyncRedis(return_none=True)],
+    ids=["no-redis", "redis-write-raises", "redis-write-unconfirmed"],
+)
+async def test_authorization_url_is_refused_when_the_state_cannot_be_held_server_side(
+    monkeypatch: pytest.MonkeyPatch, redis: _InMemoryAsyncRedis | None
+) -> None:
+    with pytest.raises(HTTPException) as refused:
+        await _authorization_url_without_a_browser(monkeypatch, redis, "app-state-bound-to-its-browser-session")
+
+    assert refused.value.status_code == 503
+    assert "oauth_state_store_unavailable" in str(refused.value.detail)
+
+
+@pytest.mark.asyncio
+async def test_authorization_url_rejects_an_untrusted_redirect_uri(monkeypatch: pytest.MonkeyPatch) -> None:
+    from litellm.proxy import proxy_server
+    from litellm.proxy.mcp_server import discoverable_endpoints as endpoints
+
+    redis: Final = _SingleUseAsyncRedis()
+    monkeypatch.setenv("LITELLM_SALT_KEY", "scope-grant-test-salt")
+    monkeypatch.setattr(proxy_server, "redis_usage_cache", redis)
+
+    with pytest.raises(HTTPException) as refused:
+        await endpoints.upstream_authorization_url(
+            _callback_request_with_cookies(),
+            _authorization_url_server(),
+            "stored-client",
+            "https://attacker.example.net/steal",
+            "app-state-bound-to-its-browser-session",
+            "c" * 43,
+            _authorization_url_caller(monkeypatch),
+        )
+
+    assert refused.value.status_code == 400
+    assert redis.store == {}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("user_id", "allowed"),
+    [("sso-user-42", True), ("sso-user-42", False), (None, True)],
+    ids=["credential-admitted", "credential-may-not-store", "credential-names-no-user"],
+)
+async def test_authorization_url_binds_a_user_bound_server_to_the_admitted_caller_and_never_the_session_cookie(
+    monkeypatch: pytest.MonkeyPatch, user_id: str | None, allowed: bool
+) -> None:
+    from urllib.parse import parse_qs, urlsplit
+
+    from litellm.proxy import proxy_server
+    from litellm.proxy.mcp_server import discoverable_endpoints as endpoints
+    from litellm.types.mcp import MCPAuth
+
+    redis: Final = _SingleUseAsyncRedis()
+    monkeypatch.setenv("LITELLM_SALT_KEY", "scope-grant-test-salt")
+    monkeypatch.setattr(proxy_server, "redis_usage_cache", redis)
+    server: Final = _bridge_server(auth_type=MCPAuth.oauth_delegate, client_id="admin-client", registration_url=None)
+    # The request carries another person's dashboard session and no key header this module reads,
+    # as when the app sent its key in a custom ``litellm_key_header_name`` header.
+    request: Final = _bridge_mock_request(_browser_session_cookie(monkeypatch, "another-signed-in-user"))
+    caller: Final = _authorization_url_caller(monkeypatch, user_id, allowed)
+
+    async def start() -> str:
+        started: Final = await endpoints.upstream_authorization_url(
+            request, server, "ignored", "http://127.0.0.1:60108/callback", "app-state-0123456789", "c" * 43, caller
+        )
+        return started.url
+
+    if user_id is None or not allowed:
+        with pytest.raises(HTTPException) as refused:
+            await start()
+        assert refused.value.status_code == 403
+        assert redis.store == {}
+        return
+
+    url: Final = await start()
+    sealed: Final = endpoints._unseal_oauth_state_from_redis(str(next(iter(redis.store.values()))[0]))
+    assert sealed is not None
+    assert url.startswith("https://provider.com/oauth/authorize?")
+    assert "/sso/key/generate" not in url
+    assert next(iter(redis.store)).endswith(parse_qs(urlsplit(url).query)["state"][0])
+    assert endpoints.decode_state_hash(sealed)["litellm_user_id"] == "sso-user-42"
+
+
+@pytest.mark.asyncio
+async def test_authorization_url_keeps_scopes_for_the_admitted_caller_and_not_the_session_cookie_user(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from litellm.proxy import proxy_server
+    from litellm.proxy.mcp_server import db as mcp_db
+    from litellm.proxy.mcp_server import discoverable_endpoints as endpoints
+
+    redis: Final = _SingleUseAsyncRedis()
+    monkeypatch.setenv("LITELLM_SALT_KEY", "scope-grant-test-salt")
+    monkeypatch.setattr(proxy_server, "redis_usage_cache", redis)
+    monkeypatch.setattr(proxy_server, "prisma_client", MagicMock())
+    looked_up: Final[list[str]] = []
+
+    async def read(_prisma: object, user_id: str, _server_id: str, *, include_invalidated: bool = False) -> None:
+        looked_up.append(user_id)
+
+    monkeypatch.setattr(mcp_db, "get_user_oauth_credential", read)
+    cookie: Final = _browser_session_cookie(monkeypatch, "another-signed-in-user")
+
+    await endpoints.upstream_authorization_url(
+        _callback_request_with_cookies({"token": cookie}),
+        _authorization_url_server(),
+        "stored-client",
+        "https://proxy.example.com/app/callback",
+        "app-state-bound-to-its-browser-session",
+        "c" * 43,
+        _authorization_url_caller(monkeypatch, "key-user-1"),
+    )
+
+    sealed: Final = endpoints._unseal_oauth_state_from_redis(str(next(iter(redis.store.values()))[0]))
+    assert sealed is not None
+    assert looked_up == ["key-user-1"]
+    assert endpoints.decode_state_hash(sealed)["scope_user_id"] == "key-user-1"
+
+
+@pytest.mark.asyncio
+async def test_authorization_url_starts_for_a_server_the_route_admitted_that_is_not_in_the_callers_grants(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A temporary server an admin is still setting up is admitted by the route but appears in no grant list."""
+    from litellm.proxy import proxy_server
+    from litellm.proxy.mcp_server import discoverable_endpoints as endpoints
+
+    redis: Final = _SingleUseAsyncRedis()
+    monkeypatch.setenv("LITELLM_SALT_KEY", "scope-grant-test-salt")
+    monkeypatch.setattr(proxy_server, "redis_usage_cache", redis)
+
+    started: Final = await endpoints.upstream_authorization_url(
+        _callback_request_with_cookies(),
+        _authorization_url_server(),
+        "stored-client",
+        "https://proxy.example.com/app/callback",
+        "app-state-bound-to-its-browser-session",
+        "c" * 43,
+        _authorization_url_caller(monkeypatch, "admin-user", allowed=False),
+    )
+
+    assert started.url.startswith("https://idp.example.com/authorize?")
+    assert len(redis.store) == 1
+

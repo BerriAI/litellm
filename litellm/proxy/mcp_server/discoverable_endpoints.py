@@ -10,6 +10,7 @@ import secrets
 import time
 from collections.abc import AsyncIterator, Callable, Mapping, Sequence
 from contextlib import asynccontextmanager
+from dataclasses import dataclass
 from datetime import datetime, timezone
 from typing import (
     TYPE_CHECKING,
@@ -148,7 +149,7 @@ from litellm.types.mcp import MCPAuth, MCPCredentials
 from litellm.types.mcp_server.mcp_server_manager import MCPServer, MCPTokenEndpointAuthMethod
 
 if TYPE_CHECKING:
-    from litellm.proxy._types import LiteLLM_MCPServerTable
+    from litellm.proxy._types import LiteLLM_MCPServerTable, UserAPIKeyAuth
     from litellm.proxy.mcp_server.db import OAuthCredentialPayload
 
 # TTL cache for upstream OAuth metadata fetched from pass-through MCP servers.
@@ -550,6 +551,7 @@ _OAUTH_STATE_HANDLE_CHARS: Final = (4 * _OAUTH_STATE_HANDLE_BYTES + 2) // 3
 _OAUTH_STATE_HANDLE_ALPHABET: Final = frozenset("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_")
 _BROWSER_COOKIE_BYTES: Final = 4096
 _OAUTH_STATE_REDIS_KEY_PREFIX: Final = "mcp_oauth_state:"
+_OAUTH_STATE_SERVER_SIDE_KEY_PREFIX: Final = "mcp_oauth_server_side_state:"
 _OAUTH_STATE_REDIS_COOKIE_PREFIX: Final = "redis:"
 _OAUTH_STATE_REDIS_COOKIE_SEPARATOR: Final = "."
 _OAUTH_STATE_REDIS_VALUE_PREFIX: Final = "redis_v1:"
@@ -687,41 +689,65 @@ def _unseal_oauth_state_from_redis(stored: str) -> str | None:
     return decrypted.removeprefix(_OAUTH_STATE_REDIS_VALUE_PREFIX)
 
 
-async def _stash_oauth_state_in_redis(relay_state: str, encoded_state: str) -> str | None:
+async def _write_oauth_state_to_redis(redis_key: str, encoded_state: str) -> bool:
     redis_cache: Final = _oauth_state_redis_cache()
     if redis_cache is None:
-        return None
+        return False
     sealed_for_redis: Final = _seal_oauth_state_for_redis(encoded_state)
     sealed_bytes: Final = len(sealed_for_redis.encode())
     if sealed_bytes > _OAUTH_STATE_REDIS_MAX_BYTES:
         verbose_logger.warning(
-            "mcp oauth state: refusing to stash %d-byte sealed state above the %d-byte Redis limit, falling back to cookie",
+            "mcp oauth state: refusing to stash %d-byte sealed state above the %d-byte Redis limit",
             sealed_bytes,
             _OAUTH_STATE_REDIS_MAX_BYTES,
         )
-        return None
-    browser_nonce: Final = secrets.token_urlsafe(_OAUTH_STATE_HANDLE_BYTES)
-    signature: Final = _sign_oauth_state_redis_nonce(relay_state, browser_nonce)
-    if signature is None:
-        return None
+        return False
     try:
         written: Final = await redis_cache.async_set_cache(
-            key=f"{_OAUTH_STATE_REDIS_KEY_PREFIX}{relay_state}:{browser_nonce}",
+            key=redis_key,
             value=sealed_for_redis,
             ttl=_OAUTH_STATE_COOKIE_TTL_SECONDS,
         )
-    except Exception as e:  # noqa: BLE001  # fall back to the stateless cookie if Redis is unreachable
-        verbose_logger.warning("mcp oauth state: redis write failed, falling back to cookie: %s", e)
-        return None
+    except Exception as e:  # noqa: BLE001  # the caller picks the fallback when Redis is unreachable
+        verbose_logger.warning("mcp oauth state: redis write failed: %s", e)
+        return False
     if not written:
-        verbose_logger.warning("mcp oauth state: redis write returned no confirmation, falling back to cookie")
-        return None
+        verbose_logger.warning("mcp oauth state: redis write returned no confirmation")
+        return False
     verbose_logger.info(
         "mcp oauth state: stored %d-byte sealed state in Redis (ttl=%ds)",
         sealed_bytes,
         _OAUTH_STATE_COOKIE_TTL_SECONDS,
     )
+    return True
+
+
+async def _stash_oauth_state_in_redis(relay_state: str, encoded_state: str) -> str | None:
+    browser_nonce: Final = secrets.token_urlsafe(_OAUTH_STATE_HANDLE_BYTES)
+    signature: Final = _sign_oauth_state_redis_nonce(relay_state, browser_nonce)
+    if signature is None:
+        return None
+    if not await _write_oauth_state_to_redis(
+        f"{_OAUTH_STATE_REDIS_KEY_PREFIX}{relay_state}:{browser_nonce}", encoded_state
+    ):
+        return None
     return f"{_OAUTH_STATE_REDIS_COOKIE_PREFIX}{browser_nonce}{_OAUTH_STATE_REDIS_COOKIE_SEPARATOR}{signature}"
+
+
+async def _take_oauth_state_held_server_side(relay_state: str) -> str | None:
+    """Single use: the state goes only to the callback whose delete removed it."""
+    redis_cache: Final = _oauth_state_redis_cache()
+    if redis_cache is None:
+        return None
+    redis_key: Final = f"{_OAUTH_STATE_SERVER_SIDE_KEY_PREFIX}{relay_state}"
+    try:
+        stored: Final = await redis_cache.async_get_cache(key=redis_key)
+        unsealed: Final = _unseal_oauth_state_from_redis(stored) if isinstance(stored, str) else None
+        taken: Final = unsealed is not None and bool(await redis_cache.async_delete_cache(key=redis_key))
+    except Exception as e:  # noqa: BLE001  # Redis fault rejects callback cleanly rather than 500
+        verbose_logger.warning("mcp oauth state: redis read failed, rejecting callback: %s", e)
+        return None
+    return unsealed if taken else None
 
 
 async def _store_oauth_state(
@@ -803,15 +829,17 @@ async def _load_encoded_oauth_state(request: Request, state: str) -> str | None:
         )
         return None
     resolved: Final = _resolve_encoded_oauth_state(request, state)
-    if resolved == state and _is_oauth_state_handle(state):
+    if resolved != state or not _is_oauth_state_handle(state):
+        return resolved
+    held_server_side: Final = await _take_oauth_state_held_server_side(state)
+    if held_server_side is None:
         verbose_logger.warning(
             "mcp oauth callback: no usable state cookie for state=%s... "
             "(cookie not sent, already consumed by an earlier callback, dropped by the browser, "
-            "or authorization server returned a different state)",
+            "or authorization server returned a different state) and no unused server-side state",
             state[:8],
         )
-        return None
-    return resolved
+    return held_server_side
 
 
 def _clear_oauth_state_cookie_unless_retryable(response: Response, request: Request, state: str) -> None:
@@ -1416,6 +1444,41 @@ async def _raise_if_client_is_placeholder(server: MCPServer, client_id: str) -> 
         _raise_if_client_missing(server)
 
 
+def _warn_if_scope_narrowed(selected_scope: str | None, widest_scope: str | None, server_id: str) -> None:
+    if selected_scope == widest_scope:
+        return
+    verbose_logger.warning(
+        "mcp oauth: re-authorizing server %s with a narrower scope than the user's prior grant, since sealing "
+        "the full scope would push the state cookie past the browser's %d-byte limit",
+        server_id,
+        _BROWSER_COOKIE_BYTES,
+    )
+
+
+async def _store_oauth_state_server_side(relay_state: str, encoded_state: str) -> None:
+    if await _write_oauth_state_to_redis(f"{_OAUTH_STATE_SERVER_SIDE_KEY_PREFIX}{relay_state}", encoded_state):
+        return
+    raise HTTPException(
+        status_code=503,
+        detail={
+            "error": "oauth_state_store_unavailable",
+            "error_description": (
+                "Starting an OAuth sign-in without a browser cookie needs Redis to hold the sign-in state. "
+                "Configure general_settings.coordination_redis, a Redis litellm_settings.cache, or REDIS_* env vars, "
+                "or send the browser to this server's authorize endpoint instead."
+            ),
+        },
+    )
+
+
+@dataclass(frozen=True, slots=True)
+class _UpstreamAuthorization:
+    url: str
+    callback_url: str
+    relay_state: str = ""
+    state_cookie: str | None = None
+
+
 async def authorize_with_server(
     request: Request,
     mcp_server: MCPServer,
@@ -1428,6 +1491,97 @@ async def authorize_with_server(
     scope: str | None = None,
     ephemeral_dcr_client: "EphemeralDcrClient | None" = None,
 ) -> RedirectResponse:
+    started: Final = await _start_upstream_authorization(
+        request=request,
+        mcp_server=mcp_server,
+        client_id=client_id,
+        redirect_uri=redirect_uri,
+        state=state,
+        code_challenge=code_challenge,
+        code_challenge_method=code_challenge_method,
+        response_type=response_type,
+        scope=scope,
+        ephemeral_dcr_client=ephemeral_dcr_client,
+        credential_user_id=None,
+    )
+    if isinstance(started, RedirectResponse):
+        return started
+    response: Final = RedirectResponse(started.url)
+    if started.state_cookie is not None:
+        _set_oauth_state_cookie(response, request, started.relay_state, started.state_cookie)
+    return response
+
+
+async def upstream_authorization_url(
+    request: Request,
+    mcp_server: MCPServer,
+    client_id: str,
+    redirect_uri: str,
+    state: str,
+    code_challenge: str,
+    caller: "UserAPIKeyAuth",
+    scope: str | None = None,
+    ephemeral_dcr_client: "EphemeralDcrClient | None" = None,
+) -> "_UpstreamAuthorization":
+    """Start the flow for a caller that holds a gateway credential and sends the person's browser
+    straight to the identity provider. The browser never visits this gateway before ``/callback``,
+    so the sealed state is kept server side instead of in a browser cookie, and the caller is the
+    one that must tie the returned ``state`` to the browser session that started the sign-in.
+
+    ``caller`` is the identity the route already admitted, so the person is the same one whichever
+    header carried the key, and never the one a session cookie on the request names."""
+    denied: Final = HTTPException(
+        status_code=403,
+        detail={
+            "error": "access_denied",
+            "error_description": "this credential cannot start an OAuth sign-in for this MCP server",
+        },
+    )
+    # The route admitted the caller to this server. A server that seals the person into the flow also
+    # needs the caller to be allowed to store that person's credential, as the browser route requires.
+    binding: Final = mcp_server.oauth_identity_binding
+    seals_the_person: Final = (binding is not None and binding.mode == "enforce") or (
+        mcp_server.is_dcr_bridge and mcp_server.is_oauth_delegate
+    )
+    if not caller.user_id or (
+        seals_the_person and not await can_store_oauth_credential(request, caller, mcp_server.server_id)
+    ):
+        raise denied
+    started: Final = await _start_upstream_authorization(
+        request=request,
+        mcp_server=mcp_server,
+        client_id=client_id,
+        redirect_uri=redirect_uri,
+        state=state,
+        code_challenge=code_challenge,
+        code_challenge_method="S256",
+        response_type="code",
+        scope=scope,
+        ephemeral_dcr_client=ephemeral_dcr_client,
+        credential_user_id=caller.user_id,
+    )
+    if isinstance(started, RedirectResponse):
+        raise denied
+    return started
+
+
+async def _start_upstream_authorization(
+    *,
+    request: Request,
+    mcp_server: MCPServer,
+    client_id: str,
+    redirect_uri: str,
+    state: str,
+    code_challenge: str | None,
+    code_challenge_method: str | None,
+    response_type: str | None,
+    scope: str | None,
+    ephemeral_dcr_client: "EphemeralDcrClient | None",
+    credential_user_id: str | None,
+) -> "RedirectResponse | _UpstreamAuthorization":
+    """``credential_user_id`` is the person an already-admitted gateway credential names. When it is
+    set the browser has not visited this gateway, so nothing is read from or written to its cookies."""
+    browser_carries_state: Final = credential_user_id is None
     raise_if_not_oauth2(mcp_server)
     resolved_server: Final = await _server_with_oauth_endpoints(mcp_server, _register_flow_needed_endpoint)
     if not oauth_client_registration_matches(
@@ -1464,7 +1618,7 @@ async def authorize_with_server(
         # flow must run the short-circuit arm; the relay arm is only for clients that
         # registered themselves through the front door and hold their own redirect binding.
         if _dcr_bridge_relays_client_registration(resolved_server) and ephemeral_dcr_client is None:
-            return _redirect_to_upstream_authorize(
+            relayed: Final = _redirect_to_upstream_authorize(
                 mcp_server=resolved_server,
                 client_id=client_id,
                 redirect_uri=redirect_uri,
@@ -1473,6 +1627,11 @@ async def authorize_with_server(
                 code_challenge_method=bridge_method,
                 response_type=response_type,
                 scope=scope,
+            )
+            return (
+                relayed
+                if browser_carries_state
+                else _UpstreamAuthorization(url=relayed.headers["location"], callback_url=redirect_uri)
             )
 
     # Trusted redirect_uri: same-origin, loopback, or ops-allowlisted.
@@ -1487,7 +1646,7 @@ async def authorize_with_server(
     # Seal the authenticated caller into state so the token exchange cannot select another credential owner.
     litellm_user_id: str | None = None
     if enforce_binding or (resolved_server.is_dcr_bridge and resolved_server.is_oauth_delegate):
-        subject: Final = await _resolve_oauth_authorization_user(
+        subject: Final = credential_user_id or await _resolve_oauth_authorization_user(
             request, resolved_server, redirect_uri, state, enforce_binding
         )
         if isinstance(subject, RedirectResponse):
@@ -1500,7 +1659,9 @@ async def authorize_with_server(
         scope or (" ".join(resolved_server.scopes) if resolved_server.scopes else None),
     )
     scope_choices, scope_user_id = (
-        await _managed_authorization_scope(request, resolved_server, initial_scope, litellm_user_id)
+        await _managed_authorization_scope(
+            request, resolved_server, initial_scope, litellm_user_id or credential_user_id
+        )
         if managed_per_user
         else ((initial_scope,), None)
     )
@@ -1528,46 +1689,39 @@ async def authorize_with_server(
         authorization_response_iss_parameter_supported=resolved_server.authorization_response_iss_parameter_supported,
     )
     relay_state: Final = secrets.token_urlsafe(_OAUTH_STATE_HANDLE_BYTES)
-    selected_scope, cookie_value = await _store_oauth_state(
-        request,
-        relay_state,
-        scope_choices,
-        lambda choice: seal_state(managed_scope=choice if managed_per_user else None),
-    )
-    if selected_scope != scope_choices[0]:
-        verbose_logger.warning(
-            "mcp oauth: re-authorizing server %s with a narrower scope than the user's prior grant, since sealing "
-            "the full scope would push the state cookie past the browser's %d-byte limit",
-            resolved_server.server_id,
-            _BROWSER_COOKIE_BYTES,
-        )
-    _refuse_a_cookie_the_browser_drops(request, relay_state, cookie_value, resolved_server.server_id)
 
+    def seal_scope(choice: str | None) -> str:
+        return seal_state(managed_scope=choice if managed_per_user else None)
+
+    selected_scope, state_cookie = (
+        await _store_oauth_state(request, relay_state, scope_choices, seal_scope)
+        if browser_carries_state
+        else (scope_choices[0], None)
+    )
+    if state_cookie is None:
+        await _store_oauth_state_server_side(relay_state, seal_scope(selected_scope))
+    else:
+        _warn_if_scope_narrowed(selected_scope, scope_choices[0], resolved_server.server_id)
+        _refuse_a_cookie_the_browser_drops(request, relay_state, state_cookie, resolved_server.server_id)
+
+    upstream_resource: Final = resolve_upstream_resource(resolved_server)
     params: Final = {
         "client_id": resolved_server.client_id or cimd_client_id or client_id,
         "redirect_uri": f"{request_base_url}/callback",
         "state": relay_state,
         "response_type": response_type or "code",
+        **({"nonce": oauth_nonce} if oauth_nonce else {}),
+        **({"scope": selected_scope} if selected_scope else {}),
+        **({"code_challenge": code_challenge} if code_challenge else {}),
+        **({"code_challenge_method": code_challenge_method} if code_challenge_method else {}),
+        **({"resource": upstream_resource} if upstream_resource else {}),
     }
-    if oauth_nonce:
-        params["nonce"] = oauth_nonce
-    if selected_scope:
-        params["scope"] = selected_scope
-
-    if code_challenge:
-        params["code_challenge"] = code_challenge
-    if code_challenge_method:
-        params["code_challenge_method"] = code_challenge_method
-
-    upstream_resource: Final = resolve_upstream_resource(resolved_server)
-    if upstream_resource:
-        params["resource"] = upstream_resource
-
-    response: Final = RedirectResponse(
-        build_upstream_authorize_url(resolved_server.effective_authorization_url, params)
+    return _UpstreamAuthorization(
+        url=build_upstream_authorize_url(resolved_server.effective_authorization_url, params),
+        callback_url=params["redirect_uri"],
+        relay_state=relay_state,
+        state_cookie=state_cookie,
     )
-    _set_oauth_state_cookie(response, request, relay_state, cookie_value)
-    return response
 
 
 def _token_credential_source(mcp_server: MCPServer) -> CredentialSource:

@@ -168,6 +168,8 @@ if MCP_AVAILABLE:
         LitellmUserRoles,
         MakeMCPServersPublicRequest,
         MCPApprovalStatus,
+        MCPOAuthAuthorizationURL,
+        MCPOAuthAuthorizationURLRequest,
         MCPOAuthUserCredentialRequest,
         MCPOAuthUserCredentialStatus,
         MCPServerUserCredentialListItem,
@@ -262,6 +264,7 @@ if MCP_AVAILABLE:
         update_mcp_server,
     )
     from litellm.proxy.mcp_server.discoverable_endpoints import (  # noqa: F401  # legacy module exports
+        EphemeralDcrClient,
         _raise_if_not_oauth2,  # pyright: ignore[reportPrivateUsage,reportUnusedImport]  # backwards-compatible package export
         authorize_with_server,
         client_supplied_application_type,
@@ -272,6 +275,7 @@ if MCP_AVAILABLE:
         redeem_passthrough_authorization_code,
         register_client_with_server,
         resolve_ephemeral_dcr_client,
+        upstream_authorization_url,
     )
     from litellm.proxy.mcp_server.mcp_catalog import (
         CatalogPreset,
@@ -2893,6 +2897,43 @@ if MCP_AVAILABLE:
         async with global_mcp_server_manager.catalog.operation():
             yield await _get_cached_temporary_mcp_server_or_404(server_id, user_api_key_dict, request)
 
+    async def _authorize_client(
+        request: Request,
+        mcp_server: MCPServer,
+        client_id: str | None,
+        redirect_uri: str,
+        code_challenge: str | None,
+        code_challenge_method: str | None,
+    ) -> tuple[str, EphemeralDcrClient | None]:
+        raise_if_not_oauth2(mcp_server)
+        stored_or_supplied_client_id: Final = mcp_server.client_id or client_id or ""
+        ephemeral_dcr_client: Final = (
+            await resolve_ephemeral_dcr_client(
+                request=request,
+                mcp_server=mcp_server,
+                code_challenge=code_challenge,
+                code_challenge_method=code_challenge_method,
+                redirect_uri=redirect_uri,
+            )
+            if not stored_or_supplied_client_id
+            else None
+        )
+        resolved_client_id: Final = stored_or_supplied_client_id or (
+            ephemeral_dcr_client.client_id if ephemeral_dcr_client else ""
+        )
+        if not resolved_client_id:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail={
+                    "error": "missing_client_id",
+                    "message": (
+                        "No client_id available for this MCP server. "
+                        "Either configure the server with a client_id or supply one in the request."
+                    ),
+                },
+            )
+        return resolved_client_id, ephemeral_dcr_client
+
     @router.get(
         "/server/oauth/{server_id}/authorize",
         openapi_extra=route_category(RouteCategory.AUTH),
@@ -2912,34 +2953,9 @@ if MCP_AVAILABLE:
         scope: str | None = None,
     ):
         async with _oauth_server_operation(server_id, user_api_key_dict, request=request) as mcp_server:
-            raise_if_not_oauth2(mcp_server)
-            # Use the server's stored client_id when the caller doesn't supply one
-            stored_or_supplied_client_id: Final = mcp_server.client_id or client_id or ""
-            ephemeral_dcr_client: Final = (
-                await resolve_ephemeral_dcr_client(
-                    request=request,
-                    mcp_server=mcp_server,
-                    code_challenge=code_challenge,
-                    code_challenge_method=code_challenge_method,
-                    redirect_uri=redirect_uri,
-                )
-                if not stored_or_supplied_client_id
-                else None
+            resolved_client_id, ephemeral_dcr_client = await _authorize_client(
+                request, mcp_server, client_id, redirect_uri, code_challenge, code_challenge_method
             )
-            resolved_client_id: Final = stored_or_supplied_client_id or (
-                ephemeral_dcr_client.client_id if ephemeral_dcr_client else ""
-            )
-            if not resolved_client_id:
-                raise HTTPException(
-                    status_code=status.HTTP_400_BAD_REQUEST,
-                    detail={
-                        "error": "missing_client_id",
-                        "message": (
-                            "No client_id available for this MCP server. "
-                            "Either configure the server with a client_id or supply one in the request."
-                        ),
-                    },
-                )
             return await authorize_with_server(
                 request=request,
                 mcp_server=mcp_server,
@@ -2952,6 +2968,46 @@ if MCP_AVAILABLE:
                 scope=scope,
                 ephemeral_dcr_client=ephemeral_dcr_client,
             )
+
+    @router.post(
+        "/server/oauth/{server_id}/authorize",
+        openapi_extra=route_category(RouteCategory.AUTH),
+        description=(
+            "Start the calling user's OAuth sign-in for an MCP server and return the identity provider's "
+            "authorization URL, for an app that holds the user's gateway credential and opens that URL in "
+            "the user's browser itself. The browser needs no gateway session or cookie. The app must check "
+            "that the state it gets back on its redirect URI belongs to the browser session that started the sign-in."
+        ),
+        dependencies=[Depends(user_api_key_auth)],
+        response_model=MCPOAuthAuthorizationURL,
+    )
+    async def mcp_authorization_url(
+        request: Request,
+        server_id: str,
+        payload: MCPOAuthAuthorizationURLRequest,
+        user_api_key_dict: Annotated[UserAPIKeyAuth, Depends(user_api_key_auth)],
+    ) -> MCPOAuthAuthorizationURL:
+        if not user_api_key_dict.user_id:
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail={"error": "A key that belongs to a user is required to start that user's OAuth sign-in"},
+            )
+        async with _oauth_server_operation(server_id, user_api_key_dict, request=request) as mcp_server:
+            resolved_client_id, ephemeral_dcr_client = await _authorize_client(
+                request, mcp_server, payload.client_id, payload.redirect_uri, payload.code_challenge, "S256"
+            )
+            started: Final = await upstream_authorization_url(
+                request=request,
+                mcp_server=mcp_server,
+                client_id=resolved_client_id,
+                redirect_uri=payload.redirect_uri,
+                state=payload.state,
+                code_challenge=payload.code_challenge,
+                caller=user_api_key_dict,
+                scope=payload.scope,
+                ephemeral_dcr_client=ephemeral_dcr_client,
+            )
+            return MCPOAuthAuthorizationURL(authorization_url=started.url, callback_url=started.callback_url)
 
     @router.post(
         "/server/oauth/{server_id}/token",
