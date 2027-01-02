@@ -2729,10 +2729,10 @@ class BaseLLMHTTPHandler:
         api_base: str | None,
         headers: dict[str, object] | None,
         provider_config: BaseAudioTranscriptionConfig,
-    ) -> tuple[dict, str, dict | bytes | None, dict | None]:
+    ) -> tuple[dict, str, dict | bytes | None, dict | None, float | None]:
         """
         Shared logic for preparing audio transcription requests.
-        Returns: (headers, complete_url, data, files)
+        Returns: (headers, complete_url, data, files, audio_duration)
         """
         # Handle the response based on type
         from litellm.llms.base_llm.audio_transcription.transformation import (
@@ -2780,11 +2780,11 @@ class BaseLLMHTTPHandler:
             additional_args={
                 "complete_input_dict": data or {},
                 "api_base": complete_url,
-                "headers": headers,
+                "headers": {k: v for k, v in headers.items() if k.lower() != "api-subscription-key"},
             },
         )
 
-        return headers, complete_url, data, files
+        return headers, complete_url, data, files, transformed_result.audio_duration
 
     def _transform_audio_transcription_response(
         self,
@@ -2795,6 +2795,7 @@ class BaseLLMHTTPHandler:
         logging_obj: LiteLLMLoggingObj,
         optional_params: Mapping[str, object],
         api_key: str | None,
+        audio_duration: float | None = None,
     ) -> TranscriptionResponse:
         """Shared logic for transforming audio transcription responses."""
         transformed: Final = provider_config.transform_audio_transcription_response_for_request(
@@ -2802,6 +2803,9 @@ class BaseLLMHTTPHandler:
             raw_response=response,
             optional_params=optional_params,
         )
+        if audio_duration is not None:
+            transformed.set_audio_transcription_duration(audio_duration)
+            transformed.report_duration_usage_when_provider_sent_none(audio_duration)
         set_provider_response_headers_in_hidden_params(transformed, response.headers)
         if not provider_config.supports_subtitle_synthesis:
             return transformed
@@ -2865,6 +2869,7 @@ class BaseLLMHTTPHandler:
             complete_url,
             data,
             files,
+            audio_duration,
         ) = self._prepare_audio_transcription_request(
             model=model,
             audio_file=audio_file,
@@ -2889,6 +2894,7 @@ class BaseLLMHTTPHandler:
                 data=data if json_data is None else None,
                 files=files,
                 json=json_data,
+                follow_redirects=False if custom_llm_provider == "sarvam" else None,
                 timeout=timeout,
             )
         except Exception as e:
@@ -2898,6 +2904,7 @@ class BaseLLMHTTPHandler:
             provider_config=provider_config,
             model=model,
             response=response,
+            audio_duration=audio_duration,
             model_response=model_response,
             logging_obj=logging_obj,
             optional_params=optional_params,
@@ -2931,6 +2938,7 @@ class BaseLLMHTTPHandler:
             complete_url,
             data,
             files,
+            audio_duration,
         ) = self._prepare_audio_transcription_request(
             model=model,
             audio_file=audio_file,
@@ -2961,6 +2969,7 @@ class BaseLLMHTTPHandler:
                 data=data if json_data is None else None,
                 files=files,
                 json=json_data,
+                follow_redirects=False if custom_llm_provider == "sarvam" else None,
                 timeout=timeout,
             )
         except Exception as e:
@@ -2970,6 +2979,7 @@ class BaseLLMHTTPHandler:
             provider_config=provider_config,
             model=model,
             response=response,
+            audio_duration=audio_duration,
             model_response=model_response,
             logging_obj=logging_obj,
             optional_params=optional_params,

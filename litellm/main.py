@@ -8295,6 +8295,12 @@ async def amoderation(
 ##### Transcription #######################
 
 
+def _transcription_duration(response: object) -> object:
+    if isinstance(response, TranscriptionResponse) and "audio_transcription_duration" in response.hidden_params:
+        return response.hidden_params["audio_transcription_duration"]
+    return getattr(response, "duration", None)
+
+
 @client
 async def atranscription(
     *args,  # noqa: ANN002  # public SDK wrapper preserves positional call compatibility
@@ -8361,7 +8367,7 @@ async def atranscription(
         # tricks the OpenAI SDK's "best match deserialization" into thinking
         # a plain Transcription is a TranscriptionVerbose/Diarized type.
         if response is not None and not isinstance(response, Coroutine) and file is not None:
-            existing_duration: Final[object] = getattr(response, "duration", None)
+            existing_duration: Final[object] = _transcription_duration(response)
             if existing_duration is None:
                 sync_calculated_duration: Final = calculate_request_duration(file)
                 if sync_calculated_duration is not None:
@@ -8473,16 +8479,19 @@ def transcription(
 
     model_response: Final = litellm.utils.TranscriptionResponse()
 
+    caller_api_key: Final = api_key
+    caller_api_base: Final = api_base or base_url
     model, custom_llm_provider, dynamic_api_key, api_base = get_llm_provider(
         model=model,
         custom_llm_provider=custom_llm_provider,
-        api_base=api_base or base_url,
+        api_base=caller_api_base,
         api_key=api_key,
     )
 
     api_key = dynamic_api_key if dynamic_api_key is not None else api_key
 
-    litellm_params_dict: Final = get_litellm_params(**_REQUEST_KWARGS_ADAPTER.validate_python(kwargs))
+    request_kwargs: Final = _REQUEST_KWARGS_ADAPTER.validate_python(kwargs)
+    litellm_params_dict: Final = get_litellm_params(**request_kwargs)
     configured_base_model: Final = litellm_params_dict.get("base_model")
     pricing_model: Final = (
         configured_base_model.removeprefix(f"{custom_llm_provider}/")
@@ -8698,6 +8707,13 @@ def transcription(
                 timeout=timeout,
             )
     elif provider_config is not None:
+        from litellm.llms.sarvam import speech_api_base
+
+        resolved_base: Final = (
+            speech_api_base(model, caller_api_base, caller_api_key, request_kwargs.get("proxy_server_request"))
+            if custom_llm_provider == "sarvam"
+            else api_base
+        )
         try:
             response = base_llm_http_handler.audio_transcriptions(
                 model=model,
@@ -8714,15 +8730,17 @@ def transcription(
                 timeout=timeout,
                 max_retries=resolved_max_retries,
                 logging_obj=litellm_logging_obj,
-                api_base=api_base,
+                api_base=resolved_base,
                 api_key=api_key,
                 custom_llm_provider=custom_llm_provider,
-                headers={},
+                headers=dict(as_str_mapping(request_kwargs.get("extra_headers")) or {})
+                if custom_llm_provider == "sarvam"
+                else {},
                 provider_config=provider_config,
                 shared_session=shared_session,
             )
         except BaseLLMException as exc:
-            if custom_llm_provider != "gnani":
+            if custom_llm_provider not in ("gnani", "sarvam"):
                 raise
             raise exception_type(model=model, custom_llm_provider=custom_llm_provider, original_exception=exc)
     else:
@@ -8735,7 +8753,7 @@ def transcription(
     # Store duration in _hidden_params for cost calculation without
     # exposing it in the response body (see sync path comment above).
     if not isinstance(response, Coroutine) and (
-        isinstance(response, (Stream, AsyncStream)) or getattr(response, "duration", None) is None
+        isinstance(response, (Stream, AsyncStream)) or _transcription_duration(response) is None
     ):
         calculated_duration: Final = calculate_request_duration(file)
         if isinstance(response, (Stream, AsyncStream)):
@@ -8747,7 +8765,7 @@ def transcription(
             response.set_audio_transcription_duration(calculated_duration)
             response.report_duration_usage_when_provider_sent_none(calculated_duration)
     elif isinstance(response, TranscriptionResponse):
-        response.report_duration_usage_when_provider_sent_none(getattr(response, "duration", None))
+        response.report_duration_usage_when_provider_sent_none(_transcription_duration(response))
 
     return response
 

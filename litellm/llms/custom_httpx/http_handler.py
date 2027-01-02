@@ -2253,6 +2253,7 @@ class HTTPHandler:
         files: dict | RequestFiles | None = None,
         content: _RequestContent | None = None,
         logging_obj: LiteLLMLoggingObject | None = None,
+        follow_redirects: bool | None = None,
     ):
         start_time: Final = time.time()
         try:
@@ -2284,7 +2285,11 @@ class HTTPHandler:
                     files=files,
                     content=request_content,
                 )
-            response: Final = self.client.send(req, stream=stream)
+            response: Final = self.client.send(
+                req,
+                stream=stream,
+                follow_redirects=USE_CLIENT_DEFAULT if follow_redirects is None else follow_redirects,
+            )
             if stream:
                 anchor_handler_to(response, self)
             response.raise_for_status()

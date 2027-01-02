@@ -151,6 +151,7 @@ class AudioTranscriptionRequestData:
     data: dict | bytes
     files: dict | None = None
     content_type: str | None = None
+    audio_duration: float | None = None
 
 
 class BaseAudioTranscriptionConfig(BaseConfig, ABC):
