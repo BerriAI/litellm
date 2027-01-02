@@ -5,6 +5,7 @@ from typing import Final
 
 from litellm.constants import INTERNAL_CALL_ORIGIN_METADATA_KEY, MANAGED_BACKGROUND_RESPONSE_METADATA_KEY
 from litellm.litellm_core_utils.internal_call_metadata import (
+    SPEND_ONLY_TEAM_ID_METADATA_KEY,
     forwarded_internal_call_metadata,
     is_unbilled_non_inference_call,
     is_unbilled_non_inference_call_from_params,
@@ -98,6 +99,33 @@ def test_sanitized_forwardable_metadata_keeps_only_identity_and_always_stamps():
     assert sanitized_forwardable_call_metadata({}, SHADOW_EVAL_ROUTER_CALL_ORIGIN) == {
         INTERNAL_CALL_ORIGIN_METADATA_KEY: SHADOW_EVAL_ROUTER_CALL_ORIGIN
     }
+
+
+async def test_a_detached_sub_call_of_a_header_team_request_never_reaches_that_teams_deployment() -> None:
+    from litellm import Router
+
+    router = Router(
+        model_list=[
+            {"model_name": "sampler", "litellm_params": {"model": "openai/shared", "api_key": "test", "mock_response": "shared"}},
+            {
+                "model_name": "model_name_team-b_1",
+                "litellm_params": {"model": "openai/team-b", "api_key": "test", "mock_response": "team-b"},
+                "model_info": {"team_id": "team-b", "team_public_model_name": "sampler"},
+            },
+        ]
+    )
+    header_team_parent = {"user_api_key_team_id": "team-b", SPEND_ONLY_TEAM_ID_METADATA_KEY: True}
+
+    responses = [
+        await router.acompletion(
+            model="sampler",
+            messages=[{"role": "user", "content": "hi"}],
+            metadata=sanitized_forwardable_call_metadata(header_team_parent, SHADOW_EVAL_ROUTER_CALL_ORIGIN),
+        )
+        for _ in range(3)
+    ]
+
+    assert [response.choices[0].message.content for response in responses] == ["shared"] * 3
 
 
 class TestSubCallMetadataSanitization:

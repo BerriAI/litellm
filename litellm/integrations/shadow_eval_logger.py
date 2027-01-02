@@ -33,7 +33,10 @@ from litellm.constants import INTERNAL_CALL_ORIGIN_METADATA_KEY
 from litellm.integrations.custom_logger import CustomLogger
 from litellm.integrations.websearch_interception.tools import is_web_search_tool_responses
 from litellm.litellm_core_utils.core_helpers import get_litellm_metadata_from_kwargs, independent_snapshot
-from litellm.litellm_core_utils.internal_call_metadata import sanitized_forwardable_call_metadata
+from litellm.litellm_core_utils.internal_call_metadata import (
+    SPEND_ONLY_TEAM_ID_METADATA_KEY,
+    sanitized_forwardable_call_metadata,
+)
 from litellm.litellm_core_utils.llm_judge import (
     default_router_provider,
     extract_text_from_content,
@@ -42,6 +45,7 @@ from litellm.litellm_core_utils.llm_judge import (
 )
 from litellm.litellm_core_utils.model_param_helper import ModelParamHelper
 from litellm.litellm_core_utils.redact_messages import should_redact_message_logging
+from litellm.litellm_core_utils.routing_common_utils import routing_team_id_in
 from litellm.llms.anthropic.common_utils import tool_calls_with_server_tool_calls
 from litellm.llms.base_llm.base_utils import type_to_response_format_param
 from litellm.redis.stores.spend_counters import (
@@ -802,7 +806,7 @@ def _forwarded_team_id(metadata: Mapping[str, object]) -> str | None:
     """The shadowed key's team, the identity the judge call already carries in its metadata
     and the router already selects deployments with. Read here too so the arm choice, which
     happens before the router sees the call, is made under the same team."""
-    team_id: Final = metadata.get("user_api_key_team_id")
+    team_id: Final = routing_team_id_in(metadata)
     return team_id if isinstance(team_id, str) and team_id else None
 
 
@@ -1213,13 +1217,18 @@ class ShadowEvalLogger(CustomLogger):
             if should_redact_message_logging(dict(kwargs)):
                 return
             metadata: Final = payload.get("metadata") or _EMPTY_METADATA
+            team_target: Final = (
+                None
+                if request_metadata.get(SPEND_ONLY_TEAM_ID_METADATA_KEY) is True
+                else metadata.get("user_api_key_team_id")
+            )
             # Each identity the request resolved to is a candidate target; JWT-auth
             # requests carry no key hash but do carry a team and user.
             targets: Final = tuple(
                 (target_type, str(value))
                 for target_type, value in (
                     ("key", metadata.get("user_api_key_hash")),
-                    ("team", metadata.get("user_api_key_team_id")),
+                    ("team", team_target),
                     ("user", metadata.get("user_api_key_user_id")),
                 )
                 if value

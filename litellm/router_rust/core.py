@@ -84,6 +84,7 @@ from litellm.litellm_core_utils.routing_common_utils import (
     format_no_fallback_group_message,
     get_request_team_id,
     is_web_search_request,
+    routing_team_id_in,
     truncate_fallback_error_detail,
 )
 from litellm.litellm_core_utils.routing_groups import validate_routing_strategy
@@ -1178,8 +1179,7 @@ def _listing_team_id(request: Mapping[str, object], team_id: str | None) -> str 
     deployments no team owns."""
     if team_id is not None:
         return team_id
-    metadata: Final = as_str_mapping(request.get("metadata"))
-    written: Final = metadata.get("user_api_key_team_id") if metadata is not None else None
+    written: Final = routing_team_id_in(request.get("metadata"))
     return written if isinstance(written, str) else None
 
 

@@ -7,7 +7,11 @@ from typing import Final
 import pytest
 
 import litellm
-from litellm.proxy.common_utils.semantic_text_index import EmbeddingFailed, SemanticTextIndex, Vector
+from litellm.proxy._types import UserAPIKeyAuth
+from litellm.proxy.common_utils.semantic_text_index import EmbeddingFailed, SemanticTextIndex, Vector, router_embedder
+from litellm.proxy.common_utils.user_api_key_cache import UserApiKeyCache
+from litellm.proxy.utils import ProxyLogging
+from litellm.router import Router
 
 QUERY: Final = "weather query"
 TEXTS: Final = (
@@ -208,3 +212,36 @@ class TestSemanticTextIndex:
         assert scores[1] is None
         assert (QUERY, "cached text", "OVERSIZED text") in embedder.calls
         assert ("OVERSIZED text",) in embedder.calls
+
+
+def _shared_and_team_b_embedder() -> Router:
+    return Router(
+        model_list=[
+            {
+                "model_name": "embed",
+                "litellm_params": {"model": "openai/text-embedding-3-small", "api_key": "<API_KEY>", "mock_response": [1.0, 0.0]},
+            },
+            {
+                "model_name": "model_name_team-b_1",
+                "litellm_params": {"model": "openai/text-embedding-3-large", "api_key": "<API_KEY>", "mock_response": [0.0, 1.0]},
+                "model_info": {"team_id": "team-b", "team_public_model_name": "embed"},
+            },
+        ],
+        num_retries=0,
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("caller", "vector"),
+    [
+        (UserAPIKeyAuth(api_key="hashed-teamless-key").model_copy(update={"mcp_passthrough_team_id": "team-b"}), (1.0, 0.0)),
+        (UserAPIKeyAuth(api_key="hashed-team-b-key", team_id="team-b"), (0.0, 1.0)),
+    ],
+    ids=["trusted-header-team-embeds-on-the-shared-deployment", "team-b-key-embeds-on-its-own-deployment"],
+)
+async def test_a_search_embedding_routes_by_the_callers_own_team(caller: UserAPIKeyAuth, vector: Vector) -> None:
+    embedder: Final = router_embedder(_shared_and_team_b_embedder(), "embed", caller, ProxyLogging(UserApiKeyCache()))
+
+    assert [await embedder(("note",)) for _ in range(3)] == [(vector,)] * 3
+

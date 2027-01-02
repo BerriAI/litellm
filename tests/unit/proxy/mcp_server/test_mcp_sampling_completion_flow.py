@@ -8,11 +8,14 @@ through the proxy router / guardrails, and the end-to-end
 """
 
 from types import SimpleNamespace
+from typing import Final
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 from mcp.types import CreateMessageResult, ErrorData
 
+from litellm import Router
+from litellm.proxy._types import UserAPIKeyAuth
 from litellm.proxy.mcp_server.sampling_handler import (
     _build_completion_kwargs,
     _run_guardrails_and_call_llm,
@@ -247,6 +250,107 @@ class TestHandleSamplingCreateMessagePipeline:
 
         assert isinstance(result, ErrorData)
         assert "kaboom" in result.message
+
+
+def _shared_and_team_b_router(*, shared_fails: bool) -> Router:
+    return Router(
+        model_list=[
+            {
+                "model_name": "sampler",
+                "litellm_params": {
+                    "model": "openai/shared-model",
+                    "api_key": "test",
+                    "mock_response": Exception("shared deployment down") if shared_fails else "shared",
+                    "order": 1,
+                },
+            },
+            {
+                "model_name": "model_name_team-b_1",
+                "litellm_params": {
+                    "model": "openai/team-b-model",
+                    "api_key": "test",
+                    "mock_response": "team-b",
+                    "order": 2,
+                },
+                "model_info": {"team_id": "team-b", "team_public_model_name": "sampler"},
+            },
+        ],
+        num_retries=0,
+    )
+
+
+def _shared_failover_and_team_b_router() -> Router:
+    return Router(
+        model_list=[
+            {
+                "model_name": "sampler",
+                "litellm_params": {
+                    "model": "openai/shared-model",
+                    "api_key": "test",
+                    "mock_response": Exception("shared deployment down"),
+                    "order": 1,
+                },
+            },
+            {
+                "model_name": "sampler",
+                "litellm_params": {"model": "openai/shared-backup", "api_key": "test", "mock_response": "shared-backup", "order": 2},
+            },
+            {
+                "model_name": "model_name_team-b_1",
+                "litellm_params": {"model": "openai/team-b-model", "api_key": "test", "mock_response": "team-b"},
+                "model_info": {"team_id": "team-b", "team_public_model_name": "sampler"},
+            },
+        ],
+        num_retries=0,
+        disable_cooldowns=True,
+    )
+
+
+def _teamless_auth_with_trusted_header_team() -> UserAPIKeyAuth:
+    return UserAPIKeyAuth(api_key="hashed-teamless-key").model_copy(update={"mcp_passthrough_team_id": "team-b"})
+
+
+async def _sample_through_router(auth: UserAPIKeyAuth, router: Router) -> tuple[str, object]:
+    kwargs: Final = await _build_completion_kwargs(
+        params=_params(), model="sampler", user_api_key_auth=auth, raw_headers=None, client_ip=None
+    )
+    spend_team: Final = kwargs["metadata"]["user_api_key_team_id"]
+    response: Final = await router.acompletion(**kwargs)
+    return response.choices[0].message.content, spend_team
+
+
+class TestTrustedPassthroughTeamHeaderRouting:
+    async def test_header_team_labels_spend_but_never_routes_to_that_teams_deployment(self) -> None:
+        auth: Final = _teamless_auth_with_trusted_header_team()
+        router: Final = _shared_and_team_b_router(shared_fails=False)
+
+        results: Final = [await _sample_through_router(auth, router) for _ in range(5)]
+
+        assert results == [("shared", "team-b")] * 5
+
+    async def test_header_team_deployment_stays_out_of_failover_when_shared_deployment_fails(self) -> None:
+        auth: Final = _teamless_auth_with_trusted_header_team()
+
+        with pytest.raises(Exception, match="shared deployment down"):
+            await _sample_through_router(auth, _shared_and_team_b_router(shared_fails=True))
+
+    async def test_header_team_fails_over_to_the_next_shared_order_like_a_teamless_key(self) -> None:
+        router: Final = _shared_failover_and_team_b_router()
+        teamless: Final = UserAPIKeyAuth(api_key="hashed-teamless-key")
+
+        with_header: Final = [await _sample_through_router(_teamless_auth_with_trusted_header_team(), router) for _ in range(3)]
+        without_header: Final = [await _sample_through_router(teamless, router) for _ in range(3)]
+
+        assert with_header == [("shared-backup", "team-b")] * 3
+        assert without_header == [("shared-backup", None)] * 3
+
+    async def test_member_key_of_the_team_still_reaches_its_private_deployment(self) -> None:
+        auth: Final = UserAPIKeyAuth(api_key="hashed-team-b-key", team_id="team-b")
+        router: Final = _shared_and_team_b_router(shared_fails=False)
+
+        results: Final = [await _sample_through_router(auth, router) for _ in range(5)]
+
+        assert results == [("team-b", "team-b")] * 5
 
 
 if __name__ == "__main__":

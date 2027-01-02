@@ -18,6 +18,7 @@ from litellm.exceptions import BadRequestError
 from litellm.litellm_core_utils.core_helpers import as_object_list, as_str_mapping
 from litellm.litellm_core_utils.get_llm_provider_logic import get_llm_provider
 from litellm.litellm_core_utils.get_model_cost_map import GetModelCostMap
+from litellm.litellm_core_utils.internal_call_metadata import SPEND_ONLY_TEAM_ID_METADATA_KEY
 from litellm.litellm_core_utils.sensitive_data_masker import mask_sensitive_structure
 from litellm.llms.sagemaker.common_utils import deployment_inference_component
 from litellm.secret_managers.main import str_to_bool
@@ -184,13 +185,21 @@ def team_may_use_deployment(owner_team_id: object, team_id: str | None) -> bool:
     return owner_team_id is None or owner_team_id == team_id
 
 
+def routing_team_id_in(bucket: object) -> object:
+    """A metadata bucket's ``user_api_key_team_id``, unless the proxy marked it a spend-only label, which is not the
+    caller's team."""
+    metadata: Final = as_str_mapping(bucket)
+    if metadata is None or metadata.get(SPEND_ONLY_TEAM_ID_METADATA_KEY) is True:
+        return None
+    return metadata.get("user_api_key_team_id")
+
+
 def get_request_team_id(request_kwargs: Mapping[str, object] | None) -> str | None:
     """The caller's team id, from whichever metadata bucket this surface writes to."""
     if request_kwargs is None:
         return None
     for bucket_name in ("metadata", "litellm_metadata"):
-        bucket = request_kwargs.get(bucket_name)
-        team_id = bucket.get("user_api_key_team_id") if isinstance(bucket, Mapping) else None
+        team_id = routing_team_id_in(request_kwargs.get(bucket_name))
         if isinstance(team_id, str) and team_id:
             return team_id
     return None

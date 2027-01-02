@@ -105,7 +105,10 @@ from litellm.litellm_core_utils.initialize_dynamic_callback_params import (
     is_callback_env_reference,
     iter_client_callback_metadata_dicts,
 )
-from litellm.litellm_core_utils.internal_call_metadata import MODEL_ACCESS_GROUP_METADATA_KEY
+from litellm.litellm_core_utils.internal_call_metadata import (
+    MODEL_ACCESS_GROUP_METADATA_KEY,
+    SPEND_ONLY_TEAM_ID_METADATA_KEY,
+)
 from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLoggingObj
 from litellm.litellm_core_utils.redact_messages import is_redacted_no_log_call, redacts_no_log_request
 from litellm.litellm_core_utils.safe_json_loads import safe_json_loads, safe_json_loads_value
@@ -3151,6 +3154,14 @@ class LiteLLMProxyRequestSetup:
         return own_api_key
 
     @staticmethod
+    def spend_only_team_label(user_api_key_dict: UserAPIKeyAuth) -> Mapping[str, bool]:
+        """Marks request metadata whose ``user_api_key_team_id`` came from the trusted MCP team header, so routing
+        reads it as no team."""
+        if user_api_key_dict.team_id or not user_api_key_dict.mcp_passthrough_team_id:
+            return MappingProxyType({})
+        return MappingProxyType({SPEND_ONLY_TEAM_ID_METADATA_KEY: True})
+
+    @staticmethod
     def get_sanitized_user_information_from_key(
         user_api_key_dict: UserAPIKeyAuth,
     ) -> StandardLoggingUserAPIKeyMetadata:
@@ -3318,7 +3329,9 @@ class LiteLLMProxyRequestSetup:
             data[_metadata_variable_name] = {  # rebind-ok: sanitize the legacy request metadata before trusted stamping
                 key: value for key, value in incoming_metadata.items() if key not in protected_keys
             }
-        data[_metadata_variable_name].update(user_api_key_logged_metadata)
+        data[_metadata_variable_name].update(
+            {**user_api_key_logged_metadata, **LiteLLMProxyRequestSetup.spend_only_team_label(user_api_key_dict)}
+        )
         data[_metadata_variable_name]["user_api_key"] = LiteLLMProxyRequestSetup.get_logged_api_key(user_api_key_dict)
 
         # Key-owned agent_id for spend attribution; keep existing (e.g. from header) if key has none

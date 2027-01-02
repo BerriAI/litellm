@@ -82,6 +82,7 @@ The ``user_api_key`` prefix is load-bearing, not cosmetic: when a request carrie
 copies a key across only when ``user_api_key`` appears in its name."""
 
 _USER_API_KEY_AUTH_KEY: Final = "user_api_key_auth"
+SPEND_ONLY_TEAM_ID_METADATA_KEY: Final = "user_api_key_team_id_is_spend_label"
 
 FORWARDABLE_IDENTITY_METADATA_KEYS: Final = frozenset(
     {
@@ -92,6 +93,7 @@ FORWARDABLE_IDENTITY_METADATA_KEYS: Final = frozenset(
         "user_api_key_org_id",
         "user_api_key_user_id",
         "user_api_key_end_user_id",
+        SPEND_ONLY_TEAM_ID_METADATA_KEY,
         _USER_API_KEY_AUTH_KEY,
     }
 )
