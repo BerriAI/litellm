@@ -365,6 +365,7 @@ def _prisma_client_passthrough_managed() -> MagicMock:
     pc.db.litellm_managedobjecttable.find_first = AsyncMock(return_value=None)
     pc.db.litellm_managedobjecttable.upsert = AsyncMock(return_value=None)
     pc.db.litellm_managedobjecttable.update = AsyncMock(return_value=None)
+    pc.db.litellm_managedobjecttable.delete = AsyncMock(return_value=None)
     return pc
 
 def _managed_files_hook(store_side_effect: Any = None) -> MagicMock:
@@ -1793,6 +1794,9 @@ def _prisma_with_list(file_rows=None, batch_rows=None) -> MagicMock:
         prefix = prefix.get("startswith")
         if prefix is not None:
             rows = [r for r in rows if str(getattr(r, "model_object_id", "") or "").startswith(prefix)]
+        purpose = (where or {}).get("file_purpose")
+        if purpose is not None:
+            rows = [r for r in rows if getattr(r, "file_purpose", None) == purpose]
         return rows if take is None else rows[:take]
 
     if file_rows is not None:
@@ -2235,3 +2239,487 @@ class TestListPassthroughIdsFromDb:
         where = pc.db.litellm_managedobjecttable.find_many.call_args.kwargs["where"]
         assert where["model_object_id"] == {"startswith": "passthrough:azure:"}
         assert pc.db.litellm_managedobjecttable.find_many.await_count == 1
+
+
+RAW_CHAT_COMPLETION_ID = "chatcmpl-0123456789abcdef"
+
+
+def _chat_completion_stream_bytes(raw_id: str = RAW_CHAT_COMPLETION_ID, include_empty_preamble: bool = False) -> bytes:
+    chunks: list[str] = []
+    if include_empty_preamble:
+        chunks.append(
+            json.dumps(
+                {
+                    "id": "",
+                    "object": "",
+                    "created": 0,
+                    "model": "",
+                    "choices": [],
+                    "prompt_filter_results": [],
+                }
+            )
+        )
+    chunks.append(
+        json.dumps(
+            {
+                "id": raw_id,
+                "object": "chat.completion.chunk",
+                "created": 1734320000,
+                "model": "gpt-4.1",
+                "choices": [{"index": 0, "delta": {"role": "assistant", "content": ""}, "finish_reason": None}],
+            }
+        )
+    )
+    chunks.append(
+        json.dumps(
+            {
+                "id": raw_id,
+                "object": "chat.completion.chunk",
+                "created": 1734320000,
+                "model": "gpt-4.1",
+                "choices": [{"index": 0, "delta": {"content": "secret"}, "finish_reason": "stop"}],
+            }
+        )
+    )
+    return b"".join(f"data: {chunk}\n\n".encode() for chunk in chunks) + b"data: [DONE]\n\n"
+
+
+def _chat_completion_stream_ids(sse: bytes) -> list[str]:
+    ids: list[str] = []
+    for line in sse.decode().splitlines():
+        if not line.startswith("data:"):
+            continue
+        payload = line[len("data:") :].strip()
+        if payload == "[DONE]":
+            continue
+        event = json.loads(payload)
+        if event.get("id"):
+            ids.append(event["id"])
+    return ids
+
+
+def _fake_chat_completion_row(
+    unified_id: str,
+    created_by: str = "user-1",
+    team_id: str = "team-1",
+    metadata: dict[str, Any] | None = None,
+) -> MagicMock:
+    row = MagicMock()
+    row.unified_object_id = unified_id
+    row.created_by = created_by
+    row.team_id = team_id
+    row.file_object = {
+        "id": "chatcmpl-raw-should-be-overwritten",
+        "object": "chat.completion",
+        "created": 1734320000,
+        "model": "gpt-4.1",
+        "choices": [{"index": 0, "message": {"role": "assistant", "content": "secret"}, "finish_reason": "stop"}],
+        **({"metadata": metadata} if metadata is not None else {}),
+    }
+    row.file_purpose = "chat_completion"
+    payload = decode(unified_id)
+    row.model_object_id = f"passthrough:{payload.provider}:{payload.raw_provider_id}" if payload is not None else None
+    row.created_at = datetime.datetime(2025, 1, 1, tzinfo=datetime.timezone.utc)
+    return row
+
+
+@pytest.mark.usefixtures("_drain_logging_worker", "_vcr_outcome_gate")
+class TestStoredChatCompletionsManagedIds:
+    """Stored OpenAI / Azure chat completions (``store: true``) are isolated per owner."""
+
+    @pytest.mark.asyncio
+    async def test_create_with_store_true_mints_managed_id_and_persists_metadata(self):
+        pc = _prisma_client_passthrough_managed()
+        body = {
+            "id": RAW_CHAT_COMPLETION_ID,
+            "object": "chat.completion",
+            "created": 1734320000,
+            "model": "gpt-4.1",
+            "choices": [{"index": 0, "message": {"role": "assistant", "content": "hi"}, "finish_reason": "stop"}],
+        }
+
+        result = await rewrite_response_ids(
+            provider="openai",
+            method="POST",
+            route="/openai/v1/chat/completions",
+            body=body,
+            user_api_key_dict=_user_passthrough_managed("user-a", "team-a"),
+            prisma_client=pc,
+            managed_files_hook=None,
+            request_body={"model": "gpt-4.1", "store": True, "metadata": {"env": "prod"}},
+        )
+
+        assert result is not body
+        payload = decode(str(result["id"]))
+        assert payload is not None
+        assert payload.provider == "openai"
+        assert payload.raw_provider_id == RAW_CHAT_COMPLETION_ID
+        pc.db.litellm_managedobjecttable.upsert.assert_awaited_once()
+        created = pc.db.litellm_managedobjecttable.upsert.await_args.kwargs["data"]["create"]
+        assert created["file_purpose"] == "chat_completion"
+        assert created["model_object_id"] == f"passthrough:openai:{RAW_CHAT_COMPLETION_ID}"
+        assert created["created_by"] == "user-a"
+        assert created["team_id"] == "team-a"
+        stored_snapshot = json.loads(created["file_object"])
+        assert stored_snapshot["model"] == "gpt-4.1"
+        assert stored_snapshot["metadata"] == {"env": "prod"}
+        # Response returned to the client is not mutated with extra request keys.
+        assert "metadata" not in result
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "request_body",
+        [
+            None,
+            {"model": "gpt-4.1", "messages": [{"role": "user", "content": "hi"}]},
+            {"model": "gpt-4.1", "store": False},
+            {"model": "gpt-4.1", "store": "true"},
+        ],
+    )
+    async def test_create_without_store_true_leaves_body_unchanged(self, request_body: dict[str, object] | None):
+        pc = _prisma_client_passthrough_managed()
+        body = {"id": RAW_CHAT_COMPLETION_ID, "object": "chat.completion", "model": "gpt-4.1"}
+
+        result = await rewrite_response_ids(
+            provider="openai",
+            method="POST",
+            route="/openai/v1/chat/completions",
+            body=body,
+            user_api_key_dict=_user_passthrough_managed(),
+            prisma_client=pc,
+            managed_files_hook=None,
+            request_body=request_body,
+        )
+
+        assert result is body
+        pc.db.litellm_managedobjecttable.upsert.assert_not_awaited()
+        pc.db.litellm_managedobjecttable.find_first.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    async def test_azure_create_with_store_true_mints_azure_scoped_id(self):
+        pc = _prisma_client_passthrough_managed()
+        body = {"id": RAW_CHAT_COMPLETION_ID, "object": "chat.completion", "model": "gpt-4.1"}
+
+        result = await rewrite_response_ids(
+            provider="azure",
+            method="POST",
+            route="/azure/openai/chat/completions",
+            body=body,
+            user_api_key_dict=_user_passthrough_managed("user-az", "team-az"),
+            prisma_client=pc,
+            managed_files_hook=None,
+            request_body={"model": "gpt-4.1", "store": True},
+        )
+
+        payload = decode(str(result["id"]))
+        assert payload is not None
+        assert payload.provider == "azure"
+        assert payload.raw_provider_id == RAW_CHAT_COMPLETION_ID
+        created = pc.db.litellm_managedobjecttable.upsert.await_args.kwargs["data"]["create"]
+        assert created["model_object_id"] == f"passthrough:azure:{RAW_CHAT_COMPLETION_ID}"
+        assert created["file_purpose"] == "chat_completion"
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("chunk_size", [1, 7, 4096])
+    async def test_streamed_create_with_store_true_mints_and_rewrites_all_chunks(self, chunk_size: int):
+        pc = _prisma_client_passthrough_managed()
+        payload_bytes = _chat_completion_stream_bytes()
+
+        output = await _collect(
+            rewrite_streamed_response_ids(
+                stream=_chunks(payload_bytes, chunk_size),
+                provider="openai",
+                method="POST",
+                route="/openai/v1/chat/completions",
+                user_api_key_dict=_user_passthrough_managed("user-a", "team-a"),
+                prisma_client=pc,
+                request_body={"model": "gpt-4.1", "stream": True, "store": True, "metadata": {"tag": "v1"}},
+            )
+        )
+
+        pc.db.litellm_managedobjecttable.upsert.assert_awaited_once()
+        created = pc.db.litellm_managedobjecttable.upsert.await_args.kwargs["data"]["create"]
+        assert created["file_purpose"] == "chat_completion"
+        assert created["model_object_id"] == f"passthrough:openai:{RAW_CHAT_COMPLETION_ID}"
+        assert created["created_by"] == "user-a"
+        assert created["team_id"] == "team-a"
+        stored = json.loads(created["file_object"])
+        assert stored["object"] == "chat.completion"
+        assert stored["model"] == "gpt-4.1"
+        assert stored["metadata"] == {"tag": "v1"}
+        managed_id = created["unified_object_id"]
+        assert RAW_CHAT_COMPLETION_ID.encode() not in output
+        assert _chat_completion_stream_ids(output) == [managed_id, managed_id]
+        assert output == _chat_completion_stream_bytes(managed_id)
+
+    @pytest.mark.asyncio
+    async def test_streamed_create_with_leading_empty_id_chunk_still_rewrites(self):
+        """Azure OpenAI emits an initial prompt-filter chunk with id=''; minting
+        must wait for the first chunk carrying a ``chatcmpl-`` id."""
+        pc = _prisma_client_passthrough_managed()
+        payload_bytes = _chat_completion_stream_bytes(include_empty_preamble=True)
+
+        output = await _collect(
+            rewrite_streamed_response_ids(
+                stream=_chunks(payload_bytes, 19),
+                provider="azure",
+                method="POST",
+                route="/azure/openai/chat/completions",
+                user_api_key_dict=_user_passthrough_managed("user-az", "team-az"),
+                prisma_client=pc,
+                request_body={"model": "gpt-4.1", "stream": True, "store": True},
+            )
+        )
+
+        pc.db.litellm_managedobjecttable.upsert.assert_awaited_once()
+        managed_id = pc.db.litellm_managedobjecttable.upsert.await_args.kwargs["data"]["create"]["unified_object_id"]
+        assert decode(managed_id).provider == "azure"  # type: ignore[union-attr]
+        assert RAW_CHAT_COMPLETION_ID.encode() not in output
+        assert _chat_completion_stream_ids(output) == [managed_id, managed_id]
+        assert output == _chat_completion_stream_bytes(managed_id, include_empty_preamble=True)
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("request_body", [None, {"model": "gpt-4.1", "stream": True, "store": False}])
+    async def test_streamed_create_without_store_true_relays_untouched(self, request_body: dict[str, object] | None):
+        pc = _prisma_client_passthrough_managed()
+        payload_bytes = _chat_completion_stream_bytes()
+
+        output = await _collect(
+            rewrite_streamed_response_ids(
+                stream=_chunks(payload_bytes, 11),
+                provider="openai",
+                method="POST",
+                route="/openai/v1/chat/completions",
+                user_api_key_dict=_user_passthrough_managed(),
+                prisma_client=pc,
+                request_body=request_body,
+            )
+        )
+
+        assert output == payload_bytes
+        pc.db.litellm_managedobjecttable.upsert.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "path_suffix",
+        ["", "/messages"],
+    )
+    async def test_path_rewrite_resolves_owned_and_blocks_other_tenant(self, path_suffix: str):
+        from fastapi import HTTPException
+
+        managed_id = encode("openai", "u-chat", RAW_CHAT_COMPLETION_ID)
+        row = _fake_chat_completion_row(managed_id, created_by="user-a", team_id="team-a")
+        pc = _prisma_client_passthrough_managed()
+        pc.db.litellm_managedobjecttable.find_first = AsyncMock(return_value=row)
+
+        resolved = await rewrite_path_ids(
+            f"/openai/v1/chat/completions/{managed_id}{path_suffix}",
+            "openai",
+            _user_passthrough_managed("user-a", "team-a"),
+            pc,
+            None,
+        )
+        assert resolved == f"/openai/v1/chat/completions/{RAW_CHAT_COMPLETION_ID}{path_suffix}"
+
+        with pytest.raises(HTTPException) as exc_info:
+            await rewrite_path_ids(
+                f"/openai/v1/chat/completions/{managed_id}{path_suffix}",
+                "openai",
+                _user_passthrough_managed("user-b", "team-b"),
+                pc,
+                None,
+            )
+        assert exc_info.value.status_code == 403
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "path_suffix",
+        ["", "/messages"],
+    )
+    async def test_raw_chatcmpl_id_guard_blocks_other_tenant_before_upstream(self, path_suffix: str):
+        from fastapi import HTTPException
+
+        managed_id = encode("openai", "u-victim", RAW_CHAT_COMPLETION_ID)
+        victim_row = _fake_chat_completion_row(managed_id, created_by="victim", team_id="victim-team")
+        pc = _prisma_client_passthrough_managed()
+        pc.db.litellm_managedobjecttable.find_first = AsyncMock(return_value=victim_row)
+
+        with pytest.raises(HTTPException) as exc_info:
+            await rewrite_path_ids(
+                f"/openai/v1/chat/completions/{RAW_CHAT_COMPLETION_ID}{path_suffix}",
+                "openai",
+                _user_passthrough_managed("attacker", "attacker-team"),
+                pc,
+                None,
+            )
+        assert exc_info.value.status_code == 404
+        lookup_where = pc.db.litellm_managedobjecttable.find_first.await_args.kwargs["where"]
+        assert lookup_where == {"model_object_id": f"passthrough:openai:{RAW_CHAT_COMPLETION_ID}"}
+
+    @pytest.mark.asyncio
+    async def test_get_and_post_update_rewrite_id_and_refresh_snapshot(self):
+        managed_id = encode("openai", "u-chat", RAW_CHAT_COMPLETION_ID)
+        existing_row = _fake_chat_completion_row(managed_id, created_by="user-a", team_id="team-a")
+        pc = _prisma_client_passthrough_managed()
+        pc.db.litellm_managedobjecttable.find_first = AsyncMock(return_value=existing_row)
+
+        for method, meta in (("GET", {"step": "read"}), ("POST", {"step": "updated"})):
+            pc.db.litellm_managedobjecttable.update.reset_mock()
+            body = {
+                "id": RAW_CHAT_COMPLETION_ID,
+                "object": "chat.completion",
+                "model": "gpt-4.1",
+                "metadata": meta,
+            }
+            result = await rewrite_response_ids(
+                provider="openai",
+                method=method,
+                route=f"/openai/v1/chat/completions/{RAW_CHAT_COMPLETION_ID}",
+                body=body,
+                user_api_key_dict=_user_passthrough_managed("user-a", "team-a"),
+                prisma_client=pc,
+                managed_files_hook=None,
+            )
+            assert result["id"] == managed_id
+            pc.db.litellm_managedobjecttable.update.assert_awaited_once()
+            stored = json.loads(pc.db.litellm_managedobjecttable.update.await_args.kwargs["data"]["file_object"])
+            assert stored["metadata"] == meta
+
+    @pytest.mark.asyncio
+    async def test_delete_rewrites_id_and_removes_db_row(self):
+        managed_id = encode("openai", "u-chat", RAW_CHAT_COMPLETION_ID)
+        existing_row = _fake_chat_completion_row(managed_id, created_by="user-a", team_id="team-a")
+        pc = _prisma_client_passthrough_managed()
+        pc.db.litellm_managedobjecttable.find_first = AsyncMock(return_value=existing_row)
+
+        body = {"id": RAW_CHAT_COMPLETION_ID, "object": "chat.completion.deleted", "deleted": True}
+        result = await rewrite_response_ids(
+            provider="openai",
+            method="DELETE",
+            route=f"/openai/v1/chat/completions/{RAW_CHAT_COMPLETION_ID}",
+            body=body,
+            user_api_key_dict=_user_passthrough_managed("user-a", "team-a"),
+            prisma_client=pc,
+            managed_files_hook=None,
+        )
+
+        assert result["id"] == managed_id
+        assert result["deleted"] is True
+        pc.db.litellm_managedobjecttable.delete.assert_awaited_once_with(where={"unified_object_id": managed_id})
+        pc.db.litellm_managedobjecttable.update.assert_not_awaited()
+        pc.db.litellm_managedobjecttable.upsert.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    async def test_delete_unmanaged_raw_completion_does_not_mint_row(self):
+        pc = _prisma_client_passthrough_managed()
+        body = {"id": RAW_CHAT_COMPLETION_ID, "object": "chat.completion.deleted", "deleted": True}
+
+        result = await rewrite_response_ids(
+            provider="openai",
+            method="DELETE",
+            route=f"/openai/v1/chat/completions/{RAW_CHAT_COMPLETION_ID}",
+            body=body,
+            user_api_key_dict=_user_passthrough_managed("user-a", "team-a"),
+            prisma_client=pc,
+            managed_files_hook=None,
+        )
+
+        assert result is body
+        pc.db.litellm_managedobjecttable.upsert.assert_not_awaited()
+        pc.db.litellm_managedobjecttable.delete.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    async def test_cross_owner_retrieve_update_delete_raise_404(self):
+        from fastapi import HTTPException
+
+        managed_id = encode("openai", "u-victim", RAW_CHAT_COMPLETION_ID)
+        victim_row = _fake_chat_completion_row(managed_id, created_by="victim", team_id="victim-team")
+        pc = _prisma_client_passthrough_managed()
+        pc.db.litellm_managedobjecttable.find_first = AsyncMock(return_value=victim_row)
+
+        for method in ("GET", "POST", "DELETE"):
+            with pytest.raises(HTTPException) as exc_info:
+                await rewrite_response_ids(
+                    provider="openai",
+                    method=method,
+                    route=f"/openai/v1/chat/completions/{RAW_CHAT_COMPLETION_ID}",
+                    body={"id": RAW_CHAT_COMPLETION_ID, "object": "chat.completion", "deleted": method == "DELETE"},
+                    user_api_key_dict=_user_passthrough_managed("attacker", "attacker-team"),
+                    prisma_client=pc,
+                    managed_files_hook=None,
+                )
+            assert exc_info.value.status_code == 404
+        pc.db.litellm_managedobjecttable.delete.assert_not_awaited()
+        pc.db.litellm_managedobjecttable.update.assert_not_awaited()
+
+    def test_is_passthrough_list_route_chat_completions(self):
+        assert is_passthrough_list_route("openai", "GET", "/openai/v1/chat/completions") is True
+        assert is_passthrough_list_route("openai", "GET", "/openai_passthrough/v1/chat/completions") is True
+        assert is_passthrough_list_route("azure", "GET", "/azure/openai/chat/completions") is True
+        assert is_passthrough_list_route("azure", "GET", "/azure_ai/openai/chat/completions") is True
+        assert is_passthrough_list_route("openai", "POST", "/openai/v1/chat/completions") is False
+        assert is_passthrough_list_route("openai", "GET", f"/openai/v1/chat/completions/{RAW_CHAT_COMPLETION_ID}") is False
+        assert (
+            is_passthrough_list_route("openai", "GET", f"/openai/v1/chat/completions/{RAW_CHAT_COMPLETION_ID}/messages")
+            is False
+        )
+
+    @pytest.mark.asyncio
+    async def test_list_chat_completions_isolates_purpose_provider_and_owner(self):
+        chat_managed_id = new_managed_id("openai", RAW_CHAT_COMPLETION_ID)
+        chat_row = _fake_chat_completion_row(
+            chat_managed_id, created_by="user-a", team_id="team-a", metadata={"env": "prod"}
+        )
+        batch_row = _fake_batch_row(new_managed_id("openai", "batch_other"), created_by="user-a", team_id="team-a")
+        azure_chat_row = _fake_chat_completion_row(
+            new_managed_id("azure", "chatcmpl-az"), created_by="user-a", team_id="team-a"
+        )
+        pc = _prisma_with_list(batch_rows=[chat_row, batch_row, azure_chat_row])
+
+        result = await list_passthrough_ids_from_db(
+            provider="openai",
+            route="/openai/v1/chat/completions",
+            user_api_key_dict=_user_passthrough_managed("user-a", "team-a"),
+            prisma_client=pc,
+        )
+
+        assert result is not None
+        assert result["object"] == "list"
+        assert len(result["data"]) == 1
+        item = result["data"][0]
+        assert item["id"] == chat_managed_id
+        assert item["object"] == "chat.completion"
+        assert item["model"] == "gpt-4.1"
+        assert item["metadata"] == {"env": "prod"}
+        assert result["first_id"] == chat_managed_id
+        assert result["last_id"] == chat_managed_id
+        assert result["has_more"] is False
+
+        where = pc.db.litellm_managedobjecttable.find_many.await_args.kwargs["where"]
+        assert where["model_object_id"] == {"startswith": "passthrough:openai:"}
+        assert where["file_purpose"] == "chat_completion"
+        assert {"created_by": "user-a"} in where["OR"]
+        assert {"team_id": "team-a"} in where["OR"]
+
+    @pytest.mark.asyncio
+    async def test_list_chat_completions_cursor_scopes_to_chat_completion_purpose(self):
+        cursor_id = new_managed_id("openai", "chatcmpl-cursor")
+        cursor_row = _fake_chat_completion_row(cursor_id, created_by="user-a", team_id="team-a")
+        next_id = new_managed_id("openai", "chatcmpl-next")
+        next_row = _fake_chat_completion_row(next_id, created_by="user-a", team_id="team-a")
+        pc = _prisma_with_list(batch_rows=[next_row])
+        pc.db.litellm_managedobjecttable.find_first = AsyncMock(return_value=cursor_row)
+
+        result = await list_passthrough_ids_from_db(
+            provider="openai",
+            route="/openai/v1/chat/completions",
+            user_api_key_dict=_user_passthrough_managed("user-a", "team-a"),
+            prisma_client=pc,
+            query_params={"after": cursor_id},
+        )
+
+        assert result is not None
+        assert [item["id"] for item in result["data"]] == [next_id]
+        cursor_where = pc.db.litellm_managedobjecttable.find_first.await_args.kwargs["where"]
+        assert cursor_where["unified_object_id"] == cursor_id
+        assert cursor_where["file_purpose"] == "chat_completion"
