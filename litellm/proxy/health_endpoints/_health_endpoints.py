@@ -111,7 +111,7 @@ from litellm.router import Router
 from litellm.router_api import deployment_usable_by_team
 from litellm.secret_managers.main import get_secret_bool
 from litellm.types.proxy.litellm_pre_call_utils import RedactedDict, SecretFields
-from litellm.types.router import reject_server_owned_wif_fields
+from litellm.types.router import Deployment, LiteLLM_Params, reject_server_owned_wif_fields
 from litellm.types.utils import AdminApiKeySecretReference, CustomPricingLiteLLMParams, admin_api_key_secret_reference
 
 if TYPE_CHECKING:
@@ -2591,6 +2591,99 @@ async def health_liveliness_options():
     return Response(headers=response_headers, status_code=200)
 
 
+_NON_ADMIN_TEST_CONNECTION_RESULT_KEYS: Final[frozenset[str]] = frozenset(("model", "error", "mode_error"))
+
+
+def _test_connection_result_for_display(
+    health_check_params: Mapping[str, object], result: Mapping[str, object], *, outcome_only: bool
+) -> Mapping[str, object]:
+    cleaned: Final = clean_endpoint_data({**health_check_params, **result}, details=True)
+    if not outcome_only:
+        return cleaned
+    return {k: v for k, v in cleaned.items() if k in _NON_ADMIN_TEST_CONNECTION_RESULT_KEYS}
+
+
+def _configured_probe_mode(
+    model_info: Mapping[str, object] | None, configured_litellm_params: Mapping[str, object]
+) -> str | None:
+    return resolve_health_check_mode(
+        _OBJECT_MAPPING.validate_python(model_info or {}), _OBJECT_MAPPING.validate_python(configured_litellm_params)
+    )
+
+
+def _probe_is_configured_deployment(
+    *,
+    model_params: Deployment,
+    configured_litellm_params: Mapping[str, object],
+    configured_mode: str | None,
+    probe_overrides: Mapping[str, object],
+    requested_mode: str | None,
+) -> bool:
+    if model_params.model_info.team_id is not None:
+        return False
+    if any(configured_litellm_params.get(key) != value for key, value in probe_overrides.items()):
+        return False
+    return requested_mode is None or requested_mode == configured_mode
+
+
+def _refused_an_internal_user(denial: HTTPException, user_api_key_dict: UserAPIKeyAuth) -> bool:
+    return (
+        denial.status_code == status.HTTP_403_FORBIDDEN
+        and user_api_key_dict.user_role == LitellmUserRoles.INTERNAL_USER
+    )
+
+
+async def _authorize_test_connection(
+    *,
+    model_params: Deployment,
+    user_api_key_dict: UserAPIKeyAuth,
+    prisma_client: "PrismaClient",
+    premium_user: bool,
+    incoming_params: Mapping[str, object],
+    llm_router: Router | None,
+    configured_model_name: str | None,
+    configured_litellm_params: Mapping[str, object],
+    configured_mode: str | None,
+    probe_overrides: Mapping[str, object],
+    requested_mode: str | None,
+) -> Literal["model_manager", "model_caller"]:
+    from litellm.proxy.management_endpoints.model_management_endpoints import (
+        ModelManagementAuthChecks,
+    )
+
+    try:
+        await ModelManagementAuthChecks.can_user_make_model_call(
+            model_params=model_params,
+            user_api_key_dict=user_api_key_dict,
+            prisma_client=prisma_client,
+            premium_user=premium_user,
+            incoming_params=incoming_params,
+        )
+    except HTTPException as management_denial:
+        if (
+            configured_model_name is None
+            or not _refused_an_internal_user(management_denial, user_api_key_dict)
+            or not _probe_is_configured_deployment(
+                model_params=model_params,
+                configured_litellm_params=configured_litellm_params,
+                configured_mode=configured_mode,
+                probe_overrides=probe_overrides,
+                requested_mode=requested_mode,
+            )
+        ):
+            raise
+    else:
+        return "model_manager"
+    if not await _key_may_call_model(
+        configured_model_name, user_api_key_dict, await _key_owner(user_api_key_dict), llm_router
+    ):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail={"error": f"Not allowed to access model. Tried to access {configured_model_name}"},
+        )
+    return "model_caller"
+
+
 @router.post(
     "/health/test_connection",
     openapi_extra=route_category(RouteCategory.CONNECTION_TEST),
@@ -2687,16 +2780,12 @@ async def test_model_connection(
         dict: A dictionary containing the health check result with either success information or error details.
     """
     from litellm.proxy._types import CommonProxyErrors
-    from litellm.proxy.management_endpoints.model_management_endpoints import (
-        ModelManagementAuthChecks,
-    )
     from litellm.proxy.proxy_server import (
         general_settings,
         llm_router,
         premium_user,
         prisma_client,
     )
-    from litellm.types.router import Deployment, LiteLLM_Params
 
     try:
         if prisma_client is None:
@@ -2719,6 +2808,7 @@ async def test_model_connection(
         # This gets the litellm_params from proxy config (with resolved env vars)
         config_litellm_params: dict[str, object] = {}
         loaded_model_info: dict[str, object] | None = None
+        configured_model_name: str | None = None  # rebind-ok: set by the router lookup below
         deployment_by_id: Deployment | None = None
         if llm_router is not None:
             # Prefer disambiguation by deployment id (`model_info.id`) when
@@ -2738,6 +2828,7 @@ async def test_model_connection(
                 if deployment_by_id is not None:
                     config_litellm_params = deployment_by_id.litellm_params.model_dump(exclude_none=True)
                     loaded_model_info = deployment_by_id.model_info.model_dump(exclude_none=True)
+                    configured_model_name = deployment_by_id.model_name  # rebind-ok: picked by id
                 elif model_name:
                     # Fall back to model_name lookup for callers (e.g. the
                     # "Add Model" wizard, or curl) that don't supply an id.
@@ -2760,6 +2851,7 @@ async def test_model_connection(
                         # variables from proxy config.
                         config_litellm_params = dict(deployments[0].get("litellm_params", {}))
                         loaded_model_info = dict(deployments[0].get("model_info") or {})
+                        configured_model_name = deployments[0]["model_name"]  # rebind-ok: picked by name
             except Exception as e:
                 verbose_proxy_logger.debug(
                     "Could not find model %s in router: %s. Proceeding with request params only.", model_name, e
@@ -2810,7 +2902,7 @@ async def test_model_connection(
         )
 
         ## Auth check, on the final probe params so health_check_params cannot retarget it afterwards
-        await ModelManagementAuthChecks.can_user_make_model_call(
+        admitted_as: Final = await _authorize_test_connection(
             model_params=Deployment(
                 model_name="test_model",
                 litellm_params=LiteLLM_Params.model_validate(litellm_params),
@@ -2823,6 +2915,14 @@ async def test_model_connection(
             # caller's params are the incoming side: a probe that redirects a federated
             # deployment's api_base is an admin's action, an unmodified probe of it is not.
             incoming_params=request_litellm_params,
+            llm_router=llm_router,
+            configured_model_name=configured_model_name,
+            configured_litellm_params=_OBJECT_MAPPING.validate_python(config_litellm_params),
+            configured_mode=_configured_probe_mode(loaded_model_info, config_litellm_params),
+            probe_overrides=MappingProxyType(
+                {key: value for key, value in request_params.items() if key not in blank_credentials and key != "mode"}
+            ),
+            requested_mode=mode or _string_mode_or_bad_request(request_params.get("mode")),
         )
         raw_params_mode: Final[object] = litellm_params.pop("mode", None)
         probe_mode: Final = (
@@ -2854,7 +2954,9 @@ async def test_model_connection(
         )
 
         # Clean the result for display
-        cleaned_result: Final = clean_endpoint_data({**health_check_params, **result}, details=True)
+        cleaned_result: Final = _test_connection_result_for_display(
+            health_check_params, result, outcome_only=admitted_as == "model_caller"
+        )
 
         return {
             "status": "error" if "error" in result else "success",

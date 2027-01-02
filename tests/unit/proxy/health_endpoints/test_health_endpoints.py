@@ -42,7 +42,7 @@ from litellm.proxy.health_endpoints._health_endpoints import (
 from litellm.repositories.database import Database
 from litellm.router import Router
 from litellm.rust_bridge._rust import RustDatabaseFailure
-from litellm.types.router import RouterModelGroupAliasItem
+from litellm.types.router import Deployment, LiteLLM_Params, ModelInfo, RouterModelGroupAliasItem
 from litellm.types.secret_managers.main import KeyManagementSettings, KeyManagementSystem
 from litellm.types.utils import CustomPricingLiteLLMParams, oauth_token_exchange_litellm_params
 from litellm.types.workload_identity import (
@@ -6644,3 +6644,227 @@ async def test_unsaved_chatgpt_account_probe_requires_proxy_admin(
                 await call
             assert error.value.code == "403"
             assert len(upstream.calls) == 0
+
+
+def _configured_non_team_deployment(mode: str | None = "chat") -> Deployment:
+    return Deployment(
+        model_name="gpt-4o",
+        litellm_params=LiteLLM_Params(
+            model="openai/gpt-4o",
+            api_base="https://configured.invalid/v1",
+            api_key="CONFIGURED-API-KEY",
+        ),
+        model_info=ModelInfo(id="non-team-deployment-id", mode=mode),
+    )
+
+
+def _internal_user(
+    *,
+    user_role: LitellmUserRoles = LitellmUserRoles.INTERNAL_USER,
+    models: Sequence[str] = (),
+    team_id: str | None = None,
+    project_id: str | None = None,
+) -> UserAPIKeyAuth:
+    return UserAPIKeyAuth(
+        token="internal-user-token",
+        user_id="internal-user",
+        user_role=user_role,
+        models=list(models),
+        team_id=team_id,
+        project_id=project_id,
+    )
+
+
+@contextmanager
+def _probe_environment(
+    deployment: Deployment, *, health_check: AsyncMock, user_lookup: AsyncMock | None = None
+) -> Iterator[None]:
+    with (
+        patch.multiple(  # test-quality-ok: the endpoint reads proxy_server globals, no injection seam
+            "litellm.proxy.proxy_server",
+            prisma_client=MagicMock(),
+            llm_router=Router(model_list=[deployment.model_dump(exclude_none=True)]),
+            premium_user=True,
+            general_settings={},
+        ),
+        patch(  # test-quality-ok: the user lookup needs a live DB
+            "litellm.proxy.health_endpoints._health_endpoints.get_user_object",
+            user_lookup if user_lookup is not None else AsyncMock(return_value=None),
+        ),
+        patch(  # test-quality-ok: the probe is a real provider call
+            "litellm.proxy.health_endpoints._health_endpoints.litellm.ahealth_check", health_check
+        ),
+    ):
+        yield
+
+
+async def _probe_as(
+    caller: UserAPIKeyAuth,
+    litellm_params: Mapping[str, object],
+    *,
+    mode: str | None = "chat",
+    deployment_id: str = "non-team-deployment-id",
+) -> Mapping[str, object]:
+    return await health_test_model_connection(
+        request=MagicMock(),
+        mode=mode,
+        litellm_params=dict(litellm_params),
+        model_info={"id": deployment_id},
+        user_api_key_dict=caller,
+    )
+
+
+@pytest.mark.asyncio
+async def test_test_model_connection_allows_internal_user_to_probe_configured_model_they_can_call() -> None:
+    health_check: Final = AsyncMock(return_value={"status": "healthy"})
+
+    with _probe_environment(_configured_non_team_deployment(), health_check=health_check):
+        result: Final = await _probe_as(_internal_user(models=("gpt-4o",)), {"model": "openai/gpt-4o"})
+
+    assert result["status"] == "success"
+    assert health_check.await_args.kwargs["model_params"]["api_key"] == "CONFIGURED-API-KEY"
+    assert set(result["result"]) <= {"model", "error", "mode_error"}
+
+
+@pytest.mark.asyncio
+async def test_test_model_connection_lets_internal_user_send_the_blank_api_key_the_ui_sends() -> None:
+    health_check: Final = AsyncMock(return_value={"status": "healthy"})
+
+    with _probe_environment(_configured_non_team_deployment(), health_check=health_check):
+        result: Final = await _probe_as(_internal_user(models=("gpt-4o",)), {"model": "openai/gpt-4o", "api_key": ""})
+
+    assert result["status"] == "success"
+    assert health_check.await_args.kwargs["model_params"]["api_key"] == "CONFIGURED-API-KEY"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("scope", ["key", "user", "team", "project"])
+async def test_test_model_connection_denies_internal_user_when_a_model_scope_excludes_it(scope: str) -> None:
+    from litellm.proxy._types import LiteLLM_ProjectTable, LiteLLM_TeamTable
+
+    health_check: Final = AsyncMock()
+    user_models: Final = ["other-model"] if scope == "user" else []
+
+    with (
+        _probe_environment(
+            _configured_non_team_deployment(),
+            health_check=health_check,
+            user_lookup=AsyncMock(return_value=LiteLLM_UserTable(user_id="internal-user", models=user_models)),
+        ),
+        patch(  # test-quality-ok: the team lookup needs a live DB
+            "litellm.proxy.auth.auth_checks.get_team_object",
+            AsyncMock(return_value=LiteLLM_TeamTable(team_id="team-a", models=["other-model"])),
+        ),
+        patch(  # test-quality-ok: the project lookup needs a live DB
+            "litellm.proxy.auth.auth_checks.get_project_object",
+            AsyncMock(return_value=LiteLLM_ProjectTable(project_id="project-a", models=["other-model"])),
+        ),
+        pytest.raises(HTTPException) as exc_info,
+    ):
+        await _probe_as(
+            _internal_user(
+                models=("other-model",) if scope == "key" else ("gpt-4o",),
+                team_id="team-a" if scope == "team" else None,
+                project_id="project-a" if scope == "project" else None,
+            ),
+            {"model": "openai/gpt-4o"},
+        )
+
+    assert exc_info.value.status_code == 403
+    assert "Not allowed to access model" in exc_info.value.detail["error"]
+    health_check.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_test_model_connection_keeps_view_only_users_out_of_the_probe() -> None:
+    health_check: Final = AsyncMock()
+
+    with (
+        _probe_environment(_configured_non_team_deployment(), health_check=health_check),
+        pytest.raises(HTTPException) as exc_info,
+    ):
+        await _probe_as(_internal_user(user_role=LitellmUserRoles.INTERNAL_USER_VIEW_ONLY), {"model": "openai/gpt-4o"})
+
+    assert exc_info.value.status_code == 403
+    health_check.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "litellm_params, mode",
+    [
+        ({"model": "openai/gpt-4o", "api_base": "https://somewhere-else.invalid/v1"}, "chat"),
+        ({"model": "openai/gpt-4o-mini"}, "chat"),
+        ({"model": "openai/gpt-4o"}, "image_generation"),
+    ],
+    ids=["api_base", "model", "mode"],
+)
+async def test_test_model_connection_keeps_overrides_admin_only(
+    litellm_params: Mapping[str, object], mode: str
+) -> None:
+    health_check: Final = AsyncMock()
+
+    with (
+        _probe_environment(_configured_non_team_deployment(), health_check=health_check),
+        pytest.raises(HTTPException) as exc_info,
+    ):
+        await _probe_as(_internal_user(), litellm_params, mode=mode)
+
+    assert exc_info.value.status_code == 403
+    health_check.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_test_model_connection_keeps_team_deployments_admin_only_for_non_admins() -> None:
+    from litellm.proxy._types import LiteLLM_TeamTable
+
+    team_deployment: Final = Deployment(
+        model_name="gpt-4o",
+        litellm_params=LiteLLM_Params(model="openai/gpt-4o", api_key="TEAM-A-API-KEY"),
+        model_info=ModelInfo(id="team-a-deployment-id", team_id="team-a"),
+    )
+    team_row: Final = SimpleNamespace(
+        model_dump=lambda: LiteLLM_TeamTable(team_id="team-a", members_with_roles=[]).model_dump()
+    )
+    health_check: Final = AsyncMock()
+
+    with (
+        _probe_environment(team_deployment, health_check=health_check),
+        patch(  # test-quality-ok: the team lookup needs a live DB
+            "litellm.proxy.management_endpoints.model_management_endpoints.TeamRepository"
+        ) as team_repository,
+        pytest.raises(HTTPException) as exc_info,
+    ):
+        team_repository.return_value.table.find_unique = AsyncMock(return_value=team_row)
+        await _probe_as(_internal_user(), {"model": "openai/gpt-4o"}, deployment_id="team-a-deployment-id")
+
+    assert exc_info.value.status_code == 403
+    health_check.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_test_model_connection_judges_a_caller_without_a_user_record_on_the_key() -> None:
+    from litellm.proxy.auth.auth_checks import UserNotFoundError
+
+    health_check: Final = AsyncMock(return_value={"status": "healthy"})
+
+    with _probe_environment(
+        _configured_non_team_deployment(),
+        health_check=health_check,
+        user_lookup=AsyncMock(side_effect=UserNotFoundError("gone")),
+    ):
+        result: Final = await _probe_as(_internal_user(models=("gpt-4o",)), {"model": "openai/gpt-4o"})
+
+    assert result["status"] == "success"
+    health_check.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_test_model_connection_accepts_the_mode_the_probe_would_infer() -> None:
+    health_check: Final = AsyncMock(return_value={"status": "healthy"})
+
+    with _probe_environment(_configured_non_team_deployment(mode=None), health_check=health_check):
+        result: Final = await _probe_as(_internal_user(), {"model": "openai/gpt-4o"}, mode="chat")
+
+    assert result["status"] == "success"
+    assert health_check.await_args.kwargs["mode"] == "chat"
