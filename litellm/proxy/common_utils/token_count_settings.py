@@ -372,6 +372,12 @@ def _tokenizer(value: object) -> TokenCountTokenizer | None:
             return None
 
 
+def configures_token_count(configured: Mapping[str, object]) -> bool:
+    return configured.get("token_count_model") is not None or any(
+        _framing(configured.get(key)) is not None for key in (*_FRAMING_KEYS, *_THINKING_FRAMING_KEYS)
+    )
+
+
 def resolve_token_count_settings(
     configured: Mapping[str, object],
     default: Mapping[str, object],

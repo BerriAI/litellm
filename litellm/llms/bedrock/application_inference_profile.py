@@ -45,9 +45,11 @@ PROFILE_LOOKUP_WORKERS: Final = 32
 PROFILE_CACHE_CAP: Final = 10_000
 PROFILE_LOOKUP_FAILED_WARNING: Final = (
     "Could not look up the model behind Bedrock application inference profile %s (%s), so a request whose budget "
-    "thinking it rejects is retried with adaptive thinking until LiteLLM calls bedrock:GetInferenceProfile again "
-    "in %d seconds. Grant the deployment's AWS credentials bedrock:GetInferenceProfile on the profile, or set "
-    "model_info.base_model on the deployment, to send the thinking shape of the model it fronts."
+    "thinking it rejects is retried with adaptive thinking, and LiteLLM's token count routes estimate its tokens "
+    "locally while /bedrock/model/{model}/count-tokens answers Bedrock's error, until "
+    "LiteLLM calls bedrock:GetInferenceProfile again in %d seconds. Grant the deployment's AWS credentials "
+    "bedrock:GetInferenceProfile on the profile, or set model_info.base_model on the deployment, to send the "
+    "thinking shape and count the tokens of the model it fronts."
 )
 _AWS_ERROR_TYPE_HEADER: Final = "x-amzn-errortype"
 _APPLICATION_INFERENCE_PROFILE_ARN: Final = re.compile(
@@ -358,6 +360,37 @@ async def aclaude_model_behind_profile(
             return _claude_only(_model_id(await _owner_settles(looked_up, first_lookup_wait_seconds)))
         case model_id:
             return _claude_only(model_id)
+
+
+@dataclass(frozen=True, slots=True)
+class _ReportsOnlyFoundModels:
+    shared: ProfileLookupCache
+
+    def get_cache(self, key: str) -> object:
+        return None
+
+    def set_cache(self, key: str, value: object, *, ttl: float) -> None:
+        self.shared.set_cache(key, value, ttl=ttl)
+
+
+_DEPLOYMENT_LOOKUP_PARAMS: Final = frozenset({"api_key", "api_base", "metadata", "litellm_metadata"})
+
+
+async def aclaude_model_behind_deployment_profile(
+    model: str, litellm_params: Mapping[str, object], found_models: ProfileLookupCache = FOUND_PROFILE_MODELS
+) -> str | None:
+    _, arn_marker, arn_rest = model.partition("arn:")
+    if not arn_marker:
+        return None
+    return await aclaude_model_behind_profile(
+        f"arn:{arn_rest}",
+        {
+            key: value
+            for key, value in litellm_params.items()
+            if (key in AWS_CREDENTIAL_KWARGS_KEYS or key in _DEPLOYMENT_LOOKUP_PARAMS) and value is not None
+        },
+        found_models=_ReportsOnlyFoundModels(found_models),
+    )
 
 
 def _look_up(

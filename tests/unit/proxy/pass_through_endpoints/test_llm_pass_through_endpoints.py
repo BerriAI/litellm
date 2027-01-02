@@ -9823,6 +9823,60 @@ async def _bedrock_native_count(
     )
 
 
+def _count_profile_arn(label: str) -> str:
+    profile_id: Final = hashlib.sha256(label.encode()).hexdigest()[:12]
+    return f"arn:aws:bedrock:us-east-1:123456789012:application-inference-profile/{profile_id}"
+
+
+def _profile_lookup_answer(model_id: str | None) -> Callable[[httpx.Request], httpx.Response]:
+    def answer(request: httpx.Request) -> httpx.Response:
+        if model_id is None:
+            return httpx.Response(403, headers={"x-amzn-errortype": "AccessDeniedException"}, request=request)
+        model_arn: Final = f"arn:aws:bedrock:us-east-1::foundation-model/{model_id}"
+        return httpx.Response(200, json={"models": [{"modelArn": model_arn}]}, request=request)
+
+    return answer
+
+
+@pytest.mark.parametrize(
+    ("model_info", "looked_up_model", "counted_path"),
+    [
+        (
+            {"base_model": "anthropic.claude-haiku-4-5-20251001-v1:0"},
+            None,
+            "/model/anthropic.claude-haiku-4-5-20251001-v1:0/count-tokens",
+        ),
+        ({}, "anthropic.claude-haiku-4-5-20251001-v1:0", "/model/anthropic.claude-haiku-4-5-20251001-v1:0/count-tokens"),
+        ({}, None, None),
+    ],
+    ids=["base_model", "model behind the profile", "profile lookup denied"],
+)
+@pytest.mark.asyncio
+async def test_bedrock_native_count_on_a_profile_deployment_counts_the_model_behind_it_never_the_profile_id(
+    monkeypatch: pytest.MonkeyPatch,
+    httpx_transport: None,
+    respx_mock: respx.MockRouter,
+    model_info: Mapping[str, object],
+    looked_up_model: str | None,
+    counted_path: str | None,
+) -> None:
+    arn: Final = _count_profile_arn(f"native count {sorted(model_info)} {looked_up_model}")
+    if not model_info:
+        respx_mock.get(host="bedrock.us-east-1.amazonaws.com").mock(side_effect=_profile_lookup_answer(looked_up_model))
+
+    result: Final = await _bedrock_native_count(
+        monkeypatch,
+        respx_mock,
+        httpx.Response(200, json={"inputTokens": 12}),
+        Response(),
+        model_list=(_bedrock_count_deployment(_BEDROCK_COUNT_ALIAS, f"bedrock/{arn}", model_info),),
+    )
+
+    sent: Final = respx_mock.calls.last.request.url.path
+    assert result == {"input_tokens": 12}
+    assert sent == (counted_path or f"/model/{arn}/count-tokens")
+
+
 @pytest.mark.asyncio
 async def test_bedrock_native_count_tokens_logs_the_count_against_the_router_model(
     monkeypatch: pytest.MonkeyPatch,

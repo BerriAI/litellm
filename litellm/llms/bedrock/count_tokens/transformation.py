@@ -28,6 +28,7 @@ from litellm.llms.anthropic.common_utils import (
 from litellm.llms.bedrock.base_aws_llm import BaseAWSLLM
 from litellm.llms.bedrock.common_utils import (
     BEDROCK_INVOKE_CONTEXT_MANAGEMENT_EDIT_BETAS,
+    bedrock_arn_names_no_model,
     ensure_bedrock_anthropic_messages_tool_names,
     get_bedrock_base_model,
     get_bedrock_cross_region_inference_regions,
@@ -403,6 +404,8 @@ class BedrockCountTokensConfig(BaseAWSLLM):
         model_id: Final = strip_bedrock_routing_prefix(model)
         if model_id in get_bedrock_cross_region_inference_regions():
             return model_id
+        if bedrock_arn_names_no_model(model_id):
+            return model_id[model_id.index("arn:") :]
         return get_bedrock_base_model(model).removeprefix("bedrock/")
 
     def get_bedrock_count_tokens_endpoint(

@@ -1983,6 +1983,29 @@ async def handle_bedrock_count_tokens(
     )
 
 
+async def _runtime_count_target(
+    resolved_model: str, litellm_params: Mapping[str, object], model_info: Mapping[str, object]
+) -> tuple[str, Mapping[str, object]]:
+    from litellm.llms.bedrock.application_inference_profile import aclaude_model_behind_deployment_profile
+    from litellm.llms.bedrock.base_aws_llm import BaseAWSLLM
+    from litellm.llms.bedrock.common_utils import bedrock_arn_names_no_model
+
+    if not bedrock_arn_names_no_model(resolved_model):
+        return resolved_model, litellm_params
+    base_model: Final = model_info.get("base_model") or litellm_params.get("base_model")
+    model_behind: Final = (
+        base_model.rsplit("/", 1)[-1]
+        if isinstance(base_model, str) and base_model
+        else await aclaude_model_behind_deployment_profile(resolved_model, litellm_params)
+    )
+    if model_behind is None:
+        return resolved_model, litellm_params
+    region: Final = litellm_params.get("aws_region_name") or BaseAWSLLM().get_aws_region_name(
+        dict(litellm_params), model=resolved_model
+    )
+    return f"bedrock/{model_behind}", {**litellm_params, "aws_region_name": region}
+
+
 async def _bedrock_count_tokens(
     request: Request, user_api_key_dict: UserAPIKeyAuth, request_body: dict[str, object], litellm_call_id: str
 ) -> Mapping[str, object]:
@@ -2055,6 +2078,15 @@ async def _bedrock_count_tokens(
             if path_region is not None and litellm_params.get("aws_region_name") is None
             else litellm_params
         )
+        runtime_model, runtime_params = (
+            (counted_model, litellm_params)
+            if mantle_count
+            else await _runtime_count_target(
+                resolved_model,
+                litellm_params,
+                as_str_mapping(None if deployment is None else deployment.get("model_info")) or {},
+            )
+        )
         counted: Final = (
             BedrockMantleCountTokensHandler().handle_count_tokens_request(
                 request_data=request_body,
@@ -2064,8 +2096,8 @@ async def _bedrock_count_tokens(
             if mantle_count
             else BedrockCountTokensHandler().handle_count_tokens_request(
                 request_data=request_body,
-                litellm_params=litellm_params,
-                resolved_model=resolved_model,
+                litellm_params=dict(runtime_params),
+                resolved_model=runtime_model,
             )
         )
         return await logged_provider_token_count(
@@ -2073,7 +2105,7 @@ async def _bedrock_count_tokens(
             litellm_call_id=litellm_call_id,
             request_model=model,
             model_id=deployment_model_id(deployment),
-            model_used=partial(BedrockCountTokensHandler.count_tokens_model_id, counted_model),
+            model_used=partial(BedrockCountTokensHandler.count_tokens_model_id, runtime_model),
         )
 
     except BedrockError as e:

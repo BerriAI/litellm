@@ -18,6 +18,7 @@ from urllib.parse import quote
 
 import httpx
 import pytest
+import respx
 
 import litellm
 from litellm.caching.in_memory_cache import InMemoryCache
@@ -26,6 +27,7 @@ from litellm.llms.bedrock.application_inference_profile import (
     PROFILE_LOOKUP_POOL,
     ProfileLookupCache,
     ProfileLookupPool,
+    aclaude_model_behind_deployment_profile,
     aclaude_model_behind_profile,
     claude_model_behind_profile,
     found_claude_profile_model,
@@ -1193,3 +1195,52 @@ def test_filling_the_lookup_cache_past_its_cap_never_evicts_a_found_model(filler
     assert filled == tuple(None for _ in fillers)
     assert held.pending.qsize() == (len(fillers) if filler == "pending" else 0)
     assert (found, control_plane.call_count) == (HAIKU_5_5, calls_after_filling)
+
+
+def _deployment_profile_answer(model_id: str, status: int) -> Callable[[httpx.Request], httpx.Response]:
+    def answer(request: httpx.Request) -> httpx.Response:
+        if status != 200:
+            return httpx.Response(status, headers={"x-amzn-errortype": "AccessDeniedException"}, request=request)
+        return httpx.Response(200, json=_get_inference_profile_answer("p", "x", model_id), request=request)
+
+    return answer
+
+
+@pytest.mark.asyncio
+async def test_a_deployment_profile_lookup_shares_the_model_it_finds_with_chat_requests(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    arn: Final = _profile_arn_of("deployment lookup shares its model")
+    found_models: Final = InMemoryCache()
+    monkeypatch.delenv("AWS_BEARER_TOKEN_BEDROCK", raising=False)
+
+    with respx.mock(assert_all_called=False) as aws:
+        aws.route(host=CONTROL_PLANE_HOST).mock(side_effect=_deployment_profile_answer(HAIKU_5_5, 200))
+        counted: Final = await aclaude_model_behind_deployment_profile(
+            f"bedrock/{arn}", {**STATIC_KEYS, "aws_region_name": PROFILE_REGION}, found_models=found_models
+        )
+
+    assert (counted, found_claude_profile_model(f"bedrock/{arn}", found_models=found_models)) == (HAIKU_5_5, HAIKU_5_5)
+
+
+@pytest.mark.asyncio
+async def test_a_deployment_profile_lookup_never_borrows_a_model_another_deployment_found(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    arn: Final = _profile_arn_of("deployment lookup never borrows")
+    found_models: Final = InMemoryCache()
+    monkeypatch.delenv("AWS_BEARER_TOKEN_BEDROCK", raising=False)
+
+    with respx.mock(assert_all_called=False) as aws:
+        aws.route(host=CONTROL_PLANE_HOST).mock(side_effect=_deployment_profile_answer(HAIKU_5_5, 200))
+        permitted: Final = await aclaude_model_behind_deployment_profile(
+            arn, {**STATIC_KEYS, "aws_region_name": PROFILE_REGION}, found_models=found_models
+        )
+    with respx.mock(assert_all_called=False) as aws:
+        aws.route(host=CONTROL_PLANE_HOST).mock(side_effect=_deployment_profile_answer(HAIKU_5_5, 403))
+        denied: Final = await aclaude_model_behind_deployment_profile(
+            arn, {**DENIED_KEYS, "aws_region_name": PROFILE_REGION}, found_models=found_models
+        )
+
+    assert (permitted, denied) == (HAIKU_5_5, None)
+

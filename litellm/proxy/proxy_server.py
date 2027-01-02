@@ -217,6 +217,7 @@ from litellm.proxy.common_utils.token_count_settings import (
     ProviderCountFailure,
     TokenCountSettings,
     configured_custom_tokenizer,
+    configures_token_count,
     cost_map_entry,
     custom_tokenizer_not_loaded,
     resolve_token_count_settings,
@@ -17380,6 +17381,22 @@ def _deployment_aws_region(deployment: _TokenCountDeployment) -> str:
     )
 
 
+def _count_deployment_in_profile_region(
+    deployment: dict[str, object] | None,  # mutable-ok: BaseTokenCounter.count_tokens takes a dict deployment
+    view: _TokenCountDeployment,
+    counts_looked_up_model: bool,
+) -> dict[str, object] | None:  # mutable-ok: BaseTokenCounter.count_tokens takes a dict deployment
+    if deployment is None or not counts_looked_up_model or view.get("litellm_params", {}).get("aws_region_name"):
+        return deployment
+    return {
+        **deployment,
+        "litellm_params": {
+            **(as_str_mapping(deployment.get("litellm_params")) or {}),
+            "aws_region_name": _deployment_aws_region(view),
+        },
+    }
+
+
 def _deployment_base_model(deployment: _TokenCountDeployment) -> str | None:
     return _non_empty_str(deployment.get("model_info", {}).get("base_model")) or _non_empty_str(
         deployment.get("litellm_params", {}).get("base_model")
@@ -17393,8 +17410,26 @@ def _tokenizer_base_model(deployment: _TokenCountDeployment) -> str | None:
     return base_model.split("/", 1)[-1]
 
 
+async def _model_behind_arn(deployment: _TokenCountDeployment, counts_on_provider: bool) -> str | None:
+    from litellm.llms.bedrock.application_inference_profile import aclaude_model_behind_deployment_profile
+    from litellm.llms.bedrock.common_utils import bedrock_arn_names_no_model
+
+    params: Final = deployment.get("litellm_params", {})
+    model: Final = _non_empty_str(params.get("model"))
+    if (
+        model is None
+        or not bedrock_arn_names_no_model(model)
+        or configures_token_count(deployment.get("model_info", {}))
+    ):
+        return None
+    base_model: Final = _deployment_base_model(deployment)
+    if base_model is not None:
+        return base_model.rsplit("/", 1)[-1]
+    return await aclaude_model_behind_deployment_profile(model, params) if counts_on_provider else None
+
+
 def _token_count_settings_model(
-    deployment: _TokenCountDeployment, request_model: str, xai_model: str | None
+    deployment: _TokenCountDeployment, request_model: str, xai_model: str | None, model_behind_arn: str | None
 ) -> tuple[str, str | None]:
     params: Final = deployment.get("litellm_params", {})
     if xai_model is not None:
@@ -17402,6 +17437,8 @@ def _token_count_settings_model(
     base_model: Final = _deployment_base_model(deployment)
     if base_model is not None:
         return base_model, None
+    if model_behind_arn is not None:
+        return model_behind_arn, None
     model: Final = _non_empty_str(params.get("model"))
     if model is None:
         return request_model, None
@@ -18379,8 +18416,11 @@ async def _count_request_tokens(
     )
     served_model: Final = _deployment_served_model(deployment_view, request.model, responses_request)
     xai_model: Final = _xai_count_model(served_model, _deployment_base_model(deployment_view))
+    model_behind_arn: Final = await _model_behind_arn(
+        deployment_view, counts_on_provider=call_endpoint is True and deployment is not None
+    )
     cost_map_row: Final = await asyncify(cost_map_entry)(
-        *_token_count_settings_model(deployment_view, request.model, xai_model)
+        *_token_count_settings_model(deployment_view, request.model, xai_model, model_behind_arn)
     )
     settings: Final = await asyncify(resolve_token_count_settings)(
         configured=deployment_view.get("model_info", {}),
@@ -18408,7 +18448,11 @@ async def _count_request_tokens(
         **_responses_drop_settings(responses_request),
         **request_litellm_params,
     }
-    count_deployment: Final = _deployment_with_request_drop_settings(deployment, sent_params)
+    count_deployment: Final = _count_deployment_in_profile_region(
+        _deployment_with_request_drop_settings(deployment, sent_params),
+        deployment_view,
+        counts_looked_up_model=model_behind_arn is not None and _deployment_base_model(deployment_view) is None,
+    )
     count_litellm_params: Final = _DEPLOYMENT_LITELLM_PARAMS.validate_python(
         (count_deployment or {}).get("litellm_params") or {}
     )
@@ -18662,7 +18706,7 @@ async def _count_request_tokens(
                 chat_params=chat_params,
                 count_options=forwarded_count_options,
             ),
-            model_to_use=model_to_use,
+            model_to_use=model_to_use if model_behind_arn is None else model_behind_arn,
             request_model=request.model,
             settings=settings,
             local_estimate_allowed=litellm.disable_token_counter is not True and contents_estimable,
