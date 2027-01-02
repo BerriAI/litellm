@@ -1111,7 +1111,7 @@ def _reasoning_items_before_text_and_a_client_tool_call(input_items: Sequence[Ma
 
 
 def _reasoning_items_of_a_text_only_answer(
-    input_items: Sequence[Mapping[str, object]], no_tool_step_in_its_turn: bool
+    input_items: Sequence[Mapping[str, object]], no_client_tool_call_in_its_turn: bool
 ) -> frozenset[int]:
     def _is_reasoning_or_text(item: Mapping[str, object]) -> bool:
         return item.get("type") == "reasoning" or _is_assistant_text_item(item)
@@ -1123,13 +1123,11 @@ def _reasoning_items_of_a_text_only_answer(
         return _is_assistant_text_item(item) or (item.get("type") == "reasoning" and text_follows_next_item)
 
     turns: Final = tuple(accumulate(int(_starts_a_turn(item)) for item in input_items))
-    turns_with_a_tool_step: Final = (
+    turns_with_a_client_tool_call: Final = (
         frozenset(
-            turn
-            for turn, item in zip(turns, input_items, strict=True)
-            if not _starts_a_turn(item) and not _is_reasoning_or_text(item)
+            turn for turn, item in zip(turns, input_items, strict=True) if item.get("type") in _TOOL_CALL_ITEM_TYPES
         )
-        if no_tool_step_in_its_turn
+        if no_client_tool_call_in_its_turn
         else frozenset[int]()
     )
     answers_end_in_a_client_tool_call: Final[tuple[bool, ...]] = tuple(
@@ -1144,8 +1142,8 @@ def _reasoning_items_of_a_text_only_answer(
         if item.get("type") == "reasoning"
         and text_follows_in_answer[index]
         and (
-            turn not in turns_with_a_tool_step
-            if no_tool_step_in_its_turn
+            turn not in turns_with_a_client_tool_call
+            if no_client_tool_call_in_its_turn
             else not answers_end_in_a_client_tool_call[index]
         )
     )
@@ -2655,8 +2653,10 @@ class LiteLLMCompletionResponsesConfig:
 
         ``target_reads_a_whole_tool_turn_as_one_with_a_remote_mcp_step`` is on
         for Anthropic direct and Vertex AI. There an answer is only text when
-        its turn has no tool step of any kind. Elsewhere it is one that does
-        not end in a client tool call.
+        its turn has no client tool call, so a turn that ends in text is
+        replayed the same with or without a remote MCP tool even when it holds
+        a web search or a compaction. Elsewhere it is one that does not end in
+        a client tool call.
 
         ``target_writes_thinking_blocks_apart`` is on for a Claude model that
         does not bind thinking blocks. It never writes two of them in a row, so
@@ -2698,7 +2698,7 @@ class LiteLLMCompletionResponsesConfig:
             reasoning_items_of_a_text_only_answer: Final = (
                 _reasoning_items_of_a_text_only_answer(
                     input_items,
-                    no_tool_step_in_its_turn=target_reads_a_whole_tool_turn_as_one_with_a_remote_mcp_step,
+                    no_client_tool_call_in_its_turn=target_reads_a_whole_tool_turn_as_one_with_a_remote_mcp_step,
                 )
                 if replay_reasoning and request_has_remote_mcp and target_binds_thinking_blocks
                 else frozenset[int]()
