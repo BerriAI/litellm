@@ -491,8 +491,8 @@ def _enduser_candidates_where(cascade: "_BudgetCascade") -> dict[str, object]:
     """Customers a reset of these tiers may touch: the linked ones, and the unlinked ones when a
     default tier expires. ``_enduser_tiers`` then keeps the unlinked ones that ride an expiring tier.
 
-    ``_enduser_reset_where`` adds the ``spend > 0`` filter, which post-commit
-    would match nobody.
+    ``_enduser_reset_where`` adds the ``spend > 0`` filter used by both the
+    reset walk and the post-commit invalidation walk.
     """
     linked: Final = _budget_link_where(cascade.budget_ids)
     if cascade.unlinked_enduser_tier is None and not cascade.key_default_tiers:
@@ -1107,7 +1107,11 @@ class ResetBudgetJob:
         )
 
     async def _invalidate_enduser_caches(self, cascade: _BudgetCascade) -> _EndUserWalk:
-        """Drop the cached spend of every customer the committed tier reset zeroed.
+        """Drop the cached spend of customers that still have spend after the committed tier reset.
+
+        The reset walk already invalidates each zeroed page. This second walk
+        only re-reads ``spend > 0`` rows so a later expiry with nothing left to
+        reset does not page the whole customer population.
 
         Paged like ``_reset_windows_for``, and capless for its reason too: the
         customers on one tier are unbounded, and a cap cannot keep its position
@@ -1115,7 +1119,7 @@ class ResetBudgetJob:
         """
         if not cascade.budget_ids:
             return _ENDUSER_WALK_DONE
-        where: Final = _enduser_candidates_where(cascade)
+        where: Final = _enduser_reset_where(cascade)
         walk = _EndUserWalk()
         while walk.cursor is not None:
             walk = await self._invalidate_enduser_page(
@@ -1351,7 +1355,7 @@ class ResetBudgetJob:
             ),
         )
 
-    async def _reset_enduser_spend(self, cascade: _BudgetCascade) -> int:
+    async def _reset_enduser_spend(self, cascade: _BudgetCascade) -> _EndUserWalk:
         """Reset the end users the expiring tiers gate, one committed page at a time.
 
         Runs before ``_commit_budget_cascade`` so a failure here leaves the
@@ -1362,12 +1366,12 @@ class ResetBudgetJob:
         Capless like ``_invalidate_enduser_caches``, for its reason.
         """
         if not cascade.budget_ids:
-            return 0
+            return _ENDUSER_WALK_DONE
         where: Final = _enduser_reset_where(cascade)
         walk = _EndUserWalk()  # rebind-ok: keyset cursor advances one committed page at a time
         while walk.cursor is not None:
             walk = await self._reset_enduser_page(cascade, where=where, cursor=walk.cursor, reached=walk.invalidated)
-        return walk.invalidated
+        return walk
 
     async def _reset_enduser_page(
         self, cascade: _BudgetCascade, where: Mapping[str, object], cursor: str, reached: int
@@ -1574,7 +1578,7 @@ class ResetBudgetJob:
             return _BudgetCascadeFailed(cascade=_EMPTY_CASCADE, error=e)
 
         try:
-            await self._reset_enduser_spend(cascade)
+            endusers_reset: Final = await self._reset_enduser_spend(cascade)
             await self._reset_customer_team_spend(cascade)
             await self._reset_customer_member_spend(cascade)
             await self._commit_budget_cascade(cascade)
@@ -1582,13 +1586,18 @@ class ResetBudgetJob:
             return _BudgetCascadeFailed(cascade=cascade, error=e)
 
         await self._invalidate_budget_cascade_caches(cascade)
+        endusers_invalidation: Final = await self._invalidate_enduser_caches(cascade)
         return _BudgetCascadeCommitted(
             cascade=cascade,
             advanced=_count_advanced(
                 (advance.reset_at for advance in cascade.budget_resets),
                 cutoff=datetime.now(timezone.utc),
             ),
-            endusers=await self._invalidate_enduser_caches(cascade),
+            endusers=replace(
+                endusers_reset,
+                cursor=None,
+                truncated=endusers_reset.truncated or endusers_invalidation.truncated,
+            ),
         )
 
     async def reset_budget_for_litellm_budget_table(self) -> None:
