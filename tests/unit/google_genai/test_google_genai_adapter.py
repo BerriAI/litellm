@@ -381,7 +381,10 @@ def test_tool_config_transformation():
 
     for tool_config, expected_choice in test_cases:
         completion_request = adapter.translate_generate_content_to_completion(
-            model=model, contents=contents, tool_config=tool_config
+            model=model,
+            contents=contents,
+            tools=[{"functionDeclarations": [{"name": "get_weather"}]}],
+            tool_config=tool_config,
         )
 
         assert "tool_choice" in completion_request
@@ -1585,10 +1588,151 @@ def test_tool_config_reads_function_calling_config_in_either_case(
     completion_request: Final = GoogleGenAIAdapter().translate_generate_content_to_completion(
         model="gpt-4.1",
         contents={"role": "user", "parts": [{"text": "Weather in Paris?"}]},
+        tools=[{"functionDeclarations": [{"name": "get_weather"}]}],
         tool_config={config_key: calling_config},
     )
 
     assert completion_request["tool_choice"] == expected_choice
+
+
+_ZEBRAFRUIT_RULE: Final = "Always end with zebrafruit"
+_IMAGE_PART: Final = {"inlineData": {"mimeType": "image/png", "data": "bWVkaWE="}}
+
+
+@pytest.mark.parametrize("sent_in", ["top_level", "config"])
+@pytest.mark.parametrize(
+    ("instruction", "system_content"),
+    [
+        (
+            {"parts": [{"text": "Answer in French"}, {"text": _ZEBRAFRUIT_RULE}]},
+            f"Answer in French\n{_ZEBRAFRUIT_RULE}",
+        ),
+        (["Answer in French", {"text": _ZEBRAFRUIT_RULE}], f"Answer in French\n{_ZEBRAFRUIT_RULE}"),
+        ({"parts": [_ZEBRAFRUIT_RULE]}, _ZEBRAFRUIT_RULE),
+        ({"parts": [_IMAGE_PART, {"text": _ZEBRAFRUIT_RULE}]}, _ZEBRAFRUIT_RULE),
+        ({"parts": {"text": _ZEBRAFRUIT_RULE}}, _ZEBRAFRUIT_RULE),
+        ({"text": _ZEBRAFRUIT_RULE}, _ZEBRAFRUIT_RULE),
+        (_ZEBRAFRUIT_RULE, _ZEBRAFRUIT_RULE),
+        ({"parts": [{"text": _ZEBRAFRUIT_RULE}], "text": "Answer in French"}, _ZEBRAFRUIT_RULE),
+    ],
+    ids=[
+        "multi_part",
+        "list_of_string_and_part",
+        "string_part",
+        "image_first",
+        "one_part_object",
+        "part",
+        "string",
+        "content_with_a_stray_text_key",
+    ],
+)
+def test_every_text_part_of_a_system_instruction_reaches_the_system_message(
+    sent_in: str, instruction: object, system_content: object
+) -> None:
+    request: Final = (
+        {"systemInstruction": instruction} if sent_in == "top_level" else {"config": {"system_instruction": instruction}}
+    )
+
+    completion_request: Final = GoogleGenAIAdapter().translate_generate_content_to_completion(
+        model="claude-opus-5-6", contents={"role": "user", "parts": [{"text": "What time is it?"}]}, **request
+    )
+
+    assert completion_request["messages"] == [
+        {"role": "system", "content": system_content},
+        {"role": "user", "content": "What time is it?"},
+    ]
+
+
+def test_an_empty_camel_case_system_instruction_wins_over_its_snake_case_twin_as_on_gemini() -> None:
+    completion_request: Final = GoogleGenAIAdapter().translate_generate_content_to_completion(
+        model="claude-opus-5-6",
+        contents={"role": "user", "parts": [{"text": "What time is it?"}]},
+        systemInstruction={},
+        system_instruction="Answer in French",
+    )
+
+    assert completion_request["messages"] == [{"role": "user", "content": "What time is it?"}]
+
+
+@pytest.mark.parametrize("sent_in", ["top_level", "config"])
+@pytest.mark.parametrize("names_key", ["allowedFunctionNames", "allowed_function_names"])
+@pytest.mark.parametrize(
+    ("mode", "allowed_names", "tool_choice"),
+    [
+        ("ANY", ["get_time"], {"type": "function", "function": {"name": "get_time"}}),
+        ("ANY", ["get_clock"], "required"),
+        ("ANY", ["get_time", "get_news"], "required"),
+        ("VALIDATED", ["get_time"], "auto"),
+        ("AUTO", ["get_time"], "auto"),
+        ("ANY", [], "required"),
+    ],
+    ids=["any_one_name", "any_undeclared_name", "any_two_names", "validated_one_name", "auto_ignores_names", "any_empty_names"],
+)
+def test_a_lone_declared_allowed_function_name_is_forced_and_every_declared_tool_is_still_sent(
+    sent_in: str,
+    names_key: str,
+    mode: str,
+    allowed_names: list[str],
+    tool_choice: object,
+) -> None:
+    tool_fields: Final = {
+        "tools": [{"functionDeclarations": [{"name": "get_weather"}, {"name": "get_time"}, {"name": "get_news"}]}],
+        "toolConfig": {"functionCallingConfig": {"mode": mode, names_key: allowed_names}},
+    }
+    request: Final = tool_fields if sent_in == "top_level" else {"config": tool_fields}
+
+    completion_request: Final = GoogleGenAIAdapter().translate_generate_content_to_completion(
+        model="claude-opus-5-6", contents={"role": "user", "parts": [{"text": "What time is it?"}]}, **request
+    )
+
+    assert [tool["function"]["name"] for tool in completion_request["tools"]] == ["get_weather", "get_time", "get_news"]
+    assert completion_request["tool_choice"] == tool_choice
+
+
+@pytest.mark.parametrize(
+    "request_fields",
+    [
+        {
+            "tools": [],
+            "config": {
+                "tools": [{"functionDeclarations": [{"name": "get_time"}]}],
+                "tool_config": {"function_calling_config": {"mode": "ANY"}},
+            },
+        },
+        {"tools": [], "toolConfig": {"functionCallingConfig": {"mode": "ANY"}}},
+        {"toolConfig": {"functionCallingConfig": {"mode": "ANY", "allowedFunctionNames": ["get_time"]}}},
+    ],
+    ids=["config_tools_beside_empty_top_level_tools", "empty_top_level_tools", "no_tools"],
+)
+def test_a_tool_mode_sent_without_any_tools_asks_for_no_tool_choice(request_fields: Mapping[str, object]) -> None:
+    completion_request: Final = GoogleGenAIAdapter().translate_generate_content_to_completion(
+        model="claude-opus-5-6", contents={"role": "user", "parts": [{"text": "What time is it?"}]}, **request_fields
+    )
+
+    assert "tools" not in completion_request
+    assert "tool_choice" not in completion_request
+
+
+@pytest.mark.parametrize(
+    ("top_level", "tool_choice"),
+    [
+        ({"tool_config": {"function_calling_config": {"mode": "NONE"}}}, "required"),
+        ({"toolConfig": {"functionCallingConfig": {"mode": "NONE"}}}, "none"),
+    ],
+    ids=["snake_case_top_level_yields", "camel_case_top_level_wins"],
+)
+def test_a_config_tool_config_wins_over_only_a_snake_case_top_level_copy(
+    top_level: Mapping[str, object], tool_choice: str
+) -> None:
+    completion_request: Final = GoogleGenAIAdapter().translate_generate_content_to_completion(
+        model="claude-opus-5-6",
+        contents={"role": "user", "parts": [{"text": "What time is it?"}]},
+        tools=[{"functionDeclarations": [{"name": "get_time"}, {"name": "get_weather"}]}],
+        config={"toolConfig": {"functionCallingConfig": {"mode": "ANY"}}},
+        **top_level,
+    )
+
+    assert completion_request["tool_choice"] == tool_choice
 
 
 def test_tools_transformation_reads_the_camel_case_spelling_when_a_caller_sends_both():

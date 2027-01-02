@@ -9,6 +9,7 @@ with standalone extractors for generate_content and MCP.
 from collections.abc import Callable, Iterator, Mapping
 from typing import Final
 
+from litellm.google_genai.adapters.transformation import google_genai_sent_config
 from litellm.litellm_core_utils.api_route_to_call_types import get_call_types_for_route
 from litellm.llms import load_guardrail_translation_mappings
 from litellm.llms.base_llm.guardrail_translation.utils import list_field
@@ -20,8 +21,15 @@ STANDALONE_EXTRACTORS: Final[dict[str, Callable[[Mapping[str, object]], list[str
 _FUNCTION_DECLARATION_KEYS: Final = ("functionDeclarations", "function_declarations")
 
 
+def _generate_content_tools(data: Mapping[str, object]) -> Iterator[object]:
+    sent_config: Final = google_genai_sent_config(data)
+    yield from list_field(data, "tools")
+    yield from list_field(sent_config[1] if sent_config is not None else None, "tools")
+    yield from list_field(data.get("extra_body"), "tools")
+
+
 def _function_declarations(data: Mapping[str, object]) -> Iterator[object]:
-    for tool in list_field(data, "tools"):
+    for tool in _generate_content_tools(data):
         for key in _FUNCTION_DECLARATION_KEYS:
             yield from list_field(tool, key)
 

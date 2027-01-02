@@ -80,7 +80,6 @@ class GoogleGenAIConfig(BaseGoogleGenAIGenerateContentConfig, VertexLLM):
         """
         return [
             "http_options",
-            "system_instruction",
             "temperature",
             "top_p",
             "top_k",
@@ -97,11 +96,6 @@ class GoogleGenAIConfig(BaseGoogleGenAIGenerateContentConfig, VertexLLM):
             "response_json_schema",
             "routing_config",
             "model_selection_config",
-            "safety_settings",
-            "tools",
-            "tool_config",
-            "labels",
-            "cached_content",
             "response_modalities",
             "media_resolution",
             "speech_config",

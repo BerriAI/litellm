@@ -19,6 +19,7 @@ from litellm.completion_extras.litellm_responses_transformation.transformation i
 )
 from litellm.constants import PROXY_REJECTED_BEFORE_ROUTING_KEY
 from litellm.exceptions import BadRequestError, GuardrailRaisedException, ModifyResponseException
+from litellm.google_genai.adapters.transformation import google_genai_sent_config
 from litellm.integrations.custom_guardrail import (
     CustomGuardrail,
     log_guardrail_information,
@@ -95,6 +96,15 @@ _TOOL_CARRYING_INPUT_TYPES: Final = frozenset({"tool_search_output", ADDITIONAL_
 _DECLARATION_KEYS: Final = ("functionDeclarations", "function_declarations")
 _NON_TOOL_PART_KEYS: Final = frozenset({*_DECLARATION_KEYS, "cachePoint", "type"})
 _TOOL_CONFIG_KEYS: Final = ("toolConfig", "tool_config")
+_GENERATE_CONTENT_CALL_TYPES: Final = frozenset(
+    call_type.value
+    for call_type in (
+        CallTypes.generate_content,
+        CallTypes.agenerate_content,
+        CallTypes.generate_content_stream,
+        CallTypes.agenerate_content_stream,
+    )
+)
 _FUNCTION_CALLING_CONFIG_KEYS: Final = ("functionCallingConfig", "function_calling_config")
 _ALLOWED_FUNCTION_NAMES_KEYS: Final = ("allowedFunctionNames", "allowed_function_names")
 _FORCED_FUNCTION_CALLING_MODES: Final = frozenset({"ANY", "VALIDATED"})
@@ -604,10 +614,30 @@ def _grouped_values(pairs: Iterable[tuple[str, _GroupedT]]) -> Mapping[str, tupl
     return MappingProxyType({key: tuple(dict.fromkeys(value for _, value in group)) for key, group in groups})
 
 
-def _request_layers(data: object) -> tuple[Mapping[str, object], ...]:
+def _sent_config_layers(
+    fields: Mapping[str, object], call_type: str | None
+) -> tuple[tuple[str, Mapping[str, object]], ...]:
+    sent_config: Final = google_genai_sent_config(fields) if call_type in _GENERATE_CONTENT_CALL_TYPES else None
+    if sent_config is None or _object_mapping(fields.get(sent_config[0])) is None:
+        return ()
+    config_field, sent_fields = sent_config
+    return ((config_field, dict(sent_fields)),)
+
+
+def _keyed_request_layers(data: object, call_type: str | None) -> tuple[tuple[str | None, Mapping[str, object]], ...]:
     fields: Final = _object_mapping(data)
-    extra_body: Final = _object_mapping(fields.get("extra_body")) if fields is not None else None
-    return tuple(layer for layer in (fields, extra_body) if layer is not None)
+    if fields is None:
+        return ()
+    extra_body: Final = _object_mapping(fields.get("extra_body"))
+    return (
+        (None, fields),
+        *_sent_config_layers(fields, call_type),
+        *((("extra_body", extra_body),) if extra_body is not None else ()),
+    )
+
+
+def _request_layers(data: object, call_type: str | None) -> tuple[Mapping[str, object], ...]:
+    return tuple(layer for _, layer in _keyed_request_layers(data, call_type))
 
 
 def _layer_sent_tools(layer: Mapping[str, object]) -> tuple[object, ...]:
@@ -618,16 +648,16 @@ def _layer_sent_tools(layer: Mapping[str, object]) -> tuple[object, ...]:
     )
 
 
-def _sent_tools(data: object) -> tuple[object, ...]:
-    return tuple(chain.from_iterable(map(_layer_sent_tools, _request_layers(data))))
+def _sent_tools(data: object, call_type: str | None) -> tuple[object, ...]:
+    return tuple(chain.from_iterable(map(_layer_sent_tools, _request_layers(data, call_type))))
 
 
-def _sent_fields(data: object) -> Mapping[str, object]:
-    return dict(chain.from_iterable(layer.items() for layer in _request_layers(data)))
+def _sent_fields(data: object, call_type: str | None) -> Mapping[str, object]:
+    return dict(chain.from_iterable(layer.items() for layer in _request_layers(data, call_type)))
 
 
-def _container_denial(data: object, denied: Sequence[tuple[_ToolTarget, str]]) -> str | None:
-    if not _sent_fields(data).get("container"):
+def _container_denial(data: object, denied: Sequence[tuple[_ToolTarget, str]], call_type: str | None) -> str | None:
+    if not _sent_fields(data, call_type).get("container"):
         return None
     return next((message for (_, tool_type), message in denied if _is_code_execution_type(tool_type)), None)
 
@@ -644,6 +674,11 @@ def _policy_violation(detection_message: str) -> HTTPException:
 
 def _is_generate_content_stream_route(route: str | None) -> bool:
     return route is not None and CallTypes.agenerate_content_stream in (get_call_types_for_route(route) or ())
+
+
+def _route_call_type(route: str | None) -> str | None:
+    call_types: Final = get_call_types_for_route(route) if route is not None else None
+    return call_types[0].value if call_types else None
 
 
 def _sse_chunk_bytes(chunk: object) -> bytes | None:
@@ -1391,18 +1426,18 @@ class ToolPermissionGuardrail(CustomGuardrail):
             tool_call for block in content if (tool_call := self._anthropic_tool_use_to_tool_call(block)) is not None
         )
 
-    def _returned_call_names(self, data: Mapping[str, object]) -> _ReturnedCalls:
+    def _returned_call_names(self, data: Mapping[str, object], call_type: str | None) -> _ReturnedCalls:
         bridged_calls: Final = MappingProxyType(
             {sent_name: ((tool.full_name, tool.name),) for sent_name, tool in _bridged_tools(data).items()}
         )
-        sent_tools: Final = _sent_tools(_REQUEST_DATA.validate_python(data))
+        sent_tools: Final = _sent_tools(_REQUEST_DATA.validate_python(data), call_type)
         code_execution_calls: Final = _code_execution_judged_calls(_with_implied_code_execution(sent_tools))
         member_names: Final = tuple(chain.from_iterable(map(self._bare_member_names, sent_tools)))
         if not member_names:
             return _ReturnedCalls(named=bridged_calls, code_execution=code_execution_calls)
         top_level_tools: Final = (tool for tool in sent_tools if not _is_namespace(tool))
         top_level_names: Final = frozenset(name for name in map(declared_function_name, top_level_tools) if name)
-        listed: Final = frozenset(name for name, _ in self._collect_request_tools(data) if name is not None)
+        listed: Final = frozenset(name for name, _ in self._collect_request_tools(data, call_type) if name is not None)
         own_names: Final = frozenset(bare for _, bare in member_names if bare in listed) | top_level_names
         returned_members: Final = _grouped_values(
             chain(
@@ -1599,15 +1634,15 @@ class ToolPermissionGuardrail(CustomGuardrail):
     def _forced_layer_names(self, layer: Mapping[str, object]) -> tuple[str | None, ...]:
         return (self._get_named_tool_choice(layer.get("tool_choice")), self._get_named_function_call(layer))
 
-    def _collect_request_tools(self, data: Mapping[str, object]) -> tuple[_ToolTarget, ...]:
+    def _collect_request_tools(self, data: Mapping[str, object], call_type: str | None) -> tuple[_ToolTarget, ...]:
         request: Final = _REQUEST_DATA.validate_python(data)
-        layers: Final = _request_layers(request)
+        layers: Final = _request_layers(request, call_type)
         listed: Final = tuple(chain.from_iterable(map(self._listed_layer_targets, layers)))
         listed_names: Final = frozenset(name for name, _ in listed)
         forced: Final = chain.from_iterable(map(self._forced_layer_names, layers))
         replayed: Final = map(_function_tool_name, replayed_tool_search_tools(request))
         input_tools: Final = _tools_in_items(tuple(chain.from_iterable(map(_input_items, layers))))
-        implied_tools: Final = _implied_code_execution_tools(_sent_tools(request))
+        implied_tools: Final = _implied_code_execution_tools(_sent_tools(request, call_type))
         return (
             *listed,
             *((name, "function") for name in forced if name is not None and name not in listed_names),
@@ -1771,6 +1806,7 @@ class ToolPermissionGuardrail(CustomGuardrail):
         self,
         data: dict[str, object],
         denied_targets: frozenset[_ToolTarget],
+        call_type: str | None,
     ):
         """
         Remove denied tools from the request, and relax any tool_choice that would still require one
@@ -1782,11 +1818,10 @@ class ToolPermissionGuardrail(CustomGuardrail):
 
         denied_names: Final = frozenset(name for name, _ in denied_targets if name is not None)
         request: Final = _REQUEST_DATA.validate_python(data)
-        kept_layers: Final = tuple(
-            self._kept_layer(layer, denied_targets, denied_names) for layer in _request_layers(request)
-        )
+        keyed_layers: Final = _keyed_request_layers(request, call_type)
+        kept_layers: Final = tuple(self._kept_layer(layer, denied_targets, denied_names) for _, layer in keyed_layers)
 
-        sent_tools: Final = _layer_sent_tools(_sent_fields(request))
+        sent_tools: Final = _layer_sent_tools(_sent_fields(request, call_type))
         kept_sent: Final = reduce(_KeptLayer.overlaid_by, kept_layers)
         kept_sent_tools: Final = kept_sent.sent_tools()
         removed_names: Final = denied_names | (
@@ -1806,9 +1841,16 @@ class ToolPermissionGuardrail(CustomGuardrail):
             self._rewritten_layer_fields(kept, rewrite_choice, removed_names, "function" in kept_types)
             for kept in kept_layers
         )
-        data.update(rewritten[0])
-        if len(rewritten) > 1 and rewritten[1]:
-            data["extra_body"] = {**kept_layers[1].fields, **rewritten[1]}  # rebind-ok: rewrite mode edits in place
+        layer_keys: Final = tuple(key for key, _ in keyed_layers)
+        top_level_fields: Final = next(
+            (fields for key, fields in zip(layer_keys, rewritten, strict=True) if key is None), dict[str, object]()
+        )
+        nested_layers: Final = {
+            key: {**(_object_mapping(data.get(key)) or {}), **fields}
+            for key, fields in zip(layer_keys, rewritten, strict=True)
+            if key is not None and fields
+        }
+        data.update({**top_level_fields, **nested_layers})
 
         messages: Final = without_tool_search_items_loading(_REQUEST_DATA.validate_python(data), denied_names)
         if messages is not None:
@@ -1946,7 +1988,7 @@ class ToolPermissionGuardrail(CustomGuardrail):
         if data.get("web_search_options") is not None and self._denies_web_search():
             record_web_search_denied(data)
 
-        new_tools: Final = self._collect_request_tools(data)
+        new_tools: Final = self._collect_request_tools(data, call_type)
         if not new_tools:
             verbose_proxy_logger.debug(
                 "Tool Permission Guardrail: not running guardrail. No tools or functions in data"
@@ -1954,7 +1996,7 @@ class ToolPermissionGuardrail(CustomGuardrail):
             return data
 
         bridged: Final = _bridged_tools(_REQUEST_DATA.validate_python(data))
-        sent_tools: Final = _with_implied_code_execution(_sent_tools(_REQUEST_DATA.validate_python(data)))
+        sent_tools: Final = _with_implied_code_execution(_sent_tools(_REQUEST_DATA.validate_python(data), call_type))
         member_names: Final = (
             *chain.from_iterable(map(self._bare_member_names, sent_tools)),
             *chain.from_iterable(map(_code_execution_call_names, sent_tools)),
@@ -1973,13 +2015,15 @@ class ToolPermissionGuardrail(CustomGuardrail):
         for _, message in denied:
             verbose_proxy_logger.info("Tool Permission Guardrail: %s", message)
         detection_message: Final = (
-            denied[0][1] if denied and self.on_disallowed_action == "block" else _container_denial(data, denied)
+            denied[0][1]
+            if denied and self.on_disallowed_action == "block"
+            else _container_denial(data, denied, call_type)
         )
         if detection_message is not None:
             raise _policy_violation(detection_message)
 
         if denied:
-            self._modify_request_with_permission_errors(data, frozenset(target for target, _ in denied))
+            self._modify_request_with_permission_errors(data, frozenset(target for target, _ in denied), call_type)
 
         verbose_proxy_logger.debug("Tool Permission Guardrail Pre-Call Hook: All tools allowed")
 
@@ -2112,7 +2156,9 @@ class ToolPermissionGuardrail(CustomGuardrail):
 
         verbose_proxy_logger.debug("Tool Permission Guardrail: Found %s tool calls", len(tool_calls))
 
-        denied_tools: Final = self._evaluate_tool_calls(tool_calls, self._returned_call_names(data))
+        denied_tools: Final = self._evaluate_tool_calls(
+            tool_calls, self._returned_call_names(data, _route_call_type(user_api_key_dict.request_route))
+        )
 
         if not denied_tools:
             verbose_proxy_logger.debug("Tool Permission Guardrail Post-Call Hook: All tools allowed")
@@ -2154,7 +2200,8 @@ class ToolPermissionGuardrail(CustomGuardrail):
         )
         if isinstance(assembled_model_response, ModelResponse):
             denied_tools = self._check_assembled_stream(
-                assembled_model_response, self._returned_call_names(request_data)
+                assembled_model_response,
+                self._returned_call_names(request_data, _route_call_type(user_api_key_dict.request_route)),
             )
             if denied_tools:
                 self._modify_response_with_permission_errors(assembled_model_response, denied_tools)
@@ -2171,8 +2218,11 @@ class ToolPermissionGuardrail(CustomGuardrail):
     def _raw_stream_to_deliver(
         self, source_chunks: Sequence[object], request_data: Mapping[str, object], route: str | None
     ) -> Sequence[object]:
+        call_type: Final = _route_call_type(route)
         if is_raw_sse_stream(source_chunks) and _is_generate_content_stream_route(route):
-            return self._generate_content_stream_to_deliver(source_chunks, self._returned_call_names(request_data))
+            return self._generate_content_stream_to_deliver(
+                source_chunks, self._returned_call_names(request_data, call_type)
+            )
         anthropic_response: Final = assemble_anthropic_sse_stream(
             source_chunks, restore_identity=True, through_upstream_error=True
         )
@@ -2187,7 +2237,7 @@ class ToolPermissionGuardrail(CustomGuardrail):
                 )
             return source_chunks
         return self._anthropic_stream_to_deliver(
-            anthropic_response, source_chunks, self._returned_call_names(request_data)
+            anthropic_response, source_chunks, self._returned_call_names(request_data, call_type)
         )
 
     def _generate_content_stream_to_deliver(

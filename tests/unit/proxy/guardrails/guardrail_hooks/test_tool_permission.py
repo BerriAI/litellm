@@ -16,8 +16,10 @@ from unittest.mock import patch
 import anthropic
 import httpx
 import pytest
+import respx
 from anthropic.types import Message, TextBlock, ToolUseBlock
 
+import litellm
 from litellm.caching.dual_cache import DualCache
 
 
@@ -2614,6 +2616,34 @@ class TestToolPermissionGuardrailContainerUploads:
         assert await self._deployment_call(guardrail, request) == request
 
 
+_GENERATE_CONTENT_UPSTREAMS: Final = (
+    pytest.param(
+        "gemini/gemini-3.8-flash",
+        "https://generativelanguage.googleapis.com/",
+        {
+            "candidates": [{"content": {"role": "model", "parts": [{"text": "hi"}]}, "finishReason": "STOP"}],
+            "usageMetadata": {"promptTokenCount": 2, "candidatesTokenCount": 1, "totalTokenCount": 3},
+        },
+        {},
+        id="native_gemini",
+    ),
+    pytest.param(
+        "hosted_vllm/grok",
+        "http://upstream.test/v1/chat/completions",
+        {
+            "id": "c",
+            "object": "chat.completion",
+            "created": 1,
+            "model": "grok",
+            "choices": [{"index": 0, "message": {"role": "assistant", "content": "hi"}, "finish_reason": "stop"}],
+            "usage": {"prompt_tokens": 2, "completion_tokens": 1, "total_tokens": 3},
+        },
+        {"api_base": "http://upstream.test/v1"},
+        id="chat_adapter",
+    ),
+)
+
+
 class TestToolPermissionGuardrailAnthropicMessages:
     """LIT-5250: /v1/messages responses arrive as Anthropic content blocks, not a
     ModelResponse. Before the fix the hooks early-returned on that shape, so every
@@ -3900,6 +3930,158 @@ class TestToolPermissionGuardrailAnthropicMessages:
         assert top_fields != fields
         assert extra_message == top_message
         assert extra["extra_body"] == {**top_fields, "seed": 7}
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("config_field", ["config", "generationConfig", "generation_config"])
+    @pytest.mark.parametrize(
+        "fields",
+        [
+            {"tools": [{"functionDeclarations": [{"name": "get_weather"}, {"name": "delete_db"}]}]},
+            {
+                "tools": [{"function_declarations": [{"name": "get_weather"}, {"name": "delete_db"}]}],
+                "tool_config": {"function_calling_config": {"mode": "ANY", "allowed_function_names": ["delete_db"]}},
+            },
+        ],
+        ids=["tools", "tools_and_tool_config"],
+    )
+    async def test_generate_content_config_tools_are_judged_and_rewritten_like_the_same_top_level_fields(
+        self, config_field: str, fields: dict[str, object]
+    ) -> None:
+        rules = [{"id": "deny_delete", "tool_name": r"^delete_db$", "decision": "deny"}]
+        base = {"model": "gemini-3.8-flash", "contents": [{"role": "user", "parts": [{"text": "hi"}]}]}
+        top_request = {**base, **copy.deepcopy(fields)}
+        config_request = {**base, config_field: {**copy.deepcopy(fields), "temperature": 0.2}}
+
+        top_message, top = await self._blocked_and_rewritten(rules, top_request, "agenerate_content")
+        config_message, in_config = await self._blocked_and_rewritten(rules, config_request, "agenerate_content")
+
+        top_fields = {key: top[key] for key in fields}
+        assert top_fields != fields
+        assert config_message == top_message
+        assert in_config[config_field] == {**top_fields, "temperature": 0.2}
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("on_disallowed_action", ["block", "rewrite"])
+    @pytest.mark.parametrize(
+        "request_fields",
+        [
+            {
+                "tools": [{"functionDeclarations": [{"name": "get_weather"}]}],
+                "config": {"tools": [{"functionDeclarations": [{"name": "delete_db"}]}]},
+            },
+            {
+                "config": {"tools": [{"functionDeclarations": [{"name": "get_weather"}]}]},
+                "generationConfig": {"tools": [{"functionDeclarations": [{"name": "delete_db"}]}]},
+            },
+            {"tools": [], "config": {"tools": [{"functionDeclarations": [{"name": "delete_db"}]}]}},
+        ],
+        ids=["config_beside_top_level_tools", "generation_config_beside_config", "config_beside_empty_top_level_tools"],
+    )
+    async def test_generate_content_config_tools_litellm_never_sends_are_neither_denied_nor_rewritten(
+        self, request_fields: dict[str, object], on_disallowed_action: Literal["block", "rewrite"]
+    ) -> None:
+        guardrail = self._pre_call(
+            [{"id": "deny_delete", "tool_name": r"^delete_db$", "decision": "deny"}], on_disallowed_action
+        )
+        request = {
+            "model": "gemini-3.8-flash",
+            "contents": [{"role": "user", "parts": [{"text": "hi"}]}],
+            **copy.deepcopy(request_fields),
+        }
+
+        result = await self._run_pre_call(guardrail, request, "agenerate_content")
+
+        assert {key: result[key] for key in request_fields} == request_fields
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(("model", "upstream_url", "reply", "route_params"), _GENERATE_CONTENT_UPSTREAMS)
+    async def test_a_rewrite_that_empties_the_top_level_tools_sends_no_denied_tool_from_config(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        model: str,
+        upstream_url: str,
+        reply: dict[str, object],
+        route_params: dict[str, str],
+    ) -> None:
+        from litellm.google_genai.main import agenerate_content
+
+        monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+        guardrail = self._pre_call([{"id": "deny_delete", "tool_name": r"^delete_db$", "decision": "deny"}], "rewrite")
+        delete_db = [{"functionDeclarations": [{"name": "delete_db", "parameters": {"type": "object"}}]}]
+        rewritten = await self._run_pre_call(
+            guardrail,
+            {
+                "model": model,
+                "contents": [{"role": "user", "parts": [{"text": "drop the users table"}]}],
+                "tools": copy.deepcopy(delete_db),
+                "config": {"tools": copy.deepcopy(delete_db)},
+            },
+            "agenerate_content",
+        )
+
+        with respx.mock() as upstream:
+            route = upstream.post(url__startswith=upstream_url).mock(return_value=httpx.Response(200, json=reply))
+            await agenerate_content(**rewritten, api_key="k", **route_params)
+
+        assert "delete_db" not in route.calls.last.request.content.decode()
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(("model", "upstream_url", "reply", "route_params"), _GENERATE_CONTENT_UPSTREAMS)
+    async def test_a_rewrite_beside_a_snake_case_top_level_tool_config_sends_no_denied_name_from_config(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        model: str,
+        upstream_url: str,
+        reply: dict[str, object],
+        route_params: dict[str, str],
+    ) -> None:
+        from litellm.google_genai.main import agenerate_content
+
+        monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+        guardrail = self._pre_call([{"id": "deny_delete", "tool_name": r"^delete_db$", "decision": "deny"}], "rewrite")
+        rewritten = await self._run_pre_call(
+            guardrail,
+            {
+                "model": model,
+                "contents": [{"role": "user", "parts": [{"text": "drop the users table"}]}],
+                "tool_config": {"function_calling_config": {"mode": "ANY", "allowed_function_names": ["get_weather"]}},
+                "config": {
+                    "tools": [{"functionDeclarations": [{"name": "get_weather"}, {"name": "delete_db"}]}],
+                    "toolConfig": {"functionCallingConfig": {"mode": "ANY", "allowedFunctionNames": ["delete_db"]}},
+                },
+            },
+            "agenerate_content",
+        )
+
+        with respx.mock() as upstream:
+            route = upstream.post(url__startswith=upstream_url).mock(return_value=httpx.Response(200, json=reply))
+            await agenerate_content(**rewritten, api_key="k", **route_params)
+
+        assert "delete_db" not in route.calls.last.request.content.decode()
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("on_disallowed_action", ["block", "rewrite"])
+    @pytest.mark.parametrize("tool_mode", ["any", "validated"])
+    async def test_pre_call_leaves_an_interactions_tool_mode_alone_under_a_default_deny_guardrail(
+        self, tool_mode: str, on_disallowed_action: Literal["block", "rewrite"]
+    ) -> None:
+        guardrail = self._pre_call(
+            [{"id": "allow_weather", "tool_name": r"^get_weather$", "decision": "allow"}],
+            on_disallowed_action,
+            default_action="deny",
+        )
+        get_weather = {"type": "function", "name": "get_weather", "parameters": {"type": "object"}}
+        request = {
+            "model": "gemini-3.8-flash",
+            "input": "What is the weather in Paris?",
+            "tools": [get_weather],
+            "generation_config": {"tool_choice": tool_mode},
+        }
+
+        result = await self._run_pre_call(guardrail, request, "acreate_interaction")
+
+        assert result["tools"] == [get_weather]
+        assert result["generation_config"] == {"tool_choice": tool_mode}
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize(

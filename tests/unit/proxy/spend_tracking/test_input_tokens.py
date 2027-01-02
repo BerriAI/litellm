@@ -365,6 +365,27 @@ def test_a_gemini_thought_signature_counts_its_decoded_size_because_gemini_bills
     assert signed_tokens - unsigned_tokens == 3000
 
 
+@pytest.mark.parametrize("config_field", ["config", "generationConfig"])
+def test_a_gemini_instruction_and_tools_sent_from_config_count_like_the_same_fields_at_the_top_level(
+    config_field: str,
+) -> None:
+    request_fields: Final = {
+        "system_instruction": "Answer like a pirate and never mention the weather. " * 10,
+        "tools": [{"functionDeclarations": [{"name": "lookup", "description": "Look up a customer record. " * 5}]}],
+    }
+    question: Final = _user({"text": "Find customer 7."})
+
+    from_config: Final = _gemini_tokens(question, **{config_field: request_fields})
+    from_top_level: Final = _gemini_tokens(
+        question,
+        systemInstruction={"parts": [{"text": request_fields["system_instruction"]}]},
+        tools=request_fields["tools"],
+    )
+
+    assert from_config is not None
+    assert from_config == from_top_level
+
+
 @pytest.mark.parametrize("field", ["systemInstruction", "system_instruction"])
 def test_a_gemini_system_instruction_is_counted(field: str) -> None:
     instruction: Final = "Answer like a pirate and never mention the weather. " * 10
