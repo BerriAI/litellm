@@ -10,7 +10,7 @@ Read [README.md](README.md) first. It traces a call from `completion_cost` to th
 ## Cost map flag names
 
 - A new flag that only one provider's models carry starts with that provider's name, as `gemini_native_audio`, `bedrock_output_config_effort_ceiling`, and `vertex_ai_audio_api` do. A capability is `<provider>_supports_<thing>` and a behavior is `<provider>_uses_<thing>`, such as `gemini_supports_<thing>`. Do not name a new one `supports_<provider>_<thing>`. The flags already spelled that way, like `supports_bedrock_tool_cache_point`, keep their names
-- A new cost map field, flat or inside a row's config object, is declared in `litellm/rust/crates/model-catalog/src/wire/attributes.rs` in its own PR that merges before the row that uses it. `cost-map-guard` loads every changed cost map through the catalog built from the target branch, and that catalog refuses a key it does not know. Check it with `cargo run --manifest-path litellm/rust/Cargo.toml -p litellm-model-catalog --bin check-registry -- model_prices_and_context_window.json`
+- A new cost map field other than a `supports_*` flag or a price key, flat or inside a row's config object, is declared in `litellm/rust/crates/model-catalog/src/wire/attributes.rs` in its own PR that merges before the row that uses it. `cost-map-guard` loads every changed cost map through the catalog built from the target branch, and that catalog refuses a key it does not know. Check it with `cargo run --manifest-path litellm/rust/Cargo.toml -p litellm-model-catalog --bin check-registry -- model_prices_and_context_window.json`
 
 ## Routing
 

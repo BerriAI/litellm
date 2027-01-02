@@ -93,9 +93,9 @@ attributes! {
     /// What a Gemini model does on every API that serves it.
     gemini_chat_model_config: GeminiChatModelCostMapConfig,
     gemini_compression_caps_target_at_trigger: bool,
-    gemini_compression_default_trigger_tokens: u64 as Count,
-    gemini_compression_max_trigger_tokens: u64 as Count,
-    gemini_compression_min_trigger_tokens: u64 as Count,
+    gemini_compression_default_trigger_tokens: u64,
+    gemini_compression_max_trigger_tokens: u64,
+    gemini_compression_min_trigger_tokens: u64,
     /// Largest `imageSize` tier the model generates. A row without it tops out at 4K.
     gemini_max_image_size: GeminiImageSize,
     gemini_native_audio: bool,
@@ -866,6 +866,15 @@ mod tests {
         false
     )]
     #[case::gemini_realtime_model_config_chat_key("gemini_realtime_model_config", json!({"supports_vision": true}), false)]
+    #[case::gemini_compression_caps_target_at_trigger("gemini_compression_caps_target_at_trigger", json!(true), true)]
+    #[case::gemini_compression_caps_target_at_trigger_not_a_bool("gemini_compression_caps_target_at_trigger", json!("true"), false)]
+    #[case::gemini_compression_default_trigger_tokens("gemini_compression_default_trigger_tokens", json!(32000), true)]
+    #[case::gemini_compression_max_trigger_tokens("gemini_compression_max_trigger_tokens", json!(128000), true)]
+    #[case::gemini_compression_min_trigger_tokens("gemini_compression_min_trigger_tokens", json!(5000), true)]
+    #[case::gemini_compression_min_trigger_tokens_string("gemini_compression_min_trigger_tokens", json!("5000"), false)]
+    #[case::gemini_compression_min_trigger_tokens_float("gemini_compression_min_trigger_tokens", json!(5000.0), false)]
+    #[case::gemini_compression_min_trigger_tokens_bool("gemini_compression_min_trigger_tokens", json!(true), false)]
+    #[case::gemini_compression_min_trigger_tokens_negative("gemini_compression_min_trigger_tokens", json!(-5), false)]
     #[case::gemini_realtime_model_config_price("gemini_realtime_model_config", json!({"input_cost_per_token": 1e-6}), false)]
     #[case::gemini_chat_model_config_empty("gemini_chat_model_config", json!({}), true)]
     #[case::gemini_chat_model_config_unknown_key("gemini_chat_model_config", json!({"uses_thinking": false}), false)]
