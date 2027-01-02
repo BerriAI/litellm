@@ -101,22 +101,39 @@ def load_spend_log_scalar_columns(
 
 
 _SPEND_LOG_COLUMNS: Final = load_spend_log_scalar_columns()
+_SPEND_LOG_COLUMN_ITEMS: Final = tuple(_SPEND_LOG_COLUMNS.items())
+_NON_CONTAINER_EXACT_TYPES: Final[frozenset[type]] = frozenset(
+    (str, bytes, bytearray, int, float, bool, datetime, type(None))
+)
+_CONTAINER_EXACT_TYPES: Final[frozenset[type]] = frozenset((dict, list, tuple, set, frozenset))
+_INT32_MIN: Final = -(1 << 31)
+_INT32_MAX: Final = 1 << 31
+_INT64_MIN: Final = -(2**63)
+_INT64_MAX: Final = 2**63
 
 
-def _matches_scalar_type(value: object, column_type: str, optional: bool, containers_only: bool) -> bool:
-    if containers_only:
-        return not _is_container(value)
-    if value is None:
-        return optional
-    if isinstance(value, bool):
-        return column_type == "Boolean"
-    if column_type == "Int":
-        return isinstance(value, (int, float)) and -(1 << 31) <= value < (1 << 31)
-    if column_type == "Float":
-        return isfinite(value) if isinstance(value, float) else isinstance(value, int) and -(2**63) <= value < 2**63
-    if column_type != "DateTime":
-        return column_type == "String" and isinstance(value, str)
-    if isinstance(value, datetime):
+def _matches_int_type(value: object, vt: type) -> bool:
+    if vt is int and isinstance(value, int):
+        return _INT32_MIN <= value < _INT32_MAX
+    if vt is float and isinstance(value, float):
+        return _INT32_MIN <= value < _INT32_MAX
+    if vt is bool or isinstance(value, bool):
+        return False
+    return isinstance(value, (int, float)) and _INT32_MIN <= value < _INT32_MAX
+
+
+def _matches_float_type(value: object, vt: type) -> bool:
+    if vt is float and isinstance(value, float):
+        return isfinite(value)
+    if vt is int and isinstance(value, int):
+        return _INT64_MIN <= value < _INT64_MAX
+    if vt is bool or isinstance(value, bool):
+        return False
+    return isfinite(value) if isinstance(value, float) else isinstance(value, int) and _INT64_MIN <= value < _INT64_MAX
+
+
+def _matches_datetime_type(value: object, vt: type) -> bool:
+    if vt is datetime or isinstance(value, datetime):
         return True
     if not isinstance(value, str) or _DATETIME_TEXT.fullmatch(value) is None:
         return False
@@ -127,11 +144,39 @@ def _matches_scalar_type(value: object, column_type: str, optional: bool, contai
     return True
 
 
+def _matches_scalar_type(value: object, column_type: str, optional: bool, containers_only: bool) -> bool:
+    vt: Final = type(value)
+    if containers_only:
+        if vt in _NON_CONTAINER_EXACT_TYPES:
+            return True
+        if vt in _CONTAINER_EXACT_TYPES:
+            return False
+        return not _is_container(value)
+    if value is None:
+        return optional
+    if column_type == "String":
+        return vt is str or isinstance(value, str)
+    if column_type == "Int":
+        return _matches_int_type(value, vt)
+    if column_type == "Float":
+        return _matches_float_type(value, vt)
+    if column_type == "DateTime":
+        return _matches_datetime_type(value, vt)
+    if column_type == "Boolean":
+        return vt is bool or isinstance(value, bool)
+    return False
+
+
 def _as_text(value: object) -> str:
     return value.isoformat() if isinstance(value, datetime) else str(value)
 
 
 def _is_container(value: object) -> bool:
+    vt: Final = type(value)
+    if vt in _NON_CONTAINER_EXACT_TYPES:
+        return False
+    if vt in _CONTAINER_EXACT_TYPES:
+        return True
     return not isinstance(value, _STRING_OR_BYTES) and isinstance(value, _CONTAINER_TYPES)
 
 
@@ -140,12 +185,48 @@ def _canonical_row_text(row: Mapping[str, object]) -> str:
     return json.dumps(json.loads(json.dumps(dict(row), default=_as_text)), sort_keys=True)
 
 
+def _has_container_column(row: Mapping[str, object]) -> bool:
+    for column, _ in _SPEND_LOG_COLUMN_ITEMS:
+        if column not in row:
+            continue
+        value = row[column]
+        vt = type(value)
+        if vt in _NON_CONTAINER_EXACT_TYPES:
+            continue
+        if vt in _CONTAINER_EXACT_TYPES or _is_container(value):
+            return True
+    return False
+
+
+def _has_mismatched_column(row: Mapping[str, object]) -> bool:
+    for column, (column_type, optional) in _SPEND_LOG_COLUMN_ITEMS:
+        if column in row and not _matches_scalar_type(row[column], column_type, optional, False):
+            return True
+    return False
+
+
 def conform_spend_log_columns(row: Mapping[str, object], *, containers_only: bool = False) -> Mapping[str, object]:
+    if containers_only:
+        if not _has_container_column(row):
+            return row
+        container_replacements: Final = {
+            column: None if optional else _EMPTY_BY_TYPE[column_type]
+            for column, (column_type, optional) in _SPEND_LOG_COLUMN_ITEMS
+            if column in row and _is_container(row[column])
+        }
+        return {**row, **container_replacements}
+
+    if not _has_mismatched_column(row):
+        return row
     replacements: Final = {
         column: None if optional else _EMPTY_BY_TYPE[column_type]
-        for column, (column_type, optional) in _SPEND_LOG_COLUMNS.items()
-        if column in row and not _matches_scalar_type(row[column], column_type, optional, containers_only)
+        for column, (column_type, optional) in _SPEND_LOG_COLUMN_ITEMS
+        if column in row and not _matches_scalar_type(row[column], column_type, optional, False)
     }
-    if not containers_only and "request_id" in replacements:
-        replacements["request_id"] = f"recovered-{uuid5(NAMESPACE_OID, _canonical_row_text(row))}"
-    return {**row, **replacements} if replacements else row
+    if "request_id" in replacements:
+        return {
+            **row,
+            **replacements,
+            "request_id": f"recovered-{uuid5(NAMESPACE_OID, _canonical_row_text(row))}",
+        }
+    return {**row, **replacements}

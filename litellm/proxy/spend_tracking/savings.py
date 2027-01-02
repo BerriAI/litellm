@@ -41,6 +41,72 @@ class SavingsSpend(NamedTuple):
     gateway_injected_caching: float = 0.0
 
 
+_ZERO_SAVINGS: Final = SavingsSpend(0.0, 0.0, 0.0, 0.0)
+_RAW_USAGE_TOP_CACHE_KEYS: Final = (
+    "cache_read_input_tokens",
+    "cache_creation_input_tokens",
+    "prompt_cache_hit_tokens",
+)
+_RAW_USAGE_DETAIL_CACHE_KEYS: Final = (
+    "cached_tokens",
+    "cache_creation_tokens",
+    "cache_creation_input_tokens",
+    "cache_write_tokens",
+)
+
+
+def _as_mapping(value: object) -> Mapping[object, object] | None:
+    if isinstance(value, (dict, Mapping)):
+        return value  # pyright: ignore[reportUnknownVariableType]  # read-only Mapping view
+    return None
+
+
+def _is_nonzero_or_nonint_token_value(value: object) -> bool:
+    if value is None:
+        return False
+    if isinstance(value, int) and not isinstance(value, bool):
+        return value > 0
+    return True
+
+
+def _mapping_has_positive_ttl_tokens(details: object) -> bool:
+    if details is None:
+        return False
+    mapping: Final = _as_mapping(details)
+    if mapping is None:
+        return True
+    for value in mapping.values():
+        if _is_nonzero_or_nonint_token_value(value):
+            return True
+    return False
+
+
+def _usage_dict_may_have_cache_tokens(usage_object: object) -> bool:
+    """Fast check on raw spend-log usage_object before building Usage or looking up pricing."""
+    if not usage_object:
+        return False
+    usage_map: Final = _as_mapping(usage_object)
+    if usage_map is None:
+        return True
+    for key in _RAW_USAGE_TOP_CACHE_KEYS:
+        if _is_nonzero_or_nonint_token_value(usage_map.get(key)):
+            return True
+    if _mapping_has_positive_ttl_tokens(usage_map.get("cache_creation")):
+        return True
+    details: Final = usage_map.get("prompt_tokens_details")
+    if details is None:
+        return False
+    details_map: Final = _as_mapping(details)
+    if details_map is None:
+        return True
+    for key in _RAW_USAGE_DETAIL_CACHE_KEYS:
+        if _is_nonzero_or_nonint_token_value(details_map.get(key)):
+            return True
+    return _mapping_has_positive_ttl_tokens(
+        details_map.get("cache_creation_token_details")
+    ) or _mapping_has_positive_ttl_tokens(details_map.get("cache_creation"))
+
+
 def _coerce_billed_at(value: datetime | str | None) -> datetime | None:
     if isinstance(value, datetime) or value is None:
         return value
@@ -598,42 +664,71 @@ def compute_savings_spend(
     per-request record cannot disagree; rows written before the field shipped carry
     nothing and recompute, mirroring ``_recorded_token_cost``.
     """
+    need_compression: Final = compression_saved_tokens > 0
+    need_cache: Final = _usage_dict_may_have_cache_tokens(usage_object)
+    has_recorded_autorouter: Final = (
+        recorded_autorouter_savings is not None or recorded_autorouter_savings_estimate is not None
+    )
+    need_autorouter: Final = has_recorded_autorouter or (
+        bool(model) and isinstance(routing_decision, Mapping) and bool(routing_decision.get("savings_baseline_model"))
+    )
+    if not need_compression and not need_cache and not need_autorouter:
+        return _ZERO_SAVINGS
+
     # Deployment rates when the request came through one, public rates otherwise --
     # `_effective_model_info` merges a deployment's configured prices over the built-in
     # map, so a negotiated price is not silently replaced by the list rate.
-    request_pricing: Final = _request_savings_pricing(model, custom_llm_provider, model_id, llm_router)
-    provider: Final = request_pricing[0]
-    pricing: Final = request_pricing[1]
-    input_cost: Final = (get_cost_per_unit(pricing, "input_cost_per_token") or 0.0) if pricing else 0.0
-    compression: Final = max(compression_saved_tokens, 0) * input_cost
-    prompt_caching: Final = _prompt_caching_savings(pricing, provider, usage_object, cost_breakdown, billed_at) or 0.0
+    request_pricing: Final = (
+        _request_savings_pricing(model, custom_llm_provider, model_id, llm_router)
+        if (need_compression or need_cache)
+        else None
+    )
+    provider: Final = request_pricing[0] if request_pricing is not None else None
+    pricing: Final = request_pricing[1] if request_pricing is not None else None
+    input_cost: Final = (
+        (get_cost_per_unit(pricing, "input_cost_per_token") or 0.0) if (need_compression and pricing) else 0.0
+    )
+    compression: Final[float] = compression_saved_tokens * input_cost if need_compression else 0.0
+    prompt_caching: Final[float] = (
+        (_prompt_caching_savings(pricing, provider, usage_object, cost_breakdown, billed_at) or 0.0)
+        if need_cache
+        else 0.0
+    )
     gateway_injected_caching: Final = prompt_caching if gateway_injected_cache else 0.0
 
     # The figure the logging path recorded wins, before the usage gate on purpose: a row
     # whose usage no longer parses still carries the number computed when it did.
     recorded_savings: Final = (
-        recorded_estimated_autorouter_savings(
-            MappingProxyType(
-                {
-                    "autorouter_savings": recorded_autorouter_savings,
-                    "autorouter_savings_estimate": recorded_autorouter_savings_estimate,
-                }
+        (
+            recorded_estimated_autorouter_savings(
+                MappingProxyType(
+                    {
+                        "autorouter_savings": recorded_autorouter_savings,
+                        "autorouter_savings_estimate": recorded_autorouter_savings_estimate,
+                    }
+                )
             )
+            if recorded_autorouter_savings_estimate is not None
+            else _numeric_savings(recorded_autorouter_savings)
         )
-        if recorded_autorouter_savings_estimate is not None
-        else _numeric_savings(recorded_autorouter_savings)
+        if need_autorouter
+        else None
     )
-    autorouter: Final = (
-        recorded_savings
-        if recorded_savings is not None or recorded_autorouter_savings_estimate is not None
-        else autorouter_savings_for_request(
-            model=model,
-            custom_llm_provider=custom_llm_provider,
-            routing_decision=routing_decision,
-            usage_object=usage_object,
-            model_id=model_id,
-            llm_router=llm_router,
-            cost_breakdown=cost_breakdown,
+    autorouter: Final[float | None] = (
+        None
+        if not need_autorouter
+        else (
+            recorded_savings
+            if recorded_savings is not None or recorded_autorouter_savings_estimate is not None
+            else autorouter_savings_for_request(
+                model=model,
+                custom_llm_provider=custom_llm_provider,
+                routing_decision=routing_decision,
+                usage_object=usage_object,
+                model_id=model_id,
+                llm_router=llm_router,
+                cost_breakdown=cost_breakdown,
+            )
         )
     )
     savings: Final = SavingsSpend(

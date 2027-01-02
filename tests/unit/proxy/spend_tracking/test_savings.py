@@ -1,4 +1,5 @@
-from typing import Final, Literal
+from collections.abc import Mapping
+from typing import Final, Literal, cast
 
 import pytest
 
@@ -14,7 +15,7 @@ from litellm.proxy.spend_tracking.savings import (
 )
 from litellm.router import Router
 from litellm.types.router import Deployment, LiteLLM_Params
-from litellm.types.utils import Usage
+from litellm.types.utils import PromptTokensDetailsWrapper, Usage
 
 pytestmark = pytest.mark.usefixtures("local_model_cost_map")
 
@@ -1622,3 +1623,168 @@ def test_modeled_baseline_uses_recorded_prices_and_preserves_other_actual_charge
     assert result.savings == pytest.approx(-0.09)
     assert price_baseline_comparison(snapshot.model_copy(update={"prices": None}), usage, "modeled") is None
     assert marks_gateway_injection({"litellm_gateway_injected_cache": True}, "dep-a") is False
+
+
+@pytest.mark.parametrize(
+    "usage_obj",
+    [
+        None,
+        {},
+        {"prompt_tokens": 100, "completion_tokens": 50},
+        {"cache_read_input_tokens": 0, "cache_creation_input_tokens": 0, "prompt_cache_hit_tokens": 0},
+        {"cache_read_input_tokens": -5, "prompt_tokens_details": {"cached_tokens": 0, "cache_write_tokens": 0}},
+        {"cache_creation": {"ephemeral_5m_input_tokens": 0, "ephemeral_1h_input_tokens": None}},
+    ],
+    ids=["none", "empty", "plain-tokens", "zero-top", "nonpositive-details", "zero-ttl"],
+)
+def test_compute_savings_spend_returns_zero_for_absent_or_nonpositive_cache_usage(
+    usage_obj: dict[str, object] | None,
+) -> None:
+    result: Final = compute_savings_spend(
+        model="claude-sonnet-5",
+        custom_llm_provider="anthropic",
+        compression_saved_tokens=0,
+        gateway_injected_cache=False,
+        routing_decision=None,
+        usage_object=usage_obj,
+    )
+    assert result == (0.0, 0.0, 0.0, 0.0)
+
+
+@pytest.mark.parametrize(
+    "usage_object",
+    [
+        {"prompt_tokens": 2000, "cache_read_input_tokens": 1000},
+        {"prompt_tokens": 2000, "prompt_tokens_details": {"cached_tokens": 1000}},
+        {"prompt_tokens": 2000, "cache_creation_input_tokens": 1000},
+        {
+            "prompt_tokens": 2000,
+            "prompt_tokens_details": {"cache_creation_token_details": {"ephemeral_1h_input_tokens": 1000}},
+        },
+        {"prompt_tokens": 2000, "cache_creation": {"ephemeral_1h_input_tokens": 1000}},
+    ],
+    ids=["top-read", "details-read", "top-write", "details-ttl-write", "top-ttl-write"],
+)
+def test_compute_savings_spend_nonzero_cache_shapes_still_price_caching(usage_object: dict[str, object]) -> None:
+    result: Final = compute_savings_spend(
+        model="claude-sonnet-5",
+        custom_llm_provider="anthropic",
+        compression_saved_tokens=0,
+        gateway_injected_cache=True,
+        usage_object=usage_object,
+    )
+    assert result.prompt_caching != 0.0
+    assert result.gateway_injected_caching == pytest.approx(result.prompt_caching)
+
+
+def test_compute_savings_spend_nonzero_compression_and_recorded_autorouter() -> None:
+    compression_only: Final = compute_savings_spend(
+        model="claude-sonnet-5",
+        custom_llm_provider="anthropic",
+        compression_saved_tokens=500,
+        gateway_injected_cache=False,
+        usage_object={"prompt_tokens": 500, "completion_tokens": 20},
+    )
+    assert compression_only.compression > 0.0
+    assert compression_only.prompt_caching == 0.0
+    assert compression_only.autorouter == 0.0
+
+    recorded_ar: Final = compute_savings_spend(
+        model="claude-sonnet-5",
+        custom_llm_provider="anthropic",
+        compression_saved_tokens=0,
+        gateway_injected_cache=False,
+        usage_object={"prompt_tokens": 100, "completion_tokens": 10},
+        recorded_autorouter_savings=0.042,
+    )
+    assert recorded_ar.autorouter == pytest.approx(0.042)
+    assert recorded_ar.compression == 0.0
+    assert recorded_ar.prompt_caching == 0.0
+
+
+@pytest.mark.parametrize(
+    "usage_object",
+    [
+        {"prompt_tokens": 2000, "prompt_tokens_details": {"cache_creation_input_tokens": 1000}},
+        {
+            "prompt_tokens": 2000,
+            "prompt_tokens_details": {"cache_creation": {"ephemeral_1h_input_tokens": 500}},
+        },
+    ],
+    ids=["nested-cache-creation-input-tokens", "nested-cache-creation-ttl"],
+)
+def test_compute_savings_spend_nested_prompt_tokens_details_cache_creation_aliases(
+    usage_object: dict[str, object],
+) -> None:
+    expected: Final = prompt_caching_savings_for_request(
+        model="claude-sonnet-5",
+        custom_llm_provider="anthropic",
+        usage_object=usage_object,
+    )
+    assert expected is not None and expected != 0.0
+
+    result: Final = compute_savings_spend(
+        model="claude-sonnet-5",
+        custom_llm_provider="anthropic",
+        compression_saved_tokens=0,
+        gateway_injected_cache=True,
+        usage_object=usage_object,
+    )
+    assert result.prompt_caching == pytest.approx(expected)
+    assert result.gateway_injected_caching == pytest.approx(expected)
+
+
+def test_compute_savings_spend_fast_path_skips_router_and_pricing_when_no_driver_active() -> None:
+    def _fail_router() -> Router | None:
+        raise AssertionError("llm_router should not be called when no savings driver is active")
+
+    result: Final = compute_savings_spend(
+        model="claude-sonnet-5",
+        custom_llm_provider="anthropic",
+        compression_saved_tokens=-10,
+        gateway_injected_cache=True,
+        routing_decision={"selected_model": "claude-sonnet-5"},
+        usage_object={"prompt_tokens": 250, "completion_tokens": 40, "prompt_tokens_details": {"cached_tokens": 0}},
+        model_id="dep-1",
+        llm_router=_fail_router,
+    )
+    assert result == (0.0, 0.0, 0.0, 0.0)
+
+
+@pytest.mark.parametrize(
+    "usage_object",
+    [
+        {"prompt_tokens": 2000, "prompt_cache_hit_tokens": 1000},
+        {"prompt_tokens": 2000, "prompt_tokens_details": PromptTokensDetailsWrapper(cached_tokens=1000)},
+        {"prompt_tokens": 2000, "prompt_tokens_details": {"cached_tokens": True}},
+        {"prompt_tokens": 2000, "cache_read_input_tokens": 0, "prompt_tokens_details": {"cached_tokens": 1000}},
+    ],
+    ids=["deepseek-hit", "wrapper-object", "bool-value-fallback", "top-zero-detail-nonzero"],
+)
+def test_compute_savings_spend_matches_prompt_caching_fallback_shapes(usage_object: dict[str, object]) -> None:
+    expected: Final = prompt_caching_savings_for_request(
+        model="claude-sonnet-5",
+        custom_llm_provider="anthropic",
+        usage_object=usage_object,
+    )
+    result: Final = compute_savings_spend(
+        model="claude-sonnet-5",
+        custom_llm_provider="anthropic",
+        compression_saved_tokens=0,
+        gateway_injected_cache=True,
+        usage_object=usage_object,
+    )
+    assert result.prompt_caching == pytest.approx(expected or 0.0)
+    assert result.gateway_injected_caching == pytest.approx(expected or 0.0)
+
+
+@pytest.mark.parametrize("bad_usage", [[1, 2], "bad-usage", 123, object()])
+def test_compute_savings_spend_handles_non_mapping_usage_object_without_crashing(bad_usage: object) -> None:
+    result: Final = compute_savings_spend(
+        model="claude-sonnet-5",
+        custom_llm_provider="anthropic",
+        compression_saved_tokens=0,
+        gateway_injected_cache=False,
+        usage_object=cast(Mapping[str, object], bad_usage),
+    )
+    assert result == (0.0, 0.0, 0.0, 0.0)
