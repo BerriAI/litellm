@@ -697,3 +697,105 @@ def test_transform_search_response_keeps_a_result_whose_sse_json_holds_unicode_l
     response: Final = _transform_text(f"event: message\ndata: {json.dumps(body, ensure_ascii=False)}\n\n")
 
     assert _as_tuples(response) == [("Result", "https://example.com/1", snippet, None, None)]
+
+
+def _request_arguments(optional_params: dict[str, object]) -> object:
+    data: Final = AgentCoreSearchConfig().transform_search_request(query="q", optional_params=optional_params)
+    return data["params"]["arguments"]
+
+
+def test_transform_search_request_sends_only_query_and_max_results_without_filter_params() -> None:
+    assert _request_arguments({}) == {"query": "q", "maxResults": 10}
+
+
+def test_transform_search_request_forwards_native_filters_and_user_location() -> None:
+    native_filters: Final = {
+        "domainFilter": {"include": ["aws.amazon.com"], "exclude": ["example.com"]},
+        "publishedDateFilter": {"from": "2026-01-01T00:00:00Z", "to": "2026-12-31T23:59:59Z"},
+    }
+
+    assert _request_arguments({"filters": native_filters, "userLocation": {"country": "DE"}}) == {
+        "query": "q",
+        "maxResults": 10,
+        "filters": native_filters,
+        "userLocation": {"country": "DE"},
+    }
+
+
+def test_transform_search_request_maps_search_domain_filter_to_include_and_exclude_lists() -> None:
+    arguments: Final = _request_arguments(
+        {"search_domain_filter": ["thehackernews.com", " -spam.example ", "", "-", "stepsecurity.io"]}
+    )
+
+    assert arguments == {
+        "query": "q",
+        "maxResults": 10,
+        "filters": {"domainFilter": {"include": ["thehackernews.com", "stepsecurity.io"], "exclude": ["spam.example"]}},
+    }
+
+
+@pytest.mark.parametrize("search_domain_filter", [[], ["", "   ", "-", "-   "]])
+def test_transform_search_request_sends_no_filters_for_a_domain_filter_without_domains(
+    search_domain_filter: list[str],
+) -> None:
+    assert _request_arguments({"search_domain_filter": search_domain_filter}) == {"query": "q", "maxResults": 10}
+
+
+def test_transform_search_request_reads_a_string_search_domain_filter_as_one_domain() -> None:
+    assert _request_arguments({"search_domain_filter": "thehackernews.com"}) == {
+        "query": "q",
+        "maxResults": 10,
+        "filters": {"domainFilter": {"include": ["thehackernews.com"]}},
+    }
+
+
+def test_transform_search_request_keeps_native_domain_lists_over_search_domain_filter() -> None:
+    caller_filters: Final = {
+        "domainFilter": {"include": ["docs.aws.amazon.com"]},
+        "publishedDateFilter": {"from": "2026-06-01T00:00:00Z"},
+    }
+
+    arguments: Final = _request_arguments(
+        {"search_domain_filter": ["ignored.example", "-blocked.example"], "filters": caller_filters}
+    )
+
+    assert arguments == {
+        "query": "q",
+        "maxResults": 10,
+        "filters": {
+            "domainFilter": {"include": ["docs.aws.amazon.com"], "exclude": ["blocked.example"]},
+            "publishedDateFilter": {"from": "2026-06-01T00:00:00Z"},
+        },
+    }
+    assert caller_filters == {
+        "domainFilter": {"include": ["docs.aws.amazon.com"]},
+        "publishedDateFilter": {"from": "2026-06-01T00:00:00Z"},
+    }
+
+
+def test_transform_search_request_maps_country_to_user_location_unless_one_is_given() -> None:
+    assert _request_arguments({"country": "de"}) == {"query": "q", "maxResults": 10, "userLocation": {"country": "de"}}
+    assert _request_arguments({"country": "de", "userLocation": {"country": "FR"}}) == {
+        "query": "q",
+        "maxResults": 10,
+        "userLocation": {"country": "FR"},
+    }
+
+
+def test_websearch_interception_leaves_a_search_tool_with_native_agentcore_filters_alone() -> None:
+    from litellm.integrations.websearch_interception.handler import WebSearchInterceptionLogger
+    from litellm.types.integrations.websearch_interception import WebSearchDomainFilter
+
+    domains: Final = WebSearchDomainFilter(allowed=("docs.aws.amazon.com",), blocked=())
+
+    assert WebSearchInterceptionLogger._provider_domain_filter("agentcore", {}, domains) == ["docs.aws.amazon.com"]
+    assert (
+        WebSearchInterceptionLogger._provider_domain_filter(
+            "agentcore", {"filters": {"domainFilter": {"include": ["aws.amazon.com"]}}}, domains
+        )
+        is None
+    )
+    over_the_documented_limit: Final = WebSearchDomainFilter(
+        allowed=tuple(f"site{index}.example" for index in range(101)), blocked=()
+    )
+    assert WebSearchInterceptionLogger._provider_domain_filter("agentcore", {}, over_the_documented_limit) is None

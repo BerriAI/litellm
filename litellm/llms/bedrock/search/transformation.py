@@ -58,6 +58,9 @@ AGENTCORE_MAX_QUERY_LENGTH: Final = 200
 # so the gateway can't silently apply a different default.
 AGENTCORE_DEFAULT_MAX_RESULTS: Final = 10
 
+# AWS docs: filters.domainFilter include and exclude lists each hold up to 100 domains.
+AGENTCORE_MAX_DOMAIN_FILTER_ENTRIES: Final = 100
+
 # Default MCP tool name for a gateway web-search connector target:
 # "<target-name>___<tool-name>". Override with AGENTCORE_SEARCH_TOOL_NAME
 # or optional_params["tool_name"] when the target uses a custom name.
@@ -85,6 +88,49 @@ _SSE_EVENT_SEPARATOR: Final = re.compile(r"\r?\n[ \t]*\r?\n")
 _SSE_LINE_PREFIXES: Final = ("event:", "data:", ":", "id:", "retry:")
 
 _JSON_VALUE: Final = TypeAdapter(object)
+
+_DOMAIN_LIST: Final = TypeAdapter(tuple[str, ...])
+
+_JSON_OBJECT: Final = TypeAdapter(Mapping[str, object])
+
+
+def _mapping_or_empty(raw: object) -> Mapping[str, object]:
+    return _JSON_OBJECT.validate_python(raw) if isinstance(raw, Mapping) else {}
+
+
+def _domain_filter(optional_params: Mapping[str, object]) -> Mapping[str, object]:
+    """
+    Merge the unified search_domain_filter into the native filters.domainFilter.
+
+    A "-" prefix marks an excluded domain, as in the Perplexity format the unified
+    param follows. A native include or exclude list is kept over the unified one.
+    """
+    native: Final = _mapping_or_empty(_mapping_or_empty(optional_params.get("filters")).get("domainFilter"))
+    raw_entries: Final = optional_params.get("search_domain_filter") or ()
+    entries: Final = tuple(
+        entry.strip()
+        for entry in _DOMAIN_LIST.validate_python((raw_entries,) if isinstance(raw_entries, str) else raw_entries)
+    )
+    unified: Final = {
+        "include": [entry for entry in entries if entry and not entry.startswith("-")],
+        "exclude": [domain for entry in entries if entry.startswith("-") and (domain := entry[1:].strip())],
+    }
+    return {**{key: domains for key, domains in unified.items() if domains}, **native}
+
+
+def _filter_arguments(optional_params: Mapping[str, object]) -> Mapping[str, object]:
+    domain_filter: Final = _domain_filter(optional_params)
+    filters: Final = {
+        **_mapping_or_empty(optional_params.get("filters")),
+        **({"domainFilter": domain_filter} if domain_filter else {}),
+    }
+    user_location: Final = optional_params.get("userLocation") or (
+        {"country": country} if (country := optional_params.get("country")) else None
+    )
+    return {
+        **({"filters": filters} if filters else {}),
+        **({"userLocation": user_location} if user_location else {}),
+    }
 
 
 def _gateway_host_match(api_base: str) -> re.Match[str] | None:
@@ -170,6 +216,12 @@ class AgentCoreSearchConfig(BaseSearchConfig, BaseAWSLLM):
     def ui_friendly_name() -> str:
         return "Web Search on Amazon Bedrock"
 
+    def domain_filter_params(self) -> frozenset[str]:
+        return frozenset(("search_domain_filter", "filters"))
+
+    def max_search_domain_filter_entries(self) -> int | None:
+        return AGENTCORE_MAX_DOMAIN_FILTER_ENTRIES
+
     def validate_environment(
         self,
         headers: dict[str, object],  # mutable-ok: BaseSearchConfig hands providers the mutable request header dict
@@ -224,6 +276,10 @@ class AgentCoreSearchConfig(BaseSearchConfig, BaseAWSLLM):
             optional_params: Optional parameters for the request
                 - max_results: Maximum number of results (1-25), default 10
                 - tool_name: Override the MCP tool name of the gateway target
+                - filters: Native request-level filters (domainFilter, publishedDateFilter), connector 1.2.0+
+                - search_domain_filter: Domains to include, or to exclude with a "-" prefix
+                - userLocation: Native location object, connector 1.3.1+
+                - country: ISO 3166-1 alpha-2 code, sent as userLocation.country
 
         Returns:
             Dict with the JSON-RPC 2.0 request body
@@ -250,6 +306,7 @@ class AgentCoreSearchConfig(BaseSearchConfig, BaseAWSLLM):
                 "arguments": {
                     "query": joined_query[:AGENTCORE_MAX_QUERY_LENGTH],
                     "maxResults": optional_params.get("max_results", AGENTCORE_DEFAULT_MAX_RESULTS),
+                    **_filter_arguments(_JSON_OBJECT.validate_python(optional_params)),
                 },
             },
         }
