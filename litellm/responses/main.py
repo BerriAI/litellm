@@ -66,6 +66,7 @@ from litellm.litellm_core_utils.get_llm_provider_logic import (
 )
 from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLoggingObj
 from litellm.litellm_core_utils.litellm_logging import StandardLoggingPayloadSetup
+from litellm.litellm_core_utils.mock_functions import handle_mock_potential_exceptions
 from litellm.litellm_core_utils.per_call_pricing import per_call_model_info, request_set_prices
 from litellm.litellm_core_utils.prompt_templates.file_id_utils import (
     update_responses_input_with_model_file_ids,
@@ -308,6 +309,7 @@ def _mocked_result(
     | MockResponsesAPIStreamingIterator
     | Coroutine[object, object, ResponsesAPIResponse | MockResponsesAPIStreamingIterator]
 ):
+    handle_mock_potential_exceptions(mock_response=mock_response, model=model, custom_llm_provider=custom_llm_provider)
     response: Final = mock_responses_api_response(mock_response=mock_response)
     result: Final = (
         MockResponsesAPIStreamingIterator(

@@ -1012,11 +1012,13 @@ class _MockedCall:
     events: tuple[ResponsesAPIStreamingResponse, ...]
 
 
-async def _mocked_call(*, sync_mode: bool, stream: bool | None, mock_delay: float | None = None) -> _MockedCall:
+async def _mocked_call(
+    *, sync_mode: bool, stream: bool | None, mock_delay: float | None = None, mock_response: str = _MOCK_TEXT
+) -> _MockedCall:
     kwargs: Final = {
         "model": _MOCKED_MODEL,
         "input": "hi",
-        "mock_response": _MOCK_TEXT,
+        "mock_response": mock_response,
         "stream": stream,
         **({} if mock_delay is None else {"mock_delay": mock_delay}),
     }
@@ -1073,3 +1075,46 @@ async def test_a_mock_response_waits_for_mock_delay_without_blocking_the_event_l
     assert isinstance(call.result, ResponsesAPIResponse) is not stream
     waited: Final = {mode: [s for s in sleeps if s == 1.5] for mode, sleeps in recorded_sleeps.items()}
     assert waited == ({"sync": [1.5], "async": []} if sync_mode else {"sync": [], "async": [1.5]})
+
+
+_MOCK_ERROR_SENTINELS: Final = (
+    ("litellm.RateLimitError", litellm.RateLimitError, 429),
+    ("litellm.InternalServerError", litellm.InternalServerError, 500),
+    ("litellm.ContextWindowExceededError", litellm.ContextWindowExceededError, 400),
+)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stream", [True, False])
+@pytest.mark.parametrize("sync_mode", [True, False])
+@pytest.mark.parametrize(("sentinel", "error_type", "status_code"), _MOCK_ERROR_SENTINELS)
+async def test_a_mock_error_sentinel_raises_the_same_error_as_completion(
+    sync_mode: bool, stream: bool, sentinel: str, error_type: type[litellm.APIError], status_code: int
+) -> None:
+    with pytest.raises(error_type) as completion_error:
+        litellm.completion(model=_MOCKED_MODEL, messages=[{"role": "user", "content": "hi"}], mock_response=sentinel)
+    with pytest.raises(error_type) as responses_error:
+        _ = await _mocked_call(sync_mode=sync_mode, stream=stream, mock_response=sentinel)
+
+    assert responses_error.value.status_code == completion_error.value.status_code == status_code
+    assert responses_error.value.message == completion_error.value.message
+    assert responses_error.value.llm_provider == completion_error.value.llm_provider == "anthropic"
+
+
+@pytest.mark.asyncio
+async def test_router_falls_back_when_a_responses_deployment_mocks_a_rate_limit() -> None:
+    router: Final = litellm.Router(
+        model_list=[
+            {
+                "model_name": "rate-limited",
+                "litellm_params": {"model": "openai/gpt-5-mini", "mock_response": "litellm.RateLimitError"},
+            },
+            {"model_name": "healthy", "litellm_params": {"model": "openai/gpt-5-mini", "mock_response": _MOCK_TEXT}},
+        ],
+        fallbacks=[{"rate-limited": ["healthy"]}],
+    )
+
+    response: Final = await router.aresponses(model="rate-limited", input="hi")
+
+    assert isinstance(response, ResponsesAPIResponse)
+    assert response.output_text == _MOCK_TEXT
