@@ -35,6 +35,34 @@ export interface AgentPolicyUpsertPayload {
   locked_keys: string[];
 }
 
+export type FleetSyncStatus = "on_latest" | "stale" | "never_fetched";
+
+export interface FleetItemStatus {
+  key_hash: string;
+  key_alias?: string | null;
+  user_id?: string | null;
+  team_id?: string | null;
+  org_id?: string | null;
+  fetched_checksum?: string | null;
+  expected_checksum?: string | null;
+  layers_applied: string[];
+  last_status_code?: number | null;
+  last_fetched_at?: string | null;
+  status: FleetSyncStatus;
+}
+
+export interface FleetStatusResponse {
+  scope_type: AgentPolicyScopeType;
+  scope_id: string;
+  harness: string;
+  current_checksum?: string | null;
+  targeted: number;
+  on_latest: number;
+  stale: number;
+  never_fetched: number;
+  items: FleetItemStatus[];
+}
+
 export async function listAgentPolicies(
   accessToken: string,
   scopeType?: AgentPolicyScopeType,
@@ -83,6 +111,26 @@ export async function fetchEffectiveAgentPolicy(
       team_id: params.team_id ?? undefined,
       user_id: params.user_id ?? undefined,
       harness: params.harness ?? undefined,
+    },
+  });
+}
+
+export async function fetchAgentPolicyFleetStatus(
+  accessToken: string,
+  params: {
+    scope_type: AgentPolicyScopeType;
+    scope_id?: string;
+    harness?: "claude_code";
+    limit?: number;
+  },
+): Promise<FleetStatusResponse> {
+  return apiClient.get<FleetStatusResponse>("/agent_policies/fleet", {
+    accessToken,
+    query: {
+      scope_type: params.scope_type,
+      scope_id: params.scope_id ?? "",
+      harness: params.harness ?? "claude_code",
+      limit: params.limit ?? 200,
     },
   });
 }

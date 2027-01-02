@@ -8,6 +8,9 @@ import useAuthorized from "@/app/(dashboard)/hooks/useAuthorized";
 import useCan from "@/app/(dashboard)/hooks/useCan";
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
 import { Button } from "@/components/ui/button";
+import { Input } from "@/components/ui/input";
+import { Label } from "@/components/ui/label";
+import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { toast } from "@/lib/toast";
 import { teamListCall } from "@/components/networking";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
@@ -23,6 +26,7 @@ import {
 } from "./agentPolicyApi";
 import { toggleLockedPath } from "./agentPolicyHelpers";
 import { hasCustomNativeKeys, patchRuleValue, projectRuleSummaries, type ScopeTeamOption } from "./agentPolicyRules";
+import FleetStatusPanel from "./FleetStatusPanel";
 import ImportEmptyState from "./ImportEmptyState";
 import NativeConfigTab from "./NativeConfigTab";
 import type { RuleEditorSavePayload } from "./PolicyRuleEditor";
@@ -30,6 +34,98 @@ import PolicyRuleList from "./PolicyRuleList";
 
 export interface AgentPoliciesViewProps {
   embedded?: boolean;
+}
+
+interface RolloutTabSectionProps {
+  accessToken: string | null;
+  teams: readonly ScopeTeamOption[];
+  initialTeamId: string | null;
+  reloadNonce: number;
+  onRefresh: () => void;
+}
+
+function getRolloutScopeLabelKey(scopeType: AgentPolicyScopeType) {
+  if (scopeType === "org") return "agentPolicies.scope.org" as const;
+  if (scopeType === "team") return "agentPolicies.scope.team" as const;
+  if (scopeType === "user") return "agentPolicies.scope.user" as const;
+  return "agentPolicies.scope.global" as const;
+}
+
+function RolloutTabSection({ accessToken, teams, initialTeamId, reloadNonce, onRefresh }: RolloutTabSectionProps) {
+  const { t } = useTranslation();
+  const [scopeType, setScopeType] = useState<AgentPolicyScopeType>(initialTeamId ? "team" : "global");
+  const [scopeId, setScopeId] = useState<string>(initialTeamId ?? "");
+  const isManualTeam = scopeType === "team" && teams.length === 0;
+  const showManualInput = scopeType === "org" || scopeType === "user" || isManualTeam;
+  const normalizedScopeId = scopeType === "global" ? "" : scopeId.trim();
+  const selectedTeamLabel = scopeId ? teams.find((team) => team.team_id === scopeId)?.team_alias || scopeId : undefined;
+
+  return (
+    <div className="space-y-4">
+      <div className="flex flex-wrap items-end gap-3">
+        <div className="space-y-1">
+          <Label className="text-xs">{t("agentPolicies.rules.scopeLabel")}</Label>
+          <Select
+            value={scopeType}
+            onValueChange={(v) => {
+              setScopeType(v as AgentPolicyScopeType);
+              setScopeId("");
+            }}
+          >
+            <SelectTrigger className="h-9 w-36">
+              <SelectValue>{t(getRolloutScopeLabelKey(scopeType))}</SelectValue>
+            </SelectTrigger>
+            <SelectContent>
+              <SelectItem value="global">{t("agentPolicies.scope.global")}</SelectItem>
+              <SelectItem value="org">{t("agentPolicies.scope.org")}</SelectItem>
+              <SelectItem value="team">{t("agentPolicies.scope.team")}</SelectItem>
+              <SelectItem value="user">{t("agentPolicies.scope.user")}</SelectItem>
+            </SelectContent>
+          </Select>
+        </div>
+
+        {scopeType === "team" && teams.length > 0 && (
+          <div className="space-y-1">
+            <Label className="text-xs">{t("agentPolicies.scope.team")}</Label>
+            <Select value={scopeId} onValueChange={(v) => setScopeId(v ?? "")}>
+              <SelectTrigger className="h-9 w-64">
+                <SelectValue placeholder={t("agentPolicies.scope.selectTeam")}>{selectedTeamLabel}</SelectValue>
+              </SelectTrigger>
+              <SelectContent>
+                {teams.map((team) => (
+                  <SelectItem key={team.team_id} value={team.team_id}>
+                    {team.team_alias || team.team_id}
+                  </SelectItem>
+                ))}
+              </SelectContent>
+            </Select>
+          </div>
+        )}
+
+        {showManualInput && (
+          <div className="space-y-1">
+            <Label className="text-xs">
+              {scopeType === "org" ? t("agentPolicies.scope.orgId") : t("agentPolicies.scope.userId")}
+            </Label>
+            <Input
+              value={scopeId}
+              onChange={(e) => setScopeId(e.target.value)}
+              placeholder={t("agentPolicies.scope.enterScopePlaceholder", { scope: scopeType })}
+              className="h-9 w-64 font-mono text-xs"
+            />
+          </div>
+        )}
+      </div>
+
+      <FleetStatusPanel
+        accessToken={accessToken}
+        scopeType={scopeType}
+        scopeId={normalizedScopeId}
+        reloadNonce={reloadNonce}
+        onRefresh={onRefresh}
+      />
+    </div>
+  );
 }
 
 export default function AgentPoliciesView({ embedded: _embedded = true }: AgentPoliciesViewProps) {
@@ -40,7 +136,8 @@ export default function AgentPoliciesView({ embedded: _embedded = true }: AgentP
   const searchParams = useSearchParams();
   const initialTeamId = searchParams?.get("team_id") || searchParams?.get("scope_id") || null;
 
-  const [subTab, setSubTab] = useState<"policies" | "native">("policies");
+  const [subTab, setSubTab] = useState<"policies" | "native" | "rollout">("policies");
+  const [fleetReloadNonce, setFleetReloadNonce] = useState<number>(0);
   const [policies, setPolicies] = useState<StoredAgentPolicy[]>([]);
   const [teams, setTeams] = useState<ScopeTeamOption[]>([]);
   const [loading, setLoading] = useState<boolean>(true);
@@ -321,10 +418,11 @@ export default function AgentPoliciesView({ embedded: _embedded = true }: AgentP
 
   return (
     <div className="space-y-4">
-      <Tabs value={subTab} onValueChange={(v) => setSubTab(v as "policies" | "native")}>
+      <Tabs value={subTab} onValueChange={(v) => setSubTab(v as "policies" | "native" | "rollout")}>
         <TabsList>
           <TabsTrigger value="policies">{t("agentPolicies.tabs.policies")}</TabsTrigger>
           <TabsTrigger value="native">{t("agentPolicies.tabs.native")}</TabsTrigger>
+          <TabsTrigger value="rollout">{t("agentPolicies.tabs.fleet")}</TabsTrigger>
         </TabsList>
 
         <TabsContent value="policies" className="mt-4">
@@ -364,6 +462,16 @@ export default function AgentPoliciesView({ embedded: _embedded = true }: AgentP
             saving={saving}
             onSaveScope={handleSaveNativeScope}
             onDeleteScope={handleDeleteNativeScope}
+          />
+        </TabsContent>
+
+        <TabsContent value="rollout" className="mt-4">
+          <RolloutTabSection
+            accessToken={accessToken}
+            teams={teams}
+            initialTeamId={viewAsTeamId}
+            reloadNonce={fleetReloadNonce}
+            onRefresh={() => setFleetReloadNonce((n) => n + 1)}
           />
         </TabsContent>
       </Tabs>
