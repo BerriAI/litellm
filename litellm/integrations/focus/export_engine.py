@@ -3,7 +3,8 @@
 from __future__ import annotations
 
 from collections.abc import Callable, Mapping
-from typing import Final, SupportsFloat, SupportsIndex, SupportsInt, cast
+from datetime import datetime
+from typing import Final, Protocol, SupportsFloat, SupportsIndex, SupportsInt, cast
 
 import polars as pl
 
@@ -11,8 +12,35 @@ from litellm._logging import verbose_logger
 
 from .database import FocusLiteLLMDatabase
 from .destinations import FocusDestination, FocusDestinationFactory, FocusTimeWindow
+from .enrichment import overlay_resolved_columns
+from .overrides import ResolvedColumns, ResolveDeploymentOverrides, proxy_deployment_overrides, resolve_columns
 from .serializers import FocusCsvSerializer, FocusParquetSerializer, FocusSerializer
+from .settings import FocusExportSettings
+from .spend_logs_database import FocusSpendLogsDatabase
+from .spend_logs_transformer import FocusSpendLogsTransformer, fill_required_columns
 from .transformer import FocusTransformer
+
+
+class FocusUsageSource(Protocol):
+    async def get_usage_data(
+        self,
+        *,
+        limit: int | None = None,
+        start_time_utc: datetime | None = None,
+        end_time_utc: datetime | None = None,
+    ) -> pl.DataFrame: ...
+
+
+class FocusFrameTransformer(Protocol):
+    def transform(self, frame: pl.DataFrame) -> pl.DataFrame: ...
+
+
+def _source_components(settings: FocusExportSettings) -> tuple[FocusUsageSource, FocusFrameTransformer]:
+    match settings.source:
+        case "daily_spend":
+            return FocusLiteLLMDatabase(), FocusTransformer()
+        case "spend_logs":
+            return FocusSpendLogsDatabase(granularity=settings.data_granularity), FocusSpendLogsTransformer()
 
 
 class FocusExportEngine:
@@ -25,7 +53,11 @@ class FocusExportEngine:
         export_format: str,
         prefix: str,
         destination_config: Mapping[str, str | None] | None = None,
+        settings: FocusExportSettings | None = None,
+        resolve_overrides: ResolveDeploymentOverrides = proxy_deployment_overrides,
     ) -> None:
+        self.settings: Final = settings or FocusExportSettings()
+        self._resolve_overrides: Final = resolve_overrides
         self.provider = provider
         self.export_format = export_format
         self.prefix = prefix
@@ -35,8 +67,7 @@ class FocusExportEngine:
             config=destination_config,
         )
         self.serializer = self._init_serializer()
-        self.transformer = FocusTransformer()
-        self.database = FocusLiteLLMDatabase()
+        self.database, self.transformer = _source_components(self.settings)
 
     @property
     def _destination(self) -> FocusDestination:
@@ -55,20 +86,60 @@ class FocusExportEngine:
         self.serializer = value
 
     @property
-    def _transformer(self) -> FocusTransformer:
+    def _transformer(self) -> FocusFrameTransformer:
         return self.transformer
 
     @_transformer.setter
-    def _transformer(self, value: FocusTransformer) -> None:
+    def _transformer(self, value: FocusFrameTransformer) -> None:
         self.transformer = value
 
     @property
-    def _database(self) -> FocusLiteLLMDatabase:
+    def _database(self) -> FocusUsageSource:
         return self.database
 
     @_database.setter
-    def _database(self, value: FocusLiteLLMDatabase) -> None:
+    def _database(self, value: FocusUsageSource) -> None:
         self.database = value
+
+    def _resolve(self, model_id: str | None, provider: str | None) -> ResolvedColumns:
+        return resolve_columns(
+            billing=self.settings.billing,
+            overrides=self._resolve_overrides(model_id) if model_id is not None else None,
+            provider=provider,
+            provider_entity_names=self.settings.provider_entity_names,
+        )
+
+    def _enrich(self, frame: pl.DataFrame) -> pl.DataFrame:
+        match self.settings.source:
+            case "daily_spend":
+                if self.settings.billing is None and not self.settings.provider_entity_names:
+                    return frame
+                return overlay_resolved_columns(
+                    frame, keys=("ServiceProviderName",), resolve=lambda key: self._resolve(None, key[0])
+                )
+            case "spend_logs":
+                return fill_required_columns(
+                    overlay_resolved_columns(
+                        frame, keys=("ResourceId", "ServiceProviderName"), resolve=lambda key: self._resolve(*key)
+                    )
+                )
+
+    def normalize(self, data: pl.DataFrame) -> pl.DataFrame:
+        """Transform usage rows to FOCUS and apply the operator's column settings."""
+        return self._enrich(self.transformer.transform(data))
+
+    async def preview(
+        self,
+        *,
+        limit: int | None,
+        start_time_utc: datetime | None = None,
+        end_time_utc: datetime | None = None,
+    ) -> pl.DataFrame:
+        """Return the FOCUS rows an export of the window would upload, without serializing or uploading them."""
+        data: Final = await self.database.get_usage_data(
+            limit=limit, start_time_utc=start_time_utc, end_time_utc=end_time_utc
+        )
+        return self.normalize(data)
 
     def _init_serializer(self) -> FocusSerializer:
         if self.export_format == "csv":
@@ -79,7 +150,7 @@ class FocusExportEngine:
 
     async def dry_run_export_usage_data(self, limit: int | None) -> dict[str, object]:
         data: Final = await self.database.get_usage_data(limit=limit)
-        normalized: Final = self.transformer.transform(data)
+        normalized: Final = self.normalize(data)
 
         usage_sample: Final = data.head(min(50, len(data))).to_dicts()
         normalized_sample: Final = normalized.head(min(50, len(normalized))).to_dicts()
@@ -109,7 +180,7 @@ class FocusExportEngine:
             verbose_logger.debug("Focus export: no usage data available")
             return
 
-        normalized: Final = self.transformer.transform(data)
+        normalized: Final = self.normalize(data)
         if normalized.is_empty():
             verbose_logger.debug("Focus export: normalized data empty")
             return
@@ -131,6 +202,11 @@ class FocusExportEngine:
         window: FocusTimeWindow,
         limit: int | None,
     ) -> None:
+        await self.upload_window(window=window, limit=limit)
+
+    async def upload_window(self, *, window: FocusTimeWindow, limit: int | None) -> int:
+        """Upload one window and return how many FOCUS rows it wrote. A window without usage writes no file and
+        returns 0, so a file from an earlier run of that window is left in place."""
         data: Final = await self.database.get_usage_data(
             limit=limit,
             start_time_utc=window.start_time,
@@ -138,14 +214,15 @@ class FocusExportEngine:
         )
         if data.is_empty():
             verbose_logger.debug("Focus export: no usage data for window %s", window)
-            return
+            return 0
 
-        normalized: Final = self.transformer.transform(data)
+        normalized: Final = self.normalize(data)
         if normalized.is_empty():
             verbose_logger.debug("Focus export: normalized data empty for window %s", window)
-            return
+            return 0
 
         await self._serialize_and_upload(normalized, window)
+        return normalized.height
 
     async def _serialize_and_upload(self, frame: pl.DataFrame, window: FocusTimeWindow) -> None:
         payload: Final = self.serializer.serialize(frame)
