@@ -8,7 +8,7 @@ import re
 import secrets
 import time
 from collections import OrderedDict
-from collections.abc import Iterable, Mapping, MutableMapping, Sequence
+from collections.abc import Callable, Iterable, Mapping, MutableMapping, Sequence
 from dataclasses import dataclass
 from datetime import datetime
 from types import MappingProxyType
@@ -1449,6 +1449,138 @@ def _user_config_without_proxy_owned_metadata(user_config: object) -> Mapping[st
     if fields is None:
         return None
     return {key: _user_config_entry_without_proxy_owned_metadata(key, value) for key, value in fields.items()}
+
+
+def _guardrail_entry_without(entry: object, listed: frozenset[str]) -> tuple[object, ...]:
+    if isinstance(entry, str):
+        return () if entry in listed else (entry,)
+    settings_by_name: Final = as_str_mapping(entry)
+    if settings_by_name is None:
+        return (entry,)
+    kept: Final = {name: settings for name, settings in settings_by_name.items() if name not in listed}
+    return (kept,) if kept else ()
+
+
+def _guardrails_without(guardrails: object, listed: frozenset[str]) -> object:
+    entries: Final = as_object_list(guardrails)
+    if entries is not None:
+        return list(itertools.chain.from_iterable(_guardrail_entry_without(entry, listed) for entry in entries))
+    settings_by_name: Final = as_str_mapping(guardrails)
+    if settings_by_name is None:
+        return guardrails
+    return {name: settings for name, settings in settings_by_name.items() if name not in listed}
+
+
+def _metadata_guardrails_without(guardrails: object, listed: frozenset[str]) -> object:
+    entries_by_name: Final = as_str_mapping(guardrails)
+    return _guardrails_without(guardrails if entries_by_name is None else list(entries_by_name), listed)
+
+
+def _without_listed_guardrails(
+    fields: Mapping[str, object],
+    listed: frozenset[str],
+    guardrails_without: Callable[[object, frozenset[str]], object],
+) -> Mapping[str, object]:
+    if "guardrails" not in fields:
+        return fields
+    return {**fields, "guardrails": guardrails_without(fields["guardrails"], listed)}
+
+
+def _params_without_listed_guardrails(
+    params: Mapping[str, object], listed: frozenset[str], depth: int = 0
+) -> Mapping[str, object]:
+    metadata: Final = as_str_mapping(params.get("metadata"))
+    without_guardrails: Final = {
+        **_without_listed_guardrails(params, listed, _guardrails_without),
+        **(
+            {"metadata": _without_listed_guardrails(metadata, listed, _metadata_guardrails_without)}
+            if metadata is not None
+            else {}
+        ),
+    }
+    return {
+        key: _fallbacks_without_listed_guardrails(value, listed, depth + 1) if key in _FALLBACK_LIST_KEYS else value
+        for key, value in without_guardrails.items()
+    }
+
+
+def _deployment_without_listed_guardrails(deployment: object, listed: frozenset[str]) -> object:
+    fields: Final = as_str_mapping(deployment)
+    params: Final = as_str_mapping(fields.get("litellm_params")) if fields is not None else None
+    if fields is None or params is None:
+        return deployment
+    return {**fields, "litellm_params": _params_without_listed_guardrails(params, listed)}
+
+
+def _fallbacks_without_listed_guardrails(fallbacks: object, listed: frozenset[str], depth: int = 0) -> object:
+    entries: Final = as_object_list(fallbacks)
+    if entries is None or depth > 2 * litellm.ROUTER_MAX_FALLBACKS:
+        return fallbacks
+    return [_fallback_entry_without_listed_guardrails(entry, listed, depth) for entry in entries]
+
+
+def _fallback_entry_without_listed_guardrails(entry: object, listed: frozenset[str], depth: int) -> object:
+    fields: Final = as_str_mapping(entry)
+    if fields is None:
+        return entry
+    if isinstance(fields.get("model"), str):
+        return _params_without_listed_guardrails(fields, listed, depth)
+    return {
+        key: value if as_object_list(value) is None else _fallbacks_without_listed_guardrails(value, listed, depth + 1)
+        for key, value in fields.items()
+    }
+
+
+def _with_fallbacks_without_listed_guardrails(
+    fields: Mapping[str, object], listed: frozenset[str]
+) -> Mapping[str, object]:
+    return {
+        key: _fallbacks_without_listed_guardrails(value, listed) if key in _FALLBACK_LIST_KEYS else value
+        for key, value in fields.items()
+    }
+
+
+def _user_config_entry_without_listed_guardrails(key: str, value: object, listed: frozenset[str]) -> object:
+    if key in _FALLBACK_LIST_KEYS:
+        return _fallbacks_without_listed_guardrails(value, listed)
+    deployments: Final = as_object_list(value) if key == "model_list" else None
+    if deployments is not None:
+        return [_deployment_without_listed_guardrails(deployment, listed) for deployment in deployments]
+    default_params: Final = as_str_mapping(value) if key == "default_litellm_params" else None
+    return value if default_params is None else _params_without_listed_guardrails(default_params, listed)
+
+
+def _caller_routing_without_guardrails_the_proxy_set(
+    request: Mapping[str, object], listed: frozenset[str]
+) -> Mapping[str, object]:
+    """The router runs a fallback target's or a client ``user_config`` deployment's guardrails with their own settings
+    and lets a default guardrail entry replace a request entry naming the same guardrail, so a caller's own routing
+    fields (``user_config``, the request's fallbacks, and ``router_settings_override``) may only add guardrails, never
+    change the settings of one the key, team, project, or a policy put on the request. A ``user_config`` default
+    metadata guardrails object reads as the list of its names, as the guardrail check reads it, since the router lets
+    an object default replace the request's whole list."""
+    user_config: Final = as_str_mapping(request.get("user_config"))
+    override: Final = as_str_mapping(request.get("router_settings_override"))
+    return {
+        **_with_fallbacks_without_listed_guardrails(
+            {key: request[key] for key in _FALLBACK_LIST_KEYS if key in request}, listed
+        ),
+        **(
+            {
+                "user_config": {
+                    key: _user_config_entry_without_listed_guardrails(key, value, listed)
+                    for key, value in user_config.items()
+                }
+            }
+            if user_config is not None
+            else {}
+        ),
+        **(
+            {"router_settings_override": _with_fallbacks_without_listed_guardrails(override, listed)}
+            if override is not None
+            else {}
+        ),
+    }
 
 
 def get_metadata_variable_name(request: Request, data: Mapping[str, object] | None = None) -> str:
@@ -4663,11 +4795,19 @@ async def add_litellm_data_to_request(
     )
 
     # Guardrails from key/team metadata and policy engine
+    caller_named_guardrails: Final = _directly_enabled_guardrail_names(_REQUEST_FIELDS.validate_python(data))
     await move_guardrails_to_metadata(
         data=data,
         _metadata_variable_name=_metadata_variable_name,
         user_api_key_dict=user_api_key_dict,
     )
+    request_with_guardrails: Final = _REQUEST_FIELDS.validate_python(data)
+    for field, value in _caller_routing_without_guardrails_the_proxy_set(
+        request_with_guardrails,
+        (_directly_enabled_guardrail_names(request_with_guardrails) - caller_named_guardrails)
+        | _configured_guardrail_names(user_api_key_dict),
+    ).items():
+        data[field] = value  # rebind-ok: data is an out-param
 
     # Save pre-alias model name for credential override lookup
     _pre_alias_model: Final = data.get("model")
@@ -5840,6 +5980,23 @@ def _guardrail_names(bucket: object) -> frozenset[str]:
     fields: Final = as_str_mapping(bucket)
     entries: Final = as_object_list(fields.get("guardrails")) if fields is not None else None
     return frozenset(itertools.chain.from_iterable(_guardrail_entry_names(entry) for entry in entries or ()))
+
+
+class _ConfiguredGuardrailSources(BaseModel):
+    model_config = ConfigDict(frozen=True, from_attributes=True)
+
+    metadata: object = None
+    team_metadata: object = None
+    project_metadata: object = None
+
+
+def _configured_guardrail_names(user_api_key_dict: UserAPIKeyAuth) -> frozenset[str]:
+    sources: Final = _ConfiguredGuardrailSources.model_validate(user_api_key_dict)
+    return (
+        _guardrail_names(sources.metadata)
+        | _guardrail_names(sources.team_metadata)
+        | _guardrail_names(sources.project_metadata)
+    )
 
 
 def _directly_enabled_guardrail_names(data: Mapping[str, object]) -> frozenset[str]:
