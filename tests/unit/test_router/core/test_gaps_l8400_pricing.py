@@ -208,7 +208,12 @@ def test_an_off_peak_only_deployment_copies_the_whole_backend_entry(make_core: M
     backend: Final = builtin("deepseek-v4-flash")
     entry: Final = registered(make_core, "deepseek/deepseek-v4-flash", model_info={"off_peak_pricing": OFF_PEAK})
 
-    assert entry["off_peak_pricing"] == OFF_PEAK
+    window: Final = entry["off_peak_pricing"]
+    assert isinstance(window, Mapping)
+    assert {field: window[field] for field in OFF_PEAK} == OFF_PEAK
+    assert window.get("cache_read_input_token_cost", backend["cache_read_input_token_cost"]) <= OFF_PEAK[
+        "input_cost_per_token"
+    ]
     for field in ("input_cost_per_token", "output_cost_per_token", "cache_read_input_token_cost", "max_input_tokens"):
         assert entry[field] == backend[field]
     assert entry["source"] == backend["source"]

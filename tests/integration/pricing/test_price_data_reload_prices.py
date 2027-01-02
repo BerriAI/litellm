@@ -637,10 +637,13 @@ def _add_model(proxy: Gateway, deployment: _Deployment, wire_url: str) -> None:
     assert object_value(created["model_info"])["id"], created
 
 
-def _custom_with_catalog_cache(model: str) -> Callable[[float], _Rates]:
+_CUSTOM_ABOVE_CATALOG_CACHE: Final = MappingProxyType({"input_cost_per_token": 5e-06, "output_cost_per_token": 2.3e-06})
+
+
+def _custom_with_catalog_cache(model: str, prices: Mapping[str, float]) -> Callable[[float], _Rates]:
     return lambda scale: _Rates(
-        input=_CUSTOM["input_cost_per_token"],
-        output=_CUSTOM["output_cost_per_token"],
+        input=prices["input_cost_per_token"],
+        output=prices["output_cost_per_token"],
         cache_read=_rate(model, "cache_read_input_token_cost", scale),
     )
 
@@ -652,9 +655,9 @@ def test_a_model_added_through_the_api_keeps_its_prices_and_inherits_the_reloade
     added: Final = _Deployment(
         "added-finetune-custom",
         f"openai/{_FINETUNE}",
-        _CUSTOM,
+        _CUSTOM_ABOVE_CATALOG_CACHE,
         _Usage(2000, 1000, 1000),
-        _custom_with_catalog_cache(_FINETUNE),
+        _custom_with_catalog_cache(_FINETUNE, _CUSTOM_ABOVE_CATALOG_CACHE),
     )
     server: Final = _CostMapServer()
     with (

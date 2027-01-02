@@ -1,17 +1,22 @@
 """The price entry for a single call that sets its own custom pricing, built without writing ``litellm.model_cost``."""
 
+import functools
+import json
 from collections.abc import Mapping
 from typing import Final, Literal
 
 from pydantic import TypeAdapter
 
 import litellm
+from litellm.cost.shared.inherited_cache_reads import cache_reads_capped_at_fresh_rates, is_cache_read_rate
 from litellm.cost.shared.rate_keys import without_cache_thresholds_the_entry_replaces
 from litellm.litellm_core_utils.core_helpers import as_str_mapping
 from litellm.types.utils import CustomPricingLiteLLMParams, ModelInfo
 
 _STR_MAPPING: Final = TypeAdapter(Mapping[str, object])
 _MODEL_INFO: Final = TypeAdapter(ModelInfo)
+_CAPPING_INPUTS: Final = TypeAdapter(tuple[Mapping[str, object], Mapping[str, object], str | None])
+_CAPPED_STRUCTURES: Final = frozenset({"tiered_pricing", "off_peak_pricing"})
 _REQUEST_SET_PRICES: Final = "_request_set_prices"
 # Custom pricing fields that adjust or describe a price without being one: sent alone they price nothing.
 _NOT_A_RATE: Final = frozenset(
@@ -92,10 +97,11 @@ def per_call_model_info(
     registered: Final = (
         as_str_mapping(litellm.model_cost.get(str(deployment["id"]))) if deployment is not None else None
     )
+    sent: Final = {
+        field: kwargs[field] for field in CustomPricingLiteLLMParams.model_fields if kwargs.get(field) is not None
+    }
     custom: Final = {
-        field: kwargs[field]
-        for field in CustomPricingLiteLLMParams.model_fields
-        if kwargs.get(field) is not None and (registered is None or registered.get(field) != kwargs[field])
+        field: value for field, value in sent.items() if registered is None or registered.get(field) != value
     }
     if not custom:
         return None
@@ -111,6 +117,7 @@ def per_call_model_info(
         "supported_openai_params": None,
     }
     row: Final = _catalog_row(model, custom_llm_provider) or unmapped
+    own: Final = {**_without_mark(deployment or {}), **sent}
     catalog: Final = (
         {
             **without_cache_thresholds_the_entry_replaces(row, registered),
@@ -119,15 +126,37 @@ def per_call_model_info(
         if registered
         else row
     )
-    return _MODEL_INFO.validate_python(
-        {
-            **catalog,
-            **_token_rates_cleared_for_per_second_overrides(custom),
-            **custom,
-            **_tiers_with_flat_overrides(catalog, custom),
-            "mode": catalog.get("mode") or mode,
-        }
-    )
+    priced: Final = {
+        **catalog,
+        **_token_rates_cleared_for_per_second_overrides(custom),
+        **custom,
+        **_tiers_with_flat_overrides(catalog, custom),
+        "mode": catalog.get("mode") or mode,
+    }
+    return _MODEL_INFO.validate_python(_capped_cache_reads(priced, own, custom_llm_provider))
+
+
+def _capped_cache_reads(
+    priced: Mapping[str, object], own: Mapping[str, object], provider: str | None
+) -> Mapping[str, object]:
+    """``cache_reads_capped_at_fresh_rates`` for one call, reused across calls that carry the same prices, since each
+    capping quotes the row in the Rust biller once per prompt band and service tier. Only the prices capping can change
+    come from the reused entry, so a value JSON cannot hold, such as a database model's ``created_at``, stays as it was"""
+    try:
+        key: Final = json.dumps([priced, own, provider], sort_keys=True, default=repr)
+        capped: Final = _STR_MAPPING.validate_json(_capped_cache_reads_for_key(key))
+    except (TypeError, ValueError):
+        return cache_reads_capped_at_fresh_rates(priced, own, provider, batches=False)
+    return {
+        **priced,
+        **{field: value for field, value in capped.items() if field in _CAPPED_STRUCTURES or is_cache_read_rate(field)},
+    }
+
+
+@functools.lru_cache(maxsize=256)
+def _capped_cache_reads_for_key(key: str) -> str:
+    priced, own, provider = _CAPPING_INPUTS.validate_json(key)
+    return json.dumps(cache_reads_capped_at_fresh_rates(priced, own, provider, batches=False))
 
 
 _FLAT_TOKEN_RATE_FIELDS: Final = ("input_cost_per_token", "output_cost_per_token")

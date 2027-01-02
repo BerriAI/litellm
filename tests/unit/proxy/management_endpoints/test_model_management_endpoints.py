@@ -5973,6 +5973,97 @@ class TestModelInfoServerDerivedPricingFilter:
 
         assert "input_cost_per_token" not in json.loads(result["litellm_params"])
 
+    def test_patch_does_not_store_a_cache_read_price_lowered_to_the_deployment_input_price_sent_without_the_markers(
+        self,
+    ):
+        import litellm
+        from litellm import Router
+        from litellm.proxy.management_endpoints.model_management_endpoints import update_db_model
+
+        own_input_rate: Final = litellm.get_model_info("openai/gpt-5.6")["cache_read_input_token_cost"] / 2
+        router: Final = Router(
+            model_list=[
+                {
+                    "model_name": "below-cache-rate",
+                    "litellm_params": {
+                        "model": "openai/gpt-5.6",
+                        "api_key": "<API_KEY>",
+                        "input_cost_per_token": own_input_rate,
+                    },
+                    "model_info": {"id": "dep-echo-lowered-cache"},
+                }
+            ]
+        )
+        try:
+            shown: Final = litellm.model_cost["dep-echo-lowered-cache"]["cache_read_input_token_cost"]
+            result: Final = update_db_model(
+                db_model=Deployment(
+                    model_name="below-cache-rate",
+                    litellm_params=LiteLLM_Params(model="openai/gpt-5.6", input_cost_per_token=own_input_rate),
+                    model_info=ModelInfo(id="dep-echo-lowered-cache"),
+                ),
+                updated_patch=updateDeployment(
+                    model_info=ModelInfo.model_validate(
+                        {"id": "dep-echo-lowered-cache", "cache_read_input_token_cost": shown}
+                    )
+                ),
+            )
+            assert "cache_read_input_token_cost" not in json.loads(result["model_info"])
+            assert "cache_read_input_token_cost" not in json.loads(result["litellm_params"])
+        finally:
+            router.retire()
+
+    @pytest.mark.parametrize("marker", [{}, {"key": "gpt-5.6"}], ids=["without-the-marker", "with-the-marker"])
+    @pytest.mark.parametrize("window_input_multiple", [None, 5.0], ids=["window-unchanged", "window-input-raised"])
+    def test_patch_does_not_store_a_cache_read_price_the_server_added_to_the_off_peak_window(
+        self, marker: dict[str, object], window_input_multiple: float | None
+    ):
+        import litellm
+        from litellm import Router
+        from litellm.proxy.management_endpoints.model_management_endpoints import update_db_model
+
+        standard_cache_rate: Final = litellm.get_model_info("openai/gpt-5.6")["cache_read_input_token_cost"]
+        window: Final = {"hours_utc": "00:00-23:59", "input_cost_per_token": standard_cache_rate / 10}
+        router: Final = Router(
+            model_list=[
+                {
+                    "model_name": "off-peak-window",
+                    "litellm_params": {"model": "openai/gpt-5.6", "api_key": "<API_KEY>"},
+                    "model_info": {"id": "dep-echo-off-peak-window", "off_peak_pricing": window},
+                }
+            ]
+        )
+        try:
+            shown: Final = litellm.model_cost["dep-echo-off-peak-window"]["off_peak_pricing"]
+            sent_window_input: Final = (
+                window["input_cost_per_token"]
+                if window_input_multiple is None
+                else standard_cache_rate * window_input_multiple
+            )
+            result: Final = update_db_model(
+                db_model=Deployment(
+                    model_name="off-peak-window",
+                    litellm_params=LiteLLM_Params(model="openai/gpt-5.6"),
+                    model_info=ModelInfo.model_validate({"id": "dep-echo-off-peak-window", "off_peak_pricing": window}),
+                ),
+                updated_patch=updateDeployment(
+                    model_info=ModelInfo.model_validate(
+                        {
+                            "id": "dep-echo-off-peak-window",
+                            "tpm": 1000,
+                            "off_peak_pricing": {**shown, "input_cost_per_token": sent_window_input},
+                            **marker,
+                        }
+                    )
+                ),
+            )
+            assert json.loads(result["model_info"])["off_peak_pricing"] == {
+                **window,
+                "input_cost_per_token": sent_window_input,
+            }
+        finally:
+            router.retire()
+
     def test_a_price_shown_for_the_model_the_same_request_switches_to_is_not_stored(
         self, monkeypatch: pytest.MonkeyPatch
     ):

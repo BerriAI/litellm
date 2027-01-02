@@ -3205,6 +3205,43 @@ def test_direct_call_flat_rates_override_the_catalogs_tiers_per_direction():
         publish(litellm.model_cost)
 
 
+@pytest.mark.parametrize("own_input_rate", [1e-07, 0.0], ids=["below-the-cache-rate", "free"])
+def test_a_direct_call_priced_below_the_catalog_cache_rate_bills_cached_tokens_at_its_input_price(
+    own_input_rate: float,
+) -> None:
+    model_key: Final = "openai/lit-catalog-cache-rate-model"
+    litellm.register_model(
+        {
+            model_key: {
+                "litellm_provider": "openai",
+                "mode": "chat",
+                "input_cost_per_token": 1e-06,
+                "output_cost_per_token": 2e-06,
+                "cache_read_input_token_cost": 5e-07,
+            }
+        },
+        persist_across_reloads=False,
+    )
+    cached_reply: Final = ModelResponse(
+        model=model_key,
+        choices=[litellm.Choices(message=litellm.Message(role="assistant", content="ok"))],
+        usage=Usage(prompt_tokens=3000, completion_tokens=0, total_tokens=3000, prompt_tokens_details={"cached_tokens": 2000}),
+    )
+    try:
+        response: Final = litellm.completion(
+            model=model_key,
+            messages=[{"role": "user", "content": "hello"}],
+            api_key="fake-key",
+            mock_response=cached_reply,
+            input_cost_per_token=own_input_rate,
+            output_cost_per_token=2e-06,
+        )
+        assert response._hidden_params["response_cost"] == pytest.approx(3000 * own_input_rate)
+    finally:
+        litellm.model_cost.pop(model_key, None)
+        publish(litellm.model_cost)
+
+
 def test_direct_call_with_only_a_per_second_rate_on_a_mapped_model_is_billed_per_second():
     model_key: Final = "openai/lit-mapped-token-rates-model"
     litellm.register_model(
@@ -3429,3 +3466,47 @@ def test_a_router_deployment_registers_a_datetime_in_its_model_info(monkeypatch:
     assert litellm.model_cost["lit-datetime-deployment"]["created_at"] == created_at
     assert litellm.model_cost["lit-datetime-deployment"]["input_cost_per_token"] == 1e-06
     del router
+
+
+async def test_a_direct_call_priced_below_the_catalog_cache_rate_logs_the_cache_read_cost_it_bills() -> None:
+    model_key: Final = "openai/lit-catalog-cache-rate-model"
+    own_input_rate: Final = 1e-07
+    litellm.register_model(
+        {
+            model_key: {
+                "litellm_provider": "openai",
+                "mode": "chat",
+                "input_cost_per_token": 1e-06,
+                "output_cost_per_token": 2e-06,
+                "cache_read_input_token_cost": 5e-07,
+            }
+        },
+        persist_across_reloads=False,
+    )
+    recorder: Final = _LoggedCallRecorder()
+    try:
+        response: Final = await litellm.acompletion(
+            model=model_key,
+            messages=[{"role": "user", "content": "hello"}],
+            api_key="fake-key",
+            mock_response=ModelResponse(
+                model=model_key,
+                choices=[litellm.Choices(message=litellm.Message(role="assistant", content="ok"))],
+                usage=Usage(
+                    prompt_tokens=3000, completion_tokens=0, total_tokens=3000, prompt_tokens_details={"cached_tokens": 2000}
+                ),
+            ),
+            input_cost_per_token=own_input_rate,
+            output_cost_per_token=2e-06,
+            callbacks=[recorder],
+        )
+        logged: Final = await asyncio.wait_for(recorder.logged.get(), timeout=5)
+        standard_logging_object: Final = logged["standard_logging_object"]
+        assert isinstance(standard_logging_object, Mapping)
+        cost_breakdown: Final = standard_logging_object["cost_breakdown"]
+        assert isinstance(cost_breakdown, Mapping)
+        assert response._hidden_params["response_cost"] == pytest.approx(3000 * own_input_rate)
+        assert cost_breakdown["cache_read_cost"] == pytest.approx(2000 * own_input_rate)
+    finally:
+        litellm.model_cost.pop(model_key, None)
+        publish(litellm.model_cost)

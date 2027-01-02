@@ -69,7 +69,8 @@ def _extract_custom_pricing(
     Pricing may live on ``litellm_params`` or ``model_info``; ``litellm_params``
     wins, matching the router's cost-map registration precedence. Cache rates the
     deployment leaves unset come from the backend model's built-in entry, then its
-    own input rate, again matching what the router registers for live billing.
+    own input rate, again matching what the router registers for live billing, which
+    bills an inherited cache read at no more than the deployment's own input rate.
     """
     sources: Final = (litellm_params, model_info)
     input_price: Final = _configured_price("input_cost_per_token", sources)
@@ -80,7 +81,13 @@ def _extract_custom_pricing(
 
     input_rate: Final = input_price or 0.0
     cache_sources: Final = sources if builtin is None else (*sources, builtin)
-    cache_read_price: Final = _configured_price("cache_read_input_token_cost", cache_sources)
+    own_cache_read: Final = _configured_price("cache_read_input_token_cost", sources)
+    inherited_cache_read: Final = _configured_price("cache_read_input_token_cost", cache_sources)
+    cache_read_price: Final = (
+        min(inherited_cache_read, input_price)
+        if own_cache_read is None and inherited_cache_read is not None and input_price is not None and input_price >= 0
+        else inherited_cache_read
+    )
     cache_creation_price: Final = _configured_price("cache_creation_input_token_cost", cache_sources)
     return CostPerToken(
         input_cost_per_token=input_rate,

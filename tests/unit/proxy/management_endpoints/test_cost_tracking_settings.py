@@ -1465,3 +1465,31 @@ class TestCostEstimateRequestTokenSubsets:
 
         assert response.status_code == 422
         assert "cannot exceed input_tokens" in response.text
+
+
+@pytest.mark.asyncio
+async def test_an_inherited_cache_read_price_above_the_deployment_input_price_estimates_at_that_input_price(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    own_input_rate: Final = 1e-07
+    monkeypatch.setattr(
+        litellm,
+        "model_cost",
+        {
+            **litellm.model_cost,
+            "a-model-with-a-cache-rate": {
+                "litellm_provider": "openai",
+                "mode": "chat",
+                "input_cost_per_token": 1e-06,
+                "output_cost_per_token": 2e-06,
+                "cache_read_input_token_cost": 5e-07,
+            },
+        },
+    )
+
+    response: Final = await _estimate(
+        _router_pricing(model="a-model-with-a-cache-rate", input_cost_per_token=own_input_rate),
+        cache_read_input_tokens=CACHE_READ_TOKENS,
+    )
+
+    assert response.cost_per_request == pytest.approx(INPUT_TOKENS * own_input_rate)
