@@ -564,7 +564,7 @@ API_BASE_CHAT_PROVIDERS: Final = (
     "inception", "inferenceapis", "kyma", "lambda_ai", "langflow", "langgraph", "lemonade", "libertai", "litellm_proxy",
     "llamafile", "lm_studio", "lyceum", "maritalk", "meta", "meta_llama", "minimax", "mistral", "modelscope",
     "moonshot", "morph", "nadir", "nano-gpt", "nebius", "neosantara", "novita", "nscale", "nvidia_nim", "oathbreaker",
-    "ollama", "ollama_chat", "oobabooga", "openai", "opencode", "opencode_go", "openinfer", "openrouter", "ovhcloud",
+    "ollama", "ollama_chat", "oobabooga", "openai", "opencode", "opencode_go", "openinfer", "openrouter", "orvado", "ovhcloud",
     "parasail", "perplexity", "perplexity_orchestrator", "petals",
     "pinstripes", "poe", "prism", "publicai", "qwen_ai_platform", "qwencloud", "refuseless", "reka", "resetdata", "sail",
     "sambanova", "sarvam", "scaleway", "scx-ai", "snowflake", "streamlake", "synthetic", "tencent", "tensormesh",
