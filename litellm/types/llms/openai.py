@@ -29,6 +29,7 @@ from openai.types.responses.response import (
     Tool,
 )
 from openai.types.responses.response_compaction_item import ResponseCompactionItem
+from openai.types.responses.response_reasoning_item import ResponseReasoningItem
 from openai.types.responses.response_create_params import (
     Reasoning,
     ResponseIncludable,
@@ -1546,6 +1547,7 @@ class ResponsesAPIResponse(BaseLiteLLMOpenAIResponseObject):
         list[ResponseOutputItem | dict]
         | list[
             GenericResponseOutputItem
+            | ResponseReasoningItem
             | OutputCodeInterpreterCall
             | OutputFunctionToolCall
             | OutputImageGenerationCall

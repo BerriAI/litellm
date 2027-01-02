@@ -28,6 +28,12 @@ from openai import Omit
 from openai.types.responses import ResponseFunctionToolCall, ResponseFunctionWebSearch, ResponseOutputRefusal
 from openai.types.responses.response_compaction_item import ResponseCompactionItem
 from openai.types.responses.response_create_params import ResponseInputParam
+from openai.types.responses.response_reasoning_item import (
+    Content as ResponseReasoningText,
+)
+from openai.types.responses.response_reasoning_item import (
+    ResponseReasoningItem,
+)
 from openai.types.responses.tool_choice_custom_param import ToolChoiceCustomParam
 from openai.types.responses.tool_choice_function_param import ToolChoiceFunctionParam
 from openai.types.responses.tool_param import FunctionToolParam
@@ -4849,6 +4855,7 @@ class LiteLLMCompletionResponsesConfig:
         earlier_searches: Sequence[Mapping[str, object]] = (),
     ) -> list[
         GenericResponseOutputItem
+        | ResponseReasoningItem
         | OutputCodeInterpreterCall
         | OutputFunctionToolCall
         | OutputImageGenerationCall
@@ -4861,6 +4868,7 @@ class LiteLLMCompletionResponsesConfig:
     ]:
         responses_output: list[
             GenericResponseOutputItem
+            | ResponseReasoningItem
             | OutputCodeInterpreterCall
             | OutputFunctionToolCall
             | OutputImageGenerationCall
@@ -4995,7 +5003,7 @@ class LiteLLMCompletionResponsesConfig:
     def _extract_reasoning_output_items(
         chat_completion_response: ModelResponse,
         choices: list[Choices],
-    ) -> list[GenericResponseOutputItem]:
+    ) -> list[ResponseReasoningItem]:
         for choice in choices:
             if hasattr(choice, "message") and choice.message:
                 message = choice.message
@@ -5012,16 +5020,15 @@ class LiteLLMCompletionResponsesConfig:
                 if reasoning_content or encrypted_content:
                     # Only check the first choice for reasoning content
                     return [
-                        GenericResponseOutputItem(
+                        ResponseReasoningItem(
                             type="reasoning",
                             id=mint_reasoning_item_id(),
                             status=LiteLLMCompletionResponsesConfig.responses_status_for_choice(choice),
-                            role="assistant",
+                            summary=[],
                             content=[
-                                OutputText(
-                                    type="output_text",
+                                ResponseReasoningText(
+                                    type="reasoning_text",
                                     text=text,
-                                    annotations=[],
                                 )
                                 for text in (reasoning_content,)
                                 if text
@@ -5034,9 +5041,9 @@ class LiteLLMCompletionResponsesConfig:
     @staticmethod
     def _reasoning_and_text_in_written_order(
         choices: Sequence[Choices],
-        reasoning_items: Sequence[GenericResponseOutputItem],
+        reasoning_items: Sequence[ResponseReasoningItem],
         message_items: Sequence[GenericResponseOutputItem | OutputImageGenerationCall],
-    ) -> tuple[GenericResponseOutputItem, ...] | None:
+    ) -> tuple[GenericResponseOutputItem | ResponseReasoningItem, ...] | None:
         """
         A model can write thinking, text, thinking, text in one turn, and each
         thinking block is signed over what came before it. Such a turn becomes
@@ -5086,7 +5093,7 @@ class LiteLLMCompletionResponsesConfig:
                 update={
                     "id": reasoning.id if index == first_run else mint_reasoning_item_id(),
                     "content": [
-                        OutputText(type="output_text", text=text, annotations=[])
+                        ResponseReasoningText(type="reasoning_text", text=text)
                         for text in ("".join(str(block.get("thinking") or "") for block in run),)
                         if text
                     ],
