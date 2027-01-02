@@ -255,9 +255,11 @@ from litellm.proxy.management_helpers.team_secret_manager_settings import (
 )
 from litellm.proxy.management_helpers.utils import (
     MemberWriteTx,
+    PlainBudget,
     add_new_member,
     budget_windows_json,
     management_endpoint_wrapper,
+    windows_following_budget_edit,
 )
 from litellm.proxy.spend_tracking.committed_spend import drop_committed_spend
 from litellm.proxy.spend_tracking.spend_log_api_key_scope import spend_log_api_keys_for_teams
@@ -3215,7 +3217,7 @@ async def update_team(
             )
 
         # Check budget_duration and budget_reset_at
-        _set_budget_reset_at(data, updated_kv, existing_team)
+        _set_budget_reset_at(data, updated_kv, existing_team, windows_follow=access_role != "team_admin")
 
         _team_member_fields_in_request: Final = {
             field
@@ -3497,9 +3499,17 @@ async def patch_team(
 
 
 def _set_budget_reset_at(
-    data: UpdateTeamRequest, updated_kv: dict[str, object], existing_team: LiteLLM_TeamTable
+    data: UpdateTeamRequest,
+    updated_kv: dict[str, object],
+    existing_team: LiteLLM_TeamTable,
+    *,
+    windows_follow: bool = True,
 ) -> None:
-    """Set budget_reset_at in updated_kv if budget_duration is provided."""
+    """
+    Set budget_reset_at in updated_kv if budget_duration is provided.
+
+    `windows_follow` is False for a team admin, who may be granted `max_budget` but never `budget_limits`.
+    """
     if data.budget_duration is not None and not keeps_budget_reset(
         data.budget_duration, existing_team.budget_duration, existing_team.budget_reset_at
     ):
@@ -3507,8 +3517,18 @@ def _set_budget_reset_at(
     elif "budget_duration" in updated_kv and updated_kv["budget_duration"] is None:
         updated_kv["budget_reset_at"] = None
 
-    if data.budget_limits is not None and len(data.budget_limits) > 0:
-        updated_kv["budget_limits"] = budget_windows_json(data.budget_limits, existing_team.budget_limits)
+    followed: Final = (
+        windows_following_budget_edit(
+            data,
+            old=PlainBudget(limit=existing_team.max_budget, duration=existing_team.budget_duration),
+            stored=existing_team.budget_limits,
+        )
+        if windows_follow
+        else None
+    )
+    windows: Final = data.budget_limits or followed
+    if windows is not None:
+        updated_kv["budget_limits"] = budget_windows_json(windows, existing_team.budget_limits)
 
 
 async def handle_update_object_permission(

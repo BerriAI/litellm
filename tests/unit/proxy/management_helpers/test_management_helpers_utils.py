@@ -12,6 +12,7 @@ from fastapi import HTTPException
 
 import litellm
 from litellm._uuid import uuid
+from litellm.models.budget import BudgetLimit
 from litellm.proxy._types import (
     LiteLLM_BudgetTable,
     LiteLLM_TeamMembership,
@@ -23,7 +24,13 @@ from litellm.proxy._types import (
     UserAPIKeyAuth,
 )
 from litellm.proxy.common_utils.timezone_utils import get_budget_reset_time
-from litellm.proxy.management_helpers.utils import add_new_member, reject_budget_windows, validate_budget_windows_update
+from litellm.proxy.management_helpers.utils import (
+    PlainBudget,
+    add_new_member,
+    reject_budget_windows,
+    validate_budget_windows_update,
+    windows_following_plain_budget,
+)
 from litellm.proxy.utils import PrismaClient
 
 
@@ -1882,3 +1889,47 @@ async def test_clone_team_default_budget_writes_model_max_budget_as_json_text(
     else:
         assert written["model_max_budget"] == json.dumps(model_max_budget)
     assert written["max_budget"] == 5.0
+
+
+@pytest.mark.parametrize(
+    ("stored", "old", "new", "expected"),
+    (
+        pytest.param((("7d", 10.0),), (10.0, "7d"), (20.0, "7d"), (("7d", 20.0),), id="limit"),
+        pytest.param((("7d", 10.0),), (10.0, "7d"), (10.0, "30d"), (("30d", 10.0),), id="duration"),
+        pytest.param((("7d", 10.0),), (10.0, "7d"), (None, "7d"), (), id="limit-removed"),
+        pytest.param((("7d", 10.0),), (10.0, "7d"), (10.0, None), (), id="duration-removed"),
+        pytest.param((("7d", 10.0),), (10.0, "7d"), (0.0, "7d"), (("7d", 0.0),), id="zero"),
+        pytest.param((("7d", 10.0),), (10.0, "7d"), (10.0, "7d"), None, id="nothing-changed"),
+        pytest.param((("7d", 9.0),), (10.0, "7d"), (20.0, "7d"), None, id="other-limit"),
+        pytest.param((("1d", 10.0),), (10.0, "7d"), (20.0, "7d"), None, id="other-duration"),
+        pytest.param((("7d", 10.0),), (10.0, None), (20.0, "7d"), None, id="plain-budget-never-resets"),
+        pytest.param((("7d", 10.0),), (None, "7d"), (20.0, "7d"), None, id="no-plain-limit"),
+        pytest.param(None, (10.0, "7d"), (20.0, "7d"), None, id="no-windows"),
+        pytest.param((("7d", 10.0), ("weekly", 10.0)), (10.0, "7d"), (20.0, "7d"), None, id="several-matches"),
+        pytest.param((("weekly", 10.0),), (10.0, "7d"), (20.0, "7d"), (("weekly", 20.0),), id="alias-keeps-counter"),
+        pytest.param((("7d", 10.0),), (10.0, "7d"), (10.0, "weekly"), None, id="same-schedule-other-spelling"),
+        pytest.param(
+            (("7d", 10.0), ("30d", 50.0)), (10.0, "7d"), (20.0, "30d"), (("30d", 50.0),), id="duration-already-taken"
+        ),
+        pytest.param(
+            (("1d", 1.0), ("7d", 10.0)), (10.0, "7d"), (20.0, "7d"), (("1d", 1.0), ("7d", 20.0)), id="order-kept"
+        ),
+    ),
+)
+def test_windows_following_plain_budget(
+    stored: tuple[tuple[str, float], ...] | None,
+    old: tuple[float | None, str | None],
+    new: tuple[float | None, str | None],
+    expected: tuple[tuple[str, float], ...] | None,
+) -> None:
+    followed: Final = windows_following_plain_budget(
+        None
+        if stored is None
+        else tuple(BudgetLimit(budget_duration=duration, max_budget=limit) for duration, limit in stored),
+        old=PlainBudget(*old),
+        new=PlainBudget(*new),
+    )
+
+    assert (
+        None if followed is None else tuple((window.budget_duration, window.max_budget) for window in followed)
+    ) == expected

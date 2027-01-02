@@ -13816,6 +13816,53 @@ def test_set_budget_reset_at_keeps_existing_reset_when_the_duration_is_resent(
     assert ("budget_reset_at" in updated_kv) is moves_reset
 
 
+@pytest.mark.parametrize(
+    ("edit", "expected_windows"),
+    (
+        ({"max_budget": 5.0}, (("7d", 5.0, True),)),
+        ({"max_budget": 0.02}, (("7d", 0.02, True),)),
+        ({"max_budget": 5.0, "budget_duration": "30d"}, (("30d", 5.0, False),)),
+        ({"max_budget": None}, ()),
+        ({"team_alias": "renamed"}, None),
+        ({"max_budget": 0.03, "budget_duration": "7d"}, None),
+        ({"max_budget": 5.0, "budget_limits": []}, None),
+        ({"max_budget": 5.0, "budget_limits": None}, None),
+        ({"max_budget": 5.0, "budget_limits": [{"budget_duration": "7d", "max_budget": 1.0}]}, (("7d", 1.0, True),)),
+    ),
+)
+def test_window_equal_to_the_plain_team_budget_follows_its_edit(
+    edit: dict[str, object], expected_windows: tuple[tuple[str, float, bool], ...] | None
+) -> None:
+    from litellm.proxy._types import UpdateTeamRequest
+    from litellm.proxy.management_endpoints.team_endpoints import _set_budget_reset_at
+
+    stored_reset: Final = "2099-07-16T00:00:00+00:00"
+    updated_kv: Final[dict[str, object]] = {}
+
+    _set_budget_reset_at(
+        UpdateTeamRequest.model_validate({"team_id": "test-team", **edit}),
+        updated_kv,
+        LiteLLM_TeamTable.model_validate(
+            {
+                "team_id": "test-team",
+                "max_budget": 0.03,
+                "budget_duration": "7d",
+                "budget_limits": [{"budget_duration": "7d", "max_budget": 0.03, "reset_at": stored_reset}],
+            }
+        ),
+    )
+
+    written: Final = updated_kv.get("budget_limits")
+    assert (
+        None
+        if written is None
+        else tuple(
+            (window["budget_duration"], window["max_budget"], window["reset_at"] == stored_reset)
+            for window in json.loads(str(written)) or ()
+        )
+    ) == expected_windows
+
+
 @pytest.mark.asyncio
 async def test_clear_team_member_budget_duration_calls_update_budget():
     """
@@ -20082,6 +20129,45 @@ async def test_update_team_caps_a_granted_team_admin_raise_at_the_org_budget(
     assert "exceeds organization's max_budget (100.0)" in str(raised.value.message)
     assert budget_after_refusal == 10.0
     assert store.row["max_budget"] == 100.0
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("max_budget", [20.0, 5.0])
+@pytest.mark.parametrize(
+    ("caller", "window_moves"),
+    [
+        pytest.param(_TEAM_ADMIN_CALLER, False, id="team-admin"),
+        pytest.param(_PROXY_ADMIN_CALLER, True, id="proxy-admin"),
+    ],
+)
+async def test_update_team_moves_the_equal_window_only_for_callers_who_may_edit_windows(
+    disable_audit_logging_for_mocked_team: None,
+    caller: UserAPIKeyAuth,
+    window_moves: bool,
+    max_budget: float,
+):
+    """`budget_limits` is not grantable to a team admin, so a granted max_budget edit leaves the window alone."""
+    import contextlib
+
+    from litellm.proxy import proxy_server
+
+    window: Final = {"budget_duration": "7d", "max_budget": 10.0, "reset_at": "2099-07-16T00:00:00+00:00"}
+    with contextlib.ExitStack() as stack:
+        store = _granted_raise(stack, None, None)
+        store.row.update({"budget_duration": "7d", "budget_limits": [window]})
+        _wire_member_add_tx(proxy_server.prisma_client)
+        tx: Final = proxy_server.prisma_client.tx.return_value.__aenter__.return_value
+        tx.query_raw = AsyncMock(return_value=[dict(store.row)])
+        await update_team(
+            data=UpdateTeamRequest(team_id="test_team_id", max_budget=max_budget),
+            http_request=_update_request_stub(),
+            user_api_key_dict=caller,
+        )
+
+    stored: Final = store.row["budget_limits"]
+    windows: Final = json.loads(stored) if isinstance(stored, str) else stored
+    assert store.row["max_budget"] == max_budget
+    assert [w["max_budget"] for w in windows] == [max_budget if window_moves else 10.0]
 
 
 @pytest.mark.asyncio

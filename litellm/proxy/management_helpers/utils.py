@@ -3,6 +3,7 @@
 import json
 from collections.abc import Awaitable, Callable, Iterator, Mapping, MutableMapping, Sequence
 from collections.abc import Set as AbstractSet
+from dataclasses import dataclass
 from datetime import datetime
 from functools import wraps
 from types import MappingProxyType
@@ -26,6 +27,7 @@ from litellm.litellm_core_utils.core_helpers import (
     has_attributes,
     require_attributes,
 )
+from litellm.litellm_core_utils.duration_parser import normalize_duration
 from litellm.models.team import BudgetLimitEntry
 from litellm.proxy._types import (  # key request types; user request types; team request types; customer request types
     BudgetNewRequest,
@@ -39,6 +41,7 @@ from litellm.proxy._types import (  # key request types; user request types; tea
     LiteLLM_UserTable,
     ManagementEndpointLoggingPayload,
     Member,
+    RegenerateKeyRequest,
     Span,
     SSOUserDefinedValues,
     UpdateCustomerRequest,
@@ -286,6 +289,68 @@ def budget_windows_json(requested: Sequence[BudgetLimitEntry] | None, stored: Se
             for window in requested
         ]
     )
+
+
+@dataclass(frozen=True, slots=True)
+class PlainBudget:
+    """The `max_budget` and `budget_duration` pair of a key or team."""
+
+    limit: float | None
+    duration: str | None
+
+
+def windows_following_budget_edit(
+    data: UpdateKeyRequest | RegenerateKeyRequest | UpdateTeamRequest,
+    old: PlainBudget,
+    stored: Sequence[BudgetLimitEntry] | None,
+) -> tuple[BudgetLimitEntry, ...] | None:
+    """Windows to write when an edit names only the plain budget, None when they stay untouched."""
+    if "budget_limits" in data.model_fields_set:
+        return None
+    return windows_following_plain_budget(
+        stored,
+        old=old,
+        new=PlainBudget(
+            limit=data.max_budget if "max_budget" in data.model_fields_set else old.limit,
+            duration=old.duration
+            if "budget_duration" not in data.model_fields_set or data.budget_duration == ""
+            else data.budget_duration,
+        ),
+    )
+
+
+def windows_following_plain_budget(
+    stored: Sequence[BudgetLimitEntry] | None, *, old: PlainBudget, new: PlainBudget
+) -> tuple[BudgetLimitEntry, ...] | None:
+    """Move the one window equal to the old plain budget to the new one, None when nothing has to move.
+
+    A removed budget removes the window. So does a new duration that another window already has, because
+    durations are unique per row and the plain budget still enforces the limit.
+    """
+    if old.limit is None or old.duration is None:
+        return None
+    old_schedule: Final = normalize_duration(old.duration)
+    new_schedule: Final = None if new.duration is None else normalize_duration(new.duration)
+    if (new.limit, new_schedule) == (old.limit, old_schedule):
+        return None
+    windows: Final = tuple(stored or ())
+    matches: Final = tuple(
+        index
+        for index, window in enumerate(windows)
+        if window.max_budget == old.limit and normalize_duration(window.budget_duration) == old_schedule
+    )
+    if len(matches) != 1:
+        return None
+    before: Final = windows[: matches[0]]
+    after: Final = windows[matches[0] + 1 :]
+    duration: Final = windows[matches[0]].budget_duration if new_schedule == old_schedule else new.duration
+    if (
+        new.limit is None
+        or duration is None
+        or any(normalize_duration(window.budget_duration) == new_schedule for window in (*before, *after))
+    ):
+        return (*before, *after)
+    return (*before, BudgetLimitEntry(budget_duration=duration, max_budget=new.limit), *after)
 
 
 def _stored_or_new_window_fields(duration: str, stored: BudgetLimitEntry | None) -> Mapping[str, str]:
